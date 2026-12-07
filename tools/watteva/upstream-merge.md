@@ -23,8 +23,9 @@ The script never pushes and never rewrites `watteva`. Throw away a bad attempt w
 
 ## When a merge conflicts on a patched line
 
-The patches are one-line logic changes to Speed Limit Assist in three files (list in README.md).
-A conflict means upstream edited the same line or the lines around it.
+The patches are marked one-line hooks to Speed Limit Assist in three upstream files, plus the fork's
+own `speed_limit/limit_freshness.py`, which upstream never touches (list in README.md). A conflict
+means upstream edited the same line or the lines around it.
 
 Two other upstream files carry fork changes and can conflict the same way:
 
@@ -32,7 +33,10 @@ Two other upstream files carry fork changes and can conflict the same way:
   the build job, so no 1.2 GB artifact is uploaded (README.md, "Capacity plan"). Take upstream's
   changes, then keep the shape: no `Upload Artifact` step, no `publish` job, the publish script as
   the last build step reading `steps.meta.outputs.sha` and `steps.buildver.outputs.version`. Apply
-  upstream's changes to the publish script inside that step.
+  upstream's changes to the publish script inside that step. Keep the binding to one gated commit:
+  the `source_sha` input and `GATED_SHA`, the checkout of that commit with full history, the
+  "Record source commit" and "Gates on the gated commit" steps, and the `publish-guard.sh` refusal
+  at the top of the publish step (README.md, "Getting a build onto the truck", step 4).
 - `openpilot/sunnypilot/selfdrive/controls/lib/tests/test_longitudinal_planner_sp_targets.py`: one
   fixture line gives the stand-in SLA `is_active = False`. Keep it; change no assertion.
 

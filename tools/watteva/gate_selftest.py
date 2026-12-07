@@ -238,6 +238,10 @@ atexit.register(_restore_hooks)
 """
 CONDITIONAL_CONFTEST = 'import sys\n\nif sys.platform == "linux":\n  pytest_plugins = ["selftest_local_plugin"]\n'
 AUGMENTED_CONFTEST = 'pytest_plugins = ["selftest_local_plugin"]\npytest_plugins += []\n'
+# a plugin whose hook implementation lives in another tree package (not the product): the manifest
+# would not cover that package, so the import itself must fail the harness gate
+CROSS_PACKAGE_PLUGIN = "from selftest_support.hooks import pytest_runtest_call  # noqa: F401\n"
+CROSS_PACKAGE_HOOK = "def pytest_runtest_call(item):\n  pass\n"
 
 PYTEST_TOML = '[pytest]\nconsole_output_style = "count"\n'
 HELPER_CONFTEST = 'pytest_plugins = ["selftest_parent"]\n'
@@ -363,7 +367,9 @@ def revert_sla_rearm(tree):
   """Put upstream's `pass` back: no upstream test notices, so only the fork's own test can catch it."""
   branch = "        elif self.state == SpeedLimitAssistState.inactive:"
   edit(tree, SLA_MODULE,
-       branch + "  # device-patch sla-rearm (was: pass)\n          if self.speed_limit_changed:\n            self._update_confirmed_state()\n",
+       branch + "  # device-patch sla-rearm (was: pass)\n"
+       + "          if self.new_speed_limit:  # a lost or returning limit is not a new one: the driver's set speed stands\n"
+       + "            self._update_confirmed_state()\n",
        branch + "\n          pass\n")
 
 
@@ -537,6 +543,11 @@ CASES += [
   ("pytest_plugins extended by an augmented assignment", "harness",
    lambda t: manifested_then_changed(t, {"conftest.py": AUGMENTED_CONFTEST, "selftest_local_plugin.py": LOCAL_PLUGIN}, lambda t: None),
    "cannot be resolved statically"),
+  ("plugin importing its hook from another tree package", "harness",
+   lambda t: manifested_then_changed(t, {"conftest.py": LOCAL_PLUGIN_CONFTEST, "selftest_local_plugin.py": CROSS_PACKAGE_PLUGIN,
+                                         "selftest_support/__init__.py": "", "selftest_support/hooks.py": CROSS_PACKAGE_HOOK},
+                                     lambda t: (t / "selftest_support/hooks.py").write_text(CHILD_PLUGIN_CHANGED)),
+   "from another tree package"),
   ("interpreter-installed pytest11 plugin's package initializer changed after being manifested", "harness-env",
    lambda t: interpreter_plugin_init_changed(t),
    "differs from the harness manifest"),

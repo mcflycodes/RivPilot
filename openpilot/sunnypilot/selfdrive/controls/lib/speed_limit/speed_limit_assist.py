@@ -82,6 +82,7 @@ class SpeedLimitAssist:
     self._speed_limit = 0.
     self._speed_limit_final_last = 0.
     self.speed_limit_prev = 0.
+    self.speed_limit_valid_prev = 0.  # device-patch sla-rearm: the last limit that was held when seen (0 is "none")
     self.speed_limit_final_last_conv = 0
     self.prev_speed_limit_final_last_conv = 0
     self._distance = 0.
@@ -107,6 +108,10 @@ class SpeedLimitAssist:
   @property
   def speed_limit_changed(self) -> bool:
     return self._has_speed_limit and bool(self._speed_limit != self.speed_limit_prev)
+
+  @property
+  def new_speed_limit(self) -> bool:  # device-patch sla-rearm: a limit held now that differs from the last one held
+    return bool(self._speed_limit > 0.) and bool(self._speed_limit != self.speed_limit_valid_prev)
 
   @property
   def v_cruise_cluster_changed(self) -> bool:
@@ -282,7 +287,7 @@ class SpeedLimitAssist:
 
         # INACTIVE
         elif self.state == SpeedLimitAssistState.inactive:  # device-patch sla-rearm (was: pass)
-          if self.speed_limit_changed:
+          if self.new_speed_limit:  # a lost or returning limit is not a new one: the driver's set speed stands
             self._update_confirmed_state()
 
     # DISABLED
@@ -405,6 +410,8 @@ class SpeedLimitAssist:
 
     # Update change tracking variables
     self.speed_limit_prev = self._speed_limit
+    if self._speed_limit > 0.:
+      self.speed_limit_valid_prev = self._speed_limit  # device-patch sla-rearm
     self.v_cruise_cluster_prev = self.v_cruise_cluster
     self.long_enabled_prev = self.long_enabled
     self.prev_target_set_speed_conv = self.target_set_speed_conv

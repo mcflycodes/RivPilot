@@ -35,10 +35,11 @@ a `device-patch <name>` comment naming the patch.
 | `sla-auto-confirm` | same | Starts without raising the PCM set speed to 70/80 mph |
 | `sla-rearm` | same | Re-arms at the next limit change after a manual set-speed change |
 | `sla-follows` | `openpilot/sunnypilot/selfdrive/controls/lib/longitudinal_planner.py` | Cruise target is limit + 15% while SLA is active, even above the set speed; a forced slowdown still wins |
+| `sla-fresh` | same, plus the fork's own `.../speed_limit/limit_freshness.py` | A limit counts only while its data is live now: the message it came in on is alive and valid in the SubMaster and was received within 10 s. A remembered or frozen limit never activates SLA, never re-arms it and never raises the target; the driver's set speed stands. (Upstream keeps the last limit for the life of the process, counts it as a limit, and its own map-data age check subtracts a GPS epoch time from a monotonic clock, so it never expires anything on a device.) `sla-rearm` re-arms only on a limit that differs from the last one held, so a limit that drops out and comes back is not a change. |
 
-Five one-line changes in three files, on by default. The fork's own tests for them are in `tests/`
-(`test_sla.py`); the upstream tests they contradict are listed as expected failures in
-`gate-inventory.json`.
+A few marked lines in three upstream files, on by default, with the one piece of real logic in a
+module of the fork's own. The fork's own tests for them are in `tests/` (`test_sla.py`); the upstream
+tests they contradict are listed as expected failures in `gate-inventory.json`.
 
 ## Gates
 
@@ -106,7 +107,7 @@ run:
 | Gate | Passes when |
 |---|---|
 | `ruff` | `ruff check` (repo config) is clean on every Python file changed since the merge-base with `upstream/dev-a-src`, plus untracked ones. |
-| `harness` | Tripwire: everything that shapes the gated pytest runs hashes as `gate_harness_manifest.txt` says: the gate package (every `.py` directly in `tools/watteva`, `gate-inventory.json`, `tests/__init__.py`, `tests/host_env.py`, and every package `__init__.py` on the import path of a `-p` plugin or the runner, present or not), every `conftest.py` in a gated folder or any folder above it (pytest loads those), every configuration file name pytest itself looks for (its own list for the pinned version: `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini`, `setup.cfg`) in those folders, with `pyproject.toml` reduced to its `[tool.pytest]` table, every file of `*.dist-info`/`*.egg-info` at the tree root, and the plugin closure: every module a `pytest_plugins` names (in a conftest, a plugin, or a plugin's plugin, followed transitively), the `-p` plugins, the runner, the module each tree-root or interpreter `pytest11` entry point names, each with the package `__init__.py` files on its import path, plus the in-tree helper modules those files import from their own top-level package (tree-root modules count as each other's package). A `pytest11` plugin the interpreter sees is also recorded as its distribution name, version and RECORD, and hashed with every `.py` of its top-level package. A `pytest_plugins` declaration is followed in exactly one form, a single top-level unconditional assignment of a literal string or list of names; any other occurrence of that name in a scanned file (inside an `if`, `try` or function, a second or augmented assignment, an import, an attribute, a `global`, an `__all__` entry) or a star import, which could re-export it, fails the gate whatever the manifest says, as does a name that cannot be resolved without importing it. Imports of the product under test and of installed libraries are not followed: they are reviewed as product and pinned by the lockfile. Anything added, removed or changed fails the gate until the manifest is regenerated, so a harness change has to be committed in the manifest and shows up in review. Regenerate with `uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/watteva/gates.py --write-harness-manifest` and commit the result with the change it describes. |
+| `harness` | Tripwire: everything that shapes the gated pytest runs hashes as `gate_harness_manifest.txt` says: the gate package (every `.py` directly in `tools/watteva`, `gate-inventory.json`, `tests/__init__.py`, `tests/host_env.py`, and every package `__init__.py` on the import path of a `-p` plugin or the runner, present or not), every `conftest.py` in a gated folder or any folder above it (pytest loads those), every configuration file name pytest itself looks for (its own list for the pinned version: `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini`, `setup.cfg`) in those folders, with `pyproject.toml` reduced to its `[tool.pytest]` table, every file of `*.dist-info`/`*.egg-info` at the tree root, and the plugin closure: every module a `pytest_plugins` names (in a conftest, a plugin, or a plugin's plugin, followed transitively), the `-p` plugins, the runner, the module each tree-root or interpreter `pytest11` entry point names, each with the package `__init__.py` files on its import path, plus the in-tree helper modules those files import from their own top-level package (tree-root modules count as each other's package). A `pytest11` plugin the interpreter sees is also recorded as its distribution name, version and RECORD, and hashed with every `.py` of its top-level package. A `pytest_plugins` declaration is followed in exactly one form, a single top-level unconditional assignment of a literal string or list of names; any other occurrence of that name in a scanned file (inside an `if`, `try` or function, a second or augmented assignment, an import, an attribute, a `global`, an `__all__` entry) or a star import, which could re-export it, fails the gate whatever the manifest says, as does a name that cannot be resolved without importing it. Imports of the product under test (`PRODUCT_PACKAGES` in `gates.py`) and of installed libraries are not followed: they are reviewed as product and pinned by the lockfile. Any other import that resolves into the tree but outside the importing file's own package, and any star import, fails the gate: harness code keeps its helpers in its own package, so that nothing a hook runs can sit outside the manifest. Anything added, removed or changed fails the gate until the manifest is regenerated, so a harness change has to be committed in the manifest and shows up in review. Regenerate with `uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/watteva/gates.py --write-harness-manifest` and commit the result with the change it describes. |
 | `patches` | The SLA patch tests must pass. Missing, skipped, xfail, failed or erroring required cases fail the gate; where an inventory is present, collection must match it exactly. |
 | `upstream` | Upstream tests run unmodified. Only the explicitly listed SLA assertion failures are expected; new failures or errors fail the gate, as does an expected failure that passes. |
 | `selftest` | Faults injected into a disposable copy must fail the appropriate gate; the unmodified control must pass. The self-test source defines the scenarios. |
@@ -171,9 +172,17 @@ but `build-prebuilt-arm.yaml` right after creating the repository.
 3. Re-enable Actions, then disable every workflow except Build Prebuilt (ARM), for example
    `gh workflow disable nightly-sp-sync.yaml --repo <owner>/<name>` (and `build-default-models.yaml`,
    `compile-warp-kernels.yaml`, `test-big-warp.yaml`, `test_models.yml`).
-4. Build: `gh workflow run build-prebuilt-arm.yaml --repo <owner>/<name> --ref watteva -f source_branch=watteva`.
-   It publishes `watteva-prebuilt`, whose commit message names the source commit.
-5. Before every later build: gates pass on `watteva`, then step 4. Building is the deploy step.
+4. Build the exact commit the gates passed on:
+   `gh workflow run build-prebuilt-arm.yaml --repo <owner>/<name> --ref watteva -f source_branch=watteva -f source_sha=$(git rev-parse watteva)`.
+   The run is bound to that one commit: it refuses anything but a full commit id, checks out that
+   commit (not the branch, which may have moved by the time a runner picks the job up), requires it
+   to be on `source_branch` (which only names the prebuilt branch), runs these same gates on that
+   checkout before building, and the publish step refuses unless the commit checked out, the commit
+   the gates ran on and the commit named at dispatch are one and the same
+   (`tools/watteva/publish-guard.sh`; `tools/watteva/publish-guard.sh selftest` checks its refusals).
+   It publishes `watteva-prebuilt`, whose commit message names the source and gated commit.
+5. Before every later build: gates pass on `watteva` locally, then step 4 with that commit. Building
+   is the deploy step.
 
 ## Pointing the device at this repository
 

@@ -14,6 +14,7 @@ from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.limit_freshness import current_speed_limit  # device-patch sla-fresh
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.models.helpers import get_active_bundle
@@ -69,8 +70,11 @@ class LongitudinalPlannerSP:
     self.resolver.update(v_ego, sm)
 
     # Speed Limit Assist
-    has_speed_limit = self.resolver.speed_limit_valid or self.resolver.speed_limit_last_valid
-    self.sla.update(long_enabled, long_override, v_ego, a_ego, v_cruise_cluster, self.resolver.speed_limit,
+    # device-patch sla-fresh: SLA sees a limit only while its data is live now (was: self.resolver.speed_limit, and
+    # has_speed_limit = self.resolver.speed_limit_valid or self.resolver.speed_limit_last_valid); a remembered limit is none
+    speed_limit_now = current_speed_limit(sm, self.resolver)
+    has_speed_limit = speed_limit_now > 0.
+    self.sla.update(long_enabled, long_override, v_ego, a_ego, v_cruise_cluster, speed_limit_now,
                     self.resolver.speed_limit_final_last, has_speed_limit, self.resolver.distance, self.events_sp)
 
     # Curve-aware longitudinal: feedforward profile, with the reactive lateral-load governor folded in as a
@@ -80,9 +84,9 @@ class LongitudinalPlannerSP:
       curve_v, curve_a = self.scc.governor.output_v_target, min(curve_a, 0.0)
 
     targets = {
-      # device-patch sla-follows (was v_cruise): SLA's target while it is active, even above the set speed;
-      # v_cruise is 0 during a driver-monitoring forced slowdown, which still wins
-      LongitudinalPlanSource.cruise: (self.sla.output_v_target if self.sla.is_active and v_cruise > 0 else v_cruise, a_ego),
+      # device-patch sla-follows (was v_cruise): SLA's target while it is active and a limit is live now (sla-fresh:
+      # a remembered or frozen limit never raises the set speed); v_cruise is 0 during a forced slowdown, which still wins
+      LongitudinalPlanSource.cruise: (self.sla.output_v_target if self.sla.is_active and speed_limit_now > 0. and v_cruise > 0 else v_cruise, a_ego),
       LongitudinalPlanSource.sccVision: (self.scc.vision.output_v_target, self.scc.vision.output_a_target),
       LongitudinalPlanSource.sccMap: (self.scc.map.output_v_target, self.scc.map.output_a_target),
       LongitudinalPlanSource.speedLimitAssist: (self.sla.output_v_target, self.sla.output_a_target),

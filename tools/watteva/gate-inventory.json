@@ -10,9 +10,15 @@
     "tools/watteva/tests/test_sla.py::TestAvailabilityAndOffset::test_allowed_on_rivian",
     "tools/watteva/tests/test_sla.py::TestAvailabilityAndOffset::test_percentage_offset",
     "tools/watteva/tests/test_sla.py::TestFollowsTheLimit::test_drive_sequence",
+    "tools/watteva/tests/test_sla.py::TestFollowsTheLimit::test_limit_held_now_is_followed_and_a_lost_one_is_not",
+    "tools/watteva/tests/test_sla.py::TestFollowsTheLimit::test_lost_limit_does_not_activate_on_reengagement",
+    "tools/watteva/tests/test_sla.py::TestFollowsTheLimit::test_lost_limit_does_not_rearm_after_manual_set_speed",
+    "tools/watteva/tests/test_sla.py::TestLimitFreshness::test_frozen_map_message_never_raises_the_target",
+    "tools/watteva/tests/test_sla.py::TestLimitFreshness::test_live_map_limit_is_followed",
     "tools/watteva/tests/test_sla.py::TestPlannerCruiseSource::test_active_sla_above_set_speed_wins",
     "tools/watteva/tests/test_sla.py::TestPlannerCruiseSource::test_forced_slowdown_still_wins",
-    "tools/watteva/tests/test_sla.py::TestPlannerCruiseSource::test_inactive_sla_keeps_set_speed"
+    "tools/watteva/tests/test_sla.py::TestPlannerCruiseSource::test_inactive_sla_keeps_set_speed",
+    "tools/watteva/tests/test_sla.py::TestPlannerCruiseSource::test_remembered_limit_does_not_override_set_speed"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,
