@@ -9,19 +9,21 @@ python3 tools/watteva/archive/sync.py
 The archive defaults to `./archive`. Use
 `--archive` to select a different local directory. Sync copies reference logs,
 reference forward cameras, other logs, and then remaining cameras. Use
-`--allow-relay` to opt into the logs-only relay when local SSH is
-unreachable at startup, or select it directly with `--host comma-relay`.
+`--allow-relay` to opt into the logs-only relay after three unsuccessful
+local SSH probes, or select it directly with `--host comma-relay`.
 Local Wi-Fi also accepts `--logs-only`.
 
-The manager must report `IsOffroad=1` before each route. A reported
-`IsOnroad=1` or an unavailable status check interrupts an active transfer.
+The manager must report `IsOffroad=1` before each route. An explicit onroad
+veto interrupts an active transfer immediately. Two consecutive unavailable
+status checks also interrupt it.
 SSH polls and transfers share a connection using a private control socket
 under the project scratchpad, configurable with `--scratch`. The sync
 refreshes the device inventory after a pause and defers files modified in
 the last minute, giving the logger and encoders time to finish writing.
 
-Run the same command to pick up deferred files and reconcile size and
-modification time. Rsync can reuse partial files kept in hidden directories.
+Exit status 2 means files are still settling. Run the same command after
+at least 60 seconds to pick them up and reconcile size and modification
+time. Rsync can reuse partial files kept in hidden directories.
 If the device lacks rsync, scp retries an interrupted file from the
 beginning and verifies its metadata before publishing it.
 
