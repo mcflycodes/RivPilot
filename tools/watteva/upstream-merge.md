@@ -27,6 +27,28 @@ The patches are marked one-line hooks to Speed Limit Assist in three upstream fi
 own `speed_limit/limit_freshness.py`, which upstream never touches (list in README.md). A conflict
 means upstream edited the same line or the lines around it.
 
+The `sla-fresh` patch also spans three files that must move together in any merge, because the
+solution's expiry travels from the bridge to the planner in the message:
+
+- `openpilot/cereal/custom.capnp`: the fork's field `solutionExpiryMonoTime @6 :UInt64` appended to
+  sunnypilot's own `LiveMapDataSP` (the planner treats a missing or zero expiry as not fresh).
+- `openpilot/sunnypilot/mapd/live_map_data/base_map_data.py`: the marked bridge hooks that read the
+  solution through `solution_freshness.py` and stamp the expiry into the message.
+- `openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/limit_freshness.py` (fork-owned) with its
+  planner hook: the expiry is enforced on the planner's own monotonic clock.
+
+Keep schema, bridge and planner in step: a bridge without the field leaves the planner with no map
+limit (fail closed), and a planner without the check would trust a late message again. Because the
+field sits in sunnypilot's struct, a future sunnypilot field at `@6` in `LiveMapDataSP` conflicts
+with it. Never resolve that by silently renumbering or reusing the ordinal: logs already written on
+the truck carry this field as `@6` with this type and meaning (CLOCK_MONOTONIC ns of the producing
+boot). Resolve it with an explicitly versioned migration that preserves the field's ID, type and
+clock meaning for written logs (for example by reserving the ordinal upstream or by a new struct
+version with a documented translation), with the owner's approval. Replayed logs need a clock
+translation for this field: the expiry belongs to the boot that wrote the log, so an offline replay
+on another uptime does not reproduce the recorded freshness decisions unless the replay clock is
+translated (an offline replay limitation, not an onroad one).
+
 Two other upstream files carry fork changes and can conflict the same way:
 
 - `.github/workflows/build-prebuilt-arm.yaml`: publishing moved from a separate `publish` job into

@@ -26,6 +26,7 @@ SLA_HELPERS = "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/helpers.p
 SLA_MODULE = "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_assist.py"
 PLANNER_TEST = "openpilot/sunnypilot/selfdrive/controls/lib/tests/test_longitudinal_planner_sp_targets.py"
 SOLUTION_FRESHNESS = "openpilot/sunnypilot/mapd/live_map_data/solution_freshness.py"
+LIMIT_FRESHNESS = "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/limit_freshness.py"
 
 
 SKIP_ALL_CONFTEST = """import pytest
@@ -409,6 +410,14 @@ def reintroduce_read_stat_race(tree):
        + "    generation = (st.st_dev, st.st_ino, st.st_mtime_ns)\n")
 
 
+def drop_source_from_debounce(tree):
+  """Compare only the number when a candidate limit starts its hold, so a car 75 and a map 75 are one
+  candidate: the map's 75 inherits the car's hold and raises the target at once (Review equal-source finding).
+  No upstream test knows the hold, so only the fork's oracle can catch it."""
+  edit(tree, LIMIT_FRESHNESS, "    if current != self.candidate:\n",
+       "    if (None if current is None else current[1]) != (None if self.candidate is None else self.candidate[1]):  # (fault)\n")
+
+
 # (name, gate, fault, text the gate's problems must contain)
 CASES = [
   ("renamed patch test file", "patches",
@@ -453,6 +462,7 @@ CASES = [
   # so only the fork's own test can catch it
   ("lost patch that no upstream test notices", "patches", revert_sla_rearm, "required patch test failed"),
   ("read/stat race back in the bridge", "patches", reintroduce_read_stat_race, "required patch test failed"),
+  ("source identity dropped from the hold", "patches", drop_source_from_debounce, "required patch test failed"),
   ("new assertion failure in a passing upstream test", "upstream",
    lambda t: first_statement(t, MONITORING_TEST, "  def test_fully_aware_driver(self):\n", "    assert False, 'selftest'\n"),
    "NEW FAILURE"),

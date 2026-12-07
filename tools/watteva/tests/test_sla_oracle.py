@@ -604,6 +604,35 @@ class TestScriptedRows(unittest.TestCase):
     self.assertAlmostEqual(targets[-1], 86.25, delta=EPS, msg="the map's 75 back did not follow after its hold")
     r.oracle.check(self, "mixed")
 
+  def test_the_same_limit_from_another_source_takes_its_own_hold(self):
+    """Review equal-source blocker: a car 75 that may only cap, then a map 75 numerically equal to it. The map's
+    (source, value) is a new candidate: the raise to 86.25 comes after its own 2 s hold, not at once."""
+    r = self.planner(MIXED)
+    car = r.run(100, 75, selection=30., source=LimitSource.car)
+    self.assertEqual(max(car), 30., "a car-sourced 75 raised a 30 selection")
+    targets = r.run(45, 75, every=1, source=LimitSource.map)
+    self.assertEqual(targets[:40], [30.] * 40, "the map's 75 inherited the car's hold")
+    self.assertAlmostEqual(targets[40], 86.25, delta=EPS, msg="the map's 75 did not apply after its own hold")
+    self.assertAlmostEqual(targets[-1], 86.25, delta=EPS)
+    r.oracle.check(self, "car 75 then map 75")
+
+  def test_a_map_limit_lost_to_an_equal_car_limit_keeps_its_grace_then_the_car_only_lowers(self):
+    """The reverse: a held map 75 raising a 30 selection, then the map loses its limit while the car
+    reports the same 75. The map's 75 stays through its fixed 2 s grace; the car's 75, after its own
+    hold, may only lower, so the selection stands. With a selection of 90 the car's 75 caps at 86.25."""
+    for selection, after in ((30., 30.), (90., 86.25)):
+      with self.subTest(selection=selection):
+        r = self.planner(MIXED)
+        self.assertAlmostEqual(r.run(100, 75, selection=selection)[-1], 86.25, delta=EPS)
+        r.publish(75, source=LimitSource.car)
+        self.assertAlmostEqual(r.run(60, 75)[-1], 86.25, delta=EPS)
+        r.publish(0, source=LimitSource.map)  # the map loses its limit: the car's equal 75 is selected
+        targets = r.run(100, 75, every=1, source=LimitSource.car)
+        self.assertEqual(targets[:40], [86.25] * 40, "the map's 75 did not keep its grace when the car's 75 took over")
+        self.assertAlmostEqual(targets[-1], after, delta=EPS, msg="the car's 75 did not end lowering-only")
+        self.assertLessEqual(max(targets[40:]), max(after, 86.25) + EPS)
+        r.oracle.check(self, f"map 75 then car 75 at {selection:.0f}")
+
   def test_wall_rewind(self):
     """A backward wall-clock step onto the old file's modification time revives nothing."""
     r = self.bridge()
@@ -631,11 +660,15 @@ class TestRandomizedSequences(unittest.TestCase):
 
   def segments(self, rng, frames):
     """(length, value, valid, every, engaged, selection, gps, forced, jump) per segment, summing to frames."""
-    left = frames
+    left, previous = frames, None
     while left > 0:
       length = min(left, rng.choice([1, 2, 5, 11, 20, 30, 41, 45, 60, 100]))
       left -= length
-      yield {"length": length, "value": rng.choice(VALUES + (0.,)) if rng.random() < 0.1 else rng.choice(VALUES), "valid": rng.random() < 0.8,
+      value = rng.choice(VALUES + (0.,)) if rng.random() < 0.1 else rng.choice(VALUES)
+      if previous is not None and rng.random() < 0.3:
+        value = previous  # the same limit again: in the mixed rig, often from the other source
+      previous = value
+      yield {"length": length, "value": value, "valid": rng.random() < 0.8,
              "every": rng.choice([1, 20, 20, 25, 35]), "engaged": rng.random() < 0.85,
              "selection": rng.choice(SELECTIONS) if rng.random() < 0.3 else None, "gps": rng.random() < 0.9, "forced": rng.random() < 0.03,
              "jump": rng.choice([0., 0., 0., 0., 3., 10., 700.]) if rng.random() < 0.08 else 0.,
