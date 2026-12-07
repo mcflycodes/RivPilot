@@ -489,47 +489,30 @@ jobs:
           sudo find "${RUNNER_TEMP}/opbuild" -mindepth 1 -delete 2>/dev/null || true
           df -h /
 
-      - name: Upload Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: prebuilt
-          path: prebuilt.tar.gz
-  publish:
-    needs: [ build ]
-    runs-on: ubuntu-24.04
-    concurrency:
-      group: publish-arm-${{ github.event.inputs.source_branch || github.ref_name }}
-      cancel-in-progress: true
-    steps:
-      - name: Download build artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: prebuilt
-
-      - name: Untar prebuilt
-        run: |
-          mkdir -p ${{ env.OUTPUT_DIR }}
-          tar xzf prebuilt.tar.gz -C ${{ env.OUTPUT_DIR }}
-
-      - name: Configure Git
-        run: |
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git config --global user.name "github-actions[bot]"
-
-      - name: Publish prebuilt (upcoming/<x> -> upcoming/<x>-pre, <tier>-src -> <tier>)
+      # watteva fork: publish from this job instead of a second one. The build leaves the finished tree
+      # in OUTPUT_DIR, so nothing is uploaded as an artifact: the 1.2 GB prebuilt.tar.gz hand-off to a
+      # separate publish job does not fit the 500 MB of Actions storage a private repository gets on
+      # GitHub Free. The script below is upstream's publish step, reading this job's step outputs.
+      - name: Publish prebuilt (upcoming/<x> -> upcoming/<x>-pre, <tier>-src -> <tier>, other -> <x>-prebuilt)
         env:
           SRC: ${{ github.event.inputs.source_branch || github.ref_name }}
           REPO: ${{ github.repository }}
-          SOURCE_SHA: ${{ needs.build.outputs.source_sha }}
+          SOURCE_SHA: ${{ steps.meta.outputs.sha }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
+          rm -f "${GITHUB_WORKSPACE}/prebuilt.tar.gz"   # the same tree is already unpacked in OUTPUT_DIR
+          # the build container wrote OUTPUT_DIR as its own users; the runner user commits it
+          sudo chown -R "$(id -u):$(id -g)" "${{ env.OUTPUT_DIR }}"
+          df -h /
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git config --global user.name "github-actions[bot]"
           case "$SRC" in
             upcoming/*|main) DEV_BRANCH="${SRC}-pre" ;;
             *-src)   DEV_BRANCH="${SRC%-src}" ;;
             *)       DEV_BRANCH="${SRC}-prebuilt" ;;
           esac
-          VERSION="${{ needs.build.outputs.build_version }}"
+          VERSION="${{ steps.buildver.outputs.version }}"
           GIT_ORIGIN="https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
           echo "[-] publishing ${SRC} -> ${DEV_BRANCH} on ${REPO}"
           cd ${{ env.OUTPUT_DIR }}
