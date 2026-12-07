@@ -1,3 +1,10 @@
+> **Upstream documentation:** This page is inherited reference material, not
+> RivPilot's support, compatibility, release or contribution policy. References to
+> "we", "our", services, contacts and external sites describe the upstream project.
+> They do not promise support for RivPilot or establish validation of this fork.
+> For RivPilot, use the [project README](../../README.md),
+> [contribution guide](../../CONTRIBUTING.md) and [security policy](../../SECURITY.md).
+
 # connect to a comma 3X or comma four
 
 A comma device is a normal [Linux](https://github.com/commaai/agnos-builder) computer that exposes [SSH](https://wiki.archlinux.org/title/Secure_Shell) and a [serial console](https://wiki.archlinux.org/title/Working_with_the_serial_console).

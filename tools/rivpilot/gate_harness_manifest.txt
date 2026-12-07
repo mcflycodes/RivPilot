@@ -15,5 +15,5 @@ missing  tools/rivpilot/gate_runner/__init__.py
 58e54335938c5b7eb10adc57b8d76c576dd131f9ec465862bff940ed609746d4  tools/rivpilot/gate_selftest.py
 3a10ed1c09faa0680ffe38d335e7a604ffc8312789f58e7af40ff4d7f467cec3  tools/rivpilot/gates.py
 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  tools/rivpilot/tests/__init__.py
-df9260e17b8638701d6e44b6fab3f97febd9fd749b4b3174c68747600c00ac28  tools/rivpilot/tests/host_env.py
+08db53814aae9d14a87d3e5b8f1e43bf3043254e30d0bba1a7ee74e5f9ca587a  tools/rivpilot/tests/host_env.py
 missing  tools/rivpilot/tests/host_env/__init__.py

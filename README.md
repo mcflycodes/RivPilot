@@ -127,6 +127,19 @@ comma.ai, sunnypilot or AdventurePilot. All trademarks belong to their owners.
 The software is provided without warranty under its licenses; use is at your own risk.
 Read [DISCLAIMER.md](DISCLAIMER.md) for the complete project disclaimer.
 
+### Upstream indemnification and alpha-quality notice
+
+The following text is reproduced verbatim from AdventurePilot's `README.md` at
+[`9cc2eac2f`](https://github.com/AdventurePilotDev/AdventurePilot/blob/9cc2eac2f/README.md),
+which attributes it to comma.ai's original openpilot notice. It is retained here for
+RivPilot; the named indemnified parties and wording are unchanged.
+
+> Any user of this software shall indemnify and hold harmless Comma.ai, Inc. and its directors, officers, employees, agents, stockholders, affiliates, subcontractors and customers from and against all allegations, claims, actions, suits, demands, damages, liabilities, obligations, losses, settlements, judgments, costs and expenses (including without limitation attorneys’ fees and costs) which arise out of, relate to or result from any use of this software by user.
+>
+> **THIS IS ALPHA QUALITY SOFTWARE FOR RESEARCH PURPOSES ONLY. THIS IS NOT A PRODUCT.
+> YOU ARE RESPONSIBLE FOR COMPLYING WITH LOCAL LAWS AND REGULATIONS.
+> NO WARRANTY EXPRESSED OR IMPLIED.**
+
 Thanks to comma.ai, sunnypilot, AdventurePilot and their contributors for the underlying
 work. Map tooling uses [OpenStreetMap](https://www.openstreetmap.org/copyright) data,
 © OpenStreetMap contributors, subject to the ODbL. Model and dataset licenses remain

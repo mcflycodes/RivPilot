@@ -1,3 +1,12 @@
+> **Upstream documentation:** This page is inherited reference material, not
+> RivPilot's support, compatibility, release or contribution policy. References to
+> "we", "our", services, contacts and external sites describe the upstream project.
+> They do not promise support for RivPilot or establish validation of this fork.
+> For RivPilot, use the [project README](https://github.com/mcflycodes/RivPilot/blob/main/README.md),
+> [contribution guide](https://github.com/mcflycodes/RivPilot/blob/main/CONTRIBUTING.md) and [security policy](https://github.com/mcflycodes/RivPilot/blob/main/SECURITY.md).
+> Upstream safety standards, test claims and vehicle lists are not a certification
+> or compatibility guarantee for RivPilot. Follow the project disclaimer.
+
 # Safety
 
 openpilot is an Adaptive Cruise Control (ACC) and Automated Lane Centering (ALC) system.

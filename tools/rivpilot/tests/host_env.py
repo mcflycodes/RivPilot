@@ -1,7 +1,7 @@
 """Make the rivpilot tests importable on a build host that has not run scons.
 
-The tests exercise pure-Python decision code (driver-monitoring policy, Speed Limit Assist, the
-longitudinal planner's cruise source). Two compiled pieces sit in their import chains but are never
+The tests exercise pure-Python decision code (Speed Limit Assist and the longitudinal planner's
+cruise source). Two compiled pieces sit in their import chains but are never
 used by that code: msgq (the IPC transport behind openpilot.cereal.messaging) and libparams_c (the
 C store behind openpilot.common.params). When the compiled versions exist (on the comma, or after a
 scons build) they are used unchanged; when they are missing, this module puts stand-ins in place:
