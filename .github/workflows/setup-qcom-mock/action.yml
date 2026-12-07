@@ -55,7 +55,7 @@ runs:
           --commit-message "qcom compiler parity passed: $KEY" || echo "::warning::could not record the pass, the next build checks again"
 
     - name: Kernels compiled by earlier builds
-      uses: actions/cache@v4
+      uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
       with:
         path: ~/.cache/tinygrad/cache.db
         key: qcom-kernels-${{ steps.compiler.outputs.key }}-${{ github.run_id }}

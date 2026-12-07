@@ -8,6 +8,10 @@ env:
   GIT_CONFIG_KEY_0: lfs.fetchexclude
   GIT_CONFIG_VALUE_0: openpilot/selfdrive/modeld/models/big_driving_tinygrad.pkl
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -15,11 +19,12 @@ jobs:
   plain-artifact:
     name: Plain artifact round trip and pickle converter
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       PYTHONPATH: ${{ github.workspace }}/tinygrad_repo:${{ github.workspace }}
       TINYGRAD_TESTS: 1
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - run: ./tools/op.sh setup
       - name: Build openpilot
         run: scons -j$(nproc)
@@ -66,11 +71,12 @@ jobs:
 
   generate-matrix:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     outputs:
       chestnut: ${{ steps.set-matrix.outputs.chestnut }}
       qcom: ${{ steps.set-matrix.outputs.qcom }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Fetch and Parse json
         id: set-matrix
         run: |
@@ -100,12 +106,13 @@ jobs:
     name: Mock parity ${{ matrix.artifact.file_name }}
     needs: generate-matrix
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         artifact: ${{ fromJson(needs.generate-matrix.outputs.chestnut) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           submodules: true
       - uses: ./.github/workflows/setup-amd-mock
@@ -132,15 +139,16 @@ jobs:
     name: QCOM mock parity ${{ matrix.artifact.file_name }}
     needs: generate-matrix
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         artifact: ${{ fromJson(needs.generate-matrix.outputs.qcom) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           submodules: true
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - run: python3 -m pip install -q numpy tinymesa==25.2.7.2

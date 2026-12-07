@@ -83,7 +83,7 @@ jobs:
       # rivpilot fork: the gated commit, not a moving branch name. Full history, so the gates' ruff step can find
       # the merge-base with upstream; the build deletes the workspace source (and its .git) once it has copied it.
       - name: Checkout the gated commit (submodules + LFS)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           submodules: recursive
           fetch-depth: 0
@@ -106,7 +106,7 @@ jobs:
       # rivpilot fork: the same gates the README documents, on this exact checkout, before anything is built. A
       # dispatcher runs them locally first; this run repeats them so that what is published is what passed.
       - name: Install uv for the gates
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@6b9c6063abd6010835644d4c2e1bef4cf5cd0fca # v6.0.1
 
       - name: Gates on the gated commit
         id: gates
@@ -135,7 +135,7 @@ jobs:
           echo "AGNOS system image: $URL"
 
       - name: Cache AGNOS .xz (restore)
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: /tmp/agnos/system.img.xz
           key: agnos-xz-${{ steps.agnos.outputs.hash }}
@@ -160,7 +160,7 @@ jobs:
       - name: Save AGNOS .xz cache (fresh download only)
         if: steps.agnosdl.outputs.dl == '1'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: /tmp/agnos/system.img.xz
           key: agnos-xz-${{ steps.agnos.outputs.hash }}
@@ -215,7 +215,7 @@ jobs:
           '
 
       - name: Cache SCons
-        uses: actions/cache@v4
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ env.SCONS_CACHE_DIR }}
           key: scons-${{ runner.os }}-${{ runner.arch }}-${{ env.SOURCE_BRANCH }}-${{ github.sha }}
@@ -224,7 +224,7 @@ jobs:
             scons-${{ runner.os }}-${{ runner.arch }}
 
       - name: Cache tinygrad
-        uses: actions/cache@v4
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/cache
           key: tgrad-${{ runner.arch }}-${{ env.SOURCE_BRANCH }}-${{ env.AGNOS_HASH }}-${{ github.sha }}
@@ -237,7 +237,7 @@ jobs:
         run: echo "lockhash=$(git hash-object uv.lock)" >> "$GITHUB_OUTPUT"
 
       - name: Cache venv
-        uses: actions/cache@v4
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/venv
           key: venv-${{ runner.arch }}-${{ env.SOURCE_BRANCH }}-${{ env.AGNOS_HASH }}-${{ steps.venvkey.outputs.lockhash }}
