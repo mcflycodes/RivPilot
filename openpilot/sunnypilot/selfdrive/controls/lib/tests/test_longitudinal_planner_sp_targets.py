@@ -74,6 +74,7 @@ def _targets(v_ego, a_ego, v_cruise, vision=None, scc_map=None, curve=None, gove
   planner.events_sp = SimpleNamespace(clear=lambda: None)
   planner.resolver = FakeResolver()
   planner.sla = FakeSource()
+  planner.sla.is_active = False  # inactive SLA; the cruise source reads it (sla-follows)
   planner.scc = FakeSCC(vision or FakeSource(), scc_map or FakeSource(),
                         curve or FakeSource(), governor or FakeGovernor())
   planner.source = LongitudinalPlanSource.cruise
