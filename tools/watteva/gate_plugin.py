@@ -5,7 +5,16 @@ to write. Records every collected test, collection errors, and one entry per tes
 teardown, and each unittest subTest) with its outcome, the exception type of a failure, and the source
 line and file:line it failed on. It also records how the run ended: whether the test loop finished,
 and any interruption (KeyboardInterrupt, pytest.exit, a stop request), whatever exit status it chose.
-The file is written from pytest_sessionfinish, so a run that died before finishing leaves no file.
+
+The file is written last: by a wrapper around pytest_unconfigure, after every pytest_sessionfinish and
+pytest_unconfigure hook has returned. The wrappers belong to a Finalizer registered after the test
+loop, so they stay outside every hook a conftest or plugin registered during collection (pluggy calls
+the last-registered tryfirst wrapper first). A pytest.exit or exception from a later hook used to
+find the results already published as a clean run (with an exit code equal to pytest's own, nothing
+was left for the gate to notice); now it is recorded as an interruption, "finalized" stays false, and
+the file is written anyway so the gate can say why. A run that died before the end leaves no file,
+and so does one interrupted before its test loop (nothing registered the Finalizer): both fail the
+gate as runs that wrote no results.
 """
 import json
 import os
@@ -55,11 +64,18 @@ class Recorder:
     self.reports = []
     self.loop_finished = False
     self.interruptions = []
+    self.exitstatus = None  # pytest's own, as handed to pytest_sessionfinish
+    self.finalized = False  # every sessionfinish and unconfigure hook returned normally
 
   @pytest.hookimpl(wrapper=True)
   def pytest_runtestloop(self, session):
+    try:
+      result = yield
+    finally:
+      # after the loop, so after every conftest and plugin collection loaded: the Finalizer's wrappers
+      # are then the outermost around pytest_sessionfinish and pytest_unconfigure
+      session.config.pluginmanager.register(Finalizer(self), "watteva-gate-finalizer")
     # reached only if the loop returned instead of raising (KeyboardInterrupt, pytest.exit, ...)
-    result = yield
     self.loop_finished = True
     if session.shouldstop:
       self.interruptions.append(f"stop requested: {session.shouldstop}")
@@ -103,16 +119,59 @@ class Recorder:
       "failing_location": site_loc if report.failed else "",
     })
 
-  def pytest_sessionfinish(self, session, exitstatus):
+  def write(self):
     with open(self.path, "w") as f:
       json.dump({
-        "exitstatus": int(exitstatus),
+        "exitstatus": self.exitstatus,
+        "finalized": self.finalized,
         "loop_finished": self.loop_finished,
         "interruptions": self.interruptions,
         "collected": self.collected,
         "collect_errors": self.collect_errors,
         "reports": self.reports,
       }, f, indent=1)
+
+
+def describe_abort(exc):
+  msg = getattr(exc, "msg", None) or str(exc)
+  code = getattr(exc, "returncode", None)
+  code_text = f" (returncode={code})" if code is not None else ""
+  return f"{type(exc).__name__}: {msg}{code_text}"
+
+
+class Finalizer:
+  """Registered by the Recorder after the test loop; publishes the results only once every other
+  pytest_sessionfinish and pytest_unconfigure hook has returned. An exit or exception from one of them
+  is recorded as an interruption and the results are written unfinalized, then it is re-raised."""
+
+  def __init__(self, recorder):
+    self.recorder = recorder
+    self.aborted = False
+
+  def abort(self, hook, exc):
+    self.aborted = True
+    self.recorder.interruptions.append(f"{hook} aborted by {describe_abort(exc)}")
+    self.recorder.write()
+
+  @pytest.hookimpl(wrapper=True, tryfirst=True)
+  def pytest_sessionfinish(self, session, exitstatus):
+    self.recorder.exitstatus = int(exitstatus)
+    try:
+      return (yield)
+    except BaseException as e:
+      self.abort("pytest_sessionfinish", e)  # pytest still calls pytest_unconfigure afterwards
+      raise
+
+  @pytest.hookimpl(wrapper=True, tryfirst=True)
+  def pytest_unconfigure(self, config):
+    try:
+      result = yield
+    except BaseException as e:
+      self.abort("pytest_unconfigure", e)
+      raise
+    self.recorder.finalized = not self.aborted
+    self.recorder.write()
+    return result
 
 
 @pytest.hookimpl(hookwrapper=True)

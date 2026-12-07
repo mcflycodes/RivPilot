@@ -45,7 +45,7 @@ git submodule update --init --depth 1 msgq_repo panda rednose_repo teleoprtc_rep
 uv sync --frozen --no-default-groups --extra testing
 ```
 
-All gates, about 25 seconds (a few seconds with `--no-selftest`):
+All gates, about 30 seconds (a few seconds with `--no-selftest`):
 
 ```bash
 uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/watteva/gates.py
@@ -56,9 +56,13 @@ Every test runs under pytest (9 or newer, pinned to 9.2.0 here) with a small rec
 kept only for diagnosis. A run counts only if pytest exits normally (status 0 or 1), wrote its
 results, agrees with them about the exit status, had no collection errors, finished its test loop
 with no interruption recorded (KeyboardInterrupt, `pytest.exit` with any exit code, a stop request),
-and every collected test has exactly one setup, call and teardown report (no call when setup did not
-pass). An interrupted, crashed or killed runner fails the gate, including one cut off in the last
-test's teardown with exit status 1.
+ran every `pytest_sessionfinish` and `pytest_unconfigure` hook to the end, and every collected test
+has exactly one setup, call and teardown report (no call when setup did not pass). An interrupted,
+crashed or killed runner fails the gate, including one cut off in the last test's teardown with exit
+status 1. The results are written last, by a wrapper registered after the test loop so that it sits
+outside every hook the tree's conftests and plugins add: a `pytest.exit` or exception from one of
+those hooks, whatever exit code it chooses, is recorded as an interruption before the results are
+written, so it can no longer slip past as a clean run.
 
 What must be collected and what may fail is listed in `gate-inventory.json`, not inferred from the
 run:

@@ -15,13 +15,15 @@ Gates, in order (all must pass):
             another line or an unexpected pass fails the gate)
   selftest  gate_selftest.py: copies of the tree with injected faults (a renamed test file, all tests
             skipped, an error in place of an expected assertion failure, an interrupted run, pytest.exit
-            in the last test's teardown, a run killed before it finished, an expected assertion
+            in the last test's teardown, a run killed before it finished, pytest.exit or an exception
+            from a later pytest_sessionfinish or pytest_unconfigure hook, an expected assertion
             extended or moved, a lost patch) must each fail these gates
 
 Tests run under pytest (unittest and pytest styles) with tools/watteva/gate_plugin.py writing
 structured results; a run counts only if pytest finished normally (exit status 0 or 1, results
-written, status matching the process's, the test loop finished with no interruption, and every
-collected test has a complete setup/call/teardown report). Modules that need code this host cannot build are left out
+written, status matching the process's, the test loop finished with no interruption, every
+session-finish and unconfigure hook returned, and every collected test has a complete
+setup/call/teardown report). Modules that need code this host cannot build are left out
 by name in NEEDS_SCONS. `--print-inventory` prints what is collected now, for updating the inventory
 after an upstream merge (an inventory change needs review like a code change).
 """
@@ -74,6 +76,8 @@ class Run:
       out.append(f"pytest was interrupted ({why}): the run did not complete normally")
     if not self.results["loop_finished"]:
       out.append("pytest's test loop did not finish: the run did not complete normally")
+    if not self.results.get("finalized"):
+      out.append("pytest's session-finish and unconfigure hooks did not all return: the run did not complete normally")
     incomplete = self.incomplete()
     if incomplete:
       shown = ", ".join(f"{n} ({p})" for n, p in incomplete[:3])

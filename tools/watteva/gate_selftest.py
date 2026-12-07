@@ -42,7 +42,49 @@ def _selftest_abort_in_last_teardown(request):
     pytest.exit("aborted", returncode=1)
 """
 
+# A pytest_sessionfinish hook that runs after the recorder's used to see results already published
+# with loop_finished=true and no interruption; a pytest.exit with pytest's own exit status left nothing
+# for the gate to notice (reviewer finding N5). The recorder now publishes only after the whole
+# sessionfinish chain returned, and records an exit or exception from it as an interruption.
+SESSIONFINISH_EXIT_CONFTEST = """import pytest
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session, exitstatus):
+  pytest.exit("aborted during session cleanup", returncode={returncode})
+"""
+
+SESSIONFINISH_RAISE_CONFTEST = """import pytest
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session, exitstatus):
+  raise RuntimeError("selftest: session cleanup failed")
+"""
+
+# a wrapper registered after the recorder's plugin runs outside it; the recorder registers its own
+# finalizer after the test loop so that it stays the outermost
+SESSIONFINISH_OUTER_WRAPPER_EXIT_CONFTEST = """import pytest
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_sessionfinish(session, exitstatus):
+  result = yield
+  pytest.exit("aborted after session finish", returncode=int(exitstatus))
+  return result
+"""
+
+# pytest.exit from pytest_unconfigure is not caught by pytest's session wrapper: it escapes as an
+# unhandled exception, so the process exits 1 like a run with failing tests
+UNCONFIGURE_EXIT_CONFTEST = """import pytest
+
+
+def pytest_unconfigure(config):
+  pytest.exit("aborted during unconfigure", returncode=1)
+"""
+
 LAST_UPSTREAM_DIR = "openpilot/sunnypilot/selfdrive/controls/lib/tests"  # holds the last module the upstream gate runs
+SESSION_CONFTEST_DIR = {"patches": "tools/watteva/tests", "upstream": "openpilot/selfdrive/monitoring"}
 
 
 class Broken(Exception):
@@ -78,6 +120,12 @@ def abort_in_last_teardown(tree, folder):
   new_file(tree, f"{folder}/conftest.py", ABORT_LAST_TEARDOWN_CONFTEST)
 
 
+def session_conftest(tree, gate, text):
+  """A conftest in a folder the gate collects, so pytest loads it during collection: after the
+  recorder's plugin was registered, like any plugin a test tree brings along."""
+  new_file(tree, f"{SESSION_CONFTEST_DIR[gate]}/conftest.py", text)
+
+
 
 
 # (name, gate, fault, text the gate's problems must contain)
@@ -104,6 +152,26 @@ CASES = [
    lambda t: edit(t, PLANNER_TEST, "  planner.sla.is_active = False  # inactive SLA; the cruise source reads it (sla-follows)\n", ""),
    "NEW ERROR"),
 ]
+# session-finalization faults (N5), each against both test gates: an abort after the tests ran must
+# be rejected whatever exit status it chooses, and however the finalization hook chain is left
+for _gate in ("patches", "upstream"):
+  CASES += [
+    (f"pytest.exit(returncode=0) from a later sessionfinish hook ({_gate})", _gate,
+     lambda t, g=_gate: session_conftest(t, g, SESSIONFINISH_EXIT_CONFTEST.format(returncode="0")),
+     "pytest_sessionfinish aborted"),
+    (f"pytest.exit with pytest's own exit status from a later sessionfinish hook ({_gate})", _gate,
+     lambda t, g=_gate: session_conftest(t, g, SESSIONFINISH_EXIT_CONFTEST.format(returncode="int(exitstatus)")),
+     "pytest_sessionfinish aborted"),
+    (f"sessionfinish hook raises ({_gate})", _gate,
+     lambda t, g=_gate: session_conftest(t, g, SESSIONFINISH_RAISE_CONFTEST),
+     "pytest_sessionfinish aborted"),
+    (f"pytest.exit from a sessionfinish wrapper registered after the recorder ({_gate})", _gate,
+     lambda t, g=_gate: session_conftest(t, g, SESSIONFINISH_OUTER_WRAPPER_EXIT_CONFTEST),
+     "pytest_sessionfinish aborted"),
+    (f"pytest.exit from pytest_unconfigure ({_gate})", _gate,
+     lambda t, g=_gate: session_conftest(t, g, UNCONFIGURE_EXIT_CONFTEST),
+     "pytest_unconfigure aborted"),
+  ]
 
 
 def make_tree(root, dest):
