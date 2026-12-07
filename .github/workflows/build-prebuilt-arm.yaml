@@ -1,7 +1,7 @@
 name: Build Prebuilt (ARM)
 
-# RivPilot release builds are dispatched manually with a reviewed source SHA on rivpilot.
-# The existing publisher generates rivpilot-staging; a build is a deployment.
+# RivPilot release builds are dispatched manually with a reviewed source SHA on main.
+# The existing publisher generates rivpilot-staging; promotion is a separate approved operation.
 #
 # The build runs inside a container imported from the AGNOS system image pinned by the BUILT
 # branch (openpilot/common/hardware/comma/agnos.json) -- i.e. the exact rootfs the device runs.
@@ -28,22 +28,15 @@ name: Build Prebuilt (ARM)
 on:
   workflow_dispatch:
     inputs:
-      source_branch:
-        description: "Release source branch; publishes rivpilot-staging"
-        required: true
-        type: choice
-        options:
-          - main
-        default: main
       source_sha:
-        description: "rivpilot fork: the full 40-hex commit the gates passed on; the run checks out, gates, builds and publishes exactly this commit, which must be on source_branch"
+        description: "rivpilot fork: the full 40-hex commit the gates passed on; the run checks out, gates, builds and publishes exactly this commit, which must be on main with successful push CI"
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
-  SOURCE_BRANCH: ${{ github.event.inputs.source_branch || github.ref_name }}
+  SOURCE_BRANCH: main
   # rivpilot fork: the immutable commit named at manual dispatch
   GATED_SHA: ${{ github.event.inputs.source_sha }}
   BUILD_DIR: "/data/openpilot"  # MUST equal the device's runtime path (RUNPATH)
@@ -54,9 +47,15 @@ env:
 
 jobs:
   build:
+    name: Build staging prebuilt
+    if: github.ref == 'refs/heads/main' && github.repository == 'mcflycodes/RivPilot'
+    permissions:
+      contents: write
+      actions: read
+    timeout-minutes: 120
     runs-on: ubuntu-24.04-arm
     concurrency:
-      group: build-arm-${{ github.event.inputs.source_branch || github.ref_name }}
+      group: rivpilot-staging-writer
       cancel-in-progress: false
     outputs:
       source_sha: ${{ steps.meta.outputs.sha }}
@@ -88,6 +87,7 @@ jobs:
           submodules: recursive
           fetch-depth: 0
           ref: ${{ env.GATED_SHA }}
+          persist-credentials: false
 
       - name: LFS pull (guarantee real bytes, not pointers)
         run: git lfs pull
@@ -99,9 +99,15 @@ jobs:
           git fetch -q origin "${SOURCE_BRANCH}"
           git merge-base --is-ancestor "${GATED_SHA}" FETCH_HEAD \
             || { echo "::error::${GATED_SHA} is not on ${SOURCE_BRANCH}; the prebuilt would carry that branch's name"; exit 1; }
+          cp tools/rivpilot/release/release.py "${RUNNER_TEMP}/release.py"
           cp tools/rivpilot/publish-guard.sh "${RUNNER_TEMP}/publish-guard.sh"   # the build deletes the workspace source
           echo "sha=${GATED_SHA}" >> "$GITHUB_OUTPUT"
           df -h /
+
+      - name: Require successful main push CI for this exact source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 "${RUNNER_TEMP}/release.py" check-ci "${GATED_SHA}" >> "$GITHUB_ENV"
 
       # rivpilot fork: the same gates the README documents, on this exact checkout, before anything is built. A
       # dispatcher runs them locally first; this run repeats them so that what is published is what passed.
@@ -515,53 +521,48 @@ jobs:
           sudo find "${RUNNER_TEMP}/opbuild" -mindepth 1 -delete 2>/dev/null || true
           df -h /
 
-      # rivpilot fork: publish from this job instead of a second one. The build leaves the finished tree
-      # in OUTPUT_DIR, so nothing is uploaded as an artifact: the 1.2 GB prebuilt.tar.gz hand-off to a
-      # separate publish job adds unnecessary artifact storage and transfer.
-      # The script below is upstream's publish step, reading this job's step outputs.
-      - name: Publish prebuilt (upcoming/<x> -> upcoming/<x>-pre, <tier>-src -> <tier>, other -> <x>-prebuilt)
+      - name: Publish candidate only to rivpilot-staging
         env:
-          SRC: ${{ github.event.inputs.source_branch || github.ref_name }}
-          REPO: ${{ github.repository }}
           SOURCE_SHA: ${{ steps.meta.outputs.sha }}
           GATES_SHA: ${{ steps.gates.outputs.sha }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -e
-          # rivpilot fork: refuse unless the commit checked out, the commit the gates ran on and the gated commit are one
+          set -euo pipefail
           "${RUNNER_TEMP}/publish-guard.sh" same "${GATED_SHA}" "${SOURCE_SHA}" "${GATES_SHA}"
-          rm -f "${GITHUB_WORKSPACE}/prebuilt.tar.gz"   # the same tree is already unpacked in OUTPUT_DIR
-          # the build container wrote OUTPUT_DIR as its own users; the runner user commits it
-          sudo chown -R "$(id -u):$(id -g)" "${{ env.OUTPUT_DIR }}"
-          df -h /
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git config --global user.name "github-actions[bot]"
-          case "$SRC" in
-            upcoming/*|main) DEV_BRANCH="${SRC}-pre" ;;
-            *-src)   DEV_BRANCH="${SRC%-src}" ;;
-            *)       DEV_BRANCH="${SRC}-prebuilt" ;;
-          esac
-          VERSION="${{ steps.buildver.outputs.version }}"
-          GIT_ORIGIN="https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
-          echo "[-] publishing ${SRC} -> ${DEV_BRANCH} on ${REPO}"
-          cd ${{ env.OUTPUT_DIR }}
-          # LFS safety (belt + suspenders): no .gitattributes => `git add` cannot re-pointerize.
+          # Refuse publication if a newer CI attempt failed during the build.
+          python3 "${RUNNER_TEMP}/release.py" check-ci "${GATED_SHA}" > "$RUNNER_TEMP/ci-verified.env"
+          source "$RUNNER_TEMP/ci-verified.env"
+          export CI_RUN_ID CI_RUN_URL
+          rm -f "${GITHUB_WORKSPACE}/prebuilt.tar.gz"
+          sudo chown -R "$(id -u):$(id -g)" "${OUTPUT_DIR}"
+          cd "${OUTPUT_DIR}"
           find . -name .gitattributes -delete
-          # Final pre-commit guard (anchored to the pointer's `version` first line; see 3X workflow).
           if grep -rlIE "^version https://git-lfs\.github\.com/spec/v1" . > /tmp/lfs_ptrs.txt; then
             echo "::error::LFS pointer stubs present at publish time:"; cat /tmp/lfs_ptrs.txt; exit 1
           fi
           git init -q
-          git remote add origin "$GIT_ORIGIN"
-          git fetch -q origin "$DEV_BRANCH" \
-            || (git checkout -b "$DEV_BRANCH" && git commit -q --allow-empty -m "initial prebuilt" && git push -u origin "$DEV_BRANCH")
+          git config user.name mcflycodes
+          git config user.email 339847886+mcflycodes@users.noreply.github.com
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          gh auth setup-git
+          old=$(git ls-remote origin refs/heads/rivpilot-staging | cut -f1)
           git add -f .
-          DATETIME=$(date '+%Y-%m-%dT%H:%M:%S')
-          git commit -q -a -m "prebuilt v${VERSION}
-          source branch: ${SRC}
-          date: ${DATETIME}
-          source commit: ${SOURCE_SHA}
-          gated commit: ${GATED_SHA}
-          "
-          git branch -M "$DEV_BRANCH"
-          git push -f origin "$DEV_BRANCH"
+          python3 "${RUNNER_TEMP}/release.py" manifest .
+          git add -f rivpilot-manifest.json
+          git commit -qm "RivPilot staging prebuilt
+          source_sha: ${GATED_SHA}
+          ci_run_url: ${CI_RUN_URL}
+          build_run_url: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          sha=$(git rev-parse HEAD)
+          mkdir -p "$RUNNER_TEMP/staging-provenance"
+          python3 "${RUNNER_TEMP}/release.py" receipt "$sha" > "$RUNNER_TEMP/staging-provenance/receipt.json"
+          git push --force-with-lease="refs/heads/rivpilot-staging:$old" origin HEAD:refs/heads/rivpilot-staging
+          echo "Staging prebuilt: $sha" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Store immutable staging provenance receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: staging-provenance
+          path: ${{ runner.temp }}/staging-provenance/receipt.json
+          if-no-files-found: error
+          retention-days: 90
