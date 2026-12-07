@@ -12,12 +12,13 @@ import zlib
 from collections import defaultdict
 from itertools import pairwise
 from pathlib import Path
+from typing import NamedTuple
 
 import osmium
 import osmium.io
 import osmium.osm
 
-from .lookup import CELL, E7, EDGE_RECORD, SCHEMA_VERSION, local_xy
+from .lookup import CELL, E7, EDGE_RECORD, SCHEMA_VERSION, STOP_KINDS, VEHICLE_KINDS, local_xy
 
 ROAD_TYPES = frozenset(
   {
@@ -60,11 +61,31 @@ CONTROL_TAGS = (
 # Four cells of padding give at least 291 m east-west over the target states.
 PADDING = range(-4, 5)
 BATCH_SIZE = 8192
+CARDINALS = {name: index * 22.5 for index, name in enumerate("N NNE NE ENE E ESE SE SSE S SSW SW WSW W WNW NW NNW".split())} | {
+  "north": 0.0,
+  "east": 90.0,
+  "south": 180.0,
+  "west": 270.0,
+}
+SIGNAL_TYPES = {
+  "signal": "signal",
+  "traffic_lights": "signal",
+  "secondary": "signal",
+  "blinker": "flashing",
+  "blink_mode": "flashing",
+  "stop": "flashing",
+  "ramp_meter": "ramp_meter",
+  "level_crossing": "level_crossing",
+  "emergency": "emergency",
+  "pedestrian_crossing": "signalized_crossing",
+  "cyclist_crossing": "signalized_crossing",
+  "hawk": "signalized_crossing",
+}
 
 COMMON_SCHEMA = """
 CREATE TABLE way(id INTEGER PRIMARY KEY, highway TEXT NOT NULL, name TEXT NOT NULL, ref TEXT NOT NULL, directions INTEGER NOT NULL);
 CREATE TABLE control(id INTEGER PRIMARY KEY, lat INTEGER NOT NULL, lon INTEGER NOT NULL, kind TEXT NOT NULL,
-                     direction TEXT NOT NULL, direction_way INTEGER, tags TEXT NOT NULL);
+                     direction TEXT NOT NULL, direction_way INTEGER, tags TEXT NOT NULL, duplicate_of INTEGER);
 CREATE TABLE control_way(control INTEGER NOT NULL, way INTEGER NOT NULL, PRIMARY KEY (control, way)) WITHOUT ROWID;
 CREATE TABLE bounds(min_lon INTEGER NOT NULL, max_lon INTEGER NOT NULL, min_lat INTEGER NOT NULL, max_lat INTEGER NOT NULL);
 CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -103,9 +124,11 @@ def _kind(tags: dict[str, str]) -> str | None:
       return "pedestrian_or_cycle_signal"
     if tags.get("motor_vehicle", tags.get("vehicle")) == "no":
       return "pedestrian_or_cycle_signal"
-    return "signal"
+    return SIGNAL_TYPES.get(tags.get("traffic_signals", "signal"), "other_signal")
   if highway == "crossing" and (tags.get("crossing") == "traffic_signals" or tags.get("crossing:signals") == "yes"):
-    return "pedestrian_crossing"
+    if tags.get("motor_vehicle", tags.get("vehicle")) == "no" or tags.get("crossing:signals") == "no":
+      return "pedestrian_or_cycle_signal"
+    return "signalized_crossing"
   return "give_way" if highway == "give_way" else None
 
 
@@ -124,7 +147,7 @@ class _Controls(osmium.SimpleHandler):
       return
     lat, lon = node.location.y, node.location.x
     self.points[node.id] = lat, lon, kind, tags
-    if kind in ("signal", "stop", "all_way_stop"):
+    if kind in VEHICLE_KINDS:
       x, y = lon // CELL, lat // CELL
       self.cells.update((x + dx, y + dy) for dx in PADDING for dy in PADDING)
 
@@ -195,44 +218,85 @@ class _Roads(osmium.SimpleHandler):
     self.edges.clear()
 
 
-def _legs(db: sqlite3.Connection, node: int) -> list[tuple[int, int, float, bool]]:
+class Leg(NamedTuple):
+  way: int
+  node: int
+  length: float
+  forward: bool
+  highway: str
+  name: str
+  ref: str
+
+
+def _legs(db: sqlite3.Connection, node: int) -> list[Leg]:
   result = []
-  for way, a, b, ax, ay, bx, by in db.execute("SELECT way, a, b, ax, ay, bx, by FROM edge WHERE a = ? OR b = ?", (node, node)):
+  rows = db.execute(
+    """SELECT e.way, e.a, e.b, e.ax, e.ay, e.bx, e.by, w.highway, w.name, w.ref
+       FROM edge e JOIN way w ON w.id = e.way WHERE e.a = ? OR e.b = ?""",
+    (node, node),
+  )
+  for way, a, b, ax, ay, bx, by, highway, name, ref in rows:
     length = math.hypot(*local_xy(bx / E7, by / E7, ax / E7, ay / E7))
-    result.append((way, b if a == node else a, length, a == node))
+    result.append(Leg(way, b if a == node else a, length, a == node, highway, name, ref))
   return result
 
 
-def _junction_distance(db: sqlite3.Connection, origin: int, way: int, toward: int, distance: float) -> float:
+def _junction(db: sqlite3.Connection, origin: int, leg: Leg, limit: float = 55) -> tuple[float, int | None]:
   previous = origin
   visited = {origin}
-  while distance <= 55 and toward not in visited:
+  toward, distance = leg.node, leg.length
+  while distance <= limit and toward not in visited:
     visited.add(toward)
     legs = _legs(db, toward)
-    if len({leg[1] for leg in legs}) >= 3:
-      return distance
-    same_way = [leg for leg in legs if leg[0] == way and leg[1] != previous]
-    if len(same_way) != 1:
+    ordinary = {candidate.node for candidate in legs if candidate.highway != "service"}
+    if len(ordinary) >= 3:
+      return distance, toward
+    continuing = [
+      candidate
+      for candidate in legs
+      if candidate.node != previous
+      and (
+        candidate.way == leg.way
+        or (
+          len(ordinary) == 2
+          and candidate.highway != "service"
+          and leg.highway != "service"
+          and ((leg.name and candidate.name == leg.name) or (leg.ref and candidate.ref == leg.ref))
+        )
+      )
+    ]
+    if len(continuing) != 1:
       break
-    _, next_node, length, _ = same_way[0]
-    previous, toward = toward, next_node
-    distance += length
-  return math.inf
+    leg = continuing[0]
+    previous, toward = toward, leg.node
+    distance += leg.length
+  return math.inf, None
 
 
 def _direction(db: sqlite3.Connection, node: int, kind: str, tags: dict[str, str], ways: set[int]) -> tuple[str, int | None]:
-  explicit = {tags[key] for key in ("direction", "traffic_signals:direction" if kind == "signal" else "stop:direction") if key in tags}
+  direction_key = "stop:direction" if tags["highway"] == "stop" else "traffic_signals:direction"
+  explicit = {tags[key].strip().casefold() for key in ("direction", direction_key) if key in tags}
   way = next(iter(ways)) if len(ways) == 1 else None
+  legs = _legs(db, node)
+  at_junction = len({leg.node for leg in legs}) >= 3
+  road_junction = len({leg.node for leg in legs if leg.highway != "service"}) >= 3
+  if at_junction and tags.get("stop") == "minor":
+    return "unknown", None
   if explicit == {"both"}:
+    if at_junction and kind in STOP_KINDS and kind != "all_way_stop":
+      return "unknown", None
     return "both", None
   if explicit in ({"forward"}, {"backward"}) and way is not None:
     return next(iter(explicit)), way
+  if len(explicit) == 1:
+    value = next(iter(explicit))
+    bearing = CARDINALS.get(value.upper(), CARDINALS.get(value))
+    if bearing is not None:
+      return f"bearing:{bearing:g}", None
   if explicit:
     return "unknown", None
 
-  legs = _legs(db, node)
-  at_junction = len({leg[1] for leg in legs}) >= 3
-  if kind == "signal" or (kind == "all_way_stop" and at_junction):
+  if kind == "signalized_crossing" or (kind == "signal" and road_junction) or (kind == "all_way_stop" and at_junction):
     return "both", None
   if (
     all(directions != 3 for (directions,) in db.execute("SELECT w.directions FROM control_way c JOIN way w ON w.id = c.way WHERE c.control = ?", (node,)))
@@ -240,10 +304,20 @@ def _direction(db: sqlite3.Connection, node: int, kind: str, tags: dict[str, str
   ):
     return "oneway", None
   if way is not None and len(legs) == 2 and not at_junction:
-    distances = sorted((_junction_distance(db, node, way, toward, length), forward) for _, toward, length, forward in legs)
+    distances = sorted((_junction(db, node, leg)[0], leg.forward) for leg in legs)
     if distances[0][0] + 15 < distances[1][0]:
       return ("inferred_forward" if distances[0][1] else "inferred_backward"), way
   return "unknown", None
+
+
+def _deduplicate_crossings(db: sqlite3.Connection) -> None:
+  for (node,) in db.execute("SELECT id FROM control WHERE kind = 'signalized_crossing' AND direction = 'both'"):
+    # The crossing must be on the same continuous corridor as one junction-centre signal.
+    junctions = {junction for leg in _legs(db, node) if (junction := _junction(db, node, leg, limit=15)[1]) is not None}
+    if len(junctions) == 1:
+      junction = junctions.pop()
+      if db.execute("SELECT 1 FROM control WHERE id = ? AND kind = 'signal' AND direction = 'both'", (junction,)).fetchone():
+        db.execute("UPDATE control SET duplicate_of = ? WHERE id = ?", (junction, node))
 
 
 def _compile(db: sqlite3.Connection, source: Path, location_index: str) -> set[tuple[int, int]]:
@@ -256,10 +330,13 @@ def _compile(db: sqlite3.Connection, source: Path, location_index: str) -> set[t
   db.executemany("INSERT INTO control_way VALUES (?, ?)", ((node, way) for node, ways in roads.control_ways.items() for way in ways))
   for node, (lat, lon, kind, tags) in controls.points.items():
     ways = roads.control_ways[node]
-    if kind in ("signal", "stop", "all_way_stop") and not ways:
+    if kind in VEHICLE_KINDS and not ways:
       kind = "off_road_" + kind
-    direction, direction_way = _direction(db, node, kind, tags, ways) if kind in ("signal", "stop", "all_way_stop") else ("unknown", None)
-    db.execute("INSERT INTO control VALUES (?, ?, ?, ?, ?, ?, ?)", (node, lat, lon, kind, direction, direction_way, json.dumps(tags, separators=(",", ":"))))
+    direction, direction_way = _direction(db, node, kind, tags, ways) if kind in VEHICLE_KINDS else ("unknown", None)
+    db.execute(
+      "INSERT INTO control VALUES (?, ?, ?, ?, ?, ?, ?, NULL)", (node, lat, lon, kind, direction, direction_way, json.dumps(tags, separators=(",", ":")))
+    )
+  _deduplicate_crossings(db)
   with osmium.io.Reader(str(source)) as reader:
     header = reader.header()
     timestamp = header.get("osmosis_replication_timestamp")
@@ -295,8 +372,7 @@ def _pack(db: sqlite3.Connection, extraction: Path, cells: set[tuple[int, int]])
       (xmin + CELL - 1, xmin, ymin + CELL - 1, ymin),
     )
     payload = b"".join(EDGE_RECORD.pack(*edge) for edge in edges)
-    if payload:
-      tiles.append((x, y, zlib.compress(payload, level=3)))
+    tiles.append((x, y, zlib.compress(payload, level=3) if payload else b""))
     if len(tiles) >= BATCH_SIZE:
       db.executemany("INSERT INTO tile VALUES (?, ?, ?)", tiles)
       tiles.clear()

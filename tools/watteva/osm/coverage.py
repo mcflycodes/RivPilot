@@ -11,17 +11,23 @@ from bisect import bisect_left
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from itertools import pairwise
 from pathlib import Path
 from typing import Literal
 
-from .lookup import Control, ControlMap, local_xy, lookup_across
+from .lookup import STOP_KINDS, Control, ControlMap, LookupStatus, local_xy, lookup_across
 
 MIN_CONFIDENCE = 0.55
 CAR_GAP_S = 0.6
 GPS_GAP_S = 3.5
 AT_SPEED_MPS = 5.0
+QUEUE_KINDS = frozenset({"signal", "signalized_crossing", "ramp_meter"})
+QUEUE_DISTANCE_M = 110
+TRIP_BOUNDARY_M = 65
+TRIP_BOUNDARIES = frozenset({"trip_start", "trip_end"})
+UNEXPLAINED = frozenset({"map_miss", "unmapped"})
+REVIEWED_ROLLING_STOP = "reviewed_private_lot_rolling_stop"
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +57,7 @@ class Approach:
   fix: Fix
   car: CarSample
   control: Control
+  status: LookupStatus = LookupStatus.CONTROL_AHEAD
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +74,8 @@ class StopRow:
   node_id: int | None = None
   distance_m: float | None = None
   confidence: float | None = None
+  control_kind: str | None = None
+  observations: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +90,16 @@ class PassRow:
   speed_mps: float
   at_speed: bool
   confidence: float
+  review: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class CrossingReview:
+  route: str
+  segment: int
+  second: float
+  node_id: int
+  outcome: str
 
 
 def _load(segments: dict[int, Path]) -> tuple[list[CarSample], list[Fix], bool, list[int]]:
@@ -226,9 +245,10 @@ def _approaches(maps: list[ControlMap], cars: list[CarSample], times: list[float
       heading = recent_heading[1]
     if heading is None:
       continue
-    control = lookup_across(maps, fix.lat, fix.lon, heading, car.speed)
-    if control is not None:
-      result.append(Approach(fix, car, control))
+    lookup = lookup_across(maps, fix.lat, fix.lon, heading, car.speed, lookahead_m=QUEUE_DISTANCE_M + 25)
+    for control in (lookup.control, lookup.next_control, lookup.excluded):
+      if control is not None:
+        result.append(Approach(fix, car, control, lookup.status))
   return result
 
 
@@ -246,8 +266,8 @@ def _classify(
     return StopRow(*args, "unmapped", "no_usable_gps")
   first = bisect_left(times, car.time - 8)
   last = bisect_left(times, car.time + 1.2)
-  controls: dict[int, tuple[float, float, Control]] = {}
-  uncertain = False
+  matched: dict[int, tuple[float, float, Control, str]] = {}
+  missed: list[tuple[float, Control, str]] = []
   for approach in approaches[first:last]:
     control = approach.control
     if approach.fix.accuracy > 12 or approach.car.continuity != car.continuity:
@@ -256,23 +276,75 @@ def _classify(
     if travel < -5 or travel > 95:
       continue
     remaining = control.distance_m - travel
-    is_signal = control.kind == "signal"
-    if not (-12 <= remaining <= (35 if is_signal else 20)):
+    signal_like = control.kind in QUEUE_KINDS
+    close_limit = 35 if signal_like else 20
+    if not -12 <= remaining <= (QUEUE_DISTANCE_M if signal_like else close_limit):
       continue
-    if control.applies is not True or control.confidence < MIN_CONFIDENCE:
-      uncertain = True
+    if approach.status is not LookupStatus.CONTROL_AHEAD or control.applies is not True or control.confidence < MIN_CONFIDENCE:
+      if remaining <= close_limit or control.applies is not False:
+        if control.applies is False:
+          reason = "opposing_control_skipped"
+        elif approach.status is LookupStatus.AMBIGUOUS_MATCH:
+          reason = "ambiguous_road_match"
+        else:
+          reason = "uncertain_direction_or_match"
+        missed.append((remaining, control, reason))
       continue
-    # A junction-centre node is often downstream of the physical stop line.
-    score = abs(remaining - (8 if is_signal else 2)) + 12 * (1 - control.confidence)
-    if control.node_id not in controls or score < controls[control.node_id][0]:
-      controls[control.node_id] = score, remaining, control
-  if not controls:
-    return StopRow(*args, "unmapped", "uncertain_direction_or_match" if uncertain else "no_mapped_approach")
-  ranked = sorted(controls.values(), key=lambda match: match[0])
-  score, remaining, best = ranked[0]
-  if any((other.kind == "signal") != (best.kind == "signal") and other_score < score + 6 for other_score, _, other in ranked[1:]):
-    return StopRow(*args, "unmapped", "conflicting_mapped_controls")
-  return StopRow(*args, best.kind, "mapped_approach", best.node_id, round(remaining, 2), round(best.confidence, 3))
+    queued = remaining > close_limit
+    classification = "queued" if queued else control.kind
+    score = abs(remaining - (8 if signal_like else 2)) + 12 * (1 - control.confidence)
+    if control.node_id not in matched or score < matched[control.node_id][0]:
+      matched[control.node_id] = score, remaining, control, classification
+  if not matched:
+    if missed:
+      remaining, control, reason = min(missed, key=lambda item: (item[2] == "opposing_control_skipped", abs(item[0])))
+      return StopRow(*args, "map_miss", reason, control.node_id, round(remaining, 2), round(control.confidence, 3), control.kind)
+    return StopRow(*args, "unmapped", "no_mapped_approach")
+  ranked = sorted(matched.values(), key=lambda match: (match[3] == "queued", match[0]))
+  score, remaining, best, classification = ranked[0]
+  if any(other.kind != best.kind and other_score < score + 6 for other_score, _, other, _ in ranked[1:]):
+    return StopRow(*args, "map_miss", "conflicting_mapped_controls", best.node_id, round(remaining, 2), round(best.confidence, 3), best.kind)
+  if classification == "queued":
+    nearer = [item for item in missed if item[1].applies is not False and -8 <= item[0] <= 35]
+    if nearer:
+      remaining, control, reason = min(nearer, key=lambda item: abs(item[0]))
+      return StopRow(*args, "map_miss", reason, control.node_id, round(remaining, 2), round(control.confidence, 3), control.kind)
+  reason = "mapped_control_ahead" if classification == "queued" else "mapped_approach"
+  return StopRow(*args, classification, reason, best.node_id, round(remaining, 2), round(best.confidence, 3), best.kind)
+
+
+def _trip_boundary(row: StopRow, car: CarSample, first: CarSample, last: CarSample, *, started: bool, ended: bool) -> StopRow:
+  if row.classification not in UNEXPLAINED:
+    return row
+  if started and car.segment == first.segment and car.continuity == first.continuity and car.odometer - first.odometer <= TRIP_BOUNDARY_M:
+    return replace(row, classification="trip_start", reason="near_recorded_trip_start")
+  if ended and car.segment == last.segment and car.continuity == last.continuity and last.odometer - car.odometer <= TRIP_BOUNDARY_M:
+    return replace(row, classification="trip_end", reason="near_recorded_trip_end")
+  return row
+
+
+def _merge_creep(events: list[tuple[CarSample, StopRow]], cars: list[CarSample], times: list[float]) -> list[StopRow]:
+  episodes: list[StopRow] = []
+  first = previous = None
+  evidence_order = {"queued": 1, "map_miss": 2, "unmapped": 3}
+  for car, row in events:
+    if first is not None and previous is not None and episodes:
+      prior = episodes[-1]
+      same_boundary = row.classification == prior.classification or not ({row.classification, prior.classification} & TRIP_BOUNDARIES)
+      same_control = row.node_id is None or prior.node_id is None or row.node_id == prior.node_id
+      # Distinct mapped controls or a return to normal driving start separate episodes.
+      close = car.time - first.time <= 45 and car.odometer - first.odometer <= 22 and car.continuity == first.continuity
+      lo, hi = bisect_left(times, previous.time), bisect_left(times, car.time)
+      if close and same_boundary and same_control and all(sample.speed <= 4.5 for sample in cars[lo:hi]):
+        strongest = min((prior, row), key=lambda event: (evidence_order.get(event.classification, 0), event.event != "standstill"))
+        if prior.event == "standstill" or row.event == "standstill":
+          strongest = replace(strongest, event="standstill")
+        episodes[-1] = replace(strongest, observations=prior.observations + 1)
+        previous = car
+        continue
+    episodes.append(row)
+    first = previous = car
+  return episodes
 
 
 def _crossing_fraction(control: Control, a: Fix, b: Fix) -> float | None:
@@ -294,7 +366,13 @@ def _passes(route: str, cars: list[CarSample], times: list[float], fixes: list[F
   events: dict[tuple[int, float], tuple[float, PassRow]] = {}
   for approach in approaches:
     control = approach.control
-    if control.applies is not True or control.confidence < MIN_CONFIDENCE or not 1 <= control.distance_m <= 95 or approach.fix.accuracy > 12:
+    if (
+      approach.status is not LookupStatus.CONTROL_AHEAD
+      or control.applies is not True
+      or control.confidence < MIN_CONFIDENCE
+      or not 1 <= control.distance_m <= 95
+      or approach.fix.accuracy > 12
+    ):
       continue
     index = bisect_left(fix_times, approach.fix.time)
     end = bisect_left(fix_times, approach.fix.time + 12)
@@ -328,15 +406,11 @@ def _passes(route: str, cars: list[CarSample], times: list[float], fixes: list[F
       break
 
   result = []
-  recent: list[tuple[float, PassRow]] = []
+  last_seen: dict[int, float] = {}
   for time, event in sorted(events.values(), key=lambda row: row[0]):
-    recent = [(prev_time, prev) for prev_time, prev in recent if time - prev_time <= 7]
-    if any(
-      event.node_id == prev.node_id or (event.kind == prev.kind == "signal" and math.hypot(*local_xy(event.lon, event.lat, prev.lon, prev.lat)) <= 32)
-      for _, prev in recent
-    ):
+    if time - last_seen.get(event.node_id, -math.inf) <= 7:
       continue
-    recent.append((time, event))
+    last_seen[event.node_id] = time
     result.append(event)
   return result
 
@@ -373,28 +447,65 @@ def _ranges(values: list[int]) -> str:
   return ", ".join(str(a) if a == b else f"{a}–{b}" for a, b in ranges)
 
 
-def report(qlogs: Path, databases: list[Path], destination: Path) -> None:
+def _read_reviews(path: Path | None) -> list[CrossingReview]:
+  if path is None:
+    return []
+  with path.open(newline="") as stream:
+    return [CrossingReview(row["route"], int(row["segment"]), float(row["second"]), int(row["node_id"]), row["outcome"]) for row in csv.DictReader(stream)]
+
+
+def _annotate_crossings(passes: list[PassRow], reviews: list[CrossingReview]) -> tuple[list[PassRow], set[CrossingReview]]:
+  matched = set()
+  annotated = []
+  for crossing in passes:
+    key = crossing.route, crossing.segment, crossing.node_id
+    candidates = [review for review in reviews if key == (review.route, review.segment, review.node_id) and abs(review.second - crossing.second) <= 3]
+    if candidates:
+      review = min(candidates, key=lambda review: abs(review.second - crossing.second))
+      matched.add(review)
+      crossing = replace(crossing, review=review.outcome)
+    annotated.append(crossing)
+  return annotated, matched
+
+
+def report(qlogs: Path, databases: list[Path], destination: Path, review_path: Path | None = None) -> None:
   routes = _archive_paths(qlogs)
   if not routes or not any(routes.values()):
     raise ValueError(f"No local qlogs found under {qlogs}")
+  reviews = _read_reviews(review_path)
+  matched_reviews = set()
   stops: list[StopRow] = []
+  observations: list[StopRow] = []
   passes: list[PassRow] = []
-  table = (
-    "| Route | Qlogs | Standstill | Near stop | Signal | Stop sign | Unmapped | " + "Signal passes at speed / detected | Stop-sign passes at speed / detected |"
-  )
-  rows = [table, "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+  rows = [
+    "| Route | Qlogs | Standstill | Near stop | Signal | Stop-like | Other control | Queued | Map miss | Unmapped | Trip start | Trip end | Creep merged |",
+    "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+  ]
+  crossing_rows = [
+    "| Route | Signal at speed / observed | Stop-sign at speed / observed | Reviewed rolling stops | Unreviewed possible phantoms |",
+    "|---|---:|---:|---:|---:|",
+  ]
   gaps = []
 
-  def summary(route: str, num_logs: int, stop_rows: list[StopRow], pass_rows: list[PassRow]) -> str:
+  def summary(route: str, num_logs: int, stop_rows: list[StopRow]) -> str:
     kinds = Counter(stop.classification for stop in stop_rows)
-    events = Counter(stop.event for stop in stop_rows)
-    counts = Counter((p.kind == "signal", p.at_speed) for p in pass_rows)
-    signals = sum(p.kind == "signal" for p in pass_rows)
-    signs = len(pass_rows) - signals
+    events = Counter(stop.event for stop in stop_rows if stop.classification not in TRIP_BOUNDARIES)
+    other = sum(kinds[kind] for kind in ("signalized_crossing", "ramp_meter", "level_crossing", "emergency", "other_signal"))
+    stop_like = sum(kinds[kind] for kind in STOP_KINDS)
+    merged = sum(stop.observations - 1 for stop in stop_rows)
     return (
-      f"| {route} | {num_logs} | {events['standstill']} | {events['near_stop']} | {kinds['signal']} | "
-      + f"{kinds['stop'] + kinds['all_way_stop']} | {kinds['unmapped']} | {counts[True, True]} / {signals} | "
-      + f"{counts[False, True]} / {signs} |"
+      f"| {route} | {num_logs} | {events['standstill']} | {events['near_stop']} | {kinds['signal']} | {stop_like} | {other} | "
+      + f"{kinds['queued']} | {kinds['map_miss']} | {kinds['unmapped']} | {kinds['trip_start']} | {kinds['trip_end']} | {merged} |"
+    )
+
+  def crossing_summary(route: str, pass_rows: list[PassRow]) -> str:
+    signals = [crossing for crossing in pass_rows if crossing.kind == "signal"]
+    signs = [crossing for crossing in pass_rows if crossing.kind in ("stop", "all_way_stop")]
+    reviewed = sum(crossing.at_speed and crossing.review == REVIEWED_ROLLING_STOP for crossing in signs)
+    unreviewed = sum(crossing.at_speed and not crossing.review for crossing in signs)
+    return (
+      f"| {route} | {sum(crossing.at_speed for crossing in signals)} / {len(signals)} | "
+      + f"{sum(crossing.at_speed for crossing in signs)} / {len(signs)} | {reviewed} | {unreviewed} |"
     )
 
   with ExitStack() as stack:
@@ -405,56 +516,92 @@ def report(qlogs: Path, databases: list[Path], destination: Path) -> None:
       fix_times = [fix.time for fix in fixes]
       approaches = _approaches(maps, cars, times, fixes)
       approach_times = [approach.fix.time for approach in approaches]
-      stop_rows = [
-        _classify(route, car, event, _position(fixes, fix_times, car.time), approaches, approach_times)
-        for car, event in sorted(_slow_events(cars), key=lambda item: item[0].time)
-      ]
-      pass_rows = _passes(route, cars, times, fixes, approaches)
+      raw = []
+      for car, event in sorted(_slow_events(cars), key=lambda item: item[0].time):
+        row = _classify(route, car, event, _position(fixes, fix_times, car.time), approaches, approach_times)
+        row = _trip_boundary(row, car, cars[0], cars[-1], started=0 in paths, ended=ended)
+        raw.append((car, row))
+      stop_rows = _merge_creep(raw, cars, times)
+      pass_rows, matched = _annotate_crossings(_passes(route, cars, times, fixes, approaches), reviews)
+      matched_reviews.update(matched)
+      observations.extend(row for _, row in raw)
       stops.extend(stop_rows)
       passes.extend(pass_rows)
-      rows.append(summary(route, len(paths), stop_rows, pass_rows))
+      rows.append(summary(route, len(paths), stop_rows))
+      crossing_rows.append(crossing_summary(route, pass_rows))
       missing = sorted(set(range(max(paths, default=-1) + 1)) - paths.keys())
       if missing or damaged or not ended or not cars or not fixes:
         notes = []
         if missing:
           notes.append(f"missing qlogs for segments {_ranges(missing)}")
         if damaged:
-          notes.append(f"corrupt events in segments {_ranges(damaged)}, used readable events")
+          notes.append(f"corrupt qlog events ({_ranges(damaged)}), used readable events")
         if not ended:
           notes.append("no route-end marker")
         if not cars or not fixes:
           notes.append("no usable carState or GPS samples")
         gaps.append(f"- {route} — {', '.join(notes)}")
-      print(f"{route}  {len(paths)} qlogs, {len(stop_rows)} stop events, {len(pass_rows)} detected crossings", flush=True)
+      print(f"{route}  {len(paths)} qlogs, {len(raw)} stop observations, {len(stop_rows)} episodes, {len(pass_rows)} detected crossings", flush=True)
 
-  rows.append(summary("**Total**", sum(map(len, routes.values())), stops, passes))
+  rows.append(summary("**Total**", sum(map(len, routes.values())), stops))
+  crossing_rows.append(crossing_summary("**Total**", passes))
   destination.mkdir(parents=True, exist_ok=True)
+  _write_csv(destination / "stop-events.csv", StopRow, observations)
   _write_csv(destination / "stops.csv", StopRow, stops)
-  _write_csv(destination / "unmapped-stops.csv", StopRow, (stop for stop in stops if stop.classification == "unmapped"))
+  _write_csv(destination / "unmapped-stops.csv", StopRow, (stop for stop in stops if stop.classification in UNEXPLAINED))
   _write_csv(destination / "crossings.csv", PassRow, passes)
+
+  headline = [stop for stop in stops if stop.classification not in TRIP_BOUNDARIES]
+  mapped = sum(stop.classification not in UNEXPLAINED | {"queued"} for stop in headline)
+  queued = sum(stop.classification == "queued" for stop in headline)
   report_text = [
     "# OSM stop coverage",
     "",
-    "**Map-verified only.** Associations use logged speed, GPS and OSM topology. The data cannot establish signal color or the driver's reason for stopping.",
+    "**Map-verified only.** Associations use logged speed, GPS and OSM topology. Signal phase and stop cause remain unverified.",
+    "",
+    f"{len(observations)} slow or stopped observations formed {len(stops)} episodes. "
+    + f"The headline includes {len(headline)} episodes, of which {mapped} matched a nearby control and {queued} were possible queues.",
     "",
     *rows,
     "",
-    "Standstill events and rolling near stops are mutually exclusive. Stop sign includes OSM all-way stops.",
+    "The headline counts integrated creep once. Stops up to 45 s and 22 m from the first observation can merge when speed stays below 4.5 m/s.",
+    "The trip-start and trip-end columns count unresolved stops within 65 m on the first or last segment of a known trip boundary.",
     "A standstill is ≤0.25 m/s or a standstill flag at ≤0.55 m/s, after at least 1.2 m of movement.",
     "Near stops decelerate from at least 3 m/s, spend at least 0.4 s in the low-speed episode, and reach ≤1.5 m/s without standing still.",
+    f"Queued means a confident signal-like control on the matched road was 35–{QUEUE_DISTANCE_M} m ahead.",
+    "Map misses have mapped candidate evidence with unresolved direction, a skipped opposing control, or a conflicting road match.",
+    "The unmapped column covers episodes without a usable mapped candidate.",
+    "",
+    "## Crossing observations",
+    "",
+    *crossing_rows,
+    "",
     "A crossing at speed reaches the control at ≥5 m/s with no sample below 3 m/s in the preceding 22 m (up to 25 s) or the following second.",
-    "Signal crossings at speed may be green lights. Stop-sign crossings at speed are candidates for map, direction, GPS, or driver review.",
-    "Crossing denominators include observed map-matched node crossings that had a GPS pair and plausible odometry.",
-    "",
-    "## Archive gaps",
-    "",
-    *(gaps or ["- All listed routes have qlogs from segment 0 through a route-end marker."]),
-    "",
-    "Unmapped stops are listed in `unmapped-stops.csv` with route, segment, segment-relative seconds and latitude/longitude where usable GPS was available.",
-    "See `stops.csv` for all events and `crossings.csv` for detected crossings and their speeds.",
-    "",
-    "Inputs: " + ", ".join(path.name for path in databases) + ".",
+    "Signal crossings at speed are observations of ordinary driving and may be green-light crossings.",
+    "The replay requires a GPS pair and plausible odometry. It deduplicates repeated detection of the same node within seven seconds.",
+    "Different junction signal nodes are counted separately. Topologically linked duplicate crosswalk/vehicle controls are resolved by the lookup.",
+    "Unreviewed at-speed stop-sign crossings are possible phantoms or driver rolling stops.",
   ]
+  if reviews:
+    report_text.append(f"Independent review supplied {len(reviews)} annotations, of which {len(matched_reviews)} matched replayed crossings.")
+    private_lot_routes = sorted({review.route for review in reviews if review.outcome == REVIEWED_ROLLING_STOP})
+    if private_lot_routes:
+      report_text.append(
+        "Independent review confirmed driver rolling stops at private-lot signs in the applicable direction on " + ", ".join(private_lot_routes) + "."
+      )
+  report_text.extend(
+    [
+      "",
+      "## Archive gaps",
+      "",
+      *(gaps or ["- All listed routes have qlogs from segment 0 through a route-end marker."]),
+      "",
+      "`stop-events.csv` retains every observation. `stops.csv` lists merged episodes and `unmapped-stops.csv` lists open map misses and unmapped stops.",
+      "The CSVs include route, segment-relative seconds and position when GPS was usable. `crossings.csv` includes speeds and independent reviews.",
+      "",
+      "Inputs: " + ", ".join(path.name for path in databases) + ".",
+    ]
+  )
   (destination / "coverage.md").write_text("\n".join(report_text) + "\n")
 
 
@@ -463,9 +610,10 @@ def main() -> None:
   parser.add_argument("qlogs", type=Path)
   parser.add_argument("destination", type=Path)
   parser.add_argument("databases", nargs="+", type=Path)
+  parser.add_argument("--crossing-review", type=Path, help="Optional local CSV of independently reviewed crossings")
   args = parser.parse_args()
   os.umask(0o077)
-  report(args.qlogs, args.databases, args.destination)
+  report(args.qlogs, args.databases, args.destination, args.crossing_review)
 
 
 if __name__ == "__main__":

@@ -52,7 +52,7 @@ def _measure(maps: list[ControlMap], queries: list[Query]) -> tuple[list[int], i
     start = perf_counter_ns()
     result = lookup_across(maps, lat, lon, heading, mps)
     latencies.append(perf_counter_ns() - start)
-    hits += result is not None
+    hits += result.control is not None
   return latencies, hits
 
 

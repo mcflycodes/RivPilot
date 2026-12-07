@@ -18,28 +18,43 @@ Set `TMPDIR` to project scratch space with room for the transient extraction dat
 
 ### Database format
 
-The portable SQLite database uses `PRAGMA user_version = 1`. `control` holds OSM node IDs, signed WGS84 E7 coordinates, control kind, direction, a direction way ID where needed, and a JSON subset of OSM tags. `control_way` links mapped points to their retained motor-vehicle ways. `way` carries the highway classification, normalized road name and reference, and a direction mask for those ways. `metadata` records the source file, source replication timestamp, road-segment count and OSM attribution.
+The portable SQLite database uses `PRAGMA user_version = 2`. `control` holds OSM node IDs, signed WGS84 E7 coordinates, control kind, direction, a direction way ID where needed, a JSON subset of OSM tags, and an optional `duplicate_of` junction signal ID. `control_way` links mapped points to their retained motor-vehicle ways. `way` carries the highway classification, normalized road name and reference, and a direction mask for those ways. `metadata` records the source file, source replication timestamp, road-segment count and OSM attribution.
 
-`tile` is keyed by integer longitude and latitude bins of 0.001°. Each value is a zlib stream of little-endian fixed-size records `<QQQQiiiiBII`. The fields in order are segment ID, OSM way ID, OSM start and end node IDs, two (lon E7, lat E7) endpoint pairs, the direction mask, and road-name and reference tokens. Mask bit 0 allows OSM forward travel and bit 1 allows backward travel. Token zero denotes an unspecified name or reference. A segment can appear in multiple tiles. IDs, connectivity and tags remain available even where two roads cross by position only, as on an overpass. The tile grid has four cells of padding around eligible controls, enough for the 250 m lookahead and 25 m GPS snap in the six target states.
+`tile` is keyed by integer longitude and latitude bins of 0.001°. Each value is a zlib stream of little-endian fixed-size records `<QQQQiiiiBII`. The fields in order are segment ID, OSM way ID, OSM start and end node IDs, two (lon E7, lat E7) endpoint pairs, the direction mask, and road-name and reference tokens. Mask bit 0 allows OSM forward travel and bit 1 allows backward travel. Token zero denotes an unspecified name or reference. A segment can appear in multiple tiles. An empty payload marks a covered tile without retained road geometry. IDs, connectivity and tags remain available even where two roads cross by position only, as on an overpass. The tile grid has four cells of padding around eligible controls, enough for the 250 m lookahead and 25 m GPS snap in the six target states.
 
 Sources and tagging references are the [OpenStreetMap traffic signal guide](https://wiki.openstreetmap.org/wiki/Tag:highway%3Dtraffic_signals) and [stop sign guide](https://wiki.openstreetmap.org/wiki/Tag:highway%3Dstop). Data is © OpenStreetMap contributors under the [Open Database Licence](https://www.openstreetmap.org/copyright). State extracts are provided by Geofabrik.
 
 ### Query API
 
 ```python
-from tools.watteva.osm.lookup import ControlMap
+from tools.watteva.osm.lookup import ControlMap, LookupStatus
 
 with ControlMap("/path/to/controls.sqlite3") as controls:
-  upcoming = controls.lookup(lat, lon, bearing_deg, speed_mps)
+  result = controls.lookup(lat, lon, bearing_deg, speed_mps)
+  if result.status is LookupStatus.CONTROL_AHEAD and result.control is not None:
+    upcoming = result.control
 ```
 
-Reuse long-lived connections on their owning thread. For travel near state boundaries, `lookup_across(maps, lat, lon, bearing_deg, speed_mps)` takes an iterable of open `ControlMap` objects. Bearings are degrees clockwise from true north. Pass the last reliable travel bearing when stationary if it still represents the current approach. Distances and speeds use metres and metres per second. Default lookahead is `speed_mps * 9 + 25`, clamped to 60–250 m. Both APIs accept an explicit `lookahead_m` in (0, 250].
+Reuse long-lived connections on their owning thread. For state boundaries, `lookup_across(maps, lat, lon, bearing_deg, speed_mps)` accepts an iterable of open databases. Bearings are degrees clockwise from true north. While stationary, pass the last reliable travel bearing if it still describes the approach. Distances and speeds use metres and metres per second. Default lookahead is `speed_mps * 9 + 25`, clamped to 60–250 m. Both APIs accept an explicit `lookahead_m` in (0, 250].
 
-A result gives `node_id`, `kind` (`signal`, `stop`, or `all_way_stop`), node coordinates, along-road `distance_m`, direction applicability, match `confidence`, `approach_way_id`, and `arrival_bearing_deg` at the node. Applicability is `True` for a supported approach and `None` for unresolved direction. The search skips controls known to face opposing traffic. Confidence is a heuristic in [0, 1] based on lateral offset, heading agreement and direction evidence. It has no statistical calibration.
+| Status value | Meaning |
+|---|---|
+| `control_ahead` | A mapped candidate is available, including a control retained at or just past the mapped point. Check its position and applicability. |
+| `clear_mapped_road` | A road matched and the searched geometry had no applicable candidate in range. |
+| `no_road_match` | The covered area yielded no legal road match, or the query input was invalid. |
+| `ambiguous_match` | Plausible projections or overlapping extracts disagreed. Any returned candidate has unknown applicability and reduced confidence. |
+| `ambiguous_fork` | The road matched but a fork or turn sharper than 45° ended the ahead search. |
+| `no_coverage` | The query or its continuation reached beyond retained road coverage. |
 
-Road matching ranks nearby legal travel directions by lateral offset and heading. It follows connected segments and prefers road identity or an unambiguous continuation. Competing matches that disagree on the next control yield no result. At a fork with no clear continuation, the search ends at the fork. It has no planned-turn or lane-level input. Signal direction and stop direction honor relative forward/backward tags on a single way and explicit `both`. An untagged bidirectional stop on a single way can infer direction toward a clearly closer junction, with reduced confidence. Junction-centre signals and all-way stops cover their connected approaches. Off-road controls, pedestrian-only crossings, cycleway signals, and yield nodes do not enter the lookup. A motor-vehicle signal can share a node with pedestrian signal tags.
+A `Control` gives its node ID, kind, coordinates, signed along-road distance, approach way ID and arrival bearing. `applies=True` denotes a supported direction. `applies=None` means unresolved applicability. An explicit opposing tag appears as `LookupResult.excluded` with `applies=False`. Confidence is a heuristic in [0, 1] based on geometry and direction evidence, with a 0.35 ceiling for uncertain candidates. Overlapping extracts preserve nearer uncertainty and flag contradictory nearby evidence.
 
-A result locates a mapped control. Signal colour, lane-specific control, precise stop-line position, and current traffic are outside the map evidence. Close parallel roads, divided intersections, outdated tags, road splits and GPS error can leave a point unresolved. Keep lookups outside the driving model's execution path. The runtime bounds its SQLite page cache and keeps at most 64 decoded tiles per open state. Profile the actual on-device process before planner integration.
+The query retains controls up to 15 m behind the matched position. `Control.position` reports `ahead`, `at_control` (within 0.5 m), or `passed`. When a retained point takes priority, `LookupResult.next_control` may also carry the next point forward. **C6 must latch an established stop-sign hold. Release requires the driver action in R6. A new lookup, change of position, or more distant signal cannot release the hold.**
+
+Road matching ranks nearby legal projections by lateral offset and heading and follows connected, nearly straight segments. Explicit forward/backward tags apply along a known OSM way, and compass tags are resolved against the incoming edge's travel bearing. At junctions, an all-way stop can apply to all approaches. A minor or unqualified stop with `direction=both` remains directionally uncertain there. For untagged approach nodes, the compiler tests junction proximity across degree-two splits with a shared road name or reference and ignores driveway and service-road branches. Inferred directions stay uncertain on both sides.
+
+`kind` distinguishes ordinary signals, stops, all-way stops, flashing controls, ramp meters, level crossings, emergency signals, signalized crosswalks and other signal subtypes. Flashing controls belong to the stop-like group and the kind alone supplies no indication of a red or yellow aspect. A signalized crosswalk on driving geometry stays available as its own kind. A crossing linked to a nearby junction signal along the same road falls back to its own record when the junction signal is unavailable in the query. Pedestrian-only and cycleway controls stay outside the vehicle lookup. See the [OSM signal subtypes](https://wiki.openstreetmap.org/wiki/Key:traffic_signals) and [direction tags](https://wiki.openstreetmap.org/wiki/Key:direction).
+
+The map provides no signal phase, live traffic, planned turn or lane-level input. Keep the lookup outside the driving model's execution path. The runtime uses a bounded SQLite cache and retains at most 64 decoded tiles and 4,096 control metadata entries per open state. Profile the actual on-device process before planner integration.
 
 ## Reproduce the local report
 
@@ -50,10 +65,13 @@ git submodule update --init msgq_repo
 uv run --no-project --python 3.12 --with pycapnp --with requests --with zstandard \
   --with tqdm --with numpy --with pycurl --with msgq-ipc \
   env PYTHONPATH=.:opendbc_repo python -m tools.watteva.osm.coverage \
+  --crossing-review ../archive/osm-coverage/crossing-review.csv \
   ../archive/realdata ../archive/osm-coverage ../archive/osm/*.sqlite3
 ```
 
-`coverage.md` reports counts by route, gaps, and crossings at speed. `stops.csv` distinguishes standstill events from rolling near stops, and `unmapped-stops.csv` gives route, segment-relative seconds, and usable GPS coordinates for review. `crossings.csv` records each detected crossing and speed. The replay uses approaches from GPS fixes and integrates logged vehicle speed to estimate position relative to the mapped node. It counts confident same-road matches near the event, with wider allowance for intersection-centre signal nodes. An unmapped event can be a stop for traffic, parking or another reason, or have insufficient GPS or direction evidence. The estimates are **map-verified only**.
+`coverage.md` shows direct matches, possible queues behind controls, candidate map misses, unmapped stops and trip-boundary episodes. Its headline excludes trip boundaries and merges slow creep within 45 s and 22 m. `stop-events.csv` retains every observation and `stops.csv` records the merged episodes. `unmapped-stops.csv` lists misses and remaining unmapped episodes with route, segment-relative seconds and usable GPS coordinates. The replay uses GPS fixes and integrated vehicle speed. A same-road signal-like control 35–110 m ahead can explain a possible queue.
+
+`crossings.csv` records crossing speeds and any matching independent review labels. At-speed signal crossings are ordinary driving observations. Unreviewed at-speed stop-sign crossings are possible phantoms or driver rolling stops. The replay counts different OSM signal nodes separately and removes repeat observations of the same node within seven seconds. Counts are **map-verified only**.
 
 ```bash
 uv run --no-project --python 3.12 --with osmium --with pytest python -m pytest -q tools/watteva/osm
