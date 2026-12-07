@@ -16,8 +16,9 @@ Gates, in order (all must pass):
             and the in-tree helper modules those files import from their own top-level package, each
             hashed with the package __init__ files on its import path; a pytest11 plugin the
             interpreter sees is hashed as its distribution name, version and RECORD plus every .py of
-            its top-level package. A pytest_plugins that is not a literal list of names, or a name
-            that cannot be resolved without importing it, fails the gate. A harness change has to be
+            its top-level package. A pytest_plugins that is not a single top-level literal list of
+            names, any other use of that name in a scanned file, or a name that cannot be resolved
+            without importing it, fails the gate. A harness change has to be
             committed in the manifest and shows up in review (`--write-harness-manifest` regenerates it)
   patches   tools/watteva/tests: the collected tests are exactly gate-inventory.json "patch_tests",
             and every one of them passes (no failure, error, skip, xfail, or failing subtest)
@@ -61,6 +62,7 @@ import importlib.metadata
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -77,6 +79,10 @@ GATE_RUNNER = "tools.watteva.gate_runner"
 # pytest plugins disabled in every run: the cache, and the two that catch unraisable and thread
 # exceptions only to report them as warnings; the runner's own hooks see them instead and fail the run
 DISABLED_PLUGINS = ["cacheprovider", "unraisableexception", "threadexception"]
+# Python's report of an error nothing could handle (a __del__, an atexit callback, sys.unraisablehook itself),
+# printed at the start of a line on stderr, which the runs' log captures; "in: <obj>", "in sys.unraisablehook: ...",
+# "on calling ctypes callback", "while calling deallocator" (3.13)
+IGNORED_REPORT = re.compile(r"^Exception ignored ")
 HARNESS_FILES = [INVENTORY, "tools/watteva/tests/__init__.py", "tools/watteva/tests/host_env.py"]
 RUN_ENV_DROPPED = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
 PATCH_TESTS = "tools/watteva/tests"
@@ -99,12 +105,13 @@ class Run:
   """One pytest run: process status, structured results (None if never written), the runner's
   completion marker (None if never written) and the console log."""
 
-  def __init__(self, returncode, results, done, late_errors, log_path):
+  def __init__(self, returncode, results, done, late_errors, log_path, ignored=()):
     self.returncode = returncode
     self.results = results
     self.done = done
     self.late_errors = late_errors
     self.log_path = log_path
+    self.ignored = list(ignored)  # the interpreter's own "Exception ignored ..." reports found in the log
 
   def problems(self):
     if self.results is None:
@@ -118,6 +125,8 @@ class Run:
     for err in self.late_errors:
       out.append(f"an error escaped to the interpreter after the tests ({err['kind']}: {err['type']}: {err['message']}; "
                  + f"{err['where']}): the run did not complete normally")
+    for line in self.ignored:
+      out.append(f"the interpreter reported an error it ignored ({line.strip()[:160]}): the run did not complete normally")
     if self.results["exitstatus"] != self.returncode:
       out.append(f"pytest reported status {self.results['exitstatus']} but the process exited {self.returncode}")
     if self.returncode not in (0, 1):
@@ -217,8 +226,22 @@ def run_pytest(root, targets, workdir):
     proc = subprocess.run(cmd, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
   results = json.loads(results_path.read_text()) if results_path.exists() else None
   done = json.loads(done_path.read_text()) if done_path.exists() else None
-  late_errors = [json.loads(line) for line in late_path.read_text().splitlines() if line.strip()] if late_path.exists() else []
-  return Run(proc.returncode, results, done, late_errors, log_path)
+  late_errors = [late_error(line) for line in late_path.read_text().splitlines() if line.strip()] if late_path.exists() else []
+  # backstop for an error the runner's hooks could not record (or that something replaced them before):
+  # Python prints every one of them as "Exception ignored in ...", whatever else happens
+  ignored = [line for line in log_path.read_text(errors="replace").splitlines() if IGNORED_REPORT.match(line)]
+  return Run(proc.returncode, results, done, late_errors, log_path, ignored)
+
+
+def late_error(line):
+  """One late-errors entry; a line that is not JSON is an error too, not nothing."""
+  try:
+    entry = json.loads(line)
+    if isinstance(entry, dict) and {"kind", "type", "message", "where"} <= entry.keys():
+      return entry
+  except json.JSONDecodeError:
+    pass
+  return {"kind": "unreadable", "type": "unknown", "message": f"unreadable late-error entry {line[:120]!r}", "where": "late-errors file"}
 
 
 def load_inventory(root):
@@ -352,28 +375,53 @@ def is_dotted_name(name):
   return bool(name) and all(part.isidentifier() for part in name.split("."))
 
 
+PLUGINS_NAME = "pytest_plugins"
+UNSUPPORTED_PLUGINS = ("is followed only as a single top-level `pytest_plugins = [...]` literal assignment; "
+                       + "any other use of the name (conditional, repeated or augmented assignment, import, "
+                       + "attribute, `__all__` entry, star import) cannot be resolved statically")
+
+
 def pytest_plugins_of(path):
-  """(module names, problem) from a file's module-level `pytest_plugins` assignments. pytest reads the
-  attribute at run time, so only a literal string or list/tuple of strings can be followed here; anything
-  else is a problem, as is a file that does not parse."""
+  """(module names, problem) from a file's `pytest_plugins` declaration. pytest reads the attribute at
+  run time, so this follows exactly one form, a single top-level unconditional assignment of a literal
+  string or list/tuple of strings, and treats every other occurrence of the name anywhere in the file
+  (inside if/try/def, `+=`, a second assignment, `import ... as`, `from x import pytest_plugins`,
+  `mod.pytest_plugins`, `global`, a `__all__` entry) and every star import (which could re-export it)
+  as a problem, never as absence. A file that does not parse is a problem too."""
   try:
     tree = ast.parse(path.read_text())
   except (SyntaxError, UnicodeDecodeError) as e:
     return [], f"cannot parse {path}: {e}"
-  names = []
-  for node in tree.body:
-    targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
-    if not any(isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in targets):
-      continue
-    try:
-      value = ast.literal_eval(node.value)
-    except ValueError:
-      return names, f"pytest_plugins in {path} is not a literal list of module names, so it cannot be resolved statically"
-    value = [value] if isinstance(value, str) else list(value) if isinstance(value, (list, tuple)) else None
-    if value is None or not all(isinstance(v, str) for v in value):
-      return names, f"pytest_plugins in {path} is not a literal list of module names, so it cannot be resolved statically"
-    names += value
-  return names, None
+  declarations = [node for node in tree.body if isinstance(node, ast.Assign) and len(node.targets) == 1
+                  and isinstance(node.targets[0], ast.Name) and node.targets[0].id == PLUGINS_NAME]
+  allowed = {id(declarations[0].targets[0])} if len(declarations) == 1 else set()
+  for node in ast.walk(tree):
+    if isinstance(node, ast.Name):
+      other = node.id == PLUGINS_NAME and id(node) not in allowed
+    elif isinstance(node, ast.Attribute):
+      other = node.attr == PLUGINS_NAME
+    elif isinstance(node, ast.alias):
+      other = PLUGINS_NAME in (node.name, node.asname) or node.name == "*"
+    elif isinstance(node, (ast.arg, ast.keyword)):
+      other = node.arg == PLUGINS_NAME
+    elif isinstance(node, (ast.Global, ast.Nonlocal)):
+      other = PLUGINS_NAME in node.names
+    elif isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets):
+      other = any(isinstance(c, ast.Constant) and c.value == PLUGINS_NAME for c in ast.walk(node.value))
+    else:
+      other = False
+    if other:
+      return [], f"pytest_plugins in {path} {UNSUPPORTED_PLUGINS}"
+  if not declarations:
+    return [], None
+  try:
+    value = ast.literal_eval(declarations[0].value)
+  except ValueError:
+    return [], f"pytest_plugins in {path} is not a literal list of module names, so it cannot be resolved statically"
+  value = [value] if isinstance(value, str) else list(value) if isinstance(value, (list, tuple)) else None
+  if value is None or not all(isinstance(v, str) for v in value):
+    return [], f"pytest_plugins in {path} is not a literal list of module names, so it cannot be resolved statically"
+  return value, None
 
 
 def tree_imports(root, rel):

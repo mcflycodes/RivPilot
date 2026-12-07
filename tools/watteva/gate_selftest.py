@@ -217,6 +217,28 @@ def pytest_sessionfinish(session, exitstatus):
   {call}()
 """
 
+# a resource a conftest holds at module level: released only while the interpreter clears its modules,
+# after atexit, when builtins are gone and a hook that looked them up would fail
+MODULE_GLOBAL_DESTRUCTOR = DESTRUCTOR_FAILS + "\n\n_held = _Resource()\n"
+# the same, with a plugin's atexit callback putting the interpreter's default hooks back (it runs
+# before the runner's own atexit handler, so nothing reinstalls the runner's hooks after it)
+HOOKS_RESTORED_AT_EXIT = MODULE_GLOBAL_DESTRUCTOR + """
+
+import atexit
+import sys
+import threading
+
+
+def _restore_hooks():
+  sys.unraisablehook = sys.__unraisablehook__
+  threading.excepthook = threading.__excepthook__
+
+
+atexit.register(_restore_hooks)
+"""
+CONDITIONAL_CONFTEST = 'import sys\n\nif sys.platform == "linux":\n  pytest_plugins = ["selftest_local_plugin"]\n'
+AUGMENTED_CONFTEST = 'pytest_plugins = ["selftest_local_plugin"]\npytest_plugins += []\n'
+
 PYTEST_TOML = '[pytest]\nconsole_output_style = "count"\n'
 HELPER_CONFTEST = 'pytest_plugins = ["selftest_parent"]\n'
 PARENT_PLUGIN = 'pytest_plugins = ["selftest_child"]\n'
@@ -450,6 +472,12 @@ for _gate in ("patches", "upstream"):
     (f"destructor raises in pytest_sessionfinish ({_gate})", _gate,
      lambda t, g=_gate: session_conftest(t, g, DESTRUCTOR_FAILS + IN_SESSIONFINISH.format(call="_drop_resource")),
      "escaped to the interpreter"),
+    (f"destructor of a module-level resource raises at interpreter teardown ({_gate})", _gate,
+     lambda t, g=_gate: session_conftest(t, g, MODULE_GLOBAL_DESTRUCTOR),
+     "escaped to the interpreter"),
+    (f"the same with the runner's hooks replaced by an atexit callback ({_gate})", _gate,
+     lambda t, g=_gate: session_conftest(t, g, HOOKS_RESTORED_AT_EXIT),
+     "reported an error it ignored"),
   ]
 CASES += [
   # the reviewer's exact reproduction: the monitor aborts only after a run with failing tests (status 1)
@@ -503,6 +531,12 @@ CASES += [
   ("pytest_plugins naming a module that does not exist", "harness",
    lambda t: manifested_then_changed(t, {"conftest.py": 'pytest_plugins = ["selftest_nowhere"]\n'}, lambda t: None),
    "cannot be resolved without importing it"),
+  ("pytest_plugins declared inside an if", "harness",
+   lambda t: manifested_then_changed(t, {"conftest.py": CONDITIONAL_CONFTEST, "selftest_local_plugin.py": LOCAL_PLUGIN}, lambda t: None),
+   "cannot be resolved statically"),
+  ("pytest_plugins extended by an augmented assignment", "harness",
+   lambda t: manifested_then_changed(t, {"conftest.py": AUGMENTED_CONFTEST, "selftest_local_plugin.py": LOCAL_PLUGIN}, lambda t: None),
+   "cannot be resolved statically"),
   ("interpreter-installed pytest11 plugin's package initializer changed after being manifested", "harness-env",
    lambda t: interpreter_plugin_init_changed(t),
    "differs from the harness manifest"),
