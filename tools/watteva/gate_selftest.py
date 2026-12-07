@@ -2,7 +2,8 @@
 
 Each case copies the tree (openpilot/ and tools/watteva/ as real copies, everything else linked),
 injects one fault, runs the real gate on the copy, and requires it to FAIL with the expected reason.
-An unmodified copy must PASS both test gates, so a case cannot "fail" only because the copy is broken.
+An unmodified copy must PASS the harness and both test gates, so a case cannot "fail" only because the
+copy is broken.
 Run by gates.py as the `selftest` gate, or alone:
 
   uv run --no-sync --with pytest==9.2.0 --with pycryptodome python -m tools.watteva.gate_selftest
@@ -62,8 +63,8 @@ def pytest_sessionfinish(session, exitstatus):
   raise RuntimeError("selftest: session cleanup failed")
 """
 
-# a wrapper registered after the recorder's plugin runs outside it; the recorder registers its own
-# finalizer after the test loop so that it stays the outermost
+# a wrapper registered after the recorder's plugin runs outside its hooks; the recorder watches the
+# whole hook call through pluggy's hook-call monitoring instead, whatever the registration order
 SESSIONFINISH_OUTER_WRAPPER_EXIT_CONFTEST = """import pytest
 
 
@@ -82,6 +83,57 @@ UNCONFIGURE_EXIT_CONFTEST = """import pytest
 def pytest_unconfigure(config):
   pytest.exit("aborted during unconfigure", returncode=1)
 """
+
+# the reviewer's round-4 probe: a sessionfinish wrapper registered after the test loop, from a wrapper
+# outside the recorder's, in either wrapper style; pytest keeps its exit status after the Exit
+LATE_SESSIONFINISH_WRAPPER_EXIT_CONFTEST = """import pytest
+
+
+class Late:
+  @pytest.hookimpl({style}=True, tryfirst=True)
+  def pytest_sessionfinish(self, session, exitstatus):
+    yield
+    pytest.exit("late wrapper aborted", returncode=int(exitstatus))
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtestloop(session):
+  result = yield
+  session.config.pluginmanager.register(Late(), "selftest-late")
+  return result
+"""
+
+# an unconfigure wrapper registered during sessionfinish, raising after everything inside it ran
+LATE_UNCONFIGURE_WRAPPER_RAISE_CONFTEST = """import pytest
+
+
+class Late:
+  @pytest.hookimpl(wrapper=True, tryfirst=True)
+  def pytest_unconfigure(self, config):
+    yield
+    raise RuntimeError("selftest: late unconfigure aborted")
+
+
+def pytest_sessionfinish(session, exitstatus):
+  session.config.pluginmanager.register(Late(), "selftest-late")
+"""
+
+# config.add_cleanup callbacks run after pytest_unconfigure, outside every hook: only the runner's
+# completion marker, written after pytest.main() returned, can tell that they did not finish
+CLEANUP_RAISE_CONFTEST = """def pytest_configure(config):
+  def cleanup():
+    raise RuntimeError("selftest: cleanup failed")
+  config.add_cleanup(cleanup)
+"""
+
+CLEANUP_OS_EXIT_CONFTEST = """import os
+
+
+def pytest_sessionfinish(session, exitstatus):
+  session.config.add_cleanup(lambda: os._exit(int(exitstatus)))
+"""
+
+EMPTY_CONFTEST = "# selftest: a conftest the harness manifest does not list\n"
 
 LAST_UPSTREAM_DIR = "openpilot/sunnypilot/selfdrive/controls/lib/tests"  # holds the last module the upstream gate runs
 SESSION_CONFTEST_DIR = {"patches": "tools/watteva/tests", "upstream": "openpilot/selfdrive/monitoring"}
@@ -171,7 +223,36 @@ for _gate in ("patches", "upstream"):
     (f"pytest.exit from pytest_unconfigure ({_gate})", _gate,
      lambda t, g=_gate: session_conftest(t, g, UNCONFIGURE_EXIT_CONFTEST),
      "pytest_unconfigure aborted"),
+    (f"pytest.exit from a sessionfinish wrapper registered after the test loop, wrapper=True ({_gate})", _gate,
+     lambda t, g=_gate: session_conftest(t, g, LATE_SESSIONFINISH_WRAPPER_EXIT_CONFTEST.format(style="wrapper")),
+     "pytest_sessionfinish aborted"),
+    (f"pytest.exit from a sessionfinish wrapper registered after the test loop, hookwrapper=True ({_gate})", _gate,
+     lambda t, g=_gate: session_conftest(t, g, LATE_SESSIONFINISH_WRAPPER_EXIT_CONFTEST.format(style="hookwrapper")),
+     "pytest_sessionfinish aborted"),
+    (f"unconfigure wrapper registered during sessionfinish raises ({_gate})", _gate,
+     lambda t, g=_gate: session_conftest(t, g, LATE_UNCONFIGURE_WRAPPER_RAISE_CONFTEST),
+     "pytest_unconfigure aborted"),
+    (f"config cleanup raises after unconfigure ({_gate})", _gate,
+     lambda t, g=_gate: session_conftest(t, g, CLEANUP_RAISE_CONFTEST),
+     "without the runner's completion marker"),
+    (f"config cleanup exits the process with pytest's own status ({_gate})", _gate,
+     lambda t, g=_gate: session_conftest(t, g, CLEANUP_OS_EXIT_CONFTEST),
+     "without the runner's completion marker"),
   ]
+# the harness tripwire: a conftest pytest would load for a gated run, or a harness file, that the
+# checked-in manifest does not describe
+CASES += [
+  ("conftest added to a gated folder", "harness",
+   lambda t: new_file(t, "tools/watteva/tests/conftest.py", EMPTY_CONFTEST),
+   "not in the harness manifest"),
+  ("conftest added above the gated folders", "harness",
+   lambda t: new_file(t, "openpilot/conftest.py", EMPTY_CONFTEST),
+   "not in the harness manifest"),
+  ("harness plugin modified", "harness",
+   lambda t: edit(t, "tools/watteva/gate_plugin.py", "RESULTS_ENV = \"WATTEVA_GATE_RESULTS\"\n",
+                  "RESULTS_ENV = \"WATTEVA_GATE_RESULTS\"  # selftest\n"),
+   "differs from the harness manifest"),
+]
 
 
 def make_tree(root, dest):
@@ -195,6 +276,8 @@ def make_tree(root, dest):
 
 
 def run_gate(gate, tree, workdir):
+  if gate == "harness":
+    return gates.check_harness(tree)
   check = gates.check_patches if gate == "patches" else gates.check_upstream
   return check(tree, workdir)
 
@@ -218,7 +301,7 @@ def run_case(root, workdir, index, case):
 def run_control(root, workdir):
   tree = make_tree(root, workdir / "control")
   out = []
-  for gate in ("patches", "upstream"):
+  for gate in ("harness", "patches", "upstream"):
     problems, _ = run_gate(gate, tree, workdir / f"control-{gate}")
     out += [f"unmodified copy fails the {gate} gate: {p}" for p in problems]
   shutil.rmtree(tree)

@@ -6,6 +6,11 @@
 Gates, in order (all must pass):
   ruff      ruff check on Python files changed since REF (default: merge-base with upstream/dev-a-src),
             untracked new ones included
+  harness   tripwire: every file that shapes the gated pytest runs (this harness, the inventory, every
+            conftest.py in or above a gated folder, pytest ini files and pyproject [tool.pytest] above
+            them, pytest11 entry points) hashes as tools/watteva/gate_harness_manifest.txt says, so a
+            harness change has to be committed in the manifest and shows up in review
+            (`--write-harness-manifest` regenerates it)
   patches   tools/watteva/tests: the collected tests are exactly gate-inventory.json "patch_tests",
             and every one of them passes (no failure, error, skip, xfail, or failing subtest)
   upstream  upstream tests for the code the fork touches: every module in "upstream_modules" is
@@ -16,28 +21,45 @@ Gates, in order (all must pass):
   selftest  gate_selftest.py: copies of the tree with injected faults (a renamed test file, all tests
             skipped, an error in place of an expected assertion failure, an interrupted run, pytest.exit
             in the last test's teardown, a run killed before it finished, pytest.exit or an exception
-            from a later pytest_sessionfinish or pytest_unconfigure hook, an expected assertion
-            extended or moved, a lost patch) must each fail these gates
+            from a later pytest_sessionfinish or pytest_unconfigure hook or wrapper however late it was
+            registered, a config cleanup that raises or exits, an expected assertion extended or
+            moved, a lost patch, a harness file added or changed) must each fail these gates
 
-Tests run under pytest (unittest and pytest styles) with tools/watteva/gate_plugin.py writing
-structured results; a run counts only if pytest finished normally (exit status 0 or 1, results
-written, status matching the process's, the test loop finished with no interruption, every
-session-finish and unconfigure hook returned, and every collected test has a complete
-setup/call/teardown report). Modules that need code this host cannot build are left out
-by name in NEEDS_SCONS. `--print-inventory` prints what is collected now, for updating the inventory
-after an upstream merge (an inventory change needs review like a code change).
+Tests run under pytest (unittest and pytest styles) through tools/watteva/gate_runner.py, with
+tools/watteva/gate_plugin.py writing structured results and the runner a completion marker after
+pytest.main() returned; a run counts only if pytest finished normally (exit status 0 or 1, results
+and marker written, both agreeing with the process status, the test loop finished with no
+interruption, every session-finish and unconfigure hook returned, and every collected test has a
+complete setup/call/teardown report). PYTEST_ADDOPTS and PYTEST_PLUGINS are dropped from the
+runs' environment, so what runs is what the tree and the manifest say. Modules that need code this
+host cannot build are left out by name in NEEDS_SCONS. `--print-inventory` prints what is collected
+now, for updating the inventory after an upstream merge (an inventory change needs review like a
+code change).
+
+Threat model: the gates defend against accidental false-green runs from reviewed code. They do not
+claim to defend against deliberately adversarial code inside the test process, which can forge
+anything that process writes; code review covers that, and the harness tripwire makes every change
+to the harness visible there.
 """
 import argparse
+import hashlib
+import importlib.metadata
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 INVENTORY = "tools/watteva/gate-inventory.json"
+HARNESS_MANIFEST = "tools/watteva/gate_harness_manifest.txt"
+HARNESS_FILES = ["tools/watteva/gates.py", "tools/watteva/gate_plugin.py", "tools/watteva/gate_runner.py",
+                 "tools/watteva/gate_selftest.py", "tools/watteva/tests/host_env.py", INVENTORY]
+PYTEST_INI_NAMES = ("pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg")
+RUN_ENV_DROPPED = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
 PATCH_TESTS = "tools/watteva/tests"
 UPSTREAM_DIRS = [
   "openpilot/selfdrive/monitoring",
@@ -55,17 +77,24 @@ EXIT_NAMES = {0: "ok", 1: "tests failed", 2: "interrupted", 3: "internal error",
 
 
 class Run:
-  """One pytest run: process status, structured results (None if never written) and the console log."""
+  """One pytest run: process status, structured results (None if never written), the runner's
+  completion marker (None if never written) and the console log."""
 
-  def __init__(self, returncode, results, log_path):
+  def __init__(self, returncode, results, done, log_path):
     self.returncode = returncode
     self.results = results
+    self.done = done
     self.log_path = log_path
 
   def problems(self):
     if self.results is None:
       return [f"pytest exited {self.returncode} without writing results: it crashed or was killed before finishing"]
     out = []
+    if self.done is None:
+      out.append(f"pytest exited {self.returncode} without the runner's completion marker: an exception or exit escaped "
+                 + "its session cleanup, or the process was killed before pytest.main returned")
+    elif self.done.get("returncode") != self.returncode:
+      out.append(f"pytest.main returned {self.done.get('returncode')} but the process exited {self.returncode}")
     if self.results["exitstatus"] != self.returncode:
       out.append(f"pytest reported status {self.results['exitstatus']} but the process exited {self.returncode}")
     if self.returncode not in (0, 1):
@@ -147,16 +176,20 @@ def run_pytest(root, targets, workdir):
   workdir = Path(workdir)
   workdir.mkdir(parents=True, exist_ok=True)
   results_path = workdir / "results.json"
+  done_path = workdir / "done.json"
   log_path = workdir / "pytest.log"
   results_path.unlink(missing_ok=True)
-  cmd = [sys.executable, "-m", "pytest", f"--rootdir={root}", "-p", "no:cacheprovider",
+  done_path.unlink(missing_ok=True)
+  cmd = [sys.executable, "-m", "tools.watteva.gate_runner", f"--rootdir={root}", "-p", "no:cacheprovider",
          "-p", "tools.watteva.tests.host_env", "-p", "tools.watteva.gate_plugin",
          "-o", "xfail_strict=true", "-o", "addopts=", "-q", *targets]
-  env = {**os.environ, "WATTEVA_GATE_RESULTS": str(results_path), "PYTHONDONTWRITEBYTECODE": "1"}
+  env = {k: v for k, v in os.environ.items() if k not in RUN_ENV_DROPPED}
+  env.update({"WATTEVA_GATE_RESULTS": str(results_path), "WATTEVA_GATE_DONE": str(done_path), "PYTHONDONTWRITEBYTECODE": "1"})
   with open(log_path, "w") as log:
     proc = subprocess.run(cmd, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
   results = json.loads(results_path.read_text()) if results_path.exists() else None
-  return Run(proc.returncode, results, log_path)
+  done = json.loads(done_path.read_text()) if done_path.exists() else None
+  return Run(proc.returncode, results, done, log_path)
 
 
 def load_inventory(root):
@@ -258,6 +291,73 @@ def check_ruff(root, base):
   return problems, f"{len(files)} changed file(s)"
 
 
+def sha256(data):
+  return hashlib.sha256(data).hexdigest()
+
+
+def harness_items(root):
+  """{label: sha256} of everything that shapes a gated pytest run: the harness files, every conftest.py
+  in a gated folder or any folder above it (pytest loads those), pytest ini files and the pyproject
+  [tool.pytest] table in those folders, entry-point metadata at the tree root (on sys.path for the
+  runs) and the pytest11 entry points this interpreter sees. A file listed in HARNESS_FILES that is
+  missing hashes as 'missing'."""
+  root = Path(root)
+  targets = [Path(PATCH_TESTS), *(Path(d) for d in UPSTREAM_DIRS)]
+  folders = sorted({anc for t in targets for anc in (t, *t.parents)})
+  items = {}
+  for rel in HARNESS_FILES:
+    path = root / rel
+    items[rel] = sha256(path.read_bytes()) if path.is_file() else "missing"
+  for folder in folders:
+    for name in ("conftest.py", *PYTEST_INI_NAMES):
+      path = root / folder / name
+      if path.is_file():
+        items[str(folder / name)] = sha256(path.read_bytes())
+    path = root / folder / "pyproject.toml"
+    if path.is_file():
+      table = tomllib.loads(path.read_text()).get("tool", {}).get("pytest")
+      items[f"{folder / 'pyproject.toml'}#tool.pytest"] = sha256(json.dumps(table, sort_keys=True).encode())
+  for target in targets:
+    for path in sorted((root / target).rglob("conftest.py")):
+      items[str(path.relative_to(root))] = sha256(path.read_bytes())
+  for pattern in ("*.dist-info/entry_points.txt", "*.egg-info/entry_points.txt"):
+    for path in sorted(root.glob(pattern)):
+      items[str(path.relative_to(root))] = sha256(path.read_bytes())
+  for ep in sorted(importlib.metadata.entry_points(group="pytest11"), key=lambda e: (e.name, e.value)):
+    items[f"pytest11:{ep.name}"] = sha256(ep.value.encode())
+  return items
+
+
+def read_manifest(root):
+  lines = (Path(root) / HARNESS_MANIFEST).read_text().splitlines()
+  return dict(reversed(line.split("  ", 1)) for line in lines if line and not line.startswith("#"))
+
+
+def write_manifest(root):
+  items = harness_items(root)
+  text = "\n".join([
+    f"# Harness manifest for {Path(__file__).name}: sha256 of everything that shapes the gated pytest runs.",
+    "# Regenerate after a harness change (reviewed like code) with:",
+    "#   uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/watteva/gates.py --write-harness-manifest",
+    *(f"{digest}  {label}" for label, digest in sorted(items.items())),
+  ]) + "\n"
+  (Path(root) / HARNESS_MANIFEST).write_text(text)
+  return items
+
+
+def check_harness(root):
+  """Returns (problems, summary): the current harness items against the checked-in manifest."""
+  if not (Path(root) / HARNESS_MANIFEST).is_file():
+    return [f"harness manifest missing: {HARNESS_MANIFEST}"], "no manifest"
+  want = read_manifest(root)
+  got = harness_items(root)
+  hint = f"(review the change, then regenerate {HARNESS_MANIFEST} with --write-harness-manifest)"
+  problems = [f"not in the harness manifest {hint}: {label}" for label in sorted(set(got) - set(want))]
+  problems += [f"in the harness manifest but gone {hint}: {label}" for label in sorted(set(want) - set(got))]
+  problems += [f"differs from the harness manifest {hint}: {label}" for label in sorted(set(got) & set(want)) if got[label] != want[label]]
+  return problems, f"{len(got)} harness items, {len(want)} in the manifest"
+
+
 def print_inventory(root):
   with tempfile.TemporaryDirectory() as work:
     patch = run_pytest(root, [PATCH_TESTS], Path(work, "patches"))
@@ -283,6 +383,8 @@ def main():
   parser.add_argument("--base", help="ref to diff against for ruff (default: merge-base with upstream/dev-a-src)")
   parser.add_argument("--no-selftest", action="store_true", help="skip the gate self-tests")
   parser.add_argument("--print-inventory", action="store_true", help="print what is collected now and exit")
+  parser.add_argument("--write-harness-manifest", action="store_true",
+                      help=f"rewrite {HARNESS_MANIFEST} from the current tree and exit (commit it with the harness change)")
   args = parser.parse_args()
 
   import pytest
@@ -290,6 +392,10 @@ def main():
     sys.exit(f"pytest {pytest.__version__} is too old; run with --with pytest==9.2.0")
   if args.print_inventory:
     print_inventory(ROOT)
+    return
+  if args.write_harness_manifest:
+    items = write_manifest(ROOT)
+    print(f"{HARNESS_MANIFEST}: {len(items)} items")
     return
 
   base = args.base or subprocess.run(["git", "merge-base", "HEAD", "upstream/dev-a-src"], cwd=ROOT,
@@ -299,6 +405,7 @@ def main():
 
   work = tempfile.mkdtemp(prefix="watteva-gates-")
   gates = [("ruff", lambda: check_ruff(ROOT, base)),
+           ("harness", lambda: check_harness(ROOT)),
            ("patches", lambda: check_patches(ROOT, Path(work, "patches"))),
            ("upstream", lambda: check_upstream(ROOT, Path(work, "upstream")))]
   if not args.no_selftest:

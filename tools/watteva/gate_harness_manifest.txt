@@ -1,0 +1,10 @@
+# Harness manifest for gates.py: sha256 of everything that shapes the gated pytest runs.
+# Regenerate after a harness change (reviewed like code) with:
+#   uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/watteva/gates.py --write-harness-manifest
+74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b  pyproject.toml#tool.pytest
+0cad83c53dbbd8509f6187af9b4908c8c887b460a151a875bcf03290a37a34c7  tools/watteva/gate-inventory.json
+e86ed08e39e971e2a04aba66d4c0ab4332e09fd6e2daa3c93d8807784ad849d5  tools/watteva/gate_plugin.py
+f4ec95fdf3cc389ed0d9c19a150de9f9d2ab5cce592a6ae8d8a0f3cb6d7d057e  tools/watteva/gate_runner.py
+7b7e3de94f9c64dcfc2924215485aa1688d901a7563e70c900aa583802ff5922  tools/watteva/gate_selftest.py
+c4076c62c5d4dd86155deeb1a4e3230c92ecb2fae3640264d13403bc5939842c  tools/watteva/gates.py
+acc79bc97fcc66556fc61117c43a561380779e144462e0c834df143913158214  tools/watteva/tests/host_env.py

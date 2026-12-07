@@ -6,15 +6,22 @@ teardown, and each unittest subTest) with its outcome, the exception type of a f
 line and file:line it failed on. It also records how the run ended: whether the test loop finished,
 and any interruption (KeyboardInterrupt, pytest.exit, a stop request), whatever exit status it chose.
 
-The file is written last: by a wrapper around pytest_unconfigure, after every pytest_sessionfinish and
-pytest_unconfigure hook has returned. The wrappers belong to a Finalizer registered after the test
-loop, so they stay outside every hook a conftest or plugin registered during collection (pluggy calls
-the last-registered tryfirst wrapper first). A pytest.exit or exception from a later hook used to
-find the results already published as a clean run (with an exit code equal to pytest's own, nothing
-was left for the gate to notice); now it is recorded as an interruption, "finalized" stays false, and
-the file is written anyway so the gate can say why. A run that died before the end leaves no file,
-and so does one interrupted before its test loop (nothing registered the Finalizer): both fail the
-gate as runs that wrote no results.
+How the end of the run is observed: the recorder installs pluggy hook-call monitoring, which wraps
+the hook executor itself, so its `after` callback runs once the whole call of pytest_sessionfinish and
+of pytest_unconfigure has returned or raised, outside every implementation and wrapper whatever their
+registration order or style (a wrapper registered during the test loop or during sessionfinish is
+included). A pytest.exit or exception from any of them is recorded as an interruption (pytest itself
+swallows a sessionfinish exit and keeps the exit status, so the process status cannot show it). The
+results are written provisionally after sessionfinish and finally after unconfigure, with "finalized"
+true only when both completed. gate_runner.py adds a completion marker written after pytest.main()
+returned, past pytest's own cleanup callbacks, which no hook can observe. A run that died before the
+end leaves no results or no marker, and the gate rejects it.
+
+Threat model (same as tools/watteva/README.md): this guards against accidental false-green runs from
+reviewed code: tests skipped, not collected or erroring, crashes, aborts, interruptions, cleanup
+failures and partial runs. It does not claim to defend against deliberately adversarial code running
+inside the test process, which can forge anything the process writes; that is covered by code review,
+with the harness manifest tripwire in gates.py making every change to this harness visible.
 """
 import json
 import os
@@ -66,16 +73,33 @@ class Recorder:
     self.interruptions = []
     self.exitstatus = None  # pytest's own, as handed to pytest_sessionfinish
     self.finalized = False  # every sessionfinish and unconfigure hook returned normally
+    self.aborted = False
+
+  def install(self, pluginmanager):
+    pluginmanager.add_hookcall_monitoring(self.before_hook, self.after_hook)
+
+  def before_hook(self, hook_name, hook_impls, kwargs):
+    pass
+
+  def after_hook(self, outcome, hook_name, hook_impls, kwargs):
+    """After the whole call of a hook: every implementation and wrapper, in any registration order."""
+    name = getattr(hook_name, "name", hook_name)
+    if name not in ("pytest_sessionfinish", "pytest_unconfigure"):
+      return
+    if name == "pytest_sessionfinish":
+      self.exitstatus = int(kwargs["exitstatus"])
+    exc = outcome.exception
+    if exc is not None:
+      self.aborted = True
+      self.interruptions.append(f"{name} aborted by {describe_abort(exc)}")
+    if name == "pytest_unconfigure":
+      self.finalized = not self.aborted
+    self.write()  # provisional after sessionfinish (finalized false), final after unconfigure
 
   @pytest.hookimpl(wrapper=True)
   def pytest_runtestloop(self, session):
-    try:
-      result = yield
-    finally:
-      # after the loop, so after every conftest and plugin collection loaded: the Finalizer's wrappers
-      # are then the outermost around pytest_sessionfinish and pytest_unconfigure
-      session.config.pluginmanager.register(Finalizer(self), "watteva-gate-finalizer")
     # reached only if the loop returned instead of raising (KeyboardInterrupt, pytest.exit, ...)
+    result = yield
     self.loop_finished = True
     if session.shouldstop:
       self.interruptions.append(f"stop requested: {session.shouldstop}")
@@ -139,41 +163,6 @@ def describe_abort(exc):
   return f"{type(exc).__name__}: {msg}{code_text}"
 
 
-class Finalizer:
-  """Registered by the Recorder after the test loop; publishes the results only once every other
-  pytest_sessionfinish and pytest_unconfigure hook has returned. An exit or exception from one of them
-  is recorded as an interruption and the results are written unfinalized, then it is re-raised."""
-
-  def __init__(self, recorder):
-    self.recorder = recorder
-    self.aborted = False
-
-  def abort(self, hook, exc):
-    self.aborted = True
-    self.recorder.interruptions.append(f"{hook} aborted by {describe_abort(exc)}")
-    self.recorder.write()
-
-  @pytest.hookimpl(wrapper=True, tryfirst=True)
-  def pytest_sessionfinish(self, session, exitstatus):
-    self.recorder.exitstatus = int(exitstatus)
-    try:
-      return (yield)
-    except BaseException as e:
-      self.abort("pytest_sessionfinish", e)  # pytest still calls pytest_unconfigure afterwards
-      raise
-
-  @pytest.hookimpl(wrapper=True, tryfirst=True)
-  def pytest_unconfigure(self, config):
-    try:
-      result = yield
-    except BaseException as e:
-      self.abort("pytest_unconfigure", e)
-      raise
-    self.recorder.finalized = not self.aborted
-    self.recorder.write()
-    return result
-
-
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
   outcome = yield
@@ -186,4 +175,6 @@ def pytest_runtest_makereport(item, call):
 def pytest_configure(config):
   path = os.environ.get(RESULTS_ENV)
   if path:
-    config.pluginmanager.register(Recorder(path, config.rootpath), "watteva-gate-recorder")
+    recorder = Recorder(path, config.rootpath)
+    config.pluginmanager.register(recorder, "watteva-gate-recorder")
+    recorder.install(config.pluginmanager)
