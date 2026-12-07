@@ -11,11 +11,14 @@ the hook executor itself, so its `after` callback runs once the whole call of py
 of pytest_unconfigure has returned or raised, outside every implementation and wrapper whatever their
 registration order or style (a wrapper registered during the test loop or during sessionfinish is
 included). A pytest.exit or exception from any of them is recorded as an interruption (pytest itself
-swallows a sessionfinish exit and keeps the exit status, so the process status cannot show it). The
+swallows a sessionfinish exit and keeps the exit status, so the process status cannot show it). A
+monitor added after the recorder's would run outside it, so every callback also checks that pluggy's
+hook executor is still the one our monitoring left, and records any change as an interruption. The
 results are written provisionally after sessionfinish and finally after unconfigure, with "finalized"
-true only when both completed. gate_runner.py adds a completion marker written after pytest.main()
-returned, past pytest's own cleanup callbacks, which no hook can observe. A run that died before the
-end leaves no results or no marker, and the gate rejects it.
+true only when both completed. gate_runner.py adds a completion marker written at interpreter exit,
+after pytest.main() returned, past pytest's own cleanup callbacks, which no hook can observe, and a
+file of errors that reached the interpreter (atexit callbacks raising, unraisable and thread
+exceptions). A run that died before the end leaves no results or no marker, and the gate rejects it.
 
 Threat model (same as tools/watteva/README.md): this guards against accidental false-green runs from
 reviewed code: tests skipped, not collected or erroring, crashes, aborts, interruptions, cleanup
@@ -74,15 +77,26 @@ class Recorder:
     self.exitstatus = None  # pytest's own, as handed to pytest_sessionfinish
     self.finalized = False  # every sessionfinish and unconfigure hook returned normally
     self.aborted = False
+    self.pluginmanager = None
+    self.executor = None  # pluggy's hook executor as left by our monitoring: a later monitor replaces it
 
   def install(self, pluginmanager):
     pluginmanager.add_hookcall_monitoring(self.before_hook, self.after_hook)
+    self.pluginmanager = pluginmanager
+    self.executor = pluginmanager._inner_hookexec
 
   def before_hook(self, hook_name, hook_impls, kwargs):
     pass
 
   def after_hook(self, outcome, hook_name, hook_impls, kwargs):
     """After the whole call of a hook: every implementation and wrapper, in any registration order."""
+    if self.pluginmanager._inner_hookexec is not self.executor and not self.aborted:
+      # a monitor added after ours runs outside it: an abort from its callbacks (pluggy lets them
+      # raise) would reach pytest without passing here. Sticky: it is checked on every hook call,
+      # so the first call after the change records it, whether or not the monitor is removed later.
+      self.aborted = True
+      self.interruptions.append("a hook-call monitor was added after the recorder's (the hook executor changed), so a later "
+                                + "abort could run outside the recorder: unsupported")
     name = getattr(hook_name, "name", hook_name)
     if name not in ("pytest_sessionfinish", "pytest_unconfigure"):
       return

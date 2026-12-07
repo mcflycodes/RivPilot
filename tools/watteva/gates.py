@@ -6,11 +6,15 @@
 Gates, in order (all must pass):
   ruff      ruff check on Python files changed since REF (default: merge-base with upstream/dev-a-src),
             untracked new ones included
-  harness   tripwire: every file that shapes the gated pytest runs (this harness, the inventory, every
-            conftest.py in or above a gated folder, pytest ini files and pyproject [tool.pytest] above
-            them, pytest11 entry points) hashes as tools/watteva/gate_harness_manifest.txt says, so a
-            harness change has to be committed in the manifest and shows up in review
-            (`--write-harness-manifest` regenerates it)
+  harness   tripwire: everything that shapes the gated pytest runs hashes as
+            tools/watteva/gate_harness_manifest.txt says: the gate package (every .py in tools/watteva,
+            the inventory, the tests package's __init__ and host_env, every package __init__ on the
+            import path of a -p plugin or the runner), every conftest.py in or above a gated folder and
+            the modules their pytest_plugins name, every configuration file name pytest itself looks
+            for (pytest's own list) in those folders, with pyproject.toml reduced to its [tool.pytest]
+            table, entry-point metadata at the tree root, and every pytest11 plugin the interpreter
+            sees (distribution name, version, RECORD and module source). A harness change has to be
+            committed in the manifest and shows up in review (`--write-harness-manifest` regenerates it)
   patches   tools/watteva/tests: the collected tests are exactly gate-inventory.json "patch_tests",
             and every one of them passes (no failure, error, skip, xfail, or failing subtest)
   upstream  upstream tests for the code the fork touches: every module in "upstream_modules" is
@@ -26,12 +30,14 @@ Gates, in order (all must pass):
             moved, a lost patch, a harness file added or changed) must each fail these gates
 
 Tests run under pytest (unittest and pytest styles) through tools/watteva/gate_runner.py, with
-tools/watteva/gate_plugin.py writing structured results and the runner a completion marker after
-pytest.main() returned; a run counts only if pytest finished normally (exit status 0 or 1, results
-and marker written, both agreeing with the process status, the test loop finished with no
-interruption, every session-finish and unconfigure hook returned, and every collected test has a
-complete setup/call/teardown report). PYTEST_ADDOPTS and PYTEST_PLUGINS are dropped from the
-runs' environment, so what runs is what the tree and the manifest say. Modules that need code this
+tools/watteva/gate_plugin.py writing structured results and the runner a completion marker at
+interpreter exit after pytest.main() returned, plus a file of errors that reached the interpreter
+(atexit callbacks raising, unraisable and thread exceptions); a run counts only if pytest finished
+normally (exit status 0 or 1, results and marker written, both agreeing with the process status, no
+late error, the test loop finished with no interruption, every session-finish and unconfigure hook
+returned with no later hook-call monitor added, and every collected test has a complete
+setup/call/teardown report). PYTEST_ADDOPTS and PYTEST_PLUGINS are dropped from the runs'
+environment, so what runs is what the tree and the manifest say. Modules that need code this
 host cannot build are left out by name in NEEDS_SCONS. `--print-inventory` prints what is collected
 now, for updating the inventory after an upstream merge (an inventory change needs review like a
 code change).
@@ -42,8 +48,11 @@ anything that process writes; code review covers that, and the harness tripwire 
 to the harness visible there.
 """
 import argparse
+import ast
+import configparser
 import hashlib
 import importlib.metadata
+import importlib.util
 import json
 import os
 import shutil
@@ -56,9 +65,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 INVENTORY = "tools/watteva/gate-inventory.json"
 HARNESS_MANIFEST = "tools/watteva/gate_harness_manifest.txt"
-HARNESS_FILES = ["tools/watteva/gates.py", "tools/watteva/gate_plugin.py", "tools/watteva/gate_runner.py",
-                 "tools/watteva/gate_selftest.py", "tools/watteva/tests/host_env.py", INVENTORY]
-PYTEST_INI_NAMES = ("pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg")
+GATE_PACKAGE = "tools/watteva"
+GATE_PLUGINS = ["tools.watteva.tests.host_env", "tools.watteva.gate_plugin"]  # the -p plugins of every run
+GATE_RUNNER = "tools.watteva.gate_runner"
+HARNESS_FILES = [INVENTORY, "tools/watteva/tests/__init__.py", "tools/watteva/tests/host_env.py"]
 RUN_ENV_DROPPED = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
 PATCH_TESTS = "tools/watteva/tests"
 UPSTREAM_DIRS = [
@@ -80,10 +90,11 @@ class Run:
   """One pytest run: process status, structured results (None if never written), the runner's
   completion marker (None if never written) and the console log."""
 
-  def __init__(self, returncode, results, done, log_path):
+  def __init__(self, returncode, results, done, late_errors, log_path):
     self.returncode = returncode
     self.results = results
     self.done = done
+    self.late_errors = late_errors
     self.log_path = log_path
 
   def problems(self):
@@ -95,6 +106,9 @@ class Run:
                  + "its session cleanup, or the process was killed before pytest.main returned")
     elif self.done.get("returncode") != self.returncode:
       out.append(f"pytest.main returned {self.done.get('returncode')} but the process exited {self.returncode}")
+    for err in self.late_errors:
+      out.append(f"an error escaped to the interpreter after the tests ({err['kind']}: {err['type']}: {err['message']}; "
+                 + f"{err['where']}): the run did not complete normally")
     if self.results["exitstatus"] != self.returncode:
       out.append(f"pytest reported status {self.results['exitstatus']} but the process exited {self.returncode}")
     if self.returncode not in (0, 1):
@@ -177,19 +191,23 @@ def run_pytest(root, targets, workdir):
   workdir.mkdir(parents=True, exist_ok=True)
   results_path = workdir / "results.json"
   done_path = workdir / "done.json"
+  late_path = workdir / "late-errors.jsonl"
   log_path = workdir / "pytest.log"
-  results_path.unlink(missing_ok=True)
-  done_path.unlink(missing_ok=True)
-  cmd = [sys.executable, "-m", "tools.watteva.gate_runner", f"--rootdir={root}", "-p", "no:cacheprovider",
-         "-p", "tools.watteva.tests.host_env", "-p", "tools.watteva.gate_plugin",
-         "-o", "xfail_strict=true", "-o", "addopts=", "-q", *targets]
+  for path in (results_path, done_path, late_path):
+    path.unlink(missing_ok=True)
+  cmd = [sys.executable, "-m", GATE_RUNNER, f"--rootdir={root}", "-p", "no:cacheprovider"]
+  for plugin in GATE_PLUGINS:
+    cmd += ["-p", plugin]
+  cmd += ["-o", "xfail_strict=true", "-o", "addopts=", "-q", *targets]
   env = {k: v for k, v in os.environ.items() if k not in RUN_ENV_DROPPED}
-  env.update({"WATTEVA_GATE_RESULTS": str(results_path), "WATTEVA_GATE_DONE": str(done_path), "PYTHONDONTWRITEBYTECODE": "1"})
+  env.update({"WATTEVA_GATE_RESULTS": str(results_path), "WATTEVA_GATE_DONE": str(done_path),
+              "WATTEVA_GATE_LATE_ERRORS": str(late_path), "PYTHONDONTWRITEBYTECODE": "1"})
   with open(log_path, "w") as log:
     proc = subprocess.run(cmd, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
   results = json.loads(results_path.read_text()) if results_path.exists() else None
   done = json.loads(done_path.read_text()) if done_path.exists() else None
-  return Run(proc.returncode, results, done, log_path)
+  late_errors = [json.loads(line) for line in late_path.read_text().splitlines() if line.strip()] if late_path.exists() else []
+  return Run(proc.returncode, results, done, late_errors, log_path)
 
 
 def load_inventory(root):
@@ -295,36 +313,113 @@ def sha256(data):
   return hashlib.sha256(data).hexdigest()
 
 
+def file_digest(path):
+  return sha256(path.read_bytes()) if path.is_file() else "missing"
+
+
+def module_files(dotted):
+  """Relative paths a dotted module name executes when imported from the tree root: the module file
+  (or its package __init__) and the __init__ of every package above it, present or not."""
+  parts = dotted.split(".")
+  out = [Path(*parts[:i], "__init__.py") for i in range(1, len(parts))]
+  out.append(Path(*parts).with_suffix(".py"))
+  out.append(Path(*parts, "__init__.py"))
+  return out
+
+
+def pytest_plugins_of(conftest):
+  """Module names a conftest's module-level `pytest_plugins` assignment names (pytest imports them)."""
+  try:
+    tree = ast.parse(conftest.read_text())
+  except SyntaxError:
+    return ["<unparseable>"]
+  names = []
+  for node in tree.body:
+    targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
+    if any(isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in targets):
+      try:
+        value = ast.literal_eval(node.value)
+      except ValueError:
+        names.append("<dynamic>")
+        continue
+      names += [value] if isinstance(value, str) else list(value)
+  return names
+
+
+def tree_entry_points(path, group):
+  """(name, module) of the entry points of `group` in an entry_points.txt."""
+  parser = configparser.ConfigParser(interpolation=None)
+  try:
+    parser.read_string(path.read_text())
+  except configparser.Error:
+    return [("<unparseable>", "<unparseable>")]
+  return [(name, value.split(":")[0].strip()) for name, value in parser.items(group)] if parser.has_section(group) else []
+
+
+def installed_plugin_digest(ep):
+  """Fingerprint of an installed pytest11 plugin: entry point, distribution name and version, its RECORD
+  (every installed file's hash) and the plugin module's own source as the interpreter resolves it."""
+  dist = ep.dist
+  parts = [ep.value, f"{dist.name} {dist.version}" if dist else "no distribution", (dist.read_text("RECORD") if dist else None) or ""]
+  module = ep.value.split(":")[0]
+  spec = importlib.util.find_spec(module) if module.split(".")[0] not in sys.builtin_module_names else None
+  origin = Path(spec.origin) if spec is not None and spec.origin and spec.origin != "built-in" else None
+  parts.append(file_digest(origin) if origin else "no source file")
+  return sha256("\n".join(parts).encode())
+
+
 def harness_items(root):
-  """{label: sha256} of everything that shapes a gated pytest run: the harness files, every conftest.py
-  in a gated folder or any folder above it (pytest loads those), pytest ini files and the pyproject
-  [tool.pytest] table in those folders, entry-point metadata at the tree root (on sys.path for the
-  runs) and the pytest11 entry points this interpreter sees. A file listed in HARNESS_FILES that is
-  missing hashes as 'missing'."""
+  """{label: sha256} of everything that shapes a gated pytest run. See the module docstring's `harness`
+  gate. A listed file that is missing hashes as 'missing', so adding it later is a change too."""
   root = Path(root)
+  from _pytest.config.findpaths import CONFIG_LOADERS_BY_NAME  # pytest's own list of configuration file names
   targets = [Path(PATCH_TESTS), *(Path(d) for d in UPSTREAM_DIRS)]
   folders = sorted({anc for t in targets for anc in (t, *t.parents)})
   items = {}
+  for path in sorted((root / GATE_PACKAGE).glob("*.py")):
+    items[str(path.relative_to(root))] = file_digest(path)
   for rel in HARNESS_FILES:
-    path = root / rel
-    items[rel] = sha256(path.read_bytes()) if path.is_file() else "missing"
+    items[rel] = file_digest(root / rel)
+  for dotted in [*GATE_PLUGINS, GATE_RUNNER]:
+    for rel in module_files(dotted):
+      items[str(rel)] = file_digest(root / rel)
+  conftests = set()
   for folder in folders:
-    for name in ("conftest.py", *PYTEST_INI_NAMES):
+    for name in CONFIG_LOADERS_BY_NAME:
       path = root / folder / name
-      if path.is_file():
-        items[str(folder / name)] = sha256(path.read_bytes())
-    path = root / folder / "pyproject.toml"
-    if path.is_file():
-      table = tomllib.loads(path.read_text()).get("tool", {}).get("pytest")
-      items[f"{folder / 'pyproject.toml'}#tool.pytest"] = sha256(json.dumps(table, sort_keys=True).encode())
+      if not path.is_file():
+        continue
+      if name == "pyproject.toml":
+        table = tomllib.loads(path.read_text()).get("tool", {}).get("pytest")
+        items[f"{folder / name}#tool.pytest"] = sha256(json.dumps(table, sort_keys=True).encode())
+      else:
+        items[str(folder / name)] = file_digest(path)
+    if (root / folder / "conftest.py").is_file():
+      conftests.add(folder / "conftest.py")
   for target in targets:
-    for path in sorted((root / target).rglob("conftest.py")):
-      items[str(path.relative_to(root))] = sha256(path.read_bytes())
-  for pattern in ("*.dist-info/entry_points.txt", "*.egg-info/entry_points.txt"):
+    conftests.update(p.relative_to(root) for p in (root / target).rglob("conftest.py"))
+  for rel in sorted(conftests):
+    items[str(rel)] = file_digest(root / rel)
+    for dotted in pytest_plugins_of(root / rel):
+      label = f"{rel}#pytest_plugins:{dotted}"
+      files = [rel2 for rel2 in module_files(dotted) if (root / rel2).is_file()] if dotted.replace(".", "").isidentifier() else []
+      if files:
+        items[label] = sha256("\n".join(f"{rel2} {file_digest(root / rel2)}" for rel2 in files).encode())
+      else:
+        spec = importlib.util.find_spec(dotted) if dotted.replace(".", "").isidentifier() else None
+        origin = Path(spec.origin) if spec is not None and spec.origin and spec.origin != "built-in" else None
+        items[label] = file_digest(origin) if origin else "unresolved"
+  for pattern in ("*.dist-info/*", "*.egg-info/*"):
     for path in sorted(root.glob(pattern)):
-      items[str(path.relative_to(root))] = sha256(path.read_bytes())
+      if path.is_file():
+        items[str(path.relative_to(root))] = file_digest(path)
+      if path.name == "entry_points.txt":  # a plugin shipped in the tree: its module source counts too
+        for name, dotted in tree_entry_points(path, "pytest11"):
+          files = [rel for rel in module_files(dotted) if (root / rel).is_file()]
+          items[f"{path.parent.relative_to(root)}#pytest11:{name}"] = (
+            sha256("\n".join(f"{rel} {file_digest(root / rel)}" for rel in files).encode()) if files else "unresolved")
   for ep in sorted(importlib.metadata.entry_points(group="pytest11"), key=lambda e: (e.name, e.value)):
-    items[f"pytest11:{ep.name}"] = sha256(ep.value.encode())
+    items[f"pytest11:{ep.name}"] = installed_plugin_digest(ep)
   return items
 
 

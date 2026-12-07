@@ -73,10 +73,17 @@ status 1. Two mechanisms see the end of the run. The recorder watches the whole 
 implementation and wrapper whatever their registration order, so a `pytest.exit` or exception from
 any of them, however late it was registered and whatever exit code it chooses, is recorded as an
 interruption before the results are written (pytest itself swallows a sessionfinish exit, so the
-process status cannot show it). pytest's own cleanup callbacks run after those hooks, outside any
-hook, so the runner writes a separate completion marker only after `pytest.main()` returned; the
-gate requires the marker and its status must match the process's. `PYTEST_ADDOPTS` and
-`PYTEST_PLUGINS` are dropped from the runs' environment, so only the tree decides what runs.
+process status cannot show it). A monitor added after the recorder's would run outside it,
+so the recorder also checks on every hook call that pluggy's hook executor is still the one its
+monitoring left, and records a change as an interruption. pytest's own cleanup callbacks run after
+those hooks, outside any hook, so the runner writes a separate completion marker only at interpreter
+exit after `pytest.main()` returned, from an atexit handler registered before pytest is imported so
+it runs after every callback registered later; the gate requires the marker and its status must
+match the process's. Errors that reach the interpreter without changing the exit status (an atexit
+callback raising, an exception in a `__del__`, an unhandled thread exception outside a test phase)
+are captured by the runner's `sys.unraisablehook` and `threading.excepthook` into a file the gate
+reads, and any entry fails the run. `PYTEST_ADDOPTS` and `PYTEST_PLUGINS` are dropped from the runs'
+environment, so only the tree decides what runs.
 
 What must be collected and what may fail is listed in `gate-inventory.json`, not inferred from the
 run:
@@ -84,7 +91,7 @@ run:
 | Gate | Passes when |
 |---|---|
 | `ruff` | `ruff check` (repo config) is clean on every Python file changed since the merge-base with `upstream/dev-a-src`, plus untracked ones. |
-| `harness` | Tripwire: everything that shapes the gated pytest runs hashes as `gate_harness_manifest.txt` says: the harness files (`gates.py`, `gate_plugin.py`, `gate_runner.py`, `gate_selftest.py`, `tests/host_env.py`, `gate-inventory.json`), every `conftest.py` in a gated folder or any folder above it (pytest loads those), `pytest.ini`/`.pytest.ini`/`tox.ini`/`setup.cfg` and the `[tool.pytest]` table of `pyproject.toml` in those folders, entry-point metadata at the tree root, and the `pytest11` entry points the interpreter sees. Anything added, removed or changed fails the gate until the manifest is regenerated, so a harness change has to be committed in the manifest and shows up in review. Regenerate with `uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/watteva/gates.py --write-harness-manifest` and commit the result with the change it describes. |
+| `harness` | Tripwire: everything that shapes the gated pytest runs hashes as `gate_harness_manifest.txt` says: the gate package (every `.py` directly in `tools/watteva`, `gate-inventory.json`, `tests/__init__.py`, `tests/host_env.py`, and every package `__init__.py` on the import path of a `-p` plugin or the runner, present or not), every `conftest.py` in a gated folder or any folder above it (pytest loads those) and the modules their `pytest_plugins` name, every configuration file name pytest itself looks for (its own list for the pinned version: `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini`, `setup.cfg`) in those folders, with `pyproject.toml` reduced to its `[tool.pytest]` table, every file of `*.dist-info`/`*.egg-info` at the tree root, and every `pytest11` plugin the interpreter sees (distribution name, version, RECORD and the plugin module's source). Anything added, removed or changed fails the gate until the manifest is regenerated, so a harness change has to be committed in the manifest and shows up in review. Regenerate with `uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/watteva/gates.py --write-harness-manifest` and commit the result with the change it describes. |
 | `patches` | The SLA patch tests must pass. Missing, skipped, xfail, failed or erroring required cases fail the gate; where an inventory is present, collection must match it exactly. |
 | `upstream` | Upstream tests run unmodified. Only the explicitly listed SLA assertion failures are expected; new failures or errors fail the gate, as does an expected failure that passes. |
 | `selftest` | Faults injected into a disposable copy must fail the appropriate gate; the unmodified control must pass. The self-test source defines the scenarios. |

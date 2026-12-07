@@ -1,27 +1,77 @@
-"""Child runner for tools/watteva/gates.py: pytest.main(), then a completion marker.
+"""Child runner for tools/watteva/gates.py: pytest.main(), a completion marker, and late errors.
 
-pytest's own cleanup (config.add_cleanup callbacks) runs after pytest_unconfigure, outside every hook,
-so an exception or os._exit there escapes every in-process hook and could leave a process exit status
-equal to a normal run's. The marker named by WATTEVA_GATE_DONE is written only after pytest.main()
-returned, which is after that cleanup, with the status it returned; the gate requires it besides the
-plugin's results, and both must agree with the process exit status. Nothing that ends the interpreter
-early, from any hook or cleanup, can leave the marker behind.
+Two things end a run after every pytest hook has returned, where no plugin can see them:
+
+- pytest's own cleanup (config.add_cleanup callbacks) runs after pytest_unconfigure. An exception or
+  os._exit there could leave a process exit status equal to a normal run's. The marker named by
+  WATTEVA_GATE_DONE carries the status pytest.main() returned and is written from this module's own
+  atexit handler, registered before pytest is even imported so that it runs after every atexit
+  callback registered later (atexit runs them last-registered first). The gate requires it, and its
+  status must match the process's. Nothing that ends the interpreter early, from any hook, cleanup
+  or later atexit callback, can leave the marker behind.
+- Interpreter shutdown: an atexit callback that raises, an exception in a __del__, or an unhandled
+  exception in a thread outside a test phase, is only printed by Python ("Exception ignored in ...")
+  and does not change the exit status. This module installs sys.unraisablehook and
+  threading.excepthook (before pytest, and again after pytest.main() returned, since pytest's own
+  plugins replace them during the tests and restore ours) that append each such error, as it happens,
+  to the file next to the marker named in WATTEVA_GATE_LATE_ERRORS, and then call the previous hook so
+  the log still shows it. The gate rejects a run whose file has an entry.
 """
+import atexit
 import json
 import os
 import sys
-
-import pytest
+import threading
 
 MARKER_ENV = "WATTEVA_GATE_DONE"
+LATE_ERRORS_ENV = "WATTEVA_GATE_LATE_ERRORS"
+
+state = {"returncode": None}  # set only when pytest.main() returned
+
+
+def write_marker():
+  marker = os.environ.get(MARKER_ENV)
+  if marker and state["returncode"] is not None:
+    with open(marker, "w") as f:
+      json.dump({"returncode": state["returncode"]}, f)
+
+
+def record_late_error(kind, exc_type, exc_value, where):
+  path = os.environ.get(LATE_ERRORS_ENV)
+  if path:
+    with open(path, "a") as f:
+      f.write(json.dumps({"kind": kind, "type": getattr(exc_type, "__name__", str(exc_type)),
+                          "message": str(exc_value), "where": where}) + "\n")
+
+
+def install_hooks():
+  previous_unraisable = sys.unraisablehook
+  previous_thread = threading.excepthook
+
+  def unraisable_hook(unraisable):
+    record_late_error("unraisable", unraisable.exc_type, unraisable.exc_value,
+                      f"{unraisable.err_msg or 'Exception ignored in'}: {unraisable.object!r}")
+    previous_unraisable(unraisable)
+
+  def thread_hook(args):
+    record_late_error("thread", args.exc_type, args.exc_value, f"thread {getattr(args.thread, 'name', '?')}")
+    previous_thread(args)
+
+  if getattr(sys.unraisablehook, "watteva", False) is not True:
+    unraisable_hook.watteva = True
+    sys.unraisablehook = unraisable_hook
+  if getattr(threading.excepthook, "watteva", False) is not True:
+    thread_hook.watteva = True
+    threading.excepthook = thread_hook
 
 
 def main(argv):
-  marker = os.environ.get(MARKER_ENV)
+  atexit.register(write_marker)  # first registered, so last run: after every callback pytest or a plugin adds
+  install_hooks()
+  import pytest  # after the atexit registration, so nothing it imports registers a callback that runs after ours
   code = int(pytest.main(argv))
-  if marker:  # reached only when pytest.main returned: every hook and every config cleanup is done
-    with open(marker, "w") as f:
-      json.dump({"returncode": code}, f)
+  state["returncode"] = code  # reached only when pytest.main returned: every hook and every config cleanup is done
+  install_hooks()  # pytest restores the hooks it found; make sure ours are the ones that see the shutdown
   return code
 
 

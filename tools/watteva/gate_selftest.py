@@ -135,6 +135,48 @@ def pytest_sessionfinish(session, exitstatus):
 
 EMPTY_CONFTEST = "# selftest: a conftest the harness manifest does not list\n"
 
+# the reviewer's round-5 probe: a reporting plugin adds its own pluggy hook-call monitor after the
+# recorder's, so its callbacks run outside the recorder's, and aborts from there with pytest's status
+OUTER_MONITOR_EXIT_CONFTEST = """import pytest
+
+
+def pytest_sessionstart(session):
+  def before(name, impls, kwargs):
+    pass
+
+  def after(outcome, name, impls, kwargs):
+    if name == "pytest_sessionfinish" and {condition}:
+      pytest.exit("monitor report failure", returncode=int(kwargs["exitstatus"]))
+
+  session.config.pluginmanager.add_hookcall_monitoring(before, after)
+"""
+
+# interpreter shutdown: an atexit callback that raises only prints "Exception ignored in atexit
+# callback" and keeps the exit status; one that exits the process skips the runner's marker
+ATEXIT_RAISE_CONFTEST = """import atexit
+
+
+def cleanup():
+  raise RuntimeError("selftest: interpreter cleanup failed")
+
+
+def pytest_configure(config):
+  atexit.register(cleanup)
+"""
+
+ATEXIT_OS_EXIT_CONFTEST = """import atexit
+import os
+
+
+def pytest_sessionfinish(session, exitstatus):
+  atexit.register(lambda: os._exit(int(exitstatus)))
+"""
+
+PYTEST_TOML = '[pytest]\nconsole_output_style = "count"\n'
+LOCAL_PLUGIN_CONFTEST = 'pytest_plugins = ["selftest_local_plugin"]\n'
+LOCAL_PLUGIN = "def pytest_configure(config):\n  pass\n"
+LOCAL_PLUGIN_CHANGED = "def pytest_configure(config):\n  config.selftest_changed = True\n"
+
 LAST_UPSTREAM_DIR = "openpilot/sunnypilot/selfdrive/controls/lib/tests"  # holds the last module the upstream gate runs
 SESSION_CONFTEST_DIR = {"patches": "tools/watteva/tests", "upstream": "openpilot/selfdrive/monitoring"}
 
@@ -160,6 +202,7 @@ def new_file(tree, rel, text):
   path = tree / rel
   if path.exists():
     raise Broken(f"{rel} already exists; the case would overwrite it")
+  path.parent.mkdir(parents=True, exist_ok=True)
   path.write_text(text)
 
 
@@ -176,6 +219,28 @@ def session_conftest(tree, gate, text):
   """A conftest in a folder the gate collects, so pytest loads it during collection: after the
   recorder's plugin was registered, like any plugin a test tree brings along."""
   new_file(tree, f"{SESSION_CONFTEST_DIR[gate]}/conftest.py", text)
+
+
+def manifested_then_changed(tree, files, change):
+  """Add files to the copy, regenerate the copy's manifest so they count as reviewed, then apply
+  `change`: the tripwire must still catch the later change."""
+  for rel, text in files.items():
+    new_file(tree, rel, text)
+  gates.write_manifest(tree)
+  change(tree)
+
+
+def installed_plugin(tree, module_text):
+  """A pytest11 plugin at the tree root (on sys.path for the runs): distribution metadata and module."""
+  new_file(tree, "selftest_plugin-1.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: selftest-plugin\nVersion: 1.0\n")
+  new_file(tree, "selftest_plugin-1.0.dist-info/entry_points.txt", "[pytest11]\nselftest_plugin = selftest_plugin\n")
+  new_file(tree, "selftest_plugin.py", module_text)
+
+
+def installed_plugin_changed(tree):
+  installed_plugin(tree, LOCAL_PLUGIN)
+  gates.write_manifest(tree)
+  (tree / "selftest_plugin.py").write_text(LOCAL_PLUGIN_CHANGED)
 
 
 
@@ -238,7 +303,22 @@ for _gate in ("patches", "upstream"):
     (f"config cleanup exits the process with pytest's own status ({_gate})", _gate,
      lambda t, g=_gate: session_conftest(t, g, CLEANUP_OS_EXIT_CONFTEST),
      "without the runner's completion marker"),
+    (f"hook-call monitor added after the recorder's aborts with pytest's own status ({_gate})", _gate,
+     lambda t, g=_gate: session_conftest(t, g, OUTER_MONITOR_EXIT_CONFTEST.format(condition="True")),
+     "hook-call monitor was added"),
+    (f"atexit callback raises ({_gate})", _gate,
+     lambda t, g=_gate: session_conftest(t, g, ATEXIT_RAISE_CONFTEST),
+     "escaped to the interpreter"),
+    (f"atexit callback exits the process with pytest's own status ({_gate})", _gate,
+     lambda t, g=_gate: session_conftest(t, g, ATEXIT_OS_EXIT_CONFTEST),
+     "without the runner's completion marker"),
   ]
+CASES += [
+  # the reviewer's exact reproduction: the monitor aborts only after a run with failing tests (status 1)
+  ("hook-call monitor added after the recorder's aborts after a status-1 run (upstream)", "upstream",
+   lambda t: session_conftest(t, "upstream", OUTER_MONITOR_EXIT_CONFTEST.format(condition='int(kwargs["exitstatus"]) == 1')),
+   "hook-call monitor was added"),
+]
 # the harness tripwire: a conftest pytest would load for a gated run, or a harness file, that the
 # checked-in manifest does not describe
 CASES += [
@@ -251,6 +331,24 @@ CASES += [
   ("harness plugin modified", "harness",
    lambda t: edit(t, "tools/watteva/gate_plugin.py", "RESULTS_ENV = \"WATTEVA_GATE_RESULTS\"\n",
                   "RESULTS_ENV = \"WATTEVA_GATE_RESULTS\"  # selftest\n"),
+   "differs from the harness manifest"),
+  ("pytest.toml added at the root", "harness", lambda t: new_file(t, "pytest.toml", PYTEST_TOML), "not in the harness manifest"),
+  (".pytest.toml added at the root", "harness", lambda t: new_file(t, ".pytest.toml", PYTEST_TOML), "not in the harness manifest"),
+  ("gate package initializer modified", "harness",
+   lambda t: (t / "tools/watteva/__init__.py").write_text("# selftest: changed harness package initialization\n"),
+   "differs from the harness manifest"),
+  ("tests package initializer modified", "harness",
+   lambda t: (t / "tools/watteva/tests/__init__.py").write_text("import atexit\natexit.register(lambda: None)  # selftest\n"),
+   "differs from the harness manifest"),
+  ("package __init__ added on a plugin's import path", "harness",
+   lambda t: new_file(t, "tools/__init__.py", "# selftest\n"),
+   "differs from the harness manifest"),
+  ("local pytest_plugins module changed after being manifested", "harness",
+   lambda t: manifested_then_changed(t, {"conftest.py": LOCAL_PLUGIN_CONFTEST, "selftest_local_plugin.py": LOCAL_PLUGIN},
+                                     lambda t: (t / "selftest_local_plugin.py").write_text(LOCAL_PLUGIN_CHANGED)),
+   "differs from the harness manifest"),
+  ("installed pytest11 plugin changed after being manifested", "harness",
+   lambda t: installed_plugin_changed(t),
    "differs from the harness manifest"),
 ]
 

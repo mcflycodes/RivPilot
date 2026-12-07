@@ -2,9 +2,15 @@
 # Regenerate after a harness change (reviewed like code) with:
 #   uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/watteva/gates.py --write-harness-manifest
 74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b  pyproject.toml#tool.pytest
+missing  tools/__init__.py
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  tools/watteva/__init__.py
 0cad83c53dbbd8509f6187af9b4908c8c887b460a151a875bcf03290a37a34c7  tools/watteva/gate-inventory.json
-e86ed08e39e971e2a04aba66d4c0ab4332e09fd6e2daa3c93d8807784ad849d5  tools/watteva/gate_plugin.py
-f4ec95fdf3cc389ed0d9c19a150de9f9d2ab5cce592a6ae8d8a0f3cb6d7d057e  tools/watteva/gate_runner.py
-7b7e3de94f9c64dcfc2924215485aa1688d901a7563e70c900aa583802ff5922  tools/watteva/gate_selftest.py
-c4076c62c5d4dd86155deeb1a4e3230c92ecb2fae3640264d13403bc5939842c  tools/watteva/gates.py
+4590d8b98cec1d156fcf3e247d95b52b3dd78adad4323e382a7a1236ae1db4fd  tools/watteva/gate_plugin.py
+missing  tools/watteva/gate_plugin/__init__.py
+78c29e55058be7f77eb36a7dccd4592be85e82bb9cb91d4a98f6fa53d84bfe4c  tools/watteva/gate_runner.py
+missing  tools/watteva/gate_runner/__init__.py
+1c6efd80905a288c53b7bb3042aa7e0777998c146f41ee035e31c9380062be03  tools/watteva/gate_selftest.py
+45dc91a25054df514255e20cfd16e0335d9dc25b62b505e3ad1471d5b58d7bd2  tools/watteva/gates.py
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  tools/watteva/tests/__init__.py
 acc79bc97fcc66556fc61117c43a561380779e144462e0c834df143913158214  tools/watteva/tests/host_env.py
+missing  tools/watteva/tests/host_env/__init__.py
