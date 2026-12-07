@@ -26,6 +26,16 @@ The script never pushes and never rewrites `watteva`. Throw away a bad attempt w
 The patches are one-line value or logic changes in five files (list in README.md). A conflict
 means upstream edited the same line or the lines around it.
 
+Two other upstream files carry fork changes and can conflict the same way:
+
+- `.github/workflows/build-prebuilt-arm.yaml`: publishing moved from a separate `publish` job into
+  the build job, so no 1.2 GB artifact is uploaded (README.md, "Capacity plan"). Take upstream's
+  changes, then keep the shape: no `Upload Artifact` step, no `publish` job, the publish script as
+  the last build step reading `steps.meta.outputs.sha` and `steps.buildver.outputs.version`. Apply
+  upstream's changes to the publish script inside that step.
+- `openpilot/sunnypilot/selfdrive/controls/lib/tests/test_longitudinal_planner_sp_targets.py`: one
+  fixture line gives the stand-in SLA `is_active = False`. Keep it; change no assertion.
+
 1. Take upstream's version of the hunk first (`git checkout --theirs <file>` is too blunt when the
    file has other upstream changes; edit the hunk), so every upstream change is kept.
 2. Re-apply the patch's intent on top. Each patched line carries a `device-patch <name>` comment
@@ -39,7 +49,7 @@ means upstream edited the same line or the lines around it.
    and speed-control values are safety limits: a resolution that changes behavior is a new safety
    change and needs the owner's explicit approval with the consequence stated.
 4. Commit the merge (`git commit --no-edit`), then run the gates:
-   `uv run --no-sync --with pytest --with pycryptodome python tools/watteva/gates.py --base upstream/dev-a-src`
+   `uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/watteva/gates.py --base upstream/dev-a-src`
 
 ## When a gate fails
 
@@ -48,12 +58,25 @@ means upstream edited the same line or the lines around it.
 - `patches` (tools/watteva/tests): a patch was lost or changed in the merge. Fix the resolution;
   never edit the test to match. If upstream's change makes a test's assumption wrong (for example a
   method was renamed), update the test so it checks the same behavior, and say so in the merge commit.
-- `upstream`, "NEW FAILURE": an upstream test fails that is not in `expected-upstream-failures.txt`.
-  Either the merge broke something (fix it), or a patch now contradicts a new upstream test. Add an
-  entry only when the failure is the intended effect of an approved patch, confirmed by applying
-  that patch alone to the upstream commit, and with owner's approval.
+- `upstream`, "NEW FAILURE", "NEW ERROR" or "NEW SKIPPED": a test did not pass and is not one of
+  the inventory's expected failures (`gate-inventory.json`). Either the merge broke something (fix it), or a patch
+  now contradicts a new upstream test. Add an expected failure only when it is the intended effect
+  of an approved patch, confirmed by applying that patch alone to the upstream commit, with its
+  `patch`, the exact `failing_line` and a `why`, and with owner's approval. An error is never an
+  expected failure.
 - `upstream`, "EXPECTED FAILURE now passes": the patch named on that line was lost or neutralized.
   Restore it. If upstream changed the test so it no longer conflicts with the patch, remove the
   entry and say why in the commit.
+- `upstream`, "expected failure is error" or "failed on another line": the test still fails, but
+  not the way the patch makes it fail, so something else broke and the expected failure would hide
+  it. Find out what; update `failing_line` only if upstream merely reworded that assertion.
+- `upstream`, a module's count changed, or a module is unlisted or missing: upstream added, removed
+  or renamed tests. Run `python tools/watteva/gates.py --print-inventory` (inside the same `uv run`)
+  and compare it with `gate-inventory.json`; update the counts after reading what changed. A drop to
+  0 or a module that stops collecting is a problem to fix, not a count to update.
+- `patches`, "required patch test missing" or "not in the inventory": a patch test was renamed,
+  removed or added. Keep `patch_tests` in the inventory and the tests in step.
+- "did not complete normally" or "without writing results": pytest was interrupted, crashed or
+  killed. Read the log the gate prints the path of; nothing about the patches is known from that run.
 - A collection error: usually a new upstream test module that needs scons-built code. Add it to
   `NEEDS_SCONS` in `gates.py` with the reason, or install what it needs.

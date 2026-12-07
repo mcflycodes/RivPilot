@@ -1,0 +1,143 @@
+"""Self-tests for tools/watteva/gates.py: a gate that cannot fail proves nothing.
+
+Each case copies the tree (openpilot/ and tools/watteva/ as real copies, everything else linked),
+injects one fault, runs the real gate on the copy, and requires it to FAIL with the expected reason.
+An unmodified copy must PASS both test gates, so a case cannot "fail" only because the copy is broken.
+Run by gates.py as the `selftest` gate, or alone:
+
+  uv run --no-sync --with pytest==9.2.0 --with pycryptodome python -m tools.watteva.gate_selftest
+"""
+import shutil
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from tools.watteva import gates
+
+SLA_TEST = "tools/watteva/tests/test_sla.py"
+MONITORING_TEST = "openpilot/selfdrive/monitoring/test_monitoring.py"
+POLICY = "openpilot/selfdrive/monitoring/policy.py"
+PLANNER_TEST = "openpilot/sunnypilot/selfdrive/controls/lib/tests/test_longitudinal_planner_sp_targets.py"
+
+
+SKIP_ALL_CONFTEST = """import pytest
+
+
+def pytest_collection_modifyitems(items):
+  for item in items:
+    item.add_marker(pytest.mark.skip(reason="selftest"))
+"""
+
+
+class Broken(Exception):
+  """The self-test itself no longer applies (the text it edits changed): fix the case."""
+
+
+def edit(tree, rel, old, new):
+  path = tree / rel
+  text = path.read_text()
+  if text.count(old) != 1:
+    raise Broken(f"{rel}: expected exactly one `{old.strip()}`")
+  path.write_text(text.replace(old, new))
+
+
+def first_statement(tree, rel, def_line, statement):
+  """Insert a statement at the top of the test method whose `def` line is def_line."""
+  edit(tree, rel, def_line, def_line + statement)
+
+
+
+
+# (name, gate, fault, text the gate's problems must contain)
+CASES = [
+  ("removed patch test file", "patches",
+   lambda t: (t / SLA_TEST).unlink(),
+   "required patch test missing"),
+  ("every patch test skipped", "patches",
+   lambda t: (t / "tools/watteva/tests/conftest.py").write_text(SKIP_ALL_CONFTEST),
+   "required patch test skipped"),
+  ("interrupted run", "patches",
+   lambda t: first_statement(t, SLA_TEST, "  def test_allowed_on_rivian(self):\n", "    raise KeyboardInterrupt\n"),
+   "did not complete normally"),
+  ("new assertion failure in a passing upstream test", "upstream",
+   lambda t: first_statement(t, MONITORING_TEST, "  def test_fully_aware_driver(self):\n", "    assert False, 'selftest'\n"),
+   "NEW FAILURE"),
+  ("new error in a passing upstream test", "upstream",
+   lambda t: edit(t, PLANNER_TEST, "  planner.sla.is_active = False  # inactive SLA; the cruise source reads it (sla-follows)\n", ""),
+   "NEW ERROR"),
+]
+
+
+def make_tree(root, dest):
+  ignore = shutil.ignore_patterns("__pycache__")
+  dest.mkdir(parents=True)
+  for entry in root.iterdir():
+    if entry.name in (".git", ".venv"):
+      continue
+    if entry.name == "openpilot":
+      shutil.copytree(entry, dest / "openpilot", symlinks=True, ignore=ignore)
+    elif entry.name == "tools":
+      (dest / "tools").mkdir()
+      for sub in entry.iterdir():
+        if sub.name == "watteva":
+          shutil.copytree(sub, dest / "tools/watteva", symlinks=True, ignore=ignore)
+        else:
+          (dest / "tools" / sub.name).symlink_to(sub)
+    else:
+      (dest / entry.name).symlink_to(entry)
+  return dest
+
+
+def run_gate(gate, tree, workdir):
+  check = gates.check_patches if gate == "patches" else gates.check_upstream
+  return check(tree, workdir)
+
+
+def run_case(root, workdir, index, case):
+  name, gate, fault, want = case
+  tree = make_tree(root, workdir / f"tree{index}")
+  try:
+    fault(tree)
+  except Broken as e:
+    return f"self-test case '{name}' no longer applies: {e}"
+  problems, _summary = run_gate(gate, tree, workdir / f"run{index}")
+  if not problems:
+    return f"injected fault '{name}' did NOT fail the {gate} gate"
+  if not any(want in p for p in problems):
+    return f"injected fault '{name}' failed the {gate} gate for another reason: {problems[:3]}"
+  shutil.rmtree(tree)
+  return None
+
+
+def run_control(root, workdir):
+  tree = make_tree(root, workdir / "control")
+  out = []
+  for gate in ("patches", "upstream"):
+    problems, _ = run_gate(gate, tree, workdir / f"control-{gate}")
+    out += [f"unmodified copy fails the {gate} gate: {p}" for p in problems]
+  shutil.rmtree(tree)
+  return out
+
+
+def run_selftests(root, workdir):
+  """Returns (problems, summary) like the gates."""
+  workdir = Path(workdir)
+  workdir.mkdir(parents=True, exist_ok=True)
+  with ThreadPoolExecutor(max_workers=6) as pool:
+    control = pool.submit(run_control, root, workdir)
+    results = list(pool.map(lambda ic: run_case(root, workdir, *ic), enumerate(CASES)))
+    control_problems = control.result()
+  problems = control_problems + [r for r in results if r]
+  caught = sum(r is None for r in results)
+  control_state = "passes" if not control_problems else "FAILS"
+  return problems, f"{caught}/{len(CASES)} injected faults failed the gates as expected; unmodified copy {control_state}"
+
+
+if __name__ == "__main__":
+  with tempfile.TemporaryDirectory(prefix="watteva-selftest-") as work:
+    problems, summary = run_selftests(gates.ROOT, Path(work))
+  for p in problems:
+    print(f"FAIL {p}")
+  print(summary)
+  sys.exit(1 if problems else 0)

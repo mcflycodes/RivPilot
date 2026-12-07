@@ -1,0 +1,51 @@
+{
+  "_comment": [
+    "Read by tools/watteva/gates.py. Changing this file changes what the gates accept: review it like code.",
+    "patch_tests: every fork test that must be collected and pass. upstream_modules: tests collected per module.",
+    "expected_failures: upstream tests that fail on purpose, each confirmed by applying that one patch alone to",
+    "upstream 9cc2eac2f; each must fail only by an AssertionError on failing_line. A new entry needs owner's approval."
+  ],
+  "patch_tests": [
+    "tools/watteva/tests/test_sla.py::TestAvailabilityAndOffset::test_allowed_on_rivian",
+    "tools/watteva/tests/test_sla.py::TestAvailabilityAndOffset::test_percentage_offset",
+    "tools/watteva/tests/test_sla.py::TestFollowsTheLimit::test_drive_sequence",
+    "tools/watteva/tests/test_sla.py::TestPlannerCruiseSource::test_active_sla_above_set_speed_wins",
+    "tools/watteva/tests/test_sla.py::TestPlannerCruiseSource::test_forced_slowdown_still_wins",
+    "tools/watteva/tests/test_sla.py::TestPlannerCruiseSource::test_inactive_sla_keeps_set_speed"
+  ],
+  "upstream_modules": {
+    "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,
+    "openpilot/selfdrive/controls/tests/test_latcontrol_torque_buffer.py": 1,
+    "openpilot/selfdrive/controls/tests/test_longcontrol.py": 2,
+    "openpilot/selfdrive/controls/tests/test_torqued_lat_accel_offset.py": 2,
+    "openpilot/selfdrive/monitoring/test_monitoring.py": 20,
+    "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/tests/test_speed_limit_assist.py": 25,
+    "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/tests/test_speed_limit_resolver.py": 24,
+    "openpilot/sunnypilot/selfdrive/controls/lib/tests/test_auto_lane_change.py": 55,
+    "openpilot/sunnypilot/selfdrive/controls/lib/tests/test_blinker_pause_lateral.py": 8,
+    "openpilot/sunnypilot/selfdrive/controls/lib/tests/test_curve_speed_swap.py": 7,
+    "openpilot/sunnypilot/selfdrive/controls/lib/tests/test_lane_centering.py": 77,
+    "openpilot/sunnypilot/selfdrive/controls/lib/tests/test_lane_turn_desire.py": 23,
+    "openpilot/sunnypilot/selfdrive/controls/lib/tests/test_latcontrol_torque_ext.py": 8,
+    "openpilot/sunnypilot/selfdrive/controls/lib/tests/test_longitudinal_planner_sp_targets.py": 8,
+    "openpilot/sunnypilot/selfdrive/controls/lib/tests/test_relc.py": 17,
+    "openpilot/sunnypilot/selfdrive/controls/lib/tests/test_rivian_offtrack.py": 6
+  },
+  "expected_failures": {
+    "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/tests/test_speed_limit_assist.py::TestSpeedLimitAssist::test_disallowed_brands_0": {
+      "patch": "sla-rivian",
+      "failing_line": "assert not self.sla.enabled",
+      "why": "asserts SLA is blocked on Rivian"
+    },
+    "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/tests/test_speed_limit_assist.py::TestSpeedLimitAssist::test_preactive_timeout_to_inactive": {
+      "patch": "sla-auto-confirm",
+      "failing_line": "assert self.sla.state == SpeedLimitAssistState.inactive",
+      "why": "asserts SLA waits in preActive for a set-speed confirmation"
+    },
+    "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/tests/test_speed_limit_assist.py::TestSpeedLimitAssist::test_transition_disabled_to_preactive": {
+      "patch": "sla-auto-confirm",
+      "failing_line": "assert self.sla.state == SpeedLimitAssistState.preActive",
+      "why": "same"
+    }
+  }
+}

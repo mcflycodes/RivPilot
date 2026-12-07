@@ -8,7 +8,7 @@
 # commit, refreshes submodules and the venv, and runs tools/watteva/gates.py. On success it prints
 # the commands to fast-forward watteva. On a conflict it stops so the conflict can be resolved by
 # hand (procedure: tools/watteva/upstream-merge.md), then re-run the gates with:
-#   uv run --no-sync --with pytest --with pycryptodome python tools/watteva/gates.py --base <upstream-ref>
+#   uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/watteva/gates.py --base <upstream-ref>
 set -euo pipefail
 
 upstream_ref=${1:-upstream/dev-a-src}
@@ -37,7 +37,9 @@ echo "== merging $upstream_ref $(git rev-parse --short "$upstream_sha") into $br
 git log --oneline --no-merges watteva.."$upstream_sha" -- \
   openpilot/selfdrive/monitoring openpilot/selfdrive/selfdrived/events.py \
   openpilot/sunnypilot/selfdrive/controls/lib/speed_limit openpilot/sunnypilot/selfdrive/controls/lib/longitudinal_planner.py \
-  | sed 's/^/  upstream touched patched code: /' || true
+  openpilot/sunnypilot/selfdrive/controls/lib/tests/test_longitudinal_planner_sp_targets.py \
+  .github/workflows/build-prebuilt-arm.yaml \
+  | sed 's/^/  upstream touched fork-changed code: /' || true
 
 # rerere remembers how a conflict on a patched line was resolved, so the next merge reuses it
 if ! git -c rerere.enabled=true merge --no-ff --no-edit -m "Merge upstream AdventurePilot dev-a-src $(git rev-parse --short "$upstream_sha")" "$upstream_sha"; then
@@ -52,7 +54,7 @@ git submodule update --init --depth 1 msgq_repo panda rednose_repo teleoprtc_rep
 uv sync --frozen --no-default-groups --extra testing
 
 echo "== gates"
-if uv run --no-sync --with pytest --with pycryptodome python tools/watteva/gates.py --base "$upstream_sha"; then
+if uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/watteva/gates.py --base "$upstream_sha"; then
   echo
   echo "Gates pass on $branch. After review, fast-forward the trunk (local only; pushing is a separate step):"
   echo "  git fetch . $branch:watteva    # fast-forward only; refuses anything else"
