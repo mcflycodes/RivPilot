@@ -20,14 +20,18 @@ TARGET_CLASS_NAMES: dict[int, Literal["traffic_light", "stop_sign"]] = {
 }
 
 
-# Comma GPU cost model (rough). Both reference models were profiled on this host with
-# `onnx` shape inference (Conv + MatMul/Gemm multiply-accumulates only), and both
-# timings are on-device measurements from a local benchmark (route and date omitted):
+# Comma GPU planning heuristic: UNVALIDATED, not a timing bound. It scales a detector's
+# multiply-accumulate count by two measured ms/GMAC ratios, which ignores memory traffic,
+# kernel count, fp16 behaviour and QCOM codegen quality; only `on_device_benchmark.py` on
+# the parked device can measure the real number. Both reference models were profiled on
+# this host with `onnx` shape inference (Conv + MatMul/Gemm multiply-accumulates only),
+# and both timings are on-device measurements from a local benchmark (route and date omitted):
 #   driving model: stock `driving_supercombo.onnx` = 0.962 GMACs; ~22 ms per frame
 #     (measured with the GWM V9 model, whose graph is not in this repo, so the ratio
-#     assumes GWM V9 costs about the same as the stock model);
+#     assumes GWM V9 costs about the same as the stock model: a mismatched-model caveat);
 #   driver-monitoring model: `dmonitoring_model.onnx` = 0.412 GMACs; ~15 ms per frame.
-# Both timings include each model's warp/readback overhead, as a detector would.
+# Both timings include each model's warp/readback overhead, as a detector would. The two
+# per-frame times are execution times of separate processes; their sum is not GPU occupancy.
 DRIVING_MODEL_GMACS = 0.962
 DRIVING_MODEL_MS = 22.0
 DM_MODEL_GMACS = 0.412
@@ -36,7 +40,7 @@ COMMA_FRAME_BUDGET_MS = 50.0
 
 
 def estimate_comma_gpu_ms(gmacs: float) -> tuple[float, float]:
-  """Scale measured comma GPU ms/GMAC (driving model, DM model) to a detector's MACs."""
+  """Planning heuristic only (unvalidated): scale measured ms/GMAC of the driving and DM models to a detector's MACs."""
   lo = gmacs * DRIVING_MODEL_MS / DRIVING_MODEL_GMACS
   hi = gmacs * DM_MODEL_MS / DM_MODEL_GMACS
   return round(min(lo, hi), 1), round(max(lo, hi), 1)

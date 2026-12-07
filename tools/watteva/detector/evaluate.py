@@ -10,10 +10,15 @@ Privacy: frames are decoded and scored locally (PyAV + ONNXRuntime CPU). Only me
 progress text go to stdout; frames go only into local PNG contact sheets under
 `<archive>/detector/contact_sheets/`.
 
-Exact command (repo root, ~16 host threads, hard stop after 30 minutes):
+Budget: `--max-wall-s` is a soft budget with cooperative cancellation. No new segment is
+started after it, segments still decoding stop at their next frame and are discarded (counted
+as partial), and the pool is abandoned `--hard-grace-s` later if a worker does not respond.
+The external `timeout` remains the hard stop; keep it.
+
+Exact command (repo root, 8 host threads = workers x (ORT + decode threads), hard stop after 30 minutes):
 
   timeout 1800 python -m tools.watteva.detector.evaluate \\
-    --archive-root <archive> --repo-root <repo> --workers 4 --ort-threads 2 --decode-threads 2 \\
+    --archive-root <archive> --repo-root <repo> --workers 2 --ort-threads 2 --decode-threads 2 \\
     --sample-fps 4 --max-wall-s 1500
 """
 
@@ -52,7 +57,8 @@ SEG_S = 60.0
 SCORE_FLOOR = 0.25  # detectors run at this floor; thresholds are swept afterwards
 THRESHOLDS = (0.3, 0.4, 0.5, 0.6)
 GATE_M = 150.0  # a detection counts only within this many metres before the control (or after it)
-EPISODE_GAP_S = 1.0  # highway false-positive frames closer than this form one episode
+EPISODE_GAP_S = 1.0  # detection frames closer than this form one episode / count as adjacent
+MATCH_MIN_IOU = 0.1  # boxes in adjacent frames are the same object at this IoU (or centre-inside)
 HIGHWAY_MIN_MPS = 20.0  # highway negatives never drop below this speed (about 45 mph)
 NIGHT_LUMA = 60.0  # median frame mean-luma (0..255) below this marks a window or segment as night
 THUMB_W, THUMB_H = 672, 380
@@ -127,6 +133,7 @@ class SegmentResult:
   tile_candidates: dict[tuple[str, str], tuple[float, ContactTile]] = field(default_factory=dict)
   bench_frames: list[np.ndarray] = field(default_factory=list)
   seconds: float = 0.0
+  cancelled: bool = False
 
 
 # --------------------------------------------------------------------------- pure helpers
@@ -163,6 +170,59 @@ def count_episodes(times: list[float], gap_s: float = EPISODE_GAP_S, min_frames:
 
 def max_score(dets: list[Detection], label: str) -> float:
   return max((d.score for d in dets if d.label == label), default=0.0)
+
+
+def box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+  ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+  iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+  inter = ix * iy
+  union = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1]) + max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1]) - inter
+  return inter / union if union > 0.0 else 0.0
+
+
+def boxes_match(a: tuple[float, float, float, float], b: tuple[float, float, float, float], min_iou: float = MATCH_MIN_IOU) -> bool:
+  """Same object across two nearby frames: IoU >= min_iou, or either box's centre inside the other."""
+  if box_iou(a, b) >= min_iou:
+    return True
+  for src, dst in ((a, b), (b, a)):
+    cx, cy = 0.5 * (src[0] + src[2]), 0.5 * (src[1] + src[3])
+    if dst[0] <= cx <= dst[2] and dst[1] <= cy <= dst[3]:
+      return True
+  return False
+
+
+def _scored_boxes(fr: FrameRecord, mkey: str, label: str, thr: float) -> list[tuple[float, float, float, float]]:
+  return [d.box_xyxy for d in fr.dets[mkey] if d.label == label and d.score >= thr]
+
+
+def persistent_hit(frames: list[FrameRecord], mkey: str, label: str, thr: float, gap_s: float = EPISODE_GAP_S) -> bool:
+  """Two detections of the same object at most `gap_s` apart (frames sorted by time)."""
+  prev: tuple[float, list[tuple[float, float, float, float]]] | None = None
+  for fr in sorted(frames, key=lambda f: f.t_abs):
+    boxes = _scored_boxes(fr, mkey, label, thr)
+    if not boxes:
+      continue
+    if prev is not None and fr.t_abs - prev[0] <= gap_s and any(boxes_match(a, b) for a in prev[1] for b in boxes):
+      return True
+    prev = (fr.t_abs, boxes)
+  return False
+
+
+def count_persistent_episodes(keyed_frames: list[tuple[float, FrameRecord]], mkey: str, label: str, thr: float, gap_s: float = EPISODE_GAP_S) -> int:
+  """Episodes (clusters of detection frames split by gaps > gap_s) in which some adjacent pair shows the same object."""
+  episodes = 0
+  cluster: list[tuple[float, list[tuple[float, float, float, float]]]] = []
+  for t, fr in sorted(keyed_frames, key=lambda x: x[0]):
+    boxes = _scored_boxes(fr, mkey, label, thr)
+    if not boxes:
+      continue
+    if cluster and t - cluster[-1][0] > gap_s:
+      episodes += int(any(boxes_match(a, b) for (_, p), (_, q) in zip(cluster, cluster[1:], strict=False) for a in p for b in q))
+      cluster = []
+    cluster.append((t, boxes))
+  if cluster:
+    episodes += int(any(boxes_match(a, b) for (_, p), (_, q) in zip(cluster, cluster[1:], strict=False) for a in p for b in q))
+  return episodes
 
 
 def frame_luma(rgb: np.ndarray) -> float:
@@ -584,14 +644,22 @@ def compute_metrics(
   sample_fps: float,
   gate_m: float = GATE_M,
 ) -> tuple[dict[str, Any], dict[str, dict[str, bool]], dict[str, str]]:
-  """Proxy accuracy per model, per-window hit flags at each model's default threshold, window lighting."""
+  """Proxy accuracy per model, per-window hit flags at each model's default threshold, window lighting.
+
+  Distance-gated claims (recall, 2-frame recall, first-detection distance) use approach frames
+  only (before the event, within `gate_m` of it, with a known distance from the qlog); windows
+  without a known approach distance are counted in `n_unknown_distance` and excluded from them.
+  Dwell/departure (frames at or after the event) is reported separately.
+  """
   model_keys = list(CANDIDATES)
   hits: dict[str, dict[str, bool]] = {k: {} for k in model_keys}
   metrics: dict[str, Any] = {}
 
   win_frames: dict[str, list[tuple[float, float, FrameRecord]]] = {}
+  win_known: dict[str, bool] = {}  # the qlog covers the approach, so distances before the event are known
   for w in windows:
     rk = kin_by_route.get(w.route, RouteKinematics())
+    win_known[w.event_id] = not math.isnan(rk.dist_before(w.t_event - 1.0, w.t_event))
     sel = []
     for fr in frames_by_route.get(w.route, []):
       if w.contains(fr.t_abs):
@@ -615,32 +683,46 @@ def compute_metrics(
       persist: dict[str, int] = {}  # windows with >= 2 gated frames at or above each threshold
       tl_any = ss_any = 0
       col = dict.fromkeys(("red_stopped", "stopped_den", "green_depart", "depart_den", "green_pass", "red_pass", "pass_den"), 0)
+      n_eligible = n_unknown = n_after = after_hits = any_hits = 0
       for w in ws:
         sel = win_frames[w.event_id]
         n_frames += len(sel)
-        # Approach frames count only within gate_m of the control; unknown distance (no qlog) is kept.
-        gated = [(rel, d, fr) for rel, d, fr in sel if rel >= 0.0 or not d > gate_m]
+        # Approach: before the event, known distance, within gate_m. After: dwell, departure or pass-through.
+        gated = [(rel, d, fr) for rel, d, fr in sel if rel < 0.0 and not math.isnan(d) and d <= gate_m]
+        after = [(rel, d, fr) for rel, d, fr in sel if rel >= 0.0]
+        eligible = win_known[w.event_id]  # a window with no approach detections still counts as a miss
         tl = max((max_score(fr.dets[mkey], "traffic_light") for _, _, fr in gated), default=0.0)
         ss = max((max_score(fr.dets[mkey], "stop_sign") for _, _, fr in gated), default=0.0)
         if target is None:
-          tl_any += tl >= thr0
-          ss_any += ss >= thr0
-          hits[mkey][w.event_id] = tl >= thr0 or ss >= thr0
+          tl_after = max((max_score(fr.dets[mkey], "traffic_light") for _, _, fr in after), default=0.0)
+          ss_after = max((max_score(fr.dets[mkey], "stop_sign") for _, _, fr in after), default=0.0)
+          tl_any += max(tl, tl_after) >= thr0
+          ss_any += max(ss, ss_after) >= thr0
+          hits[mkey][w.event_id] = max(tl, tl_after) >= thr0 or max(ss, ss_after) >= thr0
           continue
+        t_after = max((max_score(fr.dets[mkey], target) for _, _, fr in after), default=0.0)
+        if after:
+          n_after += 1
+          after_hits += t_after >= thr0
         t_s, o_s = (tl, ss) if target == "traffic_light" else (ss, tl)
-        tgt_scores.append(t_s)
-        for t in (*THRESHOLDS, thr0):
-          n_above = sum(1 for _, _, fr in gated if max_score(fr.dets[mkey], target) >= t)
-          key = "default" if t == thr0 and t not in THRESHOLDS else f"{t:.1f}"
-          persist[key] = persist.get(key, 0) + int(n_above >= 2)
-        other_scores.append(o_s if t_s < thr0 else 0.0)
+        any_hits += max(t_s, t_after) >= thr0
         hits[mkey][w.event_id] = t_s >= thr0
-        firsts = [d for rel, d, fr in sorted(gated, key=lambda x: x[0]) if max_score(fr.dets[mkey], target) >= thr0]
-        if firsts and not math.isnan(firsts[0]):
-          first_dist.append(firsts[0])
-        if target == "traffic_light":
+        if eligible:
+          n_eligible += 1
+          tgt_scores.append(t_s)
+          gated_frames = [fr for _, _, fr in gated]
+          for t in (*THRESHOLDS, thr0):
+            key = "default" if t == thr0 and t not in THRESHOLDS else f"{t:.1f}"
+            persist[key] = persist.get(key, 0) + int(persistent_hit(gated_frames, mkey, target, t))
+          other_scores.append(o_s if t_s < thr0 else 0.0)
+          firsts = [d for rel, d, fr in sorted(gated, key=lambda x: x[0]) if max_score(fr.dets[mkey], target) >= thr0]
+          if firsts:
+            first_dist.append(firsts[0])
+        else:
+          n_unknown += 1
+        if target == "traffic_light":  # colour claims are time-gated, not distance-gated: every window counts
           colours = [
-            (rel, d.light_color) for rel, _, fr in gated for d in fr.dets[mkey] if d.label == "traffic_light" and d.score >= thr0
+            (rel, d.light_color) for rel, _, fr in gated + after for d in fr.dets[mkey] if d.label == "traffic_light" and d.score >= thr0
           ]
           if cat == "osm_signal_stop" and not w.has_lead_at_stop:
             dep = (w.depart_sec - w.event_sec) if w.depart_sec is not None else 12.0
@@ -677,21 +759,29 @@ def compute_metrics(
       else:
         entry.update(
           {
-            "recall_at_default": round(sum(s >= thr0 for s in tgt_scores) / max(len(ws), 1), 3),
+            "n_eligible": n_eligible,  # windows with a known approach distance: the denominator of every approach claim
+            "n_unknown_distance": n_unknown,
+            "recall_at_default": round(sum(s >= thr0 for s in tgt_scores) / max(n_eligible, 1), 3) if n_eligible else None,
             "hits_at_default": int(sum(s >= thr0 for s in tgt_scores)),
-            "recall_at": recall_at(tgt_scores),
-            "recall_2frames_at": {k: round(v / max(len(ws), 1), 3) for k, v in sorted(persist.items())},
+            "recall_at": recall_at(tgt_scores) if n_eligible else dict.fromkeys((f"{t:.1f}" for t in THRESHOLDS), None),
+            "recall_2frames_at": {k: round(v / max(n_eligible, 1), 3) if n_eligible else None for k, v in sorted(persist.items())},
             "wrong_class_only_at_default": int(sum(s >= thr0 for s in other_scores)),
             "median_first_detection_m": round(float(np.median(first_dist)), 1) if first_dist else None,
+            "n_with_after_frames": n_after,  # dwell / departure / pass-through frames (at or after the event)
+            "after_hits_at_default": int(after_hits),
+            "any_phase_hits_at_default": int(any_hits),
           }
         )
         if cat == "osm_signal_stop":
           entry["n_no_lead"] = sum(1 for w in ws if not w.has_lead_at_stop)
           entry["majority_red_or_yellow_while_stopped_no_lead"] = f"{col['red_stopped']}/{col['stopped_den']}"
+          entry["n_no_lead_stopped_colour_read"] = col["stopped_den"]
           entry["majority_green_near_departure_no_lead"] = f"{col['green_depart']}/{col['depart_den']}"
+          entry["n_no_lead_departure_colour_read"] = col["depart_den"]
         if cat == "osm_signal_green_pass":
           entry["majority_green_on_approach"] = f"{col['green_pass']}/{col['pass_den']}"
           entry["majority_red_on_approach"] = f"{col['red_pass']}/{col['pass_den']}"
+          entry["n_approach_colour_read"] = col["pass_den"]
       m[cat] = entry
 
     # Highway negatives: any target-class box is a false positive.
@@ -701,22 +791,27 @@ def compute_metrics(
       for t in (*THRESHOLDS, thr0):
         key = "default" if t == thr0 and t not in THRESHOLDS else f"{t:.1f}"
         # Offset each route so episodes never merge across routes.
-        fp_times = [route_idx[r] * 1e6 + fr.t_abs for r, fr in hw_frames if max_score(fr.dets[mkey], label) >= t]
+        keyed = [(route_idx[r] * 1e6 + fr.t_abs, fr) for r, fr in hw_frames]
+        fp_times = [tk for tk, fr in keyed if max_score(fr.dets[mkey], label) >= t]
+        n_ep, n_ep2 = count_episodes(fp_times), count_persistent_episodes(keyed, mkey, label, t)
         hw[f"{short}_fp_frames_per_1k@{key}"] = round(1000.0 * len(fp_times) / max(len(hw_frames), 1), 1)
-        hw[f"{short}_fp_episodes_per_hour@{key}"] = round(count_episodes(fp_times) / hours, 1) if hours > 0 else None
-        hw[f"{short}_fp_2frame_episodes_per_hour@{key}"] = (
-          round(count_episodes(fp_times, min_frames=2) / hours, 1) if hours > 0 else None
-        )
+        hw[f"{short}_fp_episodes@{key}"] = n_ep
+        hw[f"{short}_fp_episodes_per_hour@{key}"] = round(n_ep / hours, 1) if hours > 0 else None
+        hw[f"{short}_fp_2frame_episodes@{key}"] = n_ep2  # adjacent (<= EPISODE_GAP_S) frames showing the same box
+        hw[f"{short}_fp_2frame_episodes_per_hour@{key}"] = round(n_ep2 / hours, 1) if hours > 0 else None
     by_light_hw: dict[str, dict[str, Any]] = {}
     for light in sorted(set(seg_light.values())):
       frs = [(r, fr) for r, fr in hw_frames if seg_light[(r, fr.segment)] == light]
       lh = len(frs) / sample_fps / 3600.0
       b: dict[str, Any] = {"segments": sum(1 for v in seg_light.values() if v == light), "frames": len(frs)}
+      keyed_l = [(route_idx[r] * 1e6 + fr.t_abs, fr) for r, fr in frs]
       for t in (thr0, 0.5, 0.6):
         key = "default" if t == thr0 else f"{t:.1f}"
-        fp_t = [route_idx[r] * 1e6 + fr.t_abs for r, fr in frs if max_score(fr.dets[mkey], "traffic_light") >= t]
+        fp_t = [tk for tk, fr in keyed_l if max_score(fr.dets[mkey], "traffic_light") >= t]
+        n_ep2 = count_persistent_episodes(keyed_l, mkey, "traffic_light", t)
         b[f"tl_fp_frames_per_1k@{key}"] = round(1000.0 * len(fp_t) / max(len(frs), 1), 1)
-        b[f"tl_fp_2frame_episodes_per_hour@{key}"] = round(count_episodes(fp_t, min_frames=2) / lh, 1) if lh > 0 else None
+        b[f"tl_fp_2frame_episodes@{key}"] = n_ep2
+        b[f"tl_fp_2frame_episodes_per_hour@{key}"] = round(n_ep2 / lh, 1) if lh > 0 else None
       by_light_hw[light] = b
     hw["by_lighting"] = by_light_hw
     m["open_highway_negatives"] = hw
@@ -754,6 +849,7 @@ def run_evaluation(
   max_wall_s: float = 1500.0,
   max_highway_segs: int = 12,
   out_dir: Path | None = None,
+  hard_grace_s: float = 60.0,
 ) -> dict[str, Any]:
   weights_dir = archive_root / "detector" / "weights"
   out_dir = out_dir or archive_root / "detector"
@@ -789,10 +885,13 @@ def run_evaluation(
 
   local = threading.local()
   hw_set = set(highway)
+  stop_event = threading.Event()  # set at the budget: workers stop at their next frame
 
   def process(item: tuple[tuple[str, int], list[tuple[float, float]]]) -> SegmentResult:
     (route, seg), ivs = item
     t_start = time.monotonic()
+    if stop_event.is_set():
+      return SegmentResult(route=route, segment=seg, cancelled=True)
     if not hasattr(local, "dets"):
       local.dets = {
         k: create_detector(k, weights_dir, score_thresh=SCORE_FLOOR, intra_op_threads=ort_threads) for k in model_keys
@@ -803,6 +902,9 @@ def run_evaluation(
     lo = min(a for a, _ in ivs)
     hi = max(b for _, b in ivs)
     for sf in decode_sampled_frames(vpath, sample_fps=sample_fps, start_s=lo, end_s=hi, decode_threads=decode_threads):
+      if stop_event.is_set():
+        res.cancelled = True
+        break
       if not any(a - 1e-3 <= sf.timestamp_s <= b + 1e-3 for a, b in ivs):
         continue
       md = {k: d.predict(sf.rgb).detections for k, d in dets.items()}
@@ -844,10 +946,11 @@ def run_evaluation(
   frames_by_route: dict[str, list[FrameRecord]] = {}
   tiles: dict[tuple[str, str], tuple[float, ContactTile]] = {}
   bench_frames: list[np.ndarray] = []
-  done = skipped = 0
+  done = skipped = partial = 0
   truncated = False
   t_loop = time.monotonic()
-  with ThreadPoolExecutor(max_workers=workers) as pool:
+  pool = ThreadPoolExecutor(max_workers=workers)
+  try:
     pending: dict[Future[SegmentResult], tuple[str, int]] = {}
     it = iter(work)
     for item in it:
@@ -855,13 +958,29 @@ def run_evaluation(
       if len(pending) >= workers * 2:
         break
     while pending:
-      finished, _ = wait(list(pending), timeout=30.0, return_when=FIRST_COMPLETED)
+      over_budget = time.monotonic() - log.t0 >= max_wall_s
+      if over_budget and not stop_event.is_set():
+        truncated = True
+        stop_event.set()
+        log(f"budget reached: cancelling {len(pending)} in-flight segments")
+      if over_budget and time.monotonic() - log.t0 >= max_wall_s + hard_grace_s:
+        log(f"hard grace reached: abandoning {len(pending)} unresponsive segments")
+        pool.shutdown(wait=False, cancel_futures=True)
+        skipped += len(pending)
+        pending.clear()
+        break
+      finished, _ = wait(list(pending), timeout=5.0 if over_budget else 30.0, return_when=FIRST_COMPLETED)
       if not finished:
-        log(f"heartbeat: {done}/{len(work)} segments done, {len(pending)} in flight")
+        if not over_budget:
+          log(f"heartbeat: {done}/{len(work)} segments done, {len(pending)} in flight")
         continue
       for fut in finished:
         key = pending.pop(fut)
         res = fut.result()
+        if res.cancelled:
+          partial += 1
+          log(f"cancelled: {key[0][:8]}--{key[1]} (partial frames discarded)")
+          continue
         done += 1
         frames_by_route.setdefault(res.route, []).extend(res.frames)
         bench_frames.extend(res.bench_frames[: max(0, 30 - len(bench_frames))])
@@ -880,9 +999,11 @@ def run_evaluation(
             pending[pool.submit(process, nxt)] = nxt[0]
         else:
           truncated = True
-    skipped = sum(1 for _ in it)
+    skipped += sum(1 for _ in it) + partial
+  finally:
+    pool.shutdown(wait=True, cancel_futures=True)
   if truncated:
-    log(f"budget reached: {skipped} segments not processed")
+    log(f"budget reached: {skipped} segments not processed ({partial} cancelled in flight)")
   for frs in frames_by_route.values():
     frs.sort(key=lambda f: f.t_abs)
   total_frames = sum(len(v) for v in frames_by_route.values())
@@ -923,8 +1044,10 @@ def run_evaluation(
     "score_floor": SCORE_FLOOR,
     "gate_m": GATE_M,
     "truncated": truncated,
+    "max_wall_s": max_wall_s,
     "segments_processed": done,
     "segments_skipped": skipped,
+    "segments_cancelled": partial,
     "total_frames_decoded": total_frames,
     "wall_s": round(time.monotonic() - log.t0, 1),
     "tile_min_score": SCORE_FLOOR,
@@ -936,7 +1059,11 @@ def run_evaluation(
     "proxy_accuracy": metrics,
     "highway_segments": [f"{r}--{s}" for r, s in highway],
     "windows": [
-      asdict(w) | {"lighting": win_light[w.event_id], "hits_at_default": {k: hits[k].get(w.event_id) for k in model_keys}}
+      asdict(w) | {
+        "lighting": win_light[w.event_id],
+        "approach_distance_known": not math.isnan(kin_by_route.get(w.route, RouteKinematics()).dist_before(w.t_event - 1.0, w.t_event)),
+        "approach_hits_at_default": {k: hits[k].get(w.event_id) for k in model_keys},
+      }
       for w in windows
     ],
     "night_luma_threshold": NIGHT_LUMA,
@@ -960,9 +1087,10 @@ def main() -> None:
   p.add_argument("--max-wall-s", type=float, default=1500.0)
   p.add_argument("--max-highway-segs", type=int, default=12)
   p.add_argument("--out-dir", type=Path, default=None)
+  p.add_argument("--hard-grace-s", type=float, default=60.0, help="After the budget, abandon workers that have not stopped within this")
   a = p.parse_args()
   run_evaluation(a.archive_root, a.repo_root, tuple(a.routes), a.sample_fps, a.workers, a.ort_threads,
-                 a.decode_threads, a.max_wall_s, a.max_highway_segs, a.out_dir)
+                 a.decode_threads, a.max_wall_s, a.max_highway_segs, a.out_dir, a.hard_grace_s)
 
 
 if __name__ == "__main__":

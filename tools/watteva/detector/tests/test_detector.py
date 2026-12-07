@@ -26,10 +26,14 @@ from tools.watteva.detector.evaluate import (
   RouteKinematics,
   _load_capnp_log,
   _parse_segment_kinematics,
+  box_iou,
+  boxes_match,
   compute_metrics,
   count_episodes,
+  count_persistent_episodes,
   lighting_of,
   majority_colour,
+  persistent_hit,
   split_abs_range_by_segment,
 )
 from tools.watteva.detector.models import (
@@ -42,6 +46,7 @@ from tools.watteva.detector.models import (
 )
 from tools.watteva.detector.report import render
 from tools.watteva.detector.on_device_benchmark import assert_offroad, summarize_latencies_ms
+from tools.watteva.detector.tinygrad_check import compare_outputs
 
 ARCHIVE_WEIGHTS_DIR = Path("./archive/detector/weights")
 
@@ -221,16 +226,14 @@ def test_on_device_safety_gate_and_summary(tmp_path: Path) -> None:
   with pytest.raises(RuntimeError, match="missing"):
     assert_offroad(p_off)
 
-  # Fail-closed when empty or 0
-  p_off.write_bytes(b"")
-  with pytest.raises(RuntimeError, match="not offroad"):
-    assert_offroad(p_off)
-  p_off.write_bytes(b"0\n")
-  with pytest.raises(RuntimeError, match="not offroad"):
-    assert_offroad(p_off)
+  # Fail-closed when empty, 0, or anything but the single byte '1' (no whitespace)
+  for bad in (b"", b"0\n", b"1\n", b" 1\n"):
+    p_off.write_bytes(bad)
+    with pytest.raises(RuntimeError, match="not offroad"):
+      assert_offroad(p_off)
 
-  # Passes only when exact '1'
-  p_off.write_bytes(b"1\n")
+  # Passes only when exactly b'1'
+  p_off.write_bytes(b"1")
   assert_offroad(p_off)
 
   stats = summarize_latencies_ms([10.0, 12.0, 14.0, 20.0])
@@ -358,6 +361,9 @@ def test_compute_metrics_proxy_recall_fp_and_report() -> None:
   text = render(summary)
   assert "proxy, unverified by eye" in text
   assert "NanoDet-Plus-m (416x416)" in text
+  assert "unvalidated" in text and "not GPU occupancy" in text
+  assert "(2 in 1 min)" in text  # raw episode counts next to extrapolated per-hour rates
+  assert gp["n_eligible"] == 2 and gp["n_unknown_distance"] == 0
 
 
 def test_estimate_comma_gpu_ms_calibration() -> None:
@@ -368,3 +374,91 @@ def test_estimate_comma_gpu_ms_calibration() -> None:
   nd = CANDIDATES["nanodet_plus_m_416"]
   assert nd.est_comma_gpu_ms_range[0] > 13.0  # more than the ~13 ms left per 50 ms frame
   assert CANDIDATES["dfine_n"].tinygrad_status == "fail"
+
+
+def _box_det(label: str, score: float, box: tuple[float, float, float, float], colour: str | None = None) -> Detection:
+  return Detection(label=label, class_id=9 if label == "traffic_light" else 11, score=score, box_xyxy=box, light_color=colour)
+
+
+def test_box_matching_and_persistence_rules() -> None:
+  a, b, far = (10.0, 10.0, 30.0, 50.0), (12.0, 11.0, 31.0, 52.0), (200.0, 10.0, 220.0, 50.0)
+  assert box_iou(a, b) > 0.7 and box_iou(a, far) == 0.0
+  assert boxes_match(a, b) and not boxes_match(a, far)
+  assert boxes_match((0.0, 0.0, 100.0, 100.0), (40.0, 40.0, 42.0, 42.0))  # centre inside: same object, box shrank
+  keys = list(CANDIDATES)
+  mk = keys[0]
+
+  def fr(t: float, box: tuple[float, float, float, float] | None, score: float = 0.9) -> FrameRecord:
+    dets = [_box_det("traffic_light", score, box)] if box else []
+    return FrameRecord(t_abs=t, segment=0, ts=t, dets={k: list(dets) for k in keys})
+
+  assert persistent_hit([fr(0.0, a), fr(0.25, b)], mk, "traffic_light", 0.5)
+  assert not persistent_hit([fr(0.0, a), fr(0.25, far)], mk, "traffic_light", 0.5)  # different objects
+  assert not persistent_hit([fr(0.0, a), fr(2.0, b)], mk, "traffic_light", 0.5)  # not adjacent (> 1 s)
+  assert persistent_hit([fr(0.0, a), fr(0.25, None), fr(0.75, b)], mk, "traffic_light", 0.5)  # gap frame within 1 s is fine
+  assert not persistent_hit([fr(0.0, a, 0.4), fr(0.25, b, 0.4)], mk, "traffic_light", 0.5)  # below threshold
+  keyed = [(0.0, fr(0.0, a)), (0.25, fr(0.25, b)), (5.0, fr(5.0, a)), (5.5, fr(5.5, far)), (30.0, fr(30.0, a))]
+  assert count_episodes([t for t, _ in keyed]) == 3
+  assert count_persistent_episodes(keyed, mk, "traffic_light", 0.5) == 1  # only the first cluster shows one object twice
+
+
+def test_metrics_separate_approach_from_dwell_and_require_adjacency() -> None:
+  """Regression from review: detections only after the event, 5 s apart, must not count as approach recall."""
+  keys = list(CANDIDATES)
+  w = EvalWindow("e", "osm_signal_stop", "r", 0, 30.0, 90.0, False, 10.0)
+  rk = RouteKinematics()
+  t = np.arange(0.0, 121.0, 0.1)
+  rk.add(0, {"times": t, "speeds": np.full(t.shape, 30.0), "leads": np.zeros(t.shape, dtype=bool)})
+  det = _box_det("traffic_light", 0.9, (1.0, 1.0, 20.0, 40.0), "green")
+  frames = [FrameRecord(ts, 0, ts, {k: [det] for k in keys}) for ts in (87.0, 92.0)]
+  m, hits, _ = compute_metrics([w], {"r": frames}, {"r": rk}, [], 4.0)
+  e = m[keys[0]]["osm_signal_stop"]
+  assert e["n"] == 1 and e["n_eligible"] == 1 and e["n_unknown_distance"] == 0
+  assert e["recall_at_default"] == 0.0 and e["recall_2frames_at"]["0.5"] == 0.0 and e["hits_at_default"] == 0
+  assert e["median_first_detection_m"] is None
+  assert e["n_with_after_frames"] == 1 and e["after_hits_at_default"] == 1 and e["any_phase_hits_at_default"] == 1
+  assert hits[keys[0]] == {"e": False}
+
+  # Two approach detections 5 s apart within the gate: recall yes, 2-frame no (not adjacent).
+  frames2 = [FrameRecord(ts, 0, ts, {k: [det] for k in keys}) for ts in (24.0, 29.0)]
+  m2, _, _ = compute_metrics([w], {"r": frames2}, {"r": rk}, [], 4.0)
+  e2 = m2[keys[0]]["osm_signal_stop"]
+  assert e2["recall_at_default"] == 1.0 and e2["recall_2frames_at"]["0.5"] == 0.0
+
+  # No qlog at all: the window has no known approach distance and is excluded from distance-gated claims.
+  m3, _, _ = compute_metrics([w], {"r": frames2}, {}, [], 4.0)
+  e3 = m3[keys[0]]["osm_signal_stop"]
+  assert e3["n_eligible"] == 0 and e3["n_unknown_distance"] == 1 and e3["recall_at_default"] is None
+  assert e3["recall_at"]["0.5"] is None and e3["hits_at_default"] == 0
+
+
+def test_tinygrad_compare_outputs_is_strict() -> None:
+  a = np.zeros((1, 5, 4), dtype=np.float32)
+  ok = compare_outputs(["out"], [a], ["out"], [a + 1e-5], True)
+  assert ok["status"] == "ok" and ok["max_abs_diff_vs_ort"] == pytest.approx(1e-5, abs=1e-7)
+  assert compare_outputs(["out"], [a], ["out"], [a], False)["status"] == "fail"  # JIT not captured
+  assert "count" in compare_outputs(["out"], [a], ["out", "x"], [a, a], True)["reasons"][0]
+  assert any("names" in r for r in compare_outputs(["out"], [a], ["other"], [a], True)["reasons"])
+  assert any("shape" in r for r in compare_outputs(["out"], [a], ["out"], [a[:, :3]], True)["reasons"])
+  nan = a.copy()
+  nan[0, 0, 0] = np.nan
+  assert any("non-finite" in r for r in compare_outputs(["out"], [a], ["out"], [nan], True)["reasons"])
+  assert any("atol" in r for r in compare_outputs(["out"], [a], ["out"], [a + 0.01], True)["reasons"])
+
+
+def test_weights_manifest_covers_candidates_and_matches_archive() -> None:
+  import hashlib
+  import json
+
+  manifest = json.loads((Path(__file__).resolve().parents[1] / "weights_manifest.json").read_text(encoding="utf-8"))
+  entries = {e["file"]: e for e in manifest["files"]}
+  for spec in CANDIDATES.values():
+    assert spec.onnx_filename in entries, spec.onnx_filename
+    assert entries[spec.onnx_filename]["license"] == spec.license_spdx
+  for e in manifest["files"]:
+    assert len(e["sha256"]) == 64 and e["size"] > 0 and e["verified"] and e["sanitization"]
+    local = ARCHIVE_WEIGHTS_DIR / e["file"]
+    if local.exists():
+      assert local.stat().st_size == e["size"], e["file"]
+      with open(local, "rb") as fh:
+        assert hashlib.file_digest(fh, "sha256").hexdigest() == e["sha256"], e["file"]
