@@ -54,8 +54,11 @@ uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/watteva/g
 Every test runs under pytest (9 or newer, pinned to 9.2.0 here) with a small recorder plugin,
 `gate_plugin.py`, that writes structured results to a JSON file the gate reads; the console log is
 kept only for diagnosis. A run counts only if pytest exits normally (status 0 or 1), wrote its
-results, agrees with them about the exit status, and had no collection errors. An interrupted,
-crashed or killed runner fails the gate.
+results, agrees with them about the exit status, had no collection errors, finished its test loop
+with no interruption recorded (KeyboardInterrupt, `pytest.exit` with any exit code, a stop request),
+and every collected test has exactly one setup, call and teardown report (no call when setup did not
+pass). An interrupted, crashed or killed runner fails the gate, including one cut off in the last
+test's teardown with exit status 1.
 
 What must be collected and what may fail is listed in `gate-inventory.json`, not inferred from the
 run:
@@ -67,8 +70,8 @@ run:
 | `upstream` | Upstream tests run unmodified. Only the explicitly listed SLA assertion failures are expected; new failures or errors fail the gate, as does an expected failure that passes. |
 | `selftest` | Faults injected into a disposable copy must fail the appropriate gate; the unmodified control must pass. The self-test source defines the scenarios. |
 
-`python tools/watteva/gates.py --print-inventory` prints what the current tree collects and fails, in
-the inventory's format, for reviewing an upstream merge (procedure in `upstream-merge.md`). Change the
+`python tools/watteva/gates.py --print-inventory` prints what the current tree collects and, for
+every upstream test that does not pass, its status, source line and file:line, for reviewing an upstream merge (procedure in `upstream-merge.md`). Change the
 inventory only with a reason: an entry is a claim about what a patch does.
 
 The patch tests also run alone: `python -m pytest tools/watteva/tests`. `tests/host_env.py` puts
@@ -168,10 +171,37 @@ AdventurePilot and repeat the steps below.
 | Read-only deploy key generated on the comma | **Recommended.** Scoped to this one repository, read-only, no expiry, not tied to owner's account permissions, revocable from the repository's settings; the private key never leaves the device. |
 | Fine-grained token (Contents: read) | Works through a credential-store file in `/data`, but acts as owner's account, sits in plaintext, and expires (GitHub caps or nags about lifetime); when it lapses the truck silently stops getting updates. |
 
-### Steps (device writes: need owner's approval, truck parked and offroad)
+### Before any device change
 
-Confirm parked first: `ssh comma cat /data/params/d/IsOffroad` must print `1` (this build has no
-`IsOnroad` param).
+Every device write here (setup, repair, rotation, rollback) needs both, checked separately:
+
+1. **owner confirms the truck is stationary and in Park**, at the time of the change. Nothing on the
+   device proves this, so nothing replaces his word.
+2. **`ssh comma cat /data/params/d/IsOffroad` prints `1`** (this build has no `IsOnroad` param).
+   This only says openpilot is not started: `manager.py` sets it from the `started` state, and
+   startup can be blocked while the truck is being driven by hand (overdue updates via
+   `hardwared.py`'s `up_to_date` condition, device temperature, other startup conditions). It is a
+   precondition, not proof of being parked.
+
+An optional third, read-only signal: whether the truck's ignition is on. `pandad` and `hardwared`
+run whether or not openpilot is started, so `pandaStates` carries the panda's ignition line and CAN
+ignition even offroad (it is what `hardwared` uses to decide to start):
+
+```bash
+ssh comma 'cd /data/openpilot && PYTHONPATH=/data/openpilot timeout 10 python3 -c "
+from openpilot.cereal import messaging
+sm = messaging.SubMaster([\"pandaStates\", \"deviceState\"])
+sm.update(3000)
+print(\"ignition (line, can):\", [(p.ignitionLine, p.ignitionCan) for p in sm[\"pandaStates\"]], \"started:\", sm[\"deviceState\"].started)"'
+```
+
+Ignition off on every panda is a good sign that the truck is not being driven; ignition on says
+nothing either way (a Rivian is often "on" while parked). Gear and standstill are not available
+offroad: they come from `carState`, which `card` publishes only while openpilot is started. This
+snippet has not yet been run on the device; check its output format on first use, and if it does
+not work, skip it. It never replaces step 1.
+
+### Steps (device writes: need owner's approval and both checks in "Before any device change")
 
 1. On the comma (`ssh comma`), make the key and pin GitHub's host key:
 
@@ -210,6 +240,7 @@ at first. Check read-only from the build host:
 ```bash
 ssh comma 'cd /data/params/d; for p in UpdateFailedCount LastUpdateException LastUpdateTime UpdaterLastFetchTime UpdaterState; do printf "%s: " $p; cat $p 2>/dev/null || printf "(absent)"; echo; done'
 ssh comma 'git -C /data/openpilot log -1 --format="%h %ci %s"'
+ssh comma 'cd /data/openpilot && git ls-remote origin watteva-prebuilt'   # read-only; uses the deploy key
 ```
 
 Healthy: `UpdateFailedCount` is 0, `LastUpdateException` is absent, and `LastUpdateTime` (UTC) is
@@ -221,10 +252,22 @@ from GitHub), `Host key verification failed` (`known_hosts` missing or GitHub ro
 `watteva-prebuilt` commit on GitHub than the one the device runs, after a night on Wi-Fi, is the same
 signal from the other side. The counter restarts at 0 when the updater restarts, so after a reboot
 it can read 0 until the next attempt fails; trust `LastUpdateException` and `LastUpdateTime` more.
+The `git ls-remote` line is the direct test: it prints one commit when the key works, and the same
+error the updater stores when it does not.
+
+**Do not wait for the "Update failed" alert for a credential problem.** The updater decides whether
+the comma "has internet" by running an authenticated `git ls-remote origin HEAD`
+(`check_for_update` in `system/updated/updated.py`). With a revoked, missing or unreadable key that
+fails, so the updater records no internet, and the "Update failed" alert, which needs internet, is
+never raised. A key problem therefore looks like a connectivity problem on the comma: the first
+on-screen warning is likely the "Connect to the internet" prompt below, after about a day of
+driving. Use the param and commit checks above, especially `LastUpdateException` and
+`UpdaterLastFetchTime` going stale and the `git ls-remote` result, to catch it early.
 
 What the comma shows if nobody notices:
 
 - After more than 15 consecutive failures with internet up: the offroad alert "Update failed".
+  Not shown for a credential failure, because the failed authenticated check counts as no internet.
 - After 23 onroad hours and 80 drives since the last successful update: "Connect to the internet"
   with hours remaining (`Offroad_ConnectivityNeededPrompt`).
 - After 27 onroad hours and 84 drives: `Offroad_ConnectivityNeeded`, and openpilot no longer starts
@@ -232,10 +275,9 @@ What the comma shows if nobody notices:
   alert's Snooze button sets `SnoozeUpdate`, which allows engaging until the next offroad transition.
   Do not set `DisableUpdates` to get around it; fix the key.
 
-### Repairing or rotating the key (device writes: owner's approval, truck parked and offroad)
+### Repairing or rotating the key (device writes: owner's approval and both checks in "Before any device change")
 
-Confirm parked first: `ssh comma cat /data/params/d/IsOffroad` must print `1` (this build has no
-`IsOnroad` param). Then, on the comma:
+Run both checks in "Before any device change" first. Then, on the comma:
 
 1. Diagnose without changing anything:
 
@@ -268,6 +310,8 @@ completes without an error; and the param check above shows `UpdateFailedCount` 
 install as in setup step 4, then confirm its version after the next drive.
 
 ### Rollback to stock AdventurePilot
+
+A device write: owner's approval and both checks in "Before any device change" first.
 
 `git -C /data/openpilot remote set-url origin https://github.com/AdventurePilotDev/openpilot.git`,
 then choose `dev-a` as the target branch in Settings → Software. **This removes every watteva patch**:
