@@ -98,7 +98,7 @@ def gate_upstream():
   for t in lost:
     state = "did not run" if t not in results else "now passes"
     print(f"EXPECTED FAILURE {state} (a patch may have been lost): {t}")
-  if errors:
+  if errors or new:
     print(text)
   print(f"upstream: {summary}; {len(failing & expected)}/{len(expected)} expected failures, {len(new)} new")
   return not new and not lost and not errors and bool(results)

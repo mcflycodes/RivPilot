@@ -10,7 +10,8 @@ scons build) they are used unchanged; when they are missing, this module puts st
   Opening a real socket through it is not possible; none of the tested code does.
 - libparams_c: openpilot.common.params is loaded from its real source, and its Params class is
   swapped for HostParams: a subclass of the real one whose storage is a dict shared per params
-  directory (like the files on disk) and whose key names, types and defaults are read from the real
+  directory and OPENPILOT_PREFIX (as the real store's path is, so OpenpilotPrefix still isolates
+  tests) and whose key names, types and defaults are read from the real
   openpilot/common/params_keys.h. Type casting is the real module's code.
 
 Independent of this, every test hands the code under test an in-memory MemoryParams, so a test run on
@@ -18,6 +19,7 @@ the comma never reads or writes the device's real settings.
 """
 import ctypes
 import importlib.util
+import os
 import re
 import sys
 import types
@@ -105,11 +107,12 @@ def _params_with_memory_store():
   stores = {}
 
   class HostParams(mod.Params):
-    """The real Params with a dict, shared per params directory, in place of the C store."""
+    """The real Params with a dict in place of the C store, one per params path like the real one."""
 
     def __init__(self, d=""):
       self.d = d
-      self.store = stores.setdefault(d, {})
+      # the real store resolves its directory from OPENPILOT_PREFIX when it is created
+      self.store = stores.setdefault((os.environ.get("OPENPILOT_PREFIX", ""), d), {})
 
     def check_key(self, key):
       key = mod.ensure_bytes(key)
