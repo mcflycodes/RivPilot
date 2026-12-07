@@ -2,7 +2,8 @@
 """Parked on-device Qualcomm Adreno 630 (`tinygrad` QCOM) benchmark for Chunk C4.
 
 IMPORTANT: DO NOT RUN WITHOUT owner's explicit approval AND THE TRUCK PARKED OFFROAD.
-Refuses to run whenever `/data/params/d/IsOnroad` (or `/dev/shm/params/d/IsOnroad`) is `1`.
+Fail-closed safety check: requires `/data/params/d/IsOffroad` to exist and equal `1`
+(`IsOnroad` does not exist on this AdventurePilot build).
 
 What it measures on the comma four (`mici`, Snapdragon 845 / Adreno 630):
 1. Compiles (or loads cached) the candidate ONNX detector via openpilot's exact
@@ -32,19 +33,16 @@ from typing import Any
 
 import numpy as np
 
-ONROAD_PARAM_PATHS = (
-  Path("/dev/shm/params/d/IsOnroad"),
-  Path("/data/params/d/IsOnroad"),
-)
+OFFROAD_PARAM_PATH = Path("/data/params/d/IsOffroad")
 
 
-def assert_offroad(param_paths: tuple[Path, ...] = ONROAD_PARAM_PATHS) -> None:
-  """Abort immediately if the vehicle is onroad (`IsOnroad == '1'`)."""
-  for p in param_paths:
-    if p.exists():
-      val = p.read_bytes().strip()
-      if val == b"1":
-        raise RuntimeError(f"Refusing to run benchmark: {p} is 1 (vehicle is onroad).")
+def assert_offroad(param_path: Path = OFFROAD_PARAM_PATH) -> None:
+  """Fail-closed offroad check: require `/data/params/d/IsOffroad` to exist and equal `'1'`."""
+  if not param_path.exists():
+    raise RuntimeError(f"Refusing to run benchmark: {param_path} is missing (cannot confirm offroad).")
+  val = param_path.read_bytes().strip()
+  if val != b"1":
+    raise RuntimeError(f"Refusing to run benchmark: {param_path} is {val!r}, expected b'1' (vehicle is not offroad).")
 
 
 def summarize_latencies_ms(samples_ms: list[float]) -> dict[str, float]:

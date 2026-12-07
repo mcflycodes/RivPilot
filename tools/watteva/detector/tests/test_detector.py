@@ -195,14 +195,22 @@ def test_real_candidate_weights_smoke() -> None:
 
 
 def test_on_device_safety_gate_and_summary(tmp_path: Path) -> None:
-  p_off = tmp_path / "IsOnroad"
-  p_off.write_bytes(b"0")
-  assert_offroad((p_off,))
+  p_off = tmp_path / "IsOffroad"
+  # Fail-closed when missing
+  with pytest.raises(RuntimeError, match="missing"):
+    assert_offroad(p_off)
 
-  p_on = tmp_path / "IsOnroad_active"
-  p_on.write_bytes(b"1\n")
-  with pytest.raises(RuntimeError, match="vehicle is onroad"):
-    assert_offroad((p_on,))
+  # Fail-closed when empty or 0
+  p_off.write_bytes(b"")
+  with pytest.raises(RuntimeError, match="not offroad"):
+    assert_offroad(p_off)
+  p_off.write_bytes(b"0\n")
+  with pytest.raises(RuntimeError, match="not offroad"):
+    assert_offroad(p_off)
+
+  # Passes only when exact '1'
+  p_off.write_bytes(b"1\n")
+  assert_offroad(p_off)
 
   stats = summarize_latencies_ms([10.0, 12.0, 14.0, 20.0])
   assert stats["count"] == 4
