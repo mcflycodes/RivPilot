@@ -7,6 +7,7 @@ environment and serialisation tests), and `fake_systemd.py` stands in for `syste
 is available and skip cleanly otherwise.
 """
 
+import functools
 import json
 import os
 import signal
@@ -262,6 +263,9 @@ def test_healthy_fake_run_passes_gate_and_writes_only_under_work_root(tmp_path: 
 
   assert result["gate_pass"] is True, result["reasons"]
   assert result["params_changed"] == {} and result["children_exited"] is True and result["scratch_leftovers"] == []
+  # positive control for the cleanup check: the watchdog unit was verified gone through systemd and the note says it was asked to stop
+  assert result["units"]["watchdog"]["verified"] is True and result["units"]["watchdog"]["gone"] is True and result["cleanup_failed"] is None
+  assert result["checks"]["cleanup_verified"] is True and result["watchdog"]["tripped"] is False
   assert result["driving_model_p99_delta_ms"] == 0.0
   assert result["standalone_detector_qcom_ms"]["count"] == 5
   assert all(result["coverage"][r]["ok"] for r in ("driving", "dmonitoring")), result["coverage"]
@@ -1107,6 +1111,56 @@ def test_leftover_processes_in_a_unit_cgroup_fail_the_gate(tmp_path: Path, monke
   assert result["gate_pass"] is False and result["children_exited"] is False and "treatment-driving" in result["children_left"]
   assert result["units"]["treatment-driving"]["leftover_pids"] == [4242] and result["units"]["treatment-driving"]["gone"] is False
   assert any("children still alive" in r for r in result["reasons"]) and any("not verified gone" in r for r in result["reasons"])
+
+
+@pytest.mark.parametrize("fault", ["show_error", "still_live"])
+def test_unverified_or_live_watchdog_at_the_end_fails_the_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+  """Review round-5 case: once the stop file exists, systemd's answer about the watchdog unit is an error (or says it is still
+  active after kill and stop). The run must not pass: children_exited false, a cleanup reason, and a non-zero CLI exit."""
+  _write_params(tmp_path / "params")
+  cfg = _config(tmp_path, env={"FAKE_WORKER_SLEEP": "0.05"})
+  original = odb.SystemdUnits.show
+
+  def show(self, unit):
+    st = original(self, unit)
+    if unit == self.watchdog_unit and self.watchdog_paths()["stop"].exists():
+      if fault == "show_error":
+        return {"error": "Failed to connect to bus: transport endpoint is not connected"}
+      return dict(st, ActiveState="active", SubState="running")
+    return st
+
+  monkeypatch.setattr(odb.SystemdUnits, "show", show)
+  result = odb.run_parked_benchmark(cfg, log=lambda _m: None)
+  assert result["gate_pass"] is False and result["children_exited"] is False and "watchdog" in result["children_left"]
+  assert result["checks"]["cleanup_verified"] is False and any("cleanup not verified" in r for r in result["reasons"]), result["reasons"]
+  wdr = result["units"]["watchdog"]
+  if fault == "show_error":
+    assert wdr["verified"] is False and wdr["gone"] is False and "could not be verified" in result["cleanup_failed"]
+  else:
+    assert wdr["verified"] is True and wdr["gone"] is False and "still 'active'" in result["cleanup_failed"]
+  assert all(u["gone"] for n, u in result["units"].items() if n != "watchdog"), result["units"]  # the workload units themselves were fine
+  # the CLI maps that result to a non-zero exit
+  monkeypatch.setattr(odb, "BenchmarkConfig", functools.partial(odb.BenchmarkConfig, **{k: getattr(cfg, k) for k in cfg.__dict__ if k not in (
+    "onnx_path", "pkl_path", "work_root", "openpilot_root", "load_pkls", "detector_fps", "standalone_iters", "phase_seconds", "allow_incomplete_roles")}))
+  rc = odb.main(["--onnx", str(cfg.onnx_path), "--pkl", str(cfg.pkl_path), "--work-root", str(cfg.work_root), "--openpilot-root", str(cfg.openpilot_root),
+                 *[a for role, pkl in cfg.load_pkls.items() for a in ("--load-pkl", f"{role}={pkl}")], "--phase-seconds", "1", "--standalone-iters", "5"])
+  assert rc == odb.EXIT_GATE_FAIL
+  assert json.loads((cfg.work_root / "result.json").read_text())["gate_pass"] is False
+
+
+def test_cgroup_pids_includes_nested_sub_cgroups(tmp_path: Path) -> None:
+  _write_params(tmp_path / "params")
+  cfg = _config(tmp_path)
+  sup = odb.SystemdUnits(cfg, lambda _m: None)
+  cg = cfg.cgroup_root / "x.service"
+  (cg / "nested" / "deeper").mkdir(parents=True)
+  (cg / "cgroup.procs").write_text("")
+  (cg / "nested" / "cgroup.procs").write_text("4242\n")
+  (cg / "nested" / "deeper" / "cgroup.procs").write_text("4243\n4244\n")
+  assert sup.cgroup_pids("/x.service") == [4242, 4243, 4244]
+  assert sup.cgroup_pids("/absent.service") is None
+  (cg / "nested" / "cgroup.procs").write_text("not-a-pid")
+  assert sup.cgroup_pids("/x.service") == [-1]
 
 
 def test_preflight_refuses_without_a_usable_user_systemd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

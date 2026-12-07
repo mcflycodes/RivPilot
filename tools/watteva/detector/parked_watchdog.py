@@ -33,8 +33,8 @@ import time
 
 POLL_S = 0.05
 MAX_POLL_S = 0.1
-KILL_SETTLE_S = 5.0
-SYSTEMCTL_TIMEOUT_S = 10.0
+KILL_SETTLE_S = 5.0  # bounds the retry loop between rounds, not the systemctl calls themselves: each can take up to SYSTEMCTL_TIMEOUT_S
+SYSTEMCTL_TIMEOUT_S = 10.0  # worst case for one kill round (list, kill, stop, list) with a stalled manager is four timeouts, about 40 s
 LIVE_STATES = ("active", "activating", "deactivating", "reloading")
 
 EXIT_STOPPED = 0

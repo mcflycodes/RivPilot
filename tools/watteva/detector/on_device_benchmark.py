@@ -119,6 +119,12 @@ under `--work-root`, default /data/tmp/c4): see WRITE_PATHS below. Nothing under
 is written; AUDITED_PARAMS are read before and after and any change fails the gate. The
 compiler and the workers run with cwd, TMPDIR and HOME under the work root; those directories
 are removed at the end of the run and any file found in them first is reported and fails the gate.
+Outside the work root the run leaves the normal traces of transient systemd user units: unit and cgroup
+records in the user manager while units run (a unit that failed or was killed stays listed as
+`failed` until `reset-failed`, which the script runs; after a hard kill, recovery below runs it),
+and journal entries for every unit start, stop, runtime limit and failure, including the unit's
+command line with its allowlisted paths. `stop` and `reset-failed` remove runtime records, not
+journal history; the script does not touch the journal.
 
 Exact commands (NOT run as part of C4; `<comma>` is the device's SSH host):
 
@@ -465,12 +471,12 @@ class SystemdUnits:
     return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
 
   def cgroup_pids(self, control_group: str) -> list[int] | None:
-    """Pids in the unit's cgroup; None when the cgroup no longer exists; [-1] when it exists but cannot be read."""
+    """Pids in the unit's cgroup and every sub-cgroup; None when the cgroup no longer exists; [-1] when it cannot be read."""
     cg = self.cfg.cgroup_root / control_group.lstrip("/")
     if not cg.is_dir():
       return None
     try:
-      return [int(x) for x in (cg / "cgroup.procs").read_text().split()]
+      return [int(x) for procs in sorted(cg.rglob("cgroup.procs")) for x in procs.read_text().split()]
     except (OSError, ValueError):
       return [-1]
 
@@ -640,6 +646,15 @@ class SystemdUnits:
     self.systemctl("reset-failed", rec.unit)
     self.watchdog_note = _load_note(paths["note"])
     return self.watchdog_note
+
+  def watchdog_cleanup_failure(self) -> str | None:
+    """Why the watchdog unit cannot be considered gone: unverified (systemd gave no answer) or still live. None when gone."""
+    rec = self.watchdog
+    if rec is None or rec.gone:
+      return None
+    if not rec.verified:
+      return f"watchdog unit {rec.unit}: systemd state could not be verified ({rec.state.get('error', 'no answer')})"
+    return f"watchdog unit {rec.unit}: still {rec.state.get('ActiveState')!r} with pids {rec.leftover_pids} after kill and stop"
 
 
 @dataclass
@@ -866,8 +881,9 @@ def evaluate_gate(
   children_left: list[str],
   aborted: str | None = None,
   scratch_leftovers: list[str] | None = None,
+  cleanup_failed: str | None = None,
 ) -> dict[str, Any]:
-  """Every check must pass; absent, unhealthy or non-overlapping streams fail closed."""
+  """Every check must pass; absent, unhealthy or non-overlapping streams fail closed, and so does unverified cleanup."""
   checks: dict[str, bool] = {}
   reasons: list[str] = []
   coverage: dict[str, Any] = {}
@@ -923,6 +939,9 @@ def evaluate_gate(
   checks["children_exited"] = not children_left
   if children_left:
     reasons.append(f"children still alive: {children_left}")
+  checks["cleanup_verified"] = cleanup_failed is None
+  if cleanup_failed:
+    reasons.append(f"cleanup not verified: {cleanup_failed}")
   checks["no_unexpected_scratch_files"] = not scratch_leftovers
   if scratch_leftovers:
     reasons.append(f"unexpected files under the scratch directories: {scratch_leftovers[:10]}")
@@ -1024,6 +1043,9 @@ def run_parked_benchmark(cfg: BenchmarkConfig, log: Callable[[str], None] = prin
     wd.stop()
     children_left = sup.terminate_all()  # kills what is left and verifies every unit through systemd (state + empty cgroup)
     result["watchdog"] = sup.stop_watchdog()
+    result["cleanup_failed"] = sup.watchdog_cleanup_failure()  # unknown or live watchdog state is a child still alive, never a pass
+    if result["cleanup_failed"]:
+      children_left.append("watchdog")
     for sig, prev in previous.items():
       signal.signal(sig, prev)
     result["params_after"] = snapshot_params(cfg.params_dir)
@@ -1038,7 +1060,7 @@ def run_parked_benchmark(cfg: BenchmarkConfig, log: Callable[[str], None] = prin
 
   phases = result["phases"]
   gate = evaluate_gate(phases.get("standalone", {}), phases.get("baseline", {}), phases.get("treatment", {}), cfg, result["params_changed"],
-                       children_left, scratch_leftovers=result["scratch_leftovers"])
+                       children_left, scratch_leftovers=result["scratch_leftovers"], cleanup_failed=result["cleanup_failed"])
   result.update(gate)
   det_t = phases["treatment"].get("detector", {})
   result["standalone_detector_qcom_ms"] = phases["standalone"]["detector"]["latency_ms"]

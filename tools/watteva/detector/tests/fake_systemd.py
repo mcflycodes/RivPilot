@@ -84,18 +84,36 @@ def members(unit: str) -> list[int]:
   return out
 
 
+def _remove_cgroup(d: str) -> None:
+  try:
+    for name in os.listdir(d):
+      os.unlink(os.path.join(d, name))
+    os.rmdir(d)
+  except OSError:
+    pass
+
+
 def refresh_cgroup(unit: str) -> None:
-  data = load(unit)
+  """Regenerate <cgroup>/cgroup.procs from the marker scan, atomically, and only while the unit is still live (checked again
+  after the scan, so a `show` that overlaps the unit's end cannot leave a stale file behind); otherwise remove the cgroup."""
   d = cgroup_dir(unit)
+  data = load(unit)
   if data is None or data.get("ActiveState") not in LIVE:
-    if os.path.isdir(d):
-      for name in os.listdir(d):
-        os.unlink(os.path.join(d, name))
-      os.rmdir(d)
+    _remove_cgroup(d)
+    return
+  procs = "".join(f"{p}\n" for p in members(unit))
+  data = load(unit)
+  if data is None or data.get("ActiveState") not in LIVE:
+    _remove_cgroup(d)
     return
   os.makedirs(d, exist_ok=True)
-  with open(os.path.join(d, "cgroup.procs"), "w") as fh:
-    fh.write("".join(f"{p}\n" for p in members(unit)))
+  tmp = os.path.join(d, f".procs-{os.getpid()}")
+  with open(tmp, "w") as fh:
+    fh.write(procs)
+  try:
+    os.replace(tmp, os.path.join(d, "cgroup.procs"))
+  except OSError:  # the directory went away under us: the unit ended
+    pass
 
 
 def signal_members(unit: str, sig: int) -> None:

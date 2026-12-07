@@ -80,6 +80,12 @@ What the script does and does not touch:
   child; the compiler's `dump_pickle` creates a temporary file in its cwd) and `home/` (`HOME` of
   every child). Both are removed at the end of the run; any file found in them first is listed
   in `scratch_leftovers` and fails the gate.
+- Leaves, outside the work root, only the normal traces of transient systemd user units: unit and
+  cgroup records in the user manager while units run (a failed or killed unit stays listed as
+  `failed` until `reset-failed`, which the script runs at the end and the recovery steps run after
+  a hard kill), and journal entries for every unit start, stop, runtime limit and failure,
+  including the unit's command line with its allowlisted paths. `stop` and `reset-failed` remove
+  runtime records, not journal history; the script never touches the journal.
 - Builds every child's environment from scratch: only `PATH`, `LANG`, `LC_ALL`,
   `LD_LIBRARY_PATH`, `USER`, `LOGNAME` and `AGNOS_VERSION` are inherited, and `PROFILE`, `VIZ`,
   `DEBUG`, `DEBUG_GC`, `CAPTURE_PROCESS_REPLAY`, `VALIDATE_WITH_CPU`, `BEAM` and `PARALLEL` are
@@ -193,6 +199,91 @@ dies the supervisor does, and every unit has its own `RuntimeMaxSec`), then
 unload the records, `pgrep -af "on_device_benchmark|parked_watchdog|clang"` (expected empty),
 confirm `/data/params/d/IsOffroad` is unchanged (the script never writes params), then
 `rm -rf /data/tmp/c4`.
+
+## Device preflight before asking for a run (read only)
+
+Run these as the device user that would run the benchmark, through already-authorized read-only
+access, before the owner is asked to approve an experiment. They start nothing, change nothing
+and reset nothing: no unit is started, no failed unit is reset, no service is stopped, no
+delegation, linger, cgroup mount or param is changed. Use finite timeouts and record errors
+instead of repairing anything. The truck stays parked through preflight, through the run, and
+until cleanup is positively confirmed afterwards, including after an error.
+
+Identity, kernel, tools and cgroup tree:
+
+```
+id; uname -r; systemctl --version; command -v systemctl systemd-run python3
+stat -fc '%T' /sys/fs/cgroup; cat /sys/fs/cgroup/cgroup.controllers; cat /proc/self/cgroup
+test -f /AGNOS && echo agnos
+```
+
+User manager access (set `XDG_RUNTIME_DIR` for the command only; substitute the real uid):
+
+```
+stat -c '%u %g %a %n' /run/user/$(id -u) /run/user/$(id -u)/bus
+XDG_RUNTIME_DIR=/run/user/$(id -u) timeout 10 systemctl --user is-system-running
+XDG_RUNTIME_DIR=/run/user/$(id -u) timeout 10 systemctl --user show -p Version -p SystemState -p Tainted
+timeout 10 systemctl show user@$(id -u).service -p ActiveState -p SubState -p MainPID -p ControlGroup -p Delegate -p DelegateControllers -p User
+XDG_RUNTIME_DIR=/run/user/$(id -u) timeout 10 systemctl --user show init.scope -p MainPID -p ControlGroup -p ActiveState
+```
+
+`running` or `degraded` is acceptable only once the reason for `degraded` is understood;
+unrelated failed user units are not a reason to change the manager. A hung or failing query, a
+missing manager or unknown delegation is not a pass.
+
+Delegated tree (substitute the `ControlGroup` and `MainPID` reported above):
+
+```
+cat /proc/<user-manager-pid>/cgroup
+stat -c '%u %g %a %n' /sys/fs/cgroup/<user-at-service-group> /sys/fs/cgroup/<user-at-service-group>/cgroup.procs \
+     /sys/fs/cgroup/<user-at-service-group>/cgroup.subtree_control
+cat /sys/fs/cgroup/<user-at-service-group>/cgroup.type /sys/fs/cgroup/<user-at-service-group>/cgroup.controllers \
+    /sys/fs/cgroup/<user-at-service-group>/cgroup.subtree_control /sys/fs/cgroup/<user-at-service-group>/cgroup.procs
+test -w /sys/fs/cgroup/<user-at-service-group> && test -w /sys/fs/cgroup/<user-at-service-group>/cgroup.procs && echo writable
+```
+
+Expected: a unified cgroup2 tree in which the manager and existing user services have their own
+paths below the delegated `user@<uid>.service` subtree, not a shared root, and the device user
+can manage that subtree. Root-level `memory pids` alone is not evidence of delegation. The
+benchmark needs process-tree ownership and killing, not a CPU controller, not `Delegate=yes` on
+each workload unit, and not `cgroup.kill` (systemd 255 falls back to recursive pid enumeration
+on kernel 4.9). Do not treat the absence of modern facilities as a reason to change the device.
+
+Existing unit state and diagnostics:
+
+```
+XDG_RUNTIME_DIR=/run/user/$(id -u) timeout 10 systemctl --user list-units --all --no-pager 'watteva-bench-*' 'watteva-watchdog-*'
+XDG_RUNTIME_DIR=/run/user/$(id -u) timeout 10 systemctl --user list-units --failed --no-pager
+XDG_RUNTIME_DIR=/run/user/$(id -u) timeout 10 journalctl --user -b --no-pager -n 200
+```
+
+Look for cgroup creation, migration, permission or kill failures and manager or D-Bus failures;
+keep unrelated log content private and reset nothing. Confirm no earlier experiment is still
+active: a `failed` record is not a live cgroup.
+
+Work root, models and params (read only):
+
+```
+stat -c '%u %g %a %F %n' /data/tmp /data/tmp/c4; df -h /data/tmp; df -i /data/tmp
+python3 -B -I -c 'from pathlib import Path; print(repr(Path("/data/params/d/IsOffroad").read_bytes()))'
+```
+
+If `/data/tmp/c4` exists, inspect `workers/`, `logs/`, `cache/`, `tmp/`, `home/` and the outputs
+for symlinks, special files or stale content; record absent paths, create or remove nothing yet.
+Verify the installed checkout, the exact tinygrad gitlink, the stock driving and DM pickle paths,
+non-LFS sizes and hashes against the reviewed build with read-only tools. Do not load a pickle,
+initialise QCOM, compile a model or decode camera media to check anything.
+
+Before approaching the owner: manager and delegation evidence in hand with no relevant cgroup or
+permission errors; the side effects above (unit records, failed records, journal entries)
+explained; the control-plane limitation explained (a hung manager or D-Bus defers stopping to
+the unit's own runtime limit, and a hung manager or kernel is outside that guarantee, so the
+truck stays parked until cleanup is confirmed); and the owner confirms stationary and in Park
+immediately before the run and remains present. A preflight `IsOffroad=1` reading is not that
+confirmation. Read-only inspection cannot prove KillMode or deadline behaviour on the vendor
+kernel: propose an inert, bounded transient-unit containment and deadline canary as an explicit
+part of the first authorised run, before any GPU or model work, not as an unannounced preflight
+action (the script's own `/bin/true` probe already creates one transient unit).
 
 ## Tests
 
