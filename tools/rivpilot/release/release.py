@@ -46,6 +46,7 @@ def ci_for_source(sha):
 def digest_blob(oid, cwd):
   h = hashlib.sha256()
   with subprocess.Popen(['git', 'cat-file', 'blob', oid], cwd=cwd, stdout=subprocess.PIPE) as p:
+    assert p.stdout is not None
     while chunk := p.stdout.read(1024 * 1024):
       h.update(chunk)
     if p.wait() != 0:
