@@ -61,7 +61,7 @@ jobs:
           go-version: '1.25.0'
           cache: false
       - name: Actionlint (pinned tool; Go checksum database verifies download)
-        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -shellcheck= -pyflakes=
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -shellcheck= -pyflakes= .github/workflows/*.yaml .github/workflows/*.yml
       - name: Codespell (maintained fork files)
         run: tools/rivpilot/check-spelling.sh
   dependency-review:

@@ -22,10 +22,6 @@ concurrency:
   cancel-in-progress: true
 
 permissions: {}
-# Blocks all cache access. Added to GitHub Actions in September 2026, so
-# some workflow linters may not recognize it yet. See:
-# https://github.com/ossf/scorecard-action#workflow-linters
-cache-mode: none
 
 jobs:
   analysis:
