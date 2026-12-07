@@ -82,6 +82,7 @@ class SpeedLimitAssist:
     self._speed_limit = 0.
     self._speed_limit_final_last = 0.
     self.speed_limit_prev = 0.
+    self.speed_limit_valid_prev = 0.  # device-patch sla-rearm: the last limit that was held when seen (0 is "none")
     self.speed_limit_final_last_conv = 0
     self.prev_speed_limit_final_last_conv = 0
     self._distance = 0.
@@ -109,12 +110,16 @@ class SpeedLimitAssist:
     return self._has_speed_limit and bool(self._speed_limit != self.speed_limit_prev)
 
   @property
+  def new_speed_limit(self) -> bool:  # device-patch sla-rearm: a limit held now that differs from the last one held
+    return bool(self._speed_limit > 0.) and bool(self._speed_limit != self.speed_limit_valid_prev)
+
+  @property
   def v_cruise_cluster_changed(self) -> bool:
     return bool(self.v_cruise_cluster_conv != self.prev_v_cruise_cluster_conv)
 
   @property
   def target_set_speed_confirmed(self) -> bool:
-    return bool(self.v_cruise_cluster_conv == self.target_set_speed_conv)
+    return True  # device-patch sla-auto-confirm (was self.v_cruise_cluster_conv == self.target_set_speed_conv)
 
   @property
   def v_cruise_cluster_below_confirm_speed_threshold(self) -> bool:
@@ -191,7 +196,8 @@ class SpeedLimitAssist:
     self.target_set_speed_conv = pcm_long_required_max_set_speed_conv if self.pcm_op_long else self.speed_limit_final_last_conv
 
   @property
-  def apply_confirm_speed_threshold(self) -> bool:
+  def apply_confirm_speed_threshold(self) -> bool:  # device-patch sla-all-speeds: never ask
+    return False
     # below CST: always require user confirmation
     if self.v_cruise_cluster_below_confirm_speed_threshold:
       return True
@@ -265,7 +271,9 @@ class SpeedLimitAssist:
 
         # PENDING
         elif self.state == SpeedLimitAssistState.pending:
-          if self.target_set_speed_confirmed:
+          if self.v_cruise_cluster_changed:  # device-patch sla-manual: the driver's set speed wins over automatic activation
+            self.state = SpeedLimitAssistState.inactive
+          elif self.target_set_speed_confirmed:
             self._update_confirmed_state()
           elif self.speed_limit_changed:
             self.state = SpeedLimitAssistState.preActive
@@ -280,8 +288,11 @@ class SpeedLimitAssist:
             self.state = SpeedLimitAssistState.inactive
 
         # INACTIVE
-        elif self.state == SpeedLimitAssistState.inactive:
-          pass
+        elif self.state == SpeedLimitAssistState.inactive:  # device-patch sla-rearm (was: pass)
+          # a lost or returning limit is not a new one: the driver's set speed stands, and a set speed changed on this
+          # very frame wins over the re-arm (device-patch sla-manual)
+          if self.new_speed_limit and not self.v_cruise_cluster_changed:
+            self._update_confirmed_state()
 
     # DISABLED
     elif self.state == SpeedLimitAssistState.disabled:
@@ -333,7 +344,9 @@ class SpeedLimitAssist:
 
         # INACTIVE
         elif self.state == SpeedLimitAssistState.inactive:
-          if self.speed_limit_changed:
+          if self.v_cruise_cluster_changed:  # device-patch sla-manual: the driver's set speed wins over automatic activation
+            pass
+          elif self.speed_limit_changed:
             self.state = SpeedLimitAssistState.preActive
             self.pre_active_timer = int(PRE_ACTIVE_GUARD_PERIOD[self.pcm_op_long] / DT_MDL)
           elif self._update_non_pcm_long_confirmed_state():
@@ -403,6 +416,8 @@ class SpeedLimitAssist:
 
     # Update change tracking variables
     self.speed_limit_prev = self._speed_limit
+    if self._speed_limit > 0.:
+      self.speed_limit_valid_prev = self._speed_limit  # device-patch sla-rearm
     self.v_cruise_cluster_prev = self.v_cruise_cluster
     self.long_enabled_prev = self.long_enabled
     self.prev_target_set_speed_conv = self.target_set_speed_conv

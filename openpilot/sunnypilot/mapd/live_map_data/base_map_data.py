@@ -11,11 +11,14 @@ from openpilot.common.params import Params
 from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import V_CRUISE_UNSET
 from openpilot.sunnypilot.navd.helpers import coordinate_from_param
+from openpilot.sunnypilot.mapd.live_map_data.solution_freshness import SolutionWatch, current_solution  # device-patch sla-fresh
 
 MAX_SPEED_LIMIT = V_CRUISE_UNSET * CV.KPH_TO_MS
 
 
 class BaseMapData(ABC):
+  solution_watch = SolutionWatch()  # device-patch sla-fresh: the solution file's generations, one watch per bridge
+
   def __init__(self):
     self.params = Params()
 
@@ -43,11 +46,11 @@ class BaseMapData(ABC):
     pass
 
   def publish(self) -> None:
-    speed_limit = self.get_current_speed_limit()
+    speed_limit, solution_live, solution_expiry = current_solution(self)  # device-patch sla-fresh (was: speed_limit = self.get_current_speed_limit())
     next_speed_limit, next_speed_limit_distance = self.get_next_speed_limit_and_distance()
 
     mapd_sp_send = messaging.new_message('liveMapDataSP')
-    mapd_sp_send.valid = self.sm['gpsLocationSP'].gpsOK
+    mapd_sp_send.valid = self.sm['gpsLocationSP'].gpsOK and solution_live  # device-patch sla-fresh (was: gpsOK alone)
     live_map_data = mapd_sp_send.liveMapDataSP
 
     live_map_data.speedLimitValid = bool(MAX_SPEED_LIMIT > speed_limit > 0)
@@ -56,6 +59,7 @@ class BaseMapData(ABC):
     live_map_data.speedLimitAhead = next_speed_limit
     live_map_data.speedLimitAheadDistance = next_speed_limit_distance
     live_map_data.roadName = self.get_current_road_name()
+    live_map_data.solutionExpiryMonoTime = int(round(solution_expiry * 1e9))  # device-patch sla-fresh: the deadline travels with the value
 
     self.pm.send('liveMapDataSP', mapd_sp_send)
 
