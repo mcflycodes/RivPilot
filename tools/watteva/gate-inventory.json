@@ -14,12 +14,14 @@
     "tools/watteva/tests/test_sla.py::TestFollowsTheLimit::test_lost_limit_does_not_activate_on_reengagement",
     "tools/watteva/tests/test_sla.py::TestFollowsTheLimit::test_lost_limit_does_not_rearm_after_manual_set_speed",
     "tools/watteva/tests/test_sla.py::TestLimitFreshness::test_a_higher_value_on_the_release_frame_restarts_the_hold",
-    "tools/watteva/tests/test_sla.py::TestLimitFreshness::test_a_lower_limit_after_a_gap_applies_at_once",
+    "tools/watteva/tests/test_sla.py::TestLimitFreshness::test_a_lower_limit_waits_the_hold_too",
+    "tools/watteva/tests/test_sla.py::TestLimitFreshness::test_a_one_frame_glitch_to_a_lower_value_does_not_change_the_target",
+    "tools/watteva/tests/test_sla.py::TestLimitFreshness::test_a_short_loss_keeps_the_target_and_a_long_one_drops_it",
     "tools/watteva/tests/test_sla.py::TestLimitFreshness::test_car_sourced_limit_caps_but_never_raises",
     "tools/watteva/tests/test_sla.py::TestLimitFreshness::test_frozen_map_message_never_raises_the_target",
     "tools/watteva/tests/test_sla.py::TestLimitFreshness::test_live_map_limit_is_followed",
     "tools/watteva/tests/test_sla.py::TestLimitFreshness::test_map_limit_needs_the_planners_gps_live",
-    "tools/watteva/tests/test_sla.py::TestLimitFreshness::test_raising_resumes_only_after_the_limit_has_been_current_for_the_hold",
+    "tools/watteva/tests/test_sla.py::TestLimitFreshness::test_reengaging_never_uses_a_held_limit",
     "tools/watteva/tests/test_sla.py::TestMapSolutionFreshness::test_a_replacement_during_publish_cannot_certify_the_old_payload",
     "tools/watteva/tests/test_sla.py::TestMapSolutionFreshness::test_bridge_message_is_valid_only_with_a_fresh_generation_and_live_gps",
     "tools/watteva/tests/test_sla.py::TestMapSolutionFreshness::test_dead_gps_behind_a_publishing_bridge_never_raises_the_target",
@@ -30,9 +32,9 @@
     "tools/watteva/tests/test_sla.py::TestPlannerCruiseSource::test_car_sourced_limit_only_lowers",
     "tools/watteva/tests/test_sla.py::TestPlannerCruiseSource::test_forced_slowdown_still_wins",
     "tools/watteva/tests/test_sla.py::TestPlannerCruiseSource::test_inactive_sla_keeps_set_speed",
-    "tools/watteva/tests/test_sla.py::TestPlannerCruiseSource::test_lowering_never_waits",
     "tools/watteva/tests/test_sla.py::TestPlannerCruiseSource::test_raising_waits_for_the_hold",
-    "tools/watteva/tests/test_sla.py::TestPlannerCruiseSource::test_remembered_limit_does_not_override_set_speed"
+    "tools/watteva/tests/test_sla.py::TestPlannerCruiseSource::test_remembered_limit_does_not_override_set_speed",
+    "tools/watteva/tests/test_sla.py::TestPlannerCruiseSource::test_sla_target_below_the_selection_wins_through_its_own_source"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

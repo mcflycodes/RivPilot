@@ -19,20 +19,29 @@ A map limit is current only while all of these hold in the planner's SubMaster:
 A car limit (carStateSP) is current while its message is alive, valid and recent. A stand-in that
 cannot answer (no liveness, no GPS service, no fix field) counts as not live: fail closed.
 
-FreshLimit decides, on top of that, whether the limit may raise the cruise target above the driver's
-selection (sla-follows). Lowering never waits: a current limit below the selection caps the target on
-the frame it arrives, through SLA as stock. Raising needs the same limit, from the map source, current
-without a break for REACQUIRE_HOLD; any change of value or source, or any frame without a current
-limit, starts the hold over. Losing the limit drops the target to the selection at once; the hold keeps
-a validity blip from swinging it back up at the model rate (seen as 86 -> 30 -> 86 mph on successive
-50 ms frames), and a new higher value arriving on the frame the hold would have released is not taken
-on trust either. Two seconds is two consecutive 1 Hz bridge messages agreeing on the limit, the same
-window gpsLocationSP.gpsOK uses for "a fix arrived recently".
+FreshLimit decides, on top of that, which limit SLA is given (the applied limit) and whether it may
+raise the cruise target above the driver's selection (sla-follows). Map data glitches both ways, so
+both directions are debounced the same (owner, 2026-12-07): a limit is applied only once the same
+(source, value) has been current without a break for HOLD, and until then SLA keeps the limit applied
+before, whether the new one is higher or lower. A value or source change starts the hold over for the
+new value; a limit lost and back is a new candidate too.
 
-A car-sourced limit (carStateSP) can only lower. The car message is fresh whenever the car's CAN is,
-while the sign reading inside it may be seconds old (parsers keep the last sign frame for their
-timeout), so its freshness proves nothing about the limit; a cap below the selection costs little if
-stale, a raise above it does not.
+When the applied limit stops being current (message stale or invalid, GPS dead, the bridge's solution
+expired, a different value arriving) SLA keeps it for at most GRACE, never raising it, so a one-frame
+glitch does not turn a 75 into a slowdown to the selection; after that SLA has no limit and the target
+is the driver's selection, until a candidate has passed a full hold again. The grace is on the monotonic
+clock, so a process stall or a parked car uses it up, and it never survives a disengagement: while
+longitudinal control is off nothing is held, so re-engaging sees only a limit whose data is current
+then. A limit that is not current is never a candidate, so a stale value never raises anything.
+
+Only a map limit may raise the target. A car-sourced limit (carStateSP) can only lower: the car message
+is fresh whenever the car's CAN is, while the sign reading inside it may be seconds old (parsers keep
+the last sign frame for their timeout), so its freshness proves nothing about the limit; a cap below the
+selection costs little if stale, a raise above it does not. The car limit takes the same hold and grace.
+
+Two seconds is two consecutive 1 Hz bridge messages agreeing on the limit, the same window
+gpsLocationSP.gpsOK uses for "a fix arrived recently". The planner's own forced slowdown (v_cruise 0),
+the driver's set-speed changes and disengagement act on the frame they happen, outside this module.
 """
 import time
 
@@ -43,7 +52,8 @@ SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
 # the message each source's limit arrives in
 SOURCE_SERVICE = {SpeedLimitSource.car: "carStateSP", SpeedLimitSource.map: "liveMapDataSP"}
 MAX_MESSAGE_AGE = 3.  # s: liveMapDataSP is published at 1 Hz, the GPS services at 1 Hz or more
-REACQUIRE_HOLD = 2.  # s the same map limit must have been current without a break before it may raise the target
+HOLD = 2.  # s the same (source, value) must be current without a break before SLA is given it
+GRACE = 2.  # s SLA keeps the applied limit after its data stops being current
 
 
 def message_is_live(sm, service, now: float) -> bool:
@@ -78,14 +88,19 @@ def current_speed_limit(sm, resolver, now: float | None = None) -> float:
 
 
 class FreshLimit:
-  """The limit SLA sees (current_speed_limit, reported at once) and may_raise: whether that limit may
-  raise the cruise target above the selection (map source, the same value current for REACQUIRE_HOLD).
+  """The limit SLA sees: speed_limit (0 for none), with the offset target (speed_limit_final) and distance
+  the resolver had for it, and may_raise: whether it may raise the cruise target above the selection.
   As a class attribute of the planner it hands each planner its own instance on first use, so a planner
   built without __init__ (upstream's planner tests do that) has one too."""
 
   def __init__(self):
-    self.limit: tuple | None = None  # (source, speed limit) current now
-    self.current_since: float | None = None  # monotonic time that limit became current without a break
+    self.candidate: tuple | None = None  # (source, speed limit) current now
+    self.candidate_since: float | None = None  # monotonic time it became current without a break
+    self.applied: tuple | None = None  # (source, speed limit) SLA is given: a candidate that passed the hold
+    self.applied_seen: float | None = None  # monotonic time the applied limit was last current
+    self.speed_limit = 0.
+    self.speed_limit_final = 0.
+    self.distance = 0.
     self.may_raise = False
 
   def __set_name__(self, _owner, name):
@@ -96,12 +111,24 @@ class FreshLimit:
       return self
     return planner.__dict__.setdefault(self.name, FreshLimit())
 
-  def update(self, sm, resolver, now: float | None = None) -> float:
+  def update(self, sm, resolver, engaged: bool, now: float | None = None) -> float:
     now = time.monotonic() if now is None else now
-    speed_limit = current_speed_limit(sm, resolver, now)
-    source = getattr(resolver, "source", None)
-    limit = (source, speed_limit) if speed_limit > 0. else None
-    if limit != self.limit:
-      self.limit, self.current_since = limit, now
-    self.may_raise = limit is not None and source == SpeedLimitSource.map and now - self.current_since >= REACQUIRE_HOLD
-    return speed_limit
+    current_limit = current_speed_limit(sm, resolver, now)
+    current = (getattr(resolver, "source", None), current_limit) if current_limit > 0. else None
+    if current != self.candidate:
+      self.candidate, self.candidate_since = current, now
+    if not engaged:
+      self.applied = None  # nothing is held across a disengagement
+    if current is not None and now - self.candidate_since >= HOLD:
+      self.applied = current
+    if current is not None and current == self.applied:
+      self.applied_seen = now
+      self.speed_limit_final = float(getattr(resolver, "speed_limit_final_last", 0.))
+      self.distance = float(getattr(resolver, "distance", 0.))
+    elif self.applied is not None and not (0. <= now - self.applied_seen <= GRACE):
+      self.applied = None
+    if self.applied is None:
+      self.speed_limit_final = self.distance = 0.
+    self.speed_limit = self.applied[1] if self.applied is not None else 0.
+    self.may_raise = self.applied is not None and self.applied[0] == SpeedLimitSource.map
+    return self.speed_limit
