@@ -7,45 +7,75 @@ must stay with the device for the whole run. `IsOffroad=1` is required but is NO
 confirmation: it only means openpilot is not started (manager has not launched the onroad
 processes); it says nothing about the gear selector or whether the truck is moving.
 
-Fail-closed checks: `/data/params/d/IsOffroad` must exist and contain exactly the byte `1`
-before anything starts; a watchdog thread re-reads it every 100 ms for the whole run and a
-synchronous re-read happens immediately before every process launch. Any other value, or a
-missing file, kills every worker process group and aborts (exit 3). SIGTERM, SIGHUP and SIGINT
-do the same (exit 4). Every worker also re-reads the param on every iteration, exits if the
-supervisor disappears, and stops on its own after its bounded duration, so a hard kill of the
-supervisor cannot leave GPU work running for longer than one phase.
+Fail-closed checks, supervisor side: `/data/params/d/IsOffroad` must exist and contain exactly
+the byte `1` before anything starts; a watchdog thread re-reads it every 100 ms for the whole
+run and a synchronous re-read happens immediately before every process launch. Any other value,
+or a missing file, kills every child process group and aborts (exit 3). SIGTERM, SIGHUP and
+SIGINT do the same (exit 4).
+
+Fail-closed checks, child side (independent of the supervisor; this is what survives a SIGKILL
+of the supervisor, an SSH drop or a supervisor bug): every child, including the compiler, arms
+`prctl(PR_SET_PDEATHSIG, SIGKILL)` as its first action and then verifies its parent is still the
+supervisor (race-safe: a parent that died in between is caught by the ppid check), and runs a
+guard thread that every 100 ms re-reads IsOffroad (must be exactly `1`), re-checks the parent
+pid and enforces the child's own wall deadline, which covers model load and warmup as well as
+the timed window. On any failure the guard writes its result and SIGKILLs its whole process
+group (itself and any helper processes), so no GPU work can continue into an onroad start.
 
 Design (differs from the first version on purpose): the production driving model is NOT
 launched and no openpilot param is ever written. Both `modeld` variants write ChestnutLoading,
 ChestnutActive, ChestnutRetry and OnroadCycleRequested even with `--demo`, and the sunnypilot
 runner helper writes ModelRunnerTypeCache, so launching them from a benchmark would mutate
 device state outside the benchmark's scope. Instead the supervisor (this process, which never
-imports tinygrad or openpilot) runs three kinds of bounded worker processes:
+imports tinygrad or openpilot) runs three kinds of bounded child processes, each in its own
+session and process group with an explicitly built environment (see CHILD ENVIRONMENT below):
 
 1. compile: `tinygrad_repo/examples/openpilot/compile_onnx.py --out-of-band` with openpilot's
-   QCOM flags, compiler cache redirected under the work root.
+   QCOM flags, executed inside a guard process (`--guard-run`) with cwd and TMPDIR under the
+   work root (the compiler's `dump_pickle` creates a temporary file in its cwd).
 2. load generators: the stock driving model pickle (`driving_tinygrad.pkl`) and the driver
    monitoring pickle (`dmonitoring_model_tinygrad.pkl`), loaded with the same `load_oob` the
    production processes use, run at 20 Hz on zero inputs in their own processes.
 3. detector: the compiled candidate pickle, run at `--fps` (treatment) or unpaced (standalone).
 
+Measurement protocol (every phase): all workers of the phase load their model and warm up,
+then write a ready file; only when every worker is ready does the supervisor release a start
+file with a common CLOCK_MONOTONIC start and end time; workers sleep until the start and run
+until the end, recording the monotonic time of every step. A worker that is not ready within
+the launch margin fails the phase (the start is never released and the others are killed).
+Coverage rule for the treatment phase: with D = [first detector step start, last detector step
+end], every load generator must have started no later than D.start + 0.25 s, must have ended no
+earlier than D.end - 0.25 s, must have no gap longer than 1 s between consecutive steps inside
+D, and must overlap at least 95 % of D. Anything else fails the gate, so a pass can only come
+from the detector running while both load generators were sustaining their rate.
+
 Phases: readiness probe of every pickle; standalone detector timing; baseline (load generators
 only); treatment (load generators + detector). Gate: driving-model p99 <= 35 ms with the
 detector, p99 increase <= 3 ms for every load generator, deadline-miss fraction no worse than
-+0.1 %, the detector achieved >= 80 % of its target rate, every stream complete, healthy and
-sufficiently sampled, every child exited, and the audited params unchanged. A missing, failed,
-interrupted, empty or non-finite stream fails the gate.
++0.1 %, the detector achieved >= 80 % of its target rate, the coverage rule above, every stream
+complete, healthy and sufficiently sampled, every child exited, no unexpected file under the
+scratch directories, and the audited params unchanged. A missing, failed, interrupted, empty,
+non-finite, never-ready or non-overlapping stream fails the gate.
 
-Trade-off: the load generators stand in for the real `modeld` + `dmonitoringmodeld` +
-`camerad` pipeline. They reproduce the GPU kernels of the two models but not the camera ISP,
-VisionIPC warps or the real-time scheduling of the production processes, and the stock
-driving pickle stands in for the GWM V9 model the truck drives with (assumed to cost about
-the same; unverified). The numbers therefore bound GPU-kernel contention, not the full
-pipeline; a pass here is necessary, not sufficient, for an onroad trial.
+WHAT THIS BENCHMARK DOES NOT MEASURE: it measures synthetic-workload GPU-kernel contention
+between stock pickles and the candidate. It does not run camerad, the ISP, VisionIPC warps,
+the real `modeld`/`dmonitoringmodeld` processes or their real-time scheduling, and it uses the
+stock driving pickle, not the GWM V9 model the truck drives with (assumed to cost about the
+same; unverified). It says nothing about thermal behaviour over a drive or about the detector's
+accuracy. A pass is necessary, not sufficient, for an onroad trial; it is not a bound on GWM V9.
+
+CHILD ENVIRONMENT: every child's environment is built from scratch (allowlist of a few
+inherited variables, see INHERITED_CHILD_ENV) and profiling/visualisation/debug features of
+tinygrad are force-disabled (FORCED_CHILD_ENV always wins, even over test extras). With
+PROFILE=1 the pinned QCOM backend writes the GPU's global idle timer in
+/sys/class/kgsl/kgsl-3d0/idle_timer and only restores a hard-coded value from an atexit hook
+that a SIGKILL skips, so an inherited PROFILE or VIZ could have left global GPU state changed.
 
 Device files this script and its children can create or modify (complete, audited list; all
-under `--work-root`, default /data/tmp/c4): see WRITE_PATHS below. Nothing under
-/data/params is written; AUDITED_PARAMS are read before and after and any change fails the gate.
+under `--work-root`, default /data/tmp/c4): see WRITE_PATHS below. Nothing under /data/params
+is written; AUDITED_PARAMS are read before and after and any change fails the gate. The
+compiler and the workers run with cwd, TMPDIR and HOME under the work root; those directories
+are removed at the end of the run and any file found in them first is reported and fails the gate.
 
 Exact commands (NOT run as part of C4; `<comma>` is the device's SSH host):
 
@@ -56,7 +86,7 @@ Exact commands (NOT run as part of C4; `<comma>` is the device's SSH host):
 
   # device: owner confirms the truck is stationary, in Park, openpilot not engaged
   cat /data/params/d/IsOffroad; echo        # must print exactly 1; the script refuses otherwise
-  cd /data/openpilot && PYTHONDONTWRITEBYTECODE=1 /usr/local/venv/bin/python -B \\
+  cd /data/tmp/c4 && env -i PATH="$PATH" HOME="$HOME" PYTHONDONTWRITEBYTECODE=1 /usr/local/venv/bin/python -B \\
       /data/tmp/c4/on_device_benchmark.py --onnx /data/tmp/c4/nanodet-plus-m_416_clean.onnx \\
       --pkl /data/tmp/c4/nanodet_416_qcom.pkl --work-root /data/tmp/c4 --fps 2 --phase-seconds 30
 
@@ -66,17 +96,21 @@ Exact commands (NOT run as part of C4; `<comma>` is the device's SSH host):
 
 Recovery after a hard kill (SIGKILL of the supervisor, power loss, SSH drop):
 
-  pgrep -af on_device_benchmark.py                     # workers stop by themselves within one phase
-  pkill -TERM -f on_device_benchmark.py; sleep 3; pkill -KILL -f on_device_benchmark.py   # only if any remain
+  pgrep -af on_device_benchmark.py   # expected empty: children die with the supervisor (PR_SET_PDEATHSIG)
+                                     # and otherwise stop at their own deadline or on IsOffroad != 1
+  pkill -KILL -f on_device_benchmark.py                # only if any remain
   cat /data/params/d/IsOffroad; echo                   # this script never writes params; expect it unchanged
   rm -rf /data/tmp/c4                                  # the only device directory the script writes to
 """
 
 import argparse
 import atexit
+import ctypes
 import json
 import math
 import os
+import runpy
+import shutil
 import signal
 import subprocess
 import sys
@@ -114,11 +148,43 @@ WRITE_PATHS = (
   "result.json and result.json.tmp (supervisor result)",
   "<--pkl> (compiled detector; must be under the work root)",
   "cache/tinygrad/cache.db plus sqlite -journal/-wal (tinygrad compiler cache, via XDG_CACHE_HOME and CACHEDB)",
-  "workers/<phase>-<role>.json and .tmp (worker results)",
-  "logs/<phase>-<role>.log and logs/compile.log (child stdout and stderr)",
+  "workers/<phase>-<role>.json and .tmp (worker results), workers/<phase>-<role>.ready, workers/<phase>.start (barrier files)",
+  "logs/<phase>-<role>.log, logs/compile.log and logs/compile.guard (child stdout, stderr and guard notes)",
+  "tmp/ (cwd, TMPDIR, TMP and TEMP of every child; the compiler's temporary pickle buffer lives here; removed at the end)",
+  "home/ (HOME of every child; expected to stay empty; removed at the end; any file found in it fails the gate)",
 )
 
+# The only inherited variables a child receives. Everything else (PROFILE, VIZ, DEBUG, ...) is dropped.
+INHERITED_CHILD_ENV = ("PATH", "LANG", "LC_ALL", "LD_LIBRARY_PATH", "USER", "LOGNAME", "AGNOS_VERSION")
+
+# Applied last to every child environment, so nothing (not even a test extra) can re-enable them.
+# PROFILE/VIZ: pinned ops_qcom.py writes /sys/class/kgsl/kgsl-3d0/idle_timer when PROFILE is set and
+# device.py writes a profile file at exit. DEBUG/DEBUG_GC: verbose output and GC hooks. CAPTURE_PROCESS_REPLAY
+# and VALIDATE_WITH_CPU: extra files and CPU work. BEAM: kernel search that writes to the cache and burns
+# minutes. PARALLEL=0: no compile helper processes, so a child is a single process its guard can account for.
+FORCED_CHILD_ENV = {
+  "PROFILE": "0",
+  "VIZ": "0",
+  "DEBUG": "0",
+  "DEBUG_GC": "0",
+  "CAPTURE_PROCESS_REPLAY": "0",
+  "VALIDATE_WITH_CPU": "0",
+  "BEAM": "0",
+  "PARALLEL": "0",
+  "PYTHONDONTWRITEBYTECODE": "1",
+  "PYTHONNOUSERSITE": "1",
+  "PYTHONUNBUFFERED": "1",
+  "OMP_NUM_THREADS": "1",
+  "MKL_NUM_THREADS": "1",
+  "OPENBLAS_NUM_THREADS": "1",
+  "NUMEXPR_NUM_THREADS": "1",
+}
+
 WATCHDOG_PERIOD_S = 0.1
+CHILD_GUARD_PERIOD_S = 0.1
+BARRIER_LEAD_S = 0.5  # the common start is this far after the last worker reported ready
+WINDOW_EDGE_SLACK_S = 0.25  # a timed stream may start/stop this much (plus one period) inside its planned window
+READY_POLL_S = 0.02
 LOAD_RATE_HZ = 20.0
 EXIT_GATE_FAIL = 1
 EXIT_REFUSED = 2
@@ -126,6 +192,7 @@ EXIT_ABORTED_OFFROAD = 3
 EXIT_ABORTED_SIGNAL = 4
 EXIT_WORKER_ORPHANED = 5
 WORKER_SAMPLE_CAP = 20000
+PR_SET_PDEATHSIG = 1  # linux/prctl.h
 
 
 class BenchmarkAborted(RuntimeError):
@@ -174,6 +241,12 @@ def summarize_latencies_ms(samples_ms: list[float]) -> dict[str, float]:
     "p99_ms": round(float(np.percentile(arr, 99)), 2),
     "max_ms": round(float(arr.max()), 2),
   }
+
+
+def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+  tmp = path.with_suffix(path.suffix + ".tmp")
+  tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+  os.replace(tmp, path)
 
 
 # --------------------------------------------------------------------------- supervisor side
@@ -238,7 +311,9 @@ class WorkerSupervisor:
     self._procs: list[tuple[str, subprocess.Popen[bytes]]] = []
 
   def spawn(self, name: str, cmd: list[str], env: dict[str, str], cwd: Path, log_path: Path) -> subprocess.Popen[bytes]:
+    # Always called from the supervisor's main thread: the child's PR_SET_PDEATHSIG fires when the forking thread exits.
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    cwd.mkdir(parents=True, exist_ok=True)
     with open(log_path, "ab") as fh:
       proc = subprocess.Popen(cmd, env=env, cwd=str(cwd), stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
     with self._lock:
@@ -282,6 +357,8 @@ class WorkerSupervisor:
           proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:
           pass
+    for _, proc in procs:  # the group may hold helpers that outlived their leader
+      self._signal_group(proc, signal.SIGKILL)
     return [name for name, proc in procs if proc.poll() is None]
 
   def all_exited(self) -> bool:
@@ -305,15 +382,22 @@ class BenchmarkConfig:
   params_dir: Path = PARAMS_DIR
   compile_timeout_s: float = 900.0
   probe_timeout_s: float = 180.0
-  launch_margin_s: float = 120.0  # allowed beyond a phase's duration for model load and warmup
+  launch_margin_s: float = 120.0  # allowed for model load and warmup before the start is released
+  run_margin_s: float = 30.0  # allowed beyond the timed window before a worker is killed
   python: str = sys.executable
   worker_script: Path = field(default_factory=lambda: Path(__file__).resolve())
+  guard_script: Path = field(default_factory=lambda: Path(__file__).resolve())  # runs the compiler under --guard-run
   compiler_script: Path | None = None
+  child_env_extra: dict[str, str] = field(default_factory=dict)  # test instrumentation only; FORCED_CHILD_ENV still wins
   driving_p99_max_ms: float = 35.0
   p99_delta_max_ms: float = 3.0
   late_frac_delta_max: float = 0.001
   min_rate_frac: float = 0.8
   min_sample_frac: float = 0.5
+  min_window_frac: float = 0.9  # a timed stream must have run at least this fraction of its planned window
+  overlap_slack_s: float = 0.25  # coverage rule: load generators may start/end this close to the detector window
+  max_load_gap_s: float = 1.0  # coverage rule: longest allowed pause between load-generator steps inside the detector window
+  min_overlap_frac: float = 0.95
 
   def resolved_load_pkls(self) -> dict[str, Path]:
     if self.load_pkls:
@@ -329,25 +413,39 @@ class BenchmarkConfig:
     if self.phase_seconds <= 0 or self.detector_fps <= 0 or self.standalone_iters <= 0:
       raise RuntimeError("Refusing: phase_seconds, detector_fps and standalone_iters must be positive.")
 
+  @property
+  def scratch_tmp(self) -> Path:
+    return self.work_root / "tmp"
+
+  @property
+  def scratch_home(self) -> Path:
+    return self.work_root / "home"
+
 
 def _child_env(cfg: BenchmarkConfig, extra: dict[str, str] | None = None) -> dict[str, str]:
+  """Explicit child environment: a short inherited allowlist, our paths, caller extras, then the forced values."""
   cache = cfg.work_root / "cache"
-  env = os.environ.copy()
+  env = {k: os.environ[k] for k in INHERITED_CHILD_ENV if k in os.environ}
   env.update(
     {
       "PYTHONPATH": f"{cfg.openpilot_root}:{cfg.openpilot_root / 'tinygrad_repo'}",
-      "PYTHONDONTWRITEBYTECODE": "1",
+      "HOME": str(cfg.scratch_home),
       "XDG_CACHE_HOME": str(cache),
       "CACHEDB": str(cache / "tinygrad" / "cache.db"),
+      "TMPDIR": str(cfg.scratch_tmp),
+      "TMP": str(cfg.scratch_tmp),
+      "TEMP": str(cfg.scratch_tmp),
     }
   )
+  env.update(cfg.child_env_extra)
   if extra:
     env.update(extra)
+  env.update(FORCED_CHILD_ENV)
   return env
 
 
-def _validate_stream(stream: dict[str, Any], min_count: int, min_hz: float | None) -> dict[str, Any]:
-  """Attach `problems` and `healthy` to a worker stream; an absent or interrupted stream is never healthy."""
+def _validate_stream(stream: dict[str, Any], min_count: int, min_hz: float | None, duration_s: float = 0.0) -> dict[str, Any]:
+  """Attach `problems` and `healthy` to a worker stream; an absent, interrupted or never-ready stream is never healthy."""
   problems: list[str] = []
   if stream.get("status") == "missing":
     problems.append("no result file (worker never completed)")
@@ -357,6 +455,8 @@ def _validate_stream(stream: dict[str, Any], min_count: int, min_hz: float | Non
     problems.append(f"worker exit code {stream.get('exit_code')!r}")
   if not stream.get("completed"):
     problems.append("worker did not mark its run complete")
+  if stream.get("ready") is not True:
+    problems.append("worker never reported ready")
   if stream.get("offroad_tripped"):
     problems.append("worker saw IsOffroad != 1")
   if stream.get("error"):
@@ -366,6 +466,33 @@ def _validate_stream(stream: dict[str, Any], min_count: int, min_hz: float | Non
     problems.append(f"only {0 if not isinstance(samples, list) else len(samples)} samples, need >= {min_count}")
   elif not all(isinstance(s, int | float) and math.isfinite(s) and s > 0.0 for s in samples):
     problems.append("non-finite or non-positive latency samples")
+  times = stream.get("samples_t")
+  if not isinstance(times, list) or not isinstance(samples, list) or len(times) != len(samples):
+    problems.append("missing or mismatched step timestamps")
+  elif not all(isinstance(t, int | float) and math.isfinite(t) for t in times) or any(b < a for a, b in zip(times, times[1:], strict=False)):
+    problems.append("step timestamps are not finite and non-decreasing")
+  win = stream.get("window")
+  win_keys = ("t_start_planned", "t_first_step", "t_last_step_end")
+  if not isinstance(win, dict) or not all(isinstance(win.get(k), int | float) and math.isfinite(win[k]) for k in win_keys):
+    problems.append("missing or non-finite measurement window")
+  else:
+    if win["t_last_step_end"] < win["t_first_step"]:
+      problems.append("measurement window ends before it starts")
+    if win["t_first_step"] < win["t_start_planned"] - 0.01:
+      problems.append("worker stepped before the common start")
+    if duration_s > 0:  # a timed stream must span its planned window, within one period plus the slack at each end
+      rate = stream.get("rate_hz")
+      period = (1.0 / rate) if isinstance(rate, int | float) and rate > 0 else 0.0
+      t_end_planned = win.get("t_end_planned")
+      if not isinstance(t_end_planned, int | float) or not math.isfinite(t_end_planned):
+        problems.append("missing planned end of the measurement window")
+      else:
+        late_start = win["t_first_step"] - win["t_start_planned"]
+        early_stop = t_end_planned - win["t_last_step_end"]
+        if late_start > period + WINDOW_EDGE_SLACK_S:
+          problems.append(f"first step {late_start:.2f} s after the common start")
+        if early_stop > period + WINDOW_EDGE_SLACK_S:
+          problems.append(f"stopped {early_stop:.2f} s before the planned end of the window")
   if stream.get("outputs_finite") is not True:
     problems.append("model outputs were not all finite")
   if min_hz is not None and not (isinstance(stream.get("achieved_hz"), int | float) and stream["achieved_hz"] >= min_hz):
@@ -379,6 +506,37 @@ def _validate_stream(stream: dict[str, Any], min_count: int, min_hz: float | Non
   return stream
 
 
+def coverage_report(det: dict[str, Any], load: dict[str, Any], cfg: BenchmarkConfig) -> dict[str, Any]:
+  """Did `load` sustain its activity across the detector's whole measurement window? Fails closed on missing data."""
+  try:
+    d0, d1 = float(det["window"]["t_first_step"]), float(det["window"]["t_last_step_end"])
+    lt = [float(t) for t in load["samples_t"]]
+    l0, l1 = lt[0], float(load["window"]["t_last_step_end"])
+  except (KeyError, TypeError, ValueError, IndexError):
+    return {"ok": False, "problems": ["missing window or step timestamps"]}
+  problems: list[str] = []
+  if d1 <= d0:
+    problems.append("detector window is empty")
+  lead_s = round(d0 - l0, 3)  # > 0: load started before the detector
+  trail_s = round(l1 - d1, 3)  # > 0: load ended after the detector
+  overlap = max(0.0, min(d1, l1) - max(d0, l0))
+  overlap_frac = round(overlap / (d1 - d0), 4) if d1 > d0 else 0.0
+  gaps = [b - a for a, b in zip(lt, lt[1:], strict=False) if b > d0 and a < d1]
+  max_gap_s = round(max(gaps), 3) if gaps else (round(d1 - d0, 3) if d1 > d0 else 0.0)
+  if lead_s < -cfg.overlap_slack_s:
+    problems.append(f"load started {-lead_s:.2f} s after the detector window began (> {cfg.overlap_slack_s} s)")
+  if trail_s < -cfg.overlap_slack_s:
+    problems.append(f"load ended {-trail_s:.2f} s before the detector window ended (> {cfg.overlap_slack_s} s)")
+  if max_gap_s > cfg.max_load_gap_s:
+    problems.append(f"load paused {max_gap_s:.2f} s inside the detector window (> {cfg.max_load_gap_s} s)")
+  if overlap_frac < cfg.min_overlap_frac:
+    problems.append(f"load overlapped only {overlap_frac:.1%} of the detector window (< {cfg.min_overlap_frac:.0%})")
+  return {
+    "ok": not problems, "problems": problems, "lead_s": lead_s, "trail_s": trail_s, "overlap_frac": overlap_frac, "max_gap_s": max_gap_s,
+    "detector_window_s": round(d1 - d0, 3),
+  }
+
+
 def evaluate_gate(
   standalone: dict[str, dict[str, Any]],
   baseline: dict[str, dict[str, Any]],
@@ -387,10 +545,12 @@ def evaluate_gate(
   params_changed: dict[str, Any],
   children_left: list[str],
   aborted: str | None = None,
+  scratch_leftovers: list[str] | None = None,
 ) -> dict[str, Any]:
-  """Every check must pass; absent or unhealthy streams fail closed."""
+  """Every check must pass; absent, unhealthy or non-overlapping streams fail closed."""
   checks: dict[str, bool] = {}
   reasons: list[str] = []
+  coverage: dict[str, Any] = {}
   load_roles = sorted(set(baseline) | {r for r in treatment if r != "detector"})
 
   def need(name: str, streams: dict[str, dict[str, Any]], role: str) -> dict[str, Any] | None:
@@ -424,6 +584,11 @@ def evaluate_gate(
       checks["driving_p99_ok"] = p99_t <= cfg.driving_p99_max_ms
       if not checks["driving_p99_ok"]:
         reasons.append(f"driving: p99 {p99_t} ms with detector (> {cfg.driving_p99_max_ms})")
+    cov = coverage_report(det, t, cfg) if det is not None else {"ok": False, "problems": ["no healthy detector stream"]}
+    coverage[role] = cov
+    checks[f"treatment_{role}_covers_detector_window"] = bool(cov["ok"])
+    if not cov["ok"]:
+      reasons.append(f"treatment/{role} did not cover the detector window: " + "; ".join(cov["problems"]))
   if "driving" not in load_roles:
     checks["driving_p99_ok"] = False
     reasons.append("no driving-model stream")
@@ -437,10 +602,29 @@ def evaluate_gate(
   checks["children_exited"] = not children_left
   if children_left:
     reasons.append(f"children still alive: {children_left}")
+  checks["no_unexpected_scratch_files"] = not scratch_leftovers
+  if scratch_leftovers:
+    reasons.append(f"unexpected files under the scratch directories: {scratch_leftovers[:10]}")
   checks["not_aborted"] = aborted is None
   if aborted:
     reasons.append(f"aborted: {aborted}")
-  return {"gate_pass": bool(checks) and all(checks.values()), "checks": checks, "reasons": reasons}
+  return {"gate_pass": bool(checks) and all(checks.values()), "checks": checks, "reasons": reasons, "coverage": coverage}
+
+
+def _reset_scratch(cfg: BenchmarkConfig) -> None:
+  for d in (cfg.scratch_tmp, cfg.scratch_home):
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir(parents=True, exist_ok=True)
+
+
+def _collect_and_remove_scratch(cfg: BenchmarkConfig) -> list[str]:
+  """List every file left under tmp/ and home/ (expected none), then remove both directories."""
+  leftovers: list[str] = []
+  for d in (cfg.scratch_tmp, cfg.scratch_home):
+    if d.exists():
+      leftovers.extend(str(p.relative_to(cfg.work_root)) for p in sorted(d.rglob("*")) if not p.is_dir())
+    shutil.rmtree(d, ignore_errors=True)
+  return leftovers
 
 
 def run_parked_benchmark(cfg: BenchmarkConfig, log: Callable[[str], None] = print) -> dict[str, Any]:
@@ -449,6 +633,7 @@ def run_parked_benchmark(cfg: BenchmarkConfig, log: Callable[[str], None] = prin
   assert_offroad(cfg.offroad_param)
   for d in ("workers", "logs", "cache"):
     (cfg.work_root / d).mkdir(parents=True, exist_ok=True)
+  _reset_scratch(cfg)
   load_pkls = cfg.resolved_load_pkls()
   for role, pkl in load_pkls.items():
     if not pkl.exists() or pkl.stat().st_size <= 1024:
@@ -462,6 +647,7 @@ def run_parked_benchmark(cfg: BenchmarkConfig, log: Callable[[str], None] = prin
     "load_rate_hz": cfg.load_rate_hz,
     "detector_target_fps": cfg.detector_fps,
     "phase_seconds": cfg.phase_seconds,
+    "measures": "synthetic-workload GPU-kernel contention (stock pickles + candidate); not the camera pipeline, not GWM V9",
     "params_before": params_before,
     "phases": {},
     "aborted": None,
@@ -484,19 +670,20 @@ def run_parked_benchmark(cfg: BenchmarkConfig, log: Callable[[str], None] = prin
     wd.start()
     _compile_if_needed(cfg, sup, wd, log)
     result["phases"]["probe"] = _run_phase(cfg, sup, wd, log, "probe", [("detector", cfg.pkl_path), *load_pkls.items()], iters=3, warmup=1,
-                                           timeout_s=cfg.probe_timeout_s)
+                                           ready_timeout_s=cfg.probe_timeout_s, run_timeout_s=cfg.run_margin_s)
     for role, stream in result["phases"]["probe"].items():
       if not stream["healthy"]:
         raise RuntimeError(f"model {role} ({stream.get('pkl')}) is not ready: {'; '.join(stream['problems'])}")
     result["phases"]["standalone"] = _run_phase(cfg, sup, wd, log, "standalone", [("detector", cfg.pkl_path)], iters=cfg.standalone_iters,
-                                                warmup=cfg.warmup_iters, timeout_s=cfg.standalone_iters * 1.0 + cfg.launch_margin_s)
+                                                warmup=cfg.warmup_iters, ready_timeout_s=cfg.launch_margin_s,
+                                                run_timeout_s=cfg.standalone_iters * 1.0 + cfg.run_margin_s)
     result["phases"]["baseline"] = _run_phase(cfg, sup, wd, log, "baseline", list(load_pkls.items()), rate_hz=cfg.load_rate_hz,
-                                              duration_s=cfg.phase_seconds, warmup=cfg.warmup_iters,
-                                              timeout_s=cfg.phase_seconds + cfg.launch_margin_s)
+                                              duration_s=cfg.phase_seconds, warmup=cfg.warmup_iters, ready_timeout_s=cfg.launch_margin_s,
+                                              run_timeout_s=cfg.phase_seconds + cfg.run_margin_s)
     treatment_jobs = [*load_pkls.items(), ("detector", cfg.pkl_path)]
     result["phases"]["treatment"] = _run_phase(cfg, sup, wd, log, "treatment", treatment_jobs, rate_hz=cfg.load_rate_hz,
-                                               duration_s=cfg.phase_seconds, warmup=cfg.warmup_iters,
-                                               timeout_s=cfg.phase_seconds + cfg.launch_margin_s)
+                                               duration_s=cfg.phase_seconds, warmup=cfg.warmup_iters, ready_timeout_s=cfg.launch_margin_s,
+                                               run_timeout_s=cfg.phase_seconds + cfg.run_margin_s)
   except BenchmarkAborted as exc:
     result["aborted"] = str(exc)
     result["exit_code"] = exc.exit_code
@@ -513,10 +700,11 @@ def run_parked_benchmark(cfg: BenchmarkConfig, log: Callable[[str], None] = prin
     result["params_changed"] = {k: (params_before[k], result["params_after"][k]) for k in params_before if params_before[k] != result["params_after"][k]}
     result["children_exited"] = not children_left
     result["children_left"] = children_left
+    result["scratch_leftovers"] = _collect_and_remove_scratch(cfg)
 
   phases = result["phases"]
   gate = evaluate_gate(phases.get("standalone", {}), phases.get("baseline", {}), phases.get("treatment", {}), cfg, result["params_changed"],
-                       children_left)
+                       children_left, scratch_leftovers=result["scratch_leftovers"])
   result.update(gate)
   det_t = phases["treatment"].get("detector", {})
   result["standalone_detector_qcom_ms"] = phases["standalone"]["detector"]["latency_ms"]
@@ -526,6 +714,10 @@ def run_parked_benchmark(cfg: BenchmarkConfig, log: Callable[[str], None] = prin
     if "driving" in phases["treatment"] and "driving" in phases["baseline"] else None
   )
   return result
+
+
+def _guard_args(cfg: BenchmarkConfig, deadline_s: float) -> list[str]:
+  return ["--offroad-param", str(cfg.offroad_param), "--parent-pid", str(os.getpid()), "--deadline-s", str(deadline_s)]
 
 
 def _compile_if_needed(cfg: BenchmarkConfig, sup: WorkerSupervisor, wd: ParkedWatchdog, log: Callable[[str], None]) -> None:
@@ -538,9 +730,15 @@ def _compile_if_needed(cfg: BenchmarkConfig, sup: WorkerSupervisor, wd: ParkedWa
   if not cfg.onnx_path.exists():
     raise RuntimeError(f"Refusing: ONNX {cfg.onnx_path} not found")
   env = _child_env(cfg, {"DEV": "QCOM", "IMAGE": "1", "FLOAT16": "1", "NOLOCALS": "1", "JIT_BATCH_SIZE": "0", "OPENPILOT_HACKS": "1"})
-  cmd = [cfg.python, "-B", str(compiler), str(cfg.onnx_path), str(cfg.pkl_path), "--out-of-band", "--benchmark-runs", "1"]
+  # The compiler runs inside a guard process (parent-death signal, offroad and deadline guard thread), from the
+  # scratch tmp directory: its dump_pickle creates a temporary file in the current directory.
+  cmd = [
+    cfg.python, "-B", str(cfg.guard_script), "--guard-run", *_guard_args(cfg, cfg.compile_timeout_s + 5.0),
+    "--guard-note", str(cfg.work_root / "logs" / "compile.guard"), "--",
+    str(compiler), str(cfg.onnx_path), str(cfg.pkl_path), "--out-of-band", "--benchmark-runs", "1",
+  ]
   wd.check()
-  proc = sup.spawn("compile", cmd, env, cfg.openpilot_root, cfg.work_root / "logs" / "compile.log")
+  proc = sup.spawn("compile", cmd, env, cfg.scratch_tmp, cfg.work_root / "logs" / "compile.log")
   code, timed_out = _wait_supervised(sup, wd, proc, cfg.compile_timeout_s)
   if timed_out or code != 0:
     raise RuntimeError(f"compile failed (exit {code!r}, timed_out={timed_out}); see {cfg.work_root / 'logs' / 'compile.log'}")
@@ -560,8 +758,7 @@ def _wait_supervised(sup: WorkerSupervisor, wd: ParkedWatchdog, proc: subprocess
       sup.kill(proc)
       return proc.poll(), True
     time.sleep(0.05)
-  if wd.tripped.is_set():  # the watchdog thread may have killed it before this loop noticed
-    raise BenchmarkAborted(f"offroad watchdog tripped: {wd.reason}", EXIT_ABORTED_OFFROAD)
+  wd.check()  # a child that died because IsOffroad changed must surface as an offroad abort, not a child failure
   return proc.returncode, False
 
 
@@ -577,28 +774,73 @@ def _run_phase(
   duration_s: float = 0.0,
   iters: int = 0,
   warmup: int = 1,
-  timeout_s: float,
+  ready_timeout_s: float,
+  run_timeout_s: float,
 ) -> dict[str, dict[str, Any]]:
-  """Launch one worker per (role, pkl) concurrently, wait for all, validate every stream."""
+  """Launch one worker per (role, pkl), wait until every one is ready, release a common start, wait, validate every stream."""
   log(f"phase {phase}: starting {[r for r, _ in jobs]}")
+  workers_dir = cfg.work_root / "workers"
+  start_path = workers_dir / f"{phase}.start"
+  start_path.unlink(missing_ok=True)
+  child_deadline_s = ready_timeout_s + BARRIER_LEAD_S + run_timeout_s + 5.0  # the child's own backstop, slightly after ours
   procs: dict[str, subprocess.Popen[bytes]] = {}
   paths: dict[str, Path] = {}
+  ready_paths: dict[str, Path] = {}
   for role, pkl in jobs:
     role_rate = cfg.detector_fps if role == "detector" else rate_hz
     role_rate = 0.0 if iters else role_rate
-    result_path = cfg.work_root / "workers" / f"{phase}-{role}.json"
-    if result_path.exists():
-      result_path.unlink()
+    result_path = workers_dir / f"{phase}-{role}.json"
+    ready_path = result_path.with_suffix(".ready")
+    result_path.unlink(missing_ok=True)
+    ready_path.unlink(missing_ok=True)
     cmd = [
       cfg.python, "-B", str(cfg.worker_script), "--worker", "--role", role, "--phase", phase, "--pkl", str(pkl), "--result", str(result_path),
-      "--offroad-param", str(cfg.offroad_param), "--parent-pid", str(os.getpid()), "--rate", str(role_rate), "--duration", str(duration_s),
-      "--iters", str(iters), "--warmup", str(warmup),
+      *_guard_args(cfg, child_deadline_s), "--rate", str(role_rate), "--duration", str(duration_s), "--iters", str(iters), "--warmup", str(warmup),
     ]
     wd.check()  # immediately before every launch
-    procs[role] = sup.spawn(f"{phase}-{role}", cmd, _child_env(cfg), cfg.openpilot_root, cfg.work_root / "logs" / f"{phase}-{role}.log")
+    procs[role] = sup.spawn(f"{phase}-{role}", cmd, _child_env(cfg), cfg.scratch_tmp, cfg.work_root / "logs" / f"{phase}-{role}.log")
     paths[role] = result_path
-  deadline = time.monotonic() + timeout_s
-  streams: dict[str, dict[str, Any]] = {}
+    ready_paths[role] = ready_path
+
+  # Readiness barrier: nobody is timed until everybody has loaded and warmed up.
+  not_ready = set(procs)
+  exited_early: list[str] = []
+  ready_deadline = time.monotonic() + ready_timeout_s
+  while not_ready and not exited_early and time.monotonic() < ready_deadline:
+    if wd.tripped.is_set():
+      raise BenchmarkAborted(f"offroad watchdog tripped: {wd.reason}", EXIT_ABORTED_OFFROAD)
+    for role in sorted(not_ready):
+      if ready_paths[role].exists():
+        not_ready.discard(role)
+      elif procs[role].poll() is not None:
+        exited_early.append(role)
+    time.sleep(READY_POLL_S)
+  if not_ready or exited_early:
+    why = f"{sorted(not_ready)} not ready within {ready_timeout_s:.0f} s" if not exited_early else f"{exited_early} exited before ready"
+    log(f"phase {phase}: barrier failed: {why}; start never released, killing the phase")
+    for proc in procs.values():
+      sup.kill(proc)
+    streams: dict[str, dict[str, Any]] = {}
+    for role in procs:
+      stream = _load_stream(paths[role])
+      stream.update({"exit_code": procs[role].returncode, "timed_out": role in not_ready, "role": role, "phase": phase, "pkl": str(dict(jobs)[role]),
+                     "barrier_failed": why})
+      stream["ready"] = False if role in not_ready else stream.get("ready")
+      streams[role] = _validate_stream(stream, 1, None, duration_s)
+      streams[role]["problems"].insert(0, f"barrier failed: {why}")
+    wd.check()
+    return streams
+
+  wd.check()  # immediately before releasing the timed window
+  t_start = time.monotonic() + BARRIER_LEAD_S
+  t_end = t_start + duration_s if duration_s > 0 else None
+  _write_json_atomic(start_path, {"phase": phase, "t_start": t_start, "t_end": t_end, "released_at": time.monotonic(),
+                                  "wall_clock": time.strftime("%Y-%m-%dT%H:%M:%S")})
+  end_text = "open" if t_end is None else f"{t_end:.3f}"
+  log(f"phase {phase}: all {len(procs)} ready, window released: start {t_start:.3f} end {end_text}")
+
+  deadline = t_start + run_timeout_s
+  streams = {}
   for role, proc in procs.items():
     code, timed_out = _wait_supervised(sup, wd, proc, max(0.0, deadline - time.monotonic()))
     stream = _load_stream(paths[role])
@@ -606,11 +848,10 @@ def _run_phase(
     role_rate = 0.0 if iters else (cfg.detector_fps if role == "detector" else rate_hz)
     min_count = iters if iters else int(math.ceil(duration_s * role_rate * cfg.min_sample_frac))
     min_hz = None if not role_rate else cfg.min_rate_frac * role_rate
-    streams[role] = _validate_stream(stream, max(min_count, 1), min_hz)
+    streams[role] = _validate_stream(stream, max(min_count, 1), min_hz, duration_s)
     log(f"phase {phase}: {role} {'healthy' if streams[role]['healthy'] else 'UNHEALTHY: ' + '; '.join(streams[role]['problems'])} "
         + f"p99 {streams[role]['latency_ms']['p99_ms']} ms n={streams[role]['latency_ms']['count']}")
-  if wd.tripped.is_set():
-    raise BenchmarkAborted(f"offroad watchdog tripped: {wd.reason}", EXIT_ABORTED_OFFROAD)
+  wd.check()
   return streams
 
 
@@ -627,39 +868,110 @@ def _load_stream(path: Path) -> dict[str, Any]:
   return data
 
 
-# --------------------------------------------------------------------------- worker side
+# --------------------------------------------------------------------------- child side
 
 
-def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
-  tmp = path.with_suffix(path.suffix + ".tmp")
-  tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
-  os.replace(tmp, path)
+def _arm_parent_death_signal() -> None:
+  """Ask the kernel to SIGKILL this process when the thread that forked it exits (Linux only)."""
+  if not sys.platform.startswith("linux"):
+    raise RuntimeError("parent-death signal is only available on Linux; refusing to run a child without it")
+  libc = ctypes.CDLL(None, use_errno=True)
+  if libc.prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0) != 0:
+    err = ctypes.get_errno()
+    raise RuntimeError(f"prctl(PR_SET_PDEATHSIG) failed: errno {err} ({os.strerror(err)})")
+
+
+class ChildGuard:
+  """Child-side lifetime guard, independent of the supervisor.
+
+  Arms PR_SET_PDEATHSIG, verifies the parent is still the supervisor (closing the fork/exec race), then polls every
+  100 ms: parent pid unchanged, IsOffroad exactly b'1', own wall deadline not exceeded. On any failure `on_trip`
+  runs (best effort, bounded) and the whole process group, this process included, is SIGKILLed.
+  """
+
+  def __init__(self, parent_pid: int, offroad_param: Path, deadline_s: float, on_trip: Callable[[str], None]) -> None:
+    self.parent_pid = parent_pid
+    self.offroad_param = offroad_param
+    self.deadline_s = deadline_s
+    self._on_trip = on_trip
+    self._armed_at = time.monotonic()
+    self._lock = threading.Lock()
+    self._tripped = False
+    self._thread = threading.Thread(target=self._run, name="child-guard", daemon=True)
+
+  def install(self) -> None:
+    _arm_parent_death_signal()
+    self.check()  # the parent may have died between fork and prctl
+    self._thread.start()
+
+  def failure(self) -> str | None:
+    if os.getppid() != self.parent_pid:
+      return f"supervisor disappeared (ppid {os.getppid()} != {self.parent_pid})"
+    try:
+      assert_offroad(self.offroad_param)
+    except Exception as exc:  # any read failure is a trip
+      return str(exc)
+    if self.deadline_s > 0 and time.monotonic() - self._armed_at > self.deadline_s:
+      return f"child deadline of {self.deadline_s:.1f} s exceeded"
+    return None
+
+  def check(self) -> None:
+    reason = self.failure()
+    if reason is not None:
+      self.trip(reason)
+
+  def trip(self, reason: str) -> None:
+    """Never returns: records the reason, then SIGKILLs this process group (this process and any helper it spawned)."""
+    with self._lock:
+      if self._tripped:
+        while True:
+          time.sleep(1.0)
+      self._tripped = True
+    try:
+      self._on_trip(reason)
+    except BaseException:
+      pass
+    try:
+      sys.stdout.flush()
+      sys.stderr.flush()
+    except BaseException:
+      pass
+    if os.getpgrp() == os.getpid():  # we lead our own group (the supervisor starts every child with setsid)
+      os.killpg(os.getpgrp(), signal.SIGKILL)
+    os.kill(os.getpid(), signal.SIGKILL)
+    os._exit(EXIT_WORKER_ORPHANED)
+
+  def _run(self) -> None:
+    while True:
+      self.check()
+      time.sleep(CHILD_GUARD_PERIOD_S)
 
 
 def worker_main(args: argparse.Namespace) -> int:
   """Child process: load one out-of-band pickle on the GPU and run it paced or unpaced; never touches params."""
   result_path = Path(args.result)
+  ready_path = result_path.with_suffix(".ready")
+  start_path = result_path.parent / f"{args.phase}.start"
   offroad_param = Path(args.offroad_param)
   out: dict[str, Any] = {
-    "role": args.role, "phase": args.phase, "pkl": args.pkl, "pid": os.getpid(), "rate_hz": args.rate, "duration_s": args.duration,
-    "target_iters": args.iters, "samples_ms": [], "late": 0, "completed": False, "offroad_tripped": False, "outputs_finite": None, "error": None,
+    "role": args.role, "phase": args.phase, "pkl": str(args.pkl), "pid": os.getpid(), "rate_hz": args.rate, "duration_s": args.duration,
+    "target_iters": args.iters, "deadline_s": args.deadline_s, "samples_ms": [], "samples_t": [], "late": 0, "ready": False, "window": None,
+    "completed": False, "offroad_tripped": False, "outputs_finite": None, "error": None,
   }
+  write_lock = threading.Lock()
 
-  def guard() -> None:
-    if os.getppid() != args.parent_pid:
-      out["error"] = "supervisor disappeared"
+  def write() -> None:
+    with write_lock:
       _write_json_atomic(result_path, out)
-      sys.exit(EXIT_WORKER_ORPHANED)
-    try:
-      assert_offroad(offroad_param)
-    except RuntimeError as exc:
-      out["offroad_tripped"] = True
-      out["error"] = str(exc)
-      _write_json_atomic(result_path, out)
-      sys.exit(EXIT_ABORTED_OFFROAD)
 
+  def on_trip(reason: str) -> None:
+    out["error"] = reason
+    out["offroad_tripped"] = "offroad" in reason.lower()
+    write()
+
+  guard = ChildGuard(args.parent_pid, offroad_param, args.deadline_s, on_trip)
   try:
-    guard()
+    guard.install()
     from openpilot.selfdrive.modeld.helpers import load_oob
     from tinygrad.tensor import Tensor
 
@@ -672,7 +984,7 @@ def worker_main(args: argparse.Namespace) -> int:
       host_bufs[name] = Tensor(host_np, device="NPY")._buffer()
       tensors[name] = Tensor(host_np, device=dev).realize()
     outputs = {name: Tensor(np.zeros(shape, dtype=dtype), device=dev).realize() for name, (shape, dtype, dev) in jits["output_specs"].items()}
-    guard()
+    guard.check()
 
     finite = True
 
@@ -689,46 +1001,102 @@ def worker_main(args: argparse.Namespace) -> int:
       return (time.perf_counter() - t0) * 1e3
 
     for _ in range(max(0, args.warmup)):
-      guard()
+      guard.check()
       step()
+
+    # Readiness barrier: report ready, then wait for the supervisor's common start.
+    out["ready"] = True
+    t_ready = time.monotonic()
+    _write_json_atomic(ready_path, {"pid": os.getpid(), "t_ready": t_ready})
+    start: dict[str, Any] | None = None
+    while start is None:
+      guard.check()
+      if start_path.exists():
+        try:
+          start = json.loads(start_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+          start = None
+      if start is None:
+        time.sleep(READY_POLL_S)
+    t_start = float(start["t_start"])
+    t_end = None if start.get("t_end") is None else float(start["t_end"])
+    while (remaining := t_start - time.monotonic()) > 0:
+      guard.check()
+      time.sleep(min(remaining, CHILD_GUARD_PERIOD_S))
+
     period = 1.0 / args.rate if args.rate > 0 else 0.0
-    t_start = time.monotonic()
     next_t = t_start
     n = 0
+    t_first: float | None = None
+    t_last_end = t_start
     while True:
-      guard()
+      guard.check()
       if args.iters and n >= args.iters:
         break
-      if not args.iters and time.monotonic() - t_start >= args.duration:
+      if not args.iters and (t_end is None or time.monotonic() >= t_end):
         break
+      t_step = time.monotonic()
       ms = step()
+      t_last_end = time.monotonic()
+      t_first = t_step if t_first is None else t_first
       n += 1
       if len(out["samples_ms"]) < WORKER_SAMPLE_CAP:
         out["samples_ms"].append(round(ms, 3))
+        out["samples_t"].append(round(t_step, 4))
       if period:
         next_t += period
         sleep_s = next_t - time.monotonic()
         if sleep_s > 0:
-          time.sleep(sleep_s)
+          while (sleep_s := next_t - time.monotonic()) > 0:  # sleep in guard-sized slices
+            guard.check()
+            time.sleep(min(sleep_s, CHILD_GUARD_PERIOD_S))
         else:
           out["late"] += 1
           next_t = time.monotonic()
-    elapsed = time.monotonic() - t_start
+    t_first = t_start if t_first is None else t_first
+    elapsed = t_last_end - t_first
     out.update(
       {
         "count": n, "elapsed_s": round(elapsed, 3), "achieved_hz": round(n / elapsed, 3) if elapsed > 0 else 0.0,
         "late_frac": round(out["late"] / n, 5) if n else 1.0, "outputs_finite": finite, "completed": True,
+        "window": {"t_ready": round(t_ready, 4), "t_start_planned": round(t_start, 4), "t_end_planned": None if t_end is None else round(t_end, 4),
+                   "t_first_step": round(t_first, 4), "t_last_step_end": round(t_last_end, 4)},
       }
     )
-    guard()
-    _write_json_atomic(result_path, out)
+    guard.check()
+    write()
     return 0
   except SystemExit:
     raise
   except Exception as exc:  # report, never swallow: the supervisor fails the stream
     out["error"] = f"{type(exc).__name__}: {str(exc)[:500]}"
-    _write_json_atomic(result_path, out)
+    write()
     return 1
+
+
+def guard_run_main(args: argparse.Namespace, script_argv: list[str]) -> int:
+  """Run another script (the compiler) in this process under the child guard, as if by `python script args`."""
+  if not script_argv:
+    raise SystemExit("--guard-run needs `-- SCRIPT [ARGS...]`")
+  note_path = Path(args.guard_note) if args.guard_note else None
+
+  def on_trip(reason: str) -> None:
+    if note_path is not None:
+      note_path.parent.mkdir(parents=True, exist_ok=True)
+      with open(note_path, "a", encoding="utf-8") as fh:
+        fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} guard trip: {reason}\n")
+
+  guard = ChildGuard(args.parent_pid, Path(args.offroad_param), args.deadline_s, on_trip)
+  guard.install()
+  script = Path(script_argv[0]).resolve()
+  sys.argv = [str(script), *script_argv[1:]]
+  sys.path.insert(0, str(script.parent))
+  try:
+    runpy.run_path(str(script), run_name="__main__")
+  except SystemExit as exc:
+    code = exc.code
+    return 0 if code is None else (code if isinstance(code, int) else 1)
+  return 0
 
 
 # --------------------------------------------------------------------------- cli
@@ -742,6 +1110,11 @@ def _parse_load_pkl(spec: str) -> tuple[str, Path]:
 
 
 def main(argv: list[str] | None = None) -> int:
+  argv = list(sys.argv[1:] if argv is None else argv)
+  script_argv: list[str] = []
+  if "--" in argv:
+    idx = argv.index("--")
+    argv, script_argv = argv[:idx], argv[idx + 1 :]
   parser = argparse.ArgumentParser(description="Parked comma four GPU contention benchmark for the C4 detector (supervisor and worker modes).")
   parser.add_argument("--onnx", type=Path, help="Sanitized static ONNX model under the work root")
   parser.add_argument("--pkl", type=Path, help="Compiled tinygrad QCOM pickle (created if missing); must be under the work root")
@@ -753,20 +1126,27 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument("--phase-seconds", type=float, default=30.0, help="Seconds per baseline/treatment window")
   parser.add_argument("--standalone-iters", type=int, default=80)
   parser.add_argument("--output-json", type=Path, default=None, help="Default: <work-root>/result.json")
-  # worker mode (internal)
+  # child modes (internal)
   parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+  parser.add_argument("--guard-run", action="store_true", help=argparse.SUPPRESS)
+  parser.add_argument("--guard-note", default="", help=argparse.SUPPRESS)
   parser.add_argument("--role", default="", help=argparse.SUPPRESS)
   parser.add_argument("--phase", default="", help=argparse.SUPPRESS)
   parser.add_argument("--result", default="", help=argparse.SUPPRESS)
   parser.add_argument("--offroad-param", default=str(OFFROAD_PARAM_PATH), help=argparse.SUPPRESS)
   parser.add_argument("--parent-pid", type=int, default=0, help=argparse.SUPPRESS)
+  parser.add_argument("--deadline-s", type=float, default=0.0, help=argparse.SUPPRESS)
   parser.add_argument("--rate", type=float, default=0.0, help=argparse.SUPPRESS)
   parser.add_argument("--duration", type=float, default=0.0, help=argparse.SUPPRESS)
   parser.add_argument("--iters", type=int, default=0, help=argparse.SUPPRESS)
   parser.add_argument("--warmup", type=int, default=1, help=argparse.SUPPRESS)
   args = parser.parse_args(argv)
 
-  if args.worker:
+  if args.worker or args.guard_run:
+    if args.parent_pid <= 0 or args.deadline_s <= 0:
+      parser.error("child modes require --parent-pid and a positive --deadline-s")
+    if args.guard_run:
+      return guard_run_main(args, script_argv)
     return worker_main(args)
   if args.onnx is None or args.pkl is None:
     parser.error("--onnx and --pkl are required")

@@ -29,8 +29,11 @@ python -m tools.watteva.detector.report --results <archive>/detector/results.jso
 
 Host threads are `workers x (ORT threads + decode threads)`. `--max-wall-s` is a soft budget:
 after it no new segment starts, in-flight segments stop at their next frame and are discarded
-(`segments_cancelled`), and the pool is abandoned `--hard-grace-s` later. Keep the external
-`timeout` as the hard stop.
+(`segments_cancelled`). If a worker still has not returned `--hard-grace-s` later, the pool is
+abandoned: its threads are never joined, results are written from what completed
+(`pool_abandoned: true`) and the CLI exits with code 3 through `os._exit`, because a blocked
+decoder or ONNXRuntime call cannot be interrupted from Python. Keep the external `timeout` as
+the hard stop.
 
 Metrics: approach recall counts only frames before the control, within 150 m of it, with a
 distance known from the qlog; windows without a known distance are reported as
@@ -69,38 +72,70 @@ What the script does and does not touch:
   `ModelManager_ActiveBundle` before and after the run and fails the gate if any changed.
 - Writes only under `--work-root` (default `/data/tmp/c4`): `result.json` (+ `.tmp`), the
   compiled `--pkl`, `cache/tinygrad/cache.db` (+ sqlite journal; the tinygrad compiler cache,
-  redirected with `XDG_CACHE_HOME` and `CACHEDB`), `workers/<phase>-<role>.json` (+ `.tmp`) and
-  `logs/*.log`. Every child runs with `PYTHONDONTWRITEBYTECODE=1`; start the supervisor with it too.
+  redirected with `XDG_CACHE_HOME` and `CACHEDB`), `workers/<phase>-<role>.json` (+ `.tmp`),
+  the barrier files `workers/<phase>-<role>.ready` and `workers/<phase>.start`, `logs/*.log` and
+  `logs/compile.guard`, plus two scratch directories `tmp/` (cwd, `TMPDIR`, `TMP`, `TEMP` of every
+  child; the compiler's `dump_pickle` creates a temporary file in its cwd) and `home/` (`HOME` of
+  every child). Both are removed at the end of the run; any file found in them first is listed
+  in `scratch_leftovers` and fails the gate.
+- Builds every child's environment from scratch: only `PATH`, `LANG`, `LC_ALL`,
+  `LD_LIBRARY_PATH`, `USER`, `LOGNAME` and `AGNOS_VERSION` are inherited, and `PROFILE`, `VIZ`,
+  `DEBUG`, `DEBUG_GC`, `CAPTURE_PROCESS_REPLAY`, `VALIDATE_WITH_CPU`, `BEAM` and `PARALLEL` are
+  forced to `0` last, so nothing can re-enable them. With `PROFILE=1` the pinned QCOM backend
+  writes the GPU's global idle timer (`/sys/class/kgsl/kgsl-3d0/idle_timer`) and only restores a
+  hard-coded value from an atexit hook that a kill skips. Every child also gets
+  `PYTHONDONTWRITEBYTECODE=1`, `PYTHONNOUSERSITE=1` and single-thread BLAS/OMP caps.
 - Runs GPU work only in child processes, each in its own session and process group: a compile
-  step, load generators (the stock `driving_tinygrad.pkl` and `dmonitoring_model_tinygrad.pkl`
-  loaded with the production `load_oob`, run at 20 Hz on zero inputs) and the detector worker.
-  The supervisor never imports tinygrad or openpilot.
+  step (`compile_onnx.py` executed inside a `--guard-run` guard process), load generators (the
+  stock `driving_tinygrad.pkl` and `dmonitoring_model_tinygrad.pkl` loaded with the production
+  `load_oob`, run at 20 Hz on zero inputs) and the detector worker. The supervisor never imports
+  tinygrad or openpilot.
 
-Safety mechanics: `IsOffroad` must contain exactly the byte `1` (no newline). A watchdog thread
-re-reads it every 100 ms for the whole run; a synchronous re-read happens immediately before
-every process launch; every worker re-reads it on every iteration and exits if the supervisor
-disappears. Any failure kills every worker process group and aborts with exit 3. SIGTERM,
-SIGHUP and SIGINT to the supervisor tear down every worker group and exit 4; a second signal
-cannot interrupt the teardown, and an `atexit` hook backs it up. Each worker also stops on its
-own after its bounded duration, so a SIGKILL of the supervisor leaves nothing running beyond
-one phase. Exit codes: 0 gate pass, 1 gate fail, 2 refused (precondition), 3 offroad abort,
-4 signal abort.
+Safety mechanics, supervisor side: `IsOffroad` must contain exactly the byte `1` (no newline). A
+watchdog thread re-reads it every 100 ms for the whole run and a synchronous re-read happens
+immediately before every process launch and before every window release. Any failure kills every
+child process group and aborts with exit 3. SIGTERM, SIGHUP and SIGINT to the supervisor tear
+down every child group and exit 4; a second signal cannot interrupt the teardown, and an `atexit`
+hook backs it up.
+
+Safety mechanics, child side (independent of the supervisor; this is what survives a SIGKILL of
+the supervisor, an SSH drop or a supervisor bug): every child, the compiler included, arms
+`prctl(PR_SET_PDEATHSIG, SIGKILL)` first and then verifies its parent is still the supervisor
+(race-safe), and runs a guard thread that every 100 ms re-reads `IsOffroad` (must be exactly
+`1`), re-checks the parent pid and enforces the child's own wall deadline, which covers model
+load and warmup as well as the timed window. On any failure the guard writes its result and
+SIGKILLs its whole process group, including itself. Exit codes of the supervisor: 0 gate pass,
+1 gate fail, 2 refused (precondition), 3 offroad abort, 4 signal abort.
+
+Measurement protocol: in every phase all workers load and warm up, then write a ready file; only
+when every worker is ready does the supervisor release a start file with a common monotonic
+start and end; workers sleep until the start, run until the end and record the monotonic time of
+every step. A worker that is not ready within `launch_margin_s` fails the phase (the start is
+never released and the others are killed). Coverage rule for the treatment: with D = [first
+detector step start, last detector step end], every load generator must have started no later
+than D.start + 0.25 s, ended no earlier than D.end - 0.25 s, paused no longer than 1 s between
+steps inside D, and overlapped at least 95 % of D. Each timed stream must also span its own
+planned window (first step within one period + 0.25 s of the start, last step within one period
++ 0.25 s of the end).
 
 Gate: driving-model p99 ≤ 35 ms with the detector; p99 increase ≤ 3 ms for every load
 generator; deadline-miss fraction no worse than +0.1 %; detector achieved ≥ 80 % of `--fps`;
-every stream complete, finite and sufficiently sampled; every child exited; audited params
-unchanged. A missing, failed, interrupted, empty or non-finite stream fails the gate.
+the coverage rule; every stream ready, complete, finite and sufficiently sampled; every child
+exited; no file left in the scratch directories; audited params unchanged. A missing, failed,
+interrupted, empty, non-finite, never-ready or non-overlapping stream fails the gate.
 
-Trade-off: the load generators reproduce the GPU kernels of the driving and driver-monitoring
-models but not the camera ISP, VisionIPC warps or real-time scheduling of the production
-processes, and the stock driving pickle stands in for the GWM V9 model (assumed to cost about
-the same; unverified). A pass bounds GPU-kernel contention; it is necessary, not sufficient,
-for an onroad trial.
+What the benchmark does not measure: it measures synthetic-workload GPU-kernel contention
+between the stock pickles and the candidate. It does not run camerad, the ISP, VisionIPC
+warps, the real `modeld`/`dmonitoringmodeld` processes or their real-time scheduling; it uses
+the stock driving pickle, not the GWM V9 model the truck drives with (assumed to cost about the
+same; unverified); and it says nothing about thermal behaviour over a drive or about detector
+accuracy. A pass is necessary, not sufficient, for an onroad trial and is not a bound on GWM V9.
 
 Exact commands, and recovery after a hard kill, are in the module docstring of
-`on_device_benchmark.py`. Recovery in short: `pgrep -af on_device_benchmark.py` (workers stop
-by themselves within one phase; `pkill -TERM -f on_device_benchmark.py` if any remain), confirm
-`/data/params/d/IsOffroad` is unchanged (the script never writes params), then
+`on_device_benchmark.py`. Recovery in short: `pgrep -af on_device_benchmark.py` (expected empty:
+children die with the supervisor through `PR_SET_PDEATHSIG`, and otherwise stop at their own
+deadline or as soon as `IsOffroad` is not `1`; `pkill -KILL -f on_device_benchmark.py` only if any
+remain), confirm `/data/params/d/IsOffroad` is unchanged (the script never writes params), then
 `rm -rf /data/tmp/c4`.
 
 ## Tests

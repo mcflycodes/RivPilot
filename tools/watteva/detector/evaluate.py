@@ -12,8 +12,11 @@ progress text go to stdout; frames go only into local PNG contact sheets under
 
 Budget: `--max-wall-s` is a soft budget with cooperative cancellation. No new segment is
 started after it, segments still decoding stop at their next frame and are discarded (counted
-as partial), and the pool is abandoned `--hard-grace-s` later if a worker does not respond.
-The external `timeout` remains the hard stop; keep it.
+as partial). If a worker has still not responded `--hard-grace-s` after the budget, the pool is
+abandoned: its threads are not joined, the results are written from what completed, and the CLI
+exits with code 3 through `os._exit` so the stuck threads cannot block the exit (a blocked decoder
+or ONNXRuntime call cannot be interrupted from Python). The external `timeout` remains the hard
+stop; keep it.
 
 Exact command (repo root, 8 host threads = workers x (ORT + decode threads), hard stop after 30 minutes):
 
@@ -28,8 +31,10 @@ import html
 import json
 import math
 import os
+import sys
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -838,6 +843,83 @@ class ProgressLog:
         fh.write(line + "\n")
 
 
+def drain_pool(
+  work: list[Any],
+  process: Callable[[Any], SegmentResult],
+  workers: int,
+  max_wall_s: float,
+  hard_grace_s: float,
+  t0: float,
+  log: Callable[[str], None],
+  on_result: Callable[[SegmentResult], None],
+  stop_event: threading.Event,
+) -> dict[str, Any]:
+  """Run `process` over `work` (items are `((route, seg), ...)`) on a thread pool with a soft wall budget.
+
+  At `max_wall_s` after `t0` no new item starts and `stop_event` is set so workers stop at their next frame
+  (their partial result is discarded). If any worker has still not returned `hard_grace_s` later the pool is
+  abandoned: `shutdown(wait=False)` and the threads are never joined, because a blocked decoder or inference
+  call cannot be interrupted from Python. The caller must then exit with `os._exit` (see `main`) since the
+  interpreter would otherwise join those threads at exit. Returns done/skipped/partial/truncated/abandoned.
+  """
+  done = skipped = partial = 0
+  truncated = abandoned = False
+  t_loop = time.monotonic()
+  pool = ThreadPoolExecutor(max_workers=workers)
+  try:
+    pending: dict[Future[SegmentResult], tuple[str, int]] = {}
+    it = iter(work)
+    for item in it:
+      pending[pool.submit(process, item)] = item[0]
+      if len(pending) >= workers * 2:
+        break
+    while pending:
+      over_budget = time.monotonic() - t0 >= max_wall_s
+      if over_budget and not stop_event.is_set():
+        truncated = True
+        stop_event.set()
+        log(f"budget reached: cancelling {len(pending)} in-flight segments")
+      if over_budget and time.monotonic() - t0 >= max_wall_s + hard_grace_s:
+        log(f"hard grace reached: abandoning {len(pending)} unresponsive segments")
+        abandoned = True
+        skipped += len(pending)
+        pending.clear()
+        break
+      elapsed_total = time.monotonic() - t0
+      next_check = (max_wall_s + hard_grace_s if over_budget else max_wall_s) - elapsed_total  # budget or hard-grace boundary
+      finished, _ = wait(list(pending), timeout=min(30.0, max(0.05, next_check)), return_when=FIRST_COMPLETED)
+      if not finished:
+        if not over_budget:
+          log(f"heartbeat: {done}/{len(work)} segments done, {len(pending)} in flight")
+        continue
+      for fut in finished:
+        key = pending.pop(fut)
+        res = fut.result()
+        if res.cancelled:
+          partial += 1
+          log(f"cancelled: {key[0][:8]}--{key[1]} (partial frames discarded)")
+          continue
+        done += 1
+        on_result(res)
+        elapsed = time.monotonic() - t_loop
+        eta = elapsed / done * (len(work) - done)
+        log(
+          f"[{done}/{len(work)}] {key[0][:8]}--{key[1]} frames={len(res.frames)} {res.seconds:.1f}s; "
+          + f"elapsed {elapsed:.0f}s eta {eta:.0f}s"
+        )
+        if time.monotonic() - t0 < max_wall_s:
+          nxt = next(it, None)
+          if nxt is not None:
+            pending[pool.submit(process, nxt)] = nxt[0]
+        else:
+          truncated = True
+    skipped += sum(1 for _ in it) + partial
+  finally:
+    # Never block on threads that ignored the stop: they cannot be interrupted, only abandoned.
+    pool.shutdown(wait=not abandoned, cancel_futures=True)
+  return {"done": done, "skipped": skipped, "partial": partial, "truncated": truncated, "abandoned": abandoned}
+
+
 def run_evaluation(
   archive_root: Path = DEFAULT_ARCHIVE_ROOT,
   repo_root: Path = DEFAULT_REPO_ROOT,
@@ -946,64 +1028,20 @@ def run_evaluation(
   frames_by_route: dict[str, list[FrameRecord]] = {}
   tiles: dict[tuple[str, str], tuple[float, ContactTile]] = {}
   bench_frames: list[np.ndarray] = []
-  done = skipped = partial = 0
-  truncated = False
-  t_loop = time.monotonic()
-  pool = ThreadPoolExecutor(max_workers=workers)
-  try:
-    pending: dict[Future[SegmentResult], tuple[str, int]] = {}
-    it = iter(work)
-    for item in it:
-      pending[pool.submit(process, item)] = item[0]
-      if len(pending) >= workers * 2:
-        break
-    while pending:
-      over_budget = time.monotonic() - log.t0 >= max_wall_s
-      if over_budget and not stop_event.is_set():
-        truncated = True
-        stop_event.set()
-        log(f"budget reached: cancelling {len(pending)} in-flight segments")
-      if over_budget and time.monotonic() - log.t0 >= max_wall_s + hard_grace_s:
-        log(f"hard grace reached: abandoning {len(pending)} unresponsive segments")
-        pool.shutdown(wait=False, cancel_futures=True)
-        skipped += len(pending)
-        pending.clear()
-        break
-      finished, _ = wait(list(pending), timeout=5.0 if over_budget else 30.0, return_when=FIRST_COMPLETED)
-      if not finished:
-        if not over_budget:
-          log(f"heartbeat: {done}/{len(work)} segments done, {len(pending)} in flight")
-        continue
-      for fut in finished:
-        key = pending.pop(fut)
-        res = fut.result()
-        if res.cancelled:
-          partial += 1
-          log(f"cancelled: {key[0][:8]}--{key[1]} (partial frames discarded)")
-          continue
-        done += 1
-        frames_by_route.setdefault(res.route, []).extend(res.frames)
-        bench_frames.extend(res.bench_frames[: max(0, 30 - len(bench_frames))])
-        for k, v in res.tile_candidates.items():
-          if k not in tiles or v[0] > tiles[k][0]:
-            tiles[k] = v
-        elapsed = time.monotonic() - t_loop
-        eta = elapsed / done * (len(work) - done)
-        log(
-          f"[{done}/{len(work)}] {key[0][:8]}--{key[1]} frames={len(res.frames)} {res.seconds:.1f}s; "
-          + f"elapsed {elapsed:.0f}s eta {eta:.0f}s"
-        )
-        if time.monotonic() - log.t0 < max_wall_s:
-          nxt = next(it, None)
-          if nxt is not None:
-            pending[pool.submit(process, nxt)] = nxt[0]
-        else:
-          truncated = True
-    skipped += sum(1 for _ in it) + partial
-  finally:
-    pool.shutdown(wait=True, cancel_futures=True)
+
+  def on_result(res: SegmentResult) -> None:
+    frames_by_route.setdefault(res.route, []).extend(res.frames)
+    bench_frames.extend(res.bench_frames[: max(0, 30 - len(bench_frames))])
+    for k, v in res.tile_candidates.items():
+      if k not in tiles or v[0] > tiles[k][0]:
+        tiles[k] = v
+
+  drained = drain_pool(work, process, workers, max_wall_s, hard_grace_s, log.t0, log, on_result, stop_event)
+  done, skipped, partial, truncated, abandoned = (drained[k] for k in ("done", "skipped", "partial", "truncated", "abandoned"))
   if truncated:
     log(f"budget reached: {skipped} segments not processed ({partial} cancelled in flight)")
+  if abandoned:
+    log("pool abandoned: results below exclude the unresponsive segments; the CLI will exit with os._exit(3)")
   for frs in frames_by_route.values():
     frs.sort(key=lambda f: f.t_abs)
   total_frames = sum(len(v) for v in frames_by_route.values())
@@ -1048,6 +1086,7 @@ def run_evaluation(
     "segments_processed": done,
     "segments_skipped": skipped,
     "segments_cancelled": partial,
+    "pool_abandoned": abandoned,
     "total_frames_decoded": total_frames,
     "wall_s": round(time.monotonic() - log.t0, 1),
     "tile_min_score": SCORE_FLOOR,
@@ -1089,8 +1128,14 @@ def main() -> None:
   p.add_argument("--out-dir", type=Path, default=None)
   p.add_argument("--hard-grace-s", type=float, default=60.0, help="After the budget, abandon workers that have not stopped within this")
   a = p.parse_args()
-  run_evaluation(a.archive_root, a.repo_root, tuple(a.routes), a.sample_fps, a.workers, a.ort_threads,
-                 a.decode_threads, a.max_wall_s, a.max_highway_segs, a.out_dir, a.hard_grace_s)
+  summary = run_evaluation(a.archive_root, a.repo_root, tuple(a.routes), a.sample_fps, a.workers, a.ort_threads,
+                           a.decode_threads, a.max_wall_s, a.max_highway_segs, a.out_dir, a.hard_grace_s)
+  if summary.get("pool_abandoned"):
+    # Abandoned worker threads would be joined by the interpreter at exit and could block forever; skip that.
+    print("pool abandoned after the hard grace: exiting with code 3 without joining unresponsive threads", flush=True)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(3)
 
 
 if __name__ == "__main__":

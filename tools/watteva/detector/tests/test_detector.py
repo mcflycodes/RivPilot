@@ -1,8 +1,10 @@
 """Unit and smoke tests for tools/watteva/detector."""
 
+import time
 from pathlib import Path
 
 import av
+
 import numpy as np
 import onnx
 import pytest
@@ -446,6 +448,31 @@ def test_tinygrad_compare_outputs_is_strict() -> None:
   assert any("atol" in r for r in compare_outputs(["out"], [a], ["out"], [a + 0.01], True)["reasons"])
 
 
+def test_tinygrad_compare_outputs_needs_finite_evidence_on_both_sides() -> None:
+  a = np.zeros((1, 5, 4), dtype=np.float32)
+  ref_nan = a.copy()
+  ref_nan[0, 1, 1] = np.nan
+  verdict = compare_outputs(["out"], [ref_nan], ["out"], [a], True)  # reviewer's case: NaN in the ONNXRuntime reference
+  assert verdict["status"] == "fail" and any("reference" in r for r in verdict["reasons"]), verdict
+  inf = a.copy()
+  inf[0, 0, 0] = np.inf
+  assert compare_outputs(["out"], [inf], ["out"], [inf], True)["status"] == "fail"  # inf - inf would be NaN
+  assert compare_outputs(["y"], [np.array([np.nan])], ["y"], [np.array([0.0])], True)["status"] == "fail"
+
+
+def test_tinygrad_compare_outputs_rejects_non_finite_tolerance() -> None:
+  from tools.watteva.detector.tinygrad_check import _finite_positive
+
+  a = np.zeros((1, 5, 4), dtype=np.float32)
+  for bad in (float("nan"), float("inf"), 0.0, -1e-3, True):
+    with pytest.raises(ValueError, match="finite positive"):
+      compare_outputs(["out"], [a], ["out"], [a], True, atol=bad)
+  for bad_text in ("nan", "inf", "0", "-1"):
+    with pytest.raises(Exception, match="finite positive"):
+      _finite_positive(bad_text)
+  assert _finite_positive("1e-3") == 1e-3
+
+
 def test_weights_manifest_covers_candidates_and_matches_archive() -> None:
   import hashlib
   import json
@@ -462,3 +489,37 @@ def test_weights_manifest_covers_candidates_and_matches_archive() -> None:
       assert local.stat().st_size == e["size"], e["file"]
       with open(local, "rb") as fh:
         assert hashlib.file_digest(fh, "sha256").hexdigest() == e["sha256"], e["file"]
+
+
+def test_drain_pool_abandons_unresponsive_workers_instead_of_blocking() -> None:
+  import threading
+
+  from tools.watteva.detector.evaluate import SegmentResult, drain_pool
+
+  release = threading.Event()
+  stop_event = threading.Event()
+
+  def process(item: tuple[tuple[str, int], list]) -> SegmentResult:
+    (route, seg), _ = item
+    if seg == 2:  # a worker that ignores the stop: simulates a blocked decoder or inference call
+      release.wait(60.0)
+    return SegmentResult(route=route, segment=seg)
+
+  work = [(("r", 1), []), (("r", 2), []), (("r", 3), [])]
+  got: list[SegmentResult] = []
+  logs: list[str] = []
+  out: dict = {}
+
+  def run() -> None:
+    out.update(drain_pool(work, process, 2, 0.3, 0.3, time.monotonic(), logs.append, got.append, stop_event))
+
+  t = threading.Thread(target=run, daemon=True)
+  t.start()
+  t.join(timeout=5.0)
+  try:
+    assert not t.is_alive(), "drain_pool blocked on the unresponsive worker"
+    assert out["abandoned"] is True and out["truncated"] is True and stop_event.is_set()
+    assert out["done"] == 2 and out["skipped"] >= 1
+    assert any("abandoning" in m for m in logs)
+  finally:
+    release.set()

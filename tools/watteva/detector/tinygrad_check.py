@@ -24,6 +24,7 @@ or timing; `on_device_benchmark.py` covers that on the parked device.
 
 import argparse
 import json
+import math
 import time
 from pathlib import Path
 from typing import Any
@@ -57,7 +58,12 @@ def compare_outputs(
   jit_captured: bool,
   atol: float = DEFAULT_ATOL,
 ) -> dict[str, Any]:
-  """Strict verdict: names, count and shapes must match, outputs must be finite and within `atol`."""
+  """Strict verdict: names, count and shapes must match; reference, candidate and every difference must be finite and within `atol`.
+
+  `atol` must itself be a finite positive number: a NaN or infinite tolerance would disable the comparison, so it is rejected.
+  """
+  if not isinstance(atol, int | float) or isinstance(atol, bool) or not math.isfinite(atol) or atol <= 0:
+    raise ValueError(f"atol must be a finite positive number, got {atol!r}")
   reasons: list[str] = []
   if not jit_captured:
     reasons.append("TinyJit did not capture")
@@ -70,12 +76,19 @@ def compare_outputs(
     if tuple(a.shape) != tuple(b.shape):
       reasons.append(f"{name}: shape {tuple(b.shape)} != ONNXRuntime {tuple(a.shape)}")
       continue
+    if not np.all(np.isfinite(a)):
+      reasons.append(f"{name}: ONNXRuntime reference has non-finite values (no evidence to compare against)")
+      continue
     if not np.all(np.isfinite(b)):
       reasons.append(f"{name}: non-finite values")
       continue
-    diffs.append(float(np.max(np.abs(a.astype(np.float64) - b.astype(np.float64)))) if a.size else 0.0)
+    diff = float(np.max(np.abs(a.astype(np.float64) - b.astype(np.float64)))) if a.size else 0.0
+    if not math.isfinite(diff):
+      reasons.append(f"{name}: non-finite difference")
+      continue
+    diffs.append(diff)
   max_diff = max(diffs) if diffs else None
-  if max_diff is not None and max_diff > atol:
+  if max_diff is not None and not (max_diff <= atol):  # written so a NaN can never pass
     reasons.append(f"max abs diff {max_diff:.3g} > atol {atol:g}")
   if max_diff is None and not reasons:
     reasons.append("no comparable outputs")
@@ -125,11 +138,18 @@ def check_candidate(key: str, weights_dir: Path, atol: float = DEFAULT_ATOL) -> 
   return result
 
 
+def _finite_positive(text: str) -> float:
+  value = float(text)
+  if not math.isfinite(value) or value <= 0:
+    raise argparse.ArgumentTypeError(f"must be a finite positive number, got {text!r}")
+  return value
+
+
 def main() -> None:
   parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   parser.add_argument("--weights-dir", type=Path, required=True)
   parser.add_argument("--candidates", nargs="*", default=list(CANDIDATES))
-  parser.add_argument("--atol", type=float, default=DEFAULT_ATOL)
+  parser.add_argument("--atol", type=_finite_positive, default=DEFAULT_ATOL, help="Finite positive absolute tolerance")
   parser.add_argument("--output-json", type=Path, default=None)
   args = parser.parse_args()
 
