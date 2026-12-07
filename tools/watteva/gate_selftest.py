@@ -391,7 +391,9 @@ def revert_sla_rearm(tree):
   branch = "        elif self.state == SpeedLimitAssistState.inactive:"
   edit(tree, SLA_MODULE,
        branch + "  # device-patch sla-rearm (was: pass)\n"
-       + "          if self.new_speed_limit:  # a lost or returning limit is not a new one: the driver's set speed stands\n"
+       + "          # a lost or returning limit is not a new one: the driver's set speed stands, and a set speed changed on this\n"
+       + "          # very frame wins over the re-arm (device-patch sla-manual)\n"
+       + "          if self.new_speed_limit and not self.v_cruise_cluster_changed:\n"
        + "            self._update_confirmed_state()\n",
        branch + "\n          pass\n")
 

@@ -271,7 +271,9 @@ class SpeedLimitAssist:
 
         # PENDING
         elif self.state == SpeedLimitAssistState.pending:
-          if self.target_set_speed_confirmed:
+          if self.v_cruise_cluster_changed:  # device-patch sla-manual: the driver's set speed wins over automatic activation
+            self.state = SpeedLimitAssistState.inactive
+          elif self.target_set_speed_confirmed:
             self._update_confirmed_state()
           elif self.speed_limit_changed:
             self.state = SpeedLimitAssistState.preActive
@@ -287,7 +289,9 @@ class SpeedLimitAssist:
 
         # INACTIVE
         elif self.state == SpeedLimitAssistState.inactive:  # device-patch sla-rearm (was: pass)
-          if self.new_speed_limit:  # a lost or returning limit is not a new one: the driver's set speed stands
+          # a lost or returning limit is not a new one: the driver's set speed stands, and a set speed changed on this
+          # very frame wins over the re-arm (device-patch sla-manual)
+          if self.new_speed_limit and not self.v_cruise_cluster_changed:
             self._update_confirmed_state()
 
     # DISABLED
@@ -340,7 +344,9 @@ class SpeedLimitAssist:
 
         # INACTIVE
         elif self.state == SpeedLimitAssistState.inactive:
-          if self.speed_limit_changed:
+          if self.v_cruise_cluster_changed:  # device-patch sla-manual: the driver's set speed wins over automatic activation
+            pass
+          elif self.speed_limit_changed:
             self.state = SpeedLimitAssistState.preActive
             self.pre_active_timer = int(PRE_ACTIVE_GUARD_PERIOD[self.pcm_op_long] / DT_MDL)
           elif self._update_non_pcm_long_confirmed_state():

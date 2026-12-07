@@ -1,6 +1,8 @@
 """Speed Limit Assist patches (sla-*): allowed on Rivian, automatic at all speeds, limit + 15%, and
 only ever given a limit whose data is live now, at the map bridge and at the planner, debounced the same
-2 s whether it is higher or lower and kept for at most 2 s after its data stops (sla-fresh).
+2 s whether it is higher or lower and kept until a fixed deadline 2 s after its data stops (sla-fresh);
+a manual set-speed change wins on any frame (sla-manual). The independent acceptance oracle for the
+same contract is test_sla_oracle.py.
 
 Tests for the Speed Limit Assist patches. Drives the real SpeedLimitAssist
 state machine through the real LongitudinalPlannerSP.update_targets (so the planner's cruise source,
@@ -43,6 +45,7 @@ HOLD = limit_freshness.HOLD + DT_MDL  # driving this long after a limit value ap
 HOLD_FRAMES = int(round(limit_freshness.HOLD / DT_MDL))  # frames a new value is held back before SLA is given it
 GRACE_FRAMES = int(round(limit_freshness.GRACE / DT_MDL))  # frames the applied limit is kept after its data stops
 STEP = 2. + HOLD  # a step long enough for a limit to pass the hold, or a loss the grace, and for SLA to settle
+WALL0 = EPOCH_MS / 1000.  # the wall clock at the test clock's origin, for the solution file's modification times
 
 
 def owner_settings():
@@ -341,12 +344,10 @@ class FreshnessCase(SlaTestCase):
     return [round(self.drive(DT_MDL, v_ego_mph, engaged=engaged)[1], 2) for _ in range(frames)]
 
 
-class TestLimitFreshness(FreshnessCase):
-  """sla-fresh at the planner: the map limit counts only while the liveMapDataSP message and the
-  planner's GPS are alive, valid and recent; SLA is given a value only once it has been current for the
-  hold, higher or lower, and keeps it for at most the grace after its data stops. A frozen message with
-  a real GPS epoch timestamp is the case upstream's own age check cannot see (it subtracts an epoch time
-  from a monotonic clock)."""
+class MessageRig(FreshnessCase):
+  """The planner fed synthesized liveMapDataSP messages at the model rate, no bridge: the rig for the
+  planner-side tests below."""
+
 
   def setUp(self):
     super().setUp()
@@ -372,6 +373,13 @@ class TestLimitFreshness(FreshnessCase):
     """mapd stops: the last message stays in the SubMaster, payload and epoch timestamp frozen."""
     self.mapd_publishing = False
     self.sm.alive["liveMapDataSP"] = self.sm.valid["liveMapDataSP"] = False
+
+class TestLimitFreshness(MessageRig):
+  """sla-fresh at the planner: the map limit counts only while the liveMapDataSP message and the
+  planner's GPS are alive, valid and recent; SLA is given a value only once it has been current for the
+  hold, higher or lower, and keeps it for at most the grace after its data stops. A frozen message with
+  a real GPS epoch timestamp is the case upstream's own age check cannot see (it subtracts an epoch time
+  from a monotonic clock)."""
 
   def test_frozen_map_message_never_raises_the_target(self):
     self.check([("live 75 limit, set 68: follows 86.25", STEP, 70, None, True, True, 86.25),
@@ -419,8 +427,8 @@ class TestLimitFreshness(FreshnessCase):
     self.check([("fix back: follows again after the hold", STEP, 70, None, True, True, 86.25)])
     self.gps_alive = False
     self.sm.alive["gpsLocation"] = self.sm.valid["gpsLocation"] = True  # flags not dropped yet, message just old
-    self.jump(limit_freshness.MAX_MESSAGE_AGE)
-    self.check([("GPS message older than MAX_MESSAGE_AGE, flags still up, the grace used up by the clock: 68", DT_MDL, 70, None, True, True, 68.)])
+    self.jump(limit_freshness.MAX_GPS_AGE)
+    self.check([("GPS message older than MAX_GPS_AGE, flags still up, the grace used up by the clock: 68", DT_MDL, 70, None, True, True, 68.)])
 
   def test_a_lower_limit_waits_the_hold_too(self):
     """Glitchy map data goes both ways (owner, 2026-12-07): selection 68, fresh 75 followed, then a
@@ -440,18 +448,23 @@ class TestLimitFreshness(FreshnessCase):
     self.assertEqual(self.targets(HOLD_FRAMES), [86.25] * (HOLD_FRAMES - 1) + [68.], "a lower limit after a gap: the 75 and its grace")
     self.assertAlmostEqual(self.drive(DT_MDL, 80)[1], 28.75, delta=0.05, msg="the lower limit was not applied after its hold")
 
-  def test_a_one_frame_glitch_to_a_lower_value_does_not_change_the_target(self):
-    """Selection 68, fresh 75 followed: a 25 (or an 85, or no limit) on one frame, 75 again after it,
-    and SLA never sees the glitch; the 75 stays applied throughout (it was current again before its
-    grace ended, and the glitch never completed a hold)."""
+  def test_a_one_frame_glitch_never_reaches_sla_and_costs_one_frame_at_the_deadline(self):
+    """Selection 68, fresh 75 followed: a 25 (or an 85, or no limit) on one frame, 75 again after it.
+    SLA never sees the glitch value: the 75 is kept until its deadline, 2 s after the last frame it was
+    current; the returning 75 is a new candidate whose hold ends one frame after that deadline, so the
+    selection shows for exactly one frame before the 75 applies again (the deadline is fixed; the
+    return did not renew it)."""
     self.check([("live 75 limit, set 68: follows 86.25", STEP, 70, None, True, True, 86.25)])
     for glitch_mph in (25, 85, 0):
       with self.subTest(glitch_mph=glitch_mph):
         self.sm["liveMapDataSP"].speedLimit = glitch_mph * MPH
         self.assertAlmostEqual(self.drive(DT_MDL, 80)[1], 86.25, delta=0.05, msg="a one-frame glitch moved the target")
+        self.assertIn(self.sla.speed_limit_prev, (0., 75 * MPH), "SLA was given the glitch value")
         self.sm["liveMapDataSP"].speedLimit = 75 * MPH
-        self.assertEqual(self.targets(HOLD_FRAMES + 1), [86.25] * (HOLD_FRAMES + 1), "the return from a glitch moved the target")
-        self.assertEqual(self.sla.speed_limit_prev, 75 * MPH, "SLA was given the glitch value")
+        self.assertEqual(self.targets(GRACE_FRAMES - 1), [86.25] * (GRACE_FRAMES - 1), "the 75 was not kept until its deadline")
+        self.assertEqual(self.targets(1), [68.], "the deadline was moved by the returning 75")
+        self.assertEqual(self.targets(1), [86.25], "the returning 75 was not applied after its own hold")
+        self.assertEqual(self.targets(HOLD_FRAMES), [86.25] * HOLD_FRAMES)
 
   def test_a_higher_value_on_the_release_frame_restarts_the_hold(self):
     """Selection 68, 75 followed, then a 25 held back for the hold; an 85 arriving on the frame the 25
@@ -488,33 +501,41 @@ class TestLimitFreshness(FreshnessCase):
     self.assertEqual(self.targets(HOLD_FRAMES, 30), [28.75] * HOLD_FRAMES, "a car limit change skipped the hold")
     self.check([("car back to 75: the selection, never above it", STEP, 30, None, True, True, 30.)])
 
-  def test_a_short_loss_keeps_the_target_and_a_long_one_drops_it(self):
-    """Selection 68, 75 followed: the applied limit is kept while its data is missing for up to the
-    grace, so a one-frame loss (or a hold's worth of them) moves nothing, and a longer one falls to
-    the selection, after which the returning limit waits a full hold again. A stale value never
-    raises: the resolver remembers the 75 the whole time."""
+  def test_the_grace_is_a_fixed_deadline_that_only_a_full_hold_replaces(self):
+    """Selection 68, 75 followed, then its data missing: SLA keeps the 75 until a deadline 2 s after
+    the last frame it was current, whatever comes back meanwhile. A frame of the 75 returning does not
+    renew the deadline (Review grace_chain: 1.5 s lost, one frame back, repeated, raised 46 s), only a
+    candidate that completes a full 2 s hold replaces the applied limit. A loss of n frames shows the
+    selection for n frames when the deadline passes, a loss longer than the grace until the returning
+    limit has had a full hold. A stale value never raises: the resolver remembers the 75 throughout."""
     self.check([("live 75 limit, set 68: follows 86.25", STEP, 70, None, True, True, 86.25)])
-    for blip in range(3):
-      with self.subTest(blip=blip):
-        self.sm["liveMapDataSP"].speedLimitValid = False
-        self.assertAlmostEqual(self.drive(DT_MDL, 80)[1], 86.25, delta=0.05, msg="a limit gone for one frame moved the target")
-        self.sm["liveMapDataSP"].speedLimitValid = True
-        self.assertEqual(self.targets(HOLD_FRAMES + 1), [86.25] * (HOLD_FRAMES + 1), "the limit's return dipped or waited")
-    self.sm["liveMapDataSP"].speedLimitValid = False
-    self.assertEqual(self.targets(GRACE_FRAMES), [86.25] * GRACE_FRAMES, "the applied limit was not kept for the grace")
-    self.assertAlmostEqual(self.drive(DT_MDL, 80)[1], 68., delta=0.05, msg="the applied limit outlived the grace")
-    self.assertEqual(self.targets(5), [68.] * 5)
+    # repeated short recoveries: 1.5 s lost, one frame back, five times
+    seen = []
+    for _cycle in range(5):
+      self.sm["liveMapDataSP"].speedLimitValid = False
+      seen += self.targets(30)
+      self.sm["liveMapDataSP"].speedLimitValid = True
+      seen += self.targets(1)
+    self.assertEqual(seen[:GRACE_FRAMES], [86.25] * GRACE_FRAMES, "the 75 was not kept until its deadline")
+    self.assertEqual(seen[GRACE_FRAMES:], [68.] * (len(seen) - GRACE_FRAMES), "one-frame recoveries renewed the grace")
     self.assertTrue(self.planner.resolver.speed_limit_last_valid, "the resolver still remembers the limit")
+    self.assertEqual(self.targets(HOLD_FRAMES - 1), [68.] * (HOLD_FRAMES - 1), "applied again before a full hold")
+    self.assertEqual(self.targets(1), [86.25], "a full hold did not apply the limit again")
+    # a loss of ten frames: bridged until the deadline, ten frames of the selection, applied again
+    self.sm["liveMapDataSP"].speedLimitValid = False
+    kept = self.targets(10)
+    self.sm["liveMapDataSP"].speedLimitValid = True
+    kept += self.targets(GRACE_FRAMES - 10)
+    self.assertEqual(kept, [86.25] * GRACE_FRAMES, "a ten-frame loss was not bridged")
+    self.assertEqual(self.targets(10), [68.] * 10, "the deadline was moved by the returning limit")
+    self.assertEqual(self.targets(1), [86.25])
+    # a loss past the grace: the selection until the returning limit has had a full hold
+    self.sm["liveMapDataSP"].speedLimitValid = False
+    self.assertEqual(self.targets(GRACE_FRAMES), [86.25] * GRACE_FRAMES)
+    self.assertEqual(self.targets(5), [68.] * 5, "the applied limit outlived the grace")
     self.sm["liveMapDataSP"].speedLimitValid = True
     self.assertEqual(self.targets(HOLD_FRAMES), [68.] * HOLD_FRAMES, "a limit back after the grace was applied before a full hold")
-    self.assertAlmostEqual(self.drive(DT_MDL, 80)[1], 86.25, delta=0.05)
-    self.sm["liveMapDataSP"].speedLimitValid = False
-    self.drive(DT_MDL * (GRACE_FRAMES // 2), 80)
-    self.sm["liveMapDataSP"].speedLimitValid = True  # back inside the grace, then lost again: the grace restarts
-    self.assertAlmostEqual(self.drive(DT_MDL, 80)[1], 86.25, delta=0.05)
-    self.sm["liveMapDataSP"].speedLimitValid = False
-    self.assertEqual(self.targets(GRACE_FRAMES), [86.25] * GRACE_FRAMES, "the grace did not restart after the limit was current again")
-    self.assertAlmostEqual(self.drive(DT_MDL, 80)[1], 68., delta=0.05)
+    self.assertEqual(self.targets(1), [86.25])
 
   def test_reengaging_never_uses_a_held_limit(self):
     """Selection 68, 75 followed, then lost: the kept 75 does not survive a disengagement, so
@@ -532,6 +553,44 @@ class TestLimitFreshness(FreshnessCase):
     self.check([("the 75 back for a full hold: followed again", STEP, 70, None, True, True, 86.25),
                 ("disengaged while the limit is live", 1., 70, None, False, False, 68.),
                 ("re-engaged on the live 75: followed again after SLA's own guard", STEP, 70, None, True, True, 86.25)])
+
+  def test_disengaging_on_live_data_then_losing_it_on_reengagement_raises_nothing(self):
+    """Review off_then_loss: 75 followed, disengaged for a second while the data stays live, then the
+    data goes invalid on the first re-engaged frame. The off path is terminal for the applied limit, so
+    nothing is held through the re-engagement and SLA's guard: the selection stands until the 75 is
+    back for a full hold."""
+    self.check([("live 75 limit, set 68: follows 86.25", STEP, 70, None, True, True, 86.25)])
+    self.assertEqual(self.targets(20, engaged=False), [68.] * 20, "disengaged: the driver's selection")
+    self.sm["liveMapDataSP"].speedLimitValid = False
+    self.assertEqual(self.targets(GRACE_FRAMES + 20), [68.] * (GRACE_FRAMES + 20), "a limit applied before the disengagement was used after it")
+    self.assertFalse(self.planner.fresh_limit.may_raise)
+    self.sm["liveMapDataSP"].speedLimitValid = True
+    self.assertEqual(self.targets(HOLD_FRAMES), [68.] * HOLD_FRAMES, "applied before a full hold")
+    self.assertEqual(self.targets(1), [86.25])
+
+
+class TestManualPriority(MessageRig):
+  """sla-manual: a set-speed change by the driver wins over automatic activation and re-arm on the very
+  frame a debounced limit applies (Review manual_probe: the pending and inactive branches had no such
+  priority), and a later distinct limit change still re-arms."""
+
+  def test_a_set_speed_change_on_the_release_frame_wins_over_a_rearm(self):
+    self.check([("live 75 limit, set 68: follows 86.25", STEP, 70, None, True, True, 86.25),
+                ("driver sets 30 by hand: 30 is kept", STEP, 40, 30., True, False, 30.)])
+    self.sm["liveMapDataSP"].speedLimit = 55 * MPH
+    self.assertEqual(self.targets(HOLD_FRAMES, 30), [30.] * HOLD_FRAMES, "the new 55 was applied before its hold")
+    self.check([("driver sets 31 on the frame the 55 applies: 31, not 63.25", DT_MDL, 30, 31., True, False, 31.),
+                ("the 55 is not a new limit any more: 31 stands", STEP, 30, None, True, False, 31.)])
+    self.sm["liveMapDataSP"].speedLimit = 65 * MPH
+    self.check([("a later distinct limit, 65: re-arms and follows after its hold", STEP, 30, None, True, True, 74.75)])
+
+  def test_a_set_speed_change_on_the_release_frame_wins_over_activation(self):
+    self.assertEqual(self.targets(HOLD_FRAMES, 60), [68.] * HOLD_FRAMES, "the first 75 was applied before its hold")
+    self.assertNotIn(self.sla.state, ACTIVE_STATES)
+    self.check([("driver sets 30 on the frame the first 75 applies: 30, not 86.25", DT_MDL, 60, 30., True, False, 30.),
+                ("the 75 is the limit SLA was given: 30 stands", STEP, 30, None, True, False, 30.)])
+    self.sm["liveMapDataSP"].speedLimit = 55 * MPH
+    self.check([("a later distinct limit, 55: re-arms and follows after its hold", STEP, 30, None, True, True, 63.25)])
 
 
 class TestMapSolutionFreshness(FreshnessCase):
@@ -555,10 +614,24 @@ class TestMapSolutionFreshness(FreshnessCase):
     self.published = []
     self.bridge.pm = SimpleNamespace(send=lambda service, message: self.published.append((service, message)))
     self.native_limit_mph = None  # what native mapd is computing; None while it is stalled, dead or not started
+    self.bridge_running = True  # the bridge's 1 Hz loop; False while it is paused (the planner keeps running)
+    self.wall_offset = 0.  # a step of the wall clock against the monotonic one (negative: a backward correction)
+    wall = mock.patch.object(solution_freshness.time, "time", side_effect=self.wall)
+    wall.start()
+    self.addCleanup(wall.stop)
+
+  def wall(self):
+    """The wall clock the bridge reads (time.time) and the solution file's modification times are set on."""
+    return WALL0 + (self.now - 2048.) + self.wall_offset
+
+  def write_solution(self, limit_mph):
+    """A native mapd write: the param replaced by a new file whose modification time is the wall clock now."""
+    self.bridge.mem_params.put("MapSpeedLimit", limit_mph * MPH)
+    os.utime(self.bridge.mem_params.get_param_path("MapSpeedLimit"), (self.wall(), self.wall()))
 
   def native_writes(self):
     """Native mapd's loop: the param replaced by a new file, value changed or not."""
-    self.bridge.mem_params.put("MapSpeedLimit", self.native_limit_mph * MPH)
+    self.write_solution(self.native_limit_mph)
 
   def bridge_publishes(self):
     """The bridge's 1 Hz tick: the stored limit read back and published; the planner receives it."""
@@ -580,7 +653,8 @@ class TestMapSolutionFreshness(FreshnessCase):
       if tick % int(round(1. / DT_MDL)) == 0:
         if self.native_limit_mph is not None:
           self.native_writes()
-        self.bridge_publishes()
+        if self.bridge_running:
+          self.bridge_publishes()
       self.feed_gps()
       v_target, _a = self.planner.update_targets(self.sm, v_ego_mph * MPH, 0., 0. if forced_slowdown else self.set_speed * MPH)
     return self.sla.state, v_target / MPH
@@ -614,23 +688,37 @@ class TestMapSolutionFreshness(FreshnessCase):
       solution_freshness.read_solution(host_env.MemoryParams({"MapSpeedLimit": 85 * MPH}))
 
   def test_bridge_message_is_valid_only_with_a_fresh_generation_and_live_gps(self):
+    """Every live() call is one bridge observation. A generation is dated from the observation before
+    the one that first saw it, fresh within MAX_SOLUTION_AGE of that on the monotonic clock, and its
+    file's modification time must be within the window on the wall clock too."""
     def live(gps_age=0.):
       self.bridge.sm.recv_time["gpsLocationSP"] = self.now - gps_age  # the GPS feed keeps up unless a case says otherwise
       return solution_freshness.current_solution(self.bridge, self.now)[1]
     self.assertFalse(live(), "no solution was ever written")
-    self.native_limit_mph = 85
-    self.native_writes()
-    self.assertFalse(live(), "the first generation seen is a baseline, not a write the bridge watched")
+    self.write_solution(85)
+    self.assertFalse(live(), "the first generation seen is a baseline, not a write the bridge watched for")
     self.jump(1.)
-    self.native_writes()
-    self.assertTrue(live(), "a second generation within the window")
+    self.write_solution(85)
+    self.assertTrue(live(), "a generation first seen one second after the previous observation")
     self.assertAlmostEqual(solution_freshness.current_solution(self.bridge, self.now)[0], 85 * MPH)
-    self.jump(solution_freshness.MAX_SOLUTION_AGE)
-    self.assertTrue(live(), "at the edge of the window")
+    self.jump(solution_freshness.MAX_SOLUTION_AGE - 1.)
+    self.assertTrue(live(), "at the edge of the window, dated from the observation before it was first seen")
     self.jump(DT_MDL)
-    self.assertFalse(live(), "no new generation within the window")
-    self.native_writes()
-    self.assertTrue(live(), "a new generation again")
+    self.assertFalse(live(), "past the window")
+    self.write_solution(85)
+    self.assertTrue(live(), "a new generation, dated from the observation a frame ago")
+    self.write_solution(85)  # a write right after that observation, then no observation for ten minutes (Review B1)
+    self.jump(600.)
+    self.assertFalse(live(), "a generation first seen after a 600 s observation gap is as old as the gap")
+    self.write_solution(85)
+    self.jump(1.)
+    self.assertTrue(live(), "the next generation is dated from the observation that ended the gap")
+    self.wall_offset = solution_freshness.MAX_SOLUTION_AGE + 0.01
+    self.assertFalse(live(), "modification time older than the window on the wall clock, generation fresh on the monotonic one")
+    self.wall_offset = -1. - 0.01  # the file was written a second ago on both clocks
+    self.assertFalse(live(), "modification time in the future")
+    self.wall_offset = 0.
+    self.assertTrue(live())
     for what, change in [("GPS subscription dead", lambda: self.bridge.sm.alive.__setitem__("gpsLocationSP", False)),
                          ("GPS message invalid", lambda: self.bridge.sm.valid.__setitem__("gpsLocationSP", False)),
                          ("gpsOK retained False", lambda: setattr(self.bridge.sm["gpsLocationSP"], "gpsOK", False)),
@@ -644,8 +732,8 @@ class TestMapSolutionFreshness(FreshnessCase):
         self.bridge.sm.alive, self.bridge.sm.valid, self.bridge.sm.recv_time = dict(saved[0]), dict(saved[1]), dict(saved[2])
         self.bridge.sm["gpsLocationSP"].gpsOK, self.bridge.sm["gpsLocationSP"].hasFix, self.bridge.mem_params = saved[3:]
         self.assertTrue(live(), "the case did not restore the live state")
-    self.assertFalse(live(gps_age=solution_freshness.MAX_MESSAGE_AGE + 1.), "GPS message older than MAX_MESSAGE_AGE")
-    self.assertTrue(live(gps_age=solution_freshness.MAX_MESSAGE_AGE))
+    self.assertFalse(live(gps_age=solution_freshness.MAX_GPS_AGE + 1.), "GPS message older than MAX_GPS_AGE")
+    self.assertTrue(live(gps_age=solution_freshness.MAX_GPS_AGE))
 
   def test_frozen_solution_behind_a_publishing_bridge_never_raises_the_target(self):
     """The native map process stops while GPS stays live; the bridge republishes the stored 85 for
@@ -671,16 +759,18 @@ class TestMapSolutionFreshness(FreshnessCase):
 
   def test_wall_clock_step_cannot_revive_an_expired_solution(self):
     """Review wall_rewind: the file unchanged for 600 s, then a backward wall-clock correction that
-    puts the wall clock just after the file's timestamp. Freshness is generations on the monotonic
-    clock and never reads the wall clock, so the file stays expired until native mapd writes again."""
+    puts the wall clock just after the file's modification time. The wall-clock condition passes again,
+    the generation's dated age on the monotonic clock does not, so the file stays expired until native
+    mapd writes again."""
     self.native_limit_mph = 85
     self.check([("85 zone, set 68: follows 97.75", STEP, 70, None, True, True, 97.75),
                 ("driver sets 30 by hand: 30 is kept", STEP, 40, 30., True, False, 30.)])
     self.native_limit_mph = None
     self.jump(600.)
     self.check([("stale; disengaged", 1., 30, None, False, False, 30.)])
-    with mock.patch.object(solution_freshness.time, "time", side_effect=AssertionError("the wall clock was consulted")):
-      self.check([("backward wall step, no native write, re-engaged at 30: 30 stands", STEP, 30, None, True, False, 30.)])
+    self.wall_offset = -600. + 0.1  # the wall clock steps back to 0.1 s after the file's modification time
+    self.assertTrue(solution_freshness.written_recently(solution_freshness.read_solution(self.bridge.mem_params)[1], self.wall()))
+    self.check([("backward wall step, no native write, re-engaged at 30: 30 stands", STEP, 30, None, True, False, 30.)])
     self.assert_bridge_message(False, 85)
     self.assertAlmostEqual(self.drive(DT_MDL, 30, forced_slowdown=True)[1], 0., delta=1e-6)
     self.native_limit_mph = 85
@@ -694,11 +784,11 @@ class TestMapSolutionFreshness(FreshnessCase):
     self.native_limit_mph = 85
     self.check([("85 zone, set 30: follows 97.75", STEP, 30, None, True, True, 97.75)])
     self.native_limit_mph = None
-    self.check([("native mapd stalled 8 s: the last generation expired at 5 s, the grace at 7 s: 30", 8., 30, None, True, True, 30.)])
+    self.check([("native mapd stalled 8 s: the last generation expired at 3 s, the grace at 5 s: 30", 8., 30, None, True, True, 30.)])
     self.assert_bridge_message(False, 85)
     stock_next = self.bridge.get_next_speed_limit_and_distance
     def replace_between_read_and_publish():
-      self.bridge.mem_params.put("MapSpeedLimit", 25 * MPH)
+      self.write_solution(25)
       return stock_next()
     self.bridge.get_next_speed_limit_and_distance = replace_between_read_and_publish
     self.assertAlmostEqual(self.drive(DT_MDL, 30)[1], 30., delta=0.05)
@@ -711,6 +801,63 @@ class TestMapSolutionFreshness(FreshnessCase):
     self.bridge.get_next_speed_limit_and_distance = replace_between_read_and_publish
     self.assertAlmostEqual(self.drive(DT_MDL, 30)[1], 30., delta=0.05)
     self.assert_bridge_message(False, 25)
+
+  def test_a_generation_first_seen_after_an_observation_gap_is_not_fresh(self):
+    """Review unobserved_generation: a native write lands right after the bridge's last observation,
+    then native mapd and the bridge both pause for ten minutes while the planner keeps running. When
+    the bridge resumes it sees a generation it never watched for: dated from its last observation, 600 s
+    old, so the re-engaged SLA stays at the selection until native mapd writes again."""
+    self.native_limit_mph = 85
+    self.check([("85 zone, set 68: follows 97.75", STEP, 70, None, True, True, 97.75),
+                ("driver sets 30 by hand: 30 is kept", STEP, 40, 30., True, False, 30.),
+                ("disengaged", 1., 30, None, False, False, 30.)])
+    self.native_limit_mph = None
+    self.bridge_running = False
+    self.write_solution(85)  # unseen by the bridge
+    self.jump(600.)
+    self.bridge_running = True
+    self.check([("bridge resumed, native still stopped, re-engaged at 30: 30 stands", STEP, 30, None, True, False, 30.)])
+    self.assert_bridge_message(False, 85)
+    self.assertAlmostEqual(self.drive(DT_MDL, 30, forced_slowdown=True)[1], 0., delta=1e-6)
+    self.native_limit_mph = 85
+    self.check([("native mapd writing again: follows after the hold", STEP, 30, None, True, True, 97.75)])
+
+  def test_the_end_to_end_age_budget(self):
+    """Review layered_age at the edges: a write just after a bridge observation, the bridge publishing
+    at 1 Hz and a last time a frame inside its window, then stopping while the planner's GPS stays
+    healthy. The target is raised for at most END_TO_END_BUDGET after the write (2.5 s dated at the
+    bridge, 1.5 s of message age at the planner, 2 s of grace), measured here from the write the test
+    itself made."""
+    self.native_limit_mph = 85
+    self.set_speed = 30.
+    self.check([("85 zone, set 30: follows 97.75", STEP, 30, None, True, True, 97.75)])
+    self.native_limit_mph = None
+    self.bridge_running = False
+    self.bridge_publishes()  # the observation before the write
+    observed = self.now
+    written = None
+    ages = []
+    for frame in range(1, 160):
+      self.tick()
+      self.bridge.sm.recv_time["gpsLocationSP"] = self.now
+      if frame == 1:
+        self.write_solution(85)
+        written = self.now
+      edge = int(round(solution_freshness.MAX_SOLUTION_AGE / DT_MDL)) - 1  # dated age a frame inside the window
+      if frame % 20 == 0 and frame < edge or frame == edge:
+        self.bridge_publishes()
+        self.assertTrue(self.published[-1][1].valid, "a publish inside the bridge's window must be valid")
+      self.feed_gps()
+      v_target, _a = self.planner.update_targets(self.sm, 30 * MPH, 0., self.set_speed * MPH)
+      ages.append((self.now - written, v_target / MPH))
+    raised = [age for age, target in ages if target > 30.]
+    fallen = [age for age, target in ages if target <= 30.]
+    self.assertGreaterEqual(raised[-1], solution_freshness.END_TO_END_BUDGET - 4 * DT_MDL, "the case did not reach the edge of the budget")
+    self.assertLessEqual(raised[-1], solution_freshness.END_TO_END_BUDGET, "a target raised on a solution older than the budget")
+    self.assertLessEqual(fallen[0], solution_freshness.END_TO_END_BUDGET + DT_MDL)
+    self.assertAlmostEqual(solution_freshness.END_TO_END_BUDGET,
+                           solution_freshness.MAX_SOLUTION_AGE + limit_freshness.MAX_MESSAGE_AGE + limit_freshness.GRACE)
+    self.assertGreater(self.now - observed, solution_freshness.END_TO_END_BUDGET)
 
   def test_dead_gps_behind_a_publishing_bridge_never_raises_the_target(self):
     """The GPS receiver dies; native mapd keeps rewriting its solution from the last position it was

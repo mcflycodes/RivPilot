@@ -7,36 +7,56 @@ matched to the last position it was given, it rewrites MapSpeedLimit by writing 
 renaming it over the param, so every loop leaves a new file (new inode, new modification time)
 whether or not the value changed. It writes no timestamp or sequence number, and nothing else it
 publishes says when a value was computed; managerState only says the process exists, which a stalled
-one does. The Python bridge (BaseMapData.publish, run at 1 Hz by mapd_manager) read the stored value
-back and published it on every tick with no idea of its age, and its envelope's valid flag only
-repeated gpsLocationSP.gpsOK, which the SubMaster retains from the last message received.
+one does. The Python bridge (BaseMapData.publish, run at 1 Hz by mapd_manager's Ratekeeper) read the
+stored value back and published it on every tick with no idea of its age, and its envelope's valid
+flag only repeated gpsLocationSP.gpsOK, which the SubMaster retains from the last message received.
 
-What this module does with that. SolutionWatch reads the param from one open file descriptor: the
+What this module does with that. read_solution reads the param from one open file descriptor: the
 bytes and the file's identity (st_dev, st_ino, st_mtime_ns, from fstat on that same descriptor) come
 from the same file, so the identity certifies exactly the value that was read, not whatever file the
-pathname holds a moment later. That identity is the solution's generation. Every time the watch sees
-a generation it has not seen before, it records the monotonic clock; the solution is fresh while a
-new generation was first seen within MAX_SOLUTION_AGE on that clock. The file's modification time is
-only part of the identity, never an age: a wall-clock step (timed syncing to GPS time, NTP) cannot
-make an old file look young, because nothing about the file changes. The first generation the watch
-ever sees is a baseline, not a fresh write: a bridge that starts next to a dead mapd finds an old
-file and must see it replaced before it trusts it (a live mapd replaces it within a second).
+pathname holds a moment later. That identity is the solution's generation. SolutionWatch dates every
+generation it has not seen before from the observation BEFORE the one that first saw it: the
+replacement happened somewhere in that interval, so that is the oldest the solution can be, and on a
+1 Hz bridge it is about one second. (Dating it from the observation that saw it, as an earlier version
+did, let a bridge resuming after a pause call a 600 s old file one second old.) The solution is fresh
+while that dated age is within MAX_SOLUTION_AGE on the monotonic clock, and, independently, while the
+file's modification time is within MAX_SOLUTION_AGE of the wall clock, neither in the future nor older:
+either test failing is not fresh. The monotonic rule carries the proof (a wall-clock step, timed
+syncing to GPS time or NTP, changes nothing about the file or the observations, so it cannot revive an
+old generation); the wall-clock rule can only make things stricter. The first generation the watch ever
+sees is a baseline, not a fresh write: a bridge that starts next to a dead mapd finds an old file and
+must see it replaced before it trusts it (a live mapd replaces it within a second), and a generation
+first seen after an observation gap is as old as the gap.
 
 A solution is live when both hold:
 - its generation is fresh, as above;
-- the bridge's gpsLocationSP subscription is alive and valid, received within MAX_MESSAGE_AGE on
-  the SubMaster's monotonic clock, and reports a fix (gpsOK and hasFix). mapd keeps computing from
-  the last position it was given, so with GPS gone its output stays fresh-looking while describing
+- the bridge's gpsLocationSP subscription is alive and valid, received within MAX_GPS_AGE on the
+  SubMaster's monotonic clock, and reports a fix (gpsOK and hasFix). mapd keeps computing from the
+  last position it was given, so with GPS gone its output stays fresh-looking while describing
   where the car was.
 Anything the check cannot read (a params object without get_param_path, a missing or unparsable
 file, a stand-in message set without liveness) counts as not live: fail closed. The published value
 is then the bridge's own getter's, as stock, so everything that reads the payload is unchanged.
+
+End-to-end age budget (one budget, END_TO_END_BUDGET, for the age of the originating solution behind
+any target raised above the driver's selection or held after its data stopped):
+  bridge   MAX_SOLUTION_AGE  2.5 s  dated age of the generation at the publish that carries it (one
+                                   native loop of 1 s observed by a 1 Hz bridge, one missed loop
+                                   tolerated, half a second of jitter)
+  planner  MAX_MESSAGE_AGE   1.5 s  age of that message at the last planner frame it counts on
+                                   (limit_freshness; the bridge publishes every 1.0 s)
+  planner  GRACE             2.0 s  the applied limit kept after that frame (limit_freshness)
+                             6.0 s  = END_TO_END_BUDGET, every bound inclusive on its own clock
+A bridge that keeps running invalidates earlier than that (its next publish re-dates the generation);
+the budget is the stopped-bridge, stopped-writer worst case. The SubMaster's own alive flag (ten
+periods, 10 s for this 1 Hz service) is not relied on.
 """
 import os
 import time
 
-MAX_SOLUTION_AGE = 5.  # s on the monotonic clock: five loops of a producer that rewrites its output every second
-MAX_MESSAGE_AGE = 3.  # s: gpsLocationSP arrives at 20 Hz; three seconds without one is a dead feed
+MAX_SOLUTION_AGE = 2.5  # s: see the budget above
+MAX_GPS_AGE = 3.  # s: gpsLocationSP arrives at 20 Hz; three seconds without one is a dead feed
+END_TO_END_BUDGET = 6.  # s: MAX_SOLUTION_AGE + limit_freshness.MAX_MESSAGE_AGE + limit_freshness.GRACE
 SOLUTION_KEY = "MapSpeedLimit"
 GPS_SERVICE = "gpsLocationSP"
 
@@ -54,14 +74,22 @@ def read_solution(mem_params) -> tuple[float, tuple]:
   return float(data), (st.st_dev, st.st_ino, st.st_mtime_ns)
 
 
+def written_recently(generation, wall_now: float | None = None) -> bool:
+  """The file's modification time is within MAX_SOLUTION_AGE of the wall clock, not in the future."""
+  wall_now = time.time() if wall_now is None else wall_now  # noqa: TID251 a file's mtime is on the wall clock
+  age = wall_now - generation[2] / 1e9
+  return 0. <= age <= MAX_SOLUTION_AGE
+
+
 class SolutionWatch:
-  """Tracks the generations of the solution file for one bridge: fresh while a generation first seen
-  within MAX_SOLUTION_AGE is the current one. As a class attribute of the bridge it hands each bridge
-  its own instance on first use."""
+  """Tracks the generations of the solution file for one bridge: fresh while the current generation's
+  dated age (from the observation before it was first seen) is within MAX_SOLUTION_AGE. As a class
+  attribute of the bridge it hands each bridge its own instance on first use."""
 
   def __init__(self):
     self.generation: tuple | None = None
-    self.changed_at: float | None = None  # monotonic time the current generation was first seen, None for the baseline
+    self.observed_at: float | None = None  # monotonic time of the last observation
+    self.written_after: float | None = None  # monotonic time of the observation before the current generation was first seen
 
   def __set_name__(self, _owner, name):
     self.name = name
@@ -72,11 +100,12 @@ class SolutionWatch:
     return bridge.__dict__.setdefault(self.name, SolutionWatch())
 
   def observe(self, generation, now: float) -> bool:
-    """Record this generation; True while the current generation is a fresh write."""
+    """Record this observation; True while the current generation is a fresh write."""
     if generation != self.generation:
-      self.changed_at = None if self.generation is None else now
+      self.written_after = self.observed_at  # None for the baseline: a write nobody watched for
       self.generation = generation
-    return self.changed_at is not None and 0. <= now - self.changed_at <= MAX_SOLUTION_AGE
+    self.observed_at = now
+    return self.written_after is not None and 0. <= now - self.written_after <= MAX_SOLUTION_AGE
 
 
 def gps_is_live(sm, now: float) -> bool:
@@ -87,17 +116,17 @@ def gps_is_live(sm, now: float) -> bool:
     age = now - float(sm.recv_time[GPS_SERVICE])
   except (AttributeError, KeyError, TypeError, ValueError):
     return False
-  return live and 0. <= age <= MAX_MESSAGE_AGE
+  return live and 0. <= age <= MAX_GPS_AGE
 
 
 def current_solution(bridge, now: float | None = None) -> tuple[float, bool]:
   """(speed limit to publish, live): the value read from the solution file with its generation, live
-  only while that generation is fresh and the bridge's GPS is live; on any read failure the bridge's
-  own getter's value and not live."""
+  only while that generation is fresh on both clocks and the bridge's GPS is live; on any read failure
+  the bridge's own getter's value and not live."""
   now = time.monotonic() if now is None else now
   try:
     value, generation = read_solution(bridge.mem_params)
-    fresh = bridge.solution_watch.observe(generation, now)
+    fresh = bridge.solution_watch.observe(generation, now) and written_recently(generation)
   except (AttributeError, OSError, ValueError):
     return bridge.get_current_speed_limit(), False
   return value, fresh and gps_is_live(bridge.sm, now)
