@@ -114,7 +114,7 @@ class SpeedLimitAssist:
 
   @property
   def target_set_speed_confirmed(self) -> bool:
-    return bool(self.v_cruise_cluster_conv == self.target_set_speed_conv)
+    return True  # device-patch sla-auto-confirm (was self.v_cruise_cluster_conv == self.target_set_speed_conv)
 
   @property
   def v_cruise_cluster_below_confirm_speed_threshold(self) -> bool:
@@ -191,7 +191,8 @@ class SpeedLimitAssist:
     self.target_set_speed_conv = pcm_long_required_max_set_speed_conv if self.pcm_op_long else self.speed_limit_final_last_conv
 
   @property
-  def apply_confirm_speed_threshold(self) -> bool:
+  def apply_confirm_speed_threshold(self) -> bool:  # device-patch sla-all-speeds: never ask
+    return False
     # below CST: always require user confirmation
     if self.v_cruise_cluster_below_confirm_speed_threshold:
       return True
@@ -280,8 +281,9 @@ class SpeedLimitAssist:
             self.state = SpeedLimitAssistState.inactive
 
         # INACTIVE
-        elif self.state == SpeedLimitAssistState.inactive:
-          pass
+        elif self.state == SpeedLimitAssistState.inactive:  # device-patch sla-rearm (was: pass)
+          if self.speed_limit_changed:
+            self._update_confirmed_state()
 
     # DISABLED
     elif self.state == SpeedLimitAssistState.disabled:

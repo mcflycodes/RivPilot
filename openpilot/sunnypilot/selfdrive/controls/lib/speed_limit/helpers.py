@@ -29,7 +29,7 @@ def set_speed_limit_assist_availability(CP: car.CarParams, CP_SP: custom.CarPara
 
   is_release = params.get_bool("IsReleaseSpBranch")
   disallow_in_release = CP.brand == "tesla" and is_release
-  always_disallow = CP.brand == "rivian"
+  always_disallow = False  # device-patch sla-rivian (was CP.brand == "rivian")
   allowed = True
 
   if disallow_in_release or always_disallow:

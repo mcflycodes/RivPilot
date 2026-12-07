@@ -80,7 +80,9 @@ class LongitudinalPlannerSP:
       curve_v, curve_a = self.scc.governor.output_v_target, min(curve_a, 0.0)
 
     targets = {
-      LongitudinalPlanSource.cruise: (v_cruise, a_ego),
+      # device-patch sla-follows (was v_cruise): SLA's target while it is active, even above the set speed;
+      # v_cruise is 0 during a driver-monitoring forced slowdown, which still wins
+      LongitudinalPlanSource.cruise: (self.sla.output_v_target if self.sla.is_active and v_cruise > 0 else v_cruise, a_ego),
       LongitudinalPlanSource.sccVision: (self.scc.vision.output_v_target, self.scc.vision.output_a_target),
       LongitudinalPlanSource.sccMap: (self.scc.map.output_v_target, self.scc.map.output_a_target),
       LongitudinalPlanSource.speedLimitAssist: (self.sla.output_v_target, self.sla.output_a_target),
