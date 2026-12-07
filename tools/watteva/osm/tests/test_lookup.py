@@ -219,14 +219,14 @@ def test_recently_passed_stop_stays_visible_for_latch(tmp_path, east, position):
   result = _query(database, east, 0, 90)
   assert result.status is LookupStatus.CONTROL_AHEAD
   retained = result.control if position == "at_control" else result.passed_control
-  ahead = result.next_control
+  ahead = result.next_control if position == "at_control" else result.control
   assert retained is not None and retained.node_id == 2
   assert retained.applies is True and retained.position == position
   assert retained.distance_m == pytest.approx(-east, abs=0.02)
   assert ahead is not None and ahead.node_id == 3 and ahead.applies is True
   assert ahead.position == "ahead"
   if position == "passed":
-    assert result.control is None
+    assert result.next_control is None
   later = _query(database, 16, 0, 90)
   assert later.control is not None and later.control.node_id == 3 and later.control.position == "ahead"
 

@@ -58,6 +58,19 @@ CONTROL_TAGS = (
   "give_way",
   "give_way:direction",
 )
+# Only comparable OSM road classes participate; links inherit their parent class.
+ROAD_CLASS = {
+  "motorway": 0,
+  "trunk": 1,
+  "primary": 2,
+  "secondary": 3,
+  "tertiary": 4,
+  "unclassified": 5,
+  "residential": 5,
+  "living_street": 6,
+  "service": 7,
+  "track": 8,
+}
 # Four cells of padding give at least 291 m east-west over the target states.
 PADDING = range(-4, 5)
 BATCH_SIZE = 8192
@@ -273,9 +286,20 @@ def _junction(db: sqlite3.Connection, origin: int, leg: Leg, limit: float = 55) 
   return math.inf, None
 
 
+def _compass_bearing(value: str) -> float | None:
+  bearing = CARDINALS.get(value.upper(), CARDINALS.get(value))
+  if bearing is None:
+    try:
+      bearing = float(value.removesuffix("°"))
+    except ValueError:
+      return None
+  return bearing if 0 <= bearing <= 360 else None
+
+
 def _direction(db: sqlite3.Connection, node: int, kind: str, tags: dict[str, str], ways: set[int]) -> tuple[str, int | None]:
   direction_key = "stop:direction" if tags["highway"] == "stop" else "traffic_signals:direction"
   explicit = {tags[key].strip().casefold() for key in ("direction", direction_key) if key in tags}
+  bearing = _compass_bearing(next(iter(explicit))) if len(explicit) == 1 else None
   way = next(iter(ways)) if len(ways) == 1 else None
   legs = _legs(db, node)
   at_junction = len({leg.node for leg in legs}) >= 3
@@ -285,10 +309,20 @@ def _direction(db: sqlite3.Connection, node: int, kind: str, tags: dict[str, str
   terminating = [leg for leg in ordinary if sum(other.way == leg.way for other in ordinary) == 1]
   if road_junction and kind == "stop" and len(terminating) == 1:
     arrival = terminating[0]
+    arrival_class = ROAD_CLASS.get(arrival.highway.removesuffix("_link"))
+    if arrival_class is not None and any(
+      leg.way != arrival.way and (through_class := ROAD_CLASS.get(leg.highway.removesuffix("_link"))) is not None and arrival_class < through_class
+      for leg in ordinary
+    ):
+      return "unknown", None
     direction = "backward" if arrival.forward else "forward"
     (legal,) = db.execute("SELECT directions FROM way WHERE id = ?", (arrival.way,)).fetchone()
-    if (not explicit or explicit == {direction}) and legal & (2 if arrival.forward else 1):
-      return "arrival_" + direction, arrival.way
+    if legal & (2 if arrival.forward else 1):
+      if bearing is not None:
+        # The runtime checks agreement with this stem's arrival, never a through road.
+        return f"bearing:{bearing:g}", arrival.way
+      if not explicit or explicit == {direction}:
+        return "arrival_" + direction, arrival.way
     return "unknown", None
   if at_junction and tags.get("stop") == "minor":
     return "unknown", None
@@ -305,18 +339,8 @@ def _direction(db: sqlite3.Connection, node: int, kind: str, tags: dict[str, str
       if all(mask & (1 if direction == "forward" else 2) for mask in masks):
         return direction, way
     return "unknown", None
-  if len(explicit) == 1:
-    value = next(iter(explicit))
-    bearing = CARDINALS.get(value.upper(), CARDINALS.get(value))
-    if bearing is None:
-      try:
-        bearing = float(value.removesuffix("°"))
-      except ValueError:
-        pass
-      if bearing is not None and not 0 <= bearing <= 360:
-        bearing = None
-    if bearing is not None:
-      return f"bearing:{bearing:g}", None
+  if bearing is not None:
+    return f"bearing:{bearing:g}", None
   if explicit:
     return "unknown", None
 

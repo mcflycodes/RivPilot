@@ -14,7 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal, NamedTuple, get_args
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 E7 = 10_000_000
 CELL = 10_000
 EDGE_RECORD = struct.Struct("<QQQQiiiiBII")
@@ -132,7 +132,7 @@ class ControlMap:
     try:
       (version,) = self._db.execute("PRAGMA user_version").fetchone()
       if version != SCHEMA_VERSION:
-        raise ValueError(f"Unsupported OSM control database version {version}")
+        raise ValueError(f"Unsupported OSM control database version {version}; expected {SCHEMA_VERSION}. Rebuild from the OSM extract.")
       self._db.execute("PRAGMA cache_size = -2048")
       self._bounds: tuple[int, int, int, int] | None = self._db.execute("SELECT min_lon, max_lon, min_lat, max_lat FROM bounds").fetchone()
       self._tile = lru_cache(maxsize=64)(self._read_tile)
@@ -212,7 +212,7 @@ class ControlMap:
           applies = True
       elif direction == "oneway" and edge.directions != 3:
         applies = True
-      elif direction.startswith("bearing:"):
+      elif direction.startswith("bearing:") and direction_way in (None, edge.way):
         difference = _turn(float(direction.partition(":")[2]), bearing)
         if difference <= 30:
           applies = True
@@ -313,7 +313,7 @@ class ControlMap:
     excluded = _nearest_control(current.excluded, recent.excluded)
     if recent.control.position == "at_control":
       return LookupResult(LookupStatus.CONTROL_AHEAD, recent.control, excluded, current.control)
-    return _with_passed(replace(current, excluded=excluded), recent.control)
+    return replace(current, excluded=excluded, passed_control=recent.control)
 
   def _matches(self, lat: float, lon: float, heading: float, lon_scale: float, lat_scale: float) -> list[Match]:
     matches = []
@@ -386,19 +386,6 @@ def _control_rank(control: Control) -> tuple[bool, float, float]:
   return control.distance_m > 0.5, abs(control.distance_m), -control.confidence
 
 
-def _with_passed(result: LookupResult, passed: Control | None) -> LookupResult:
-  if (
-    passed is not None
-    and passed.kind in STOP_KINDS
-    and result.control is not None
-    and result.control.kind not in STOP_KINDS
-    and result.control.distance_m > RETAIN_BEHIND_M
-  ):
-    # Keep H1 even when overlapping extracts supply the two controls separately.
-    return replace(result, control=None, next_control=result.control, passed_control=passed)
-  return replace(result, passed_control=passed)
-
-
 def _nearest_control(*controls: Control | None) -> Control | None:
   return min((control for control in controls if control is not None), key=_control_rank, default=None)
 
@@ -417,7 +404,7 @@ def _ambiguous(first: LookupResult, second: LookupResult) -> LookupResult:
   passed = _nearest_control(first.passed_control, second.passed_control)
   if passed is not None:
     passed = replace(passed, applies=None, confidence=min(passed.confidence, UNCERTAIN_CONFIDENCE))
-  return _with_passed(LookupResult(LookupStatus.AMBIGUOUS_MATCH, uncertain, _nearest_control(first.excluded, second.excluded)), passed)
+  return LookupResult(LookupStatus.AMBIGUOUS_MATCH, uncertain, _nearest_control(first.excluded, second.excluded), passed_control=passed)
 
 
 def lookup_across(
@@ -444,7 +431,7 @@ def lookup_across(
       nearby = abs(other.distance_m - nearest.distance_m) <= AMBIGUITY_DISTANCE_M
       if (nearby or other.node_id == nearest.node_id) and (not _agree(nearest, other) or result.status != best.status):
         return replace(_ambiguous(best, result), excluded=excluded)
-    return _with_passed(replace(best, excluded=excluded), passed)
+    return replace(best, excluded=excluded, passed_control=passed)
   for status in (
     LookupStatus.AMBIGUOUS_MATCH,
     LookupStatus.AMBIGUOUS_FORK,

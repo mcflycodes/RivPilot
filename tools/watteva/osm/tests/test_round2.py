@@ -139,7 +139,7 @@ def test_near_signal_is_primary_without_hiding_passed_stop(tmp_path):
   assert result.passed_control is not None and result.passed_control.node_id == 2 and result.passed_control.applies is True
 
 
-def test_lookup_across_keeps_passed_stop_and_defers_far_signal(tmp_path):
+def test_lookup_across_keeps_passed_stop_and_primary_far_signal(tmp_path):
   from tools.watteva.osm.lookup import ControlMap, lookup_across
   from tools.watteva.osm.tests.test_lookup import _position
 
@@ -150,6 +150,6 @@ def test_lookup_across_keeps_passed_stop_and_defers_far_signal(tmp_path):
   with ControlMap(stop_path) as stop_map, ControlMap(signal_path) as signal_map:
     for maps in [(stop_map, signal_map), (signal_map, stop_map)]:
       result = lookup_across(maps, *_position(3, 0), 90, 8)
-      assert result.control is None
+      assert result.control is not None and result.control.node_id == 3 and result.control.applies is True
       assert result.passed_control is not None and result.passed_control.node_id == 2 and result.passed_control.applies is True
-      assert result.next_control is not None and result.next_control.node_id == 3
+      assert result.next_control is None
