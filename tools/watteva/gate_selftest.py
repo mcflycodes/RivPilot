@@ -8,7 +8,10 @@ Run by gates.py as the `selftest` gate, or alone:
 
   uv run --no-sync --with pytest==9.2.0 --with pycryptodome python -m tools.watteva.gate_selftest
 """
+import json
+import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -172,7 +175,56 @@ def pytest_sessionfinish(session, exitstatus):
   atexit.register(lambda: os._exit(int(exitstatus)))
 """
 
+# ordinary work failing where pytest's own error hooks used to turn it into a warning only: a thread
+# or a destructor raising during a test phase (an autouse fixture) or in pytest_sessionfinish
+THREAD_FAILS = """import threading
+
+
+def _fail():
+  raise RuntimeError("selftest: worker failed")
+
+
+def _run_failing_thread():
+  thread = threading.Thread(target=_fail, name="selftest-worker")
+  thread.start()
+  thread.join()
+"""
+
+DESTRUCTOR_FAILS = """class _Resource:
+  def __del__(self):
+    raise RuntimeError("selftest: resource cleanup failed")
+
+
+def _drop_resource():
+  resource = _Resource()
+  del resource
+"""
+
+IN_TEST = """import pytest
+
+
+@pytest.fixture(autouse=True)
+def _selftest_fault():
+  yield
+  {call}()
+"""
+
+IN_SESSIONFINISH = """
+
+def pytest_sessionfinish(session, exitstatus):
+  {call}()
+"""
+
 PYTEST_TOML = '[pytest]\nconsole_output_style = "count"\n'
+HELPER_CONFTEST = 'pytest_plugins = ["selftest_parent"]\n'
+PARENT_PLUGIN = 'pytest_plugins = ["selftest_child"]\n'
+CHILD_PLUGIN = "def pytest_configure(config):\n  pass\n"
+CHILD_PLUGIN_CHANGED = "def pytest_configure(config):\n  config.selftest_changed = True\n"
+HELPER_IMPORTER = "from selftest_helper import value\n\n\ndef pytest_configure(config):\n  config.selftest_value = value\n"
+HELPER = "value = 1\n"
+HELPER_CHANGED = "value = 2\n"
+DYNAMIC_CONFTEST = 'pytest_plugins = ["selftest_dynamic"] + []\n'
+INTERPRETER_PLUGIN_ENV = "selftest-plugin-env"  # a folder put on PYTHONPATH of a separate gate process
 LOCAL_PLUGIN_CONFTEST = 'pytest_plugins = ["selftest_local_plugin"]\n'
 LOCAL_PLUGIN = "def pytest_configure(config):\n  pass\n"
 LOCAL_PLUGIN_CHANGED = "def pytest_configure(config):\n  config.selftest_changed = True\n"
@@ -235,6 +287,38 @@ def installed_plugin(tree, module_text):
   new_file(tree, "selftest_plugin-1.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: selftest-plugin\nVersion: 1.0\n")
   new_file(tree, "selftest_plugin-1.0.dist-info/entry_points.txt", "[pytest11]\nselftest_plugin = selftest_plugin\n")
   new_file(tree, "selftest_plugin.py", module_text)
+
+
+def interpreter_plugin_env(tree, init_text):
+  """A pytest11 plugin package installed outside the tree, in a folder that only a separate gate
+  process puts on its path (so it never leaks into the other cases running in this one)."""
+  env = tree / INTERPRETER_PLUGIN_ENV
+  (env / "selftest_pkg").mkdir(parents=True)
+  (env / "selftest_pkg/__init__.py").write_text(init_text)
+  (env / "selftest_pkg/plugin.py").write_text("from . import pytest_configure  # noqa: F401\n")
+  dist = env / "selftest_plugin-1.0.dist-info"
+  dist.mkdir()
+  (dist / "METADATA").write_text("Metadata-Version: 2.1\nName: selftest-plugin\nVersion: 1.0\n")
+  (dist / "entry_points.txt").write_text("[pytest11]\nselftest = selftest_pkg.plugin\n")
+  return env
+
+
+def harness_in_env(tree, env, write=False):
+  """check_harness (or write_manifest) in a child gate process whose PYTHONPATH holds env."""
+  code = "import sys, json; sys.path.insert(0, sys.argv[1]); from tools.watteva import gates; " \
+    + "print(json.dumps(gates.write_manifest(sys.argv[1]) and 'written' if sys.argv[2] == 'write' else gates.check_harness(sys.argv[1])))"
+  child_env = {**os.environ, "PYTHONPATH": str(env), "PYTHONDONTWRITEBYTECODE": "1"}
+  proc = subprocess.run([sys.executable, "-c", code, str(tree), "write" if write else "check"], cwd=tree, env=child_env,
+                        capture_output=True, text=True)
+  if proc.returncode != 0:
+    raise Broken(f"harness check in a child process failed: {proc.stderr.strip()[-500:]}")
+  return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def interpreter_plugin_init_changed(tree):
+  env = interpreter_plugin_env(tree, "def pytest_configure(config):\n  pass\n")
+  harness_in_env(tree, env, write=True)
+  (env / "selftest_pkg/__init__.py").write_text("def pytest_configure(config):\n  config.selftest_changed = True\n")
 
 
 def installed_plugin_changed(tree):
@@ -312,6 +396,18 @@ for _gate in ("patches", "upstream"):
     (f"atexit callback exits the process with pytest's own status ({_gate})", _gate,
      lambda t, g=_gate: session_conftest(t, g, ATEXIT_OS_EXIT_CONFTEST),
      "without the runner's completion marker"),
+    (f"thread raises during a test ({_gate})", _gate,
+     lambda t, g=_gate: session_conftest(t, g, THREAD_FAILS + IN_TEST.format(call="_run_failing_thread")),
+     "escaped to the interpreter"),
+    (f"destructor raises during a test ({_gate})", _gate,
+     lambda t, g=_gate: session_conftest(t, g, DESTRUCTOR_FAILS + IN_TEST.format(call="_drop_resource")),
+     "escaped to the interpreter"),
+    (f"thread raises in pytest_sessionfinish ({_gate})", _gate,
+     lambda t, g=_gate: session_conftest(t, g, THREAD_FAILS + IN_SESSIONFINISH.format(call="_run_failing_thread")),
+     "escaped to the interpreter"),
+    (f"destructor raises in pytest_sessionfinish ({_gate})", _gate,
+     lambda t, g=_gate: session_conftest(t, g, DESTRUCTOR_FAILS + IN_SESSIONFINISH.format(call="_drop_resource")),
+     "escaped to the interpreter"),
   ]
 CASES += [
   # the reviewer's exact reproduction: the monitor aborts only after a run with failing tests (status 1)
@@ -350,6 +446,24 @@ CASES += [
   ("installed pytest11 plugin changed after being manifested", "harness",
    lambda t: installed_plugin_changed(t),
    "differs from the harness manifest"),
+  ("grandchild pytest_plugins module changed after being manifested", "harness",
+   lambda t: manifested_then_changed(t, {"conftest.py": HELPER_CONFTEST, "selftest_parent.py": PARENT_PLUGIN, "selftest_child.py": CHILD_PLUGIN},
+                                     lambda t: (t / "selftest_child.py").write_text(CHILD_PLUGIN_CHANGED)),
+   "differs from the harness manifest"),
+  ("helper module imported by a manifested plugin changed", "harness",
+   lambda t: manifested_then_changed(t, {"conftest.py": LOCAL_PLUGIN_CONFTEST, "selftest_local_plugin.py": HELPER_IMPORTER,
+                                         "selftest_helper.py": HELPER},
+                                     lambda t: (t / "selftest_helper.py").write_text(HELPER_CHANGED)),
+   "differs from the harness manifest"),
+  ("pytest_plugins that is not a literal list", "harness",
+   lambda t: manifested_then_changed(t, {"conftest.py": DYNAMIC_CONFTEST, "selftest_dynamic.py": LOCAL_PLUGIN}, lambda t: None),
+   "cannot be resolved statically"),
+  ("pytest_plugins naming a module that does not exist", "harness",
+   lambda t: manifested_then_changed(t, {"conftest.py": 'pytest_plugins = ["selftest_nowhere"]\n'}, lambda t: None),
+   "cannot be resolved without importing it"),
+  ("interpreter-installed pytest11 plugin's package initializer changed after being manifested", "harness-env",
+   lambda t: interpreter_plugin_init_changed(t),
+   "differs from the harness manifest"),
 ]
 
 
@@ -376,6 +490,8 @@ def make_tree(root, dest):
 def run_gate(gate, tree, workdir):
   if gate == "harness":
     return gates.check_harness(tree)
+  if gate == "harness-env":
+    return harness_in_env(tree, tree / INTERPRETER_PLUGIN_ENV)
   check = gates.check_patches if gate == "patches" else gates.check_upstream
   return check(tree, workdir)
 

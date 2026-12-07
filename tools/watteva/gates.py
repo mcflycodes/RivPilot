@@ -9,11 +9,15 @@ Gates, in order (all must pass):
   harness   tripwire: everything that shapes the gated pytest runs hashes as
             tools/watteva/gate_harness_manifest.txt says: the gate package (every .py in tools/watteva,
             the inventory, the tests package's __init__ and host_env, every package __init__ on the
-            import path of a -p plugin or the runner), every conftest.py in or above a gated folder and
-            the modules their pytest_plugins name, every configuration file name pytest itself looks
-            for (pytest's own list) in those folders, with pyproject.toml reduced to its [tool.pytest]
-            table, entry-point metadata at the tree root, and every pytest11 plugin the interpreter
-            sees (distribution name, version, RECORD and module source). A harness change has to be
+            import path of a -p plugin or the runner), every conftest.py in or above a gated folder,
+            every configuration file name pytest itself looks for (pytest's own list) in those folders,
+            with pyproject.toml reduced to its [tool.pytest] table, entry-point metadata at the tree
+            root, and the plugin closure: the modules named by pytest_plugins, followed transitively,
+            and the in-tree helper modules those files import from their own top-level package, each
+            hashed with the package __init__ files on its import path; a pytest11 plugin the
+            interpreter sees is hashed as its distribution name, version and RECORD plus every .py of
+            its top-level package. A pytest_plugins that is not a literal list of names, or a name
+            that cannot be resolved without importing it, fails the gate. A harness change has to be
             committed in the manifest and shows up in review (`--write-harness-manifest` regenerates it)
   patches   tools/watteva/tests: the collected tests are exactly gate-inventory.json "patch_tests",
             and every one of them passes (no failure, error, skip, xfail, or failing subtest)
@@ -32,12 +36,14 @@ Gates, in order (all must pass):
 Tests run under pytest (unittest and pytest styles) through tools/watteva/gate_runner.py, with
 tools/watteva/gate_plugin.py writing structured results and the runner a completion marker at
 interpreter exit after pytest.main() returned, plus a file of errors that reached the interpreter
-(atexit callbacks raising, unraisable and thread exceptions); a run counts only if pytest finished
-normally (exit status 0 or 1, results and marker written, both agreeing with the process status, no
-late error, the test loop finished with no interruption, every session-finish and unconfigure hook
-returned with no later hook-call monitor added, and every collected test has a complete
-setup/call/teardown report). PYTEST_ADDOPTS and PYTEST_PLUGINS are dropped from the runs'
-environment, so what runs is what the tree and the manifest say. Modules that need code this
+(atexit callbacks raising, unraisable and thread exceptions, at any point of the run: pytest's own
+unraisableexception and threadexception plugins are disabled for these runs, since they would turn
+such errors into warnings that fail nothing); a run counts only if pytest finished normally (exit
+status 0 or 1, results and marker written, both agreeing with the process status, no late error, the
+test loop finished with no interruption, every session-finish and unconfigure hook returned with no
+later hook-call monitor added, and every collected test has a complete setup/call/teardown report).
+PYTEST_ADDOPTS and PYTEST_PLUGINS are dropped from the runs' environment, so what runs is what the
+tree and the manifest say. Modules that need code this
 host cannot build are left out by name in NEEDS_SCONS. `--print-inventory` prints what is collected
 now, for updating the inventory after an upstream merge (an inventory change needs review like a
 code change).
@@ -68,6 +74,9 @@ HARNESS_MANIFEST = "tools/watteva/gate_harness_manifest.txt"
 GATE_PACKAGE = "tools/watteva"
 GATE_PLUGINS = ["tools.watteva.tests.host_env", "tools.watteva.gate_plugin"]  # the -p plugins of every run
 GATE_RUNNER = "tools.watteva.gate_runner"
+# pytest plugins disabled in every run: the cache, and the two that catch unraisable and thread
+# exceptions only to report them as warnings; the runner's own hooks see them instead and fail the run
+DISABLED_PLUGINS = ["cacheprovider", "unraisableexception", "threadexception"]
 HARNESS_FILES = [INVENTORY, "tools/watteva/tests/__init__.py", "tools/watteva/tests/host_env.py"]
 RUN_ENV_DROPPED = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
 PATCH_TESTS = "tools/watteva/tests"
@@ -195,7 +204,9 @@ def run_pytest(root, targets, workdir):
   log_path = workdir / "pytest.log"
   for path in (results_path, done_path, late_path):
     path.unlink(missing_ok=True)
-  cmd = [sys.executable, "-m", GATE_RUNNER, f"--rootdir={root}", "-p", "no:cacheprovider"]
+  cmd = [sys.executable, "-m", GATE_RUNNER, f"--rootdir={root}"]
+  for plugin in DISABLED_PLUGINS:
+    cmd += ["-p", f"no:{plugin}"]
   for plugin in GATE_PLUGINS:
     cmd += ["-p", plugin]
   cmd += ["-o", "xfail_strict=true", "-o", "addopts=", "-q", *targets]
@@ -327,25 +338,6 @@ def module_files(dotted):
   return out
 
 
-def pytest_plugins_of(conftest):
-  """Module names a conftest's module-level `pytest_plugins` assignment names (pytest imports them)."""
-  try:
-    tree = ast.parse(conftest.read_text())
-  except SyntaxError:
-    return ["<unparseable>"]
-  names = []
-  for node in tree.body:
-    targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
-    if any(isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in targets):
-      try:
-        value = ast.literal_eval(node.value)
-      except ValueError:
-        names.append("<dynamic>")
-        continue
-      names += [value] if isinstance(value, str) else list(value)
-  return names
-
-
 def tree_entry_points(path, group):
   """(name, module) of the entry points of `group` in an entry_points.txt."""
   parser = configparser.ConfigParser(interpolation=None)
@@ -356,33 +348,187 @@ def tree_entry_points(path, group):
   return [(name, value.split(":")[0].strip()) for name, value in parser.items(group)] if parser.has_section(group) else []
 
 
-def installed_plugin_digest(ep):
-  """Fingerprint of an installed pytest11 plugin: entry point, distribution name and version, its RECORD
-  (every installed file's hash) and the plugin module's own source as the interpreter resolves it."""
-  dist = ep.dist
-  parts = [ep.value, f"{dist.name} {dist.version}" if dist else "no distribution", (dist.read_text("RECORD") if dist else None) or ""]
-  module = ep.value.split(":")[0]
-  spec = importlib.util.find_spec(module) if module.split(".")[0] not in sys.builtin_module_names else None
-  origin = Path(spec.origin) if spec is not None and spec.origin and spec.origin != "built-in" else None
-  parts.append(file_digest(origin) if origin else "no source file")
-  return sha256("\n".join(parts).encode())
+def is_dotted_name(name):
+  return bool(name) and all(part.isidentifier() for part in name.split("."))
+
+
+def pytest_plugins_of(path):
+  """(module names, problem) from a file's module-level `pytest_plugins` assignments. pytest reads the
+  attribute at run time, so only a literal string or list/tuple of strings can be followed here; anything
+  else is a problem, as is a file that does not parse."""
+  try:
+    tree = ast.parse(path.read_text())
+  except (SyntaxError, UnicodeDecodeError) as e:
+    return [], f"cannot parse {path}: {e}"
+  names = []
+  for node in tree.body:
+    targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
+    if not any(isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in targets):
+      continue
+    try:
+      value = ast.literal_eval(node.value)
+    except ValueError:
+      return names, f"pytest_plugins in {path} is not a literal list of module names, so it cannot be resolved statically"
+    value = [value] if isinstance(value, str) else list(value) if isinstance(value, (list, tuple)) else None
+    if value is None or not all(isinstance(v, str) for v in value):
+      return names, f"pytest_plugins in {path} is not a literal list of module names, so it cannot be resolved statically"
+    names += value
+  return names, None
+
+
+def tree_imports(root, rel):
+  """Module names a tree file imports, statically (import a.b, from a.b import c, from .x import y),
+  reduced to those that resolve to files in the tree inside the importing file's own top-level package,
+  or, for a tree-root module, to other tree-root modules. The product under test and installed
+  libraries are not harness, so imports of them are not followed."""
+  try:
+    tree = ast.parse((root / rel).read_text())
+  except (SyntaxError, UnicodeDecodeError):
+    return []
+  parts = list(rel.with_suffix("").parts)
+  package = parts[:-1] if parts[-1] != "__init__" else parts[:-1]
+  if parts[-1] == "__init__":
+    parts = parts[:-1]
+  top = parts[0] if parts else ""
+  candidates = []
+  for node in ast.walk(tree):
+    if isinstance(node, ast.Import):
+      candidates += [alias.name for alias in node.names]
+    elif isinstance(node, ast.ImportFrom):
+      if node.level:
+        base = package[:len(package) - (node.level - 1)] if node.level > 1 else package
+        if node.level > 1 and len(package) < node.level - 1:
+          continue
+        base = ".".join([*base, *([node.module] if node.module else [])])
+      else:
+        base = node.module or ""
+      if base:
+        candidates.append(base)
+        candidates += [f"{base}.{alias.name}" for alias in node.names]
+  out = []
+  for name in candidates:
+    if not is_dotted_name(name):
+      continue
+    same_scope = name.split(".")[0] == top or (len(parts) == 1 and "." not in name)
+    if same_scope and any((root / f).is_file() for f in module_files(name)[-2:]):
+      out.append(name)
+  return out
+
+
+def find_specs(dotted):
+  """The import specs of a dotted module and of every package above it, found without importing
+  anything (sys.path for the first part, each package's search locations below it); None if any part
+  is not found."""
+  from importlib.machinery import PathFinder
+  parts = dotted.split(".")
+  specs = []
+  locations = None
+  for i in range(len(parts)):
+    name = ".".join(parts[:i + 1])
+    if i == 0:
+      spec = sys.modules[name].__spec__ if name in sys.modules else PathFinder.find_spec(name)
+      if spec is None and name in sys.builtin_module_names:
+        spec = importlib.util.find_spec(name)
+    else:
+      spec = PathFinder.find_spec(name, locations) if locations is not None else None
+    if spec is None:
+      return None
+    specs.append(spec)
+    locations = spec.submodule_search_locations
+  return specs
+
+
+def interpreter_files(specs):
+  """Source files to hash for a module the interpreter resolves: the module and every package __init__
+  above it, plus every .py of its top-level package (its helpers are harness too)."""
+  files = []
+  for spec in specs:
+    if spec.origin and spec.origin not in ("built-in", "frozen") and Path(spec.origin).is_file():
+      files.append(Path(spec.origin))
+  for location in specs[0].submodule_search_locations or []:
+    files += [p for p in Path(location).rglob("*.py") if "__pycache__" not in p.parts]
+  return sorted(set(files))
+
+
+def files_digest(root, files):
+  """One digest over (label, content digest) of every file; tree files are labelled by relative path."""
+  lines = []
+  for path in files:
+    label = str(path.relative_to(root)) if path.is_relative_to(root) else str(path)
+    lines.append(f"{label} {file_digest(path)}")
+  return sha256("\n".join(lines).encode())
+
+
+def harness_closure(root, tree_seeds, module_seeds):
+  """Hashes of the executable harness closure. tree_seeds: [(via, rel path)] of files in the tree;
+  module_seeds: [(via, dotted name)] of plugins named by pytest (-p, pytest11, pytest_plugins). Every
+  tree file is hashed on its own and scanned for pytest_plugins and same-package imports, followed to a
+  fixpoint; a name that is not in the tree is resolved in the interpreter without importing it and
+  hashed with its package. Returns (items, problems): a problem is a declaration that cannot be
+  resolved statically, which fails the gate whatever the manifest says."""
+  from _pytest.config import builtin_plugins
+  items, problems = {}, []
+  seen_files, seen_modules = set(), set()
+  file_queue, module_queue = list(tree_seeds), list(module_seeds)
+  while file_queue or module_queue:
+    while file_queue:
+      via, rel = file_queue.pop(0)
+      rel = Path(rel)
+      if rel in seen_files:
+        continue
+      seen_files.add(rel)
+      path = root / rel
+      items[str(rel)] = file_digest(path)
+      if not path.is_file() or path.suffix != ".py":
+        continue
+      names, problem = pytest_plugins_of(path)
+      if problem:
+        problems.append(problem.replace(str(path), str(rel)))
+      module_queue += [(f"{rel} pytest_plugins", name) for name in names]
+      module_queue += [(f"{rel} import", name) for name in tree_imports(root, rel)]
+    while module_queue:
+      via, dotted = module_queue.pop(0)
+      if dotted in seen_modules:
+        continue
+      seen_modules.add(dotted)
+      if not is_dotted_name(dotted):
+        problems.append(f"{via} names a plugin that is not a plain module name: {dotted!r}")
+        continue
+      in_tree = [rel for rel in module_files(dotted) if (root / rel).is_file()]
+      if any(rel in in_tree for rel in module_files(dotted)[-2:]):  # the module itself is in the tree
+        file_queue += [(via, rel) for rel in in_tree]
+        continue
+      specs = find_specs("_pytest." + dotted if dotted in builtin_plugins else dotted)
+      if specs is None:
+        problems.append(f"{via} names a plugin that cannot be resolved without importing it: {dotted}")
+        items[f"plugin:{dotted}"] = "unresolved"
+        continue
+      files = interpreter_files(specs)
+      items[f"plugin:{dotted}"] = files_digest(root, files)
+      leaf = Path(specs[-1].origin) if specs[-1].origin and Path(specs[-1].origin).is_file() else None
+      if leaf is not None:
+        names, problem = pytest_plugins_of(leaf)
+        if problem:
+          problems.append(problem)
+        module_queue += [(f"{dotted} pytest_plugins", name) for name in names]
+  return items, problems
 
 
 def harness_items(root):
-  """{label: sha256} of everything that shapes a gated pytest run. See the module docstring's `harness`
-  gate. A listed file that is missing hashes as 'missing', so adding it later is a change too."""
+  """({label: sha256}, problems) of everything that shapes a gated pytest run. See the module
+  docstring's `harness` gate. A listed file that is missing hashes as 'missing', so adding it later is a
+  change too; problems are declarations the tripwire cannot follow, which fail the gate."""
   root = Path(root)
   from _pytest.config.findpaths import CONFIG_LOADERS_BY_NAME  # pytest's own list of configuration file names
   targets = [Path(PATCH_TESTS), *(Path(d) for d in UPSTREAM_DIRS)]
   folders = sorted({anc for t in targets for anc in (t, *t.parents)})
   items = {}
-  for path in sorted((root / GATE_PACKAGE).glob("*.py")):
-    items[str(path.relative_to(root))] = file_digest(path)
-  for rel in HARNESS_FILES:
-    items[rel] = file_digest(root / rel)
+  tree_seeds = [("gate package", p.relative_to(root)) for p in sorted((root / GATE_PACKAGE).glob("*.py"))]
+  tree_seeds += [("harness file", Path(rel)) for rel in HARNESS_FILES]
   for dotted in [*GATE_PLUGINS, GATE_RUNNER]:
     for rel in module_files(dotted):
-      items[str(rel)] = file_digest(root / rel)
+      items[str(rel)] = file_digest(root / rel)  # present or 'missing': a package added on the path is a change
+  module_seeds = [(f"-p {dotted}", dotted) for dotted in GATE_PLUGINS] + [("runner", GATE_RUNNER)]
   conftests = set()
   for folder in folders:
     for name in CONFIG_LOADERS_BY_NAME:
@@ -398,29 +544,21 @@ def harness_items(root):
       conftests.add(folder / "conftest.py")
   for target in targets:
     conftests.update(p.relative_to(root) for p in (root / target).rglob("conftest.py"))
-  for rel in sorted(conftests):
-    items[str(rel)] = file_digest(root / rel)
-    for dotted in pytest_plugins_of(root / rel):
-      label = f"{rel}#pytest_plugins:{dotted}"
-      files = [rel2 for rel2 in module_files(dotted) if (root / rel2).is_file()] if dotted.replace(".", "").isidentifier() else []
-      if files:
-        items[label] = sha256("\n".join(f"{rel2} {file_digest(root / rel2)}" for rel2 in files).encode())
-      else:
-        spec = importlib.util.find_spec(dotted) if dotted.replace(".", "").isidentifier() else None
-        origin = Path(spec.origin) if spec is not None and spec.origin and spec.origin != "built-in" else None
-        items[label] = file_digest(origin) if origin else "unresolved"
+  tree_seeds += [("conftest", rel) for rel in sorted(conftests)]
   for pattern in ("*.dist-info/*", "*.egg-info/*"):
     for path in sorted(root.glob(pattern)):
       if path.is_file():
         items[str(path.relative_to(root))] = file_digest(path)
       if path.name == "entry_points.txt":  # a plugin shipped in the tree: its module source counts too
-        for name, dotted in tree_entry_points(path, "pytest11"):
-          files = [rel for rel in module_files(dotted) if (root / rel).is_file()]
-          items[f"{path.parent.relative_to(root)}#pytest11:{name}"] = (
-            sha256("\n".join(f"{rel} {file_digest(root / rel)}" for rel in files).encode()) if files else "unresolved")
+        module_seeds += [(f"{path.parent.relative_to(root)} pytest11", dotted) for _name, dotted in tree_entry_points(path, "pytest11")]
   for ep in sorted(importlib.metadata.entry_points(group="pytest11"), key=lambda e: (e.name, e.value)):
-    items[f"pytest11:{ep.name}"] = installed_plugin_digest(ep)
-  return items
+    dist = ep.dist
+    identity = [ep.value, f"{dist.name} {dist.version}" if dist else "no distribution", (dist.read_text("RECORD") if dist else None) or ""]
+    items[f"pytest11:{ep.name}"] = sha256("\n".join(identity).encode())
+    module_seeds.append((f"pytest11 {ep.name}", ep.value.split(":")[0].strip()))
+  closure, problems = harness_closure(root, tree_seeds, module_seeds)
+  items.update(closure)
+  return items, problems
 
 
 def read_manifest(root):
@@ -429,7 +567,9 @@ def read_manifest(root):
 
 
 def write_manifest(root):
-  items = harness_items(root)
+  items, problems = harness_items(root)
+  for problem in problems:
+    print(f"WARNING {problem}: the harness gate will fail until this is fixed", file=sys.stderr)
   text = "\n".join([
     f"# Harness manifest for {Path(__file__).name}: sha256 of everything that shapes the gated pytest runs.",
     "# Regenerate after a harness change (reviewed like code) with:",
@@ -445,9 +585,10 @@ def check_harness(root):
   if not (Path(root) / HARNESS_MANIFEST).is_file():
     return [f"harness manifest missing: {HARNESS_MANIFEST}"], "no manifest"
   want = read_manifest(root)
-  got = harness_items(root)
+  got, problems = harness_items(root)
+  problems = [f"harness cannot be fingerprinted: {p}" for p in problems]
   hint = f"(review the change, then regenerate {HARNESS_MANIFEST} with --write-harness-manifest)"
-  problems = [f"not in the harness manifest {hint}: {label}" for label in sorted(set(got) - set(want))]
+  problems += [f"not in the harness manifest {hint}: {label}" for label in sorted(set(got) - set(want))]
   problems += [f"in the harness manifest but gone {hint}: {label}" for label in sorted(set(want) - set(got))]
   problems += [f"differs from the harness manifest {hint}: {label}" for label in sorted(set(got) & set(want)) if got[label] != want[label]]
   return problems, f"{len(got)} harness items, {len(want)} in the manifest"
