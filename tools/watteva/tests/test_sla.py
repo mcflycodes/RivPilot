@@ -46,6 +46,12 @@ HOLD_FRAMES = int(round(limit_freshness.HOLD / DT_MDL))  # frames a new value is
 GRACE_FRAMES = int(round(limit_freshness.GRACE / DT_MDL))  # frames the applied limit is kept after its data stops
 STEP = 2. + HOLD  # a step long enough for a limit to pass the hold, or a loss the grace, and for SLA to settle
 WALL0 = EPOCH_MS / 1000.  # the wall clock at the test clock's origin, for the solution file's modification times
+EXPIRY_LEAD = solution_freshness.MAX_SOLUTION_AGE - 1.  # s a 1 Hz bridge's message expires after its publish: a generation dated one observation back
+
+
+def expiry_ns(monotonic_s):
+  """A solution expiry as the bridge publishes it: monotonic nanoseconds."""
+  return int(round(monotonic_s * 1e9))
 
 
 def owner_settings():
@@ -94,7 +100,7 @@ def car_state(set_speed_mph, engaged=True, now=None):
     "carState": SimpleNamespace(vCruiseCluster=set_speed_mph * MPH * CV.MS_TO_KPH),
     "carControl": SimpleNamespace(enabled=engaged, cruiseControl=SimpleNamespace(override=False)),
     "carStateSP": SimpleNamespace(speedLimit=0.),
-    "liveMapDataSP": SimpleNamespace(),
+    "liveMapDataSP": SimpleNamespace(solutionExpiryMonoTime=expiry_ns((time.monotonic() if now is None else now) + EXPIRY_LEAD)),  # fresh now
     "gpsLocation": SimpleNamespace(hasFix=True, unixTimestampMillis=EPOCH_MS),  # the planner's GPS, a fix now
   }, now=now)
 
@@ -352,17 +358,20 @@ class MessageRig(FreshnessCase):
   def setUp(self):
     super().setUp()
     self.sm["liveMapDataSP"] = SimpleNamespace(speedLimit=75 * MPH, speedLimitValid=True, speedLimitAhead=0.,
-                                               speedLimitAheadValid=False, speedLimitAheadDistance=0.)
+                                               speedLimitAheadValid=False, speedLimitAheadDistance=0., solutionExpiryMonoTime=0)
     self.mapd_publishing = True
+    self.delivery_delay = 0.  # s between the bridge publishing a message (fixing its expiry) and the planner receiving it
 
   def drive(self, seconds, v_ego_mph, set_by_hand=None, engaged=True):
-    """Run the planner at the model rate; while mapd publishes, every tick receives the map message."""
+    """Run the planner at the model rate; while mapd publishes, every tick receives a map message the bridge
+    published delivery_delay ago, carrying the expiry a 1 Hz bridge stamps (EXPIRY_LEAD after its publish)."""
     self.begin_step(set_by_hand, engaged)
     v_target = None
     for _ in range(int(round(seconds / DT_MDL))):
       self.tick()
       if self.mapd_publishing:
         self.sm.recv_time["liveMapDataSP"] = self.now
+        self.sm["liveMapDataSP"].solutionExpiryMonoTime = expiry_ns(self.now - self.delivery_delay + EXPIRY_LEAD)
         self.sm.alive["liveMapDataSP"] = self.sm.valid["liveMapDataSP"] = True
       self.sm.recv_time["carStateSP"] = self.now  # the car's own message, every frame
       self.feed_gps()
@@ -412,6 +421,31 @@ class TestLimitFreshness(MessageRig):
     self.sm["liveMapDataSP"].speedLimitValid = True
     self.assertEqual(self.targets(HOLD_FRAMES, 60), [68.] * HOLD_FRAMES, "a limit back after the grace was applied before a full hold")
     self.check([("limit back: followed again once it has been current for the hold", DT_MDL, 60, None, True, True, 63.25)])
+
+  def test_the_solution_expiry_in_the_message_is_enforced_on_the_planners_clock(self):
+    """The bridge fixes the solution's expiry when it reads the file; the planner counts the limit only up to
+    it, however fresh the receipt: a message delivered late counts for less, one without an expiry not at all."""
+    self.check([("live 75 limit, set 68: follows 86.25", STEP, 70, None, True, True, 86.25)])
+    self.delivery_delay = 1.  # every message arrives a second after its publish: expiry 0.5 s after receipt
+    self.check([("delivered late but every frame: still current, 86.25", STEP, 70, None, True, True, 86.25)])
+    self.mapd_publishing = False  # the last message stays, received just now, its expiry 0.5 s away
+    frames = int(round((EXPIRY_LEAD - self.delivery_delay) / DT_MDL))
+    self.assertEqual(self.targets(frames, 70), [86.25] * frames, "the limit stopped counting before its expiry")
+    self.assertEqual(self.targets(GRACE_FRAMES, 70), [86.25] * GRACE_FRAMES, "the applied limit was not kept for the grace")
+    self.check([("past the expiry and the grace, receipt only 2.55 s old: the 1.5 s receipt window would still count it, the expiry does not", DT_MDL, 70,
+                 None, True, True, 68.)])
+    self.mapd_publishing = True
+    self.delivery_delay = EXPIRY_LEAD + DT_MDL  # delivered after its own expiry: never current
+    self.check([("messages arriving already expired: never current, 68 stands", STEP, 70, None, True, True, 68.)])
+    self.delivery_delay = 0.
+    self.check([("delivered promptly again: follows after the hold", STEP, 70, None, True, True, 86.25)])
+    self.mapd_publishing = False
+    self.sm["liveMapDataSP"].solutionExpiryMonoTime = 0  # a message without a deadline (an older bridge): not current
+    self.sm.recv_time["liveMapDataSP"] = self.now
+    self.assertEqual(self.targets(GRACE_FRAMES, 70), [86.25] * GRACE_FRAMES)
+    self.check([("no expiry in the message: dropped at the grace though the message is 2 s old and valid", DT_MDL, 70, None, True, True, 68.)])
+    del self.sm["liveMapDataSP"].solutionExpiryMonoTime  # an older schema without the field: fail closed
+    self.check([("no expiry field at all: nothing counts", STEP, 70, None, True, True, 68.)])
 
   def test_map_limit_needs_the_planners_gps_live(self):
     self.check([("live 75 limit, GPS with a fix: follows 86.25", STEP, 70, None, True, True, 86.25)])
@@ -633,14 +667,21 @@ class TestMapSolutionFreshness(FreshnessCase):
     """Native mapd's loop: the param replaced by a new file, value changed or not."""
     self.write_solution(self.native_limit_mph)
 
-  def bridge_publishes(self):
-    """The bridge's 1 Hz tick: the stored limit read back and published; the planner receives it."""
+  def bridge_publishes(self, deliver=True):
+    """The bridge's 1 Hz tick: the stored limit read back and published; the planner receives it now
+    unless the test delivers it later itself."""
     self.bridge.publish()
-    service, message = self.published[-1]
-    self.sm[service] = message.as_reader().liveMapDataSP
-    self.sm.valid[service] = message.valid
-    self.sm.alive[service] = True
-    self.sm.recv_time[service] = self.now
+    message = self.published[-1][1]
+    if deliver:
+      self.deliver(message)
+    return message
+
+  def deliver(self, message):
+    """The planner's SubMaster receives this bridge message now."""
+    self.sm["liveMapDataSP"] = message.as_reader().liveMapDataSP
+    self.sm.valid["liveMapDataSP"] = message.valid
+    self.sm.alive["liveMapDataSP"] = True
+    self.sm.recv_time["liveMapDataSP"] = self.now
 
   def drive(self, seconds, v_ego_mph, set_by_hand=None, engaged=True, forced_slowdown=False):
     self.begin_step(set_by_hand, engaged)
@@ -822,42 +863,87 @@ class TestMapSolutionFreshness(FreshnessCase):
     self.native_limit_mph = 85
     self.check([("native mapd writing again: follows after the hold", STEP, 30, None, True, True, 97.75)])
 
-  def test_the_end_to_end_age_budget(self):
-    """Review layered_age at the edges: a write just after a bridge observation, the bridge publishing
-    at 1 Hz and a last time a frame inside its window, then stopping while the planner's GPS stays
-    healthy. The target is raised for at most END_TO_END_BUDGET after the write (2.5 s dated at the
-    bridge, 1.5 s of message age at the planner, 2 s of grace), measured here from the write the test
-    itself made."""
+  def test_the_bridge_publishes_the_solutions_expiry(self):
+    """The expiry in the message is the generation's dated time plus the bridge's window, fixed when the file
+    was read, not the publish time: a bridge that stalls between reading and sending carries the same expiry."""
     self.native_limit_mph = 85
-    self.set_speed = 30.
-    self.check([("85 zone, set 30: follows 97.75", STEP, 30, None, True, True, 97.75)])
+    self.check([("85 zone, set 68: follows 97.75", STEP, 70, None, True, True, 97.75)])
     self.native_limit_mph = None
     self.bridge_running = False
     self.bridge_publishes()  # the observation before the write
-    observed = self.now
-    written = None
-    ages = []
-    for frame in range(1, 160):
+    dated = self.now
+    self.tick()
+    self.write_solution(85)
+    for _ in range(19):
       self.tick()
-      self.bridge.sm.recv_time["gpsLocationSP"] = self.now
-      if frame == 1:
-        self.write_solution(85)
-        written = self.now
-      edge = int(round(solution_freshness.MAX_SOLUTION_AGE / DT_MDL)) - 1  # dated age a frame inside the window
-      if frame % 20 == 0 and frame < edge or frame == edge:
-        self.bridge_publishes()
-        self.assertTrue(self.published[-1][1].valid, "a publish inside the bridge's window must be valid")
-      self.feed_gps()
-      v_target, _a = self.planner.update_targets(self.sm, 30 * MPH, 0., self.set_speed * MPH)
-      ages.append((self.now - written, v_target / MPH))
-    raised = [age for age, target in ages if target > 30.]
-    fallen = [age for age, target in ages if target <= 30.]
-    self.assertGreaterEqual(raised[-1], solution_freshness.END_TO_END_BUDGET - 4 * DT_MDL, "the case did not reach the edge of the budget")
-    self.assertLessEqual(raised[-1], solution_freshness.END_TO_END_BUDGET, "a target raised on a solution older than the budget")
-    self.assertLessEqual(fallen[0], solution_freshness.END_TO_END_BUDGET + DT_MDL)
-    self.assertAlmostEqual(solution_freshness.END_TO_END_BUDGET,
-                           solution_freshness.MAX_SOLUTION_AGE + limit_freshness.MAX_MESSAGE_AGE + limit_freshness.GRACE)
-    self.assertGreater(self.now - observed, solution_freshness.END_TO_END_BUDGET)
+    message = self.bridge_publishes()
+    self.assertTrue(message.valid)
+    self.assertEqual(message.liveMapDataSP.solutionExpiryMonoTime, expiry_ns(dated + solution_freshness.MAX_SOLUTION_AGE))
+    self.jump(0.6)  # the bridge is slow between its read and its send: the expiry it stamped does not move
+    self.assertEqual(self.bridge_publishes().liveMapDataSP.solutionExpiryMonoTime, expiry_ns(dated + solution_freshness.MAX_SOLUTION_AGE))
+    self.jump(solution_freshness.MAX_SOLUTION_AGE)
+    message = self.bridge_publishes()
+    self.assertFalse(message.valid)
+    self.assertEqual(message.liveMapDataSP.solutionExpiryMonoTime, 0, "an expired solution carries no deadline")
+    self.bridge_gps_alive = False
+    self.native_limit_mph = 85
+    self.tick()
+    self.native_writes()
+    self.tick()
+    self.bridge.sm.alive["gpsLocationSP"] = self.bridge.sm.valid["gpsLocationSP"] = False
+    message = self.bridge_publishes()
+    self.assertFalse(message.valid)
+    self.assertEqual(message.liveMapDataSP.solutionExpiryMonoTime, 0, "a solution without live GPS carries no deadline")
+
+  def test_the_end_to_end_age_budget(self):
+    """Review layered_age and delivery_delay at the edges: a write just after a bridge observation, the
+    bridge publishing at 1 Hz and a last time a frame inside its window, that last message delivered to
+    the planner after a delay (0 to 1 s), the bridge then silent while the planner's GPS stays healthy.
+    The target is raised for at most END_TO_END_BUDGET after the write whatever the delay: the expiry
+    (2.5 s dated at the bridge) travels in the message, and the grace (2 s) counts from a frame at or
+    before it. Measured from the write the test itself made."""
+    last_raised = {}
+    for delay in (0., 0.05, 0.1, 0.2, 0.5, 1.):
+      with self.subTest(delivery_delay=delay):
+        self.setUp()
+        self.native_limit_mph = 85
+        self.set_speed = 30.
+        self.check([("85 zone, set 30: follows 97.75", STEP, 30, None, True, True, 97.75)])
+        self.native_limit_mph = None
+        self.bridge_running = False
+        self.bridge_publishes()  # the observation before the write
+        observed = self.now
+        written = None
+        pending = None  # (deliver at, message)
+        ages = []
+        edge = int(round(solution_freshness.MAX_SOLUTION_AGE / DT_MDL)) - 1  # dated age a frame inside the window
+        for frame in range(1, 200):
+          self.tick()
+          self.bridge.sm.recv_time["gpsLocationSP"] = self.now
+          if frame == 1:
+            self.write_solution(85)
+            written = self.now
+          if frame % 20 == 0 and frame < edge:
+            self.bridge_publishes()
+          elif frame == edge:
+            pending = (self.now + delay, self.bridge_publishes(deliver=False))
+            self.assertTrue(pending[1].valid, "a publish inside the bridge's window must be valid")
+          if pending is not None and self.now >= pending[0] - 1e-9:
+            self.deliver(pending[1])
+            pending = None
+          self.feed_gps()
+          v_target, _a = self.planner.update_targets(self.sm, 30 * MPH, 0., self.set_speed * MPH)
+          ages.append((self.now - written, v_target / MPH))
+        raised = [age for age, target in ages if target > 30.]
+        fallen = [age for age, target in ages if target <= 30.]
+        self.assertLessEqual(raised[-1], solution_freshness.END_TO_END_BUDGET, "a target raised on a solution older than the budget")
+        self.assertLessEqual(fallen[0], solution_freshness.END_TO_END_BUDGET + DT_MDL)
+        self.assertGreaterEqual(raised[-1], solution_freshness.END_TO_END_BUDGET - 4 * DT_MDL, "the case did not reach the edge of the budget")
+        last_raised[delay] = raised[-1]
+        self.assertAlmostEqual(last_raised[delay], last_raised[0.], msg="a late delivery moved the end of the raise")
+        self.assertAlmostEqual(solution_freshness.END_TO_END_BUDGET, solution_freshness.MAX_SOLUTION_AGE + limit_freshness.GRACE)
+        self.assertGreater(self.now - observed, solution_freshness.END_TO_END_BUDGET)
+        self.doCleanups()
 
   def test_dead_gps_behind_a_publishing_bridge_never_raises_the_target(self):
     """The GPS receiver dies; native mapd keeps rewriting its solution from the last position it was

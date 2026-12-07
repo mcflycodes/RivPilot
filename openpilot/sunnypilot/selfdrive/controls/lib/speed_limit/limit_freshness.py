@@ -13,6 +13,11 @@ A map limit is current only while all of these hold in the planner's SubMaster:
 - liveMapDataSP is alive and valid and was received within MAX_MESSAGE_AGE. The bridge sets valid
   only while native mapd's solution is a fresh generation and the bridge's own GPS feed is live
   (solution_freshness in the mapd package), so this flag carries the producer's provenance here;
+- the planner's monotonic clock is at or before the message's solutionExpiryMonoTime, the expiry
+  the bridge fixed when it read the solution (its dated time plus the bridge's window, on the
+  CLOCK_MONOTONIC every process shares). A message without one (0, or an older schema) carries no
+  deadline and does not count. Receipt does not renew anything: a message delivered late counts
+  for less, so the budget below holds whatever the delivery delay;
 - the planner's own GPS message (the service the resolver reads, gpsLocation or gpsLocationExternal)
   is alive and valid, was received within MAX_GPS_AGE, and reports a fix. A limit is for a place,
   and without a fix nobody knows the place.
@@ -54,15 +59,18 @@ slowdown (v_cruise 0), the driver's set-speed changes and disengagement act on t
 outside this module (the set-speed change in SLA's own state machine, device-patch sla-manual).
 
 End-to-end age budget (the one budget, solution_freshness.END_TO_END_BUDGET, for the age of the
-originating solution behind any target raised above the selection or held after its data stopped):
-  bridge   MAX_SOLUTION_AGE  2.5 s  dated age of the generation at the publish that carries it
-  planner  MAX_MESSAGE_AGE   1.5 s  age of that message at the last frame it counts on
-  planner  GRACE             2.0 s  the applied limit kept after that frame
-                             6.0 s  every bound inclusive on its own clock; a target can show on a
-                                    frame exactly at the sum and falls on the next
-The planner's frames are DT_MDL (50 ms) apart, so the first frame without the limit comes up to one
-frame after the last with it; the deadline counts from the last frame with it, which is why the sum
-holds exactly rather than plus a frame.
+originating solution behind any target raised above the selection or held after its data stopped,
+whatever the delivery delay):
+  bridge   MAX_SOLUTION_AGE  2.5 s  the solution's expiry, dated at the bridge, carried in the message
+                                    and enforced here on the same monotonic clock
+  planner  GRACE             2.0 s  the applied limit kept after the last frame it counted, which is
+                                    at or before the expiry
+                             4.5 s  every bound inclusive on one clock; a target can show on a frame
+                                    exactly at the sum and falls on the next
+MAX_MESSAGE_AGE (1.5 s of receipt age) is ANDed with the expiry as an availability condition and adds
+nothing to the budget. The planner's frames are DT_MDL (50 ms) apart, so the first frame without the
+limit comes up to one frame after the last with it; the deadline counts from the last frame with it,
+which is why the sum holds exactly rather than plus a frame.
 """
 import time
 
@@ -72,7 +80,7 @@ SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
 
 # the message each source's limit arrives in
 SOURCE_SERVICE = {SpeedLimitSource.car: "carStateSP", SpeedLimitSource.map: "liveMapDataSP"}
-MAX_MESSAGE_AGE = 1.5  # s a limit message counts: liveMapDataSP is published every 1.0 s (see the budget above)
+MAX_MESSAGE_AGE = 1.5  # s a limit message counts after receipt: liveMapDataSP is published every 1.0 s (an availability condition)
 MAX_GPS_AGE = 3.  # s the planner's GPS message counts: gpsLocation is published at 1 Hz, gpsLocationExternal at 10 Hz
 HOLD = 2.  # s the same (source, value) must be current without a break before SLA is given it
 GRACE = 2.  # s SLA keeps the applied limit after the last frame it was current, a fixed deadline
@@ -99,6 +107,8 @@ def current_speed_limit(sm, resolver, now: float | None = None) -> float:
   if not message_is_live(sm, service, now):
     return 0.
   if source == SpeedLimitSource.map:
+    if not solution_is_unexpired(sm, now):
+      return 0.
     gps_service = getattr(resolver, "_gps_location_service", None)
     try:
       has_fix = bool(sm[gps_service].hasFix)
@@ -107,6 +117,15 @@ def current_speed_limit(sm, resolver, now: float | None = None) -> float:
     if not (has_fix and message_is_live(sm, gps_service, now, MAX_GPS_AGE)):
       return 0.
   return speed_limit
+
+
+def solution_is_unexpired(sm, now: float) -> bool:
+  """The map message carries a solution expiry (monotonic ns, from the bridge) that is not yet past."""
+  try:
+    expiry_ns = int(sm[SOURCE_SERVICE[SpeedLimitSource.map]].solutionExpiryMonoTime)
+  except (AttributeError, KeyError, TypeError, ValueError):
+    return False
+  return expiry_ns > 0 and now <= expiry_ns / 1e9
 
 
 class FreshLimit:

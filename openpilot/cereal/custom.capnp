@@ -512,6 +512,7 @@ struct LiveMapDataSP @0xf416ec09499d9d19 {
   speedLimitAhead @3 :Float32;
   speedLimitAheadDistance @4 :Float32;
   roadName @5 :Text;
+  solutionExpiryMonoTime @6 :UInt64;  # device-patch sla-fresh: CLOCK_MONOTONIC ns until which the solution behind speedLimit is fresh; 0: not fresh
 }
 
 struct ModelDataV2SP @0xa1680744031fdb2d {

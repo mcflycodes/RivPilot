@@ -38,25 +38,37 @@ Anything the check cannot read (a params object without get_param_path, a missin
 file, a stand-in message set without liveness) counts as not live: fail closed. The published value
 is then the bridge's own getter's, as stock, so everything that reads the payload is unchanged.
 
+The deadline travels with the value. A live solution's expiry, the dated time plus MAX_SOLUTION_AGE
+on CLOCK_MONOTONIC (the clock every process on the device shares; messages are stamped on it too),
+is published in the message as liveMapDataSP.solutionExpiryMonoTime (the fork's own field in
+custom.capnp, nanoseconds, 0 when the solution is not live). It is fixed when the file is read, so
+nothing the bridge does afterwards, and no delay between publishing and the planner receiving the
+message, moves it: the planner (limit_freshness) counts the limit only while its own monotonic clock
+is at or before that expiry, as well as while the message is recent. Forwarding cannot renew it.
+
 End-to-end age budget (one budget, END_TO_END_BUDGET, for the age of the originating solution behind
-any target raised above the driver's selection or held after its data stopped):
-  bridge   MAX_SOLUTION_AGE  2.5 s  dated age of the generation at the publish that carries it (one
-                                   native loop of 1 s observed by a 1 Hz bridge, one missed loop
-                                   tolerated, half a second of jitter)
-  planner  MAX_MESSAGE_AGE   1.5 s  age of that message at the last planner frame it counts on
-                                   (limit_freshness; the bridge publishes every 1.0 s)
-  planner  GRACE             2.0 s  the applied limit kept after that frame (limit_freshness)
-                             6.0 s  = END_TO_END_BUDGET, every bound inclusive on its own clock
-A bridge that keeps running invalidates earlier than that (its next publish re-dates the generation);
-the budget is the stopped-bridge, stopped-writer worst case. The SubMaster's own alive flag (ten
-periods, 10 s for this 1 Hz service) is not relied on.
+any target raised above the driver's selection or held after its data stopped, whatever the delivery
+delay):
+  bridge   MAX_SOLUTION_AGE  2.5 s  the expiry: dated age of the generation (one native loop of 1 s
+                                   observed by a 1 Hz bridge, one missed loop tolerated, half a
+                                   second of jitter), carried in the message and enforced at the
+                                   planner on the same clock
+  planner  GRACE             2.0 s  the applied limit kept after the last frame it counted, a frame
+                                   at or before the expiry (limit_freshness)
+                             4.5 s  = END_TO_END_BUDGET, every bound inclusive on one clock
+The planner's receipt window (limit_freshness.MAX_MESSAGE_AGE, 1.5 s: the bridge publishes every
+1.0 s) is an availability condition ANDed with the expiry, not a term of the budget: a message
+delivered late counts for less, never for longer. The owner's requirement was at most 6 s; 4.5 s
+holds it with 1.5 s to spare. A bridge that keeps running invalidates earlier than that (its next
+publish re-dates the generation); the budget is the stopped-bridge, stopped-writer worst case. The
+SubMaster's own alive flag (ten periods, 10 s for this 1 Hz service) is not relied on.
 """
 import os
 import time
 
 MAX_SOLUTION_AGE = 2.5  # s: see the budget above
 MAX_GPS_AGE = 3.  # s: gpsLocationSP arrives at 20 Hz; three seconds without one is a dead feed
-END_TO_END_BUDGET = 6.  # s: MAX_SOLUTION_AGE + limit_freshness.MAX_MESSAGE_AGE + limit_freshness.GRACE
+END_TO_END_BUDGET = 4.5  # s: MAX_SOLUTION_AGE + limit_freshness.GRACE, whatever the delivery delay (the owner's ceiling: 6 s)
 SOLUTION_KEY = "MapSpeedLimit"
 GPS_SERVICE = "gpsLocationSP"
 
@@ -99,13 +111,16 @@ class SolutionWatch:
       return self
     return bridge.__dict__.setdefault(self.name, SolutionWatch())
 
-  def observe(self, generation, now: float) -> bool:
-    """Record this observation; True while the current generation is a fresh write."""
+  def observe(self, generation, now: float) -> float:
+    """Record this observation; the monotonic time the current generation is fresh until (its dated
+    time plus MAX_SOLUTION_AGE), or 0. if it is not fresh now."""
     if generation != self.generation:
       self.written_after = self.observed_at  # None for the baseline: a write nobody watched for
       self.generation = generation
     self.observed_at = now
-    return self.written_after is not None and 0. <= now - self.written_after <= MAX_SOLUTION_AGE
+    if self.written_after is None or not 0. <= now - self.written_after <= MAX_SOLUTION_AGE:
+      return 0.
+    return self.written_after + MAX_SOLUTION_AGE
 
 
 def gps_is_live(sm, now: float) -> bool:
@@ -119,14 +134,17 @@ def gps_is_live(sm, now: float) -> bool:
   return live and 0. <= age <= MAX_GPS_AGE
 
 
-def current_solution(bridge, now: float | None = None) -> tuple[float, bool]:
-  """(speed limit to publish, live): the value read from the solution file with its generation, live
-  only while that generation is fresh on both clocks and the bridge's GPS is live; on any read failure
-  the bridge's own getter's value and not live."""
+def current_solution(bridge, now: float | None = None) -> tuple[float, bool, float]:
+  """(speed limit to publish, live, expiry): the value read from the solution file with its
+  generation, live only while that generation is fresh on both clocks and the bridge's GPS is live,
+  and the monotonic time it stays fresh until (0. when not live); on any read failure the bridge's
+  own getter's value, not live, 0."""
   now = time.monotonic() if now is None else now
   try:
     value, generation = read_solution(bridge.mem_params)
-    fresh = bridge.solution_watch.observe(generation, now) and written_recently(generation)
+    expiry = bridge.solution_watch.observe(generation, now)
+    fresh = expiry > 0. and written_recently(generation)
   except (AttributeError, OSError, ValueError):
-    return bridge.get_current_speed_limit(), False
-  return value, fresh and gps_is_live(bridge.sm, now)
+    return bridge.get_current_speed_limit(), False, 0.
+  live = fresh and gps_is_live(bridge.sm, now)
+  return value, live, expiry if live else 0.

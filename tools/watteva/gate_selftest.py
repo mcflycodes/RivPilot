@@ -25,6 +25,7 @@ UPSTREAM_SLA_TEST = "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/tes
 SLA_HELPERS = "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/helpers.py"
 SLA_MODULE = "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_assist.py"
 PLANNER_TEST = "openpilot/sunnypilot/selfdrive/controls/lib/tests/test_longitudinal_planner_sp_targets.py"
+SOLUTION_FRESHNESS = "openpilot/sunnypilot/mapd/live_map_data/solution_freshness.py"
 
 
 SKIP_ALL_CONFTEST = """import pytest
@@ -398,6 +399,16 @@ def revert_sla_rearm(tree):
        branch + "\n          pass\n")
 
 
+def reintroduce_read_stat_race(tree):
+  """Date the solution by the pathname's identity again, after the bytes were read from the descriptor: a
+  rename landing in between certifies the old payload with the new file's freshness (Review replacement race).
+  No upstream test touches the bridge's freshness, so only the fork's oracle can catch it."""
+  read = "    value, generation = read_solution(bridge.mem_params)\n"
+  edit(tree, SOLUTION_FRESHNESS, read,
+       read + "    st = os.stat(bridge.mem_params.get_param_path(SOLUTION_KEY))  # (fault) the pathname, not the descriptor\n"
+       + "    generation = (st.st_dev, st.st_ino, st.st_mtime_ns)\n")
+
+
 # (name, gate, fault, text the gate's problems must contain)
 CASES = [
   ("renamed patch test file", "patches",
@@ -441,6 +452,7 @@ CASES = [
   # a patch no upstream test contradicts (sla-rearm): the upstream gate still passes with it gone,
   # so only the fork's own test can catch it
   ("lost patch that no upstream test notices", "patches", revert_sla_rearm, "required patch test failed"),
+  ("read/stat race back in the bridge", "patches", reintroduce_read_stat_race, "required patch test failed"),
   ("new assertion failure in a passing upstream test", "upstream",
    lambda t: first_statement(t, MONITORING_TEST, "  def test_fully_aware_driver(self):\n", "    assert False, 'selftest'\n"),
    "NEW FAILURE"),
