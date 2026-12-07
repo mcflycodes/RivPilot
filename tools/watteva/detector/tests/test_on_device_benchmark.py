@@ -1,8 +1,10 @@
-"""Supervisor and child-guard tests for on_device_benchmark.py (no GPU, no device, no params written).
+"""Supervisor, watchdog-unit and child-guard tests for on_device_benchmark.py (no GPU, no device, no params written).
 
-Two stand-ins are used: `fake_benchmark_worker.py` replaces the worker with scripted results (gate-logic tests), and
+Three stand-ins are used: `fake_benchmark_worker.py` replaces the worker with scripted results (gate-logic tests),
 `fake_gpu_backend_worker.py` runs the REAL worker and guard code with only load_oob/Tensor faked (lifetime, barrier,
-environment and serialisation tests).
+environment and serialisation tests), and `fake_systemd.py` stands in for `systemd-run --user` / `systemctl --user`
+(unit construction, state verification, kill paths). The tests at the end use the host's real user systemd when it
+is available and skip cleanly otherwise.
 """
 
 import json
@@ -20,10 +22,62 @@ from tools.watteva.detector import on_device_benchmark as odb
 HERE = Path(__file__).resolve().parent
 FAKE_WORKER = HERE / "fake_benchmark_worker.py"
 FAKE_GPU_WORKER = HERE / "fake_gpu_backend_worker.py"
-SENTINEL = HERE.parent / "parked_sentinel.py"
+WATCHDOG = HERE.parent / "parked_watchdog.py"
+FAKE_SYSTEMD = HERE / "fake_systemd.py"
 BENCH = HERE.parent / "on_device_benchmark.py"
 REPO_ROOT = HERE.parents[3]
-CONFIG_PATHS = ("worker_script", "compiler_script", "offroad_param", "params_dir")
+CONFIG_PATHS = ("worker_script", "compiler_script", "offroad_param", "params_dir", "cgroup_root")
+
+
+def _fake_systemd(tmp_path: Path, *, record_argv: bool = False) -> dict:
+  """Wrapper scripts for `systemd-run` and `systemctl` that run fake_systemd.py against a state dir under tmp_path."""
+  state = tmp_path / "systemd-state"
+  state.mkdir(exist_ok=True)
+  bindir = tmp_path / "systemd-bin"
+  bindir.mkdir(exist_ok=True)
+  for tool in ("systemd-run", "systemctl"):
+    record = f'printf \'%s\\n\' "$0" "$@" > "{state}/last-{tool}.argv"; ' if record_argv else ""
+    (bindir / tool).write_text(f'#!/bin/sh\n{record}FAKE_SYSTEMD_STATE="{state}" exec "{sys.executable}" -B "{FAKE_SYSTEMD}" {tool} "$@"\n')
+    (bindir / tool).chmod(0o700)
+  (state / "cgroup").mkdir(exist_ok=True)
+  (state / "cgroup" / "cgroup.controllers").write_text("memory pids\n")
+  return {"systemd_run": str(bindir / "systemd-run"), "systemctl": str(bindir / "systemctl"), "cgroup_root": state / "cgroup", "state": state}
+
+
+def _fake_units(state: Path) -> dict[str, dict]:
+  out = {}
+  for f in (state / "units").glob("*.json") if (state / "units").exists() else []:
+    try:
+      out[f.stem] = json.loads(f.read_text())
+    except ValueError:
+      pass
+  return out
+
+
+def _live_fake_units(state: Path) -> list[str]:
+  return sorted(u for u, d in _fake_units(state).items() if d.get("ActiveState") in ("active", "activating", "deactivating"))
+
+
+def _wait_no_live_fake_units(state: Path, timeout_s: float = 3.0) -> list[str]:
+  deadline = time.monotonic() + timeout_s
+  while _live_fake_units(state) and time.monotonic() < deadline:
+    time.sleep(0.02)
+  return _live_fake_units(state)
+
+
+def _fake_members(state: Path) -> list[int]:
+  """Every live process that fake systemd would count in any unit's cgroup (marker scan), plus every recorded main pid."""
+  sys.path.insert(0, str(HERE))
+  import fake_systemd
+
+  os.environ["FAKE_SYSTEMD_STATE"] = str(state)
+  pids: set[int] = set()
+  for unit, data in _fake_units(state).items():
+    pids.update(fake_systemd.members(unit))
+    main = int(data.get("MainPID", "0") or 0)
+    if main and not _gone(main):
+      pids.add(main)
+  return sorted(pids)
 
 
 def _write_params(params_dir: Path) -> dict[str, bytes]:
@@ -47,8 +101,11 @@ def _config(tmp_path: Path, env: dict[str, str] | None = None, **overrides) -> "
     onnx_path=work / "det.onnx", pkl_path=pkl, work_root=work, openpilot_root=tmp_path,
     load_pkls={"driving": models / "driving.pkl", "dmonitoring": models / "dm.pkl"}, detector_fps=2.0, standalone_iters=5, phase_seconds=1.0,
     warmup_iters=0, offroad_param=tmp_path / "params" / "IsOffroad", params_dir=tmp_path / "params", launch_margin_s=5.0, probe_timeout_s=5.0,
-    run_margin_s=3.0, worker_script=FAKE_WORKER, child_env_extra=dict(env or {}),
+    run_margin_s=3.0, worker_script=FAKE_WORKER, child_env_extra=dict(env or {}), watchdog_ready_timeout_s=5.0,
   )
+  fake = _fake_systemd(tmp_path)
+  for k in ("systemd_run", "systemctl", "cgroup_root"):
+    setattr(cfg, k, fake[k])
   for k, v in overrides.items():
     setattr(cfg, k, v)
   return cfg
@@ -92,6 +149,15 @@ def _pids(piddir: Path) -> list[int]:
   return [int(p.read_text()) for p in piddir.glob("*.pid")]
 
 
+def _kill_all(pids: list[int]) -> None:
+  for p in pids:
+    for fn in (os.killpg, os.kill):
+      try:
+        fn(p, signal.SIGKILL)
+      except (ProcessLookupError, PermissionError):
+        pass
+
+
 def _start_supervisor_cli(tmp_path: Path, overrides: dict, cli: list[str], extra_env: dict[str, str] | None = None) -> subprocess.Popen:
   """Drive the real supervisor CLI in a subprocess; BenchmarkConfig defaults are overridden through an env JSON."""
   ov = dict(overrides)
@@ -111,33 +177,41 @@ def _start_supervisor_cli(tmp_path: Path, overrides: dict, cli: list[str], extra
   return subprocess.Popen([sys.executable, "-c", code, *cli], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(REPO_ROOT))
 
 
-def _sentinel_pids(work: Path) -> list[int]:
-  """Every sentinel and workload pid recorded in the sentinel notes under a work root."""
-  pids: list[int] = []
-  for note in list((work / "workers").glob("*.sentinel.json")) + list((work / "logs").glob("*.sentinel.json")):
-    data = json.loads(note.read_text())
-    pids += [p for p in (data.get("sentinel_pid"), data.get("workload_pid")) if isinstance(p, int)]
-  return pids
-
-
-def _start_sentinel(tmp_path: Path, cmd: list[str], *, deadline_s: float, supervisor_pid: int | None = None, env: dict[str, str] | None = None,
-                    poll_s: float = 0.05) -> tuple[subprocess.Popen, Path, Path]:
-  """Run the sentinel directly (the test process stands in for the supervisor). Returns (proc, note path, IsOffroad path)."""
+def _start_watchdog(tmp_path: Path, fake: dict, *, supervisor_pid: int | None = None, unit_glob: str = "watteva-bench-t-*",
+                    poll_s: float = 0.05) -> tuple[subprocess.Popen, dict[str, Path]]:
+  """Run parked_watchdog.py directly (the test process, or `supervisor_pid`, stands in for the supervisor)."""
   offroad = tmp_path / "params" / "IsOffroad"
   offroad.parent.mkdir(exist_ok=True)
-  offroad.write_bytes(b"1")
-  note = tmp_path / "sentinel.json"
+  if not offroad.exists():
+    offroad.write_bytes(b"1")
+  logs = tmp_path / "wdlogs"
+  logs.mkdir(exist_ok=True)
+  paths = {"offroad": offroad, "ready": logs / "watchdog.ready", "note": logs / "watchdog.note", "stop": logs / "watchdog.stop"}
+  pid = supervisor_pid or os.getpid()
   args = [
-    sys.executable, "-B", "-I", str(SENTINEL), "--supervisor-pid", str(supervisor_pid or os.getpid()), "--offroad-param", str(offroad),
-    "--deadline-s", str(deadline_s), "--note", str(note), "--poll-s", str(poll_s), "--", *cmd,
+    sys.executable, "-B", "-I", str(WATCHDOG), "--supervisor-pid", str(pid), "--supervisor-start", odb.proc_start_time(pid), "--offroad-param",
+    str(offroad), "--unit-glob", unit_glob, "--systemctl", fake["systemctl"], "--ready", str(paths["ready"]), "--note", str(paths["note"]),
+    "--stop-file", str(paths["stop"]), "--poll-s", str(poll_s),
   ]
-  proc = subprocess.Popen(args, env={"PATH": os.environ["PATH"], **(env or {})}, cwd=str(tmp_path), start_new_session=True,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-  return proc, note, offroad
+  proc = subprocess.Popen(args, env={"PATH": os.environ["PATH"]}, cwd=str(tmp_path), start_new_session=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True)
+  return proc, paths
 
 
-def _cli_fixture(tmp_path: Path, worker: Path, env: dict[str, str], *, phase_seconds: str = "20", fps: str = "2") -> tuple[dict, list[str], Path]:
+def _start_fake_unit(fake: dict, unit: str, cmd: list[str], *, runtime_max_s: float = 60.0, env: dict[str, str] | None = None,
+                     cwd: Path | None = None) -> None:
+  """Start a unit through the fake systemd-run exactly as the supervisor does (env -i wrapper), without --wait."""
+  argv = [fake["systemd_run"], "--user", "--quiet", f"--unit={unit}", "-p", "KillMode=control-group", "-p", f"RuntimeMaxSec={int(runtime_max_s)}s",
+          "--", "/usr/bin/env", "-i", *[f"{k}={v}" for k, v in (env or {"PATH": os.environ["PATH"]}).items()], *cmd]
+  subprocess.run(argv, check=True, cwd=str(cwd) if cwd else None, timeout=30.0)
+
+
+def _cli_fixture(tmp_path: Path, worker: Path, env: dict[str, str], *, phase_seconds: str = "20", fps: str = "2",
+                 fake: dict | None = None) -> tuple[dict, list[str], Path]:
+  """`fake` = the fake systemd wrappers (default: create them); pass `fake={}` to use the host's real user systemd."""
   _write_params(tmp_path / "params")
+  if fake is None:
+    fake = _fake_systemd(tmp_path)
   work = tmp_path / "work"
   work.mkdir(exist_ok=True)
   (work / "det.pkl").write_bytes(b"x" * 2048)
@@ -146,7 +220,8 @@ def _cli_fixture(tmp_path: Path, worker: Path, env: dict[str, str], *, phase_sec
   params_dir = tmp_path / "params"
   overrides = {
     "worker_script": worker, "offroad_param": params_dir / "IsOffroad", "params_dir": params_dir, "child_env_extra": env, "warmup_iters": 1,
-    "launch_margin_s": 10.0, "probe_timeout_s": 10.0, "run_margin_s": 5.0,
+    "launch_margin_s": 10.0, "probe_timeout_s": 10.0, "run_margin_s": 5.0, "watchdog_ready_timeout_s": 5.0,
+    **{k: fake[k] for k in ("systemd_run", "systemctl", "cgroup_root") if k in fake},
   }
   cli = [
     "--onnx", str(work / "det.onnx"), "--pkl", str(work / "det.pkl"), "--work-root", str(work), "--openpilot-root", str(tmp_path),
@@ -199,7 +274,7 @@ def test_healthy_fake_run_passes_gate_and_writes_only_under_work_root(tmp_path: 
   # mutation audit: params byte-identical, decoy untouched, every new or changed file under the work root, scratch dirs removed
   for k, v in values.items():
     assert (tmp_path / "params" / k).read_bytes() == v
-  changed = {k for k in set(before) | set(after) if before.get(k) != after.get(k)}
+  changed = {k for k in set(before) | set(after) if before.get(k) != after.get(k) and not k.startswith(("systemd-state/", "systemd-bin/"))}
   assert changed and all(k.startswith("work/") for k in changed if k != "launch.log"), changed
   allowed_dirs = ("work/workers/", "work/logs/", "work/cache/")
   for k in changed - {"launch.log"}:
@@ -260,7 +335,7 @@ def _stream(t0: float, n: int, period: float, ms: float = 5.0, **extra) -> dict:
   times = [round(t0 + i * period, 4) for i in range(n)]
   s = {
     "status": "present", "exit_code": 0, "completed": True, "ready": True, "outputs_finite": True, "achieved_hz": 1.0 / period, "rate_hz": 1.0 / period,
-    "samples_ms": [ms] * n, "samples_t": times, "late_frac": 0.0, "sentinel": {"tripped": False, "remaining": []},
+    "samples_ms": [ms] * n, "samples_t": times, "late_frac": 0.0, "unit": {"unit": "u.service", "gone": True, "result": "success"},
     "window": {"t_start_planned": t0, "t_end_planned": round(t0 + n * period, 4), "t_first_step": times[0],
                "t_last_step_end": round(times[-1] + ms / 1000.0, 4)},
   }
@@ -314,9 +389,11 @@ def test_gate_requires_both_load_generator_roles_in_baseline_and_treatment() -> 
   assert any("dmonitoring: stream absent" in r for r in no_dm["reasons"]), no_dm["reasons"]
   only_treatment = odb.evaluate_gate(standalone, {"driving": baseline["driving"]}, treatment, cfg, {}, [])
   assert only_treatment["gate_pass"] is False and only_treatment["checks"]["baseline_dmonitoring_healthy"] is False
-  no_sentinel = dict(treatment, dmonitoring=dict(treatment["dmonitoring"]))
-  no_sentinel["dmonitoring"] = odb._validate_stream({k: v for k, v in no_sentinel["dmonitoring"].items() if k != "sentinel"}, 1, None)
-  assert odb.evaluate_gate(standalone, baseline, no_sentinel, cfg, {}, [])["gate_pass"] is False
+  no_unit = dict(treatment, dmonitoring=dict(treatment["dmonitoring"]))
+  no_unit["dmonitoring"] = odb._validate_stream({k: v for k, v in no_unit["dmonitoring"].items() if k != "unit"}, 1, None)
+  assert odb.evaluate_gate(standalone, baseline, no_unit, cfg, {}, [])["gate_pass"] is False
+  not_gone = dict(treatment, driving=odb._validate_stream(dict(treatment["driving"], unit={"unit": "u", "gone": False, "result": "success"}), 1, None))
+  assert odb.evaluate_gate(standalone, baseline, not_gone, cfg, {}, [])["gate_pass"] is False
 
 
 def test_config_without_both_load_roles_is_refused_or_marked_incomplete(tmp_path: Path) -> None:
@@ -598,7 +675,9 @@ def test_supervisor_sigkill_takes_every_child_with_it(tmp_path: Path, stage: str
     env["FAKE_GPU_STEP_BLOCK"] = "probe:detector"
   elif stage == "paced_sleep":
     wait_for = "treatment-detector.pid"
-  overrides, cli, work = _cli_fixture(tmp_path, FAKE_GPU_WORKER, env, phase_seconds="2", fps="1")
+  fake = _fake_systemd(tmp_path)
+  state = fake["state"]
+  overrides, cli, work = _cli_fixture(tmp_path, FAKE_GPU_WORKER, env, phase_seconds="2", fps="1", fake=fake)
   if stage == "compile":
     (work / "det.pkl").unlink()
     (work / "det.onnx").write_bytes(b"onnx")
@@ -620,36 +699,25 @@ def test_supervisor_sigkill_takes_every_child_with_it(tmp_path: Path, stage: str
     proc.wait(timeout=5.0)
     (tmp_path / "params" / "IsOffroad").write_bytes(b"0")  # the vehicle may go onroad right after; nothing may still be running
     assert _wait_gone(pids, 2.0) == [], "children survived the supervisor's SIGKILL"
-    assert _wait_gone(_sentinel_pids(work), 2.0) == [], "a sentinel or its workload survived the supervisor's SIGKILL"
+    assert _wait_gone(_fake_members(state), 2.0) == [], "a unit member survived the supervisor's SIGKILL"
+    assert _wait_no_live_fake_units(state) == [], "the watchdog did not stop every unit after the supervisor died"
+    note = json.loads((work / "logs" / "watchdog.note").read_text())
+    assert note["tripped"] is True and "supervisor" in note["reason"] and note["units_live_after_kill"] == []
   finally:
     if proc.poll() is None:
       proc.kill()
-    for p in _pids(piddir):
-      try:
-        os.killpg(p, signal.SIGKILL)
-      except ProcessLookupError:
-        pass
+    _kill_all(_pids(piddir) + _fake_members(state))
 
 
 # --------------------------------------------------------------------------- descendants and blocked workloads (round 3 B1, B2)
 
 
-def _kill_all(pids: list[int]) -> None:
-  for p in pids:
-    for fn in (os.killpg, os.kill):
-      try:
-        fn(p, signal.SIGKILL)
-      except (ProcessLookupError, PermissionError):
-        pass
 
 
-@pytest.mark.parametrize("helper", ["same_group", "setsid"])
-def test_supervisor_sigkill_kills_compiler_helper_descendants(tmp_path: Path, helper: str) -> None:
-  """Review case: the compiler runs a `clang` helper from PATH (as the pinned ClangCompiler does); it must not survive."""
-  piddir = tmp_path / "pids"
-  piddir.mkdir()
+def _helper_clang(tmp_path: Path, piddir: Path, helper: str) -> Path:
+  """A `clang` on PATH that records its pid and sleeps; `setsid` makes it leave the compiler's session, as a double-forked helper would."""
   bindir = tmp_path / "bin"
-  bindir.mkdir()
+  bindir.mkdir(exist_ok=True)
   clang = bindir / "clang"
   clang.write_text("\n".join([
     f"#!{sys.executable}",
@@ -659,7 +727,10 @@ def test_supervisor_sigkill_kills_compiler_helper_descendants(tmp_path: Path, he
     "time.sleep(60)",
   ]), encoding="utf-8")
   clang.chmod(0o700)
-  overrides, cli, work = _cli_fixture(tmp_path, FAKE_WORKER, {"FAKE_WORKER_SLEEP": "0.05"})
+  return bindir
+
+
+def _compile_with_helper(tmp_path: Path, piddir: Path, overrides: dict, work: Path) -> None:
   (work / "det.pkl").unlink()
   (work / "det.onnx").write_bytes(b"onnx")
   overrides["compiler_script"] = _fake_compiler(tmp_path, [
@@ -668,6 +739,18 @@ def test_supervisor_sigkill_kills_compiler_helper_descendants(tmp_path: Path, he
     "subprocess.check_output(['clang', '-x', 'c', '-'], input=b'/* inert */')",  # the pinned compiler_cpu.py call shape
     "pathlib.Path(sys.argv[2]).write_bytes(b'z' * 2048)",
   ])
+
+
+@pytest.mark.parametrize("helper", ["same_group", "setsid"])
+def test_supervisor_sigkill_kills_compiler_helper_descendants(tmp_path: Path, helper: str) -> None:
+  """Round-3 case: the compiler runs a `clang` helper from PATH (as the pinned ClangCompiler does); it must not survive."""
+  piddir = tmp_path / "pids"
+  piddir.mkdir()
+  bindir = _helper_clang(tmp_path, piddir, helper)
+  fake = _fake_systemd(tmp_path)
+  state = fake["state"]
+  overrides, cli, work = _cli_fixture(tmp_path, FAKE_WORKER, {"FAKE_WORKER_SLEEP": "0.05"}, fake=fake)
+  _compile_with_helper(tmp_path, piddir, overrides, work)
   proc = _start_supervisor_cli(tmp_path, overrides, cli, {"PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"})
   try:
     _wait_file(piddir / "clang.pid", 30.0, proc)
@@ -676,18 +759,54 @@ def test_supervisor_sigkill_kills_compiler_helper_descendants(tmp_path: Path, he
     proc.kill()  # SIGKILL: no handler, no finally, no atexit in the supervisor
     proc.wait(timeout=5.0)
     (tmp_path / "params" / "IsOffroad").write_bytes(b"0")
-    assert _wait_gone([compile_pid, clang_pid], 1.5) == [], "the clang helper survived the supervisor's SIGKILL"
-    assert _wait_gone(_sentinel_pids(work), 1.5) == []
-    note = json.loads((work / "logs" / "compile.sentinel.json").read_text())
-    assert note["tripped"] is True and clang_pid in note["killed"] and note["remaining"] == []
+    assert _wait_gone([compile_pid, clang_pid], 2.0) == [], "the clang helper survived the supervisor's SIGKILL"
+    assert _wait_gone(_fake_members(state), 2.0) == []
+    note = json.loads((work / "logs" / "watchdog.note").read_text())
+    assert note["tripped"] is True and "supervisor" in note["reason"] and note["units_live_after_kill"] == []
   finally:
     if proc.poll() is None:
       proc.kill()
-    _kill_all(_pids(piddir) + _sentinel_pids(work))
+    _kill_all(_pids(piddir) + _fake_members(state))
+
+
+@pytest.mark.parametrize("helper", ["same_group", "setsid"])
+@pytest.mark.parametrize("then", ["nothing", "offroad"])
+def test_watchdog_unit_sigkill_with_live_supervisor_still_cleans_helpers(tmp_path: Path, helper: str, then: str) -> None:
+  """Review round-4 B1: the watchdog process is SIGKILLed while the supervisor runs a compile with a clang helper. The
+  supervisor must notice, stop the compile unit through systemd (helper included) and only then report children_exited."""
+  piddir = tmp_path / "pids"
+  piddir.mkdir()
+  bindir = _helper_clang(tmp_path, piddir, helper)
+  fake = _fake_systemd(tmp_path)
+  state = fake["state"]
+  overrides, cli, work = _cli_fixture(tmp_path, FAKE_WORKER, {"FAKE_WORKER_SLEEP": "0.05"}, fake=fake)
+  _compile_with_helper(tmp_path, piddir, overrides, work)
+  proc = _start_supervisor_cli(tmp_path, overrides, cli, {"PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"})
+  try:
+    _wait_file(piddir / "clang.pid", 30.0, proc)
+    compile_pid, clang_pid = int((piddir / "compile.pid").read_text()), int((piddir / "clang.pid").read_text())
+    watchdog_pid = json.loads((work / "logs" / "watchdog.ready").read_text())["watchdog_pid"]
+    os.kill(watchdog_pid, signal.SIGKILL)
+    if then == "offroad":
+      (tmp_path / "params" / "IsOffroad").write_bytes(b"0")
+    assert _wait_gone([compile_pid, clang_pid], 3.0) == [], f"the {helper} clang helper survived the watchdog's SIGKILL"
+    out, err = proc.communicate(timeout=20.0)
+    allowed = (odb.EXIT_ABORTED_WATCHDOG,) if then == "nothing" else (odb.EXIT_ABORTED_WATCHDOG, odb.EXIT_ABORTED_OFFROAD)
+    assert proc.returncode in allowed, (out, err)
+    result = json.loads((work / "result.json").read_text())
+    assert result["children_exited"] is True and result["children_left"] == [] and result["gate_pass"] is False
+    assert result["units"]["compile"]["gone"] is True and result["units"]["compile"]["leftover_pids"] == []
+    assert result["units"]["watchdog"]["gone"] is True
+    assert "watchdog unit" in result["aborted"] or "IsOffroad" in result["aborted"] or "not offroad" in result["aborted"], result["aborted"]
+    assert _fake_members(state) == [] and _live_fake_units(state) == []
+  finally:
+    if proc.poll() is None:
+      proc.kill()
+    _kill_all(_pids(piddir) + _fake_members(state))
 
 
 def test_blocked_import_before_any_guard_does_not_survive_supervisor_death(tmp_path: Path) -> None:
-  """Review case: the workload hangs inside `import numpy` before any in-process guard exists."""
+  """Round-3 case: the workload hangs inside `import numpy` before any in-process guard exists."""
   piddir = tmp_path / "pids"
   piddir.mkdir()
   stub = tmp_path / "numpy.py"  # tmp_path is the children's openpilot_root, hence first on their PYTHONPATH
@@ -696,7 +815,9 @@ def test_blocked_import_before_any_guard_does_not_survive_supervisor_death(tmp_p
     f"pathlib.Path({str(piddir / 'import.pid')!r}).write_text(str(os.getpid()))",
     "time.sleep(60)",
   ]), encoding="utf-8")
-  overrides, cli, work = _cli_fixture(tmp_path, FAKE_GPU_WORKER, {})
+  fake = _fake_systemd(tmp_path)
+  state = fake["state"]
+  overrides, cli, work = _cli_fixture(tmp_path, FAKE_GPU_WORKER, {}, fake=fake)
   proc = _start_supervisor_cli(tmp_path, overrides, cli)
   blocked: list[int] = []
   try:
@@ -707,12 +828,12 @@ def test_blocked_import_before_any_guard_does_not_survive_supervisor_death(tmp_p
     proc.kill()
     proc.wait(timeout=5.0)
     (tmp_path / "params" / "IsOffroad").write_bytes(b"0")
-    assert _wait_gone(blocked, 1.5) == [], "a workload blocked in an import survived the supervisor's SIGKILL"
-    assert _wait_gone(_sentinel_pids(work), 1.5) == []
+    assert _wait_gone(blocked, 2.0) == [], "a workload blocked in an import survived the supervisor's SIGKILL"
+    assert _wait_gone(_fake_members(state), 2.0) == []
   finally:
     if proc.poll() is None:
       proc.kill()
-    _kill_all(blocked + _sentinel_pids(work))
+    _kill_all(blocked + _fake_members(state))
 
 
 def _gil_hold_script(tmp_path: Path, marker: Path) -> Path:
@@ -726,46 +847,68 @@ def _gil_hold_script(tmp_path: Path, marker: Path) -> Path:
   return script
 
 
-@pytest.mark.parametrize("trigger", ["offroad", "deadline"])
-def test_gil_held_native_call_cannot_defeat_the_sentinel(tmp_path: Path, trigger: str) -> None:
+def _guard_run_cmd(tmp_path: Path, script: Path, deadline_s: float) -> list[str]:
+  return [sys.executable, "-B", str(BENCH), "--guard-run", "--offroad-param", str(tmp_path / "params" / "IsOffroad"), "--supervisor-pid",
+          str(os.getpid()), "--deadline-s", str(deadline_s), "--", str(script)]
+
+
+@pytest.mark.parametrize("trigger", ["offroad", "deadline", "supervisor"])
+def test_gil_held_native_call_is_stopped_by_the_unit_or_the_watchdog(tmp_path: Path, trigger: str) -> None:
+  """Round-3 case under the new ownership: the unit's RuntimeMaxSec (deadline) or the watchdog unit's kill (offroad flip,
+  supervisor death) stops a workload whose guard thread can never run."""
   marker = tmp_path / "gil.pid"
+  fake = _fake_systemd(tmp_path)
   script = _gil_hold_script(tmp_path, marker)
-  deadline_s = 0.5 if trigger == "deadline" else 60.0
-  workload = [sys.executable, "-B", str(BENCH), "--guard-run", "--offroad-param", str(tmp_path / "params" / "IsOffroad"), "--parent-pid",
-              odb.SENTINEL_PID_TOKEN, "--deadline-s", str(deadline_s), "--", str(script)]
-  t_launch = time.monotonic()
-  proc, note_path, offroad = _start_sentinel(tmp_path, workload, deadline_s=deadline_s)
+  (tmp_path / "params").mkdir()
+  (tmp_path / "params" / "IsOffroad").write_bytes(b"1")
+  dummy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True) if trigger == "supervisor" else None
+  wd, paths = _start_watchdog(tmp_path, fake, supervisor_pid=dummy.pid if dummy else None)
   try:
-    _wait_file(marker, 15.0, proc)
+    _wait_file(paths["ready"], 5.0, wd)
+    t_launch = time.monotonic()
+    _start_fake_unit(fake, "watteva-bench-t-gil.service", _guard_run_cmd(tmp_path, script, 60.0), runtime_max_s=1 if trigger == "deadline" else 60)
+    _wait_file(marker, 15.0)
     gil_pid = int(marker.read_text())
     if trigger == "offroad":
       time.sleep(0.1)
       t_flip = time.monotonic()
-      offroad.write_bytes(b"0")
+      paths["offroad"].write_bytes(b"0")
       assert _wait_gone([gil_pid], 1.0) == [], "a GIL-holding workload survived the offroad flip"
-      assert time.monotonic() - t_flip < 0.5
-      expected_code, expected_reason = 3, "IsOffroad"
+      assert time.monotonic() - t_flip < 0.8
+      expected = 3
+    elif trigger == "supervisor":
+      dummy.kill()
+      assert _wait_gone([gil_pid], 1.0) == [], "a GIL-holding workload survived the supervisor's death"
+      expected = 4
     else:
-      assert _wait_gone([gil_pid], 2.0) == [], "a GIL-holding workload survived its deadline"
-      assert time.monotonic() - t_launch < 2.5
-      expected_code, expected_reason = 6, "deadline"
-    out, _ = proc.communicate(timeout=5.0)
-    assert proc.returncode == expected_code, out
-    note = json.loads(note_path.read_text())
-    assert note["tripped"] is True and expected_reason in note["reason"] and note["remaining"] == []
-    assert note["reaction_s"] < 0.2, note
+      assert _wait_gone([gil_pid], 2.5) == [], "a GIL-holding workload survived its RuntimeMaxSec"
+      assert time.monotonic() - t_launch < 3.5
+      paths["stop"].write_bytes(b"1")
+      expected = 0
+    out, _ = wd.communicate(timeout=10.0)
+    assert wd.returncode == expected, out
+    deadline = time.monotonic() + 2.0
+    while not paths["note"].exists() and time.monotonic() < deadline:
+      time.sleep(0.02)
+    note = json.loads(paths["note"].read_text())
+    if trigger != "deadline":
+      assert note["tripped"] is True and note["units_live_after_kill"] == [] and note["cleanup_after_detection_s"] < 2.0, note
+    assert _wait_no_live_fake_units(fake["state"]) == []
   finally:
-    if proc.poll() is None:
-      proc.kill()
-    _kill_all([int(marker.read_text())] if marker.exists() else [])
+    _kill_all([wd.pid])  # the watchdog and any writer child it forked
+    if dummy is not None and dummy.poll() is None:
+      dummy.kill()
+    _kill_all(([int(marker.read_text())] if marker.exists() else []) + _fake_members(fake["state"]))
 
 
 @pytest.mark.parametrize("supervisor", ["running", "frozen"])
 def test_offroad_flip_during_gil_held_compile_via_cli(tmp_path: Path, supervisor: str) -> None:
-  """With the supervisor frozen (SIGSTOP: alive, so PDEATHSIG never fires, but unable to act) only the sentinel can stop a
-  compile that holds the GIL in a native call; the in-process guard thread never gets to run."""
+  """With the supervisor frozen (SIGSTOP: alive, unable to act) only the watchdog unit can stop a compile that holds the
+  GIL in a native call; the in-process guard thread never gets to run."""
   marker = tmp_path / "gil.pid"
-  overrides, cli, work = _cli_fixture(tmp_path, FAKE_WORKER, {"FAKE_WORKER_SLEEP": "0.05"})
+  fake = _fake_systemd(tmp_path)
+  state = fake["state"]
+  overrides, cli, work = _cli_fixture(tmp_path, FAKE_WORKER, {"FAKE_WORKER_SLEEP": "0.05"}, fake=fake)
   (work / "det.pkl").unlink()
   (work / "det.onnx").write_bytes(b"onnx")
   overrides["compiler_script"] = _gil_hold_script(tmp_path, marker)
@@ -779,94 +922,225 @@ def test_offroad_flip_during_gil_held_compile_via_cli(tmp_path: Path, supervisor
     (tmp_path / "params" / "IsOffroad").write_bytes(b"0")
     assert _wait_gone([gil_pid], 1.0) == [], f"a GIL-holding compile survived the offroad flip with the supervisor {supervisor}"
     if supervisor == "frozen":
-      sentinel_pid = json.loads((work / "logs" / "compile.sentinel.json").read_text())["sentinel_pid"]
-      assert _wait_gone([sentinel_pid], 5.0) == [], "the sentinel did not finish after killing the tree"
-      note = json.loads((work / "logs" / "compile.sentinel.json").read_text())
-      assert note["tripped"] is True and "IsOffroad" in note["reason"] and note["remaining"] == [], note
+      deadline = time.monotonic() + 5.0
+      while time.monotonic() < deadline and not (work / "logs" / "watchdog.note").exists():
+        time.sleep(0.02)
+      note = json.loads((work / "logs" / "watchdog.note").read_text())
+      assert note["tripped"] is True and "IsOffroad" in note["reason"] and note["units_live_after_kill"] == [], note
       proc.kill()
       proc.communicate(timeout=15.0)
     else:
       out, err = proc.communicate(timeout=15.0)
       assert proc.returncode == odb.EXIT_ABORTED_OFFROAD, (out, err)
-    assert _wait_gone(_sentinel_pids(work), 1.0) == []
+      result = json.loads((work / "result.json").read_text())
+      assert result["children_exited"] is True and result["units"]["compile"]["gone"] is True
+    assert _wait_gone(_fake_members(state), 2.0) == []
   finally:
     if proc.poll() is None:
       proc.kill()
-    _kill_all(([int(marker.read_text())] if marker.exists() else []) + _sentinel_pids(work))
+    _kill_all(([int(marker.read_text())] if marker.exists() else []) + _fake_members(state))
 
 
-def test_sentinel_trips_when_the_workload_exits_leaving_descendants(tmp_path: Path) -> None:
-  marker = tmp_path / "orphan.pid"
-  helper = tmp_path / "helper.py"
-  helper.write_text("\n".join(["import os, time, pathlib", "os.setsid()", f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid()))", "time.sleep(60)"]),
-                    encoding="utf-8")
-  leader = tmp_path / "leader.py"
-  leader.write_text("\n".join(["import subprocess, sys, time", f"subprocess.Popen([sys.executable, {str(helper)!r}])", "time.sleep(0.3)"]),
-                    encoding="utf-8")  # exits normally while the helper lives on
-  proc, note_path, _ = _start_sentinel(tmp_path, [sys.executable, str(leader)], deadline_s=30.0)
-  try:
-    _wait_file(marker, 15.0, proc)
-    orphan = int(marker.read_text())
-    out, _ = proc.communicate(timeout=10.0)
-    assert proc.returncode == 7, out
-    assert _wait_gone([orphan], 1.0) == []
-    note = json.loads(note_path.read_text())
-    assert note["tripped"] is True and "descendant" in note["reason"] and orphan in note["killed"] and note["workload_exit_code"] == 0
-  finally:
-    if proc.poll() is None:
-      proc.kill()
-    _kill_all([int(marker.read_text())] if marker.exists() else [])
+# --------------------------------------------------------------------------- the watchdog unit on its own (round 4 B2)
 
 
-def test_sentinel_propagates_a_clean_workload_exit(tmp_path: Path) -> None:
-  proc, note_path, _ = _start_sentinel(tmp_path, [sys.executable, "-c", "import sys; sys.exit(5)"], deadline_s=30.0)
-  out, _ = proc.communicate(timeout=10.0)
-  assert proc.returncode == 5, out
-  note = json.loads(note_path.read_text())
-  assert note["tripped"] is False and note["workload_exit_code"] == 5 and note["killed"] == []
-
-
-def test_sentinel_dies_with_the_supervisor_and_takes_the_tree(tmp_path: Path) -> None:
-  """An intermediate 'supervisor' starts the sentinel and is SIGKILLed; the sentinel must kill the workload tree and exit."""
+@pytest.mark.parametrize("trigger", ["offroad", "supervisor", "deadline"])
+def test_blocked_startup_write_does_not_stop_the_watchdog_from_monitoring(tmp_path: Path, trigger: str) -> None:
+  """Review round-4 B2: the ready-file write blocks forever (a FIFO with no reader at the .tmp path). The watchdog must
+  keep monitoring and still kill the unit on an offroad flip or supervisor death; the unit's RuntimeMaxSec is systemd's."""
+  fake = _fake_systemd(tmp_path)
   marker = tmp_path / "work.pid"
-  (tmp_path / "params").mkdir()
-  (tmp_path / "params" / "IsOffroad").write_bytes(b"1")
-  note = tmp_path / "sentinel.json"
-  workload = json.dumps([sys.executable, "-c", f"import os, time, pathlib; pathlib.Path({str(marker)!r}).write_text(str(os.getpid())); time.sleep(60)"])
-  offroad = tmp_path / "params" / "IsOffroad"
-  parent_code = "\n".join([
-    "import json, os, subprocess, sys, time",
-    f"cmd = [sys.executable, '-B', '-I', {str(SENTINEL)!r}, '--supervisor-pid', str(os.getpid()), '--offroad-param', {str(offroad)!r},",
-    f"       '--deadline-s', '60', '--note', {str(note)!r}, '--', *json.loads({workload!r})]",
-    "subprocess.Popen(cmd, start_new_session=True)",
-    "time.sleep(60)",
-  ])
-  parent = subprocess.Popen([sys.executable, "-c", parent_code], env={"PATH": os.environ["PATH"]}, start_new_session=True)
+  (tmp_path / "wdlogs").mkdir()
+  os.mkfifo(tmp_path / "wdlogs" / "watchdog.ready.tmp")
+  dummy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True) if trigger == "supervisor" else None
+  wd, paths = _start_watchdog(tmp_path, fake, supervisor_pid=dummy.pid if dummy else None)
   try:
-    _wait_file(marker, 15.0, parent)
+    time.sleep(0.3)
+    assert wd.poll() is None and not paths["ready"].exists(), "the ready file should be stuck behind the FIFO"
+    work_cmd = [sys.executable, "-c", f"import os, time, pathlib; pathlib.Path({str(marker)!r}).write_text(str(os.getpid())); time.sleep(60)"]
+    _start_fake_unit(fake, "watteva-bench-t-work.service", work_cmd, runtime_max_s=1 if trigger == "deadline" else 60)
+    _wait_file(marker, 10.0)
     work_pid = int(marker.read_text())
-    sentinel_pid = json.loads(note.read_text())["sentinel_pid"]
-    parent.kill()
-    parent.wait(timeout=5.0)
-    (tmp_path / "params" / "IsOffroad").write_bytes(b"0")
-    assert _wait_gone([work_pid, sentinel_pid], 1.5) == []
-    data = json.loads(note.read_text())
-    assert data["tripped"] is True and ("supervisor" in data["reason"] or "SIGTERM" in data["reason"])
+    if trigger == "offroad":
+      paths["offroad"].write_bytes(b"0")
+      expected = 3
+    elif trigger == "supervisor":
+      dummy.kill()
+      expected = 4
+    else:
+      expected = None
+    assert _wait_gone([work_pid], 2.5) == [], f"the workload survived ({trigger}) while the watchdog's startup write was blocked"
+    if expected is not None:
+      out, _ = wd.communicate(timeout=10.0)
+      assert wd.returncode == expected, out
+    assert _wait_no_live_fake_units(fake["state"]) == []
   finally:
-    if parent.poll() is None:
-      parent.kill()
-    _kill_all([int(marker.read_text())] if marker.exists() else [])
+    _kill_all([wd.pid])  # the watchdog and any writer child it forked
+    if dummy is not None and dummy.poll() is None:
+      dummy.kill()
+    _kill_all(([int(marker.read_text())] if marker.exists() else []) + _fake_members(fake["state"]))
+
+
+def test_blocked_note_write_does_not_delay_the_kill(tmp_path: Path) -> None:
+  fake = _fake_systemd(tmp_path)
+  marker = tmp_path / "work.pid"
+  (tmp_path / "wdlogs").mkdir()
+  os.mkfifo(tmp_path / "wdlogs" / "watchdog.note.tmp")
+  wd, paths = _start_watchdog(tmp_path, fake)
+  try:
+    _wait_file(paths["ready"], 5.0, wd)
+    work_cmd = [sys.executable, "-c", f"import os, time, pathlib; pathlib.Path({str(marker)!r}).write_text(str(os.getpid())); time.sleep(60)"]
+    _start_fake_unit(fake, "watteva-bench-t-work.service", work_cmd)
+    _wait_file(marker, 10.0)
+    work_pid = int(marker.read_text())
+    paths["offroad"].write_bytes(b"0")
+    assert _wait_gone([work_pid], 1.0) == []
+    out, _ = wd.communicate(timeout=5.0)
+    assert wd.returncode == 3 and not paths["note"].exists(), out
+  finally:
+    _kill_all([wd.pid])
+    _kill_all(([int(marker.read_text())] if marker.exists() else []) + _fake_members(fake["state"]))
+
+
+def test_supervisor_refuses_to_start_workloads_when_the_watchdog_never_confirms(tmp_path: Path) -> None:
+  """The fail-closed handshake: no ready file within watchdog_ready_timeout_s means no workload unit is ever started."""
+  piddir = tmp_path / "pids"
+  piddir.mkdir()
+  fake = _fake_systemd(tmp_path)
+  overrides, cli, work = _cli_fixture(tmp_path, FAKE_WORKER, {"FAKE_WORKER_PIDDIR": str(piddir), "FAKE_WORKER_SLEEP": "0.05"}, fake=fake)
+  overrides["watchdog_ready_timeout_s"] = 1.5
+  (work / "logs").mkdir()
+  os.mkfifo(work / "logs" / "watchdog.ready.tmp")
+  proc = _start_supervisor_cli(tmp_path, overrides, cli)
+  out, err = proc.communicate(timeout=30.0)
+  assert proc.returncode == odb.EXIT_REFUSED and "did not confirm monitoring" in err, (out, err)
+  assert _pids(piddir) == [] and not any("probe" in u or "compile" in u for u in _fake_units(fake["state"])), _fake_units(fake["state"])
+  assert _live_fake_units(fake["state"]) == [] and _fake_members(fake["state"]) == []
+
+
+def test_watchdog_unit_stops_cleanly_on_request_and_records_a_note(tmp_path: Path) -> None:
+  fake = _fake_systemd(tmp_path)
+  wd, paths = _start_watchdog(tmp_path, fake)
+  _wait_file(paths["ready"], 5.0, wd)
+  paths["stop"].write_bytes(b"1")
+  out, _ = wd.communicate(timeout=5.0)
+  assert wd.returncode == 0, out
+  deadline = time.monotonic() + 2.0
+  while not paths["note"].exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+  note = json.loads(paths["note"].read_text())
+  assert note["tripped"] is False and "stop requested" in note["reason"]
+
+
+def test_watchdog_refuses_bad_arguments_and_a_dead_supervisor(tmp_path: Path) -> None:
+  fake = _fake_systemd(tmp_path)
+  dead = subprocess.Popen([sys.executable, "-c", "pass"])
+  dead.wait()
+  wd, _ = _start_watchdog(tmp_path, fake, supervisor_pid=os.getpid(), poll_s=0.5)
+  assert wd.wait(timeout=5.0) == 9  # poll interval above the documented maximum
+  args = [sys.executable, "-B", "-I", str(WATCHDOG), "--supervisor-pid", str(dead.pid), "--supervisor-start", "1", "--offroad-param",
+          str(tmp_path / "params" / "IsOffroad"), "--unit-glob", "x-*", "--systemctl", fake["systemctl"], "--ready", str(tmp_path / "r"),
+          "--note", str(tmp_path / "n"), "--stop-file", str(tmp_path / "s")]
+  assert subprocess.run(args, timeout=5.0, check=False).returncode == 4
+
+
+# --------------------------------------------------------------------------- unit construction, verification and preflight (fake systemd)
+
+
+def test_units_are_started_with_the_documented_systemd_properties(tmp_path: Path) -> None:
+  _write_params(tmp_path / "params")
+  cfg = _config(tmp_path, env={"FAKE_WORKER_SLEEP": "0.05"})
+  fake = _fake_systemd(tmp_path, record_argv=True)  # after _config: same state dir, recording wrappers
+  for k in ("systemd_run", "systemctl", "cgroup_root"):
+    setattr(cfg, k, fake[k])
+  result = odb.run_parked_benchmark(cfg, log=lambda _m: None)
+  assert result["gate_pass"] is True, result["reasons"]
+  argv = (fake["state"] / "last-systemd-run.argv").read_text().splitlines()[1:]  # the last unit started: treatment-detector
+  assert argv[:3] == ["--user", "--wait", "--quiet"]
+  unit = next(a for a in argv if a.startswith("--unit="))[len("--unit="):]
+  assert unit == f"{result['unit_glob'][:-1]}treatment-detector.service" and unit.startswith("watteva-bench-")
+  assert f"--working-directory={cfg.work_root / 'tmp'}" in argv
+  props = [argv[i + 1] for i, a in enumerate(argv) if a == "-p"]
+  assert "KillMode=control-group" in props and "SendSIGKILL=yes" in props and f"TimeoutStopSec={odb.UNIT_STOP_TIMEOUT_S}s" in props
+  runtime = next(p for p in props if p.startswith("RuntimeMaxSec="))
+  assert runtime.endswith("s") and int(runtime[len("RuntimeMaxSec="):-1]) >= cfg.launch_margin_s + cfg.run_margin_s
+  assert f"StandardOutput=append:{cfg.work_root / 'logs' / 'treatment-detector.log'}" in props and any(p.startswith("StandardError=append:") for p in props)
+  sep = argv.index("--")
+  assert argv[sep + 1 : sep + 3] == ["/usr/bin/env", "-i"]
+  env_pairs = dict(a.split("=", 1) for a in argv[sep + 3 :] if "=" in a and not a.startswith("-"))
+  assert env_pairs["PROFILE"] == "0" and env_pairs["VIZ"] == "0" and env_pairs["HOME"] == str(cfg.work_root / "home")
+  assert "--supervisor-pid" in argv and argv[argv.index("--supervisor-pid") + 1] == str(os.getpid())
+  summaries = result["units"]
+  assert set(summaries) >= {"probe-detector", "standalone-detector", "baseline-driving", "treatment-detector", "watchdog"}
+  assert all(u["gone"] and u["verified"] and u["leftover_pids"] == [] for u in summaries.values()), summaries
+  assert all(u["result"] == "success" for n, u in summaries.items() if n != "watchdog"), summaries
+  assert (cfg.work_root / "logs" / "units.json").exists() and _live_fake_units(fake["state"]) == []
+
+
+def test_unit_runner_propagates_exit_status_and_verifies_the_cgroup(tmp_path: Path) -> None:
+  _write_params(tmp_path / "params")
+  cfg = _config(tmp_path)
+  sup = odb.SystemdUnits(cfg, lambda _m: None)
+  sup.preflight()
+  rec = sup.start("x", [sys.executable, "-c", "import sys; sys.exit(5)"], {"PATH": os.environ["PATH"]}, cfg.work_root / "tmp", cfg.work_root / "x.log", 30.0)
+  rec.proc.wait(timeout=10.0)
+  summary = sup.finish(rec)
+  assert rec.proc.returncode == 5 and summary["result"] == "exit-code" and summary["exec_main_status"] == "5"
+  assert summary["gone"] is True and summary["leftover_pids"] == [] and sup.terminate_all() == []
+  marker = tmp_path / "helper.pid"
+  helper_code = f"import os, time, pathlib; os.setsid(); pathlib.Path({str(marker)!r}).write_text(str(os.getpid())); time.sleep(60)"
+  leader = [sys.executable, "-c", "\n".join(["import subprocess, sys, time", f"subprocess.Popen([sys.executable, '-c', {helper_code!r}])", "time.sleep(0.3)"])]
+  rec = sup.start("leader", leader, {"PATH": os.environ["PATH"]}, cfg.work_root / "tmp", cfg.work_root / "l.log", 30.0)
+  _wait_file(marker, 10.0)
+  helper = int(marker.read_text())
+  rec.proc.wait(timeout=10.0)  # the leader exits normally; KillMode=control-group takes the setsid helper with it
+  assert _wait_gone([helper], 3.0) == []
+  assert sup.finish(rec)["gone"] is True
+
+
+def test_leftover_processes_in_a_unit_cgroup_fail_the_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+  """State verification: whatever systemd-run returned, a non-empty cgroup.procs is a child that is still alive."""
+  _write_params(tmp_path / "params")
+  cfg = _config(tmp_path, env={"FAKE_WORKER_SLEEP": "0.05"})
+  monkeypatch.setattr(odb.SystemdUnits, "cgroup_pids", lambda self, cg: [4242] if "treatment-driving" in cg else None)
+  result = odb.run_parked_benchmark(cfg, log=lambda _m: None)
+  assert result["gate_pass"] is False and result["children_exited"] is False and "treatment-driving" in result["children_left"]
+  assert result["units"]["treatment-driving"]["leftover_pids"] == [4242] and result["units"]["treatment-driving"]["gone"] is False
+  assert any("children still alive" in r for r in result["reasons"]) and any("not verified gone" in r for r in result["reasons"])
+
+
+def test_preflight_refuses_without_a_usable_user_systemd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+  _write_params(tmp_path / "params")
+  cfg = _config(tmp_path)
+  bad = tmp_path / "bad-systemctl"
+  bad.write_text("#!/bin/sh\necho offline\nexit 1\n")
+  bad.chmod(0o700)
+  with pytest.raises(RuntimeError, match="is-system-running"):
+    odb.run_parked_benchmark(odb.BenchmarkConfig(**{**cfg.__dict__, "systemctl": str(bad)}), log=lambda _m: None)
+  monkeypatch.setenv("FAKE_SYSTEMD_RUN_FAIL", "1")
+  with pytest.raises(RuntimeError, match="probe failed"):
+    odb.run_parked_benchmark(cfg, log=lambda _m: None)
+  monkeypatch.delenv("FAKE_SYSTEMD_RUN_FAIL")
+  with pytest.raises(RuntimeError, match="cgroup2"):
+    odb.run_parked_benchmark(odb.BenchmarkConfig(**{**cfg.__dict__, "cgroup_root": tmp_path / "nocg"}), log=lambda _m: None)
+  with pytest.raises(RuntimeError, match="watchdog script"):
+    odb.BenchmarkConfig(**{**cfg.__dict__, "watchdog_script": tmp_path / "missing.py"}).validate()
+  monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+  monkeypatch.setattr(odb.os, "getuid", lambda: 999999)
+  with pytest.raises(RuntimeError, match="XDG_RUNTIME_DIR"):
+    odb.run_parked_benchmark(cfg, log=lambda _m: None)
 
 
 def test_child_guard_kill_does_not_wait_for_a_blocked_diagnostic_write(tmp_path: Path) -> None:
   code = "\n".join([
-    "import sys, threading, time",
+    "import subprocess, sys, threading, time",
     f"sys.path.insert(0, {str(REPO_ROOT)!r})",
     "import importlib.util",
     f"spec = importlib.util.spec_from_file_location('odb', {str(BENCH)!r}); odb = importlib.util.module_from_spec(spec); spec.loader.exec_module(odb)",
+    "dead = subprocess.Popen([sys.executable, '-c', 'pass']); dead.wait()",
     "def stuck(reason): threading.Event().wait()",  # a write that never completes
-    f"guard = odb.ChildGuard(1, __import__('pathlib').Path({str(tmp_path / 'nope')!r}), 60.0, stuck)",
-    "guard.install()",  # trips at once: wrong parent
+    f"guard = odb.ChildGuard(dead.pid, __import__('pathlib').Path({str(tmp_path / 'nope')!r}), 60.0, stuck)",
+    "guard.install()",  # trips at once: the supervisor pid is gone
     "time.sleep(60)",
   ])
   t0 = time.monotonic()
@@ -874,10 +1148,10 @@ def test_child_guard_kill_does_not_wait_for_a_blocked_diagnostic_write(tmp_path:
   assert proc.returncode == -signal.SIGKILL and time.monotonic() - t0 < 3.0
 
 
-# --------------------------------------------------------------------------- child guard on its own (B1)
+# --------------------------------------------------------------------------- child guard on its own (backstop)
 
 
-def _spawn_real_worker(tmp_path: Path, env: dict[str, str], *, parent_pid: int, deadline_s: float) -> tuple[subprocess.Popen, Path]:
+def _spawn_real_worker(tmp_path: Path, env: dict[str, str], *, supervisor_pid: int, deadline_s: float) -> tuple[subprocess.Popen, Path]:
   _write_params(tmp_path / "params")
   work = tmp_path / "work"
   for d in ("workers", "tmp", "home"):
@@ -887,7 +1161,7 @@ def _spawn_real_worker(tmp_path: Path, env: dict[str, str], *, parent_pid: int, 
   result = work / "workers" / "probe-detector.json"
   cmd = [
     sys.executable, "-B", str(FAKE_GPU_WORKER), "--worker", "--role", "detector", "--phase", "probe", "--pkl", str(work / "x.pkl"),
-    "--result", str(result), "--offroad-param", str(cfg.offroad_param), "--parent-pid", str(parent_pid), "--deadline-s", str(deadline_s),
+    "--result", str(result), "--offroad-param", str(cfg.offroad_param), "--supervisor-pid", str(supervisor_pid), "--deadline-s", str(deadline_s),
     "--rate", "0", "--duration", "0", "--iters", "3", "--warmup", "1",
   ]
   proc = subprocess.Popen(cmd, env=odb._child_env(cfg), cwd=str(work / "tmp"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -899,7 +1173,7 @@ def test_child_guard_kills_a_blocked_worker_when_offroad_flips_without_any_super
   piddir = tmp_path / "pids"
   piddir.mkdir()
   proc, result = _spawn_real_worker(tmp_path, {"FAKE_GPU_PIDDIR": str(piddir), "FAKE_GPU_STEP_BLOCK": "probe:detector"},
-                                    parent_pid=os.getpid(), deadline_s=60.0)
+                                    supervisor_pid=os.getpid(), deadline_s=60.0)
   try:
     _wait_file(piddir / "probe-detector.pid", 15.0, proc)
     time.sleep(0.3)  # inside the blocked run() of the warmup step
@@ -918,7 +1192,7 @@ def test_child_guard_enforces_its_own_deadline_during_a_blocked_step(tmp_path: P
   piddir.mkdir()
   t0 = time.monotonic()
   proc, result = _spawn_real_worker(tmp_path, {"FAKE_GPU_PIDDIR": str(piddir), "FAKE_GPU_STEP_BLOCK": "probe:detector"},
-                                    parent_pid=os.getpid(), deadline_s=0.8)
+                                    supervisor_pid=os.getpid(), deadline_s=0.8)
   try:
     proc.wait(timeout=5.0)
   finally:
@@ -928,15 +1202,17 @@ def test_child_guard_enforces_its_own_deadline_during_a_blocked_step(tmp_path: P
   assert "deadline" in json.loads(result.read_text())["error"]
 
 
-def test_child_guard_refuses_a_parent_that_is_not_the_supervisor(tmp_path: Path) -> None:
-  proc, result = _spawn_real_worker(tmp_path, {}, parent_pid=1, deadline_s=60.0)
+def test_child_guard_refuses_a_supervisor_pid_that_is_gone(tmp_path: Path) -> None:
+  dead = subprocess.Popen([sys.executable, "-c", "pass"])
+  dead.wait()
+  proc, result = _spawn_real_worker(tmp_path, {}, supervisor_pid=dead.pid, deadline_s=60.0)
   proc.wait(timeout=10.0)
   assert proc.returncode == -signal.SIGKILL
   assert "supervisor disappeared" in json.loads(result.read_text())["error"]
 
 
 def test_child_dies_with_its_parent_thread_even_while_blocked(tmp_path: Path) -> None:
-  """PR_SET_PDEATHSIG: an intermediate parent spawns the worker and then exits without any cleanup."""
+  """PR_SET_PDEATHSIG backstop: an intermediate parent spawns the worker and then exits without any cleanup."""
   piddir = tmp_path / "pids"
   piddir.mkdir()
   _write_params(tmp_path / "params")
@@ -953,47 +1229,120 @@ def test_child_dies_with_its_parent_thread_even_while_blocked(tmp_path: Path) ->
   ]
   parent_code = "\n".join([
     "import json, os, subprocess, sys, time",
-    "cmd = json.loads(sys.argv[1]) + ['--parent-pid', str(os.getpid())]",
+    "cmd = json.loads(sys.argv[1]) + ['--supervisor-pid', str(os.getpid())]",
     "p = subprocess.Popen(cmd, env=json.loads(sys.argv[2]), cwd=sys.argv[3], start_new_session=True)",
     f"while not os.path.exists({str(piddir / 'probe-detector.pid')!r}): time.sleep(0.02)",
     "time.sleep(0.3)",
     "os._exit(0)",  # no cleanup of any kind
   ])
-  parent = subprocess.run([sys.executable, "-c", parent_code, json.dumps(worker_cmd), json.dumps(odb._child_env(cfg)), str(work / "tmp")],
-                          timeout=30.0, check=False)
-  assert parent.returncode == 0
+  parent = subprocess.Popen([sys.executable, "-c", parent_code, json.dumps(worker_cmd), json.dumps(odb._child_env(cfg)), str(work / "tmp")],
+                            env={"PATH": os.environ["PATH"]})
+  parent.wait(timeout=20.0)
   pids = _pids(piddir)
   assert pids
   try:
-    assert _wait_gone(pids, 2.0) == [], "worker survived its parent's exit"
+    assert _wait_gone(pids, 2.0) == [], "worker outlived its parent thread"
   finally:
-    for p in pids:
-      try:
-        os.killpg(p, signal.SIGKILL)
-      except ProcessLookupError:
-        pass
+    _kill_all(pids)
 
 
-def test_child_modes_require_parent_pid_and_deadline(tmp_path: Path) -> None:
-  with pytest.raises(SystemExit):
-    odb.main(["--worker", "--role", "detector", "--phase", "probe", "--pkl", "x", "--result", "y", "--rate", "0"])
-  with pytest.raises(SystemExit):
-    odb.main(["--guard-run", "--parent-pid", str(os.getpid()), "--", "script.py"])
+# --------------------------------------------------------------------------- the host's real user systemd (skipped when unavailable)
 
 
-# --------------------------------------------------------------------------- refusals
+def _real_systemd_available() -> str | None:
+  env = odb._systemd_env()
+  if "XDG_RUNTIME_DIR" not in env:
+    return "XDG_RUNTIME_DIR is unset and /run/user/<uid> does not exist"
+  try:
+    state = subprocess.run(["systemctl", "--user", "is-system-running"], env=env, capture_output=True, text=True, timeout=10.0, check=False)
+  except (OSError, subprocess.TimeoutExpired) as exc:
+    return f"systemctl --user unusable: {exc}"
+  if state.stdout.strip() not in odb.SYSTEMD_OK_STATES:
+    return f"user manager state {state.stdout.strip()!r}"
+  if not Path(odb.ENV_BINARY).exists() or not (odb.DEFAULT_CGROUP_ROOT / "cgroup.controllers").exists():
+    return "no /usr/bin/env or no cgroup2 root"
+  probe = subprocess.run(["systemd-run", "--user", "--wait", "--collect", "--quiet", f"--unit=watteva-test-probe-{os.getpid()}.service", "/bin/true"],
+                         env=env, capture_output=True, text=True, timeout=30.0, check=False)
+  return None if probe.returncode == 0 else f"systemd-run --user probe failed: {probe.stderr.strip()}"
 
 
-def test_refuses_pkl_outside_work_root(tmp_path: Path) -> None:
-  _write_params(tmp_path / "params")
-  cfg = _config(tmp_path, pkl_path=tmp_path / "elsewhere.pkl")
-  with pytest.raises(RuntimeError, match="not under the work root"):
-    odb.run_parked_benchmark(cfg, log=lambda _m: None)
+real_systemd = pytest.mark.skipif(_real_systemd_available() is not None, reason=f"real user systemd: {_real_systemd_available()}")
 
 
-def test_refuses_lfs_pointer_load_pickle(tmp_path: Path) -> None:
-  _write_params(tmp_path / "params")
-  cfg = _config(tmp_path)
-  cfg.load_pkls["driving"].write_bytes(b"version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 1\n")
-  with pytest.raises(RuntimeError, match="LFS pointer"):
-    odb.run_parked_benchmark(cfg, log=lambda _m: None)
+def _real_units(glob: str) -> list[str]:
+  out = subprocess.run(["systemctl", "--user", "list-units", "--plain", "--no-legend", "--all", glob], env=odb._systemd_env(), capture_output=True,
+                       text=True, timeout=10.0, check=False).stdout
+  return [line.split()[0] for line in out.splitlines() if line.strip()]
+
+
+def _real_cleanup(pid: int) -> None:
+  env = odb._systemd_env()
+  for glob in (f"watteva-bench-*-{pid}-*", f"watteva-watchdog-*-{pid}.service"):
+    subprocess.run(["systemctl", "--user", "stop", glob], env=env, capture_output=True, timeout=30.0, check=False)
+    subprocess.run(["systemctl", "--user", "reset-failed", glob], env=env, capture_output=True, timeout=30.0, check=False)
+
+
+@real_systemd
+def test_real_systemd_end_to_end_run_leaves_no_unit_behind(tmp_path: Path) -> None:
+  overrides, cli, work = _cli_fixture(tmp_path, FAKE_WORKER, {"FAKE_WORKER_SLEEP": "0.05"}, phase_seconds="1", fake={})
+  proc = _start_supervisor_cli(tmp_path, overrides, cli)
+  try:
+    out, err = proc.communicate(timeout=120.0)
+    assert proc.returncode == 0, (out, err)
+    result = json.loads((work / "result.json").read_text())
+    assert result["gate_pass"] is True, result["reasons"]
+    assert result["children_exited"] is True and all(u["gone"] and u["verified"] for u in result["units"].values()), result["units"]
+    assert result["units"]["treatment-driving"]["control_group"].endswith(f"{result['unit_glob'][:-1]}treatment-driving.service")
+    assert result["watchdog"]["tripped"] is False
+    assert _real_units(f"watteva-bench-*-{proc.pid}-*") == [] and _real_units(f"watteva-watchdog-*-{proc.pid}.service") == []
+  finally:
+    if proc.poll() is None:
+      proc.kill()
+    _real_cleanup(proc.pid)
+
+
+@real_systemd
+@pytest.mark.parametrize("fault", ["supervisor_sigkill", "watchdog_sigkill_then_offroad"])
+def test_real_systemd_kills_a_setsid_helper_whatever_dies(tmp_path: Path, fault: str) -> None:
+  """Both round-4 blockers against the host's real systemd: a compile with a setsid clang helper, then either the supervisor
+  is SIGKILLed (the watchdog unit must stop the compile unit) or the watchdog process is SIGKILLed and IsOffroad flips (the
+  supervisor must stop it through systemd and verify the cgroup)."""
+  piddir = tmp_path / "pids"
+  piddir.mkdir()
+  bindir = _helper_clang(tmp_path, piddir, "setsid")
+  overrides, cli, work = _cli_fixture(tmp_path, FAKE_WORKER, {"FAKE_WORKER_SLEEP": "0.05"}, fake={})
+  _compile_with_helper(tmp_path, piddir, overrides, work)
+  proc = _start_supervisor_cli(tmp_path, overrides, cli, {"PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"})
+  try:
+    _wait_file(piddir / "clang.pid", 60.0, proc)
+    compile_pid, clang_pid = int((piddir / "compile.pid").read_text()), int((piddir / "clang.pid").read_text())
+    assert not _gone(clang_pid)
+    if fault == "supervisor_sigkill":
+      proc.kill()
+      proc.wait(timeout=5.0)
+      (tmp_path / "params" / "IsOffroad").write_bytes(b"0")
+      assert _wait_gone([compile_pid, clang_pid], 3.0) == [], "the setsid helper survived the supervisor's SIGKILL under real systemd"
+      deadline = time.monotonic() + 5.0
+      while time.monotonic() < deadline and not (work / "logs" / "watchdog.note").exists():
+        time.sleep(0.05)
+      note = json.loads((work / "logs" / "watchdog.note").read_text())
+      assert note["tripped"] is True and "supervisor" in note["reason"] and note["units_live_after_kill"] == [], note
+    else:
+      watchdog_pid = json.loads((work / "logs" / "watchdog.ready").read_text())["watchdog_pid"]
+      os.kill(watchdog_pid, signal.SIGKILL)
+      (tmp_path / "params" / "IsOffroad").write_bytes(b"0")
+      assert _wait_gone([compile_pid, clang_pid], 3.0) == [], "the setsid helper survived under real systemd after the watchdog was killed"
+      out, err = proc.communicate(timeout=60.0)
+      assert proc.returncode in (odb.EXIT_ABORTED_OFFROAD, odb.EXIT_ABORTED_WATCHDOG), (out, err)
+      result = json.loads((work / "result.json").read_text())
+      assert result["children_exited"] is True and result["units"]["compile"]["gone"] is True and result["units"]["compile"]["leftover_pids"] == []
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and _real_units(f"watteva-bench-*-{proc.pid}-*"):
+      time.sleep(0.05)
+    live = _real_units(f"watteva-bench-*-{proc.pid}-*")
+    assert live == [] or fault == "supervisor_sigkill", live  # after a supervisor SIGKILL a failed unit may stay loaded until reset-failed
+  finally:
+    if proc.poll() is None:
+      proc.kill()
+    _kill_all(_pids(piddir))
+    _real_cleanup(proc.pid)

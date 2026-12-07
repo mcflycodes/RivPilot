@@ -7,35 +7,48 @@ must stay with the device for the whole run. `IsOffroad=1` is required but is NO
 confirmation: it only means openpilot is not started (manager has not launched the onroad
 processes); it says nothing about the gear selector or whether the truck is moving.
 
+Process ownership: systemd owns every workload tree. Each child (the compiler and every worker)
+runs as a transient systemd user unit `watteva-bench-<run>-<name>.service` started with
+`systemd-run --user --wait --unit=... -p KillMode=control-group -p RuntimeMaxSec=<deadline>
+-p SendSIGKILL=yes -p TimeoutStopSec=2 -p StandardOutput=append:<log> -- /usr/bin/env -i K=V ... CMD`.
+Everything the child starts, however it forks or calls setsid (the compiler's clang helpers
+included), is in the unit's cgroup, and systemd kills the whole cgroup when the unit is stopped
+or its RuntimeMaxSec passes, whatever happened to this supervisor or to the watchdog. The
+supervisor never claims a child is gone on the strength of a process exit: it asks systemd
+(`systemctl --user show -p ActiveState,SubState,...`) and reads the unit's `cgroup.procs`, and
+anything still there is reported in `children_left` and fails the gate. If `systemd-run --user`
+is unavailable (`systemctl --user is-system-running` not `running`/`degraded`, no
+XDG_RUNTIME_DIR and no /run/user/<uid>, no cgroup2 root, or a probe unit that fails to start),
+the benchmark refuses to run (exit 2). There is no fallback to plain child processes.
+
+Fail-closed checks, watchdog unit (independent of the supervisor AND of every workload):
+before the first workload unit exists the supervisor starts `parked_watchdog.py` (standard
+library only, `python -B -I`, never imports numpy, tinygrad or openpilot) as its own transient
+unit `watteva-watchdog-<run>.service` and waits for its ready handshake; no handshake within
+10 s means nothing else is started (exit 2). Every 50 ms the watchdog requires the supervisor
+to be alive (pid plus kernel start time, so a reused pid does not count) and IsOffroad to read
+exactly the byte `1` (missing, unreadable, empty, partial or any other value counts as onroad).
+On any trip it runs `systemctl --user kill --signal=SIGKILL 'watteva-bench-<run>-*'` and
+`systemctl --user stop` on the same glob, repeating until `list-units` shows none of them live,
+and only then records what it did. The watchdog never blocks on diagnostic I/O: its ready file
+and its note are written by short-lived forked children it never waits for, so a stuck write
+can delay a diagnostic, never the monitoring loop or the kill. Detection lags the real event by
+up to one poll period plus scheduling delay; `cleanup_after_detection_s` in the note is the time
+from noticing the trip to systemd reporting no live workload unit (measured, not a bound).
+
 Fail-closed checks, supervisor side: `/data/params/d/IsOffroad` must exist and contain exactly
 the byte `1` before anything starts; a watchdog thread re-reads it every 100 ms for the whole
-run and a synchronous re-read happens immediately before every process launch. Any other value,
-or a missing file, kills every child process group and aborts (exit 3). SIGTERM, SIGHUP and
-SIGINT do the same (exit 4).
+run, also checks that the watchdog unit is still running, and a synchronous re-check happens
+immediately before every launch and after every wait. Any failure stops every workload unit
+through systemd and aborts: exit 3 when IsOffroad changed, exit 6 when the watchdog unit ended.
+SIGTERM, SIGHUP and SIGINT do the same (exit 4).
 
-Fail-closed checks, sentinel side (independent of the supervisor AND of the workload; this is
-what survives a SIGKILL of the supervisor, an SSH drop, a supervisor bug, or a workload that is
-stuck in an import, a native call or a GIL-holding loop): every child, the compiler included, is
-started by its own sentinel process (`parked_sentinel.py`, standard library only, `python -B -I`,
-never imports numpy, tinygrad or openpilot). The sentinel makes itself a child sub-reaper
-(`prctl(PR_SET_CHILD_SUBREAPER)`), arms `prctl(PR_SET_PDEATHSIG, SIGTERM)`, verifies its parent is
-still the supervisor, then starts the workload in a new session and process group. Every 50 ms it
-reaps exited descendants, re-checks the parent pid, re-reads IsOffroad (must be exactly the byte
-`1`; missing, unreadable, empty, partial or any other value counts as onroad), enforces the
-phase's wall deadline (which covers model load and warmup as well as the timed window) and
-notices a workload that exited leaving descendants behind. On any trip it SIGKILLs the
-workload's process group, then every remaining descendant found by walking /proc (helpers that
-called setsid included: orphaned descendants reparent to the sub-reaper), reaps them, and only
-then writes its note (`*.sentinel.json`: workload pid, reason, pids killed, pids remaining,
-measured `reaction_s`). Worst-case reaction is one poll period plus the param read and the kill,
-under 200 ms; the measured value is recorded in every note. Killing never waits on a write or a
-lock. A sentinel that tripped, or that reports a remaining descendant, fails the phase and the gate.
-
-Fail-closed checks, in-process backstop: the workload also arms `PR_SET_PDEATHSIG, SIGKILL`
-(parent = its sentinel) before any optional import, verifies its parent, and runs a guard thread
-that every 100 ms re-reads IsOffroad, re-checks the parent pid and enforces the same deadline.
-It is a backstop only: it cannot run while the workload holds the GIL in native code or is still
-inside an import, which is exactly why enforcement lives in the sentinel. Its diagnostic write is
+Fail-closed checks, in-process backstop: each workload also arms `PR_SET_PDEATHSIG` (its
+parent is the systemd user manager), verifies the supervisor pid is alive, and runs a guard
+thread that every 100 ms re-reads IsOffroad, re-checks the supervisor and enforces the same
+deadline, all before any optional import. It is a backstop only: it cannot run while the
+workload holds the GIL in native code or is still inside an import, which is why enforcement is
+systemd's (RuntimeMaxSec on every unit, the watchdog unit's kill). Its diagnostic write is
 bounded (200 ms) and it SIGKILLs its own process group afterwards whatever happened to the write.
 
 Design (differs from the first version on purpose): the production driving model is NOT
@@ -43,13 +56,13 @@ launched and no openpilot param is ever written. Both `modeld` variants write Ch
 ChestnutActive, ChestnutRetry and OnroadCycleRequested even with `--demo`, and the sunnypilot
 runner helper writes ModelRunnerTypeCache, so launching them from a benchmark would mutate
 device state outside the benchmark's scope. Instead the supervisor (this process, which never
-imports tinygrad or openpilot) runs three kinds of bounded child processes, each in its own
-session and process group with an explicitly built environment (see CHILD ENVIRONMENT below):
+imports tinygrad or openpilot) runs three kinds of bounded child processes, each as its own
+transient systemd user unit with an explicitly built environment (see CHILD ENVIRONMENT below):
 
 1. compile: `tinygrad_repo/examples/openpilot/compile_onnx.py --out-of-band` with openpilot's
-   QCOM flags, executed under a sentinel inside a guard process (`--guard-run`) with cwd and
+   QCOM flags, executed as its own unit inside a guard process (`--guard-run`) with cwd and
    TMPDIR under the work root (the compiler's `dump_pickle` creates a temporary file in its cwd;
-   the compiler's clang helper processes are descendants the sentinel kills on a trip).
+   the compiler's clang helper processes are in the unit's cgroup and die with it).
 2. load generators: the stock driving model pickle (`driving_tinygrad.pkl`) and the driver
    monitoring pickle (`dmonitoring_model_tinygrad.pkl`), loaded with the same `load_oob` the
    production processes use, run at 20 Hz on zero inputs in their own processes.
@@ -75,8 +88,9 @@ scratch directories, and the audited params unchanged. Both load-generator roles
 `dmonitoring`, must be configured and present, healthy and covering in the baseline AND the
 treatment; a missing role is a gate failure, never a pass. `--allow-incomplete-roles` runs with
 fewer roles for diagnosis only and its result is marked `acceptance: incomplete`, never a pass.
-A missing, failed, interrupted, empty, non-finite, never-ready, non-overlapping or sentinel-
-tripped stream fails the gate.
+A missing, failed, interrupted, empty, non-finite, never-ready or non-overlapping stream fails
+the gate, and so does a stream whose unit systemd does not report as finished with result
+`success` and an empty cgroup.
 
 WHAT THIS BENCHMARK DOES NOT MEASURE: it measures synthetic-workload GPU-kernel contention
 between the two stock pickles and the candidate, with the truck parked. It does not run camerad,
@@ -84,11 +98,14 @@ the ISP, VisionIPC warps, the real `modeld`/`dmonitoringmodeld` processes, their
 scheduling or the rest of the onroad process set, and it uses the stock driving pickle, not the
 GWM V9 model the truck drives with (assumed to cost about the same; unverified). It says nothing
 about thermal behaviour over a drive, about the detector's accuracy, or about what happens when
-openpilot starts while a detector is running: the containment here (sentinel, PDEATHSIG, IsOffroad
-polling) protects the benchmark run itself and is not the design of the onroad integration. The
-reaction bound (< 200 ms) is measured on the host in tests and recorded per run on the device; it
-is not a guarantee under device scheduling pressure. A pass is necessary, not sufficient, for an
-onroad trial; it is not a bound on GWM V9.
+openpilot starts while a detector is running: the containment here (systemd units, the watchdog
+unit, IsOffroad polling, the in-process backstop) protects the benchmark run itself and is not
+the design of the onroad integration. Containment is only as good as the device's systemd user
+manager and cgroup tree; the tests exercise it against a stand-in and against the host's own
+user systemd, not against the device's systemd 255 on kernel 4.9. Detection lags an onroad
+transition by up to one 50 ms poll plus scheduling delay, and the recorded cleanup time is a
+measurement under host conditions, not a guarantee under device scheduling pressure. A pass is
+necessary, not sufficient, for an onroad trial; it is not a bound on GWM V9.
 
 CHILD ENVIRONMENT: every child's environment is built from scratch (allowlist of a few
 inherited variables, see INHERITED_CHILD_ENV) and profiling/visualisation/debug features of
@@ -105,30 +122,34 @@ are removed at the end of the run and any file found in them first is reported a
 
 Exact commands (NOT run as part of C4; `<comma>` is the device's SSH host):
 
-  # host, from the workspace: copy only the model, this script and the sentinel (same directory)
+  # host, from the workspace: copy only the model, this script and the watchdog (same directory)
   ssh <comma> 'mkdir -p /data/tmp/c4'
   scp archive/detector/weights/nanodet-plus-m_416_clean.onnx \\
       checkout/tools/watteva/detector/on_device_benchmark.py \\
-      checkout/tools/watteva/detector/parked_sentinel.py <comma>:/data/tmp/c4/
+      checkout/tools/watteva/detector/parked_watchdog.py <comma>:/data/tmp/c4/
 
   # device: owner confirms the truck is stationary, in Park, openpilot not engaged
   cat /data/params/d/IsOffroad; echo        # must print exactly 1; the script refuses otherwise
-  cd /data/tmp/c4 && env -i PATH="$PATH" HOME="$HOME" PYTHONDONTWRITEBYTECODE=1 /usr/local/venv/bin/python -B \\
+  systemctl --user is-system-running        # must print running (or degraded); the script refuses otherwise
+  cd /data/tmp/c4 && env -i PATH="$PATH" HOME="$HOME" XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \\
+      PYTHONDONTWRITEBYTECODE=1 /usr/local/venv/bin/python -B \\
       /data/tmp/c4/on_device_benchmark.py --onnx /data/tmp/c4/nanodet-plus-m_416_clean.onnx \\
       --pkl /data/tmp/c4/nanodet_416_qcom.pkl --work-root /data/tmp/c4 --fps 2 --phase-seconds 30
 
   # host: fetch the result, then clean up the device
   scp <comma>:/data/tmp/c4/result.json archive/detector/on_device_result.json
-  ssh <comma> 'pgrep -af "on_device_benchmark|parked_sentinel|clang"; rm -rf /data/tmp/c4'
+  ssh <comma> 'systemctl --user list-units --all "watteva-*"; rm -rf /data/tmp/c4'
 
 Recovery after a hard kill (SIGKILL of the supervisor, power loss, SSH drop):
 
-  pgrep -af "on_device_benchmark|parked_sentinel|clang"
-                                     # expected empty: each sentinel gets SIGTERM when the supervisor dies
-                                     # (PR_SET_PDEATHSIG) and kills its whole tree; a sentinel that is itself
-                                     # killed takes its workload with it (PDEATHSIG SIGKILL in the workload);
-                                     # otherwise everything stops at its deadline or on IsOffroad != 1
-  pkill -KILL -f "on_device_benchmark|parked_sentinel"  # only if any remain
+  systemctl --user list-units --all 'watteva-bench-*' 'watteva-watchdog-*'
+                                     # expected: nothing active. When the supervisor dies the watchdog unit
+                                     # stops every watteva-bench-* unit; when the watchdog dies the supervisor
+                                     # does; every unit also has its own RuntimeMaxSec. A unit may be listed as
+                                     # `failed` (loaded, no process) until reset-failed below.
+  systemctl --user stop 'watteva-bench-*' 'watteva-watchdog-*'          # kills every remaining cgroup, if any
+  systemctl --user reset-failed 'watteva-bench-*' 'watteva-watchdog-*'  # unload the records
+  pgrep -af "on_device_benchmark|parked_watchdog|clang"                  # expected empty
   cat /data/params/d/IsOffroad; echo                   # this script never writes params; expect it unchanged
   rm -rf /data/tmp/c4                                  # the only device directory the script writes to
 """
@@ -157,8 +178,13 @@ DEFAULT_WORK_ROOT = Path("/data/tmp/c4")
 DEFAULT_OPENPILOT_ROOT = Path("/data/openpilot")
 MODELS_SUBDIR = Path("openpilot/selfdrive/modeld/models")
 COMPILER_SUBPATH = Path("tinygrad_repo/examples/openpilot/compile_onnx.py")
-SENTINEL_SCRIPT_NAME = "parked_sentinel.py"  # must sit next to this file on the device
-SENTINEL_PID_TOKEN = "@SENTINEL_PID@"
+WATCHDOG_SCRIPT_NAME = "parked_watchdog.py"  # must sit next to this file on the device
+UNIT_PREFIX = "watteva-bench"  # every workload unit is watteva-bench-<run>-<name>.service
+WATCHDOG_UNIT_PREFIX = "watteva-watchdog"  # the watchdog unit is watteva-watchdog-<run>.service (outside the workload glob)
+ENV_BINARY = "/usr/bin/env"  # `env -i K=V ... CMD` gives every unit exactly the environment built below
+DEFAULT_CGROUP_ROOT = Path("/sys/fs/cgroup")
+SYSTEMD_OK_STATES = ("running", "degraded")  # `systemctl --user is-system-running`; degraded = some unrelated user unit failed
+UNIT_LIVE_STATES = ("active", "activating", "deactivating", "reloading")
 REQUIRED_LOAD_ROLES = ("driving", "dmonitoring")  # the acceptance gate needs both in baseline and treatment
 MAX_PHASE_S = 600.0  # documented maximum for any window, timeout or margin
 
@@ -181,8 +207,9 @@ WRITE_PATHS = (
   "<--pkl> (compiled detector; must be under the work root)",
   "cache/tinygrad/cache.db plus sqlite -journal/-wal (tinygrad compiler cache, via XDG_CACHE_HOME and CACHEDB)",
   "workers/<phase>-<role>.json and .tmp (worker results), workers/<phase>-<role>.ready, workers/<phase>.start (barrier files)",
-  "workers/<phase>-<role>.sentinel.json and .tmp, logs/compile.sentinel.json and .tmp (sentinel notes: workload pid, trip reason, kills)",
-  "logs/<phase>-<role>.log, logs/compile.log and logs/compile.guard (child stdout, stderr and in-process guard notes)",
+  "logs/<phase>-<role>.log, logs/compile.log and logs/compile.guard (unit stdout and stderr, in-process guard notes)",
+  "logs/watchdog.log, logs/watchdog.ready, logs/watchdog.note, logs/watchdog.stop (+ .tmp; the watchdog unit's output, handshake, note, stop request)",
+  "logs/units.json and .tmp (what systemd reported for every unit: result, exit status, leftover pids)",
   "tmp/ (cwd, TMPDIR, TMP and TEMP of every child; the compiler's temporary pickle buffer lives here; removed at the end)",
   "home/ (HOME of every child; expected to stay empty; removed at the end; any file found in it fails the gate)",
 )
@@ -215,7 +242,11 @@ FORCED_CHILD_ENV = {
 
 WATCHDOG_PERIOD_S = 0.1
 CHILD_GUARD_PERIOD_S = 0.1
-SENTINEL_POLL_S = 0.05  # the sentinel's poll period; its worst-case reaction is documented in parked_sentinel.py (< 200 ms)
+WATCHDOG_POLL_S = 0.05  # the watchdog unit's poll period (parked_watchdog.py); detection lags an event by up to one period plus scheduling
+WATCHDOG_READY_TIMEOUT_S = 10.0  # the watchdog must confirm it is monitoring before any workload unit is started
+SYSTEMCTL_TIMEOUT_S = 10.0
+UNIT_STOP_TIMEOUT_S = 2  # TimeoutStopSec: SIGTERM, then SIGKILL of the whole cgroup after this many seconds
+UNIT_START_SETTLE_S = 2.0  # how long to wait for systemd to report a freshly started unit's cgroup
 TRIP_WRITE_BOUND_S = 0.2  # the in-process guard waits at most this long for its diagnostic write before killing
 BARRIER_LEAD_S = 0.5  # the common start is this far after the last worker reported ready
 WINDOW_EDGE_SLACK_S = 0.25  # a timed stream may start/stop this much (plus one period) inside its planned window
@@ -226,6 +257,7 @@ EXIT_REFUSED = 2
 EXIT_ABORTED_OFFROAD = 3
 EXIT_ABORTED_SIGNAL = 4
 EXIT_WORKER_ORPHANED = 5
+EXIT_ABORTED_WATCHDOG = 6  # the watchdog unit ended while workloads were running
 WORKER_SAMPLE_CAP = 20000
 PR_SET_PDEATHSIG = 1  # linux/prctl.h
 
@@ -237,13 +269,13 @@ class BenchmarkAborted(RuntimeError):
     self.result: dict[str, Any] | None = None
 
 
-_SUPERVISORS: list["WorkerSupervisor"] = []
+_SUPERVISORS: list["SystemdUnits"] = []
 
 
 def _terminate_registered_supervisors() -> None:
   """atexit backstop: no child outlives the supervisor even if teardown was skipped."""
   for sup in _SUPERVISORS:
-    sup.terminate_all(grace_s=1.0)
+    sup.terminate_all()
 
 
 def assert_offroad(param_path: Path = OFFROAD_PARAM_PATH) -> None:
@@ -290,16 +322,20 @@ def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
 
 
 class ParkedWatchdog:
-  """Re-reads IsOffroad every `period_s`; on any failure calls `on_trip` once and stays tripped."""
+  """Supervisor-side monitor thread: re-reads IsOffroad every `period_s` and runs `liveness` (the watchdog unit must still be
+  running); on any failure calls `on_trip` once and stays tripped, remembering which exit code the failure maps to."""
 
-  def __init__(self, param_path: Path, on_trip: Callable[[str], None], period_s: float = WATCHDOG_PERIOD_S) -> None:
+  def __init__(self, param_path: Path, on_trip: Callable[[str], None], period_s: float = WATCHDOG_PERIOD_S,
+               liveness: Callable[[], str | None] | None = None) -> None:
     self.param_path = param_path
     self.period_s = period_s
     self._on_trip = on_trip
+    self._liveness = liveness
     self._lock = threading.Lock()
     self._stop = threading.Event()
     self.tripped = threading.Event()
     self.reason: str | None = None
+    self.exit_code = EXIT_ABORTED_OFFROAD
     self._thread = threading.Thread(target=self._run, name="parked-watchdog", daemon=True)
 
   def start(self) -> None:
@@ -312,20 +348,25 @@ class ParkedWatchdog:
       self._thread.join(timeout=2.0)
 
   def check(self) -> None:
-    """Synchronous fail-closed check for use immediately before every launch."""
+    """Synchronous fail-closed check for use immediately before every launch and after every wait."""
     if self.tripped.is_set():
-      raise BenchmarkAborted(f"offroad watchdog tripped: {self.reason}", EXIT_ABORTED_OFFROAD)
+      raise BenchmarkAborted(f"watchdog tripped: {self.reason}", self.exit_code)
     try:
       assert_offroad(self.param_path)
     except RuntimeError as exc:
       self._trip(str(exc))
       raise BenchmarkAborted(f"offroad check failed before launch: {exc}", EXIT_ABORTED_OFFROAD) from exc
+    lost = self._liveness() if self._liveness else None
+    if lost:
+      self._trip(lost, EXIT_ABORTED_WATCHDOG)
+      raise BenchmarkAborted(lost, EXIT_ABORTED_WATCHDOG)
 
-  def _trip(self, reason: str) -> None:
+  def _trip(self, reason: str, exit_code: int = EXIT_ABORTED_OFFROAD) -> None:
     with self._lock:
       if self.tripped.is_set():
         return
       self.reason = reason
+      self.exit_code = exit_code
       self.tripped.set()
     self._on_trip(reason)
 
@@ -336,103 +377,269 @@ class ParkedWatchdog:
       except Exception as exc:  # any read failure is a trip, never a pass
         self._trip(str(exc))
         return
+      lost = self._liveness() if self._liveness else None
+      if lost:
+        self._trip(lost, EXIT_ABORTED_WATCHDOG)
+        return
       self._stop.wait(self.period_s)
 
 
-class WorkerSupervisor:
-  """Starts every child under its own sentinel (parked_sentinel.py) and can stop them all, verifying the trees are gone.
+def _systemd_env() -> dict[str, str]:
+  """The supervisor's environment for systemctl/systemd-run; XDG_RUNTIME_DIR defaults to /run/user/<uid> when it exists."""
+  env = dict(os.environ)
+  if "XDG_RUNTIME_DIR" not in env:
+    candidate = f"/run/user/{os.getuid()}"
+    if os.path.isdir(candidate):
+      env["XDG_RUNTIME_DIR"] = candidate
+  return env
 
-  Each sentinel is a separate stdlib-only process in its own session that owns one workload tree: it kills the whole
-  tree (process group plus every /proc descendant, sub-reaper for orphans) if the supervisor dies, IsOffroad leaves
-  b"1", the deadline passes or it is asked to stop. The supervisor therefore never relies on a workload that has been
-  SIGKILLed to clean up after itself.
+
+def proc_start_time(pid: int) -> str | None:
+  """Kernel start time of `pid` (field 22 of /proc/<pid>/stat); None when the pid is absent or a zombie."""
+  try:
+    stat = Path(f"/proc/{pid}/stat").read_bytes()
+    fields = stat[stat.rindex(b")") + 2 :].split()
+    return None if fields[0] in (b"Z", b"X") else fields[19].decode()
+  except (OSError, ValueError, IndexError):
+    return None
+
+
+@dataclass
+class UnitRecord:
+  name: str
+  unit: str
+  proc: subprocess.Popen[bytes]  # `systemd-run --wait`: exits with the unit's main process status once the unit is down
+  control_group: str | None = None
+  state: dict[str, str] = field(default_factory=dict)
+  leftover_pids: list[int] = field(default_factory=list)
+  verified: bool = False
+  gone: bool = False  # verified through systemd: not live, and the unit's cgroup has no process
+
+  def summary(self) -> dict[str, Any]:
+    st = self.state
+    return {
+      "unit": self.unit, "systemd_run_rc": self.proc.poll(), "control_group": self.control_group, "active_state": st.get("ActiveState"),
+      "sub_state": st.get("SubState"), "result": st.get("Result"), "exec_main_status": st.get("ExecMainStatus"), "exec_main_code": st.get("ExecMainCode"),
+      "leftover_pids": self.leftover_pids, "verified": self.verified, "gone": self.gone,
+    }
+
+
+class SystemdUnits:
+  """Runs every child as a transient systemd user unit and verifies, through systemd, that each one is gone.
+
+  systemd owns the process tree: KillMode=control-group kills everything in the unit's cgroup (helpers that called
+  setsid or double-forked included) when the unit is stopped or its RuntimeMaxSec passes, whatever happened to the
+  supervisor or the watchdog. The supervisor asks systemd (`systemctl --user kill/stop`) and then checks the unit's
+  ActiveState and its cgroup.procs before it ever claims that a child is gone; anything left is reported and fails the gate.
   """
 
-  def __init__(self, log: Callable[[str], None], sentinel_script: Path, offroad_param: Path, python: str = sys.executable) -> None:
+  SHOW_PROPS = "ActiveState,SubState,LoadState,ControlGroup,MainPID,Result,ExecMainStatus,ExecMainCode"
+
+  def __init__(self, cfg: "BenchmarkConfig", log: Callable[[str], None]) -> None:
+    self.cfg = cfg
     self._log = log
     self._lock = threading.Lock()
-    self._sentinel = sentinel_script
-    self._offroad_param = offroad_param
-    self._python = python
-    self._procs: list[tuple[str, subprocess.Popen[bytes], Path]] = []
+    self._records: list[UnitRecord] = []
+    self.run_id = f"{time.strftime('%Y%m%d%H%M%S')}-{os.getpid()}"
+    self.prefix = f"{UNIT_PREFIX}-{self.run_id}"
+    self.unit_glob = f"{self.prefix}-*"
+    self.watchdog_unit = f"{WATCHDOG_UNIT_PREFIX}-{self.run_id}.service"
+    self.watchdog: UnitRecord | None = None
+    self.watchdog_note: dict[str, Any] = {}
+    self._env = _systemd_env()
 
-  def spawn(self, name: str, cmd: list[str], env: dict[str, str], cwd: Path, log_path: Path, note_path: Path, deadline_s: float) -> subprocess.Popen[bytes]:
-    """Launch `cmd` under a sentinel. @SENTINEL_PID@ in `cmd` is replaced by the sentinel with its own pid."""
-    # Always called from the supervisor's main thread: the sentinel's PR_SET_PDEATHSIG fires when the forking thread exits.
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    note_path.parent.mkdir(parents=True, exist_ok=True)
-    note_path.unlink(missing_ok=True)
-    cwd.mkdir(parents=True, exist_ok=True)
-    wrapped = [
-      self._python, "-B", "-I", str(self._sentinel), "--supervisor-pid", str(os.getpid()), "--offroad-param", str(self._offroad_param),
-      "--deadline-s", str(deadline_s), "--note", str(note_path), "--poll-s", str(SENTINEL_POLL_S), "--", *cmd,
-    ]
-    with open(log_path, "ab") as fh:
-      proc = subprocess.Popen(wrapped, env=env, cwd=str(cwd), stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
-    with self._lock:
-      self._procs.append((name, proc, note_path))
-    self._log(f"spawned {name}: sentinel pid {proc.pid}")
-    return proc
+  # -- systemctl plumbing
 
-  @staticmethod
-  def _signal_group(pgid: int, sig: int) -> None:
+  def systemctl(self, *args: str, timeout: float = SYSTEMCTL_TIMEOUT_S) -> tuple[int, str]:
     try:
-      os.killpg(pgid, sig)
-    except ProcessLookupError:
-      pass
+      done = subprocess.run([self.cfg.systemctl, "--user", *args], env=self._env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                            timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+      return 127, f"{type(exc).__name__}: {exc}"
+    return done.returncode, (done.stdout + done.stderr).strip()
 
-  @staticmethod
-  def _workload_pid(note_path: Path) -> int | None:
-    try:
-      pid = json.loads(note_path.read_text(encoding="utf-8")).get("workload_pid")
-    except (OSError, ValueError, AttributeError):
+  def show(self, unit: str) -> dict[str, str]:
+    code, out = self.systemctl("show", "-p", self.SHOW_PROPS, unit)
+    if code != 0:
+      return {"error": out}
+    return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+  def cgroup_pids(self, control_group: str) -> list[int] | None:
+    """Pids in the unit's cgroup; None when the cgroup no longer exists; [-1] when it exists but cannot be read."""
+    cg = self.cfg.cgroup_root / control_group.lstrip("/")
+    if not cg.is_dir():
       return None
-    return pid if isinstance(pid, int) and pid > 1 else None
+    try:
+      return [int(x) for x in (cg / "cgroup.procs").read_text().split()]
+    except (OSError, ValueError):
+      return [-1]
 
-  def _force_kill(self, proc: subprocess.Popen[bytes], note_path: Path) -> None:
-    """Last resort when a sentinel does not stop: SIGKILL the sentinel and the workload group it recorded."""
-    self._signal_group(proc.pid, signal.SIGKILL)
-    pid = self._workload_pid(note_path)
-    if pid is not None:
-      self._signal_group(pid, signal.SIGKILL)
+  def preflight(self) -> None:
+    """Refuse to run unless the user manager, systemd-run, env and the cgroup tree are usable. There is no fallback."""
+    if "XDG_RUNTIME_DIR" not in self._env:
+      raise RuntimeError("Refusing: XDG_RUNTIME_DIR is unset and /run/user/<uid> does not exist; `systemctl --user` cannot reach the user manager.")
+    code, state = self.systemctl("is-system-running")
+    if state.split()[-1:] != [state] or state not in SYSTEMD_OK_STATES:
+      hint = "the benchmark only runs as transient systemd user units; it never falls back to plain child processes"
+      raise RuntimeError(f"Refusing: `systemctl --user is-system-running` reports {state!r} (rc {code}); need one of {SYSTEMD_OK_STATES} ({hint}).")
+    if not Path(ENV_BINARY).exists():
+      raise RuntimeError(f"Refusing: {ENV_BINARY} not found")
+    if not (self.cfg.cgroup_root / "cgroup.controllers").exists():
+      raise RuntimeError(f"Refusing: {self.cfg.cgroup_root} is not a cgroup2 root (no cgroup.controllers); unit cgroups could not be verified.")
+    probe = f"{self.prefix}-preflight.service"
+    argv = [self.cfg.systemd_run, "--user", "--wait", "--collect", "--quiet", f"--unit={probe}", "-p", "RuntimeMaxSec=30s", "--", "/bin/true"]
+    try:
+      done = subprocess.run(argv, env=self._env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60.0, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+      raise RuntimeError(f"Refusing: `{self.cfg.systemd_run} --user` is unusable: {exc}") from exc
+    if done.returncode != 0:
+      raise RuntimeError(f"Refusing: `{self.cfg.systemd_run} --user --wait` probe failed (rc {done.returncode}): {(done.stdout + done.stderr).strip()[:500]}")
 
-  def kill(self, proc: subprocess.Popen[bytes], grace_s: float = 3.0) -> None:
-    """Ask the sentinel to stop (it kills and reaps its tree within its reaction bound), then force it."""
-    note_path = next((n for _, p, n in self._procs if p is proc), Path("/nonexistent"))
-    if proc.poll() is None:
-      self._signal_group(proc.pid, signal.SIGTERM)
-      try:
-        proc.wait(timeout=grace_s)
-      except subprocess.TimeoutExpired:
-        self._force_kill(proc, note_path)
-        proc.wait(timeout=5.0)
+  # -- workload units
 
-  def terminate_all(self, grace_s: float = 3.0) -> list[str]:
-    """Stop every live sentinel, force-kill stragglers and their recorded workload groups. Returns names still alive."""
+  def start(self, name: str, cmd: list[str], env: dict[str, str], cwd: Path, log_path: Path, runtime_max_s: float,
+            unit: str | None = None) -> UnitRecord:
+    """Start `cmd` as the transient unit `<prefix>-<name>.service` with exactly `env`, bounded by RuntimeMaxSec."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    cwd.mkdir(parents=True, exist_ok=True)
+    unit = unit or f"{self.prefix}-{name}.service"
+    argv = [
+      self.cfg.systemd_run, "--user", "--wait", "--quiet", f"--unit={unit}", f"--working-directory={cwd}",
+      "-p", "KillMode=control-group", "-p", f"RuntimeMaxSec={math.ceil(runtime_max_s)}s", "-p", "SendSIGKILL=yes",
+      "-p", f"TimeoutStopSec={UNIT_STOP_TIMEOUT_S}s", "-p", f"StandardOutput=append:{log_path}", "-p", f"StandardError=append:{log_path}",
+      "--", ENV_BINARY, "-i", *[f"{k}={v}" for k, v in env.items()], *cmd,
+    ]
+    proc = subprocess.Popen(argv, env=self._env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    rec = UnitRecord(name, unit, proc)
     with self._lock:
-      live = [(name, proc, note) for name, proc, note in self._procs if proc.poll() is None]
-    for _, proc, _ in live:
-      self._signal_group(proc.pid, signal.SIGTERM)
-    deadline = time.monotonic() + grace_s
-    for _, proc, note in live:
-      if proc.poll() is None:
-        try:
-          proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-          self._force_kill(proc, note)
-    for _, proc, _ in live:
-      if proc.poll() is None:
-        try:
-          proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-          pass
-    with self._lock:  # retire reaped sentinels: never signal a historical pid again
-      self._procs = [(n, p, note) for n, p, note in self._procs if p.poll() is None]
-    return [name for name, proc, _ in live if proc.poll() is None]
+      self._records.append(rec)
+    deadline = time.monotonic() + UNIT_START_SETTLE_S
+    while time.monotonic() < deadline:  # learn the unit's cgroup as soon as systemd reports it (a unit that already ended has none)
+      st = self.show(unit)
+      if st.get("ControlGroup"):
+        rec.control_group = st["ControlGroup"]
+        break
+      if proc.poll() is not None:
+        break
+      time.sleep(0.02)
+    self._log(f"started {name} as {unit} (cgroup {rec.control_group})")
+    return rec
 
-  def all_exited(self) -> bool:
+  def verify(self, rec: UnitRecord) -> bool:
+    """Through systemd: the unit is not live and its cgroup holds no process. Never trusts a process's own exit."""
+    st = self.show(rec.unit)
+    rec.state = st
+    rec.control_group = st.get("ControlGroup") or rec.control_group
+    pids = self.cgroup_pids(rec.control_group) if rec.control_group else None
+    rec.leftover_pids = list(pids or [])
+    rec.verified = "error" not in st
+    rec.gone = rec.verified and st.get("ActiveState") not in UNIT_LIVE_STATES and not rec.leftover_pids
+    return rec.gone
+
+  def kill(self, rec: UnitRecord) -> None:
+    self.systemctl("kill", "--signal=SIGKILL", rec.unit)
+    self.systemctl("stop", rec.unit)
+    self._wait_runner(rec)
+
+  @staticmethod
+  def _wait_runner(rec: UnitRecord, timeout_s: float = 5.0) -> None:
+    try:
+      rec.proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:  # systemd-run itself stuck: it is not the unit; drop it
+      rec.proc.kill()
+      rec.proc.wait(timeout=5.0)
+
+  def finish(self, rec: UnitRecord) -> dict[str, Any]:
+    """After the runner exited: verify through systemd, then unload a failed unit. Returns the unit record for the result."""
+    if not self.verify(rec):
+      self.kill(rec)
+      self.verify(rec)
+    self.systemctl("reset-failed", rec.unit)
+    return rec.summary()
+
+  def terminate_all(self) -> list[str]:
+    """Kill and stop every unit of this run that is not verified gone, then verify each. Returns the names still not gone."""
     with self._lock:
-      return all(proc.poll() is not None for _, proc, _ in self._procs)
+      pending = [r for r in self._records if not r.gone]
+    if pending:
+      self.systemctl("kill", "--signal=SIGKILL", self.unit_glob)
+      self.systemctl("stop", self.unit_glob)
+    for rec in pending:
+      self._wait_runner(rec)
+      if not self.verify(rec):
+        self.kill(rec)
+        self.verify(rec)
+      self.systemctl("reset-failed", rec.unit)
+    return [rec.name for rec in pending if not rec.gone]
+
+  def all_gone(self) -> bool:
+    with self._lock:
+      return all(rec.gone for rec in self._records)
+
+  def summaries(self) -> dict[str, Any]:
+    with self._lock:
+      return {rec.name: rec.summary() for rec in self._records}
+
+  # -- the watchdog unit
+
+  def watchdog_paths(self) -> dict[str, Path]:
+    logs = self.cfg.work_root / "logs"
+    return {"log": logs / "watchdog.log", "ready": logs / "watchdog.ready", "note": logs / "watchdog.note", "stop": logs / "watchdog.stop"}
+
+  def start_watchdog(self) -> None:
+    """Start the watchdog unit and wait for its ready handshake; refuse (nothing else started yet) if it does not report."""
+    paths = self.watchdog_paths()
+    for key in ("ready", "note", "stop"):
+      paths[key].unlink(missing_ok=True)
+    start = proc_start_time(os.getpid())
+    if start is None:
+      raise RuntimeError("Refusing: cannot read this process's start time from /proc")
+    cmd = [
+      self.cfg.python, "-B", "-I", str(self.cfg.watchdog_script), "--supervisor-pid", str(os.getpid()), "--supervisor-start", start,
+      "--offroad-param", str(self.cfg.offroad_param), "--unit-glob", self.unit_glob, "--systemctl", self.cfg.systemctl,
+      "--ready", str(paths["ready"]), "--note", str(paths["note"]), "--stop-file", str(paths["stop"]), "--poll-s", str(WATCHDOG_POLL_S),
+    ]
+    env = {k: self._env[k] for k in ("PATH", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "LANG", "LC_ALL") if k in self._env}
+    env.update({"PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1"})
+    rec = self.start("watchdog", cmd, env, self.cfg.work_root, paths["log"], self.cfg.run_bound_s(), unit=self.watchdog_unit)
+    with self._lock:  # the watchdog is not a workload: it is not in the kill glob and not a `children_exited` item
+      self._records.remove(rec)
+    self.watchdog = rec
+    deadline = time.monotonic() + self.cfg.watchdog_ready_timeout_s
+    while not paths["ready"].exists():
+      if rec.proc.poll() is not None or time.monotonic() > deadline:
+        self.stop_watchdog()
+        limit = f"{self.cfg.watchdog_ready_timeout_s:.0f} s (rc {rec.proc.poll()}); see {paths['log']}"
+        raise RuntimeError(f"Refusing: the watchdog unit {self.watchdog_unit} did not confirm monitoring within {limit}")
+      time.sleep(READY_POLL_S)
+    self._log(f"watchdog unit {self.watchdog_unit} is monitoring IsOffroad and pid {os.getpid()}")
+
+  def watchdog_failure(self) -> str | None:
+    rec = self.watchdog
+    if rec is None or rec.proc.poll() is None:
+      return None
+    return f"the watchdog unit {rec.unit} ended (rc {rec.proc.returncode}) while the benchmark was running"
+
+  def stop_watchdog(self) -> dict[str, Any]:
+    """Ask the watchdog to finish (stop file), then make sure its unit is gone; returns its note (may be empty)."""
+    rec = self.watchdog
+    if rec is None:
+      return {}
+    paths = self.watchdog_paths()
+    try:
+      paths["stop"].write_bytes(b"1")
+    except OSError:
+      pass
+    try:
+      rec.proc.wait(timeout=3.0)
+    except subprocess.TimeoutExpired:
+      pass
+    if not self.verify(rec):
+      self.kill(rec)
+      self.verify(rec)
+    self.systemctl("reset-failed", rec.unit)
+    self.watchdog_note = _load_note(paths["note"])
+    return self.watchdog_note
 
 
 @dataclass
@@ -456,7 +663,11 @@ class BenchmarkConfig:
   python: str = sys.executable
   worker_script: Path = field(default_factory=lambda: Path(__file__).resolve())
   guard_script: Path = field(default_factory=lambda: Path(__file__).resolve())  # runs the compiler under --guard-run
-  sentinel_script: Path = field(default_factory=lambda: Path(__file__).resolve().with_name(SENTINEL_SCRIPT_NAME))
+  watchdog_script: Path = field(default_factory=lambda: Path(__file__).resolve().with_name(WATCHDOG_SCRIPT_NAME))
+  systemd_run: str = "systemd-run"
+  systemctl: str = "systemctl"
+  cgroup_root: Path = DEFAULT_CGROUP_ROOT
+  watchdog_ready_timeout_s: float = WATCHDOG_READY_TIMEOUT_S
   allow_incomplete_roles: bool = False  # diagnostic runs without both load generators: never an acceptance pass
   compiler_script: Path | None = None
   child_env_extra: dict[str, str] = field(default_factory=dict)  # test instrumentation only; FORCED_CHILD_ENV still wins
@@ -499,8 +710,8 @@ class BenchmarkConfig:
       raise RuntimeError(f"Refusing: compile_timeout_s={self.compile_timeout_s} exceeds the maximum of {6 * MAX_PHASE_S:.0f} s.")
     if self.standalone_iters <= 0 or self.standalone_iters > 10000 or self.warmup_iters < 0 or self.warmup_iters > 1000:
       raise RuntimeError("Refusing: standalone_iters must be in 1..10000 and warmup_iters in 0..1000.")
-    if not self.sentinel_script.exists():
-      raise RuntimeError(f"Refusing: sentinel script {self.sentinel_script} not found; copy {SENTINEL_SCRIPT_NAME} next to this script.")
+    if not self.watchdog_script.exists():
+      raise RuntimeError(f"Refusing: watchdog script {self.watchdog_script} not found; copy {WATCHDOG_SCRIPT_NAME} next to this script.")
     missing = [r for r in REQUIRED_LOAD_ROLES if r not in self.resolved_load_pkls()]
     if missing and not self.allow_incomplete_roles:
       hint = "pass --allow-incomplete-roles for a diagnostic run that can never pass the gate"
@@ -508,6 +719,11 @@ class BenchmarkConfig:
 
   def missing_roles(self) -> list[str]:
     return [r for r in REQUIRED_LOAD_ROLES if r not in self.resolved_load_pkls()]
+
+  def run_bound_s(self) -> float:
+    """RuntimeMaxSec of the watchdog unit: generous upper bound on the whole run, after which systemd ends it regardless."""
+    per_phase = self.launch_margin_s + self.probe_timeout_s + self.phase_seconds + self.run_margin_s + self.standalone_iters * 1.0 + BARRIER_LEAD_S
+    return self.compile_timeout_s + 4 * per_phase + 60.0
 
   @property
   def scratch_tmp(self) -> Path:
@@ -557,14 +773,14 @@ def _validate_stream(stream: dict[str, Any], min_count: int, min_hz: float | Non
     problems.append("worker saw IsOffroad != 1")
   if stream.get("error"):
     problems.append(f"worker error: {stream['error']}")
-  note = stream.get("sentinel")
-  if not isinstance(note, dict):
-    problems.append("no sentinel record for this worker")
+  unit = stream.get("unit")
+  if not isinstance(unit, dict):
+    problems.append("no systemd unit record for this worker")
   else:
-    if note.get("tripped"):
-      problems.append(f"sentinel tripped: {note.get('reason')}")
-    if note.get("remaining"):
-      problems.append(f"sentinel could not kill descendants {note.get('remaining')}")
+    if unit.get("gone") is not True:
+      problems.append(f"unit {unit.get('unit')} not verified gone (state {unit.get('active_state')!r}, leftover pids {unit.get('leftover_pids')})")
+    if unit.get("result") != "success":
+      problems.append(f"unit result {unit.get('result')!r} (exec status {unit.get('exec_main_status')!r})")
   samples = stream.get("samples_ms")
   if not isinstance(samples, list) or len(samples) < min_count:
     problems.append(f"only {0 if not isinstance(samples, list) else len(samples)} samples, need >= {min_count}")
@@ -763,11 +979,14 @@ def run_parked_benchmark(cfg: BenchmarkConfig, log: Callable[[str], None] = prin
     "gate_pass": False,
   }
 
-  sup = WorkerSupervisor(log, cfg.sentinel_script, cfg.offroad_param, cfg.python)
+  sup = SystemdUnits(cfg, log)
+  sup.preflight()
+  result["run_id"] = sup.run_id
+  result["unit_glob"] = sup.unit_glob
   if not _SUPERVISORS:
     atexit.register(_terminate_registered_supervisors)
   _SUPERVISORS.append(sup)
-  wd = ParkedWatchdog(cfg.offroad_param, on_trip=lambda reason: (log(f"WATCHDOG TRIP: {reason}"), sup.terminate_all()))
+  wd = ParkedWatchdog(cfg.offroad_param, on_trip=lambda reason: (log(f"WATCHDOG TRIP: {reason}"), sup.terminate_all()), liveness=sup.watchdog_failure)
 
   def on_signal(signum: int, _frame: Any) -> None:
     raise BenchmarkAborted(f"received {signal.Signals(signum).name}", EXIT_ABORTED_SIGNAL)
@@ -776,6 +995,7 @@ def run_parked_benchmark(cfg: BenchmarkConfig, log: Callable[[str], None] = prin
   previous = {sig: signal.signal(sig, on_signal) for sig in handled}
   children_left: list[str] = []
   try:
+    sup.start_watchdog()  # must be monitoring before the first workload unit exists
     wd.start()
     _compile_if_needed(cfg, sup, wd, log)
     result["phases"]["probe"] = _run_phase(cfg, sup, wd, log, "probe", [("detector", cfg.pkl_path), *load_pkls.items()], iters=3, warmup=1,
@@ -802,13 +1022,18 @@ def run_parked_benchmark(cfg: BenchmarkConfig, log: Callable[[str], None] = prin
     for sig in handled:  # a second signal must not interrupt the teardown
       signal.signal(sig, signal.SIG_IGN)
     wd.stop()
-    children_left = sup.terminate_all()
+    children_left = sup.terminate_all()  # kills what is left and verifies every unit through systemd (state + empty cgroup)
+    result["watchdog"] = sup.stop_watchdog()
     for sig, prev in previous.items():
       signal.signal(sig, prev)
     result["params_after"] = snapshot_params(cfg.params_dir)
     result["params_changed"] = {k: (params_before[k], result["params_after"][k]) for k in params_before if params_before[k] != result["params_after"][k]}
-    result["children_exited"] = not children_left
+    result["children_exited"] = not children_left and sup.all_gone()
     result["children_left"] = children_left
+    result["units"] = sup.summaries()
+    if sup.watchdog is not None:
+      result["units"]["watchdog"] = sup.watchdog.summary()
+    _write_json_atomic(cfg.work_root / "logs" / "units.json", result["units"])
     result["scratch_leftovers"] = _collect_and_remove_scratch(cfg)
 
   phases = result["phases"]
@@ -826,11 +1051,11 @@ def run_parked_benchmark(cfg: BenchmarkConfig, log: Callable[[str], None] = prin
 
 
 def _guard_args(cfg: BenchmarkConfig, deadline_s: float) -> list[str]:
-  # The workload's parent is its sentinel, which substitutes its own pid for the token.
-  return ["--offroad-param", str(cfg.offroad_param), "--parent-pid", SENTINEL_PID_TOKEN, "--deadline-s", str(deadline_s)]
+  # The in-process backstop polls the supervisor's pid (its parent is the systemd user manager).
+  return ["--offroad-param", str(cfg.offroad_param), "--supervisor-pid", str(os.getpid()), "--deadline-s", str(deadline_s)]
 
 
-def _compile_if_needed(cfg: BenchmarkConfig, sup: WorkerSupervisor, wd: ParkedWatchdog, log: Callable[[str], None]) -> None:
+def _compile_if_needed(cfg: BenchmarkConfig, sup: SystemdUnits, wd: ParkedWatchdog, log: Callable[[str], None]) -> None:
   if cfg.pkl_path.exists() and cfg.pkl_path.stat().st_size > 1024:
     log(f"compile: using cached {cfg.pkl_path}")
     return
@@ -840,44 +1065,43 @@ def _compile_if_needed(cfg: BenchmarkConfig, sup: WorkerSupervisor, wd: ParkedWa
   if not cfg.onnx_path.exists():
     raise RuntimeError(f"Refusing: ONNX {cfg.onnx_path} not found")
   env = _child_env(cfg, {"DEV": "QCOM", "IMAGE": "1", "FLOAT16": "1", "NOLOCALS": "1", "JIT_BATCH_SIZE": "0", "OPENPILOT_HACKS": "1"})
-  # The compiler runs under a sentinel (owns the whole tree, clang helpers included) and inside a guard process
-  # (in-process backstop), from the scratch tmp directory: its dump_pickle creates a temporary file in the cwd.
+  # The compiler runs as its own systemd unit (systemd owns the whole cgroup, clang helpers included) and inside a guard
+  # process (in-process backstop), from the scratch tmp directory: its dump_pickle creates a temporary file in the cwd.
   cmd = [
     cfg.python, "-B", str(cfg.guard_script), "--guard-run", *_guard_args(cfg, cfg.compile_timeout_s + 5.0),
     "--guard-note", str(cfg.work_root / "logs" / "compile.guard"), "--",
     str(compiler), str(cfg.onnx_path), str(cfg.pkl_path), "--out-of-band", "--benchmark-runs", "1",
   ]
   wd.check()
-  note_path = cfg.work_root / "logs" / "compile.sentinel.json"
-  proc = sup.spawn("compile", cmd, env, cfg.scratch_tmp, cfg.work_root / "logs" / "compile.log", note_path, cfg.compile_timeout_s + 5.0)
-  code, timed_out = _wait_supervised(sup, wd, proc, cfg.compile_timeout_s)
-  note = _load_note(note_path)
-  if timed_out or code != 0 or note.get("tripped") or note.get("remaining"):
+  rec = sup.start("compile", cmd, env, cfg.scratch_tmp, cfg.work_root / "logs" / "compile.log", cfg.compile_timeout_s + 5.0)
+  code, timed_out = _wait_supervised(sup, wd, rec, cfg.compile_timeout_s)
+  unit = sup.finish(rec)
+  if timed_out or code != 0 or not unit["gone"] or unit["result"] != "success":
     log_hint = cfg.work_root / "logs" / "compile.log"
-    raise RuntimeError(f"compile failed (exit {code!r}, timed_out={timed_out}, sentinel={note.get('reason')!r}); see {log_hint}")
+    raise RuntimeError(f"compile failed (exit {code!r}, timed_out={timed_out}, unit result {unit['result']!r}, gone={unit['gone']}); see {log_hint}")
   if not (cfg.pkl_path.exists() and cfg.pkl_path.stat().st_size > 1024):
     raise RuntimeError(f"compile produced no usable pickle at {cfg.pkl_path}")
   log(f"compile: wrote {cfg.pkl_path}")
 
 
-def _wait_supervised(sup: WorkerSupervisor, wd: ParkedWatchdog, proc: subprocess.Popen[bytes], timeout_s: float) -> tuple[int | None, bool]:
-  """Poll a child so the watchdog and signals stay responsive; kill it at the timeout."""
+def _wait_supervised(sup: SystemdUnits, wd: ParkedWatchdog, rec: UnitRecord, timeout_s: float) -> tuple[int | None, bool]:
+  """Poll a unit's runner so the watchdog and signals stay responsive; stop the unit at the timeout."""
   deadline = time.monotonic() + timeout_s
-  while proc.poll() is None:
+  while rec.proc.poll() is None:
     if wd.tripped.is_set():
-      sup.kill(proc)
-      raise BenchmarkAborted(f"offroad watchdog tripped: {wd.reason}", EXIT_ABORTED_OFFROAD)
+      sup.kill(rec)
+      raise BenchmarkAborted(f"watchdog tripped: {wd.reason}", wd.exit_code)
     if time.monotonic() > deadline:
-      sup.kill(proc)
-      return proc.poll(), True
+      sup.kill(rec)
+      return rec.proc.poll(), True
     time.sleep(0.05)
   wd.check()  # a child that died because IsOffroad changed must surface as an offroad abort, not a child failure
-  return proc.returncode, False
+  return rec.proc.returncode, False
 
 
 def _run_phase(
   cfg: BenchmarkConfig,
-  sup: WorkerSupervisor,
+  sup: SystemdUnits,
   wd: ParkedWatchdog,
   log: Callable[[str], None],
   phase: str,
@@ -896,7 +1120,7 @@ def _run_phase(
   start_path = workers_dir / f"{phase}.start"
   start_path.unlink(missing_ok=True)
   child_deadline_s = ready_timeout_s + BARRIER_LEAD_S + run_timeout_s + 5.0  # the child's own backstop, slightly after ours
-  procs: dict[str, subprocess.Popen[bytes]] = {}
+  procs: dict[str, UnitRecord] = {}
   paths: dict[str, Path] = {}
   ready_paths: dict[str, Path] = {}
   for role, pkl in jobs:
@@ -911,8 +1135,7 @@ def _run_phase(
       *_guard_args(cfg, child_deadline_s), "--rate", str(role_rate), "--duration", str(duration_s), "--iters", str(iters), "--warmup", str(warmup),
     ]
     wd.check()  # immediately before every launch
-    procs[role] = sup.spawn(f"{phase}-{role}", cmd, _child_env(cfg), cfg.scratch_tmp, cfg.work_root / "logs" / f"{phase}-{role}.log",
-                            result_path.with_suffix(".sentinel.json"), child_deadline_s)
+    procs[role] = sup.start(f"{phase}-{role}", cmd, _child_env(cfg), cfg.scratch_tmp, cfg.work_root / "logs" / f"{phase}-{role}.log", child_deadline_s)
     paths[role] = result_path
     ready_paths[role] = ready_path
 
@@ -922,23 +1145,23 @@ def _run_phase(
   ready_deadline = time.monotonic() + ready_timeout_s
   while not_ready and not exited_early and time.monotonic() < ready_deadline:
     if wd.tripped.is_set():
-      raise BenchmarkAborted(f"offroad watchdog tripped: {wd.reason}", EXIT_ABORTED_OFFROAD)
+      raise BenchmarkAborted(f"watchdog tripped: {wd.reason}", wd.exit_code)
     for role in sorted(not_ready):
       if ready_paths[role].exists():
         not_ready.discard(role)
-      elif procs[role].poll() is not None:
+      elif procs[role].proc.poll() is not None:
         exited_early.append(role)
     time.sleep(READY_POLL_S)
   if not_ready or exited_early:
     why = f"{sorted(not_ready)} not ready within {ready_timeout_s:.0f} s" if not exited_early else f"{exited_early} exited before ready"
     log(f"phase {phase}: barrier failed: {why}; start never released, killing the phase")
-    for proc in procs.values():
-      sup.kill(proc)
+    for rec in procs.values():
+      sup.kill(rec)
     streams: dict[str, dict[str, Any]] = {}
     for role in procs:
       stream = _load_stream(paths[role])
-      stream.update({"exit_code": procs[role].returncode, "timed_out": role in not_ready, "role": role, "phase": phase, "pkl": str(dict(jobs)[role]),
-                     "barrier_failed": why, "sentinel": _load_note(paths[role].with_suffix(".sentinel.json"))})
+      stream.update({"exit_code": procs[role].proc.returncode, "timed_out": role in not_ready, "role": role, "phase": phase,
+                     "pkl": str(dict(jobs)[role]), "barrier_failed": why, "unit": sup.finish(procs[role])})
       stream["ready"] = False if role in not_ready else stream.get("ready")
       streams[role] = _validate_stream(stream, 1, None, duration_s)
       streams[role]["problems"].insert(0, f"barrier failed: {why}")
@@ -955,11 +1178,10 @@ def _run_phase(
 
   deadline = t_start + run_timeout_s
   streams = {}
-  for role, proc in procs.items():
-    code, timed_out = _wait_supervised(sup, wd, proc, max(0.0, deadline - time.monotonic()))
+  for role, rec in procs.items():
+    code, timed_out = _wait_supervised(sup, wd, rec, max(0.0, deadline - time.monotonic()))
     stream = _load_stream(paths[role])
-    stream.update({"exit_code": code, "timed_out": timed_out, "role": role, "phase": phase, "pkl": str(dict(jobs)[role]),
-                   "sentinel": _load_note(paths[role].with_suffix(".sentinel.json"))})
+    stream.update({"exit_code": code, "timed_out": timed_out, "role": role, "phase": phase, "pkl": str(dict(jobs)[role]), "unit": sup.finish(rec)})
     role_rate = 0.0 if iters else (cfg.detector_fps if role == "detector" else rate_hz)
     min_count = iters if iters else int(math.ceil(duration_s * role_rate * cfg.min_sample_frac))
     min_hz = None if not role_rate else cfg.min_rate_frac * role_rate
@@ -971,7 +1193,7 @@ def _run_phase(
 
 
 def _load_note(path: Path) -> dict[str, Any]:
-  """The sentinel's note; `{}` (never healthy) when missing or unreadable."""
+  """A JSON note (the watchdog's); `{}` when missing or unreadable."""
   try:
     data = json.loads(path.read_text(encoding="utf-8"))
   except (OSError, ValueError):
@@ -1006,15 +1228,16 @@ def _arm_parent_death_signal() -> None:
 
 
 class ChildGuard:
-  """Child-side lifetime guard, independent of the supervisor.
+  """In-process backstop (the enforcement is systemd's: the unit's RuntimeMaxSec and the watchdog unit's kill).
 
-  Arms PR_SET_PDEATHSIG, verifies the parent is still the supervisor (closing the fork/exec race), then polls every
-  100 ms: parent pid unchanged, IsOffroad exactly b'1', own wall deadline not exceeded. On any failure `on_trip`
-  runs (best effort, bounded) and the whole process group, this process included, is SIGKILLed.
+  Arms PR_SET_PDEATHSIG (the parent is the systemd user manager, or whatever started this process in a test), verifies
+  the supervisor pid is alive, then polls every 100 ms: supervisor alive, IsOffroad exactly b'1', own wall deadline not
+  exceeded. On any failure `on_trip` runs (best effort, bounded) and the whole process group, this process included,
+  is SIGKILLed. It cannot run while this process holds the GIL in native code; that case is the unit's to stop.
   """
 
-  def __init__(self, parent_pid: int, offroad_param: Path, deadline_s: float, on_trip: Callable[[str], None]) -> None:
-    self.parent_pid = parent_pid
+  def __init__(self, supervisor_pid: int, offroad_param: Path, deadline_s: float, on_trip: Callable[[str], None]) -> None:
+    self.supervisor_pid = supervisor_pid
     self.offroad_param = offroad_param
     self.deadline_s = deadline_s
     self._on_trip = on_trip
@@ -1029,8 +1252,8 @@ class ChildGuard:
     self._thread.start()
 
   def failure(self) -> str | None:
-    if os.getppid() != self.parent_pid:
-      return f"supervisor disappeared (ppid {os.getppid()} != {self.parent_pid})"
+    if proc_start_time(self.supervisor_pid) is None:
+      return f"supervisor disappeared (pid {self.supervisor_pid} is gone)"
     try:
       assert_offroad(self.offroad_param)
     except Exception as exc:  # any read failure is a trip
@@ -1057,7 +1280,7 @@ class ChildGuard:
     writer = threading.Thread(target=self._on_trip, args=(reason,), name="trip-write", daemon=True)
     writer.start()
     writer.join(TRIP_WRITE_BOUND_S)
-    if os.getpgrp() == os.getpid():  # we lead our own group (the sentinel starts the workload with setsid)
+    if os.getpgrp() == os.getpid():  # we lead our own group (systemd starts a unit's main process in its own session)
       os.killpg(os.getpgrp(), signal.SIGKILL)
     os.kill(os.getpid(), signal.SIGKILL)
     os._exit(EXIT_WORKER_ORPHANED)
@@ -1090,9 +1313,9 @@ def worker_main(args: argparse.Namespace) -> int:
     out["offroad_tripped"] = "offroad" in reason.lower()
     write()
 
-  guard = ChildGuard(args.parent_pid, offroad_param, args.deadline_s, on_trip)
+  guard = ChildGuard(args.supervisor_pid, offroad_param, args.deadline_s, on_trip)
   try:
-    guard.install()  # before numpy, tinygrad or openpilot: a blocked import is already covered
+    guard.install()  # before numpy, tinygrad or openpilot: a blocked import is already covered by the backstop too
     import numpy as np
 
     from openpilot.selfdrive.modeld.helpers import load_oob
@@ -1209,7 +1432,7 @@ def guard_run_main(args: argparse.Namespace, script_argv: list[str]) -> int:
       with open(note_path, "a", encoding="utf-8") as fh:
         fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} guard trip: {reason}\n")
 
-  guard = ChildGuard(args.parent_pid, Path(args.offroad_param), args.deadline_s, on_trip)
+  guard = ChildGuard(args.supervisor_pid, Path(args.offroad_param), args.deadline_s, on_trip)
   guard.install()
   script = Path(script_argv[0]).resolve()
   sys.argv = [str(script), *script_argv[1:]]
@@ -1260,7 +1483,7 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument("--phase", default="", help=argparse.SUPPRESS)
   parser.add_argument("--result", default="", help=argparse.SUPPRESS)
   parser.add_argument("--offroad-param", default=str(OFFROAD_PARAM_PATH), help=argparse.SUPPRESS)
-  parser.add_argument("--parent-pid", type=int, default=0, help=argparse.SUPPRESS)
+  parser.add_argument("--supervisor-pid", type=int, default=0, help=argparse.SUPPRESS)
   parser.add_argument("--deadline-s", type=float, default=0.0, help=argparse.SUPPRESS)
   parser.add_argument("--rate", type=float, default=0.0, help=argparse.SUPPRESS)
   parser.add_argument("--duration", type=float, default=0.0, help=argparse.SUPPRESS)
@@ -1269,8 +1492,8 @@ def main(argv: list[str] | None = None) -> int:
   args = parser.parse_args(argv)
 
   if args.worker or args.guard_run:
-    if args.parent_pid <= 0 or args.deadline_s <= 0:
-      parser.error("child modes require --parent-pid and a positive --deadline-s")
+    if args.supervisor_pid <= 0 or args.deadline_s <= 0:
+      parser.error("child modes require --supervisor-pid and a positive --deadline-s")
     if args.guard_run:
       return guard_run_main(args, script_argv)
     return worker_main(args)

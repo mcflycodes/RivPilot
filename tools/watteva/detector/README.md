@@ -73,9 +73,10 @@ What the script does and does not touch:
 - Writes only under `--work-root` (default `/data/tmp/c4`): `result.json` (+ `.tmp`), the
   compiled `--pkl`, `cache/tinygrad/cache.db` (+ sqlite journal; the tinygrad compiler cache,
   redirected with `XDG_CACHE_HOME` and `CACHEDB`), `workers/<phase>-<role>.json` (+ `.tmp`),
-  the barrier files `workers/<phase>-<role>.ready` and `workers/<phase>.start`, the sentinel notes
-  `workers/<phase>-<role>.sentinel.json` and `logs/compile.sentinel.json` (+ `.tmp`), `logs/*.log`
-  and `logs/compile.guard`, plus two scratch directories `tmp/` (cwd, `TMPDIR`, `TMP`, `TEMP` of every
+  the barrier files `workers/<phase>-<role>.ready` and `workers/<phase>.start`, `logs/*.log`,
+  `logs/compile.guard`, the watchdog unit's `logs/watchdog.ready`, `logs/watchdog.note`,
+  `logs/watchdog.stop` (+ `.tmp`), `logs/units.json` (what systemd reported for every unit), plus
+  two scratch directories `tmp/` (cwd, `TMPDIR`, `TMP`, `TEMP` of every
   child; the compiler's `dump_pickle` creates a temporary file in its cwd) and `home/` (`HOME` of
   every child). Both are removed at the end of the run; any file found in them first is listed
   in `scratch_leftovers` and fails the gate.
@@ -86,51 +87,63 @@ What the script does and does not touch:
   writes the GPU's global idle timer (`/sys/class/kgsl/kgsl-3d0/idle_timer`) and only restores a
   hard-coded value from an atexit hook that a kill skips. Every child also gets
   `PYTHONDONTWRITEBYTECODE=1`, `PYTHONNOUSERSITE=1` and single-thread BLAS/OMP caps.
-- Runs GPU work only in child processes, each started by its own sentinel and running in its own
-  session and process group: a compile step (`compile_onnx.py` executed inside a `--guard-run`
-  guard process), load generators (the stock `driving_tinygrad.pkl` and
-  `dmonitoring_model_tinygrad.pkl` loaded with the production `load_oob`, run at 20 Hz on zero
-  inputs) and the detector worker. The supervisor and the sentinel never import tinygrad,
-  openpilot or numpy.
-- Refuses to start when the work root's `workers/`, `logs/`, `cache/`, `tmp/` or `home/` is a
-  symlink, when any timing argument is not a finite positive number (`--phase-seconds` and the
-  margins at most 600 s, the compile timeout at most 3600 s), or when `parked_sentinel.py` is not
-  next to the script.
+- Runs GPU work only in transient systemd user units (`watteva-bench-<run>-<name>.service`), one
+  per child: a compile step (`compile_onnx.py` executed inside a `--guard-run` guard process),
+  load generators (the stock `driving_tinygrad.pkl` and `dmonitoring_model_tinygrad.pkl` loaded
+  with the production `load_oob`, run at 20 Hz on zero inputs) and the detector worker. Besides
+  these, one transient unit `watteva-watchdog-<run>.service` runs `parked_watchdog.py`. The
+  supervisor and the watchdog never import tinygrad, openpilot or numpy. No unit has
+  `Restart=`; every unit has `RuntimeMaxSec=` and `KillMode=control-group`.
+- Refuses to start when `systemctl --user is-system-running` is not `running` or `degraded`,
+  when `XDG_RUNTIME_DIR` is unset and `/run/user/<uid>` does not exist, when `/sys/fs/cgroup` is
+  not a cgroup2 root, when a probe `systemd-run --user --wait` unit fails, when the work root's
+  `workers/`, `logs/`, `cache/`, `tmp/` or `home/` is a symlink, when any timing argument is not
+  a finite positive number (`--phase-seconds` and the margins at most 600 s, the compile timeout
+  at most 3600 s), or when `parked_watchdog.py` is not next to the script. There is no fallback
+  to plain child processes.
+
+Safety mechanics, process ownership: systemd owns every workload tree. Each child runs as
+`systemd-run --user --wait --unit=watteva-bench-<run>-<name>.service -p KillMode=control-group
+-p RuntimeMaxSec=<deadline> -p SendSIGKILL=yes -p TimeoutStopSec=2 -p StandardOutput=append:<log>
+-- /usr/bin/env -i K=V ... CMD`, so everything it starts (the compiler's clang helpers included,
+whether they fork, setsid or double-fork) is in the unit's cgroup and is killed by systemd when
+the unit is stopped or its deadline passes, whatever happened to the supervisor or the watchdog.
+Before reporting `children_exited`, the supervisor checks every unit through systemd (`systemctl
+--user show -p ActiveState,SubState,...`) and reads the unit's `cgroup.procs`; a unit still live
+or a cgroup with any process is a child still alive (`children_left`) and fails the gate. The
+result's `units` section records what systemd reported for each one.
+
+Safety mechanics, watchdog unit (independent of the supervisor and of every workload; this is
+what survives a SIGKILL of the supervisor, an SSH drop or a supervisor bug): before the first
+workload unit exists the supervisor starts `parked_watchdog.py` as its own transient unit
+(`watteva-watchdog-<run>.service`, standard library only) and waits for its ready handshake; no
+handshake within 10 s means nothing else is started (exit 2). Every 50 ms the watchdog requires
+the supervisor to be alive (pid plus kernel start time) and `IsOffroad` to read exactly the byte
+`1` (missing, unreadable, empty, partial or any other value counts as onroad). On a trip it runs
+`systemctl --user kill --signal=SIGKILL` and `stop` on `watteva-bench-<run>-*`, repeating until
+`list-units` shows none live, then records what it did. It never blocks on diagnostic I/O: the
+ready file and the note are written by forked children it never waits for. Detection lags an
+event by up to one poll plus scheduling; `cleanup_after_detection_s` in its note is the time from
+noticing the trip to systemd reporting no live workload unit (a measurement, not a bound).
 
 Safety mechanics, supervisor side: `IsOffroad` must contain exactly the byte `1` (no newline). A
-watchdog thread re-reads it every 100 ms for the whole run and a synchronous re-read happens
-immediately before every process launch and before every window release. Any failure kills every
-child process group and aborts with exit 3. SIGTERM, SIGHUP and SIGINT to the supervisor tear
-down every child group and exit 4; a second signal cannot interrupt the teardown, and an `atexit`
-hook backs it up.
+watchdog thread re-reads it every 100 ms for the whole run, also checks that the watchdog unit is
+still running, and a synchronous re-check happens immediately before every launch and after
+every wait. Any failure stops every workload unit through systemd and aborts: exit 3 when
+`IsOffroad` changed, exit 6 when the watchdog unit ended. SIGTERM, SIGHUP and SIGINT to the
+supervisor do the same with exit 4; a second signal cannot interrupt the teardown, and an
+`atexit` hook backs it up.
 
-Safety mechanics, sentinel side (independent of the supervisor and of the workload; this is what
-survives a SIGKILL of the supervisor, an SSH drop, a supervisor bug, or a workload stuck in an
-import, a native call or a GIL-holding loop): every child, the compiler included, is started by
-its own `parked_sentinel.py`, a standard-library-only process (`python -B -I`) that makes itself
-a child sub-reaper (`PR_SET_CHILD_SUBREAPER`), arms `PR_SET_PDEATHSIG` (SIGTERM), verifies its
-parent is the supervisor and starts the workload in a new session and process group. Every 50 ms
-it reaps exited descendants, re-checks its parent, re-reads `IsOffroad` (must be exactly the byte
-`1`; missing, unreadable, empty, partial or any other value counts as onroad), enforces the phase
-deadline (model load and warmup included) and notices a workload that exited leaving descendants.
-On any trip it SIGKILLs the workload's process group, then every remaining descendant found by
-walking `/proc` (helpers that called `setsid` included, such as the compiler's clang processes),
-reaps them, and only then writes its note (`*.sentinel.json`: workload pid, reason, pids killed,
-pids remaining, measured `reaction_s`). Worst-case reaction is one poll period plus the param
-read and the kill, under 200 ms; killing never waits on a write or a lock. A sentinel that
-tripped or reports a remaining descendant fails the phase and the gate.
+The workload keeps an in-process guard as a backstop only: `PR_SET_PDEATHSIG` armed before any
+optional import, a 100 ms thread re-checking `IsOffroad`, the supervisor pid and the deadline, a
+bounded (200 ms) diagnostic write, then SIGKILL of its own group. It cannot run while the
+workload holds the GIL in native code or is inside an import, which is why enforcement is
+systemd's.
 
-The workload keeps an in-process guard as a backstop only: `PR_SET_PDEATHSIG` (SIGKILL, parent =
-its sentinel) armed before any optional import, a 100 ms thread re-checking `IsOffroad`, the
-parent pid and the deadline, a bounded (200 ms) diagnostic write, then SIGKILL of its own group.
-It cannot run while the workload holds the GIL in native code or is inside an import, which is
-why enforcement lives in the sentinel.
-
-Exit codes of the supervisor: 0 gate pass, 1 gate fail (a sentinel trip surfaces here, with the
-reason in the stream's `sentinel` record), 2 refused (precondition), 3 offroad abort, 4 signal
-abort. Sentinel exit codes (`parked_sentinel.py`): the workload's own code when it ended by itself
-and left nothing behind, otherwise 3 offroad, 4 supervisor gone, 6 deadline, 7 orphans left
-behind, 8 signalled, 9 setup refused.
+Exit codes of the supervisor: 0 gate pass, 1 gate fail, 2 refused (precondition, including an
+unusable user systemd or a watchdog that never confirmed), 3 offroad abort, 4 signal abort, 6 the
+watchdog unit ended during the run. Watchdog exit codes (`parked_watchdog.py`): 0 stop requested,
+3 offroad, 4 supervisor gone, 9 setup refused.
 
 Measurement protocol: in every phase all workers load and warm up, then write a ready file; only
 when every worker is ready does the supervisor release a start file with a common monotonic
@@ -151,8 +164,9 @@ roles, `driving` and `dmonitoring`, must be configured (`--load-pkl driving=… 
 dmonitoring=…`) and present, healthy and covering in the baseline and in the treatment; a
 missing role fails the gate. `--allow-incomplete-roles` permits a run with fewer roles for
 diagnosis only; its result is marked `acceptance: incomplete` and never passes. A missing,
-failed, interrupted, empty, non-finite, never-ready, non-overlapping or sentinel-tripped stream
-fails the gate.
+failed, interrupted, empty, non-finite, never-ready or non-overlapping stream fails the gate, and
+so does one whose unit systemd does not report as finished with result `success` and an empty
+cgroup.
 
 What the benchmark does not measure: it measures synthetic-workload GPU-kernel contention
 between the two stock pickles and the candidate, with the truck parked. It does not run camerad,
@@ -160,18 +174,25 @@ the ISP, VisionIPC warps, the real `modeld`/`dmonitoringmodeld` processes, their
 scheduling or the rest of the onroad process set; it uses the stock driving pickle, not the GWM
 V9 model the truck drives with (assumed to cost about the same; unverified); and it says nothing
 about thermal behaviour over a drive, about detector accuracy, or about what happens when
-openpilot starts while a detector is running (the sentinel containment protects the benchmark
-run, it is not the onroad integration design). The reaction bound is measured on the host in
-tests and recorded per run on the device, not guaranteed under device scheduling pressure. A
-pass is necessary, not sufficient, for an onroad trial and is not a bound on GWM V9.
+openpilot starts while a detector is running (the containment protects the benchmark run, it is
+not the onroad integration design). Containment is only as good as the device's systemd user
+manager and cgroup tree: the tests exercise it against a stand-in and against the host's own user
+systemd, not against the device's systemd 255 on kernel 4.9. Detection lags an onroad transition
+by up to one 50 ms poll plus scheduling delay, and the recorded cleanup time is a host measurement,
+not a guarantee under device scheduling pressure. A pass is necessary, not sufficient, for an
+onroad trial and is not a bound on GWM V9.
 
 Exact commands, and recovery after a hard kill, are in the module docstring of
-`on_device_benchmark.py` (copy `parked_sentinel.py` next to it on the device). Recovery in short:
-`pgrep -af "on_device_benchmark|parked_sentinel|clang"` (expected empty: each sentinel gets
-SIGTERM when the supervisor dies and kills its whole tree, a killed sentinel takes its workload
-with it, and otherwise everything stops at its deadline or as soon as `IsOffroad` is not `1`;
-`pkill -KILL -f "on_device_benchmark|parked_sentinel"` only if any remain), confirm
-`/data/params/d/IsOffroad` is unchanged (the script never writes params), then `rm -rf /data/tmp/c4`.
+`on_device_benchmark.py` (copy `parked_watchdog.py` next to it on the device; run with
+`XDG_RUNTIME_DIR` set, or let the script default it to `/run/user/<uid>`). Recovery in short:
+`systemctl --user list-units --all 'watteva-bench-*' 'watteva-watchdog-*'` (expected: nothing
+active; when the supervisor dies the watchdog unit stops every workload unit, when the watchdog
+dies the supervisor does, and every unit has its own `RuntimeMaxSec`), then
+`systemctl --user stop 'watteva-bench-*' 'watteva-watchdog-*'` and
+`systemctl --user reset-failed 'watteva-bench-*' 'watteva-watchdog-*'` to kill anything left and
+unload the records, `pgrep -af "on_device_benchmark|parked_watchdog|clang"` (expected empty),
+confirm `/data/params/d/IsOffroad` is unchanged (the script never writes params), then
+`rm -rf /data/tmp/c4`.
 
 ## Tests
 

@@ -27,7 +27,7 @@ def main() -> int:
   for name in ("--role", "--phase", "--pkl", "--result", "--offroad-param"):
     p.add_argument(name, required=True)
   p.add_argument("--worker", action="store_true")
-  p.add_argument("--parent-pid", type=int, default=0)
+  p.add_argument("--supervisor-pid", type=int, default=0)
   p.add_argument("--deadline-s", type=float, default=0.0)
   p.add_argument("--rate", type=float, default=0.0)
   p.add_argument("--duration", type=float, default=0.0)
