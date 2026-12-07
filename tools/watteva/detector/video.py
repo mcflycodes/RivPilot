@@ -24,11 +24,13 @@ def decode_sampled_frames(
   start_s: float = 0.0,
   end_s: float | None = None,
   max_frames: int | None = None,
+  decode_threads: int | None = None,
 ) -> Iterator[SampledFrame]:
   """Decode frames from `fcamera.hevc` (or any PyAV-readable video) at `sample_fps`.
 
   Raw Annex-B `fcamera.hevc` streams have no container PTS timestamps, so frame
   time is computed deterministically from the 20 Hz sensor frame index (`idx / source_fps`).
+  `decode_threads` caps libav's decoder threads (default: libav picks, about one per core).
   """
   if sample_fps <= 0.0:
     raise ValueError("sample_fps must be > 0")
@@ -38,6 +40,8 @@ def decode_sampled_frames(
   with av.open(str(video_path)) as container:
     stream = container.streams.video[0]
     stream.thread_type = "AUTO"
+    if decode_threads is not None:
+      stream.codec_context.thread_count = max(1, decode_threads)
     for idx, frame in enumerate(container.decode(stream)):
       ts = idx / source_fps
       if ts + 1e-6 < start_s:

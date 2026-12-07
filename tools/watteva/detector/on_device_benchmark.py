@@ -1,24 +1,46 @@
 #!/usr/bin/env python3
-"""Parked on-device Qualcomm Adreno 630 (`tinygrad` QCOM) benchmark for Chunk C4.
+"""Parked on-device GPU benchmark (`tinygrad` QCOM) for the C4 candidate detector.
 
 IMPORTANT: DO NOT RUN WITHOUT owner's explicit approval AND THE TRUCK PARKED OFFROAD.
 Fail-closed safety check: requires `/data/params/d/IsOffroad` to exist and equal `1`
-(`IsOnroad` does not exist on this AdventurePilot build).
+(`IsOnroad` does not exist on this AdventurePilot build). The check repeats before
+compiling, before every timed iteration and throughout both sampling phases.
 
-What it measures on the comma four (`mici`, Snapdragon 845 / Adreno 630):
-1. Compiles (or loads cached) the candidate ONNX detector via openpilot's exact
-   `tinygrad` QCOM OpenCL flags (`DEV=QCOM IMAGE=1 FLOAT16=1 NOLOCALS=1 JIT_BATCH_SIZE=0 OPENPILOT_HACKS=1`).
+What it measures on the comma (Qualcomm GPU via tinygrad's QCOM backend):
+1. Compiles (or loads cached) the candidate ONNX detector with openpilot's QCOM flags
+   (`DEV=QCOM IMAGE=1 FLOAT16=1 NOLOCALS=1 JIT_BATCH_SIZE=0 OPENPILOT_HACKS=1`), as the
+   `modeld` SConscript does.
 2. Standalone detector GPU/wall execution time (p50, p95, p99, max ms).
-3. Concurrent A/B contention benchmark while offroad:
-   - Temporarily enables `IsDriverViewEnabled=1` so `manager` runs `camerad` (20 Hz)
-     and `dmonitoringmodeld` (~15 ms GPU @ 20 Hz) with controls (`card`/`controlsd`/`selfdrived`) OFF,
-     and launches the active driving model (`openpilot.sunnypilot.modeld_v2.modeld` or stock `modeld --demo`).
-   - Phase A (baseline, `--phase-seconds 30`): records `modelV2.modelExecutionTime`,
-     `modelV2.frameDropPerc`, and `driverStateV2.gpuExecutionTime` WITHOUT the detector.
-   - Phase B (concurrent, `--phase-seconds 30`): runs the detector on GPU at `--fps` (default 4 Hz)
-     alongside `modeld` + `dmonitoringmodeld`, recording any shift in `modelV2.modelExecutionTime`
-     and `frameDropPerc`.
-   - Always restores `IsDriverViewEnabled=0` and terminates any spawned `modeld` child on exit.
+3. Concurrent A/B contention while offroad:
+   - Temporarily sets `IsDriverViewEnabled=1` so `manager` runs `camerad` and
+     `dmonitoringmodeld` with controls off, and launches the active driving model
+     (`openpilot.sunnypilot.modeld_v2.modeld`, or stock `modeld --demo`).
+   - Phase A (baseline): `modelV2.modelExecutionTime`, `modelV2.frameDropPerc` and
+     `driverStateV2.gpuExecutionTime` without the detector.
+   - Phase B: the same with the detector running on the GPU at `--fps`.
+   - Always restores `IsDriverViewEnabled` to its previous value and stops the spawned `modeld`.
+   Gate: driving-model p99 <= 35 ms, p99 increase <= 3 ms, frame drops no worse than +0.1 %.
+
+Device changes it makes: files under `/data/tmp/c4/` (model, compiled pickle, JSON) and a
+temporary `IsDriverViewEnabled` flip, restored on exit. Rollback if interrupted hard:
+`echo -n 0 > /data/params/d/IsDriverViewEnabled` (only if it was 0 before) and `rm -rf /data/tmp/c4`.
+
+Exact commands (NOT run as part of C4; `<comma>` is the device's SSH host):
+
+  # host, from the workspace: copy only the model and this script
+  ssh <comma> 'mkdir -p /data/tmp/c4'
+  scp archive/detector/weights/nanodet-plus-m_416_clean.onnx \
+      checkout/tools/watteva/detector/on_device_benchmark.py <comma>:/data/tmp/c4/
+
+  # device, truck parked and offroad
+  cat /data/params/d/IsOffroad          # must print 1; the script refuses otherwise
+  cd /data/openpilot && PYTHONPATH=/data/openpilot /usr/local/venv/bin/python /data/tmp/c4/on_device_benchmark.py \
+      --onnx /data/tmp/c4/nanodet-plus-m_416_clean.onnx --pkl /data/tmp/c4/nanodet_416_qcom.pkl \
+      --fps 2 --phase-seconds 30 --output-json /data/tmp/c4/result.json
+
+  # host: fetch the result, then clean up the device
+  scp <comma>:/data/tmp/c4/result.json archive/detector/on_device_result.json
+  ssh <comma> 'rm -rf /data/tmp/c4'
 """
 
 import argparse
@@ -261,9 +283,9 @@ def main() -> None:
   parser.add_argument("--onnx", type=Path, required=True, help="Path to sanitized static ONNX model under /data/tmp/")
   parser.add_argument("--pkl", type=Path, required=True, help="Output path for compiled tinygrad QCOM pickle")
   parser.add_argument("--openpilot-root", type=Path, default=Path("/data/openpilot"))
-  parser.add_argument("--fps", type=float, default=4.0, help="Target detector rate during concurrent phase")
+  parser.add_argument("--fps", type=float, default=2.0, help="Target detector rate during concurrent phase")
   parser.add_argument("--phase-seconds", type=float, default=30.0, help="Seconds per A/B measurement window")
-  parser.add_argument("--output-json", type=Path, default=Path("/data/tmp/c4_detector_bench.json"))
+  parser.add_argument("--output-json", type=Path, default=Path("/data/tmp/c4/result.json"))
   args = parser.parse_args()
 
   try:

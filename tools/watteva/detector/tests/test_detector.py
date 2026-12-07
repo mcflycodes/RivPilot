@@ -20,6 +20,27 @@ from tools.watteva.detector import (
   nms_boxes,
   sanitize_onnx_for_tinygrad,
 )
+from tools.watteva.detector.evaluate import (
+  EvalWindow,
+  FrameRecord,
+  RouteKinematics,
+  _load_capnp_log,
+  _parse_segment_kinematics,
+  compute_metrics,
+  count_episodes,
+  lighting_of,
+  majority_colour,
+  split_abs_range_by_segment,
+)
+from tools.watteva.detector.models import (
+  DM_MODEL_GMACS,
+  DM_MODEL_MS,
+  DRIVING_MODEL_GMACS,
+  DRIVING_MODEL_MS,
+  Detection,
+  estimate_comma_gpu_ms,
+)
+from tools.watteva.detector.report import render
 from tools.watteva.detector.on_device_benchmark import assert_offroad, summarize_latencies_ms
 
 ARCHIVE_WEIGHTS_DIR = Path("./archive/detector/weights")
@@ -216,3 +237,134 @@ def test_on_device_safety_gate_and_summary(tmp_path: Path) -> None:
   assert stats["count"] == 4
   assert stats["p50_ms"] == pytest.approx(13.0)
   assert stats["max_ms"] == pytest.approx(20.0)
+
+
+# --------------------------------------------------------------------------- evaluation logic
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+
+
+def test_split_abs_range_by_segment() -> None:
+  assert split_abs_range_by_segment(110.0, 125.0) == [(1, 50.0, 60.0), (2, 0.0, 5.0)]
+  assert split_abs_range_by_segment(-3.0, 2.0) == [(0, 0.0, 2.0)]
+  assert split_abs_range_by_segment(5.0, 5.0) == []
+
+
+def test_count_episodes_with_persistence() -> None:
+  times = [0.0, 0.25, 0.5, 10.0, 20.0, 20.25]
+  assert count_episodes(times, gap_s=1.0) == 3
+  assert count_episodes(times, gap_s=1.0, min_frames=2) == 2
+  assert count_episodes([], gap_s=1.0) == 0
+
+
+def test_majority_colour_and_lighting() -> None:
+  assert majority_colour(["green", "green", "red", "unknown"]) == "green"
+  assert majority_colour(["red", "green"]) == "red"  # ties favour the conservative colour
+  assert majority_colour(["unknown", None]) is None
+  assert lighting_of([20.0, 30.0, 200.0]) == "night"
+  assert lighting_of([120.0, 130.0]) == "day"
+  assert lighting_of([]) == "unknown"
+
+
+def test_eval_window_ranges_cap_dwell_and_cover_departure() -> None:
+  w = EvalWindow("e", "osm_signal_stop", "r", 2, 10.0, 70.0, False, 12.0)
+  assert w.rel_ranges() == [(-11.0, 3.0), (3.0, 20.0), (57.0, 63.0)]
+  assert w.contains(120.0 + 10.0 - 11.0)
+  assert not w.contains(120.0 + 10.0 + 40.0)  # mid-dwell beyond the cap is not sampled
+  assert w.contains(120.0 + 10.0 + 60.0)
+  green = EvalWindow("g", "osm_signal_green_pass", "r", 0, 30.0, None, False, 15.0)
+  assert green.rel_ranges() == [(-8.5, 2.0)]
+
+
+def test_route_kinematics_distance_and_departure() -> None:
+  rk = RouteKinematics()
+  t = np.arange(0.0, 60.0, 0.1)
+  v = np.where(t < 30.0, 10.0, 0.0)
+  v[t > 45.0] = 2.0
+  rk.add(1, {"times": t, "speeds": v, "leads": np.zeros(len(t), dtype=bool)})
+  assert rk.dist_before(60.0 + 20.0, 60.0 + 25.0) == pytest.approx(50.0, abs=0.6)
+  assert rk.dist_before(60.0 + 31.0, 60.0 + 30.0) == 0.0
+  assert np.isnan(rk.dist_before(5.0, 60.0 + 10.0))  # before the loaded data
+  assert rk.depart_after(60.0 + 31.0) == pytest.approx(60.0 + 45.1, abs=0.15)
+
+
+@pytest.mark.skipif(not (REPO_ROOT / "openpilot/cereal/log.capnp").exists(), reason="cereal schema not present")
+def test_parse_segment_kinematics_zero_is_segment_sentinel(tmp_path: Path) -> None:
+  """Regression: a qlog's first event is initData stamped at route start, not segment start."""
+  import zstandard as zstd
+
+  log = _load_capnp_log(REPO_ROOT)
+  msgs = []
+  init = log.Event.new_message(logMonoTime=int(1000e9))
+  init.init("initData")
+  msgs.append(init)
+  sent = log.Event.new_message(logMonoTime=int(2200e9))
+  sent.init("sentinel").type = "startOfSegment"
+  msgs.append(sent)
+  for i, (dt, v) in enumerate(((0.5, 5.0), (10.0, 0.0))):
+    cs = log.Event.new_message(logMonoTime=int((2200.0 + dt) * 1e9) + i)
+    cs.init("carState").vEgo = v
+    msgs.append(cs)
+  path = tmp_path / "qlog.zst"
+  path.write_bytes(zstd.ZstdCompressor().compress(b"".join(m.to_bytes() for m in msgs)))
+
+  kin = _parse_segment_kinematics(path, log)
+  assert kin["times"].tolist() == pytest.approx([0.5, 10.0], abs=1e-6)
+  assert kin["speeds"].tolist() == [5.0, 0.0]
+
+
+def _det(label: str, score: float, colour: str | None = None) -> Detection:
+  return Detection(label=label, class_id=9 if label == "traffic_light" else 11, score=score,
+                   box_xyxy=(1.0, 1.0, 20.0, 40.0), light_color=colour)
+
+
+def test_compute_metrics_proxy_recall_fp_and_report() -> None:
+  keys = list(CANDIDATES)
+  rk = RouteKinematics()
+  t = np.arange(0.0, 60.0, 0.1)
+  rk.add(0, {"times": t, "speeds": np.full(len(t), 10.0), "leads": np.zeros(len(t), dtype=bool)})
+  hit = EvalWindow("hit", "osm_signal_green_pass", "r", 0, 30.0, None, False, 10.0)
+  miss = EvalWindow("miss", "osm_signal_green_pass", "r", 0, 50.0, None, False, 10.0)
+  frames = []
+  for ts in np.arange(20.0, 52.0, 0.25):
+    dets = [_det("traffic_light", 0.55, "green")] if 26.0 <= ts <= 27.0 else []  # 30-40 m before "hit"
+    frames.append(FrameRecord(t_abs=float(ts), segment=0, ts=float(ts), dets={k: list(dets) for k in keys}, luma=30.0))
+  hw = [
+    FrameRecord(t_abs=60.0 + ts, segment=1, ts=ts, dets={k: [_det("traffic_light", 0.7)] if ts in (5.0, 5.25, 30.0) else [] for k in keys})
+    for ts in np.arange(0.0, 60.0, 0.25).tolist()
+  ]
+  metrics, hits, light = compute_metrics([hit, miss], {"r": frames + hw}, {"r": rk}, [("r", 1)], sample_fps=4.0)
+  m = metrics["nanodet_plus_m_416"]
+  gp = m["osm_signal_green_pass"]
+  assert gp["n"] == 2 and gp["hits_at_default"] == 1
+  assert gp["recall_at"]["0.5"] == 0.5 and gp["recall_at"]["0.6"] == 0.0
+  assert gp["recall_2frames_at"]["0.5"] == 0.5
+  assert gp["median_first_detection_m"] == pytest.approx(40.0, abs=1.5)
+  assert gp["majority_green_on_approach"] == "1/1"
+  assert hits["nanodet_plus_m_416"] == {"hit": True, "miss": False}
+  assert light["hit"] == "night"
+  hwm = m["open_highway_negatives"]
+  assert hwm["frames"] == 240 and hwm["minutes"] == 1.0
+  assert hwm["tl_fp_episodes_per_hour@0.6"] == pytest.approx(120.0)  # 2 episodes in one minute
+  assert hwm["tl_fp_2frame_episodes_per_hour@0.6"] == pytest.approx(60.0)
+
+  summary = {
+    "routes": ["r"], "total_frames_decoded": len(frames) + len(hw), "sample_fps": 4.0, "segments_processed": 2,
+    "wall_s": 1.0, "truncated": False, "gate_m": 150.0, "contact_sheet_html": "x.html", "host_cpu_latency": {},
+    "comma_reference": {"driving_model_ms": DRIVING_MODEL_MS, "dm_model_ms": DM_MODEL_MS, "frame_budget_ms": 50.0},
+    "candidates": {k: {**v.__dict__, "gflops": v.gflops, "est_comma_gpu_ms_range": v.est_comma_gpu_ms_range} for k, v in CANDIDATES.items()},
+    "proxy_accuracy": metrics,
+  }
+  text = render(summary)
+  assert "proxy, unverified by eye" in text
+  assert "NanoDet-Plus-m (416x416)" in text
+
+
+def test_estimate_comma_gpu_ms_calibration() -> None:
+  lo, hi = estimate_comma_gpu_ms(DRIVING_MODEL_GMACS)
+  assert lo == pytest.approx(DRIVING_MODEL_MS, abs=0.1)
+  assert estimate_comma_gpu_ms(DM_MODEL_GMACS)[1] == pytest.approx(DM_MODEL_MS, abs=0.1)
+  assert lo <= hi
+  nd = CANDIDATES["nanodet_plus_m_416"]
+  assert nd.est_comma_gpu_ms_range[0] > 13.0  # more than the ~13 ms left per 50 ms frame
+  assert CANDIDATES["dfine_n"].tinygrad_status == "fail"

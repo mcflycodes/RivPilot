@@ -20,6 +20,28 @@ TARGET_CLASS_NAMES: dict[int, Literal["traffic_light", "stop_sign"]] = {
 }
 
 
+# Comma GPU cost model (rough). Both reference models were profiled on this host with
+# `onnx` shape inference (Conv + MatMul/Gemm multiply-accumulates only), and both
+# timings are on-device measurements from a local benchmark (route and date omitted):
+#   driving model: stock `driving_supercombo.onnx` = 0.962 GMACs; ~22 ms per frame
+#     (measured with the GWM V9 model, whose graph is not in this repo, so the ratio
+#     assumes GWM V9 costs about the same as the stock model);
+#   driver-monitoring model: `dmonitoring_model.onnx` = 0.412 GMACs; ~15 ms per frame.
+# Both timings include each model's warp/readback overhead, as a detector would.
+DRIVING_MODEL_GMACS = 0.962
+DRIVING_MODEL_MS = 22.0
+DM_MODEL_GMACS = 0.412
+DM_MODEL_MS = 15.0
+COMMA_FRAME_BUDGET_MS = 50.0
+
+
+def estimate_comma_gpu_ms(gmacs: float) -> tuple[float, float]:
+  """Scale measured comma GPU ms/GMAC (driving model, DM model) to a detector's MACs."""
+  lo = gmacs * DRIVING_MODEL_MS / DRIVING_MODEL_GMACS
+  hi = gmacs * DM_MODEL_MS / DM_MODEL_GMACS
+  return round(min(lo, hi), 1), round(max(lo, hi), 1)
+
+
 @dataclass(frozen=True)
 class CandidateSpec:
   key: str
@@ -30,13 +52,22 @@ class CandidateSpec:
   onnx_filename: str
   input_hw: tuple[int, int]
   params_m: float
-  gflops: float
-  gmacs: float
+  gmacs: float  # Conv + MatMul/Gemm MACs at input_hw, measured from the ONNX graph
   default_score_thresh: float
-  tinygrad_qcom_compatible: bool
+  onnx_export: str
+  tinygrad_status: Literal["ok", "fail"]
   tinygrad_notes: str
-  est_comma_gpu_ms_range: tuple[float, float]
 
+  @property
+  def gflops(self) -> float:
+    return round(2.0 * self.gmacs, 2)
+
+  @property
+  def est_comma_gpu_ms_range(self) -> tuple[float, float]:
+    return estimate_comma_gpu_ms(self.gmacs)
+
+
+_TG_CHECK = "tinygrad_check.py on the openpilot tinygrad pin (1d3d5eb), DEV=CPU:X86"
 
 CANDIDATES: dict[str, CandidateSpec] = {
   "nanodet_plus_m_416": CandidateSpec(
@@ -48,15 +79,11 @@ CANDIDATES: dict[str, CandidateSpec] = {
     onnx_filename="nanodet-plus-m_416_clean.onnx",
     input_hw=(416, 416),
     params_m=1.19,
-    gflops=1.52,
-    gmacs=0.76,
+    gmacs=0.762,
     default_score_thresh=0.35,
-    tinygrad_qcom_compatible=True,
-    tinygrad_notes=(
-      "Pure static CNN (309 ONNX nodes, 11 elementary ops). Verified clean lazy UOp graph in tinygrad 0.14.0 "
-      + "after stripping duplicate initializer graph inputs; compiles via compile_onnx.py --out-of-band on QCOM."
-    ),
-    est_comma_gpu_ms_range=(2.0, 4.0),
+    onnx_export="official release ONNX; duplicate initializer inputs stripped, input pinned to 1x3x416x416",
+    tinygrad_status="ok",
+    tinygrad_notes=f"Builds, JIT-captures (116 kernels) and matches ONNXRuntime to 4e-5 ({_TG_CHECK}). QCOM codegen untested.",
   ),
   "yolox_tiny": CandidateSpec(
     key="yolox_tiny",
@@ -67,15 +94,11 @@ CANDIDATES: dict[str, CandidateSpec] = {
     onnx_filename="yolox_tiny.onnx",
     input_hw=(416, 416),
     params_m=5.05,
-    gflops=6.41,
-    gmacs=3.21,
+    gmacs=3.206,
     default_score_thresh=0.35,
-    tinygrad_qcom_compatible=True,
-    tinygrad_notes=(
-      "Pure static Conv2D+SiLU CNN (279 ONNX nodes, 10 elementary ops, no depthwise convs). "
-      + "Verified clean lazy UOp graph in tinygrad 0.14.0 out of the box; directly QCOM-compatible."
-    ),
-    est_comma_gpu_ms_range=(6.0, 10.0),
+    onnx_export="official release ONNX (static 1x3x416x416)",
+    tinygrad_status="ok",
+    tinygrad_notes=f"Builds, JIT-captures (81 kernels) and matches ONNXRuntime to 8e-5 ({_TG_CHECK}). QCOM codegen untested.",
   ),
   "dfine_n": CandidateSpec(
     key="dfine_n",
@@ -86,15 +109,14 @@ CANDIDATES: dict[str, CandidateSpec] = {
     onnx_filename="dfine_n_coco_640.onnx",
     input_hw=(640, 640),
     params_m=3.70,
-    gflops=6.09,
-    gmacs=3.04,
+    gmacs=3.717,  # lower bound: two MatMul nodes have unresolved shapes
     default_score_thresh=0.32,
-    tinygrad_qcom_compatible=False,
+    onnx_export="onnx-community export; input pinned to 1x3x640x640; GridSample, ScatterND, TopK, GatherElements",
+    tinygrad_status="fail",
     tinygrad_notes=(
-      "Lightweight DETR successor (1,292 ONNX nodes incl. 6x GridSample, 8x ScatterND, 2x TopK, 2x GatherElements). "
-      + "Triggers mid-graph CPU realization in tinygrad 0.14.0, blocking static out-of-band QCOM JIT without graph surgery."
+      f"OnnxRunner fails: 'RuntimeError: can't setitem on a tensor with other uses' (ScatterND) ({_TG_CHECK}). "
+      + "Would need graph surgery before it could run on the comma."
     ),
-    est_comma_gpu_ms_range=(12.0, 22.0),
   ),
 }
 
