@@ -45,10 +45,12 @@ def test_opposing_compass_is_never_excluded(tmp_path, direction, east, bearing):
 
 
 @pytest.mark.parametrize("direction", ["90", "90°"])
-def test_numeric_compass_agreement_is_supported(tmp_path, direction):
+def test_numeric_compass_is_metadata_only(tmp_path, direction):
   nodes = {1: (-60, 0, {}), 2: (0, 0, {"highway": "stop", "direction": direction}), 3: (60, 0, {})}
   database = _build(tmp_path, nodes, [(101, (1, 2, 3), {})])
-  assert _query(database, -20, 0, 90).control.applies is True
+  aligned = _query(database, -20, 0, 90)
+  assert aligned.control is not None and aligned.control.applies is None and aligned.control.tag_bearing == 90
+  assert aligned.control.confidence <= 0.35 and aligned.excluded is None
   opposite = _query(database, 20, 0, 270)
   assert opposite.control.applies is None and opposite.excluded is None
 

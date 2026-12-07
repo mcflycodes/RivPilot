@@ -22,16 +22,16 @@ def test_version_two_database_is_rejected(tmp_path):
       pytest.fail("A stale database must never be queried")
 
 
-def test_builder_publishes_schema_three(tmp_path):
+def test_builder_publishes_schema_four(tmp_path):
   database = _junction_database(tmp_path, {})
   with sqlite3.connect(database) as db:
-    assert db.execute("PRAGMA user_version").fetchone() == (3,)
+    assert db.execute("PRAGMA user_version").fetchone() == (4,)
   with ControlMap(database) as controls:
     assert controls is not None
 
 
 @pytest.mark.parametrize("direction", ["S", "180"])
-def test_compass_corroborates_terminating_arrival(tmp_path, direction):
+def test_compass_does_not_change_terminating_arrival(tmp_path, direction):
   database = _junction_database(tmp_path, {"direction": direction})
   stem = _query(database, 0, 25, 180)
   assert stem.control is not None and stem.control.node_id == 2 and stem.control.applies is True

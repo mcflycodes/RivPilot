@@ -259,7 +259,10 @@ def test_junction_stop_does_not_infer_all_way_priority(tmp_path, stop_tag, direc
   for east, north, bearing in [(-22, 0, 90), (0, 24, 180)]:
     result = _query(database, east, north, bearing)
     assert result.control is not None and result.control.node_id == 2
-    assert result.control.applies is None and result.control.confidence <= 0.35
+    expected = True if direction == "E" and east == 0 else None
+    assert result.control.applies is expected
+    if expected is None:
+      assert result.control.confidence <= 0.35
 
 
 @pytest.mark.parametrize(
@@ -318,17 +321,15 @@ def test_road_statuses_and_sharp_same_named_turn(tmp_path):
   assert _query(database, 10_000, -40, 90).status is LookupStatus.NO_COVERAGE
 
 
-@pytest.mark.parametrize(("cardinal", "bearing", "east", "applies"), [("E", 90, -20, True), ("west", 270, 20, True), ("E", 270, 20, None)])
-def test_cardinal_direction_matches_travel_on_way(tmp_path, cardinal, bearing, east, applies):
+@pytest.mark.parametrize(("cardinal", "bearing", "east"), [("E", 90, -20), ("west", 270, 20), ("E", 270, 20)])
+def test_cardinal_direction_is_metadata_only(tmp_path, cardinal, bearing, east):
   nodes = {1: (-60, 0, {}), 2: (0, 0, {"highway": "stop", "direction": cardinal}), 3: (60, 0, {})}
   database = _build(tmp_path, nodes, [(101, (1, 2, 3), {})])
   result = _query(database, east, 0, bearing)
-  if applies:
-    assert result.control is not None and result.control.applies is True
-  else:
-    assert result.status is LookupStatus.CONTROL_AHEAD
-    assert result.control is not None and result.control.node_id == 2 and result.control.applies is None
-    assert result.control.confidence <= 0.35 and result.excluded is None
+  assert result.status is LookupStatus.CONTROL_AHEAD
+  assert result.control is not None and result.control.node_id == 2 and result.control.applies is None
+  assert result.control.confidence <= 0.35 and result.excluded is None
+  assert result.control.tag_bearing == (270 if cardinal == "west" else 90)
 
 
 def _straight_database(temp, control_id, distance, tags):

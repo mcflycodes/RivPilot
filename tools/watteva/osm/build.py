@@ -98,7 +98,7 @@ SIGNAL_TYPES = {
 COMMON_SCHEMA = """
 CREATE TABLE way(id INTEGER PRIMARY KEY, highway TEXT NOT NULL, name TEXT NOT NULL, ref TEXT NOT NULL, directions INTEGER NOT NULL);
 CREATE TABLE control(id INTEGER PRIMARY KEY, lat INTEGER NOT NULL, lon INTEGER NOT NULL, kind TEXT NOT NULL,
-                     direction TEXT NOT NULL, direction_way INTEGER, tags TEXT NOT NULL, duplicate_of INTEGER);
+                     direction TEXT NOT NULL, direction_way INTEGER, tags TEXT NOT NULL, duplicate_of INTEGER, tag_bearing REAL);
 CREATE TABLE control_way(control INTEGER NOT NULL, way INTEGER NOT NULL, PRIMARY KEY (control, way)) WITHOUT ROWID;
 CREATE TABLE bounds(min_lon INTEGER NOT NULL, max_lon INTEGER NOT NULL, min_lat INTEGER NOT NULL, max_lat INTEGER NOT NULL);
 CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -296,10 +296,20 @@ def _compass_bearing(value: str) -> float | None:
   return bearing if 0 <= bearing <= 360 else None
 
 
-def _direction(db: sqlite3.Connection, node: int, kind: str, tags: dict[str, str], ways: set[int]) -> tuple[str, int | None]:
+def _direction_tags(tags: dict[str, str]) -> set[str]:
   direction_key = "stop:direction" if tags["highway"] == "stop" else "traffic_signals:direction"
-  explicit = {tags[key].strip().casefold() for key in ("direction", direction_key) if key in tags}
-  bearing = _compass_bearing(next(iter(explicit))) if len(explicit) == 1 else None
+  return {tags[key].strip().casefold() for key in ("direction", direction_key) if key in tags}
+
+
+def _tag_bearing(tags: dict[str, str]) -> float | None:
+  bearings = {_compass_bearing(value) for value in _direction_tags(tags)} - {None}
+  return next(iter(bearings)) if len(bearings) == 1 else None
+
+
+def _direction(db: sqlite3.Connection, node: int, kind: str, tags: dict[str, str], ways: set[int]) -> tuple[str, int | None]:
+  tagged = _direction_tags(tags)
+  explicit = {value for value in tagged if _compass_bearing(value) is None}
+  has_compass = explicit != tagged
   way = next(iter(ways)) if len(ways) == 1 else None
   legs = _legs(db, node)
   at_junction = len({leg.node for leg in legs}) >= 3
@@ -318,9 +328,7 @@ def _direction(db: sqlite3.Connection, node: int, kind: str, tags: dict[str, str
     direction = "backward" if arrival.forward else "forward"
     (legal,) = db.execute("SELECT directions FROM way WHERE id = ?", (arrival.way,)).fetchone()
     if legal & (2 if arrival.forward else 1):
-      if bearing is not None:
-        # The runtime checks agreement with this stem's arrival, never a through road.
-        return f"bearing:{bearing:g}", arrival.way
+      # Compass conventions are ambiguous; only topology and non-compass tags decide.
       if not explicit or explicit == {direction}:
         return "arrival_" + direction, arrival.way
     return "unknown", None
@@ -339,9 +347,7 @@ def _direction(db: sqlite3.Connection, node: int, kind: str, tags: dict[str, str
       if all(mask & (1 if direction == "forward" else 2) for mask in masks):
         return direction, way
     return "unknown", None
-  if bearing is not None:
-    return f"bearing:{bearing:g}", None
-  if explicit:
+  if explicit or has_compass:
     return "unknown", None
 
   if kind == "signalized_crossing" or (kind == "signal" and road_junction) or (kind == "all_way_stop" and at_junction):
@@ -382,7 +388,8 @@ def _compile(db: sqlite3.Connection, source: Path, location_index: str) -> set[t
       kind = "off_road_" + kind
     direction, direction_way = _direction(db, node, kind, tags, ways) if kind in VEHICLE_KINDS else ("unknown", None)
     db.execute(
-      "INSERT INTO control VALUES (?, ?, ?, ?, ?, ?, ?, NULL)", (node, lat, lon, kind, direction, direction_way, json.dumps(tags, separators=(",", ":")))
+      "INSERT INTO control VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+      (node, lat, lon, kind, direction, direction_way, json.dumps(tags, separators=(",", ":")), _tag_bearing(tags)),
     )
   _deduplicate_crossings(db)
   with osmium.io.Reader(str(source)) as reader:

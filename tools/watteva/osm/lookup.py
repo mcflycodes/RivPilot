@@ -14,7 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal, NamedTuple, get_args
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 E7 = 10_000_000
 CELL = 10_000
 EDGE_RECORD = struct.Struct("<QQQQiiiiBII")
@@ -43,6 +43,7 @@ class Control:
   approach_way_id: int
   arrival_bearing_deg: float
   duplicate_of: int | None = None
+  tag_bearing: float | None = None
 
   @property
   def position(self) -> Literal["ahead", "at_control", "passed"]:
@@ -182,8 +183,8 @@ class ControlMap:
             seen.add(edge.id)
             yield edge
 
-  def _read_control(self, node: int) -> tuple[ControlKind, int, int, str, int | None, int | None] | None:
-    row = self._db.execute("SELECT kind, lat, lon, direction, direction_way, duplicate_of FROM control WHERE id = ?", (node,)).fetchone()
+  def _read_control(self, node: int) -> tuple[ControlKind, int, int, str, int | None, int | None, float | None] | None:
+    row = self._db.execute("SELECT kind, lat, lon, direction, direction_way, duplicate_of, tag_bearing FROM control WHERE id = ?", (node,)).fetchone()
     return row if row is not None and row[0] in VEHICLE_KINDS else None
 
   def _at_node(
@@ -200,7 +201,7 @@ class ControlMap:
     row = self._control(node)
     if row is None:
       return None
-    kind, lat, lon, direction, direction_way, duplicate_of = row
+    kind, lat, lon, direction, direction_way, duplicate_of, tag_bearing = row
     applies = None
     if direction == "both":
       applies = True
@@ -212,10 +213,6 @@ class ControlMap:
           applies = True
       elif direction == "oneway" and edge.directions != 3:
         applies = True
-      elif direction.startswith("bearing:") and direction_way in (None, edge.way):
-        difference = _turn(float(direction.partition(":")[2]), bearing)
-        if difference <= 30:
-          applies = True
     # An inferred direction stays provisional on both approaches.
     return Control(
       node,
@@ -228,6 +225,7 @@ class ControlMap:
       edge.way,
       bearing,
       duplicate_of,
+      tag_bearing,
     )
 
   def _walk(self, match: Match, limit: float, lon_scale: float, lat_scale: float, *, reverse: bool = False) -> LookupResult:
