@@ -1,0 +1,10 @@
+# Upstream tests that fail on purpose in this fork, one test ID per line, then "# <patch>: why".
+# tools/watteva/gates.py requires the failing set to equal this list exactly:
+#   - a test failing that is not listed is a regression (fix it or explain it here, with approval);
+#   - a listed test that passes means the patch it names was lost (usually in an upstream merge).
+# Each entry was confirmed by applying that one patch alone to upstream 9cc2eac2f.
+# Changing a line here changes what counts as safe: it needs owner's approval like the patch does.
+
+openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.tests.test_speed_limit_assist.TestSpeedLimitAssist.test_disallowed_brands_0  # sla-rivian: asserts SLA is blocked on Rivian
+openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.tests.test_speed_limit_assist.TestSpeedLimitAssist.test_preactive_timeout_to_inactive  # sla-auto-confirm: asserts SLA waits in preActive for a set-speed confirmation
+openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.tests.test_speed_limit_assist.TestSpeedLimitAssist.test_transition_disabled_to_preactive  # sla-auto-confirm: same

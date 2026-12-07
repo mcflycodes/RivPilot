@@ -1,0 +1,59 @@
+# Upstream merge routine
+
+How AdventurePilot's source trunk `dev-a-src` gets into `watteva`. Merges are deliberate: nothing
+reaches the truck until a merge passes the gates, is reviewed, and a prebuilt is built from it
+(see README.md, "Getting a build onto the truck").
+
+## Routine
+
+1. From a clean checkout or worktree: `tools/watteva/upstream-merge.sh`
+   (or `tools/watteva/upstream-merge.sh upstream/<other-ref>`).
+   It fetches `upstream/dev-a-src`, lists upstream commits that touch patched code, creates
+   `work/merge-upstream-<yyyymmdd>` from `watteva`, merges with a merge commit (`--no-ff`), refreshes
+   the submodules the tests need and the venv, and runs `tools/watteva/gates.py`.
+2. Review the merge: `git diff watteva...HEAD -- <patched files>` and the list of upstream commits
+   that touched patched code. Read their messages: an upstream fix can make a patch unnecessary
+   (for example sunnypilot lifting the Rivian Speed Limit Assist block).
+3. If the gates pass: `git fetch . work/merge-upstream-<date>:watteva` (fast-forward only).
+4. Before it goes to the truck: build the prebuilt, then score the next drive (C1 scorecard) as
+   the behavioral gate. Push and build steps are in README.md.
+
+The script never pushes and never rewrites `watteva`. Throw away a bad attempt with
+`git switch watteva && git branch -D work/merge-upstream-<date>`.
+
+## When a merge conflicts on a patched line
+
+The patches are one-line value or logic changes in five files (list in README.md). A conflict
+means upstream edited the same line or the lines around it.
+
+1. Take upstream's version of the hunk first (`git checkout --theirs <file>` is too blunt when the
+   file has other upstream changes; edit the hunk), so every upstream change is kept.
+2. Re-apply the patch's intent on top. Each patched line carries a `device-patch <name>` comment
+   naming the patch, and README.md's patch table and the two patch commits say what each one is for.
+   Keep the same value and behavior. `git rerere` (enabled by the script for the merge) records the
+   resolution so the next merge of the same shape resolves itself.
+3. If the intent no longer maps cleanly, stop and ask owner before resolving. Examples: upstream
+   renames or restructures a setting (driver-monitoring timeouts become per-speed tables), changes
+   the stock value the patch replaced (the patch's "was" value no longer matches), moves the Speed
+   Limit Assist state machine, or adds a new safety check around the patched code. Driver-monitoring
+   and speed-control values are safety limits: a resolution that changes behavior is a new safety
+   change and needs the owner's explicit approval with the consequence stated.
+4. Commit the merge (`git commit --no-edit`), then run the gates:
+   `uv run --no-sync --with pytest --with pycryptodome python tools/watteva/gates.py --base upstream/dev-a-src`
+
+## When a gate fails
+
+- `ruff`: fix the style issue in the lines we own; leave upstream's own lines alone unless the
+  merge made them ours.
+- `patches` (tools/watteva/tests): a patch was lost or changed in the merge. Fix the resolution;
+  never edit the test to match. If upstream's change makes a test's assumption wrong (for example a
+  method was renamed), update the test so it checks the same behavior, and say so in the merge commit.
+- `upstream`, "NEW FAILURE": an upstream test fails that is not in `expected-upstream-failures.txt`.
+  Either the merge broke something (fix it), or a patch now contradicts a new upstream test. Add an
+  entry only when the failure is the intended effect of an approved patch, confirmed by applying
+  that patch alone to the upstream commit, and with owner's approval.
+- `upstream`, "EXPECTED FAILURE now passes": the patch named on that line was lost or neutralized.
+  Restore it. If upstream changed the test so it no longer conflicts with the patch, remove the
+  entry and say why in the commit.
+- A collection error: usually a new upstream test module that needs scons-built code. Add it to
+  `NEEDS_SCONS` in `gates.py` with the reason, or install what it needs.
