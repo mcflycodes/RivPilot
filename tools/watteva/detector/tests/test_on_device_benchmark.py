@@ -20,6 +20,8 @@ from tools.watteva.detector import on_device_benchmark as odb
 HERE = Path(__file__).resolve().parent
 FAKE_WORKER = HERE / "fake_benchmark_worker.py"
 FAKE_GPU_WORKER = HERE / "fake_gpu_backend_worker.py"
+SENTINEL = HERE.parent / "parked_sentinel.py"
+BENCH = HERE.parent / "on_device_benchmark.py"
 REPO_ROOT = HERE.parents[3]
 CONFIG_PATHS = ("worker_script", "compiler_script", "offroad_param", "params_dir")
 
@@ -90,7 +92,7 @@ def _pids(piddir: Path) -> list[int]:
   return [int(p.read_text()) for p in piddir.glob("*.pid")]
 
 
-def _start_supervisor_cli(tmp_path: Path, overrides: dict, cli: list[str]) -> subprocess.Popen:
+def _start_supervisor_cli(tmp_path: Path, overrides: dict, cli: list[str], extra_env: dict[str, str] | None = None) -> subprocess.Popen:
   """Drive the real supervisor CLI in a subprocess; BenchmarkConfig defaults are overridden through an env JSON."""
   ov = dict(overrides)
   for k in CONFIG_PATHS:
@@ -105,8 +107,33 @@ def _start_supervisor_cli(tmp_path: Path, overrides: dict, cli: list[str]) -> su
     "odb.BenchmarkConfig = functools.partial(odb.BenchmarkConfig, **ov)",
     "sys.exit(odb.main(sys.argv[1:]))",
   ])
-  env = os.environ | {"PYTHONPATH": str(REPO_ROOT), "PYTHONDONTWRITEBYTECODE": "1", "ODB_TEST_OVERRIDES": json.dumps(ov)}
+  env = os.environ | {"PYTHONPATH": str(REPO_ROOT), "PYTHONDONTWRITEBYTECODE": "1", "ODB_TEST_OVERRIDES": json.dumps(ov)} | (extra_env or {})
   return subprocess.Popen([sys.executable, "-c", code, *cli], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(REPO_ROOT))
+
+
+def _sentinel_pids(work: Path) -> list[int]:
+  """Every sentinel and workload pid recorded in the sentinel notes under a work root."""
+  pids: list[int] = []
+  for note in list((work / "workers").glob("*.sentinel.json")) + list((work / "logs").glob("*.sentinel.json")):
+    data = json.loads(note.read_text())
+    pids += [p for p in (data.get("sentinel_pid"), data.get("workload_pid")) if isinstance(p, int)]
+  return pids
+
+
+def _start_sentinel(tmp_path: Path, cmd: list[str], *, deadline_s: float, supervisor_pid: int | None = None, env: dict[str, str] | None = None,
+                    poll_s: float = 0.05) -> tuple[subprocess.Popen, Path, Path]:
+  """Run the sentinel directly (the test process stands in for the supervisor). Returns (proc, note path, IsOffroad path)."""
+  offroad = tmp_path / "params" / "IsOffroad"
+  offroad.parent.mkdir(exist_ok=True)
+  offroad.write_bytes(b"1")
+  note = tmp_path / "sentinel.json"
+  args = [
+    sys.executable, "-B", "-I", str(SENTINEL), "--supervisor-pid", str(supervisor_pid or os.getpid()), "--offroad-param", str(offroad),
+    "--deadline-s", str(deadline_s), "--note", str(note), "--poll-s", str(poll_s), "--", *cmd,
+  ]
+  proc = subprocess.Popen(args, env={"PATH": os.environ["PATH"], **(env or {})}, cwd=str(tmp_path), start_new_session=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+  return proc, note, offroad
 
 
 def _cli_fixture(tmp_path: Path, worker: Path, env: dict[str, str], *, phase_seconds: str = "20", fps: str = "2") -> tuple[dict, list[str], Path]:
@@ -115,6 +142,7 @@ def _cli_fixture(tmp_path: Path, worker: Path, env: dict[str, str], *, phase_sec
   work.mkdir(exist_ok=True)
   (work / "det.pkl").write_bytes(b"x" * 2048)
   (work / "load.pkl").write_bytes(b"y" * 2048)
+  (work / "dm.pkl").write_bytes(b"y" * 2048)
   params_dir = tmp_path / "params"
   overrides = {
     "worker_script": worker, "offroad_param": params_dir / "IsOffroad", "params_dir": params_dir, "child_env_extra": env, "warmup_iters": 1,
@@ -122,7 +150,8 @@ def _cli_fixture(tmp_path: Path, worker: Path, env: dict[str, str], *, phase_sec
   }
   cli = [
     "--onnx", str(work / "det.onnx"), "--pkl", str(work / "det.pkl"), "--work-root", str(work), "--openpilot-root", str(tmp_path),
-    "--load-pkl", f"driving={work / 'load.pkl'}", "--phase-seconds", phase_seconds, "--standalone-iters", "3", "--fps", fps,
+    "--load-pkl", f"driving={work / 'load.pkl'}", "--load-pkl", f"dmonitoring={work / 'dm.pkl'}", "--phase-seconds", phase_seconds,
+    "--standalone-iters", "3", "--fps", fps,
   ]
   return overrides, cli, work
 
@@ -231,7 +260,7 @@ def _stream(t0: float, n: int, period: float, ms: float = 5.0, **extra) -> dict:
   times = [round(t0 + i * period, 4) for i in range(n)]
   s = {
     "status": "present", "exit_code": 0, "completed": True, "ready": True, "outputs_finite": True, "achieved_hz": 1.0 / period, "rate_hz": 1.0 / period,
-    "samples_ms": [ms] * n, "samples_t": times, "late_frac": 0.0,
+    "samples_ms": [ms] * n, "samples_t": times, "late_frac": 0.0, "sentinel": {"tripped": False, "remaining": []},
     "window": {"t_start_planned": t0, "t_end_planned": round(t0 + n * period, 4), "t_first_step": times[0],
                "t_last_step_end": round(times[-1] + ms / 1000.0, 4)},
   }
@@ -270,6 +299,55 @@ def test_gate_rejects_treatment_streams_that_do_not_overlap() -> None:
   assert gate["gate_pass"] is False
   assert gate["checks"]["treatment_driving_covers_detector_window"] is False
   assert any("did not cover the detector window" in r for r in gate["reasons"])
+
+
+def test_gate_requires_both_load_generator_roles_in_baseline_and_treatment() -> None:
+  """Review case: delete dmonitoring from both phases; every remaining stream is healthy, the gate must still fail."""
+  cfg = odb.BenchmarkConfig(onnx_path=Path("a"), pkl_path=Path("b"), detector_fps=2.0)
+  standalone = {"detector": _stream(10.0, 5, 0.01)}
+  baseline = {"driving": _stream(50.0, 600, 0.05), "dmonitoring": _stream(50.0, 600, 0.05)}
+  treatment = {"driving": _stream(100.0, 600, 0.05), "dmonitoring": _stream(100.0, 600, 0.05), "detector": _stream(100.0, 60, 0.5)}
+  assert odb.evaluate_gate(standalone, baseline, treatment, cfg, {}, [])["gate_pass"] is True
+  no_dm = odb.evaluate_gate(standalone, {"driving": baseline["driving"]}, {k: v for k, v in treatment.items() if k != "dmonitoring"}, cfg, {}, [])
+  assert no_dm["gate_pass"] is False
+  assert no_dm["checks"]["baseline_dmonitoring_healthy"] is False and no_dm["checks"]["treatment_dmonitoring_healthy"] is False
+  assert any("dmonitoring: stream absent" in r for r in no_dm["reasons"]), no_dm["reasons"]
+  only_treatment = odb.evaluate_gate(standalone, {"driving": baseline["driving"]}, treatment, cfg, {}, [])
+  assert only_treatment["gate_pass"] is False and only_treatment["checks"]["baseline_dmonitoring_healthy"] is False
+  no_sentinel = dict(treatment, dmonitoring=dict(treatment["dmonitoring"]))
+  no_sentinel["dmonitoring"] = odb._validate_stream({k: v for k, v in no_sentinel["dmonitoring"].items() if k != "sentinel"}, 1, None)
+  assert odb.evaluate_gate(standalone, baseline, no_sentinel, cfg, {}, [])["gate_pass"] is False
+
+
+def test_config_without_both_load_roles_is_refused_or_marked_incomplete(tmp_path: Path) -> None:
+  _write_params(tmp_path / "params")
+  cfg = _config(tmp_path, env={"FAKE_WORKER_SLEEP": "0.05"})
+  cfg.load_pkls = {"driving": cfg.load_pkls["driving"]}  # what `--load-pkl driving=PATH` alone used to produce
+  with pytest.raises(RuntimeError, match="dmonitoring"):
+    odb.run_parked_benchmark(cfg, log=lambda _m: None)
+  cfg.allow_incomplete_roles = True
+  result = odb.run_parked_benchmark(cfg, log=lambda _m: None)
+  assert result["gate_pass"] is False and result["acceptance"].startswith("incomplete")
+  assert any("never an acceptance pass" in r for r in result["reasons"]) and any("dmonitoring" in r for r in result["reasons"])
+
+
+def test_config_rejects_non_finite_or_oversized_timing(tmp_path: Path) -> None:
+  _write_params(tmp_path / "params")
+  for field, value in (("phase_seconds", float("inf")), ("phase_seconds", float("nan")), ("phase_seconds", 0.0), ("phase_seconds", 601.0),
+                       ("compile_timeout_s", 1e9), ("launch_margin_s", float("inf")), ("detector_fps", float("inf")), ("load_rate_hz", -1.0)):
+    with pytest.raises(RuntimeError, match=field):
+      _config(tmp_path, **{field: value}).validate()
+  _config(tmp_path).validate()
+
+
+def test_symlinked_work_root_subdir_is_refused(tmp_path: Path) -> None:
+  _write_params(tmp_path / "params")
+  cfg = _config(tmp_path)
+  elsewhere = tmp_path / "elsewhere"
+  elsewhere.mkdir()
+  (cfg.work_root / "logs").symlink_to(elsewhere)
+  with pytest.raises(RuntimeError, match="symlink"):
+    odb.run_parked_benchmark(cfg, log=lambda _m: None)
 
 
 def test_validate_stream_rejects_streams_that_do_not_span_their_window() -> None:
@@ -542,6 +620,7 @@ def test_supervisor_sigkill_takes_every_child_with_it(tmp_path: Path, stage: str
     proc.wait(timeout=5.0)
     (tmp_path / "params" / "IsOffroad").write_bytes(b"0")  # the vehicle may go onroad right after; nothing may still be running
     assert _wait_gone(pids, 2.0) == [], "children survived the supervisor's SIGKILL"
+    assert _wait_gone(_sentinel_pids(work), 2.0) == [], "a sentinel or its workload survived the supervisor's SIGKILL"
   finally:
     if proc.poll() is None:
       proc.kill()
@@ -550,6 +629,249 @@ def test_supervisor_sigkill_takes_every_child_with_it(tmp_path: Path, stage: str
         os.killpg(p, signal.SIGKILL)
       except ProcessLookupError:
         pass
+
+
+# --------------------------------------------------------------------------- descendants and blocked workloads (round 3 B1, B2)
+
+
+def _kill_all(pids: list[int]) -> None:
+  for p in pids:
+    for fn in (os.killpg, os.kill):
+      try:
+        fn(p, signal.SIGKILL)
+      except (ProcessLookupError, PermissionError):
+        pass
+
+
+@pytest.mark.parametrize("helper", ["same_group", "setsid"])
+def test_supervisor_sigkill_kills_compiler_helper_descendants(tmp_path: Path, helper: str) -> None:
+  """Review case: the compiler runs a `clang` helper from PATH (as the pinned ClangCompiler does); it must not survive."""
+  piddir = tmp_path / "pids"
+  piddir.mkdir()
+  bindir = tmp_path / "bin"
+  bindir.mkdir()
+  clang = bindir / "clang"
+  clang.write_text("\n".join([
+    f"#!{sys.executable}",
+    "import os, time, pathlib",
+    "os.setsid()" if helper == "setsid" else "pass",
+    f"pathlib.Path({str(piddir / 'clang.pid')!r}).write_text(str(os.getpid()))",
+    "time.sleep(60)",
+  ]), encoding="utf-8")
+  clang.chmod(0o700)
+  overrides, cli, work = _cli_fixture(tmp_path, FAKE_WORKER, {"FAKE_WORKER_SLEEP": "0.05"})
+  (work / "det.pkl").unlink()
+  (work / "det.onnx").write_bytes(b"onnx")
+  overrides["compiler_script"] = _fake_compiler(tmp_path, [
+    "import subprocess",
+    f"pathlib.Path({str(piddir / 'compile.pid')!r}).write_text(str(os.getpid()))",
+    "subprocess.check_output(['clang', '-x', 'c', '-'], input=b'/* inert */')",  # the pinned compiler_cpu.py call shape
+    "pathlib.Path(sys.argv[2]).write_bytes(b'z' * 2048)",
+  ])
+  proc = _start_supervisor_cli(tmp_path, overrides, cli, {"PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"})
+  try:
+    _wait_file(piddir / "clang.pid", 30.0, proc)
+    compile_pid, clang_pid = int((piddir / "compile.pid").read_text()), int((piddir / "clang.pid").read_text())
+    assert not _gone(clang_pid)
+    proc.kill()  # SIGKILL: no handler, no finally, no atexit in the supervisor
+    proc.wait(timeout=5.0)
+    (tmp_path / "params" / "IsOffroad").write_bytes(b"0")
+    assert _wait_gone([compile_pid, clang_pid], 1.5) == [], "the clang helper survived the supervisor's SIGKILL"
+    assert _wait_gone(_sentinel_pids(work), 1.5) == []
+    note = json.loads((work / "logs" / "compile.sentinel.json").read_text())
+    assert note["tripped"] is True and clang_pid in note["killed"] and note["remaining"] == []
+  finally:
+    if proc.poll() is None:
+      proc.kill()
+    _kill_all(_pids(piddir) + _sentinel_pids(work))
+
+
+def test_blocked_import_before_any_guard_does_not_survive_supervisor_death(tmp_path: Path) -> None:
+  """Review case: the workload hangs inside `import numpy` before any in-process guard exists."""
+  piddir = tmp_path / "pids"
+  piddir.mkdir()
+  stub = tmp_path / "numpy.py"  # tmp_path is the children's openpilot_root, hence first on their PYTHONPATH
+  stub.write_text("\n".join([
+    "import os, time, pathlib",
+    f"pathlib.Path({str(piddir / 'import.pid')!r}).write_text(str(os.getpid()))",
+    "time.sleep(60)",
+  ]), encoding="utf-8")
+  overrides, cli, work = _cli_fixture(tmp_path, FAKE_GPU_WORKER, {})
+  proc = _start_supervisor_cli(tmp_path, overrides, cli)
+  blocked: list[int] = []
+  try:
+    _wait_file(piddir / "import.pid", 30.0, proc)
+    blocked.append(int((piddir / "import.pid").read_text()))
+    time.sleep(0.2)
+    assert not _gone(blocked[0])
+    proc.kill()
+    proc.wait(timeout=5.0)
+    (tmp_path / "params" / "IsOffroad").write_bytes(b"0")
+    assert _wait_gone(blocked, 1.5) == [], "a workload blocked in an import survived the supervisor's SIGKILL"
+    assert _wait_gone(_sentinel_pids(work), 1.5) == []
+  finally:
+    if proc.poll() is None:
+      proc.kill()
+    _kill_all(blocked + _sentinel_pids(work))
+
+
+def _gil_hold_script(tmp_path: Path, marker: Path) -> Path:
+  """Review probe: a native call that holds the GIL, so no Python guard thread in that process can run."""
+  script = tmp_path / "gil_hold.py"
+  script.write_text("\n".join([
+    "import ctypes, pathlib, os",
+    f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid()))",
+    "ctypes.PyDLL(None).sleep(60)",
+  ]), encoding="utf-8")
+  return script
+
+
+@pytest.mark.parametrize("trigger", ["offroad", "deadline"])
+def test_gil_held_native_call_cannot_defeat_the_sentinel(tmp_path: Path, trigger: str) -> None:
+  marker = tmp_path / "gil.pid"
+  script = _gil_hold_script(tmp_path, marker)
+  deadline_s = 0.5 if trigger == "deadline" else 60.0
+  workload = [sys.executable, "-B", str(BENCH), "--guard-run", "--offroad-param", str(tmp_path / "params" / "IsOffroad"), "--parent-pid",
+              odb.SENTINEL_PID_TOKEN, "--deadline-s", str(deadline_s), "--", str(script)]
+  t_launch = time.monotonic()
+  proc, note_path, offroad = _start_sentinel(tmp_path, workload, deadline_s=deadline_s)
+  try:
+    _wait_file(marker, 15.0, proc)
+    gil_pid = int(marker.read_text())
+    if trigger == "offroad":
+      time.sleep(0.1)
+      t_flip = time.monotonic()
+      offroad.write_bytes(b"0")
+      assert _wait_gone([gil_pid], 1.0) == [], "a GIL-holding workload survived the offroad flip"
+      assert time.monotonic() - t_flip < 0.5
+      expected_code, expected_reason = 3, "IsOffroad"
+    else:
+      assert _wait_gone([gil_pid], 2.0) == [], "a GIL-holding workload survived its deadline"
+      assert time.monotonic() - t_launch < 2.5
+      expected_code, expected_reason = 6, "deadline"
+    out, _ = proc.communicate(timeout=5.0)
+    assert proc.returncode == expected_code, out
+    note = json.loads(note_path.read_text())
+    assert note["tripped"] is True and expected_reason in note["reason"] and note["remaining"] == []
+    assert note["reaction_s"] < 0.2, note
+  finally:
+    if proc.poll() is None:
+      proc.kill()
+    _kill_all([int(marker.read_text())] if marker.exists() else [])
+
+
+@pytest.mark.parametrize("supervisor", ["running", "frozen"])
+def test_offroad_flip_during_gil_held_compile_via_cli(tmp_path: Path, supervisor: str) -> None:
+  """With the supervisor frozen (SIGSTOP: alive, so PDEATHSIG never fires, but unable to act) only the sentinel can stop a
+  compile that holds the GIL in a native call; the in-process guard thread never gets to run."""
+  marker = tmp_path / "gil.pid"
+  overrides, cli, work = _cli_fixture(tmp_path, FAKE_WORKER, {"FAKE_WORKER_SLEEP": "0.05"})
+  (work / "det.pkl").unlink()
+  (work / "det.onnx").write_bytes(b"onnx")
+  overrides["compiler_script"] = _gil_hold_script(tmp_path, marker)
+  proc = _start_supervisor_cli(tmp_path, overrides, cli)
+  try:
+    _wait_file(marker, 30.0, proc)
+    gil_pid = int(marker.read_text())
+    if supervisor == "frozen":
+      os.kill(proc.pid, signal.SIGSTOP)
+      time.sleep(0.1)
+    (tmp_path / "params" / "IsOffroad").write_bytes(b"0")
+    assert _wait_gone([gil_pid], 1.0) == [], f"a GIL-holding compile survived the offroad flip with the supervisor {supervisor}"
+    if supervisor == "frozen":
+      sentinel_pid = json.loads((work / "logs" / "compile.sentinel.json").read_text())["sentinel_pid"]
+      assert _wait_gone([sentinel_pid], 5.0) == [], "the sentinel did not finish after killing the tree"
+      note = json.loads((work / "logs" / "compile.sentinel.json").read_text())
+      assert note["tripped"] is True and "IsOffroad" in note["reason"] and note["remaining"] == [], note
+      proc.kill()
+      proc.communicate(timeout=15.0)
+    else:
+      out, err = proc.communicate(timeout=15.0)
+      assert proc.returncode == odb.EXIT_ABORTED_OFFROAD, (out, err)
+    assert _wait_gone(_sentinel_pids(work), 1.0) == []
+  finally:
+    if proc.poll() is None:
+      proc.kill()
+    _kill_all(([int(marker.read_text())] if marker.exists() else []) + _sentinel_pids(work))
+
+
+def test_sentinel_trips_when_the_workload_exits_leaving_descendants(tmp_path: Path) -> None:
+  marker = tmp_path / "orphan.pid"
+  helper = tmp_path / "helper.py"
+  helper.write_text("\n".join(["import os, time, pathlib", "os.setsid()", f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid()))", "time.sleep(60)"]),
+                    encoding="utf-8")
+  leader = tmp_path / "leader.py"
+  leader.write_text("\n".join(["import subprocess, sys, time", f"subprocess.Popen([sys.executable, {str(helper)!r}])", "time.sleep(0.3)"]),
+                    encoding="utf-8")  # exits normally while the helper lives on
+  proc, note_path, _ = _start_sentinel(tmp_path, [sys.executable, str(leader)], deadline_s=30.0)
+  try:
+    _wait_file(marker, 15.0, proc)
+    orphan = int(marker.read_text())
+    out, _ = proc.communicate(timeout=10.0)
+    assert proc.returncode == 7, out
+    assert _wait_gone([orphan], 1.0) == []
+    note = json.loads(note_path.read_text())
+    assert note["tripped"] is True and "descendant" in note["reason"] and orphan in note["killed"] and note["workload_exit_code"] == 0
+  finally:
+    if proc.poll() is None:
+      proc.kill()
+    _kill_all([int(marker.read_text())] if marker.exists() else [])
+
+
+def test_sentinel_propagates_a_clean_workload_exit(tmp_path: Path) -> None:
+  proc, note_path, _ = _start_sentinel(tmp_path, [sys.executable, "-c", "import sys; sys.exit(5)"], deadline_s=30.0)
+  out, _ = proc.communicate(timeout=10.0)
+  assert proc.returncode == 5, out
+  note = json.loads(note_path.read_text())
+  assert note["tripped"] is False and note["workload_exit_code"] == 5 and note["killed"] == []
+
+
+def test_sentinel_dies_with_the_supervisor_and_takes_the_tree(tmp_path: Path) -> None:
+  """An intermediate 'supervisor' starts the sentinel and is SIGKILLed; the sentinel must kill the workload tree and exit."""
+  marker = tmp_path / "work.pid"
+  (tmp_path / "params").mkdir()
+  (tmp_path / "params" / "IsOffroad").write_bytes(b"1")
+  note = tmp_path / "sentinel.json"
+  workload = json.dumps([sys.executable, "-c", f"import os, time, pathlib; pathlib.Path({str(marker)!r}).write_text(str(os.getpid())); time.sleep(60)"])
+  offroad = tmp_path / "params" / "IsOffroad"
+  parent_code = "\n".join([
+    "import json, os, subprocess, sys, time",
+    f"cmd = [sys.executable, '-B', '-I', {str(SENTINEL)!r}, '--supervisor-pid', str(os.getpid()), '--offroad-param', {str(offroad)!r},",
+    f"       '--deadline-s', '60', '--note', {str(note)!r}, '--', *json.loads({workload!r})]",
+    "subprocess.Popen(cmd, start_new_session=True)",
+    "time.sleep(60)",
+  ])
+  parent = subprocess.Popen([sys.executable, "-c", parent_code], env={"PATH": os.environ["PATH"]}, start_new_session=True)
+  try:
+    _wait_file(marker, 15.0, parent)
+    work_pid = int(marker.read_text())
+    sentinel_pid = json.loads(note.read_text())["sentinel_pid"]
+    parent.kill()
+    parent.wait(timeout=5.0)
+    (tmp_path / "params" / "IsOffroad").write_bytes(b"0")
+    assert _wait_gone([work_pid, sentinel_pid], 1.5) == []
+    data = json.loads(note.read_text())
+    assert data["tripped"] is True and ("supervisor" in data["reason"] or "SIGTERM" in data["reason"])
+  finally:
+    if parent.poll() is None:
+      parent.kill()
+    _kill_all([int(marker.read_text())] if marker.exists() else [])
+
+
+def test_child_guard_kill_does_not_wait_for_a_blocked_diagnostic_write(tmp_path: Path) -> None:
+  code = "\n".join([
+    "import sys, threading, time",
+    f"sys.path.insert(0, {str(REPO_ROOT)!r})",
+    "import importlib.util",
+    f"spec = importlib.util.spec_from_file_location('odb', {str(BENCH)!r}); odb = importlib.util.module_from_spec(spec); spec.loader.exec_module(odb)",
+    "def stuck(reason): threading.Event().wait()",  # a write that never completes
+    f"guard = odb.ChildGuard(1, __import__('pathlib').Path({str(tmp_path / 'nope')!r}), 60.0, stuck)",
+    "guard.install()",  # trips at once: wrong parent
+    "time.sleep(60)",
+  ])
+  t0 = time.monotonic()
+  proc = subprocess.run([sys.executable, "-B", "-c", code], env={"PATH": os.environ["PATH"]}, start_new_session=True, timeout=10.0, check=False)
+  assert proc.returncode == -signal.SIGKILL and time.monotonic() - t0 < 3.0
 
 
 # --------------------------------------------------------------------------- child guard on its own (B1)

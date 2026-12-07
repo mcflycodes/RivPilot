@@ -73,8 +73,9 @@ What the script does and does not touch:
 - Writes only under `--work-root` (default `/data/tmp/c4`): `result.json` (+ `.tmp`), the
   compiled `--pkl`, `cache/tinygrad/cache.db` (+ sqlite journal; the tinygrad compiler cache,
   redirected with `XDG_CACHE_HOME` and `CACHEDB`), `workers/<phase>-<role>.json` (+ `.tmp`),
-  the barrier files `workers/<phase>-<role>.ready` and `workers/<phase>.start`, `logs/*.log` and
-  `logs/compile.guard`, plus two scratch directories `tmp/` (cwd, `TMPDIR`, `TMP`, `TEMP` of every
+  the barrier files `workers/<phase>-<role>.ready` and `workers/<phase>.start`, the sentinel notes
+  `workers/<phase>-<role>.sentinel.json` and `logs/compile.sentinel.json` (+ `.tmp`), `logs/*.log`
+  and `logs/compile.guard`, plus two scratch directories `tmp/` (cwd, `TMPDIR`, `TMP`, `TEMP` of every
   child; the compiler's `dump_pickle` creates a temporary file in its cwd) and `home/` (`HOME` of
   every child). Both are removed at the end of the run; any file found in them first is listed
   in `scratch_leftovers` and fails the gate.
@@ -85,11 +86,16 @@ What the script does and does not touch:
   writes the GPU's global idle timer (`/sys/class/kgsl/kgsl-3d0/idle_timer`) and only restores a
   hard-coded value from an atexit hook that a kill skips. Every child also gets
   `PYTHONDONTWRITEBYTECODE=1`, `PYTHONNOUSERSITE=1` and single-thread BLAS/OMP caps.
-- Runs GPU work only in child processes, each in its own session and process group: a compile
-  step (`compile_onnx.py` executed inside a `--guard-run` guard process), load generators (the
-  stock `driving_tinygrad.pkl` and `dmonitoring_model_tinygrad.pkl` loaded with the production
-  `load_oob`, run at 20 Hz on zero inputs) and the detector worker. The supervisor never imports
-  tinygrad or openpilot.
+- Runs GPU work only in child processes, each started by its own sentinel and running in its own
+  session and process group: a compile step (`compile_onnx.py` executed inside a `--guard-run`
+  guard process), load generators (the stock `driving_tinygrad.pkl` and
+  `dmonitoring_model_tinygrad.pkl` loaded with the production `load_oob`, run at 20 Hz on zero
+  inputs) and the detector worker. The supervisor and the sentinel never import tinygrad,
+  openpilot or numpy.
+- Refuses to start when the work root's `workers/`, `logs/`, `cache/`, `tmp/` or `home/` is a
+  symlink, when any timing argument is not a finite positive number (`--phase-seconds` and the
+  margins at most 600 s, the compile timeout at most 3600 s), or when `parked_sentinel.py` is not
+  next to the script.
 
 Safety mechanics, supervisor side: `IsOffroad` must contain exactly the byte `1` (no newline). A
 watchdog thread re-reads it every 100 ms for the whole run and a synchronous re-read happens
@@ -98,14 +104,33 @@ child process group and aborts with exit 3. SIGTERM, SIGHUP and SIGINT to the su
 down every child group and exit 4; a second signal cannot interrupt the teardown, and an `atexit`
 hook backs it up.
 
-Safety mechanics, child side (independent of the supervisor; this is what survives a SIGKILL of
-the supervisor, an SSH drop or a supervisor bug): every child, the compiler included, arms
-`prctl(PR_SET_PDEATHSIG, SIGKILL)` first and then verifies its parent is still the supervisor
-(race-safe), and runs a guard thread that every 100 ms re-reads `IsOffroad` (must be exactly
-`1`), re-checks the parent pid and enforces the child's own wall deadline, which covers model
-load and warmup as well as the timed window. On any failure the guard writes its result and
-SIGKILLs its whole process group, including itself. Exit codes of the supervisor: 0 gate pass,
-1 gate fail, 2 refused (precondition), 3 offroad abort, 4 signal abort.
+Safety mechanics, sentinel side (independent of the supervisor and of the workload; this is what
+survives a SIGKILL of the supervisor, an SSH drop, a supervisor bug, or a workload stuck in an
+import, a native call or a GIL-holding loop): every child, the compiler included, is started by
+its own `parked_sentinel.py`, a standard-library-only process (`python -B -I`) that makes itself
+a child sub-reaper (`PR_SET_CHILD_SUBREAPER`), arms `PR_SET_PDEATHSIG` (SIGTERM), verifies its
+parent is the supervisor and starts the workload in a new session and process group. Every 50 ms
+it reaps exited descendants, re-checks its parent, re-reads `IsOffroad` (must be exactly the byte
+`1`; missing, unreadable, empty, partial or any other value counts as onroad), enforces the phase
+deadline (model load and warmup included) and notices a workload that exited leaving descendants.
+On any trip it SIGKILLs the workload's process group, then every remaining descendant found by
+walking `/proc` (helpers that called `setsid` included, such as the compiler's clang processes),
+reaps them, and only then writes its note (`*.sentinel.json`: workload pid, reason, pids killed,
+pids remaining, measured `reaction_s`). Worst-case reaction is one poll period plus the param
+read and the kill, under 200 ms; killing never waits on a write or a lock. A sentinel that
+tripped or reports a remaining descendant fails the phase and the gate.
+
+The workload keeps an in-process guard as a backstop only: `PR_SET_PDEATHSIG` (SIGKILL, parent =
+its sentinel) armed before any optional import, a 100 ms thread re-checking `IsOffroad`, the
+parent pid and the deadline, a bounded (200 ms) diagnostic write, then SIGKILL of its own group.
+It cannot run while the workload holds the GIL in native code or is inside an import, which is
+why enforcement lives in the sentinel.
+
+Exit codes of the supervisor: 0 gate pass, 1 gate fail (a sentinel trip surfaces here, with the
+reason in the stream's `sentinel` record), 2 refused (precondition), 3 offroad abort, 4 signal
+abort. Sentinel exit codes (`parked_sentinel.py`): the workload's own code when it ended by itself
+and left nothing behind, otherwise 3 offroad, 4 supervisor gone, 6 deadline, 7 orphans left
+behind, 8 signalled, 9 setup refused.
 
 Measurement protocol: in every phase all workers load and warm up, then write a ready file; only
 when every worker is ready does the supervisor release a start file with a common monotonic
@@ -121,22 +146,32 @@ planned window (first step within one period + 0.25 s of the start, last step wi
 Gate: driving-model p99 ≤ 35 ms with the detector; p99 increase ≤ 3 ms for every load
 generator; deadline-miss fraction no worse than +0.1 %; detector achieved ≥ 80 % of `--fps`;
 the coverage rule; every stream ready, complete, finite and sufficiently sampled; every child
-exited; no file left in the scratch directories; audited params unchanged. A missing, failed,
-interrupted, empty, non-finite, never-ready or non-overlapping stream fails the gate.
+exited; no file left in the scratch directories; audited params unchanged. Both load-generator
+roles, `driving` and `dmonitoring`, must be configured (`--load-pkl driving=… --load-pkl
+dmonitoring=…`) and present, healthy and covering in the baseline and in the treatment; a
+missing role fails the gate. `--allow-incomplete-roles` permits a run with fewer roles for
+diagnosis only; its result is marked `acceptance: incomplete` and never passes. A missing,
+failed, interrupted, empty, non-finite, never-ready, non-overlapping or sentinel-tripped stream
+fails the gate.
 
 What the benchmark does not measure: it measures synthetic-workload GPU-kernel contention
-between the stock pickles and the candidate. It does not run camerad, the ISP, VisionIPC
-warps, the real `modeld`/`dmonitoringmodeld` processes or their real-time scheduling; it uses
-the stock driving pickle, not the GWM V9 model the truck drives with (assumed to cost about the
-same; unverified); and it says nothing about thermal behaviour over a drive or about detector
-accuracy. A pass is necessary, not sufficient, for an onroad trial and is not a bound on GWM V9.
+between the two stock pickles and the candidate, with the truck parked. It does not run camerad,
+the ISP, VisionIPC warps, the real `modeld`/`dmonitoringmodeld` processes, their real-time
+scheduling or the rest of the onroad process set; it uses the stock driving pickle, not the GWM
+V9 model the truck drives with (assumed to cost about the same; unverified); and it says nothing
+about thermal behaviour over a drive, about detector accuracy, or about what happens when
+openpilot starts while a detector is running (the sentinel containment protects the benchmark
+run, it is not the onroad integration design). The reaction bound is measured on the host in
+tests and recorded per run on the device, not guaranteed under device scheduling pressure. A
+pass is necessary, not sufficient, for an onroad trial and is not a bound on GWM V9.
 
 Exact commands, and recovery after a hard kill, are in the module docstring of
-`on_device_benchmark.py`. Recovery in short: `pgrep -af on_device_benchmark.py` (expected empty:
-children die with the supervisor through `PR_SET_PDEATHSIG`, and otherwise stop at their own
-deadline or as soon as `IsOffroad` is not `1`; `pkill -KILL -f on_device_benchmark.py` only if any
-remain), confirm `/data/params/d/IsOffroad` is unchanged (the script never writes params), then
-`rm -rf /data/tmp/c4`.
+`on_device_benchmark.py` (copy `parked_sentinel.py` next to it on the device). Recovery in short:
+`pgrep -af "on_device_benchmark|parked_sentinel|clang"` (expected empty: each sentinel gets
+SIGTERM when the supervisor dies and kills its whole tree, a killed sentinel takes its workload
+with it, and otherwise everything stops at its deadline or as soon as `IsOffroad` is not `1`;
+`pkill -KILL -f "on_device_benchmark|parked_sentinel"` only if any remain), confirm
+`/data/params/d/IsOffroad` is unchanged (the script never writes params), then `rm -rf /data/tmp/c4`.
 
 ## Tests
 

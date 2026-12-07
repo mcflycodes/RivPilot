@@ -13,14 +13,30 @@ run and a synchronous re-read happens immediately before every process launch. A
 or a missing file, kills every child process group and aborts (exit 3). SIGTERM, SIGHUP and
 SIGINT do the same (exit 4).
 
-Fail-closed checks, child side (independent of the supervisor; this is what survives a SIGKILL
-of the supervisor, an SSH drop or a supervisor bug): every child, including the compiler, arms
-`prctl(PR_SET_PDEATHSIG, SIGKILL)` as its first action and then verifies its parent is still the
-supervisor (race-safe: a parent that died in between is caught by the ppid check), and runs a
-guard thread that every 100 ms re-reads IsOffroad (must be exactly `1`), re-checks the parent
-pid and enforces the child's own wall deadline, which covers model load and warmup as well as
-the timed window. On any failure the guard writes its result and SIGKILLs its whole process
-group (itself and any helper processes), so no GPU work can continue into an onroad start.
+Fail-closed checks, sentinel side (independent of the supervisor AND of the workload; this is
+what survives a SIGKILL of the supervisor, an SSH drop, a supervisor bug, or a workload that is
+stuck in an import, a native call or a GIL-holding loop): every child, the compiler included, is
+started by its own sentinel process (`parked_sentinel.py`, standard library only, `python -B -I`,
+never imports numpy, tinygrad or openpilot). The sentinel makes itself a child sub-reaper
+(`prctl(PR_SET_CHILD_SUBREAPER)`), arms `prctl(PR_SET_PDEATHSIG, SIGTERM)`, verifies its parent is
+still the supervisor, then starts the workload in a new session and process group. Every 50 ms it
+reaps exited descendants, re-checks the parent pid, re-reads IsOffroad (must be exactly the byte
+`1`; missing, unreadable, empty, partial or any other value counts as onroad), enforces the
+phase's wall deadline (which covers model load and warmup as well as the timed window) and
+notices a workload that exited leaving descendants behind. On any trip it SIGKILLs the
+workload's process group, then every remaining descendant found by walking /proc (helpers that
+called setsid included: orphaned descendants reparent to the sub-reaper), reaps them, and only
+then writes its note (`*.sentinel.json`: workload pid, reason, pids killed, pids remaining,
+measured `reaction_s`). Worst-case reaction is one poll period plus the param read and the kill,
+under 200 ms; the measured value is recorded in every note. Killing never waits on a write or a
+lock. A sentinel that tripped, or that reports a remaining descendant, fails the phase and the gate.
+
+Fail-closed checks, in-process backstop: the workload also arms `PR_SET_PDEATHSIG, SIGKILL`
+(parent = its sentinel) before any optional import, verifies its parent, and runs a guard thread
+that every 100 ms re-reads IsOffroad, re-checks the parent pid and enforces the same deadline.
+It is a backstop only: it cannot run while the workload holds the GIL in native code or is still
+inside an import, which is exactly why enforcement lives in the sentinel. Its diagnostic write is
+bounded (200 ms) and it SIGKILLs its own process group afterwards whatever happened to the write.
 
 Design (differs from the first version on purpose): the production driving model is NOT
 launched and no openpilot param is ever written. Both `modeld` variants write ChestnutLoading,
@@ -31,8 +47,9 @@ imports tinygrad or openpilot) runs three kinds of bounded child processes, each
 session and process group with an explicitly built environment (see CHILD ENVIRONMENT below):
 
 1. compile: `tinygrad_repo/examples/openpilot/compile_onnx.py --out-of-band` with openpilot's
-   QCOM flags, executed inside a guard process (`--guard-run`) with cwd and TMPDIR under the
-   work root (the compiler's `dump_pickle` creates a temporary file in its cwd).
+   QCOM flags, executed under a sentinel inside a guard process (`--guard-run`) with cwd and
+   TMPDIR under the work root (the compiler's `dump_pickle` creates a temporary file in its cwd;
+   the compiler's clang helper processes are descendants the sentinel kills on a trip).
 2. load generators: the stock driving model pickle (`driving_tinygrad.pkl`) and the driver
    monitoring pickle (`dmonitoring_model_tinygrad.pkl`), loaded with the same `load_oob` the
    production processes use, run at 20 Hz on zero inputs in their own processes.
@@ -54,15 +71,24 @@ only); treatment (load generators + detector). Gate: driving-model p99 <= 35 ms 
 detector, p99 increase <= 3 ms for every load generator, deadline-miss fraction no worse than
 +0.1 %, the detector achieved >= 80 % of its target rate, the coverage rule above, every stream
 complete, healthy and sufficiently sampled, every child exited, no unexpected file under the
-scratch directories, and the audited params unchanged. A missing, failed, interrupted, empty,
-non-finite, never-ready or non-overlapping stream fails the gate.
+scratch directories, and the audited params unchanged. Both load-generator roles, `driving` and
+`dmonitoring`, must be configured and present, healthy and covering in the baseline AND the
+treatment; a missing role is a gate failure, never a pass. `--allow-incomplete-roles` runs with
+fewer roles for diagnosis only and its result is marked `acceptance: incomplete`, never a pass.
+A missing, failed, interrupted, empty, non-finite, never-ready, non-overlapping or sentinel-
+tripped stream fails the gate.
 
 WHAT THIS BENCHMARK DOES NOT MEASURE: it measures synthetic-workload GPU-kernel contention
-between stock pickles and the candidate. It does not run camerad, the ISP, VisionIPC warps,
-the real `modeld`/`dmonitoringmodeld` processes or their real-time scheduling, and it uses the
-stock driving pickle, not the GWM V9 model the truck drives with (assumed to cost about the
-same; unverified). It says nothing about thermal behaviour over a drive or about the detector's
-accuracy. A pass is necessary, not sufficient, for an onroad trial; it is not a bound on GWM V9.
+between the two stock pickles and the candidate, with the truck parked. It does not run camerad,
+the ISP, VisionIPC warps, the real `modeld`/`dmonitoringmodeld` processes, their real-time
+scheduling or the rest of the onroad process set, and it uses the stock driving pickle, not the
+GWM V9 model the truck drives with (assumed to cost about the same; unverified). It says nothing
+about thermal behaviour over a drive, about the detector's accuracy, or about what happens when
+openpilot starts while a detector is running: the containment here (sentinel, PDEATHSIG, IsOffroad
+polling) protects the benchmark run itself and is not the design of the onroad integration. The
+reaction bound (< 200 ms) is measured on the host in tests and recorded per run on the device; it
+is not a guarantee under device scheduling pressure. A pass is necessary, not sufficient, for an
+onroad trial; it is not a bound on GWM V9.
 
 CHILD ENVIRONMENT: every child's environment is built from scratch (allowlist of a few
 inherited variables, see INHERITED_CHILD_ENV) and profiling/visualisation/debug features of
@@ -79,10 +105,11 @@ are removed at the end of the run and any file found in them first is reported a
 
 Exact commands (NOT run as part of C4; `<comma>` is the device's SSH host):
 
-  # host, from the workspace: copy only the model and this script
+  # host, from the workspace: copy only the model, this script and the sentinel (same directory)
   ssh <comma> 'mkdir -p /data/tmp/c4'
   scp archive/detector/weights/nanodet-plus-m_416_clean.onnx \\
-      checkout/tools/watteva/detector/on_device_benchmark.py <comma>:/data/tmp/c4/
+      checkout/tools/watteva/detector/on_device_benchmark.py \\
+      checkout/tools/watteva/detector/parked_sentinel.py <comma>:/data/tmp/c4/
 
   # device: owner confirms the truck is stationary, in Park, openpilot not engaged
   cat /data/params/d/IsOffroad; echo        # must print exactly 1; the script refuses otherwise
@@ -92,13 +119,16 @@ Exact commands (NOT run as part of C4; `<comma>` is the device's SSH host):
 
   # host: fetch the result, then clean up the device
   scp <comma>:/data/tmp/c4/result.json archive/detector/on_device_result.json
-  ssh <comma> 'pgrep -af on_device_benchmark.py; rm -rf /data/tmp/c4'
+  ssh <comma> 'pgrep -af "on_device_benchmark|parked_sentinel|clang"; rm -rf /data/tmp/c4'
 
 Recovery after a hard kill (SIGKILL of the supervisor, power loss, SSH drop):
 
-  pgrep -af on_device_benchmark.py   # expected empty: children die with the supervisor (PR_SET_PDEATHSIG)
-                                     # and otherwise stop at their own deadline or on IsOffroad != 1
-  pkill -KILL -f on_device_benchmark.py                # only if any remain
+  pgrep -af "on_device_benchmark|parked_sentinel|clang"
+                                     # expected empty: each sentinel gets SIGTERM when the supervisor dies
+                                     # (PR_SET_PDEATHSIG) and kills its whole tree; a sentinel that is itself
+                                     # killed takes its workload with it (PDEATHSIG SIGKILL in the workload);
+                                     # otherwise everything stops at its deadline or on IsOffroad != 1
+  pkill -KILL -f "on_device_benchmark|parked_sentinel"  # only if any remain
   cat /data/params/d/IsOffroad; echo                   # this script never writes params; expect it unchanged
   rm -rf /data/tmp/c4                                  # the only device directory the script writes to
 """
@@ -121,14 +151,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
 OFFROAD_PARAM_PATH = Path("/data/params/d/IsOffroad")
 PARAMS_DIR = Path("/data/params/d")
 DEFAULT_WORK_ROOT = Path("/data/tmp/c4")
 DEFAULT_OPENPILOT_ROOT = Path("/data/openpilot")
 MODELS_SUBDIR = Path("openpilot/selfdrive/modeld/models")
 COMPILER_SUBPATH = Path("tinygrad_repo/examples/openpilot/compile_onnx.py")
+SENTINEL_SCRIPT_NAME = "parked_sentinel.py"  # must sit next to this file on the device
+SENTINEL_PID_TOKEN = "@SENTINEL_PID@"
+REQUIRED_LOAD_ROLES = ("driving", "dmonitoring")  # the acceptance gate needs both in baseline and treatment
+MAX_PHASE_S = 600.0  # documented maximum for any window, timeout or margin
 
 # Read before and after the run, never written. Any difference fails the gate.
 AUDITED_PARAMS = (
@@ -149,7 +181,8 @@ WRITE_PATHS = (
   "<--pkl> (compiled detector; must be under the work root)",
   "cache/tinygrad/cache.db plus sqlite -journal/-wal (tinygrad compiler cache, via XDG_CACHE_HOME and CACHEDB)",
   "workers/<phase>-<role>.json and .tmp (worker results), workers/<phase>-<role>.ready, workers/<phase>.start (barrier files)",
-  "logs/<phase>-<role>.log, logs/compile.log and logs/compile.guard (child stdout, stderr and guard notes)",
+  "workers/<phase>-<role>.sentinel.json and .tmp, logs/compile.sentinel.json and .tmp (sentinel notes: workload pid, trip reason, kills)",
+  "logs/<phase>-<role>.log, logs/compile.log and logs/compile.guard (child stdout, stderr and in-process guard notes)",
   "tmp/ (cwd, TMPDIR, TMP and TEMP of every child; the compiler's temporary pickle buffer lives here; removed at the end)",
   "home/ (HOME of every child; expected to stay empty; removed at the end; any file found in it fails the gate)",
 )
@@ -182,6 +215,8 @@ FORCED_CHILD_ENV = {
 
 WATCHDOG_PERIOD_S = 0.1
 CHILD_GUARD_PERIOD_S = 0.1
+SENTINEL_POLL_S = 0.05  # the sentinel's poll period; its worst-case reaction is documented in parked_sentinel.py (< 200 ms)
+TRIP_WRITE_BOUND_S = 0.2  # the in-process guard waits at most this long for its diagnostic write before killing
 BARRIER_LEAD_S = 0.5  # the common start is this far after the last worker reported ready
 WINDOW_EDGE_SLACK_S = 0.25  # a timed stream may start/stop this much (plus one period) inside its planned window
 READY_POLL_S = 0.02
@@ -232,6 +267,8 @@ def snapshot_params(params_dir: Path, names: tuple[str, ...] = AUDITED_PARAMS) -
 def summarize_latencies_ms(samples_ms: list[float]) -> dict[str, float]:
   if not samples_ms:
     return {"count": 0, "mean_ms": 0.0, "p50_ms": 0.0, "p95_ms": 0.0, "p99_ms": 0.0, "max_ms": 0.0}
+  import numpy as np  # lazy: the module must import without numpy so children can arm their guards first
+
   arr = np.asarray(samples_ms, dtype=np.float64)
   return {
     "count": int(arr.size),
@@ -303,67 +340,99 @@ class ParkedWatchdog:
 
 
 class WorkerSupervisor:
-  """Starts every child in its own session and process group and can kill them all, verifying they exit."""
+  """Starts every child under its own sentinel (parked_sentinel.py) and can stop them all, verifying the trees are gone.
 
-  def __init__(self, log: Callable[[str], None]) -> None:
+  Each sentinel is a separate stdlib-only process in its own session that owns one workload tree: it kills the whole
+  tree (process group plus every /proc descendant, sub-reaper for orphans) if the supervisor dies, IsOffroad leaves
+  b"1", the deadline passes or it is asked to stop. The supervisor therefore never relies on a workload that has been
+  SIGKILLed to clean up after itself.
+  """
+
+  def __init__(self, log: Callable[[str], None], sentinel_script: Path, offroad_param: Path, python: str = sys.executable) -> None:
     self._log = log
     self._lock = threading.Lock()
-    self._procs: list[tuple[str, subprocess.Popen[bytes]]] = []
+    self._sentinel = sentinel_script
+    self._offroad_param = offroad_param
+    self._python = python
+    self._procs: list[tuple[str, subprocess.Popen[bytes], Path]] = []
 
-  def spawn(self, name: str, cmd: list[str], env: dict[str, str], cwd: Path, log_path: Path) -> subprocess.Popen[bytes]:
-    # Always called from the supervisor's main thread: the child's PR_SET_PDEATHSIG fires when the forking thread exits.
+  def spawn(self, name: str, cmd: list[str], env: dict[str, str], cwd: Path, log_path: Path, note_path: Path, deadline_s: float) -> subprocess.Popen[bytes]:
+    """Launch `cmd` under a sentinel. @SENTINEL_PID@ in `cmd` is replaced by the sentinel with its own pid."""
+    # Always called from the supervisor's main thread: the sentinel's PR_SET_PDEATHSIG fires when the forking thread exits.
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    note_path.parent.mkdir(parents=True, exist_ok=True)
+    note_path.unlink(missing_ok=True)
     cwd.mkdir(parents=True, exist_ok=True)
+    wrapped = [
+      self._python, "-B", "-I", str(self._sentinel), "--supervisor-pid", str(os.getpid()), "--offroad-param", str(self._offroad_param),
+      "--deadline-s", str(deadline_s), "--note", str(note_path), "--poll-s", str(SENTINEL_POLL_S), "--", *cmd,
+    ]
     with open(log_path, "ab") as fh:
-      proc = subprocess.Popen(cmd, env=env, cwd=str(cwd), stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+      proc = subprocess.Popen(wrapped, env=env, cwd=str(cwd), stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
     with self._lock:
-      self._procs.append((name, proc))
-    self._log(f"spawned {name} pid {proc.pid}")
+      self._procs.append((name, proc, note_path))
+    self._log(f"spawned {name}: sentinel pid {proc.pid}")
     return proc
 
   @staticmethod
-  def _signal_group(proc: subprocess.Popen[bytes], sig: int) -> None:
+  def _signal_group(pgid: int, sig: int) -> None:
     try:
-      os.killpg(proc.pid, sig)
+      os.killpg(pgid, sig)
     except ProcessLookupError:
       pass
 
+  @staticmethod
+  def _workload_pid(note_path: Path) -> int | None:
+    try:
+      pid = json.loads(note_path.read_text(encoding="utf-8")).get("workload_pid")
+    except (OSError, ValueError, AttributeError):
+      return None
+    return pid if isinstance(pid, int) and pid > 1 else None
+
+  def _force_kill(self, proc: subprocess.Popen[bytes], note_path: Path) -> None:
+    """Last resort when a sentinel does not stop: SIGKILL the sentinel and the workload group it recorded."""
+    self._signal_group(proc.pid, signal.SIGKILL)
+    pid = self._workload_pid(note_path)
+    if pid is not None:
+      self._signal_group(pid, signal.SIGKILL)
+
   def kill(self, proc: subprocess.Popen[bytes], grace_s: float = 3.0) -> None:
+    """Ask the sentinel to stop (it kills and reaps its tree within its reaction bound), then force it."""
+    note_path = next((n for _, p, n in self._procs if p is proc), Path("/nonexistent"))
     if proc.poll() is None:
-      self._signal_group(proc, signal.SIGTERM)
+      self._signal_group(proc.pid, signal.SIGTERM)
       try:
         proc.wait(timeout=grace_s)
       except subprocess.TimeoutExpired:
-        self._signal_group(proc, signal.SIGKILL)
+        self._force_kill(proc, note_path)
         proc.wait(timeout=5.0)
 
   def terminate_all(self, grace_s: float = 3.0) -> list[str]:
-    """SIGTERM every live process group, then SIGKILL stragglers. Returns names still alive (expected empty)."""
+    """Stop every live sentinel, force-kill stragglers and their recorded workload groups. Returns names still alive."""
     with self._lock:
-      procs = list(self._procs)
-    for _, proc in procs:
-      if proc.poll() is None:
-        self._signal_group(proc, signal.SIGTERM)
+      live = [(name, proc, note) for name, proc, note in self._procs if proc.poll() is None]
+    for _, proc, _ in live:
+      self._signal_group(proc.pid, signal.SIGTERM)
     deadline = time.monotonic() + grace_s
-    for _, proc in procs:
+    for _, proc, note in live:
       if proc.poll() is None:
         try:
           proc.wait(timeout=max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
-          self._signal_group(proc, signal.SIGKILL)
-    for _, proc in procs:
+          self._force_kill(proc, note)
+    for _, proc, _ in live:
       if proc.poll() is None:
         try:
           proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:
           pass
-    for _, proc in procs:  # the group may hold helpers that outlived their leader
-      self._signal_group(proc, signal.SIGKILL)
-    return [name for name, proc in procs if proc.poll() is None]
+    with self._lock:  # retire reaped sentinels: never signal a historical pid again
+      self._procs = [(n, p, note) for n, p, note in self._procs if p.poll() is None]
+    return [name for name, proc, _ in live if proc.poll() is None]
 
   def all_exited(self) -> bool:
     with self._lock:
-      return all(proc.poll() is not None for _, proc in self._procs)
+      return all(proc.poll() is not None for _, proc, _ in self._procs)
 
 
 @dataclass
@@ -387,6 +456,8 @@ class BenchmarkConfig:
   python: str = sys.executable
   worker_script: Path = field(default_factory=lambda: Path(__file__).resolve())
   guard_script: Path = field(default_factory=lambda: Path(__file__).resolve())  # runs the compiler under --guard-run
+  sentinel_script: Path = field(default_factory=lambda: Path(__file__).resolve().with_name(SENTINEL_SCRIPT_NAME))
+  allow_incomplete_roles: bool = False  # diagnostic runs without both load generators: never an acceptance pass
   compiler_script: Path | None = None
   child_env_extra: dict[str, str] = field(default_factory=dict)  # test instrumentation only; FORCED_CHILD_ENV still wins
   driving_p99_max_ms: float = 35.0
@@ -410,8 +481,33 @@ class BenchmarkConfig:
     for label, p in (("--pkl", self.pkl_path),):
       if not p.resolve().is_relative_to(root):
         raise RuntimeError(f"Refusing: {label} {p} is not under the work root {root}; the script only writes under the work root.")
-    if self.phase_seconds <= 0 or self.detector_fps <= 0 or self.standalone_iters <= 0:
-      raise RuntimeError("Refusing: phase_seconds, detector_fps and standalone_iters must be positive.")
+    for sub in ("workers", "logs", "cache", "tmp", "home"):
+      if (self.work_root / sub).is_symlink():
+        raise RuntimeError(f"Refusing: {self.work_root / sub} is a symlink; the work root must be a fresh plain directory.")
+    bounded = {
+      "phase_seconds": self.phase_seconds, "load_rate_hz": self.load_rate_hz, "detector_fps": self.detector_fps,
+      "compile_timeout_s": self.compile_timeout_s, "probe_timeout_s": self.probe_timeout_s, "launch_margin_s": self.launch_margin_s,
+      "run_margin_s": self.run_margin_s,
+    }
+    for name, value in bounded.items():
+      if not isinstance(value, int | float) or isinstance(value, bool) or not math.isfinite(value) or value <= 0:
+        raise RuntimeError(f"Refusing: {name}={value!r} must be a finite positive number.")
+    for name in ("phase_seconds", "probe_timeout_s", "launch_margin_s", "run_margin_s"):
+      if bounded[name] > MAX_PHASE_S:
+        raise RuntimeError(f"Refusing: {name}={bounded[name]} exceeds the maximum of {MAX_PHASE_S:.0f} s.")
+    if self.compile_timeout_s > 6 * MAX_PHASE_S:
+      raise RuntimeError(f"Refusing: compile_timeout_s={self.compile_timeout_s} exceeds the maximum of {6 * MAX_PHASE_S:.0f} s.")
+    if self.standalone_iters <= 0 or self.standalone_iters > 10000 or self.warmup_iters < 0 or self.warmup_iters > 1000:
+      raise RuntimeError("Refusing: standalone_iters must be in 1..10000 and warmup_iters in 0..1000.")
+    if not self.sentinel_script.exists():
+      raise RuntimeError(f"Refusing: sentinel script {self.sentinel_script} not found; copy {SENTINEL_SCRIPT_NAME} next to this script.")
+    missing = [r for r in REQUIRED_LOAD_ROLES if r not in self.resolved_load_pkls()]
+    if missing and not self.allow_incomplete_roles:
+      hint = "pass --allow-incomplete-roles for a diagnostic run that can never pass the gate"
+      raise RuntimeError(f"Refusing: load-generator roles {missing} are missing; the acceptance gate needs {list(REQUIRED_LOAD_ROLES)} ({hint}).")
+
+  def missing_roles(self) -> list[str]:
+    return [r for r in REQUIRED_LOAD_ROLES if r not in self.resolved_load_pkls()]
 
   @property
   def scratch_tmp(self) -> Path:
@@ -461,6 +557,14 @@ def _validate_stream(stream: dict[str, Any], min_count: int, min_hz: float | Non
     problems.append("worker saw IsOffroad != 1")
   if stream.get("error"):
     problems.append(f"worker error: {stream['error']}")
+  note = stream.get("sentinel")
+  if not isinstance(note, dict):
+    problems.append("no sentinel record for this worker")
+  else:
+    if note.get("tripped"):
+      problems.append(f"sentinel tripped: {note.get('reason')}")
+    if note.get("remaining"):
+      problems.append(f"sentinel could not kill descendants {note.get('remaining')}")
   samples = stream.get("samples_ms")
   if not isinstance(samples, list) or len(samples) < min_count:
     problems.append(f"only {0 if not isinstance(samples, list) else len(samples)} samples, need >= {min_count}")
@@ -551,7 +655,8 @@ def evaluate_gate(
   checks: dict[str, bool] = {}
   reasons: list[str] = []
   coverage: dict[str, Any] = {}
-  load_roles = sorted(set(baseline) | {r for r in treatment if r != "detector"})
+  # Every required role must be present (healthy and covering) in both phases; extra roles are checked too.
+  load_roles = sorted(set(REQUIRED_LOAD_ROLES) | set(baseline) | {r for r in treatment if r != "detector"})
 
   def need(name: str, streams: dict[str, dict[str, Any]], role: str) -> dict[str, Any] | None:
     s = streams.get(role)
@@ -608,6 +713,9 @@ def evaluate_gate(
   checks["not_aborted"] = aborted is None
   if aborted:
     reasons.append(f"aborted: {aborted}")
+  if cfg.missing_roles():
+    checks["required_load_roles_configured"] = False
+    reasons.append(f"diagnostic run without {cfg.missing_roles()}: never an acceptance pass")
   return {"gate_pass": bool(checks) and all(checks.values()), "checks": checks, "reasons": reasons, "coverage": coverage}
 
 
@@ -648,13 +756,14 @@ def run_parked_benchmark(cfg: BenchmarkConfig, log: Callable[[str], None] = prin
     "detector_target_fps": cfg.detector_fps,
     "phase_seconds": cfg.phase_seconds,
     "measures": "synthetic-workload GPU-kernel contention (stock pickles + candidate); not the camera pipeline, not GWM V9",
+    "acceptance": "incomplete (diagnostic run without " + ", ".join(cfg.missing_roles()) + ")" if cfg.missing_roles() else "full",
     "params_before": params_before,
     "phases": {},
     "aborted": None,
     "gate_pass": False,
   }
 
-  sup = WorkerSupervisor(log)
+  sup = WorkerSupervisor(log, cfg.sentinel_script, cfg.offroad_param, cfg.python)
   if not _SUPERVISORS:
     atexit.register(_terminate_registered_supervisors)
   _SUPERVISORS.append(sup)
@@ -717,7 +826,8 @@ def run_parked_benchmark(cfg: BenchmarkConfig, log: Callable[[str], None] = prin
 
 
 def _guard_args(cfg: BenchmarkConfig, deadline_s: float) -> list[str]:
-  return ["--offroad-param", str(cfg.offroad_param), "--parent-pid", str(os.getpid()), "--deadline-s", str(deadline_s)]
+  # The workload's parent is its sentinel, which substitutes its own pid for the token.
+  return ["--offroad-param", str(cfg.offroad_param), "--parent-pid", SENTINEL_PID_TOKEN, "--deadline-s", str(deadline_s)]
 
 
 def _compile_if_needed(cfg: BenchmarkConfig, sup: WorkerSupervisor, wd: ParkedWatchdog, log: Callable[[str], None]) -> None:
@@ -730,18 +840,21 @@ def _compile_if_needed(cfg: BenchmarkConfig, sup: WorkerSupervisor, wd: ParkedWa
   if not cfg.onnx_path.exists():
     raise RuntimeError(f"Refusing: ONNX {cfg.onnx_path} not found")
   env = _child_env(cfg, {"DEV": "QCOM", "IMAGE": "1", "FLOAT16": "1", "NOLOCALS": "1", "JIT_BATCH_SIZE": "0", "OPENPILOT_HACKS": "1"})
-  # The compiler runs inside a guard process (parent-death signal, offroad and deadline guard thread), from the
-  # scratch tmp directory: its dump_pickle creates a temporary file in the current directory.
+  # The compiler runs under a sentinel (owns the whole tree, clang helpers included) and inside a guard process
+  # (in-process backstop), from the scratch tmp directory: its dump_pickle creates a temporary file in the cwd.
   cmd = [
     cfg.python, "-B", str(cfg.guard_script), "--guard-run", *_guard_args(cfg, cfg.compile_timeout_s + 5.0),
     "--guard-note", str(cfg.work_root / "logs" / "compile.guard"), "--",
     str(compiler), str(cfg.onnx_path), str(cfg.pkl_path), "--out-of-band", "--benchmark-runs", "1",
   ]
   wd.check()
-  proc = sup.spawn("compile", cmd, env, cfg.scratch_tmp, cfg.work_root / "logs" / "compile.log")
+  note_path = cfg.work_root / "logs" / "compile.sentinel.json"
+  proc = sup.spawn("compile", cmd, env, cfg.scratch_tmp, cfg.work_root / "logs" / "compile.log", note_path, cfg.compile_timeout_s + 5.0)
   code, timed_out = _wait_supervised(sup, wd, proc, cfg.compile_timeout_s)
-  if timed_out or code != 0:
-    raise RuntimeError(f"compile failed (exit {code!r}, timed_out={timed_out}); see {cfg.work_root / 'logs' / 'compile.log'}")
+  note = _load_note(note_path)
+  if timed_out or code != 0 or note.get("tripped") or note.get("remaining"):
+    log_hint = cfg.work_root / "logs" / "compile.log"
+    raise RuntimeError(f"compile failed (exit {code!r}, timed_out={timed_out}, sentinel={note.get('reason')!r}); see {log_hint}")
   if not (cfg.pkl_path.exists() and cfg.pkl_path.stat().st_size > 1024):
     raise RuntimeError(f"compile produced no usable pickle at {cfg.pkl_path}")
   log(f"compile: wrote {cfg.pkl_path}")
@@ -798,7 +911,8 @@ def _run_phase(
       *_guard_args(cfg, child_deadline_s), "--rate", str(role_rate), "--duration", str(duration_s), "--iters", str(iters), "--warmup", str(warmup),
     ]
     wd.check()  # immediately before every launch
-    procs[role] = sup.spawn(f"{phase}-{role}", cmd, _child_env(cfg), cfg.scratch_tmp, cfg.work_root / "logs" / f"{phase}-{role}.log")
+    procs[role] = sup.spawn(f"{phase}-{role}", cmd, _child_env(cfg), cfg.scratch_tmp, cfg.work_root / "logs" / f"{phase}-{role}.log",
+                            result_path.with_suffix(".sentinel.json"), child_deadline_s)
     paths[role] = result_path
     ready_paths[role] = ready_path
 
@@ -824,7 +938,7 @@ def _run_phase(
     for role in procs:
       stream = _load_stream(paths[role])
       stream.update({"exit_code": procs[role].returncode, "timed_out": role in not_ready, "role": role, "phase": phase, "pkl": str(dict(jobs)[role]),
-                     "barrier_failed": why})
+                     "barrier_failed": why, "sentinel": _load_note(paths[role].with_suffix(".sentinel.json"))})
       stream["ready"] = False if role in not_ready else stream.get("ready")
       streams[role] = _validate_stream(stream, 1, None, duration_s)
       streams[role]["problems"].insert(0, f"barrier failed: {why}")
@@ -844,7 +958,8 @@ def _run_phase(
   for role, proc in procs.items():
     code, timed_out = _wait_supervised(sup, wd, proc, max(0.0, deadline - time.monotonic()))
     stream = _load_stream(paths[role])
-    stream.update({"exit_code": code, "timed_out": timed_out, "role": role, "phase": phase, "pkl": str(dict(jobs)[role])})
+    stream.update({"exit_code": code, "timed_out": timed_out, "role": role, "phase": phase, "pkl": str(dict(jobs)[role]),
+                   "sentinel": _load_note(paths[role].with_suffix(".sentinel.json"))})
     role_rate = 0.0 if iters else (cfg.detector_fps if role == "detector" else rate_hz)
     min_count = iters if iters else int(math.ceil(duration_s * role_rate * cfg.min_sample_frac))
     min_hz = None if not role_rate else cfg.min_rate_frac * role_rate
@@ -853,6 +968,15 @@ def _run_phase(
         + f"p99 {streams[role]['latency_ms']['p99_ms']} ms n={streams[role]['latency_ms']['count']}")
   wd.check()
   return streams
+
+
+def _load_note(path: Path) -> dict[str, Any]:
+  """The sentinel's note; `{}` (never healthy) when missing or unreadable."""
+  try:
+    data = json.loads(path.read_text(encoding="utf-8"))
+  except (OSError, ValueError):
+    return {}
+  return data if isinstance(data, dict) else {}
 
 
 def _load_stream(path: Path) -> dict[str, Any]:
@@ -921,22 +1045,19 @@ class ChildGuard:
       self.trip(reason)
 
   def trip(self, reason: str) -> None:
-    """Never returns: records the reason, then SIGKILLs this process group (this process and any helper it spawned)."""
+    """Never returns: gives the diagnostic write at most TRIP_WRITE_BOUND_S, then SIGKILLs this process group.
+
+    The kill never waits on the write: it runs in a helper thread and is abandoned if it blocks (a lock, a slow disk).
+    """
     with self._lock:
       if self._tripped:
         while True:
           time.sleep(1.0)
       self._tripped = True
-    try:
-      self._on_trip(reason)
-    except BaseException:
-      pass
-    try:
-      sys.stdout.flush()
-      sys.stderr.flush()
-    except BaseException:
-      pass
-    if os.getpgrp() == os.getpid():  # we lead our own group (the supervisor starts every child with setsid)
+    writer = threading.Thread(target=self._on_trip, args=(reason,), name="trip-write", daemon=True)
+    writer.start()
+    writer.join(TRIP_WRITE_BOUND_S)
+    if os.getpgrp() == os.getpid():  # we lead our own group (the sentinel starts the workload with setsid)
       os.killpg(os.getpgrp(), signal.SIGKILL)
     os.kill(os.getpid(), signal.SIGKILL)
     os._exit(EXIT_WORKER_ORPHANED)
@@ -971,7 +1092,9 @@ def worker_main(args: argparse.Namespace) -> int:
 
   guard = ChildGuard(args.parent_pid, offroad_param, args.deadline_s, on_trip)
   try:
-    guard.install()
+    guard.install()  # before numpy, tinygrad or openpilot: a blocked import is already covered
+    import numpy as np
+
     from openpilot.selfdrive.modeld.helpers import load_oob
     from tinygrad.tensor import Tensor
 
@@ -1091,12 +1214,13 @@ def guard_run_main(args: argparse.Namespace, script_argv: list[str]) -> int:
   script = Path(script_argv[0]).resolve()
   sys.argv = [str(script), *script_argv[1:]]
   sys.path.insert(0, str(script.parent))
+  code = 0
   try:
     runpy.run_path(str(script), run_name="__main__")
   except SystemExit as exc:
-    code = exc.code
-    return 0 if code is None else (code if isinstance(code, int) else 1)
-  return 0
+    code = 0 if exc.code is None else (exc.code if isinstance(exc.code, int) else 1)
+  guard.check()  # a script that returned normally still may not report success after a trip condition
+  return code
 
 
 # --------------------------------------------------------------------------- cli
@@ -1126,6 +1250,8 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument("--phase-seconds", type=float, default=30.0, help="Seconds per baseline/treatment window")
   parser.add_argument("--standalone-iters", type=int, default=80)
   parser.add_argument("--output-json", type=Path, default=None, help="Default: <work-root>/result.json")
+  parser.add_argument("--allow-incomplete-roles", action="store_true",
+                      help="Diagnostic run without both load generators; the result is marked incomplete and can never pass the gate")
   # child modes (internal)
   parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
   parser.add_argument("--guard-run", action="store_true", help=argparse.SUPPRESS)
@@ -1152,7 +1278,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.error("--onnx and --pkl are required")
   cfg = BenchmarkConfig(
     onnx_path=args.onnx, pkl_path=args.pkl, work_root=args.work_root, openpilot_root=args.openpilot_root, load_pkls=dict(args.load_pkl),
-    detector_fps=args.fps, standalone_iters=args.standalone_iters, phase_seconds=args.phase_seconds,
+    detector_fps=args.fps, standalone_iters=args.standalone_iters, phase_seconds=args.phase_seconds, allow_incomplete_roles=args.allow_incomplete_roles,
   )
   output_json = args.output_json or (cfg.work_root / "result.json")
   if not output_json.resolve().is_relative_to(cfg.work_root.resolve()):
