@@ -26,8 +26,8 @@ No support is offered.
   Offline OSM lookup and detector benchmark tools are available; they do not
   implement automatic stop handling.
 
-See [fork changes and validation](tools/watteva/README.md). Internal branch and
-tool names remain `watteva` and `tools/watteva/`.
+See [fork changes and validation](tools/rivpilot/README.md). Internal branch and
+tool names remain `rivpilot` and `tools/rivpilot/`.
 
 RivPilot is not affiliated with, endorsed by or sponsored by Rivian Automotive,
 comma.ai, sunnypilot or AdventurePilot. All trademarks belong to their owners.

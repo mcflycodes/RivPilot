@@ -1,7 +1,7 @@
 name: Build Prebuilt (ARM)
 
-# RivPilot release builds are dispatched manually with a reviewed source SHA on watteva.
-# The existing publisher generates watteva-prebuilt; a build is a deployment.
+# RivPilot release builds are dispatched manually with a reviewed source SHA on rivpilot.
+# The existing publisher generates rivpilot-staging; a build is a deployment.
 #
 # The build runs inside a container imported from the AGNOS system image pinned by the BUILT
 # branch (openpilot/common/hardware/comma/agnos.json) -- i.e. the exact rootfs the device runs.
@@ -29,14 +29,14 @@ on:
   workflow_dispatch:
     inputs:
       source_branch:
-        description: "Release source branch; publishes watteva-prebuilt"
+        description: "Release source branch; publishes rivpilot-staging"
         required: true
         type: choice
         options:
-          - watteva
-        default: watteva
+          - main
+        default: main
       source_sha:
-        description: "watteva fork: the full 40-hex commit the gates passed on; the run checks out, gates, builds and publishes exactly this commit, which must be on source_branch"
+        description: "rivpilot fork: the full 40-hex commit the gates passed on; the run checks out, gates, builds and publishes exactly this commit, which must be on source_branch"
         required: true
 
 permissions:
@@ -44,7 +44,7 @@ permissions:
 
 env:
   SOURCE_BRANCH: ${{ github.event.inputs.source_branch || github.ref_name }}
-  # watteva fork: the immutable commit named at manual dispatch
+  # rivpilot fork: the immutable commit named at manual dispatch
   GATED_SHA: ${{ github.event.inputs.source_sha }}
   BUILD_DIR: "/data/openpilot"  # MUST equal the device's runtime path (RUNPATH)
   OUTPUT_DIR: ${{ github.workspace }}/output
@@ -62,9 +62,9 @@ jobs:
       source_sha: ${{ steps.meta.outputs.sha }}
       build_version: ${{ steps.buildver.outputs.version }}
     steps:
-      - name: Require a full commit id to bind the run to (watteva fork)
+      - name: Require a full commit id to bind the run to (rivpilot fork)
         run: |
-          [[ "${SOURCE_BRANCH}" == watteva ]] || { echo "::error::release source_branch must be watteva"; exit 1; }
+          [[ "${SOURCE_BRANCH}" == main ]] || { echo "::error::release source_branch must be main"; exit 1; }
           [[ "${GATED_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::source_sha must be a full 40-hex commit id, got '${GATED_SHA}'"; exit 1; }
           echo "gated commit: ${GATED_SHA} (prebuilt named after ${SOURCE_BRANCH})"
 
@@ -80,7 +80,7 @@ jobs:
         run: |
           mkdir -p "${RUNNER_TEMP}/opbuild" "${RUNNER_TEMP}/cache/tinygrad" "${RUNNER_TEMP}/venv" /tmp/agnos
 
-      # watteva fork: the gated commit, not a moving branch name. Full history, so the gates' ruff step can find
+      # rivpilot fork: the gated commit, not a moving branch name. Full history, so the gates' ruff step can find
       # the merge-base with upstream; the build deletes the workspace source (and its .git) once it has copied it.
       - name: Checkout the gated commit (submodules + LFS)
         uses: actions/checkout@v4
@@ -95,15 +95,15 @@ jobs:
       - name: Record source commit (must be the gated commit, and on the source branch)
         id: meta
         run: |
-          tools/watteva/publish-guard.sh same "${GATED_SHA}" "$(git rev-parse HEAD)"
+          tools/rivpilot/publish-guard.sh same "${GATED_SHA}" "$(git rev-parse HEAD)"
           git fetch -q origin "${SOURCE_BRANCH}"
           git merge-base --is-ancestor "${GATED_SHA}" FETCH_HEAD \
             || { echo "::error::${GATED_SHA} is not on ${SOURCE_BRANCH}; the prebuilt would carry that branch's name"; exit 1; }
-          cp tools/watteva/publish-guard.sh "${RUNNER_TEMP}/publish-guard.sh"   # the build deletes the workspace source
+          cp tools/rivpilot/publish-guard.sh "${RUNNER_TEMP}/publish-guard.sh"   # the build deletes the workspace source
           echo "sha=${GATED_SHA}" >> "$GITHUB_OUTPUT"
           df -h /
 
-      # watteva fork: the same gates the README documents, on this exact checkout, before anything is built. A
+      # rivpilot fork: the same gates the README documents, on this exact checkout, before anything is built. A
       # dispatcher runs them locally first; this run repeats them so that what is published is what passed.
       - name: Install uv for the gates
         uses: astral-sh/setup-uv@v5
@@ -117,7 +117,7 @@ jobs:
           git remote add upstream https://github.com/AdventurePilotDev/AdventurePilot.git
           git fetch -q --no-tags upstream dev-a-src
           uv sync --frozen --no-default-groups --extra testing
-          uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/watteva/gates.py
+          uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/rivpilot/gates.py
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           df -h /
 
@@ -515,7 +515,7 @@ jobs:
           sudo find "${RUNNER_TEMP}/opbuild" -mindepth 1 -delete 2>/dev/null || true
           df -h /
 
-      # watteva fork: publish from this job instead of a second one. The build leaves the finished tree
+      # rivpilot fork: publish from this job instead of a second one. The build leaves the finished tree
       # in OUTPUT_DIR, so nothing is uploaded as an artifact: the 1.2 GB prebuilt.tar.gz hand-off to a
       # separate publish job adds unnecessary artifact storage and transfer.
       # The script below is upstream's publish step, reading this job's step outputs.
@@ -528,7 +528,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          # watteva fork: refuse unless the commit checked out, the commit the gates ran on and the gated commit are one
+          # rivpilot fork: refuse unless the commit checked out, the commit the gates ran on and the gated commit are one
           "${RUNNER_TEMP}/publish-guard.sh" same "${GATED_SHA}" "${SOURCE_SHA}" "${GATES_SHA}"
           rm -f "${GITHUB_WORKSPACE}/prebuilt.tar.gz"   # the same tree is already unpacked in OUTPUT_DIR
           # the build container wrote OUTPUT_DIR as its own users; the runner user commits it
