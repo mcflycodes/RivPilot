@@ -30,10 +30,13 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 class MemoryParams:
-  """In-memory stand-in for openpilot.common.params.Params (only what the tested code calls)."""
+  """In-memory stand-in for openpilot.common.params.Params (only what the tested code calls). With
+  param_dir, a folder stands in for the params directory: put also writes the value to the file
+  get_param_path names, so its modification time models when a producer last wrote the param."""
 
-  def __init__(self, values=None, *_args, **_kwargs):
+  def __init__(self, values=None, *_args, param_dir=None, **_kwargs):
     self.v = dict(values or {})
+    self.param_dir = param_dir
 
   def get(self, key, block=False, return_default=False):
     return self.v.get(key)
@@ -41,8 +44,16 @@ class MemoryParams:
   def get_bool(self, key, block=False):
     return bool(self.v.get(key))
 
+  def get_param_path(self, key=""):
+    if self.param_dir is None:
+      raise FileNotFoundError(f"MemoryParams without param_dir has no param files: {key}")
+    return os.path.join(self.param_dir, key)
+
   def put(self, key, dat, block=False):
     self.v[key] = dat
+    if self.param_dir is not None:
+      with open(self.get_param_path(key), "w") as f:
+        f.write(str(dat))
 
   def put_bool(self, key, val, block=False):
     self.v[key] = bool(val)

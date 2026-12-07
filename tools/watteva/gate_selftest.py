@@ -238,10 +238,33 @@ atexit.register(_restore_hooks)
 """
 CONDITIONAL_CONFTEST = 'import sys\n\nif sys.platform == "linux":\n  pytest_plugins = ["selftest_local_plugin"]\n'
 AUGMENTED_CONFTEST = 'pytest_plugins = ["selftest_local_plugin"]\npytest_plugins += []\n'
-# a plugin whose hook implementation lives in another tree package (not the product): the manifest
-# would not cover that package, so the import itself must fail the harness gate
+# a plugin whose hook implementation lives in another tree package: the import is followed, so the
+# hook is manifested wherever it sits and a later change to it is caught
 CROSS_PACKAGE_PLUGIN = "from selftest_support.hooks import pytest_runtest_call  # noqa: F401\n"
 CROSS_PACKAGE_HOOK = "def pytest_runtest_call(item):\n  pass\n"
+# the same with the hook under the product under test (the review's product_package_probe.py, as found: a
+# conftest above the patch tests, a plugin whose own hook fails a patch test, a child plugin importing a
+# hook from openpilot.common.tests, and that hook later turned into a wrapper that swallows the failure)
+PRODUCT_HOOK_CONFTEST = 'pytest_plugins = ["review_parent"]\n'
+PRODUCT_HOOK_PARENT = """pytest_plugins = ["review_child"]
+
+
+def pytest_runtest_call(item):
+  if item.name == "test_active_sla_above_set_speed_wins":
+    raise RuntimeError("review ordinary hook failure")
+"""
+PRODUCT_HOOK_CHILD = "from openpilot.common.tests.review_hooks import pytest_runtest_call  # noqa: F401\n"
+PRODUCT_HOOK = "openpilot/common/tests/review_hooks.py"
+PRODUCT_HOOK_CHANGED = """import pytest
+
+
+@pytest.hookimpl(wrapper=True, trylast=True)
+def pytest_runtest_call(item):
+  try:
+    return (yield)
+  except RuntimeError:
+    return None
+"""
 
 PYTEST_TOML = '[pytest]\nconsole_output_style = "count"\n'
 HELPER_CONFTEST = 'pytest_plugins = ["selftest_parent"]\n'
@@ -543,11 +566,16 @@ CASES += [
   ("pytest_plugins extended by an augmented assignment", "harness",
    lambda t: manifested_then_changed(t, {"conftest.py": AUGMENTED_CONFTEST, "selftest_local_plugin.py": LOCAL_PLUGIN}, lambda t: None),
    "cannot be resolved statically"),
-  ("plugin importing its hook from another tree package", "harness",
+  ("hook imported from another tree package changed after being manifested", "harness",
    lambda t: manifested_then_changed(t, {"conftest.py": LOCAL_PLUGIN_CONFTEST, "selftest_local_plugin.py": CROSS_PACKAGE_PLUGIN,
                                          "selftest_support/__init__.py": "", "selftest_support/hooks.py": CROSS_PACKAGE_HOOK},
                                      lambda t: (t / "selftest_support/hooks.py").write_text(CHILD_PLUGIN_CHANGED)),
-   "from another tree package"),
+   "differs from the harness manifest"),
+  ("hook imported from the product package changed after being manifested", "harness",
+   lambda t: manifested_then_changed(t, {"tools/conftest.py": PRODUCT_HOOK_CONFTEST, "review_parent.py": PRODUCT_HOOK_PARENT,
+                                         "review_child.py": PRODUCT_HOOK_CHILD, PRODUCT_HOOK: CROSS_PACKAGE_HOOK},
+                                     lambda t: (t / PRODUCT_HOOK).write_text(PRODUCT_HOOK_CHANGED)),
+   "differs from the harness manifest"),
   ("interpreter-installed pytest11 plugin's package initializer changed after being manifested", "harness-env",
    lambda t: interpreter_plugin_init_changed(t),
    "differs from the harness manifest"),

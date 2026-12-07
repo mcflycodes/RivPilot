@@ -14,7 +14,7 @@ from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.limit_freshness import current_speed_limit  # device-patch sla-fresh
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.limit_freshness import FreshLimit  # device-patch sla-fresh
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.models.helpers import get_active_bundle
@@ -32,6 +32,7 @@ class NoCurveSpeed:
 
 class LongitudinalPlannerSP:
   dt: float
+  fresh_limit = FreshLimit()  # device-patch sla-fresh: the limit SLA sees, with its reacquisition hold (one per planner)
 
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP, mpc):
     self.events_sp = EventsSP()
@@ -72,7 +73,7 @@ class LongitudinalPlannerSP:
     # Speed Limit Assist
     # device-patch sla-fresh: SLA sees a limit only while its data is live now (was: self.resolver.speed_limit, and
     # has_speed_limit = self.resolver.speed_limit_valid or self.resolver.speed_limit_last_valid); a remembered limit is none
-    speed_limit_now = current_speed_limit(sm, self.resolver)
+    speed_limit_now = self.fresh_limit.update(sm, self.resolver)
     has_speed_limit = speed_limit_now > 0.
     self.sla.update(long_enabled, long_override, v_ego, a_ego, v_cruise_cluster, speed_limit_now,
                     self.resolver.speed_limit_final_last, has_speed_limit, self.resolver.distance, self.events_sp)

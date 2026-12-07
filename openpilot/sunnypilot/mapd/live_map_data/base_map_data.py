@@ -11,6 +11,7 @@ from openpilot.common.params import Params
 from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import V_CRUISE_UNSET
 from openpilot.sunnypilot.navd.helpers import coordinate_from_param
+from openpilot.sunnypilot.mapd.live_map_data.solution_freshness import solution_is_live  # device-patch sla-fresh
 
 MAX_SPEED_LIMIT = V_CRUISE_UNSET * CV.KPH_TO_MS
 
@@ -47,7 +48,7 @@ class BaseMapData(ABC):
     next_speed_limit, next_speed_limit_distance = self.get_next_speed_limit_and_distance()
 
     mapd_sp_send = messaging.new_message('liveMapDataSP')
-    mapd_sp_send.valid = self.sm['gpsLocationSP'].gpsOK
+    mapd_sp_send.valid = self.sm['gpsLocationSP'].gpsOK and solution_is_live(self)  # device-patch sla-fresh (was: gpsOK alone)
     live_map_data = mapd_sp_send.liveMapDataSP
 
     live_map_data.speedLimitValid = bool(MAX_SPEED_LIMIT > speed_limit > 0)

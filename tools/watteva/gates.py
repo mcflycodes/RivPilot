@@ -13,14 +13,15 @@ Gates, in order (all must pass):
             every configuration file name pytest itself looks for (pytest's own list) in those folders,
             with pyproject.toml reduced to its [tool.pytest] table, entry-point metadata at the tree
             root, and the plugin closure: the modules named by pytest_plugins, followed transitively,
-            and the in-tree helper modules those files import from their own top-level package, each
-            hashed with the package __init__ files on its import path; a pytest11 plugin the
-            interpreter sees is hashed as its distribution name, version and RECORD plus every .py of
-            its top-level package. A pytest_plugins that is not a single top-level literal list of
-            names, any other use of that name in a scanned file, a name that cannot be resolved
-            without importing it, a star import, or an import of a tree module outside the importing
-            file's package that is not the product (PRODUCT_PACKAGES), fails the gate. A harness change has to be
-            committed in the manifest and shows up in review (`--write-harness-manifest` regenerates it)
+            and every tree module those files import, followed transitively whatever package it is in
+            (the product under test included: a hook or helper the harness reaches is harness wherever
+            it sits), each hashed with the package __init__ files on its import path; a pytest11
+            plugin the interpreter sees is hashed as its distribution name, version and RECORD plus
+            every .py of its top-level package. A pytest_plugins that is not a single top-level
+            literal list of names, any other use of that name in a scanned file, a name that cannot
+            be resolved without importing it, or a star import, fails the gate. A harness change has
+            to be committed in the manifest and shows up in review (`--write-harness-manifest`
+            regenerates it)
   patches   tools/watteva/tests: the collected tests are exactly gate-inventory.json "patch_tests",
             and every one of them passes (no failure, error, skip, xfail, or failing subtest)
   upstream  upstream tests for the code the fork touches: every module in "upstream_modules" is
@@ -84,12 +85,6 @@ DISABLED_PLUGINS = ["cacheprovider", "unraisableexception", "threadexception"]
 # printed at the start of a line on stderr, which the runs' log captures; "in: <obj>", "in sys.unraisablehook: ...",
 # "on calling ctypes callback", "while calling deallocator" (3.13)
 IGNORED_REPORT = re.compile(r"^Exception ignored ")
-# Top-level tree packages that are the product under test (and its vendored submodules): harness code
-# may import them without their being fingerprinted, since they are reviewed as product. Any other
-# tree package is harness territory: an import across package lines there fails the gate (fail closed),
-# because hook code living outside the importer's package would otherwise escape the manifest.
-PRODUCT_PACKAGES = frozenset({"openpilot", "panda", "system", "release", "scripts",
-                              "jetlink_repo", "msgq_repo", "opendbc_repo", "rednose_repo", "teleoprtc_repo", "tinygrad_repo"})
 HARNESS_FILES = [INVENTORY, "tools/watteva/tests/__init__.py", "tools/watteva/tests/host_env.py"]
 RUN_ENV_DROPPED = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
 PATCH_TESTS = "tools/watteva/tests"
@@ -433,20 +428,17 @@ def pytest_plugins_of(path):
 
 def tree_imports(root, rel):
   """(module names, problems) of a tree file's imports, read statically (import a.b, from a.b import c,
-  from .x import y). Followed: imports that resolve to files in the tree inside the importing file's
-  own top-level package, or, for a tree-root module, other tree-root modules. Not followed: installed
-  libraries (pinned by the lockfile) and PRODUCT_PACKAGES (reviewed as product). A problem: any other
-  import that resolves into the tree, since harness code in another package would escape the manifest;
-  a star import, which can bring such a module in under any name, is a problem too."""
+  from .x import y). Every import that resolves to a file in the tree is followed, whatever top-level
+  package it is in: a hook or helper the harness reaches is harness wherever it sits, the product under
+  test included, so it is fingerprinted (no package is exempt by location). Not followed: installed
+  libraries, pinned by the lockfile. A problem: a star import, which can bring a tree module in under
+  any name, so nothing behind it can be fingerprinted."""
   try:
     tree = ast.parse((root / rel).read_text())
   except (SyntaxError, UnicodeDecodeError):
     return [], []
   parts = list(rel.with_suffix("").parts)
-  package = parts[:-1] if parts[-1] != "__init__" else parts[:-1]
-  if parts[-1] == "__init__":
-    parts = parts[:-1]
-  top = parts[0] if parts else ""
+  package = parts[:-1]
   candidates, problems = [], []
   for node in ast.walk(tree):
     if isinstance(node, ast.Import):
@@ -464,17 +456,9 @@ def tree_imports(root, rel):
       if base:
         candidates.append(base)
         candidates += [f"{base}.{alias.name}" for alias in node.names]
-  out = []
-  for name in candidates:
-    if not is_dotted_name(name) or not any((root / f).is_file() for f in module_files(name)[-2:]):
-      continue  # not a tree module: an installed library, pinned by the lockfile
-    same_scope = name.split(".")[0] == top or (len(parts) == 1 and "." not in name)
-    if same_scope:
-      out.append(name)
-    elif name.split(".")[0] not in PRODUCT_PACKAGES:
-      problems.append(f"{rel} imports {name} from another tree package: harness code may import only its own package, "
-                      + "the product (PRODUCT_PACKAGES in gates.py) and installed libraries, so that every hook is fingerprinted")
-  return out, sorted(set(problems))
+  # a tree module (the file or its package __init__ exists); anything else is an installed library
+  out = [name for name in candidates if is_dotted_name(name) and any((root / f).is_file() for f in module_files(name)[-2:])]
+  return sorted(set(out)), sorted(set(problems))
 
 
 def find_specs(dotted):
@@ -524,7 +508,7 @@ def files_digest(root, files):
 def harness_closure(root, tree_seeds, module_seeds):
   """Hashes of the executable harness closure. tree_seeds: [(via, rel path)] of files in the tree;
   module_seeds: [(via, dotted name)] of plugins named by pytest (-p, pytest11, pytest_plugins). Every
-  tree file is hashed on its own and scanned for pytest_plugins and same-package imports, followed to a
+  tree file is hashed on its own and scanned for pytest_plugins and tree imports, followed to a
   fixpoint; a name that is not in the tree is resolved in the interpreter without importing it and
   hashed with its package. Returns (items, problems): a problem is a declaration that cannot be
   resolved statically, which fails the gate whatever the manifest says."""
