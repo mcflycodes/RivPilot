@@ -58,6 +58,7 @@ class LookupStatus(Enum):
   AMBIGUOUS_MATCH = "ambiguous_match"
   AMBIGUOUS_FORK = "ambiguous_fork"
   NO_COVERAGE = "no_coverage"
+  INCOMPLETE_ROAD = "incomplete_road"
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +67,7 @@ class LookupResult:
   control: Control | None = None
   excluded: Control | None = None
   next_control: Control | None = None
+  passed_control: Control | None = None
 
 
 class Edge(NamedTuple):
@@ -203,16 +205,17 @@ class ControlMap:
     if direction == "both":
       applies = True
     elif known_approach:
-      if direction in ("forward", "backward") and direction_way == edge.way:
+      if direction in ("forward", "backward") and direction_way in (None, edge.way):
         applies = (direction == "forward") == forward
+      elif direction.startswith("arrival_") and direction_way == edge.way:
+        if (direction == "arrival_forward") == forward:
+          applies = True
       elif direction == "oneway" and edge.directions != 3:
         applies = True
       elif direction.startswith("bearing:"):
         difference = _turn(float(direction.partition(":")[2]), bearing)
         if difference <= 30:
           applies = True
-        elif difference >= 150:
-          applies = False
     # An inferred direction stays provisional on both approaches.
     return Control(
       node,
@@ -288,6 +291,8 @@ class ControlMap:
           status = LookupStatus.NO_COVERAGE
         elif fork:
           status = LookupStatus.AMBIGUOUS_FORK
+        else:
+          status = LookupStatus.INCOMPLETE_ROAD
         break
       _, edge, direction, length = options[0]
       distance += length
@@ -298,11 +303,17 @@ class ControlMap:
   def _search(self, match: Match, limit: float, lon_scale: float, lat_scale: float) -> LookupResult:
     current = self._walk(match, limit, lon_scale, lat_scale)
     recent = self._walk(match, RETAIN_BEHIND_M, lon_scale, lat_scale, reverse=True)
+    # An extrapolated endpoint is retained evidence, never an ahead candidate.
+    if current.control is not None and current.control.position == "passed":
+      return LookupResult(LookupStatus.INCOMPLETE_ROAD, excluded=current.excluded, passed_control=current.control)
     if recent.control is None:
       return replace(current, excluded=_nearest_control(current.excluded, recent.excluded))
     if current.control is not None and recent.control.duplicate_of == current.control.node_id and current.control.applies is True:
       return current
-    return LookupResult(LookupStatus.CONTROL_AHEAD, recent.control, _nearest_control(current.excluded, recent.excluded), current.control)
+    excluded = _nearest_control(current.excluded, recent.excluded)
+    if recent.control.position == "at_control":
+      return LookupResult(LookupStatus.CONTROL_AHEAD, recent.control, excluded, current.control)
+    return _with_passed(replace(current, excluded=excluded), recent.control)
 
   def _matches(self, lat: float, lon: float, heading: float, lon_scale: float, lat_scale: float) -> list[Match]:
     matches = []
@@ -360,14 +371,32 @@ class ControlMap:
       if successive and _same_road(best.edge, other.edge) and _turn(best_bearing, other_bearing) <= 45:
         continue
       alternative = self._search(other, limit, lon_scale, lat_scale)
-      if not _agree(result.control, alternative.control) or result.status != alternative.status:
+      if (
+        not _agree(result.control, alternative.control)
+        or not _agree(result.next_control, alternative.next_control)
+        or not _agree(result.passed_control, alternative.passed_control)
+        or result.status != alternative.status
+      ):
         result = _ambiguous(result, alternative)
     return result
 
 
 def _control_rank(control: Control) -> tuple[bool, float, float]:
-  # Recently passed controls keep priority over farther controls up the road.
+  # At-control points precede ahead points; each separate field keeps its nearest evidence.
   return control.distance_m > 0.5, abs(control.distance_m), -control.confidence
+
+
+def _with_passed(result: LookupResult, passed: Control | None) -> LookupResult:
+  if (
+    passed is not None
+    and passed.kind in STOP_KINDS
+    and result.control is not None
+    and result.control.kind not in STOP_KINDS
+    and result.control.distance_m > RETAIN_BEHIND_M
+  ):
+    # Keep H1 even when overlapping extracts supply the two controls separately.
+    return replace(result, control=None, next_control=result.control, passed_control=passed)
+  return replace(result, passed_control=passed)
 
 
 def _nearest_control(*controls: Control | None) -> Control | None:
@@ -383,9 +412,12 @@ def _agree(first: Control | None, second: Control | None) -> bool:
 
 
 def _ambiguous(first: LookupResult, second: LookupResult) -> LookupResult:
-  nearest = _nearest_control(first.control, second.control)
+  nearest = _nearest_control(first.control or first.next_control, second.control or second.next_control)
   uncertain = replace(nearest, applies=None, confidence=min(nearest.confidence, UNCERTAIN_CONFIDENCE)) if nearest is not None else None
-  return LookupResult(LookupStatus.AMBIGUOUS_MATCH, uncertain, _nearest_control(first.excluded, second.excluded))
+  passed = _nearest_control(first.passed_control, second.passed_control)
+  if passed is not None:
+    passed = replace(passed, applies=None, confidence=min(passed.confidence, UNCERTAIN_CONFIDENCE))
+  return _with_passed(LookupResult(LookupStatus.AMBIGUOUS_MATCH, uncertain, _nearest_control(first.excluded, second.excluded)), passed)
 
 
 def lookup_across(
@@ -399,8 +431,11 @@ def lookup_across(
 ) -> LookupResult:
   """Look across overlapping state extracts, preserving the nearest uncertain evidence."""
   results = [db.lookup(lat, lon, bearing_deg, speed_mps, lookahead_m=lookahead_m) for db in maps]
-  candidates = [(result.control, result) for result in results if result.control is not None]
+  candidates = [(control, result) for result in results if (control := result.control or result.next_control) is not None]
   excluded = _nearest_control(*(result.excluded for result in results))
+  passed = _nearest_control(*(result.passed_control for result in results))
+  if passed is not None and any(result.passed_control is not None and not _agree(passed, result.passed_control) for result in results):
+    passed = replace(passed, applies=None, confidence=min(passed.confidence, UNCERTAIN_CONFIDENCE))
   if candidates:
     nearest, best = min(candidates, key=lambda item: _control_rank(item[0]))
     for other, result in candidates:
@@ -409,8 +444,14 @@ def lookup_across(
       nearby = abs(other.distance_m - nearest.distance_m) <= AMBIGUITY_DISTANCE_M
       if (nearby or other.node_id == nearest.node_id) and (not _agree(nearest, other) or result.status != best.status):
         return replace(_ambiguous(best, result), excluded=excluded)
-    return replace(best, excluded=excluded)
-  for status in (LookupStatus.AMBIGUOUS_MATCH, LookupStatus.AMBIGUOUS_FORK, LookupStatus.CLEAR_MAPPED_ROAD, LookupStatus.NO_ROAD_MATCH):
+    return _with_passed(replace(best, excluded=excluded), passed)
+  for status in (
+    LookupStatus.AMBIGUOUS_MATCH,
+    LookupStatus.AMBIGUOUS_FORK,
+    LookupStatus.INCOMPLETE_ROAD,
+    LookupStatus.CLEAR_MAPPED_ROAD,
+    LookupStatus.NO_ROAD_MATCH,
+  ):
     if any(result.status is status for result in results):
-      return LookupResult(status, excluded=excluded)
-  return LookupResult(LookupStatus.NO_COVERAGE, excluded=excluded)
+      return LookupResult(status, excluded=excluded, passed_control=passed)
+  return LookupResult(LookupStatus.NO_COVERAGE, excluded=excluded, passed_control=passed)

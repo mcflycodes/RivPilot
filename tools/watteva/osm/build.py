@@ -280,17 +280,41 @@ def _direction(db: sqlite3.Connection, node: int, kind: str, tags: dict[str, str
   legs = _legs(db, node)
   at_junction = len({leg.node for leg in legs}) >= 3
   road_junction = len({leg.node for leg in legs if leg.highway != "service"}) >= 3
+  # A unique terminating road identifies an arrival, not a stop for through traffic.
+  ordinary = [leg for leg in legs if leg.highway != "service"]
+  terminating = [leg for leg in ordinary if sum(other.way == leg.way for other in ordinary) == 1]
+  if road_junction and kind == "stop" and len(terminating) == 1:
+    arrival = terminating[0]
+    direction = "backward" if arrival.forward else "forward"
+    (legal,) = db.execute("SELECT directions FROM way WHERE id = ?", (arrival.way,)).fetchone()
+    if (not explicit or explicit == {direction}) and legal & (2 if arrival.forward else 1):
+      return "arrival_" + direction, arrival.way
+    return "unknown", None
   if at_junction and tags.get("stop") == "minor":
     return "unknown", None
   if explicit == {"both"}:
     if at_junction and kind in STOP_KINDS and kind != "all_way_stop":
       return "unknown", None
     return "both", None
-  if explicit in ({"forward"}, {"backward"}) and way is not None:
-    return next(iter(explicit)), way
+  if explicit in ({"forward"}, {"backward"}):
+    direction = next(iter(explicit))
+    # At a degree-two split the tag is unambiguous only if both way orders agree.
+    split = len(legs) == 2 and len(ways) == 2 and legs[0].forward != legs[1].forward
+    if way is not None or split:
+      masks = [db.execute("SELECT directions FROM way WHERE id = ?", (ident,)).fetchone()[0] for ident in ways]
+      if all(mask & (1 if direction == "forward" else 2) for mask in masks):
+        return direction, way
+    return "unknown", None
   if len(explicit) == 1:
     value = next(iter(explicit))
     bearing = CARDINALS.get(value.upper(), CARDINALS.get(value))
+    if bearing is None:
+      try:
+        bearing = float(value.removesuffix("°"))
+      except ValueError:
+        pass
+      if bearing is not None and not 0 <= bearing <= 360:
+        bearing = None
     if bearing is not None:
       return f"bearing:{bearing:g}", None
   if explicit:

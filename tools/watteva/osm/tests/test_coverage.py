@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 
 from tools.watteva.osm.coverage import (
@@ -9,6 +11,7 @@ from tools.watteva.osm.coverage import (
   PassRow,
   StopRow,
   _annotate_crossings,
+  _approaches,
   _classify,
   _crossing_fraction,
   _merge_creep,
@@ -143,3 +146,15 @@ def test_independent_review_is_associated_with_only_the_reviewed_crossing():
   rows, matched = _annotate_crossings([first, later], [reviewed])
   assert [row.review for row in rows] == [REVIEWED_ROLLING_STOP, ""]
   assert matched == {reviewed}
+
+
+@pytest.mark.parametrize("status", [LookupStatus.CONTROL_AHEAD, LookupStatus.AMBIGUOUS_FORK, LookupStatus.NO_COVERAGE, LookupStatus.AMBIGUOUS_MATCH])
+def test_replay_keeps_passed_control_independent_of_ahead_status(monkeypatch, status):
+  passed = Control(1, "stop", 40, -105, -3, True, 0.9, 2, 90)
+  result = SimpleNamespace(control=None, next_control=None, excluded=None, passed_control=passed, status=status)
+  monkeypatch.setattr("tools.watteva.osm.coverage.lookup_across", lambda *args, **kwargs: result)
+  car = CarSample(20, 1, 20, 3, False, 100)
+  fix = Fix(20, 40, -105, 90, 3, 1, 3)
+  approaches = _approaches([], [car], [20], [fix])
+  assert len(approaches) == 1 and approaches[0].control is passed
+  assert approaches[0].status is (LookupStatus.AMBIGUOUS_MATCH if status is LookupStatus.AMBIGUOUS_MATCH else LookupStatus.CONTROL_AHEAD)

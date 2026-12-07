@@ -246,9 +246,13 @@ def _approaches(maps: list[ControlMap], cars: list[CarSample], times: list[float
     if heading is None:
       continue
     lookup = lookup_across(maps, fix.lat, fix.lon, heading, car.speed, lookahead_m=QUEUE_DISTANCE_M + 25)
-    for control in (lookup.control, lookup.next_control, lookup.excluded):
+    for control in (lookup.control, lookup.next_control, lookup.passed_control, lookup.excluded):
       if control is not None:
-        result.append(Approach(fix, car, control, lookup.status))
+        # The ahead walk's termination does not invalidate a known passed approach.
+        status = lookup.status
+        if control is lookup.passed_control and status is not LookupStatus.AMBIGUOUS_MATCH:
+          status = LookupStatus.CONTROL_AHEAD
+        result.append(Approach(fix, car, control, status))
   return result
 
 

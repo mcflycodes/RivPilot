@@ -208,7 +208,7 @@ def test_direction_inference_follows_split_and_ignores_driveway(tmp_path, has_ju
 
 
 @pytest.mark.parametrize(("east", "position"), [(0.4, "at_control"), (1, "passed"), (3, "passed"), (14, "passed")])
-def test_recently_passed_stop_keeps_priority(tmp_path, east, position):
+def test_recently_passed_stop_stays_visible_for_latch(tmp_path, east, position):
   nodes = {
     1: (-60, 0, {}),
     2: (0, 0, {"highway": "stop", "direction": "forward"}),
@@ -218,10 +218,15 @@ def test_recently_passed_stop_keeps_priority(tmp_path, east, position):
   database = _build(tmp_path, nodes, [(101, (1, 2, 3, 4), {})])
   result = _query(database, east, 0, 90)
   assert result.status is LookupStatus.CONTROL_AHEAD
-  assert result.control is not None and result.control.node_id == 2
-  assert result.control.applies is True and result.control.position == position
-  assert result.control.distance_m == pytest.approx(-east, abs=0.02)
-  assert result.next_control is not None and result.next_control.node_id == 3
+  retained = result.control if position == "at_control" else result.passed_control
+  ahead = result.next_control
+  assert retained is not None and retained.node_id == 2
+  assert retained.applies is True and retained.position == position
+  assert retained.distance_m == pytest.approx(-east, abs=0.02)
+  assert ahead is not None and ahead.node_id == 3 and ahead.applies is True
+  assert ahead.position == "ahead"
+  if position == "passed":
+    assert result.control is None
   later = _query(database, 16, 0, 90)
   assert later.control is not None and later.control.node_id == 3 and later.control.position == "ahead"
 
@@ -313,7 +318,7 @@ def test_road_statuses_and_sharp_same_named_turn(tmp_path):
   assert _query(database, 10_000, -40, 90).status is LookupStatus.NO_COVERAGE
 
 
-@pytest.mark.parametrize(("cardinal", "bearing", "east", "applies"), [("E", 90, -20, True), ("west", 270, 20, True), ("E", 270, 20, False)])
+@pytest.mark.parametrize(("cardinal", "bearing", "east", "applies"), [("E", 90, -20, True), ("west", 270, 20, True), ("E", 270, 20, None)])
 def test_cardinal_direction_matches_travel_on_way(tmp_path, cardinal, bearing, east, applies):
   nodes = {1: (-60, 0, {}), 2: (0, 0, {"highway": "stop", "direction": cardinal}), 3: (60, 0, {})}
   database = _build(tmp_path, nodes, [(101, (1, 2, 3), {})])
@@ -321,8 +326,9 @@ def test_cardinal_direction_matches_travel_on_way(tmp_path, cardinal, bearing, e
   if applies:
     assert result.control is not None and result.control.applies is True
   else:
-    assert result.status is LookupStatus.CLEAR_MAPPED_ROAD and result.control is None
-    assert result.excluded is not None and result.excluded.node_id == 2 and result.excluded.applies is False
+    assert result.status is LookupStatus.CONTROL_AHEAD
+    assert result.control is not None and result.control.node_id == 2 and result.control.applies is None
+    assert result.control.confidence <= 0.35 and result.excluded is None
 
 
 def _straight_database(temp, control_id, distance, tags):
@@ -352,8 +358,9 @@ def test_extrapolated_terminal_stop_is_retained_without_certainty(tmp_path):
   nodes = {1: (-60, 0, {}), 2: (0, 0, {"highway": "stop", "direction": "both"})}
   database = _build(tmp_path, nodes, [(101, (1, 2), {})])
   found = _query(database, 3, 0, 90)
-  assert found.control is not None and found.control.node_id == 2
-  assert found.control.position == "passed" and found.control.applies is None
+  assert found.control is None and found.status is LookupStatus.INCOMPLETE_ROAD
+  assert found.passed_control is not None and found.passed_control.node_id == 2
+  assert found.passed_control.position == "passed" and found.passed_control.applies is None
 
 
 def test_compass_tag_with_no_aligned_road_is_uncertain(tmp_path):
