@@ -4,7 +4,7 @@
     "patch_tests: every fork test that must be collected and pass. upstream_modules: tests collected per module.",
     "expected_failures: upstream tests that fail on purpose, each confirmed by applying that one patch alone to",
     "upstream 9cc2eac2f; each must fail only by an AssertionError on exactly failing_line at failing_location",
-    "(path:line). A new entry needs owner's approval."
+    "(path:line). A new entry needs the repository owner's approval."
   ],
   "patch_tests": [
     "tools/watteva/tests/test_sla.py::TestAvailabilityAndOffset::test_allowed_on_rivian",

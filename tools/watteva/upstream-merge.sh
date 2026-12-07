@@ -35,7 +35,6 @@ git switch -c "$branch" watteva
 
 echo "== merging $upstream_ref $(git rev-parse --short "$upstream_sha") into $branch"
 git log --oneline --no-merges watteva.."$upstream_sha" -- \
-  openpilot/selfdrive/monitoring openpilot/selfdrive/selfdrived/events.py \
   openpilot/sunnypilot/selfdrive/controls/lib/speed_limit openpilot/sunnypilot/selfdrive/controls/lib/longitudinal_planner.py \
   openpilot/sunnypilot/selfdrive/controls/lib/tests/test_longitudinal_planner_sp_targets.py \
   .github/workflows/build-prebuilt-arm.yaml \

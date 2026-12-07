@@ -1,13 +1,13 @@
-# watteva: an AdventurePilot build
+# watteva: an AdventurePilot fork for one Rivian R1T
 
-This repository is a private copy of [AdventurePilot](https://github.com/AdventurePilotDev/AdventurePilot)
-(sunnypilot/openpilot for the Rivian R1 on the xnor Extreme Dev Kit), built for a Gen 1 R1T
-and its comma four. Nothing here goes upstream: no issues, pull requests or forum posts to
+This repository is a fork of [AdventurePilot](https://github.com/AdventurePilotDev/AdventurePilot)
+(sunnypilot/openpilot for the Rivian R1 on the xnor Extreme Dev Kit), built for one Rivian R1T and
+its comma four. Nothing here goes upstream: no issues, pull requests or forum posts to
 AdventurePilot, sunnypilot or openpilot. Changes that weaken a safety limit (driver monitoring, speed
-control, panda safety, steering or acceleration caps) need owner's explicit approval first.
+control, panda safety, steering or acceleration caps) need the repository owner's explicit approval
+first.
 
-GitHub cannot make a private fork of a public repository, so this is a plain private repository
-with AdventurePilot as the `upstream` remote.
+It is a plain public repository, not a GitHub fork, with AdventurePilot as the `upstream` remote.
 
 ## Branches
 
@@ -23,7 +23,10 @@ other chunks: `archive/` (C0), `scorecard/` (C1), `osm/` (C3), `detector/` (C4).
 
 ## What differs from upstream
 
-The fork carries Speed Limit Assist patches. Driver monitoring stays stock.
+The fork changes Speed Limit Assist (SLA) and nothing else that affects driving. Driver monitoring is
+stock: `openpilot/selfdrive/monitoring` and `openpilot/selfdrive/selfdrived` are byte-identical to
+upstream, and the gates run upstream's driver-monitoring tests unmodified. Each changed line carries
+a `device-patch <name>` comment naming the patch.
 
 | Patch | File | Change |
 |---|---|---|
@@ -33,11 +36,13 @@ The fork carries Speed Limit Assist patches. Driver monitoring stays stock.
 | `sla-rearm` | same | Re-arms at the next limit change after a manual set-speed change |
 | `sla-follows` | `openpilot/sunnypilot/selfdrive/controls/lib/longitudinal_planner.py` | Cruise target is limit + 15% while SLA is active, even above the set speed; a forced slowdown still wins |
 
-The fork keeps upstream driver-monitoring behavior unchanged.
+Five one-line changes in three files, on by default. The fork's own tests for them are in `tests/`
+(`test_sla.py`); the upstream tests they contradict are listed as expected failures in
+`gate-inventory.json`.
 
 ## Gates
 
-Run from the repository root on a build host (verified on build-host, RHEL 10 x86_64, no C
+Run from the repository root on a build host (verified on an x86_64 RHEL 10 host with no C
 compiler). One-time setup:
 
 ```bash
@@ -120,94 +125,76 @@ gate after a build is the C1 scorecard on the next drive.
 
 ## Getting a build onto the truck (recommended: CI prebuilt)
 
-**Recommendation: build `watteva-prebuilt` with the existing GitHub Actions workflow in the private
-repository, started by hand after the gates pass.** The comma keeps running a prebuilt exactly as it
-does on `dev-a` today, built inside the AGNOS image the device runs, with upstream's guards (shared
-libraries resolve, ION camera build, no LFS stubs, 6 model files present).
+**Recommendation: build `watteva-prebuilt` with the existing GitHub Actions workflow, started by
+hand after the gates pass.** The comma keeps running a prebuilt exactly as it does on `dev-a` today,
+built inside the AGNOS image the device runs, with upstream's guards (shared libraries resolve, ION
+camera build, no LFS stubs, 6 model files present).
 
 Options considered:
 
 | Option | Verdict |
 |---|---|
-| (a) GitHub Actions prebuilt in the private repo | **Recommended.** Proven pipeline that ships with the code. `ubuntu-24.04-arm` standard runners work in private repos since 2026-01-29, at 2 vCPU instead of the 4 public repos get. Upstream's warm builds take 4.5–6.5 min (build) + 3.5–12 min (publish); at 2 vCPU expect roughly 15–25 billed minutes per build, and much longer for the first cold build (AGNOS image download, empty scons and tinygrad caches). GitHub Free gives 2,000 minutes a month for private repos, so a few builds a week fit easily. |
+| (a) GitHub Actions prebuilt | **Recommended.** Proven pipeline that ships with the code, on the same `ubuntu-24.04-arm` runners upstream uses. Upstream's warm builds take 4.5–6.5 min (build) + 3.5–12 min (publish); the first cold build is much longer (AGNOS image download, empty scons and tinygrad caches). Standard-runner minutes are free for public repositories. |
 | (b) comma builds a source branch itself | Fallback only. With no `prebuilt` marker the device runs scons at every new version, on its 4 cores, including model compilation, and has about 9 GB free on `/data`; a failed build leaves the truck without openpilot until fixed, found in the driveway. |
-| (c) build on this host and push a prebuilt | Not recommended. The build must run in an arm64 AGNOS container; this x86_64 host would need QEMU emulation (root, binfmt, loop mounts, a container runtime, and a several-times-slower model compile), and has no compiler today. |
+| (c) build on the gate host and push a prebuilt | Not recommended. The build must run in an arm64 AGNOS container; an x86_64 host would need QEMU emulation (root, binfmt, loop mounts, a container runtime, and a several-times-slower model compile), and the gate host has no compiler. |
 
-Capacity plan (settled before the first build, on this branch):
+What this branch changes in the workflow: upstream hands a 1.2 GB `prebuilt.tar.gz` from the build
+job to a separate publish job through an Actions artifact. `build-prebuilt-arm.yaml` here publishes
+from the build job itself, from the tree the build already left in `OUTPUT_DIR`, so no artifact is
+uploaded and artifact storage stays at 0 MB whatever the repository's plan. The publish script is
+upstream's, unchanged except that it reads the build job's step outputs and first takes ownership
+of the container-written tree. (The build step still writes the tarball, left in to keep the diff to
+upstream small; it costs a minute or two, and the publish step deletes it before committing so it
+never shares the disk with the git copy.) Merges of upstream changes to this file need care: see
+`upstream-merge.md`. The workflow caches the AGNOS image, scons, tinygrad and the venv; past the
+per-repository cache allowance GitHub evicts the least recently used entries, which only makes the
+next build slower.
 
-- **No artifact storage.** Upstream hands a 1.2 GB `prebuilt.tar.gz` from the build job to a
-  separate publish job through an Actions artifact. A private repository on GitHub Free gets 500 MB
-  of Actions artifact storage, so that upload would fail or be billed. This branch changes
-  `build-prebuilt-arm.yaml` to publish from the build job itself, from the tree the build already
-  left in `OUTPUT_DIR`: no artifact is uploaded, so artifact storage stays at 0 MB. The publish
-  script is upstream's, unchanged except that it reads the build job's step outputs and first takes
-  ownership of the container-written tree. (The build step still writes the tarball, left in to keep
-  the diff to upstream small; it costs a minute or two, and the publish step deletes it before
-  committing so it never shares the disk with the git copy.) Merges of upstream changes to this file need care: see `upstream-merge.md`.
-- **Caches.** The workflow caches the AGNOS image, scons, tinygrad and the venv. Caches have their
-  own 10 GB per-repository allowance, separate from artifact storage and free; past 10 GB GitHub
-  evicts the least recently used entries, which only makes the next build slower.
-- **Minutes.** About 15–25 billed minutes per warm build at 2 vCPU, more for the first cold one,
-  against 2,000 included minutes a month.
-- **Money.** None, as long as builds stay within the included minutes. An account on GitHub Free
-  with no payment method (or a $0 Actions budget) cannot be billed: GitHub stops jobs when the quota
-  runs out instead of charging. Check Settings → Billing and licensing → Budgets before the first
-  build to confirm there is no budget above $0; if one exists, a runaway could cost money.
-- **Runner disk.** The private 2-vCPU arm64 runner's disk is smaller than the public 4-vCPU one;
-  the workflow prints `df -h /` before and after the build and again at publish. Read those on the
-  first run.
+Things to watch on the first CI run: the `df -h /` lines the workflow prints before and after the
+build and at publish, the model compile step, and the other upstream workflows (`nightly-sp-sync.yaml`
+runs every Monday on a schedule; the others run on manual dispatch or pull requests). Disable all
+but `build-prebuilt-arm.yaml` right after creating the repository.
 
-Things to watch on the first CI run:
+### Steps (outward-facing, once the repository name is confirmed)
 
-- **Runner memory.** Private arm64 runners have less RAM than the public 4-vCPU ones; watch the model
-  compile step on the first run.
-- **The other upstream workflows.** `nightly-sp-sync.yaml` runs every Monday on a schedule and would
-  run in a private repository too; the others run on manual dispatch or pull requests. Disable all
-  but `build-prebuilt-arm.yaml` right after creating the repository.
-
-### Steps (outward-facing: the repository owner, once the repository name is confirmed)
-
-1. Create the private repository `mcflycodes/<name>`, empty. In Settings → Actions → General, choose
-   "Disable actions" before the first push so upstream's workflows do not start.
-2. Push the trunk only:
-   `git remote add origin https://mcflycodes@github.com/mcflycodes/<name>.git` then
+1. Create the public repository, empty. In Settings → Actions → General, choose "Disable actions"
+   before the first push so upstream's workflows do not start.
+2. Push the trunk only: `git remote add origin https://github.com/<owner>/<name>.git` then
    `git push origin watteva`. The local pack is about 1.6 GB for all branches; if GitHub's 2 GB
    per-push limit is hit, push an older ancestor of `watteva` first. Set `watteva` as the default branch.
 3. Re-enable Actions, then disable every workflow except Build Prebuilt (ARM), for example
-   `gh workflow disable nightly-sp-sync.yaml --repo mcflycodes/<name>` (and `build-default-models.yaml`,
+   `gh workflow disable nightly-sp-sync.yaml --repo <owner>/<name>` (and `build-default-models.yaml`,
    `compile-warp-kernels.yaml`, `test-big-warp.yaml`, `test_models.yml`).
-4. Build: `gh workflow run build-prebuilt-arm.yaml --repo mcflycodes/<name> --ref watteva -f source_branch=watteva`.
+4. Build: `gh workflow run build-prebuilt-arm.yaml --repo <owner>/<name> --ref watteva -f source_branch=watteva`.
    It publishes `watteva-prebuilt`, whose commit message names the source commit.
 5. Before every later build: gates pass on `watteva`, then step 4. Building is the deploy step.
 
-## Device read access to the private repository (recommended: deploy key made on the comma)
+## Pointing the device at this repository
 
-How the comma updater fetches: the updater
-(`openpilot/system/updated/updated.py`) runs plain `git ls-remote` and `git fetch origin <branch>` as
-user `comma`, with whatever `origin` is in `/data/openpilot/.git/config`
-(`https://github.com/AdventurePilotDev/openpilot.git`, the old name of AdventurePilot), and the
-target branch from the `UpdaterTargetBranch` param (`dev-a`). It adds no credentials of its own.
+The comma's updater (`openpilot/system/updated/updated.py`) runs plain `git ls-remote` and
+`git fetch origin <branch>` as user `comma`, with whatever `origin` is in
+`/data/openpilot/.git/config` (`https://github.com/AdventurePilotDev/openpilot.git` on a stock
+AdventurePilot install, the old name of AdventurePilot), and the target branch from the
+`UpdaterTargetBranch` param. It adds no credentials of its own, which is all a public HTTPS origin
+needs. `/data` survives reboots and AGNOS updates, and `/data/openpilot/.git/config` survives
+openpilot updates (the updater stages each update in an overlay of `/data/openpilot` and swaps the
+whole tree including `.git`), so the origin change is made once. `/home` is an overlay on a RAM disk
+and is wiped at every reboot, so nothing may live there.
 
-What persists: `/data` survives reboots and AGNOS updates. `/home` is an overlay on a RAM disk
-(`/rwtmp`), so `~/.ssh` and `~/.gitconfig` are wiped at every reboot and must not hold anything.
-`/data/openpilot/.git/config` survives openpilot updates, because the updater stages each update in an
-overlay of `/data/openpilot` and swaps the whole tree including `.git` (the device's config still
-carries a `release-tizi` branch section from long-gone installs). A factory reset or reinstall wipes
-`/data`, and the comma's installer cannot clone a private repository: recovery is to install
-AdventurePilot and repeat the steps below.
-
-| Option | Verdict |
-|---|---|
-| Read-only deploy key generated on the comma | **Recommended.** Scoped to this one repository, read-only, no expiry, not tied to owner's account permissions, revocable from the repository's settings; the private key never leaves the device. |
-| Fine-grained token (Contents: read) | Works through a credential-store file in `/data`, but acts as owner's account, sits in plaintext, and expires (GitHub caps or nags about lifetime); when it lapses the truck silently stops getting updates. |
+If the repository were ever made private, the device would need a read credential of its own (a
+read-only deploy key or token kept under `/data`, wired in through `core.sshCommand` or a credential
+store), the comma's installer could not clone it, and a lapsed credential would stop updates quietly
+(the updater's authenticated internet check fails, so it never raises the "Update failed" alert).
+Keeping the repository public avoids all of that.
 
 ### Before any device change
 
-Every device write here (setup, repair, rotation, rollback) needs both, checked separately:
+Every device write here (switching the origin, changing the branch, rolling back) needs both,
+checked separately:
 
-1. **owner confirms the truck is stationary and in Park**, at the time of the change. Nothing on the
-   device proves this, so nothing replaces his word.
-2. **`ssh comma cat /data/params/d/IsOffroad` prints `1`** (this build has no `IsOnroad` param).
+1. **The owner confirms the truck is stationary and in Park**, at the time of the change. Nothing on
+   the device proves this, so nothing replaces that confirmation.
+2. **`cat /data/params/d/IsOffroad` on the device prints `1`** (this build has no `IsOnroad` param).
    This only says openpilot is not started: `manager.py` sets it from the `started` state, and
    startup can be blocked while the truck is being driven by hand (overdue updates via
    `hardwared.py`'s `up_to_date` condition, device temperature, other startup conditions). It is a
@@ -215,14 +202,14 @@ Every device write here (setup, repair, rotation, rollback) needs both, checked 
 
 An optional third, read-only signal: whether the truck's ignition is on. `pandad` and `hardwared`
 run whether or not openpilot is started, so `pandaStates` carries the panda's ignition line and CAN
-ignition even offroad (it is what `hardwared` uses to decide to start):
+ignition even offroad (it is what `hardwared` uses to decide to start). On the device:
 
 ```bash
-ssh comma 'cd /data/openpilot && PYTHONPATH=/data/openpilot timeout 10 python3 -c "
+cd /data/openpilot && PYTHONPATH=/data/openpilot timeout 10 python3 -c "
 from openpilot.cereal import messaging
-sm = messaging.SubMaster([\"pandaStates\", \"deviceState\"])
+sm = messaging.SubMaster(['pandaStates', 'deviceState'])
 sm.update(3000)
-print(\"ignition (line, can):\", [(p.ignitionLine, p.ignitionCan) for p in sm[\"pandaStates\"]], \"started:\", sm[\"deviceState\"].started)"'
+print('ignition (line, can):', [(p.ignitionLine, p.ignitionCan) for p in sm['pandaStates']], 'started:', sm['deviceState'].started)"
 ```
 
 Ignition off on every panda is a good sign that the truck is not being driven; ignition on says
@@ -231,127 +218,64 @@ offroad: they come from `carState`, which `card` publishes only while openpilot 
 snippet has not yet been run on the device; check its output format on first use, and if it does
 not work, skip it. It never replaces step 1.
 
-### Steps (device writes: need owner's approval and both checks in "Before any device change")
+### Steps (device writes: the owner's approval and both checks in "Before any device change")
 
-1. On the comma (`ssh comma`), make the key and pin GitHub's host key:
-
-```bash
-mkdir -p /data/watteva && chmod 700 /data/watteva
-ssh-keygen -t ed25519 -N "" -C "comma watteva read-only" -f /data/watteva/deploy_key
-cat /data/watteva/deploy_key.pub     # the public half, for step 2
-ssh-keyscan -t ed25519 github.com > /data/watteva/known_hosts
-ssh-keygen -lf /data/watteva/known_hosts   # must match GitHub's published ed25519 fingerprint
-```
-
-2. In GitHub: repository Settings → Deploy keys → Add deploy key, paste the public key, leave
-   "Allow write access" unchecked. Compare the fingerprint above with
-   https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
-3. Point the device's checkout at the private repository (repository-level config, so it travels with updates):
+1. On the device, point the checkout at this repository (repository-level config, so it travels
+   with updates):
 
 ```bash
 cd /data/openpilot
-git config core.sshCommand "ssh -i /data/watteva/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=/data/watteva/known_hosts -o StrictHostKeyChecking=yes"
-git remote set-url origin git@github.com:mcflycodes/<name>.git
-git ls-remote origin watteva-prebuilt     # must print one commit
+git remote set-url origin https://github.com/<owner>/<name>.git
+git ls-remote origin watteva-prebuilt     # must print one commit, with no credential
 ```
 
-4. On the comma's screen: Settings → Software, check for updates (this refreshes the branch list
+2. On the comma's screen: Settings → Software, check for updates (this refreshes the branch list
    from the new remote), then target branch → "prebuilt branches" → `watteva-prebuilt`; download,
    then reboot to install when offered. The first fetch downloads the whole new prebuilt history
-   (about 1.2 GB) over local Wi-Fi.
-5. Confirm after the next drive: Settings → Software shows the `watteva-prebuilt` version.
-   Changes are delivered through repository commits and builds.
+   (about 1.2 GB) over Wi-Fi.
+3. Confirm after the next drive: Settings → Software shows the `watteva-prebuilt` version. From
+   here on, changes ship as commits here.
 
 ### Seeing that updates have stopped
 
-A broken key does not stop the truck driving the build it has; it stops new builds arriving, quietly
-at first. Check read-only from the build host:
+A broken origin does not stop the truck driving the build it has; it stops new builds arriving,
+quietly at first. Check read-only, on the device:
 
 ```bash
-ssh comma 'cd /data/params/d; for p in UpdateFailedCount LastUpdateException LastUpdateTime UpdaterLastFetchTime UpdaterState; do printf "%s: " $p; cat $p 2>/dev/null || printf "(absent)"; echo; done'
-ssh comma 'git -C /data/openpilot log -1 --format="%h %ci %s"'
-ssh comma 'cd /data/openpilot && git ls-remote origin watteva-prebuilt'   # read-only; uses the deploy key
+cd /data/params/d; for p in UpdateFailedCount LastUpdateException LastUpdateTime UpdaterLastFetchTime UpdaterState; do printf "%s: " $p; cat $p 2>/dev/null || printf "(absent)"; echo; done
+git -C /data/openpilot log -1 --format="%h %ci %s"
+git -C /data/openpilot ls-remote origin watteva-prebuilt
 ```
 
 Healthy: `UpdateFailedCount` is 0, `LastUpdateException` is absent, and `LastUpdateTime` (UTC) is
 within a few hours whenever the comma has been on Wi-Fi (the updater checks every 90 minutes, every 5
-minutes after a failure). A key problem shows as a non-zero `UpdateFailedCount` and a
-`LastUpdateException` containing `Permission denied (publickey)` (key missing, unreadable or removed
-from GitHub), `Host key verification failed` (`known_hosts` missing or GitHub rotated its key), or
-`Repository not found` (repository renamed or deleted, or the key detached from it). A newer
-`watteva-prebuilt` commit on GitHub than the one the device runs, after a night on Wi-Fi, is the same
-signal from the other side. The counter restarts at 0 when the updater restarts, so after a reboot
-it can read 0 until the next attempt fails; trust `LastUpdateException` and `LastUpdateTime` more.
-The `git ls-remote` line is the direct test: it prints one commit when the key works, and the same
-error the updater stores when it does not.
-
-**Do not wait for the "Update failed" alert for a credential problem.** The updater decides whether
-the comma "has internet" by running an authenticated `git ls-remote origin HEAD`
-(`check_for_update` in `system/updated/updated.py`). With a revoked, missing or unreadable key that
-fails, so the updater records no internet, and the "Update failed" alert, which needs internet, is
-never raised. A key problem therefore looks like a connectivity problem on the comma: the first
-on-screen warning is likely the "Connect to the internet" prompt below, after about a day of
-driving. Use the param and commit checks above, especially `LastUpdateException` and
-`UpdaterLastFetchTime` going stale and the `git ls-remote` result, to catch it early.
+minutes after a failure). An origin problem shows as a non-zero `UpdateFailedCount` and a
+`LastUpdateException` containing `Repository not found` (repository renamed, deleted or made
+private). A newer `watteva-prebuilt` commit on GitHub than the one the device runs, after a night on
+Wi-Fi, is the same signal from the other side. The counter restarts at 0 when the updater restarts,
+so after a reboot it can read 0 until the next attempt fails; trust `LastUpdateException` and
+`LastUpdateTime` more. The `git ls-remote` line is the direct test: it prints one commit when the
+origin works, and the same error the updater stores when it does not.
 
 What the comma shows if nobody notices:
 
 - After more than 15 consecutive failures with internet up: the offroad alert "Update failed".
-  Not shown for a credential failure, because the failed authenticated check counts as no internet.
 - After 23 onroad hours and 80 drives since the last successful update: "Connect to the internet"
   with hours remaining (`Offroad_ConnectivityNeededPrompt`).
 - After 27 onroad hours and 84 drives: `Offroad_ConnectivityNeeded`, and openpilot no longer starts
   when the truck turns on (`startup_conditions["up_to_date"]` in `system/hardware/hardwared.py`). The
   alert's Snooze button sets `SnoozeUpdate`, which allows engaging until the next offroad transition.
-  Do not set `DisableUpdates` to get around it; fix the key.
-
-### Repairing or rotating the key (device writes: owner's approval and both checks in "Before any device change")
-
-Run both checks in "Before any device change" first. Then, on the comma:
-
-1. Diagnose without changing anything:
-
-```bash
-ls -l /data/watteva/            # deploy_key must be -rw------- and owned by comma; known_hosts present
-cd /data/openpilot
-git config --get core.sshCommand; git remote get-url origin
-ssh -i /data/watteva/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=/data/watteva/known_hosts -o StrictHostKeyChecking=yes -T git@github.com
-# expected: "Hi mcflycodes/<name>! You've successfully authenticated, but GitHub does not provide shell access."
-git ls-remote origin watteva-prebuilt
-```
-
-2. Repair what step 1 shows: `chmod 600 /data/watteva/deploy_key` for a permissions error; repeat
-   setup step 3 if `core.sshCommand` or `origin` is wrong; refresh `known_hosts` with setup step 1's
-   last two commands and compare the fingerprint with GitHub's published one if host verification
-   fails. If the key file is gone (factory reset, or `/data` wiped) or the key is suspected
-   compromised, rotate.
-3. Rotate: make a new key under a new name (`/data/watteva/deploy_key_<yyyymmdd>`) with setup step 1,
-   add its public half as a new read-only deploy key in GitHub (setup step 2), point
-   `core.sshCommand` at it (setup step 3), and run the step 1 checks against it. Only when
-   `git ls-remote origin watteva-prebuilt` succeeds with the new key, delete the old deploy key in
-   GitHub (Settings → Deploy keys) and remove the old key file on the comma. A suspected compromise
-   reverses the order: delete the old deploy key in GitHub first; the truck keeps driving its current
-   build meanwhile.
-
-Verify before relying on updates again: `git ls-remote origin watteva-prebuilt` prints the same commit
-GitHub shows for the branch; on the comma's screen, Settings → Software → check for updates
-completes without an error; and the param check above shows `UpdateFailedCount` 0, no
-`LastUpdateException` and a fresh `LastUpdateTime`. If a newer build was waiting, let it download and
-install as in setup step 4, then confirm its version after the next drive.
+  Do not set `DisableUpdates` to get around it; fix the origin.
 
 ### Rollback to stock AdventurePilot
 
-A device write: owner's approval and both checks in "Before any device change" first.
+A device write: the owner's approval and both checks in "Before any device change" first.
 
 `git -C /data/openpilot remote set-url origin https://github.com/AdventurePilotDev/openpilot.git`,
 then choose `dev-a` as the target branch in Settings → Software. **This removes every watteva patch**:
-Stock `dev-a` uses upstream Speed Limit Assist behavior. Switch back to
-`watteva-prebuilt` to restore this fork’s SLA behavior. Use it when the fork itself is the problem, not for
-a broken key: a broken key only stops updates. Revoke the deploy key in GitHub if the device is lost
-or replaced.
-
-Note: the device reports its `GitRemote` to comma and sunnylink like any install, so the private
-repository's name is visible to them (not its contents).
+on stock `dev-a`, Speed Limit Assist neither runs on Rivian nor follows the limit at +15%. The truck
+drives stock until it is switched back to `watteva-prebuilt`. Use it when the fork itself is the
+problem.
 
 ## Upstream merges
 

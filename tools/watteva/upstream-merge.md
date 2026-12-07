@@ -23,8 +23,8 @@ The script never pushes and never rewrites `watteva`. Throw away a bad attempt w
 
 ## When a merge conflicts on a patched line
 
-The patches are one-line value or logic changes in five files (list in README.md). A conflict
-means upstream edited the same line or the lines around it.
+The patches are one-line logic changes to Speed Limit Assist in three files (list in README.md).
+A conflict means upstream edited the same line or the lines around it.
 
 Two other upstream files carry fork changes and can conflict the same way:
 
@@ -42,12 +42,12 @@ Two other upstream files carry fork changes and can conflict the same way:
    naming the patch, and README.md's patch table and the two patch commits say what each one is for.
    Keep the same value and behavior. `git rerere` (enabled by the script for the merge) records the
    resolution so the next merge of the same shape resolves itself.
-3. If the intent no longer maps cleanly, stop and ask owner before resolving. Examples: upstream
-   renames or restructures a setting (driver-monitoring timeouts become per-speed tables), changes
-   the stock value the patch replaced (the patch's "was" value no longer matches), moves the Speed
-   Limit Assist state machine, or adds a new safety check around the patched code. Driver-monitoring
-   and speed-control values are safety limits: a resolution that changes behavior is a new safety
-   change and needs the owner's explicit approval with the consequence stated.
+3. If the intent no longer maps cleanly, stop and ask the repository owner before resolving.
+   Examples: upstream renames or restructures a setting, changes the stock value the patch replaced
+   (the patch's "was" value no longer matches), moves the Speed Limit Assist state machine, or adds
+   a new safety check around the patched code. Speed-control values are safety limits: a resolution
+   that changes behavior is a new safety change and needs the owner's explicit approval with the
+   consequence stated.
 4. Commit the merge (`git commit --no-edit`), then run the gates:
    `uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/watteva/gates.py --base upstream/dev-a-src`
 
@@ -62,7 +62,7 @@ Two other upstream files carry fork changes and can conflict the same way:
   the inventory's expected failures (`gate-inventory.json`). Either the merge broke something (fix it), or a patch
   now contradicts a new upstream test. Add an expected failure only when it is the intended effect
   of an approved patch, confirmed by applying that patch alone to the upstream commit, with its
-  `patch`, the exact `failing_line` and a `why`, and with owner's approval. An error is never an
+  `patch`, the exact `failing_line` and a `why`, and with the owner's approval. An error is never an
   expected failure.
 - `upstream`, "EXPECTED FAILURE now passes": the patch named on that line was lost or neutralized.
   Restore it. If upstream changed the test so it no longer conflicts with the patch, remove the

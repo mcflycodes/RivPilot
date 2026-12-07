@@ -20,8 +20,10 @@ from pathlib import Path
 from tools.watteva import gates
 
 SLA_TEST = "tools/watteva/tests/test_sla.py"
-MONITORING_TEST = "openpilot/selfdrive/monitoring/test_monitoring.py"
-POLICY = "openpilot/selfdrive/monitoring/policy.py"
+MONITORING_TEST = "openpilot/selfdrive/monitoring/test_monitoring.py"  # stock in this fork: a passing upstream module
+UPSTREAM_SLA_TEST = "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/tests/test_speed_limit_assist.py"
+SLA_HELPERS = "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/helpers.py"
+SLA_MODULE = "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_assist.py"
 PLANNER_TEST = "openpilot/sunnypilot/selfdrive/controls/lib/tests/test_longitudinal_planner_sp_targets.py"
 
 
@@ -231,6 +233,8 @@ LOCAL_PLUGIN_CHANGED = "def pytest_configure(config):\n  config.selftest_changed
 
 LAST_UPSTREAM_DIR = "openpilot/sunnypilot/selfdrive/controls/lib/tests"  # holds the last module the upstream gate runs
 SESSION_CONFTEST_DIR = {"patches": "tools/watteva/tests", "upstream": "openpilot/selfdrive/monitoring"}
+# test_transition_disabled_to_preactive's expected-failure assertion (sla-auto-confirm), unique in its module
+PREACTIVE_ASSERT = "    assert self.sla.state == SpeedLimitAssistState.preActive\n"
 
 
 class Broken(Exception):
@@ -327,25 +331,63 @@ def installed_plugin_changed(tree):
   (tree / "selftest_plugin.py").write_text(LOCAL_PLUGIN_CHANGED)
 
 
+def revert_sla_rivian(tree):
+  """Put upstream's Rivian block back: an upstream test expects it, so the upstream gate sees the patch is gone."""
+  edit(tree, SLA_HELPERS, '  always_disallow = False  # device-patch sla-rivian (was CP.brand == "rivian")\n',
+       '  always_disallow = CP.brand == "rivian"\n')
+
+
+def revert_sla_rearm(tree):
+  """Put upstream's `pass` back: no upstream test notices, so only the fork's own test can catch it."""
+  branch = "        elif self.state == SpeedLimitAssistState.inactive:"
+  edit(tree, SLA_MODULE,
+       branch + "  # device-patch sla-rearm (was: pass)\n          if self.speed_limit_changed:\n            self._update_confirmed_state()\n",
+       branch + "\n          pass\n")
 
 
 # (name, gate, fault, text the gate's problems must contain)
 CASES = [
+  ("renamed patch test file", "patches",
+   lambda t: (t / SLA_TEST).rename(t / "tools/watteva/tests/sla_checks.py"),
+   "required patch test missing"),
   ("removed patch test file", "patches",
    lambda t: (t / SLA_TEST).unlink(),
    "required patch test missing"),
   ("every patch test skipped", "patches",
    lambda t: (t / "tools/watteva/tests/conftest.py").write_text(SKIP_ALL_CONFTEST),
    "required patch test skipped"),
+  ("patch test errors instead of failing", "patches",
+   lambda t: first_statement(t, SLA_TEST, "  def test_percentage_offset(self):\n", "    raise KeyError('selftest')\n"),
+   "required patch test error"),
   ("interrupted run", "patches",
    lambda t: first_statement(t, SLA_TEST, "  def test_allowed_on_rivian(self):\n", "    raise KeyboardInterrupt\n"),
    "did not complete normally"),
+  ("runner killed before finishing", "patches",
+   lambda t: first_statement(t, SLA_TEST, "  def test_drive_sequence(self):\n", "    import os\n    os._exit(0)\n"),
+   "without writing results"),
+  ("expected failure raises an error instead", "upstream",
+   lambda t: first_statement(t, UPSTREAM_SLA_TEST, "  def test_transition_disabled_to_preactive(self):\n", "    raise AttributeError('selftest')\n"),
+   "expected failure is error"),
+  ("expected failure fails on another line", "upstream",
+   lambda t: first_statement(t, UPSTREAM_SLA_TEST, "  def test_transition_disabled_to_preactive(self):\n", "    assert False, 'selftest'\n"),
+   "failed on another line"),
+  ("expected assertion extended, same prefix and location", "upstream",
+   lambda t: edit(t, UPSTREAM_SLA_TEST, PREACTIVE_ASSERT, PREACTIVE_ASSERT.replace("preActive\n", "preActive or None\n")),
+   "failed on another line"),
+  ("expected assertion moved to another line, same text", "upstream",
+   lambda t: edit(t, UPSTREAM_SLA_TEST, PREACTIVE_ASSERT, "    pass\n" + PREACTIVE_ASSERT),
+   "failed on another line"),
   ("pytest.exit in the last upstream test's teardown", "upstream",
    lambda t: abort_in_last_teardown(t, LAST_UPSTREAM_DIR),
    "interrupted"),
   ("pytest.exit in the last patch test's teardown", "patches",
    lambda t: abort_in_last_teardown(t, "tools/watteva/tests"),
    "interrupted"),
+  ("lost patch (sla-rivian reverted)", "upstream", revert_sla_rivian, "now passes"),
+  ("lost patch fails the patch tests too", "patches", revert_sla_rivian, "required patch test failed"),
+  # a patch no upstream test contradicts (sla-rearm): the upstream gate still passes with it gone,
+  # so only the fork's own test can catch it
+  ("lost patch that no upstream test notices", "patches", revert_sla_rearm, "required patch test failed"),
   ("new assertion failure in a passing upstream test", "upstream",
    lambda t: first_statement(t, MONITORING_TEST, "  def test_fully_aware_driver(self):\n", "    assert False, 'selftest'\n"),
    "NEW FAILURE"),
