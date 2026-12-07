@@ -7,7 +7,7 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  openpilot/comm
 74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b  pyproject.toml#tool.pytest
 missing  tools/__init__.py
 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  tools/watteva/__init__.py
-6bf8574522df60bcc3a08294275b4af97b847d3a8569680b2b4ff38adbfdc431  tools/watteva/gate-inventory.json
+3aed6ba8f7a672212610b0975dbd8975f90424994cdeb48e6bf38f44bf314201  tools/watteva/gate-inventory.json
 4590d8b98cec1d156fcf3e247d95b52b3dd78adad4323e382a7a1236ae1db4fd  tools/watteva/gate_plugin.py
 missing  tools/watteva/gate_plugin/__init__.py
 25403945ccc2cce66134060313ad00c0a5f9031e485b307ce45b48f4f9d12532  tools/watteva/gate_runner.py
@@ -15,5 +15,5 @@ missing  tools/watteva/gate_runner/__init__.py
 6230fe6926ab9a4d3aa4ae21510ff313a53482ee94f56374ab586ff0689da44c  tools/watteva/gate_selftest.py
 524abd94b4bbb4afc08449b0c0c0b923d40a5a1b0d5711e4ea9a75b83a113641  tools/watteva/gates.py
 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  tools/watteva/tests/__init__.py
-a932f6c6e8ea5ae382ab8c6042f9c2e8d8a17abd6fc3f608b4b70fe0224069b2  tools/watteva/tests/host_env.py
+3a3408a4b99573931f7f5dddc3d21a9137343c377a81624177fd71b3601e712e  tools/watteva/tests/host_env.py
 missing  tools/watteva/tests/host_env/__init__.py

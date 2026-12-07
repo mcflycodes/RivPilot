@@ -85,9 +85,10 @@ class LongitudinalPlannerSP:
       curve_v, curve_a = self.scc.governor.output_v_target, min(curve_a, 0.0)
 
     targets = {
-      # device-patch sla-follows (was v_cruise): SLA's target while it is active and a limit is live now (sla-fresh:
-      # a remembered or frozen limit never raises the set speed); v_cruise is 0 during a forced slowdown, which still wins
-      LongitudinalPlanSource.cruise: (self.sla.output_v_target if self.sla.is_active and speed_limit_now > 0. and v_cruise > 0 else v_cruise, a_ego),
+      # device-patch sla-follows (was v_cruise): SLA's target while it is active and the live limit may raise the set speed
+      # (sla-fresh: a map limit that has been current for the hold; a remembered, frozen or car-sourced limit never raises
+      # it, and lowering goes through the speedLimitAssist source as stock); v_cruise is 0 during a forced slowdown, which still wins
+      LongitudinalPlanSource.cruise: (self.sla.output_v_target if self.sla.is_active and self.fresh_limit.may_raise and v_cruise > 0 else v_cruise, a_ego),
       LongitudinalPlanSource.sccVision: (self.scc.vision.output_v_target, self.scc.vision.output_a_target),
       LongitudinalPlanSource.sccMap: (self.scc.map.output_v_target, self.scc.map.output_a_target),
       LongitudinalPlanSource.speedLimitAssist: (self.sla.output_v_target, self.sla.output_a_target),

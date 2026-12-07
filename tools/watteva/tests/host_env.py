@@ -22,6 +22,7 @@ import importlib.util
 import os
 import re
 import sys
+import tempfile
 import types
 from pathlib import Path
 from unittest import mock
@@ -50,10 +51,14 @@ class MemoryParams:
     return os.path.join(self.param_dir, key)
 
   def put(self, key, dat, block=False):
+    """With param_dir, written the way Params and native mapd write: a new temporary file renamed over
+    the param, so every put is a new file (inode and modification time)."""
     self.v[key] = dat
     if self.param_dir is not None:
-      with open(self.get_param_path(key), "w") as f:
+      fd, tmp = tempfile.mkstemp(dir=self.param_dir, prefix=f".{key}.")
+      with os.fdopen(fd, "w") as f:
         f.write(str(dat))
+      os.replace(tmp, self.get_param_path(key))
 
   def put_bool(self, key, val, block=False):
     self.v[key] = bool(val)
