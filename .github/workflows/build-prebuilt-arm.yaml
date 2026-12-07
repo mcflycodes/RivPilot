@@ -1,18 +1,7 @@
 name: Build Prebuilt (ARM)
 
-# Test of the GitHub-hosted ARM runner option for prebuilt builds (replaces the self-hosted
-# comma 3X tici runner -- see E:\appcb\agnos_container_runner_research.md).
-#
-#   push to ci-arm -> build job on ubuntu-24.04-arm (GitHub-hosted, free for public repos,
-#                     4 vCPU / 16 GB RAM / 14 GB SSD) -> publish job (ubuntu-24.04) force-pushes
-#                     the prebuilt branch in this repo
-#
-# Public pipeline (2026-11-28): push upcoming/<target> -> this builds upcoming/<target>-pre -> the
-# 3X bench (bench-only runner) runs all three harness lanes and posts bench/* statuses on the
-# source commit -> PR upcoming/<target> -> <target>, merged after the checks and a manual drive.
-# *-src pushes publish <tier> (dev-src -> dev, dev-a-src -> dev-a, stg-src -> stg, ...); since 2026-11-29
-# dev and dev-a are prebuilts like the other tiers. Ported from rawsignal/openpilot ci-arm,
-# where it builds main -> main-pre; the old self-hosted 3X (tici) runner is retired.
+# RivPilot release builds are dispatched manually with a reviewed source SHA on watteva.
+# The existing publisher generates watteva-prebuilt; a build is a deployment.
 #
 # The build runs inside a container imported from the AGNOS system image pinned by the BUILT
 # branch (openpilot/common/hardware/comma/agnos.json) -- i.e. the exact rootfs the device runs.
@@ -37,14 +26,15 @@ name: Build Prebuilt (ARM)
 #     patched the old tinygrad's internals and cached its pkls as release assets.
 
 on:
-  push:
-    branches: ['upcoming/**', '*-src']
   workflow_dispatch:
     inputs:
       source_branch:
-        description: "Branch to build (default: the branch the run is dispatched on); names the prebuilt branch"
-        required: false
-        default: ""
+        description: "Release source branch; publishes watteva-prebuilt"
+        required: true
+        type: choice
+        options:
+          - watteva
+        default: watteva
       source_sha:
         description: "watteva fork: the full 40-hex commit the gates passed on; the run checks out, gates, builds and publishes exactly this commit, which must be on source_branch"
         required: true
@@ -54,8 +44,8 @@ permissions:
 
 env:
   SOURCE_BRANCH: ${{ github.event.inputs.source_branch || github.ref_name }}
-  # watteva fork: the one immutable commit this run is bound to (a dispatch names it; a push event is its own commit)
-  GATED_SHA: ${{ github.event.inputs.source_sha || github.sha }}
+  # watteva fork: the immutable commit named at manual dispatch
+  GATED_SHA: ${{ github.event.inputs.source_sha }}
   BUILD_DIR: "/data/openpilot"  # MUST equal the device's runtime path (RUNPATH)
   OUTPUT_DIR: ${{ github.workspace }}/output
   SCONS_CACHE_DIR: ${{ github.workspace }}/release/ci/scons_cache
@@ -74,6 +64,7 @@ jobs:
     steps:
       - name: Require a full commit id to bind the run to (watteva fork)
         run: |
+          [[ "${SOURCE_BRANCH}" == watteva ]] || { echo "::error::release source_branch must be watteva"; exit 1; }
           [[ "${GATED_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::source_sha must be a full 40-hex commit id, got '${GATED_SHA}'"; exit 1; }
           echo "gated commit: ${GATED_SHA} (prebuilt named after ${SOURCE_BRANCH})"
 
@@ -526,8 +517,8 @@ jobs:
 
       # watteva fork: publish from this job instead of a second one. The build leaves the finished tree
       # in OUTPUT_DIR, so nothing is uploaded as an artifact: the 1.2 GB prebuilt.tar.gz hand-off to a
-      # separate publish job does not fit the 500 MB of Actions storage a private repository gets on
-      # GitHub Free. The script below is upstream's publish step, reading this job's step outputs.
+      # separate publish job adds unnecessary artifact storage and transfer.
+      # The script below is upstream's publish step, reading this job's step outputs.
       - name: Publish prebuilt (upcoming/<x> -> upcoming/<x>-pre, <tier>-src -> <tier>, other -> <x>-prebuilt)
         env:
           SRC: ${{ github.event.inputs.source_branch || github.ref_name }}

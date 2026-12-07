@@ -1,11 +1,9 @@
-# watteva: an AdventurePilot fork for one Rivian R1T
+# RivPilot: an AdventurePilot fork for one Rivian R1T
 
 This repository is a fork of [AdventurePilot](https://github.com/AdventurePilotDev/AdventurePilot)
 (sunnypilot/openpilot for the Rivian R1 on the xnor Extreme Dev Kit), built for one Rivian R1T and
 its comma four. Nothing here goes upstream: no issues, pull requests or forum posts to
-AdventurePilot, sunnypilot or openpilot. Changes that weaken a safety limit (driver monitoring, speed
-control, panda safety, steering or acceleration caps) need the repository owner's explicit approval
-first.
+AdventurePilot, sunnypilot or openpilot. Changes to safety limits need the repository owner's explicit approval first.
 
 It is a plain public repository, not a GitHub fork, with AdventurePilot as the `upstream` remote.
 
@@ -23,10 +21,8 @@ other chunks: `archive/` (C0), `scorecard/` (C1), `osm/` (C3), `detector/` (C4).
 
 ## What differs from upstream
 
-The fork changes Speed Limit Assist (SLA) and nothing else that affects driving. Driver monitoring is
-stock: `openpilot/selfdrive/monitoring` and `openpilot/selfdrive/selfdrived` are byte-identical to
-upstream, and the gates run upstream's driver-monitoring tests unmodified. Each changed line carries
-a `device-patch <name>` comment naming the patch.
+The fork changes Speed Limit Assist (SLA). Each changed line carries a
+`device-patch <name>` comment naming the patch.
 
 | Patch | File | Change |
 |---|---|---|
@@ -158,26 +154,22 @@ never shares the disk with the git copy.) Merges of upstream changes to this fil
 per-repository cache allowance GitHub evicts the least recently used entries, which only makes the
 next build slower.
 
-Things to watch on the first CI run: the `df -h /` lines the workflow prints before and after the
-build and at publish, the model compile step, and the other upstream workflows (`nightly-sp-sync.yaml`
-runs every Monday on a schedule; the others run on manual dispatch or pull requests). Disable all
-but `build-prebuilt-arm.yaml` right after creating the repository.
+Things to watch on the first CI run: the `df -h /` lines before and after the build
+and at publish, and the model compile step. All retained workflows are manual-only;
+upstream synchronization and model publishing workflows have been removed.
 
-### Steps (outward-facing, once the repository name is confirmed)
+### Steps (outward-facing, after repository approval)
 
-1. Create the public repository, empty. In Settings → Actions → General, choose "Disable actions"
-   before the first push so upstream's workflows do not start.
-2. Push the trunk only: `git remote add origin https://github.com/<owner>/<name>.git` then
-   `git push origin watteva`. The local pack is about 1.6 GB for all branches; if GitHub's 2 GB
-   per-push limit is hit, push an older ancestor of `watteva` first. Set `watteva` as the default branch.
-3. Re-enable Actions, then disable every workflow except Build Prebuilt (ARM), for example
-   `gh workflow disable nightly-sp-sync.yaml --repo <owner>/<name>` (and `build-default-models.yaml`,
-   `compile-warp-kernels.yaml`, `test-big-warp.yaml`, `test_models.yml`).
+1. Create the public repository, empty, and configure its security and Actions settings.
+2. Push the reviewed trunk only: `git remote add origin https://github.com/<owner>/<name>.git`
+   then `git push origin watteva`. Set `watteva` as the default branch.
+3. Protect `watteva` with required pull requests and checks. Keep the generated
+   `watteva-prebuilt` branch outside the source ruleset: its publisher replaces its history.
 4. Build the exact commit the gates passed on:
    `gh workflow run build-prebuilt-arm.yaml --repo <owner>/<name> --ref watteva -f source_branch=watteva -f source_sha=$(git rev-parse watteva)`.
    The run is bound to that one commit: it refuses anything but a full commit id, checks out that
    commit (not the branch, which may have moved by the time a runner picks the job up), requires it
-   to be on `source_branch` (which only names the prebuilt branch), runs these same gates on that
+   to be on `source_branch` (restricted to the release source `watteva`), runs these same gates on that
    checkout before building, and the publish step refuses unless the commit checked out, the commit
    the gates ran on and the commit named at dispatch are one and the same
    (`tools/watteva/publish-guard.sh`; `tools/watteva/publish-guard.sh selftest` checks its refusals).

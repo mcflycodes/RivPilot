@@ -1,9 +1,5 @@
 name: Test Models Compatibility With Tinygrad Changes
 on:
-  pull_request:
-    paths:
-      - 'tinygrad_repo'
-      - 'openpilot/sunnypilot/modeld_v2/**'
   workflow_dispatch:
 
 env:
@@ -11,6 +7,9 @@ env:
   GIT_CONFIG_COUNT: 1
   GIT_CONFIG_KEY_0: lfs.fetchexclude
   GIT_CONFIG_VALUE_0: openpilot/selfdrive/modeld/models/big_driving_tinygrad.pkl
+
+permissions:
+  contents: read
 
 jobs:
   plain-artifact:

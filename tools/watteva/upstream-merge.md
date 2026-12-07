@@ -4,6 +4,10 @@ How AdventurePilot's source trunk `dev-a-src` gets into `watteva`. Merges are de
 reaches the truck until a merge passes the gates, is reviewed, and a prebuilt is built from it
 (see README.md, "Getting a build onto the truck").
 
+The fork is public. Device pulls use anonymous HTTPS; no deploy keys or repository
+credentials are needed. Preserve manual-only workflows across upstream merges;
+never restore scheduled synchronization or automatic release publishing.
+
 ## Routine
 
 1. From a clean checkout or worktree: `tools/watteva/upstream-merge.sh`
@@ -56,7 +60,7 @@ Two other upstream files carry fork changes and can conflict the same way:
   changes, then keep the shape: no `Upload Artifact` step, no `publish` job, the publish script as
   the last build step reading `steps.meta.outputs.sha` and `steps.buildver.outputs.version`. Apply
   upstream's changes to the publish script inside that step. Keep the binding to one gated commit:
-  the `source_sha` input and `GATED_SHA`, the checkout of that commit with full history, the
+  manual dispatch only, `source_branch` restricted to `watteva`, the `source_sha` input and `GATED_SHA`, the checkout of that commit with full history, the
   "Record source commit" and "Gates on the gated commit" steps, and the `publish-guard.sh` refusal
   at the top of the publish step (README.md, "Getting a build onto the truck", step 4).
 - `openpilot/sunnypilot/selfdrive/controls/lib/tests/test_longitudinal_planner_sp_targets.py`: one

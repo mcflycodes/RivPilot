@@ -1,14 +1,10 @@
 name: Test big warps with stock modeld
 
 on:
-  pull_request:
-    paths:
-      - 'openpilot/selfdrive/modeld/**'
-      - 'tinygrad_repo'
-      - 'openpilot/system/camerad/cameras/nv12_info.py'
-      - '.github/workflows/big-warp/**'
-      - '.github/workflows/test-big-warp.yaml'
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   big-warp:
