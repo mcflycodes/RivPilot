@@ -8,18 +8,22 @@ python3 tools/watteva/archive/sync.py
 
 The archive defaults to `./archive`. Use
 `--archive` to select a different local directory. Sync copies reference logs,
-reference forward cameras, other logs, and then remaining cameras. The SSH
-relay (`--host comma-relay`, or automatic fallback if local SSH is
-unreachable at startup) copies logs only. Local Wi-Fi also accepts
-`--logs-only`.
+reference forward cameras, other logs, and then remaining cameras. Use
+`--allow-relay` to opt into the logs-only relay when local SSH is
+unreachable at startup, or select it directly with `--host comma-relay`.
+Local Wi-Fi also accepts `--logs-only`.
 
-The transfer waits for offroad before each route and polls during copies. A
-reported onroad state or loss of the status check interrupts the transfer.
-On builds without `IsOnroad`, the manager's `IsOffroad=1` confirms offroad.
-Run the same command again after an interruption to skip completed files.
-Rsync keeps partial files in hidden directories and can reuse them. If the
-device lacks rsync, scp retries an interrupted file from the beginning and
-only publishes it after a successful copy.
+The manager must report `IsOffroad=1` before each route. A reported
+`IsOnroad=1` or an unavailable status check interrupts an active transfer.
+SSH polls and transfers share a connection using a private control socket
+under the project scratchpad, configurable with `--scratch`. The sync
+refreshes the device inventory after a pause and defers files modified in
+the last minute, giving the logger and encoders time to finish writing.
+
+Run the same command to pick up deferred files and reconcile size and
+modification time. Rsync can reuse partial files kept in hidden directories.
+If the device lacks rsync, scp retries an interrupted file from the
+beginning and verifies its metadata before publishing it.
 
 Generate or refresh the index from the local archive:
 
@@ -29,6 +33,8 @@ uv run --no-project --python 3.12 --with pycapnp==2.1.0 --with zstandard -- pyth
 
 The index uses the checked-out cereal schema and opendbc car schema to decode
 only drive logs. Start times come from the logger's route init event, which is
-copied into every segment. Duration uses the route-end marker when available
+copied into every segment. The index flags dates before 2016 or more than a
+day ahead of the host clock. Duration uses the route-end marker when available
 and otherwise reports the elapsed time through the last readable event as a
-lower bound. Rerun the index after a sync to list newly copied files.
+lower bound, including events recovered from truncated compressed logs.
+Rerun the index after a sync to list newly copied files.

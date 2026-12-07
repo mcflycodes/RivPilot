@@ -1,170 +1,268 @@
 #!/usr/bin/env python3
 import argparse
 import fcntl
+import os
 import shlex
+import signal
 import subprocess
 import tempfile
 import time
 from collections import defaultdict
+from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
 from common import CAMERAS, DEFAULT_ARCHIVE, DEVICE_ROOT, LOGS, REFERENCES, SEGMENT
 
-SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
-OFFROAD_CHECK = """
-onroad=$(cat /data/params/d/IsOnroad 2>/dev/null)
-case "$onroad" in
-  0) ;;
-  1) exit 75 ;;
-  "") [ "$(cat /data/params/d/IsOffroad 2>/dev/null)" = 1 ] || exit 75 ;;
-  *) exit 75 ;;
-esac
-"""
+SSH_OPTIONS = (
+  "-o", "BatchMode=yes", "-o", "ConnectTimeout=2", "-o", "ServerAliveInterval=2", "-o", "ServerAliveCountMax=1",
+  "-o", "ControlMaster=auto", "-o", "ControlPersist=15s", "-o", "ControlPath=control-%n",
+)
 PAUSED = 75
+SSH_UNREACHABLE = 255
+SETTLE_SECONDS = 60
+RELAY = "comma-relay"
 
 
-def ssh(host: str, command: str) -> list[str]:
-  return ["ssh", *SSH_OPTIONS, host, OFFROAD_CHECK + command]
+def offroad_check(params: str = "/data/params/d") -> str:
+  return f"""
+params={shlex.quote(params)}
+[ "$(cat "$params/IsOnroad" 2>/dev/null)" != 1 ] || exit {PAUSED}
+[ "$(cat "$params/IsOffroad" 2>/dev/null)" = 1 ] || exit {PAUSED}
+"""
 
 
-def wait_offroad(host: str) -> None:
-  while subprocess.run(ssh(host, "exit 0"), check=False).returncode != 0:
-    print(f"{host}: waiting for confirmed offroad status", flush=True)
-    time.sleep(15)
+@dataclass(frozen=True)
+class Device:
+  host: str
+  scratch: Path
+
+  def ssh(self, command: str) -> list[str]:
+    return ["ssh", *SSH_OPTIONS, self.host, offroad_check() + command]
+
+  def status(self) -> int:
+    try:
+      return subprocess.run(self.ssh("exit 0"), cwd=self.scratch, timeout=2, stderr=subprocess.DEVNULL, check=False).returncode
+    except subprocess.TimeoutExpired:
+      return SSH_UNREACHABLE
+
+  def wait_offroad(self) -> None:
+    while self.status() != 0:
+      print(f"{self.host}: waiting for confirmed offroad status", flush=True)
+      time.sleep(15)
+
+  def close(self) -> None:
+    with suppress(subprocess.TimeoutExpired):
+      subprocess.run(
+        ["ssh", *SSH_OPTIONS, "-O", "exit", self.host], cwd=self.scratch, timeout=2,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+      )
 
 
-def run_transfer(host: str, command: list[str], stdin: BinaryIO | int = subprocess.DEVNULL) -> int:
-  with subprocess.Popen(command, stdin=stdin) as proc:
+@dataclass(frozen=True)
+class RemoteFile:
+  name: str
+  size: int
+  mtime: int
+
+  def matches(self, local: Path) -> bool:
+    try:
+      info = local.stat()
+    except FileNotFoundError:
+      return False
+    # Rsync's default quick check compares whole-second timestamps.
+    return local.is_file() and info.st_size == self.size and info.st_mtime_ns // 1_000_000_000 == self.mtime
+
+
+def run_transfer(device: Device, command: list[str], stdin: BinaryIO | int = subprocess.DEVNULL) -> int:
+  with subprocess.Popen(command, stdin=stdin, cwd=device.scratch, start_new_session=True) as proc:
     try:
       while True:
         try:
-          return proc.wait(timeout=2)
+          return proc.wait(timeout=1)
         except subprocess.TimeoutExpired:
-          if subprocess.run(ssh(host, "exit 0"), check=False).returncode != 0:
+          if device.status() != 0:
             return PAUSED
     finally:
       if proc.poll() is None:
-        proc.terminate()
+        # Stop the transport and its SSH client together.
+        with suppress(ProcessLookupError):
+          os.killpg(proc.pid, signal.SIGTERM)
         try:
-          proc.wait(timeout=5)
+          proc.wait(timeout=1)
         except subprocess.TimeoutExpired:
-          proc.kill()
+          with suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
           proc.wait()
 
 
-def rsync_route(host: str, destination: Path, files: list[str]) -> int:
-  remote_path = "sh -c " + shlex.quote(OFFROAD_CHECK + 'exec rsync "$@"') + " sh"
-  command = [
-    "rsync", "-rt", "--partial", "--partial-dir=.rsync-partial", "--ignore-existing",
+def rsync_command(device: Device, destination: Path) -> list[str]:
+  remote_path = "sh -c " + shlex.quote(offroad_check() + 'exec rsync "$@"') + " sh"
+  return [
+    "rsync", "-rt", "--partial", "--partial-dir=.rsync-partial",
     "--from0", "--files-from=-", "--info=stats1", "-e", shlex.join(["ssh", *SSH_OPTIONS]),
-    "--rsync-path", remote_path, f"{host}:{DEVICE_ROOT}/", f"{destination}/",
+    "--rsync-path", remote_path, f"{device.host}:{DEVICE_ROOT}/", f"{destination}/",
   ]
-  with tempfile.TemporaryFile(dir=destination.parent) as file_list:
-    file_list.write(("\0".join(files) + "\0").encode())
+
+
+def rsync_route(device: Device, destination: Path, files: list[RemoteFile]) -> int:
+  with tempfile.TemporaryFile(dir=device.scratch) as file_list:
+    file_list.write(("\0".join(file.name for file in files) + "\0").encode())
     file_list.seek(0)
-    return run_transfer(host, command, file_list)
+    return run_transfer(device, rsync_command(device, destination), file_list)
 
 
-def scp_route(host: str, destination: Path, files: list[str]) -> int:
-  for name in files:
-    target = destination / name
-    if target.exists():
+def scp_command(device: Device, name: str, partial: Path) -> list[str]:
+  return ["scp", "-pq", *SSH_OPTIONS, f"{device.host}:{DEVICE_ROOT}/{name}", str(partial)]
+
+
+def scp_route(device: Device, destination: Path, files: list[RemoteFile]) -> int:
+  for file in files:
+    target = destination / file.name
+    if file.matches(target):
       continue
-    wait_offroad(host)
+    if device.status() != 0:
+      return PAUSED
     partial = target.parent / ".scp-partial" / target.name
     partial.parent.mkdir(parents=True, exist_ok=True)
-    result = run_transfer(host, ["scp", "-pq", *SSH_OPTIONS, f"{host}:{DEVICE_ROOT}/{name}", str(partial)])
+    result = run_transfer(device, scp_command(device, file.name, partial))
     if result:
       return result
+    if not file.matches(partial):
+      print(f"{file.name}: source metadata changed during copy; rerun to refresh", flush=True)
+      return 1
     partial.replace(target)
   return 0
 
 
-def inventory(host: str) -> dict[str, list[str]]:
-  command = f"cd {DEVICE_ROOT} && find . -mindepth 1 -maxdepth 2 -type f -printf '%P\\0'"
-  result = subprocess.run(ssh(host, command), capture_output=True, check=True)
-  routes: dict[str, list[str]] = defaultdict(list)
-  for name in result.stdout.decode().split("\0"):
+def inventory(device: Device) -> tuple[dict[str, list[RemoteFile]], int]:
+  command = f"cd {DEVICE_ROOT} && date +%s && find . -mindepth 2 -maxdepth 2 -type f -printf '%s %T@ %P\\0'"
+  result = subprocess.run(device.ssh(command), cwd=device.scratch, capture_output=True, check=True, timeout=15)
+  clock, _, records = result.stdout.decode().partition("\n")
+  settled_before = int(clock) - SETTLE_SECONDS
+  routes: dict[str, list[RemoteFile]] = defaultdict(list)
+  deferred = 0
+  for record in filter(None, records.split("\0")):
+    size, timestamp, name = record.split(" ", 2)
     segment_dir, _, filename = name.partition("/")
     match = SEGMENT.fullmatch(segment_dir)
     if match and filename in LOGS | CAMERAS:
-      routes[match[1]].append(name)
-  return routes
+      files = routes[match[1]]
+      mtime = int(timestamp.split(".")[0])
+      if mtime < settled_before:
+        files.append(RemoteFile(name, int(size), mtime))
+      else:
+        deferred += 1
+  return routes, deferred
 
 
-def sync(host: str, destination: Path, logs_only: bool) -> int:
-  wait_offroad(host)
+def read_inventory(device: Device) -> tuple[dict[str, list[RemoteFile]], int]:
+  while True:
+    device.wait_offroad()
+    try:
+      return inventory(device)
+    except subprocess.TimeoutExpired:
+      print(f"{device.host}: inventory timed out; waiting to retry", flush=True)
+    except subprocess.CalledProcessError as exc:
+      if exc.returncode not in (PAUSED, SSH_UNREACHABLE):
+        raise
+      print(f"{device.host}: inventory interrupted; waiting to retry", flush=True)
+    time.sleep(2)
+
+
+def sync(device: Device, destination: Path, logs_only: bool) -> int:
+  updated = refetched = 0
+  incomplete: set[str] = set()
   while True:
     try:
-      routes = inventory(host)
-      break
-    except subprocess.CalledProcessError as exc:
-      if exc.returncode != PAUSED:
-        raise
-      wait_offroad(host)
-  refs = sorted((route for route in routes if route[:8] in REFERENCES), key=lambda route: list(REFERENCES).index(route[:8]))
-  others = sorted(set(routes) - set(refs))
-  print(f"Device routes ({len(routes)}): {', '.join(sorted(routes))}", flush=True)
-  missing = sorted(REFERENCES.keys() - {route[:8] for route in refs})
-  print(f"Reference routes absent: {', '.join(missing) or 'none'}", flush=True)
-  for route in refs:
-    segments = sorted({int(file.split('/')[0].rsplit('--', 1)[1]) for file in routes[route]})
-    print(f"{route}: device segments {segments}", flush=True)
+      routes, deferred = read_inventory(device)
+    except (subprocess.CalledProcessError, ValueError) as exc:
+      print(f"{device.host}: could not read device inventory ({exc.__class__.__name__})", flush=True)
+      return 1
+    refs = [route for route in REFERENCES if route in routes]
+    others = sorted(set(routes) - set(refs))
+    print(f"Device routes ({len(routes)}): {', '.join(sorted(routes))}", flush=True)
+    print(f"Reference routes absent: {', '.join(sorted(REFERENCES.keys() - routes.keys())) or 'none'}", flush=True)
+    print(f"Files deferred until settled: {deferred}", flush=True)
 
-  wait_offroad(host)
-  transport = subprocess.run(ssh(host, "command -v rsync"), stdout=subprocess.DEVNULL, check=False)
-  while transport.returncode == PAUSED:
-    wait_offroad(host)
-    transport = subprocess.run(ssh(host, "command -v rsync"), stdout=subprocess.DEVNULL, check=False)
-  if transport.returncode not in (0, 1):
-    return transport.returncode
-  copy = rsync_route if transport.returncode == 0 else scp_route
-  print(f"Transport: {'rsync' if copy == rsync_route else 'scp'}", flush=True)
-  phases = [("reference logs", refs, LOGS)]
-  if not logs_only:
-    phases.append(("reference forward cameras", refs, {"fcamera.hevc"}))
-  phases.append(("other logs", others, LOGS))
-  if not logs_only:
-    phases.append(("remaining cameras", refs + others, CAMERAS))
-  failed = False
-  for phase, ordered_routes, names in phases:
-    print(f"Phase: {phase}", flush=True)
-    for route in ordered_routes:
-      files = sorted(file for file in routes[route] if file.split('/')[1] in names and not (destination / file).exists())
-      if not files:
-        continue
-      print(f"{route}: {len(files)} files", flush=True)
-      while True:
-        wait_offroad(host)
-        result = copy(host, destination, files)
-        if result == 0:
-          break
-        if result == PAUSED or subprocess.run(ssh(host, "exit 0"), check=False).returncode != 0:
+    try:
+      transport = subprocess.run(
+        device.ssh("command -v rsync"), cwd=device.scratch, timeout=3, stdout=subprocess.DEVNULL, check=False,
+      ).returncode
+    except subprocess.TimeoutExpired:
+      continue
+    if transport in (PAUSED, SSH_UNREACHABLE):
+      continue
+    if transport not in (0, 1):
+      return transport
+    copy = rsync_route if transport == 0 else scp_route
+    phases = [("reference logs", refs, LOGS)]
+    if not logs_only:
+      phases.append(("reference forward cameras", refs, {"fcamera.hevc"}))
+    phases.append(("other logs", others, LOGS))
+    if not logs_only:
+      phases.append(("remaining cameras", refs + others, CAMERAS))
+
+    interrupted = False
+    for phase, ordered_routes, names in phases:
+      print(f"Phase: {phase}", flush=True)
+      for route in ordered_routes:
+        files = sorted(
+          (file for file in routes[route] if file.name.split("/")[1] in names and not file.matches(destination / file.name)),
+          key=lambda file: file.name,
+        )
+        if not files:
           continue
-        print(f"{route}: transfer exited with status {result}. Rerun to retry files still on the device.", flush=True)
-        failed = True
+        if device.status() != 0:
+          interrupted = True
+          break
+        existing = {file.name for file in files if (destination / file.name).is_file()}
+        print(f"{route}: {len(files)} files ({len(existing)} existing files need refresh)", flush=True)
+        result = copy(device, destination, files)
+        completed = {file.name for file in files if file.matches(destination / file.name)}
+        updated += len(completed)
+        refetched += len(completed & existing)
+        incomplete.difference_update(completed)
+        if result in (PAUSED, SSH_UNREACHABLE) or (result and device.status() != 0):
+          interrupted = True
+          break
+        if result or len(completed) != len(files):
+          incomplete.update(file.name for file in files if file.name not in completed)
+          print(f"{route}: incomplete transfer (status {result}); rerun to refresh remaining files", flush=True)
+      if interrupted:
         break
-  return int(failed)
+    if not interrupted:
+      print(f"Reconciliation: {updated - refetched} new, {refetched} re-fetched, {len(incomplete)} incomplete, {deferred} deferred", flush=True)
+      return int(bool(incomplete))
+    print(f"{device.host}: copy paused; refreshing inventory before resuming", flush=True)
 
 
 def main() -> int:
   parser = argparse.ArgumentParser(description="Archive openpilot drive data over SSH while offroad.")
-  parser.add_argument("--host", choices=["comma", "comma-relay"], help="Default: try local Wi-Fi, then the relay")
+  parser.add_argument("--host", choices=["comma", RELAY], help="Default: comma")
+  parser.add_argument("--allow-relay", action="store_true", help="Use the logs-only relay if local SSH is unavailable at startup")
   parser.add_argument("--archive", type=Path, default=DEFAULT_ARCHIVE)
+  parser.add_argument("--scratch", type=Path, default=DEFAULT_ARCHIVE.parent / "scratchpad", help="Parent directory for SSH control sockets")
   parser.add_argument("--logs-only", action="store_true")
   args = parser.parse_args()
-  host = args.host or "comma"
-  if args.host is None and subprocess.run(ssh(host, "exit 0"), check=False).returncode == 255:
-    host = "comma-relay"
   destination = args.archive.resolve() / "realdata"
   destination.mkdir(parents=True, exist_ok=True)
+  args.scratch.mkdir(parents=True, exist_ok=True)
   with (args.archive / ".sync.lock").open("a") as lock:
     try:
       fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
       parser.error(f"An archive sync is already running for {args.archive}")
-    return sync(host, destination, args.logs_only or host == "comma-relay")
+    # Use a relative control socket name to fit the Unix socket path limit.
+    with tempfile.TemporaryDirectory(prefix="archive-ssh-", dir=args.scratch) as scratch:
+      device = Device(args.host or "comma", Path(scratch))
+      if args.host is None and args.allow_relay and device.status() == SSH_UNREACHABLE:
+        device = Device(RELAY, Path(scratch))
+      try:
+        return sync(device, destination, args.logs_only or device.host == RELAY)
+      finally:
+        device.close()
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ import bz2
 import json
 import sys
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import cache
 from pathlib import Path
 from typing import Any, TypedDict
@@ -15,6 +15,7 @@ import zstandard
 from common import CAMERAS, DEFAULT_ARCHIVE, LOGS, REFERENCES, SEGMENT
 
 NANOSECONDS = 1_000_000_000
+EARLIEST_START = datetime(2016, 1, 1, tzinfo=UTC)
 
 
 class SegmentEntry(TypedDict):
@@ -25,6 +26,7 @@ class SegmentEntry(TypedDict):
 class RouteEntry(TypedDict):
   route: str
   start_utc: str | None
+  start_clock_suspect: bool | None
   duration_seconds: float | None
   duration_complete: bool | None
   segment_count: int
@@ -46,19 +48,32 @@ def event_schema() -> Any:
   return capnp.load(str(repo / "openpilot/cereal/log.capnp"), imports=[str(repo / "opendbc_repo/opendbc/car")]).Event
 
 
-def log_timing(path: Path) -> tuple[int, float, bool]:
-  if path.suffix == ".bz2":
-    data = bz2.decompress(path.read_bytes())
-  elif path.suffix == ".zst":
-    with path.open("rb") as source, zstandard.ZstdDecompressor().stream_reader(source) as reader:
-      data = reader.read()
-  else:
-    data = path.read_bytes()
+def log_bytes(path: Path) -> bytes:
+  if path.suffix not in (".bz2", ".zst"):
+    return path.read_bytes()
+  new_decoder = bz2.BZ2Decompressor if path.suffix == ".bz2" else zstandard.ZstdDecompressor().decompressobj
+  decoder = new_decoder()
+  data = bytearray()
+  with path.open("rb") as source:
+    while chunk := source.read(8192):
+      while chunk:
+        if decoder.eof:
+          decoder = new_decoder()
+        try:
+          data.extend(decoder.decompress(chunk))
+        except (OSError, zstandard.ZstdError):
+          if not data:
+            raise
+          return bytes(data)
+        chunk = decoder.unused_data
+  return bytes(data)
 
+
+def log_timing(path: Path) -> tuple[int, float, bool]:
   # Loggerd copies the same route init event to each segment's two logs.
-  events = iter(event_schema().read_multiple_bytes(data))
+  events = iter(event_schema().read_multiple_bytes(log_bytes(path)))
   init = next(events, None)
-  if init is None or init.which() != "initData" or not init.initData.wallTimeNanos:
+  if init is None or init.which() != "initData":
     raise ValueError("missing route init timestamp")
   end = init.logMonoTime
   try:
@@ -83,6 +98,7 @@ def build_index(archive: Path) -> ArchiveIndex:
         routes[match[1]][int(match[2])] = files
 
   entries: list[RouteEntry] = []
+  latest_start = datetime.now(UTC) + timedelta(days=1)
   for route, segments in sorted(routes.items()):
     best = None
     for number, files in sorted(segments.items(), reverse=True):
@@ -99,26 +115,28 @@ def build_index(archive: Path) -> ArchiveIndex:
           break
       if best is not None and (best[1] > 0 or best[2]):
         break
-    start = duration = complete = None
+    start = duration = complete = clock_suspect = None
     if best is not None:
       wall_time, duration, complete = best
-      start = datetime.fromtimestamp(wall_time / NANOSECONDS, tz=UTC).isoformat(timespec="milliseconds")
+      timestamp = datetime.fromtimestamp(wall_time / NANOSECONDS, tz=UTC)
+      start = timestamp.isoformat(timespec="milliseconds")
+      clock_suspect = not EARLIEST_START <= timestamp <= latest_start
     entries.append({
       "route": route,
       "start_utc": start,
+      "start_clock_suspect": clock_suspect,
       "duration_seconds": round(duration, 3) if duration is not None else None,
       "duration_complete": complete,
       "segment_count": len(segments),
       "missing_segments_through_last": [number for number in range(max(segments) + 1) if number not in segments],
-      "reference": REFERENCES.get(route[:8]),
+      "reference": REFERENCES.get(route),
       "segments": [{"number": number, "files": files} for number, files in sorted(segments.items())],
     })
-  present = {route[:8] for route in routes}
   return {
     "route_count": len(entries),
     "segment_count": sum(entry["segment_count"] for entry in entries),
     "routes": entries,
-    "reference_routes_absent_from_archive": {route: note for route, note in REFERENCES.items() if route not in present},
+    "reference_routes_absent_from_archive": {route: note for route, note in REFERENCES.items() if route not in routes},
   }
 
 
@@ -126,15 +144,19 @@ def markdown(index: ArchiveIndex) -> str:
   lines = [
     "# Drive archive", "",
     f"{index['route_count']} routes and {index['segment_count']} archived segments.", "",
-    "Start times are UTC. Durations without a route-end marker are lower bounds from the available logs.", "",
+    "Start times are UTC. A suspect device clock flags dates before 2016 or more than one day ahead of the indexer.",
+    "Durations without a route-end marker are lower bounds from the available logs.", "",
     "| Route | Start (UTC) | Duration (s) | Archived segments | Reference |",
     "|---|---|---:|---:|---|",
   ]
   for entry in index["routes"]:
     duration = entry["duration_seconds"]
     duration_text = "Unknown" if duration is None else f"{'' if entry['duration_complete'] else '≥'}{duration:.3f}"
+    start = entry["start_utc"] or "Unknown"
+    if entry["start_clock_suspect"]:
+      start += " (suspect device clock)"
     lines.append(
-      f"| {entry['route']} | {entry['start_utc'] or 'Unknown'} | {duration_text} | {entry['segment_count']} | {entry['reference'] or ''} |"
+      f"| {entry['route']} | {start} | {duration_text} | {entry['segment_count']} | {entry['reference'] or ''} |"
     )
 
   absent = index["reference_routes_absent_from_archive"]
