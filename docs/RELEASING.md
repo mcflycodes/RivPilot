@@ -1,0 +1,200 @@
+# Releasing RivPilot
+
+Publishing `rivpilot` is a deployment: devices tracking it may install its new commit.
+Do not promote based only on a green host test run. Review the source, build provenance,
+known risks and any device validation needed for the change. No workflow contacts a device.
+
+## Branches and prerequisites
+
+| Ref | Purpose |
+|---|---|
+| main | Protected source trunk; PRs and required CI checks |
+| rivpilot-staging | Generated candidate prebuilt; never a source branch |
+| rivpilot | Generated approved prebuilt tracked by devices |
+| rivpilot-release-RUN-ATTEMPT | Permanent tag at an exact released prebuilt commit |
+
+Before enabling deployment, configure the public repository's `release` environment with
+a required reviewer and a deployment branch policy allowing only `main`. A maintainer must
+approve in the UI. Merely naming an environment in YAML does **not** configure its approval
+rules. For a solo maintainer who dispatches and approves, leave prevent-self-review disabled;
+require a second person before enabling that option. Disable administrator bypass where available.
+Protect main with PRs, required checks, no deletion and no force push. Protect release tags from
+update/deletion. Keep the generated branches outside the source ruleset; restrict their writers
+where GitHub permits it. Workflow review and repository access control are part of the trust model.
+
+Required PR check names: **C8 gates**, **Tool suites**, **Workflow and spelling lint**,
+**Dependency review**. The first three also run on main pushes. Dependency review is PR-only.
+Scorecard is scheduled/default-branch analysis, not a required PR check. It publishes only from
+the canonical repository's main branch. The two upstream model-diagnostic workflows stay manual.
+All jobs have timeouts; CI cancels superseded runs. Deployment writers serialize and are never
+automatically canceled midway through publication.
+
+## Build a candidate
+
+1. Merge reviewed source through a PR. Wait for the **CI** workflow's push run on main to succeed.
+2. Dispatch **Build Prebuilt (ARM)** from main with the full 40-character `source_sha`:
+
+   ```bash
+   gh workflow run build-prebuilt-arm.yaml --repo mcflycodes/RivPilot --ref main -f source_sha=FULL_SOURCE_SHA
+   ```
+
+3. The workflow requires source ancestry on main and successful push CI for that exact SHA.
+   PR CI or a manual CI run is insufficient. It repeats the full gate, builds in the pinned
+   AGNOS image on a hosted ARM runner, and publishes only `rivpilot-staging`.
+4. Record the staging commit from the run summary. Its commit message and `rivpilot-manifest.json`
+   identify source SHA, CI run URL and build run URL. The manifest hashes all other tracked files,
+   including symlink bytes and executable modes. A small immutable `staging-provenance` artifact
+   binds the exact prebuilt commit and manifest hash to the successful build run.
+
+No 1.2 GB prebuilt artifact is uploaded. The small provenance receipt expires after 90 days;
+promote before it expires or build a new candidate. The code and build workflow must both come
+from protected main history. A failed or incomplete build, or missing receipt, cannot be promoted.
+
+## Approve and promote
+
+```bash
+gh workflow run promote-release.yaml --repo mcflycodes/RivPilot --ref main -f prebuilt_sha=FULL_STAGING_SHA
+```
+
+Review the requested commit before approving the `release` environment job in GitHub. After
+approval the job requires the supplied commit to equal the current staging head, verifies every
+manifest entry and provenance field, checks successful CI/build runs through GitHub's API and
+compares the authenticated build receipt. It reads Git blobs without executing candidate code.
+It atomically moves `rivpilot` to **exactly that commit** and creates a release tag. No rebuild
+occurs. A GitHub Release records the same provenance and manifest hash.
+
+If the final GitHub Release API call fails after the atomic ref update, the branch and tag have
+already moved. Treat that as a deployment, inspect the run and restore the missing notes from
+its summary; do not assume nothing shipped. A rerun needs approval again. The tagged commit
+retains its manifest and provenance even if artifact storage is later cleaned up.
+
+## Rollback
+
+Choose a previously published release and copy its exact tag and prebuilt SHA. Dispatch the same
+workflow from main with both inputs:
+
+```bash
+gh workflow run promote-release.yaml --repo mcflycodes/RivPilot --ref main \
+  -f prebuilt_sha=FULL_PREVIOUS_RELEASE_SHA -f previous_release=rivpilot-release-RUN-ATTEMPT
+```
+
+The same environment approval is required. Rollback verifies the old manifest, successful source
+CI/build provenance, and an existing published release whose tag and notes bind the same commit
+and manifest hash. It does not require the expired staging receipt or rebuild the old payload.
+The new release branch points exactly to the old commit, with a new tag/Release recording the
+rollback. Restoring software does not undo persistent settings or schema/data migrations; review
+compatibility before approval. If a recorded workflow run has been deleted, verification fails
+closed and needs investigation rather than bypassing the guard.
+
+## Force-push audit and trust boundary
+
+Only build-prebuilt-arm.yaml writes `rivpilot-staging`; only promote-release.yaml writes `rivpilot`.
+Both use a lease against the observed destination SHA (or absence on first publication). Promotion
+updates its branch and new tag atomically. No source branch or existing release tag is force-pushed.
+Do not push generated branches by hand. Restrict who can modify workflows and repository settings;
+a manifest is an integrity check, not a signature against a malicious repository administrator.
+The authenticated build receipt prevents a self-authored manifest from impersonating a build.
+Previously published release tags and notes are the rollback trust anchor and must be protected.
+
+## Upstream merges
+
+Upstream synchronization remains deliberate and local; no scheduled merge bot is enabled.
+Run `tools/rivpilot/upstream-merge.sh` from a clean checkout with a local main branch and an
+AdventurePilot `upstream` remote. It fetches dev-a-src, creates a work/merge-upstream branch,
+merges with --no-ff, prepares the test environment and runs the full gate. Resolve conflicts,
+review upstream changes and submit the resulting branch as a PR to main. Never bypass source
+protection with a direct trunk update. A successful merge does not deploy anything; use the
+candidate/promotion process above.
+
+If a future optional bot uses GITHUB_TOKEN to open merge PRs, GitHub will not trigger normal PR
+CI from that event. The CI workflow supports workflow_dispatch for a reviewed branch:
+`gh workflow run ci.yaml --repo mcflycodes/RivPilot --ref REVIEW_BRANCH`. Run dependency review
+through a subsequent human-generated PR event as well. Never use that manual run as evidence
+of successful main push CI for a release. No PAT or app is required for the manual procedure.
+
+## When a merge conflicts on a patched line
+
+The patches are marked one-line hooks to Speed Limit Assist in three upstream files, plus the fork's
+own `speed_limit/limit_freshness.py`, which upstream never touches (see SPEED_LIMIT_ASSIST.md). A conflict
+means upstream edited the same line or the lines around it.
+
+The `sla-fresh` patch also spans three files that must move together in any merge, because the
+solution's expiry travels from the bridge to the planner in the message:
+
+- `openpilot/cereal/custom.capnp`: the fork's field `solutionExpiryMonoTime @6 :UInt64` appended to
+  sunnypilot's own `LiveMapDataSP` (the planner treats a missing or zero expiry as not fresh).
+- `openpilot/sunnypilot/mapd/live_map_data/base_map_data.py`: the marked bridge hooks that read the
+  solution through `solution_freshness.py` and stamp the expiry into the message.
+- `openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/limit_freshness.py` (fork-owned) with its
+  planner hook: the expiry is enforced on the planner's own monotonic clock.
+
+Keep schema, bridge and planner in step: a bridge without the field leaves the planner with no map
+limit (fail closed), and a planner without the check would trust a late message again. Because the
+field sits in sunnypilot's struct, a future sunnypilot field at `@6` in `LiveMapDataSP` conflicts
+with it. Never resolve that by silently renumbering or reusing the ordinal: logs already written on
+the truck carry this field as `@6` with this type and meaning (CLOCK_MONOTONIC ns of the producing
+boot). Resolve it with an explicitly versioned migration that preserves the field's ID, type and
+clock meaning for written logs (for example by reserving the ordinal upstream or by a new struct
+version with a documented translation), with the owner's approval. Replayed logs need a clock
+translation for this field: the expiry belongs to the boot that wrote the log, so an offline replay
+on another uptime does not reproduce the recorded freshness decisions unless the replay clock is
+translated (an offline replay limitation, not an onroad one).
+
+Two other upstream files carry fork changes and can conflict the same way:
+
+- `.github/workflows/build-prebuilt-arm.yaml`: preserve manual-only dispatch, exact source SHA,
+  main ancestry and successful main push CI checks, local gates, candidate-only publishing,
+  hash manifest and authenticated build receipt. Do not restore upstream auto-publishing.
+- `.github/workflows/promote-release.yaml`: preserve environment approval, exact-commit
+  promotion, provenance validation, and generated-branch-only force pushes.
+- `openpilot/sunnypilot/selfdrive/controls/lib/tests/test_longitudinal_planner_sp_targets.py`: one
+  fixture line gives the stand-in SLA `is_active = False`. Keep it; change no assertion.
+
+1. Take upstream's version of the hunk first (`git checkout --theirs <file>` is too blunt when the
+   file has other upstream changes; edit the hunk), so every upstream change is kept.
+2. Re-apply the patch's intent on top. Each patched line carries a `device-patch <name>` comment
+   naming the patch, and the SLA behavior guide and patch commits say what each one is for.
+   Keep the same value and behavior. `git rerere` (enabled by the script for the merge) records the
+   resolution so the next merge of the same shape resolves itself.
+3. If the intent no longer maps cleanly, stop and ask the repository owner before resolving.
+   Examples: upstream renames or restructures a setting, changes the stock value the patch replaced
+   (the patch's "was" value no longer matches), moves the Speed Limit Assist state machine, or adds
+   a new safety check around the patched code. Speed-control values are safety limits: a resolution
+   that changes behavior is a new safety change and needs the owner's explicit approval with the
+   consequence stated.
+4. Commit the merge (`git commit --no-edit`), then run the gates:
+   `uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/rivpilot/gates.py --base upstream/dev-a-src`
+
+## When a gate fails
+
+- `ruff`: fix the style issue in the lines we own; leave upstream's own lines alone unless the
+  merge made them ours.
+- `patches` (tools/rivpilot/tests): a patch was lost or changed in the merge. Fix the resolution;
+  never edit the test to match. If upstream's change makes a test's assumption wrong (for example a
+  method was renamed), update the test so it checks the same behavior, and say so in the merge commit.
+- `upstream`, "NEW FAILURE", "NEW ERROR" or "NEW SKIPPED": a test did not pass and is not one of
+  the inventory's expected failures (`gate-inventory.json`). Either the merge broke something (fix it), or a patch
+  now contradicts a new upstream test. Add an expected failure only when it is the intended effect
+  of an approved patch, confirmed by applying that patch alone to the upstream commit, with its
+  `patch`, the exact `failing_line` and a `why`, and with the owner's approval. An error is never an
+  expected failure.
+- `upstream`, "EXPECTED FAILURE now passes": the patch named on that line was lost or neutralized.
+  Restore it. If upstream changed the test so it no longer conflicts with the patch, remove the
+  entry and say why in the commit.
+- `upstream`, "expected failure is error" or "failed on another line": the test still fails, but
+  not the way the patch makes it fail (another source line, or the same text at another file:line),
+  so something else broke and the expected failure would hide it. Find out what. When upstream only
+  moved the assertion (lines added above it) or reworded it, `--print-inventory` shows the new
+  `failing_line` and `failing_location`; update the entry after reading the upstream diff, and say
+  so in the merge commit.
+- `upstream`, a module's count changed, or a module is unlisted or missing: upstream added, removed
+  or renamed tests. Run `python tools/rivpilot/gates.py --print-inventory` (inside the same `uv run`)
+  and compare it with `gate-inventory.json`; update the counts after reading what changed. A drop to
+  0 or a module that stops collecting is a problem to fix, not a count to update.
+- `patches`, "required patch test missing" or "not in the inventory": a patch test was renamed,
+  removed or added. Keep `patch_tests` in the inventory and the tests in step.
+- "did not complete normally", "without writing results", "lack a complete setup/call/teardown
+  report" or "NEW INCOMPLETE": pytest was interrupted (including `pytest.exit` from a fixture or
+  hook), crashed or killed. Read the log the gate prints the path of; nothing about the patches is known from that run.
+- A collection error: usually a new upstream test module that needs scons-built code. Add it to
+  `NEEDS_SCONS` in `gates.py` with the reason, or install what it needs.

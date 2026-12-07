@@ -6,8 +6,8 @@
 # Run from a clean checkout or worktree of this repository. It never pushes and never moves
 # `main`; it creates work/merge-upstream-<date> from main, merges upstream into it with a merge
 # commit, refreshes submodules and the venv, and runs tools/rivpilot/gates.py. On success it prints
-# the commands to fast-forward main. On a conflict it stops so the conflict can be resolved by
-# hand (procedure: tools/rivpilot/upstream-merge.md), then re-run the gates with:
+# the PR submission instruction. On a conflict it stops so the conflict can be resolved by
+# hand (procedure: docs/RELEASING.md), then re-run the gates with:
 #   uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/rivpilot/gates.py --base <upstream-ref>
 set -euo pipefail
 
@@ -23,7 +23,7 @@ fi
 git fetch upstream "${upstream_ref#upstream/}"
 upstream_sha=$(git rev-parse "$upstream_ref")
 if git merge-base --is-ancestor "$upstream_sha" main; then
-  echo "rivpilot already contains $upstream_ref ($(git rev-parse --short "$upstream_sha")); nothing to merge"
+  echo "main already contains $upstream_ref ($(git rev-parse --short "$upstream_sha")); nothing to merge"
   exit 0
 fi
 
@@ -43,7 +43,7 @@ git log --oneline --no-merges main.."$upstream_sha" -- \
 # rerere remembers how a conflict on a patched line was resolved, so the next merge reuses it
 if ! git -c rerere.enabled=true merge --no-ff --no-edit -m "Merge upstream AdventurePilot dev-a-src $(git rev-parse --short "$upstream_sha")" "$upstream_sha"; then
   echo
-  echo "CONFLICT. Resolve by hand following tools/rivpilot/upstream-merge.md, commit, then run the gates." >&2
+  echo "CONFLICT. Resolve by hand following docs/RELEASING.md, commit, then run the gates." >&2
   git diff --name-only --diff-filter=U | sed 's/^/  conflicted: /' >&2
   exit 1
 fi
@@ -55,9 +55,8 @@ uv sync --frozen --no-default-groups --extra testing
 echo "== gates"
 if uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/rivpilot/gates.py --base "$upstream_sha"; then
   echo
-  echo "Gates pass on $branch. After review, fast-forward the trunk (local only; pushing is a separate step):"
-  echo "  git fetch . $branch:main    # fast-forward only; refuses anything else"
+  echo "Gates pass on $branch. Submit a PR to main after review; do not bypass source branch protection."
 else
-  echo "Gates failed on $branch: see tools/rivpilot/upstream-merge.md, 'When a gate fails'." >&2
+  echo "Gates failed on $branch: see docs/RELEASING.md, 'When a gate fails'." >&2
   exit 1
 fi

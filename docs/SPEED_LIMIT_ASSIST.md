@@ -1,0 +1,69 @@
+# Speed Limit Assist on Rivian
+
+**Driver assistance only. Watch the actual road signs and vehicle behavior. Be ready
+to brake or take over. Fresh map data can still contain an incorrect speed limit.**
+
+RivPilot removes the Rivian restriction on Speed Limit Assist (SLA) for the supported
+control configuration. Assist can follow a limit both upward and downward without a
+confirmation press at lower speeds or an artificial high cruise setting to start it.
+When active, an eligible map limit can raise the cruise target above the driver's selected
+speed. Lead following, other planner constraints and forced slowdowns still apply; a
+cruise target is not a guarantee of actual speed.
+
+## Settings
+
+While parked, open the Cruise settings' **Speed Limit** panel. Select **Assist** to
+allow control, choose **Percent** under **Speed Limit Offset**, and set **15** for the
+configuration covered by this fork's tests. The target is then the accepted limit × 1.15.
+Other offsets are configurable. The shipped parameter defaults are Information mode,
+offset Off and value 0; the tests do not change those defaults.
+
+To disable automatic speed changes, choose **Warning** or **Off** in the same Speed Limit
+mode control. Warning retains limit information/warnings; Off disables the speed-limit
+feature. Do not operate settings while driving. Changing modes is not a substitute for
+immediate driver intervention when behavior is wrong.
+
+## Freshness and overrides
+
+- **Two-second hold in both directions.** The same source and limit must remain current
+  continuously for 2 seconds before it applies. A source/value change restarts that hold.
+  The previous accepted limit may persist only within its bounded grace period.
+- **Fresh data required.** Map data must be alive, valid and recently received, with an
+  unexpired producer deadline. Both the map bridge and planner require live GPS with a fix.
+  A stored or frozen value cannot activate or re-arm SLA or justify a new raise. This
+  checks data freshness, not whether the mapped legal limit is correct.
+- **Bounded loss grace.** When the applied limit stops being current, it may remain until
+  a fixed deadline 2 seconds after its last fully qualified frame. Brief returns do not
+  renew the deadline; a candidate must complete a new continuous hold. After expiry, the
+  driver's selected speed becomes the cruise target, subject to other controls. This
+  fallback can itself increase speed if the selection is above the previous limit.
+- **Disengagement is terminal for the applied limit.** No applied value or grace survives
+  longitudinal disengagement. On re-engagement, a candidate can apply only if it is current
+  then and has already completed the hold; candidate observation can continue while off.
+- **Car-sourced limits only lower.** A car-state limit cannot raise the target above the
+  selected speed because current CAN reception does not prove a fresh sign observation.
+  This fork does not establish a usable Rivian camera-limit feed.
+- **Manual set speed wins.** A driver set-speed change takes precedence on the same frame,
+  including when an automatic activation or re-arm would otherwise occur. A later genuinely
+  different, qualified limit can re-arm Assist. Losing and regaining the same limit is not
+  itself a limit change.
+
+The producer's solution window is 2.5 seconds. The planner also requires receipt within
+1.5 seconds and GPS within 3 seconds, without extending the producer's deadline. The
+maximum retained solution age is therefore 2.5 + 2 = 4.5 seconds, including grace.
+These bounds assume the shared monotonic clock used by the live processes; replaying logs
+on another boot requires translating that clock. This is not a guarantee about how recently
+someone surveyed or updated the map.
+
+## Evidence in this tree
+
+- [Rivian eligibility](../openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/helpers.py)
+  and [Assist state machine](../openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_assist.py).
+- [FreshLimit](../openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/limit_freshness.py),
+  [producer freshness](../openpilot/sunnypilot/mapd/live_map_data/solution_freshness.py)
+  and [planner integration](../openpilot/sunnypilot/selfdrive/controls/lib/longitudinal_planner.py).
+- [Offset calculation](../openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_resolver.py),
+  [UI controls](../openpilot/selfdrive/ui/sunnypilot/layouts/settings/cruise_sub_layouts/speed_limit_settings.py)
+  and [parameter defaults](../openpilot/common/params_keys.h).
+- [Behavior tests](../tools/rivpilot/tests/test_sla.py) and
+  [independent acceptance oracle](../tools/rivpilot/tests/test_sla_oracle.py).
