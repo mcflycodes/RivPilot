@@ -22,10 +22,10 @@ def test_version_two_database_is_rejected(tmp_path):
       pytest.fail("A stale database must never be queried")
 
 
-def test_builder_publishes_schema_four(tmp_path):
+def test_builder_publishes_schema_five(tmp_path):
   database = _junction_database(tmp_path, {})
   with sqlite3.connect(database) as db:
-    assert db.execute("PRAGMA user_version").fetchone() == (4,)
+    assert db.execute("PRAGMA user_version").fetchone() == (5,)
   with ControlMap(database) as controls:
     assert controls is not None
 

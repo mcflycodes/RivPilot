@@ -583,7 +583,8 @@ def report(qlogs: Path, databases: list[Path], destination: Path, review_path: P
     "A crossing at speed reaches the control at ≥5 m/s with no sample below 3 m/s in the preceding 22 m (up to 25 s) or the following second.",
     "Signal crossings at speed are observations of ordinary driving and may be green-light crossings.",
     "The replay requires a GPS pair and plausible odometry. It deduplicates repeated detection of the same node within seven seconds.",
-    "Different junction signal nodes are counted separately. Topologically linked duplicate crosswalk/vehicle controls are resolved by the lookup.",
+    "Different mapped nodes are counted separately, including a linked crosswalk stop line and its junction signal.",
+    "These are observations, not distinct intersections.",
     "Unreviewed at-speed stop-sign crossings are possible phantoms or driver rolling stops.",
   ]
   if reviews:

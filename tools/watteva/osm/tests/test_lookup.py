@@ -304,7 +304,8 @@ def test_crosswalk_deduplicates_only_with_reachable_junction_signal(tmp_path):
     assert dict(db.execute("SELECT id, duplicate_of FROM control WHERE id IN (2, 8, 10)")) == {2: 3, 8: None, 10: None}
     assert db.execute("SELECT kind FROM control WHERE id = 10").fetchone()[0] == "off_road_signalized_crossing"
   main = _query(database, -18, 0, 90)
-  assert main.control is not None and main.control.node_id == 3
+  assert main.control is not None and main.control.node_id == 2 and main.control.duplicate_of == 3
+  assert main.next_control is not None and main.next_control.node_id == 3
   short = _query(database, -18, 0, 90, lookahead=12)
   assert short.control is not None and short.control.node_id == 2 and short.control.kind == "signalized_crossing"
   parallel = _query(database, -18, 10, 90)

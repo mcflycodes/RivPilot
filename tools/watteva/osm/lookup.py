@@ -14,7 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal, NamedTuple, get_args
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 E7 = 10_000_000
 CELL = 10_000
 EDGE_RECORD = struct.Struct("<QQQQiiiiBII")
@@ -237,6 +237,31 @@ class ControlMap:
     visited = set()
     status = LookupStatus.CLEAR_MAPPED_ROAD
     excluded = pending_crossing = None
+
+    def consider(control: Control | None) -> LookupResult | None:
+      nonlocal excluded, pending_crossing
+      if control is None:
+        return None
+      if control.applies is False:
+        excluded = excluded or control
+      elif pending_crossing is not None:
+        junction = control if pending_crossing.duplicate_of == control.node_id else None
+        return LookupResult(LookupStatus.CONTROL_AHEAD, pending_crossing, excluded, junction)
+      elif control.duplicate_of is not None:
+        pending_crossing = control
+      else:
+        return LookupResult(LookupStatus.CONTROL_AHEAD, control, excluded)
+      return None
+
+    start_distance = distance - match.length_m
+    if not reverse and 0 < start_distance <= limit:
+      # An extrapolated match before this edge must visit its near endpoint first.
+      node = edge.endpoint(not direction)[0]
+      bearing = _bearing(*edge.vector(direction, lon_scale, lat_scale))
+      result = consider(self._at_node(node, edge, direction, start_distance, bearing, confidence, known_approach=True))
+      if result is not None:
+        return result
+
     while distance <= limit:
       node, x, y = edge.endpoint(direction)
       if (edge.id, direction) in visited:
@@ -270,19 +295,12 @@ class ControlMap:
       control = self._at_node(
         node, incoming, forward, -distance if reverse else distance, approach_bearing, confidence, known_approach=not reverse or bool(options and not fork)
       )
-      if control is not None:
-        if distance < -0.5 and control.applies is True:
-          # A projection beyond an edge retains evidence with uncertain applicability.
-          control = replace(control, applies=None, confidence=min(control.confidence, UNCERTAIN_CONFIDENCE))
-        if control.applies is False:
-          excluded = excluded or control
-        elif pending_crossing is not None:
-          preferred = control if pending_crossing.duplicate_of == control.node_id and control.applies is True else pending_crossing
-          return LookupResult(LookupStatus.CONTROL_AHEAD, preferred, excluded)
-        elif control.duplicate_of is not None:
-          pending_crossing = control
-        else:
-          return LookupResult(LookupStatus.CONTROL_AHEAD, control, excluded)
+      if control is not None and distance < -0.5 and control.applies is True:
+        # A projection beyond an edge retains evidence with uncertain applicability.
+        control = replace(control, applies=None, confidence=min(control.confidence, UNCERTAIN_CONFIDENCE))
+      result = consider(control)
+      if result is not None:
+        return result
 
       if not tile.covered or fork or not options:
         if not tile.covered:
@@ -306,11 +324,10 @@ class ControlMap:
       return LookupResult(LookupStatus.INCOMPLETE_ROAD, excluded=current.excluded, passed_control=current.control)
     if recent.control is None:
       return replace(current, excluded=_nearest_control(current.excluded, recent.excluded))
-    if current.control is not None and recent.control.duplicate_of == current.control.node_id and current.control.applies is True:
-      return current
     excluded = _nearest_control(current.excluded, recent.excluded)
     if recent.control.position == "at_control":
-      return LookupResult(LookupStatus.CONTROL_AHEAD, recent.control, excluded, current.control)
+      status = LookupStatus.CONTROL_AHEAD if current.status is LookupStatus.CLEAR_MAPPED_ROAD else current.status
+      return LookupResult(status, recent.control, excluded, current.control)
     return replace(current, excluded=excluded, passed_control=recent.control)
 
   def _matches(self, lat: float, lon: float, heading: float, lon_scale: float, lat_scale: float) -> list[Match]:

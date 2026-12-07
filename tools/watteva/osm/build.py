@@ -195,7 +195,7 @@ class _Roads(osmium.SimpleHandler):
 
   def way(self, way: osmium.osm.Way) -> None:
     highway = way.tags.get("highway")
-    if highway not in ROAD_TYPES:
+    if highway not in ROAD_TYPES or way.tags.get("area") == "yes":
       return
     access = way.tags.get("motorcar", way.tags.get("motor_vehicle", way.tags.get("vehicle", way.tags.get("access"))))
     directions = _road_directions(way.tags, highway)
