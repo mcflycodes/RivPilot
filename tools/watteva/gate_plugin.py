@@ -3,12 +3,14 @@
 Loaded with `-p tools.watteva.gate_plugin`; active only when WATTEVA_GATE_RESULTS names the JSON file
 to write. Records every collected test, collection errors, and one entry per test report (setup, call,
 teardown, and each unittest subTest) with its outcome, the exception type of a failure, and the source
-line it failed on. The file is written from pytest_sessionfinish with pytest's own exit status, so a
-run that died before finishing leaves no file, and an interrupted one records status 2.
+line and file:line it failed on. It also records how the run ended: whether the test loop finished,
+and any interruption (KeyboardInterrupt, pytest.exit, a stop request), whatever exit status it chose.
+The file is written from pytest_sessionfinish, so a run that died before finishing leaves no file.
 """
 import json
 import os
 import re
+from pathlib import Path
 
 import pytest
 
@@ -22,12 +24,52 @@ def failing_line(text):
   return lines[-1] if lines else ""
 
 
+def failing_site(longrepr, rootpath):
+  """(source line, 'path:lineno') of the innermost traceback entry pytest shows, path relative to the
+  rootdir; empty strings when the report carries no traceback entry with a location."""
+  tb = getattr(longrepr, "reprtraceback", None)
+  entries = getattr(tb, "reprentries", None) or []
+  if not entries:
+    return "", ""
+  entry = entries[-1]
+  line = failing_line("\n".join(getattr(entry, "lines", []) or []))
+  loc = getattr(entry, "reprfileloc", None)
+  if loc is None:
+    return line, ""
+  path = Path(loc.path)
+  if not path.is_absolute():
+    path = Path.cwd() / path
+  try:
+    path = path.resolve().relative_to(Path(rootpath).resolve())
+  except ValueError:
+    pass
+  return line, f"{path}:{loc.lineno}"
+
+
 class Recorder:
-  def __init__(self, path):
+  def __init__(self, path, rootpath):
     self.path = path
+    self.rootpath = rootpath
     self.collected = []
     self.collect_errors = []
     self.reports = []
+    self.loop_finished = False
+    self.interruptions = []
+
+  @pytest.hookimpl(wrapper=True)
+  def pytest_runtestloop(self, session):
+    # reached only if the loop returned instead of raising (KeyboardInterrupt, pytest.exit, ...)
+    result = yield
+    self.loop_finished = True
+    if session.shouldstop:
+      self.interruptions.append(f"stop requested: {session.shouldstop}")
+    if session.shouldfail:
+      self.interruptions.append(f"fail requested: {session.shouldfail}")
+    return result
+
+  def pytest_keyboard_interrupt(self, excinfo):
+    msg = getattr(excinfo.value, "msg", None) or str(excinfo.value)
+    self.interruptions.append(f"{excinfo.typename}: {msg}")
 
   def pytest_collectreport(self, report):
     if report.failed:
@@ -46,6 +88,7 @@ class Recorder:
     if not exc_type and (m := EXC_TYPE_RE.match(message)) and m.group(1)[0].isupper():
       exc_type = m.group(1)
     context = getattr(report, "context", None)
+    site_line, site_loc = failing_site(report.longrepr, self.rootpath) if report.failed else ("", "")
     self.reports.append({
       "nodeid": report.nodeid,
       "when": report.when,
@@ -56,13 +99,16 @@ class Recorder:
       "exc_type": exc_type,
       "is_assertion": bool(getattr(report, "watteva_is_assertion", False)),
       "message": message,
-      "failing_line": failing_line(text) if report.failed else "",
+      "failing_line": (site_line or failing_line(text)) if report.failed else "",
+      "failing_location": site_loc if report.failed else "",
     })
 
   def pytest_sessionfinish(self, session, exitstatus):
     with open(self.path, "w") as f:
       json.dump({
         "exitstatus": int(exitstatus),
+        "loop_finished": self.loop_finished,
+        "interruptions": self.interruptions,
         "collected": self.collected,
         "collect_errors": self.collect_errors,
         "reports": self.reports,
@@ -81,4 +127,4 @@ def pytest_runtest_makereport(item, call):
 def pytest_configure(config):
   path = os.environ.get(RESULTS_ENV)
   if path:
-    config.pluginmanager.register(Recorder(path), "watteva-gate-recorder")
+    config.pluginmanager.register(Recorder(path, config.rootpath), "watteva-gate-recorder")

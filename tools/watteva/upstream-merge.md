@@ -68,15 +68,19 @@ Two other upstream files carry fork changes and can conflict the same way:
   Restore it. If upstream changed the test so it no longer conflicts with the patch, remove the
   entry and say why in the commit.
 - `upstream`, "expected failure is error" or "failed on another line": the test still fails, but
-  not the way the patch makes it fail, so something else broke and the expected failure would hide
-  it. Find out what; update `failing_line` only if upstream merely reworded that assertion.
+  not the way the patch makes it fail (another source line, or the same text at another file:line),
+  so something else broke and the expected failure would hide it. Find out what. When upstream only
+  moved the assertion (lines added above it) or reworded it, `--print-inventory` shows the new
+  `failing_line` and `failing_location`; update the entry after reading the upstream diff, and say
+  so in the merge commit.
 - `upstream`, a module's count changed, or a module is unlisted or missing: upstream added, removed
   or renamed tests. Run `python tools/watteva/gates.py --print-inventory` (inside the same `uv run`)
   and compare it with `gate-inventory.json`; update the counts after reading what changed. A drop to
   0 or a module that stops collecting is a problem to fix, not a count to update.
 - `patches`, "required patch test missing" or "not in the inventory": a patch test was renamed,
   removed or added. Keep `patch_tests` in the inventory and the tests in step.
-- "did not complete normally" or "without writing results": pytest was interrupted, crashed or
-  killed. Read the log the gate prints the path of; nothing about the patches is known from that run.
+- "did not complete normally", "without writing results", "lack a complete setup/call/teardown
+  report" or "NEW INCOMPLETE": pytest was interrupted (including `pytest.exit` from a fixture or
+  hook), crashed or killed. Read the log the gate prints the path of; nothing about the patches is known from that run.
 - A collection error: usually a new upstream test module that needs scons-built code. Add it to
   `NEEDS_SCONS` in `gates.py` with the reason, or install what it needs.

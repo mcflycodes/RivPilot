@@ -11,14 +11,17 @@ Gates, in order (all must pass):
   upstream  upstream tests for the code the fork touches: every module in "upstream_modules" is
             collected with exactly its listed test count, no unlisted test module exists in those
             folders, every test passes except the "expected_failures", and each of those fails only
-            by an AssertionError on its listed line (an error or an unexpected pass fails the gate)
+            by an AssertionError whose source line and file:line both equal the listed ones (an error,
+            another line or an unexpected pass fails the gate)
   selftest  gate_selftest.py: copies of the tree with injected faults (a renamed test file, all tests
-            skipped, an error in place of an expected assertion failure, an interrupted run, a run
-            killed before it finished, a lost patch) must each fail these gates
+            skipped, an error in place of an expected assertion failure, an interrupted run, pytest.exit
+            in the last test's teardown, a run killed before it finished, an expected assertion
+            extended or moved, a lost patch) must each fail these gates
 
 Tests run under pytest (unittest and pytest styles) with tools/watteva/gate_plugin.py writing
 structured results; a run counts only if pytest finished normally (exit status 0 or 1, results
-written, status matching the process's). Modules that need code this host cannot build are left out
+written, status matching the process's, the test loop finished with no interruption, and every
+collected test has a complete setup/call/teardown report). Modules that need code this host cannot build are left out
 by name in NEEDS_SCONS. `--print-inventory` prints what is collected now, for updating the inventory
 after an upstream merge (an inventory change needs review like a code change).
 """
@@ -67,12 +70,47 @@ class Run:
       out.append(f"pytest exit status {self.returncode} ({EXIT_NAMES.get(self.returncode, 'unknown')}): the run did not complete normally")
     for err in self.results["collect_errors"]:
       out.append(f"collection error in {err['nodeid'] or '<session>'}: {err['longrepr'].strip().splitlines()[-1]}")
+    for why in self.results["interruptions"]:
+      out.append(f"pytest was interrupted ({why}): the run did not complete normally")
+    if not self.results["loop_finished"]:
+      out.append("pytest's test loop did not finish: the run did not complete normally")
+    incomplete = self.incomplete()
+    if incomplete:
+      shown = ", ".join(f"{n} ({p})" for n, p in incomplete[:3])
+      more = f" and {len(incomplete) - 3} more" if len(incomplete) > 3 else ""
+      out.append(f"{len(incomplete)} collected test(s) lack a complete setup/call/teardown report: {shown}{more}")
+    return out
+
+  def incomplete(self):
+    """Collected tests whose reports are not exactly one setup, one call (unless setup did not pass)
+    and one teardown, with (nodeid, phases seen). Subtest reports are not phases."""
+    phases = {n: [] for n in self.results["collected"]}
+    setup_passed = {}
+    for r in self.results["reports"]:
+      if r["nodeid"] in phases and not r["subtest"]:
+        phases[r["nodeid"]].append(r["when"])
+        if r["when"] == "setup":
+          setup_passed[r["nodeid"]] = r["outcome"] == "passed"
+    out = []
+    for nodeid, seen in phases.items():
+      want = ["setup", "call", "teardown"] if setup_passed.get(nodeid, True) else ["setup", "teardown"]
+      if seen != want:
+        out.append((nodeid, "/".join(seen) or "no reports"))
     return out
 
   def status(self, nodeid):
-    """'passed', 'assertion' (failed only by AssertionErrors in the test body), 'error', 'skipped' or 'not run'."""
+    """'passed', 'assertion' (failed only by AssertionErrors in the test body), 'error', 'skipped',
+    'incomplete' (setup/call/teardown reports missing or repeated) or 'not run'."""
+    if not hasattr(self, "_incomplete"):
+      self._incomplete = {n for n, _ in self.incomplete()}
     reports = [r for r in self.results["reports"] if r["nodeid"] == nodeid]
-    if not any(r["when"] == "call" for r in reports):
+    if not reports:
+      return "not run"
+    if nodeid in self._incomplete:
+      return "incomplete"
+    if not any(r["when"] == "call" for r in reports):  # setup did not pass
+      if any(r["outcome"] == "failed" for r in reports):
+        return "error"
       return "skipped" if any(r["outcome"] == "skipped" for r in reports) else "not run"
     if any(r["outcome"] == "skipped" or r["xfail"] for r in reports):
       return "skipped"
@@ -83,15 +121,22 @@ class Run:
       return "assertion"
     return "error"
 
-  def failing_lines(self, nodeid):
-    return [r["failing_line"] for r in self.results["reports"] if r["nodeid"] == nodeid and r["outcome"] == "failed"]
+  def failing_sites(self, nodeid):
+    """(normalized source line, 'path:lineno') of every failed report of a test."""
+    return [(normalize(r["failing_line"]), r["failing_location"])
+            for r in self.results["reports"] if r["nodeid"] == nodeid and r["outcome"] == "failed"]
 
   def describe(self, nodeid):
     for r in self.results["reports"]:
       if r["nodeid"] == nodeid and r["outcome"] != "passed":
         sub = f" subtest {r['subtest_context']}" if r["subtest"] else ""
         return f"{r['when']}{sub}: {r['outcome']} {r['exc_type']} at `{r['failing_line']}`"
-    return ""
+    seen = [r["when"] for r in self.results["reports"] if r["nodeid"] == nodeid and not r["subtest"]]
+    return "reports: " + ("/".join(seen) or "none")
+
+
+def normalize(source_line):
+  return " ".join(source_line.split())
 
 
 def run_pytest(root, targets, workdir):
@@ -170,13 +215,15 @@ def check_upstream(root, workdir):
   for nodeid in collected:
     st = run.status(nodeid)
     if nodeid in expected:
-      line = expected[nodeid]["failing_line"]
+      want = (normalize(expected[nodeid]["failing_line"]), expected[nodeid]["failing_location"])
+      got = run.failing_sites(nodeid)
       if st == "passed":
         problems.append(f"EXPECTED FAILURE now passes, so patch {expected[nodeid]['patch']} may be lost: {nodeid}")
       elif st != "assertion":
         problems.append(f"expected failure is {st}, not an assertion failure: {nodeid} ({run.describe(nodeid)})")
-      elif not all(line in got for got in run.failing_lines(nodeid)):
-        problems.append(f"expected failure failed on another line: {nodeid}: got {run.failing_lines(nodeid)}, want `{line}`")
+      elif not got or any(site != want for site in got):
+        shown = "; ".join(f"`{line}` at {loc or '?'}" for line, loc in got)
+        problems.append(f"expected failure failed on another line: {nodeid}: got {shown}, want `{want[0]}` at {want[1]}")
       else:
         failed_as_expected += 1
     elif st != "passed":
@@ -217,8 +264,14 @@ def print_inventory(root):
   counts = {}
   for nodeid in upstream.results["collected"] if upstream.results else []:
     counts[nodeid.split("::")[0]] = counts.get(nodeid.split("::")[0], 0) + 1
+  failing = {}
+  for nodeid in upstream.results["collected"] if upstream.results else []:
+    if upstream.status(nodeid) != "passed":
+      failing[nodeid] = {"status": upstream.status(nodeid),
+                         "sites": [{"failing_line": line, "failing_location": loc} for line, loc in upstream.failing_sites(nodeid)]}
   print(json.dumps({"patch_tests": patch.results["collected"] if patch.results else [],
-                    "upstream_modules": dict(sorted(counts.items()))}, indent=2))
+                    "upstream_modules": dict(sorted(counts.items())),
+                    "upstream_not_passing": failing}, indent=2))
 
 
 def main():

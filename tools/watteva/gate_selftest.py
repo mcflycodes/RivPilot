@@ -30,6 +30,21 @@ def pytest_collection_modifyitems(items):
 """
 
 
+# pytest.exit from the very last test's teardown: the run ends with exit status 1 and only passing
+# setup/call reports for that test, which looked like a normal run with expected failures
+ABORT_LAST_TEARDOWN_CONFTEST = """import pytest
+
+
+@pytest.fixture(autouse=True)
+def _selftest_abort_in_last_teardown(request):
+  yield
+  if request.node is request.session.items[-1]:
+    pytest.exit("aborted", returncode=1)
+"""
+
+LAST_UPSTREAM_DIR = "openpilot/sunnypilot/selfdrive/controls/lib/tests"  # holds the last module the upstream gate runs
+
+
 class Broken(Exception):
   """The self-test itself no longer applies (the text it edits changed): fix the case."""
 
@@ -47,6 +62,22 @@ def first_statement(tree, rel, def_line, statement):
   edit(tree, rel, def_line, def_line + statement)
 
 
+def new_file(tree, rel, text):
+  path = tree / rel
+  if path.exists():
+    raise Broken(f"{rel} already exists; the case would overwrite it")
+  path.write_text(text)
+
+
+def abort_in_last_teardown(tree, folder):
+  """The conftest's fixture applies only to tests under folder, so folder must hold the last test run."""
+  if folder == LAST_UPSTREAM_DIR:
+    last = sorted(gates.load_inventory(tree)["upstream_modules"])[-1]
+    if not last.startswith(folder + "/"):
+      raise Broken(f"the last upstream module is {last}, not in {folder}")
+  new_file(tree, f"{folder}/conftest.py", ABORT_LAST_TEARDOWN_CONFTEST)
+
+
 
 
 # (name, gate, fault, text the gate's problems must contain)
@@ -60,6 +91,12 @@ CASES = [
   ("interrupted run", "patches",
    lambda t: first_statement(t, SLA_TEST, "  def test_allowed_on_rivian(self):\n", "    raise KeyboardInterrupt\n"),
    "did not complete normally"),
+  ("pytest.exit in the last upstream test's teardown", "upstream",
+   lambda t: abort_in_last_teardown(t, LAST_UPSTREAM_DIR),
+   "interrupted"),
+  ("pytest.exit in the last patch test's teardown", "patches",
+   lambda t: abort_in_last_teardown(t, "tools/watteva/tests"),
+   "interrupted"),
   ("new assertion failure in a passing upstream test", "upstream",
    lambda t: first_statement(t, MONITORING_TEST, "  def test_fully_aware_driver(self):\n", "    assert False, 'selftest'\n"),
    "NEW FAILURE"),
