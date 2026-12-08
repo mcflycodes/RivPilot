@@ -60,7 +60,10 @@
     "tools/rivpilot/tests/test_sla_oracle.py::TestScriptedRows::test_off_then_loss",
     "tools/rivpilot/tests/test_sla_oracle.py::TestScriptedRows::test_the_same_limit_from_another_source_takes_its_own_hold",
     "tools/rivpilot/tests/test_sla_oracle.py::TestScriptedRows::test_unobserved_generation",
-    "tools/rivpilot/tests/test_sla_oracle.py::TestScriptedRows::test_wall_rewind"
+    "tools/rivpilot/tests/test_sla_oracle.py::TestScriptedRows::test_wall_rewind",
+    "tools/rivpilot/tests/test_sla_settings.py::test_schema_assist_eligibility_by_brand_and_capabilities",
+    "tools/rivpilot/tests/test_sla_settings.py::test_tici_assist_selection_and_downgrade_by_brand_and_capabilities",
+    "tools/rivpilot/tests/test_sla_settings.py::test_tici_missing_car_params_disables_assist_without_rewriting_selection"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

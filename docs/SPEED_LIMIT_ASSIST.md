@@ -12,9 +12,28 @@ cruise target is not a guarantee of actual speed.
 
 ## Settings
 
-While parked, open the Cruise settings' **Speed Limit** panel. Select **Assist** to
-allow control, choose **Percent** under **Speed Limit Offset**, and set **15** for the
-configuration covered by this fork's tests. The target is then the accepted limit × 1.15.
+While parked, use the settings surface for your device:
+
+| Device | Where to change mode and offset |
+| --- | --- |
+| comma four (mici UI) | Use sunnylink's **Cruise → Speed Limits → Speed Limit Settings**. This UI has no on-device SLA mode or offset panel. |
+| comma 3X (tici UI) | On the device, open **Cruise → Speed Limit**. The same sunnylink settings also work. |
+
+For sunnylink, the device must be awake, online, running this version of RivPilot,
+and connected to your sunnylink account. In **Speed Limit Assist Mode** (`SpeedLimitMode`),
+select **Assist**. Set **Speed Limit Offset Type** (`SpeedLimitOffsetType`) to
+**Percentage**, then **Speed Limit Offset Value** (`SpeedLimitValueOffset`) to **15**.
+On the tici panel, select **Assist**, choose **%** under **Speed Limit Offset**, and
+set the offset value to **15**. The local tici panel does not require sunnylink or internet.
+Assist requires longitudinal control or Intelligent Cruise Button Management (ICBM).
+
+The sunnylink website only allows changing the mode, source (`SpeedLimitPolicy`),
+offset type and offset value while parked (the device reports offroad). The website
+enforces this restriction using the device-provided schema; the device's remote
+settings API does not enforce it. The device's own tici Speed Limit panel has no
+parked gate. Always park before changing these settings on either surface.
+
+This is the configuration covered by this fork's tests. The target is then the accepted limit × 1.15.
 Other offsets are configurable. The shipped parameter defaults are Information mode,
 offset Off and value 0; the tests do not change those defaults.
 
@@ -65,5 +84,9 @@ someone surveyed or updated the map.
 - [Offset calculation](../openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_resolver.py),
   [UI controls](../openpilot/selfdrive/ui/sunnypilot/layouts/settings/cruise_sub_layouts/speed_limit_settings.py)
   and [parameter defaults](../openpilot/common/params_keys.h).
+- [sunnylink settings schema source](../openpilot/sunnypilot/sunnylink/settings_ui_src/pages/cruise.yaml)
+  and [mici settings menu](../openpilot/selfdrive/ui/sunnypilot/mici/layouts/settings.py).
+- [Settings eligibility tests](../tools/rivpilot/tests/test_sla_settings.py) cover Rivian,
+  other brands, control capabilities and the Tesla release restriction.
 - [Behavior tests](../tools/rivpilot/tests/test_sla.py) and
   [independent acceptance oracle](../tools/rivpilot/tests/test_sla_oracle.py).

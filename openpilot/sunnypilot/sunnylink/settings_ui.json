@@ -1170,14 +1170,6 @@
                         {
                           "type": "not",
                           "condition": {
-                            "type": "capability",
-                            "field": "brand",
-                            "equals": "rivian"
-                          }
-                        },
-                        {
-                          "type": "not",
-                          "condition": {
                             "type": "all",
                             "conditions": [
                               {
@@ -1194,6 +1186,11 @@
                           }
                         }
                       ]
+                    }
+                  ],
+                  "enablement": [
+                    {
+                      "type": "offroad_only"
                     }
                   ]
                 },
@@ -1222,6 +1219,11 @@
                       "value": 4,
                       "label": "Combined"
                     }
+                  ],
+                  "enablement": [
+                    {
+                      "type": "offroad_only"
+                    }
                   ]
                 },
                 {
@@ -1240,6 +1242,11 @@
                     {
                       "value": 2,
                       "label": "Percentage"
+                    }
+                  ],
+                  "enablement": [
+                    {
+                      "type": "offroad_only"
                     }
                   ]
                 },
@@ -1260,6 +1267,11 @@
                       "key": "SpeedLimitOffsetType",
                       "op": ">",
                       "value": 0
+                    }
+                  ],
+                  "enablement": [
+                    {
+                      "type": "offroad_only"
                     }
                   ]
                 }

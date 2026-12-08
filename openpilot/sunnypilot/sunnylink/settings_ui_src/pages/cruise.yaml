@@ -200,11 +200,6 @@ sections:
             equals: true
         - type: not
           condition:
-            type: capability
-            field: brand
-            equals: rivian
-        - type: not
-          condition:
             type: all
             conditions:
             - type: capability
@@ -213,6 +208,8 @@ sections:
             - type: capability
               field: is_sp_release
               equals: true
+      enablement:
+      - $ref: '#/macros/offroad'
     - key: SpeedLimitPolicy
       widget: multiple_button
       title: Speed Limit Source
@@ -227,6 +224,8 @@ sections:
         label: Map Data Priority
       - value: 4
         label: Combined
+      enablement:
+      - $ref: '#/macros/offroad'
     - key: SpeedLimitOffsetType
       widget: multiple_button
       title: Speed Limit Offset Type
@@ -237,6 +236,8 @@ sections:
         label: Fixed
       - value: 2
         label: Percentage
+      enablement:
+      - $ref: '#/macros/offroad'
     - key: SpeedLimitValueOffset
       widget: option
       title: Speed Limit Offset Value
@@ -251,6 +252,8 @@ sections:
         key: SpeedLimitOffsetType
         op: '>'
         value: 0
+      enablement:
+      - $ref: '#/macros/offroad'
 - id: smart_cruise
   title: Smart Cruise Control
   description: ''
