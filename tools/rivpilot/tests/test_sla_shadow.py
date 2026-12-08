@@ -30,7 +30,8 @@ class TestShadow(unittest.TestCase):
   def test_differential_pinned_main_targets(self):
     baseline = json.loads((HERE / "shadow_main_digest.json").read_text())
     self.assertEqual(baseline["base"], "35dffca2d71d482d6c705aeb18e5b4fa6eb0e44b")
-    for mode in Mode:
+    # Shadow-only modes retain pinned-main controls; Assist intentionally changes engagement/hold behavior.
+    for mode in (Mode.off, Mode.information, Mode.warning):
       frames, _samples = trace(mode)
       with self.subTest(mode=mode):
         self.assertEqual(len(frames), baseline["traces"][mode.name]["frames"])

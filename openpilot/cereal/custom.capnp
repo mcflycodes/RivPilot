@@ -324,8 +324,8 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
         appliedLimit @8 :Float32; # m/s; 0 when none
         appliedSource @9 :Source;
         lossGrace @10 :Bool;
-        lossCap @11 :Bool;
-        cappedValue @12 :Float32; # m/s, retained target; 0 without retention
+        lossCap @11 :Bool; # legacy field name: target hold after grace, not a stored-selection cap
+        cappedValue @12 :Float32; # legacy name: m/s held target, not a slew/cap; 0 without retention
         manualLock @13 :Bool;
         intent @14 :Intent;
         candidateLimit @15 :Float32; # m/s

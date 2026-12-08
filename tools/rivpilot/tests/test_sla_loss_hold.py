@@ -9,6 +9,7 @@ import random
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -73,14 +74,18 @@ class TestLossHoldNotification(unittest.TestCase):
     r = self.rig()
     initial = r.planner.output_v_target
     values = []
+    notifications = 0
     for frame in range(1000):
       r.freeze()
       if frame % 31 == 30:
         r.mapd_publishing = True  # single fresh frame cannot renew qualification
-      values.append(r.drive(DT_MDL, 50)[1] * MPH)
+      target, notified = self.step(r)
+      values.append(target * MPH)
+      notifications += notified
     for target in values:
       self.assertAlmostEqual(target, initial)
     self.assertFalse(r.planner.fresh_limit.may_raise)
+    self.assertEqual(notifications, 1)
 
   def test_stall_cannot_accumulate_a_target_step(self):
     r = self.rig()
@@ -138,16 +143,19 @@ class TestLossHoldNotification(unittest.TestCase):
     self.assertEqual(sum(self.step(r)[1] for _ in range(40)), 0)
     self.assertTrue(self.step(r)[1])
 
-  def test_short_dropout_is_silent_through_requalification(self):
+  def test_dropout_silent_before_grace_then_notifies_if_still_unqualified(self):
     for count in (1, 10, 39, 40):
       r = self.rig()
       r.freeze()
       self.assertEqual(sum(self.step(r)[1] for _ in range(count)), 0)
       r.mapd_publishing = True
-      for _ in range(60):
+      notifications = 0
+      for frame in range(60):
         target, notify = self.step(r)
-        self.assertFalse(notify)
+        self.assertEqual(notify, frame == 40 - count)
+        notifications += notify
         self.assertAlmostEqual(target, 74.75)
+      self.assertEqual(notifications, 1)
       r.doCleanups()
 
   def test_fresh_higher_and_lower_limits_wait_full_hold(self):
@@ -198,7 +206,12 @@ class TestLossHoldNotification(unittest.TestCase):
           r.freeze()
           for _ in range(40):
             self.step(r)
-          self.assertTrue(self.step(r)[1])
+          if setting is None:
+            with mock.patch.object(r.planner.resolver, 'update', side_effect=RuntimeError('fault alert wire')):
+              self.assertTrue(self.step(r)[1])
+            self.assertFalse(r.sla.is_active)
+          else:
+            self.assertTrue(self.step(r)[1])
           r.sm.all_checks = lambda **kwargs: True
           for component in (r.planner.scc.vision, r.planner.scc.map, r.planner.scc.curve):
             component.state = 0
@@ -214,7 +227,7 @@ class TestLossHoldNotification(unittest.TestCase):
             self.assertAlmostEqual(plan.speedLimit.assist.heldTarget / MPH, 74.75, places=4)
             receiver = events.EventsSP()
             receiver.add_from_msg(plan.events)
-            with mock.patch.object(events, 'Params', return_value=params):
+            with mock.patch.object(events, 'PARAMS', params):
               alerts = receiver.create_alerts([events.ET.WARNING], [r.CP, r.sm['carState'], {'longitudinalPlanSP': plan}, metric, 0, None])
             alerts = [a for a in alerts if a.alert_type.startswith('speedLimitDataLost/')]
             self.assertEqual(len(alerts), 1)
@@ -269,3 +282,63 @@ class TestLossHoldNotification(unittest.TestCase):
     filename, play_count, _volume = mapping[events.AudibleAlertSP.promptSingleLow]
     self.assertEqual(filename, 'prompt_single_low.wav')
     self.assertEqual(play_count, 1)
+
+  def test_fault_holds_previous_target_not_stored_selection_and_notifies_once(self):
+    from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import assist_safety
+    for component in ('resolver', 'sla', 'ceiling'):
+      r = self.rig()
+      obj, method = (assist_safety, 'target_ceiling') if component == 'ceiling' else (getattr(r.planner, component), 'update')
+      with mock.patch.object(obj, method, side_effect=RuntimeError('fault regression')):
+        for frame in range(60):
+          target, notify = self.step(r)
+          self.assertAlmostEqual(target, 74.75)
+          self.assertEqual(notify, frame == 0)
+        r.tick()
+        self.assertEqual(r.planner.update_targets(r.sm, 50 * MPH, 0., 0.)[0], 0.)
+      r.freeze()
+      for _ in range(60):
+        target, notify = self.step(r)
+        self.assertAlmostEqual(target, 74.75)
+        self.assertFalse(notify)
+      self.assertAlmostEqual(r.drive(DT_MDL, 50, 31.)[1], 31.)
+      r.doCleanups()
+
+  def test_car_limit_lowers_previous_target_without_stored_selection_cap(self):
+    from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy
+    r = self.rig()
+    r.freeze()
+    r.planner.resolver.policy = int(Policy.car_state_only)
+    r.planner.resolver.params.put('SpeedLimitPolicy', int(Policy.car_state_only))
+    for limit, target in ((65., 74.75), (55., 63.25), (75., 63.25)):
+      r.sm['carStateSP'].speedLimit = limit * MPH
+      self.assertAlmostEqual(r.drive(STEP, 50)[1], target)
+
+  def test_outage_reengagement_uses_current_cruise_until_qualification_or_driver_choice(self):
+    for finish in ('fresh', 'driver'):
+      r = self.rig()
+      r.freeze()
+      r.drive(3., 65)
+      r.drive(DT_MDL, 65, engaged=False)
+      self.assertIsNone(r.planner.fresh_limit.last_target)
+      r.sm['carState'].vEgoCluster = 65 * MPH
+      for _ in range(100):
+        self.assertAlmostEqual(r.drive(DT_MDL, 64)[1], 65.)
+      # Do not track subsequent ego speed while waiting for data.
+      r.sm['carState'].vEgoCluster = 45 * MPH
+      self.assertAlmostEqual(r.drive(DT_MDL, 45)[1], 65.)
+      r.tick()
+      self.assertEqual(r.planner.update_targets(r.sm, 45 * MPH, 0., 0.)[0], 0.)
+      if finish == 'fresh':
+        r.mapd_publishing = True
+        for _ in range(40):
+          self.assertAlmostEqual(r.drive(DT_MDL, 45)[1], 65.)
+        self.assertAlmostEqual(r.drive(DT_MDL, 45)[1], 74.75)
+      else:
+        self.assertAlmostEqual(r.drive(DT_MDL, 45, 31.)[1], 31.)
+      r.doCleanups()
+
+  def test_loss_alert_does_not_construct_params_in_callback(self):
+    sm: Any = {'longitudinalPlanSP': SimpleNamespace(speedLimit=SimpleNamespace(assist=SimpleNamespace(heldTarget=65 * MPH)))}
+    with mock.patch.object(events, 'Params', side_effect=AssertionError('Params constructed in callback')):
+      alert = events.speed_limit_data_lost_alert(None, None, sm, False, 0, None)
+    self.assertIn('65 mph', alert.alert_text_1)

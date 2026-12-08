@@ -79,20 +79,26 @@ mapd_manager remains subject to process-health monitoring: genuine process death
   planner constraints still limit speed throughout the hold.
 - **Data-loss notification.** A sustained outage past two seconds produces one on-screen
   "Speed limit data lost, holding <N>" alert and a gentle single chime. The speed uses the
-  current display units. Brief dropouts stay silent, including the returning candidate's
-  requalification period. A new loss can notify again after a fresh limit qualifies.
+  current display units. No alert occurs before grace expiry. Returning but unqualified
+  data cannot postpone notification: even a brief dropout can notify at the fixed deadline
+  if the returning candidate has not yet completed its hold. A new loss can notify again after a fresh limit qualifies.
   **Speed Limit Data Loss Chime** (`SpeedLimitAssistLossChime`) defaults to On and can be
   changed in the existing SLA panel or parked-only sunnylink settings. Off suppresses only
   the sound; the visual alert still appears.
 - **Disengagement is terminal for the applied limit.** No applied value, grace, or retained loss cap survives
   longitudinal disengagement. On re-engagement, a candidate can apply only if it is current
   then and has already completed the hold; candidate observation can continue while off.
+  Until qualification, use the current cluster speed captured at engagement, with the normal
+  Rivian 20–85 mph set-speed bounds. Later ego-speed changes do not move that baseline.
 - **Car-sourced limits only lower.** A car-state limit cannot raise the target above the
-  selected speed because current CAN reception does not prove a fresh sign observation.
+  existing target because current CAN reception does not prove a fresh sign observation.
   After its normal hold, a car limit can only tighten the retained target:
-  min(selection, car target, retained target). A higher car limit cannot release that cap;
+  min(car target, retained target), using the engagement baseline if nothing was previously applied. A higher car limit cannot release that cap;
   a qualified map limit or manual change can. This also prevents a car-source transition
   from accelerating during loss. This fork does not establish a usable Rivian camera-limit feed.
+- **Contained SLA faults retain the previous target.** A fault cannot substitute a stale stored
+  selection. It emits the same once-per-loss alert; forced zero, driver changes, and lead braking
+  still win. Fresh qualification is required to resume automatic map following.
 - **Engagement is not a speed choice.** The engaging stalk tap and selection drift while disengaged do not arm a manual
   override. Resume restoration is ignored when its button event or accumulated release
   toggle accompanies the selection change in the same planner frame. Tests cover restoration
@@ -168,8 +174,8 @@ The new nested struct has the following ordinals (speeds in m/s, durations in se
 | appliedLimit | 8 | Currently applied raw limit; 0 after grace expires or while none is applied. |
 | appliedSource | 9 | Existing Source enum: none=0, car=1, map=2. |
 | lossGrace | 10 | An applied limit is being retained within its fixed grace. |
-| lossCap | 11 | No applied limit remains, but a retained lowering-only cap exists. |
-| cappedValue | 12 | min(selection, retained target); 0 without retention. |
+| lossCap | 11 | Legacy name: no applied limit remains, but a retained target hold exists. |
+| cappedValue | 12 | Legacy name: held target in m/s, without a stored-selection cap or slew; 0 without retention. |
 | manualLock | 13 | A genuine already-engaged driver choice blocks automatic re-arm. |
 | intent | 14 | none=0, engagementIgnored=1, resumeIgnored=2, buttonOverride=3, selectionOverride=4. Override reason persists while locked. |
 | candidateLimit | 15 | Current candidate's raw limit, 0 without a candidate. |

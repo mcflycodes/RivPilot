@@ -26,6 +26,7 @@ EventNameSP = custom.OnroadEventSP.EventName
 EVENT_NAME_SP = {v: k for k, v in EventNameSP.schema.enumerants.items()}
 
 IS_MICI = HARDWARE.get_device_type() == 'mici'
+PARAMS = Params()
 
 
 def speed_limit_adjust_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
@@ -42,7 +43,7 @@ def speed_limit_adjust_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.
 def speed_limit_data_lost_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
   target = sm['longitudinalPlanSP'].speedLimit.assist.heldTarget
   speed = round(target * (CV.MS_TO_KPH if metric else CV.MS_TO_MPH))
-  chime = Params().get("SpeedLimitAssistLossChime", return_default=True)
+  chime = PARAMS.get("SpeedLimitAssistLossChime", return_default=True)
   return Alert(
     f'Speed limit data lost, holding {speed} {"km/h" if metric else "mph"}',
     "", AlertStatus.normal, AlertSize.small, Priority.LOW, VisualAlert.none,

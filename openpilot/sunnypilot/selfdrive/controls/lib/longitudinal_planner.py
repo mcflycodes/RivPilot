@@ -81,7 +81,7 @@ class LongitudinalPlannerSP:
       curve_v, curve_a = self.scc.governor.output_v_target, min(curve_a, 0.0)
 
     targets = {
-      # device-patch sla-follows / sla-loss: qualified map targets may raise; after grace retain only a cap.
+      # device-patch sla-follows / sla-loss: qualified map targets may raise; after grace hold the applied target.
       # The fork module honors SLA's manual/disabled state and forced zero before other sources arbitrate.
       LongitudinalPlanSource.cruise: (cruise_target, a_ego),
       LongitudinalPlanSource.sccVision: (self.scc.vision.output_v_target, self.scc.vision.output_a_target),
@@ -191,7 +191,8 @@ class LongitudinalPlannerSP:
     assist.active = bool(self.sla.is_active)
     assist.vTarget = float(getattr(self.sla, "reported_v_target", self.sla.output_v_target))  # device-patch sla-safety
     assist.aTarget = float(self.sla.output_a_target)
-    assist.heldTarget = float(self.fresh_limit.last_target or 0.) if self.sla.is_active and self.fresh_limit.applied is None else 0.
+    assist.heldTarget = (float(self.fresh_limit.last_target or 0.)
+                         if (self.sla.is_active or self.fresh_limit.faulted) and self.fresh_limit.applied is None else 0.)
     shadow.publish(self, assist)  # device-patch sla-shadow: publication faults cannot escape
 
     # E2E Alerts

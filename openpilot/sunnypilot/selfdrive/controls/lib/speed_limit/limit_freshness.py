@@ -26,7 +26,7 @@ MAX_MESSAGE_AGE. A stand-in that cannot answer (no liveness, no GPS service, no 
 not live: fail closed.
 
 FreshLimit decides, on top of that, which limit SLA is given (the applied limit) and whether it may
-raise the cruise target above the driver's selection (sla-follows). Map data glitches both ways, so
+raise the cruise target above its previously authorized target (sla-follows). Map data glitches both ways, so
 both directions are debounced the same (the owner's decision, 2026-12-07): a candidate, the (source, value) current
 now, is applied only once it has been current without a break for HOLD, whether it is higher or lower
 than the limit applied before, which SLA keeps until then. A value or source change, or a frame
@@ -40,8 +40,8 @@ candidate that completes a full HOLD replaces the applied limit, deadline and al
 has no current limit. cruise_target holds the last applied target unchanged until a qualified map
 limit replaces it, a driver speed choice clears it, or disengagement/disable clears it. Stored selections
 are not new driver choices. Car qualification remains lowering-only. Other planner constraints and
-forced slowdown still win. A sustained loss beyond GRACE triggers one notification. Short outages
-that recover before GRACE stay silent, including while the returning candidate finishes its hold.
+forced slowdown still win. Expiry of the fixed grace triggers one notification, even if unqualified fresh frames keep
+arriving. Before grace expires there is no loss alert. Fault retention also triggers that notification.
 
 While longitudinal control is off nothing is applied or held, whatever happened before: the off path
 is terminal for the applied limit, its target and may_raise. The candidate keeps being observed, so
@@ -52,7 +52,7 @@ disengagement. A limit that is not current is never a candidate, so a stale valu
 Only a map limit may raise the target. A car-sourced limit (carStateSP) can only lower: the car message
 is fresh whenever the car's CAN is, while the sign reading inside it may be seconds old (parsers keep
 the last sign frame for their timeout), so its freshness proves nothing about the limit; a cap below the
-selection costs little if stale, a raise above it does not. The car limit takes the same hold and grace.
+existing target can only slow the vehicle; it cannot authorize a raise. The car limit takes the same hold and grace.
 
 Two seconds is two consecutive 1 Hz bridge messages agreeing on the limit. The planner's own forced
 slowdown (v_cruise 0), the driver's set-speed changes and disengagement act on the frame they happen,
@@ -148,7 +148,8 @@ class FreshLimit:
     self.may_raise = False
     self.faulted = False
     self.last_target: float | None = None
-    self.last_fresh_seen: float | None = None
+    self.engagement_target: float | None = None
+    self.loss_pending = False
     self.loss_notified = False
     self.selection_prev = None
     self.manual_since = None
@@ -173,18 +174,16 @@ class FreshLimit:
     self.observed_at = now  # Read-only shadow provenance; the live decision still uses its original clock read.
     current_limit = current_speed_limit(sm, resolver, now)
     current = (getattr(resolver, "source", None), current_limit) if current_limit > 0. else None
-    if current is not None:
-      self.last_fresh_seen = now
     if current != self.candidate:
       self.candidate, self.candidate_since = current, now
     held = current is not None and self.candidate_since is not None and now - self.candidate_since >= HOLD
     if not engaged:
       self.faulted = False
-      self.loss_notified = False
-      self.last_target = None
+      self.loss_notified = self.loss_pending = False
+      self.last_target = self.engagement_target = None
       self.applied = self.deadline = None  # terminal: nothing applied or held outlives a disengagement
     elif held:
-      self.loss_notified = False
+      self.loss_notified = self.loss_pending = False
       self.applied, self.applied_seen, self.deadline = current, now, None
       self.speed_limit_final = float(getattr(resolver, "speed_limit_final_last", 0.))
       self.distance = float(getattr(resolver, "distance", 0.))
@@ -193,6 +192,7 @@ class FreshLimit:
         assert self.applied_seen is not None
         self.deadline = self.applied_seen + GRACE
       if not now <= self.deadline:
+        self.loss_pending = True
         self.applied = self.deadline = None
     if self.applied is None:
       self.speed_limit_final = self.distance = 0.
@@ -203,32 +203,34 @@ class FreshLimit:
   def cruise_target(self, sla, selection: float) -> float:
     """Retain only an actually authorized SLA target, independently of data freshness.
 
-    Map qualification replaces the cap. Car qualification can only tighten it, even when
-    replacing a lost map limit. Inactive/disabled SLA clears it (manual changes win there).
+    Map qualification replaces the held target. Car qualification can only tighten it, even when
+    replacing a lost map limit. Disabling/manual changes clear it; a contained fault retains it while SLA is inactive.
     After grace, hold the last applied target unchanged, regardless of the stored selection.
     A forced zero wins this frame without becoming the retained target.
     """
-    if not sla.is_active:
-      self.loss_notified = False
-      if self.faulted and self.last_target is not None:
-        return min(selection, self.last_target)
-      self.last_target = None
-      return selection
     if selection <= 0.:
       return selection
+    if not sla.is_active:
+      if self.faulted and self.last_target is not None:
+        return self.last_target
+      self.loss_notified = self.loss_pending = False
+      self.last_target = None
+      if not getattr(sla, "enabled", False):
+        self.engagement_target = None
+      return self.engagement_target if self.engagement_target is not None else selection
     if self.applied is not None:
       if self.may_raise:
+        self.engagement_target = None
         self.last_target = sla.output_v_target
         return self.last_target
-      self.last_target = min(selection, sla.output_v_target,
-                             self.last_target if self.last_target is not None else selection)
+      baseline = self.last_target if self.last_target is not None else self.engagement_target
+      self.last_target = min(sla.output_v_target, baseline if baseline is not None else selection)
+      self.engagement_target = None
     return self.last_target if self.last_target is not None else selection
 
   def notify_loss(self) -> bool:
-    """One notification per sustained outage; a short gap followed by requalification is silent."""
-    if (self.applied is None and self.last_target is not None and not self.loss_notified
-        and self.candidate is None and self.last_fresh_seen is not None and self.observed_at is not None
-        and self.observed_at > self.last_fresh_seen + GRACE):
+    """Notify once on grace expiry or a contained fault; flicker cannot renew the deadline."""
+    if self.loss_pending and self.last_target is not None and not self.loss_notified:
       self.loss_notified = True
       return True
     return False
@@ -267,7 +269,7 @@ class FreshLimit:
     if not self.ignore_selection_change and (changed or direct or buttons):
       self.manual_since = now
       self.manual_value = self.last_current
-      self.last_target = None
+      self.last_target = self.engagement_target = None
     elif (self.manual_since is not None and self.candidate is not None and self.candidate_since is not None
           and self.candidate_since > self.manual_since and current != self.manual_value
           and now - self.candidate_since >= HOLD):

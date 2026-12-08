@@ -108,7 +108,7 @@ def car_state(set_speed_mph, engaged=True, now=None):
   }, now=now)
 
 
-def loss_targets(start, selection, count, skipped=0):
+def held_targets(start, count):
   """Expected unchanged target after loss, in rounded mph like targets()."""
   return [round(start, 2)] * count
 
@@ -302,7 +302,7 @@ class TestPlannerCruiseSource(SlaTestCase):
 
   def test_car_sourced_limit_only_lowers(self):
     # a limit read from the car's own signs: its message is fresh whenever CAN is, whatever the sign reading's age
-    for sla_mph, v_cruise_mph, want in ((85.0, 30, 30.), (85.0, 68, 68.), (28.75, 68, 28.75)):
+    for sla_mph, v_cruise_mph, want in ((85.0, 30, 50.), (85.0, 68, 50.), (28.75, 68, 28.75)):
       with self.subTest(sla_mph=sla_mph, v_cruise_mph=v_cruise_mph):
         sla = SimpleNamespace(update=lambda *a: None, is_active=True, output_v_target=sla_mph * MPH, output_a_target=0.)
         planner = make_planner(sla)
@@ -323,6 +323,7 @@ class FreshnessCase(SlaTestCase):
     settings.put("SpeedLimitPolicy", int(Policy.map_data_only))
     self.sla = SpeedLimitAssist(self.CP, self.CP_SP)
     self.sla.params = settings
+    self.sla.enabled = True  # Match construction with the persisted Assist setting.
     self.planner = make_planner(self.sla)
     with mock.patch.object(speed_limit_resolver, "Params", return_value=settings):
       self.planner.resolver = SpeedLimitResolver()
@@ -439,9 +440,9 @@ class TestLossHold(MessageRig):
     self.freeze()
     self.drive(3., 50)
     self.assertEqual(self.drive(DT_MDL, 50, engaged=False)[1], 60.)
-    self.assertEqual(self.targets(100), [60.] * 100)
+    self.assertEqual(self.targets(100), [80.] * 100)
     self.mapd_publishing = True
-    self.assertEqual(self.targets(HOLD_FRAMES), [60.] * HOLD_FRAMES)
+    self.assertEqual(self.targets(HOLD_FRAMES), [80.] * HOLD_FRAMES)
     self.assertAlmostEqual(self.drive(DT_MDL, 50)[1], 51.75)
 
   def test_loss_forced_zero_and_other_lowering_source_win(self):
@@ -810,7 +811,7 @@ class TestLimitFreshness(MessageRig):
     self.sm["liveMapDataSP"].speedLimitValid = True
     self.sm["liveMapDataSP"].speedLimit = 25 * MPH
     # Retain the target through grace expiry until the lower candidate completes its hold.
-    self.assertEqual(self.targets(HOLD_FRAMES), [85.0] * (HOLD_FRAMES - 1) + loss_targets(85., 68., 1), "a lower limit after a gap: the 75 and its grace")
+    self.assertEqual(self.targets(HOLD_FRAMES), [85.0] * (HOLD_FRAMES - 1) + held_targets(85., 1), "a lower limit after a gap: the 75 and its grace")
     self.assertAlmostEqual(self.drive(DT_MDL, 80)[1], 28.75, delta=0.05, msg="the lower limit was not applied after its hold")
 
   def test_a_one_frame_glitch_never_reaches_sla_and_costs_one_frame_at_the_deadline(self):
@@ -827,7 +828,7 @@ class TestLimitFreshness(MessageRig):
         self.assertIn(self.sla.speed_limit_prev, (0., 75 * MPH), "SLA was given the glitch value")
         self.sm["liveMapDataSP"].speedLimit = 75 * MPH
         self.assertEqual(self.targets(GRACE_FRAMES - 1), [85.0] * (GRACE_FRAMES - 1), "the 75 was not kept until its deadline")
-        self.assertEqual(self.targets(1), loss_targets(85., 68., 1), "the deadline was moved by the returning 75")
+        self.assertEqual(self.targets(1), held_targets(85., 1), "the deadline was moved by the returning 75")
         self.assertEqual(self.targets(1), [85.0], "the returning 75 was not applied after its own hold")
         self.assertEqual(self.targets(HOLD_FRAMES), [85.0] * HOLD_FRAMES)
 
@@ -841,7 +842,7 @@ class TestLimitFreshness(MessageRig):
     self.assertEqual(self.targets(HOLD_FRAMES), [85.0] * HOLD_FRAMES)
     self.sm["liveMapDataSP"].speedLimit = 85 * MPH  # on the frame the 25 would have been applied
     held = self.targets(HOLD_FRAMES)
-    self.assertEqual(held, loss_targets(85., 68., HOLD_FRAMES), "a new higher value on the release frame raised the target before its own hold")
+    self.assertEqual(held, held_targets(85., HOLD_FRAMES), "a new higher value on the release frame raised the target before its own hold")
     self.assertAlmostEqual(self.drive(DT_MDL, 80)[1], 85.0, delta=0.05)
     self.sm["liveMapDataSP"].speedLimit = 75 * MPH  # a change while live, no gap: the hold starts over for the new value
     self.assertEqual(self.targets(HOLD_FRAMES), [85.0] * HOLD_FRAMES, "a change while live dipped to the selection")
@@ -853,7 +854,7 @@ class TestLimitFreshness(MessageRig):
     self.planner.resolver.params.put("SpeedLimitPolicy", int(Policy.car_state_only))
     self.planner.resolver.policy = int(Policy.car_state_only)
     self.sm["carStateSP"].speedLimit = 75 * MPH
-    self.check([("car says 75, set 68: SLA active, target stays 68", STEP, 70, None, True, True, 68.),
+    self.check([("car says 75, stored 68: target stays at engagement speed 70", STEP, 70, None, True, True, 70.),
                 ("driver sets 30 by hand: 30 is kept", STEP, 40, 30., True, False, 30.),
                 ("disengaged", STEP, 30, None, False, False, 30.),
                 ("re-engaged at 30 with the car still saying 75: 30 stands", STEP, 30, None, True, True, 30.)])
@@ -881,9 +882,9 @@ class TestLimitFreshness(MessageRig):
       self.sm["liveMapDataSP"].speedLimitValid = True
       seen += self.targets(1)
     self.assertEqual(seen[:GRACE_FRAMES], [85.0] * GRACE_FRAMES, "the 75 was not kept until its deadline")
-    self.assertEqual(seen[GRACE_FRAMES:], loss_targets(85., 68., len(seen) - GRACE_FRAMES), "one-frame recoveries renewed the grace")
+    self.assertEqual(seen[GRACE_FRAMES:], held_targets(85., len(seen) - GRACE_FRAMES), "one-frame recoveries renewed the grace")
     self.assertTrue(self.planner.resolver.speed_limit_last_valid, "the resolver still remembers the limit")
-    self.assertEqual(self.targets(HOLD_FRAMES - 1), loss_targets(85., 68., HOLD_FRAMES - 1, len(seen) - GRACE_FRAMES),
+    self.assertEqual(self.targets(HOLD_FRAMES - 1), held_targets(85., HOLD_FRAMES - 1),
                      "applied again before a full hold")
     self.assertEqual(self.targets(1), [85.0], "a full hold did not apply the limit again")
     # a loss of ten frames: bridged until the deadline, ten frames of retained target, applied again
@@ -892,29 +893,29 @@ class TestLimitFreshness(MessageRig):
     self.sm["liveMapDataSP"].speedLimitValid = True
     kept += self.targets(GRACE_FRAMES - 10)
     self.assertEqual(kept, [85.0] * GRACE_FRAMES, "a ten-frame loss was not bridged")
-    self.assertEqual(self.targets(10), loss_targets(85., 68., 10), "the deadline was moved by the returning limit")
+    self.assertEqual(self.targets(10), held_targets(85., 10), "the deadline was moved by the returning limit")
     self.assertEqual(self.targets(1), [85.0])
     # a loss past the grace: retain the target until the returning limit has had a full hold
     self.sm["liveMapDataSP"].speedLimitValid = False
     self.assertEqual(self.targets(GRACE_FRAMES), [85.0] * GRACE_FRAMES)
-    self.assertEqual(self.targets(5), loss_targets(85., 68., 5), "the applied limit outlived the grace")
+    self.assertEqual(self.targets(5), held_targets(85., 5), "the applied limit outlived the grace")
     self.sm["liveMapDataSP"].speedLimitValid = True
-    self.assertEqual(self.targets(HOLD_FRAMES), loss_targets(85., 68., HOLD_FRAMES, 5), "a limit back before its full hold")
+    self.assertEqual(self.targets(HOLD_FRAMES), held_targets(85., HOLD_FRAMES), "a limit back before its full hold")
     self.assertEqual(self.targets(1), [85.0])
 
   def test_reengaging_never_uses_a_held_limit(self):
     """Selection 68, 75 followed, then lost: the kept 75 does not survive a disengagement, so
-    re-engaging within what would have been its grace sees no limit and the selection stands until
+    re-engaging within what would have been its grace sees no limit and current engagement speed stands until
     the 75 is back for a full hold. Disengaging while the limit is live holds nothing back: the data
     is current, so the re-engaged SLA follows it again after its own guard."""
     self.check([("live 75 limit, set 68: follows 85.0", STEP, 70, None, True, True, 85.0)])
     self.sm["liveMapDataSP"].speedLimitValid = False
     self.assertAlmostEqual(self.drive(DT_MDL, 80)[1], 85.0, delta=0.05, msg="kept for the grace")
     self.assertEqual(self.targets(1, engaged=False), [68.], "disengaged: the driver's selection")
-    self.assertEqual(self.targets(GRACE_FRAMES), [68.] * GRACE_FRAMES, "re-engaged within the grace: a held limit was used")
+    self.assertEqual(self.targets(GRACE_FRAMES), [80.] * GRACE_FRAMES, "re-engaged within the grace: a held limit was used")
     self.assertFalse(self.planner.fresh_limit.may_raise)
     self.sm["liveMapDataSP"].speedLimitValid = True
-    self.assertEqual(self.targets(HOLD_FRAMES)[-1], 68., "a limit back after re-engagement was applied before a full hold")
+    self.assertEqual(self.targets(HOLD_FRAMES)[-1], 80., "a limit back after re-engagement was applied before a full hold")
     self.check([("the 75 back for a full hold: followed again", STEP, 70, None, True, True, 85.0),
                 ("disengaged while the limit is live", 1., 70, None, False, False, 68.),
                 ("re-engaged on the live 75: followed again after SLA's own guard", STEP, 70, None, True, True, 85.0)])
@@ -922,15 +923,15 @@ class TestLimitFreshness(MessageRig):
   def test_disengaging_on_live_data_then_losing_it_on_reengagement_raises_nothing(self):
     """Review off_then_loss: 75 followed, disengaged for a second while the data stays live, then the
     data goes invalid on the first re-engaged frame. The off path is terminal for the applied limit, so
-    nothing is held through the re-engagement and SLA's guard: the selection stands until the 75 is
+    nothing is held through the re-engagement and SLA's guard: current engagement speed stands until the 75 is
     back for a full hold."""
     self.check([("live 75 limit, set 68: follows 85.0", STEP, 70, None, True, True, 85.0)])
     self.assertEqual(self.targets(20, engaged=False), [68.] * 20, "disengaged: the driver's selection")
     self.sm["liveMapDataSP"].speedLimitValid = False
-    self.assertEqual(self.targets(GRACE_FRAMES + 20), [68.] * (GRACE_FRAMES + 20), "a limit applied before the disengagement was used after it")
+    self.assertEqual(self.targets(GRACE_FRAMES + 20), [80.] * (GRACE_FRAMES + 20), "a limit applied before the disengagement was used after it")
     self.assertFalse(self.planner.fresh_limit.may_raise)
     self.sm["liveMapDataSP"].speedLimitValid = True
-    self.assertEqual(self.targets(HOLD_FRAMES), [68.] * HOLD_FRAMES, "applied before a full hold")
+    self.assertEqual(self.targets(HOLD_FRAMES), [80.] * HOLD_FRAMES, "applied before a full hold")
     self.assertEqual(self.targets(1), [85.0])
 
 
@@ -950,7 +951,7 @@ class TestManualPriority(MessageRig):
     self.check([("a later distinct limit, 65: re-arms and follows after its hold", STEP, 30, None, True, True, 74.75)])
 
   def test_a_set_speed_change_on_the_release_frame_wins_over_activation(self):
-    self.assertEqual(self.targets(HOLD_FRAMES, 60), [68.] * HOLD_FRAMES, "the first 75 was applied before its hold")
+    self.assertEqual(self.targets(HOLD_FRAMES, 60), [60.] * HOLD_FRAMES, "the first 75 was applied before its hold")
     self.assertNotIn(self.sla.state, ACTIVE_STATES)
     self.check([("driver sets 30 on the frame the first 75 applies: 30, not 85.0", DT_MDL, 60, 30., True, False, 30.),
                 ("the 75 is the limit SLA was given: 30 stands", STEP, 30, None, True, False, 30.)])
@@ -1265,7 +1266,7 @@ class TestMapSolutionFreshness(FreshnessCase):
     """Review layered_age and delivery_delay at the edges: a write just after a bridge observation, the
     bridge publishing at 1 Hz and a last time a frame inside its window, that last message delivered to
     the planner after a delay (0 to 1 s), the bridge then silent while the planner's GPS stays healthy.
-    The target starts decaying by END_TO_END_BUDGET after the write whatever the delay: the expiry
+    Raise authority ends by END_TO_END_BUDGET after the write whatever the delay: the expiry
     (2.5 s dated at the bridge) travels in the message, and the grace (2 s) counts from a frame at or
     before it. Measured from the write the test itself made."""
     last_raised = {}

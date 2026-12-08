@@ -72,6 +72,7 @@ class Shadow:
       "mayRaise": bool(fresh.may_raise), "appliedLimit": float(fresh.applied[1]) if fresh.applied else 0.,
       "appliedSource": int(fresh.applied[0]) if fresh.applied else 0,
       "lossGrace": fresh.deadline is not None and fresh.applied is not None,
+      # Wire names are retained for compatibility: lossCap/cappedValue describe a target hold.
       "lossCap": fresh.applied is None and fresh.last_target is not None,
       "cappedValue": float(fresh.last_target) if fresh.last_target is not None else 0.,
       "manualLock": fresh.manual_since is not None, "intent": self.intent,
