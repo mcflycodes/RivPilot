@@ -573,7 +573,7 @@ class TestSafetyBoundary(MessageRig):
           self.sm["carStateSP"].speedLimit = value
           self.assertTrue(0. <= self.drive(STEP, 50)[1] <= 85.)
           self.sm["carState"].vCruiseCluster = value
-          target, _ = self.planner.update_targets(self.sm, 50 * MPH, 0., float("nan"))
+          target, _ = self.planner.update_targets(self.sm, 50 * MPH, 0., value)
           self.assertEqual(target, 0.)
 
   def test_internal_errors_fail_closed_and_dm_wins(self):
