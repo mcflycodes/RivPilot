@@ -49,8 +49,9 @@ def inactive(sla):
   sla.output_a_target = 0.
 
 
-def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override):
+def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override, now=None, intent_now=None):
   """One exception boundary around resolver, qualification, SLA and loss-cap application."""
+  planner.sla_update_faulted = False  # Per-frame observation, independent of control recovery state.
   selection = max(0., finite(v_cruise))
   previous = planner.fresh_limit.last_target
   try:
@@ -65,8 +66,8 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override):
       sla.reported_v_target = sla.output_v_target
       return selection
     fresh = planner.fresh_limit
-    limit = fresh.update(sm, planner.resolver, engaged)
-    manual = fresh.driver_override(sm, cluster, engaged)
+    limit = fresh.update(sm, planner.resolver, engaged, now=now)
+    manual = fresh.driver_override(sm, cluster, engaged, now=intent_now)
     sla.rivpilot_ignore_selection_change = fresh.ignore_selection_change
     if fresh.rearmed or (fresh.faulted and fresh.applied is not None and not manual):
       sla.state = State.pending
@@ -87,14 +88,15 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override):
     return min(target_ceiling(), target) if sla.is_active else target
   except Exception as error:
     # Never let a failed limit subsystem take MPC lead braking or DM slowdown out with plannerd.
-    log_exception(planner, "Speed Limit Assist failed closed", error)
+    planner.sla_update_faulted = True
+    log_exception(planner, getattr(planner, "sla_fault_context", "Speed Limit Assist failed closed"), error)
     inactive(planner.sla)
     planner.fresh_limit.last_target = previous
     planner.fresh_limit.faulted = True
     planner.fresh_limit.applied = planner.fresh_limit.deadline = None
     planner.fresh_limit.candidate = planner.fresh_limit.candidate_since = None
     try:
-      if planner.fresh_limit.driver_override(sm, cluster, engaged) or not engaged:
+      if planner.fresh_limit.driver_override(sm, cluster, engaged, now=intent_now) or not engaged:
         previous = planner.fresh_limit.last_target = None
         planner.fresh_limit.faulted = False
     except Exception:

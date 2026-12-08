@@ -154,6 +154,8 @@ class FreshLimit:
     self.release_toggle = 0
     self.engaged_prev = False
     self.ignore_selection_change = False
+    self.observed_at = None
+    self.intent_observed_at = None
 
   def __set_name__(self, _owner, name):
     self.name = name
@@ -165,6 +167,7 @@ class FreshLimit:
 
   def update(self, sm, resolver, engaged: bool, now: float | None = None) -> float:
     now = time.monotonic() if now is None else now
+    self.observed_at = now  # Read-only shadow provenance; the live decision still uses its original clock read.
     current_limit = current_speed_limit(sm, resolver, now)
     current = (getattr(resolver, "source", None), current_limit) if current_limit > 0. else None
     if current != self.candidate:
@@ -212,10 +215,11 @@ class FreshLimit:
                              self.last_target if self.last_target is not None else selection)
     return min(selection, self.last_target) if self.last_target is not None else selection
 
-  def driver_override(self, sm, selection, engaged):
+  def driver_override(self, sm, selection, engaged, now=None):
     """Block candidates present before the action, including unreleased ones and the guard."""
     from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_safety import BUTTONS, BUTTON_MASK, RESUME_BUTTON
-    now = time.monotonic()
+    now = time.monotonic() if now is None else now
+    self.intent_observed_at = now
     self.rearmed = False
     current = self.candidate[1] if self.candidate is not None else None
     if current is not None:

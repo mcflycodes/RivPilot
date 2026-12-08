@@ -54,8 +54,8 @@ class SpeedLimitAssist:
   a_ego: float
   v_offset: float
 
-  def __init__(self, CP: car.CarParams, CP_SP: custom.CarParamsSP):
-    self.params = Params()
+  def __init__(self, CP: car.CarParams, CP_SP: custom.CarParamsSP, params=None):
+    self.params = Params() if params is None else params  # device-patch sla-shadow: read-only settings for the isolated observer
     self.CP = CP
     self.CP_SP = CP_SP
     self.frame = -1
