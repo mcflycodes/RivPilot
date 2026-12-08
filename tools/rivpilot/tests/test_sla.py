@@ -16,6 +16,7 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 from . import host_env
@@ -74,6 +75,8 @@ def make_planner(sla):
   planner = longitudinal_planner.LongitudinalPlannerSP.__new__(longitudinal_planner.LongitudinalPlannerSP)
   planner.events_sp = EventsSP()
   planner.sla = sla
+  if not hasattr(sla, "rivpilot_supported"):
+    sla.rivpilot_supported = True
   planner.mpc = SimpleNamespace()
   planner.resolver = SimpleNamespace(update=lambda *a: None, speed_limit=0., speed_limit_final_last=0., source=LimitSource.map,
                                      speed_limit_valid=True, speed_limit_last_valid=True, distance=0., _gps_location_service="gpsLocation")
@@ -191,7 +194,7 @@ class TestFollowsTheLimit(SlaTestCase):
       # (what, seconds, limit, v_ego, set by hand, want active, want target mph)
       ("engaged in a 25 zone with set speed 68: follows the limit, no button press", STEP, 25, 30, None, True, 28.75),
       ("25 -> 35 under 50 mph: changes by itself (sla-all-speeds)", STEP, 35, 28, None, True, 40.25),
-      ("35 -> 75: target above the 68 set speed (sla-follows)", STEP, 75, 40, None, True, 86.25),
+      ("35 -> 75: target above the 68 set speed (sla-follows)", STEP, 75, 40, None, True, 85.0),
       ("75 -> 45", STEP, 45, 80, None, True, 51.75),
       ("driver sets 60 by hand: 60 is kept", STEP, 45, 50, 60., False, 60.),
       ("next limit change 45 -> 55: follows again (sla-rearm)", STEP, 55, 58, None, True, 63.25),
@@ -210,7 +213,7 @@ class TestFollowsTheLimit(SlaTestCase):
   def test_lost_limit_does_not_rearm_after_manual_set_speed(self):
     self.check([
       # (what, seconds, limit, v_ego, set by hand, engaged, want active, want target mph)
-      ("75 zone, set 68: follows 86.25", STEP, 75, 70, None, True, True, 86.25),
+      ("75 zone, set 68: follows 85.0", STEP, 75, 70, None, True, True, 85.0),
       ("driver sets 30 by hand: 30 is kept", STEP, 75, 40, 30., True, False, 30.),
       ("map data expires: the remembered 75 does not re-arm, 30 stands", STEP, 0, 30, None, True, False, 30.),
       ("the same 75 comes back: still not a new limit, 30 stands", STEP, 75, 30, None, True, False, 30.),
@@ -219,19 +222,19 @@ class TestFollowsTheLimit(SlaTestCase):
 
   def test_lost_limit_does_not_activate_on_reengagement(self):
     self.check([
-      ("75 zone, set 68: follows 86.25", STEP, 75, 70, None, True, True, 86.25),
+      ("75 zone, set 68: follows 85.0", STEP, 75, 70, None, True, True, 85.0),
       ("driver sets 30 by hand: 30 is kept", STEP, 75, 40, 30., True, False, 30.),
       ("map data expires", STEP, 0, 30, None, True, False, 30.),
       ("disengaged", STEP, 0, 30, None, False, False, 30.),
       ("re-engaged at 30 with only a remembered limit: no activation, 30 stands", STEP, 0, 30, None, True, False, 30.),
-      ("a limit held now, 75: SLA may follow it again", STEP, 75, 30, None, True, True, 86.25),
+      ("a limit held now, 75: SLA may follow it again", STEP, 75, 30, None, True, True, 85.0),
     ])
 
   def test_limit_held_now_is_followed_and_a_lost_one_is_not(self):
     self.check([
-      ("75 zone, set 68: follows 86.25", STEP, 75, 70, None, True, True, 86.25),
+      ("75 zone, set 68: follows 85.0", STEP, 75, 70, None, True, True, 85.0),
       ("map data expires while following: back to the driver's 68", STEP, 0, 80, None, True, True, 68.),
-      ("map data returns with 75: follows again", STEP, 75, 70, None, True, True, 86.25),
+      ("map data returns with 75: follows again", STEP, 75, 70, None, True, True, 85.0),
     ])
 
 
@@ -250,22 +253,22 @@ class TestPlannerCruiseSource(SlaTestCase):
     return planner.source, v_target / MPH
 
   def test_active_sla_above_set_speed_wins(self):
-    source, target = self.plan(active=True, sla_mph=86.25, v_cruise_mph=68)
+    source, target = self.plan(active=True, sla_mph=85.0, v_cruise_mph=68)
     self.assertEqual(source, PlanSource.cruise)
-    self.assertAlmostEqual(target, 86.25, delta=1e-6)
+    self.assertAlmostEqual(target, 85.0, delta=1e-6)
 
   def test_forced_slowdown_still_wins(self):
     # driver monitoring's forced slowdown sets v_cruise to 0; SLA must not override it
-    _source, target = self.plan(active=True, sla_mph=86.25, v_cruise_mph=0)
+    _source, target = self.plan(active=True, sla_mph=85.0, v_cruise_mph=0)
     self.assertEqual(target, 0.)
 
   def test_inactive_sla_keeps_set_speed(self):
-    _source, target = self.plan(active=False, sla_mph=86.25, v_cruise_mph=68)
+    _source, target = self.plan(active=False, sla_mph=85.0, v_cruise_mph=68)
     self.assertAlmostEqual(target, 68., delta=1e-6)
 
   def test_remembered_limit_does_not_override_set_speed(self):
     # sla-fresh: SLA still active on a limit the resolver only remembers; the driver's 30 stands
-    _source, target = self.plan(active=True, sla_mph=86.25, v_cruise_mph=30, limit_now=False)
+    _source, target = self.plan(active=True, sla_mph=85.0, v_cruise_mph=30, limit_now=False)
     self.assertAlmostEqual(target, 30., delta=1e-6)
 
   def frames(self, planner, v_cruise_mph, count):
@@ -277,11 +280,11 @@ class TestPlannerCruiseSource(SlaTestCase):
 
   def test_raising_waits_for_the_hold(self):
     # a limit held now may raise the target only once the same limit has been current for the hold
-    sla = SimpleNamespace(update=lambda *a: None, is_active=True, output_v_target=86.25 * MPH, output_a_target=0.)
+    sla = SimpleNamespace(update=lambda *a: None, is_active=True, output_v_target=85.0 * MPH, output_a_target=0.)
     planner = make_planner(sla)
     planner.resolver.speed_limit = 75 * MPH
     self.assertEqual(self.frames(planner, 68, HOLD_FRAMES), [68.] * HOLD_FRAMES, "raised before the hold had passed")
-    self.assertEqual(self.frames(planner, 68, 1), [86.25])
+    self.assertEqual(self.frames(planner, 68, 1), [85.0])
 
   def test_sla_target_below_the_selection_wins_through_its_own_source(self):
     # SLA's target below the selection wins the planner's min through the speedLimitAssist source as stock (the
@@ -294,7 +297,7 @@ class TestPlannerCruiseSource(SlaTestCase):
 
   def test_car_sourced_limit_only_lowers(self):
     # a limit read from the car's own signs: its message is fresh whenever CAN is, whatever the sign reading's age
-    for sla_mph, v_cruise_mph, want in ((86.25, 30, 30.), (86.25, 68, 68.), (28.75, 68, 28.75)):
+    for sla_mph, v_cruise_mph, want in ((85.0, 30, 30.), (85.0, 68, 68.), (28.75, 68, 28.75)):
       with self.subTest(sla_mph=sla_mph, v_cruise_mph=v_cruise_mph):
         sla = SimpleNamespace(update=lambda *a: None, is_active=True, output_v_target=sla_mph * MPH, output_a_target=0.)
         planner = make_planner(sla)
@@ -383,6 +386,243 @@ class MessageRig(FreshnessCase):
     self.mapd_publishing = False
     self.sm.alive["liveMapDataSP"] = self.sm.valid["liveMapDataSP"] = False
 
+class TestLossHold(MessageRig):
+  def acquire(self, selection=60.):
+    self.set_speed = selection
+    self.sm["liveMapDataSP"].speedLimit = 45 * MPH
+    self.assertAlmostEqual(self.drive(STEP, 50)[1], 51.75, delta=0.01)
+
+  def test_loss_example_and_minutes_without_renewal(self):
+    self.acquire()
+    self.freeze()
+    self.assertEqual(self.targets(GRACE_FRAMES), [51.75] * GRACE_FRAMES)
+    self.assertEqual(self.targets(2400), [51.75] * 2400)
+    self.assertEqual(self.planner.fresh_limit.speed_limit, 0.)
+    self.assertFalse(self.planner.fresh_limit.may_raise)
+
+  def test_loss_below_held_target_and_frozen_data(self):
+    self.acquire(30.)
+    self.mapd_publishing = False  # frozen valid message ages out
+    self.drive(10., 50)
+    self.assertEqual(self.targets(2400), [30.] * 2400)
+
+  def test_loss_fresh_higher_and_lower_complete_hold(self):
+    self.acquire()
+    for limit in (75., 25.):
+      self.freeze()
+      expected = min(60., self.drive(3., 50)[1])
+      self.sm["liveMapDataSP"].speedLimit = limit * MPH
+      self.mapd_publishing = True
+      self.assertEqual(self.targets(HOLD_FRAMES), [round(expected, 2)] * HOLD_FRAMES)
+      self.assertAlmostEqual(self.drive(DT_MDL, 50)[1], min(85., limit * 1.15), delta=0.01)
+
+  def test_loss_manual_plus_and_minus_and_same_limit_block(self):
+    self.acquire()
+    for selection in (61., 59.):
+      self.freeze()
+      self.drive(3., 50)
+      self.assertAlmostEqual(self.drive(DT_MDL, 50, selection)[1], selection)
+      self.mapd_publishing = True
+      self.assertEqual(self.targets(100), [selection] * 100)
+    self.sm["liveMapDataSP"].speedLimit = 55 * MPH
+    self.assertAlmostEqual(self.drive(STEP, 50)[1], 63.25)
+
+  def test_loss_disengage_clears_and_reengage_waits(self):
+    self.acquire()
+    self.freeze()
+    self.drive(3., 50)
+    self.assertEqual(self.drive(DT_MDL, 50, engaged=False)[1], 60.)
+    self.assertEqual(self.targets(100), [60.] * 100)
+    self.mapd_publishing = True
+    self.assertEqual(self.targets(HOLD_FRAMES), [60.] * HOLD_FRAMES)
+    self.assertAlmostEqual(self.drive(DT_MDL, 50)[1], 51.75)
+
+  def test_loss_forced_zero_and_other_lowering_source_win(self):
+    self.acquire()
+    self.freeze()
+    self.drive(3., 50)
+    self.tick()
+    target, _ = self.planner.update_targets(self.sm, 50 * MPH, 0., 0.)
+    self.assertEqual(target, 0.)
+    self.assertEqual(self.targets(1), [51.75])
+    self.planner.scc.vision.output_v_target = 20 * MPH
+    self.assertEqual(self.targets(1), [20.])
+    self.planner.scc.vision.output_v_target = UNCONSTRAINED
+    self.assertEqual(self.targets(1), [51.75])
+
+  def test_loss_disable_clears_retention(self):
+    self.acquire()
+    self.freeze()
+    self.drive(3., 50)
+    self.sla.params.put("SpeedLimitMode", int(Mode.off))
+    self.sla.frame = 0
+    self.assertEqual(self.targets(1), [60.])
+    self.assertIsNone(self.planner.fresh_limit.last_target)
+
+
+
+class TestSafetyBoundary(MessageRig):
+  def limit(self, value):
+    self.sm["liveMapDataSP"].speedLimit = value * MPH
+
+  def test_manual_during_disabled_guard_and_pending_candidates(self):
+    for warm, delay in ((False, 0.2), (False, 0.5), (True, 1.0)):
+      with self.subTest(warm=warm, delay=delay):
+        self.setUp()
+        try:
+          if warm:
+            self.limit(55)
+            self.drive(STEP, 50)
+          else:
+            self.drive(STEP, 50, engaged=False)
+          self.limit(75)
+          self.drive(delay, 50)
+          self.assertEqual(self.drive(DT_MDL, 50, 30.)[1], 30.)
+          self.assertEqual(self.targets(100), [30.] * 100)
+          self.freeze()
+          self.drive(3., 50)
+          self.mapd_publishing = True
+          self.assertEqual(self.targets(100), [30.] * 100)
+          self.limit(65)
+          self.assertAlmostEqual(self.drive(STEP, 50)[1], 74.75)
+        finally:
+          self.doCleanups()
+
+  def test_manual_initial_candidate_and_unit_rounding(self):
+    self.drive(1., 50)
+    # 49 -> 48 km/h both round to 30 mph in the old imperial calculation.
+    self.set_speed = 49 * CV.KPH_TO_MS / MPH
+    self.drive(DT_MDL, 50)
+    selected = 48 * CV.KPH_TO_MS / MPH
+    self.assertAlmostEqual(self.drive(DT_MDL, 50, selected)[1], selected)
+    self.assertEqual(self.targets(100), [round(selected, 2)] * 100)
+
+  def test_button_intent_at_bounds_and_release_toggle(self):
+    Button = speed_limit_assist.ButtonType
+    for selection, limit, button in ((20., 75., Button.decelCruise), (85., 25., Button.accelCruise)):
+      with self.subTest(selection=selection):
+        self.drive(DT_MDL, 50, engaged=False)
+        self.set_speed = selection
+        self.limit(limit)
+        self.drive(STEP, 50)
+        self.sm["carState"].buttonEvents = [SimpleNamespace(type=button, pressed=True)]
+        self.assertAlmostEqual(self.drive(DT_MDL, 50)[1], selection)
+        self.sm["carState"].buttonEvents = []
+        self.assertEqual(self.targets(100), [selection] * 100)
+    self.drive(DT_MDL, 50, engaged=False)
+    self.limit(75)
+    self.drive(STEP, 50, 30.)
+    # No event survives in the model-frame carState; selfdrived retained the release.
+    self.sm["selfdriveStateSP"] = SimpleNamespace(buttonsPressed=0, buttonsReleaseToggle=1 << int(Button.resumeCruise))
+    self.assertEqual(self.targets(100), [30.] * 100)
+
+  def test_decoded_rivian_wheel_and_stalk_actions_are_published(self):
+    from opendbc.car import Bus, structs
+    from opendbc.sunnypilot.car.rivian.carstate_ext import CarStateExt
+    from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
+    parsers: Any = {
+      Bus.pt: SimpleNamespace(vl={"VDM_AdasSts": {"VDM_UserAdasRequest": 0}}),
+      Bus.adas: SimpleNamespace(vl={"Cluster": {"Cluster_Unit": 1}}),
+      Bus.alt: SimpleNamespace(vl={"WheelButtons_Fwd": {
+        "RightButton_Scroll": 255, "RightButton_LeftClick": 0, "RightButton_RightClick": 0}}),
+    }
+    self.CP_SP.flags = 0
+    with mock.patch("openpilot.common.params.Params", host_env.MemoryParams):
+      ext = CarStateExt(self.CP, self.CP_SP)
+    ret = structs.CarState()
+    ret.cruiseState.enabled = True
+    tracker = ButtonStateTracker()
+    buttons = parsers[Bus.alt].vl["WheelButtons_Fwd"]
+    for value, field, kind in ((20., "RightButton_LeftClick", speed_limit_assist.ButtonType.decelCruise),
+                                (85., "RightButton_RightClick", speed_limit_assist.ButtonType.accelCruise)):
+      ext.set_speed = value * MPH
+      buttons[field] = 2
+      ret.buttonEvents = ext.update_longitudinal_upgrade(ret, parsers)
+      self.assertAlmostEqual(ret.cruiseState.speed / MPH, value, delta=0.001)
+      self.assertTrue(any(e.type == kind and e.pressed for e in ret.buttonEvents))
+      tracker.update(ret)
+      buttons[field] = 0
+      ret.buttonEvents = ext.update_longitudinal_upgrade(ret, parsers)
+      tracker.update(ret)
+      self.assertTrue(tracker.release_toggle & (1 << int(kind)))
+    ext._resume_enabled = True
+    ext._prev_cruise_enabled = False
+    ext.last_active_set_speed = 35 * MPH
+    parsers[Bus.pt].vl["VDM_AdasSts"]["VDM_UserAdasRequest"] = 4
+    events = []
+    for _ in range(50):
+      events += ext.update_longitudinal_upgrade(ret, parsers)
+    self.assertAlmostEqual(ret.cruiseState.speed / MPH, 35., delta=0.001)
+    self.assertTrue(any(e.type == speed_limit_assist.ButtonType.resumeCruise for e in events))
+
+  def test_warning_and_assist_reject_nonfinite_inputs_and_bad_params(self):
+    for mode in (Mode.warning, Mode.assist):
+      self.sla.params.put("SpeedLimitMode", int(mode))
+      for field, value in (("SpeedLimitOffsetType", 99), ("SpeedLimitPolicy", 99),
+                           ("SpeedLimitValueOffset", 200), ("SpeedLimitValueOffset", "garbage")):
+        with self.subTest(mode=mode, field=field, value=value):
+          self.sla.params.put(field, value)
+          self.sla.frame = self.planner.resolver.frame = 0
+          self.assertLessEqual(self.drive(STEP, 50)[1], 85.)
+          self.assertTrue(0 <= self.planner.resolver.policy <= 4)
+          self.assertTrue(0 <= self.planner.resolver.offset_type <= 2)
+          self.assertTrue(0 <= self.planner.resolver.offset_value <= 30)
+      for value in (float("inf"), float("-inf"), float("nan")):
+        with self.subTest(mode=mode, value=value):
+          self.sm["liveMapDataSP"].speedLimit = value
+          self.sm["carStateSP"].speedLimit = value
+          self.assertTrue(0. <= self.drive(STEP, 50)[1] <= 85.)
+          self.sm["carState"].vCruiseCluster = value
+          target, _ = self.planner.update_targets(self.sm, 50 * MPH, 0., float("nan"))
+          self.assertEqual(target, 0.)
+
+  def test_internal_errors_fail_closed_and_dm_wins(self):
+    self.limit(45)
+    self.drive(STEP, 50, 60.)
+    for method in ("resolver", "sla"):
+      with mock.patch.object(getattr(self.planner, method), "update", side_effect=RuntimeError("injected")):
+        target, _ = self.planner.update_targets(self.sm, 50 * MPH, 0., 60 * MPH)
+        self.assertAlmostEqual(target / MPH, 51.75)
+        self.assertFalse(self.sla.is_active)
+        target, _ = self.planner.update_targets(self.sm, 50 * MPH, 0., 60 * MPH)
+        self.assertAlmostEqual(target / MPH, 51.75)
+        target, _ = self.planner.update_targets(self.sm, 50 * MPH, 0., 0.)
+        self.assertEqual(target, 0.)
+
+  def test_invalid_map_cannot_shadow_lowering_car(self):
+    self.sla.params.put("SpeedLimitPolicy", int(Policy.combined))
+    self.planner.resolver.policy = int(Policy.combined)
+    self.limit(25)
+    self.drive(STEP, 50, 80.)
+    self.freeze()
+    self.sm["carStateSP"].speedLimit = 35 * MPH
+    self.drive(DT_MDL, 50, engaged=False)
+    self.assertAlmostEqual(self.drive(STEP, 50)[1], 40.25, delta=0.01)
+    self.assertEqual(self.planner.resolver.source, LimitSource.car)
+
+  def test_non_pcm_and_other_brands_do_not_auto_confirm_stale_limit(self):
+    from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_safety import supported
+    for brand, pcm in (("toyota", False), ("rivian", False), ("toyota", True)):
+      with self.subTest(brand=brand, pcm=pcm):
+        self.CP.brand, self.CP.pcmCruise = brand, pcm
+        self.sla.pcm_op_long = pcm
+        self.sla.rivpilot_supported = supported(self.CP, self.CP_SP)
+        self.sla.state = AssistState.disabled
+        self.set_speed = 30.
+        self.limit(75)
+        self.drive(DT_MDL, 50, engaged=False)
+        self.freeze()
+        self.jump(600.)
+        self.assertEqual(self.targets(100), [30.] * 100)
+        self.assertNotIn(self.sla.state, ACTIVE_STATES)
+
+  def test_target_ceiling_honors_car_and_model(self):
+    self.limit(85)
+    self.assertAlmostEqual(self.drive(STEP, 50)[1], 85.)
+    with mock.patch("openpilot.selfdrive.car.cruise.V_CRUISE_MAX", 100.):
+      self.assertAlmostEqual(self.drive(DT_MDL, 50)[1], 100. * CV.KPH_TO_MS / MPH)
+
+
 class TestLimitFreshness(MessageRig):
   """sla-fresh at the planner: the map limit counts only while the liveMapDataSP message and the
   planner's GPS are alive, valid and recent; SLA is given a value only once it has been current for the
@@ -391,11 +631,11 @@ class TestLimitFreshness(MessageRig):
   from a monotonic clock)."""
 
   def test_frozen_map_message_never_raises_the_target(self):
-    self.check([("live 75 limit, set 68: follows 86.25", STEP, 70, None, True, True, 86.25),
+    self.check([("live 75 limit, set 68: follows 85.0", STEP, 70, None, True, True, 85.0),
                 ("driver sets 30 by hand: 30 is kept", STEP, 40, 30., True, False, 30.)])
     self.mapd_publishing = False
     self.check([("message 12 s old, flags not yet dropped: upstream still calls it valid, SLA does not re-arm", 12., 30, None, True, False, 30.)])
-    self.assertTrue(self.planner.resolver.speed_limit_valid, "upstream's own age check is inert here (clock mix)")
+    self.assertFalse(self.planner.resolver.speed_limit_valid, "resolver must reject the frozen envelope")
     self.freeze()
     self.check([("message dead: 30 stands", STEP, 30, None, True, False, 30.)])
     self.mapd_publishing = True
@@ -404,61 +644,61 @@ class TestLimitFreshness(MessageRig):
     self.check([("frozen again; disengaged", STEP, 30, None, False, False, 30.),
                 ("re-engaged at 30 on the frozen limit: no activation, 30 stands", STEP, 30, None, True, False, 30.)])
     self.mapd_publishing = True
-    self.check([("mapd back, 75 live: the re-engaged SLA may follow it now", STEP, 30, None, True, True, 86.25),
+    self.check([("mapd back, 75 live: the re-engaged SLA may follow it now", STEP, 30, None, True, True, 85.0),
                 ("driver sets 35 by hand: 35 is kept", STEP, 40, 35., True, False, 35.)])
     self.sm["liveMapDataSP"].speedLimit = 55 * MPH
     self.check([("a new live limit, 55: re-arms and follows", STEP, 35, None, True, True, 63.25)])
 
   def test_live_map_limit_is_followed(self):
-    self.check([("live 75 limit, set 68: follows 86.25", STEP, 70, None, True, True, 86.25)])
+    self.check([("live 75 limit, set 68: follows 85.0", STEP, 70, None, True, True, 85.0)])
     self.sm["liveMapDataSP"].speedLimit = 55 * MPH
-    self.assertEqual(self.targets(HOLD_FRAMES, 70), [86.25] * HOLD_FRAMES, "a lower limit was applied before the hold had passed")
+    self.assertEqual(self.targets(HOLD_FRAMES, 70), [85.0] * HOLD_FRAMES, "a lower limit was applied before the hold had passed")
     self.check([("live limit drops to 55: followed once it has been current for the hold", DT_MDL, 70, None, True, True, 63.25)])
     self.sm["liveMapDataSP"].speedLimitValid = False  # mapd says it has no limit here; the resolver remembers 55
     self.assertEqual(self.targets(GRACE_FRAMES, 60), [63.25] * GRACE_FRAMES, "the applied limit was not kept for the grace")
-    self.check([("no limit past the grace: the driver's 68, not the remembered 63.25", DT_MDL, 60, None, True, True, 68.)])
+    self.check([("no limit past the grace: retain the 63.25 cap below the driver's 68", DT_MDL, 60, None, True, True, 63.25)])
     self.assertTrue(self.planner.resolver.speed_limit_last_valid, "the resolver still remembers the limit")
     self.sm["liveMapDataSP"].speedLimitValid = True
-    self.assertEqual(self.targets(HOLD_FRAMES, 60), [68.] * HOLD_FRAMES, "a limit back after the grace was applied before a full hold")
+    self.assertEqual(self.targets(HOLD_FRAMES, 60), [63.25] * HOLD_FRAMES, "a limit back after the grace was applied before a full hold")
     self.check([("limit back: followed again once it has been current for the hold", DT_MDL, 60, None, True, True, 63.25)])
 
   def test_the_solution_expiry_in_the_message_is_enforced_on_the_planners_clock(self):
     """The bridge fixes the solution's expiry when it reads the file; the planner counts the limit only up to
     it, however fresh the receipt: a message delivered late counts for less, one without an expiry not at all."""
-    self.check([("live 75 limit, set 68: follows 86.25", STEP, 70, None, True, True, 86.25)])
+    self.check([("live 75 limit, set 68: follows 85.0", STEP, 70, None, True, True, 85.0)])
     self.delivery_delay = 1.  # every message arrives a second after its publish: expiry 0.5 s after receipt
-    self.check([("delivered late but every frame: still current, 86.25", STEP, 70, None, True, True, 86.25)])
+    self.check([("delivered late but every frame: still current, 85.0", STEP, 70, None, True, True, 85.0)])
     self.mapd_publishing = False  # the last message stays, received just now, its expiry 0.5 s away
     frames = int(round((EXPIRY_LEAD - self.delivery_delay) / DT_MDL))
-    self.assertEqual(self.targets(frames, 70), [86.25] * frames, "the limit stopped counting before its expiry")
-    self.assertEqual(self.targets(GRACE_FRAMES, 70), [86.25] * GRACE_FRAMES, "the applied limit was not kept for the grace")
+    self.assertEqual(self.targets(frames, 70), [85.0] * frames, "the limit stopped counting before its expiry")
+    self.assertEqual(self.targets(GRACE_FRAMES, 70), [85.0] * GRACE_FRAMES, "the applied limit was not kept for the grace")
     self.check([("past the expiry and the grace, receipt only 2.55 s old: the 1.5 s receipt window would still count it, the expiry does not", DT_MDL, 70,
                  None, True, True, 68.)])
     self.mapd_publishing = True
     self.delivery_delay = EXPIRY_LEAD + DT_MDL  # delivered after its own expiry: never current
     self.check([("messages arriving already expired: never current, 68 stands", STEP, 70, None, True, True, 68.)])
     self.delivery_delay = 0.
-    self.check([("delivered promptly again: follows after the hold", STEP, 70, None, True, True, 86.25)])
+    self.check([("delivered promptly again: follows after the hold", STEP, 70, None, True, True, 85.0)])
     self.mapd_publishing = False
     self.sm["liveMapDataSP"].solutionExpiryMonoTime = 0  # a message without a deadline (an older bridge): not current
     self.sm.recv_time["liveMapDataSP"] = self.now
-    self.assertEqual(self.targets(GRACE_FRAMES, 70), [86.25] * GRACE_FRAMES)
+    self.assertEqual(self.targets(GRACE_FRAMES, 70), [85.0] * GRACE_FRAMES)
     self.check([("no expiry in the message: dropped at the grace though the message is 2 s old and valid", DT_MDL, 70, None, True, True, 68.)])
     del self.sm["liveMapDataSP"].solutionExpiryMonoTime  # an older schema without the field: fail closed
     self.check([("no expiry field at all: nothing counts", STEP, 70, None, True, True, 68.)])
 
   def test_map_limit_needs_the_planners_gps_live(self):
-    self.check([("live 75 limit, GPS with a fix: follows 86.25", STEP, 70, None, True, True, 86.25)])
+    self.check([("live 75 limit, GPS with a fix: follows 85.0", STEP, 70, None, True, True, 85.0)])
     self.gps_alive = False
-    self.assertEqual(self.targets(GRACE_FRAMES, 70), [86.25] * GRACE_FRAMES, "GPS dead: the applied limit was not kept for the grace")
+    self.assertEqual(self.targets(GRACE_FRAMES, 70), [85.0] * GRACE_FRAMES, "GPS dead: the applied limit was not kept for the grace")
     self.check([("GPS message dead past the grace: 68", DT_MDL, 70, None, True, True, 68.),
                 ("still dead", STEP, 70, None, True, True, 68.)])
     self.gps_alive = True
-    self.check([("GPS back: follows again after the hold", STEP, 70, None, True, True, 86.25)])
+    self.check([("GPS back: follows again after the hold", STEP, 70, None, True, True, 85.0)])
     self.sm["gpsLocation"].hasFix = False
     self.check([("GPS alive but without a fix: 68 past the grace", STEP, 70, None, True, True, 68.)])
     self.sm["gpsLocation"].hasFix = True
-    self.check([("fix back: follows again after the hold", STEP, 70, None, True, True, 86.25)])
+    self.check([("fix back: follows again after the hold", STEP, 70, None, True, True, 85.0)])
     self.gps_alive = False
     self.sm.alive["gpsLocation"] = self.sm.valid["gpsLocation"] = True  # flags not dropped yet, message just old
     self.jump(limit_freshness.MAX_GPS_AGE)
@@ -468,18 +708,18 @@ class TestLimitFreshness(MessageRig):
     """Glitchy map data goes both ways (owner, 2026-12-07): selection 68, fresh 75 followed, then a
     fresh 25 is applied only once it has been current for the hold, the 75 kept until then. With a
     one-frame gap before the 25 the same, the gap covered by the grace."""
-    self.check([("live 75 limit, set 68: follows 86.25", STEP, 70, None, True, True, 86.25)])
+    self.check([("live 75 limit, set 68: follows 85.0", STEP, 70, None, True, True, 85.0)])
     self.sm["liveMapDataSP"].speedLimit = 25 * MPH
-    self.assertEqual(self.targets(HOLD_FRAMES), [86.25] * HOLD_FRAMES, "a lower limit was applied before the hold had passed")
+    self.assertEqual(self.targets(HOLD_FRAMES), [85.0] * HOLD_FRAMES, "a lower limit was applied before the hold had passed")
     self.assertAlmostEqual(self.drive(DT_MDL, 80)[1], 28.75, delta=0.05, msg="the lower limit was not applied after the hold")
     self.sm["liveMapDataSP"].speedLimit = 75 * MPH
-    self.check([("back to 75: followed after the hold", STEP, 70, None, True, True, 86.25)])
+    self.check([("back to 75: followed after the hold", STEP, 70, None, True, True, 85.0)])
     self.sm["liveMapDataSP"].speedLimitValid = False
-    self.assertAlmostEqual(self.drive(DT_MDL, 80)[1], 86.25, delta=0.05, msg="a one-frame gap moved the target")
+    self.assertAlmostEqual(self.drive(DT_MDL, 80)[1], 85.0, delta=0.05, msg="a one-frame gap moved the target")
     self.sm["liveMapDataSP"].speedLimitValid = True
     self.sm["liveMapDataSP"].speedLimit = 25 * MPH
     # the 75 is kept while its grace lasts, which ends a frame before the 25's hold does: the selection for that frame
-    self.assertEqual(self.targets(HOLD_FRAMES), [86.25] * (HOLD_FRAMES - 1) + [68.], "a lower limit after a gap: the 75 and its grace")
+    self.assertEqual(self.targets(HOLD_FRAMES), [85.0] * (HOLD_FRAMES - 1) + [68.], "a lower limit after a gap: the 75 and its grace")
     self.assertAlmostEqual(self.drive(DT_MDL, 80)[1], 28.75, delta=0.05, msg="the lower limit was not applied after its hold")
 
   def test_a_one_frame_glitch_never_reaches_sla_and_costs_one_frame_at_the_deadline(self):
@@ -488,33 +728,33 @@ class TestLimitFreshness(MessageRig):
     current; the returning 75 is a new candidate whose hold ends one frame after that deadline, so the
     selection shows for exactly one frame before the 75 applies again (the deadline is fixed; the
     return did not renew it)."""
-    self.check([("live 75 limit, set 68: follows 86.25", STEP, 70, None, True, True, 86.25)])
+    self.check([("live 75 limit, set 68: follows 85.0", STEP, 70, None, True, True, 85.0)])
     for glitch_mph in (25, 85, 0):
       with self.subTest(glitch_mph=glitch_mph):
         self.sm["liveMapDataSP"].speedLimit = glitch_mph * MPH
-        self.assertAlmostEqual(self.drive(DT_MDL, 80)[1], 86.25, delta=0.05, msg="a one-frame glitch moved the target")
+        self.assertAlmostEqual(self.drive(DT_MDL, 80)[1], 85.0, delta=0.05, msg="a one-frame glitch moved the target")
         self.assertIn(self.sla.speed_limit_prev, (0., 75 * MPH), "SLA was given the glitch value")
         self.sm["liveMapDataSP"].speedLimit = 75 * MPH
-        self.assertEqual(self.targets(GRACE_FRAMES - 1), [86.25] * (GRACE_FRAMES - 1), "the 75 was not kept until its deadline")
+        self.assertEqual(self.targets(GRACE_FRAMES - 1), [85.0] * (GRACE_FRAMES - 1), "the 75 was not kept until its deadline")
         self.assertEqual(self.targets(1), [68.], "the deadline was moved by the returning 75")
-        self.assertEqual(self.targets(1), [86.25], "the returning 75 was not applied after its own hold")
-        self.assertEqual(self.targets(HOLD_FRAMES), [86.25] * HOLD_FRAMES)
+        self.assertEqual(self.targets(1), [85.0], "the returning 75 was not applied after its own hold")
+        self.assertEqual(self.targets(HOLD_FRAMES), [85.0] * HOLD_FRAMES)
 
   def test_a_higher_value_on_the_release_frame_restarts_the_hold(self):
     """Selection 68, 75 followed, then a 25 held back for the hold; an 85 arriving on the frame the 25
     would have been applied is a different value and waits its own full hold (the 75's grace ends at
     the same time, so that hold is spent at the selection). A change while live, 85 -> 75, keeps the
-    97.75 for the 75's hold: no dip to the selection on a change."""
-    self.check([("live 75 limit, set 68: follows 86.25", STEP, 70, None, True, True, 86.25)])
+    85.0 for the 75's hold: no dip to the selection on a change."""
+    self.check([("live 75 limit, set 68: follows 85.0", STEP, 70, None, True, True, 85.0)])
     self.sm["liveMapDataSP"].speedLimit = 25 * MPH
-    self.assertEqual(self.targets(HOLD_FRAMES), [86.25] * HOLD_FRAMES)
+    self.assertEqual(self.targets(HOLD_FRAMES), [85.0] * HOLD_FRAMES)
     self.sm["liveMapDataSP"].speedLimit = 85 * MPH  # on the frame the 25 would have been applied
     held = self.targets(HOLD_FRAMES)
     self.assertEqual(held, [68.] * HOLD_FRAMES, "a new higher value on the release frame raised the target before its own hold")
-    self.assertAlmostEqual(self.drive(DT_MDL, 80)[1], 97.75, delta=0.05)
+    self.assertAlmostEqual(self.drive(DT_MDL, 80)[1], 85.0, delta=0.05)
     self.sm["liveMapDataSP"].speedLimit = 75 * MPH  # a change while live, no gap: the hold starts over for the new value
-    self.assertEqual(self.targets(HOLD_FRAMES), [97.75] * HOLD_FRAMES, "a change while live dipped to the selection")
-    self.assertAlmostEqual(self.drive(DT_MDL, 80)[1], 86.25, delta=0.05)
+    self.assertEqual(self.targets(HOLD_FRAMES), [85.0] * HOLD_FRAMES, "a change while live dipped to the selection")
+    self.assertAlmostEqual(self.drive(DT_MDL, 80)[1], 85.0, delta=0.05)
 
   def test_car_sourced_limit_caps_but_never_raises(self):
     """Review Toyota shape: carStateSP arrives fresh every frame while the sign reading inside it may be
@@ -533,7 +773,7 @@ class TestLimitFreshness(MessageRig):
     self.assertAlmostEqual(self.drive(DT_MDL, 30)[1], 28.75, delta=0.05, msg="a lower car limit must cap after the hold")
     self.sm["carStateSP"].speedLimit = 75 * MPH
     self.assertEqual(self.targets(HOLD_FRAMES, 30), [28.75] * HOLD_FRAMES, "a car limit change skipped the hold")
-    self.check([("car back to 75: the selection, never above it", STEP, 30, None, True, True, 30.)])
+    self.check([("car back to 75: cannot raise the previous cap", STEP, 30, None, True, True, 28.75)])
 
   def test_the_grace_is_a_fixed_deadline_that_only_a_full_hold_replaces(self):
     """Selection 68, 75 followed, then its data missing: SLA keeps the 75 until a deadline 2 s after
@@ -542,7 +782,7 @@ class TestLimitFreshness(MessageRig):
     candidate that completes a full 2 s hold replaces the applied limit. A loss of n frames shows the
     selection for n frames when the deadline passes, a loss longer than the grace until the returning
     limit has had a full hold. A stale value never raises: the resolver remembers the 75 throughout."""
-    self.check([("live 75 limit, set 68: follows 86.25", STEP, 70, None, True, True, 86.25)])
+    self.check([("live 75 limit, set 68: follows 85.0", STEP, 70, None, True, True, 85.0)])
     # repeated short recoveries: 1.5 s lost, one frame back, five times
     seen = []
     for _cycle in range(5):
@@ -550,57 +790,57 @@ class TestLimitFreshness(MessageRig):
       seen += self.targets(30)
       self.sm["liveMapDataSP"].speedLimitValid = True
       seen += self.targets(1)
-    self.assertEqual(seen[:GRACE_FRAMES], [86.25] * GRACE_FRAMES, "the 75 was not kept until its deadline")
+    self.assertEqual(seen[:GRACE_FRAMES], [85.0] * GRACE_FRAMES, "the 75 was not kept until its deadline")
     self.assertEqual(seen[GRACE_FRAMES:], [68.] * (len(seen) - GRACE_FRAMES), "one-frame recoveries renewed the grace")
     self.assertTrue(self.planner.resolver.speed_limit_last_valid, "the resolver still remembers the limit")
     self.assertEqual(self.targets(HOLD_FRAMES - 1), [68.] * (HOLD_FRAMES - 1), "applied again before a full hold")
-    self.assertEqual(self.targets(1), [86.25], "a full hold did not apply the limit again")
+    self.assertEqual(self.targets(1), [85.0], "a full hold did not apply the limit again")
     # a loss of ten frames: bridged until the deadline, ten frames of the selection, applied again
     self.sm["liveMapDataSP"].speedLimitValid = False
     kept = self.targets(10)
     self.sm["liveMapDataSP"].speedLimitValid = True
     kept += self.targets(GRACE_FRAMES - 10)
-    self.assertEqual(kept, [86.25] * GRACE_FRAMES, "a ten-frame loss was not bridged")
+    self.assertEqual(kept, [85.0] * GRACE_FRAMES, "a ten-frame loss was not bridged")
     self.assertEqual(self.targets(10), [68.] * 10, "the deadline was moved by the returning limit")
-    self.assertEqual(self.targets(1), [86.25])
+    self.assertEqual(self.targets(1), [85.0])
     # a loss past the grace: the selection until the returning limit has had a full hold
     self.sm["liveMapDataSP"].speedLimitValid = False
-    self.assertEqual(self.targets(GRACE_FRAMES), [86.25] * GRACE_FRAMES)
+    self.assertEqual(self.targets(GRACE_FRAMES), [85.0] * GRACE_FRAMES)
     self.assertEqual(self.targets(5), [68.] * 5, "the applied limit outlived the grace")
     self.sm["liveMapDataSP"].speedLimitValid = True
     self.assertEqual(self.targets(HOLD_FRAMES), [68.] * HOLD_FRAMES, "a limit back after the grace was applied before a full hold")
-    self.assertEqual(self.targets(1), [86.25])
+    self.assertEqual(self.targets(1), [85.0])
 
   def test_reengaging_never_uses_a_held_limit(self):
     """Selection 68, 75 followed, then lost: the kept 75 does not survive a disengagement, so
     re-engaging within what would have been its grace sees no limit and the selection stands until
     the 75 is back for a full hold. Disengaging while the limit is live holds nothing back: the data
     is current, so the re-engaged SLA follows it again after its own guard."""
-    self.check([("live 75 limit, set 68: follows 86.25", STEP, 70, None, True, True, 86.25)])
+    self.check([("live 75 limit, set 68: follows 85.0", STEP, 70, None, True, True, 85.0)])
     self.sm["liveMapDataSP"].speedLimitValid = False
-    self.assertAlmostEqual(self.drive(DT_MDL, 80)[1], 86.25, delta=0.05, msg="kept for the grace")
+    self.assertAlmostEqual(self.drive(DT_MDL, 80)[1], 85.0, delta=0.05, msg="kept for the grace")
     self.assertEqual(self.targets(1, engaged=False), [68.], "disengaged: the driver's selection")
     self.assertEqual(self.targets(GRACE_FRAMES), [68.] * GRACE_FRAMES, "re-engaged within the grace: a held limit was used")
     self.assertFalse(self.planner.fresh_limit.may_raise)
     self.sm["liveMapDataSP"].speedLimitValid = True
     self.assertEqual(self.targets(HOLD_FRAMES)[-1], 68., "a limit back after re-engagement was applied before a full hold")
-    self.check([("the 75 back for a full hold: followed again", STEP, 70, None, True, True, 86.25),
+    self.check([("the 75 back for a full hold: followed again", STEP, 70, None, True, True, 85.0),
                 ("disengaged while the limit is live", 1., 70, None, False, False, 68.),
-                ("re-engaged on the live 75: followed again after SLA's own guard", STEP, 70, None, True, True, 86.25)])
+                ("re-engaged on the live 75: followed again after SLA's own guard", STEP, 70, None, True, True, 85.0)])
 
   def test_disengaging_on_live_data_then_losing_it_on_reengagement_raises_nothing(self):
     """Review off_then_loss: 75 followed, disengaged for a second while the data stays live, then the
     data goes invalid on the first re-engaged frame. The off path is terminal for the applied limit, so
     nothing is held through the re-engagement and SLA's guard: the selection stands until the 75 is
     back for a full hold."""
-    self.check([("live 75 limit, set 68: follows 86.25", STEP, 70, None, True, True, 86.25)])
+    self.check([("live 75 limit, set 68: follows 85.0", STEP, 70, None, True, True, 85.0)])
     self.assertEqual(self.targets(20, engaged=False), [68.] * 20, "disengaged: the driver's selection")
     self.sm["liveMapDataSP"].speedLimitValid = False
     self.assertEqual(self.targets(GRACE_FRAMES + 20), [68.] * (GRACE_FRAMES + 20), "a limit applied before the disengagement was used after it")
     self.assertFalse(self.planner.fresh_limit.may_raise)
     self.sm["liveMapDataSP"].speedLimitValid = True
     self.assertEqual(self.targets(HOLD_FRAMES), [68.] * HOLD_FRAMES, "applied before a full hold")
-    self.assertEqual(self.targets(1), [86.25])
+    self.assertEqual(self.targets(1), [85.0])
 
 
 class TestManualPriority(MessageRig):
@@ -609,7 +849,7 @@ class TestManualPriority(MessageRig):
   priority), and a later distinct limit change still re-arms."""
 
   def test_a_set_speed_change_on_the_release_frame_wins_over_a_rearm(self):
-    self.check([("live 75 limit, set 68: follows 86.25", STEP, 70, None, True, True, 86.25),
+    self.check([("live 75 limit, set 68: follows 85.0", STEP, 70, None, True, True, 85.0),
                 ("driver sets 30 by hand: 30 is kept", STEP, 40, 30., True, False, 30.)])
     self.sm["liveMapDataSP"].speedLimit = 55 * MPH
     self.assertEqual(self.targets(HOLD_FRAMES, 30), [30.] * HOLD_FRAMES, "the new 55 was applied before its hold")
@@ -621,7 +861,7 @@ class TestManualPriority(MessageRig):
   def test_a_set_speed_change_on_the_release_frame_wins_over_activation(self):
     self.assertEqual(self.targets(HOLD_FRAMES, 60), [68.] * HOLD_FRAMES, "the first 75 was applied before its hold")
     self.assertNotIn(self.sla.state, ACTIVE_STATES)
-    self.check([("driver sets 30 on the frame the first 75 applies: 30, not 86.25", DT_MDL, 60, 30., True, False, 30.),
+    self.check([("driver sets 30 on the frame the first 75 applies: 30, not 85.0", DT_MDL, 60, 30., True, False, 30.),
                 ("the 75 is the limit SLA was given: 30 stands", STEP, 30, None, True, False, 30.)])
     self.sm["liveMapDataSP"].speedLimit = 55 * MPH
     self.check([("a later distinct limit, 55: re-arms and follows after its hold", STEP, 30, None, True, True, 63.25)])
@@ -705,6 +945,33 @@ class TestMapSolutionFreshness(FreshnessCase):
     self.assertEqual(message.valid, valid, "the bridge's message validity")
     self.assertAlmostEqual(message.liveMapDataSP.speedLimit / MPH, limit_mph, delta=0.01, msg="the payload the bridge republished")
 
+  def test_bridge_exceptions_are_contained_and_invalidate(self):
+    self.native_limit_mph = 75.
+    self.drive(STEP, 50)
+    for method in ("get_next_speed_limit_and_distance", "get_current_road_name"):
+      with self.subTest(method=method), mock.patch.object(self.bridge, method, side_effect=RuntimeError("injected")):
+        self.bridge.publish()
+        self.assertFalse(self.published[-1][1].valid)
+        self.assertEqual(self.published[-1][1].liveMapDataSP.solutionExpiryMonoTime, 0)
+        self.assertIsNone(self.bridge.solution_watch.observed_at)
+    with mock.patch.object(self.bridge.mem_params, "get_param_path", side_effect=RuntimeError("params")):
+      self.bridge.publish()
+      self.assertFalse(self.published[-1][1].valid)
+    with mock.patch.object(self.bridge, "get_next_speed_limit_and_distance", return_value=(float("inf"), 0.)):
+      self.bridge.publish()
+      self.assertFalse(self.published[-1][1].valid)
+    with mock.patch.object(self.bridge.pm, "send", side_effect=RuntimeError("publisher")):
+      self.bridge.publish()  # even invalidation transport failure stays contained
+    with mock.patch.object(self.bridge.sm, "update", create=True), mock.patch.object(self.bridge, "update_location", side_effect=RuntimeError("gps")):
+      self.bridge.tick()
+      self.assertFalse(self.published[-1][1].valid)
+    self.bridge.mem_params.put("NextMapSpeedLimit", [1])
+    self.bridge.publish()
+    self.assertFalse(self.published[-1][1].valid)
+    self.bridge.mem_params.put("NextMapSpeedLimit", {})
+    self.drive(STEP, 50)
+    self.assertTrue(self.published[-1][1].valid)
+
   def test_solution_is_read_with_its_own_generation(self):
     """read_solution: value and generation come from one open descriptor, so a replacement between the
     open and the fstat or the read cannot pair the old bytes with the new file."""
@@ -778,9 +1045,9 @@ class TestMapSolutionFreshness(FreshnessCase):
 
   def test_frozen_solution_behind_a_publishing_bridge_never_raises_the_target(self):
     """The native map process stops while GPS stays live; the bridge republishes the stored 85 for
-    as long as it runs, with gpsOK still True (the re-engagement at 30 reached 97.75 mph offline)."""
+    as long as it runs, with gpsOK still True (the re-engagement at 30 reached 85.0 mph offline)."""
     self.native_limit_mph = 85
-    self.check([("85 zone, set 68: follows 97.75 once the limit has been current for the hold", STEP, 70, None, True, True, 97.75),
+    self.check([("85 zone, set 68: follows 85.0 once the limit has been current for the hold", STEP, 70, None, True, True, 85.0),
                 ("driver sets 30 by hand: 30 is kept", STEP, 40, 30., True, False, 30.)])
     self.assert_bridge_message(True, 85)
     self.native_limit_mph = None
@@ -791,7 +1058,7 @@ class TestMapSolutionFreshness(FreshnessCase):
                 ("re-engaged at 30 on the stored 85: no activation, 30 stands", STEP, 30, None, True, False, 30.)])
     self.assertAlmostEqual(self.drive(DT_MDL, 30, forced_slowdown=True)[1], 0., delta=1e-6, msg="a forced slowdown must win")
     self.native_limit_mph = 85
-    self.check([("native mapd computing again: the re-engaged SLA may follow the 85 now", STEP, 30, None, True, True, 97.75),
+    self.check([("native mapd computing again: the re-engaged SLA may follow the 85 now", STEP, 30, None, True, True, 85.0),
                 ("driver sets 35 by hand: 35 is kept", STEP, 40, 35., True, False, 35.)])
     self.assert_bridge_message(True, 85)
     self.check([("the same 85 again: not a new limit, 35 stands", STEP, 35, None, True, False, 35.)])
@@ -804,7 +1071,7 @@ class TestMapSolutionFreshness(FreshnessCase):
     the generation's dated age on the monotonic clock does not, so the file stays expired until native
     mapd writes again."""
     self.native_limit_mph = 85
-    self.check([("85 zone, set 68: follows 97.75", STEP, 70, None, True, True, 97.75),
+    self.check([("85 zone, set 68: follows 85.0", STEP, 70, None, True, True, 85.0),
                 ("driver sets 30 by hand: 30 is kept", STEP, 40, 30., True, False, 30.)])
     self.native_limit_mph = None
     self.jump(600.)
@@ -815,7 +1082,7 @@ class TestMapSolutionFreshness(FreshnessCase):
     self.assert_bridge_message(False, 85)
     self.assertAlmostEqual(self.drive(DT_MDL, 30, forced_slowdown=True)[1], 0., delta=1e-6)
     self.native_limit_mph = 85
-    self.check([("native mapd writing again: follows after the hold", STEP, 30, None, True, True, 97.75)])
+    self.check([("native mapd writing again: follows after the hold", STEP, 30, None, True, True, 85.0)])
 
   def test_a_replacement_during_publish_cannot_certify_the_old_payload(self):
     """Review read_stat_target and read_stat_race: native mapd stalls, then its next write (a lower 25)
@@ -823,7 +1090,7 @@ class TestMapSolutionFreshness(FreshnessCase):
     the bytes came from, so the stale 85 goes out invalid and the 25 follows on the next tick."""
     self.set_speed = 30.
     self.native_limit_mph = 85
-    self.check([("85 zone, set 30: follows 97.75", STEP, 30, None, True, True, 97.75)])
+    self.check([("85 zone, set 30: follows 85.0", STEP, 30, None, True, True, 85.0)])
     self.native_limit_mph = None
     self.check([("native mapd stalled 8 s: the last generation expired at 3 s, the grace at 5 s: 30", 8., 30, None, True, True, 30.)])
     self.assert_bridge_message(False, 85)
@@ -840,7 +1107,7 @@ class TestMapSolutionFreshness(FreshnessCase):
     self.assertAlmostEqual(self.drive(HOLD, 30)[1], 28.75, delta=0.05, msg="the 25 written during publish is the next tick's fresh limit")
     self.jump(600.)  # the race with a 600 s old payload (read_stat_race): same outcome
     self.bridge.get_next_speed_limit_and_distance = replace_between_read_and_publish
-    self.assertAlmostEqual(self.drive(DT_MDL, 30)[1], 30., delta=0.05)
+    self.assertAlmostEqual(self.drive(DT_MDL, 30)[1], 28.75, delta=0.05)
     self.assert_bridge_message(False, 25)
 
   def test_a_generation_first_seen_after_an_observation_gap_is_not_fresh(self):
@@ -849,7 +1116,7 @@ class TestMapSolutionFreshness(FreshnessCase):
     the bridge resumes it sees a generation it never watched for: dated from its last observation, 600 s
     old, so the re-engaged SLA stays at the selection until native mapd writes again."""
     self.native_limit_mph = 85
-    self.check([("85 zone, set 68: follows 97.75", STEP, 70, None, True, True, 97.75),
+    self.check([("85 zone, set 68: follows 85.0", STEP, 70, None, True, True, 85.0),
                 ("driver sets 30 by hand: 30 is kept", STEP, 40, 30., True, False, 30.),
                 ("disengaged", 1., 30, None, False, False, 30.)])
     self.native_limit_mph = None
@@ -861,13 +1128,13 @@ class TestMapSolutionFreshness(FreshnessCase):
     self.assert_bridge_message(False, 85)
     self.assertAlmostEqual(self.drive(DT_MDL, 30, forced_slowdown=True)[1], 0., delta=1e-6)
     self.native_limit_mph = 85
-    self.check([("native mapd writing again: follows after the hold", STEP, 30, None, True, True, 97.75)])
+    self.check([("native mapd writing again: follows after the hold", STEP, 30, None, True, True, 85.0)])
 
   def test_the_bridge_publishes_the_solutions_expiry(self):
     """The expiry in the message is the generation's dated time plus the bridge's window, fixed when the file
     was read, not the publish time: a bridge that stalls between reading and sending carries the same expiry."""
     self.native_limit_mph = 85
-    self.check([("85 zone, set 68: follows 97.75", STEP, 70, None, True, True, 97.75)])
+    self.check([("85 zone, set 68: follows 85.0", STEP, 70, None, True, True, 85.0)])
     self.native_limit_mph = None
     self.bridge_running = False
     self.bridge_publishes()  # the observation before the write
@@ -908,7 +1175,7 @@ class TestMapSolutionFreshness(FreshnessCase):
         self.setUp()
         self.native_limit_mph = 85
         self.set_speed = 30.
-        self.check([("85 zone, set 30: follows 97.75", STEP, 30, None, True, True, 97.75)])
+        self.check([("85 zone, set 30: follows 85.0", STEP, 30, None, True, True, 85.0)])
         self.native_limit_mph = None
         self.bridge_running = False
         self.bridge_publishes()  # the observation before the write
@@ -949,7 +1216,7 @@ class TestMapSolutionFreshness(FreshnessCase):
     """The GPS receiver dies; native mapd keeps rewriting its solution from the last position it was
     given, so the file keeps changing, and the bridge's retained gpsOK is still True."""
     self.native_limit_mph = 85
-    self.check([("85 zone, set 68: follows 97.75", STEP, 70, None, True, True, 97.75),
+    self.check([("85 zone, set 68: follows 85.0", STEP, 70, None, True, True, 85.0),
                 ("driver sets 30 by hand: 30 is kept", STEP, 40, 30., True, False, 30.)])
     self.jump(600.)
     self.bridge_gps_alive = self.gps_alive = False
@@ -964,7 +1231,7 @@ class TestMapSolutionFreshness(FreshnessCase):
     self.check([("the planner's GPS back, the bridge's dead: 30 stands", STEP, 30, None, True, False, 30.)])
     self.assert_bridge_message(False, 85)
     self.bridge_gps_alive = True
-    self.check([("both back: the re-engaged SLA may follow the 85 now", STEP, 30, None, True, True, 97.75),
+    self.check([("both back: the re-engaged SLA may follow the 85 now", STEP, 30, None, True, True, 85.0),
                 ("driver sets 35 by hand: 35 is kept", STEP, 40, 35., True, False, 35.)])
     self.check([("the same 85 again: not a new limit, 35 stands", STEP, 35, None, True, False, 35.)])
     self.native_limit_mph = 55

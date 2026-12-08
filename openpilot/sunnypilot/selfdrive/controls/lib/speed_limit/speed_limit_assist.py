@@ -5,6 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 import time
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_safety import supported, finite  # device-patch sla-safety
 
 from openpilot.cereal import custom
 from opendbc.car.structs import car
@@ -89,6 +90,7 @@ class SpeedLimitAssist:
     self.state = SpeedLimitAssistState.disabled
     self._state_prev = SpeedLimitAssistState.disabled
     self.pcm_op_long = CP.openpilotLongitudinalControl and CP.pcmCruise
+    self.rivpilot_supported = supported(CP, CP_SP)  # device-patch sla-safety
 
     self._plus_hold = 0.
     self._minus_hold = 0.
@@ -111,7 +113,7 @@ class SpeedLimitAssist:
 
   @property
   def new_speed_limit(self) -> bool:  # device-patch sla-rearm: a limit held now that differs from the last one held
-    return bool(self._speed_limit > 0.) and bool(self._speed_limit != self.speed_limit_valid_prev)
+    return self.rivpilot_supported and bool(self._speed_limit > 0.) and bool(self._speed_limit != self.speed_limit_valid_prev)
 
   @property
   def v_cruise_cluster_changed(self) -> bool:
@@ -119,7 +121,7 @@ class SpeedLimitAssist:
 
   @property
   def target_set_speed_confirmed(self) -> bool:
-    return True  # device-patch sla-auto-confirm (was self.v_cruise_cluster_conv == self.target_set_speed_conv)
+    return self.rivpilot_supported or self.v_cruise_cluster_conv == self.target_set_speed_conv  # device-patch sla-auto-confirm
 
   @property
   def v_cruise_cluster_below_confirm_speed_threshold(self) -> bool:
@@ -180,7 +182,8 @@ class SpeedLimitAssist:
 
   def update_calculations(self, v_cruise_cluster: float) -> None:
     speed_conv = CV.MS_TO_KPH if self.is_metric else CV.MS_TO_MPH
-    self.v_cruise_cluster = v_cruise_cluster
+    self.v_cruise_cluster = max(0., finite(v_cruise_cluster))  # device-patch sla-safety
+    self._speed_limit_final_last = max(0., finite(self._speed_limit_final_last))
 
     # Update current velocity offset (error)
     self.v_offset = self._speed_limit_final_last - self.v_ego
@@ -197,7 +200,8 @@ class SpeedLimitAssist:
 
   @property
   def apply_confirm_speed_threshold(self) -> bool:  # device-patch sla-all-speeds: never ask
-    return False
+    if self.rivpilot_supported:  # device-patch sla-safety: preserve upstream confirmation elsewhere
+      return False
     # below CST: always require user confirmation
     if self.v_cruise_cluster_below_confirm_speed_threshold:
       return True
