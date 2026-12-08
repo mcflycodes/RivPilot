@@ -152,6 +152,7 @@ class FreshLimit:
     self.loss_pending = False
     self.loss_notified = False
     self.selection_prev = None
+    self.pending_selection = None  # (carState receive frame, original action time, blocked limit)
     self.manual_since = None
     self.manual_value = None
     self.last_current = None
@@ -246,14 +247,18 @@ class FreshLimit:
       self.last_current = current
     changed = self.selection_prev is not None and abs(selection - self.selection_prev) > 1e-4
     self.selection_prev = selection
-    direct_types = {b.type for b in getattr(sm["carState"], "buttonEvents", ()) if b.type in BUTTONS}
+    events = getattr(sm["carState"], "buttonEvents", ())
+    direct_types = {b.type for b in events if b.type in BUTTONS}
+    indication = bool(events)
     direct = bool(direct_types)
     resume_mask = 1 << int(RESUME_BUTTON)
     # selfdrived accumulates releases at car rate, so a short click cannot disappear between model frames.
     try:
       state = sm["selfdriveStateSP"]
       toggle = state.buttonsReleaseToggle
-      observed = (state.buttonsPressed | (toggle ^ self.release_toggle)) & BUTTON_MASK
+      indications = state.buttonsPressed | (toggle ^ self.release_toggle)
+      indication |= bool(indications)
+      observed = indications & BUTTON_MASK
       buttons = bool(observed)
       self.release_toggle = toggle
     except (KeyError, AttributeError):
@@ -263,14 +268,32 @@ class FreshLimit:
     speed_button = bool(direct_types - {RESUME_BUTTON}) or bool(observed & ~resume_mask)
     self.ignore_selection_change = not ENGAGEMENT_IS_SPEED_CHOICE and (not self.engaged_prev or (resume and not speed_button))
     self.engaged_prev = engaged
+    action_time, action_value = now, self.last_current
+    action = changed or direct or buttons
+    if not engaged or self.ignore_selection_change:
+      self.pending_selection = None
+    else:
+      # A planner can read the same carState repeatedly. Only the next received carState
+      # spends the ordering window; explicit button evidence can settle it immediately.
+      frame = getattr(sm, "recv_frame", {}).get("carState", now)
+      if self.pending_selection is not None:
+        pending_frame, action_time, action_value = self.pending_selection
+        if frame != pending_frame or indication:
+          action = True
+          self.pending_selection = None
+        else:
+          self.ignore_selection_change = True
+      elif changed and not indication:
+        self.pending_selection = (frame, now, self.last_current)
+        self.ignore_selection_change = True
     if not engaged:
       self.manual_since = self.manual_value = None
       return False
-    if not self.ignore_selection_change and (changed or direct or buttons):
-      self.manual_since = now
-      self.manual_value = self.last_current
+    if not self.ignore_selection_change and action:
+      self.manual_since = action_time
+      self.manual_value = action_value
       self.last_target = self.engagement_target = None
-    elif (self.manual_since is not None and self.candidate is not None and self.candidate_since is not None
+    elif (self.pending_selection is None and self.manual_since is not None and self.candidate is not None and self.candidate_since is not None
           and self.candidate_since > self.manual_since and current != self.manual_value
           and now - self.candidate_since >= HOLD):
       self.manual_since = self.manual_value = None
