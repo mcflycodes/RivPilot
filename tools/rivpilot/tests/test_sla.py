@@ -491,8 +491,11 @@ class TestSafetyBoundary(MessageRig):
   def test_manual_initial_candidate_and_unit_rounding(self):
     self.drive(1., 50)
     # 49 -> 48 km/h both round to 30 mph in the old imperial calculation.
+    self.assertEqual(self.drive(DT_MDL, 50, 30.)[1], 30.)
+    self.assertEqual(self.targets(100), [30.] * 100)
     self.set_speed = 49 * CV.KPH_TO_MS / MPH
-    self.drive(DT_MDL, 50)
+    self.drive(DT_MDL, 50, engaged=False)
+    self.assertAlmostEqual(self.drive(STEP, 50)[1], 85.)
     selected = 48 * CV.KPH_TO_MS / MPH
     self.assertAlmostEqual(self.drive(DT_MDL, 50, selected)[1], selected)
     self.assertEqual(self.targets(100), [round(selected, 2)] * 100)
