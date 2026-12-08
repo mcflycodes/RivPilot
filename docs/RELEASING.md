@@ -47,6 +47,8 @@ automatically canceled midway through publication.
 
 ## Build a candidate
 
+The device shows the first block of `CHANGELOG.md`. Put each release's notes at the top with an `=`-underlined heading and `*` bullets, followed by a blank line.
+
 1. Merge reviewed source through a PR. Wait for the **CI** workflow's push run on main to succeed.
 2. Dispatch **Build Prebuilt (ARM)** from main with the full 40-character `source_sha`:
 
