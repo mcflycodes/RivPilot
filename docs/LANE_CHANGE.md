@@ -2,8 +2,12 @@
 
 Rivian lane changes require a signal and a fresh directional steering nudge in every
 non-Off mode, including stored legacy timer settings. The arming floor remains
-20 mph; a 35 mph lane change is supported. Other brands retain their existing
-steeringPressed magnitude and 0.30 s confirmation duration.
+20 mph; a 35 mph lane change is supported. The **1.2 Nm nudge threshold is
+provisional pending a labeled drive**, not a validated intent classifier.
+
+**There is NO blind-spot check on this truck.** Rivian carstate does not populate
+leftBlindspot/rightBlindspot today. The generic field-based gates remain, but
+default-false fields do not establish clearance. This PR implements no BSM source.
 
 ## Initiation and one-shot behavior
 
@@ -20,10 +24,11 @@ switch or brief opposite cancellation flash cannot re-arm. A first signaled nudg
 into a turn lane can initiate one change; waiting and turning with the same signal
 cannot initiate further changes.
 
-Target-side blind-spot and road-edge blocks are absolute. No nudge overrides them.
-While blocked, accumulated torque duration is reset. After road-edge clearance, a
-held nudge may qualify using only post-clearance samples while the same signal is
-still on and BSM is clear. Blind-spot clearance requires release and a new nudge.
+A target-side road-edge block cannot be overridden by a nudge. While blocked,
+accumulated torque duration is reset, including the signal-on sample. After
+clearance, held torque may qualify using only post-clearance samples while the
+same signal is still on. Generic blind-spot field tests cover other/future
+producers only; they provide no blind-spot protection on this Rivian.
 Confirmation is canceled by braking, loss/change of signal, lateral inactivity,
 speed below 20 mph, a wheel angle beyond 15 degrees, or qualifying counter-torque.
 Rivian counter-torque during confirmation retains its separate 2.0 Nm threshold.
@@ -35,29 +40,36 @@ mode retain their separate behavior. The lane-change helper has a 10 s timeout.
 ## Driver hand-back and automatic recovery
 
 Clearing DesireHelper does not withdraw an earlier model pulse. Selfdrived therefore
-monitors a committed Rivian change at carState cadence (nominally 100 Hz). Any of:
+monitors a committed Rivian change at carState cadence (nominally 100 Hz).
+Opposing torque at least **1.0 Nm** must persist for **five consecutive samples**;
+any intervening sample below that opposing threshold resets the counter. This
+path is armed from the start, including during a firm initiating nudge.
 
-- raw torque at least **1.0 Nm against the committed direction**;
-- raw driver torque at least **2.5 Nm in either direction**;
-- an occupied target blind spot;
-
-pauses lateral output. The stronger either-direction check matters because the
-recorded EPS fault involved torque in the *same* direction as the lane change.
-SteeringPressed debounce is not required. The original direction remains tracked
-through helper cancellation and signal expiry.
+Same-direction torque at least **2.5 Nm** pauses output only after the initiating
+nudge has released: directional torque below **1.2 Nm for 30 consecutive samples
+(0.3 s)** after the change starts. Release interruptions reset the count. Once
+armed, later same-direction takeover remains armed for that maneuver. Thus
+2.0/2.5/3.0/4.0 Nm starting nudges do not immediately cancel themselves. The
+same-direction path matters because the recorded EPS fault involved torque in
+the same direction. Disengaging does not erase the pending pulse or protection;
+re-engagement with pending lane-change motion stays paused until recovery passes.
 
 The pause does **not** disengage openpilot or MADS and does not change longitudinal
-engagement. The existing “Steering Assist Temporarily Unavailable” warning is shown;
-no new alert sound is introduced. Controlsd sets latActive false, resets lateral
-controller state, and publishes zero torque, angle and curvature actuators. Rivian
-angle/torque requests are deasserted; normal CAN counter/keepalive traffic continues.
+engagement. The laneChangePaused state displays **“Lane change paused / Steer
+manually”**. If it remains paused after both signals have been off for **3 s**, it
+uses the existing **“TAKE CONTROL IMMEDIATELY”** presentation and sound. Both
+alerts are warning-only, with existing sounds; neither disables engagement.
+Controlsd sets latActive false, resets lateral controller state, and publishes
+zero torque, angle and curvature actuators. Rivian steering requests are released;
+normal CAN counter/keepalive traffic continues.
 
 Automatic recovery requires all of the following:
 
 - Both signals have been off for at least **1.0 second**.
 - Lane-change helper state is off and turn desire is none (therefore desire input
   is none); model lane-change probability is below **0.02**.
-- Driver torque is below **1.0 Nm**, and the target blind spot is clear.
+- Driver torque is below **1.0 Nm**. Generic BSM fields are also checked, but
+  they are unpopulated on this truck and provide no clearance information.
 - **Ten distinct fresh model publications** meet the plan checks below. Repeated
   reads of one publication cannot advance this counter. Invalid data resets it.
 
@@ -99,6 +111,19 @@ probability, confidence, command and persistence checks are also required. On a
 straight road at 25 m/s, the pending **0.004 m⁻¹** command implies a **2.5 m/s²**
 command discrepancy and cannot pass the 0.3 m/s² recovery bound.
 
-The 2.5 Nm stronger-input threshold is 1.34 Nm below the recorded 3.84 Nm fault
+The post-release 2.5 Nm same-direction threshold is 1.34 Nm below the recorded 3.84 Nm fault
 magnitude, and 0.35 Nm above the stronger genuine nudge's 2.15 Nm peak. These are
 observed margins, not guarantees about every driver or physical EPS response.
+
+## Non-Rivian behavior changes relative to main
+
+Main had **no 0.30 s nudge hold**. This PR adds a 0.30 s fresh-directional hold
+using steeringPressed for other brands, with no Rivian raw 1.2 Nm threshold.
+Their timer modes remain available without a nudge. Shared changes also consume
+one attempt per activation, require both signals off for one second to re-arm,
+remove the nudge bypass of road-edge blocks, discard blocked nudge duration, and
+require a new nudge after a populated BSM field clears. Confirmation now cancels
+on direction loss/change, opposing steeringPressed torque, or braking in NUDGE
+mode; starting changes also cancel on opposing torque or speed below 20 mph.
+Completion returns to off instead of repeating while the signal remains on.
+The actuator-level pause/recovery guard and raw takeover thresholds are Rivian-only.

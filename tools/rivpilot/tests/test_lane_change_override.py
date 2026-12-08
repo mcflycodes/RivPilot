@@ -50,7 +50,7 @@ def test_tap_pauses_without_disengagement_and_resumes_after_one_second_off():
     cs, model = inputs(left)
     assert not tick(guard, cs, model)
     cs.steeringTorque = -1. if left else 1.
-    assert tick(guard, cs, model)
+    assert tick(guard, cs, model, 5)
     cs.steeringTorque = 0.
     assert tick(guard, cs, model, 150)
     settled(cs, model)
@@ -63,7 +63,7 @@ def test_latched_signal_and_opposite_cancel_stay_paused_through_turn():
   guard = LaneChangeOverride()
   cs, model = inputs()
   cs.steeringTorque = -1.
-  assert tick(guard, cs, model)
+  assert tick(guard, cs, model, 5)
   settled(cs, model)
   cs.leftBlinker = True
   assert tick(guard, cs, model, 12000)
@@ -78,7 +78,7 @@ def test_pending_0004_command_cannot_resume_even_with_clean_position_plan():
   guard = LaneChangeOverride()
   cs, model = inputs()
   cs.steeringTorque = -1.
-  assert tick(guard, cs, model)
+  assert tick(guard, cs, model, 5)
   settled(cs, model)
   model.action.desiredCurvature = .004
   assert tick(guard, cs, model, 500)
@@ -94,7 +94,7 @@ def test_no_resume_for_offset_path_turn_desire_blindspot_or_invalid_model():
     guard = LaneChangeOverride()
     cs, model = inputs()
     cs.steeringTorque = -1.
-    tick(guard, cs, model)
+    tick(guard, cs, model, 5)
     settled(cs, model)
     kw = {}
     if failure == 'path':
@@ -116,7 +116,8 @@ def test_stale_model_is_not_ten_distinct_clear_frames():
   guard = LaneChangeOverride()
   cs, model = inputs()
   cs.steeringTorque = -1.
-  guard.update(True, cs, model, model_id=0)
+  for _ in range(5):
+    guard.update(True, cs, model, model_id=0)
   settled(cs, model)
   for _ in range(500):
     assert guard.update(True, cs, model, model_id=1)
@@ -140,8 +141,10 @@ def test_counter_and_strong_same_direction_raw_torque_thresholds():
       for torque in (1.33, 2.15, 2.49, -.99):
         cs.steeringTorque = torque * sign
         assert not tick(guard, cs, model)
+      cs.steeringTorque = 0.
+      assert not tick(guard, cs, model, 30)
       cs.steeringTorque = trigger * sign
-      assert tick(guard, cs, model)  # steeringPressed remains False.
+      assert tick(guard, cs, model, 5)  # steeringPressed remains False.
 
 
 def test_pause_alert_does_not_disable_either_engagement_state_machine():
@@ -171,6 +174,8 @@ def test_real_daemon_entrypoint_handles_mads_only_engagement():
   # published as mads.available and what the real control path consumes.
   mads = SimpleNamespace(enabled_toggle=True, enabled=True, available=False)
   guard = LaneChangeOverride()
+  for _ in range(4):
+    assert not guard.update_from_state(False, mads, cs, sm)
   assert guard.update_from_state(False, mads, cs, sm)
   ss = custom.SelfdriveStateSP.new_message()
   assert not ss.laneChangePaused  # Append-only field defaults safely on old messages.
@@ -211,3 +216,102 @@ def test_disabled_state_releases_both_rivian_actuator_channels():
     controller.update(cs, True, actuators)
     assert controller.torque_cmd == 0
     assert controller.apply_angle_last == 0
+
+
+def test_firm_starting_nudge_requires_release_before_same_direction_takeover():
+  from .test_lane_change import helper, state, START
+  for left in (True, False):
+    sign = 1 if left else -1
+    for torque in (2., 2.5, 3., 4.):
+      dh, guard = helper(), LaneChangeOverride()
+      cs = state('none')
+      _, model = inputs(left)
+      model.meta.laneChangeState = log.LaneChangeState.off
+      tick(guard, cs, model)
+      dh.update(cs, True, 1.)
+      cs.leftBlinker, cs.rightBlinker = left, not left
+      cs.steeringTorque = torque * sign
+      for frame in range(20):
+        if frame % 5 == 0:
+          dh.update(cs, True, 1.)
+          model.meta.laneChangeState = dh.lane_change_state
+          model.meta.laneChangeDirection = dh.lane_change_direction
+        assert not tick(guard, cs, model), (left, torque, frame)
+      assert dh.lane_change_state == START
+      cs.steeringTorque = 1.19 * sign
+      assert not tick(guard, cs, model, 29)
+      cs.steeringTorque = 4. * sign
+      assert not tick(guard, cs, model)  # Interrupted release does not arm takeover.
+      cs.steeringTorque = 1.19 * sign
+      assert not tick(guard, cs, model, 30)
+      cs.steeringTorque = 4. * sign
+      assert tick(guard, cs, model)  # Real later same-direction takeover.
+
+
+def test_opposing_override_needs_five_consecutive_samples_from_start():
+  for left in (True, False):
+    guard = LaneChangeOverride()
+    cs, model = inputs(left)
+    sign = 1 if left else -1
+    cs.steeringTorque = -1. * sign
+    assert not tick(guard, cs, model, 4)
+    cs.steeringTorque = -.99 * sign
+    assert not tick(guard, cs, model)
+    cs.steeringTorque = -4. * sign  # Large opposition must not bypass debounce.
+    assert not tick(guard, cs, model, 4)
+    assert tick(guard, cs, model)
+
+
+def test_reengagement_cannot_erase_pending_lane_change_protection():
+  guard = LaneChangeOverride()
+  cs, model = inputs()
+  assert not tick(guard, cs, model)
+  model.meta.laneChangeState = log.LaneChangeState.off
+  model.action.desiredCurvature = .004
+  guard.update(False, cs, model, model_id=1)
+  cs.leftBlinker = False
+  assert tick(guard, cs, model, 500)  # Previous pulse survives helper cancellation/re-engagement.
+  settled(cs, model)
+  assert tick(guard, cs, model, 100)  # Clean desire cannot hide stale command.
+  model.action.desiredCurvature = 0.
+  assert not tick(guard, cs, model, 50)
+  # A pulse first observed while disengaged must also be retained.
+  guard = LaneChangeOverride()
+  cs, model = inputs()
+  guard.update(False, cs, model, model_id=0)
+  model.meta.laneChangeState = log.LaneChangeState.off
+  assert tick(guard, cs, model, 5)
+
+
+def test_pause_has_distinct_warning_and_take_control_after_three_seconds_off():
+  from openpilot.sunnypilot.selfdrive.selfdrived.events import EVENTS_SP
+  guard = LaneChangeOverride()
+  cs, model = inputs()
+  cs.steeringTorque = -1.
+  assert tick(guard, cs, model, 5)
+  event = custom.OnroadEventSP.EventName.laneChangePaused
+  assert guard.pause_event == event
+  warning = EVENTS_SP[event][ET.WARNING]
+  assert warning.alert_text_1 == 'Lane change paused'
+  assert warning.alert_text_2 == 'Steer manually'
+  settled(cs, model)
+  model.action.desiredCurvature = .004
+  assert tick(guard, cs, model, 299)
+  assert guard.pause_event == event
+  assert tick(guard, cs, model)
+  escalated = guard.pause_event
+  alert = EVENTS_SP[escalated][ET.WARNING]
+  assert alert.alert_text_1 == 'TAKE CONTROL IMMEDIATELY'
+  assert alert.alert_text_2 == 'Lane change paused'
+  assert alert.audible_alert == log.SelfdriveState.AudibleAlert.warningImmediateSystem
+  for name in (event, escalated):
+    assert set(EVENTS_SP[name]) == {ET.WARNING}
+    events, events_sp = Events(), EventsSP()
+    events_sp.add(name)
+    stock = StateMachine()
+    stock.state = log.SelfdriveState.OpenpilotState.enabled
+    sd = SimpleNamespace(state_machine=stock, events=events, events_sp=events_sp, enabled=True)
+    mads = MadsStateMachine(SimpleNamespace(selfdrive=sd))
+    mads.state = custom.ModularAssistiveDrivingSystem.ModularAssistiveDrivingSystemState.enabled
+    assert stock.update(events) == (True, True)
+    assert mads.update() == (True, True)

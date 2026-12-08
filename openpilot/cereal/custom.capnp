@@ -441,6 +441,8 @@ struct OnroadEventSP @0xda96579883444c35 {
     jetlinkReady @35;
     jetlinkLinkLost @36;
     jetlinkChime @37;
+    laneChangePaused @38;
+    laneChangePausedTakeControl @39;
   }
 }
 

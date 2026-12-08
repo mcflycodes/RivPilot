@@ -8,6 +8,9 @@ from openpilot.common.realtime import DT_CTRL
 
 COUNTER_TORQUE = 1.0
 DRIVER_TAKEOVER_TORQUE = 2.5
+NUDGE_RELEASE_TORQUE = 1.2
+NUDGE_RELEASE_SAMPLES = 30
+COUNTER_TORQUE_SAMPLES = 5
 BLINKER_OFF_TIME = 1.0
 PLAN_CLEAR_FRAMES = 10  # Distinct 20 Hz model publications, not repeated 100 Hz samples.
 MAX_PATH_ERROR = 0.35  # m from the detected lane centre over the next two seconds.
@@ -62,6 +65,18 @@ class LaneChangeOverride:
     self.off_time = 0.0
     self.clear_frames = 0
     self.last_model_id = None
+    self.release_samples = 0
+    self.takeover_armed = False
+    self.counter_samples = 0
+    self.off_samples = 0
+    self.was_enabled = None
+
+  @property
+  def pause_event(self):
+    if not self.paused:
+      return None
+    return (custom.OnroadEventSP.EventName.laneChangePausedTakeControl if self.off_samples >= 300 else
+            custom.OnroadEventSP.EventName.laneChangePaused)
 
   def update_from_state(self, enabled, mads, cs, sm):
     return self.update(
@@ -72,14 +87,21 @@ class LaneChangeOverride:
       sm['lateralManeuverPlan'].desiredCurvature if sm.valid['lateralManeuverPlan'] else None)
 
   def update(self, enabled, cs, model, model_valid=True, turn_desire=False, model_id=None, commanded_curvature=None):
-    if not enabled:
-      self.__init__()
-      return False
-
+    reenabled = enabled and self.was_enabled is False
+    self.was_enabled = enabled
     changing = model.meta.laneChangeState in (log.LaneChangeState.laneChangeStarting,
                                               log.LaneChangeState.laneChangeFinishing)
     if changing and model_valid and self.direction == log.LaneChangeDirection.none:
       self.direction = model.meta.laneChangeDirection
+
+    # Disengagement cannot retract a model pulse. Preserve protection until the
+    # same measured recovery checks pass, including pulses first seen disabled.
+    prob = model.meta.desireState
+    pending = model_valid and len(prob) > 4 and math.isfinite(prob[3] + prob[4]) and prob[3] + prob[4] >= 0.02
+    if not enabled and (self.direction != log.LaneChangeDirection.none or pending):
+      self.paused = True
+    if reenabled and (self.direction != log.LaneChangeDirection.none or pending or self.paused):
+      self.paused = True
 
     new_model = model_id is not None and (self.last_model_id is None or model_id > self.last_model_id)
     if new_model:
@@ -89,18 +111,23 @@ class LaneChangeOverride:
     occupied = False
     if self.direction != log.LaneChangeDirection.none:
       left = self.direction == log.LaneChangeDirection.left
-      opposed = cs.steeringTorque * (1 if left else -1) <= -COUNTER_TORQUE
+      directional_torque = cs.steeringTorque * (1 if left else -1)
+      self.release_samples = min(NUDGE_RELEASE_SAMPLES, self.release_samples + 1) if directional_torque < NUDGE_RELEASE_TORQUE else 0
+      self.takeover_armed |= self.release_samples >= NUDGE_RELEASE_SAMPLES
+      self.counter_samples = min(COUNTER_TORQUE_SAMPLES, self.counter_samples + 1) if directional_torque <= -COUNTER_TORQUE else 0
+      opposed = self.counter_samples >= COUNTER_TORQUE_SAMPLES
+      same_direction_takeover = self.takeover_armed and directional_torque >= DRIVER_TAKEOVER_TORQUE
       occupied = cs.leftBlindspot if left else cs.rightBlindspot
-      if opposed or abs(cs.steeringTorque) >= DRIVER_TAKEOVER_TORQUE or occupied:
+      if opposed or same_direction_takeover or occupied:
         self.paused = True
         self.clear_frames = 0
 
     signal_off = not cs.leftBlinker and not cs.rightBlinker
-    self.off_time = min(BLINKER_OFF_TIME, self.off_time + DT_CTRL) if signal_off else 0.0
+    self.off_samples = min(300, self.off_samples + 1) if signal_off else 0
+    self.off_time = self.off_samples * DT_CTRL
     if self.direction == log.LaneChangeDirection.none and not self.paused:
       self.clear_frames = 0
       return False
-    prob = model.meta.desireState
     desire_none = model.meta.laneChangeState == log.LaneChangeState.off and not turn_desire
     settled = (model_valid and desire_none and len(prob) > 4 and
                math.isfinite(prob[3] + prob[4]) and prob[3] + prob[4] < 0.02 and
@@ -113,4 +140,6 @@ class LaneChangeOverride:
     if new_model and self.off_time >= BLINKER_OFF_TIME and self.clear_frames >= PLAN_CLEAR_FRAMES:
       self.paused = False
       self.direction = log.LaneChangeDirection.none
+      self.release_samples = self.counter_samples = 0
+      self.takeover_armed = False
     return self.paused

@@ -140,7 +140,11 @@
     "tools/rivpilot/tests/test_lane_change_override.py::test_counter_and_strong_same_direction_raw_torque_thresholds",
     "tools/rivpilot/tests/test_lane_change_override.py::test_pause_alert_does_not_disable_either_engagement_state_machine",
     "tools/rivpilot/tests/test_lane_change_override.py::test_real_daemon_entrypoint_handles_mads_only_engagement",
-    "tools/rivpilot/tests/test_lane_change_override.py::test_disabled_state_releases_both_rivian_actuator_channels"
+    "tools/rivpilot/tests/test_lane_change_override.py::test_disabled_state_releases_both_rivian_actuator_channels",
+    "tools/rivpilot/tests/test_lane_change_override.py::test_firm_starting_nudge_requires_release_before_same_direction_takeover",
+    "tools/rivpilot/tests/test_lane_change_override.py::test_opposing_override_needs_five_consecutive_samples_from_start",
+    "tools/rivpilot/tests/test_lane_change_override.py::test_reengagement_cannot_erase_pending_lane_change_protection",
+    "tools/rivpilot/tests/test_lane_change_override.py::test_pause_has_distinct_warning_and_take_control_after_three_seconds_off"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

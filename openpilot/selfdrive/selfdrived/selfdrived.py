@@ -382,7 +382,7 @@ class SelfdriveD:
     if self.CP.brand == 'rivian':
       paused = self.lane_change_override.update_from_state(self.enabled, self.mads, CS, self.sm)
       if paused:
-        self.events.add(EventName.steerTempUnavailableSilent)
+        self.events_sp.add(self.lane_change_override.pause_event)
 
     if self.sm['modelV2'].meta.laneChangeState == LaneChangeState.preLaneChange:
       direction = self.sm['modelV2'].meta.laneChangeDirection

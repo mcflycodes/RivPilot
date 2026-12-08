@@ -13,7 +13,7 @@ LANE_CHANGE_TIME_MAX = 10.
 LANE_CHANGE_START_TIME = 0.5
 BLINKER_REARM_TIME = 1.0  # Both signals continuously off; brief gaps do not authorize another attempt.
 NUDGE_HOLD_TIME = 0.3  # Fresh directional torque must persist, never a latched/queued nudge.
-RIVIAN_NUDGE_TORQUE = 1.2  # Nm; fresh in-direction rise, not pre-held steering load.
+RIVIAN_NUDGE_TORQUE = 1.2  # Nm; provisional pending a labeled drive. Fresh rise, not pre-held load.
 RIVIAN_NUDGE_HOLD_TIME = 0.1  # Two consecutive 20 Hz samples while signalled and clear.
 RIVIAN_CONFIRM_COUNTER_TORQUE = 2.0
 
