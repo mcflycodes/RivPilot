@@ -3,7 +3,7 @@ import raylib_nb as rl
 import select
 import sys
 
-from openpilot.system.ui.lib.application import gui_app
+from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.text import wrap_text
 from openpilot.system.ui.widgets import Widget
@@ -22,6 +22,8 @@ else:
   WRAPPED_SPACING = 10
   CENTERED_SPACING = 20
 DEGREES_PER_SECOND = 360.0  # one full rotation per second
+BRAND_TEXT = "RivPilot"
+BRAND_FONT_SIZE = round(TEXTURE_SIZE * 0.16)
 MARGIN_H = 100
 FONT_SIZE = 96
 LINE_HEIGHT = 104
@@ -35,7 +37,6 @@ def clamp(value, min_value, max_value):
 class Spinner(Widget):
   def __init__(self):
     super().__init__()
-    self._logo_texture = gui_app.texture("images/ap_logo.png", TEXTURE_SIZE, TEXTURE_SIZE)
     self._spinner_texture = gui_app.texture("images/spinner_track.png", TEXTURE_SIZE, TEXTURE_SIZE, alpha_premultiply=True)
     self._rotation = 0.0
     self._progress: int | None = None
@@ -63,13 +64,14 @@ class Spinner(Widget):
 
     center = rl.Vector2(rect.width / 2.0, center_y)
     spinner_origin = rl.Vector2(TEXTURE_SIZE / 2.0, TEXTURE_SIZE / 2.0)
-    logo_position = rl.Vector2(center.x - TEXTURE_SIZE / 2.0, center.y - TEXTURE_SIZE / 2.0)
 
     delta_time = rl.get_frame_time()
     self._rotation = (self._rotation + DEGREES_PER_SECOND * delta_time) % 360.0
 
-    # Draw logo first, then loading ring on top
-    rl.draw_texture_v(self._logo_texture, logo_position, rl.WHITE)
+    brand_font = gui_app.font(FontWeight.BOLD)
+    brand_size = measure_text_cached(brand_font, BRAND_TEXT, BRAND_FONT_SIZE)
+    brand_position = rl.Vector2(center.x - brand_size.x / 2, center.y - brand_size.y / 2)
+    rl.draw_text_ex(brand_font, BRAND_TEXT, brand_position, BRAND_FONT_SIZE, 0.0, rl.WHITE)
     rl.draw_texture_pro(self._spinner_texture, rl.Rectangle(0, 0, TEXTURE_SIZE, TEXTURE_SIZE),
                         rl.Rectangle(center.x, center.y, TEXTURE_SIZE, TEXTURE_SIZE),
                         spinner_origin, self._rotation, rl.WHITE)

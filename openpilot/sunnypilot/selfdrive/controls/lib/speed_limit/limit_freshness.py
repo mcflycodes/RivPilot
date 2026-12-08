@@ -26,7 +26,7 @@ MAX_MESSAGE_AGE. A stand-in that cannot answer (no liveness, no GPS service, no 
 not live: fail closed.
 
 FreshLimit decides, on top of that, which limit SLA is given (the applied limit) and whether it may
-raise the cruise target above the driver's selection (sla-follows). Map data glitches both ways, so
+raise the cruise target above its previously authorized target (sla-follows). Map data glitches both ways, so
 both directions are debounced the same (the owner's decision, 2026-12-07): a candidate, the (source, value) current
 now, is applied only once it has been current without a break for HOLD, whether it is higher or lower
 than the limit applied before, which SLA keeps until then. A value or source change, or a frame
@@ -37,10 +37,11 @@ expired, a different value arriving) SLA keeps it until a fixed deadline, GRACE 
 was current with its hold complete, never raising it. Nothing moves that deadline: a frame or two of
 the old value coming back does not renew it (that would chain through unqualified recoveries), only a
 candidate that completes a full HOLD replaces the applied limit, deadline and all; past the deadline SLA
-has no current limit. cruise_target retains a lowering-only cap at the last authorized target until
-a qualified map limit replaces it, a driver change clears it, or disengagement clears it. A qualified
-car limit can only tighten this cap. The returning limit still waits a full hold. The deadline is on the monotonic clock, so a process stall
-or a parked car uses it up.
+has no current limit. cruise_target holds the last applied target unchanged until a qualified map
+limit replaces it, a driver speed choice clears it, or disengagement/disable clears it. Stored selections
+are not new driver choices. Car qualification remains lowering-only. Other planner constraints and
+forced slowdown still win. Expiry of the fixed grace triggers one notification, even if unqualified fresh frames keep
+arriving. Before grace expires there is no loss alert. Fault retention also triggers that notification.
 
 While longitudinal control is off nothing is applied or held, whatever happened before: the off path
 is terminal for the applied limit, its target and may_raise. The candidate keeps being observed, so
@@ -51,21 +52,21 @@ disengagement. A limit that is not current is never a candidate, so a stale valu
 Only a map limit may raise the target. A car-sourced limit (carStateSP) can only lower: the car message
 is fresh whenever the car's CAN is, while the sign reading inside it may be seconds old (parsers keep
 the last sign frame for their timeout), so its freshness proves nothing about the limit; a cap below the
-selection costs little if stale, a raise above it does not. The car limit takes the same hold and grace.
+existing target can only slow the vehicle; it cannot authorize a raise. The car limit takes the same hold and grace.
 
 Two seconds is two consecutive 1 Hz bridge messages agreeing on the limit. The planner's own forced
 slowdown (v_cruise 0), the driver's set-speed changes and disengagement act on the frame they happen,
 outside this module (the set-speed change in SLA's own state machine, device-patch sla-manual).
 
 End-to-end age budget (the one budget, solution_freshness.END_TO_END_BUDGET, for the age of the
-originating solution behind any target raised above the selection (a lowering-only loss cap can persist),
+originating solution authorizing a new raise (an unchanged held target can persist),
 whatever the delivery delay):
   bridge   MAX_SOLUTION_AGE  2.5 s  the solution's expiry, dated at the bridge, carried in the message
                                     and enforced here on the same monotonic clock
   planner  GRACE             2.0 s  the applied limit kept after the last frame it counted, which is
                                     at or before the expiry
                              4.5 s  every bound inclusive on one clock; a target can show on a frame
-                                    exactly at the sum and falls on the next
+                                    exactly at the sum; thereafter only unchanged target retention is permitted
 MAX_MESSAGE_AGE (1.5 s of receipt age) is ANDed with the expiry as an availability condition and adds
 nothing to the budget. The planner's frames are DT_MDL (50 ms) apart, so the first frame without the
 limit comes up to one frame after the last with it; the deadline counts from the last frame with it,
@@ -147,7 +148,11 @@ class FreshLimit:
     self.may_raise = False
     self.faulted = False
     self.last_target: float | None = None
+    self.engagement_target: float | None = None
+    self.loss_pending = False
+    self.loss_notified = False
     self.selection_prev = None
+    self.pending_selection = None  # (carState receive frame, original action time, blocked limit)
     self.manual_since = None
     self.manual_value = None
     self.last_current = None
@@ -175,9 +180,11 @@ class FreshLimit:
     held = current is not None and self.candidate_since is not None and now - self.candidate_since >= HOLD
     if not engaged:
       self.faulted = False
-      self.last_target = None
+      self.loss_notified = self.loss_pending = False
+      self.last_target = self.engagement_target = None
       self.applied = self.deadline = None  # terminal: nothing applied or held outlives a disengagement
     elif held:
+      self.loss_notified = self.loss_pending = False
       self.applied, self.applied_seen, self.deadline = current, now, None
       self.speed_limit_final = float(getattr(resolver, "speed_limit_final_last", 0.))
       self.distance = float(getattr(resolver, "distance", 0.))
@@ -186,6 +193,7 @@ class FreshLimit:
         assert self.applied_seen is not None
         self.deadline = self.applied_seen + GRACE
       if not now <= self.deadline:
+        self.loss_pending = True
         self.applied = self.deadline = None
     if self.applied is None:
       self.speed_limit_final = self.distance = 0.
@@ -196,24 +204,37 @@ class FreshLimit:
   def cruise_target(self, sla, selection: float) -> float:
     """Retain only an actually authorized SLA target, independently of data freshness.
 
-    Map qualification replaces the cap. Car qualification can only tighten it, even when
-    replacing a lost map limit. Inactive/disabled SLA clears it (manual changes win there).
+    Map qualification replaces the held target. Car qualification can only tighten it, even when
+    replacing a lost map limit. Disabling/manual changes clear it; a contained fault retains it while SLA is inactive.
+    After grace, hold the last applied target unchanged, regardless of the stored selection.
     A forced zero wins this frame without becoming the retained target.
     """
-    if not sla.is_active:
-      if self.faulted and self.last_target is not None:
-        return min(selection, self.last_target)
-      self.last_target = None
-      return selection
     if selection <= 0.:
       return selection
+    if not sla.is_active:
+      if self.faulted and self.last_target is not None:
+        return self.last_target
+      self.loss_notified = self.loss_pending = False
+      self.last_target = None
+      if not getattr(sla, "enabled", False):
+        self.engagement_target = None
+      return self.engagement_target if self.engagement_target is not None else selection
     if self.applied is not None:
       if self.may_raise:
+        self.engagement_target = None
         self.last_target = sla.output_v_target
         return self.last_target
-      self.last_target = min(selection, sla.output_v_target,
-                             self.last_target if self.last_target is not None else selection)
-    return min(selection, self.last_target) if self.last_target is not None else selection
+      baseline = self.last_target if self.last_target is not None else self.engagement_target
+      self.last_target = min(sla.output_v_target, baseline if baseline is not None else selection)
+      self.engagement_target = None
+    return self.last_target if self.last_target is not None else selection
+
+  def notify_loss(self) -> bool:
+    """Notify once on grace expiry or a contained fault; flicker cannot renew the deadline."""
+    if self.loss_pending and self.last_target is not None and not self.loss_notified:
+      self.loss_notified = True
+      return True
+    return False
 
   def driver_override(self, sm, selection, engaged, now=None):
     """Block candidates present before the action, including unreleased ones and the guard."""
@@ -226,31 +247,53 @@ class FreshLimit:
       self.last_current = current
     changed = self.selection_prev is not None and abs(selection - self.selection_prev) > 1e-4
     self.selection_prev = selection
-    direct_types = {b.type for b in getattr(sm["carState"], "buttonEvents", ()) if b.type in BUTTONS}
+    events = getattr(sm["carState"], "buttonEvents", ())
+    direct_types = {b.type for b in events if b.type in BUTTONS}
     direct = bool(direct_types)
     resume_mask = 1 << int(RESUME_BUTTON)
     # selfdrived accumulates releases at car rate, so a short click cannot disappear between model frames.
     try:
       state = sm["selfdriveStateSP"]
       toggle = state.buttonsReleaseToggle
-      observed = (state.buttonsPressed | (toggle ^ self.release_toggle)) & BUTTON_MASK
+      indications = state.buttonsPressed | (toggle ^ self.release_toggle)
+      observed = indications & BUTTON_MASK
       buttons = bool(observed)
       self.release_toggle = toggle
     except (KeyError, AttributeError):
       observed = 0
       buttons = False
+    # MADS can leave LKAS pressed indefinitely; only cruise-button evidence settles this window.
+    indication = direct or buttons
     resume = RESUME_BUTTON in direct_types or bool(observed & resume_mask)
     speed_button = bool(direct_types - {RESUME_BUTTON}) or bool(observed & ~resume_mask)
     self.ignore_selection_change = not ENGAGEMENT_IS_SPEED_CHOICE and (not self.engaged_prev or (resume and not speed_button))
     self.engaged_prev = engaged
+    action_time, action_value = now, self.last_current
+    action = changed or direct or buttons
+    if not engaged or self.ignore_selection_change:
+      self.pending_selection = None
+    else:
+      # A planner can read the same carState repeatedly. Only the next received carState
+      # spends the ordering window; explicit button evidence can settle it immediately.
+      frame = getattr(sm, "recv_frame", {}).get("carState", now)
+      if self.pending_selection is not None:
+        pending_frame, action_time, action_value = self.pending_selection
+        if frame != pending_frame or indication:
+          action = True
+          self.pending_selection = None
+        else:
+          self.ignore_selection_change = True
+      elif changed and not indication:
+        self.pending_selection = (frame, now, self.last_current)
+        self.ignore_selection_change = True
     if not engaged:
       self.manual_since = self.manual_value = None
       return False
-    if not self.ignore_selection_change and (changed or direct or buttons):
-      self.manual_since = now
-      self.manual_value = self.last_current
-      self.last_target = None
-    elif (self.manual_since is not None and self.candidate is not None and self.candidate_since is not None
+    if not self.ignore_selection_change and action:
+      self.manual_since = action_time
+      self.manual_value = action_value
+      self.last_target = self.engagement_target = None
+    elif (self.pending_selection is None and self.manual_since is not None and self.candidate is not None and self.candidate_since is not None
           and self.candidate_since > self.manual_since and current != self.manual_value
           and now - self.candidate_since >= HOLD):
       self.manual_since = self.manual_value = None

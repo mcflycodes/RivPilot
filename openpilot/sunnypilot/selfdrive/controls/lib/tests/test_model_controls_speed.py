@@ -146,8 +146,8 @@ def _publication_fields(planner):
                                 governor=SimpleNamespace(load=0, ceiling=1, is_active=False, throttle_scale=lambda: 1.0))
   planner.resolver = SimpleNamespace(speed_limit=0, speed_limit_last=0, speed_limit_final=0, speed_limit_final_last=0,
                                      speed_limit_valid=False, speed_limit_last_valid=False, speed_limit_offset=0,
-                                     distance=0, source=default.speedLimit.resolver.source)
-  planner.sla = SimpleNamespace(state=default.speedLimit.assist.state, is_enabled=False, is_active=False,
+                                     distance=0, source=default.speedLimit.resolver.source.raw)
+  planner.sla = SimpleNamespace(state=default.speedLimit.assist.state.raw, is_enabled=False, is_active=False,
                                 output_v_target=30, output_a_target=0)
   planner.e2e_alerts_helper = SimpleNamespace(green_light_alert=False, lead_depart_alert=False)
 
