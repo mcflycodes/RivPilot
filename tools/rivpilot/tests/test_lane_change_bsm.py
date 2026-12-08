@@ -166,3 +166,38 @@ def test_bsm_dropout_is_separate_from_can_valid_and_engagement():
   ss.laneChangePaused = guard.paused
   controls = SimpleNamespace(CP=SimpleNamespace(brand='rivian'))
   assert not ControlsExt.get_lat_active(controls, {'selfdriveStateSP': ss})
+
+
+def test_wheel_touch_uses_fresh_bus_zero_capacitance_and_stale_fallback():
+  from opendbc.can.parser import CANParser
+  from openpilot.selfdrive.controls.lib.lane_change_override import wheel_touch_active, lane_change_data_event
+  cp = CANParser('rivian_primary_actuator', [('SCCM_WheelTouch', float('nan'))], 0)
+  assert CarStateExt.wheel_touch({Bus.pt: cp}) == (False, False)
+  packer = CANPacker('rivian_primary_actuator')
+  frame = packer.make_can_msg('SCCM_WheelTouch', 0, {
+    'SCCM_WheelTouch_CapacitiveValue': 95, 'SCCM_WheelTouch_Calibration': 100})
+  cp.update([(1_000_000_000, [frame])])
+  assert CarStateExt.wheel_touch({Bus.pt: cp}) == (True, True)
+  # A spoofed hands-on frame on bus 2 cannot refresh the original sensor.
+  cp.update([(1_510_000_000, [(frame[0], frame[1], 2)])])
+  assert CarStateExt.wheel_touch({Bus.pt: cp}) == (False, False)
+  class SM(dict):
+    valid = {'carStateSP': True}
+    alive = {'carStateSP': True}
+  sm = SM(carStateSP=SimpleNamespace(wheelTouchValid=True, wheelTouched=True))
+  assert wheel_touch_active(sm)
+  sm.alive['carStateSP'] = False
+  assert not wheel_touch_active(sm)
+  cs, _ = inputs()
+  assert lane_change_data_event(cs, bsm_valid=False, paused=True) is None
+  from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
+  manager = AlertManager()
+  manager.alerts['laneChangeDataUnavailable/warning'] = object()
+  guard = LaneChangeOverride()
+  guard.paused = True
+  guard.clear_inactive_alerts(manager)
+  assert 'laneChangeDataUnavailable/warning' not in manager.alerts
+  absent = CANParser('rivian_primary_actuator', [], 0)
+  assert CarStateExt.wheel_touch({Bus.pt: absent}) == (False, False)
+  assert 'SCCM_WheelTouch' not in absent.vl
+  assert absent.can_valid

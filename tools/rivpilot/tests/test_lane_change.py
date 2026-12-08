@@ -28,7 +28,7 @@ def helper(mode=0, brand='rivian', cls=DesireHelper):
 
 def state(side='left', torque=0., speed=27.):
   return SimpleNamespace(vEgo=speed, leftBlinker=side == 'left', rightBlinker=side == 'right',
-                         steeringTorque=torque, canValid=True, steeringPressed=abs(torque) > 1., steeringAngleDeg=0.,
+                         steeringTorque=torque, canValid=True, steeringPressed=abs(torque) > 1., steeringAngleDeg=0., steeringRateDeg=0.,
                          leftBlindspot=False, rightBlindspot=False, brakePressed=False)
 
 
@@ -224,7 +224,9 @@ class TestLaneChange(TestCase):
       cs = state(side, 4 * sign)
       assert step(dh, cs, edge=True) == PRE
       assert step(dh, cs) == PRE
-      assert step(dh, cs) == START  # Only the two post-clearance samples count.
+      assert step(dh, cs, 20) == PRE  # Pre-signal held torque never gains a fresh rise.
+      step(dh, state(side))
+      assert step(dh, cs, 2) == START
       for block in ('edge', 'bsm'):
         dh, cs = helper(), state(side)
         step(dh, cs)
@@ -406,3 +408,35 @@ class TestLaneChange(TestCase):
     for name, expected in [('c3_4', (4, 4)), ('c9', (1, 1)), ('d6_7', (4, 2)), ('d10', (3, 2))]:
       assert replay(name, dh.DesireHelper) == expected
       assert replay(name) == (1, 1 if name == "c3_4" else 0)
+
+
+def test_obstacle_clearance_cannot_create_a_release_for_preheld_torque():
+  for brand in ('rivian', 'toyota'):
+    for side, sign in [('left', 1), ('right', -1)]:
+      dh = helper(brand=brand)
+      cs = state('none', 4 * sign)
+      step(dh, cs)
+      cs.leftBlinker, cs.rightBlinker = side == 'left', side == 'right'
+      assert step(dh, cs, 10, edge=True) == PRE
+      assert step(dh, cs, 20) == PRE
+      cs.steeringTorque, cs.steeringPressed = 0., False
+      step(dh, cs)
+      cs.steeringTorque, cs.steeringPressed = 4 * sign, True
+      assert step(dh, cs, 10) == START
+
+
+
+def test_bsm_then_edge_cannot_reauthorize_a_held_nudge():
+  for brand in ('rivian', 'toyota'):
+    dh = helper(brand=brand)
+    cs = state()
+    step(dh, cs)
+    cs.steeringTorque, cs.steeringPressed, cs.leftBlindspot = 4., True, True
+    assert step(dh, cs, 10, edge=True) == PRE
+    cs.leftBlindspot = False
+    assert step(dh, cs, 10, edge=True) == PRE
+    assert step(dh, cs, 20) == PRE
+    cs.steeringTorque, cs.steeringPressed = 0., False
+    step(dh, cs)
+    cs.steeringTorque, cs.steeringPressed = 4., True
+    assert step(dh, cs, 10) == START

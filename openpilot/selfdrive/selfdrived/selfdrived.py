@@ -380,9 +380,9 @@ class SelfdriveD:
 
     # Handle lane change
     if self.CP.brand == 'rivian':
-      if (data_event := lane_change_data_event(CS, bsm_data_valid(self.sm))) is not None:
-        self.events_sp.add(data_event)
       paused = self.lane_change_override.update_from_state(self.enabled, self.mads, CS, self.sm)
+      if (data_event := lane_change_data_event(CS, bsm_data_valid(self.sm), paused)) is not None:
+        self.events_sp.add(data_event)
       if paused:
         self.events_sp.add(self.lane_change_override.pause_event)
 

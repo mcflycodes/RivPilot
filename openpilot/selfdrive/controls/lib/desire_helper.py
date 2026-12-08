@@ -98,8 +98,6 @@ class DesireHelper:
         self.nudge_time = 0.0
         blindspot_at_onset = carstate.leftBlindspot if carstate.leftBlinker else carstate.rightBlindspot
         edge_at_onset = left_edge_detected if carstate.leftBlinker else right_edge_detected
-        if edge_at_onset and not blindspot_at_onset:
-          self.nudge_released = True  # Held torque may qualify only after clearance.
         # Accept a newly observed rise on the signal-on sample; never credit a
         # nudge observed before the signal or time spent steering before it.
         if self.car_brand == "rivian" and self.previous_torque is not None:
@@ -134,7 +132,7 @@ class DesireHelper:
           # Never carry torque duration across an obstacle. After an edge clears,
           # a held nudge may qualify using only newly measured clear-side samples.
           # Blind-spot clearance still requires release and a new nudge.
-          self.nudge_released = not blindspot_detected
+          self.nudge_released = self.nudge_released and not blindspot_detected
           self.nudge_time = 0.0
 
         # Rivian always requires the driver's nudge, including when a legacy timer

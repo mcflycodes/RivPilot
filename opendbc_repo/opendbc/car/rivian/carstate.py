@@ -147,6 +147,7 @@ class CarState(CarStateBase, CarStateExt):
 
     CarStateExt.update_ext(self, ret, can_parsers)
     ret_sp.bsmValid = CarStateExt.bsm_valid(can_parsers)
+    ret_sp.wheelTouchValid, ret_sp.wheelTouched = CarStateExt.wheel_touch(can_parsers)
 
     return ret, ret_sp
 

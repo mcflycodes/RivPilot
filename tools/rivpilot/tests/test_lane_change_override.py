@@ -16,7 +16,7 @@ from opendbc.car.rivian.values import RivianFlags
 
 
 def inputs(left=True, curvature=0.):
-  cs = SimpleNamespace(steeringTorque=0., canValid=True, steeringPressed=False, leftBlindspot=False, rightBlindspot=False,
+  cs = SimpleNamespace(steeringRateDeg=0., steeringTorque=0., canValid=True, steeringPressed=False, leftBlindspot=False, rightBlindspot=False,
                        leftBlinker=left, rightBlinker=not left, vEgo=25.)
   x = np.linspace(0., 100., 33)
   centre = 0.5 * curvature * x ** 2
@@ -170,7 +170,8 @@ def test_real_daemon_entrypoint_handles_mads_only_engagement():
     alive = {'modelV2': True, 'modelDataV2SP': True, 'carStateSP': True}
     logMonoTime = {'modelV2': 123}
 
-  sm = SM(modelV2=model, carStateSP=SimpleNamespace(bsmValid=True), modelDataV2SP=SimpleNamespace(laneTurnDirection=custom.ModelDataV2SP.TurnDirection.none))
+  sm = SM(modelV2=model, carStateSP=SimpleNamespace(bsmValid=True, wheelTouchValid=False, wheelTouched=False),
+          modelDataV2SP=SimpleNamespace(laneTurnDirection=custom.ModelDataV2SP.TurnDirection.none))
   # available is an unused member in the daemon; enabled_toggle is what is
   # published as mads.available and what the real control path consumes.
   mads = SimpleNamespace(enabled_toggle=True, enabled=True, available=False)
@@ -384,3 +385,50 @@ def test_settled_offset_recovers_but_lane_crossing_motion_and_straddling_do_not(
     line.y = (np.asarray(line.y) + 1.).tolist()
   model.position.y = [1.] * 33
   assert not lane_keeping_plan(model, cs.vEgo)  # Vehicle overlaps the lane boundary.
+
+
+def test_completed_unpaused_maneuver_releases_guard_before_curve_or_bsm():
+  guard = LaneChangeOverride()
+  cs, model = inputs()
+  assert not tick(guard, cs, model, 35)
+  assert guard.takeover_armed
+  settled(cs, model)
+  model.action.desiredCurvature = .004  # Strict pause recovery would reject this.
+  cs.steeringTorque = 3.
+  cs.leftBlindspot = True
+  assert not tick(guard, cs, model, 200, bsm_valid=False)
+  assert guard.direction == log.LaneChangeDirection.none
+  assert not guard.takeover_armed
+  assert guard.release_samples == guard.counter_samples == 0
+  cs.leftBlindspot = False
+  model.meta.laneChangeState = log.LaneChangeState.laneChangeStarting
+  assert not tick(guard, cs, model)
+  assert not guard.takeover_armed  # A new initiating nudge gets a new release latch.
+  cs.steeringTorque = -1.
+  assert tick(guard, cs, model, 5)
+
+
+def test_light_torque_manual_turn_unwind_never_escalates():
+  guard = LaneChangeOverride()
+  cs, model = inputs()
+  cs.steeringTorque = -1.
+  assert tick(guard, cs, model, 5)
+  settled(cs, model)
+  model.action.desiredCurvature = .004  # Keep pause active during the unwind.
+  cs.steeringTorque = .99
+  cs.steeringRateDeg = 165.
+  assert tick(guard, cs, model, 500)
+  assert guard.pause_event == custom.OnroadEventSP.EventName.laneChangePaused
+  # Touch covers pauses in wheel motion; stale/unavailable touch falls back to rate/torque.
+  cs.steeringRateDeg = 0.
+  assert tick(guard, cs, model, 500, wheel_touch=True)
+  assert guard.pause_event == custom.OnroadEventSP.EventName.laneChangePaused
+  assert tick(guard, cs, model, 199, wheel_touch=False)
+  assert guard.pause_event == custom.OnroadEventSP.EventName.laneChangePaused
+  assert tick(guard, cs, model, wheel_touch=False)
+  assert guard.pause_event == custom.OnroadEventSP.EventName.laneChangePausedTakeControl
+  # Resting hands must not prevent recovery once override torque and plan settle.
+  model.action.desiredCurvature = 0.
+  cs.steeringTorque = 0.
+  assert not tick(guard, cs, model, 60, wheel_touch=True)
+  assert guard.pause_event is None

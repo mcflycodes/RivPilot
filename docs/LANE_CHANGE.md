@@ -16,7 +16,9 @@ turning on that same signal cannot produce another attempt.
 
 Target road-edge and occupied-BSM flags block starts without a nudge bypass. Blocked
 duration is discarded, including a blocked signal-on sample. After edge clearance,
-held torque may qualify using only new clear-side samples while still signaled.
+a nudge that already qualified as a fresh rise during this activation may remain held and qualify using only
+new clear-side samples while still signaled. Edge blockage never turns pre-signal held torque into a fresh
+rise.
 After BSM clearance, release and a fresh nudge are required. Confirmation cancels
 on braking, loss/change of signal, lateral inactivity, low speed, wheel angle beyond
 15 degrees or opposing confirmation torque above 2.0 Nm. A committed change keeps
@@ -28,7 +30,10 @@ its original direction and may complete after a tap's lamps end. The helper has 
 The guard tracks a direction from a lane change this system actually started
 (the helper's starting/finishing state). Model desire probability alone never
 creates a pause or a disengaged pending guard. A latched direction survives
-helper cancellation and disengagement/re-engagement until the plan settles.
+disengagement/re-engagement until the plan settles. An unpaused maneuver releases its direction and takeover
+counters as soon as the helper is off, turn desire is none and lane-change probability is below 0.02. Ordinary
+curve torque or later BSM cannot act on a completed maneuver. A new start gets a fresh release-to-arm latch.
+Strict geometric recovery applies to paused or disengaged maneuvers.
 
 Opposing torque >=1.0 Nm needs five consecutive 100 Hz samples, armed from the
 start. Interrupted spikes reset the counter. Same-direction >=2.5 Nm takeover
@@ -46,19 +51,28 @@ The existing take-control presentation/sound is used only when all are true:
 - The pause has lasted at least **3 seconds since pause onset**.
 - Both blinkers are off.
 - For at least **2 consecutive seconds**, steeringPressed is false and absolute
-  driver torque is below 1.0 Nm.
+  driver torque is below 1.0 Nm, absolute wheel rate is below 5 degrees/s, and no fresh capacitive wheel touch is detected.
 
 An actively steering driver gets the normal pause warning, not the siren. Driver
 input immediately removes any retained critical alert from the alert manager;
 its normal four-second display minimum cannot keep sounding after input returns.
-Normal recovery clears the pause and prevents escalation. Both pause events are
+Wheel motion or fresh capacitive touch also resets the hands-off counter. Wheel touch uses the original
+SCCM_WheelTouch on bus 0, comparing capacitance with 90% of calibration, matching the existing Rivian
+controller. Its own 0.5-second freshness flag is published through carStateSP; stale, unavailable or invalid
+touch falls back to torque and wheel rate. No bus-2 synthetic hands-on frame counts. The 5 degrees/s bound is
+below the measured 13.8 degrees/s median during the reviewed manual unwind; combined touch and motion reject
+every hands-off sample in that window. This is an escalation backstop, not a guarantee of hand detection.
+
+Normal recovery clears the pause and prevents escalation. The BSM-unavailable start warning is suppressed and
+any retained copy cleared while paused. Both pause events are
 warning-only and use existing sounds.
 
 ## Recovery: settled motion, with lane-boundary clearance
 
 Recovery requires signal-off >=1 s, helper/turn desire none, model lane-change
 probability <0.02, steeringPressed false, absolute driver torque <1 Nm, fresh BSM
-and a clear committed target side. Ten distinct fresh model publications must
+and a clear committed target side. Capacitive touch does not prevent normal recovery when the driver releases
+override torque and the plan is settled. Ten distinct fresh model publications must
 pass the geometric/command checks. Invalid or repeated publications cannot advance
 that counter. Re-engagement does not bypass a latched maneuver's recovery checks.
 
@@ -117,7 +131,9 @@ Main had no 0.30 s nudge hold. This PR adds a fresh-directional 0.30 s
 steeringPressed hold for other brands, without the Rivian raw torque threshold.
 Their timer modes remain available without a nudge. Shared changes consume one
 attempt per activation, require one second off to re-arm, remove the road-edge
-nudge bypass, reset blocked duration and require a new nudge after BSM clearance.
+nudge bypass, reset blocked duration and require a new nudge after BSM clearance. For every brand, an edge
+never creates release eligibility from pre-held torque or restores eligibility lost to BSM; release followed
+by a fresh nudge is required in those cases.
 Confirmation cancels on direction loss/change, opposing steeringPressed torque
 or braking in NUDGE mode; starting changes cancel on opposing torque or low speed.
 Completion returns to off instead of repeating on a persistent signal. The raw

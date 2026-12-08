@@ -212,6 +212,19 @@ class CarStateExt:
     ret.buttonEvents = button_events
 
   @staticmethod
+  def wheel_touch(can_parsers: dict[StrEnum, CANParser]) -> tuple[bool, bool]:
+    cp = can_parsers[Bus.pt]
+    if "SCCM_WheelTouch" not in cp.vl:  # GEN2 has no sensor; do not add a CAN health requirement.
+      return False, False
+    last_seen = cp.ts_nanos["SCCM_WheelTouch"]["SCCM_WheelTouch_CapacitiveValue"]
+    valid = last_seen > 0 and 0 <= cp._last_update_nanos - last_seen <= 500_000_000
+    values = cp.vl["SCCM_WheelTouch"]
+    # Match the existing Rivian controller's capacitive comparison, using the
+    # original bus-0 frame, never the controller's bus-2 synthetic hands-on frame.
+    touched = values["SCCM_WheelTouch_CapacitiveValue"] > values["SCCM_WheelTouch_Calibration"] * 0.9
+    return valid, bool(valid and touched)
+
+  @staticmethod
   def bsm_valid(can_parsers: dict[StrEnum, CANParser]) -> bool:
     park = can_parsers.get(Bus.alt)
     if park is None:

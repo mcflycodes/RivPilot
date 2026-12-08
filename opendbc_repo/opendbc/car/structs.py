@@ -178,3 +178,5 @@ class CarControlSP:
 class CarStateSP:
   speedLimit: float = auto_field()
   bsmValid: bool = auto_field()
+  wheelTouchValid: bool = auto_field()
+  wheelTouched: bool = auto_field()

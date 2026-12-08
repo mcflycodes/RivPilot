@@ -6,6 +6,7 @@ import numpy as np
 from openpilot.cereal import log, custom
 from openpilot.common.realtime import DT_CTRL
 
+MANUAL_STEERING_RATE = 5.0  # deg/s; wheel motion prevents hands-off escalation.
 COUNTER_TORQUE = 1.0
 DRIVER_TAKEOVER_TORQUE = 2.5
 NUDGE_RELEASE_TORQUE = 1.2
@@ -23,8 +24,13 @@ def bsm_data_valid(sm):
   return sm.valid['carStateSP'] and sm.alive['carStateSP'] and sm['carStateSP'].bsmValid
 
 
-def lane_change_data_event(cs, bsm_valid=False):
-  if not bsm_valid and cs.leftBlinker != cs.rightBlinker:
+def wheel_touch_active(sm):
+  return (sm.valid['carStateSP'] and sm.alive['carStateSP'] and
+          sm['carStateSP'].wheelTouchValid and sm['carStateSP'].wheelTouched)
+
+
+def lane_change_data_event(cs, bsm_valid=False, paused=False):
+  if not paused and not bsm_valid and cs.leftBlinker != cs.rightBlinker:
     return custom.OnroadEventSP.EventName.laneChangeDataUnavailable
   return None
 
@@ -104,6 +110,8 @@ class LaneChangeOverride:
     # even after the driver starts steering or the plan recovers.
     if self.pause_event != custom.OnroadEventSP.EventName.laneChangePausedTakeControl:
       manager.alerts.pop('laneChangePausedTakeControl/warning', None)
+    if self.paused:
+      manager.alerts.pop('laneChangeDataUnavailable/warning', None)
     if not self.paused:
       manager.alerts.pop('laneChangePaused/warning', None)
 
@@ -114,22 +122,33 @@ class LaneChangeOverride:
       sm['modelDataV2SP'].laneTurnDirection != custom.ModelDataV2SP.TurnDirection.none,
       sm.logMonoTime['modelV2'],
       sm['lateralManeuverPlan'].desiredCurvature if sm.valid['lateralManeuverPlan'] else None,
-      bsm_valid=bsm_data_valid(sm))
+      bsm_valid=bsm_data_valid(sm), wheel_touch=wheel_touch_active(sm))
 
-  def update(self, enabled, cs, model, model_valid=True, turn_desire=False, model_id=None, commanded_curvature=None, bsm_valid=False):
+  def update(self, enabled, cs, model, model_valid=True, turn_desire=False, model_id=None, commanded_curvature=None, bsm_valid=False, wheel_touch=False):
     was_paused = self.paused
     reenabled = enabled and self.was_enabled is False
     self.was_enabled = enabled
     changing = model.meta.laneChangeState in (log.LaneChangeState.laneChangeStarting,
                                               log.LaneChangeState.laneChangeFinishing)
+    prob = model.meta.desireState
+    desire_none = model.meta.laneChangeState == log.LaneChangeState.off and not turn_desire
+    completed = (model_valid and desire_none and len(prob) > 4 and
+                 math.isfinite(prob[3] + prob[4]) and prob[3] + prob[4] < 0.02)
+    # Normal completion releases the maneuver guard before unrelated torque/BSM
+    # can trigger it. Only paused/disengaged maneuvers need geometric recovery.
+    if not self.paused and enabled and not reenabled and completed:
+      self.direction = log.LaneChangeDirection.none
+      self.release_samples = self.counter_samples = self.clear_frames = 0
+      self.takeover_armed = False
     if changing and model_valid and self.direction == log.LaneChangeDirection.none:
+      self.release_samples = self.counter_samples = self.clear_frames = 0
+      self.takeover_armed = False
       self.direction = model.meta.laneChangeDirection
     if self.direction != log.LaneChangeDirection.none and not bsm_valid:
       self.paused = True
 
     # Disengagement cannot retract a model pulse. Preserve protection until the
     # same measured recovery checks pass, including pulses first seen disabled.
-    prob = model.meta.desireState
     if not enabled and self.direction != log.LaneChangeDirection.none:
       self.paused = True
     if reenabled and self.direction != log.LaneChangeDirection.none:
@@ -157,7 +176,9 @@ class LaneChangeOverride:
     signal_off = not cs.leftBlinker and not cs.rightBlinker
     self.off_samples = min(300, self.off_samples + 1) if signal_off else 0
     self.off_time = self.off_samples * DT_CTRL
-    hands_off = not cs.steeringPressed and abs(cs.steeringTorque) < COUNTER_TORQUE
+    driver_released = not cs.steeringPressed and abs(cs.steeringTorque) < COUNTER_TORQUE
+    hands_off = (driver_released and not wheel_touch and
+                 abs(cs.steeringRateDeg) < MANUAL_STEERING_RATE)
     self.pause_samples = self.pause_samples + 1 if was_paused else 0
     self.hands_off_samples = min(200, self.hands_off_samples + 1) if self.paused and hands_off else 0
     if self.direction == log.LaneChangeDirection.none and not self.paused:
@@ -166,7 +187,7 @@ class LaneChangeOverride:
     desire_none = model.meta.laneChangeState == log.LaneChangeState.off and not turn_desire
     settled = (model_valid and bsm_valid and desire_none and len(prob) > 4 and
                math.isfinite(prob[3] + prob[4]) and prob[3] + prob[4] < 0.02 and
-               hands_off and not occupied)
+               driver_released and not occupied)
     if not settled:
       self.clear_frames = 0
     elif new_model:
