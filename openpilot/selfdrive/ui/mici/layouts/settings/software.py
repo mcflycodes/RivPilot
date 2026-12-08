@@ -4,6 +4,7 @@ import raylib_nb as rl
 from enum import IntEnum
 from collections.abc import Callable
 
+from openpilot.common.version import available_update_branches
 from openpilot.common.time_helpers import system_time_valid
 from openpilot.selfdrive.ui.mici.layouts.settings.device.device_layout import EngagedConfirmationButton
 from openpilot.selfdrive.ui.mici.widgets.info import InfoLayoutMici
@@ -198,7 +199,7 @@ class BranchSelectPage(NavScroller):
     params = ui_state.params
     current_git_branch = params.get("GitBranch") or ""
     branches_str = params.get("UpdaterAvailableBranches") or ""
-    branches = [b for b in branches_str.split(",") if b]
+    branches = available_update_branches(b for b in branches_str.split(",") if b)
 
     for b in [current_git_branch, "devel-staging", "devel", "nightly", "nightly-dev", "master"]:
       if b in branches:

@@ -6,6 +6,7 @@ See the LICENSE.md file in the root directory for more details.
 """
 import subprocess
 
+from openpilot.common.version import available_update_branches, is_rivpilot_prebuilt
 from openpilot.selfdrive.ui.layouts.settings.software import SoftwareLayout
 from openpilot.selfdrive.ui.sunnypilot.branches import is_prebuilt_branch
 from openpilot.selfdrive.ui.ui_state import ui_state
@@ -54,11 +55,11 @@ class SoftwareLayoutSP(SoftwareLayout):
   def _on_select_branch(self):
     current_git_branch = ui_state.params.get("GitBranch") or ""
     branches_str = ui_state.params.get("UpdaterAvailableBranches") or ""
-    branches = [b for b in branches_str.split(",") if b]
+    branches = available_update_branches(b for b in branches_str.split(",") if b)
     current_target = ui_state.params.get("UpdaterTargetBranch") or ""
     top_level_branches = [current_git_branch, "release-mici", "release-tizi", "staging", "dev", "master"]
 
-    if HARDWARE.get_device_type() == "tici":
+    if HARDWARE.get_device_type() == "tici" and not is_rivpilot_prebuilt():
       top_level_branches = ["release-tici", "staging-tici"]
       branches = [b for b in branches if b.endswith("-tici")]
 

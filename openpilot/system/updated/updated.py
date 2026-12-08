@@ -17,7 +17,7 @@ from openpilot.common.markdown import parse_markdown
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.common.hardware import AGNOS, HARDWARE
-from openpilot.common.version import SP_BRANCH_MIGRATIONS
+from openpilot.common.version import SP_BRANCH_MIGRATIONS, available_update_branches, is_rivpilot_prebuilt, RIVPILOT_PREBUILT_CHANNELS
 
 LOCK_FILE = os.getenv("UPDATER_LOCK_FILE", "/tmp/safe_staging_overlay.lock")
 STAGING_ROOT = os.getenv("UPDATER_STAGING_ROOT", "/data/safe_staging")
@@ -228,6 +228,8 @@ class Updater:
   @property
   def target_branch(self) -> str:
     b: str | None = self.params.get("UpdaterTargetBranch")
+    if is_rivpilot_prebuilt() and b not in RIVPILOT_PREBUILT_CHANNELS:
+      return self.get_branch(BASEDIR)
     if b is None:
       b = self.get_branch(BASEDIR)
     b = SP_BRANCH_MIGRATIONS.get((HARDWARE.get_device_type(), b), b)
@@ -262,8 +264,9 @@ class Updater:
     self.params.put("UpdaterTargetBranch", self.target_branch, block=True)
 
     self.params.put_bool("UpdaterFetchAvailable", self.update_available, block=True)
-    if len(self.branches):
-      self.params.put("UpdaterAvailableBranches", ','.join(self.branches.keys()), block=True)
+    branches = available_update_branches(self.branches)
+    if branches or is_rivpilot_prebuilt():
+      self.params.put("UpdaterAvailableBranches", ','.join(branches), block=True)
 
     last_uptime_onroad = self.params.get("UptimeOnroad", return_default=True)
     last_route_count = self.params.get("RouteCount", return_default=True)
@@ -342,6 +345,8 @@ class Updater:
       x = re.fullmatch(ls_remotes_re, line.strip())
       if x is not None and x.group('branch_name') not in excluded_branches:
         self.branches[x.group('branch_name')] = x.group('commit_sha')
+
+    self.branches = defaultdict(str, {b: self.branches[b] for b in available_update_branches(self.branches)})
 
     cur_branch = self.get_branch(OVERLAY_MERGED)
     cur_commit = self.get_commit_hash(OVERLAY_MERGED)

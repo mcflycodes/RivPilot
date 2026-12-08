@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cache
 import json
@@ -15,6 +16,20 @@ TESTED_SP_BRANCHES = ['staging-c3', 'staging-c3-new', 'staging']
 MASTER_SP_BRANCHES = ['master']
 RELEASE_BRANCHES = ['release-tizi-staging', 'release-mici-staging', 'release-tizi', 'release-mici', 'nightly']
 TESTED_BRANCHES = RELEASE_BRANCHES + ['devel-staging', 'nightly-dev'] + RELEASE_SP_BRANCHES + TESTED_SP_BRANCHES
+
+RIVPILOT_PREBUILT_CHANNELS = ("rivpilot", "rivpilot-staging")
+
+
+def is_rivpilot_prebuilt() -> bool:
+  """Artifact policy only; do not change upstream feature/release classification."""
+  return get_build_metadata().channel in RIVPILOT_PREBUILT_CHANNELS
+
+
+def available_update_branches(branches: Iterable[str]) -> list[str]:
+  if is_rivpilot_prebuilt():
+    return [b for b in branches if b in RIVPILOT_PREBUILT_CHANNELS]
+  return list(branches)
+
 
 CHESTNUT_BRANCHES = {
   "staging": "staging-chestnut",
