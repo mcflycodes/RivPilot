@@ -311,6 +311,7 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
       vTarget @3 :Float32;
       aTarget @4 :Float32;
       shadow @5 :ShadowDecision; # device-patch sla-shadow: append-only telemetry, never a control input
+      heldTarget @6 :Float32; # m/s, last applied target during data loss; independent of forced zero/other caps
 
       struct ShadowDecision {
         version @0 :UInt8; # 0: absent in older logs; 1: this contract
@@ -324,8 +325,8 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
         appliedLimit @8 :Float32; # m/s; 0 when none
         appliedSource @9 :Source;
         lossGrace @10 :Bool;
-        lossCap @11 :Bool;
-        cappedValue @12 :Float32; # m/s, min(selection, retained target); 0 without retention
+        lossCap @11 :Bool; # legacy field name: target hold after grace, not a stored-selection cap
+        cappedValue @12 :Float32; # legacy name: m/s held target, not a slew/cap; 0 without retention
         manualLock @13 :Bool;
         intent @14 :Intent;
         candidateLimit @15 :Float32; # m/s
@@ -441,8 +442,9 @@ struct OnroadEventSP @0xda96579883444c35 {
     jetlinkReady @35;
     jetlinkLinkLost @36;
     jetlinkChime @37;
-    laneChangePaused @38;
-    laneChangePausedTakeControl @39;
+    speedLimitDataLost @38;
+    laneChangePaused @39;
+    laneChangePausedTakeControl @40;
   }
 }
 

@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+import numpy as np
+
 from .test_sla import MessageRig, MPH, STEP, DT_MDL, speed_limit_assist
 from .shadow_trace import trace, digest
 from openpilot.cereal import custom
@@ -28,7 +30,8 @@ class TestShadow(unittest.TestCase):
   def test_differential_pinned_main_targets(self):
     baseline = json.loads((HERE / "shadow_main_digest.json").read_text())
     self.assertEqual(baseline["base"], "35dffca2d71d482d6c705aeb18e5b4fa6eb0e44b")
-    for mode in Mode:
+    # Shadow-only modes retain pinned-main controls; Assist intentionally changes engagement/hold behavior.
+    for mode in (Mode.off, Mode.information, Mode.warning):
       frames, _samples = trace(mode)
       with self.subTest(mode=mode):
         self.assertEqual(len(frames), baseline["traces"][mode.name]["frames"])
@@ -161,6 +164,13 @@ class TestShadow(unittest.TestCase):
         if frame == 121:
           r.mapd_publishing = True
         r.drive(DT_MDL, 50, set_by_hand=60. if frame == 110 else None, engaged=frame != 120)
+        # All SLA publication fields accept numerical-library scalar inputs, not just the shadow minimum.
+        for name in ("speed_limit", "speed_limit_last", "speed_limit_final", "speed_limit_final_last", "speed_limit_offset", "distance"):
+          setattr(r.planner.resolver, name, np.float64(getattr(r.planner.resolver, name)))
+        r.planner.resolver.source = np.int64(r.planner.resolver.source)
+        r.sla.state = np.int64(r.sla.state)
+        r.sla.is_enabled, r.sla.is_active = np.bool_(r.sla.is_enabled), np.bool_(r.sla.is_active)
+        r.sla.reported_v_target, r.sla.output_a_target = np.float64(r.sla.reported_v_target), np.float64(r.sla.output_a_target)
         pm = mock.Mock()
         r.planner.publish_longitudinal_plan_sp(r.sm, pm)
         wire = pm.send.call_args.args[1].longitudinalPlanSP.speedLimit.assist.shadow
@@ -223,6 +233,33 @@ class TestShadow(unittest.TestCase):
     self.assertTrue(r.planner.sla_shadow_sample["fault"])
     self.assertFalse(r.planner.sla_shadow_sample["valid"])
     self.assertAlmostEqual(r.planner.output_v_target / MPH, 20.)
+
+  def test_numpy_inputs_publish_without_fault(self):
+    r = self.rig()
+    r.drive(STEP, 50)
+    for name in ("speed_limit", "speed_limit_final_last", "distance"):
+      setattr(r.planner.resolver, name, np.float64(getattr(r.planner.resolver, name)))
+    r.planner.resolver.source = np.int64(r.planner.resolver.source)
+    r.planner.fresh_limit.observed_at = np.float64(r.now)
+    r.sm["liveMapDataSP"].solutionExpiryMonoTime = np.uint64(r.sm["liveMapDataSP"].solutionExpiryMonoTime)
+    shadow.observe(r.planner, r.sm, np.float64(50 * MPH), np.float64(0), np.float64(68 * MPH),
+                   np.float64(68 * MPH), True, False)
+    source = custom.LongitudinalPlanSP.LongitudinalPlanSource
+    shadow.arbitrate(r.planner, {source.cruise: (68 * MPH, 0.), source.sccVision: (np.float64(20 * MPH), 0.)})
+    sample = r.planner.sla_shadow_sample
+    for name, value in sample.items():
+      self.assertIn(type(value), (float, int, bool, str), (name, type(value)))
+    message = custom.LongitudinalPlanSP.new_message()
+    shadow.publish(r.planner, message.speedLimit.assist)
+    with custom.LongitudinalPlanSP.from_bytes(message.to_bytes()) as wire:
+      self.assertTrue(wire.speedLimit.assist.shadow.valid)
+      self.assertFalse(wire.speedLimit.assist.shadow.fault)
+      self.assertAlmostEqual(wire.speedLimit.assist.shadow.vTarget / MPH, 20., places=4)
+    r.sla.rivpilot_supported = False
+    shadow.observe(r.planner, r.sm, 0., 0., np.float64(30.), 30., True, False)
+    shadow.publish(r.planner, message.speedLimit.assist)
+    self.assertTrue(message.speedLimit.assist.shadow.valid)
+    self.assertEqual(message.speedLimit.assist.shadow.vTarget, 30.)
 
   def test_bad_publication_keeps_control_fields_and_marks_fault(self):
     plan = custom.LongitudinalPlanSP.new_message()
@@ -392,8 +429,8 @@ class TestShadow(unittest.TestCase):
 
   def test_schema_append_only_and_old_log_absence(self):
     schema = custom.LongitudinalPlanSP.SpeedLimit.Assist.schema
-    fields = ("state", "enabled", "active", "vTarget", "aTarget", "shadow")
-    self.assertEqual({name: f.proto.ordinal.explicit for name, f in schema.fields.items()}, dict(zip(fields, range(6), strict=True)))
+    fields = ("state", "enabled", "active", "vTarget", "aTarget", "shadow", "heldTarget")
+    self.assertEqual({name: f.proto.ordinal.explicit for name, f in schema.fields.items()}, dict(zip(fields, range(7), strict=True)))
     names = ("version", "valid", "supported", "vTarget", "fresh", "solutionExpiryMonoTime", "graceDeadlineMonoTime", "mayRaise", "appliedLimit",
              "appliedSource", "lossGrace", "lossCap", "cappedValue", "manualLock", "intent", "candidateLimit",
              "candidateSource", "holdProgress", "fault", "state", "slaTarget", "faultReason")

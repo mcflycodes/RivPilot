@@ -5,7 +5,7 @@ from openpilot.cereal import custom
 from openpilot.common.constants import CV
 from openpilot.sunnypilot.exception_guard import log_exception
 from opendbc.car.structs import car
-from opendbc.sunnypilot.car.rivian.carstate_ext import MAX_SET_SPEED
+from opendbc.sunnypilot.car.rivian.carstate_ext import MAX_SET_SPEED, MIN_SET_SPEED
 
 State = custom.LongitudinalPlanSP.SpeedLimit.AssistState
 BUTTONS = (car.CarState.ButtonEvent.Type.accelCruise, car.CarState.ButtonEvent.Type.decelCruise,
@@ -53,8 +53,14 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override, now=
   """One exception boundary around resolver, qualification, SLA and loss-cap application."""
   planner.sla_update_faulted = False  # Per-frame observation, independent of control recovery state.
   selection = max(0., finite(v_cruise))
-  previous = planner.fresh_limit.last_target
+  fresh = planner.fresh_limit
+  previous = fresh.last_target
+  notified_before = fresh.loss_notified
   try:
+    if getattr(planner.sla, "rivpilot_supported", False) and engaged and not fresh.engaged_prev:
+      # Rivian PCM cruise initializes from current cluster speed, bounded by its normal set-speed range.
+      # Keep that engagement baseline separate from both stored selection and a qualified SLA target.
+      fresh.engagement_target = min(target_ceiling(), max(MIN_SET_SPEED, finite(getattr(sm['carState'], 'vEgoCluster', v_ego))))
     planner.resolver.update(v_ego, sm)
     sla = planner.sla
     if not getattr(sla, "rivpilot_supported", False):
@@ -81,7 +87,9 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override, now=
       fresh.faulted = False
     sla.output_v_target = min(target_ceiling(), finite(sla.output_v_target)) if sla.is_active else 255.
     target = fresh.cruise_target(sla, selection)
-    if sla.is_active and fresh.applied is None:
+    if (sla.is_active or fresh.faulted) and fresh.notify_loss():
+      planner.events_sp.add(custom.OnroadEventSP.EventName.speedLimitDataLost)
+    if (sla.is_active or fresh.faulted) and fresh.applied is None:
       sla.reported_v_target = target  # Publish the effective target without altering source arbitration.
     else:
       sla.reported_v_target = sla.output_v_target
@@ -103,4 +111,11 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override, now=
       pass  # Even a damaged intent input cannot escape the failure boundary.
     for name in ("speed_limit", "speed_limit_last", "speed_limit_final", "speed_limit_final_last", "speed_limit_offset", "distance"):
       setattr(planner.resolver, name, 0.)
-    return min(selection, previous) if previous is not None else selection
+    fresh.loss_notified = notified_before
+    fresh.loss_pending = previous is not None
+    if fresh.notify_loss():
+      planner.events_sp.add(custom.OnroadEventSP.EventName.speedLimitDataLost)
+    target = previous if previous is not None else (
+      fresh.engagement_target if engaged and fresh.engagement_target is not None else selection)
+    planner.sla.reported_v_target = target
+    return target if selection > 0. else selection
