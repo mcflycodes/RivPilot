@@ -1,0 +1,52 @@
+# RivPilot development tools
+
+These tools supplement the upstream source. They do not establish that a build is safe
+on the road. See the root README, [SLA behavior](../../docs/SPEED_LIMIT_ASSIST.md) and
+[release/merge procedure](../../docs/RELEASING.md).
+
+| Path | Purpose |
+|---|---|
+| archive/ | Local drive log/video copying and indexing |
+| osm/ | Offline map compilation, control lookup and coverage evaluation |
+| detector/ | Offline detector evaluation and explicitly authorized parked benchmarking |
+| tests/ | SLA behavior and acceptance oracle |
+| release/ | Release provenance, manifests and validation tests |
+| gates.py | Full C8 validation with test inventory and fault injection |
+| upstream-merge.sh | Deliberate local merge into a review branch; never pushes |
+
+## Gates
+
+From the checkout root, initialize the neural-network-data submodule and install the
+locked testing environment as described in the root README. Keep the upstream remote
+available for the lint merge base.
+
+```bash
+uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/rivpilot/gates.py
+tools/rivpilot/test-tools.sh
+tools/rivpilot/check-spelling.sh
+```
+
+The full gate runs ruff on fork-changed Python files, verifies the harness manifest,
+runs every required patch case and inventoried upstream module, and injects faults to
+verify that incomplete or damaged test runs fail. `gate-inventory.json` records exact
+collected cases/modules and the narrowly expected upstream assertion failures. A skipped,
+missing, interrupted or newly failing required test is not a pass. `--no-selftest` is for
+local diagnosis only; CI and releases must run the full gate.
+
+The harness tripwire records files that shape test execution. After an intentional,
+reviewed harness change (including renamed imports), regenerate it and commit it with
+the change:
+
+```bash
+uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/rivpilot/gates.py --write-harness-manifest
+```
+
+Do not regenerate an inventory merely to conceal a failure. Use `--print-inventory` to
+inspect collection; review every added, removed or changed expectation. The threat model
+is accidental false-green runs from reviewed code, not malicious code able to forge
+in-process results. Code review remains necessary.
+
+Tool suites run in separate Python processes because independent native schema loaders
+can collide in one interpreter. Detector tests use synthetic inputs and visibly skip the
+local-weight smoke case when weights are absent. They do not contact a device or download
+private data. Device benchmark commands in detector/ require separate owner authorization.
