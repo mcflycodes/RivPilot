@@ -20,8 +20,9 @@ TESTED_BRANCHES = RELEASE_BRANCHES + ['devel-staging', 'nightly-dev'] + RELEASE_
 RIVPILOT_PREBUILT_CHANNELS = ("rivpilot", "rivpilot-staging")
 
 
+@cache
 def is_rivpilot_prebuilt() -> bool:
-  """Artifact policy only; do not change upstream feature/release classification."""
+  """Artifact policy only; the installed channel stays fixed until process restart."""
   return get_build_metadata().channel in RIVPILOT_PREBUILT_CHANNELS
 
 
