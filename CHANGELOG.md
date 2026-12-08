@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Require successful GitHub CI on the exact main commit before building a staging candidate.
+  Staging validation does not publish a device release.
+
 ## Initial public release — unreleased
 
 - Establish RivPilot identity, licensing acknowledgments, safety documentation and reporting policies.
