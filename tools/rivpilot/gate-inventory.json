@@ -92,7 +92,19 @@
     "tools/rivpilot/tests/test_sla_oracle.py::TestRandomizedSequences::test_planner_mixed_sequences",
     "tools/rivpilot/tests/test_sla_settings.py::test_schema_assist_eligibility_by_brand_and_capabilities",
     "tools/rivpilot/tests/test_sla_settings.py::test_tici_assist_selection_and_downgrade_by_brand_and_capabilities",
-    "tools/rivpilot/tests/test_sla_settings.py::test_tici_missing_car_params_disables_assist_without_rewriting_selection"
+    "tools/rivpilot/tests/test_sla_settings.py::test_tici_missing_car_params_disables_assist_without_rewriting_selection",
+    "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_deliberate_highway_both_directions",
+    "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_held_torque_requires_release",
+    "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_resting_and_short_pulses",
+    "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_obstacles_never_accept_or_queue_nudge",
+    "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_finish_abort_and_timeout_are_one_shot",
+    "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_timer_modes_without_nudge",
+    "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_pre_cancel_consumes_activation",
+    "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_off_unchanged_and_low_speed_turn_after_change",
+    "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_incident_replays",
+    "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_base_replay_regression",
+    "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_controller_obstacles_cannot_be_overridden",
+    "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_counter_torque_both_directions"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

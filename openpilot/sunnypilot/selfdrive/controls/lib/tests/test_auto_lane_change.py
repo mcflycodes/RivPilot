@@ -267,8 +267,8 @@ class TestAutoLaneChangeController(OpenpilotTestCase):
     assert self.alc.auto_lane_change_allowed
 
   @parameterized.expand(AUTO_LANE_CHANGE_TIMER_COMBOS)
-  def test_nudge_overrides_edge_in_lane_change_blocked(self, timer_state, timer_delay):
-    """Test that lane_change_blocked is False when nudge applied with edge-only."""
+  def test_nudge_does_not_override_edge_in_lane_change_blocked(self, timer_state, timer_delay):
+    """Test that an edge blocks even when a nudge is applied."""
     self._reset_states()
     self.alc.lane_change_set_timer = timer_state
 
@@ -276,9 +276,9 @@ class TestAutoLaneChangeController(OpenpilotTestCase):
     self.alc.update_lane_change(blindspot_detected=False, edge_detected=True, brake_pressed=False, torque_applied=False)
     assert self.alc.lane_change_blocked
 
-    # Edge detected, nudge applied - should NOT be blocked
+    # Edge detected, nudge applied - should remain blocked
     self.alc.update_lane_change(blindspot_detected=False, edge_detected=True, brake_pressed=False, torque_applied=True)
-    assert not self.alc.lane_change_blocked
+    assert self.alc.lane_change_blocked
 
   @parameterized.expand(AUTO_LANE_CHANGE_TIMER_COMBOS)
   def test_nudge_does_not_override_bsm_in_lane_change_blocked(self, timer_state, timer_delay):
