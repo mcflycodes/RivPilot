@@ -78,6 +78,7 @@ class DummyCarState:
     self.rightBlinker = rightBlinker
     self.leftBlindspot = leftBlindspot
     self.rightBlindspot = rightBlindspot
+    self.steeringAngleDeg = 0.0
     self.steeringPressed = steeringPressed
     self.steeringTorque = steeringTorque
     self.brakePressed = brakePressed
@@ -120,14 +121,17 @@ class TestDesireHelperIntegration(OpenpilotTestCase):
 
   def test_nudge_does_not_override_edge_detection(self, set_lane_turn_params):
     """Manual steering nudge must not override road edge detection."""
-    dh = DesireHelper()
-    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
-    carstate = DummyCarState(vEgo=15, leftBlinker=True, steeringPressed=True, steeringTorque=1)
-    for _ in range(10):
-      dh.update(carstate, True, 1.0, left_edge_detected=True, right_edge_detected=False)
-    assert dh.lane_change_state == LaneChangeState.preLaneChange
-    assert dh.lane_change_direction == LaneChangeDirection.left
-    assert dh.desire == log.Desire.none
+    for edge in (False, True):
+      dh = DesireHelper()
+      dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
+      carstate = DummyCarState(vEgo=15, leftBlinker=True)
+      dh.update(carstate, True, 1.0, left_edge_detected=edge)
+      carstate.steeringPressed, carstate.steeringTorque = True, 1
+      for _ in range(10):
+        dh.update(carstate, True, 1.0, left_edge_detected=edge, right_edge_detected=False)
+      assert dh.lane_change_state == (LaneChangeState.preLaneChange if edge else LaneChangeState.laneChangeStarting)
+      assert dh.lane_change_direction == LaneChangeDirection.left
+      assert dh.desire == (log.Desire.none if edge else log.Desire.laneChangeLeft)
 
   def test_nudge_does_not_override_bsm(self, set_lane_turn_params):
     """Manual steering nudge must NOT override BSM blindspot detection."""

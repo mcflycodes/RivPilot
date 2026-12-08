@@ -7,11 +7,16 @@
     "(path:line). A new entry needs the repository owner's approval."
   ],
   "patch_tests": [
+    "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_angle_gate_timer_and_platform_scope",
     "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_base_replay_regression",
+    "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_brake_consumes_nudge_confirmation",
+    "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_confirmation_counter_magnitude_and_direction",
     "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_controller_obstacles_cannot_be_overridden",
     "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_counter_torque_both_directions",
     "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_deliberate_highway_both_directions",
     "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_finish_abort_and_timeout_are_one_shot",
+    "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_fresh_hand_turn_and_genuine_highway_replays",
+    "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_hand_turn_consumes_confirmation",
     "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_held_torque_requires_release",
     "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_incident_replays",
     "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_obstacles_never_accept_or_queue_nudge",
