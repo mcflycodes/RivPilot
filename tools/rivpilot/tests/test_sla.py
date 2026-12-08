@@ -343,6 +343,16 @@ class FreshnessCase(SlaTestCase):
       self.set_speed = set_by_hand
     self.sm["carState"].vCruiseCluster = self.set_speed * MPH * CV.MS_TO_KPH
     self.sm["carControl"].enabled = engaged
+    state = self.sm.get("selfdriveStateSP")
+    accumulated = state is not None and (state.buttonsPressed or state.buttonsReleaseToggle != self.planner.fresh_limit.release_toggle)
+    self.injected_manual_button = set_by_hand is not None and not accumulated and not getattr(self.sm["carState"], "buttonEvents", ())
+    if self.injected_manual_button:
+      self.sm["carState"].buttonEvents = [SimpleNamespace(type=speed_limit_assist.ButtonType.setCruise, pressed=False)]
+
+  def clear_manual_button(self):
+    if self.injected_manual_button:
+      self.sm["carState"].buttonEvents = []
+      self.injected_manual_button = False
 
   def check(self, steps):
     for what, seconds, v_ego, by_hand, engaged, want_active, want_target in steps:
@@ -385,6 +395,7 @@ class MessageRig(FreshnessCase):
       self.sm.recv_time["carStateSP"] = self.now  # the car's own message, every frame
       self.feed_gps()
       v_target, _a = self.planner.update_targets(self.sm, v_ego_mph * MPH, 0., self.set_speed * MPH)
+      self.clear_manual_button()
     return self.sla.state, v_target / MPH
 
   def freeze(self):
@@ -1030,6 +1041,7 @@ class TestMapSolutionFreshness(FreshnessCase):
           self.bridge_publishes()
       self.feed_gps()
       v_target, _a = self.planner.update_targets(self.sm, v_ego_mph * MPH, 0., 0. if forced_slowdown else self.set_speed * MPH)
+      self.clear_manual_button()
     return self.sla.state, v_target / MPH
 
   def assert_bridge_message(self, valid, limit_mph):
