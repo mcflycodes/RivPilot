@@ -5,18 +5,18 @@ non-Off mode, including stored legacy timer settings. The arming floor remains
 20 mph; a 35 mph lane change is supported. Other brands retain their existing
 steeringPressed magnitude and 0.30 s confirmation duration.
 
-## Initiation and one-shot behaviour
+## Initiation and one-shot behavior
 
 Rivian confirmation requires raw directional torque above **1.2 Nm** for **two
 consecutive 20 Hz samples** (the 0.10 s sample accumulator). This is independent of
 steeringPressed debounce. A rise first observed on the signal-on sample may count
-that sample; a rise observed before signalling cannot. Pre-held torque must release
+that sample; a rise observed before signaling cannot. Pre-held torque must release
 below threshold and rise again. Torque after signal-off cannot initiate a change.
 
-The activation is consumed when confirmation arms, including if it is cancelled.
+The activation is consumed when confirmation arms, including if it is canceled.
 It cannot produce another lane change until both signals have been continuously off
 for at least **1.0 second**, followed by a fresh signal activation. A direct side
-switch or brief opposite cancellation flash cannot re-arm. A first signalled nudge
+switch or brief opposite cancellation flash cannot re-arm. A first signaled nudge
 into a turn lane can initiate one change; waiting and turning with the same signal
 cannot initiate further changes.
 
@@ -24,13 +24,13 @@ Target-side blind-spot and road-edge blocks are absolute. No nudge overrides the
 While blocked, accumulated torque duration is reset. After road-edge clearance, a
 held nudge may qualify using only post-clearance samples while the same signal is
 still on and BSM is clear. Blind-spot clearance requires release and a new nudge.
-Confirmation is cancelled by braking, loss/change of signal, lateral inactivity,
+Confirmation is canceled by braking, loss/change of signal, lateral inactivity,
 speed below 20 mph, a wheel angle beyond 15 degrees, or qualifying counter-torque.
 Rivian counter-torque during confirmation retains its separate 2.0 Nm threshold.
 
-After confirmation, a tap's lamps ending does not abort the manoeuvre. The committed
+After confirmation, a tap's lamps ending does not abort the maneuver. The committed
 direction remains available for override detection. Low-speed turn desire and Off
-mode retain their separate behaviour. The lane-change helper has a 10 s timeout.
+mode retain their separate behavior. The lane-change helper has a 10 s timeout.
 
 ## Driver hand-back and automatic recovery
 
@@ -65,11 +65,11 @@ The plan checks require both inner lane-line probabilities at least **0.5**, fin
 monotonic geometry spanning the next **two seconds / at least 20 m**, lane width
 between **2.6 and 4.5 m**, and the vehicle inside the detected lane with the existing
 **1.08 m** vehicle-edge margin. The predicted path must stay within **0.35 m** of the
-lane centre, tightened further when necessary to preserve that vehicle margin.
+lane center, tightened further when necessary to preserve that vehicle margin.
 The steering command must agree with the detected lane curvature to within
 **0.3 m/s²** of lateral acceleration. This allows curved-road lane keeping while
-rejecting a stale command even when the position plan looks centred. The actual
-lateral-manoeuvre command is checked when that test input is selected.
+rejecting a stale command even when the position plan looks centerd. The actual
+lateral-maneuver command is checked when that test input is selected.
 
 A clean tap case recovers about one second after lamp expiry. A latched signal
 stays paused through the wait and turn. An unsettled plan or uncertain lane geometry
@@ -93,7 +93,7 @@ A first turn-lane move is distinct from the unwanted repeats on that same activa
 Replay uses observed inputs, not a counterfactual closed-loop vehicle simulation.
 
 Recovery geometry is deliberately conservative: the archived ordinary highway
-population has median path-to-lane-centre error about **0.11 m**, versus **1.48 m**
+population has median path-to-lane-center error about **0.11 m**, versus **1.48 m**
 during recorded lane changes. The 0.35 m bound is between those populations; desire,
 probability, confidence, command and persistence checks are also required. On a
 straight road at 25 m/s, the pending **0.004 m⁻¹** command implies a **2.5 m/s²**
