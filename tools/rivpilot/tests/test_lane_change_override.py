@@ -16,7 +16,7 @@ from opendbc.car.rivian.values import RivianFlags
 
 
 def inputs(left=True, curvature=0.):
-  cs = SimpleNamespace(steeringTorque=0., steeringPressed=False, leftBlindspot=False, rightBlindspot=False,
+  cs = SimpleNamespace(steeringTorque=0., canValid=True, steeringPressed=False, leftBlindspot=False, rightBlindspot=False,
                        leftBlinker=left, rightBlinker=not left, vEgo=25.)
   x = np.linspace(0., 100., 33)
   centre = 0.5 * curvature * x ** 2
@@ -198,7 +198,7 @@ def test_disabled_state_releases_both_rivian_actuator_channels():
     with mock.patch.object(ext_controller, 'get_safety_CP', return_value=cp):
       controller = ext_controller.ExternalController(cp)
     cs = SimpleNamespace(out=SimpleNamespace(vEgo=20., vEgoRaw=20., aEgo=0., steeringAngleDeg=0.,
-                                             steeringRateDeg=0., steeringTorque=0., steeringPressed=False),
+                                             steeringRateDeg=0., steeringTorque=0., canValid=True, steeringPressed=False),
                          sccm_wheel_touch=None, hands_on_level=0, eac_status=1, eac_error_code=0,
                          toi_fault=False, toi_active=True)
     actuators = SimpleNamespace(curvature=0.004, torque=0.5)

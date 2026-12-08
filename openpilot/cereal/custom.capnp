@@ -445,6 +445,7 @@ struct OnroadEventSP @0xda96579883444c35 {
     speedLimitDataLost @38;
     laneChangePaused @39;
     laneChangePausedTakeControl @40;
+    laneChangeDataUnavailable @41;
   }
 }
 

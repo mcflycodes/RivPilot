@@ -28,7 +28,7 @@ def helper(mode=0, brand='rivian', cls=DesireHelper):
 
 def state(side='left', torque=0., speed=27.):
   return SimpleNamespace(vEgo=speed, leftBlinker=side == 'left', rightBlinker=side == 'right',
-                         steeringTorque=torque, steeringPressed=abs(torque) > 1., steeringAngleDeg=0.,
+                         steeringTorque=torque, canValid=True, steeringPressed=abs(torque) > 1., steeringAngleDeg=0.,
                          leftBlindspot=False, rightBlindspot=False, brakePressed=False)
 
 
@@ -47,6 +47,7 @@ def replay(name, cls=DesireHelper, activation_consumed=False):
   for row in csv.DictReader((FIXTURES / f'{name}.csv').open()):
     values = {k: float(v) for k, v in row.items()}
     cs = SimpleNamespace(**{k: v for k, v in values.items() if k not in ('latActive', 'laneChangeProb', 'leftEdge', 'rightEdge')})
+    cs.canValid = True  # Historical trimmed fixtures predate the CAN-health column.
     old = dh.lane_change_state
     dh.update(cs, bool(values['latActive']), values['laneChangeProb'], bool(values['leftEdge']), bool(values['rightEdge']))
     starts += old != START and dh.lane_change_state == START

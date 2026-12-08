@@ -165,7 +165,10 @@
     "tools/rivpilot/tests/test_lane_change_override.py::test_firm_starting_nudge_requires_release_before_same_direction_takeover",
     "tools/rivpilot/tests/test_lane_change_override.py::test_opposing_override_needs_five_consecutive_samples_from_start",
     "tools/rivpilot/tests/test_lane_change_override.py::test_reengagement_cannot_erase_pending_lane_change_protection",
-    "tools/rivpilot/tests/test_lane_change_override.py::test_pause_has_distinct_warning_and_take_control_after_three_seconds_off"
+    "tools/rivpilot/tests/test_lane_change_override.py::test_pause_has_distinct_warning_and_take_control_after_three_seconds_off",
+    "tools/rivpilot/tests/test_lane_change_bsm.py::test_factory_bsm_values_block_start_and_pause_continuation_on_target_side",
+    "tools/rivpilot/tests/test_lane_change_bsm.py::test_missing_and_stale_bsm_forward_fail_closed_for_lane_change_start",
+    "tools/rivpilot/tests/test_lane_change_bsm.py::test_invalid_can_data_pauses_pending_change_and_explains_start_block"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

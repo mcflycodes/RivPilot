@@ -18,6 +18,12 @@ MAX_COMMAND_ACCEL_ERROR = 0.3  # m/s^2 relative to detected lane curvature.
 MIN_LANE_PROB = 0.5
 
 
+def lane_change_data_event(cs):
+  if not cs.canValid and cs.leftBlinker != cs.rightBlinker:
+    return custom.OnroadEventSP.EventName.laneChangeDataUnavailable
+  return None
+
+
 def lane_keeping_plan(model, speed, commanded_curvature=None):
   """Fail closed on missing/uncertain geometry; a low desire probability alone is insufficient."""
   try:
@@ -93,6 +99,8 @@ class LaneChangeOverride:
                                               log.LaneChangeState.laneChangeFinishing)
     if changing and model_valid and self.direction == log.LaneChangeDirection.none:
       self.direction = model.meta.laneChangeDirection
+    if self.direction != log.LaneChangeDirection.none and not cs.canValid:
+      self.paused = True
 
     # Disengagement cannot retract a model pulse. Preserve protection until the
     # same measured recovery checks pass, including pulses first seen disabled.
@@ -129,7 +137,7 @@ class LaneChangeOverride:
       self.clear_frames = 0
       return False
     desire_none = model.meta.laneChangeState == log.LaneChangeState.off and not turn_desire
-    settled = (model_valid and desire_none and len(prob) > 4 and
+    settled = (model_valid and cs.canValid and desire_none and len(prob) > 4 and
                math.isfinite(prob[3] + prob[4]) and prob[3] + prob[4] < 0.02 and
                abs(cs.steeringTorque) < COUNTER_TORQUE and not occupied)
     if not settled:

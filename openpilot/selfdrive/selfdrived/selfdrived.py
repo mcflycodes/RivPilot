@@ -21,7 +21,7 @@ from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.selfdrived.events import Events, ET
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
 from openpilot.selfdrive.selfdrived.state import StateMachine
-from openpilot.selfdrive.controls.lib.lane_change_override import LaneChangeOverride
+from openpilot.selfdrive.controls.lib.lane_change_override import LaneChangeOverride, lane_change_data_event
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
 
 from openpilot.common.version import get_build_metadata
@@ -380,6 +380,8 @@ class SelfdriveD:
 
     # Handle lane change
     if self.CP.brand == 'rivian':
+      if (data_event := lane_change_data_event(CS)) is not None:
+        self.events_sp.add(data_event)
       paused = self.lane_change_override.update_from_state(self.enabled, self.mads, CS, self.sm)
       if paused:
         self.events_sp.add(self.lane_change_override.pause_event)

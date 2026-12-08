@@ -83,6 +83,7 @@ class DesireHelper:
     self.lane_turn_direction = self.lane_turn_controller.get_turn_direction()
 
     if not lateral_active or self.lane_change_timer > LANE_CHANGE_TIME_MAX or self.alc.lane_change_set_timer == AutoLaneChangeMode.OFF or \
+       (self.car_brand == "rivian" and not carstate.canValid) or \
        (self.lane_change_state != LaneChangeState.off and
         ((not starting and not same_direction) or below_lane_change_speed or counter_torque or turn_or_brake)):
       self.lane_change_state = LaneChangeState.off

@@ -5,9 +5,14 @@ non-Off mode, including stored legacy timer settings. The arming floor remains
 20 mph; a 35 mph lane change is supported. The **1.2 Nm nudge threshold is
 provisional pending a labeled drive**, not a validated intent classifier.
 
-**There is NO blind-spot check on this truck.** Rivian carstate does not populate
-leftBlindspot/rightBlindspot today. The generic field-based gates remain, but
-default-false fields do not establish clearance. This PR implements no BSM source.
+Factory BSM comes through the xnor longitudinal harness forward: carstate_ext
+reads BSM_BlindSpotIndicator_Fwd (0x1350, bus 1) with the
+LONGITUDINAL_HARNESS_UPGRADE flag. Values **1 (object detected)** and **2 (active
+warning)** both set the side's blind-spot flag; the unnamed nonzero value 3 also
+blocks conservatively. A true target-side flag blocks initiation without any
+nudge bypass. If it lights during a pending change, the guard pauses lateral
+output on the next control update, even after helper cancellation or lamp expiry.
+This is a software gate, not a guarantee of factory sensor detection accuracy.
 
 ## Initiation and one-shot behavior
 
@@ -27,8 +32,8 @@ cannot initiate further changes.
 A target-side road-edge block cannot be overridden by a nudge. While blocked,
 accumulated torque duration is reset, including the signal-on sample. After
 clearance, held torque may qualify using only post-clearance samples while the
-same signal is still on. Generic blind-spot field tests cover other/future
-producers only; they provide no blind-spot protection on this Rivian.
+same signal is still on and the target BSM field is clear. BSM clearance requires
+a release and fresh nudge; accumulated torque is never queued across occupancy.
 Confirmation is canceled by braking, loss/change of signal, lateral inactivity,
 speed below 20 mph, a wheel angle beyond 15 degrees, or qualifying counter-torque.
 Rivian counter-torque during confirmation retains its separate 2.0 Nm threshold.
@@ -68,8 +73,8 @@ Automatic recovery requires all of the following:
 - Both signals have been off for at least **1.0 second**.
 - Lane-change helper state is off and turn desire is none (therefore desire input
   is none); model lane-change probability is below **0.02**.
-- Driver torque is below **1.0 Nm**. Generic BSM fields are also checked, but
-  they are unpopulated on this truck and provide no clearance information.
+- Driver torque is below **1.0 Nm**, the committed target BSM field is clear,
+  and CAN validity has recovered.
 - **Ten distinct fresh model publications** meet the plan checks below. Repeated
   reads of one publication cannot advance this counter. Invalid data resets it.
 
@@ -127,3 +132,24 @@ on direction loss/change, opposing steeringPressed torque, or braking in NUDGE
 mode; starting changes also cancel on opposing torque or speed below 20 mph.
 Completion returns to off instead of repeating while the signal remains on.
 The actuator-level pause/recovery guard and raw takeover thresholds are Rivian-only.
+
+## BSM freshness and integrity limits
+
+For the configured longitudinal harness, the existing park parser now explicitly
+requires the forwarded BSM message at **20 Hz** from startup. Missing data is
+invalid immediately; stale data exceeds ten expected periods (0.5 s), followed
+by the parser's existing five-invalid-check debounce (about another 0.05 s).
+Other bus traffic cannot keep that missing message valid. The existing aggregate
+carState.canValid carries this failure; no parser implementation or new health
+schema is introduced. Rivian lane-change starts are blocked whenever canValid is
+false; a pending change pauses and cannot recover while invalid. The warning
+reads **“Lane change blocked / CAN/BSM data unavailable”**. This aggregate signal
+can also indicate faults in other CAN messages; the warning is not a BSM-specific
+diagnosis. Existing CAN-fault disengagement behavior remains unchanged.
+
+The frequency requirement applies when LONGITUDINAL_HARNESS_UPGRADE configures
+the forward parser. It does not establish BSM availability on an unconfigured
+harness. Also, opendbc/can/dbc.py registers Rivian checksum/counter handling for
+rivian_primary_actuator, not rivian_park_assist_can. Timestamp validity does not
+validate those park-assist integrity fields or detect a frozen value in repeated
+frames. That checksum/counter gap is unchanged and needs separate work.

@@ -21,9 +21,11 @@ comparison with cfc19ca4e and a debounce-only ablation of that guard.
   19 settle while disabled and 8 remain unsettled at archive end.
 - **14 output pauses reach the take-control escalation** while enabled.
 
-**There is NO blind-spot check on this truck.** Rivian carstate does not populate
-leftBlindspot/rightBlindspot. Default-false fields are not evidence of clearance.
-Generic field gates and synthetic tests remain; no BSM source is implemented here.
+Factory BSM is populated by carstate_ext from the xnor harness forward
+BSM_BlindSpotIndicator_Fwd (0x1350, bus 1). Values 1 (object detected) and 2
+(active warning) both block the target side. Starts cannot bypass an occupied
+flag; a target-side flag during a pending change immediately pauses lateral output.
+Decoder/start/continuation tests cover both sides and both values (also nonzero 3).
 The **1.2 Nm nudge threshold is provisional pending a labeled drive**.
 
 ## Method and limits
@@ -31,12 +33,15 @@ The **1.2 Nm nudge threshold is provisional pending a labeled drive**.
 Replay steps the real DesireHelper at recorded model publications and the real
 LaneChangeOverride at carState cadence, preserving state across segments. It uses
 recorded enable/active state, road-edge signals, model geometry and commands.
+For final BSM freshness replay, raw bus-1 CAN is fed through the proposed 20 Hz
+BSM parser requirement; its validity is combined with recorded carState.canValid.
+Missing/stale data blocks starts and recovery, and pauses a pending change.
 The debounce-only ablation retains the old guard's other behavior and replaces
 opposing single-sample triggers with five consecutive samples (including large
 opposing torque); its 33 pauses isolate that effect from the complete fix's 32.
 
 All new starts occur during a signal, above the 20 mph floor and outside the
-recorded target road-edge block. Opposite transitions are inventory intervals,
+recorded target road-edge block or occupied target BSM field. Opposite transitions are inventory intervals,
 not automatically new re-arm opportunities: both signals must be off for one second.
 
 This is open-loop replay, not a counterfactual vehicle/EPS simulation. Future
@@ -88,6 +93,26 @@ investigation would need labeled adjacent-lane availability before changing it.
 
 See [behavior and non-Rivian changes](LANE_CHANGE.md): main had no 0.30 s hold;
 this PR introduces that hold and shared one-shot/road-edge changes for other brands.
+
+## BSM freshness and known limitation
+
+Final raw-CAN replay checks 4,671,812 carState samples: 4 BSM-parser
+invalid samples, 0 signal/model samples classified as CAN-unavailable, and
+27 target-side occupied-BSM model samples. Missing/stale fault injection is
+covered by tests, rather than inferred from healthy archive traffic.
+
+The small parser seam explicitly requires the existing forward message at 20 Hz
+when LONGITUDINAL_HARNESS_UPGRADE is configured. No decoder or parser engine is
+replaced. Existing carState.canValid propagates timing failure: missing at startup
+fails closed; stale data uses ten missing periods (0.5 s) plus five invalid checks
+(about 0.05 s). The driver sees “Lane change blocked / CAN/BSM data unavailable”.
+The aggregate validity may also indicate other CAN faults. A true target-side BSM
+field pauses continuation immediately, independent of the torque debounce.
+
+Rivian checksum/counter handling is registered for primary-actuator CAN, not
+park-assist CAN, in opendbc/can/dbc.py. This PR leaves that gap unchanged. Timing
+validity does not prove data integrity, sensor accuracy, or availability without
+the configured harness. See the behavior document for those limits.
 
 ## All activations
 

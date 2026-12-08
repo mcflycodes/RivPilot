@@ -101,6 +101,11 @@ class EventsSP(EventsBase):
 
 
 EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
+  EventNameSP.laneChangeDataUnavailable: {
+    ET.WARNING: Alert("Lane change blocked", "CAN/BSM data unavailable",
+                      AlertStatus.userPrompt, AlertSize.mid, Priority.MID,
+                      VisualAlert.steerRequired, AudibleAlert.prompt, 1.),
+  },
   EventNameSP.laneChangePaused: {
     ET.WARNING: Alert("Lane change paused", "Steer manually",
                       AlertStatus.userPrompt, AlertSize.mid, Priority.MID,

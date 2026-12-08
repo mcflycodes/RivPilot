@@ -216,6 +216,8 @@ class CarStateExt:
     messages = {}
 
     if CP_SP.flags & RivianFlagsSP.LONGITUDINAL_HARNESS_UPGRADE:
-      messages[Bus.alt] = CANParser(DBC[CP.carFingerprint][Bus.alt], [], 1)
+      # Factory BSM forward is 20 Hz. Require it from startup rather than
+      # learning its frequency only after it happens to arrive.
+      messages[Bus.alt] = CANParser(DBC[CP.carFingerprint][Bus.alt], [("BSM_BlindSpotIndicator_Fwd", 20)], 1)
 
     return messages
