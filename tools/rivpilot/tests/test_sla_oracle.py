@@ -1,40 +1,26 @@
-"""Independent acceptance oracle for the sla-fresh / sla-follows / sla-manual contract.
+"""Independent input-derived acceptance oracle for RivPilot SLA.
 
-Drives the real resolver, Speed Limit Assist and planner (and, in the bridge rig, the real map bridge
-over real files) with scripted and randomized input sequences, and judges the planner's cruise target
-against a model built only from those inputs and the published message envelopes: it reads nothing
-from FreshLimit or SolutionWatch. Properties, checked together on every frame:
+The model reads only supplied messages, envelopes, driver selections/actions, engagement,
+forced slowdown and planner outputs. It never reads FreshLimit or SolutionWatch state.
+Every frame checks:
+- P1: forced slowdown is zero.
+- P2: disengagement and the ENTIRE manual-lock interval retain the driver's selection.
+  The lock records the current/pending value at the action; only a different candidate first
+  seen afterward, current continuously for two seconds, can release it.
+- P3/P5: a raise requires qualified map evidence within its fixed two-second grace and
+  a native generation within the end-to-end age budget.
+- P7: qualified, unblocked map limits apply with the 85 mph car ceiling; car evidence can
+  only tighten the previous target and selection.
+- P8: the target cannot exceed the car/model ceiling or a higher explicit driver selection.
+- P10: after grace, min(selection, last authorized target) persists without timeout.
+- P9: bridge payload, generation, validity and expiry match the independently dated input.
 
-  P0 derivation   the target is 0 (forced), the selection, or 1.15 x a limit value the sequence fed
-  P1 forced       a forced slowdown (v_cruise 0) gives 0 on that frame
-  P2 manual/off   a set-speed change gives the selection on that frame; disengaged frames give it too
-  P3 application  a value in the target has a qualifying frame at most GRACE ago and within the current
-    and hold      engagement: a frame on which the same (source, value) had been current on every frame
-                  of the last HOLD seconds (either direction, after any loss, after a re-engagement). The
-                  grace is fixed and does not chain through one-frame recoveries (they make no qualifying
-                  frame), and nothing applied before a disengagement survives it
-  P5 budget       the originating solution behind a raised or held map value is at most BUDGET old: the
-                  native write the bridge read (bridge rig) or the dated time the message's expiry stands
-                  for (planner rig), never the receipt, so a delivery delay cannot renew it
-  P6 car          a car-sourced limit never puts the target above the selection
-  P7 liveness     a value current on every frame of the last HOLD seconds, with longitudinal control on
-                  for SLA's guard, no re-arm block and no forced slowdown, is in the target by then
-  P8 ceiling      the numeric ceiling, as one more assertion: at most max(selection, 1.15 x a value
-                  current within the last GRACE)
-  P9 envelope     (bridge rig) the bridge's message carries the payload the model says it read (the
-                  latest write before the read began: a rename landing during the publish is not it),
-                  marks it valid exactly when the model says the write is numerically a limit and the
-                  solution is live (written after the bridge's previous observation, within the bridge
-                  window on both clocks, the bridge's GPS live), and when valid carries exactly the
-                  expiry the model computes (dated time + window), 0 otherwise
-
-"Current" is the oracle's own reading of the inputs: the latest limit message of the selected source,
-legit, received within the message window, (map) with the planner's monotonic clock at or before the
-message's solution expiry and the planner's GPS live. The mixed rig selects the way the resolver does
-under map priority: the map while its latest payload holds a limit, else the car. The scripted rows are
-Review reproductions (independent review findings: unobserved_generation, off_then_loss,
-grace_chain, the two coincident manual changes, layered_age, delivery_delay, the two replacement races)
-and the owner's behaviour rows.
+Source selection uses valid, fresh envelopes, including producer expiry, before map priority.
+The scripted and randomized sequences cover pending/guard overrides, button actions, stale
+source shadowing, long loss, malformed numeric inputs, recovery, source changes and forced
+zero. Separate input-derived property rows exercise runtime setting clamps and Warning mode.
+The unchanged transition grace can retain a prior qualified target while a new lower raw
+candidate waits for its hold; it is not an instantaneous raw-limit ceiling.
 """
 import os
 import random
@@ -66,7 +52,7 @@ BRIDGE_PERIOD = 1.0  # s between bridge observations: the planner rig's messages
 BUDGET = BRIDGE_WINDOW + GRACE  # s end to end, from the native write to the last frame it can back a raised or held target
 SLA_GUARD = 0.5  # s SLA waits after engagement before activating (upstream DISABLED_GUARD_PERIOD)
 OFFSET = 1.15
-VALUES = (25., 35., 55., 65., 75., 85.)  # mph; 1.15 x none of these is one of SELECTIONS
+VALUES = (25., 35., 45., 55., 65., 75., 85.)  # mph; 1.15 x none of these is one of SELECTIONS
 SELECTIONS = (30., 45., 68., 80., 90.)  # mph, all below V_CRUISE_MAX so a change is one the car reports
 LIMIT_CEILING_MPH = V_CRUISE_UNSET * CV.KPH_TO_MS / MPH  # the bridge publishes a value as a limit only below this
 WALL0 = EPOCH_MS / 1000.
@@ -91,31 +77,25 @@ class Oracle:
         return m
     return None
 
-  def selected(self):
-    """The source the resolver would pick from the latest payloads: single-source rigs their own; the
-    mixed rig the map while its latest payload holds a limit, else the car."""
+  def usable(self, source, now, gps_live):
+    m = self.latest(source)
+    if m is None or not m.legit or not 0. <= now - m.recv <= MESSAGE_WINDOW or not 0. < m.value < LIMIT_CEILING_MPH:
+      return False
+    return source != LimitSource.map or (gps_live and m.expiry is not None and now <= m.expiry + 1e-9 <= now + 3.0 + 1e-9)
+
+  def selected(self, now, gps_live):
+    """Choose from usable envelopes, never stale payload bytes."""
     if self.source != MIXED:
-      return self.source
-    m = self.latest(LimitSource.map)
-    if m is not None and m.value > 0.:
-      return LimitSource.map
-    m = self.latest(LimitSource.car)
-    return LimitSource.car if m is not None and m.value > 0. else None
+      return self.source if self.usable(self.source, now, gps_live) else None
+    return next((src for src in (LimitSource.map, LimitSource.car) if self.usable(src, now, gps_live)), None)
 
   def current(self, now, gps_live):
-    """(source, value) current at a frame: the selected source's latest message, legit, within the receipt
-    window, (map) at or before its solution expiry and with GPS live."""
-    source = self.selected()
-    m = self.latest(source) if source is not None else None
-    if m is None or not m.legit or not 0. <= now - m.recv <= MESSAGE_WINDOW or m.value <= 0.:
-      return None
-    if source == LimitSource.map and (not gps_live or m.expiry is None or now > m.expiry):
-      return None
-    return (source, m.value)
+    source = self.selected(now, gps_live)
+    return (source, self.latest(source).value) if source is not None else None
 
-  def frame(self, now, selection, engaged, forced, gps_live, target_mph):
+  def frame(self, now, selection, engaged, forced, gps_live, target_mph, action=False):
     self.frames.append(SimpleNamespace(now=now, selection=selection, engaged=engaged, forced=forced, gps=gps_live,
-                                       target=target_mph, current=self.current(now, gps_live)))
+                                       target=target_mph, action=action, current=self.current(now, gps_live)))
 
   @staticmethod
   def applied(frame):
@@ -140,65 +120,58 @@ class Oracle:
 
   def check(self, test, label=""):
     frames = self.frames
-    qualified = {}  # value -> [(frame index, source)] that qualify, in order
-    reengaged_at = 0  # index of the first engaged frame of the current engagement
-    guard_from = 0  # index SLA's engagement guard counts from: re-engagement, or a set-speed change inside the guard
-    sla_known = None  # the value last handed to SLA: the value of the latest engaged qualifying frame
-    manual_block = None  # the value SLA knew when the driver last changed the set speed (sla-rearm), until another is handed over
+    blocked = False
+    blocked_value = None
+    action_time = None
+    last_value = None
+    evidence = None
+    retained = None
+    engaged_at = frames[0].now if frames else 0.
     for i, f in enumerate(frames):
-      where = f"{label} frame {i} t={f.now - frames[0].now:.2f}: target {f.target:.2f} selection {f.selection:.0f}"
+      where = f"{label} frame {i} target={f.target} selection={f.selection}"
       if i and f.engaged and not frames[i - 1].engaged:
-        reengaged_at = guard_from = i
-        manual_block = None
-      qualifying = f.current is not None and self.qualifies(i, f.current)
-      if qualifying:
-        qualified.setdefault(f.current[1], []).append((i, f.current[0]))  # whatever the target shows: the hold may complete out of sight
-        if f.engaged:
-          if manual_block is not None and abs(manual_block - f.current[1]) >= EPS:
-            manual_block = None  # another limit handed to SLA: armed again
-          sla_known = f.current[1]
-      manual = i > 0 and abs(f.selection - frames[i - 1].selection) > EPS
-      if manual and f.engaged:
-        if f.now - frames[guard_from].now < SLA_GUARD + 2 * DT_MDL:
-          guard_from = i  # SLA restarts its guard on a set-speed change while still disabled
-        manual_block = sla_known
-      # P1 forced, P2 manual and off
+        engaged_at = f.now
+      start = i
+      while start > 0 and self.same(frames[start - 1].current, f.current):
+        start -= 1
+      qualifies = f.current is not None and f.now - frames[start].now >= HOLD
+      if f.current is not None:
+        last_value = f.current[1]
+      # Engagement/Resume is not a speed choice; only an already-engaged driver can override.
+      manual = (i > 0 and frames[i - 1].engaged and f.action != "resume"
+                and (abs(f.selection - frames[i - 1].selection) > 1e-4 or f.action))
+      if not f.engaged:
+        blocked = False
+        evidence = retained = None
+      elif manual:
+        blocked, blocked_value, action_time = True, last_value, f.now
+        retained = None
+      elif blocked and qualifies and frames[start].now > action_time and f.current[1] != blocked_value:
+        blocked = False
+      if qualifies and f.engaged:
+        evidence = (f.now, f.current)
       if f.forced:
-        test.assertEqual(f.target, 0., f"P1 forced slowdown not zero: {where}")
+        test.assertEqual(f.target, 0., f"P1 forced: {where}")
         continue
-      if not f.engaged or manual:
-        test.assertAlmostEqual(f.target, f.selection, delta=EPS, msg=f"P2 {'disengaged' if not f.engaged else 'manual change'}: {where}")
+      if not f.engaged or blocked:
+        test.assertAlmostEqual(f.target, f.selection, delta=EPS, msg=f"P2 persistent manual/off: {where}")
         continue
-      value = self.applied(f)
-      if value is not None:
-        # P0 derivation
-        matches = [v for v in VALUES if abs(v - value) < EPS]
-        test.assertTrue(matches, f"P0 target is not the selection, zero, or 1.15 x a fed value: {where}")
-        value = matches[0]
-        # P3 application and hold: a qualifying frame of this engagement at most GRACE ago
-        recent = [(j, src) for j, src in qualified.get(value, []) if j >= reengaged_at and f.now - frames[j].now <= GRACE]
-        test.assertTrue(recent, f"P3 {value:.0f} in the target with no {HOLD} s of continuous currency within {GRACE} s in this engagement: {where}")
-        source = recent[-1][1]
-        # P6 car
-        if source == LimitSource.car:
-          test.assertLessEqual(f.target, f.selection + EPS, f"P6 car-sourced limit raised the target: {where}")
-        else:
-          # P5 budget: a legit map message with this value whose originating solution is young enough
-          young = [m for m in self.messages if m.source == LimitSource.map and m.recv <= f.now and abs(m.value - value) < EPS and m.legit
-                   and m.origin is not None and f.now - m.origin <= BUDGET]
-          test.assertTrue(young, f"P5 {value:.0f} in the target with no originating solution within {BUDGET} s: {where}")
-        # P8 ceiling
-        window = [g.current[1] for g in frames[:i + 1] if f.now - g.now <= GRACE and g.current is not None]
-        ceiling = max([f.selection] + [v * OFFSET for v in window])
-        test.assertLessEqual(f.target, ceiling + EPS, f"P8 above the ceiling {ceiling:.2f}: {where}")
-      # P7 liveness: a value current for HOLD with SLA engaged past its guard and nothing blocking it is in the target
-      if qualifying:
-        engaged_for = f.now - frames[guard_from].now
-        blocked = manual_block is not None and abs(manual_block - f.current[1]) < EPS
-        lowering = f.current[0] == LimitSource.map or f.current[1] * OFFSET < f.selection
-        if engaged_for >= SLA_GUARD + 2 * DT_MDL and not blocked and lowering:
-          test.assertIsNotNone(value, f"P7 {f.current[1]:.0f} current for {HOLD} s but not in the target: {where}")
-          test.assertAlmostEqual(value, f.current[1], delta=EPS, msg=f"P7 {f.current[1]:.0f} current for {HOLD} s but the target shows another value: {where}")
+      # A qualified limit can be authorized after the engagement guard while its grace is live.
+      if evidence is not None and f.now - evidence[0] <= GRACE + 1e-9 and f.now - engaged_at >= SLA_GUARD + 2 * DT_MDL:
+        offered = min(85., evidence[1][1] * OFFSET)
+        retained = offered if evidence[1][0] == LimitSource.map else min(f.selection, offered, retained if retained is not None else f.selection)
+      expired = evidence is not None and f.now - evidence[0] > GRACE + 1e-9
+      if expired and retained is not None:
+        test.assertAlmostEqual(f.target, min(f.selection, retained), delta=EPS, msg=f"P10 loss cap: {where}")
+      elif qualifies and f.now - engaged_at >= SLA_GUARD + 2 * DT_MDL and retained is not None:
+        test.assertAlmostEqual(f.target, retained, delta=EPS, msg=f"P7 qualified: {where}")
+      test.assertLessEqual(f.target, max(85., f.selection) + EPS, f"P8 car/model ceiling: {where}")
+      if f.target > f.selection + EPS:
+        test.assertTrue(evidence is not None and evidence[1][0] == LimitSource.map and f.now - evidence[0] <= GRACE + 1e-9,
+                        f"P3 raise without qualifying map evidence: {where}")
+        young = [m for m in self.messages if m.source == LimitSource.map and m.recv <= f.now and m.legit
+                 and m.origin is not None and f.now - m.origin <= BUDGET + 1e-9]
+        test.assertTrue(young, f"P5 raise without recent native generation: {where}")
     # P9 envelope soundness
     for e in self.envelopes:
       at = f"{label}: the bridge's message at t={e.publish - frames[0].now:.2f}"
@@ -254,7 +227,7 @@ class PlannerRig(FreshnessCase):
     self.sm.recv_time[service] = self.now
     self.oracle.message(self.now, source, value_mph, valid and value_mph > 0, origin, expiry)
 
-  def step(self, selection=None, engaged=True, forced=False, gps_live=None, v_ego_mph=50):
+  def step(self, selection=None, engaged=True, forced=False, gps_live=None, v_ego_mph=50, action=False):
     """One planner frame with these inputs; the clock has already ticked."""
     due = [d for d in self.pending if d[0] <= self.now + 1e-9]
     self.pending = [d for d in self.pending if d[0] > self.now + 1e-9]
@@ -264,6 +237,10 @@ class PlannerRig(FreshnessCase):
       self.selection = selection
     if gps_live is not None:
       self.gps_live = gps_live
+    from .test_sla import speed_limit_assist
+    button = {"resume": speed_limit_assist.ButtonType.resumeCruise, "tap": speed_limit_assist.ButtonType.setCruise}.get(
+      action, speed_limit_assist.ButtonType.decelCruise)
+    self.sm["carState"].buttonEvents = [SimpleNamespace(type=button, pressed=True)] if action else []
     self.sm["carState"].vCruiseCluster = self.selection * MPH * CV.MS_TO_KPH
     self.sm["carControl"].enabled = engaged
     if self.gps_live:
@@ -273,18 +250,19 @@ class PlannerRig(FreshnessCase):
     v_target, _a = self.planner.update_targets(self.sm, v_ego_mph * MPH, 0., 0. if forced else self.selection * MPH)
     target = round(v_target / MPH, 2)
     self.oracle.frame(self.now, self.selection, engaged, forced, self.gps_live and 0. <= self.now - self.sm.recv_time["gpsLocation"] <= GPS_WINDOW,
-                      target)
+                      target, action)
     return target
 
-  def run(self, frames, value_mph, valid=True, every=20, selection=None, engaged=True, forced=False, gps_live=None, delay=0., source=None):
+  def run(self, frames, value_mph, valid=True, every=20, selection=None, engaged=True, forced=False, gps_live=None, delay=0., source=None, action=False):
     """frames frames with the message republished every `every` frames (the first frame included)."""
     targets = []
     for k in range(frames):
       self.tick()
       if k % every == 0:
         self.publish(value_mph, valid, delay, source)
-      targets.append(self.step(selection, engaged, forced, gps_live))
+      targets.append(self.step(selection, engaged, forced, gps_live, action=action))
       selection = None
+      action = False
     return targets
 
 
@@ -393,10 +371,159 @@ class TestScriptedRows(unittest.TestCase):
     self.addCleanup(rig.doCleanups)
     return rig
 
+  def test_engagement_selection_and_resume_rows(self):
+    for kind, remembered in (("drift", 50.), ("tap", 50.), ("resume", 30.), ("resume", 80.)):
+      r = self.planner()
+      for i in range(60):
+        r.run(1, 45, selection=50. + .02 * i, engaged=False)
+      r.run(1, 45, selection=51.2, action="tap" if kind == "tap" else False)
+      if kind == "resume":
+        r.run(9, 45)
+        r.run(1, 45, selection=remembered, action="resume")
+      self.assertEqual(r.run(100, 45)[-1], 51.75)
+      r.oracle.check(self, f"engagement {kind} {remembered}")
+    r = self.planner()
+    r.run(60, 45, selection=30., engaged=False)
+    r.run(1, 45)
+    r.run(1, 45, action=True)
+    self.assertEqual(r.run(100, 45), [30.] * 100)
+    r.oracle.check(self, "wheel one frame after engagement")
+
+  def test_manual_guard_pending_and_oracle_persistence(self):
+    for warm in (False, True):
+      r = self.planner()
+      if warm:
+        r.run(100, 55)
+      else:
+        r.run(100, 75, engaged=False)
+      r.run(5 if not warm else 20, 75)
+      r.run(1, 75, selection=30.)
+      self.assertEqual(r.run(100, 75), [30.] * 100)
+      r.oracle.check(self, "manual pending/guard")
+      # The oracle must reject a raise on ANY later blocked frame, not just the action.
+      r.oracle.frames[-1].target = 85.
+      with self.assertRaises(AssertionError):
+        r.oracle.check(self, "deliberate override defeat")
+
+  def test_stale_map_envelope_cannot_shadow_car(self):
+    for expired in (False, True):
+      r = self.planner(MIXED)
+      r.run(100, 75, selection=80.)
+      if expired:
+        r.jump(600.)
+      else:
+        r.publish(75, valid=False)
+      targets = r.run(100, 35, source=LimitSource.car)
+      self.assertEqual(targets[-1], 40.25)
+      r.oracle.check(self, "expired/invalid map and live car")
+
+  def test_joint_random_manual_buttons_loss_sources_and_ceiling(self):
+    for seed in range(6):
+      r = self.planner(MIXED)
+      rng = random.Random(1400 + seed)
+      for _ in range(40):
+        r.run(rng.choice((1, 10, 41, 100)), rng.choice(VALUES + (float("nan"), float("inf"))),
+              every=rng.choice((1, 20, 60)), valid=rng.random() > .15,
+              selection=rng.choice((20., 30., 60., 85.)) if rng.random() < .15 else None,
+              action=rng.random() < .15, engaged=rng.random() > .1, forced=rng.random() < .1,
+              source=rng.choice((LimitSource.map, LimitSource.car)))
+      r.oracle.check(self, f"joint seed {seed}")
+
+  def test_random_runtime_settings_warning_and_loss_bounds(self):
+    from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode
+    rng = random.Random(2207)
+    r = self.planner()
+    for _ in range(25):
+      r.run(1, 0., engaged=False)
+      selection = rng.choice((20., 60., 85.))
+      limit = rng.choice((25., 45., 75., 85.))
+      raw_offset = rng.choice((0, 15, 200, "bad"))
+      offset = min(30, raw_offset) if isinstance(raw_offset, int) else 0
+      assist = rng.choice((False, True))
+      r.sla.params.put("SpeedLimitMode", int(Mode.assist if assist else Mode.warning))
+      r.sla.params.put("SpeedLimitValueOffset", raw_offset)
+      r.sla.frame = r.planner.resolver.frame = 0
+      # Set selection while disengaged: the next engagement starts without a manual action.
+      r.run(1, limit, selection=selection, engaged=False)
+      expected = min(85., limit * (1. + offset / 100.)) if assist else selection
+      self.assertAlmostEqual(r.run(100, limit)[-1], expected, delta=EPS)
+      self.assertEqual(r.run(1, limit, forced=True), [0.])
+      cap = min(selection, expected)
+      self.assertAlmostEqual(r.run(100, limit, valid=False)[-1], cap, delta=EPS)
+      manual = 30. if selection != 30. else 31.
+      self.assertEqual(r.run(1, limit, valid=False, selection=manual), [manual])
+      self.assertEqual(r.run(100, limit), [manual] * 100)
+
+  def test_loss_owner_rows(self):
+    for selection in (30., 60.):
+      r = self.planner()
+      self.assertEqual(r.run(100, 45, selection=selection)[-1], 51.75)
+      cap = min(selection, 51.75)
+      for frame, target in enumerate(r.run(2400, 45, valid=False)[40:]):
+        self.assertEqual(target, cap, f"loss frame {frame}")
+      self.assertEqual(r.run(1, 45, valid=False, forced=True), [0.])
+      self.assertEqual(r.run(1, 45, valid=False), [cap])
+      for limit in (75., 25.):
+        targets = r.run(41, limit, every=1)
+        self.assertEqual(targets[:40], [cap] * 40)
+        self.assertAlmostEqual(targets[-1], min(85., limit * OFFSET), delta=EPS)
+        cap = round(min(selection, 85., limit * OFFSET), 2)
+        self.assertEqual(r.run(100, limit, valid=False)[-1], cap)
+      r.oracle.check(self, f"loss owner selection {selection}")
+
+  def test_loss_manual_and_disengagement(self):
+    for new_selection in (59., 61.):
+      r = self.planner()
+      r.run(100, 45, selection=60.)
+      r.run(100, 45, valid=False)
+      self.assertEqual(r.run(1, 45, valid=False, selection=new_selection), [new_selection])
+      self.assertEqual(r.run(100, 45), [new_selection] * 100)
+      self.assertEqual(r.run(100, 55)[-1], 63.25)
+      r.run(100, 55, valid=False)
+      self.assertEqual(r.run(1, 55, valid=False, engaged=False), [new_selection])
+      self.assertEqual(r.run(100, 55, valid=False), [new_selection] * 100)
+      r.oracle.check(self, "loss manual/off")
+
+  def test_loss_car_can_only_tighten(self):
+    r = self.planner(MIXED)
+    r.run(100, 45, selection=60.)
+    r.run(100, 45, valid=False)
+    r.publish(0, source=LimitSource.map)
+    self.assertEqual(r.run(100, 75, source=LimitSource.car), [51.75] * 100)
+    self.assertEqual(r.run(100, 25, source=LimitSource.car)[-1], 28.75)
+    self.assertEqual(r.run(100, 75, source=LimitSource.car), [28.75] * 100)
+    self.assertEqual(r.run(100, 75, source=LimitSource.car, valid=False), [28.75] * 100)
+    self.assertEqual(r.run(100, 75, source=LimitSource.map)[-1], 85.0)
+    r.oracle.check(self, "loss car tightening")
+
+  def test_loss_random_ceiling_property(self):
+    """Input-only bound: settled fresh target <= max(set, limit*offset); loss <= min(set, last).
+    During a new candidate's hold the unchanged grace can retain the previous target.
+    """
+    for seed in range(4):
+      rng = random.Random(900 + seed)
+      r = self.planner()
+      selection = rng.choice((30., 60., 90.))
+      previous = None
+      for _ in range(8):
+        limit = rng.choice(VALUES)
+        fresh = r.run(100, limit, selection=selection if previous is None else None)
+        last = min(85., limit * OFFSET)
+        self.assertLessEqual(max(fresh[41:]), max(selection, last) + EPS)
+        lost = r.run(rng.randint(100, 500), limit, valid=False)
+        self.assertLessEqual(max(lost[40:]), min(selection, last) + EPS)
+        # Isolated fresh frames and then frozen delivery cannot renew the loss hold.
+        for _ in range(3):
+          r.run(1, limit)
+          flicker = r.run(45, limit, valid=False)
+          self.assertLessEqual(max(flicker), min(selection, last) + EPS)
+        previous = limit
+      r.oracle.check(self, f"loss property seed {seed}")
+
   def test_off_then_loss(self):
     """B2: disengaged for a second on live data, then the data invalid on the first re-engaged frame."""
     r = self.planner()
-    self.assertAlmostEqual(r.run(100, 75)[-1], 86.25, delta=EPS)
+    self.assertAlmostEqual(r.run(100, 75)[-1], 85.0, delta=EPS)
     r.run(20, 75, engaged=False)
     bad = r.run(60, 75, valid=False)
     self.assertEqual(max(bad), 68., "a limit applied before the disengagement was used after it")
@@ -405,23 +532,23 @@ class TestScriptedRows(unittest.TestCase):
   def test_grace_chain(self):
     """B3: 1.5 s lost, one frame back, thirty times: the grace is one fixed deadline."""
     r = self.planner()
-    self.assertAlmostEqual(r.run(100, 75)[-1], 86.25, delta=EPS)
+    self.assertAlmostEqual(r.run(100, 75)[-1], 85.0, delta=EPS)
     targets = []
     for _cycle in range(30):
       targets += r.run(30, 75, valid=False, every=1)
       targets += r.run(1, 75, every=1)
     self.assertEqual(max(targets[40:]), 68., "one-frame recoveries chained the grace")
-    self.assertEqual(min(targets[:40]), 86.25)
+    self.assertEqual(min(targets[:40]), 85.0)
     targets = r.run(45, 75, every=1)  # the last cycle's one valid frame began this hold
     self.assertEqual(targets[:39], [68.] * 39)
-    self.assertAlmostEqual(targets[39], 86.25, delta=EPS, msg="a full hold did not re-apply the limit")
+    self.assertAlmostEqual(targets[39], 85.0, delta=EPS, msg="a full hold did not re-apply the limit")
     r.oracle.check(self, "grace_chain")
 
   def test_manual_change_on_the_release_frame_beats_a_rearm(self):
     """Review manual_probe, first case: inactive after the driver chose 30; a 55 completes its hold on
     the frame the driver changes 30 -> 31."""
     r = self.planner()
-    self.assertAlmostEqual(r.run(100, 75)[-1], 86.25, delta=EPS)
+    self.assertAlmostEqual(r.run(100, 75)[-1], 85.0, delta=EPS)
     self.assertEqual(r.run(1, 75, selection=30.)[-1], 30.)
     r.run(40, 55, every=1)
     self.assertEqual(r.run(1, 55, every=1, selection=31.)[-1], 31., "the re-arm beat the driver's change")
@@ -442,14 +569,14 @@ class TestScriptedRows(unittest.TestCase):
   def test_directions_and_overrides(self):
     """The owner's rows: both directions apply on the 41st frame; forced zero and a manual change win in the grace."""
     r = self.planner()
-    self.assertAlmostEqual(r.run(100, 75)[-1], 86.25, delta=EPS)
+    self.assertAlmostEqual(r.run(100, 75)[-1], 85.0, delta=EPS)
     low = r.run(41, 25, every=1)
-    self.assertEqual(low[:40], [86.25] * 40)
+    self.assertEqual(low[:40], [85.0] * 40)
     self.assertAlmostEqual(low[40], 28.75, delta=EPS)
     high = r.run(41, 85, every=1)
     self.assertEqual(high[:40], [28.75] * 40)
-    self.assertAlmostEqual(high[40], 97.75, delta=EPS)
-    self.assertAlmostEqual(r.run(1, 85, valid=False)[-1], 97.75, delta=EPS)
+    self.assertAlmostEqual(high[40], 85.0, delta=EPS)
+    self.assertAlmostEqual(r.run(1, 85, valid=False)[-1], 85.0, delta=EPS)
     self.assertEqual(r.run(1, 85, valid=False, forced=True)[-1], 0.)
     self.assertEqual(r.run(1, 85, valid=False, selection=31.)[-1], 31.)
     r.oracle.check(self, "directions")
@@ -459,7 +586,7 @@ class TestScriptedRows(unittest.TestCase):
     self.assertEqual(max(r.run(100, 75, selection=30.)), 30.)
     self.assertEqual(r.run(40, 25)[-1], 30.)
     self.assertAlmostEqual(r.run(1, 25)[-1], 28.75, delta=EPS)
-    self.assertEqual(r.run(100, 25, valid=False)[-1], 30.)
+    self.assertAlmostEqual(r.run(100, 25, valid=False)[-1], 28.75, delta=EPS)
     r.oracle.check(self, "car")
 
   def test_unobserved_generation(self):
@@ -467,7 +594,7 @@ class TestScriptedRows(unittest.TestCase):
     ten minutes while the planner keeps running (here: a 600 s step of the clock between frames);
     the bridge resumes on a generation it never watched for."""
     r = self.bridge()
-    self.assertAlmostEqual(r.run(100, 85)[-1], 97.75, delta=EPS)
+    self.assertAlmostEqual(r.run(100, 85)[-1], 85.0, delta=EPS)
     self.assertEqual(r.run(1, 85, selection=30.)[-1], 30.)
     r.run(20, 85, engaged=False)
     r.write(85)
@@ -475,7 +602,7 @@ class TestScriptedRows(unittest.TestCase):
     resumed = r.run(65, None, bridge_every=20)
     self.assertEqual(max(resumed), 30., "a 600 s old generation raised the target")
     self.assertEqual(r.run(1, None, forced=True)[-1], 0.)
-    self.assertAlmostEqual(r.run(100, 85)[-1], 97.75, delta=EPS)
+    self.assertAlmostEqual(r.run(100, 85)[-1], 85.0, delta=EPS)
     r.oracle.check(self, "unobserved_generation")
 
   def test_layered_age(self):
@@ -483,7 +610,7 @@ class TestScriptedRows(unittest.TestCase):
     its window and stops, the planner's GPS stays healthy: the target falls within the budget, and reaches
     its edge: the write is dated one frame back and the bridge picked it up at once."""
     r = self.bridge()
-    self.assertAlmostEqual(r.run(100, 85, selection=30.)[-1], 97.75, delta=EPS)
+    self.assertAlmostEqual(r.run(100, 85, selection=30.)[-1], 85.0, delta=EPS)
     r.run(1, None, bridge_every=None)
     r.bridge_publish()  # the observation before the last write
     r.tick()
@@ -511,7 +638,7 @@ class TestScriptedRows(unittest.TestCase):
     for delay in (0.1, 0.2, 0.5, 1.):
       with self.subTest(delay=delay):
         r = self.bridge()
-        self.assertAlmostEqual(r.run(100, 85, selection=30.)[-1], 97.75, delta=EPS)
+        self.assertAlmostEqual(r.run(100, 85, selection=30.)[-1], 85.0, delta=EPS)
         r.run(1, None, bridge_every=None)
         r.bridge_publish()  # the observation before the last write
         r.tick()
@@ -538,7 +665,7 @@ class TestScriptedRows(unittest.TestCase):
     anything that looks at the pathname again. The payload is the old file's bytes; so must the
     generation be: an 8 s old payload goes out invalid with no expiry, the new value follows next tick."""
     r = self.bridge()
-    self.assertAlmostEqual(r.run(100, 85, selection=30.)[-1], 97.75, delta=EPS)
+    self.assertAlmostEqual(r.run(100, 85, selection=30.)[-1], 85.0, delta=EPS)
     self.assertEqual(r.run(160, None)[-1], 30.)  # stalled 8 s: expired, past the grace
     real_read = solution_freshness.read_solution
     def rename_after_read(params):
@@ -568,7 +695,7 @@ class TestScriptedRows(unittest.TestCase):
     identity both come from the opened file, so the stale old payload is invalid and the new file's
     freshness cannot be borrowed."""
     r = self.bridge()
-    self.assertAlmostEqual(r.run(100, 85, selection=30.)[-1], 97.75, delta=EPS)
+    self.assertAlmostEqual(r.run(100, 85, selection=30.)[-1], 85.0, delta=EPS)
     self.assertEqual(r.run(160, None)[-1], 30.)
     real_open = os.open
     path = r.bridge.mem_params.get_param_path("MapSpeedLimit")
@@ -591,52 +718,52 @@ class TestScriptedRows(unittest.TestCase):
     """The resolver prefers the map while it has a limit and falls back to the car: the car limit lowers
     only, each (source, value) takes its own hold, and a map limit coming back takes its own."""
     r = self.planner(MIXED)
-    self.assertAlmostEqual(r.run(100, 75)[-1], 86.25, delta=EPS)
+    self.assertAlmostEqual(r.run(100, 75)[-1], 85.0, delta=EPS)
     r.publish(55, source=LimitSource.car)
-    self.assertAlmostEqual(r.run(60, 75)[-1], 86.25, delta=EPS, msg="the car's 55 took priority over the map's 75")
+    self.assertAlmostEqual(r.run(60, 75)[-1], 85.0, delta=EPS, msg="the car's 55 took priority over the map's 75")
     r.publish(0, source=LimitSource.map)  # the map loses its limit: the car's 55 is selected
     targets = r.run(100, 55, every=1, source=LimitSource.car)
-    self.assertEqual(targets[:40], [86.25] * 40)
+    self.assertEqual(targets[:40], [85.0] * 40)
     self.assertAlmostEqual(targets[-1], 63.25, delta=EPS, msg="the car's 55 did not lower the target after its hold")
     self.assertEqual(max(r.run(100, 55, every=1, source=LimitSource.car, selection=45.)), 45., "a car-sourced limit raised the target")
     r.run(1, 75, source=LimitSource.map)
     targets = r.run(45, 75, every=1, source=LimitSource.map, selection=68.)
-    self.assertAlmostEqual(targets[-1], 86.25, delta=EPS, msg="the map's 75 back did not follow after its hold")
+    self.assertEqual(targets[-1], 68., "a map candidate present before the manual change must stay blocked")
     r.oracle.check(self, "mixed")
 
   def test_the_same_limit_from_another_source_takes_its_own_hold(self):
     """Review equal-source blocker: a car 75 that may only cap, then a map 75 numerically equal to it. The map's
-    (source, value) is a new candidate: the raise to 86.25 comes after its own 2 s hold, not at once."""
+    (source, value) is a new candidate: the raise to 85.0 comes after its own 2 s hold, not at once."""
     r = self.planner(MIXED)
     car = r.run(100, 75, selection=30., source=LimitSource.car)
     self.assertEqual(max(car), 30., "a car-sourced 75 raised a 30 selection")
     targets = r.run(45, 75, every=1, source=LimitSource.map)
     self.assertEqual(targets[:40], [30.] * 40, "the map's 75 inherited the car's hold")
-    self.assertAlmostEqual(targets[40], 86.25, delta=EPS, msg="the map's 75 did not apply after its own hold")
-    self.assertAlmostEqual(targets[-1], 86.25, delta=EPS)
+    self.assertAlmostEqual(targets[40], 85.0, delta=EPS, msg="the map's 75 did not apply after its own hold")
+    self.assertAlmostEqual(targets[-1], 85.0, delta=EPS)
     r.oracle.check(self, "car 75 then map 75")
 
   def test_a_map_limit_lost_to_an_equal_car_limit_keeps_its_grace_then_the_car_only_lowers(self):
     """The reverse: a held map 75 raising a 30 selection, then the map loses its limit while the car
     reports the same 75. The map's 75 stays through its fixed 2 s grace; the car's 75, after its own
-    hold, may only lower, so the selection stands. With a selection of 90 the car's 75 caps at 86.25."""
-    for selection, after in ((30., 30.), (90., 86.25)):
+    hold, may only lower, so the selection stands. With a selection of 90 the car's 75 caps at 85.0."""
+    for selection, after in ((30., 30.), (90., 85.0)):
       with self.subTest(selection=selection):
         r = self.planner(MIXED)
-        self.assertAlmostEqual(r.run(100, 75, selection=selection)[-1], 86.25, delta=EPS)
+        self.assertAlmostEqual(r.run(100, 75, selection=selection)[-1], 85.0, delta=EPS)
         r.publish(75, source=LimitSource.car)
-        self.assertAlmostEqual(r.run(60, 75)[-1], 86.25, delta=EPS)
+        self.assertAlmostEqual(r.run(60, 75)[-1], 85.0, delta=EPS)
         r.publish(0, source=LimitSource.map)  # the map loses its limit: the car's equal 75 is selected
         targets = r.run(100, 75, every=1, source=LimitSource.car)
-        self.assertEqual(targets[:40], [86.25] * 40, "the map's 75 did not keep its grace when the car's 75 took over")
+        self.assertEqual(targets[:40], [85.0] * 40, "the map's 75 did not keep its grace when the car's 75 took over")
         self.assertAlmostEqual(targets[-1], after, delta=EPS, msg="the car's 75 did not end lowering-only")
-        self.assertLessEqual(max(targets[40:]), max(after, 86.25) + EPS)
+        self.assertLessEqual(max(targets[40:]), max(after, 85.0) + EPS)
         r.oracle.check(self, f"map 75 then car 75 at {selection:.0f}")
 
   def test_wall_rewind(self):
     """A backward wall-clock step onto the old file's modification time revives nothing."""
     r = self.bridge()
-    self.assertAlmostEqual(r.run(100, 85)[-1], 97.75, delta=EPS)
+    self.assertAlmostEqual(r.run(100, 85)[-1], 85.0, delta=EPS)
     self.assertEqual(r.run(1, 85, selection=30.)[-1], 30.)
     r.run(20, None, engaged=False)
     r.jump(600.)

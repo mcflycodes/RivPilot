@@ -284,8 +284,8 @@ LOCAL_PLUGIN_CHANGED = "def pytest_configure(config):\n  config.selftest_changed
 
 LAST_UPSTREAM_DIR = "openpilot/sunnypilot/selfdrive/controls/lib/tests"  # holds the last module the upstream gate runs
 SESSION_CONFTEST_DIR = {"patches": "tools/rivpilot/tests", "upstream": "openpilot/selfdrive/monitoring"}
-# test_transition_disabled_to_preactive's expected-failure assertion (sla-auto-confirm), unique in its module
-PREACTIVE_ASSERT = "    assert self.sla.state == SpeedLimitAssistState.preActive\n"
+# Rivian eligibility remains an intentional upstream assertion failure; Toyota confirmation is restored.
+PREACTIVE_ASSERT = "    assert not self.sla.enabled\n\n    # stay disallowed"
 
 
 class Broken(Exception):
@@ -389,15 +389,8 @@ def revert_sla_rivian(tree):
 
 
 def revert_sla_rearm(tree):
-  """Put upstream's `pass` back: no upstream test notices, so only the fork's own test can catch it."""
-  branch = "        elif self.state == SpeedLimitAssistState.inactive:"
-  edit(tree, SLA_MODULE,
-       branch + "  # device-patch sla-rearm (was: pass)\n"
-       + "          # a lost or returning limit is not a new one: the driver's set speed stands, and a set speed changed on this\n"
-       + "          # very frame wins over the re-arm (device-patch sla-manual)\n"
-       + "          if self.new_speed_limit and not self.v_cruise_cluster_changed:\n"
-       + "            self._update_confirmed_state()\n",
-       branch + "\n          pass\n")
+  """A qualified post-action candidate must re-arm; upstream has no such rule."""
+  edit(tree, LIMIT_FRESHNESS, "      self.rearmed = True\n", "      self.rearmed = False\n")
 
 
 def reintroduce_read_stat_race(tree):
@@ -439,13 +432,13 @@ CASES = [
    lambda t: first_statement(t, SLA_TEST, "  def test_drive_sequence(self):\n", "    import os\n    os._exit(0)\n"),
    "without writing results"),
   ("expected failure raises an error instead", "upstream",
-   lambda t: first_statement(t, UPSTREAM_SLA_TEST, "  def test_transition_disabled_to_preactive(self):\n", "    raise AttributeError('selftest')\n"),
+   lambda t: first_statement(t, UPSTREAM_SLA_TEST, "  def test_disallowed_brands(self, car_name):\n", "    raise AttributeError('selftest')\n"),
    "expected failure is error"),
   ("expected failure fails on another line", "upstream",
-   lambda t: first_statement(t, UPSTREAM_SLA_TEST, "  def test_transition_disabled_to_preactive(self):\n", "    assert False, 'selftest'\n"),
+   lambda t: first_statement(t, UPSTREAM_SLA_TEST, "  def test_disallowed_brands(self, car_name):\n", "    assert False, 'selftest'\n"),
    "failed on another line"),
   ("expected assertion extended, same prefix and location", "upstream",
-   lambda t: edit(t, UPSTREAM_SLA_TEST, PREACTIVE_ASSERT, PREACTIVE_ASSERT.replace("preActive\n", "preActive or None\n")),
+   lambda t: edit(t, UPSTREAM_SLA_TEST, PREACTIVE_ASSERT, PREACTIVE_ASSERT.replace("enabled\n", "enabled or None\n")),
    "failed on another line"),
   ("expected assertion moved to another line, same text", "upstream",
    lambda t: edit(t, UPSTREAM_SLA_TEST, PREACTIVE_ASSERT, "    pass\n" + PREACTIVE_ASSERT),
@@ -467,7 +460,8 @@ CASES = [
    lambda t: first_statement(t, MONITORING_TEST, "  def test_fully_aware_driver(self):\n", "    assert False, 'selftest'\n"),
    "NEW FAILURE"),
   ("new error in a passing upstream test", "upstream",
-   lambda t: edit(t, PLANNER_TEST, "  planner.sla.is_active = False  # inactive SLA; the cruise source reads it (sla-follows)\n", ""),
+   lambda t: first_statement(t, PLANNER_TEST, "  def test_cap_still_wins_the_speed_contest(self):\n",
+                            "    raise AttributeError('selftest')\n"),
    "NEW ERROR"),
 ]
 # session-finalization faults (N5), each against both test gates: an abort after the tests ran must

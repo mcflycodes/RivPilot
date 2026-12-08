@@ -37,10 +37,9 @@ expired, a different value arriving) SLA keeps it until a fixed deadline, GRACE 
 was current with its hold complete, never raising it. Nothing moves that deadline: a frame or two of
 the old value coming back does not renew it (that would chain through unqualified recoveries), only a
 candidate that completes a full HOLD replaces the applied limit, deadline and all; past the deadline SLA
-has no limit, the target is the driver's selection, and the returning limit waits a full hold. So a
-one-frame glitch is bridged for the grace and then, because the returning candidate's own hold ends one
-frame after the deadline, the target shows the selection for one frame before the limit applies again;
-a loss of n frames shows it for n frames. The deadline is on the monotonic clock, so a process stall
+has no current limit. cruise_target retains a lowering-only cap at the last authorized target until
+a qualified map limit replaces it, a driver change clears it, or disengagement clears it. A qualified
+car limit can only tighten this cap. The returning limit still waits a full hold. The deadline is on the monotonic clock, so a process stall
 or a parked car uses it up.
 
 While longitudinal control is off nothing is applied or held, whatever happened before: the off path
@@ -59,7 +58,7 @@ slowdown (v_cruise 0), the driver's set-speed changes and disengagement act on t
 outside this module (the set-speed change in SLA's own state machine, device-patch sla-manual).
 
 End-to-end age budget (the one budget, solution_freshness.END_TO_END_BUDGET, for the age of the
-originating solution behind any target raised above the selection or held after its data stopped,
+originating solution behind any target raised above the selection (a lowering-only loss cap can persist),
 whatever the delivery delay):
   bridge   MAX_SOLUTION_AGE  2.5 s  the solution's expiry, dated at the bridge, carried in the message
                                     and enforced here on the same monotonic clock
@@ -73,6 +72,7 @@ limit comes up to one frame after the last with it; the deadline counts from the
 which is why the sum holds exactly rather than plus a frame.
 """
 import time
+import math
 
 from openpilot.cereal import custom
 
@@ -83,6 +83,7 @@ SOURCE_SERVICE = {SpeedLimitSource.car: "carStateSP", SpeedLimitSource.map: "liv
 MAX_MESSAGE_AGE = 1.5  # s a limit message counts after receipt: liveMapDataSP is published every 1.0 s (an availability condition)
 MAX_GPS_AGE = 3.  # s the planner's GPS message counts: gpsLocation is published at 1 Hz, gpsLocationExternal at 10 Hz
 HOLD = 2.  # s the same (source, value) must be current without a break before SLA is given it
+ENGAGEMENT_IS_SPEED_CHOICE = False  # Coordinator default: tap/Resume engage; wheel/set while cruising choose speed.
 GRACE = 2.  # s SLA keeps the applied limit after the last frame it was current, a fixed deadline
 
 
@@ -101,7 +102,7 @@ def current_speed_limit(sm, resolver, now: float | None = None) -> float:
   speed_limit = getattr(resolver, "speed_limit", 0.)
   source = getattr(resolver, "source", None)
   service = SOURCE_SERVICE.get(source)
-  if not speed_limit > 0. or service is None:
+  if not math.isfinite(speed_limit) or not 0. < speed_limit < 255. / 3.6 or service is None:
     return 0.
   now = time.monotonic() if now is None else now
   if not message_is_live(sm, service, now):
@@ -125,7 +126,7 @@ def solution_is_unexpired(sm, now: float) -> bool:
     expiry_ns = int(sm[SOURCE_SERVICE[SpeedLimitSource.map]].solutionExpiryMonoTime)
   except (AttributeError, KeyError, TypeError, ValueError):
     return False
-  return expiry_ns > 0 and now <= expiry_ns / 1e9
+  return expiry_ns > 0 and now <= expiry_ns / 1e9 <= now + 3.0
 
 
 class FreshLimit:
@@ -144,6 +145,15 @@ class FreshLimit:
     self.speed_limit_final = 0.
     self.distance = 0.
     self.may_raise = False
+    self.faulted = False
+    self.last_target: float | None = None
+    self.selection_prev = None
+    self.manual_since = None
+    self.manual_value = None
+    self.last_current = None
+    self.release_toggle = 0
+    self.engaged_prev = False
+    self.ignore_selection_change = False
 
   def __set_name__(self, _owner, name):
     self.name = name
@@ -159,8 +169,10 @@ class FreshLimit:
     current = (getattr(resolver, "source", None), current_limit) if current_limit > 0. else None
     if current != self.candidate:
       self.candidate, self.candidate_since = current, now
-    held = current is not None and now - self.candidate_since >= HOLD
+    held = current is not None and self.candidate_since is not None and now - self.candidate_since >= HOLD
     if not engaged:
+      self.faulted = False
+      self.last_target = None
       self.applied = self.deadline = None  # terminal: nothing applied or held outlives a disengagement
     elif held:
       self.applied, self.applied_seen, self.deadline = current, now, None
@@ -168,6 +180,7 @@ class FreshLimit:
       self.distance = float(getattr(resolver, "distance", 0.))
     elif self.applied is not None:
       if self.deadline is None:
+        assert self.applied_seen is not None
         self.deadline = self.applied_seen + GRACE
       if not now <= self.deadline:
         self.applied = self.deadline = None
@@ -176,3 +189,66 @@ class FreshLimit:
     self.speed_limit = self.applied[1] if self.applied is not None else 0.
     self.may_raise = self.applied is not None and self.applied[0] == SpeedLimitSource.map
     return self.speed_limit
+
+  def cruise_target(self, sla, selection: float) -> float:
+    """Retain only an actually authorized SLA target, independently of data freshness.
+
+    Map qualification replaces the cap. Car qualification can only tighten it, even when
+    replacing a lost map limit. Inactive/disabled SLA clears it (manual changes win there).
+    A forced zero wins this frame without becoming the retained target.
+    """
+    if not sla.is_active:
+      if self.faulted and self.last_target is not None:
+        return min(selection, self.last_target)
+      self.last_target = None
+      return selection
+    if selection <= 0.:
+      return selection
+    if self.applied is not None:
+      if self.may_raise:
+        self.last_target = sla.output_v_target
+        return self.last_target
+      self.last_target = min(selection, sla.output_v_target,
+                             self.last_target if self.last_target is not None else selection)
+    return min(selection, self.last_target) if self.last_target is not None else selection
+
+  def driver_override(self, sm, selection, engaged):
+    """Block candidates present before the action, including unreleased ones and the guard."""
+    from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_safety import BUTTONS, BUTTON_MASK, RESUME_BUTTON
+    now = time.monotonic()
+    self.rearmed = False
+    current = self.candidate[1] if self.candidate is not None else None
+    if current is not None:
+      self.last_current = current
+    changed = self.selection_prev is not None and abs(selection - self.selection_prev) > 1e-4
+    self.selection_prev = selection
+    direct_types = {b.type for b in getattr(sm["carState"], "buttonEvents", ()) if b.type in BUTTONS}
+    direct = bool(direct_types)
+    resume_mask = 1 << int(RESUME_BUTTON)
+    # selfdrived accumulates releases at car rate, so a short click cannot disappear between model frames.
+    try:
+      state = sm["selfdriveStateSP"]
+      toggle = state.buttonsReleaseToggle
+      observed = (state.buttonsPressed | (toggle ^ self.release_toggle)) & BUTTON_MASK
+      buttons = bool(observed)
+      self.release_toggle = toggle
+    except (KeyError, AttributeError):
+      observed = 0
+      buttons = False
+    resume = RESUME_BUTTON in direct_types or bool(observed & resume_mask)
+    speed_button = bool(direct_types - {RESUME_BUTTON}) or bool(observed & ~resume_mask)
+    self.ignore_selection_change = not ENGAGEMENT_IS_SPEED_CHOICE and (not self.engaged_prev or (resume and not speed_button))
+    self.engaged_prev = engaged
+    if not engaged:
+      self.manual_since = self.manual_value = None
+      return False
+    if not self.ignore_selection_change and (changed or direct or buttons):
+      self.manual_since = now
+      self.manual_value = self.last_current
+      self.last_target = None
+    elif (self.manual_since is not None and self.candidate is not None and self.candidate_since is not None
+          and self.candidate_since > self.manual_since and current != self.manual_value
+          and now - self.candidate_since >= HOLD):
+      self.manual_since = self.manual_value = None
+      self.rearmed = True
+    return self.manual_since is not None
