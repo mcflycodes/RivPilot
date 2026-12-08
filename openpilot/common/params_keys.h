@@ -332,6 +332,9 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     // Legacy (Chill) Speed Control
     {"LegacySpeedControl", {PERSISTENT | BACKUP, BOOL, "0"}},
 
+    // RivPilot combined speed control (docs/COMBINED_SPEED.md): cruise holds the set speed, the model gets it for a reason
+    {"RivPilotCombinedSpeed", {PERSISTENT | BACKUP, BOOL, "1"}},
+
     // Smart Cruise Control
     {"MapTargetVelocities", {CLEAR_ON_ONROAD_TRANSITION, STRING}},
     {"SmartCruiseControlMap", {PERSISTENT | BACKUP, BOOL, "0"}},

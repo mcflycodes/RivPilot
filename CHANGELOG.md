@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add combined speed control (`RivPilotCombinedSpeed`, on by default): cruise holds the set
+  speed and follows a lead; the driving model gets the speed only for a forward-collision
+  warning or hard braking, a standstill, or a stop or slowdown in its plan that the offline
+  OSM control lookup does not contradict. The set-speed box turns amber while the model has
+  the speed. Replayed over four archived routes; unmapped real stops become driver stops.
+
 - Record isolated, nonacting C8 Assist decisions in every mode, with versioned freshness,
   hold, loss-cap, driver-intent and fault telemetry for Warning-mode drive evaluation.
   After a real or shadow C8 fault, mark the shadow invalid until healthy disengagement

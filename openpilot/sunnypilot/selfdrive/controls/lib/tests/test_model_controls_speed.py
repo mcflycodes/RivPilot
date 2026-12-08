@@ -21,6 +21,8 @@ from openpilot.selfdrive.controls.lib.longitudinal_planner import (LongitudinalP
                                                                    A_CRUISE_MIN, A_CRUISE_MIN_SPEED_CAP, MODEL_SWITCH_JERK,
                                                                    MODEL_SWITCH_MIN_SPEED, MODEL_SWITCH_REFRESH_FRAMES)
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP, LongitudinalPlanSource as TargetSource
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.controller import CombinedSpeedControl
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.map_corroboration import MapCorroboration
 
 Source = log.LongitudinalPlan.LongitudinalPlanSource
 
@@ -64,12 +66,15 @@ class Publisher:
 
 
 class SettingParams:
-  """Params as the planner reads it each half second: only the "Use Legacy (Chill) Speed Control" key, stored
-  reversed. model_controls_speed is the planner's view (True = model on = legacy off, the default)."""
+  """Params as the planner reads it each half second: the "Use Legacy (Chill) Speed Control" key, stored
+  reversed, and RivPilot's combined speed setting, off here so these tests see the upstream Autospeed behaviour.
+  model_controls_speed is the planner's view (True = model on = legacy off, the default)."""
   def __init__(self, model_controls_speed=True):
     self.model_controls_speed = model_controls_speed
 
   def get_bool(self, key):
+    if key == "RivPilotCombinedSpeed":
+      return False
     assert key == "LegacySpeedControl"
     return not self.model_controls_speed
 
@@ -85,6 +90,8 @@ def _planner(monkeypatch, raw, cruise, lead):
   planner.accel_boost = AccelBoost()
   planner.curve_speed = CurveSpeed(DT_MDL)
   planner.params = SettingParams()
+  planner.legacy_off = True
+  planner.combined_speed = CombinedSpeedControl(planner.params, MapCorroboration(None))
   planner.model_controls_speed = True
   planner.model_switch_frame = 0
   planner.model_switch_blending = False

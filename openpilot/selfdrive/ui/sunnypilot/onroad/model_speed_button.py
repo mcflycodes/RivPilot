@@ -16,6 +16,17 @@ from openpilot.system.ui.widgets import Widget
 # set-speed number while "Use Legacy (Chill) Speed Control" is on
 MODEL_OFF_COLOR = rl.Color(0x7d, 0xc8, 0xff, 0xff)
 MODEL_OFF_DIM_COLOR = rl.Color(0x7d, 0xc8, 0xff, 0x80)
+# set-speed number while RivPilot combined speed control has handed the speed to the driving model (a stop or slowdown
+# ahead, standstill, collision warning): amber, so the hand-off is visible. White is cruise holding the set speed.
+MODEL_ACTIVE_COLOR = rl.Color(0xff, 0xb4, 0x3c, 0xff)
+
+
+def model_has_speed(sm, received: bool, engaged: bool) -> bool:
+  """The planner's published decision: combined speed control is on and the model's request is in this frame."""
+  if not received or not engaged:
+    return False
+  combined = sm['longitudinalPlanSP'].combinedSpeed
+  return bool(combined.enabled and combined.modelControls)
 
 # a tap is ignored below these, so switching the model out can never set the car off from a stop
 TAP_MIN_SPEED_MPH = 20

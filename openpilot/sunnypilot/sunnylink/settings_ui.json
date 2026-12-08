@@ -894,6 +894,22 @@
               ]
             },
             {
+              "key": "RivPilotCombinedSpeed",
+              "widget": "toggle",
+              "title": "Combined Speed Control",
+              "description": "On (default): cruise holds the set speed and follows a lead car; the driving model gets the speed only for a stop or slowdown ahead, at a standstill or on a collision warning, and the set speed shows amber while it has it. Off: the driving model can slow the car below the set speed at any time (Autospeed). Use Legacy (Chill) Speed Control still removes the model entirely. Can only be changed here while parked.",
+              "enablement": [
+                {
+                  "type": "offroad_only"
+                },
+                {
+                  "type": "capability",
+                  "field": "has_longitudinal_control",
+                  "equals": true
+                }
+              ]
+            },
+            {
               "key": "LegacySpeedControl",
               "widget": "toggle",
               "title": "Use Legacy (Chill) Speed Control",
