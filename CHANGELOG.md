@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Record isolated, nonacting C8 Assist decisions in every mode, with versioned freshness,
+  hold, loss-cap, driver-intent and fault telemetry for Warning-mode drive evaluation.
+
 - Preserve SLA overrides during engagement and pending-limit holds, including Rivian wheel
   actions at set-speed bounds and stalk set changes while cruising; only a new post-action limit can re-arm.
 - Treat engaging taps, delayed Resume restoration and disengaged selection drift as engagement,

@@ -88,11 +88,13 @@ mapd_manager remains subject to process-health monitoring: genuine process death
   min(selection, car target, retained target). A higher car limit cannot release that cap;
   a qualified map limit or manual change can. This also prevents a car-source transition
   from accelerating during loss. This fork does not establish a usable Rivian camera-limit feed.
-- **Engagement is not a speed choice.** The engaging stalk tap, Resume (including its delayed
-  remembered-speed restoration), and selection drift while disengaged do not arm a manual
-  override. SLA follows a current map limit after its normal hold and engagement guard.
-  This coordinator default is controlled by `ENGAGEMENT_IS_SPEED_CHOICE` in `limit_freshness.py`,
-  pending owner confirmation. A wheel click even one frame after engagement, or a stalk set
+- **Engagement is not a speed choice.** The engaging stalk tap and selection drift while disengaged do not arm a manual
+  override. Resume restoration is ignored when its button event or accumulated release
+  toggle accompanies the selection change in the same planner frame. Tests cover restoration
+  after the engagement guard; they do not establish correctness for an earlier selection
+  change followed by its Resume indication on a later frame. SLA follows a current map limit after its normal hold and engagement guard.
+  Marty confirmed this behavior on 2026-12-07. It is controlled by
+  `ENGAGEMENT_IS_SPEED_CHOICE` in `limit_freshness.py`. A wheel click even one frame after engagement, or a stalk set
   change while already engaged, is a real speed choice and still overrides Assist.
 - **Manual set speed wins.** A driver set-speed change while already engaged on the preceding
   frame takes precedence on that frame, including during the engagement guard and a pending candidate's hold. Wheel/stalk events count
@@ -126,3 +128,59 @@ someone surveyed or updated the map.
   other brands, control capabilities and the Tesla release restriction.
 - [Behavior tests](../tools/rivpilot/tests/test_sla.py) and
   [independent acceptance oracle](../tools/rivpilot/tests/test_sla_oracle.py).
+
+## Shadow telemetry (version 1)
+
+Every planner frame records `longitudinalPlanSP.speedLimit.assist.shadow` in every mode,
+including off, Info and Warning. This is an independent, always-Assist counterfactual from
+process start: its state survives real mode changes, while disengagement and driver intent
+follow the C8 rules. It uses read-only settings (only the hypothetical mode is forced), its
+own state/events, the resolver outputs and the live decision's exact monotonic timestamps.
+It never supplies a control target, changes params, or adds real driver alerts.
+
+`slaTarget` is the hypothetical C8 cruise source after hold, grace, manual override, loss-cap,
+forced-zero and ceiling rules. `vTarget` also applies the existing independent speed-controller
+minimum, using their outputs from this frame. MPC lead constraints still operate downstream;
+these fields are not a predicted trajectory or a promise of acceleration. In non-Assist
+modes the actual SLA cruise input remains the selection (or forced zero); independent lowering
+controllers continue to work exactly as before. Compare this field with the actual plan when
+reviewing Warning-mode drives.
+
+The existing Assist fields @0–@4 retain their ordinals. `shadow @5 :ShadowDecision` is appended.
+The new nested struct has the following ordinals (speeds in m/s, durations in seconds):
+
+| Field | Ordinal | Meaning |
+|---|---:|---|
+| version | 0 | Contract version; 0 means absent in older logs, 1 means this contract. |
+| valid | 1 | Computation succeeded; interpret targets only when true. |
+| supported | 2 | Tested Rivian C8 configuration; false reports the selection without simulating unsupported behavior. |
+| vTarget | 3 | Hypothetical planner cruise input with Assist, after the independent lowering sources. |
+| fresh | 4 | Resolver candidate's envelope is usable now; qualification additionally requires the hold. |
+| solutionExpiryMonoTime | 5 | Last received map producer expiry in monotonic nanoseconds; 0 if unavailable. May already be expired. |
+| graceDeadlineMonoTime | 6 | Fixed applied-limit grace deadline in monotonic nanoseconds; 0 outside grace. |
+| mayRaise | 7 | FreshLimit's applied map/grace permission; active state and manual lock still constrain the target. |
+| appliedLimit | 8 | Currently applied raw limit; 0 after grace expires or while none is applied. |
+| appliedSource | 9 | Existing Source enum: none=0, car=1, map=2. |
+| lossGrace | 10 | An applied limit is being retained within its fixed grace. |
+| lossCap | 11 | No applied limit remains, but a retained lowering-only cap exists. |
+| cappedValue | 12 | min(selection, retained target); 0 without retention. |
+| manualLock | 13 | A genuine already-engaged driver choice blocks automatic re-arm. |
+| intent | 14 | none=0, engagementIgnored=1, resumeIgnored=2, buttonOverride=3, selectionOverride=4. Override reason persists while locked. |
+| candidateLimit | 15 | Current candidate's raw limit, 0 without a candidate. |
+| candidateSource | 16 | Candidate's Source enum. |
+| holdProgress | 17 | Continuous candidate time, clamped to [0, 2]. |
+| fault | 18 | Internal telemetry or contained C8 input/decision fault; valid is false. |
+| state | 19 | Hypothetical AssistState, using the existing enum. |
+| slaTarget | 20 | C8 cruise source before independent lowering controllers, including driver priority and the ceiling. |
+
+For unsupported configurations, only version, valid, supported, vTarget and slaTarget are populated;
+other fields use schema defaults. A computation or publication error emits version=1,
+valid=false and fault=true where the writer remains usable. The rest of the plan and its
+control target are preserved. Errors are rate-limited in logs. After an unexpected computation failure, observational history remains invalid until
+disengagement; a missed frame could have contained a driver action. The observer then
+restarts and requalifies from new observations. A publication-only failure leaves its
+completed decision history intact. A contained C8 failure may retain its own safe
+cap, but consumers must disregard its shadow target while valid=false.
+
+Older readers ignore the appended field. New readers see version=0/valid=false for old logs;
+zero must never be interpreted as a recorded zero-speed command without checking validity.

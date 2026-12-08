@@ -1,0 +1,21 @@
+{
+  "base": "35dffca2d71d482d6c705aeb18e5b4fa6eb0e44b",
+  "traces": {
+    "off": {
+      "frames": 4093,
+      "sha256": "f914ea7cb52d61801a5b3da72d89d58287eb11e8b516bd6f04978a3b7e520528"
+    },
+    "information": {
+      "frames": 4093,
+      "sha256": "f914ea7cb52d61801a5b3da72d89d58287eb11e8b516bd6f04978a3b7e520528"
+    },
+    "warning": {
+      "frames": 4093,
+      "sha256": "f914ea7cb52d61801a5b3da72d89d58287eb11e8b516bd6f04978a3b7e520528"
+    },
+    "assist": {
+      "frames": 4093,
+      "sha256": "4f627e0498e821030fcd6dace1df5d8bcdcda96ef694627eac86a9768aa7835f"
+    }
+  }
+}
