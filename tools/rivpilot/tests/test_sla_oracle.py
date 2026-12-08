@@ -237,6 +237,10 @@ class PlannerRig(FreshnessCase):
     for _at, deliver in due:
       deliver()
     if selection is not None:
+      # Explicit driver choices in this rig carry a button indication. Bare transport
+      # reordering is exercised separately by test_sla_resume.py.
+      if selection != self.selection and not action:
+        action = "tap"
       self.selection = selection
     if gps_live is not None:
       self.gps_live = gps_live

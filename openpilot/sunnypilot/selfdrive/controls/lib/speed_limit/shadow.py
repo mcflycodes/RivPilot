@@ -46,7 +46,9 @@ class Shadow:
     now = planner.fresh_limit.observed_at
     target = assist_safety.update(self, sm, v_ego, a_ego, selection, cluster, engaged, override,
                                  now=now, intent_now=planner.fresh_limit.intent_observed_at)
-    if fresh.ignore_selection_change and engaged and fresh.manual_since is None:
+    if fresh.pending_selection is not None:
+      self.intent = "none"  # Awaiting button evidence is not yet a Resume or driver override.
+    elif fresh.ignore_selection_change and engaged and fresh.manual_since is None:
       self.intent = "resumeIgnored" if was_engaged else "engagementIgnored"
     elif fresh.manual_since is not None and fresh.manual_since != locked_at:
       try:
