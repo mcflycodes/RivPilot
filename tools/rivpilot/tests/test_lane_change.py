@@ -201,6 +201,28 @@ class TestLaneChange(TestCase):
 
   def test_obstacles_never_accept_or_queue_nudge(self):
     for side, sign in [('left', 1), ('right', -1)]:
+      # A block lasting only the signal-on sample must not contribute even one
+      # sample to confirmation after clearance.
+      for block in ('edge', 'bsm'):
+        dh = helper()
+        step(dh, state('none'))
+        cs = state(side, 4 * sign)
+        cs.leftBlindspot = cs.rightBlindspot = block == 'bsm'
+        assert step(dh, cs, edge=block == 'edge') == PRE
+        cs.leftBlindspot = cs.rightBlindspot = False
+        assert step(dh, cs) == PRE
+        if block == 'edge':
+          assert step(dh, cs) == START
+        else:
+          assert step(dh, cs, 20) == PRE
+          step(dh, state(side))
+          assert step(dh, cs, 2) == START
+      dh = helper()
+      step(dh, state('none', 4 * sign))
+      cs = state(side, 4 * sign)
+      assert step(dh, cs, edge=True) == PRE
+      assert step(dh, cs) == PRE
+      assert step(dh, cs) == START  # Only the two post-clearance samples count.
       for block in ('edge', 'bsm'):
         dh, cs = helper(), state(side)
         step(dh, cs)

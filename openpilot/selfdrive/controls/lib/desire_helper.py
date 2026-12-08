@@ -95,13 +95,17 @@ class DesireHelper:
         self.blinker_ready = False  # Consume even a cancelled preLaneChange; only a fresh activation can retry.
         self.nudge_released = not nudge_high
         self.nudge_time = 0.0
+        blindspot_at_onset = carstate.leftBlindspot if carstate.leftBlinker else carstate.rightBlindspot
+        edge_at_onset = left_edge_detected if carstate.leftBlinker else right_edge_detected
+        if edge_at_onset and not blindspot_at_onset:
+          self.nudge_released = True  # Held torque may qualify only after clearance.
         # Accept a newly observed rise on the signal-on sample; never credit a
         # nudge observed before the signal or time spent steering before it.
         if self.car_brand == "rivian" and self.previous_torque is not None:
           previous_directional = self.previous_torque * (1 if direction == LaneChangeDirection.left else -1)
-          if nudge_high and previous_directional <= RIVIAN_NUDGE_TORQUE:
+          if nudge_high and previous_directional <= RIVIAN_NUDGE_TORQUE and not blindspot_at_onset:
             self.nudge_released = True
-            self.nudge_time = DT_MDL
+            self.nudge_time = 0.0 if edge_at_onset else DT_MDL
         # Initialize lane change direction to prevent UI alert flicker
         self.lane_change_direction = self.get_lane_change_direction(carstate)
 
