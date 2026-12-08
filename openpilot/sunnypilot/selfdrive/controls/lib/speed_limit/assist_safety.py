@@ -3,13 +3,14 @@ import math
 
 from openpilot.cereal import custom
 from openpilot.common.constants import CV
-from openpilot.common.swaglog import cloudlog
+from openpilot.sunnypilot.exception_guard import log_exception
 from opendbc.car.structs import car
 from opendbc.sunnypilot.car.rivian.carstate_ext import MAX_SET_SPEED
 
 State = custom.LongitudinalPlanSP.SpeedLimit.AssistState
 BUTTONS = (car.CarState.ButtonEvent.Type.accelCruise, car.CarState.ButtonEvent.Type.decelCruise,
            car.CarState.ButtonEvent.Type.resumeCruise, car.CarState.ButtonEvent.Type.setCruise)
+RESUME_BUTTON = car.CarState.ButtonEvent.Type.resumeCruise
 BUTTON_MASK = sum(1 << int(b) for b in BUTTONS)
 
 
@@ -44,6 +45,7 @@ def inactive(sla):
   sla.state = State.inactive
   sla.is_active = sla.is_enabled = False
   sla.output_v_target = 255.
+  sla.reported_v_target = 255.
   sla.output_a_target = 0.
 
 
@@ -64,6 +66,7 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override):
     fresh = planner.fresh_limit
     limit = fresh.update(sm, planner.resolver, engaged)
     manual = fresh.driver_override(sm, cluster, engaged)
+    sla.rivpilot_ignore_selection_change = fresh.ignore_selection_change
     if fresh.rearmed or (fresh.faulted and fresh.applied is not None and not manual):
       sla.state = State.pending
       fresh.faulted = False
@@ -76,10 +79,14 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override):
       fresh.faulted = False
     sla.output_v_target = min(target_ceiling(), finite(sla.output_v_target)) if sla.is_active else 255.
     target = fresh.cruise_target(sla, selection)
+    if sla.is_active and fresh.applied is None:
+      sla.reported_v_target = target  # Publish the effective target without altering source arbitration.
+    else:
+      sla.reported_v_target = sla.output_v_target
     return min(target_ceiling(), target) if sla.is_active else target
-  except Exception:
+  except Exception as error:
     # Never let a failed limit subsystem take MPC lead braking or DM slowdown out with plannerd.
-    cloudlog.exception("Speed Limit Assist failed closed")
+    log_exception(planner, "Speed Limit Assist failed closed", error)
     inactive(planner.sla)
     planner.fresh_limit.last_target = previous
     planner.fresh_limit.faulted = True

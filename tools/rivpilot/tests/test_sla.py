@@ -518,8 +518,85 @@ class TestSafetyBoundary(MessageRig):
     self.limit(75)
     self.assertAlmostEqual(self.drive(STEP, 50)[1], 85.)
     # No event survives in the model-frame carState; selfdrived retained the release.
-    self.sm["selfdriveStateSP"] = SimpleNamespace(buttonsPressed=0, buttonsReleaseToggle=1 << int(Button.resumeCruise))
+    self.sm["selfdriveStateSP"] = SimpleNamespace(buttonsPressed=0, buttonsReleaseToggle=1 << int(Button.decelCruise))
     self.assertEqual(self.targets(100), [30.] * 100)
+
+  def test_engagement_is_not_a_speed_choice(self):
+    Button = speed_limit_assist.ButtonType
+    # The review's MessageRig reproduces cluster tracking and asynchronous stalk delivery.
+    for kind, remembered in (("drift", 50.), ("tap", 50.), ("resume", 30.), ("resume", 80.),
+                             ("resume_toggle", 30.), ("resume_toggle", 80.), ("resume_delayed", 30.), ("resume_delayed", 80.)):
+      with self.subTest(kind=kind, remembered=remembered):
+        self.drive(DT_MDL, 50, engaged=False)
+        self.sm["carState"].buttonEvents = []
+        self.sm["selfdriveStateSP"] = SimpleNamespace(buttonsPressed=0, buttonsReleaseToggle=0)
+        self.limit(45)
+        for i in range(60):
+          self.drive(DT_MDL, 50, 50. + i * .02, engaged=False)
+        if kind == "tap":
+          self.sm["selfdriveStateSP"].buttonsReleaseToggle = 1 << int(Button.setCruise)
+        self.drive(DT_MDL, 50, 51.2)
+        if kind.startswith("resume"):
+          self.drive(.65 if kind == "resume_delayed" else .45, 50)
+          if kind != "resume_toggle":
+            self.sm["carState"].buttonEvents = [SimpleNamespace(type=Button.resumeCruise, pressed=False)]
+          self.sm["selfdriveStateSP"].buttonsReleaseToggle = 1 << int(Button.resumeCruise)
+          self.drive(DT_MDL, 50, remembered)
+          self.sm["carState"].buttonEvents = []
+        self.assertAlmostEqual(self.drive(STEP, 50)[1], 51.75)
+        # Post-engagement stalk set is a real choice, even if selection does not change.
+        self.sm["carState"].buttonEvents = [SimpleNamespace(type=Button.setCruise, pressed=False)]
+        self.assertAlmostEqual(self.drive(DT_MDL, 50)[1], self.set_speed)
+        self.sm["carState"].buttonEvents = []
+        self.assertEqual(self.targets(100), [round(self.set_speed, 2)] * 100)
+    self.drive(DT_MDL, 50, 30., engaged=False)
+    self.drive(DT_MDL, 50)
+    self.sm["carState"].buttonEvents = [SimpleNamespace(type=Button.decelCruise, pressed=True)]
+    self.assertAlmostEqual(self.drive(DT_MDL, 50)[1], 30.)
+    self.sm["carState"].buttonEvents = []
+    self.assertEqual(self.targets(100), [30.] * 100)
+    self.drive(DT_MDL, 50, engaged=False)
+    self.drive(DT_MDL, 50)
+    self.sm["carState"].buttonEvents = [SimpleNamespace(type=b, pressed=False) for b in (Button.resumeCruise, Button.decelCruise)]
+    self.assertAlmostEqual(self.drive(DT_MDL, 50)[1], 30.)
+    self.sm["carState"].buttonEvents = []
+    self.assertEqual(self.targets(100), [30.] * 100)
+
+  def test_persistent_fault_logging_is_bounded(self):
+    from openpilot.sunnypilot import exception_guard
+    self.drive(STEP, 50)
+    with mock.patch.object(exception_guard.cloudlog, "exception") as log:
+      with mock.patch.object(self.planner.resolver, "update", side_effect=RuntimeError("persistent")):
+        self.targets(100)
+        self.assertEqual(log.call_count, 1)
+        self.jump(31.)
+        self.targets(1)
+        self.assertEqual(log.call_count, 2)
+      with mock.patch.object(self.planner.resolver, "update", side_effect=ValueError("different type")):
+        self.targets(1)
+        self.assertEqual(log.call_count, 3)
+
+  def test_loss_publishes_effective_assist_target(self):
+    self.drive(DT_MDL, 50, 60., engaged=False)
+    self.limit(45)
+    self.drive(STEP, 50)
+    self.freeze()
+    target = self.drive(STEP, 50)[1]
+    self.assertAlmostEqual(target, 51.75)
+    self.assertAlmostEqual(self.sla.reported_v_target / MPH, target)
+    # Verify the actual cereal field, not just the intermediate reporting value.
+    self.sm.all_checks = lambda **kwargs: True
+    for component in (self.planner.scc.vision, self.planner.scc.map, self.planner.scc.curve):
+      component.state = 0
+      component.is_enabled = component.is_active = False
+      component.current_lat_acc = component.max_pred_lat_acc = component.lat_accel_target = 0.
+    self.planner.scc.governor.load = self.planner.scc.governor.ceiling = 0.
+    self.planner.scc.governor.is_active = False
+    self.planner.e2e_alerts_helper = SimpleNamespace(green_light_alert=False, lead_depart_alert=False)
+    pm = mock.Mock()
+    self.planner.publish_longitudinal_plan_sp(self.sm, pm)
+    message = pm.send.call_args.args[1]
+    self.assertAlmostEqual(message.longitudinalPlanSP.speedLimit.assist.vTarget / MPH, target, places=4)
 
   def test_decoded_rivian_wheel_and_stalk_actions_are_published(self):
     from opendbc.car import Bus, structs
@@ -951,8 +1028,16 @@ class TestMapSolutionFreshness(FreshnessCase):
     self.assertAlmostEqual(message.liveMapDataSP.speedLimit / MPH, limit_mph, delta=0.01, msg="the payload the bridge republished")
 
   def test_bridge_exceptions_are_contained_and_invalidate(self):
+    from openpilot.sunnypilot import exception_guard
     self.native_limit_mph = 75.
     self.drive(STEP, 50)
+    with mock.patch.object(exception_guard.cloudlog, "exception") as log, mock.patch.object(self.bridge.pm, "send", side_effect=RuntimeError("publisher")):
+      for _ in range(100):
+        self.bridge.publish()
+      self.assertEqual(log.call_count, 2)  # publish failure and failed invalidation are separate contexts
+      self.jump(31.)
+      self.bridge.publish()
+      self.assertEqual(log.call_count, 4)
     for method in ("get_next_speed_limit_and_distance", "get_current_road_name"):
       with self.subTest(method=method), mock.patch.object(self.bridge, method, side_effect=RuntimeError("injected")):
         self.bridge.publish()

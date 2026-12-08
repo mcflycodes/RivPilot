@@ -3,7 +3,9 @@
 ## Unreleased
 
 - Preserve SLA overrides during engagement and pending-limit holds, including Rivian wheel
-  actions at set-speed bounds and stalk Resume; only a new post-action limit can re-arm.
+  actions at set-speed bounds and stalk set changes while cruising; only a new post-action limit can re-arm.
+- Treat engaging taps, delayed Resume restoration and disengaged selection drift as engagement,
+  not manual overrides. Rate-limit repeated fault tracebacks and publish the effective SLA loss target.
 - Restrict automatic SLA following to tested Rivian PCM-long configurations, clamp targets
   to car/model ceilings, sanitize runtime inputs/settings, and contain planner/bridge failures.
 - Ignore invalid or expired map envelopes during source selection, and assert override

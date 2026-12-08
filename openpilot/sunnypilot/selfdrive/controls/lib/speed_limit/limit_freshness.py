@@ -83,6 +83,7 @@ SOURCE_SERVICE = {SpeedLimitSource.car: "carStateSP", SpeedLimitSource.map: "liv
 MAX_MESSAGE_AGE = 1.5  # s a limit message counts after receipt: liveMapDataSP is published every 1.0 s (an availability condition)
 MAX_GPS_AGE = 3.  # s the planner's GPS message counts: gpsLocation is published at 1 Hz, gpsLocationExternal at 10 Hz
 HOLD = 2.  # s the same (source, value) must be current without a break before SLA is given it
+ENGAGEMENT_IS_SPEED_CHOICE = False  # Coordinator default: tap/Resume engage; wheel/set while cruising choose speed.
 GRACE = 2.  # s SLA keeps the applied limit after the last frame it was current, a fixed deadline
 
 
@@ -151,6 +152,8 @@ class FreshLimit:
     self.manual_value = None
     self.last_current = None
     self.release_toggle = 0
+    self.engaged_prev = False
+    self.ignore_selection_change = False
 
   def __set_name__(self, _owner, name):
     self.name = name
@@ -211,7 +214,7 @@ class FreshLimit:
 
   def driver_override(self, sm, selection, engaged):
     """Block candidates present before the action, including unreleased ones and the guard."""
-    from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_safety import BUTTONS, BUTTON_MASK
+    from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_safety import BUTTONS, BUTTON_MASK, RESUME_BUTTON
     now = time.monotonic()
     self.rearmed = False
     current = self.candidate[1] if self.candidate is not None else None
@@ -219,19 +222,27 @@ class FreshLimit:
       self.last_current = current
     changed = self.selection_prev is not None and abs(selection - self.selection_prev) > 1e-4
     self.selection_prev = selection
-    direct = any(b.type in BUTTONS for b in getattr(sm["carState"], "buttonEvents", ()))
+    direct_types = {b.type for b in getattr(sm["carState"], "buttonEvents", ()) if b.type in BUTTONS}
+    direct = bool(direct_types)
+    resume_mask = 1 << int(RESUME_BUTTON)
     # selfdrived accumulates releases at car rate, so a short click cannot disappear between model frames.
     try:
       state = sm["selfdriveStateSP"]
       toggle = state.buttonsReleaseToggle
-      buttons = bool(state.buttonsPressed & BUTTON_MASK) or bool((toggle ^ self.release_toggle) & BUTTON_MASK)
+      observed = (state.buttonsPressed | (toggle ^ self.release_toggle)) & BUTTON_MASK
+      buttons = bool(observed)
       self.release_toggle = toggle
     except (KeyError, AttributeError):
+      observed = 0
       buttons = False
+    resume = RESUME_BUTTON in direct_types or bool(observed & resume_mask)
+    speed_button = bool(direct_types - {RESUME_BUTTON}) or bool(observed & ~resume_mask)
+    self.ignore_selection_change = not ENGAGEMENT_IS_SPEED_CHOICE and (not self.engaged_prev or (resume and not speed_button))
+    self.engaged_prev = engaged
     if not engaged:
       self.manual_since = self.manual_value = None
       return False
-    if changed or direct or buttons:
+    if not self.ignore_selection_change and (changed or direct or buttons):
       self.manual_since = now
       self.manual_value = self.last_current
       self.last_target = None

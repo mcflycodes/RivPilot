@@ -137,7 +137,9 @@ class Oracle:
       qualifies = f.current is not None and f.now - frames[start].now >= HOLD
       if f.current is not None:
         last_value = f.current[1]
-      manual = (i > 0 and abs(f.selection - frames[i - 1].selection) > 1e-4) or getattr(f, "action", False)
+      # Engagement/Resume is not a speed choice; only an already-engaged driver can override.
+      manual = (i > 0 and frames[i - 1].engaged and f.action != "resume"
+                and (abs(f.selection - frames[i - 1].selection) > 1e-4 or f.action))
       if not f.engaged:
         blocked = False
         evidence = retained = None
@@ -236,7 +238,9 @@ class PlannerRig(FreshnessCase):
     if gps_live is not None:
       self.gps_live = gps_live
     from .test_sla import speed_limit_assist
-    self.sm["carState"].buttonEvents = [SimpleNamespace(type=speed_limit_assist.ButtonType.decelCruise, pressed=True)] if action else []
+    button = {"resume": speed_limit_assist.ButtonType.resumeCruise, "tap": speed_limit_assist.ButtonType.setCruise}.get(
+      action, speed_limit_assist.ButtonType.decelCruise)
+    self.sm["carState"].buttonEvents = [SimpleNamespace(type=button, pressed=True)] if action else []
     self.sm["carState"].vCruiseCluster = self.selection * MPH * CV.MS_TO_KPH
     self.sm["carControl"].enabled = engaged
     if self.gps_live:
@@ -366,6 +370,24 @@ class TestScriptedRows(unittest.TestCase):
     rig.setUp()
     self.addCleanup(rig.doCleanups)
     return rig
+
+  def test_engagement_selection_and_resume_rows(self):
+    for kind, remembered in (("drift", 50.), ("tap", 50.), ("resume", 30.), ("resume", 80.)):
+      r = self.planner()
+      for i in range(60):
+        r.run(1, 45, selection=50. + .02 * i, engaged=False)
+      r.run(1, 45, selection=51.2, action="tap" if kind == "tap" else False)
+      if kind == "resume":
+        r.run(9, 45)
+        r.run(1, 45, selection=remembered, action="resume")
+      self.assertEqual(r.run(100, 45)[-1], 51.75)
+      r.oracle.check(self, f"engagement {kind} {remembered}")
+    r = self.planner()
+    r.run(60, 45, selection=30., engaged=False)
+    r.run(1, 45)
+    r.run(1, 45, action=True)
+    self.assertEqual(r.run(100, 45), [30.] * 100)
+    r.oracle.check(self, "wheel one frame after engagement")
 
   def test_manual_guard_pending_and_oracle_persistence(self):
     for warm in (False, True):

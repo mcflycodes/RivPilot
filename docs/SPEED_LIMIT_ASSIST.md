@@ -55,7 +55,10 @@ Warning/Off still run the resolver for display data. Inputs and runtime params a
 in those modes too. Resolver/Assist exceptions are logged and contained inside the planner;
 Assist becomes inactive and the fallback is the driver's selection or lower. Map bridge
 exceptions invalidate the message and reset freshness observation, then retry on a later
-tick. A failed invalidation send is contained too; consumer expiry still applies.
+tick. A failed invalidation send is contained too; consumer expiry still applies. Repeated
+tracebacks are limited to once every 30 seconds per subsystem context and exception type;
+failure containment runs on every frame. During loss, assist.vTarget reports the effective
+retained/selection target, rather than a maximum-speed placeholder.
 mapd_manager remains subject to process-health monitoring: genuine process death is not ignored.
 
 ## Freshness and overrides
@@ -85,8 +88,14 @@ mapd_manager remains subject to process-health monitoring: genuine process death
   min(selection, car target, retained target). A higher car limit cannot release that cap;
   a qualified map limit or manual change can. This also prevents a car-source transition
   from accelerating during loss. This fork does not establish a usable Rivian camera-limit feed.
-- **Manual set speed wins.** A driver set-speed change takes precedence on the same frame,
-  including the engagement guard and a pending candidate's hold. Wheel/stalk events count
+- **Engagement is not a speed choice.** The engaging stalk tap, Resume (including its delayed
+  remembered-speed restoration), and selection drift while disengaged do not arm a manual
+  override. SLA follows a current map limit after its normal hold and engagement guard.
+  This coordinator default is controlled by `ENGAGEMENT_IS_SPEED_CHOICE` in `limit_freshness.py`,
+  pending owner confirmation. A wheel click even one frame after engagement, or a stalk set
+  change while already engaged, is a real speed choice and still overrides Assist.
+- **Manual set speed wins.** A driver set-speed change while already engaged on the preceding
+  frame takes precedence on that frame, including during the engagement guard and a pending candidate's hold. Wheel/stalk events count
   even at the 20/85 mph clamp or when a unit conversion rounds to the same number.
   A candidate already present at the action cannot re-arm when its hold finishes.
   Only a genuinely different limit first seen after the action and then qualified can re-arm Assist. Losing and regaining the same limit is not

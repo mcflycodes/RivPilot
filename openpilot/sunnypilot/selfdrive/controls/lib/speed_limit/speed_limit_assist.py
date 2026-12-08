@@ -117,7 +117,8 @@ class SpeedLimitAssist:
 
   @property
   def v_cruise_cluster_changed(self) -> bool:
-    return bool(self.v_cruise_cluster_conv != self.prev_v_cruise_cluster_conv)
+    # device-patch sla-engagement: the boundary classifies engagement and delayed Resume.
+    return not getattr(self, "rivpilot_ignore_selection_change", False) and bool(self.v_cruise_cluster_conv != self.prev_v_cruise_cluster_conv)
 
   @property
   def target_set_speed_confirmed(self) -> bool:
