@@ -453,7 +453,8 @@ class TestScriptedRows(unittest.TestCase):
       r = self.planner()
       self.assertEqual(r.run(100, 45, selection=selection)[-1], 51.75)
       cap = min(selection, 51.75)
-      self.assertEqual(r.run(2400, 45, valid=False)[40:], [cap] * 2360)
+      for frame, target in enumerate(r.run(2400, 45, valid=False)[40:]):
+        self.assertEqual(target, cap, f"loss frame {frame}")
       self.assertEqual(r.run(1, 45, valid=False, forced=True), [0.])
       self.assertEqual(r.run(1, 45, valid=False), [cap])
       for limit in (75., 25.):

@@ -396,7 +396,8 @@ class TestLossHold(MessageRig):
     self.acquire()
     self.freeze()
     self.assertEqual(self.targets(GRACE_FRAMES), [51.75] * GRACE_FRAMES)
-    self.assertEqual(self.targets(2400), [51.75] * 2400)
+    for frame, target in enumerate(self.targets(2400)):
+      self.assertEqual(target, 51.75, f"loss frame {frame}")
     self.assertEqual(self.planner.fresh_limit.speed_limit, 0.)
     self.assertFalse(self.planner.fresh_limit.may_raise)
 
@@ -404,7 +405,8 @@ class TestLossHold(MessageRig):
     self.acquire(30.)
     self.mapd_publishing = False  # frozen valid message ages out
     self.drive(10., 50)
-    self.assertEqual(self.targets(2400), [30.] * 2400)
+    for frame, target in enumerate(self.targets(2400)):
+      self.assertEqual(target, 30., f"frozen frame {frame}")
 
   def test_loss_fresh_higher_and_lower_complete_hold(self):
     self.acquire()
