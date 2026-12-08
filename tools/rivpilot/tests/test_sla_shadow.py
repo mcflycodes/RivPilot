@@ -253,7 +253,11 @@ class TestShadow(unittest.TestCase):
           self.assertFalse(r.planner.sla_shadow_sample["valid"])
           self.assertEqual(r.planner.sla_shadow_sample["faultReason"], "realC8")
           self.assertEqual(r.planner.sla_shadow.sla.frame, r.sla.frame)
+        # Cached units may have changed while the invalid observer was paused.
+        r.sla.params.put("IsMetric", True)
+        r.sla.is_metric = True
         r.drive(DT_MDL, 50, engaged=False)
+        self.assertEqual(r.planner.sla_shadow.sla.is_metric, r.sla.is_metric)
         self.assertTrue(r.planner.sla_shadow_sample["valid"])
         r.drive(STEP, 50)
         self.assertAlmostEqual(r.planner.sla_shadow_sample["vTarget"] / MPH, min(85, limit * 1.15))
