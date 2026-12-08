@@ -14,6 +14,7 @@ from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import assist_safety  # device-patch sla-safety
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.limit_freshness import FreshLimit  # device-patch sla-fresh
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
@@ -57,8 +58,9 @@ class LongitudinalPlannerSP:
       mpc.t_follow_offset_pct = max(-20, min(20, raw_offset))
 
   def update_targets(self, sm: messaging.SubMaster, v_ego: float, a_ego: float, v_cruise: float) -> tuple[float, float]:
+    v_cruise = max(0., assist_safety.finite(v_cruise))  # device-patch sla-safety
     CS = sm['carState']
-    v_cruise_cluster_kph = min(CS.vCruiseCluster, V_CRUISE_MAX)
+    v_cruise_cluster_kph = min(max(0., assist_safety.finite(CS.vCruiseCluster)), V_CRUISE_MAX)
     v_cruise_cluster = v_cruise_cluster_kph * CV.KPH_TO_MS
 
     long_enabled = sm['carControl'].enabled
@@ -67,18 +69,8 @@ class LongitudinalPlannerSP:
     # Smart Cruise Control
     self.scc.update(sm, long_enabled, long_override, v_ego, a_ego, v_cruise)
 
-    # Speed Limit Resolver
-    self.resolver.update(v_ego, sm)
-
-    # Speed Limit Assist
-    # device-patch sla-fresh: SLA sees the applied limit, one whose data has been live for the hold, with the offset
-    # target and distance the resolver had for it (was: self.resolver.speed_limit, self.resolver.speed_limit_final_last,
-    # self.resolver.distance, and has_speed_limit = self.resolver.speed_limit_valid or self.resolver.speed_limit_last_valid);
-    # a remembered limit is none
-    speed_limit_applied = self.fresh_limit.update(sm, self.resolver, long_enabled)
-    has_speed_limit = speed_limit_applied > 0.
-    self.sla.update(long_enabled, long_override, v_ego, a_ego, v_cruise_cluster, speed_limit_applied,
-                    self.fresh_limit.speed_limit_final, has_speed_limit, self.fresh_limit.distance, self.events_sp)
+    # device-patch sla-safety: isolate resolver/SLA failures; driver intent precedes automatic changes.
+    cruise_target = assist_safety.update(self, sm, v_ego, a_ego, v_cruise, v_cruise_cluster, long_enabled, long_override)
 
     # Curve-aware longitudinal: feedforward profile, with the reactive lateral-load governor folded in as a
     # tighter speed cap (whichever wants the lower speed). Both return UNSET when not constraining.
@@ -87,11 +79,9 @@ class LongitudinalPlannerSP:
       curve_v, curve_a = self.scc.governor.output_v_target, min(curve_a, 0.0)
 
     targets = {
-      # device-patch sla-follows (was v_cruise): SLA's target while it is active and the applied limit may raise the set speed
-      # (sla-fresh: a map limit that has been current for the hold, kept for at most the grace after its data stops; a
-      # remembered, frozen or car-sourced limit never raises it, and lowering goes through the speedLimitAssist source as
-      # stock); v_cruise is 0 during a forced slowdown, which still wins
-      LongitudinalPlanSource.cruise: (self.sla.output_v_target if self.sla.is_active and self.fresh_limit.may_raise and v_cruise > 0 else v_cruise, a_ego),
+      # device-patch sla-follows / sla-loss: qualified map targets may raise; after grace retain only a cap.
+      # The fork module honors SLA's manual/disabled state and forced zero before other sources arbitrate.
+      LongitudinalPlanSource.cruise: (cruise_target, a_ego),
       LongitudinalPlanSource.sccVision: (self.scc.vision.output_v_target, self.scc.vision.output_a_target),
       LongitudinalPlanSource.sccMap: (self.scc.map.output_v_target, self.scc.map.output_a_target),
       LongitudinalPlanSource.speedLimitAssist: (self.sla.output_v_target, self.sla.output_a_target),

@@ -12,9 +12,11 @@ from openpilot.common.constants import CV
 from openpilot.common.gps import get_gps_location_service
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
-from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD, get_sanitize_int_param
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_MAX_MAP_DATA_AGE, LIMIT_ADAPT_ACC
+from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_ADAPT_ACC
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy, OffsetType
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_safety import bounded_param, finite  # device-patch sla-safety
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.limit_freshness import message_is_live, solution_is_unexpired  # device-patch sla-safety
 
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
 
@@ -41,13 +43,7 @@ class SpeedLimitResolver:
     self.limit_solutions = {}  # Store for speed limit solutions from different sources
     self.distance_solutions = {}  # Store for distance to current speed limit start for different sources
 
-    self.policy = self.params.get("SpeedLimitPolicy", return_default=True)
-    self.policy = get_sanitize_int_param(
-      "SpeedLimitPolicy",
-      Policy.min().value,
-      Policy.max().value,
-      self.params
-    )
+    self.policy = bounded_param(self.params, "SpeedLimitPolicy", 0, 4, 4)  # device-patch sla-safety
     self._policy_to_sources_map = {
       Policy.car_state_only: [SpeedLimitSource.car],
       Policy.map_data_only: [SpeedLimitSource.map],
@@ -60,13 +56,8 @@ class SpeedLimitResolver:
       self._reset_limit_sources(source)
 
     self.is_metric = self.params.get_bool("IsMetric")
-    self.offset_type = get_sanitize_int_param(
-      "SpeedLimitOffsetType",
-      OffsetType.min().value,
-      OffsetType.max().value,
-      self.params
-    )
-    self.offset_value = self.params.get("SpeedLimitValueOffset", return_default=True)
+    self.offset_type = bounded_param(self.params, "SpeedLimitOffsetType", 0, 2, 0)  # device-patch sla-safety
+    self.offset_value = bounded_param(self.params, "SpeedLimitValueOffset", 0, 30, 0)  # device-patch sla-safety
 
     self.speed_limit = 0.
     self.speed_limit_last = 0.
@@ -91,10 +82,10 @@ class SpeedLimitResolver:
 
   def update_params(self):
     if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
-      self.policy = self.params.get("SpeedLimitPolicy", return_default=True)
+      self.policy = bounded_param(self.params, "SpeedLimitPolicy", 0, 4, 4)  # device-patch sla-safety
       self.is_metric = self.params.get_bool("IsMetric")
-      self.offset_type = self.params.get("SpeedLimitOffsetType", return_default=True)
-      self.offset_value = self.params.get("SpeedLimitValueOffset", return_default=True)
+      self.offset_type = bounded_param(self.params, "SpeedLimitOffsetType", 0, 2, 0)  # device-patch sla-safety
+      self.offset_value = bounded_param(self.params, "SpeedLimitValueOffset", 0, 30, 0)  # device-patch sla-safety
 
   def _get_speed_limit_offset(self) -> float:
     if self.offset_type == OffsetType.off:
@@ -112,7 +103,9 @@ class SpeedLimitResolver:
 
   def _get_from_car_state(self, sm: messaging.SubMaster) -> None:
     self._reset_limit_sources(SpeedLimitSource.car)
-    self.limit_solutions[SpeedLimitSource.car] = sm['carStateSP'].speedLimit
+    # device-patch sla-safety: an invalid numeric/envelope never competes with a live source.
+    value = finite(sm['carStateSP'].speedLimit)
+    self.limit_solutions[SpeedLimitSource.car] = value if 0. < value < 255. / 3.6 and message_is_live(sm, "carStateSP", time.monotonic()) else 0.
     self.distance_solutions[SpeedLimitSource.car] = 0.
 
   def _get_from_map_data(self, sm: messaging.SubMaster) -> None:
@@ -123,20 +116,22 @@ class SpeedLimitResolver:
     gps_data = sm[self._gps_location_service]
     map_data = sm['liveMapDataSP']
 
-    gps_fix_age = time.monotonic() - gps_data.unixTimestampMillis * 1e-3
-    if gps_fix_age > LIMIT_MAX_MAP_DATA_AGE:
+    # device-patch sla-safety: select only usable envelopes; stale map bytes must not shadow car limits.
+    now = time.monotonic()
+    if not (message_is_live(sm, "liveMapDataSP", now) and solution_is_unexpired(sm, now)
+            and message_is_live(sm, self._gps_location_service, now, 3.) and gps_data.hasFix):
       return
-
-    speed_limit = map_data.speedLimit if map_data.speedLimitValid else 0.
-    next_speed_limit = map_data.speedLimitAhead if map_data.speedLimitAheadValid else 0.
+    speed_limit = finite(map_data.speedLimit) if map_data.speedLimitValid else 0.
+    next_speed_limit = finite(map_data.speedLimitAhead) if map_data.speedLimitAheadValid else 0.
+    speed_limit = speed_limit if 0. < speed_limit < 255. / 3.6 else 0.
+    next_speed_limit = next_speed_limit if 0. < next_speed_limit < 255. / 3.6 else 0.
 
     self._calculate_map_data_limits(sm, speed_limit, next_speed_limit)
 
   def _calculate_map_data_limits(self, sm: messaging.SubMaster, speed_limit: float, next_speed_limit: float) -> None:
-    gps_data = sm[self._gps_location_service]
     map_data = sm['liveMapDataSP']
 
-    distance_since_fix = self.v_ego * (time.monotonic() - gps_data.unixTimestampMillis * 1e-3)
+    distance_since_fix = self.v_ego * max(0., time.monotonic() - sm.recv_time[self._gps_location_service])  # device-patch sla-safety
     distance_to_speed_limit_ahead = max(0., map_data.speedLimitAheadDistance - distance_since_fix)
 
     self.limit_solutions[SpeedLimitSource.map] = speed_limit

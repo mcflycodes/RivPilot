@@ -27,8 +27,8 @@ def create_mock(properties, mocker):
 
 
 def setup_sm_mock(mocker):
-  cruise_speed_limit = random.uniform(0, 120)
-  live_map_data_limit = random.uniform(0, 120)
+  cruise_speed_limit = random.uniform(1, 60)
+  live_map_data_limit = random.uniform(1, 60)
 
   car_state = create_mock({
     'gasPressed': False,
@@ -44,11 +44,17 @@ def setup_sm_mock(mocker):
     'speedLimitAhead': 0.,
     'speedLimitAheadValid': 0.,
     'speedLimitAheadDistance': 0.,
+    'solutionExpiryMonoTime': int((time.monotonic() + 2.) * 1e9),  # device-patch sla-safety: live envelope
   }, mocker)
   gps_data = create_mock({
     'unixTimestampMillis': time.monotonic() * 1e3,
+    'hasFix': True,
   }, mocker)
   sm_mock = mocker.MagicMock()
+  # device-patch sla-safety: real SubMaster liveness, not truthy MagicMock placeholders.
+  services = ("liveMapDataSP", "carStateSP", "gpsLocation")
+  sm_mock.alive = sm_mock.valid = dict.fromkeys(services, True)
+  sm_mock.recv_time = dict.fromkeys(services, time.monotonic())
   sm_mock.__getitem__.side_effect = lambda key: {
     'carState': car_state,
     'liveMapDataSP': live_map_data,

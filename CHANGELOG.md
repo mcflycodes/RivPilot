@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Preserve SLA overrides during engagement and pending-limit holds, including Rivian wheel
+  actions at set-speed bounds and stalk Resume; only a new post-action limit can re-arm.
+- Restrict automatic SLA following to tested Rivian PCM-long configurations, clamp targets
+  to car/model ceilings, sanitize runtime inputs/settings, and contain planner/bridge failures.
+- Ignore invalid or expired map envelopes during source selection, and assert override
+  persistence and source validity in the independent acceptance oracle.
+- Keep Speed Limit Assist at the lower of the driver selection and last applied target
+  after map-data loss; preserve manual overrides, disengagement resets and forced slowdowns.
+
 - Require successful GitHub CI on the exact main commit before building a staging candidate.
   Staging validation does not publish a device release.
 

@@ -103,6 +103,12 @@ class CarStateExt:
       self.increase_button = cp_park.vl["WheelButtons_Fwd"]["RightButton_RightClick"] == 2
       self.decrease_button = cp_park.vl["WheelButtons_Fwd"]["RightButton_LeftClick"] == 2
 
+      # device-patch sla-intent: publish actions even when the set-speed clamp hides the delta.
+      for pressed, previous, kind in ((self.increase_button, prev_increase_button, ButtonType.accelCruise),
+                                      (self.decrease_button, prev_decrease_button, ButtonType.decelCruise)):
+        if pressed != previous:
+          button_events.append(structs.CarState.ButtonEvent(pressed=pressed, type=kind))
+
       self.increase_counter = self.increase_counter + 1 if self.increase_button else 0
       self.decrease_counter = self.decrease_counter + 1 if self.decrease_button else 0
 
@@ -158,6 +164,7 @@ class CarStateExt:
       if stalk_down and not self._prev_stalk_down and not self._resume_eligible:
         # Mimic Rivian ACC: tapping stalk down snaps set speed to current speed (never decreases)
         self.set_speed = max(self.set_speed, ret.vEgoCluster)
+        button_events.append(structs.CarState.ButtonEvent(pressed=False, type=ButtonType.setCruise))  # device-patch sla-intent
 
       self._prev_cruise_enabled = ret.cruiseState.enabled
       self._prev_stalk_down2 = stalk_down2
@@ -172,6 +179,8 @@ class CarStateExt:
 
       if self._resume_acc_counter == 50 and self.last_active_set_speed is not None:
         self.set_speed = self.last_active_set_speed
+        # device-patch sla-intent: release toggle survives model-rate sampling, including same-speed Resume.
+        button_events.append(structs.CarState.ButtonEvent(pressed=False, type=ButtonType.resumeCruise))
         # Forget the remembered speed so a later DOWN_2 hold in the same ACC session cannot
         # re-resume to a stale value; only a fresh ACC deactivation re-stashes a set speed.
         self.last_active_set_speed = None

@@ -5,6 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 from abc import abstractmethod, ABC
+from openpilot.sunnypilot.mapd.live_map_data.bridge_safety import contained, numeric  # device-patch sla-safety
 
 import openpilot.cereal.messaging as messaging
 from openpilot.common.params import Params
@@ -45,9 +46,12 @@ class BaseMapData(ABC):
   def get_current_road_name(self) -> str:
     pass
 
+  @contained  # device-patch sla-safety
   def publish(self) -> None:
     speed_limit, solution_live, solution_expiry = current_solution(self)  # device-patch sla-fresh (was: speed_limit = self.get_current_speed_limit())
     next_speed_limit, next_speed_limit_distance = self.get_next_speed_limit_and_distance()
+    # device-patch sla-safety: nonfinite payloads must produce invalidation, not exceptions downstream.
+    speed_limit, next_speed_limit, next_speed_limit_distance = map(numeric, (speed_limit, next_speed_limit, next_speed_limit_distance))
 
     mapd_sp_send = messaging.new_message('liveMapDataSP')
     mapd_sp_send.valid = self.sm['gpsLocationSP'].gpsOK and solution_live  # device-patch sla-fresh (was: gpsOK alone)
@@ -63,6 +67,7 @@ class BaseMapData(ABC):
 
     self.pm.send('liveMapDataSP', mapd_sp_send)
 
+  @contained  # device-patch sla-safety
   def tick(self) -> None:
     self.sm.update(0)
     self.update_location()
