@@ -1,4 +1,6 @@
-# Changelog
+RivPilot release notes
+======================
+* Updated boot, driving, home, and settings screens to show the RivPilot name.
 
 ## Unreleased
 
