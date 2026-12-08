@@ -11,6 +11,8 @@ with it on the arbiter decides every frame; with it off the planner must behave 
 (`test_setting_off_is_the_upstream_planner`).
 """
 import sys
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -463,6 +465,7 @@ def _setup_combined(monkeypatch, raw=0.0, cruise=0.5, lead=1.0, v_ego=V_EGO, sta
   sm['carState'].vEgo = v_ego
   sm['carState'].standstill = standstill
   _far_lead(sm)
+  _plan(sm, v_ego, max(1., (v_ego - .5) * 10.))
   return planner, sm
 
 
@@ -577,7 +580,7 @@ def test_at_a_mapped_light_the_models_go_hands_the_speed_back(monkeypatch):
   planner, sm = _setup_combined(monkeypatch, raw=0.0, v_ego=0.0, standstill=True)
   _stop_at(planner, sm, "signal")
   _run(planner, sm, 20)
-  assert planner.model_controls_speed and not planner.hold_stop
+  assert planner.model_controls_speed and planner.hold_stop
   _model_go(sm)
   _run(planner, sm, arb.GO_CONFIRM_FRAMES + 5)
   assert not planner.model_controls_speed and not planner.hold_stop
@@ -603,11 +606,11 @@ def test_an_invalid_model_never_accelerates(monkeypatch):
   _run(planner, sm, 20)
   assert planner.model_controls_speed
   sm.valid = {'modelV2': False}
-  sm['modelV2'].action.desiredAcceleration = 0.8
-  out = _run(planner, sm, 5)
+  _model_go(sm)
+  out = _run(planner, sm, 8)
   assert all(a <= 1e-9 for a, _ in out) and not planner.model_valid
   sm.valid = {'modelV2': True}
-  _run(planner, sm, 5)
+  _run(planner, sm, arb.GO_CONFIRM_FRAMES)
   assert planner.output_a_target > 0.0
 
 
@@ -658,24 +661,21 @@ def test_setting_off_is_the_upstream_planner(monkeypatch):
   planner, sm = _setup(monkeypatch, True, raw=-1.0)
   planner.params.combined = False
   reference = UpstreamSwitching()
+  expected_rows = iter(json.loads(Path(__file__).with_name('model_controls_speed_off_reference.json').read_text())['rows'])
   for on, v_ego, engaged, raw in _scenario():
     planner.params.model_controls_speed = on
     sm['carState'].vEgo = v_ego
     sm['controlsState'].longControlState = 'pid' if engaged else 'off'
     sm['modelV2'].action.desiredAcceleration = raw
-    blending_before = bool(planner.model_switch_blending)
     planner.update(sm)
     reference.step(on, v_ego, reset_state=not engaged)
     assert planner.model_controls_speed is reference.model_controls_speed, (reference.frame, on, v_ego, engaged)
-    blending = bool(planner.model_switch_blending)
-    if reference.blending is not None:
-      # the switch set it; the same frame's easing step may already have finished it
-      assert blending == reference.blending or (reference.blending and not blending), reference.frame
-    elif not engaged:
-      assert not blending
-    elif not blending_before:
-      # no switch this frame: the easing never starts on its own
-      assert not blending, reference.frame
+    authority, blending, accel, stop, source = next(expected_rows)
+    assert planner.model_controls_speed == authority
+    assert bool(planner.model_switch_blending) == blending
+    assert planner.output_a_target == pytest.approx(accel, abs=1e-12)
+    assert planner.output_should_stop == stop
+    assert int(planner.mpc.source) == source
     assert not planner.combined_active and not planner.hold_stop
     assert not planner.combined_speed.output.asking
 

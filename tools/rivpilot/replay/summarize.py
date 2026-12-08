@@ -18,7 +18,7 @@ def _rows(path: Path) -> list[dict[str, str]]:
 
 
 def route_table(routes: list[dict[str, str]]) -> list[str]:
-  lines = ["| Route | Active frames | Recorded e2e | Arbiter gives the model | Asks refused by map | Soft refusal would leave under-speed | "
+  lines = ["| Route | Active frames | Recorded e2e | Arbiter gives the model | Asks refused by map | Refused recorded under-speed | "
            + "Recorded under-speed | Lookups mean / p99 / max | Horizon max |",
            "|---|---:|---:|---:|---:|---:|---:|---|---:|"]
   for r in routes:

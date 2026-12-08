@@ -20,12 +20,8 @@ Classification (`classify`, pure, replayed offline):
     A control passed within the lookup's retention window still counts, so a stop hold just past the line is kept.
   - status clear_mapped_road with no such candidate: EXCLUDED if the only control found was tagged for the opposite
     direction, else CLEAR.
-  - status no_coverage with `walked_m` set: the walk reached a tile the compiler dropped although the extract has
-    roads there (its coverage bitmap says so). The compiler keeps road tiles only within four cells of a mapped
-    control, at least PADDING_GUARANTEE_M, so such a tile proves there is no mapped control within that distance of
-    where the walk left: CLEAR when walked_m + PADDING_GUARANTEE_M covers the horizon and the position is at least a
-    horizon inside the extract's bounds (a neighbouring state's controls are in another file), else UNKNOWN. A
-    walk that leaves the extract itself, or a position outside it (walked_m None), is UNKNOWN.
+  - status no_coverage: UNKNOWN. The coverage bitmap records road cells, not the road geometry beyond
+    retained tiles. Neither a bounding rectangle nor padding proves coverage along the full stopping horizon.
   - everything else (no_road_match, ambiguous_match, ambiguous_fork, incomplete_road): UNKNOWN.
 
 The travel bearing comes from the GPS while moving with a good bearing accuracy. While stopped, or with a poor
@@ -99,33 +95,14 @@ UNKNOWN = Evidence(MapEvidence.UNKNOWN)
 Lookup = Callable[[GpsSample], Evidence]
 
 
-@dataclass(frozen=True, slots=True)
-class Bounds:
-  """An extract's road-edge bounds in degrees."""
-  lon_min: float
-  lon_max: float
-  lat_min: float
-  lat_max: float
-
-  def inside_by(self, lat: float, lon: float, margin_m: float) -> bool:
-    """The position is at least margin_m inside every edge."""
-    lat_margin = margin_m / METRES_PER_DEGREE_LAT
-    lon_margin = margin_m / (METRES_PER_DEGREE_LAT * max(0.2, math.cos(math.radians(lat))))
-    return (self.lat_min + lat_margin <= lat <= self.lat_max - lat_margin
-            and self.lon_min + lon_margin <= lon <= self.lon_max - lon_margin)
-
-
-def classify(result, horizon_m: float = MIN_HORIZON_M, coverage_proven: bool = False) -> Evidence:
-  """Pure classification of a tools.rivpilot.osm.lookup.LookupResult. `coverage_proven`: the position is at least
-  the horizon inside an extract's bounds, so a walk off the retained tiles is a statement about this extract."""
+def classify(result, horizon_m: float = MIN_HORIZON_M) -> Evidence:
+  """Only a completed along-road lookup proves CLEAR; an incomplete horizon remains UNKNOWN."""
   status = str(result.status.value)
   candidates = [c for c in (result.control, result.passed_control, result.next_control) if c is not None and c.applies is not False]
   if candidates:
     nearest = min(candidates, key=lambda c: abs(c.distance_m))
     return Evidence(MapEvidence.CONTROL_AHEAD, nearest.kind, float(nearest.distance_m), nearest.applies, status=status, horizon_m=horizon_m)
-  walked = getattr(result, "walked_m", None)
-  proven_clear = (status == "no_coverage" and coverage_proven and walked is not None and walked + PADDING_GUARANTEE_M >= horizon_m)
-  if status == "clear_mapped_road" or proven_clear:
+  if status == "clear_mapped_road":
     if result.excluded is not None:
       return Evidence(MapEvidence.EXCLUDED, result.excluded.kind, float(result.excluded.distance_m), False, status=status, horizon_m=horizon_m)
     return Evidence(MapEvidence.CLEAR, status=status, horizon_m=horizon_m)
@@ -145,7 +122,6 @@ def open_lookup(paths: Iterable[Path]) -> Lookup | None:
   from tools.rivpilot.osm.lookup import ControlMap, lookup_across
 
   maps = []
-  bounds = []
   for path in paths:
     try:
       control_map = ControlMap(path)
@@ -153,17 +129,13 @@ def open_lookup(paths: Iterable[Path]) -> Lookup | None:
       cloudlog.exception(f"combined speed: cannot open OSM controls {path}")
       continue
     maps.append(control_map)
-    b = control_map.bounds_deg
-    if b is not None:
-      bounds.append(Bounds(*b))
   if not maps:
     return None
 
   def lookup(sample: GpsSample) -> Evidence:
     horizon = stopping_horizon_m(sample.speed)
     result = lookup_across(maps, sample.lat, sample.lon, sample.bearing_deg, sample.speed, lookahead_m=horizon)
-    proven = any(b.inside_by(sample.lat, sample.lon, horizon) for b in bounds)
-    evidence = classify(result, horizon, proven)
+    evidence = classify(result, horizon)
     return Evidence(evidence.kind, evidence.control_kind, evidence.distance_m, evidence.applies, sample.mono_time, evidence.status, horizon)
 
   return lookup
@@ -264,7 +236,8 @@ class MapCorroboration:
     now = self._clock() if now is None else now
     with self._lock:
       evidence, definite = self._evidence, self._definite
-    if evidence.kind is MapEvidence.UNKNOWN and definite is not None and now - definite.mono_time <= MAX_EVIDENCE_AGE_S:
+    coverage_lost = evidence.status == "no_coverage" and definite is not None and definite.kind in (MapEvidence.CLEAR, MapEvidence.EXCLUDED)
+    if evidence.kind is MapEvidence.UNKNOWN and not coverage_lost and definite is not None and now - definite.mono_time <= MAX_EVIDENCE_AGE_S:
       return Evidence(definite.kind, definite.control_kind, definite.distance_m, definite.applies, definite.mono_time,
                       f"held:{evidence.status}", definite.horizon_m)
     if evidence.kind is MapEvidence.UNKNOWN:

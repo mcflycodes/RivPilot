@@ -4,6 +4,14 @@ Offline evidence, not road validation: the recorded model outputs were produced 
 Where the arbiter would have left cruise in charge, the truck would have been faster than recorded and the model's
 later outputs are unknown. The replay shows the decision the arbiter takes on the recorded inputs, frame by frame.
 
+BYPASSES: LongitudinalPlanner.update, switch_model, acceleration boost, transition easing, SLA/curve target
+selection, the live MPC solve/solution validity, final acceleration/shouldStop selection, and wire/HUD publication.
+It is an arbiter-only replay, not a planner-output or vehicle-motion simulation. Recorded FCW is used instead of
+this cycle's MPC crash counter. It cannot establish applied acceleration, stop enforcement or departure safety;
+those are exercised by the planner-output regressions in test_combined_safety.py. It does not reconstruct
+SubMaster alive/valid tables: model_valid defaults to True and the latest recorded radar is reused without a
+freshness check. Plan shape/finite checks still run in the production input builder.
+
   uv run --no-sync python -m tools.rivpilot.replay.combined_speed --realdata DIR --out DIR [--osm controls.sqlite3 ...] ROUTE...
 
 Reads only local files: carState, controlsState, carControl, radarState, modelV2, longitudinalPlan,
@@ -474,6 +482,10 @@ def _counts(values) -> dict[str, int]:
 
 def write_report(out: Path, events: list[Event], frames_by_route: dict[str, list[Frame]], osm: bool) -> None:
   lines = ["# Combined speed arbiter replay", "", f"Map corroboration: {'on' if osm else 'off (all evidence unknown)'}", ""]
+  lines += ["Arbiter-only replay: bypasses planner switching, transition easing, acceleration boost, SLA/curve target selection,",
+            "live MPC solve/validity, final acceleration and shouldStop selection, and wire/HUD publication.",
+            "Recorded FCW substitutes for this cycle's MPC crash counter; no applied-output or vehicle-motion claim.",
+            "SubMaster alive/valid checks are bypassed: model_valid defaults true; latest radar is reused without an age check.", ""]
   stats = [route_stats(route, frames) for route, frames in frames_by_route.items()]
   with (out / "routes.csv").open("w", newline="") as fh:
     keys = [k for k in stats[0] if k not in ("evidence", "status")] if stats else []
@@ -489,7 +501,7 @@ def write_report(out: Path, events: list[Event], frames_by_route: dict[str, list
     lines.append("- map evidence on active frames: " + ", ".join(f"{k} {v}" for k, v in st["evidence"].items()))
     lines.append("- lookup status on active frames: " + ", ".join(f"{k} {v}" for k, v in st["status"].items()))
     lines.append(f"- frames where the model asked and the map refused: {st['refused_frames']} ({st['refused_s']} s); "
-                 + f"a soft refusal (hold current speed) would leave {st['soft_refusal_underspeed_s']} s of no-lead under-speed, "
+                 + f"refused recorded frames account for {st['soft_refusal_underspeed_s']} s of no-lead under-speed (not simulated), "
                  + f"the recording had {st['recorded_underspeed_s']} s")
     lines.append(f"- hard frames {st['hard_frames']}, sign holds {st['hold_sign_frames']} frames, light holds {st['hold_light_frames']} frames, "
                  + f"stopped-lead interlock {st['lead_interlock_frames']} frames")

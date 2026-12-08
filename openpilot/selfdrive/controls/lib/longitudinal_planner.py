@@ -137,7 +137,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     if not self.combined_active:
       return
     decision = self.combined_speed.update(sm, long_active=not reset_state, fcw=fcw, now=sm.logMonoTime['modelV2'] / 1e9,
-                                          model_valid=self.model_valid)
+                                          model_valid=self.model_valid, longitudinal_valid=self.combined_mpc_valid)
     switch = switch_model(self.model_controls_speed, decision.model_controls_speed, decision.hard, decision.go, reset_state, v_ego)
     if switch.switched:
       self.model_controls_speed = switch.model_controls_speed
@@ -150,6 +150,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       # a hard request (collision warning, hard braking) cancels any easing in progress, every frame
       self.model_switch_blending = False
     self.hold_stop = decision.hold_stop
+    self.combined_speed.applied(self.model_controls_speed)
 
   def update(self, sm):
     LongitudinalPlannerSP.update(self, sm)
@@ -198,6 +199,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.mpc.set_cur_state(v_ego, sm['carState'].aEgo)
       self.mpc.update(None, sm['radarState'], personality=personality)
 
+    self.combined_mpc_valid = (getattr(self.mpc, 'solution_status', 0) == 0 and getattr(self.mpc, 'solve_valid', True)
+                               and all(np.all(np.isfinite(a)) for a in (self.mpc.v_solution, self.mpc.a_solution, self.mpc.j_solution)))
     self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.v_solution)
     self.a_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.a_solution)
     self.j_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC[:-1], self.mpc.j_solution)
@@ -232,11 +235,27 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, prev_output_a_target, self.dt, max_accel, min_accel)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
+    if self.combined_active:
+      # Nonfinite solver/action values are not candidates; retain every available finite brake.
+      output_a_target_mpc = output_a_target_mpc if math.isfinite(output_a_target_mpc) else 0.
+      output_a_target_e2e = output_a_target_e2e if math.isfinite(output_a_target_e2e) else 0.
+
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
 
     if self.model_controls_speed:
-      output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
+      if self.combined_active and not self.combined_speed.acceleration_allowed:
+        # Do not feed invalid plans into the boost filters or let curve offsets erase an available brake.
+        raw = sm['modelV2'].action.desiredAcceleration
+        output_a_target_e2e = min(output_a_target_e2e, raw if math.isfinite(raw) else 0., 0.)
+        self.accel_boost.reset()
+      else:
+        output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
+      if self.combined_active and self.combined_speed.output.hard:
+        # A positive boost/curve history must not weaken the hard brake that admitted the model.
+        raw_brake = sm['modelV2'].action.desiredAcceleration
+        if math.isfinite(raw_brake):
+          output_a_target_e2e = min(output_a_target_e2e, raw_brake)
       if self.combined_active and not self.model_valid:
         # device-patch combined-speed: an invalid or stale model may brake, never accelerate
         output_a_target_e2e = min(output_a_target_e2e, 0.0)
@@ -259,6 +278,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       eased = min(output_a_target, self.model_switch_prev_a + MODEL_SWITCH_JERK * self.dt)
       self.model_switch_blending = eased != output_a_target
       output_a_target = eased
+    if self.combined_active and not self.combined_speed.acceleration_allowed:
+      # Applies to cruise as well as model/MPC, after easing: degraded inputs never propel the vehicle.
+      output_a_target = min(output_a_target, 0.)
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
     self.model_switch_prev_a = float(self.output_a_target)

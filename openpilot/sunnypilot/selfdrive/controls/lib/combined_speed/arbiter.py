@@ -39,7 +39,7 @@ Decision, in priority order:
   4. otherwise cruise. Once the model is in, it stays until it has not asked for EXIT_CLEAR_FRAMES, at least
      MODEL_MIN_DWELL_FRAMES have passed, and the truck is above HANDBACK_MIN_SPEED (or the stop is released), so a
      stop in progress is never dropped at a crawl.
-An invalid or stale model (`model_valid` False) asks for nothing; the planner also caps its request at no acceleration.
+Invalid sources never authorize departure or acceleration. Available braking is retained without easing.
 """
 from __future__ import annotations
 
@@ -106,6 +106,7 @@ class ArbiterInputs:
   fcw: bool  # the lead MPC predicts a collision (crash counter > 0), from this cycle's solve
   map_evidence: MapEvidence = MapEvidence.UNKNOWN
   standstill: bool = False  # carState.standstill
+  longitudinal_valid: bool = True  # radar/MPC and finite action/plan inputs permit acceleration
   model_valid: bool = True  # modelV2 is alive and valid this frame
   control_kind: str = ""  # the lookup's control kind behind CONTROL_AHEAD (signal, stop, all_way_stop, ...)
   control_distance_m: float = 0.0  # m along the road to it, negative once passed
@@ -122,7 +123,7 @@ class ArbiterOutput:
   asking: bool  # the model asked to slow or stop this frame
   suppressed: bool  # it asked, the map gate refused, and it is not in
   hold: Hold = Hold.NONE  # what kind of stop is being held, while standing
-  hold_stop: bool = False  # keep the stop candidate in the planner whoever has the speed (sign hold, stopped lead)
+  hold_stop: bool = False  # keep the stop candidate until the appropriate confirmed go
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,9 +161,11 @@ NO_ASK = Ask(False, False, False, False, False, False)
 
 def model_ask(inputs: ArbiterInputs) -> Ask:
   """What the model is asking for this frame, from its action and its plan. A collision warning is a hard ask even
-  with the model invalid; nothing else of an invalid model counts."""
-  if not inputs.model_valid:
-    return Ask(hard=inputs.fcw, fcw=inputs.fcw, stop_ahead=False, slowing=False, braking=False, model_stop=False)
+  with the model invalid; an available negative acceleration is retained while degraded."""
+  if not inputs.model_valid or not inputs.longitudinal_valid:
+    # Degraded inputs cannot authorize acceleration, but an available brake is never gated or eased.
+    return Ask(hard=inputs.fcw or inputs.model_accel < 0., fcw=inputs.fcw, stop_ahead=False, slowing=False,
+               braking=inputs.model_accel < 0., model_stop=False)
   hard = inputs.fcw or inputs.model_accel <= HARD_BRAKE_ACCEL
   moving = inputs.v_ego > CREEP_V
   stop_ahead = inputs.plan_valid and moving and inputs.plan_v_min < STOP_PLAN_V
@@ -217,7 +220,7 @@ class SpeedArbiter:
     if standstill_like:
       if self.hold is Hold.NONE and not self.released:
         self.hold = control_at_standstill(inputs)  # the map may answer a lookup period after the stop: upgrade only
-      if self.hold is Hold.SIGN and inputs.driver_go:
+      if self.hold is Hold.SIGN and inputs.driver_go and not ask.hard and inputs.model_valid and inputs.longitudinal_valid:
         self.hold = Hold.NONE  # R6: only the driver releases a stop sign
         self.released = True
     else:
@@ -225,7 +228,8 @@ class SpeedArbiter:
       self.released = False
 
     # the model's go from a stop: plan stretched past GO_PLAN_X for GO_CONFIRM_FRAMES, not asking to stop, asking to move
-    go_now = (inputs.plan_valid and inputs.plan_x_end > GO_PLAN_X and not inputs.model_should_stop
+    go_now = (standstill_like and inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
+              and inputs.plan_x_end > GO_PLAN_X and not inputs.model_should_stop
               and inputs.model_accel > GO_ACCEL and not ask.any)
     self.go_frames = self.go_frames + 1 if go_now else 0
     model_go = standstill_like and self.go_frames >= GO_CONFIRM_FRAMES
@@ -235,7 +239,8 @@ class SpeedArbiter:
       go = not inputs.lead_stopped_close  # the driver's go, R6
     else:
       go = model_go and not inputs.lead_stopped_close  # R5, and no departure into a stopped lead
-    hold_stop = standstill_like and (self.hold is Hold.SIGN or inputs.lead_stopped_close)
+    go = go and not ask.hard and inputs.model_valid and inputs.longitudinal_valid
+    hold_stop = standstill_like and not go
 
     allowed = map_allows(inputs.map_evidence)
     definitely_clear = inputs.map_evidence in (MapEvidence.CLEAR, MapEvidence.EXCLUDED)
@@ -253,8 +258,8 @@ class SpeedArbiter:
       # hand back: the stop is released; or nothing asked for a second, dwelt long enough and fast enough; or the
       # map turned definitely clear under an admitted ask while still moving (the phantom gate, applied late)
       quiet = self.clear_frames >= EXIT_CLEAR_FRAMES and self.dwell_frames >= MODEL_MIN_DWELL_FRAMES and inputs.v_ego >= HANDBACK_MIN_SPEED
-      dropped = not ask.hard and not standstill_like and self.clear_evidence_frames >= CLEAR_DROP_FRAMES
-      if go or quiet or dropped:
+      dropped = inputs.v_ego >= HANDBACK_MIN_SPEED and not standstill_like and self.clear_evidence_frames >= CLEAR_DROP_FRAMES
+      if not ask.hard and (go or quiet or dropped):
         self.model_controls_speed = False
         self.reason = Reason.NONE
         self.enter_frames = 0

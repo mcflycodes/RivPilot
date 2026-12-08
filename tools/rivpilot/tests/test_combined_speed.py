@@ -89,13 +89,13 @@ def test_invalid_plan_is_not_a_request_but_braking_still_is():
   assert arb.model_ask(inputs(v_ego=15.0, plan_valid=False, accel=-1.0)).braking
 
 
-def test_an_invalid_model_asks_for_nothing_but_a_collision_warning_still_counts():
-  assert not arb.model_ask(inputs(v_ego=15.0, accel=-3.0, plan_v_min=0.0, should_stop=True, model_valid=False)).any
+def test_invalid_model_retains_braking_and_collision_warning():
+  assert arb.model_ask(inputs(v_ego=15.0, accel=-3.0, plan_v_min=0.0, should_stop=True, model_valid=False)).hard
   ask = arb.model_ask(inputs(v_ego=15.0, fcw=True, model_valid=False))
   assert ask.hard and ask.fcw
   a = arb.SpeedArbiter()
   out = run(a, inputs(v_ego=15.0, accel=-1.0, plan_v_min=0.0, model_valid=False, evidence=AHEAD), 50)
-  assert not out.model_controls_speed and not out.asking
+  assert out.model_controls_speed and out.hard and out.asking
 
 
 @pytest.mark.parametrize("fcw,accel,reason", [(False, arb.HARD_BRAKE_ACCEL, arb.Reason.HARD_BRAKE), (True, 0.0, arb.Reason.FCW)])
@@ -177,7 +177,7 @@ def test_standstill_puts_the_model_in_at_once_and_at_an_unmapped_stop_its_go_han
 def test_a_mapped_light_is_released_by_the_models_go(kind):
   a = arb.SpeedArbiter()
   out = run(a, hold_inputs(evidence=AHEAD, kind=kind, distance=12.0), 40)
-  assert out.model_controls_speed and out.hold is arb.Hold.LIGHT and not out.hold_stop
+  assert out.model_controls_speed and out.hold is arb.Hold.LIGHT and out.hold_stop
   out = run(a, go_inputs(evidence=AHEAD, kind=kind, distance=12.0), arb.GO_CONFIRM_FRAMES)
   assert out.go and not out.model_controls_speed and not out.hold_stop
 
@@ -342,18 +342,18 @@ def test_an_opposing_control_only_is_excluded_and_an_empty_road_is_clear():
 
 @pytest.mark.parametrize("status", [LookupStatus.NO_ROAD_MATCH, LookupStatus.AMBIGUOUS_MATCH, LookupStatus.AMBIGUOUS_FORK, LookupStatus.INCOMPLETE_ROAD])
 def test_uncertain_lookups_are_unknown(status):
-  ev = mc.classify(LookupResult(status), 200.0, coverage_proven=True)
+  ev = mc.classify(LookupResult(status), 200.0)
   assert ev.kind is UNKNOWN and ev.status == status.value
 
 
-def test_no_coverage_is_clear_only_when_the_walk_plus_the_padding_covers_the_horizon_inside_the_extract():
+def test_no_coverage_cannot_prove_the_full_horizon():
   far = LookupResult(LookupStatus.NO_COVERAGE, walked_m=150.0)
-  assert mc.classify(far, 400.0, coverage_proven=True).kind is CLEAR  # 150 + 291 >= 400
-  assert mc.classify(far, 450.0, coverage_proven=True).kind is UNKNOWN  # not far enough for this speed
-  assert mc.classify(far, 400.0, coverage_proven=False).kind is UNKNOWN  # near the extract's edge: the next state is in another file
+  assert mc.classify(far, 400.0).kind is UNKNOWN  # padding cannot replace the missing road geometry
+  assert mc.classify(far, 450.0).kind is UNKNOWN  # likewise at a longer horizon
+  assert mc.classify(far, 400.0).kind is UNKNOWN  # no bounds-based escape hatch
   hole = LookupResult(LookupStatus.NO_COVERAGE)  # the position's own tile is absent: no walk at all
-  assert mc.classify(hole, 60.0, coverage_proven=True).kind is UNKNOWN
-  assert mc.classify(LookupResult(LookupStatus.NO_COVERAGE, walked_m=150.0, excluded=control(applies=False)), 400.0, True).kind is EXCLUDED
+  assert mc.classify(hole, 60.0).kind is UNKNOWN
+  assert mc.classify(LookupResult(LookupStatus.NO_COVERAGE, walked_m=150.0, excluded=control(applies=False)), 400.0).kind is UNKNOWN
 
 
 def test_the_padding_guarantee_matches_the_compiler_and_the_horizon_fits_the_lookup():
@@ -404,26 +404,17 @@ def test_the_real_lookup_sees_the_control_ahead_and_the_walk_distance_off_covera
   # past the control, heading away: at a crawl the 60 m horizon is walked inside the retained tiles, clear
   ev = lookup(fix(200.0, 1.0))
   assert ev.kind is CLEAR and ev.status == "clear_mapped_road"
-  # the road leaves the retained tiles about 450 m east of the control (4 cells of 85 m at this latitude, from the
-  # control's cell): from 500 m at a crawl the walk ends 50 m on, and 50 m plus the 291 m padding covers the 60 m
-  # horizon: clear ...
-  ev = lookup(fix(500.0, 1.0))
-  assert ev.kind is CLEAR and ev.status == "no_coverage"
-  # ... but at 25 m/s (445 m horizon) from 450 m only 100 m of walk plus 291 m of padding is known: unknown, the
-  # model is trusted
-  ev = lookup(fix(450.0, 25.0))
-  assert ev.kind is UNKNOWN and ev.status == "no_coverage"
-  # a position whose own tile was dropped, inside the extract: no control within the padding, clear at a crawl only
-  ev = lookup(fix(600.0, 1.0))
-  assert ev.kind is CLEAR and ev.status == "no_coverage"
-  assert lookup(fix(600.0, 25.0)).kind is UNKNOWN
+  # Once the directed road walk ends, padding and extract bounds cannot establish the rest of the horizon.
+  for east, speed in ((500., 1.), (450., 25.), (600., 1.), (600., 25.)):
+    ev = lookup(fix(east, speed))
+    assert ev.kind is UNKNOWN and ev.status == "no_coverage"
 
 
 def test_outside_the_extract_no_coverage_is_unknown(tmp_path):
   # B6: the road leaves the extract (a neighbouring state) 700 m on: a dropped tile there says nothing
   db = build_road_db(tmp_path / "state_line.sqlite3", covered_to=700.0)
   lookup = mc.open_lookup([db])
-  assert lookup(fix(500.0, 1.0)).kind is CLEAR  # the walk ends in the extract's own dropped tile
+  assert lookup(fix(500.0, 1.0)).kind is UNKNOWN  # even an interior dropped tile cannot prove the horizon
   ev = lookup(fix(800.0, 1.0))  # outside the extract altogether
   assert ev.kind is UNKNOWN and ev.status == "no_coverage"
 
@@ -686,7 +677,7 @@ def messages(v_ego=22.0, accel=0.0, should_stop=False, v=None, x=None, standstil
   model.velocity = {'t': t, 'x': v if v is not None else [v_ego] * 33}
   cs = structs.CarState(vEgo=v_ego, standstill=standstill, gasPressed=gas,
                         buttonEvents=[structs.CarState.ButtonEvent(type=b, pressed=True) for b in buttons])
-  sm = Messages({'carState': cs, 'modelV2': model}, gps=gps)
+  sm = Messages({'carState': cs, 'modelV2': model, 'radarState': log.RadarState.new_message()}, gps=gps)
   if lead is not None:
     sm['radarState'] = log.RadarState.new_message(leadOne={'present': True, 'dRel': lead[0], 'vLead': lead[1]})
   return sm
@@ -781,12 +772,12 @@ def test_controller_runs_the_arbiter_and_publishes_through_capnp():
   assert d["modelValid"] and d["mapLookaheadDistance"] == 0.0
 
 
-def test_an_invalid_model_is_published_and_asks_for_nothing():
+def test_invalid_model_is_published_and_retains_braking():
   c = controller()
   sm = messages(v_ego=15.0, accel=-0.8, v=[15.0] * 20 + [0.0] * 13)
   for _ in range(10):
     out = c.update(sm, True, False, 100.0, model_valid=False)
-  assert not out.model_controls_speed and not out.asking
+  assert out.model_controls_speed and out.hard and out.asking
   msg = custom.LongitudinalPlanSP.new_message()
   c.publish(msg.combinedSpeed)
   assert not msg.combinedSpeed.modelValid
