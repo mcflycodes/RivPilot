@@ -28,6 +28,8 @@ class AssistParams:
 class Shadow:
   def __init__(self, actual):
     self.sla = SpeedLimitAssist(actual.CP, actual.CP_SP, AssistParams(actual.params))
+    self.sla.frame = actual.frame - 1  # The real instance has already processed this frame.
+    self.sla.is_metric = actual.is_metric
     self.fresh_limit = FreshLimit()
     self.events_sp = EventsSP()
     self.intent = "none"
@@ -43,7 +45,7 @@ class Shadow:
     now = planner.fresh_limit.observed_at
     target = assist_safety.update(self, sm, v_ego, a_ego, selection, cluster, engaged, override,
                                  now=now, intent_now=planner.fresh_limit.intent_observed_at)
-    if fresh.ignore_selection_change and engaged:
+    if fresh.ignore_selection_change and engaged and fresh.manual_since is None:
       self.intent = "resumeIgnored" if was_engaged else "engagementIgnored"
     elif fresh.manual_since is not None and fresh.manual_since != locked_at:
       try:

@@ -10,7 +10,7 @@ from .test_sla import MessageRig, MPH, STEP, DT_MDL, speed_limit_assist
 from .shadow_trace import trace, digest
 from openpilot.cereal import custom
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import shadow
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode, Policy
 
 HERE = Path(__file__).parent
 
@@ -52,6 +52,8 @@ class TestShadow(unittest.TestCase):
     self.assertEqual(r.planner.sla_shadow_sample["intent"], "engagementIgnored")
     r.drive(1., 50)
     self.assertLess(r.planner.sla_shadow_sample["holdProgress"], 2.)
+    self.assertEqual(r.planner.sla_shadow_sample["candidateSource"], 2)
+    self.assertAlmostEqual(r.planner.sla_shadow_sample["candidateLimit"] / MPH, 45.)
     r.drive(STEP, 50)
     s = r.planner.sla_shadow_sample
     self.assertTrue(s["fresh"] and s["mayRaise"] and s["supported"])
@@ -59,12 +61,15 @@ class TestShadow(unittest.TestCase):
     self.assertAlmostEqual(s["appliedLimit"] / MPH, 45.)
     self.assertEqual(s["holdProgress"], 2.)
     self.assertGreater(s["solutionExpiryMonoTime"], int(r.now * 1e9))
+    self.assertEqual(s["solutionExpiryMonoTime"], r.sm["liveMapDataSP"].solutionExpiryMonoTime)
+    last_good = r.now
     r.freeze()
     r.drive(DT_MDL, 50)
     s = r.planner.sla_shadow_sample
     self.assertFalse(s["fresh"])
     self.assertTrue(s["lossGrace"])
     deadline = s["graceDeadlineMonoTime"]
+    self.assertEqual(deadline, int((last_good + 2.) * 1e9))
     for _ in range(20):
       r.drive(DT_MDL, 50)
       self.assertEqual(r.planner.sla_shadow_sample["graceDeadlineMonoTime"], deadline)
@@ -89,6 +94,10 @@ class TestShadow(unittest.TestCase):
     r.sm["carState"].buttonEvents = [SimpleNamespace(type=speed_limit_assist.ButtonType.decelCruise, pressed=True)]
     r.drive(DT_MDL, 50)
     self.assertEqual(r.planner.sla_shadow_sample["intent"], "buttonOverride")
+    r.sm["carState"].buttonEvents = [SimpleNamespace(type=speed_limit_assist.ButtonType.resumeCruise, pressed=False)]
+    r.drive(DT_MDL, 50)
+    self.assertTrue(r.planner.sla_shadow_sample["manualLock"])
+    self.assertEqual(r.planner.sla_shadow_sample["intent"], "buttonOverride")
     r.sm["carState"].buttonEvents = []
     r.drive(DT_MDL, 50, engaged=False)
     self.assertFalse(r.planner.sla_shadow_sample["manualLock"] or r.planner.sla_shadow_sample["lossCap"])
@@ -97,6 +106,16 @@ class TestShadow(unittest.TestCase):
     r.drive(DT_MDL, 50, 70.)
     self.assertEqual(r.planner.sla_shadow_sample["intent"], "resumeIgnored")
     self.assertFalse(r.planner.sla_shadow_sample["manualLock"])
+    r.sm["carState"].buttonEvents = []
+    r.sla.params.put("SpeedLimitPolicy", int(Policy.combined))
+    r.planner.resolver.policy = int(Policy.combined)
+    r.sm["carStateSP"].speedLimit = 35 * MPH
+    r.drive(STEP, 50)
+    sample = r.planner.sla_shadow_sample
+    self.assertEqual(sample["candidateSource"], 1)
+    self.assertEqual(sample["appliedSource"], 1)
+    self.assertAlmostEqual(sample["candidateLimit"] / MPH, 35.)
+    self.assertFalse(sample["mayRaise"])
 
   def test_computation_fault_does_not_change_control_or_settings(self):
     for mode in Mode:
@@ -147,6 +166,7 @@ class TestShadow(unittest.TestCase):
         wire = pm.send.call_args.args[1].longitudinalPlanSP.speedLimit.assist.shadow
         self.assertEqual(wire.version, 1)
         self.assertTrue(wire.valid)
+        self.assertEqual(r.planner.sla_shadow.sla.frame, r.sla.frame)
         self.assertAlmostEqual(wire.vTarget, r.planner.sla_shadow_sample["vTarget"], places=4)
         decoded = wire.to_dict()
         for name, expected in r.planner.sla_shadow_sample.items():
@@ -162,6 +182,8 @@ class TestShadow(unittest.TestCase):
 
   def test_shadow_reuses_control_timestamps_despite_processing_delay(self):
     r = self.rig(Mode.assist)
+    r.sla.frame = -1
+    r.sla.is_metric = True  # Cached setting can precede a parameter change before the first model frame.
     update = shadow.Shadow.update
     def delayed(observer, *args):
       with mock.patch("time.monotonic", return_value=r.now + 100.):
@@ -173,6 +195,8 @@ class TestShadow(unittest.TestCase):
         self.assertTrue(s["valid"])
         self.assertAlmostEqual(s["vTarget"] / MPH, actual)
         self.assertEqual(r.planner.sla_shadow.fresh_limit.observed_at, r.planner.fresh_limit.observed_at)
+        self.assertEqual(r.planner.sla_shadow.sla.frame, r.sla.frame)
+        self.assertEqual(r.planner.sla_shadow.sla.is_metric, r.sla.is_metric)
 
   def test_unsupported_configuration_is_explicit_and_nonacting(self):
     r = self.rig()
