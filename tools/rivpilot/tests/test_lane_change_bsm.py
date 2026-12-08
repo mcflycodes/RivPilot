@@ -61,39 +61,108 @@ def test_factory_bsm_values_block_start_and_pause_continuation_on_target_side():
 
 def test_missing_and_stale_bsm_forward_fail_closed_for_lane_change_start():
   _, _, park = parser()
-  assert not park.can_valid  # Missing from startup, even before any VL access.
+  assert park.can_valid
+  assert not CarStateExt.bsm_valid({Bus.alt: park})
   dh, cs = helper(), state()
   cs.canValid = park.can_valid
-  assert step(dh, cs) == OFF
+  assert step(dh, cs, bsm_valid=False) == OFF
   cs.steeringTorque = 3.
-  assert step(dh, cs, 20) == OFF
+  assert step(dh, cs, 20, bsm_valid=False) == OFF
   receive(park, 1_000_000_000)
   assert park.can_valid
   # Keep the bus alive using unrelated traffic: only BSM goes stale.
   for i in range(5):
     park.update([(1_510_000_000 + i * 10_000_000, [(0x999, b'\x00', 1)])])
     valid = park.can_valid
-  assert not valid
+  assert valid
+  assert not CarStateExt.bsm_valid({Bus.alt: park})
   dh, cs = helper(), state()
   step(dh, cs)
   cs.steeringTorque, cs.canValid = 3., valid
-  assert step(dh, cs, 20) == OFF
+  assert step(dh, cs, 20, bsm_valid=False) == OFF
 
 
-def test_invalid_can_data_pauses_pending_change_and_explains_start_block():
+def test_unavailable_bsm_pauses_pending_change_and_explains_start_block():
   from openpilot.selfdrive.controls.lib.lane_change_override import lane_change_data_event
   from openpilot.sunnypilot.selfdrive.selfdrived.events import EVENTS_SP, ET
   cs, model = inputs()
   guard = LaneChangeOverride()
   assert not tick(guard, cs, model)
-  cs.canValid = False
-  assert tick(guard, cs, model)
-  event = lane_change_data_event(cs)
+  assert cs.canValid
+  assert tick(guard, cs, model, bsm_valid=False)
+  event = lane_change_data_event(cs, bsm_valid=False)
   alert = EVENTS_SP[event][ET.WARNING]
   assert alert.alert_text_1 == 'Lane change blocked'
-  assert 'CAN/BSM data unavailable' == alert.alert_text_2
+  assert 'Blind-spot data unavailable' == alert.alert_text_2
   assert set(EVENTS_SP[event]) == {ET.WARNING}
   cs.canValid = True
-  assert lane_change_data_event(cs) is None
+  assert lane_change_data_event(cs, bsm_valid=True) is None
   model.meta.laneChangeState = log.LaneChangeState.off
   assert guard.paused  # Restored CAN alone cannot resume the old pulse.
+
+
+def test_bsm_dropout_is_separate_from_can_valid_and_engagement():
+  cp, sp, park = parser()
+  assert park.can_valid  # BSM timing alone must never assert canError, even at startup.
+  ext = CarStateExt.__new__(CarStateExt)
+  ext.CP_SP = sp
+  assert not ext.bsm_valid({Bus.alt: park})
+  from openpilot.selfdrive.car.helpers import convert_to_capnp
+  from openpilot.selfdrive.controls.lib.lane_change_override import bsm_data_valid
+  published = convert_to_capnp(structs.CarStateSP(bsmValid=ext.bsm_valid({Bus.alt: park})))
+  assert not published.bsmValid
+  class SM(dict):
+    valid = {'carStateSP': True}
+    alive = {'carStateSP': True}
+  sm = SM(carStateSP=published)
+  assert not bsm_data_valid(sm)
+  receive(park, 1_000_000_000)
+  assert ext.bsm_valid({Bus.alt: park})
+  sm['carStateSP'] = convert_to_capnp(structs.CarStateSP(bsmValid=True))
+  assert bsm_data_valid(sm)
+  sm.alive['carStateSP'] = False
+  assert not bsm_data_valid(sm)
+  for i in range(60):
+    park.update([(1_010_000_000 + i * 10_000_000, [(0x999, b'\x00', 1)])])
+    assert park.can_valid
+  assert not ext.bsm_valid({Bus.alt: park})
+  cs = state()
+  cs.canValid = park.can_valid
+  dh = helper()
+  dh.update(cs, True, 1., bsm_valid=False)
+  cs.steeringTorque = 4.
+  for _ in range(20):
+    dh.update(cs, True, 1., bsm_valid=False)
+    assert dh.lane_change_state != START
+  guard = LaneChangeOverride()
+  out, model = inputs()
+  tick(guard, out, model)
+  assert guard.update(True, out, model, model_id=100, bsm_valid=False)
+  assert out.canValid
+  from openpilot.cereal import custom
+  from openpilot.selfdrive.selfdrived.state import StateMachine
+  from openpilot.selfdrive.selfdrived.events import Events
+  from openpilot.sunnypilot.mads.state import StateMachine as MadsStateMachine
+  from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
+  from openpilot.selfdrive.controls.lib.lane_change_override import lane_change_data_event
+  from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
+  events, events_sp = Events(), EventsSP()
+  if not park.can_valid:
+    events.add(log.OnroadEvent.EventName.canError)
+  events_sp.add(lane_change_data_event(out, bsm_valid=False))
+  events.add(log.OnroadEvent.EventName.pcmEnable)
+  stock = StateMachine()
+  assert stock.update(events) == (True, True)  # Missing BSM does not prevent engagement.
+  sd = SimpleNamespace(state_machine=stock, events=events, events_sp=events_sp, enabled=True)
+  mads = MadsStateMachine(SimpleNamespace(selfdrive=sd))
+  events_sp.add(custom.OnroadEventSP.EventName.lkasEnable)
+  assert mads.update() == (True, True)
+  events.clear()
+  events_sp.clear()
+  events_sp.add(lane_change_data_event(out, bsm_valid=False))
+  assert stock.update(events) == (True, True)
+  assert mads.update() == (True, True)  # Nor disengage an already enabled system.
+  ss = custom.SelfdriveStateSP.new_message()
+  ss.laneChangePaused = guard.paused
+  controls = SimpleNamespace(CP=SimpleNamespace(brand='rivian'))
+  assert not ControlsExt.get_lat_active(controls, {'selfdriveStateSP': ss})

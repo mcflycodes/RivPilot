@@ -212,12 +212,21 @@ class CarStateExt:
     ret.buttonEvents = button_events
 
   @staticmethod
+  def bsm_valid(can_parsers: dict[StrEnum, CANParser]) -> bool:
+    park = can_parsers.get(Bus.alt)
+    if park is None:
+      return False
+    times = park.ts_nanos["BSM_BlindSpotIndicator_Fwd"]
+    last_seen = times["BSM_BlindSpotIndicator_Left"]
+    return last_seen > 0 and 0 <= park._last_update_nanos - last_seen <= 500_000_000
+
+  @staticmethod
   def get_parser(CP, CP_SP) -> dict[StrEnum, CANParser]:
     messages = {}
 
     if CP_SP.flags & RivianFlagsSP.LONGITUDINAL_HARNESS_UPGRADE:
-      # Factory BSM forward is 20 Hz. Require it from startup rather than
-      # learning its frequency only after it happens to arrive.
-      messages[Bus.alt] = CANParser(DBC[CP.carFingerprint][Bus.alt], [("BSM_BlindSpotIndicator_Fwd", 20)], 1)
+      # Decode factory BSM without contributing timing failures to canValid.
+      # Lane changes consume the separate seen/age check above.
+      messages[Bus.alt] = CANParser(DBC[CP.carFingerprint][Bus.alt], [("BSM_BlindSpotIndicator_Fwd", math.nan)], 1)
 
     return messages

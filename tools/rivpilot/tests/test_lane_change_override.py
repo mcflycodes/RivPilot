@@ -31,6 +31,7 @@ def inputs(left=True, curvature=0.):
 
 
 def tick(guard, cs, model, frames=1, **kw):
+  kw.setdefault('bsm_valid', True)
   for _ in range(frames):
     guard.test_frame = getattr(guard, 'test_frame', 0) + 1
     paused = guard.update(True, cs, model, model_id=guard.test_frame // 5, **kw)
@@ -117,10 +118,10 @@ def test_stale_model_is_not_ten_distinct_clear_frames():
   cs, model = inputs()
   cs.steeringTorque = -1.
   for _ in range(5):
-    guard.update(True, cs, model, model_id=0)
+    guard.update(True, cs, model, model_id=0, bsm_valid=True)
   settled(cs, model)
   for _ in range(500):
-    assert guard.update(True, cs, model, model_id=1)
+    assert guard.update(True, cs, model, model_id=1, bsm_valid=True)
   assert guard.clear_frames == 1
 
 
@@ -165,11 +166,11 @@ def test_real_daemon_entrypoint_handles_mads_only_engagement():
   cs.steeringTorque = -1.
 
   class SM(dict):
-    valid = {'modelV2': True, 'modelDataV2SP': True, 'lateralManeuverPlan': False}
-    alive = {'modelV2': True, 'modelDataV2SP': True}
+    valid = {'modelV2': True, 'modelDataV2SP': True, 'lateralManeuverPlan': False, 'carStateSP': True}
+    alive = {'modelV2': True, 'modelDataV2SP': True, 'carStateSP': True}
     logMonoTime = {'modelV2': 123}
 
-  sm = SM(modelV2=model, modelDataV2SP=SimpleNamespace(laneTurnDirection=custom.ModelDataV2SP.TurnDirection.none))
+  sm = SM(modelV2=model, carStateSP=SimpleNamespace(bsmValid=True), modelDataV2SP=SimpleNamespace(laneTurnDirection=custom.ModelDataV2SP.TurnDirection.none))
   # available is an unused member in the daemon; enabled_toggle is what is
   # published as mads.available and what the real control path consumes.
   mads = SimpleNamespace(enabled_toggle=True, enabled=True, available=False)
@@ -228,12 +229,12 @@ def test_firm_starting_nudge_requires_release_before_same_direction_takeover():
       _, model = inputs(left)
       model.meta.laneChangeState = log.LaneChangeState.off
       tick(guard, cs, model)
-      dh.update(cs, True, 1.)
+      dh.update(cs, True, 1., bsm_valid=True)
       cs.leftBlinker, cs.rightBlinker = left, not left
       cs.steeringTorque = torque * sign
       for frame in range(20):
         if frame % 5 == 0:
-          dh.update(cs, True, 1.)
+          dh.update(cs, True, 1., bsm_valid=True)
           model.meta.laneChangeState = dh.lane_change_state
           model.meta.laneChangeDirection = dh.lane_change_direction
         assert not tick(guard, cs, model), (left, torque, frame)
@@ -268,7 +269,7 @@ def test_reengagement_cannot_erase_pending_lane_change_protection():
   assert not tick(guard, cs, model)
   model.meta.laneChangeState = log.LaneChangeState.off
   model.action.desiredCurvature = .004
-  guard.update(False, cs, model, model_id=1)
+  guard.update(False, cs, model, model_id=1, bsm_valid=True)
   cs.leftBlinker = False
   assert tick(guard, cs, model, 500)  # Previous pulse survives helper cancellation/re-engagement.
   settled(cs, model)
@@ -278,7 +279,7 @@ def test_reengagement_cannot_erase_pending_lane_change_protection():
   # A pulse first observed while disengaged must also be retained.
   guard = LaneChangeOverride()
   cs, model = inputs()
-  guard.update(False, cs, model, model_id=0)
+  guard.update(False, cs, model, model_id=0, bsm_valid=True)
   model.meta.laneChangeState = log.LaneChangeState.off
   assert tick(guard, cs, model, 5)
 
@@ -315,3 +316,71 @@ def test_pause_has_distinct_warning_and_take_control_after_three_seconds_off():
     mads.state = custom.ModularAssistiveDrivingSystem.ModularAssistiveDrivingSystemState.enabled
     assert stock.update(events) == (True, True)
     assert mads.update() == (True, True)
+
+
+def test_escalation_uses_pause_age_and_hands_off_not_expired_tap():
+  from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
+  guard = LaneChangeOverride()
+  cs, model = inputs()
+  cs.leftBlinker = False
+  tick(guard, cs, model, 400)  # The tap already ended; no pause yet.
+  cs.steeringTorque = -1.
+  assert tick(guard, cs, model, 5)
+  normal = custom.OnroadEventSP.EventName.laneChangePaused
+  critical = custom.OnroadEventSP.EventName.laneChangePausedTakeControl
+  assert guard.pause_event == normal
+  assert tick(guard, cs, model, 400)
+  assert guard.pause_event == normal  # Active steering never gets a siren.
+  cs.steeringTorque = 0.
+  cs.steeringPressed = True
+  tick(guard, cs, model, 300)
+  assert guard.pause_event == normal
+  cs.steeringPressed = False
+  tick(guard, cs, model, 199)
+  assert guard.pause_event == normal
+  tick(guard, cs, model)
+  assert guard.pause_event == critical
+  am, ev = AlertManager(), EventsSP()
+  ev.add(critical)
+  am.add_many(1000, ev.create_alerts([ET.WARNING], []))
+  am.process_alerts(1000, set())
+  assert am.current_alert.alert_text_1 == 'TAKE CONTROL IMMEDIATELY'
+  cs.steeringTorque = 1.
+  tick(guard, cs, model)
+  guard.clear_inactive_alerts(am)
+  ev = EventsSP()
+  ev.add(guard.pause_event)
+  am.add_many(1001, ev.create_alerts([ET.WARNING], []))
+  am.process_alerts(1001, set())
+  assert am.current_alert.alert_text_1 == 'Lane change paused'  # No retained four-second siren.
+
+
+def test_desire_probability_without_our_pulse_never_creates_a_pause():
+  guard = LaneChangeOverride()
+  cs, model = inputs()
+  model.meta.laneChangeState = log.LaneChangeState.off
+  model.meta.laneChangeDirection = log.LaneChangeDirection.none
+  model.action.desiredCurvature = .004
+  for i in range(200):
+    assert not guard.update(False, cs, model, model_id=i)
+  assert not tick(guard, cs, model)  # No helper pulse was ever observed.
+  assert guard.direction == log.LaneChangeDirection.none
+
+
+def test_settled_offset_recovers_but_lane_crossing_motion_and_straddling_do_not():
+  cs, model = inputs()
+  model.position.y = [.4] * 33
+  assert lane_keeping_plan(model, cs.vEgo)
+  guard = LaneChangeOverride()
+  cs.steeringTorque = -1.
+  assert tick(guard, cs, model, 5)
+  settled(cs, model)
+  assert not tick(guard, cs, model, 110)
+  assert guard.pause_event is None  # Normal recovery prevents escalation.
+  model.position.y = (.4 + np.asarray(model.position.x) * .02).tolist()
+  assert not lane_keeping_plan(model, cs.vEgo)  # Still moving sideways.
+  cs, model = inputs()
+  for line in model.laneLines:
+    line.y = (np.asarray(line.y) + 1.).tolist()
+  model.position.y = [1.] * 33
+  assert not lane_keeping_plan(model, cs.vEgo)  # Vehicle overlaps the lane boundary.

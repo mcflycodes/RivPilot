@@ -177,3 +177,4 @@ class CarControlSP:
 @auto_dataclass
 class CarStateSP:
   speedLimit: float = auto_field()
+  bsmValid: bool = auto_field()

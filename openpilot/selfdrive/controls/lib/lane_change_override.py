@@ -13,13 +13,18 @@ NUDGE_RELEASE_SAMPLES = 30
 COUNTER_TORQUE_SAMPLES = 5
 BLINKER_OFF_TIME = 1.0
 PLAN_CLEAR_FRAMES = 10  # Distinct 20 Hz model publications, not repeated 100 Hz samples.
-MAX_PATH_ERROR = 0.35  # m from the detected lane centre over the next two seconds.
+MAX_LATERAL_VELOCITY = 0.25  # m/s relative to the detected lane; a steady offset is allowed.
+MAX_PLAN_ACCEL_ERROR = 0.3  # m/s^2 from path curvature relative to the detected lane.
 MAX_COMMAND_ACCEL_ERROR = 0.3  # m/s^2 relative to detected lane curvature.
 MIN_LANE_PROB = 0.5
 
 
-def lane_change_data_event(cs):
-  if not cs.canValid and cs.leftBlinker != cs.rightBlinker:
+def bsm_data_valid(sm):
+  return sm.valid['carStateSP'] and sm.alive['carStateSP'] and sm['carStateSP'].bsmValid
+
+
+def lane_change_data_event(cs, bsm_valid=False):
+  if not bsm_valid and cs.leftBlinker != cs.rightBlinker:
     return custom.OnroadEventSP.EventName.laneChangeDataUnavailable
   return None
 
@@ -48,7 +53,14 @@ def lane_keeping_plan(model, speed, commanded_curvature=None):
     if not np.all((width >= 2.6) & (width <= 4.5)):
       return False
     centre = 0.5 * (left + right)
-    if np.any(np.abs(path - centre) > np.minimum(MAX_PATH_ERROR, width / 2 - 1.08)):
+    offset = path - centre
+    if np.any(np.abs(offset) > width / 2 - 1.08):
+      return False
+    relative_slope = np.gradient(offset, xs)
+    velocity = max(speed, 5.)
+    if np.max(np.abs(relative_slope)) * velocity > MAX_LATERAL_VELOCITY:
+      return False
+    if np.max(np.abs(np.gradient(relative_slope, xs))) * velocity ** 2 > MAX_PLAN_ACCEL_ERROR:
       return False
     # The vehicle must be inside the lane, not still straddling a boundary after
     # a model lane-line reassignment. 1.08 m is the existing vehicle edge margin.
@@ -76,13 +88,24 @@ class LaneChangeOverride:
     self.counter_samples = 0
     self.off_samples = 0
     self.was_enabled = None
+    self.pause_samples = 0
+    self.hands_off_samples = 0
 
   @property
   def pause_event(self):
     if not self.paused:
       return None
-    return (custom.OnroadEventSP.EventName.laneChangePausedTakeControl if self.off_samples >= 300 else
+    return (custom.OnroadEventSP.EventName.laneChangePausedTakeControl
+            if self.pause_samples >= 300 and self.off_samples > 0 and self.hands_off_samples >= 200 else
             custom.OnroadEventSP.EventName.laneChangePaused)
+
+  def clear_inactive_alerts(self, manager):
+    # AlertManager otherwise retains the critical alert's four-second minimum,
+    # even after the driver starts steering or the plan recovers.
+    if self.pause_event != custom.OnroadEventSP.EventName.laneChangePausedTakeControl:
+      manager.alerts.pop('laneChangePausedTakeControl/warning', None)
+    if not self.paused:
+      manager.alerts.pop('laneChangePaused/warning', None)
 
   def update_from_state(self, enabled, mads, cs, sm):
     return self.update(
@@ -90,25 +113,26 @@ class LaneChangeOverride:
       sm.valid['modelV2'] and sm.alive['modelV2'] and sm.valid['modelDataV2SP'] and sm.alive['modelDataV2SP'],
       sm['modelDataV2SP'].laneTurnDirection != custom.ModelDataV2SP.TurnDirection.none,
       sm.logMonoTime['modelV2'],
-      sm['lateralManeuverPlan'].desiredCurvature if sm.valid['lateralManeuverPlan'] else None)
+      sm['lateralManeuverPlan'].desiredCurvature if sm.valid['lateralManeuverPlan'] else None,
+      bsm_valid=bsm_data_valid(sm))
 
-  def update(self, enabled, cs, model, model_valid=True, turn_desire=False, model_id=None, commanded_curvature=None):
+  def update(self, enabled, cs, model, model_valid=True, turn_desire=False, model_id=None, commanded_curvature=None, bsm_valid=False):
+    was_paused = self.paused
     reenabled = enabled and self.was_enabled is False
     self.was_enabled = enabled
     changing = model.meta.laneChangeState in (log.LaneChangeState.laneChangeStarting,
                                               log.LaneChangeState.laneChangeFinishing)
     if changing and model_valid and self.direction == log.LaneChangeDirection.none:
       self.direction = model.meta.laneChangeDirection
-    if self.direction != log.LaneChangeDirection.none and not cs.canValid:
+    if self.direction != log.LaneChangeDirection.none and not bsm_valid:
       self.paused = True
 
     # Disengagement cannot retract a model pulse. Preserve protection until the
     # same measured recovery checks pass, including pulses first seen disabled.
     prob = model.meta.desireState
-    pending = model_valid and len(prob) > 4 and math.isfinite(prob[3] + prob[4]) and prob[3] + prob[4] >= 0.02
-    if not enabled and (self.direction != log.LaneChangeDirection.none or pending):
+    if not enabled and self.direction != log.LaneChangeDirection.none:
       self.paused = True
-    if reenabled and (self.direction != log.LaneChangeDirection.none or pending or self.paused):
+    if reenabled and self.direction != log.LaneChangeDirection.none:
       self.paused = True
 
     new_model = model_id is not None and (self.last_model_id is None or model_id > self.last_model_id)
@@ -133,13 +157,16 @@ class LaneChangeOverride:
     signal_off = not cs.leftBlinker and not cs.rightBlinker
     self.off_samples = min(300, self.off_samples + 1) if signal_off else 0
     self.off_time = self.off_samples * DT_CTRL
+    hands_off = not cs.steeringPressed and abs(cs.steeringTorque) < COUNTER_TORQUE
+    self.pause_samples = self.pause_samples + 1 if was_paused else 0
+    self.hands_off_samples = min(200, self.hands_off_samples + 1) if self.paused and hands_off else 0
     if self.direction == log.LaneChangeDirection.none and not self.paused:
       self.clear_frames = 0
       return False
     desire_none = model.meta.laneChangeState == log.LaneChangeState.off and not turn_desire
-    settled = (model_valid and cs.canValid and desire_none and len(prob) > 4 and
+    settled = (model_valid and bsm_valid and desire_none and len(prob) > 4 and
                math.isfinite(prob[3] + prob[4]) and prob[3] + prob[4] < 0.02 and
-               abs(cs.steeringTorque) < COUNTER_TORQUE and not occupied)
+               hands_off and not occupied)
     if not settled:
       self.clear_frames = 0
     elif new_model:
@@ -150,4 +177,5 @@ class LaneChangeOverride:
       self.direction = log.LaneChangeDirection.none
       self.release_samples = self.counter_samples = 0
       self.takeover_armed = False
+      self.pause_samples = self.hands_off_samples = 0
     return self.paused

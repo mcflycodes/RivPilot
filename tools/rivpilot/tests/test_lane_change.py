@@ -32,9 +32,9 @@ def state(side='left', torque=0., speed=27.):
                          leftBlindspot=False, rightBlindspot=False, brakePressed=False)
 
 
-def step(dh, cs, frames=1, active=True, prob=1., edge=False):
+def step(dh, cs, frames=1, active=True, prob=1., edge=False, bsm_valid=True):
   for _ in range(frames):
-    dh.update(cs, active, prob, edge, edge)
+    dh.update(cs, active, prob, edge, edge, bsm_valid=bsm_valid)
   return dh.lane_change_state
 
 
@@ -49,7 +49,8 @@ def replay(name, cls=DesireHelper, activation_consumed=False):
     cs = SimpleNamespace(**{k: v for k, v in values.items() if k not in ('latActive', 'laneChangeProb', 'leftEdge', 'rightEdge')})
     cs.canValid = True  # Historical trimmed fixtures predate the CAN-health column.
     old = dh.lane_change_state
-    dh.update(cs, bool(values['latActive']), values['laneChangeProb'], bool(values['leftEdge']), bool(values['rightEdge']))
+    dh.update(cs, bool(values['latActive']), values['laneChangeProb'], bool(values['leftEdge']), bool(values['rightEdge']),
+              **({'bsm_valid': True} if isinstance(dh, DesireHelper) else {}))
     starts += old != START and dh.lane_change_state == START
     arms += old != PRE and dh.lane_change_state == PRE
   return arms, starts

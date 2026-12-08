@@ -48,7 +48,7 @@ class DesireHelper:
   def get_lane_change_direction(CS):
     return LaneChangeDirection.left if CS.leftBlinker else LaneChangeDirection.right
 
-  def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False):
+  def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False, bsm_valid=False):
     self.alc.update_params()
     self.lane_turn_controller.update_params()
     v_ego = carstate.vEgo
@@ -83,7 +83,7 @@ class DesireHelper:
     self.lane_turn_direction = self.lane_turn_controller.get_turn_direction()
 
     if not lateral_active or self.lane_change_timer > LANE_CHANGE_TIME_MAX or self.alc.lane_change_set_timer == AutoLaneChangeMode.OFF or \
-       (self.car_brand == "rivian" and not carstate.canValid) or \
+       (self.car_brand == "rivian" and not bsm_valid) or \
        (self.lane_change_state != LaneChangeState.off and
         ((not starting and not same_direction) or below_lane_change_speed or counter_torque or turn_or_brake)):
       self.lane_change_state = LaneChangeState.off
