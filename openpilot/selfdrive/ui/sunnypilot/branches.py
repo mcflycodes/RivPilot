@@ -6,6 +6,8 @@ See the LICENSE.md file in the root directory for more details.
 """
 from collections.abc import Collection
 
+from openpilot.common.version import RIVPILOT_PREBUILT_CHANNELS
+
 PREBUILT_SUFFIXES = ("-prebuilt", "-pre")
 SOURCE_SUFFIX = "-src"
 
@@ -17,4 +19,4 @@ def is_prebuilt_branch(branch: str, branches: Collection[str]) -> bool:
   under plain tier names built from a source branch: dev from dev-src, dev-a from dev-a-src, and so on. Those
   are recognised by their "<name>-src" branch being on the remote too.
   """
-  return branch.endswith(PREBUILT_SUFFIXES) or f"{branch}{SOURCE_SUFFIX}" in branches
+  return branch in RIVPILOT_PREBUILT_CHANNELS or branch.endswith(PREBUILT_SUFFIXES) or f"{branch}{SOURCE_SUFFIX}" in branches

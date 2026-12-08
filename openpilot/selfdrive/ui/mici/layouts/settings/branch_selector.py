@@ -1,6 +1,7 @@
 import os
 from collections.abc import Callable
 
+from openpilot.common.version import available_update_branches
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton
 from openpilot.selfdrive.ui.mici.widgets.dialog import BigDialog
 from openpilot.selfdrive.ui.sunnypilot.branches import is_prebuilt_branch
@@ -43,7 +44,7 @@ class BranchSelectorMici(NavScroller):
 
   def _available_branches(self) -> list[str]:
     branches_str = ui_state.params.get("UpdaterAvailableBranches") or ""
-    return [b for b in branches_str.split(",") if b]
+    return available_update_branches(b for b in branches_str.split(",") if b)
 
   def _build_top_level_items(self) -> list[BigButton]:
     branches = self._available_branches()
@@ -74,14 +75,14 @@ class BranchSelectorMici(NavScroller):
     return btn
 
   def _show_selection_view(self, items: list[BigButton], back_callback: Callable) -> None:
-    self._scroller._items = items
+    self._scroller._items = list(items)
     for item in items:
       item.set_touch_valid_callback(lambda: self._scroller.scroll_panel.is_touch_valid() and self._scroller.enabled)
     self._scroller.scroll_panel.set_offset(0)
     self.set_back_callback(back_callback)
 
   def _show_main_view(self) -> None:
-    self._scroller._items = self.main_items
+    self._scroller._items = list(self.main_items)
     self.set_back_callback(self.original_back_callback)
     self._scroller.scroll_panel.set_offset(0)
 

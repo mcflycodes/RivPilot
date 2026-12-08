@@ -8,6 +8,7 @@ import datetime
 import os
 from pathlib import Path
 
+from openpilot.common.version import is_rivpilot_prebuilt
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.layouts.settings.developer import DeveloperLayout
 from openpilot.common.hardware import PC
@@ -62,6 +63,8 @@ class DeveloperLayoutSP(DeveloperLayout):
 
   @staticmethod
   def _on_prebuilt_toggled(state):
+    if is_rivpilot_prebuilt():
+      return
     if state:
       Path(PREBUILT_PATH).touch(exist_ok=True)
     else:
@@ -98,8 +101,9 @@ class DeveloperLayoutSP(DeveloperLayout):
       ui_state.params.put_bool("QuickBootToggle", prebuilt_file)
       self.prebuilt_toggle.action_item.set_state(prebuilt_file)
 
-    self.prebuilt_toggle.set_visible(show_advanced and not (self._is_release_branch or self._is_development_branch))
-    self.prebuilt_toggle.action_item.set_enabled(disable_updates)
+    prebuilt_locked = is_rivpilot_prebuilt()
+    self.prebuilt_toggle.set_visible(show_advanced and not (self._is_release_branch or self._is_development_branch or prebuilt_locked))
+    self.prebuilt_toggle.action_item.set_enabled(disable_updates and not prebuilt_locked)
 
     if disable_updates:
       self.prebuilt_toggle.set_description(tr("When toggled on, this creates a prebuilt file to allow accelerated boot times. When toggled off, it " +

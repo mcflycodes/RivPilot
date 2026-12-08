@@ -13,6 +13,14 @@ known risks and any device validation needed for the change. No workflow contact
 | rivpilot | Generated approved prebuilt tracked by devices |
 | rivpilot-release-RUN-ATTEMPT | Permanent tag at an exact released prebuilt commit |
 
+On `rivpilot` and `rivpilot-staging`, Quickboot Mode is hidden and its callback cannot
+remove the prebuilt marker. The updater and both device UIs restrict branch choices to
+these two prebuilt channels, including cached lists; a stale source target falls back to
+the installed branch. These artifact guards do not change upstream channel classification
+or disable alpha longitudinal, angle steering, or other developer controls. Source installs
+retain their existing branch choices and Quickboot behavior. Branch names rely on the
+protected publication process above; they are not verification of a downloaded artifact.
+
 Before enabling deployment, configure the public repository's `release` environment with
 a required reviewer and a deployment branch policy allowing only `main`. A maintainer must
 approve in the UI. Merely naming an environment in YAML does **not** configure its approval
