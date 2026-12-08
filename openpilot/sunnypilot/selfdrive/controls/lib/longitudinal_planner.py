@@ -14,7 +14,7 @@ from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import assist_safety  # device-patch sla-safety
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import assist_safety, shadow  # device-patch sla-safety
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.limit_freshness import FreshLimit  # device-patch sla-fresh
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
@@ -72,6 +72,8 @@ class LongitudinalPlannerSP:
     # device-patch sla-safety: isolate resolver/SLA failures; driver intent precedes automatic changes.
     cruise_target = assist_safety.update(self, sm, v_ego, a_ego, v_cruise, v_cruise_cluster, long_enabled, long_override)
 
+    shadow.observe(self, sm, v_ego, a_ego, v_cruise, v_cruise_cluster, long_enabled, long_override)  # device-patch sla-shadow
+
     # Curve-aware longitudinal: feedforward profile, with the reactive lateral-load governor folded in as a
     # tighter speed cap (whichever wants the lower speed). Both return UNSET when not constraining.
     curve_v, curve_a = self.scc.curve.output_v_target, self.scc.curve.output_a_target
@@ -90,6 +92,7 @@ class LongitudinalPlannerSP:
 
     self.source = min(targets, key=lambda k: targets[k][0])
     self.output_v_target, self.output_a_target = targets[self.source]
+    shadow.arbitrate(self, targets)  # device-patch sla-shadow: replay the minimum without changing controls
 
     # A source wins on the lowest SPEED target, but the a_target we hand back is assigned straight into the
     # planner's `a_desired` - its acceleration continuity state, which seeds the MPC's initial state and is
@@ -188,6 +191,7 @@ class LongitudinalPlannerSP:
     assist.active = self.sla.is_active
     assist.vTarget = float(getattr(self.sla, "reported_v_target", self.sla.output_v_target))  # device-patch sla-safety
     assist.aTarget = float(self.sla.output_a_target)
+    shadow.publish(self, assist)  # device-patch sla-shadow: publication faults cannot escape
 
     # E2E Alerts
     e2eAlerts = longitudinalPlanSP.e2eAlerts

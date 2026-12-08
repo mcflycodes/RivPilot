@@ -309,6 +309,47 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
       active @2 :Bool;
       vTarget @3 :Float32;
       aTarget @4 :Float32;
+      shadow @5 :ShadowDecision; # device-patch sla-shadow: append-only telemetry, never a control input
+
+      struct ShadowDecision {
+        version @0 :UInt8; # 0: absent in older logs; 1: this contract
+        valid @1 :Bool;
+        supported @2 :Bool;
+        vTarget @3 :Float32; # m/s, hypothetical planner target with Assist selected
+        fresh @4 :Bool; # resolver's current candidate has a usable envelope now
+        solutionExpiryMonoTime @5 :UInt64; # last received map producer expiry, ns; 0 if unavailable
+        graceDeadlineMonoTime @6 :UInt64; # fixed loss-grace deadline, ns; 0 outside grace
+        mayRaise @7 :Bool;
+        appliedLimit @8 :Float32; # m/s; 0 when none
+        appliedSource @9 :Source;
+        lossGrace @10 :Bool;
+        lossCap @11 :Bool;
+        cappedValue @12 :Float32; # m/s, min(selection, retained target); 0 without retention
+        manualLock @13 :Bool;
+        intent @14 :Intent;
+        candidateLimit @15 :Float32; # m/s
+        candidateSource @16 :Source;
+        holdProgress @17 :Float32; # seconds, clamped to [0, 2]
+        fault @18 :Bool;
+        state @19 :AssistState;
+        slaTarget @20 :Float32; # m/s, C8 cruise source before independent lowering controllers
+        faultReason @21 :FaultReason;
+        enum FaultReason {
+          none @0;
+          realC8 @1;
+          shadowC8 @2;
+          computation @3;
+          resyncing @4;
+        }
+
+        enum Intent {
+          none @0;
+          engagementIgnored @1;
+          resumeIgnored @2;
+          buttonOverride @3;
+          selectionOverride @4;
+        }
+      }
     }
 
     enum Source {
