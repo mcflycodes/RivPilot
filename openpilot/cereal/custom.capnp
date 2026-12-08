@@ -339,6 +339,7 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
           realC8 @1;
           shadowC8 @2;
           computation @3;
+          resyncing @4;
         }
 
         enum Intent {

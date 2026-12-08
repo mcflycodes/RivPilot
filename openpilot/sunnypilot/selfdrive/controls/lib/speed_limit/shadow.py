@@ -87,7 +87,8 @@ def observe(planner, sm, v_ego, a_ego, selection, cluster, engaged, override):
       planner.sla_shadow_sample = {"version": 1, "valid": True, "supported": False, "vTarget": selection, "slaTarget": selection}
       return
     # A real fault resets C8 qualification, even when disabled-mode recovery clears faulted.
-    # Histories cannot be inferred equal from matching targets. Disengagement resets both.
+    # Histories cannot be inferred equal from matching targets. Disengagement clears terminal state,
+    # but the real candidate hold survives: a rebuilt observer must qualify independently.
     if getattr(planner, "sla_update_faulted", False):
       planner.sla_shadow_desynced = True
       planner.sla_shadow_desync_reason = "realC8"
@@ -101,6 +102,7 @@ def observe(planner, sm, v_ego, a_ego, selection, cluster, engaged, override):
                                      "faultReason": planner.sla_shadow_desync_reason}
         return  # A missed frame may contain a driver action; never claim reconstructed history is valid.
       planner.sla_shadow_desynced = False
+      planner.sla_shadow_resyncing = True
       planner.__dict__.pop("sla_shadow", None)
     if not hasattr(planner, "sla_shadow"):
       planner.sla_shadow = Shadow(planner.sla)
@@ -110,6 +112,21 @@ def observe(planner, sm, v_ego, a_ego, selection, cluster, engaged, override):
       planner.sla_shadow_desynced = True
       planner.sla_shadow_desync_reason = "shadowC8"
       planner.sla_shadow_sample["faultReason"] = "shadowC8"
+    elif getattr(planner, "sla_shadow_resyncing", False):
+      fresh = planner.sla_shadow.fresh_limit
+      # A qualified active map overwrites the retained target. Car limits only tighten an
+      # unknown earlier cap, so their hold alone cannot establish equivalent history.
+      ready = (fresh.applied is not None and fresh.may_raise and fresh.deadline is None
+               and planner.sla_shadow.sla.is_active and selection > 0. and fresh.manual_since is None)
+      if fresh.manual_since is not None:
+        # An action before convergence can refer to a pre-reset last_current value. Retry
+        # only after disengagement clears that lock, rather than guessing its re-arm rule.
+        planner.sla_shadow_desynced = True
+        planner.sla_shadow_desync_reason = "resyncing"
+      if ready:
+        planner.sla_shadow_resyncing = False
+      else:
+        planner.sla_shadow_sample.update(valid=False, fault=True, faultReason="resyncing")
   except Exception as error:
     planner.sla_shadow_sample = {"version": 1, "valid": False, "fault": True, "faultReason": "computation"}
     planner.sla_shadow_desynced = True

@@ -172,17 +172,23 @@ The new nested struct has the following ordinals (speeds in m/s, durations in se
 | fault | 18 | Internal telemetry or contained C8 input/decision fault; valid is false. |
 | state | 19 | Hypothetical AssistState, using the existing enum. |
 | slaTarget | 20 | C8 cruise source before independent lowering controllers, including driver priority and the ceiling. |
-| faultReason | 21 | Desynchronization cause: none=0, realC8=1, shadowC8=2, computation=3. |
+| faultReason | 21 | Desynchronization cause: none=0, realC8=1, shadowC8=2, computation=3, resyncing=4. |
 
 For unsupported configurations, only version, valid, supported, vTarget and slaTarget are populated;
 other fields use schema defaults. A computation or publication error emits version=1,
 valid=false and fault=true where the writer remains usable. The rest of the plan and its
 control target are preserved. Errors are rate-limited in logs. After a real C8 fault, a contained shadow C8 fault, or an unexpected computation failure,
-observational history remains invalid until a healthy disengaged frame. A real fault resets
+observational history remains invalid until a healthy disengaged frame rebuilds the observer,
+then stays invalid with reason `resyncing` until its own map hold completes and Assist is active. A real fault resets
 qualification even in Warning mode; matching targets later does not prove equal timers or
-manual locks. The fault reason stays latched throughout this interval. A missed frame could
-also have contained a driver action. The observer then
-restarts and requalifies from new observations. A publication-only failure leaves its
+manual locks. The original fault reason stays latched until that rebuild, then changes to
+`resyncing`. A missed frame could
+also have contained a driver action. The real candidate hold survives disengagement; rebuilding
+the observer loses that history, so disengagement alone does not establish convergence.
+Recovery requires a positive cruise selection and a qualified active map limit, which replaces
+the retained target. A car limit only tightens a potentially earlier cap and cannot establish
+convergence by itself. A manual action during resynchronization defers recovery to another
+healthy disengagement and qualification, because its re-arm rule may depend on pre-reset history. A publication-only failure leaves its
 completed decision history intact. A contained C8 failure may retain its own safe
 cap, but consumers must disregard its shadow target while valid=false.
 

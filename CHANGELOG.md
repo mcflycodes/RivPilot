@@ -5,7 +5,8 @@
 - Record isolated, nonacting C8 Assist decisions in every mode, with versioned freshness,
   hold, loss-cap, driver-intent and fault telemetry for Warning-mode drive evaluation.
   After a real or shadow C8 fault, mark the shadow invalid until healthy disengagement
-  resets its history; log the desynchronization reason without changing control targets.
+  rebuilds its history, then wait for qualified map authority before marking it valid;
+  log the desynchronization reason without changing control targets.
 
 - Preserve SLA overrides during engagement and pending-limit holds, including Rivian wheel
   actions at set-speed bounds and stalk set changes while cruising; only a new post-action limit can re-arm.

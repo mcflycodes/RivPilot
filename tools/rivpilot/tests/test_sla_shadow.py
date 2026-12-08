@@ -258,10 +258,112 @@ class TestShadow(unittest.TestCase):
         r.sla.is_metric = True
         r.drive(DT_MDL, 50, engaged=False)
         self.assertEqual(r.planner.sla_shadow.sla.is_metric, r.sla.is_metric)
-        self.assertTrue(r.planner.sla_shadow_sample["valid"])
+        self.assertFalse(r.planner.sla_shadow_sample["valid"])
+        self.assertEqual(r.planner.sla_shadow_sample["faultReason"], "resyncing")
         r.drive(STEP, 50)
+        self.assertTrue(r.planner.sla_shadow_sample["valid"])
         self.assertAlmostEqual(r.planner.sla_shadow_sample["vTarget"] / MPH, min(85, limit * 1.15))
         r.doCleanups()
+
+  def test_reengagement_resync_framewise(self):
+    def replay(mode, scenario, reference=False):
+      r = self.rig(mode)
+      rows = []
+
+      def limit(value):
+        r.sm["liveMapDataSP"].speedLimit = value * MPH
+
+      def step(count, selection=None, engaged=True):
+        for i in range(count):
+          actual = r.drive(DT_MDL, 50, selection if i == 0 else None, engaged=engaged)[1]
+          rows.append((actual, dict(r.planner.sla_shadow_sample)))
+
+      def fault(count):
+        if scenario == "shadow_only" and reference:
+          step(count)
+        else:
+          target = r.planner.sla_shadow.sla if scenario == "shadow_only" else r.planner.resolver
+          with mock.patch.object(target, "update", side_effect=RuntimeError("resync regression")):
+            step(count)
+
+      limit(55 if scenario == "hold" else 75)
+      step(1, 68., engaged=False)
+      step(80)
+      if scenario == "hold":
+        limit(75)
+        step(20)
+      if scenario == "manual_lock":
+        step(1, 30.)
+        step(10)
+      fault(1 if scenario == "shadow_only" else 10)
+      if scenario == "repeated":
+        step(20)
+        fault(3)
+      step(100)
+      step(1, engaged=False)
+      reset = len(rows) - 1
+      step(100)
+      limit(45)
+      step(80)
+      r.doCleanups()
+      return rows, reset
+
+    for scenario in ("hold", "manual_lock", "repeated", "shadow_only", "applied"):
+      actual, reset = replay(Mode.assist, scenario, reference=True)
+      for mode in Mode:
+        rows, other_reset = replay(mode, scenario)
+        self.assertEqual(reset, other_reset)
+        for i, ((target, _), (_, sample)) in enumerate(zip(actual, rows, strict=True)):
+          if sample["valid"]:
+            self.assertAlmostEqual(sample["vTarget"] / MPH, target, places=7, msg=(scenario, mode, i))
+          if reset <= i < reset + 40:
+            self.assertFalse(sample["valid"], (scenario, mode, i))
+            self.assertEqual(sample["faultReason"], "resyncing")
+            self.assertTrue(sample["fault"])
+        self.assertTrue(rows[reset + 60][1]["valid"], (scenario, mode))
+        message = custom.LongitudinalPlanSP.new_message()
+        shadow.publish(SimpleNamespace(sla_shadow_sample=rows[reset][1]), message.speedLimit.assist)
+        self.assertEqual(str(message.speedLimit.assist.shadow.faultReason), "resyncing")
+
+  def test_resync_needs_map_authority_and_uninterrupted_driver_history(self):
+    r = self.rig()
+    r.sm["liveMapDataSP"].speedLimit = 45 * MPH
+    r.drive(STEP, 50, 68.)
+    with mock.patch.object(r.planner.resolver, "update", side_effect=RuntimeError("reset")):
+      r.drive(DT_MDL, 50)
+    r.drive(DT_MDL, 50, engaged=False)
+    r.sm["liveMapDataSP"].speedLimit = 0.
+    r.sla.params.put("SpeedLimitPolicy", int(Policy.combined))
+    r.planner.resolver.policy = int(Policy.combined)
+    r.sm["carStateSP"].speedLimit = 65 * MPH
+    r.drive(STEP, 50)
+    self.assertFalse(r.planner.sla_shadow_sample["valid"])
+    self.assertEqual(r.planner.sla_shadow_sample["faultReason"], "resyncing")
+    self.assertEqual(r.planner.sla_shadow_sample["appliedSource"], 1)
+    r.sm["carStateSP"].speedLimit = 0.
+    r.sm["liveMapDataSP"].speedLimit = 75 * MPH
+    update = r.planner.update_targets
+    with mock.patch.object(r.planner, "update_targets", side_effect=lambda sm, v, a, _cruise: update(sm, v, a, 0.)):
+      r.drive(STEP, 50)
+    self.assertFalse(r.planner.sla_shadow_sample["valid"])
+    r.drive(DT_MDL, 50, 30.)  # Manual action before convergence cannot borrow pre-reset history.
+    r.drive(STEP, 50)
+    self.assertFalse(r.planner.sla_shadow_sample["valid"])
+    self.assertEqual(r.planner.sla_shadow_sample["faultReason"], "resyncing")
+    r.drive(DT_MDL, 50, engaged=False)
+    for _ in range(35):
+      r.drive(DT_MDL, 50)
+      self.assertFalse(r.planner.sla_shadow_sample["valid"])
+    r.drive(STEP, 50)
+    self.assertTrue(r.planner.sla_shadow_sample["valid"])
+    self.assertAlmostEqual(r.planner.sla_shadow_sample["vTarget"] / MPH, 85.)
+    with mock.patch.object(r.planner.resolver, "update", side_effect=RuntimeError("again")):
+      r.drive(DT_MDL, 50)
+    r.drive(STEP, 50, engaged=False)
+    r.drive(DT_MDL, 50)
+    self.assertFalse(r.planner.sla_shadow_sample["valid"])  # Hold complete offroad, engagement guard still active.
+    r.drive(STEP, 50)
+    self.assertTrue(r.planner.sla_shadow_sample["valid"])
 
   def test_publish_only_changes_shadow(self):
     plan = custom.LongitudinalPlanSP.new_message()
