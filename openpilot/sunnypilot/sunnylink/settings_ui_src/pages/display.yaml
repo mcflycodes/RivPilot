@@ -168,7 +168,7 @@ sections:
       itself, and are not available on the comma 4.
     options:
     - value: 0
-      label: AdventurePilot
+      label: RivPilot
     - value: 1
       label: sunnypilot
     - value: 2
