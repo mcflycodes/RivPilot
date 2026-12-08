@@ -81,6 +81,8 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override, now=
       fresh.faulted = False
     sla.output_v_target = min(target_ceiling(), finite(sla.output_v_target)) if sla.is_active else 255.
     target = fresh.cruise_target(sla, selection)
+    if sla.is_active and fresh.notify_loss():
+      planner.events_sp.add(custom.OnroadEventSP.EventName.speedLimitDataLost)
     if sla.is_active and fresh.applied is None:
       sla.reported_v_target = target  # Publish the effective target without altering source arbitration.
     else:

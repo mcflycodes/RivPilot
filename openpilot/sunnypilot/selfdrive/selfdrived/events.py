@@ -8,6 +8,7 @@ import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log, custom
 from opendbc.car.structs import car
 from openpilot.common.constants import CV
+from openpilot.common.params import Params
 from openpilot.sunnypilot.selfdrive.selfdrived.events_base import EventsBase, Priority, ET, Alert, \
   NoEntryAlert, EmptyAlert, ImmediateDisableAlert, EngagementAlert, AlertCallbackType, wrong_car_mode_alert
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import PCM_LONG_REQUIRED_MAX_SET_SPEED, CONFIRM_SPEED_THRESHOLD
@@ -36,6 +37,16 @@ def speed_limit_adjust_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.
     "",
     AlertStatus.normal, AlertSize.small,
     Priority.LOW, VisualAlert.none, AudibleAlert.none, 4.)
+
+
+def speed_limit_data_lost_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  target = sm['longitudinalPlanSP'].speedLimit.assist.heldTarget
+  speed = round(target * (CV.MS_TO_KPH if metric else CV.MS_TO_MPH))
+  chime = Params().get("SpeedLimitAssistLossChime", return_default=True)
+  return Alert(
+    f'Speed limit data lost, holding {speed} {"km/h" if metric else "mph"}',
+    "", AlertStatus.normal, AlertSize.small, Priority.LOW, VisualAlert.none,
+    AudibleAlertSP.promptSingleLow if chime else AudibleAlert.none, 4.)
 
 
 def speed_limit_pre_active_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
@@ -215,6 +226,10 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       "",
       AlertStatus.normal, AlertSize.small,
       Priority.LOW, VisualAlert.none, AudibleAlertSP.promptSingleHigh, 5.),
+  },
+
+  EventNameSP.speedLimitDataLost: {
+    ET.WARNING: speed_limit_data_lost_alert,
   },
 
   EventNameSP.speedLimitChanged: {

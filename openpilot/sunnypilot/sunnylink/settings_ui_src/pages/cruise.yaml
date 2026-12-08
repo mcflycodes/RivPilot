@@ -226,6 +226,12 @@ sections:
         label: Combined
       enablement:
       - $ref: '#/macros/offroad'
+    - key: SpeedLimitAssistLossChime
+      widget: toggle
+      title: Speed Limit Data Loss Chime
+      description: Play a gentle chime when speed limit data is lost. The holding-speed alert always appears.
+      enablement:
+      - $ref: '#/macros/offroad'
     - key: SpeedLimitOffsetType
       widget: multiple_button
       title: Speed Limit Offset Type

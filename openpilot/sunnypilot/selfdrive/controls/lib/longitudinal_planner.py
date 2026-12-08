@@ -191,6 +191,7 @@ class LongitudinalPlannerSP:
     assist.active = bool(self.sla.is_active)
     assist.vTarget = float(getattr(self.sla, "reported_v_target", self.sla.output_v_target))  # device-patch sla-safety
     assist.aTarget = float(self.sla.output_a_target)
+    assist.heldTarget = float(self.fresh_limit.last_target or 0.) if self.sla.is_active and self.fresh_limit.applied is None else 0.
     shadow.publish(self, assist)  # device-patch sla-shadow: publication faults cannot escape
 
     # E2E Alerts

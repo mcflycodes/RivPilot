@@ -9,6 +9,7 @@ from collections.abc import Callable
 from enum import IntEnum
 from itertools import product
 from pathlib import Path
+from typing import Any
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -52,7 +53,7 @@ def test_schema_assist_eligibility_by_brand_and_capabilities():
   items = sla_items()
   assert {i["key"]: i.get("enablement") for i in items} == {
     key: [{"type": "offroad_only"}]
-    for key in ("SpeedLimitMode", "SpeedLimitPolicy", "SpeedLimitOffsetType", "SpeedLimitValueOffset")
+    for key in ("SpeedLimitMode", "SpeedLimitPolicy", "SpeedLimitOffsetType", "SpeedLimitValueOffset", "SpeedLimitAssistLossChime")
   }
   item = next(i for i in items if i["key"] == "SpeedLimitMode")
   assert item["options"][3]["enablement"] == [
@@ -75,9 +76,9 @@ def test_schema_assist_eligibility_by_brand_and_capabilities():
 
 def load_panel(state):
   tree = ast.parse(PANEL.read_text())
-  classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+  classes: list[ast.stmt] = [node for node in tree.body if isinstance(node, ast.ClassDef)]
   widget = type("Widget", (), {"_update_state": lambda self: None})
-  namespace = {"Widget": widget, "IntEnum": IntEnum, "Callable": Callable, "ui_state": state,
+  namespace: dict[str, Any] = {"Widget": widget, "IntEnum": IntEnum, "Callable": Callable, "ui_state": state,
                    "SpeedLimitMode": Mode, "SpeedLimitOffsetType": OffsetType}
   exec(compile(ast.Module(body=classes, type_ignores=[]), str(PANEL), "exec"), namespace)
   panel = namespace["SpeedLimitSettingsLayout"].__new__(namespace["SpeedLimitSettingsLayout"])
@@ -107,3 +108,29 @@ def test_tici_missing_car_params_disables_assist_without_rewriting_selection():
     panel._update_state()
     assert params.get("SpeedLimitMode") == int(Mode.assist)
     panel._speed_limit_mode.action_item.set_enabled_buttons.assert_called_once_with({0, 1, 2})
+
+
+def test_loss_chime_is_registered_default_on_and_in_sunnylink_key_set():
+  from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import collect_all_keys
+  from tools.rivpilot.tests.host_env import _key_table
+  assert _key_table()[b'SpeedLimitAssistLossChime'] == ('BOOL', b'1')
+  key_line = next(line for line in (ROOT / 'openpilot/common/params_keys.h').read_text().splitlines() if '"SpeedLimitAssistLossChime"' in line)
+  assert 'PERSISTENT | BACKUP' in key_line
+  assert 'SpeedLimitAssistLossChime' in collect_all_keys(json.loads(SCHEMA.read_text()))
+  item = next(i for i in sla_items() if i['key'] == 'SpeedLimitAssistLossChime')
+  assert item['widget'] == 'toggle'
+  assert item['enablement'] == [{'type': 'offroad_only'}]
+
+
+def test_tici_loss_chime_uses_existing_persistent_toggle():
+  panel = load_panel(SimpleNamespace())
+  toggle = Mock(return_value=object())
+  namespace = panel._initialize_items.__globals__
+  namespace.update(tr=lambda value: value, SPEED_LIMIT_MODE_BUTTONS=[], SPEED_LIMIT_OFFSET_TYPE_BUTTONS=[],
+                   multiple_button_item_sp=Mock(), simple_button_item_sp=Mock(), option_item_sp=Mock(),
+                   LineSeparatorSP=Mock(), toggle_item_sp=toggle)
+  items = panel._initialize_items()
+  toggle.assert_called_once()
+  assert toggle.call_args.kwargs['param'] == 'SpeedLimitAssistLossChime'
+  assert toggle.call_args.kwargs['title']() == 'Speed Limit Data Loss Chime'
+  assert toggle.return_value in items

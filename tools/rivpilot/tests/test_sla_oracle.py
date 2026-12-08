@@ -12,8 +12,7 @@ Every frame checks:
 - P7: qualified, unblocked map limits apply with the 85 mph car ceiling; car evidence can
   only tighten the previous target and selection.
 - P8: the target cannot exceed the car/model ceiling or a higher explicit driver selection.
-- P10: after grace, a 0.5 m/s/s downward ramp reaches min(selection, last authorized target);
-  the cap persists without timeout. A stall contributes at most 50 ms of ramp per update.
+- P10: after grace, the last authorized target persists unchanged; stored selection is not an override.
 - P9: bridge payload, generation, validity and expiry match the independently dated input.
 
 Source selection uses valid, fresh envelopes, including producer expiry, before map priority.
@@ -50,7 +49,7 @@ MESSAGE_WINDOW = 1.5  # s a limit message counts after receipt (an availability 
 GPS_WINDOW = 3.0  # s the planner's GPS message counts after receipt
 BRIDGE_WINDOW = 2.5  # s a solution's dated age may be at the publish that carries it: its expiry is the dated time plus this
 BRIDGE_PERIOD = 1.0  # s between bridge observations: the planner rig's messages stand for a generation dated one period back
-BUDGET = BRIDGE_WINDOW + GRACE  # s end to end, from the native write to the last frame before the downward loss ramp
+BUDGET = BRIDGE_WINDOW + GRACE  # s end to end, from the native write to the last frame authorizing a new raise
 SLA_GUARD = 0.5  # s SLA waits after engagement before activating (upstream DISABLED_GUARD_PERIOD)
 OFFSET = 1.15
 VALUES = (25., 35., 45., 55., 65., 75., 85.)  # mph; 1.15 x none of these is one of SELECTIONS
@@ -163,9 +162,7 @@ class Oracle:
         retained = offered if evidence[1][0] == LimitSource.map else min(f.selection, offered, retained if retained is not None else f.selection)
       expired = evidence is not None and f.now - evidence[0] > GRACE + 1e-9
       if expired and retained is not None:
-        dt = min(0.05, max(0., f.now - frames[i - 1].now)) if i else 0.
-        retained = max(min(f.selection, retained), retained - 0.5 * dt / MPH)
-        test.assertAlmostEqual(f.target, retained, delta=EPS, msg=f"P10 gradual loss cap: {where}")
+        test.assertAlmostEqual(f.target, retained, delta=EPS, msg=f"P10 held target: {where}")
       elif qualifies and f.now - engaged_at >= SLA_GUARD + 2 * DT_MDL and retained is not None:
         test.assertAlmostEqual(f.target, retained, delta=EPS, msg=f"P7 qualified: {where}")
       test.assertLessEqual(f.target, max(85., f.selection) + EPS, f"P8 car/model ceiling: {where}")
@@ -451,7 +448,7 @@ class TestScriptedRows(unittest.TestCase):
       expected = min(85., limit * (1. + offset / 100.)) if assist else selection
       self.assertAlmostEqual(r.run(100, limit)[-1], expected, delta=EPS)
       self.assertEqual(r.run(1, limit, forced=True), [0.])
-      cap = min(selection, expected)
+      cap = expected
       self.assertAlmostEqual(r.run(1400, limit, valid=False)[-1], cap, delta=EPS)
       manual = 30. if selection != 30. else 31.
       self.assertEqual(r.run(1, limit, valid=False, selection=manual), [manual])
@@ -461,7 +458,7 @@ class TestScriptedRows(unittest.TestCase):
     for selection in (30., 60.):
       r = self.planner()
       self.assertEqual(r.run(100, 45, selection=selection)[-1], 51.75)
-      cap = min(selection, 51.75)
+      cap = 51.75
       for frame, target in enumerate(r.run(2400, 45, valid=False)[500:]):
         self.assertEqual(target, cap, f"loss frame {frame}")
       self.assertEqual(r.run(1, 45, valid=False, forced=True), [0.])
@@ -470,7 +467,7 @@ class TestScriptedRows(unittest.TestCase):
         targets = r.run(41, limit, every=1)
         self.assertEqual(targets[:40], [cap] * 40)
         self.assertAlmostEqual(targets[-1], min(85., limit * OFFSET), delta=EPS)
-        cap = round(min(selection, 85., limit * OFFSET), 2)
+        cap = round(min(85., limit * OFFSET), 2)
         self.assertEqual(r.run(1400, limit, valid=False)[-1], cap)
       r.oracle.check(self, f"loss owner selection {selection}")
 
@@ -541,11 +538,12 @@ class TestScriptedRows(unittest.TestCase):
     for _cycle in range(30):
       targets += r.run(30, 75, valid=False, every=1)
       targets += r.run(1, 75, every=1)
-    self.assertLess(targets[40], 85.)
-    self.assertEqual(targets[-1], 68., "one-frame recoveries chained the grace")
+    self.assertEqual(targets[40], 85.)
+    self.assertEqual(targets[-1], 85.)
+    self.assertFalse(r.planner.fresh_limit.may_raise, "one-frame recoveries chained the grace")
     self.assertEqual(min(targets[:40]), 85.0)
     targets = r.run(45, 75, every=1)  # the last cycle's one valid frame began this hold
-    self.assertEqual(targets[:39], [68.] * 39)
+    self.assertEqual(targets[:39], [85.] * 39)
     self.assertAlmostEqual(targets[39], 85.0, delta=EPS, msg="a full hold did not re-apply the limit")
     r.oracle.check(self, "grace_chain")
 
@@ -631,8 +629,8 @@ class TestScriptedRows(unittest.TestCase):
     r.bridge_publish()  # the last publish, a frame inside the bridge's window
     r.step()
     self.assertTrue(r.published[-1][1].valid)
-    targets = [(r.now - written, r.run(1, None, bridge_every=None)[-1]) for _ in range(120)]
-    raised = [age for age, t in targets if t >= 85. - 0.01]
+    targets = [(r.now - written, r.run(1, None, bridge_every=None)[-1], r.planner.fresh_limit.may_raise) for _ in range(120)]
+    raised = [age for age, _target, authority in targets if authority]
     self.assertGreaterEqual(raised[-1], BUDGET - 4 * DT_MDL, "the case did not reach the edge of the budget")
     self.assertLessEqual(raised[-1], BUDGET)
     r.oracle.check(self, "layered_age")
@@ -659,8 +657,8 @@ class TestScriptedRows(unittest.TestCase):
         r.bridge_publish(delay)  # the last publish, a frame inside the window, delivered late
         r.step()
         self.assertTrue(r.published[-1][1].valid)
-        targets = [(r.now - written, r.run(1, None, bridge_every=None)[-1]) for _ in range(120)]
-        raised = [age for age, t in targets if t >= 85. - 0.01]
+        targets = [(r.now - written, r.run(1, None, bridge_every=None)[-1], r.planner.fresh_limit.may_raise) for _ in range(120)]
+        raised = [age for age, _target, authority in targets if authority]
         self.assertGreaterEqual(raised[-1], BUDGET - 4 * DT_MDL, "the case did not reach the edge of the budget")
         self.assertLessEqual(raised[-1], BUDGET, "a late delivery extended the raise past the budget")
         r.oracle.check(self, f"delivery_delay {delay}")
@@ -671,7 +669,7 @@ class TestScriptedRows(unittest.TestCase):
     generation be: an 8 s old payload goes out invalid with no expiry, the new value follows next tick."""
     r = self.bridge()
     self.assertAlmostEqual(r.run(100, 85, selection=30.)[-1], 85.0, delta=EPS)
-    self.assertEqual(r.run(1400, None)[-1], 30.)  # stalled 8 s: expired, past the grace
+    self.assertEqual(r.run(160, None)[-1], 85.)  # stalled 8 s: expired, past the grace
     real_read = solution_freshness.read_solution
     def rename_after_read(params):
       result = real_read(params)
@@ -684,7 +682,7 @@ class TestScriptedRows(unittest.TestCase):
     self.assertAlmostEqual(message.liveMapDataSP.speedLimit / MPH, 85., delta=EPS, msg="the payload is the file that was read")
     self.assertFalse(message.valid, "an 8 s old payload certified by the new file's identity")
     self.assertEqual(message.liveMapDataSP.solutionExpiryMonoTime, 0)
-    self.assertEqual(max(r.run(30, None)), 30.)
+    self.assertEqual(max(r.run(30, None)), 85.)
     self.assertAlmostEqual(r.run(60, 25)[-1], 28.75, delta=EPS, msg="the 25 written during the publish follows after its hold")
     # the same rename landing while the solution is still fresh: the old payload goes out with its own expiry
     r.write(85)
@@ -701,7 +699,7 @@ class TestScriptedRows(unittest.TestCase):
     freshness cannot be borrowed."""
     r = self.bridge()
     self.assertAlmostEqual(r.run(100, 85, selection=30.)[-1], 85.0, delta=EPS)
-    self.assertEqual(r.run(1400, None)[-1], 30.)
+    self.assertEqual(r.run(160, None)[-1], 85.)
     real_open = os.open
     path = r.bridge.mem_params.get_param_path("MapSpeedLimit")
     def rename_after_open(name, flags, *args, **kwargs):

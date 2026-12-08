@@ -37,13 +37,11 @@ expired, a different value arriving) SLA keeps it until a fixed deadline, GRACE 
 was current with its hold complete, never raising it. Nothing moves that deadline: a frame or two of
 the old value coming back does not renew it (that would chain through unqualified recoveries), only a
 candidate that completes a full HOLD replaces the applied limit, deadline and all; past the deadline SLA
-has no current limit. cruise_target then ramps downward at 0.5 m/s per second toward
-min(selection, last applied target), capped at one model frame per update even after a stall.
-The owner approved this gradual transition on 2026-12-08 to avoid abrupt fallback steps. It never
-raises during loss; staying above the selection while decaying is not new map authority. It retains the cap until
-a qualified map limit replaces it, a driver change clears it, or disengagement clears it. A qualified
-car limit can only tighten this cap. The returning limit still waits a full hold. The deadline is on the monotonic clock, so a process stall
-or a parked car uses it up.
+has no current limit. cruise_target holds the last applied target unchanged until a qualified map
+limit replaces it, a driver speed choice clears it, or disengagement/disable clears it. Stored selections
+are not new driver choices. Car qualification remains lowering-only. Other planner constraints and
+forced slowdown still win. A sustained loss beyond GRACE triggers one notification. Short outages
+that recover before GRACE stay silent, including while the returning candidate finishes its hold.
 
 While longitudinal control is off nothing is applied or held, whatever happened before: the off path
 is terminal for the applied limit, its target and may_raise. The candidate keeps being observed, so
@@ -61,14 +59,14 @@ slowdown (v_cruise 0), the driver's set-speed changes and disengagement act on t
 outside this module (the set-speed change in SLA's own state machine, device-patch sla-manual).
 
 End-to-end age budget (the one budget, solution_freshness.END_TO_END_BUDGET, for the age of the
-originating solution authorizing a new raise (a downward loss ramp or cap can persist),
+originating solution authorizing a new raise (an unchanged held target can persist),
 whatever the delivery delay):
   bridge   MAX_SOLUTION_AGE  2.5 s  the solution's expiry, dated at the bridge, carried in the message
                                     and enforced here on the same monotonic clock
   planner  GRACE             2.0 s  the applied limit kept after the last frame it counted, which is
                                     at or before the expiry
                              4.5 s  every bound inclusive on one clock; a target can show on a frame
-                                    exactly at the sum and starts its loss ramp on the next
+                                    exactly at the sum; thereafter only unchanged target retention is permitted
 MAX_MESSAGE_AGE (1.5 s of receipt age) is ANDed with the expiry as an availability condition and adds
 nothing to the budget. The planner's frames are DT_MDL (50 ms) apart, so the first frame without the
 limit comes up to one frame after the last with it; the deadline counts from the last frame with it,
@@ -78,7 +76,6 @@ import time
 import math
 
 from openpilot.cereal import custom
-from openpilot.common.realtime import DT_MDL
 
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
 
@@ -89,7 +86,6 @@ MAX_GPS_AGE = 3.  # s the planner's GPS message counts: gpsLocation is published
 HOLD = 2.  # s the same (source, value) must be current without a break before SLA is given it
 ENGAGEMENT_IS_SPEED_CHOICE = False  # Coordinator default: tap/Resume engage; wheel/set while cruising choose speed.
 GRACE = 2.  # s SLA keeps the applied limit after the last frame it was current, a fixed deadline
-LOSS_DECEL = 0.5  # m/s per second: approach the lowering-only loss cap without a target step
 
 
 def message_is_live(sm, service, now: float, max_age: float = MAX_MESSAGE_AGE) -> bool:
@@ -152,7 +148,8 @@ class FreshLimit:
     self.may_raise = False
     self.faulted = False
     self.last_target: float | None = None
-    self.target_updated_at: float | None = None
+    self.last_fresh_seen: float | None = None
+    self.loss_notified = False
     self.selection_prev = None
     self.manual_since = None
     self.manual_value = None
@@ -176,14 +173,18 @@ class FreshLimit:
     self.observed_at = now  # Read-only shadow provenance; the live decision still uses its original clock read.
     current_limit = current_speed_limit(sm, resolver, now)
     current = (getattr(resolver, "source", None), current_limit) if current_limit > 0. else None
+    if current is not None:
+      self.last_fresh_seen = now
     if current != self.candidate:
       self.candidate, self.candidate_since = current, now
     held = current is not None and self.candidate_since is not None and now - self.candidate_since >= HOLD
     if not engaged:
       self.faulted = False
+      self.loss_notified = False
       self.last_target = None
       self.applied = self.deadline = None  # terminal: nothing applied or held outlives a disengagement
     elif held:
+      self.loss_notified = False
       self.applied, self.applied_seen, self.deadline = current, now, None
       self.speed_limit_final = float(getattr(resolver, "speed_limit_final_last", 0.))
       self.distance = float(getattr(resolver, "distance", 0.))
@@ -204,13 +205,11 @@ class FreshLimit:
 
     Map qualification replaces the cap. Car qualification can only tighten it, even when
     replacing a lost map limit. Inactive/disabled SLA clears it (manual changes win there).
-    After grace, approach min(selection, last target) at LOSS_DECEL. A scheduler stall
-    cannot accumulate a large step: at most one model frame of ramp is used per call.
+    After grace, hold the last applied target unchanged, regardless of the stored selection.
     A forced zero wins this frame without becoming the retained target.
     """
-    dt = 0. if self.target_updated_at is None or self.observed_at is None else min(DT_MDL, max(0., self.observed_at - self.target_updated_at))
-    self.target_updated_at = self.observed_at
     if not sla.is_active:
+      self.loss_notified = False
       if self.faulted and self.last_target is not None:
         return min(selection, self.last_target)
       self.last_target = None
@@ -223,10 +222,16 @@ class FreshLimit:
         return self.last_target
       self.last_target = min(selection, sla.output_v_target,
                              self.last_target if self.last_target is not None else selection)
-    elif self.last_target is not None:
-      cap = min(selection, self.last_target)
-      self.last_target = max(cap, self.last_target - LOSS_DECEL * dt)
     return self.last_target if self.last_target is not None else selection
+
+  def notify_loss(self) -> bool:
+    """One notification per sustained outage; a short gap followed by requalification is silent."""
+    if (self.applied is None and self.last_target is not None and not self.loss_notified
+        and self.candidate is None and self.last_fresh_seen is not None and self.observed_at is not None
+        and self.observed_at > self.last_fresh_seen + GRACE):
+      self.loss_notified = True
+      return True
+    return False
 
   def driver_override(self, sm, selection, engaged, now=None):
     """Block candidates present before the action, including unreleased ones and the guard."""

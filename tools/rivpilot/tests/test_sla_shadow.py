@@ -428,8 +428,8 @@ class TestShadow(unittest.TestCase):
 
   def test_schema_append_only_and_old_log_absence(self):
     schema = custom.LongitudinalPlanSP.SpeedLimit.Assist.schema
-    fields = ("state", "enabled", "active", "vTarget", "aTarget", "shadow")
-    self.assertEqual({name: f.proto.ordinal.explicit for name, f in schema.fields.items()}, dict(zip(fields, range(6), strict=True)))
+    fields = ("state", "enabled", "active", "vTarget", "aTarget", "shadow", "heldTarget")
+    self.assertEqual({name: f.proto.ordinal.explicit for name, f in schema.fields.items()}, dict(zip(fields, range(7), strict=True)))
     names = ("version", "valid", "supported", "vTarget", "fresh", "solutionExpiryMonoTime", "graceDeadlineMonoTime", "mayRaise", "appliedLimit",
              "appliedSource", "lossGrace", "lossCap", "cappedValue", "manualLock", "intent", "candidateLimit",
              "candidateSource", "holdProgress", "fault", "state", "slaTarget", "faultReason")

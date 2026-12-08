@@ -73,7 +73,7 @@ class Shadow:
       "appliedSource": int(fresh.applied[0]) if fresh.applied else 0,
       "lossGrace": fresh.deadline is not None and fresh.applied is not None,
       "lossCap": fresh.applied is None and fresh.last_target is not None,
-      "cappedValue": float(min(selection, fresh.last_target)) if fresh.last_target is not None else 0.,
+      "cappedValue": float(fresh.last_target) if fresh.last_target is not None else 0.,
       "manualLock": fresh.manual_since is not None, "intent": self.intent,
       "candidateLimit": float(candidate[1]) if candidate else 0., "candidateSource": int(candidate[0]) if candidate else 0,
       "holdProgress": float(min(HOLD, max(0., now - fresh.candidate_since))) if candidate and fresh.candidate_since is not None else 0.,
