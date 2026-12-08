@@ -76,7 +76,7 @@ accumulate while waiting for the one-second signal-off interval.
 
 At 25 m/s a stale 0.004 m^-1 straight-road command creates 2.5 m/s² discrepancy,
 2.2 m/s² above the recovery bound. Regression tests hold output disabled for this
-case even with a centerd position plan, then permit only a settled clean command.
+case even with a centered position plan, then permit only a settled clean command.
 Synthetic clean tap recovery occurs about one second after lamp expiry; a latched
 signal stays paused through a two-minute turn/wait test. Uncertain geometry can
 extend a pause indefinitely; no timeout bypasses it. Engagement remains enabled.

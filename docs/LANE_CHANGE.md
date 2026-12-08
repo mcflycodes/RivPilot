@@ -68,7 +68,7 @@ between **2.6 and 4.5 m**, and the vehicle inside the detected lane with the exi
 lane center, tightened further when necessary to preserve that vehicle margin.
 The steering command must agree with the detected lane curvature to within
 **0.3 m/s²** of lateral acceleration. This allows curved-road lane keeping while
-rejecting a stale command even when the position plan looks centerd. The actual
+rejecting a stale command even when the position plan looks centered. The actual
 lateral-maneuver command is checked when that test input is selected.
 
 A clean tap case recovers about one second after lamp expiry. A latched signal
