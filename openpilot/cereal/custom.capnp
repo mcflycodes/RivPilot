@@ -333,6 +333,13 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
         fault @18 :Bool;
         state @19 :AssistState;
         slaTarget @20 :Float32; # m/s, C8 cruise source before independent lowering controllers
+        faultReason @21 :FaultReason;
+        enum FaultReason {
+          none @0;
+          realC8 @1;
+          shadowC8 @2;
+          computation @3;
+        }
 
         enum Intent {
           none @0;

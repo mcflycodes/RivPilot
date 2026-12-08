@@ -96,13 +96,16 @@
     "tools/rivpilot/tests/test_sla_shadow.py::TestShadow::test_bad_publication_keeps_control_fields_and_marks_fault",
     "tools/rivpilot/tests/test_sla_shadow.py::TestShadow::test_computation_fault_does_not_change_control_or_settings",
     "tools/rivpilot/tests/test_sla_shadow.py::TestShadow::test_differential_pinned_main_targets",
+    "tools/rivpilot/tests/test_sla_shadow.py::TestShadow::test_hypothetical_planner_preserves_independent_lowering_sources",
     "tools/rivpilot/tests/test_sla_shadow.py::TestShadow::test_planner_publishes_shadow_every_frame_in_every_mode",
+    "tools/rivpilot/tests/test_sla_shadow.py::TestShadow::test_publish_only_changes_shadow",
+    "tools/rivpilot/tests/test_sla_shadow.py::TestShadow::test_real_fault_invalid_until_disengagement",
     "tools/rivpilot/tests/test_sla_shadow.py::TestShadow::test_schema_append_only_and_old_log_absence",
     "tools/rivpilot/tests/test_sla_shadow.py::TestShadow::test_shadow_equals_assist_on_identical_inputs_every_mode",
+    "tools/rivpilot/tests/test_sla_shadow.py::TestShadow::test_shadow_fault_log_context",
     "tools/rivpilot/tests/test_sla_shadow.py::TestShadow::test_shadow_reuses_control_timestamps_despite_processing_delay",
     "tools/rivpilot/tests/test_sla_shadow.py::TestShadow::test_unsupported_configuration_is_explicit_and_nonacting",
-    "tools/rivpilot/tests/test_sla_shadow.py::TestShadow::test_wire_fields_hold_grace_cap_and_intent",
-    "tools/rivpilot/tests/test_sla_shadow.py::TestShadow::test_hypothetical_planner_preserves_independent_lowering_sources"
+    "tools/rivpilot/tests/test_sla_shadow.py::TestShadow::test_wire_fields_hold_grace_cap_and_intent"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

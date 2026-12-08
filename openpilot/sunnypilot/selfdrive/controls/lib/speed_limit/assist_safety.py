@@ -51,6 +51,7 @@ def inactive(sla):
 
 def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override, now=None, intent_now=None):
   """One exception boundary around resolver, qualification, SLA and loss-cap application."""
+  planner.sla_update_faulted = False  # Per-frame observation, independent of control recovery state.
   selection = max(0., finite(v_cruise))
   previous = planner.fresh_limit.last_target
   try:
@@ -87,7 +88,8 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override, now=
     return min(target_ceiling(), target) if sla.is_active else target
   except Exception as error:
     # Never let a failed limit subsystem take MPC lead braking or DM slowdown out with plannerd.
-    log_exception(planner, "Speed Limit Assist failed closed", error)
+    planner.sla_update_faulted = True
+    log_exception(planner, getattr(planner, "sla_fault_context", "Speed Limit Assist failed closed"), error)
     inactive(planner.sla)
     planner.fresh_limit.last_target = previous
     planner.fresh_limit.faulted = True

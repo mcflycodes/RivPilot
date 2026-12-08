@@ -4,10 +4,12 @@
 
 - Record isolated, nonacting C8 Assist decisions in every mode, with versioned freshness,
   hold, loss-cap, driver-intent and fault telemetry for Warning-mode drive evaluation.
+  After a real or shadow C8 fault, mark the shadow invalid until healthy disengagement
+  resets its history; log the desynchronization reason without changing control targets.
 
 - Preserve SLA overrides during engagement and pending-limit holds, including Rivian wheel
   actions at set-speed bounds and stalk set changes while cruising; only a new post-action limit can re-arm.
-- Treat engaging taps, delayed Resume restoration and disengaged selection drift as engagement,
+- Treat engaging taps, Resume engagement and disengaged selection drift as engagement,
   not manual overrides. Rate-limit repeated fault tracebacks and publish the effective SLA loss target.
 - Restrict automatic SLA following to tested Rivian PCM-long configurations, clamp targets
   to car/model ceilings, sanitize runtime inputs/settings, and contain planner/bridge failures.

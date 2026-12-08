@@ -33,6 +33,7 @@ class Shadow:
     self.fresh_limit = FreshLimit()
     self.events_sp = EventsSP()
     self.intent = "none"
+    self.sla_fault_context = "SLA shadow C8 failed closed"
 
   def update(self, planner, sm, v_ego, a_ego, selection, cluster, engaged, override):
     # Snapshot just the resolver outputs; its mutable caches and params never belong to the observer.
@@ -85,17 +86,34 @@ def observe(planner, sm, v_ego, a_ego, selection, cluster, engaged, override):
     if not getattr(planner.sla, "rivpilot_supported", False):
       planner.sla_shadow_sample = {"version": 1, "valid": True, "supported": False, "vTarget": selection, "slaTarget": selection}
       return
+    # A real fault resets C8 qualification, even when disabled-mode recovery clears faulted.
+    # Histories cannot be inferred equal from matching targets. Disengagement resets both.
+    if getattr(planner, "sla_update_faulted", False):
+      planner.sla_shadow_desynced = True
+      planner.sla_shadow_desync_reason = "realC8"
+    if hasattr(planner, "sla_shadow"):
+      planner.sla_shadow.sla.frame = planner.sla.frame - 1
     if getattr(planner, "sla_shadow_desynced", False):
-      if engaged:
-        planner.sla_shadow_sample = {"version": 1, "valid": False, "fault": True}
+      if engaged or getattr(planner, "sla_update_faulted", False):
+        if hasattr(planner, "sla_shadow"):
+          planner.sla_shadow.sla.frame = planner.sla.frame
+        planner.sla_shadow_sample = {"version": 1, "valid": False, "fault": True,
+                                     "faultReason": planner.sla_shadow_desync_reason}
         return  # A missed frame may contain a driver action; never claim reconstructed history is valid.
       planner.sla_shadow_desynced = False
+      planner.__dict__.pop("sla_shadow", None)
     if not hasattr(planner, "sla_shadow"):
       planner.sla_shadow = Shadow(planner.sla)
     planner.sla_shadow_sample = planner.sla_shadow.update(planner, sm, v_ego, a_ego, selection, cluster, engaged, override)
+    planner.sla_shadow.sla.frame = planner.sla.frame
+    if planner.sla_shadow_sample["fault"]:
+      planner.sla_shadow_desynced = True
+      planner.sla_shadow_desync_reason = "shadowC8"
+      planner.sla_shadow_sample["faultReason"] = "shadowC8"
   except Exception as error:
-    planner.sla_shadow_sample = {"version": 1, "valid": False, "fault": True}
+    planner.sla_shadow_sample = {"version": 1, "valid": False, "fault": True, "faultReason": "computation"}
     planner.sla_shadow_desynced = True
+    planner.sla_shadow_desync_reason = "computation"
     # Resynchronize at disengagement, when manual locks and retention are terminal.
     planner.__dict__.pop("sla_shadow", None)
     report_fault(planner, "SLA shadow computation failed", error)

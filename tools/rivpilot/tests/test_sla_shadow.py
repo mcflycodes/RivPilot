@@ -234,15 +234,65 @@ class TestShadow(unittest.TestCase):
     self.assertFalse(plan.speedLimit.assist.shadow.valid)
     self.assertEqual(plan.speedLimit.assist.shadow.vTarget, 0.)
 
+  def test_real_fault_invalid_until_disengagement(self):
+    for mode in Mode:
+      for limit, selection in ((75, 68.), (45, 60.)):
+        r = self.rig(mode)
+        r.sm["liveMapDataSP"].speedLimit = limit * MPH
+        r.drive(DT_MDL, 50, selection, engaged=False)
+        r.drive(STEP, 50)
+        with mock.patch.object(r.planner.resolver, "update", side_effect=RuntimeError("transient")):
+          for _ in range(10):
+            r.drive(DT_MDL, 50)
+            self.assertFalse(r.planner.sla_shadow_sample["valid"])
+            self.assertTrue(r.planner.sla_shadow_sample["fault"])
+            self.assertEqual(r.planner.sla_shadow_sample["faultReason"], "realC8")
+            self.assertEqual(r.planner.sla_shadow.sla.frame, r.sla.frame)
+        for _ in range(100):
+          r.drive(DT_MDL, 50)
+          self.assertFalse(r.planner.sla_shadow_sample["valid"])
+          self.assertEqual(r.planner.sla_shadow_sample["faultReason"], "realC8")
+          self.assertEqual(r.planner.sla_shadow.sla.frame, r.sla.frame)
+        r.drive(DT_MDL, 50, engaged=False)
+        self.assertTrue(r.planner.sla_shadow_sample["valid"])
+        r.drive(STEP, 50)
+        self.assertAlmostEqual(r.planner.sla_shadow_sample["vTarget"] / MPH, min(85, limit * 1.15))
+        r.doCleanups()
+
+  def test_publish_only_changes_shadow(self):
+    plan = custom.LongitudinalPlanSP.new_message()
+    assist = plan.speedLimit.assist
+    assist.state, assist.enabled, assist.active = "active", True, True
+    assist.vTarget, assist.aTarget = 23., -1.5
+    before = assist.to_dict()
+    shadow.publish(SimpleNamespace(sla_shadow_sample={"version": 1, "valid": True, "vTarget": 30.}), assist)
+    after = assist.to_dict()
+    after.pop("shadow")
+    self.assertEqual(after, before)
+    self.assertEqual(assist.shadow.vTarget, 30.)
+
+  def test_shadow_fault_log_context(self):
+    r = self.rig()
+    r.drive(STEP, 50)
+    with mock.patch.object(r.planner.sla_shadow.sla, "update", side_effect=RuntimeError("shadow")), \
+         mock.patch.object(shadow.assist_safety, "log_exception") as log:
+      r.drive(DT_MDL, 50)
+    self.assertEqual(log.call_args.args[1], "SLA shadow C8 failed closed")
+    self.assertEqual(r.planner.sla_shadow.sla.frame, r.sla.frame)
+    self.assertEqual(r.planner.sla_shadow_sample["faultReason"], "shadowC8")
+    r.drive(STEP, 50)
+    self.assertFalse(r.planner.sla_shadow_sample["valid"])
+    self.assertEqual(r.planner.sla_shadow_sample["faultReason"], "shadowC8")
+
   def test_schema_append_only_and_old_log_absence(self):
     schema = custom.LongitudinalPlanSP.SpeedLimit.Assist.schema
     fields = ("state", "enabled", "active", "vTarget", "aTarget", "shadow")
     self.assertEqual({name: f.proto.ordinal.explicit for name, f in schema.fields.items()}, dict(zip(fields, range(6), strict=True)))
     names = ("version", "valid", "supported", "vTarget", "fresh", "solutionExpiryMonoTime", "graceDeadlineMonoTime", "mayRaise", "appliedLimit",
              "appliedSource", "lossGrace", "lossCap", "cappedValue", "manualLock", "intent", "candidateLimit",
-             "candidateSource", "holdProgress", "fault", "state", "slaTarget")
+             "candidateSource", "holdProgress", "fault", "state", "slaTarget", "faultReason")
     shadow_schema = custom.LongitudinalPlanSP.SpeedLimit.Assist.ShadowDecision.schema
-    self.assertEqual({name: f.proto.ordinal.explicit for name, f in shadow_schema.fields.items()}, dict(zip(names, range(21), strict=True)))
+    self.assertEqual({name: f.proto.ordinal.explicit for name, f in shadow_schema.fields.items()}, dict(zip(names, range(22), strict=True)))
     data = base64.b64decode((HERE / "shadow_old_message.txt").read_text())
     with custom.LongitudinalPlanSP.from_bytes(data) as old:
       self.assertEqual(old.speedLimit.assist.vTarget, 23.)
