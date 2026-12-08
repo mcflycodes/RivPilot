@@ -132,12 +132,11 @@ class SpeedLimitSettingsLayout(Widget):
       """
           Speed Limit Assist is available when:
           - has_long or has_icbm, and
-          - is not a release branch or not a disallowed brand, and
-          - is not always disallwed
+          - is not a release branch or not a disallowed brand
       """
       sla_disallow_in_release = brand == "tesla" and ui_state.is_sp_release
-      sla_always_disallow = brand == "rivian"
-      sla_available = (has_long or has_icbm) and not sla_disallow_in_release and not sla_always_disallow
+      # device-patch sla-rivian: match helpers.py; Rivian can select Assist.
+      sla_available = (has_long or has_icbm) and not sla_disallow_in_release
 
       if not sla_available and speed_limit_mode_param == int(SpeedLimitMode.assist):
         ui_state.params.put("SpeedLimitMode", int(SpeedLimitMode.warning))

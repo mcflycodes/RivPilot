@@ -1170,14 +1170,6 @@
                         {
                           "type": "not",
                           "condition": {
-                            "type": "capability",
-                            "field": "brand",
-                            "equals": "rivian"
-                          }
-                        },
-                        {
-                          "type": "not",
-                          "condition": {
                             "type": "all",
                             "conditions": [
                               {
