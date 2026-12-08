@@ -6,7 +6,13 @@
   speed and follows a lead; the driving model gets the speed only for a forward-collision
   warning or hard braking, a standstill, or a stop or slowdown in its plan that the offline
   OSM control lookup does not contradict. The set-speed box turns amber while the model has
-  the speed. Replayed over four archived routes; unmapped real stops become driver stops.
+  the speed and red `NO MAP` while a refused stop is the driver's. A mapped stop sign is
+  released only by the driver (gas or resume); a mapped light by the model's go; no departure
+  into a stopped lead. The map lookup covers the stopping distance at 1.2 m/s² plus the whole
+  delay budget, runs entirely on its worker thread, keeps a bearing only 25 m and 60 s, and
+  reads "no coverage" as clear only inside the extract's compiled coverage (OSM control
+  database schema 6: rebuild). Replayed over four archived routes; unmapped real stops become
+  driver stops.
 
 - Record isolated, nonacting C8 Assist decisions in every mode, with versioned freshness,
   hold, loss-cap, driver-intent and fault telemetry for Warning-mode drive evaluation.

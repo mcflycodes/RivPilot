@@ -12,7 +12,8 @@ from openpilot.selfdrive.ui.mici.onroad.hud_renderer import HudRenderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.blind_spot_indicators import BlindSpotIndicators
 from openpilot.selfdrive.ui.sunnypilot.onroad.lane_centering_indicator import LaneCenteringIndicator
 from openpilot.selfdrive.ui.sunnypilot.onroad.lateral_mode import lateral_mode
-from openpilot.selfdrive.ui.sunnypilot.onroad.model_speed_button import ModelSpeedButton, MODEL_OFF_COLOR, MODEL_ACTIVE_COLOR, model_has_speed
+from openpilot.selfdrive.ui.sunnypilot.onroad.model_speed_button import (ModelSpeedButton, MODEL_OFF_COLOR, MODEL_ACTIVE_COLOR, REFUSED_COLOR,
+                                                                        REFUSED_LABEL, model_has_speed, model_refused)
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import MousePos
 
@@ -49,10 +50,16 @@ class HudRendererSP(HudRenderer):
     self.wheel_tint = lateral_mode.wheel_tint
     self.model_speed_button.refresh()
     self.set_speed_tint = MODEL_OFF_COLOR if self.model_speed_button.visible() and not self.model_speed_button.model_on else None
-    # RivPilot combined speed control: amber set speed, and the box stays on screen, while the model has the speed
-    model_active = (self.set_speed_tint is None and self.model_speed_button.visible() and
-                    model_has_speed(ui_state.sm, ui_state.received_since_started("longitudinalPlanSP"), self._engaged))
-    if model_active:
+    # RivPilot combined speed control: amber set speed, and the box stays on screen, while the model has the speed;
+    # red and NO MAP while the model asked to slow or stop and the map gate refused it (the driver makes any real stop)
+    received = ui_state.received_since_started("longitudinalPlanSP")
+    combined_visible = self.set_speed_tint is None and self.model_speed_button.visible()
+    self.set_speed_label = None
+    if combined_visible and model_refused(ui_state.sm, received, self._engaged):
+      self.set_speed_tint = REFUSED_COLOR
+      self.set_speed_label = REFUSED_LABEL
+      self._set_speed_changed_time = rl.get_time()
+    elif combined_visible and model_has_speed(ui_state.sm, received, self._engaged):
       self.set_speed_tint = MODEL_ACTIVE_COLOR
       self._set_speed_changed_time = rl.get_time()
 

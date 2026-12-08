@@ -95,7 +95,6 @@ UPSTREAM_DIRS = [
   "openpilot/selfdrive/controls/tests",
 ]
 NEEDS_SCONS = {
-  "openpilot/sunnypilot/selfdrive/controls/lib/tests/test_model_controls_speed.py": "acados MPC solver (scons)",
   "openpilot/selfdrive/controls/tests/test_following_distance.py": "acados MPC solver (scons)",
   "openpilot/selfdrive/controls/tests/test_leads.py": "VisionIPC via process_replay (scons)",
 }

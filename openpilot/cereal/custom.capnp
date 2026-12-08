@@ -230,6 +230,10 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
     suppressed @8 :Bool;       # it asked and the map gate refused (a phantom, or an unmapped real stop)
     go @9 :Bool;               # the model says go from a stop
     mapStatus @10 :Text;       # the lookup status behind mapEvidence (clear_mapped_road, no_road_match, ...)
+    hold @11 :Hold;            # what kind of stop is being held while standing
+    holdStop @12 :Bool;        # the stop candidate stays in the planner whoever has the speed (sign hold, stopped lead)
+    mapLookaheadDistance @13 :Float32;  # m: the stopping horizon the lookup was asked to cover
+    modelValid @14 :Bool;      # modelV2 alive and valid this frame; otherwise it asks for nothing and cannot accelerate
 
     enum Reason {
       none @0;
@@ -247,6 +251,12 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
       controlAhead @1;
       clear @2;
       excluded @3;
+    }
+
+    enum Hold {
+      none @0;
+      sign @1;
+      light @2;
     }
   }
 

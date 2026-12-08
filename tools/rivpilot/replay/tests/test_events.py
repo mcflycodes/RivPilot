@@ -1,4 +1,6 @@
 """The replay tool's event extraction and verdict rules on synthetic frames (no rlogs, no map)."""
+import pytest
+
 from tools.rivpilot.replay import combined_speed as cs
 
 
@@ -14,8 +16,19 @@ def frame(t, v, set_mph=45.0, lead=False, source="e2e", evidence="clear", model=
 def test_underspeed_episode_is_cruise_in_the_arbiter():
   frames = [frame(i / 20, 20.0, set_mph=70.0) for i in range(200)]  # 44.7 mph with 70 set for 10 s, model never in
   (e,) = cs.underspeed_events(frames)
-  assert e.kind == "underspeed" and e.arbiter == "cruise 100% of frames" and e.target == "set speed 70 mph"
+  assert e.kind == "underspeed" and e.arbiter == "cruise 100% of frames" and e.target == "set speed 70 mph" and e.model_fraction == 0.0
   assert cs.verdict(e) == ("yes", "cruise climbs to the set speed (open-loop)")
+
+
+def test_underspeed_verdict_uses_the_numeric_model_fraction():
+  # the model in for 10 % of the episode: cruise did not hold the set speed (the old text test matched "cruise 9..." as a pass)
+  frames = [frame(i / 20, 20.0, set_mph=70.0, model=i < 20, reason="slowing" if i < 20 else "none") for i in range(200)]
+  (e,) = cs.underspeed_events(frames)
+  assert e.arbiter == "cruise 90% of frames" and e.model_fraction == pytest.approx(0.1)
+  assert cs.verdict(e) == ("no", "the model has the speed for 10% of the episode")
+  frames = [frame(i / 20, 20.0, set_mph=70.0, model=i < 8, reason="slowing" if i < 8 else "none") for i in range(200)]
+  (e,) = cs.underspeed_events(frames)
+  assert e.model_fraction == pytest.approx(0.04) and cs.verdict(e)[0] == "yes"
 
 
 def test_short_or_led_underspeed_is_not_an_episode():
@@ -64,6 +77,18 @@ def test_pull_away_hand_back_on_go():
   (e,) = cs.pullaway_events(frames)
   assert "model go at +4.0 s" in e.arbiter and "hand-back at +4.0 s" in e.arbiter and e.target == "lead/cruise after go"
   assert cs.verdict(e)[0] == "yes"
+
+
+def test_pull_away_at_a_mapped_stop_sign_waits_for_the_driver():
+  hold = [frame(i / 20, 0.0, model=True, reason="standstill", evidence="control_ahead") for i in range(100)]
+  for f in hold:
+    f.hold, f.hold_stop, f.ctrl_kind, f.ctrl_dist = "sign", True, "stop", 6.0
+  for f in hold[80:]:
+    f.driver_go, f.go, f.arb_model, f.hold, f.hold_stop = True, True, False, "none", False
+  frames = hold + [frame(5 + i / 20, 1.0 + i / 20) for i in range(40)]
+  (e,) = cs.pullaway_events(frames)
+  assert "hold sign" in e.arbiter and "driver go at +4.0 s" in e.arbiter and e.control == "stop 6 m applies="
+  assert cs.verdict(e) == ("yes", "mapped stop sign: held until the driver's go (R6)")
 
 
 def test_slowdown_refused_with_no_lead_holds_the_set_speed():

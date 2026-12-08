@@ -1,7 +1,8 @@
 """The planner's side of combined speed control: settings, message inputs, GPS hand-in and publication.
 
-The planner calls `read_params` on its half-second refresh, `update` every frame before the arbitration between
-cruise, lead and model, and `publish` when it sends longitudinalPlanSP. Everything that decides is in arbiter.py;
+The planner calls `read_params` on its half-second refresh, `update` every frame (after the lead MPC has solved, so
+the collision warning is this cycle's) before the arbitration between cruise, lead and model, or `idle` when the
+setting is off, and `publish` when it sends longitudinalPlanSP. Everything that decides is in arbiter.py;
 everything that reads the map is in map_corroboration.py.
 """
 from __future__ import annotations
@@ -9,17 +10,24 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from opendbc.car import structs
 from openpilot.cereal import custom
-from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import (HANDBACK_MIN_SPEED, ArbiterInputs, ArbiterOutput, MapEvidence,
-                                                                                Reason, SpeedArbiter)
-from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.map_corroboration import MapCorroboration
+from openpilot.common.swaglog import cloudlog
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import (HANDBACK_MIN_SPEED, ArbiterInputs, ArbiterOutput, Hold,
+                                                                                MapEvidence, Reason, SpeedArbiter)
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.map_corroboration import Evidence, MapCorroboration
 
 PARAM = "RivPilotCombinedSpeed"
 PLAN_POINTS = 33  # ModelConstants.IDX_N: a complete model plan
 GPS_SERVICE = "gpsLocationSP"  # the fused 20 Hz fix the map bridge also uses
+LEAD_STOPPED_V = 0.5  # m/s: the radar lead is standing
+LEAD_STOPPED_DISTANCE_M = 15.0  # m: close enough that a departure would be into it
+ButtonType = structs.CarState.ButtonEvent.Type
+GO_BUTTONS = (ButtonType.accelCruise, ButtonType.resumeCruise)  # the resume path selfdrived uses
 
 ReasonMsg = custom.LongitudinalPlanSP.CombinedSpeed.Reason
 MapEvidenceMsg = custom.LongitudinalPlanSP.CombinedSpeed.MapEvidence
+HoldMsg = custom.LongitudinalPlanSP.CombinedSpeed.Hold
 
 REASON_TO_MSG = {
   Reason.NONE: ReasonMsg.none,
@@ -37,6 +45,7 @@ EVIDENCE_TO_MSG = {
   MapEvidence.CLEAR: MapEvidenceMsg.clear,
   MapEvidence.EXCLUDED: MapEvidenceMsg.excluded,
 }
+HOLD_TO_MSG = {Hold.NONE: HoldMsg.none, Hold.SIGN: HoldMsg.sign, Hold.LIGHT: HoldMsg.light}
 
 OFF = ArbiterOutput(True, Reason.NONE, hard=False, go=False, asking=False, suppressed=False)
 
@@ -52,9 +61,9 @@ def switch_model(current: bool, wanted: bool, hard: bool, go: bool, reset_state:
   """Whether the planner may apply a change of who has the speed this frame.
 
   The model may come in at any speed. It is only left out below HANDBACK_MIN_SPEED while openpilot controls the
-  speed when the model itself says go from the stop; otherwise a stop in progress would set off towards the set
-  speed (the Legacy tap has the same backstop). A change is eased in unless nothing is being controlled (the planner
-  resets its state anyway) or the request is hard (collision warning, hard braking), which is never delayed.
+  speed when the stop is released (`go`); otherwise a stop in progress would set off towards the set speed (the
+  Legacy tap has the same backstop). A change is eased in unless nothing is being controlled (the planner resets its
+  state anyway) or the request is hard (collision warning, hard braking), which is never delayed.
   """
   if wanted == current:
     return Switch(current, False, False)
@@ -63,7 +72,33 @@ def switch_model(current: bool, wanted: bool, hard: bool, go: bool, reset_state:
   return Switch(wanted, blending=not reset_state and not hard, switched=True)
 
 
-def arbiter_inputs(sm, long_active: bool, fcw: bool, map_evidence: MapEvidence) -> ArbiterInputs:
+def service_ok(sm, service: str) -> bool:
+  """The message is alive and valid this frame; a SubMaster without those tables (tests, replay) counts as fine."""
+  alive = getattr(sm, "alive", None)
+  valid = getattr(sm, "valid", None)
+  ok = True
+  if isinstance(alive, dict):
+    ok = ok and bool(alive.get(service, True))
+  if isinstance(valid, dict):
+    ok = ok and bool(valid.get(service, True))
+  return ok
+
+
+def driver_go(cs) -> bool:
+  """The driver's positive go: the gas, or a resume/accelerate press (selfdrived's resume path)."""
+  if cs.gasPressed:
+    return True
+  return any(be.pressed and be.type in GO_BUTTONS for be in cs.buttonEvents)
+
+
+def lead_stopped_close(sm) -> bool:
+  if "radarState" not in sm:
+    return False
+  lead = sm["radarState"].leadOne
+  return bool(lead.present) and float(lead.vLead) < LEAD_STOPPED_V and 0.0 <= float(lead.dRel) < LEAD_STOPPED_DISTANCE_M
+
+
+def arbiter_inputs(sm, long_active: bool, fcw: bool, evidence: Evidence, model_valid: bool = True) -> ArbiterInputs:
   """One frame's inputs from the planner's messages. A short or missing plan is not a stop request."""
   cs = sm['carState']
   md = sm['modelV2']
@@ -80,7 +115,9 @@ def arbiter_inputs(sm, long_active: bool, fcw: bool, map_evidence: MapEvidence) 
     accel = 0.0
   return ArbiterInputs(v_ego=v_ego, long_active=long_active, model_accel=accel, model_should_stop=bool(md.action.shouldStop),
                        plan_x_end=plan_x_end, plan_v_min=plan_v_min, plan_valid=plan_valid, fcw=fcw,
-                       map_evidence=map_evidence, standstill=bool(cs.standstill))
+                       map_evidence=evidence.kind, standstill=bool(cs.standstill), model_valid=model_valid,
+                       control_kind=evidence.control_kind if evidence.kind is MapEvidence.CONTROL_AHEAD else "",
+                       control_distance_m=float(evidence.distance_m), driver_go=driver_go(cs), lead_stopped_close=lead_stopped_close(sm))
 
 
 class CombinedSpeedControl:
@@ -90,7 +127,10 @@ class CombinedSpeedControl:
     self.map = map_corroboration if map_corroboration is not None else MapCorroboration.from_directory()
     self.arbiter = SpeedArbiter()
     self.output = OFF
+    self.active = False  # the arbiter decided this frame (setting on, Legacy off)
+    self.model_valid = True
     self.evidence = self.map.evidence()
+    self._refusal_logged = False
 
   def _read(self) -> bool:
     return bool(self.params.get_bool(PARAM))
@@ -99,27 +139,38 @@ class CombinedSpeedControl:
     self.enabled = self._read()
 
   def _feed_gps(self, sm, now: float) -> None:
-    if GPS_SERVICE not in sm.recv_frame or sm.recv_frame[GPS_SERVICE] <= 0:
+    recv_frame = getattr(sm, "recv_frame", None)
+    if not recv_frame or recv_frame.get(GPS_SERVICE, 0) <= 0:
       return
     gps = sm[GPS_SERVICE]
     self.map.submit(gps.latitude, gps.longitude, gps.bearingDeg, gps.speed, gps.horizontalAccuracy, gps.bearingAccuracyDeg,
                     bool(gps.hasFix and gps.gpsOK), sm.logMonoTime[GPS_SERVICE] / 1e9)
 
-  def update(self, sm, long_active: bool, fcw: bool, now: float) -> ArbiterOutput:
-    """`now` is the planner's monotonic time in seconds, the clock of the message timestamps."""
-    if not self.enabled:
-      self.arbiter.reset()
-      self.evidence = self.map.evidence(now)
-      self.output = OFF
-      return self.output
+  def idle(self, now: float, model_controls_speed: bool) -> ArbiterOutput:
+    """The setting is off or Legacy is on: the arbiter does not decide; publish what the planner is doing."""
+    self.arbiter.reset()
+    self.active = False
+    self.evidence = self.map.evidence(now)
+    self.output = ArbiterOutput(model_controls_speed, Reason.NONE, hard=False, go=False, asking=False, suppressed=False)
+    return self.output
+
+  def update(self, sm, long_active: bool, fcw: bool, now: float, model_valid: bool = True) -> ArbiterOutput:
+    """`now` is the planner's monotonic time in seconds, the clock of the message timestamps. `fcw` must be this
+    cycle's solve."""
+    self.active = True
+    self.model_valid = model_valid
     self._feed_gps(sm, now)
     self.evidence = self.map.evidence(now)
-    self.output = self.arbiter.update(arbiter_inputs(sm, long_active, fcw, self.evidence.kind))
+    self.output = self.arbiter.update(arbiter_inputs(sm, long_active, fcw, self.evidence, model_valid))
+    if self.output.suppressed and not self._refusal_logged:
+      cloudlog.warning(f"combined speed: model stop request refused by the map ({self.evidence.kind.value}, {self.evidence.status}) "
+                       + f"at {float(sm['carState'].vEgo):.1f} m/s; the driver handles any real stop")
+    self._refusal_logged = self.output.suppressed
     return self.output
 
   def publish(self, msg) -> None:
     """Fill longitudinalPlanSP.combinedSpeed."""
-    msg.enabled = bool(self.enabled)
+    msg.enabled = bool(self.enabled and self.active)
     msg.modelControls = bool(self.output.model_controls_speed)
     msg.reason = REASON_TO_MSG[self.output.reason]
     msg.mapEvidence = EVIDENCE_TO_MSG[self.evidence.kind]
@@ -127,6 +178,10 @@ class CombinedSpeedControl:
     msg.mapControlDistance = float(self.evidence.distance_m)
     msg.mapControlKind = self.evidence.control_kind or ""
     msg.mapStatus = self.evidence.status or ""
+    msg.mapLookaheadDistance = float(self.evidence.horizon_m)
     msg.asking = bool(self.output.asking)
     msg.suppressed = bool(self.output.suppressed)
     msg.go = bool(self.output.go)
+    msg.hold = HOLD_TO_MSG[self.output.hold]
+    msg.holdStop = bool(self.output.hold_stop)
+    msg.modelValid = bool(self.model_valid)

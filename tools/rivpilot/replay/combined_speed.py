@@ -15,14 +15,15 @@ from __future__ import annotations
 import argparse
 import csv
 import math
+import time
 import warnings
 from collections import defaultdict
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 from openpilot.common.constants import CV
-from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import (HANDBACK_MIN_SPEED, ArbiterInputs, MapEvidence,
-                                                                                Reason, SpeedArbiter)
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import HANDBACK_MIN_SPEED, MapEvidence, Reason, SpeedArbiter
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.controller import arbiter_inputs
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.map_corroboration import LOOKUP_PERIOD_S, MapCorroboration, open_lookup
 
 V_CRUISE_UNSET = 255
@@ -34,6 +35,7 @@ UNDERSPEED_MPH = 3.0  # R2: more than this under the set speed with no lead, no 
 UNDERSPEED_MIN_S = 5.0
 SLOWDOWN_MIN_S = 1.0  # s of asking above HANDBACK_MIN_SPEED without a stop following
 FOLLOW_UP_S = 15.0
+UNDERSPEED_MODEL_FRACTION_MAX = 0.05  # an under-speed episode meets R2 when the model has the speed for at most this fraction
 
 
 @dataclass
@@ -69,6 +71,12 @@ class Frame:
   suppressed: bool
   go: bool
   hard: bool
+  hold: str = "none"
+  hold_stop: bool = False
+  driver_go: bool = False
+  lead_stopped_close: bool = False
+  horizon_m: float = 0.0
+  lookup_ms: float = 0.0  # wall time of the lookup behind this frame's evidence, 0 when none ran this frame
 
 
 @dataclass
@@ -89,6 +97,7 @@ class Event:
   target: str
   owner_requirement: str
   note: str
+  model_fraction: float = 0.0  # of the event's frames with the model in
 
 
 def _segments(realdata: Path, route: str) -> dict[int, Path]:
@@ -112,7 +121,16 @@ def replay_route(route: str, segments: dict[int, Path], lookup) -> list[Frame]:
 
   arbiter = SpeedArbiter()
   now = [0.0]
-  corroboration = MapCorroboration(lookup, clock=lambda: now[0], start_thread=False)
+  last_lookup_ms = [0.0]
+
+  def timed(sample):
+    t0 = time.perf_counter()
+    try:
+      return lookup(sample)
+    finally:
+      last_lookup_ms[0] = (time.perf_counter() - t0) * 1e3
+
+  corroboration = MapCorroboration(timed if lookup is not None else None, clock=lambda: now[0], start_thread=False)
   frames: list[Frame] = []
   state: dict[str, object] = {}
   gps = None
@@ -144,8 +162,11 @@ def replay_route(route: str, segments: dict[int, Path], lookup) -> list[Frame]:
       if gps is not None and t - gps_t <= 0.5:
         corroboration.submit(gps.latitude, gps.longitude, gps.bearingDeg, gps.speed, gps.horizontalAccuracy, gps.bearingAccuracyDeg,
                              bool(gps.hasFix and gps.gpsOK), gps_t)
+      lookup_ms = 0.0
       if t >= next_lookup:
+        last_lookup_ms[0] = 0.0
         corroboration.step()
+        lookup_ms = last_lookup_ms[0]
         next_lookup = t + LOOKUP_PERIOD_S
       evidence = corroboration.evidence(t)
 
@@ -153,15 +174,11 @@ def replay_route(route: str, segments: dict[int, Path], lookup) -> list[Frame]:
       v_cruise_kph = float(cs.vCruise)
       long_off = str(ctrl.longControlState) == "off"
       long_active = not long_off and v_cruise_kph != V_CRUISE_UNSET
-      x, v = md.position.x, md.velocity.x
-      plan_valid = len(x) == 33 and len(v) == 33
-      plan_x_end = float(x[-1]) if plan_valid else 0.0
-      plan_v_min = float(min(v)) if plan_valid else v_ego
       fcw = bool(plan.fcw) if plan is not None else False
       lead = radar.leadOne if radar is not None else None
-      inputs = ArbiterInputs(v_ego=v_ego, long_active=long_active, model_accel=float(md.action.desiredAcceleration),
-                             model_should_stop=bool(md.action.shouldStop), plan_x_end=plan_x_end, plan_v_min=plan_v_min,
-                             plan_valid=plan_valid, fcw=fcw, map_evidence=evidence.kind, standstill=bool(cs.standstill))
+      # the planner's own input builder, on the recorded messages
+      inputs = arbiter_inputs({"carState": cs, "modelV2": md, **({"radarState": radar} if radar is not None else {})}, long_active, fcw, evidence)
+      plan_x_end, plan_v_min = inputs.plan_x_end, inputs.plan_v_min
       out = arbiter.update(inputs)
       frames.append(Frame(
         route=route, segment=segment, t=t, seg_s=(evt.logMonoTime - start) / 1e9, v_ego=v_ego,
@@ -175,6 +192,8 @@ def replay_route(route: str, segments: dict[int, Path], lookup) -> list[Frame]:
         evidence=evidence.kind.value, map_status=evidence.status, ctrl_kind=evidence.control_kind, ctrl_dist=evidence.distance_m,
         ctrl_applies="" if evidence.kind is MapEvidence.UNKNOWN else str(evidence.applies),
         arb_model=out.model_controls_speed, arb_reason=out.reason.value, asking=out.asking, suppressed=out.suppressed, go=out.go, hard=out.hard,
+        hold=out.hold.value, hold_stop=out.hold_stop, driver_go=inputs.driver_go, lead_stopped_close=inputs.lead_stopped_close,
+        horizon_m=evidence.horizon_m, lookup_ms=lookup_ms,
       ))
       del plan_sp
   return frames
@@ -249,7 +268,7 @@ def stop_events(frames: list[Frame]) -> list[Event]:
           target = "set speed / lead"
         events.append(Event(f.route, "stop", f.segment, round(f.seg_s, 1), round(frames[min(j, n - 1)].t - f.t, 1), _mph(v_start),
                             0.0, _mph(onset.v_cruise) if not math.isnan(onset.v_cruise) else float("nan"), lead, recorded, evidence, ctrl,
-                            arb, target, "", ""))
+                            arb, target, "", "", model_fraction=round(sum(g.arb_model for g in approach) / len(approach), 4)))
       i = max(j, i + 1)
     else:
       i += 1
@@ -279,7 +298,7 @@ def underspeed_events(frames: list[Frame]) -> list[Event]:
       events.append(Event(f.route, "underspeed", f.segment, round(f.seg_s, 1), round(run[-1].t - f.t, 1), _mph(f.v_ego),
                           _mph(min(g.v_ego for g in run)), _mph(f.v_cruise), "no", rec, evidence, "",
                           f"cruise {arb_cruise * 100:.0f}% of frames", f"set speed {f.v_cruise * MPH:.0f} mph" if arb_cruise > 0.5 else "model",
-                          "", ""))
+                          "", "", model_fraction=round(1.0 - arb_cruise, 4)))
 
   for g in frames:
     if (g.long_active and not g.lead and not g.gas and not math.isnan(g.v_cruise) and g.v_ego > HANDBACK_MIN_SPEED
@@ -319,7 +338,7 @@ def slowdown_events(frames: list[Frame], stops: list[Event]) -> list[Event]:
       arb = f"model {model * 100:.0f}% of frames" + (" (refused by map)" if any(g.suppressed for g in run) and model < 0.5 else "")
       events.append(Event(f.route, "slowdown", f.segment, round(f.seg_s, 1), round(run[-1].t - f.t, 1), _mph(f.v_ego),
                           _mph(min(g.v_ego for g in run)), _mph(f.v_cruise) if not math.isnan(f.v_cruise) else float("nan"), lead, rec,
-                          evidence, ctrl, arb, "model slowdown" if model >= 0.5 else "set speed / lead", "", ""))
+                          evidence, ctrl, arb, "model slowdown" if model >= 0.5 else "set speed / lead", "", "", model_fraction=round(model, 4)))
 
   for g in frames:
     if g.long_active and g.asking and g.v_ego > HANDBACK_MIN_SPEED:
@@ -359,9 +378,19 @@ def pullaway_events(frames: list[Frame]) -> list[Event]:
         parts.append(f"hand-back at +{handback.t - f.t:.1f} s" if handback else "model held throughout")
         if moved is not None:
           parts.append(f"truck moved at +{moved.t - f.t:.1f} s ({_who(moved)})")
+        kinds = sorted({g.hold for g in hold} - {"none"})
+        driver = next((g for g in hold if g.driver_go), None)
+        if kinds:
+          parts.append(f"hold {'/'.join(kinds)}")
+        if driver is not None:
+          parts.append(f"driver go at +{driver.t - f.t:.1f} s")
+        if any(g.lead_stopped_close for g in hold):
+          parts.append("stopped lead interlock")
+        ctrl = next((f"{g.ctrl_kind} {g.ctrl_dist:.0f} m applies={g.ctrl_applies}" for g in hold if g.ctrl_kind), "")
         events.append(Event(f.route, "pull-away", f.segment, round(f.seg_s, 1), round(hold[-1].t - f.t, 1), 0.0, 0.0,
-                            _mph(f.v_cruise) if not math.isnan(f.v_cruise) else float("nan"), lead, _who(hold[-1]), hold[-1].evidence, "",
-                            "; ".join(parts), "lead/cruise after go" if handback else "model", "", ""))
+                            _mph(f.v_cruise) if not math.isnan(f.v_cruise) else float("nan"), lead, _who(hold[-1]), hold[-1].evidence, ctrl,
+                            "; ".join(parts), "lead/cruise after go" if handback else "model", "", "",
+                            model_fraction=round(sum(g.arb_model for g in hold) / len(hold), 4)))
       i = max(j, i + 1)
     else:
       i += 1
@@ -372,8 +401,9 @@ def verdict(e: Event) -> tuple[str, str]:
   """Whether the arbiter's answer meets the owner requirement, by rule, with the reason; 'review' means a person
   has to look at the drive (the cause of a stop is not in the logs)."""
   if e.kind == "underspeed":
-    held = e.arbiter.startswith("cruise 1") or e.arbiter.startswith("cruise 9")
-    return ("yes" if held else "no", "cruise climbs to the set speed (open-loop)" if held else "the model keeps the speed down")
+    held = e.model_fraction <= UNDERSPEED_MODEL_FRACTION_MAX
+    return ("yes" if held else "no", "cruise climbs to the set speed (open-loop)" if held else
+            f"the model has the speed for {e.model_fraction * 100:.0f}% of the episode")
   if e.kind == "stop":
     if e.recorded.startswith("driver"):
       return "n/a", "driver stop: openpilot was not controlling the speed on the approach"
@@ -387,6 +417,9 @@ def verdict(e: Event) -> tuple[str, str]:
       return "review", "approach refused: yes if this was a phantom stop, no if an unmapped real stop (cause not in the logs)"
     return "yes", "lead or cruise stop, as recorded"
   if e.kind == "pull-away":
+    if "hold sign" in e.arbiter:
+      return ("yes", "mapped stop sign: held until the driver's go (R6)") if "driver go" in e.arbiter or "hand-back" not in e.arbiter else \
+        ("no", "mapped stop sign released without a driver go")
     if "hand-back" in e.arbiter:
       return "yes", "the model's go hands the speed back to lead/cruise"
     if "lead moves" in e.arbiter and "(driver)" in e.arbiter:
@@ -405,26 +438,63 @@ def verdict(e: Event) -> tuple[str, str]:
   return "", ""
 
 
+def route_stats(route: str, frames: list[Frame]) -> dict[str, object]:
+  """Per-route figures, the ones the report and the PR summary quote. Every number comes from the frames."""
+  active = [f for f in frames if f.long_active]
+  n = max(1, len(active))
+  model = sum(f.arb_model for f in active)
+  rec_e2e = sum(f.rec_source == "e2e" for f in active)
+  refused = [f for f in active if f.suppressed]
+  # a softer refusal (hold the current speed instead of cruising to the set speed) would keep every refused frame
+  # with no lead and the truck more than UNDERSPEED_MPH under the set speed as under-speed time (R2)
+  soft_underspeed = [f for f in refused if not f.lead and not math.isnan(f.v_cruise) and (f.v_cruise - f.v_ego) * MPH > UNDERSPEED_MPH]
+  recorded_underspeed = [f for f in active if not f.lead and not f.gas and not math.isnan(f.v_cruise) and (f.v_cruise - f.v_ego) * MPH > UNDERSPEED_MPH
+                         and f.v_ego > HANDBACK_MIN_SPEED]
+  lookups = [f.lookup_ms for f in frames if f.lookup_ms > 0]
+  lookups.sort()
+  return {
+    "route": route[:8], "frames": len(frames), "active_frames": len(active), "rec_e2e_pct": round(100 * rec_e2e / n), "model_pct": round(100 * model / n),
+    "model_frames": model, "refused_frames": len(refused), "refused_s": round(len(refused) / 20, 1),
+    "soft_refusal_underspeed_s": round(len(soft_underspeed) / 20, 1), "recorded_underspeed_s": round(len(recorded_underspeed) / 20, 1),
+    "hard_frames": sum(f.hard for f in active), "hold_sign_frames": sum(f.hold == "sign" for f in active),
+    "hold_light_frames": sum(f.hold == "light" for f in active), "lead_interlock_frames": sum(f.lead_stopped_close and f.hold_stop for f in active),
+    "lookups": len(lookups), "lookup_ms_mean": round(sum(lookups) / len(lookups), 2) if lookups else 0.0,
+    "lookup_ms_p99": round(lookups[int(0.99 * (len(lookups) - 1))], 2) if lookups else 0.0, "lookup_ms_max": round(lookups[-1], 2) if lookups else 0.0,
+    "horizon_m_max": round(max((f.horizon_m for f in frames), default=0.0)),
+    "evidence": dict(sorted(_counts(f.evidence for f in active).items())), "status": dict(sorted(_counts(f.map_status or "none" for f in active).items())),
+  }
+
+
+def _counts(values) -> dict[str, int]:
+  out: dict[str, int] = defaultdict(int)
+  for v in values:
+    out[v] += 1
+  return out
+
+
 def write_report(out: Path, events: list[Event], frames_by_route: dict[str, list[Frame]], osm: bool) -> None:
   lines = ["# Combined speed arbiter replay", "", f"Map corroboration: {'on' if osm else 'off (all evidence unknown)'}", ""]
-  for route, frames in frames_by_route.items():
-    active = [f for f in frames if f.long_active]
-    model = sum(f.arb_model for f in active)
-    rec_e2e = sum(f.rec_source == "e2e" for f in active)
-    ev = defaultdict(int)
-    for f in active:
-      ev[f.evidence] += 1
-    lines.append(f"## {route}")
+  stats = [route_stats(route, frames) for route, frames in frames_by_route.items()]
+  with (out / "routes.csv").open("w", newline="") as fh:
+    keys = [k for k in stats[0] if k not in ("evidence", "status")] if stats else []
+    w = csv.DictWriter(fh, fieldnames=keys)
+    w.writeheader()
+    for st in stats:
+      w.writerow({k: st[k] for k in keys})
+  for st in stats:
+    lines.append(f"## {st['route']}")
     lines.append("")
-    lines.append(f"- {len(frames)} model frames, {len(active)} with openpilot controlling the speed")
-    lines.append(f"- recorded planner source e2e on {rec_e2e} active frames ({100 * rec_e2e / max(1, len(active)):.0f}%); "
-                 + f"arbiter gives the model {model} ({100 * model / max(1, len(active)):.0f}%)")
-    lines.append("- map evidence on active frames: " + ", ".join(f"{k} {v}" for k, v in sorted(ev.items())))
-    st = defaultdict(int)
-    for f in active:
-      st[f.map_status or "none"] += 1
-    lines.append("- lookup status on active frames: " + ", ".join(f"{k} {v}" for k, v in sorted(st.items())))
-    lines.append(f"- frames where the model asked and the map refused: {sum(f.suppressed for f in active)}")
+    lines.append(f"- {st['frames']} model frames, {st['active_frames']} with openpilot controlling the speed")
+    lines.append(f"- recorded planner source e2e on {st['rec_e2e_pct']}% of active frames; arbiter gives the model {st['model_frames']} ({st['model_pct']}%)")
+    lines.append("- map evidence on active frames: " + ", ".join(f"{k} {v}" for k, v in st["evidence"].items()))
+    lines.append("- lookup status on active frames: " + ", ".join(f"{k} {v}" for k, v in st["status"].items()))
+    lines.append(f"- frames where the model asked and the map refused: {st['refused_frames']} ({st['refused_s']} s); "
+                 + f"a soft refusal (hold current speed) would leave {st['soft_refusal_underspeed_s']} s of no-lead under-speed, "
+                 + f"the recording had {st['recorded_underspeed_s']} s")
+    lines.append(f"- hard frames {st['hard_frames']}, sign holds {st['hold_sign_frames']} frames, light holds {st['hold_light_frames']} frames, "
+                 + f"stopped-lead interlock {st['lead_interlock_frames']} frames")
+    lines.append(f"- lookups {st['lookups']}: mean {st['lookup_ms_mean']} ms, p99 {st['lookup_ms_p99']} ms, max {st['lookup_ms_max']} ms, "
+                 + f"horizon up to {st['horizon_m_max']} m")
     lines.append("")
   for kind in ("stop", "pull-away", "slowdown", "underspeed"):
     rows = [e for e in events if e.kind == kind]

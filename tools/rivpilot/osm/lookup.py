@@ -14,12 +14,13 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal, NamedTuple, get_args
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 E7 = 10_000_000
 CELL = 10_000
+COVERAGE_BLOCK = 10  # cells per side of one coverage row: a 100-bit map of which cells hold any road of the extract
 EDGE_RECORD = struct.Struct("<QQQQiiiiBII")
 METRES_PER_DEGREE = 111_195
-MAX_LOOKAHEAD_M = 250.0
+MAX_LOOKAHEAD_M = 1000.0  # callers choose the horizon (a speed-based stopping distance in combined speed control)
 SNAP_RADIUS_M = 25.0
 AMBIGUITY_MARGIN = 4.0
 AMBIGUITY_DISTANCE_M = 12.0
@@ -69,6 +70,10 @@ class LookupResult:
   excluded: Control | None = None
   next_control: Control | None = None
   passed_control: Control | None = None
+  # NO_COVERAGE only: how far along the road the walk got before it reached a cell the compiler dropped although the
+  # extract has roads there (so no vehicle control lies within the compiler's padding of it); None when the walk left
+  # the extract itself, or the position's own cell is outside it
+  walked_m: float | None = None
 
 
 class Edge(NamedTuple):
@@ -138,6 +143,7 @@ class ControlMap:
       self._bounds: tuple[int, int, int, int] | None = self._db.execute("SELECT min_lon, max_lon, min_lat, max_lat FROM bounds").fetchone()
       self._tile = lru_cache(maxsize=64)(self._read_tile)
       self._control = lru_cache(maxsize=4096)(self._read_control)
+      self._coverage = lru_cache(maxsize=256)(self._read_coverage)
     except (sqlite3.Error, ValueError):
       self._db.close()
       raise
@@ -148,10 +154,29 @@ class ControlMap:
   def __exit__(self, *_exc: object) -> None:
     self.close()
 
+  @property
+  def bounds_deg(self) -> tuple[float, float, float, float] | None:
+    """(min_lon, max_lon, min_lat, max_lat) of the extract's road edges, in degrees; None for an empty extract."""
+    if self._bounds is None:
+      return None
+    xmin, xmax, ymin, ymax = self._bounds
+    return xmin / E7, xmax / E7, ymin / E7, ymax / E7
+
   def close(self) -> None:
     self._tile.cache_clear()
     self._control.cache_clear()
+    self._coverage.cache_clear()
     self._db.close()
+
+  def _read_coverage(self, bx: int, by: int) -> int:
+    row = self._db.execute("SELECT bits FROM coverage WHERE x = ? AND y = ?", (bx, by)).fetchone()
+    return int.from_bytes(row[0], "little") if row is not None else 0
+
+  def in_extract(self, x: int, y: int) -> bool:
+    """The extract has a road in cell (x, y), whether or not the compiler kept the tile."""
+    bx, ox = divmod(x, COVERAGE_BLOCK)
+    by, oy = divmod(y, COVERAGE_BLOCK)
+    return bool(self._coverage(bx, by) >> (oy * COVERAGE_BLOCK + ox) & 1)
 
   def _read_tile(self, x: int, y: int) -> Tile:
     row = self._db.execute("SELECT data FROM tile WHERE x = ? AND y = ?", (x, y)).fetchone()
@@ -237,6 +262,7 @@ class ControlMap:
     visited = set()
     status = LookupStatus.CLEAR_MAPPED_ROAD
     excluded = pending_crossing = None
+    walked = None
 
     def consider(control: Control | None) -> LookupResult | None:
       nonlocal excluded, pending_crossing
@@ -305,6 +331,7 @@ class ControlMap:
       if not tile.covered or fork or not options:
         if not tile.covered:
           status = LookupStatus.NO_COVERAGE
+          walked = distance if self.in_extract(x // CELL, y // CELL) else None
         elif fork:
           status = LookupStatus.AMBIGUOUS_FORK
         else:
@@ -314,7 +341,7 @@ class ControlMap:
       distance += length
     if pending_crossing is not None:
       return LookupResult(LookupStatus.CONTROL_AHEAD, pending_crossing, excluded)
-    return LookupResult(status, excluded=excluded)
+    return LookupResult(status, excluded=excluded, walked_m=walked)
 
   def _search(self, match: Match, limit: float, lon_scale: float, lat_scale: float) -> LookupResult:
     current = self._walk(match, limit, lon_scale, lat_scale)
@@ -370,8 +397,11 @@ class ControlMap:
     lon_scale = lat_scale * math.cos(math.radians(lat))
     matches = self._matches(lat, lon, bearing_deg, lon_scale, lat_scale)
     if not matches:
-      tile = self._tile(math.floor(lon * E7 / CELL), math.floor(lat * E7 / CELL))
-      return LookupResult(LookupStatus.NO_ROAD_MATCH if tile.covered else LookupStatus.NO_COVERAGE)
+      x, y = math.floor(lon * E7 / CELL), math.floor(lat * E7 / CELL)
+      if self._tile(x, y).covered:
+        return LookupResult(LookupStatus.NO_ROAD_MATCH)
+      # the position's own tile was dropped: inside the extract that says no control lies within the padding of it
+      return LookupResult(LookupStatus.NO_COVERAGE, walked_m=0.0 if self.in_extract(x, y) else None)
     best = matches[0]
     result = self._search(best, limit, lon_scale, lat_scale)
     for other in matches[1:]:
@@ -456,4 +486,5 @@ def lookup_across(
   ):
     if any(result.status is status for result in results):
       return LookupResult(status, excluded=excluded, passed_control=passed)
-  return LookupResult(LookupStatus.NO_COVERAGE, excluded=excluded, passed_control=passed)
+  walked = [result.walked_m for result in results if result.status is LookupStatus.NO_COVERAGE and result.walked_m is not None]
+  return LookupResult(LookupStatus.NO_COVERAGE, excluded=excluded, passed_control=passed, walked_m=min(walked) if walked else None)

@@ -18,7 +18,7 @@ import osmium
 import osmium.io
 import osmium.osm
 
-from .lookup import CELL, E7, EDGE_RECORD, SCHEMA_VERSION, STOP_KINDS, VEHICLE_KINDS, local_xy
+from .lookup import CELL, COVERAGE_BLOCK, E7, EDGE_RECORD, SCHEMA_VERSION, STOP_KINDS, VEHICLE_KINDS, local_xy
 
 ROAD_TYPES = frozenset(
   {
@@ -110,12 +110,14 @@ CREATE TABLE edge(id INTEGER PRIMARY KEY, way INTEGER NOT NULL, a INTEGER NOT NU
                   ax INTEGER NOT NULL, ay INTEGER NOT NULL, bx INTEGER NOT NULL, by INTEGER NOT NULL, directions INTEGER NOT NULL);
 CREATE VIRTUAL TABLE edge_index USING rtree_i32(id, min_lon, max_lon, min_lat, max_lat);
 CREATE TABLE tokens(way INTEGER PRIMARY KEY, name_token INTEGER NOT NULL, ref_token INTEGER NOT NULL);
+CREATE TABLE coverage(x INTEGER NOT NULL, y INTEGER NOT NULL, bits BLOB NOT NULL, PRIMARY KEY(x, y)) WITHOUT ROWID;
 """
 )
 LOOKUP_SCHEMA = (
   COMMON_SCHEMA
   + """
 CREATE TABLE tile(x INTEGER NOT NULL, y INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(x, y)) WITHOUT ROWID;
+CREATE TABLE coverage(x INTEGER NOT NULL, y INTEGER NOT NULL, bits BLOB NOT NULL, PRIMARY KEY(x, y)) WITHOUT ROWID;
 """
 )
 INDEXES = """
@@ -187,6 +189,9 @@ class _Roads(osmium.SimpleHandler):
     self.ways: list[tuple[int, str, str, str, int]] = []
     self.tokens: dict[str, int] = {"": 0}
     self.control_ways: dict[int, set[int]] = defaultdict(set)
+    # every cell with any road of the extract, as a bit per cell in COVERAGE_BLOCK-square blocks: the lookup tells
+    # a tile the compiler dropped (no control within its padding) from a place the extract does not cover
+    self.coverage: dict[tuple[int, int], int] = defaultdict(int)
 
   def _near_controls(self, ax: int, ay: int, bx: int, by: int) -> bool:
     xa, xb = sorted((ax // CELL, bx // CELL))
@@ -208,6 +213,7 @@ class _Roads(osmium.SimpleHandler):
       ax, ay, bx, by = a.location.x, a.location.y, b.location.x, b.location.y
       if (ax, ay) == (bx, by):
         continue
+      self._cover(ax, ay, bx, by)
       if self._near_controls(ax, ay, bx, by):
         self.edges.append((way.id, a.ref, b.ref, ax, ay, bx, by, directions))
         for node in (a.ref, b.ref):
@@ -219,6 +225,15 @@ class _Roads(osmium.SimpleHandler):
       self.ways.append((way.id, highway, name, ref, directions))
     if len(self.edges) >= BATCH_SIZE:
       self.flush()
+
+  def _cover(self, ax: int, ay: int, bx: int, by: int) -> None:
+    xa, xb = sorted((ax // CELL, bx // CELL))
+    ya, yb = sorted((ay // CELL, by // CELL))
+    for x in range(xa, xb + 1):
+      bx_, ox = divmod(x, COVERAGE_BLOCK)
+      for y in range(ya, yb + 1):
+        by_, oy = divmod(y, COVERAGE_BLOCK)
+        self.coverage[(bx_, by_)] |= 1 << (oy * COVERAGE_BLOCK + ox)
 
   def flush(self) -> None:
     self.db.executemany("INSERT INTO way VALUES (?, ?, ?, ?, ?)", self.ways)
@@ -380,6 +395,8 @@ def _compile(db: sqlite3.Connection, source: Path, location_index: str) -> set[t
   roads = _Roads(db, controls)
   roads.apply_file(str(source), locations=True, idx=location_index)
   roads.flush()
+  db.executemany("INSERT INTO coverage VALUES (?, ?, ?)",
+                 ((x, y, bits.to_bytes((COVERAGE_BLOCK * COVERAGE_BLOCK + 7) // 8, "little")) for (x, y), bits in roads.coverage.items()))
   db.executescript(INDEXES)
   db.executemany("INSERT INTO control_way VALUES (?, ?)", ((node, way) for node, ways in roads.control_ways.items() for way in ways))
   for node, (lat, lon, kind, tags) in controls.points.items():
@@ -415,6 +432,7 @@ def _pack(db: sqlite3.Connection, extraction: Path, cells: set[tuple[int, int]])
     INSERT INTO bounds SELECT * FROM extraction.bounds;
     INSERT INTO metadata SELECT * FROM extraction.metadata;
     INSERT INTO metadata SELECT 'road_edges', count(*) FROM extraction.edge;
+    INSERT INTO coverage SELECT * FROM extraction.coverage;
   """)
   tiles = []
   for x, y in sorted(cells):
