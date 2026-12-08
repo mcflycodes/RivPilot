@@ -49,7 +49,22 @@ def configurations():
 
 
 def test_schema_assist_eligibility_by_brand_and_capabilities():
-  item = next(i for i in sla_items() if i["key"] == "SpeedLimitMode")
+  items = sla_items()
+  assert {i["key"]: i.get("enablement") for i in items} == {
+    key: [{"type": "offroad_only"}]
+    for key in ("SpeedLimitMode", "SpeedLimitPolicy", "SpeedLimitOffsetType", "SpeedLimitValueOffset")
+  }
+  item = next(i for i in items if i["key"] == "SpeedLimitMode")
+  assert item["options"][3]["enablement"] == [
+    {"type": "any", "conditions": [
+      {"type": "capability", "field": "has_longitudinal_control", "equals": True},
+      {"type": "capability", "field": "has_icbm", "equals": True},
+    ]},
+    {"type": "not", "condition": {"type": "all", "conditions": [
+      {"type": "capability", "field": "brand", "equals": "tesla"},
+      {"type": "capability", "field": "is_sp_release", "equals": True},
+    ]}},
+  ]
   assert [(o["value"], o["label"]) for o in item["options"]] == [(0, "Off"), (1, "Information"), (2, "Warning"), (3, "Assist")]
   for brand, has_long, has_icbm, release in configurations():
     caps = {"brand": brand, "has_longitudinal_control": has_long, "has_icbm": has_icbm, "is_sp_release": release}

@@ -1187,6 +1187,11 @@
                         }
                       ]
                     }
+                  ],
+                  "enablement": [
+                    {
+                      "type": "offroad_only"
+                    }
                   ]
                 },
                 {
@@ -1214,6 +1219,11 @@
                       "value": 4,
                       "label": "Combined"
                     }
+                  ],
+                  "enablement": [
+                    {
+                      "type": "offroad_only"
+                    }
                   ]
                 },
                 {
@@ -1232,6 +1242,11 @@
                     {
                       "value": 2,
                       "label": "Percentage"
+                    }
+                  ],
+                  "enablement": [
+                    {
+                      "type": "offroad_only"
                     }
                   ]
                 },
@@ -1252,6 +1267,11 @@
                       "key": "SpeedLimitOffsetType",
                       "op": ">",
                       "value": 0
+                    }
+                  ],
+                  "enablement": [
+                    {
+                      "type": "offroad_only"
                     }
                   ]
                 }

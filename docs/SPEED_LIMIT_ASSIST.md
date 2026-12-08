@@ -27,6 +27,12 @@ On the tici panel, select **Assist**, choose **%** under **Speed Limit Offset**,
 set the offset value to **15**. The local tici panel does not require sunnylink or internet.
 Assist requires longitudinal control or Intelligent Cruise Button Management (ICBM).
 
+The sunnylink website only allows changing the mode, source (`SpeedLimitPolicy`),
+offset type and offset value while parked (the device reports offroad). The website
+enforces this restriction using the device-provided schema; the device's remote
+settings API does not enforce it. The device's own tici Speed Limit panel has no
+parked gate. Always park before changing these settings on either surface.
+
 This is the configuration covered by this fork's tests. The target is then the accepted limit × 1.15.
 Other offsets are configurable. The shipped parameter defaults are Information mode,
 offset Off and value 0; the tests do not change those defaults.
