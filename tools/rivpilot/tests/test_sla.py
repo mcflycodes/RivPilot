@@ -514,9 +514,9 @@ class TestSafetyBoundary(MessageRig):
         self.assertAlmostEqual(self.drive(DT_MDL, 50)[1], selection)
         self.sm["carState"].buttonEvents = []
         self.assertEqual(self.targets(100), [selection] * 100)
-    self.drive(DT_MDL, 50, engaged=False)
+    self.drive(DT_MDL, 50, 30., engaged=False)
     self.limit(75)
-    self.drive(STEP, 50, 30.)
+    self.assertAlmostEqual(self.drive(STEP, 50)[1], 85.)
     # No event survives in the model-frame carState; selfdrived retained the release.
     self.sm["selfdriveStateSP"] = SimpleNamespace(buttonsPressed=0, buttonsReleaseToggle=1 << int(Button.resumeCruise))
     self.assertEqual(self.targets(100), [30.] * 100)
