@@ -65,26 +65,27 @@ class Shadow:
       expiry = 0
     fault = fresh.faulted or planner.fresh_limit.faulted
     return {
-      "version": 1, "valid": not fault, "supported": True, "vTarget": target, "slaTarget": target,
-      "fresh": current_speed_limit(sm, self.resolver, now) > 0.,
+      "version": 1, "valid": not fault, "supported": True, "vTarget": float(target), "slaTarget": float(target),
+      "fresh": bool(current_speed_limit(sm, self.resolver, now) > 0.),
       "solutionExpiryMonoTime": expiry,
       "graceDeadlineMonoTime": int(fresh.deadline * 1e9) if fresh.deadline is not None else 0,
-      "mayRaise": fresh.may_raise, "appliedLimit": fresh.applied[1] if fresh.applied else 0.,
-      "appliedSource": fresh.applied[0] if fresh.applied else 0,
+      "mayRaise": bool(fresh.may_raise), "appliedLimit": float(fresh.applied[1]) if fresh.applied else 0.,
+      "appliedSource": int(fresh.applied[0]) if fresh.applied else 0,
       "lossGrace": fresh.deadline is not None and fresh.applied is not None,
       "lossCap": fresh.applied is None and fresh.last_target is not None,
-      "cappedValue": min(selection, fresh.last_target) if fresh.last_target is not None else 0.,
+      "cappedValue": float(min(selection, fresh.last_target)) if fresh.last_target is not None else 0.,
       "manualLock": fresh.manual_since is not None, "intent": self.intent,
-      "candidateLimit": candidate[1] if candidate else 0., "candidateSource": candidate[0] if candidate else 0,
-      "holdProgress": min(HOLD, max(0., now - fresh.candidate_since)) if candidate and fresh.candidate_since is not None else 0.,
-      "fault": fault, "state": self.sla.state,
+      "candidateLimit": float(candidate[1]) if candidate else 0., "candidateSource": int(candidate[0]) if candidate else 0,
+      "holdProgress": float(min(HOLD, max(0., now - fresh.candidate_since))) if candidate and fresh.candidate_since is not None else 0.,
+      "fault": bool(fault), "state": int(self.sla.state),
     }
 
 
 def observe(planner, sm, v_ego, a_ego, selection, cluster, engaged, override):
   try:
     if not getattr(planner.sla, "rivpilot_supported", False):
-      planner.sla_shadow_sample = {"version": 1, "valid": True, "supported": False, "vTarget": selection, "slaTarget": selection}
+      planner.sla_shadow_sample = {"version": 1, "valid": True, "supported": False,
+                                   "vTarget": float(selection), "slaTarget": float(selection)}
       return
     # A real fault resets C8 qualification, even when disabled-mode recovery clears faulted.
     # Histories cannot be inferred equal from matching targets. Disengagement clears terminal state,
@@ -166,7 +167,8 @@ def arbitrate(planner, targets):
     hypothetical = {key: speed for key, (speed, _accel) in targets.items()}
     hypothetical[source.cruise] = sample["slaTarget"]
     hypothetical[source.speedLimitAssist] = planner.sla_shadow.sla.output_v_target
-    sample["vTarget"] = min(hypothetical.values())
+    # Independent controllers can return NumPy scalars, which pycapnp cannot assign.
+    sample["vTarget"] = float(min(hypothetical.values()))
   except Exception as error:
     planner.sla_shadow_sample = {"version": 1, "valid": False, "fault": True}
     report_fault(planner, "SLA shadow arbitration failed", error)

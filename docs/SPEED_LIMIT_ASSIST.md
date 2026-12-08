@@ -73,12 +73,16 @@ mapd_manager remains subject to process-health monitoring: genuine process death
 - **Bounded loss grace.** When the applied limit stops being current, it may remain until
   a fixed deadline 2 seconds after its last fully qualified frame. Brief returns do not
   renew the deadline; a candidate must complete a new continuous hold. After expiry, the
-  cruise target becomes **min(driver set speed, last applied target)**. Losing data must
+  cruise target approaches **min(driver set speed, last applied target)** downward at
+  **0.5 m/s per second**, with a maximum **0.025 m/s per update** even after a process stall.
+  This gradual transition replaces the immediate drop (owner decision, 2026-12-08). Losing data must
   never speed the truck up (owner decision, 2026-12-07). This loss cap has no timeout:
   stale/frozen data cannot renew a raise. A fresh map limit completing its normal 2-second
   hold replaces the cap, up or down; a driver set-speed change clears it on that frame.
   For example, set 60 following a 45 limit at +15% retains 51.75 after loss, not 60.
-  A selection below the retained target takes precedence after grace.
+  A lower selection is reached gradually after grace: a 74.75-to-30 mph loss takes about
+  40 seconds of regular updates. A returning limit still needs its full hold; it cannot
+  reset the ramp before qualifying. Actual driver speed changes still win immediately.
 - **Disengagement is terminal for the applied limit.** No applied value, grace, or retained loss cap survives
   longitudinal disengagement. On re-engagement, a candidate can apply only if it is current
   then and has already completed the hold; candidate observation can continue while off.
@@ -106,7 +110,9 @@ mapd_manager remains subject to process-health monitoring: genuine process death
 The producer's solution window is 2.5 seconds. The planner also requires receipt within
 1.5 seconds and GPS within 3 seconds, without extending the producer's deadline. The
 maximum solution age authorizing a raise is therefore 2.5 + 2 = 4.5 seconds, including grace.
-A lowering-only loss cap can persist indefinitely. DM-forced zero and lead following still win;
+After that budget the target can remain above the selection only while the downward loss
+ramp converges; the old immediate-above-selection cutoff no longer applies. A lowering-only
+loss cap can persist indefinitely. DM-forced zero and lead following still win;
 the cap changes the cruise input, not the MPC's lead constraints. Disabling Assist clears the cap.
 These bounds assume the shared monotonic clock used by the live processes; replaying logs
 on another boot requires translating that clock. This is not a guarantee about how recently

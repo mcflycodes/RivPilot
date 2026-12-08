@@ -7,12 +7,13 @@ Every frame checks:
 - P2: disengagement and the ENTIRE manual-lock interval retain the driver's selection.
   The lock records the current/pending value at the action; only a different candidate first
   seen afterward, current continuously for two seconds, can release it.
-- P3/P5: a raise requires qualified map evidence within its fixed two-second grace and
+- P3/P5: a new raise requires qualified map evidence within its fixed two-second grace and
   a native generation within the end-to-end age budget.
 - P7: qualified, unblocked map limits apply with the 85 mph car ceiling; car evidence can
   only tighten the previous target and selection.
 - P8: the target cannot exceed the car/model ceiling or a higher explicit driver selection.
-- P10: after grace, min(selection, last authorized target) persists without timeout.
+- P10: after grace, a 0.5 m/s/s downward ramp reaches min(selection, last authorized target);
+  the cap persists without timeout. A stall contributes at most 50 ms of ramp per update.
 - P9: bridge payload, generation, validity and expiry match the independently dated input.
 
 Source selection uses valid, fresh envelopes, including producer expiry, before map priority.
@@ -49,7 +50,7 @@ MESSAGE_WINDOW = 1.5  # s a limit message counts after receipt (an availability 
 GPS_WINDOW = 3.0  # s the planner's GPS message counts after receipt
 BRIDGE_WINDOW = 2.5  # s a solution's dated age may be at the publish that carries it: its expiry is the dated time plus this
 BRIDGE_PERIOD = 1.0  # s between bridge observations: the planner rig's messages stand for a generation dated one period back
-BUDGET = BRIDGE_WINDOW + GRACE  # s end to end, from the native write to the last frame it can back a raised or held target
+BUDGET = BRIDGE_WINDOW + GRACE  # s end to end, from the native write to the last frame before the downward loss ramp
 SLA_GUARD = 0.5  # s SLA waits after engagement before activating (upstream DISABLED_GUARD_PERIOD)
 OFFSET = 1.15
 VALUES = (25., 35., 45., 55., 65., 75., 85.)  # mph; 1.15 x none of these is one of SELECTIONS
@@ -162,11 +163,13 @@ class Oracle:
         retained = offered if evidence[1][0] == LimitSource.map else min(f.selection, offered, retained if retained is not None else f.selection)
       expired = evidence is not None and f.now - evidence[0] > GRACE + 1e-9
       if expired and retained is not None:
-        test.assertAlmostEqual(f.target, min(f.selection, retained), delta=EPS, msg=f"P10 loss cap: {where}")
+        dt = min(0.05, max(0., f.now - frames[i - 1].now)) if i else 0.
+        retained = max(min(f.selection, retained), retained - 0.5 * dt / MPH)
+        test.assertAlmostEqual(f.target, retained, delta=EPS, msg=f"P10 gradual loss cap: {where}")
       elif qualifies and f.now - engaged_at >= SLA_GUARD + 2 * DT_MDL and retained is not None:
         test.assertAlmostEqual(f.target, retained, delta=EPS, msg=f"P7 qualified: {where}")
       test.assertLessEqual(f.target, max(85., f.selection) + EPS, f"P8 car/model ceiling: {where}")
-      if f.target > f.selection + EPS:
+      if f.target > f.selection + EPS and not expired:
         test.assertTrue(evidence is not None and evidence[1][0] == LimitSource.map and f.now - evidence[0] <= GRACE + 1e-9,
                         f"P3 raise without qualifying map evidence: {where}")
         young = [m for m in self.messages if m.source == LimitSource.map and m.recv <= f.now and m.legit
@@ -449,7 +452,7 @@ class TestScriptedRows(unittest.TestCase):
       self.assertAlmostEqual(r.run(100, limit)[-1], expected, delta=EPS)
       self.assertEqual(r.run(1, limit, forced=True), [0.])
       cap = min(selection, expected)
-      self.assertAlmostEqual(r.run(100, limit, valid=False)[-1], cap, delta=EPS)
+      self.assertAlmostEqual(r.run(1400, limit, valid=False)[-1], cap, delta=EPS)
       manual = 30. if selection != 30. else 31.
       self.assertEqual(r.run(1, limit, valid=False, selection=manual), [manual])
       self.assertEqual(r.run(100, limit), [manual] * 100)
@@ -459,7 +462,7 @@ class TestScriptedRows(unittest.TestCase):
       r = self.planner()
       self.assertEqual(r.run(100, 45, selection=selection)[-1], 51.75)
       cap = min(selection, 51.75)
-      for frame, target in enumerate(r.run(2400, 45, valid=False)[40:]):
+      for frame, target in enumerate(r.run(2400, 45, valid=False)[500:]):
         self.assertEqual(target, cap, f"loss frame {frame}")
       self.assertEqual(r.run(1, 45, valid=False, forced=True), [0.])
       self.assertEqual(r.run(1, 45, valid=False), [cap])
@@ -468,7 +471,7 @@ class TestScriptedRows(unittest.TestCase):
         self.assertEqual(targets[:40], [cap] * 40)
         self.assertAlmostEqual(targets[-1], min(85., limit * OFFSET), delta=EPS)
         cap = round(min(selection, 85., limit * OFFSET), 2)
-        self.assertEqual(r.run(100, limit, valid=False)[-1], cap)
+        self.assertEqual(r.run(1400, limit, valid=False)[-1], cap)
       r.oracle.check(self, f"loss owner selection {selection}")
 
   def test_loss_manual_and_disengagement(self):
@@ -497,7 +500,7 @@ class TestScriptedRows(unittest.TestCase):
     r.oracle.check(self, "loss car tightening")
 
   def test_loss_random_ceiling_property(self):
-    """Input-only bound: settled fresh target <= max(set, limit*offset); loss <= min(set, last).
+    """Input-only bound: settled fresh target <= max(set, limit*offset); loss decreases toward min(set, last).
     During a new candidate's hold the unchanged grace can retain the previous target.
     """
     for seed in range(4):
@@ -511,12 +514,13 @@ class TestScriptedRows(unittest.TestCase):
         last = min(85., limit * OFFSET)
         self.assertLessEqual(max(fresh[41:]), max(selection, last) + EPS)
         lost = r.run(rng.randint(100, 500), limit, valid=False)
-        self.assertLessEqual(max(lost[40:]), min(selection, last) + EPS)
+        self.assertLessEqual(max(lost[40:]), last + EPS)
+        self.assertTrue(all(b <= a + EPS for a, b in zip(lost, lost[1:], strict=False)))
         # Isolated fresh frames and then frozen delivery cannot renew the loss hold.
         for _ in range(3):
           r.run(1, limit)
           flicker = r.run(45, limit, valid=False)
-          self.assertLessEqual(max(flicker), min(selection, last) + EPS)
+          self.assertLessEqual(max(flicker), lost[-1] + EPS)
         previous = limit
       r.oracle.check(self, f"loss property seed {seed}")
 
@@ -537,7 +541,8 @@ class TestScriptedRows(unittest.TestCase):
     for _cycle in range(30):
       targets += r.run(30, 75, valid=False, every=1)
       targets += r.run(1, 75, every=1)
-    self.assertEqual(max(targets[40:]), 68., "one-frame recoveries chained the grace")
+    self.assertLess(targets[40], 85.)
+    self.assertEqual(targets[-1], 68., "one-frame recoveries chained the grace")
     self.assertEqual(min(targets[:40]), 85.0)
     targets = r.run(45, 75, every=1)  # the last cycle's one valid frame began this hold
     self.assertEqual(targets[:39], [68.] * 39)
@@ -627,7 +632,7 @@ class TestScriptedRows(unittest.TestCase):
     r.step()
     self.assertTrue(r.published[-1][1].valid)
     targets = [(r.now - written, r.run(1, None, bridge_every=None)[-1]) for _ in range(120)]
-    raised = [age for age, t in targets if t > 30.]
+    raised = [age for age, t in targets if t >= 85. - 0.01]
     self.assertGreaterEqual(raised[-1], BUDGET - 4 * DT_MDL, "the case did not reach the edge of the budget")
     self.assertLessEqual(raised[-1], BUDGET)
     r.oracle.check(self, "layered_age")
@@ -655,7 +660,7 @@ class TestScriptedRows(unittest.TestCase):
         r.step()
         self.assertTrue(r.published[-1][1].valid)
         targets = [(r.now - written, r.run(1, None, bridge_every=None)[-1]) for _ in range(120)]
-        raised = [age for age, t in targets if t > 30.]
+        raised = [age for age, t in targets if t >= 85. - 0.01]
         self.assertGreaterEqual(raised[-1], BUDGET - 4 * DT_MDL, "the case did not reach the edge of the budget")
         self.assertLessEqual(raised[-1], BUDGET, "a late delivery extended the raise past the budget")
         r.oracle.check(self, f"delivery_delay {delay}")
@@ -666,7 +671,7 @@ class TestScriptedRows(unittest.TestCase):
     generation be: an 8 s old payload goes out invalid with no expiry, the new value follows next tick."""
     r = self.bridge()
     self.assertAlmostEqual(r.run(100, 85, selection=30.)[-1], 85.0, delta=EPS)
-    self.assertEqual(r.run(160, None)[-1], 30.)  # stalled 8 s: expired, past the grace
+    self.assertEqual(r.run(1400, None)[-1], 30.)  # stalled 8 s: expired, past the grace
     real_read = solution_freshness.read_solution
     def rename_after_read(params):
       result = real_read(params)
@@ -696,7 +701,7 @@ class TestScriptedRows(unittest.TestCase):
     freshness cannot be borrowed."""
     r = self.bridge()
     self.assertAlmostEqual(r.run(100, 85, selection=30.)[-1], 85.0, delta=EPS)
-    self.assertEqual(r.run(160, None)[-1], 30.)
+    self.assertEqual(r.run(1400, None)[-1], 30.)
     real_open = os.open
     path = r.bridge.mem_params.get_param_path("MapSpeedLimit")
     def rename_after_open(name, flags, *args, **kwargs):

@@ -180,15 +180,15 @@ class LongitudinalPlannerSP:
     resolver.speedLimitLast = float(self.resolver.speed_limit_last)
     resolver.speedLimitFinal = float(self.resolver.speed_limit_final)
     resolver.speedLimitFinalLast = float(self.resolver.speed_limit_final_last)
-    resolver.speedLimitValid = self.resolver.speed_limit_valid
-    resolver.speedLimitLastValid = self.resolver.speed_limit_last_valid
+    resolver.speedLimitValid = bool(self.resolver.speed_limit_valid)
+    resolver.speedLimitLastValid = bool(self.resolver.speed_limit_last_valid)
     resolver.speedLimitOffset = float(self.resolver.speed_limit_offset)
     resolver.distToSpeedLimit = float(self.resolver.distance)
-    resolver.source = self.resolver.source
+    resolver.source = int(self.resolver.source)
     assist = speedLimit.assist
-    assist.state = self.sla.state
-    assist.enabled = self.sla.is_enabled
-    assist.active = self.sla.is_active
+    assist.state = int(self.sla.state)
+    assist.enabled = bool(self.sla.is_enabled)
+    assist.active = bool(self.sla.is_active)
     assist.vTarget = float(getattr(self.sla, "reported_v_target", self.sla.output_v_target))  # device-patch sla-safety
     assist.aTarget = float(self.sla.output_a_target)
     shadow.publish(self, assist)  # device-patch sla-shadow: publication faults cannot escape

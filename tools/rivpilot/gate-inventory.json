@@ -107,7 +107,15 @@
     "tools/rivpilot/tests/test_sla_shadow.py::TestShadow::test_shadow_fault_log_context",
     "tools/rivpilot/tests/test_sla_shadow.py::TestShadow::test_shadow_reuses_control_timestamps_despite_processing_delay",
     "tools/rivpilot/tests/test_sla_shadow.py::TestShadow::test_unsupported_configuration_is_explicit_and_nonacting",
-    "tools/rivpilot/tests/test_sla_shadow.py::TestShadow::test_wire_fields_hold_grace_cap_and_intent"
+    "tools/rivpilot/tests/test_sla_shadow.py::TestShadow::test_wire_fields_hold_grace_cap_and_intent",
+    "tools/rivpilot/tests/test_sla_loss_ramp.py::TestLossRamp::test_driver_forced_zero_and_independent_lowering_still_win",
+    "tools/rivpilot/tests/test_sla_loss_ramp.py::TestLossRamp::test_half_second_flicker_requalifies_without_selection_step",
+    "tools/rivpilot/tests/test_sla_loss_ramp.py::TestLossRamp::test_long_loss_converges_and_cannot_chain_grace",
+    "tools/rivpilot/tests/test_sla_loss_ramp.py::TestLossRamp::test_random_flicker_no_large_drop_without_qualified_lower_limit",
+    "tools/rivpilot/tests/test_sla_loss_ramp.py::TestLossRamp::test_rate_mutations_are_detected",
+    "tools/rivpilot/tests/test_sla_loss_ramp.py::TestLossRamp::test_shortened_hold_mutation_is_detected",
+    "tools/rivpilot/tests/test_sla_loss_ramp.py::TestLossRamp::test_stall_cannot_accumulate_a_target_step",
+    "tools/rivpilot/tests/test_sla_shadow.py::TestShadow::test_numpy_inputs_publish_without_fault"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,
