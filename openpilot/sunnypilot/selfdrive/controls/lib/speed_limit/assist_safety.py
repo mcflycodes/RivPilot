@@ -11,6 +11,8 @@ State = custom.LongitudinalPlanSP.SpeedLimit.AssistState
 BUTTONS = (car.CarState.ButtonEvent.Type.accelCruise, car.CarState.ButtonEvent.Type.decelCruise,
            car.CarState.ButtonEvent.Type.resumeCruise, car.CarState.ButtonEvent.Type.setCruise)
 BUTTON_MASK = sum(1 << int(b) for b in BUTTONS)
+
+
 def target_ceiling():
   # Cruise imports SLA during initialization.
   from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
