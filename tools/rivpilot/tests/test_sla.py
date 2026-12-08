@@ -697,6 +697,10 @@ class TestSafetyBoundary(MessageRig):
         self.jump(600.)
         self.assertEqual(self.targets(100), [30.] * 100)
         self.assertNotIn(self.sla.state, ACTIVE_STATES)
+        # An earlier contained error must not leave stale reporting metadata after recovery.
+        self.sla.reported_v_target = 123.
+        self.drive(DT_MDL, 50)
+        self.assertEqual(self.sla.reported_v_target, self.sla.output_v_target)
 
   def test_target_ceiling_honors_car_and_model(self):
     self.limit(85)

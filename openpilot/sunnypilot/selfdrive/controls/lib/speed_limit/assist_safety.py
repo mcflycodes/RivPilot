@@ -62,6 +62,7 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override):
       sla.update(engaged, override, v_ego, a_ego, cluster, resolver.speed_limit,
                  resolver.speed_limit_final_last, resolver.speed_limit_valid or resolver.speed_limit_last_valid,
                  resolver.distance, planner.events_sp)
+      sla.reported_v_target = sla.output_v_target
       return selection
     fresh = planner.fresh_limit
     limit = fresh.update(sm, planner.resolver, engaged)
