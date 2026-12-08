@@ -28,7 +28,7 @@ def helper(mode=0, brand='rivian', cls=DesireHelper):
 
 def state(side='left', torque=0., speed=27.):
   return SimpleNamespace(vEgo=speed, leftBlinker=side == 'left', rightBlinker=side == 'right',
-                         steeringTorque=torque, steeringPressed=abs(torque) > 1.,
+                         steeringTorque=torque, steeringPressed=abs(torque) > 1., steeringAngleDeg=0.,
                          leftBlindspot=False, rightBlindspot=False, brakePressed=False)
 
 
@@ -58,7 +58,7 @@ class TestLaneChange(TestCase):
         dh = helper(brand=brand)
         cs = state(side)
         assert step(dh, cs) == PRE
-        cs.steeringTorque = sign * (3.1 if brand == 'rivian' else 1.1)
+        cs.steeringTorque = sign * (2.1 if brand == 'rivian' else 1.1)
         cs.steeringPressed = True
         assert step(dh, cs, 5) == PRE  # 0.25 seconds is too short.
         assert step(dh, cs) == START  # 0.30 seconds, not more than one model cycle late.
@@ -80,6 +80,81 @@ class TestLaneChange(TestCase):
       assert step(dh, cs) == OFF
       assert dh.desire == log.Desire.none
 
+  def test_hand_turn_consumes_confirmation(self):
+    for side, sign in [('left', 1), ('right', -1)]:
+      for angle in (15.01, -15.01, 30., -30.):
+        dh, cs = helper(), state(side, 0.4, 35 / 2.23694)
+        assert step(dh, cs, 160) == PRE
+        cs.vEgo = 26 / 2.23694
+        cs.steeringTorque, cs.steeringPressed = 3.5 * sign, True
+        cs.steeringAngleDeg = angle
+        assert step(dh, cs) == OFF
+        assert step(dh, cs, 20) == OFF
+        cs.steeringAngleDeg = 0.
+        assert step(dh, cs, 40) == OFF
+        step(dh, state('none'), 20)
+        cs = state(side)
+        assert step(dh, cs) == PRE
+        cs.steeringTorque, cs.steeringPressed = 2.1 * sign, True
+        cs.steeringAngleDeg = 15.0
+        assert step(dh, cs, 6) == START
+
+  def test_angle_gate_timer_and_platform_scope(self):
+    for mode in range(1, 6):
+      dh, cs = helper(mode), state()
+      step(dh, cs)
+      cs.steeringAngleDeg = 16.
+      assert step(dh, cs, 100) == OFF
+    dh, cs = helper(brand='other'), state()
+    step(dh, cs)
+    cs.steeringAngleDeg = 30.
+    cs.steeringTorque, cs.steeringPressed = 1.1, True
+    assert step(dh, cs, 6) == START  # No Rivian angle calibration on other ports.
+
+  def test_brake_consumes_nudge_confirmation(self):
+    for side in ('left', 'right'):
+      dh, cs = helper(), state(side)
+      step(dh, cs)
+      cs.brakePressed = True
+      assert step(dh, cs) == OFF
+      cs.brakePressed = False
+      cs.steeringTorque, cs.steeringPressed = (2.1 if side == 'left' else -2.1), True
+      assert step(dh, cs, 20) == OFF
+    dh, cs = helper(), state()
+    step(dh, cs)
+    cs.steeringTorque, cs.steeringPressed = 2.1, True
+    assert step(dh, cs, 6) == START
+    cs.brakePressed = True
+    assert step(dh, cs) == START  # Braking after confirmation does not undo a model pulse.
+    for mode in range(1, 6):
+      dh, cs = helper(mode), state()
+      step(dh, cs)
+      cs.brakePressed = True
+      assert step(dh, cs, 100) == PRE  # Existing timer brake latch, not the nudge cancel rule.
+
+  def test_confirmation_counter_magnitude_and_direction(self):
+    for side, sign in [('left', 1), ('right', -1)]:
+      dh, cs = helper(), state(side)
+      step(dh, cs)
+      cs.steeringTorque, cs.steeringPressed = -1.25 * sign, True
+      assert step(dh, cs, 20) == PRE
+      cs.steeringTorque = -2.0 * sign
+      assert step(dh, cs, 20) == PRE
+      cs.steeringTorque = -2.01 * sign
+      assert step(dh, cs) == OFF
+      # The nudge sign must hold even when the independent counter-torque abort is inactive.
+      dh, cs = helper(), state(side)
+      step(dh, cs)
+      cs.steeringTorque, cs.steeringPressed = -4. * sign, False
+      assert step(dh, cs, 20) == PRE
+      cs.steeringTorque = 2.1 * sign
+      assert step(dh, cs, 6) == START  # Rivian confirmation uses raw torque, not steeringPressed.
+
+  def test_fresh_hand_turn_and_genuine_highway_replays(self):
+    assert replay('c4_turn') == (1, 0)
+    assert replay('d8_first') == (1, 0)
+    assert replay('d8_second') == (1, 0)
+
   def test_held_torque_requires_release(self):
     for side, sign in [('left', 1), ('right', -1)]:
       dh = helper()
@@ -93,7 +168,7 @@ class TestLaneChange(TestCase):
       assert step(dh, cs, 6) == START
 
   def test_resting_and_short_pulses(self):
-    for torque in (1.1, 1.73, 2.79, 3.0):
+    for torque in (0.73, 1.21, 1.73, 2.0):
       dh = helper()
       cs = state()
       step(dh, cs)
