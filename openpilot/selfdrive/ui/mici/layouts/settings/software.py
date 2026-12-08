@@ -35,7 +35,7 @@ class UpdaterState(IntEnum):
 
 class SoftwareInfoLayoutMici(InfoLayoutMici):
   def __init__(self):
-    super().__init__("RivPilot version", "", "branch", "")
+    super().__init__("RivPilot", "", "branch", "")
 
   def _update_state(self):
     super()._update_state()
