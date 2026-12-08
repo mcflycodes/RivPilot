@@ -13,7 +13,7 @@ REMOTE = ["dev", "dev-src", "dev-a", "dev-a-src", "stg-a", "stg-a-src", "rel2026
           "upcoming/dev", "upcoming/dev-pre", "release-tizi", "staging", "master", "old-prebuilt", "instructions"]
 
 
-@pytest.mark.parametrize("branch", ["dev", "dev-a", "stg-a", "rel2026", "upcoming/dev-pre", "old-prebuilt"])
+@pytest.mark.parametrize("branch", ["dev", "dev-a", "stg-a", "rel2026", "upcoming/dev-pre", "old-prebuilt", "rivpilot", "rivpilot-staging"])
 def test_prebuilt(branch):
   assert is_prebuilt_branch(branch, REMOTE)
 

@@ -35,6 +35,13 @@ def method(path, cls, name, env):
   return namespace[name]
 
 
+@pytest.fixture(autouse=True)
+def clear_channel_cache():
+  version.is_rivpilot_prebuilt.cache_clear()
+  yield
+  version.is_rivpilot_prebuilt.cache_clear()
+
+
 @pytest.fixture(params=CHANNELS)
 def channel(request, monkeypatch):
   metadata = version.build_metadata_from_dict({'channel': request.param})
@@ -169,3 +176,11 @@ def test_updater_publishes_only_prebuilts_even_with_stale_cache(channel, branche
   method('openpilot/system/updated/updated.py', 'Updater', 'set_params', env)(updater, False, 0, None)
   expected = ','.join(b for b in branches if b in CHANNELS)
   updater.params.put.assert_any_call('UpdaterAvailableBranches', expected, block=True)
+
+
+def test_prebuilt_policy_reads_metadata_once_per_process(monkeypatch):
+  metadata = Mock(return_value=version.build_metadata_from_dict({'channel': 'rivpilot'}))
+  monkeypatch.setattr(version, 'get_build_metadata', metadata)
+  for _ in range(60):
+    assert version.is_rivpilot_prebuilt()
+  metadata.assert_called_once_with()

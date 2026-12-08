@@ -14,8 +14,9 @@ known risks and any device validation needed for the change. No workflow contact
 | rivpilot-release-RUN-ATTEMPT | Permanent tag at an exact released prebuilt commit |
 
 On `rivpilot` and `rivpilot-staging`, Quickboot Mode is hidden and its callback cannot
-remove the prebuilt marker. The updater and both device UIs restrict branch choices to
-these two prebuilt channels, including cached lists; a stale source target falls back to
+remove the prebuilt marker. The updater and the base, sunnypilot, and mici branch lists
+(including the mici Developer selector) restrict choices to these two prebuilt channels,
+including cached lists; a stale source target falls back to
 the installed branch. These artifact guards do not change upstream channel classification
 or disable alpha longitudinal, angle steering, or other developer controls. Source installs
 retain their existing branch choices and Quickboot behavior. Branch names rely on the
