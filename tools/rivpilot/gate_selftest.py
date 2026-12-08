@@ -412,6 +412,23 @@ def drop_source_from_debounce(tree):
        "    if (None if current is None else current[1]) != (None if self.candidate is None else self.candidate[1]):  # (fault)\n")
 
 
+PARSE_OUTPUTS = "openpilot/sunnypilot/modeld_v2/parse_model_outputs.py"
+LEAD_LAYOUT_PARSE = """      lead_shape = (ModelConstants.LEAD_TRAJ_LEN, ModelConstants.LEAD_WIDTH)
+      lead_mhp_size = ModelConstants.LEAD_MHP_N * (2 * int(np.prod(lead_shape)) + ModelConstants.LEAD_MHP_SELECTION)
+      if outs['lead'].shape[1] == lead_mhp_size:
+        self.parse_mdn('lead', outs, out_shape=lead_shape, in_N=ModelConstants.LEAD_MHP_N, out_N=ModelConstants.LEAD_MHP_SELECTION)
+      else:
+        self.parse_mdn('lead', outs, out_shape=(ModelConstants.LEAD_MHP_SELECTION, *lead_shape), in_N=1, out_N=0)
+"""
+
+
+def revert_lead_parse_layout(tree):
+  """Infer the lead head's layout from its size again (the parser before sunnypilot #2168): Cheddar's single
+  144-float means-then-stds vector reads as three weightless hypotheses, so its stds are exp(means)."""
+  edit(tree, PARSE_OUTPUTS, LEAD_LAYOUT_PARSE,
+       "      self.parse_mdn('lead', outs, out_shape=(ModelConstants.LEAD_TRAJ_LEN, ModelConstants.LEAD_WIDTH))\n")
+
+
 # (name, gate, fault, text the gate's problems must contain)
 CASES = [
   ("renamed patch test file", "patches",
@@ -467,6 +484,9 @@ CASES = [
   ("modeld v2 curvature floor reverted", "upstream",
    lambda t: edit(t, "openpilot/sunnypilot/modeld_v2/modeld.py", "max(2.5, v_ego)", "max(1.0, v_ego)"),
    "NEW FAILURE: openpilot/sunnypilot/modeld_v2/tests/test_action_curvature_floor.py::test_action_curvature_floor"),
+  ("modeld v2 lead parse fix reverted (sunnypilot #2168: Cheddar's means-then-stds vector inferred as hypotheses)", "upstream",
+   revert_lead_parse_layout,
+   "NEW FAILURE: openpilot/sunnypilot/modeld_v2/tests/test_parse_model_outputs.py::TestParseModelOutputs::test_parse_lead_means_then_stds"),
 ]
 # session-finalization faults (N5), each against both test gates: an abort after the tests ran must
 # be rejected whatever exit status it chooses, and however the finalization hook chain is left
