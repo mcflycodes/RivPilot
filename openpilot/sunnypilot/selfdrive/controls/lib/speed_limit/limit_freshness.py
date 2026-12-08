@@ -249,7 +249,6 @@ class FreshLimit:
     self.selection_prev = selection
     events = getattr(sm["carState"], "buttonEvents", ())
     direct_types = {b.type for b in events if b.type in BUTTONS}
-    indication = bool(events)
     direct = bool(direct_types)
     resume_mask = 1 << int(RESUME_BUTTON)
     # selfdrived accumulates releases at car rate, so a short click cannot disappear between model frames.
@@ -257,13 +256,14 @@ class FreshLimit:
       state = sm["selfdriveStateSP"]
       toggle = state.buttonsReleaseToggle
       indications = state.buttonsPressed | (toggle ^ self.release_toggle)
-      indication |= bool(indications)
       observed = indications & BUTTON_MASK
       buttons = bool(observed)
       self.release_toggle = toggle
     except (KeyError, AttributeError):
       observed = 0
       buttons = False
+    # MADS can leave LKAS pressed indefinitely; only cruise-button evidence settles this window.
+    indication = direct or buttons
     resume = RESUME_BUTTON in direct_types or bool(observed & resume_mask)
     speed_button = bool(direct_types - {RESUME_BUTTON}) or bool(observed & ~resume_mask)
     self.ignore_selection_change = not ENGAGEMENT_IS_SPEED_CHOICE and (not self.engaged_prev or (resume and not speed_button))

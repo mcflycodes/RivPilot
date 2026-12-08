@@ -58,7 +58,7 @@ class TestResumeOrdering(unittest.TestCase):
     self.assertAlmostEqual(self.step(r, buttons=(Button.resumeCruise,)), 30.)  # Too late to undo a choice.
 
   def test_explicit_buttons_win_without_deferral(self):
-    for buttons in ((Button.decelCruise,), (Button.resumeCruise, Button.decelCruise), (Button.gapAdjustCruise,)):
+    for buttons in ((Button.decelCruise,), (Button.resumeCruise, Button.decelCruise), (Button.accelCruise,), (Button.setCruise,)):
       r = self.rig()
       r.set_speed = 30.
       self.assertAlmostEqual(self.step(r, buttons=buttons), 30.)
@@ -81,3 +81,46 @@ class TestResumeOrdering(unittest.TestCase):
     self.assertAlmostEqual(self.step(r), 65.)
     self.assertIsNone(r.planner.fresh_limit.manual_since)
     self.assertAlmostEqual(self.step(r), 65.)
+
+  def test_stuck_lkas_bit_does_not_mask_delayed_resume(self):
+    from opendbc.car import structs
+    from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
+    for accumulated in (False, True):
+      r = self.rig()
+      tracker = ButtonStateTracker()
+      cs = structs.CarState()
+      cs.buttonEvents = [structs.CarState.ButtonEvent(type=Button.lkas, pressed=True)]
+      tracker.update(cs)  # Enhanced MADS emits this press without a release.
+      cs.buttonEvents = []
+      tracker.update(cs)
+      state = SimpleNamespace()
+      tracker.publish(state)
+      r.sm['selfdriveStateSP'] = state
+      self.assertEqual(state.buttonsPressed, 1 << int(Button.lkas))
+      r.set_speed = 30.
+      self.assertAlmostEqual(self.step(r), 74.75)
+      self.assertIsNotNone(r.planner.fresh_limit.pending_selection)
+      self.assertAlmostEqual(self.step(r, advance=False), 74.75)
+      if accumulated:
+        cs.buttonEvents = [structs.CarState.ButtonEvent(type=Button.resumeCruise, pressed=False)]
+        tracker.update(cs)
+        tracker.publish(state)
+        target = self.step(r)
+      else:
+        target = self.step(r, buttons=(Button.resumeCruise,))
+      self.assertAlmostEqual(target, 74.75)
+      self.assertIsNone(r.planner.fresh_limit.manual_since)
+      self.assertIsNone(r.planner.fresh_limit.pending_selection)
+      self.assertEqual(state.buttonsPressed, 1 << int(Button.lkas))
+      self.assertAlmostEqual(self.step(r), 74.75)
+      r.doCleanups()
+
+  def test_non_cruise_events_do_not_spend_resume_window(self):
+    for button in (Button.lkas, Button.gapAdjustCruise):
+      r = self.rig()
+      r.set_speed = 30.
+      self.assertAlmostEqual(self.step(r, buttons=(button,)), 74.75)
+      self.assertAlmostEqual(self.step(r, advance=False, buttons=(button,)), 74.75)
+      self.assertAlmostEqual(self.step(r, buttons=(Button.resumeCruise,)), 74.75)
+      self.assertIsNone(r.planner.fresh_limit.manual_since)
+      r.doCleanups()

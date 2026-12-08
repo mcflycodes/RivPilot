@@ -100,18 +100,19 @@ mapd_manager remains subject to process-health monitoring: genuine process death
   selection. It emits the same once-per-loss alert; forced zero, driver changes, and lead braking
   still win. Fresh qualification is required to resume automatic map following.
 - **Engagement is not a speed choice.** The engaging stalk tap and selection drift while disengaged do not arm a manual
-  override. A selection change with no button indication waits for the next received carState
+  override. A selection change with no cruise-button indication waits for the next received carState
   frame before becoming a manual override. A Resume indication on that frame (direct event or
   accumulated release toggle) identifies a restoration and preserves the applied target.
   Rereading the same carState does not spend the window. Without Resume on the next frame,
   the change becomes a manual override, retaining its original action time and blocked limit.
-  Explicit button indications do not wait; a speed button still wins alongside Resume.
+  Only cruise-button evidence settles this window; unrelated events or a latched MADS LKAS bit
+  do not block deferral. Explicit cruise-button indications do not wait; a speed button still wins alongside Resume.
   SLA follows a current map limit after its normal hold and engagement guard.
   The engagement policy is controlled by
   `ENGAGEMENT_IS_SPEED_CHOICE` in `limit_freshness.py`. A wheel click even one frame after engagement, or a stalk set
   change while already engaged, is a real speed choice and still overrides Assist.
 - **Manual set speed wins.** A driver set-speed change while already engaged on the preceding
-  frame takes precedence immediately when accompanied by a button indication; an unmarked
+  frame takes precedence immediately when accompanied by a cruise-button indication; an unmarked
   selection change uses the one-carState-frame ordering window above, including during the
   engagement guard and a pending candidate's hold. Wheel/stalk events count
   even at the 20/85 mph clamp or when a unit conversion rounds to the same number.
