@@ -1,42 +1,26 @@
-"""Independent acceptance oracle for the sla-fresh / sla-follows / sla-manual contract.
+"""Independent input-derived acceptance oracle for RivPilot SLA.
 
-Drives the real resolver, Speed Limit Assist and planner (and, in the bridge rig, the real map bridge
-over real files) with scripted and randomized input sequences, and judges the planner's cruise target
-against a model built only from those inputs and the published message envelopes: it reads nothing
-from FreshLimit or SolutionWatch. Properties, checked together on every frame:
+The model reads only supplied messages, envelopes, driver selections/actions, engagement,
+forced slowdown and planner outputs. It never reads FreshLimit or SolutionWatch state.
+Every frame checks:
+- P1: forced slowdown is zero.
+- P2: disengagement and the ENTIRE manual-lock interval retain the driver's selection.
+  The lock records the current/pending value at the action; only a different candidate first
+  seen afterward, current continuously for two seconds, can release it.
+- P3/P5: a raise requires qualified map evidence within its fixed two-second grace and
+  a native generation within the end-to-end age budget.
+- P7: qualified, unblocked map limits apply with the 85 mph car ceiling; car evidence can
+  only tighten the previous target and selection.
+- P8: the target cannot exceed the car/model ceiling or a higher explicit driver selection.
+- P10: after grace, min(selection, last authorized target) persists without timeout.
+- P9: bridge payload, generation, validity and expiry match the independently dated input.
 
-  P0 derivation   the target is 0 (forced), the selection, or 1.15 x a limit value the sequence fed
-  P1 forced       a forced slowdown (v_cruise 0) gives 0 on that frame
-  P2 manual/off   a set-speed change gives the selection on that frame; disengaged frames give it too
-  P3 application  a raising value has a qualifying frame at most GRACE ago and within the current
-    and hold      engagement: a frame on which the same (source, value) had been current on every frame
-                  of the last HOLD seconds (either direction, after any loss, after a re-engagement). The
-                  grace is fixed and does not chain through one-frame recoveries (they make no qualifying
-                  frame), and nothing applied before a disengagement survives it
-  P5 budget       the originating solution behind a raised map value is at most BUDGET old: the
-                  native write the bridge read (bridge rig) or the dated time the message's expiry stands
-                  for (planner rig), never the receipt, so a delivery delay cannot renew it
-  P6 car          a car-sourced limit never puts the target above the selection
-  P7 liveness     a value current on every frame of the last HOLD seconds, with longitudinal control on
-                  for SLA's guard, no re-arm block and no forced slowdown, is in the target by then
-  P8 ceiling      the numeric ceiling, as one more assertion: at most max(selection, 1.15 x a value
-                  current within the last GRACE)
-  P10 loss        after grace, min(selection, last authorized target) persists; manual/off clears it.
-                  Car evidence can only tighten it; qualified map evidence replaces it.
-  P9 envelope     (bridge rig) the bridge's message carries the payload the model says it read (the
-                  latest write before the read began: a rename landing during the publish is not it),
-                  marks it valid exactly when the model says the write is numerically a limit and the
-                  solution is live (written after the bridge's previous observation, within the bridge
-                  window on both clocks, the bridge's GPS live), and when valid carries exactly the
-                  expiry the model computes (dated time + window), 0 otherwise
-
-"Current" is the oracle's own reading of the inputs: the latest limit message of the selected source,
-legit, received within the message window, (map) with the planner's monotonic clock at or before the
-message's solution expiry and the planner's GPS live. The mixed rig selects the way the resolver does
-under map priority: the map while its latest payload holds a limit, else the car. The scripted rows are
-Review reproductions (independent review findings: unobserved_generation, off_then_loss,
-grace_chain, the two coincident manual changes, layered_age, delivery_delay, the two replacement races)
-and the owner's behaviour rows.
+Source selection uses valid, fresh envelopes, including producer expiry, before map priority.
+The scripted and randomized sequences cover pending/guard overrides, button actions, stale
+source shadowing, long loss, malformed numeric inputs, recovery, source changes and forced
+zero. Separate input-derived property rows exercise runtime setting clamps and Warning mode.
+The unchanged transition grace can retain a prior qualified target while a new lower raw
+candidate waits for its hold; it is not an instantaneous raw-limit ceiling.
 """
 import os
 import random
