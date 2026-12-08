@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import subprocess
+import time
 
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.swaglog import cloudlog
@@ -20,10 +21,35 @@ TESTED_BRANCHES = RELEASE_BRANCHES + ['devel-staging', 'nightly-dev'] + RELEASE_
 RIVPILOT_PREBUILT_CHANNELS = ("rivpilot", "rivpilot-staging")
 
 
+_rivpilot_channel_retry_at = 0.0
+RIVPILOT_CHANNEL_RETRY_SECONDS = 5.0
+
+
 @cache
+def _rivpilot_prebuilt_status() -> bool:
+  """Cache only a successful channel lookup; failed lookups raise and are not cached."""
+  channel = get_build_metadata().channel
+  if not channel:
+    # get_short_branch caches even a transient git failure. Bypass that cache only
+    # for this guard, without invalidating upstream callers' cached metadata.
+    channel = get_short_branch.__wrapped__(BASEDIR)
+  if not channel:
+    raise ValueError("Unable to determine installed channel")
+  return channel in RIVPILOT_PREBUILT_CHANNELS
+
+
 def is_rivpilot_prebuilt() -> bool:
-  """Artifact policy only; the installed channel stays fixed until process restart."""
-  return get_build_metadata().channel in RIVPILOT_PREBUILT_CHANNELS
+  """Keep artifact guards enabled while detection fails; retry without per-frame I/O."""
+  global _rivpilot_channel_retry_at
+  if time.monotonic() < _rivpilot_channel_retry_at:
+    return True
+  try:
+    return _rivpilot_prebuilt_status()
+  except Exception:
+    # Missing/unreadable metadata must never enable prebuilt deletion or source
+    # branch choices. A healthy channel remains cached until process restart.
+    _rivpilot_channel_retry_at = time.monotonic() + RIVPILOT_CHANNEL_RETRY_SECONDS
+    return True
 
 
 def available_update_branches(branches: Iterable[str]) -> list[str]:

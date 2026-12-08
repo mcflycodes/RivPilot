@@ -18,9 +18,16 @@ remove the prebuilt marker. The updater and the base, sunnypilot, and mici branc
 (including the mici Developer selector) restrict choices to these two prebuilt channels,
 including cached lists; a stale source target falls back to
 the installed branch. These artifact guards do not change upstream channel classification
-or disable alpha longitudinal, angle steering, or other developer controls. Source installs
-retain their existing branch choices and Quickboot behavior. Branch names rely on the
-protected publication process above; they are not verification of a downloaded artifact.
+or disable alpha longitudinal, angle steering, or other developer controls. Healthy source
+installs retain their existing branch choices and Quickboot behavior.
+
+If channel detection fails, artifact guards stay enabled (Quickboot stays locked and branch
+choices stay restricted) while detection retries at most once every five seconds.
+Persistent detection failure keeps those restrictions, even on a source checkout; a
+successful lookup is cached until process restart. The first empty git lookup may make
+one extra attempt to bypass upstream's cached failure; subsequent retries are rate-limited.
+Branch names rely on the protected publication process above; they are not verification of
+a downloaded artifact.
 
 Before enabling deployment, configure the public repository's `release` environment with
 a required reviewer and a deployment branch policy allowing only `main`. A maintainer must

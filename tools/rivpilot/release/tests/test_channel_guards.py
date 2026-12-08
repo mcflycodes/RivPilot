@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -36,10 +36,11 @@ def method(path, cls, name, env):
 
 
 @pytest.fixture(autouse=True)
-def clear_channel_cache():
-  version.is_rivpilot_prebuilt.cache_clear()
+def clear_channel_cache(monkeypatch):
+  version._rivpilot_prebuilt_status.cache_clear()
+  monkeypatch.setattr(version, '_rivpilot_channel_retry_at', 0.0)
   yield
-  version.is_rivpilot_prebuilt.cache_clear()
+  version._rivpilot_prebuilt_status.cache_clear()
 
 
 @pytest.fixture(params=CHANNELS)
@@ -184,3 +185,78 @@ def test_prebuilt_policy_reads_metadata_once_per_process(monkeypatch):
   for _ in range(60):
     assert version.is_rivpilot_prebuilt()
   metadata.assert_called_once_with()
+
+
+@pytest.fixture
+def failing_git_channel(monkeypatch):
+  # Use the real upstream cached helper, including its cached-empty behavior.
+  from openpilot.common import git
+  git.get_short_branch.cache_clear()
+  run = Mock(return_value='')
+  monkeypatch.setattr(git, 'run_cmd_default', run)
+  monkeypatch.setattr(version, 'get_short_branch', git.get_short_branch, raising=False)
+  monkeypatch.setattr(version, 'get_build_metadata',
+                      lambda: version.build_metadata_from_dict({'channel': git.get_short_branch(version.BASEDIR)}))
+  clock = Mock(return_value=100.0)
+  monkeypatch.setattr(version, 'time', SimpleNamespace(monotonic=clock))
+  yield run, clock
+  git.get_short_branch.cache_clear()
+
+
+@pytest.mark.parametrize('channel_name', [*CHANNELS, 'my-source'])
+def test_guard_recovers_from_cached_empty_git_channel(failing_git_channel, channel_name):
+  run, clock = failing_git_channel
+  assert version.is_rivpilot_prebuilt()  # Fail closed during the initial failure.
+  assert run.call_count == 2  # One cached lookup, then one uncached attempt.
+  run.return_value = channel_name
+  clock.return_value = 104.99
+  assert version.is_rivpilot_prebuilt()
+  assert run.call_count == 2
+  clock.return_value = 105.0
+  assert version.is_rivpilot_prebuilt() == (channel_name in CHANNELS)
+  assert run.call_count == 3
+  # Success is cached, even beyond the retry period. Upstream's empty cache is untouched.
+  for now in (110.0, 1000.0):
+    clock.return_value = now
+    assert version.is_rivpilot_prebuilt() == (channel_name in CHANNELS)
+  assert run.call_count == 3
+  assert version.get_short_branch(version.BASEDIR) == ''
+  assert run.call_count == 3
+
+
+def test_persistent_git_failure_stays_protected_and_rate_limited(failing_git_channel, tmp_path):
+  run, clock = failing_git_channel
+  marker = tmp_path / 'prebuilt'
+  marker.touch()
+  env, _ = ui_env(version.build_metadata_from_dict({'channel': ''}))
+  env.update(PREBUILT_PATH=str(marker), Path=Path)
+  callback = method(UI + 'sunnypilot/layouts/settings/developer.py', 'DeveloperLayoutSP', '_on_prebuilt_toggled', env)
+  for frame in range(1200):  # 20 seconds at 60 FPS; no sleeps or timing-sensitive assertions.
+    clock.return_value = 100.0 + frame / 60
+    assert version.is_rivpilot_prebuilt()
+    assert version.available_update_branches(BRANCHES) == list(CHANNELS)
+    callback(False)
+  assert marker.is_file()
+  assert run.call_count == 5  # Initial cached miss + attempts at 100, 105, 110, 115.
+
+
+@pytest.mark.parametrize('error', [OSError('unreadable metadata'), ValueError('invalid metadata')])
+def test_metadata_errors_retry_without_disabling_guards(monkeypatch, error):
+  metadata = Mock(side_effect=error)
+  monkeypatch.setattr(version, 'get_build_metadata', metadata)
+  clock = Mock(return_value=100.0)
+  monkeypatch.setattr(version, 'time', SimpleNamespace(monotonic=clock))
+  for _ in range(60):
+    assert version.is_rivpilot_prebuilt()
+  metadata.assert_called_once_with()
+  clock.return_value = 105.0
+  assert version.is_rivpilot_prebuilt()
+  assert metadata.call_count == 2
+  metadata.side_effect = None
+  metadata.return_value = version.build_metadata_from_dict({'channel': 'rivpilot'})
+  clock.return_value = 110.0
+  assert version.is_rivpilot_prebuilt()
+  assert metadata.call_count == 3
+  clock.return_value = 120.0
+  assert version.is_rivpilot_prebuilt()
+  assert metadata.call_count == 3
