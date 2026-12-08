@@ -21,6 +21,7 @@ from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.selfdrived.events import Events, ET
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
 from openpilot.selfdrive.selfdrived.state import StateMachine
+from openpilot.selfdrive.controls.lib.lane_change_override import LaneChangeOverride
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
 
 from openpilot.common.version import get_build_metadata
@@ -82,6 +83,7 @@ class SelfdriveD:
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
     self.excessive_actuation_check = ExcessiveActuationCheck()
+    self.lane_change_override = LaneChangeOverride()
     self.excessive_actuation = self.params.get("Offroad_ExcessiveActuation") is not None
     self.big_model_loading = False
     self.big_model_active = False
@@ -377,6 +379,11 @@ class SelfdriveD:
     # ******************************************************************************************
 
     # Handle lane change
+    if self.CP.brand == 'rivian':
+      paused = self.lane_change_override.update_from_state(self.enabled, self.mads, CS, self.sm)
+      if paused:
+        self.events.add(EventName.steerTempUnavailableSilent)
+
     if self.sm['modelV2'].meta.laneChangeState == LaneChangeState.preLaneChange:
       direction = self.sm['modelV2'].meta.laneChangeDirection
       mdv2sp = self.sm['modelDataV2SP']
@@ -658,6 +665,7 @@ class SelfdriveD:
     ss_sp_msg = messaging.new_message('selfdriveStateSP')
     ss_sp_msg.valid = True
     ss_sp = ss_sp_msg.selfdriveStateSP
+    ss_sp.laneChangePaused = self.lane_change_override.paused
     mads = ss_sp.mads
     mads.state = self.mads.state_machine.state
     mads.enabled = self.mads.enabled

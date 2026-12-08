@@ -63,6 +63,8 @@ class ControlsExt(ModelStateBase):
       self._param_update_time = time.monotonic()
 
   def get_lat_active(self, sm: messaging.SubMaster) -> bool:
+    if self.CP.brand == 'rivian' and sm['selfdriveStateSP'].laneChangePaused:
+      return False
     if self.blinker_pause_lateral.update(sm['carState']):
       return False
 

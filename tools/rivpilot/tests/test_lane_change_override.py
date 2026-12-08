@@ -1,0 +1,213 @@
+from types import SimpleNamespace
+from unittest import mock
+
+import numpy as np
+
+from . import host_env  # noqa: F401
+from openpilot.cereal import log, custom
+from openpilot.selfdrive.controls.lib.lane_change_override import LaneChangeOverride, lane_keeping_plan
+from openpilot.selfdrive.selfdrived.events import Events, ET, EVENTS
+from openpilot.selfdrive.selfdrived.state import StateMachine
+from openpilot.sunnypilot.mads.state import StateMachine as MadsStateMachine
+from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
+from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
+from opendbc.car.rivian import ext_controller
+from opendbc.car.rivian.values import RivianFlags
+
+
+def inputs(left=True, curvature=0.):
+  cs = SimpleNamespace(steeringTorque=0., steeringPressed=False, leftBlindspot=False, rightBlindspot=False,
+                       leftBlinker=left, rightBlinker=not left, vEgo=25.)
+  x = np.linspace(0., 100., 33)
+  centre = 0.5 * curvature * x ** 2
+  lines = [SimpleNamespace(x=x.tolist(), y=(centre + offset).tolist()) for offset in (-5.25, -1.75, 1.75, 5.25)]
+  meta = SimpleNamespace(laneChangeState=log.LaneChangeState.laneChangeStarting,
+                         laneChangeDirection=log.LaneChangeDirection.left if left else log.LaneChangeDirection.right,
+                         desireState=[0., 0., 0., 0.5, 0.5])
+  model = SimpleNamespace(meta=meta, laneLines=lines, laneLineProbs=[.9]*4,
+                          position=SimpleNamespace(x=x.tolist(), y=centre.tolist()),
+                          action=SimpleNamespace(desiredCurvature=curvature))
+  return cs, model
+
+
+def tick(guard, cs, model, frames=1, **kw):
+  for _ in range(frames):
+    guard.test_frame = getattr(guard, 'test_frame', 0) + 1
+    paused = guard.update(True, cs, model, model_id=guard.test_frame // 5, **kw)
+  return paused
+
+
+def settled(cs, model):
+  cs.steeringTorque = 0.
+  cs.leftBlinker = cs.rightBlinker = False
+  model.meta.laneChangeState = log.LaneChangeState.off
+  model.meta.desireState = [0.]*8
+
+
+def test_tap_pauses_without_disengagement_and_resumes_after_one_second_off():
+  for left in (True, False):
+    guard = LaneChangeOverride()
+    cs, model = inputs(left)
+    assert not tick(guard, cs, model)
+    cs.steeringTorque = -1. if left else 1.
+    assert tick(guard, cs, model)
+    cs.steeringTorque = 0.
+    assert tick(guard, cs, model, 150)
+    settled(cs, model)
+    assert tick(guard, cs, model, 99)
+    assert not tick(guard, cs, model, 5)
+    assert guard.direction == log.LaneChangeDirection.none
+
+
+def test_latched_signal_and_opposite_cancel_stay_paused_through_turn():
+  guard = LaneChangeOverride()
+  cs, model = inputs()
+  cs.steeringTorque = -1.
+  assert tick(guard, cs, model)
+  settled(cs, model)
+  cs.leftBlinker = True
+  assert tick(guard, cs, model, 12000)
+  cs.leftBlinker, cs.rightBlinker = False, True
+  assert tick(guard, cs, model, 260)
+  cs.rightBlinker = False
+  assert tick(guard, cs, model, 99)
+  assert not tick(guard, cs, model, 5)
+
+
+def test_pending_0004_command_cannot_resume_even_with_clean_position_plan():
+  guard = LaneChangeOverride()
+  cs, model = inputs()
+  cs.steeringTorque = -1.
+  assert tick(guard, cs, model)
+  settled(cs, model)
+  model.action.desiredCurvature = .004
+  assert tick(guard, cs, model, 500)
+  assert not lane_keeping_plan(model, cs.vEgo)
+  model.action.desiredCurvature = 0.
+  assert tick(guard, cs, model, 44)
+  assert not tick(guard, cs, model, 10)
+  assert model.action.desiredCurvature == 0.
+
+
+def test_no_resume_for_offset_path_turn_desire_blindspot_or_invalid_model():
+  for failure in ('path', 'turn', 'bsm', 'invalid', 'missing', 'nan'):
+    guard = LaneChangeOverride()
+    cs, model = inputs()
+    cs.steeringTorque = -1.
+    tick(guard, cs, model)
+    settled(cs, model)
+    kw = {}
+    if failure == 'path':
+      model.position.y = [1.]*33
+    if failure == 'turn':
+      kw['turn_desire'] = True
+    if failure == 'bsm':
+      cs.leftBlindspot = True
+    if failure == 'invalid':
+      kw['model_valid'] = False
+    if failure == 'missing':
+      model.laneLines = []
+    if failure == 'nan':
+      model.position.y[10] = float('nan')
+    assert tick(guard, cs, model, 500, **kw)
+
+
+def test_stale_model_is_not_ten_distinct_clear_frames():
+  guard = LaneChangeOverride()
+  cs, model = inputs()
+  cs.steeringTorque = -1.
+  guard.update(True, cs, model, model_id=0)
+  settled(cs, model)
+  for _ in range(500):
+    assert guard.update(True, cs, model, model_id=1)
+  assert guard.clear_frames == 1
+
+
+def test_curved_lane_can_resume_without_waiting_for_straight_road():
+  for curvature in (-.002, .002):
+    cs, model = inputs(curvature=curvature)
+    assert lane_keeping_plan(model, cs.vEgo)
+    model.action.desiredCurvature += .004
+    assert not lane_keeping_plan(model, cs.vEgo)
+
+
+def test_counter_and_strong_same_direction_raw_torque_thresholds():
+  for left in (True, False):
+    sign = 1 if left else -1
+    for trigger in (-1., 2.5):
+      guard = LaneChangeOverride()
+      cs, model = inputs(left)
+      for torque in (1.33, 2.15, 2.49, -.99):
+        cs.steeringTorque = torque * sign
+        assert not tick(guard, cs, model)
+      cs.steeringTorque = trigger * sign
+      assert tick(guard, cs, model)  # steeringPressed remains False.
+
+
+def test_pause_alert_does_not_disable_either_engagement_state_machine():
+  events, events_sp = Events(), EventsSP()
+  stock = StateMachine()
+  stock.state = log.SelfdriveState.OpenpilotState.enabled
+  sd = SimpleNamespace(state_machine=stock, events=events, events_sp=events_sp, enabled=True)
+  mads = MadsStateMachine(SimpleNamespace(selfdrive=sd))
+  mads.state = custom.ModularAssistiveDrivingSystem.ModularAssistiveDrivingSystemState.enabled
+  events.add(log.OnroadEvent.EventName.steerTempUnavailableSilent)
+  assert set(EVENTS[log.OnroadEvent.EventName.steerTempUnavailableSilent]) == {ET.WARNING}
+  assert stock.update(events) == (True, True)
+  assert mads.update() == (True, True)
+
+
+def test_real_daemon_entrypoint_handles_mads_only_engagement():
+  cs, model = inputs()
+  cs.steeringTorque = -1.
+
+  class SM(dict):
+    valid = {'modelV2': True, 'modelDataV2SP': True, 'lateralManeuverPlan': False}
+    alive = {'modelV2': True, 'modelDataV2SP': True}
+    logMonoTime = {'modelV2': 123}
+
+  sm = SM(modelV2=model, modelDataV2SP=SimpleNamespace(laneTurnDirection=custom.ModelDataV2SP.TurnDirection.none))
+  # available is an unused member in the daemon; enabled_toggle is what is
+  # published as mads.available and what the real control path consumes.
+  mads = SimpleNamespace(enabled_toggle=True, enabled=True, available=False)
+  guard = LaneChangeOverride()
+  assert guard.update_from_state(False, mads, cs, sm)
+  ss = custom.SelfdriveStateSP.new_message()
+  assert not ss.laneChangePaused  # Append-only field defaults safely on old messages.
+  ss.laneChangePaused = guard.paused
+  ss.mads.available = ss.mads.active = ss.mads.enabled = True
+  sm['selfdriveStateSP'] = ss
+  controls = SimpleNamespace(CP=SimpleNamespace(brand='rivian'),
+                             blinker_pause_lateral=SimpleNamespace(update=lambda _: False))
+  sm['carState'] = cs
+  assert not ControlsExt.get_lat_active(controls, sm)
+  assert ss.mads.active and ss.mads.enabled
+  ss.laneChangePaused = False
+  assert ControlsExt.get_lat_active(controls, sm)
+
+
+def test_disabled_state_releases_both_rivian_actuator_channels():
+  for flags in (0, RivianFlags.ANGLE_HARNESS):
+    cp = SimpleNamespace(flags=flags, steerRatio=15., wheelbase=3.08, centerToFront=1.54,
+                         rotationalInertiaPerMass=2., tireStiffnessFrontPerMass=50., tireStiffnessRearPerMass=50.)
+    with mock.patch.object(ext_controller, 'get_safety_CP', return_value=cp):
+      controller = ext_controller.ExternalController(cp)
+    cs = SimpleNamespace(out=SimpleNamespace(vEgo=20., vEgoRaw=20., aEgo=0., steeringAngleDeg=0.,
+                                             steeringRateDeg=0., steeringTorque=0., steeringPressed=False),
+                         sccm_wheel_touch=None, hands_on_level=0, eac_status=1, eac_error_code=0,
+                         toi_fault=False, toi_active=True)
+    actuators = SimpleNamespace(curvature=0.004, torque=0.5)
+    controller.update(cs, True, actuators)
+    assert controller.angle_active or controller.toi_act_cmd
+    # Keep the stale model's nonzero curvature/torque: disabled state must still
+    # release angle request and torque request, not merely erase UI desire.
+    controller.update(cs, False, actuators)
+    assert not controller.angle_active
+    assert not controller.toi_act_cmd
+    assert controller.torque_cmd == 0
+    # Once recovery has accepted a clean plan, resume that plan rather than
+    # retaining the aborted curvature in the controller's rate-limiter memory.
+    actuators.curvature = actuators.torque = 0.
+    controller.update(cs, True, actuators)
+    assert controller.torque_cmd == 0
+    assert controller.apply_angle_last == 0

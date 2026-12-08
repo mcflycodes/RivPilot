@@ -13,7 +13,9 @@ LANE_CHANGE_TIME_MAX = 10.
 LANE_CHANGE_START_TIME = 0.5
 BLINKER_REARM_TIME = 1.0  # Both signals continuously off; brief gaps do not authorize another attempt.
 NUDGE_HOLD_TIME = 0.3  # Fresh directional torque must persist, never a latched/queued nudge.
-RIVIAN_NUDGE_TORQUE = 2.0  # Nm; archive derivation and limitations: docs/LANE_CHANGE.md.
+RIVIAN_NUDGE_TORQUE = 1.2  # Nm; fresh in-direction rise, not pre-held steering load.
+RIVIAN_NUDGE_HOLD_TIME = 0.1  # Two consecutive 20 Hz samples while signalled and clear.
+RIVIAN_CONFIRM_COUNTER_TORQUE = 2.0
 
 RIVIAN_LANE_CHANGE_MAX_ANGLE = 15.0  # Degrees at the wheel; reject a hand turn before confirming.
 
@@ -34,6 +36,7 @@ class DesireHelper:
     self.blinker_off_time = 0.0
     self.nudge_released = False
     self.nudge_time = 0.0
+    self.previous_torque = None
     self.desire = log.Desire.none
     self.alc = AutoLaneChangeController(self)
     self.lane_turn_controller = LaneTurnController(self)
@@ -59,16 +62,20 @@ class DesireHelper:
     else:
       self.blinker_off_time = 0.0
 
-    direction = self.get_lane_change_direction(carstate)
+    starting = self.lane_change_state == LaneChangeState.laneChangeStarting
+    # A tap's lamps can end before the manoeuvre. Keep the committed direction for
+    # counter-torque detection; signal-off must neither reverse it nor cancel it.
+    direction = self.lane_change_direction if starting else self.get_lane_change_direction(carstate)
     same_direction = one_blinker and direction == self.lane_change_direction
     directional_torque = carstate.steeringTorque * (1 if direction == LaneChangeDirection.left else -1)
     nudge_high = (directional_torque > RIVIAN_NUDGE_TORQUE if self.car_brand == "rivian" else
                   carstate.steeringPressed and directional_torque > 0)
     confirming = self.lane_change_state == LaneChangeState.preLaneChange
-    counter_threshold = RIVIAN_NUDGE_TORQUE if confirming and self.car_brand == "rivian" else 0.0
-    counter_torque = carstate.steeringPressed and same_direction and directional_torque < -counter_threshold
+    counter_threshold = RIVIAN_CONFIRM_COUNTER_TORQUE if confirming and self.car_brand == "rivian" else 0.0
+    counter_torque = carstate.steeringPressed and (starting or same_direction) and directional_torque < -counter_threshold
     turn_or_brake = confirming and ((self.car_brand == "rivian" and abs(carstate.steeringAngleDeg) > RIVIAN_LANE_CHANGE_MAX_ANGLE) or
-                                   (self.alc.lane_change_set_timer == AutoLaneChangeMode.NUDGE and carstate.brakePressed))
+                                   ((self.car_brand == "rivian" or self.alc.lane_change_set_timer == AutoLaneChangeMode.NUDGE) and
+                                    carstate.brakePressed))
 
     # Lane turn controller update
     self.lane_turn_controller.update_lane_turn(blindspot_left=carstate.leftBlindspot, blindspot_right=carstate.rightBlindspot,
@@ -76,7 +83,8 @@ class DesireHelper:
     self.lane_turn_direction = self.lane_turn_controller.get_turn_direction()
 
     if not lateral_active or self.lane_change_timer > LANE_CHANGE_TIME_MAX or self.alc.lane_change_set_timer == AutoLaneChangeMode.OFF or \
-       (self.lane_change_state != LaneChangeState.off and (not same_direction or below_lane_change_speed or counter_torque or turn_or_brake)):
+       (self.lane_change_state != LaneChangeState.off and
+        ((not starting and not same_direction) or below_lane_change_speed or counter_torque or turn_or_brake)):
       self.lane_change_state = LaneChangeState.off
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_timer = 0.0
@@ -87,6 +95,13 @@ class DesireHelper:
         self.blinker_ready = False  # Consume even a cancelled preLaneChange; only a fresh activation can retry.
         self.nudge_released = not nudge_high
         self.nudge_time = 0.0
+        # Accept a newly observed rise on the signal-on sample; never credit a
+        # nudge observed before the signal or time spent steering before it.
+        if self.car_brand == "rivian" and self.previous_torque is not None:
+          previous_directional = self.previous_torque * (1 if direction == LaneChangeDirection.left else -1)
+          if nudge_high and previous_directional <= RIVIAN_NUDGE_TORQUE:
+            self.nudge_released = True
+            self.nudge_time = DT_MDL
         # Initialize lane change direction to prevent UI alert flicker
         self.lane_change_direction = self.get_lane_change_direction(carstate)
 
@@ -99,7 +114,8 @@ class DesireHelper:
           self.nudge_time = 0.0
         elif self.nudge_released:
           self.nudge_time += DT_MDL
-        torque_applied = self.nudge_time >= NUDGE_HOLD_TIME
+        hold_time = RIVIAN_NUDGE_HOLD_TIME if self.car_brand == "rivian" else NUDGE_HOLD_TIME
+        torque_applied = self.nudge_time >= hold_time
 
         blindspot_detected = ((carstate.leftBlindspot and self.lane_change_direction == LaneChangeDirection.left) or
                               (carstate.rightBlindspot and self.lane_change_direction == LaneChangeDirection.right))
@@ -110,11 +126,16 @@ class DesireHelper:
         self.alc.update_lane_change(blindspot_detected, edge_detected, carstate.brakePressed, torque_applied)
 
         if self.alc.lane_change_blocked:
-          # Do not queue driver intent behind an obstacle; require release and another nudge.
-          self.nudge_released = False
+          # Never carry torque duration across an obstacle. After an edge clears,
+          # a held nudge may qualify using only newly measured clear-side samples.
+          # Blind-spot clearance still requires release and a new nudge.
+          self.nudge_released = not blindspot_detected
           self.nudge_time = 0.0
 
-        if (torque_applied or self.alc.auto_lane_change_allowed) and not self.alc.lane_change_blocked:
+        # Rivian always requires the driver's nudge, including when a legacy timer
+        # setting remains stored. A timeout is never steering consent.
+        timer_allowed = self.car_brand != "rivian" and self.alc.auto_lane_change_allowed
+        if (torque_applied or timer_allowed) and not self.alc.lane_change_blocked:
           self.lane_change_state = LaneChangeState.laneChangeStarting
           self.lane_change_timer = 0.0
 
@@ -127,6 +148,7 @@ class DesireHelper:
           self.lane_change_direction = LaneChangeDirection.none
 
     self.prev_one_blinker = one_blinker and lateral_active
+    self.previous_torque = carstate.steeringTorque
 
     if self.lane_turn_direction != TurnDirection.none:
       self.turn_frames += 1
