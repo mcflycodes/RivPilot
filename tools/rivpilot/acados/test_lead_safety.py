@@ -84,7 +84,7 @@ class Rig:
     lead.present = gap is not None
     lead.dRel, lead.vLead, lead.vRel = gap or 0., lead_v, lead_v - self.speed
     lead.aLeadK, lead.aLeadTau, lead.modelProb = lead_a, 1.5, 1.
-    # Radar-only prediction with high confidence still enables the real FCW path.
+    # Consistent model/radar acceleration, with confidence enabling the real FCW path.
     for ml in md.leadsV3:
       ml.a = [lead_a] * 6
     events = []
