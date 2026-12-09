@@ -1,4 +1,9 @@
 """Scoped closing-lead brake guard without an authority latch or post-lead drag."""
+import gzip
+import hashlib
+import json
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -73,8 +78,15 @@ def test_equal_or_faster_lead_does_not_readmit_motorway_drag(monkeypatch, relati
     assert not authority and a > 0.
 
 
+def post_lead_sample():
+  # Speed-normalized shapes and demeaned noise only; no location/route/time metadata.
+  path = Path(__file__).with_name('fixtures') / 'combined_post_lead_plan.json.gz'
+  assert hashlib.sha256(path.read_bytes()).hexdigest() == '97d37fafa9b1871893855827aa7bd3e7a31e85dff0fd966345d7c9d30827a61a'
+  return json.loads(gzip.decompress(path.read_bytes()))
+
+
 @pytest.mark.parametrize('event', ['lane_change', 'pull_away', 'flicker'])
-@pytest.mark.parametrize('sample', samples(), ids=lambda s: s['id'])
+@pytest.mark.parametrize('sample', samples() + [post_lead_sample()], ids=lambda s: s['id'])
 @pytest.mark.parametrize('preferred', [48., 55.])
 def test_post_lead_noisy_recovery(monkeypatch, event, sample, preferred):
   r = cruising(monkeypatch)

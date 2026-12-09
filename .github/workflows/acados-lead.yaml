@@ -12,7 +12,7 @@ on:
       - 'openpilot/**/drive_helpers.py'
       - 'openpilot/cereal/**'
       - 'tools/rivpilot/acados/**'
-      - 'tools/rivpilot/tests/fixtures/combined_recorded_plans.json.gz'
+      - 'tools/rivpilot/tests/fixtures/combined*.json.gz'
       - 'tools/rivpilot/tests/host_env.py'
       - '.github/workflows/acados-lead.yaml'
       - 'uv.lock'

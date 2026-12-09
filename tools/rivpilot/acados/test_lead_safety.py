@@ -255,19 +255,19 @@ def test_recorded_recovery(window):
 @pytest.mark.parametrize('event', ['lane_change', 'pull_away', 'flicker'])
 def test_native_post_lead_recovery(event):
   fixture = Path(__file__).parents[1] / 'tests/fixtures/combined_recorded_plans.json.gz'
-  sample = json.loads(gzip.decompress(fixture.read_bytes()))['samples'][0]
+  fixture = fixture.with_name('combined_post_lead_plan.json.gz')
+  assert hashlib.sha256(fixture.read_bytes()).hexdigest() == '97d37fafa9b1871893855827aa7bd3e7a31e85dff0fd966345d7c9d30827a61a'
+  sample = json.loads(gzip.decompress(fixture.read_bytes()))
   runs = {}
   for enabled in (False, True):
     with pytest.MonkeyPatch.context() as patch:
-      r = Rig(patch, enabled)
-      r.handback(enabled)
-      r.speed = r.p.v_desired_filter.x = 65 * MPH
+      r = Rig(patch, enabled, speed=65 * MPH)
       lead_x = 50.
       rows = []
       for n in range(1600):
         i = n % len(sample['plans'])
-        lead_v = r.speed - 2. if n < 100 else r.speed + 3.
-        present = n < 100 or event == 'pull_away' or (event == 'flicker' and n < 120 and n % 4 != 0)
+        lead_v = r.speed - 2. if n < 40 else r.speed + 3.
+        present = n < 40 or event == 'pull_away' or (event == 'flicker' and n < 60 and n % 4 != 0)
         raw = float(np.clip(.2 * (48 * MPH - r.speed), -.1, .1)) + sample['action_noise'][i]
         rows.append(r.step(raw, lead_x - r.distance if present else None, lead_v,
                            recorded={'times': sample['times'], 'plan': sample['plans'][i]}))
@@ -275,10 +275,10 @@ def test_native_post_lead_recovery(event):
       runs['ON' if enabled else 'OFF'] = rows
   stats = save('post_lead_' + event, runs)
   for mode, rows in runs.items():
-    stats[mode]['handback_s'] = next((max(0., (n - 100) * DT) for n in range(100, len(rows)) if not rows[n]['model']), None)
+    stats[mode]['handback_s'] = next((max(0., (n - 40) * DT) for n in range(40, len(rows)) if not rows[n]['model']), None)
   assert stats['ON']['handback_s'] <= 2.
-  assert not any(row['model'] for row in runs['ON'][140:])
-  assert min(row['v'] / MPH for row in runs['ON'][100:]) >= 60.
+  assert not any(row['model'] for row in runs['ON'][80:])
+  assert min(row['v'] / MPH for row in runs['ON'][40:]) >= 60.
   assert np.mean([row['v'] / MPH for row in runs['ON'][-200:]]) >= 64.5
   assert stats['ON']['min_gap'] >= stats['OFF']['min_gap'] - .001
   assert stats['ON']['closing_phase_ttc'] >= stats['OFF']['closing_phase_ttc'] - .001
@@ -292,8 +292,7 @@ def test_native_edge_cases(scenario):
     with pytest.MonkeyPatch.context() as patch:
       r = Rig(patch, enabled, lag=.25 if scenario == 'lag' else 0.,
               personality='aggressive' if scenario == 'aggressive' else 'standard')
-      r.handback(enabled)
-      r.speed = r.p.v_desired_filter.x = 29.
+      # Equal initial physical and solver states: no speed teleport with leftover acceleration.
       lead_v = 0. if scenario == 'stationary' else 24.
       lead_x = 80. if scenario == 'stationary' else 30. if scenario == 'hard_brake' else 40.
       rows = []
