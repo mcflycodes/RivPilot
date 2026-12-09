@@ -7,6 +7,16 @@
     "(path:line). A new entry needs the repository owner's approval."
   ],
   "patch_tests": [
+    "tools/rivpilot/tests/test_guard_r4.py::test_bound_against_continuously_fed_shadow_off[-0.15-relaxed]",
+    "tools/rivpilot/tests/test_guard_r4.py::test_bound_against_continuously_fed_shadow_off[-0.15-standard]",
+    "tools/rivpilot/tests/test_guard_r4.py::test_bound_against_continuously_fed_shadow_off[-0.15-aggressive]",
+    "tools/rivpilot/tests/test_guard_r4.py::test_bound_against_continuously_fed_shadow_off[0.5-relaxed]",
+    "tools/rivpilot/tests/test_guard_r4.py::test_bound_against_continuously_fed_shadow_off[0.5-standard]",
+    "tools/rivpilot/tests/test_guard_r4.py::test_bound_against_continuously_fed_shadow_off[0.5-aggressive]",
+    "tools/rivpilot/tests/test_guard_r4.py::test_persistent_secondary_phantom_cannot_trap_release[False-plus]",
+    "tools/rivpilot/tests/test_guard_r4.py::test_persistent_secondary_phantom_cannot_trap_release[False-gas]",
+    "tools/rivpilot/tests/test_guard_r4.py::test_persistent_secondary_phantom_cannot_trap_release[True-plus]",
+    "tools/rivpilot/tests/test_guard_r4.py::test_persistent_secondary_phantom_cannot_trap_release[True-gas]",
     "tools/rivpilot/tests/test_guard_r3.py::test_settling_closed_loop",
     "tools/rivpilot/tests/test_guard_r3.py::test_rate_hysteresis[leadOne]",
     "tools/rivpilot/tests/test_guard_r3.py::test_rate_hysteresis[leadTwo]",

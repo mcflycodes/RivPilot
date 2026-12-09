@@ -165,8 +165,11 @@ def lead_stopped_close(sm) -> bool:
     radar = sm["radarState"]
   except KeyError:
     return False
-  return any(bool(lead.present) and float(lead.vLead) < LEAD_STOPPED_V and 0.0 <= float(lead.dRel) < LEAD_STOPPED_DISTANCE_M
-             for lead in (radar.leadOne, radar.leadTwo))
+  # A secondary vision-only hypothesis must not indefinitely veto a driver
+  # release. Keep the primary stop protection; require radar matching for leadTwo.
+  return any(bool(lead.present) and (index == 0 or bool(lead.radar))
+             and float(lead.vLead) < LEAD_STOPPED_V and 0.0 <= float(lead.dRel) < LEAD_STOPPED_DISTANCE_M
+             for index, lead in enumerate((radar.leadOne, radar.leadTwo)))
 
 
 def arbiter_inputs(sm, long_active: bool, fcw: bool, evidence: Evidence, model_valid: bool = True, longitudinal_valid: bool = True,

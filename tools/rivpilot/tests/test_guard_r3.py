@@ -66,6 +66,6 @@ def test_both_tracks_block_reset_and_stopped_departure(monkeypatch, track):
   p, sm = _setup_combined(monkeypatch, v_ego=20.)
   sm['radarState'].leadOne.present = sm['radarState'].leadTwo.present = False
   lead = getattr(sm['radarState'], track)
-  lead.present, lead.dRel, lead.vLead = True, 10., 0.
+  lead.present, lead.dRel, lead.vLead, lead.radar = True, 10., 0., True
   inputs = controller.arbiter_inputs(sm, True, False, road_evidence(arb.MapEvidence.CLEAR, 'motorway'))
   assert inputs.lead_reason and inputs.lead_stopped_close
