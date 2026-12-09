@@ -527,3 +527,29 @@ archive authority/exposure masks; neither predicts the model's response at a dif
 vehicle speed. No road validation has been performed. Driver attention is required at
 every intersection. Soft crawl stop handling at 1.5 m/s (NB5) and ordinary non-hard
 entry easing (NB6) are unchanged; only hard braking/FCW bypass that easing.
+
+
+### Closing-lead acceleration guard (combined ON only)
+
+A radar lead alone does **not** admit model authority. Motorway authority still
+requires strict stop evidence, hard braking/FCW, mapped CONTROL_AHEAD, standstill,
+or the existing three-frame −1.0 / five-frame −0.6 m/s² braking confirmation.
+Authority admitted by those rules retains the existing one-second reset-evidence
+release; there is no separate lead-only latch.
+
+Independently, either radar track closing by more than 0.3 m/s within 15 seconds
+TTC or two seconds headway adds `min(unboosted model + curve, 0)` to acceleration
+selection. The margin rejects relative-speed noise; 15 seconds covers the native
+8-second closing case before the MPC brakes; two-second headway covers close
+slower traffic without the former three-second authority admission. It retains
+the guard for 0.75 seconds after the last qualifying track, including dropouts,
+and eases positive acceleration on release using the existing recovery ramp.
+Disengaging or disabling combined clears the timer. Invalid radar retains the
+existing degraded-input acceleration inhibition; it cannot enable acceleration.
+
+The guard does not change the authority latch or wait for reset_evidence. Stock
+boost is nonnegative, so this candidate bounds the same-input/state OFF model
+candidate while the guard is active. MPC and cruise remain in the minimum. This
+is a scoped command bound, not a universal ON/OFF trajectory equivalence claim.
+Outside the envelope and its expiry, ordinary combined cruise resumes; equal-speed
+or remote slowly closing leads do not trigger the guard.
