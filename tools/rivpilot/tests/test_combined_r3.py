@@ -134,6 +134,7 @@ def test_full_horizon_coverage_controls_planner(monkeypatch, tmp_path, covered_t
   assert evidence.kind is expected
   p, sm = _setup_combined(monkeypatch, raw=-1., v_ego=10.)
   p.combined_speed.map.evidence = lambda now=None: evidence
+  sm['modelV2'].velocity.x = [9.] * 33  # non-stop slowdown: coverage still controls its admission
   for i in range(12):
     admitted = expected is arb.MapEvidence.UNKNOWN and i >= arb.ENTER_CONFIRM_FRAMES - 1
     frame(p, sm, authority=admitted, stopped=False)

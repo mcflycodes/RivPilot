@@ -38,6 +38,7 @@ REASON_TO_MSG = {
   Reason.SLOWING: ReasonMsg.slowing,
   Reason.BRAKING: ReasonMsg.braking,
   Reason.MODEL_STOP: ReasonMsg.modelStop,
+  Reason.UNMAPPED_STOP: ReasonMsg.unmappedStop,
 }
 EVIDENCE_TO_MSG = {
   MapEvidence.UNKNOWN: MapEvidenceMsg.unknown,
@@ -152,12 +153,20 @@ def arbiter_inputs(sm, long_active: bool, fcw: bool, evidence: Evidence, model_v
   action_valid = math.isfinite(accel)
   if not action_valid:
     accel = 0.0
+  # Require a genuinely settled, lower positive speed for the non-stop exception. Use
+  # the last two seconds, not just the final point; accelerating or falling tails remain
+  # ambiguous and cannot veto braking. A 5 m/s floor leaves crawl approaches admitted.
+  tail = [float(speed) for t, speed in zip(times, v, strict=False) if plan_valid and t >= times[-1] - 2.]
+  settled = bool(plan_valid and tail and min(tail) >= 5. and max(tail) - min(tail) <= .02
+                 and abs(float(v[-1]) - tail[0]) <= .01 and float(v[-1]) < v_ego - .5)
   return ArbiterInputs(v_ego=v_ego, long_active=long_active, model_accel=accel, model_should_stop=bool(md.action.shouldStop),
                        plan_x_end=plan_x_end, plan_v_min=plan_v_min, plan_valid=plan_valid, fcw=fcw,
                        map_evidence=evidence.kind, standstill=bool(cs.standstill), model_valid=model_valid,
                        longitudinal_valid=longitudinal_valid and radar_ok(sm) and plan_valid and action_valid,
                        control_kind=evidence.control_kind if evidence.kind is MapEvidence.CONTROL_AHEAD else "",
-                       control_distance_m=float(evidence.distance_m), driver_go=driver_release or driver_go(cs), lead_stopped_close=lead_stopped_close(sm))
+                       control_distance_m=float(evidence.distance_m), plan_settled=settled, plan_v_end=float(v[-1]) if plan_valid else 0.,
+                       plan_end_accel=(float(v[-1]) - float(v[-6])) / (times[-1] - times[-6]) if plan_valid else 0.,
+                       driver_go=driver_release or driver_go(cs), lead_stopped_close=lead_stopped_close(sm))
 
 
 class CombinedSpeedControl:
@@ -207,8 +216,8 @@ class CombinedSpeedControl:
     self.acceleration_allowed = inputs.model_valid and inputs.longitudinal_valid
     self.output = self.arbiter.update(inputs)
     if self.output.suppressed and not self._refusal_logged:
-      cloudlog.warning(f"combined speed: model stop request refused by the map ({self.evidence.kind.value}, {self.evidence.status}) "
-                       + f"at {float(sm['carState'].vEgo):.1f} m/s; the driver handles any real stop")
+      cloudlog.warning(f"combined speed: non-stop slowdown refused by the map ({self.evidence.kind.value}, {self.evidence.status}) "
+                       + f"at {float(sm['carState'].vEgo):.1f} m/s; model plan is not stop-bound")
     self._refusal_logged = self.output.suppressed
     return self.output
 

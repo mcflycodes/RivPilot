@@ -100,7 +100,8 @@ class VCruiseHelper(VCruiseHelperSP):
 
     # Don't adjust speed when pressing resume to exit standstill
     cruise_standstill = self.button_change_states[button_type]["standstill"] or CS.cruiseState.standstill
-    if button_type == ButtonType.accelCruise and cruise_standstill:
+    combined_release = self.combined_hold or self.button_change_states[button_type].get("combined_hold", False)
+    if button_type == ButtonType.accelCruise and (cruise_standstill or combined_release):
       return
 
     # Don't adjust speed if we've enabled since the button was depressed (some ports enable on rising edge)
@@ -135,7 +136,8 @@ class VCruiseHelper(VCruiseHelperSP):
       if b.type.raw in self.button_timers:
         # Start/end timer and store current state on change of button pressed
         self.button_timers[b.type.raw] = 1 if b.pressed else 0
-        self.button_change_states[b.type.raw] = {"standstill": CS.cruiseState.standstill, "enabled": enabled}
+        self.button_change_states[b.type.raw] = {"standstill": CS.cruiseState.standstill, "enabled": enabled,
+                                               "combined_hold": self.combined_hold}
 
   def initialize_v_cruise(self, CS, initial_speed: int) -> None:
     # initializing is handled by the PCM

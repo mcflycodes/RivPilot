@@ -73,7 +73,8 @@ class CruiseLayout(Widget):
                      "steering's limits. Uses the vision path; no map data required."),
       param="CurveSpeedControl")
 
-    LIMIT = "A stop sign or light the map does not know about is not stopped for: the set speed shows red with NO MAP and you brake."
+    LIMIT = ("Absence on the map never prevents a model stop. NO MAP marks stops without map confirmation and " +
+             "refused non-stop slowdowns. Override a phantom stop with the gas.")
     self.combined_speed_toggle = toggle_item_sp(
       title=tr("Combined Speed Control"),
       description=tr("On (default): cruise holds the set speed and follows a lead car; the driving model gets the speed only for a " +

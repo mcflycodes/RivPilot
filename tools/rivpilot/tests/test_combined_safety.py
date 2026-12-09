@@ -106,13 +106,14 @@ def test_invalid_inputs_block_all_acceleration_and_go_for_eight_frames(monkeypat
 def test_crawl_authority_and_publication_follow_the_backstop(monkeypatch):
   p, sm = _setup_combined(monkeypatch, raw=-1., v_ego=4.)
   _plan(sm, 4., 30.)
-  for i in range(60):
-    frame(p, sm, authority=i >= arb.ENTER_CONFIRM_FRAMES - 1, stopped=False, ceiling=1.)
+  for _ in range(60):
+    frame(p, sm, authority=True, stopped=False, ceiling=1.)
   p.combined_speed.map.evidence = lambda now=None: Evidence(arb.MapEvidence.CLEAR)
   for _ in range(12):
     frame(p, sm, authority=True, stopped=False, accel=-1.)
   sm['carState'].vEgo = 5.
-  frame(p, sm, authority=False, stopped=False, ceiling=0.)
+  # A continuing crawl stop request cannot be dropped by CLEAR even above the backstop.
+  frame(p, sm, authority=True, stopped=False, ceiling=0.)
 
 
 def test_full_horizon_boundary_650_to_700_is_unknown_and_admits_braking(monkeypatch, tmp_path):
@@ -132,8 +133,8 @@ def test_full_horizon_boundary_650_to_700_is_unknown_and_admits_braking(monkeypa
   live_map.step()
   p.combined_speed.map = live_map
   sm.logMonoTime = {'modelV2': 100_000_000_000}
-  for i in range(40):
-    frame(p, sm, authority=i >= arb.ENTER_CONFIRM_FRAMES - 1, stopped=False, ceiling=1.)
+  for _ in range(40):
+    frame(p, sm, authority=True, stopped=False, ceiling=1.)
   assert evidence.kind is arb.MapEvidence.UNKNOWN
   assert evidence.horizon_m > 124.
   assert p.output_a_target == pytest.approx(-1.)

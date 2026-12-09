@@ -83,6 +83,9 @@ class Frame:
   hold_stop: bool = False
   driver_go: bool = False
   lead_stopped_close: bool = False
+  plan_settled: bool = False
+  plan_v_end: float = 0.0
+  plan_end_accel: float = 0.0
   horizon_m: float = 0.0
   lookup_ms: float = 0.0  # wall time of the lookup behind this frame's evidence, 0 when none ran this frame
 
@@ -203,6 +206,7 @@ def replay_route(route: str, segments: dict[int, Path], lookup) -> list[Frame]:
         ctrl_applies="" if evidence.kind is MapEvidence.UNKNOWN else str(evidence.applies),
         arb_model=out.model_controls_speed, arb_reason=out.reason.value, asking=out.asking, suppressed=out.suppressed, go=out.go, hard=out.hard,
         hold=out.hold.value, hold_stop=out.hold_stop, driver_go=inputs.driver_go, lead_stopped_close=inputs.lead_stopped_close,
+        plan_settled=inputs.plan_settled, plan_v_end=inputs.plan_v_end, plan_end_accel=inputs.plan_end_accel,
         horizon_m=evidence.horizon_m, lookup_ms=lookup_ms,
       ))
       del plan_sp
@@ -239,11 +243,11 @@ def stop_events(frames: list[Frame]) -> list[Event]:
         # the recorded braker: the frame where speed first dropped under half the approach peak
         brake_frames = [g for g in approach if g.v_ego < 0.5 * v_start]
         onset = brake_frames[0] if brake_frames else approach[-1]
-        system_frames = [g for g in approach if g.long_active and not g.gas]
+        system_frames = [g for g in brake_frames if g.long_active and not g.gas]
         recorded = "driver" if not system_frames else (
-          "system (model)" if any(g.rec_source == "e2e" and g.long_active for g in brake_frames) else
-          "system (lead)" if any(g.rec_source.startswith("lead") for g in brake_frames) else "system (cruise)")
-        if any(g.brake for g in approach[-100:]):
+          "system (model)" if any(g.rec_source == "e2e" for g in system_frames) else
+          "system (lead)" if any(g.rec_source.startswith("lead") for g in system_frames) else "system (cruise)")
+        if any(g.brake for g in approach):
           recorded += ", brake pedal"
         if any(g.gas for g in approach[-100:]):
           recorded += ", gas"
@@ -287,7 +291,7 @@ def stop_events(frames: list[Frame]) -> list[Event]:
 
 def _reason_is_stop(self: Frame) -> bool:
   return self.arb_reason in (Reason.STOP_AHEAD.value, Reason.SLOWING.value, Reason.BRAKING.value, Reason.HARD_BRAKE.value,
-                             Reason.FCW.value, Reason.MODEL_STOP.value)
+                             Reason.FCW.value, Reason.MODEL_STOP.value, Reason.UNMAPPED_STOP.value)
 
 
 Frame.reason_is_stop = _reason_is_stop  # type: ignore[attr-defined]
@@ -422,9 +426,9 @@ def verdict(e: Event) -> tuple[str, str]:
         return "yes", "model stop at a mapped control"
       if e.evidence == "unknown":
         return "yes", "model stop; no map evidence, the model is trusted"
-      return "review", "model stop with the map saying clear"
+      return "yes", "stop-bound model request admitted without map confirmation"
     if "refused by map" in e.arbiter:
-      return "review", "approach refused: yes if this was a phantom stop, no if an unmapped real stop (cause not in the logs)"
+      return "review", "approach refused while plan was non-stop; inspect stop-bound admission timing"
     return "yes", "lead or cruise stop, as recorded"
   if e.kind == "pull-away":
     if "hold sign" in e.arbiter:

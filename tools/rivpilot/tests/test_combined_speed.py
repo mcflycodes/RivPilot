@@ -31,14 +31,15 @@ UNKNOWN, AHEAD, CLEAR, EXCLUDED = arb.MapEvidence.UNKNOWN, arb.MapEvidence.CONTR
 
 
 def inputs(v_ego=22.0, accel=0.0, should_stop=False, plan_x_end=None, plan_v_min=None, plan_valid=True, fcw=False,
-           evidence=UNKNOWN, standstill=False, long_active=True, model_valid=True, kind="", distance=0.0, driver_go=False, lead_stopped=False):
+           evidence=UNKNOWN, standstill=False, long_active=True, model_valid=True, kind="", distance=0.0, driver_go=False,
+           lead_stopped=False, settled=False):
   # a flat plan at the current speed unless told otherwise (10 s horizon)
   plan_x_end = 10.0 * v_ego if plan_x_end is None else plan_x_end
   plan_v_min = v_ego if plan_v_min is None else plan_v_min
   return arb.ArbiterInputs(v_ego=v_ego, long_active=long_active, model_accel=accel, model_should_stop=should_stop,
                            plan_x_end=plan_x_end, plan_v_min=plan_v_min, plan_valid=plan_valid, fcw=fcw, map_evidence=evidence,
                            standstill=standstill, model_valid=model_valid, control_kind=kind, control_distance_m=distance,
-                           driver_go=driver_go, lead_stopped_close=lead_stopped)
+                           driver_go=driver_go, lead_stopped_close=lead_stopped, plan_settled=settled)
 
 
 def run(a, inp, frames):
@@ -51,16 +52,16 @@ def run(a, inp, frames):
 # --- the arbiter -------------------------------------------------------------------------------------------------------
 
 def test_open_road_flat_plan_is_cruise():
-  # the US-287 case: the model's plan runs on at the current speed, so cruise climbs to the set speed
+  # the US-287 case: the model's plan runs on settles above zero, so cruise climbs to the set speed
   a = arb.SpeedArbiter()
-  out = run(a, inputs(v_ego=22.1, accel=-0.0045, plan_v_min=21.8), 100)
+  out = run(a, inputs(settled=True, v_ego=22.1, accel=-0.0045, plan_v_min=21.0), 100)
   assert not out.model_controls_speed and not out.asking and out.reason is arb.Reason.NONE
 
 
 @pytest.mark.parametrize("evidence,expected", [(UNKNOWN, True), (AHEAD, True), (CLEAR, False), (EXCLUDED, False)])
 def test_model_braking_request_is_gated_by_the_map(evidence, expected):
   a = arb.SpeedArbiter()
-  inp = inputs(v_ego=15.0, accel=-0.8, evidence=evidence)
+  inp = inputs(settled=True, v_ego=15.0, accel=-0.8, evidence=evidence)
   before = run(a, inp, arb.ENTER_CONFIRM_FRAMES - 1)
   assert not before.model_controls_speed and before.asking
   out = run(a, inp, 1)
@@ -119,15 +120,15 @@ def test_hard_is_reported_every_hard_frame_not_only_on_entry():
 
 def test_comfort_braking_below_the_hard_threshold_is_still_gated():
   a = arb.SpeedArbiter()
-  out = run(a, inputs(v_ego=20.0, accel=-1.5, evidence=CLEAR), 50)
+  out = run(a, inputs(settled=True, v_ego=20.0, accel=-1.5, evidence=CLEAR), 50)
   assert not out.model_controls_speed and out.suppressed
 
 
 def test_an_admitted_ask_is_dropped_when_the_map_turns_definitely_clear():
   a = arb.SpeedArbiter()
-  asking = inputs(v_ego=15.0, accel=-0.8)
+  asking = inputs(settled=True, v_ego=15.0, accel=-0.8)
   assert run(a, asking, arb.ENTER_CONFIRM_FRAMES).model_controls_speed
-  clear = inputs(v_ego=15.0, accel=-0.8, evidence=CLEAR)
+  clear = inputs(settled=True, v_ego=15.0, accel=-0.8, evidence=CLEAR)
   out = run(a, clear, arb.CLEAR_DROP_FRAMES - 1)
   assert out.model_controls_speed and not out.suppressed  # suppressed never says refused while the model is in
   out = run(a, clear, 1)
@@ -146,12 +147,14 @@ def test_a_hard_request_or_a_standstill_is_not_dropped_by_a_clear_map():
   assert run(a, inputs(v_ego=0.0, should_stop=True, plan_x_end=3.0, plan_v_min=0.0, evidence=CLEAR, standstill=True), 50).model_controls_speed
 
 
-def hold_inputs(evidence=UNKNOWN, kind="", distance=0.0, driver_go=False, lead_stopped=False):
+def hold_inputs(evidence=UNKNOWN, kind="", distance=0.0, driver_go=False,
+           lead_stopped=False, settled=False):
   return inputs(v_ego=0.0, accel=0.0, should_stop=True, plan_x_end=4.0, plan_v_min=0.0, evidence=evidence, standstill=True,
                 kind=kind, distance=distance, driver_go=driver_go, lead_stopped=lead_stopped)
 
 
-def go_inputs(evidence=UNKNOWN, kind="", distance=0.0, driver_go=False, lead_stopped=False):
+def go_inputs(evidence=UNKNOWN, kind="", distance=0.0, driver_go=False,
+           lead_stopped=False, settled=False):
   return inputs(v_ego=0.0, accel=0.5, should_stop=False, plan_x_end=45.0, plan_v_min=0.0, evidence=evidence, standstill=True,
                 kind=kind, distance=distance, driver_go=driver_go, lead_stopped=lead_stopped)
 
@@ -165,10 +168,12 @@ def test_standstill_puts_the_model_in_at_once_and_at_an_unmapped_stop_its_go_han
   assert out.model_controls_speed and not out.go
   out = run(a, go_inputs(evidence=CLEAR), 1)
   assert not out.model_controls_speed and out.go and not out.hold_stop
-  # The confirmed go stays latched through a soft model dip during the crawl.
+  # Brief dips keep go; a sustained valid stop request must re-hold.
   assert not run(a, go_inputs(evidence=CLEAR), 10).model_controls_speed
   out = a.update(hold_inputs(evidence=CLEAR))
   assert out.go and not out.model_controls_speed
+  out = run(a, hold_inputs(evidence=CLEAR), 2)
+  assert out.model_controls_speed and out.hold_stop and not out.go
 
 
 # R5: a mapped light releases on the model's go
@@ -236,7 +241,8 @@ def test_a_stopped_lead_close_ahead_blocks_any_departure(evidence, kind):
   out = run(a, go_inputs(evidence=evidence, kind=kind, distance=10.0, driver_go=True, lead_stopped=True), 40)
   assert not out.go and out.model_controls_speed and out.hold_stop
   if kind == "stop":
-    assert out.hold is arb.Hold.SIGN  # a close lead prevents consuming the release
+    assert out.hold is arb.Hold.SIGN  # the blocked press cannot release the sign later
+  a.update(go_inputs(evidence=evidence, kind=kind, distance=10.0, lead_stopped=True, driver_go=False))
   out = run(a, go_inputs(evidence=evidence, kind=kind, distance=10.0, lead_stopped=False, driver_go=True), arb.GO_CONFIRM_FRAMES)
   assert out.go and not out.hold_stop
 
@@ -299,8 +305,8 @@ def test_not_controlling_the_speed_resets_to_cruise():
 
 def test_map_refusal_lifts_when_a_control_appears():
   a = arb.SpeedArbiter()
-  assert run(a, inputs(v_ego=15.0, accel=-0.8, evidence=CLEAR), 20).suppressed
-  assert run(a, inputs(v_ego=15.0, accel=-0.8, evidence=AHEAD), arb.ENTER_CONFIRM_FRAMES).model_controls_speed
+  assert run(a, inputs(settled=True, v_ego=15.0, accel=-0.8, evidence=CLEAR), 20).suppressed
+  assert run(a, inputs(settled=True, v_ego=15.0, accel=-0.8, evidence=AHEAD), arb.ENTER_CONFIRM_FRAMES).model_controls_speed
 
 
 def test_the_planner_hands_back_above_the_same_speed_the_arbiter_does():
@@ -805,7 +811,7 @@ def test_gps_is_handed_to_the_map_and_its_evidence_gates_the_model(monkeypatch):
   c = controller(lookup=lookup)
   gps = custom.GpsLocationSP.new_message(latitude=40.0, longitude=-105.0, speed=15.0, bearingDeg=10.0, horizontalAccuracy=1.0,
                                          bearingAccuracyDeg=1.0, hasFix=True, gpsOK=True)
-  sm = messages(v_ego=15.0, accel=-0.8, gps=gps)
+  sm = messages(v=[14.] * 33, v_ego=15.0, accel=-0.8, gps=gps)
   c.update(sm, True, False, 100.0)
   assert lookup.calls == []  # the thread (here: step) does the lookup, not the planner frame
   c.map.step()
@@ -846,7 +852,7 @@ def test_switch_rule(current, wanted, hard, go, reset, v_ego, expect):
 
 # --- registration and the on-screen states ----------------------------------------------------------------------------------
 
-LIMITATION = "A stop sign or light the map does not know about is not stopped for"
+LIMITATION = "Absence on the map never prevents a model stop"
 
 
 def test_setting_registered_on_by_default_offered_parked_only_and_states_the_limitation():
@@ -880,7 +886,7 @@ def test_huds_show_the_model_and_the_refused_states():
   for hud in ("openpilot/selfdrive/ui/sunnypilot/mici/onroad/hud_renderer.py", "openpilot/selfdrive/ui/sunnypilot/onroad/hud_renderer.py"):
     text = (ROOT / hud).read_text()
     assert "model_has_speed(" in text and "MODEL_ACTIVE_COLOR" in text
-    assert "model_refused(" in text and "REFUSED_COLOR" in text and "REFUSED_LABEL" in text
+    assert "model_map_warning(" in text and "REFUSED_COLOR" in text and "REFUSED_LABEL" in text
     # the refused state is decided before the amber one
-    assert text.index("model_refused(") < text.index("model_has_speed(")
+    assert text.index("model_map_warning(") < text.index("model_has_speed(")
   assert "set_speed_label" in (ROOT / "openpilot/selfdrive/ui/mici/onroad/hud_renderer.py").read_text()

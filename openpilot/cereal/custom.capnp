@@ -244,6 +244,7 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
       slowing @5;
       braking @6;
       modelStop @7;
+      unmappedStop @8;
     }
 
     enum MapEvidence {

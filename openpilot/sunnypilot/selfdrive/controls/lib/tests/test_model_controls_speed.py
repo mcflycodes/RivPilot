@@ -492,6 +492,7 @@ def _plan(sm, v_ego, x_end):
 
 def test_setting_on_cruise_holds_the_speed_until_the_model_has_a_reason(monkeypatch):
   planner, sm = _setup_combined(monkeypatch, raw=-0.3)  # a lift-off the cruise ramp also makes: no reason
+  sm['modelV2'].velocity.x = [V_EGO - 1.] * 33  # a demonstrably settled non-stop slowdown
   out = _run(planner, sm, 40)
   assert not planner.model_controls_speed and planner.combined_active
   assert out[-1] == (pytest.approx(0.5, abs=1e-6), Source.cruise)
@@ -545,6 +546,7 @@ class CrashingMPC(DeterministicMPC):
 
 def test_the_collision_warning_of_this_cycle_brings_the_model_in_at_once(monkeypatch):
   planner, sm = _setup_combined(monkeypatch, raw=-0.3)
+  sm['modelV2'].velocity.x = [V_EGO - 1.] * 33  # a demonstrably settled non-stop slowdown
   planner.mpc = CrashingMPC(1.0, crash_from_update=4)
   _run(planner, sm, 3)
   assert not planner.model_controls_speed

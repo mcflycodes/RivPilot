@@ -108,3 +108,15 @@ def test_lead_stop_with_the_model_in_only_at_the_crawl():
   (e,) = cs.stop_events(frames)
   assert e.recorded == "system (lead)" and e.arbiter == "cruise (model did not ask); model in at 3 mph"
   assert cs.verdict(e) == ("yes", "lead or cruise stop, as recorded")
+
+
+def test_inactive_lead_source_and_early_brake_are_driver_turnaround():
+  frames = approach(refused=True)
+  for i, f in enumerate(frames):
+    f.long_active = i < 80  # active before the stop, disengaged during braking
+    f.rec_source = 'lead0'
+    f.brake = i == 50  # outside the final five seconds, inside the approach
+    f.gas = i == 270
+  (event,) = cs.stop_events(frames)
+  assert event.recorded == 'driver, brake pedal, gas'
+  assert cs.verdict(event)[0] == 'n/a'

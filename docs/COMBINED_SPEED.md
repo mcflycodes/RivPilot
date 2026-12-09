@@ -21,14 +21,14 @@ that applies while the Legacy toggle is off:
 - Cruise holds the set speed on an open road. It follows a lead and respects the curve
   and speed-limit caps as before.
 - The model gets the speed only for a reason: a forward-collision warning or hard braking
-  request, a standstill, or a stop or significant slowdown in its plan that the map does
-  not contradict.
+  request, a standstill, a possible stop, or a significant non-stop slowdown that the map
+  does not contradict. Absence on the map never prevents a model stop.
 - Hand-offs are eased with the planner's existing switch blending, except a hard request,
   which is never delayed and cancels an easing in progress on the frame it arrives. A stop
   in progress is never handed back at a crawl; a release of the stop, or speed above 5 m/s
   with a quiet model for a second, hands back.
-- Stops are released in two different ways (R5, R6). At a mapped traffic light the model's
-  go signal releases the stop. At a mapped stop sign nothing but the driver releases it:
+- Stops are released in two different ways (R5, R6). At a mapped traffic light a confirmed green (the model's
+  valid go signal) or a driver press releases the stop. At a mapped stop sign nothing but the driver releases it:
   the model's go is ignored, and a held stop stays in the planner's candidates whoever has
   the speed, so handing back to cruise cannot set off either. The gas pedal or a
   resume or '+' button releases it. These driver actions also release lights and unmapped holds. At any
@@ -36,12 +36,14 @@ that applies while the Legacy toggle is off:
   held until six consecutive valid go frames; positive acceleration or a short plan alone
   never releases them. Hard braking overrides every release, including a driver resume.
 - The set-speed box on the HUD turns amber while the model has the speed, and red with
-  `NO MAP` in place of `MAX` while the model asked to slow or stop and the map gate refused
-  it: a real stop there is the driver's. The existing Legacy tint is unchanged, and the tap
+  `NO MAP` in place of `MAX` for a model stop without map confirmation, or a non-stop
+  slowdown refused by the map. The existing Legacy tint is unchanged, and the tap
   toggle still switches Legacy on and off.
 - Invalid/stale model or radar messages, failed/nonfinite MPC output, or incomplete/nonfinite
   model plans cannot authorize go. Final acceleration is capped at zero for every candidate,
-  cruise included; available braking is retained. Each go-confirmation frame must be valid.
+  cruise included; available braking is retained. An invalid model gets no new authority
+  for mild braking; its mild braking continues only while it already has the speed.
+  Actual hard braking and FCW retain their immediate priority. Each go-confirmation frame must be valid.
 
 The arbiter can only add the model to the planner's minimum. The lead MPC, cruise ramp
 and caps are always there, so nothing here makes the truck faster than it is today.
@@ -55,12 +57,13 @@ run every 20 Hz planner frame and replayed offline on the same inputs. In priori
 |---|---|---|---|
 | hard | lead MPC collision warning (this cycle's solve), or the model asks for −2.0 m/s² or harder | none | at once, not eased; every hard frame cancels any easing |
 | standstill | at or below 1.5 m/s with openpilot controlling the speed | none | at once; released as below |
+| stop-bound | valid plan reaches a stop, shouldStop, or braking without a demonstrably settled non-stop plan | every map state admits | at once, with normal easing and jerk limits |
 | ask | plan reaches a standstill in its 10 s horizon, drops by max(2 m/s, 25 % of speed), or asks for −0.6 m/s² or more braking | yes | after 0.15 s of asking |
 | cruise | otherwise | | |
 
 Once in, the model stays until it has not asked for 1.0 s, at least 2 s have passed, and
 the truck is above 5 m/s; until the stop is released; or, at or above 5 m/s on a non-hard ask,
-until the map has said definitely clear or excluded for 0.5 s (one lookup period), which
+until the map has said definitely clear for a non-stop request, or excluded for 0.5 s (one lookup period), which
 drops the ask (the published `suppressed` flag is then true and the HUD shows `NO MAP`).
 
 Release of a stop (`Hold` in the published message):
@@ -71,13 +74,20 @@ Release of a stop (`Hold` in the published message):
 | sign (`stop`, `all_way_stop`, same window) | control ahead | the driver only: gas, or a resume/accelerate button press (R6). The model's go is ignored; the hold is latched for the whole standstill even if the evidence lapses, and a hand-back cannot set off because the held stop stays in the planner's candidates |
 | unmapped (unknown, clear, or no control at the stop) | anything else | the model's valid, confirmed go, or driver resume/'+'/gas, with the hold enforced until release |
 
-Hard braking, FCW, or a stopped lead close ahead cancels a confirmed go. Once confirmed,
+Hard braking, FCW, or a stopped lead close ahead cancels a confirmed go immediately.
+Three consecutive valid stop-request frames also revoke it: shouldStop, or acceleration at
+or below −0.6 m/s² with a stopping plan. One- and two-frame dips retain the go.
+A late mapped stop sign revokes a model release; only a driver release blocks that upgrade. Once confirmed,
 go stays latched until speed exceeds 1.5 m/s, even if the model's acceleration briefly dips.
 Invalid inputs prevent a new release and cap acceleration at zero without clearing an already
 confirmed go. Recovery ramps from the last sent acceleration using the normal 1 m/s³ switch jerk.
 Resume and '+' use selfdriveStateSP's accumulated buttonsPressed/buttonsReleaseToggle, so
 100 Hz edges survive 20 Hz planner sampling. The Rivian stalk emits resume only with
-`RivianResumeEnabled`; with that setting off, use '+' or the gas. Gas behaviour is unchanged. Otherwise, release is blocked while a lead stands within 15 m (`radarState.leadOne`). The hold is
+`RivianResumeEnabled`; with that setting off, use '+' or the gas. A '+' pressed while radar
+is invalid is used up: it cannot authorize go, and the driver must press again once inputs
+are valid. A press consumed as a hold release does not change the set speed or count as an
+SLA speed choice; a '+' with no hold retains its ordinary speed-choice behavior.
+Gas behaviour is unchanged: lifting off the gas below 1.5 m/s at a sign re-holds. Otherwise, release is blocked while a lead stands within 15 m (`radarState.leadOne`). The hold is
 decided from the evidence at the standstill; a sign recognised a lookup period after the
 stop upgrades the hold, never the other way. Disengaging clears it.
 
@@ -113,8 +123,8 @@ The answer is classified:
 |---|---|---|
 | control ahead | a signal, stop or crossing on the matched road in our direction or of unresolved direction, ahead within the horizon or just passed | honoured |
 | unknown | no database, no fix, a fix older than 2 s or worse than 20 m, no usable bearing, no road match, ambiguous match or fork, incomplete road, or missing coverage (below) | honoured: without evidence either way the model is trusted, as Autospeed trusts it today |
-| clear | a completed directed road walk proves no control within the full stopping horizon | refused |
-| excluded | the only control found is tagged for the opposite direction | refused |
+| clear | a completed directed road walk finds no mapped control within the full stopping horizon | stop-bound requests admitted; only non-stop slowdowns refused |
+| excluded | the only control found is tagged for the opposite direction | stop-bound requests admitted; non-stop slowdowns refused |
 
 The compiler retains the full drivable road graph, including stretches far from mapped controls.
 CLEAR requires a continuous directed walk covering the entire stopping horizon. Every traversed
@@ -123,13 +133,31 @@ bits throughout it. Missing geometry, holes, forks, or an incomplete road produc
 rectangular bounds and a bitmap without travel geometry cannot prove the horizon. Existing
 partial databases remain conservative; rebuild them to gain full-horizon clear evidence.
 
-Refusal is the phantom-stop gate, and it has a cost: a real stop the map does not know
-about. There the model only comes in through the hard tier, so an unmapped stop sign or
-signal becomes a driver stop unless the model brakes hard. The refusal is shown (red
-`NO MAP` set-speed box), logged once per episode (`combined speed: model stop request
-refused by the map`), published (`suppressed`, with the reason, evidence and lookup
-status) and tabulated by the replay tool, but it is not prevented: the driver has to brake
-at an unmapped stop. The settings descriptions say so.
+Absence on the map never prevents a stop. The map only filters slowdowns that do not
+end in a stop. A valid `shouldStop`, a plan reaching below 1 m/s, or any braking request
+whose plan does not demonstrably settle at a lower positive speed is admitted immediately.
+That includes weak early braking and conflicting predictions (braking now, accelerating
+later). When in doubt, admit; an extra slowdown is preferable to a late stop.
+
+To classify a non-stop slowdown, the entire last two seconds of the valid plan must stay
+at or above 5 m/s, span no more than 0.02 m/s, change by no more than 0.01 m/s from first
+to last tail point, and finish more than 0.5 m/s below current speed. `shouldStop` and any
+near-zero point override this classification. These conservative thresholds deliberately
+admit many ordinary slowdowns; the measured cost is reported below. A highway plan
+settling at 48 mph while travelling at 65 mph is still filtered under CLEAR.
+
+OSM can be missing real controls. The 2026-12-06 extract omitted the southbound S Taft
+Ave/WCR 14 traffic signal (node 51143451) and southbound Meadowlark Dr/WCR 8 STOP sign
+(node 51115310). Both recorded approaches are now admitted immediately under CLEAR.
+These admissions publish `unmappedStop` ("model stop, not on map") and use the red
+`NO MAP` indication. They use normal planner easing, not the hard-brake bypass.
+A phantom stop is also admitted; the driver overrides it with the gas. Driver attention
+is required at every intersection. Non-stop refusals publish `suppressed` and are logged
+once per episode. Stop-bound requests enter on their first qualifying frame in every map state, including UNKNOWN/no-map,
+mapped controls and EXCLUDED. Non-stop slowdowns retain the existing UNKNOWN policy.
+The old UNKNOWN delays came from the −0.6 m/s² / plan-drop ask thresholds and the three-frame
+entry confirmation, not cached CLEAR. Retained CLEAR (up to two seconds through an uncertain
+lookup) cannot veto or delay a stop-bound request either. Mapped holds and releases remain separate.
 
 The evidence expires after 2 s without a fresh lookup, and a lookup failure turns the
 map off for the drive (everything unknown, logged once). The device needs the control
@@ -166,77 +194,164 @@ Each map/no-map run processes 100,742 model frames across 87 segments (47,307 ac
 No engaged mapped-sign hold occurs in these recordings; synthetic planner-output tests cover that case.
 The full-road Colorado database is 499 MiB. The lookup remains bounded by its tile cache; the replay timings below cover lookup cost, not on-device validation. Missing or ambiguous travel geometry still admits the model conservatively.
 
-2f/11 (generated from events.csv): model from 39 mph (slowing, 14.2 s before stop); signal 19 m applies=True. The previous lookup used 9 s of travel plus 25 m, capped at 250 m; it was not a flat 250 m horizon.
+2f/11 (generated from events.csv): model from 39 mph (stop_ahead, 15.0 s before stop); signal 19 m applies=True.
+
+### Round-5 admission and cost
+
+Generated from the replay CSVs. The cost is large: the conservative rule admits many ordinary slowdowns.
+
+| Route | Model frames / active | Round-4 model share → now | Re-admitted non-stop episodes (entry mph) |
+|---|---:|---:|---|
+| 0000002c | 4026/6638 | 3.31% → 60.65% | 1 (40.2) |
+| 0000002d | 4422/8129 | 23.16% → 54.40% | 2 (35.6, 34.4) |
+| 0000002f | 7434/9847 | 7.60% → 75.50% | 5 (22.9, 49.8, 39.1, 29.0, 14.1) |
+| 00000022 | 18076/22693 | 38.38% → 79.65% | 0 (none) |
+
+Eight previously refused non-stop episodes are partially or fully re-admitted. Two additional re-admitted
+slowdown labels overlap the 30-second approach to a recorded stop and are excluded from that drag count.
+Episodes and speed ranges come from the unchanged pre-addendum CSV, not newly split event windows.
+
+Onset audit: **12/12 approaches admitted at zero frames**. At the first braking frame, five have CLEAR,
+one CONTROL_AHEAD, and six UNKNOWN evidence. This includes all model-driven stops plus the mapped-control approaches
+(the map may still say CLEAR at their earliest braking onset). Both confirmed missing controls are
+included. There are no remaining onset outliers; 30- and 120-second window checks also give 12/12 at zero frames.
+
+Onset is the first active, non-gas frame with recorded e2e negative target AND negative model request
+within 60 seconds before the stop, including arbitrarily weak braking. Delay is to arbiter authority,
+not vehicle brake application. `tools/rivpilot/replay/stop_admission.py` emits every onset and the
+per-map-state distribution. Planner easing and physical actuator delays are not measured by this audit.
+
+The former UNKNOWN delays (up to 206 frames) came from ask thresholds and entry confirmation.
+Cached CLEAR was not their cause: route 22 had no map lookups. Stop-bound/ambiguous admission now
+bypasses those thresholds in every map state and cannot be vetoed by a retained CLEAR.
+
+No model/system stop is now refused on approach. Of the four previously flagged stops, three are
+now admitted; 2f/3 is correctly labeled **driver, brake pedal, gas**, not system/lead.
+All four cease carrying a refused-stop flag; the driver turnaround is not a system stopping obligation.
+
+| Route | Segment/time | Re-admitted non-stop speed range (mph) | Newly admitted formerly refused frames |
+|---|---|---:|---:|
+| 0000002c | 5/37.1 | 40.2 → 19.7 | 117 |
+| 0000002d | 5/21.6 | 35.6 → 34.4 | 75 |
+| 0000002d | 5/27.8 | 34.4 → 34.0 | 22 |
+| 0000002f | 4/46.0 | 22.9 → 16.1 | 72 |
+| 0000002f | 9/7.6 | 49.8 → 44.6 | 42 |
+| 0000002f | 9/25.2 | 39.1 → 11.3 | 213 |
+| 0000002f | 12/20.9 | 29.0 → 13.0 | 214 |
+| 0000002f | 12/43.7 | 14.1 → 11.2 | 32 |
+
+The soft-stop rig uses real `SubMaster`, `LongitudinalPlanner.update` and `LongControl`, with deterministic
+MPC outputs and an ideal vehicle integrator (no actuator delay/tire model). At 0.52 m/s with sustained
+`shouldStop` and −1.0 or −1.9 m/s²: peak 1.62 → 0.62 m/s; distance to standstill 7.587189 → 1.033855 m.
+The 3-frame revoke occurs on every qualifying run; one-/two-frame dips preserve go. This is not road validation.
 
 ### With the map
 
 | Route | Active frames | Recorded e2e | Arbiter gives the model | Asks refused by map | Refused recorded under-speed | Recorded under-speed | Lookups mean / p99 / max | Horizon max |
 |---|---:|---:|---:|---:|---:|---:|---|---:|
-| 0000002c | 6638 | 76 % | 3 % (220 frames) | 120 frames (6.0 s) | 0.0 s | 63.5 s | 0.06 / 0.17 / 0.95 ms | 613 m |
-| 0000002d | 8129 | 63 % | 23 % (1883 frames) | 565 frames (28.2 s) | 21.9 s | 100.0 s | 0.06 / 0.15 / 0.9 ms | 570 m |
-| 0000002f | 9847 | 90 % | 8 % (748 frames) | 1275 frames (63.8 s) | 56.0 s | 358.1 s | 0.05 / 0.1 / 0.77 ms | 589 m |
-| 00000022 | 22693 | 61 % | 38 % (8709 frames) | 0 frames (0.0 s) | 0.0 s | 98.2 s | 0.0 / 0.0 / 0.0 ms | 0 m |
+| 0000002c | 6638 | 76 % | 61 % (4026 frames) | 0 frames (0.0 s) | 0.0 s | 63.5 s | 0.07 / 0.19 / 0.87 ms | 613 m |
+| 0000002d | 8129 | 63 % | 54 % (4422 frames) | 9 frames (0.5 s) | 0.5 s | 100.0 s | 0.06 / 0.16 / 0.84 ms | 570 m |
+| 0000002f | 9847 | 90 % | 75 % (7434 frames) | 6 frames (0.3 s) | 0.3 s | 358.1 s | 0.05 / 0.11 / 0.87 ms | 589 m |
+| 00000022 | 22693 | 61 % | 80 % (18076 frames) | 0 frames (0.0 s) | 0.0 s | 98.2 s | 0.0 / 0.0 / 0.0 ms | 0 m |
 
 | Event kind | Events | yes | review | no | n/a |
 |---|---:|---:|---:|---:|---:|
-| underspeed | 21 | 21 | 0 | 0 | 0 |
-| stop | 29 | 10 | 4 | 0 | 15 |
+| underspeed | 9 | 3 | 0 | 6 | 0 |
+| stop | 29 | 12 | 0 | 0 | 17 |
 | pull-away | 11 | 8 | 3 | 0 | 0 |
-| slowdown | 20 | 20 | 0 | 0 | 0 |
+| slowdown | 103 | 52 | 51 | 0 | 0 |
 
 Every event that is not a plain `yes` (the full tables are in the replay report):
 
 | Kind | Route/seg/s | From → min mph | Set | Lead | Recorded | Map | Control | Arbiter | Meets req. | Note |
 |---|---|---|---:|---|---|---|---|---|---|---|
-| stop | 0000002d/5/0.4 | 37.2 → 0.0 | 42.0 | no | system (model) | clear |  | cruise; model ask refused by map (clear) from 37 mph | review | approach refused: yes if this was a phantom stop, no if an unmapped real stop (cause not in the logs) |
+| slowdown | 0000002c/2/8.1 | 67.0 → 67.0 | 68.0 | no | other | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002c/2/41.8 | 68.0 → 67.6 | 68.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002c/2/49.5 | 68.1 → 66.4 | 68.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002c/3/5.5 | 67.2 → 67.1 | 68.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002c/3/10.0 | 67.5 → 42.8 | 68.0 | no | model (e2e) | clear | signal 222 m applies=True | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002c/7/54.4 | 43.8 → 43.7 | 50.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| underspeed | 0000002c/7/59.8 | 43.8 → 43.8 | 50.0 | no | model (e2e) | clear |  | cruise 94% of frames | no | the model has the speed for 6% of the episode |
 | pull-away | 0000002d/9/24.3 | 0.0 → 0.0 | 65.0 | yes | system/e2e | unknown | signal 24 m applies=True | lead moves at +32.0 s; no model go; model held throughout; truck moved at +61.4 s (driver); hold light; stopped lead interlock | review | model held after the lead left and the driver moved the truck; the recorded model held too |
-| stop | 0000002f/3/26.5 | 19.7 → 0.0 | 20.0 | yes | system (lead), gas | clear |  | cruise; model ask refused by map (clear) from 20 mph | review | approach refused: yes if this was a phantom stop, no if an unmapped real stop (cause not in the logs) |
-| stop | 0000002f/4/24.5 | 22.0 → 0.0 | 25.0 | no | system (model) | clear |  | cruise; model ask refused by map (clear) from 20 mph | review | approach refused: yes if this was a phantom stop, no if an unmapped real stop (cause not in the logs) |
-| stop | 0000002f/5/30.9 | 30.4 → 0.0 | 25.0 | no | system (model) | clear |  | cruise; model ask refused by map (clear) from 28 mph | review | approach refused: yes if this was a phantom stop, no if an unmapped real stop (cause not in the logs) |
+| slowdown | 0000002d/2/10.1 | 46.1 → 46.0 | 50.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002d/2/15.6 | 46.5 → 43.7 | 50.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002d/2/21.1 | 42.1 → 40.6 | 50.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002d/2/28.8 | 41.7 → 41.3 | 43.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002d/3/23.6 | 42.0 → 42.0 | 42.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002d/3/44.0 | 42.0 → 42.0 | 42.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002d/4/32.7 | 42.0 → 42.0 | 42.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002d/5/17.9 | 36.4 → 35.6 | 42.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002d/5/21.6 | 35.6 → 34.0 | 42.0 | no | model (e2e) | clear |  | model 93% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002d/7/21.2 | 61.6 → 60.9 | 62.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002d/7/31.3 | 63.9 → 63.6 | 65.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002d/7/49.4 | 65.1 → 64.8 | 65.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002d/7/54.6 | 65.0 → 64.9 | 65.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002d/8/16.5 | 65.0 → 64.5 | 65.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| underspeed | 0000002d/2/3.6 | 44.3 → 44.3 | 50.0 | no | model (e2e) | clear |  | cruise 93% of frames | no | the model has the speed for 7% of the episode |
+| slowdown | 0000002f/1/59.8 | 26.6 → 21.5 | 26.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/2/12.7 | 23.3 → 22.9 | 29.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/2/18.6 | 23.1 → 23.0 | 34.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/2/24.7 | 23.3 → 21.9 | 34.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/2/40.5 | 27.1 → 26.1 | 34.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/3/40.9 | 20.9 → 19.5 | 20.0 | no | other | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/4/41.2 | 25.5 → 11.2 | 25.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/6/18.9 | 59.0 → 53.2 | 25.0 | no | other | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/6/27.1 | 48.5 → 43.2 | 30.0 | no | other | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/6/46.7 | 64.3 → 57.9 | 30.0 | no | other | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/7/11.2 | 66.1 → 63.8 | 68.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/8/11.0 | 49.8 → 44.9 | 70.0 | no | model (e2e) | clear | signal 290 m applies=True | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/8/58.6 | 56.1 → 43.1 | 56.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/9/16.0 | 43.7 → 11.3 | 56.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/10/8.9 | 50.5 → 48.4 | 56.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/10/16.0 | 49.0 → 45.9 | 56.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/10/36.0 | 46.1 → 43.3 | 56.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/10/55.6 | 45.0 → 44.5 | 56.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/11/0.2 | 44.7 → 44.4 | 56.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/11/9.4 | 44.7 → 37.2 | 56.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/12/4.8 | 27.9 → 27.2 | 29.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/12/10.0 | 27.9 → 27.7 | 35.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/12/20.3 | 29.0 → 11.3 | 35.0 | no | model (e2e) | clear |  | model 98% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 0000002f/12/41.7 | 15.2 → 11.2 | 35.0 | no | model (e2e) | clear |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| underspeed | 0000002f/2/32.6 | 22.4 → 22.3 | 34.0 | no | model (e2e) | clear |  | cruise 94% of frames | no | the model has the speed for 6% of the episode |
+| underspeed | 0000002f/10/48.8 | 43.3 → 43.3 | 56.0 | no | model (e2e) | clear |  | cruise 93% of frames | no | the model has the speed for 7% of the episode |
+| underspeed | 0000002f/12/12.3 | 27.7 → 27.6 | 35.0 | no | model (e2e) | clear |  | cruise 92% of frames | no | the model has the speed for 8% of the episode |
+| underspeed | 0000002f/12/36.6 | 11.3 → 11.3 | 35.0 | no | model (e2e) | clear |  | cruise 91% of frames | no | the model has the speed for 9% of the episode |
 | pull-away | 00000022/10/16.7 | 0.0 → 0.0 | 65.0 | yes | system/e2e | unknown |  | lead moves at +2.1 s; no model go; model held throughout; truck moved at +45.1 s (driver); stopped lead interlock | review | model held after the lead left and the driver moved the truck; the recorded model held too |
 | pull-away | 00000022/38/42.7 | 0.0 → 0.0 | 55.0 | yes | system/e2e | unknown |  | lead moves at +19.6 s; no model go; model held throughout; truck moved at +20.8 s (driver); stopped lead interlock | review | model held after the lead left and the driver moved the truck; the recorded model held too |
+| slowdown | 00000022/7/26.8 | 72.0 → 71.6 | 72.0 | no | other | unknown |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 00000022/7/48.9 | 71.8 → 71.6 | 72.0 | no | model (e2e) | unknown |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 00000022/7/58.4 | 71.9 → 69.9 | 72.0 | no | model (e2e) | unknown |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 00000022/8/14.5 | 72.0 → 71.8 | 72.0 | no | other | unknown |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 00000022/8/39.6 | 72.1 → 72.0 | 72.0 | no | other | unknown |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 00000022/17/31.9 | 45.1 → 45.0 | 52.0 | no | model (e2e) | unknown |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| slowdown | 00000022/17/41.3 | 46.4 → 45.1 | 52.0 | no | model (e2e) | unknown |  | model 100% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
 
 Mapped-control stops, holds and hand-backs:
 
 | Kind | Route/seg/s | From → min mph | Set | Lead | Recorded | Map | Control | Arbiter | Meets req. | Note |
 |---|---|---|---:|---|---|---|---|---|---|---|
-| stop | 0000002c/9/18.1 | 42.0 → 0.0 | 23.0 | yes | system (cruise), brake pedal, gas | control_ahead | signal 16 m applies=True | model from 41 mph (slowing, 12.7 s before stop) | yes | model stop at a mapped control |
+| stop | 0000002c/9/18.1 | 42.0 → 0.0 | 23.0 | yes | driver, brake pedal, gas | control_ahead | signal 16 m applies=True | model from 42 mph (stop_ahead, 15.0 s before stop) | n/a | driver stop: openpilot was not controlling the speed on the approach |
 | stop | 0000002d/1/11.9 | 21.7 → 0.0 | 20.0 | yes | driver, brake pedal, gas | control_ahead | all_way_stop -2 m applies=True | cruise (model did not ask) | n/a | driver stop: openpilot was not controlling the speed on the approach |
 | stop | 0000002d/9/24.3 | 40.6 → 0.0 | 65.0 | no | system (model) | control_ahead | signal 24 m applies=True | model from 41 mph (braking, 15.0 s before stop) | yes | model stop at a mapped control |
 | pull-away | 0000002d/9/24.3 | 0.0 → 0.0 | 65.0 | yes | system/e2e | unknown | signal 24 m applies=True | lead moves at +32.0 s; no model go; model held throughout; truck moved at +61.4 s (driver); hold light; stopped lead interlock | review | model held after the lead left and the driver moved the truck; the recorded model held too |
-| stop | 0000002f/11/45.6 | 39.2 → 0.0 | 56.0 | yes | system (model), brake pedal | control_ahead | signal 19 m applies=True | model from 39 mph (slowing, 14.2 s before stop) | yes | model stop at a mapped control |
+| stop | 0000002f/11/45.6 | 39.2 → 0.0 | 56.0 | yes | system (model), brake pedal | control_ahead | signal 19 m applies=True | model from 39 mph (stop_ahead, 15.0 s before stop) | yes | model stop at a mapped control |
 
 ### Without the map (all evidence unknown)
 
 | Route | Active frames | Recorded e2e | Arbiter gives the model | Asks refused by map | Refused recorded under-speed | Recorded under-speed | Lookups mean / p99 / max | Horizon max |
 |---|---:|---:|---:|---:|---:|---:|---|---:|
-| 0000002c | 6638 | 76 % | 5 % (324 frames) | 0 frames (0.0 s) | 0.0 s | 63.5 s | 0.0 / 0.0 / 0.0 ms | 0 m |
-| 0000002d | 8129 | 63 % | 31 % (2493 frames) | 0 frames (0.0 s) | 0.0 s | 100.0 s | 0.0 / 0.0 / 0.0 ms | 0 m |
-| 0000002f | 9847 | 90 % | 24 % (2353 frames) | 0 frames (0.0 s) | 0.0 s | 358.1 s | 0.0 / 0.0 / 0.0 ms | 0 m |
-| 00000022 | 22693 | 61 % | 38 % (8709 frames) | 0 frames (0.0 s) | 0.0 s | 98.2 s | 0.0 / 0.0 / 0.0 ms | 0 m |
+| 0000002c | 6638 | 76 % | 66 % (4380 frames) | 0 frames (0.0 s) | 0.0 s | 63.5 s | 0.0 / 0.0 / 0.0 ms | 0 m |
+| 0000002d | 8129 | 63 % | 59 % (4797 frames) | 0 frames (0.0 s) | 0.0 s | 100.0 s | 0.0 / 0.0 / 0.0 ms | 0 m |
+| 0000002f | 9847 | 90 % | 80 % (7899 frames) | 0 frames (0.0 s) | 0.0 s | 358.1 s | 0.0 / 0.0 / 0.0 ms | 0 m |
+| 00000022 | 22693 | 61 % | 80 % (18076 frames) | 0 frames (0.0 s) | 0.0 s | 98.2 s | 0.0 / 0.0 / 0.0 ms | 0 m |
 
 | Event kind | Events | yes | review | no | n/a |
 |---|---:|---:|---:|---:|---:|
-| underspeed | 21 | 17 | 0 | 4 | 0 |
-| stop | 29 | 14 | 0 | 0 | 15 |
+| underspeed | 9 | 2 | 0 | 7 | 0 |
+| stop | 29 | 12 | 0 | 0 | 17 |
 | pull-away | 11 | 8 | 3 | 0 | 0 |
-| slowdown | 20 | 8 | 12 | 0 | 0 |
+| slowdown | 103 | 47 | 56 | 0 | 0 |
 
-
-### Changes from reviewed head 2338b6ffe
-
-Generated from the before/after routes.csv and events.csv. R2 counts are failed under-speed episodes / total episodes; these are open-loop classifications, not vehicle outcomes.
-
-| Replay | Route | Model frames / active (before → after) | Model share (before → after) | Refused seconds (before → after) | R2 under-speed failures / episodes (before → after) |
-|---|---|---:|---:|---:|---:|
-| map | 0000002c | 324/6638 → 220/6638 | 4.88% → 3.31% | 0.0 → 6.0 | 0/2 → 0/2 |
-| map | 0000002d | 2426/8129 → 1883/8129 | 29.84% → 23.16% | 3.0 → 28.2 | 0/2 → 0/2 |
-| map | 0000002f | 1781/9847 → 748/9847 | 18.09% → 7.60% | 23.1 → 63.8 | 2/12 → 0/12 |
-| map | 00000022 | 8715/22693 → 8709/22693 | 38.40% → 38.38% | 0.0 → 0.0 | 0/5 → 0/5 |
-| nomap | 0000002c | 324/6638 → 324/6638 | 4.88% → 4.88% | 0.0 → 0.0 | 0/2 → 0/2 |
-| nomap | 0000002d | 2493/8129 → 2493/8129 | 30.67% → 30.67% | 0.0 → 0.0 | 0/2 → 0/2 |
-| nomap | 0000002f | 2354/9847 → 2353/9847 | 23.91% → 23.90% | 0.0 → 0.0 | 4/12 → 4/12 |
-| nomap | 00000022 | 8715/22693 → 8709/22693 | 38.40% → 38.38% | 0.0 → 0.0 | 0/5 → 0/5 |
 
 ## Settings and telemetry
 
@@ -267,9 +382,9 @@ this fork as a whole; the acknowledgment is in the README.
 
 - Offline replay only. No road validation of the hand-offs, the amber indication or the
   pull-away feel.
-- The map sees only mapped controls. Unmapped stop signs and signals on a mapped road are
-  refused on the approach: the truck does not stop for them, the HUD shows `NO MAP`, and
-  the driver brakes. Driver attention is required at every intersection.
+- The map can miss controls. Stop-bound model requests are admitted even under CLEAR,
+  including phantom stops; use the gas to override. A finite model horizon cannot prove
+  what the model will ask later. Driver attention is required at every intersection.
 - A stop sign is recognised from the map evidence at the standstill. At an unmapped stop
   sign the stop is released by the model's go, as Autospeed; R6 holds only for mapped signs.
 - The model's go at a standstill depends on the model; with a lead ahead the lead MPC

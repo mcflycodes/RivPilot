@@ -56,6 +56,8 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override, now=
   fresh = planner.fresh_limit
   previous = fresh.last_target
   notified_before = fresh.loss_notified
+  combined = getattr(planner, "combined_speed", None)
+  hold_release = bool(combined is not None and combined.active and combined.output.hold_stop)
   try:
     if getattr(planner.sla, "rivpilot_supported", False) and engaged and not fresh.engaged_prev:
       # Rivian PCM cruise initializes from current cluster speed, bounded by its normal set-speed range.
@@ -73,7 +75,7 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override, now=
       return selection
     fresh = planner.fresh_limit
     limit = fresh.update(sm, planner.resolver, engaged, now=now)
-    manual = fresh.driver_override(sm, cluster, engaged, now=intent_now)
+    manual = fresh.driver_override(sm, cluster, engaged, now=intent_now, hold_release=hold_release)
     sla.rivpilot_ignore_selection_change = fresh.ignore_selection_change
     if fresh.rearmed or (fresh.faulted and fresh.applied is not None and not manual):
       sla.state = State.pending
@@ -104,7 +106,7 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override, now=
     planner.fresh_limit.applied = planner.fresh_limit.deadline = None
     planner.fresh_limit.candidate = planner.fresh_limit.candidate_since = None
     try:
-      if planner.fresh_limit.driver_override(sm, cluster, engaged, now=intent_now) or not engaged:
+      if planner.fresh_limit.driver_override(sm, cluster, engaged, now=intent_now, hold_release=hold_release) or not engaged:
         previous = planner.fresh_limit.last_target = None
         planner.fresh_limit.faulted = False
     except Exception:

@@ -26,9 +26,9 @@ class DrivingLayoutMici(NavScroller):
                                                   description="On (default): cruise holds the set speed and follows a lead car;\n" +
                                                               "the driving model gets the speed only for a stop or slowdown ahead,\n" +
                                                               "at a standstill or on a collision warning. The set speed shows amber\n" +
-                                                              "while the model has it. A stop sign or light the map does not know\n" +
-                                                              "about is not stopped for: the set speed shows red with NO MAP and you\n" +
-                                                              "brake. Off: the model can slow the car at any time.")
+                                                              "while the model has it. Absence on the map never prevents a model stop.\n" +
+                                                              "NO MAP marks stops without map confirmation and refused non-stop\n" +
+                                                              "slowdowns. Override a phantom stop with the gas. Off: the model can slow at any time.")
     self._model_controls_speed_toggle = BigParamControl("use legacy (chill) speed control", "LegacySpeedControl",
                                                         description="On: cruise holds the set speed and slows only for a lead car.\n" +
                                                                     "It will not slow for stop lights, stop signs or curves.\n" +
