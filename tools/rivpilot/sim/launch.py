@@ -5,7 +5,7 @@ library; it cannot fall back to the deterministic solver-result seam. Socket I/O
 Params, map evidence and unrelated SP speed-cap controllers are isolated.
 """
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 import importlib
 import json
 import math
@@ -32,7 +32,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.map_corroboratio
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import MapEvidence
 
 PERSONALITIES = ('aggressive', 'standard', 'relaxed')
-SCENARIOS = ('green', 'lead_one', 'lead_two', 'flicker', 'renewed_red', 'lead_restop', 'brake', 'gas', 'cancel', 'sign',
+SCENARIOS = ('green', 'lead_one', 'lead_two', 'flicker', 'stationary_flicker', 'renewed_red', 'lead_restop', 'brake', 'gas', 'cancel', 'sign',
              'model_stale', 'model_invalid', 'radar_stale', 'radar_invalid', 'hover_0', 'hover_0.8', 'hover_1.5')
 GO = 1.
 DURATION = 10.
@@ -100,11 +100,24 @@ def publish_sp(self, sm, pm, **kwargs):
   pm.send('longitudinalPlanSP', event)
 
 
-def decode_accel(messages):
-  """Independent DBC bit extraction: 0x160, Motorola start 23, 11 bits, .01/-10.24."""
+@dataclass(frozen=True)
+class LongitudinalCommand:
+  accel: float
+  interface_enable: int
+  hold_request: int
+
+
+def decode_longitudinal(messages):
+  """0x160: Motorola accel 23|11 (.01/-10.24), enable 37|2, hold 39|2."""
   matches = [data for address, data, bus in messages if address == 0x160 and bus == 0]
   assert len(matches) == 1
-  return round(((int.from_bytes(matches[0][2:4], 'big') >> 5) & 0x7ff) * .01 - 10.24, 2)
+  data = matches[0]
+  return LongitudinalCommand(round(((int.from_bytes(data[2:4], 'big') >> 5) & 0x7ff) * .01 - 10.24, 2),
+                             (data[4] >> 4) & 3, (data[4] >> 6) & 3)
+
+
+def decode_accel(messages):
+  return decode_longitudinal(messages).accel
 
 
 class LaunchRig:
@@ -189,11 +202,18 @@ class LaunchRig:
         center = float(scenario.split('_')[1])
         raw = float(np.clip(2. * (max(0., center + .08 * math.sin(4. * t)) - plant.measured_v), -.5, .5))
         stop = center == 0. and math.sin(4. * t) <= 0.
+      stationary_flicker = scenario == 'stationary_flicker' and .55 <= t < .95
+      if stationary_flicker:
+        # Stop-flag noise before any actionable go: alternate at the model rate,
+        # retaining zero desired acceleration and a stopped trajectory.
+        raw = 0.
       speeds = np.maximum(0., plant.measured_v + (-1.2 if stop else 1.5) * times)
       md.position.t = times.tolist()
       md.position.x = np.cumsum(speeds * np.diff(times, prepend=0.)).tolist()
       md.velocity.x = speeds.tolist()
       md.action.desiredAcceleration, md.action.shouldStop = raw, stop and plant.measured_v < .5
+      if stationary_flicker:
+        md.action.shouldStop = (frame // 5) % 2 == 0
       for lead_name in ('leadOne', 'leadTwo'):
         lead = getattr(self.source['radarState'], lead_name)
         lead.present = has_lead and lead_name == ('leadTwo' if scenario == 'lead_two' else 'leadOne')
@@ -222,7 +242,7 @@ class LaunchRig:
     cc.cruiseControl.cancel = not active
     self.cs.out = cs
     _, messages = self.controller.update(cc.as_reader(), structs.CarControlSP(), self.cs, int(t * 1e9))
-    wire = decode_accel(messages)
+    wire = decode_longitudinal(messages)
     closing = plant.v - self.lead_v
     # A hold is a stop at rest, not an assertion that a moving vehicle halts instantly.
     # Independently prescribed initial/sign holds prevent a broken shouldStop from hiding launch.
@@ -231,15 +251,15 @@ class LaunchRig:
     expected_hold = (not go or sign_wait or degraded or self.settled_stop) and not scenario.startswith('hover_')
     hold = expected_hold or (self.plan['shouldStop'] and plant.v == 0.)
     row = {'t': t, 'v': plant.v, 'measured_v': plant.measured_v, 'x': plant.x, 'a': plant.a, 'target': self.plan['aTarget'],
-               'should_stop': self.plan['shouldStop'],
+               'should_stop': self.plan['shouldStop'], 'model_should_stop': bool(self.sm['modelV2'].action.shouldStop),
                'plan_finite': all(math.isfinite(v) for key in ('speeds', 'accels', 'jerks') for v in self.plan[key]),
-               'pid': a, 'can': wire, 'integral': float(self.long.pid.i),
+               'pid': a, 'can': wire.accel, 'interface_enable': wire.interface_enable, 'hold_request': wire.hold_request, 'integral': float(self.long.pid.i),
                'state': int(self.long.long_control_state), 'active': active, 'brake': brake, 'gas': gas, 'hold': hold,
                'expected_hold': expected_hold, 'gap': gap, 'ttc': gap / closing if gap is not None and closing > 1e-6 else None,
                'model_alive': bool(self.sm.alive['modelV2']), 'radar_alive': bool(self.sm.alive['radarState']),
                'model_valid': bool(self.sm.valid['modelV2']), 'radar_valid': bool(self.sm.valid['radarState']),
                'combined_hold': bool(self.p.hold_stop), 'combined_go': bool(self.p.combined_speed.output.go)}
-    plant.step(wire, driver_brake=brake)
+    plant.step(wire.accel, driver_brake=brake, interface_enable=wire.interface_enable, hold_request=wire.hold_request)
     self.lead_v = max(0., self.lead_v + lead_a * DT)
     self.lead_x += self.lead_v * DT
     return row
@@ -274,6 +294,7 @@ def metrics(rows, scenario='green'):
               'pid_reset': all(r['integral'] == 0. for r in rows if r['state'] != int(structs.CarControl.Actuators.LongControlState.pid)),
               'chatter_count': sum(a['state'] != b['state'] for a, b in zip(rows, rows[1:], strict=False)),
               'go_to_first_motion_s': next((round(r['t'] - GO, 3) for r in rows if autonomous(r) and r['v'] > .01), None),
+              'positive_no_motion_s': round(DT * sum(autonomous(r) and r['v'] < .01 and r['can'] > .1 for r in rows), 3),
               'positive_stationary_s': round(DT * sum(autonomous(r) and r['v'] < .1 and r['can'] > .1 for r in rows), 3)}
 
 

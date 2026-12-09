@@ -6,8 +6,8 @@ coordinates, recorded trajectories, GPS, network map services or device access.
 The same scenario runner calls the production planner at 20 Hz, serializes its
 actual `longitudinalPlan` publication, runs production LongControl at 100 Hz,
 executes the Rivian CarController and CAN packer, independently decodes the 0x160
-acceleration request, and feeds it into a 100 Hz plant. Wheel speed and filtered
-wheel-derived acceleration feed the next cycle. The CP comes from the production
+acceleration, interface-enable and vehicle-hold fields, and feeds them into a
+100 Hz plant. Wheel speed and filtered wheel-derived acceleration feed the next cycle. The CP comes from the production
 Rivian interface, including stopAccel, integral gain and actuator delay. The
 controller's echoed acceleration is deliberately not used as the wire command.
 
@@ -19,6 +19,11 @@ before a supervisory disengagement; cancellation clears longActive. Driver gas
 is an override flag, not simulated pedal torque. Neither scenario permission nor
 planner shouldStop is passed to the physical plant.
 
+The controlsd glue is not exercised: this harness directly forwards the published
+plan to LongControl and constructs CarControl. The SP initialization/update seam
+also leaves `v_cruise_for_stop_gate`, `stop_distance` and `t_follow_offset_pct` at
+MPC defaults; propagation of those settings and their tuning are not exercised.
+
 ## Plant and scenarios
 
 The forward-only plant separates transport delay, brake-release delay, static
@@ -27,13 +32,19 @@ quantization and stop-brake holding capacity. Static friction is only a threshol
 at rest; it is not subtracted as drag while moving. Brake hold can resist grade;
 negative acceleration stops without reversing. The model does not describe
 rollback, tire slip, brake pressure dynamics or a calibrated Rivian drivetrain.
+Only `ACM_longInterfaceEnable=1` permits acceleration; init/disabled/unavailable
+values ignore it and flush delayed commands. `ACM_VehicleHoldRequest=1` overrides
+propulsion with braking/holding, even when the acceleration interface is disabled.
+Clearing hold retains the brake-release delay, and old queued propulsion cannot
+return. These are explicit simulator semantics, not validated firmware dynamics.
 An ideal control removes delay, friction, drag and quantization. The seeded sweep
 covers breakaway 0–1 m/s², actuator delay 0.2–0.4 s and independent grade/load/sensor
 variations. These are stress assumptions, not calibrated facts or safe settings.
 
 The full matrix crosses three personalities and Combined OFF/ON with ideal and
 breakaway plants. It includes green go, departing leadOne/leadTwo, shouldStop
-flicker, renewed red, lead re-stop, brake/gas/cancel edges, explicit sign release,
+flicker (including a separate pre-go stationary flicker), renewed red, lead re-stop,
+brake/gas/cancel edges, explicit sign release,
 stale/invalid model and radar, and low-speed feedback around 0/0.8/1.5 m/s.
 The seeded green-light sweep supplements the full matrix.
 
@@ -55,12 +66,16 @@ moving has a stopping distance, rather than an impossible instantaneous halt.
 
 Artifacts retain every 100 Hz frame and JSON/Markdown summaries: sustained motion
 (0.3 m/s for 0.2 s), 5 m/s for 0.1 s, first physical motion, positive-command
-stationary time, hold violations, minimum gap/TTC, ON-minus-OFF gap/TTC, stopping
-distance after renewal, physical/CAN jerk and LongControl state transitions
+stationary time (<0.1 m/s), near-zero-motion time (<0.01 m/s), hold violations,
+minimum gap/TTC, ON-minus-OFF gap/TTC, stopping distance after renewal, physical/CAN jerk and LongControl state transitions
 (chatter). Timings start at the synthetic go cue at 1 s and are censored at the
 first pedal/cancellation; null means no milestone before censor/end. No launch
-improvement, jerk or chatter threshold is gated in this baseline PR. A hard static
-threshold and pure delay naturally produce discontinuous physical acceleration.
+improvement, jerk or chatter threshold is gated in this baseline PR. A loose
+plant sanity assertion does preserve the qualitative deficit: green-light OFF
+positive-command near-zero-motion time must exceed 0.5 s for the default stress
+plant and stay below 0.2 s for the ideal plant. The wider stationary metric includes
+normal low-speed crawl, so it is deliberately not used for this assertion. A hard
+static threshold and pure delay naturally produce discontinuous physical acceleration.
 The 0/0.8/1.5 cases are feedback probes, not departures from rest.
 
 Host mode controls only the solver-result boundary with a deterministic trajectory
@@ -109,6 +124,11 @@ and seeded sweep are in CI artifacts. These numbers are not hardcoded test gates
 | Aggressive | ON | 1.00 / 4.12 | 1.56 / 4.53 |
 | Standard | ON | 1.00 / 4.12 | 1.56 / 4.53 |
 | Relaxed | ON | 1.00 / 4.12 | 1.56 / 4.53 |
+
+Combined ON green-light timing is personality-independent by arbiter design in
+this scenario: six 20 Hz go frames span 0.25 s from first to sixth observation,
+then the planner ramps from zero at 1 m/s³ with the model/boost out. This is not a
+general claim about lead-constrained launches, where MPC personality still matters.
 
 With the default stress plant, positive requests leave the vehicle stationary
 for 1.05–1.31 s across personalities with Combined OFF. Relaxed first physical

@@ -51,17 +51,26 @@ class RivianPlant:
     q = self.config.wheel_quantum
     return round(self.v / q) * q if q else self.v
 
-  def step(self, command, driver_brake=False):
+  def step(self, command, driver_brake=False, *, interface_enable=1, hold_request=0):
     if not math.isfinite(command):
       raise ValueError('nonfinite CAN acceleration')
+    # DBC: 1 enables acceleration; 0/init, 2/disable and 3/unavailable do not.
+    # Permission revocation and explicit hold take priority over delayed propulsion.
+    # Flush pending commands so a brief disable/hold cannot replay an old request.
+    requested_hold = hold_request == 1
+    if interface_enable != 1 or requested_hold:
+      self.queue = deque([0.] * len(self.queue))
+      command = 0.
     self.queue.append(command)
     self.applied = self.queue.popleft()
     c = self.config
     gravity = 9.81 * math.sin(math.atan(c.grade))
     force = self.applied - c.inertia * gravity
+    if requested_hold:
+      force = -c.inertia * (c.hold_capacity + gravity)
     if driver_brake:
       force = -4. - abs(gravity) * c.inertia
-    if self.v == 0. and (self.applied < 0. or driver_brake):
+    if self.v == 0. and (self.applied < 0. or driver_brake or requested_hold):
       self.brake_held = True
       self.release_remaining = c.brake_release
     elif self.brake_held:

@@ -1,12 +1,15 @@
-"""Same synthetic matrix on host and native CI; timings are reported, never gated."""
+"""Host/native synthetic matrix; launch timings are reported, physical deficit has loose sanity bounds."""
 from dataclasses import replace
+from fnmatch import fnmatch
 import json
 import os
 from pathlib import Path
+import re
+import sys
 
 import pytest
 
-from tools.rivpilot.sim.launch import PERSONALITIES, SCENARIOS, assert_safety, decode_accel, run_case, save_report
+from tools.rivpilot.sim.launch import PERSONALITIES, SCENARIOS, assert_safety, decode_longitudinal, run_case, save_report
 from tools.rivpilot.sim.rivian_plant import DT, PlantConfig, RivianPlant, stress_configs
 
 
@@ -29,6 +32,16 @@ def test_launch_matrix(report, scenario, personality, combined, ideal):
   report.append(case)  # save failures too
   assert_safety(case)
   rows = case['rows']
+  if scenario == 'green' and not combined:
+    # Guard the qualitative physical deficit, not launch improvement targets.
+    # Unlike positive_stationary_s (<.1 m/s), this excludes ideal-plant crawl.
+    stationary = case['metrics']['positive_no_motion_s']
+    assert stationary < .2 if ideal else stationary > .5
+  if scenario == 'stationary_flicker':
+    flicker = [r for r in rows if .55 <= r['t'] < .95]
+    assert {r['model_should_stop'] for r in flicker} == {False, True}
+    assert all(r['v'] == r['x'] == 0. for r in rows if r['t'] < .95)
+    assert all(r['can'] <= 0. for r in flicker)
   if 'stale' in scenario or 'invalid' in scenario:
     service = scenario.split('_')[0]
     key = service + ('_alive' if 'stale' in scenario else '_valid')
@@ -100,12 +113,16 @@ def test_fixed_seed_and_full_loop_determinism():
   assert run_case('green') == run_case('green')
 
 
+@pytest.mark.parametrize('enabled', [False, True])
 @pytest.mark.parametrize('accel', [-3.5, -.2, 0., .1, .5, 2.])
-def test_wire_decoder_against_production_packer(accel):
+def test_wire_decoder_against_production_packer(accel, enabled):
   from opendbc.can import CANPacker
   from opendbc.car.rivian.riviancan import create_longitudinal
-  message = create_longitudinal(CANPacker('rivian_primary_actuator'), 0, accel, True)
-  assert decode_accel([message]) == pytest.approx(accel, abs=.005)
+  message = create_longitudinal(CANPacker('rivian_primary_actuator'), 0, accel, enabled)
+  decoded = decode_longitudinal([message])
+  assert decoded.accel == pytest.approx(accel, abs=.005)
+  assert decoded.interface_enable == int(enabled)
+  assert decoded.hold_request == 0
 
 
 def test_safety_oracle_rejects_faults():
@@ -133,3 +150,89 @@ def test_report_baseline_pairing(tmp_path):
   report = json.loads((tmp_path / 'launch.json').read_text())[0]
   assert not report['baseline_matched']
   assert report['metrics']['min_gap_m_vs_baseline'] is None
+
+
+def wire_command(accel, enable, hold):
+  from opendbc.can import CANPacker
+  packet = CANPacker('rivian_primary_actuator').make_can_msg('ACM_longitudinalRequest', 0, {
+    'ACM_AccelerationRequest': accel, 'ACM_longInterfaceEnable': enable, 'ACM_VehicleHoldRequest': hold,
+  })
+  return decode_longitudinal([packet])
+
+
+def apply_wire(plant, command):
+  plant.step(command.accel, interface_enable=command.interface_enable, hold_request=command.hold_request)
+
+
+@pytest.mark.parametrize('enable', range(4))
+@pytest.mark.parametrize('hold', range(4))
+def test_wire_control_fields(enable, hold):
+  command = wire_command(.73, enable, hold)
+  assert (command.accel, command.interface_enable, command.hold_request) == (.73, enable, hold)
+
+
+@pytest.mark.parametrize('enable', [0, 2, 3])
+@pytest.mark.parametrize('accel', [-2., 2.])
+@pytest.mark.parametrize('speed', [0., 1.])
+def test_disabled_interface_ignores_acceleration(enable, accel, speed):
+  plant = RivianPlant(PlantConfig.ideal(), speed=speed)
+  command = wire_command(accel, enable, 0)
+  for _ in range(50):
+    apply_wire(plant, command)
+    assert plant.applied == 0.
+    assert plant.v == speed
+
+
+@pytest.mark.parametrize('frames', [10, 80])
+def test_disable_flushes_pending_and_active_propulsion(frames):
+  plant = RivianPlant()
+  for _ in range(frames):
+    apply_wire(plant, wire_command(2., 1, 0))
+  apply_wire(plant, wire_command(2., 0, 0))
+  assert plant.applied == 0. and plant.a <= 0.
+  for _ in range(100):
+    apply_wire(plant, wire_command(0., 1, 0))
+    assert plant.applied == 0. and plant.a <= 0.
+  if frames == 10:
+    assert plant.x == plant.v == 0.
+
+
+@pytest.mark.parametrize('enable', [0, 1])
+@pytest.mark.parametrize('speed', [0., 1.])
+@pytest.mark.parametrize('grade', [-.05, .05])
+def test_can_hold_overrides_propulsion_and_releases(enable, speed, grade):
+  plant = RivianPlant(PlantConfig(grade=grade), speed=speed)
+  hold = wire_command(2., enable, 1)
+  for _ in range(150):
+    apply_wire(plant, hold)
+    assert plant.a <= 0.
+  assert plant.v == 0. and plant.brake_held
+  if speed == 0.:
+    assert plant.x == 0.
+  # Hold cleared, but zero acceleration cannot revive the discarded +2 request.
+  for _ in range(10):
+    apply_wire(plant, wire_command(0., 1, 0))
+    assert plant.v == 0.
+  for _ in range(100):
+    apply_wire(plant, wire_command(2., 1, 0))
+  assert plant.v > 0. and not plant.brake_held
+
+
+def test_workflow_covers_loaded_harness_dependencies():
+  # Exercise the imports when this test runs alone as well as after the matrix.
+  run_case('green')
+  root = Path(__file__).resolve().parents[3]
+  workflow = (root / '.github/workflows/acados-lead.yaml').read_text()
+  patterns = re.findall(r"^      - '([^']+)'", workflow, re.M)
+  missing = set()
+  for module in list(sys.modules.values()):
+    filename = getattr(module, '__file__', None)
+    if not filename:
+      continue
+    path = Path(filename).resolve()
+    if not path.is_file() or not path.is_relative_to(root) or '.venv' in path.parts:
+      continue
+    relative = path.relative_to(root).as_posix()
+    if not any(fnmatch(relative, pattern) for pattern in patterns):
+      missing.add(relative)
+  assert not missing, f'Imported dependencies missing from workflow path filter: {sorted(missing)}'
