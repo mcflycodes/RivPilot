@@ -271,6 +271,48 @@ class TestLossHoldNotification(unittest.TestCase):
       self.assertLess(planner.output_a_target, 0.)
       self.assertLess(planner.v_desired_filter.x, before)
 
+  def test_combined_cruise_preserves_loss_hold_and_hard_model_braking(self):
+    from openpilot.sunnypilot.selfdrive.controls.lib.tests.test_model_controls_speed import _setup_combined, Source
+    from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP, LongitudinalPlanSource
+    from openpilot.selfdrive.controls.lib import longitudinal_planner
+
+    r = self.rig()
+    held = r.planner.output_v_target
+    r.freeze()
+    r.drive(3., 50)  # beyond loss grace, with the stored selection well below the held target
+    self.assertIsNone(r.planner.fresh_limit.applied)
+    actual_update_targets = LongitudinalPlannerSP.update_targets
+    with ExitStack() as patches:
+      patcher = SimpleNamespace(setattr=lambda obj, name, value: patches.enter_context(mock.patch.object(obj, name, value)))
+      planner, sm = _setup_combined(patcher, raw=0., lead=1.)
+      patcher.setattr(LongitudinalPlannerSP, 'update_targets', actual_update_targets)
+      for name in ('sla', 'resolver', 'scc', 'fresh_limit', 'events_sp'):
+        setattr(planner, name, getattr(r.planner, name))
+      for name in ('carControl', 'carStateSP', 'liveMapDataSP', 'gpsLocation'):
+        sm[name] = r.sm[name]
+      sm.alive, sm.valid, sm.recv_time = dict(r.sm.alive), dict(r.sm.valid), r.sm.recv_time
+      sm.alive['modelV2'] = sm.valid['modelV2'] = True
+      sm['carState'].vCruise = sm['carState'].vCruiseCluster = 30 * MPH * 3.6
+      cruise = patches.enter_context(mock.patch.object(longitudinal_planner, 'get_cruise_accel',
+                                                       wraps=longitudinal_planner.get_cruise_accel))
+      planner.update(sm)
+      self.assertTrue(planner.combined_active)
+      self.assertFalse(planner.model_controls_speed)
+      self.assertEqual(planner.source, LongitudinalPlanSource.cruise)
+      self.assertEqual(planner.mpc.source, Source.cruise)
+      self.assertAlmostEqual(cruise.call_args.args[0], held)
+      self.assertAlmostEqual(planner.fresh_limit.last_target, held)
+
+      sm['modelV2'].action.desiredAcceleration = -3.
+      planner.update(sm)
+      self.assertTrue(planner.model_controls_speed)
+      self.assertTrue(planner.combined_speed.output.hard)
+      self.assertFalse(planner.model_switch_blending)
+      self.assertEqual(planner.mpc.source, Source.e2e)
+      self.assertAlmostEqual(planner.output_a_target, -3.)
+      self.assertAlmostEqual(cruise.call_args.args[0], held)
+      self.assertAlmostEqual(planner.fresh_limit.last_target, held)
+
   def test_loss_chime_reuses_single_play_low_sound(self):
     soundd = Path(__file__).resolve().parents[3] / 'openpilot/selfdrive/ui/soundd.py'
     tree = ast.parse(soundd.read_text())

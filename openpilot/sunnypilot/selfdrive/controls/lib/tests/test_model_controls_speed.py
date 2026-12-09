@@ -5,11 +5,25 @@ model's request competes in the planner exactly as before. Setting on is the mod
 the cruise ramp gets back the acceleration and turn limits of the old Chill planner. It can be switched
 while driving: the planner picks the change up within half a second, not at a crawl, and eases it in. Only the MPC
 solver result and the unrelated sunnypilot controllers are seams; the planner update itself runs unchanged.
+
+RivPilot's combined speed setting (off by default on the device, off in the upstream tests above) is covered at the end:
+with it on the arbiter decides every frame; with it off the planner must behave exactly as upstream
+(`test_setting_off_is_the_upstream_planner`).
 """
+import sys
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+
+try:
+  import openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.acados_ocp_solver_pyx  # noqa: F401
+except ImportError:
+  # the host has no built acados solver; these tests replace the MPC result, so the class is never used
+  sys.modules["openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.acados_ocp_solver_pyx"] = SimpleNamespace(
+    AcadosOcpSolverCython=type("AcadosOcpSolverCython", (), {}))
 
 from opendbc.car import structs
 from openpilot.cereal import log, custom
@@ -18,9 +32,12 @@ from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.longitudinal_planner import (LongitudinalPlanner, T_IDXS_MPC, get_max_accel, limit_accel_in_turns,
-                                                                   A_CRUISE_MIN, A_CRUISE_MIN_SPEED_CAP, MODEL_SWITCH_JERK,
+                                                                   A_CRUISE_MIN, A_CRUISE_MIN_SPEED_CAP, ACCEL_MIN, MODEL_SWITCH_JERK,
                                                                    MODEL_SWITCH_MIN_SPEED, MODEL_SWITCH_REFRESH_FRAMES)
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP, LongitudinalPlanSource as TargetSource
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed import arbiter as arb
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.controller import ButtonType, CombinedSpeedControl
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.map_corroboration import Evidence, MapCorroboration
 
 Source = log.LongitudinalPlan.LongitudinalPlanSource
 
@@ -46,8 +63,24 @@ class DeterministicMPC:
     pass
 
 
-class Messages(dict):
-  logMonoTime = {'modelV2': 0}
+class Messages:
+  """SubMaster's getitem interface, deliberately without dict membership, get, keys or iteration.
+
+  Assignment only populates the test fixture; runtime code must use the production read interface.
+  """
+  def __init__(self, data):
+    self.data = dict(data)
+    self.logMonoTime = {'modelV2': 0}
+    self.recv_frame = {}
+    self.updated = dict.fromkeys(data, True)
+    self.alive = dict.fromkeys(data, True)
+    self.valid = dict.fromkeys(data, True)
+
+  def __getitem__(self, service):
+    return self.data[service]
+
+  def __setitem__(self, service, value):
+    self.data[service] = value
 
   def all_checks(self, service_list=None):
     return True
@@ -64,12 +97,16 @@ class Publisher:
 
 
 class SettingParams:
-  """Params as the planner reads it each half second: only the "Use Legacy (Chill) Speed Control" key, stored
-  reversed. model_controls_speed is the planner's view (True = model on = legacy off, the default)."""
-  def __init__(self, model_controls_speed=True):
+  """Params as the planner reads it each half second: the "Use Legacy (Chill) Speed Control" key, stored
+  reversed, and RivPilot's combined speed setting, off here so these tests see the upstream Autospeed behaviour.
+  model_controls_speed is the planner's view (True = model on = legacy off, the default)."""
+  def __init__(self, model_controls_speed=True, combined=False):
     self.model_controls_speed = model_controls_speed
+    self.combined = combined
 
   def get_bool(self, key):
+    if key == "RivPilotCombinedSpeed":
+      return self.combined
     assert key == "LegacySpeedControl"
     return not self.model_controls_speed
 
@@ -85,7 +122,12 @@ def _planner(monkeypatch, raw, cruise, lead):
   planner.accel_boost = AccelBoost()
   planner.curve_speed = CurveSpeed(DT_MDL)
   planner.params = SettingParams()
+  planner.legacy_off = True
+  planner.combined_speed = CombinedSpeedControl(planner.params, MapCorroboration(None))
   planner.model_controls_speed = True
+  planner.combined_active = False
+  planner.hold_stop = False
+  planner.model_valid = True
   planner.model_switch_frame = 0
   planner.model_switch_blending = False
   planner.model_switch_prev_a = 0.0
@@ -121,8 +163,8 @@ def _publication_fields(planner):
                                 governor=SimpleNamespace(load=0, ceiling=1, is_active=False, throttle_scale=lambda: 1.0))
   planner.resolver = SimpleNamespace(speed_limit=0, speed_limit_last=0, speed_limit_final=0, speed_limit_final_last=0,
                                      speed_limit_valid=False, speed_limit_last_valid=False, speed_limit_offset=0,
-                                     distance=0, source=default.speedLimit.resolver.source)
-  planner.sla = SimpleNamespace(state=default.speedLimit.assist.state, is_enabled=False, is_active=False,
+                                     distance=0, source=default.speedLimit.resolver.source.raw)
+  planner.sla = SimpleNamespace(state=default.speedLimit.assist.state.raw, is_enabled=False, is_active=False,
                                 output_v_target=30, output_a_target=0)
   planner.e2e_alerts_helper = SimpleNamespace(green_light_alert=False, lead_depart_alert=False)
 
@@ -419,3 +461,273 @@ def test_setting_is_registered_off_by_default():
     keys = f.read()
   assert '{"LegacySpeedControl", {PERSISTENT | BACKUP, BOOL, "0"}},' in keys
   assert '"ModelControlsSpeed"' not in keys
+
+
+# --- RivPilot combined speed control, through the same planner update ---------------------------------------------------
+# With the setting on the arbiter (combined_speed/arbiter.py) decides every frame; the planner-side rules under test
+# here are the ones the arbiter cannot see: easing cancelled on a hard frame, the collision warning of this cycle, the
+# held stop in the candidates, an invalid model never accelerating. With the setting off the planner is upstream.
+
+def _far_lead(sm):
+  sm['radarState'] = log.RadarState.new_message(leadOne={'present': True, 'dRel': 60.0, 'vLead': 25.0})
+
+
+def _setup_combined(monkeypatch, raw=0.0, cruise=0.5, lead=1.0, v_ego=V_EGO, standstill=False):
+  planner, sm = _setup(monkeypatch, True, raw=raw, cruise=cruise, lead=lead)
+  planner.params.combined = True
+  planner.combined_speed = CombinedSpeedControl(planner.params, MapCorroboration(None, start_thread=False))
+  planner.model_controls_speed = False  # the setting's start: cruise has the speed until the model has a reason
+  sm['carState'].vEgo = v_ego
+  sm['carState'].standstill = standstill
+  _far_lead(sm)
+  _plan(sm, v_ego, max(1., (v_ego - .5) * 10.))
+  return planner, sm
+
+
+def _plan(sm, v_ego, x_end):
+  t = np.linspace(0.0, 10.0, 33)
+  sm['modelV2'].position = {'t': t.tolist(), 'x': (x_end * t / 10.0).tolist()}
+  sm['modelV2'].velocity = {'t': t.tolist(), 'x': [v_ego] * 33}
+
+
+def test_setting_on_cruise_holds_the_speed_until_the_model_has_a_reason(monkeypatch):
+  planner, sm = _setup_combined(monkeypatch, raw=-0.3)  # a lift-off the cruise ramp also makes: no reason
+  sm['modelV2'].velocity.x = [V_EGO - 1.] * 33  # a demonstrably settled non-stop slowdown
+  out = _run(planner, sm, 40)
+  assert not planner.model_controls_speed and planner.combined_active
+  assert out[-1] == (pytest.approx(0.5, abs=1e-6), Source.cruise)
+  sm['modelV2'].action.desiredAcceleration = -1.0  # a braking request: in after the confirmation, eased
+  _run(planner, sm, arb.ENTER_CONFIRM_FRAMES)
+  assert planner.model_controls_speed and planner.model_switch_blending
+  out = _run(planner, sm, 60)
+  assert out[-1] == (pytest.approx(-1.0), Source.e2e)
+
+
+def test_hard_braking_cancels_the_easing_on_that_frame(monkeypatch):
+  # B1: a gentle entry is eased in; a hard request in the middle of it is applied on that very frame
+  planner, sm = _setup_combined(monkeypatch, raw=-0.8)
+  _run(planner, sm, arb.ENTER_CONFIRM_FRAMES + 2)
+  assert planner.model_controls_speed and planner.model_switch_blending
+  assert planner.output_a_target > -0.5  # still easing down from cruise
+  sm['modelV2'].action.desiredAcceleration = -3.0
+  _run(planner, sm, 1)
+  assert planner.output_a_target == pytest.approx(-3.0, abs=1e-6)
+  assert not planner.model_switch_blending
+  # and the easing does not come back on the next frames either
+  out = _run(planner, sm, 3)
+  assert all(a == pytest.approx(-3.0, abs=1e-6) for a, _ in out)
+
+
+def test_hard_braking_while_the_model_is_eased_out_cancels_that_easing_too(monkeypatch):
+  # hand-back easing: the model's braking went away; a hard request while rising must not be delayed
+  planner, sm = _setup_combined(monkeypatch, raw=-1.0)
+  _run(planner, sm, 80)
+  assert planner.model_controls_speed
+  sm['radarState'].leadOne.present = False  # no remaining lead reason during the confirmed reset
+  sm['modelV2'].action.desiredAcceleration = 0.1  # quiet: handed back after the quiet second
+  _run(planner, sm, arb.EXIT_CLEAR_FRAMES + 2)
+  assert not planner.model_controls_speed and planner.model_switch_blending
+  sm['modelV2'].action.desiredAcceleration = -3.0
+  _run(planner, sm, 1)
+  assert planner.model_controls_speed and not planner.model_switch_blending
+  assert planner.output_a_target == pytest.approx(-3.0, abs=1e-6)
+
+
+class CrashingMPC(DeterministicMPC):
+  """The solver reports a collision from a given update on."""
+  def __init__(self, accel, crash_from_update):
+    super().__init__(accel)
+    self.updates = 0
+    self.crash_from_update = crash_from_update
+
+  def update(self, model, radar, personality):
+    self.updates += 1
+    self.crash_cnt = 1 if self.updates >= self.crash_from_update else 0
+
+
+def test_the_collision_warning_of_this_cycle_brings_the_model_in_at_once(monkeypatch):
+  planner, sm = _setup_combined(monkeypatch, raw=-0.3)
+  sm['modelV2'].velocity.x = [V_EGO - 1.] * 33  # a demonstrably settled non-stop slowdown
+  planner.mpc = CrashingMPC(1.0, crash_from_update=4)
+  _run(planner, sm, 3)
+  assert not planner.model_controls_speed
+  _run(planner, sm, 1)  # the solve of this frame reports the crash; the arbiter sees it in the same frame
+  assert planner.model_controls_speed and not planner.model_switch_blending
+  assert planner.combined_speed.output.reason is arb.Reason.FCW
+
+
+def _stop_at(planner, sm, kind, distance=8.0):
+  sm['carState'].vEgo = 0.0
+  sm['carState'].standstill = True
+  sm['carState'].vCruise = 25 * 3.6
+  sm['modelV2'].action.desiredAcceleration = 0.0
+  sm['modelV2'].action.shouldStop = True
+  _plan(sm, 0.0, 3.0)
+  if kind:
+    planner.combined_speed.map.evidence = lambda now=None: Evidence(arb.MapEvidence.CONTROL_AHEAD, kind, distance, True, 0.0, "control_ahead", 60.0)
+
+
+def _model_go(sm):
+  sm['modelV2'].action.desiredAcceleration = 0.5
+  sm['modelV2'].action.shouldStop = False
+  _plan(sm, 0.0, 60.0)
+
+
+def test_at_a_mapped_stop_sign_the_models_go_does_not_set_off_until_the_driver_does(monkeypatch):
+  # R6: a stop sign never proceeds on its own; the held stop stays in the candidates whoever has the speed
+  planner, sm = _setup_combined(monkeypatch, raw=0.0, v_ego=0.0, standstill=True)
+  _stop_at(planner, sm, "stop")
+  _run(planner, sm, 20)
+  assert planner.model_controls_speed and planner.hold_stop and planner.output_should_stop
+  _model_go(sm)
+  out = _run(planner, sm, 200)  # 10 s of the model asking to go
+  assert planner.hold_stop and planner.output_should_stop
+  assert all(a <= 0.0 + 1e-9 for a, _ in out)
+  assert planner.combined_speed.output.hold is arb.Hold.SIGN
+  # the driver's resume press releases it: the speed goes back to cruise, which sets off
+  sm['carState'].buttonEvents = [structs.CarState.ButtonEvent(type=ButtonType.resumeCruise, pressed=True)]
+  _run(planner, sm, 1)
+  sm['carState'].buttonEvents = []
+  _run(planner, sm, 5)
+  assert not planner.hold_stop and not planner.model_controls_speed
+  assert planner.output_a_target > 0.0 and not planner.output_should_stop
+
+
+def test_at_a_mapped_light_the_models_go_hands_the_speed_back(monkeypatch):
+  # R5: a light goes on the model's go signal
+  planner, sm = _setup_combined(monkeypatch, raw=0.0, v_ego=0.0, standstill=True)
+  _stop_at(planner, sm, "signal")
+  _run(planner, sm, 20)
+  assert planner.model_controls_speed and planner.hold_stop
+  _model_go(sm)
+  _run(planner, sm, arb.GO_CONFIRM_FRAMES + 5)
+  assert not planner.model_controls_speed and not planner.hold_stop
+  assert planner.output_a_target > 0.0 and not planner.output_should_stop
+
+
+def test_no_departure_into_a_stopped_lead_whatever_the_stop(monkeypatch):
+  planner, sm = _setup_combined(monkeypatch, raw=0.0, v_ego=0.0, standstill=True)
+  _stop_at(planner, sm, "signal")
+  sm['radarState'] = log.RadarState.new_message(leadOne={'present': True, 'dRel': 6.0, 'vLead': 0.0})
+  _run(planner, sm, 20)
+  _model_go(sm)
+  out = _run(planner, sm, 60)
+  assert planner.hold_stop and planner.output_should_stop and all(a <= 1e-9 for a, _ in out)
+  _far_lead(sm)
+  _run(planner, sm, arb.GO_CONFIRM_FRAMES + 5)
+  assert not planner.hold_stop and planner.output_a_target > 0.0
+
+
+def test_an_invalid_model_never_accelerates(monkeypatch):
+  planner, sm = _setup_combined(monkeypatch, raw=0.0, v_ego=0.0, standstill=True)
+  _stop_at(planner, sm, "")
+  _run(planner, sm, 20)
+  assert planner.model_controls_speed
+  sm.valid = {'modelV2': False}
+  _model_go(sm)
+  out = _run(planner, sm, 8)
+  assert all(a <= 1e-9 for a, _ in out) and not planner.model_valid
+  sm.valid = {'modelV2': True}
+  _run(planner, sm, arb.GO_CONFIRM_FRAMES)
+  assert planner.output_a_target > 0.0
+
+
+def test_setting_on_publishes_the_decision(monkeypatch):
+  planner, sm = _setup_combined(monkeypatch, raw=-1.0)
+  _run(planner, sm, 10)
+  _publication_fields(planner)
+  pm = Publisher()
+  planner.publish(sm, pm)
+  combined = pm.messages['longitudinalPlanSP']['combinedSpeed']
+  assert combined['enabled'] and combined['modelControls'] and combined['reason'] == 'braking' and combined['modelValid']
+  assert not pm.messages['longitudinalPlanSP'].get('modelSpeedOff', False)
+
+
+# --- the setting off is the upstream planner, exactly -----------------------------------------------------------------------
+
+class UpstreamSwitching:
+  """The switching rule of the upstream planner (419f5c7), verbatim, as a reference the planner is compared with
+  frame by frame: on the refresh frame only, above the backstop speed unless nothing is being controlled."""
+  def __init__(self):
+    self.model_controls_speed = True
+    self.frame = 0
+    self.blending = None  # what the switch set, when it switched this frame
+
+  def step(self, wanted, v_ego, reset_state):
+    self.blending = None
+    if self.frame % MODEL_SWITCH_REFRESH_FRAMES == 0:
+      if wanted != self.model_controls_speed and (reset_state or v_ego >= MODEL_SWITCH_MIN_SPEED):
+        self.model_controls_speed = wanted
+        self.blending = not reset_state
+    self.frame += 1
+
+
+def _scenario():
+  """Setting flips at every kind of moment: at speed, at a crawl, while disengaged, mid-easing."""
+  steps = []
+  for frame in range(260):
+    on = not (40 <= frame < 95 or 130 <= frame < 200 or frame >= 231)
+    v_ego = 25.0 if frame < 120 else (MODEL_SWITCH_MIN_SPEED - 1.0 if frame < 190 else 25.0)
+    engaged = not (150 <= frame < 170)
+    raw = -1.0 if frame < 215 else -2.6
+    steps.append((on, v_ego, engaged, raw))
+  return steps
+
+
+def test_setting_off_is_the_upstream_planner(monkeypatch):
+  # B7: with RivPilot's setting off the planner switches exactly as upstream does, whatever the arbiter would say
+  planner, sm = _setup(monkeypatch, True, raw=-1.0)
+  planner.params.combined = False
+  reference = UpstreamSwitching()
+  expected_rows = iter(json.loads(Path(__file__).with_name('model_controls_speed_off_reference.json').read_text())['rows'])
+  for on, v_ego, engaged, raw in _scenario():
+    planner.params.model_controls_speed = on
+    sm['carState'].vEgo = v_ego
+    sm['controlsState'].longControlState = 'pid' if engaged else 'off'
+    sm['modelV2'].action.desiredAcceleration = raw
+    planner.update(sm)
+    reference.step(on, v_ego, reset_state=not engaged)
+    assert planner.model_controls_speed is reference.model_controls_speed, (reference.frame, on, v_ego, engaged)
+    authority, blending, accel, stop, source = next(expected_rows)
+    assert planner.model_controls_speed == authority
+    assert bool(planner.model_switch_blending) == blending
+    assert planner.output_a_target == pytest.approx(accel, abs=1e-12)
+    assert planner.output_should_stop == stop
+    assert int(planner.mpc.source) == source
+    assert not planner.combined_active and not planner.hold_stop
+    assert not planner.combined_speed.output.asking
+
+
+def test_setting_off_at_a_crawl_does_not_bring_the_model_in(monkeypatch):
+  # the arbiter would admit the model at any speed; upstream does not switch below the backstop while engaged
+  planner, sm = _setup(monkeypatch, False, raw=-1.0)
+  planner.params.combined = False
+  sm['carState'].vEgo = MODEL_SWITCH_MIN_SPEED - 1.0
+  planner.params.model_controls_speed = True
+  _run(planner, sm, 3 * MODEL_SWITCH_REFRESH_FRAMES)
+  assert not planner.model_controls_speed
+  assert planner.mpc.source != Source.e2e
+
+
+def test_setting_off_switches_only_on_the_refresh_frame(monkeypatch):
+  planner, sm = _setup(monkeypatch, True, raw=-1.0)
+  planner.params.combined = False
+  _run(planner, sm, 1)  # frame 0, a refresh frame
+  planner.params.model_controls_speed = False
+  _run(planner, sm, MODEL_SWITCH_REFRESH_FRAMES - 1)  # frames 1 to 9: no refresh, so no switch
+  assert planner.model_controls_speed
+  _run(planner, sm, 1)  # frame 10
+  assert not planner.model_controls_speed
+
+
+def test_setting_off_never_holds_a_stop_or_clamps_the_model(monkeypatch):
+  planner, sm = _setup(monkeypatch, True, raw=0.8)
+  planner.params.combined = False
+  sm['carState'].vEgo = 0.0
+  sm['carState'].standstill = True
+  sm.valid = {'modelV2': False}
+  _run(planner, sm, 10)
+  # the model's request is in and is not clamped: upstream knows no model validity
+  assert planner.model_controls_speed and planner.mpc.source == Source.e2e
+  assert planner.output_a_target >= 0.8 - 1e-6 and not planner.hold_stop and not planner.output_should_stop
+  assert planner.output_a_target > ACCEL_MIN

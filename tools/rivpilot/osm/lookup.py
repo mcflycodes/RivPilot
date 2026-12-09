@@ -14,12 +14,13 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal, NamedTuple, get_args
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 E7 = 10_000_000
 CELL = 10_000
+COVERAGE_BLOCK = 10  # cells per side of one coverage row: a 100-bit map of which cells hold any road of the extract
 EDGE_RECORD = struct.Struct("<QQQQiiiiBII")
 METRES_PER_DEGREE = 111_195
-MAX_LOOKAHEAD_M = 250.0
+MAX_LOOKAHEAD_M = 1000.0  # callers choose the horizon (a speed-based stopping distance in combined speed control)
 SNAP_RADIUS_M = 25.0
 AMBIGUITY_MARGIN = 4.0
 AMBIGUITY_DISTANCE_M = 12.0
@@ -69,6 +70,11 @@ class LookupResult:
   excluded: Control | None = None
   next_control: Control | None = None
   passed_control: Control | None = None
+  # NO_COVERAGE only: how far along the road the walk got before it reached a cell the compiler dropped although the
+  # extract has roads there (so no vehicle control lies within the compiler's padding of it); None when the walk left
+  # the extract itself, or the position's own cell is outside it
+  walked_m: float | None = None
+  highway: str = ""  # current road, only when its projection is unambiguous
 
 
 class Edge(NamedTuple):
@@ -138,6 +144,7 @@ class ControlMap:
       self._bounds: tuple[int, int, int, int] | None = self._db.execute("SELECT min_lon, max_lon, min_lat, max_lat FROM bounds").fetchone()
       self._tile = lru_cache(maxsize=64)(self._read_tile)
       self._control = lru_cache(maxsize=4096)(self._read_control)
+      self._coverage = lru_cache(maxsize=256)(self._read_coverage)
     except (sqlite3.Error, ValueError):
       self._db.close()
       raise
@@ -148,10 +155,29 @@ class ControlMap:
   def __exit__(self, *_exc: object) -> None:
     self.close()
 
+  @property
+  def bounds_deg(self) -> tuple[float, float, float, float] | None:
+    """(min_lon, max_lon, min_lat, max_lat) of the extract's road edges, in degrees; None for an empty extract."""
+    if self._bounds is None:
+      return None
+    xmin, xmax, ymin, ymax = self._bounds
+    return xmin / E7, xmax / E7, ymin / E7, ymax / E7
+
   def close(self) -> None:
     self._tile.cache_clear()
     self._control.cache_clear()
+    self._coverage.cache_clear()
     self._db.close()
+
+  def _read_coverage(self, bx: int, by: int) -> int:
+    row = self._db.execute("SELECT bits FROM coverage WHERE x = ? AND y = ?", (bx, by)).fetchone()
+    return int.from_bytes(row[0], "little") if row is not None else 0
+
+  def in_extract(self, x: int, y: int) -> bool:
+    """The extract has a road in cell (x, y), whether or not the compiler kept the tile."""
+    bx, ox = divmod(x, COVERAGE_BLOCK)
+    by, oy = divmod(y, COVERAGE_BLOCK)
+    return bool(self._coverage(bx, by) >> (oy * COVERAGE_BLOCK + ox) & 1)
 
   def _read_tile(self, x: int, y: int) -> Tile:
     row = self._db.execute("SELECT data FROM tile WHERE x = ? AND y = ?", (x, y)).fetchone()
@@ -228,6 +254,19 @@ class ControlMap:
       tag_bearing,
     )
 
+  def _segment_covered(self, edge: Edge, direction: bool, start: float, end: float) -> bool:
+    """Prove coverage of the traversed part of an edge, including a horizon inside an edge.
+
+    Checking every cell in its bounding box is conservative for diagonals; bounds of the extract alone
+    say nothing about holes or whether the road continues. Both the coverage bit and geometry are required.
+    """
+    _, ax, ay = edge.endpoint(not direction)
+    _, bx, by = edge.endpoint(direction)
+    xs = [math.floor((ax + (bx - ax) * t) / CELL) for t in (start, end)]
+    ys = [math.floor((ay + (by - ay) * t) / CELL) for t in (start, end)]
+    return all(self.in_extract(x, y) and self._tile(x, y).covered
+               for x in range(min(xs), max(xs) + 1) for y in range(min(ys), max(ys) + 1))
+
   def _walk(self, match: Match, limit: float, lon_scale: float, lat_scale: float, *, reverse: bool = False) -> LookupResult:
     edge, direction = match.edge, match.forward != reverse
     distance = match.length_m - match.remaining_m if reverse else match.remaining_m
@@ -237,6 +276,7 @@ class ControlMap:
     visited = set()
     status = LookupStatus.CLEAR_MAPPED_ROAD
     excluded = pending_crossing = None
+    walked = None
 
     def consider(control: Control | None) -> LookupResult | None:
       nonlocal excluded, pending_crossing
@@ -254,6 +294,7 @@ class ControlMap:
       return None
 
     start_distance = distance - match.length_m
+    unproven_start = start_distance > 0
     if not reverse and 0 < start_distance <= limit:
       # An extrapolated match before this edge must visit its near endpoint first.
       node = edge.endpoint(not direction)[0]
@@ -262,7 +303,19 @@ class ControlMap:
       if result is not None:
         return result
 
-    while distance <= limit:
+    length = match.length_m
+    while True:
+      start_distance = distance - length
+      if distance >= 0:
+        start = max(0., -start_distance / length)
+        end = min(1., (limit - start_distance) / length)
+        if start > end or not self._segment_covered(edge, direction, start, end):
+          status = LookupStatus.NO_COVERAGE
+          _, x, y = edge.endpoint(direction)
+          walked = min(distance, limit) if self.in_extract(x // CELL, y // CELL) else None
+          break
+      if distance > limit:
+        break
       node, x, y = edge.endpoint(direction)
       if (edge.id, direction) in visited:
         status = LookupStatus.AMBIGUOUS_FORK
@@ -305,6 +358,7 @@ class ControlMap:
       if not tile.covered or fork or not options:
         if not tile.covered:
           status = LookupStatus.NO_COVERAGE
+          walked = distance if self.in_extract(x // CELL, y // CELL) else None
         elif fork:
           status = LookupStatus.AMBIGUOUS_FORK
         else:
@@ -314,7 +368,10 @@ class ControlMap:
       distance += length
     if pending_crossing is not None:
       return LookupResult(LookupStatus.CONTROL_AHEAD, pending_crossing, excluded)
-    return LookupResult(status, excluded=excluded)
+    if unproven_start and status is LookupStatus.CLEAR_MAPPED_ROAD:
+      # Controls are retained above, but extrapolation before a road cannot prove a clear path.
+      status = LookupStatus.INCOMPLETE_ROAD
+    return LookupResult(status, excluded=excluded, walked_m=walked)
 
   def _search(self, match: Match, limit: float, lon_scale: float, lat_scale: float) -> LookupResult:
     current = self._walk(match, limit, lon_scale, lat_scale)
@@ -370,10 +427,15 @@ class ControlMap:
     lon_scale = lat_scale * math.cos(math.radians(lat))
     matches = self._matches(lat, lon, bearing_deg, lon_scale, lat_scale)
     if not matches:
-      tile = self._tile(math.floor(lon * E7 / CELL), math.floor(lat * E7 / CELL))
-      return LookupResult(LookupStatus.NO_ROAD_MATCH if tile.covered else LookupStatus.NO_COVERAGE)
+      x, y = math.floor(lon * E7 / CELL), math.floor(lat * E7 / CELL)
+      if self._tile(x, y).covered:
+        return LookupResult(LookupStatus.NO_ROAD_MATCH)
+      # the position's own tile was dropped: inside the extract that says no control lies within the padding of it
+      return LookupResult(LookupStatus.NO_COVERAGE, walked_m=0.0 if self.in_extract(x, y) else None)
     best = matches[0]
     result = self._search(best, limit, lon_scale, lat_scale)
+    row = self._db.execute("SELECT highway FROM way WHERE id=?", (best.edge.way,)).fetchone()
+    highway = row[0] if row else ""
     for other in matches[1:]:
       if other.score > best.score + AMBIGUITY_MARGIN:
         break
@@ -384,7 +446,11 @@ class ControlMap:
       best_bearing = _bearing(*best.edge.vector(best.forward, lon_scale, lat_scale))
       other_bearing = _bearing(*other.edge.vector(other.forward, lon_scale, lat_scale))
       if successive and _same_road(best.edge, other.edge) and _turn(best_bearing, other_bearing) <= 45:
+        other_class = self._db.execute("SELECT highway FROM way WHERE id=?", (other.edge.way,)).fetchone()
+        if not other_class or other_class[0] != highway:
+          highway = ""  # a named corridor may change class at a ramp/surface transition
         continue
+      highway = ""  # agreement about a distant control does not prove the current road class
       alternative = self._search(other, limit, lon_scale, lat_scale)
       if (
         not _agree(result.control, alternative.control)
@@ -393,7 +459,7 @@ class ControlMap:
         or result.status != alternative.status
       ):
         result = _ambiguous(result, alternative)
-    return result
+    return replace(result, highway=highway)
 
 
 def _control_rank(control: Control) -> tuple[bool, float, float]:
@@ -433,6 +499,8 @@ def lookup_across(
 ) -> LookupResult:
   """Look across overlapping state extracts, preserving the nearest uncertain evidence."""
   results = [db.lookup(lat, lon, bearing_deg, speed_mps, lookahead_m=lookahead_m) for db in maps]
+  classes = {result.highway for result in results if result.status is not LookupStatus.NO_COVERAGE or result.highway}
+  highway = next(iter(classes)) if len(classes) == 1 else ""
   candidates = [(control, result) for result in results if (control := result.control or result.next_control) is not None]
   excluded = _nearest_control(*(result.excluded for result in results))
   passed = _nearest_control(*(result.passed_control for result in results))
@@ -446,7 +514,7 @@ def lookup_across(
       nearby = abs(other.distance_m - nearest.distance_m) <= AMBIGUITY_DISTANCE_M
       if (nearby or other.node_id == nearest.node_id) and (not _agree(nearest, other) or result.status != best.status):
         return replace(_ambiguous(best, result), excluded=excluded)
-    return replace(best, excluded=excluded, passed_control=passed)
+    return replace(best, excluded=excluded, passed_control=passed, highway=highway)
   for status in (
     LookupStatus.AMBIGUOUS_MATCH,
     LookupStatus.AMBIGUOUS_FORK,
@@ -455,5 +523,6 @@ def lookup_across(
     LookupStatus.NO_ROAD_MATCH,
   ):
     if any(result.status is status for result in results):
-      return LookupResult(status, excluded=excluded, passed_control=passed)
-  return LookupResult(LookupStatus.NO_COVERAGE, excluded=excluded, passed_control=passed)
+      return LookupResult(status, excluded=excluded, passed_control=passed, highway=highway)
+  walked = [result.walked_m for result in results if result.status is LookupStatus.NO_COVERAGE and result.walked_m is not None]
+  return LookupResult(LookupStatus.NO_COVERAGE, excluded=excluded, passed_control=passed, walked_m=min(walked) if walked else None, highway=highway)

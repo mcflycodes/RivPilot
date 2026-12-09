@@ -157,6 +157,11 @@ class FreshLimit:
     self.manual_value = None
     self.last_current = None
     self.release_toggle = 0
+    self.hold_release_buttons = 0
+    self.hold_release_direct_echo = 0
+    self.hold_release_direct_frame = None
+    self.hold_release_direct_consumed = 0
+    self.hold_release_toggle_echo = 0
     self.engaged_prev = False
     self.ignore_selection_change = False
     self.observed_at = None
@@ -236,7 +241,7 @@ class FreshLimit:
       return True
     return False
 
-  def driver_override(self, sm, selection, engaged, now=None):
+  def driver_override(self, sm, selection, engaged, now=None, hold_release=False):
     """Block candidates present before the action, including unreleased ones and the guard."""
     from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_safety import BUTTONS, BUTTON_MASK, RESUME_BUTTON
     now = time.monotonic() if now is None else now
@@ -248,25 +253,53 @@ class FreshLimit:
     changed = self.selection_prev is not None and abs(selection - self.selection_prev) > 1e-4
     self.selection_prev = selection
     events = getattr(sm["carState"], "buttonEvents", ())
-    direct_types = {b.type for b in events if b.type in BUTTONS}
+    # capnp enums compare equal to ints but do not share their hash: normalize before set arithmetic.
+    direct_types = {int(getattr(b.type, "raw", b.type)) for b in events if b.type in BUTTONS}
+    direct_mask = sum(1 << b for b in direct_types)
+    pressed = sum(1 << int(getattr(b.type, "raw", b.type)) for b in events if b.pressed and b.type in BUTTONS)
+    direct_released = sum(1 << int(getattr(b.type, "raw", b.type)) for b in events if not b.pressed and b.type in BUTTONS)
     direct = bool(direct_types)
     resume_mask = 1 << int(RESUME_BUTTON)
     # selfdrived accumulates releases at car rate, so a short click cannot disappear between model frames.
     try:
       state = sm["selfdriveStateSP"]
       toggle = state.buttonsReleaseToggle
-      indications = state.buttonsPressed | (toggle ^ self.release_toggle)
+      released = toggle ^ self.release_toggle
+      indications = state.buttonsPressed | released
       observed = indications & BUTTON_MASK
+      pressed |= state.buttonsPressed
       buttons = bool(observed)
       self.release_toggle = toggle
     except (KeyError, AttributeError):
       observed = 0
+      released = 0
       buttons = False
+    # Consume the whole release gesture, including a falling edge after combined go has latched.
+    go_mask = (1 << int(BUTTONS[0])) | resume_mask
+    gesture = self.hold_release_buttons | ((observed | direct_mask) & go_mask if hold_release else 0)
+    # The same falling edge may arrive through carState and selfdriveStateSP on different frames.
+    # Consume its echo once, but never consume a later ordinary press.
+    direct_echo = self.hold_release_direct_echo & ~pressed
+    toggle_echo = self.hold_release_toggle_echo & ~pressed
+    direct_frame = getattr(sm, "recv_frame", {}).get("carState", now)
+    if direct_frame != self.hold_release_direct_frame:
+      self.hold_release_direct_consumed = 0
+      self.hold_release_direct_frame = direct_frame
+    self.hold_release_direct_consumed &= ~pressed
+    consumed = gesture | (direct_echo & direct_released) | (toggle_echo & released) | self.hold_release_direct_consumed
+    self.hold_release_direct_consumed |= consumed & direct_released
+    self.hold_release_direct_echo = (direct_echo & ~direct_released) | (gesture & released & ~direct_released)
+    self.hold_release_toggle_echo = (toggle_echo & ~released) | (gesture & direct_released & ~released)
+    self.hold_release_buttons = gesture & ~(released | direct_released)
+    release_action = bool(consumed & (observed | direct_mask))
+    direct_types = {b for b in direct_types if not consumed & (1 << b)}
+    observed &= ~consumed
+    direct, buttons = bool(direct_types), bool(observed)
     # MADS can leave LKAS pressed indefinitely; only cruise-button evidence settles this window.
     indication = direct or buttons
     resume = RESUME_BUTTON in direct_types or bool(observed & resume_mask)
     speed_button = bool(direct_types - {RESUME_BUTTON}) or bool(observed & ~resume_mask)
-    self.ignore_selection_change = not ENGAGEMENT_IS_SPEED_CHOICE and (not self.engaged_prev or (resume and not speed_button))
+    self.ignore_selection_change = not ENGAGEMENT_IS_SPEED_CHOICE and (not self.engaged_prev or ((resume or release_action) and not speed_button))
     self.engaged_prev = engaged
     action_time, action_value = now, self.last_current
     action = changed or direct or buttons

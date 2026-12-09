@@ -212,9 +212,54 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
   # the setting by up to half a second). Only set where openpilot controls the speed. Named for off so logs and
   # branches without the field read as the model on.
   modelSpeedOff @9 :Bool;
+  # RivPilot combined speed control: who has the speed this frame and why (docs/COMBINED_SPEED.md)
+  combinedSpeed @10 :CombinedSpeed;
 
   deprecated :group {
     dec @0 :DynamicExperimentalControlDEPRECATED;
+  }
+
+  struct CombinedSpeed {
+    enabled @0 :Bool;          # the setting is on and the arbiter is deciding
+    modelControls @1 :Bool;    # the model's request is in the planner's minimum this frame
+    reason @2 :Reason;         # why the model is in
+    mapEvidence @3 :MapEvidence;
+    mapAvailable @4 :Bool;     # an OSM controls database is open and healthy
+    mapControlDistance @5 :Float32;  # m along the road to the mapped control behind the evidence, if any
+    mapControlKind @6 :Text;   # signal, stop, all_way_stop, ... from the lookup
+    asking @7 :Bool;           # the model asked to slow or stop
+    suppressed @8 :Bool;       # it asked and the map gate refused (a phantom, or an unmapped real stop)
+    go @9 :Bool;               # the model says go from a stop
+    mapStatus @10 :Text;       # the lookup status behind mapEvidence (clear_mapped_road, no_road_match, ...)
+    hold @11 :Hold;            # what kind of stop is being held while standing
+    holdStop @12 :Bool;        # the stop candidate stays in the planner whoever has the speed (sign hold, stopped lead)
+    mapLookaheadDistance @13 :Float32;  # m: the stopping horizon the lookup was asked to cover
+    modelValid @14 :Bool;      # modelV2 alive and valid this frame; otherwise it asks for nothing and cannot accelerate
+
+    enum Reason {
+      none @0;
+      hardBrake @1;
+      fcw @2;
+      standstill @3;
+      stopAhead @4;
+      slowing @5;
+      braking @6;
+      modelStop @7;
+      unmappedStop @8;
+    }
+
+    enum MapEvidence {
+      unknown @0;
+      controlAhead @1;
+      clear @2;
+      excluded @3;
+    }
+
+    enum Hold {
+      none @0;
+      sign @1;
+      light @2;
+    }
   }
 
   struct DynamicExperimentalControlDEPRECATED {

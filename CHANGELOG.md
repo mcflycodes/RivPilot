@@ -4,6 +4,15 @@ RivPilot release notes
 
 ## Unreleased
 
+- Add experimental combined speed control (`RivPilotCombinedSpeed`), **default OFF**.
+  Enable deliberately while parked after supervised on-road validation. Missing, unreadable
+  or corrupt parameters leave it OFF; existing explicit choices are preserved. When enabled
+  with Legacy off, cruise/SLA and lead MPC remain candidates, and the model may slow for
+  stops. Map absence never vetoes a stop; confident motorways filter new ambiguous slowing.
+  Mapped signs require a driver release; lights and unmapped stops require confirmed go or
+  a driver release. No road validation is claimed; driver attention is required at every
+  intersection. See `docs/COMBINED_SPEED.md` for the reset, holds and map limitations.
+
 - Record isolated, nonacting C8 Assist decisions in every mode, with versioned freshness,
   hold, loss-cap, driver-intent and fault telemetry for Warning-mode drive evaluation.
   After a real or shadow C8 fault, mark the shadow invalid until healthy disengagement

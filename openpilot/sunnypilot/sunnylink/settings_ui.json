@@ -690,7 +690,7 @@
                   "min": 0.1,
                   "max": 5.0,
                   "step": 0.1,
-                  "unit": "m/s\u00b2",
+                  "unit": "m/s²",
                   "enablement": [
                     {
                       "type": "param",
@@ -886,6 +886,22 @@
                 }
               ],
               "enablement": [
+                {
+                  "type": "capability",
+                  "field": "has_longitudinal_control",
+                  "equals": true
+                }
+              ]
+            },
+            {
+              "key": "RivPilotCombinedSpeed",
+              "widget": "toggle",
+              "title": "Combined Speed Control",
+              "description": "Default OFF. Experimental: enable deliberately after on-road validation. On: cruise holds the set speed and follows a lead car; the driving model gets the speed only for a stop or slowdown ahead, at a standstill or on a collision warning, and the set speed shows amber while it has it. Absence on the map never prevents a model stop. NO MAP marks stops without map confirmation and refused non-stop slowdowns. Override a phantom stop with the gas. Off: the driving model can slow the car below the set speed at any time (Autospeed). Use Legacy (Chill) Speed Control still removes the model entirely. Can only be changed here while parked.",
+              "enablement": [
+                {
+                  "type": "offroad_only"
+                },
                 {
                   "type": "capability",
                   "field": "has_longitudinal_control",

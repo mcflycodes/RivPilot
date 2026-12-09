@@ -26,6 +26,8 @@ class CarStateExt:
     self.CP = CP
     self.CP_SP = CP_SP
 
+    self.combined_hold = False  # card supplies the published combined hold before CAN decoding
+    self._combined_plus_release = False
     self.set_speed = 10
     self.increase_button = False
     self.decrease_button = False
@@ -117,7 +119,9 @@ class CarStateExt:
       long_press_step = 10.0 if metric else 5.0
       set_speed_converted = self.set_speed * (CV.MS_TO_KPH if metric else CV.MS_TO_MPH)
 
-      if self.increase_button:
+      if not prev_increase_button:
+        self._combined_plus_release = self.combined_hold and self.increase_button
+      if self.increase_button and not self._combined_plus_release:
         if self.increase_counter % 66 == 0:
           self.set_speed = (int(math.ceil((set_speed_converted + 1) / long_press_step)) * long_press_step) * conversion
         elif not prev_increase_button:
@@ -178,7 +182,8 @@ class CarStateExt:
         self._resume_acc_counter = 0
 
       if self._resume_acc_counter == 50 and self.last_active_set_speed is not None:
-        self.set_speed = self.last_active_set_speed
+        if not self.combined_hold:
+          self.set_speed = self.last_active_set_speed
         # device-patch sla-intent: release toggle survives model-rate sampling, including same-speed Resume.
         button_events.append(structs.CarState.ButtonEvent(pressed=False, type=ButtonType.resumeCruise))
         # Forget the remembered speed so a later DOWN_2 hold in the same ACC session cannot

@@ -139,6 +139,9 @@ class LongitudinalPlannerSP:
 
     longitudinalPlanSP = plan_sp_send.longitudinalPlanSP
     longitudinalPlanSP.modelSpeedOff = bool(model_speed_off)
+    combined = getattr(self, "combined_speed", None)  # device-patch combined-speed: set by the fork's planner
+    if combined is not None:
+      combined.publish(longitudinalPlanSP.combinedSpeed)
     longitudinalPlanSP.longitudinalPlanSource = self.source
     longitudinalPlanSP.vTarget = float(self.output_v_target)
     longitudinalPlanSP.aTarget = float(self.output_a_target)

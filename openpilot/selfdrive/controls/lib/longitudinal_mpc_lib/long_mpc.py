@@ -417,11 +417,13 @@ class LongitudinalMpc:
     self.a_prev = np.interp(T_IDXS + self.dt, T_IDXS, self.a_solution)
 
     t = time.monotonic()
-    if self.solution_status != 0:
+    solve_valid = self.solution_status == 0
+    if not solve_valid:
       if t > self.last_cloudlog_t + 5.0:
         self.last_cloudlog_t = t
         cloudlog.warning(f"Long mpc reset, solution_status: {self.solution_status}")
       self.reset()
+    self.solve_valid = solve_valid  # preserve failure across reset for combined-speed acceleration inhibition
 
 
 if __name__ == "__main__":

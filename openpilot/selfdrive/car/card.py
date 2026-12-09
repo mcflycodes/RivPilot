@@ -191,6 +191,10 @@ class Car:
     can_list = can_capnp_to_list(can_strs)
 
     # Update carState from CAN
+    # A hold-release gesture must not become a speed choice in Rivian's PCM set-speed decoder.
+    if self.CP.brand == "rivian":
+      combined = self.sm['longitudinalPlanSP'].combinedSpeed
+      self.CI.CS.combined_hold = bool(combined.enabled and combined.holdStop)
     CS, CS_SP = self.CI.update(can_list)
 
     # An ACC engage press the car port hid from the stock cruise ECU because openpilot couldn't engage (see

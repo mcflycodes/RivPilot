@@ -396,3 +396,25 @@ def test_lookup_distinguishes_unresolved_ahead_fork_from_clear_road(tmp_path):
   database = _build(tmp_path, nodes, [(101, (1, 2), {}), (102, (2, 3, 5), {}), (103, (2, 4, 6), {})])
   assert _query(database, -24, 0, 90, lookahead=15).status is LookupStatus.CLEAR_MAPPED_ROAD
   assert _query(database, -24, 0, 90, lookahead=90).status is LookupStatus.AMBIGUOUS_FORK
+
+
+@pytest.mark.parametrize('highway', ['motorway', 'motorway_link', 'trunk'])
+def test_compiler_retains_class_without_a_control(tmp_path, highway):
+  path = _build(tmp_path, {1: (0, 0, {}), 2: (100, 0, {}), 3: (200, 0, {})},
+                [(1, [1, 2, 3], {'highway': highway, 'oneway': 'yes'})])
+  db = ControlMap(path)
+  result = db.lookup(*_position(20, 0), 90., 10., lookahead_m=60.)
+  assert result.highway == highway
+  assert lookup_across([db], *_position(20, 0), 90., 10., lookahead_m=60.).highway == highway
+  # An old schema-compatible database without this way metadata must fall back to P4.
+  with sqlite3.connect(path) as conn:
+    conn.execute('DELETE FROM way')
+  assert db.lookup(*_position(20, 0), 90., 10., lookahead_m=60.).highway == ''
+
+
+def test_road_class_transition_is_not_hidden_by_same_corridor(tmp_path):
+  path = _build(tmp_path, {1: (0, 0, {}), 2: (100, 0, {}), 3: (200, 0, {})},
+                [(1, [1, 2], {'highway': 'motorway', 'oneway': 'yes', 'ref': 'I 1'}),
+                 (2, [2, 3], {'highway': 'motorway_link', 'oneway': 'yes', 'ref': 'I 1'})])
+  db = ControlMap(path)
+  assert db.lookup(*_position(99.9, 0), 90., 10., lookahead_m=60.).highway == ''

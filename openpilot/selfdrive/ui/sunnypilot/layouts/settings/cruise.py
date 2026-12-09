@@ -73,6 +73,16 @@ class CruiseLayout(Widget):
                      "steering's limits. Uses the vision path; no map data required."),
       param="CurveSpeedControl")
 
+    LIMIT = ("Absence on the map never prevents a model stop. NO MAP marks stops without map confirmation and " +
+             "refused non-stop slowdowns. Override a phantom stop with the gas.")
+    self.combined_speed_toggle = toggle_item_sp(
+      title=tr("Combined Speed Control"),
+      description=tr("Default OFF. Experimental: enable deliberately after on-road validation. " +
+                     "On: cruise holds the set speed and follows a lead car; the driving model gets the speed only for a " +
+                     "stop or slowdown ahead, at a standstill or on a collision warning, and the set speed shows amber while it has it. " +
+                     LIMIT + " Off: the driving model can slow the car below the set speed at any time. Can only be changed while parked."),
+      param="RivPilotCombinedSpeed")
+
     self.model_controls_speed_toggle = toggle_item_sp(
       title=tr("Use Legacy (Chill) Speed Control"),
       # Keep a literal so the AST translation extractor sees the complete message.
@@ -149,6 +159,7 @@ class CruiseLayout(Widget):
       self.scc_v_toggle,
       self.scc_m_toggle,
       self.curve_speed_toggle,
+      self.combined_speed_toggle,
       self.model_controls_speed_toggle,
       self.custom_acc_toggle,
       self.custom_acc_short_increment,
@@ -216,6 +227,7 @@ class CruiseLayout(Widget):
         self.curve_speed_toggle.action_item.set_enabled(has_long)
         self.following_time_offset.action_item.set_enabled(has_long and ui_state.is_offroad())
         self.model_controls_speed_toggle.action_item.set_enabled(has_long and ui_state.is_offroad())
+        self.combined_speed_toggle.action_item.set_enabled(has_long and ui_state.is_offroad())
         self.stop_distance_option.action_item.set_enabled(has_long and ui_state.is_offroad())
         self.stop_distance_personality.action_item.set_enabled(has_long and ui_state.is_offroad())
       else:
@@ -229,6 +241,7 @@ class CruiseLayout(Widget):
         self.curve_speed_toggle.action_item.set_enabled(False)
         self.following_time_offset.action_item.set_enabled(False)
         self.model_controls_speed_toggle.action_item.set_enabled(False)
+        self.combined_speed_toggle.action_item.set_enabled(False)
         self.stop_distance_option.action_item.set_enabled(False)
         self.stop_distance_personality.action_item.set_enabled(False)
 
@@ -250,6 +263,7 @@ class CruiseLayout(Widget):
       self.rivian_resume_toggle.action_item.set_enabled(False)
       self.following_time_offset.action_item.set_enabled(False)
       self.model_controls_speed_toggle.action_item.set_enabled(False)
+      self.combined_speed_toggle.action_item.set_enabled(False)
       self.stop_distance_option.action_item.set_enabled(False)
       self.stop_distance_personality.action_item.set_enabled(False)
 

@@ -19,6 +19,8 @@ from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
 
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP, LongitudinalPlanSource as TargetSource
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import HANDBACK_MIN_SPEED  # device-patch combined-speed
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.controller import CombinedSpeedControl, service_ok, switch_model  # device-patch combined-speed
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
@@ -40,8 +42,11 @@ A_CRUISE_MIN_SPEED_CAP = -1.2
 # a second, never below MODEL_SWITCH_MIN_SPEED while openpilot is controlling the speed (switching off at a red light
 # with no lead would set off towards the set speed), and eases the change in at MODEL_SWITCH_JERK instead of jumping.
 MODEL_SWITCH_REFRESH_FRAMES = 10  # 0.5 s at the 20 Hz planner rate
-MODEL_SWITCH_MIN_SPEED = 5.0  # m/s, about 11 mph; the on-screen tap needs 20 mph / 30 km/h, this is the backstop
+# device-patch combined-speed: the same figure the arbiter hands the model back above (5 m/s, about 11 mph); the
+# on-screen tap needs 20 mph / 30 km/h, this is the backstop
+MODEL_SWITCH_MIN_SPEED = HANDBACK_MIN_SPEED
 MODEL_SWITCH_JERK = 1.0  # m/s^3
+HOLD_STOP_ACCEL = 0.0  # device-patch combined-speed: a held stop asks for no acceleration and keeps shouldStop
 
 
 def get_max_accel(v_ego):
@@ -77,7 +82,14 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # as in the old Chill mode. A key that was never written (fresh params, simulations, replay) reads as off, so the
     # model stays on, the upstream behaviour.
     self.params = Params()
-    self.model_controls_speed = self._read_model_controls_speed()
+    self.legacy_off = self._read_model_controls_speed()  # the setting: True leaves the model available to the planner
+    # device-patch combined-speed: with the setting off, RivPilot's arbiter decides each frame whether the model is in
+    self.combined_speed = CombinedSpeedControl(self.params)
+    self.model_controls_speed = self.legacy_off and not self.combined_speed.enabled
+    self.combined_recovering = False
+    self.combined_active = False  # the arbiter decides (setting on, Legacy off)
+    self.hold_stop = False  # a held stop (stop sign, stopped lead) stays in the candidates whoever has the speed
+    self.model_valid = True
     self.model_switch_frame = 0
     self.model_switch_blending = False
     # what the planner actually sent last frame. The easing works from this, not from a_prev: Smart Cruise Control
@@ -97,16 +109,51 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # the setting is "Use Legacy (Chill) Speed Control": off (the default) leaves the model in charge of the speed
     return not self.params.get_bool("LegacySpeedControl")
 
-  def _update_model_controls_speed(self, v_ego: float, reset_state: bool) -> None:
-    if self.model_switch_frame % MODEL_SWITCH_REFRESH_FRAMES == 0:
-      wanted = self._read_model_controls_speed()
+  def _update_model_controls_speed(self, sm, v_ego: float, reset_state: bool) -> None:
+    """The upstream switching path, at its upstream place in the frame: the Legacy setting is applied on its refresh
+    frame, above the backstop speed. With RivPilot's combined speed setting on (and Legacy off) nothing is decided
+    here; `_arbitrate_model_controls_speed` decides after the solve."""
+    refresh = self.model_switch_frame % MODEL_SWITCH_REFRESH_FRAMES == 0
+    if refresh:
+      self.legacy_off = self._read_model_controls_speed()
+      self.combined_speed.read_params()  # device-patch combined-speed
+    self.model_switch_frame += 1
+    self.combined_active = self.combined_speed.enabled and self.legacy_off  # device-patch combined-speed
+    if self.combined_active:
+      return
+    self.hold_stop = False
+    self.combined_recovering = False
+    if refresh:
+      wanted = self.legacy_off
       if wanted != self.model_controls_speed and (reset_state or v_ego >= MODEL_SWITCH_MIN_SPEED):
         self.model_controls_speed = wanted
         # ease in only while openpilot is controlling the speed; otherwise the state reset below covers it
         self.model_switch_blending = not reset_state
         # the boost only acts on the model's request and is not updated while it is left out: start it from zero
         self.accel_boost.reset()
-    self.model_switch_frame += 1
+    self.combined_speed.driver_intent.update(sm)  # consume button edges even while OFF
+    self.combined_speed.idle(sm.logMonoTime['modelV2'] / 1e9, self.model_controls_speed)
+
+  def _arbitrate_model_controls_speed(self, sm, v_ego: float, reset_state: bool, fcw: bool, nonmodel_target: float) -> None:
+    """device-patch combined-speed: the arbiter decides every frame who has the speed. Runs after the solve, so
+    `fcw` is this cycle's collision warning."""
+    if not self.combined_active:
+      return
+    decision = self.combined_speed.update(sm, long_active=not reset_state, fcw=fcw, now=sm.logMonoTime['modelV2'] / 1e9,
+                                          model_valid=self.model_valid, longitudinal_valid=self.combined_mpc_valid, nonmodel_target=nonmodel_target)
+    switch = switch_model(self.model_controls_speed, decision.model_controls_speed, decision.hard, decision.go, reset_state, v_ego)
+    if switch.switched:
+      self.model_controls_speed = switch.model_controls_speed
+      # eased in only while openpilot is controlling the speed (otherwise the state reset covers it) and never for a
+      # hard request
+      self.model_switch_blending = switch.blending
+      # the boost only acts on the model's request and is not updated while it is left out: start it from zero
+      self.accel_boost.reset()
+    if decision.hard:
+      # a hard request (collision warning, hard braking) cancels any easing in progress, every frame
+      self.model_switch_blending = False
+    self.hold_stop = decision.hold_stop
+    self.combined_speed.applied(self.model_controls_speed)
 
   def update(self, sm):
     LongitudinalPlannerSP.update(self, sm)
@@ -125,11 +172,13 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # PCM cruise speed may be updated a few cycles later, check if initialized
     v_cruise_initialized = sm['carState'].vCruise != V_CRUISE_UNSET
     reset_state = reset_state or not v_cruise_initialized
+    self.model_valid = service_ok(sm, 'modelV2')  # device-patch combined-speed
 
-    self._update_model_controls_speed(v_ego, reset_state)
+    self._update_model_controls_speed(sm, v_ego, reset_state)
 
     if reset_state:
       self.model_switch_blending = False
+      self.combined_recovering = False
       self.v_desired_filter.x = v_ego
       self.output_a_target = np.clip(sm['carState'].aEgo, ACCEL_MIN, ACCEL_MAX)
       self.a_cruise = self.output_a_target
@@ -154,6 +203,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.mpc.set_cur_state(v_ego, sm['carState'].aEgo)
       self.mpc.update(None, sm['radarState'], personality=personality)
 
+    self.combined_mpc_valid = (getattr(self.mpc, 'solution_status', 0) == 0 and getattr(self.mpc, 'solve_valid', True)
+                               and all(np.all(np.isfinite(a)) for a in (self.mpc.v_solution, self.mpc.a_solution, self.mpc.j_solution)))
     self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.v_solution)
     self.a_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.a_solution)
     self.j_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC[:-1], self.mpc.j_solution)
@@ -162,6 +213,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.fcw = self.mpc.crash_cnt > 2 and not sm['carState'].standstill
     if self.fcw:
       cloudlog.info("FCW triggered")
+
+    # device-patch combined-speed: after the solve, so the arbiter sees this cycle's collision warning
+    self._arbitrate_model_controls_speed(sm, v_ego, reset_state, fcw=self.mpc.crash_cnt > 0, nonmodel_target=v_cruise)
 
     # Save starting point for next iteration
     a_prev = self.output_a_target
@@ -185,11 +239,30 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, prev_output_a_target, self.dt, max_accel, min_accel)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
+    if self.combined_active:
+      # Nonfinite solver/action values are not candidates; retain every available finite brake.
+      output_a_target_mpc = output_a_target_mpc if math.isfinite(output_a_target_mpc) else 0.
+      output_a_target_e2e = output_a_target_e2e if math.isfinite(output_a_target_e2e) else 0.
+
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
 
     if self.model_controls_speed:
-      output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
+      if self.combined_active and not self.combined_speed.acceleration_allowed:
+        # Do not feed invalid plans into the boost filters or let curve offsets erase an available brake.
+        raw = sm['modelV2'].action.desiredAcceleration
+        output_a_target_e2e = min(output_a_target_e2e, raw if math.isfinite(raw) else 0., 0.)
+        self.accel_boost.reset()
+      else:
+        output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
+      if self.combined_active and self.combined_speed.output.hard:
+        # A positive boost/curve history must not weaken the hard brake that admitted the model.
+        raw_brake = sm['modelV2'].action.desiredAcceleration
+        if math.isfinite(raw_brake):
+          output_a_target_e2e = min(output_a_target_e2e, raw_brake)
+      if self.combined_active and not self.model_valid:
+        # device-patch combined-speed: an invalid or stale model may brake, never accelerate
+        output_a_target_e2e = min(output_a_target_e2e, 0.0)
       if self.model_switch_blending:
         # just switched on: bring the model's braking in gradually. Only the model's request is held back;
         # braking for a lead car is never delayed.
@@ -197,6 +270,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
         self.model_switch_blending = eased_e2e != output_a_target_e2e
         output_a_target_e2e = eased_e2e
       candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
+    if self.hold_stop:
+      # device-patch combined-speed: a held stop (mapped stop sign until the driver goes, stopped lead close ahead)
+      # stays whoever has the speed, so a hand-back to cruise cannot set off
+      candidates.append((HOLD_STOP_ACCEL, LongitudinalPlanSource.e2e, True))
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     if self.model_switch_blending and not self.model_controls_speed:
@@ -204,6 +281,15 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       # asks for less acceleration than the plan, never less braking.
       eased = min(output_a_target, self.model_switch_prev_a + MODEL_SWITCH_JERK * self.dt)
       self.model_switch_blending = eased != output_a_target
+      output_a_target = eased
+    if self.combined_active and not self.combined_speed.acceleration_allowed:
+      # Applies to cruise as well as model/MPC, after easing: degraded inputs never propel the vehicle.
+      output_a_target = min(output_a_target, 0.)
+      self.combined_recovering = True
+    elif self.combined_active and getattr(self, 'combined_recovering', False):
+      # Restore acceleration from the value actually sent, never the cruise state that ran ahead while inhibited.
+      eased = min(output_a_target, prev_output_a_target + MODEL_SWITCH_JERK * self.dt)
+      self.combined_recovering = eased != output_a_target
       output_a_target = eased
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
@@ -235,6 +321,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     pm.send('longitudinalPlan', plan_send)
 
-    # only where openpilot controls the speed, as the on-device set speed colour
-    model_speed_off = not self.model_controls_speed and self.CP.openpilotLongitudinalControl
+    # only where openpilot controls the speed, as the on-device set speed colour. device-patch combined-speed: the
+    # arbiter's choice is published in combinedSpeed, not here; this stays the Legacy setting as the planner applies it
+    model_speed_off = (not self.model_controls_speed and self.CP.openpilotLongitudinalControl
+                       and not (self.combined_speed.enabled and self.legacy_off))
     self.publish_longitudinal_plan_sp(sm, pm, model_speed_off=model_speed_off)

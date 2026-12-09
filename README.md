@@ -32,15 +32,17 @@ support with upstream before considering an installation.
 |---|---|---|
 | Speed Limit Assist | Rivian enablement; automatic changes both ways; fresh-limit safeguards; tested with a configurable +15% offset | Broad road validation; reliable interpretation of every posted limit |
 | Drive archive | Local log/video synchronization and indexing tools | Drive scorecard for speed tracking, stops, slowdowns and takeovers |
-| Map lookup | Offline OSM stop-sign and signal lookup, coverage and replay tools | Integration into driving decisions |
+| Map lookup | Offline OSM stop-sign and signal lookup, coverage and replay tools; corroboration of the model's stops in combined speed control | Road validation of the gate |
+| Combined speed control | Experimental, **default OFF**; deliberate user opt-in after supervised on-road validation. Cruise holds the set speed; the model gets the speed for a stop, a slowdown the map does not contradict, a standstill or a collision warning; mapped stop signs wait for the driver, mapped lights go on the model's go; amber set-speed box while the model has it, red `NO MAP` for model stops without map confirmation and map-refused slowdowns; offline replay evidence | Road validation; driver attention required at every intersection |
 | Detector benchmark | Offline evaluation and guarded parked benchmark tooling | Real-world accuracy and device performance sufficient for driving use |
 | Releases | Source CI, staged prebuilts, reviewed promotion and rollback workflows | First hosted build and end-to-end release validation |
 
 [Speed Limit Assist behavior and settings](docs/SPEED_LIMIT_ASSIST.md) explains the
 2-second hold, data-loss grace, manual override and limitations. +15% is a tested
 configuration, **not a hard-coded default or permission to exceed a legal limit**.
-Map-aware stopping and automatic speed-mode arbitration are goals, not delivered
-features. The offline tools do not implement automatic stop-sign or signal handling.
+[Combined speed control](docs/COMBINED_SPEED.md) explains who sets the speed when,
+the map gate against phantom stops and its cost at unmapped stops, and the replay
+evidence. It is offline evidence only; the mode has not been road validated.
 
 ## Installation and returning upstream
 
@@ -106,6 +108,7 @@ is the reproducible build recipe. Host tests do not prove a device build or road
 - `tools/rivpilot/`: gates, archive, OSM, detector and release verification tools.
 - `.github/workflows/`: CI, security analysis and manual release workflows.
 - `docs/SPEED_LIMIT_ASSIST.md`: user behavior and evidence links.
+- `docs/COMBINED_SPEED.md`: combined speed control design, map gate and replay evidence.
 - `docs/RELEASING.md`: build, promotion, rollback and upstream merge procedure.
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md), the [code of conduct](CODE_OF_CONDUCT.md),

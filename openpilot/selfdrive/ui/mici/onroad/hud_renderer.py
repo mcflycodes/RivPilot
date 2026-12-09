@@ -78,6 +78,7 @@ class HudRenderer(Widget):
     self.wheel_tint: rl.Color | None = None  # optional RGB tint for the non-critical wheel
     self._wheel_hit_rect: rl.Rectangle | None = None  # padded tap target, set while drawing the wheel
     self.set_speed_tint: rl.Color | None = None  # optional RGB tint for the set speed number
+    self.set_speed_label: str | None = None  # optional text in place of MAX under the set speed
 
     self._set_speed_alpha_filter = FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps)
     self._set_speed_alpha = 0.0
@@ -235,7 +236,7 @@ class HudRenderer(Widget):
       set_speed_color,
     )
 
-    max_text = tr("MAX")
+    max_text = self.set_speed_label if self.set_speed_label is not None else tr("MAX")
     rl.draw_text_ex(
       self._font_semi_bold,
       max_text,
