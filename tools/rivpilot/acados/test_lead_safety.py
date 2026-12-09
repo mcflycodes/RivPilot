@@ -1,7 +1,8 @@
 """Native MPC safety regression: ideal 20 Hz plant, real planner/update and SubMaster.
 
 This deliberately runs separately from the compiler-free suite. Only Params, map
-lookup, socket transport and unrelated SP cap controllers are isolated. The default plant is ideal; one case adds actuator lag. These are planner regressions, not road validation.
+lookup, socket transport and unrelated SP cap controllers are isolated. The default
+plant is ideal; one case adds actuator lag. These are planner regressions, not road validation.
 """
 import gzip
 import hashlib
