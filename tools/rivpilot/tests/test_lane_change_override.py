@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
+import pytest
 
 from . import host_env  # noqa: F401
 from openpilot.cereal import log, custom
@@ -432,3 +433,76 @@ def test_light_torque_manual_turn_unwind_never_escalates():
   cs.steeringTorque = 0.
   assert not tick(guard, cs, model, 60, wheel_touch=True)
   assert guard.pause_event is None
+
+
+@pytest.mark.parametrize("left", [True, False], ids=["left", "right"])
+@pytest.mark.parametrize("trigger", ["none", "counter", "turning", "bsm", "queue"])
+def test_finished_lane_change_releases_guard_during_held_signal_turn(left, trigger):
+  from .test_lane_change import helper, state, START, OFF
+  from openpilot.common.constants import CV
+
+  dh, guard = helper(), LaneChangeOverride()
+  cs = state('none', speed=21 * CV.MPH_TO_MS)
+  _, model = inputs(left)
+
+  def advance(frames, probability):
+    model.meta.desireState = [0., 0., 0., probability, 0.]
+    for _ in range(frames):
+      frame = getattr(guard, 'test_frame', 0)
+      if frame % 5 == 0:
+        dh.update(cs, True, probability, bsm_valid=True)
+        model.meta.laneChangeState = dh.lane_change_state
+        model.meta.laneChangeDirection = dh.lane_change_direction
+      assert not tick(guard, cs, model, turn_desire=dh.lane_turn_direction != custom.ModelDataV2SP.TurnDirection.none)
+
+  advance(5, 1.)
+  cs.leftBlinker, cs.rightBlinker = left, not left
+  sign = 1 if left else -1
+  advance(5, 1.)
+  cs.steeringTorque = 2.6 * sign
+  advance(10, 1.)
+  assert dh.lane_change_state == START
+  assert guard.direction != log.LaneChangeDirection.none
+  cs.steeringTorque = 0.
+  advance(35, 1.)
+  assert guard.takeover_armed
+
+  # Slow before the model's lane-change probability settles; keep the signal.
+  cs.vEgo = 12 * CV.MPH_TO_MS
+  advance(10, 1.)
+  assert dh.lane_change_state == OFF
+  assert dh.lane_turn_direction != custom.ModelDataV2SP.TurnDirection.none
+  assert guard.direction != log.LaneChangeDirection.none
+  # Unmarked turn geometry cannot satisfy paused-maneuver recovery.
+  model.laneLineProbs = [0.] * 4
+  advance(5, 0.)
+  assert guard.direction == log.LaneChangeDirection.none
+  assert not guard.takeover_armed
+
+  if trigger == "queue":
+    cs.vEgo = 0.
+    advance(300, 0.)
+  cs.steeringTorque = {"none": 0., "counter": -1.2, "turning": 2.6, "bsm": 0., "queue": -1.1}[trigger] * sign
+  cs.leftBlindspot = trigger == "bsm" and left
+  cs.rightBlindspot = trigger == "bsm" and not left
+  advance(6, 0.)  # Includes the queue's single 60 ms counter-torque blip.
+  cs.steeringTorque = 0.
+  advance(3100, 0.)  # Held signal, including turn-desire repulse frames.
+  assert guard.pause_event is None
+  assert guard.direction == log.LaneChangeDirection.none
+
+
+@pytest.mark.parametrize("left", [True, False], ids=["left", "right"])
+@pytest.mark.parametrize("trigger", ["counter", "bsm"])
+def test_active_lane_change_still_pauses_above_twenty_mph(left, trigger):
+  from openpilot.common.constants import CV
+
+  guard = LaneChangeOverride()
+  cs, model = inputs(left)
+  cs.vEgo = 21 * CV.MPH_TO_MS
+  assert not tick(guard, cs, model, 35)
+  cs.steeringTorque = (-1.2 if left else 1.2) if trigger == "counter" else 0.
+  cs.leftBlindspot = trigger == "bsm" and left
+  cs.rightBlindspot = trigger == "bsm" and not left
+  assert tick(guard, cs, model, 5)
+  assert guard.direction != log.LaneChangeDirection.none
