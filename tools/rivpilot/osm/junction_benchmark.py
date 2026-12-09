@@ -27,6 +27,9 @@ def benchmark(path: Path, repeats: int = 10000) -> dict:
     queries.append((way, 0.0 if forward else length, forward, min(length, 1000.0)))
   times, returned = [], []
   with ControlMap(path) as m:
+    start = time.perf_counter_ns()
+    m.next_junctions(*queries[0])  # includes the one-time row-count integrity check
+    first_query_us = (time.perf_counter_ns() - start) / 1000
     for i in range(repeats):
       q = queries[i % len(queries)]
       start = time.perf_counter_ns()
@@ -36,7 +39,7 @@ def benchmark(path: Path, repeats: int = 10000) -> dict:
   times.sort()
   added = sum(sizes.get(t, 0) for t in ('junction', 'junction_way'))
   return {'host_arch': platform.machine(), 'queries': repeats, 'distinct_queries': len(queries),
-          'file_bytes': path.stat().st_size, 'extension_table_bytes': added, 'counts': counts,
+          'file_bytes': path.stat().st_size, 'extension_table_bytes': added, 'counts': counts, 'first_query_us': first_query_us,
           'microseconds': {'median': statistics.median(times), 'p95': times[int(.95 * len(times))],
                            'p99': times[int(.99 * len(times))], 'max': max(times)},
           'max_junctions_returned': max(returned), 'mean_junctions_returned': statistics.mean(returned),

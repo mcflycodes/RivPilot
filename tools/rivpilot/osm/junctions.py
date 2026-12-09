@@ -6,7 +6,7 @@ import math
 import sqlite3
 from dataclasses import dataclass
 
-JUNCTION_VERSION = "1"
+JUNCTION_VERSION = "2"
 JUNCTION_SCHEMA = """
 CREATE TABLE junction_way(way INTEGER PRIMARY KEY, length REAL NOT NULL, directions INTEGER NOT NULL,
                           complete INTEGER NOT NULL, circular INTEGER NOT NULL);
@@ -25,8 +25,7 @@ class CrossApproach:
   toward_forward: bool
   incoming: bool
   controlled: bool
-  # Evidence is per incoming branch, not just per way: a through road has two.
-  controls: tuple[tuple[int, str, bool | None], ...]
+  minor: bool  # excluded from positive priority evidence; its controls still veto
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,9 +56,22 @@ class JunctionResult:
 class JunctionIndex:
   def __init__(self, db: sqlite3.Connection):
     self.db = db
+    self.available = False
+    try:
+      self._check_integrity()
+    except (sqlite3.Error, ValueError, TypeError):
+      pass  # malformed or incomplete extensions are unknown
+
+  def _check_integrity(self) -> None:
+    db = self.db
     version = db.execute("SELECT value FROM metadata WHERE key = 'junction_version'").fetchone()
     tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('junction', 'junction_way')")}
-    self.available = version == (JUNCTION_VERSION,) and len(tables) == 2
+    if version != (JUNCTION_VERSION,) or len(tables) != 2:
+      return
+    expected = db.execute("SELECT value FROM metadata WHERE key = 'junction_count'").fetchone()
+    # Once per connection, never per query. Detect truncated/omitted row sets.
+    actual, = db.execute("SELECT count(*) FROM junction").fetchone()
+    self.available = expected == (str(actual),)
 
   def ahead(self, way_id: int, along_m: float, forward: bool, distance_m: float) -> JunctionResult:
     """O(log N + K) indexed range, K returned junctions; caller supplies an unambiguous way position.
@@ -80,9 +92,19 @@ class JunctionIndex:
     order = "ASC" if forward else "DESC"
     rows = self.db.execute(f"SELECT * FROM junction WHERE way = ? AND along >= ? AND along <= ? ORDER BY along {order}", (way_id, lo - 1e-7, hi + 1e-7))
     junctions = []
-    for _, along, node, lat, lon, fp, bp, fc, bc, cross in rows:
-      approaches = tuple(CrossApproach(w, h, bool(f), bool(i), bool(c), tuple(tuple(e) for e in evidence))
-                         for w, h, f, i, c, evidence in json.loads(cross))
-      junctions.append(Junction(node, along, lat / 1e7, lon / 1e7, abs(along - along_m), bool(fp if forward else bp),
-                                bool(fc if forward else bc), approaches))
+    try:
+      for _, along, node, lat, lon, fp, bp, fc, bc, cross in rows:
+        decoded = json.loads(cross)
+        if not isinstance(decoded, list) or (not decoded and (fp or bp)):
+          return JunctionResult()
+        approaches = []
+        for record in decoded:
+          if (not isinstance(record, list) or len(record) != 6 or type(record[0]) is not int or record[0] <= 0
+              or not isinstance(record[1], str) or not record[1] or any(type(flag) is not bool for flag in record[2:])):
+            return JunctionResult()
+          approaches.append(CrossApproach(*record))
+        junctions.append(Junction(node, along, lat / 1e7, lon / 1e7, abs(along - along_m), bool(fp if forward else bp),
+                                  bool(fc if forward else bc), tuple(approaches)))
+    except (sqlite3.Error, ValueError, TypeError):
+      return JunctionResult()
     return JunctionResult(covered >= distance_m, tuple(junctions), covered)

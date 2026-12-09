@@ -5,7 +5,14 @@ import pytest
 
 from tools.rivpilot.osm.lookup import ControlMap
 from tools.rivpilot.osm.testing import build_road_db
-from tools.rivpilot.osm.tests.test_lookup import _build, _position
+from tools.rivpilot.osm.tests.test_lookup import _build as build_fixture, _position
+
+
+def _build(tmp_path, nodes, ways):
+  # Junction queries are now stored only for phase-2 road classes. Keep the
+  # synthetic current road eligible; side-road classes remain explicit/default.
+  ways = [(ident, refs, ({"highway": "primary"} if ident == 10 else {}) | tags) for ident, refs, tags in ways]
+  return build_fixture(tmp_path, nodes, ways)
 
 
 def tee(tmp_path, tags=None, cross_tags=None, main_tags=None, extra_nodes=None, extra_ways=()):
@@ -87,9 +94,16 @@ def test_reverse_oneway_and_illegal_current_direction(tmp_path):
 
 
 @pytest.mark.parametrize('highway', ['service', 'track', 'road', 'busway', 'footway', 'cycleway', 'path'])
-def test_non_cross_roads_ignored(tmp_path, highway):
+def test_minor_branches_retained_non_motor_roads_ignored(tmp_path, highway):
   result = query(tee(tmp_path, cross_tags={'highway': highway, 'service': 'driveway'}))
-  assert result.complete and result.clear and not result.junctions
+  assert result.complete
+  if highway in ('service', 'track', 'road', 'busway'):
+    j, = result.junctions
+    cross, = j.cross_roads
+    assert cross.minor and not cross.controlled and not j.has_control
+    assert not j.known_priority and not result.clear
+  else:
+    assert result.clear and not result.junctions
 
 
 def test_link_is_not_ignored_even_with_same_name(tmp_path):
@@ -247,4 +261,139 @@ def test_signal_control_is_recorded_per_cross_approach(tmp_path):
   j, = query(tee(tmp_path, {'highway': 'traffic_signals', 'direction': 'forward'})).junctions
   assert j.has_control and not j.known_priority
   cross, = j.cross_roads
-  assert cross.controlled and cross.controls == ((5, 'traffic_signals', True),)
+  assert cross.controlled and not cross.minor
+
+
+@pytest.mark.parametrize('direction', [None, 'forward', 'backward'])
+def test_all_way_stop_on_cross_approach_blocks_both_directions(tmp_path, direction):
+  tags = {'highway': 'stop', 'stop': 'all'}
+  if direction:
+    tags['direction'] = direction
+  path = tee(tmp_path, tags)
+  for forward in (True, False):
+    result = query(path, forward)
+    j, = result.junctions
+    assert result.complete and j.has_control and not j.known_priority and not result.clear
+
+
+@pytest.mark.parametrize('highway', ['service', 'track', 'road', 'busway'])
+@pytest.mark.parametrize('kind', ['stop', 'give_way', 'traffic_signals'])
+@pytest.mark.parametrize('at_node', [False, True])
+def test_minor_controls_cannot_disappear(tmp_path, highway, kind, at_node):
+  tags = {'highway': kind, 'direction': 'forward'}
+  path = tee(tmp_path, {} if at_node else tags, cross_tags={'highway': highway},
+             extra_nodes={2: (0, 0, tags)} if at_node else None)
+  for forward in (True, False):
+    result = query(path, forward)
+    j, = result.junctions
+    cross, = j.cross_roads
+    assert result.complete and j.has_control and not j.known_priority and not result.clear
+    assert cross.minor and cross.highway == highway
+    if not at_node:
+      assert cross.controlled
+
+
+@pytest.mark.parametrize('distance, direction, oneway, veto', [
+  (59, 'forward', 'yes', True), (61, 'forward', 'yes', False),
+  (20, 'backward', 'yes', False), (20, 'forward', '-1', False),
+])
+def test_minor_control_distance_and_arrival(tmp_path, distance, direction, oneway, veto):
+  path = tee(tmp_path, cross_tags={'highway': 'service', 'oneway': oneway},
+             extra_nodes={5: (0, -distance, {'highway': 'stop', 'direction': direction})})
+  for forward in (True, False):
+    j, = query(path, forward).junctions
+    assert j.has_control == veto
+
+
+def test_minor_control_also_vetoes_an_otherwise_known_major_junction(tmp_path):
+  path = tee(tmp_path, {'highway': 'stop', 'direction': 'forward'},
+             extra_nodes={6: (0, 100, {}), 7: (0, 20, {'highway': 'give_way', 'direction': 'forward'})},
+             extra_ways=[(30, [6, 7, 2], {'highway': 'service'})])
+  j, = query(path).junctions
+  assert j.has_control and not j.known_priority
+  assert {c.way_id: c.minor for c in j.cross_roads} == {20: False, 30: True}
+
+
+@pytest.mark.parametrize('change', [
+  'DELETE FROM junction',
+  "DELETE FROM metadata WHERE key='junction_count'",
+  "UPDATE metadata SET value='-1' WHERE key='junction_count'",
+  "UPDATE metadata SET value='invalid' WHERE key='junction_count'",
+  "UPDATE metadata SET value='1' WHERE key='junction_version'",
+])
+def test_partial_junction_data_is_unknown(tmp_path, change):
+  path = tee(tmp_path, {'highway': 'stop'})
+  with sqlite3.connect(path) as db:
+    assert db.execute('SELECT count(*) FROM junction_way').fetchone()[0] == 1
+    db.execute(change)
+  # Even a horizon before the missing junction must not appear clear.
+  with ControlMap(path) as m:
+    assert not m.next_junctions(10, 10, True, 20).complete
+    assert not m.next_junctions(10, 10, True, 20).clear
+
+
+@pytest.mark.parametrize('payload', ['not json', 'null', '{}', '[]', '[null]', '[[20,"service",true]]',
+                                    '[[20,"service",true,true,true,0]]', '[["20","service",true,true,true,true]]'])
+def test_corrupt_cross_roads_is_unknown(tmp_path, payload):
+  path = tee(tmp_path, {'highway': 'stop'})
+  with sqlite3.connect(path) as db:
+    db.execute('UPDATE junction SET cross_roads=?', (payload,))
+  result = query(path)
+  assert not result.complete and not result.clear and not result.junctions
+
+
+@pytest.mark.parametrize('highway', ['primary', 'trunk', 'secondary', 'primary_link', 'trunk_link', 'secondary_link',
+                                    'motorway', 'motorway_link', 'tertiary', 'tertiary_link', 'residential', 'service'])
+def test_only_phase_two_ways_are_packed(tmp_path, highway):
+  eligible = highway in ('primary', 'trunk', 'secondary', 'primary_link', 'trunk_link', 'secondary_link')
+  path = tee(tmp_path, {'highway': 'stop'}, main_tags={'highway': highway})
+  with sqlite3.connect(path) as db:
+    assert db.execute('SELECT count(*) FROM junction_way').fetchone()[0] == int(eligible)
+    assert db.execute('SELECT count(*) FROM junction').fetchone()[0] == int(eligible)
+    assert db.execute("SELECT value FROM metadata WHERE key='junction_count'").fetchone()[0] == str(int(eligible))
+    assert not db.execute("SELECT name FROM sqlite_master WHERE name='junction_evidence'").fetchall()
+  assert query(path).complete == eligible
+
+
+def test_valid_zero_junction_count_can_be_clear(tmp_path):
+  path = tee(tmp_path, cross_tags={'highway': 'footway'})
+  result = query(path)
+  assert result.complete and result.clear and not result.junctions
+
+
+def test_compass_evidence_uses_shared_parser_only_in_extraction(tmp_path):
+  from tools.rivpilot.osm.build import EXTRACTION_SCHEMA, _compile
+  path = tee(tmp_path, {'highway': 'give_way', 'direction': 'north'})
+  assert not query(path).clear
+  with sqlite3.connect(':memory:') as db:
+    db.executescript(EXTRACTION_SCHEMA)
+    _compile(db, tmp_path / 'controls.osm', 'flex_mem')
+    assert db.execute('SELECT kind,applies,tag_bearing FROM junction_evidence WHERE control=5').fetchone() == ('give_way', None, 0.)
+
+
+def test_minor_control_at_upstream_junction_is_retained_as_uncertain(tmp_path):
+  path = tee(tmp_path, {'highway': 'traffic_signals'}, cross_tags={'highway': 'service'},
+             extra_nodes={8: (50, -20, {})}, extra_ways=[(30, [5, 8], {'highway': 'service'})])
+  j, = query(path).junctions
+  assert j.has_control and not j.known_priority
+  cross, = j.cross_roads
+  assert cross.minor and not cross.controlled
+
+
+
+def test_integrity_count_runs_once_per_connection(tmp_path):
+  with ControlMap(tee(tmp_path)) as m:
+    statements = []
+    m._db.set_trace_callback(statements.append)
+    m.next_junctions(10, 100, True, 150)
+    m.next_junctions(10, 110, True, 140)
+    assert sum('SELECT count(*) FROM junction' in sql for sql in statements) == 1
+
+
+def test_minor_signal_veto_is_independent_of_legacy_control_lookup(tmp_path):
+  from tools.rivpilot.osm.lookup import LookupStatus
+  path = tee(tmp_path, {'highway': 'traffic_signals'}, cross_tags={'highway': 'service'})
+  with ControlMap(path) as m:
+    assert m.lookup(*_position(-100, 0), 90, 10, lookahead_m=150).status is LookupStatus.CLEAR_MAPPED_ROAD
+    result = m.next_junctions(10, 100, True, 150)
+    assert result.junctions[0].has_control and not result.clear
