@@ -365,7 +365,7 @@ class SpeedArbiter:
       # for a full second; the existing stop-release latch remains the standstill exception.
       quiet = self.clear_frames >= EXIT_CLEAR_FRAMES and inputs.v_ego >= HANDBACK_MIN_SPEED
       released = go and inputs.model_accel >= 0
-      if not ask.hard and (released or quiet):
+      if not (ask.hard or lead_braking) and (released or quiet):
         self.model_controls_speed = False
         self.reset_confirmed = quiet
         self.reason = Reason.NONE

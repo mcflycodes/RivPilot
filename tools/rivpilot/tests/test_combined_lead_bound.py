@@ -10,17 +10,18 @@ from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed import controlle
 
 
 @pytest.mark.parametrize('track', ['leadOne', 'leadTwo'])
-@pytest.mark.parametrize('raw', [-1.2, -.2])
+@pytest.mark.parametrize('raw', [-1.2, -.2, -.05])
 def test_closing_lead_admits_first_frame_without_easing(monkeypatch, track, raw):
   r = cruising(monkeypatch)
   r.source['carState'].vEgo = 29.
   lead = getattr(r.source['radarState'], track)
   lead.present, lead.dRel, lead.vLead = True, 40., 24.
   r.source['modelV2'].action.desiredAcceleration = raw
-  a, _, authority, _ = r.advance()
-  assert authority
-  assert a <= raw + 1e-7
-  assert not r.p.model_switch_blending
+  for _ in range(30):
+    a, _, authority, _ = r.advance()
+    assert authority
+    assert a <= raw + 1e-7
+    assert not r.p.model_switch_blending
 
 
 @pytest.mark.parametrize('track', ['leadOne', 'leadTwo'])

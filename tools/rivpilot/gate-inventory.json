@@ -66,6 +66,8 @@
     "tools/rivpilot/tests/test_combined_lead_bound.py::test_closing_final_command_never_exceeds_same_state_off[0.5-0.5--0.5]",
     "tools/rivpilot/tests/test_combined_lead_bound.py::test_closing_final_command_never_exceeds_same_state_off[0.5-0.5--3.0]",
     "tools/rivpilot/tests/test_combined_lead_bound.py::test_closing_final_command_never_exceeds_same_state_off[0.5-0.5-1.0]",
+    "tools/rivpilot/tests/test_combined_lead_bound.py::test_closing_lead_admits_first_frame_without_easing[-0.05-leadOne]",
+    "tools/rivpilot/tests/test_combined_lead_bound.py::test_closing_lead_admits_first_frame_without_easing[-0.05-leadTwo]",
     "tools/rivpilot/tests/test_combined_lead_bound.py::test_closing_lead_admits_first_frame_without_easing[-0.2-leadOne]",
     "tools/rivpilot/tests/test_combined_lead_bound.py::test_closing_lead_admits_first_frame_without_easing[-0.2-leadTwo]",
     "tools/rivpilot/tests/test_combined_lead_bound.py::test_closing_lead_admits_first_frame_without_easing[-1.2-leadOne]",
