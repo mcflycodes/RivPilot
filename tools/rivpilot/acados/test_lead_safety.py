@@ -9,6 +9,9 @@ import gzip
 import hashlib
 import json
 import os
+import subprocess
+import sys
+from types import ModuleType
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -21,6 +24,7 @@ from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib import acados_ocp_sol
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc
 from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner, CONTROL_N_T_IDX, get_cruise_accel, ACCEL_MAX, ACCEL_MIN, A_CRUISE_MIN
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan
+from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP, LongitudinalPlanSource
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.controller import CombinedSpeedControl, closing_lead
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.map_corroboration import MapCorroboration, Evidence
@@ -34,20 +38,21 @@ REPORT = Path(os.environ.get('ACADOS_REPORT_DIR', 'acados-report'))
 
 
 class Rig:
-  def __init__(self, patch, enabled, speed=29., lag=0., personality='standard'):
+  def __init__(self, patch, enabled, speed=29., lag=0., personality='standard', planner_type=LongitudinalPlanner):
     self.lag = lag
     assert native.__file__.endswith('.so'), native.__file__
     params = host_env.MemoryParams({'RivPilotCombinedSpeed': enabled})
-    patch.setattr('openpilot.selfdrive.controls.lib.longitudinal_planner.Params', lambda: params)
+    planner_module = sys.modules[planner_type.__module__]
+    patch.setattr(planner_module, 'Params', lambda: params)
     patch.setattr(LongitudinalPlannerSP, '__init__', lambda self, *args: setattr(self, 'source', LongitudinalPlanSource.cruise))
     patch.setattr(LongitudinalPlannerSP, 'update', lambda self, sm: None)
     patch.setattr(LongitudinalPlannerSP, 'update_targets', lambda self, sm, v, a, cruise: (cruise, a))
-    patch.setattr('openpilot.selfdrive.controls.lib.longitudinal_planner.CombinedSpeedControl',
+    patch.setattr(planner_module, 'CombinedSpeedControl',
                   lambda p: CombinedSpeedControl(p, MapCorroboration(None, start_thread=False)))
     patch.setattr(messaging, 'Poller', Mock)
     patch.setattr(messaging, 'sub_sock', lambda *args, **kwargs: Mock())
     cp = structs.CarParams(openpilotLongitudinalControl=True, longitudinalActuatorDelay=.35, steerRatio=15., wheelbase=3.)
-    self.p = LongitudinalPlanner(cp, structs.CarParamsSP(), init_v=speed)
+    self.p = planner_type(cp, structs.CarParamsSP(), init_v=speed)
     assert type(self.p.mpc) is LongitudinalMpc
     assert type(self.p.mpc.solver) is native.AcadosOcpSolverCython
     self.services = ['carState', 'radarState', 'modelV2', 'controlsState', 'selfdriveState', 'vehicleParameters', 'selfdriveStateSP']
@@ -66,6 +71,7 @@ class Rig:
       applies=True, mono_time=self.t, status='', horizon_m=400., highway=self.road)
     self.speed, self.accel, self.distance = speed, 0., 0.
     self.lead_tau = 1.5
+    self.shadow_boost = AccelBoost()
 
   def step(self, raw=0., gap=None, lead_v=0., lead_a=0., stop_plan=False, recorded=None, track='leadOne', radar_valid=True):
     self.t += DT
@@ -99,7 +105,7 @@ class Rig:
       event.valid, event.logMonoTime = s != 'radarState' or radar_valid, int(self.t * 1e9)
       events.append(event.as_reader())
     self.sm.update_msgs(self.t, events)
-    boost, curve = deepcopy(self.p.accel_boost), deepcopy(self.p.curve_speed)
+    curve = deepcopy(self.p.curve_speed)
     previous_cruise, previous_output = self.p.a_cruise, self.p.output_a_target
     self.p.update(self.sm)
     assert self.p.combined_mpc_valid
@@ -107,15 +113,17 @@ class Rig:
     assert np.isfinite(a)
     mpc_a = float(get_accel_from_plan(self.p.v_desired_trajectory, self.p.a_desired_trajectory, CONTROL_N_T_IDX, action_t=.4))
     curve_offset = curve.update(self.sm['modelV2'], self.sm['vehicleParameters'].roll)
-    stock_model = boost.update(self.sm, self.sm['modelV2'].action.desiredAcceleration + curve_offset, curve_offset)
+    stock_model = self.shadow_boost.update(self.sm, self.sm['modelV2'].action.desiredAcceleration + curve_offset, curve_offset)
     stock_cruise = get_cruise_accel(self.sm['carState'].vCruise / 3.6, self.sm['carState'].vEgo,
                                    previous_cruise, previous_output, DT, ACCEL_MAX, A_CRUISE_MIN)
     stock_bound = float(np.clip(min(stock_model, stock_cruise, mpc_a), ACCEL_MIN, ACCEL_MAX))
     if self.p.combined_active and closing_lead(self.sm):
       assert a <= stock_bound + 1e-6
       if previous_output > 0. and a < previous_output - DT - 1e-6:
-        # A faster-than-comfort entry is permitted only when stock itself requires it.
-        assert stock_bound < previous_output - DT + 1e-6
+        # The history-independent raw bound takes priority over comfort, even
+        # when this particular shadow-OFF history would permit a softer entry.
+        raw_bound = min(raw + curve_offset, stock_cruise, mpc_a)
+        assert raw_bound < previous_output - DT + 1e-6
     pub = custom.LongitudinalPlanSP.new_message()
     self.p.combined_speed.publish(pub.combinedSpeed)
     assert pub.combinedSpeed.modelControls == self.p.model_controls_speed
@@ -159,7 +167,17 @@ def summary(rows):
   stopped = next((r for r in rows if r['v'] < .01), None)
   after_lead = [r for r in rows if 'after_lead_event_s' in r]
   signs = [np.sign(r['a']) for r in rows if abs(r['a']) > .01]
-  return {'accel_sign_changes': sum(bool(a != b) for a, b in zip(signs, signs[1:], strict=False)),
+  lengths, active = [], 0
+  for row in rows:
+    if row['guard']:
+      active += 1
+    elif active:
+      lengths.append(active * DT)
+      active = 0
+  if active:
+    lengths.append(active * DT)
+  return {'guard_episode_p90_s': float(np.percentile(lengths, 90)) if lengths else 0.,
+              'accel_sign_changes': sum(bool(a != b) for a, b in zip(signs, signs[1:], strict=False)),
               'guard_toggles': sum(a['guard'] != b['guard'] for a, b in zip(rows, rows[1:], strict=False)),
               'peak_step': max((abs(a['a'] - b['a']) for a, b in zip(rows, rows[1:], strict=False)), default=0.),
               'min_gap': min(gaps) if gaps else None, 'min_ttc': min(ttcs) if ttcs else None,
@@ -427,3 +445,63 @@ def test_native_lead_outside_entry_envelope(ttc):
   assert stats['ON']['min_gap'] >= 5.
   assert stats['ON']['min_ttc'] >= 2.
   assert not stats['ON']['fcw']
+
+
+def r3_planner():
+  """Pinned merged R3, not a hand-written approximation of the previous guard."""
+  base = '52ca20617'
+  source = subprocess.check_output(['git', 'show', f'{base}:openpilot/selfdrive/controls/lib/longitudinal_planner.py'], text=True)
+  module = ModuleType('acados_r3_planner')
+  sys.modules[module.__name__] = module
+  exec(compile(source, f'{base}/longitudinal_planner.py', 'exec'), module.__dict__)
+  return module.LongitudinalPlanner
+
+
+def test_native_noisy_settling():
+  # Archive-measured marginal sigma and lag-one correlation, stationary AR(1).
+  rng = np.random.default_rng(404)
+  noise = [float(rng.normal(0., .29))]
+  for _ in range(5999):
+    noise.append(.47 * noise[-1] + float(rng.normal(0., .29 * np.sqrt(1. - .47 ** 2))))
+  assert .27 < np.std(noise) < .31
+  assert .43 < np.corrcoef(noise[:-1], noise[1:])[0, 1] < .51
+  runs = {}
+  for mode, enabled, planner in [('MAIN', True, r3_planner()), ('ON', True, LongitudinalPlanner), ('OFF', False, LongitudinalPlanner)]:
+    with pytest.MonkeyPatch.context() as patch:
+      r = Rig(patch, enabled, planner_type=planner)
+      r.handback(enabled)
+      r.speed, r.distance = 29., 0.
+      lead_v, lead_x = 28.3, 1.8 * 29.
+      rows = []
+      for error in noise:
+        # A slower-preferring model levels out at its preferred speed; OFF
+        # must not receive an artificial constant brake all the way to standstill.
+        raw = float(np.clip(.2 * (48. * MPH - r.speed), -.15, .15))
+        row = r.step(raw, lead_x - r.distance, lead_v + error)
+        row['radar_error'] = error
+        row['measured_closing'] = row['closing']
+        row['closing'] = row['v'] - lead_v
+        row['ttc'] = row['gap'] / row['closing'] if row['closing'] > 1e-6 else None
+        rows.append(row)
+        lead_x += lead_v * DT
+      runs[mode] = rows
+  stats = save('noisy_settling', runs)
+  assert stats['ON']['guard_toggles'] <= stats['MAIN']['guard_toggles']
+  assert stats['ON']['accel_sign_changes'] <= stats['MAIN']['accel_sign_changes']
+  assert stats['ON']['guard_episode_p90_s'] <= stats['MAIN']['guard_episode_p90_s'] + DT
+  assert stats['ON']['min_gap'] >= 5.
+  assert not stats['ON']['fcw']
+
+
+def test_native_shadow_off_filter_history():
+  with pytest.MonkeyPatch.context() as patch:
+    r = Rig(patch, True, speed=25., personality='aggressive')
+    r.handback(True)
+    rows = []
+    fast = {'times': np.linspace(0., 10., 33).tolist(),
+            'plan': {'v': [1.1] * 33, 'x': np.linspace(0., 11., 33).tolist()}}
+    for n in range(120):
+      # Alternate plans without resetting the OFF shadow, across ON resets.
+      row = r.step(.5, 40., r.speed - 5., recorded=fast if n % 40 < 20 else None)
+      rows.append(row)
+    save('shadow_off_history', {'ON': rows})

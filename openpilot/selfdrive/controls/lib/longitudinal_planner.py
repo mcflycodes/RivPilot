@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import math
-from copy import deepcopy
 import numpy as np
 
 import openpilot.cereal.messaging as messaging
@@ -271,13 +270,12 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.combined_lead_guard_remaining = 0.
     lead_guard = self.combined_lead_guard_remaining > 1e-6
     if lead_guard:
-      # Preview stock's model candidate before mutating the boost state. OFF itself
-      # remains untouched; the copy includes both filter states for this frame.
+      # OFF boost is nonnegative for every filter history. Bound by the raw
+      # candidate, independently of ON's authority-dependent boost resets.
       raw_model = output_a_target_e2e
       target = min(raw_model, 0.) if math.isfinite(raw_model) else 0.
-      off_model = deepcopy(self.accel_boost).update(sm, raw_model, curve_offset) if self.combined_speed.acceleration_allowed else target
       comfort = max(target, prev_output_a_target - MODEL_SWITCH_JERK * self.dt) if prev_output_a_target > 0. else target
-      bound = min(comfort, off_model) if math.isfinite(off_model) else target
+      bound = min(comfort, raw_model) if math.isfinite(raw_model) else target
       rate = lead_closing_speed(sm)
       if rate is not None and rate <= .3 and not closing_lead(sm):
         # Outside the original entry envelope: approach 0.15 m/s closing without

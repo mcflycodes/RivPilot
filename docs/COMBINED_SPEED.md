@@ -149,7 +149,7 @@ SLA speed choice. Further '+' or resume presses during the published release win
 (`go`, through 1.5 m/s) are also consumed by SLA and both set-speed decoders. Above
 that window, ordinary speed choices resume. A '+' with no hold or release pending
 retains its ordinary speed-choice behavior.
-Gas behaviour is unchanged: lifting off the gas below 1.5 m/s at a sign re-holds. Otherwise, release is blocked while a lead stands within 15 m (`radarState.leadOne` or `leadTwo`). The hold is
+Gas behaviour is unchanged: lifting off the gas below 1.5 m/s at a sign re-holds. Otherwise, release is blocked while a lead stands within 15 m (`radarState.leadOne`, or radar-confirmed `leadTwo`). The hold is
 decided from the evidence at the standstill; a sign recognised a lookup period after the
 stop upgrades the hold, never the other way. Disengaging clears it.
 
@@ -548,8 +548,9 @@ Disengaging or disabling combined clears the timer. Invalid radar retains the
 existing degraded-input acceleration inhibition; it cannot enable acceleration.
 
 The guard does not change the authority latch or wait for reset_evidence. Stock
-boost is nonnegative, so this candidate bounds the same-input/state OFF model
-candidate while the guard is active. MPC and cruise remain in the minimum. This
+boost is nonnegative for every filter history, so the unboosted candidate bounds
+the OFF model candidate inside the original closing envelope, even when ON has
+reset its boost filters and OFF has continuously updated them. MPC and cruise remain in the minimum. This
 is a scoped command bound, not a universal ON/OFF trajectory equivalence claim.
 Outside the envelope and its expiry, ordinary combined cruise resumes; equal-speed
 or remote slowly closing leads do not trigger the guard.
@@ -564,17 +565,37 @@ An active guard stays active while either track closes >0.1 m/s; exit needs
 1 m/s³ upward jerk. The 0.15 target sits inside the hysteresis band, avoiding
 repeated release/re-entry as speed quantization crosses the 0.1 threshold.
 This shoulder is outside the original entry envelope; inside that envelope,
-the same-state OFF command is always an upper bound.
+the OFF command with the same MPC, curve and pre-update cruise state is an
+upper bound, independently of boost-filter history. This does not compare two
+independently evolved trajectories or extend the guarantee into the shoulder.
 
-Entry from positive acceleration requests a 1 m/s³ downward ramp, but OFF
-wins if it requires more braking. The stock model candidate is previewed on
-copied boost-filter state before that state's normal update. Thus a positive
-entry can persist only when OFF also permits it; a negative stock request
-may require an immediate step. MPC braking is never eased.
+Entry from positive acceleration requests a 1 m/s³ downward ramp, capped by
+the unboosted model-plus-curve request. This history-independent safety bound
+wins over comfort, even when a particular OFF boost history would permit a
+softer entry. A positive entry persists only when the raw request permits it;
+a negative raw request may require an immediate step. MPC braking is never eased.
 
 The release ramp tapers braking as well as acceleration: for example, going
 from −1.2 to zero at 1 m/s³ takes 1.2 s and loses about 0.72 m/s (1.6 mph)
 relative to zero acceleration. This does not retain model authority.
-Both radar tracks now block reset/departure consistently. A guard-winning
+Both tracks block authority reset. Primary leadOne blocks stopped departure;
+secondary leadTwo blocks departure only when `radar` confirms a radar match.
+A persistent vision-only secondary hypothesis therefore cannot indefinitely
+veto “+” or gas release. Persistence alone would not resolve that phantom.
+The physical gas override is unchanged. A guard-winning
 candidate retains the MPC radar-lead source when available, keeping the
 lead display on radar rather than switching it to model leads.
+
+The guard does not restore following distance after radar loss. The native
+30-frame dropout ends at about 0.92 of the MPC following-distance target;
+pre-guard stock ACC measured 0.88–0.93. Braking during a dropout and subsequent
+release are command protections, not a following-distance recovery controller.
+
+The native noisy-settling case uses seeded AR(1) lead-speed noise with 0.29 m/s
+marginal deviation and 0.47 lag-one correlation. Over 300 seconds, merged R3
+and this guard both make 74 transitions and 74 acceleration sign changes;
+p90 guard duration is 10.575 seconds in both. This retains a comfort limitation,
+not a noise-suppression claim. Entry remains unfiltered: delaying the raw-envelope
+bound would violate its same-frame safety contract, while filtering only the
+latch would leave the immediate brake intervention. Exit retention is not
+extended to mask transitions or lengthen episodes.
