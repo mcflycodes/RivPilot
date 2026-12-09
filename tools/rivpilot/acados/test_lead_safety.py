@@ -184,6 +184,7 @@ def test_lead_comparison(scenario):
   assert on['min_gap'] >= off['min_gap'] - .001
   assert on['min_ttc'] >= off['min_ttc'] - .001
   assert on['max_closing_accel'] <= 1e-6
+  assert on['max_closing_accel'] <= off['max_closing_accel'] + 1e-6
   assert not on['fcw'] or off['fcw']
   assert on['brake_time'] <= .5
   if scenario in ('queue', 'signal'):

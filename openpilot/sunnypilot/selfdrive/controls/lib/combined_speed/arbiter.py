@@ -141,6 +141,7 @@ class ArbiterOutput:
   suppressed: bool  # it asked, the map gate refused, and it is not in
   hold: Hold = Hold.NONE  # what kind of stop is being held, while standing
   hold_stop: bool = False  # keep the stop candidate until the appropriate confirmed go
+  lead_braking: bool = False  # closing-lead admission bypasses easing without labeling a mild brake hard
   stop_braking: bool = False  # strict/mapped/confirmed braking: start the bounded brake ramp at <= 0
 
 
@@ -389,7 +390,7 @@ class SpeedArbiter:
         self.enter_frames = 0
 
     suppressed = request and not ask.hard and not allowed and not standstill_like and not self.model_controls_speed
-    return ArbiterOutput(self.model_controls_speed, self.reason, hard=ask.hard or lead_braking, go=go, asking=request, suppressed=suppressed,
+    return ArbiterOutput(self.model_controls_speed, self.reason, hard=ask.hard, lead_braking=lead_braking, go=go, asking=request, suppressed=suppressed,
                          hold=self.hold, hold_stop=hold_stop,
                          stop_braking=self.model_controls_speed and (strict_stop_bound(inputs) or (inputs.motorway and sustained_brake)
                                                                     or inputs.map_evidence is MapEvidence.CONTROL_AHEAD))

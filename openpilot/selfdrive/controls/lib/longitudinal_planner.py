@@ -146,7 +146,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       return
     decision = self.combined_speed.update(sm, long_active=not reset_state, fcw=fcw, now=sm.logMonoTime['modelV2'] / 1e9,
                                           model_valid=self.model_valid, longitudinal_valid=self.combined_mpc_valid, nonmodel_target=nonmodel_target)
-    switch = switch_model(self.model_controls_speed, decision.model_controls_speed, decision.hard, decision.go, reset_state, v_ego)
+    switch = switch_model(self.model_controls_speed, decision.model_controls_speed, decision.hard or decision.lead_braking, decision.go, reset_state, v_ego)
     if switch.switched:
       self.model_controls_speed = switch.model_controls_speed
       # eased in only while openpilot is controlling the speed (otherwise the state reset covers it) and never for a
@@ -161,7 +161,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.model_switch_prev_a = min(self.model_switch_prev_a, 0.)
       self.model_switch_blending = self.combined_stop_easing = True
     self.combined_stop_braking = stop_braking
-    if decision.hard:
+    if decision.hard or decision.lead_braking:
       self.model_switch_blending = False
       self.combined_stop_easing = False
     elif not decision.model_controls_speed:

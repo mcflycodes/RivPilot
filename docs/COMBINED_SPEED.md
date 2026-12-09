@@ -54,8 +54,13 @@ When enabled:
 with strict stop evidence also enters immediately despite degraded radar/MPC inputs.
 Actual hard braking and FCW retain their immediate priority. Each go-confirmation frame must be valid.
 
-The arbiter can only add the model to the planner's minimum. The lead MPC, cruise ramp
-and caps are always there, so nothing here makes the truck faster than it is today.
+The lead MPC, cruise ramp and caps always remain in the minimum. Model gating can
+otherwise remove braking that stock would apply. While either radar lead is closing,
+combined ON additionally retains the unboosted model-plus-curve acceleration and zero
+as upper bounds, independent of model authority or entry easing. For identical planner
+state and inputs this is no greater than the stock candidate minimum: model boost is
+nonnegative, and combined cruise limits are no higher than stock's. This is a same-input
+command bound, not a proof about all trajectories after their histories diverge.
 
 ## The decision
 
@@ -65,6 +70,7 @@ run every 20 Hz planner frame and replayed offline on the same inputs. In priori
 | Tier | Condition | Map gate | Entry |
 |---|---|---|---|
 | hard | lead MPC collision warning (this cycle's solve), or the model asks for −2.0 m/s² or harder | none | at once, not eased; every hard frame cancels any easing |
+| closing lead | valid radar closing by more than 0.1 m/s, within 10 s TTC or 3 s headway, and a negative model request on a motorway | none | at once, no confirmation or easing |
 | standstill | at or below 1.5 m/s with openpilot controlling the speed | none | at once; released as below |
 | strict stop | valid plan reaches a stop, shouldStop, or a kinematic stop within the plan distance | every map state and road class admits | at once, start from coast/existing braking with an 8 m/s³ soft-brake ramp |
 | ambiguous braking | braking without a demonstrably settled non-stop plan | every map state; motorway controls/confirmed-braking exceptions below | at once where admitted; mapped braking uses bounded stop entry |
@@ -104,7 +110,14 @@ Option A restricts **new ambiguous admissions only** on a confidently matched
 `highway=motorway`. Strict stop evidence (shouldStop, minimum planned speed below
 1 m/s, or the planned deceleration stopping within the plan distance), hard braking,
 FCW and holds retain priority. `CONTROL_AHEAD` also overrides the motorway gate: an
-OSM motorway tag does not prove there are no signals or other controls. Three consecutive
+OSM motorway tag does not prove there are no signals or other controls. A closing lead
+inside the envelope above also admits model braking immediately. Ten seconds covers the
+model horizon; three seconds headway covers close traffic with a small closing speed.
+The 0.1 m/s admission margin avoids switching authority for nearly equal-speed noise.
+An equal-speed lead alone does not re-admit motorway drag. The final acceleration bound
+is stricter: it applies at any positive closing speed, to either lead, without a distance
+limit, and forbids positive acceleration even if every stock candidate asks for it.
+Outside these exceptions, three consecutive
 valid model/plan frames at −1.0 m/s² or harder admit the model. Five consecutive valid
 frames at the existing −0.6 braking threshold also admit it; the archived refused
 requests reached −0.82 but never −1.0, so the longer confirmation covers those moderate
