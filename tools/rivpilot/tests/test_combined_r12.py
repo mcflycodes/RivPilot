@@ -76,7 +76,7 @@ def test_r12_biased_curved_plan_hands_back_and_clears_stale_stop_reason(monkeypa
   md = r.source['modelV2']
   md.action.desiredAcceleration = -.4
   assert r.advance()[2]
-  assert r.p.combined_speed.output.reason is arb.Reason.UNMAPPED_STOP
+  assert r.p.combined_speed.output.reason is not arb.Reason.UNMAPPED_STOP
   md.action.desiredAcceleration = -.05
   md.velocity.x = (19.2 + .08 * np.sin(np.linspace(0., np.pi, 33))).tolist()
   for i in range(80):
@@ -128,7 +128,8 @@ def test_r12_button_release_ignores_old_stop_but_new_onset_reholds(monkeypatch, 
     assert r.p.combined_speed.output.go
     r.source['selfdriveStateSP'].buttonsPressed = 0
   _model_go(r.source)
-  r.advance()
+  for _ in range(6):
+    r.advance()
   md.action.shouldStop = True
   md.action.desiredAcceleration = -1.
   for i in range(3):

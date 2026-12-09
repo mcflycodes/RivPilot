@@ -19,8 +19,7 @@ MODEL_OFF_DIM_COLOR = rl.Color(0x7d, 0xc8, 0xff, 0x80)
 # set-speed number while RivPilot combined speed control has handed the speed to the driving model (a stop or slowdown
 # ahead, standstill, collision warning): amber, so the hand-off is visible. White is cruise holding the set speed.
 MODEL_ACTIVE_COLOR = rl.Color(0xff, 0xb4, 0x3c, 0xff)
-# set-speed number while the model asked to slow or stop and the map gate refused it (no mapped stop sign or light
-# ahead), or a stop admitted without map confirmation: red, with NO MAP instead of MAX.
+# A strict model stop without map confirmation: red, with NO MAP instead of MAX.
 REFUSED_COLOR = rl.Color(0xff, 0x4d, 0x4d, 0xff)
 REFUSED_LABEL = "NO MAP"
 
@@ -41,12 +40,11 @@ def model_refused(sm, received: bool, engaged: bool) -> bool:
   return bool(combined.enabled and combined.suppressed)
 
 def model_map_warning(sm, received: bool, engaged: bool) -> bool:
-  """Refused non-stop slowdown, or model stop without map confirmation."""
+  """Strict model stop without map confirmation; ordinary slowdowns are not map warnings."""
   if not received or not engaged:
     return False
   combined = sm['longitudinalPlanSP'].combinedSpeed
-  return bool(combined.enabled and ((combined.suppressed and not combined.mapStatus.startswith("motorway:")) or
-              (combined.modelControls and combined.reason == 'unmappedStop')))
+  return bool(combined.enabled and combined.modelControls and combined.reason == 'unmappedStop')
 
 
 # a tap is ignored below these, so switching the model out can never set the car off from a stop

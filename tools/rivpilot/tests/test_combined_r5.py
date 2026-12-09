@@ -346,6 +346,8 @@ def test_held_plus_cannot_rearm_go_after_confirmed_stop(monkeypatch):
   _model_go(sm)
   sm['selfdriveStateSP'].buttonsPressed = 1 << int(Button.accelCruise)
   frame(p, sm, authority=False, stopped=False)
+  for _ in range(6):
+    frame(p, sm, authority=False, stopped=False)
   sm['modelV2'].action.shouldStop = True
   sm['modelV2'].action.desiredAcceleration = -1.
   for i in range(20):
@@ -405,7 +407,8 @@ def test_missing_map_control_admitted_on_first_braking_frame(monkeypatch, mph, p
     frame(p, sm, authority=True, stopped=False, ceiling=1. + 1e-9)
     msg = custom.LongitudinalPlanSP.new_message()
     p.combined_speed.publish(msg.combinedSpeed)
-    assert msg.combinedSpeed.reason == ('unmappedStop' if evidence in (arb.MapEvidence.CLEAR, arb.MapEvidence.EXCLUDED)
+    strict = v * v <= -2 * raw * float(sm['modelV2'].position.x[-1])
+    assert msg.combinedSpeed.reason == ('unmappedStop' if strict and evidence in (arb.MapEvidence.CLEAR, arb.MapEvidence.EXCLUDED)
                                       else ('stopAhead' if raw > arb.MODEL_BRAKE_ACCEL else 'braking'))
     assert not p.combined_speed.output.hard
     if i == 0:

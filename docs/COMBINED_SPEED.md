@@ -16,10 +16,11 @@ model out, so cruise holds the set speed and only the lead MPC, curve and limit 
 it; the truck then does not stop for lights.
 
 Combined speed control is a third behaviour, off by default (`RivPilotCombinedSpeed`),
-that applies only after an explicit opt-in while the Legacy toggle is off. This is
+that applies when its stored setting is `1` while the Legacy toggle is off. This is
 experimental longitudinal behavior: enable it deliberately after supervised on-road
-validation. Missing, unreadable or corrupt parameters leave it OFF. An existing explicit
-ON choice is preserved; changing the default does not erase saved preferences.
+validation. Missing, unreadable or corrupt parameters leave it OFF. A stored `1` is preserved.
+`manager.py` writes defaults only for unset keys: a device that ever booted a build
+with default `1` keeps it, even without a deliberate toggle. Check the stored setting.
 
 When enabled:
 
@@ -41,8 +42,8 @@ When enabled:
   held until six consecutive valid go frames; positive acceleration or a short plan alone
   never releases them. Hard braking overrides every release, including a driver resume.
 - The set-speed box on the HUD turns amber while the model has the speed, and red with
-  `NO MAP` in place of `MAX` for a model stop without map confirmation, or a non-stop
-  slowdown refused by the map. The existing Legacy tint is unchanged, and the tap
+  `NO MAP` in place of `MAX` only for **strict** model stop evidence without map
+  confirmation. Ambiguous slowing and refused non-stop slowdowns do not show red NO MAP. The existing Legacy tint is unchanged, and the tap
   toggle still switches Legacy on and off.
 - Invalid/stale model or radar messages, failed/nonfinite MPC output, or incomplete/nonfinite
   model plans cannot authorize go. Final acceleration is capped at zero for every candidate,
@@ -77,10 +78,18 @@ stop, no lead reason and no mapped control ahead. The plan must lose no more tha
 0.1 m/s from its initial speed; its final two seconds must lie within
 max(0.3 m/s, 2% of initial speed), span at most 0.25 m/s and end within ±0.1 m/s².
 A forecast recovering well above its initial speed is still ambiguous, not a reset.
-These guards preserve the recorded stop approaches while tolerating real cruise noise.
+These conservative surface-road guards preserve the recorded stop approaches but often
+fail to reset on real cruise noise; surface-road drag at unmapped controls remains a
+known limitation. On a confident motorway only, the allowed intermediate dip is 0.3 m/s
+and a recovering tail is permitted. Tail span, terminal acceleration, validity, strict
+stop, lead/control guards and the full one-second confirmation remain unchanged.
+Applying this relaxation to trunk or surface roads created recorded stop-approach gaps
+and was rejected.
 Once reset is confirmed, the same noisy plan cannot immediately reacquire authority;
 fresh braking beyond the tolerance, changing forecasts and strict stops clear that
-inhibition. Strict stops still enter on their first frame. The existing N2 acceleration
+inhibition. Strict stops still enter on their first frame. If strict evidence re-enters within
+five seconds of a moving hand-back, the renewed brake bypasses a second easing ramp;
+it is not mislabeled as hard braking. The existing N2 acceleration
 ramp applies on hand-back; MPC and hard braking remain immediate. A stale
 `unmappedStop` reason is cleared when it no longer describes the current request.
 The confirmed standstill go/hold rules below remain separate.
@@ -106,7 +115,7 @@ Release of a stop (`Hold` in the published message):
 Hard braking, FCW, or a stopped lead close ahead cancels a confirmed go immediately.
 Three consecutive valid stop-request frames also revoke it: shouldStop, or acceleration at
 or below −0.6 m/s² with a stopping plan. After a driver release, the old stop request
-is consumed: a valid non-stop frame must occur before a fresh stop onset can count
+is consumed: six consecutive valid non-stop frames must occur before a fresh stop onset can count
 toward revocation. One- and two-frame dips retain the go.
 A late mapped stop sign revokes a model release; only a driver release blocks that upgrade. Once confirmed,
 go stays latched until speed exceeds 1.5 m/s, even if the model's acceleration briefly dips.
@@ -185,8 +194,9 @@ settling at 48 mph while travelling at 65 mph is still filtered under CLEAR.
 OSM can be missing real controls. The 2026-12-06 extract omitted the southbound S Taft
 Ave/WCR 14 traffic signal (node 51143451) and southbound Meadowlark Dr/WCR 8 STOP sign
 (node 51115310). Both recorded approaches are now admitted immediately under CLEAR.
-These admissions publish `unmappedStop` ("model stop, not on map") and use the red
-`NO MAP` indication. They use normal planner easing, not the hard-brake bypass.
+These admissions publish `unmappedStop` ("model stop, not on map") and use red
+`NO MAP` only once strict stop evidence appears. Initial admission uses normal planner
+easing; renewed strict stops shortly after hand-back bypass repeated easing.
 A phantom stop is also admitted; the driver overrides it with the gas. Driver attention
 is required at every intersection. Non-stop refusals publish `suppressed` and are logged
 once per episode. Stop-bound requests enter on their first qualifying frame in every map state, including UNKNOWN/no-map,
@@ -208,7 +218,10 @@ The route tables count recorded refused frames with no lead and speed more than 
 below the set speed. These counts are observations of recorded inputs, not a simulation
 of what a soft-refusal policy would do to the vehicle or its subsequent model outputs.
 
-## Round-6 hand-back and performance limitation
+## Historical round-6 hand-back and performance limitation
+
+The settling hand-back described in this historical section was superseded by the
+affirmative reset above; it is not the current release policy.
 
 An ambiguous request is still admitted immediately. It does not own the speed indefinitely
 when a valid forecast subsequently settles below the independent cruise/SLA/curve target.
@@ -425,6 +438,20 @@ Mapped-control stops, holds and hand-backs:
 | pull-away | 11 | 8 | 3 | 0 | 0 |
 | slowdown | 103 | 47 | 56 | 0 | 0 |
 
+
+## Recorded-plan validation limits
+
+The earlier 65.00 mph preferred-speed sweep used a clean synthetic curved plan. It
+did not demonstrate recovery with recorded plan noise. The committed
+`tools/rivpilot/tests/recorded_plan_loop.py` now exercises the real planner/SubMaster
+with twelve sanitized recorded trajectory windows from nine logs, scaled to simulated
+speed with the action offset removed. MPC and unrelated SLA/curve controllers remain
+deterministic seams; the model is not rerun at the counterfactual speed.
+
+The prior 191.8 s posted-limit exposure is an **open-loop lower bound**, computed by
+masking the one recorded trajectory with authority. It cannot measure additional drag
+that a persistent model preference creates in closed loop. Recorded surface-road
+shapes still expose this limitation; do not interpret the clean sweep as a cure.
 
 ## Settings and telemetry
 

@@ -149,8 +149,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.model_switch_blending = switch.blending
       # the boost only acts on the model's request and is not updated while it is left out: start it from zero
       self.accel_boost.reset()
-    if decision.hard:
-      # a hard request (collision warning, hard braking) cancels any easing in progress, every frame
+    if decision.hard or decision.stop_reentry:
+      # Hard requests and renewed strict stops after hand-back must not pay a second braking ramp.
       self.model_switch_blending = False
     self.hold_stop = decision.hold_stop
     self.combined_speed.applied(self.model_controls_speed)
@@ -255,7 +255,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
         self.accel_boost.reset()
       else:
         output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
-      if self.combined_active and self.combined_speed.output.hard:
+      if self.combined_active and (self.combined_speed.output.hard or self.combined_speed.output.stop_reentry):
         # A positive boost/curve history must not weaken the hard brake that admitted the model.
         raw_brake = sm['modelV2'].action.desiredAcceleration
         if math.isfinite(raw_brake):
