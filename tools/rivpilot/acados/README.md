@@ -50,3 +50,16 @@ reset-evidence release. See ../../../docs/COMBINED_SPEED.md for exact thresholds
 An earlier lead-only admission caused post-lead drag because its authority waited
 for reset_evidence. That admission is removed. Equal-speed and remote slow-closing
 traffic cannot activate the new guard; noisy post-lead recovery is a regression.
+
+
+R3 adds 60-second settling cases, mild model braking during 10/15/16/30-frame
+radar dropouts, and leads initially outside the entry envelope. Every ON frame
+inside the original envelope asserts against a stock candidate reconstructed
+from the same boost, curve, cruise and solver state. Independent ON/OFF histories
+are also retained; outside the envelope they are not a same-state comparison.
+
+Contact cases test FCW and the MPC, not collision avoidance. Their aLeadTau now
+decays exactly as radard's constant-acceleration filter: alpha=0.05/(0.45+0.05),
+reset to 1.5 s when |aLeadK|<0.5, otherwise multiply by 0.9 per frame. Both paths
+receive the same lead motion and tau update. Source, tau, guard transitions,
+acceleration sign changes and peak steps are included in the artifacts.

@@ -124,12 +124,13 @@ class DriverIntent:
     return go or bool((int(state.buttonsPressed) | releases) & mask)
 
 
-def closing_lead(sm) -> bool:
+def closing_lead(sm, *, retaining: bool = False) -> bool:
   """Urgent closing envelope, independently of model authority.
 
   A >0.3 m/s margin rejects relative-speed noise. TTC <15 s covers the native
   8 s approach before MPC braking; 2 s headway covers nearby slower traffic.
-  The planner retains this guard for 0.75 s after the last qualifying track.
+  Once active, closing >0.1 m/s retains the guard. Exit needs 0.75 s with no
+  track closing above 0.1 m/s (including absent tracks).
   """
   try:
     radar = sm['radarState']
@@ -143,17 +144,29 @@ def closing_lead(sm) -> bool:
     if not lead.present or not all(map(math.isfinite, (gap, speed))) or gap < 0.:
       continue
     closing = v_ego - speed
-    if closing > .3 and (gap < 15. * closing or gap < 2. * v_ego):
+    if (retaining and closing > .1) or (not retaining and closing > .3 and (gap < 15. * closing or gap < 2. * v_ego)):
       return True
   return False
 
 
+def lead_closing_speed(sm) -> float | None:
+  """Fastest finite closing radar track; used only to taper an already active guard."""
+  try:
+    radar, v_ego = sm['radarState'], float(sm['carState'].vEgo)
+  except KeyError:
+    return None
+  rates = [v_ego - float(lead.vLead) for lead in (radar.leadOne, radar.leadTwo)
+           if lead.present and math.isfinite(float(lead.vLead)) and math.isfinite(float(lead.dRel)) and float(lead.dRel) >= 0.]
+  return max(rates) if rates and math.isfinite(v_ego) else None
+
+
 def lead_stopped_close(sm) -> bool:
   try:
-    lead = sm["radarState"].leadOne
+    radar = sm["radarState"]
   except KeyError:
     return False
-  return bool(lead.present) and float(lead.vLead) < LEAD_STOPPED_V and 0.0 <= float(lead.dRel) < LEAD_STOPPED_DISTANCE_M
+  return any(bool(lead.present) and float(lead.vLead) < LEAD_STOPPED_V and 0.0 <= float(lead.dRel) < LEAD_STOPPED_DISTANCE_M
+             for lead in (radar.leadOne, radar.leadTwo))
 
 
 def arbiter_inputs(sm, long_active: bool, fcw: bool, evidence: Evidence, model_valid: bool = True, longitudinal_valid: bool = True,
@@ -185,8 +198,8 @@ def arbiter_inputs(sm, long_active: bool, fcw: bool, evidence: Evidence, model_v
                  and abs(float(v[-1]) - tail[0]) <= .01 and float(v[-1]) < v_ego - .5)
   target = nonmodel_target if nonmodel_target is not None else float(getattr(cs, 'vCruise', 0.)) / 3.6
   try:
-    lead = sm['radarState'].leadOne
-    lead_reason = bool(lead.present) and 0. <= float(lead.dRel) <= max(50., 5. * v_ego)
+    radar = sm['radarState']
+    lead_reason = any(bool(lead.present) and 0. <= float(lead.dRel) <= max(50., 5. * v_ego) for lead in (radar.leadOne, radar.leadTwo))
   except KeyError:
     lead_reason = False
   return ArbiterInputs(nonmodel_target=target, plan_tail_min=min(tail) if tail else 0., plan_tail_max=max(tail) if tail else 0.,

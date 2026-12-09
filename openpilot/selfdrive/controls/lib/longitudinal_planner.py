@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import math
+from copy import deepcopy
 import numpy as np
 
 import openpilot.cereal.messaging as messaging
@@ -20,7 +21,7 @@ from openpilot.common.swaglog import cloudlog
 
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP, LongitudinalPlanSource as TargetSource
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import HANDBACK_MIN_SPEED  # device-patch combined-speed
-from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.controller import (CombinedSpeedControl, closing_lead, service_ok,
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.controller import (CombinedSpeedControl, closing_lead, lead_closing_speed, service_ok,
                                                                                 switch_model)  # device-patch combined-speed
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
@@ -262,6 +263,30 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
 
+    remaining = getattr(self, 'combined_lead_guard_remaining', 0.)
+    if self.combined_active and not reset_state:
+      qualifying = closing_lead(sm) or (remaining > 1e-6 and closing_lead(sm, retaining=True))
+      self.combined_lead_guard_remaining = .75 if qualifying else max(0., remaining - self.dt)
+    else:
+      self.combined_lead_guard_remaining = 0.
+    lead_guard = self.combined_lead_guard_remaining > 1e-6
+    if lead_guard:
+      # Preview stock's model candidate before mutating the boost state. OFF itself
+      # remains untouched; the copy includes both filter states for this frame.
+      raw_model = output_a_target_e2e
+      target = min(raw_model, 0.) if math.isfinite(raw_model) else 0.
+      off_model = deepcopy(self.accel_boost).update(sm, raw_model, curve_offset) if self.combined_speed.acceleration_allowed else target
+      comfort = max(target, prev_output_a_target - MODEL_SWITCH_JERK * self.dt) if prev_output_a_target > 0. else target
+      bound = min(comfort, off_model) if math.isfinite(off_model) else target
+      rate = lead_closing_speed(sm)
+      if rate is not None and rate <= .3 and not closing_lead(sm):
+        # Outside the original entry envelope: approach 0.15 m/s closing without
+        # overshooting it and cycling between model braking and positive cruise.
+        settling = max(bound, -max(0., rate - .15))
+        bound = min(settling, prev_output_a_target + MODEL_SWITCH_JERK * self.dt)
+      source = self.mpc.source if self.mpc.source in (LongitudinalPlanSource.lead0, LongitudinalPlanSource.lead1) else LongitudinalPlanSource.e2e
+      candidates.append((bound, source, output_should_stop_e2e))
+
     if self.model_controls_speed:
       if self.combined_active and not self.combined_speed.acceleration_allowed:
         # Do not feed invalid plans into the boost filters or let curve offsets erase an available brake.
@@ -286,22 +311,6 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
         self.model_switch_blending = eased_e2e != output_a_target_e2e
         output_a_target_e2e = eased_e2e
       candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
-    if self.combined_active and not reset_state:
-      self.combined_lead_guard_remaining = .75 if closing_lead(sm) else max(0., getattr(self, 'combined_lead_guard_remaining', 0.) - self.dt)
-    else:
-      self.combined_lead_guard_remaining = 0.
-    lead_guard = self.combined_lead_guard_remaining > 1e-6
-    if lead_guard:
-      # Same-input OFF bound: stock selects min(MPC, cruise, boosted model).
-      # Boost is nonnegative; the unboosted model+curve candidate is therefore
-      # no greater than stock's model candidate, even with different boost history.
-      # ON's cruise limits are no higher than OFF's. Retain both other candidates
-      # and bypass model admission/easing for this bound. Zero also forbids throttle
-      # inside the closing envelope (plus 0.75 s dropout hysteresis). This does
-      # not admit or prolong model authority.
-      raw_model = sm['modelV2'].action.desiredAcceleration + curve_offset
-      bound = min(raw_model, 0.) if math.isfinite(raw_model) else 0.
-      candidates.append((bound, LongitudinalPlanSource.e2e, output_should_stop_e2e))
     if self.hold_stop:
       # device-patch combined-speed: a held stop (mapped stop sign until the driver goes, stopped lead close ahead)
       # stays whoever has the speed, so a hand-back to cruise cannot set off

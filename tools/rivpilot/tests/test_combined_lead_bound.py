@@ -61,7 +61,7 @@ def test_closing_final_command_never_exceeds_same_state_off(monkeypatch, mpc, ra
     p.update(sm)
     outputs.append(float(p.output_a_target))
   assert outputs[1] <= outputs[0]
-  assert outputs[1] <= 0.
+  assert outputs[1] <= max(0., previous - .05)  # comfort entry may remain positive only when OFF permits it
 
 
 @pytest.mark.parametrize('relative', [0., .05, 1.])
