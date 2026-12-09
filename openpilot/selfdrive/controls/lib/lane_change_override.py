@@ -131,7 +131,7 @@ class LaneChangeOverride:
     changing = model.meta.laneChangeState in (log.LaneChangeState.laneChangeStarting,
                                               log.LaneChangeState.laneChangeFinishing)
     prob = model.meta.desireState
-    desire_none = model.meta.laneChangeState == log.LaneChangeState.off and not turn_desire
+    desire_none = model.meta.laneChangeState == log.LaneChangeState.off
     completed = (model_valid and desire_none and len(prob) > 4 and
                  math.isfinite(prob[3] + prob[4]) and prob[3] + prob[4] < 0.02)
     # Normal completion releases the maneuver guard before unrelated torque/BSM

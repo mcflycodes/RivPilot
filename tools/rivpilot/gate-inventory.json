@@ -795,7 +795,21 @@
     "tools/rivpilot/tests/test_combined_r14.py::test_second_release_press_keeps_sla_and_set_speed[6-accumulated-10-]",
     "tools/rivpilot/tests/test_combined_r14.py::test_recorded_action_noise_is_present_and_zero_mean",
     "tools/rivpilot/tests/test_combined_r14.py::test_published_go_exempts_rivian_can_speed_changes[plus]",
-    "tools/rivpilot/tests/test_combined_r14.py::test_published_go_exempts_rivian_can_speed_changes[resume]"
+    "tools/rivpilot/tests/test_combined_r14.py::test_published_go_exempts_rivian_can_speed_changes[resume]",
+    "tools/rivpilot/tests/test_lane_change_override.py::test_active_lane_change_still_pauses_above_twenty_mph[bsm-left]",
+    "tools/rivpilot/tests/test_lane_change_override.py::test_active_lane_change_still_pauses_above_twenty_mph[bsm-right]",
+    "tools/rivpilot/tests/test_lane_change_override.py::test_active_lane_change_still_pauses_above_twenty_mph[counter-left]",
+    "tools/rivpilot/tests/test_lane_change_override.py::test_active_lane_change_still_pauses_above_twenty_mph[counter-right]",
+    "tools/rivpilot/tests/test_lane_change_override.py::test_finished_lane_change_releases_guard_during_held_signal_turn[bsm-left]",
+    "tools/rivpilot/tests/test_lane_change_override.py::test_finished_lane_change_releases_guard_during_held_signal_turn[bsm-right]",
+    "tools/rivpilot/tests/test_lane_change_override.py::test_finished_lane_change_releases_guard_during_held_signal_turn[counter-left]",
+    "tools/rivpilot/tests/test_lane_change_override.py::test_finished_lane_change_releases_guard_during_held_signal_turn[counter-right]",
+    "tools/rivpilot/tests/test_lane_change_override.py::test_finished_lane_change_releases_guard_during_held_signal_turn[none-left]",
+    "tools/rivpilot/tests/test_lane_change_override.py::test_finished_lane_change_releases_guard_during_held_signal_turn[none-right]",
+    "tools/rivpilot/tests/test_lane_change_override.py::test_finished_lane_change_releases_guard_during_held_signal_turn[queue-left]",
+    "tools/rivpilot/tests/test_lane_change_override.py::test_finished_lane_change_releases_guard_during_held_signal_turn[queue-right]",
+    "tools/rivpilot/tests/test_lane_change_override.py::test_finished_lane_change_releases_guard_during_held_signal_turn[turning-left]",
+    "tools/rivpilot/tests/test_lane_change_override.py::test_finished_lane_change_releases_guard_during_held_signal_turn[turning-right]"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,
