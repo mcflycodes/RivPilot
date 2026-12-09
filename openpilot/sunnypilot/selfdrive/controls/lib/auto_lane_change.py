@@ -116,13 +116,8 @@ class AutoLaneChangeController:
 
     self.auto_lane_change_allowed = self.update_allowed()
 
-    # BSM always blocks. Edge blocks auto mode but nudge can override.
-    if blindspot_detected:
-      self.lane_change_blocked = True
-    elif edge_detected:
-      self.lane_change_blocked = not torque_applied
-    else:
-      self.lane_change_blocked = False
+    # Driver confirmation cannot override either detected obstacle.
+    self.lane_change_blocked = blindspot_detected or edge_detected
 
   def update_state(self):
     if self.DH.lane_change_state == log.LaneChangeState.laneChangeStarting:

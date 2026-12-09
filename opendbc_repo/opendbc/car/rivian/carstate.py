@@ -146,6 +146,8 @@ class CarState(CarStateBase, CarStateExt):
     self.torque_tx_refused = len(cp_refused.vl_all["ACM_lkaHbaCmd"]["ACM_lkaStrToqReq"]) > 0
 
     CarStateExt.update_ext(self, ret, can_parsers)
+    ret_sp.bsmValid = CarStateExt.bsm_valid(can_parsers)
+    ret_sp.wheelTouchValid, ret_sp.wheelTouched = CarStateExt.wheel_touch(can_parsers)
 
     return ret, ret_sp
 

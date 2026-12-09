@@ -101,6 +101,21 @@ class EventsSP(EventsBase):
 
 
 EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
+  EventNameSP.laneChangeDataUnavailable: {
+    ET.WARNING: Alert("Lane change blocked", "Blind-spot data unavailable",
+                      AlertStatus.userPrompt, AlertSize.mid, Priority.MID,
+                      VisualAlert.steerRequired, AudibleAlert.prompt, 1.),
+  },
+  EventNameSP.laneChangePaused: {
+    ET.WARNING: Alert("Lane change paused", "Steer manually",
+                      AlertStatus.userPrompt, AlertSize.mid, Priority.MID,
+                      VisualAlert.steerRequired, AudibleAlert.prompt, 1.),
+  },
+  EventNameSP.laneChangePausedTakeControl: {
+    # Reuse the existing take-control presentation and sound, but WARNING only:
+    # the pause must not disengage MADS/openpilot or longitudinal control.
+    ET.WARNING: ImmediateDisableAlert("Lane change paused"),
+  },
   # sunnypilot
   EventNameSP.lkasEnable: {
     ET.ENABLE: EngagementAlert(AudibleAlert.engage),
