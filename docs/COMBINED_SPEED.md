@@ -590,3 +590,12 @@ The guard does not restore following distance after radar loss. The native
 30-frame dropout ends at about 0.92 of the MPC following-distance target;
 pre-guard stock ACC measured 0.88–0.93. Braking during a dropout and subsequent
 release are command protections, not a following-distance recovery controller.
+
+The native noisy-settling case uses seeded AR(1) lead-speed noise with 0.29 m/s
+marginal deviation and 0.47 lag-one correlation. Over 300 seconds, merged R3
+and this guard both make 74 transitions and 74 acceleration sign changes;
+p90 guard duration is 10.575 seconds in both. This retains a comfort limitation,
+not a noise-suppression claim. Entry remains unfiltered: delaying the raw-envelope
+bound would violate its same-frame safety contract, while filtering only the
+latch would leave the immediate brake intervention. Exit retention is not
+extended to mask transitions or lengthen episodes.

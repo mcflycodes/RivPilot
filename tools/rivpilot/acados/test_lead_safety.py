@@ -474,7 +474,10 @@ def test_native_noisy_settling():
       lead_v, lead_x = 28.3, 1.8 * 29.
       rows = []
       for error in noise:
-        row = r.step(-.15, lead_x - r.distance, lead_v + error)
+        # A slower-preferring model levels out at its preferred speed; OFF
+        # must not receive an artificial constant brake all the way to standstill.
+        raw = float(np.clip(.2 * (48. * MPH - r.speed), -.15, .15))
+        row = r.step(raw, lead_x - r.distance, lead_v + error)
         row['radar_error'] = error
         row['measured_closing'] = row['closing']
         row['closing'] = row['v'] - lead_v
