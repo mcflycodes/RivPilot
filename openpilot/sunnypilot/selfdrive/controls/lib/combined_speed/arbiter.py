@@ -1,0 +1,398 @@
+"""Who controls the speed this frame: cruise (set speed, lead, curve and limit caps) or the driving model.
+
+Pure decision logic with no messaging, params or solver imports, so it runs in the host gates and in offline
+replay exactly as on the device. The planner builds an `ArbiterInputs` each 20 Hz frame and reads back
+`model_controls_speed`: True means the model's acceleration request joins the planner's minimum (as Autospeed
+always does), False means it is left out (as "Use Legacy (Chill) Speed Control" does). Nothing here can make the
+truck go faster than cruise, the lead MPC or the caps would: it only decides whether the model may slow it, and
+whether a stop is held.
+
+Owner requirement (2026-12-08): drive predictably and stop at lights and stop signs predictably; no running 48 in a 65
+without a valid reason such as a car ahead. Requirements R5 (lights: stop on red, go on green), R6 (stop signs: stop,
+never proceed on its own) and R7 (signs and lights are separate behaviours) shape the standstill rules.
+
+Decision, in priority order:
+  1. hard: a forward-collision warning from the lead MPC or the model asking for HARD_BRAKE_ACCEL or harder gets
+     the model at once, whatever the map says, with no easing. `hard` is reported every frame the request is hard,
+     so the planner can cancel an easing in progress.
+  2. standstill: at or below CREEP_V with openpilot controlling the speed, the model is in (it does the stop hold).
+     What releases the stop depends on what the map says the stop is (R7):
+       - a mapped stop sign (SIGN_KINDS within HOLD_CONTROL_DISTANCE_M): held until a positive driver action, a
+         resume/accelerate press or the gas (R6). The model's go signal never releases it, and neither does a
+         hand-back to cruise: `hold_stop` tells the planner to keep the stop candidate in whatever has the speed.
+       - a mapped light (LIGHT_KINDS) or an unmapped stop: the model's go releases it (R5), its plan stretched past
+         GO_PLAN_X for GO_CONFIRM_FRAMES with an acceleration request. Then the lead MPC or the cruise ramp does the
+         pull-away, which is firmer than the model's own.
+       - a lead stopped close ahead blocks any departure (`lead_stopped_close`), whoever has the speed.
+  3. ask: the model's plan reaches a standstill inside its 10 s horizon, slows by SLOW_PLAN_FRACTION of the current
+     speed, or asks for MODEL_BRAKE_ACCEL or more braking. An ask is honoured after ENTER_CONFIRM_FRAMES when the map
+     gate allows it:
+       - UNKNOWN (no database, no fix, no road match, ambiguous, coverage not proven): honoured. Without evidence
+         either way the model is trusted, as Autospeed trusts it today.
+       - CONTROL_AHEAD (a mapped signal, stop or crossing on this road, in our direction or of unresolved direction,
+         ahead or just passed): honoured.
+       - CLEAR never vetoes a stop-bound request: it is admitted immediately with normal planner easing.
+         Absence on the map only filters slowdowns demonstrably settling at a lower positive speed.
+         Ambiguous or conflicting braking predictions enter immediately, before zero enters the horizon.
+       - Stop-bound requests enter immediately in every map state, including EXCLUDED.
+         EXCLUDED retains the directional-control filter for non-stop slowdowns.
+       - A confident motorway match refuses NEW ambiguous admissions, except mapped controls or confirmed braking;
+         strict/hard evidence and independent lead MPC braking always retain priority.
+         Ramps, surface roads and unknown classes use the ordinary P4 gate.
+  4. Once admitted, braking is retained across map/road/forecast changes. Only one second of affirmative valid
+     nonbraking reset evidence above HANDBACK_MIN_SPEED, or the confirmed standstill release, hands back.
+Invalid sources never authorize departure or acceleration. Available braking candidates are retained; only true hard requests bypass map gating and easing.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+
+# --- the model's requests -------------------------------------------------------------------------------------------
+STOP_PLAN_V = 1.0  # m/s: the plan's slowest point is a standstill
+SLOW_PLAN_MIN_DELTA = 2.0  # m/s: a plan that drops at least this much counts as slowing ...
+SLOW_PLAN_FRACTION = 0.25  # ... and at least this fraction of the current speed (6 m/s at 55 mph, 2 m/s at 11 mph)
+MODEL_BRAKE_ACCEL = -0.6  # m/s^2: a braking request; above this is a lift-off the cruise ramp also makes
+HARD_BRAKE_ACCEL = -2.0  # m/s^2: firmer than a comfort stop (about -1 to -1.5); never gated by the map
+GO_ACCEL = 0.1  # m/s^2: the model asks to move; drive_helpers.should_stop uses the same figure
+GO_PLAN_X = 30.0  # m: the plan reaches this far while stopped, sunnypilot's green-light chime threshold
+# --- speeds -----------------------------------------------------------------------------------------------------------
+CREEP_V = 1.5  # m/s, about 3 mph: standstill or creeping
+HANDBACK_MIN_SPEED = 5.0  # m/s, about 11 mph: below this the model is only handed back when the stop is released
+# --- timing, in 20 Hz planner frames ---------------------------------------------------------------------------------
+ENTER_CONFIRM_FRAMES = 3  # 0.15 s of asking before the model comes in (hard requests come in at once)
+GO_CONFIRM_FRAMES = 6  # 0.3 s of a stretched plan before a stop hold is released, as the chime
+EXIT_CLEAR_FRAMES = 20  # 1.0 s without an ask before the model is handed back
+MOTORWAY_BRAKE_ACCEL = -1.0  # m/s^2: sustained firm braking cannot be treated as ordinary motorway drag
+MOTORWAY_BRAKE_FRAMES = 3  # 0.15 s of valid requests; strict/hard and mapped controls need no confirmation
+MOTORWAY_MODERATE_FRAMES = 5  # 0.25 s at MODEL_BRAKE_ACCEL; archived refusals reach -0.82, not -1.0
+RELEASE_RESET_FRAMES = 6  # a new soft stop may revoke a driver release only after 0.3 s of valid non-stop
+MODEL_MIN_DWELL_FRAMES = 40  # 2 s: no flapping around a threshold
+CLEAR_DROP_FRAMES = 10  # 0.5 s (one lookup period) of definite clear drops an admitted ask while moving
+# --- mapped controls at a standstill -----------------------------------------------------------------------------------
+SIGN_KINDS = frozenset({"stop", "all_way_stop"})  # R6: never proceed on its own
+LIGHT_KINDS = frozenset({"signal", "signalized_crossing", "flashing", "ramp_meter", "level_crossing", "emergency", "other_signal"})  # R5
+HOLD_CONTROL_DISTANCE_M = 30.0  # a standstill this close before a mapped control, or just past it, is a stop at that control
+PASSED_CONTROL_DISTANCE_M = 15.0  # tools/rivpilot/osm/lookup.py RETAIN_BEHIND_M: a control passed within this is still reported
+
+
+class MapEvidence(Enum):
+  UNKNOWN = "unknown"
+  CONTROL_AHEAD = "control_ahead"
+  CLEAR = "clear"
+  EXCLUDED = "excluded"
+
+
+class Reason(Enum):
+  NONE = "none"  # cruise
+  HARD_BRAKE = "hard_brake"
+  FCW = "fcw"
+  STANDSTILL = "standstill"
+  STOP_AHEAD = "stop_ahead"
+  SLOWING = "slowing"
+  BRAKING = "braking"
+  MODEL_STOP = "model_stop"
+  UNMAPPED_STOP = "unmapped_stop"
+
+
+class Hold(Enum):
+  NONE = "none"  # an unmapped stop: the model's go releases it
+  SIGN = "sign"  # a mapped stop sign: only the driver releases it
+  LIGHT = "light"  # a mapped light: the model's go releases it
+
+
+@dataclass(frozen=True, slots=True)
+class ArbiterInputs:
+  v_ego: float
+  long_active: bool  # openpilot is controlling the speed (not off, not overridden, cruise speed initialised)
+  model_accel: float  # modelV2.action.desiredAcceleration, before boost and curve offset
+  model_should_stop: bool  # modelV2.action.shouldStop
+  plan_x_end: float  # modelV2.position.x[-1], 0 if the plan is missing
+  plan_v_min: float  # min(modelV2.velocity.x), v_ego if the plan is missing
+  plan_valid: bool  # the plan has its full 33 points
+  fcw: bool  # the lead MPC predicts a collision (crash counter > 0), from this cycle's solve
+  map_evidence: MapEvidence = MapEvidence.UNKNOWN
+  standstill: bool = False  # carState.standstill
+  longitudinal_valid: bool = True  # radar/MPC and finite action/plan inputs permit acceleration
+  model_valid: bool = True  # modelV2 is alive and valid this frame
+  control_kind: str = ""  # the lookup's control kind behind CONTROL_AHEAD (signal, stop, all_way_stop, ...)
+  control_distance_m: float = 0.0  # m along the road to it, negative once passed
+  driver_go: bool = False  # a resume or accelerate press, or the gas: the driver's positive go
+  nonmodel_target: float = 0.
+  plan_tail_min: float = 0.
+  plan_tail_max: float = 0.
+  lead_reason: bool = False
+  plan_settled: bool = False  # demonstrably settles at a lower positive speed, computed from the whole plan tail
+  plan_v_start: float = 0.0  # model-relative speed baseline; vEgo and model velocity can be biased
+  plan_v_end: float = 0.0
+  plan_end_accel: float = 0.0  # terminal velocity trend over the last five plan intervals
+  motorway: bool = False  # confident current-road match; links and unknown classes use P4
+  lead_stopped_close: bool = False  # radar lead present, stopped, within a car length or two
+
+
+@dataclass(frozen=True, slots=True)
+class ArbiterOutput:
+  model_controls_speed: bool
+  reason: Reason
+  hard: bool  # the request is hard this frame: never eased
+  go: bool  # the stop is released: hand back even below HANDBACK_MIN_SPEED
+  asking: bool  # the model asked to slow or stop this frame
+  suppressed: bool  # it asked, the map gate refused, and it is not in
+  hold: Hold = Hold.NONE  # what kind of stop is being held, while standing
+  hold_stop: bool = False  # keep the stop candidate until the appropriate confirmed go
+  stop_braking: bool = False  # strict/mapped/confirmed braking: start the bounded brake ramp at <= 0
+
+
+@dataclass(frozen=True, slots=True)
+class Ask:
+  hard: bool
+  fcw: bool
+  stop_ahead: bool
+  slowing: bool
+  braking: bool
+  model_stop: bool
+
+  @property
+  def any(self) -> bool:
+    return self.hard or self.stop_ahead or self.slowing or self.braking or self.model_stop
+
+  @property
+  def reason(self) -> Reason:
+    if self.fcw:
+      return Reason.FCW
+    if self.hard:
+      return Reason.HARD_BRAKE
+    if self.model_stop:
+      return Reason.MODEL_STOP
+    if self.stop_ahead:
+      return Reason.STOP_AHEAD
+    if self.braking:
+      return Reason.BRAKING
+    if self.slowing:
+      return Reason.SLOWING
+    return Reason.NONE
+
+
+NO_ASK = Ask(False, False, False, False, False, False)
+
+
+def model_ask(inputs: ArbiterInputs) -> Ask:
+  """What the model is asking for this frame, from its action and its plan. A collision warning is a hard ask even
+  with the model invalid; an available negative acceleration is retained while degraded."""
+  hard = inputs.fcw or inputs.model_accel <= HARD_BRAKE_ACCEL
+  if not inputs.model_valid or (not inputs.longitudinal_valid and inputs.model_accel >= 0):
+    return Ask(hard=hard, fcw=inputs.fcw, stop_ahead=False, slowing=False, braking=False, model_stop=False)
+  moving = inputs.v_ego > CREEP_V
+  stop_ahead = inputs.plan_valid and moving and inputs.plan_v_min < STOP_PLAN_V
+  drop = inputs.v_ego - inputs.plan_v_min
+  slowing = inputs.plan_valid and moving and drop >= max(SLOW_PLAN_MIN_DELTA, SLOW_PLAN_FRACTION * inputs.v_ego)
+  braking = inputs.model_accel <= MODEL_BRAKE_ACCEL
+  return Ask(hard=hard, fcw=inputs.fcw, stop_ahead=stop_ahead, slowing=slowing, braking=braking, model_stop=inputs.model_should_stop)
+
+
+def stop_bound(inputs: ArbiterInputs) -> bool:
+  """Admit stops and ambiguous braking; only a demonstrably settled slowdown may be filtered.
+
+  A finite horizon cannot exclude a later stop. Conflicting action/trajectory predictions
+  and weak early braking therefore count as possible stops, without entry confirmation.
+  Degraded inputs retain the existing fail-safe candidate/authority handling.
+  """
+  return strict_stop_bound(inputs) or (inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
+                                     and inputs.model_accel < 0 and not inputs.plan_settled)
+
+
+def strict_stop_bound(inputs: ArbiterInputs) -> bool:
+  """Positive stop evidence, including a kinematic stop inside the planned distance."""
+  return inputs.model_valid and inputs.plan_valid and (
+    inputs.model_should_stop or inputs.plan_v_min < STOP_PLAN_V
+    or (inputs.model_accel < 0 and inputs.plan_x_end > 0
+        and inputs.v_ego * inputs.v_ego <= -2 * inputs.model_accel * inputs.plan_x_end))
+
+
+def reset_evidence(inputs: ArbiterInputs) -> bool:
+  """A settled, non-stopping plan relative to its own initial speed, not biased car speed.
+
+  Small action/tail noise is normal at cruise. A continuing speed loss, strict stop,
+  invalid input or genuine braking cannot count toward the one-second confirmation.
+  Keep lead/control approaches and forecasts still recovering from a speed loss: a
+  locally flat tail alone cannot prove that their reason for slowing has ended.
+  """
+  tolerance = max(.3, .02 * inputs.plan_v_start)
+  # Recorded cruise trajectories have small intermediate dips and recovering tails.
+  # Relax ONLY on confidently matched motorways; the same relaxation on surface
+  # roads creates gaps at real stops. Strict/lead/control/validity guards stay intact.
+  dip = .3 if inputs.motorway else .1
+  return (inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
+          and inputs.model_accel >= -.1 - 1e-6 and not strict_stop_bound(inputs)
+          and inputs.plan_v_min >= inputs.plan_v_start - dip
+          and (inputs.motorway or inputs.plan_tail_max <= inputs.plan_v_start + tolerance)
+          and not inputs.lead_reason and inputs.map_evidence is not MapEvidence.CONTROL_AHEAD
+          and inputs.plan_tail_min >= inputs.plan_v_start - tolerance
+          and abs(inputs.plan_end_accel) <= .1 and inputs.plan_tail_max - inputs.plan_tail_min <= .25)
+
+
+def map_allows(evidence: MapEvidence) -> bool:
+  return evidence in (MapEvidence.UNKNOWN, MapEvidence.CONTROL_AHEAD)
+
+
+def control_at_standstill(inputs: ArbiterInputs) -> Hold:
+  """What a standstill here is a stop at, from the map: a mapped control just ahead or just passed."""
+  if inputs.map_evidence is not MapEvidence.CONTROL_AHEAD:
+    return Hold.NONE
+  if not -PASSED_CONTROL_DISTANCE_M <= inputs.control_distance_m <= HOLD_CONTROL_DISTANCE_M:
+    return Hold.NONE
+  if inputs.control_kind in SIGN_KINDS:
+    return Hold.SIGN
+  if inputs.control_kind in LIGHT_KINDS:
+    return Hold.LIGHT
+  return Hold.NONE
+
+
+class SpeedArbiter:
+  def __init__(self) -> None:
+    self.model_controls_speed = False
+    self.reason = Reason.NONE
+    self.enter_frames = 0
+    self.clear_frames = 0
+    self.reset_confirmed = False
+    self.dwell_frames = 0
+    self.go_frames = 0
+    self.hold = Hold.NONE
+    self.driver_released = False
+    self.driver_go_prev = False
+    self.stop_request_frames = 0
+    self.release_stop_cleared = False
+    self.release_clear_frames = 0
+    self.release_seen_clear = False
+    self.motorway_brake_frames = 0
+    self.motorway_moderate_frames = 0
+    self.released = False  # confirmed go; hard/FCW/close lead, confirmed soft stop or a late sign can revoke it
+
+  def reset(self) -> None:
+    """Openpilot is not controlling the speed: start from cruise next time it is."""
+    self.__init__()
+
+  def update(self, inputs: ArbiterInputs) -> ArbiterOutput:
+    if not inputs.long_active:
+      self.reset()
+      return ArbiterOutput(False, Reason.NONE, hard=False, go=False, asking=False, suppressed=False)
+
+    driver_go = inputs.driver_go and not self.driver_go_prev
+    self.driver_go_prev = inputs.driver_go
+    ask = model_ask(inputs)
+    firm_brake = inputs.model_valid and inputs.plan_valid and inputs.model_accel <= MOTORWAY_BRAKE_ACCEL
+    self.motorway_brake_frames = self.motorway_brake_frames + 1 if firm_brake else 0
+    moderate_brake = inputs.model_valid and inputs.plan_valid and inputs.model_accel <= MODEL_BRAKE_ACCEL
+    self.motorway_moderate_frames = self.motorway_moderate_frames + 1 if moderate_brake else 0
+    sustained_brake = self.motorway_brake_frames >= MOTORWAY_BRAKE_FRAMES or self.motorway_moderate_frames >= MOTORWAY_MODERATE_FRAMES
+    standstill_like = inputs.standstill or inputs.v_ego <= CREEP_V
+
+    # Hold kind and positive go are latched independently. A brief invalid frame inhibits acceleration
+    # in the planner but does not withdraw a confirmed departure and force another six-frame stop.
+    if not standstill_like:
+      self.hold = Hold.NONE
+      self.released = self.driver_released = False
+    elif not self.driver_released:
+      mapped_hold = control_at_standstill(inputs)
+      if mapped_hold is Hold.SIGN and self.hold is not Hold.SIGN:
+        self.hold = Hold.SIGN
+        self.released = False  # a model go cannot release a late mapped sign
+      elif self.hold is Hold.NONE:
+        self.hold = mapped_hold
+
+    go_now = (standstill_like and inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
+              and inputs.plan_x_end > GO_PLAN_X and not inputs.model_should_stop
+              and inputs.model_accel > GO_ACCEL and not ask.any)
+    self.go_frames = self.go_frames + 1 if go_now else 0
+    model_go = self.go_frames >= GO_CONFIRM_FRAMES and self.hold is not Hold.SIGN
+    valid_stop = (inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
+                  and (inputs.model_should_stop or (inputs.model_accel <= MODEL_BRAKE_ACCEL and inputs.plan_v_min < STOP_PLAN_V)))
+    # A driver release consumes the old stop request. Only a new, valid onset may
+    # revoke it; hard braking/FCW/close lead still revoke on the very same frame.
+    release_clear = self.released and not valid_stop and inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
+    self.release_clear_frames = self.release_clear_frames + 1 if release_clear else 0
+    if release_clear:
+      self.release_seen_clear = True
+    if self.release_clear_frames >= RELEASE_RESET_FRAMES:
+      self.release_stop_cleared = True
+    # A near-zero first point is normal while pulling away. A renewed shouldStop
+    # with an entire stopped tail is stronger evidence than a soft action/flag flicker.
+    renewed_stop = self.release_seen_clear and inputs.model_should_stop and inputs.plan_tail_max < STOP_PLAN_V and inputs.plan_v_end <= .5
+    fresh_stop = valid_stop and (not self.driver_released or self.release_stop_cleared or renewed_stop)
+    self.stop_request_frames = self.stop_request_frames + 1 if fresh_stop and self.released else 0
+    if ask.hard or inputs.lead_stopped_close or self.stop_request_frames >= ENTER_CONFIRM_FRAMES:
+      self.released = self.driver_released = False
+      self.go_frames = 0
+    elif standstill_like and inputs.model_valid and inputs.longitudinal_valid and (driver_go or model_go):
+      if not self.released:
+        self.driver_released = driver_go
+        self.release_stop_cleared = False
+        self.release_clear_frames = 0
+        self.release_seen_clear = False
+      self.released = True
+    go = standstill_like and self.released
+    hold_stop = standstill_like and not go
+
+    if not reset_evidence(inputs):
+      self.reset_confirmed = False
+    stopping = stop_bound(inputs) and not self.reset_confirmed
+    allowed = map_allows(inputs.map_evidence) or stopping
+    # W limits NEW admissions only. Existing braking authority survives every road/map transition.
+    if inputs.motorway and inputs.map_evidence is not MapEvidence.CONTROL_AHEAD and not strict_stop_bound(inputs) and not sustained_brake:
+      allowed = False
+    elif inputs.motorway and sustained_brake:
+      allowed = True
+    request = (ask.any or stopping) and (ask.hard or not self.reset_confirmed)
+    unmapped_stop = inputs.map_evidence in (MapEvidence.CLEAR, MapEvidence.EXCLUDED) and strict_stop_bound(inputs) and allowed
+    reason = Reason.UNMAPPED_STOP if unmapped_stop and not ask.hard else (
+      Reason.STOP_AHEAD if stopping and not ask.any else ask.reason)
+
+    if self.model_controls_speed:
+      self.dwell_frames += 1
+      self.clear_frames = self.clear_frames + 1 if reset_evidence(inputs) and not standstill_like else 0
+      if ask.hard:
+        self.reason = ask.reason
+      elif standstill_like:
+        self.reason = Reason.STANDSTILL
+      elif request and allowed:
+        self.reason = reason
+      else:
+        self.reason = Reason.NONE  # authority may persist, but a past stop is not current telemetry
+      # No map/settling threshold may discard ongoing braking. Confirm affirmative reset
+      # for a full second; the existing stop-release latch remains the standstill exception.
+      quiet = self.clear_frames >= EXIT_CLEAR_FRAMES and inputs.v_ego >= HANDBACK_MIN_SPEED
+      released = go and inputs.model_accel >= 0
+      if not ask.hard and (released or quiet):
+        self.model_controls_speed = False
+        self.reset_confirmed = quiet
+        self.reason = Reason.NONE
+        self.enter_frames = 0
+        self.dwell_frames = 0
+    else:
+      if ask.hard:
+        self._enter(ask.reason)
+      elif standstill_like and not go:
+        self._enter(Reason.STANDSTILL)
+      elif not go and inputs.motorway and sustained_brake:
+        self._enter(ask.reason)
+      elif not go and stopping and allowed:
+        self._enter(reason)  # never delay a possible stop because the map lacks its control
+      elif not go and request and allowed:
+        self.enter_frames += 1
+        if self.enter_frames >= ENTER_CONFIRM_FRAMES:
+          self._enter(ask.reason)
+      else:
+        self.enter_frames = 0
+
+    suppressed = request and not ask.hard and not allowed and not standstill_like and not self.model_controls_speed
+    return ArbiterOutput(self.model_controls_speed, self.reason, hard=ask.hard, go=go, asking=request, suppressed=suppressed,
+                         hold=self.hold, hold_stop=hold_stop,
+                         stop_braking=self.model_controls_speed and (strict_stop_bound(inputs) or (inputs.motorway and sustained_brake)
+                                                                    or inputs.map_evidence is MapEvidence.CONTROL_AHEAD))
+
+  def _enter(self, reason: Reason) -> None:
+    self.model_controls_speed = True
+    self.reason = reason
+    self.enter_frames = 0
+    self.clear_frames = 0
+    self.dwell_frames = 0
