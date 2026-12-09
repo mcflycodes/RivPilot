@@ -25,7 +25,7 @@ def test_r10_braking_survives_settle_and_map_transitions(monkeypatch, map_state,
   r = Rig(monkeypatch, arb.MapEvidence.UNKNOWN)
   r.source['modelV2'].action.desiredAcceleration = accel
   r.step(True)
-  r.source['modelV2'].velocity.x = [19.] * 33  # settle, threshold flicker and late CLEAR cannot hand back
+  r.source['modelV2'].velocity.x = [20.] * 28 + [19.] * 5  # a future loss, not an initial-speed bias
   r.p.combined_speed.map.evidence = lambda now=None: Evidence(map_state)
   for i in range(100):
     a = r.step(True)
@@ -43,8 +43,8 @@ def test_r10_reset_requires_full_valid_nonbraking_second_and_ramps(monkeypatch):
     md.action.desiredAcceleration = 0.
     for _ in range(19):
       r.step(True)
-    md.action.desiredAcceleration = -.001
-    r.step(True)  # a braking frame resets confirmation
+    md.action.desiredAcceleration = -.11
+    r.step(True)  # beyond the R12 noise tolerance: reset confirmation
   md.action.desiredAcceleration = .2
   md.velocity.x = [20. + i / 32 for i in range(33)]
   for _ in range(100):
@@ -85,7 +85,12 @@ def test_r10_motorway_refuses_ambiguous_but_admits_reasons(monkeypatch, renewal)
   else:
     r.source['radarState'].leadOne.present = True
     r.source['radarState'].leadOne.dRel = 30.
-  a = r.step(True)
+  if renewal == 'lead':
+    from openpilot.sunnypilot.selfdrive.controls.lib.tests.test_model_controls_speed import DeterministicMPC
+    r.p.mpc = DeterministicMPC(-1.)
+  a = r.step(renewal != 'lead')
+  if renewal == 'lead':
+    assert a == pytest.approx(-1.)  # a lead preserves MPC braking, not unrelated model authority
   if renewal == 'hard':
     assert a == pytest.approx(-3.)
 
@@ -160,8 +165,9 @@ def test_r10_lookup_class_requires_unambiguous_projection(tmp_path, monkeypatch)
   assert db.lookup(lat, lon, 90., 20., lookahead_m=100.).highway == ''
 
 
-def test_r10_held_unknown_does_not_retain_motorway_class():
+def test_held_unknown_retains_motorway_class_only_within_age_bound():
   m = mc.MapCorroboration(start_thread=False, clock=lambda: 100.)
   m._definite = road_evidence(arb.MapEvidence.CLEAR, 'motorway', 99.9)
   m._evidence = Evidence(arb.MapEvidence.UNKNOWN, status='ambiguous_match', mono_time=100.)
-  assert getattr(m.evidence(), 'highway', '') == ''
+  assert getattr(m.evidence(), 'highway', '') == 'motorway'
+  assert m.evidence(102.).highway == ''

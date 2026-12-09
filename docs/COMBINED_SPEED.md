@@ -43,7 +43,9 @@ that applies while the Legacy toggle is off:
   model plans cannot authorize go. Final acceleration is capped at zero for every candidate,
   cruise included; available braking is retained. An invalid model gets no new authority
   for mild braking; its mild braking continues only while it already has the speed.
-  Actual hard braking and FCW retain their immediate priority. Each go-confirmation frame must be valid.
+  A valid model
+with strict stop evidence also enters immediately despite degraded radar/MPC inputs.
+Actual hard braking and FCW retain their immediate priority. Each go-confirmation frame must be valid.
 
 The arbiter can only add the model to the planner's minimum. The lead MPC, cruise ramp
 and caps are always there, so nothing here makes the truck faster than it is today.
@@ -58,24 +60,32 @@ run every 20 Hz planner frame and replayed offline on the same inputs. In priori
 | hard | lead MPC collision warning (this cycle's solve), or the model asks for −2.0 m/s² or harder | none | at once, not eased; every hard frame cancels any easing |
 | standstill | at or below 1.5 m/s with openpilot controlling the speed | none | at once; released as below |
 | strict stop | valid plan reaches a stop, shouldStop, or a kinematic stop within the plan distance | every map state and road class admits | at once, with normal easing and jerk limits |
-| ambiguous braking | braking without a demonstrably settled non-stop plan | every map state; new admission refused only on a confident motorway without a lead reason | at once elsewhere, with normal easing |
+| ambiguous braking | braking without a demonstrably settled non-stop plan | every map state; new admission refused on a confident motorway | at once elsewhere, with normal easing |
 | ask | plan reaches a standstill in its 10 s horizon, drops by max(2 m/s, 25 % of speed), or asks for −0.6 m/s² or more braking | yes | after 0.15 s of asking |
 | cruise | otherwise | | |
 
-Once admitted, ongoing model braking is never handed back because a forecast settles,
-the map changes, or the matched road becomes motorway. Hand-back above 5 m/s requires
-20 consecutive valid frames (1 s) with nonnegative model acceleration, no shouldStop,
-and an affirmative non-stop/reset plan: no speed below the current speed anywhere in
-the plan and a settled positive tail (last two seconds span at most 0.02 m/s;
-terminal acceleration between 0 and 0.01 m/s²). A still-changing forecast is not
-a confirmed reset. Conflicting action and forecast retain authority.
-The existing N2 acceleration ramp applies on hand-back; MPC and hard braking remain immediate.
+Once admitted, braking authority survives road/map transitions. Hand-back above 5 m/s
+requires 20 consecutive valid frames (1 s) of affirmative reset, judged against the
+plan's **own initial speed**, not the measured vehicle speed (the model often starts
+below it). Acceleration at or above −0.1 m/s² counts as cruise noise only with no strict
+stop, no lead reason and no mapped control ahead. The plan must lose no more than
+0.1 m/s from its initial speed; its final two seconds must lie within
+max(0.3 m/s, 2% of initial speed), span at most 0.25 m/s and end within ±0.1 m/s².
+A forecast recovering well above its initial speed is still ambiguous, not a reset.
+These guards preserve the recorded stop approaches while tolerating real cruise noise.
+Once reset is confirmed, the same noisy plan cannot immediately reacquire authority;
+fresh braking beyond the tolerance, changing forecasts and strict stops clear that
+inhibition. Strict stops still enter on their first frame. The existing N2 acceleration
+ramp applies on hand-back; MPC and hard braking remain immediate. A stale
+`unmappedStop` reason is cleared when it no longer describes the current request.
 The confirmed standstill go/hold rules below remain separate.
 
 Option A restricts **new ambiguous admissions only** on a confidently matched
 `highway=motorway`. Strict stop evidence (shouldStop, minimum planned speed below
 1 m/s, or the planned deceleration stopping within the plan distance), hard braking,
-FCW, leads and holds retain priority. `motorway_link`, trunk and all surface roads use
+FCW and holds retain priority. Lead MPC braking is always retained; merely having a
+lead does not admit unrelated ambiguous model braking on a motorway. Motorway refusals
+keep diagnostic `suppressed` telemetry but do not display red NO MAP. `motorway_link`, trunk and all surface roads use
 P4; missing or ambiguous road classes also use P4. A motorway transition never revokes
 braking already admitted. Missing road metadata in an older database falls back to P4;
 rebuilding retains road classes for roads without mapped controls too.
@@ -90,7 +100,9 @@ Release of a stop (`Hold` in the published message):
 
 Hard braking, FCW, or a stopped lead close ahead cancels a confirmed go immediately.
 Three consecutive valid stop-request frames also revoke it: shouldStop, or acceleration at
-or below −0.6 m/s² with a stopping plan. One- and two-frame dips retain the go.
+or below −0.6 m/s² with a stopping plan. After a driver release, the old stop request
+is consumed: a valid non-stop frame must occur before a fresh stop onset can count
+toward revocation. One- and two-frame dips retain the go.
 A late mapped stop sign revokes a model release; only a driver release blocks that upgrade. Once confirmed,
 go stays latched until speed exceeds 1.5 m/s, even if the model's acceleration briefly dips.
 Invalid inputs prevent a new release and cap acceleration at zero without clearing an already
@@ -112,7 +124,9 @@ stop upgrades the hold, never the other way. Disengaging clears it.
 fix (`gpsLocationSP`) the planner hands in, with `gpsLocationExternal` as fallback
 when the fused service is missing, stale or invalid. Both use current valid fixes,
 the same position/accuracy checks and the same bearing/age checks; an unusable pair
-cannot refresh road-class evidence. Road class is not held through an unknown lookup. The databases are opened on that thread
+cannot refresh road-class evidence. Road class is carried through UNKNOWN for at most 2 s from the last definite evidence;
+UNKNOWN cannot refresh that age. GPS fixes up to 0.1 s newer than the model timestamp
+are accepted, accommodating service scheduling skew. The databases are opened on that thread
 (SQLite connections belong to the thread that made them), after the planner is
 constructed; `mapAvailable` is true only while a database is open on a live, healthy
 worker. The lookup is asked to cover the stopping horizon:
@@ -450,3 +464,12 @@ this fork as a whole; the acknowledgment is in the README.
 - The planner-level tests (`test_model_controls_speed.py`) replace the MPC solver result,
   so they run in the host gates with the setting on and off; the solver itself is not
   exercised there.
+
+### Offline validation limits and unchanged behavior
+
+Round 12 adds ideal-vehicle closed-loop tests through the real planner and SubMaster,
+with a deterministic MPC solver and isolated unrelated cap controllers. These complement
+archive authority/exposure masks; neither predicts the model's response at a different
+vehicle speed. No road validation has been performed. Driver attention is required at
+every intersection. Soft crawl stop handling at 1.5 m/s (NB5) and ordinary non-hard
+entry easing (NB6) are unchanged; only hard braking/FCW bypass that easing.

@@ -72,6 +72,8 @@ def test_invalid_inputs_block_all_acceleration_and_go_for_eight_frames(monkeypat
     for _ in range(10):
       frame(p, sm, authority=True, stopped=True, accel=0.)
   _model_go(sm)
+  if not stopped:
+    _plan(sm, 20., 200.)  # moving non-stop plan; NB2 deliberately admits valid strict stops during a radar/MPC fault
   if invalid in ('model', 'radar'):
     service = 'modelV2' if invalid == 'model' else 'radarState'
     sm.valid = {service: False}

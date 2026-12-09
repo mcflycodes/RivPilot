@@ -35,7 +35,7 @@ import math
 import threading
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from openpilot.common.swaglog import cloudlog
@@ -240,12 +240,16 @@ class MapCorroboration:
     with self._lock:
       evidence, definite = self._evidence, self._definite
     coverage_lost = evidence.status == "no_coverage" and definite is not None and definite.kind in (MapEvidence.CLEAR, MapEvidence.EXCLUDED)
-    if evidence.kind is MapEvidence.UNKNOWN and not coverage_lost and definite is not None and now - definite.mono_time <= MAX_EVIDENCE_AGE_S:
+    if evidence.kind is MapEvidence.UNKNOWN and not coverage_lost and definite is not None and -.1 <= now - definite.mono_time <= MAX_EVIDENCE_AGE_S:
       return Evidence(definite.kind, definite.control_kind, definite.distance_m, definite.applies, definite.mono_time,
-                      f"held:{evidence.status}", definite.horizon_m)
+                      f"held:{evidence.status}", definite.horizon_m, definite.highway)
     if evidence.kind is MapEvidence.UNKNOWN:
-      return evidence
-    if now - evidence.mono_time > MAX_EVIDENCE_AGE_S:
+      if -.1 <= now - evidence.mono_time <= MAX_EVIDENCE_AGE_S and evidence.highway:
+        return evidence
+      # Road classification has its own bounded lifetime even when coverage is unknown.
+      highway = definite.highway if definite is not None and -.1 <= now - definite.mono_time <= MAX_EVIDENCE_AGE_S else ""
+      return replace(evidence, highway=highway)
+    if not -.1 <= now - evidence.mono_time <= MAX_EVIDENCE_AGE_S:
       return Evidence(MapEvidence.UNKNOWN, status="stale_evidence")
     return evidence
 
@@ -268,7 +272,7 @@ class MapCorroboration:
     with self._lock:
       sample, sample_status = self._sample, self._sample_status
     now = self._clock()
-    if sample is None or now - sample.mono_time > MAX_SAMPLE_AGE_S:
+    if sample is None or not -.1 <= now - sample.mono_time <= MAX_SAMPLE_AGE_S:
       evidence = Evidence(MapEvidence.UNKNOWN, status=sample_status if sample is None else "stale_fix")
     else:
       try:

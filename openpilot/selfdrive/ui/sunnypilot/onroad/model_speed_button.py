@@ -45,7 +45,7 @@ def model_map_warning(sm, received: bool, engaged: bool) -> bool:
   if not received or not engaged:
     return False
   combined = sm['longitudinalPlanSP'].combinedSpeed
-  return bool(combined.enabled and (combined.suppressed or
+  return bool(combined.enabled and ((combined.suppressed and not combined.mapStatus.startswith("motorway:")) or
               (combined.modelControls and combined.reason == 'unmappedStop')))
 
 

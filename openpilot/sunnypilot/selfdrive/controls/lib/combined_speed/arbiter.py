@@ -36,7 +36,7 @@ Decision, in priority order:
          Ambiguous or conflicting braking predictions enter immediately, before zero enters the horizon.
        - Stop-bound requests enter immediately in every map state, including EXCLUDED.
          EXCLUDED retains the directional-control filter for non-stop slowdowns.
-       - A confident motorway match refuses NEW ambiguous admissions, never strict/hard evidence or a lead reason.
+       - A confident motorway match refuses NEW ambiguous admissions, never strict/hard evidence; lead MPC braking remains independent.
          Ramps, surface roads and unknown classes use the ordinary P4 gate.
   4. Once admitted, braking is retained across map/road/forecast changes. Only one second of affirmative valid
      nonbraking reset evidence above HANDBACK_MIN_SPEED, or the confirmed standstill release, hands back.
@@ -118,6 +118,7 @@ class ArbiterInputs:
   plan_tail_max: float = 0.
   lead_reason: bool = False
   plan_settled: bool = False  # demonstrably settles at a lower positive speed, computed from the whole plan tail
+  plan_v_start: float = 0.0  # model-relative speed baseline; vEgo and model velocity can be biased
   plan_v_end: float = 0.0
   plan_end_accel: float = 0.0  # terminal velocity trend over the last five plan intervals
   motorway: bool = False  # confident current-road match; links and unknown classes use P4
@@ -190,28 +191,34 @@ def stop_bound(inputs: ArbiterInputs) -> bool:
   and weak early braking therefore count as possible stops, without entry confirmation.
   Degraded inputs retain the existing fail-safe candidate/authority handling.
   """
-  return inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid and (
-    strict_stop_bound(inputs) or (inputs.model_accel < 0 and not inputs.plan_settled))
+  return strict_stop_bound(inputs) or (inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
+                                     and inputs.model_accel < 0 and not inputs.plan_settled)
 
 
 def strict_stop_bound(inputs: ArbiterInputs) -> bool:
   """Positive stop evidence, including a kinematic stop inside the planned distance."""
-  return inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid and (
+  return inputs.model_valid and inputs.plan_valid and (
     inputs.model_should_stop or inputs.plan_v_min < STOP_PLAN_V
     or (inputs.model_accel < 0 and inputs.plan_x_end > 0
         and inputs.v_ego * inputs.v_ego <= -2 * inputs.model_accel * inputs.plan_x_end))
 
 
 def reset_evidence(inputs: ArbiterInputs) -> bool:
-  """Affirmative reset: no braking now or speed loss anywhere in the valid plan.
+  """A settled, non-stopping plan relative to its own initial speed, not biased car speed.
 
-  A positive action with a slower, falling or still-changing forecast does not prove
-  a completed slowdown. Require a settled positive tail before relinquishing authority.
+  Small action/tail noise is normal at cruise. A continuing speed loss, strict stop,
+  invalid input or genuine braking cannot count toward the one-second confirmation.
+  Keep lead/control approaches and forecasts still recovering from a speed loss: a
+  locally flat tail alone cannot prove that their reason for slowing has ended.
   """
+  tolerance = max(.3, .02 * inputs.plan_v_start)
   return (inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
-          and inputs.model_accel >= 0 and not inputs.model_should_stop and not strict_stop_bound(inputs)
-          and inputs.plan_v_min >= inputs.v_ego and 0 <= inputs.plan_end_accel <= .01
-          and inputs.plan_tail_min >= inputs.v_ego and inputs.plan_tail_max - inputs.plan_tail_min <= .02)
+          and inputs.model_accel >= -.1 - 1e-6 and not strict_stop_bound(inputs)
+          and inputs.plan_v_min >= inputs.plan_v_start - .1
+          and inputs.plan_tail_max <= inputs.plan_v_start + tolerance
+          and not inputs.lead_reason and inputs.map_evidence is not MapEvidence.CONTROL_AHEAD
+          and inputs.plan_tail_min >= inputs.plan_v_start - tolerance
+          and abs(inputs.plan_end_accel) <= .1 and inputs.plan_tail_max - inputs.plan_tail_min <= .25)
 
 
 def map_allows(evidence: MapEvidence) -> bool:
@@ -237,12 +244,14 @@ class SpeedArbiter:
     self.reason = Reason.NONE
     self.enter_frames = 0
     self.clear_frames = 0
+    self.reset_confirmed = False
     self.dwell_frames = 0
     self.go_frames = 0
     self.hold = Hold.NONE
     self.driver_released = False
     self.driver_go_prev = False
     self.stop_request_frames = 0
+    self.release_stop_cleared = False
     self.released = False  # confirmed go; hard/FCW/close lead, confirmed soft stop or a late sign can revoke it
 
   def reset(self) -> None:
@@ -279,24 +288,32 @@ class SpeedArbiter:
     model_go = self.go_frames >= GO_CONFIRM_FRAMES and self.hold is not Hold.SIGN
     valid_stop = (inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
                   and (inputs.model_should_stop or (inputs.model_accel <= MODEL_BRAKE_ACCEL and inputs.plan_v_min < STOP_PLAN_V)))
-    self.stop_request_frames = self.stop_request_frames + 1 if valid_stop and self.released else 0
+    # A driver release consumes the old stop request. Only a new, valid onset may
+    # revoke it; hard braking/FCW/close lead still revoke on the very same frame.
+    if self.released and not valid_stop and inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid:
+      self.release_stop_cleared = True
+    fresh_stop = valid_stop and (not self.driver_released or self.release_stop_cleared)
+    self.stop_request_frames = self.stop_request_frames + 1 if fresh_stop and self.released else 0
     if ask.hard or inputs.lead_stopped_close or self.stop_request_frames >= ENTER_CONFIRM_FRAMES:
       self.released = self.driver_released = False
       self.go_frames = 0
     elif standstill_like and inputs.model_valid and inputs.longitudinal_valid and (driver_go or model_go):
       if not self.released:
         self.driver_released = driver_go
+        self.release_stop_cleared = not valid_stop
       self.released = True
     go = standstill_like and self.released
     hold_stop = standstill_like and not go
 
-    stopping = stop_bound(inputs)
+    if not reset_evidence(inputs):
+      self.reset_confirmed = False
+    stopping = stop_bound(inputs) and not self.reset_confirmed
     allowed = map_allows(inputs.map_evidence) or stopping
     # W limits NEW admissions only. Existing braking authority survives every road/map transition.
-    if inputs.motorway and not inputs.lead_reason and not strict_stop_bound(inputs):
+    if inputs.motorway and not strict_stop_bound(inputs):
       allowed = False
-    request = ask.any or stopping
-    unmapped_stop = inputs.map_evidence in (MapEvidence.CLEAR, MapEvidence.EXCLUDED) and stopping
+    request = (ask.any or stopping) and (ask.hard or not self.reset_confirmed)
+    unmapped_stop = inputs.map_evidence in (MapEvidence.CLEAR, MapEvidence.EXCLUDED) and stopping and allowed
     reason = Reason.UNMAPPED_STOP if unmapped_stop and not ask.hard else (
       Reason.STOP_AHEAD if stopping and not ask.any else ask.reason)
 
@@ -309,12 +326,15 @@ class SpeedArbiter:
         self.reason = Reason.STANDSTILL
       elif request and allowed:
         self.reason = reason
+      else:
+        self.reason = Reason.NONE  # authority may persist, but a past stop is not current telemetry
       # No map/settling threshold may discard ongoing braking. Confirm affirmative reset
       # for a full second; the existing stop-release latch remains the standstill exception.
       quiet = self.clear_frames >= EXIT_CLEAR_FRAMES and inputs.v_ego >= HANDBACK_MIN_SPEED
       released = go and inputs.model_accel >= 0
       if not ask.hard and (released or quiet):
         self.model_controls_speed = False
+        self.reset_confirmed = quiet
         self.reason = Reason.NONE
         self.enter_frames = 0
         self.dwell_frames = 0
@@ -325,7 +345,7 @@ class SpeedArbiter:
         self._enter(Reason.STANDSTILL)
       elif not go and stopping and allowed:
         self._enter(reason)  # never delay a possible stop because the map lacks its control
-      elif not go and ask.any and allowed:
+      elif not go and request and allowed:
         self.enter_frames += 1
         if self.enter_frames >= ENTER_CONFIRM_FRAMES:
           self._enter(ask.reason)

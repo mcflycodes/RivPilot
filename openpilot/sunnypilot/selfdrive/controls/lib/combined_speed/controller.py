@@ -171,7 +171,8 @@ def arbiter_inputs(sm, long_active: bool, fcw: bool, evidence: Evidence, model_v
                        map_evidence=evidence.kind, motorway=evidence.highway == "motorway", standstill=bool(cs.standstill), model_valid=model_valid,
                        longitudinal_valid=longitudinal_valid and radar_ok(sm) and plan_valid and action_valid,
                        control_kind=evidence.control_kind if evidence.kind is MapEvidence.CONTROL_AHEAD else "",
-                       control_distance_m=float(evidence.distance_m), plan_settled=settled, plan_v_end=float(v[-1]) if plan_valid else 0.,
+                       control_distance_m=float(evidence.distance_m), plan_settled=settled,
+                       plan_v_start=float(v[0]) if plan_valid else 0., plan_v_end=float(v[-1]) if plan_valid else 0.,
                        plan_end_accel=(float(v[-1]) - float(v[-6])) / (times[-1] - times[-6]) if plan_valid else 0.,
                        driver_go=driver_release or driver_go(cs), lead_stopped_close=lead_stopped_close(sm))
 
@@ -200,7 +201,7 @@ class CombinedSpeedControl:
     timestamps = getattr(sm, "logMonoTime", {})
     for service in (GPS_SERVICE, "gpsLocationExternal"):
       stamp = timestamps.get(service, 0) / 1e9
-      if stamp <= 0 or not 0 <= now - stamp <= MAX_SAMPLE_AGE_S or not service_ok(sm, service):
+      if stamp <= 0 or not -.1 <= now - stamp <= MAX_SAMPLE_AGE_S or not service_ok(sm, service):
         continue
       try:
         gps = sm[service]
@@ -239,7 +240,7 @@ class CombinedSpeedControl:
     self.output = self.arbiter.update(inputs)
     if self.output.suppressed and not self._refusal_logged:
       cloudlog.warning(f"combined speed: slowdown refused by the map/road gate ({self.evidence.kind.value}, {self.evidence.status}, {self.evidence.highway}) "
-                       + f"at {float(sm['carState'].vEgo):.1f} m/s; no strict stop or lead reason admits it")
+                       + f"at {float(sm['carState'].vEgo):.1f} m/s; no strict stop or hard request admits it")
     self._refusal_logged = self.output.suppressed
     return self.output
 
@@ -258,7 +259,8 @@ class CombinedSpeedControl:
     msg.mapAvailable = bool(self.map.available)
     msg.mapControlDistance = float(self.evidence.distance_m)
     msg.mapControlKind = self.evidence.control_kind or ""
-    msg.mapStatus = self.evidence.status or ""
+    msg.mapStatus = (("motorway:" if self.output.suppressed and self.evidence.highway == "motorway" else "")
+                     + (self.evidence.status or ""))
     msg.mapLookaheadDistance = float(self.evidence.horizon_m)
     msg.asking = bool(self.output.asking)
     msg.suppressed = bool(self.output.suppressed)

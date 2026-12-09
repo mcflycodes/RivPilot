@@ -91,6 +91,7 @@ class Frame:
   plan_tail_max: float = 0.
   plan_tail_start: float = 0.
   plan_settled: bool = False
+  plan_v_start: float = 0.
   plan_v_end: float = 0.0
   plan_end_accel: float = 0.0
   horizon_m: float = 0.0
@@ -231,7 +232,7 @@ def replay_route(route: str, segments: dict[int, Path], lookup) -> list[Frame]:
         hold=out.hold.value, hold_stop=out.hold_stop, driver_go=inputs.driver_go, lead_stopped_close=inputs.lead_stopped_close,
         nonmodel_target=target, target_source=target_source, road_class=evidence.highway,
         plan_tail_min=min(tail) if tail else 0., plan_tail_max=max(tail) if tail else 0., plan_tail_start=tail[0] if tail else 0.,
-        plan_settled=inputs.plan_settled, plan_v_end=inputs.plan_v_end, plan_end_accel=inputs.plan_end_accel,
+        plan_settled=inputs.plan_settled, plan_v_start=inputs.plan_v_start, plan_v_end=inputs.plan_v_end, plan_end_accel=inputs.plan_end_accel,
         horizon_m=evidence.horizon_m, lookup_ms=lookup_ms,
       ))
       del plan_sp

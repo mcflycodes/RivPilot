@@ -40,7 +40,7 @@ def inputs(v_ego=22.0, accel=0.0, should_stop=False, plan_x_end=None, plan_v_min
                            plan_x_end=plan_x_end, plan_v_min=plan_v_min, plan_valid=plan_valid, fcw=fcw, map_evidence=evidence,
                            standstill=standstill, model_valid=model_valid, control_kind=kind, control_distance_m=distance,
                            driver_go=driver_go, lead_stopped_close=lead_stopped, plan_settled=settled,
-                           plan_tail_min=plan_v_min, plan_tail_max=plan_v_min, plan_v_end=plan_v_min)
+                           plan_tail_min=plan_v_min, plan_tail_max=plan_v_min, plan_v_start=v_ego, plan_v_end=plan_v_min)
 
 
 def run(a, inp, frames):

@@ -523,6 +523,7 @@ def test_hard_braking_while_the_model_is_eased_out_cancels_that_easing_too(monke
   planner, sm = _setup_combined(monkeypatch, raw=-1.0)
   _run(planner, sm, 80)
   assert planner.model_controls_speed
+  sm['radarState'].leadOne.present = False  # no remaining lead reason during the confirmed reset
   sm['modelV2'].action.desiredAcceleration = 0.1  # quiet: handed back after the quiet second
   _run(planner, sm, arb.EXIT_CLEAR_FRAMES + 2)
   assert not planner.model_controls_speed and planner.model_switch_blending
