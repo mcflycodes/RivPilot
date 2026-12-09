@@ -321,7 +321,7 @@ class CombinedSpeedControl:
     return self.output
 
   def update(self, sm, long_active: bool, fcw: bool, now: float, model_valid: bool = True, longitudinal_valid: bool = True,
-             nonmodel_target: float | None = None) -> ArbiterOutput:
+             nonmodel_target: float | None = None, retain_lead_brake: bool = False) -> ArbiterOutput:
     """`now` is the planner's monotonic time in seconds, the clock of the message timestamps. `fcw` must be this
     cycle's solve."""
     self.active = True
@@ -330,7 +330,7 @@ class CombinedSpeedControl:
     self.evidence = self.map.evidence(now)
     inputs = arbiter_inputs(sm, long_active, fcw, self.evidence, model_valid, longitudinal_valid, self.driver_intent.update(sm), nonmodel_target)
     self.lead_braking = (long_active and inputs.model_valid and inputs.longitudinal_valid
-                         and lead_braking(sm, retaining=self.lead_braking, relevant=inputs.lead_reason))
+                         and lead_braking(sm, retaining=self.lead_braking or retain_lead_brake, relevant=inputs.lead_reason))
     self.acceleration_allowed = inputs.model_valid and inputs.longitudinal_valid
     self.output = self.arbiter.update(inputs)
     if self.output.suppressed and not self._refusal_logged:

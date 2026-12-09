@@ -99,6 +99,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.combined_stop_easing = False
     self.combined_entry_easing = False  # ordinary admission: 8 m/s^3, capped by the Autospeed model candidate
     self.combined_lead_guard_remaining = 0.
+    self.combined_lead_brake_remaining = 0.
     self.combined_active = False  # the arbiter decides (setting on, Legacy off)
     self.hold_stop = False  # a held stop (stop sign, stopped lead) stays in the candidates whoever has the speed
     self.model_valid = True
@@ -164,7 +165,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     if not self.combined_active:
       return
     decision = self.combined_speed.update(sm, long_active=not reset_state, fcw=fcw, now=sm.logMonoTime['modelV2'] / 1e9,
-                                          model_valid=self.model_valid, longitudinal_valid=self.combined_mpc_valid, nonmodel_target=nonmodel_target)
+                                          model_valid=self.model_valid, longitudinal_valid=self.combined_mpc_valid, nonmodel_target=nonmodel_target,
+                                          retain_lead_brake=getattr(self, 'combined_lead_brake_remaining', 0.) > 1e-6)
     switch = switch_model(self.model_controls_speed, decision.model_controls_speed, decision.hard, decision.go, reset_state, v_ego)
     if switch.switched:
       self.model_controls_speed = switch.model_controls_speed
@@ -313,11 +315,23 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       source = self.mpc.source if self.mpc.source in (LongitudinalPlanSource.lead0, LongitudinalPlanSource.lead1) else LongitudinalPlanSource.e2e
       candidates.append((bound, source, output_should_stop_e2e))
 
-    if self.combined_active and self.combined_speed.lead_braking and not lead_guard:
-      # Any model brake towards a radar-confirmed closing lead is an immediate
-      # candidate. Map admission and switch easing cannot produce acceleration.
-      candidates.append((min(output_a_target_e2e, sm['modelV2'].action.desiredAcceleration, 0.),
-                         LongitudinalPlanSource.e2e, output_should_stop_e2e))
+    # Corroborated braking outside the urgent envelope uses its own release timer.
+    # A single noisy quiet frame must not alternate a brake with positive cruise.
+    # Use the same quiet-track / loss holds and taper; leave the urgent guard intact.
+    brake_remaining = getattr(self, 'combined_lead_brake_remaining', 0.)
+    if self.combined_active and not reset_state and sm['modelV2'].action.desiredAcceleration < 0.:
+      brake_hold = COMBINED_LEAD_TRACK_HOLD if rate is not None else COMBINED_LEAD_LOST_HOLD
+      self.combined_lead_brake_remaining = (brake_hold if self.combined_speed.lead_braking
+                                            else max(0., min(brake_remaining, brake_hold) - self.dt))
+    else:
+      self.combined_lead_brake_remaining = 0.
+    lead_brake = self.combined_lead_brake_remaining > 1e-6
+    if lead_brake and not lead_guard:
+      bound = min(output_a_target_e2e, sm['modelV2'].action.desiredAcceleration, 0.)
+      if rate is not None and rate <= .3:
+        settling = max(bound, -max(0., rate - .15))
+        bound = min(settling, prev_output_a_target + MODEL_SWITCH_JERK * self.dt)
+      candidates.append((bound, LongitudinalPlanSource.e2e, output_should_stop_e2e))
 
     if self.model_controls_speed:
       if self.combined_active and not self.combined_speed.acceleration_allowed:
@@ -365,7 +379,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       # Applies to cruise as well as model/MPC, after easing: degraded inputs never propel the vehicle.
       output_a_target = min(output_a_target, 0.)
       self.combined_recovering = True
-    elif lead_guard or (self.combined_active and self.combined_speed.lead_braking):
+    elif lead_guard or lead_brake:
       self.combined_recovering = True  # ease the release too; no acceleration jump after a dropout
     elif getattr(self, 'combined_recovering', False):
       # Restore acceleration from the value actually sent, never the cruise state that ran ahead while inhibited.

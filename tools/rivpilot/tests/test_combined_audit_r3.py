@@ -197,10 +197,14 @@ def test_any_model_brake_towards_confirmed_closing_radar_has_no_positive_output(
       assert not authority  # transient lead braking must not latch the model preference
     assert r.p.combined_lead_guard_remaining == 0.  # no change to urgent guard semantics
   lead(r, 80., 24.85)  # retain through small noise, until <=0.1 m/s closing
-  assert r.advance()[0] <= brake + 1e-6
+  assert r.advance()[0] <= 0.  # taper at small closure, without allowing acceleration
   assert r.p.combined_speed.lead_braking
+  for closure in [0., .15] * 5:
+    lead(r, 80., 25. - closure)
+    assert r.advance()[0] <= 0.  # one quiet frame cannot produce a brake/acceleration sawtooth
+    assert r.p.combined_lead_brake_remaining > 0.
   lead(r, 0., 0., present=False)
-  rows = drive(r, 30)
+  rows = drive(r, 50)
   if brake > -.6:
     assert not any(row[2] for row in rows)
     assert rows[-1][0] > .5  # recovery after track loss, even if the weak model brake persists

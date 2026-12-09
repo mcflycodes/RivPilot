@@ -91,7 +91,10 @@ with >0.3 m/s closing to enter and >0.1 m/s to retain. A firm request (at or bel
 −1 m/s²) plus a forecast-relevant lead also brakes at smaller positive closure:
 this corroborated brake does not wait for the urgent guard's threshold. It applies
 only outside an active urgent guard, preserving that guard's taper and holds, and
-releases with the closing evidence; acceleration recovers at 1 m/s³. Its raw
+uses its own 1.5 s quiet-track / 0.75 s lost-track release holds and the same
+0.15 m/s closing taper so radar noise cannot alternate braking and acceleration.
+These timers do not change the urgent guard's timers. A nonbraking model request
+ends the extra candidate; acceleration recovers at 1 m/s³. Its raw
 braking candidate prevents positive acceleration, including for weak −0.05, −0.5
 and −0.59 requests. Radar noise of ±0.01 m/s alone cannot latch a zero-acceleration
 cap on a refused −0.65 request. The urgent closing-lead guard's TTC/headway envelope,
