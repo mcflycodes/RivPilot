@@ -603,8 +603,10 @@ def test_offroad_flip_during_phase_aborts_before_next_launch(tmp_path: Path, fli
   cfg = _config(tmp_path, env={"FAKE_WORKER_LOG": str(log_path), "FAKE_WORKER_PIDDIR": str(piddir), "FAKE_WORKER_SLEEP": str(sleep_s),
                                "FAKE_WORKER_FLIP_AT": flip}, phase_seconds=sleep_s)
   phase, role = flip.split(":")
+  completion = cfg.work_root / "workers" / f"{phase}-{role}.json"
   if phase == "compile":
     cfg.pkl_path.unlink()
+    completion = cfg.pkl_path
     cfg.onnx_path.write_bytes(b"onnx")
     cfg.compiler_script = _fake_compiler(tmp_path, [
       f"pathlib.Path({str(piddir / 'compile.pid')!r}).write_text(str(os.getpid()))",
@@ -612,20 +614,18 @@ def test_offroad_flip_during_phase_aborts_before_next_launch(tmp_path: Path, fli
       f"time.sleep({sleep_s})",
       "pathlib.Path(sys.argv[2]).write_bytes(b'z' * 2048)",
     ])
-  t0 = time.monotonic()
   with pytest.raises(odb.BenchmarkAborted) as info:
     odb.run_parked_benchmark(cfg, log=lambda _m: None)
-  elapsed = time.monotonic() - t0
   assert info.value.exit_code == odb.EXIT_ABORTED_OFFROAD
   order = ["probe", "standalone", "baseline", "treatment"]
-  completed_before = order.index(phase) if phase in order else 0  # phases that ran to completion before the flip
-  per_phase = sleep_s + odb.BARRIER_LEAD_S + 0.5  # work + barrier lead + process start-up
-  assert elapsed < completed_before * per_phase + 1.0, f"abort took {elapsed:.1f}s; watchdog did not cut the phase short"
   launches = log_path.read_text().split("\n") if log_path.exists() else []
   later = order[order.index(phase) + 1 :] if phase in order else order
   assert not any(line.startswith(p + " ") for line in launches for p in later), launches
   assert _wait_gone(_pids(piddir), 2.0) == []  # every launched child is gone
   assert info.value.result is not None and info.value.result["children_exited"] is True
+  # The fake flips at the start of work and publishes this artifact after its full sleep.
+  # Once children are gone, a missing artifact proves the work was cut short without timing startup or teardown.
+  assert not completion.exists(), f"watchdog did not cut {flip} short: {completion.name} was written"
 
 
 def test_offroad_flip_between_phases_is_caught_immediately_before_launch(tmp_path: Path) -> None:
