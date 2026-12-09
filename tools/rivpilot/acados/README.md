@@ -79,7 +79,7 @@ headway. Both tracks are checked. Ten seconds matches the model horizon; the hea
 condition covers close traffic with small closing speed. Equal-speed following does
 not meet this admission criterion.
 
-Independently, any finite nonnegative-distance radar track closing at any positive
+Independently, any radar track with finite speed closing at any positive
 rate adds min(unboosted model + curve, 0) to the final candidates. It bypasses both
 authority and easing and is never distance-gated. Stock boost is nonnegative, so the
 unboosted candidate is at least as restrictive as the stock model candidate. MPC and

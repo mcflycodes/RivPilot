@@ -26,14 +26,14 @@ def test_closing_lead_admits_first_frame_without_easing(monkeypatch, track, raw)
 
 @pytest.mark.parametrize('track', ['leadOne', 'leadTwo'])
 @pytest.mark.parametrize('closing,gap,near', [(.05, 20., False), (.2, 80., True), (10., 95., True), (1., 100., False),
-                                            (0., 20., False), (-1., 20., False), (5., -1., False)])
+                                            (0., 20., False), (-1., 20., False), (5., -1., False), (30., 40., True)])
 def test_closing_envelope(monkeypatch, track, closing, gap, near):
   p, sm = _setup_combined(monkeypatch, v_ego=29.)
   sm['radarState'].leadOne.present = sm['radarState'].leadTwo.present = False
   lead = getattr(sm['radarState'], track)
   lead.present, lead.dRel, lead.vLead = True, gap, 29. - closing
   assert controller.closing_lead(sm, near=True) == near
-  assert controller.closing_lead(sm) == (closing > 0. and gap >= 0.)
+  assert controller.closing_lead(sm) == (closing > 0.)
 
 
 @pytest.mark.parametrize('mpc', [-3., -.5, 1.])

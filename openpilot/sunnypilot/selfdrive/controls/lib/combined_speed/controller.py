@@ -140,10 +140,12 @@ def closing_lead(sm, *, near: bool = False) -> bool:
     return False
   for lead in (radar.leadOne, radar.leadTwo):
     gap, speed = float(lead.dRel), float(lead.vLead)
-    if not lead.present or not math.isfinite(gap) or not math.isfinite(speed) or gap < 0. or speed < 0.:
+    if not lead.present or not math.isfinite(speed):
       continue
     closing = v_ego - speed
-    if closing > (.1 if near else 0.) and (not near or gap < 10. * closing or gap < 3. * v_ego):
+    if not near and closing > 0.:
+      return True  # the final bound is independent of distance, even a bad distance
+    if near and math.isfinite(gap) and gap >= 0. and closing > .1 and (gap < 10. * closing or gap < 3. * v_ego):
       return True
   return False
 

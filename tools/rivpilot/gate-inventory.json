@@ -19,6 +19,8 @@
     "tools/rivpilot/tests/test_combined_lead_bound.py::test_closing_envelope[1.0-100.0-False-leadTwo]",
     "tools/rivpilot/tests/test_combined_lead_bound.py::test_closing_envelope[10.0-95.0-True-leadOne]",
     "tools/rivpilot/tests/test_combined_lead_bound.py::test_closing_envelope[10.0-95.0-True-leadTwo]",
+    "tools/rivpilot/tests/test_combined_lead_bound.py::test_closing_envelope[30.0-40.0-True-leadOne]",
+    "tools/rivpilot/tests/test_combined_lead_bound.py::test_closing_envelope[30.0-40.0-True-leadTwo]",
     "tools/rivpilot/tests/test_combined_lead_bound.py::test_closing_envelope[5.0--1.0-False-leadOne]",
     "tools/rivpilot/tests/test_combined_lead_bound.py::test_closing_envelope[5.0--1.0-False-leadTwo]",
     "tools/rivpilot/tests/test_combined_lead_bound.py::test_closing_final_command_never_exceeds_same_state_off[-1.0--0.05--0.5]",
