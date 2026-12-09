@@ -54,7 +54,7 @@ def test_strict_stop_after_plateau_has_no_second_braking_ramp(monkeypatch, plate
   for row in rows:
     if not row['plateau']:
       assert row['authority'] and row['a'] <= 0.
-      assert row['stop'] == (row['v'] <= arb.CREEP_V)
+      assert row['stop'] == (row['v'] < .5)  # the model's own shouldStop (v < 0.5 here); the stop is only held from STOPPED_V, a crawl is not a forced stop
 
 
 @pytest.mark.parametrize('nonstop_frames', [1, 2, 3, 4, 5, 6])

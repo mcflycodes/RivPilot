@@ -503,6 +503,29 @@ def test_native_noisy_settling():
   assert not stats['ON']['fcw']
 
 
+def test_native_admission_ramp_starts_from_coasting():
+  # Audit finding 3: a non-strict slowdown admitted while cruise is accelerating (below the set speed, no lead) is
+  # eased in from coasting, so the request is reached within |request| / MODEL_SWITCH_JERK of admission, not that
+  # plus the ramp down from the cruise acceleration. Surface road, no map control, no stop in the plan.
+  with pytest.MonkeyPatch.context() as patch:
+    r = Rig(patch, True, speed=25.)
+    r.road = ''
+    r.evidence = MapEvidence.CLEAR
+    times = np.linspace(0., 10., 33)
+    rising = {'times': times.tolist(), 'plan': {'v': (1. + .004 * times).tolist(), 'x': (times * (1. + .002 * times)).tolist()}}
+    # a mild, continuing decline: not settled at a lower speed, no stop inside the horizon, not kinematically a stop
+    falling = {'times': times.tolist(), 'plan': {'v': (1. - .01 * times).tolist(), 'x': (times * (1. - .005 * times)).tolist()}}
+    rows = [r.step(.3, recorded=rising) for _ in range(40)]
+    assert not rows[-1]['model'] and rows[-1]['a'] > .5  # cruise, accelerating towards the set speed
+    rows += [r.step(-1.2, recorded=falling) for _ in range(60)]
+    save('admission_ramp', {'ON': rows})
+  admitted = next(i for i, row in enumerate(rows) if row['model'])
+  assert 40 <= admitted <= 40 + 3
+  assert rows[admitted]['a'] <= 0.
+  reached = next(i for i, row in enumerate(rows) if row['a'] <= -1.2 + .02)
+  assert reached <= admitted + round(1.2 / (planner.MODEL_SWITCH_JERK * DT)) + 1
+
+
 def test_native_shadow_off_filter_history():
   with pytest.MonkeyPatch.context() as patch:
     r = Rig(patch, True, speed=25., personality='aggressive')

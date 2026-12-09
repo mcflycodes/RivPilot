@@ -16,6 +16,9 @@ Decision, in priority order:
      the model at once, whatever the map says, with no easing. `hard` is reported every frame the request is hard,
      so the planner can cancel an easing in progress.
   2. standstill: at or below CREEP_V with openpilot controlling the speed, the model is in (it does the stop hold).
+     The stop itself is only held (`hold_stop`, the planner's shouldStop candidate) once the truck has actually
+     stopped: carState.standstill, or below STOPPED_V. A crawl at or below CREEP_V (a queue, a creeping lead) is
+     never turned into a forced stop; the model, the lead MPC and cruise decide it as they would with Autospeed.
      What releases the stop depends on what the map says the stop is (R7):
        - a mapped stop sign (SIGN_KINDS within HOLD_CONTROL_DISTANCE_M): held until a positive driver action, a
          resume/accelerate press or the gas (R6). The model's go signal never releases it, and neither does a
@@ -24,6 +27,10 @@ Decision, in priority order:
          GO_PLAN_X for GO_CONFIRM_FRAMES with an acceleration request. Then the lead MPC or the cruise ramp does the
          pull-away, which is firmer than the model's own.
        - a lead stopped close ahead blocks any departure (`lead_stopped_close`), whoever has the speed.
+       - a driver release that the model does not accept (it keeps the speed with a braking request, or its inputs
+         stay invalid) expires after RELEASE_EXPIRE_FRAMES: the stop is held again and a fresh press is needed, so a
+         press is never applied minutes later on a stale release. A press while the model or radar is invalid is
+         latched and takes effect on the first valid frame within that time.
   3. ask: the model's plan reaches a standstill inside its 10 s horizon, slows by SLOW_PLAN_FRACTION of the current
      speed, or asks for MODEL_BRAKE_ACCEL or more braking. An ask is honoured after ENTER_CONFIRM_FRAMES when the map
      gate allows it:
@@ -58,6 +65,7 @@ GO_ACCEL = 0.1  # m/s^2: the model asks to move; drive_helpers.should_stop uses 
 GO_PLAN_X = 30.0  # m: the plan reaches this far while stopped, sunnypilot's green-light chime threshold
 # --- speeds -----------------------------------------------------------------------------------------------------------
 CREEP_V = 1.5  # m/s, about 3 mph: standstill or creeping
+STOPPED_V = 0.3  # m/s: actually stopped (drive_helpers.should_stop uses the same figure); a stop is only held from here
 HANDBACK_MIN_SPEED = 5.0  # m/s, about 11 mph: below this the model is only handed back when the stop is released
 # --- timing, in 20 Hz planner frames ---------------------------------------------------------------------------------
 ENTER_CONFIRM_FRAMES = 3  # 0.15 s of asking before the model comes in (hard requests come in at once)
@@ -67,6 +75,7 @@ MOTORWAY_BRAKE_ACCEL = -1.0  # m/s^2: sustained firm braking cannot be treated a
 MOTORWAY_BRAKE_FRAMES = 3  # 0.15 s of valid requests; strict/hard and mapped controls need no confirmation
 MOTORWAY_MODERATE_FRAMES = 5  # 0.25 s at MODEL_BRAKE_ACCEL; archived refusals reach -0.82, not -1.0
 RELEASE_RESET_FRAMES = 6  # a new soft stop may revoke a driver release only after 0.3 s of valid non-stop
+RELEASE_EXPIRE_FRAMES = 40  # 2 s: a release the model has not accepted (no hand-back) lapses; a fresh press is needed
 MODEL_MIN_DWELL_FRAMES = 40  # 2 s: no flapping around a threshold
 CLEAR_DROP_FRAMES = 10  # 0.5 s (one lookup period) of definite clear drops an admitted ask while moving
 # --- mapped controls at a standstill -----------------------------------------------------------------------------------
@@ -139,7 +148,7 @@ class ArbiterOutput:
   asking: bool  # the model asked to slow or stop this frame
   suppressed: bool  # it asked, the map gate refused, and it is not in
   hold: Hold = Hold.NONE  # what kind of stop is being held, while standing
-  hold_stop: bool = False  # keep the stop candidate until the appropriate confirmed go
+  hold_stop: bool = False  # keep the stop candidate until the appropriate confirmed go (only once actually stopped)
   stop_braking: bool = False  # strict/mapped/confirmed braking: start the bounded brake ramp at <= 0
 
 
@@ -267,6 +276,9 @@ class SpeedArbiter:
     self.motorway_brake_frames = 0
     self.motorway_moderate_frames = 0
     self.released = False  # confirmed go; hard/FCW/close lead, confirmed soft stop or a late sign can revoke it
+    self.stopped_latched = False  # the truck has actually stopped (standstill or below STOPPED_V) since it last crept above CREEP_V
+    self.go_latched = False  # a go has been output on a valid frame; a brief invalid frame then does not withdraw it
+    self.release_frames = 0  # frames the model has kept the speed since a release, towards RELEASE_EXPIRE_FRAMES
 
   def reset(self) -> None:
     """Openpilot is not controlling the speed: start from cruise next time it is."""
@@ -286,12 +298,20 @@ class SpeedArbiter:
     self.motorway_moderate_frames = self.motorway_moderate_frames + 1 if moderate_brake else 0
     sustained_brake = self.motorway_brake_frames >= MOTORWAY_BRAKE_FRAMES or self.motorway_moderate_frames >= MOTORWAY_MODERATE_FRAMES
     standstill_like = inputs.standstill or inputs.v_ego <= CREEP_V
+    # The stop is only held once actually stopped. A crawl (creeping behind a lead, a dip past a released sign, the
+    # last metres of a stop approach) keeps the model in on the standstill tier without forcing shouldStop; the hold
+    # re-arms when the truck comes to rest and disarms once it is clearly moving again.
+    if inputs.standstill or inputs.v_ego < STOPPED_V:
+      self.stopped_latched = True
+    elif not standstill_like:
+      self.stopped_latched = False
 
     # Hold kind and positive go are latched independently. A brief invalid frame inhibits acceleration
     # in the planner but does not withdraw a confirmed departure and force another six-frame stop.
     if not standstill_like:
       self.hold = Hold.NONE
-      self.released = self.driver_released = False
+      self.released = self.driver_released = self.go_latched = False
+      self.release_frames = 0
     elif not self.driver_released:
       mapped_hold = control_at_standstill(inputs)
       if mapped_hold is Hold.SIGN and self.hold is not Hold.SIGN:
@@ -320,18 +340,26 @@ class SpeedArbiter:
     renewed_stop = self.release_seen_clear and inputs.model_should_stop and inputs.plan_tail_max < STOP_PLAN_V and inputs.plan_v_end <= .5
     fresh_stop = valid_stop and (not self.driver_released or self.release_stop_cleared or renewed_stop)
     self.stop_request_frames = self.stop_request_frames + 1 if fresh_stop and self.released else 0
-    if ask.hard or inputs.lead_stopped_close or self.stop_request_frames >= ENTER_CONFIRM_FRAMES:
-      self.released = self.driver_released = False
+    # A release the model has not accepted lapses: while it keeps the speed (a braking request it will not drop, or
+    # inputs that stay invalid) the press is not a departure, and a later frame must not depart on it.
+    self.release_frames = self.release_frames + 1 if self.released and standstill_like and self.model_controls_speed else 0
+    expired = self.release_frames >= RELEASE_EXPIRE_FRAMES
+    if ask.hard or inputs.lead_stopped_close or self.stop_request_frames >= ENTER_CONFIRM_FRAMES or expired:
+      self.released = self.driver_released = self.go_latched = False
       self.go_frames = 0
-    elif standstill_like and inputs.model_valid and inputs.longitudinal_valid and (driver_go or model_go):
+      self.release_frames = 0
+    elif standstill_like and (driver_go or (model_go and inputs.model_valid and inputs.longitudinal_valid)):
+      # the driver's press is latched whatever the inputs say this frame; it takes effect on a valid frame
       if not self.released:
         self.driver_released = driver_go
         self.release_stop_cleared = False
         self.release_clear_frames = 0
         self.release_seen_clear = False
       self.released = True
-    go = standstill_like and self.released
-    hold_stop = standstill_like and not go
+    go = standstill_like and self.released and (self.go_latched or (inputs.model_valid and inputs.longitudinal_valid))
+    if go:
+      self.go_latched = True
+    hold_stop = standstill_like and not go and self.stopped_latched
 
     if not reset_evidence(inputs):
       self.reset_confirmed = False

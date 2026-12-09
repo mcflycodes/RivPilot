@@ -127,6 +127,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.legacy_off = self._read_model_controls_speed()
       self.combined_speed.read_params()  # device-patch combined-speed
     self.model_switch_frame += 1
+    was_combined = self.combined_active
     self.combined_active = self.combined_speed.enabled and self.legacy_off  # device-patch combined-speed
     if self.combined_active:
       return
@@ -135,7 +136,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.combined_stop_braking = self.combined_stop_easing = False
     if refresh:
       wanted = self.legacy_off
-      if wanted != self.model_controls_speed and (reset_state or v_ego >= MODEL_SWITCH_MIN_SPEED):
+      # device-patch combined-speed: when the combined setting is switched off mid-drive the model comes back in at
+      # any speed, as the arbiter's own switching rule lets it in (controller.switch_model); only leaving it out
+      # keeps the backstop speed. With the setting never on, `was_combined` is False and this is the upstream rule.
+      if wanted != self.model_controls_speed and (reset_state or v_ego >= MODEL_SWITCH_MIN_SPEED or (wanted and was_combined)):
         self.model_controls_speed = wanted
         # ease in only while openpilot is controlling the speed; otherwise the state reset below covers it
         self.model_switch_blending = not reset_state
@@ -159,6 +163,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.model_switch_blending = switch.blending
       # the boost only acts on the model's request and is not updated while it is left out: start it from zero
       self.accel_boost.reset()
+      if switch.model_controls_speed and switch.blending and sm['modelV2'].action.desiredAcceleration < 0:
+        # A slowdown admitted while cruise was accelerating is eased in from coasting, not from the cruise
+        # acceleration being sent: the ramp to the request then takes |request| / MODEL_SWITCH_JERK, as a strict
+        # stop's does below. Easing from +1 m/s^2 added up to a second to a -1.2 m/s^2 request.
+        self.model_switch_prev_a = min(self.model_switch_prev_a, 0.)
     stop_braking = decision.stop_braking and sm['modelV2'].action.desiredAcceleration < 0
     if stop_braking and not self.combined_stop_braking and not reset_state:
       # Every new strict/confirmed firm stop starts from coasting or existing braking,

@@ -22,6 +22,9 @@ PLAN_POINTS = 33  # ModelConstants.IDX_N: a complete model plan
 GPS_SERVICE = "gpsLocationSP"  # the fused 20 Hz fix the map bridge also uses
 LEAD_STOPPED_V = 0.5  # m/s: the radar lead is standing
 LEAD_STOPPED_DISTANCE_M = 15.0  # m: close enough that a departure would be into it
+LEAD_REASON_HEADWAY_S = 2.5  # s: a lead inside this headway is a reason for the model's slowdown ...
+LEAD_REASON_MIN_DISTANCE_M = 30.0  # m: ... or inside this at low speed ...
+LEAD_REASON_CLOSING_V = 0.5  # m/s: ... or one we are closing on; a far car holding our speed is not
 ButtonType = structs.CarState.ButtonEvent.Type
 GO_BUTTONS = (ButtonType.accelCruise, ButtonType.resumeCruise)  # the resume path selfdrived uses
 
@@ -160,6 +163,24 @@ def lead_closing_speed(sm) -> float | None:
   return max(rates) if rates and math.isfinite(v_ego) else None
 
 
+def lead_is_reason(radar, v_ego: float) -> bool:
+  """A lead that explains the model slowing: closing on it, or inside LEAD_REASON_HEADWAY_S (never less than
+  LEAD_REASON_MIN_DISTANCE_M). It blocks the one-second reset that hands the speed back. A far car holding our speed
+  is not a reason, so the model's preference for a lower speed is not kept behind it indefinitely. A lead whose
+  speed is not finite counts as closing: the radar is then invalid anyway and the hand-back waits for it."""
+  for lead in (radar.leadOne, radar.leadTwo):
+    if not lead.present:
+      continue
+    gap, speed = float(lead.dRel), float(lead.vLead)
+    if not math.isfinite(gap) or gap < 0.:
+      continue
+    if gap <= max(LEAD_REASON_MIN_DISTANCE_M, LEAD_REASON_HEADWAY_S * v_ego):
+      return True
+    if not math.isfinite(speed) or speed < v_ego - LEAD_REASON_CLOSING_V:
+      return True
+  return False
+
+
 def lead_stopped_close(sm) -> bool:
   try:
     radar = sm["radarState"]
@@ -201,8 +222,7 @@ def arbiter_inputs(sm, long_active: bool, fcw: bool, evidence: Evidence, model_v
                  and abs(float(v[-1]) - tail[0]) <= .01 and float(v[-1]) < v_ego - .5)
   target = nonmodel_target if nonmodel_target is not None else float(getattr(cs, 'vCruise', 0.)) / 3.6
   try:
-    radar = sm['radarState']
-    lead_reason = any(bool(lead.present) and 0. <= float(lead.dRel) <= max(50., 5. * v_ego) for lead in (radar.leadOne, radar.leadTwo))
+    lead_reason = lead_is_reason(sm['radarState'], v_ego)
   except KeyError:
     lead_reason = False
   return ArbiterInputs(nonmodel_target=target, plan_tail_min=min(tail) if tail else 0., plan_tail_max=max(tail) if tail else 0.,

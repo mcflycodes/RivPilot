@@ -65,7 +65,7 @@ run every 20 Hz planner frame and replayed offline on the same inputs. In priori
 | Tier | Condition | Map gate | Entry |
 |---|---|---|---|
 | hard | lead MPC collision warning (this cycle's solve), or the model asks for −2.0 m/s² or harder | none | at once, not eased; every hard frame cancels any easing |
-| standstill | at or below 1.5 m/s with openpilot controlling the speed | none | at once; released as below |
+| standstill | at or below 1.5 m/s with openpilot controlling the speed | none | at once; released as below. The stop itself (the planner's shouldStop hold) is only held once actually stopped: `carState.standstill` or below 0.3 m/s. A crawl is never a forced stop |
 | strict stop | valid plan reaches a stop, shouldStop, or a kinematic stop within the plan distance | every map state and road class admits | at once, start from coast/existing braking with an 8 m/s³ soft-brake ramp |
 | ambiguous braking | braking without a demonstrably settled non-stop plan | every map state; motorway controls/confirmed-braking exceptions below | at once where admitted; mapped braking uses bounded stop entry |
 | ask | plan reaches a standstill in its 10 s horizon, drops by max(2 m/s, 25 % of speed), or asks for −0.6 m/s² or more braking | yes | after 0.15 s of asking |
@@ -75,7 +75,9 @@ Once admitted, braking authority survives road/map transitions. Hand-back above 
 requires 20 consecutive valid frames (1 s) of affirmative reset, judged against the
 plan's **own initial speed**, not the measured vehicle speed (the model often starts
 below it). Acceleration at or above −0.1 m/s² counts as cruise noise only with no strict
-stop, no lead reason and no mapped control ahead. The plan must lose no more than
+stop, no lead reason and no mapped control ahead. A lead is a reason only inside 2.5 s of
+headway (never less than 30 m) or when closing on it by more than 0.5 m/s; a far car holding
+our speed is not one, so the model's lower preference is not kept behind it. The plan must lose no more than
 0.1 m/s from its initial speed; its final two seconds must lie within
 max(0.3 m/s, 2% of initial speed), span at most 0.25 m/s and end within ±0.1 m/s².
 A forecast recovering well above its initial speed is still ambiguous, not a reset.
@@ -93,7 +95,9 @@ from min(previous acceleration, 0), irrespective of time since hand-back, includ
 a request that resumes while model authority was retained. The remaining soft braking
 is bounded at 8 m/s³ (0.4 m/s² per 20 Hz update): −1.2 takes three updates and −1.8
 five, avoiding the previous 2–2.5 m/s² one-frame step without easing through positive
-cruise acceleration. Hard braking/FCW and the independent MPC candidate remain immediate;
+cruise acceleration. An ordinary (non-strict) slowdown admitted while cruise is accelerating
+also starts its 1 m/s³ ramp from min(previous acceleration, 0): a −1.2 m/s² request is
+reached within 1.2 s of admission, never a cruise ramp later. Hard braking/FCW and the independent MPC candidate remain immediate;
 soft braking is not labeled hard. Mapped-control and confirmed motorway braking use
 the same bounded entry. The existing N2 acceleration
 ramp applies on hand-back; MPC and hard braking remain immediate. A stale
@@ -138,13 +142,15 @@ commit to driving through a newly sustained stop request. It consumes the old re
 not future stopping evidence. Hard braking/FCW/close lead still take priority immediately.
 A late mapped stop sign revokes a model release; only a driver release blocks that upgrade. Once confirmed,
 go stays latched until speed exceeds 1.5 m/s, even if the model's acceleration briefly dips.
-Invalid inputs prevent a new release and cap acceleration at zero without clearing an already
-confirmed go. Recovery ramps from the last sent acceleration using the normal 1 m/s³ switch jerk.
+A press while the model or radar is invalid is latched and takes effect on the first valid
+frame; until then acceleration stays capped at zero and the stop is held. A brief invalid frame does not clear an already
+confirmed go. A release the model does not accept within 2 s (it keeps the speed with a braking
+request, or the inputs stay invalid) lapses: the stop is held again and a fresh press is needed,
+so no press is applied later on a stale release. A press the model accepts (its request is at or
+above zero) hands the speed back at once. Recovery ramps from the last sent acceleration using the normal 1 m/s³ switch jerk.
 Resume and '+' use selfdriveStateSP's accumulated buttonsPressed/buttonsReleaseToggle, so
 100 Hz edges survive 20 Hz planner sampling. The Rivian stalk emits resume only with
-`RivianResumeEnabled`; with that setting off, use '+' or the gas. A '+' pressed while radar
-is invalid is used up: it cannot authorize go, and the driver must press again once inputs
-are valid. A press consumed as a hold release does not change the set speed or count as an
+`RivianResumeEnabled`; with that setting off, use '+' or the gas. A press consumed as a hold release does not change the set speed or count as an
 SLA speed choice. Further '+' or resume presses during the published release window
 (`go`, through 1.5 m/s) are also consumed by SLA and both set-speed decoders. Above
 that window, ordinary speed choices resume. A '+' with no hold or release pending
@@ -486,7 +492,9 @@ shapes still expose this limitation; do not interpret the clean sweep as a cure.
   `holdStop`, `modelValid`.
 - With the setting off the planner runs the upstream switching path unchanged (Legacy
   applied on its refresh frame, above 5 m/s unless nothing is controlled); the arbiter is
-  idle and nothing here is in the candidates.
+  idle and nothing here is in the candidates. Switching the combined setting off mid-drive
+  brings the model back in on that refresh frame at any speed, as the arbiter's own
+  switching rule lets it in; the held stop is dropped with it, as Autospeed has none.
 - `longitudinalPlanSP.modelSpeedOff` stays the Legacy indication; it is false in combined
   mode while cruise has the speed, so the amber tint is the combined indication.
 
@@ -511,7 +519,15 @@ this fork as a whole; the acknowledgment is in the README.
   sign the stop is released by the model's go, as Autospeed; R6 holds only for mapped signs.
 - The model's go at a standstill depends on the model; with a lead ahead the lead MPC
   takes over after the go, which pulls away more firmly than the model.
-- At or below 1.5 m/s an unreleased stop forces shouldStop, which may hold earlier than the recorded truck stopped. Crawl and pull-away feel require a road check.
+- The stop hold (the planner's shouldStop candidate) engages only once the truck has actually
+  stopped: `carState.standstill` or below 0.3 m/s. A crawl at or below 1.5 m/s behind a creeping
+  lead, the last metres of a stop approach, or a dip after a released sign is never a forced stop
+  (the model, the lead MPC and cruise decide it, as with Autospeed). The same rule means a model
+  that rolls through a mapped stop sign at crawl speed without dropping below 0.3 m/s is not
+  converted into a full stop; the sign hold needs the truck to have stopped. Crawl and pull-away
+  feel require a road check.
+- A '+' or resume press the model does not accept within 2 s lapses, and the press looks dead
+  for those 2 s; the gas always overrides.
 - Cached CLEAR can persist up to 2 s through UNKNOWN results other than missing coverage; missing coverage invalidates it immediately.
 - The lookup thread shares the planner process; a slow database read delays nothing on
   the control path (the evidence is just stale, then unknown) but does take CPU.
@@ -525,8 +541,11 @@ Round 12 adds ideal-vehicle closed-loop tests through the real planner and SubMa
 with a deterministic MPC solver and isolated unrelated cap controllers. These complement
 archive authority/exposure masks; neither predicts the model's response at a different
 vehicle speed. No road validation has been performed. Driver attention is required at
-every intersection. Soft crawl stop handling at 1.5 m/s (NB5) and ordinary non-hard
-entry easing (NB6) are unchanged; only hard braking/FCW bypass that easing.
+every intersection. The audit fixes removed the 1.5 m/s crawl hold (NB5): the hold now
+engages once stopped. Ordinary non-hard entry easing (NB6) keeps its 1 m/s³ ramp but starts
+it from coasting; only hard braking/FCW bypass that easing. `test_combined_audit.py` pins
+these cases closed loop and `test_combined_off_trace.py` pins OFF to the upstream planner
+over a seeded 4000-frame drive.
 
 
 ### Closing-lead acceleration guard (combined ON only)
