@@ -113,6 +113,9 @@ class Rig:
     stock_bound = float(np.clip(min(stock_model, stock_cruise, mpc_a), ACCEL_MIN, ACCEL_MAX))
     if self.p.combined_active and closing_lead(self.sm):
       assert a <= stock_bound + 1e-6
+      if previous_output > 0. and a < previous_output - DT - 1e-6:
+        # A faster-than-comfort entry is permitted only when stock itself requires it.
+        assert stock_bound < previous_output - DT + 1e-6
     pub = custom.LongitudinalPlanSP.new_message()
     self.p.combined_speed.publish(pub.combinedSpeed)
     assert pub.combinedSpeed.modelControls == self.p.model_controls_speed
@@ -120,7 +123,8 @@ class Rig:
     row = {'t': self.t, 'v': self.speed, 'a': a, 'x': self.distance, 'gap': gap, 'lead_v': lead_v, 'closing': closing,
                'ttc': gap / closing if gap is not None and closing > 1e-6 else None,
                'fcw': bool(self.p.fcw), 'guard': self.p.combined_lead_guard_remaining > 1e-6,
-               'off_same_state': stock_bound, 'envelope': closing_lead(self.sm), 'source': str(self.p.mpc.source), 'lead_tau': self.lead_tau,
+               'off_same_state': stock_bound, 'previous_a': previous_output,
+               'envelope': closing_lead(self.sm), 'source': str(self.p.mpc.source), 'lead_tau': self.lead_tau,
                'model': bool(self.p.model_controls_speed), 'mpc_a': mpc_a,
                'stop': bool(self.p.output_should_stop), 'reason': str(pub.combinedSpeed.reason), 'solve_s': float(self.p.mpc.solve_time)}
     applied = a if not self.lag else self.accel + DT / self.lag * (a - self.accel)
@@ -345,6 +349,10 @@ def test_native_edge_cases(scenario):
   assert min(r['physical_gap'] for r in runs['ON']) >= min(r['physical_gap'] for r in runs['OFF']) - .001
   # Late stationary detection and severe braking can be physically unavoidable
   # at the stock -3.5 m/s² limit: retain contact/FCW evidence, never call that safe.
+  if scenario == 'lead_two':
+    assert all(r['model'] for r in runs['ON'][2:])
+    assert runs['ON'][-1]['gap'] >= runs['OFF'][-1]['gap'] - .001
+    assert runs['ON'][0]['source'] == '2'  # cereal lead1 (radar track two), not e2e
   if scenario in ('stationary', 'hard_brake'):
     assert on['fcw'] and off['fcw']
   else:
