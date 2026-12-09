@@ -20,7 +20,8 @@ from openpilot.common.swaglog import cloudlog
 
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP, LongitudinalPlanSource as TargetSource
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import HANDBACK_MIN_SPEED  # device-patch combined-speed
-from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.controller import CombinedSpeedControl, service_ok, switch_model  # device-patch combined-speed
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.controller import (CombinedSpeedControl, closing_lead, service_ok,
+                                                                                switch_model)  # device-patch combined-speed
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
@@ -284,6 +285,16 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
         self.model_switch_blending = eased_e2e != output_a_target_e2e
         output_a_target_e2e = eased_e2e
       candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
+    if self.combined_active and closing_lead(sm):
+      # Same-input OFF bound: stock selects min(MPC, cruise, boosted model).
+      # Boost is nonnegative; the unboosted model+curve candidate is therefore
+      # no greater than stock's model candidate, even with different boost history.
+      # ON's cruise limits are no higher than OFF's. Retain both other candidates
+      # and bypass model admission/easing for this bound. Zero also forbids throttle
+      # while closing, including when every stock candidate requests acceleration.
+      raw_model = sm['modelV2'].action.desiredAcceleration + curve_offset
+      bound = min(raw_model, 0.) if math.isfinite(raw_model) else 0.
+      candidates.append((bound, LongitudinalPlanSource.e2e, output_should_stop_e2e))
     if self.hold_stop:
       # device-patch combined-speed: a held stop (mapped stop sign until the driver goes, stopped lead close ahead)
       # stays whoever has the speed, so a hand-back to cruise cannot set off

@@ -124,6 +124,30 @@ class DriverIntent:
     return go or bool((int(state.buttonsPressed) | releases) & mask)
 
 
+def closing_lead(sm, *, near: bool = False) -> bool:
+  """Both radar tracks; admission uses a noise margin, the final brake bound does not.
+
+  0.1 m/s rejects near-equal-speed jitter for authority admission. Ten seconds TTC
+  covers the model horizon; three seconds headway also covers close, slowly closing
+  traffic. Outside that envelope the final brake bound still applies.
+  """
+  try:
+    radar = sm['radarState']
+    v_ego = float(sm['carState'].vEgo)
+  except KeyError:
+    return False
+  if not math.isfinite(v_ego):
+    return False
+  for lead in (radar.leadOne, radar.leadTwo):
+    gap, speed = float(lead.dRel), float(lead.vLead)
+    if not lead.present or not math.isfinite(gap) or not math.isfinite(speed) or gap < 0. or speed < 0.:
+      continue
+    closing = v_ego - speed
+    if closing > (.1 if near else 0.) and (not near or gap < 10. * closing or gap < 3. * v_ego):
+      return True
+  return False
+
+
 def lead_stopped_close(sm) -> bool:
   try:
     lead = sm["radarState"].leadOne
@@ -166,7 +190,8 @@ def arbiter_inputs(sm, long_active: bool, fcw: bool, evidence: Evidence, model_v
   except KeyError:
     lead_reason = False
   return ArbiterInputs(nonmodel_target=target, plan_tail_min=min(tail) if tail else 0., plan_tail_max=max(tail) if tail else 0.,
-                       lead_reason=lead_reason, v_ego=v_ego, long_active=long_active, model_accel=accel, model_should_stop=bool(md.action.shouldStop),
+                       closing_lead=radar_ok(sm) and closing_lead(sm, near=True), lead_reason=lead_reason,
+                       v_ego=v_ego, long_active=long_active, model_accel=accel, model_should_stop=bool(md.action.shouldStop),
                        plan_x_end=plan_x_end, plan_v_min=plan_v_min, plan_valid=plan_valid, fcw=fcw,
                        map_evidence=evidence.kind, motorway=evidence.highway == "motorway", standstill=bool(cs.standstill), model_valid=model_valid,
                        longitudinal_valid=longitudinal_valid and radar_ok(sm) and plan_valid and action_valid,

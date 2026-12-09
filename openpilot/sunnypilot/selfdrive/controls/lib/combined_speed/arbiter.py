@@ -121,6 +121,7 @@ class ArbiterInputs:
   nonmodel_target: float = 0.
   plan_tail_min: float = 0.
   plan_tail_max: float = 0.
+  closing_lead: bool = False  # valid radar closing in the TTC/headway admission envelope
   lead_reason: bool = False
   plan_settled: bool = False  # demonstrably settles at a lower positive speed, computed from the whole plan tail
   plan_v_start: float = 0.0  # model-relative speed baseline; vEgo and model velocity can be biased
@@ -285,6 +286,7 @@ class SpeedArbiter:
     moderate_brake = inputs.model_valid and inputs.plan_valid and inputs.model_accel <= MODEL_BRAKE_ACCEL
     self.motorway_moderate_frames = self.motorway_moderate_frames + 1 if moderate_brake else 0
     sustained_brake = self.motorway_brake_frames >= MOTORWAY_BRAKE_FRAMES or self.motorway_moderate_frames >= MOTORWAY_MODERATE_FRAMES
+    lead_braking = inputs.motorway and inputs.closing_lead and inputs.model_valid and inputs.model_accel < 0.
     standstill_like = inputs.standstill or inputs.v_ego <= CREEP_V
 
     # Hold kind and positive go are latched independently. A brief invalid frame inhibits acceleration
@@ -338,9 +340,9 @@ class SpeedArbiter:
     stopping = stop_bound(inputs) and not self.reset_confirmed
     allowed = map_allows(inputs.map_evidence) or stopping
     # W limits NEW admissions only. Existing braking authority survives every road/map transition.
-    if inputs.motorway and inputs.map_evidence is not MapEvidence.CONTROL_AHEAD and not strict_stop_bound(inputs) and not sustained_brake:
+    if inputs.motorway and inputs.map_evidence is not MapEvidence.CONTROL_AHEAD and not strict_stop_bound(inputs) and not sustained_brake and not lead_braking:
       allowed = False
-    elif inputs.motorway and sustained_brake:
+    elif inputs.motorway and (sustained_brake or lead_braking):
       allowed = True
     request = (ask.any or stopping) and (ask.hard or not self.reset_confirmed)
     unmapped_stop = inputs.map_evidence in (MapEvidence.CLEAR, MapEvidence.EXCLUDED) and strict_stop_bound(inputs) and allowed
@@ -373,6 +375,8 @@ class SpeedArbiter:
         self._enter(ask.reason)
       elif standstill_like and not go:
         self._enter(Reason.STANDSTILL)
+      elif lead_braking:
+        self._enter(Reason.BRAKING)  # closing radar lead: never wait for motorway confirmation
       elif not go and inputs.motorway and sustained_brake:
         self._enter(ask.reason)
       elif not go and stopping and allowed:
@@ -385,7 +389,7 @@ class SpeedArbiter:
         self.enter_frames = 0
 
     suppressed = request and not ask.hard and not allowed and not standstill_like and not self.model_controls_speed
-    return ArbiterOutput(self.model_controls_speed, self.reason, hard=ask.hard, go=go, asking=request, suppressed=suppressed,
+    return ArbiterOutput(self.model_controls_speed, self.reason, hard=ask.hard or lead_braking, go=go, asking=request, suppressed=suppressed,
                          hold=self.hold, hold_stop=hold_stop,
                          stop_braking=self.model_controls_speed and (strict_stop_bound(inputs) or (inputs.motorway and sustained_brake)
                                                                     or inputs.map_evidence is MapEvidence.CONTROL_AHEAD))

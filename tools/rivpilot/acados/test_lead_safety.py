@@ -188,10 +188,9 @@ def test_lead_comparison(scenario):
   assert on['brake_time'] <= .5
   if scenario in ('queue', 'signal'):
     assert on['stop_distance'] is not None
-  # The initial motorway gate refuses the request; sustained -1.2 is admitted after
-  # three frames in r14. Do not mislabel this as an indefinitely refused request.
-  if scenario != 'signal':
-    assert not runs['ON'][0]['model']
+  # Closing radar now admits the model on frame zero; safety limits above are unchanged.
+  assert runs['ON'][0]['model']
+  assert runs['ON'][0]['a'] <= -1.2
   for row in runs['ON']:
     assert row['a'] <= max(-3.5, row['mpc_a']) + 1e-6
 
