@@ -149,7 +149,7 @@ SLA speed choice. Further '+' or resume presses during the published release win
 (`go`, through 1.5 m/s) are also consumed by SLA and both set-speed decoders. Above
 that window, ordinary speed choices resume. A '+' with no hold or release pending
 retains its ordinary speed-choice behavior.
-Gas behaviour is unchanged: lifting off the gas below 1.5 m/s at a sign re-holds. Otherwise, release is blocked while a lead stands within 15 m (`radarState.leadOne`). The hold is
+Gas behaviour is unchanged: lifting off the gas below 1.5 m/s at a sign re-holds. Otherwise, release is blocked while a lead stands within 15 m (`radarState.leadOne` or `leadTwo`). The hold is
 decided from the evidence at the standstill; a sign recognised a lookup period after the
 stop upgrades the hold, never the other way. Disengaging clears it.
 
@@ -542,7 +542,7 @@ TTC or two seconds headway adds `min(unboosted model + curve, 0)` to acceleratio
 selection. The margin rejects relative-speed noise; 15 seconds covers the native
 8-second closing case before the MPC brakes; two-second headway covers close
 slower traffic without the former three-second authority admission. It retains
-the guard for 0.75 seconds after the last qualifying track, including dropouts,
+the guard until closing is at most 0.1 m/s for 0.75 seconds, including dropouts,
 and eases positive acceleration on release using the existing recovery ramp.
 Disengaging or disabling combined clears the timer. Invalid radar retains the
 existing degraded-input acceleration inhibition; it cannot enable acceleration.
@@ -553,3 +553,28 @@ candidate while the guard is active. MPC and cruise remain in the minimum. This
 is a scoped command bound, not a universal ON/OFF trajectory equivalence claim.
 Outside the envelope and its expiry, ordinary combined cruise resumes; equal-speed
 or remote slowly closing leads do not trigger the guard.
+
+
+### Settling and guard release
+
+Guard entry remains >0.3 m/s closing in the existing TTC/headway envelope.
+An active guard stays active while either track closes >0.1 m/s; exit needs
+0.75 s continuously at or below 0.1 m/s, or without a usable track. In the
+0.1–0.3 m/s band, braking tapers toward 0.15 m/s closing at no more than
+1 m/s³ upward jerk. The 0.15 target sits inside the hysteresis band, avoiding
+repeated release/re-entry as speed quantization crosses the 0.1 threshold.
+This shoulder is outside the original entry envelope; inside that envelope,
+the same-state OFF command is always an upper bound.
+
+Entry from positive acceleration requests a 1 m/s³ downward ramp, but OFF
+wins if it requires more braking. The stock model candidate is previewed on
+copied boost-filter state before that state's normal update. Thus a positive
+entry can persist only when OFF also permits it; a negative stock request
+may require an immediate step. MPC braking is never eased.
+
+The release ramp tapers braking as well as acceleration: for example, going
+from −1.2 to zero at 1 m/s³ takes 1.2 s and loses about 0.72 m/s (1.6 mph)
+relative to zero acceleration. This does not retain model authority.
+Both radar tracks now block reset/departure consistently. A guard-winning
+candidate retains the MPC radar-lead source when available, keeping the
+lead display on radar rather than switching it to model leads.

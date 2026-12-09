@@ -7,6 +7,13 @@
     "(path:line). A new entry needs the repository owner's approval."
   ],
   "patch_tests": [
+    "tools/rivpilot/tests/test_guard_r3.py::test_settling_closed_loop",
+    "tools/rivpilot/tests/test_guard_r3.py::test_rate_hysteresis[leadOne]",
+    "tools/rivpilot/tests/test_guard_r3.py::test_rate_hysteresis[leadTwo]",
+    "tools/rivpilot/tests/test_guard_r3.py::test_entry_comfort_yields_to_stock[-0.15--0.15]",
+    "tools/rivpilot/tests/test_guard_r3.py::test_entry_comfort_yields_to_stock[0.5-0.45]",
+    "tools/rivpilot/tests/test_guard_r3.py::test_both_tracks_block_reset_and_stopped_departure[leadOne]",
+    "tools/rivpilot/tests/test_guard_r3.py::test_both_tracks_block_reset_and_stopped_departure[leadTwo]",
     "tools/rivpilot/tests/test_combined_lead_bound.py::test_closing_lead_brakes_first_frame_without_authority[-1.2-leadOne]",
     "tools/rivpilot/tests/test_combined_lead_bound.py::test_closing_lead_brakes_first_frame_without_authority[-1.2-leadTwo]",
     "tools/rivpilot/tests/test_combined_lead_bound.py::test_closing_lead_brakes_first_frame_without_authority[-0.2-leadOne]",

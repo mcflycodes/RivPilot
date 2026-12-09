@@ -4,6 +4,7 @@ This deliberately runs separately from the compiler-free suite. Only Params, map
 lookup, socket transport and unrelated SP cap controllers are isolated. The default
 plant is ideal; one case adds actuator lag. These are planner regressions, not road validation.
 """
+from copy import deepcopy
 import gzip
 import hashlib
 import json
@@ -18,10 +19,10 @@ from tools.rivpilot.tests import host_env
 # Fail collection, never skip or install a substitute, if the native solver is absent.
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib import acados_ocp_solver_pyx as native
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc
-from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner, CONTROL_N_T_IDX
+from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner, CONTROL_N_T_IDX, get_cruise_accel, ACCEL_MAX, ACCEL_MIN, A_CRUISE_MIN
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP, LongitudinalPlanSource
-from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.controller import CombinedSpeedControl
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.controller import CombinedSpeedControl, closing_lead
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.map_corroboration import MapCorroboration, Evidence
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import MapEvidence
 from openpilot.cereal import messaging, custom
@@ -64,6 +65,7 @@ class Rig:
       kind=self.evidence, control_kind='signal' if self.evidence == MapEvidence.CONTROL_AHEAD else '', distance_m=150.,
       applies=True, mono_time=self.t, status='', horizon_m=400., highway=self.road)
     self.speed, self.accel, self.distance = speed, 0., 0.
+    self.lead_tau = 1.5
 
   def step(self, raw=0., gap=None, lead_v=0., lead_a=0., stop_plan=False, recorded=None, track='leadOne', radar_valid=True):
     self.t += DT
@@ -84,7 +86,9 @@ class Rig:
     lead = getattr(self.source['radarState'], track)
     lead.present = gap is not None
     lead.dRel, lead.vLead, lead.vRel = gap or 0., lead_v, lead_v - self.speed
-    lead.aLeadK, lead.aLeadTau, lead.modelProb = lead_a, 1.5, 1.
+    # radard Track.update: first-order tau filter, rc=.45 s, DT=.05 s.
+    self.lead_tau = 1.5 if abs(lead_a) < .5 else .9 * self.lead_tau
+    lead.aLeadK, lead.aLeadTau, lead.modelProb = lead_a, self.lead_tau, 1.
     # Consistent model/radar acceleration, with confidence enabling the real FCW path.
     for ml in md.leadsV3:
       ml.a = [lead_a] * 6
@@ -95,18 +99,33 @@ class Rig:
       event.valid, event.logMonoTime = s != 'radarState' or radar_valid, int(self.t * 1e9)
       events.append(event.as_reader())
     self.sm.update_msgs(self.t, events)
+    boost, curve = deepcopy(self.p.accel_boost), deepcopy(self.p.curve_speed)
+    previous_cruise, previous_output = self.p.a_cruise, self.p.output_a_target
     self.p.update(self.sm)
     assert self.p.combined_mpc_valid
     a = float(self.p.output_a_target)
     assert np.isfinite(a)
     mpc_a = float(get_accel_from_plan(self.p.v_desired_trajectory, self.p.a_desired_trajectory, CONTROL_N_T_IDX, action_t=.4))
+    curve_offset = curve.update(self.sm['modelV2'], self.sm['vehicleParameters'].roll)
+    stock_model = boost.update(self.sm, self.sm['modelV2'].action.desiredAcceleration + curve_offset, curve_offset)
+    stock_cruise = get_cruise_accel(self.sm['carState'].vCruise / 3.6, self.sm['carState'].vEgo,
+                                   previous_cruise, previous_output, DT, ACCEL_MAX, A_CRUISE_MIN)
+    stock_bound = float(np.clip(min(stock_model, stock_cruise, mpc_a), ACCEL_MIN, ACCEL_MAX))
+    if self.p.combined_active and closing_lead(self.sm):
+      assert a <= stock_bound + 1e-6
+      if previous_output > 0. and a < previous_output - DT - 1e-6:
+        # A faster-than-comfort entry is permitted only when stock itself requires it.
+        assert stock_bound < previous_output - DT + 1e-6
     pub = custom.LongitudinalPlanSP.new_message()
     self.p.combined_speed.publish(pub.combinedSpeed)
     assert pub.combinedSpeed.modelControls == self.p.model_controls_speed
     closing = self.speed - lead_v
     row = {'t': self.t, 'v': self.speed, 'a': a, 'x': self.distance, 'gap': gap, 'lead_v': lead_v, 'closing': closing,
                'ttc': gap / closing if gap is not None and closing > 1e-6 else None,
-               'fcw': bool(self.p.fcw), 'model': bool(self.p.model_controls_speed), 'mpc_a': mpc_a,
+               'fcw': bool(self.p.fcw), 'guard': self.p.combined_lead_guard_remaining > 1e-6,
+               'off_same_state': stock_bound, 'previous_a': previous_output,
+               'envelope': closing_lead(self.sm), 'source': str(self.p.mpc.source), 'lead_tau': self.lead_tau,
+               'model': bool(self.p.model_controls_speed), 'mpc_a': mpc_a,
                'stop': bool(self.p.output_should_stop), 'reason': str(pub.combinedSpeed.reason), 'solve_s': float(self.p.mpc.solve_time)}
     applied = a if not self.lag else self.accel + DT / self.lag * (a - self.accel)
     row['applied_a'] = applied
@@ -139,7 +158,11 @@ def summary(rows):
   phase = [r['ttc'] for r in rows[10:] if r['ttc'] is not None and r['closing'] > .3]
   stopped = next((r for r in rows if r['v'] < .01), None)
   after_lead = [r for r in rows if 'after_lead_event_s' in r]
-  return {'min_gap': min(gaps) if gaps else None, 'min_ttc': min(ttcs) if ttcs else None,
+  signs = [np.sign(r['a']) for r in rows if abs(r['a']) > .01]
+  return {'accel_sign_changes': sum(bool(a != b) for a, b in zip(signs, signs[1:], strict=False)),
+              'guard_toggles': sum(a['guard'] != b['guard'] for a, b in zip(rows, rows[1:], strict=False)),
+              'peak_step': max((abs(a['a'] - b['a']) for a, b in zip(rows, rows[1:], strict=False)), default=0.),
+              'min_gap': min(gaps) if gaps else None, 'min_ttc': min(ttcs) if ttcs else None,
               'closing_phase_ttc': min(phase) if phase else None,
               'peak_decel': -min(r['a'] for r in rows), 'fcw': any(r['fcw'] for r in rows),
               'stop_distance': stopped['x'] if stopped else None, 'end_mph': rows[-1]['v'] / MPH,
@@ -326,9 +349,81 @@ def test_native_edge_cases(scenario):
   assert min(r['physical_gap'] for r in runs['ON']) >= min(r['physical_gap'] for r in runs['OFF']) - .001
   # Late stationary detection and severe braking can be physically unavoidable
   # at the stock -3.5 m/s² limit: retain contact/FCW evidence, never call that safe.
+  if scenario == 'lead_two':
+    assert all(r['model'] for r in runs['ON'][2:])
+    assert runs['ON'][-1]['gap'] >= runs['OFF'][-1]['gap'] - .001
+    assert runs['ON'][0]['source'] == '2'  # cereal lead1 (radar track two), not e2e
   if scenario in ('stationary', 'hard_brake'):
     assert on['fcw'] and off['fcw']
   else:
     assert on['min_gap'] >= 5.
   for row in runs['ON']:
     assert row['a'] <= max(-3.5, row['mpc_a']) + 1e-6
+
+
+@pytest.mark.parametrize('delta', [.5, 1.])
+@pytest.mark.parametrize('headway', [1.6, 2.])
+def test_native_guard_settling(delta, headway):
+  runs = {}
+  for enabled in (False, True):
+    with pytest.MonkeyPatch.context() as patch:
+      r = Rig(patch, enabled)
+      lead_v, lead_x = 29. - delta, 29. * headway
+      rows = []
+      for _ in range(1200):
+        rows.append(r.step(-.15, lead_x - r.distance, lead_v))
+        lead_x += lead_v * DT
+      runs['ON' if enabled else 'OFF'] = rows
+  stats = save(f'settling_{delta}_{headway}', runs)
+  assert stats['ON']['guard_toggles'] <= 2
+  assert stats['ON']['accel_sign_changes'] <= stats['OFF']['accel_sign_changes'] + 2
+  assert stats['ON']['min_gap'] >= 5.
+  assert stats['ON']['min_ttc'] >= 2.
+  assert not stats['ON']['fcw']
+  assert not any(r['model'] for r in runs['ON'])
+
+
+@pytest.mark.parametrize('missing', [10, 15, 16, 30])
+@pytest.mark.parametrize('raw', [-.3, -.5])
+def test_native_guard_only_dropout(missing, raw):
+  runs = {}
+  for enabled in (False, True):
+    with pytest.MonkeyPatch.context() as patch:
+      r = Rig(patch, enabled)
+      lead_v, lead_x = 27., 50.
+      rows = []
+      for n in range(400):
+        gap = lead_x - r.distance
+        row = r.step(raw if r.speed > lead_v else 0., gap if not 20 <= n < 20 + missing else None, lead_v)
+        row['physical_gap'] = gap
+        rows.append(row)
+        lead_x += lead_v * DT
+      runs['ON' if enabled else 'OFF'] = rows
+  stats = save(f'guard_dropout_{missing}_{abs(raw)}', runs)
+  assert not any(r['model'] for r in runs['ON'])
+  assert all(r['guard'] for r in runs['ON'][20:34]) if missing >= 15 else all(r['guard'] for r in runs['ON'][20:30])
+  if missing >= 16:
+    assert not runs['ON'][35]['guard']
+  assert min(r['physical_gap'] for r in runs['ON']) >= 5.
+  assert stats['ON']['min_ttc'] >= 2.
+  assert not stats['ON']['fcw']
+
+
+@pytest.mark.parametrize('ttc', [16., 20.])
+def test_native_lead_outside_entry_envelope(ttc):
+  runs = {}
+  for enabled in (False, True):
+    with pytest.MonkeyPatch.context() as patch:
+      r = Rig(patch, enabled, speed=25.)
+      lead_v, lead_x = 21., 4. * ttc
+      rows = []
+      for _ in range(800):
+        rows.append(r.step(-.4 if r.speed > lead_v else 0., lead_x - r.distance, lead_v))
+        lead_x += lead_v * DT
+      runs['ON' if enabled else 'OFF'] = rows
+  stats = save(f'outside_envelope_{ttc}', runs)
+  assert not runs['ON'][0]['guard']
+  assert any(r['guard'] for r in runs['ON'])
+  assert stats['ON']['min_gap'] >= 5.
+  assert stats['ON']['min_ttc'] >= 2.
+  assert not stats['ON']['fcw']
