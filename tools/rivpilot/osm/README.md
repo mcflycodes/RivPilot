@@ -86,3 +86,101 @@ uv run --no-project --python 3.12 --with osmium --with pytest python -m pytest -
 uv run --no-project --python 3.12 --with ruff ruff check tools/rivpilot/osm
 uv run --no-project --python 3.12 python -m tools.rivpilot.osm.benchmark ../archive/osm/*.sqlite3
 ```
+
+## Optional junction evidence (phase 1)
+
+New builds keep the existing schema-6 control/tile format and add an independent
+extension, `metadata.junction_version = 1`. Old schema-6 maps still open normally.
+Existing `lookup()`, `lookup_across()` and combined-speed map classification are
+unchanged. No planner, controller, arbiter or gate consumes this extension yet.
+
+```python
+# Reuse the ControlMap connection. Position must already be matched uniquely.
+result = controls.next_junctions(way_id, along_m, forward=True, distance_m=600)
+for junction in result.junctions:
+  inspect(junction.distance_m, junction.known_priority, junction.has_control)
+```
+
+`along_m` is cumulative polyline distance from the way's first OSM node, even when
+traveling backward. Positions use the compiler's `local_xy` segment lengths.
+The API requires this position from its caller; it does not perform a new GPS
+match or expose a safe route continuation. Results are ordered by travel distance,
+including the current position and the horizon endpoint. Each junction also has
+its OSM node ID, coordinates, along-way distance and a list of cross approaches.
+Each approach records way ID, highway class, travel direction toward the junction,
+whether that arrival is legally incoming, whether a control applies, and control
+node/kind/applicability triples. Applicability `None` is unresolved evidence.
+
+`complete=False` means unknown: missing/unsupported extension, missing way,
+invalid position/direction/horizon, incomplete geometry, circular way, or a horizon
+that runs off the current way. A partial query can return junctions, but cannot
+prove clear. In particular, an empty legacy result is **never clear**. `clear`
+only means complete *junction* evidence with priority and no associated control at
+every returned junction. It says nothing about controls elsewhere on the road,
+map matching, freshness, leads or permission to release model authority. Phase 2
+must combine this with existing control evidence, require unambiguous matching,
+and handle way boundaries conservatively. This API never wraps a ring or assumes
+that a similarly named way continues the route.
+
+### Topology and priority rules
+
+A junction has at least three distinct neighboring nodes on the following road
+classes: `motorway`, `trunk`, `primary`, `secondary`, `tertiary`, `unclassified`,
+`residential`, `living_street`, and all five corresponding `*_link` classes
+(motorway through tertiary). Service roads of every subtype, including driveways
+and parking aisles, plus `track`, unspecified `road`, `busway`, footways, cycleways,
+paths and other non-motor roads do not establish a junction. Access filtering and
+oneway masks are inherited from the existing drivable-way extractor. Crossing
+coordinates without a shared OSM node do not establish connectivity.
+
+Every other connected qualifying way contributes its branches, with separate
+records for the two approaches of a through road. A same-name continuation at a
+real junction is retained conservatively as an additional cross approach; names
+alone never erase branches. Ordinary degree-two way splits are not junctions.
+Self-intersections remain unknown. Links and dual carriageway connectors are
+retained, even if names match. A sign before the first carriageway cannot prove
+priority at the second: approach search stops at the first upstream intersection.
+
+For priority, **every legally incoming cross branch** must have a stop or give-way
+within 60 m of the junction along its approach, and our arrival must have no
+associated control. There must be at least one incoming cross branch. Compiler
+search can cross an unambiguous degree-two way split, with direction interpreted
+in each segment's own OSM order. Explicit `direction`, `stop:direction`,
+`give_way:direction` and `traffic_signals:direction` are honored; contradictory,
+compass and unsupported values cannot prove priority. A directional sign shared
+by inconsistently ordered ways is unresolved. Untagged approach signs infer
+arrival only when the junction is uniquely nearer than another junction, with a
+15 m margin; ambiguous topology cannot establish that inference.
+
+A sign on the shared junction node is unresolved for priority and blocks release
+in either direction. A signal on an applicable or unresolved incoming approach
+also blocks priority, including a signal on a cross road. `has_control` is
+conservative: shared control, any such signal, or a possible control on our
+arrival within 60 m. A legally opposing tag is excluded. `junction=roundabout`
+and `junction=circular` ways, and their entries, never establish known priority.
+No turn-restriction, lane, signal phase or physical right-of-way claim is made.
+Missing tags yield unknown priority; they do not establish priority by road class.
+
+### Storage and cost
+
+`junction_way` has one primary-key row per retained way (length, legal directions,
+geometry completeness, circular flag). `junction` has primary key `(way, along)`
+and contains precomputed directional priority/control flags and JSON cross-road
+evidence. Both directions use an indexed range query, **O(log N + K)** for K
+returned junctions; no per-frame road-graph walk or full-way scan occurs. SQLite's
+existing 2 MiB page cache is reused; no unbounded decoded-way cache is added.
+The compiler alone performs approach walks. Compilation publishes both tables and
+the extension version atomically with the existing map.
+
+```bash
+uv run --no-sync python -m tools.rivpilot.osm.junction_benchmark /path/to/map.sqlite3
+```
+
+This reports occupied extension pages, total file bytes and host lookup latency.
+Measure the actual ARM process before planner integration. A host measurement or
+an assumed slowdown factor is not an on-device timing guarantee, particularly
+for cold storage and scheduler delays. Existing map corroboration runs on a worker
+thread; phase 1 does not move any map work into the 20 Hz planner.
+
+See [phase-1 validation](JUNCTION_VALIDATION.md) for tests, archive coverage,
+size growth, timing and the service-road difference from the prototype.
