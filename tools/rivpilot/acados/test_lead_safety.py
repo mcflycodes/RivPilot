@@ -521,9 +521,15 @@ def test_native_admission_ramp_starts_from_coasting():
     save('admission_ramp', {'ON': rows})
   admitted = next(i for i, row in enumerate(rows) if row['model'])
   assert 40 <= admitted <= 40 + 3
-  assert rows[admitted]['a'] <= 0.
+  pre = rows[admitted - 1]['a']
+  # positive cruise acceleration is brought to coasting at COMBINED_STOP_JERK, then the request is reached at
+  # MODEL_SWITCH_JERK; the pre-admission frame is part of the bound (no one-frame snap to coasting)
+  assert rows[admitted]['a'] <= max(0., pre - planner.COMBINED_STOP_JERK * DT) + 1e-6
   reached = next(i for i, row in enumerate(rows) if row['a'] <= -1.2 + .02)
-  assert reached <= admitted + round(1.2 / (planner.MODEL_SWITCH_JERK * DT)) + 1
+  assert reached <= admitted + int(np.ceil(pre / (planner.COMBINED_STOP_JERK * DT))) + round(1.2 / (planner.MODEL_SWITCH_JERK * DT)) + 1
+  for before, after in zip(rows[admitted - 1:reached], rows[admitted:reached + 1], strict=False):
+    limit = planner.COMBINED_STOP_JERK if before['a'] > 0. else planner.MODEL_SWITCH_JERK
+    assert after['a'] >= before['a'] - limit * DT - 1e-6
 
 
 def test_native_shadow_off_filter_history():

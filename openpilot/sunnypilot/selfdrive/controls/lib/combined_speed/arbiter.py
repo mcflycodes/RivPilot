@@ -18,7 +18,10 @@ Decision, in priority order:
   2. standstill: at or below CREEP_V with openpilot controlling the speed, the model is in (it does the stop hold).
      The stop itself is only held (`hold_stop`, the planner's shouldStop candidate) once the truck has actually
      stopped: carState.standstill, or below STOPPED_V. A crawl at or below CREEP_V (a queue, a creeping lead) is
-     never turned into a forced stop; the model, the lead MPC and cruise decide it as they would with Autospeed.
+     never turned into a forced stop; the model, the lead MPC and cruise decide it as they would with Autospeed. The
+     one exception is an unreleased mapped stop sign still ahead inside its window: that stop is held at any crawl
+     speed, so the sign cannot be rolled through. Once the driver has released it, a dip past it is not held again
+     while that sign stays in the window.
      What releases the stop depends on what the map says the stop is (R7):
        - a mapped stop sign (SIGN_KINDS within HOLD_CONTROL_DISTANCE_M): held until a positive driver action, a
          resume/accelerate press or the gas (R6). The model's go signal never releases it, and neither does a
@@ -83,6 +86,7 @@ SIGN_KINDS = frozenset({"stop", "all_way_stop"})  # R6: never proceed on its own
 LIGHT_KINDS = frozenset({"signal", "signalized_crossing", "flashing", "ramp_meter", "level_crossing", "emergency", "other_signal"})  # R5
 HOLD_CONTROL_DISTANCE_M = 30.0  # a standstill this close before a mapped control, or just past it, is a stop at that control
 PASSED_CONTROL_DISTANCE_M = 15.0  # tools/rivpilot/osm/lookup.py RETAIN_BEHIND_M: a control passed within this is still reported
+NEW_CONTROL_JUMP_M = 5.0  # the distance to the mapped control rising by more than this between frames means a new control
 
 
 class MapEvidence(Enum):
@@ -278,6 +282,8 @@ class SpeedArbiter:
     self.released = False  # confirmed go; hard/FCW/close lead, confirmed soft stop or a late sign can revoke it
     self.stopped_latched = False  # the truck has actually stopped (standstill or below STOPPED_V) since it last crept above CREEP_V
     self.go_latched = False  # a go has been output on a valid frame; a brief invalid frame then does not withdraw it
+    self.sign_released = False  # the driver released the mapped sign now in the window: no crawl hold on a later dip at it
+    self.control_distance_prev = float('inf')  # last frame's distance to the mapped control, to notice a new one
     self.release_frames = 0  # frames the model has kept the speed since a release, towards RELEASE_EXPIRE_FRAMES
 
   def reset(self) -> None:
@@ -305,6 +311,14 @@ class SpeedArbiter:
       self.stopped_latched = True
     elif not standstill_like:
       self.stopped_latched = False
+
+    # The driver's release of a mapped sign is remembered while that sign stays in its window: a creep past it that
+    # dips (P18) is not held again even if the sign's mapped position reads a few metres ahead. A new control (the
+    # distance jumps up) or leaving the window forgets it.
+    in_window = inputs.map_evidence is MapEvidence.CONTROL_AHEAD and -PASSED_CONTROL_DISTANCE_M <= inputs.control_distance_m <= HOLD_CONTROL_DISTANCE_M
+    if not in_window or inputs.control_distance_m > self.control_distance_prev + NEW_CONTROL_JUMP_M:
+      self.sign_released = False
+    self.control_distance_prev = inputs.control_distance_m if in_window else float('inf')
 
     # Hold kind and positive go are latched independently. A brief invalid frame inhibits acceleration
     # in the planner but does not withdraw a confirmed departure and force another six-frame stop.
@@ -344,7 +358,12 @@ class SpeedArbiter:
     # inputs that stay invalid) the press is not a departure, and a later frame must not depart on it.
     self.release_frames = self.release_frames + 1 if self.released and standstill_like and self.model_controls_speed else 0
     expired = self.release_frames >= RELEASE_EXPIRE_FRAMES
-    if ask.hard or inputs.lead_stopped_close or self.stop_request_frames >= ENTER_CONFIRM_FRAMES or expired:
+    if expired:
+      # the lapsed release is cleared first, so a fresh press on this very frame is a new release
+      self.released = self.driver_released = self.go_latched = False
+      self.go_frames = 0
+      self.release_frames = 0
+    if ask.hard or inputs.lead_stopped_close or self.stop_request_frames >= ENTER_CONFIRM_FRAMES:
       self.released = self.driver_released = self.go_latched = False
       self.go_frames = 0
       self.release_frames = 0
@@ -352,6 +371,8 @@ class SpeedArbiter:
       # the driver's press is latched whatever the inputs say this frame; it takes effect on a valid frame
       if not self.released:
         self.driver_released = driver_go
+        if driver_go and self.hold is Hold.SIGN:
+          self.sign_released = True
         self.release_stop_cleared = False
         self.release_clear_frames = 0
         self.release_seen_clear = False
@@ -359,7 +380,10 @@ class SpeedArbiter:
     go = standstill_like and self.released and (self.go_latched or (inputs.model_valid and inputs.longitudinal_valid))
     if go:
       self.go_latched = True
-    hold_stop = standstill_like and not go and self.stopped_latched
+    # An unreleased mapped stop sign still ahead is held at any crawl speed inside its window (R6: the truck stops
+    # at the sign, whatever the model does); a released or passed sign only once actually stopped again.
+    sign_ahead = self.hold is Hold.SIGN and not self.driver_released and not self.sign_released and inputs.control_distance_m >= 0.
+    hold_stop = standstill_like and not go and (self.stopped_latched or sign_ahead)
 
     if not reset_evidence(inputs):
       self.reset_confirmed = False

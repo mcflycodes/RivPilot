@@ -24,7 +24,9 @@ LEAD_STOPPED_V = 0.5  # m/s: the radar lead is standing
 LEAD_STOPPED_DISTANCE_M = 15.0  # m: close enough that a departure would be into it
 LEAD_REASON_HEADWAY_S = 2.5  # s: a lead inside this headway is a reason for the model's slowdown ...
 LEAD_REASON_MIN_DISTANCE_M = 30.0  # m: ... or inside this at low speed ...
-LEAD_REASON_CLOSING_V = 0.5  # m/s: ... or one we are closing on; a far car holding our speed is not
+LEAD_ASK_CAP_DISTANCE_M = 50.0  # m: a closing track inside this ...
+LEAD_ASK_CAP_HEADWAY_S = 5.0  # s: ... or this headway is not accelerated towards while the model's firm slowdown is being confirmed
+LEAD_REASON_CLOSING_V = 0.5  # m/s: ... or one slower than us or than the speed cruise is heading to; a far car holding the set speed is not
 ButtonType = structs.CarState.ButtonEvent.Type
 GO_BUTTONS = (ButtonType.accelCruise, ButtonType.resumeCruise)  # the resume path selfdrived uses
 
@@ -152,6 +154,25 @@ def closing_lead(sm, *, retaining: bool = False) -> bool:
   return False
 
 
+def lead_closing_within(sm) -> bool:
+  """A radar track we are closing on at all, inside LEAD_ASK_CAP_HEADWAY_S (never less than LEAD_ASK_CAP_DISTANCE_M).
+  While the arbiter is still confirming a firm slowdown the model asks for, the planner withholds acceleration
+  towards such a track: a hand-back must never accelerate into a car the model is braking for during the few frames
+  before its request is re-admitted. A weak request, a remote track or no closing at all leave cruise alone."""
+  try:
+    radar, v_ego = sm['radarState'], float(sm['carState'].vEgo)
+  except KeyError:
+    return False
+  if not math.isfinite(v_ego):
+    return False
+  for lead in (radar.leadOne, radar.leadTwo):
+    gap, speed = float(lead.dRel), float(lead.vLead)
+    if (lead.present and math.isfinite(gap) and 0. <= gap <= max(LEAD_ASK_CAP_DISTANCE_M, LEAD_ASK_CAP_HEADWAY_S * v_ego)
+        and math.isfinite(speed) and speed < v_ego):
+      return True
+  return False
+
+
 def lead_closing_speed(sm) -> float | None:
   """Fastest finite closing radar track; used only to taper an already active guard."""
   try:
@@ -163,11 +184,15 @@ def lead_closing_speed(sm) -> float | None:
   return max(rates) if rates and math.isfinite(v_ego) else None
 
 
-def lead_is_reason(radar, v_ego: float) -> bool:
-  """A lead that explains the model slowing: closing on it, or inside LEAD_REASON_HEADWAY_S (never less than
-  LEAD_REASON_MIN_DISTANCE_M). It blocks the one-second reset that hands the speed back. A far car holding our speed
-  is not a reason, so the model's preference for a lower speed is not kept behind it indefinitely. A lead whose
-  speed is not finite counts as closing: the radar is then invalid anyway and the hand-back waits for it."""
+def lead_is_reason(radar, v_ego: float, v_target: float) -> bool:
+  """A lead that explains the model slowing, or that cruise would close on: inside LEAD_REASON_HEADWAY_S (never less
+  than LEAD_REASON_MIN_DISTANCE_M), or more than LEAD_REASON_CLOSING_V slower than us or than the speed cruise is
+  heading to (`v_target`, the capped set speed). It blocks the one-second reset that hands the speed back. A far car
+  holding the set speed is not a reason, so the model's preference for a lower speed is not kept behind it
+  indefinitely. A far car below the set speed is one even while we are not closing on it: handed back, cruise would
+  accelerate through its speed and the model's braking request would only be re-admitted a few frames later. A lead
+  whose speed is not finite counts as closing: the radar is then invalid anyway and the hand-back waits for it."""
+  ahead = max(v_ego, v_target) if math.isfinite(v_target) else v_ego
   for lead in (radar.leadOne, radar.leadTwo):
     if not lead.present:
       continue
@@ -176,7 +201,7 @@ def lead_is_reason(radar, v_ego: float) -> bool:
       continue
     if gap <= max(LEAD_REASON_MIN_DISTANCE_M, LEAD_REASON_HEADWAY_S * v_ego):
       return True
-    if not math.isfinite(speed) or speed < v_ego - LEAD_REASON_CLOSING_V:
+    if not math.isfinite(speed) or speed < ahead - LEAD_REASON_CLOSING_V:
       return True
   return False
 
@@ -222,7 +247,7 @@ def arbiter_inputs(sm, long_active: bool, fcw: bool, evidence: Evidence, model_v
                  and abs(float(v[-1]) - tail[0]) <= .01 and float(v[-1]) < v_ego - .5)
   target = nonmodel_target if nonmodel_target is not None else float(getattr(cs, 'vCruise', 0.)) / 3.6
   try:
-    lead_reason = lead_is_reason(sm['radarState'], v_ego)
+    lead_reason = lead_is_reason(sm['radarState'], v_ego, target)
   except KeyError:
     lead_reason = False
   return ArbiterInputs(nonmodel_target=target, plan_tail_min=min(tail) if tail else 0., plan_tail_max=max(tail) if tail else 0.,
