@@ -77,7 +77,8 @@ class CruiseLayout(Widget):
              "refused non-stop slowdowns. Override a phantom stop with the gas.")
     self.combined_speed_toggle = toggle_item_sp(
       title=tr("Combined Speed Control"),
-      description=tr("On (default): cruise holds the set speed and follows a lead car; the driving model gets the speed only for a " +
+      description=tr("Default OFF. Experimental: enable deliberately after on-road validation. " +
+                     "On: cruise holds the set speed and follows a lead car; the driving model gets the speed only for a " +
                      "stop or slowdown ahead, at a standstill or on a collision warning, and the set speed shows amber while it has it. " +
                      LIMIT + " Off: the driving model can slow the car below the set speed at any time. Can only be changed while parked."),
       param="RivPilotCombinedSpeed")

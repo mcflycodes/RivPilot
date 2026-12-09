@@ -15,8 +15,13 @@ light, a stop sign, or nothing at all. "Use Legacy (Chill) Speed Control" leaves
 model out, so cruise holds the set speed and only the lead MPC, curve and limit caps slow
 it; the truck then does not stop for lights.
 
-Combined speed control is a third behaviour, on by default (`RivPilotCombinedSpeed`),
-that applies while the Legacy toggle is off:
+Combined speed control is a third behaviour, off by default (`RivPilotCombinedSpeed`),
+that applies only after an explicit opt-in while the Legacy toggle is off. This is
+experimental longitudinal behavior: enable it deliberately after supervised on-road
+validation. Missing, unreadable or corrupt parameters leave it OFF. An existing explicit
+ON choice is preserved; changing the default does not erase saved preferences.
+
+When enabled:
 
 - Cruise holds the set speed on an open road. It follows a lead and respects the curve
   and speed-limit caps as before.
@@ -423,7 +428,7 @@ Mapped-control stops, holds and hand-backs:
 
 ## Settings and telemetry
 
-- `RivPilotCombinedSpeed` (default on, parked only): comma four driving settings
+- `RivPilotCombinedSpeed` (default off, parked only): comma four driving settings
   ("combined speed control"), comma 3X Cruise panel ("Combined Speed Control"), sunnylink
   Cruise panel. Off restores Autospeed exactly. The Legacy toggle wins over both.
 - `longitudinalPlanSP.combinedSpeed`: `enabled`, `modelControls`, `reason`,

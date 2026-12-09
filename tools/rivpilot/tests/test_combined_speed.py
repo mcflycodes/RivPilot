@@ -850,14 +850,15 @@ def test_switch_rule(current, wanted, hard, go, reset, v_ego, expect):
 LIMITATION = "Absence on the map never prevents a model stop"
 
 
-def test_setting_registered_on_by_default_offered_parked_only_and_states_the_limitation():
+def test_setting_registered_off_by_default_offered_parked_only_and_states_the_limitation():
   keys = (ROOT / "openpilot/common/params_keys.h").read_text()
-  assert '{"RivPilotCombinedSpeed", {PERSISTENT | BACKUP, BOOL, "1"}},' in keys
+  assert '{"RivPilotCombinedSpeed", {PERSISTENT | BACKUP, BOOL, "0"}},' in keys
   schema = json.loads((ROOT / "openpilot/sunnypilot/sunnylink/settings_ui.json").read_text())
   cruise = next(p for p in schema["panels"] if p["id"] == "cruise")
   items = [i for s in cruise["sections"] for i in s.get("items", [])]
   item = next(i for i in items if i.get("key") == "RivPilotCombinedSpeed")
   assert item["widget"] == "toggle" and {"type": "offroad_only"} in item["enablement"]
+  assert "Default OFF" in item["description"]
   assert LIMITATION in item["description"] and "NO MAP" in item["description"]
   for ui in ("openpilot/selfdrive/ui/mici/layouts/settings/driving.py", "openpilot/selfdrive/ui/sunnypilot/layouts/settings/cruise.py"):
     text = (ROOT / ui).read_text()

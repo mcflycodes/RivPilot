@@ -23,7 +23,8 @@ class DrivingLayoutMici(NavScroller):
     self._initial_cruise_speed.set_visible(lambda: ui_state.CP is not None and ui_state.has_longitudinal_control and not ui_state.CP.pcmCruise)
     self._curve_speed_toggle = BigParamControl("curve speed control", "CurveSpeedControl")
     self._combined_speed_toggle = BigParamControl("combined speed control", "RivPilotCombinedSpeed",
-                                                  description="On (default): cruise holds the set speed and follows a lead car;\n" +
+                                                  description="Default OFF. Experimental: enable deliberately after on-road validation.\n" +
+                                                              "On: cruise holds the set speed and follows a lead car;\n" +
                                                               "the driving model gets the speed only for a stop or slowdown ahead,\n" +
                                                               "at a standstill or on a collision warning. The set speed shows amber\n" +
                                                               "while the model has it. Absence on the map never prevents a model stop.\n" +

@@ -6,7 +6,7 @@ the cruise ramp gets back the acceleration and turn limits of the old Chill plan
 while driving: the planner picks the change up within half a second, not at a crawl, and eases it in. Only the MPC
 solver result and the unrelated sunnypilot controllers are seams; the planner update itself runs unchanged.
 
-RivPilot's combined speed setting (on by default on the device, off in the upstream tests above) is covered at the end:
+RivPilot's combined speed setting (off by default on the device, off in the upstream tests above) is covered at the end:
 with it on the arbiter decides every frame; with it off the planner must behave exactly as upstream
 (`test_setting_off_is_the_upstream_planner`).
 """

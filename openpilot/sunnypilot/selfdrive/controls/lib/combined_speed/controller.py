@@ -192,7 +192,11 @@ class CombinedSpeedControl:
     self._refusal_logged = False
 
   def _read(self) -> bool:
-    return bool(self.params.get_bool(PARAM))
+    try:
+      return self.params.get_bool(PARAM) is True
+    except Exception:
+      # Experimental longitudinal behavior requires an explicit, readable opt-in.
+      return False
 
   def read_params(self) -> None:
     self.enabled = self._read()

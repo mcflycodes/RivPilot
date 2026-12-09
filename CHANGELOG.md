@@ -4,17 +4,14 @@ RivPilot release notes
 
 ## Unreleased
 
-- Add combined speed control (`RivPilotCombinedSpeed`, on by default): cruise holds the set
-  speed and follows a lead; the driving model gets the speed only for a forward-collision
-  warning or hard braking, a standstill, or a stop or slowdown in its plan that the offline
-  OSM control lookup does not contradict. The set-speed box turns amber while the model has
-  the speed and red `NO MAP` while a refused stop is the driver's. A mapped stop sign is
-  released only by the driver (gas or resume); a mapped light by the model's go; no departure
-  into a stopped lead. The map lookup covers the stopping distance at 1.2 m/s² plus the whole
-  delay budget, runs entirely on its worker thread, keeps a bearing only 25 m and 60 s, and
-  reads "no coverage" as clear only inside the extract's compiled coverage (OSM control
-  database schema 6: rebuild). Replayed over four archived routes; unmapped real stops become
-  driver stops.
+- Add experimental combined speed control (`RivPilotCombinedSpeed`), **default OFF**.
+  Enable deliberately while parked after supervised on-road validation. Missing, unreadable
+  or corrupt parameters leave it OFF; existing explicit choices are preserved. When enabled
+  with Legacy off, cruise/SLA and lead MPC remain candidates, and the model may slow for
+  stops. Map absence never vetoes a stop; confident motorways filter new ambiguous slowing.
+  Mapped signs require a driver release; lights and unmapped stops require confirmed go or
+  a driver release. No road validation is claimed; driver attention is required at every
+  intersection. See `docs/COMBINED_SPEED.md` for the reset, holds and map limitations.
 
 - Record isolated, nonacting C8 Assist decisions in every mode, with versioned freshness,
   hold, loss-cap, driver-intent and fault telemetry for Warning-mode drive evaluation.
