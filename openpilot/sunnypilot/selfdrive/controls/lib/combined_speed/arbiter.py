@@ -62,6 +62,8 @@ HANDBACK_MIN_SPEED = 5.0  # m/s, about 11 mph: below this the model is only hand
 ENTER_CONFIRM_FRAMES = 3  # 0.15 s of asking before the model comes in (hard requests come in at once)
 GO_CONFIRM_FRAMES = 6  # 0.3 s of a stretched plan before a stop hold is released, as the chime
 EXIT_CLEAR_FRAMES = 20  # 1.0 s without an ask before the model is handed back
+STOP_REENTRY_FRAMES = 100  # 5 s after moving hand-back: renewed strict braking must not be eased again
+RELEASE_RESET_FRAMES = 6  # a new soft stop may revoke a driver release only after 0.3 s of valid non-stop
 MODEL_MIN_DWELL_FRAMES = 40  # 2 s: no flapping around a threshold
 CLEAR_DROP_FRAMES = 10  # 0.5 s (one lookup period) of definite clear drops an admitted ask while moving
 # --- mapped controls at a standstill -----------------------------------------------------------------------------------
@@ -135,6 +137,7 @@ class ArbiterOutput:
   suppressed: bool  # it asked, the map gate refused, and it is not in
   hold: Hold = Hold.NONE  # what kind of stop is being held, while standing
   hold_stop: bool = False  # keep the stop candidate until the appropriate confirmed go
+  stop_reentry: bool = False  # renewed strict stop shortly after moving hand-back; no second braking ramp
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,10 +215,14 @@ def reset_evidence(inputs: ArbiterInputs) -> bool:
   locally flat tail alone cannot prove that their reason for slowing has ended.
   """
   tolerance = max(.3, .02 * inputs.plan_v_start)
+  # Recorded cruise trajectories have small intermediate dips and recovering tails.
+  # Relax ONLY on confidently matched motorways; the same relaxation on surface
+  # roads creates gaps at real stops. Strict/lead/control/validity guards stay intact.
+  dip = .3 if inputs.motorway else .1
   return (inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
           and inputs.model_accel >= -.1 - 1e-6 and not strict_stop_bound(inputs)
-          and inputs.plan_v_min >= inputs.plan_v_start - .1
-          and inputs.plan_tail_max <= inputs.plan_v_start + tolerance
+          and inputs.plan_v_min >= inputs.plan_v_start - dip
+          and (inputs.motorway or inputs.plan_tail_max <= inputs.plan_v_start + tolerance)
           and not inputs.lead_reason and inputs.map_evidence is not MapEvidence.CONTROL_AHEAD
           and inputs.plan_tail_min >= inputs.plan_v_start - tolerance
           and abs(inputs.plan_end_accel) <= .1 and inputs.plan_tail_max - inputs.plan_tail_min <= .25)
@@ -252,6 +259,8 @@ class SpeedArbiter:
     self.driver_go_prev = False
     self.stop_request_frames = 0
     self.release_stop_cleared = False
+    self.release_clear_frames = 0
+    self.handback_age = STOP_REENTRY_FRAMES + 1
     self.released = False  # confirmed go; hard/FCW/close lead, confirmed soft stop or a late sign can revoke it
 
   def reset(self) -> None:
@@ -264,6 +273,8 @@ class SpeedArbiter:
       return ArbiterOutput(False, Reason.NONE, hard=False, go=False, asking=False, suppressed=False)
 
     driver_go = inputs.driver_go and not self.driver_go_prev
+    was_model = self.model_controls_speed
+    self.handback_age = min(self.handback_age + 1, STOP_REENTRY_FRAMES + 1)
     self.driver_go_prev = inputs.driver_go
     ask = model_ask(inputs)
     standstill_like = inputs.standstill or inputs.v_ego <= CREEP_V
@@ -290,7 +301,9 @@ class SpeedArbiter:
                   and (inputs.model_should_stop or (inputs.model_accel <= MODEL_BRAKE_ACCEL and inputs.plan_v_min < STOP_PLAN_V)))
     # A driver release consumes the old stop request. Only a new, valid onset may
     # revoke it; hard braking/FCW/close lead still revoke on the very same frame.
-    if self.released and not valid_stop and inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid:
+    release_clear = self.released and not valid_stop and inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
+    self.release_clear_frames = self.release_clear_frames + 1 if release_clear else 0
+    if self.release_clear_frames >= RELEASE_RESET_FRAMES:
       self.release_stop_cleared = True
     fresh_stop = valid_stop and (not self.driver_released or self.release_stop_cleared)
     self.stop_request_frames = self.stop_request_frames + 1 if fresh_stop and self.released else 0
@@ -300,7 +313,8 @@ class SpeedArbiter:
     elif standstill_like and inputs.model_valid and inputs.longitudinal_valid and (driver_go or model_go):
       if not self.released:
         self.driver_released = driver_go
-        self.release_stop_cleared = not valid_stop
+        self.release_stop_cleared = False
+        self.release_clear_frames = 0
       self.released = True
     go = standstill_like and self.released
     hold_stop = standstill_like and not go
@@ -313,7 +327,7 @@ class SpeedArbiter:
     if inputs.motorway and not strict_stop_bound(inputs):
       allowed = False
     request = (ask.any or stopping) and (ask.hard or not self.reset_confirmed)
-    unmapped_stop = inputs.map_evidence in (MapEvidence.CLEAR, MapEvidence.EXCLUDED) and stopping and allowed
+    unmapped_stop = inputs.map_evidence in (MapEvidence.CLEAR, MapEvidence.EXCLUDED) and strict_stop_bound(inputs) and allowed
     reason = Reason.UNMAPPED_STOP if unmapped_stop and not ask.hard else (
       Reason.STOP_AHEAD if stopping and not ask.any else ask.reason)
 
@@ -335,6 +349,8 @@ class SpeedArbiter:
       if not ask.hard and (released or quiet):
         self.model_controls_speed = False
         self.reset_confirmed = quiet
+        if quiet:
+          self.handback_age = 0
         self.reason = Reason.NONE
         self.enter_frames = 0
         self.dwell_frames = 0
@@ -353,8 +369,9 @@ class SpeedArbiter:
         self.enter_frames = 0
 
     suppressed = request and not ask.hard and not allowed and not standstill_like and not self.model_controls_speed
+    stop_reentry = not was_model and self.model_controls_speed and self.handback_age <= STOP_REENTRY_FRAMES and strict_stop_bound(inputs)
     return ArbiterOutput(self.model_controls_speed, self.reason, hard=ask.hard, go=go, asking=request, suppressed=suppressed,
-                         hold=self.hold, hold_stop=hold_stop)
+                         hold=self.hold, hold_stop=hold_stop, stop_reentry=stop_reentry)
 
   def _enter(self, reason: Reason) -> None:
     self.model_controls_speed = True
