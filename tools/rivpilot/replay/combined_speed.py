@@ -26,7 +26,7 @@ import math
 import time
 import warnings
 from collections import defaultdict
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
 from openpilot.common.constants import CV
@@ -83,6 +83,11 @@ class Frame:
   hold_stop: bool = False
   driver_go: bool = False
   lead_stopped_close: bool = False
+  nonmodel_target: float = float("nan")
+  target_source: str = "unavailable"
+  plan_tail_min: float = 0.
+  plan_tail_max: float = 0.
+  plan_tail_start: float = 0.
   plan_settled: bool = False
   plan_v_end: float = 0.0
   plan_end_accel: float = 0.0
@@ -192,6 +197,18 @@ def replay_route(route: str, segments: dict[int, Path], lookup) -> list[Frame]:
       messages = {**state, "modelV2": md}
       inputs = arbiter_inputs(messages, long_active, fcw, evidence, driver_release=driver_intent.update(messages))
       plan_x_end, plan_v_min = inputs.plan_x_end, inputs.plan_v_min
+      # Recorded cruise/SLA/curve cap, independent of the selected model acceleration.
+      target = float(plan_sp.vTarget) if plan_sp is not None else float("nan")
+      target_source = "recorded_cruise_caps"
+      if not math.isfinite(target) or target <= 0.:
+        target = v_cruise_kph * CV.KPH_TO_MS if v_cruise_kph != V_CRUISE_UNSET else float("nan")
+        target_source = "set_speed_fallback"
+      if lead is not None and lead.present and plan is not None and len(plan.speeds):
+        target = min(target, float(plan.speeds[-1]))
+        target_source = "recorded_mpc_endpoint_cap"
+      tail = [float(speed) for pt, speed in zip(md.position.t, md.velocity.x, strict=False)
+              if inputs.plan_valid and pt >= md.position.t[-1] - 2.]
+      inputs = replace(inputs, nonmodel_target=target)
       out = arbiter.update(inputs)
       frames.append(Frame(
         route=route, segment=segment, t=t, seg_s=(evt.logMonoTime - start) / 1e9, v_ego=v_ego,
@@ -206,6 +223,8 @@ def replay_route(route: str, segments: dict[int, Path], lookup) -> list[Frame]:
         ctrl_applies="" if evidence.kind is MapEvidence.UNKNOWN else str(evidence.applies),
         arb_model=out.model_controls_speed, arb_reason=out.reason.value, asking=out.asking, suppressed=out.suppressed, go=out.go, hard=out.hard,
         hold=out.hold.value, hold_stop=out.hold_stop, driver_go=inputs.driver_go, lead_stopped_close=inputs.lead_stopped_close,
+        nonmodel_target=target, target_source=target_source,
+        plan_tail_min=min(tail) if tail else 0., plan_tail_max=max(tail) if tail else 0., plan_tail_start=tail[0] if tail else 0.,
         plan_settled=inputs.plan_settled, plan_v_end=inputs.plan_v_end, plan_end_accel=inputs.plan_end_accel,
         horizon_m=evidence.horizon_m, lookup_ms=lookup_ms,
       ))

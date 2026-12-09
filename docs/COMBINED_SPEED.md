@@ -61,8 +61,7 @@ run every 20 Hz planner frame and replayed offline on the same inputs. In priori
 | ask | plan reaches a standstill in its 10 s horizon, drops by max(2 m/s, 25 % of speed), or asks for −0.6 m/s² or more braking | yes | after 0.15 s of asking |
 | cruise | otherwise | | |
 
-Once in, the model stays until it has not asked for 1.0 s, at least 2 s have passed, and
-the truck is above 5 m/s; until the stop is released; or, at or above 5 m/s on a non-hard ask,
+Once in, the model stays until it has not asked for 1.0 s and the truck is above 5 m/s; until the stop is released; or, at or above 5 m/s on a non-hard ask,
 until the map has said definitely clear for a non-stop request, or excluded for 0.5 s (one lookup period), which
 drops the ask (the published `suppressed` flag is then true and the HUD shows `NO MAP`).
 
@@ -172,7 +171,44 @@ The route tables count recorded refused frames with no lead and speed more than 
 below the set speed. These counts are observations of recorded inputs, not a simulation
 of what a soft-refusal policy would do to the vehicle or its subsequent model outputs.
 
-## Replay evidence
+## Round-6 hand-back and performance limitation
+
+An ambiguous request is still admitted immediately. It does not own the speed indefinitely
+when a valid forecast subsequently settles below the independent cruise/SLA/curve target.
+After 20 consecutive model frames with no mapped control, nearby lead or hold, the model
+hands back if its plan remains above 5 m/s, the last two seconds span at most 0.25 m/s,
+terminal acceleration magnitude is at most 0.1 m/s², and the end speed is more than
+0.5 m/s below the capped cruise target. This is a time-confirmed alternative to the strict
+instantaneous non-stop gate. It applies to UNKNOWN as well as CLEAR/EXCLUDED.
+
+That completed non-stop episode cannot immediately re-admit itself on the same forecast.
+Changed stopping evidence breaks the proof and enters immediately; hard braking and FCW
+retain priority. Active holds, sign upgrades and go-latch rules are unchanged. Hand-back
+uses the existing upward jerk ramp; MPC braking and hard model braking are not weakened.
+There is no extra minimum dwell after the request has been quiet for a second.
+
+**The requested near-round-4 drag performance is not achieved.** The main cause of round-5
+model time was continuing ambiguous requests, not merely a persistence latch. The previous
+drag-event cost counted only map-refused episodes; route 22 has no map, so its zero count
+excluded the new UNKNOWN-path authority by construction. Many forecasts
+still ask for deceleration or recovery instead of demonstrably settling. Suppressing those
+would change the round-5 conservative admission rule; this patch does not make that tradeoff.
+
+`tools/rivpilot/replay/authority_audit.py` reports current justification, entry-episode lifetime,
+and recorded under-target exposure with and without each policy's model-authority mask.
+It uses the recorded capped cruise target (including SLA/curves); with a radar lead present
+it conservatively caps that with the recorded MPC trajectory endpoint. The latter is a proxy,
+not a reconstructed counterfactual MPC target. Leads within max(50 m, five seconds of travel),
+mapped controls, observed stops within the stopping horizon, gas and brake input are excluded.
+Frame time is 0.05 s; distance integrates recorded speed. UNKNOWN is not proof of an empty road.
+
+These recordings contain only one actual trajectory. Main Legacy ON, main Legacy OFF,
+round 4 and round 5 cannot each have distinct measured driving-time/distance outcomes on
+that same recording. The recorded exposure is common to all policies; the policy comparison
+is **model-authorized exposure**, not a simulation of how the truck would have driven.
+A zero in the Legacy-ON authority column does not claim zero actual underspeed.
+
+## Round-5 replay evidence (baseline)
 
 `tools/rivpilot/replay/combined_speed.py` runs the arbiter and the map gate over
 archived rlogs, frame by frame, with the recorded model, radar, car and GPS messages,

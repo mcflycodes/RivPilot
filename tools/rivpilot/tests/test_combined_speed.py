@@ -261,7 +261,7 @@ def test_hand_back_needs_a_quiet_second_and_the_dwell():
   run(a, inputs(v_ego=15.0, accel=-0.8), arb.ENTER_CONFIRM_FRAMES)
   quiet = inputs(v_ego=15.0, accel=0.1)
   assert run(a, quiet, arb.EXIT_CLEAR_FRAMES - 1).model_controls_speed
-  assert run(a, quiet, 1).model_controls_speed  # dwell not over yet
+  assert not run(a, quiet, 1).model_controls_speed  # no minimum dwell may prolong an expired reason
   out = run(a, quiet, arb.MODEL_MIN_DWELL_FRAMES)
   assert not out.model_controls_speed and out.reason is arb.Reason.NONE
 

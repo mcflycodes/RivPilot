@@ -122,6 +122,7 @@ def test_full_horizon_boundary_650_to_700_is_unknown_and_admits_braking(monkeypa
   evidence = lookup(mc.GpsSample(lat, lon, 90., 10., 100.))
   p, sm = _setup_combined(monkeypatch, raw=-1., v_ego=10.)
   _plan(sm, 10., 90.)
+  sm['modelV2'].velocity.x = [10. - j / 16. for j in range(33)]  # continuing deceleration, not a settled slowdown
   # A new uncovered-horizon result must also invalidate an earlier CLEAR in the live map wrapper.
   now = [100.]
   pending = [Evidence(arb.MapEvidence.CLEAR, mono_time=100.)]

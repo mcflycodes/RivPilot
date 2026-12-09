@@ -133,7 +133,7 @@ def lead_stopped_close(sm) -> bool:
 
 
 def arbiter_inputs(sm, long_active: bool, fcw: bool, evidence: Evidence, model_valid: bool = True, longitudinal_valid: bool = True,
-                   driver_release: bool = False) -> ArbiterInputs:
+                   driver_release: bool = False, nonmodel_target: float | None = None) -> ArbiterInputs:
   """One frame's inputs from the planner's messages. A short or missing plan is not a stop request."""
   cs = sm['carState']
   md = sm['modelV2']
@@ -159,7 +159,14 @@ def arbiter_inputs(sm, long_active: bool, fcw: bool, evidence: Evidence, model_v
   tail = [float(speed) for t, speed in zip(times, v, strict=False) if plan_valid and t >= times[-1] - 2.]
   settled = bool(plan_valid and tail and min(tail) >= 5. and max(tail) - min(tail) <= .02
                  and abs(float(v[-1]) - tail[0]) <= .01 and float(v[-1]) < v_ego - .5)
-  return ArbiterInputs(v_ego=v_ego, long_active=long_active, model_accel=accel, model_should_stop=bool(md.action.shouldStop),
+  target = nonmodel_target if nonmodel_target is not None else float(getattr(cs, 'vCruise', 0.)) / 3.6
+  try:
+    lead = sm['radarState'].leadOne
+    lead_reason = bool(lead.present) and 0. <= float(lead.dRel) <= max(50., 5. * v_ego)
+  except KeyError:
+    lead_reason = False
+  return ArbiterInputs(nonmodel_target=target, plan_tail_min=min(tail) if tail else 0., plan_tail_max=max(tail) if tail else 0.,
+                       lead_reason=lead_reason, v_ego=v_ego, long_active=long_active, model_accel=accel, model_should_stop=bool(md.action.shouldStop),
                        plan_x_end=plan_x_end, plan_v_min=plan_v_min, plan_valid=plan_valid, fcw=fcw,
                        map_evidence=evidence.kind, standstill=bool(cs.standstill), model_valid=model_valid,
                        longitudinal_valid=longitudinal_valid and radar_ok(sm) and plan_valid and action_valid,
@@ -205,14 +212,15 @@ class CombinedSpeedControl:
     self.output = ArbiterOutput(model_controls_speed, Reason.NONE, hard=False, go=False, asking=False, suppressed=False)
     return self.output
 
-  def update(self, sm, long_active: bool, fcw: bool, now: float, model_valid: bool = True, longitudinal_valid: bool = True) -> ArbiterOutput:
+  def update(self, sm, long_active: bool, fcw: bool, now: float, model_valid: bool = True, longitudinal_valid: bool = True,
+             nonmodel_target: float | None = None) -> ArbiterOutput:
     """`now` is the planner's monotonic time in seconds, the clock of the message timestamps. `fcw` must be this
     cycle's solve."""
     self.active = True
     self.model_valid = model_valid
     self._feed_gps(sm, now)
     self.evidence = self.map.evidence(now)
-    inputs = arbiter_inputs(sm, long_active, fcw, self.evidence, model_valid, longitudinal_valid, self.driver_intent.update(sm))
+    inputs = arbiter_inputs(sm, long_active, fcw, self.evidence, model_valid, longitudinal_valid, self.driver_intent.update(sm), nonmodel_target)
     self.acceleration_allowed = inputs.model_valid and inputs.longitudinal_valid
     self.output = self.arbiter.update(inputs)
     if self.output.suppressed and not self._refusal_logged:

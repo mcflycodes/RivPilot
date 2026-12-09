@@ -134,13 +134,13 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.combined_speed.driver_intent.update(sm)  # consume button edges even while OFF
     self.combined_speed.idle(sm.logMonoTime['modelV2'] / 1e9, self.model_controls_speed)
 
-  def _arbitrate_model_controls_speed(self, sm, v_ego: float, reset_state: bool, fcw: bool) -> None:
+  def _arbitrate_model_controls_speed(self, sm, v_ego: float, reset_state: bool, fcw: bool, nonmodel_target: float) -> None:
     """device-patch combined-speed: the arbiter decides every frame who has the speed. Runs after the solve, so
     `fcw` is this cycle's collision warning."""
     if not self.combined_active:
       return
     decision = self.combined_speed.update(sm, long_active=not reset_state, fcw=fcw, now=sm.logMonoTime['modelV2'] / 1e9,
-                                          model_valid=self.model_valid, longitudinal_valid=self.combined_mpc_valid)
+                                          model_valid=self.model_valid, longitudinal_valid=self.combined_mpc_valid, nonmodel_target=nonmodel_target)
     switch = switch_model(self.model_controls_speed, decision.model_controls_speed, decision.hard, decision.go, reset_state, v_ego)
     if switch.switched:
       self.model_controls_speed = switch.model_controls_speed
@@ -215,7 +215,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       cloudlog.info("FCW triggered")
 
     # device-patch combined-speed: after the solve, so the arbiter sees this cycle's collision warning
-    self._arbitrate_model_controls_speed(sm, v_ego, reset_state, fcw=self.mpc.crash_cnt > 0)
+    self._arbitrate_model_controls_speed(sm, v_ego, reset_state, fcw=self.mpc.crash_cnt > 0, nonmodel_target=v_cruise)
 
     # Save starting point for next iteration
     a_prev = self.output_a_target
