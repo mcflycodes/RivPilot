@@ -88,6 +88,7 @@ class Rig:
     self.source['radarState'].leadOne.present = self.source['radarState'].leadTwo.present = False
     lead = getattr(self.source['radarState'], track)
     lead.present = gap is not None
+    lead.radar = gap is not None  # these scenarios inject a matched radar track
     lead.dRel, lead.vLead, lead.vRel = gap or 0., lead_v, lead_v - self.speed
     # radard Track.update: first-order tau filter, rc=.45 s, DT=.05 s.
     self.lead_tau = 1.5 if abs(lead_a) < .5 else .9 * self.lead_tau
@@ -128,7 +129,7 @@ class Rig:
     row = {'t': self.t, 'v': self.speed, 'a': a, 'x': self.distance, 'gap': gap, 'lead_v': lead_v, 'closing': closing,
                'ttc': gap / closing if gap is not None and closing > 1e-6 else None,
                'fcw': bool(self.p.fcw), 'guard': self.p.combined_lead_guard_remaining > 1e-6,
-               'off_same_state': stock_bound, 'previous_a': previous_output,
+               'off_same_state': stock_bound, 'off_model': stock_model, 'previous_a': previous_output,
                'envelope': closing_lead(self.sm), 'source': str(self.p.mpc.source), 'lead_tau': self.lead_tau,
                'model': bool(self.p.model_controls_speed), 'mpc_a': mpc_a,
                'stop': bool(self.p.output_should_stop), 'reason': str(pub.combinedSpeed.reason), 'solve_s': float(self.p.mpc.solve_time)}
@@ -504,9 +505,8 @@ def test_native_noisy_settling():
 
 
 def test_native_admission_ramp_starts_from_coasting():
-  # Audit finding 3: a non-strict slowdown admitted while cruise is accelerating (below the set speed, no lead) is
-  # eased in from coasting, so the request is reached within |request| / MODEL_SWITCH_JERK of admission, not that
-  # plus the ramp down from the cruise acceleration. Surface road, no map control, no stop in the plan.
+  # Ordinary entry uses 8 m/s^3 unless the continuously updated OFF candidate
+  # requires earlier braking. Surface road, no map control, no stop in the plan.
   with pytest.MonkeyPatch.context() as patch:
     r = Rig(patch, True, speed=25.)
     r.road = ''
@@ -522,14 +522,14 @@ def test_native_admission_ramp_starts_from_coasting():
   admitted = next(i for i, row in enumerate(rows) if row['model'])
   assert 40 <= admitted <= 40 + 3
   pre = rows[admitted - 1]['a']
-  # positive cruise acceleration is brought to coasting at COMBINED_STOP_JERK, then the request is reached at
-  # MODEL_SWITCH_JERK; the pre-admission frame is part of the bound (no one-frame snap to coasting)
+  # Include the pre-admission frame; the only jerk exception is the same-frame OFF candidate.
   assert rows[admitted]['a'] <= max(0., pre - planner.COMBINED_STOP_JERK * DT) + 1e-6
   reached = next(i for i, row in enumerate(rows) if row['a'] <= -1.2 + .02)
-  assert reached <= admitted + int(np.ceil(pre / (planner.COMBINED_STOP_JERK * DT))) + round(1.2 / (planner.MODEL_SWITCH_JERK * DT)) + 1
+  assert reached <= admitted + int(np.ceil((pre + 1.2) / (planner.COMBINED_STOP_JERK * DT))) + 1
   for before, after in zip(rows[admitted - 1:reached], rows[admitted:reached + 1], strict=False):
-    limit = planner.COMBINED_STOP_JERK if before['a'] > 0. else planner.MODEL_SWITCH_JERK
-    assert after['a'] >= before['a'] - limit * DT - 1e-6
+    limit = planner.COMBINED_STOP_JERK
+    assert after['a'] >= min(before['a'] - limit * DT, after['off_model'], after['mpc_a']) - 1e-6
+    assert after['a'] <= after['off_same_state'] + 1e-6
 
 
 def test_native_shadow_off_filter_history():

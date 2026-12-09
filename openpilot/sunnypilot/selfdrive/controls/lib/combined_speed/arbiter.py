@@ -86,7 +86,9 @@ SIGN_KINDS = frozenset({"stop", "all_way_stop"})  # R6: never proceed on its own
 LIGHT_KINDS = frozenset({"signal", "signalized_crossing", "flashing", "ramp_meter", "level_crossing", "emergency", "other_signal"})  # R5
 HOLD_CONTROL_DISTANCE_M = 30.0  # a standstill this close before a mapped control, or just past it, is a stop at that control
 PASSED_CONTROL_DISTANCE_M = 15.0  # tools/rivpilot/osm/lookup.py RETAIN_BEHIND_M: a control passed within this is still reported
-NEW_CONTROL_JUMP_M = 5.0  # the distance to the mapped control rising by more than this between frames means a new control
+CONTROL_MEMORY_FRAMES = 40  # at most 2 s of UNKNOWN at the 20 Hz planner rate
+CONTROL_MEMORY_TRAVEL_M = 15.0  # or this much travel without identifying the control
+PLANNER_DT = 0.05
 
 
 class MapEvidence(Enum):
@@ -130,6 +132,8 @@ class ArbiterInputs:
   model_valid: bool = True  # modelV2 is alive and valid this frame
   control_kind: str = ""  # the lookup's control kind behind CONTROL_AHEAD (signal, stop, all_way_stop, ...)
   control_distance_m: float = 0.0  # m along the road to it, negative once passed
+  control_id: int | None = None  # OSM node ID; never infer identity from distance
+  lead_braking: bool = False  # any negative model request towards a confirmed closing radar lead
   driver_go: bool = False  # a resume or accelerate press, or the gas: the driver's positive go
   nonmodel_target: float = 0.
   plan_tail_min: float = 0.
@@ -283,7 +287,9 @@ class SpeedArbiter:
     self.stopped_latched = False  # the truck has actually stopped (standstill or below STOPPED_V) since it last crept above CREEP_V
     self.go_latched = False  # a go has been output on a valid frame; a brief invalid frame then does not withdraw it
     self.sign_released = False  # the driver released the mapped sign now in the window: no crawl hold on a later dip at it
-    self.control_distance_prev = float('inf')  # last frame's distance to the mapped control, to notice a new one
+    self.control_id = None
+    self.control_unknown_frames = 0
+    self.control_unknown_travel = 0.
     self.release_frames = 0  # frames the model has kept the speed since a release, towards RELEASE_EXPIRE_FRAMES
 
   def reset(self) -> None:
@@ -312,13 +318,25 @@ class SpeedArbiter:
     elif not standstill_like:
       self.stopped_latched = False
 
-    # The driver's release of a mapped sign is remembered while that sign stays in its window: a creep past it that
-    # dips (P18) is not held again even if the sign's mapped position reads a few metres ahead. A new control (the
-    # distance jumps up) or leaving the window forgets it.
+    # A release belongs to one OSM node. UNKNOWN cannot identify a new control, but
+    # can bridge a short lookup outage. Definite absence, expiry or a different node
+    # revokes EVERY release latch before processing the current frame's fresh press.
     in_window = inputs.map_evidence is MapEvidence.CONTROL_AHEAD and -PASSED_CONTROL_DISTANCE_M <= inputs.control_distance_m <= HOLD_CONTROL_DISTANCE_M
-    if not in_window or inputs.control_distance_m > self.control_distance_prev + NEW_CONTROL_JUMP_M:
-      self.sign_released = False
-    self.control_distance_prev = inputs.control_distance_m if in_window else float('inf')
+    if inputs.map_evidence is MapEvidence.UNKNOWN:
+      self.control_unknown_frames += 1
+      self.control_unknown_travel += max(0., inputs.v_ego) * PLANNER_DT
+      forget_control = self.control_id is not None and (self.control_unknown_frames > CONTROL_MEMORY_FRAMES
+                        or self.control_unknown_travel > CONTROL_MEMORY_TRAVEL_M)
+    else:
+      self.control_unknown_frames = 0
+      self.control_unknown_travel = 0.
+      forget_control = ((self.control_id is not None and not in_window)
+                        or (in_window and inputs.control_id != self.control_id))
+    if forget_control:
+      self.sign_released = self.released = self.driver_released = self.go_latched = False
+      self.release_stop_cleared = self.release_seen_clear = False
+      self.release_clear_frames = self.stop_request_frames = self.release_frames = self.go_frames = 0
+      self.control_id = inputs.control_id if in_window else None
 
     # Hold kind and positive go are latched independently. A brief invalid frame inhibits acceleration
     # in the planner but does not withdraw a confirmed departure and force another six-frame stop.
@@ -372,7 +390,7 @@ class SpeedArbiter:
       if not self.released:
         self.driver_released = driver_go
         if driver_go and self.hold is Hold.SIGN:
-          self.sign_released = True
+          self.sign_released = inputs.control_id is not None
         self.release_stop_cleared = False
         self.release_clear_frames = 0
         self.release_seen_clear = False
@@ -388,9 +406,10 @@ class SpeedArbiter:
     if not reset_evidence(inputs):
       self.reset_confirmed = False
     stopping = stop_bound(inputs) and not self.reset_confirmed
-    allowed = map_allows(inputs.map_evidence) or stopping
+    allowed = map_allows(inputs.map_evidence) or stopping or inputs.lead_braking
     # W limits NEW admissions only. Existing braking authority survives every road/map transition.
-    if inputs.motorway and inputs.map_evidence is not MapEvidence.CONTROL_AHEAD and not strict_stop_bound(inputs) and not sustained_brake:
+    if (inputs.motorway and inputs.map_evidence is not MapEvidence.CONTROL_AHEAD
+        and not strict_stop_bound(inputs) and not sustained_brake and not inputs.lead_braking):
       allowed = False
     elif inputs.motorway and sustained_brake:
       allowed = True
@@ -423,6 +442,8 @@ class SpeedArbiter:
     else:
       if ask.hard:
         self._enter(ask.reason)
+      elif inputs.lead_braking:
+        self._enter(Reason.BRAKING)
       elif standstill_like and not go:
         self._enter(Reason.STANDSTILL)
       elif not go and inputs.motorway and sustained_brake:

@@ -9,6 +9,7 @@ regenerates them in a reviewed commit, as the harness manifest is.
 import hashlib
 import json
 import random
+import struct
 
 import numpy as np
 import pytest
@@ -28,12 +29,13 @@ DIGESTS = {
 }
 
 
-def trace(monkeypatch, seed, frames=FRAMES):
+def trace(monkeypatch, seed, frames=FRAMES, *, exact=False):
   rng = random.Random(seed)
   planner, sm = tm._setup(monkeypatch, True, raw=0., cruise=.5, lead=1.)
   sm['vehicleParameters'] = log.VehicleParameters.new_message(angleOffsetDeg=0.0)
   sm.logMonoTime['modelV2'] = 0
   t, v, rows, mode = 100., 20., [], 'cruise'
+  packed = bytearray()
   for i in range(frames):
     t += .05
     sm.logMonoTime['modelV2'] = int(t * 1e9)
@@ -81,11 +83,15 @@ def trace(monkeypatch, seed, frames=FRAMES):
                                                    leadTwo={'present': rng.random() < .2, 'dRel': rng.uniform(0., 80.), 'vLead': rng.uniform(0., 30.)})
     planner.update(sm)
     assert not planner.combined_active and not planner.hold_stop
+    if exact:
+      packed.extend(struct.pack('<d?i??dd', float(planner.output_a_target), bool(planner.output_should_stop), int(planner.mpc.source),
+                                bool(planner.model_controls_speed), bool(planner.model_switch_blending),
+                                float(planner.a_cruise), float(planner.model_switch_prev_a)))
     rows.append([round(float(planner.output_a_target), 9) if np.isfinite(planner.output_a_target) else 'nan', bool(planner.output_should_stop),
                  int(planner.mpc.source), bool(planner.model_controls_speed), bool(planner.model_switch_blending),
                  round(float(planner.a_cruise), 9) if np.isfinite(planner.a_cruise) else 'nan',
                  round(float(planner.model_switch_prev_a), 9) if np.isfinite(planner.model_switch_prev_a) else 'nan'])
-  return rows
+  return bytes(packed) if exact else rows
 
 
 def digest(rows):
@@ -97,3 +103,18 @@ def test_off_trace_is_bit_identical_to_the_recorded_upstream_planner(monkeypatch
   rows = trace(monkeypatch, seed)
   assert len(rows) == FRAMES
   assert digest(rows) == DIGESTS[seed]
+
+
+# Raw IEEE-754 bytes recorded independently on ea46ee62, without decimal rounding or NaN normalization.
+EXACT_DIGESTS = {
+  1: '5ccbd1332c7fb44fe1a61c9fd623247475b429ba747030195bd0c0eaa72d0c09',
+  2: '8f9919e41e1849d8f2014ad37def8824a24a94103f20f0bb7ffe7fef725314bc',
+  3: '51684cca20044155dfe18e94f9d13aea7ed9353b1d5ca12cf5de1cb5ea80925c',
+}
+
+
+@pytest.mark.parametrize('seed', sorted(EXACT_DIGESTS))
+def test_off_trace_exact_ieee_bytes_match_main(monkeypatch, seed):
+  data = trace(monkeypatch, seed, exact=True)
+  assert len(data) == FRAMES * struct.calcsize('<d?i??dd')
+  assert hashlib.sha256(data).hexdigest() == EXACT_DIGESTS[seed]
