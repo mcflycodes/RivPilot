@@ -9,7 +9,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -23,7 +22,7 @@ from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPl
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP, LongitudinalPlanSource
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.controller import CombinedSpeedControl
-from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.map_corroboration import MapCorroboration
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.map_corroboration import MapCorroboration, Evidence
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import MapEvidence
 from openpilot.cereal import messaging, custom
 from opendbc.car import structs
@@ -60,7 +59,7 @@ class Rig:
     self.t = 100.
     self.evidence = MapEvidence.CLEAR
     self.road = 'motorway'
-    self.p.combined_speed.map.evidence = lambda now=None: SimpleNamespace(
+    self.p.combined_speed.map.evidence = lambda now=None: Evidence(
       kind=self.evidence, control_kind='signal' if self.evidence == MapEvidence.CONTROL_AHEAD else '', distance_m=150.,
       applies=True, mono_time=self.t, status='', horizon_m=400., highway=self.road)
     self.speed, self.accel, self.distance = speed, 0., 0.
