@@ -48,6 +48,10 @@ MODEL_SWITCH_REFRESH_FRAMES = 10  # 0.5 s at the 20 Hz planner rate
 MODEL_SWITCH_MIN_SPEED = HANDBACK_MIN_SPEED
 MODEL_SWITCH_JERK = 1.0  # m/s^3
 COMBINED_STOP_JERK = 8.0  # m/s^3: 0.4 m/s^2 per model frame; soft stop entry without positive cruise easing
+# PR #35 follow-up raw-exit hold study: longer quiet-track confirmation reduces
+# noise cycling; retain the shorter hold for dropouts and departed leads.
+COMBINED_LEAD_TRACK_HOLD = 1.5  # seconds continuously at <=0.1 m/s closing
+COMBINED_LEAD_LOST_HOLD = .75  # maximum remaining hold without a usable track
 HOLD_STOP_ACCEL = 0.0  # device-patch combined-speed: a held stop asks for no acceleration and keeps shouldStop
 
 
@@ -263,9 +267,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
 
     remaining = getattr(self, 'combined_lead_guard_remaining', 0.)
+    rate = lead_closing_speed(sm) if self.combined_active else None
     if self.combined_active and not reset_state:
       qualifying = closing_lead(sm) or (remaining > 1e-6 and closing_lead(sm, retaining=True))
-      self.combined_lead_guard_remaining = .75 if qualifying else max(0., remaining - self.dt)
+      hold = COMBINED_LEAD_TRACK_HOLD if rate is not None else COMBINED_LEAD_LOST_HOLD
+      self.combined_lead_guard_remaining = hold if qualifying else max(0., min(remaining, hold) - self.dt)
     else:
       self.combined_lead_guard_remaining = 0.
     lead_guard = self.combined_lead_guard_remaining > 1e-6
@@ -276,7 +282,6 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       target = min(raw_model, 0.) if math.isfinite(raw_model) else 0.
       comfort = max(target, prev_output_a_target - MODEL_SWITCH_JERK * self.dt) if prev_output_a_target > 0. else target
       bound = min(comfort, raw_model) if math.isfinite(raw_model) else target
-      rate = lead_closing_speed(sm)
       if rate is not None and rate <= .3 and not closing_lead(sm):
         # Outside the original entry envelope: approach 0.15 m/s closing without
         # overshooting it and cycling between model braking and positive cruise.

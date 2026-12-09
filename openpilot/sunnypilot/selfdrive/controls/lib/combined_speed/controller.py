@@ -129,8 +129,8 @@ def closing_lead(sm, *, retaining: bool = False) -> bool:
 
   A >0.3 m/s margin rejects relative-speed noise. TTC <15 s covers the native
   8 s approach before MPC braking; 2 s headway covers nearby slower traffic.
-  Once active, closing >0.1 m/s retains the guard. Exit needs 0.75 s with no
-  track closing above 0.1 m/s (including absent tracks).
+  Once active, closing >0.1 m/s retains the guard. The planner times quiet
+  reported tracks separately from track loss; neither changes this raw rule.
   """
   try:
     radar = sm['radarState']

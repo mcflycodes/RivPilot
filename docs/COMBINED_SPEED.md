@@ -542,8 +542,10 @@ TTC or two seconds headway adds `min(unboosted model + curve, 0)` to acceleratio
 selection. The margin rejects relative-speed noise; 15 seconds covers the native
 8-second closing case before the MPC brakes; two-second headway covers close
 slower traffic without the former three-second authority admission. It retains
-the guard until closing is at most 0.1 m/s for 0.75 seconds, including dropouts,
-and eases positive acceleration on release using the existing recovery ramp.
+the guard until closing is at most 0.1 m/s for 1.5 seconds with a usable track
+still reported. Losing all usable tracks caps the remaining hold at 0.75 seconds;
+flickering quiet tracks do not restart it. Positive acceleration on release uses
+the existing recovery ramp.
 Disengaging or disabling combined clears the timer. Invalid radar retains the
 existing degraded-input acceleration inhibition; it cannot enable acceleration.
 
@@ -560,7 +562,8 @@ or remote slowly closing leads do not trigger the guard.
 
 Guard entry remains >0.3 m/s closing in the existing TTC/headway envelope.
 An active guard stays active while either track closes >0.1 m/s; exit needs
-0.75 s continuously at or below 0.1 m/s, or without a usable track. In the
+1.5 s continuously at or below 0.1 m/s while a finite, present track remains.
+Without a usable track, at most 0.75 s remains. In the
 0.1–0.3 m/s band, braking tapers toward 0.15 m/s closing at no more than
 1 m/s³ upward jerk. The 0.15 target sits inside the hysteresis band, avoiding
 repeated release/re-entry as speed quantization crosses the 0.1 threshold.
@@ -591,11 +594,14 @@ The guard does not restore following distance after radar loss. The native
 pre-guard stock ACC measured 0.88–0.93. Braking during a dropout and subsequent
 release are command protections, not a following-distance recovery controller.
 
+The PR #35 follow-up raw-exit hold study found that longer quiet-track
+confirmation reduces cycling, while filtered exit and minimum-on-time variants
+helped little or worsened it. The guard therefore uses named 1.5 s reported-track
+and 0.75 s lost-track holds, with unchanged raw entry and exit-rate thresholds.
 The native noisy-settling case uses seeded AR(1) lead-speed noise with 0.29 m/s
-marginal deviation and 0.47 lag-one correlation. Over 300 seconds, merged R3
-and this guard both make 74 transitions and 74 acceleration sign changes;
-p90 guard duration is 10.575 seconds in both. This retains a comfort limitation,
-not a noise-suppression claim. Entry remains unfiltered: delaying the raw-envelope
-bound would violate its same-frame safety contract, while filtering only the
-latch would leave the immediate brake intervention. Exit retention is not
-extended to mask transitions or lengthen episodes.
+marginal deviation and 0.47 lag-one correlation. It compares the previous 0.75 s
+policy with the new hold in the same production planner and requires at least
+50% fewer transitions and acceleration sign changes, without a smaller minimum
+gap. Longer episodes are expected; the no-track expiry and lane-change recovery
+are checked separately. Entry remains immediate and unfiltered, including the
+history-independent raw-model bound that takes priority over comfort.

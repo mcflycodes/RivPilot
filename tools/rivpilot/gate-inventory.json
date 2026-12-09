@@ -7,6 +7,10 @@
     "(path:line). A new entry needs the repository owner's approval."
   ],
   "patch_tests": [
+    "tools/rivpilot/tests/test_guard_r3.py::test_no_usable_track_keeps_short_hold[absent-leadOne]",
+    "tools/rivpilot/tests/test_guard_r3.py::test_no_usable_track_keeps_short_hold[absent-leadTwo]",
+    "tools/rivpilot/tests/test_guard_r3.py::test_no_usable_track_keeps_short_hold[nonfinite-leadOne]",
+    "tools/rivpilot/tests/test_guard_r3.py::test_no_usable_track_keeps_short_hold[nonfinite-leadTwo]",
     "tools/rivpilot/tests/test_guard_r4.py::test_bound_against_continuously_fed_shadow_off[-0.15-relaxed]",
     "tools/rivpilot/tests/test_guard_r4.py::test_bound_against_continuously_fed_shadow_off[-0.15-standard]",
     "tools/rivpilot/tests/test_guard_r4.py::test_bound_against_continuously_fed_shadow_off[-0.15-aggressive]",
