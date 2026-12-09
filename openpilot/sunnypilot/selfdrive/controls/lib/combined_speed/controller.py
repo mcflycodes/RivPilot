@@ -161,8 +161,8 @@ def lead_braking(sm, *, retaining: bool = False, relevant: bool = False) -> bool
   Match the guard's >0.3 / >0.1 m/s entry/retention margins. Inside five seconds
   the lead may explain braking before the urgent guard's TTC / two-second envelope.
   A firm (<=-1 m/s^2) model brake and a forecast-relevant lead also corroborate
-  smaller positive closure: neither alone is sufficient. Admit on that frame;
-  there is no provisional acceleration cap to outlive an admission decision.
+  smaller positive closure: neither alone is sufficient. Apply the brake on that
+  frame without latching model authority. There is no provisional admission cap.
   """
   if not radar_ok(sm) or not service_ok(sm, 'modelV2') or sm['modelV2'].action.desiredAcceleration >= 0.:
     return False
@@ -331,7 +331,6 @@ class CombinedSpeedControl:
     inputs = arbiter_inputs(sm, long_active, fcw, self.evidence, model_valid, longitudinal_valid, self.driver_intent.update(sm), nonmodel_target)
     self.lead_braking = (long_active and inputs.model_valid and inputs.longitudinal_valid
                          and lead_braking(sm, retaining=self.lead_braking, relevant=inputs.lead_reason))
-    inputs = replace(inputs, lead_braking=self.lead_braking)
     self.acceleration_allowed = inputs.model_valid and inputs.longitudinal_valid
     self.output = self.arbiter.update(inputs)
     if self.output.suppressed and not self._refusal_logged:

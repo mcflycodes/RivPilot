@@ -133,7 +133,6 @@ class ArbiterInputs:
   control_kind: str = ""  # the lookup's control kind behind CONTROL_AHEAD (signal, stop, all_way_stop, ...)
   control_distance_m: float = 0.0  # m along the road to it, negative once passed
   control_id: int | None = None  # OSM node ID; never infer identity from distance
-  lead_braking: bool = False  # any negative model request towards a confirmed closing radar lead
   driver_go: bool = False  # a resume or accelerate press, or the gas: the driver's positive go
   nonmodel_target: float = 0.
   plan_tail_min: float = 0.
@@ -406,10 +405,10 @@ class SpeedArbiter:
     if not reset_evidence(inputs):
       self.reset_confirmed = False
     stopping = stop_bound(inputs) and not self.reset_confirmed
-    allowed = map_allows(inputs.map_evidence) or stopping or inputs.lead_braking
+    allowed = map_allows(inputs.map_evidence) or stopping
     # W limits NEW admissions only. Existing braking authority survives every road/map transition.
     if (inputs.motorway and inputs.map_evidence is not MapEvidence.CONTROL_AHEAD
-        and not strict_stop_bound(inputs) and not sustained_brake and not inputs.lead_braking):
+        and not strict_stop_bound(inputs) and not sustained_brake):
       allowed = False
     elif inputs.motorway and sustained_brake:
       allowed = True
@@ -442,8 +441,6 @@ class SpeedArbiter:
     else:
       if ask.hard:
         self._enter(ask.reason)
-      elif inputs.lead_braking:
-        self._enter(Reason.BRAKING)
       elif standstill_like and not go:
         self._enter(Reason.STANDSTILL)
       elif not go and inputs.motorway and sustained_brake:

@@ -85,10 +85,13 @@ hand-back. The 3 m/s tolerance accommodates slowing to open a following gap;
 it does not excuse a 48 mph preference behind a 62.6 mph pulling-away lead.
 
 There is no provisional confirmation acceleration cap. Any negative model request
-towards a radar-confirmed closing lead within max(50 m, 5 s) is admitted immediately
+towards a radar-confirmed closing lead within max(50 m, 5 s) contributes an immediate
+transient braking candidate, without changing model authority,
 with >0.3 m/s closing to enter and >0.1 m/s to retain. A firm request (at or below
-−1 m/s²) plus a forecast-relevant lead also admits at smaller positive closure:
-this corroborated brake does not wait for the urgent guard's threshold. Its raw
+−1 m/s²) plus a forecast-relevant lead also brakes at smaller positive closure:
+this corroborated brake does not wait for the urgent guard's threshold. It applies
+only outside an active urgent guard, preserving that guard's taper and holds, and
+releases with the closing evidence; acceleration recovers at 1 m/s³. Its raw
 braking candidate prevents positive acceleration, including for weak −0.05, −0.5
 and −0.59 requests. Radar noise of ±0.01 m/s alone cannot latch a zero-acceleration
 cap on a refused −0.65 request. The urgent closing-lead guard's TTC/headway envelope,

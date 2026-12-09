@@ -192,8 +192,15 @@ def test_any_model_brake_towards_confirmed_closing_radar_has_no_positive_output(
   lead(r, 80., 24.5)  # outside urgent guard: TTC=160 s, headway=3.2 s
   for _ in range(10):
     a, _, authority, _ = r.advance()
-    assert authority and a <= brake + 1e-6
+    assert a <= brake + 1e-6
+    if brake > -.6:
+      assert not authority  # transient lead braking must not latch the model preference
     assert r.p.combined_lead_guard_remaining == 0.  # no change to urgent guard semantics
   lead(r, 80., 24.85)  # retain through small noise, until <=0.1 m/s closing
   assert r.advance()[0] <= brake + 1e-6
   assert r.p.combined_speed.lead_braking
+  lead(r, 0., 0., present=False)
+  rows = drive(r, 30)
+  if brake > -.6:
+    assert not any(row[2] for row in rows)
+    assert rows[-1][0] > .5  # recovery after track loss, even if the weak model brake persists

@@ -313,7 +313,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       source = self.mpc.source if self.mpc.source in (LongitudinalPlanSource.lead0, LongitudinalPlanSource.lead1) else LongitudinalPlanSource.e2e
       candidates.append((bound, source, output_should_stop_e2e))
 
-    if self.combined_active and self.combined_speed.lead_braking:
+    if self.combined_active and self.combined_speed.lead_braking and not lead_guard:
       # Any model brake towards a radar-confirmed closing lead is an immediate
       # candidate. Map admission and switch easing cannot produce acceleration.
       candidates.append((min(output_a_target_e2e, sm['modelV2'].action.desiredAcceleration, 0.),
@@ -365,7 +365,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       # Applies to cruise as well as model/MPC, after easing: degraded inputs never propel the vehicle.
       output_a_target = min(output_a_target, 0.)
       self.combined_recovering = True
-    elif lead_guard:
+    elif lead_guard or (self.combined_active and self.combined_speed.lead_braking):
       self.combined_recovering = True  # ease the release too; no acceleration jump after a dropout
     elif getattr(self, 'combined_recovering', False):
       # Restore acceleration from the value actually sent, never the cruise state that ran ahead while inhibited.

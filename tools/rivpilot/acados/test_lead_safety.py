@@ -450,7 +450,9 @@ def test_native_lead_outside_entry_envelope(ttc):
       runs['ON' if enabled else 'OFF'] = rows
   stats = save(f'outside_envelope_{ttc}', runs)
   assert not runs['ON'][0]['guard']
-  assert any(r['guard'] for r in runs['ON'])
+  # Corroborated model braking can now resolve closure before the urgent envelope
+  # is reached. Require braking, not an eventual guard entry made unnecessary by it.
+  assert any(r['a'] < 0. for r in runs['ON'])
   assert stats['ON']['min_gap'] >= 5.
   assert stats['ON']['min_ttc'] >= 2.
   assert not stats['ON']['fcw']
