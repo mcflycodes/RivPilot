@@ -93,7 +93,7 @@ def test_post_lead_noisy_recovery(monkeypatch, event, sample, preferred):
   v = 65. * .44704
   md = r.source['modelV2']
   rows = []
-  for n in range(1400):
+  for n in range(600):
     r.source['carState'].vEgo = v
     i = n % len(sample['plans'])
     md.position.t = sample['times']

@@ -1,8 +1,7 @@
 """Native MPC safety regression: ideal 20 Hz plant, real planner/update and SubMaster.
 
 This deliberately runs separately from the compiler-free suite. Only Params, map
-lookup, socket transport and unrelated SP cap controllers are isolated. Acceleration
-is applied without actuator lag; these are planner regressions, not road validation.
+lookup, socket transport and unrelated SP cap controllers are isolated. The default plant is ideal; one case adds actuator lag. These are planner regressions, not road validation.
 """
 import gzip
 import hashlib
@@ -138,12 +137,16 @@ def summary(rows):
   ttcs = [r['ttc'] for r in rows if r['ttc'] is not None]
   phase = [r['ttc'] for r in rows[10:] if r['ttc'] is not None and r['closing'] > .3]
   stopped = next((r for r in rows if r['v'] < .01), None)
+  after_lead = [r for r in rows if 'after_lead_event_s' in r]
   return {'min_gap': min(gaps) if gaps else None, 'min_ttc': min(ttcs) if ttcs else None,
               'closing_phase_ttc': min(phase) if phase else None,
               'peak_decel': -min(r['a'] for r in rows), 'fcw': any(r['fcw'] for r in rows),
               'stop_distance': stopped['x'] if stopped else None, 'end_mph': rows[-1]['v'] / MPH,
               'max_closing_accel': max((r['a'] for r in rows if r['gap'] is not None and r['closing'] > .01), default=None),
               'brake_time': next((i * DT for i, r in enumerate(rows) if r['a'] < -.1), None),
+              'handback_s': next((r['after_lead_event_s'] for r in after_lead if not r['model']), None),
+              'recovery_s': next((r['after_lead_event_s'] for r in after_lead if r['v'] / MPH >= 64.5), None),
+              'below_60_after_lead_s': DT * sum(r['v'] / MPH < 60. for r in after_lead),
               'frames': len(rows), 'max_solve_ms': 1000 * max(r['solve_s'] for r in rows)}
 
 
@@ -271,11 +274,11 @@ def test_native_post_lead_recovery(event):
         raw = float(np.clip(.2 * (48 * MPH - r.speed), -.1, .1)) + sample['action_noise'][i]
         rows.append(r.step(raw, lead_x - r.distance if present else None, lead_v,
                            recorded={'times': sample['times'], 'plan': sample['plans'][i]}))
+        if n >= 40:
+          rows[-1]['after_lead_event_s'] = (n - 40) * DT
         lead_x += lead_v * DT
       runs['ON' if enabled else 'OFF'] = rows
   stats = save('post_lead_' + event, runs)
-  for mode, rows in runs.items():
-    stats[mode]['handback_s'] = next((max(0., (n - 40) * DT) for n in range(40, len(rows)) if not rows[n]['model']), None)
   assert stats['ON']['handback_s'] <= 2.
   assert not any(row['model'] for row in runs['ON'][80:])
   assert min(row['v'] / MPH for row in runs['ON'][40:]) >= 60.

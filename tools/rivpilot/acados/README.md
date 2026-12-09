@@ -29,7 +29,8 @@ limit is reported as such, never described as a safe stop. ON must not worsen OF
 Renewed stops at two/eight seconds retain the PR31 8 m/s³ entry ramp. Their stop
 distance must be within 1.8 m of OFF: the accepted 20 m/s ramp cost was
 112.885003 − 111.112046 = 1.772957 m. Recorded recovery covers the sanitized noisy
-48-in-65 plans. Post-lead tests require authority release within two seconds and
+48-in-65 plans. A separate normalized ten-second review stretch adds post-lead
+coverage; its fixture contains no route, location or absolute time metadata. Post-lead tests require authority release within two seconds and
 recovery to the set speed.
 
 ## Safety fix and authority lifetime
