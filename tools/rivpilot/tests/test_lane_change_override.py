@@ -469,13 +469,15 @@ def test_finished_lane_change_releases_guard_during_held_signal_turn(left, trigg
 
   # Slow before the model's lane-change probability settles; keep the signal.
   cs.vEgo = 12 * CV.MPH_TO_MS
-  advance(10, 1.)
+  advance(5, 1.)
   assert dh.lane_change_state == OFF
   assert dh.lane_turn_direction != custom.ModelDataV2SP.TurnDirection.none
   assert guard.direction != log.LaneChangeDirection.none
   # Unmarked turn geometry cannot satisfy paused-maneuver recovery.
   model.laneLineProbs = [0.] * 4
-  advance(5, 0.)
+  # The instant 1.0 -> 0.0 step matches the model under a turn pulse: routes
+  # 1d, 1e and 2d drop to 0.000 one model frame after turn desire starts.
+  advance(6, 0.)  # Stop between helper updates, on a 100 Hz guard-only tick.
   assert guard.direction == log.LaneChangeDirection.none
   assert not guard.takeover_armed
 
@@ -483,6 +485,9 @@ def test_finished_lane_change_releases_guard_during_held_signal_turn(left, trigg
     cs.vEgo = 0.
     advance(300, 0.)
   cs.steeringTorque = {"none": 0., "counter": -1.2, "turning": 2.6, "bsm": 0., "queue": -1.1}[trigger] * sign
+  # carState BSM can reach selfdrived up to one model frame before the helper's
+  # updated turn direction. Exercise that guard tick before the helper sees BSM.
+  assert guard.test_frame % 5 != 0
   cs.leftBlindspot = trigger == "bsm" and left
   cs.rightBlindspot = trigger == "bsm" and not left
   advance(6, 0.)  # Includes the queue's single 60 ms counter-torque blip.

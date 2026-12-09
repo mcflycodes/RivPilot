@@ -31,9 +31,13 @@ The guard tracks a direction from a lane change this system actually started
 (the helper's starting/finishing state). Model desire probability alone never
 creates a pause or a disengaged pending guard. A latched direction survives
 disengagement/re-engagement until the plan settles. An unpaused maneuver releases its direction and takeover
-counters as soon as the helper is off, turn desire is none and lane-change probability is below 0.02. Ordinary
-curve torque or later BSM cannot act on a completed maneuver. A new start gets a fresh release-to-arm latch.
-Strict geometric recovery applies to paused or disengaged maneuvers.
+counters as soon as the helper is off and lane-change probability is below 0.02, including while low-speed
+turn desire is active (the model's lane-change probability drops to about zero when the turn pulse arrives).
+Ordinary curve torque or later BSM cannot act on a completed maneuver. A new start gets a fresh release-to-arm
+latch. Paused or disengaged maneuvers keep strict geometric recovery, including turn desire none.
+
+With LaneTurnDesire ON and LaneTurnValue set to 19 mph, a lane change cut short below 19 mph releases the
+guard at turn onset. This is release 2 behavior, about 0.5–3 seconds earlier than with LaneTurnDesire OFF.
 
 Opposing torque >=1.0 Nm needs five consecutive 100 Hz samples, armed from the
 start. Interrupted spikes reset the counter. Same-direction >=2.5 Nm takeover
