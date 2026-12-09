@@ -115,11 +115,13 @@ class Rig:
   def handback(self, enabled, pause=8.):
     # Enter before a motorway match, then provide affirmative nonbraking reset.
     self.road = ''
+    self.evidence = MapEvidence.UNKNOWN
     for _ in range(8):
       self.step(-.8)
     if enabled:
       assert self.p.model_controls_speed
     self.road = 'motorway'
+    self.evidence = MapEvidence.CLEAR
     for _ in range(round((1. + pause) / DT)):
       self.step()
     if enabled:
