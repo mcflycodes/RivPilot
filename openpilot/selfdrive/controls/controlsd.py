@@ -132,6 +132,8 @@ class Controls(ControlsExt):
 
     if not CC.latActive:
       self.LaC.reset()
+      if self.CP.brand == 'rivian' and self.sm['selfdriveStateSP'].laneChangePaused:
+        self.desired_curvature = self.curvature
     if not CC.longActive:
       self.LoC.reset()
 
@@ -161,6 +163,10 @@ class Controls(ControlsExt):
       actuators.curvature = float(lateral_output)
     else:
       actuators.steeringAngleDeg = float(lateral_output)
+    if self.CP.brand == 'rivian' and self.sm['selfdriveStateSP'].laneChangePaused:
+      actuators.torque = 0.0
+      actuators.steeringAngleDeg = 0.0
+      actuators.curvature = 0.0
     # Ensure no NaNs/Infs
     for p in ACTUATOR_FIELDS:
       attr = getattr(actuators, p)

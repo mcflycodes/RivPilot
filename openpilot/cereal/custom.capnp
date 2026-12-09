@@ -71,6 +71,7 @@ struct SelfdriveStateSP @0x81c2f05a394cf4af {
   intelligentCruiseButtonManagement @1 :IntelligentCruiseButtonManagement;
   buttonsPressed @2 :UInt16;
   buttonsReleaseToggle @3 :UInt16;
+  laneChangePaused @4 :Bool;
 
   enum AudibleAlert {
     none @0;
@@ -487,6 +488,9 @@ struct OnroadEventSP @0xda96579883444c35 {
     jetlinkLinkLost @36;
     jetlinkChime @37;
     speedLimitDataLost @38;
+    laneChangePaused @39;
+    laneChangePausedTakeControl @40;
+    laneChangeDataUnavailable @41;
   }
 }
 
@@ -591,6 +595,9 @@ struct BackupManagerSP @0xf98d843bfd7004a3 {
 
 struct CarStateSP @0xb86e6369214c01c8 {
   speedLimit @0 :Float32;
+  bsmValid @1 :Bool;
+  wheelTouchValid @2 :Bool;
+  wheelTouched @3 :Bool;
 }
 
 struct LiveMapDataSP @0xf416ec09499d9d19 {
