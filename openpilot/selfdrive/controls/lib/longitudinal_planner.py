@@ -91,6 +91,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.combined_recovering = False
     self.combined_stop_braking = False
     self.combined_stop_easing = False
+    self.combined_lead_guard_remaining = 0.
     self.combined_active = False  # the arbiter decides (setting on, Legacy off)
     self.hold_stop = False  # a held stop (stop sign, stopped lead) stays in the candidates whoever has the speed
     self.model_valid = True
@@ -146,7 +147,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       return
     decision = self.combined_speed.update(sm, long_active=not reset_state, fcw=fcw, now=sm.logMonoTime['modelV2'] / 1e9,
                                           model_valid=self.model_valid, longitudinal_valid=self.combined_mpc_valid, nonmodel_target=nonmodel_target)
-    switch = switch_model(self.model_controls_speed, decision.model_controls_speed, decision.hard or decision.lead_braking, decision.go, reset_state, v_ego)
+    switch = switch_model(self.model_controls_speed, decision.model_controls_speed, decision.hard, decision.go, reset_state, v_ego)
     if switch.switched:
       self.model_controls_speed = switch.model_controls_speed
       # eased in only while openpilot is controlling the speed (otherwise the state reset covers it) and never for a
@@ -161,7 +162,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.model_switch_prev_a = min(self.model_switch_prev_a, 0.)
       self.model_switch_blending = self.combined_stop_easing = True
     self.combined_stop_braking = stop_braking
-    if decision.hard or decision.lead_braking:
+    if decision.hard:
       self.model_switch_blending = False
       self.combined_stop_easing = False
     elif not decision.model_controls_speed:
@@ -285,13 +286,19 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
         self.model_switch_blending = eased_e2e != output_a_target_e2e
         output_a_target_e2e = eased_e2e
       candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
-    if self.combined_active and closing_lead(sm):
+    if self.combined_active and not reset_state:
+      self.combined_lead_guard_remaining = .75 if closing_lead(sm) else max(0., getattr(self, 'combined_lead_guard_remaining', 0.) - self.dt)
+    else:
+      self.combined_lead_guard_remaining = 0.
+    lead_guard = self.combined_lead_guard_remaining > 1e-6
+    if lead_guard:
       # Same-input OFF bound: stock selects min(MPC, cruise, boosted model).
       # Boost is nonnegative; the unboosted model+curve candidate is therefore
       # no greater than stock's model candidate, even with different boost history.
       # ON's cruise limits are no higher than OFF's. Retain both other candidates
       # and bypass model admission/easing for this bound. Zero also forbids throttle
-      # while closing, including when every stock candidate requests acceleration.
+      # inside the closing envelope (plus 0.75 s dropout hysteresis). This does
+      # not admit or prolong model authority.
       raw_model = sm['modelV2'].action.desiredAcceleration + curve_offset
       bound = min(raw_model, 0.) if math.isfinite(raw_model) else 0.
       candidates.append((bound, LongitudinalPlanSource.e2e, output_should_stop_e2e))
@@ -311,6 +318,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       # Applies to cruise as well as model/MPC, after easing: degraded inputs never propel the vehicle.
       output_a_target = min(output_a_target, 0.)
       self.combined_recovering = True
+    elif lead_guard:
+      self.combined_recovering = True  # ease the release too; no acceleration jump after a dropout
     elif self.combined_active and getattr(self, 'combined_recovering', False):
       # Restore acceleration from the value actually sent, never the cruise state that ran ahead while inhibited.
       eased = min(output_a_target, prev_output_a_target + MODEL_SWITCH_JERK * self.dt)

@@ -33,7 +33,8 @@ REPORT = Path(os.environ.get('ACADOS_REPORT_DIR', 'acados-report'))
 
 
 class Rig:
-  def __init__(self, patch, enabled, speed=29.):
+  def __init__(self, patch, enabled, speed=29., lag=0., personality='standard'):
+    self.lag = lag
     assert native.__file__.endswith('.so'), native.__file__
     params = host_env.MemoryParams({'RivPilotCombinedSpeed': enabled})
     patch.setattr('openpilot.selfdrive.controls.lib.longitudinal_planner.Params', lambda: params)
@@ -54,7 +55,7 @@ class Rig:
     self.source['carState'].vCruise = 65 * MPH * 3.6
     self.source['controlsState'].longControlState = 'pid'
     self.source['selfdriveState'].enabled = True
-    self.source['selfdriveState'].personality = 'standard'
+    self.source['selfdriveState'].personality = personality
     self.source['modelV2'].init('leadsV3', 2)
     self.t = 100.
     self.evidence = MapEvidence.CLEAR
@@ -64,7 +65,7 @@ class Rig:
       applies=True, mono_time=self.t, status='', horizon_m=400., highway=self.road)
     self.speed, self.accel, self.distance = speed, 0., 0.
 
-  def step(self, raw=0., gap=None, lead_v=0., lead_a=0., stop_plan=False, recorded=None):
+  def step(self, raw=0., gap=None, lead_v=0., lead_a=0., stop_plan=False, recorded=None, track='leadOne', radar_valid=True):
     self.t += DT
     cs = self.source['carState']
     cs.vEgo, cs.aEgo, cs.standstill = self.speed, self.accel, self.speed < .01
@@ -79,7 +80,8 @@ class Rig:
       md.position.x = (np.asarray(recorded['plan']['x']) * self.speed).tolist()
     md.action.desiredAcceleration = raw
     md.action.shouldStop = stop_plan and self.speed < .5
-    lead = self.source['radarState'].leadOne
+    self.source['radarState'].leadOne.present = self.source['radarState'].leadTwo.present = False
+    lead = getattr(self.source['radarState'], track)
     lead.present = gap is not None
     lead.dRel, lead.vLead, lead.vRel = gap or 0., lead_v, lead_v - self.speed
     lead.aLeadK, lead.aLeadTau, lead.modelProb = lead_a, 1.5, 1.
@@ -90,7 +92,7 @@ class Rig:
     for s in self.services:
       event = messaging.new_message(s)
       setattr(event, s, self.source[s])
-      event.valid, event.logMonoTime = True, int(self.t * 1e9)
+      event.valid, event.logMonoTime = s != 'radarState' or radar_valid, int(self.t * 1e9)
       events.append(event.as_reader())
     self.sm.update_msgs(self.t, events)
     self.p.update(self.sm)
@@ -106,9 +108,11 @@ class Rig:
                'ttc': gap / closing if gap is not None and closing > 1e-6 else None,
                'fcw': bool(self.p.fcw), 'model': bool(self.p.model_controls_speed), 'mpc_a': mpc_a,
                'stop': bool(self.p.output_should_stop), 'reason': str(pub.combinedSpeed.reason), 'solve_s': float(self.p.mpc.solve_time)}
-    next_v = max(0., self.speed + DT * a)
+    applied = a if not self.lag else self.accel + DT / self.lag * (a - self.accel)
+    row['applied_a'] = applied
+    next_v = max(0., self.speed + DT * applied)
     self.distance += (self.speed + next_v) * DT / 2
-    self.speed, self.accel = next_v, a
+    self.speed, self.accel = next_v, applied
     return row
 
   def handback(self, enabled, pause=8.):
@@ -132,8 +136,10 @@ class Rig:
 def summary(rows):
   gaps = [r['gap'] for r in rows if r['gap'] is not None]
   ttcs = [r['ttc'] for r in rows if r['ttc'] is not None]
+  phase = [r['ttc'] for r in rows[10:] if r['ttc'] is not None and r['closing'] > .3]
   stopped = next((r for r in rows if r['v'] < .01), None)
   return {'min_gap': min(gaps) if gaps else None, 'min_ttc': min(ttcs) if ttcs else None,
+              'closing_phase_ttc': min(phase) if phase else None,
               'peak_decel': -min(r['a'] for r in rows), 'fcw': any(r['fcw'] for r in rows),
               'stop_distance': stopped['x'] if stopped else None, 'end_mph': rows[-1]['v'] / MPH,
               'max_closing_accel': max((r['a'] for r in rows if r['gap'] is not None and r['closing'] > .01), default=None),
@@ -168,7 +174,8 @@ def test_lead_comparison(scenario):
       rows = []
       for _ in range(800):
         lead_a = -2. if scenario in ('queue', 'signal') and lead_v > 0. else 0.
-        rows.append(r.step(-1.2, lead_x - r.distance, lead_v, lead_a, stop_plan=scenario == 'signal'))
+        raw = -1.2 if r.speed > lead_v + .01 else 0.
+        rows.append(r.step(raw, lead_x - r.distance, lead_v, lead_a, stop_plan=scenario == 'signal'))
         next_lead_v = max(0., lead_v + DT * lead_a)
         lead_x += (lead_v + next_lead_v) * DT / 2
         lead_v = next_lead_v
@@ -183,14 +190,15 @@ def test_lead_comparison(scenario):
   assert on['min_ttc'] >= 2.
   assert on['min_gap'] >= off['min_gap'] - .001
   assert on['min_ttc'] >= off['min_ttc'] - .001
+  assert on['closing_phase_ttc'] >= off['closing_phase_ttc'] - .001
   assert on['max_closing_accel'] <= 1e-6
   assert on['max_closing_accel'] <= off['max_closing_accel'] + 1e-6
   assert not on['fcw'] or off['fcw']
   assert on['brake_time'] <= .5
   if scenario in ('queue', 'signal'):
     assert on['stop_distance'] is not None
-  # Closing radar now admits the model on frame zero; safety limits above are unchanged.
-  assert runs['ON'][0]['model']
+  # The guard brakes on frame zero without admitting authority (mapped control excepted).
+  assert runs['ON'][0]['model'] == (scenario == 'signal')
   assert runs['ON'][0]['a'] <= -1.2
   for row in runs['ON']:
     assert row['a'] <= max(-3.5, row['mpc_a']) + 1e-6
@@ -212,7 +220,8 @@ def test_renewed_stop(pause):
       runs['ON' if enabled else 'OFF'] = rows
   stats = save(f'renewed_{pause:g}s', runs)
   assert stats['ON']['stop_distance'] is not None
-  assert stats['ON']['stop_distance'] <= 20.**2 / (2 * 1.8) + 3.  # existing stub probe's bound
+  # PR31 accepted ramp cost: 1.773 m at 20 m/s, rounded up to a 1.8 m tolerance.
+  assert stats['ON']['stop_distance'] <= stats['OFF']['stop_distance'] + 1.8
   previous = 0.
   for row in runs['ON'][:10]:
     assert previous - .4 - 1e-6 <= row['a'] <= 0.
@@ -241,3 +250,82 @@ def test_recorded_recovery(window):
   assert np.mean([r['v'] / MPH for r in runs['ON'][-200:]]) >= 64.5
   assert not any(r['model'] for r in runs['ON'][-200:])
   assert not stats['ON']['fcw']
+
+
+@pytest.mark.parametrize('event', ['lane_change', 'pull_away', 'flicker'])
+def test_native_post_lead_recovery(event):
+  fixture = Path(__file__).parents[1] / 'tests/fixtures/combined_recorded_plans.json.gz'
+  sample = json.loads(gzip.decompress(fixture.read_bytes()))['samples'][0]
+  runs = {}
+  for enabled in (False, True):
+    with pytest.MonkeyPatch.context() as patch:
+      r = Rig(patch, enabled)
+      r.handback(enabled)
+      r.speed = r.p.v_desired_filter.x = 65 * MPH
+      lead_x = 50.
+      rows = []
+      for n in range(1600):
+        i = n % len(sample['plans'])
+        lead_v = r.speed - 2. if n < 100 else r.speed + 3.
+        present = n < 100 or event == 'pull_away' or (event == 'flicker' and n < 120 and n % 4 != 0)
+        raw = float(np.clip(.2 * (48 * MPH - r.speed), -.1, .1)) + sample['action_noise'][i]
+        rows.append(r.step(raw, lead_x - r.distance if present else None, lead_v,
+                           recorded={'times': sample['times'], 'plan': sample['plans'][i]}))
+        lead_x += lead_v * DT
+      runs['ON' if enabled else 'OFF'] = rows
+  stats = save('post_lead_' + event, runs)
+  for mode, rows in runs.items():
+    stats[mode]['handback_s'] = next((max(0., (n - 100) * DT) for n in range(100, len(rows)) if not rows[n]['model']), None)
+  assert stats['ON']['handback_s'] <= 2.
+  assert not any(row['model'] for row in runs['ON'][140:])
+  assert min(row['v'] / MPH for row in runs['ON'][100:]) >= 60.
+  assert np.mean([row['v'] / MPH for row in runs['ON'][-200:]]) >= 64.5
+  assert stats['ON']['min_gap'] >= stats['OFF']['min_gap'] - .001
+  assert stats['ON']['closing_phase_ttc'] >= stats['OFF']['closing_phase_ttc'] - .001
+
+
+@pytest.mark.parametrize('scenario', ['hard_brake', 'lost', 'flickering', 'radar_invalid', 'stationary',
+                                     'late_model_zero', 'late_model_positive', 'lead_two', 'aggressive', 'lag'])
+def test_native_edge_cases(scenario):
+  runs = {}
+  for enabled in (False, True):
+    with pytest.MonkeyPatch.context() as patch:
+      r = Rig(patch, enabled, lag=.25 if scenario == 'lag' else 0.,
+              personality='aggressive' if scenario == 'aggressive' else 'standard')
+      r.handback(enabled)
+      r.speed = r.p.v_desired_filter.x = 29.
+      lead_v = 0. if scenario == 'stationary' else 24.
+      lead_x = 80. if scenario == 'stationary' else 30. if scenario == 'hard_brake' else 40.
+      rows = []
+      for n in range(600):
+        lead_a = -4. if scenario == 'hard_brake' and lead_v > 0. else 0.
+        gap = lead_x - r.distance
+        visible = not (scenario == 'lost' and 20 <= n < 30 or scenario == 'flickering' and 20 <= n < 50 and n % 3 == 0)
+        raw = 0. if scenario == 'late_model_zero' else .2 if scenario == 'late_model_positive' else -1.2
+        if r.speed <= lead_v + .01:
+          raw = 0.
+        row = r.step(raw, gap if visible else None, lead_v, lead_a, track='leadTwo' if scenario == 'lead_two' else 'leadOne',
+                     radar_valid=not (scenario == 'radar_invalid' and 20 <= n < 30))
+        row['physical_gap'] = gap
+        rows.append(row)
+        next_lead_v = max(0., lead_v + DT * lead_a)
+        lead_x += (lead_v + next_lead_v) * DT / 2
+        lead_v = next_lead_v
+        if gap <= 0. or r.speed < .01:
+          break
+      runs['ON' if enabled else 'OFF'] = rows
+  stats = save('edge_' + scenario, runs)
+  on, off = stats['ON'], stats['OFF']
+  assert on['min_gap'] >= off['min_gap'] - .001
+  assert on['closing_phase_ttc'] >= off['closing_phase_ttc'] - .001
+  assert on['max_closing_accel'] <= off['max_closing_accel'] + 1e-6
+  assert not on['fcw'] or off['fcw']
+  assert min(r['physical_gap'] for r in runs['ON']) >= min(r['physical_gap'] for r in runs['OFF']) - .001
+  # Late stationary detection and severe braking can be physically unavoidable
+  # at the stock -3.5 m/s² limit: retain contact/FCW evidence, never call that safe.
+  if scenario in ('stationary', 'hard_brake'):
+    assert on['fcw'] and off['fcw']
+  else:
+    assert on['min_gap'] >= 5.
+  for row in runs['ON']:
+    assert row['a'] <= max(-3.5, row['mpc_a']) + 1e-6

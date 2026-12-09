@@ -124,12 +124,12 @@ class DriverIntent:
     return go or bool((int(state.buttonsPressed) | releases) & mask)
 
 
-def closing_lead(sm, *, near: bool = False) -> bool:
-  """Both radar tracks; admission uses a noise margin, the final brake bound does not.
+def closing_lead(sm) -> bool:
+  """Urgent closing envelope, independently of model authority.
 
-  0.1 m/s rejects near-equal-speed jitter for authority admission. Ten seconds TTC
-  covers the model horizon; three seconds headway also covers close, slowly closing
-  traffic. Outside that envelope the final brake bound still applies.
+  A >0.3 m/s margin rejects relative-speed noise. TTC <15 s covers the native
+  8 s approach before MPC braking; 2 s headway covers nearby slower traffic.
+  The planner retains this guard for 0.75 s after the last qualifying track.
   """
   try:
     radar = sm['radarState']
@@ -140,12 +140,10 @@ def closing_lead(sm, *, near: bool = False) -> bool:
     return False
   for lead in (radar.leadOne, radar.leadTwo):
     gap, speed = float(lead.dRel), float(lead.vLead)
-    if not lead.present or not math.isfinite(speed):
+    if not lead.present or not all(map(math.isfinite, (gap, speed))) or gap < 0.:
       continue
     closing = v_ego - speed
-    if not near and closing > 0.:
-      return True  # the final bound is independent of distance, even a bad distance
-    if near and math.isfinite(gap) and gap >= 0. and closing > .1 and (gap < 10. * closing or gap < 3. * v_ego):
+    if closing > .3 and (gap < 15. * closing or gap < 2. * v_ego):
       return True
   return False
 
@@ -192,7 +190,7 @@ def arbiter_inputs(sm, long_active: bool, fcw: bool, evidence: Evidence, model_v
   except KeyError:
     lead_reason = False
   return ArbiterInputs(nonmodel_target=target, plan_tail_min=min(tail) if tail else 0., plan_tail_max=max(tail) if tail else 0.,
-                       closing_lead=radar_ok(sm) and closing_lead(sm, near=True), lead_reason=lead_reason,
+                       lead_reason=lead_reason,
                        v_ego=v_ego, long_active=long_active, model_accel=accel, model_should_stop=bool(md.action.shouldStop),
                        plan_x_end=plan_x_end, plan_v_min=plan_v_min, plan_valid=plan_valid, fcw=fcw,
                        map_evidence=evidence.kind, motorway=evidence.highway == "motorway", standstill=bool(cs.standstill), model_valid=model_valid,
