@@ -36,7 +36,8 @@ Decision, in priority order:
          Ambiguous or conflicting braking predictions enter immediately, before zero enters the horizon.
        - Stop-bound requests enter immediately in every map state, including EXCLUDED.
          EXCLUDED retains the directional-control filter for non-stop slowdowns.
-       - A confident motorway match refuses NEW ambiguous admissions, never strict/hard evidence; lead MPC braking remains independent.
+       - A confident motorway match refuses NEW ambiguous admissions, except mapped controls or confirmed braking;
+         strict/hard evidence and independent lead MPC braking always retain priority.
          Ramps, surface roads and unknown classes use the ordinary P4 gate.
   4. Once admitted, braking is retained across map/road/forecast changes. Only one second of affirmative valid
      nonbraking reset evidence above HANDBACK_MIN_SPEED, or the confirmed standstill release, hands back.
@@ -62,7 +63,9 @@ HANDBACK_MIN_SPEED = 5.0  # m/s, about 11 mph: below this the model is only hand
 ENTER_CONFIRM_FRAMES = 3  # 0.15 s of asking before the model comes in (hard requests come in at once)
 GO_CONFIRM_FRAMES = 6  # 0.3 s of a stretched plan before a stop hold is released, as the chime
 EXIT_CLEAR_FRAMES = 20  # 1.0 s without an ask before the model is handed back
-STOP_REENTRY_FRAMES = 100  # 5 s after moving hand-back: renewed strict braking must not be eased again
+MOTORWAY_BRAKE_ACCEL = -1.0  # m/s^2: sustained firm braking cannot be treated as ordinary motorway drag
+MOTORWAY_BRAKE_FRAMES = 3  # 0.15 s of valid requests; strict/hard and mapped controls need no confirmation
+MOTORWAY_MODERATE_FRAMES = 5  # 0.25 s at MODEL_BRAKE_ACCEL; archived refusals reach -0.82, not -1.0
 RELEASE_RESET_FRAMES = 6  # a new soft stop may revoke a driver release only after 0.3 s of valid non-stop
 MODEL_MIN_DWELL_FRAMES = 40  # 2 s: no flapping around a threshold
 CLEAR_DROP_FRAMES = 10  # 0.5 s (one lookup period) of definite clear drops an admitted ask while moving
@@ -137,7 +140,7 @@ class ArbiterOutput:
   suppressed: bool  # it asked, the map gate refused, and it is not in
   hold: Hold = Hold.NONE  # what kind of stop is being held, while standing
   hold_stop: bool = False  # keep the stop candidate until the appropriate confirmed go
-  stop_reentry: bool = False  # renewed strict stop shortly after moving hand-back; no second braking ramp
+  stop_braking: bool = False  # strict/mapped/confirmed braking: start the bounded brake ramp at <= 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,7 +263,9 @@ class SpeedArbiter:
     self.stop_request_frames = 0
     self.release_stop_cleared = False
     self.release_clear_frames = 0
-    self.handback_age = STOP_REENTRY_FRAMES + 1
+    self.release_seen_clear = False
+    self.motorway_brake_frames = 0
+    self.motorway_moderate_frames = 0
     self.released = False  # confirmed go; hard/FCW/close lead, confirmed soft stop or a late sign can revoke it
 
   def reset(self) -> None:
@@ -273,10 +278,13 @@ class SpeedArbiter:
       return ArbiterOutput(False, Reason.NONE, hard=False, go=False, asking=False, suppressed=False)
 
     driver_go = inputs.driver_go and not self.driver_go_prev
-    was_model = self.model_controls_speed
-    self.handback_age = min(self.handback_age + 1, STOP_REENTRY_FRAMES + 1)
     self.driver_go_prev = inputs.driver_go
     ask = model_ask(inputs)
+    firm_brake = inputs.model_valid and inputs.plan_valid and inputs.model_accel <= MOTORWAY_BRAKE_ACCEL
+    self.motorway_brake_frames = self.motorway_brake_frames + 1 if firm_brake else 0
+    moderate_brake = inputs.model_valid and inputs.plan_valid and inputs.model_accel <= MODEL_BRAKE_ACCEL
+    self.motorway_moderate_frames = self.motorway_moderate_frames + 1 if moderate_brake else 0
+    sustained_brake = self.motorway_brake_frames >= MOTORWAY_BRAKE_FRAMES or self.motorway_moderate_frames >= MOTORWAY_MODERATE_FRAMES
     standstill_like = inputs.standstill or inputs.v_ego <= CREEP_V
 
     # Hold kind and positive go are latched independently. A brief invalid frame inhibits acceleration
@@ -303,9 +311,14 @@ class SpeedArbiter:
     # revoke it; hard braking/FCW/close lead still revoke on the very same frame.
     release_clear = self.released and not valid_stop and inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
     self.release_clear_frames = self.release_clear_frames + 1 if release_clear else 0
+    if release_clear:
+      self.release_seen_clear = True
     if self.release_clear_frames >= RELEASE_RESET_FRAMES:
       self.release_stop_cleared = True
-    fresh_stop = valid_stop and (not self.driver_released or self.release_stop_cleared)
+    # A near-zero first point is normal while pulling away. A renewed shouldStop
+    # with an entire stopped tail is stronger evidence than a soft action/flag flicker.
+    renewed_stop = self.release_seen_clear and inputs.model_should_stop and inputs.plan_tail_max < STOP_PLAN_V and inputs.plan_v_end <= .5
+    fresh_stop = valid_stop and (not self.driver_released or self.release_stop_cleared or renewed_stop)
     self.stop_request_frames = self.stop_request_frames + 1 if fresh_stop and self.released else 0
     if ask.hard or inputs.lead_stopped_close or self.stop_request_frames >= ENTER_CONFIRM_FRAMES:
       self.released = self.driver_released = False
@@ -315,6 +328,7 @@ class SpeedArbiter:
         self.driver_released = driver_go
         self.release_stop_cleared = False
         self.release_clear_frames = 0
+        self.release_seen_clear = False
       self.released = True
     go = standstill_like and self.released
     hold_stop = standstill_like and not go
@@ -324,8 +338,10 @@ class SpeedArbiter:
     stopping = stop_bound(inputs) and not self.reset_confirmed
     allowed = map_allows(inputs.map_evidence) or stopping
     # W limits NEW admissions only. Existing braking authority survives every road/map transition.
-    if inputs.motorway and not strict_stop_bound(inputs):
+    if inputs.motorway and inputs.map_evidence is not MapEvidence.CONTROL_AHEAD and not strict_stop_bound(inputs) and not sustained_brake:
       allowed = False
+    elif inputs.motorway and sustained_brake:
+      allowed = True
     request = (ask.any or stopping) and (ask.hard or not self.reset_confirmed)
     unmapped_stop = inputs.map_evidence in (MapEvidence.CLEAR, MapEvidence.EXCLUDED) and strict_stop_bound(inputs) and allowed
     reason = Reason.UNMAPPED_STOP if unmapped_stop and not ask.hard else (
@@ -349,8 +365,6 @@ class SpeedArbiter:
       if not ask.hard and (released or quiet):
         self.model_controls_speed = False
         self.reset_confirmed = quiet
-        if quiet:
-          self.handback_age = 0
         self.reason = Reason.NONE
         self.enter_frames = 0
         self.dwell_frames = 0
@@ -359,6 +373,8 @@ class SpeedArbiter:
         self._enter(ask.reason)
       elif standstill_like and not go:
         self._enter(Reason.STANDSTILL)
+      elif not go and inputs.motorway and sustained_brake:
+        self._enter(ask.reason)
       elif not go and stopping and allowed:
         self._enter(reason)  # never delay a possible stop because the map lacks its control
       elif not go and request and allowed:
@@ -369,9 +385,10 @@ class SpeedArbiter:
         self.enter_frames = 0
 
     suppressed = request and not ask.hard and not allowed and not standstill_like and not self.model_controls_speed
-    stop_reentry = not was_model and self.model_controls_speed and self.handback_age <= STOP_REENTRY_FRAMES and strict_stop_bound(inputs)
     return ArbiterOutput(self.model_controls_speed, self.reason, hard=ask.hard, go=go, asking=request, suppressed=suppressed,
-                         hold=self.hold, hold_stop=hold_stop, stop_reentry=stop_reentry)
+                         hold=self.hold, hold_stop=hold_stop,
+                         stop_braking=self.model_controls_speed and (strict_stop_bound(inputs) or (inputs.motorway and sustained_brake)
+                                                                    or inputs.map_evidence is MapEvidence.CONTROL_AHEAD))
 
   def _enter(self, reason: Reason) -> None:
     self.model_controls_speed = True

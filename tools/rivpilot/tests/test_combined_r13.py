@@ -48,8 +48,9 @@ def plateau_run(monkeypatch, plateau_s):
 def test_strict_stop_after_plateau_has_no_second_braking_ramp(monkeypatch, plateau_s):
   _, rows = plateau_run(monkeypatch, plateau_s)
   resumed = rows[60 + round(plateau_s / .05)]
-  assert resumed['authority'] and resumed['a'] <= -1.2 + 1e-6
-  assert resumed['reason'] == 'unmappedStop'  # bypass easing without mislabeling a soft brake as hard
+  assert resumed['authority'] and -.4 - 1e-6 <= resumed['a'] <= 0.
+  assert rows[resumed['frame'] + 2]['a'] <= -1.2 + 1e-6
+  assert resumed['reason'] == 'unmappedStop'  # fast bounded easing without mislabeling a soft brake as hard
   for row in rows:
     if not row['plateau']:
       assert row['authority'] and row['a'] <= 0.
@@ -72,6 +73,7 @@ def test_driver_release_requires_six_valid_nonstop_frames(monkeypatch, nonstop_f
   md = r.source['modelV2']
   md.action.shouldStop = True
   md.action.desiredAcceleration = -1.
+  md.velocity.x = np.linspace(0., 5., 33).tolist()  # soft flag flicker, not a stopped tail
   for frame in range(8):
     a, stop, authority, _ = r.advance()
     expected_hold = nonstop_frames == 6 and frame >= 2
@@ -97,6 +99,7 @@ def test_invalid_frame_interrupts_release_reset(monkeypatch):
     r.advance()
   r.source['modelV2'].action.shouldStop = True
   r.source['modelV2'].action.desiredAcceleration = -1.
+  r.source['modelV2'].velocity.x = np.linspace(0., 5., 33).tolist()
   for _ in range(8):
     assert r.advance()[1:3] == (False, False)
 

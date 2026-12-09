@@ -2,8 +2,8 @@
 
 The fixture contains twelve consecutive ten-second quiet windows from nine rlogs:
 engaged, no pedals/lead/shouldStop, |action acceleration| < .5, speed > 10 m/s.
-Only speed-normalized trajectories and model time coordinates are retained. GPS,
-route IDs, absolute times and recorded action offsets are deliberately absent.
+Only speed-normalized trajectories, model time coordinates and demeaned action
+noise are retained. GPS, route IDs, absolute times and action offsets are absent.
 
 Real LongitudinalPlanner.update, SubMaster, switching, final selection and published
 authority run each frame. As in ClosedLoop, MPC and unrelated SLA/curve controllers
@@ -25,12 +25,12 @@ PREFERENCES = ((40., 65.), (48., 65.), (55., 65.), (30., 45.), (25., 35.), (30.,
 
 def samples():
   path = Path(__file__).with_name('fixtures') / 'combined_recorded_plans.json.gz'
-  assert hashlib.sha256(path.read_bytes()).hexdigest() == 'b4bd0eca56d6f764e5b411e61d15ea4a0dc119db9ce92ff2fa8f0ee397dbb494'
+  assert hashlib.sha256(path.read_bytes()).hexdigest() == 'f6de86c3999f3bb4fa4d92275efb5efec2df08d972f6a959a83801e0199b7601'
   with gzip.open(path, 'rt') as f:
     return json.load(f)['samples']
 
 
-def recorded_run(monkeypatch, sample, preferred=48., cruise=65., seconds=120., road_class=None):
+def recorded_run(monkeypatch, sample, preferred=48., cruise=65., seconds=120., road_class=None, noisy=True):
   r = ClosedLoop(monkeypatch, arb.MapEvidence.CLEAR)
   v = preferred * CV.MPH_TO_MS
   r.source['carState'].vCruise = cruise * CV.MPH_TO_KPH
@@ -45,7 +45,8 @@ def recorded_run(monkeypatch, sample, preferred=48., cruise=65., seconds=120., r
     r.p.combined_speed.map.evidence = lambda now=None, highway=highway, evidence=evidence: road_evidence(evidence, highway, r.t)
     r.source['carState'].vEgo = v
     r.source['carState'].aEgo = rows[-1]['a'] if rows else 0.
-    raw = -.8 if frame < 3 else float(np.clip(.2 * (preferred * CV.MPH_TO_MS - v), -.1, .1))
+    noise = sample['action_noise'][frame % len(sample['plans'])] if noisy else 0.
+    raw = -.8 if frame < 3 else float(np.clip(.2 * (preferred * CV.MPH_TO_MS - v), -.1, .1)) + noise
     md.action.desiredAcceleration = raw
     md.action.shouldStop = False
     plan = sample['plans'][frame % len(sample['plans'])]

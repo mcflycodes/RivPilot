@@ -46,6 +46,7 @@ MODEL_SWITCH_REFRESH_FRAMES = 10  # 0.5 s at the 20 Hz planner rate
 # on-screen tap needs 20 mph / 30 km/h, this is the backstop
 MODEL_SWITCH_MIN_SPEED = HANDBACK_MIN_SPEED
 MODEL_SWITCH_JERK = 1.0  # m/s^3
+COMBINED_STOP_JERK = 8.0  # m/s^3: 0.4 m/s^2 per model frame; soft stop entry without positive cruise easing
 HOLD_STOP_ACCEL = 0.0  # device-patch combined-speed: a held stop asks for no acceleration and keeps shouldStop
 
 
@@ -87,6 +88,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.combined_speed = CombinedSpeedControl(self.params)
     self.model_controls_speed = self.legacy_off and not self.combined_speed.enabled
     self.combined_recovering = False
+    self.combined_stop_braking = False
+    self.combined_stop_easing = False
     self.combined_active = False  # the arbiter decides (setting on, Legacy off)
     self.hold_stop = False  # a held stop (stop sign, stopped lead) stays in the candidates whoever has the speed
     self.model_valid = True
@@ -123,6 +126,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       return
     self.hold_stop = False
     self.combined_recovering = False
+    self.combined_stop_braking = self.combined_stop_easing = False
     if refresh:
       wanted = self.legacy_off
       if wanted != self.model_controls_speed and (reset_state or v_ego >= MODEL_SWITCH_MIN_SPEED):
@@ -149,9 +153,18 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.model_switch_blending = switch.blending
       # the boost only acts on the model's request and is not updated while it is left out: start it from zero
       self.accel_boost.reset()
-    if decision.hard or decision.stop_reentry:
-      # Hard requests and renewed strict stops after hand-back must not pay a second braking ramp.
+    stop_braking = decision.stop_braking and sm['modelV2'].action.desiredAcceleration < 0
+    if stop_braking and not self.combined_stop_braking and not reset_state:
+      # Every new strict/confirmed firm stop starts from coasting or existing braking,
+      # even long after a hand-back. Bound the remaining soft-brake transition.
+      self.model_switch_prev_a = min(self.model_switch_prev_a, 0.)
+      self.model_switch_blending = self.combined_stop_easing = True
+    self.combined_stop_braking = stop_braking
+    if decision.hard:
       self.model_switch_blending = False
+      self.combined_stop_easing = False
+    elif not decision.model_controls_speed:
+      self.combined_stop_easing = False
     self.hold_stop = decision.hold_stop
     self.combined_speed.applied(self.model_controls_speed)
 
@@ -255,8 +268,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
         self.accel_boost.reset()
       else:
         output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
-      if self.combined_active and (self.combined_speed.output.hard or self.combined_speed.output.stop_reentry):
-        # A positive boost/curve history must not weaken the hard brake that admitted the model.
+      if self.combined_active and (self.combined_speed.output.hard or self.combined_speed.output.stop_braking):
+        # Boost/curve history must not erase a strict/confirmed brake before its bounded easing.
         raw_brake = sm['modelV2'].action.desiredAcceleration
         if math.isfinite(raw_brake):
           output_a_target_e2e = min(output_a_target_e2e, raw_brake)
@@ -266,7 +279,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       if self.model_switch_blending:
         # just switched on: bring the model's braking in gradually. Only the model's request is held back;
         # braking for a lead car is never delayed.
-        eased_e2e = max(output_a_target_e2e, self.model_switch_prev_a - MODEL_SWITCH_JERK * self.dt)
+        jerk = COMBINED_STOP_JERK if self.combined_active and self.combined_stop_easing else MODEL_SWITCH_JERK
+        eased_e2e = max(output_a_target_e2e, self.model_switch_prev_a - jerk * self.dt)
         self.model_switch_blending = eased_e2e != output_a_target_e2e
         output_a_target_e2e = eased_e2e
       candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))

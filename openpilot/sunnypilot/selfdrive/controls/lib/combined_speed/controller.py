@@ -244,7 +244,7 @@ class CombinedSpeedControl:
     self.output = self.arbiter.update(inputs)
     if self.output.suppressed and not self._refusal_logged:
       cloudlog.warning(f"combined speed: slowdown refused by the map/road gate ({self.evidence.kind.value}, {self.evidence.status}, {self.evidence.highway}) "
-                       + f"at {float(sm['carState'].vEgo):.1f} m/s; no strict stop or hard request admits it")
+                       + f"at {float(sm['carState'].vEgo):.1f} m/s; no mapped control, strict stop, confirmed firm brake or hard request admits it")
     self._refusal_logged = self.output.suppressed
     return self.output
 
