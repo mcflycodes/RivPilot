@@ -19,6 +19,7 @@ FAKE_SYSTEMD_STATE (the state directory). What it imitates:
 Fault knobs (environment of the systemd-run call): FAKE_SYSTEMD_RUN_FAIL=1 makes systemd-run fail at once (rc 1).
 """
 
+import fcntl
 import fnmatch
 import json
 import os
@@ -26,6 +27,8 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 
 MARKER = "FAKE_SYSTEMD_UNIT"
 LIVE = ("active", "activating", "deactivating")
@@ -61,6 +64,14 @@ def save(unit: str, data: dict) -> None:
   with open(tmp, "w") as fh:
     json.dump(data, fh)
   os.replace(tmp, unit_path(unit))
+
+
+@contextmanager
+def lock_unit_state(unit: str) -> Generator[None]:
+  # Lock a separate file because save() replaces the unit record's inode.
+  with open(unit_path(unit) + ".lock", "a") as lock:
+    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    yield
 
 
 def members(unit: str) -> list[int]:
@@ -133,10 +144,11 @@ def matching(pattern: str) -> list[str]:
 
 
 def finalize(unit: str, result: str, rc: int | None, code: str) -> None:
-  data = load(unit) or {}
-  data.update(ActiveState="inactive" if result == "success" else "failed", SubState="dead" if result == "success" else "failed", Result=result,
-              ExecMainStatus=str(rc if rc is not None else 0), ExecMainCode=code, ControlGroup="", MainPID="0")
-  save(unit, data)
+  with lock_unit_state(unit):
+    data = load(unit) or {}
+    data.update(ActiveState="inactive" if result == "success" else "failed", SubState="dead" if result == "success" else "failed", Result=result,
+                ExecMainStatus=str(rc if rc is not None else 0), ExecMainCode=code, ControlGroup="", MainPID="0")
+    save(unit, data)
   refresh_cgroup(unit)
 
 
@@ -277,11 +289,12 @@ def systemctl(argv: list[str]) -> int:
   if verb == "stop":
     for pattern in rest:
       for unit in matching(pattern):
-        data = load(unit)
-        if data is None or data.get("ActiveState") not in LIVE:
-          continue
-        data["ActiveState"] = "deactivating"
-        save(unit, data)
+        with lock_unit_state(unit):
+          data = load(unit)
+          if data is None or data.get("ActiveState") not in LIVE:
+            continue
+          data["ActiveState"] = "deactivating"
+          save(unit, data)
         signal_members(unit, signal.SIGKILL)
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
