@@ -89,6 +89,7 @@ class Evidence:
   mono_time: float = 0.0  # when the sample behind it was taken; 0 for UNKNOWN without a lookup
   status: str = ""  # the lookup's status value, for the log and replay (why an UNKNOWN is unknown)
   horizon_m: float = 0.0  # the horizon the lookup covered
+  highway: str = ""  # current confident match; never retained through an unknown/stale result
 
 
 UNKNOWN = Evidence(MapEvidence.UNKNOWN)
@@ -101,12 +102,14 @@ def classify(result, horizon_m: float = MIN_HORIZON_M) -> Evidence:
   candidates = [c for c in (result.control, result.passed_control, result.next_control) if c is not None and c.applies is not False]
   if candidates:
     nearest = min(candidates, key=lambda c: abs(c.distance_m))
-    return Evidence(MapEvidence.CONTROL_AHEAD, nearest.kind, float(nearest.distance_m), nearest.applies, status=status, horizon_m=horizon_m)
+    return Evidence(MapEvidence.CONTROL_AHEAD, nearest.kind, float(nearest.distance_m), nearest.applies,
+                    status=status, horizon_m=horizon_m, highway=result.highway)
   if status == "clear_mapped_road":
     if result.excluded is not None:
-      return Evidence(MapEvidence.EXCLUDED, result.excluded.kind, float(result.excluded.distance_m), False, status=status, horizon_m=horizon_m)
-    return Evidence(MapEvidence.CLEAR, status=status, horizon_m=horizon_m)
-  return Evidence(MapEvidence.UNKNOWN, status=status, horizon_m=horizon_m)
+      return Evidence(MapEvidence.EXCLUDED, result.excluded.kind, float(result.excluded.distance_m), False,
+                      status=status, horizon_m=horizon_m, highway=result.highway)
+    return Evidence(MapEvidence.CLEAR, status=status, horizon_m=horizon_m, highway=result.highway)
+  return Evidence(MapEvidence.UNKNOWN, status=status, horizon_m=horizon_m, highway=result.highway)
 
 
 def find_databases(directory: Path = OSM_CONTROLS_DIR) -> list[Path]:
@@ -136,7 +139,7 @@ def open_lookup(paths: Iterable[Path]) -> Lookup | None:
     horizon = stopping_horizon_m(sample.speed)
     result = lookup_across(maps, sample.lat, sample.lon, sample.bearing_deg, sample.speed, lookahead_m=horizon)
     evidence = classify(result, horizon)
-    return Evidence(evidence.kind, evidence.control_kind, evidence.distance_m, evidence.applies, sample.mono_time, evidence.status, horizon)
+    return Evidence(evidence.kind, evidence.control_kind, evidence.distance_m, evidence.applies, sample.mono_time, evidence.status, horizon, evidence.highway)
 
   return lookup
 

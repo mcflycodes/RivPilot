@@ -426,7 +426,7 @@ def _compile(db: sqlite3.Connection, source: Path, location_index: str) -> set[t
 def _pack(db: sqlite3.Connection, extraction: Path, cells: set[tuple[int, int]]) -> None:
   db.execute("ATTACH DATABASE ? AS extraction", (str(extraction),))
   db.executescript("""
-    INSERT INTO way SELECT * FROM extraction.way WHERE id IN (SELECT way FROM extraction.control_way);
+    INSERT INTO way SELECT * FROM extraction.way;
     INSERT INTO control SELECT * FROM extraction.control;
     INSERT INTO control_way SELECT * FROM extraction.control_way;
     INSERT INTO bounds SELECT * FROM extraction.bounds;

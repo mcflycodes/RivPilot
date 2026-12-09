@@ -28,10 +28,11 @@ import warnings
 from collections import defaultdict
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
+from types import SimpleNamespace
 
 from openpilot.common.constants import CV
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import HANDBACK_MIN_SPEED, MapEvidence, Reason, SpeedArbiter
-from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.controller import DriverIntent, arbiter_inputs
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.controller import CombinedSpeedControl, DriverIntent, arbiter_inputs
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.map_corroboration import LOOKUP_PERIOD_S, MapCorroboration, open_lookup
 
 V_CRUISE_UNSET = 255
@@ -85,6 +86,7 @@ class Frame:
   lead_stopped_close: bool = False
   nonmodel_target: float = float("nan")
   target_source: str = "unavailable"
+  road_class: str = ""
   plan_tail_min: float = 0.
   plan_tail_max: float = 0.
   plan_tail_start: float = 0.
@@ -150,8 +152,12 @@ def replay_route(route: str, segments: dict[int, Path], lookup) -> list[Frame]:
   corroboration = MapCorroboration(timed if lookup is not None else None, clock=lambda: now[0], start_thread=False)
   frames: list[Frame] = []
   state: dict[str, object] = {}
-  gps = None
-  gps_t = 0.0
+  class GpsMessages(dict):
+    pass
+  gps_messages = GpsMessages()
+  gps_messages.logMonoTime = {}
+  gps_messages.valid = {}
+  gps_feed = SimpleNamespace(map=corroboration)
   next_lookup = 0.0
   for segment, path in sorted(segments.items()):
     with warnings.catch_warnings():
@@ -164,8 +170,10 @@ def replay_route(route: str, segments: dict[int, Path], lookup) -> list[Frame]:
       if kind in ("carState", "controlsState", "carControl", "radarState", "longitudinalPlan", "longitudinalPlanSP", "selfdriveState", "selfdriveStateSP"):
         state[kind] = getattr(evt, kind)
         continue
-      if kind == "gpsLocationSP":
-        gps, gps_t = evt.gpsLocationSP, t
+      if kind in ("gpsLocationSP", "gpsLocationExternal"):
+        gps_messages[kind] = getattr(evt, kind)
+        gps_messages.logMonoTime[kind] = evt.logMonoTime
+        gps_messages.valid[kind] = bool(evt.valid)
         continue
       if kind != "modelV2" or "carState" not in state or "controlsState" not in state:
         continue
@@ -176,9 +184,7 @@ def replay_route(route: str, segments: dict[int, Path], lookup) -> list[Frame]:
       plan_sp = state.get("longitudinalPlanSP")
       radar = state.get("radarState")
       now[0] = t
-      if gps is not None and t - gps_t <= 0.5:
-        corroboration.submit(gps.latitude, gps.longitude, gps.bearingDeg, gps.speed, gps.horizontalAccuracy, gps.bearingAccuracyDeg,
-                             bool(gps.hasFix and gps.gpsOK), gps_t)
+      CombinedSpeedControl._feed_gps(gps_feed, gps_messages, t)
       lookup_ms = 0.0
       if t >= next_lookup:
         last_lookup_ms[0] = 0.0
@@ -223,7 +229,7 @@ def replay_route(route: str, segments: dict[int, Path], lookup) -> list[Frame]:
         ctrl_applies="" if evidence.kind is MapEvidence.UNKNOWN else str(evidence.applies),
         arb_model=out.model_controls_speed, arb_reason=out.reason.value, asking=out.asking, suppressed=out.suppressed, go=out.go, hard=out.hard,
         hold=out.hold.value, hold_stop=out.hold_stop, driver_go=inputs.driver_go, lead_stopped_close=inputs.lead_stopped_close,
-        nonmodel_target=target, target_source=target_source,
+        nonmodel_target=target, target_source=target_source, road_class=evidence.highway,
         plan_tail_min=min(tail) if tail else 0., plan_tail_max=max(tail) if tail else 0., plan_tail_start=tail[0] if tail else 0.,
         plan_settled=inputs.plan_settled, plan_v_end=inputs.plan_v_end, plan_end_accel=inputs.plan_end_accel,
         horizon_m=evidence.horizon_m, lookup_ms=lookup_ms,

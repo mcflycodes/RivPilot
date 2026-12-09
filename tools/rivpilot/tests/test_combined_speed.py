@@ -34,12 +34,13 @@ def inputs(v_ego=22.0, accel=0.0, should_stop=False, plan_x_end=None, plan_v_min
            evidence=UNKNOWN, standstill=False, long_active=True, model_valid=True, kind="", distance=0.0, driver_go=False,
            lead_stopped=False, settled=False):
   # a flat plan at the current speed unless told otherwise (10 s horizon)
-  plan_x_end = 10.0 * v_ego if plan_x_end is None else plan_x_end
+  plan_x_end = 5.0 * v_ego if plan_x_end is None else plan_x_end
   plan_v_min = v_ego if plan_v_min is None else plan_v_min
   return arb.ArbiterInputs(v_ego=v_ego, long_active=long_active, model_accel=accel, model_should_stop=should_stop,
                            plan_x_end=plan_x_end, plan_v_min=plan_v_min, plan_valid=plan_valid, fcw=fcw, map_evidence=evidence,
                            standstill=standstill, model_valid=model_valid, control_kind=kind, control_distance_m=distance,
-                           driver_go=driver_go, lead_stopped_close=lead_stopped, plan_settled=settled)
+                           driver_go=driver_go, lead_stopped_close=lead_stopped, plan_settled=settled,
+                           plan_tail_min=plan_v_min, plan_tail_max=plan_v_min, plan_v_end=plan_v_min)
 
 
 def run(a, inp, frames):
@@ -124,20 +125,14 @@ def test_comfort_braking_below_the_hard_threshold_is_still_gated():
   assert not out.model_controls_speed and out.suppressed
 
 
-def test_an_admitted_ask_is_dropped_when_the_map_turns_definitely_clear():
+def test_an_admitted_brake_survives_a_clear_map():
   a = arb.SpeedArbiter()
   asking = inputs(settled=True, v_ego=15.0, accel=-0.8)
   assert run(a, asking, arb.ENTER_CONFIRM_FRAMES).model_controls_speed
   clear = inputs(settled=True, v_ego=15.0, accel=-0.8, evidence=CLEAR)
-  out = run(a, clear, arb.CLEAR_DROP_FRAMES - 1)
-  assert out.model_controls_speed and not out.suppressed  # suppressed never says refused while the model is in
-  out = run(a, clear, 1)
-  assert not out.model_controls_speed and out.suppressed and out.reason is arb.Reason.NONE
-  # a brief clear does not drop it
-  a = arb.SpeedArbiter()
-  run(a, asking, arb.ENTER_CONFIRM_FRAMES)
-  run(a, clear, arb.CLEAR_DROP_FRAMES - 1)
-  assert run(a, asking, 1).model_controls_speed
+  for _ in range(100):
+    out = a.update(clear)
+    assert out.model_controls_speed and not out.suppressed
 
 
 def test_a_hard_request_or_a_standstill_is_not_dropped_by_a_clear_map():
@@ -811,8 +806,8 @@ def test_gps_is_handed_to_the_map_and_its_evidence_gates_the_model(monkeypatch):
   c = controller(lookup=lookup)
   gps = custom.GpsLocationSP.new_message(latitude=40.0, longitude=-105.0, speed=15.0, bearingDeg=10.0, horizontalAccuracy=1.0,
                                          bearingAccuracyDeg=1.0, hasFix=True, gpsOK=True)
-  sm = messages(v=[14.] * 33, v_ego=15.0, accel=-0.8, gps=gps)
-  c.update(sm, True, False, 100.0)
+  sm = messages(v=[14.] * 33, x=[float(i) for i in range(33)], v_ego=15.0, accel=-0.8, gps=gps)
+  c._feed_gps(sm, 100.0)
   assert lookup.calls == []  # the thread (here: step) does the lookup, not the planner frame
   c.map.step()
   assert lookup.calls[-1].lat == 40.0 and lookup.calls[-1].mono_time == pytest.approx(99.98)
@@ -873,7 +868,8 @@ def test_setting_registered_on_by_default_offered_parked_only_and_states_the_lim
 
 def test_plannerd_subscribes_to_the_fused_fix():
   text = (ROOT / "openpilot/selfdrive/controls/plannerd.py").read_text()
-  assert "'gpsLocationSP']" in text and '"gpsLocationSP"]' in text
+  assert "'gpsLocationSP'" in text and '"gpsLocationSP"' in text
+  assert "'gpsLocationExternal'" in text and '"gpsLocationExternal"' in text
   assert ctl.GPS_SERVICE == "gpsLocationSP"
 
 

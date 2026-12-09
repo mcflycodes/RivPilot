@@ -15,7 +15,7 @@ from openpilot.cereal import custom
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import (HANDBACK_MIN_SPEED, ArbiterInputs, ArbiterOutput, Hold,
                                                                                 MapEvidence, Reason, SpeedArbiter)
-from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.map_corroboration import Evidence, MapCorroboration
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.map_corroboration import Evidence, MapCorroboration, MAX_SAMPLE_AGE_S, MAX_HORIZONTAL_ACCURACY_M
 
 PARAM = "RivPilotCombinedSpeed"
 PLAN_POINTS = 33  # ModelConstants.IDX_N: a complete model plan
@@ -168,7 +168,7 @@ def arbiter_inputs(sm, long_active: bool, fcw: bool, evidence: Evidence, model_v
   return ArbiterInputs(nonmodel_target=target, plan_tail_min=min(tail) if tail else 0., plan_tail_max=max(tail) if tail else 0.,
                        lead_reason=lead_reason, v_ego=v_ego, long_active=long_active, model_accel=accel, model_should_stop=bool(md.action.shouldStop),
                        plan_x_end=plan_x_end, plan_v_min=plan_v_min, plan_valid=plan_valid, fcw=fcw,
-                       map_evidence=evidence.kind, standstill=bool(cs.standstill), model_valid=model_valid,
+                       map_evidence=evidence.kind, motorway=evidence.highway == "motorway", standstill=bool(cs.standstill), model_valid=model_valid,
                        longitudinal_valid=longitudinal_valid and radar_ok(sm) and plan_valid and action_valid,
                        control_kind=evidence.control_kind if evidence.kind is MapEvidence.CONTROL_AHEAD else "",
                        control_distance_m=float(evidence.distance_m), plan_settled=settled, plan_v_end=float(v[-1]) if plan_valid else 0.,
@@ -197,12 +197,26 @@ class CombinedSpeedControl:
     self.enabled = self._read()
 
   def _feed_gps(self, sm, now: float) -> None:
-    recv_frame = getattr(sm, "recv_frame", None)
-    if not recv_frame or recv_frame.get(GPS_SERVICE, 0) <= 0:
+    timestamps = getattr(sm, "logMonoTime", {})
+    for service in (GPS_SERVICE, "gpsLocationExternal"):
+      stamp = timestamps.get(service, 0) / 1e9
+      if stamp <= 0 or not 0 <= now - stamp <= MAX_SAMPLE_AGE_S or not service_ok(sm, service):
+        continue
+      try:
+        gps = sm[service]
+      except KeyError:
+        continue
+      usable = (gps.hasFix and (service != GPS_SERVICE or gps.gpsOK)
+                and all(math.isfinite(v) for v in (gps.latitude, gps.longitude, gps.bearingDeg, gps.speed, gps.horizontalAccuracy))
+                and 0 < gps.horizontalAccuracy <= MAX_HORIZONTAL_ACCURACY_M
+                and -90 < gps.latitude < 90 and -180 <= gps.longitude <= 180)
+      if not usable:
+        continue
+      self.map.submit(gps.latitude, gps.longitude, gps.bearingDeg, gps.speed, gps.horizontalAccuracy, gps.bearingAccuracyDeg,
+                      True, stamp)
       return
-    gps = sm[GPS_SERVICE]
-    self.map.submit(gps.latitude, gps.longitude, gps.bearingDeg, gps.speed, gps.horizontalAccuracy, gps.bearingAccuracyDeg,
-                    bool(gps.hasFix and gps.gpsOK), sm.logMonoTime[GPS_SERVICE] / 1e9)
+    # Neither source can support a current road class; do not refresh old evidence.
+    self.map.submit(0., 0., 0., 0., 0., 0., False, now)
 
   def idle(self, now: float, model_controls_speed: bool) -> ArbiterOutput:
     """The setting is off or Legacy is on: the arbiter does not decide; publish what the planner is doing."""
@@ -224,8 +238,8 @@ class CombinedSpeedControl:
     self.acceleration_allowed = inputs.model_valid and inputs.longitudinal_valid
     self.output = self.arbiter.update(inputs)
     if self.output.suppressed and not self._refusal_logged:
-      cloudlog.warning(f"combined speed: non-stop slowdown refused by the map ({self.evidence.kind.value}, {self.evidence.status}) "
-                       + f"at {float(sm['carState'].vEgo):.1f} m/s; model plan is not stop-bound")
+      cloudlog.warning(f"combined speed: slowdown refused by the map/road gate ({self.evidence.kind.value}, {self.evidence.status}, {self.evidence.highway}) "
+                       + f"at {float(sm['carState'].vEgo):.1f} m/s; no strict stop or lead reason admits it")
     self._refusal_logged = self.output.suppressed
     return self.output
 

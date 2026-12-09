@@ -57,13 +57,28 @@ run every 20 Hz planner frame and replayed offline on the same inputs. In priori
 |---|---|---|---|
 | hard | lead MPC collision warning (this cycle's solve), or the model asks for −2.0 m/s² or harder | none | at once, not eased; every hard frame cancels any easing |
 | standstill | at or below 1.5 m/s with openpilot controlling the speed | none | at once; released as below |
-| stop-bound | valid plan reaches a stop, shouldStop, or braking without a demonstrably settled non-stop plan | every map state admits | at once, with normal easing and jerk limits |
+| strict stop | valid plan reaches a stop, shouldStop, or a kinematic stop within the plan distance | every map state and road class admits | at once, with normal easing and jerk limits |
+| ambiguous braking | braking without a demonstrably settled non-stop plan | every map state; new admission refused only on a confident motorway without a lead reason | at once elsewhere, with normal easing |
 | ask | plan reaches a standstill in its 10 s horizon, drops by max(2 m/s, 25 % of speed), or asks for −0.6 m/s² or more braking | yes | after 0.15 s of asking |
 | cruise | otherwise | | |
 
-Once in, the model stays until it has not asked for 1.0 s and the truck is above 5 m/s; until the stop is released; or, at or above 5 m/s on a non-hard ask,
-until the map has said definitely clear for a non-stop request, or excluded for 0.5 s (one lookup period), which
-drops the ask (the published `suppressed` flag is then true and the HUD shows `NO MAP`).
+Once admitted, ongoing model braking is never handed back because a forecast settles,
+the map changes, or the matched road becomes motorway. Hand-back above 5 m/s requires
+20 consecutive valid frames (1 s) with nonnegative model acceleration, no shouldStop,
+and an affirmative non-stop/reset plan: no speed below the current speed anywhere in
+the plan and a settled positive tail (last two seconds span at most 0.02 m/s;
+terminal acceleration between 0 and 0.01 m/s²). A still-changing forecast is not
+a confirmed reset. Conflicting action and forecast retain authority.
+The existing N2 acceleration ramp applies on hand-back; MPC and hard braking remain immediate.
+The confirmed standstill go/hold rules below remain separate.
+
+Option A restricts **new ambiguous admissions only** on a confidently matched
+`highway=motorway`. Strict stop evidence (shouldStop, minimum planned speed below
+1 m/s, or the planned deceleration stopping within the plan distance), hard braking,
+FCW, leads and holds retain priority. `motorway_link`, trunk and all surface roads use
+P4; missing or ambiguous road classes also use P4. A motorway transition never revokes
+braking already admitted. Missing road metadata in an older database falls back to P4;
+rebuilding retains road classes for roads without mapped controls too.
 
 Release of a stop (`Hold` in the published message):
 
@@ -94,7 +109,10 @@ stop upgrades the hold, never the other way. Disengaging clears it.
 
 `map_corroboration.py` runs the fork's offline OSM control lookup
 (`tools/rivpilot/osm/lookup.py`) on a worker thread, twice a second, on the fused GPS
-fix (`gpsLocationSP`) the planner hands in. The databases are opened on that thread
+fix (`gpsLocationSP`) the planner hands in, with `gpsLocationExternal` as fallback
+when the fused service is missing, stale or invalid. Both use current valid fixes,
+the same position/accuracy checks and the same bearing/age checks; an unusable pair
+cannot refresh road-class evidence. Road class is not held through an unknown lookup. The databases are opened on that thread
 (SQLite connections belong to the thread that made them), after the planner is
 constructed; `mapAvailable` is true only while a database is open on a live, healthy
 worker. The lookup is asked to cover the stopping horizon:
@@ -372,7 +390,7 @@ Mapped-control stops, holds and hand-backs:
 | pull-away | 0000002d/9/24.3 | 0.0 → 0.0 | 65.0 | yes | system/e2e | unknown | signal 24 m applies=True | lead moves at +32.0 s; no model go; model held throughout; truck moved at +61.4 s (driver); hold light; stopped lead interlock | review | model held after the lead left and the driver moved the truck; the recorded model held too |
 | stop | 0000002f/11/45.6 | 39.2 → 0.0 | 56.0 | yes | system (model), brake pedal | control_ahead | signal 19 m applies=True | model from 39 mph (stop_ahead, 15.0 s before stop) | yes | model stop at a mapped control |
 
-### Without the map (all evidence unknown)
+### Historical replay without the map (all evidence unknown)
 
 | Route | Active frames | Recorded e2e | Arbiter gives the model | Asks refused by map | Refused recorded under-speed | Recorded under-speed | Lookups mean / p99 / max | Horizon max |
 |---|---:|---:|---:|---:|---:|---:|---|---:|

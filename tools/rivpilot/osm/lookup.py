@@ -74,6 +74,7 @@ class LookupResult:
   # extract has roads there (so no vehicle control lies within the compiler's padding of it); None when the walk left
   # the extract itself, or the position's own cell is outside it
   walked_m: float | None = None
+  highway: str = ""  # current road, only when its projection is unambiguous
 
 
 class Edge(NamedTuple):
@@ -433,6 +434,8 @@ class ControlMap:
       return LookupResult(LookupStatus.NO_COVERAGE, walked_m=0.0 if self.in_extract(x, y) else None)
     best = matches[0]
     result = self._search(best, limit, lon_scale, lat_scale)
+    row = self._db.execute("SELECT highway FROM way WHERE id=?", (best.edge.way,)).fetchone()
+    highway = row[0] if row else ""
     for other in matches[1:]:
       if other.score > best.score + AMBIGUITY_MARGIN:
         break
@@ -443,7 +446,11 @@ class ControlMap:
       best_bearing = _bearing(*best.edge.vector(best.forward, lon_scale, lat_scale))
       other_bearing = _bearing(*other.edge.vector(other.forward, lon_scale, lat_scale))
       if successive and _same_road(best.edge, other.edge) and _turn(best_bearing, other_bearing) <= 45:
+        other_class = self._db.execute("SELECT highway FROM way WHERE id=?", (other.edge.way,)).fetchone()
+        if not other_class or other_class[0] != highway:
+          highway = ""  # a named corridor may change class at a ramp/surface transition
         continue
+      highway = ""  # agreement about a distant control does not prove the current road class
       alternative = self._search(other, limit, lon_scale, lat_scale)
       if (
         not _agree(result.control, alternative.control)
@@ -452,7 +459,7 @@ class ControlMap:
         or result.status != alternative.status
       ):
         result = _ambiguous(result, alternative)
-    return result
+    return replace(result, highway=highway)
 
 
 def _control_rank(control: Control) -> tuple[bool, float, float]:
@@ -492,6 +499,8 @@ def lookup_across(
 ) -> LookupResult:
   """Look across overlapping state extracts, preserving the nearest uncertain evidence."""
   results = [db.lookup(lat, lon, bearing_deg, speed_mps, lookahead_m=lookahead_m) for db in maps]
+  classes = {result.highway for result in results if result.status is not LookupStatus.NO_COVERAGE or result.highway}
+  highway = next(iter(classes)) if len(classes) == 1 else ""
   candidates = [(control, result) for result in results if (control := result.control or result.next_control) is not None]
   excluded = _nearest_control(*(result.excluded for result in results))
   passed = _nearest_control(*(result.passed_control for result in results))
@@ -505,7 +514,7 @@ def lookup_across(
       nearby = abs(other.distance_m - nearest.distance_m) <= AMBIGUITY_DISTANCE_M
       if (nearby or other.node_id == nearest.node_id) and (not _agree(nearest, other) or result.status != best.status):
         return replace(_ambiguous(best, result), excluded=excluded)
-    return replace(best, excluded=excluded, passed_control=passed)
+    return replace(best, excluded=excluded, passed_control=passed, highway=highway)
   for status in (
     LookupStatus.AMBIGUOUS_MATCH,
     LookupStatus.AMBIGUOUS_FORK,
@@ -514,6 +523,6 @@ def lookup_across(
     LookupStatus.NO_ROAD_MATCH,
   ):
     if any(result.status is status for result in results):
-      return LookupResult(status, excluded=excluded, passed_control=passed)
+      return LookupResult(status, excluded=excluded, passed_control=passed, highway=highway)
   walked = [result.walked_m for result in results if result.status is LookupStatus.NO_COVERAGE and result.walked_m is not None]
-  return LookupResult(LookupStatus.NO_COVERAGE, excluded=excluded, passed_control=passed, walked_m=min(walked) if walked else None)
+  return LookupResult(LookupStatus.NO_COVERAGE, excluded=excluded, passed_control=passed, walked_m=min(walked) if walked else None, highway=highway)

@@ -1,4 +1,4 @@
-"""Round-6 hand-back through the real planner/SubMaster and final selection."""
+"""Affirmative-reset hand-back (supersedes round-6 settling) through the real planner/SubMaster and final selection."""
 from unittest.mock import Mock
 
 import pytest
@@ -40,11 +40,14 @@ class Rig:
 
 
 @pytest.mark.parametrize('evidence', [arb.MapEvidence.CLEAR, arb.MapEvidence.UNKNOWN, arb.MapEvidence.EXCLUDED])
-def test_settled_ambiguous_request_hands_back_at_one_second_without_readmission(monkeypatch, evidence):
+def test_braking_persists_then_nonbraking_reset_hands_back_at_one_second(monkeypatch, evidence):
   r = Rig(monkeypatch, evidence)
   for _ in range(25):
     r.step(False)
   r.source['modelV2'].action.desiredAcceleration = -.4
+  for _ in range(40):
+    r.step(True)
+  r.source['modelV2'].action.desiredAcceleration = 0.
   for i in range(80):
     previous = r.p.output_a_target
     accel = r.step(i < 19)
@@ -54,12 +57,16 @@ def test_settled_ambiguous_request_hands_back_at_one_second_without_readmission(
 
 
 @pytest.mark.parametrize('renewal', ['stop', 'hard', 'fcw', 'continuing_decel'])
-def test_new_stop_or_hard_request_reenters_immediately_after_settling(monkeypatch, renewal):
+def test_new_stop_or_hard_request_reenters_immediately_after_reset(monkeypatch, renewal):
   r = Rig(monkeypatch, arb.MapEvidence.CLEAR)
   r.source['modelV2'].action.desiredAcceleration = -.4
-  for i in range(40):
+  for _ in range(40):
+    r.step(True)
+  r.source['modelV2'].action.desiredAcceleration = 0.
+  for i in range(20):
     r.step(i < 19)
   md = r.source['modelV2']
+  md.action.desiredAcceleration = -.4
   if renewal == 'stop':
     md.action.shouldStop = True
     md.velocity.x = [0.] * 33
@@ -93,6 +100,9 @@ def test_mpc_brake_is_not_eased_during_handback(monkeypatch):
   from openpilot.sunnypilot.selfdrive.controls.lib.tests.test_model_controls_speed import DeterministicMPC
   r = Rig(monkeypatch, arb.MapEvidence.CLEAR)
   r.source['modelV2'].action.desiredAcceleration = -.4
+  for _ in range(20):
+    r.step(True)
+  r.source['modelV2'].action.desiredAcceleration = 0.
   for i in range(20):
     r.step(i < 19)
   r.p.mpc = DeterministicMPC(-3.)

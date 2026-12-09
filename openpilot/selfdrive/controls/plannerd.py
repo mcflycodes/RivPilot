@@ -24,13 +24,13 @@ def main():
 
   gps_location_service = get_gps_location_service(params)
   # gpsLocationSP: the fused fix for RivPilot's combined speed map corroboration; optional like the other SP services
-  ignore_services = ["liveMapDataSP", "carStateSP", "selfdriveStateSP", gps_location_service, "gpsLocationSP"]
+  ignore_services = ["liveMapDataSP", "carStateSP", "selfdriveStateSP", gps_location_service, "gpsLocationSP", "gpsLocationExternal"]
 
   ldw = LaneDepartureWarning()
   longitudinal_planner = LongitudinalPlanner(CP, CP_SP)
   pm = messaging.PubMaster(['longitudinalPlan', 'driverAssistance', 'longitudinalPlanSP'])
-  sm = messaging.SubMaster(['carControl', 'carState', 'controlsState', 'radarState', 'modelV2', 'selfdriveState', 'vehicleParameters',
-                            'liveMapDataSP', 'carStateSP', 'selfdriveStateSP', gps_location_service, 'gpsLocationSP'],
+  sm = messaging.SubMaster(list(dict.fromkeys(['carControl', 'carState', 'controlsState', 'radarState', 'modelV2', 'selfdriveState', 'vehicleParameters',
+                            'liveMapDataSP', 'carStateSP', 'selfdriveStateSP', gps_location_service, 'gpsLocationSP', 'gpsLocationExternal'])),
                            poll='modelV2', ignore_alive=ignore_services, ignore_avg_freq=ignore_services, ignore_valid=ignore_services)
 
   while True:
