@@ -39,7 +39,7 @@ Decision, in priority order:
   4. otherwise cruise. Once the model is in, it stays until it has not asked for EXIT_CLEAR_FRAMES, at least
      MODEL_MIN_DWELL_FRAMES have passed, and the truck is above HANDBACK_MIN_SPEED (or the stop is released), so a
      stop in progress is never dropped at a crawl.
-Invalid sources never authorize departure or acceleration. Available braking is retained without easing.
+Invalid sources never authorize departure or acceleration. Available braking candidates are retained; only true hard requests bypass map gating and easing.
 """
 from __future__ import annotations
 
@@ -162,11 +162,9 @@ NO_ASK = Ask(False, False, False, False, False, False)
 def model_ask(inputs: ArbiterInputs) -> Ask:
   """What the model is asking for this frame, from its action and its plan. A collision warning is a hard ask even
   with the model invalid; an available negative acceleration is retained while degraded."""
-  if not inputs.model_valid or not inputs.longitudinal_valid:
-    # Degraded inputs cannot authorize acceleration, but an available brake is never gated or eased.
-    return Ask(hard=inputs.fcw or inputs.model_accel < 0., fcw=inputs.fcw, stop_ahead=False, slowing=False,
-               braking=inputs.model_accel < 0., model_stop=False)
   hard = inputs.fcw or inputs.model_accel <= HARD_BRAKE_ACCEL
+  if not inputs.model_valid or (not inputs.longitudinal_valid and inputs.model_accel >= 0):
+    return Ask(hard=hard, fcw=inputs.fcw, stop_ahead=False, slowing=False, braking=False, model_stop=False)
   moving = inputs.v_ego > CREEP_V
   stop_ahead = inputs.plan_valid and moving and inputs.plan_v_min < STOP_PLAN_V
   drop = inputs.v_ego - inputs.plan_v_min
@@ -202,7 +200,7 @@ class SpeedArbiter:
     self.go_frames = 0
     self.clear_evidence_frames = 0
     self.hold = Hold.NONE
-    self.released = False  # the driver released a sign hold during this standstill
+    self.released = False  # confirmed driver/model go for this standstill; only hard braking/FCW/close lead revoke it
 
   def reset(self) -> None:
     """Openpilot is not controlling the speed: start from cruise next time it is."""
@@ -216,30 +214,25 @@ class SpeedArbiter:
     ask = model_ask(inputs)
     standstill_like = inputs.standstill or inputs.v_ego <= CREEP_V
 
-    # --- what kind of stop this is, latched while standing (R7) ---
-    if standstill_like:
-      if self.hold is Hold.NONE and not self.released:
-        self.hold = control_at_standstill(inputs)  # the map may answer a lookup period after the stop: upgrade only
-      if self.hold is Hold.SIGN and inputs.driver_go and not ask.hard and inputs.model_valid and inputs.longitudinal_valid:
-        self.hold = Hold.NONE  # R6: only the driver releases a stop sign
-        self.released = True
-    else:
+    # Hold kind and positive go are latched independently. A brief invalid frame inhibits acceleration
+    # in the planner but does not withdraw a confirmed departure and force another six-frame stop.
+    if not standstill_like:
       self.hold = Hold.NONE
       self.released = False
+    elif self.hold is Hold.NONE and not self.released:
+      self.hold = control_at_standstill(inputs)
 
-    # the model's go from a stop: plan stretched past GO_PLAN_X for GO_CONFIRM_FRAMES, not asking to stop, asking to move
     go_now = (standstill_like and inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
               and inputs.plan_x_end > GO_PLAN_X and not inputs.model_should_stop
               and inputs.model_accel > GO_ACCEL and not ask.any)
     self.go_frames = self.go_frames + 1 if go_now else 0
-    model_go = standstill_like and self.go_frames >= GO_CONFIRM_FRAMES
-    if self.hold is Hold.SIGN:
-      go = False  # R6
-    elif standstill_like and self.released:
-      go = not inputs.lead_stopped_close  # the driver's go, R6
-    else:
-      go = model_go and not inputs.lead_stopped_close  # R5, and no departure into a stopped lead
-    go = go and not ask.hard and inputs.model_valid and inputs.longitudinal_valid
+    model_go = self.go_frames >= GO_CONFIRM_FRAMES and self.hold is not Hold.SIGN
+    if ask.hard or inputs.lead_stopped_close:
+      self.released = False
+      self.go_frames = 0
+    elif standstill_like and inputs.model_valid and inputs.longitudinal_valid and (inputs.driver_go or model_go):
+      self.released = True
+    go = standstill_like and self.released
     hold_stop = standstill_like and not go
 
     allowed = map_allows(inputs.map_evidence)
@@ -269,7 +262,7 @@ class SpeedArbiter:
         self._enter(ask.reason)
       elif standstill_like and not go:
         self._enter(Reason.STANDSTILL)
-      elif ask.any and allowed:
+      elif not go and ask.any and allowed:
         self.enter_frames += 1
         if self.enter_frames >= ENTER_CONFIRM_FRAMES:
           self._enter(ask.reason)

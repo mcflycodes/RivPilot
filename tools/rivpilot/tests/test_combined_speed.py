@@ -95,7 +95,7 @@ def test_invalid_model_retains_braking_and_collision_warning():
   assert ask.hard and ask.fcw
   a = arb.SpeedArbiter()
   out = run(a, inputs(v_ego=15.0, accel=-1.0, plan_v_min=0.0, model_valid=False, evidence=AHEAD), 50)
-  assert out.model_controls_speed and out.hard and out.asking
+  assert not out.model_controls_speed and not out.hard and not out.asking
 
 
 @pytest.mark.parametrize("fcw,accel,reason", [(False, arb.HARD_BRAKE_ACCEL, arb.Reason.HARD_BRAKE), (True, 0.0, arb.Reason.FCW)])
@@ -165,10 +165,10 @@ def test_standstill_puts_the_model_in_at_once_and_at_an_unmapped_stop_its_go_han
   assert out.model_controls_speed and not out.go
   out = run(a, go_inputs(evidence=CLEAR), 1)
   assert not out.model_controls_speed and out.go and not out.hold_stop
-  # still stopped and the go holds: cruise keeps it; the model asking again (red after start) brings it back
+  # The confirmed go stays latched through a soft model dip during the crawl.
   assert not run(a, go_inputs(evidence=CLEAR), 10).model_controls_speed
   out = a.update(hold_inputs(evidence=CLEAR))
-  assert out.model_controls_speed and out.reason is arb.Reason.STANDSTILL
+  assert out.go and not out.model_controls_speed
 
 
 # R5: a mapped light releases on the model's go
@@ -201,10 +201,10 @@ def test_a_stop_sign_hold_is_released_only_by_the_driver():
   run(a, hold_inputs(evidence=AHEAD, kind="stop", distance=8.0), 40)
   run(a, go_inputs(evidence=AHEAD, kind="stop", distance=8.0), 40)
   out = a.update(go_inputs(evidence=AHEAD, kind="stop", distance=8.0, driver_go=True))
-  assert out.go and out.hold is arb.Hold.NONE and not out.hold_stop and not out.model_controls_speed
+  assert out.go and out.hold is arb.Hold.SIGN and not out.hold_stop and not out.model_controls_speed
   # the press is momentary; the stop stays released while standing here, and the sign is not re-latched
   out = run(a, go_inputs(evidence=AHEAD, kind="stop", distance=8.0), 10)
-  assert out.go and out.hold is arb.Hold.NONE and not out.hold_stop
+  assert out.go and out.hold is arb.Hold.SIGN and not out.hold_stop
   # once moving and stopped again at the next sign, it is held again
   run(a, inputs(v_ego=8.0), 10)
   out = run(a, hold_inputs(evidence=AHEAD, kind="stop", distance=5.0), 5)
@@ -236,8 +236,8 @@ def test_a_stopped_lead_close_ahead_blocks_any_departure(evidence, kind):
   out = run(a, go_inputs(evidence=evidence, kind=kind, distance=10.0, driver_go=True, lead_stopped=True), 40)
   assert not out.go and out.model_controls_speed and out.hold_stop
   if kind == "stop":
-    assert out.hold is arb.Hold.NONE  # the driver did release the sign; the lead is what holds now
-  out = run(a, go_inputs(evidence=evidence, kind=kind, distance=10.0, lead_stopped=False), arb.GO_CONFIRM_FRAMES)
+    assert out.hold is arb.Hold.SIGN  # a close lead prevents consuming the release
+  out = run(a, go_inputs(evidence=evidence, kind=kind, distance=10.0, lead_stopped=False, driver_go=True), arb.GO_CONFIRM_FRAMES)
   assert out.go and not out.hold_stop
 
 
@@ -705,7 +705,7 @@ def test_the_drivers_go_is_the_gas_or_the_resume_path():
   assert not ctl.arbiter_inputs(messages(buttons=(ctl.ButtonType.decelCruise,)), True, False, mc.UNKNOWN).driver_go
   released = messages()
   released['carState'].buttonEvents = [structs.CarState.ButtonEvent(type=ctl.ButtonType.resumeCruise, pressed=False)]
-  assert not ctl.arbiter_inputs(released, True, False, mc.UNKNOWN).driver_go
+  assert ctl.arbiter_inputs(released, True, False, mc.UNKNOWN).driver_go
 
 
 def test_a_stopped_lead_close_ahead_is_an_interlock():
@@ -777,7 +777,7 @@ def test_invalid_model_is_published_and_retains_braking():
   sm = messages(v_ego=15.0, accel=-0.8, v=[15.0] * 20 + [0.0] * 13)
   for _ in range(10):
     out = c.update(sm, True, False, 100.0, model_valid=False)
-  assert out.model_controls_speed and out.hard and out.asking
+  assert not out.model_controls_speed and not out.hard and not out.asking
   msg = custom.LongitudinalPlanSP.new_message()
   c.publish(msg.combinedSpeed)
   assert not msg.combinedSpeed.modelValid

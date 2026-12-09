@@ -85,9 +85,12 @@ def service_ok(sm, service: str) -> bool:
 
 
 def radar_ok(sm) -> bool:
-  if "radarState" not in sm or not service_ok(sm, "radarState"):
+  try:
+    radar = sm["radarState"]
+  except KeyError:
     return False
-  radar = sm["radarState"]
+  if not service_ok(sm, "radarState"):
+    return False
   errors = radar.radarErrors
   if errors.canError or errors.radarFault or errors.wrongConfig or errors.radarUnavailableTemporary:
     return False
@@ -99,17 +102,37 @@ def driver_go(cs) -> bool:
   """The driver's positive go: the gas, or a resume/accelerate press (selfdrived's resume path)."""
   if cs.gasPressed:
     return True
-  return any(be.pressed and be.type in GO_BUTTONS for be in cs.buttonEvents)
+  return any(be.type == ButtonType.resumeCruise or (be.pressed and be.type == ButtonType.accelCruise) for be in cs.buttonEvents)
+
+
+class DriverIntent:
+  """Consume selfdrived's 100 Hz button indications exactly once at the model rate."""
+  def __init__(self):
+    self.release_toggle = None
+
+  def update(self, sm) -> bool:
+    go = driver_go(sm['carState'])
+    try:
+      state = sm['selfdriveStateSP']
+    except KeyError:
+      return go
+    toggle = int(state.buttonsReleaseToggle)
+    releases = 0 if self.release_toggle is None else toggle ^ self.release_toggle
+    self.release_toggle = toggle
+    mask = sum(1 << int(button) for button in GO_BUTTONS)
+    return go or bool((int(state.buttonsPressed) | releases) & mask)
 
 
 def lead_stopped_close(sm) -> bool:
-  if "radarState" not in sm:
+  try:
+    lead = sm["radarState"].leadOne
+  except KeyError:
     return False
-  lead = sm["radarState"].leadOne
   return bool(lead.present) and float(lead.vLead) < LEAD_STOPPED_V and 0.0 <= float(lead.dRel) < LEAD_STOPPED_DISTANCE_M
 
 
-def arbiter_inputs(sm, long_active: bool, fcw: bool, evidence: Evidence, model_valid: bool = True, longitudinal_valid: bool = True) -> ArbiterInputs:
+def arbiter_inputs(sm, long_active: bool, fcw: bool, evidence: Evidence, model_valid: bool = True, longitudinal_valid: bool = True,
+                   driver_release: bool = False) -> ArbiterInputs:
   """One frame's inputs from the planner's messages. A short or missing plan is not a stop request."""
   cs = sm['carState']
   md = sm['modelV2']
@@ -134,7 +157,7 @@ def arbiter_inputs(sm, long_active: bool, fcw: bool, evidence: Evidence, model_v
                        map_evidence=evidence.kind, standstill=bool(cs.standstill), model_valid=model_valid,
                        longitudinal_valid=longitudinal_valid and radar_ok(sm) and plan_valid and action_valid,
                        control_kind=evidence.control_kind if evidence.kind is MapEvidence.CONTROL_AHEAD else "",
-                       control_distance_m=float(evidence.distance_m), driver_go=driver_go(cs), lead_stopped_close=lead_stopped_close(sm))
+                       control_distance_m=float(evidence.distance_m), driver_go=driver_release or driver_go(cs), lead_stopped_close=lead_stopped_close(sm))
 
 
 class CombinedSpeedControl:
@@ -143,6 +166,7 @@ class CombinedSpeedControl:
     self.enabled = self._read()
     self.map = map_corroboration if map_corroboration is not None else MapCorroboration.from_directory()
     self.arbiter = SpeedArbiter()
+    self.driver_intent = DriverIntent()
     self.output = OFF
     self.active = False  # the arbiter decided this frame (setting on, Legacy off)
     self.model_valid = True
@@ -179,7 +203,7 @@ class CombinedSpeedControl:
     self.model_valid = model_valid
     self._feed_gps(sm, now)
     self.evidence = self.map.evidence(now)
-    inputs = arbiter_inputs(sm, long_active, fcw, self.evidence, model_valid, longitudinal_valid)
+    inputs = arbiter_inputs(sm, long_active, fcw, self.evidence, model_valid, longitudinal_valid, self.driver_intent.update(sm))
     self.acceleration_allowed = inputs.model_valid and inputs.longitudinal_valid
     self.output = self.arbiter.update(inputs)
     if self.output.suppressed and not self._refusal_logged:

@@ -189,14 +189,9 @@ class _Roads(osmium.SimpleHandler):
     self.ways: list[tuple[int, str, str, str, int]] = []
     self.tokens: dict[str, int] = {"": 0}
     self.control_ways: dict[int, set[int]] = defaultdict(set)
-    # every cell with any road of the extract, as a bit per cell in COVERAGE_BLOCK-square blocks: the lookup tells
-    # a tile the compiler dropped (no control within its padding) from a place the extract does not cover
+    # Every road cell of the extract, as a bit per cell in COVERAGE_BLOCK-square blocks.
+    # Retained geometry plus these bits lets the lookup prove coverage along the full travel horizon.
     self.coverage: dict[tuple[int, int], int] = defaultdict(int)
-
-  def _near_controls(self, ax: int, ay: int, bx: int, by: int) -> bool:
-    xa, xb = sorted((ax // CELL, bx // CELL))
-    ya, yb = sorted((ay // CELL, by // CELL))
-    return any((x, y) in self.controls.cells for x in range(xa, xb + 1) for y in range(ya, yb + 1))
 
   def way(self, way: osmium.osm.Way) -> None:
     highway = way.tags.get("highway")
@@ -214,11 +209,10 @@ class _Roads(osmium.SimpleHandler):
       if (ax, ay) == (bx, by):
         continue
       self._cover(ax, ay, bx, by)
-      if self._near_controls(ax, ay, bx, by):
-        self.edges.append((way.id, a.ref, b.ref, ax, ay, bx, by, directions))
-        for node in (a.ref, b.ref):
-          if node in self.controls.points:
-            self.control_ways[node].add(way.id)
+      self.edges.append((way.id, a.ref, b.ref, ax, ay, bx, by, directions))
+      for node in (a.ref, b.ref):
+        if node in self.controls.points:
+          self.control_ways[node].add(way.id)
     if len(self.edges) > first_edge:
       name = (way.tags.get("name") or "").strip().casefold()
       ref = (way.tags.get("ref") or "").strip().casefold()
@@ -420,7 +414,13 @@ def _compile(db: sqlite3.Connection, source: Path, location_index: str) -> set[t
       ("attribution", "© OpenStreetMap contributors (ODbL), extract by Geofabrik"),
     ),
   )
-  return controls.cells
+  # Keep travel geometry away from controls too: absence of retained geometry cannot prove CLEAR.
+  cells = set(controls.cells)
+  for (bx, by), bits in roads.coverage.items():
+    for bit in range(COVERAGE_BLOCK * COVERAGE_BLOCK):
+      if bits >> bit & 1:
+        cells.add((bx * COVERAGE_BLOCK + bit % COVERAGE_BLOCK, by * COVERAGE_BLOCK + bit // COVERAGE_BLOCK))
+  return cells
 
 
 def _pack(db: sqlite3.Connection, extraction: Path, cells: set[tuple[int, int]]) -> None:

@@ -31,7 +31,7 @@ that applies while the Legacy toggle is off:
   go signal releases the stop. At a mapped stop sign nothing but the driver releases it:
   the model's go is ignored, and a held stop stays in the planner's candidates whoever has
   the speed, so handing back to cruise cannot set off either. The gas pedal or a
-  resume/accelerate press (the same inputs selfdrived treats as resume) releases it. At any
+  resume or '+' button releases it. These driver actions also release lights and unmapped holds. At any
   stop, a lead standing within 15 m blocks the departure. Lights and unmapped stops stay
   held until six consecutive valid go frames; positive acceleration or a short plan alone
   never releases them. Hard braking overrides every release, including a driver resume.
@@ -67,11 +67,17 @@ Release of a stop (`Hold` in the published message):
 
 | Stop | What the map said at the standstill | Released by |
 |---|---|---|
-| light (`signal`, `signalized_crossing`, `flashing`, `ramp_meter`, `level_crossing`, `emergency`, `other_signal` within 30 m ahead or 15 m behind) | control ahead | the model's go: plan past 30 m with an acceleration request for 0.3 s (R5) |
+| light (`signal`, `signalized_crossing`, `flashing`, `ramp_meter`, `level_crossing`, `emergency`, `other_signal` within 30 m ahead or 15 m behind) | control ahead | the model's go: plan past 30 m with an acceleration request for 0.3 s (R5), or driver resume/'+'/gas |
 | sign (`stop`, `all_way_stop`, same window) | control ahead | the driver only: gas, or a resume/accelerate button press (R6). The model's go is ignored; the hold is latched for the whole standstill even if the evidence lapses, and a hand-back cannot set off because the held stop stays in the planner's candidates |
-| unmapped (unknown, clear, or no control at the stop) | anything else | the model's valid, confirmed go, with the hold enforced until confirmation |
+| unmapped (unknown, clear, or no control at the stop) | anything else | the model's valid, confirmed go, or driver resume/'+'/gas, with the hold enforced until release |
 
-Hard braking or invalid inputs block every release. Otherwise, release is blocked while a lead stands within 15 m (`radarState.leadOne`). The hold is
+Hard braking, FCW, or a stopped lead close ahead cancels a confirmed go. Once confirmed,
+go stays latched until speed exceeds 1.5 m/s, even if the model's acceleration briefly dips.
+Invalid inputs prevent a new release and cap acceleration at zero without clearing an already
+confirmed go. Recovery ramps from the last sent acceleration using the normal 1 m/s³ switch jerk.
+Resume and '+' use selfdriveStateSP's accumulated buttonsPressed/buttonsReleaseToggle, so
+100 Hz edges survive 20 Hz planner sampling. The Rivian stalk emits resume only with
+`RivianResumeEnabled`; with that setting off, use '+' or the gas. Gas behaviour is unchanged. Otherwise, release is blocked while a lead stands within 15 m (`radarState.leadOne`). The hold is
 decided from the evidence at the standstill; a sign recognised a lookup period after the
 stop upgrades the hold, never the other way. Disengaging clears it.
 
@@ -110,11 +116,12 @@ The answer is classified:
 | clear | a completed directed road walk proves no control within the full stopping horizon | refused |
 | excluded | the only control found is tagged for the opposite direction | refused |
 
-The compiler retains road geometry near mapped controls. Once that geometry ends, a
-coverage bitmap or rectangular extract bounds cannot prove the remaining route through
-the full stopping horizon. Every `no_coverage` result is therefore UNKNOWN. This includes
-the boundary case with the truck at 650 m, coverage ending at 700 m, and a 124 m stopping
-horizon. Retained geometry that covers the entire horizon can still establish CLEAR.
+The compiler retains the full drivable road graph, including stretches far from mapped controls.
+CLEAR requires a continuous directed walk covering the entire stopping horizon. Every traversed
+edge portion, including a horizon ending inside an edge, must have compiled tiles and coverage
+bits throughout it. Missing geometry, holes, forks, or an incomplete road produce UNKNOWN;
+rectangular bounds and a bitmap without travel geometry cannot prove the horizon. Existing
+partial databases remain conservative; rebuild them to gain full-horizon clear evidence.
 
 Refusal is the phantom-stop gate, and it has a cost: a real stop the map does not know
 about. There the model only comes in through the hard tier, so an unmapped stop sign or
@@ -148,7 +155,7 @@ acceleration/shouldStop selection, and wire/HUD publication. Recorded FCW substi
 for the current MPC crash counter. It cannot establish applied-output or departure safety;
 planner-output tests cover those paths separately. The replay also does not reconstruct
 SubMaster alive/valid tables: model validity defaults true and the latest radar is reused
-without an age check. Plan shape and finite-value validation still run.
+without an age check. Plan shape and finite-value validation still run. Accumulated selfdriveStateSP button indications are consumed when present; older logs without them expose only the sampled direct button events.
 
 It is open-loop: the truck's speed is the recording's, so where the arbiter would have
 held the set speed the later frames still show the recorded slowdown. Every figure below
@@ -157,7 +164,7 @@ is produced by `tools/rivpilot/replay/summarize.py` from those CSVs.
 Four archived routes, Colorado database rebuilt from the archived PBF with schema 6.
 Each map/no-map run processes 100,742 model frames across 87 segments (47,307 active frames).
 No engaged mapped-sign hold occurs in these recordings; synthetic planner-output tests cover that case.
-The conservative coverage rule admits the model more often where a full road walk cannot be proved.
+The full-road Colorado database is 499 MiB. The lookup remains bounded by its tile cache; the replay timings below cover lookup cost, not on-device validation. Missing or ambiguous travel geometry still admits the model conservatively.
 
 2f/11 (generated from events.csv): model from 39 mph (slowing, 14.2 s before stop); signal 19 m applies=True. The previous lookup used 9 s of travel plus 25 m, capped at 250 m; it was not a flat 250 m horizon.
 
@@ -165,33 +172,27 @@ The conservative coverage rule admits the model more often where a full road wal
 
 | Route | Active frames | Recorded e2e | Arbiter gives the model | Asks refused by map | Refused recorded under-speed | Recorded under-speed | Lookups mean / p99 / max | Horizon max |
 |---|---:|---:|---:|---:|---:|---:|---|---:|
-| 0000002c | 6638 | 76 % | 5 % (324 frames) | 0 frames (0.0 s) | 0.0 s | 63.5 s | 0.03 / 0.11 / 0.95 ms | 613 m |
-| 0000002d | 8129 | 63 % | 30 % (2426 frames) | 60 frames (3.0 s) | 1.1 s | 100.0 s | 0.03 / 0.11 / 0.91 ms | 570 m |
-| 0000002f | 9847 | 90 % | 18 % (1781 frames) | 461 frames (23.1 s) | 15.3 s | 358.1 s | 0.02 / 0.08 / 0.16 ms | 589 m |
-| 00000022 | 22693 | 61 % | 38 % (8715 frames) | 0 frames (0.0 s) | 0.0 s | 98.2 s | 0.0 / 0.0 / 0.0 ms | 0 m |
+| 0000002c | 6638 | 76 % | 3 % (220 frames) | 120 frames (6.0 s) | 0.0 s | 63.5 s | 0.06 / 0.17 / 0.95 ms | 613 m |
+| 0000002d | 8129 | 63 % | 23 % (1883 frames) | 565 frames (28.2 s) | 21.9 s | 100.0 s | 0.06 / 0.15 / 0.9 ms | 570 m |
+| 0000002f | 9847 | 90 % | 8 % (748 frames) | 1275 frames (63.8 s) | 56.0 s | 358.1 s | 0.05 / 0.1 / 0.77 ms | 589 m |
+| 00000022 | 22693 | 61 % | 38 % (8709 frames) | 0 frames (0.0 s) | 0.0 s | 98.2 s | 0.0 / 0.0 / 0.0 ms | 0 m |
 
 | Event kind | Events | yes | review | no | n/a |
 |---|---:|---:|---:|---:|---:|
-| underspeed | 21 | 19 | 0 | 2 | 0 |
-| stop | 29 | 13 | 1 | 0 | 15 |
-| pull-away | 11 | 7 | 3 | 0 | 1 |
-| slowdown | 20 | 13 | 7 | 0 | 0 |
+| underspeed | 21 | 21 | 0 | 0 | 0 |
+| stop | 29 | 10 | 4 | 0 | 15 |
+| pull-away | 11 | 8 | 3 | 0 | 0 |
+| slowdown | 20 | 20 | 0 | 0 | 0 |
 
 Every event that is not a plain `yes` (the full tables are in the replay report):
 
 | Kind | Route/seg/s | From → min mph | Set | Lead | Recorded | Map | Control | Arbiter | Meets req. | Note |
 |---|---|---|---:|---|---|---|---|---|---|---|
+| stop | 0000002d/5/0.4 | 37.2 → 0.0 | 42.0 | no | system (model) | clear |  | cruise; model ask refused by map (clear) from 37 mph | review | approach refused: yes if this was a phantom stop, no if an unmapped real stop (cause not in the logs) |
 | pull-away | 0000002d/9/24.3 | 0.0 → 0.0 | 65.0 | yes | system/e2e | unknown | signal 24 m applies=True | lead moves at +32.0 s; no model go; model held throughout; truck moved at +61.4 s (driver); hold light; stopped lead interlock | review | model held after the lead left and the driver moved the truck; the recorded model held too |
-| slowdown | 0000002d/5/21.6 | 35.6 → 34.4 | 42.0 | no | model (e2e) | unknown |  | model 95% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
-| slowdown | 0000002d/5/27.8 | 34.4 → 34.0 | 42.0 | no | model (e2e) | unknown |  | model 92% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
+| stop | 0000002f/3/26.5 | 19.7 → 0.0 | 20.0 | yes | system (lead), gas | clear |  | cruise; model ask refused by map (clear) from 20 mph | review | approach refused: yes if this was a phantom stop, no if an unmapped real stop (cause not in the logs) |
+| stop | 0000002f/4/24.5 | 22.0 → 0.0 | 25.0 | no | system (model) | clear |  | cruise; model ask refused by map (clear) from 20 mph | review | approach refused: yes if this was a phantom stop, no if an unmapped real stop (cause not in the logs) |
 | stop | 0000002f/5/30.9 | 30.4 → 0.0 | 25.0 | no | system (model) | clear |  | cruise; model ask refused by map (clear) from 28 mph | review | approach refused: yes if this was a phantom stop, no if an unmapped real stop (cause not in the logs) |
-| slowdown | 0000002f/3/2.0 | 27.6 → 26.4 | 34.0 | no | model (e2e) | unknown |  | model 64% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
-| slowdown | 0000002f/9/7.6 | 49.8 → 44.6 | 56.0 | no | model (e2e) | unknown |  | model 93% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
-| slowdown | 0000002f/9/25.2 | 39.1 → 11.3 | 56.0 | no | model (e2e) | unknown |  | model 96% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
-| slowdown | 0000002f/12/20.9 | 29.0 → 13.0 | 35.0 | no | model (e2e) | unknown |  | model 97% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
-| slowdown | 0000002f/12/43.7 | 14.1 → 11.2 | 35.0 | no | model (e2e) | unknown |  | model 94% of frames | review | no map evidence and no lead: model slowdown allowed unverified |
-| underspeed | 0000002f/9/9.9 | 44.5 → 42.5 | 56.0 | no | model (e2e) | unknown |  | cruise 92% of frames | no | the model has the speed for 8% of the episode |
-| underspeed | 0000002f/12/35.1 | 12.1 → 11.3 | 35.0 | no | model (e2e) | unknown |  | cruise 79% of frames | no | the model has the speed for 21% of the episode |
 | pull-away | 00000022/10/16.7 | 0.0 → 0.0 | 65.0 | yes | system/e2e | unknown |  | lead moves at +2.1 s; no model go; model held throughout; truck moved at +45.1 s (driver); stopped lead interlock | review | model held after the lead left and the driver moved the truck; the recorded model held too |
 | pull-away | 00000022/38/42.7 | 0.0 → 0.0 | 55.0 | yes | system/e2e | unknown |  | lead moves at +19.6 s; no model go; model held throughout; truck moved at +20.8 s (driver); stopped lead interlock | review | model held after the lead left and the driver moved the truck; the recorded model held too |
 
@@ -211,12 +212,72 @@ Mapped-control stops, holds and hand-backs:
 |---|---:|---:|---:|---:|---:|---:|---|---:|
 | 0000002c | 6638 | 76 % | 5 % (324 frames) | 0 frames (0.0 s) | 0.0 s | 63.5 s | 0.0 / 0.0 / 0.0 ms | 0 m |
 | 0000002d | 8129 | 63 % | 31 % (2493 frames) | 0 frames (0.0 s) | 0.0 s | 100.0 s | 0.0 / 0.0 / 0.0 ms | 0 m |
-| 0000002f | 9847 | 90 % | 24 % (2354 frames) | 0 frames (0.0 s) | 0.0 s | 358.1 s | 0.0 / 0.0 / 0.0 ms | 0 m |
-| 00000022 | 22693 | 61 % | 38 % (8715 frames) | 0 frames (0.0 s) | 0.0 s | 98.2 s | 0.0 / 0.0 / 0.0 ms | 0 m |
+| 0000002f | 9847 | 90 % | 24 % (2353 frames) | 0 frames (0.0 s) | 0.0 s | 358.1 s | 0.0 / 0.0 / 0.0 ms | 0 m |
+| 00000022 | 22693 | 61 % | 38 % (8709 frames) | 0 frames (0.0 s) | 0.0 s | 98.2 s | 0.0 / 0.0 / 0.0 ms | 0 m |
 
 | Event kind | Events | yes | review | no | n/a |
 |---|---:|---:|---:|---:|---:|
 | underspeed | 21 | 17 | 0 | 4 | 0 |
 | stop | 29 | 14 | 0 | 0 | 15 |
-| pull-away | 11 | 7 | 3 | 0 | 1 |
+| pull-away | 11 | 8 | 3 | 0 | 0 |
 | slowdown | 20 | 8 | 12 | 0 | 0 |
+
+
+### Changes from reviewed head 2338b6ffe
+
+Generated from the before/after routes.csv and events.csv. R2 counts are failed under-speed episodes / total episodes; these are open-loop classifications, not vehicle outcomes.
+
+| Replay | Route | Model frames / active (before → after) | Model share (before → after) | Refused seconds (before → after) | R2 under-speed failures / episodes (before → after) |
+|---|---|---:|---:|---:|---:|
+| map | 0000002c | 324/6638 → 220/6638 | 4.88% → 3.31% | 0.0 → 6.0 | 0/2 → 0/2 |
+| map | 0000002d | 2426/8129 → 1883/8129 | 29.84% → 23.16% | 3.0 → 28.2 | 0/2 → 0/2 |
+| map | 0000002f | 1781/9847 → 748/9847 | 18.09% → 7.60% | 23.1 → 63.8 | 2/12 → 0/12 |
+| map | 00000022 | 8715/22693 → 8709/22693 | 38.40% → 38.38% | 0.0 → 0.0 | 0/5 → 0/5 |
+| nomap | 0000002c | 324/6638 → 324/6638 | 4.88% → 4.88% | 0.0 → 0.0 | 0/2 → 0/2 |
+| nomap | 0000002d | 2493/8129 → 2493/8129 | 30.67% → 30.67% | 0.0 → 0.0 | 0/2 → 0/2 |
+| nomap | 0000002f | 2354/9847 → 2353/9847 | 23.91% → 23.90% | 0.0 → 0.0 | 4/12 → 4/12 |
+| nomap | 00000022 | 8715/22693 → 8709/22693 | 38.40% → 38.38% | 0.0 → 0.0 | 0/5 → 0/5 |
+
+## Settings and telemetry
+
+- `RivPilotCombinedSpeed` (default on, parked only): comma four driving settings
+  ("combined speed control"), comma 3X Cruise panel ("Combined Speed Control"), sunnylink
+  Cruise panel. Off restores Autospeed exactly. The Legacy toggle wins over both.
+- `longitudinalPlanSP.combinedSpeed`: `enabled`, `modelControls`, `reason`,
+  `mapEvidence`, `mapAvailable`, `mapControlDistance`, `mapControlKind`, `mapStatus`,
+  `mapLookaheadDistance`, `asking`, `suppressed`, `go`, `hold` (none/sign/light),
+  `holdStop`, `modelValid`.
+- With the setting off the planner runs the upstream switching path unchanged (Legacy
+  applied on its refresh frame, above 5 m/s unless nothing is controlled); the arbiter is
+  idle and nothing here is in the candidates.
+- `longitudinalPlanSP.modelSpeedOff` stays the Legacy indication; it is false in combined
+  mode while cruise has the speed, so the amber tint is the combined indication.
+
+## Attribution
+
+The design follows sunnypilot's retired Dynamic Experimental Control
+(`sunnypilot/selfdrive/controls/lib/dec/dec.py` on sunnypilot `release-tizi`,
+Copyright (c) 2021-, rav4kumar, Haibin Wen, sunnypilot): choose between cruise and the
+model from the model's trajectory, a lead, standstill and a forward collision. The code
+in this repository is RivPilot's own, written against the AdventurePilot planner, and
+adds the map gate. sunnypilot's custom MIT terms in [LICENSE.md](../LICENSE.md) apply to
+this fork as a whole; the acknowledgment is in the README.
+
+## Limitations
+
+- Offline replay only. No road validation of the hand-offs, the amber indication or the
+  pull-away feel.
+- The map sees only mapped controls. Unmapped stop signs and signals on a mapped road are
+  refused on the approach: the truck does not stop for them, the HUD shows `NO MAP`, and
+  the driver brakes. Driver attention is required at every intersection.
+- A stop sign is recognised from the map evidence at the standstill. At an unmapped stop
+  sign the stop is released by the model's go, as Autospeed; R6 holds only for mapped signs.
+- The model's go at a standstill depends on the model; with a lead ahead the lead MPC
+  takes over after the go, which pulls away more firmly than the model.
+- At or below 1.5 m/s an unreleased stop forces shouldStop, which may hold earlier than the recorded truck stopped. Crawl and pull-away feel require a road check.
+- Cached CLEAR can persist up to 2 s through UNKNOWN results other than missing coverage; missing coverage invalidates it immediately.
+- The lookup thread shares the planner process; a slow database read delays nothing on
+  the control path (the evidence is just stale, then unknown) but does take CPU.
+- The planner-level tests (`test_model_controls_speed.py`) replace the MPC solver result,
+  so they run in the host gates with the setting on and off; the solver itself is not
+  exercised there.

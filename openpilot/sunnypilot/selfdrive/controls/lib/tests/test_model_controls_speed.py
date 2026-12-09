@@ -63,9 +63,24 @@ class DeterministicMPC:
     pass
 
 
-class Messages(dict):
-  logMonoTime = {'modelV2': 0}
-  recv_frame = {}
+class Messages:
+  """SubMaster's getitem interface, deliberately without dict membership, get, keys or iteration.
+
+  Assignment only populates the test fixture; runtime code must use the production read interface.
+  """
+  def __init__(self, data):
+    self.data = dict(data)
+    self.logMonoTime = {'modelV2': 0}
+    self.recv_frame = {}
+    self.updated = dict.fromkeys(data, True)
+    self.alive = dict.fromkeys(data, True)
+    self.valid = dict.fromkeys(data, True)
+
+  def __getitem__(self, service):
+    return self.data[service]
+
+  def __setitem__(self, service, value):
+    self.data[service] = value
 
   def all_checks(self, service_list=None):
     return True

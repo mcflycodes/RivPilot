@@ -253,6 +253,19 @@ class ControlMap:
       tag_bearing,
     )
 
+  def _segment_covered(self, edge: Edge, direction: bool, start: float, end: float) -> bool:
+    """Prove coverage of the traversed part of an edge, including a horizon inside an edge.
+
+    Checking every cell in its bounding box is conservative for diagonals; bounds of the extract alone
+    say nothing about holes or whether the road continues. Both the coverage bit and geometry are required.
+    """
+    _, ax, ay = edge.endpoint(not direction)
+    _, bx, by = edge.endpoint(direction)
+    xs = [math.floor((ax + (bx - ax) * t) / CELL) for t in (start, end)]
+    ys = [math.floor((ay + (by - ay) * t) / CELL) for t in (start, end)]
+    return all(self.in_extract(x, y) and self._tile(x, y).covered
+               for x in range(min(xs), max(xs) + 1) for y in range(min(ys), max(ys) + 1))
+
   def _walk(self, match: Match, limit: float, lon_scale: float, lat_scale: float, *, reverse: bool = False) -> LookupResult:
     edge, direction = match.edge, match.forward != reverse
     distance = match.length_m - match.remaining_m if reverse else match.remaining_m
@@ -280,6 +293,7 @@ class ControlMap:
       return None
 
     start_distance = distance - match.length_m
+    unproven_start = start_distance > 0
     if not reverse and 0 < start_distance <= limit:
       # An extrapolated match before this edge must visit its near endpoint first.
       node = edge.endpoint(not direction)[0]
@@ -288,7 +302,19 @@ class ControlMap:
       if result is not None:
         return result
 
-    while distance <= limit:
+    length = match.length_m
+    while True:
+      start_distance = distance - length
+      if distance >= 0:
+        start = max(0., -start_distance / length)
+        end = min(1., (limit - start_distance) / length)
+        if start > end or not self._segment_covered(edge, direction, start, end):
+          status = LookupStatus.NO_COVERAGE
+          _, x, y = edge.endpoint(direction)
+          walked = min(distance, limit) if self.in_extract(x // CELL, y // CELL) else None
+          break
+      if distance > limit:
+        break
       node, x, y = edge.endpoint(direction)
       if (edge.id, direction) in visited:
         status = LookupStatus.AMBIGUOUS_FORK
@@ -341,6 +367,9 @@ class ControlMap:
       distance += length
     if pending_crossing is not None:
       return LookupResult(LookupStatus.CONTROL_AHEAD, pending_crossing, excluded)
+    if unproven_start and status is LookupStatus.CLEAR_MAPPED_ROAD:
+      # Controls are retained above, but extrapolation before a road cannot prove a clear path.
+      status = LookupStatus.INCOMPLETE_ROAD
     return LookupResult(status, excluded=excluded, walked_m=walked)
 
   def _search(self, match: Match, limit: float, lon_scale: float, lat_scale: float) -> LookupResult:

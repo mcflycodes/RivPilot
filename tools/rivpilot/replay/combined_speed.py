@@ -31,7 +31,7 @@ from pathlib import Path
 
 from openpilot.common.constants import CV
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import HANDBACK_MIN_SPEED, MapEvidence, Reason, SpeedArbiter
-from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.controller import arbiter_inputs
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.controller import DriverIntent, arbiter_inputs
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.map_corroboration import LOOKUP_PERIOD_S, MapCorroboration, open_lookup
 
 V_CRUISE_UNSET = 255
@@ -128,6 +128,7 @@ def replay_route(route: str, segments: dict[int, Path], lookup) -> list[Frame]:
   from openpilot.tools.lib.logreader import _LogFileReader
 
   arbiter = SpeedArbiter()
+  driver_intent = DriverIntent()
   now = [0.0]
   last_lookup_ms = [0.0]
 
@@ -152,7 +153,7 @@ def replay_route(route: str, segments: dict[int, Path], lookup) -> list[Frame]:
     for evt in events:
       kind = evt.which()
       t = evt.logMonoTime / 1e9
-      if kind in ("carState", "controlsState", "carControl", "radarState", "longitudinalPlan", "longitudinalPlanSP", "selfdriveState"):
+      if kind in ("carState", "controlsState", "carControl", "radarState", "longitudinalPlan", "longitudinalPlanSP", "selfdriveState", "selfdriveStateSP"):
         state[kind] = getattr(evt, kind)
         continue
       if kind == "gpsLocationSP":
@@ -185,7 +186,8 @@ def replay_route(route: str, segments: dict[int, Path], lookup) -> list[Frame]:
       fcw = bool(plan.fcw) if plan is not None else False
       lead = radar.leadOne if radar is not None else None
       # the planner's own input builder, on the recorded messages
-      inputs = arbiter_inputs({"carState": cs, "modelV2": md, **({"radarState": radar} if radar is not None else {})}, long_active, fcw, evidence)
+      messages = {**state, "modelV2": md}
+      inputs = arbiter_inputs(messages, long_active, fcw, evidence, driver_release=driver_intent.update(messages))
       plan_x_end, plan_v_min = inputs.plan_x_end, inputs.plan_v_min
       out = arbiter.update(inputs)
       frames.append(Frame(

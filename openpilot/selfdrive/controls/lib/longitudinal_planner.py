@@ -86,6 +86,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # device-patch combined-speed: with the setting off, RivPilot's arbiter decides each frame whether the model is in
     self.combined_speed = CombinedSpeedControl(self.params)
     self.model_controls_speed = self.legacy_off and not self.combined_speed.enabled
+    self.combined_recovering = False
     self.combined_active = False  # the arbiter decides (setting on, Legacy off)
     self.hold_stop = False  # a held stop (stop sign, stopped lead) stays in the candidates whoever has the speed
     self.model_valid = True
@@ -121,6 +122,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     if self.combined_active:
       return
     self.hold_stop = False
+    self.combined_recovering = False
     if refresh:
       wanted = self.legacy_off
       if wanted != self.model_controls_speed and (reset_state or v_ego >= MODEL_SWITCH_MIN_SPEED):
@@ -129,6 +131,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
         self.model_switch_blending = not reset_state
         # the boost only acts on the model's request and is not updated while it is left out: start it from zero
         self.accel_boost.reset()
+    self.combined_speed.driver_intent.update(sm)  # consume button edges even while OFF
     self.combined_speed.idle(sm.logMonoTime['modelV2'] / 1e9, self.model_controls_speed)
 
   def _arbitrate_model_controls_speed(self, sm, v_ego: float, reset_state: bool, fcw: bool) -> None:
@@ -175,6 +178,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     if reset_state:
       self.model_switch_blending = False
+      self.combined_recovering = False
       self.v_desired_filter.x = v_ego
       self.output_a_target = np.clip(sm['carState'].aEgo, ACCEL_MIN, ACCEL_MAX)
       self.a_cruise = self.output_a_target
@@ -281,6 +285,12 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     if self.combined_active and not self.combined_speed.acceleration_allowed:
       # Applies to cruise as well as model/MPC, after easing: degraded inputs never propel the vehicle.
       output_a_target = min(output_a_target, 0.)
+      self.combined_recovering = True
+    elif self.combined_active and getattr(self, 'combined_recovering', False):
+      # Restore acceleration from the value actually sent, never the cruise state that ran ahead while inhibited.
+      eased = min(output_a_target, prev_output_a_target + MODEL_SWITCH_JERK * self.dt)
+      self.combined_recovering = eased != output_a_target
+      output_a_target = eased
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
     self.model_switch_prev_a = float(self.output_a_target)
