@@ -126,6 +126,8 @@ def _planner(monkeypatch, raw, cruise, lead):
   planner.combined_speed = CombinedSpeedControl(planner.params, MapCorroboration(None))
   planner.model_controls_speed = True
   planner.combined_active = False
+  planner.combined_stop_braking = False
+  planner.combined_stop_easing = False
   planner.hold_stop = False
   planner.model_valid = True
   planner.model_switch_frame = 0

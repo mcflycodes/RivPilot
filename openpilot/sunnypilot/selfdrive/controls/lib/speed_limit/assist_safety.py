@@ -57,7 +57,7 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override, now=
   previous = fresh.last_target
   notified_before = fresh.loss_notified
   combined = getattr(planner, "combined_speed", None)
-  hold_release = bool(combined is not None and combined.active and combined.output.hold_stop)
+  hold_release = bool(combined is not None and combined.active and (combined.output.hold_stop or combined.output.go))
   try:
     if getattr(planner.sla, "rivpilot_supported", False) and engaged and not fresh.engaged_prev:
       # Rivian PCM cruise initializes from current cluster speed, bounded by its normal set-speed range.

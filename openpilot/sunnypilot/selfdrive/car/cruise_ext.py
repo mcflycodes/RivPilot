@@ -110,7 +110,7 @@ class VCruiseHelperSP:
     return enabled
 
   def update_speed_limit_assist(self, is_metric, LP_SP: custom.LongitudinalPlanSP) -> None:
-    self.combined_hold = LP_SP.combinedSpeed.enabled and LP_SP.combinedSpeed.holdStop
+    self.combined_hold = LP_SP.combinedSpeed.enabled and (LP_SP.combinedSpeed.holdStop or LP_SP.combinedSpeed.go)
     resolver = LP_SP.speedLimit.resolver
     self.has_speed_limit = resolver.speedLimitValid or resolver.speedLimitLastValid
     self.speed_limit_final_last = LP_SP.speedLimit.resolver.speedLimitFinalLast

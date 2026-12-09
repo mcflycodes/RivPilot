@@ -29,8 +29,9 @@ When enabled:
 - The model gets the speed only for a reason: a forward-collision warning or hard braking
   request, a standstill, a possible stop, or a significant non-stop slowdown that the map
   does not contradict. Absence on the map never prevents a model stop.
-- Hand-offs are eased with the planner's existing switch blending, except a hard request,
-  which is never delayed and cancels an easing in progress on the frame it arrives. A stop
+- Ordinary hand-offs use the existing switch blending. A new strict stop, mapped-control
+  brake or confirmed motorway brake starts from min(previous acceleration, 0), then
+  ramps remaining soft braking at 8 m/s³. Hard requests remain immediate and cancel easing. A stop
   in progress is never handed back at a crawl; a release of the stop, or speed above 5 m/s
   with a quiet model for a second, hands back.
 - Stops are released in two different ways (R5, R6). At a mapped traffic light a confirmed green (the model's
@@ -65,8 +66,8 @@ run every 20 Hz planner frame and replayed offline on the same inputs. In priori
 |---|---|---|---|
 | hard | lead MPC collision warning (this cycle's solve), or the model asks for −2.0 m/s² or harder | none | at once, not eased; every hard frame cancels any easing |
 | standstill | at or below 1.5 m/s with openpilot controlling the speed | none | at once; released as below |
-| strict stop | valid plan reaches a stop, shouldStop, or a kinematic stop within the plan distance | every map state and road class admits | at once, with normal easing and jerk limits |
-| ambiguous braking | braking without a demonstrably settled non-stop plan | every map state; new admission refused on a confident motorway | at once elsewhere, with normal easing |
+| strict stop | valid plan reaches a stop, shouldStop, or a kinematic stop within the plan distance | every map state and road class admits | at once, start from coast/existing braking with an 8 m/s³ soft-brake ramp |
+| ambiguous braking | braking without a demonstrably settled non-stop plan | every map state; motorway controls/confirmed-braking exceptions below | at once where admitted; mapped braking uses bounded stop entry |
 | ask | plan reaches a standstill in its 10 s horizon, drops by max(2 m/s, 25 % of speed), or asks for −0.6 m/s² or more braking | yes | after 0.15 s of asking |
 | cruise | otherwise | | |
 
@@ -87,9 +88,14 @@ Applying this relaxation to trunk or surface roads created recorded stop-approac
 and was rejected.
 Once reset is confirmed, the same noisy plan cannot immediately reacquire authority;
 fresh braking beyond the tolerance, changing forecasts and strict stops clear that
-inhibition. Strict stops still enter on their first frame. If strict evidence re-enters within
-five seconds of a moving hand-back, the renewed brake bypasses a second easing ramp;
-it is not mislabeled as hard braking. The existing N2 acceleration
+inhibition. Strict stops still enter on their first frame. Every new strict braking request starts
+from min(previous acceleration, 0), irrespective of time since hand-back, including
+a request that resumes while model authority was retained. The remaining soft braking
+is bounded at 8 m/s³ (0.4 m/s² per 20 Hz update): −1.2 takes three updates and −1.8
+five, avoiding the previous 2–2.5 m/s² one-frame step without easing through positive
+cruise acceleration. Hard braking/FCW and the independent MPC candidate remain immediate;
+soft braking is not labeled hard. Mapped-control and confirmed motorway braking use
+the same bounded entry. The existing N2 acceleration
 ramp applies on hand-back; MPC and hard braking remain immediate. A stale
 `unmappedStop` reason is cleared when it no longer describes the current request.
 The confirmed standstill go/hold rules below remain separate.
@@ -97,7 +103,12 @@ The confirmed standstill go/hold rules below remain separate.
 Option A restricts **new ambiguous admissions only** on a confidently matched
 `highway=motorway`. Strict stop evidence (shouldStop, minimum planned speed below
 1 m/s, or the planned deceleration stopping within the plan distance), hard braking,
-FCW and holds retain priority. Lead MPC braking is always retained; merely having a
+FCW and holds retain priority. `CONTROL_AHEAD` also overrides the motorway gate: an
+OSM motorway tag does not prove there are no signals or other controls. Three consecutive
+valid model/plan frames at −1.0 m/s² or harder admit the model. Five consecutive valid
+frames at the existing −0.6 braking threshold also admit it; the archived refused
+requests reached −0.82 but never −1.0, so the longer confirmation covers those moderate
+requests while rejecting brief noise. Invalid plans interrupt both counts. Lead MPC braking is always retained; merely having a
 lead does not admit unrelated ambiguous model braking on a motorway. Motorway refusals
 keep diagnostic `suppressed` telemetry but do not display red NO MAP. `motorway_link`, trunk and all surface roads use
 P4; missing or ambiguous road classes also use P4. A motorway transition never revokes
@@ -115,8 +126,16 @@ Release of a stop (`Hold` in the published message):
 Hard braking, FCW, or a stopped lead close ahead cancels a confirmed go immediately.
 Three consecutive valid stop-request frames also revoke it: shouldStop, or acceleration at
 or below −0.6 m/s² with a stopping plan. After a driver release, the old stop request
-is consumed: six consecutive valid non-stop frames must occur before a fresh stop onset can count
-toward revocation. One- and two-frame dips retain the go.
+is consumed. Normally, six consecutive valid non-stop frames arm a fresh soft-stop
+onset. A stronger renewed stop can revoke sooner: after at least one valid non-stop
+frame since release, three consecutive valid `shouldStop` frames whose final two
+seconds stay below 1 m/s and whose terminal speed is at most 0.5 m/s revoke the go,
+without waiting for the six-frame arm. A near-zero initial plan point is not enough.
+One- and two-frame dips, or weak flag flicker before the arm, retain the go.
+
+A **+** press permits departure from the current hold; it does not
+commit to driving through a newly sustained stop request. It consumes the old request,
+not future stopping evidence. Hard braking/FCW/close lead still take priority immediately.
 A late mapped stop sign revokes a model release; only a driver release blocks that upgrade. Once confirmed,
 go stays latched until speed exceeds 1.5 m/s, even if the model's acceleration briefly dips.
 Invalid inputs prevent a new release and cap acceleration at zero without clearing an already
@@ -126,7 +145,10 @@ Resume and '+' use selfdriveStateSP's accumulated buttonsPressed/buttonsReleaseT
 `RivianResumeEnabled`; with that setting off, use '+' or the gas. A '+' pressed while radar
 is invalid is used up: it cannot authorize go, and the driver must press again once inputs
 are valid. A press consumed as a hold release does not change the set speed or count as an
-SLA speed choice; a '+' with no hold retains its ordinary speed-choice behavior.
+SLA speed choice. Further '+' or resume presses during the published release window
+(`go`, through 1.5 m/s) are also consumed by SLA and both set-speed decoders. Above
+that window, ordinary speed choices resume. A '+' with no hold or release pending
+retains its ordinary speed-choice behavior.
 Gas behaviour is unchanged: lifting off the gas below 1.5 m/s at a sign re-holds. Otherwise, release is blocked while a lead stands within 15 m (`radarState.leadOne`). The hold is
 decided from the evidence at the standstill; a sign recognised a lookup period after the
 stop upgrades the hold, never the other way. Disengaging clears it.
@@ -195,8 +217,8 @@ OSM can be missing real controls. The 2026-12-06 extract omitted the southbound 
 Ave/WCR 14 traffic signal (node 51143451) and southbound Meadowlark Dr/WCR 8 STOP sign
 (node 51115310). Both recorded approaches are now admitted immediately under CLEAR.
 These admissions publish `unmappedStop` ("model stop, not on map") and use red
-`NO MAP` only once strict stop evidence appears. Initial admission uses normal planner
-easing; renewed strict stops shortly after hand-back bypass repeated easing.
+`NO MAP` only once strict stop evidence appears. Ambiguous admission retains ordinary easing; strict, mapped-control and confirmed
+motorway braking use the bounded stop-entry ramp described above.
 A phantom stop is also admitted; the driver overrides it with the gas. Driver attention
 is required at every intersection. Non-stop refusals publish `suppressed` and are logged
 once per episode. Stop-bound requests enter on their first qualifying frame in every map state, including UNKNOWN/no-map,
@@ -445,7 +467,7 @@ The earlier 65.00 mph preferred-speed sweep used a clean synthetic curved plan. 
 did not demonstrate recovery with recorded plan noise. The committed
 `tools/rivpilot/tests/recorded_plan_loop.py` now exercises the real planner/SubMaster
 with twelve sanitized recorded trajectory windows from nine logs, scaled to simulated
-speed with the action offset removed. MPC and unrelated SLA/curve controllers remain
+speed with the action offset removed but its zero-mean recorded action noise retained. MPC and unrelated SLA/curve controllers remain
 deterministic seams; the model is not rerun at the counterfactual speed.
 
 The prior 191.8 s posted-limit exposure is an **open-loop lower bound**, computed by

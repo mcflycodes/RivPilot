@@ -332,6 +332,10 @@ def test_release_echo_is_consumed_but_next_plus_is_a_speed_choice(sla_planner, d
         step()
         assert p.fresh_limit.manual_since is None
         assert p.output_v_target == pytest.approx(74.75 * MPH)
+  cs.vEgo = 2.
+  cs.standstill = False
+  cs.buttonEvents = []
+  step()  # the published release window ends above 1.5 m/s
   cs.buttonEvents = [{'type': int(Button.accelCruise), 'pressed': True}]
   state.buttonsPressed = mask
   step()
@@ -412,7 +416,10 @@ def test_missing_map_control_admitted_on_first_braking_frame(monkeypatch, mph, p
                                       else ('stopAhead' if raw > arb.MODEL_BRAKE_ACCEL else 'braking'))
     assert not p.combined_speed.output.hard
     if i == 0:
-      assert p.model_switch_blending  # normal easing, never the hard-brake bypass
+      if evidence is arb.MapEvidence.CONTROL_AHEAD:
+        assert p.output_a_target <= 0.  # mapped stop entry cannot ease through positive cruise acceleration
+      else:
+        assert p.model_switch_blending  # ordinary ambiguous entry retains normal easing
   assert p.output_a_target == pytest.approx(peak)
 
 
@@ -494,4 +501,7 @@ def test_ambiguous_braking_is_admitted_immediately(monkeypatch, evidence, tail):
   sm['modelV2'].velocity.x = profiles[tail]
   frame(p, sm, authority=True, stopped=False, ceiling=1. + 1e-9)
   assert not p.combined_speed.output.hard
-  assert p.model_switch_blending
+  if evidence is arb.MapEvidence.CONTROL_AHEAD:
+    assert p.output_a_target <= 0.
+  else:
+    assert p.model_switch_blending
