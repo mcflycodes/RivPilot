@@ -40,9 +40,9 @@ def test_rate_hysteresis(monkeypatch, track):
   lead.vLead = 28.8
   for _ in range(40):
     r.advance()
-    assert r.p.combined_lead_guard_remaining > .7
+    assert r.p.combined_lead_guard_remaining == pytest.approx(1.5)
   lead.vLead = 29.
-  for _ in range(14):
+  for _ in range(29):
     r.advance()
     assert r.p.combined_lead_guard_remaining > 0.
   r.advance()
@@ -69,3 +69,24 @@ def test_both_tracks_block_reset_and_stopped_departure(monkeypatch, track):
   lead.present, lead.dRel, lead.vLead, lead.radar = True, 10., 0., True
   inputs = controller.arbiter_inputs(sm, True, False, road_evidence(arb.MapEvidence.CLEAR, 'motorway'))
   assert inputs.lead_reason and inputs.lead_stopped_close
+
+
+@pytest.mark.parametrize('track', ['leadOne', 'leadTwo'])
+@pytest.mark.parametrize('missing', ['absent', 'nonfinite'])
+def test_no_usable_track_keeps_short_hold(monkeypatch, track, missing):
+  r = cruising(monkeypatch)
+  r.source['carState'].vEgo = 29.
+  r.source['modelV2'].action.desiredAcceleration = -.15
+  lead = getattr(r.source['radarState'], track)
+  lead.present, lead.dRel, lead.vLead = True, 50., 28.6
+  r.advance()
+  assert r.p.combined_lead_guard_remaining == pytest.approx(1.5)
+  if missing == 'absent':
+    lead.present = False
+  else:
+    lead.vLead = float('nan')
+  for i in range(14):
+    r.advance()
+    assert r.p.combined_lead_guard_remaining == pytest.approx(.75 - (i + 1) * .05)
+  r.advance()
+  assert r.p.combined_lead_guard_remaining <= 1e-6
