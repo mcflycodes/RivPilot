@@ -17,34 +17,30 @@ on the road. See the root README, [SLA behavior](../../docs/SPEED_LIMIT_ASSIST.m
 | gates.py | Full C8 validation with test inventory and fault injection |
 | upstream-merge.sh | Deliberate local merge into a review branch; never pushes |
 
-## Native solver on a host without a C compiler
+## Native solver on this host
 
-The `Package native solver` job of `acados-lead.yaml` (free `ubuntu-24.04` runner) compiles the production
-acados longitudinal solver and uploads it as the `native-solver` artifact (14 days): the Cython binding, the
-generated solver library, the acados runtime libraries and a manifest with the source commit, the runner's
-glibc, Python ABI and numpy, and the sha256 of every file. It holds repository code and its build products only.
-Download it next to nothing private and hand it to the replay oracle, which verifies every hash, the source commit
-against the checkout, the ABI and that it imports here before any frame runs:
+With gcc installed, the replay oracle builds the production acados longitudinal solver in the tree itself
+(`tools/rivpilot/acados/build.py`: codegen, gcc, cython) and records the build in
+`longitudinal_mpc_lib/c_generated_code/build-info.json`: source commit, gcc version, toolchain and the sha256 of every
+built file. Every native run verifies that record against the files and the checkout before any frame runs and keeps
+it in `run.native_solver`; a stale or unrecorded build is native but diagnostic and says why.
 
 ```bash
-gh run download <run-id> -n native-solver -D <scratch dir>/native-solver   # run id: gh run list --workflow "Acados lead safety"
 uv run --no-sync --with pytest==9.2.0 --with pycryptodome python -m tools.rivpilot.replay.planner_oracle \
-  --native-solver-dir <scratch dir>/native-solver --mode closed --realdata DIR --out DIR ROUTE
+  --build-native --require-native --realdata DIR --out OUT/build3 ROUTE          # builds (or rebuilds a stale solver), measures fidelity
+uv run --no-sync --with pytest==9.2.0 --with pycryptodome python -m tools.rivpilot.replay.planner_oracle \
+  --require-native --mode closed --fidelity OUT/build3/ROUTE/metrics.json --realdata DIR --out OUT/closed ROUTE
 ```
 
-A failed verification refuses the directory (nothing is approximated silently); a solver built from another commit
-runs only with `--native-solver-allow-mismatch` and its figures are diagnostic, never acceptance evidence. The drive
-data, metrics and reports never leave this host.
-
-The artifact is x86_64 while the device is aarch64 (other BLASFEO/HPIPM kernels, FMA and libm differences), so a
-host-loaded solver qualifies for acceptance only through a measured cross-architecture fidelity check: the drive's
-own configuration replayed in open loop with the native solver on the device's recorded inputs must reproduce what
-the device logged (aTarget within 0.05 m/s² on at least 99 % of paired active frames, plan-source disagreements under
+This host is x86_64 while the device is aarch64 (other BLASFEO/HPIPM kernels, FMA and libm differences), so a built
+solver qualifies for acceptance only through a measured cross-architecture fidelity check: the drive's own
+configuration replayed in open loop with the native solver on the device's recorded inputs must reproduce what the
+device logged (aTarget within 0.05 m/s² on at least 99 % of paired active frames, plan-source disagreements under
 1 %, shouldStop disagreements under 0.1 %; trajectory speed/accel distributions recorded). The oracle measures it on
 that run (`run.native_solver.fidelity` in metrics.json) and every other native run names it with
 `--fidelity OUT/build3/<route>/metrics.json`; without a passing check the run is diagnostic and says why. The check is
 only meaningful on a drive recorded by the code under replay: on an older recording, code changes and solver differences
-mix.
+mix. The drive data, metrics and reports never leave this host.
 
 ## Gates
 

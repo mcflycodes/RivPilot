@@ -827,9 +827,9 @@ def load_fidelity(path: Path, native: dict) -> dict:
   block = other_native.get("fidelity")
   if not block:
     return {"status": FAIL, "status_reason": "the fidelity file carries no fidelity block", "from": str(path)}
-  if other_native.get("source_commit") != native.get("source_commit"):
-    return {"status": FAIL, "status_reason": f"the fidelity run used a solver from {str(other_native.get('source_commit'))[:9]}, "
-                                             + f"this run {str(native.get('source_commit'))[:9]}", "from": str(path)}
+  if other_native.get("source_commit") != native.get("source_commit") or other_native.get("file_hashes") != native.get("file_hashes"):
+    return {"status": FAIL, "status_reason": f"the fidelity run used a solver built from {str(other_native.get('source_commit'))[:9]}, "
+                                             + f"this run one from {str(native.get('source_commit'))[:9]} (or other built files)", "from": str(path)}
   if block.get("status") != PASS:
     return {**block, "from": str(path), "status": FAIL, "status_reason": f"the fidelity run did not pass: {block.get('status_reason')}"}
   return {**block, "from": str(path)}
@@ -862,8 +862,7 @@ def evidence_eligibility(run: dict | None) -> dict:
     native = run.get("native_solver")
     if native is not None:
       if not native.get("eligible"):
-        problems.append(f"CI-built solver from {str(native.get('source_commit'))[:9]} does not match the code under replay "
-                        + f"{str(native.get('checkout_commit'))[:9]}: diagnostic only")
+        problems.append("native solver build not verified: " + "; ".join(native.get("problems") or ["no record"]) + ": diagnostic only")
       fid = native.get("fidelity") or {}
       if fid.get("status") != PASS:
         problems.append("host solver without a passing cross-architecture fidelity check: "

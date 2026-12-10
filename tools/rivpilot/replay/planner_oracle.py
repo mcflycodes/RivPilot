@@ -45,7 +45,7 @@ none, stops at labelled controls, lead TTC/gap/brake onset against a baseline ru
   uv run --no-sync --with pytest==9.2.0 --with pycryptodome python -m tools.rivpilot.replay.planner_oracle \\
       --realdata DIR --out DIR [--mode open|closed] [--mpc auto|native|recorded|synthetic] \\
       [--set SpeedLimitMode=3 --set RivPilotCombinedSpeed=1 ...] [--personality relaxed] [--osm controls.sqlite3] \\
-      [--controls labels.csv] [--baseline OUT/baseline/metrics.json] [--segments 10-25] [--native-solver-dir DIR] ROUTE...
+      [--controls labels.csv] [--baseline OUT/baseline/metrics.json] [--segments 10-25] [--build-native] [--fidelity F.json] ROUTE...
 
 Offline evidence, not road validation.
 """
@@ -75,13 +75,13 @@ MPC_SOLVER_MODULE = native_solver.MODULE
 
 
 def _ensure_solver_importable() -> None:
-  """The compiled solver, in this order: a verified CI-built copy asked for with --native-solver-dir or
-  RIVPILOT_NATIVE_SOLVER_DIR (refused, never approximated, when its verification fails), the tree's own build, or a
-  placeholder class so the planner module imports and the run uses a labelled approximation (never the placeholder)."""
+  """The compiled solver: the tree's own build (built or rebuilt here with --build-native / RIVPILOT_BUILD_NATIVE=1
+  when gcc is available; its build record is verified against the checkout and the files), or a placeholder class so
+  the planner module imports and the run uses a labelled approximation (never the placeholder)."""
   import importlib
   import sys
   from types import SimpleNamespace
-  native_solver.install_if_requested()  # raises NativeSolverError with the reason when the directory is unusable
+  native_solver.prepare()  # raises NativeSolverError with the reason when a requested build does not verify
   try:
     importlib.import_module(MPC_SOLVER_MODULE)
   except ImportError:
@@ -1107,8 +1107,8 @@ def run_segments(config: OracleConfig, route: str, segments, out: Path, controls
            "pairing": dict(replay.pairing), "counterfactual": replay.counterfactual if config.mode == "closed" else None,
            "native_solver": dict(native_solver.RECORD) if native_solver.RECORD else None}
     if run["native_solver"] is not None:
-      # a host-loaded solver is cross-architecture: it qualifies for acceptance only through a measured fidelity check
-      # against what the device logged (this run, when it is the build-3 open-loop one, or the --fidelity run given)
+      # the host is x86_64, the device aarch64: a locally built solver qualifies for acceptance only through a measured
+      # fidelity check against what the device logged (this run, when it is the build-3 open-loop one, or the --fidelity run given)
       if config.fidelity:
         run["native_solver"]["fidelity"] = oracle_metrics.load_fidelity(Path(config.fidelity), run["native_solver"])
       else:
@@ -1143,9 +1143,8 @@ def main(argv=None) -> int:
   parser.add_argument("--mode", choices=["open", "closed"], default="open")
   parser.add_argument("--mpc", choices=["auto", "native", "recorded", "synthetic"], default="auto")
   parser.add_argument("--require-native", action="store_true")
-  parser.add_argument(native_solver.ARG, metavar="DIR", help="a CI-built solver (tools/rivpilot/acados/package.py), verified before use; "
-                      + f"also {native_solver.ENV}")
-  parser.add_argument(native_solver.ALLOW_MISMATCH_ARG, action="store_true", help="run a solver built from another commit as a diagnostic")
+  parser.add_argument(native_solver.BUILD_ARG, action="store_true", help="build (or rebuild a stale) production solver in the tree with gcc "
+                      + f"before the replay; also {native_solver.BUILD_ENV}=1")
   parser.add_argument("--set", action="append", default=[], type=parse_setting, metavar="KEY=VALUE", help="param override, repeatable")
   parser.add_argument("--personality", choices=sorted(PERSONALITIES))
   parser.add_argument("--evidence", choices=["clear", "unknown", "excluded"], help="assume this map evidence instead of a lookup")
