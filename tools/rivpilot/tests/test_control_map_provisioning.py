@@ -632,3 +632,35 @@ def test_expired_overlapping_window_cannot_vote_on_junction_clearance(tmp_path, 
   assert gate.evidence().kind is mc.MapEvidence.UNKNOWN
   assert gate.evidence().status == 'map_expired'
   assert not gate.evidence().junction_clear and not calls and not covered
+
+
+
+@pytest.mark.parametrize('lost_status', ['map_expired', 'no_coverage'])
+def test_guard_clearance_revoked_when_map_proof_is_lost(monkeypatch, lost_status):
+  from dataclasses import replace
+  from .test_combined_r12 import ClosedLoop
+  r = ClosedLoop(monkeypatch, mc.MapEvidence.CLEAR)
+  status = ['clear_mapped_road']
+  def lookup(sample):
+    return mc.Evidence(mc.MapEvidence.CLEAR if status[0] == 'clear_mapped_road' else mc.MapEvidence.UNKNOWN,
+                       status=status[0], highway='motorway', horizon_m=1000., mono_time=sample.mono_time)
+  maps = mc.MapCorroboration(lookup=lookup, start_thread=False, clock=lambda: r.t)
+  r.p.combined_speed.map = maps
+  def feed(sm, now):
+    maps.submit(LAT, LON, 90., sm['carState'].vEgo, 1., 1., True, now)
+    maps.step()
+    return True
+  monkeypatch.setattr(r.p.combined_speed, '_feed_gps', feed)
+  r.source['radarState'].leadOne.present = False
+  r.source['modelV2'].action.desiredAcceleration = 0.
+  for _ in range(3):
+    r.advance()
+  assert r.p.combined_speed.inputs.guard_clearance
+  r.p.guard = replace(r.p.guard, recover=True, recovery=True)
+  status[0] = lost_status
+  r.advance()
+  evidence = r.p.combined_speed.evidence
+  assert evidence.kind is mc.MapEvidence.UNKNOWN and evidence.status == lost_status
+  assert not evidence.junction_clear
+  assert not r.p.combined_speed.inputs.guard_clearance
+  assert not r.p.guard.recover
