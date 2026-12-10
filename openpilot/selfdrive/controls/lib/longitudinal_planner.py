@@ -234,7 +234,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     would = arb_backing(inputs) if self.combined_active and inputs is not None and not self.model_controls_speed else backing
     request_pending = (not evidence_refusal and would not in CREDIBLE and would is not Backing.NONE
                        and inputs is not None and inputs.model_accel < 0.)
-    uncorroborated = (not evidence_refusal and backing is Backing.STRICT_STOP and inputs is not None and not inputs.lead_reason
+    uncorroborated = (not evidence_refusal and backing in (Backing.STRICT_STOP, Backing.DEVELOPING)
+                      and inputs is not None and not inputs.lead_reason
                       and inputs.map_evidence is not MapEvidence.CONTROL_AHEAD)
     cs = sm['carState']
     try:
@@ -268,7 +269,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     if events is not None and hasattr(events, 'add'):
       if self.guard.alert:
         events.add(custom.OnroadEventSP.EventName.speedBelowTarget)
-      if self.guard.uncertain_stop:
+      if self.guard.uncertain_active:
         events.add(custom.OnroadEventSP.EventName.uncertainStop)
 
   def update(self, sm):
