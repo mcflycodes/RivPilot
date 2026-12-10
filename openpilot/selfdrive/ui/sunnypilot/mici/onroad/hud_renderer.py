@@ -13,7 +13,7 @@ from openpilot.selfdrive.ui.sunnypilot.onroad.blind_spot_indicators import Blind
 from openpilot.selfdrive.ui.sunnypilot.onroad.lane_centering_indicator import LaneCenteringIndicator
 from openpilot.selfdrive.ui.sunnypilot.onroad.lateral_mode import lateral_mode
 from openpilot.selfdrive.ui.sunnypilot.onroad.model_speed_button import (ModelSpeedButton, MODEL_OFF_COLOR, MODEL_ACTIVE_COLOR, REFUSED_COLOR,
-                                                                        REFUSED_LABEL, model_has_speed, model_map_warning)
+                                                                        REFUSED_LABEL, model_has_speed, model_map_warning, model_map_unknown, UNKNOWN_MAP_LABEL)
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import MousePos
 
@@ -58,6 +58,10 @@ class HudRendererSP(HudRenderer):
     if combined_visible and model_map_warning(ui_state.sm, received, self._engaged):
       self.set_speed_tint = REFUSED_COLOR
       self.set_speed_label = REFUSED_LABEL
+      self._set_speed_changed_time = rl.get_time()
+    elif combined_visible and model_map_unknown(ui_state.sm, received, self._engaged):
+      self.set_speed_tint = MODEL_ACTIVE_COLOR
+      self.set_speed_label = UNKNOWN_MAP_LABEL
       self._set_speed_changed_time = rl.get_time()
     elif combined_visible and model_has_speed(ui_state.sm, received, self._engaged):
       self.set_speed_tint = MODEL_ACTIVE_COLOR

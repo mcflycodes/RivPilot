@@ -20,6 +20,7 @@ import osmium.osm
 
 from .junction_build import EXTRACTION_EVIDENCE_SCHEMA, QUERY_HIGHWAYS, compile_junctions
 from .junctions import JUNCTION_SCHEMA
+from .region import interior_cells
 from .lookup import CELL, COVERAGE_BLOCK, E7, EDGE_RECORD, SCHEMA_VERSION, STOP_KINDS, VEHICLE_KINDS, local_xy
 
 ROAD_TYPES = frozenset(
@@ -151,8 +152,9 @@ def _kind(tags: dict[str, str]) -> str | None:
 
 
 class _Controls(osmium.SimpleHandler):
-  def __init__(self) -> None:
+  def __init__(self, bounds: tuple[float, float, float, float] | None = None) -> None:
     super().__init__()
+    self.bounds = bounds
     self.points: dict[int, tuple[int, int, str, dict[str, str]]] = {}
     self.cells: set[tuple[int, int]] = set()
 
@@ -164,6 +166,8 @@ class _Controls(osmium.SimpleHandler):
     if kind is None or not node.location.valid():
       return
     lat, lon = node.location.y, node.location.x
+    if self.bounds and not in_bounds(lon / E7, lat / E7, self.bounds):
+      return
     self.points[node.id] = lat, lon, kind, tags
     if kind in VEHICLE_KINDS:
       x, y = lon // CELL, lat // CELL
@@ -204,6 +208,8 @@ class _Roads(osmium.SimpleHandler):
     directions = _road_directions(way.tags, highway)
     if access == "no" or not directions:
       return
+    if self.controls.bounds and not any(n.location.valid() and in_bounds(n.lon, n.lat, self.controls.bounds) for n in way.nodes):
+      return
     first_edge = len(self.edges)
     for a, b in pairwise(way.nodes):
       if not a.location.valid() or not b.location.valid():
@@ -220,7 +226,7 @@ class _Roads(osmium.SimpleHandler):
       name = (way.tags.get("name") or "").strip().casefold()
       ref = (way.tags.get("ref") or "").strip().casefold()
       self.ways.append((way.id, highway, name, ref, directions))
-      complete = all(n.location.valid() for n in way.nodes)
+      complete = all(n.location.valid() and (not self.controls.bounds or in_bounds(n.lon, n.lat, self.controls.bounds)) for n in way.nodes)
       self.db.execute("INSERT INTO junction_way VALUES (?, 0, ?, ?, ?)",
                       (way.id, directions, complete, way.tags.get("junction") in ("roundabout", "circular")))
     if len(self.edges) >= BATCH_SIZE:
@@ -389,8 +395,20 @@ def _deduplicate_crossings(db: sqlite3.Connection) -> None:
         db.execute("UPDATE control SET duplicate_of = ? WHERE id = ?", (junction, node))
 
 
-def _compile(db: sqlite3.Connection, source: Path, location_index: str) -> set[tuple[int, int]]:
-  controls = _Controls()
+def in_bounds(lon: float, lat: float, bounds: tuple[float, float, float, float]) -> bool:
+  west, south, east, north = bounds
+  return west <= lon <= east and south <= lat <= north
+
+
+def _compile(db: sqlite3.Connection, source: Path, location_index: str,
+             bounds: tuple[float, float, float, float] | None = None, geometry: dict | None = None) -> set[tuple[int, int]]:
+  # A 0.1-degree margin protects topology/control inference near the retained
+  # window. Only interior coverage is published, never geometry-only padding.
+  outer = None
+  if bounds is not None:
+    lon_margin = min(180., .1 / max(.0001, math.cos(math.radians(max(abs(bounds[1]), abs(bounds[3]))))))
+    outer = (bounds[0] - lon_margin, bounds[1] - .1, bounds[2] + lon_margin, bounds[3] + .1)
+  controls = _Controls(outer)
   controls.apply_file(str(source))
   roads = _Roads(db, controls)
   roads.apply_file(str(source), locations=True, idx=location_index)
@@ -427,6 +445,33 @@ def _compile(db: sqlite3.Connection, source: Path, location_index: str) -> set[t
     for bit in range(COVERAGE_BLOCK * COVERAGE_BLOCK):
       if bits >> bit & 1:
         cells.add((bx * COVERAGE_BLOCK + bit % COVERAGE_BLOCK, by * COVERAGE_BLOCK + bit // COVERAGE_BLOCK))
+  if bounds is not None:
+    # Clear coverage bits outside the window, including the outer inference margin.
+    # Require the entire cell inside, so a partly retained cell cannot prove clear.
+    def retained(x: int, y: int) -> bool:
+      return in_bounds(x * CELL / E7, y * CELL / E7, bounds) and in_bounds((x + 1) * CELL / E7, (y + 1) * CELL / E7, bounds)
+
+    cells = {(x, y) for x, y in cells if retained(x, y)}
+    if geometry is not None:
+      cells &= interior_cells(geometry, cells)
+    db.execute('DELETE FROM coverage')
+    clipped = defaultdict(int)
+    for x, y in cells:
+      (bx, ox), (by, oy) = divmod(x, COVERAGE_BLOCK), divmod(y, COVERAGE_BLOCK)
+      original = roads.coverage.get((bx, by), 0)
+      bit = 1 << (oy * COVERAGE_BLOCK + ox)
+      clipped[(bx, by)] |= original & bit
+    db.executemany('INSERT INTO coverage VALUES (?, ?, ?)',
+                   ((x, y, bits.to_bytes(13, 'little')) for (x, y), bits in clipped.items() if bits))
+    # Junction queries have no GPS/coverage argument: only complete interior ways
+    # may prove priority. This also protects callers of the standalone PR39 API.
+    for way, in db.execute('SELECT way FROM junction_way').fetchall():
+      edges = db.execute('SELECT ax, ay, bx, by FROM edge WHERE way = ?', (way,))
+      if any((x, y) not in cells
+             for ax, ay, bx, by in edges
+             for x in range(min(ax, bx) // CELL, max(ax, bx) // CELL + 1)
+             for y in range(min(ay, by) // CELL, max(ay, by) // CELL + 1)):
+        db.execute('UPDATE junction_way SET complete = 0 WHERE way = ?', (way,))
   return cells
 
 
@@ -463,7 +508,8 @@ def _pack(db: sqlite3.Connection, extraction: Path, cells: set[tuple[int, int]])
   db.executemany("INSERT INTO tile VALUES (?, ?, ?)", tiles)
 
 
-def build(source: Path, output: Path, *, location_index: str = "flex_mem") -> None:
+def build(source: Path, output: Path, *, location_index: str = "flex_mem",
+          bounds: tuple[float, float, float, float] | None = None, geometry: dict | None = None) -> None:
   """Publish a complete database atomically, leaving an existing output intact on failure."""
   if source.resolve() == output.resolve():
     raise ValueError("Source and output must be different files")
@@ -475,7 +521,7 @@ def build(source: Path, output: Path, *, location_index: str = "flex_mem") -> No
       extraction = Path(scratch) / "extraction.sqlite3"
       with contextlib.closing(sqlite3.connect(extraction)) as db:
         db.executescript("PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;" + EXTRACTION_SCHEMA)
-        cells = _compile(db, source, location_index)
+        cells = _compile(db, source, location_index, bounds, geometry)
         db.commit()
       with contextlib.closing(sqlite3.connect(work)) as db:
         db.executescript(f"PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; PRAGMA user_version = {SCHEMA_VERSION};" + LOOKUP_SCHEMA)
