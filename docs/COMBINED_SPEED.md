@@ -15,12 +15,13 @@ light, a stop sign, or nothing at all. "Use Legacy (Chill) Speed Control" leaves
 model out, so cruise holds the set speed and only the lead MPC, curve and limit caps slow
 it; the truck then does not stop for lights.
 
-Combined speed control is a third behaviour, off by default (`RivPilotCombinedSpeed`),
-that applies when its stored setting is `1` while the Legacy toggle is off. This is
-experimental longitudinal behavior: enable it deliberately after supervised on-road
-validation. Missing, unreadable or corrupt parameters leave it OFF. A stored `1` is preserved.
-`manager.py` writes defaults only for unset keys: a device that ever booted a build
-with default `1` keeps it, even without a deliberate toggle. Check the stored setting.
+Combined speed control is a third behaviour (`RivPilotCombinedSpeed`). Build 4 enables
+it once for validated Rivian openpilot longitudinal control. Other vehicles keep their
+existing settings and defaults. Turning Combined speed off restores ordinary Autospeed
+(model longitudinal) when Legacy is off; it never enables Legacy. Legacy remains an
+independent explicit choice. Both switches are available while parked in either UI.
+See [defaults and migration](SPEED_LIMIT_ASSIST.md#build-4-defaults-and-camera-signs).
+Missing, unreadable or corrupt combined parameters still take the OFF path.
 
 When enabled:
 

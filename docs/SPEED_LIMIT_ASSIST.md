@@ -196,3 +196,44 @@ Build-4 Assist publication appends `effectiveTargetValid @7`, `appliedLimit @8` 
 `stale @9`; earlier ordinals are unchanged. The HUD checks validity and message liveness.
 Shadow intent adds engagementCeiling=5, resumeCeiling=6 and selectionCeiling=7;
 legacy intent ordinals remain readable. `manualLock` is false under build 4.
+
+## Build 4 defaults and camera signs
+
+For validated Rivian openpilot longitudinal control, build 4 initializes Speed Limit
+Assist and Combined speed ON, Legacy OFF, and the limit-loss chime ON. New offset
+settings are None / 0. The control source remains map-only on Rivian.
+
+| Setting | First eligible startup, version below 4 | Version 4 or later |
+| --- | --- | --- |
+| Speed Limit mode | Assist | Preserve |
+| Combined speed | On | Preserve |
+| Legacy | Off | Preserve |
+| Limit-loss chime | On | Preserve |
+| Offset type and value | Preserve; absent = None / 0 | Preserve |
+| Source policy | Preserve; absent = Map Only | Preserve |
+| Every other setting | Preserve | Preserve |
+| Non-Rivian | Version marker only | Preserve |
+
+Migration runs only at manager startup with an offroad state, before managed
+processes start. It uses persisted validated vehicle parameters. With no known
+vehicle, or with unvalidated longitudinal control, initialization waits for an
+eligible offroad startup. An onroad manager restart defers migration. All changes
+and the version marker commit together; preparation errors leave settings untouched
+and are logged. Once version 4 is recorded, rebooting or updating never resets
+these choices. Existing source preferences are retained, but Rivian's resolver
+continues to enforce map-only control.
+
+In either UI, **Speed Limit Assist → Off** removes the limit cap. **Combined speed →
+Off** restores ordinary Autospeed with Legacy off; it does not switch Legacy on.
+Legacy remains its own explicit choice. Change these settings while parked.
+
+The smaller **camera** sign shows the Rivian camera reading beside the map limit.
+It disappears on invalid/unknown values, checksum or counter errors, missing unit
+information, or more than two seconds without a frame. It is display-only and does
+not change the map sign or any control target. Camera readings can persist past a
+zone boundary or be wrong; disappearance does not mean a restriction ended.
+
+`carStateSP` logs the camera limit, an instantaneous hypothetical cap using the
+selected speed and configured offset, and camera-minus-map disagreement with a
+separate map-valid flag. This shadow cap is not a qualified SLA target and is never
+fed to the resolver, planner, combined-speed arbiter or speed guard.

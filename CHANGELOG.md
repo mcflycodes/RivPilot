@@ -1,3 +1,14 @@
+## Build 4: Rivian defaults and camera sign preview
+
+- Initialize validated Rivian longitudinal settings once, offroad: Speed Limit Assist
+  and Combined speed on, Legacy off, loss chime on. Preserve offsets and other settings;
+  preserve every subsequent user change. Non-Rivian vehicles receive only a version marker.
+- Expose Speed Limit Assist Off in both UIs; Combined Off retains ordinary Autospeed
+  when Legacy is off. Legacy stays a separate explicit selection.
+- Show a secondary camera sign with strict checksum, counter and freshness checks.
+  Log an instantaneous shadow cap and map disagreement; camera signs never control speed.
+- See [settings and migration](docs/SPEED_LIMIT_ASSIST.md#build-4-defaults-and-camera-signs).
+
 RivPilot release notes
 =====================
 

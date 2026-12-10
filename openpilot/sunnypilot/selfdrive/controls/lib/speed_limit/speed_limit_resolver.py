@@ -36,7 +36,8 @@ class SpeedLimitResolver:
   source: custom.LongitudinalPlanSP.SpeedLimit.Source
   speed_limit_offset: float
 
-  def __init__(self):
+  def __init__(self, *, rivian_map_only=False):
+    self.rivian_map_only = rivian_map_only
     self.params = Params()
     self.frame = -1
 
@@ -152,6 +153,8 @@ class SpeedLimitResolver:
         self.distance_solutions[SpeedLimitSource.map] = distance_to_speed_limit_ahead
 
   def _get_source_solution_according_to_policy(self) -> custom.LongitudinalPlanSP.SpeedLimit.Source:
+    if self.rivian_map_only:
+      return SpeedLimitSource.map if self.limit_solutions[SpeedLimitSource.map] > 0. else SpeedLimitSource.none
     sources_for_policy = self._policy_to_sources_map[Policy(self.policy)]
 
     if Policy(self.policy) != Policy.combined:

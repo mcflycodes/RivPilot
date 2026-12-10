@@ -9,6 +9,8 @@ import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log, custom
 from opendbc.car.structs import car
 
+from openpilot.sunnypilot.selfdrive.car.rivian_tsr import RivianTSR, publish_shadow
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_safety import supported as defaults_supported
 from openpilot.common.params import Params
 from openpilot.common.realtime import config_realtime_process, Priority, Ratekeeper
 from openpilot.common.swaglog import cloudlog, ForwardingHandler
@@ -255,6 +257,23 @@ class Car:
     # TODO: mirror the carState.cruiseState struct?
     CS.vCruise = float(self.v_cruise_helper.v_cruise_kph)
     CS.vCruiseCluster = float(self.v_cruise_helper.v_cruise_cluster_kph)
+
+    if defaults_supported(self.CP, self.CP_SP):
+      if not hasattr(self, 'rivian_tsr'):
+        self.rivian_tsr = RivianTSR()
+      try:
+        camera_limit = self.rivian_tsr.update(can_list, time.monotonic())
+        resolver = self.sm['longitudinalPlanSP'].speedLimit.resolver
+        map_limit = resolver.speedLimit if (self.sm.alive['longitudinalPlanSP'] and self.sm.valid['longitudinalPlanSP']
+                                           and resolver.speedLimitValid) else 0.
+        publish_shadow(CS_SP, camera_limit, CS.vCruiseCluster / 3.6, map_limit, self.params)
+      except Exception:
+        # An optional display observer must never interrupt vehicle control.
+        self.rivian_tsr = RivianTSR()
+        CS_SP.rivianCameraLimitValid = False
+        CS_SP.rivianCameraLimit = CS_SP.rivianCameraShadowCap = CS_SP.rivianCameraMapDisagreement = 0.
+        CS_SP.rivianCameraMapValid = False
+        cloudlog.exception('Rivian camera display observer failed closed')
 
     return CS, CS_SP, RD
 

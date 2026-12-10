@@ -5,6 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 import raylib_nb as rl
+from openpilot.selfdrive.ui.sunnypilot.onroad.camera_limit import draw_camera_limit
 
 from opendbc.car.rivian.values import RivianFlags
 from openpilot.common.constants import CV
@@ -87,6 +88,9 @@ class HudRendererSP(HudRenderer):
 
   def _render(self, rect: rl.Rectangle) -> None:
     super()._render(rect)
+    if self._can_draw_top_icons:
+      draw_camera_limit(ui_state.sm, ui_state.received_since_started("carStateSP"), ui_state.is_metric,
+                        self._font_semi_bold, rect.x + 205, rect.y + 145)
     label = getattr(self, "_sla_limit_label", None)
     if label and self._can_draw_top_icons:
       rl.draw_text_ex(self._font_semi_bold, label, rl.Vector2(rect.x + 20, rect.y + 150),

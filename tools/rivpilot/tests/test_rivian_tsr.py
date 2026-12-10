@@ -1,0 +1,138 @@
+"""Strict camera decode, display/shadow publication and control isolation."""
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+from opendbc.can.packer import CANPacker
+from openpilot.cereal import custom
+from openpilot.common.constants import CV
+from openpilot.sunnypilot.selfdrive.car.rivian_tsr import RivianTSR, publish_shadow
+from openpilot.selfdrive.ui.sunnypilot.onroad.camera_limit import camera_limit_label, draw_camera_limit
+from .host_env import MemoryParams
+
+
+def frames(speed=65, counter=0, units=1, bus=1):
+  packer = CANPacker('rivian_primary_actuator')
+  return [(0, [packer.make_can_msg('Cluster', bus, {'Cluster_Unit': units}),
+               packer.make_can_msg('ACM_tsrCmd', bus, {'ACM_tsrSpdDisClsMain': speed, 'ACM_tsrCmd_Counter': counter})])]
+
+
+@pytest.mark.parametrize('units,conversion', [(0, CV.KPH_TO_MS), (1, CV.MPH_TO_MS)])
+def test_decode_and_timeout(units, conversion):
+  observer = RivianTSR()
+  assert observer.update(frames(units=units), 10.) == pytest.approx(65 * conversion)
+  assert observer.update([], 12.) > 0
+  assert observer.update([], 12.001) == 0
+
+
+@pytest.mark.parametrize('speed', [0, 253, 254, 255])
+def test_unknown_invalidates_immediately(speed):
+  observer = RivianTSR()
+  observer.update(frames(), 10.)
+  assert observer.update(frames(speed, 1), 10.1) == 0
+
+
+def test_corruption_counter_jump_and_recovery():
+  observer = RivianTSR()
+  assert observer.update(frames(counter=15), 10.) > 0
+  assert observer.update(frames(counter=0), 10.1) > 0
+  assert observer.update(frames(counter=3), 10.2) == 0
+  assert observer.update(frames(counter=4), 10.3) > 0
+  corrupt = frames(counter=5)
+  address, data, bus = corrupt[0][1][1]
+  corrupt[0][1][1] = (address, bytes([data[0] ^ 1]) + data[1:], bus)
+  assert observer.update(corrupt, 10.4) == 0
+  assert observer.update([], 10.5) == 0
+
+
+def test_wrong_bus_missing_units_and_short_frame():
+  observer = RivianTSR()
+  assert observer.update(frames(bus=2), 10.) == 0
+  only_sign = frames()
+  only_sign[0][1].pop(0)
+  assert observer.update(only_sign, 10.1) == 0
+  assert observer.update(frames(counter=1), 10.2) > 0
+  assert observer.update([(0, [(0x370, b'\x00', 1)])], 10.3) == 0
+
+
+@pytest.mark.parametrize('offset_type,value,expected', [(0, 0, 45), (1, 8, 53), (2, 15, 51.75)])
+def test_shadow_cap_and_disagreement(offset_type, value, expected):
+  output = custom.CarStateSP.new_message()
+  params = MemoryParams({'SpeedLimitOffsetType': offset_type, 'SpeedLimitValueOffset': value})
+  publish_shadow(output, 45 * CV.MPH_TO_MS, 80 * CV.MPH_TO_MS, 65 * CV.MPH_TO_MS, params)
+  assert output.rivianCameraShadowCap == pytest.approx(expected * CV.MPH_TO_MS)
+  assert output.rivianCameraMapDisagreement == pytest.approx(-20 * CV.MPH_TO_MS)
+  assert output.speedLimit == 0  # The car-source resolver input is never written.
+  publish_shadow(output, 0, 30, 0, params)
+  assert not output.rivianCameraLimitValid
+  assert output.rivianCameraShadowCap == 0
+
+
+class SM(dict):
+  alive = {'carStateSP': True}
+  valid = {'carStateSP': True}
+
+
+def test_ui_draws_and_hides_missing_or_invalid_data():
+  state = custom.CarStateSP.new_message(rivianCameraLimit=65 * CV.MPH_TO_MS, rivianCameraLimitValid=True)
+  sm = SM(carStateSP=state)
+  assert camera_limit_label(sm, True, False) == 'camera 65'
+  assert camera_limit_label(sm, True, True) == 'camera 105'
+  renderer = Mock()
+  with patch.dict('sys.modules', {'raylib_nb': renderer}):
+    draw_camera_limit(sm, True, False, None, 0, 0)
+    renderer.draw_text_ex.assert_called_once()
+    state.rivianCameraLimitValid = False
+    draw_camera_limit(sm, True, False, None, 0, 0)
+    renderer.draw_text_ex.assert_called_once()
+    draw_camera_limit(SM(), True, False, None, 0, 0)
+    draw_camera_limit(SM(carStateSP=SimpleNamespace()), True, False, None, 0, 0)
+  assert camera_limit_label(sm, False, False) is None
+
+
+def test_control_modules_cannot_read_camera_fields():
+  root = Path(__file__).resolve().parents[3]
+  for folder in ['openpilot/selfdrive/controls', 'openpilot/sunnypilot/selfdrive/controls']:
+    for path in (root / folder).rglob('*.py'):
+      text = path.read_text()
+      assert 'rivianCamera' not in text, path
+      assert 'rivian_tsr' not in text, path
+
+
+def test_camera_values_do_not_change_resolver_or_sla_targets():
+  from .test_sla import MessageRig, STEP, MPH
+  samples = []
+  for camera in [0., 5 * CV.MPH_TO_MS, 120 * CV.MPH_TO_MS, float('nan')]:
+    rig = MessageRig('setUp')
+    rig.setUp()
+    try:
+      rig.set_speed = 80
+      rig.sm['liveMapDataSP'].speedLimit = 45 * MPH
+      state = rig.sm['carStateSP']
+      state.rivianCameraLimitValid = True
+      state.rivianCameraLimit = camera
+      state.rivianCameraShadowCap = camera
+      state.rivianCameraMapDisagreement = camera
+      target = rig.drive(STEP, 50)[1]
+      samples.append((target, rig.planner.resolver.speed_limit, rig.planner.output_a_target, rig.planner.source))
+    finally:
+      rig.doCleanups()
+  assert samples == [samples[0]] * len(samples)
+
+
+def test_camera_values_do_not_change_full_planner_arbiter_or_guard(monkeypatch):
+  from openpilot.sunnypilot.selfdrive.controls.lib.tests import test_model_controls_speed as fixture
+  from .test_combined_default_off import output_bits
+  samples = []
+  for camera in [0., 2., 60., float('nan')]:
+    with monkeypatch.context() as patcher:
+      planner, sm = fixture._setup_combined(patcher, raw=-1., v_ego=20.)
+      sm['carStateSP'] = SimpleNamespace(rivianCameraLimitValid=True, rivianCameraLimit=camera,
+                                       rivianCameraShadowCap=camera, rivianCameraMapDisagreement=camera)
+      trace = []
+      for _ in range(120):
+        planner.update(sm)
+        trace.append((output_bits(planner), planner.guard, planner.final_limiter, planner.combined_speed.output))
+      samples.append(trace)
+  assert samples == [samples[0]] * len(samples)
