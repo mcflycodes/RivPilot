@@ -384,6 +384,11 @@ jobs:
           echo "Vendoring ffmpeg libs from ${FFMPEG_LIB}"
           cp -av "${FFMPEG_LIB}"/libavformat.so.* "${FFMPEG_LIB}"/libavcodec.so.* "${FFMPEG_LIB}"/libavutil.so.* \
                  "${BUILD_DIR}/openpilot/system/loggerd/"
+          # Control-map compiler: AGNOS does not include osmium. Ship the pinned
+          # wheel and bundled libraries, never compile it or install on the device.
+          uv pip install --only-binary :all: --no-deps --require-hashes \
+            --target "${BUILD_DIR}/openpilot/third_party/control_map_deps" -r tools/rivpilot/osm/compiler-requirements.txt
+          PYTHONPATH="${BUILD_DIR}/openpilot/third_party/control_map_deps" /usr/local/venv/bin/python -c 'import osmium; import osmium.io'
           touch "${BUILD_DIR}/prebuilt"
 
           # --- prepare output (same exclusions as the 3X workflow) ---

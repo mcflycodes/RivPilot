@@ -14,8 +14,8 @@ jobs:
   gates:
     name: C8 gates
     runs-on: ubuntu-24.04
-    # Full fault injection exceeds 25 minutes on slower hosted runners.
-    timeout-minutes: 35
+    # Full fault injection exceeds 35 minutes with the guard and provisioning suites on slower hosted runners.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:

@@ -65,6 +65,13 @@ The device shows the first block of `CHANGELOG.md`. Put each release's notes at 
    including symlink bytes and executable modes. A small immutable `staging-provenance` artifact
    binds the exact prebuilt commit and manifest hash to the successful build run.
 
+5. For the first build-4 ARM prebuilt, confirm the hash-checked control-map compiler wheel vendoring
+   and AGNOS import commands succeeded in the manually dispatched build above (PR CI does not run it).
+   Before promotion, validate the candidate on an authorized parked device: with
+   `PYTHONPATH=/data/openpilot/openpilot/third_party/control_map_deps`, run the device's
+   Python interpreter with `-c "import osmium; import osmium.io"` and record success.
+   See [control-map provisioning](../tools/rivpilot/osm/PROVISIONING.md) for installation requirements.
+
 No 1.2 GB prebuilt artifact is uploaded. The small provenance receipt expires after 90 days;
 promote before it expires or build a new candidate. The code and build workflow must both come
 from protected main history. A failed or incomplete build, or missing receipt, cannot be promoted.

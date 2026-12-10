@@ -271,5 +271,7 @@ class SoftwareLayoutMici(NavScroller):
       check_update_btn,
       InstallUpdateButton(),
       TargetBranchButton(check_update_btn),
+      BigButton("control map data", "ODbL",
+                description="© OpenStreetMap contributors, licensed under ODbL. Extracts by Geofabrik. openstreetmap.org/copyright"),
       uninstall_openpilot_btn,
     ])

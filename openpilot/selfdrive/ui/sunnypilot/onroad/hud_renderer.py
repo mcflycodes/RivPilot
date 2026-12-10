@@ -20,7 +20,8 @@ from openpilot.selfdrive.ui.sunnypilot.onroad.circular_alerts import CircularAle
 from openpilot.selfdrive.ui.sunnypilot.onroad.speed_renderer import SpeedRenderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.steering_mode_button import SteeringModeButton
 from openpilot.selfdrive.ui.sunnypilot.onroad.model_speed_button import (ModelSpeedButton, MODEL_OFF_COLOR, MODEL_OFF_DIM_COLOR, MODEL_ACTIVE_COLOR,
-                                                                        REFUSED_COLOR, REFUSED_LABEL, model_has_speed, model_map_warning)
+                                                                        REFUSED_COLOR, REFUSED_LABEL, model_has_speed, model_map_warning,
+                                                                        model_map_unknown, UNKNOWN_MAP_LABEL)
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.selfdrive.ui.onroad.hud_renderer import HudRenderer, UI_CONFIG, FONT_SIZES, COLORS, CRUISE_DISABLED_CHAR
 from openpilot.system.ui.lib.application import gui_app
@@ -118,19 +119,23 @@ class HudRendererSP(HudRenderer):
     # RivPilot combined speed control: amber while the model has the speed; red and NO MAP while the model asked to
     # slow or stop and the map gate refused it (the driver makes any real stop)
     refused = False
+    map_unknown = False
     if self.is_cruise_set and self.model_speed_button.visible() and self.model_speed_button.model_on:
       received = ui_state.received_since_started("longitudinalPlanSP")
       engaged = ui_state.status == UIStatus.ENGAGED
       if model_map_warning(ui_state.sm, received, engaged):
         set_speed_color = REFUSED_COLOR
         refused = True
+      elif model_map_unknown(ui_state.sm, received, engaged):
+        map_unknown = True
+        set_speed_color = MODEL_ACTIVE_COLOR
       elif model_has_speed(ui_state.sm, received, engaged):
         set_speed_color = MODEL_ACTIVE_COLOR
 
     max_str_size = 60 if self.show_icbm_status else 40
     max_str_y = 15 if self.show_icbm_status else 27
 
-    max_text = REFUSED_LABEL if refused else str(round(self.speed_cluster)) if self.show_icbm_status else tr("MAX")
+    max_text = REFUSED_LABEL if refused else UNKNOWN_MAP_LABEL if map_unknown else str(round(self.speed_cluster)) if self.show_icbm_status else tr("MAX")
     max_text_width = measure_text_cached(self._font_semi_bold, max_text, max_str_size).x
     rl.draw_text_ex(
       self._font_semi_bold,

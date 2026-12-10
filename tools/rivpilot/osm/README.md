@@ -1,5 +1,7 @@
 # Offline vehicle controls from OpenStreetMap
 
+Device installs now [provision maps automatically while parked](PROVISIONING.md). No manual data seed is required. The host commands below remain useful for offline analysis.
+
 C3 builds state databases for a read-only Python lookup and replays local qlogs. The device runtime is `lookup.py` and the compiled databases. It uses Python 3.10+ with the standard-library SQLite and zlib modules. The compiler and replay tools run on the host.
 
 ## Build the state databases

@@ -41,6 +41,9 @@ dependencies = [
   # joystickd
   "inputs",
 
+  # offroad regional control-map compiler (binary wheels, no on-device build)
+  "osmium==4.1.1",
+
   # sunnypilot
   "pyzmq",  # sunnypilot/system/statsd, sunnypilot/sunnylink/statsd
 
