@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import osmium
+import osmium.io
+import osmium.osm
 import pytest
 
 from tools.rivpilot.osm import provisioning as p
@@ -69,7 +71,8 @@ def test_cold_install_download_compile_verify_and_cache(harness):
   assert len(entries) == 1
   entry = entries[0]
   with ControlMap(entry['path']) as controls:
-    assert controls.lookup(LAT, 1.0035, 90, 5).control.kind == 'stop'
+    control = controls.lookup(LAT, 1.0035, 90, 5).control
+    assert control is not None and control.kind == 'stop'
     assert controls.next_junctions(10, 1200, True, 10).complete
   assert entry['expires'] == NOW - 3600 + p.MAX_AGE
   calls = list(harness.calls)
@@ -540,6 +543,7 @@ def test_expired_window_excluded_while_another_remains_fresh(harness, monkeypatc
     return real(maps, *args, **kwargs)
   monkeypatch.setattr(lookup_module, 'lookup_across', capture)
   lookup = mc.open_lookup(paths, expirations={paths[0]: NOW + 10, paths[1]: NOW + 100})
+  assert lookup is not None
   sample = mc.GpsSample(LAT, LON, 90, 3, 1)
   lookup(sample)
   wall[0] += 10
@@ -559,6 +563,7 @@ def test_compiler_excludes_thermal_pause_from_active_clock(tmp_path, monkeypatch
   temperatures = iter([False, False, True])
   polls = iter([None, None, None, 0, 0])
   class Process:
+    pid = 123
     returncode = 0
     def __enter__(self):
       return self
@@ -573,6 +578,7 @@ def test_compiler_excludes_thermal_pause_from_active_clock(tmp_path, monkeypatch
     def wait(self):
       pass
   monkeypatch.setattr(p.subprocess, 'Popen', lambda *_, **__: Process())
+  monkeypatch.setattr(p, 'compiler_memory', lambda _: (100 * p.MIB, 200 * p.MIB))
   monkeypatch.setattr(p.time, 'sleep', lambda _: None)
   growth = []
   monkeypatch.setattr(p, 'check_space', lambda _, remaining=0: growth.append(remaining))
@@ -611,6 +617,7 @@ def test_compiler_aborts_before_spending_logger_reserve(tmp_path, monkeypatch):
   (tmp_path / 'source').write_bytes(b'source')
   events = []
   class Process:
+    pid = 123
     returncode = None
     def __enter__(self):
       return self
@@ -623,6 +630,7 @@ def test_compiler_aborts_before_spending_logger_reserve(tmp_path, monkeypatch):
     def wait(self):
       events.append('wait')
   monkeypatch.setattr(p.subprocess, 'Popen', lambda *_, **__: Process())
+  monkeypatch.setattr(p, 'compiler_memory', lambda _: (100 * p.MIB, 200 * p.MIB))
   monkeypatch.setattr(p.os, 'statvfs', lambda _: SimpleNamespace(f_bavail=5 * 1024 ** 3 + p.MIN_FREE, f_blocks=100 * 1024 ** 3, f_frsize=1))
   with pytest.raises(p.Unavailable, match='log_reserve'):
     p.compile_extract(tmp_path / 'source', work / 'output', work, lambda: True)
@@ -658,6 +666,7 @@ def test_expired_overlapping_window_cannot_vote_on_junction_clearance(tmp_path, 
     return real_clear(route, *args, **kwargs)
   monkeypatch.setattr(JunctionRoute, 'clear', clear)
   lookup = mc.open_lookup([old, fresh], expirations={old: NOW + 10, fresh: NOW - 60 + p.MAX_AGE})
+  assert lookup is not None
   sample = mc.GpsSample(*position(75), 90., 10., 10.)
   initial = lookup(sample)
   assert initial.kind is mc.MapEvidence.CLEAR and not initial.junction_clear
@@ -733,6 +742,7 @@ def test_compiler_active_clock_still_expires(tmp_path, monkeypatch):
   monkeypatch.setattr(p, 'check_space', lambda *_: None)
   killed = []
   class Process:
+    pid = 123
     def __enter__(self):
       return self
     def __exit__(self, *_):
@@ -744,6 +754,60 @@ def test_compiler_active_clock_still_expires(tmp_path, monkeypatch):
     def wait(self):
       pass
   monkeypatch.setattr(p.subprocess, 'Popen', lambda *_, **__: Process())
+  monkeypatch.setattr(p, 'compiler_memory', lambda _: (100 * p.MIB, 200 * p.MIB))
   with pytest.raises(p.Unavailable, match='compile_resource_budget'):
     p.compile_extract(source, tmp_path / 'output', tmp_path, lambda: True)
   assert killed == [True]
+
+
+def test_real_compiler_with_production_memory_limits(source, tmp_path, capsys):
+  work = tmp_path / 'work'
+  work.mkdir()
+  (work / 'bounds.json').write_text(json.dumps({'bounds': [0., 0., 2., 2.]}))
+  output = work / 'controls.sqlite3'
+  p.compile_extract(source, output, work, lambda: True)
+  assert p.validate_database(output, NOW) == NOW - 3600
+  reference = tmp_path / 'reference.sqlite3'
+  build(source, reference, location_index='sparse_file_array', bounds=(0., 0., 2., 2.))
+  assert p.digest(output) == p.digest(reference)  # index storage must not change map contents
+  metrics = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+  assert 0 < metrics['peak_rss_bytes'] <= p.COMPILE_MAX_RSS
+  assert 0 < metrics['peak_virtual_bytes'] <= p.COMPILE_MAX_AS
+
+
+@pytest.mark.parametrize('unreadable', [False, True])
+def test_compiler_memory_watchdog_aborts(source, tmp_path, monkeypatch, capsys, unreadable):
+  killed = []
+  class Process:
+    pid = 123
+    def __enter__(self):
+      return self
+    def __exit__(self, *_):
+      pass
+    def poll(self):
+      return None
+    def kill(self):
+      killed.append('kill')
+    def wait(self):
+      killed.append('wait')
+  def memory(_):
+    if unreadable:
+      raise p.Unavailable('compile_memory_unavailable')
+    return p.COMPILE_MAX_RSS + 1, p.COMPILE_MAX_AS - 1
+  monkeypatch.setattr(p.subprocess, 'Popen', lambda *_, **__: Process())
+  monkeypatch.setattr(p, 'compiler_memory', memory)
+  monkeypatch.setattr(p, 'check_space', lambda *_: None)
+  with pytest.raises(p.Unavailable, match='compile_memory_unavailable' if unreadable else 'compile_memory_budget'):
+    p.compile_extract(source, tmp_path / 'output', tmp_path, lambda: True)
+  assert killed == ['kill', 'wait']
+  assert not (tmp_path / 'output').exists()
+  metrics = json.loads(capsys.readouterr().out.strip())
+  assert metrics['peak_rss_bytes'] == (0 if unreadable else p.COMPILE_MAX_RSS + 1)
+
+
+def test_compiler_memory_reads_kernel_high_water_marks(monkeypatch):
+  monkeypatch.setattr(Path, 'read_text', lambda _: 'Name: python\nVmRSS: 100 kB\nVmHWM: 200 kB\nVmPeak: 300 kB\n')
+  assert p.compiler_memory(123) == (200 * 1024, 300 * 1024)
+  monkeypatch.setattr(Path, 'read_text', lambda _: 'Name: python\n')
+  with pytest.raises(p.Unavailable, match='compile_memory_unavailable'):
+    p.compiler_memory(123)
