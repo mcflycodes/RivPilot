@@ -18,6 +18,8 @@ import osmium
 import osmium.io
 import osmium.osm
 
+from .junction_build import EXTRACTION_EVIDENCE_SCHEMA, QUERY_HIGHWAYS, compile_junctions
+from .junctions import JUNCTION_SCHEMA
 from .lookup import CELL, COVERAGE_BLOCK, E7, EDGE_RECORD, SCHEMA_VERSION, STOP_KINDS, VEHICLE_KINDS, local_xy
 
 ROAD_TYPES = frozenset(
@@ -104,7 +106,7 @@ CREATE TABLE bounds(min_lon INTEGER NOT NULL, max_lon INTEGER NOT NULL, min_lat 
 CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 """
 EXTRACTION_SCHEMA = (
-  COMMON_SCHEMA
+  COMMON_SCHEMA + JUNCTION_SCHEMA + EXTRACTION_EVIDENCE_SCHEMA
   + """
 CREATE TABLE edge(id INTEGER PRIMARY KEY, way INTEGER NOT NULL, a INTEGER NOT NULL, b INTEGER NOT NULL,
                   ax INTEGER NOT NULL, ay INTEGER NOT NULL, bx INTEGER NOT NULL, by INTEGER NOT NULL, directions INTEGER NOT NULL);
@@ -114,13 +116,14 @@ CREATE TABLE coverage(x INTEGER NOT NULL, y INTEGER NOT NULL, bits BLOB NOT NULL
 """
 )
 LOOKUP_SCHEMA = (
-  COMMON_SCHEMA
+  COMMON_SCHEMA + JUNCTION_SCHEMA
   + """
 CREATE TABLE tile(x INTEGER NOT NULL, y INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(x, y)) WITHOUT ROWID;
 CREATE TABLE coverage(x INTEGER NOT NULL, y INTEGER NOT NULL, bits BLOB NOT NULL, PRIMARY KEY(x, y)) WITHOUT ROWID;
 """
 )
 INDEXES = """
+CREATE INDEX edge_way ON edge(way, id);
 CREATE INDEX edge_a ON edge(a);
 CREATE INDEX edge_b ON edge(b);
 INSERT INTO edge_index SELECT id, min(ax,bx), max(ax,bx), min(ay,by), max(ay,by)
@@ -217,6 +220,9 @@ class _Roads(osmium.SimpleHandler):
       name = (way.tags.get("name") or "").strip().casefold()
       ref = (way.tags.get("ref") or "").strip().casefold()
       self.ways.append((way.id, highway, name, ref, directions))
+      complete = all(n.location.valid() for n in way.nodes)
+      self.db.execute("INSERT INTO junction_way VALUES (?, 0, ?, ?, ?)",
+                      (way.id, directions, complete, way.tags.get("junction") in ("roundabout", "circular")))
     if len(self.edges) >= BATCH_SIZE:
       self.flush()
 
@@ -403,6 +409,7 @@ def _compile(db: sqlite3.Connection, source: Path, location_index: str) -> set[t
       (node, lat, lon, kind, direction, direction_way, json.dumps(tags, separators=(",", ":")), _tag_bearing(tags)),
     )
   _deduplicate_crossings(db)
+  compile_junctions(db, _tag_bearing)
   with osmium.io.Reader(str(source)) as reader:
     header = reader.header()
     timestamp = header.get("osmosis_replication_timestamp")
@@ -425,7 +432,11 @@ def _compile(db: sqlite3.Connection, source: Path, location_index: str) -> set[t
 
 def _pack(db: sqlite3.Connection, extraction: Path, cells: set[tuple[int, int]]) -> None:
   db.execute("ATTACH DATABASE ? AS extraction", (str(extraction),))
+  classes = ','.join('?' for _ in QUERY_HIGHWAYS)
+  db.execute(f"""INSERT INTO junction_way SELECT j.* FROM extraction.junction_way j JOIN extraction.way w ON w.id=j.way
+                 WHERE w.highway IN ({classes})""", tuple(sorted(QUERY_HIGHWAYS)))
   db.executescript("""
+    INSERT INTO junction SELECT * FROM extraction.junction;
     INSERT INTO way SELECT * FROM extraction.way;
     INSERT INTO control SELECT * FROM extraction.control;
     INSERT INTO control_way SELECT * FROM extraction.control_way;

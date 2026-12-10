@@ -6,7 +6,8 @@ through BenchmarkConfig.child_env_extra (the child environment is an allowlist):
 FAKE_WORKER_LOG            append "<phase> <role>" when launched (launch order evidence)
 FAKE_WORKER_PIDDIR         write <phase>-<role>.pid so tests can verify the process is gone
 FAKE_WORKER_SLEEP          seconds of pretend work after the common start (default 0.2)
-FAKE_WORKER_FLIP_AT        "<phase>:<role>" -> write b"0" to --offroad-param right after launch, then continue
+FAKE_WORKER_FLIP_AT        "<when>:<phase>:<role>" -> write b"0" to --offroad-param at launch or at the start of work
+FAKE_WORKER_FLIP_TIME      optional path for the monotonic timestamp immediately before that flip
 FAKE_WORKER_FLIP_AFTER     "<phase>:<role>" -> write the result, then b"0" to --offroad-param, then exit
 FAKE_WORKER_MODE           healthy | empty | nan | crash | slow | p99_high | incomplete | not_finite
 FAKE_WORKER_MODE_TARGET    "<phase>:<role>" the MODE applies to (default: every worker)
@@ -35,14 +36,19 @@ def main() -> int:
   p.add_argument("--warmup", type=int, default=1)
   a = p.parse_args()
   key = f"{a.phase}:{a.role}"
+
+  def flip_offroad(when: str) -> None:
+    if os.environ.get("FAKE_WORKER_FLIP_AT") == f"{when}:{key}":
+      if timestamp := os.environ.get("FAKE_WORKER_FLIP_TIME"):
+        Path(timestamp).write_text(str(time.monotonic()), encoding="utf-8")
+      Path(a.offroad_param).write_bytes(b"0")
+
   if log := os.environ.get("FAKE_WORKER_LOG"):
     with open(log, "a", encoding="utf-8") as fh:
       fh.write(f"{a.phase} {a.role}\n")
   if piddir := os.environ.get("FAKE_WORKER_PIDDIR"):
     Path(piddir, f"{a.phase}-{a.role}.pid").write_text(str(os.getpid()), encoding="utf-8")
-  if os.environ.get("FAKE_WORKER_FLIP_AT") == key:
-    Path(a.offroad_param).write_bytes(b"0")
-
+  flip_offroad("launch")
   mode = os.environ.get("FAKE_WORKER_MODE", "healthy")
   if (target := os.environ.get("FAKE_WORKER_MODE_TARGET")) and target != key:
     mode = "healthy"
@@ -59,6 +65,7 @@ def main() -> int:
   t_start = float(start["t_start"])
   while time.monotonic() < t_start:
     time.sleep(0.005)
+  flip_offroad("work")
   time.sleep(float(os.environ.get("FAKE_WORKER_SLEEP", "0.2")))
 
   n = a.iters if a.iters else int(round(a.duration * a.rate))

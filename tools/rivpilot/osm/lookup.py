@@ -14,6 +14,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal, NamedTuple, get_args
 
+from .junctions import JunctionIndex, JunctionResult
+
 SCHEMA_VERSION = 6
 E7 = 10_000_000
 CELL = 10_000
@@ -168,6 +170,17 @@ class ControlMap:
     self._control.cache_clear()
     self._coverage.cache_clear()
     self._db.close()
+
+  def next_junctions(self, way_id: int, along_m: float, forward: bool, distance_m: float) -> JunctionResult:
+    """Optional junction evidence, independent of lookup() and its existing callers.
+
+    along_m is measured from the first OSM node, in OSM node order. The caller
+    must establish a unique current way and position; no route continuation is
+    inferred. Legacy schema-6 maps return incomplete/unknown, never clear.
+    """
+    if not hasattr(self, "_junctions"):
+      self._junctions = JunctionIndex(self._db)
+    return self._junctions.ahead(way_id, along_m, forward, distance_m)
 
   def _read_coverage(self, bx: int, by: int) -> int:
     row = self._db.execute("SELECT bits FROM coverage WHERE x = ? AND y = ?", (bx, by)).fetchone()
