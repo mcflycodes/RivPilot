@@ -225,6 +225,21 @@ def strict_stop_bound(inputs: ArbiterInputs) -> bool:
         and inputs.v_ego * inputs.v_ego <= -2 * inputs.model_accel * inputs.plan_x_end))
 
 
+def action_only_preference(inputs: ArbiterInputs) -> bool:
+  """A weak action contradicted by an effectively constant-speed forecast on CLEAR.
+
+  This only preserves an already confirmed hand-back, never authorizes one.
+  Actual forecast speed loss, a control, lead or stronger brake ends the inhibition.
+  The tight trajectory tolerance deliberately excludes ambiguous dipping plans.
+  """
+  return (inputs.map_evidence is MapEvidence.CLEAR and not inputs.lead_reason
+          and inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
+          and inputs.model_accel > MOTORWAY_BRAKE_ACCEL and not strict_stop_bound(inputs)
+          and inputs.plan_v_min >= max(HANDBACK_MIN_SPEED, inputs.plan_v_start - .01)
+          and abs(inputs.plan_v_end - inputs.plan_v_start) <= .01
+          and inputs.plan_tail_max - inputs.plan_tail_min <= .02 and abs(inputs.plan_end_accel) <= .01)
+
+
 def reset_evidence(inputs: ArbiterInputs) -> bool:
   """A settled, non-stopping plan relative to its own initial speed, not biased car speed.
 
@@ -264,32 +279,39 @@ def control_at_standstill(inputs: ArbiterInputs) -> Hold:
   return Hold.NONE
 
 
+@dataclass(slots=True)
+class ControlState:
+  """Identity-scoped stop/release memory; replaced atomically on a map transition."""
+  control_id: int | None = None
+  hold: Hold = Hold.NONE
+  released: bool = False
+  driver_released: bool = False
+  sign_released: bool = False
+  go_latched: bool = False
+  go_frames: int = 0
+  stop_request_frames: int = 0
+  release_stop_cleared: bool = False
+  release_clear_frames: int = 0
+  release_seen_clear: bool = False
+  release_frames: int = 0
+  control_unknown_frames: int = 0
+  control_unknown_travel: float = 0.
+
+
 class SpeedArbiter:
   def __init__(self) -> None:
+    self.control = ControlState()
+    self.departing = False  # accepted departure survives loss/change of the mapped control
     self.model_controls_speed = False
     self.reason = Reason.NONE
     self.enter_frames = 0
     self.clear_frames = 0
     self.reset_confirmed = False
     self.dwell_frames = 0
-    self.go_frames = 0
-    self.hold = Hold.NONE
-    self.driver_released = False
     self.driver_go_prev = False
-    self.stop_request_frames = 0
-    self.release_stop_cleared = False
-    self.release_clear_frames = 0
-    self.release_seen_clear = False
     self.motorway_brake_frames = 0
     self.motorway_moderate_frames = 0
-    self.released = False  # confirmed go; hard/FCW/close lead, confirmed soft stop or a late sign can revoke it
     self.stopped_latched = False  # the truck has actually stopped (standstill or below STOPPED_V) since it last crept above CREEP_V
-    self.go_latched = False  # a go has been output on a valid frame; a brief invalid frame then does not withdraw it
-    self.sign_released = False  # the driver released the mapped sign now in the window: no crawl hold on a later dip at it
-    self.control_id = None
-    self.control_unknown_frames = 0
-    self.control_unknown_travel = 0.
-    self.release_frames = 0  # frames the model has kept the speed since a release, towards RELEASE_EXPIRE_FRAMES
 
   def reset(self) -> None:
     """Openpilot is not controlling the speed: start from cruise next time it is."""
@@ -317,92 +339,96 @@ class SpeedArbiter:
     elif not standstill_like:
       self.stopped_latched = False
 
-    # A release belongs to one OSM node. UNKNOWN cannot identify a new control, but
-    # can bridge a short lookup outage. Definite absence, expiry or a different node
-    # revokes EVERY release latch before processing the current frame's fresh press.
+    # UNKNOWN bridges bounded lookup outages. Replacing a control discards all
+    # node-specific state, but a departure already accepted by the planner is not
+    # owned by that node. Only a new unreleased sign ahead cancels it here.
     in_window = inputs.map_evidence is MapEvidence.CONTROL_AHEAD and -PASSED_CONTROL_DISTANCE_M <= inputs.control_distance_m <= HOLD_CONTROL_DISTANCE_M
     if inputs.map_evidence is MapEvidence.UNKNOWN:
-      self.control_unknown_frames += 1
-      self.control_unknown_travel += max(0., inputs.v_ego) * PLANNER_DT
-      forget_control = self.control_id is not None and (self.control_unknown_frames > CONTROL_MEMORY_FRAMES
-                        or self.control_unknown_travel > CONTROL_MEMORY_TRAVEL_M)
+      self.control.control_unknown_frames += 1
+      self.control.control_unknown_travel += max(0., inputs.v_ego) * PLANNER_DT
+      forget_control = self.control.control_id is not None and (self.control.control_unknown_frames > CONTROL_MEMORY_FRAMES
+                        or self.control.control_unknown_travel > CONTROL_MEMORY_TRAVEL_M)
     else:
-      self.control_unknown_frames = 0
-      self.control_unknown_travel = 0.
-      forget_control = ((self.control_id is not None and not in_window)
-                        or (in_window and inputs.control_id != self.control_id))
+      self.control.control_unknown_frames = 0
+      self.control.control_unknown_travel = 0.
+      forget_control = ((self.control.control_id is not None and not in_window)
+                        or (in_window and inputs.control_id != self.control.control_id))
     if forget_control:
-      self.sign_released = self.released = self.driver_released = self.go_latched = False
-      self.release_stop_cleared = self.release_seen_clear = False
-      self.release_clear_frames = self.stop_request_frames = self.release_frames = self.go_frames = 0
-      self.control_id = inputs.control_id if in_window else None
+      self.control = ControlState(control_id=inputs.control_id if in_window else None,
+                                  hold=control_at_standstill(inputs))
+      if self.control.hold is Hold.SIGN and inputs.control_distance_m >= 0.:
+        self.departing = False
 
     # Hold kind and positive go are latched independently. A brief invalid frame inhibits acceleration
     # in the planner but does not withdraw a confirmed departure and force another six-frame stop.
     if not standstill_like:
-      self.hold = Hold.NONE
-      self.released = self.driver_released = self.go_latched = False
-      self.release_frames = 0
-    elif not self.driver_released:
+      self.departing = False
+      self.control.hold = Hold.NONE
+      self.control.released = self.control.driver_released = self.control.go_latched = False
+      self.control.release_frames = 0
+    elif not self.control.driver_released:
       mapped_hold = control_at_standstill(inputs)
-      if mapped_hold is Hold.SIGN and self.hold is not Hold.SIGN:
-        self.hold = Hold.SIGN
-        self.released = False  # a model go cannot release a late mapped sign
-      elif self.hold is Hold.NONE:
-        self.hold = mapped_hold
+      if mapped_hold is Hold.SIGN and self.control.hold is not Hold.SIGN:
+        self.control.hold = Hold.SIGN
+        self.departing = False
+        self.control.released = False  # a model go cannot release a late mapped sign
+      elif self.control.hold is Hold.NONE:
+        self.control.hold = mapped_hold
 
     go_now = (standstill_like and inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
               and inputs.plan_x_end > GO_PLAN_X and not inputs.model_should_stop
               and inputs.model_accel > GO_ACCEL and not ask.any)
-    self.go_frames = self.go_frames + 1 if go_now else 0
-    model_go = self.go_frames >= GO_CONFIRM_FRAMES and self.hold is not Hold.SIGN
+    self.control.go_frames = self.control.go_frames + 1 if go_now else 0
+    model_go = self.control.go_frames >= GO_CONFIRM_FRAMES and self.control.hold is not Hold.SIGN
     valid_stop = (inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
                   and (inputs.model_should_stop or (inputs.model_accel <= MODEL_BRAKE_ACCEL and inputs.plan_v_min < STOP_PLAN_V)))
     # A driver release consumes the old stop request. Only a new, valid onset may
     # revoke it; hard braking/FCW/close lead still revoke on the very same frame.
-    release_clear = self.released and not valid_stop and inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
-    self.release_clear_frames = self.release_clear_frames + 1 if release_clear else 0
+    release_clear = (self.control.released or self.departing) and not valid_stop and inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
+    self.control.release_clear_frames = self.control.release_clear_frames + 1 if release_clear else 0
     if release_clear:
-      self.release_seen_clear = True
-    if self.release_clear_frames >= RELEASE_RESET_FRAMES:
-      self.release_stop_cleared = True
+      self.control.release_seen_clear = True
+    if self.control.release_clear_frames >= RELEASE_RESET_FRAMES:
+      self.control.release_stop_cleared = True
     # A near-zero first point is normal while pulling away. A renewed shouldStop
     # with an entire stopped tail is stronger evidence than a soft action/flag flicker.
-    renewed_stop = self.release_seen_clear and inputs.model_should_stop and inputs.plan_tail_max < STOP_PLAN_V and inputs.plan_v_end <= .5
-    fresh_stop = valid_stop and (not self.driver_released or self.release_stop_cleared or renewed_stop)
-    self.stop_request_frames = self.stop_request_frames + 1 if fresh_stop and self.released else 0
+    renewed_stop = self.control.release_seen_clear and inputs.model_should_stop and inputs.plan_tail_max < STOP_PLAN_V and inputs.plan_v_end <= .5
+    fresh_stop = valid_stop and (not self.control.driver_released or self.control.release_stop_cleared or renewed_stop)
+    self.control.stop_request_frames = self.control.stop_request_frames + 1 if fresh_stop and (self.control.released or self.departing) else 0
     # A release the model has not accepted lapses: while it keeps the speed (a braking request it will not drop, or
     # inputs that stay invalid) the press is not a departure, and a later frame must not depart on it.
-    self.release_frames = self.release_frames + 1 if self.released and standstill_like and self.model_controls_speed else 0
-    expired = self.release_frames >= RELEASE_EXPIRE_FRAMES
+    self.control.release_frames = self.control.release_frames + 1 if self.control.released and standstill_like and self.model_controls_speed else 0
+    expired = self.control.release_frames >= RELEASE_EXPIRE_FRAMES
     if expired:
       # the lapsed release is cleared first, so a fresh press on this very frame is a new release
-      self.released = self.driver_released = self.go_latched = False
-      self.go_frames = 0
-      self.release_frames = 0
-    if ask.hard or inputs.lead_stopped_close or self.stop_request_frames >= ENTER_CONFIRM_FRAMES:
-      self.released = self.driver_released = self.go_latched = False
-      self.go_frames = 0
-      self.release_frames = 0
+      self.control.released = self.control.driver_released = self.control.go_latched = False
+      self.control.go_frames = 0
+      self.control.release_frames = 0
+    if ask.hard or inputs.lead_stopped_close or self.control.stop_request_frames >= ENTER_CONFIRM_FRAMES:
+      self.departing = False
+      self.control.released = self.control.driver_released = self.control.go_latched = False
+      self.control.go_frames = 0
+      self.control.release_frames = 0
     elif standstill_like and (driver_go or (model_go and inputs.model_valid and inputs.longitudinal_valid)):
       # the driver's press is latched whatever the inputs say this frame; it takes effect on a valid frame
-      if not self.released:
-        self.driver_released = driver_go
-        if driver_go and self.hold is Hold.SIGN:
-          self.sign_released = inputs.control_id is not None
-        self.release_stop_cleared = False
-        self.release_clear_frames = 0
-        self.release_seen_clear = False
-      self.released = True
-    go = standstill_like and self.released and (self.go_latched or (inputs.model_valid and inputs.longitudinal_valid))
+      if not self.control.released:
+        self.control.driver_released = driver_go
+        if driver_go and self.control.hold is Hold.SIGN:
+          self.control.sign_released = inputs.control_id is not None
+        self.control.release_stop_cleared = False
+        self.control.release_clear_frames = 0
+        self.control.release_seen_clear = False
+      self.control.released = True
+    go = standstill_like and (self.departing or (self.control.released and (self.control.go_latched or (inputs.model_valid and inputs.longitudinal_valid))))
     if go:
-      self.go_latched = True
+      self.control.go_latched = True
     # An unreleased mapped stop sign still ahead is held at any crawl speed inside its window (R6: the truck stops
     # at the sign, whatever the model does); a released or passed sign only once actually stopped again.
-    sign_ahead = self.hold is Hold.SIGN and not self.driver_released and not self.sign_released and inputs.control_distance_m >= 0.
+    sign_ahead = self.control.hold is Hold.SIGN and not self.control.driver_released and not self.control.sign_released and inputs.control_distance_m >= 0.
     hold_stop = standstill_like and not go and (self.stopped_latched or sign_ahead)
 
-    if not reset_evidence(inputs):
+    reset = reset_evidence(inputs)
+    if not reset and not (self.reset_confirmed and action_only_preference(inputs)):
       self.reset_confirmed = False
     stopping = stop_bound(inputs) and not self.reset_confirmed
     allowed = map_allows(inputs.map_evidence) or stopping
@@ -419,7 +445,7 @@ class SpeedArbiter:
 
     if self.model_controls_speed:
       self.dwell_frames += 1
-      self.clear_frames = self.clear_frames + 1 if reset_evidence(inputs) and not standstill_like else 0
+      self.clear_frames = self.clear_frames + 1 if reset and not standstill_like else 0
       if ask.hard:
         self.reason = ask.reason
       elif standstill_like:
@@ -433,6 +459,7 @@ class SpeedArbiter:
       quiet = self.clear_frames >= EXIT_CLEAR_FRAMES and inputs.v_ego >= HANDBACK_MIN_SPEED
       released = go and inputs.model_accel >= 0
       if not ask.hard and (released or quiet):
+        self.departing = released
         self.model_controls_speed = False
         self.reset_confirmed = quiet
         self.reason = Reason.NONE
@@ -454,9 +481,12 @@ class SpeedArbiter:
       else:
         self.enter_frames = 0
 
+    if go and not self.model_controls_speed:
+      self.departing = True
+
     suppressed = request and not ask.hard and not allowed and not standstill_like and not self.model_controls_speed
     return ArbiterOutput(self.model_controls_speed, self.reason, hard=ask.hard, go=go, asking=request, suppressed=suppressed,
-                         hold=self.hold, hold_stop=hold_stop,
+                         hold=self.control.hold, hold_stop=hold_stop,
                          stop_braking=self.model_controls_speed and (strict_stop_bound(inputs) or (inputs.motorway and sustained_brake)
                                                                     or inputs.map_evidence is MapEvidence.CONTROL_AHEAD))
 

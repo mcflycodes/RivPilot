@@ -48,7 +48,7 @@ def plateau_run(monkeypatch, plateau_s):
 def test_strict_stop_after_plateau_has_no_second_braking_ramp(monkeypatch, plateau_s):
   _, rows = plateau_run(monkeypatch, plateau_s)
   resumed = rows[60 + round(plateau_s / .05)]
-  assert resumed['authority'] and -.4 - 1e-6 <= resumed['a'] <= 0.
+  assert resumed['authority'] and -1.2 - 1e-6 <= resumed['a'] <= 0.  # OFF ceiling may beat the comfort ramp
   assert rows[resumed['frame'] + 2]['a'] <= -1.2 + 1e-6
   assert resumed['reason'] == 'unmappedStop'  # fast bounded easing without mislabeling a soft brake as hard
   for row in rows:

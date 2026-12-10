@@ -327,7 +327,12 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.combined_lead_brake_remaining = 0.
     lead_brake = self.combined_lead_brake_remaining > 1e-6
     if lead_brake and not lead_guard:
-      bound = min(output_a_target_e2e, sm['modelV2'].action.desiredAcceleration, 0.)
+      raw_brake = min(output_a_target_e2e, sm['modelV2'].action.desiredAcceleration, 0.)
+      # Outside the urgent envelope, use the ordinary entry ramp and OFF ceiling.
+      # Confirmed closure must never receive positive acceleration.
+      bound = min(max(raw_brake, prev_output_a_target - COMBINED_STOP_JERK * self.dt), stock_model, 0.)
+      if self.combined_speed.output.hard or not self.combined_speed.acceleration_allowed:
+        bound = raw_brake
       if rate is not None and rate <= .3:
         settling = max(bound, -max(0., rate - .15))
         bound = min(settling, prev_output_a_target + MODEL_SWITCH_JERK * self.dt)
@@ -355,7 +360,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
         jerk = COMBINED_STOP_JERK if self.combined_active and (self.combined_stop_easing or self.combined_entry_easing) else MODEL_SWITCH_JERK
         floor = self.model_switch_prev_a - jerk * self.dt
         eased_e2e = max(output_a_target_e2e, floor)
-        if self.combined_active and self.combined_entry_easing and not self.combined_stop_easing:
+        if self.combined_active and (self.combined_entry_easing or self.combined_stop_easing):
           # Safety wins when the 8 m/s^3 comfort ramp would brake later than
           # Autospeed. Its continuous boost history bounds the exception, rather
           # than resetting the filter and snapping to the raw request.

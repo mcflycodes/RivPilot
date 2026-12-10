@@ -268,9 +268,14 @@ def test_renewed_stop(pause):
   assert stats['ON']['stop_distance'] <= stats['OFF']['stop_distance'] + 1.8
   previous = 0.
   for row in runs['ON'][:10]:
-    assert previous - .4 - 1e-6 <= row['a'] <= 0.
+    # Strict stops use the same OFF timing exception as ordinary admission.
+    assert min(previous - .4, row['off_model'], row['mpc_a']) - 1e-6 <= row['a'] <= 0.
+    assert row['a'] <= row['off_same_state'] + 1e-6
     previous = row['a']
   assert runs['ON'][4]['a'] == pytest.approx(-1.8)
+  on_target = next(i for i, row in enumerate(runs['ON']) if row['a'] <= -1.78)
+  off_target = next(i for i, row in enumerate(runs['OFF']) if row['a'] <= -1.78)
+  assert on_target <= off_target + 1
 
 
 @pytest.mark.parametrize('window', [0, 1, 2])

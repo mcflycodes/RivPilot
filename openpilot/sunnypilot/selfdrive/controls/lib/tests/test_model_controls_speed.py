@@ -507,12 +507,16 @@ def test_setting_on_cruise_holds_the_speed_until_the_model_has_a_reason(monkeypa
 
 
 def test_hard_braking_cancels_the_easing_on_that_frame(monkeypatch):
-  # B1: a strict soft stop is easing at 8 m/s^3; hard braking cancels it on that frame.
-  planner, sm = _setup_combined(monkeypatch, raw=-1.8)
+  # A soft stop still easing under the OFF ceiling must yield to a hard brake.
+  planner, sm = _setup_combined(monkeypatch, raw=1.)
+  _plan(sm, 25., 270.)
+  sm['selfdriveState'].personality = 'standard'
+  _run(planner, sm, 30)
+  sm['modelV2'].action.desiredAcceleration = -1.8
   sm['modelV2'].action.shouldStop = True
   _run(planner, sm, 1)
   assert planner.model_controls_speed and planner.model_switch_blending
-  assert planner.output_a_target == pytest.approx(-.4)  # still easing from coasting
+  assert -1.8 < planner.output_a_target <= 0.  # OFF boost permits some easing
   sm['modelV2'].action.desiredAcceleration = -3.0
   _run(planner, sm, 1)
   assert planner.output_a_target == pytest.approx(-3.0, abs=1e-6)

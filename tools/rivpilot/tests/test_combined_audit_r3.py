@@ -43,7 +43,7 @@ def test_new_sign_revokes_every_release_even_without_a_distance_jump(monkeypatch
     r.advance()
   r.evidence = sign(202, after)
   a, stop, _, _ = r.advance()
-  state = r.p.combined_speed.arbiter
+  state = r.p.combined_speed.arbiter.control
   assert stop and r.p.hold_stop and a <= 0.
   assert not any((state.released, state.driver_released, state.sign_released, state.go_latched))
 
@@ -190,9 +190,11 @@ def test_any_model_brake_towards_confirmed_closing_radar_has_no_positive_output(
   trajectory(md, 25., brake, stop=False)
   md.velocity.x = np.full(33, 24.).tolist()  # settled forecast, not a strict stop
   lead(r, 80., 24.5)  # outside urgent guard: TTC=160 s, headway=3.2 s
-  for _ in range(10):
+  for frame in range(10):
     a, _, authority, _ = r.advance()
-    assert a <= brake + 1e-6
+    assert a <= 0.  # entry may use the OFF-bounded 8 m/s^3 ramp
+    if frame >= 3:
+      assert a <= brake + 1e-6
     if brake > -.6:
       assert not authority  # transient lead braking must not latch the model preference
     assert r.p.combined_lead_guard_remaining == 0.  # no change to urgent guard semantics

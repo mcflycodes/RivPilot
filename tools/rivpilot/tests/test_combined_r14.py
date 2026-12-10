@@ -105,7 +105,9 @@ def test_every_strict_stop_starts_from_coast_with_bounded_jerk(monkeypatch, moto
   for n in range(10):
     a, stop, authority, _ = r.advance()
     assert authority and not stop
-    assert previous - .4 - 1e-6 <= a <= 0.
+    # The continuous OFF candidate takes priority over the comfort floor.
+    stock = r.p.combined_stock_boost  # independently maintained Autospeed filter
+    assert min(previous - .4, -1.8 + stock.bias_filter.x) - 1e-6 <= a <= 0.
     if n >= 4:
       assert a == pytest.approx(-1.8)
     previous = a
