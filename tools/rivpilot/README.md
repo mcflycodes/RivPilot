@@ -22,10 +22,16 @@ on the road. See the root README, [SLA behavior](../../docs/SPEED_LIMIT_ASSIST.m
 With gcc installed, the replay oracle builds the production acados longitudinal solver
 (`tools/rivpilot/acados/build.py`: codegen, gcc, cython), keeps the products in a directory of your choice outside
 the tree (so the compiler-free gate keeps testing the approximation path) and records the build there in
-`build-info.json`: source commit, gcc version, toolchain and the sha256 of every file. Every native run verifies that
-record against the files, this interpreter and the checkout before any frame runs, imports the binding from the
-directory and keeps the record in `run.native_solver`; a damaged build is refused, one from another commit is native
-but diagnostic and says why.
+`build-info.json`: the source identity (HEAD, a hash over the working-tree contents of the replay identity: the
+planner, MPC, cereal, common and Rivian car-port paths, the build recipe, the lock, plus every repository module
+the replay, the plant and the build import, found by a static walk of their imports; the submodule commits; whether
+the identity files are clean), gcc version, toolchain and the sha256 of every file. The evaluator files
+(`oracle_metrics.py`, `oracle_report.py`) are hashed apart: they are not replay identity, and metrics record which
+evaluator scored the frames and under which replay identity, so re-evaluated frames never inherit eligibility
+silently. Every native run verifies the build record against the files, this interpreter and the checkout's full
+identity before any frame runs (a commit alone is never an identity), imports the binding from the directory and
+keeps the record in `run.native_solver`; a damaged build is refused, one from other code or a dirty checkout is
+native but diagnostic and says why.
 
 ```bash
 uv run --no-sync --with pytest==9.2.0 --with pycryptodome python -m tools.rivpilot.replay.planner_oracle \

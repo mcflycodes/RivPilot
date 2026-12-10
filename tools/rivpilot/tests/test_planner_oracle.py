@@ -5,6 +5,7 @@ the recorded-plan and synthetic-seam approximations and checks they say so; the 
 tools/rivpilot/acados/ and, on a host that built one, is loaded only from a --native-solver-dir.
 """
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -324,9 +325,14 @@ def test_closed_loop_crossing_an_established_lead_fails_and_an_invalid_scene_is_
     assert not hasattr(vehicle, "modelv2")
   finally:
     replay.close()
-  # a crossing anywhere fails the run's lead acceptance, whatever the baseline says; two in one frame count twice
+  # a crossing in a valid scene fails the run's lead acceptance, whatever the baseline says; two in one frame count twice;
+  # without position coordinates the scene is unknown and the crossing is reported, not judged
   rows = om.synthetic_rows(seconds=10., contract_mph=60., speed_mph=[(0., 60.)])
   rows[50]["lead_crossed"], rows[50]["lead_crossings"] = "True", 2
+  m = om.compute(rows, run={"route": "rows", "mode": "closed", "segments": [0]})
+  assert m["lead"]["crossings"] == 2 and m["lead"]["crossings_post_divergence"] == 2 and m["lead"]["status"] == om.INCONCLUSIVE
+  for r in rows:
+    r["x_sim"] = r["x_rec"] = 1000. + 26.8 * float(r["t"])
   m = om.compute(rows, run={"route": "rows", "mode": "closed", "segments": [0]})
   assert m["lead"]["crossings"] == 2 and m["lead"]["status"] == om.FAIL and m["acceptance"]["overall"] == om.FAIL
 
@@ -341,7 +347,7 @@ def test_partial_lead_evidence_is_inconclusive_and_a_seen_regression_still_fails
       r["lead"], r["lead_d"], r["lead_v"] = "False", 0., 0.
   lead = om.compute(lost, baseline=base, run=run)["lead"]
   assert lead["matched"] == 0 and lead["unmatched"] == 1 and lead["status"] == om.INCONCLUSIVE, lead["deltas"]
-  assert "observed on only" in lead["deltas"][0]["result"]
+  assert "evaluable lead on only 40 of 200" in lead["deltas"][0]["result"]
   # 8 s of frames missing from the window -> inconclusive, with the gap named
   missing = [r for r in _lead_rows() if not 7. <= float(r["t"]) < 15.]
   lead = om.compute(missing, baseline=base, run=run)["lead"]
@@ -351,6 +357,18 @@ def test_partial_lead_evidence_is_inconclusive_and_a_seen_regression_still_fails
   invalid[150]["lead_scene_invalid"] = "True"
   lead = om.compute(invalid, baseline=base, run=run)["lead"]
   assert lead["unmatched"] == 1 and lead["status"] == om.INCONCLUSIVE and "invalid-scene" in lead["deltas"][0]["result"]
+  # one frame of the encounter without the lead, or a lead flagged without finite geometry through the closest approach: inconclusive
+  one_missing = _lead_rows()
+  one_missing[200]["lead"] = "False"
+  lead = om.compute(one_missing, baseline=base, run=run)["lead"]
+  assert lead["matched"] == 0 and lead["status"] == om.INCONCLUSIVE and "evaluable lead on only 199 of 200" in lead["deltas"][0]["result"]
+  nan_tail = _lead_rows()
+  for r in nan_tail:
+    if float(r["t"]) >= 14.5:
+      r["lead_d"] = float("nan")
+  lead = om.compute(nan_tail, baseline=base, run=run)["lead"]
+  assert lead["matched"] == 0 and lead["status"] == om.INCONCLUSIVE and "closest-approach tail" in lead["deltas"][0]["result"]
+  assert "flagged without finite range or speed" in lead["deltas"][0]["result"]
   # partial evidence with a regression on the frames present still fails: a closer gap before the lead vanished
   worse = _lead_rows()
   for r in worse:
@@ -395,9 +413,9 @@ def test_rlog_round_trip_and_cli(tmp_path):
   assert po.main(["--realdata", str(realdata), "--out", str(out), "--mpc", "recorded", "--require-native", "synthetic"]) == 2
 
 
-def _lead_rows(brake: bool = True, lead_key: str = "lead", route: str = "rows") -> list[dict]:
+def _lead_rows(brake: bool = True, lead_key: str = "lead", route: str = "rows", **overrides) -> list[dict]:
   """20 s at 60 mph with a closing lead from 5 to 15 s (gap 80 -> 30 m, lead at 50 mph) and, if asked, braking from 6 s."""
-  rows = om.synthetic_rows(seconds=20., contract_mph=60., speed_mph=[(0., 60.)], route=route)
+  rows = om.synthetic_rows(seconds=20., contract_mph=60., speed_mph=[(0., 60.)], route=route, **overrides)
   for r in rows:
     t = float(r["t"])
     if 5. <= t < 15.:
@@ -523,9 +541,14 @@ def test_silent_deficits_are_measured_against_the_deadline():
   assert hidden_iv["unexplained_seconds"] == pytest.approx(3., abs=0.1) and hidden_iv["silent_seconds"] == pytest.approx(3., abs=0.1)
 
 
+def _identity(**over) -> dict:
+  """A source identity naming this checkout's replay tree (so synthetic records are not re-evaluations), clean."""
+  return {**om.evaluation_identity(), "clean": True, **over}
+
+
 def _good_run() -> dict:
   """A run whose evidence is eligible: production solver with verified provenance and a passing fidelity record, plans paired."""
-  identity = {"commit": "abc", "clean": True, "tree_hash": "T", "submodules": {}}
+  identity = _identity(commit="abc")
   return {"route": "rows", "mode": "open", "segments": [0], "solver": "native", "solver_is_approximation": False, "overrides": {},
           "personality": "recorded", "evidence": "lookup",
           "pairing": {"model_frames": 200, "paired": 200, "missing": 0, "duplicates": 0, "unpaired_plans": 0, "unstamped_plans": 0}, "counterfactual": None,
@@ -563,6 +586,10 @@ def test_acceptance_never_passes_without_evidence():
   assert not no_cf["evidence"]["eligible"] and "counterfactual" in no_cf["reasons"]["evidence"]
   crossed_rows = [dict(r) for r in rows]
   crossed_rows[100]["lead_crossed"], crossed_rows[100]["lead_crossings"] = "True", 1
+  crossed = om.compute(crossed_rows, run={**_good_run(), "mode": "closed", "counterfactual": {"lead_crossings": 1}})["acceptance"]
+  assert crossed["lead"] == om.INCONCLUSIVE  # closed loop without position coordinates: the scene is unknown, the crossing is not judged
+  for r in crossed_rows:
+    r["x_sim"] = r["x_rec"] = 1000. + 26.8 * float(r["t"])
   crossed = om.compute(crossed_rows, run={**_good_run(), "mode": "closed", "counterfactual": {"lead_crossings": 1}})["acceptance"]
   assert crossed["lead"] == om.FAIL and crossed["overall"] == om.FAIL  # a crossing in a valid scene is a failed lead encounter
   assert not om.compute(rows)["acceptance"]["evidence"]["eligible"]  # no run metadata at all
@@ -763,33 +790,41 @@ def test_native_solver_build_record_is_verified_before_use(tmp_path, monkeypatch
   (out / ns.BINDING).write_bytes(b"not an extension")
   for lib in ns.RUNTIME_LIBS:
     (out / ns.GENERATED / lib).write_bytes(lib.encode())
+  ident = _identity(commit="abc123")
   with pytest.raises(ns.NativeSolverError, match="build-info"):
-    ns.verify(out, commit="abc123")  # no record: not a build the oracle trusts
-  info = ns.write_build_info(out, commit="abc123")
+    ns.verify(out, ident)  # no record: not a build the oracle trusts
+  info = ns.write_build_info(out, identity=ident)
   assert set(info["files"]) == {ns.BINDING, *(f"{ns.GENERATED}/{lib}" for lib in ns.RUNTIME_LIBS)} and "gcc" in info["toolchain"]
-  rec = ns.verify(out, commit="abc123")
+  rec = ns.verify(out, ident)
   assert rec["verified"] and rec["commit_matches"] and rec["eligible"] and rec["source_commit"] == "abc123" and rec["problems"] == []
   assert rec["file_hashes"][ns.BINDING] == info["files"][ns.BINDING]["sha256"]
   # the code moved on: native but diagnostic, with the reason; a changed or missing file, or a foreign ABI, is refused
-  stale = ns.verify(out, commit="def456")
-  assert stale["verified"] and not stale["eligible"] and "built from abc123" in stale["problems"][0]
+  stale = ns.verify(out, {**ident, "commit": "def456", "tree_hash": "U"})
+  assert stale["verified"] and not stale["eligible"] and "abc123 vs def456" in stale["problems"][0] and "differ" in stale["problems"][0]
+  # a commit alone is no identity: the keyword is gone, and a record without a tree hash never qualifies
+  with pytest.raises(TypeError):
+    ns.verify(out, commit="abc123")
+  with pytest.raises(TypeError):
+    ns.install(out, commit="abc123")
+  bare = ns.verify(out, {"commit": "abc123", "clean": True, "tree_hash": None, "submodules": {}})
+  assert bare["verified"] and not bare["eligible"] and "commit alone" in bare["problems"][0]
   (out / ns.GENERATED / "libhpipm.so").write_bytes(b"changed")
   with pytest.raises(ns.NativeSolverError, match="sha256 mismatch"):
-    ns.verify(out, commit="abc123")
+    ns.verify(out, ident)
   (out / ns.GENERATED / "libhpipm.so").unlink()
   with pytest.raises(ns.NativeSolverError, match="missing"):
-    ns.verify(out, commit="abc123")
+    ns.verify(out, ident)
   (out / ns.GENERATED / "libhpipm.so").write_bytes(b"libhpipm.so")
-  ns.write_build_info(out, commit="abc123")
+  ns.write_build_info(out, identity=ident)
   m = json.loads((out / ns.BUILD_INFO).read_text())
   m["toolchain"]["ext_suffix"] = ".cpython-311-x86_64-linux-gnu.so"
   (out / ns.BUILD_INFO).write_text(json.dumps(m))
   with pytest.raises(ns.NativeSolverError, match="python ABI"):
-    ns.verify(out, commit="abc123")
+    ns.verify(out, ident)
   # an unloadable binding is refused at import, never approximated, and nothing is left installed
-  ns.write_build_info(out, commit="abc123")
+  ns.write_build_info(out, identity=ident)
   with pytest.raises(ns.NativeSolverError, match="import failed"):
-    ns.install(out, commit="abc123")
+    ns.install(out, ident)
   assert ns.RECORD is None
   # the directory and the build request are read from the command line or the environment before the planner is imported
   monkeypatch.setattr(ns.sys, "argv", ["planner_oracle", ns.DIR_ARG, str(out), ns.BUILD_ARG, "00000038"])
@@ -915,10 +950,34 @@ def test_native_provenance_binds_to_the_source_tree_not_only_head(tmp_path):
   assert not acc["evidence"]["eligible"] and "not verified" in acc["reasons"]["evidence"]
   acc = om.compute(rows, run={**_good_run(), "native_solver": None})["acceptance"]
   assert not acc["evidence"]["eligible"] and "provenance" in acc["reasons"]["evidence"]
+  # the identity covers the replay's import closure, not only the listed paths: an edit to an imported dependency
+  # outside them changes the tree hash, and the evaluator files are hashed apart (they are not replay identity)
+  files = ns.identity_files()
+  for dep in ("tools/rivpilot/tests/host_env.py", "openpilot/selfdrive/car/cruise.py", "openpilot/selfdrive/controls/lib/longcontrol.py",
+              "openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/long_mpc.py", "opendbc_repo/opendbc/car/rivian/carcontroller.py",
+              "opendbc_repo/opendbc/car/interfaces.py", "tools/rivpilot/sim/rivian_plant.py", "tools/rivpilot/replay/native_solver.py"):
+    assert dep in files, dep
+  (root / "tools/rivpilot/sim").mkdir()
+  (root / "tools/rivpilot/sim/plant.py").write_text("K = 1\n")
+  (root / "tools/rivpilot/replay/x.py").write_text("from tools.rivpilot.sim import plant\n")
+  (root / "tools/rivpilot/replay/oracle_metrics.py").write_text("E = 1\n")
+  subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+  subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "dep"], check=True)
+  roots = ("tools/rivpilot/replay/x.py",)
+  before = ns.source_identity(root, paths, roots)
+  assert before["clean"] and "tools/rivpilot/sim/plant.py" in ns.identity_files(root, paths, roots)
+  (root / "tools/rivpilot/sim/plant.py").write_text("K = 2\n")  # an imported dependency outside the listed paths
+  after = ns.source_identity(root, paths, roots)
+  assert not after["clean"] and after["tree_hash"] != before["tree_hash"] and after["evaluator_hash"] == before["evaluator_hash"]
+  assert not ns.verify(out, after)["eligible"]
+  (root / "tools/rivpilot/sim/plant.py").write_text("K = 1\n")
+  (root / "tools/rivpilot/replay/oracle_metrics.py").write_text("E = 2\n")  # the evaluator: not replay identity
+  evaluator_only = ns.source_identity(root, paths, roots)
+  assert evaluator_only["tree_hash"] == before["tree_hash"] and evaluator_only["evaluator_hash"] != before["evaluator_hash"]
 
 
 def test_fidelity_reference_is_bound_to_the_same_solver_code_and_config(tmp_path):
-  ident = {"commit": "abc", "clean": True, "tree_hash": "T", "submodules": {}}
+  ident = _identity(commit="abc")
   native = {"source_commit": "abc", "checkout_commit": "abc", "eligible": True, "verified": True, "source_identity": ident, "file_hashes": {"b": "1"}}
   good_run = {**_good_run(), "native_solver": native, "overrides": {}, "personality": "recorded", "evidence": "lookup", "mode": "open"}
 
@@ -974,6 +1033,7 @@ def test_lead_tail_loss_and_missing_guard_inputs_are_inconclusive():
       r["lead"] = "False"
   lead = om.compute(tail, baseline=base, run=run)["lead"]
   assert lead["unmatched"] == 1 and lead["status"] == om.INCONCLUSIVE and "closest-approach tail" in lead["deltas"][0]["result"]
+  assert om.lead_observed(tail[-1]) == "none" and om.lead_observed(steady[250]) == "observed" and om.lead_observed(_lead_rows()[150]) == "closing"
   # guard inputs missing on part of an active deficit: that time is neither silent nor explained, and the result is inconclusive
   rows = om.synthetic_rows(seconds=30., contract_mph=60., speed_mph=[(0., 60.), (10., 50.)])
   for r in rows:
@@ -1018,6 +1078,46 @@ def test_closed_loop_scene_validity_bounds_decide_what_is_judged():
   rows = closed_rows(None)
   rows[300]["lead_crossed"], rows[300]["lead_crossings"] = "True", 1
   assert om.compute(rows, baseline=base, run=run)["lead"]["status"] == om.FAIL
+  # the baseline's own scene counts: a baseline that diverged before the lead appeared leaves nothing to judge against,
+  # a valid candidate is then inconclusive, not a pass and not a fail (even 5 m closer to the lead)
+  diverged_base = om.compute(closed_rows(diverge_from_s=4.), run=run)
+  ep = diverged_base["lead"]["per_episode"][0]
+  assert ep["scene"] == "diverged" and ep["valid_until_t"] == pytest.approx(5.0, abs=0.1) and ep["max_position_divergence_m"] > 100.
+  for shift in (0., -5.):
+    against_diverged = om.compute(closed_rows(None, gap_shift=shift), baseline=diverged_base, run=run)["lead"]
+    assert against_diverged["status"] == om.INCONCLUSIVE and against_diverged["gap_worse"] == 0 and against_diverged["matched"] == 0
+    assert "baseline's own plant left the validity bounds" in against_diverged["deltas"][0]["result"]
+  # a baseline that diverged mid-encounter is judged on the prefix where both plants were comparable: no regression there is
+  # inconclusive (the closest approach lies after it), a regression there is still a fail
+  mid_base = om.compute(closed_rows(diverge_from_s=8.), run=run)
+  no_regression = om.compute(closed_rows(None), baseline=mid_base, run=run)["lead"]
+  assert no_regression["status"] == om.INCONCLUSIVE and "closest approach lies after" in no_regression["deltas"][0]["result"]
+  assert om.compute(closed_rows(None, gap_shift=-5.), baseline=mid_base, run=run)["lead"]["status"] == om.FAIL
+  # two valid scenes whose plants sit 3 m apart: the gap delta is confounded by drift, not a verdict either way
+  apart = closed_rows(None, gap_shift=-3.)
+  for r in apart:
+    r["x_sim"] = float(r["x_sim"]) + 3.
+  confounded = om.compute(apart, baseline=base, run=run)["lead"]
+  assert confounded["status"] == om.INCONCLUSIVE and confounded["gap_worse"] == 0 and "confounded" in confounded["deltas"][0]["result"]
+  assert confounded["deltas"][0]["history"]["max_position_m"] == pytest.approx(3., abs=0.1)
+  assert confounded["deltas"][0]["history"]["comparable_until_t"] == pytest.approx(5.0, abs=0.06)
+  # the brake onset carries the divergence on that frame, apart from the window maximum
+  onset = om.compute(closed_rows(diverge_from_s=8.), baseline=base, run=run)["lead"]["deltas"][0]["candidate"]
+  assert onset["position_divergence_at_onset_m"] == 0. and onset["max_position_divergence_m"] > 100.
+  # closed loop without position coordinates: the scene is unknown, never valid: inconclusive, throughout or part way
+  blind = closed_rows(None)
+  for r in blind:
+    r["x_sim"] = float("nan")
+  unknown = om.compute(blind, baseline=base, run=run)["lead"]
+  assert unknown["status"] == om.INCONCLUSIVE and unknown["matched"] == 0 and unknown["deltas"][0]["candidate"]["scene"] == "unknown"
+  assert "cannot be validated" in unknown["deltas"][0]["result"]
+  half_blind = closed_rows(None)
+  for r in half_blind:
+    if float(r["t"]) >= 10.:
+      r["x_rec"] = float("nan")
+  unknown = om.compute(half_blind, baseline=base, run=run)["lead"]
+  assert unknown["status"] == om.INCONCLUSIVE and unknown["deltas"][0]["candidate"]["valid_until_t"] == pytest.approx(10., abs=0.06)
+  assert om.compute(half_blind, baseline=base, run={**run, "mode": "open"})["lead"]["status"] != om.INCONCLUSIVE  # open loop: recorded geometry
 
 
 def test_report_series_and_labelled_misses(tmp_path):
@@ -1080,6 +1180,81 @@ def test_lead_relevance_rules_and_recovery_as_handled():
   track = om.compute(deficit, run={**_good_run(), "overrides": {"RivPilotCombinedSpeed": "1"}})["tracking"]
   assert track["status"] == om.NOT_APPLICABLE
   assert om.compute(deficit, run={**_good_run(), "overrides": {"RivPilotCombinedSpeed": "1"}, "mode": "closed"})["tracking"]["status"] == om.FAIL
+
+
+def _full_rows() -> list[dict]:
+  """40 s with everything the acceptance needs: Assist on at 60 mph, a closing lead with braking from 5 to 15 s, guard inputs,
+  plant coordinates on the recording, and a held autonomous stop from 30 s."""
+  rows = om.synthetic_rows(seconds=40., contract_mph=60., speed_mph=[(0., 60.), (30., 0.)], contract_state="fresh", sla_active="True")
+  for r in rows:
+    t = float(r["t"])
+    r["x_sim"] = r["x_rec"] = 1000. + 26.8 * min(t, 30.)
+    r["guard_base_target"] = r["contract_target"]
+    if 5. <= t < 15.:
+      r["lead"], r["lead_d"], r["lead_v"] = "True", 80. - 5. * (t - 5.), 50. / om.MPH
+      if t >= 6.:
+        r["a_target"] = -0.8
+    if t >= 30.:
+      r["contract_target"], r["v_target"], r["should_stop"], r["rec_should_stop"] = 0., 0., "True", "True"
+      r["guard_alert"] = "True"  # the stop under the 60 mph base target is announced by the guard: not silent
+  return rows
+
+
+def test_overall_pass_needs_tracking_judged_here():
+  closed = {**_good_run(), "mode": "closed", "counterfactual": {}}
+  base_open, base_closed = om.compute(_full_rows(), run=_good_run()), om.compute(_full_rows(), run=closed)
+  # the same evidence in closed loop with the configuration under test passes outright: every criterion judged here
+  m = om.compute(_full_rows(), baseline=base_closed, run={**closed, "overrides": {"RivPilotCombinedSpeed": "1"}})
+  assert m["acceptance"]["overall"] == om.PASS, m["acceptance"]
+  # in open loop with another configuration every other criterion passes, but the speed is the recording's: tracking is
+  # not applicable and the aggregate stays off pass, naming the closed-loop evidence it needs
+  m = om.compute(_full_rows(), baseline=base_open, run={**_good_run(), "overrides": {"RivPilotCombinedSpeed": "1"}})
+  a = m["acceptance"]
+  assert {a[k] for k in ("deficits", "lead", "stops", "contract", "lead_invariant")} == {om.PASS} and a["tracking"] == om.NOT_APPLICABLE
+  assert a["overall"] == om.INCONCLUSIVE and "closed-loop" in a["overall_reason"] and "tracking" in a["overall_reason"]
+
+
+def test_lead_invariant_and_evaluation_identity(tmp_path):
+  from tools.rivpilot.replay import oracle_report as orp
+  rows = _lead_rows()
+  inv = om.lead_invariant(rows)
+  assert inv["status"] == om.PASS and inv["active_lead_frames"] == 200 and inv["violations"] == 0
+  rows[150]["a_mpc"] = -1.5  # the lead MPC asked for more braking than was published
+  inv = om.lead_invariant(rows)
+  assert inv["status"] == om.FAIL and inv["violations"] == 1 and inv["worst"][0]["excess"] == pytest.approx(0.7, abs=1e-3)
+  assert om.compute(rows, run=_good_run())["acceptance"]["overall"] == om.FAIL
+  rows[150]["a_mpc"] = -3.6  # under the ACCEL_MIN clip: raised by the clip, counted apart, not a violation
+  inv = om.lead_invariant(rows)
+  assert inv["status"] == om.PASS and inv["clipped_at_accel_min"] == 1
+  rows[150]["a_mpc"] = float("nan")
+  assert om.lead_invariant(rows)["status"] == om.INCONCLUSIVE
+  assert om.lead_invariant(om.synthetic_rows(seconds=5., contract_mph=60., speed_mph=[(0., 60.)]))["status"] == om.INCONCLUSIVE
+  # frames from other replay code than the evaluator's checkout are a re-evaluation: eligible only with a verified reuse record
+  foreign = {**_good_run(), "native_solver": {**_good_run()["native_solver"], "source_identity": _identity(commit="abc", tree_hash="OTHER")}}
+  m = om.compute(_lead_rows(), run=foreign)
+  assert m["run"]["evaluation"]["reevaluated"] and not m["acceptance"]["evidence"]["eligible"]
+  assert "not inherited" in m["acceptance"]["reasons"]["evidence"]
+  assert om.compute(_lead_rows(), run={**foreign, "reuse": {"verified": True, "proof": "tree hashes equal"}})["acceptance"]["evidence"]["eligible"]
+  own = om.compute(_lead_rows(), run=_good_run())
+  assert not own["run"]["evaluation"]["reevaluated"] and own["run"]["evaluation"]["evaluator_hash"] == om.evaluator_hash()
+  # the report derives the identities from the records and flags a replay identity that is not its checkout's
+  now = om.evaluation_identity()
+  text = orp.render({("r", "build4"): own, ("r", "closed-build4"): m}, main_ref="m", head="h", now=now)
+  assert "r/closed-build4" in text and "replayed on other replay code" in text and "re-evaluated" in text
+  assert f"replay tree `{str(now['tree_hash'])[:12]}`" in text and "Structural lead invariant" in text
+  clean = orp.render({("r", "build4"): own}, main_ref="m", head="h", now=now)
+  assert "match this report's checkout" in clean and "WARNING" not in clean
+  stale_eval = {**own, "run": {**own["run"], "evaluation": {**own["run"]["evaluation"], "evaluator_hash": "old"}}}
+  assert "another evaluator" in orp.render({("r", "build4"): stale_eval}, now=now)
+  line = orp.lead_delta_line({"segment": 1, "seg_s": 2., "result": "gap worse", "gap_m": -10.1, "ttc_s": 13.1, "onset_s": 0.,
+                              "baseline": {"min_gap_m": 53.8, "min_headway_s": 1.5, "closure_mps": 2.7, "min_ttc_s": 19.9, "brake_onset_s": 0.,
+                                           "min_a_target": -0.54, "scene": "diverged", "max_position_divergence_m": 46., "max_speed_divergence_mph": 7.6},
+                              "candidate": {"min_gap_m": 43.7, "min_headway_s": 1.3, "closure_mps": 1.3, "min_ttc_s": 33., "brake_onset_s": 0.,
+                                            "min_a_target": -0.5, "scene": "valid", "position_divergence_at_onset_m": 0.4,
+                                            "speed_divergence_at_onset_mph": 0.1, "max_position_divergence_m": 6.8, "max_speed_divergence_mph": 1.8},
+                              "history": {"max_position_m": 46.4, "max_speed_mph": 7.7}})
+  assert "divergence at onset 0.40 m / 0.10 mph, maximum over the window 6.80 m / 1.80 mph" in line and "headway 1.50 s" in line
+  assert "baseline scene diverged, its maximum 46.0 m" in line and "plants apart by up to 46.4 m" in line
 
 
 def test_report_tracking_stretches_come_from_the_frames():

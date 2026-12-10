@@ -82,6 +82,7 @@ def test_native_assist_and_combined_against_the_contract(drive):
   assert lead["status"] == "pass" and lead["matched"] == 1 and lead["unmatched"] == 0, lead
   assert lead["gap_worse"] == 0 and lead["ttc_worse"] == 0 and lead["onset_later"] == 0 and lead["missing_braking"] == 0, lead
   assert metrics["acceptance"]["lead"] == "pass" and metrics["acceptance"]["deficits"] == "pass", metrics["acceptance"]
+  assert metrics["lead_invariant"]["status"] == "pass" and metrics["lead_invariant"]["violations"] == 0, metrics["lead_invariant"]
 
 
 def test_native_closed_loop_plant(drive):

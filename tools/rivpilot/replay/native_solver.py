@@ -58,51 +58,127 @@ def checkout_commit(root: Path = ROOT) -> str | None:
     return None
 
 
-# the paths whose contents decide what the solver and the replayed planner are: the record binds to their working-tree
-# contents (not only to HEAD), to the tracked-file cleanliness of the checkout and to the submodule commits
+# The paths whose contents decide what the solver and the replayed planner are: the data the planner reads (schemas,
+# the car port's DBC and values), the build recipe, the lock. Python code is covered by the import closure below.
 IDENTITY_PATHS = ("openpilot/selfdrive/controls", "openpilot/sunnypilot/selfdrive/controls", "openpilot/selfdrive/modeld/constants.py",
-                  "openpilot/cereal", "openpilot/common", "opendbc_repo/opendbc/car/rivian", "tools/rivpilot/acados/build.py",
-                  "tools/rivpilot/replay", "tools/rivpilot/sim", "uv.lock")
+                  "openpilot/cereal", "openpilot/common", "opendbc_repo/opendbc/car/rivian", "opendbc_repo/opendbc/dbc/rivian_primary_actuator.dbc",
+                  "tools/rivpilot/acados/build.py", "tools/rivpilot/replay", "tools/rivpilot/sim", "uv.lock")
+# the Python entry points of the replay and the build: every module they import inside the repository is identity too
+CLOSURE_ROOTS = ("tools/rivpilot/replay/planner_oracle.py", "tools/rivpilot/acados/build.py", "tools/rivpilot/sim/launch.py",
+                 "tools/rivpilot/sim/rivian_plant.py", "tools/rivpilot/tests/host_env.py")
+PACKAGE_DIRS = {"openpilot": "openpilot", "tools": "tools", "opendbc": "opendbc_repo/opendbc"}  # top-level package -> repo directory
+# the evaluator: the code that turns frames into metrics and a report. It is kept out of the replay identity so that
+# re-evaluating stored frames with a newer evaluator can be recorded as such, never silently inherit eligibility
+EVALUATOR_FILES = ("tools/rivpilot/replay/oracle_metrics.py", "tools/rivpilot/replay/oracle_report.py")
 
 
-def source_identity(root: Path = ROOT, paths: tuple[str, ...] = IDENTITY_PATHS) -> dict:
-  """What the source tree is: HEAD, whether tracked files are clean, the submodule commits, and a hash over the
-  working-tree contents of the identity paths (so an edit without a commit changes it)."""
-  commit = checkout_commit(root)
+def _module_candidates(name: str) -> list[str]:
+  parts = name.split(".")
+  if parts[0] not in PACKAGE_DIRS:
+    return []
+  base = PACKAGE_DIRS[parts[0]]
+  rel = "/".join([base, *parts[1:]]) if len(parts) > 1 else base
+  out = [rel + ".py", rel + "/__init__.py"]
+  for i in range(1, len(parts)):  # package __init__ files along the way
+    out.append("/".join([base, *parts[1:i]]) + "/__init__.py" if i > 1 else base + "/__init__.py")
+  return out
+
+
+def import_closure(root: Path = ROOT, roots: tuple[str, ...] = CLOSURE_ROOTS) -> list[str]:
+  """Every repository Python file reachable from the entry points through static imports (a breadth-first walk of
+  `import a.b` and `from a.b import c` statements), repo-relative, sorted. Modules outside the repository are not
+  identity (they are pinned by uv.lock)."""
+  import ast
+  seen: set[str] = set()
+  queue = [r for r in roots if (root / r).is_file()]
+  while queue:
+    rel = queue.pop()
+    if rel in seen:
+      continue
+    seen.add(rel)
+    try:
+      tree = ast.parse((root / rel).read_text(), filename=rel)
+    except (SyntaxError, UnicodeDecodeError, OSError):
+      continue
+    names: list[str] = []
+    for node in ast.walk(tree):
+      if isinstance(node, ast.Import):
+        names += [alias.name for alias in node.names]
+      elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+        names.append(node.module)
+        names += [f"{node.module}.{alias.name}" for alias in node.names]
+    for name in names:
+      for cand in _module_candidates(name):
+        if (root / cand).is_file() and cand not in seen:
+          queue.append(cand)
+  return sorted(seen)
+
+
+def identity_files(root: Path = ROOT, paths: tuple[str, ...] = IDENTITY_PATHS, roots: tuple[str, ...] = CLOSURE_ROOTS) -> list[str]:
+  """The tracked files under the identity paths plus the import closure, sorted and unique. Without git (a copied
+  tree) the files on disk under the paths stand in, so the identity is still a hash of the code, only unbound from a
+  commit."""
   try:
-    status = subprocess.check_output(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no", "--", *paths], text=True)
-    files = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z", "--", *paths], text=True).split("\0")
+    tracked = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z", "--", *paths], text=True).split("\0")
+  except (OSError, subprocess.CalledProcessError):
+    tracked = []
+    for rel in paths:
+      p = root / rel
+      if p.is_file():
+        tracked.append(rel)
+      elif p.is_dir():
+        tracked += [str(f.relative_to(root)) for f in p.rglob("*") if f.is_file() and "__pycache__" not in f.parts and f.suffix != ".pyc"]
+  return sorted({f for f in tracked if f} | set(import_closure(root, roots)))
+
+
+def source_identity(root: Path = ROOT, paths: tuple[str, ...] = IDENTITY_PATHS, roots: tuple[str, ...] = CLOSURE_ROOTS) -> dict:
+  """What the source tree is: HEAD, whether the identity files are clean, the submodule commits, a hash over the
+  working-tree contents of the replay identity files (the identity paths plus the import closure, minus the
+  evaluator), and a separate hash of the evaluator files."""
+  commit = checkout_commit(root)
+  files = identity_files(root, paths, roots)
+  try:
+    status = subprocess.check_output(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no", "--", *paths, *files], text=True)
     submodules = subprocess.check_output(["git", "-C", str(root), "submodule", "status", "--recursive"], text=True)
   except (OSError, subprocess.CalledProcessError):
-    return {"commit": commit, "clean": False, "tree_hash": None, "submodules": {}, "files": 0, "problem": "not a git checkout"}
-  h = hashlib.sha256()
+    status, submodules = None, ""
+  h, he = hashlib.sha256(), hashlib.sha256()
   count = 0
-  for rel in sorted(f for f in files if f):
+  for rel in files:
     path = root / rel
     if not path.is_file():
       continue  # a deleted tracked file is already a dirty status
+    target = he if rel in EVALUATOR_FILES else h
     count += 1
-    h.update(rel.encode() + b"\0")
-    h.update(_sha256(path).encode() + b"\0")
+    target.update(rel.encode() + b"\0")
+    target.update(_sha256(path).encode() + b"\0")
   subs = {}
   for line in submodules.splitlines():
     parts = line.strip().lstrip("+-U").split()
     if len(parts) >= 2:
       subs[parts[1]] = ("absent " if line.startswith("-") else "") + parts[0]  # an uninitialised submodule is recorded, not dirt
-  # dirty: a tracked identity file changed, or a submodule checked out at another commit ("+") or in conflict ("U")
-  clean = status.strip() == "" and not any(line.startswith(("+", "U")) for line in submodules.splitlines())
-  return {"commit": commit, "clean": clean, "tree_hash": h.hexdigest(), "submodules": subs, "files": count, "dirty": status.strip().splitlines()[:20]}
+  # dirty: a tracked identity file changed, or a submodule checked out at another commit ("+") or in conflict ("U");
+  # without git the cleanliness is unknown, so the identity never qualifies a build as eligible
+  clean = status is not None and status.strip() == "" and not any(line.startswith(("+", "U")) for line in submodules.splitlines())
+  out = {"commit": commit, "clean": clean, "tree_hash": h.hexdigest(), "evaluator_hash": he.hexdigest(), "submodules": subs, "files": count,
+         "dirty": (status or "").strip().splitlines()[:20]}
+  if status is None:
+    out["problem"] = "not a git checkout: the identity is a hash of the code on disk, unbound from a commit"
+  return out
 
 
 def identity_matches(a: dict | None, b: dict | None) -> tuple[bool, list[str]]:
-  """Whether two source identities name the same code, with the reasons when they do not."""
+  """Whether two source identities name the same replay code, with the reasons when they do not. A full identity
+  (with a tree hash) is required on both sides: a commit alone never matches."""
   problems = []
   if not a or not b:
     return False, ["no source identity"]
+  if not a.get("tree_hash") or not b.get("tree_hash"):
+    return False, ["source identity without a tree hash (a commit alone is not an identity)"]
   if a.get("commit") != b.get("commit"):
     problems.append(f"commit {str(a.get('commit'))[:9]} vs {str(b.get('commit'))[:9]}")
-  if a.get("tree_hash") != b.get("tree_hash") or not a.get("tree_hash"):
-    problems.append("source tree contents differ (or are unhashed)")
+  if a.get("tree_hash") != b.get("tree_hash"):
+    problems.append("replay source contents differ")
   if a.get("submodules") != b.get("submodules"):
     problems.append("submodule commits differ")
   if not a.get("clean") or not b.get("clean"):
@@ -144,7 +220,7 @@ def write_build_info(directory: Path, commit: str | None = None, identity: dict 
   identity = identity if identity is not None else source_identity()
   if commit is not None:
     identity = {**identity, "commit": commit}
-  info = {"format": 2, "source_commit": identity.get("commit"), "source_identity": identity, "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+  info = {"format": 3, "source_commit": identity.get("commit"), "source_identity": identity, "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
           "toolchain": toolchain(), "files": {rel: {"sha256": _sha256(path), "bytes": path.stat().st_size} for rel, path in layout(directory)}}
   (directory / BUILD_INFO).write_text(json.dumps(info, indent=1) + "\n")
   return info
@@ -170,10 +246,10 @@ def build(directory: Path, commit: str | None = None, mpc: Path = MPC) -> dict:
   return write_build_info(directory, commit, identity)
 
 
-def verify(directory: Path, commit: str | None = None, identity: dict | None = None) -> dict:
+def verify(directory: Path, identity: dict | None = None) -> dict:
   """The build record in `directory` against its files, this interpreter and the source tree. Raises on a missing or
-  damaged build; a build from other code, or any uncommitted change in the identity paths now, verifies but is not
-  eligible. `identity` defaults to the checkout's source_identity() (`commit` alone keeps old callers working)."""
+  damaged build; a build from other code, or any uncommitted change in the identity files now, verifies but is not
+  eligible. `identity` is the current source identity (a full one, with a tree hash; default: the checkout's own)."""
   directory = Path(directory)
   info_path = directory / BUILD_INFO
   if not info_path.is_file():
@@ -199,16 +275,11 @@ def verify(directory: Path, commit: str | None = None, identity: dict | None = N
   if problems:
     raise NativeSolverError(f"{directory}: " + "; ".join(problems))
   if identity is None:
-    identity = source_identity() if commit is None else {"commit": commit, "clean": True, "tree_hash": None, "submodules": {}}
+    identity = source_identity()
   built_identity = info.get("source_identity") or {"commit": info.get("source_commit"), "clean": False, "tree_hash": None, "submodules": {}}
-  if commit is not None and identity.get("tree_hash") is None:  # a bare commit comparison, for callers that only know the commit
-    matches = bool(commit) and built_identity.get("commit") == commit
-    problems = ([] if matches else
-                [f"built from {str(built_identity.get('commit'))[:9]}, the code under replay is {str(commit)[:9]} (rebuild with {BUILD_ARG})"])
-  else:
-    matches, problems = identity_matches(built_identity, identity)
-    if not matches:
-      problems = [f"the build does not match the code under replay: {'; '.join(problems)} (rebuild from a clean checkout with {BUILD_ARG})"]
+  matches, problems = identity_matches(built_identity, identity)
+  if not matches:
+    problems = [f"the build does not match the code under replay: {'; '.join(problems)} (rebuild from a clean checkout with {BUILD_ARG})"]
   record = {"dir": str(directory), "source_commit": built_identity.get("commit"), "checkout_commit": identity.get("commit"),
             "source_identity": built_identity, "checkout_identity": identity, "commit_matches": built_identity.get("commit") == identity.get("commit"),
             "identity_matches": matches, "gcc": tool.get("gcc"), "built_at": info.get("built_at"), "toolchain": tool,
@@ -217,10 +288,11 @@ def verify(directory: Path, commit: str | None = None, identity: dict | None = N
   return record
 
 
-def install(directory: Path, commit: str | None = None) -> dict:
-  """verify() then import the binding from the directory under the planner's module name."""
+def install(directory: Path, identity: dict | None = None) -> dict:
+  """verify() against the current source identity, then import the binding from the directory under the planner's
+  module name."""
   global RECORD
-  record = verify(directory, commit)
+  record = verify(directory, identity)
   binding = Path(directory) / BINDING
   if MODULE in sys.modules and not str(getattr(sys.modules[MODULE], "__file__", "")).endswith(".so"):
     del sys.modules[MODULE]

@@ -130,6 +130,32 @@ def stretches_table(frames_by_run: dict[tuple[str, str], list[dict]]) -> str:
   return "\n".join(lines) if len(lines) > 2 else "no off-band stretch in any closed-loop run"
 
 
+def lead_delta_line(d: dict) -> str:
+  """One judged encounter: the verdict, then both sides' absolute figures (minimum gap, time headway, closure speed,
+  minimum TTC, brake onset, peak braking) next to the deltas, and the plant's divergence at the brake onset and its
+  maximum over the window, each labelled as such."""
+  b, c = d.get("baseline_judged_span") or d.get("baseline") or {}, d.get("candidate") or {}
+  base = d.get("baseline") or {}
+  def side(x):
+    return (f"min gap {_fmt(x.get('min_gap_m'))} m, headway {_fmt(x.get('min_headway_s'))} s, closure {_fmt(x.get('closure_mps'))} m/s, "
+            + f"min TTC {_fmt(x.get('min_ttc_s'))} s, onset {_fmt(x.get('brake_onset_s'))} s, peak braking {_fmt(x.get('min_a_target'))} m/s^2")
+  out = (f"segment {d['segment']} at {d['seg_s']} s: {d['result']}; deltas gap {_fmt(d.get('gap_m'))} m, TTC {_fmt(d.get('ttc_s'))} s, "
+         + f"onset {_fmt(d.get('onset_s'))} s; baseline [{side(b)}]; this run [{side(c)}]")
+  if c.get("scene") in ("valid", "diverged", "unknown"):
+    out += (f"; divergence at onset {_fmt(c.get('position_divergence_at_onset_m'))} m / {_fmt(c.get('speed_divergence_at_onset_mph'))} mph, "
+            + f"maximum over the window {_fmt(c.get('max_position_divergence_m'))} m / {_fmt(c.get('max_speed_divergence_mph'))} mph "
+            + f"(scene {c.get('scene')}); baseline scene {base.get('scene')}, its maximum {_fmt(base.get('max_position_divergence_m'))} m / "
+            + f"{_fmt(base.get('max_speed_divergence_mph'))} mph")
+    h = d.get("history") or {}
+    if h:
+      out += f"; plants apart by up to {_fmt(h.get('max_position_m'))} m / {_fmt(h.get('max_speed_mph'))} mph over the judged span"
+  else:
+    out += "; recorded geometry"
+  if d.get("coverage"):
+    out += f"; coverage: {d['coverage']}"
+  return out
+
+
 def _fmt(value) -> str:
   if value is None:
     return "-"
@@ -138,16 +164,102 @@ def _fmt(value) -> str:
   return str(value)
 
 
-def render(runs: dict[tuple[str, str], dict], main_ref: str = "", head: str = "", windows: str = "", notes: str = "", stretches: str = "") -> str:
-  """The report. `windows` and `stretches` are pre-rendered tables from the runs' frames, `notes` private context prose placed verbatim."""
+def identities(runs: dict[tuple[str, str], dict], now: dict | None) -> dict:
+  """The identities behind the evidence, derived from the records: the replay code and solver build each run's
+  frames came from, the fidelity reference each cites, the evaluator that scored the frames, and the checkout this
+  report is generated in; with every run whose replay or evaluator identity is not the report's."""
+  replay, evaluators, fidelity, build_dirs = {}, {}, {}, {}
+  mismatched_replay, mismatched_evaluator, reevaluated = [], [], []
+  now = now or {}
+  for (route, cfg), m in sorted(runs.items()):
+    run = m.get("run") or {}
+    native = run.get("native_solver") or {}
+    ident = native.get("source_identity") or {}
+    key = (str(ident.get("commit"))[:9], str(ident.get("tree_hash"))[:12]) if ident else ("-", "-")
+    replay.setdefault(key, []).append(f"{route}/{cfg}")
+    if native.get("file_hashes"):
+      build_dirs.setdefault(str(native["file_hashes"].get("acados_ocp_solver_pyx.so"))[:12], []).append(f"{route}/{cfg}")
+    fid = native.get("fidelity") or {}
+    ref = (fid.get("reference") or {}).get("source_identity") or {}
+    if fid:
+      fidelity.setdefault((str(ref.get("commit"))[:9] if ref else "-", str(fid.get("from") or "own run")), []).append(f"{route}/{cfg}")
+    ev = run.get("evaluation") or {}
+    evaluators.setdefault(str(ev.get("evaluator_hash"))[:12], []).append(f"{route}/{cfg}")
+    if now.get("tree_hash") and ident.get("tree_hash") != now.get("tree_hash"):
+      mismatched_replay.append(f"{route}/{cfg}")
+    if now.get("evaluator_hash") and ev.get("evaluator_hash") != now.get("evaluator_hash"):
+      mismatched_evaluator.append(f"{route}/{cfg}")
+    if ev.get("reevaluated"):
+      reevaluated.append(f"{route}/{cfg}")
+  return {"replay": replay, "builds": build_dirs, "fidelity": fidelity, "evaluators": evaluators, "now": now,
+          "mismatched_replay": mismatched_replay, "mismatched_evaluator": mismatched_evaluator, "reevaluated": reevaluated}
+
+
+def identity_section(ids: dict) -> list[str]:
+  now = ids["now"]
+  L = ["## Identities (derived from the run records)", ""]
+  L.append(f"- Report generated in checkout `{str(now.get('commit'))[:9]}` (replay tree `{str(now.get('tree_hash'))[:12]}`, evaluator "
+           + f"`{str(now.get('evaluator_hash'))[:12]}`, {'clean' if now.get('clean') else 'DIRTY'})." if now else "- Report checkout identity: not recorded.")
+  for key, members in sorted(ids["replay"].items()):
+    L.append(f"- Frames replayed on commit `{key[0]}`, replay tree `{key[1]}` (solver built from the same identity when verified): "
+             + f"{len(members)} run(s).")
+  for key, members in sorted(ids["builds"].items()):
+    L.append(f"- Solver binding sha256 `{key}`: {len(members)} run(s).")
+  for key, members in sorted(ids["fidelity"].items()):
+    L.append(f"- Fidelity reference replayed on commit `{key[0]}` from `{key[1]}`: {len(members)} run(s).")
+  for key, members in sorted(ids["evaluators"].items()):
+    L.append(f"- Evaluated by evaluator `{key}`: {len(members)} run(s).")
+  if ids["mismatched_replay"]:
+    L.append(f"- **WARNING: {len(ids['mismatched_replay'])} run(s) were replayed on other replay code than this report's checkout**: "
+             + ", ".join(ids["mismatched_replay"]) + ". Their eligibility stands only as recorded at replay time.")
+  if ids["reevaluated"]:
+    L.append(f"- **WARNING: {len(ids['reevaluated'])} run(s) were re-evaluated under other replay code than their frames came from** "
+             + "(eligibility not inherited unless a verified reuse record is present): " + ", ".join(ids["reevaluated"]) + ".")
+  if ids["mismatched_evaluator"]:
+    L.append(f"- **WARNING: {len(ids['mismatched_evaluator'])} run(s) were scored by another evaluator than this checkout's** "
+             + "(regenerate the metrics): " + ", ".join(ids["mismatched_evaluator"]) + ".")
+  if now and not (ids["mismatched_replay"] or ids["reevaluated"] or ids["mismatched_evaluator"]):
+    L.append("- Every run's replay identity and evaluator match this report's checkout.")
+  return L
+
+
+def lead_invariant_section(runs: dict[tuple[str, str], dict]) -> list[str]:
+  L = ["## Structural lead invariant (aTarget <= lead MPC candidate on every active lead frame)", "",
+       "| route | config | mode | lead frames | active lead frames | checked | violations | clipped at ACCEL_MIN | status | worst |",
+       "|---|---|---|---|---|---|---|---|---|---|"]
+  for (route, cfg), m in sorted(runs.items()):
+    inv = m.get("lead_invariant")
+    if not inv:
+      L.append(f"| {route} | {cfg} | {m['run'].get('mode')} | - | - | - | - | - | not computed | - |")
+      continue
+    worst = inv["worst"][0] if inv.get("worst") else None
+    worst_s = (f"seg {worst['segment']} at {worst['seg_s']} s: aTarget {worst['a_target']} vs MPC {worst['a_mpc']} (+{worst['excess']})"
+               if worst else "-")
+    L.append(f"| {route} | {cfg} | {m['run'].get('mode')} | {inv['lead_frames']} | {inv['active_lead_frames']} | {inv['checked_frames']} | "
+             + f"{inv['violations']} | {inv['clipped_at_accel_min']} | {inv['status']} | {worst_s} |")
+  L.append("")
+  L.append(f"Tolerance {om.LEAD_INVARIANT_TOL} m/s^2. The code audit of every path that sets the published aTarget is in the notes.")
+  return L
+
+
+def render(runs: dict[tuple[str, str], dict], main_ref: str = "", head: str = "", windows: str = "", notes: str = "", stretches: str = "",
+           now: dict | None = None) -> str:
+  """The report. `windows` and `stretches` are pre-rendered tables from the runs' frames, `notes` private context prose placed
+  verbatim, `now` the report checkout's source identity (the replay and evaluator identities are derived from the records)."""
   L: list[str] = []
   w = L.append
+  ids = identities(runs, now)
   w("# Planner replay oracle: acceptance replays")
   w("")
-  w(f"Generated from {len(runs)} runs' metrics.json by oracle_report.py; code head `{head}`, main `{main_ref}`.")
+  w(f"Generated from {len(runs)} runs' metrics.json by oracle_report.py; main `{main_ref}`; report checkout `{str((now or {}).get('commit') or head)[:9]}`"
+    + " (the replay, solver and evaluator identities below come from the run records, not from this label).")
+  w("")
+  L.extend(identity_section(ids))
   if notes:
     w("")
     w(notes.strip())
+  w("")
+  L.extend(lead_invariant_section(runs))
   w("")
   w("## Acceptance matrix")
   w("")
@@ -223,10 +335,7 @@ def render(runs: dict[tuple[str, str], dict], main_ref: str = "", head: str = ""
       w(f"- lead: {a['reasons']['lead']}")
       bad = [d for d in m["lead"].get("deltas", []) if d.get("result") not in ("ok", None) and not str(d.get("result", "")).startswith("unmatched")]
       for d in bad:
-        cand = d.get("candidate") or {}
-        diverged = cand.get("max_position_divergence_m")
-        where = f"judged after a position divergence of {diverged} m" if diverged else "judged on the recorded geometry"
-        w(f"  - segment {d['segment']} at {d['seg_s']} s: {d['result']}; baseline {d.get('baseline')}; candidate {cand}; {where}")
+        w("  - " + lead_delta_line(d))
     if a.get("stops") == FAIL:
       w(f"- stops: {a['reasons']['stops']}")
       stops = m["stops"].get("recorded_stops", [])
@@ -295,9 +404,16 @@ def render(runs: dict[tuple[str, str], dict], main_ref: str = "", head: str = ""
   w("Each run replays the recorded drive through the production longitudinal stack (planner_oracle.py) and is judged by oracle_metrics.py: " +
     "deficits (contiguous unexplained time without a guard announcement, 5 s deadline), tracking (settled, healthy, no-reason frames within " +
     "+/-1 mph), lead safety (one to one on the baseline's episode log times, complete coverage required), stops (recorded held stops and " +
-    "labelled controls), contract (Assist-on targets against min(selection, limit + offset, ceiling)); a run is acceptance evidence only " +
-    "with the production solver, its recorded plans paired and, closed loop, no crossed lead; otherwise its figures are diagnostic. Open-loop " +
-    "gaps and TTCs are recorded geometry; closed-loop model outputs are the recorded frames (counterfactual).")
+    "labelled controls), contract (Assist-on targets against min(selection, limit + offset, ceiling)), the structural lead invariant " +
+    "(aTarget never above the lead MPC candidate on an active lead frame); a run is acceptance evidence only with the production solver " +
+    "(verified provenance bound to the replay source tree, a passing fidelity reference), its recorded plans paired and its frames evaluated " +
+    "under the replay code that produced them; otherwise its figures are diagnostic. An overall pass also needs the tracking criterion " +
+    "judged here (open-loop runs of another configuration carry the recording's speed, so their tracking is not applicable and the overall " +
+    "verdict is at best inconclusive). Closed loop: a crossing in a valid scene with the run in charge FAILS; one after the plant left the " +
+    "validity bounds (15 m, 5 mph, half the recorded gap), with the scene unknown, or with the driver in control is INCONCLUSIVE; a lead " +
+    "comparison needs both the baseline's and this run's scenes valid over the judged span and the two plants within 1 m / 1 mph of each " +
+    "other, else it is confounded and INCONCLUSIVE. Open-loop gaps and TTCs are recorded geometry; closed-loop model outputs are the " +
+    "recorded frames (counterfactual).")
   return "\n".join(L) + "\n"
 
 
@@ -330,7 +446,8 @@ def main(argv=None) -> int:
         with (args.out_dir / route / cfg / route / "frames.csv").open(newline="") as f:
           frames[(route, cfg)] = list(csv.DictReader(f))
     stretches = stretches_table(frames)
-  args.report.write_text(render(runs, main_ref=args.main, head=args.head, windows=windows, notes=notes, stretches=stretches))
+  args.report.write_text(render(runs, main_ref=args.main, head=args.head, windows=windows, notes=notes, stretches=stretches,
+                                now=om.evaluation_identity()))
   print(f"{args.report}: {len(runs)} runs", file=sys.stderr)
   return 0
 
