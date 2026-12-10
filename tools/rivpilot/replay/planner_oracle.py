@@ -35,8 +35,9 @@ MPC
   auto       native when importable, else recorded (open) / synthetic (closed). The chosen solver and whether
              it is an approximation are written to every output; --require-native refuses to run without it.
 
-Outputs per run (OUT/<run>/): frames.csv (one row per model frame: targets, every acceleration candidate,
-selection, SLA/combined state, recorded values), metrics.json and report.md (the acceptance figures: tracking
+Outputs per run (OUT/<run>/): frames.csv (one row per model frame: targets, every acceleration candidate with the
+planner's final-limiter winner/limiter, the speed guard's state/alert/reasons, SLA/combined state, recorded
+values), metrics.json and report.md (the acceptance figures: tracking
 error against the build-4 contract target, every >3 mph deficit lasting >5 s with its evidence-backed reason or
 none, stops at labelled controls, lead TTC/gap/brake onset against a baseline run). No coordinates are written.
 
@@ -307,6 +308,17 @@ class Frame:
   x_sim: float = float("nan")
   x_rec: float = float("nan")
   resynced: bool = False
+  # the planner's own explanation of the final acceleration (final_limiter) and the no-silent-slowdown guard
+  a_curve_cand: float = float("nan")
+  winner: str = ""
+  limiter: str = ""
+  model_authority: str = ""
+  guard_state: str = ""
+  guard_alert: bool = False
+  guard_uncertain_stop: bool = False
+  guard_recovery: bool = False
+  guard_reasons: str = ""
+  guard_deficit_s: float = 0.
 
 
 def _segments(realdata: Path, route: str, window: tuple[int, int] | None) -> dict[int, Path]:
@@ -530,7 +542,6 @@ class Replay:
     self.pm = Publisher()
     self.contract = ContractTracker(int(self.settings["SpeedLimitMode"]) == SlaMode.assist, int(self.settings["SpeedLimitOffsetType"]),
                                     float(self.settings["SpeedLimitValueOffset"]), bool(self.settings["IsMetric"]), self.gps_service)
-    self.candidates: list = []
     self.curve_offset = 0.
     self.frames: list[Frame] = []
     self.vehicle = ClosedLoopVehicle(self.cp, self.cp_sp, config.plant) if config.mode == "closed" else None
@@ -542,18 +553,10 @@ class Replay:
     self._instrument()
 
   def _instrument(self):
-    """Observation hooks only: the planner's code is unchanged. `min` over the candidate list records every acceleration
-    candidate; the SP planner's shadow hand-off records every speed-target candidate."""
+    """Observation hooks only: the planner's code is unchanged. The SP planner's shadow hand-off records every
+    speed-target candidate; the acceleration candidates come from the planner's own final-limiter explanation."""
     import importlib
-    module = self.planner_module
     self.targets: dict[str, float] = {}
-    builtin_min = min
-
-    def observed_min(*args, **kwargs):
-      if len(args) == 1 and isinstance(args[0], list) and "key" in kwargs and args[0] and isinstance(args[0][0], tuple) and len(args[0][0]) == 3:
-        self.candidates = list(args[0])
-      return builtin_min(*args, **kwargs)
-    module.min = observed_min
     sp_module = importlib.import_module("openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner")
     original_arbitrate = sp_module.shadow.arbitrate
     self._restore_arbitrate = (sp_module.shadow, original_arbitrate)
@@ -583,8 +586,6 @@ class Replay:
     self.planner._update_curve_speed = lambda: keep_hook(self.planner)
 
   def close(self):
-    if self.planner_module.__dict__.get("min") is not None:
-      del self.planner_module.min
     shadow_module, original = self._restore_arbitrate
     shadow_module.arbitrate = original
     if self._previous_prefix is None:
@@ -645,7 +646,6 @@ class Replay:
     cs, ctrl, md, radar = sm["carState"], sm["controlsState"], sm["modelV2"], sm["radarState"]
     if self.solver == "recorded":
       p.mpc.feed(self._recorded_plan)
-    self.candidates = []
     p.update(sm)
     p.publish(sm, self.pm)
     plan = self.pm.messages["longitudinalPlan"]
@@ -658,15 +658,12 @@ class Replay:
     forced = bool(ctrl.forceDecel)
     driver_choice = self._driver_speed_choice(sm)
     contract, contract_state = self.contract.update(sm, t, selection if math.isfinite(selection) else 0., engaged, forced)
-    cands = list(self.candidates)
-    a_mpc = float(cands[0][0]) if cands else float("nan")
-    a_cruise = float(cands[1][0]) if len(cands) > 1 else float("nan")
-    # after mpc and cruise the planner appends, in this order: the lead guard bound, the lead brake bound (only without
-    # the guard), the model's request (while it controls the speed) and the held stop
-    tail = cands[2:]
-    a_lead = float(tail.pop(0)[0]) if tail and (p.combined_lead_guard_remaining > 1e-6 or p.combined_lead_brake_remaining > 1e-6) else float("nan")
-    a_e2e = float(tail.pop(0)[0]) if tail and p.model_controls_speed else float("nan")
-    a_hold = float(tail.pop(0)[0]) if tail and p.hold_stop else float("nan")
+    limiter = p.final_limiter  # device-patch speed-guard: every candidate the planner chose between, by kind
+    cands = {c.kind: float(c.accel) for c in limiter.candidates}
+    nan = float("nan")
+    a_mpc, a_cruise, a_e2e, a_hold = cands.get("mpc", nan), cands.get("cruise", nan), cands.get("model", nan), cands.get("holdStop", nan)
+    a_lead = cands.get("leadGuard", cands.get("leadBrake", nan))
+    guard = p.guard
     targets = self.targets
     lead = radar.leadOne
     fresh = p.fresh_limit
@@ -711,6 +708,10 @@ class Replay:
       rec_target_source=_sp_source_name(rec_sp.longitudinalPlanSource) if rec_sp is not None else "",
       rec_sla_state=str(rec_sp.speedLimit.assist.state) if rec_sp is not None else "",
       rec_fcw=bool(rec_plan.fcw) if rec_plan is not None else False, events=events, driver_button=driver_choice,
+      a_curve_cand=cands.get("curve", nan), winner=str(limiter.winner), limiter=str(limiter.limiter), model_authority=str(limiter.model_authority),
+      guard_state=str(getattr(guard.state, "value", guard.state)), guard_alert=bool(guard.alert), guard_uncertain_stop=bool(guard.uncertain_stop),
+      guard_recovery=bool(guard.recovery), guard_reasons=",".join(str(getattr(r, "value", r)) for r in guard.reasons),
+      guard_deficit_s=float(guard.deficit_s),
     )
     if self.vehicle is not None:
       frame.can_accel = self.vehicle.last_can

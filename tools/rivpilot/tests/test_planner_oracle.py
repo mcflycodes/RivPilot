@@ -80,6 +80,11 @@ def test_quiet_slowdown_is_an_unexplained_deficit(tmp_path):
   assert float(sample["a_e2e"]) == pytest.approx(-0.2, abs=1e-6)  # the plan slows, so no accel-boost bias
   assert float(sample["a_target"]) == pytest.approx(float(sample["a_e2e"]), abs=1e-6)
   assert float(sample["a_cruise"]) > float(sample["a_target"]) and float(sample["a_mpc"]) > float(sample["a_target"])
+  assert sample["winner"] == "model" and sample["limiter"] == "none"
+  # the planner's own no-silent-slowdown guard (PR #47) sees the same quiet deficit and alerts; the row carries it
+  alerted = [r for r in quiet if r["guard_alert"] == "True"]
+  assert alerted and float(alerted[0]["t"]) - float(quiet[0]["t"]) >= om.DEFICIT_S - 0.1, (len(alerted), alerted[:1])
+  assert all("none" not in r["guard_reasons"].split(",") or r["guard_reasons"] == "" for r in alerted)
 
 
 def test_lead_and_recovery_are_evidence_backed(warning):
