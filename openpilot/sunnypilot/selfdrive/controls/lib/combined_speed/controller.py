@@ -278,6 +278,7 @@ class CombinedSpeedControl:
     self.acceleration_allowed = False
     self.evidence = self.map.evidence()
     self._refusal_logged = False
+    self.inputs: ArbiterInputs | None = None  # this frame's arbiter inputs (the speed guard reads the evidence behind the decision)
 
   def _read(self) -> bool:
     try:
@@ -316,19 +317,23 @@ class CombinedSpeedControl:
     self.arbiter.reset()
     self.lead_braking = False
     self.active = False
+    self.inputs = None
     self.evidence = self.map.evidence(now)
     self.output = ArbiterOutput(model_controls_speed, Reason.NONE, hard=False, go=False, asking=False, suppressed=False)
     return self.output
 
   def update(self, sm, long_active: bool, fcw: bool, now: float, model_valid: bool = True, longitudinal_valid: bool = True,
-             nonmodel_target: float | None = None, retain_lead_brake: bool = False) -> ArbiterOutput:
+             nonmodel_target: float | None = None, retain_lead_brake: bool = False, guard_recover: bool = False) -> ArbiterOutput:
     """`now` is the planner's monotonic time in seconds, the clock of the message timestamps. `fcw` must be this
-    cycle's solve."""
+    cycle's solve. `guard_recover` is the speed guard's request for cruise (speed_guard.py)."""
     self.active = True
     self.model_valid = model_valid
     self._feed_gps(sm, now)
     self.evidence = self.map.evidence(now)
     inputs = arbiter_inputs(sm, long_active, fcw, self.evidence, model_valid, longitudinal_valid, self.driver_intent.update(sm), nonmodel_target)
+    if guard_recover:
+      inputs = replace(inputs, guard_recover=True)
+    self.inputs = inputs
     self.lead_braking = (long_active and inputs.model_valid and inputs.longitudinal_valid
                          and lead_braking(sm, retaining=self.lead_braking or retain_lead_brake, relevant=inputs.lead_reason))
     self.acceleration_allowed = inputs.model_valid and inputs.longitudinal_valid

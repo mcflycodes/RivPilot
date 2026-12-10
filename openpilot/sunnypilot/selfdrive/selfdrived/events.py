@@ -50,6 +50,19 @@ def speed_limit_data_lost_alert(CP: car.CarParams, CS: car.CarState, sm: messagi
     AudibleAlertSP.promptSingleLow if chime else AudibleAlert.none, 4.)
 
 
+def speed_below_target_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  # RivPilot no-silent-slowdown guard (docs/COMBINED_SPEED.md "No silent slowdown"): the planner re-raises the event every
+  # frame of an episode and sets speedGuard.chime for its first second; soundd plays a single-shot sound once per change,
+  # so the chime sounds once per episode while the text stays.
+  chime = sm['longitudinalPlanSP'].speedGuard.chime
+  return Alert(
+    "Speed below target",
+    "Check road / take control",
+    AlertStatus.userPrompt, AlertSize.mid,
+    Priority.LOW, VisualAlert.none,
+    AudibleAlert.prompt if chime else AudibleAlert.none, .2)
+
+
 def speed_limit_pre_active_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
   speed_conv = CV.MS_TO_KPH if metric else CV.MS_TO_MPH
   v_cruise_cluster = CS.vCruiseCluster
@@ -266,6 +279,18 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       "",
       AlertStatus.normal, AlertSize.small,
       Priority.LOW, VisualAlert.none, AudibleAlertSP.promptSingleHigh, 5.),
+  },
+
+  EventNameSP.speedBelowTarget: {
+    ET.WARNING: speed_below_target_alert,
+  },
+
+  EventNameSP.uncertainStop: {
+    ET.WARNING: Alert(
+      "Uncertain stop ahead",
+      "Model stopping, not on map",
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOW, VisualAlert.none, AudibleAlert.none, .2),
   },
 
   EventNameSP.e2eChime: {

@@ -4,6 +4,20 @@ RivPilot release notes
 
 ## Unreleased
 
+- No silent slowdown (build 4): the planner publishes why its acceleration is what it is every
+  frame (`longitudinalPlanSP.finalLimiter`: base target and source, every candidate and the
+  winner, the post-minimum limiter, stop owner, input validity, what backs the model's authority)
+  and a speed guard (`speedGuard`) watches for an unexplained deficit of more than 3 mph below
+  the effective base target for more than 5 s. With combined speed control on it restores cruise
+  authority through the existing hand-back easing (never over a lead, a credible stop, a hold, a
+  curve cap, the driver or a forced slowdown); otherwise, or when recovery makes no progress, it
+  shows a persistent "Speed below target / Check road / take control" alert with one chime per
+  episode. A model stop the map and radar do not corroborate is shown as "Uncertain stop ahead".
+  Model authority in combined mode is now bounded without a reason: ambiguous weak admissions
+  on a clear map are provisional for 6 s, reason-none retention lasts at most 6 s, a developing
+  stop backs the model for one horizon. Stops at lights and signs and every admission's timing
+  are unchanged. See `docs/COMBINED_SPEED.md` "No silent slowdown".
+
 - Add experimental combined speed control (`RivPilotCombinedSpeed`), **default OFF**.
   Enable deliberately while parked after supervised on-road validation. Missing, unreadable
   or corrupt parameters leave it OFF; existing explicit choices are preserved. When enabled

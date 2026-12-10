@@ -214,6 +214,10 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
   modelSpeedOff @9 :Bool;
   # RivPilot combined speed control: who has the speed this frame and why (docs/COMBINED_SPEED.md)
   combinedSpeed @10 :CombinedSpeed;
+  # RivPilot: why the final acceleration is what it is this frame, every frame (docs/COMBINED_SPEED.md "Final limiter")
+  finalLimiter @11 :FinalLimiter;
+  # RivPilot no-silent-slowdown guard: a sustained speed deficit below the effective base target must have a reason
+  speedGuard @12 :SpeedGuard;
 
   deprecated :group {
     dec @0 :DynamicExperimentalControlDEPRECATED;
@@ -259,6 +263,103 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
       none @0;
       sign @1;
       light @2;
+    }
+  }
+
+  struct FinalLimiter {
+    baseTarget @0 :Float32;           # m/s: the effective base target: the driver's selection capped by SLA, curve and map caps
+    baseSource @1 :LongitudinalPlanSource;  # which cap set the base target
+    candidates @2 :List(Candidate);   # every acceleration candidate offered to the planner's minimum this frame, in order
+    winner @3 :Candidate.Kind;        # the candidate with the lowest acceleration
+    limiter @4 :Limiter;              # what bounded the winning acceleration after the minimum, if anything
+    stopOwner @5 :Candidate.Kind;     # the first candidate asserting shouldStop; none when nobody does
+    modelValid @6 :Bool;              # modelV2 alive and valid
+    radarValid @7 :Bool;              # radarState alive, valid, without faults and finite
+    mpcValid @8 :Bool;                # the lead MPC solved with finite output
+    planValid @9 :Bool;               # the model plan has its full 33 finite points
+    inputsHealthy @10 :Bool;          # all of the above: acceleration may be commanded
+    modelAuthority @11 :Authority;    # why the model has the speed this frame (cruise when it does not)
+    modelRetained @12 :Bool;          # the model keeps the speed without an evidence-backed reason this frame
+    leadGuardRemaining @13 :Float32;  # s: the closing-lead guard's remaining hold
+    leadBrakeRemaining @14 :Float32;  # s: the corroborated lead brake's remaining hold
+    recovering @15 :Bool;             # acceleration is being restored on the 1 m/s^3 ramp
+    blending @16 :Bool;               # a change of who has the speed is being eased
+    guardRecovery @17 :Bool;          # the speed guard has restored cruise authority (non-credible model authority refused)
+    aFinal @18 :Float32;              # m/s^2: the acceleration sent, after every limiter
+
+    struct Candidate {
+      kind @0 :Kind;
+      accel @1 :Float32;
+      shouldStop @2 :Bool;
+
+      enum Kind {
+        none @0;
+        mpc @1;        # the lead MPC (lead0/lead1, or its free-flow solution)
+        cruise @2;     # the cruise acceleration law towards the base target
+        model @3;      # the driving model's request (always in with Autospeed, by the arbiter's decision with combined on)
+        leadGuard @4;  # the closing-lead acceleration guard
+        leadBrake @5;  # the corroborated lead brake outside the urgent envelope
+        holdStop @6;   # a held stop (mapped sign until the driver goes, stopped lead close ahead)
+      }
+    }
+
+    enum Limiter {
+      none @0;
+      handbackEasing @1;  # the model just left: acceleration rises at the switch jerk
+      invalidInputs @2;   # degraded inputs: acceleration capped at zero
+      recoveryRamp @3;    # acceleration restored at the switch jerk after a hold, guard or inhibition
+    }
+
+    enum Authority {
+      cruise @0;        # the model is not in
+      autospeed @1;     # combined off, Legacy off: the model is always in
+      hard @2;          # forward-collision warning or hard braking request
+      standstill @3;
+      strictStop @4;    # shouldStop, a plan reaching a standstill, or a kinematic stop within the plan
+      mappedControl @5; # a mapped signal/stop/crossing ahead and a request
+      lead @6;          # a lead explains the request
+      developingStop @7;  # the plan drops substantially and its tail is still falling (bounded)
+      request @8;       # an ask (braking, slowing) or ambiguous braking without any of the above
+      retained @9;      # kept the speed with no current request
+    }
+  }
+
+  struct SpeedGuard {
+    state @0 :State;
+    deficit @1 :Float32;          # m/s below the base target (positive when slower than the target)
+    deficitSeconds @2 :Float32;   # s the deficit has exceeded the threshold without an evidence-backed reason
+    reasons @3 :List(Reason);     # evidence-backed reasons for the deficit this frame; empty means unexplained
+    alert @4 :Bool;               # the persistent "Speed below target" alert is shown
+    chime @5 :Bool;               # the alert's chime plays: the first second of an alert episode
+    uncertainStop @6 :Bool;       # the model is stopping on its own evidence, uncorroborated by the map or a lead
+    recovery @7 :Bool;            # the guard has restored cruise authority in this episode
+    episodes @8 :UInt32;          # alert episodes since the planner started
+    allowanceRemaining @9 :Float32;  # s of the bounded progress allowance after engage or a target increase
+    noMotionSeconds @10 :Float32;    # s since a confirmed go without the truck moving
+
+    enum State {
+      idle @0;        # no deficit, or openpilot is not controlling the speed
+      explained @1;   # a deficit with an evidence-backed reason
+      watching @2;    # an unexplained deficit, inside the time threshold
+      recovering @3;  # cruise authority restored; waiting for the speed to recover
+      alerting @4;    # an unexplained deficit past the threshold that cannot be recovered
+      noMotion @5;    # a confirmed go without motion past its timeout
+    }
+
+    enum Reason {
+      leadConstraint @0;
+      curveCap @1;
+      limitTransition @2;
+      identifiedControl @3;
+      driverAction @4;
+      forcedSlowdown @5;
+      degradedInputs @6;
+      actuatorSaturation @7;
+      boundedRecovery @8;
+      credibleStop @9;      # the model's own stop evidence: strict, or a bounded developing stop
+      standstill @10;
+      hold @11;
+      progressAllowance @12;
     }
   }
 
@@ -491,6 +592,8 @@ struct OnroadEventSP @0xda96579883444c35 {
     laneChangePaused @39;
     laneChangePausedTakeControl @40;
     laneChangeDataUnavailable @41;
+    speedBelowTarget @42;  # RivPilot no-silent-slowdown guard: persistent, one chime per episode (longitudinalPlanSP.speedGuard)
+    uncertainStop @43;     # RivPilot: the model is stopping on its own evidence, uncorroborated by the map or a lead
   }
 }
 

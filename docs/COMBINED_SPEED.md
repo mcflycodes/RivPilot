@@ -508,6 +508,80 @@ masking the one recorded trajectory with authority. It cannot measure additional
 that a persistent model preference creates in closed loop. Recorded surface-road
 shapes still expose this limitation; do not interpret the clean sweep as a cure.
 
+## No silent slowdown (build 4)
+
+Owner mandate: drive the set speed or the limit; slow only for a real reason. The I-25 decay
+of the 2026-12-09 drive (64 s of weak model braking, about -0.13 m/s², on a straight, empty,
+clear motorway: 62 to 42 mph against an 80 mph selection, the model's plan never reaching a
+stop, nothing announced) is the motivating case. Three things close it.
+
+**The final-limiter explanation** (`longitudinalPlanSP.finalLimiter`, every planner frame):
+the effective base target and the cap that set it (`baseTarget`, `baseSource`), every
+candidate in the planner's minimum with its acceleration and stop flag (`candidates`:
+mpc, cruise, model, leadGuard, leadBrake, holdStop), which one won (`winner`), what bounded
+it after the minimum (`limiter`: none, handbackEasing, invalidInputs, recoveryRamp), who owns
+the stop (`stopOwner`), input validity (`modelValid`, `radarValid`, `mpcValid`, `planValid`,
+`inputsHealthy`), what backs the model's authority (`modelAuthority`: cruise, autospeed,
+hard, standstill, strictStop, mappedControl, lead, developingStop, request, retained) and
+whether it is retained without an evidence-backed reason (`modelRetained`), the lead guard
+and lead brake timers, the recovery ramp, the hand-back blending and the final acceleration.
+`speedGuard` carries the guard below: `state`, `deficit`, `deficitSeconds`, `reasons`,
+`alert`, `chime`, `uncertainStop`, `recovery`, `episodes`, `allowanceRemaining`,
+`noMotionSeconds`.
+
+**The speed guard** (`combined_speed/speed_guard.py`, pure logic fed by the planner after its
+final selection; runs whenever openpilot controls the speed, in combined mode and Autospeed):
+
+- A deficit is vEgo more than 3 mph (`DEFICIT_MPH`) below the effective base target. It is
+  unexplained when no evidence-backed reason holds this frame: a lead constraint (lead MPC,
+  lead guard or brake, stopped lead, lead-backed authority), a curve cap (model curve offset,
+  SCC vision/map or curve source, the turn grip budget), a limit transition (5 s after the
+  base target fell), an identified mapped control, a driver action (gas, brake, override), a
+  forced slowdown, degraded inputs, actuator saturation (2 s of commanded acceleration the
+  truck does not deliver), a credible stop (the model's strict stop evidence, or a developing
+  stop for at most one 10 s horizon), a standstill, a hold, or a bounded progress allowance.
+  `modelControls`, `asking` and reason none are not reasons.
+- After more than 5 s (`DEFICIT_S`) of unexplained deficit the guard restores cruise authority
+  when combined speed control is deciding and the inputs are healthy: the arbiter refuses every
+  non-credible model authority (`ArbiterInputs.guard_recover`) and the planner's ordinary
+  hand-back easing (1 m/s³) and cruise ramp bring the speed back. Credible backing is never
+  refused: hard braking or FCW, a standstill, strict stop evidence, a mapped control ahead, a
+  lead, a developing stop within its horizon; the lead MPC, holds, curve caps, the driver and a
+  forced slowdown are candidates and caps the guard never touches. Where nothing can restore
+  cruise (Autospeed, degraded inputs) or the recovery makes no progress for 5 s, the persistent
+  "Speed below target / Check road / take control" alert is shown with one chime per episode
+  (`speedBelowTarget`; the planner raises it every frame and sets `speedGuard.chime` for the
+  first second, so soundd plays the single-shot prompt once). The alert stays until the deficit
+  resolves (within 1 mph of the target), a reason explains it for a full second, the driver
+  acts, or openpilot stops controlling the speed. Start and resolution are logged.
+- Once the speed is back the refusal is kept while the same unbacked request lasts and for 30 s
+  after it ends (`RECOVERY_HOLD_S`), so the slowdown is not readmitted into a saw-tooth. A driver
+  pedal ends every episode and refusal at once.
+- Bounded progress allowance: after engage or a base-target increase, frames in which the planner
+  accelerates or the speed rises are excused for the time the cruise ramp needs (deficit over
+  0.3 m/s², 5 to 30 s); frames without progress still count.
+- Confirmed-go / no-motion timeout: a published release or departure after which the truck does
+  not move for 5 s (`NO_MOTION_S`), with no stopped lead close ahead, no hold and no pedal,
+  raises the same alert on its own timer.
+- An uncorroborated stop (the model stopping on its own strict evidence with no mapped control
+  ahead and no lead) is visible as the "Uncertain stop ahead / Model stopping, not on map"
+  alert (`uncertainStop`, no chime) and is never overridden.
+
+**Bounded retention in the arbiter** (combined mode): model authority no longer persists without
+a reason. An ambiguous weak admission on CLEAR/EXCLUDED (a negative action whose plan has not
+settled, no ask) is provisional for 6 s (`AMBIGUOUS_CLEAR_FRAMES`); unless it becomes
+evidence-backed it is handed back and the ambiguous clause is inhibited until an ask, strict
+evidence, a lead, a control, an UNKNOWN map or a crawl lifts it. Reason none (a non-braking
+request, a demonstrably settled lower speed, a braking request the motorway gate refuses after a
+transition) is retained for at most 6 s (`NO_REASON_FRAMES`) before the hand-back; a developing
+stop (a slowing plan whose tail is still losing speed) backs the model for one 10 s horizon
+(`DEVELOPING_STOP_FRAMES`). Stops at lights and signs are unchanged: strict evidence, hard
+braking, a standstill, a mapped control and a lead keep their admission timing and are always
+credible. Every ask still enters on the frame it did before.
+
+Thresholds are starting values to validate on the road. Autospeed's accelerations are
+unchanged by the guard (the alert only); combined-off behaviour stays pinned to upstream.
+
 ## Settings and telemetry
 
 - `RivPilotCombinedSpeed` (default off, parked only): comma four driving settings
@@ -517,6 +591,8 @@ shapes still expose this limitation; do not interpret the clean sweep as a cure.
   `mapEvidence`, `mapAvailable`, `mapControlDistance`, `mapControlKind`, `mapStatus`,
   `mapLookaheadDistance`, `asking`, `suppressed`, `go`, `hold` (none/sign/light),
   `holdStop`, `modelValid`.
+- `longitudinalPlanSP.finalLimiter` and `longitudinalPlanSP.speedGuard`: see "No silent
+  slowdown" above; published every planner frame in every mode.
 - With the setting off the planner runs the upstream switching path unchanged (Legacy
   applied on its refresh frame, above 5 m/s unless nothing is controlled); the arbiter is
   idle and nothing here is in the candidates. Switching the combined setting off mid-drive
