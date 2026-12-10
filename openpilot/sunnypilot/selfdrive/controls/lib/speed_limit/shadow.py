@@ -41,25 +41,11 @@ class Shadow:
              "speed_limit_valid", "speed_limit_last_valid")
     self.resolver = SimpleNamespace(**{name: getattr(planner.resolver, name) for name in names}, update=lambda *_args: None)
     fresh = self.fresh_limit
-    was_engaged, locked_at, toggle = fresh.engaged_prev, fresh.manual_since, fresh.release_toggle
     self.events_sp.clear()
     now = planner.fresh_limit.observed_at
     target = assist_safety.update(self, sm, v_ego, a_ego, selection, cluster, engaged, override,
                                  now=now, intent_now=planner.fresh_limit.intent_observed_at)
-    if fresh.pending_selection is not None:
-      self.intent = "none"  # Awaiting button evidence is not yet a Resume or driver override.
-    elif fresh.ignore_selection_change and engaged and fresh.manual_since is None:
-      self.intent = "resumeIgnored" if was_engaged else "engagementIgnored"
-    elif fresh.manual_since is not None and fresh.manual_since != locked_at:
-      try:
-        state = sm["selfdriveStateSP"]
-      except KeyError:
-        state = None
-      buttons = (getattr(state, "buttonsPressed", 0) | (getattr(state, "buttonsReleaseToggle", toggle) ^ toggle)) & assist_safety.BUTTON_MASK
-      direct = any(b.type in assist_safety.BUTTONS for b in getattr(sm["carState"], "buttonEvents", ()))
-      self.intent = "buttonOverride" if buttons or direct else "selectionOverride"
-    elif fresh.manual_since is None:
-      self.intent = "none"
+    self.intent = getattr(fresh, "intent", "none")
     candidate = fresh.candidate
     try:
       expiry = int(sm["liveMapDataSP"].solutionExpiryMonoTime)
@@ -67,7 +53,7 @@ class Shadow:
       expiry = 0
     fault = fresh.faulted or planner.fresh_limit.faulted
     return {
-      "version": 1, "valid": not fault, "supported": True, "vTarget": float(target), "slaTarget": float(target),
+      "version": 2, "valid": not fault, "supported": True, "vTarget": float(target), "slaTarget": float(target),
       "fresh": bool(current_speed_limit(sm, self.resolver, now) > 0.),
       "solutionExpiryMonoTime": expiry,
       "graceDeadlineMonoTime": int(fresh.deadline * 1e9) if fresh.deadline is not None else 0,
@@ -87,7 +73,7 @@ class Shadow:
 def observe(planner, sm, v_ego, a_ego, selection, cluster, engaged, override):
   try:
     if not getattr(planner.sla, "rivpilot_supported", False):
-      planner.sla_shadow_sample = {"version": 1, "valid": True, "supported": False,
+      planner.sla_shadow_sample = {"version": 2, "valid": True, "supported": False,
                                    "vTarget": float(selection), "slaTarget": float(selection)}
       return
     # A real fault resets C8 qualification, even when disabled-mode recovery clears faulted.
@@ -102,7 +88,7 @@ def observe(planner, sm, v_ego, a_ego, selection, cluster, engaged, override):
       if engaged or getattr(planner, "sla_update_faulted", False):
         if hasattr(planner, "sla_shadow"):
           planner.sla_shadow.sla.frame = planner.sla.frame
-        planner.sla_shadow_sample = {"version": 1, "valid": False, "fault": True,
+        planner.sla_shadow_sample = {"version": 2, "valid": False, "fault": True,
                                      "faultReason": planner.sla_shadow_desync_reason}
         return  # A missed frame may contain a driver action; never claim reconstructed history is valid.
       planner.sla_shadow_desynced = False
@@ -132,7 +118,7 @@ def observe(planner, sm, v_ego, a_ego, selection, cluster, engaged, override):
       else:
         planner.sla_shadow_sample.update(valid=False, fault=True, faultReason="resyncing")
   except Exception as error:
-    planner.sla_shadow_sample = {"version": 1, "valid": False, "fault": True, "faultReason": "computation"}
+    planner.sla_shadow_sample = {"version": 2, "valid": False, "fault": True, "faultReason": "computation"}
     planner.sla_shadow_desynced = True
     planner.sla_shadow_desync_reason = "computation"
     # Resynchronize at disengagement, when manual locks and retention are terminal.
@@ -142,12 +128,12 @@ def observe(planner, sm, v_ego, a_ego, selection, cluster, engaged, override):
 
 def publish(planner, assist):
   try:
-    sample = getattr(planner, "sla_shadow_sample", {"version": 1, "valid": False, "fault": True})
+    sample = getattr(planner, "sla_shadow_sample", {"version": 2, "valid": False, "fault": True})
     assist.shadow = sample
   except Exception as error:
     # A bad sample/schema assignment must not suppress the real plan's publication.
     try:
-      assist.shadow = {"version": 1, "valid": False, "fault": True}
+      assist.shadow = {"version": 2, "valid": False, "fault": True}
     except Exception:
       pass
     report_fault(planner, "SLA shadow publication failed", error)
@@ -173,5 +159,5 @@ def arbitrate(planner, targets):
     # Independent controllers can return NumPy scalars, which pycapnp cannot assign.
     sample["vTarget"] = float(min(hypothetical.values()))
   except Exception as error:
-    planner.sla_shadow_sample = {"version": 1, "valid": False, "fault": True}
+    planner.sla_shadow_sample = {"version": 2, "valid": False, "fault": True}
     report_fault(planner, "SLA shadow arbitration failed", error)

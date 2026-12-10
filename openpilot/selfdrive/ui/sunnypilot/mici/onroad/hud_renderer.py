@@ -7,6 +7,8 @@ See the LICENSE.md file in the root directory for more details.
 import raylib_nb as rl
 
 from opendbc.car.rivian.values import RivianFlags
+from openpilot.common.constants import CV
+from openpilot.selfdrive.ui.sunnypilot.onroad.sla_target import sla_target_display
 from openpilot.common.params import Params
 from openpilot.selfdrive.ui.mici.onroad.hud_renderer import HudRenderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.blind_spot_indicators import BlindSpotIndicators
@@ -63,6 +65,17 @@ class HudRendererSP(HudRenderer):
       self.set_speed_tint = MODEL_ACTIVE_COLOR
       self._set_speed_changed_time = rl.get_time()
 
+    # Show the effective Assist ceiling and its qualified sign for as long as it applies.
+    display = sla_target_display(ui_state.sm, received, self._engaged, ui_state.is_metric)
+    self._sla_limit_label = None
+    if display is not None:
+      target, self._sla_limit_label, stale = display
+      self.set_speed = target * CV.MS_TO_KPH
+      self.is_cruise_set = True
+      if self.set_speed_label is None:
+        self.set_speed_label = "HELD" if stale else "TARGET"
+      self._set_speed_changed_time = rl.get_time() - 0.001
+
     sp_engaged = ui_state.engaged
     if sp_engaged != self._sp_engaged:
       self._chestnut_fade_time = rl.get_time() if sp_engaged else 0
@@ -70,6 +83,10 @@ class HudRendererSP(HudRenderer):
 
   def _render(self, rect: rl.Rectangle) -> None:
     super()._render(rect)
+    label = getattr(self, "_sla_limit_label", None)
+    if label and self._can_draw_top_icons:
+      rl.draw_text_ex(self._font_semi_bold, label, rl.Vector2(rect.x + 20, rect.y + 150),
+                      22, 0, rl.Color(255, 255, 255, 230))
     self.blind_spot_indicators.render(rect)
     self.lane_centering_indicator.render(rect)
 

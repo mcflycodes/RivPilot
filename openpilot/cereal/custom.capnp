@@ -462,8 +462,12 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
       shadow @5 :ShadowDecision; # device-patch sla-shadow: append-only telemetry, never a control input
       heldTarget @6 :Float32; # m/s, last applied target during data loss; independent of forced zero/other caps
 
+      effectiveTargetValid @7 :Bool; # build-4 Assist target (including no-limit selection and retained cap)
+      appliedLimit @8 :Float32; # qualified sign, m/s; retained during loss
+      stale @9 :Bool; # qualification grace, data loss, or contained subsystem fault
+
       struct ShadowDecision {
-        version @0 :UInt8; # 0: absent in older logs; 1: this contract
+        version @0 :UInt8; # 0: absent; 1: follow-above-set; 2: build-4 selection ceiling
         valid @1 :Bool;
         supported @2 :Bool;
         vTarget @3 :Float32; # m/s, hypothetical planner target with Assist selected
@@ -499,6 +503,9 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
           resumeIgnored @2;
           buttonOverride @3;
           selectionOverride @4;
+          engagementCeiling @5;
+          resumeCeiling @6;
+          selectionCeiling @7;
         }
       }
     }

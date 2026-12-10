@@ -254,6 +254,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.guard = self.speed_guard.update(speed_guard.GuardInputs(
       long_active=not reset_state and bool(self.CP.openpilotLongitudinalControl), v_ego=float(cs.vEgo), a_ego=float(cs.aEgo),
       base_target=float(base_target), base_source=TARGET_SOURCE_NAMES.get(self.source, 'unknown'), base_is_curve_cap=self.source in CAP_SOURCES,
+      base_is_limit_cap=self.source == TargetSource.speedLimitAssist,
       a_final=float(self.output_a_target),
       model_in=bool(self.model_controls_speed), backing=backing, combined_active=bool(self.combined_active),
       mpc_lead=mpc_lead, lead_guard=lead_guard, lead_stopped_close=bool(inputs.lead_stopped_close) if inputs is not None else False,
