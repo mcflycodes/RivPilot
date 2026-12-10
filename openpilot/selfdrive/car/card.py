@@ -9,6 +9,8 @@ import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log, custom
 from opendbc.car.structs import car
 
+from openpilot.sunnypilot.selfdrive.car.rivian_tsr import RivianTSR, publish_shadow
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_safety import supported as defaults_supported
 from openpilot.common.params import Params
 from openpilot.common.realtime import config_realtime_process, Priority, Ratekeeper
 from openpilot.common.swaglog import cloudlog, ForwardingHandler
@@ -186,6 +188,11 @@ class Car:
     self.is_metric = self.params.get_bool("IsMetric")
     self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
 
+    self.rivian_tsr = RivianTSR() if defaults_supported(self.CP, self.CP_SP) else None
+    self.rivian_tsr_offset = (0, 0)
+    self.last_rivian_tsr_error = -float('inf')
+    self._read_rivian_tsr_params()
+
     # card is driven by can recv, expected at 100Hz
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
@@ -256,7 +263,35 @@ class Car:
     CS.vCruise = float(self.v_cruise_helper.v_cruise_kph)
     CS.vCruiseCluster = float(self.v_cruise_helper.v_cruise_cluster_kph)
 
+    self._update_rivian_tsr(CS, CS_SP, can_list)
+
     return CS, CS_SP, RD
+
+  def _read_rivian_tsr_params(self):
+    if self.rivian_tsr is not None:
+      # Publish the pair together; the 100 Hz control thread reads only this cache.
+      self.rivian_tsr_offset = (self.params.get('SpeedLimitOffsetType', return_default=True),
+                                self.params.get('SpeedLimitValueOffset', return_default=True))
+
+  def _update_rivian_tsr(self, CS, CS_SP, can_list):
+    if self.rivian_tsr is None:
+      return
+    now = time.monotonic()
+    try:
+      camera_limit = self.rivian_tsr.update(can_list, now)
+      resolver = self.sm['longitudinalPlanSP'].speedLimit.resolver
+      map_limit = resolver.speedLimit if (self.sm.alive['longitudinalPlanSP'] and self.sm.valid['longitudinalPlanSP']
+                                         and resolver.speedLimitValid) else 0.
+      publish_shadow(CS_SP, camera_limit, CS.vCruiseCluster / 3.6, map_limit, *self.rivian_tsr_offset, self.is_metric)
+    except Exception:
+      # Reset state without reconstructing the DBC parser on the control thread.
+      self.rivian_tsr.reset()
+      CS_SP.rivianCameraLimitValid = False
+      CS_SP.rivianCameraLimit = CS_SP.rivianCameraShadowCap = CS_SP.rivianCameraMapDisagreement = 0.
+      CS_SP.rivianCameraMapValid = False
+      if now - self.last_rivian_tsr_error >= 10.:
+        self.last_rivian_tsr_error = now
+        cloudlog.exception('Rivian camera display observer failed closed')
 
   def state_publish(self, CS: car.CarState, CS_SP: custom.CarStateSP, RD: structs.RadarDataT | None):
     """carState and carParams publish loop"""
@@ -348,6 +383,7 @@ class Car:
 
       # sunnypilot
       self.v_cruise_helper.read_custom_set_speed_params()
+      self._read_rivian_tsr_params()
 
       time.sleep(0.1)
 
