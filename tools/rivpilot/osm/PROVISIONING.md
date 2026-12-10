@@ -78,7 +78,7 @@ with its [operator guidance](https://dev.overpass-api.de/overpass-doc/en/preface
   worker process group, including its compiler. Only downloads require unmetered
   connectivity: a Wi-Fi blip does not kill an active compile, and a cached source
   can compile offline. The compiler is paused above thermalStatus yellow and
-  resumed at yellow or green; the two-hour elapsed limit still applies. The worker additionally checks offroad Params
+  resumed at yellow or green; paused time does not consume the two-hour active compile limit. The worker additionally checks offroad Params
   before each network read and publication. Like other managed processes, shutdown
   is reactive to the published ignition state; it cannot retract bytes already in
   the kernel/network or make the ignition signal atomic with a filesystem rename.
@@ -92,23 +92,35 @@ with its [operator guidance](https://dev.overpass-api.de/overpass-doc/en/preface
 | Retry | At most one attempt per 6 h; no tight retry loops |
 | Retained source | One PBF up to 512 MiB after success; larger sources deleted after compilation |
 | Compiled cache | Up to three databases, 1 GiB total, 512 MiB per database |
-| Compiler work | 2 GiB staging watchdog, checked every 250 ms |
-| Compiler process | 2 GiB address space, 512 MiB per output file, 1 CPU-hour, 2 h elapsed |
-| Free disk reserve | Logger floor `max(10% of filesystem, 5 GiB)` + 1 GiB safety margin + all remaining attempt growth |
+| Compiler work | Twice source size (minimum 16 MiB), capped at 2 GiB; checked every 250 ms |
+| Compiler process | 2 GiB address space, 512 MiB per output file, 1 CPU-hour, 2 h active elapsed |
+| Free disk reserve | Admission: available + eligible route bytes ≥ logger floor + 1 GiB + growth; hard guard: available ≥ 5 GiB + 1 GiB + next step |
 
 The managed peak target is 4 GiB (1 GiB cache + 1 GiB source + 2 GiB staging),
 with a small watchdog sampling overshoot possible; it is not a filesystem quota.
-Before writing attempt data, require the logger floor plus 1 GiB safety margin
-plus 3 GiB maximum new source/work growth and 16 MiB metadata allowance. On an
-89 GiB filesystem that is about 12.92 GiB free, not 7 GiB. The 10% and 5 GiB
-floors match `loggerd/deleter.py` using filesystem available blocks. At the usual
-logger-maintained floor provisioning skips with `insufficient_space_above_log_reserve`;
-it never intentionally spends drive-log reserve or deletes logs to make room.
-Each download write checks reserve plus the pending chunk; the compiler checks
-reserve plus its entire remaining staging allowance every 250 ms. Concurrent
-unrelated disk consumers are not serialized; the 1 GiB margin absorbs ordinary
-write bursts, but this is not a filesystem reservation against arbitrary writers. Most local windows are
-much smaller, but dense regions can hit limits. Work is low-priority and offroad.
+Admission counts available space plus reclaimable route files against loggerd's
+`max(10% of filesystem, 5 GiB)` floor, a 1 GiB margin, and estimated growth.
+It uses deleter's directory and preservation helpers, excluding preserved segments,
+boot/crash directories, locked routes, symlinks, hardlinks and other filesystems.
+Only allocated bytes count. The provisioner never deletes routes itself; loggerd
+may rotate up to roughly 4 GiB of oldest eligible routes during initial provisioning.
+Steady retained map storage is at most roughly 1.5 GiB (1 GiB cache + 512 MiB source).
+If insufficient eligible routes exist, admission refuses with
+`insufficient_space_above_log_reserve` and evidence remains UNKNOWN.
+
+Metadata admission reserves 16 MiB. Source admission uses Content-Length plus twice
+that size for staging (16 MiB minimum, 2 GiB maximum); absent Content-Length uses
+the 1 GiB source cap. A cached source reserves only staging based on its actual
+file size. For example, a 200 MiB source needs 600 MiB new source/work growth,
+not a blanket 3 GiB. Compiler staging is also limited to this derived budget.
+Each download chunk must leave 5 GiB + 1 GiB free; the compiler checks that same
+hard floor plus a 512 MiB write-step allowance every 250 ms. These guards never
+credit future log deletions: if loggerd lags, work aborts before spending the
+hard reserve. The margin absorbs ordinary writes between watchdog samples;
+this is not a filesystem reservation against arbitrary concurrent writers.
+Dense extracts can exceed the staging budget and fail closed. Work is low-priority
+and offroad: no download, compile or publish onroad. The supervisor may save its
+latest position onroad for a later parked attempt.
 Downloads occur only on unmetered connections. Regional source downloads are the
 cost of avoiding a separate hosted tile service; they can still be large. A
 partial interrupted transfer is discarded, not resumed; the daily cap persists.

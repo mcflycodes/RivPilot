@@ -373,20 +373,60 @@ def test_crossing_extract_boundary_inside_cached_window_requests_new_region(harn
   assert sum(url.endswith('.osm.pbf') for url in harness.calls) == 2
 
 
-@pytest.mark.parametrize('total_gib', [40, 89])
-def test_deleter_floor_is_not_available_for_maps(harness, monkeypatch, total_gib):
-  gib = 1024 ** 3
-  floor = max(5 * gib, int(total_gib * gib * .1))
-  # Plenty for the old 7 GiB start rule on the 89 GiB device, but loggerd
-  # would delete logs as soon as the provisioner consumed its 10% reserve.
-  free = [floor + 32 * p.MIB]
-  monkeypatch.setattr(p.os, 'statvfs', lambda _: SimpleNamespace(f_bavail=free[0], f_blocks=total_gib * gib, f_frsize=1))
+@pytest.mark.parametrize('reclaimable', [True, False])
+def test_established_device_admission(harness, monkeypatch, reclaimable):
+  from openpilot.system.loggerd import deleter
+  logs = harness.root.parent / 'logs'
+  logs.mkdir()
+  segment = logs / 'synthetic--0'
+  segment.mkdir()
+  (segment / 'rlog').write_bytes(b'x' * 65536)
+  monkeypatch.setattr(deleter.Paths, 'log_root', lambda: str(logs))
+  # Scale the safety margin to exercise real allocated log bytes without large fixtures.
+  monkeypatch.setattr(p, 'MIN_FREE', 1024)
+  monkeypatch.setattr(p, 'MIB', 1024)
+  if not reclaimable:
+    (segment / 'rlog.lock').touch()
+  monkeypatch.setattr(p.os, 'statvfs', lambda _: SimpleNamespace(f_bavail=10 * 1024 ** 3, f_blocks=100 * 1024 ** 3, f_frsize=1))
+  if reclaimable:
+    assert harness.run() == 'ready'
+  else:
+    with pytest.raises(p.Unavailable, match='log_reserve'):
+      harness.run()
+    assert not harness.calls
+
+
+def test_reclaimable_excludes_preserved_locked_and_special_dirs(tmp_path, monkeypatch):
+  from openpilot.system.loggerd import deleter
+  monkeypatch.setattr(deleter.Paths, 'log_root', lambda: str(tmp_path))
+  for name in ['route--0', 'route--1', 'route--2', 'route--3', 'route--4', 'boot', 'crash']:
+    directory = tmp_path / name
+    directory.mkdir()
+    (directory / 'rlog').write_bytes(b'x' * 4096)
+  monkeypatch.setattr(deleter, 'has_preserve_xattr', lambda name: name == 'route--2')
+  (tmp_path / 'route--3' / 'rlog.lock').touch()
+  assert p.reclaimable_logs(tmp_path) == (tmp_path / 'route--4' / 'rlog').stat().st_blocks * 512
+
+
+def test_download_admission_uses_real_source_and_chunk_guard(tmp_path, monkeypatch):
+  payload = b'x' * 40
+  class Response:
+    url = 'https://download.geofabrik.de/local.osm.pbf'
+    headers = {'Content-Length': str(len(payload))}
+    def __enter__(self):
+      return self
+    def __exit__(self, *_):
+      pass
+    def read(self, _):
+      return payload
+  monkeypatch.setattr(p, 'urlopen', lambda *_, **__: Response())
+  admissions = []
+  monkeypatch.setattr(p, 'check_capacity', lambda _, growth: admissions.append(growth), raising=False)
+  monkeypatch.setattr(p.os, 'statvfs', lambda _: SimpleNamespace(f_bavail=5 * 1024 ** 3 + p.MIN_FREE + 39, f_blocks=100 * 1024 ** 3, f_frsize=1))
   with pytest.raises(p.Unavailable, match='log_reserve'):
-    harness.run()
-  assert harness.calls == []
-  assert not (harness.root / 'attempt.json').exists()
-  free[0] += p.MIN_FREE + p.MAX_SOURCE + p.WORK_BUDGET
-  assert harness.run() == 'ready'
+    p.download(Response.url, tmp_path / 'download', p.MAX_SOURCE, lambda: True)
+  assert admissions == [len(payload) + max(16 * p.MIB, 2 * len(payload))]
+  assert (tmp_path / 'download').stat().st_size == 0
 
 
 def test_download_checks_log_reserve_before_writing(tmp_path, monkeypatch):
@@ -508,10 +548,13 @@ def test_expired_window_excluded_while_another_remains_fresh(harness, monkeypatc
   # Keep the ordinary control lookup alive after one window expires, too.
 
 
-def test_compiler_pauses_hot_resumes_cool_and_reserves_remaining_growth(tmp_path, monkeypatch):
+def test_compiler_excludes_thermal_pause_from_active_clock(tmp_path, monkeypatch):
   import signal
   work = tmp_path / 'work'
   work.mkdir()
+  (tmp_path / 'source').write_bytes(b'source')
+  clock = iter([0, 1, 8000, 9000])
+  monkeypatch.setattr(p.time, 'monotonic', lambda: next(clock))
   signals = []
   temperatures = iter([False, False, True])
   polls = iter([None, None, None, 0, 0])
@@ -525,13 +568,17 @@ def test_compiler_pauses_hot_resumes_cool_and_reserves_remaining_growth(tmp_path
       return next(polls)
     def send_signal(self, sig):
       signals.append(sig)
+    def kill(self):
+      pass
+    def wait(self):
+      pass
   monkeypatch.setattr(p.subprocess, 'Popen', lambda *_, **__: Process())
   monkeypatch.setattr(p.time, 'sleep', lambda _: None)
   growth = []
   monkeypatch.setattr(p, 'check_space', lambda _, remaining=0: growth.append(remaining))
   p.compile_extract(tmp_path / 'source', work / 'output', work, lambda: True, cool=lambda: next(temperatures))
   assert signals == [signal.SIGSTOP, signal.SIGCONT]
-  assert growth == [p.WORK_BUDGET] * 3
+  assert growth == [p.MAX_DATABASE] * 3
 
 
 @pytest.mark.parametrize('offroad', [True, False])
@@ -561,6 +608,7 @@ def test_worker_missing_data_cannot_download_without_permission(tmp_path, monkey
 def test_compiler_aborts_before_spending_logger_reserve(tmp_path, monkeypatch):
   work = tmp_path / 'work'
   work.mkdir()
+  (tmp_path / 'source').write_bytes(b'source')
   events = []
   class Process:
     returncode = None
@@ -575,7 +623,7 @@ def test_compiler_aborts_before_spending_logger_reserve(tmp_path, monkeypatch):
     def wait(self):
       events.append('wait')
   monkeypatch.setattr(p.subprocess, 'Popen', lambda *_, **__: Process())
-  monkeypatch.setattr(p.os, 'statvfs', lambda _: SimpleNamespace(f_bavail=11 * 1024 ** 3, f_blocks=100 * 1024 ** 3, f_frsize=1))
+  monkeypatch.setattr(p.os, 'statvfs', lambda _: SimpleNamespace(f_bavail=5 * 1024 ** 3 + p.MIN_FREE, f_blocks=100 * 1024 ** 3, f_frsize=1))
   with pytest.raises(p.Unavailable, match='log_reserve'):
     p.compile_extract(tmp_path / 'source', work / 'output', work, lambda: True)
   assert events == ['kill', 'wait']
@@ -664,3 +712,38 @@ def test_guard_clearance_revoked_when_map_proof_is_lost(monkeypatch, lost_status
   assert not evidence.junction_clear
   assert not r.p.combined_speed.inputs.guard_clearance
   assert not r.p.guard.recover
+
+
+def test_cached_source_admission_uses_actual_size(harness, monkeypatch):
+  harness.run()
+  sizes = []
+  monkeypatch.setattr(p, 'check_capacity', lambda _, growth: sizes.append(growth))
+  source_size = (harness.root / 'source.osm.pbf').stat().st_size
+  assert p.provision(harness.root, LAT, 1.3, lambda: True, now=NOW + p.DAY,
+                     fetch=harness.fetch, compile_map=harness.compile) == 'ready'
+  assert sizes[-1] == max(16 * p.MIB, 2 * source_size)
+  assert sizes[-1] < p.WORK_BUDGET
+
+
+def test_compiler_active_clock_still_expires(tmp_path, monkeypatch):
+  source = tmp_path / 'source'
+  source.write_bytes(b'source')
+  ticks = iter([0, 7201])
+  monkeypatch.setattr(p.time, 'monotonic', lambda: next(ticks))
+  monkeypatch.setattr(p, 'check_space', lambda *_: None)
+  killed = []
+  class Process:
+    def __enter__(self):
+      return self
+    def __exit__(self, *_):
+      pass
+    def poll(self):
+      return None
+    def kill(self):
+      killed.append(True)
+    def wait(self):
+      pass
+  monkeypatch.setattr(p.subprocess, 'Popen', lambda *_, **__: Process())
+  with pytest.raises(p.Unavailable, match='compile_resource_budget'):
+    p.compile_extract(source, tmp_path / 'output', tmp_path, lambda: True)
+  assert killed == [True]

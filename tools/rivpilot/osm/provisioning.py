@@ -83,14 +83,64 @@ def check_offroad(allowed: Callable[[], bool]) -> None:
     raise Unavailable('onroad_or_state_unavailable')
 
 
-def check_space(path: Path, growth: int = 0) -> None:
-  # Match loggerd/deleter.py's two floors using available (not root-reserved)
-  # blocks. Reserve the entire attempt's growth before writing: reacting only
-  # at the deleter floor is too late and would sacrifice drive logs.
+def reclaimable_logs(path: Path) -> int:
+  """Read-only estimate; loggerd alone rotates routes. Never credit protected data."""
+  from openpilot.system.loggerd import deleter
+  total = 0
+  try:
+    root = Path(deleter.Paths.log_root())
+    device = path.stat().st_dev
+    if root.stat().st_dev != device:
+      return 0
+    directories = deleter.listdir_by_creation(str(root))
+    preserved = deleter.get_preserved_segments(directories)
+    for name in directories:
+      route = root / name
+      if name in deleter.DELETE_LAST or name in preserved or not re.fullmatch(r'.+--[0-9]+', name) or route.is_symlink():
+        continue
+      try:
+        files = list(route.iterdir())
+        if any(f.name.endswith('.lock') for f in files):
+          continue
+        # Route files are flat. Do not count symlinks, hardlinks, nested mounts,
+        # sparse holes or files whose removal would not free this filesystem.
+        size = 0
+        for file in files:
+          stat = file.lstat()
+          if file.is_file() and not file.is_symlink() and stat.st_dev == device and stat.st_nlink == 1:
+            size += stat.st_blocks * 512
+        if not any(f.name.endswith('.lock') for f in route.iterdir()):
+          total += size
+      except OSError:
+        continue
+  except OSError:
+    return 0
+  return total
+
+
+def check_capacity(path: Path, growth: int) -> None:
+  from openpilot.system.loggerd import deleter
   stats = os.statvfs(path)
-  floor = max(5 * 1024 ** 3, math.ceil(stats.f_blocks * stats.f_frsize * .10))
-  if stats.f_bavail * stats.f_frsize < floor + MIN_FREE + growth:
+  floor = max(deleter.MIN_BYTES, math.ceil(stats.f_blocks * stats.f_frsize * deleter.MIN_PERCENT / 100))
+  available = stats.f_bavail * stats.f_frsize
+  if available < floor + MIN_FREE + growth and available + reclaimable_logs(path) < floor + MIN_FREE + growth:
     raise Unavailable('insufficient_space_above_log_reserve')
+  check_space(path)
+
+
+def check_space(path: Path, growth: int = 0) -> None:
+  # Hard guard never credits future deletions or the percentage floor. Abort if
+  # loggerd lags; the safety margin also absorbs compiler watchdog write bursts.
+  from openpilot.system.loggerd.deleter import MIN_BYTES
+  stats = os.statvfs(path)
+  if stats.f_bavail * stats.f_frsize < MIN_BYTES + MIN_FREE + growth:
+    raise Unavailable('insufficient_space_above_log_reserve')
+
+
+def staging_budget(source_size: int) -> int:
+  if not 0 < source_size <= MAX_SOURCE:
+    raise Unavailable('source_size_budget')
+  return min(WORK_BUDGET, max(16 * MIB, source_size * 2))
 
 
 def covers_position(root: Path, position: dict, now: float) -> bool:
@@ -232,8 +282,12 @@ def download(url: str, output: Path, limit: int, allowed: Callable[[], bool]) ->
   request = Request(safe_url(url), headers={'User-Agent': 'RivPilot-control-maps/1 (https://github.com/mcflycodes/RivPilot)'})
   with urlopen(request, timeout=30) as response, output.open('wb') as f:
     safe_url(response.url)
-    if int(response.headers.get('Content-Length', '0')) > limit:
+    declared = int(response.headers.get('Content-Length', '0'))
+    if declared < 0 or declared > limit:
       raise Unavailable('download_size_budget')
+    if url.endswith('.osm.pbf'):
+      source_size = declared or limit
+      check_capacity(output.parent, source_size + staging_budget(source_size))
     size = 0
     while True:
       check_offroad(allowed)
@@ -241,10 +295,12 @@ def download(url: str, output: Path, limit: int, allowed: Callable[[], bool]) ->
       if not chunk:
         break
       size += len(chunk)
-      if size > limit:
+      if size > limit or (declared and size > declared):
         raise Unavailable('download_size_budget')
       check_space(output.parent, len(chunk))
       f.write(chunk)
+    if declared and size != declared:
+      raise Unavailable('download_size_mismatch')
     f.flush()
     os.fsync(f.fileno())
   check_offroad(allowed)
@@ -259,18 +315,24 @@ def compile_extract(source: Path, output: Path, work: Path, allowed: Callable[[]
   env['PYTHONPATH'] = os.pathsep.join((str(vendor), str(Path(__file__).resolve().parents[3]), env.get('PYTHONPATH', '')))
   command = [sys.executable, '-m', 'tools.rivpilot.osm.provisioning', '--compile', str(source), str(output), str(work / 'bounds.json')]
   check_offroad(allowed)
+  budget = staging_budget(source.stat().st_size)
   with subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
-    started = time.monotonic()
+    previous = time.monotonic()
+    active_elapsed = 0.
     paused = False
     try:
       while process.poll() is None:
         check_offroad(allowed)
         size = sum(p.stat().st_size for p in work.rglob('*') if p.is_file())
-        check_space(work, max(0, WORK_BUDGET - size))
+        check_space(work, MAX_DATABASE)
+        current = time.monotonic()
+        if not paused:
+          active_elapsed += current - previous
+        previous = current
         if paused == cool():
           paused = not paused
           process.send_signal(signal.SIGSTOP if paused else signal.SIGCONT)
-        if size > WORK_BUDGET or time.monotonic() - started > 7200:
+        if size > budget or active_elapsed > 7200:
           raise Unavailable('compile_resource_budget')
         time.sleep(.25)
       if process.returncode:
@@ -306,7 +368,7 @@ def provision(root: Path, lat: float, lon: float, allowed: Callable[[], bool], *
   retry = read_json(root / 'attempt.json').get('after', 0)
   if now < retry:
     return 'waiting_retry'
-  check_space(root, MAX_SOURCE + WORK_BUDGET + 16 * MIB)
+  check_capacity(root, 16 * MIB)
   atomic_json(root / 'attempt.json', {'after': now + RETRY_DELAY}, allowed)
   keep = {e['sha256'] + '.sqlite3' for e in read_json(root / 'catalog.json').get('regions', []) if isinstance(e, dict) and isinstance(e.get('sha256'), str)}
   for orphan in root.glob('*.sqlite3'):
@@ -318,7 +380,7 @@ def provision(root: Path, lat: float, lon: float, allowed: Callable[[], bool], *
   shutil.rmtree(work, ignore_errors=True)
   work.mkdir()
   try:
-    check_space(root, MAX_SOURCE + WORK_BUDGET + 16 * MIB)
+    check_capacity(root, 16 * MIB)
     index_path = root / 'index.json'
     if not index_path.exists() or now - index_path.stat().st_mtime > 7 * DAY:
       fetch(INDEX_URL, work / 'index.json', 8 * MIB, allowed)
@@ -357,6 +419,7 @@ def provision(root: Path, lat: float, lon: float, allowed: Callable[[], bool], *
       check_offroad(allowed)
       (work / 'source.osm.pbf').replace(source)
       atomic_json(root / 'source.json', {'url': url, 'md5': checksum.lower()}, allowed)
+    check_capacity(root, staging_budget(source.stat().st_size))
     atomic_json(work / 'bounds.json', {'bounds': bounds, 'geometry': geometry}, allowed)
     output = work / 'controls.sqlite3'
     compile_map(source, output, work, allowed)
