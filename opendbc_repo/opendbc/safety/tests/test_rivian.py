@@ -217,7 +217,7 @@ class TestRivianSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest,
 
   def test_acc_press_and_heartbeat_cannot_grant_lateral(self):
     """ACC DOWN requests are not MADS engagement while ACM remains disengaged."""
-    self.safety.mads_set_system_state(True, False, False)
+    self.safety.set_mads_params(True, False, False)
     self.assertTrue(self._rx(self._pcm_status_msg(False)))
     for request in (0, 3, 0, 4, 0):  # neutral, DOWN_1, neutral, DOWN_2, neutral
       for _ in range(10):
