@@ -76,6 +76,18 @@ No 1.2 GB prebuilt artifact is uploaded. The small provenance receipt expires af
 promote before it expires or build a new candidate. The code and build workflow must both come
 from protected main history. A failed or incomplete build, or missing receipt, cannot be promoted.
 
+## Non-release trial
+
+For workflow validation before merge, dispatch the reviewed workflow branch with
+`-f source_sha=FULL_MAIN_SHA -f trial=true`. Source ancestry and exact main push CI
+remain mandatory. This uses the same standard ARM runner and AGNOS build/import
+checks, but uploads `prebuilt-trial-RUN_ID` for seven days instead of publishing
+staging. It writes no Git refs or release record and creates no promotion receipt.
+The artifact includes the payload, manifest, size and checksum. Its numeric
+`RIVPILOT_BUILD` stamp is unchanged; only the run summary uses `Build N-trial`.
+The trial does not authorize installation or promotion. Normal builds still require
+the workflow to run from main and retain their existing publication guards.
+
 ## Build numbers
 
 On the promoted `rivpilot` channel the device identifies a release by a human build number. The

@@ -32,6 +32,11 @@ on:
         description: "rivpilot fork: the full 40-hex commit the gates passed on; the run checks out, gates, builds and publishes exactly this commit, which must be on main with successful push CI"
         required: true
 
+      trial:
+        description: "Build a non-release artifact only; never publish generated branches"
+        type: boolean
+        default: false
+
 permissions:
   contents: read
 
@@ -48,14 +53,14 @@ env:
 jobs:
   build:
     name: Build staging prebuilt
-    if: github.ref == 'refs/heads/main' && github.repository == 'mcflycodes/RivPilot'
+    if: github.repository == 'mcflycodes/RivPilot' && (inputs.trial || github.ref == 'refs/heads/main')
     permissions:
       contents: write
       actions: read
     timeout-minutes: 120
     runs-on: ubuntu-24.04-arm
     concurrency:
-      group: rivpilot-staging-writer
+      group: ${{ inputs.trial && format('rivpilot-trial-{0}', github.run_id) || 'rivpilot-staging-writer' }}
       cancel-in-progress: false
     outputs:
       source_sha: ${{ steps.meta.outputs.sha }}
@@ -527,6 +532,7 @@ jobs:
           df -h /
 
       - name: Publish candidate only to rivpilot-staging
+        if: ${{ !inputs.trial }}
         env:
           SOURCE_SHA: ${{ steps.meta.outputs.sha }}
           GATES_SHA: ${{ steps.gates.outputs.sha }}
@@ -571,9 +577,46 @@ jobs:
           echo "Staging prebuilt: $sha (Build ${build_number} if promoted next)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Store immutable staging provenance receipt
+        if: ${{ !inputs.trial }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: staging-provenance
           path: ${{ runner.temp }}/staging-provenance/receipt.json
           if-no-files-found: error
           retention-days: 90
+
+      - name: Package trial without publishing any Git ref
+        if: inputs.trial
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 "${RUNNER_TEMP}/release.py" check-ci "${GATED_SHA}" > "$RUNNER_TEMP/ci-verified.env"
+          source "$RUNNER_TEMP/ci-verified.env"
+          export CI_RUN_ID CI_RUN_URL
+          sudo chown -R "$(id -u):$(id -g)" "${OUTPUT_DIR}"
+          cd "${OUTPUT_DIR}"
+          git init -q
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          gh auth setup-git
+          # Read the release record, but never write it. Stamps accept integers only.
+          build_number=$(python3 "${RUNNER_TEMP}/release.py" stamp-build-number .)
+          test "$(cat RIVPILOT_BUILD)" = "$build_number"
+          git add -f .
+          python3 "${RUNNER_TEMP}/release.py" manifest .
+          mkdir -p "$RUNNER_TEMP/trial"
+          cp RIVPILOT_BUILD rivpilot-manifest.json "$RUNNER_TEMP/trial/"
+          du -sb --exclude=.git . | tee "$RUNNER_TEMP/trial/payload-size.txt"
+          tar --exclude=./.git -czf "$RUNNER_TEMP/trial/prebuilt-trial.tar.gz" .
+          sha256sum "$RUNNER_TEMP/trial/prebuilt-trial.tar.gz" > "$RUNNER_TEMP/trial/SHA256SUMS"
+          echo "Build $build_number-trial: artifact only; not a promotion candidate" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Store trial artifact (not staging provenance)
+        if: inputs.trial
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: prebuilt-trial-${{ github.run_id }}
+          path: ${{ runner.temp }}/trial/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
