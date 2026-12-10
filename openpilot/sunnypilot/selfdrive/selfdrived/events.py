@@ -63,6 +63,17 @@ def speed_below_target_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.
   return alert
 
 
+def uncertain_stop_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  alert = Alert(
+    "Uncertain stop ahead",
+    "Model stopping, not on map",
+    AlertStatus.normal, AlertSize.small,
+    Priority.LOW, VisualAlert.none, AudibleAlert.prompt, .2)
+  guard = sm['longitudinalPlanSP'].speedGuard
+  alert.sound_episode = f'{guard.sessionNonce}:{guard.uncertainEpisodes}'
+  return alert
+
+
 def speed_limit_pre_active_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
   speed_conv = CV.MS_TO_KPH if metric else CV.MS_TO_MPH
   v_cruise_cluster = CS.vCruiseCluster
@@ -289,11 +300,7 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   },
 
   EventNameSP.uncertainStop: {
-    ET.WARNING: Alert(
-      "Uncertain stop ahead",
-      "Model stopping, not on map",
-      AlertStatus.normal, AlertSize.small,
-      Priority.LOW, VisualAlert.none, AudibleAlert.none, .2),
+    ET.WARNING: uncertain_stop_alert,
   },
 
   EventNameSP.e2eChime: {

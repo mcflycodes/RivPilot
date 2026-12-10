@@ -3,8 +3,8 @@
 After >3 mph deficit for >5 s, alert unless fresh positive clearance and healthy
 nonbraking evidence permit a handback. Every braking admission remains available.
 Recovery is cancelled immediately when clearance is lost or a slowing reason appears.
-No renewable refusal timer exists. Developing-stop uncertainty becomes visible after
-one forecast horizon without ever expiring the brake. Alert episode identity is carried
+No renewable refusal timer exists. Uncorroborated strict/developing stops are announced
+without ever expiring the brake. Alert episode identity is carried
 through alert selection to soundd, where a selected episode starts its chime once.
 """
 from __future__ import annotations
@@ -95,7 +95,7 @@ class GuardInputs:
   brake_pressed: bool = False
   override: bool = False  # the driver overrides the speed
   force_decel: bool = False
-  uncorroborated_stop: bool = False  # strict model stop evidence with no mapped control and no lead
+  uncorroborated_stop: bool = False  # strict or developing model stop with no mapped control and no lead
   recovering_ramp: bool = False  # the planner's own acceleration ramp (after a hold, an inhibition, a hand-back)
   clearance: bool = False  # positive current-frame clearance AND no model braking request
   request_pending: bool = False  # diagnostic only: an unbacked request never extends recovery
@@ -114,6 +114,7 @@ class GuardOutput:
   recover: bool = False  # the arbiter input: expedite a cleared, nonbraking handback
   episodes: int = 0
   session_nonce: int = field(default_factory=lambda: SESSION_NONCE)
+  uncertain_episodes: int = 0
   allowance_remaining: float = 0.
   no_motion_s: float = 0.
 
@@ -128,6 +129,7 @@ class GuardOutput:
     msg.alert = bool(self.alert)
     msg.chime = bool(self.chime)
     msg.uncertainStop = bool(self.uncertain_stop)
+    msg.uncertainEpisodes = self.uncertain_episodes
     msg.recovery = bool(self.recovery)
     msg.episodes = int(self.episodes)
     msg.sessionNonce = self.session_nonce
@@ -143,6 +145,13 @@ class SpeedGuard:
   state: State = State.IDLE
   unexplained_frames: int = 0
   explained_frames: int = 0
+  # Preserve the original control timer: alert-only allowance accounting must
+  # never advance recovery eligibility or change the next arbitration.
+  recovery_unexplained_frames: int = 0
+  recovery_explained_frames: int = 0
+  uncertain_episodes: int = 0
+  uncertain_active: bool = False
+  uncertain_clear_frames: int = 0
   allowance_frames: int = 0  # the bounded progress allowance left
   recovery: bool = False
   recovery_frames: int = 0  # frames since recovery began without progress
@@ -159,16 +168,16 @@ class SpeedGuard:
   output: GuardOutput = IDLE
 
   def reset(self) -> None:
-    episodes = self.episodes
+    episodes, uncertain_episodes = self.episodes, self.uncertain_episodes
     self.__init__()
-    self.episodes = episodes
+    self.episodes, self.uncertain_episodes = episodes, uncertain_episodes
 
   def update(self, inputs: GuardInputs) -> GuardOutput:
     if not inputs.long_active:
       if self.state is not State.IDLE and self.state is not State.EXPLAINED:
         self._log_resolution("openpilot stopped controlling the speed", inputs)
       self.reset()
-      self.output = GuardOutput(episodes=self.episodes)
+      self.output = GuardOutput(episodes=self.episodes, uncertain_episodes=self.uncertain_episodes)
       return self.output
     target_ok = math.isfinite(inputs.base_target) and inputs.base_target > 0. and math.isfinite(inputs.v_ego)
     deficit = inputs.base_target - inputs.v_ego if target_ok else 0.
@@ -191,6 +200,16 @@ class SpeedGuard:
     reasons = self._reasons(inputs, progress)
     self.limit_transition_frames = max(0, self.limit_transition_frames - 1)
     uncertain_stop = inputs.model_in and inputs.uncorroborated_stop
+    # Debounce a flickering developing classification without delaying visibility.
+    if uncertain_stop:
+      if not self.uncertain_active:
+        self.uncertain_episodes += 1
+      self.uncertain_active = True
+      self.uncertain_clear_frames = 0
+    else:
+      self.uncertain_clear_frames += 1
+      if self.uncertain_clear_frames * PLANNER_DT >= EXPLAINED_RESET_S:
+        self.uncertain_active = False
     driver = inputs.gas_pressed or inputs.brake_pressed or inputs.override
     in_deficit = deficit > DEFICIT_V
 
@@ -204,12 +223,22 @@ class SpeedGuard:
     # --- the deficit episode ------------------------------------------------------------------------------------------
     unexplained = in_deficit and not reasons
     if unexplained:
+      self.recovery_unexplained_frames += 1
+      self.recovery_explained_frames = 0
+    elif in_deficit:
+      self.recovery_explained_frames += 1
+      if self.recovery_explained_frames * PLANNER_DT >= EXPLAINED_RESET_S:
+        self.recovery_unexplained_frames = 0
+    real_reasons = [r for r in reasons if r not in (Reason.PROGRESS_ALLOWANCE, Reason.BOUNDED_RECOVERY)]
+    if unexplained:
       self.unexplained_frames += 1
       self.explained_frames = 0
-    elif in_deficit:
+    elif in_deficit and real_reasons:
       self.explained_frames += 1
       if self.explained_frames * PLANNER_DT >= EXPLAINED_RESET_S:
         self.unexplained_frames = 0
+    elif in_deficit:
+      self.explained_frames = 0  # allowance pauses; it is not a real explanation
     if Reason.PROGRESS_ALLOWANCE in reasons:
       self.allowance_frames = max(0, self.allowance_frames - 1)
     resolved = deficit <= RESOLVED_V or driver
@@ -218,9 +247,10 @@ class SpeedGuard:
     if resolved:
       self.episode_active = False
       self.unexplained_frames = self.explained_frames = 0
+      self.recovery_unexplained_frames = self.recovery_explained_frames = 0
       self.recovery_frames = self.alert_frames = 0
       self.recovery = False
-    elif self.state is State.ALERTING and reasons and self.explained_frames * PLANNER_DT >= EXPLAINED_RESET_S:
+    elif self.state is State.ALERTING and real_reasons and self.explained_frames * PLANNER_DT >= EXPLAINED_RESET_S:
       self._log_resolution(f"explained by {', '.join(r.value for r in reasons)}", inputs)
       self.alert_frames = 0
       self.episode_active = False
@@ -234,7 +264,8 @@ class SpeedGuard:
       self.recovery_frames = 0
 
     past_threshold = self.unexplained_frames * PLANNER_DT > DEFICIT_S
-    if past_threshold and not self.recovery and recovery_allowed:
+    recovery_threshold = self.recovery_unexplained_frames * PLANNER_DT > DEFICIT_S
+    if recovery_threshold and not self.recovery and recovery_allowed:
       self.recovery = True
       self.recovery_frames = 0
       if not self.episode_active:
@@ -243,7 +274,7 @@ class SpeedGuard:
       cloudlog.warning(self._describe(deficit, inputs) + ": restoring cruise authority")
     elif self.recovery:
       self.recovery_frames = 0 if progress or not unexplained else self.recovery_frames + 1
-    alerting_now = past_threshold and (not recovery_allowed
+    alerting_now = past_threshold and (not recovery_allowed or not self.recovery
                                        or (self.recovery and self.recovery_frames * PLANNER_DT > RECOVERY_ALERT_S))
     was_alerting = self.alert_frames > 0
     if alerting_now and not was_alerting:
@@ -278,7 +309,7 @@ class SpeedGuard:
     self.state = state
     self.output = GuardOutput(state=state, deficit=deficit, deficit_s=self.unexplained_frames * PLANNER_DT, reasons=tuple(reasons),
                               alert=alert, chime=chime, uncertain_stop=uncertain_stop, recovery=self.recovery,
-                              recover=self.recovery and recovery_allowed, episodes=self.episodes,
+                              recover=self.recovery and recovery_allowed, episodes=self.episodes, uncertain_episodes=self.uncertain_episodes,
                               allowance_remaining=self.allowance_frames * PLANNER_DT, no_motion_s=self.no_motion_frames * PLANNER_DT)
     return self.output
 

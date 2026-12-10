@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 from dataclasses import replace
 from unittest.mock import Mock
+from typing import Any
 
 import numpy as np
 import pytest
@@ -37,7 +38,7 @@ Reason = sg.Reason
 # --- the guard, pure ------------------------------------------------------------------------------------------------------
 
 def guard_inputs(**kw):
-  base = {'long_active': True, 'v_ego': 27., 'a_ego': 0., 'base_target': 35.8, 'base_source': 'cruise', 'a_final': -.13, 'model_in': True,
+  base: dict[str, Any] = {'long_active': True, 'v_ego': 27., 'a_ego': 0., 'base_target': 35.8, 'base_source': 'cruise', 'a_final': -.13, 'model_in': True,
           'backing': Backing.REQUEST, 'combined_active': True, 'mpc_lead': False, 'lead_guard': False}
   base.update(kw)
   return sg.GuardInputs(**base)
@@ -527,7 +528,7 @@ def test_the_guard_never_overrides_a_reason(monkeypatch, reason):
       assert expected in [x.value for x in out.reasons], (frame, out.reasons)
       seen = True
     if reason in ('strict_stop', 'developing') and frame > 5:
-      assert authority and out.uncertain_stop == (reason == 'strict_stop')
+      assert authority and out.uncertain_stop == (r.p.combined_speed.output.backing in (Backing.STRICT_STOP, Backing.DEVELOPING))
   assert seen
 
 
@@ -627,7 +628,8 @@ def test_speed_below_target_alert_is_delivered_with_one_chime(monkeypatch):
 
 
 @pytest.mark.parametrize("combined", [True, False])
-def test_uncertain_stop_alert_is_delivered_without_a_chime(monkeypatch, combined):
+@pytest.mark.parametrize("developing", [True, False])
+def test_uncertain_stop_alert_is_delivered_with_episode_chime(monkeypatch, combined, developing):
   from openpilot.sunnypilot.selfdrive.selfdrived import events
   from opendbc.car import structs
   r = ClosedLoop(monkeypatch, arb.MapEvidence.UNKNOWN)
@@ -641,7 +643,7 @@ def test_uncertain_stop_alert_is_delivered_without_a_chime(monkeypatch, combined
   r.source['radarState'].leadOne.present = False
   md = r.source['modelV2']
   md.action.desiredAcceleration = -1.
-  md.velocity.x = np.linspace(20., 0., 33).tolist()
+  md.velocity.x = np.linspace(20., 12. if developing else 0., 33).tolist()
   pm = Mock()
   for _ in range(3):
     r.advance()
@@ -653,7 +655,8 @@ def test_uncertain_stop_alert_is_delivered_without_a_chime(monkeypatch, combined
     receiver.add_from_msg(plan.events)
     args = [structs.CarParams(), r.source['carState'], {'longitudinalPlanSP': plan}, False, 0, None]
     alerts = [a for a in receiver.create_alerts([events.ET.WARNING], args) if a.alert_type.startswith('uncertainStop/')]
-    assert len(alerts) == 1 and alerts[0].audible_alert == events.AudibleAlert.none
+    assert len(alerts) == 1 and alerts[0].audible_alert == events.AudibleAlert.prompt
+    assert '/episode/' in alerts[0].alert_type
   # a mapped control ahead corroborates the stop: not uncertain
   r.p.combined_speed.map.evidence = lambda now=None: road_evidence(arb.MapEvidence.CONTROL_AHEAD, '', r.t)
   r.advance()

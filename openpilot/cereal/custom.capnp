@@ -340,6 +340,8 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
     noMotionSeconds @10 :Float32;    # s since a confirmed go without the truck moving
     sessionNonce @11 :UInt64;        # process identity; disambiguates episodes after plannerd restarts
 
+    uncertainEpisodes @12 :UInt32;  # independent uncertain-stop sound episodes
+
     enum State {
       idle @0;        # no deficit, or openpilot is not controlling the speed
       explained @1;   # a deficit with an evidence-backed reason
