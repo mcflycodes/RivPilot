@@ -58,10 +58,19 @@ jobs:
           # release.py verify derived and checked the build number (docs/RELEASING.md); tag names are unchanged.
           build_number=$(sed -n 's/^build_number: \([1-9][0-9]*\)$/\1/p' "$RUNNER_TEMP/release-notes.txt")
           [[ "$build_number" =~ ^[1-9][0-9]*$ ]] || { echo "::error::verified notes carry no build number"; exit 1; }
+          # Append this publication to the release record, re-validated against the live record and tags.
+          record_args=(--tag "$tag")
+          if [ -n "$PREVIOUS_RELEASE" ]; then record_args+=(--previous-release "$PREVIOUS_RELEASE"); fi
+          record=$(python3 tools/rivpilot/release/release.py record "$PREBUILT_SHA" "${record_args[@]}")
+          read -r record_old record_new record_number <<< "$record"
+          [[ "$record_new" =~ ^[0-9a-f]{40}$ && "$record_number" == "$build_number" ]] || { echo "::error::release record disagrees with verify"; exit 1; }
+          echo "Release record: ${record_old} -> ${record_new} (Build ${build_number})" >> "$GITHUB_STEP_SUMMARY"
           title="RivPilot Build ${build_number}"
           if [ -n "$PREVIOUS_RELEASE" ]; then title="${title} (rollback)"; fi
           git tag "$tag" "$PREBUILT_SHA"
+          # One atomic push: release branch, new tag and release record. The record ref has no lease and no '+',
+          # so it must fast-forward; a concurrent or rewritten record rejects the whole push.
           git push --atomic --force-with-lease="refs/heads/rivpilot:$old" origin \
-            "$PREBUILT_SHA:refs/heads/rivpilot" "refs/tags/$tag:refs/tags/$tag"
+            "$PREBUILT_SHA:refs/heads/rivpilot" "refs/tags/$tag:refs/tags/$tag" "$record_new:refs/heads/rivpilot-builds"
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$title" --notes-file "$RUNNER_TEMP/release-notes.txt"

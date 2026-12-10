@@ -546,8 +546,10 @@ jobs:
           git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
           gh auth setup-git
           old=$(git ls-remote origin refs/heads/rivpilot-staging | cut -f1)
-          # The human build number the device shows ("Build N"): the next one after the released commits.
-          # Promotion refuses this candidate if another build takes that number first (docs/RELEASING.md).
+          # The human build number the device shows ("Build N"): the next one in the release record (the
+          # rivpilot-builds branch). Promotion refuses this candidate if another build takes that number
+          # first (docs/RELEASING.md). Reading the record fetches it into this repository's object store
+          # only; just the staging commit is pushed below.
           build_number=$(python3 "${RUNNER_TEMP}/release.py" stamp-build-number .)
           git add -f .
           python3 "${RUNNER_TEMP}/release.py" manifest .

@@ -13,7 +13,7 @@ from openpilot.system.ui.widgets.label import UnifiedLabel, gui_label
 from openpilot.system.ui.lib.application import gui_app, FontWeight, MousePos, TextAlignment, TextAlignmentVertical
 from openpilot.selfdrive.ui.ui_state import ui_state, ChestnutState
 from openpilot.common.version import RELEASE_BRANCHES
-from openpilot.common.rivpilot_build import get_build_number, home_version_text
+from openpilot.common.rivpilot_build import displayed_build_number, home_version_text
 
 HEAD_BUTTON_FONT_SIZE = 40
 HOME_PADDING = 8
@@ -136,7 +136,8 @@ class MiciHomeLayout(Widget):
     self._on_alerts_click: Callable | None = None
     self._alert_count_callback: Callable[[], int] | None = None
 
-    self._build_number = get_build_number()
+    # RivPilot: shown on the promoted rivpilot channel only, never for a staging candidate
+    self._build_number = displayed_build_number(ui_state.params.get("GitBranch"))
     self._version_text = self._get_version_text()
 
     self._usb_icon = IconWidget("icons_mici/usb.png", (62, 40))

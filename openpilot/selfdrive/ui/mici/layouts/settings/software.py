@@ -5,7 +5,7 @@ from enum import IntEnum
 from collections.abc import Callable
 
 from openpilot.common.version import available_update_branches
-from openpilot.common.rivpilot_build import get_build_number, software_title
+from openpilot.common.rivpilot_build import displayed_build_number, software_fallback_text, software_title
 from openpilot.common.time_helpers import system_time_valid
 from openpilot.selfdrive.ui.mici.layouts.settings.device.device_layout import EngagedConfirmationButton
 from openpilot.selfdrive.ui.mici.widgets.info import InfoLayoutMici
@@ -37,8 +37,9 @@ class UpdaterState(IntEnum):
 class SoftwareInfoLayoutMici(InfoLayoutMici):
   def __init__(self):
     super().__init__("RivPilot", "", "branch", "")
-    # RivPilot: the stamped build number leads when present; otherwise the title stays "RivPilot"
-    self.title1.set_text(software_title("RivPilot", get_build_number()))
+    # RivPilot: the build number of a promoted release leads; otherwise the title stays "RivPilot"
+    self._build_number = displayed_build_number(ui_state.params.get("GitBranch"))
+    self.title1.set_text(software_title("RivPilot", self._build_number))
 
   def _update_state(self):
     super()._update_state()
@@ -49,8 +50,11 @@ class SoftwareInfoLayoutMici(InfoLayoutMici):
       self.subtext1.set_text(f"{version} ({date})")
       self.subtext2.set_text(f"{branch} ({commit})")
     else:
-      self.subtext1.set_text(ui_state.params.get("Version") or "N/A")
-      self.subtext2.set_text(ui_state.params.get("GitBranch") or "N/A")
+      # empty when updates are disabled; a promoted release still shows its short commit
+      version_text, branch_text = software_fallback_text(ui_state.params.get("Version"), ui_state.params.get("GitBranch"),
+                                                         ui_state.params.get("GitCommit"), self._build_number)
+      self.subtext1.set_text(version_text)
+      self.subtext2.set_text(branch_text)
 
 
 class CheckUpdateButton(BigButton):

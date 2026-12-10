@@ -2,7 +2,7 @@ import subprocess
 import time
 import datetime
 from openpilot.common.version import available_update_branches
-from openpilot.common.rivpilot_build import get_build_number, with_build_prefix
+from openpilot.common.rivpilot_build import displayed_build_number, with_build_prefix
 from openpilot.common.time_helpers import system_time_valid
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app
@@ -57,7 +57,8 @@ class SoftwareLayout(Widget):
   def __init__(self):
     super().__init__()
 
-    self._build_number = get_build_number()  # RivPilot: display-only prefix of the current version
+    # RivPilot: display-only prefix of the current version, on the promoted rivpilot channel only
+    self._build_number = displayed_build_number(ui_state.params.get("GitBranch"))
     self._onroad_label = ListItem(lambda: tr("Updates are only downloaded while the car is off."), action_item=None)
     self._version_item = text_item(lambda: tr("Current RivPilot Version"),
                                    with_build_prefix(ui_state.params.get("UpdaterCurrentDescription") or "", self._build_number))
