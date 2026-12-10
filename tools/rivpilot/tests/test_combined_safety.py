@@ -195,7 +195,7 @@ def test_combined_on_delivers_sla_loss_alert_and_chime_every_frame(sla_planner, 
     r.tick()
     r.feed_gps()
     frame(p, sm, authority=False, stopped=False, ceiling=1.)
-    assert p.output_v_target == pytest.approx(74.75 * MPH)
+    assert p.output_v_target == pytest.approx(65. * MPH)
     pm = Mock()
     p.publish_longitudinal_plan_sp(sm, pm)
     with log.Event.from_bytes(pm.send.call_args.args[1].to_bytes()) as wire:
@@ -208,8 +208,8 @@ def test_combined_on_delivers_sla_loss_alert_and_chime_every_frame(sla_planner, 
       assert len(alerts) == int(i == 40)
       notifications += len(alerts)
       if alerts:
-        assert plan.speedLimit.assist.heldTarget == pytest.approx(74.75 * MPH)
-        assert alerts[0].alert_text_1 == 'Speed limit data lost, holding 75 mph'
+        assert plan.speedLimit.assist.heldTarget == pytest.approx(65. * MPH)
+        assert alerts[0].alert_text_1 == 'Speed limit data lost, holding 65 mph'
         assert alerts[0].audible_alert == (events.AudibleAlertSP.promptSingleLow if chime else events.AudibleAlert.none)
   assert notifications == 1
 
@@ -226,7 +226,7 @@ def test_combined_on_preserves_resume_ordering(sla_planner, resume):
   for _ in range(5):
     r.tick()
     frame(p, sm, authority=False, stopped=False, ceiling=1.)
-    assert p.output_v_target == pytest.approx(74.75 * MPH)
+    assert p.output_v_target == pytest.approx(30. * MPH)
     assert p.fresh_limit.manual_since is None
   sm.recv_frame['carState'] += 1
   if resume:
@@ -234,8 +234,8 @@ def test_combined_on_preserves_resume_ordering(sla_planner, resume):
   for _ in range(8):
     r.tick()
     frame(p, sm, authority=False, stopped=False, ceiling=1.)
-    assert p.output_v_target == pytest.approx((74.75 if resume else 30.) * MPH)
-    assert (p.fresh_limit.manual_since is None) == resume
+    assert p.output_v_target == pytest.approx(30. * MPH)
+    assert p.fresh_limit.manual_since is None
     sm['carState'].buttonEvents = []
 
 

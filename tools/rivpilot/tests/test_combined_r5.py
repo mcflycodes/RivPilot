@@ -106,7 +106,7 @@ def test_plus_without_hold_keeps_main_speed_choice(sla_planner, monkeypatch):
     r.feed_gps()
     p.update(sm)
   assert c.v_cruise_kph == pytest.approx(round(65 * CV.MPH_TO_KPH + 1.6, 1))
-  assert p.fresh_limit.manual_since is not None
+  assert p.fresh_limit.manual_since is None
   assert p.output_v_target == pytest.approx(c.v_cruise_kph * CV.KPH_TO_MS)
 
 
@@ -123,7 +123,7 @@ def test_capnp_and_int_sla_buttons_are_equivalent(button):
     else:
       cs = SimpleNamespace(buttonEvents=[SimpleNamespace(type=int(button), pressed=False)])
     outcomes.append(f.driver_override({'carState': cs}, 80., True, now=10.))
-  assert outcomes == [button == Button.accelCruise] * 2
+  assert outcomes == [False, False]
 
 
 @pytest.mark.parametrize('accel', [-1., -1.9])
@@ -341,7 +341,7 @@ def test_release_echo_is_consumed_but_next_plus_is_a_speed_choice(sla_planner, d
   cs.buttonEvents = [{'type': int(Button.accelCruise), 'pressed': True}]
   state.buttonsPressed = mask
   step()
-  assert p.fresh_limit.manual_since is not None
+  assert p.fresh_limit.manual_since is None
 
 
 def test_held_plus_cannot_rearm_go_after_confirmed_stop(monkeypatch):

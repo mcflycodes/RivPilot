@@ -111,9 +111,9 @@ def test_limit_transition_explains_slowing_to_a_lowered_target_for_five_seconds(
   g = sg.SpeedGuard()
   drive(g, 10, base_target=35.8, v_ego=35.8)
   for frame in range(round(sg.LIMIT_TRANSITION_S / DT)):
-    out = g.update(guard_inputs(base_target=25., v_ego=30., a_final=-1.))
+    out = g.update(guard_inputs(base_target=25., v_ego=30., a_final=-1., base_is_limit_cap=True))
     assert Reason.LIMIT_TRANSITION in out.reasons, frame
-  assert Reason.LIMIT_TRANSITION not in g.update(guard_inputs(base_target=25., v_ego=30., a_final=-1.)).reasons
+  assert Reason.LIMIT_TRANSITION not in g.update(guard_inputs(base_target=25., v_ego=30., a_final=-1., base_is_limit_cap=True)).reasons
 
 
 @pytest.mark.parametrize('backing', [Backing.REQUEST, Backing.RETAINED, Backing.NONE])

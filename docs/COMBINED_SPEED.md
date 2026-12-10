@@ -536,7 +536,8 @@ final selection; runs whenever openpilot controls the speed, in combined mode an
 - A deficit is vEgo more than 3 mph (`DEFICIT_MPH`) below the effective base target. It is
   unexplained when no evidence-backed reason holds this frame: a lead constraint (lead MPC,
   lead guard or brake, stopped lead, lead-backed authority), a curve cap (model curve offset,
-  SCC vision/map or curve source, the turn grip budget), a limit transition (5 s after the
+  SCC vision/map or curve source, the turn grip budget), an SLA limit transition (only while the capnp source is SLA; a stalk-bound
+  source revokes this reason, and the allowance remains bounded to 5 s after the
   base target fell), an identified mapped control, a driver action (gas, brake, override), a
   forced slowdown, degraded inputs, actuator saturation (2 s of commanded acceleration the
   truck does not deliver), a credible stop (the model's strict stop evidence, or a developing
