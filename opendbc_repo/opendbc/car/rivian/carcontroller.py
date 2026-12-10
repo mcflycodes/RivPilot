@@ -4,8 +4,10 @@ from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.rivian.angle_toggle import AngleSteerToggle
+from opendbc.car.rivian.stalk import ACC_MIN_ENGAGE_SPEED
 from opendbc.car.rivian.ext_controller import ExternalController, get_safety_CP  # noqa: F401
-from opendbc.car.rivian.riviancan import create_angle_steering, create_lka_steering, create_longitudinal, create_wheel_touch, create_adas_status, create_acm_status
+from opendbc.car.rivian.riviancan import (create_angle_steering, create_lka_steering, create_longitudinal,
+                                       create_wheel_touch, create_adas_status, create_acm_status)
 from opendbc.car.rivian.values import CarControllerParams, RivianFlags
 from opendbc.safety import ALTERNATIVE_EXPERIENCE
 
@@ -28,7 +30,7 @@ BRAKE_DROPS_LATERAL = ALTERNATIVE_EXPERIENCE.MADS_DISENGAGE_LATERAL_ON_BRAKE | A
 # The stock ACM answers an ACC stalk press within ~30 ms when it takes it. If it hasn't after this long, it declined.
 ACM_ENGAGE_TIMEOUT_FRAMES = 50  # 0.5 s
 # The stock ACM refuses ACC below this speed unless it has a lead
-ACM_MIN_ENGAGE_SPEED = 20 * CV.MPH_TO_MS
+ACM_MIN_ENGAGE_SPEED = ACC_MIN_ENGAGE_SPEED
 
 
 class CarController(CarControllerBase, MadsCarController):
@@ -68,7 +70,7 @@ class CarController(CarControllerBase, MadsCarController):
     self._angle_eff_last = False
     self._angle_phase_last = 0
     self._angle_sat_last = None  # None sentinel: first frame always writes, seeding the param so a
-                                 # stale True from a prior boot cannot latch the warning on
+    # stale True from a prior boot cannot latch the warning on
     # "always torque below speed" setting (mph param -> m/s, 0 = off) and its latched state
     self._angle_min_speed_ms = 0.0
     self._low_speed_torque = False
@@ -216,11 +218,15 @@ class CarController(CarControllerBase, MadsCarController):
       # Forward VDM_AdasSts to the ACM. If openpilot would refuse to engage (NO_ENTRY), hide the driver's ACC-on stalk
       # request so the ACM never enters ACC: once it is in ACC with nothing accepting its long request, it latches an
       # ACC fault that only clears when the car sleeps (a spoofed cancel does not prevent it). Cancels pass through.
+      if getattr(CS, 'stalk_gear_operation', False):
+        self.engage_press_frames = 0
+        self.engage_request_blocked = False
+        self.engage_request_refused = None
       block_engage = not self.openpilot_engageable and not CS.out.cruiseState.enabled
       if CS.vdm_adas_status:
         engage_request = any(msg["VDM_UserAdasRequest"] in (3, 4) for msg in CS.vdm_adas_status)
         # VDM_UserAdasRequest: 0=IDLE, 1=UP_1, 2=UP_2, 3=DOWN_1, 4=DOWN_2. The ACC stalk is also the gear selector, so
-        # only a stalk-down while already in Drive is an ACC press; a stalk-down out of R/N/P is a gear change.
+        # carstate has already removed gear gestures; require Drive here as well.
         in_drive = CS.out.gearShifter == GearShifter.drive
         # rising edge of a blocked request: card surfaces it so selfdrived shows the noEntry reason
         if block_engage and engage_request and in_drive and not self.engage_request_prev:

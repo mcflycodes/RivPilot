@@ -702,6 +702,10 @@ class SelfdriveD:
       self.events.remove(EventName.buttonEnable)
     if not self.CP.passive and self.initialized:
       self.enabled, self.active = self.state_machine.update(self.events)
+    # The refused ACC request has now produced its no-entry alert. It is not a
+    # panda-recognized lateral engage request; only pcmEnable may engage via UEM.
+    if self.CP.brand == 'rivian':
+      self.events.remove(EventName.buttonEnable)
     if not self.CP.notCar:
       self.mads.update(CS)
     self.update_alerts(CS)
