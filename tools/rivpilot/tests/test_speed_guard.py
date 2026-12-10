@@ -198,6 +198,11 @@ def test_progress_allowance_after_engage_is_bounded():
   for _ in range(FRAMES_5S + 1):
     out = g.update(guard_inputs(v_ego=25.8, a_final=.5, a_ego=.5))
   assert out.alert and not out.recover and Reason.PROGRESS_ALLOWANCE not in out.reasons
+  # A fresh set-speed allowance cannot erase the episode after the budget ran out.
+  episode = out.episodes
+  for _ in range(round(sg.EXPLAINED_RESET_S / DT) + 1):
+    out = g.update(guard_inputs(v_ego=25.8, base_target=36.8, a_final=.5, a_ego=.5))
+    assert out.alert and out.episodes == episode and out.deficit_s > sg.DEFICIT_S
 
 
 def test_target_increase_restarts_the_allowance_and_a_small_deficit_gets_the_minimum():
