@@ -338,6 +338,7 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
     episodes @8 :UInt32;          # alert episodes since the planner started
     allowanceRemaining @9 :Float32;  # s of the bounded progress allowance after engage or a target increase
     noMotionSeconds @10 :Float32;    # s since a confirmed go without the truck moving
+    sessionNonce @11 :UInt64;        # process identity; disambiguates episodes after plannerd restarts
 
     enum State {
       idle @0;        # no deficit, or openpilot is not controlling the speed

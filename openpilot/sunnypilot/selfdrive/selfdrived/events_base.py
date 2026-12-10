@@ -63,7 +63,7 @@ class Alert:
 
     self.creation_delay = creation_delay
 
-    self.sound_episode: int | None = None
+    self.sound_episode: str | None = None
     self.alert_type = ""
     self.event_type: str | None = None
 

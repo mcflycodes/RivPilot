@@ -76,8 +76,8 @@ def test_unexplained_deficit_restores_cruise_authority_after_more_than_five_seco
   (Reason.LEAD_CONSTRAINT, {'lead_stopped_close': True}),
   (Reason.LEAD_CONSTRAINT, {'backing': Backing.LEAD}),
   (Reason.CURVE_CAP, {'curve_offset': -.1}),
-  (Reason.CURVE_CAP, {'base_source': 'curveSpeed'}),
-  (Reason.CURVE_CAP, {'base_source': 'sccVision'}),
+  (Reason.CURVE_CAP, {'base_source': 'curveSpeed', 'base_is_curve_cap': True}),
+  (Reason.CURVE_CAP, {'base_source': 'sccVision', 'base_is_curve_cap': True}),
   (Reason.CURVE_CAP, {'turn_accel_limit': .1}),
   (Reason.IDENTIFIED_CONTROL, {'backing': Backing.CONTROL}),
   (Reason.DRIVER_ACTION, {'gas_pressed': True}),
@@ -436,7 +436,7 @@ def i25_run(monkeypatch, combined=True, evidence=arb.MapEvidence.UNKNOWN, second
 
 def test_i25_unknown_braking_matches_immutable_main_baseline(monkeypatch):
   baseline = json.loads((Path(__file__).parent / 'fixtures/speed_guard_main_baseline.json').read_text())
-  assert baseline['revision'] == '3c2100ae4d5a68623810c6834ecb113e23b185b2'
+  assert baseline['revision'] == '7b736189099c68f1f952817018cb26877c117e50'
   rows = i25_run(monkeypatch)
   assert len(rows) == baseline['frames']
   assert sum(row['model'] for row in rows) == baseline['model_frames']

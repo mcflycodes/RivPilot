@@ -1,7 +1,7 @@
 """Synthetic I-25-shaped immutable-baseline replay and telemetry cost measurement.
 
 Run from an environment with the testing extra and host-only pytest/pycryptodome:
-  python tools/rivpilot/replay/speed_guard_baseline.py /path/to/detached/3c2100ae
+  python tools/rivpilot/replay/speed_guard_baseline.py /path/to/detached/7b736189
 The checkout argument supplies ALL product code, schemas and planner fixtures.
 No device access, coordinates or recorded route data are used.
 """

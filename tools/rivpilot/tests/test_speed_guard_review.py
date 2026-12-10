@@ -49,9 +49,9 @@ def test_ambiguous_braking_never_expires_on_clear_map():
 
 def test_recovery_is_cancelled_when_a_curve_appears():
   guard = sg.SpeedGuard()
-  # Inject an already active recovery, then present new evidence on the next frame.
-  guard.recovery = True
-  out = guard.update(guard_inputs(curve_offset=-.3))
+  recovered = drive(guard, FRAMES_5S + 1, clearance=True)
+  assert recovered.recover and recovered.recovery
+  out = guard.update(guard_inputs(clearance=True, curve_offset=-.3))
   assert not out.recover and not out.recovery
 
 

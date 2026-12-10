@@ -58,7 +58,8 @@ def speed_below_target_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.
     "Check road / take control",
     AlertStatus.userPrompt, AlertSize.mid,
     Priority.LOW, VisualAlert.none, AudibleAlert.prompt, .2)
-  alert.sound_episode = int(sm['longitudinalPlanSP'].speedGuard.episodes)
+  guard = sm['longitudinalPlanSP'].speedGuard
+  alert.sound_episode = f'{guard.sessionNonce}:{guard.episodes}'
   return alert
 
 

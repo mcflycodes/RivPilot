@@ -1306,7 +1306,21 @@
     "tools/rivpilot/tests/test_combined_junction.py::test_continuation_with_two_cross_approaches_is_not_a_split[126.0]",
     "tools/rivpilot/tests/test_combined_junction.py::test_continuation_with_two_cross_approaches_is_not_a_split[250.0]",
     "tools/rivpilot/tests/test_combined_junction.py::test_split_endpoint_requires_complete_noncircular_continuation[complete]",
-    "tools/rivpilot/tests/test_combined_junction.py::test_split_endpoint_requires_complete_noncircular_continuation[circular]"
+    "tools/rivpilot/tests/test_combined_junction.py::test_split_endpoint_requires_complete_noncircular_continuation[circular]",
+    "tools/rivpilot/tests/test_speed_guard_r2.py::test_real_capnp_source_explains_curve_and_blocks_clearance[4]",
+    "tools/rivpilot/tests/test_speed_guard_r2.py::test_real_capnp_source_explains_curve_and_blocks_clearance[1]",
+    "tools/rivpilot/tests/test_speed_guard_r2.py::test_real_capnp_source_explains_curve_and_blocks_clearance[2]",
+    "tools/rivpilot/tests/test_speed_guard_r2.py::test_real_capnp_source_explains_curve_and_blocks_clearance[0]",
+    "tools/rivpilot/tests/test_speed_guard_r2.py::test_real_capnp_source_explains_curve_and_blocks_clearance[3]",
+    "tools/rivpilot/tests/test_speed_guard_r2.py::test_guard_log_names_real_capnp_sources[0]",
+    "tools/rivpilot/tests/test_speed_guard_r2.py::test_guard_log_names_real_capnp_sources[1]",
+    "tools/rivpilot/tests/test_speed_guard_r2.py::test_guard_log_names_real_capnp_sources[2]",
+    "tools/rivpilot/tests/test_speed_guard_r2.py::test_guard_log_names_real_capnp_sources[3]",
+    "tools/rivpilot/tests/test_speed_guard_r2.py::test_guard_log_names_real_capnp_sources[4]",
+    "tools/rivpilot/tests/test_speed_guard_r2.py::test_refused_model_drag_does_not_leak_into_curve_braking[-0.05]",
+    "tools/rivpilot/tests/test_speed_guard_r2.py::test_refused_model_drag_does_not_leak_into_curve_braking[-0.13]",
+    "tools/rivpilot/tests/test_speed_guard_r2.py::test_refused_model_drag_does_not_leak_into_curve_braking[-0.3]",
+    "tools/rivpilot/tests/test_speed_guard_r2.py::test_planner_restart_does_not_reuse_delivered_sound_episode"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

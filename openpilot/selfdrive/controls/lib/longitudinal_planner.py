@@ -33,6 +33,8 @@ J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
 A_CRUISE_MIN = -0.5
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
+CAP_SOURCES = frozenset((TargetSource.curveSpeed, TargetSource.sccVision, TargetSource.sccMap))
+TARGET_SOURCE_NAMES = {value: name for name, value in TargetSource.schema.enumerants.items()}
 
 # sunnypilot "Use Legacy (Chill) Speed Control" on: the cruise limits of the Chill planner that upstream
 # removed in #39097, restored unchanged.
@@ -251,7 +253,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       guard_recovery=bool(self.guard.recovery), a_final=float(self.output_a_target))
     self.guard = self.speed_guard.update(speed_guard.GuardInputs(
       long_active=not reset_state and bool(self.CP.openpilotLongitudinalControl), v_ego=float(cs.vEgo), a_ego=float(cs.aEgo),
-      base_target=float(base_target), base_source=getattr(getattr(self, 'source', TargetSource.cruise), 'name', 'cruise'),
+      base_target=float(base_target), base_source=TARGET_SOURCE_NAMES.get(self.source, 'unknown'), base_is_curve_cap=self.source in CAP_SOURCES,
       a_final=float(self.output_a_target),
       model_in=bool(self.model_controls_speed), backing=backing, combined_active=bool(self.combined_active),
       mpc_lead=mpc_lead, lead_guard=lead_guard, lead_stopped_close=bool(inputs.lead_stopped_close) if inputs is not None else False,
@@ -334,7 +336,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # device-patch combined-speed: after the solve, so the arbiter sees this cycle's collision warning
     self._arbitrate_model_controls_speed(sm, v_ego, reset_state, fcw=self.mpc.crash_cnt > 0, nonmodel_target=v_cruise,
                                          curve_clear=(math.isfinite(curve_offset) and curve_offset >= 0.
-                                                      and getattr(self.source, 'name', '') not in speed_guard.CAP_SOURCES))
+                                                      and self.source not in CAP_SOURCES))
 
     # Save starting point for next iteration
     a_prev = self.output_a_target
@@ -450,9 +452,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e, final_limiter.MODEL))
     if self.combined_active and not self.model_controls_speed and math.isfinite(curve_offset) and curve_offset < 0.:
       # Curve braking is independent of the model's speed authority. Preserve its
-      # finite raw candidate when the map/arbiter hands speed back to cruise.
-      curve_brake = min(output_a_target_e2e, 0.)
-      candidates.append((curve_brake, LongitudinalPlanSource.e2e, output_should_stop_e2e, final_limiter.CURVE))
+      # offset only: neither refused model drag nor its stop flag may leak back in.
+      curve_brake = min(curve_offset, 0.)
+      candidates.append((curve_brake, LongitudinalPlanSource.e2e, should_stop(v_ego, curve_brake), final_limiter.CURVE))
     if self.hold_stop:
       # device-patch combined-speed: a held stop (mapped stop sign until the driver goes, stopped lead close ahead)
       # stays whoever has the speed, so a hand-back to cruise cannot set off

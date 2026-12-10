@@ -13,6 +13,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 import math
+import secrets
 
 from openpilot.common.constants import CV
 from openpilot.common.swaglog import cloudlog
@@ -39,7 +40,7 @@ NO_MOTION_S = 5.0  # s after a confirmed go without the truck moving
 CHIME_S = 1.0  # the alert's chime plays for the first second of an episode (soundd plays a single-shot sound once)
 CURVE_OFFSET_ACCEL = -0.05  # m/s^2: the model's curve offset is slowing the truck
 TURN_ACCEL_LIMIT = PROGRESS_ACCEL  # the cruise law's grip budget in a turn leaves less than this: a curve cap
-CAP_SOURCES = ("curveSpeed", "sccVision", "sccMap")  # LongitudinalPlanSource names that are curve caps
+SESSION_NONCE = secrets.randbits(64)  # one identity per plannerd process; counters may restart
 FRAMES = round(1. / PLANNER_DT)
 
 
@@ -81,6 +82,7 @@ class GuardInputs:
   combined_active: bool  # the arbiter decides: recovery is possible
   mpc_lead: bool  # the MPC candidate follows a lead
   lead_guard: bool  # the closing-lead guard or the corroborated lead brake is active
+  base_is_curve_cap: bool = False  # planner compares capnp enum values, not display names
   lead_stopped_close: bool = False
   curve_offset: float = 0.  # the model's curve offset this frame
   turn_accel_limit: float = math.inf  # the cruise law's grip budget in the current turn (model out)
@@ -110,6 +112,7 @@ class GuardOutput:
   recovery: bool = False  # cruise authority restored in this episode
   recover: bool = False  # the arbiter input: expedite a cleared, nonbraking handback
   episodes: int = 0
+  session_nonce: int = field(default_factory=lambda: SESSION_NONCE)
   allowance_remaining: float = 0.
   no_motion_s: float = 0.
 
@@ -126,6 +129,7 @@ class GuardOutput:
     msg.uncertainStop = bool(self.uncertain_stop)
     msg.recovery = bool(self.recovery)
     msg.episodes = int(self.episodes)
+    msg.sessionNonce = self.session_nonce
     msg.allowanceRemaining = _finite(self.allowance_remaining)
     msg.noMotionSeconds = _finite(self.no_motion_s)
 
@@ -289,7 +293,7 @@ class SpeedGuard:
       reasons.append(Reason.DEGRADED_INPUTS)
     if inputs.lead_guard or inputs.mpc_lead or inputs.lead_stopped_close or (inputs.model_in and inputs.backing is Backing.LEAD):
       reasons.append(Reason.LEAD_CONSTRAINT)
-    if inputs.curve_offset <= CURVE_OFFSET_ACCEL or inputs.base_source in CAP_SOURCES or inputs.turn_accel_limit < TURN_ACCEL_LIMIT:
+    if inputs.curve_offset <= CURVE_OFFSET_ACCEL or inputs.base_is_curve_cap or inputs.turn_accel_limit < TURN_ACCEL_LIMIT:
       reasons.append(Reason.CURVE_CAP)
     if self.limit_transition_frames > 0:
       reasons.append(Reason.LIMIT_TRANSITION)

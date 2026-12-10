@@ -527,7 +527,7 @@ whether it is retained without an evidence-backed reason (`modelRetained`), whet
 evidence already declined the model request (`modelRefused`), the lead guard
 and lead brake timers, the recovery ramp, the hand-back blending and the final acceleration.
 `speedGuard` carries the guard below: `state`, `deficit`, `deficitSeconds`, `reasons`,
-`alert`, `chime`, `uncertainStop`, `recovery`, `episodes`, `allowanceRemaining`,
+`alert`, `chime`, `uncertainStop`, `recovery`, `episodes`, `sessionNonce`, `allowanceRemaining`,
 `noMotionSeconds`.
 
 **The speed guard** (`combined_speed/speed_guard.py`, pure logic fed by the planner after its
@@ -555,7 +555,8 @@ final selection; runs whenever openpilot controls the speed, in combined mode an
   explains the deficit for a full second, the driver acts, or longitudinal control ends.
   Start and resolution are logged. Episode identity travels through alert selection to soundd:
   preemption cannot consume an undelivered chime or restart one already delivered. The
-  `speedGuard.chime` first-second field is diagnostic; sound delivery uses `episodes`.
+  `speedGuard.chime` first-second field is diagnostic; sound delivery uses the process
+  `sessionNonce` plus `episodes`, so restarting plannerd cannot reuse an already delivered sound token.
 - Bounded progress allowance: after engage or a base-target increase, frames in which the planner
   accelerates or the speed rises are excused for the time the cruise ramp needs (deficit over
   0.3 m/s², 5 to 30 s); frames without progress still count.
