@@ -114,6 +114,9 @@ class EventsSP(EventsBase):
 
 
 EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
+  EventNameSP.rivianLateralUnavailable: {
+    ET.NO_ENTRY: NoEntryAlert("Tap stalk up to enable steering"),
+  },
   EventNameSP.laneChangeDataUnavailable: {
     ET.WARNING: Alert("Lane change blocked", "Blind-spot data unavailable",
                       AlertStatus.userPrompt, AlertSize.mid, Priority.MID,

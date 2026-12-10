@@ -592,8 +592,9 @@ struct OnroadEventSP @0xda96579883444c35 {
     laneChangePaused @39;
     laneChangePausedTakeControl @40;
     laneChangeDataUnavailable @41;
-    speedBelowTarget @42;  # RivPilot no-silent-slowdown guard: persistent, one chime per episode (longitudinalPlanSP.speedGuard)
-    uncertainStop @43;     # RivPilot: the model is stopping on its own evidence, uncorroborated by the map or a lead
+    rivianLateralUnavailable @42;
+    speedBelowTarget @43;  # RivPilot no-silent-slowdown guard: persistent, one chime per episode (longitudinalPlanSP.speedGuard)
+    uncertainStop @44;     # RivPilot: the model is stopping on its own evidence, uncorroborated by the map or a lead
   }
 }
 
