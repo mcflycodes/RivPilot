@@ -78,7 +78,7 @@ def test_migration_exception_is_atomic(tmp_path, failure):
 def test_marker_registered_and_manager_only_startup():
   root = Path(__file__).resolve().parents[3]
   keys = (root / 'openpilot/common/params_keys.h').read_text()
-  assert '{"RivPilotDefaultsVersion", {PERSISTENT, INT, "0"}}' in keys
+  assert '{"RivPilotDefaultsVersion", {PERSISTENT | BACKUP, INT, "0"}}' in keys
   manager = (root / 'openpilot/system/manager/manager.py').read_text()
   assert 'initialize_defaults(params, offroad=was_offroad)' in manager.split('def manager_init')[1].split('def manager_cleanup')[0]
   assert 'initialize_defaults(' not in manager.split('def manager_thread')[1]

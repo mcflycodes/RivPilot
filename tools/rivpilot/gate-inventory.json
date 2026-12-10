@@ -1466,7 +1466,18 @@
     "tools/rivpilot/tests/test_build4_defaults.py::test_rivian_map_only_preserves_stored_policy[False-4-1]",
     "tools/rivpilot/tests/test_build4_defaults.py::test_rivian_map_only_preserves_stored_policy[True-0-2]",
     "tools/rivpilot/tests/test_build4_defaults.py::test_rivian_map_only_preserves_stored_policy[True-4-2]",
-    "tools/rivpilot/tests/test_build4_defaults.py::test_post_commit_sync_error_restores_original_snapshot"
+    "tools/rivpilot/tests/test_build4_defaults.py::test_post_commit_sync_error_restores_original_snapshot",
+    "tools/rivpilot/tests/test_pr50_review_r1.py::test_camera_loop_never_reads_params_and_rate_limits_errors",
+    "tools/rivpilot/tests/test_pr50_review_r1.py::test_mici_mode_index_clamped[-1-off]",
+    "tools/rivpilot/tests/test_pr50_review_r1.py::test_mici_mode_index_clamped[0-off]",
+    "tools/rivpilot/tests/test_pr50_review_r1.py::test_mici_mode_index_clamped[3-assist]",
+    "tools/rivpilot/tests/test_pr50_review_r1.py::test_mici_mode_index_clamped[99-assist]",
+    "tools/rivpilot/tests/test_pr50_review_r1.py::test_mici_mode_index_clamped[None-off]",
+    "tools/rivpilot/tests/test_pr50_review_r1.py::test_observer_constructed_only_in_init_and_resolver_once",
+    "tools/rivpilot/tests/test_pr50_review_r1.py::test_offset_refresh_runs_on_existing_params_thread",
+    "tools/rivpilot/tests/test_pr50_review_r1.py::test_restore_preserves_migrated_user_choices[False]",
+    "tools/rivpilot/tests/test_pr50_review_r1.py::test_restore_preserves_migrated_user_choices[True]",
+    "tools/rivpilot/tests/test_pr50_review_r1.py::test_shadow_uses_cached_values"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

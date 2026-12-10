@@ -99,7 +99,9 @@ class DrivingLayoutMici(NavScroller):
   def _update_toggles(self):
     ui_state.update_params()
     self._initial_cruise_speed.refresh()
-    self._speed_limit_mode.set_value(self._speed_limit_mode._options[ui_state.params.get("SpeedLimitMode", return_default=True) or 0])
+    mode = ui_state.params.get("SpeedLimitMode", return_default=True) or 0
+    mode = max(0, min(len(self._speed_limit_mode._options) - 1, mode))
+    self._speed_limit_mode.set_value(self._speed_limit_mode._options[mode])
 
     # CP gating: personality and curve speed control only apply with OP longitudinal control.
     # Hide-only -- do NOT delete the param (that clobbers a value set via sunnylink); the

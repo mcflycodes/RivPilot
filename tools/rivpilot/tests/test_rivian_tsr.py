@@ -9,7 +9,6 @@ from openpilot.cereal import custom
 from openpilot.common.constants import CV
 from openpilot.sunnypilot.selfdrive.car.rivian_tsr import RivianTSR, publish_shadow
 from openpilot.selfdrive.ui.sunnypilot.onroad.camera_limit import camera_limit_label, draw_camera_limit
-from .host_env import MemoryParams
 
 
 def frames(speed=65, counter=0, units=1, bus=1):
@@ -59,12 +58,11 @@ def test_wrong_bus_missing_units_and_short_frame():
 @pytest.mark.parametrize('offset_type,value,expected', [(0, 0, 45), (1, 8, 53), (2, 15, 51.75)])
 def test_shadow_cap_and_disagreement(offset_type, value, expected):
   output = custom.CarStateSP.new_message()
-  params = MemoryParams({'SpeedLimitOffsetType': offset_type, 'SpeedLimitValueOffset': value})
-  publish_shadow(output, 45 * CV.MPH_TO_MS, 80 * CV.MPH_TO_MS, 65 * CV.MPH_TO_MS, params)
+  publish_shadow(output, 45 * CV.MPH_TO_MS, 80 * CV.MPH_TO_MS, 65 * CV.MPH_TO_MS, offset_type, value, False)
   assert output.rivianCameraShadowCap == pytest.approx(expected * CV.MPH_TO_MS)
   assert output.rivianCameraMapDisagreement == pytest.approx(-20 * CV.MPH_TO_MS)
   assert output.speedLimit == 0  # The car-source resolver input is never written.
-  publish_shadow(output, 0, 30, 0, params)
+  publish_shadow(output, 0, 30, 0, offset_type, value, False)
   assert not output.rivianCameraLimitValid
   assert output.rivianCameraShadowCap == 0
 

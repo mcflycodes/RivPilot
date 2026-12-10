@@ -237,3 +237,12 @@ zone boundary or be wrong; disappearance does not mean a restriction ended.
 selected speed and configured offset, and camera-minus-map disagreement with a
 separate map-valid flag. This shadow cap is not a qualified SLA target and is never
 fed to the resolver, planner, combined-speed arbiter or speed guard.
+
+The defaults version marker is included in settings backups. Restoring a build-4
+backup preserves deliberate Assist/Combined Off choices without re-migrating them.
+A build-3 backup without the marker does not remove version 4 from an already
+migrated device. Migration remains startup-only.
+
+After installation, check the mici camera sign placement (HUD x + 205) on the
+parked device for readability beside the map limit. This placement has not been
+validated on-device; the tici sign behavior is unchanged.

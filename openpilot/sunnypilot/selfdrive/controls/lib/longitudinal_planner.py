@@ -43,7 +43,6 @@ class LongitudinalPlannerSP:
 
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP, mpc):
     self.events_sp = EventsSP()
-    self.resolver = SpeedLimitResolver(rivian_map_only=assist_safety.supported(CP, CP_SP))
     self.scc = SmartCruiseControl()
     self.resolver = SpeedLimitResolver(rivian_map_only=assist_safety.supported(CP, CP_SP))
     self.sla = SpeedLimitAssist(CP, CP_SP)

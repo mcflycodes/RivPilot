@@ -18,6 +18,9 @@ class RivianTSR:
     dbc = DBC('rivian_primary_actuator')
     self.message = dbc.name_to_msg['ACM_tsrCmd']
     self.cluster = dbc.name_to_msg['Cluster']
+    self.reset()
+
+  def reset(self):
     self.counter = None
     self.last_frame = -math.inf
     self.last_units = -math.inf
@@ -58,7 +61,7 @@ class RivianTSR:
     return self.speed * (CV.KPH_TO_MS if self.units == 0 else CV.MPH_TO_MS) if valid else 0.0
 
 
-def publish_shadow(output, speed, selection, map_limit, params):
+def publish_shadow(output, speed, selection, map_limit, offset_type, offset_value, is_metric):
   """Write dedicated log/display fields only; caller never consumes a target."""
   output.rivianCameraLimitValid = math.isfinite(speed) and speed > 0
   output.rivianCameraLimit = speed if output.rivianCameraLimitValid else 0.
@@ -67,11 +70,10 @@ def publish_shadow(output, speed, selection, map_limit, params):
   output.rivianCameraMapValid = math.isfinite(map_limit) and map_limit > 0
   if not output.rivianCameraLimitValid:
     return
-  offset = float(params.get('SpeedLimitValueOffset', return_default=True) or 0)
+  offset = float(offset_value or 0)
   offset = max(-30., min(30., offset)) if math.isfinite(offset) else 0.
-  offset_type = params.get('SpeedLimitOffsetType', return_default=True)
   if offset_type == 1:
-    offset *= CV.KPH_TO_MS if params.get_bool('IsMetric') else CV.MPH_TO_MS
+    offset *= CV.KPH_TO_MS if is_metric else CV.MPH_TO_MS
   elif offset_type == 2:
     offset *= speed / 100.
   else:
