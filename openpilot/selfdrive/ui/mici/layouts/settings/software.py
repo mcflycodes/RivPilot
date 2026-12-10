@@ -5,6 +5,7 @@ from enum import IntEnum
 from collections.abc import Callable
 
 from openpilot.common.version import available_update_branches
+from openpilot.common.rivpilot_build import get_build_number, software_title
 from openpilot.common.time_helpers import system_time_valid
 from openpilot.selfdrive.ui.mici.layouts.settings.device.device_layout import EngagedConfirmationButton
 from openpilot.selfdrive.ui.mici.widgets.info import InfoLayoutMici
@@ -36,6 +37,8 @@ class UpdaterState(IntEnum):
 class SoftwareInfoLayoutMici(InfoLayoutMici):
   def __init__(self):
     super().__init__("RivPilot", "", "branch", "")
+    # RivPilot: the stamped build number leads when present; otherwise the title stays "RivPilot"
+    self.title1.set_text(software_title("RivPilot", get_build_number()))
 
   def _update_state(self):
     super()._update_state()

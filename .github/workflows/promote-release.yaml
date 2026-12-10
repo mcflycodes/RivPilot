@@ -55,8 +55,13 @@ jobs:
           gh auth setup-git
           old=$(git ls-remote origin refs/heads/rivpilot | cut -f1)
           tag="rivpilot-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          # release.py verify derived and checked the build number (docs/RELEASING.md); tag names are unchanged.
+          build_number=$(sed -n 's/^build_number: \([1-9][0-9]*\)$/\1/p' "$RUNNER_TEMP/release-notes.txt")
+          [[ "$build_number" =~ ^[1-9][0-9]*$ ]] || { echo "::error::verified notes carry no build number"; exit 1; }
+          title="RivPilot Build ${build_number}"
+          if [ -n "$PREVIOUS_RELEASE" ]; then title="${title} (rollback)"; fi
           git tag "$tag" "$PREBUILT_SHA"
           git push --atomic --force-with-lease="refs/heads/rivpilot:$old" origin \
             "$PREBUILT_SHA:refs/heads/rivpilot" "refs/tags/$tag:refs/tags/$tag"
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$tag" --notes-file "$RUNNER_TEMP/release-notes.txt"
+            --title "$title" --notes-file "$RUNNER_TEMP/release-notes.txt"

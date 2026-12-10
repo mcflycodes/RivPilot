@@ -11,7 +11,7 @@ known risks and any device validation needed for the change. No workflow contact
 | main | Protected source trunk; PRs and required CI checks |
 | rivpilot-staging | Generated candidate prebuilt; never a source branch |
 | rivpilot | Generated approved prebuilt tracked by devices |
-| rivpilot-release-RUN-ATTEMPT | Permanent tag at an exact released prebuilt commit |
+| rivpilot-release-RUN-ATTEMPT | Permanent tag at an exact released prebuilt commit; its GitHub Release is titled `RivPilot Build N` |
 
 On `rivpilot` and `rivpilot-staging`, Quickboot Mode is hidden and its callback cannot
 remove the prebuilt marker. The updater and the base, sunnypilot, and mici branch lists
@@ -68,6 +68,31 @@ No 1.2 GB prebuilt artifact is uploaded. The small provenance receipt expires af
 promote before it expires or build a new candidate. The code and build workflow must both come
 from protected main history. A failed or incomplete build, or missing receipt, cannot be promoted.
 
+## Build numbers
+
+The device identifies a release by a human build number: the comma four home screen reads
+`RivPilot`, then `Build 4 · Dec 10` and the branch, then the version string and short commit
+in smaller text (for example `2026.12.10-6 · 1977df6`). Settings > Software shows `Build 4` above
+the version and date; on the larger devices the current-version row is prefixed `Build 4 · `.
+
+- **What it counts.** Build N is the Nth distinct commit published to `rivpilot`. Numbers come
+  from the existing `rivpilot-release-RUN-ATTEMPT` tags: each distinct tagged commit is numbered
+  once, in tag order (run id, then attempt). A rollback or rerun that republishes an earlier
+  commit keeps that commit's number and does not use one up. A fork with no release tags starts
+  at Build 1. Builds 1 to 3 were published before stamping existed and keep their old display.
+- **Where it comes from.** Promotion publishes the exact staging commit and never rewrites it, so
+  the number cannot be added at promotion. Instead the candidate build stamps the number it would
+  become if promoted next into a `RIVPILOT_BUILD` file at the root of the prebuilt (one decimal
+  integer, hashed by the manifest like every other file). Promotion recomputes the next number
+  from the tags and refuses a candidate whose stamp differs, so a number can never be skipped or
+  repeated. If another commit was promoted after a candidate was built, build a new candidate.
+  A candidate without a stamp (built before this existed) cannot be promoted; rollback to an
+  unstamped release is still allowed and uses that release's number.
+- **What it does not change.** The `Version` string (`YYYY.MM.DD-RUN`, the build workflow's run
+  counter), `version.h`, the updater descriptions and the tag names are unchanged; nothing parses
+  the build number. A device on `rivpilot-staging` shows the candidate's prospective number next
+  to the staging branch name. Source checkouts have no stamp and show the version display as before.
+
 ## Approve and promote
 
 ```bash
@@ -78,8 +103,10 @@ Review the requested commit before approving the `release` environment job in Gi
 approval the job requires the supplied commit to equal the current staging head, verifies every
 manifest entry and provenance field, checks successful CI/build runs through GitHub's API and
 compares the authenticated build receipt. It reads Git blobs without executing candidate code.
+It also requires the candidate's stamped build number to be the next one (see Build numbers).
 It atomically moves `rivpilot` to **exactly that commit** and creates a release tag. No rebuild
-occurs. A GitHub Release records the same provenance and manifest hash.
+occurs. A GitHub Release titled `RivPilot Build N` records the build number, the same provenance
+and the manifest hash.
 
 If the final GitHub Release API call fails after the atomic ref update, the branch and tag have
 already moved. Treat that as a deployment, inspect the run and restore the missing notes from
@@ -100,7 +127,7 @@ The same environment approval is required. Rollback verifies the old manifest, s
 CI/build provenance, and an existing published release whose tag and notes bind the same commit
 and manifest hash. It does not require the expired staging receipt or rebuild the old payload.
 The new release branch points exactly to the old commit, with a new tag/Release recording the
-rollback. Restoring software does not undo persistent settings or schema/data migrations; review
+rollback, titled `RivPilot Build N (rollback)` with the restored commit's original number. Restoring software does not undo persistent settings or schema/data migrations; review
 compatibility before approval. If a recorded workflow run has been deleted, verification fails
 closed and needs investigation rather than bypassing the guard.
 
