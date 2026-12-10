@@ -131,3 +131,59 @@ def test_main_planner_loss_hold_does_not_seed_braking(rig, monkeypatch):
     planner.update(sm)
   assert initial.call_args.args[1] == pytest.approx(0., abs=.01)
   assert planner.output_a_target == pytest.approx(0., abs=.05)
+
+
+def test_sla_source_drives_guard_limit_evidence(rig, monkeypatch):
+  """Real SLA arbitration -> main planner -> guard -> capnp publication, including stalk tap-down."""
+  from openpilot.cereal import custom
+  from openpilot.sunnypilot.selfdrive.controls.lib.tests.test_model_controls_speed import _setup, Source
+  from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
+  from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed import speed_guard as sg
+  rig.sm['liveMapDataSP'].speedLimit = 65 * MPH
+  rig.drive(STEP, 40, 60)
+  actual_update = LongitudinalPlannerSP.update_targets
+  planner, sm = _setup(monkeypatch, False, lead=0.)
+  monkeypatch.setattr(LongitudinalPlannerSP, 'update_targets', actual_update)
+  for name in ('sla', 'resolver', 'scc', 'fresh_limit', 'events_sp'):
+    setattr(planner, name, getattr(rig.planner, name))
+  for name in ('carControl', 'carStateSP', 'liveMapDataSP', 'gpsLocation'):
+    sm[name] = rig.sm[name]
+  sm.alive, sm.valid, sm.recv_time = rig.sm.alive, rig.sm.valid, rig.sm.recv_time
+
+  def frame(selection, ego):
+    rig.drive(DT_MDL, ego, selection)
+    sm['carState'].vCruise = sm['carState'].vCruiseCluster = selection * MPH * 3.6
+    sm['carState'].vEgo = planner.v_desired_filter.x = ego * MPH
+    planner.mpc.source = Source.cruise
+    planner.update(sm)
+    wire = custom.LongitudinalPlanSP.new_message()
+    planner.final_limiter.publish(wire.finalLimiter)
+    planner.guard.publish(wire.speedGuard)
+    return wire
+
+  frame(60, 40)
+  wire = frame(40, 40)  # A falling stalk target is not a limit transition.
+  assert rig.sla.is_active
+  assert isinstance(planner.source, int)
+  assert planner.source == PlanSource.cruise
+  assert wire.finalLimiter.baseSource.raw == PlanSource.cruise
+  assert sg.Reason.LIMIT_TRANSITION not in planner.guard.reasons
+  assert sg.Reason.CURVE_CAP not in planner.guard.reasons
+
+  frame(80, 40)
+  rig.sm['liveMapDataSP'].speedLimit = 25 * MPH
+  rig.drive(STEP, 24, 80)
+  for _ in range(40):
+    wire = frame(80, 24)
+    assert planner.source == PlanSource.speedLimitAssist
+    assert wire.finalLimiter.baseSource.raw == PlanSource.speedLimitAssist
+    assert wire.finalLimiter.baseTarget / MPH == pytest.approx(28.75, abs=1e-4)
+    assert sg.Reason.LIMIT_TRANSITION in planner.guard.reasons
+    assert not wire.speedGuard.alert
+    assert planner.sla.output_a_target == pytest.approx(planner.sla.a_ego)
+    assert planner.sla.output_a_target >= -1.2
+
+  wire = frame(20, 20)  # Stalk binding also revokes an in-flight limit explanation.
+  assert planner.source == PlanSource.cruise
+  assert sg.Reason.LIMIT_TRANSITION not in planner.guard.reasons
+  assert not wire.speedGuard.alert

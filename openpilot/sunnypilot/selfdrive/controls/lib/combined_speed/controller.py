@@ -14,9 +14,10 @@ from opendbc.car import structs
 from openpilot.cereal import custom
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import (HANDBACK_MIN_SPEED, ArbiterInputs, ArbiterOutput, Hold,
-                                                                                MapEvidence, Reason, SpeedArbiter)
+                                                                                MapEvidence, Reason, SpeedArbiter, reset_evidence, model_ask)
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.map_corroboration import (Evidence, MapCorroboration, MAX_SAMPLE_AGE_S,
-                                                                                      MAX_HORIZONTAL_ACCURACY_M, stopping_horizon_m)
+                                                                                      MAX_HORIZONTAL_ACCURACY_M, MAX_BEARING_ACCURACY_DEG,
+                                                                                      MIN_BEARING_SPEED, stopping_horizon_m)
 
 PARAM = "RivPilotCombinedSpeed"
 PLAN_POINTS = 33  # ModelConstants.IDX_N: a complete model plan
@@ -281,6 +282,7 @@ class CombinedSpeedControl:
     self.acceleration_allowed = False
     self.evidence = self.map.evidence()
     self._refusal_logged = False
+    self.inputs: ArbiterInputs | None = None  # this frame's arbiter inputs (the speed guard reads the evidence behind the decision)
 
   def _read(self) -> bool:
     try:
@@ -292,7 +294,7 @@ class CombinedSpeedControl:
   def read_params(self) -> None:
     self.enabled = self._read()
 
-  def _feed_gps(self, sm, now: float) -> None:
+  def _feed_gps(self, sm, now: float) -> bool:
     timestamps = getattr(sm, "logMonoTime", {})
     for service in (GPS_SERVICE, "gpsLocationExternal"):
       stamp = timestamps.get(service, 0) / 1e9
@@ -310,28 +312,45 @@ class CombinedSpeedControl:
         continue
       self.map.submit(gps.latitude, gps.longitude, gps.bearingDeg, gps.speed, gps.horizontalAccuracy, gps.bearingAccuracyDeg,
                       True, stamp)
-      return
+      return (gps.speed >= MIN_BEARING_SPEED and math.isfinite(gps.bearingAccuracyDeg)
+              and 0 <= gps.bearingAccuracyDeg <= MAX_BEARING_ACCURACY_DEG)
     # Neither source can support a current road class; do not refresh old evidence.
     self.map.submit(0., 0., 0., 0., 0., 0., False, now)
+    return False
 
   def idle(self, now: float, model_controls_speed: bool) -> ArbiterOutput:
     """The setting is off or Legacy is on: the arbiter does not decide; publish what the planner is doing."""
     self.arbiter.reset()
     self.lead_braking = False
     self.active = False
+    self.inputs = None
     self.evidence = self.map.evidence(now)
     self.output = ArbiterOutput(model_controls_speed, Reason.NONE, hard=False, go=False, asking=False, suppressed=False)
     return self.output
 
   def update(self, sm, long_active: bool, fcw: bool, now: float, model_valid: bool = True, longitudinal_valid: bool = True,
-             nonmodel_target: float | None = None, retain_lead_brake: bool = False) -> ArbiterOutput:
+             nonmodel_target: float | None = None, retain_lead_brake: bool = False, guard_recover: bool = False, curve_clear: bool = False) -> ArbiterOutput:
     """`now` is the planner's monotonic time in seconds, the clock of the message timestamps. `fcw` must be this
-    cycle's solve."""
+    cycle's solve. `guard_recover` is the speed guard's request for cruise (speed_guard.py)."""
     self.active = True
     self.model_valid = model_valid
-    self._feed_gps(sm, now)
+    gps_valid = self._feed_gps(sm, now)
     self.evidence = self.map.evidence(now)
     inputs = arbiter_inputs(sm, long_active, fcw, self.evidence, model_valid, longitudinal_valid, self.driver_intent.update(sm), nonmodel_target)
+    # CLEAR is necessary but insufficient: no track, current GPS/map proof over the
+    # stopping horizon, healthy nonbraking forecasts, and no curve or driver action.
+    evidence = self.evidence
+    no_track = not any(getattr(sm['radarState'], name).present for name in ('leadOne', 'leadTwo'))
+    clearance = (gps_valid and self.map.available and evidence.kind is MapEvidence.CLEAR
+                 and not evidence.status.startswith("held:")
+                 and -.1 <= now - evidence.mono_time <= MAX_SAMPLE_AGE_S
+                 and evidence.horizon_m >= stopping_horizon_m(inputs.v_ego)
+                 and curve_clear and no_track and not retain_lead_brake
+                 and reset_evidence(inputs) and inputs.model_accel >= 0. and not model_ask(inputs).any
+                 and not sm['carState'].gasPressed and not sm['carState'].brakePressed
+                 and not sm['controlsState'].forceDecel)
+    inputs = replace(inputs, guard_recover=guard_recover, guard_clearance=clearance)
+    self.inputs = inputs
     self.lead_braking = (long_active and inputs.model_valid and inputs.longitudinal_valid
                          and lead_braking(sm, retaining=self.lead_braking or retain_lead_brake, relevant=inputs.lead_reason))
     self.acceleration_allowed = inputs.model_valid and inputs.longitudinal_valid
