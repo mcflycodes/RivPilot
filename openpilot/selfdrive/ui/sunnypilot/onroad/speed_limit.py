@@ -8,6 +8,7 @@ See the LICENSE.md file in the root directory for more details.
 from dataclasses import dataclass
 from enum import StrEnum
 import raylib_nb as rl
+from openpilot.selfdrive.ui.sunnypilot.onroad.camera_limit import draw_camera_limit
 
 from openpilot.cereal import custom
 from openpilot.common.constants import CV
@@ -188,6 +189,8 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
 
     sign_rect = rl.Rectangle(x, y, width, UI_CONFIG.set_speed_height + 6 * 2)
 
+    draw_camera_limit(ui_state.sm, ui_state.received_since_started("carStateSP"), ui_state.is_metric,
+                      self.font_demi, sign_rect.x + sign_rect.width + 10, sign_rect.y)
     alpha = self._pre_active_fade.alpha
 
     if ui_state.speed_limit_mode != SpeedLimitMode.off:

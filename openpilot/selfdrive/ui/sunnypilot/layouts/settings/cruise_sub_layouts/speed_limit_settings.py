@@ -23,7 +23,7 @@ SPEED_LIMIT_MODE_BUTTONS = [tr("Off"), tr("Info"), tr("Warning"), tr("Assist")]
 SPEED_LIMIT_OFFSET_TYPE_BUTTONS = [tr("None"), tr("Fixed"), tr("%")]
 
 SPEED_LIMIT_MODE_DESCRIPTIONS = [
-  tr("Off: Disables the Speed Limit functions."),
+  tr("Off: Disables Speed Limit Assist; no speed-limit cap."),
   tr("Information: Displays the current road's speed limit."),
   tr("Warning: Provides a warning when exceeding the current road's speed limit."),
   tr("Assist: Adjusts the vehicle's cruise speed based on the current road's speed limit when operating the +/- buttons."),
@@ -56,7 +56,7 @@ class SpeedLimitSettingsLayout(Widget):
 
   def _initialize_items(self):
     self._speed_limit_mode = multiple_button_item_sp(
-      title=lambda: tr("Speed Limit"),
+      title=lambda: tr("Speed Limit Assist"),
       description=self._get_mode_description,
       buttons=SPEED_LIMIT_MODE_BUTTONS,
       param="SpeedLimitMode",

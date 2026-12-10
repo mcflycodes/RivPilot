@@ -21,6 +21,7 @@ from openpilot.common.version import get_build_metadata
 from openpilot.common.hardware.hw import Paths
 
 from openpilot.sunnypilot.system.params_migration import run_migration
+from openpilot.sunnypilot.system.rivpilot_defaults import initialize_defaults
 
 
 def manager_init() -> None:
@@ -29,6 +30,7 @@ def manager_init() -> None:
   build_metadata = get_build_metadata()
 
   params = Params()
+  was_offroad = params.get_bool("IsOffroad")
   params.clear_all(ParamKeyFlag.CLEAR_ON_MANAGER_START)
   params.clear_all(ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION)
   params.clear_all(ParamKeyFlag.CLEAR_ON_OFFROAD_TRANSITION)
@@ -53,6 +55,9 @@ def manager_init() -> None:
     run_migration(params)
   if params.get_bool("AlwaysOnDMLock"):
     params.put_bool("AlwaysOnDM", True, block=True)
+
+  # Startup only, before managed processes can start a drive.
+  initialize_defaults(params, offroad=was_offroad)
 
   # set unset params to their default value
   for k in params.all_keys():
