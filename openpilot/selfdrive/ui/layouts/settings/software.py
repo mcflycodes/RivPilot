@@ -2,6 +2,7 @@ import subprocess
 import time
 import datetime
 from openpilot.common.version import available_update_branches
+from openpilot.common.rivpilot_build import displayed_build_number, with_build_prefix
 from openpilot.common.time_helpers import system_time_valid
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app
@@ -56,8 +57,11 @@ class SoftwareLayout(Widget):
   def __init__(self):
     super().__init__()
 
+    # RivPilot: display-only prefix of the current version, on the promoted rivpilot channel only
+    self._build_number = displayed_build_number(ui_state.params.get("GitBranch"))
     self._onroad_label = ListItem(lambda: tr("Updates are only downloaded while the car is off."), action_item=None)
-    self._version_item = text_item(lambda: tr("Current RivPilot Version"), ui_state.params.get("UpdaterCurrentDescription") or "")
+    self._version_item = text_item(lambda: tr("Current RivPilot Version"),
+                                   with_build_prefix(ui_state.params.get("UpdaterCurrentDescription") or "", self._build_number))
     self._download_btn = button_item(lambda: tr("Download"), lambda: tr("CHECK"), callback=self._on_download_update)
 
     # Install button is initially hidden
@@ -96,7 +100,7 @@ class SoftwareLayout(Widget):
     # Update current version and release notes
     current_desc = ui_state.params.get("UpdaterCurrentDescription") or ""
     current_release_notes = (ui_state.params.get("UpdaterCurrentReleaseNotes") or b"").decode("utf-8", "replace")
-    self._version_item.action_item.set_text(current_desc)
+    self._version_item.action_item.set_text(with_build_prefix(current_desc, self._build_number))
     self._version_item.set_description(current_release_notes)
 
     # Update download button visibility and state
