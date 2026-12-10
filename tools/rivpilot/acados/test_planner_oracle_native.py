@@ -1,0 +1,93 @@
+"""Planner replay oracle with the production acados solver and the real sunnypilot planner.
+
+The host suite (tools/rivpilot/tests/test_planner_oracle.py) runs the same synthetic drive with the recorded-plan
+approximation. Here the MPC is the compiled production solver and LongitudinalPlannerSP.update_targets is the real
+one (test_lead_safety.py replaces it with a pass-through), so SLA, SCC, curve, combined speed, the lead solve,
+candidate selection, stop enforcement and publication all run as on the device. Collection fails without the
+native solver: this never skips or substitutes.
+"""
+import os
+from pathlib import Path
+
+import pytest
+
+from tools.rivpilot.tests import host_env  # noqa: F401
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib import acados_ocp_solver_pyx as native
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc
+from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
+from openpilot.common.constants import CV
+from tools.rivpilot.replay import oracle_fixture as fx, planner_oracle as po
+
+MPH = CV.MPH_TO_MS
+REPORT = Path(os.environ.get("ORACLE_REPORT_DIR", "oracle-native-report"))
+
+
+def _run(events, name, mode="open", settings=None, evidence=None, baseline=None):
+  cfg = po.OracleConfig(mode=mode, mpc="native", require_native=True, settings=settings or {}, evidence=evidence, label=name)
+  metrics = po.run_segments(cfg, "synthetic", [(0, events)], REPORT / name, baseline=baseline)
+  return metrics, po.read_frames(REPORT / name / "frames.csv")
+
+
+@pytest.fixture(scope="module")
+def drive():
+  assert native.__file__.endswith(".so"), native.__file__
+  return fx.synthetic_drive()
+
+
+def test_native_solver_with_the_real_update_targets(drive, monkeypatch):
+  # the real SP planner is in the loop: its update_targets runs, and the replay's planner holds the native solver
+  calls = []
+  original = LongitudinalPlannerSP.update_targets
+
+  def counted(self, sm, v_ego, a_ego, v_cruise):
+    calls.append(v_cruise)
+    return original(self, sm, v_ego, a_ego, v_cruise)
+
+  monkeypatch.setattr(LongitudinalPlannerSP, "update_targets", counted)
+  metrics, rows = _run(drive, "warning")
+  run = metrics["run"]
+  assert run["solver"] == "native" and run["solver_is_approximation"] is False
+  assert "approximation" not in run["solver_label"] and "approximation" not in (REPORT / "warning" / "report.md").read_text()
+  assert len(calls) == len(rows) > 1500
+  assert all(r["mpc_valid"] == "True" for r in rows[20:])
+  lead = metrics["lead"]
+  assert lead["episodes"] == 1 and lead["per_episode"][0]["min_gap_m"] > 15.
+  assert lead["per_episode"][0]["min_a_target"] <= -0.5
+  # the solve, not the model, binds while the lead closes
+  closing = [r for r in fx.phase_frames(rows, "lead") if r["lead"] == "True"]
+  assert sum(1 for r in closing if r["plan_source"].startswith("lead")) / len(closing) > 0.5
+
+
+def test_native_assist_and_combined_against_the_contract(drive):
+  base, _ = _run(drive, "base")
+  metrics, rows = _run(drive, "assist-combined", settings={"SpeedLimitMode": "3", "RivPilotCombinedSpeed": "1"}, evidence="clear", baseline=base)
+  assert metrics["run"]["solver"] == "native"
+  c = metrics["contract"]
+  assert c["frames_checked"] > 1000 and c["violations"] == 0, c
+  fresh = [r for r in rows if r["contract_state"] == "fresh"]
+  assert fresh and all(float(r["v_target"]) <= 55 * MPH + 1e-6 for r in fresh[60:])
+  assert metrics["authority"]["combined_active_fraction"] > 0.95
+  lead = metrics["lead"]
+  assert lead["matched"] == 1 and lead["gap_worse"] == 0 and lead["ttc_worse"] == 0 and lead["onset_later"] == 0, lead
+
+
+def test_native_closed_loop_plant(drive):
+  metrics, rows = _run(drive, "closed", mode="closed")
+  run = metrics["run"]
+  assert run["solver"] == "native" and run["mode"] == "closed"
+  assert isinstance(run["counterfactual"], dict) and run["counterfactual"]["max_speed_divergence_mph"] < 15.
+  assert all(r["mpc_valid"] == "True" for r in rows[20:])
+  assert any(float(r["can_accel"]) < -0.3 for r in fx.phase_frames(rows, "lead"))
+  assert all(abs(float(r["x_sim"]) - float(r["x_rec"])) < 150. for r in rows)
+  with_lead = [r for r in rows if r["lead"] == "True"]
+  assert with_lead and all(abs((float(r["lead_d"]) - float(r["lead_d_rec"])) - (float(r["x_rec"]) - float(r["x_sim"]))) < 1.0 for r in with_lead)
+
+
+def test_native_planner_holds_the_production_mpc(drive):
+  replay = po.Replay(po.OracleConfig(mpc="native", require_native=True, label="type"), po.recorded_params(drive))
+  try:
+    assert type(replay.planner.mpc) is LongitudinalMpc
+    assert type(replay.planner.mpc.solver) is native.AcadosOcpSolverCython
+    assert type(replay.planner).__mro__[1] is LongitudinalPlannerSP or LongitudinalPlannerSP in type(replay.planner).__mro__
+  finally:
+    replay.close()

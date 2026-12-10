@@ -13,6 +13,9 @@ on:
       - 'openpilot/cereal/**'
       - 'tools/rivpilot/acados/**'
       - 'tools/rivpilot/sim/**'
+      - 'tools/rivpilot/replay/planner_oracle.py'
+      - 'tools/rivpilot/replay/oracle_fixture.py'
+      - 'tools/rivpilot/replay/oracle_metrics.py'
       - 'openpilot/selfdrive/controls/**'
       - 'openpilot/selfdrive/controls/lib/pid.py'
       - 'openpilot/common/**'
@@ -73,6 +76,18 @@ jobs:
         env:
           ACADOS_REPORT_DIR: ${{ runner.temp }}/acados-report
         run: uv run --no-sync --with pytest==9.2.0 --with pycryptodome python -m pytest -v -s tools/rivpilot/acados/test_lead_safety.py
+      - name: Planner replay oracle with production acados and the real update_targets
+        env:
+          ORACLE_REPORT_DIR: ${{ runner.temp }}/oracle-native
+          TMPDIR: ${{ runner.temp }}
+        run: uv run --no-sync --with pytest==9.2.0 --with pycryptodome python -m pytest -v tools/rivpilot/acados/test_planner_oracle_native.py
+      - name: Preserve oracle report (including failures)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: oracle-native
+          path: ${{ runner.temp }}/oracle-native
+          if-no-files-found: error
       - name: Rivian launch plant with production acados
         env:
           LAUNCH_NATIVE: '1'

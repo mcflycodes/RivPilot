@@ -922,7 +922,21 @@
     "tools/rivpilot/tests/test_combined_audit_r4.py::test_action_only_inhibition_yields_to_new_evidence[invalid]",
     "tools/rivpilot/tests/test_combined_audit_r4.py::test_nearby_signs_retain_the_documented_early_crawl_hold",
     "tools/rivpilot/tests/test_combined_audit_r4.py::test_unknown_expiry_cannot_release_an_unresolved_sign[False]",
-    "tools/rivpilot/tests/test_combined_audit_r4.py::test_unknown_expiry_cannot_release_an_unresolved_sign[True]"
+    "tools/rivpilot/tests/test_combined_audit_r4.py::test_unknown_expiry_cannot_release_an_unresolved_sign[True]",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_assist_offset_and_follow_above_set_are_judged_by_the_contract",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_assist_targets_the_limit_within_the_contract",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_closed_loop_drives_the_plant_and_reports_the_counterfactual",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_closed_loop_drops_a_lead_the_plant_has_passed",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_combined_on_keeps_lead_safety_against_the_baseline",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_contract_tracker_caps_by_selection_and_retains_through_loss",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_driver_and_degraded_frames_are_attributed",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_lead_and_recovery_are_evidence_backed",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_limit_loss_retains_the_target",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_metrics_on_rows_alone",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_open_loop_reproduces_the_recorded_publication",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_personality_override_and_require_native",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_quiet_slowdown_is_an_unexplained_deficit",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_rlog_round_trip_and_cli"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,
