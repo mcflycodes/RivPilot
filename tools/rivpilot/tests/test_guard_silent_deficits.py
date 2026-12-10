@@ -121,11 +121,20 @@ def control_digest(rows):
   return hashlib.sha256(json.dumps(control).encode()).hexdigest()
 
 
-@pytest.mark.parametrize('case', ['developing', 'flicker', 'strict', 'hard', 'lead', 'control', 'readmit', 'creep'])
-def test_control_outputs_match_pre_fix_main(monkeypatch, case):
+@pytest.fixture(scope='module')
+def verified_baseline():
+  from tools.rivpilot.replay.generate_guard_baseline import bundled_baseline
   baseline = json.loads((Path(__file__).parent / 'fixtures/guard_silent_deficits_baseline.json').read_text())
   assert baseline['revision'] == '1b88ef6c33f036f9f35a57e7b2e42fc1313348da'
-  assert control_digest(planner_trace(monkeypatch, case)) == baseline['sha256'][case]
+  # Every equivalence test depends on execution of the actual archived base
+  # implementations, not merely a revision label attached to candidate digests.
+  assert bundled_baseline() == baseline
+  return baseline
+
+
+@pytest.mark.parametrize('case', ['developing', 'flicker', 'strict', 'hard', 'lead', 'control', 'readmit', 'creep'])
+def test_control_outputs_match_pre_fix_main(monkeypatch, case, verified_baseline):
+  assert control_digest(planner_trace(monkeypatch, case)) == verified_baseline['sha256'][case]
 
 
 def test_uncertain_stop_bit_cannot_change_control(monkeypatch):
@@ -164,9 +173,8 @@ def recovery_trace():
   return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
 
 
-def test_recover_gating_matches_pre_fix_main():
-  baseline = json.loads((Path(__file__).parent / 'fixtures/guard_silent_deficits_baseline.json').read_text())
-  assert recovery_trace() == baseline['recovery_sha256']
+def test_recover_gating_matches_pre_fix_main(verified_baseline):
+  assert recovery_trace() == verified_baseline['recovery_sha256']
 
 
 def test_uncertain_episode_survives_flicker_and_changes_after_resolution():

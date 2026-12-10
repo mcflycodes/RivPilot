@@ -109,7 +109,8 @@ class GuardOutput:
   reasons: tuple[Reason, ...] = ()
   alert: bool = False
   chime: bool = False
-  uncertain_stop: bool = False
+  uncertain_stop: bool = False  # raw current-frame classification
+  uncertain_active: bool = False  # debounced visual/sound episode; diagnostic only
   recovery: bool = False  # cruise authority restored in this episode
   recover: bool = False  # the arbiter input: expedite a cleared, nonbraking handback
   episodes: int = 0
@@ -128,7 +129,7 @@ class GuardOutput:
       wire[i] = reason.value
     msg.alert = bool(self.alert)
     msg.chime = bool(self.chime)
-    msg.uncertainStop = bool(self.uncertain_stop)
+    msg.uncertainStop = bool(self.uncertain_active)
     msg.uncertainEpisodes = self.uncertain_episodes
     msg.recovery = bool(self.recovery)
     msg.episodes = int(self.episodes)
@@ -281,7 +282,7 @@ class SpeedGuard:
       if not self.episode_active:
         self.episodes += 1
         self.episode_active = True
-      cloudlog.warning(self._describe(deficit, inputs) + f", recovery {'failed' if self.recovery else 'not possible'}: alerting the driver")
+      cloudlog.warning(self._describe(deficit, inputs) + f", recovery {'failed' if self.recovery else 'not yet eligible'}: alerting the driver")
     if no_motion and not self.no_motion_alerted:
       self.no_motion_alerted = True
       self.episodes += 1
@@ -308,7 +309,7 @@ class SpeedGuard:
       state = State.IDLE
     self.state = state
     self.output = GuardOutput(state=state, deficit=deficit, deficit_s=self.unexplained_frames * PLANNER_DT, reasons=tuple(reasons),
-                              alert=alert, chime=chime, uncertain_stop=uncertain_stop, recovery=self.recovery,
+                              alert=alert, chime=chime, uncertain_stop=uncertain_stop, uncertain_active=self.uncertain_active, recovery=self.recovery,
                               recover=self.recovery and recovery_allowed, episodes=self.episodes, uncertain_episodes=self.uncertain_episodes,
                               allowance_remaining=self.allowance_frames * PLANNER_DT, no_motion_s=self.no_motion_frames * PLANNER_DT)
     return self.output

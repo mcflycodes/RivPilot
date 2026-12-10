@@ -1503,7 +1503,15 @@
     "tools/rivpilot/tests/test_pr50_review_r1.py::test_offset_refresh_runs_on_existing_params_thread",
     "tools/rivpilot/tests/test_pr50_review_r1.py::test_restore_preserves_migrated_user_choices[False]",
     "tools/rivpilot/tests/test_pr50_review_r1.py::test_restore_preserves_migrated_user_choices[True]",
-    "tools/rivpilot/tests/test_pr50_review_r1.py::test_shadow_uses_cached_values"
+    "tools/rivpilot/tests/test_pr50_review_r1.py::test_shadow_uses_cached_values",
+    "tools/rivpilot/tests/test_guard_polish.py::test_baseline_is_reproduced_by_executing_bundled_base_sources",
+    "tools/rivpilot/tests/test_guard_polish.py::test_uncertain_visual_survives_brief_classification_gaps",
+    "tools/rivpilot/tests/test_guard_polish.py::test_raw_and_debounced_uncertainty_cannot_change_control[uncorroborated_stop]",
+    "tools/rivpilot/tests/test_guard_polish.py::test_raw_and_debounced_uncertainty_cannot_change_control[uncertain_stop]",
+    "tools/rivpilot/tests/test_guard_polish.py::test_raw_and_debounced_uncertainty_cannot_change_control[uncertain_active]",
+    "tools/rivpilot/tests/test_guard_polish.py::test_take_control_explicitly_wins_and_each_episode_sounds_once[uncertainStop]",
+    "tools/rivpilot/tests/test_guard_polish.py::test_take_control_explicitly_wins_and_each_episode_sounds_once[speedBelowTarget]",
+    "tools/rivpilot/tests/test_guard_polish.py::test_recovery_log_says_not_yet_eligible"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

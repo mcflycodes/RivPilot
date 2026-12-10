@@ -269,7 +269,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     if events is not None and hasattr(events, 'add'):
       if self.guard.alert:
         events.add(custom.OnroadEventSP.EventName.speedBelowTarget)
-      if self.guard.uncertain_stop:
+      if self.guard.uncertain_active:
         events.add(custom.OnroadEventSP.EventName.uncertainStop)
 
   def update(self, sm):

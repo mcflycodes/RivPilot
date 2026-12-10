@@ -1,5 +1,9 @@
 {
   "revision": "1b88ef6c33f036f9f35a57e7b2e42fc1313348da",
+  "sources_sha256": {
+    "openpilot/sunnypilot/selfdrive/controls/lib/combined_speed/speed_guard.py": "4fb669ca16b2a6ce3473cdd34179d864f0e6afd4ebf0b4982de124c3ad45677b",
+    "openpilot/selfdrive/controls/lib/longitudinal_planner.py": "34b438f8263a4b99f5a7739d9932323f8780538af01a0d8e867c9d5e45395f69"
+  },
   "sha256": {
     "developing": "020739698c6ad7f7f10c13e5d30e9959abfa83af672443074d834a5d7150b363",
     "flicker": "020739698c6ad7f7f10c13e5d30e9959abfa83af672443074d834a5d7150b363",

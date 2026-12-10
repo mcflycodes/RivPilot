@@ -57,7 +57,7 @@ def speed_below_target_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.
     "Speed below target",
     "Check road / take control",
     AlertStatus.userPrompt, AlertSize.mid,
-    Priority.LOW, VisualAlert.none, AudibleAlert.prompt, .2)
+    Priority.MID, VisualAlert.none, AudibleAlert.prompt, .2)  # outranks uncertainStop, independent of start frame
   guard = sm['longitudinalPlanSP'].speedGuard
   alert.sound_episode = f'{guard.sessionNonce}:{guard.episodes}'
   return alert
