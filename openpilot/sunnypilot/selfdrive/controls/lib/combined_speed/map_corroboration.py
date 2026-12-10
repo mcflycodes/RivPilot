@@ -1,8 +1,8 @@
 """Map evidence for the combined speed arbiter: is there a mapped control ahead on this road, in our direction?
 
-Reads the C3 OSM control databases (tools/rivpilot/osm, schema 5) through their read-only lookup. The databases
-are not part of the build: they are copied to the device under OSM_CONTROLS_DIR by hand. Without one, or whenever
-the lookup cannot answer, the evidence is UNKNOWN and the arbiter falls back to trusting the model.
+Reads automatically provisioned, verified schema-6 OSM control databases. The
+offroad control_map_manager publishes immutable snapshots under OSM_CONTROLS_DIR.
+Missing, corrupt, expired or uncovered data yields UNKNOWN; the HUD shows MAP ?.
 
 The lookup runs on its own thread at LOOKUP_PERIOD_S from the newest GPS sample the planner hands in, so a cold
 SQLite page or a long road walk never stalls the 20 Hz planner. The databases are opened on that thread (SQLite
@@ -36,7 +36,6 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
 from pathlib import Path
 
 from openpilot.common.swaglog import cloudlog
@@ -122,13 +121,14 @@ def find_databases(directory: Path = OSM_CONTROLS_DIR) -> list[Path]:
     return []
 
 
-def open_lookup(paths: Iterable[Path]) -> Lookup | None:
+def open_lookup(paths: Iterable[Path], *, expirations: dict[Path, float] | None = None) -> Lookup | None:
   """Open the databases on the calling thread; returns a lookup callable for that thread, or None when nothing is
   usable."""
   from tools.rivpilot.osm.lookup import ControlMap, lookup_across
   from tools.rivpilot.osm.junction_route import JunctionRoute
 
   maps = []
+  expires = []
   for path in paths:
     try:
       control_map = ControlMap(path)
@@ -136,18 +136,25 @@ def open_lookup(paths: Iterable[Path]) -> Lookup | None:
       cloudlog.exception(f"combined speed: cannot open OSM controls {path}")
       continue
     maps.append(control_map)
+    expires.append(expirations.get(path, 0.) if expirations is not None else math.inf)
   if not maps:
     return None
 
-  routes = [JunctionRoute(m) for m in maps]
+  routes = {m: JunctionRoute(m) for m in maps}
 
   def lookup(sample: GpsSample) -> Evidence:
     horizon = stopping_horizon_m(sample.speed)
-    result = lookup_across(maps, sample.lat, sample.lon, sample.bearing_deg, sample.speed, lookahead_m=horizon)
+    wall_time = time.time()  # noqa: TID251 - persisted OSM timestamps use UTC epoch time
+    fresh = [m for m, expiry in zip(maps, expires, strict=True) if 0 < expiry - wall_time <= 30 * 86400 or expiry == math.inf]
+    if not fresh:
+      return Evidence(MapEvidence.UNKNOWN, mono_time=sample.mono_time, status="map_expired")
+    result = lookup_across(fresh, sample.lat, sample.lon, sample.bearing_deg, sample.speed, lookahead_m=horizon)
     evidence = classify(result, horizon)
-    relevant = [route for route in routes if route.covers_position(sample.lat, sample.lon)]
+    # Cached route geometry belongs to its map. Only this lookup's fresh maps
+    # may vote; an expired overlapping window must not veto a newer proof.
+    relevant = [routes[m] for m in fresh if routes[m].covers_position(sample.lat, sample.lon)]
     clearance = (bool(relevant) and evidence.kind is MapEvidence.CLEAR and evidence.highway in {"primary", "trunk", "secondary"}
-                 and all(route.clear(sample.lat, sample.lon, sample.bearing_deg, max(120., 2 * horizon), now=datetime.now(UTC).timestamp())
+                 and all(route.clear(sample.lat, sample.lon, sample.bearing_deg, max(120., 2 * horizon), now=wall_time)
                          for route in relevant))
     return replace(evidence, mono_time=sample.mono_time, junction_clear=clearance)
 
@@ -156,8 +163,15 @@ def open_lookup(paths: Iterable[Path]) -> Lookup | None:
 
 def directory_opener(directory: Path = OSM_CONTROLS_DIR) -> Callable[[], Lookup | None]:
   def opener() -> Lookup | None:
-    paths = find_databases(directory)
-    lookup = open_lookup(paths) if paths else None
+    if directory == OSM_CONTROLS_DIR or (directory / 'catalog.json').exists():
+      from tools.rivpilot.osm.provisioning import verified_entries
+      entries = verified_entries(directory)
+      paths = [entry['path'] for entry in entries]
+      lookup = open_lookup(paths, expirations={entry['path']: entry['expires'] for entry in entries}) if paths else None
+    else:
+      # Explicit legacy directories are for offline test/replay tools only.
+      paths = find_databases(directory)
+      lookup = open_lookup(paths) if paths else None
     if lookup is None:
       cloudlog.warning(f"combined speed: no OSM controls database in {directory}; map gate off, model trusted")
     else:
@@ -252,7 +266,7 @@ class MapCorroboration:
       sample = self._sample
     if sample is None or not -.1 <= now - sample.mono_time <= MAX_SAMPLE_AGE_S or self._failed:
       evidence = replace(evidence, junction_clear=False)
-    coverage_lost = evidence.status == "no_coverage" and definite is not None and definite.kind in (MapEvidence.CLEAR, MapEvidence.EXCLUDED)
+    coverage_lost = evidence.status in ("no_coverage", "map_expired") and definite is not None and definite.kind in (MapEvidence.CLEAR, MapEvidence.EXCLUDED)
     if evidence.kind is MapEvidence.UNKNOWN and not coverage_lost and definite is not None and -.1 <= now - definite.mono_time <= MAX_EVIDENCE_AGE_S:
       return Evidence(definite.kind, definite.control_kind, definite.distance_m, definite.applies, definite.mono_time,
                       f"held:{evidence.status}", definite.horizon_m, definite.highway, definite.control_id)
@@ -281,6 +295,8 @@ class MapCorroboration:
     """One lookup of the newest sample; the thread calls this, replay and tests call it directly."""
     self._open()
     if self._lookup is None or self._failed:
+      with self._lock:
+        self._evidence = Evidence(MapEvidence.UNKNOWN, status="map_unavailable")
       return
     with self._lock:
       sample, sample_status = self._sample, self._sample_status
@@ -300,7 +316,7 @@ class MapCorroboration:
         self._definite = evidence
 
   def _run(self) -> None:
-    self._open()
+    self.step()
     while not self._stop.is_set() and self._lookup is not None and not self._failed:
       self._wake.wait(LOOKUP_PERIOD_S)
       self._wake.clear()

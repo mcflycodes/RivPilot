@@ -22,6 +22,7 @@ MODEL_ACTIVE_COLOR = rl.Color(0xff, 0xb4, 0x3c, 0xff)
 # A strict model stop without map confirmation: red, with NO MAP instead of MAX.
 REFUSED_COLOR = rl.Color(0xff, 0x4d, 0x4d, 0xff)
 REFUSED_LABEL = "NO MAP"
+UNKNOWN_MAP_LABEL = "MAP ?"
 
 
 def model_has_speed(sm, received: bool, engaged: bool) -> bool:
@@ -45,6 +46,14 @@ def model_map_warning(sm, received: bool, engaged: bool) -> bool:
     return False
   combined = sm['longitudinalPlanSP'].combinedSpeed
   return bool(combined.enabled and combined.modelControls and combined.reason == 'unmappedStop')
+
+
+def model_map_unknown(sm, received: bool, engaged: bool) -> bool:
+  """Show missing/expired/uncovered map evidence even without a model stop request."""
+  if not received or not engaged:
+    return False
+  combined = sm['longitudinalPlanSP'].combinedSpeed
+  return bool(combined.enabled and combined.mapEvidence == 'unknown')
 
 
 # a tap is ignored below these, so switching the model out can never set the car off from a stop
