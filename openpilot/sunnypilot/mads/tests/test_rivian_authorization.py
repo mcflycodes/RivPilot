@@ -167,9 +167,10 @@ def test_missing_or_disagreeing_pandas_block_all_active_states(pandas):
   sd.sm['pandaStates'].append(SimpleNamespace(safetyModel=structs.CarParams.SafetyModel.noOutput, controlsAllowedLateral=True))
   for state in (State.disabled, State.paused, State.enabled, State.overriding, State.softDisabling):
     sd.mads.state_machine.state = state
+    sd.mads.active = state not in (State.disabled, State.paused)
     tick(sd, cs, sp=(SP.lkasEnable,))
     assert not sd.mads.active
-    assert sd.events_sp.contains(ET.NO_ENTRY)
+    assert (ET.NO_ENTRY in sd.state_machine.current_alert_types) == (state not in (State.disabled, State.paused))
     assert sd.mads.state_machine.state == (State.paused if state == State.paused else State.disabled)
 
 
@@ -185,3 +186,55 @@ def test_pending_request_expires_or_cancels_without_late_engagement(cancel):
   grant(sd)
   tick(sd, cs)
   assert not sd.mads.active
+
+
+@pytest.mark.parametrize('resume', [False, True])
+@pytest.mark.parametrize('delay', range(1, 11))
+def test_panda_status_delay_does_not_announce_refusal(resume, delay):
+  sd, cs = setup()
+  if resume:
+    grant(sd)
+    tick(sd, cs, sp=(SP.lkasEnable,))
+    cs.brakePressed = True
+    grant(sd, False)
+    tick(sd, cs)
+    assert sd.mads.state_machine.state == State.paused
+    cs.brakePressed = False
+  for frame in range(delay):
+    tick(sd, cs, sp=(SP.lkasEnable,) if not resume and frame == 0 else ())
+    assert not sd.mads.active
+    assert ET.NO_ENTRY not in sd.state_machine.current_alert_types
+    assert not sd.events_sp.has(SP.rivianLateralUnavailable)
+  grant(sd)
+  tick(sd, cs)
+  assert sd.mads.active
+  assert ET.NO_ENTRY not in sd.state_machine.current_alert_types
+
+
+@pytest.mark.parametrize('resume', [False, True])
+def test_panda_timeout_announces_refusal(resume):
+  sd, cs = setup()
+  if resume:
+    grant(sd)
+    tick(sd, cs, sp=(SP.lkasEnable,))
+    cs.brakePressed = True
+    grant(sd, False)
+    tick(sd, cs)
+    cs.brakePressed = False
+  tick(sd, cs, sp=() if resume else (SP.lkasEnable,))
+  for _ in range(50):
+    tick(sd, cs)
+    assert not sd.mads.active
+  assert ET.NO_ENTRY in sd.state_machine.current_alert_types
+  assert sd.events_sp.has(SP.rivianLateralUnavailable)
+
+
+def test_active_authorization_loss_announces_refusal_immediately():
+  sd, cs = setup()
+  grant(sd)
+  tick(sd, cs, sp=(SP.lkasEnable,))
+  assert sd.mads.active
+  grant(sd, False)
+  tick(sd, cs)
+  assert not sd.mads.active
+  assert ET.NO_ENTRY in sd.state_machine.current_alert_types

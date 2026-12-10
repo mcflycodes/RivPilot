@@ -229,6 +229,23 @@ class TestRivianSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest,
         self.assertFalse(self.safety.get_controls_allowed())
         self.assertFalse(self.safety.get_controls_allowed_lateral())
 
+  def test_stationary_up_grant_does_not_create_python_engage(self):
+    """Panda sees raw UP_1, but permission alone is not a Python engage request."""
+    if not self.ENHANCED_MADS:
+      self.skipTest("Requires enhanced MADS")
+    from opendbc.car import structs
+    from opendbc.car.rivian.stalk import StalkRequestFilter
+
+    self.safety.set_mads_params(True, False, False)
+    self.assertTrue(self._rx(self._speed_msg(0)))
+    self.assertTrue(self._rx(self._pcm_status_msg(False)))
+    self.assertTrue(self._rx(self._stalk_msg(0)))
+    self.assertTrue(self._rx(self._stalk_msg(1)))
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+    self.assertFalse(self.safety.get_controls_allowed())
+    cs = structs.CarState.new_message(gearShifter='drive', standstill=True, vEgoRaw=0., vEgo=0.)
+    self.assertEqual(StalkRequestFilter().update(1, cs, 4), 0)
+
   def test_mads_button_gated_on_cruise(self):
     """UP_1 counts as the MADS button only while stock ACC is NOT engaged: with ACC active
     python treats UP_1 as cancel-only, and counting it in the panda desyncs the two MADS

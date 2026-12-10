@@ -229,7 +229,7 @@ def test_rejected_batch_cancels_deferred_up_event():
   no_request(rig, ret, forwarded)
 
 
-@pytest.mark.parametrize('stalk,below,above', [(4, 32.18, 32.19), (1, 8.04, 8.05)])
+@pytest.mark.parametrize('stalk,below,above', [(4, 8.04, 8.05), (1, 8.04, 8.05)])
 def test_existing_adas_speed_floors_bound_ambiguous_gestures(stalk, below, above):
   rig = Rig()
   ret, forwarded = rig.tick(stalk, below)
@@ -261,3 +261,28 @@ def test_low_speed_mads_session_feedback_can_only_cancel(stale):
   assert not rig.sd.mads.enabled
   assert not rig.sd.mads.active
   assert ET.NO_ENTRY not in rig.sd.state_machine.current_alert_types
+
+
+@pytest.mark.parametrize('stalk', [1, 4])
+def test_acc_hold_filtered_speed_undershoot_preserves_cancel_and_resume(stalk):
+  from opendbc.car.rivian.stalk import StalkRequestFilter
+  cs = structs.CarState.new_message(gearShifter='drive', standstill=True, vEgoRaw=0., vEgo=-0.02)
+  cs.cruiseState.enabled = True
+  assert StalkRequestFilter().update(stalk, cs, 4) == stalk
+
+
+def test_moving_down_below_stock_minimum_reaches_acm_refusal():
+  from opendbc.car.rivian.carcontroller import ACM_ENGAGE_TIMEOUT_FRAMES
+  rig = Rig()
+  for _ in range(30):
+    rig.tick(0, 16.)  # moving above 5 mph, below the stock 20 mph minimum
+  ret, forwarded = rig.tick(4, 16., supervisor=0)
+  assert forwarded == [4]
+  assert any(b.type == Button.setCruise for b in ret.buttonEvents)
+  for _ in range(ACM_ENGAGE_TIMEOUT_FRAMES - 1):
+    rig.tick(0, 16., supervisor=0)
+  # The existing controller still identifies an ACM decline as low speed.
+  assert rig.cc.engage_request_refused == 'lowSpeed'
+  ret, _ = rig.tick(0, 16., supervisor=0)
+  assert ret.buttonEnable and ret.blockPcmEnable
+  assert not rig.sd.mads.active

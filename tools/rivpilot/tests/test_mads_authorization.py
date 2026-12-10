@@ -5,4 +5,7 @@ from openpilot.sunnypilot.mads.tests.test_rivian_authorization import (  # noqa:
   test_real_request_waits_for_panda_then_engages_and_pauses_resumes,
   test_missing_or_disagreeing_pandas_block_all_active_states,
   test_pending_request_expires_or_cancels_without_late_engagement,
+  test_panda_status_delay_does_not_announce_refusal,
+  test_panda_timeout_announces_refusal,
+  test_active_authorization_loss_announces_refusal_immediately,
 )

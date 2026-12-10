@@ -4,7 +4,7 @@ import math
 from opendbc.car import structs
 from opendbc.car.common.conversions import Conversions as CV
 
-# Existing Rivian ACC minimum/set-speed floor and default MADS minimum engagement speed.
+# Stock ACC refusal/set-speed floor, separate from the shared stalk admission floor.
 # These are conservative ADAS admission limits, not claimed mechanical shift limits.
 ACC_MIN_ENGAGE_SPEED = 20 * CV.MPH_TO_MS
 MADS_MIN_ENGAGE_SPEED = 5 * CV.MPH_TO_MS
@@ -18,11 +18,14 @@ class StalkRequestFilter:
   def update(self, request: int, cs: structs.CarState, prndl_request: int, mads_enabled: bool = False) -> int:
     # PRNDL request is latched (including Drive=4 while driving), not an edge.
     # No request=0 is also defined by the DBC. Any other destination is unsafe
-    # for ADAS even if the reported gear has not caught up yet.
+    # for ADAS even if the reported gear has not caught up yet. Before either
+    # PRNDL signal changes, the speed floor below rejects the first shift frames.
     in_drive = cs.gearShifter == structs.CarState.GearShifter.drive and prndl_request in (0, 4)
-    speeds = (cs.vEgoRaw, cs.vEgo)
-    valid_speed = all(math.isfinite(speed) and speed >= 0 for speed in speeds)
-    minimum = ACC_MIN_ENGAGE_SPEED if request in (3, 4) else MADS_MIN_ENGAGE_SPEED
+    # The speed filter can undershoot slightly below zero when stopping.
+    # Validate the measured speed; clamp the estimate rather than losing cancel/resume.
+    speeds = (cs.vEgoRaw, max(cs.vEgo, 0.))
+    valid_speed = math.isfinite(cs.vEgoRaw) and cs.vEgoRaw >= 0
+    minimum = MADS_MIN_ENGAGE_SPEED
     # Preserve an existing ACC session's stop-and-go resume and cancel gestures.
     admissible = in_drive and valid_speed and (cs.cruiseState.enabled or
                                                (not cs.standstill and min(speeds) >= minimum))
