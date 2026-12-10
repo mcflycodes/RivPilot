@@ -27,9 +27,10 @@ Modes
 
 MPC
   native     the compiled production acados solver (CI builds it; tools/rivpilot/acados/build.py).
-  recorded   APPROXIMATION: the log's own longitudinalPlan solution stands in for this frame's solve. Exact
-             for the drive's own configuration in open loop (same inputs, same state), an approximation when
-             the configuration or the ego speed differ. FCW is the recorded flag.
+  recorded   APPROXIMATION, a partial reconstruction: the log's own longitudinalPlan trajectory, source and FCW
+             flag stand in for this frame's solve. Exact for the drive's own configuration in open loop (same
+             inputs, same state), an approximation when the configuration or the ego speed differ. Not an
+             acceptance path: that is the native solver (CI), open and closed loop.
   synthetic  APPROXIMATION: tools/rivpilot/sim's deterministic lead-following seam, used for closed loop
              without the native solver.
   auto       native when importable, else recorded (open) / synthetic (closed). The chosen solver and whether
@@ -103,7 +104,8 @@ from tools.rivpilot.replay import oracle_metrics
 
 MPH = CV.MS_TO_MPH
 DT = 0.05
-MODEL_LEAD_PROB = 0.5  # long_mpc.py: a model lead counts above this probability
+LEAD_MIN_M = 1.0  # closed loop: a shifted lead under this range cannot be handed to the planner
+ESTABLISHED_FRAMES = 10  # closed loop: radar frames (0.5 s) a lead must have been ahead of the plant to count a crossing
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 PlanSource = capnp_log.LongitudinalPlan.LongitudinalPlanSource
 PLANNER_SERVICES = ["carControl", "carState", "controlsState", "radarState", "modelV2", "selfdriveState", "vehicleParameters",
@@ -148,7 +150,7 @@ class RecordedMpc:
   """APPROXIMATION: this frame's recorded longitudinalPlan solution in place of a solve. Exact for the recorded
   configuration in open loop, an approximation otherwise. The planner's interpolation, candidate selection and stop
   arbitration run unchanged on it."""
-  label = "recorded longitudinalPlan solution (approximation: no solve)"
+  label = "recorded longitudinalPlan solution (partial reconstruction, approximation: the log's trajectory, source and FCW stand in for the solve)"
   approximation = True
 
   def __init__(self, dt=DT):
@@ -284,11 +286,14 @@ class Frame:
   accel_allowed: bool
   model_valid: bool
   radar_valid: bool
-  # lead
+  # leads (radarState leadOne and leadTwo as the planner saw them; in closed loop shifted to their recorded position)
   lead: bool
   lead_d: float
   lead_v: float
   lead_d_rec: float
+  lead2: bool
+  lead2_d: float
+  lead2_v: float
   # model
   model_accel: float
   model_stop: bool
@@ -308,6 +313,8 @@ class Frame:
   x_sim: float = float("nan")
   x_rec: float = float("nan")
   resynced: bool = False
+  lead_crossed: bool = False  # closed loop: the plant drove through an established recorded lead this frame
+  lead_scene_invalid: bool = False  # closed loop: a recorded lead was already behind the plant when it appeared
   # the planner's own explanation of the final acceleration (final_limiter) and the no-silent-slowdown guard
   a_curve_cand: float = float("nan")
   winner: str = ""
@@ -414,12 +421,17 @@ class ContractTracker:
   """The build-4 target contract, computed from the messages and the run's settings, independently of FreshLimit.
 
   fresh qualified limit: min(driver selection, limit + offset, vehicle ceiling); no limit ever known: driver selection;
-  limit data lost: retain the last authorized target, capped by the driver selection; forced slowdown: 0. A limit is
-  qualified after HOLD seconds continuously current (the fork's own freshness predicates are the spec) and retained
-  GRACE seconds after it stops being current. Only a fresh qualified limit or disengagement replaces a retained
-  target: a cruise button changes the driver selection (already the cap) and never disables the limit cap, so where
-  the stack releases its cap on an ordinary +/- (the build-3 rule) the oracle reports the excess. Assist off means
-  the contract is the driver selection. The tracker models the map limit only: a car-sourced limit can only lower
+  limit data lost: retain the limit-derived target, capped by the driver selection; forced slowdown: 0, with Assist
+  on or off. A limit is qualified after HOLD seconds continuously current (the fork's own freshness predicates are
+  the spec) and retained GRACE seconds after it stops being current.
+
+  Retention semantics (coordinator decision, PR #46): what is retained is the limit-derived target (limit + offset,
+  ceiling-capped), and it is capped by the CURRENT selection at use time. So a selection below the limit caps the
+  retained target while it stays below, and raising the stalk during the loss may return the target up to the
+  retained limit target, never above it. Only a fresh qualified limit or disengagement replaces the retained target:
+  a cruise button changes the selection (already the cap) and never disables the limit cap, so where the stack
+  releases its cap on an ordinary +/- (the build-3 rule) the oracle reports the excess. Assist off means the
+  contract is the driver selection. The tracker models the map limit only: a car-sourced limit can only lower
   the stack's target, which this contract never counts as a violation. Where the stack still follows a map limit
   above the selection (the build-3 rule) the oracle reports the excess as a violation.
   """
@@ -454,25 +466,18 @@ class ContractTracker:
     return limit if 0. < limit < 255. / 3.6 and math.isfinite(limit) else 0.
 
   def update(self, sm, now: float, selection: float, engaged: bool, forced: bool) -> tuple[float, str]:
+    if forced:
+      # a forced slowdown wins over everything, with Assist on or off (the retention state keeps running below)
+      self.state = "forced"
+      if self.assist:
+        self._track(sm, now, engaged)
+      return 0., self.state
     if not self.assist:
       self.state = "assist_off"
       return selection, self.state
-    limit = self.current_map_limit(sm, now)
-    if limit != self.candidate:
-      self.candidate, self.since = limit, now
-    qualified = limit > 0. and now - self.since >= limit_freshness.HOLD
-    if not engaged:
-      self.applied = self.retained = self.last_seen = None
+    if not self._track(sm, now, engaged):
       self.state = "disengaged"
       return selection, self.state
-    if qualified:
-      self.applied, self.last_seen = limit, now
-    elif self.applied is not None and now - self.last_seen > limit_freshness.GRACE:
-      self.retained = min(self.applied + self.offset(self.applied), target_ceiling())
-      self.applied = None
-    if forced:
-      self.state = "forced"
-      return 0., self.state
     if self.applied is not None:
       self.state = "fresh"
       return min(selection, self.applied + self.offset(self.applied), target_ceiling()), self.state
@@ -481,6 +486,22 @@ class ContractTracker:
       return min(selection, self.retained), self.state
     self.state = "no_limit"
     return selection, self.state
+
+  def _track(self, sm, now: float, engaged: bool) -> bool:
+    """Advance the hold/grace/retention state; False while disengaged (which releases everything)."""
+    limit = self.current_map_limit(sm, now)
+    if limit != self.candidate:
+      self.candidate, self.since = limit, now
+    qualified = limit > 0. and now - self.since >= limit_freshness.HOLD
+    if not engaged:
+      self.applied = self.retained = self.last_seen = None
+      return False
+    if qualified:
+      self.applied, self.last_seen = limit, now
+    elif self.applied is not None and now - self.last_seen > limit_freshness.GRACE:
+      self.retained = min(self.applied + self.offset(self.applied), target_ceiling())
+      self.applied = None
+    return True
 
 
 class Replay:
@@ -547,9 +568,11 @@ class Replay:
     self.vehicle = ClosedLoopVehicle(self.cp, self.cp_sp, config.plant) if config.mode == "closed" else None
     self.x_rec = 0.
     self.last_t = None
+    self.pairing: dict[str, int] = {}
     self.next_lookup = 0.
     self.release_toggle = None
-    self.counterfactual = {"frames": 0, "resyncs": 0, "lead_overtaken_frames": 0, "max_speed_divergence_mph": 0.}
+    self.counterfactual = {"frames": 0, "resyncs": 0, "lead_overtaken_frames": 0, "lead_scene_invalid_frames": 0, "lead_crossings": 0,
+                           "lead_crossing_min_separation_m": math.inf, "max_speed_divergence_mph": 0.}
     self._instrument()
 
   def _instrument(self):
@@ -617,8 +640,6 @@ class Replay:
           evt = self.vehicle.controlsstate(evt)
         if self.vehicle is not None and kind == "radarState":
           evt = self.vehicle.radarstate(evt, self.x_rec)
-        if self.vehicle is not None and kind == "modelV2":
-          evt = self.vehicle.modelv2(evt, self.x_rec)
         pending[kind] = evt
         if kind != "modelV2":
           continue
@@ -699,6 +720,7 @@ class Replay:
       model_valid=bool(p.model_valid), radar_valid=bool(sm.valid["radarState"] and sm.alive["radarState"]),
       lead=bool(lead.present), lead_d=float(lead.dRel), lead_v=float(lead.vLead),
       lead_d_rec=float(self._recorded_lead_d if self.vehicle is not None else lead.dRel),
+      lead2=bool(radar.leadTwo.present), lead2_d=float(radar.leadTwo.dRel), lead2_v=float(radar.leadTwo.vLead),
       model_accel=float(md.action.desiredAcceleration), model_stop=bool(md.action.shouldStop),
       plan_v_end=float(md.velocity.x[-1]) if len(md.velocity.x) else float("nan"),
       rec_a_target=float(rec_plan.aTarget) if rec_plan is not None else float("nan"),
@@ -724,7 +746,13 @@ class Replay:
       self.counterfactual["frames"] += 1
       self.counterfactual["max_speed_divergence_mph"] = max(self.counterfactual["max_speed_divergence_mph"],
                                                             abs(frame.v_ego - frame.v_rec) * MPH)
-      self.counterfactual["lead_overtaken_frames"] += int(self.vehicle.lead_overtaken)
+      frame.lead_crossed, frame.lead_scene_invalid = self.vehicle.lead_crossed, self.vehicle.lead_scene_invalid
+      self.counterfactual["lead_overtaken_frames"] += int(self.vehicle.lead_scene_invalid)
+      self.counterfactual["lead_scene_invalid_frames"] += int(self.vehicle.lead_scene_invalid)
+      self.counterfactual["lead_crossings"] += int(self.vehicle.lead_crossed)
+      if self.vehicle.lead_crossed:
+        self.counterfactual["lead_crossing_min_separation_m"] = min(self.counterfactual["lead_crossing_min_separation_m"],
+                                                                    self.vehicle.last_crossing_separation)
     self.frames.append(frame)
 
   def _driver_speed_choice(self, sm) -> bool:
@@ -757,6 +785,8 @@ class Replay:
   def run_events(self, route: str, segment: int, events) -> None:
     # recorded outputs are read ahead of the planner's own messages so the row compares like with like
     sidecar = _Sidecar(self, events)
+    for key, value in sidecar.stats.items():
+      self.pairing[key] = self.pairing.get(key, 0) + value
     sidecar.install()
     try:
       self.run_segment(route, segment, events)
@@ -766,27 +796,46 @@ class Replay:
 
 class _Sidecar:
   """Keeps the recorded longitudinalPlan/longitudinalPlanSP (and the recorded speed/lead in closed loop) that belong to
-  each model frame, without exposing them to the planner. plannerd publishes the plan for a model frame after it,
-  so a model frame's recorded plan is the first one logged after it and before the next model frame; a frame
-  plannerd skipped has none."""
+  each model frame, without exposing them to the planner. A recorded plan belongs to the model frame whose
+  logMonoTime its modelMonoTime names (plannerd stamps it so), whatever the log order; longitudinalPlanSP carries no
+  such stamp and is published in the same call right after its plan, so it is the first one logged after that plan.
+  A model frame with no plan (skipped by plannerd) keeps none; a second plan for the same frame is a duplicate and
+  ignored; a plan naming no model frame is unpaired. The counts are the run's "pairing" record."""
   def __init__(self, replay: Replay, events):
     self.replay = replay
     self.by_time: dict[int, list] = {}
-    pending = None
+    self.stats = {"model_frames": 0, "paired": 0, "missing": 0, "duplicates": 0, "unpaired_plans": 0, "unstamped_plans": 0}
     v = lead_d = 0.
     for e in events:
       k = e.which()
       if k == "modelV2":
-        pending = e.logMonoTime
-        self.by_time[pending] = [None, None, v, lead_d]
-      elif k == "longitudinalPlan" and pending is not None and self.by_time[pending][0] is None:
-        self.by_time[pending][0] = e.longitudinalPlan
-      elif k == "longitudinalPlanSP" and pending is not None and self.by_time[pending][1] is None:
-        self.by_time[pending][1] = e.longitudinalPlanSP
+        self.by_time[e.logMonoTime] = [None, None, v, lead_d]
       elif k == "carState":
         v = float(e.carState.vEgo)
       elif k == "radarState":
         lead_d = float(e.radarState.leadOne.dRel)
+    last_plan_key = None
+    for e in events:
+      k = e.which()
+      if k == "longitudinalPlan":
+        key = int(e.longitudinalPlan.modelMonoTime)
+        if key == 0:
+          self.stats["unstamped_plans"] += 1
+          last_plan_key = None
+        elif key not in self.by_time:
+          self.stats["unpaired_plans"] += 1
+          last_plan_key = None
+        elif self.by_time[key][0] is not None:
+          self.stats["duplicates"] += 1
+          last_plan_key = None
+        else:
+          self.by_time[key][0] = e.longitudinalPlan
+          last_plan_key = key
+      elif k == "longitudinalPlanSP" and last_plan_key is not None and self.by_time[last_plan_key][1] is None:
+        self.by_time[last_plan_key][1] = e.longitudinalPlanSP
+    self.stats["model_frames"] = len(self.by_time)
+    self.stats["paired"] = sum(1 for entry in self.by_time.values() if entry[0] is not None)
+    self.stats["missing"] = self.stats["model_frames"] - self.stats["paired"]
     self._orig = replay._frame
 
   def install(self):
@@ -826,8 +875,12 @@ class ClosedLoopVehicle:
     self.last_can = 0.
     self.active = False
     self.resynced_this_frame = False
-    self.lead_overtaken = False
+    self.lead_crossed = False
+    self.lead_scene_invalid = False
+    self.last_crossing_separation = math.inf
     self.first = True
+    # per radar lead: consecutive radar frames seen ahead of the plant (shifted) and the smallest separation seen
+    self.encounters = {"leadOne": [0, math.inf], "leadTwo": [0, math.inf]}
 
   def tick(self, cs_event, plan: dict | None, t: float) -> None:
     """One 100 Hz control step on a recorded carState (already rewritten with the plant's speed)."""
@@ -877,34 +930,41 @@ class ClosedLoopVehicle:
     return builder.as_reader()
 
   def radarstate(self, evt, x_rec: float):
+    """Each radar lead shifted to its recorded absolute position. A lead whose shifted range falls under LEAD_MIN_M
+    cannot be handed to the planner (the solver clips negative ranges into an immediate crash). Two cases, kept apart:
+    the plant drove up to and through a lead it had been seeing (an established encounter, ESTABLISHED_FRAMES
+    consecutive radar frames ahead): a crossing, counted with the smallest separation seen, which invalidates the
+    run's lead-safety acceptance; or the lead was already behind the plant when it first appeared (the counterfactual
+    offset put the plant past it): an invalid scene frame, counted. In both cases the planner sees no lead there,
+    which is never evidence of a clear road: the metrics treat those frames as inconclusive.
+
+    Production's MPC takes the lead range, speed and matched model probability from radarState (radard's matching is
+    in the log) and only the model lead's acceleration from modelV2.leadsV3; its own x is not consumed
+    (long_mpc.process_lead). modelV2 is therefore left exactly as recorded."""
     shift = x_rec - self.plant.x  # positive: the simulated vehicle is behind the recorded one
     builder = evt.as_builder()
-    self.lead_overtaken = False
+    self.lead_crossed = self.lead_scene_invalid = False
     for name in ("leadOne", "leadTwo"):
       lead = getattr(builder.radarState, name)
-      if lead.present:
-        d = float(lead.dRel) + shift
-        if d < 1.:
-          # already passed by the simulated vehicle: not a lead any more, and not evidence of a clear road either
-          self.lead_overtaken = True
-          lead.present = lead.radar = False
-          lead.dRel = lead.vRel = lead.vLead = lead.modelProb = 0.
-          continue
-        lead.dRel = d
-        lead.vRel = float(lead.vLead) - float(self.plant.measured_v)
-    return builder.as_reader()
-
-  def modelv2(self, evt, x_rec: float):
-    shift = x_rec - self.plant.x
-    builder = evt.as_builder()
-    for lead in builder.modelV2.leadsV3:
-      if lead.prob > MODEL_LEAD_PROB:  # the solver's own threshold: below it the model lead is not a lead
-        xs = [float(v) + shift for v in lead.x]
-        if xs and xs[0] < 1.:
-          self.lead_overtaken = True
-          lead.prob = 0.
-          continue
-        lead.x = xs
+      history = self.encounters[name]
+      if not lead.present:
+        history[0], history[1] = 0, math.inf
+        continue
+      d = float(lead.dRel) + shift
+      if d < LEAD_MIN_M:
+        if history[0] >= ESTABLISHED_FRAMES:
+          self.lead_crossed = True
+          self.last_crossing_separation = min(history[1], max(d, 0.))
+        else:
+          self.lead_scene_invalid = True
+        history[0], history[1] = 0, math.inf
+        lead.present = lead.radar = False
+        lead.dRel = lead.vRel = lead.vLead = lead.modelProb = 0.
+        continue
+      history[0] += 1
+      history[1] = min(history[1], d)
+      lead.dRel = d
+      lead.vRel = float(lead.vLead) - float(self.plant.measured_v)
     return builder.as_reader()
 
 
@@ -957,11 +1017,12 @@ def run_segments(config: OracleConfig, route: str, segments, out: Path, controls
     out.mkdir(parents=True, exist_ok=True)
     write_frames(frames, out / "frames.csv")
     rows = [asdict(fr) for fr in frames]
-    metrics = oracle_metrics.compute(rows, controls=controls, baseline=baseline)
+    metrics = oracle_metrics.compute(rows, controls=controls, baseline=baseline, run={"route": route, "mode": config.mode, "segments": seen})
     metrics["run"] = {"label": config.label, "route": route, "mode": config.mode, "solver": replay.solver, "solver_label": replay.solver_label,
                       "solver_is_approximation": replay.solver != "native", "settings": {k: str(v) for k, v in replay.settings.items()},
                       "overrides": dict(config.settings), "personality": config.personality or "recorded", "evidence": config.evidence or "lookup",
                       "osm": [str(p) for p in config.osm], "segments": seen, "frames": len(frames), "recorded_by": provenance, "out": str(out),
+                      "pairing": dict(replay.pairing),
                       "counterfactual": replay.counterfactual if config.mode == "closed" else None}
     (out / "metrics.json").write_text(json.dumps(metrics, indent=1, default=_json_default) + "\n")
     (out / "report.md").write_text(oracle_metrics.report(metrics))

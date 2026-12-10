@@ -190,6 +190,7 @@ def synthetic_drive(script: Script | None = None, recorded_plans: dict[int, tupl
       # the planner's publication, a few ms after the model frame
       recorded = (recorded_plans or {}).get(frame)
       plan = _event("longitudinalPlan", stamp + 0.004)
+      plan.longitudinalPlan.modelMonoTime = md.logMonoTime  # as plannerd stamps it: the pairing key
       # the "recorded" solve carried forward consistently (speed, acceleration, zero jerk); the publication is the
       # selection between it and the model's request, the solve winning a tie as the planner's first candidate
       plan.longitudinalPlan.speeds = [float(max(0., v + mpc_accel * tt)) for tt in times[:CONTROL_N]]

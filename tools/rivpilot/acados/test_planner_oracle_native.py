@@ -79,7 +79,9 @@ def test_native_assist_and_combined_against_the_contract(drive):
   assert fresh and all(float(r["v_target"]) <= 55 * MPH + 1e-6 for r in fresh[60:])
   assert metrics["authority"]["combined_active_fraction"] > 0.95
   lead = metrics["lead"]
-  assert lead["matched"] == 1 and lead["gap_worse"] == 0 and lead["ttc_worse"] == 0 and lead["onset_later"] == 0, lead
+  assert lead["status"] == "pass" and lead["matched"] == 1 and lead["unmatched"] == 0, lead
+  assert lead["gap_worse"] == 0 and lead["ttc_worse"] == 0 and lead["onset_later"] == 0 and lead["missing_braking"] == 0, lead
+  assert metrics["acceptance"]["lead"] == "pass" and metrics["acceptance"]["deficits"] == "pass", metrics["acceptance"]
 
 
 def test_native_closed_loop_plant(drive):
@@ -87,6 +89,8 @@ def test_native_closed_loop_plant(drive):
   run = metrics["run"]
   assert run["solver"] == "native" and run["mode"] == "closed"
   assert isinstance(run["counterfactual"], dict) and run["counterfactual"]["max_speed_divergence_mph"] < 15.
+  assert run["counterfactual"]["lead_crossings"] == 0 and metrics["lead"]["crossings"] == 0, run["counterfactual"]
+  assert run["pairing"]["missing"] == 0 and run["pairing"]["paired"] == run["pairing"]["model_frames"], run["pairing"]
   assert all(r["mpc_valid"] == "True" for r in rows[20:])
   assert any(float(r["can_accel"]) < -0.3 for r in fx.phase_frames(rows, "lead"))
   assert all(abs(float(r["x_sim"]) - float(r["x_rec"])) < 150. for r in rows)
