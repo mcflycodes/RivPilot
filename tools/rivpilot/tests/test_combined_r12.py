@@ -151,7 +151,7 @@ def test_r12_stop_approach_keeps_authority_closed_loop(monkeypatch):
     md.position.x = [max(1., distance) * i / 32 for i in range(33)]
     a, stop, authority, _ = r.advance()
     assert authority
-    assert stop == (v <= arb.CREEP_V)  # NB5 crawl hold remains unchanged
+    assert stop == (v < .5)  # the model's own shouldStop (v < 0.5 here); the stop is only held from STOPPED_V, a crawl is not a forced stop
     if v > .5:
       v = max(0., v + a * .05)
       distance -= v * .05
@@ -214,6 +214,7 @@ def test_r12_quiet_action_does_not_reset_an_unfinished_approach(monkeypatch, rem
   elif remaining_reason == 'lead':
     r.source['radarState'].leadOne.present = True
     r.source['radarState'].leadOne.dRel = 80.
+    r.source['radarState'].leadOne.vLead = 19.4  # closing: a far lead holding our speed is no reason (lead_is_reason)
   elif remaining_reason == 'speed_loss':
     md.velocity.x = [20. - min(i, 25) * .2 / 25 for i in range(33)]
   else:

@@ -90,6 +90,7 @@ class Evidence:
   status: str = ""  # the lookup's status value, for the log and replay (why an UNKNOWN is unknown)
   horizon_m: float = 0.0  # the horizon the lookup covered
   highway: str = ""  # current confident match; never retained through an unknown/stale result
+  control_id: int | None = None  # globally stable OSM node identity, independent of distance / selected road edge
 
 
 UNKNOWN = Evidence(MapEvidence.UNKNOWN)
@@ -103,7 +104,7 @@ def classify(result, horizon_m: float = MIN_HORIZON_M) -> Evidence:
   if candidates:
     nearest = min(candidates, key=lambda c: abs(c.distance_m))
     return Evidence(MapEvidence.CONTROL_AHEAD, nearest.kind, float(nearest.distance_m), nearest.applies,
-                    status=status, horizon_m=horizon_m, highway=result.highway)
+                    status=status, horizon_m=horizon_m, highway=result.highway, control_id=nearest.node_id)
   if status == "clear_mapped_road":
     if result.excluded is not None:
       return Evidence(MapEvidence.EXCLUDED, result.excluded.kind, float(result.excluded.distance_m), False,
@@ -139,7 +140,7 @@ def open_lookup(paths: Iterable[Path]) -> Lookup | None:
     horizon = stopping_horizon_m(sample.speed)
     result = lookup_across(maps, sample.lat, sample.lon, sample.bearing_deg, sample.speed, lookahead_m=horizon)
     evidence = classify(result, horizon)
-    return Evidence(evidence.kind, evidence.control_kind, evidence.distance_m, evidence.applies, sample.mono_time, evidence.status, horizon, evidence.highway)
+    return replace(evidence, mono_time=sample.mono_time)
 
   return lookup
 
@@ -242,7 +243,7 @@ class MapCorroboration:
     coverage_lost = evidence.status == "no_coverage" and definite is not None and definite.kind in (MapEvidence.CLEAR, MapEvidence.EXCLUDED)
     if evidence.kind is MapEvidence.UNKNOWN and not coverage_lost and definite is not None and -.1 <= now - definite.mono_time <= MAX_EVIDENCE_AGE_S:
       return Evidence(definite.kind, definite.control_kind, definite.distance_m, definite.applies, definite.mono_time,
-                      f"held:{evidence.status}", definite.horizon_m, definite.highway)
+                      f"held:{evidence.status}", definite.horizon_m, definite.highway, definite.control_id)
     if evidence.kind is MapEvidence.UNKNOWN:
       if -.1 <= now - evidence.mono_time <= MAX_EVIDENCE_AGE_S and evidence.highway:
         return evidence

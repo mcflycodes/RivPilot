@@ -16,7 +16,7 @@ def road_evidence(kind, highway, mono_time=100.):
   # A lookup result with road metadata also runs against the pre-feature controller;
   # regressions fail on applied planner behavior, not an added constructor argument.
   return SimpleNamespace(kind=kind, control_kind='', distance_m=0., applies=None,
-                         mono_time=mono_time, status='', horizon_m=0., highway=highway)
+                         mono_time=mono_time, status='', horizon_m=0., highway=highway, control_id=None)
 
 
 @pytest.mark.parametrize('map_state', list(arb.MapEvidence))

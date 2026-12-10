@@ -12,6 +12,17 @@ RivPilot release notes
   Mapped signs require a driver release; lights and unmapped stops require confirmed go or
   a driver release. No road validation is claimed; driver attention is required at every
   intersection. See `docs/COMBINED_SPEED.md` for the reset, holds and map limitations.
+- Combined speed predictability fixes from the closed-loop audit (ON only; OFF is pinned bit for
+  bit to the upstream planner): a crawl at or below 1.5 m/s is no longer a forced stop, the stop
+  hold engages once actually stopped (an unreleased mapped stop sign still ahead is held at any
+  crawl speed, and the driver's release of it is remembered); a far car holding the set speed no
+  longer keeps the model's lower preference (one below the set speed still does, and cruise never
+  accelerates towards a closing car while the model's firm slowdown is being confirmed); a
+  slowdown admitted while cruise accelerates reaches coasting at 8 m/s³ before easing in at
+  1 m/s³; a '+' or resume press the model does not accept lapses after 2 s instead of departing
+  later on a stale release (a press on the lapsing frame is a new release); a press during invalid
+  inputs is kept until they are valid; switching the setting off mid-drive returns the model at
+  any speed with the acceleration ramp kept across the switch.
 
 - Record isolated, nonacting C8 Assist decisions in every mode, with versioned freshness,
   hold, loss-cap, driver-intent and fault telemetry for Warning-mode drive evaluation.
