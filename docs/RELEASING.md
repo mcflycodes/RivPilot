@@ -94,10 +94,25 @@ updates are disabled; on the larger devices the current-version row is prefixed 
   LF, hashed by the manifest like every other file). Promotion validates the live record, refuses a
   candidate whose stamp is not the number the record assigns, appends the publication and pushes the
   record in the same atomic push as `rivpilot` and the release tag, so a failed GitHub Release call
-  cannot lose it. The record ref is pushed without force, so a record that moved or was rewritten
-  since it was read rejects the whole publication. If another commit was promoted after a candidate
-  was built, build a new candidate. A candidate without a stamp (built before this existed) cannot be
+  cannot lose it. That push leases the record on the head that was read and validated (or on its
+  absence before the first recorded promotion) and the new record must extend it, so a record that
+  moved, was deleted or was recreated since it was read rejects the whole publication, leaving
+  `rivpilot` and the tag untouched. If another commit was promoted after a candidate was built,
+  build a new candidate. A candidate without a stamp (built before this existed) cannot be
   promoted; rollback to an unstamped release is allowed and keeps that release's number.
+- **Tag checkpoint (fail closed).** Release tags cannot be moved or deleted, so they back the record
+  up: every `rivpilot-release-*` tag whose commit carries a stamp must appear in the record with that
+  number (read through GitHub's API, since a tagged prebuilt is too large to fetch). If the record
+  branch is deleted, recreated or rewound after a stamped release, or a stamped commit is tagged
+  outside a promotion, both stamping and promotion stop with an error instead of handing a number
+  out twice. Tags at the three legacy commits are known to be unstamped. Repair a record by
+  restoring its last good head (a fast-forward of what remains), never by editing tags.
+- **Residual risk (accepted).** Anyone with write access to the repository (the owner and the agents
+  working for him) can still append a well-formed line to `rivpilot-builds` or tag a stamped commit
+  outside a promotion; the checks reject inconsistent appends but cannot tell an authorized append
+  from an unauthorized one. Closing that would need a dedicated GitHub App credential for the
+  promotion workflow, which is out of proportion for a display label. The branch must be in a
+  ruleset that blocks deletion and force pushes.
 - **Display.** The number is shown only when the installed channel is `rivpilot`. A staging
   candidate carries the stamp but shows the previous display, as do source checkouts and builds
   1 to 3. A stamp that is not a small regular file of exactly those bytes (a symlink, FIFO,

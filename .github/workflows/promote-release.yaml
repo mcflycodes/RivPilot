@@ -68,9 +68,18 @@ jobs:
           title="RivPilot Build ${build_number}"
           if [ -n "$PREVIOUS_RELEASE" ]; then title="${title} (rollback)"; fi
           git tag "$tag" "$PREBUILT_SHA"
-          # One atomic push: release branch, new tag and release record. The record ref has no lease and no '+',
-          # so it must fast-forward; a concurrent or rewritten record rejects the whole push.
-          git push --atomic --force-with-lease="refs/heads/rivpilot:$old" origin \
+          # >>> atomic publication (tools/rivpilot/tests/test_build_number.py runs exactly these lines)
+          # One atomic push: release branch, new tag and release record. The record is leased on the head that
+          # was read and validated ("-": expected absent), so a record that moved, was deleted or was recreated
+          # since rejects the whole push. The lease never forces: the new record must extend the old one.
+          record_lease=""
+          if [ "$record_old" != "-" ]; then
+            record_lease="$record_old"
+            git merge-base --is-ancestor "$record_old" "$record_new" || { echo "::error::record does not extend $record_old"; exit 1; }
+          fi
+          git push --atomic --force-with-lease="refs/heads/rivpilot:$old" \
+            --force-with-lease="refs/heads/rivpilot-builds:$record_lease" origin \
             "$PREBUILT_SHA:refs/heads/rivpilot" "refs/tags/$tag:refs/tags/$tag" "$record_new:refs/heads/rivpilot-builds"
+          # <<< atomic publication
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$title" --notes-file "$RUNNER_TEMP/release-notes.txt"

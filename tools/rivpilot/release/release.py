@@ -1,5 +1,6 @@
 """Release metadata and GitHub provenance checks. Never execute files from a prebuilt."""
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -216,7 +217,51 @@ def record_history(head, cwd=None):
   return text
 
 
-def load_record(cwd=None):
+def stamp_from_tree(entries, read_blob):
+  """The stamp named by a commit's root tree entries [{'path', 'mode', 'type', 'sha'}], or None if absent."""
+  entry = [e for e in entries if e['path'] == BUILD_NUMBER_FILE]
+  if not entry:
+    return None
+  if entry[0]['type'] != 'blob' or entry[0]['mode'] != '100644':
+    raise ValueError('Build number is not a regular file')
+  return parse_build_number(read_blob(entry[0]['sha']))
+
+
+def published_stamp(sha):
+  """The stamp in a published commit, read through GitHub's API: a tagged prebuilt is ~1 GB to fetch.
+  Any error raises, so an unreadable checkpoint fails closed."""
+  tree = api(f'git/trees/{api(f"git/commits/{require_sha(sha)}")["tree"]["sha"]}')
+  if tree.get('truncated'):
+    raise ValueError('Prebuilt root tree listing is truncated')
+
+  def read_blob(oid):
+    blob = api(f'git/blobs/{oid}')
+    if blob.get('encoding') != 'base64':
+      raise ValueError('Unexpected blob encoding')
+    return base64.b64decode(blob['content'])
+  return stamp_from_tree(tree['tree'], read_blob)
+
+
+def check_tag_checkpoints(entries, tags, stamp_of, legacy=None):
+  """Independent of the record branch: every release tag whose commit carries a stamp must be recorded
+  with that number. Release tags cannot be moved or deleted, so a deleted, recreated or rewound record
+  (one that lost a stamped publication) fails here instead of letting a number be reused. Tags at the
+  legacy commits (published before stamping) are known to carry none; unstamped stray tags are ignored."""
+  legacy = LEGACY_RECORD.get(REPO, '') if legacy is None else legacy
+  legacy_commits = {m[2] for m in map(RECORD_LINE.fullmatch, legacy.split('\n')[:-1]) if m}
+  recorded = {tag: number for number, _sha, tag in entries}
+  stamps = {}
+  for tag, sha in sorted(tags.items()):
+    if sha in legacy_commits:
+      continue
+    if sha not in stamps:
+      stamps[sha] = stamp_of(sha)
+    if stamps[sha] is not None and recorded.get(tag) != stamps[sha]:
+      found = f'records build {recorded[tag]}' if tag in recorded else 'lacks it'
+      raise ValueError(f'Release tag {tag} carries build {stamps[sha]} but the release record {found} (deleted or rewound?)')
+
+
+def load_record(cwd=None, stamp_of=published_stamp):
   """(record head or '' before the first recorded promotion, record text, validated entries)."""
   head = ''
   if git('ls-remote', '--heads', 'origin', f'refs/heads/{RECORD_BRANCH}', cwd=cwd).strip():
@@ -226,7 +271,9 @@ def load_record(cwd=None):
   else:
     text = LEGACY_RECORD.get(REPO, '')
   tags = release_tags(git('ls-remote', '--tags', 'origin', 'refs/tags/rivpilot-release-*', cwd=cwd).decode())
-  return head, text, parse_record(text, tags)
+  entries = parse_record(text, tags)
+  check_tag_checkpoints(entries, tags, stamp_of)
+  return head, text, entries
 
 
 def stamp_build_number(cwd, entries):

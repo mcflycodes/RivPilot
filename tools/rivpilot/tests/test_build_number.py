@@ -6,9 +6,11 @@ before it existed. The release build stamps RIVPILOT_BUILD with the record's nex
 publishes a candidate only if its stamp is the number the record assigns (docs/RELEASING.md). The UI
 shows "Build N" only on the promoted rivpilot channel and otherwise the pre-existing display.
 """
+import base64
 import os
 import subprocess
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -140,17 +142,89 @@ def test_append_is_validated_before_pushing():
       r.append_record(LEGACY, entries, number, sha, tag)
 
 
-# --- the record as a git branch: atomic append, history checks ---
+# --- tag checkpoints: stamped release tags must be in the record ---
+
+def test_checkpoint_requires_every_stamped_tag_in_the_record():
+  tags = {**PUBLISHED, 'rivpilot-release-48500000000-1': C}
+  entries = r.parse_record(LEGACY + line(4, C, 'rivpilot-release-48500000000-1'), tags)
+  calls = []
+
+  def stamp_of(sha):
+    calls.append(sha)
+    return {C: 4}.get(sha)
+  r.check_tag_checkpoints(entries, tags, stamp_of, legacy=LEGACY)
+  assert calls == [C]  # legacy commits are known to be unstamped and are not read
+  with pytest.raises(ValueError):  # the record lost the stamped publication (deleted or rewound)
+    r.check_tag_checkpoints(r.parse_record(LEGACY, PUBLISHED), tags, stamp_of, legacy=LEGACY)
+  with pytest.raises(ValueError):  # recorded with another number than the commit carries
+    r.check_tag_checkpoints(entries, tags, lambda sha: 5, legacy=LEGACY)
+  # unstamped stray tags (anywhere but a stamped prebuilt) are ignored
+  r.check_tag_checkpoints(entries, {**tags, 'rivpilot-release-1-1': D}, lambda sha: {C: 4}.get(sha), legacy=LEGACY)
+
+
+def test_checkpoint_read_errors_fail_closed():
+  tags = {**PUBLISHED, 'rivpilot-release-48500000000-1': C}
+  entries = r.parse_record(LEGACY + line(4, C, 'rivpilot-release-48500000000-1'), tags)
+
+  def unreadable(sha):
+    raise subprocess.CalledProcessError(1, 'gh api')
+  with pytest.raises(subprocess.CalledProcessError):
+    r.check_tag_checkpoints(entries, tags, unreadable, legacy=LEGACY)
+
+
+@pytest.mark.parametrize(('entry', 'expected'), [
+  (None, None),
+  ({'mode': '100644', 'type': 'blob', 'content': b'4\n'}, 4),
+  ({'mode': '120000', 'type': 'blob', 'content': b'4\n'}, ValueError),
+  ({'mode': '100755', 'type': 'blob', 'content': b'4\n'}, ValueError),
+  ({'mode': '040000', 'type': 'tree', 'content': b''}, ValueError),
+  ({'mode': '100644', 'type': 'blob', 'content': b'4\r\n'}, ValueError),
+  ('truncated', ValueError),
+])
+def test_published_stamp_through_the_api(monkeypatch, entry, expected):
+  tree = [{'path': 'program', 'mode': '100644', 'type': 'blob', 'sha': 'e' * 40}]
+  if isinstance(entry, dict):
+    tree.append({'path': r.BUILD_NUMBER_FILE, 'mode': entry['mode'], 'type': entry['type'], 'sha': 'f' * 40})
+  responses = {f'git/commits/{C}': {'tree': {'sha': '1' * 40}},
+               f'git/trees/{"1" * 40}': {'tree': tree, 'truncated': entry == 'truncated'},
+               f'git/blobs/{"f" * 40}': {'encoding': 'base64',
+                                          'content': base64.b64encode(entry['content'] if isinstance(entry, dict) else b'').decode()}}
+  monkeypatch.setattr(r, 'api', lambda endpoint: responses[endpoint])
+  if expected is ValueError:
+    with pytest.raises(ValueError):
+      r.published_stamp(C)
+  else:
+    assert r.published_stamp(C) == expected
+
+
+# --- the record as a git branch, published the way promote-release.yaml publishes ---
+
+WORKFLOW = Path(__file__).resolve().parents[3] / '.github/workflows/promote-release.yaml'
+
+
+def publication_block():
+  """The workflow's atomic publication lines, verbatim (between its >>> / <<< markers)."""
+  lines = WORKFLOW.read_text().splitlines()
+  start = next(i for i, text in enumerate(lines) if '# >>> atomic publication' in text)
+  end = next(i for i, text in enumerate(lines) if '# <<< atomic publication' in text)
+  block = lines[start + 1:end]
+  indent = min(len(text) - len(text.lstrip()) for text in block if text.strip())
+  return '\n'.join(text[indent:] for text in block) + '\n'
+
 
 def run_git(path, *args, stdin=None):
   return subprocess.run(['git', '-C', str(path), *args], input=stdin, capture_output=True, check=True,
                         text=True).stdout.strip()
 
 
+def remote_ref(work, ref):
+  return run_git(work, 'ls-remote', 'origin', ref).split('\t')[0]
+
+
 @pytest.fixture
 def remote(tmp_path, monkeypatch):
-  """A bare origin with three published prebuilt commits and their release tags, and a clone of it.
-  The first two stand in for the legacy publications."""
+  """A bare origin with two published unstamped prebuilts (standing in for the legacy publications, tagged)
+  and two stamped candidates (builds 3 and 4, not yet published), and a clone of it."""
   origin, work = tmp_path / 'origin.git', tmp_path / 'work'
   subprocess.run(['git', 'init', '-q', '--bare', str(origin)], check=True)
   subprocess.run(['git', 'init', '-q', str(work)], check=True)
@@ -159,69 +233,123 @@ def remote(tmp_path, monkeypatch):
     run_git(work, 'config', key, value)
   run_git(work, 'remote', 'add', 'origin', str(origin))
   shas = []
-  for i, tag in enumerate(('rivpilot-release-10-1', 'rivpilot-release-20-1', 'rivpilot-release-30-1')):
+  for i, stamp in enumerate((None, None, b'3\n', b'4\n')):
     (work / 'program').write_text(f'payload {i}\n')
+    if stamp:
+      (work / r.BUILD_NUMBER_FILE).write_bytes(stamp)
     run_git(work, 'add', '-A')
     run_git(work, 'commit', '-qm', f'prebuilt {i}')
     shas.append(run_git(work, 'rev-parse', 'HEAD'))
-    run_git(work, 'tag', tag)
-    run_git(work, 'push', '-q', 'origin', f'refs/tags/{tag}')
+  for sha, tag in zip(shas[:2], ('rivpilot-release-10-1', 'rivpilot-release-20-1'), strict=True):
+    run_git(work, 'push', '-q', 'origin', f'{sha}:refs/tags/{tag}')
+  run_git(work, 'push', '-q', 'origin', f'{shas[1]}:refs/heads/rivpilot')
   legacy = line(1, shas[0], 'rivpilot-release-10-1') + line(2, shas[1], 'rivpilot-release-20-1')
   monkeypatch.setitem(r.LEGACY_RECORD, r.REPO, legacy)
   return work, shas, legacy
 
 
-def publish(work, head, text):
-  """What the promotion does with the record: commit it on top of head and push it without '+'."""
-  new = r.record_commit(work, head, text)
-  run_git(work, 'push', '-q', 'origin', f'{new}:refs/heads/{r.RECORD_BRANCH}')
-  return new
+def load(work):
+  return r.load_record(work, stamp_of=lambda sha: r.stamped_build_number(sha, work))
 
 
-def test_record_branch_round_trip_and_append(remote):
+def prepare(work, sha, tag, rollback=False):
+  """What `release.py record` does: read and validate, check the stamp, append, commit (not pushed)."""
+  head, text, entries = load(work)
+  number = r.release_build_number(sha, entries, r.stamped_build_number(sha, work), rollback)
+  return head or '-', r.record_commit(work, head, r.append_record(text, entries, number, sha, tag))
+
+
+def publish(work, sha, tag, record):
+  """The workflow's tag + atomic publication block, run as-is."""
+  run_git(work, 'tag', '-f', tag, sha)
+  env = {**os.environ, 'old': remote_ref(work, 'refs/heads/rivpilot'), 'PREBUILT_SHA': sha, 'tag': tag,
+         'record_old': record[0], 'record_new': record[1]}
+  subprocess.run(['bash', '-euo', 'pipefail', '-c', publication_block()], cwd=work, env=env, check=True,
+                 capture_output=True, text=True)
+
+
+def test_publication_updates_branch_tag_and_record_together(remote):
   work, shas, legacy = remote
-  head, text, entries = r.load_record(work)
-  assert (head, text, r.next_build_number(entries)) == ('', legacy, 3)
-  first = publish(work, head, r.append_record(text, entries, 3, shas[2], 'rivpilot-release-30-1'))
-  head, text, entries = r.load_record(work)
-  assert head == first and r.build_numbers(entries)[shas[2]] == 3 and r.next_build_number(entries) == 4
-  # a rollback to build 1, recorded as another line with its original number
-  run_git(work, 'tag', 'rivpilot-release-40-1', shas[0])
-  run_git(work, 'push', '-q', 'origin', 'refs/tags/rivpilot-release-40-1')
-  second = publish(work, head, r.append_record(text, entries, 1, shas[0], 'rivpilot-release-40-1'))
-  head, _text, entries = r.load_record(work)
-  assert head == second and r.next_build_number(entries) == 4
-  assert run_git(work, 'rev-list', '--parents', '-n', '1', second).split()[1:] == [first]
+  assert load(work) == ('', legacy, r.parse_record(legacy, {'rivpilot-release-10-1': shas[0], 'rivpilot-release-20-1': shas[1]}, legacy))
+  record = prepare(work, shas[2], 'rivpilot-release-30-1')
+  publish(work, shas[2], 'rivpilot-release-30-1', record)
+  assert remote_ref(work, 'refs/heads/rivpilot') == shas[2]
+  assert remote_ref(work, 'refs/tags/rivpilot-release-30-1') == shas[2]
+  head, _text, entries = load(work)
+  assert head == record[1] and r.build_numbers(entries)[shas[2]] == 3 and r.next_build_number(entries) == 4
+  # rollback to build 1, then build 4: numbers are kept and continue
+  publish(work, shas[0], 'rivpilot-release-40-1', prepare(work, shas[0], 'rivpilot-release-40-1', rollback=True))
+  publish(work, shas[3], 'rivpilot-release-50-1', prepare(work, shas[3], 'rivpilot-release-50-1'))
+  _head, _text, entries = load(work)
+  assert r.build_numbers(entries) == {shas[0]: 1, shas[1]: 2, shas[2]: 3, shas[3]: 4}
 
 
-def test_stale_append_cannot_overwrite_a_newer_record(remote):
+@pytest.mark.parametrize('change', ['record moved', 'record deleted', 'record recreated'])
+def test_rejected_record_update_leaves_release_branch_and_tag_untouched(remote, change):
   work, shas, _legacy = remote
-  head, text, entries = r.load_record(work)
-  publish(work, head, r.append_record(text, entries, 3, shas[2], 'rivpilot-release-30-1'))
-  stale = r.record_commit(work, head, text + line(3, shas[2], 'rivpilot-release-30-1') + line(1, shas[0], 'rivpilot-release-10-1'))
+  candidate, tag = (shas[2], 'rivpilot-release-30-1') if change == 'record recreated' else (shas[3], 'rivpilot-release-50-1')
+  if change != 'record recreated':
+    publish(work, shas[2], 'rivpilot-release-30-1', prepare(work, shas[2], 'rivpilot-release-30-1'))
+  record = prepare(work, candidate, tag)  # read and validated; now the record changes
+  if change == 'record moved':
+    run_git(work, 'push', '-q', 'origin', f'{r.record_commit(work, record[0], load(work)[1])}:refs/heads/{r.RECORD_BRANCH}')
+  elif change == 'record deleted':
+    run_git(work, 'push', '-q', 'origin', f':refs/heads/{r.RECORD_BRANCH}')
+  else:
+    assert record[0] == '-'
+    run_git(work, 'push', '-q', 'origin', f'{r.record_commit(work, "", load(work)[1])}:refs/heads/{r.RECORD_BRANCH}')
+  before = remote_ref(work, 'refs/heads/rivpilot')
   with pytest.raises(subprocess.CalledProcessError):
-    run_git(work, 'push', '-q', 'origin', f'{stale}:refs/heads/{r.RECORD_BRANCH}')  # not a fast-forward
+    publish(work, candidate, tag, record)
+  assert remote_ref(work, 'refs/heads/rivpilot') == before != candidate
+  assert remote_ref(work, f'refs/tags/{tag}') == ''
+
+
+def test_deleted_record_after_a_stamped_release_fails_closed(remote):
+  work, shas, _legacy = remote
+  publish(work, shas[2], 'rivpilot-release-30-1', prepare(work, shas[2], 'rivpilot-release-30-1'))
+  run_git(work, 'push', '-q', 'origin', f':refs/heads/{r.RECORD_BRANCH}')
+  with pytest.raises(ValueError):  # without the checkpoint, the next candidate would be stamped 3 again
+    load(work)
+
+
+def test_rewound_record_after_a_stamped_release_fails_closed(remote):
+  work, shas, _legacy = remote
+  first = prepare(work, shas[2], 'rivpilot-release-30-1')
+  publish(work, shas[2], 'rivpilot-release-30-1', first)
+  publish(work, shas[3], 'rivpilot-release-50-1', prepare(work, shas[3], 'rivpilot-release-50-1'))
+  run_git(work, 'push', '-q', '-f', 'origin', f'{first[1]}:refs/heads/{r.RECORD_BRANCH}')  # history still append-only
+  with pytest.raises(ValueError):  # but build 4's tag is missing from it, so 4 cannot be handed out again
+    load(work)
+
+
+def test_stray_tag_at_a_stamped_commit_fails_closed(remote):
+  work, shas, _legacy = remote
+  run_git(work, 'push', '-q', 'origin', f'{shas[3]}:refs/tags/rivpilot-release-99-1')
+  with pytest.raises(ValueError):
+    load(work)
 
 
 @pytest.mark.parametrize('rewrite', ['removed line', 'extra file', 'merge'])
 def test_rewritten_record_history_is_refused(remote, rewrite):
   work, shas, legacy = remote
-  head, text, entries = r.load_record(work)
-  first = publish(work, head, r.append_record(text, entries, 3, shas[2], 'rivpilot-release-30-1'))
+  first = prepare(work, shas[2], 'rivpilot-release-30-1')
+  publish(work, shas[2], 'rivpilot-release-30-1', first)
+  text = load(work)[1]
   if rewrite == 'removed line':
-    bad = r.record_commit(work, first, legacy)
+    bad = r.record_commit(work, first[1], legacy)
   else:
-    blob = run_git(work, 'hash-object', '-w', '--stdin', stdin=text + line(3, shas[2], 'rivpilot-release-30-1'))
+    blob = run_git(work, 'hash-object', '-w', '--stdin', stdin=text)
     extra = run_git(work, 'hash-object', '-w', '--stdin', stdin='x\n')
     entries_text = f'100644 blob {blob}\t{r.RECORD_FILE}\n'
     if rewrite == 'extra file':
       entries_text += f'100644 blob {extra}\tother\n'
     tree = run_git(work, 'mktree', stdin=entries_text)
-    parents = ['-p', first] + (['-p', r.record_commit(work, '', legacy)] if rewrite == 'merge' else [])
+    parents = ['-p', first[1]] + (['-p', r.record_commit(work, '', legacy)] if rewrite == 'merge' else [])
     bad = run_git(work, 'commit-tree', tree, *parents, '-m', 'rewrite')
   run_git(work, 'push', '-q', '-f', 'origin', f'{bad}:refs/heads/{r.RECORD_BRANCH}')
   with pytest.raises(ValueError):
-    r.load_record(work)
+    load(work)
 
 
 # --- the stamp in a prebuilt commit ---
