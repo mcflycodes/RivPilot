@@ -94,6 +94,7 @@ from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N
 from openpilot.selfdrive.modeld.constants import ModelConstants
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed import speed_guard
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import MapEvidence
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.controller import CombinedSpeedControl
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.map_corroboration import LOOKUP_PERIOD_S, Evidence, MapCorroboration, open_lookup
@@ -207,6 +208,18 @@ class SyntheticMpcSeam:
     mpc.stop_distance, mpc.personality_linked, mpc.t_follow_offset_pct, mpc.v_cruise_for_stop_gate = 6., False, 0, 0.
     mpc.label, mpc.approximation = cls.label, cls.approximation
     return mpc
+
+
+class ObservedGuard(speed_guard.SpeedGuard):
+  """The production speed guard, unchanged, keeping the inputs the planner handed it this frame so the oracle can
+  evaluate the agreed predicates on its own from the recorded inputs rather than trust the guard's reason list."""
+  def __init__(self):
+    super().__init__()
+    self.last_inputs = None
+
+  def update(self, inputs):
+    self.last_inputs = inputs
+    return super().update(inputs)
 
 
 class Publisher:
@@ -328,6 +341,28 @@ class Frame:
   guard_recovery: bool = False
   guard_reasons: str = ""
   guard_deficit_s: float = 0.
+  # the guard's inputs this frame (speed_guard.GuardInputs), so the agreed predicates can be re-evaluated independently
+  a_ego: float = float("nan")
+  guard_base_target: float = float("nan")
+  guard_base_source: str = ""
+  guard_backing: str = ""
+  guard_model_in: bool = False
+  guard_combined_active: bool = False
+  guard_mpc_lead: bool = False
+  guard_lead_guard: bool = False
+  guard_lead_stopped_close: bool = False
+  guard_curve_cap: bool = False
+  guard_limit_cap: bool = False
+  guard_turn_accel_limit: float = float("inf")
+  guard_hold_stop: bool = False
+  guard_go: bool = False
+  guard_inputs_healthy: bool = True
+  guard_override: bool = False
+  guard_force_decel: bool = False
+  guard_uncorroborated_stop: bool = False
+  guard_recovering_ramp: bool = False
+  guard_clearance: bool = False
+  guard_allowance_remaining: float = 0.
 
 
 def _segments(realdata: Path, route: str, window: tuple[int, int] | None) -> dict[int, Path]:
@@ -546,6 +581,7 @@ class Replay:
     finally:
       self.planner_module.LongitudinalMpc = original_mpc
       self.planner_module.CombinedSpeedControl = original_combined
+    self.planner.speed_guard = ObservedGuard()  # the same guard, with its inputs kept for the rows
     if self.solver == "native":
       assert type(self.planner.mpc).__name__ == "LongitudinalMpc" and type(self.planner.mpc.solver).__module__.endswith("acados_ocp_solver_pyx")
       self.solver_label = "native acados (production solver)"
@@ -737,6 +773,17 @@ class Replay:
       guard_recovery=bool(guard.recovery), guard_reasons=",".join(str(getattr(r, "value", r)) for r in guard.reasons),
       guard_deficit_s=float(guard.deficit_s),
     )
+    gi = getattr(p.speed_guard, "last_inputs", None)
+    if gi is not None:
+      frame.a_ego, frame.guard_base_target, frame.guard_base_source = float(gi.a_ego), float(gi.base_target), str(gi.base_source)
+      frame.guard_backing = str(getattr(gi.backing, "name", gi.backing))
+      frame.guard_model_in, frame.guard_combined_active, frame.guard_mpc_lead = bool(gi.model_in), bool(gi.combined_active), bool(gi.mpc_lead)
+      frame.guard_lead_guard, frame.guard_lead_stopped_close = bool(gi.lead_guard), bool(gi.lead_stopped_close)
+      frame.guard_curve_cap, frame.guard_limit_cap = bool(gi.base_is_curve_cap), bool(gi.base_is_limit_cap)
+      frame.guard_turn_accel_limit, frame.guard_hold_stop, frame.guard_go = float(gi.turn_accel_limit), bool(gi.hold_stop), bool(gi.go)
+      frame.guard_inputs_healthy, frame.guard_override, frame.guard_force_decel = bool(gi.inputs_healthy), bool(gi.override), bool(gi.force_decel)
+      frame.guard_uncorroborated_stop, frame.guard_recovering_ramp = bool(gi.uncorroborated_stop), bool(gi.recovering_ramp)
+      frame.guard_clearance, frame.guard_allowance_remaining = bool(gi.clearance), float(guard.allowance_remaining)
     if self.vehicle is not None:
       frame.can_accel = self.vehicle.last_can
       frame.x_sim = self.vehicle.plant.x

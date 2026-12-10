@@ -33,8 +33,30 @@ DEFICIT_GAP_S = 0.5  # frames this close together belong to one episode
 SETTLE_S = 15.0  # s after engagement, a target change or the end of a reason before tracking is judged
 TRACK_BAND_MPH = 1.0
 LIMIT_TRANSITION_S = 10.0  # s after the contract target falls during which being under it is a transition
-RECOVERY_S = 25.0  # s allowance to regain speed after engagement, a target rise or a reason ending
-RECOVERY_ACCEL = 0.15  # m/s^2: at least this much requested acceleration counts as progress during recovery
+RECOVERY_ACCEL = 0.15  # m/s^2: this much requested acceleration is progress during a bounded recovery
+RECOVERY_RATE = 0.1  # m/s: measured speed rise over RECOVERY_WINDOW_S that is progress as well
+RECOVERY_WINDOW_S = 1.0
+RECOVERY_RAMP_ACCEL = 0.3  # m/s^2: the ramp the recovery budget assumes (budget = deficit / ramp, bounded)
+RECOVERY_MIN_S = 5.0
+RECOVERY_MAX_S = 30.0  # the budget is consumed on progress frames only and restarts on engage, a target rise, a reason end
+RECOVERY_S = RECOVERY_MAX_S  # kept for the thresholds record
+# the agreed #47 speed-guard predicates, restated so the oracle evaluates them from the recorded inputs
+# (tests check these against speed_guard.py)
+GUARD_DEFICIT_V = 3.0 / 2.2369362920544
+GUARD_PROGRESS_ACCEL = 0.2
+GUARD_PROGRESS_RATE = 0.1
+GUARD_PROGRESS_WINDOW_S = 1.0
+GUARD_ALLOWANCE_RAMP_ACCEL = 0.3
+GUARD_ALLOWANCE_MIN_S = 5.0
+GUARD_ALLOWANCE_MAX_S = 30.0
+GUARD_TARGET_INCREASE_V = 0.5
+GUARD_LIMIT_TRANSITION_S = 5.0
+GUARD_SATURATION_ACCEL = 0.3
+GUARD_SATURATION_S = 2.0
+GUARD_CURVE_OFFSET_ACCEL = -0.05
+GUARD_TURN_ACCEL_LIMIT = 0.2
+GUARD_CREEP_V = 1.5
+GUARD_CREDIBLE_STOP = ("HARD", "STRICT_STOP", "DEVELOPING", "STANDSTILL")
 BRAKE_ONSET_ACCEL = -0.3  # m/s^2
 LEAD_CLOSING_V = 0.3  # m/s
 LEAD_MAX_GAP_M = 100.0
@@ -103,31 +125,40 @@ def reasons(row: dict, context: dict) -> list[str]:
     out.append("control")
   if _f(row["a_target"]) >= 1.95:
     out.append("saturation")
-  if context.get("recovering", False) and _f(row["a_target"]) >= RECOVERY_ACCEL:
+  if context.get("recovering", False):
     out.append("recovery")
   return out
 
 
 def _contexts(rows: list[dict]) -> list[dict]:
-  """Per-frame time context: engagement/target-rise/reason-ending clocks for the transition and recovery allowances."""
+  """Per-frame time context: engagement/target-rise/reason-ending clocks for the transition allowance and the settle
+  time, and the bounded recovery credit: a budget of deficit / RECOVERY_RAMP_ACCEL seconds (RECOVERY_MIN_S..MAX_S)
+  that restarts on engage, a contract-target rise and a reason ending, is spent only on progress frames (the planner
+  asks for >= RECOVERY_ACCEL, or the measured speed rose >= RECOVERY_RATE over the last RECOVERY_WINDOW_S) and credits
+  exactly those frames, never a wall-clock window."""
   out = []
   last_engage = None
   last_rise = None
   last_fall = None
-  last_reason_end = None
   last_driver = None
   prev_contract = None
   prev_active = False
   prev_reason = False
+  budget = 0.
+  speeds: list[float] = []
+  window = int(round(RECOVERY_WINDOW_S / DT))
   for row in rows:
     t = _f(row["t"])
     active = _bool(row["long_active"])
-    contract = _f(row["contract_target"])
+    contract, v = _f(row["contract_target"]), _f(row["v_ego"])
+    restart = False
     if active and not prev_active:
       last_engage = t
+      restart = True
     if _finite(contract) and prev_contract is not None and _finite(prev_contract):
       if contract > prev_contract + 0.1:
         last_rise = t
+        restart = True
       elif contract < prev_contract - 0.1:
         last_fall = t
     if _bool(row.get("driver_button", False)):
@@ -136,10 +167,21 @@ def _contexts(rows: list[dict]) -> list[dict]:
            "driver_recent": last_driver is not None and t - last_driver <= 2.0}
     base = [r for r in reasons(row, {**ctx, "recovering": False}) if r != "recovery"]
     if prev_reason and not base:
-      last_reason_end = t
+      restart = True
     prev_reason = bool(base)
-    starts = [x for x in (last_engage, last_rise, last_reason_end, last_driver) if x is not None]
-    ctx["recovering"] = bool(starts) and t - max(starts) <= RECOVERY_S
+    speeds.append(v)
+    if restart and active:
+      deficit = max(0., contract - v) if _finite(contract) and _finite(v) else 0.
+      budget = min(RECOVERY_MAX_S, max(RECOVERY_MIN_S, deficit / RECOVERY_RAMP_ACCEL))
+    if not active:
+      budget = 0.
+    trend = v - speeds[-window - 1] if len(speeds) > window and _finite(v) and _finite(speeds[-window - 1]) else 0.
+    progress = _f(row["a_target"]) >= RECOVERY_ACCEL or trend >= RECOVERY_RATE
+    ctx["recovering"] = active and budget > 0. and progress
+    if ctx["recovering"]:
+      budget = max(0., budget - DT)
+    ctx["recovery_budget_s"] = round(budget, 2)
+    starts = [x for x in (last_engage, last_rise, last_driver) if x is not None]
     ctx["settled"] = active and bool(starts) and t - max(starts) >= SETTLE_S and (last_fall is None or t - last_fall >= SETTLE_S)
     out.append(ctx)
     prev_contract, prev_active = contract, active
@@ -229,14 +271,15 @@ def deficit_intervals(rows: list[dict], contexts: list[dict]) -> dict:
     contract, v = _f(row["contract_target"]), _f(row["v_ego"])
     deficit.append(_bool(row["long_active"]) and _finite(contract) and contract > 0. and _finite(v) and v < contract - DEFICIT_MPH / MPH)
   unexplained = [d and not reasons(r, c) for d, r, c in zip(deficit, rows, contexts, strict=True)]
-  announced = [u and _bool(r.get("guard_alert", False)) for u, r in zip(unexplained, rows, strict=True)]
+  announced = [u and (_bool(r.get("guard_alert", False)) or _bool(r.get("guard_uncertain_stop", False)))
+               for u, r in zip(unexplained, rows, strict=True)]
   silent = [u and not a for u, a in zip(unexplained, announced, strict=True)]
   unexplained_iv = _intervals(rows, unexplained, UNEXPLAINED_RESET_S)
   silent_iv = _intervals(rows, silent, UNEXPLAINED_RESET_S)
   active = any(_bool(r["long_active"]) for r in rows)
   over = [iv for iv in silent_iv if iv["over_deadline"]]
-  return {"deficit_seconds": round(sum(deficit) * DT, 1), "unexplained_seconds": round(sum(unexplained) * DT, 1),
-          "announced_seconds": round(sum(announced) * DT, 1), "silent_seconds": round(sum(silent) * DT, 1),
+  return {"deficit_seconds": round(sum(deficit) * DT, 2), "unexplained_seconds": round(sum(unexplained) * DT, 2),
+          "announced_seconds": round(sum(announced) * DT, 2), "silent_seconds": round(sum(silent) * DT, 2),
           "unexplained_intervals": unexplained_iv, "silent_intervals": silent_iv,
           "longest_unexplained_s": max((iv["seconds"] for iv in unexplained_iv), default=0.),
           "longest_silent_s": max((iv["seconds"] for iv in silent_iv), default=0.),
@@ -244,6 +287,130 @@ def deficit_intervals(rows: list[dict], contexts: list[dict]) -> dict:
           "status": FAIL if over else (PASS if active else INCONCLUSIVE),
           "status_reason": (f"{len(over)} silent interval(s) longer than {DEFICIT_S} s" if over
                             else ("no silent deficit longer than the deadline" if active else "no active longitudinal control: no evidence"))}
+
+
+def guard_reasons_from_inputs(row: dict, state: dict, engaged: bool) -> tuple[list[str], dict]:
+  """The agreed #47 reasons for this frame, evaluated from the recorded guard inputs with the oracle's own counters
+  (allowance, limit transition, saturation, the speed trend), independent of the reason list the guard published.
+  `state` carries the counters between frames; returns (reasons, figures)."""
+  v, a_final, a_ego = _f(row["v_ego"]), _f(row["a_target"]), _f(row.get("a_ego"))
+  base = _f(row.get("guard_base_target"))
+  target_ok = _finite(base) and base > 0. and _finite(v)
+  deficit = base - v if target_ok else 0.
+  speeds = state.setdefault("speeds", [])
+  speeds.append(v)
+  window = int(round(GUARD_PROGRESS_WINDOW_S / DT))
+  if engaged or (target_ok and base > state.get("base_prev", 0.) + GUARD_TARGET_INCREASE_V):
+    state["allowance"] = int(round(min(GUARD_ALLOWANCE_MAX_S, max(GUARD_ALLOWANCE_MIN_S, max(0., deficit) / GUARD_ALLOWANCE_RAMP_ACCEL)) / DT))
+  elif _bool(row.get("guard_limit_cap", False)) and target_ok and base < state.get("base_prev", 0.) - GUARD_TARGET_INCREASE_V:
+    state["limit_transition"] = int(round(GUARD_LIMIT_TRANSITION_S / DT))
+  if not _bool(row.get("guard_limit_cap", False)):
+    state["limit_transition"] = 0
+  if target_ok:
+    state["base_prev"] = base
+  trend = v - speeds[-window - 1] if len(speeds) > window else 0.
+  progress = a_final >= GUARD_PROGRESS_ACCEL or trend >= GUARD_PROGRESS_RATE * GUARD_PROGRESS_WINDOW_S
+  saturated = a_final >= GUARD_PROGRESS_ACCEL and _finite(a_ego) and a_ego < a_final - GUARD_SATURATION_ACCEL
+  state["saturation"] = state.get("saturation", 0) + 1 if saturated else 0
+  reasons = []
+  if _bool(row.get("standstill", False)) or v <= GUARD_CREEP_V:
+    reasons.append("standstill")
+  if _bool(row.get("guard_hold_stop", False)):
+    reasons.append("hold")
+  if _bool(row.get("gas", False)) or _bool(row.get("brake", False)) or _bool(row.get("guard_override", False)):
+    reasons.append("driverAction")
+  if _bool(row.get("guard_force_decel", False)):
+    reasons.append("forcedSlowdown")
+  if not _bool(row.get("guard_inputs_healthy", True)):
+    reasons.append("degradedInputs")
+  backing = str(row.get("guard_backing", "NONE"))
+  model_in = _bool(row.get("guard_model_in", False))
+  if (_bool(row.get("guard_lead_guard", False)) or _bool(row.get("guard_mpc_lead", False)) or _bool(row.get("guard_lead_stopped_close", False))
+      or (model_in and backing == "LEAD")):
+    reasons.append("leadConstraint")
+  if (_f(row.get("curve_offset")) <= GUARD_CURVE_OFFSET_ACCEL or _bool(row.get("guard_curve_cap", False))
+      or _f(row.get("guard_turn_accel_limit", float("inf"))) < GUARD_TURN_ACCEL_LIMIT):
+    reasons.append("curveCap")
+  if state.get("limit_transition", 0) > 0:
+    reasons.append("limitTransition")
+  if model_in and backing == "CONTROL":
+    reasons.append("identifiedControl")
+  if model_in and backing in GUARD_CREDIBLE_STOP:
+    reasons.append("credibleStop")
+  if state["saturation"] * DT >= GUARD_SATURATION_S:
+    reasons.append("actuatorSaturation")
+  if progress and state.get("allowance", 0) > 0:
+    reasons.append("progressAllowance")
+  elif _bool(row.get("guard_recovering_ramp", False)) and a_final >= 0.:
+    reasons.append("boundedRecovery")
+  state["limit_transition"] = max(0, state.get("limit_transition", 0) - 1)
+  if "progressAllowance" in reasons:
+    state["allowance"] = max(0, state.get("allowance", 0) - 1)
+  return reasons, {"deficit": deficit, "in_deficit": deficit > GUARD_DEFICIT_V, "progress": progress,
+                   "allowance_s": state.get("allowance", 0) * DT, "target_ok": target_ok}
+
+
+def guard_timing(rows: list[dict], mode: str = "open") -> dict:
+  """The acceptance criterion on the guard's own timeline: the deficit against the guard's effective base target, the
+  agreed #47 reasons re-evaluated from the recorded inputs, announced = the guard's alert or its uncertain-stop
+  event, silent = unexplained and not announced; a silent interval longer than DEFICIT_S fails. In open loop the
+  actuator-saturation predicate compares the counterfactual command with the recorded a_ego, a replay artefact: a
+  frame explained by saturation alone is inconclusive for the deficit there (neither silent nor explained). The
+  per-frame agreement with the guard's published reasons is a diagnostic, not an input."""
+  if not rows or not any("guard_base_target" in r and _finite(r.get("guard_base_target")) for r in rows):
+    return {"status": INCONCLUSIVE, "status_reason": "no guard inputs recorded: the deficit criterion cannot be evaluated",
+            "deficit_seconds": 0., "unexplained_seconds": 0., "announced_seconds": 0., "silent_seconds": 0., "inconclusive_seconds": 0.,
+            "longest_silent_s": 0., "silent_over_deadline": 0, "silent_intervals": [], "unexplained_intervals": [], "agreement": None,
+            "deadline_s": DEFICIT_S}
+  state: dict = {}
+  prev_active = False
+  deficit, unexplained, announced, silent, inconclusive, agree = [], [], [], [], [], []
+  disagreements: dict[str, int] = {}
+  for row in rows:
+    active = _bool(row["long_active"])
+    if not active:
+      state = {}
+      prev_active = False
+      for flags in (deficit, unexplained, announced, silent, inconclusive):
+        flags.append(False)
+      continue
+    reasons, fig = guard_reasons_from_inputs(row, state, engaged=not prev_active)
+    prev_active = True
+    published = {x for x in str(row.get("guard_reasons", "")).split(",") if x}
+    agree.append(set(reasons) == published)
+    for x in set(reasons) ^ published:
+      disagreements[x] = disagreements.get(x, 0) + 1
+    in_deficit = fig["in_deficit"]
+    sat_only = in_deficit and mode == "open" and reasons and all(x == "actuatorSaturation" for x in reasons)
+    is_unexplained = in_deficit and not reasons
+    is_announced = is_unexplained and (_bool(row.get("guard_alert", False)) or _bool(row.get("guard_uncertain_stop", False)))
+    deficit.append(in_deficit)
+    inconclusive.append(bool(sat_only))
+    unexplained.append(is_unexplained)
+    announced.append(is_announced)
+    silent.append(is_unexplained and not is_announced)
+  unexplained_iv = _intervals(rows, unexplained, UNEXPLAINED_RESET_S)
+  silent_iv = _intervals(rows, silent, UNEXPLAINED_RESET_S)
+  over = [iv for iv in silent_iv if iv["over_deadline"]]
+  active_any = any(_bool(r["long_active"]) for r in rows)
+  out = {"deficit_seconds": round(sum(deficit) * DT, 2), "unexplained_seconds": round(sum(unexplained) * DT, 2),
+         "announced_seconds": round(sum(announced) * DT, 2), "silent_seconds": round(sum(silent) * DT, 2),
+         "inconclusive_seconds": round(sum(inconclusive) * DT, 2), "unexplained_intervals": unexplained_iv, "silent_intervals": silent_iv,
+         "longest_silent_s": max((iv["seconds"] for iv in silent_iv), default=0.), "silent_over_deadline": len(over), "deadline_s": DEFICIT_S,
+         "agreement": {"frames": len(agree), "fraction": round(sum(agree) / len(agree), 4) if agree else None,
+                       "disagreements_by_reason": dict(sorted(disagreements.items(), key=lambda kv: -kv[1]))},
+         "saturation_note": ("open loop: frames explained by actuator saturation alone are inconclusive (the command is counterfactual, "
+                             + "a_ego is recorded)") if mode == "open" else None}
+  if over:
+    out["status"], out["status_reason"] = FAIL, f"{len(over)} silent interval(s) longer than {DEFICIT_S} s against the guard's base target"
+  elif not active_any:
+    out["status"], out["status_reason"] = INCONCLUSIVE, "no active longitudinal control: no evidence"
+  elif out["inconclusive_seconds"] > 0 and mode == "open":
+    out["status"], out["status_reason"] = INCONCLUSIVE, (f"no silent deficit over the deadline, but {out['inconclusive_seconds']} s explained by "
+                                                        + "actuator saturation alone cannot be judged in open loop")
+  else:
+    out["status"], out["status_reason"] = PASS, "no silent deficit longer than the deadline against the guard's base target"
+  return out
 
 
 def _top(values, n: int = 3) -> dict[str, float]:
@@ -634,12 +801,13 @@ def compute(rows: list[dict], controls: list[dict] | None = None, baseline: dict
   eps = lead_episodes(rows)
   found = deficits(rows, contexts)
   intervals = deficit_intervals(rows, contexts)
+  guard = guard_timing(rows, (run or {}).get("mode", "open"))
   contract = contract_check(rows)
   track = tracking(rows, contexts)
   lead = {**lead_summary(rows, eps, baseline, run), "per_episode": eps}
   stop = stops(rows, controls)
   eligibility = evidence_eligibility(run)
-  statuses = {"deficits": intervals["status"], "tracking": track["status"], "lead": lead["status"], "stops": stop["status"],
+  statuses = {"deficits": guard["status"], "tracking": track["status"], "lead": lead["status"], "stops": stop["status"],
               "contract": contract["status"]}
   if FAIL in statuses.values():
     overall = FAIL
@@ -652,14 +820,16 @@ def compute(rows: list[dict], controls: list[dict] | None = None, baseline: dict
                               "unexplained_seconds": intervals["unexplained_seconds"], "silent_seconds": intervals["silent_seconds"],
                               "announced_seconds": intervals["announced_seconds"], "silent_over_deadline": intervals["silent_over_deadline"],
                               "longest_silent_s": intervals["longest_silent_s"], "status": intervals["status"]},
-          "deficit_intervals": intervals, "contract": contract, "stops": stop, "lead": lead,
+          "deficit_intervals": intervals, "guard_timing": guard, "contract": contract, "stops": stop, "lead": lead,
           "reproduction": reproduction(rows), "authority": authority(rows),
           "acceptance": {**statuses, "overall": overall, "evidence": eligibility,
-                         "reasons": {"deficits": intervals["status_reason"], "tracking": track["status_reason"], "lead": lead["status_reason"],
+                         "reasons": {"deficits": guard["status_reason"], "contract_tracking": intervals["status_reason"],
+                                     "tracking": track["status_reason"], "lead": lead["status_reason"],
                                      "stops": stop["status_reason"], "contract": contract["status_reason"],
                                      "evidence": "; ".join(eligibility["problems"]) or "production solver, plans paired, scene valid"}},
           "thresholds": {"deficit_mph": DEFICIT_MPH, "deficit_s": DEFICIT_S, "settle_s": SETTLE_S, "track_band_mph": TRACK_BAND_MPH,
-                         "limit_transition_s": LIMIT_TRANSITION_S, "recovery_s": RECOVERY_S, "explained_fraction": EXPLAINED_FRACTION,
+                         "limit_transition_s": LIMIT_TRANSITION_S, "recovery_s": RECOVERY_S, "recovery_accel": RECOVERY_ACCEL,
+                         "recovery_rate": RECOVERY_RATE, "explained_fraction": EXPLAINED_FRACTION,
                          "unexplained_reset_s": UNEXPLAINED_RESET_S, "gap_worse_m": GAP_WORSE_M, "ttc_worse_s": TTC_WORSE_S,
                          "onset_later_s": ONSET_LATER_S}}
 
@@ -738,6 +908,7 @@ def report(metrics: dict) -> str:
     lines.append("")
   acc = metrics.get("acceptance", {})
   di = metrics.get("deficit_intervals", {})
+  gt = metrics.get("guard_timing", {})
   lines += [f"## Acceptance: **{str(acc.get('overall', '')).upper()}**", ""]
   for key in ("deficits", "tracking", "lead", "stops", "contract"):
     lines.append(f"- {key}: **{acc.get(key)}**: {acc.get('reasons', {}).get(key)}")
@@ -745,7 +916,15 @@ def report(metrics: dict) -> str:
   lines += ["", "## Tracking against the contract target (settled, healthy, no-reason frames)", "",
             f"- {t['seconds']} s judged; mean error {t['mean_mph']} mph, median {t['median_mph']}, p95 {t['p95_mph']}, max {t['max_mph']}",
             f"- within +/-{TRACK_BAND_MPH} mph: {t['within_band_fraction']}; more than {DEFICIT_MPH} mph under: {t['under_3mph_fraction']}", "",
-            f"## Deficits (> {DEFICIT_MPH} mph under the contract for > {DEFICIT_S} s)", "",
+            f"## Deficits against the guard's base target (> {DEFICIT_MPH} mph for > {DEFICIT_S} s, agreed #47 predicates)", "",
+            f"- {gt.get('status')}: {gt.get('status_reason')}",
+            f"- {gt.get('deficit_seconds')} s in deficit, {gt.get('unexplained_seconds')} s unexplained, {gt.get('announced_seconds')} s announced "
+            + f"(alert or uncertain stop), {gt.get('silent_seconds')} s silent, {gt.get('inconclusive_seconds')} s inconclusive; "
+            + f"longest silent {gt.get('longest_silent_s')} s; silent intervals over {DEFICIT_S} s: **{gt.get('silent_over_deadline')}**",
+            f"- agreement with the guard's published reasons: {(gt.get('agreement') or {}).get('fraction')} "
+            + f"(disagreements by reason {(gt.get('agreement') or {}).get('disagreements_by_reason')})"
+            + (f"; {gt.get('saturation_note')}" if gt.get("saturation_note") else ""), "",
+            f"## Deficits against the contract target (> {DEFICIT_MPH} mph under the contract for > {DEFICIT_S} s)", "",
             f"{d['count']} episodes, {d['unexplained']} labelled unexplained (under {int(EXPLAINED_FRACTION * 100)} % reasoned frames).",
             f"Frame-accurate: {di.get('deficit_seconds')} s under the target, {di.get('unexplained_seconds')} s without a reason, of which "
             + f"{di.get('announced_seconds')} s announced by the speed guard and {di.get('silent_seconds')} s silent; "

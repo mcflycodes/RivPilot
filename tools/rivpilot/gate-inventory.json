@@ -1451,6 +1451,12 @@
     "tools/rivpilot/tests/test_planner_oracle.py::test_acceptance_never_passes_without_evidence",
     "tools/rivpilot/tests/test_planner_oracle.py::test_recorded_plans_pair_by_model_time_through_delays_and_skips",
     "tools/rivpilot/tests/test_planner_oracle.py::test_report_conclusions_follow_the_statuses_and_absent_configs",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_guard_constants_match_the_merged_guard",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_real_guard_progress_allowance_is_credited_then_runs_out",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_real_guard_saturation_is_inconclusive_in_open_loop_and_explained_in_closed_loop",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_real_guard_uncertain_stop_counts_as_announced",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_real_guard_deadline_boundary_exactly_five_seconds_and_one_frame_beyond",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_recovery_credit_is_a_progress_budget_not_a_wall_clock",
     "tools/rivpilot/tests/test_planner_oracle.py::test_metrics_on_rows_alone"
   ],
   "upstream_modules": {

@@ -618,6 +618,119 @@ def test_report_conclusions_follow_the_statuses_and_absent_configs():
   assert orp.windows_table({"combined": rows}, {"route": "other", "windows": {"inside": (2., 4.)}}) == "windows skipped: spec names route other, runs are rows"
 
 
+def _real_guard_rows(frames: list[dict], base_mph: float = 65.) -> list[dict]:
+  """Drive the production speed guard frame by frame and return rows as the oracle records them: `frames` carries per-frame
+  v (m/s), a_final, a_ego and GuardInputs flag overrides."""
+  from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed import speed_guard
+  from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import Backing
+  guard = speed_guard.SpeedGuard()
+  rows = om.synthetic_rows(seconds=len(frames) * om.DT, contract_mph=base_mph, speed_mph=[(0., base_mph)])
+  for row, fr in zip(rows, frames, strict=True):
+    flags = {k: v for k, v in fr.items() if k not in ("v", "a_final", "a_ego")}
+    backing = flags.pop("backing", Backing.NONE)
+    inputs = speed_guard.GuardInputs(long_active=True, v_ego=fr["v"], a_ego=fr.get("a_ego", 0.), base_target=base_mph / om.MPH, base_source="cruise",
+                                     a_final=fr["a_final"], model_in=flags.pop("model_in", False), backing=backing,
+                                     combined_active=False, mpc_lead=False, lead_guard=False, **flags)
+    out = guard.update(inputs)
+    row.update({"v_ego": fr["v"], "v_rec": fr["v"], "a_target": fr["a_final"], "a_ego": fr.get("a_ego", 0.), "guard_base_target": base_mph / om.MPH,
+                "guard_backing": backing.name, "guard_model_in": str(inputs.model_in), "guard_uncorroborated_stop": str(inputs.uncorroborated_stop),
+                "guard_inputs_healthy": str(inputs.inputs_healthy), "guard_recovering_ramp": str(inputs.recovering_ramp),
+                "guard_alert": str(out.alert), "guard_uncertain_stop": str(out.uncertain_stop), "guard_state": out.state.value,
+                "guard_reasons": ",".join(r.value for r in out.reasons), "guard_deficit_s": out.deficit_s,
+                            "guard_allowance_remaining": out.allowance_remaining})
+  return rows
+
+
+def test_guard_constants_match_the_merged_guard():
+  from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed import speed_guard as sg
+  from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import CREEP_V
+  assert om.GUARD_DEFICIT_V == pytest.approx(sg.DEFICIT_V) and om.DEFICIT_S == sg.DEFICIT_S
+  assert (om.GUARD_PROGRESS_ACCEL, om.GUARD_PROGRESS_RATE) == (sg.PROGRESS_ACCEL, sg.PROGRESS_RATE)
+  assert om.GUARD_PROGRESS_WINDOW_S == sg.PROGRESS_WINDOW_S
+  assert (om.GUARD_ALLOWANCE_RAMP_ACCEL, om.GUARD_ALLOWANCE_MIN_S) == (sg.ALLOWANCE_RAMP_ACCEL, sg.ALLOWANCE_MIN_S)
+  assert om.GUARD_ALLOWANCE_MAX_S == sg.ALLOWANCE_MAX_S
+  assert (om.GUARD_TARGET_INCREASE_V, om.GUARD_LIMIT_TRANSITION_S) == (sg.TARGET_INCREASE_V, sg.LIMIT_TRANSITION_S)
+  assert (om.GUARD_SATURATION_ACCEL, om.GUARD_SATURATION_S) == (sg.SATURATION_ACCEL, sg.SATURATION_S)
+  assert (om.GUARD_CURVE_OFFSET_ACCEL, om.GUARD_TURN_ACCEL_LIMIT, om.GUARD_CREEP_V) == (sg.CURVE_OFFSET_ACCEL, sg.TURN_ACCEL_LIMIT, CREEP_V)
+  assert om.UNEXPLAINED_RESET_S == sg.EXPLAINED_RESET_S
+
+
+def test_real_guard_progress_allowance_is_credited_then_runs_out():
+  # 9 m/s under the target with the planner asking +0.3 m/s^2 throughout: the allowance (deficit / 0.3 = 30 s) explains the
+  # first 30 s, then the deficit is unexplained; the guard alerts on the first frame beyond 5 s of that
+  rows = _real_guard_rows([{"v": 20., "a_final": 0.3} for _ in range(800)])
+  gt = om.guard_timing(rows, "closed")
+  assert gt["agreement"]["fraction"] == 1.0, gt["agreement"]
+  assert all("progressAllowance" in r["guard_reasons"] for r in rows[:599]) and not rows[600]["guard_reasons"]
+  assert gt["unexplained_seconds"] == pytest.approx(10., abs=0.1) and gt["silent_seconds"] == pytest.approx(5., abs=0.06)
+  assert gt["silent_over_deadline"] == 0 and gt["status"] == om.PASS  # exactly 5.0 s silent, announced from 5.05 s
+  first_alert = next(i for i, r in enumerate(rows) if r["guard_alert"] == "True")
+  assert first_alert == 700 and gt["announced_seconds"] == pytest.approx((800 - first_alert) * om.DT, abs=0.01)  # 30 s spent from the engage frame
+
+
+def test_real_guard_saturation_is_inconclusive_in_open_loop_and_explained_in_closed_loop():
+  # the allowance spent first (5 s of progress at the target), then a deficit with +0.5 asked and nothing delivered
+  frames = [{"v": 65. / om.MPH, "a_final": 0.3} for _ in range(100)] + [{"v": 20., "a_final": 0.5, "a_ego": 0.} for _ in range(200)]
+  rows = _real_guard_rows(frames)
+  assert "actuatorSaturation" in rows[150]["guard_reasons"] and "progressAllowance" not in rows[150]["guard_reasons"]
+  open_loop = om.guard_timing(rows, "open")
+  assert open_loop["agreement"]["fraction"] == 1.0
+  assert open_loop["inconclusive_seconds"] == pytest.approx(8., abs=0.1) and open_loop["silent_seconds"] == pytest.approx(2., abs=0.1)
+  assert open_loop["status"] == om.INCONCLUSIVE and "saturation" in open_loop["status_reason"]
+  closed = om.guard_timing(rows, "closed")
+  assert closed["inconclusive_seconds"] == 0. and closed["silent_seconds"] == pytest.approx(2., abs=0.1) and closed["status"] == om.PASS
+
+
+def test_real_guard_uncertain_stop_counts_as_announced():
+  from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import Backing
+  frames = [{"v": 65. / om.MPH, "a_final": 0.3} for _ in range(100)]
+  frames += [{"v": 20., "a_final": -0.3, "model_in": True, "uncorroborated_stop": True, "backing": Backing.REQUEST} for _ in range(200)]
+  rows = _real_guard_rows(frames)
+  assert all(r["guard_uncertain_stop"] == "True" and not r["guard_reasons"] for r in rows[100:])
+  gt = om.guard_timing(rows, "open")
+  assert gt["unexplained_seconds"] == pytest.approx(10., abs=0.1) and gt["silent_seconds"] == 0. and gt["announced_seconds"] == pytest.approx(10., abs=0.1)
+  assert gt["status"] == om.PASS and gt["agreement"]["fraction"] == 1.0
+  # the same deficit without the uncertain-stop event is silent until the alert
+  plain = _real_guard_rows(frames[:100] + [{"v": 20., "a_final": -0.3} for _ in range(200)])
+  gt2 = om.guard_timing(plain, "open")
+  assert gt2["silent_seconds"] == pytest.approx(5., abs=0.06) and gt2["announced_seconds"] == pytest.approx(5., abs=0.06)
+
+
+def test_real_guard_deadline_boundary_exactly_five_seconds_and_one_frame_beyond():
+  lead_in = [{"v": 65. / om.MPH, "a_final": 0.3} for _ in range(100)]
+  back = [{"v": 65. / om.MPH, "a_final": 0.} for _ in range(40)]
+  exactly = _real_guard_rows(lead_in + [{"v": 20., "a_final": 0.} for _ in range(100)] + back)
+  assert not any(r["guard_alert"] == "True" for r in exactly)  # the guard alerts only beyond 5 s
+  gt = om.guard_timing(exactly, "closed")
+  assert gt["longest_silent_s"] == pytest.approx(5., abs=0.01) and gt["silent_over_deadline"] == 0 and gt["status"] == om.PASS
+  beyond = _real_guard_rows(lead_in + [{"v": 20., "a_final": 0.} for _ in range(101)] + back)
+  assert beyond[200]["guard_alert"] == "True" and float(beyond[200]["guard_deficit_s"]) == pytest.approx(5.05)
+  gt = om.guard_timing(beyond, "closed")
+  assert gt["longest_silent_s"] == pytest.approx(5., abs=0.01) and gt["announced_seconds"] == pytest.approx(0.05, abs=0.001)
+  assert gt["silent_over_deadline"] == 0
+  # a deficit the guard never announces (its alert absent from the rows) is over the deadline on the first frame beyond 5 s
+  for r in beyond:
+    r["guard_alert"] = "False"
+  gt = om.guard_timing(beyond, "closed")
+  assert gt["longest_silent_s"] == pytest.approx(5.05, abs=0.01) and gt["silent_over_deadline"] == 1 and gt["status"] == om.FAIL
+
+
+def test_recovery_credit_is_a_progress_budget_not_a_wall_clock():
+  # engaged 6.8 m/s under the target (budget 22.7 s): the speed rises 0.15 m/s^2 for 10 s with nothing asked, then holds
+  rows = om.synthetic_rows(seconds=40., contract_mph=60., speed_mph=[(0., 44.7)])
+  for r in rows:
+    t = float(r["t"])
+    r["v_ego"] = r["v_rec"] = 20. + 0.15 * min(t, 10.)
+  ctx = om._contexts(rows)
+  reasons = [om.reasons(r, c) for r, c in zip(rows, ctx, strict=True)]
+  rising = list(range(21, 200))  # trend visible after the first second
+  assert all("recovery" in reasons[i] for i in rising), [reasons[i] for i in rising if "recovery" not in reasons[i]][:3]
+  assert not any("recovery" in reasons[i] for i in range(230, 800))  # no request, no trend: no credit, whatever the clock says
+  assert 12. < ctx[-1]["recovery_budget_s"] < 14.  # the budget was spent on the progress frames only
+  gt = om.deficit_intervals(rows, ctx)
+  assert gt["unexplained_seconds"] == pytest.approx(40. - 9.35, abs=0.15)  # credited from t=1.0 while the 1 s trend stays >= 0.1 m/s
+
+
 def test_metrics_on_rows_alone():
   """The metric definitions on hand-made rows: deficit threshold and duration, tracking band, reproduction."""
   rows = om.synthetic_rows(seconds=60., contract_mph=60., speed_mph=[(0., 60.), (20., 55.), (30., 60.)])
