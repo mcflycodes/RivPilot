@@ -20,14 +20,21 @@ from openpilot.common.swaglog import cloudlog
 
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP, LongitudinalPlanSource as TargetSource
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import HANDBACK_MIN_SPEED  # device-patch combined-speed
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import CREDIBLE, Backing, MapEvidence  # device-patch speed-guard
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import backing_of as arb_backing  # device-patch speed-guard
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.controller import arbiter_inputs, radar_ok  # device-patch speed-guard
+from openpilot.cereal import custom  # device-patch speed-guard
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.controller import (CombinedSpeedControl, closing_lead,
                                                                                lead_closing_speed, service_ok,
                                                                                 switch_model)  # device-patch combined-speed
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed import final_limiter, speed_guard  # device-patch speed-guard
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
 A_CRUISE_MIN = -0.5
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
+CAP_SOURCES = frozenset((TargetSource.curveSpeed, TargetSource.sccVision, TargetSource.sccMap))
+TARGET_SOURCE_NAMES = {value: name for name, value in TargetSource.schema.enumerants.items()}
 
 # sunnypilot "Use Legacy (Chill) Speed Control" on: the cruise limits of the Chill planner that upstream
 # removed in #39097, restored unchanged.
@@ -108,6 +115,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # what the planner actually sent last frame. The easing works from this, not from a_prev: Smart Cruise Control
     # and Speed Limit Assist overwrite output_a_target with their own decel before a_prev is taken.
     self.model_switch_prev_a = init_a
+    # device-patch speed-guard: the final-limiter explanation and the no-silent-slowdown guard (speed_guard.py)
+    self.speed_guard = speed_guard.SpeedGuard()
+    self.guard = speed_guard.IDLE
+    self.final_limiter = final_limiter.FinalLimiter()
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -159,14 +170,15 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.combined_speed.driver_intent.update(sm)  # consume button edges even while OFF
     self.combined_speed.idle(sm.logMonoTime['modelV2'] / 1e9, self.model_controls_speed)
 
-  def _arbitrate_model_controls_speed(self, sm, v_ego: float, reset_state: bool, fcw: bool, nonmodel_target: float) -> None:
+  def _arbitrate_model_controls_speed(self, sm, v_ego: float, reset_state: bool, fcw: bool, nonmodel_target: float, curve_clear: bool = False) -> None:
     """device-patch combined-speed: the arbiter decides every frame who has the speed. Runs after the solve, so
     `fcw` is this cycle's collision warning."""
     if not self.combined_active:
       return
     decision = self.combined_speed.update(sm, long_active=not reset_state, fcw=fcw, now=sm.logMonoTime['modelV2'] / 1e9,
                                           model_valid=self.model_valid, longitudinal_valid=self.combined_mpc_valid, nonmodel_target=nonmodel_target,
-                                          retain_lead_brake=getattr(self, 'combined_lead_brake_remaining', 0.) > 1e-6)
+                                          retain_lead_brake=getattr(self, 'combined_lead_brake_remaining', 0.) > 1e-6,
+                                          guard_recover=getattr(self, 'guard', speed_guard.IDLE).recover, curve_clear=curve_clear)  # device-patch speed-guard
     switch = switch_model(self.model_controls_speed, decision.model_controls_speed, decision.hard, decision.go, reset_state, v_ego)
     if switch.switched:
       self.model_controls_speed = switch.model_controls_speed
@@ -193,6 +205,70 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.combined_stop_easing = self.combined_entry_easing = False
     self.hold_stop = decision.hold_stop
     self.combined_speed.applied(self.model_controls_speed)
+
+  def _explain_and_guard(self, sm, reset_state: bool, base_target: float, candidates, winner: str, limiter: str, mpc_lead: bool,
+                         lead_guard: bool, curve_offset: float, turn_accel_limit: float) -> None:
+    """device-patch speed-guard: publish why the final acceleration is what it is, and run the no-silent-slowdown guard
+    on it. Runs after the final selection; the guard's `recover` is applied by the arbiter on the next frame."""
+    if not hasattr(self, 'speed_guard'):  # fixtures that build the planner without __init__
+      self.speed_guard = speed_guard.SpeedGuard()
+    if not hasattr(self, 'guard'):
+      self.guard = speed_guard.IDLE
+    combined = self.combined_speed
+    decision = combined.output if self.combined_active else None
+    inputs = combined.inputs
+    backing = decision.backing if decision is not None else arb_backing(combined.inputs) if combined.inputs is not None else None
+    if not self.combined_active and self.model_controls_speed:
+      # Autospeed: the model is always in; classify its request on the same evidence the arbiter would see
+      try:
+        inputs = arbiter_inputs(sm, not reset_state, self.fcw, combined.evidence, self.model_valid,
+                                getattr(self, 'combined_mpc_valid', True))
+        backing = arb_backing(inputs)
+      except (KeyError, AttributeError):
+        backing = Backing.REQUEST
+    backing = backing if backing is not None else Backing.NONE
+    # A map/junction-backed refusal is an arbiter decision, not an uncertain
+    # model slowdown. It does not excuse an unrelated failure to make progress.
+    evidence_refusal = decision is not None and decision.suppressed and not self.model_controls_speed
+    # Only an unresolved model request belongs to the no-evidence classification.
+    would = arb_backing(inputs) if self.combined_active and inputs is not None and not self.model_controls_speed else backing
+    request_pending = (not evidence_refusal and would not in CREDIBLE and would is not Backing.NONE
+                       and inputs is not None and inputs.model_accel < 0.)
+    uncorroborated = (not evidence_refusal and backing is Backing.STRICT_STOP and inputs is not None and not inputs.lead_reason
+                      and inputs.map_evidence is not MapEvidence.CONTROL_AHEAD)
+    cs = sm['carState']
+    try:
+      override = bool(sm['carControl'].cruiseControl.override)
+    except KeyError:
+      override = False
+    authority, retained = final_limiter.FinalLimiter.authority(self.model_controls_speed, self.combined_active, backing)
+    self.final_limiter = final_limiter.FinalLimiter(
+      base_target=float(base_target), base_source=getattr(self, 'source', TargetSource.cruise), candidates=list(candidates), winner=winner,
+      limiter=limiter, stop_owner=next((c.kind for c in candidates if c.should_stop), final_limiter.NONE),
+      model_valid=bool(self.model_valid), radar_valid=radar_ok(sm), mpc_valid=bool(getattr(self, 'combined_mpc_valid', True)),
+      plan_valid=bool(inputs.plan_valid) if inputs is not None else True, model_authority=authority, model_retained=retained,
+      model_refused=bool(evidence_refusal),
+      lead_guard_remaining=float(self.combined_lead_guard_remaining), lead_brake_remaining=float(self.combined_lead_brake_remaining),
+      recovering=bool(getattr(self, 'combined_recovering', False)), blending=bool(self.model_switch_blending),
+      guard_recovery=bool(self.guard.recovery), a_final=float(self.output_a_target))
+    self.guard = self.speed_guard.update(speed_guard.GuardInputs(
+      long_active=not reset_state and bool(self.CP.openpilotLongitudinalControl), v_ego=float(cs.vEgo), a_ego=float(cs.aEgo),
+      base_target=float(base_target), base_source=TARGET_SOURCE_NAMES.get(self.source, 'unknown'), base_is_curve_cap=self.source in CAP_SOURCES,
+      a_final=float(self.output_a_target),
+      model_in=bool(self.model_controls_speed), backing=backing, combined_active=bool(self.combined_active),
+      mpc_lead=mpc_lead, lead_guard=lead_guard, lead_stopped_close=bool(inputs.lead_stopped_close) if inputs is not None else False,
+      curve_offset=float(curve_offset), turn_accel_limit=turn_accel_limit, hold_stop=bool(self.hold_stop),
+      go=bool(decision.go) if decision is not None else False, standstill=bool(cs.standstill),
+      inputs_healthy=self.final_limiter.inputs_healthy, gas_pressed=bool(cs.gasPressed), brake_pressed=bool(cs.brakePressed), override=override,
+      force_decel=bool(sm['controlsState'].forceDecel), uncorroborated_stop=uncorroborated,
+      recovering_ramp=bool(getattr(self, 'combined_recovering', False)), request_pending=bool(request_pending),
+      clearance=bool(inputs.guard_clearance) if inputs is not None else False))
+    events = getattr(self, 'events_sp', None)
+    if events is not None and hasattr(events, 'add'):
+      if self.guard.alert:
+        events.add(custom.OnroadEventSP.EventName.speedBelowTarget)
+      if self.guard.uncertain_stop:
+        events.add(custom.OnroadEventSP.EventName.uncertainStop)
 
   def update(self, sm):
     LongitudinalPlannerSP.update(self, sm)
@@ -254,9 +330,13 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.fcw = self.mpc.crash_cnt > 2 and not sm['carState'].standstill
     if self.fcw:
       cloudlog.info("FCW triggered")
+    mpc_source = self.mpc.source  # device-patch speed-guard: the MPC's own source, before the minimum overwrites it
 
+    curve_offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)
     # device-patch combined-speed: after the solve, so the arbiter sees this cycle's collision warning
-    self._arbitrate_model_controls_speed(sm, v_ego, reset_state, fcw=self.mpc.crash_cnt > 0, nonmodel_target=v_cruise)
+    self._arbitrate_model_controls_speed(sm, v_ego, reset_state, fcw=self.mpc.crash_cnt > 0, nonmodel_target=v_cruise,
+                                         curve_clear=(math.isfinite(curve_offset) and curve_offset >= 0.
+                                                      and self.source not in CAP_SOURCES))
 
     # Save starting point for next iteration
     a_prev = self.output_a_target
@@ -265,7 +345,6 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target_mpc = get_accel_from_plan(self.v_desired_trajectory, self.a_desired_trajectory, CONTROL_N_T_IDX,
                                               action_t=action_t)
     output_should_stop_mpc = should_stop(v_ego, output_a_target_mpc)
-    curve_offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration + curve_offset
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
     stock_model = output_a_target_e2e
@@ -273,11 +352,13 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       stock_model = self.combined_stock_boost.update(sm, output_a_target_e2e, curve_offset)
 
     min_accel = A_CRUISE_MIN
+    turn_accel_limit = math.inf  # device-patch speed-guard
     if self.model_controls_speed:
       max_accel = ACCEL_MAX
     else:
       steer_angle_without_offset = sm['carState'].steeringAngleDeg - sm['vehicleParameters'].angleOffsetDeg
-      max_accel = min(get_max_accel(v_ego), limit_accel_in_turns(v_ego, steer_angle_without_offset, self.CP))
+      turn_accel_limit = limit_accel_in_turns(v_ego, steer_angle_without_offset, self.CP)
+      max_accel = min(get_max_accel(v_ego), turn_accel_limit)
       if self.source != TargetSource.cruise:
         min_accel = A_CRUISE_MIN_SPEED_CAP
     self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, prev_output_a_target, self.dt, max_accel, min_accel)
@@ -288,8 +369,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       output_a_target_mpc = output_a_target_mpc if math.isfinite(output_a_target_mpc) else 0.
       output_a_target_e2e = output_a_target_e2e if math.isfinite(output_a_target_e2e) else 0.
 
-    candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
-                  (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
+    # device-patch speed-guard: every candidate carries its kind for the final-limiter explanation
+    candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc, final_limiter.MPC),
+                  (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop, final_limiter.CRUISE)]
 
     remaining = getattr(self, 'combined_lead_guard_remaining', 0.)
     rate = lead_closing_speed(sm) if self.combined_active else None
@@ -313,7 +395,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
         settling = max(bound, -max(0., rate - .15))
         bound = min(settling, prev_output_a_target + MODEL_SWITCH_JERK * self.dt)
       source = self.mpc.source if self.mpc.source in (LongitudinalPlanSource.lead0, LongitudinalPlanSource.lead1) else LongitudinalPlanSource.e2e
-      candidates.append((bound, source, output_should_stop_e2e))
+      candidates.append((bound, source, output_should_stop_e2e, final_limiter.LEAD_GUARD))
 
     # Corroborated braking outside the urgent envelope uses its own release timer.
     # A single noisy quiet frame must not alternate a brake with positive cruise.
@@ -336,7 +418,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       if rate is not None and rate <= .3:
         settling = max(bound, -max(0., rate - .15))
         bound = min(settling, prev_output_a_target + MODEL_SWITCH_JERK * self.dt)
-      candidates.append((bound, LongitudinalPlanSource.e2e, output_should_stop_e2e))
+      candidates.append((bound, LongitudinalPlanSource.e2e, output_should_stop_e2e, final_limiter.LEAD_BRAKE))
 
     if self.model_controls_speed:
       if self.combined_active and not self.combined_speed.acceleration_allowed:
@@ -367,21 +449,29 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
           eased_e2e = min(eased_e2e, stock_model)
         self.model_switch_blending = eased_e2e != output_a_target_e2e
         output_a_target_e2e = eased_e2e
-      candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
+      candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e, final_limiter.MODEL))
+    if self.combined_active and not self.model_controls_speed and math.isfinite(curve_offset) and curve_offset < 0.:
+      # Curve braking is independent of the model's speed authority. Preserve its
+      # offset only: neither refused model drag nor its stop flag may leak back in.
+      curve_brake = min(curve_offset, 0.)
+      candidates.append((curve_brake, LongitudinalPlanSource.e2e, should_stop(v_ego, curve_brake), final_limiter.CURVE))
     if self.hold_stop:
       # device-patch combined-speed: a held stop (mapped stop sign until the driver goes, stopped lead close ahead)
       # stays whoever has the speed, so a hand-back to cruise cannot set off
-      candidates.append((HOLD_STOP_ACCEL, LongitudinalPlanSource.e2e, True))
+      candidates.append((HOLD_STOP_ACCEL, LongitudinalPlanSource.e2e, True, final_limiter.HOLD_STOP))
 
-    output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
+    output_a_target, self.mpc.source, _, winner = min(candidates, key=lambda c: c[0])
+    limiter = final_limiter.LIMIT_NONE  # device-patch speed-guard: what bounds the winner after the minimum
     if self.model_switch_blending and not self.model_controls_speed:
       # just switched off: the model's braking went away, so let the acceleration rise gradually. This only ever
       # asks for less acceleration than the plan, never less braking.
       eased = min(output_a_target, self.model_switch_prev_a + MODEL_SWITCH_JERK * self.dt)
       self.model_switch_blending = eased != output_a_target
+      limiter = final_limiter.LIMIT_HANDBACK if eased != output_a_target else limiter
       output_a_target = eased
     if self.combined_active and not self.combined_speed.acceleration_allowed:
       # Applies to cruise as well as model/MPC, after easing: degraded inputs never propel the vehicle.
+      limiter = final_limiter.LIMIT_INVALID if output_a_target > 0. else limiter
       output_a_target = min(output_a_target, 0.)
       self.combined_recovering = True
     elif lead_guard or lead_brake:
@@ -390,12 +480,19 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       # Restore acceleration from the value actually sent, never the cruise state that ran ahead while inhibited.
       eased = min(output_a_target, prev_output_a_target + MODEL_SWITCH_JERK * self.dt)
       self.combined_recovering = eased != output_a_target
+      limiter = final_limiter.LIMIT_RECOVERY if eased != output_a_target else limiter
       output_a_target = eased
-    self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
+    self.output_should_stop = any(should_stop for _, _, should_stop, _ in candidates)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
     self.model_switch_prev_a = float(self.output_a_target)
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
+
+    # device-patch speed-guard: explain the final acceleration and watch for a silent slowdown, after the selection
+    self._explain_and_guard(sm, reset_state, v_cruise, [final_limiter.Candidate(kind, float(a), bool(stop)) for a, _, stop, kind in candidates],
+                            winner, limiter,
+                            mpc_lead=mpc_source in (LongitudinalPlanSource.lead0, LongitudinalPlanSource.lead1) and bool(sm['radarState'].leadOne.present),
+                            lead_guard=lead_guard or lead_brake, curve_offset=float(curve_offset), turn_accel_limit=turn_accel_limit)
 
   def publish(self, sm, pm):
     plan_send = messaging.new_message('longitudinalPlan')
