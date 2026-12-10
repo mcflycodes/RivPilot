@@ -809,7 +809,20 @@
     "tools/rivpilot/tests/test_lane_change_override.py::test_finished_lane_change_releases_guard_during_held_signal_turn[queue-left]",
     "tools/rivpilot/tests/test_lane_change_override.py::test_finished_lane_change_releases_guard_during_held_signal_turn[queue-right]",
     "tools/rivpilot/tests/test_lane_change_override.py::test_finished_lane_change_releases_guard_during_held_signal_turn[turning-left]",
-    "tools/rivpilot/tests/test_lane_change_override.py::test_finished_lane_change_releases_guard_during_held_signal_turn[turning-right]"
+    "tools/rivpilot/tests/test_lane_change_override.py::test_finished_lane_change_releases_guard_during_held_signal_turn[turning-right]",
+    "tools/rivpilot/tests/test_mads_authorization.py::test_refused_acc_step_preserves_alert_without_arming_even_with_panda_grant",
+    "tools/rivpilot/tests/test_mads_authorization.py::test_refused_acc_door_speed_sequence_never_arms_or_mismatches",
+    "tools/rivpilot/tests/test_mads_authorization.py::test_real_request_waits_for_panda_then_engages_and_pauses_resumes[0-up]",
+    "tools/rivpilot/tests/test_mads_authorization.py::test_real_request_waits_for_panda_then_engages_and_pauses_resumes[0-pcm]",
+    "tools/rivpilot/tests/test_mads_authorization.py::test_real_request_waits_for_panda_then_engages_and_pauses_resumes[1-up]",
+    "tools/rivpilot/tests/test_mads_authorization.py::test_real_request_waits_for_panda_then_engages_and_pauses_resumes[1-pcm]",
+    "tools/rivpilot/tests/test_mads_authorization.py::test_real_request_waits_for_panda_then_engages_and_pauses_resumes[20-up]",
+    "tools/rivpilot/tests/test_mads_authorization.py::test_real_request_waits_for_panda_then_engages_and_pauses_resumes[20-pcm]",
+    "tools/rivpilot/tests/test_mads_authorization.py::test_missing_or_disagreeing_pandas_block_all_active_states[pandas0]",
+    "tools/rivpilot/tests/test_mads_authorization.py::test_missing_or_disagreeing_pandas_block_all_active_states[pandas1]",
+    "tools/rivpilot/tests/test_mads_authorization.py::test_missing_or_disagreeing_pandas_block_all_active_states[pandas2]",
+    "tools/rivpilot/tests/test_mads_authorization.py::test_pending_request_expires_or_cancels_without_late_engagement[False]",
+    "tools/rivpilot/tests/test_mads_authorization.py::test_pending_request_expires_or_cancels_without_late_engagement[True]"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

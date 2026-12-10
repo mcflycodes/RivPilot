@@ -10,6 +10,8 @@ from openpilot.cereal import log, custom
 from opendbc.car import structs
 from opendbc.car.hyundai.values import HyundaiFlags
 from openpilot.common.params import Params
+from openpilot.common.realtime import DT_CTRL
+from openpilot.selfdrive.selfdrived.events import ET
 from openpilot.sunnypilot.mads.helpers import MadsSteeringModeOnBrake, read_steering_mode_param, MADS_NO_ACC_MAIN_BUTTON
 from openpilot.sunnypilot.mads.state import StateMachine, GEARS_ALLOW_PAUSED_SILENT
 
@@ -34,6 +36,7 @@ class ModularAssistiveDrivingSystem:
     self.active = False
     self.available = False
     self.lateral_mismatch_counter = 0
+    self.panda_engage_pending = 0
     self.allow_always = False
     self.no_main_cruise = False
     self.selfdrive = selfdrive
@@ -207,6 +210,26 @@ class ModularAssistiveDrivingSystem:
     self.events.remove(EventName.pedalPressed)
     self.events.remove(EventName.wrongCruiseMode)
 
+  def update_rivian_authorization(self):
+    # CAN button/cruise events and pandaStates arrive on separate sockets. Retain
+    # only a real, otherwise permitted engage request for at most 0.5 seconds.
+    # Waiting never enables MADS or torque, and a hidden ACC press cannot queue it.
+    self.panda_engage_pending = max(0, self.panda_engage_pending - 1)
+    blocked = any(self.state_machine.check_contains(et) for et in
+                  (ET.NO_ENTRY, ET.USER_DISABLE, ET.IMMEDIATE_DISABLE, ET.SOFT_DISABLE))
+    requested = self.events_sp.has(EventNameSP.lkasEnable) or self.events.has(EventName.pcmEnable)
+    if blocked:
+      self.panda_engage_pending = 0
+    elif requested and self.state_machine.state == State.disabled:
+      self.panda_engage_pending = int(0.5 / DT_CTRL)
+
+    pandas = [ps for ps in self.selfdrive.sm['pandaStates'] if ps.safetyModel not in IGNORED_SAFETY_MODES]
+    allowed = bool(pandas) and all(ps.controlsAllowedLateral for ps in pandas)
+    if allowed and self.panda_engage_pending:
+      self.events_sp.add(EventNameSP.lkasEnable)
+      self.panda_engage_pending = 0
+    return allowed
+
   def update(self, CS: structs.CarState):
     if not self.enabled_toggle:
       return
@@ -216,7 +239,18 @@ class ModularAssistiveDrivingSystem:
     self.update_events(CS)
 
     if not self.CP.passive and self.selfdrive.initialized:
+      allowed = self.update_rivian_authorization() if self.CP.brand == 'rivian' else True
+      previous_state = self.state_machine.state
+      alert_types = self.selfdrive.state_machine.current_alert_types.copy()
       self.enabled, self.active = self.state_machine.update()
+      if not allowed and (self.active or (self.enabled and previous_state == State.disabled)):
+        # Retain an already granted session while paused (including brake pause),
+        # but never arm a new session or resume until every relevant panda agrees.
+        self.state_machine.state = State.disabled if previous_state == State.disabled else State.paused
+        self.enabled = self.state_machine.state == State.paused
+        self.active = False
+        self.events_sp.add(EventNameSP.rivianLateralUnavailable)
+        self.selfdrive.state_machine.current_alert_types = alert_types + [ET.NO_ENTRY]
 
     # Copy of previous SelfdriveD states for MADS events handling
     self.selfdrive.enabled_prev = self.selfdrive.enabled

@@ -15,7 +15,6 @@ from opendbc.safety.tests.libsafety import libsafety_py
 import opendbc.safety.tests.common as common
 
 
-
 class TestRivianSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, common.DriverTorqueSteeringSafetyTest,
                            common.SteerRequestCutSafetyTest, common.LongitudinalAccelSafetyTest):
 
@@ -215,6 +214,20 @@ class TestRivianSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest,
     values = {"VDM_UserAdasRequest": req, "VDM_AdasStatus_Counter": self.cnt_stalk % 15 if counter is None else counter}
     self.__class__.cnt_stalk += 1
     return self.packer.make_can_msg_safety("VDM_AdasSts", bus, values)
+
+  def test_acc_press_and_heartbeat_cannot_grant_lateral(self):
+    """ACC DOWN requests are not MADS engagement while ACM remains disengaged."""
+    self.safety.mads_set_system_state(True, False, False)
+    self.assertTrue(self._rx(self._pcm_status_msg(False)))
+    for request in (0, 3, 0, 4, 0):  # neutral, DOWN_1, neutral, DOWN_2, neutral
+      for _ in range(10):
+        values = {"VDM_UserAdasRequest": request, "VDM_AdasStatus_Counter": self.cnt_adas % 15}
+        self.__class__.cnt_adas += 1
+        self.assertTrue(self._rx(self.packer.make_can_msg_safety("VDM_AdasSts", 0, values)))
+        self.safety.set_heartbeat_engaged_mads(True)
+        self.safety.mads_heartbeat_check()
+        self.assertFalse(self.safety.get_controls_allowed())
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
 
   def test_mads_button_gated_on_cruise(self):
     """UP_1 counts as the MADS button only while stock ACC is NOT engaged: with ACC active
