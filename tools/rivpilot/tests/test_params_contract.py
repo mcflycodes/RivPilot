@@ -162,9 +162,10 @@ def literal_param_keys(source):
 def test_rivpilot_param_literals_registered():
   # sunnylinkd's `params` is an RPC argument dictionary, not common.params.Params.
   excluded = ROOT / 'openpilot/sunnypilot/sunnylink/athena/sunnylinkd.py'
-  paths = [ROOT / 'opendbc_repo/opendbc/car/rivian/stalk.py']
+  paths = []
   for folder in ('openpilot/sunnypilot', 'openpilot/selfdrive/ui', 'openpilot/selfdrive/controls/lib',
-                 'openpilot/selfdrive/car', 'openpilot/common', 'openpilot/system/manager', 'tools/rivpilot'):
+                 'openpilot/selfdrive/car', 'openpilot/common', 'openpilot/system/manager', 'tools/rivpilot',
+                 'opendbc_repo/opendbc/car/rivian'):
     paths.extend(p for p in (ROOT / folder).rglob('*.py')
                  if p != excluded and 'tests' not in p.parts and not p.name.startswith('test_'))
   registered = set(re.findall(r'\{"(\w+)",', (ROOT / 'openpilot/common/params_keys.h').read_text()))

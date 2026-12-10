@@ -70,4 +70,6 @@ def test_shared_library_guard_with_compiler_wheel(tmp_path, soname, allowed):
 def test_compiler_guard_requires_agnos_rootfs_libraries(tmp_path, missing):
   result = run_guard(tmp_path, 'libz.so.1', '/usr/lib/aarch64-linux-gnu/' + missing)
   assert result.returncode != 0
+  assert f'::error::AGNOS rootfs lacks {missing}' in result.stdout
   assert 'OK: every NEEDED' not in result.stdout
+  assert guard_source().index(f'test -e /usr/lib/aarch64-linux-gnu/{missing}') < guard_source().index('while read -r bin')

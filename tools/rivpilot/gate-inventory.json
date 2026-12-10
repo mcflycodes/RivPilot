@@ -1611,8 +1611,6 @@
     "tools/rivpilot/tests/test_compiler_wheel_guard.py::test_shared_library_guard_with_compiler_wheel[librivpilot_nonexistent_test.so.1-False]",
     "tools/rivpilot/tests/test_compiler_wheel_guard.py::test_compiler_guard_requires_agnos_rootfs_libraries[libexpat.so.1]",
     "tools/rivpilot/tests/test_compiler_wheel_guard.py::test_compiler_guard_requires_agnos_rootfs_libraries[libz.so.1]",
-    "tools/rivpilot/tests/test_mapd_hardening.py::test_compile_headroom_meminfo[MemAvailable: 2097151 kB\\n-compile_memory_headroom]",
-    "tools/rivpilot/tests/test_mapd_hardening.py::test_compile_headroom_meminfo[MemAvailable: 2097152 kB\\n-None]",
     "tools/rivpilot/tests/test_mapd_hardening.py::test_compile_headroom_meminfo[MemAvailable: 99999999 MB\\n-compile_memory_headroom_unknown]",
     "tools/rivpilot/tests/test_mapd_hardening.py::test_compile_headroom_meminfo[MemAvailable: invalid kB\\n-compile_memory_headroom_unknown]",
     "tools/rivpilot/tests/test_mapd_hardening.py::test_compile_headroom_meminfo[MemFree: 99999999 kB\\n-compile_memory_headroom_unknown]",
@@ -1631,7 +1629,11 @@
     "tools/rivpilot/tests/test_params_contract.py::test_native_compiler_missing_is_actionable[-<empty CXX>]",
     "tools/rivpilot/tests/test_params_contract.py::test_native_compiler_missing_is_actionable[None-c++]",
     "tools/rivpilot/tests/test_params_contract.py::test_native_compiler_missing_is_actionable[absent-cxx -O0-absent-cxx]",
-    "tools/rivpilot/tests/test_params_contract.py::test_worker_stale_permission_with_native_params"
+    "tools/rivpilot/tests/test_params_contract.py::test_worker_stale_permission_with_native_params",
+    "tools/rivpilot/tests/test_mapd_hardening.py::test_compile_headroom_meminfo[MemAvailable: 1572863 kB\\n-compile_memory_headroom]",
+    "tools/rivpilot/tests/test_mapd_hardening.py::test_compile_headroom_meminfo[MemAvailable: 1572864 kB\\n-None]",
+    "tools/rivpilot/tests/test_mapd_hardening.py::test_worker_logs_failures_without_private_details[headroom]",
+    "tools/rivpilot/tests/test_mapd_hardening.py::test_worker_logs_failures_without_private_details[headroom_unknown]"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

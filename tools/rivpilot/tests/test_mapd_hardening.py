@@ -9,16 +9,20 @@ import pytest
 
 from openpilot.common.swaglog import cloudlog
 from tools.rivpilot.osm import build as builder, provisioning as p
-from .test_control_map_provisioning import LAT, LON, NOW, harness as harness, source as source
+from .test_control_map_provisioning import (
+  LAT, LON, NOW, compile_headroom as compile_headroom, harness as harness,
+  real_compile_headroom as real_compile_headroom, source as source,
+)
 
 
 @pytest.mark.parametrize('text,reason', [
-  (f'MemAvailable: {(p.COMPILE_MAX_RSS + 512 * p.MIB) // 1024} kB\n', None),
-  (f'MemAvailable: {(p.COMPILE_MAX_RSS + 512 * p.MIB) // 1024 - 1} kB\n', 'compile_memory_headroom'),
+  (f'MemAvailable: {p.COMPILE_MAX_RSS // 1024} kB\n', None),
+  (f'MemAvailable: {p.COMPILE_MAX_RSS // 1024 - 1} kB\n', 'compile_memory_headroom'),
   ('MemFree: 99999999 kB\n', 'compile_memory_headroom_unknown'),
   ('MemAvailable: invalid kB\n', 'compile_memory_headroom_unknown'),
   ('MemAvailable: 99999999 MB\n', 'compile_memory_headroom_unknown'),
 ])
+@pytest.mark.usefixtures('real_compile_headroom')
 def test_compile_headroom_meminfo(monkeypatch, text, reason):
   monkeypatch.setattr(Path, 'read_text', lambda _: text)
   if reason:
@@ -28,6 +32,7 @@ def test_compile_headroom_meminfo(monkeypatch, text, reason):
     p.check_compile_headroom()
 
 
+@pytest.mark.usefixtures('real_compile_headroom')
 def test_compile_headroom_unreadable(monkeypatch):
   def unreadable(_):
     raise PermissionError
@@ -40,6 +45,7 @@ def deny_headroom():
   raise p.CompileDeferred('compile_memory_headroom')
 
 
+@pytest.mark.usefixtures('real_compile_headroom')
 def test_headroom_refusal_does_not_consume_retry(harness, monkeypatch):
   monkeypatch.setattr(p, 'check_compile_headroom', deny_headroom)
   with pytest.raises(p.CompileDeferred):
@@ -50,6 +56,7 @@ def test_headroom_refusal_does_not_consume_retry(harness, monkeypatch):
 
 
 @pytest.mark.parametrize('onroad', [False, True])
+@pytest.mark.usefixtures('real_compile_headroom')
 def test_late_headroom_refusal_releases_retry_only_while_parked(harness, monkeypatch, onroad):
   calls = []
   allowed = [True]
@@ -105,7 +112,7 @@ def test_compiler_metrics_reach_cloudlog_and_stdout(source, tmp_path, monkeypatc
   assert printed['event'] == 'control_map_compile_memory'
 
 
-@pytest.mark.parametrize('failure', ['expected', 'unexpected', 'status', 'alert', 'onroad'])
+@pytest.mark.parametrize('failure', ['expected', 'unexpected', 'status', 'alert', 'onroad', 'headroom', 'headroom_unknown'])
 def test_worker_logs_failures_without_private_details(tmp_path, monkeypatch, failure):
   from openpilot.common import params
   from openpilot.selfdrive.selfdrived import alertmanager
@@ -113,7 +120,8 @@ def test_worker_logs_failures_without_private_details(tmp_path, monkeypatch, fai
   events = []
   monkeypatch.setattr(manager.os, 'setsid', lambda: None)
   monkeypatch.setattr(params, 'Params', lambda: SimpleNamespace(get_bool=lambda _: True))
-  monkeypatch.setattr(cloudlog, 'event', lambda name, **fields: events.append((name, fields)))
+  monkeypatch.setattr(cloudlog, 'info', lambda fields: events.append(('info', dict(fields))))
+  monkeypatch.setattr(cloudlog, 'error', lambda fields: events.append(('error', dict(fields))))
   permission, network, cool = (multiprocessing.Event() for _ in range(3))
   permission.set()
   def provision(*a, **k):
@@ -121,6 +129,8 @@ def test_worker_logs_failures_without_private_details(tmp_path, monkeypatch, fai
       if failure == 'onroad':
         permission.clear()
       raise p.Unavailable('source_checksum_mismatch')
+    if failure in ('headroom', 'headroom_unknown'):
+      raise p.CompileDeferred('compile_memory_' + failure)
     if failure == 'unexpected':
       raise RuntimeError('sensitive details')
     return 'ready'
@@ -139,8 +149,12 @@ def test_worker_logs_failures_without_private_details(tmp_path, monkeypatch, fai
   else:
     manager.worker(tmp_path, {'lat': LAT, 'lon': LON}, permission, network, cool)
   reason = 'source_checksum_mismatch' if failure in ('expected', 'onroad') else 'OSError' if failure == 'status' else 'RuntimeError'
+  if failure in ('headroom', 'headroom_unknown'):
+    reason = 'compile_memory_' + failure
   event = 'control_map_status_failed' if failure in ('status', 'alert') else 'control_map_provision_failed'
-  assert events == [(event, {'reason': reason, 'error': True})]
+  deferred = failure in ('headroom', 'headroom_unknown')
+  fields = {'event': event, 'reason': reason, **({} if deferred else {'error': True})}
+  assert events == [('info' if deferred else 'error', fields)]
   assert 'sensitive details' not in str(events)
   if failure == 'onroad':
     assert not (tmp_path / 'status.json').exists()

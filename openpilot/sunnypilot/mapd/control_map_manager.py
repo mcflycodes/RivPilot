@@ -15,7 +15,7 @@ from functools import partial
 from pathlib import Path
 
 from tools.rivpilot.osm.provisioning import (
-  MAX_POSITION_AGE, RETRY_DELAY, ROOT, Unavailable, atomic_json, compile_extract, covers_position, download, provision, read_json,
+  MAX_POSITION_AGE, RETRY_DELAY, ROOT, CompileDeferred, Unavailable, atomic_json, compile_extract, covers_position, download, provision, read_json,
 )
 
 
@@ -42,7 +42,7 @@ def worker(root: Path, position: dict, permission, network, cool) -> None:
   except Exception as exc:
     # Do not log source URLs, coordinates or downloaded content.
     status = str(exc) if isinstance(exc, Unavailable) else type(exc).__name__
-    cloudlog.event('control_map_provision_failed', reason=status, error=True)
+    cloudlog.event('control_map_provision_failed', reason=status, **({} if isinstance(exc, CompileDeferred) else {'error': True}))
   try:
     if allowed():
       atomic_json(root / 'status.json', {'status': status, 'time': time.time()}, allowed)  # noqa: TID251 - persisted OSM timestamps use UTC epoch time

@@ -53,7 +53,7 @@ class Unavailable(ValueError):
 
 
 class CompileDeferred(Unavailable):
-  """No compiler started: retry when memory headroom is available."""
+  """No compiler started: retry at the next ignition cycle or after the six-hour gate."""
 
 
 def read_json(path: Path) -> dict:
@@ -323,7 +323,7 @@ def check_compile_headroom() -> None:
     available = int(value) * 1024
   except (OSError, ValueError, StopIteration) as exc:
     raise CompileDeferred('compile_memory_headroom_unknown') from exc
-  if available < COMPILE_MAX_RSS + 512 * MIB:
+  if available < COMPILE_MAX_RSS:
     raise CompileDeferred('compile_memory_headroom')
 
 
