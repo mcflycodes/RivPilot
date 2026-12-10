@@ -187,3 +187,20 @@ def test_selection_increase_during_loss_grace_cannot_raise_target(rig):
   rig.mapd_publishing = True
   assert rig.drive(1., 50)[1] == pytest.approx(40)
   assert rig.drive(STEP, 50)[1] == pytest.approx(74.75)
+
+
+def test_enabling_assist_after_loss_cannot_authorize_a_stale_limit(rig):
+  from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode
+  rig.set_speed = 80
+  rig.sla.enabled = False
+  rig.sla.params.put('SpeedLimitMode', int(Mode.warning))
+  rig.sla.frame = 0
+  rig.sm['liveMapDataSP'].speedLimit = 45 * MPH
+  rig.drive(STEP, 50)
+  rig.freeze()
+  rig.sla.params.put('SpeedLimitMode', int(Mode.assist))
+  rig.sla.frame = 0
+  assert rig.drive(DT_MDL, 50)[1] == pytest.approx(80)
+  assert rig.drive(STEP, 50)[1] == pytest.approx(80)
+  rig.mapd_publishing = True
+  assert rig.drive(STEP, 50)[1] == pytest.approx(51.75)

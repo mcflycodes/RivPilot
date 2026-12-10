@@ -944,7 +944,8 @@
     "tools/rivpilot/tests/test_sla_build4.py::test_hud_effective_target_and_sign[False-True-LIMIT 45 STALE]",
     "tools/rivpilot/tests/test_sla_build4.py::test_limit_increase_preserves_other_caps",
     "tools/rivpilot/tests/test_sla_build4.py::test_hud_publication_tracks_grace_loss_and_selection",
-    "tools/rivpilot/tests/test_sla_build4.py::test_selection_increase_during_loss_grace_cannot_raise_target"
+    "tools/rivpilot/tests/test_sla_build4.py::test_selection_increase_during_loss_grace_cannot_raise_target",
+    "tools/rivpilot/tests/test_sla_build4.py::test_enabling_assist_after_loss_cannot_authorize_a_stale_limit"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

@@ -68,7 +68,7 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override, now=
       sla.reported_v_target = sla.output_v_target
       return selection
     fresh = planner.fresh_limit
-    limit = fresh.update(sm, planner.resolver, engaged, now=now)
+    limit = fresh.update(sm, planner.resolver, engaged and getattr(sla, "enabled", True), now=now)
     # Build 4: selection is a ceiling on every frame, including Resume and button echoes.
     # Cruise owns button interpretation; no speed-selection gesture disables Assist.
     fresh.driver_override(sm, cluster, engaged, now=intent_now)
