@@ -6,6 +6,7 @@ one (test_lead_safety.py replaces it with a pass-through), so SLA, SCC, curve, c
 candidate selection, stop enforcement and publication all run as on the device. Collection fails without the
 native solver: this never skips or substitutes.
 """
+import math
 import os
 from pathlib import Path
 
@@ -53,9 +54,19 @@ def test_native_solver_with_the_real_update_targets(drive, monkeypatch):
   lead = metrics["lead"]
   assert lead["episodes"] == 1 and lead["per_episode"][0]["min_gap_m"] > 15.
   assert lead["per_episode"][0]["min_a_target"] <= -0.5
-  # the solve, not the model, binds while the lead closes
+  # the production solve is the first candidate on every frame: finite, varying (a real solve, not a script) and,
+  # with no lead and the set speed well above the ego speed, pulling towards the set speed while the scripted
+  # model asks for its quiet slowdown. Which candidate wins is the planner's min(): the model's -0.8 request
+  # undercuts the solve while the lead closes, so the plan source is e2e there and lead0/lead1 only where the
+  # solve binds harder.
+  active = [r for r in rows if r["long_active"] == "True"]
+  mpc = [float(r["a_mpc"]) for r in active]
+  assert all(math.isfinite(a) for a in mpc) and len({round(a, 2) for a in mpc}) > 20, sorted({round(a, 2) for a in mpc})[:30]
+  quiet = [float(r["a_mpc"]) for r in fx.phase_frames(rows, "quiet_slowdown") if r["long_active"] == "True"][40:]
+  assert quiet and sum(1 for a in quiet if a > 0.) / len(quiet) > 0.8, (min(quiet), max(quiet), sum(1 for a in quiet if a > 0.) / len(quiet))
   closing = [r for r in fx.phase_frames(rows, "lead") if r["lead"] == "True"]
-  assert sum(1 for r in closing if r["plan_source"].startswith("lead")) / len(closing) > 0.5
+  assert len(closing) > 300 and all(float(r["a_target"]) <= float(r["a_mpc"]) + 1e-6 for r in closing)
+  assert any(r["plan_source"].startswith("lead") for r in rows), {r["plan_source"] for r in rows}
 
 
 def test_native_assist_and_combined_against_the_contract(drive):
