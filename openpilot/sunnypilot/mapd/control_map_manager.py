@@ -22,6 +22,7 @@ from tools.rivpilot.osm.provisioning import (
 def worker(root: Path, position: dict, permission, network, cool) -> None:
   os.setsid()
   from openpilot.common.params import Params
+  from openpilot.common.swaglog import cloudlog
   from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
   params = Params()
 
@@ -32,15 +33,23 @@ def worker(root: Path, position: dict, permission, network, cool) -> None:
   def fetch(url, output, limit, _allowed):
     download(url, output, limit, lambda: allowed() and network.is_set())
 
+  if not allowed():
+    return
+
   try:
     status = provision(root, position['lat'], position['lon'], allowed, fetch=fetch,
                        compile_map=partial(compile_extract, cool=cool.is_set))
   except Exception as exc:
     # Do not log source URLs, coordinates or downloaded content.
     status = str(exc) if isinstance(exc, Unavailable) else type(exc).__name__
-  if allowed():
-    atomic_json(root / 'status.json', {'status': status, 'time': time.time()}, allowed)  # noqa: TID251 - persisted OSM timestamps use UTC epoch time
-    set_offroad_alert('Offroad_ControlMapUnknown', status != 'ready', status.replace('_', ' '))
+    cloudlog.event('control_map_provision_failed', reason=status, error=True)
+  try:
+    if allowed():
+      atomic_json(root / 'status.json', {'status': status, 'time': time.time()}, allowed)  # noqa: TID251 - persisted OSM timestamps use UTC epoch time
+      set_offroad_alert('Offroad_ControlMapUnknown', status != 'ready', status.replace('_', ' '))
+  except Exception as exc:
+    cloudlog.event('control_map_status_failed', reason=type(exc).__name__, error=True)
+    raise
 
 
 class Supervisor:
