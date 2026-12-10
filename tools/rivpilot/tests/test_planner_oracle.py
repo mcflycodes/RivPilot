@@ -383,9 +383,42 @@ def test_partial_lead_evidence_is_inconclusive_and_a_seen_regression_still_fails
   assert lead["matched"] == 0 and lead["status"] == om.INCONCLUSIVE, lead["deltas"]
   assert "flagged without finite range or speed" in lead["deltas"][0]["result"]
   # the encounter compared is the baseline's radar track: a closing lead on another track is not the same encounter
+  assert base["lead"]["per_episode"][0]["track"] == "lead"
   swapped = _lead_rows(lead_key="lead2")
   lead = om.compute(swapped, baseline=base, run=run)["lead"]
-  assert lead["matched"] == 0 and lead["status"] == om.INCONCLUSIVE and "another radar track" in lead["deltas"][0]["result"]
+  assert lead["matched"] == 0 and lead["status"] == om.INCONCLUSIVE and "radar track `lead`" in lead["deltas"][0]["result"]
+  assert "200 not flagged" in lead["deltas"][0]["result"]
+  # round 6: the baseline's track seen once, dropped on the other encounter frames, an unrelated lead at 120 m at ego speed
+  # throughout: the track is missing, the other lead does not stand in -> inconclusive, never a pass
+  replaced = _lead_rows()
+  for r in replaced:
+    t = float(r["t"])
+    if 5. <= t < 15.:
+      r["lead2"], r["lead2_d"], r["lead2_v"] = "True", 120., 60. / om.MPH
+      if abs(t - 10.) > 1e-6:
+        r["lead"], r["lead_d"], r["lead_v"] = "False", 0., 0.
+  lead = om.compute(replaced, baseline=base, run=run)["lead"]
+  assert lead["matched"] == 0 and lead["status"] == om.INCONCLUSIVE, lead["deltas"]
+  assert "radar track `lead` has an evaluable lead on only 1 of 200" in lead["deltas"][0]["result"] and "199 not flagged" in lead["deltas"][0]["result"]
+  # the track observed throughout but closing only at the start, then opening up (still flagged with geometry): matched
+  opening = _lead_rows()
+  for r in opening:
+    t = float(r["t"])
+    if 8. <= t < 15.:
+      r["lead_d"], r["lead_v"] = 30. + 5. * (t - 8.), 70. / om.MPH
+  lead = om.compute(opening, baseline=base, run=run)["lead"]
+  assert lead["matched"] == 1 and lead["status"] == om.PASS, lead["deltas"]
+  # round 6: a matched encounter is measured on its track at any range: a stationary lead just beyond 100 m closes at
+  # 26.8 m/s (TTC 3.77 s against the baseline's 6.7 s) -> TTC worse, FAIL, with the TTC the frames contain
+  far = _lead_rows()
+  for r in far:
+    if 5. <= float(r["t"]) < 15.:
+      r["lead_d"], r["lead_v"] = 101., 0.
+  lead = om.compute(far, baseline=base, run=run)["lead"]
+  assert lead["ttc_worse"] == 1 and lead["status"] == om.FAIL, lead["deltas"]
+  assert lead["deltas"][0]["candidate"]["min_ttc_s"] == pytest.approx(101. / (60. / om.MPH), abs=0.02)
+  assert lead["deltas"][0]["candidate"]["track"] == "lead" and lead["deltas"][0]["candidate"]["min_gap_m"] == pytest.approx(101., abs=0.1)
+  assert lead["deltas"][0]["candidate"]["evaluable_frames"] == 200
   # partial evidence with a regression on the frames present still fails: a closer gap before the lead vanished
   worse = _lead_rows()
   for r in worse:
@@ -1283,6 +1316,12 @@ def test_lead_invariant_and_evaluation_identity(tmp_path):
   assert om.compute(rows, run=_good_run())["acceptance"]["overall"] != om.PASS
   rows[151]["mpc_valid"] = "True"
   assert om.lead_invariant(rows)["status"] == om.PASS and "published" in om.lead_invariant(rows)["scope"]
+  del rows[151]["mpc_valid"]  # the solve validity not recorded at all: inconclusive, not evidence
+  inv = om.lead_invariant(rows)
+  assert inv["status"] == om.INCONCLUSIVE and inv["no_validity_frames"] == 1 and "not recorded" in inv["status_reason"]
+  rows[151]["mpc_valid"] = "True"
+  bare = om.lead_invariant([{"lead": "True", "a_mpc": 0.5}])  # a bare row: no KeyError, inconclusive
+  assert bare["status"] == om.INCONCLUSIVE and bare["active_lead_frames"] == 0
   rows[150]["a_mpc"] = float("nan")
   assert om.lead_invariant(rows)["status"] == om.INCONCLUSIVE
   assert om.lead_invariant(om.synthetic_rows(seconds=5., contract_mph=60., speed_mph=[(0., 60.)]))["status"] == om.INCONCLUSIVE
@@ -1311,7 +1350,10 @@ def test_lead_invariant_and_evaluation_identity(tmp_path):
                               "candidate": {"min_gap_m": 43.7, "min_headway_s": 1.3, "closure_mps": 1.3, "min_ttc_s": 33., "brake_onset_s": 0.,
                                             "min_a_target": -0.5, "scene": "valid", "position_divergence_at_onset_m": 0.4,
                                             "speed_divergence_at_onset_mph": 0.1, "max_position_divergence_m": 6.8, "max_speed_divergence_mph": 1.8},
-                              "history": {"max_position_m": 46.4, "max_speed_mph": 7.7}})
+                              "history": {"max_position_m": 46.4, "max_speed_mph": 7.7},
+                              "candidate_full_window_diagnostic": {"min_gap_m": 43.7, "min_headway_s": 1.54, "closure_mps": 0.31, "min_ttc_s": 33.01,
+                                                                   "brake_onset_s": 0., "min_a_target": -0.49, "lead_frames": 115, "frames": 418}})
+  assert "DIAGNOSTIC over the whole window, not judged: min gap 43.7 m" in line and "115 closing of 418 frames" in line
   assert "divergence at onset 0.40 m / 0.10 mph, maximum over the window 6.80 m / 1.80 mph" in line and "headway 1.50 s" in line
   assert "baseline scene diverged, its maximum 46.0 m" in line and "plants apart by up to 46.4 m" in line
   assert "over the window frames before the scene bound" in line and "over the judged span" not in line

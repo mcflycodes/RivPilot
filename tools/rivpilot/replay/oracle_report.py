@@ -152,6 +152,11 @@ def lead_delta_line(d: dict) -> str:
               + "the scene bound" + (f", comparable until log t {h.get('comparable_until_t')}" if h.get("comparable_until_t") is not None else ""))
   else:
     out += "; recorded geometry"
+  diag = d.get("candidate_full_window_diagnostic")
+  if diag:
+    out += (f"; DIAGNOSTIC over the whole window, not judged: min gap {_fmt(diag.get('min_gap_m'))} m, headway {_fmt(diag.get('min_headway_s'))} s, "
+            + f"closure {_fmt(diag.get('closure_mps'))} m/s, min TTC {_fmt(diag.get('min_ttc_s'))} s, onset {_fmt(diag.get('brake_onset_s'))} s, "
+            + f"peak braking {_fmt(diag.get('min_a_target'))} m/s^2 on {diag.get('lead_frames')} closing of {diag.get('frames')} frames")
   if d.get("coverage"):
     out += f"; coverage: {d['coverage']}"
   return out
@@ -215,7 +220,7 @@ def identity_section(ids: dict) -> list[str]:
              + ", ".join(ids["mismatched_replay"]) + ". Their eligibility stands only as recorded at replay time.")
   if ids["reevaluated"]:
     L.append(f"- **WARNING: {len(ids['reevaluated'])} run(s) were re-evaluated under other replay code than their frames came from** "
-             + "(eligibility not inherited unless a verified reuse record is present): " + ", ".join(ids["reevaluated"]) + ".")
+             + "(eligibility is not inherited; replay the frames on this code): " + ", ".join(ids["reevaluated"]) + ".")
   if ids["mismatched_evaluator"]:
     L.append(f"- **WARNING: {len(ids['mismatched_evaluator'])} run(s) were scored by another evaluator than this checkout's** "
              + "(regenerate the metrics): " + ", ".join(ids["mismatched_evaluator"]) + ".")
