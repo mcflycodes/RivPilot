@@ -225,10 +225,14 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       except (KeyError, AttributeError):
         backing = Backing.REQUEST
     backing = backing if backing is not None else Backing.NONE
-    # the model asks for a slowdown no evidence backs: in (REQUEST/RETAINED) or refused by the guard (what would back it)
+    # A map/junction-backed refusal is an arbiter decision, not an uncertain
+    # model slowdown. It does not excuse an unrelated failure to make progress.
+    evidence_refusal = decision is not None and decision.suppressed and not self.model_controls_speed
+    # Only an unresolved model request belongs to the no-evidence classification.
     would = arb_backing(inputs) if self.combined_active and inputs is not None and not self.model_controls_speed else backing
-    request_pending = would not in CREDIBLE and would is not Backing.NONE and inputs is not None and inputs.model_accel < 0.
-    uncorroborated = (backing is Backing.STRICT_STOP and inputs is not None and not inputs.lead_reason
+    request_pending = (not evidence_refusal and would not in CREDIBLE and would is not Backing.NONE
+                       and inputs is not None and inputs.model_accel < 0.)
+    uncorroborated = (not evidence_refusal and backing is Backing.STRICT_STOP and inputs is not None and not inputs.lead_reason
                       and inputs.map_evidence is not MapEvidence.CONTROL_AHEAD)
     cs = sm['carState']
     try:
@@ -241,6 +245,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       limiter=limiter, stop_owner=next((c.kind for c in candidates if c.should_stop), final_limiter.NONE),
       model_valid=bool(self.model_valid), radar_valid=radar_ok(sm), mpc_valid=bool(getattr(self, 'combined_mpc_valid', True)),
       plan_valid=bool(inputs.plan_valid) if inputs is not None else True, model_authority=authority, model_retained=retained,
+      model_refused=bool(evidence_refusal),
       lead_guard_remaining=float(self.combined_lead_guard_remaining), lead_brake_remaining=float(self.combined_lead_brake_remaining),
       recovering=bool(getattr(self, 'combined_recovering', False)), blending=bool(self.model_switch_blending),
       guard_recovery=bool(self.guard.recovery), a_final=float(self.output_a_target))

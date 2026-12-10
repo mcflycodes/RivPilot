@@ -284,8 +284,9 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
     leadBrakeRemaining @14 :Float32;  # s: the corroborated lead brake's remaining hold
     recovering @15 :Bool;             # acceleration is being restored on the 1 m/s^3 ramp
     blending @16 :Bool;               # a change of who has the speed is being eased
-    guardRecovery @17 :Bool;          # the speed guard has restored cruise authority (non-credible model authority refused)
+    guardRecovery @17 :Bool;          # the speed guard has requested a cleared, nonbraking handback
     aFinal @18 :Float32;              # m/s^2: the acceleration sent, after every limiter
+    modelRefused @19 :Bool;           # map/junction evidence already caused the arbiter to decline model drag
 
     struct Candidate {
       kind @0 :Kind;

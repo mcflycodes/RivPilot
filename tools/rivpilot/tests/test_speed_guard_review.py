@@ -229,3 +229,63 @@ def test_expedited_handback_retention_ends_at_the_ordinary_reset():
   assert not run(state, clear, arb.EXIT_CLEAR_FRAMES).model_controls_speed
   assert not state.guard_handed_back
   assert not state.update(replace(clear, model_accel=-.8, plan_settled=True)).model_controls_speed
+
+
+@pytest.mark.parametrize('road', ['motorway', 'primary'])
+def test_evidence_backed_refusal_is_not_an_uncorroborated_request(monkeypatch, road):
+  from .test_combined_r12 import ClosedLoop
+  from .test_combined_r10 import road_evidence
+  import numpy as np
+  from openpilot.cereal import custom
+  captured = []
+  original = sg.SpeedGuard.update
+
+  def capture(state, frame):
+    captured.append(frame)
+    return original(state, frame)
+
+  monkeypatch.setattr(sg.SpeedGuard, 'update', capture)
+  r = ClosedLoop(monkeypatch, CLEAR)
+  def evidence(now=None):
+    proof = road_evidence(CLEAR, road, r.t)
+    proof.junction_clear = True
+    proof.horizon_m = 1000.
+    return proof
+
+  r.p.combined_speed.map.evidence = evidence
+  r.source['carState'].vCruise = 120.
+  r.source['radarState'].leadOne.present = False
+  md = r.source['modelV2']
+  v, accel = 27., 0.
+  times = np.linspace(0., 10., 33)
+  for _ in range(240):
+    r.source['carState'].vEgo = v
+    r.source['carState'].aEgo = accel
+    md.action.desiredAcceleration = -.2
+    speeds = np.where(times < 8., v * (1. - .3 * times / 8.), .7 * v + .02 * (times - 8.))
+    md.velocity.x = speeds.tolist()
+    md.position.x = np.concatenate(([0.], np.cumsum((speeds[1:] + speeds[:-1]) * .5 * np.diff(times)))).tolist()
+    accel, _, authority, _ = r.advance()
+    assert r.p.combined_speed.output.suppressed and not authority
+    assert not captured[-1].request_pending
+    assert not r.p.guard.uncertain_stop and not r.p.guard.recover and not r.p.guard.alert
+    assert r.p.final_limiter.model_authority == 'cruise' and not r.p.final_limiter.model_retained
+    assert r.p.final_limiter.model_refused
+    v += accel * .05
+
+  msg = custom.LongitudinalPlanSP.new_message()
+  r.p.final_limiter.publish(msg.finalLimiter)
+  assert msg.finalLimiter.modelRefused and not msg.finalLimiter.modelRetained
+
+  if road == 'primary':
+    # A previous guard request must not outlive the junction evidence or delay a
+    # new firm brake. The surface-road refusal is evidence-backed only while clear.
+    r.p.guard = replace(r.p.guard, recover=True)
+    r.p.combined_speed.map.evidence = lambda now=None: road_evidence(UNKNOWN, 'primary', r.t)
+    assert r.advance()[2]  # one-frame readmission on lost proof
+    assert not r.p.final_limiter.model_refused and not r.p.guard.recover
+    r.p.combined_speed.map.evidence = evidence
+    md.action.desiredAcceleration = -1.2
+    for _ in range(arb.MOTORWAY_BRAKE_FRAMES + 20):
+      assert r.advance()[2]  # sustained braking defeats renewed junction clearance
+      assert not r.p.guard.recover

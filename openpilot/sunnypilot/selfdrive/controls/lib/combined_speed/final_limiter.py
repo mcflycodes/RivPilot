@@ -59,6 +59,7 @@ class FinalLimiter:
   plan_valid: bool = True
   model_authority: str = "cruise"
   model_retained: bool = False  # the model has the speed without an evidence-backed reason
+  model_refused: bool = False  # evidence-backed arbiter refusal, not an uncorroborated slowdown
   lead_guard_remaining: float = 0.
   lead_brake_remaining: float = 0.
   recovering: bool = False
@@ -98,6 +99,7 @@ class FinalLimiter:
     msg.inputsHealthy = bool(self.inputs_healthy)
     msg.modelAuthority = self.model_authority
     msg.modelRetained = bool(self.model_retained)
+    msg.modelRefused = bool(self.model_refused)
     msg.leadGuardRemaining = _finite(self.lead_guard_remaining)
     msg.leadBrakeRemaining = _finite(self.lead_brake_remaining)
     msg.recovering = bool(self.recovering)

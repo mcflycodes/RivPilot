@@ -523,7 +523,8 @@ it after the minimum (`limiter`: none, handbackEasing, invalidInputs, recoveryRa
 the stop (`stopOwner`), input validity (`modelValid`, `radarValid`, `mpcValid`, `planValid`,
 `inputsHealthy`), what backs the model's authority (`modelAuthority`: cruise, autospeed,
 hard, standstill, strictStop, mappedControl, lead, developingStop, request, retained) and
-whether it is retained without an evidence-backed reason (`modelRetained`), the lead guard
+whether it is retained without an evidence-backed reason (`modelRetained`), whether map/junction
+evidence already declined the model request (`modelRefused`), the lead guard
 and lead brake timers, the recovery ramp, the hand-back blending and the final acceleration.
 `speedGuard` carries the guard below: `state`, `deficit`, `deficitSeconds`, `reasons`,
 `alert`, `chime`, `uncertainStop`, `recovery`, `episodes`, `allowanceRemaining`,
@@ -570,7 +571,9 @@ braking under degraded inputs retain the existing admission and retention rules.
 watchdog timeout expires them. A developing stop becomes unexplained after 10 s of continuous
 forecast uncertainty, so the guard can alert, while its braking authority remains intact.
 Curve braking remains an independent final candidate when model speed authority is absent.
-Uncorroborated strict stops are visible in both combined mode and Autospeed.
+Uncorroborated strict stops are visible in both combined mode and Autospeed. A map/junction
+refusal is evidence-backed and is not classified as an unresolved model request or uncertain
+stop. It does not excuse an unrelated failure to make progress toward the target.
 
 Thresholds are starting values to validate on the road. Autospeed's accelerations are
 unchanged by the guard (the alert only); combined-off behaviour stays pinned to upstream.
