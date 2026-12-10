@@ -1594,7 +1594,21 @@
     "tools/rivpilot/tests/test_params_contract.py::test_manager_ticks_with_native_params[False-False-True]",
     "tools/rivpilot/tests/test_params_contract.py::test_manager_ticks_with_native_params[False-True-False]",
     "tools/rivpilot/tests/test_params_contract.py::test_rivpilot_param_literals_registered",
-    "tools/rivpilot/tests/test_params_contract.py::test_literal_scanner_covers_params_aliases_and_methods"
+    "tools/rivpilot/tests/test_params_contract.py::test_literal_scanner_covers_params_aliases_and_methods",
+    "tools/rivpilot/tests/test_control_map_provisioning.py::test_real_compiler_with_production_memory_limits",
+    "tools/rivpilot/tests/test_control_map_provisioning.py::test_compiler_memory_watchdog_aborts[False]",
+    "tools/rivpilot/tests/test_control_map_provisioning.py::test_compiler_memory_watchdog_aborts[True]",
+    "tools/rivpilot/tests/test_control_map_provisioning.py::test_compiler_memory_reads_kernel_high_water_marks",
+    "tools/rivpilot/tests/test_compiler_wheel_guard.py::test_agnos_compiler_exception_is_exact[openpilot/third_party/control_map_deps/osmium/_osmium.so-libz.so.1-True]",
+    "tools/rivpilot/tests/test_compiler_wheel_guard.py::test_agnos_compiler_exception_is_exact[openpilot/third_party/control_map_deps/osmium.libs/libwheel.so-libexpat.so.1-True]",
+    "tools/rivpilot/tests/test_compiler_wheel_guard.py::test_agnos_compiler_exception_is_exact[openpilot/third_party/control_map_deps/osmium/_osmium.so-libz.so.2-False]",
+    "tools/rivpilot/tests/test_compiler_wheel_guard.py::test_agnos_compiler_exception_is_exact[openpilot/third_party/control_map_deps/osmium/_osmium.so-libexpat.so.2-False]",
+    "tools/rivpilot/tests/test_compiler_wheel_guard.py::test_agnos_compiler_exception_is_exact[openpilot/third_party/control_map_deps/osmium/_osmium.so-libunexpected.so.1-False]",
+    "tools/rivpilot/tests/test_compiler_wheel_guard.py::test_agnos_compiler_exception_is_exact[openpilot/third_party/control_map_deps_other/lib.so-libz.so.1-False]",
+    "tools/rivpilot/tests/test_compiler_wheel_guard.py::test_agnos_compiler_exception_is_exact[openpilot/system/loggerd/lib.so-libexpat.so.1-False]",
+    "tools/rivpilot/tests/test_compiler_wheel_guard.py::test_shared_library_guard_with_compiler_wheel[libz.so.1-True]",
+    "tools/rivpilot/tests/test_compiler_wheel_guard.py::test_shared_library_guard_with_compiler_wheel[libexpat.so.1-True]",
+    "tools/rivpilot/tests/test_compiler_wheel_guard.py::test_shared_library_guard_with_compiler_wheel[librivpilot_nonexistent_test.so.1-False]"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,
