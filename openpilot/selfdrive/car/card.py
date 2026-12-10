@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import os
 import time
+from typing import TYPE_CHECKING, cast
 import threading
 
 import openpilot.cereal.messaging as messaging
@@ -60,6 +61,10 @@ def can_comm_callbacks(logcan: messaging.SubSocket, sendcan: messaging.PubSocket
     sendcan.send(can_list_to_can_capnp(msgs, msgtype='sendcan'))
 
   return can_recv, can_send
+
+
+if TYPE_CHECKING:
+  from opendbc.car.rivian.carstate import CarState as RivianCarState
 
 
 class Car:
@@ -219,7 +224,7 @@ class Car:
     if self.CP.brand == "rivian":
       # Rivian-only extension to the generic CarStateBase. Used solely to
       # preserve a disable gesture, never to authorize a new MADS engagement.
-      setattr(self.CI.CS, 'mads_enabled', bool(self.sm['carControlSP'].mads.enabled))
+      cast('RivianCarState', self.CI.CS).mads_enabled = bool(self.sm['carControlSP'].mads.enabled)
       combined = self.sm['longitudinalPlanSP'].combinedSpeed
       self.CI.CS.combined_hold = bool(combined.enabled and (combined.holdStop or combined.go))
     CS, CS_SP = self.CI.update(can_list)
