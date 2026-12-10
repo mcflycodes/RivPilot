@@ -412,7 +412,8 @@ def test_stop_regressions_count_without_labels_and_missing_labels_are_inconclusi
   creep = stop_rows(True, depart_after_s=3.)
   for r in creep:
     r["rec_should_stop"] = "False"
-  assert om.compute(creep)["stops"]["departures"]["early_departure"] == 0
+  creep_stops = om.compute(creep)["stops"]
+  assert creep_stops["departures"]["early_departure"] == 0 and creep_stops["status"] == om.INCONCLUSIVE  # no held stop: no evidence
 
 
 def test_silent_deficits_are_measured_against_the_deadline():

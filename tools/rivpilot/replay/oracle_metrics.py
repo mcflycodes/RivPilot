@@ -347,8 +347,8 @@ def stops(rows: list[dict], controls: list[dict] | None) -> dict:
     status, reason = FAIL, f"{len(missed)} newly missed stop(s), {sum(departures.values())} departure(s) while the recording stood"
   elif uncovered:
     status, reason = INCONCLUSIVE, f"{len(uncovered)} labelled control(s) have no frames in this run"
-  elif not autonomous_stops:
-    status, reason = INCONCLUSIVE, "no recorded autonomous stop: no stop evidence"
+  elif not any(st["rec_should_stop"] for st in autonomous_stops):
+    status, reason = INCONCLUSIVE, "no recorded autonomous stop the recording held: no stop evidence"
   else:
     status, reason = PASS, f"{len(autonomous_stops)} recorded autonomous stop(s), none newly missed, no early departure"
   return {"recorded_stops": recorded, "labelled": labelled, "uncovered_labels": [dict(c) for c in uncovered],
@@ -399,8 +399,18 @@ def lead_episodes(rows: list[dict]) -> list[dict]:
     window = rows[start:end + 1]
     t0 = _f(window[0]["t"])
     out.append({"segment": int(window[0]["segment"]), "seg_s": round(_f(window[0]["seg_s"]), 1), "duration_s": round(_f(window[-1]["t"]) - t0 + DT, 2),
-                **_lead_figures(window, t0)})
+                "t_start": t0, "t_end": _f(window[-1]["t"]), **_lead_figures(window, t0)})
   return out
+
+
+def _baseline_window(rows: list[dict], b: dict) -> list[int]:
+  """Row indices of a baseline episode's own frames in this run: the same log times (the common timeline), so in open
+  loop they are the very frames the baseline measured; an episode may cross a segment boundary."""
+  if "t_start" in b and "t_end" in b:
+    lo, hi = _f(b["t_start"]) - DT / 2, _f(b["t_end"]) + DT / 2
+    return [i for i, r in enumerate(rows) if lo <= _f(r["t"]) <= hi]
+  lo, hi = b["seg_s"] - DT / 2, b["seg_s"] + b["duration_s"]  # older baselines: segment-local seconds
+  return [i for i, r in enumerate(rows) if int(r["segment"]) == b["segment"] and lo <= _f(r["seg_s"]) <= hi]
 
 
 def _baseline_problem(baseline: dict | None, run: dict | None) -> str | None:
@@ -419,7 +429,7 @@ def _baseline_problem(baseline: dict | None, run: dict | None) -> str | None:
 
 def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, run: dict | None = None) -> dict:
   """Lead safety against the baseline run, one to one on the baseline's timeline: each baseline closing episode is read
-  back in the same (segment, seconds) window of this run, whether or not this run's own detector found one there.
+  back over the same log times in this run, whether or not this run's own detector found one there.
   Missing braking where the baseline braked, a worse minimum gap or TTC, a later brake onset (both measured from the
   baseline episode's start) or a crossed lead fail; a window where this run saw no closing lead at all (dropped,
   overtaken, invalid scene) is unmatched and inconclusive; no baseline, another route or no encounter at all is
@@ -443,8 +453,7 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
   summary["baseline_episodes"] = len(base_eps)
   covered = [False] * len(rows)
   for b in base_eps:
-    lo, hi = b["seg_s"] - EPISODE_PAD_S, b["seg_s"] + b["duration_s"] + EPISODE_PAD_S
-    idx = [i for i, r in enumerate(rows) if int(r["segment"]) == b["segment"] and lo <= _f(r["seg_s"]) <= hi]
+    idx = _baseline_window(rows, b)
     window = [rows[i] for i in idx]
     for i in idx:
       covered[i] = True
@@ -454,9 +463,7 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
       delta["result"] = "unmatched: no frames in the window"
       summary["deltas"].append(delta)
       continue
-    # brake onset measured from the baseline episode's own start, not from the padded window
-    t0 = next((_f(r["t"]) for r in window if _f(r["seg_s"]) >= b["seg_s"]), _f(window[0]["t"]))
-    fig = _lead_figures(window, t0)
+    fig = _lead_figures(window, _f(window[0]["t"]))  # brake onset from the baseline episode's own start
     delta["candidate"] = {k: fig.get(k) for k in ("min_gap_m", "min_ttc_s", "brake_onset_s", "min_a_target", "lead_frames", "crossed", "scene_invalid_frames")}
     if fig["lead_frames"] == 0:
       summary["unmatched"] += 1
@@ -486,8 +493,11 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
                         if b.get("brake_onset_s") is not None and fig["brake_onset_s"] is not None else None)
     delta["result"] = ", ".join(problems) if problems else "ok"
     summary["deltas"].append(delta)
-  summary["new_episodes"] = sum(1 for e in episodes if not covered[next(i for i, r in enumerate(rows) if int(r["segment"]) == e["segment"]
-                                                                                 and abs(_f(r["seg_s"]) - e["seg_s"]) < DT)])
+  pad = int(round(EPISODE_PAD_S / DT))
+  for e in episodes:
+    i = next(i for i, r in enumerate(rows) if abs(_f(r["t"]) - _f(e["t_start"])) < DT / 2)
+    if not any(covered[max(0, i - pad):i + pad + 1]):
+      summary["new_episodes"] += 1
   regressions = summary["gap_worse"] + summary["ttc_worse"] + summary["onset_later"] + summary["missing_braking"] + crossings
   if regressions:
     summary["status"] = FAIL
