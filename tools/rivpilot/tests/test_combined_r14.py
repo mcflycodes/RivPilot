@@ -239,7 +239,7 @@ def test_second_release_press_keeps_sla_and_set_speed(sla_planner, monkeypatch, 
     p.update(sm)
     p.combined_speed.publish(plan.combinedSpeed)
     assert plan.combinedSpeed.modelControls == p.model_controls_speed
-    assert p.output_v_target == pytest.approx(65. * MPH)
+    assert p.output_v_target == pytest.approx(74.75 * MPH)
     assert p.fresh_limit.manual_since is None
     assert c.v_cruise_kph == pytest.approx(80 * CV.MPH_TO_KPH)
     assert np.isfinite(p.output_a_target)

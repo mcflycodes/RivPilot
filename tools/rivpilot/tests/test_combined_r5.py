@@ -48,7 +48,7 @@ def test_release_keeps_sla_and_set_speed_for_four_seconds(sla_planner, monkeypat
     r.tick()
     r.feed_gps()
     frame(p, sm, authority=True, stopped=True, ceiling=0.)
-  assert p.output_v_target == pytest.approx(65. * MPH)
+  assert p.output_v_target == pytest.approx(74.75 * MPH)
   _model_go(sm)
   toggle = 0
   for i in range(80):
@@ -78,7 +78,7 @@ def test_release_keeps_sla_and_set_speed_for_four_seconds(sla_planner, monkeypat
     msg = custom.LongitudinalPlanSP.new_message()
     p.combined_speed.publish(msg.combinedSpeed)
     assert msg.combinedSpeed.modelControls == p.model_controls_speed
-    assert p.output_v_target == pytest.approx(65. * MPH)
+    assert p.output_v_target == pytest.approx(74.75 * MPH)
     assert not p.sla_update_faulted
     assert p.fresh_limit.manual_since is None
     assert c.v_cruise_kph == pytest.approx(80 * CV.MPH_TO_KPH)
@@ -107,7 +107,7 @@ def test_plus_without_hold_keeps_main_speed_choice(sla_planner, monkeypatch):
     p.update(sm)
   assert c.v_cruise_kph == pytest.approx(round(65 * CV.MPH_TO_KPH + 1.6, 1))
   assert p.fresh_limit.manual_since is None
-  assert p.output_v_target == pytest.approx(65. * MPH)
+  assert p.output_v_target == pytest.approx(c.v_cruise_kph * CV.KPH_TO_MS)
 
 
 @pytest.mark.parametrize('button', [Button.accelCruise, Button.resumeCruise])
@@ -327,13 +327,13 @@ def test_release_echo_is_consumed_but_next_plus_is_a_speed_choice(sla_planner, d
       state.buttonsReleaseToggle = mask
     step()
     assert p.fresh_limit.manual_since is None
-    assert p.output_v_target == pytest.approx(65. * MPH)
+    assert p.output_v_target == pytest.approx(74.75 * MPH)
     if direct:
       # Same received carState can be read by several planner frames.
       for _ in range(3):
         step()
         assert p.fresh_limit.manual_since is None
-        assert p.output_v_target == pytest.approx(65. * MPH)
+        assert p.output_v_target == pytest.approx(74.75 * MPH)
   cs.vEgo = 2.
   cs.standstill = False
   cs.buttonEvents = []

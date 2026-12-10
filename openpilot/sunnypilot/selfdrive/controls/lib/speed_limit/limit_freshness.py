@@ -142,6 +142,8 @@ class FreshLimit:
       if not now <= self.deadline:
         self.loss_pending = True
         self.applied = self.deadline = None
+    if self.deadline is not None:
+      self.distance = 0.  # A stale approach distance cannot authorize acceleration feedforward.
     if self.applied is None:
       self.speed_limit_final = self.distance = 0.
     self.speed_limit = self.applied[1] if self.applied is not None else 0.
@@ -163,10 +165,10 @@ class FreshLimit:
     if self.applied is not None and self.deadline is None:
       if self.may_raise:
         self.engagement_target = None
-        self.last_target = min(selection, sla.output_v_target)
+        self.last_target = sla.output_v_target
         return min(selection, self.last_target)
       baseline = self.last_target if self.last_target is not None else self.engagement_target
-      self.last_target = min(selection, sla.output_v_target, baseline if baseline is not None else selection)
+      self.last_target = min(sla.output_v_target, baseline if baseline is not None else sla.output_v_target)
       self.engagement_target = None
     return min(selection, self.last_target) if self.last_target is not None else selection
 

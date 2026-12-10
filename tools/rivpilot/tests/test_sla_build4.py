@@ -59,7 +59,7 @@ def test_sla_cruise_tie_keeps_cap_source(rig):
   rig.sm['liveMapDataSP'].speedLimit = 45 * MPH
   rig.drive(STEP, 60)
   assert rig.planner.source == PlanSource.speedLimitAssist
-  assert rig.planner.output_a_target < 0
+  assert rig.planner.output_a_target == 0.  # No approach distance: preserve acceleration continuity.
 
 
 def test_offset_change_requires_full_qualification(rig):
@@ -182,10 +182,10 @@ def test_selection_increase_during_loss_grace_cannot_raise_target(rig):
   rig.drive(STEP, 50)
   rig.freeze()
   rig.set_speed = 80
-  assert rig.drive(DT_MDL, 50)[1] == pytest.approx(40)
-  assert rig.drive(STEP, 50)[1] == pytest.approx(40)
+  assert rig.drive(DT_MDL, 50)[1] == pytest.approx(74.75)
+  assert rig.drive(STEP, 50)[1] == pytest.approx(74.75)
   rig.mapd_publishing = True
-  assert rig.drive(1., 50)[1] == pytest.approx(40)
+  assert rig.drive(1., 50)[1] == pytest.approx(74.75)
   assert rig.drive(STEP, 50)[1] == pytest.approx(74.75)
 
 

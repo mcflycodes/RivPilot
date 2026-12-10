@@ -256,7 +256,7 @@ class TestPlannerCruiseSource(SlaTestCase):
 
   def test_active_sla_above_set_speed_wins(self):
     source, target = self.plan(active=True, sla_mph=85.0, v_cruise_mph=68)
-    self.assertEqual(source, PlanSource.speedLimitAssist)
+    self.assertEqual(source, PlanSource.cruise)
     self.assertAlmostEqual(target, 68., delta=1e-6)
 
   def test_forced_slowdown_still_wins(self):

@@ -50,7 +50,6 @@ GPS_WINDOW = 3.0  # s the planner's GPS message counts after receipt
 BRIDGE_WINDOW = 2.5  # s a solution's dated age may be at the publish that carries it: its expiry is the dated time plus this
 BRIDGE_PERIOD = 1.0  # s between bridge observations: the planner rig's messages stand for a generation dated one period back
 BUDGET = BRIDGE_WINDOW + GRACE  # s end to end, from the native write to the last frame authorizing a new raise
-SLA_GUARD = 0.5  # s SLA waits after engagement before activating (upstream DISABLED_GUARD_PERIOD)
 OFFSET = 1.15
 VALUES = (25., 35., 45., 55., 65., 75., 85.)  # mph; 1.15 x none of these is one of SELECTIONS
 SELECTIONS = (30., 45., 68., 80., 90.)  # mph, all below V_CRUISE_MAX so a change is one the car reports
@@ -122,11 +121,8 @@ class Oracle:
     frames = self.frames
     evidence = None
     retained = None
-    engaged_at = frames[0].now if frames else 0.
     for i, f in enumerate(frames):
       where = f"{label} frame {i} target={f.target} selection={f.selection}"
-      if i and f.engaged and not frames[i - 1].engaged:
-        engaged_at = f.now
       start = i
       while start > 0 and self.same(frames[start - 1].current, f.current):
         start -= 1
@@ -142,18 +138,18 @@ class Oracle:
         test.assertAlmostEqual(f.target, f.selection, delta=EPS, msg=f"P2 off: {where}")
         continue
       # Selection is authoritative immediately, including speed buttons and Resume.
-      if qualifies and evidence is not None and f.now - engaged_at >= SLA_GUARD:
-        offered = min(f.selection, 85., evidence[1][1] * OFFSET)
+      if qualifies and evidence is not None:
+        offered = min(85., evidence[1][1] * OFFSET)
         if evidence[1][0] == LimitSource.map and retained is not None and offered > retained + EPS:
           young = [m for m in self.messages if m.source == LimitSource.map and m.recv <= f.now and m.legit
                    and m.origin is not None and f.now - m.origin <= BUDGET + 1e-9]
           test.assertTrue(young, f"P5 raise without recent native generation: {where}")
-        retained = offered if qualifies and evidence[1][0] == LimitSource.map else min(offered, retained if retained is not None else f.selection)
+        retained = offered if qualifies and evidence[1][0] == LimitSource.map else min(offered, retained if retained is not None else offered)
       authorized = min(f.selection, retained) if retained is not None else f.selection
       expired = evidence is not None and f.now - evidence[0] > GRACE + 1e-9
       if expired and retained is not None:
         test.assertAlmostEqual(f.target, authorized, delta=EPS, msg=f"P10 held target capped by selection: {where}")
-      elif qualifies and f.now - engaged_at >= SLA_GUARD + 2 * DT_MDL and retained is not None:
+      elif qualifies and retained is not None:
         test.assertAlmostEqual(f.target, authorized, delta=EPS, msg=f"P7 qualified: {where}")
       test.assertLessEqual(f.target, f.selection + EPS, f"P8 selection ceiling: {where}")
       test.assertLessEqual(f.target, authorized + EPS, f"P3 target exceeds input-derived authority: {where}")
@@ -440,7 +436,7 @@ class TestScriptedRows(unittest.TestCase):
       cap = expected
       self.assertAlmostEqual(r.run(1400, limit, valid=False)[-1], cap, delta=EPS)
       manual = 30. if selection != 30. else 31.
-      self.assertEqual(r.run(1, limit, valid=False, selection=manual), [round(min(manual, cap), 2) if assist else manual])
+      self.assertEqual(r.run(1, limit, valid=False, selection=manual), [round(min(manual, 85., limit * (1. + offset / 100.)), 2) if assist else manual])
       self.assertAlmostEqual(r.run(100, limit)[-1], min(manual, limit * (1. + offset / 100.)) if assist else manual, delta=EPS)
 
   def test_loss_owner_rows(self):

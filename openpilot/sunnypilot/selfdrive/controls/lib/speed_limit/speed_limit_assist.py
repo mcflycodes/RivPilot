@@ -36,7 +36,7 @@ PRE_ACTIVE_GUARD_PERIOD = {
 }
 SPEED_LIMIT_CHANGED_HOLD_PERIOD = 1  # secs. Time to wait after speed limit change before switching to preActive.
 
-LIMIT_MIN_ACC = -1.5  # m/s^2 Maximum deceleration allowed for limit controllers to provide.
+LIMIT_MIN_ACC = -1.2  # m/s^2 Maximum deceleration allowed for limit controllers to provide.
 LIMIT_MAX_ACC = 1.0   # m/s^2 Maximum acceleration allowed for limit controllers to provide while active.
 LIMIT_MIN_SPEED = 8.33  # m/s, Minimum speed limit to provide as solution on limit controllers.
 LIMIT_SPEED_OFFSET_TH = -1.  # m/s Maximum offset between speed limit and current speed for adapting state.
@@ -145,8 +145,9 @@ class SpeedLimitAssist:
     return V_CRUISE_UNSET
 
   def get_a_target_from_control(self) -> float:
-    if self.rivpilot_supported:
-      return max(LIMIT_MIN_ACC, min(LIMIT_MAX_ACC, self.acceleration_solutions[self.state]()))
+    if (self.rivpilot_supported and self.state == SpeedLimitAssistState.adapting
+        and self._speed_limit_final_last > 0. and self._distance > 0.):
+      return max(LIMIT_MIN_ACC, min(LIMIT_MAX_ACC, self.get_adapting_state_target_acceleration()))
     return self.a_ego
 
   def update_params(self) -> None:
@@ -303,8 +304,10 @@ class SpeedLimitAssist:
     # DISABLED
     elif self.state == SpeedLimitAssistState.disabled:
       if self.long_enabled and self.enabled:
-        # start or reset preActive timer if initially enabled or manual set speed change detected
-        if not self.long_enabled_prev or self.v_cruise_cluster_changed:
+        # A qualified Rivian cap applies on the first engagement/Resume frame.
+        if self.rivpilot_supported:
+          self._update_confirmed_state()
+        elif not self.long_enabled_prev or self.v_cruise_cluster_changed:
           self.long_engaged_timer = int(DISABLED_GUARD_PERIOD / DT_MDL)
 
         elif self.long_engaged_timer <= 0:

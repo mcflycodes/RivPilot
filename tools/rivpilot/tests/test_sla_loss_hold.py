@@ -298,7 +298,7 @@ class TestLossHoldNotification(unittest.TestCase):
       planner.update(sm)
       self.assertTrue(planner.combined_active)
       self.assertFalse(planner.model_controls_speed)
-      self.assertEqual(planner.source, LongitudinalPlanSource.speedLimitAssist)
+      self.assertEqual(planner.source, LongitudinalPlanSource.cruise)
       self.assertEqual(planner.mpc.source, Source.cruise)
       self.assertAlmostEqual(cruise.call_args.args[0], 30 * MPH, places=5)
       self.assertAlmostEqual(planner.fresh_limit.last_target, held)

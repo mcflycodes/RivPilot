@@ -86,7 +86,7 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override, now=
       planner.events_sp.add(custom.OnroadEventSP.EventName.speedLimitDataLost)
     sla.reported_v_target = target
     if sla.is_active or (fresh.faulted and fresh.last_target is not None):
-      sla.output_v_target = min(target_ceiling(), target)
+      sla.output_v_target = fresh.last_target if fresh.last_target is not None else 255.
     return min(target_ceiling(), target) if sla.is_active else target
   except Exception as error:
     # Never let a failed limit subsystem take MPC lead braking or DM slowdown out with plannerd.
@@ -108,5 +108,6 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override, now=
       planner.events_sp.add(custom.OnroadEventSP.EventName.speedLimitDataLost)
     target = min(selection, previous) if previous is not None else selection
     planner.sla.reported_v_target = target
-    planner.sla.output_v_target = target if previous is not None else 255.
+    planner.sla.output_v_target = previous if previous is not None else 255.
+    planner.sla.output_a_target = a_ego
     return target if selection > 0. else selection

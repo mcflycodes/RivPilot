@@ -382,15 +382,24 @@ class TestShadow(unittest.TestCase):
     with mock.patch.object(r.planner, "update_targets", side_effect=lambda sm, v, a, _cruise: update(sm, v, a, 0.)):
       r.drive(STEP, 50)
     self.assertFalse(r.planner.sla_shadow_sample["valid"])
-    r.drive(DT_MDL, 50, 30.)  # Ceiling changes do not discard already-qualified map history.
+    r.drive(DT_MDL, 50, 30.)  # Manual ceiling change before convergence, without a manual lock.
     r.drive(STEP, 50)
     self.assertTrue(r.planner.sla_shadow_sample["valid"])
+    self.assertFalse(r.planner.sla_shadow_sample["manualLock"])
     self.assertAlmostEqual(r.planner.sla_shadow_sample["vTarget"] / MPH, 30.)
+    r.drive(DT_MDL, 50, engaged=False)
+    for _ in range(35):
+      r.drive(DT_MDL, 50, 80.)
+      self.assertTrue(r.planner.sla_shadow_sample["valid"])
+      self.assertAlmostEqual(r.planner.sla_shadow_sample["vTarget"] / MPH, 80.)
+      self.assertAlmostEqual(r.planner.sla_shadow.sla.output_v_target / MPH, 85.)
+    r.drive(STEP, 50)
+    self.assertAlmostEqual(r.planner.sla_shadow_sample["vTarget"] / MPH, 80.)
     with mock.patch.object(r.planner.resolver, "update", side_effect=RuntimeError("again")):
       r.drive(DT_MDL, 50)
     r.drive(STEP, 50, engaged=False)
     r.drive(DT_MDL, 50)
-    self.assertFalse(r.planner.sla_shadow_sample["valid"])  # Hold complete offroad, engagement guard still active.
+    self.assertTrue(r.planner.sla_shadow_sample["valid"])  # Qualified offroad cap applies on the first Resume frame.
     r.drive(STEP, 50)
     self.assertTrue(r.planner.sla_shadow_sample["valid"])
 

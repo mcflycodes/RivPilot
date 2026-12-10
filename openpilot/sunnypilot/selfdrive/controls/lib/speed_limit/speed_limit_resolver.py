@@ -15,6 +15,7 @@ from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_ADAPT_ACC
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy, OffsetType
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import LIMIT_MIN_SPEED
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_safety import bounded_param, finite  # device-patch sla-safety
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.limit_freshness import HOLD, message_is_live, solution_is_unexpired  # device-patch sla-safety
 
@@ -66,7 +67,7 @@ class SpeedLimitResolver:
     self.speed_limit_offset = 0.
 
   def update_speed_limit_states(self) -> None:
-    self.speed_limit_final = max(0., self.speed_limit + self.speed_limit_offset)
+    self.speed_limit_final = self._offset_target(self.speed_limit)
 
     if self.speed_limit > 0.:
       self.speed_limit_last = self.speed_limit
@@ -96,6 +97,10 @@ class SpeedLimitResolver:
       return float(self.offset_value * 0.01 * (self.speed_limit if speed_limit is None else speed_limit))
     else:
       raise NotImplementedError("Offset not supported")
+
+  def _offset_target(self, sign: float) -> float:
+    # An offset may lower a sign, but may never turn SLA into a stop controller.
+    return max(min(sign, LIMIT_MIN_SPEED), sign + self._get_speed_limit_offset(sign)) if sign > 0. else 0.
 
   def _reset_limit_sources(self, source: custom.LongitudinalPlanSP.SpeedLimit.Source) -> None:
     self.limit_solutions[source] = 0.
@@ -139,8 +144,8 @@ class SpeedLimitResolver:
 
     # Anticipate only a lower sign, using the offset target and enough distance to
     # qualify it before braking must start. Never authorize an increase before its sign.
-    ahead_target = max(0., next_speed_limit + self._get_speed_limit_offset(next_speed_limit))
-    if 0. < next_speed_limit < speed_limit and ahead_target < self.v_ego:
+    ahead_target = self._offset_target(next_speed_limit)
+    if 0. < next_speed_limit < (speed_limit if speed_limit > 0. else self.v_ego) and ahead_target < self.v_ego:
       braking_distance = max(0., (ahead_target ** 2 - self.v_ego ** 2) / (2. * LIMIT_ADAPT_ACC))
       if distance_to_speed_limit_ahead <= braking_distance + self.v_ego * HOLD:
         self.limit_solutions[SpeedLimitSource.map] = next_speed_limit

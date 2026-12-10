@@ -8,7 +8,7 @@ configuration. Build 4 treats the driver's selected cruise speed as a ceiling:
 
 - Qualified limit: `min(selection, limit + offset, vehicle ceiling)`.
 - No limit known: use the selection.
-- Data loss: retain the last authorized target, capped by the current selection.
+- Data loss: retain the limit-derived target, capped by the current selection at use time.
 - Forced slowdown, lead braking, stops and curve constraints still win.
 
 The +/− buttons and Resume change the ceiling without disabling Assist. To drive
@@ -55,6 +55,8 @@ behavior; they do not receive RivPilot's automatic confirmation or raising cruis
 The final Assist target cannot exceed the lower of Rivian's 85 mph maximum and
 openpilot's V_CRUISE_MAX (145 km/h). The configured offset is bounded to −30 through +30 (percent or
 display-speed units, depending on offset type); invalid settings use bounded defaults.
+The offset target is floored at the lower of the raw sign and 8.33 m/s, so an offset
+cannot command a stop or lower an already-low sign further.
 
 Warning/Off still run the resolver for display data. Inputs and runtime params are validated
 in those modes too. Resolver/Assist exceptions are logged and contained inside the planner;
@@ -75,9 +77,14 @@ qualified observation. Flickering returns cannot renew that deadline. After grac
 the last authorized target persists, capped by the selection, until a qualified map
 limit replaces it or Assist is disabled or longitudinal control disengages.
 
+The retained cap is independent of selection: raising selection during loss may
+restore speed up to that cap, never above it. Stalk-bound frames remain attributed
+to cruise; SLA owns a frame only when its limit-derived cap binds or ties cruise.
+
 No button gesture clears the cap. Selection changes apply immediately, including
 Resume and delayed button echoes. Re-engagement uses the selection until a current
-candidate qualifies; observation can continue while disengaged. Car-sourced limits
+candidate qualifies; observation can continue while disengaged. An already-qualified
+cap applies on the very first Resume frame, without the disabled-state guard delay. Car-sourced limits
 can only tighten the previously authorized target, since current CAN reception does
 not establish a fresh sign observation.
 
@@ -86,11 +93,14 @@ selection. It requires fresh qualification before map authority returns. A susta
 loss produces one four-second notification and an optional single chime per episode.
 The comma-four HUD persistently shows the effective Assist target and qualified sign;
 HELD and STALE remain visible throughout grace or retention. With no qualified sign,
-it shows NO LIMIT. The display uses the planner's qualified data, not a new candidate.
+it shows NO LIMIT. A zero or invalid target hides the target box. The display uses the planner's qualified data, not a new candidate.
 
 Lower signs are anticipated using stopping distance to the offset target, plus the
-two-second qualification distance. SLA uses its distance-based deceleration within
-its existing acceleration bounds. Higher signs are never applied early. These inputs
+two-second qualification distance, including when the current sign is unknown and
+the upcoming sign is below ego speed. SLA acceleration feedforward is used only
+while adapting to a positive target at a positive, fresh distance, bounded at
+−1.2 m/s². Grace, loss, and zero-distance signs preserve incoming acceleration.
+Higher signs are never applied early. These inputs
 remain subordinate to other planner braking and stop constraints.
 
 The producer's solution window is 2.5 seconds. The planner requires receipt within
@@ -146,7 +156,7 @@ The new nested struct has the following ordinals (speeds in m/s, durations in se
 | fresh | 4 | Resolver candidate's envelope is usable now; qualification additionally requires the hold. |
 | solutionExpiryMonoTime | 5 | Last received map producer expiry in monotonic nanoseconds; 0 if unavailable. May already be expired. |
 | graceDeadlineMonoTime | 6 | Fixed applied-limit grace deadline in monotonic nanoseconds; 0 outside grace. |
-| mayRaise | 7 | Applied map-source provenance; selection always caps the target and grace never permits a raise. |
+| mayRaise | 7 | Applied map-source provenance; selection always caps the target; grace cannot raise the retained limit-derived cap. |
 | appliedLimit | 8 | Currently applied raw limit; 0 after grace expires or while none is applied. |
 | appliedSource | 9 | Existing Source enum: none=0, car=1, map=2. |
 | lossGrace | 10 | An applied limit is being retained within its fixed grace. |

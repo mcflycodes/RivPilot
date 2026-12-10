@@ -15,8 +15,8 @@
     },
     "assist": {
       "frames": 4093,
-      "sha256": "a9f93186953ab0ce62476a1155d88c2e5b606e7e9c334e79948de17a0bcaf72a"
+      "sha256": "d8cfc9ec2b3820faa7cbe100167de303ff117d002594735cf71a0522c1c0301e"
     }
   },
-  "contract": "build4 selection ceiling; validated by independent input oracle"
+  "contract": "build4 review R1: limit-derived retention, first-frame Resume, bounded approach acceleration; validated by independent input oracle"
 }
