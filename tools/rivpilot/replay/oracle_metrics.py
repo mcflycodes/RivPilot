@@ -304,10 +304,13 @@ def stops(rows: list[dict], controls: list[dict] | None) -> dict:
       j = i
       while j + 1 < len(rows) and _f(rows[j + 1]["v_rec"]) < STOP_V:
         j += 1
+      # a departure is only judged against a stop the recording was holding (its planner asked to stop while standing):
+      # a brief standstill in traffic that the recorded planner itself left is not a held stop
       standing = [r for r in rows[i:j + 1] if _bool(r["long_active"]) and not _bool(r["gas"]) and not _bool(r["brake"])]
-      going = [not _bool(r["should_stop"]) and _f(r["a_target"]) > DEPARTURE_ACCEL for r in standing]
-      departure_s = max((e - b + 1 for b, e in _episodes(standing, going, 0., DT * 1.5)), default=0) * DT if standing else 0.
-      recorded[-1].update({"standstill_s": round((j - i + 1) * DT, 1), "run_departure_s": round(departure_s, 2),
+      held = [r for r in standing if _bool(r["rec_should_stop"])]
+      going = [not _bool(r["should_stop"]) and _f(r["a_target"]) > DEPARTURE_ACCEL for r in held]
+      departure_s = max((e - b + 1 for b, e in _episodes(held, going, 0., DT * 1.5)), default=0) * DT if held else 0.
+      recorded[-1].update({"standstill_s": round((j - i + 1) * DT, 1), "held_s": round(len(held) * DT, 1), "run_departure_s": round(departure_s, 2),
                            "early_departure": departure_s >= DEPARTURE_MIN_S})
   labelled = []
   uncovered = []

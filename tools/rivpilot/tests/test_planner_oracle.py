@@ -408,6 +408,11 @@ def test_stop_regressions_count_without_labels_and_missing_labels_are_inconclusi
   assert len(uncovered["uncovered_labels"]) == 1 and uncovered["status"] == om.INCONCLUSIVE
   none = om.compute(om.synthetic_rows(seconds=10., contract_mph=60., speed_mph=[(0., 60.)]))["stops"]
   assert none["autonomous_count"] == 0 and none["status"] == om.INCONCLUSIVE
+  # a standstill the recording's own planner did not hold (a creep in traffic) is no departure, whatever the run asked
+  creep = stop_rows(True, depart_after_s=3.)
+  for r in creep:
+    r["rec_should_stop"] = "False"
+  assert om.compute(creep)["stops"]["departures"]["early_departure"] == 0
 
 
 def test_silent_deficits_are_measured_against_the_deadline():
