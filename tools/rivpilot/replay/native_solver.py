@@ -88,8 +88,9 @@ def source_identity(root: Path = ROOT, paths: tuple[str, ...] = IDENTITY_PATHS) 
   for line in submodules.splitlines():
     parts = line.strip().lstrip("+-U").split()
     if len(parts) >= 2:
-      subs[parts[1]] = parts[0]
-  clean = status.strip() == "" and not any(line.startswith(("+", "-", "U")) for line in submodules.splitlines())
+      subs[parts[1]] = ("absent " if line.startswith("-") else "") + parts[0]  # an uninitialised submodule is recorded, not dirt
+  # dirty: a tracked identity file changed, or a submodule checked out at another commit ("+") or in conflict ("U")
+  clean = status.strip() == "" and not any(line.startswith(("+", "U")) for line in submodules.splitlines())
   return {"commit": commit, "clean": clean, "tree_hash": h.hexdigest(), "submodules": subs, "files": count, "dirty": status.strip().splitlines()[:20]}
 
 
