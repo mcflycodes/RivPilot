@@ -1588,7 +1588,13 @@
     "tools/rivpilot/tests/test_guard_alert_priority.py::test_guard_never_wins_or_ties_safety_selection[same_safety_first-uncertainStop-speedLimitPending]",
     "tools/rivpilot/tests/test_guard_alert_priority.py::test_upstream_equal_priority_order_is_unchanged[ldw]",
     "tools/rivpilot/tests/test_guard_alert_priority.py::test_upstream_equal_priority_order_is_unchanged[steerSaturated]",
-    "tools/rivpilot/tests/test_guard_alert_priority.py::test_baseline_generator_is_hashed_by_harness"
+    "tools/rivpilot/tests/test_guard_alert_priority.py::test_baseline_generator_is_hashed_by_harness",
+    "tools/rivpilot/tests/test_params_contract.py::test_manager_ticks_with_native_params[False-True-True]",
+    "tools/rivpilot/tests/test_params_contract.py::test_manager_ticks_with_native_params[True-True-True]",
+    "tools/rivpilot/tests/test_params_contract.py::test_manager_ticks_with_native_params[False-False-True]",
+    "tools/rivpilot/tests/test_params_contract.py::test_manager_ticks_with_native_params[False-True-False]",
+    "tools/rivpilot/tests/test_params_contract.py::test_rivpilot_param_literals_registered",
+    "tools/rivpilot/tests/test_params_contract.py::test_literal_scanner_covers_params_aliases_and_methods"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

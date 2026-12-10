@@ -26,7 +26,8 @@ def worker(root: Path, position: dict, permission, network, cool) -> None:
   params = Params()
 
   def allowed() -> bool:
-    return permission.is_set() and params.get_bool('IsOffroad') and not params.get_bool('IsOnroad')
+    # The supervisor grants permission only with fresh, valid deviceState.started=False.
+    return permission.is_set() and params.get_bool('IsOffroad')
 
   def fetch(url, output, limit, _allowed):
     download(url, output, limit, lambda: allowed() and network.is_set())
@@ -112,7 +113,7 @@ def main() -> None:
         atomic_json(ROOT / 'position.json', position, lambda: True)
         last_save = now
     offroad = (sm.all_checks(['deviceState']) and not sm['deviceState'].started
-               and params.get_bool('IsOffroad') and not params.get_bool('IsOnroad'))
+               and params.get_bool('IsOffroad'))
     connected = not sm['deviceState'].networkMetered and sm['deviceState'].networkType != 'none'
     if offroad and not supervisor.last_offroad:
       set_offroad_alert('Offroad_ControlMapUnknown', not covers_position(ROOT, position, now),
