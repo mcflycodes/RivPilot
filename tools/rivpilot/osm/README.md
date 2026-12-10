@@ -86,3 +86,117 @@ uv run --no-project --python 3.12 --with osmium --with pytest python -m pytest -
 uv run --no-project --python 3.12 --with ruff ruff check tools/rivpilot/osm
 uv run --no-project --python 3.12 python -m tools.rivpilot.osm.benchmark ../archive/osm/*.sqlite3
 ```
+
+## Optional junction evidence (phase 1)
+
+New builds keep the existing schema-6 control/tile format and add independent
+extension version 2 (`metadata.junction_version = 2`). Existing `lookup()`,
+`lookup_across()` and combined-speed map classification remain unchanged. No
+planner, controller, arbiter or gate consumes the extension yet. A schema-6 map
+without it, or with extension version 1, returns unknown junction evidence.
+
+```python
+# Reuse the connection. The caller must already have a unique matched position.
+result = controls.next_junctions(way_id, along_m, forward=True, distance_m=600)
+for junction in result.junctions:
+  inspect(junction.distance_m, junction.known_priority, junction.has_control)
+```
+
+Device junction data is stored only for `primary`, `trunk`, `secondary` and their
+three `*_link` classes. Other current-way queries return unknown. `along_m` is
+cumulative polyline distance from the first OSM node, using the compiler's
+`local_xy` segment lengths, including for backward travel. Results are ordered by
+travel distance and include the current position and horizon endpoint. Each
+junction gives its OSM node ID, coordinates, along-way distance, priority/control
+flags and cross approaches. An approach records way ID, highway class, direction
+toward the junction, legal incoming status, positive control evidence and `minor`.
+Detailed control IDs/kinds/applicability/bearings stay in the extraction database's
+`junction_evidence` table; they are not copied to the device.
+
+`complete=False` means unknown: missing/unsupported extension, count mismatch,
+corrupt cross-road payload, unsupported/missing way, invalid position/direction,
+incomplete geometry, circular way, or a horizon running beyond the current way.
+Partial queries may return junctions but cannot prove clear. Missing junction rows
+never become clear merely because `junction_way` exists: the declared
+`metadata.junction_count` must match the actual row count. A valid, declared zero
+count is allowed. These checks detect omissions and malformed data; they do not
+authenticate a map against malicious modification.
+
+`clear` requires complete junction evidence, known priority and no associated
+control at every returned junction. It says nothing about controls elsewhere on
+the road, map matching, freshness, leads or permission to release model authority.
+Minor-only junctions without mapped controls are retained with unknown priority;
+phase 2 must explicitly apply its minor-road policy after checking control vetoes.
+
+**Phase-2 integration remains necessary:** add a matcher exposing
+`(way_id, along_m, forward)` and establish complete coverage across OSM way splits
+with an unambiguous way-to-way continuation. This API does neither. Expect low
+grant rates if a gate uses the current single-way `complete` result unchanged.
+It never wraps rings or guesses a route from names. Existing control evidence,
+GPS freshness and lead checks still need to be combined with junction evidence.
+
+### Topology and priority rules
+
+At least three distinct neighboring nodes across **all retained drivable ways**
+establish a junction. All cross branches are recorded, including both sides of a
+through road. The positive-priority classes are motorway, trunk, primary,
+secondary, tertiary, residential, unclassified, living street, and the five links
+from motorway through tertiary. Other retained classes (`service`, including
+driveway and parking aisle, `track`, `road`, `busway`) are flagged `minor`.
+Footways, cycleways and other non-motor ways are not retained by the existing
+extractor. Existing access filters and oneway masks remain in effect. Coordinate
+crossings without shared OSM nodes do not establish connectivity.
+
+Every legally incoming **non-minor** cross approach needs a compatible stop or
+give-way within 60 m to prove priority. There must be at least one such incoming
+approach. All-way stops never supply positive priority evidence: a `stop=all`
+approach marks `has_control=True` and `known_priority=False` in both directions,
+including when that sign also carries a directional tag. A possible stop,
+give-way or signal on a minor approach also vetoes both directions. A minor road
+therefore cannot hide a mapped control merely by being outside the priority class
+list. Shared-node controls and applicable/unresolved signals on any approach veto
+both directions; other possible controls on our own arrival veto that arrival.
+
+Same-name branches at real junctions are retained conservatively. Degree-two way
+splits are not junctions; approach search crosses unambiguous splits using each
+segment's own node order. Links and divided-road connectors remain distinct.
+Search ends at the first upstream intersection: a sign there is retained as
+uncertain control evidence, never positive priority for the next intersection.
+Self-intersections, roundabouts and circular ways cannot establish priority.
+
+Explicit `direction`, `stop:direction`, `give_way:direction` and
+`traffic_signals:direction` are honored. Opposing legal tags are excluded except
+that `stop=all` remains a conservative veto. Contradictory tags or inconsistent
+way orders are unresolved. Untagged arrival inference requires a uniquely nearer
+junction with a 15 m margin and unambiguous topology. Missing tags never prove
+priority by road class. Compass bearings use the existing compiler's
+`_tag_bearing` parser for extraction diagnostics; they remain unresolved for
+applicability because observed sign-facing and travel-direction conventions
+conflict (see the control-direction evidence above). No turn-restriction, lane,
+signal phase or physical right-of-way claim is made.
+
+### Storage and cost
+
+`junction_way` stores one row per eligible query way (length, directions,
+completeness, circular flag). `junction` uses primary key `(way, along)` and stores
+precomputed directional flags and compact cross-approach JSON. Neither the
+extraction-only evidence table nor non-eligible way rows are packed onto the
+device. Both directions use an indexed range query: **O(log N + K)** for K returned
+junctions, with no per-frame graph walk or full-way scan. The existing 2 MiB SQLite
+cache is reused without an unbounded decoded-way cache.
+
+The row-count integrity check runs once when the junction index is first used
+on a connection; it can scan index pages. Phase 2 must initialize it on the map
+worker, outside the 20 Hz planner loop. Maps are immutable for the lifetime of a
+connection; the compiler publishes data and metadata together by atomic replace.
+
+```bash
+uv run --no-sync python -m tools.rivpilot.osm.junction_benchmark /path/to/map.sqlite3
+```
+
+The benchmark separates the first query (including integrity validation) from
+steady query latency and reports table/file size. Host timing and assumed ARM
+slowdown are not device guarantees or cold-I/O bounds. Actual ARM profiling is
+required before integration. Phase 1 adds no work to the planner loop.
+
+See [phase-1 validation](JUNCTION_VALIDATION.md) for tests, coverage, size and timing.
