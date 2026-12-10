@@ -1633,7 +1633,16 @@
     "tools/rivpilot/tests/test_mapd_hardening.py::test_compile_headroom_meminfo[MemAvailable: 1572863 kB\\n-compile_memory_headroom]",
     "tools/rivpilot/tests/test_mapd_hardening.py::test_compile_headroom_meminfo[MemAvailable: 1572864 kB\\n-None]",
     "tools/rivpilot/tests/test_mapd_hardening.py::test_worker_logs_failures_without_private_details[headroom]",
-    "tools/rivpilot/tests/test_mapd_hardening.py::test_worker_logs_failures_without_private_details[headroom_unknown]"
+    "tools/rivpilot/tests/test_mapd_hardening.py::test_worker_logs_failures_without_private_details[headroom_unknown]",
+    "tools/rivpilot/tests/test_compiler_exit.py::test_exit_memory_race[False-zombie]",
+    "tools/rivpilot/tests/test_compiler_exit.py::test_exit_memory_race[False-vanished]",
+    "tools/rivpilot/tests/test_compiler_exit.py::test_exit_memory_race[False-running]",
+    "tools/rivpilot/tests/test_compiler_exit.py::test_exit_memory_race[True-zombie]",
+    "tools/rivpilot/tests/test_compiler_exit.py::test_exit_memory_race[True-vanished]",
+    "tools/rivpilot/tests/test_compiler_exit.py::test_exit_memory_race[True-running]",
+    "tools/rivpilot/tests/test_compiler_exit.py::test_exit_between_samples_checks_final_peak[False]",
+    "tools/rivpilot/tests/test_compiler_exit.py::test_exit_between_samples_checks_final_peak[True]",
+    "tools/rivpilot/tests/test_compiler_exit.py::test_real_compiler_sample_aligned_to_zombie"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

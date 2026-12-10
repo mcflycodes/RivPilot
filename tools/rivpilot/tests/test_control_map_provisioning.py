@@ -589,6 +589,7 @@ def test_compiler_excludes_thermal_pause_from_active_clock(tmp_path, monkeypatch
       pass
     def wait(self):
       pass
+  monkeypatch.setattr(p.resource, 'getrusage', lambda _: SimpleNamespace(ru_maxrss=0))
   monkeypatch.setattr(p.subprocess, 'Popen', lambda *_, **__: Process())
   monkeypatch.setattr(p, 'compiler_memory', lambda _: (100 * p.MIB, 200 * p.MIB))
   monkeypatch.setattr(p.time, 'sleep', lambda _: None)
@@ -641,6 +642,7 @@ def test_compiler_aborts_before_spending_logger_reserve(tmp_path, monkeypatch):
       events.append('kill')
     def wait(self):
       events.append('wait')
+  monkeypatch.setattr(p.resource, 'getrusage', lambda _: SimpleNamespace(ru_maxrss=0))
   monkeypatch.setattr(p.subprocess, 'Popen', lambda *_, **__: Process())
   monkeypatch.setattr(p, 'compiler_memory', lambda _: (100 * p.MIB, 200 * p.MIB))
   monkeypatch.setattr(p.os, 'statvfs', lambda _: SimpleNamespace(f_bavail=5 * 1024 ** 3 + p.MIN_FREE, f_blocks=100 * 1024 ** 3, f_frsize=1))
@@ -765,6 +767,7 @@ def test_compiler_active_clock_still_expires(tmp_path, monkeypatch):
       killed.append(True)
     def wait(self):
       pass
+  monkeypatch.setattr(p.resource, 'getrusage', lambda _: SimpleNamespace(ru_maxrss=0))
   monkeypatch.setattr(p.subprocess, 'Popen', lambda *_, **__: Process())
   monkeypatch.setattr(p, 'compiler_memory', lambda _: (100 * p.MIB, 200 * p.MIB))
   with pytest.raises(p.Unavailable, match='compile_resource_budget'):
@@ -784,7 +787,8 @@ def test_real_compiler_with_production_memory_limits(source, tmp_path, capsys):
   assert p.digest(output) == p.digest(reference)  # index storage must not change map contents
   metrics = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
   assert 0 < metrics['peak_rss_bytes'] <= p.COMPILE_MAX_RSS
-  assert 0 < metrics['peak_virtual_bytes'] <= p.COMPILE_MAX_AS
+  # A child can exit before any /proc sample; only RSS has a final kernel measurement.
+  assert 0 <= metrics['peak_virtual_bytes'] <= p.COMPILE_MAX_AS
 
 
 @pytest.mark.parametrize('unreadable', [False, True])
@@ -800,12 +804,15 @@ def test_compiler_memory_watchdog_aborts(source, tmp_path, monkeypatch, capsys, 
       return None
     def kill(self):
       killed.append('kill')
-    def wait(self):
+    def wait(self, timeout=None):
+      if timeout is not None:
+        raise p.subprocess.TimeoutExpired('compiler', timeout)
       killed.append('wait')
   def memory(_):
     if unreadable:
       raise p.Unavailable('compile_memory_unavailable')
     return p.COMPILE_MAX_RSS + 1, p.COMPILE_MAX_AS - 1
+  monkeypatch.setattr(p.resource, 'getrusage', lambda _: SimpleNamespace(ru_maxrss=0))
   monkeypatch.setattr(p.subprocess, 'Popen', lambda *_, **__: Process())
   monkeypatch.setattr(p, 'compiler_memory', memory)
   monkeypatch.setattr(p, 'check_space', lambda *_: None)

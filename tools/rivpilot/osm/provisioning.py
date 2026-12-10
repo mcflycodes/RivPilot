@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import resource
 import shutil
 import signal
 import sqlite3
@@ -362,9 +363,12 @@ def compile_extract(source: Path, output: Path, work: Path, allowed: Callable[[]
         try:
           rss, virtual = compiler_memory(process.pid)
         except Unavailable:
-          # /proc can disappear between poll and the read when the child exits.
-          if process.poll() is None:
-            raise
+          # Exit teardown can drop the memory fields before waitpid reports exit.
+          # Give that transition one bounded interval; unreadable live children fail closed.
+          try:
+            process.wait(timeout=.25)
+          except subprocess.TimeoutExpired:
+            raise Unavailable('compile_memory_unavailable') from None
           break
         peak_rss, peak_virtual = max(peak_rss, rss), max(peak_virtual, virtual)
         if peak_rss > COMPILE_MAX_RSS:
@@ -379,6 +383,12 @@ def compile_extract(source: Path, output: Path, work: Path, allowed: Callable[[]
         if size > budget or active_elapsed > 7200:
           raise Unavailable('compile_resource_budget')
         time.sleep(.25)
+      # This worker owns one compiler child. RUSAGE_CHILDREN is a cumulative
+      # maximum (not a delta), so earlier children can only make this conservative.
+      # wait/poll has reaped this child, including spikes missed by /proc sampling.
+      peak_rss = max(peak_rss, resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024)
+      if peak_rss > COMPILE_MAX_RSS:
+        raise Unavailable('compile_memory_budget')
       if process.returncode:
         raise Unavailable('compile_failed')
     finally:
@@ -514,7 +524,6 @@ def provision(root: Path, lat: float, lon: float, allowed: Callable[[], bool], *
 
 
 def main() -> None:
-  import resource
   if len(sys.argv) != 5 or sys.argv[1] != '--compile':
     raise SystemExit('internal compiler invocation only')
   Path('/proc/self/oom_score_adj').write_text('1000')
