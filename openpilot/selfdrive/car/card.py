@@ -184,6 +184,30 @@ class Car:
     # card is driven by can recv, expected at 100Hz
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
+  def update_engagement_feedback(self, CS: car.CarState) -> None:
+    # Discard delayed feedback from an earlier frame if this frame is a gear
+    # operation. Gear selection must not display an ADAS no-entry alert.
+    gear_operation = getattr(self.CI.CS, 'stalk_gear_operation', False)
+    # An ACC engage press the car port hid from the stock cruise ECU because openpilot couldn't engage (see
+    # openpilot_engageable). Surface it as an enable attempt so selfdrived shows the usual noEntry alert with the
+    # reason. selfdrived drops it if there is no NO_ENTRY event by then, so it can never engage openpilot.
+    if getattr(self.CI.CC, 'engage_request_blocked', False):
+      self.CI.CC.engage_request_blocked = False
+      CS.buttonEnable = not gear_operation
+
+    # An ACC engage press openpilot passed on but the stock cruise ECU declined (Rivian ACM not ready yet, or below
+    # its minimum speed without a lead). Surface it the same way with a NO_ENTRY reason, so the driver sees why.
+    refused = getattr(self.CI.CC, 'engage_request_refused', None)
+    if refused is not None:
+      self.CI.CC.engage_request_refused = None
+      if gear_operation:
+        return
+      CS.buttonEnable = True
+      if refused == 'notReady':
+        CS.carNotReady = True
+      else:
+        CS.blockPcmEnable = True
+
   def state_update(self) -> tuple[car.CarState, custom.CarStateSP, structs.RadarDataT | None]:
     """carState update loop, driven by can"""
 
@@ -197,23 +221,7 @@ class Car:
       self.CI.CS.combined_hold = bool(combined.enabled and (combined.holdStop or combined.go))
     CS, CS_SP = self.CI.update(can_list)
 
-    # An ACC engage press the car port hid from the stock cruise ECU because openpilot couldn't engage (see
-    # openpilot_engageable). Surface it as an enable attempt so selfdrived shows the usual noEntry alert with the
-    # reason. selfdrived drops it if there is no NO_ENTRY event by then, so it can never engage openpilot.
-    if getattr(self.CI.CC, 'engage_request_blocked', False):
-      self.CI.CC.engage_request_blocked = False
-      CS.buttonEnable = True
-
-    # An ACC engage press openpilot passed on but the stock cruise ECU declined (Rivian ACM not ready yet, or below
-    # its minimum speed without a lead). Surface it the same way with a NO_ENTRY reason, so the driver sees why.
-    refused = getattr(self.CI.CC, 'engage_request_refused', None)
-    if refused is not None:
-      self.CI.CC.engage_request_refused = None
-      CS.buttonEnable = True
-      if refused == 'notReady':
-        CS.carNotReady = True
-      else:
-        CS.blockPcmEnable = True
+    self.update_engagement_feedback(CS)
     CS_SP = convert_to_capnp(CS_SP)
 
     # Update radar tracks from CAN

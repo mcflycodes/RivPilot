@@ -1,5 +1,6 @@
 """Host-only synthetic reproduction; no vehicle recordings or identifying data."""
 import ast
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -60,7 +61,8 @@ def grant(sd, allowed=True):
   sd.sm['pandaStates'][0].controlsAllowedLateral = allowed
 
 
-def real_step(sd, cs):
+@cache
+def production_step():
   # Execute the production step unchanged without importing its hardware/process
   # dependencies. All ordering and event filtering come from the actual AST.
   source = Path(__file__).resolve().parents[3] / 'selfdrive/selfdrived/selfdrived.py'
@@ -68,12 +70,16 @@ def real_step(sd, cs):
   method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == 'step')
   namespace: dict[str, Any] = {'ET': ET, 'EventName': E}
   exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), 'exec'), namespace)
+  return namespace['step']
+
+
+def real_step(sd, cs):
   sd.data_sample = lambda: cs
   sd.update_events = Mock()
   sd.update_alerts = Mock()
   sd.button_state_tracker = SimpleNamespace(update=Mock())
   sd.publish_selfdriveState = Mock()
-  namespace['step'](sd)
+  production_step()(sd)
 
 
 def test_refused_acc_step_preserves_alert_without_arming_even_with_panda_grant():
