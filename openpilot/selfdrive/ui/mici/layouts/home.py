@@ -13,6 +13,7 @@ from openpilot.system.ui.widgets.label import UnifiedLabel, gui_label
 from openpilot.system.ui.lib.application import gui_app, FontWeight, MousePos, TextAlignment, TextAlignmentVertical
 from openpilot.selfdrive.ui.ui_state import ui_state, ChestnutState
 from openpilot.common.version import RELEASE_BRANCHES
+from openpilot.common.rivpilot_build import displayed_build_number, home_version_text
 
 HEAD_BUTTON_FONT_SIZE = 40
 HOME_PADDING = 8
@@ -135,6 +136,8 @@ class MiciHomeLayout(Widget):
     self._on_alerts_click: Callable | None = None
     self._alert_count_callback: Callable[[], int] | None = None
 
+    # RivPilot: shown on the promoted rivpilot channel only, never for a staging candidate
+    self._build_number = displayed_build_number(ui_state.params.get("GitBranch"))
     self._version_text = self._get_version_text()
 
     self._usb_icon = IconWidget("icons_mici/usb.png", (62, 40))
@@ -163,6 +166,8 @@ class MiciHomeLayout(Widget):
     self._date_label = UnifiedLabel("", font_size=36, text_color=rl.GRAY, font_weight=FontWeight.ROMAN, max_width=480, wrap_text=False)
     self._branch_label = UnifiedLabel("", font_size=36, text_color=rl.GRAY, font_weight=FontWeight.ROMAN, scroll=True)
     self._version_commit_label = UnifiedLabel("", font_size=36, text_color=rl.GRAY, font_weight=FontWeight.ROMAN, max_width=480, wrap_text=False)
+    # RivPilot: with a build number, the version string and commit share a smaller detail line
+    self._build_detail_label = UnifiedLabel("", font_size=30, text_color=rl.GRAY, font_weight=FontWeight.ROMAN, scroll=True)
 
     self._wake_pending = True  # greet on boot
     self._wake_start: float | None = None
@@ -230,14 +235,16 @@ class MiciHomeLayout(Widget):
     if self._version_text is not None:
       # release branch
       release_branch = self._version_text[1] in RELEASE_BRANCHES
+      has_build = self._build_number is not None
+      headline, date_text, detail = home_version_text(self._version_text[0], self._version_text[2], self._version_text[3], self._build_number)
       version_progress = self._wake_progress(*WAKE_VERSION[:2])
       version_y = text_pos.y + self._openpilot_label.font_size + 16 + WAKE_VERSION[2] * (1.0 - version_progress) ** 3
       version_pos = rl.Rectangle(text_pos.x, version_y, 100, 44)
-      self._version_label.set_text(self._version_text[0])
+      self._version_label.set_text(headline)
       self._version_label.set_position(version_pos.x, version_pos.y)
       self._version_label.render()
 
-      self._date_label.set_text(" " + self._version_text[3])
+      self._date_label.set_text(" " + date_text)
       self._date_label.set_position(version_pos.x + self._version_label.text_width + 10, version_pos.y)
       self._date_label.render()
 
@@ -246,13 +253,19 @@ class MiciHomeLayout(Widget):
       self._branch_label.set_position(version_pos.x + self._version_label.text_width + self._date_label.text_width + 20, version_pos.y)
       self._branch_label.render()
 
-      if not release_branch:
+      if has_build:
+        # 2nd line: version string and commit, smaller (RivPilot)
+        self._build_detail_label.set_max_width(gui_app.width - 2 * HOME_PADDING)
+        self._build_detail_label.set_text(detail)
+        self._build_detail_label.set_position(version_pos.x, version_pos.y + self._date_label.font_size + 7)
+        self._build_detail_label.render()
+      elif not release_branch:
         # 2nd line
-        self._version_commit_label.set_text(self._version_text[2])
+        self._version_commit_label.set_text(detail)
         self._version_commit_label.set_position(version_pos.x, version_pos.y + self._date_label.font_size + 7)
         self._version_commit_label.render()
 
-      version_h = self._date_label.font_size * (1 if release_branch else 2) + 7
+      version_h = self._date_label.font_size * (1 if release_branch and not has_build else 2) + 7
       self._fade_in(rl.Rectangle(self.rect.x, version_y, self.rect.width, version_h), version_progress)
 
     # ***** Center-aligned bottom section icons *****

@@ -1,6 +1,5 @@
 RivPilot release notes
-======================
-* Updated boot, driving, home, and settings screens to show the RivPilot name.
+===============* Updated boot, driving, home, and settings screens to show the RivPilot name.
 
 ## Unreleased
 
@@ -17,6 +16,12 @@ RivPilot release notes
   on a clear map are provisional for 6 s, reason-none retention lasts at most 6 s, a developing
   stop backs the model for one horizon. Stops at lights and signs and every admission's timing
   are unchanged. See `docs/COMBINED_SPEED.md` "No silent slowdown".
+- Show the promoted build number (`Build N`) on the comma four home screen and in Settings >
+  Software on the `rivpilot` channel, with the version string and short commit kept below it in
+  smaller text. Numbers come from an append-only release record written with each promotion;
+  promoted releases are titled `RivPilot Build N`. Display only: the version string and tag names
+  are unchanged, and staging candidates, source checkouts and earlier releases show the previous
+  display. See `docs/RELEASING.md`.
 
 - Add experimental combined speed control (`RivPilotCombinedSpeed`), **default OFF**.
   Enable deliberately while parked after supervised on-road validation. Missing, unreadable
