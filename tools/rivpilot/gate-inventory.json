@@ -1627,6 +1627,7 @@
     "tools/rivpilot/tests/test_planner_oracle.py::test_closed_loop_scene_validity_bounds_decide_what_is_judged",
     "tools/rivpilot/tests/test_planner_oracle.py::test_report_series_and_labelled_misses",
     "tools/rivpilot/tests/test_planner_oracle.py::test_lead_relevance_rules_and_recovery_as_handled",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_report_tracking_stretches_come_from_the_frames",
     "tools/rivpilot/tests/test_planner_oracle.py::test_metrics_on_rows_alone"
   ],
   "upstream_modules": {

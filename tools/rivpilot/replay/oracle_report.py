@@ -87,6 +87,49 @@ def windows_table(frames_by_config: dict[str, list[dict]], spec: dict) -> str:
   return "\n".join(lines).strip()
 
 
+def tracking_stretches(rows: list[dict], n: int = 3, max_gap_s: float = 0.5) -> list[dict]:
+  """The longest contiguous stretches of settled, healthy, no-reason frames outside the +/-1 mph band, with the
+  configuration state in their middle: what the stack was doing while the speed sat off the target."""
+  contexts = om._contexts(rows)
+  stretches: list[dict] = []
+  cur = None
+  for r, c in zip(rows, contexts, strict=True):
+    contract, v = _f(r["contract_target"]), _f(r["v_ego"])
+    if not (c["settled"] and contract > 0. and _f(r["v_ego"]) == _f(r["v_ego"])) or om.reasons(r, c):
+      continue
+    err = (contract - v) * om.MPH
+    t = _f(r["t"])
+    if abs(err) <= om.TRACK_BAND_MPH:
+      continue
+    if cur and t - cur["t_end"] <= max_gap_s:
+      cur["t_end"] = t
+      cur["errs"].append(err)
+      cur["rows"].append(r)
+    else:
+      cur = {"t0": t, "t_end": t, "errs": [err], "rows": [r]}
+      stretches.append(cur)
+  out = []
+  for st in sorted(stretches, key=lambda x: -len(x["errs"]))[:n]:
+    r0, rm = st["rows"][0], st["rows"][len(st["rows"]) // 2]
+    out.append({"segment": int(r0["segment"]), "seg_s": round(_f(r0["seg_s"]), 1), "seconds": round(len(st["errs"]) * om.DT, 1),
+                "mean_error_mph": round(sum(st["errs"]) / len(st["errs"]), 1), "contract_mph": round(_f(rm["contract_target"]) * om.MPH, 1),
+                "v_mph": round(_f(rm["v_ego"]) * om.MPH, 1), "v_rec_mph": round(_f(rm["v_rec"]) * om.MPH, 1),
+                "target_source": rm.get("target_source"), "winner": rm.get("winner"), "model_controls": rm.get("model_controls"),
+                "arbiter": rm.get("reason"), "guard": rm.get("guard_state"), "a_target": round(_f(rm["a_target"]), 2)})
+  return out
+
+
+def stretches_table(frames_by_run: dict[tuple[str, str], list[dict]]) -> str:
+  lines = ["| route | config | segment | at s | seconds | mean error mph | contract mph | speed mph | recorded mph | target source | winner | " +
+           "model in | arbiter | guard | aTarget |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+  for (route, cfg), rows in sorted(frames_by_run.items()):
+    for st in tracking_stretches(rows):
+      lines.append(f"| {route} | {cfg} | {st['segment']} | {st['seg_s']} | {st['seconds']} | {st['mean_error_mph']:+.1f} | {st['contract_mph']} | " +
+                   f"{st['v_mph']} | {st['v_rec_mph']} | {st['target_source']} | {st['winner']} | {st['model_controls']} | {st['arbiter']} | " +
+                   f"{st['guard']} | {st['a_target']:+.2f} |")
+  return "\n".join(lines) if len(lines) > 2 else "no off-band stretch in any closed-loop run"
+
+
 def _fmt(value) -> str:
   if value is None:
     return "-"
@@ -95,8 +138,8 @@ def _fmt(value) -> str:
   return str(value)
 
 
-def render(runs: dict[tuple[str, str], dict], main_ref: str = "", head: str = "", windows: str = "", notes: str = "") -> str:
-  """The report. `windows` is a pre-rendered windows_table() result, `notes` private context prose placed verbatim."""
+def render(runs: dict[tuple[str, str], dict], main_ref: str = "", head: str = "", windows: str = "", notes: str = "", stretches: str = "") -> str:
+  """The report. `windows` and `stretches` are pre-rendered tables from the runs' frames, `notes` private context prose placed verbatim."""
   L: list[str] = []
   w = L.append
   w("# Planner replay oracle: acceptance replays")
@@ -241,6 +284,11 @@ def render(runs: dict[tuple[str, str], dict], main_ref: str = "", head: str = ""
     w("## Episode windows")
     w("")
     w(windows)
+  if stretches:
+    w("")
+    w("## Longest off-band tracking stretches (closed loop: settled, healthy, no-reason frames beyond +/-1 mph)")
+    w("")
+    w(stretches)
   w("")
   w("## Method and limitations (no result in this section)")
   w("")
@@ -261,6 +309,7 @@ def main(argv=None) -> int:
   parser.add_argument("--head", default="")
   parser.add_argument("--windows", type=Path, help="JSON {route, windows: {name: [t_from, t_to]}} rendered from the runs' frames.csv")
   parser.add_argument("--notes", type=Path, help="private context prose placed verbatim under the header")
+  parser.add_argument("--stretches", action="store_true", help="read every closed-loop run's frames.csv for the off-band tracking stretches")
   args = parser.parse_args(argv)
   runs = load_runs(args.out_dir)
   windows = ""
@@ -273,7 +322,15 @@ def main(argv=None) -> int:
           frames[cfg] = list(csv.DictReader(f))
     windows = windows_table(frames, spec)
   notes = args.notes.read_text() if args.notes else ""
-  args.report.write_text(render(runs, main_ref=args.main, head=args.head, windows=windows, notes=notes))
+  stretches = ""
+  if args.stretches:
+    frames = {}
+    for (route, cfg), m in runs.items():
+      if m["run"].get("mode") == "closed":
+        with (args.out_dir / route / cfg / route / "frames.csv").open(newline="") as f:
+          frames[(route, cfg)] = list(csv.DictReader(f))
+    stretches = stretches_table(frames)
+  args.report.write_text(render(runs, main_ref=args.main, head=args.head, windows=windows, notes=notes, stretches=stretches))
   print(f"{args.report}: {len(runs)} runs", file=sys.stderr)
   return 0
 

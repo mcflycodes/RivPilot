@@ -1082,6 +1082,17 @@ def test_lead_relevance_rules_and_recovery_as_handled():
   assert om.compute(deficit, run={**_good_run(), "overrides": {"RivPilotCombinedSpeed": "1"}, "mode": "closed"})["tracking"]["status"] == om.FAIL
 
 
+def test_report_tracking_stretches_come_from_the_frames():
+  from tools.rivpilot.replay import oracle_report as orp
+  rows = om.synthetic_rows(seconds=60., contract_mph=60., speed_mph=[(0., 60.), (30., 57.5)], reason="stopAhead", winner="model")
+  st = orp.tracking_stretches(rows)
+  assert len(st) == 1 and st[0]["seconds"] == pytest.approx(30., abs=0.2) and st[0]["mean_error_mph"] == pytest.approx(2.5, abs=0.1)
+  assert st[0]["arbiter"] == "stopAhead" and st[0]["winner"] == "model"
+  table = orp.stretches_table({("r", "closed-x"): rows})
+  assert "| r | closed-x | 0 |" in table and "+2.5" in table
+  assert orp.stretches_table({("r", "closed-x"): om.synthetic_rows(seconds=40., contract_mph=60., speed_mph=[(0., 60.)])}).startswith("no off-band")
+
+
 def test_metrics_on_rows_alone():
   """The metric definitions on hand-made rows: deficit threshold and duration, tracking band, reproduction."""
   rows = om.synthetic_rows(seconds=60., contract_mph=60., speed_mph=[(0., 60.), (20., 55.), (30., 60.)])
