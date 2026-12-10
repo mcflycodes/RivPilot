@@ -440,6 +440,11 @@ jobs:
               case "$need" in
                 libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|libstdc++.so.*|libgcc_s.so.*) continue ;;
               esac
+              # Verified AGNOS 20.6 system sonames needed by the vendored osmium wheel only.
+              case "$bin:$need" in
+                "${OUTPUT_DIR}/openpilot/third_party/control_map_deps/"*:libz.so.1|\
+                "${OUTPUT_DIR}/openpilot/third_party/control_map_deps/"*:libexpat.so.1) continue ;;
+              esac
               found=0
               for p in "${dirs[@]}"; do
                 if [ -e "$p/$need" ]; then found=1; break; fi

@@ -36,6 +36,10 @@ MIB = 1024 * 1024
 MAX_SOURCE = 1024 * MIB
 RETAIN_SOURCE = 512 * MIB
 MAX_DATABASE = 512 * MIB
+# Sparse indexes reserve more address space than resident RAM (Colorado measured
+# 2.79 GiB virtual / 1.0 GiB RSS). Bound resident use separately below.
+COMPILE_MAX_AS = 6144 * MIB
+COMPILE_MAX_RSS = 1536 * MIB
 CACHE_BUDGET = 1024 * MIB
 WORK_BUDGET = 2048 * MIB
 MIN_FREE = 1024 * MIB
@@ -306,6 +310,17 @@ def download(url: str, output: Path, limit: int, allowed: Callable[[], bool]) ->
   check_offroad(allowed)
 
 
+def compiler_memory(pid: int) -> tuple[int, int]:
+  """Linux high-water marks include peaks between the watchdog's 250 ms samples."""
+  try:
+    fields = {line.split(':', 1)[0]: int(line.split()[1]) * 1024
+              for line in Path(f'/proc/{pid}/status').read_text().splitlines()
+              if line.startswith(('VmRSS:', 'VmHWM:', 'VmPeak:'))}
+    return max(fields['VmRSS'], fields['VmHWM']), fields['VmPeak']
+  except (OSError, KeyError, ValueError, IndexError) as exc:
+    raise Unavailable('compile_memory_unavailable') from exc
+
+
 def compile_extract(source: Path, output: Path, work: Path, allowed: Callable[[], bool],
                     *, cool: Callable[[], bool] = lambda: True) -> None:
   """Bound disk, memory, CPU and elapsed time; cancellation kills the compiler as well."""
@@ -320,11 +335,22 @@ def compile_extract(source: Path, output: Path, work: Path, allowed: Callable[[]
     previous = time.monotonic()
     active_elapsed = 0.
     paused = False
+    peak_rss = peak_virtual = 0
     try:
       while process.poll() is None:
         check_offroad(allowed)
         size = sum(p.stat().st_size for p in work.rglob('*') if p.is_file())
         check_space(work, MAX_DATABASE)
+        try:
+          rss, virtual = compiler_memory(process.pid)
+        except Unavailable:
+          # /proc can disappear between poll and the read when the child exits.
+          if process.poll() is None:
+            raise
+          break
+        peak_rss, peak_virtual = max(peak_rss, rss), max(peak_virtual, virtual)
+        if peak_rss > COMPILE_MAX_RSS:
+          raise Unavailable('compile_memory_budget')
         current = time.monotonic()
         if not paused:
           active_elapsed += current - previous
@@ -341,6 +367,9 @@ def compile_extract(source: Path, output: Path, work: Path, allowed: Callable[[]
       if process.poll() is None:
         process.kill()
         process.wait()
+      print(json.dumps({'event': 'control_map_compile_memory', 'peak_rss_bytes': peak_rss,
+                        'peak_virtual_bytes': peak_virtual, 'rss_limit_bytes': COMPILE_MAX_RSS,
+                        'address_space_limit_bytes': COMPILE_MAX_AS}), flush=True)
 
 
 def provision(root: Path, lat: float, lon: float, allowed: Callable[[], bool], *, now: float | None = None,
@@ -460,7 +489,7 @@ def main() -> None:
   import resource
   if len(sys.argv) != 5 or sys.argv[1] != '--compile':
     raise SystemExit('internal compiler invocation only')
-  resource.setrlimit(resource.RLIMIT_AS, (2 * 1024 ** 3, 2 * 1024 ** 3))
+  resource.setrlimit(resource.RLIMIT_AS, (COMPILE_MAX_AS, COMPILE_MAX_AS))
   resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_DATABASE, MAX_DATABASE))
   resource.setrlimit(resource.RLIMIT_CPU, (3600, 3600))
   os.nice(15)
@@ -468,7 +497,9 @@ def main() -> None:
   bounds = tuple(read_json(Path(sys.argv[4]))['bounds'])
   if len(bounds) != 4:
     raise SystemExit('invalid bounds')
-  build(Path(sys.argv[2]), Path(sys.argv[3]), location_index='sparse_file_array', bounds=bounds,
+  # Anonymous mmap avoids an index backing file that exceeds RLIMIT_FSIZE.
+  # The RSS watchdog bounds resident use; database/staging disk limits are unchanged.
+  build(Path(sys.argv[2]), Path(sys.argv[3]), location_index='sparse_mmap_array', bounds=bounds,
         geometry=read_json(Path(sys.argv[4])).get('geometry'))
 
 
