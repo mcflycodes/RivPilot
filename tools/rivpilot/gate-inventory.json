@@ -982,7 +982,8 @@
     "tools/rivpilot/tests/test_mads_authorization.py::test_panda_status_delay_does_not_announce_refusal[10-True]",
     "tools/rivpilot/tests/test_mads_authorization.py::test_panda_timeout_announces_refusal[False]",
     "tools/rivpilot/tests/test_mads_authorization.py::test_panda_timeout_announces_refusal[True]",
-    "tools/rivpilot/tests/test_mads_authorization.py::test_active_authorization_loss_announces_refusal_immediately"
+    "tools/rivpilot/tests/test_mads_authorization.py::test_active_authorization_loss_announces_refusal_immediately",
+    "tools/rivpilot/tests/test_mads_authorization.py::test_fresh_request_on_expiry_gets_its_own_panda_wait"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

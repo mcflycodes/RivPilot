@@ -238,3 +238,18 @@ def test_active_authorization_loss_announces_refusal_immediately():
   tick(sd, cs)
   assert not sd.mads.active
   assert ET.NO_ENTRY in sd.state_machine.current_alert_types
+
+
+def test_fresh_request_on_expiry_gets_its_own_panda_wait():
+  sd, cs = setup()
+  tick(sd, cs, sp=(SP.lkasEnable,))
+  for _ in range(49):
+    tick(sd, cs)
+  cs.buttonEvents = [{'type': Button.lkas, 'pressed': True}]
+  tick(sd, cs)
+  assert not sd.mads.active
+  assert ET.NO_ENTRY not in sd.state_machine.current_alert_types
+  cs.buttonEvents = []
+  grant(sd)
+  tick(sd, cs)
+  assert sd.mads.active

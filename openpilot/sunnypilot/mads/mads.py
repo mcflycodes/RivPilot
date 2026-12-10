@@ -225,6 +225,7 @@ class ModularAssistiveDrivingSystem:
       self.panda_engage_pending = 0
       self.panda_engage_expired = False
     elif requested and self.state_machine.state == State.disabled:
+      self.panda_engage_expired = False
       self.panda_engage_pending = int(0.5 / DT_CTRL)
 
     pandas = [ps for ps in self.selfdrive.sm['pandaStates'] if ps.safetyModel not in IGNORED_SAFETY_MODES]
