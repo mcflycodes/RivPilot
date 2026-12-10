@@ -69,7 +69,10 @@ with its [operator guidance](https://dev.overpass-api.de/overpass-doc/en/preface
 - The planner opens one verified catalog snapshot per drive, with a SHA-256 check
   before opening each file. It never reloads or swaps onroad. Expiry is checked on
   each lookup: at 30 days old, the map becomes UNKNOWN, including during a drive.
-  Expired clearance is not held through the transition. Refresh starts at 14 days.
+  Expired clearance is not held through the transition. Junction routes are keyed
+  by map and selected only from each lookup’s fresh map set. An expired overlapping
+  window cannot vote or veto; every remaining covering fresh route must still
+  prove clearance, so any fresh doubt denies. Refresh starts at 14 days.
 - The always-running supervisor monitors fresh `deviceState` and Params. Work
   requires offroad state; ignition or lost state clears permission and kills the
   worker process group, including its compiler. Only downloads require unmetered

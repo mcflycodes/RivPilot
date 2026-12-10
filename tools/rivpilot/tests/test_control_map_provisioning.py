@@ -505,8 +505,7 @@ def test_expired_window_excluded_while_another_remains_fresh(harness, monkeypatc
   wall[0] += 10
   lookup(sample)
   assert len(seen[0]) == 2 and seen[1] == [seen[0][1]]
-  # PR #44 must also construct JunctionRoute only from this fresh set; this
-  # mixed-window case intentionally keeps the lookup alive after one expires.
+  # Keep the ordinary control lookup alive after one window expires, too.
 
 
 def test_compiler_pauses_hot_resumes_cool_and_reserves_remaining_growth(tmp_path, monkeypatch):
@@ -580,3 +579,56 @@ def test_compiler_aborts_before_spending_logger_reserve(tmp_path, monkeypatch):
   with pytest.raises(p.Unavailable, match='log_reserve'):
     p.compile_extract(tmp_path / 'source', work / 'output', work, lambda: True)
   assert events == ['kill', 'wait']
+
+
+@pytest.mark.parametrize('fresh_doubt', [False, True])
+def test_expired_overlapping_window_cannot_vote_on_junction_clearance(tmp_path, monkeypatch, fresh_doubt):
+  from tools.rivpilot.osm.junction_route import JunctionRoute
+  from tools.rivpilot.osm.testing import position
+  from .test_combined_junction import corridor
+  fresh = corridor(tmp_path, cross='unknown' if fresh_doubt else 'stop')
+  old = tmp_path / 'old.sqlite3'
+  old.write_bytes(fresh.read_bytes())
+  # Both windows cover the exact same road. The old window denies clearance
+  # while fresh, but must stop voting exactly at its source-age expiration.
+  for path, stamp in ((old, NOW + 10 - p.MAX_AGE), (fresh, NOW - 60)):
+    with sqlite3.connect(path) as db:
+      db.execute("UPDATE metadata SET value=? WHERE key='replication_timestamp'", (datetime.fromtimestamp(stamp, UTC).isoformat(),))
+      if path == old:
+        db.execute('UPDATE junction SET forward_priority=0, backward_priority=0')
+  wall = [NOW]
+  monkeypatch.setattr(mc.time, 'time', lambda: wall[0])
+  calls, covered = [], []
+  real_covers = JunctionRoute.covers_position
+  def covers(route, *args):
+    covered.append(Path(route.map._db.execute('PRAGMA database_list').fetchone()[2]))
+    return real_covers(route, *args)
+  monkeypatch.setattr(JunctionRoute, 'covers_position', covers)
+  real_clear = JunctionRoute.clear
+  def clear(route, *args, **kwargs):
+    calls.append(Path(route.map._db.execute('PRAGMA database_list').fetchone()[2]))
+    return real_clear(route, *args, **kwargs)
+  monkeypatch.setattr(JunctionRoute, 'clear', clear)
+  lookup = mc.open_lookup([old, fresh], expirations={old: NOW + 10, fresh: NOW - 60 + p.MAX_AGE})
+  sample = mc.GpsSample(*position(75), 90., 10., 10.)
+  initial = lookup(sample)
+  assert initial.kind is mc.MapEvidence.CLEAR and not initial.junction_clear
+  assert old in calls  # a fresh doubtful overlap still vetoes
+  calls.clear()
+  covered.clear()
+  wall[0] += 10
+  evidence = lookup(sample)
+  assert evidence.kind is mc.MapEvidence.CLEAR
+  assert evidence.junction_clear is (not fresh_doubt)
+  assert calls == [fresh] and covered == [fresh]
+  gate = mc.MapCorroboration(lookup=lookup, start_thread=False, clock=lambda: 10.)
+  gate.submit(*position(75), 90., 10., 1., 1., True, 10.)
+  gate.step()
+  assert gate.evidence().junction_clear is (not fresh_doubt)
+  wall[0] = NOW - 60 + p.MAX_AGE
+  calls.clear()
+  covered.clear()
+  gate.step()
+  assert gate.evidence().kind is mc.MapEvidence.UNKNOWN
+  assert gate.evidence().status == 'map_expired'
+  assert not gate.evidence().junction_clear and not calls and not covered

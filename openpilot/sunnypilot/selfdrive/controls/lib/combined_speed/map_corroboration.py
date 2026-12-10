@@ -91,6 +91,7 @@ class Evidence:
   horizon_m: float = 0.0  # the horizon the lookup covered
   highway: str = ""  # current confident match; never retained through an unknown/stale result
   control_id: int | None = None  # globally stable OSM node identity, independent of distance / selected road edge
+  junction_clear: bool = False  # fresh doubled-horizon proof; never held through UNKNOWN
 
 
 UNKNOWN = Evidence(MapEvidence.UNKNOWN)
@@ -124,6 +125,7 @@ def open_lookup(paths: Iterable[Path], *, expirations: dict[Path, float] | None 
   """Open the databases on the calling thread; returns a lookup callable for that thread, or None when nothing is
   usable."""
   from tools.rivpilot.osm.lookup import ControlMap, lookup_across
+  from tools.rivpilot.osm.junction_route import JunctionRoute
 
   maps = []
   expires = []
@@ -138,18 +140,23 @@ def open_lookup(paths: Iterable[Path], *, expirations: dict[Path, float] | None 
   if not maps:
     return None
 
+  routes = {m: JunctionRoute(m) for m in maps}
+
   def lookup(sample: GpsSample) -> Evidence:
     horizon = stopping_horizon_m(sample.speed)
     wall_time = time.time()  # noqa: TID251 - persisted OSM timestamps use UTC epoch time
     fresh = [m for m, expiry in zip(maps, expires, strict=True) if 0 < expiry - wall_time <= 30 * 86400 or expiry == math.inf]
     if not fresh:
       return Evidence(MapEvidence.UNKNOWN, mono_time=sample.mono_time, status="map_expired")
-    # PR #44 integration: construct JunctionRoute(m) only for this per-lookup
-    # fresh set, never once for all maps at open time. Expired windows must not
-    # supply junction evidence when another window remains fresh.
     result = lookup_across(fresh, sample.lat, sample.lon, sample.bearing_deg, sample.speed, lookahead_m=horizon)
     evidence = classify(result, horizon)
-    return replace(evidence, mono_time=sample.mono_time)
+    # Cached route geometry belongs to its map. Only this lookup's fresh maps
+    # may vote; an expired overlapping window must not veto a newer proof.
+    relevant = [routes[m] for m in fresh if routes[m].covers_position(sample.lat, sample.lon)]
+    clearance = (bool(relevant) and evidence.kind is MapEvidence.CLEAR and evidence.highway in {"primary", "trunk", "secondary"}
+                 and all(route.clear(sample.lat, sample.lon, sample.bearing_deg, max(120., 2 * horizon), now=wall_time)
+                         for route in relevant))
+    return replace(evidence, mono_time=sample.mono_time, junction_clear=clearance)
 
   return lookup
 
@@ -256,6 +263,9 @@ class MapCorroboration:
     now = self._clock() if now is None else now
     with self._lock:
       evidence, definite = self._evidence, self._definite
+      sample = self._sample
+    if sample is None or not -.1 <= now - sample.mono_time <= MAX_SAMPLE_AGE_S or self._failed:
+      evidence = replace(evidence, junction_clear=False)
     coverage_lost = evidence.status in ("no_coverage", "map_expired") and definite is not None and definite.kind in (MapEvidence.CLEAR, MapEvidence.EXCLUDED)
     if evidence.kind is MapEvidence.UNKNOWN and not coverage_lost and definite is not None and -.1 <= now - definite.mono_time <= MAX_EVIDENCE_AGE_S:
       return Evidence(definite.kind, definite.control_kind, definite.distance_m, definite.applies, definite.mono_time,
