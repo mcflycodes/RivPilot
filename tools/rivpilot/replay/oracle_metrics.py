@@ -876,11 +876,13 @@ def load_controls(path: Path) -> list[dict]:
 
 def one_line(metrics: dict) -> str:
   t, d, c, le, rep = metrics["tracking"], metrics["deficit_summary"], metrics["contract"], metrics["lead"], metrics["reproduction"]
+  gt = metrics.get("guard_timing", {})
   acc = metrics.get("acceptance", {})
   parts = [f"acceptance {acc.get('overall')} (deficits {acc.get('deficits')}, tracking {acc.get('tracking')}, lead {acc.get('lead')}, "
            + f"stops {acc.get('stops')}, contract {acc.get('contract')}, evidence {'eligible' if acc.get('evidence', {}).get('eligible') else 'diagnostic'})",
            f"tracking mean {t['mean_mph']} mph, within +/-{TRACK_BAND_MPH} {t['within_band_fraction']} over {t['seconds']} s",
-           f"unexplained {d['unexplained_seconds']} s, silent {d['silent_seconds']} s, {d['silent_over_deadline']} silent interval(s) over {DEFICIT_S} s",
+           f"guard timing: unexplained {gt.get('unexplained_seconds')} s, silent {gt.get('silent_seconds')} s, {gt.get('silent_over_deadline')} silent "
+           + f"interval(s) over {DEFICIT_S} s (contract target: silent {d['silent_seconds']} s, {d['silent_over_deadline']} over)",
            f"contract violations {c['violations']}/{c['frames_checked']}",
            f"lead {le['status']}: {le['status_reason']}; min gap {le['min_gap_m']} m min TTC {le['min_ttc_s']} s ({le['geometry']} geometry)"]
   if rep.get("frames"):
