@@ -55,8 +55,31 @@ jobs:
           gh auth setup-git
           old=$(git ls-remote origin refs/heads/rivpilot | cut -f1)
           tag="rivpilot-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          # release.py verify derived and checked the build number (docs/RELEASING.md); tag names are unchanged.
+          build_number=$(sed -n 's/^build_number: \([1-9][0-9]*\)$/\1/p' "$RUNNER_TEMP/release-notes.txt")
+          [[ "$build_number" =~ ^[1-9][0-9]*$ ]] || { echo "::error::verified notes carry no build number"; exit 1; }
+          # Append this publication to the release record, re-validated against the live record and tags.
+          record_args=(--tag "$tag")
+          if [ -n "$PREVIOUS_RELEASE" ]; then record_args+=(--previous-release "$PREVIOUS_RELEASE"); fi
+          record=$(python3 tools/rivpilot/release/release.py record "$PREBUILT_SHA" "${record_args[@]}")
+          read -r record_old record_new record_number <<< "$record"
+          [[ "$record_new" =~ ^[0-9a-f]{40}$ && "$record_number" == "$build_number" ]] || { echo "::error::release record disagrees with verify"; exit 1; }
+          echo "Release record: ${record_old} -> ${record_new} (Build ${build_number})" >> "$GITHUB_STEP_SUMMARY"
+          title="RivPilot Build ${build_number}"
+          if [ -n "$PREVIOUS_RELEASE" ]; then title="${title} (rollback)"; fi
           git tag "$tag" "$PREBUILT_SHA"
-          git push --atomic --force-with-lease="refs/heads/rivpilot:$old" origin \
-            "$PREBUILT_SHA:refs/heads/rivpilot" "refs/tags/$tag:refs/tags/$tag"
+          # >>> atomic publication (tools/rivpilot/tests/test_build_number.py runs exactly these lines)
+          # One atomic push: release branch, new tag and release record. The record is leased on the head that
+          # was read and validated ("-": expected absent), so a record that moved, was deleted or was recreated
+          # since rejects the whole push. The lease never forces: the new record must extend the old one.
+          record_lease=""
+          if [ "$record_old" != "-" ]; then
+            record_lease="$record_old"
+            git merge-base --is-ancestor "$record_old" "$record_new" || { echo "::error::record does not extend $record_old"; exit 1; }
+          fi
+          git push --atomic --force-with-lease="refs/heads/rivpilot:$old" \
+            --force-with-lease="refs/heads/rivpilot-builds:$record_lease" origin \
+            "$PREBUILT_SHA:refs/heads/rivpilot" "refs/tags/$tag:refs/tags/$tag" "$record_new:refs/heads/rivpilot-builds"
+          # <<< atomic publication
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$tag" --notes-file "$RUNNER_TEMP/release-notes.txt"
+            --title "$title" --notes-file "$RUNNER_TEMP/release-notes.txt"
