@@ -27,3 +27,14 @@ def test_compiled_corridor(tmp_path, split, hazard):
     db.execute("UPDATE metadata SET value=? WHERE key='replication_timestamp'", (datetime.now(UTC).isoformat(),))
   with ControlMap(path) as db:
     assert JunctionRoute(db).clear(*_position(75, 0), 90., 500., now=datetime.now(UTC).timestamp()) is (hazard == 'priority')
+
+
+@pytest.mark.parametrize('distance', [126., 250.])
+def test_same_named_through_way_is_not_a_simple_split(tmp_path, distance):
+  nodes = {1: (0, 0, {}), 2: (200, 0, {}), 3: (400, 0, {}), 4: (800, 0, {}), 5: (200, -100, {})}
+  road = {'highway': 'primary', 'name': 'Synthetic'}
+  path = _build(tmp_path, nodes, [(10, [1, 2], road), (11, [5, 2, 3, 4], road)])
+  with sqlite3.connect(path) as db:
+    db.execute("UPDATE metadata SET value=? WHERE key='replication_timestamp'", (datetime.now(UTC).isoformat(),))
+  with ControlMap(path) as db:
+    assert not JunctionRoute(db).clear(*_position(75, 0), 90., distance, now=datetime.now(UTC).timestamp())

@@ -247,3 +247,21 @@ def test_junction_release_never_latches_model_only_inhibition():
   assert not run(state, flat, 20).model_controls_speed
   assert not state.reset_confirmed
   assert state.update(replace(flat, junction_clear=False)).model_controls_speed
+
+
+@pytest.mark.parametrize('distance', [126., 250.])
+def test_continuation_with_two_cross_approaches_is_not_a_split(tmp_path, distance):
+  path = corridor(tmp_path, split=True)
+  with sqlite3.connect(path) as db:
+    payload = [[2, 'primary', True, True, False, False], [2, 'primary', False, True, False, False]]
+    db.execute('UPDATE junction SET cross_roads=? WHERE way=1 AND node=5', (json.dumps(payload),))
+  assert not proof(path, distance=distance)
+
+
+@pytest.mark.parametrize('field', ['complete', 'circular'])
+def test_split_endpoint_requires_complete_noncircular_continuation(tmp_path, field):
+  path = corridor(tmp_path, split=True)
+  with sqlite3.connect(path) as db:
+    distance, = db.execute('SELECT length FROM junction_way WHERE way=1').fetchone()
+    db.execute(f'UPDATE junction_way SET {field}=? WHERE way=2', (0 if field == 'complete' else 1,))
+  assert not proof(path, east=0., distance=distance)

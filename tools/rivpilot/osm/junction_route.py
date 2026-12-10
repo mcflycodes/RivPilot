@@ -142,7 +142,8 @@ class JunctionRoute:
         angle = _turn(heading, _bearing(*candidate.vector(outgoing, lon_scale, lat_scale)))
         if angle <= 45:
           options.append((candidate, outgoing))
-      continuation = options[0] if len(options) == 1 and _same_road(edge, options[0][0]) else None
+      continuation = (options[0] if len(options) == 1 and _same_road(edge, options[0][0])
+                      and self.geometry(options[0][0]) else None)
       if not result.complete:
         # A zero-length query at the end is complete only when a continuation is proven.
         if query_distance > 1e-7 or continuation is None:
@@ -153,9 +154,13 @@ class JunctionRoute:
         crosses = junction.cross_roads
         split = False
         if previous is not None and junction.node_id == edge.endpoint(not forward)[0] and previous.way != edge.way:
+          if sum(c.way_id == previous.way for c in crosses) != 1:
+            return False
           crosses = tuple(c for c in crosses if c.way_id != previous.way)
           split = True
-        if junction.node_id == node and continuation is not None:
+        if junction.node_id == node and continuation is not None and continuation[0].way != edge.way:
+          if sum(c.way_id == continuation[0].way for c in crosses) != 1:
+            return False
           crosses = tuple(c for c in crosses if c.way_id != continuation[0].way)
           split |= continuation[0].way != edge.way
         if not crosses:

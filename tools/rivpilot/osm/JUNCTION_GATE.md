@@ -16,8 +16,9 @@ no new hook; its existing combined controller carries one additional input.
   actuator delay margins. Do not clamp the doubled horizon back to 1 km.
 - Every traversed way must have complete noncircular phase-1 geometry, the eligible
   road class, legal direction, matching reconstructed length and retained coverage.
-  Way splits require exactly one legal continuation within 45 degrees and matching
-  road identity. Competing projections, forks, loops and missing geometry deny.
+  Way splits require exactly one legal continuation within 45 degrees, matching
+  road identity, exactly one cross-approach record for the continuation, and its
+  complete noncircular geometry even when the horizon ends at the split. Competing projections, forks, loops and missing geometry deny.
   Reconstruction is capped at 4096 edges and cached for at most 64 ways per map.
 - Every junction in the corridor must lack control evidence and have positive
   priority evidence for its incoming cross approaches. Unknown or minor incoming

@@ -992,7 +992,11 @@
     "tools/rivpilot/tests/test_combined_junction.py::test_clearance_not_retained_on_gps_or_worker_loss[worker_failure]",
     "tools/rivpilot/tests/test_combined_junction.py::test_other_extracts_only_vote_when_covering_position[False]",
     "tools/rivpilot/tests/test_combined_junction.py::test_other_extracts_only_vote_when_covering_position[True]",
-    "tools/rivpilot/tests/test_combined_junction.py::test_junction_release_never_latches_model_only_inhibition"
+    "tools/rivpilot/tests/test_combined_junction.py::test_junction_release_never_latches_model_only_inhibition",
+    "tools/rivpilot/tests/test_combined_junction.py::test_continuation_with_two_cross_approaches_is_not_a_split[126.0]",
+    "tools/rivpilot/tests/test_combined_junction.py::test_continuation_with_two_cross_approaches_is_not_a_split[250.0]",
+    "tools/rivpilot/tests/test_combined_junction.py::test_split_endpoint_requires_complete_noncircular_continuation[complete]",
+    "tools/rivpilot/tests/test_combined_junction.py::test_split_endpoint_requires_complete_noncircular_continuation[circular]"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,
