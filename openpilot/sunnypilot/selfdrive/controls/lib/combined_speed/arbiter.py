@@ -48,10 +48,12 @@ Decision, in priority order:
          EXCLUDED retains the directional-control filter for non-stop slowdowns.
        - A confident motorway match refuses NEW ambiguous admissions, except mapped controls or confirmed braking;
          strict/hard evidence and independent lead MPC braking always retain priority.
-         Ramps, surface roads and unknown classes use the ordinary P4 gate.
-  4. Once admitted, braking is retained across map/road/forecast changes. Only affirmative valid
-     nonbraking reset evidence or a confirmed standstill release hands back. The speed guard can
-     expedite a nonbraking reset with fresh clearance, but never vetoes a braking admission.
+         Ramps and unknown classes use the ordinary P4 gate. On primary/trunk/secondary, a fresh complete
+         junction-priority corridor can also refuse ambiguous slowing; strict/hard and sustained brakes win.
+  4. Once admitted, braking is retained across map/road/forecast changes. Only one second of affirmative valid
+     nonbraking reset evidence above HANDBACK_MIN_SPEED, or a full second of fresh junction clearance with
+     no relevant lead, strict stop or sustained braking, or the confirmed standstill release, hands back.
+     The guard may expedite a nonbraking reset with fresh clearance, but never vetoes braking admission.
 Invalid sources never authorize departure or acceleration. Available braking candidates are retained; only true hard requests bypass map gating and easing.
 """
 from __future__ import annotations
@@ -164,6 +166,7 @@ class ArbiterInputs:
   plan_v_end: float = 0.0
   plan_end_accel: float = 0.0  # terminal velocity trend over the last five plan intervals
   motorway: bool = False  # confident current-road match; links and unknown classes use P4
+  junction_clear: bool = False  # complete fresh primary/trunk/secondary priority corridor
   lead_stopped_close: bool = False  # radar lead present, stopped, within a car length or two
   guard_recover: bool = False  # expedite nonbraking handback only
   guard_clearance: bool = False  # current-frame positive clearance; never latched
@@ -495,11 +498,16 @@ class SpeedArbiter:
     sign_ahead = self.control.hold is Hold.SIGN and not self.control.driver_released and not self.control.sign_released and inputs.control_distance_m >= 0.
     hold_stop = standstill_like and not go and (self.stopped_latched or sign_ahead)
 
-    reset = reset_evidence(inputs)
+    junction_release = (inputs.junction_clear and inputs.map_evidence is MapEvidence.CLEAR
+                        and inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
+                        and not inputs.lead_reason and not inputs.lead_stopped_close
+                        and not strict_stop_bound(inputs) and not ask.hard and not sustained_brake
+                        and inputs.v_ego >= HANDBACK_MIN_SPEED and self.control.hold is Hold.NONE)
+    reset = reset_evidence(inputs) or junction_release
     if not reset and not (self.reset_confirmed and action_only_preference(inputs)):
       self.reset_confirmed = False
     strict = strict_stop_bound(inputs)
-    stopping = stop_bound(inputs) and not self.reset_confirmed
+    stopping = stop_bound(inputs) and not self.reset_confirmed and not junction_release
     allowed = map_allows(inputs.map_evidence) or stopping
     # W limits NEW admissions only. Existing braking authority survives every road/map transition.
     if (inputs.motorway and inputs.map_evidence is not MapEvidence.CONTROL_AHEAD
@@ -507,6 +515,8 @@ class SpeedArbiter:
       allowed = False
     elif inputs.motorway and sustained_brake:
       allowed = True
+    if junction_release:
+      allowed = False
     request = (ask.any or stopping) and (ask.hard or not self.reset_confirmed)
     unmapped_stop = inputs.map_evidence in (MapEvidence.CLEAR, MapEvidence.EXCLUDED) and strict and allowed
     reason = Reason.UNMAPPED_STOP if unmapped_stop and not ask.hard else (
@@ -532,8 +542,8 @@ class SpeedArbiter:
         self.reason = reason
       else:
         self.reason = Reason.NONE  # authority may persist, but a past stop is not current telemetry
-      # No map/settling threshold may discard ongoing braking. Confirm affirmative reset
-      # for a full second; the existing stop-release latch remains the standstill exception.
+      # Confirm affirmative reset or complete junction-priority clearance for a full second;
+      # strict stops and sustained braking always veto junction release; the existing stop-release latch remains the standstill exception.
       quiet = self.clear_frames >= EXIT_CLEAR_FRAMES and inputs.v_ego >= HANDBACK_MIN_SPEED
       released = go and inputs.model_accel >= 0
       self.developing_frames = self.developing_frames + 1 if developing_stop(inputs, ask) else 0
@@ -541,7 +551,7 @@ class SpeedArbiter:
         self.guard_handed_back = guard_refused and not quiet and not released
         self.departing = released
         self.model_controls_speed = False
-        self.reset_confirmed = quiet
+        self.reset_confirmed = quiet and not junction_release  # map permission must not become a sticky model-only reset
         self.reason = Reason.NONE
         self.enter_frames = 0
         self.dwell_frames = 0
