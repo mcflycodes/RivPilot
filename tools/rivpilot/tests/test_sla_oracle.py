@@ -142,7 +142,7 @@ class Oracle:
         test.assertAlmostEqual(f.target, f.selection, delta=EPS, msg=f"P2 off: {where}")
         continue
       # Selection is authoritative immediately, including speed buttons and Resume.
-      if evidence is not None and f.now - evidence[0] <= GRACE + 1e-9 and f.now - engaged_at >= SLA_GUARD:
+      if qualifies and evidence is not None and f.now - engaged_at >= SLA_GUARD:
         offered = min(f.selection, 85., evidence[1][1] * OFFSET)
         if evidence[1][0] == LimitSource.map and retained is not None and offered > retained + EPS:
           young = [m for m in self.messages if m.source == LimitSource.map and m.recv <= f.now and m.legit

@@ -204,3 +204,16 @@ def test_enabling_assist_after_loss_cannot_authorize_a_stale_limit(rig):
   assert rig.drive(STEP, 50)[1] == pytest.approx(80)
   rig.mapd_publishing = True
   assert rig.drive(STEP, 50)[1] == pytest.approx(51.75)
+
+
+@pytest.mark.parametrize('loss_duration', [DT_MDL, STEP])
+def test_loss_keeps_original_authorization_when_selection_moves_down_then_up(rig, loss_duration):
+  rig.set_speed = 80
+  rig.sm['liveMapDataSP'].speedLimit = 45 * MPH
+  rig.drive(STEP, 50)
+  rig.freeze()
+  rig.drive(loss_duration, 50)
+  rig.set_speed = 40
+  assert rig.drive(DT_MDL, 50)[1] == pytest.approx(40)
+  rig.set_speed = 80
+  assert rig.drive(DT_MDL, 50)[1] == pytest.approx(51.75)

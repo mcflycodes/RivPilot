@@ -160,8 +160,8 @@ class FreshLimit:
       if not getattr(sla, "enabled", False):
         self.engagement_target = None
       return selection
-    if self.applied is not None:
-      if self.may_raise and self.deadline is None:
+    if self.applied is not None and self.deadline is None:
+      if self.may_raise:
         self.engagement_target = None
         self.last_target = min(selection, sla.output_v_target)
         return min(selection, self.last_target)

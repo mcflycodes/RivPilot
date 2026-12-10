@@ -945,7 +945,9 @@
     "tools/rivpilot/tests/test_sla_build4.py::test_limit_increase_preserves_other_caps",
     "tools/rivpilot/tests/test_sla_build4.py::test_hud_publication_tracks_grace_loss_and_selection",
     "tools/rivpilot/tests/test_sla_build4.py::test_selection_increase_during_loss_grace_cannot_raise_target",
-    "tools/rivpilot/tests/test_sla_build4.py::test_enabling_assist_after_loss_cannot_authorize_a_stale_limit"
+    "tools/rivpilot/tests/test_sla_build4.py::test_enabling_assist_after_loss_cannot_authorize_a_stale_limit",
+    "tools/rivpilot/tests/test_sla_build4.py::test_loss_keeps_original_authorization_when_selection_moves_down_then_up[0.05]",
+    "tools/rivpilot/tests/test_sla_build4.py::test_loss_keeps_original_authorization_when_selection_moves_down_then_up[4.05]"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

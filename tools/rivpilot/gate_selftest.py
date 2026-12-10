@@ -390,7 +390,7 @@ def revert_sla_rivian(tree):
 
 def revert_sla_rearm(tree):
   """A qualified map limit may replace the retained cap, within the selected ceiling."""
-  edit(tree, LIMIT_FRESHNESS, "      if self.may_raise and self.deadline is None:\n", "      if False:  # injected: never release a retained cap\n")
+  edit(tree, LIMIT_FRESHNESS, "      if self.may_raise:\n", "      if False:  # injected: never release a retained cap\n")
 
 
 def reintroduce_read_stat_race(tree):
