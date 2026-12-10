@@ -11,7 +11,8 @@ known risks and any device validation needed for the change. No workflow contact
 | main | Protected source trunk; PRs and required CI checks |
 | rivpilot-staging | Generated candidate prebuilt; never a source branch |
 | rivpilot | Generated approved prebuilt tracked by devices |
-| rivpilot-release-RUN-ATTEMPT | Permanent tag at an exact released prebuilt commit |
+| rivpilot-release-RUN-ATTEMPT | Permanent tag at an exact released prebuilt commit; its GitHub Release is titled `RivPilot Build N` |
+| rivpilot-builds | Generated append-only release record (build numbers); written only with a promotion |
 
 On `rivpilot` and `rivpilot-staging`, Quickboot Mode is hidden and its callback cannot
 remove the prebuilt marker. The updater and the base, sunnypilot, and mici branch lists
@@ -68,6 +69,58 @@ No 1.2 GB prebuilt artifact is uploaded. The small provenance receipt expires af
 promote before it expires or build a new candidate. The code and build workflow must both come
 from protected main history. A failed or incomplete build, or missing receipt, cannot be promoted.
 
+## Build numbers
+
+On the promoted `rivpilot` channel the device identifies a release by a human build number. The
+comma four home screen reads `RivPilot`, then `Build 4 · Dec 10` and the branch, then the version
+string and short commit in smaller text (for example `2026.12.10-6 · 1977df6`). Settings > Software
+shows `Build 4` above the version and date, or above the version and `rivpilot (short commit)` when
+updates are disabled; on the larger devices the current-version row is prefixed `Build 4 · `.
+
+- **What it counts.** Build N is the Nth distinct commit published to `rivpilot`. A rollback or
+  rerun that republishes an earlier commit keeps that commit's number and does not use one up.
+- **The release record.** Numbers come from an append-only record on the generated branch
+  `rivpilot-builds`: one file, `builds.tsv`, with one line per publication (`N`, commit, release
+  tag). It always begins with the three publications made before the record existed (9b7af508f = 1,
+  4ae47631027 = 2, 1977df6a335 = 3, fixed in `release.py`); until the first recorded promotion the
+  branch does not exist and those lines are the record. Every line must name an existing release tag
+  at the same commit, a commit's first line takes the next number and later lines repeat it, and
+  every commit on the branch may only append lines to its parent. Release tags that are not in the
+  record are ignored, so a stray `rivpilot-release-*` tag cannot change any number. A fork whose
+  repository has no legacy publications starts at Build 1.
+- **Stamp and check.** Promotion publishes the exact staging commit and never rewrites it, so the
+  number cannot be added at promotion. The candidate build stamps the record's next number into a
+  `RIVPILOT_BUILD` file at the root of the prebuilt (the bytes of one decimal integer and an optional
+  LF, hashed by the manifest like every other file). Promotion validates the live record, refuses a
+  candidate whose stamp is not the number the record assigns, appends the publication and pushes the
+  record in the same atomic push as `rivpilot` and the release tag, so a failed GitHub Release call
+  cannot lose it. That push leases the record on the head that was read and validated (or on its
+  absence before the first recorded promotion) and the new record must extend it, so a record that
+  moved, was deleted or was recreated since it was read rejects the whole publication, leaving
+  `rivpilot` and the tag untouched. If another commit was promoted after a candidate was built,
+  build a new candidate. A candidate without a stamp (built before this existed) cannot be
+  promoted; rollback to an unstamped release is allowed and keeps that release's number.
+- **Tag checkpoint (fail closed).** Release tags cannot be moved or deleted, so they back the record
+  up: every `rivpilot-release-*` tag whose commit carries a stamp must appear in the record with that
+  number (read through GitHub's API, since a tagged prebuilt is too large to fetch). If the record
+  branch is deleted, recreated or rewound after a stamped release, or a stamped commit is tagged
+  outside a promotion, both stamping and promotion stop with an error instead of handing a number
+  out twice. Tags at the three legacy commits are known to be unstamped. Repair a record by
+  restoring its last good head (a fast-forward of what remains), never by editing tags.
+- **Residual risk (accepted).** Anyone with write access to the repository (the owner and the agents
+  working for him) can still append a well-formed line to `rivpilot-builds` or tag a stamped commit
+  outside a promotion; the checks reject inconsistent appends but cannot tell an authorized append
+  from an unauthorized one. Closing that would need a dedicated GitHub App credential for the
+  promotion workflow, which is out of proportion for a display label. The branch must be in a
+  ruleset that blocks deletion and force pushes.
+- **Display.** The number is shown only when the installed channel is `rivpilot`. A staging
+  candidate carries the stamp but shows the previous display, as do source checkouts and builds
+  1 to 3. A stamp that is not a small regular file of exactly those bytes (a symlink, FIFO,
+  directory, CRLF or oversized file) is ignored and the previous display is shown.
+- **What it does not change.** The `Version` string (`YYYY.MM.DD-RUN`, the build workflow's run
+  counter), `version.h`, the updater descriptions and the tag names are unchanged; nothing parses
+  the build number.
+
 ## Approve and promote
 
 ```bash
@@ -78,8 +131,12 @@ Review the requested commit before approving the `release` environment job in Gi
 approval the job requires the supplied commit to equal the current staging head, verifies every
 manifest entry and provenance field, checks successful CI/build runs through GitHub's API and
 compares the authenticated build receipt. It reads Git blobs without executing candidate code.
-It atomically moves `rivpilot` to **exactly that commit** and creates a release tag. No rebuild
-occurs. A GitHub Release records the same provenance and manifest hash.
+It also requires the candidate's stamped build number to be the one the release record assigns
+(see Build numbers) and appends the publication to the record.
+It atomically moves `rivpilot` to **exactly that commit**, creates a release tag and appends the
+release record. No rebuild
+occurs. A GitHub Release titled `RivPilot Build N` records the build number, the same provenance
+and the manifest hash.
 
 If the final GitHub Release API call fails after the atomic ref update, the branch and tag have
 already moved. Treat that as a deployment, inspect the run and restore the missing notes from
@@ -100,15 +157,17 @@ The same environment approval is required. Rollback verifies the old manifest, s
 CI/build provenance, and an existing published release whose tag and notes bind the same commit
 and manifest hash. It does not require the expired staging receipt or rebuild the old payload.
 The new release branch points exactly to the old commit, with a new tag/Release recording the
-rollback. Restoring software does not undo persistent settings or schema/data migrations; review
+rollback, titled `RivPilot Build N (rollback)` with the restored commit's original number. Restoring software does not undo persistent settings or schema/data migrations; review
 compatibility before approval. If a recorded workflow run has been deleted, verification fails
 closed and needs investigation rather than bypassing the guard.
 
 ## Force-push audit and trust boundary
 
-Only build-prebuilt-arm.yaml writes `rivpilot-staging`; only promote-release.yaml writes `rivpilot`.
+Only build-prebuilt-arm.yaml writes `rivpilot-staging`; only promote-release.yaml writes `rivpilot`
+and `rivpilot-builds`. The record branch is only ever fast-forwarded; protect it against force
+pushes and deletion with a ruleset that allows the workflow to fast-forward it.
 Both use a lease against the observed destination SHA (or absence on first publication). Promotion
-updates its branch and new tag atomically. No source branch or existing release tag is force-pushed.
+updates its branch, new tag and release record atomically. No source branch or existing release tag is force-pushed.
 Do not push generated branches by hand. Restrict who can modify workflows and repository settings;
 a manifest is an integrity check, not a signature against a malicious repository administrator.
 The authenticated build receipt prevents a self-authored manifest from impersonating a build.

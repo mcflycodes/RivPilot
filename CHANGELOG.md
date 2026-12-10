@@ -4,6 +4,13 @@ RivPilot release notes
 
 ## Unreleased
 
+- Show the promoted build number (`Build N`) on the comma four home screen and in Settings >
+  Software on the `rivpilot` channel, with the version string and short commit kept below it in
+  smaller text. Numbers come from an append-only release record written with each promotion;
+  promoted releases are titled `RivPilot Build N`. Display only: the version string and tag names
+  are unchanged, and staging candidates, source checkouts and earlier releases show the previous
+  display. See `docs/RELEASING.md`.
+
 - Add experimental combined speed control (`RivPilotCombinedSpeed`), **default OFF**.
   Enable deliberately while parked after supervised on-road validation. Missing, unreadable
   or corrupt parameters leave it OFF; existing explicit choices are preserved. When enabled
