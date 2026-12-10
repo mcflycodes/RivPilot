@@ -40,7 +40,7 @@ def source(tmp_path):
 def harness(tmp_path, source, monkeypatch):
   root = tmp_path / 'cache'
   calls = []
-  monkeypatch.setattr(p.shutil, 'disk_usage', lambda _: SimpleNamespace(free=100 * p.WORK_BUDGET))
+  monkeypatch.setattr(p.os, 'statvfs', lambda _: SimpleNamespace(f_bavail=50 * 1024 ** 3, f_blocks=100 * 1024 ** 3, f_frsize=1))
 
   def fetch(url, output, limit, allowed):
     p.check_offroad(allowed)
@@ -268,7 +268,10 @@ def test_visible_unknown_independent_of_model_request():
   assert not scope['model_map_unknown'](sm, True, True)
 
 
-def test_real_compiler_subprocess(tmp_path, source):
+def test_real_compiler_subprocess(tmp_path, source, monkeypatch):
+  # The tiny synthetic compiler run must also work on small free CI runners.
+  # Production reserve enforcement is exercised separately with filesystem stats.
+  monkeypatch.setattr(p.os, 'statvfs', lambda _: SimpleNamespace(f_bavail=20 * 1024 ** 3, f_blocks=40 * 1024 ** 3, f_frsize=1))
   work = tmp_path / 'work'
   work.mkdir()
   (work / 'bounds.json').write_text(json.dumps({'bounds': [.9, .9, 1.1, 1.1]}))
@@ -277,7 +280,7 @@ def test_real_compiler_subprocess(tmp_path, source):
   assert p.validate_database(output, NOW) == NOW - 3600
 
 
-@pytest.mark.parametrize('offroad,connected,age', [(False, True, 0), (True, False, 0), (True, True, p.MAX_POSITION_AGE + 1), (True, True, -1)])
+@pytest.mark.parametrize('offroad,connected,age', [(False, True, 0), (True, True, p.MAX_POSITION_AGE + 1), (True, True, -1)])
 def test_supervisor_requires_offroad_network_and_recent_fix(tmp_path, offroad, connected, age):
   from openpilot.sunnypilot.mapd.control_map_manager import Supervisor
   launched = []
@@ -286,7 +289,7 @@ def test_supervisor_requires_offroad_network_and_recent_fix(tmp_path, offroad, c
   assert launched == []
 
 
-def test_supervisor_cancels_process_group_on_ignition_and_network_loss(tmp_path):
+def test_supervisor_cancels_process_group_on_ignition_but_not_network_loss(tmp_path):
   from openpilot.sunnypilot.mapd.control_map_manager import Supervisor
   events = []
 
@@ -314,7 +317,8 @@ def test_supervisor_cancels_process_group_on_ignition_and_network_loss(tmp_path)
   assert events == ['start', 'group', 'kill', 'join']
   supervisor.tick(True, True, {'time': NOW}, NOW + 2)
   supervisor.tick(True, False, {'time': NOW}, NOW + 3)
-  assert events == ['start', 'group', 'kill', 'join'] * 2
+  assert events == ['start', 'group', 'kill', 'join', 'start']
+  assert supervisor.permission.is_set() and not supervisor.network.is_set()
 
 
 def test_region_cache_eviction_and_staging_cleanup(harness, monkeypatch):
@@ -330,7 +334,7 @@ def test_region_cache_eviction_and_staging_cleanup(harness, monkeypatch):
 
 
 def test_insufficient_space_prevents_network(harness, monkeypatch):
-  monkeypatch.setattr(p.shutil, 'disk_usage', lambda _: SimpleNamespace(free=0))
+  monkeypatch.setattr(p.os, 'statvfs', lambda _: SimpleNamespace(f_bavail=0, f_blocks=100, f_frsize=1))
   with pytest.raises(p.Unavailable, match='space'):
     harness.run()
   assert harness.calls == []
@@ -367,3 +371,212 @@ def test_crossing_extract_boundary_inside_cached_window_requests_new_region(harn
   assert p.provision(harness.root, LAT, 1.2, lambda: True, now=NOW + p.DAY, fetch=fetch, compile_map=harness.compile) == 'ready'
   assert any(entry['id'].startswith('right:') for entry in p.verified_entries(harness.root, NOW + p.DAY))
   assert sum(url.endswith('.osm.pbf') for url in harness.calls) == 2
+
+
+@pytest.mark.parametrize('total_gib', [40, 89])
+def test_deleter_floor_is_not_available_for_maps(harness, monkeypatch, total_gib):
+  gib = 1024 ** 3
+  floor = max(5 * gib, int(total_gib * gib * .1))
+  # Plenty for the old 7 GiB start rule on the 89 GiB device, but loggerd
+  # would delete logs as soon as the provisioner consumed its 10% reserve.
+  free = [floor + 32 * p.MIB]
+  monkeypatch.setattr(p.os, 'statvfs', lambda _: SimpleNamespace(f_bavail=free[0], f_blocks=total_gib * gib, f_frsize=1))
+  with pytest.raises(p.Unavailable, match='log_reserve'):
+    harness.run()
+  assert harness.calls == []
+  assert not (harness.root / 'attempt.json').exists()
+  free[0] += p.MIN_FREE + p.MAX_SOURCE + p.WORK_BUDGET
+  assert harness.run() == 'ready'
+
+
+def test_download_checks_log_reserve_before_writing(tmp_path, monkeypatch):
+  class Response:
+    url = p.INDEX_URL
+    headers = {}
+    def __enter__(self):
+      return self
+    def __exit__(self, *_):
+      pass
+    def read(self, _):
+      return b'x' * 20
+  monkeypatch.setattr(p, 'urlopen', lambda *_, **__: Response())
+  monkeypatch.setattr(p.os, 'statvfs', lambda _: SimpleNamespace(f_bavail=5 * 1024 ** 3, f_blocks=40 * 1024 ** 3, f_frsize=1))
+  with pytest.raises(p.Unavailable, match='log_reserve'):
+    p.download(p.INDEX_URL, tmp_path / 'download', 100, lambda: True)
+  assert (tmp_path / 'download').stat().st_size == 0
+
+
+@pytest.mark.parametrize('retain', [True, False])
+def test_large_source_removed_after_successful_compile(harness, monkeypatch, retain):
+  monkeypatch.setattr(p, 'RETAIN_SOURCE', p.MAX_SOURCE if retain else 1)
+  assert harness.run() == 'ready'
+  assert (harness.root / 'source.osm.pbf').exists() is retain
+  assert len(p.verified_entries(harness.root, NOW)) == 1
+
+
+def test_parked_edge_position_compiles_overlapping_window(harness):
+  harness.run()
+  entry, = p.verified_entries(harness.root, NOW)
+  near_edge = entry['bounds'][2] - .05
+  assert p.provision(harness.root, LAT, near_edge, lambda: True, now=NOW + p.RETRY_DELAY,
+                     fetch=harness.fetch, compile_map=harness.compile) == 'ready'
+  entries = p.verified_entries(harness.root, NOW + p.RETRY_DELAY)
+  assert len(entries) == 2
+  assert any(e['bounds'][0] + .125 <= near_edge <= e['bounds'][2] - .125 for e in entries)
+  assert sum(url.endswith('.osm.pbf') for url in harness.calls) == 1
+
+
+def test_checking_maps_only_without_verified_position_coverage(harness):
+  assert not p.covers_position(harness.root, {'lat': LAT, 'lon': LON}, NOW)
+  harness.run()
+  assert p.covers_position(harness.root, {'lat': LAT, 'lon': LON}, NOW)
+  assert not p.covers_position(harness.root, {'lat': 1.3, 'lon': 1.3}, NOW)  # rectangle alone is not coverage
+  assert not p.covers_position(harness.root, {'lat': LAT, 'lon': LON}, NOW + p.MAX_AGE)
+  assert not p.covers_position(harness.root, {}, NOW)
+
+
+def test_supervisor_cleans_killed_staging_without_network_fix_or_retry(tmp_path):
+  from openpilot.sunnypilot.mapd.control_map_manager import Supervisor
+  class Process:
+    pid = 123
+    def __init__(self, **_):
+      self.live = False
+    def start(self):
+      self.live = True
+    def is_alive(self):
+      return self.live
+    def kill(self):
+      self.live = False
+    def join(self):
+      pass
+  supervisor = Supervisor(tmp_path, factory=Process, kill_group=lambda *_: None)
+  supervisor.tick(True, True, {'time': NOW}, NOW)
+  work = tmp_path / 'work'
+  work.mkdir()
+  (work / 'partial').write_bytes(b'partial compile')
+  supervisor.tick(True, True, {'time': NOW}, NOW + 1)
+  assert work.exists()  # live worker owns it
+  supervisor.tick(False, True, {}, NOW + 2)
+  assert work.exists()  # never clean onroad
+  supervisor.last_attempt = NOW + 3
+  supervisor.tick(True, False, {}, NOW + 3)
+  assert not work.exists()  # SIGKILL skipped finally, cleanup does not require a retry
+
+
+def test_worker_cached_compile_survives_network_loss_and_writes_status(harness, monkeypatch):
+  import multiprocessing
+  from openpilot.common import params
+  from openpilot.selfdrive.selfdrived import alertmanager
+  from openpilot.sunnypilot.mapd import control_map_manager as manager
+  harness.run()
+  alerts = []
+  monkeypatch.setattr(manager.os, 'setsid', lambda: None)
+  monkeypatch.setattr(params, 'Params', lambda: SimpleNamespace(get_bool=lambda k: k == 'IsOffroad'))
+  monkeypatch.setattr(alertmanager, 'set_offroad_alert', lambda *args: alerts.append(args))
+  monkeypatch.setattr(manager.time, 'time', lambda: NOW + p.RETRY_DELAY)
+  monkeypatch.setattr(manager, 'compile_extract', lambda *args, cool: harness.compile(*args))
+  monkeypatch.setattr(manager, 'download', lambda *_: pytest.fail('cached compile must not need network'))
+  permission, network, cool = (multiprocessing.Event() for _ in range(3))
+  permission.set()
+  cool.set()
+  manager.worker(harness.root, {'lat': 1.5, 'lon': 1.5}, permission, network, cool)
+  assert p.read_json(harness.root / 'status.json')['status'] == 'ready'
+  assert alerts[-1][1] is False
+  assert len(p.verified_entries(harness.root, NOW + p.RETRY_DELAY)) == 2
+
+
+def test_expired_window_excluded_while_another_remains_fresh(harness, monkeypatch):
+  from tools.rivpilot.osm import lookup as lookup_module
+  harness.run()
+  p.provision(harness.root, 1.5, 1.5, lambda: True, now=NOW + p.RETRY_DELAY, fetch=harness.fetch, compile_map=harness.compile)
+  entries = p.verified_entries(harness.root, NOW + p.RETRY_DELAY)
+  paths = [e['path'] for e in entries]
+  wall = [NOW]
+  monkeypatch.setattr(mc.time, 'time', lambda: wall[0])
+  seen = []
+  real = lookup_module.lookup_across
+  def capture(maps, *args, **kwargs):
+    seen.append(list(maps))
+    return real(maps, *args, **kwargs)
+  monkeypatch.setattr(lookup_module, 'lookup_across', capture)
+  lookup = mc.open_lookup(paths, expirations={paths[0]: NOW + 10, paths[1]: NOW + 100})
+  sample = mc.GpsSample(LAT, LON, 90, 3, 1)
+  lookup(sample)
+  wall[0] += 10
+  lookup(sample)
+  assert len(seen[0]) == 2 and seen[1] == [seen[0][1]]
+  # PR #44 must also construct JunctionRoute only from this fresh set; this
+  # mixed-window case intentionally keeps the lookup alive after one expires.
+
+
+def test_compiler_pauses_hot_resumes_cool_and_reserves_remaining_growth(tmp_path, monkeypatch):
+  import signal
+  work = tmp_path / 'work'
+  work.mkdir()
+  signals = []
+  temperatures = iter([False, False, True])
+  polls = iter([None, None, None, 0, 0])
+  class Process:
+    returncode = 0
+    def __enter__(self):
+      return self
+    def __exit__(self, *_):
+      pass
+    def poll(self):
+      return next(polls)
+    def send_signal(self, sig):
+      signals.append(sig)
+  monkeypatch.setattr(p.subprocess, 'Popen', lambda *_, **__: Process())
+  monkeypatch.setattr(p.time, 'sleep', lambda _: None)
+  growth = []
+  monkeypatch.setattr(p, 'check_space', lambda _, remaining=0: growth.append(remaining))
+  p.compile_extract(tmp_path / 'source', work / 'output', work, lambda: True, cool=lambda: next(temperatures))
+  assert signals == [signal.SIGSTOP, signal.SIGCONT]
+  assert growth == [p.WORK_BUDGET] * 3
+
+
+@pytest.mark.parametrize('offroad', [True, False])
+def test_worker_missing_data_cannot_download_without_permission(tmp_path, monkeypatch, offroad):
+  import multiprocessing
+  from openpilot.common import params
+  from openpilot.selfdrive.selfdrived import alertmanager
+  from openpilot.sunnypilot.mapd import control_map_manager as manager
+  alerts = []
+  monkeypatch.setattr(manager.os, 'setsid', lambda: None)
+  monkeypatch.setattr(params, 'Params', lambda: SimpleNamespace(get_bool=lambda k: offroad if k == 'IsOffroad' else not offroad))
+  monkeypatch.setattr(alertmanager, 'set_offroad_alert', lambda *args: alerts.append(args))
+  monkeypatch.setattr(p, 'check_space', lambda *_: None)
+  monkeypatch.setattr(p, 'urlopen', lambda *_: pytest.fail('no network or offroad permission'))
+  permission, network, cool = (multiprocessing.Event() for _ in range(3))
+  permission.set()
+  cool.set()
+  manager.worker(tmp_path, {'lat': LAT, 'lon': LON}, permission, network, cool)
+  if offroad:
+    assert p.read_json(tmp_path / 'status.json')['status'] == 'onroad_or_state_unavailable'
+    assert alerts[-1][1] is True
+  else:
+    assert not (tmp_path / 'status.json').exists() and not alerts
+  assert not (tmp_path / 'catalog.json').exists()
+
+
+def test_compiler_aborts_before_spending_logger_reserve(tmp_path, monkeypatch):
+  work = tmp_path / 'work'
+  work.mkdir()
+  events = []
+  class Process:
+    returncode = None
+    def __enter__(self):
+      return self
+    def __exit__(self, *_):
+      pass
+    def poll(self):
+      return None
+    def kill(self):
+      events.append('kill')
+    def wait(self):
+      events.append('wait')
+  monkeypatch.setattr(p.subprocess, 'Popen', lambda *_, **__: Process())
+  monkeypatch.setattr(p.os, 'statvfs', lambda _: SimpleNamespace(f_bavail=11 * 1024 ** 3, f_blocks=100 * 1024 ** 3, f_frsize=1))
+  with pytest.raises(p.Unavailable, match='log_reserve'):
+    p.compile_extract(tmp_path / 'source', work / 'output', work, lambda: True)
+  assert events == ['kill', 'wait']

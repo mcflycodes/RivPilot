@@ -12,6 +12,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -32,10 +33,11 @@ REFRESH_AGE = 14 * DAY
 MAX_AGE = 30 * DAY
 MAX_POSITION_AGE = 7 * DAY
 MIB = 1024 * 1024
-MAX_SOURCE = 2048 * MIB
-MAX_DATABASE = 2048 * MIB
-CACHE_BUDGET = 4096 * MIB
-WORK_BUDGET = 6144 * MIB
+MAX_SOURCE = 1024 * MIB
+RETAIN_SOURCE = 512 * MIB
+MAX_DATABASE = 512 * MIB
+CACHE_BUDGET = 1024 * MIB
+WORK_BUDGET = 2048 * MIB
 MIN_FREE = 1024 * MIB
 MAX_REGIONS = 3
 RETRY_DELAY = 6 * 3600
@@ -79,6 +81,31 @@ def fsync_dir(path: Path) -> None:
 def check_offroad(allowed: Callable[[], bool]) -> None:
   if not allowed():
     raise Unavailable('onroad_or_state_unavailable')
+
+
+def check_space(path: Path, growth: int = 0) -> None:
+  # Match loggerd/deleter.py's two floors using available (not root-reserved)
+  # blocks. Reserve the entire attempt's growth before writing: reacting only
+  # at the deleter floor is too late and would sacrifice drive logs.
+  stats = os.statvfs(path)
+  floor = max(5 * 1024 ** 3, math.ceil(stats.f_blocks * stats.f_frsize * .10))
+  if stats.f_bavail * stats.f_frsize < floor + MIN_FREE + growth:
+    raise Unavailable('insufficient_space_above_log_reserve')
+
+
+def covers_position(root: Path, position: dict, now: float) -> bool:
+  from tools.rivpilot.osm.lookup import CELL, E7
+  try:
+    lat, lon = position['lat'], position['lon']
+    if not all(math.isfinite(x) for x in (lat, lon)):
+      return False
+    for entry in verified_entries(root, now):
+      with ControlMap(entry['path']) as controls:
+        if controls.in_extract(math.floor(lon * E7 / CELL), math.floor(lat * E7 / CELL)):
+          return True
+  except (KeyError, TypeError, ValueError, OSError, sqlite3.Error):
+    pass
+  return False
 
 
 def digest(path: Path, algorithm: str = 'sha256') -> str:
@@ -216,13 +243,15 @@ def download(url: str, output: Path, limit: int, allowed: Callable[[], bool]) ->
       size += len(chunk)
       if size > limit:
         raise Unavailable('download_size_budget')
+      check_space(output.parent, len(chunk))
       f.write(chunk)
     f.flush()
     os.fsync(f.fileno())
   check_offroad(allowed)
 
 
-def compile_extract(source: Path, output: Path, work: Path, allowed: Callable[[], bool]) -> None:
+def compile_extract(source: Path, output: Path, work: Path, allowed: Callable[[], bool],
+                    *, cool: Callable[[], bool] = lambda: True) -> None:
   """Bound disk, memory, CPU and elapsed time; cancellation kills the compiler as well."""
   env = dict(os.environ, TMPDIR=str(work))
   # Prebuilt releases ship the pinned ARM wheel here; source installs use their venv.
@@ -232,11 +261,16 @@ def compile_extract(source: Path, output: Path, work: Path, allowed: Callable[[]
   check_offroad(allowed)
   with subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
     started = time.monotonic()
+    paused = False
     try:
       while process.poll() is None:
         check_offroad(allowed)
         size = sum(p.stat().st_size for p in work.rglob('*') if p.is_file())
-        if size > WORK_BUDGET or shutil.disk_usage(work).free < MIN_FREE or time.monotonic() - started > 7200:
+        check_space(work, max(0, WORK_BUDGET - size))
+        if paused == cool():
+          paused = not paused
+          process.send_signal(signal.SIGSTOP if paused else signal.SIGCONT)
+        if size > WORK_BUDGET or time.monotonic() - started > 7200:
           raise Unavailable('compile_resource_budget')
         time.sleep(.25)
       if process.returncode:
@@ -266,12 +300,13 @@ def provision(root: Path, lat: float, lon: float, allowed: Callable[[], bool], *
     selected = None
   for entry in entries:
     west, south, east, north = entry['bounds']
-    if (entry['id'].split(':', 1)[0] == selected and west <= lon <= east and south <= lat <= north
+    if (entry['id'].split(':', 1)[0] == selected and west + .125 <= lon <= east - .125 and south + .125 <= lat <= north - .125
         and now - entry['source_time'] < REFRESH_AGE):
       return 'ready'
   retry = read_json(root / 'attempt.json').get('after', 0)
   if now < retry:
     return 'waiting_retry'
+  check_space(root, MAX_SOURCE + WORK_BUDGET + 16 * MIB)
   atomic_json(root / 'attempt.json', {'after': now + RETRY_DELAY}, allowed)
   keep = {e['sha256'] + '.sqlite3' for e in read_json(root / 'catalog.json').get('regions', []) if isinstance(e, dict) and isinstance(e.get('sha256'), str)}
   for orphan in root.glob('*.sqlite3'):
@@ -283,8 +318,7 @@ def provision(root: Path, lat: float, lon: float, allowed: Callable[[], bool], *
   shutil.rmtree(work, ignore_errors=True)
   work.mkdir()
   try:
-    if shutil.disk_usage(root).free < WORK_BUDGET + MIN_FREE:
-      raise Unavailable('insufficient_space')
+    check_space(root, MAX_SOURCE + WORK_BUDGET + 16 * MIB)
     index_path = root / 'index.json'
     if not index_path.exists() or now - index_path.stat().st_mtime > 7 * DAY:
       fetch(INDEX_URL, work / 'index.json', 8 * MIB, allowed)
@@ -327,6 +361,9 @@ def provision(root: Path, lat: float, lon: float, allowed: Callable[[], bool], *
     output = work / 'controls.sqlite3'
     compile_map(source, output, work, allowed)
     timestamp = validate_database(output, now)
+    check_offroad(allowed)
+    if source.stat().st_size > RETAIN_SOURCE:
+      source.unlink()
     atomic_json(root / 'source.json', {'url': url, 'md5': checksum.lower(), 'source_time': timestamp}, allowed)
     sha = digest(output)
     entry = {'id': key, 'bounds': bounds, 'sha256': sha, 'schema': SCHEMA_VERSION, 'junction_version': JUNCTION_VERSION,

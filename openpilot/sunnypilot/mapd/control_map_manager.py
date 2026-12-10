@@ -1,22 +1,25 @@
 """Provision control maps while parked; collect only the latest usable GPS fix.
 
-The supervisor stays responsive while the worker downloads/compiles. Ignition,
-stale deviceState or metered connectivity clears permission and kills the whole
-worker process group. No region is published by an onroad planner.
+The supervisor stays responsive while the worker downloads/compiles. Ignition or
+stale deviceState clears permission and kills the whole worker process group. No region is published by an onroad planner.
 """
 from __future__ import annotations
 
 import contextlib
 import multiprocessing
 import os
+import shutil
 import signal
 import time
+from functools import partial
 from pathlib import Path
 
-from tools.rivpilot.osm.provisioning import MAX_POSITION_AGE, RETRY_DELAY, ROOT, Unavailable, atomic_json, provision, read_json
+from tools.rivpilot.osm.provisioning import (
+  MAX_POSITION_AGE, RETRY_DELAY, ROOT, Unavailable, atomic_json, compile_extract, covers_position, download, provision, read_json,
+)
 
 
-def worker(root: Path, position: dict, permission) -> None:
+def worker(root: Path, position: dict, permission, network, cool) -> None:
   os.setsid()
   from openpilot.common.params import Params
   from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
@@ -25,8 +28,12 @@ def worker(root: Path, position: dict, permission) -> None:
   def allowed() -> bool:
     return permission.is_set() and params.get_bool('IsOffroad') and not params.get_bool('IsOnroad')
 
+  def fetch(url, output, limit, _allowed):
+    download(url, output, limit, lambda: allowed() and network.is_set())
+
   try:
-    status = provision(root, position['lat'], position['lon'], allowed)
+    status = provision(root, position['lat'], position['lon'], allowed, fetch=fetch,
+                       compile_map=partial(compile_extract, cool=cool.is_set))
   except Exception as exc:
     # Do not log source URLs, coordinates or downloaded content.
     status = str(exc) if isinstance(exc, Unavailable) else type(exc).__name__
@@ -36,18 +43,22 @@ def worker(root: Path, position: dict, permission) -> None:
 
 
 class Supervisor:
-  """A fresh offroad/network decision is required on every supervisor tick."""
+  """Offroad permission is separate from download connectivity and compiler temperature."""
   def __init__(self, root: Path, *, event=None, factory=None, kill_group=os.killpg):
     self.root = root
     self.permission = event if event is not None else multiprocessing.Event()
+    self.network = multiprocessing.Event()
+    self.cool = multiprocessing.Event()
     self.factory = factory if factory is not None else multiprocessing.Process
     self.kill_group = kill_group
     self.process = None
     self.last_attempt = -float('inf')
     self.last_offroad = False
 
-  def tick(self, offroad: bool, connected: bool, position: dict, now: float) -> None:
-    allowed = offroad and connected
+  def tick(self, offroad: bool, connected: bool, position: dict, now: float, *, cool: bool = True) -> None:
+    self.network.set() if connected else self.network.clear()
+    self.cool.set() if cool else self.cool.clear()
+    allowed = offroad
     if allowed:
       self.permission.set()
     else:
@@ -65,10 +76,14 @@ class Supervisor:
     if self.process is not None and not self.process.is_alive():
       self.process.join()
       self.process = None
+    if offroad and self.process is None:
+      # SIGKILL cannot run provision()'s finally. Recover even without GPS,
+      # connectivity or an eligible retry; never remove an active worker's files.
+      shutil.rmtree(self.root / 'work', ignore_errors=True)
     recent = isinstance(position.get('time'), (int, float)) and 0 <= now - position['time'] <= MAX_POSITION_AGE
     if allowed and recent and self.process is None and now - self.last_attempt >= RETRY_DELAY:
       self.last_attempt = now
-      self.process = self.factory(target=worker, args=(self.root, position, self.permission), daemon=True)
+      self.process = self.factory(target=worker, args=(self.root, position, self.permission, self.network, self.cool), daemon=True)
       self.process.start()
 
 
@@ -100,8 +115,9 @@ def main() -> None:
                and params.get_bool('IsOffroad') and not params.get_bool('IsOnroad'))
     connected = not sm['deviceState'].networkMetered and sm['deviceState'].networkType != 'none'
     if offroad and not supervisor.last_offroad:
-      set_offroad_alert('Offroad_ControlMapUnknown', True, 'Checking maps; connect to unmetered internet while parked.')
-    supervisor.tick(offroad, connected, position, now)
+      set_offroad_alert('Offroad_ControlMapUnknown', not covers_position(ROOT, position, now),
+                        'Checking maps; connect to unmetered internet while parked.')
+    supervisor.tick(offroad, connected, position, now, cool=sm['deviceState'].thermalStatus in ('green', 'yellow'))
 
 
 if __name__ == '__main__':

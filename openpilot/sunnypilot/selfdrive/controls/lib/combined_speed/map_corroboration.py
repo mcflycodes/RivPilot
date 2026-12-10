@@ -144,6 +144,9 @@ def open_lookup(paths: Iterable[Path], *, expirations: dict[Path, float] | None 
     fresh = [m for m, expiry in zip(maps, expires, strict=True) if 0 < expiry - wall_time <= 30 * 86400 or expiry == math.inf]
     if not fresh:
       return Evidence(MapEvidence.UNKNOWN, mono_time=sample.mono_time, status="map_expired")
+    # PR #44 integration: construct JunctionRoute(m) only for this per-lookup
+    # fresh set, never once for all maps at open time. Expired windows must not
+    # supply junction evidence when another window remains fresh.
     result = lookup_across(fresh, sample.lat, sample.lon, sample.bearing_deg, sample.speed, lookahead_m=horizon)
     evidence = classify(result, horizon)
     return replace(evidence, mono_time=sample.mono_time)
