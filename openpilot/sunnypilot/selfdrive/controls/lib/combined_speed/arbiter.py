@@ -53,6 +53,7 @@ Decision, in priority order:
   4. Once admitted, braking is retained across map/road/forecast changes. Only one second of affirmative valid
      nonbraking reset evidence above HANDBACK_MIN_SPEED, or a full second of fresh junction clearance with
      no relevant lead, strict stop or sustained braking, or the confirmed standstill release, hands back.
+     The guard may expedite a nonbraking reset with fresh clearance, but never vetoes braking admission.
 Invalid sources never authorize departure or acceleration. Available braking candidates are retained; only true hard requests bypass map gating and easing.
 """
 from __future__ import annotations
@@ -83,6 +84,9 @@ RELEASE_RESET_FRAMES = 6  # a new soft stop may revoke a driver release only aft
 RELEASE_EXPIRE_FRAMES = 40  # 2 s: a release the model has not accepted (no hand-back) lapses; a fresh press is needed
 MODEL_MIN_DWELL_FRAMES = 40  # 2 s: no flapping around a threshold
 CLEAR_DROP_FRAMES = 10  # 0.5 s (one lookup period) of definite clear drops an admitted ask while moving
+# --- bounded explanation (build 4): braking authority is never expired ------------------------------------------
+DEVELOPING_STOP_FRAMES = 200  # 10 s, one plan horizon: developing uncertainty becomes alertable; braking is never expired
+DEVELOPING_TAIL_ACCEL = -0.1  # m/s^2: the plan's tail is still losing speed
 # --- mapped controls at a standstill -----------------------------------------------------------------------------------
 SIGN_KINDS = frozenset({"stop", "all_way_stop"})  # R6: never proceed on its own
 LIGHT_KINDS = frozenset({"signal", "signalized_crossing", "flashing", "ramp_meter", "level_crossing", "emergency", "other_signal"})  # R5
@@ -118,6 +122,23 @@ class Hold(Enum):
   LIGHT = "light"  # a mapped light: the model's go releases it
 
 
+class Backing(Enum):
+  """What backs the model's authority this frame. The first six are credible: evidence that the truck should be slower
+  than its target. REQUEST and RETAINED are not reasons (modelControls/asking/reason none are never reasons)."""
+  NONE = "none"  # the model is not in
+  HARD = "hard"  # collision warning or hard braking request
+  STANDSTILL = "standstill"
+  STRICT_STOP = "strict_stop"  # shouldStop, a plan reaching a standstill, or a kinematic stop within the plan distance
+  CONTROL = "control"  # a mapped signal, stop or crossing ahead
+  LEAD = "lead"  # a lead explains the request
+  DEVELOPING = "developing"  # the plan drops by the slowing amount and its tail is still falling; bounded to one horizon
+  REQUEST = "request"  # an ask or ambiguous braking with none of the above
+  RETAINED = "retained"  # no current request the gate honours
+
+
+CREDIBLE = frozenset({Backing.HARD, Backing.STANDSTILL, Backing.STRICT_STOP, Backing.CONTROL, Backing.LEAD, Backing.DEVELOPING})
+
+
 @dataclass(frozen=True, slots=True)
 class ArbiterInputs:
   v_ego: float
@@ -147,6 +168,8 @@ class ArbiterInputs:
   motorway: bool = False  # confident current-road match; links and unknown classes use P4
   junction_clear: bool = False  # complete fresh primary/trunk/secondary priority corridor
   lead_stopped_close: bool = False  # radar lead present, stopped, within a car length or two
+  guard_recover: bool = False  # expedite nonbraking handback only
+  guard_clearance: bool = False  # current-frame positive clearance; never latched
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +183,12 @@ class ArbiterOutput:
   hold: Hold = Hold.NONE  # what kind of stop is being held, while standing
   hold_stop: bool = False  # keep the stop candidate until the appropriate confirmed go (only once actually stopped)
   stop_braking: bool = False  # strict/mapped/confirmed braking: start the bounded brake ramp at <= 0
+  backing: Backing = Backing.NONE  # what backs the model's authority this frame
+  guard_refused: bool = False  # the guard expedited a cleared, nonbraking handback this frame
+
+  @property
+  def credible(self) -> bool:
+    return self.backing in CREDIBLE
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +238,12 @@ def model_ask(inputs: ArbiterInputs) -> Ask:
   return Ask(hard=hard, fcw=inputs.fcw, stop_ahead=stop_ahead, slowing=slowing, braking=braking, model_stop=inputs.model_should_stop)
 
 
+def ambiguous_stop_bound(inputs: ArbiterInputs) -> bool:
+  """A negative action whose plan does not demonstrably settle at a lower positive speed: a possible stop."""
+  return (inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
+          and inputs.model_accel < 0 and not inputs.plan_settled)
+
+
 def stop_bound(inputs: ArbiterInputs) -> bool:
   """Admit stops and ambiguous braking; only a demonstrably settled slowdown may be filtered.
 
@@ -216,8 +251,13 @@ def stop_bound(inputs: ArbiterInputs) -> bool:
   and weak early braking therefore count as possible stops, without entry confirmation.
   Degraded inputs retain the existing fail-safe candidate/authority handling.
   """
-  return strict_stop_bound(inputs) or (inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
-                                     and inputs.model_accel < 0 and not inputs.plan_settled)
+  return strict_stop_bound(inputs) or ambiguous_stop_bound(inputs)
+
+
+def developing_stop(inputs: ArbiterInputs, ask: Ask) -> bool:
+  """The plan drops by the slowing-ask amount and its tail is still losing speed: a stop may lie beyond the horizon.
+  After DEVELOPING_STOP_FRAMES the guard must announce uncertainty; braking authority is never expired."""
+  return ask.slowing and inputs.plan_end_accel < DEVELOPING_TAIL_ACCEL
 
 
 def strict_stop_bound(inputs: ArbiterInputs) -> bool:
@@ -263,6 +303,21 @@ def reset_evidence(inputs: ArbiterInputs) -> bool:
           and not inputs.lead_reason and inputs.map_evidence is not MapEvidence.CONTROL_AHEAD
           and inputs.plan_tail_min >= inputs.plan_v_start - tolerance
           and abs(inputs.plan_end_accel) <= .1 and inputs.plan_tail_max - inputs.plan_tail_min <= .25)
+
+
+def backing_of(inputs: ArbiterInputs) -> Backing:
+  """What would back the model's authority on these inputs, statelessly (Autospeed, where the model is always in, and
+  the replay). The arbiter's own classification also bounds a developing stop to one horizon."""
+  if not inputs.long_active:
+    return Backing.NONE
+  ask = model_ask(inputs)
+  standstill_like = inputs.standstill or inputs.v_ego <= CREEP_V
+  stopping = stop_bound(inputs)
+  allowed = map_allows(inputs.map_evidence) or stopping
+  if inputs.motorway and inputs.map_evidence is not MapEvidence.CONTROL_AHEAD and not strict_stop_bound(inputs):
+    allowed = False  # the motorway gate's sustained-brake exception is stateful; the arbiter's own classification has it
+  return SpeedArbiter._classify(inputs, ask, standstill_like, strict_stop_bound(inputs), developing_stop(inputs, ask),
+                                (ask.any or stopping) and allowed)
 
 
 def map_allows(evidence: MapEvidence) -> bool:
@@ -315,6 +370,9 @@ class SpeedArbiter:
     self.motorway_brake_frames = 0
     self.motorway_moderate_frames = 0
     self.stopped_latched = False  # the truck has actually stopped (standstill or below STOPPED_V) since it last crept above CREEP_V
+    self.backing = Backing.NONE
+    self.guard_handed_back = False  # retain baseline authority until its ordinary reset completes
+    self.developing_frames = 0  # frames a developing stop has backed the model without strict evidence
 
   def reset(self) -> None:
     """Openpilot is not controlling the speed: start from cruise next time it is."""
@@ -324,6 +382,12 @@ class SpeedArbiter:
     if not inputs.long_active:
       self.reset()
       return ArbiterOutput(False, Reason.NONE, hard=False, go=False, asking=False, suppressed=False)
+    # An expedited handback is provisional until the ordinary one-second reset.
+    # Re-evaluate retained authority every frame: lost proof or ANY new braking
+    # must not face a fresh admission gate that the original retention avoided.
+    if self.guard_handed_back:
+      self.model_controls_speed = True
+      self.guard_handed_back = False
 
     driver_go = inputs.driver_go and not self.driver_go_prev
     self.driver_go_prev = inputs.driver_go
@@ -442,6 +506,7 @@ class SpeedArbiter:
     reset = reset_evidence(inputs) or junction_release
     if not reset and not (self.reset_confirmed and action_only_preference(inputs)):
       self.reset_confirmed = False
+    strict = strict_stop_bound(inputs)
     stopping = stop_bound(inputs) and not self.reset_confirmed and not junction_release
     allowed = map_allows(inputs.map_evidence) or stopping
     # W limits NEW admissions only. Existing braking authority survives every road/map transition.
@@ -453,9 +518,18 @@ class SpeedArbiter:
     if junction_release:
       allowed = False
     request = (ask.any or stopping) and (ask.hard or not self.reset_confirmed)
-    unmapped_stop = inputs.map_evidence in (MapEvidence.CLEAR, MapEvidence.EXCLUDED) and strict_stop_bound(inputs) and allowed
+    unmapped_stop = inputs.map_evidence in (MapEvidence.CLEAR, MapEvidence.EXCLUDED) and strict and allowed
     reason = Reason.UNMAPPED_STOP if unmapped_stop and not ask.hard else (
       Reason.STOP_AHEAD if stopping and not ask.any else ask.reason)
+    # What would back the model's authority this frame, credible or not (the request classification is the same
+    # whether it is in or not, so the guard's refusal is judged on the same evidence as retention).
+    developing = developing_stop(inputs, ask) and self.developing_frames < DEVELOPING_STOP_FRAMES
+    backing = self._classify(inputs, ask, standstill_like, strict, developing, request and allowed)
+    # A watchdog cannot veto ANY brake, including a weak new request. Clearance is
+    # rechecked on this frame, not inherited from the previous guard output.
+    guard_refused = (inputs.guard_recover and inputs.guard_clearance and reset
+                     and inputs.model_accel >= 0. and not request and not sustained_brake
+                     and inputs.v_ego >= HANDBACK_MIN_SPEED and not standstill_like and self.control.hold is Hold.NONE)
 
     if self.model_controls_speed:
       self.dwell_frames += 1
@@ -472,7 +546,9 @@ class SpeedArbiter:
       # strict stops and sustained braking always veto junction release; the existing stop-release latch remains the standstill exception.
       quiet = self.clear_frames >= EXIT_CLEAR_FRAMES and inputs.v_ego >= HANDBACK_MIN_SPEED
       released = go and inputs.model_accel >= 0
-      if not ask.hard and (released or quiet):
+      self.developing_frames = self.developing_frames + 1 if developing_stop(inputs, ask) else 0
+      if not ask.hard and (released or quiet or guard_refused):
+        self.guard_handed_back = guard_refused and not quiet and not released
         self.departing = released
         self.model_controls_speed = False
         self.reset_confirmed = quiet and not junction_release  # map permission must not become a sticky model-only reset
@@ -494,15 +570,35 @@ class SpeedArbiter:
           self._enter(ask.reason)
       else:
         self.enter_frames = 0
+      if not self.model_controls_speed:
+        self.developing_frames = 0 if strict or not developing_stop(inputs, ask) else self.developing_frames
 
     if go and not self.model_controls_speed:
       self.departing = True
 
+    self.backing = backing if self.model_controls_speed else Backing.NONE
     suppressed = request and not ask.hard and not allowed and not standstill_like and not self.model_controls_speed
     return ArbiterOutput(self.model_controls_speed, self.reason, hard=ask.hard, go=go, asking=request, suppressed=suppressed,
                          hold=self.control.hold, hold_stop=hold_stop,
-                         stop_braking=self.model_controls_speed and (strict_stop_bound(inputs) or (inputs.motorway and sustained_brake)
-                                                                    or inputs.map_evidence is MapEvidence.CONTROL_AHEAD))
+                         stop_braking=self.model_controls_speed and (strict or (inputs.motorway and sustained_brake)
+                                                                    or inputs.map_evidence is MapEvidence.CONTROL_AHEAD),
+                         backing=self.backing, guard_refused=guard_refused and not self.model_controls_speed)
+
+  @staticmethod
+  def _classify(inputs: ArbiterInputs, ask: Ask, standstill_like: bool, strict: bool, developing: bool, honoured: bool) -> Backing:
+    if ask.hard:
+      return Backing.HARD
+    if standstill_like:
+      return Backing.STANDSTILL
+    if strict:
+      return Backing.STRICT_STOP
+    if inputs.map_evidence is MapEvidence.CONTROL_AHEAD:
+      return Backing.CONTROL
+    if inputs.lead_reason:
+      return Backing.LEAD
+    if developing:
+      return Backing.DEVELOPING
+    return Backing.REQUEST if honoured else Backing.RETAINED
 
   def _enter(self, reason: Reason) -> None:
     self.model_controls_speed = True

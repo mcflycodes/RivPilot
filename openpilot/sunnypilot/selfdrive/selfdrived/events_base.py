@@ -63,6 +63,7 @@ class Alert:
 
     self.creation_delay = creation_delay
 
+    self.sound_episode: str | None = None
     self.alert_type = ""
     self.event_type: str | None = None
 
@@ -135,6 +136,8 @@ class EventsBase:
 
           if DT_CTRL * (self.event_counters[e] + 1) >= alert.creation_delay:
             alert.alert_type = f"{self.get_event_name(e)}/{et}"
+            if alert.sound_episode is not None:
+              alert.alert_type += f"/episode/{alert.sound_episode}"
             alert.event_type = et
             ret.append(alert)
     return ret

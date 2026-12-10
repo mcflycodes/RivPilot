@@ -140,7 +140,17 @@ class Soundd(QuietMode):
       cloudlog.warning(f"soundd stream over/underflow: {status}")
     data_out[:frames, 0] = self.get_sound_data(frames)
 
-  def update_alert(self, new_alert):
+  def update_alert(self, new_alert, episode=None):
+    if episode is not None:
+      if episode == getattr(self, 'speed_guard_sound_episode', None):
+        # Keep an ongoing single shot, but never restart it after preemption.
+        if self.current_alert != new_alert:
+          new_alert = AudibleAlert.none
+      else:
+        self.speed_guard_sound_episode = episode
+        # A new episode must sound even if the last selected alert used prompt.
+        self.current_alert = AudibleAlert.none
+        self.current_sound_frame = 0
     current_alert_played_once = self.current_alert == AudibleAlert.none or self.current_sound_frame >= len(self.loaded_sounds[self.current_alert])
     # let looping sounds finish the current loop instead of cutting off mid tone
     if new_alert == AudibleAlert.none and self.current_alert != AudibleAlert.none and sound_list[self.current_alert][1] is None:
@@ -161,7 +171,9 @@ class Soundd(QuietMode):
   def get_audible_alert(self, sm):
     if sm.updated['selfdriveState']:
       new_alert = sm['selfdriveState'].alertSound.raw
-      self.update_alert(new_alert)
+      alert_type = sm['selfdriveState'].alertType
+      episode = alert_type if alert_type.startswith('speedBelowTarget/warning/episode/') else None
+      self.update_alert(new_alert, episode)
     elif check_selfdrive_timeout_alert(sm):
       self.update_alert(AudibleAlert.warningImmediateSystem)
       self.selfdrive_timeout_alert = True
