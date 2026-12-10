@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -593,39 +594,52 @@ def test_files_left_in_the_scratch_directories_fail_the_gate(tmp_path: Path) -> 
 # --------------------------------------------------------------------------- offroad flip during every phase
 
 
-@pytest.mark.parametrize("flip", ["compile:compile", "probe:detector", "probe:dmonitoring", "standalone:detector", "baseline:driving", "treatment:detector"])
-def test_offroad_flip_during_phase_aborts_before_next_launch(tmp_path: Path, flip: str) -> None:
+@pytest.mark.parametrize("when,flip", [("work", "compile:compile")] + [
+  (when, flip) for when in ("launch", "work")
+  for flip in ("probe:detector", "probe:dmonitoring", "standalone:detector", "baseline:driving", "treatment:detector")
+])
+def test_offroad_flip_during_phase_aborts_before_next_launch(tmp_path: Path, when: str, flip: str,
+                                                           record_property: Callable[[str, float], None]) -> None:
   _write_params(tmp_path / "params")
   log_path = tmp_path / "launch.log"
   piddir = tmp_path / "pids"
   piddir.mkdir()
+  flip_time = tmp_path / "flip.time"
   sleep_s = 1.5
   cfg = _config(tmp_path, env={"FAKE_WORKER_LOG": str(log_path), "FAKE_WORKER_PIDDIR": str(piddir), "FAKE_WORKER_SLEEP": str(sleep_s),
-                               "FAKE_WORKER_FLIP_AT": flip}, phase_seconds=sleep_s)
-  phase, role = flip.split(":")
+                               "FAKE_WORKER_FLIP_AT": f"{when}:{flip}", "FAKE_WORKER_FLIP_TIME": str(flip_time)}, phase_seconds=sleep_s)
+  phase = flip.split(":", maxsplit=1)[0]
+  workers_dir = cfg.work_root / "workers"
   if phase == "compile":
     cfg.pkl_path.unlink()
     cfg.onnx_path.write_bytes(b"onnx")
     cfg.compiler_script = _fake_compiler(tmp_path, [
       f"pathlib.Path({str(piddir / 'compile.pid')!r}).write_text(str(os.getpid()))",
+      f"pathlib.Path({str(flip_time)!r}).write_text(str(time.monotonic()))",
       f"pathlib.Path({str(cfg.offroad_param)!r}).write_bytes(b'0')",
       f"time.sleep({sleep_s})",
       "pathlib.Path(sys.argv[2]).write_bytes(b'z' * 2048)",
     ])
-  t0 = time.monotonic()
   with pytest.raises(odb.BenchmarkAborted) as info:
     odb.run_parked_benchmark(cfg, log=lambda _m: None)
-  elapsed = time.monotonic() - t0
+  elapsed = time.monotonic() - float(flip_time.read_text())
+  record_property("flip_to_teardown_s", elapsed)
   assert info.value.exit_code == odb.EXIT_ABORTED_OFFROAD
   order = ["probe", "standalone", "baseline", "treatment"]
-  completed_before = order.index(phase) if phase in order else 0  # phases that ran to completion before the flip
-  per_phase = sleep_s + odb.BARRIER_LEAD_S + 0.5  # work + barrier lead + process start-up
-  assert elapsed < completed_before * per_phase + 1.0, f"abort took {elapsed:.1f}s; watchdog did not cut the phase short"
   launches = log_path.read_text().split("\n") if log_path.exists() else []
   later = order[order.index(phase) + 1 :] if phase in order else order
   assert not any(line.startswith(p + " ") for line in launches for p in later), launches
   assert _wait_gone(_pids(piddir), 2.0) == []  # every launched child is gone
   assert info.value.result is not None and info.value.result["children_exited"] is True
+  if when == "launch":
+    assert not (workers_dir / f"{phase}.start").exists(), f"released {phase} after a launch-time offroad flip"
+  # The fakes publish these artifacts only after a full work interval.
+  completed = sorted(path.name for path in workers_dir.glob(f"{phase}-*.json"))
+  if phase == "compile" and cfg.pkl_path.exists():
+    completed.append(cfg.pkl_path.name)
+  assert not completed, f"watchdog did not cut {flip} short: {completed} were written"
+  # Budget three times the old 1 s slack for the flip through teardown alone.
+  assert elapsed < 3.0, f"{flip}: abort and teardown took {elapsed:.2f}s after the flip"
 
 
 def test_offroad_flip_between_phases_is_caught_immediately_before_launch(tmp_path: Path) -> None:
