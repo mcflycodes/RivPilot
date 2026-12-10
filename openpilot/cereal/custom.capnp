@@ -498,6 +498,7 @@ struct OnroadEventSP @0xda96579883444c35 {
     laneChangePaused @39;
     laneChangePausedTakeControl @40;
     laneChangeDataUnavailable @41;
+    rivianLateralUnavailable @42;
   }
 }
 
