@@ -23,7 +23,7 @@ from openpilot.sunnypilot.selfdrive.selfdrived import events
 
 
 class TestLossHoldNotification(unittest.TestCase):
-  def rig(self, limit=65., selection=30.):
+  def rig(self, limit=65., selection=80.):
     r = MessageRig("setUp")
     r.setUp()
     self.addCleanup(r.doCleanups)
@@ -64,7 +64,7 @@ class TestLossHoldNotification(unittest.TestCase):
         qualified = value > 0. and r.now - since >= 2.
         if previous - target > 1e-8:
           self.assertTrue(qualified, (seed, r.now, value, previous, target))
-          self.assertAlmostEqual(target, min(85., value * 1.15) * MPH)
+          self.assertAlmostEqual(target, min(r.set_speed, 85., value * 1.15) * MPH)
         if not qualified:
           self.assertLessEqual(target, previous + 1e-8)
         candidate, previous = value, target
@@ -107,7 +107,7 @@ class TestLossHoldNotification(unittest.TestCase):
     self.assertAlmostEqual(r.drive(DT_MDL, 50)[1], 10.)
     r.planner.scc.vision.output_v_target = 255.
     self.assertAlmostEqual(r.drive(DT_MDL, 50, 29.)[1], 29.)
-    self.assertIsNone(r.planner.fresh_limit.last_target)
+    self.assertIsNotNone(r.planner.fresh_limit.last_target)
 
   def test_shortened_hold_mutation_is_detected(self):
     r = self.rig()
@@ -168,7 +168,7 @@ class TestLossHoldNotification(unittest.TestCase):
       r.mapd_publishing = True
       for _ in range(40):
         self.assertAlmostEqual(self.step(r)[0], 74.75)
-      self.assertAlmostEqual(self.step(r)[0], min(85., new_limit * 1.15))
+      self.assertAlmostEqual(self.step(r)[0], min(r.set_speed, 85., new_limit * 1.15))
       r.doCleanups()
 
   def test_warning_shadow_never_emits_real_loss_alert(self):
@@ -185,7 +185,7 @@ class TestLossHoldNotification(unittest.TestCase):
     for _ in range(80):
       self.step(r)
     self.assertAlmostEqual(r.drive(DT_MDL, 50, 31.)[1], 31.)
-    self.assertIsNone(r.planner.fresh_limit.last_target)
+    self.assertIsNotNone(r.planner.fresh_limit.last_target)
     self.assertEqual(sum(self.step(r)[1] for _ in range(100)), 0)
     r.mapd_publishing = True
     for _ in range(100):
@@ -298,9 +298,9 @@ class TestLossHoldNotification(unittest.TestCase):
       planner.update(sm)
       self.assertTrue(planner.combined_active)
       self.assertFalse(planner.model_controls_speed)
-      self.assertEqual(planner.source, LongitudinalPlanSource.cruise)
+      self.assertEqual(planner.source, LongitudinalPlanSource.speedLimitAssist)
       self.assertEqual(planner.mpc.source, Source.cruise)
-      self.assertAlmostEqual(cruise.call_args.args[0], held)
+      self.assertAlmostEqual(cruise.call_args.args[0], 30 * MPH, places=5)
       self.assertAlmostEqual(planner.fresh_limit.last_target, held)
 
       sm['modelV2'].action.desiredAcceleration = -3.
@@ -310,7 +310,7 @@ class TestLossHoldNotification(unittest.TestCase):
       self.assertFalse(planner.model_switch_blending)
       self.assertEqual(planner.mpc.source, Source.e2e)
       self.assertAlmostEqual(planner.output_a_target, -3.)
-      self.assertAlmostEqual(cruise.call_args.args[0], held)
+      self.assertAlmostEqual(cruise.call_args.args[0], 30 * MPH, places=5)
       self.assertAlmostEqual(planner.fresh_limit.last_target, held)
 
   def test_loss_chime_reuses_single_play_low_sound(self):
@@ -364,16 +364,16 @@ class TestLossHoldNotification(unittest.TestCase):
       self.assertIsNone(r.planner.fresh_limit.last_target)
       r.sm['carState'].vEgoCluster = 65 * MPH
       for _ in range(100):
-        self.assertAlmostEqual(r.drive(DT_MDL, 64)[1], 65.)
+        self.assertAlmostEqual(r.drive(DT_MDL, 64)[1], 80.)
       # Do not track subsequent ego speed while waiting for data.
       r.sm['carState'].vEgoCluster = 45 * MPH
-      self.assertAlmostEqual(r.drive(DT_MDL, 45)[1], 65.)
+      self.assertAlmostEqual(r.drive(DT_MDL, 45)[1], 80.)
       r.tick()
       self.assertEqual(r.planner.update_targets(r.sm, 45 * MPH, 0., 0.)[0], 0.)
       if finish == 'fresh':
         r.mapd_publishing = True
         for _ in range(40):
-          self.assertAlmostEqual(r.drive(DT_MDL, 45)[1], 65.)
+          self.assertAlmostEqual(r.drive(DT_MDL, 45)[1], 80.)
         self.assertAlmostEqual(r.drive(DT_MDL, 45)[1], 74.75)
       else:
         self.assertAlmostEqual(r.drive(DT_MDL, 45, 31.)[1], 31.)

@@ -144,8 +144,9 @@ class SpeedLimitAssist:
     # Fallback
     return V_CRUISE_UNSET
 
-  # TODO-SP: SLA's own output_a_target for planner
   def get_a_target_from_control(self) -> float:
+    if self.rivpilot_supported:
+      return max(LIMIT_MIN_ACC, min(LIMIT_MAX_ACC, self.acceleration_solutions[self.state]()))
     return self.a_ego
 
   def update_params(self) -> None:

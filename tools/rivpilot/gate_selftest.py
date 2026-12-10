@@ -389,8 +389,8 @@ def revert_sla_rivian(tree):
 
 
 def revert_sla_rearm(tree):
-  """A qualified post-action candidate must re-arm; upstream has no such rule."""
-  edit(tree, LIMIT_FRESHNESS, "      self.rearmed = True\n", "      self.rearmed = False\n")
+  """A qualified map limit may replace the retained cap, within the selected ceiling."""
+  edit(tree, LIMIT_FRESHNESS, "      if self.may_raise and self.deadline is None:\n", "      if False:  # injected: never release a retained cap\n")
 
 
 def reintroduce_read_stat_race(tree):
@@ -451,7 +451,7 @@ CASES = [
    "interrupted"),
   ("lost patch (sla-rivian reverted)", "upstream", revert_sla_rivian, "now passes"),
   ("lost patch fails the patch tests too", "patches", revert_sla_rivian, "required patch test failed"),
-  # a patch no upstream test contradicts (sla-rearm): the upstream gate still passes with it gone,
+  # a patch no upstream test contradicts (qualified map replacement): the upstream gate still passes with it gone,
   # so only the fork's own test can catch it
   ("lost patch that no upstream test notices", "patches", revert_sla_rearm, "required patch test failed"),
   ("read/stat race back in the bridge", "patches", reintroduce_read_stat_race, "required patch test failed"),

@@ -16,7 +16,7 @@ from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_ADAPT_ACC
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy, OffsetType
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_safety import bounded_param, finite  # device-patch sla-safety
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.limit_freshness import message_is_live, solution_is_unexpired  # device-patch sla-safety
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.limit_freshness import HOLD, message_is_live, solution_is_unexpired  # device-patch sla-safety
 
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
 
@@ -57,7 +57,7 @@ class SpeedLimitResolver:
 
     self.is_metric = self.params.get_bool("IsMetric")
     self.offset_type = bounded_param(self.params, "SpeedLimitOffsetType", 0, 2, 0)  # device-patch sla-safety
-    self.offset_value = bounded_param(self.params, "SpeedLimitValueOffset", 0, 30, 0)  # device-patch sla-safety
+    self.offset_value = bounded_param(self.params, "SpeedLimitValueOffset", -30, 30, 0)  # device-patch sla-safety
 
     self.speed_limit = 0.
     self.speed_limit_last = 0.
@@ -66,7 +66,7 @@ class SpeedLimitResolver:
     self.speed_limit_offset = 0.
 
   def update_speed_limit_states(self) -> None:
-    self.speed_limit_final = self.speed_limit + self.speed_limit_offset
+    self.speed_limit_final = max(0., self.speed_limit + self.speed_limit_offset)
 
     if self.speed_limit > 0.:
       self.speed_limit_last = self.speed_limit
@@ -85,15 +85,15 @@ class SpeedLimitResolver:
       self.policy = bounded_param(self.params, "SpeedLimitPolicy", 0, 4, 4)  # device-patch sla-safety
       self.is_metric = self.params.get_bool("IsMetric")
       self.offset_type = bounded_param(self.params, "SpeedLimitOffsetType", 0, 2, 0)  # device-patch sla-safety
-      self.offset_value = bounded_param(self.params, "SpeedLimitValueOffset", 0, 30, 0)  # device-patch sla-safety
+      self.offset_value = bounded_param(self.params, "SpeedLimitValueOffset", -30, 30, 0)  # device-patch sla-safety
 
-  def _get_speed_limit_offset(self) -> float:
+  def _get_speed_limit_offset(self, speed_limit=None) -> float:
     if self.offset_type == OffsetType.off:
       return 0
     elif self.offset_type == OffsetType.fixed:
       return float(self.offset_value * (CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS))
     elif self.offset_type == OffsetType.percentage:
-      return float(self.offset_value * 0.01 * self.speed_limit)
+      return float(self.offset_value * 0.01 * (self.speed_limit if speed_limit is None else speed_limit))
     else:
       raise NotImplementedError("Offset not supported")
 
@@ -137,12 +137,12 @@ class SpeedLimitResolver:
     self.limit_solutions[SpeedLimitSource.map] = speed_limit
     self.distance_solutions[SpeedLimitSource.map] = 0.
 
-    # FIXME-SP: this is not working as expected
-    if 0. < next_speed_limit < self.v_ego:
-      adapt_time = (next_speed_limit - self.v_ego) / LIMIT_ADAPT_ACC
-      adapt_distance = self.v_ego * adapt_time + 0.5 * LIMIT_ADAPT_ACC * adapt_time ** 2
-
-      if distance_to_speed_limit_ahead <= adapt_distance:
+    # Anticipate only a lower sign, using the offset target and enough distance to
+    # qualify it before braking must start. Never authorize an increase before its sign.
+    ahead_target = max(0., next_speed_limit + self._get_speed_limit_offset(next_speed_limit))
+    if 0. < next_speed_limit < speed_limit and ahead_target < self.v_ego:
+      braking_distance = max(0., (ahead_target ** 2 - self.v_ego ** 2) / (2. * LIMIT_ADAPT_ACC))
+      if distance_to_speed_limit_ahead <= braking_distance + self.v_ego * HOLD:
         self.limit_solutions[SpeedLimitSource.map] = next_speed_limit
         self.distance_solutions[SpeedLimitSource.map] = distance_to_speed_limit_ahead
 

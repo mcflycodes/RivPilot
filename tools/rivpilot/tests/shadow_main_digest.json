@@ -1,21 +1,22 @@
 {
-  "base": "67d86cb4d7fa8892c36603b72d3bd879d3d0b28a",
+  "base": "2335943d9d65e7e9e8afcf8625773f3e92b58b71",
   "traces": {
     "off": {
       "frames": 4093,
-      "sha256": "f914ea7cb52d61801a5b3da72d89d58287eb11e8b516bd6f04978a3b7e520528"
+      "sha256": "dc5e30ec367958ee6f86c2ce0aba2ad589a25f4301d14e6e85fbd4b9c1f5a6db"
     },
     "information": {
       "frames": 4093,
-      "sha256": "f914ea7cb52d61801a5b3da72d89d58287eb11e8b516bd6f04978a3b7e520528"
+      "sha256": "dc5e30ec367958ee6f86c2ce0aba2ad589a25f4301d14e6e85fbd4b9c1f5a6db"
     },
     "warning": {
       "frames": 4093,
-      "sha256": "f914ea7cb52d61801a5b3da72d89d58287eb11e8b516bd6f04978a3b7e520528"
+      "sha256": "dc5e30ec367958ee6f86c2ce0aba2ad589a25f4301d14e6e85fbd4b9c1f5a6db"
     },
     "assist": {
       "frames": 4093,
-      "sha256": "6213d79449c47a17e9ca2c7368fc07a4331fb3c4ca2be96af583287a7d131c09"
+      "sha256": "a9f93186953ab0ce62476a1155d88c2e5b606e7e9c334e79948de17a0bcaf72a"
     }
-  }
+  },
+  "contract": "build4 selection ceiling; validated by independent input oracle"
 }

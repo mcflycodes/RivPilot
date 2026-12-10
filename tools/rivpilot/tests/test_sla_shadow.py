@@ -29,7 +29,7 @@ class TestShadow(unittest.TestCase):
 
   def test_differential_pinned_main_targets(self):
     baseline = json.loads((HERE / "shadow_main_digest.json").read_text())
-    self.assertEqual(baseline["base"], "67d86cb4d7fa8892c36603b72d3bd879d3d0b28a")
+    self.assertEqual(baseline["base"], "2335943d9d65e7e9e8afcf8625773f3e92b58b71")
     for mode in Mode:
       frames, _samples = trace(mode)
       with self.subTest(mode=mode):
@@ -51,7 +51,7 @@ class TestShadow(unittest.TestCase):
     r.sm["liveMapDataSP"].speedLimit = 45 * MPH
     r.drive(DT_MDL, 50, 60., engaged=False)
     r.drive(DT_MDL, 50)
-    self.assertEqual(r.planner.sla_shadow_sample["intent"], "engagementIgnored")
+    self.assertEqual(r.planner.sla_shadow_sample["intent"], "engagementCeiling")
     r.drive(1., 50)
     self.assertLess(r.planner.sla_shadow_sample["holdProgress"], 2.)
     self.assertEqual(r.planner.sla_shadow_sample["candidateSource"], 2)
@@ -84,29 +84,29 @@ class TestShadow(unittest.TestCase):
     message = custom.LongitudinalPlanSP.new_message()
     shadow.publish(r.planner, message.speedLimit.assist)
     with custom.LongitudinalPlanSP.from_bytes(message.to_bytes()) as wire:
-      self.assertEqual(wire.speedLimit.assist.shadow.version, 1)
+      self.assertEqual(wire.speedLimit.assist.shadow.version, 2)
       self.assertAlmostEqual(wire.speedLimit.assist.shadow.vTarget / MPH, 51.75, places=4)
       self.assertTrue(wire.speedLimit.assist.shadow.lossCap)
     r.drive(DT_MDL, 50, 59.)
-    self.assertTrue(r.planner.sla_shadow_sample["manualLock"])
-    self.assertEqual(r.planner.sla_shadow_sample["intent"], "buttonOverride")
+    self.assertFalse(r.planner.sla_shadow_sample["manualLock"])
+    self.assertEqual(r.planner.sla_shadow_sample["intent"], "selectionCeiling")
     r.drive(STEP, 50)
-    self.assertTrue(r.planner.sla_shadow_sample["manualLock"])
-    self.assertEqual(r.planner.sla_shadow_sample["intent"], "buttonOverride")
+    self.assertFalse(r.planner.sla_shadow_sample["manualLock"])
+    self.assertEqual(r.planner.sla_shadow_sample["intent"], "none")
     r.sm["carState"].buttonEvents = [SimpleNamespace(type=speed_limit_assist.ButtonType.decelCruise, pressed=True)]
     r.drive(DT_MDL, 50)
-    self.assertEqual(r.planner.sla_shadow_sample["intent"], "buttonOverride")
+    self.assertEqual(r.planner.sla_shadow_sample["intent"], "selectionCeiling")
     r.sm["carState"].buttonEvents = [SimpleNamespace(type=speed_limit_assist.ButtonType.resumeCruise, pressed=False)]
     r.drive(DT_MDL, 50)
-    self.assertTrue(r.planner.sla_shadow_sample["manualLock"])
-    self.assertEqual(r.planner.sla_shadow_sample["intent"], "buttonOverride")
+    self.assertFalse(r.planner.sla_shadow_sample["manualLock"])
+    self.assertEqual(r.planner.sla_shadow_sample["intent"], "resumeCeiling")
     r.sm["carState"].buttonEvents = []
     r.drive(DT_MDL, 50, engaged=False)
     self.assertFalse(r.planner.sla_shadow_sample["manualLock"] or r.planner.sla_shadow_sample["lossCap"])
     r.drive(DT_MDL, 50)
     r.sm["carState"].buttonEvents = [SimpleNamespace(type=speed_limit_assist.ButtonType.resumeCruise, pressed=False)]
     r.drive(DT_MDL, 50, 70.)
-    self.assertEqual(r.planner.sla_shadow_sample["intent"], "resumeIgnored")
+    self.assertEqual(r.planner.sla_shadow_sample["intent"], "resumeCeiling")
     self.assertFalse(r.planner.sla_shadow_sample["manualLock"])
     r.sm["carState"].buttonEvents = []
     r.sla.params.put("SpeedLimitPolicy", int(Policy.combined))
@@ -173,7 +173,7 @@ class TestShadow(unittest.TestCase):
         pm = mock.Mock()
         r.planner.publish_longitudinal_plan_sp(r.sm, pm)
         wire = pm.send.call_args.args[1].longitudinalPlanSP.speedLimit.assist.shadow
-        self.assertEqual(wire.version, 1)
+        self.assertEqual(wire.version, 2)
         self.assertTrue(wire.valid)
         self.assertEqual(r.planner.sla_shadow.sla.frame, r.sla.frame)
         self.assertAlmostEqual(wire.vTarget, r.planner.sla_shadow_sample["vTarget"], places=4)
@@ -224,7 +224,7 @@ class TestShadow(unittest.TestCase):
     r.planner.scc.vision = SimpleNamespace(output_v_target=20 * MPH, output_a_target=0.)
     self.assertAlmostEqual(r.drive(DT_MDL, 50)[1], 20.)
     sample = r.planner.sla_shadow_sample
-    self.assertAlmostEqual(sample["slaTarget"] / MPH, 85.)
+    self.assertAlmostEqual(sample["slaTarget"] / MPH, 68.)
     self.assertAlmostEqual(sample["vTarget"] / MPH, 20.)
     self.assertAlmostEqual(r.planner.scc.vision.output_v_target / MPH, 20.)
     # A broken telemetry-only arbitration input is contained, with the actual target intact.
@@ -298,7 +298,7 @@ class TestShadow(unittest.TestCase):
         self.assertEqual(r.planner.sla_shadow_sample["faultReason"], "resyncing")
         r.drive(STEP, 50)
         self.assertTrue(r.planner.sla_shadow_sample["valid"])
-        self.assertAlmostEqual(r.planner.sla_shadow_sample["vTarget"] / MPH, min(85, limit * 1.15))
+        self.assertAlmostEqual(r.planner.sla_shadow_sample["vTarget"] / MPH, min(r.set_speed, 85, limit * 1.15))
         r.doCleanups()
 
   def test_reengagement_resync_framewise(self):
@@ -382,17 +382,10 @@ class TestShadow(unittest.TestCase):
     with mock.patch.object(r.planner, "update_targets", side_effect=lambda sm, v, a, _cruise: update(sm, v, a, 0.)):
       r.drive(STEP, 50)
     self.assertFalse(r.planner.sla_shadow_sample["valid"])
-    r.drive(DT_MDL, 50, 30.)  # Manual action before convergence cannot borrow pre-reset history.
-    r.drive(STEP, 50)
-    self.assertFalse(r.planner.sla_shadow_sample["valid"])
-    self.assertEqual(r.planner.sla_shadow_sample["faultReason"], "resyncing")
-    r.drive(DT_MDL, 50, engaged=False)
-    for _ in range(35):
-      r.drive(DT_MDL, 50)
-      self.assertFalse(r.planner.sla_shadow_sample["valid"])
+    r.drive(DT_MDL, 50, 30.)  # Ceiling changes do not discard already-qualified map history.
     r.drive(STEP, 50)
     self.assertTrue(r.planner.sla_shadow_sample["valid"])
-    self.assertAlmostEqual(r.planner.sla_shadow_sample["vTarget"] / MPH, 85.)
+    self.assertAlmostEqual(r.planner.sla_shadow_sample["vTarget"] / MPH, 30.)
     with mock.patch.object(r.planner.resolver, "update", side_effect=RuntimeError("again")):
       r.drive(DT_MDL, 50)
     r.drive(STEP, 50, engaged=False)
@@ -428,8 +421,8 @@ class TestShadow(unittest.TestCase):
 
   def test_schema_append_only_and_old_log_absence(self):
     schema = custom.LongitudinalPlanSP.SpeedLimit.Assist.schema
-    fields = ("state", "enabled", "active", "vTarget", "aTarget", "shadow", "heldTarget")
-    self.assertEqual({name: f.proto.ordinal.explicit for name, f in schema.fields.items()}, dict(zip(fields, range(7), strict=True)))
+    fields = ("state", "enabled", "active", "vTarget", "aTarget", "shadow", "heldTarget", "effectiveTargetValid", "appliedLimit", "stale")
+    self.assertEqual({name: f.proto.ordinal.explicit for name, f in schema.fields.items()}, dict(zip(fields, range(10), strict=True)))
     names = ("version", "valid", "supported", "vTarget", "fresh", "solutionExpiryMonoTime", "graceDeadlineMonoTime", "mayRaise", "appliedLimit",
              "appliedSource", "lossGrace", "lossCap", "cappedValue", "manualLock", "intent", "candidateLimit",
              "candidateSource", "holdProgress", "fault", "state", "slaTarget", "faultReason")
