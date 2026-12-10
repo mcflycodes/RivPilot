@@ -148,7 +148,8 @@ def lead_delta_line(d: dict) -> str:
             + f"{_fmt(base.get('max_speed_divergence_mph'))} mph")
     h = d.get("history") or {}
     if h:
-      out += f"; plants apart by up to {_fmt(h.get('max_position_m'))} m / {_fmt(h.get('max_speed_mph'))} mph over the judged span"
+      out += (f"; plants apart by up to {_fmt(h.get('max_position_m'))} m / {_fmt(h.get('max_speed_mph'))} mph over the window frames before "
+              + "the scene bound" + (f", comparable until log t {h.get('comparable_until_t')}" if h.get("comparable_until_t") is not None else ""))
   else:
     out += "; recorded geometry"
   if d.get("coverage"):
@@ -238,7 +239,10 @@ def lead_invariant_section(runs: dict[tuple[str, str], dict]) -> list[str]:
     L.append(f"| {route} | {cfg} | {m['run'].get('mode')} | {inv['lead_frames']} | {inv['active_lead_frames']} | {inv['checked_frames']} | "
              + f"{inv['violations']} | {inv['clipped_at_accel_min']} | {inv['status']} | {worst_s} |")
   L.append("")
-  L.append(f"Tolerance {om.LEAD_INVARIANT_TOL} m/s^2. The code audit of every path that sets the published aTarget is in the notes.")
+  L.append(f"Tolerance {om.LEAD_INVARIANT_TOL} m/s^2 above max(lead MPC candidate, ACCEL_MIN {om.ACCEL_MIN_CLIP}); frames with an invalid solve are "
+           + "inconclusive. The rule covers the PUBLISHED PLANNER OUTPUT only: the commanded acceleration downstream (LongControl's PID "
+           + "integral, its stopping ramp from the previous command, the car port's drag feedforward) can differ from aTarget; the code audit "
+           + "in the notes lists those paths.")
   return L
 
 

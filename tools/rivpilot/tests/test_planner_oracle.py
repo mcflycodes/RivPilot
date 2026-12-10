@@ -369,6 +369,23 @@ def test_partial_lead_evidence_is_inconclusive_and_a_seen_regression_still_fails
   lead = om.compute(nan_tail, baseline=base, run=run)["lead"]
   assert lead["matched"] == 0 and lead["status"] == om.INCONCLUSIVE and "closest-approach tail" in lead["deltas"][0]["result"]
   assert "flagged without finite range or speed" in lead["deltas"][0]["result"]
+  # a second, well-measured lead never stands in for the compared lead's missing geometry: leadOne's range is NaN through
+  # the encounter except one closing observation, leadTwo is valid and not closing -> inconclusive, not a pass
+  two_leads = _lead_rows()
+  for r in two_leads:
+    t = float(r["t"])
+    if 5. <= t < 15.:
+      r["lead2"], r["lead2_d"], r["lead2_v"] = "True", 120., 60. / om.MPH
+      if abs(t - 10.) > 1e-6:
+        r["lead_d"] = float("nan")
+  assert om.lead_observed(two_leads[120]) == "unevaluable" and om.lead_observed(two_leads[200]) == "closing"
+  lead = om.compute(two_leads, baseline=base, run=run)["lead"]
+  assert lead["matched"] == 0 and lead["status"] == om.INCONCLUSIVE, lead["deltas"]
+  assert "flagged without finite range or speed" in lead["deltas"][0]["result"]
+  # the encounter compared is the baseline's radar track: a closing lead on another track is not the same encounter
+  swapped = _lead_rows(lead_key="lead2")
+  lead = om.compute(swapped, baseline=base, run=run)["lead"]
+  assert lead["matched"] == 0 and lead["status"] == om.INCONCLUSIVE and "another radar track" in lead["deltas"][0]["result"]
   # partial evidence with a regression on the frames present still fails: a closer gap before the lead vanished
   worse = _lead_rows()
   for r in worse:
@@ -974,6 +991,29 @@ def test_native_provenance_binds_to_the_source_tree_not_only_head(tmp_path):
   (root / "tools/rivpilot/replay/oracle_metrics.py").write_text("E = 2\n")  # the evaluator: not replay identity
   evaluator_only = ns.source_identity(root, paths, roots)
   assert evaluator_only["tree_hash"] == before["tree_hash"] and evaluator_only["evaluator_hash"] != before["evaluator_hash"]
+  # relative imports resolve against the importing package, recursively: a dependency reached only through
+  # `from .dep import ...` (and `from ..pkg import ...`) is identity too
+  (root / "tools/rivpilot/osm").mkdir()
+  (root / "tools/rivpilot/osm/__init__.py").write_text("")
+  (root / "tools/rivpilot/osm/build.py").write_text("from .dep import X\nfrom . import region\nfrom ..sim import plant\n")
+  (root / "tools/rivpilot/osm/dep.py").write_text("from .deeper import Y\nX = 1\n")
+  (root / "tools/rivpilot/osm/deeper.py").write_text("Y = 1\n")
+  (root / "tools/rivpilot/osm/region.py").write_text("R = 1\n")
+  (root / "tools/rivpilot/replay/oracle_metrics.py").write_text("E = 1\n")
+  (root / "tools/rivpilot/replay/x.py").write_text("from tools.rivpilot.osm import build\n")
+  subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+  subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "rel"], check=True)
+  files = ns.identity_files(root, paths, roots)
+  for dep in ("tools/rivpilot/osm/dep.py", "tools/rivpilot/osm/deeper.py", "tools/rivpilot/osm/region.py", "tools/rivpilot/osm/__init__.py",
+              "tools/rivpilot/sim/plant.py"):
+    assert dep in files, (dep, files)
+  rel_before = ns.source_identity(root, paths, roots)
+  assert rel_before["clean"]
+  (root / "tools/rivpilot/osm/deeper.py").write_text("Y = 2\n")  # reached only through two relative imports
+  rel_after = ns.source_identity(root, paths, roots)
+  assert not rel_after["clean"] and rel_after["tree_hash"] != rel_before["tree_hash"] and not ns.verify(out, rel_after)["eligible"]
+  for dep in ("tools/rivpilot/osm/region.py", "tools/rivpilot/osm/junction_build.py", "tools/rivpilot/osm/junctions.py", "tools/rivpilot/osm/lookup.py"):
+    assert dep in ns.identity_files(), dep  # the real tree: osm/build.py's relative imports
 
 
 def test_fidelity_reference_is_bound_to_the_same_solver_code_and_config(tmp_path):
@@ -1223,18 +1263,37 @@ def test_lead_invariant_and_evaluation_identity(tmp_path):
   inv = om.lead_invariant(rows)
   assert inv["status"] == om.FAIL and inv["violations"] == 1 and inv["worst"][0]["excess"] == pytest.approx(0.7, abs=1e-3)
   assert om.compute(rows, run=_good_run())["acceptance"]["overall"] == om.FAIL
-  rows[150]["a_mpc"] = -3.6  # under the ACCEL_MIN clip: raised by the clip, counted apart, not a violation
+  # the ACCEL_MIN floor: a candidate under it may only be raised to the floor; any excess above the floor is a violation
+  rows[150]["a_mpc"], rows[150]["a_target"] = -3.6, 1.0  # the round-5 repro: a_mpc under the clip, aTarget +1.0
   inv = om.lead_invariant(rows)
-  assert inv["status"] == om.PASS and inv["clipped_at_accel_min"] == 1
+  assert inv["status"] == om.FAIL and inv["violations"] == 1 and inv["clipped_at_accel_min"] == 0
+  assert inv["worst"][0]["floor"] == pytest.approx(-3.5) and inv["worst"][0]["excess"] == pytest.approx(4.5, abs=1e-3)
+  rows[150]["a_target"] = -0.8  # still above the floor
+  assert om.lead_invariant(rows)["status"] == om.FAIL
+  rows[150]["a_target"] = -3.5  # on the floor: a real clip, counted apart, not a violation
+  inv = om.lead_invariant(rows)
+  assert inv["status"] == om.PASS and inv["clipped_at_accel_min"] == 1 and inv["violations"] == 0
+  rows[150]["a_target"] = -3.6  # under the floor as well: no clip, no violation
+  inv = om.lead_invariant(rows)
+  assert inv["status"] == om.PASS and inv["clipped_at_accel_min"] == 0
+  rows[150]["a_mpc"], rows[150]["a_target"] = 0.5, -0.8
+  rows[151]["mpc_valid"] = "False"  # an invalid solve: the planner swapped the candidate for 0, nothing to judge there
+  inv = om.lead_invariant(rows)
+  assert inv["status"] == om.INCONCLUSIVE and inv["invalid_solve_frames"] == 1 and "invalid" in inv["status_reason"]
+  assert om.compute(rows, run=_good_run())["acceptance"]["overall"] != om.PASS
+  rows[151]["mpc_valid"] = "True"
+  assert om.lead_invariant(rows)["status"] == om.PASS and "published" in om.lead_invariant(rows)["scope"]
   rows[150]["a_mpc"] = float("nan")
   assert om.lead_invariant(rows)["status"] == om.INCONCLUSIVE
   assert om.lead_invariant(om.synthetic_rows(seconds=5., contract_mph=60., speed_mph=[(0., 60.)]))["status"] == om.INCONCLUSIVE
-  # frames from other replay code than the evaluator's checkout are a re-evaluation: eligible only with a verified reuse record
+  # frames from other replay code than the evaluator's checkout are a re-evaluation: never eligible, and no record in the
+  # run can restore eligibility (there is no verifier for reuse)
   foreign = {**_good_run(), "native_solver": {**_good_run()["native_solver"], "source_identity": _identity(commit="abc", tree_hash="OTHER")}}
   m = om.compute(_lead_rows(), run=foreign)
   assert m["run"]["evaluation"]["reevaluated"] and not m["acceptance"]["evidence"]["eligible"]
   assert "not inherited" in m["acceptance"]["reasons"]["evidence"]
-  assert om.compute(_lead_rows(), run={**foreign, "reuse": {"verified": True, "proof": "tree hashes equal"}})["acceptance"]["evidence"]["eligible"]
+  claimed = om.compute(_lead_rows(), run={**foreign, "reuse": {"verified": True, "proof": "tree hashes equal"}})["acceptance"]
+  assert not claimed["evidence"]["eligible"] and claimed["overall"] != om.PASS
   own = om.compute(_lead_rows(), run=_good_run())
   assert not own["run"]["evaluation"]["reevaluated"] and own["run"]["evaluation"]["evaluator_hash"] == om.evaluator_hash()
   # the report derives the identities from the records and flags a replay identity that is not its checkout's
@@ -1255,6 +1314,7 @@ def test_lead_invariant_and_evaluation_identity(tmp_path):
                               "history": {"max_position_m": 46.4, "max_speed_mph": 7.7}})
   assert "divergence at onset 0.40 m / 0.10 mph, maximum over the window 6.80 m / 1.80 mph" in line and "headway 1.50 s" in line
   assert "baseline scene diverged, its maximum 46.0 m" in line and "plants apart by up to 46.4 m" in line
+  assert "over the window frames before the scene bound" in line and "over the judged span" not in line
 
 
 def test_report_tracking_stretches_come_from_the_frames():
@@ -1279,3 +1339,31 @@ def test_metrics_on_rows_alone():
   rows = om.synthetic_rows(seconds=60., contract_mph=60., speed_mph=[(0., 60.5)])
   t = om.compute(rows)["tracking"]
   assert t["within_band_fraction"] == 1.0 and t["mean_mph"] == pytest.approx(-0.5, abs=0.01)  # error is contract - speed
+
+
+def test_long_control_command_can_differ_from_the_published_a_target():
+  """Documents what the structural lead invariant does not cover: downstream of the published aTarget, LongControl's
+  stopping state ramps from its previous command (not from aTarget), and its PID adds an integral correction."""
+  from opendbc.car import structs
+  from opendbc.car.rivian.interface import CarInterface
+  from opendbc.car.rivian.values import CAR
+  from openpilot.common.realtime import DT_CTRL
+  from openpilot.selfdrive.controls.lib.longcontrol import LongControl, LongCtrlState
+  cp = CarInterface.get_non_essential_params(CAR.RIVIAN_R1)
+  long = LongControl(cp, structs.CarParamsSP())
+  cs = structs.CarState()
+  cs.vEgo, cs.aEgo = 5., 0.
+  limits = [-3.5, 2.0]
+  # pid state: the command follows aTarget as feedforward plus the integral of the tracking error
+  cmd = [long.update(True, cs, 0.5, False, limits) for _ in range(50)]
+  assert long.long_control_state == LongCtrlState.pid and cmd[0] == pytest.approx(0.5, abs=0.01)  # feedforward + one step of integral
+  assert cmd[-1] > cmd[0] and cmd[-1] > 0.5  # the integral (aEgo stays 0) raised the command above aTarget
+  # stopping state: the command starts from the previous command and ramps down at 1 m/s^2 per second, whatever aTarget is
+  previous = cmd[-1]
+  stop_cmd = long.update(True, cs, -1.5, True, limits)
+  assert long.long_control_state == LongCtrlState.stopping
+  assert stop_cmd == pytest.approx(min(previous, 0.) - 1.0 * DT_CTRL, abs=1e-9) and stop_cmd != pytest.approx(-1.5)
+  for _ in range(500):
+    stop_cmd = long.update(True, cs, -1.5, True, limits)
+  assert stop_cmd == pytest.approx(cp.stopAccel, abs=0.02)  # settles on the car's stopAccel, not on aTarget
+  assert cp.stopAccel == pytest.approx(-0.2)

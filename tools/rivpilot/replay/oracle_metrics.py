@@ -615,11 +615,15 @@ def stops(rows: list[dict], controls: list[dict] | None) -> dict:
           "status": status, "status_reason": reason}
 
 
-def closing_lead(row: dict) -> tuple[float, float] | None:
-  """(gap, lead speed) of the closing radar lead with the smaller time to collision, over leadOne and leadTwo."""
+LEAD_KEYS = (("lead", "lead_d", "lead_v"), ("lead2", "lead2_d", "lead2_v"))
+
+
+def closing_lead_source(row: dict) -> tuple[str, float, float] | None:
+  """(source key, gap, lead speed) of the closing radar lead with the smaller time to collision, over leadOne and
+  leadTwo."""
   v = _f(row["v_ego"])
   best = None
-  for present, gap_key, v_key in (("lead", "lead_d", "lead_v"), ("lead2", "lead2_d", "lead2_v")):
+  for present, gap_key, v_key in LEAD_KEYS:
     if not _bool(row.get(present, False)):
       continue
     gap, lead_v = _f(row.get(gap_key)), _f(row.get(v_key))
@@ -627,24 +631,31 @@ def closing_lead(row: dict) -> tuple[float, float] | None:
       continue
     ttc = gap / (v - lead_v)
     if best is None or ttc < best[0]:
-      best = (ttc, gap, lead_v)
+      best = (ttc, present, gap, lead_v)
+  return None if best is None else (best[1], best[2], best[3])
+
+
+def closing_lead(row: dict) -> tuple[float, float] | None:
+  """(gap, lead speed) of the closing radar lead with the smaller time to collision, over leadOne and leadTwo."""
+  best = closing_lead_source(row)
   return None if best is None else (best[1], best[2])
 
 
 def lead_observed(row: dict) -> str:
-  """What the frame holds about a lead: "closing" (evaluable and closing), "observed" (a lead with finite range and
-  speed that is not closing), "unevaluable" (a lead flagged without finite range or speed: no geometry to judge) or
-  "none"."""
-  if closing_lead(row) is not None:
-    return "closing"
-  flagged = evaluable = False
-  for present, gap_key, v_key in (("lead", "lead_d", "lead_v"), ("lead2", "lead2_d", "lead2_v")):
+  """What the frame holds about its leads: "unevaluable" when any flagged lead lacks finite, non-negative range or
+  finite speed (a second, well-measured lead never stands in for the one with no geometry), else "closing" (an
+  evaluable lead within LEAD_MAX_GAP_M is closing), "observed" (every flagged lead has geometry, none closing) or
+  "none" (no lead flagged)."""
+  flagged = False
+  for present, gap_key, v_key in LEAD_KEYS:
     if _bool(row.get(present, False)):
       flagged = True
       gap, lead_v = _f(row.get(gap_key)), _f(row.get(v_key))
-      if _finite(gap) and _finite(lead_v) and 0. <= gap <= LEAD_MAX_GAP_M:
-        evaluable = True
-  return "observed" if evaluable else ("unevaluable" if flagged else "none")
+      if not (_finite(gap) and _finite(lead_v) and gap >= 0.):
+        return "unevaluable"
+  if not flagged:
+    return "none"
+  return "closing" if closing_lead(row) is not None else "observed"
 
 
 def scene_valid(row: dict, mode: str = "open") -> bool | None:
@@ -726,14 +737,14 @@ def lead_episodes(rows: list[dict], mode: str = "open") -> list[dict]:
     t0 = _f(window[0]["t"])
     profile = []
     for r in window:
-      lead = closing_lead(r)
-      gap, lead_v = lead if lead is not None else (None, None)
+      lead = closing_lead_source(r)
+      source, gap, lead_v = lead if lead is not None else (None, None, None)
       v = _f(r["v_ego"])
       drift, dv = _drift(r), _speed_drift_mph(r)
-      profile.append([round(_f(r["t"]), 2), round(gap, 2) if gap is not None else None,
+      profile.append([_f(r["t"]), round(gap, 2) if gap is not None else None,
                       round(gap / (v - lead_v), 2) if gap is not None and v - lead_v > 1e-6 else None,
                       round(_f(r["a_target"]), 3), round(drift, 2) if drift is not None else None, round(dv, 2) if dv is not None else None,
-                      round(gap / v, 2) if gap is not None and v > 1e-6 else None, round(v - lead_v, 2) if gap is not None else None])
+                      round(gap / v, 2) if gap is not None and v > 1e-6 else None, round(v - lead_v, 2) if gap is not None else None, source])
     out.append({"segment": int(window[0]["segment"]), "seg_s": round(_f(window[0]["seg_s"]), 1), "duration_s": round(_f(window[-1]["t"]) - t0 + DT, 2),
                 "t_start": t0, "t_end": _f(window[-1]["t"]), **_lead_figures(window, t0, mode), "profile": profile})
   return out
@@ -760,7 +771,9 @@ def _history_divergence(profile: list | None, frames: list[dict]) -> dict:
   pos, spd, unknown = [], [], 0
   comparable_until = None
   for r in frames:
-    p = by_t.get(round(_f(r["t"]), 2))
+    p = by_t.get(_f(r["t"]))
+    if p is None:  # older profiles stored the time rounded to 10 ms
+      p = by_t.get(round(_f(r["t"]), 2))
     drift, dv = _drift(r), _speed_drift_mph(r)
     if p is None or len(p) < 6 or p[4] is None or p[5] is None or drift is None or dv is None:
       unknown += 1
@@ -797,6 +810,21 @@ def _baseline_problem(baseline: dict | None, run: dict | None) -> str | None:
   if "per_episode" not in (baseline.get("lead") or {}):
     return "baseline carries no lead episodes"
   return None
+
+
+def _correspondence(profile: list | None, judged: list[dict]) -> int:
+  """Frames of the judged span on which this run's closing lead is another radar track than the baseline's (the
+  encounter compared is the baseline's lead; a different track is not the same encounter)."""
+  by_t = {p[0]: p for p in (profile or [])}
+  switched = 0
+  for r in judged:
+    p = by_t.get(_f(r["t"])) or by_t.get(round(_f(r["t"]), 2))
+    if p is None or len(p) < 9 or p[8] is None:
+      continue
+    mine = closing_lead_source(r)
+    if mine is not None and mine[0] != p[8]:
+      switched += 1
+  return switched
 
 
 def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, run: dict | None = None) -> dict:
@@ -873,6 +901,9 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
     fig["missing_frames"] = max(0, expected - full["frames"])
     for k in ("scene", "valid_until_t", "max_position_divergence_m", "max_speed_divergence_mph"):
       fig[k] = full[k]
+    if judged is not window:  # the whole window's measurements stay visible as a diagnostic, never judged
+      delta["candidate_full_window_diagnostic"] = {k: full.get(k) for k in ("min_gap_m", "min_headway_s", "closure_mps", "min_ttc_s",
+                                                                             "brake_onset_s", "min_a_target", "lead_frames", "frames")}
     delta["baseline"].update({k: b.get(k) for k in ("min_headway_s", "closure_mps", "scene", "valid_until_t", "position_divergence_at_onset_m",
                                                     "speed_divergence_at_onset_mph", "max_position_divergence_m", "max_speed_divergence_mph")})
     delta["candidate"] = {k: fig.get(k) for k in ("min_gap_m", "min_headway_s", "closure_mps", "min_ttc_s", "brake_onset_s", "min_a_target",
@@ -908,6 +939,9 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
         incomplete.append(f"the two plants' histories part from log t {history['comparable_until_t']} (more than {HISTORY_DIVERGENCE_M} m or "
                           + f"{HISTORY_SPEED_DIVERGENCE_MPH} mph apart, or a drift unknown; up to {history['max_position_m']} m and "
                           + f"{history['max_speed_mph']} mph over the window): the comparison after it is confounded, those frames are not judged")
+    switched = _correspondence(b.get("profile"), judged) if judged else 0
+    if switched:
+      incomplete.append(f"this run's closing lead is another radar track than the baseline's on {switched} of {len(judged)} judged frames")
     if fig["lead_frames"] == 0:
       incomplete.append("no closing lead seen")
     elif judged and fig["evaluable_frames"] < len(judged):
@@ -1171,9 +1205,9 @@ def evidence_eligibility(run: dict | None) -> dict:
     if run.get("mode") == "closed" and cf is None:
       problems.append("closed loop without a counterfactual record")
     ev = run.get("evaluation") or {}
-    if ev.get("reevaluated") and not (run.get("reuse") or {}).get("verified"):
+    if ev.get("reevaluated"):
       problems.append(f"frames replayed on other replay code (tree {str(ev.get('frames_replay_tree'))[:12]}) than this evaluation's checkout "
-                      + f"(tree {str(ev.get('replay_tree'))[:12]}): eligibility is not inherited without a verified reuse record")
+                      + f"(tree {str(ev.get('replay_tree'))[:12]}): eligibility is not inherited (replay the frames on this code)")
   return {"eligible": not problems, "problems": problems}
 
 
@@ -1190,7 +1224,7 @@ def evaluator_hash() -> str | None:
 
 def evaluation_record(run: dict | None) -> dict:
   """What evaluated these frames: the evaluator's hash, the checkout's replay identity, and whether the frames came
-  from other replay code than that (a re-evaluation, which inherits no eligibility unless a reuse record says so)."""
+  from other replay code than that (a re-evaluation, which inherits no eligibility; there is no verifier for reuse)."""
   now = evaluation_identity()
   frames_tree = ((run or {}).get("native_solver") or {}).get("source_identity", {}).get("tree_hash")
   return {"evaluator_hash": now.get("evaluator_hash"), "replay_commit": now.get("commit"), "replay_tree": now.get("tree_hash"),
@@ -1199,11 +1233,14 @@ def evaluation_record(run: dict | None) -> dict:
 
 
 def lead_invariant(rows: list[dict]) -> dict:
-  """The structural lead rule, frame by frame: on every active frame with a lead flagged, the published aTarget is
-  no higher than the lead MPC candidate (the planner takes the minimum over its candidates, the lead MPC among them
-  every cycle, and every later clamp only lowers it). The one exception is the final ACCEL_MIN clip, which can raise
-  a candidate below it; those frames are counted apart. Frames without the candidate recorded are inconclusive."""
-  lead_frames = active = no_candidate = clipped = 0
+  """The structural lead rule on the PUBLISHED PLANNER OUTPUT, frame by frame: on every active frame with a lead
+  flagged, longitudinalPlan.aTarget is no higher than max(lead MPC candidate, ACCEL_MIN) (the planner takes the
+  minimum over its candidates, the lead MPC among them every cycle, every later clamp only lowers it, and the final
+  clip can raise a candidate only up to ACCEL_MIN). A frame whose output sits on that floor while the candidate lies
+  under it is a real clip, counted apart; any excess above the floor is a violation. Frames without the candidate
+  recorded, or with an invalid solve (the planner swaps a nonfinite candidate for 0), are inconclusive. The command
+  downstream (LongControl's PID and stopping ramp, the car port's drag feedforward) is outside this rule."""
+  lead_frames = active = no_candidate = clipped = invalid_solve = 0
   violations = []
   for r in rows:
     if not (_bool(r.get("lead", False)) or _bool(r.get("lead2", False))):
@@ -1216,26 +1253,33 @@ def lead_invariant(rows: list[dict]) -> dict:
     if not _finite(a_mpc) or not _finite(a_t):
       no_candidate += 1
       continue
-    if a_t > a_mpc + LEAD_INVARIANT_TOL:
-      if a_mpc < ACCEL_MIN_CLIP:
-        clipped += 1
-      else:
-        violations.append({"segment": int(_f(r.get("segment", 0))), "seg_s": round(_f(r.get("seg_s", 0.)), 2), "t": _f(r["t"]),
-                           "a_target": round(a_t, 3), "a_mpc": round(a_mpc, 3), "excess": round(a_t - a_mpc, 3),
-                           "winner": r.get("winner"), "limiter": r.get("limiter")})
+    if "mpc_valid" in r and not _bool(r["mpc_valid"]):
+      invalid_solve += 1
+      continue
+    floor = max(a_mpc, ACCEL_MIN_CLIP)
+    if a_t > floor + LEAD_INVARIANT_TOL:
+      violations.append({"segment": int(_f(r.get("segment", 0))), "seg_s": round(_f(r.get("seg_s", 0.)), 2), "t": _f(r["t"]),
+                         "a_target": round(a_t, 3), "a_mpc": round(a_mpc, 3), "floor": round(floor, 3), "excess": round(a_t - floor, 3),
+                         "winner": r.get("winner"), "limiter": r.get("limiter")})
+    elif a_mpc < ACCEL_MIN_CLIP and abs(a_t - ACCEL_MIN_CLIP) <= LEAD_INVARIANT_TOL:
+      clipped += 1
   worst = sorted(violations, key=lambda v: -v["excess"])[:5]
-  out = {"lead_frames": lead_frames, "active_lead_frames": active, "checked_frames": active - no_candidate, "no_candidate_frames": no_candidate,
-         "violations": len(violations), "clipped_at_accel_min": clipped, "worst": worst, "tolerance": LEAD_INVARIANT_TOL}
+  out = {"lead_frames": lead_frames, "active_lead_frames": active, "checked_frames": active - no_candidate - invalid_solve,
+         "no_candidate_frames": no_candidate, "invalid_solve_frames": invalid_solve, "violations": len(violations),
+         "clipped_at_accel_min": clipped, "worst": worst, "tolerance": LEAD_INVARIANT_TOL, "floor_m_s2": ACCEL_MIN_CLIP,
+         "scope": "published longitudinalPlan.aTarget only; the downstream command (LongControl PID, stopping ramp, car-port feedforward) is not covered"}
   if violations:
-    out["status"], out["status_reason"] = FAIL, (f"{len(violations)} active lead frame(s) with aTarget above the lead MPC candidate "
+    out["status"], out["status_reason"] = FAIL, (f"{len(violations)} active lead frame(s) with aTarget above max(lead MPC candidate, ACCEL_MIN) "
                                                  + f"(worst +{worst[0]['excess']} m/s^2)")
   elif active == 0:
     out["status"], out["status_reason"] = INCONCLUSIVE, "no active frame with a lead: no invariant evidence"
   elif no_candidate:
     out["status"], out["status_reason"] = INCONCLUSIVE, f"the lead MPC candidate is not recorded on {no_candidate} of {active} active lead frames"
+  elif invalid_solve:
+    out["status"], out["status_reason"] = INCONCLUSIVE, f"the solve was invalid on {invalid_solve} of {active} active lead frames: no candidate to judge there"
   else:
-    out["status"], out["status_reason"] = PASS, f"aTarget <= lead MPC candidate (+{LEAD_INVARIANT_TOL}) on all {active} active lead frames" + (
-      f" ({clipped} raised by the ACCEL_MIN clip)" if clipped else "")
+    out["status"], out["status_reason"] = PASS, (f"aTarget <= max(lead MPC candidate, ACCEL_MIN) (+{LEAD_INVARIANT_TOL}) on all {active} active "
+                                                 + "lead frames" + (f" ({clipped} on the ACCEL_MIN floor)" if clipped else ""))
   return out
 
 

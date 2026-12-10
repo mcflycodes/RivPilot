@@ -1649,6 +1649,7 @@
     "tools/rivpilot/tests/test_planner_oracle.py::test_lead_relevance_rules_and_recovery_as_handled",
     "tools/rivpilot/tests/test_planner_oracle.py::test_overall_pass_needs_tracking_judged_here",
     "tools/rivpilot/tests/test_planner_oracle.py::test_lead_invariant_and_evaluation_identity",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_long_control_command_can_differ_from_the_published_a_target",
     "tools/rivpilot/tests/test_planner_oracle.py::test_report_tracking_stretches_come_from_the_frames",
     "tools/rivpilot/tests/test_planner_oracle.py::test_metrics_on_rows_alone"
   ],

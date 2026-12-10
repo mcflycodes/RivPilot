@@ -84,10 +84,25 @@ def _module_candidates(name: str) -> list[str]:
   return out
 
 
+def _relative_candidates(rel: str, level: int, module: str | None, aliases: list[str]) -> list[str]:
+  """Repo-relative files a `from .mod import name` (level dots) in file `rel` can resolve to: the package is the
+  importing file's directory, each further dot goes one directory up; the module and each imported name may be a
+  module or a package."""
+  package = Path(rel).parent
+  for _ in range(level - 1):
+    package = package.parent
+  base = package / module.replace(".", "/") if module else package
+  out = [str(base) + ".py", str(base / "__init__.py")] if module else [str(base / "__init__.py")]
+  for alias in aliases:
+    out += [str(base / (alias + ".py")), str(base / alias / "__init__.py")]
+  return out
+
+
 def import_closure(root: Path = ROOT, roots: tuple[str, ...] = CLOSURE_ROOTS) -> list[str]:
   """Every repository Python file reachable from the entry points through static imports (a breadth-first walk of
-  `import a.b` and `from a.b import c` statements), repo-relative, sorted. Modules outside the repository are not
-  identity (they are pinned by uv.lock)."""
+  `import a.b`, `from a.b import c` and relative `from .b import c` statements, the latter resolved against the
+  importing file's package), repo-relative, sorted. Modules outside the repository are not identity (they are
+  pinned by uv.lock)."""
   import ast
   seen: set[str] = set()
   queue = [r for r in roots if (root / r).is_file()]
@@ -101,16 +116,20 @@ def import_closure(root: Path = ROOT, roots: tuple[str, ...] = CLOSURE_ROOTS) ->
     except (SyntaxError, UnicodeDecodeError, OSError):
       continue
     names: list[str] = []
+    candidates: list[str] = []
     for node in ast.walk(tree):
       if isinstance(node, ast.Import):
         names += [alias.name for alias in node.names]
-      elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+      elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
         names.append(node.module)
         names += [f"{node.module}.{alias.name}" for alias in node.names]
+      elif isinstance(node, ast.ImportFrom) and node.level > 0:
+        candidates += _relative_candidates(rel, node.level, node.module, [alias.name for alias in node.names])
     for name in names:
-      for cand in _module_candidates(name):
-        if (root / cand).is_file() and cand not in seen:
-          queue.append(cand)
+      candidates += _module_candidates(name)
+    for cand in candidates:
+      if (root / cand).is_file() and cand not in seen:
+        queue.append(cand)
   return sorted(seen)
 
 
