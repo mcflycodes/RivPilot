@@ -368,6 +368,7 @@ class SpeedArbiter:
     self.motorway_moderate_frames = 0
     self.stopped_latched = False  # the truck has actually stopped (standstill or below STOPPED_V) since it last crept above CREEP_V
     self.backing = Backing.NONE
+    self.guard_handed_back = False  # retain baseline authority until its ordinary reset completes
     self.developing_frames = 0  # frames a developing stop has backed the model without strict evidence
 
   def reset(self) -> None:
@@ -378,6 +379,12 @@ class SpeedArbiter:
     if not inputs.long_active:
       self.reset()
       return ArbiterOutput(False, Reason.NONE, hard=False, go=False, asking=False, suppressed=False)
+    # An expedited handback is provisional until the ordinary one-second reset.
+    # Re-evaluate retained authority every frame: lost proof or ANY new braking
+    # must not face a fresh admission gate that the original retention avoided.
+    if self.guard_handed_back:
+      self.model_controls_speed = True
+      self.guard_handed_back = False
 
     driver_go = inputs.driver_go and not self.driver_go_prev
     self.driver_go_prev = inputs.driver_go
@@ -531,6 +538,7 @@ class SpeedArbiter:
       released = go and inputs.model_accel >= 0
       self.developing_frames = self.developing_frames + 1 if developing_stop(inputs, ask) else 0
       if not ask.hard and (released or quiet or guard_refused):
+        self.guard_handed_back = guard_refused and not quiet and not released
         self.departing = released
         self.model_controls_speed = False
         self.reset_confirmed = quiet

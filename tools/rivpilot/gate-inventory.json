@@ -1226,7 +1226,11 @@
     "tools/rivpilot/tests/test_speed_guard_review.py::test_clearance_is_positive_current_and_revocable[held]",
     "tools/rivpilot/tests/test_speed_guard_review.py::test_clearance_is_positive_current_and_revocable[worker]",
     "tools/rivpilot/tests/test_speed_guard_review.py::test_guard_cannot_bypass_handback_minimum_speed[2.0]",
-    "tools/rivpilot/tests/test_speed_guard_review.py::test_guard_cannot_bypass_handback_minimum_speed[4.9]"
+    "tools/rivpilot/tests/test_speed_guard_review.py::test_guard_cannot_bypass_handback_minimum_speed[4.9]",
+    "tools/rivpilot/tests/test_speed_guard_review.py::test_expedited_handback_preserves_retained_authority_until_normal_reset[settled_brake]",
+    "tools/rivpilot/tests/test_speed_guard_review.py::test_expedited_handback_preserves_retained_authority_until_normal_reset[lost_clearance]",
+    "tools/rivpilot/tests/test_speed_guard_review.py::test_expedited_handback_preserves_retained_authority_until_normal_reset[degraded]",
+    "tools/rivpilot/tests/test_speed_guard_review.py::test_expedited_handback_retention_ends_at_the_ordinary_reset"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

@@ -205,3 +205,27 @@ def test_guard_cannot_bypass_handback_minimum_speed(speed):
   assert state.update(braking).model_controls_speed
   clear = replace(inputs(v_ego=speed, accel=0., evidence=CLEAR), guard_recover=True, guard_clearance=True)
   assert run(state, clear, 100).model_controls_speed
+
+
+@pytest.mark.parametrize('renewal', ['settled_brake', 'lost_clearance', 'degraded'])
+def test_expedited_handback_preserves_retained_authority_until_normal_reset(renewal):
+  state = arb.SpeedArbiter()
+  assert run(state, inputs(v_ego=27., accel=-.8, evidence=UNKNOWN), 40).model_controls_speed
+  clear = replace(inputs(v_ego=27., accel=0., evidence=CLEAR), guard_recover=True, guard_clearance=True)
+  assert not state.update(clear).model_controls_speed
+  if renewal == 'settled_brake':
+    new = replace(clear, model_accel=-.8, plan_settled=True)
+  elif renewal == 'degraded':
+    new = replace(clear, longitudinal_valid=False, model_accel=-.8)
+  else:
+    new = replace(clear, guard_clearance=False, map_evidence=UNKNOWN)
+  assert state.update(new).model_controls_speed
+
+
+def test_expedited_handback_retention_ends_at_the_ordinary_reset():
+  state = arb.SpeedArbiter()
+  assert run(state, inputs(v_ego=27., accel=-.8, evidence=UNKNOWN), 40).model_controls_speed
+  clear = replace(inputs(v_ego=27., accel=0., evidence=CLEAR), guard_recover=True, guard_clearance=True)
+  assert not run(state, clear, arb.EXIT_CLEAR_FRAMES).model_controls_speed
+  assert not state.guard_handed_back
+  assert not state.update(replace(clear, model_accel=-.8, plan_settled=True)).model_controls_speed
