@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -17,6 +18,15 @@ import pytest
 ROOT = Path(__file__).resolve().parents[3]
 
 
+def native_compiler():
+  command = shlex.split(os.environ.get('CXX', 'c++'))
+  if not command or shutil.which(command[0]) is None:
+    name = command[0] if command else '<empty CXX>'
+    raise RuntimeError(f"Required native Params test: C++ compiler {name!r} not found. "
+                       + "Install a C++17 compiler or set CXX to its executable (optional flags allowed); this test cannot be skipped.")
+  return command
+
+
 @pytest.fixture(scope='module')
 def native_params(tmp_path_factory):
   """Build the production C store, then load the unchanged Python binding against it.
@@ -24,6 +34,7 @@ def native_params(tmp_path_factory):
   Keep this separate from host_env's in-memory fallback, even on build hosts.
   The locked dependency wheels supply schema compiler, headers and json11.
   """
+  compiler = native_compiler()
   build = tmp_path_factory.mktemp('native-params')
   generated = build / 'openpilot/cereal/gen/cpp'
   generated.mkdir(parents=True)
@@ -36,7 +47,7 @@ def native_params(tmp_path_factory):
                   *[str(cereal / f'{name}.capnp') for name in ('log', 'custom', 'deprecated')],
                   str(car / 'car.capnp')], check=True, cwd=ROOT)
   library = build / 'libparams_c.so'
-  subprocess.run([*shlex.split(os.environ.get('CXX', 'c++')), '-std=c++17', '-shared', '-fPIC', '-pthread',
+  subprocess.run([*compiler, '-std=c++17', '-shared', '-fPIC', '-pthread',
                   f'-I{build}', f'-I{generated}', f'-I{ROOT}', f'-I{ROOT / "openpilot"}',
                   f'-I{capnproto.INCLUDE_DIR}', f'-I{json11.INCLUDE_DIR}',
                   *[str(ROOT / f'openpilot/common/{name}.cc') for name in ('params_c', 'params', 'util', 'swaglog')],
@@ -106,7 +117,7 @@ def test_manager_ticks_with_native_params(native_params, tmp_path, monkeypatch, 
     return 'ready'
   monkeypatch.setattr(manager, 'provision', provision)
   manager.worker(tmp_path / 'maps', {'lat': 1., 'lon': 1.}, supervisor.permission, supervisor.network, supervisor.cool)
-  assert decisions == [allowed]
+  assert decisions == ([True] if allowed else [])
   assert (tmp_path / 'maps/status.json').exists() == allowed
 
 
@@ -149,18 +160,14 @@ def literal_param_keys(source):
 
 
 def test_rivpilot_param_literals_registered():
-  paths = [ROOT / name for name in ('openpilot/sunnypilot/system/rivpilot_defaults.py',
-                                    'openpilot/sunnypilot/selfdrive/car/rivian_tsr.py', 'openpilot/selfdrive/car/card.py',
-                                    'openpilot/common/rivpilot_build.py',
-                                    'openpilot/selfdrive/controls/lib/lane_change_override.py',
-                                    'openpilot/selfdrive/ui/sunnypilot/onroad/camera_limit.py',
-                                    'openpilot/selfdrive/ui/sunnypilot/onroad/sla_target.py',
-                                    'openpilot/sunnypilot/exception_guard.py',
-                                    'opendbc_repo/opendbc/car/rivian/stalk.py')]
-  for folder in ('openpilot/sunnypilot/mapd', 'tools/rivpilot',
-                 'openpilot/sunnypilot/selfdrive/controls/lib/combined_speed',
-                 'openpilot/sunnypilot/selfdrive/controls/lib/speed_limit'):
-    paths.extend(p for p in (ROOT / folder).rglob('*.py') if 'tests' not in p.parts and not p.name.startswith('test_'))
+  # sunnylinkd's `params` is an RPC argument dictionary, not common.params.Params.
+  excluded = ROOT / 'openpilot/sunnypilot/sunnylink/athena/sunnylinkd.py'
+  paths = []
+  for folder in ('openpilot/sunnypilot', 'openpilot/selfdrive/ui', 'openpilot/selfdrive/controls/lib',
+                 'openpilot/selfdrive/car', 'openpilot/common', 'openpilot/system/manager', 'tools/rivpilot',
+                 'opendbc_repo/opendbc/car/rivian'):
+    paths.extend(p for p in (ROOT / folder).rglob('*.py')
+                 if p != excluded and 'tests' not in p.parts and not p.name.startswith('test_'))
   registered = set(re.findall(r'\{"(\w+)",', (ROOT / 'openpilot/common/params_keys.h').read_text()))
   assert 'IsOffroad' in registered
   unknown = [f'{p.relative_to(ROOT)}:{line}: {key}' for p in sorted(paths)
@@ -174,3 +181,37 @@ def test_literal_scanner_covers_params_aliases_and_methods():
                       *[f'alias.{method}("Bad_{method}")' for method in sorted(PARAM_METHODS)]])
   keys = {key for _, key in literal_param_keys(source)}
   assert keys == {'BadKeyword', 'BadBytes', 'Good', *[f'Bad_{method}' for method in PARAM_METHODS]}
+
+
+@pytest.mark.parametrize('configured,name', [(None, 'c++'), ('absent-cxx -O0', 'absent-cxx'), ('', '<empty CXX>')])
+def test_native_compiler_missing_is_actionable(monkeypatch, configured, name):
+  if configured is None:
+    monkeypatch.delenv('CXX', raising=False)
+  else:
+    monkeypatch.setenv('CXX', configured)
+  monkeypatch.setattr(shutil, 'which', lambda _: None)
+  with pytest.raises(RuntimeError) as error:
+    native_compiler()
+  assert name in str(error.value) and 'CXX' in str(error.value) and 'cannot be skipped' in str(error.value)
+
+
+def test_worker_stale_permission_with_native_params(native_params, tmp_path, monkeypatch):
+  import multiprocessing
+  from openpilot.common import params
+  from openpilot.selfdrive.selfdrived import alertmanager
+  from openpilot.sunnypilot.mapd import control_map_manager as manager
+  store = native_params.Params(str(tmp_path / 'params'))
+  store.put_bool('IsOffroad', False, block=True)
+  monkeypatch.setattr(params, 'Params', lambda: store)
+  monkeypatch.setattr(manager.os, 'setsid', lambda: None)
+  def forbidden(*args, **kwargs):
+    pytest.fail('stale permission must not provision or publish')
+  monkeypatch.setattr(manager, 'provision', forbidden)
+  monkeypatch.setattr(manager, 'atomic_json', forbidden)
+  monkeypatch.setattr(alertmanager, 'set_offroad_alert', forbidden)
+  permission, network, cool = (multiprocessing.Event() for _ in range(3))
+  for event in (permission, network, cool):
+    event.set()
+  root = tmp_path / 'maps'
+  manager.worker(root, {'lat': 1., 'lon': 1.}, permission, network, cool)
+  assert permission.is_set() and not root.exists()

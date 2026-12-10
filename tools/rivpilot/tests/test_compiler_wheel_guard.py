@@ -32,9 +32,7 @@ def test_agnos_compiler_exception_is_exact(tmp_path, relative, need, allowed):
   assert result.returncode == (0 if allowed else 1), result.stderr
 
 
-@pytest.mark.parametrize('soname,allowed', [('libz.so.1', True), ('libexpat.so.1', True),
-                                           ('librivpilot_nonexistent_test.so.1', False)])
-def test_shared_library_guard_with_compiler_wheel(tmp_path, soname, allowed):
+def run_guard(tmp_path, soname, missing=''):
   binary = tmp_path / 'openpilot/third_party/control_map_deps/osmium/wheel.so'
   binary.parent.mkdir(parents=True)
   binary.write_bytes(b'\x7fELF')
@@ -44,10 +42,34 @@ def test_shared_library_guard_with_compiler_wheel(tmp_path, soname, allowed):
   readelf = commands / 'readelf'
   readelf.write_text(f'#!/bin/sh\necho "Shared library: [{soname}]"\n')
   readelf.chmod(0o755)
-  env = dict(os.environ, OUTPUT_DIR=str(tmp_path), PATH=str(commands) + os.pathsep + os.environ['PATH'])
-  result = subprocess.run(['bash', '-eu', '-o', 'pipefail', '-c', 'fail=0\n' + guard_source()],
-                          env=env, capture_output=True, text=True)
+  env = dict(os.environ, OUTPUT_DIR=str(tmp_path), PATH=str(commands) + os.pathsep + os.environ['PATH'], MISSING_AGNOS_LIB=missing)
+  # Model only the two AGNOS rootfs entries; all other shell tests stay real.
+  rootfs = r'''test() {
+    case "$*" in
+      '-e /usr/lib/aarch64-linux-gnu/libz.so.1'|'-e /usr/lib/aarch64-linux-gnu/libexpat.so.1')
+        [[ "$2" != "$MISSING_AGNOS_LIB" ]] ;;
+      *) builtin test "$@" ;;
+    esac
+  }
+'''
+  return subprocess.run(['bash', '-eu', '-o', 'pipefail', '-c', rootfs + 'fail=0\n' + guard_source()],
+                        env=env, capture_output=True, text=True)
+
+
+@pytest.mark.parametrize('soname,allowed', [('libz.so.1', True), ('libexpat.so.1', True),
+                                           ('librivpilot_nonexistent_test.so.1', False)])
+def test_shared_library_guard_with_compiler_wheel(tmp_path, soname, allowed):
+  result = run_guard(tmp_path, soname)
   assert (result.returncode == 0) == allowed, result.stderr
   assert ('OK: every NEEDED' in result.stdout) == allowed
   if not allowed:
     assert f'needs {soname}' in result.stdout
+
+
+@pytest.mark.parametrize('missing', ['libz.so.1', 'libexpat.so.1'])
+def test_compiler_guard_requires_agnos_rootfs_libraries(tmp_path, missing):
+  result = run_guard(tmp_path, 'libz.so.1', '/usr/lib/aarch64-linux-gnu/' + missing)
+  assert result.returncode != 0
+  assert f'::error::AGNOS rootfs lacks {missing}' in result.stdout
+  assert 'OK: every NEEDED' not in result.stdout
+  assert guard_source().index(f'test -e /usr/lib/aarch64-linux-gnu/{missing}') < guard_source().index('while read -r bin')
