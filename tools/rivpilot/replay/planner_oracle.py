@@ -45,7 +45,7 @@ none, stops at labelled controls, lead TTC/gap/brake onset against a baseline ru
   uv run --no-sync --with pytest==9.2.0 --with pycryptodome python -m tools.rivpilot.replay.planner_oracle \\
       --realdata DIR --out DIR [--mode open|closed] [--mpc auto|native|recorded|synthetic] \\
       [--set SpeedLimitMode=3 --set RivPilotCombinedSpeed=1 ...] [--personality relaxed] [--osm controls.sqlite3] \\
-      [--controls labels.csv] [--baseline OUT/baseline/metrics.json] [--segments 10-25] ROUTE...
+      [--controls labels.csv] [--baseline OUT/baseline/metrics.json] [--segments 10-25] [--native-solver-dir DIR] ROUTE...
 
 Offline evidence, not road validation.
 """
@@ -69,16 +69,19 @@ from unittest.mock import Mock
 import numpy as np
 
 from tools.rivpilot.tests import host_env  # noqa: F401  (host params/msgq stand-ins before any openpilot import)
+from tools.rivpilot.replay import native_solver
 
-MPC_SOLVER_MODULE = "openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.acados_ocp_solver_pyx"
+MPC_SOLVER_MODULE = native_solver.MODULE
 
 
 def _ensure_solver_importable() -> None:
-  """Without the compiled solver the planner module cannot be imported; a placeholder class takes its place and the
-  run then uses a labelled approximation (never the placeholder itself)."""
+  """The compiled solver, in this order: a verified CI-built copy asked for with --native-solver-dir or
+  RIVPILOT_NATIVE_SOLVER_DIR (refused, never approximated, when its verification fails), the tree's own build, or a
+  placeholder class so the planner module imports and the run uses a labelled approximation (never the placeholder)."""
   import importlib
   import sys
   from types import SimpleNamespace
+  native_solver.install_if_requested()  # raises NativeSolverError with the reason when the directory is unusable
   try:
     importlib.import_module(MPC_SOLVER_MODULE)
   except ImportError:
@@ -1088,7 +1091,8 @@ def run_segments(config: OracleConfig, route: str, segments, out: Path, controls
            "solver_is_approximation": replay.solver != "native", "settings": {k: str(v) for k, v in replay.settings.items()},
            "overrides": dict(config.settings), "personality": config.personality or "recorded", "evidence": config.evidence or "lookup",
            "osm": [str(p) for p in config.osm], "segments": seen, "frames": len(frames), "recorded_by": provenance, "out": str(out),
-           "pairing": dict(replay.pairing), "counterfactual": replay.counterfactual if config.mode == "closed" else None}
+           "pairing": dict(replay.pairing), "counterfactual": replay.counterfactual if config.mode == "closed" else None,
+           "native_solver": dict(native_solver.RECORD) if native_solver.RECORD else None}
     metrics = oracle_metrics.compute(rows, controls=controls, baseline=baseline, run=run)
     (out / "metrics.json").write_text(json.dumps(metrics, indent=1, default=_json_default) + "\n")
     (out / "report.md").write_text(oracle_metrics.report(metrics))
@@ -1119,6 +1123,9 @@ def main(argv=None) -> int:
   parser.add_argument("--mode", choices=["open", "closed"], default="open")
   parser.add_argument("--mpc", choices=["auto", "native", "recorded", "synthetic"], default="auto")
   parser.add_argument("--require-native", action="store_true")
+  parser.add_argument(native_solver.ARG, metavar="DIR", help="a CI-built solver (tools/rivpilot/acados/package.py), verified before use; "
+                      + f"also {native_solver.ENV}")
+  parser.add_argument(native_solver.ALLOW_MISMATCH_ARG, action="store_true", help="run a solver built from another commit as a diagnostic")
   parser.add_argument("--set", action="append", default=[], type=parse_setting, metavar="KEY=VALUE", help="param override, repeatable")
   parser.add_argument("--personality", choices=sorted(PERSONALITIES))
   parser.add_argument("--evidence", choices=["clear", "unknown", "excluded"], help="assume this map evidence instead of a lookup")

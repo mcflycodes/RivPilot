@@ -731,6 +731,59 @@ def test_recovery_credit_is_a_progress_budget_not_a_wall_clock():
   assert gt["unexplained_seconds"] == pytest.approx(40. - 9.35, abs=0.15)  # credited from t=1.0 while the 1 s trend stays >= 0.1 m/s
 
 
+def test_native_solver_package_is_verified_before_use(tmp_path, monkeypatch):
+  from tools.rivpilot.acados import package as pk
+  from tools.rivpilot.replay import native_solver as ns
+  # a fake build tree with the files build.py produces
+  mpc = tmp_path / "mpc"
+  (mpc / pk.GENERATED).mkdir(parents=True)
+  (mpc / pk.BINDING).write_bytes(b"not an extension")
+  for lib in pk.RUNTIME_LIBS:
+    (mpc / pk.GENERATED / lib).write_bytes(lib.encode())
+  out = tmp_path / "artifact"
+  manifest = pk.package(out, commit="abc123", merge_commit="def456", mpc=mpc)
+  assert set(manifest["files"]) == {pk.BINDING, *(f"{pk.GENERATED}/{lib}" for lib in pk.RUNTIME_LIBS)}
+  assert manifest["source_commit"] == "abc123" and manifest["toolchain"]["ext_suffix"] and manifest["toolchain"]["numpy"]
+  # verified against the matching commit; refused against another unless run as a diagnostic
+  record = ns.verify(out, commit="abc123")
+  assert record["verified"] and record["commit_matches"] and record["eligible"] and record["files"] == len(manifest["files"])
+  with pytest.raises(ns.NativeSolverError, match="built from abc123"):
+    ns.verify(out, commit="other")
+  diagnostic = ns.verify(out, commit="other", allow_mismatch=True)
+  assert diagnostic["verified"] and not diagnostic["commit_matches"] and not diagnostic["eligible"]
+  # a tampered file, a missing file and a foreign ABI are each refused
+  (out / pk.GENERATED / "libhpipm.so").write_bytes(b"changed")
+  with pytest.raises(ns.NativeSolverError, match="sha256 mismatch"):
+    ns.verify(out, commit="abc123")
+  (out / pk.GENERATED / "libhpipm.so").unlink()
+  with pytest.raises(ns.NativeSolverError, match="missing"):
+    ns.verify(out, commit="abc123")
+  pk.package(out, commit="abc123", mpc=mpc)
+  m = json.loads((out / pk.MANIFEST).read_text())
+  m["toolchain"]["ext_suffix"] = ".cpython-311-x86_64-linux-gnu.so"
+  (out / pk.MANIFEST).write_text(json.dumps(m))
+  with pytest.raises(ns.NativeSolverError, match="python ABI"):
+    ns.verify(out, commit="abc123")
+  # an unloadable binding is refused at import, never approximated, and nothing is left installed
+  pk.package(out, commit="abc123", mpc=mpc)
+  with pytest.raises(ns.NativeSolverError, match="import failed"):
+    ns.install(out, commit="abc123")
+  assert ns.RECORD is None
+  # the directory is taken from the command line or the environment before the planner is imported
+  monkeypatch.setattr(ns.sys, "argv", ["planner_oracle", ns.ARG, str(out), ns.ALLOW_MISMATCH_ARG, "00000038"])
+  assert ns.requested() == (out, True)
+  monkeypatch.setattr(ns.sys, "argv", ["planner_oracle"])
+  monkeypatch.setenv(ns.ENV, str(out))
+  assert ns.requested() == (out, False)
+  # a native run whose CI-built solver does not match the code under replay is diagnostic only
+  rows = om.synthetic_rows(seconds=40., contract_mph=60., speed_mph=[(0., 60.)])
+  run = {**_good_run(), "native_solver": {"source_commit": "other", "checkout_commit": "abc123", "eligible": False, "verified": True}}
+  acc = om.compute(rows, run=run)["acceptance"]
+  assert not acc["evidence"]["eligible"] and "does not match" in acc["reasons"]["evidence"]
+  run["native_solver"] = {"source_commit": "abc123", "checkout_commit": "abc123", "eligible": True, "verified": True, "imported": True}
+  assert om.compute(rows, run=run)["acceptance"]["evidence"]["eligible"]
+
+
 def test_metrics_on_rows_alone():
   """The metric definitions on hand-made rows: deficit threshold and duration, tracking band, reproduction."""
   rows = om.synthetic_rows(seconds=60., contract_mph=60., speed_mph=[(0., 60.), (20., 55.), (30., 60.)])

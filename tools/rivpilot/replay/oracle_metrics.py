@@ -776,6 +776,10 @@ def evidence_eligibility(run: dict | None) -> dict:
   else:
     if run.get("solver_is_approximation", True):
       problems.append(f"approximate solver ({run.get('solver', 'unknown')}): diagnostic only")
+    native = run.get("native_solver")
+    if native is not None and not native.get("eligible"):
+      problems.append(f"CI-built solver from {str(native.get('source_commit'))[:9]} does not match the code under replay "
+                      + f"{str(native.get('checkout_commit'))[:9]}: diagnostic only")
     pairing = run.get("pairing")
     if not pairing or not pairing.get("model_frames"):
       problems.append("no plan pairing record")

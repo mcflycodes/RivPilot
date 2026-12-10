@@ -1507,6 +1507,7 @@
     "tools/rivpilot/tests/test_planner_oracle.py::test_real_guard_uncertain_stop_counts_as_announced",
     "tools/rivpilot/tests/test_planner_oracle.py::test_real_guard_deadline_boundary_exactly_five_seconds_and_one_frame_beyond",
     "tools/rivpilot/tests/test_planner_oracle.py::test_recovery_credit_is_a_progress_budget_not_a_wall_clock",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_native_solver_package_is_verified_before_use",
     "tools/rivpilot/tests/test_planner_oracle.py::test_metrics_on_rows_alone"
   ],
   "upstream_modules": {

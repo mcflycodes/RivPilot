@@ -17,6 +17,25 @@ on the road. See the root README, [SLA behavior](../../docs/SPEED_LIMIT_ASSIST.m
 | gates.py | Full C8 validation with test inventory and fault injection |
 | upstream-merge.sh | Deliberate local merge into a review branch; never pushes |
 
+## Native solver on a host without a C compiler
+
+The `Package native solver` job of `acados-lead.yaml` (free `ubuntu-24.04` runner) compiles the production
+acados longitudinal solver and uploads it as the `native-solver` artifact (14 days): the Cython binding, the
+generated solver library, the acados runtime libraries and a manifest with the source commit, the runner's
+glibc, Python ABI and numpy, and the sha256 of every file. It holds repository code and its build products only.
+Download it next to nothing private and hand it to the replay oracle, which verifies every hash, the source commit
+against the checkout, the ABI and that it imports here before any frame runs:
+
+```bash
+gh run download <run-id> -n native-solver -D <scratch dir>/native-solver   # run id: gh run list --workflow "Acados lead safety"
+uv run --no-sync --with pytest==9.2.0 --with pycryptodome python -m tools.rivpilot.replay.planner_oracle \
+  --native-solver-dir <scratch dir>/native-solver --mode closed --realdata DIR --out DIR ROUTE
+```
+
+A failed verification refuses the directory (nothing is approximated silently); a solver built from another commit
+runs only with `--native-solver-allow-mismatch` and its figures are diagnostic, never acceptance evidence. The drive
+data, metrics and reports never leave this host.
+
 ## Gates
 
 From the checkout root, initialize the neural-network-data submodule and install the
