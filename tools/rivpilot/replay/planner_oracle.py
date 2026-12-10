@@ -345,7 +345,8 @@ class Frame:
   model_authority: str = ""
   guard_state: str = ""
   guard_alert: bool = False
-  guard_uncertain_stop: bool = False
+  guard_uncertain_stop: bool = False  # the guard's raw current-frame classification
+  guard_uncertain_active: bool = False  # the debounced uncertain-stop episode the driver is shown (PR #51); the announcement
   guard_recovery: bool = False
   guard_reasons: str = ""
   guard_deficit_s: float = 0.
@@ -788,6 +789,7 @@ class Replay:
       events=events, driver_button=driver_choice,
       a_curve_cand=cands.get("curve", nan), winner=str(limiter.winner), limiter=str(limiter.limiter), model_authority=str(limiter.model_authority),
       guard_state=str(getattr(guard.state, "value", guard.state)), guard_alert=bool(guard.alert), guard_uncertain_stop=bool(guard.uncertain_stop),
+      guard_uncertain_active=bool(getattr(guard, "uncertain_active", guard.uncertain_stop)),
       guard_recovery=bool(guard.recovery), guard_reasons=",".join(str(getattr(r, "value", r)) for r in guard.reasons),
       guard_deficit_s=float(guard.deficit_s),
     )

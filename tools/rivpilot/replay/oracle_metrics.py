@@ -281,8 +281,7 @@ def deficit_intervals(rows: list[dict], contexts: list[dict]) -> dict:
     contract, v = _f(row["contract_target"]), _f(row["v_ego"])
     deficit.append(_bool(row["long_active"]) and _finite(contract) and contract > 0. and _finite(v) and v < contract - DEFICIT_MPH / MPH)
   unexplained = [d and not reasons(r, c) for d, r, c in zip(deficit, rows, contexts, strict=True)]
-  announced = [u and (_bool(r.get("guard_alert", False)) or _bool(r.get("guard_uncertain_stop", False)))
-               for u, r in zip(unexplained, rows, strict=True)]
+  announced = [u and announced_by_guard(r) for u, r in zip(unexplained, rows, strict=True)]
   silent = [u and not a for u, a in zip(unexplained, announced, strict=True)]
   unexplained_iv = _intervals(rows, unexplained, UNEXPLAINED_RESET_S)
   silent_iv = _intervals(rows, silent, UNEXPLAINED_RESET_S)
@@ -297,6 +296,13 @@ def deficit_intervals(rows: list[dict], contexts: list[dict]) -> dict:
           "status": FAIL if over else (PASS if active else INCONCLUSIVE),
           "status_reason": (f"{len(over)} silent interval(s) longer than {DEFICIT_S} s" if over
                             else ("no silent deficit longer than the deadline" if active else "no active longitudinal control: no evidence"))}
+
+
+def announced_by_guard(row: dict) -> bool:
+  """The guard told the driver: its alert, or the uncertain-stop episode it shows (the debounced `uncertain_active`
+  the planner publishes since PR #51; rows from before it carry the raw flag only)."""
+  uncertain = row.get("guard_uncertain_active", row.get("guard_uncertain_stop", False))
+  return _bool(row.get("guard_alert", False)) or _bool(uncertain)
 
 
 def guard_reasons_from_inputs(row: dict, state: dict, engaged: bool) -> tuple[list[str], dict]:
@@ -393,7 +399,7 @@ def guard_timing(rows: list[dict], mode: str = "open") -> dict:
     in_deficit = fig["in_deficit"]
     sat_only = in_deficit and mode == "open" and reasons and all(x == "actuatorSaturation" for x in reasons)
     is_unexplained = in_deficit and not reasons
-    is_announced = is_unexplained and (_bool(row.get("guard_alert", False)) or _bool(row.get("guard_uncertain_stop", False)))
+    is_announced = is_unexplained and announced_by_guard(row)
     deficit.append(in_deficit)
     inconclusive.append(bool(sat_only))
     unexplained.append(is_unexplained)

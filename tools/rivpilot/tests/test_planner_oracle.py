@@ -642,7 +642,8 @@ def _real_guard_rows(frames: list[dict], base_mph: float = 65.) -> list[dict]:
     row.update({"v_ego": fr["v"], "v_rec": fr["v"], "a_target": fr["a_final"], "a_ego": fr.get("a_ego", 0.), "guard_base_target": base_mph / om.MPH,
                 "guard_backing": backing.name, "guard_model_in": str(inputs.model_in), "guard_uncorroborated_stop": str(inputs.uncorroborated_stop),
                 "guard_inputs_healthy": str(inputs.inputs_healthy), "guard_recovering_ramp": str(inputs.recovering_ramp),
-                "guard_alert": str(out.alert), "guard_uncertain_stop": str(out.uncertain_stop), "guard_state": out.state.value,
+                "guard_alert": str(out.alert), "guard_uncertain_stop": str(out.uncertain_stop),
+                "guard_uncertain_active": str(getattr(out, "uncertain_active", out.uncertain_stop)), "guard_state": out.state.value,
                 "guard_reasons": ",".join(r.value for r in out.reasons), "guard_deficit_s": out.deficit_s,
                             "guard_allowance_remaining": out.allowance_remaining})
   return rows
@@ -693,7 +694,7 @@ def test_real_guard_uncertain_stop_counts_as_announced():
   frames = [{"v": 65. / om.MPH, "a_final": 0.3} for _ in range(100)]
   frames += [{"v": 20., "a_final": -0.3, "model_in": True, "uncorroborated_stop": True, "backing": Backing.REQUEST} for _ in range(200)]
   rows = _real_guard_rows(frames)
-  assert all(r["guard_uncertain_stop"] == "True" and not r["guard_reasons"] for r in rows[100:])
+  assert all(r["guard_uncertain_stop"] == "True" and r["guard_uncertain_active"] == "True" and not r["guard_reasons"] for r in rows[100:])
   gt = om.guard_timing(rows, "open")
   assert gt["unexplained_seconds"] == pytest.approx(10., abs=0.1) and gt["silent_seconds"] == 0. and gt["announced_seconds"] == pytest.approx(10., abs=0.1)
   assert gt["status"] == om.PASS and gt["agreement"]["fraction"] == 1.0
@@ -701,6 +702,11 @@ def test_real_guard_uncertain_stop_counts_as_announced():
   plain = _real_guard_rows(frames[:100] + [{"v": 20., "a_final": -0.3} for _ in range(200)])
   gt2 = om.guard_timing(plain, "open")
   assert gt2["silent_seconds"] == pytest.approx(5., abs=0.06) and gt2["announced_seconds"] == pytest.approx(5., abs=0.06)
+  # the debounced episode the driver is shown is the announcement; a raw flag the planner no longer shows is not
+  shown = [dict(r, guard_uncertain_stop="False") for r in rows]
+  assert om.guard_timing(shown, "open")["silent_seconds"] == 0.
+  raw_only = [dict(r, guard_uncertain_active="False") for r in rows]
+  assert om.guard_timing(raw_only, "open")["silent_seconds"] == pytest.approx(5., abs=0.06)
 
 
 def test_real_guard_deadline_boundary_exactly_five_seconds_and_one_frame_beyond():
