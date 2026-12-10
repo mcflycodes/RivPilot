@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import resource
 import shutil
 import signal
 import sqlite3
@@ -327,13 +328,48 @@ def check_compile_headroom() -> None:
     raise CompileDeferred('compile_memory_headroom')
 
 
+class CompilerMemoryTeardown(Unavailable):
+  """Readable status with no memory fields: the mm is gone, possibly before exit_notify."""
+
+
+class CompilerProcess(subprocess.Popen):
+  """Keep Popen's wait/timeout/locking semantics, collecting this PID's Linux rusage."""
+  peak_rss_bytes: int | None = None
+
+  def _wait4(self, pid, flags):
+    waited, status, usage = os.wait4(pid, flags)
+    if waited == self.pid:
+      self.peak_rss_bytes = usage.ru_maxrss * 1024  # Linux reports KiB.
+    return waited, status
+
+  def _internal_poll(self, _deadstate=None):
+    # Popen.poll and send_signal otherwise reap via waitpid, losing final rusage.
+    # CPython's POSIX implementation hook is absent from the public type stub.
+    return super()._internal_poll(_deadstate, _waitpid=self._wait4)  # ty: ignore[missing-attribute]
+
+  def _try_wait(self, wait_flags):
+    # Popen.wait calls this with its waitpid lock held.
+    try:
+      return self._wait4(self.pid, wait_flags)
+    except ChildProcessError:
+      # A vanished /proc entry can mean another waiter already reaped the child.
+      # Popen also maps ECHILD to returncode 0, but that cannot prove its RSS peak.
+      # The final memory check fails closed; database/digest checks separately
+      # reject missing or invalid output before any publication.
+      return self.pid, 0
+
+
 def compiler_memory(pid: int) -> tuple[int, int]:
   """Linux high-water marks include peaks between the watchdog's 250 ms samples."""
   try:
     fields = {line.split(':', 1)[0]: int(line.split()[1]) * 1024
               for line in Path(f'/proc/{pid}/status').read_text().splitlines()
               if line.startswith(('VmRSS:', 'VmHWM:', 'VmPeak:'))}
+    if not fields:
+      raise CompilerMemoryTeardown('compile_memory_teardown')
     return max(fields['VmRSS'], fields['VmHWM']), fields['VmPeak']
+  except CompilerMemoryTeardown:
+    raise
   except (OSError, KeyError, ValueError, IndexError) as exc:
     raise Unavailable('compile_memory_unavailable') from exc
 
@@ -349,7 +385,7 @@ def compile_extract(source: Path, output: Path, work: Path, allowed: Callable[[]
   check_offroad(allowed)
   budget = staging_budget(source.stat().st_size)
   check_compile_headroom()
-  with subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+  with CompilerProcess(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
     previous = time.monotonic()
     active_elapsed = 0.
     paused = False
@@ -361,10 +397,21 @@ def compile_extract(source: Path, output: Path, work: Path, allowed: Callable[[]
         check_space(work, MAX_DATABASE)
         try:
           rss, virtual = compiler_memory(process.pid)
-        except Unavailable:
-          # /proc can disappear between poll and the read when the child exits.
-          if process.poll() is None:
-            raise
+        except Unavailable as exc:
+          # Only a readable status with all Vm fields absent gets the longer
+          # grace: its mm cannot allocate again. Unreadable/malformed status
+          # retains the short fail-closed bound.
+          deadline = time.monotonic() + (10. if isinstance(exc, CompilerMemoryTeardown) else .25)
+          while True:
+            check_offroad(allowed)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+              raise Unavailable('compile_memory_unavailable') from None
+            try:
+              process.wait(timeout=min(.25, remaining))
+              break
+            except subprocess.TimeoutExpired:
+              pass
           break
         peak_rss, peak_virtual = max(peak_rss, rss), max(peak_virtual, virtual)
         if peak_rss > COMPILE_MAX_RSS:
@@ -379,6 +426,13 @@ def compile_extract(source: Path, output: Path, work: Path, allowed: Callable[[]
         if size > budget or active_elapsed > 7200:
           raise Unavailable('compile_resource_budget')
         time.sleep(.25)
+      # Every reap path uses wait4, including poll and Popen's signal checks.
+      # Missing per-child accounting (e.g. an external reaper) is not a zero peak.
+      if process.peak_rss_bytes is None:
+        raise Unavailable('compile_memory_unavailable')
+      peak_rss = max(peak_rss, process.peak_rss_bytes)
+      if peak_rss > COMPILE_MAX_RSS:
+        raise Unavailable('compile_memory_budget')
       if process.returncode:
         raise Unavailable('compile_failed')
     finally:
@@ -514,7 +568,6 @@ def provision(root: Path, lat: float, lon: float, allowed: Callable[[], bool], *
 
 
 def main() -> None:
-  import resource
   if len(sys.argv) != 5 or sys.argv[1] != '--compile':
     raise SystemExit('internal compiler invocation only')
   Path('/proc/self/oom_score_adj').write_text('1000')
