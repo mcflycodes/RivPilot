@@ -310,6 +310,7 @@ def test_supervisor_cancels_process_group_on_ignition_but_not_network_loss(tmp_p
 
   class Process:
     pid = 123
+    peak_rss_bytes = 0
     def __init__(self, **kwargs):
       self.permission = kwargs['args'][2]
       self.live = False
@@ -494,6 +495,7 @@ def test_supervisor_cleans_killed_staging_without_network_fix_or_retry(tmp_path)
   from openpilot.sunnypilot.mapd.control_map_manager import Supervisor
   class Process:
     pid = 123
+    peak_rss_bytes = 0
     def __init__(self, **_):
       self.live = False
     def start(self):
@@ -576,6 +578,7 @@ def test_compiler_excludes_thermal_pause_from_active_clock(tmp_path, monkeypatch
   polls = iter([None, None, None, 0, 0])
   class Process:
     pid = 123
+    peak_rss_bytes = 0
     returncode = 0
     def __enter__(self):
       return self
@@ -589,7 +592,7 @@ def test_compiler_excludes_thermal_pause_from_active_clock(tmp_path, monkeypatch
       pass
     def wait(self):
       pass
-  monkeypatch.setattr(p.subprocess, 'Popen', lambda *_, **__: Process())
+  monkeypatch.setattr(p, 'CompilerProcess', lambda *_, **__: Process())
   monkeypatch.setattr(p, 'compiler_memory', lambda _: (100 * p.MIB, 200 * p.MIB))
   monkeypatch.setattr(p.time, 'sleep', lambda _: None)
   growth = []
@@ -630,6 +633,7 @@ def test_compiler_aborts_before_spending_logger_reserve(tmp_path, monkeypatch):
   events = []
   class Process:
     pid = 123
+    peak_rss_bytes = 0
     returncode = None
     def __enter__(self):
       return self
@@ -641,7 +645,7 @@ def test_compiler_aborts_before_spending_logger_reserve(tmp_path, monkeypatch):
       events.append('kill')
     def wait(self):
       events.append('wait')
-  monkeypatch.setattr(p.subprocess, 'Popen', lambda *_, **__: Process())
+  monkeypatch.setattr(p, 'CompilerProcess', lambda *_, **__: Process())
   monkeypatch.setattr(p, 'compiler_memory', lambda _: (100 * p.MIB, 200 * p.MIB))
   monkeypatch.setattr(p.os, 'statvfs', lambda _: SimpleNamespace(f_bavail=5 * 1024 ** 3 + p.MIN_FREE, f_blocks=100 * 1024 ** 3, f_frsize=1))
   with pytest.raises(p.Unavailable, match='log_reserve'):
@@ -755,6 +759,7 @@ def test_compiler_active_clock_still_expires(tmp_path, monkeypatch):
   killed = []
   class Process:
     pid = 123
+    peak_rss_bytes = 0
     def __enter__(self):
       return self
     def __exit__(self, *_):
@@ -765,7 +770,7 @@ def test_compiler_active_clock_still_expires(tmp_path, monkeypatch):
       killed.append(True)
     def wait(self):
       pass
-  monkeypatch.setattr(p.subprocess, 'Popen', lambda *_, **__: Process())
+  monkeypatch.setattr(p, 'CompilerProcess', lambda *_, **__: Process())
   monkeypatch.setattr(p, 'compiler_memory', lambda _: (100 * p.MIB, 200 * p.MIB))
   with pytest.raises(p.Unavailable, match='compile_resource_budget'):
     p.compile_extract(source, tmp_path / 'output', tmp_path, lambda: True)
@@ -784,7 +789,8 @@ def test_real_compiler_with_production_memory_limits(source, tmp_path, capsys):
   assert p.digest(output) == p.digest(reference)  # index storage must not change map contents
   metrics = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
   assert 0 < metrics['peak_rss_bytes'] <= p.COMPILE_MAX_RSS
-  assert 0 < metrics['peak_virtual_bytes'] <= p.COMPILE_MAX_AS
+  # A child can exit before any /proc sample; only RSS has a final kernel measurement.
+  assert 0 <= metrics['peak_virtual_bytes'] <= p.COMPILE_MAX_AS
 
 
 @pytest.mark.parametrize('unreadable', [False, True])
@@ -792,6 +798,7 @@ def test_compiler_memory_watchdog_aborts(source, tmp_path, monkeypatch, capsys, 
   killed = []
   class Process:
     pid = 123
+    peak_rss_bytes = 0
     def __enter__(self):
       return self
     def __exit__(self, *_):
@@ -800,13 +807,15 @@ def test_compiler_memory_watchdog_aborts(source, tmp_path, monkeypatch, capsys, 
       return None
     def kill(self):
       killed.append('kill')
-    def wait(self):
+    def wait(self, timeout=None):
+      if timeout is not None:
+        raise p.subprocess.TimeoutExpired('compiler', timeout)
       killed.append('wait')
   def memory(_):
     if unreadable:
       raise p.Unavailable('compile_memory_unavailable')
     return p.COMPILE_MAX_RSS + 1, p.COMPILE_MAX_AS - 1
-  monkeypatch.setattr(p.subprocess, 'Popen', lambda *_, **__: Process())
+  monkeypatch.setattr(p, 'CompilerProcess', lambda *_, **__: Process())
   monkeypatch.setattr(p, 'compiler_memory', memory)
   monkeypatch.setattr(p, 'check_space', lambda *_: None)
   with pytest.raises(p.Unavailable, match='compile_memory_unavailable' if unreadable else 'compile_memory_budget'):
@@ -821,5 +830,5 @@ def test_compiler_memory_reads_kernel_high_water_marks(monkeypatch):
   monkeypatch.setattr(Path, 'read_text', lambda _: 'Name: python\nVmRSS: 100 kB\nVmHWM: 200 kB\nVmPeak: 300 kB\n')
   assert p.compiler_memory(123) == (200 * 1024, 300 * 1024)
   monkeypatch.setattr(Path, 'read_text', lambda _: 'Name: python\n')
-  with pytest.raises(p.Unavailable, match='compile_memory_unavailable'):
+  with pytest.raises(p.CompilerMemoryTeardown, match='compile_memory_teardown'):
     p.compiler_memory(123)

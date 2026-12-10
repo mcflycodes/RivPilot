@@ -66,7 +66,7 @@ def test_late_headroom_refusal_releases_retry_only_while_parked(harness, monkeyp
       allowed[0] = not onroad
       deny_headroom()
   monkeypatch.setattr(p, 'check_compile_headroom', headroom)
-  monkeypatch.setattr(p.subprocess, 'Popen', lambda *a, **k: pytest.fail('compiler must not start'))
+  monkeypatch.setattr(p, 'CompilerProcess', lambda *a, **k: pytest.fail('compiler must not start'))
   with pytest.raises(p.CompileDeferred):
     p.provision(harness.root, LAT, LON, lambda: allowed[0], now=NOW, fetch=harness.fetch, compile_map=p.compile_extract)
   assert len(calls) == 2
