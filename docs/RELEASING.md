@@ -82,7 +82,14 @@ For workflow validation before merge, dispatch the reviewed workflow branch with
 `-f source_sha=FULL_MAIN_SHA -f trial=true`. Source ancestry and exact main push CI
 remain mandatory. This uses the same standard ARM runner and AGNOS build/import
 checks, but uploads `prebuilt-trial-RUN_ID` for seven days instead of publishing
-staging. It writes no Git refs or release record and creates no promotion receipt.
+staging. The separate trial caller grants only `contents: read` and `actions: read`;
+the reusable build job inherits those permissions and never configures Git credentials
+in the trial path (the source and release record are public). Normal staging uses
+a separate caller with `contents: write` and the existing staging-writer lock.
+The trial repeats the publication guards, manifest, local commit and receipt validation,
+but never pushes a ref or release record. Its local receipt is not uploaded; only
+normal publication uploads `staging-provenance`. `SHA256SUMS` uses relative filenames
+so it can be checked from the downloaded artifact directory.
 The artifact includes the payload, manifest, size and checksum. Its numeric
 `RIVPILOT_BUILD` stamp is unchanged; only the run summary uses `Build N-trial`.
 The trial does not authorize installation or promotion. Normal builds still require
