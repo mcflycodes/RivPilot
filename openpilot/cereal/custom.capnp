@@ -299,6 +299,7 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
         model @3;      # the driving model's request (always in with Autospeed, by the arbiter's decision with combined on)
         leadGuard @4;  # the closing-lead acceleration guard
         leadBrake @5;  # the corroborated lead brake outside the urgent envelope
+        curve @7;      # curve braking preserved independently of model speed authority
         holdStop @6;   # a held stop (mapped sign until the driver goes, stopped lead close ahead)
       }
     }

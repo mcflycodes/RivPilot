@@ -518,7 +518,7 @@ stop, nothing announced) is the motivating case. Three things close it.
 **The final-limiter explanation** (`longitudinalPlanSP.finalLimiter`, every planner frame):
 the effective base target and the cap that set it (`baseTarget`, `baseSource`), every
 candidate in the planner's minimum with its acceleration and stop flag (`candidates`:
-mpc, cruise, model, leadGuard, leadBrake, holdStop), which one won (`winner`), what bounded
+mpc, cruise, model, leadGuard, leadBrake, holdStop, curve), which one won (`winner`), what bounded
 it after the minimum (`limiter`: none, handbackEasing, invalidInputs, recoveryRamp), who owns
 the stop (`stopOwner`), input validity (`modelValid`, `radarValid`, `mpcValid`, `planValid`,
 `inputsHealthy`), what backs the model's authority (`modelAuthority`: cruise, autospeed,
@@ -541,22 +541,20 @@ final selection; runs whenever openpilot controls the speed, in combined mode an
   truck does not deliver), a credible stop (the model's strict stop evidence, or a developing
   stop for at most one 10 s horizon), a standstill, a hold, or a bounded progress allowance.
   `modelControls`, `asking` and reason none are not reasons.
-- After more than 5 s (`DEFICIT_S`) of unexplained deficit the guard restores cruise authority
-  when combined speed control is deciding and the inputs are healthy: the arbiter refuses every
-  non-credible model authority (`ArbiterInputs.guard_recover`) and the planner's ordinary
-  hand-back easing (1 m/s³) and cruise ramp bring the speed back. Credible backing is never
-  refused: hard braking or FCW, a standstill, strict stop evidence, a mapped control ahead, a
-  lead, a developing stop within its horizon; the lead MPC, holds, curve caps, the driver and a
-  forced slowdown are candidates and caps the guard never touches. Where nothing can restore
-  cruise (Autospeed, degraded inputs) or the recovery makes no progress for 5 s, the persistent
-  "Speed below target / Check road / take control" alert is shown with one chime per episode
-  (`speedBelowTarget`; the planner raises it every frame and sets `speedGuard.chime` for the
-  first second, so soundd plays the single-shot prompt once). The alert stays until the deficit
-  resolves (within 1 mph of the target), a reason explains it for a full second, the driver
-  acts, or openpilot stops controlling the speed. Start and resolution are logged.
-- Once the speed is back the refusal is kept while the same unbacked request lasts and for 30 s
-  after it ends (`RECOVERY_HOLD_S`), so the slowdown is not readmitted into a saw-tooth. A driver
-  pedal ends every episode and refusal at once.
+- After more than 5 s (`DEFICIT_S`) of unexplained deficit the default action is the
+  persistent "Speed below target / Check road / take control" alert. Recovery may expedite
+  a nonbraking reset only with fresh GPS and CLEAR map evidence covering the stopping horizon,
+  healthy inputs, no radar track, no curve cap, no driver intervention, and an affirmative
+  nonbraking forecast. The proof is checked again on the arbitration frame. ANY model braking
+  request remains eligible for its ordinary admission; uncertainty is never a reason to discard
+  a brake. There is no post-recovery refusal timer. New hazards and clearance loss revoke
+  recovery immediately. The primary speed-policy fix remains the map/junction arbiter.
+- Recovery uses the existing handback easing and acceleration envelope. If it makes no progress
+  for 5 s, the guard alerts. The alert stays until speed is within 1 mph of target, a reason
+  explains the deficit for a full second, the driver acts, or longitudinal control ends.
+  Start and resolution are logged. Episode identity travels through alert selection to soundd:
+  preemption cannot consume an undelivered chime or restart one already delivered. The
+  `speedGuard.chime` first-second field is diagnostic; sound delivery uses `episodes`.
 - Bounded progress allowance: after engage or a base-target increase, frames in which the planner
   accelerates or the speed rises are excused for the time the cruise ramp needs (deficit over
   0.3 m/s², 5 to 30 s); frames without progress still count.
@@ -567,17 +565,12 @@ final selection; runs whenever openpilot controls the speed, in combined mode an
   ahead and no lead) is visible as the "Uncertain stop ahead / Model stopping, not on map"
   alert (`uncertainStop`, no chime) and is never overridden.
 
-**Bounded retention in the arbiter** (combined mode): model authority no longer persists without
-a reason. An ambiguous weak admission on CLEAR/EXCLUDED (a negative action whose plan has not
-settled, no ask) is provisional for 6 s (`AMBIGUOUS_CLEAR_FRAMES`); unless it becomes
-evidence-backed it is handed back and the ambiguous clause is inhibited until an ask, strict
-evidence, a lead, a control, an UNKNOWN map or a crawl lifts it. Reason none (a non-braking
-request, a demonstrably settled lower speed, a braking request the motorway gate refuses after a
-transition) is retained for at most 6 s (`NO_REASON_FRAMES`) before the hand-back; a developing
-stop (a slowing plan whose tail is still losing speed) backs the model for one 10 s horizon
-(`DEVELOPING_STOP_FRAMES`). Stops at lights and signs are unchanged: strict evidence, hard
-braking, a standstill, a mapped control and a lead keep their admission timing and are always
-credible. Every ask still enters on the frame it did before.
+**Braking retention in the arbiter**: ambiguous requests, sustained braking and finite
+braking under degraded inputs retain the existing admission and retention rules. No elapsed
+watchdog timeout expires them. A developing stop becomes unexplained after 10 s of continuous
+forecast uncertainty, so the guard can alert, while its braking authority remains intact.
+Curve braking remains an independent final candidate when model speed authority is absent.
+Uncorroborated strict stops are visible in both combined mode and Autospeed.
 
 Thresholds are starting values to validate on the road. Autospeed's accelerations are
 unchanged by the guard (the alert only); combined-off behaviour stays pinned to upstream.

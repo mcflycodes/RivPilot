@@ -17,6 +17,7 @@ MODEL = "model"
 LEAD_GUARD = "leadGuard"
 LEAD_BRAKE = "leadBrake"
 HOLD_STOP = "holdStop"
+CURVE = "curve"
 NONE = "none"
 # post-minimum limiters, as the capnp `FinalLimiter.Limiter` names
 LIMIT_NONE = "none"

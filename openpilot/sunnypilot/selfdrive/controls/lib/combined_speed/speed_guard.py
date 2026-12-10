@@ -1,39 +1,11 @@
-"""No-silent-slowdown guard: a sustained speed deficit below the effective base target must have a reason.
+"""A backstop for unexplained speed deficits, not a braking admission gate.
 
-Build 4 (2026-12-10). Owner mandate: drive the set speed or the limit; slow only for a real reason (a lead, a curve, a
-light or stop, the driver, a forced slowdown). The motivating case is the I-25 decay of the 2026-12-09 drive: 64 s of
-weak model braking (about -0.13 m/s^2) on a straight, empty, clear motorway took the truck from 62 to 42 mph against
-an 80 mph selection, with the model's plan never reaching a stop. Nothing announced it; the owner overrode with the gas.
-
-Pure decision logic, like the arbiter: the planner builds a `GuardInputs` every 20 Hz frame after its final selection
-and reads back a `GuardOutput`. The guard never commands acceleration itself. Its one control output, `recover`, is an
-arbiter input (`ArbiterInputs.guard_recover`): while set, only credible backing (hard, standstill, strict stop, mapped
-control, lead, a bounded developing stop) keeps or admits the model, so cruise has the speed back through the planner's
-ordinary switch easing and cruise ramp. It never overrides the lead MPC, a credible stop, a hold, a curve cap, the
-driver or a forced slowdown: those are reasons, and the arbiter admits credible evidence whatever the guard says.
-
-The rule (starting thresholds, to validate on the road):
-  - deficit: vEgo more than DEFICIT_MPH below the effective base target (the driver's selection capped by SLA, curve and
-    map caps) while openpilot controls the speed.
-  - unexplained: no evidence-backed reason this frame. Reasons: lead constraint, curve cap, limit transition, identified
-    (mapped) control, driver action, forced slowdown, degraded inputs, actuator saturation, bounded recovery (the planner
-    is accelerating and the speed is rising, within a bounded allowance), a credible stop (the model's own strict stop
-    evidence, or a developing stop for at most one plan horizon), a standstill, a hold. modelControls, asking and
-    reason none are NOT reasons.
-  - after more than DEFICIT_S of unexplained deficit: restore cruise authority (`recover`) when combined speed control
-    is deciding and the inputs are healthy; otherwise, or when the deficit still does not shrink RECOVERY_ALERT_S after
-    recovery began, show the persistent "Speed below target / Check road / take control" alert with one chime per
-    episode. The alert stays until the deficit resolves (within RESOLVED_MPH of the target), a reason explains it for a
-    second, the driver acts, or openpilot stops controlling the speed. Start and resolution are logged. Once the speed
-    is back, the refusal of non-credible model authority is kept while the same unbacked request lasts and for
-    RECOVERY_HOLD_S after it ends, so the slowdown is not readmitted into a saw-tooth; the driver's pedal ends it.
-  - bounded progress allowance: after engage or a base-target increase, frames in which the speed is rising (or the
-    planner is accelerating) are excused for the time the cruise ramp needs, ALLOWANCE_MIN_S to ALLOWANCE_MAX_S; frames
-    without progress still count.
-  - confirmed-go / no-motion timeout: a published release or departure (`go`) after which the truck does not move for
-    NO_MOTION_S, with no stopped lead close ahead and no driver pedal, raises the same alert (separate timer).
-  - uncertain stop: the model stopping on its own strict evidence with no mapped control and no lead is visible
-    (`uncertainStop`, the "Uncertain stop ahead" alert) and never overridden.
+After >3 mph deficit for >5 s, alert unless fresh positive clearance and healthy
+nonbraking evidence permit a handback. Every braking admission remains available.
+Recovery is cancelled immediately when clearance is lost or a slowing reason appears.
+No renewable refusal timer exists. Developing-stop uncertainty becomes visible after
+one forecast horizon without ever expiring the brake. Alert episode identity is carried
+through alert selection to soundd, where a selected episode starts its chime once.
 """
 from __future__ import annotations
 
@@ -61,7 +33,6 @@ TARGET_INCREASE_V = 0.5  # m/s: a base-target rise that restarts the progress al
 LIMIT_TRANSITION_S = 5.0  # s after the base target fell: the truck is slowing to a new cap
 EXPLAINED_RESET_S = 1.0  # s of continuous explanation that ends an unexplained count (a flickering track does not)
 RECOVERY_ALERT_S = 5.0  # s of recovery without progress before the alert
-RECOVERY_HOLD_S = 30.0  # s non-credible model authority stays refused after the deficit resolves and the unbacked request ends
 SATURATION_ACCEL = 0.3  # m/s^2 commanded above measured ...
 SATURATION_S = 2.0  # ... for this long: the truck is not delivering (grade, load); not the planner's doing
 NO_MOTION_S = 5.0  # s after a confirmed go without the truck moving
@@ -123,7 +94,8 @@ class GuardInputs:
   force_decel: bool = False
   uncorroborated_stop: bool = False  # strict model stop evidence with no mapped control and no lead
   recovering_ramp: bool = False  # the planner's own acceleration ramp (after a hold, an inhibition, a hand-back)
-  request_pending: bool = False  # the model asks for a slowdown no evidence backs (in or refused): the refusal is kept
+  clearance: bool = False  # positive current-frame clearance AND no model braking request
+  request_pending: bool = False  # diagnostic only: an unbacked request never extends recovery
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,7 +108,7 @@ class GuardOutput:
   chime: bool = False
   uncertain_stop: bool = False
   recovery: bool = False  # cruise authority restored in this episode
-  recover: bool = False  # the arbiter input: refuse non-credible model authority
+  recover: bool = False  # the arbiter input: expedite a cleared, nonbraking handback
   episodes: int = 0
   allowance_remaining: float = 0.
   no_motion_s: float = 0.
@@ -169,11 +141,11 @@ class SpeedGuard:
   allowance_frames: int = 0  # the bounded progress allowance left
   recovery: bool = False
   recovery_frames: int = 0  # frames since recovery began without progress
-  hold_frames: int = 0  # frames the recovery refusal is still held after resolution
   alert_frames: int = 0  # frames the alert has been shown this episode
   no_motion_frames: int = 0
   no_motion_alerted: bool = False
   episodes: int = 0
+  episode_active: bool = False
   limit_transition_frames: int = 0
   saturation_frames: int = 0
   long_active_prev: bool = False
@@ -237,35 +209,40 @@ class SpeedGuard:
     if resolved and self.state in (State.WATCHING, State.RECOVERING, State.ALERTING):
       self._log_resolution("the driver acted" if driver else "the speed is back at the target", inputs)
     if resolved:
+      self.episode_active = False
       self.unexplained_frames = self.explained_frames = 0
       self.recovery_frames = self.alert_frames = 0
-      if self.recovery:
-        self.hold_frames = round(RECOVERY_HOLD_S / PLANNER_DT) if not driver else 0
       self.recovery = False
     elif self.state is State.ALERTING and reasons and self.explained_frames * PLANNER_DT >= EXPLAINED_RESET_S:
       self._log_resolution(f"explained by {', '.join(r.value for r in reasons)}", inputs)
       self.alert_frames = 0
-    if driver:
-      self.hold_frames = 0
-    elif inputs.request_pending and self.hold_frames > 0:
-      self.hold_frames = round(RECOVERY_HOLD_S / PLANNER_DT)  # the same unbacked request is not readmitted while it lasts
-    else:
-      self.hold_frames = max(0, self.hold_frames - 1)
+      self.episode_active = False
+    # No renewable refusal timer: each frame needs affirmative clearance. A new
+    # reason or lost proof revokes recovery immediately, before the next arbitration.
+    recovery_allowed = (inputs.combined_active and inputs.inputs_healthy and inputs.clearance
+                        and not driver and not any(r not in (Reason.PROGRESS_ALLOWANCE, Reason.BOUNDED_RECOVERY)
+                                                   for r in reasons))
+    if not recovery_allowed:
+      self.recovery = False
+      self.recovery_frames = 0
 
     past_threshold = self.unexplained_frames * PLANNER_DT > DEFICIT_S
-    if past_threshold and not self.recovery and inputs.combined_active and inputs.inputs_healthy:
+    if past_threshold and not self.recovery and recovery_allowed:
       self.recovery = True
       self.recovery_frames = 0
-      self.episodes += 1
+      if not self.episode_active:
+        self.episodes += 1
+        self.episode_active = True
       cloudlog.warning(self._describe(deficit, inputs) + ": restoring cruise authority")
     elif self.recovery:
       self.recovery_frames = 0 if progress or not unexplained else self.recovery_frames + 1
-    alerting_now = past_threshold and (not inputs.combined_active or not inputs.inputs_healthy
+    alerting_now = past_threshold and (not recovery_allowed
                                        or (self.recovery and self.recovery_frames * PLANNER_DT > RECOVERY_ALERT_S))
     was_alerting = self.alert_frames > 0
     if alerting_now and not was_alerting:
-      if not self.recovery:
+      if not self.episode_active:
         self.episodes += 1
+        self.episode_active = True
       cloudlog.warning(self._describe(deficit, inputs) + f", recovery {'failed' if self.recovery else 'not possible'}: alerting the driver")
     if no_motion and not self.no_motion_alerted:
       self.no_motion_alerted = True
@@ -294,7 +271,7 @@ class SpeedGuard:
     self.state = state
     self.output = GuardOutput(state=state, deficit=deficit, deficit_s=self.unexplained_frames * PLANNER_DT, reasons=tuple(reasons),
                               alert=alert, chime=chime, uncertain_stop=uncertain_stop, recovery=self.recovery,
-                              recover=(self.recovery or self.hold_frames > 0) and not driver, episodes=self.episodes,
+                              recover=self.recovery and recovery_allowed, episodes=self.episodes,
                               allowance_remaining=self.allowance_frames * PLANNER_DT, no_motion_s=self.no_motion_frames * PLANNER_DT)
     return self.output
 

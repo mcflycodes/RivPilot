@@ -9,6 +9,8 @@ Pure-logic cases drive `SpeedGuard` and `SpeedArbiter` directly; planner cases d
 switching, final selection and publication through `ClosedLoop` (deterministic MPC, ideal acceleration integration).
 These are planner regressions, not road validation.
 """
+import json
+from pathlib import Path
 from dataclasses import replace
 from unittest.mock import Mock
 
@@ -60,10 +62,10 @@ def test_guard_is_idle_without_a_deficit_or_without_longitudinal_control():
 def test_unexplained_deficit_restores_cruise_authority_after_more_than_five_seconds():
   g = sg.SpeedGuard()
   for frame in range(1, FRAMES_5S + 1):
-    out = g.update(guard_inputs())
+    out = g.update(guard_inputs(clearance=True))
     assert out.state is sg.State.WATCHING and not out.recover and not out.alert, frame
     assert out.deficit == pytest.approx(35.8 - 27.) and out.deficit_s == pytest.approx(frame * DT)
-  out = g.update(guard_inputs())  # the first frame past 5 s
+  out = g.update(guard_inputs(clearance=True))  # the first frame past 5 s
   assert out.state is sg.State.RECOVERING and out.recover and out.recovery and not out.alert and out.episodes == 1
   assert out.reasons == ()
 
@@ -118,7 +120,7 @@ def test_limit_transition_explains_slowing_to_a_lowered_target_for_five_seconds(
 def test_model_controls_asking_and_reason_none_are_not_reasons(backing):
   g = sg.SpeedGuard()
   out = drive(g, FRAMES_5S + 1, backing=backing, model_in=backing is not Backing.NONE)
-  assert out.reasons == () and out.recover and out.state is sg.State.RECOVERING
+  assert out.reasons == () and out.alert and not out.recover
 
 
 def test_without_the_arbiter_the_guard_alerts_with_one_chime_per_episode():
@@ -150,20 +152,20 @@ def test_degraded_inputs_prevent_recovery_so_the_guard_only_explains():
 
 def test_recovery_that_makes_no_progress_escalates_to_the_alert_and_progress_does_not():
   g = sg.SpeedGuard()
-  out = drive(g, FRAMES_5S + 1)
+  out = drive(g, FRAMES_5S + 1, clearance=True)
   assert out.recover and not out.alert
   for frame in range(round(sg.RECOVERY_ALERT_S / DT)):
-    out = g.update(guard_inputs(backing=Backing.NONE, model_in=False, a_final=.1))  # cruise has it, but no progress
+    out = g.update(guard_inputs(clearance=True, backing=Backing.NONE, model_in=False, a_final=.1))  # cruise has it, but no progress
     assert not out.alert, frame
-  out = g.update(guard_inputs(backing=Backing.NONE, model_in=False, a_final=.1))
+  out = g.update(guard_inputs(clearance=True, backing=Backing.NONE, model_in=False, a_final=.1))
   assert out.alert and out.chime and out.recover and out.state is sg.State.ALERTING and out.episodes == 1
   # with progress (the planner accelerating) no alert is raised during recovery
   g = sg.SpeedGuard()
-  drive(g, FRAMES_5S + 1)
+  drive(g, FRAMES_5S + 1, clearance=True)
   v = 27.
   for _ in range(600):
     v += .6 * DT
-    out = g.update(guard_inputs(backing=Backing.NONE, model_in=False, a_final=.6, a_ego=.6, v_ego=v))
+    out = g.update(guard_inputs(clearance=True, backing=Backing.NONE, model_in=False, a_final=.6, a_ego=.6, v_ego=v))
     assert not out.alert
   assert out.state is sg.State.IDLE and not out.recovery
 
@@ -194,7 +196,7 @@ def test_progress_allowance_after_engage_is_bounded():
   assert out.allowance_remaining == pytest.approx(0.)
   for _ in range(FRAMES_5S + 1):
     out = g.update(guard_inputs(v_ego=25.8, a_final=.5, a_ego=.5))
-  assert out.recover and Reason.PROGRESS_ALLOWANCE not in out.reasons
+  assert out.alert and not out.recover and Reason.PROGRESS_ALLOWANCE not in out.reasons
 
 
 def test_target_increase_restarts_the_allowance_and_a_small_deficit_gets_the_minimum():
@@ -235,34 +237,26 @@ def test_uncertain_stop_is_visible_and_never_overridden():
   assert not drive(g, 1, backing=Backing.NONE, model_in=False, uncorroborated_stop=True).uncertain_stop
 
 
-def test_recovery_hold_refuses_readmission_for_a_bounded_time_then_releases():
+def test_recovery_has_no_refusal_hold_after_resolution():
   g = sg.SpeedGuard()
-  drive(g, FRAMES_5S + 1)
-  assert g.output.recover
-  out = drive(g, 1, v_ego=35.8, backing=Backing.NONE, model_in=False)  # resolved
-  assert out.state is sg.State.IDLE and out.recover and not out.recovery
-  for frame in range(round(sg.RECOVERY_HOLD_S / DT) - 2):
-    assert g.update(guard_inputs(v_ego=35.8, backing=Backing.NONE, model_in=False)).recover, frame
-  assert not g.update(guard_inputs(v_ego=35.8, backing=Backing.NONE, model_in=False)).recover
+  assert drive(g, FRAMES_5S + 1, clearance=True).recover
+  assert not drive(g, 1, clearance=True, v_ego=35.8, backing=Backing.NONE, model_in=False).recover
 
 
-def test_a_pending_unbacked_request_keeps_the_refusal_until_it_ends():
-  # the I-25 model kept asking for its weak slowdown for a minute: readmitting it after the hold would saw-tooth the speed
+def test_new_request_after_five_quiet_seconds_is_not_suppressed_for_120_seconds():
   g = sg.SpeedGuard()
-  drive(g, FRAMES_5S + 1)
-  out = drive(g, 1, v_ego=35.8, backing=Backing.NONE, model_in=False, request_pending=True)
-  assert out.state is sg.State.IDLE and out.recover
-  out = drive(g, 3 * round(sg.RECOVERY_HOLD_S / DT), v_ego=35.8, backing=Backing.NONE, model_in=False, request_pending=True)
-  assert out.recover  # still refused: the request never ended
-  out = drive(g, round(sg.RECOVERY_HOLD_S / DT) - 1, v_ego=35.8, backing=Backing.NONE, model_in=False)
-  assert out.recover
-  assert not drive(g, 1, v_ego=35.8, backing=Backing.NONE, model_in=False).recover  # the hold after the request ended
+  assert drive(g, FRAMES_5S + 1, clearance=True).recover
+  drive(g, 100, clearance=True, v_ego=35.8, backing=Backing.NONE, model_in=False)
+  for frame in range(2400):
+    out = g.update(guard_inputs(request_pending=True))
+    assert not out.recover
+    assert out.alert == (frame >= FRAMES_5S)
 
 
 @pytest.mark.parametrize('kw', [{'gas_pressed': True}, {'brake_pressed': True}, {'long_active': False}])
 def test_driver_action_or_disengagement_ends_the_episode_and_the_refusal(kw):
   g = sg.SpeedGuard()
-  drive(g, FRAMES_5S + 1)
+  drive(g, FRAMES_5S + 1, clearance=True)
   assert g.output.recover
   out = g.update(guard_inputs(**kw))
   assert not out.recover and not out.recovery and not out.alert
@@ -270,70 +264,42 @@ def test_driver_action_or_disengagement_ends_the_episode_and_the_refusal(kw):
 
 # --- the closed arbiter paths, pure --------------------------------------------------------------------------------------
 
-def test_reason_none_retention_is_bounded():
-  # :450 before: the model kept the speed with reason none until the strict reset proof, which a recovering tail never gives
+def test_reason_none_requires_positive_reset_evidence():
   a = arb.SpeedArbiter()
-  assert run(a, arbiter_inputs(accel=-0.8), arb.ENTER_CONFIRM_FRAMES).model_controls_speed
-  quiet = replace(arbiter_inputs(accel=0.), plan_tail_max=24., plan_v_end=24.)  # +2 m/s recovering tail
-  for frame in range(arb.NO_REASON_FRAMES - 1):
-    out = a.update(quiet)
-    assert out.model_controls_speed and out.reason is arb.Reason.NONE and out.backing is Backing.RETAINED, frame
-  out = a.update(quiet)
-  assert not out.model_controls_speed and out.backing is Backing.NONE
-  assert not run(a, quiet, 200).model_controls_speed  # no request, no re-admission
-  assert run(a, arbiter_inputs(accel=-0.8), arb.ENTER_CONFIRM_FRAMES).model_controls_speed  # a new ask re-enters as before
+  assert run(a, arbiter_inputs(accel=-.8), 40).model_controls_speed
+  quiet = replace(arbiter_inputs(accel=0.), plan_tail_max=24., plan_v_end=24.)
+  assert run(a, quiet, 600).model_controls_speed
+  assert a.backing is Backing.RETAINED
 
 
-def test_a_demonstrably_settled_lower_speed_under_clear_is_handed_back_within_the_bound():
-  # :243 before: an admitted brake survived a clear map indefinitely while its plan settled at a lower speed (48 in a 65)
+def test_settled_braking_is_retained_across_clear_map_transition():
   a = arb.SpeedArbiter()
-  assert run(a, arbiter_inputs(settled=True, v_ego=21.5, accel=-0.8), arb.ENTER_CONFIRM_FRAMES).model_controls_speed
-  clear = arbiter_inputs(settled=True, v_ego=21.5, accel=-0.8, evidence=CLEAR)
-  assert run(a, clear, arb.NO_REASON_FRAMES - 1).model_controls_speed
-  assert not a.update(clear).model_controls_speed
+  assert run(a, arbiter_inputs(settled=True, v_ego=21.5, accel=-.8), 40).model_controls_speed
+  clear = arbiter_inputs(settled=True, v_ego=21.5, accel=-.8, evidence=CLEAR)
+  assert run(a, clear, 600).model_controls_speed
 
 
-def test_motorway_authority_the_gate_would_not_admit_is_handed_back_after_the_bound():
-  # :434 before: existing ambiguous authority survived a motorway transition for as long as the model kept braking
+def test_admitted_braking_survives_motorway_transition():
   a = arb.SpeedArbiter()
-  surface = arbiter_inputs(v_ego=25., accel=-0.4, evidence=CLEAR)
-  assert a.update(surface).model_controls_speed  # ambiguous: admitted at once on a surface road
-  motorway = replace(surface, motorway=True)
-  for frame in range(arb.NO_REASON_FRAMES - 1):
-    out = a.update(motorway)
-    assert out.model_controls_speed and out.reason is arb.Reason.NONE, frame
-  out = a.update(motorway)
-  assert not out.model_controls_speed
-  out = run(a, motorway, 100)
-  assert not out.model_controls_speed and out.suppressed  # and the motorway gate keeps refusing the ambiguous request
-  # the credible motorway admissions are unchanged: sustained firm braking still comes in
-  firm = replace(motorway, model_accel=-1.2)
-  assert run(a, firm, arb.MOTORWAY_BRAKE_FRAMES).model_controls_speed
+  surface = arbiter_inputs(v_ego=25., accel=-.4, evidence=CLEAR)
+  assert a.update(surface).model_controls_speed
+  assert run(a, replace(surface, motorway=True), 600).model_controls_speed
 
 
 @pytest.mark.parametrize('evidence', [CLEAR, EXCLUDED])
-def test_ambiguous_weak_admission_on_clear_is_provisional_and_then_inhibited(evidence):
-  # :209 before: a weak negative action with an unsettled plan kept the model for as long as it lasted
+def test_ambiguous_weak_admission_is_never_expired(evidence):
   a = arb.SpeedArbiter()
-  weak = arbiter_inputs(v_ego=27., accel=-0.2, evidence=evidence)
-  out = a.update(weak)
-  assert out.model_controls_speed and out.backing is Backing.REQUEST  # admission timing unchanged: the first frame
-  for frame in range(arb.AMBIGUOUS_CLEAR_FRAMES - 1):
-    assert a.update(weak).model_controls_speed, frame
-  assert not a.update(weak).model_controls_speed
-  out = run(a, weak, 200)
-  assert not out.model_controls_speed and not out.asking and a.ambiguous_inhibited  # the same weak action is refused now
-  # a real ask lifts the inhibition and enters at once (ambiguous braking is still admitted immediately)
-  out = a.update(arbiter_inputs(v_ego=27., accel=-0.8, evidence=evidence))
-  assert out.model_controls_speed and not a.ambiguous_inhibited
+  weak = arbiter_inputs(v_ego=27., accel=-.2, evidence=evidence)
+  assert run(a, weak, 600).model_controls_speed
+  assert a.update(replace(weak, model_accel=-.8)).model_controls_speed
 
 
 @pytest.mark.parametrize('lift', ['strict', 'unknown', 'control', 'lead', 'crawl'])
-def test_ambiguous_inhibition_is_lifted_by_evidence(lift):
+def test_new_evidence_is_classified_after_prolonged_ambiguous_braking(lift):
   a = arb.SpeedArbiter()
   weak = arbiter_inputs(v_ego=27., accel=-0.2, evidence=CLEAR)
-  run(a, weak, arb.AMBIGUOUS_CLEAR_FRAMES + 5)
-  assert a.ambiguous_inhibited and not a.model_controls_speed
+  run(a, weak, 600)
+  assert a.model_controls_speed
   if lift == 'strict':
     out = a.update(arbiter_inputs(v_ego=27., accel=-0.2, evidence=CLEAR, plan_v_min=0.))
     assert out.model_controls_speed and out.backing is Backing.STRICT_STOP
@@ -345,27 +311,16 @@ def test_ambiguous_inhibition_is_lifted_by_evidence(lift):
     assert a.update(replace(weak, lead_reason=True)).model_controls_speed
   else:
     a.update(arbiter_inputs(v_ego=1., accel=-0.2, evidence=CLEAR))
-  assert not a.ambiguous_inhibited
+  assert a.model_controls_speed
 
 
-def test_guard_recovery_refuses_non_credible_authority_and_admits_credible_evidence():
-  a = arb.SpeedArbiter()
-  weak = arbiter_inputs(v_ego=27., accel=-0.4, evidence=UNKNOWN)
-  assert run(a, weak, 20).model_controls_speed
-  recover = replace(weak, guard_recover=True)
-  out = a.update(recover)
-  assert not out.model_controls_speed and out.guard_refused and out.backing is Backing.NONE
-  assert not run(a, recover, 100).model_controls_speed  # not re-admitted while the guard holds cruise
-  for credible, kw in [('strict', {'plan_v_min': 0.}), ('should_stop', {'should_stop': True}), ('hard', {'accel': -3.}), ('fcw', {'fcw': True}),
-                       ('control', {'evidence': AHEAD, 'kind': 'signal', 'distance': 200.}), ('standstill', {'v_ego': 0., 'standstill': True})]:
+def test_guard_recovery_never_vetoes_new_braking():
+  for kw in ({}, {'plan_v_min': 0.}, {'should_stop': True}, {'accel': -3.}, {'fcw': True},
+             {'evidence': AHEAD, 'kind': 'signal', 'distance': 200.}, {'v_ego': 0., 'standstill': True}):
     a = arb.SpeedArbiter()
-    run(a, recover, 5)
-    out = a.update(replace(arbiter_inputs(**{'v_ego': 27., 'accel': -0.4, 'evidence': UNKNOWN, **kw}), guard_recover=True))
-    assert out.model_controls_speed and out.credible, credible
-  a = arb.SpeedArbiter()
-  run(a, recover, 5)
-  out = a.update(replace(weak, guard_recover=True, lead_reason=True))
-  assert out.model_controls_speed and out.backing is Backing.LEAD
+    run(a, arbiter_inputs(accel=.2), 100)
+    brake = arbiter_inputs(**{'v_ego': 27., 'accel': -.4, 'evidence': UNKNOWN, **kw})
+    assert a.update(replace(brake, guard_recover=True, guard_clearance=True)).model_controls_speed
 
 
 def test_backing_classification():
@@ -397,16 +352,17 @@ def test_developing_stop_backing_is_bounded_to_one_horizon():
   out = a.update(developing)
   assert out.model_controls_speed and out.backing is Backing.REQUEST  # still in (an ask), no longer credible
   recover = replace(developing, guard_recover=True)
-  assert not a.update(recover).model_controls_speed
+  assert a.update(recover).model_controls_speed
   strict = replace(recover, plan_v_min=0.)
   out = a.update(strict)
   assert out.model_controls_speed and out.backing is Backing.STRICT_STOP  # strict evidence is credible whatever the count
 
 
+@pytest.mark.parametrize('prewarmed', [False, True])
 @pytest.mark.parametrize('evidence', [UNKNOWN, AHEAD, CLEAR, EXCLUDED])
 @pytest.mark.parametrize('case,frames', [('should_stop', 0), ('plan', 0), ('kinematic', 0), ('hard', 0), ('fcw', 0),
                                          ('ambiguous_firm', 0), ('ambiguous_weak', 0), ('slowing_settled', None)])
-def test_braking_admission_timing_is_unchanged(evidence, case, frames):
+def test_braking_admission_timing_is_unchanged(evidence, case, frames, prewarmed):
   """The frame on which each kind of request enters, as before the closures: stops and ambiguous braking at once in
   every map state; an ask with a settled plan after ENTER_CONFIRM_FRAMES where the map allows it, refused on CLEAR."""
   kw = {'v_ego': 25., 'evidence': evidence, 'kind': 'signal' if evidence is AHEAD else '', 'distance': 200. if evidence is AHEAD else 0.}
@@ -428,6 +384,8 @@ def test_braking_admission_timing_is_unchanged(evidence, case, frames):
     kw.update(accel=-0.3, plan_v_min=18., settled=True)
     frames = None if evidence in (CLEAR, EXCLUDED) else arb.ENTER_CONFIRM_FRAMES - 1
   a = arb.SpeedArbiter()
+  if prewarmed:
+    run(a, arbiter_inputs(v_ego=25., accel=.2), 100)
   admitted = None
   for frame in range(40):
     if a.update(arbiter_inputs(**kw)).model_controls_speed:
@@ -476,35 +434,30 @@ def i25_run(monkeypatch, combined=True, evidence=arb.MapEvidence.UNKNOWN, second
   return rows
 
 
-def test_i25_decay_without_the_guard_reproduces_the_drive(monkeypatch):
-  # fail-before: with the guard out of the loop the pre-change arbiter keeps the model and the truck decays as recorded
-  rows = i25_run(monkeypatch, guard=False)
-  assert all(row['model'] for row in rows[3:])
-  assert rows[-1]['mph'] < 50. and rows[-1]['retained'] and rows[-1]['authority'] == 'request'
-  assert all(row['reasons'] == [] for row in rows[3:])
-
-
-def test_i25_decay_is_recovered_by_the_guard_within_the_jerk_envelope(monkeypatch):
+def test_i25_unknown_braking_matches_immutable_main_baseline(monkeypatch):
+  baseline = json.loads((Path(__file__).parent / 'fixtures/speed_guard_main_baseline.json').read_text())
+  assert baseline['revision'] == '3c2100ae4d5a68623810c6834ecb113e23b185b2'
   rows = i25_run(monkeypatch)
-  lowest = min(row['mph'] for row in rows)
-  assert lowest > 61.9 - 2.5  # 5 s of -0.13 m/s^2 is about 1.5 mph; the recorded decay reached 42.3
-  recovered = next(row for row in rows if row['recovery'])
-  assert sg.DEFICIT_S <= recovered['t'] <= sg.DEFICIT_S + .2  # the first frame past 5 s of unexplained deficit
-  assert recovered['guard'] == 'recovering'
-  after = [row for row in rows if row['t'] > recovered['t'] + .1]
-  assert not any(row['model'] for row in after) and all(row['winner'] == 'cruise' for row in after)
-  assert rows[-1]['mph'] >= 79. and rows[-1]['guard'] == 'idle'
-  assert not any(row['alert'] or row['chime'] for row in rows)  # recovery worked: nothing to tell the driver
-  for prev, row in zip(rows, rows[1:], strict=False):
-    assert row['a'] <= prev['a'] + MODEL_SWITCH_JERK * DT + 1e-8  # the existing hand-back ramp, every frame
-  # the same weak request is refused for the rest of the hold
-  assert all(row['winner'] == 'cruise' for row in rows[-200:])
+  assert len(rows) == baseline['frames']
+  assert sum(row['model'] for row in rows) == baseline['model_frames']
+  assert rows[-1]['mph'] == pytest.approx(baseline['last']['mph'], abs=1e-8)
+  assert rows[-1]['a'] == pytest.approx(baseline['last']['a'], abs=1e-8)
+  assert rows[-1]['alert']  # braking matches immutable main; silent slowing does not
+
+
+def test_i25_unknown_clearance_preserves_braking_and_announces_deficit(monkeypatch):
+  rows = i25_run(monkeypatch)
+  assert all(row['model'] for row in rows[3:])
+  assert not any(row['recovery'] for row in rows)
+  first = next(row for row in rows if row['alert'])
+  assert sg.DEFICIT_S <= first['t'] <= sg.DEFICIT_S + .2
+  assert all(row['alert'] for row in rows if row['t'] >= first['t'])
 
 
 def test_i25_decay_with_a_compatible_map_is_handed_back_by_the_motorway_bound_first(monkeypatch):
   rows = i25_run(monkeypatch, evidence=arb.MapEvidence.CLEAR, seconds=20.)
   handed = next(row for row in rows[3:] if not row['model'])
-  assert handed['t'] <= arb.NO_REASON_FRAMES * DT + .1 and not any(row['model'] for row in rows[-200:])
+  assert handed['t'] <= 1.0 and not any(row['model'] for row in rows[-200:])
   assert rows[-1]['mph'] > 61.9 - 2.5
 
 
@@ -550,7 +503,7 @@ def test_the_guard_never_overrides_a_reason(monkeypatch, reason):
   expected = {'lead': 'leadConstraint', 'strict_stop': 'credibleStop', 'developing': 'credibleStop', 'hold': 'hold', 'gas': 'driverAction',
               'force_decel': 'forcedSlowdown', 'curve': 'curveCap', 'invalid': 'degradedInputs'}[reason]
   seen = False
-  seconds = 9. if reason == 'developing' else 12.  # a developing stop is credible for one horizon (10 s), then it is a request
+  seconds = 20.
   for frame in range(round(seconds / DT)):
     r.source['carState'].vEgo = v
     r.source['carState'].standstill = v < .01
@@ -567,8 +520,10 @@ def test_the_guard_never_overrides_a_reason(monkeypatch, reason):
     if reason == 'hold':
       assert stop and r.p.hold_stop
     out = r.p.guard
-    assert not out.recover and not out.alert, (frame, out)
-    if frame > 5:
+    assert not out.recover, (frame, out)
+    if reason != 'developing' or frame < 200:
+      assert not out.alert, (frame, out)
+    if frame > 5 and (reason != 'developing' or frame < 200):
       assert expected in [x.value for x in out.reasons], (frame, out.reasons)
       seen = True
     if reason in ('strict_stop', 'developing') and frame > 5:
@@ -577,8 +532,6 @@ def test_the_guard_never_overrides_a_reason(monkeypatch, reason):
 
 
 def test_strict_stop_still_enters_at_once_during_guard_recovery(monkeypatch):
-  rows = i25_run(monkeypatch, seconds=8.)
-  assert rows[-1]['recovery'] and rows[-1]['winner'] == 'cruise'
   r = ClosedLoop(monkeypatch, arb.MapEvidence.UNKNOWN)
   r.source['carState'].vCruise = 80. * CV.MPH_TO_KPH
   r.source['radarState'].leadOne.present = False
@@ -590,7 +543,8 @@ def test_strict_stop_still_enters_at_once_during_guard_recovery(monkeypatch):
   r.source['carState'].vEgo = v
   for _ in range(FRAMES_5S + 3):
     r.advance()
-  assert r.p.guard.recover and not r.p.model_controls_speed
+  assert r.p.guard.alert and r.p.model_controls_speed
+  r.p.guard = replace(r.p.guard, recover=True, recovery=True)  # stale recovery must never veto the next brake
   md.action.desiredAcceleration = -1.5
   md.velocity.x = np.linspace(v, 0., 33).tolist()
   a, stop, authority, reason = r.advance()
@@ -669,13 +623,17 @@ def test_speed_below_target_alert_is_delivered_with_one_chime(monkeypatch):
         shown += 1
         assert alerts[0].alert_text_1 == 'Speed below target' and alerts[0].alert_text_2 == 'Check road / take control'
         chimes += alerts[0].audible_alert == events.AudibleAlert.prompt
-  assert shown == 59 and chimes == round(sg.CHIME_S / DT)
+  assert shown == 59 and chimes == shown  # delivery is deduplicated by episode in Soundd, after selection
 
 
-def test_uncertain_stop_alert_is_delivered_without_a_chime(monkeypatch):
+@pytest.mark.parametrize("combined", [True, False])
+def test_uncertain_stop_alert_is_delivered_without_a_chime(monkeypatch, combined):
   from openpilot.sunnypilot.selfdrive.selfdrived import events
   from opendbc.car import structs
   r = ClosedLoop(monkeypatch, arb.MapEvidence.UNKNOWN)
+  r.p.params.combined = combined
+  if not combined:
+    r.p.model_controls_speed = True
   _publication_fields(r.p)
   r.p.events_sp = events.EventsSP()
   from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
@@ -716,9 +674,8 @@ def test_go_without_motion_is_announced_through_the_planner(monkeypatch):
   assert r.p.guard.alert and r.p.guard.state is sg.State.NO_MOTION
 
 
-def test_handback_from_guard_recovery_is_eased_at_the_switch_jerk(monkeypatch):
-  rows = i25_run(monkeypatch, seconds=10.)
-  recovered = next(i for i, row in enumerate(rows) if row['recovery'])
-  for prev, row in zip(rows[recovered:], rows[recovered + 1:], strict=False):
+def test_handback_with_clear_map_is_eased_at_the_switch_jerk(monkeypatch):
+  rows = i25_run(monkeypatch, evidence=CLEAR, seconds=10.)
+  for prev, row in zip(rows[3:], rows[4:], strict=False):
     assert row['a'] <= prev['a'] + MODEL_SWITCH_JERK * DT + 1e-8
   assert rows[-1]['a'] > 0.
