@@ -1642,7 +1642,14 @@
     "tools/rivpilot/tests/test_compiler_exit.py::test_exit_memory_race[True-running]",
     "tools/rivpilot/tests/test_compiler_exit.py::test_exit_between_samples_checks_final_peak[False]",
     "tools/rivpilot/tests/test_compiler_exit.py::test_exit_between_samples_checks_final_peak[True]",
-    "tools/rivpilot/tests/test_compiler_exit.py::test_real_compiler_sample_aligned_to_zombie"
+    "tools/rivpilot/tests/test_compiler_exit.py::test_real_compiler_sample_aligned_to_zombie",
+    "tools/rivpilot/tests/test_compiler_exit.py::test_compiler_wait4_accounts_only_its_pid[poll]",
+    "tools/rivpilot/tests/test_compiler_exit.py::test_compiler_wait4_accounts_only_its_pid[signal]",
+    "tools/rivpilot/tests/test_compiler_exit.py::test_compiler_wait4_accounts_only_its_pid[wait]",
+    "tools/rivpilot/tests/test_compiler_exit.py::test_external_reaper_cannot_supply_a_zero_rss_peak",
+    "tools/rivpilot/tests/test_compiler_exit.py::test_readable_no_mm_teardown_grace[onroad]",
+    "tools/rivpilot/tests/test_compiler_exit.py::test_readable_no_mm_teardown_grace[third_wait]",
+    "tools/rivpilot/tests/test_compiler_exit.py::test_readable_no_mm_teardown_grace[timeout]"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,
