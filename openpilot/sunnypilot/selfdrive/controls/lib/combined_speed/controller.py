@@ -15,7 +15,8 @@ from openpilot.cereal import custom
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import (HANDBACK_MIN_SPEED, ArbiterInputs, ArbiterOutput, Hold,
                                                                                 MapEvidence, Reason, SpeedArbiter)
-from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.map_corroboration import Evidence, MapCorroboration, MAX_SAMPLE_AGE_S, MAX_HORIZONTAL_ACCURACY_M
+from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.map_corroboration import (Evidence, MapCorroboration, MAX_SAMPLE_AGE_S,
+                                                                                      MAX_HORIZONTAL_ACCURACY_M, stopping_horizon_m)
 
 PARAM = "RivPilotCombinedSpeed"
 PLAN_POINTS = 33  # ModelConstants.IDX_N: a complete model plan
@@ -253,6 +254,8 @@ def arbiter_inputs(sm, long_active: bool, fcw: bool, evidence: Evidence, model_v
     lead_reason = False
   return ArbiterInputs(nonmodel_target=target, plan_tail_min=min(tail) if tail else 0., plan_tail_max=max(tail) if tail else 0.,
                        lead_reason=lead_reason,
+                       junction_clear=(getattr(evidence, "junction_clear", False) and evidence.highway in {"primary", "trunk", "secondary"}
+                                       and evidence.horizon_m >= stopping_horizon_m(v_ego)),
                        v_ego=v_ego, long_active=long_active, model_accel=accel, model_should_stop=bool(md.action.shouldStop),
                        plan_x_end=plan_x_end, plan_v_min=plan_v_min, plan_valid=plan_valid, fcw=fcw,
                        map_evidence=evidence.kind, motorway=evidence.highway == "motorway", standstill=bool(cs.standstill), model_valid=model_valid,

@@ -36,6 +36,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 
 from openpilot.common.swaglog import cloudlog
@@ -91,6 +92,7 @@ class Evidence:
   horizon_m: float = 0.0  # the horizon the lookup covered
   highway: str = ""  # current confident match; never retained through an unknown/stale result
   control_id: int | None = None  # globally stable OSM node identity, independent of distance / selected road edge
+  junction_clear: bool = False  # fresh doubled-horizon proof; never held through UNKNOWN
 
 
 UNKNOWN = Evidence(MapEvidence.UNKNOWN)
@@ -124,6 +126,7 @@ def open_lookup(paths: Iterable[Path]) -> Lookup | None:
   """Open the databases on the calling thread; returns a lookup callable for that thread, or None when nothing is
   usable."""
   from tools.rivpilot.osm.lookup import ControlMap, lookup_across
+  from tools.rivpilot.osm.junction_route import JunctionRoute
 
   maps = []
   for path in paths:
@@ -136,11 +139,17 @@ def open_lookup(paths: Iterable[Path]) -> Lookup | None:
   if not maps:
     return None
 
+  routes = [JunctionRoute(m) for m in maps]
+
   def lookup(sample: GpsSample) -> Evidence:
     horizon = stopping_horizon_m(sample.speed)
     result = lookup_across(maps, sample.lat, sample.lon, sample.bearing_deg, sample.speed, lookahead_m=horizon)
     evidence = classify(result, horizon)
-    return replace(evidence, mono_time=sample.mono_time)
+    relevant = [route for route in routes if route.covers_position(sample.lat, sample.lon)]
+    clearance = (bool(relevant) and evidence.kind is MapEvidence.CLEAR and evidence.highway in {"primary", "trunk", "secondary"}
+                 and all(route.clear(sample.lat, sample.lon, sample.bearing_deg, max(120., 2 * horizon), now=datetime.now(UTC).timestamp())
+                         for route in relevant))
+    return replace(evidence, mono_time=sample.mono_time, junction_clear=clearance)
 
   return lookup
 
@@ -240,6 +249,9 @@ class MapCorroboration:
     now = self._clock() if now is None else now
     with self._lock:
       evidence, definite = self._evidence, self._definite
+      sample = self._sample
+    if sample is None or not -.1 <= now - sample.mono_time <= MAX_SAMPLE_AGE_S or self._failed:
+      evidence = replace(evidence, junction_clear=False)
     coverage_lost = evidence.status == "no_coverage" and definite is not None and definite.kind in (MapEvidence.CLEAR, MapEvidence.EXCLUDED)
     if evidence.kind is MapEvidence.UNKNOWN and not coverage_lost and definite is not None and -.1 <= now - definite.mono_time <= MAX_EVIDENCE_AGE_S:
       return Evidence(definite.kind, definite.control_kind, definite.distance_m, definite.applies, definite.mono_time,
