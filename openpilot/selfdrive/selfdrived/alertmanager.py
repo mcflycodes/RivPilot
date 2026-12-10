@@ -30,6 +30,13 @@ class AlertEntry:
   end_frame: int = -1
   added_frame: int = -1
 
+  def priority_key(self):
+    assert self.alert is not None
+    # Persistent guard diagnostics yield to non-guard alerts at equal priority.
+    # Upstream alerts retain their original priority/start-frame ordering.
+    guard = self.alert.alert_type.split('/', 1)[0] in ('speedBelowTarget', 'uncertainStop')
+    return self.alert.priority, not guard, self.start_frame
+
   def active(self, frame: int) -> bool:
     return frame <= self.end_frame
 
@@ -60,8 +67,8 @@ class AlertManager:
       if v.alert.event_type in clear_event_types:
         v.end_frame = -1
 
-      # sort by priority first and then by start_frame
-      greater = ae.alert is None or (v.alert.priority, v.start_frame) > (ae.alert.priority, ae.start_frame)
+      # Priority first; guard diagnostics yield ties before the upstream start-frame rule.
+      greater = ae.alert is None or v.priority_key() > ae.priority_key()
       if v.active(frame) and greater:
         ae = v
 

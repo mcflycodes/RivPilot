@@ -75,8 +75,9 @@ def test_curve_braking_survives_model_handback(monkeypatch):
     assert not r.p.guard.recover
 
 
+@pytest.mark.parametrize('event', ['speedBelowTarget', 'uncertainStop'])
 @pytest.mark.parametrize('preempt_before_first', [False, True])
-def test_episode_chime_survives_alert_selection_without_replaying(preempt_before_first):
+def test_episode_chime_survives_alert_selection_without_replaying(preempt_before_first, event):
   from types import SimpleNamespace
   from opendbc.car import structs
   from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
@@ -94,6 +95,7 @@ def test_episode_chime_survives_alert_selection_without_replaying(preempt_before
   manager = AlertManager()
   plan = custom.LongitudinalPlanSP.new_message()
   plan.speedGuard.episodes = 1
+  plan.speedGuard.uncertainEpisodes = 1
   plan.speedGuard.alert = True
   starts = 0
   # Preempt either before delivery (longer than the old one-second window), or
@@ -101,9 +103,10 @@ def test_episode_chime_survives_alert_selection_without_replaying(preempt_before
   for frame in range(400):
     if frame == 300:
       plan.speedGuard.episodes = 2
+      plan.speedGuard.uncertainEpisodes = 2
     plan.speedGuard.chime = frame < 100 or 300 <= frame < 400
     receiver = events.EventsSP()
-    receiver.add(custom.OnroadEventSP.EventName.speedBelowTarget)
+    receiver.add(getattr(custom.OnroadEventSP.EventName, event))
     low = receiver.create_alerts([events.ET.WARNING], [structs.CarParams(), structs.CarState(),
                                                        {'longitudinalPlanSP': plan}, False, 0, None])
     manager.add_many(frame, low)
