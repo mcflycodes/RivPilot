@@ -246,7 +246,8 @@ class ModularAssistiveDrivingSystem:
       if not allowed and (self.active or (self.enabled and previous_state == State.disabled)):
         # Retain an already granted session while paused (including brake pause),
         # but never arm a new session or resume until every relevant panda agrees.
-        self.state_machine.state = State.disabled if previous_state == State.disabled else State.paused
+        # Unexpected authorization loss while active requires a fresh request.
+        self.state_machine.state = State.paused if previous_state == State.paused else State.disabled
         self.enabled = self.state_machine.state == State.paused
         self.active = False
         self.events_sp.add(EventNameSP.rivianLateralUnavailable)

@@ -164,6 +164,7 @@ def test_missing_or_disagreeing_pandas_block_all_active_states(pandas):
     tick(sd, cs, sp=(SP.lkasEnable,))
     assert not sd.mads.active
     assert sd.events_sp.contains(ET.NO_ENTRY)
+    assert sd.mads.state_machine.state == (State.paused if state == State.paused else State.disabled)
 
 
 @pytest.mark.parametrize('cancel', [False, True])
