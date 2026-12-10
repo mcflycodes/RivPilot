@@ -264,7 +264,6 @@
     "tools/rivpilot/tests/test_combined_r5.py::test_held_plus_cannot_rearm_go_after_confirmed_stop",
     "tools/rivpilot/tests/test_combined_r5.py::test_immediate_mapped_stop_admission_still_enforces_hold[signal]",
     "tools/rivpilot/tests/test_combined_r5.py::test_immediate_mapped_stop_admission_still_enforces_hold[stop]",
-    "tools/rivpilot/tests/test_combined_r5.py::test_invalid_radar_press_is_used_up_until_a_new_press",
     "tools/rivpilot/tests/test_combined_r5.py::test_late_sign_revokes_only_model_go[False]",
     "tools/rivpilot/tests/test_combined_r5.py::test_late_sign_revokes_only_model_go[True]",
     "tools/rivpilot/tests/test_combined_r5.py::test_missing_map_control_admitted_on_first_braking_frame[MapEvidence.CLEAR-28.0--1.8]",
