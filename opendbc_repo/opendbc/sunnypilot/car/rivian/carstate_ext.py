@@ -11,6 +11,7 @@ from opendbc.car import Bus, structs
 from opendbc.can.parser import CANParser
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.rivian.values import DBC
+from opendbc.car.rivian.stalk import StalkRequestFilter
 from opendbc.safety import ALTERNATIVE_EXPERIENCE
 from opendbc.sunnypilot.car.rivian.acc_fault_recorder import AccFaultRecorder
 from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
@@ -34,6 +35,11 @@ class CarStateExt:
     self.distance_button = 0
     self.increase_counter = 0
     self.decrease_counter = 0
+    self.vdm_adas_status: list[dict] | None = None
+    self.stalk_filter = StalkRequestFilter()
+    self.stalk_gear_operation = False
+    self.mads_enabled = False  # card supplies session feedback for disable-only stalk handling
+    self.filtered_stalk_request: int | None = None
     self.vdm_user_adas_request = 0
     self._lkas_pending = False
     self.acc_fault_recorder = AccFaultRecorder()
@@ -51,7 +57,7 @@ class CarStateExt:
 
   def update_stalk_controls(self, ret: structs.CarState, can_parsers: dict[StrEnum, CANParser]) -> list:
     cp = can_parsers[Bus.pt]
-    vdm = int(cp.vl["VDM_AdasSts"]["VDM_UserAdasRequest"])
+    vdm = self.filtered_stalk_request if self.filtered_stalk_request is not None else int(cp.vl["VDM_AdasSts"]["VDM_UserAdasRequest"])
 
     button_events = []
 
@@ -134,7 +140,7 @@ class CarStateExt:
           self.set_speed -= conversion
 
       # VDM_UserAdasRequest: 0=IDLE, 1=UP_1, 2=UP_2, 3=DOWN_1, 4=DOWN_2
-      vdm_request = int(cp.vl["VDM_AdasSts"]["VDM_UserAdasRequest"])
+      vdm_request = self.filtered_stalk_request if self.filtered_stalk_request is not None else int(cp.vl["VDM_AdasSts"]["VDM_UserAdasRequest"])
       stalk_down2 = vdm_request == 4
       stalk_down = vdm_request in (3, 4)
 
@@ -201,7 +207,30 @@ class CarStateExt:
 
     return button_events
 
+  def filter_stalk_requests(self, ret: structs.CarState, can_parsers: dict[StrEnum, CANParser]) -> None:
+    cp = can_parsers[Bus.pt]
+    prndl_request = int(cp.vl["VDM_PropStatus"]["VDM_Prndl_Request"])
+    messages = self.vdm_adas_status or []
+    filtered = []
+    rejected_in_batch = False
+    # Preserve every counter-bearing frame, including batches; neutralize only
+    # the ADAS request on the ACM-facing copy. Native PRNDL CAN is untouched.
+    for msg in messages:
+      request = self.stalk_filter.update(int(msg["VDM_UserAdasRequest"]), ret, prndl_request, self.mads_enabled)
+      rejected_in_batch |= msg["VDM_UserAdasRequest"] != 0 and request == 0
+      filtered.append(dict(msg, VDM_UserAdasRequest=request))
+    self.vdm_adas_status = filtered
+    self.filtered_stalk_request = self.stalk_filter.update(
+      int(cp.vl["VDM_AdasSts"]["VDM_UserAdasRequest"]), ret, prndl_request, self.mads_enabled)
+    self.stalk_gear_operation = self.stalk_filter.gear_operation or rejected_in_batch
+    if self.stalk_gear_operation:
+      self._lkas_pending = False
+      self.vdm_user_adas_request = 0
+      self._resume_eligible = False
+      self._resume_acc_counter = 0
+
   def update_ext(self, ret: structs.CarState, can_parsers: dict[StrEnum, CANParser]) -> None:
+    self.filter_stalk_requests(ret, can_parsers)
     button_events = []
 
     if self.CP_SP.flags & RivianFlagsSP.LONGITUDINAL_HARNESS_UPGRADE:
