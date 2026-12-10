@@ -24,12 +24,12 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 
 MPH = CV.MPH_TO_MS
 BRIDGE_WINDOW_S = 1.5  # the synthetic bridge's solution expiry after each 1 Hz publish
-PHASES = {"quiet_slowdown": (2., 30.), "lead": (30., 50.), "recovery": (50., 90.)}
+PHASES = {"quiet_slowdown": (2., 22.), "lead": (22., 38.), "recovery": (38., 60.)}
 
 
 @dataclass
 class Script:
-  duration_s: float = 90.
+  duration_s: float = 60.  # the gate replays this drive a dozen times per selftest copy: keep it short
   engage_s: float = 2.
   set_mph: float = 65.
   limit_mph: float = 55.
@@ -39,7 +39,7 @@ class Script:
   quiet_decel: float = -0.2  # the model's unexplained request during the quiet phase (0: no slowdown)
   quiet_decel_s: float = 10.
   lead: bool = True  # a slower lead appears in the lead phase
-  lead_gap0_m: float = 70.
+  lead_gap0_m: float = 60.
   lead_v: float = 12.
   lead_decel: float = -0.8  # the model's request while the lead closes
   recovery_accel: float = 0.5  # the model's request in the recovery phase up to recovery_v (0: none)

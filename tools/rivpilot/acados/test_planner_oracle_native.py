@@ -49,7 +49,7 @@ def test_native_solver_with_the_real_update_targets(drive, monkeypatch):
   run = metrics["run"]
   assert run["solver"] == "native" and run["solver_is_approximation"] is False
   assert "approximation" not in run["solver_label"] and "approximation" not in (REPORT / "warning" / "report.md").read_text()
-  assert len(calls) == len(rows) > 1500
+  assert len(calls) == len(rows) > 1100
   assert all(r["mpc_valid"] == "True" for r in rows[20:])
   lead = metrics["lead"]
   assert lead["episodes"] == 1 and lead["per_episode"][0]["min_gap_m"] > 15.
@@ -65,7 +65,7 @@ def test_native_solver_with_the_real_update_targets(drive, monkeypatch):
   quiet = [float(r["a_mpc"]) for r in fx.phase_frames(rows, "quiet_slowdown") if r["long_active"] == "True"][40:]
   assert quiet and sum(1 for a in quiet if a > 0.) / len(quiet) > 0.8, (min(quiet), max(quiet), sum(1 for a in quiet if a > 0.) / len(quiet))
   closing = [r for r in fx.phase_frames(rows, "lead") if r["lead"] == "True"]
-  assert len(closing) > 300 and all(float(r["a_target"]) <= float(r["a_mpc"]) + 1e-6 for r in closing)
+  assert len(closing) > 250 and all(float(r["a_target"]) <= float(r["a_mpc"]) + 1e-6 for r in closing)
   assert any(r["plan_source"].startswith("lead") for r in rows), {r["plan_source"] for r in rows}
 
 

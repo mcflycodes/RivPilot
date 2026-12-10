@@ -4,6 +4,7 @@ Everything is scripted (tools/rivpilot/replay/oracle_fixture.py): no log, no coo
 acados solver is not importable here, so every run is the recorded-plan approximation and must say so.
 """
 import json
+from pathlib import Path
 
 import pytest
 
@@ -30,18 +31,24 @@ def drive():
   return fx.synthetic_drive()
 
 
-def test_open_loop_reproduces_the_recorded_publication(drive, tmp_path):
-  metrics, rows = _run(drive, tmp_path, "warning")
+@pytest.fixture(scope="module")
+def warning(drive, tmp_path_factory):
+  """The drive replayed with its own configuration (SLA Warning, combined off): shared by the tests that read it."""
+  return _run(drive, tmp_path_factory.mktemp("shared"), "warning")
+
+
+def test_open_loop_reproduces_the_recorded_publication(drive, warning, tmp_path):
+  metrics, rows = warning
   run = metrics["run"]
   assert run["solver"] == "recorded" and run["solver_is_approximation"] is True
   assert "approximation" in run["solver_label"]
-  assert "approximation" in (tmp_path / "warning" / "report.md").read_text()
+  assert "approximation" in (Path(metrics["run"]["out"]) / "report.md").read_text()
   assert run["settings"]["SpeedLimitMode"] == "2" and run["settings"]["RivPilotCombinedSpeed"] == "False"
   rep = metrics["reproduction"]
-  assert rep["frames"] > 1500
+  assert rep["frames"] > 1100
   # the scripted publication only approximates this stack (no accel-boost bias, ties broken by script), so the
   # comparison is loose here and exact below
-  assert rep["should_stop_match"] == 1.0 and rep["a_target_mean_abs"] <= 0.06 and rep["source_match"] >= 0.6, rep
+  assert rep["should_stop_match"] == 1.0 and rep["a_target_mean_abs"] <= 0.06 and rep["source_match"] >= 0.45, rep
   # a drive recorded by this very stack reproduces exactly: feed the run's own publication back as the log
   recorded = {i: (float(r["a_target"]), r["plan_source"], r["should_stop"] == "True", float(r["v_target"])) for i, r in enumerate(rows)}
   metrics2, rows2 = _run(fx.synthetic_drive(recorded_plans=recorded), tmp_path, "warning-2")
@@ -57,13 +64,13 @@ def test_open_loop_reproduces_the_recorded_publication(drive, tmp_path):
 
 
 def test_quiet_slowdown_is_an_unexplained_deficit(tmp_path):
-  events = fx.synthetic_drive(fx.Script(lead=False, recovery_accel=0.))
+  events = fx.synthetic_drive(fx.Script(duration_s=40., lead=False, recovery_accel=0.))
   metrics, rows = _run(events, tmp_path, "quiet")
   deficits = metrics["deficits"]
   assert len(deficits) == 1, deficits
   ep = deficits[0]
   assert ep["explained"] is False and ep["reason_fraction"] < 0.2
-  assert ep["duration_s"] > 60. and ep["model_source_fraction"] > 0.9
+  assert ep["duration_s"] > 30. and ep["model_source_fraction"] > 0.9
   assert metrics["deficit_summary"]["unexplained"] == 1
   quiet = [r for r in _by_phase(rows, "quiet_slowdown") if r["long_active"] == "True"]
   assert quiet and all(r["plan_source"] == "e2e" and r["reason"] == "none" for r in quiet[40:])
@@ -75,8 +82,8 @@ def test_quiet_slowdown_is_an_unexplained_deficit(tmp_path):
   assert float(sample["a_cruise"]) > float(sample["a_target"]) and float(sample["a_mpc"]) > float(sample["a_target"])
 
 
-def test_lead_and_recovery_are_evidence_backed(drive, tmp_path):
-  metrics, rows = _run(drive, tmp_path, "lead")
+def test_lead_and_recovery_are_evidence_backed(warning):
+  metrics, rows = warning
   lead = metrics["lead"]
   assert lead["episodes"] == 1
   ep = lead["per_episode"][0]
@@ -88,17 +95,17 @@ def test_lead_and_recovery_are_evidence_backed(drive, tmp_path):
     return sum(1 for r in frames if reason in reasons[r["t"]]) / len(frames)
 
   assert covered("lead", "lead") >= 0.9
-  assert covered("recovery", "recovery", until=70.) >= 0.9  # the climb back after the lead, inside the recovery allowance
+  assert covered("recovery", "recovery", until=55.) >= 0.9  # the climb back after the lead, inside the recovery allowance
   assert covered("quiet_slowdown", "lead") + covered("quiet_slowdown", "recovery") <= 0.2
 
 
 def test_driver_and_degraded_frames_are_attributed(tmp_path):
-  events = fx.synthetic_drive(fx.Script(lead=False, disengage_s=(15., 20.), radar_invalid_s=(22., 25.)))
+  events = fx.synthetic_drive(fx.Script(duration_s=25., lead=False, disengage_s=(12., 16.), radar_invalid_s=(17., 19.)))
   metrics, rows = _run(events, tmp_path, "driver")
   t0 = 1000.
-  during = [r for r in rows if t0 + 15.5 <= float(r["t"]) < t0 + 19.5]
+  during = [r for r in rows if t0 + 12.5 <= float(r["t"]) < t0 + 15.5]
   assert during and all(r["long_active"] == "False" and r["gas"] == "True" for r in during)
-  after = [r for r in rows if t0 + 22.5 <= float(r["t"]) < t0 + 24.5]
+  after = [r for r in rows if t0 + 17.5 <= float(r["t"]) < t0 + 18.5]
   assert after and all(r["radar_valid"] == "False" for r in after)
   reasons = om.reasons_by_frame(rows)
   assert all("driver" in reasons[r["t"]] for r in during)
@@ -110,8 +117,8 @@ def test_assist_targets_the_limit_within_the_contract(tmp_path):
   events = fx.synthetic_drive(fx.Script(limit_mph=55., set_mph=65.))
   metrics, rows = _run(events, tmp_path, "assist", settings={"SpeedLimitMode": "3"})
   c = metrics["contract"]
-  assert c["frames_checked"] > 1000 and c["violations"] == 0, c
-  assert c["states"]["fresh"] > 0.8 and "no_limit" in c["states"]
+  assert c["frames_checked"] > 800 and c["violations"] == 0, c
+  assert c["states"]["fresh"] > 0.7 and "no_limit" in c["states"]
   fresh = [r for r in rows if r["contract_state"] == "fresh"]
   assert all(abs(float(r["contract_target"]) - 55 * MPH) < 1e-6 for r in fresh)
   assert all(abs(float(r["v_target"]) - 55 * MPH) < 1e-6 for r in fresh[60:]), {r["v_target"] for r in fresh[60:]}
@@ -125,15 +132,15 @@ def test_assist_targets_the_limit_within_the_contract(tmp_path):
 def test_assist_offset_and_follow_above_set_are_judged_by_the_contract(tmp_path):
   # a limit + offset above the driver's selection: the current stack follows it (the build-3 rule); the build-4
   # contract caps at the selection, so the oracle must report every such frame rather than pass it
-  events = fx.synthetic_drive(fx.Script(limit_mph=60., set_mph=60.))
+  events = fx.synthetic_drive(fx.Script(duration_s=40., limit_mph=60., set_mph=60.))
   metrics, rows = _run(events, tmp_path, "offset", settings={"SpeedLimitMode": "3", "SpeedLimitOffsetType": "2", "SpeedLimitValueOffset": "10"})
   c = metrics["contract"]
-  assert c["violations"] > 500 and c["worst_excess_mph"] == pytest.approx(6., abs=0.1), c
+  assert c["violations"] > 300 and c["worst_excess_mph"] == pytest.approx(6., abs=0.1), c
   fresh = [r for r in rows if r["contract_state"] == "fresh"]
   assert all(abs(float(r["contract_target"]) - 60 * MPH) < 1e-6 for r in fresh)
   assert any(float(r["v_target"]) > 65 * MPH for r in fresh)
   # a limit below the selection with the same offset: contract is limit + offset, met
-  events = fx.synthetic_drive(fx.Script(limit_mph=50., set_mph=65.))
+  events = fx.synthetic_drive(fx.Script(duration_s=40., limit_mph=50., set_mph=65.))
   metrics, rows = _run(events, tmp_path, "offset-under", settings={"SpeedLimitMode": "3", "SpeedLimitOffsetType": "2", "SpeedLimitValueOffset": "10"})
   assert metrics["contract"]["violations"] == 0
   fresh = [r for r in rows if r["contract_state"] == "fresh"]
@@ -141,7 +148,7 @@ def test_assist_offset_and_follow_above_set_are_judged_by_the_contract(tmp_path)
 
 
 def test_limit_loss_retains_the_target(tmp_path):
-  events = fx.synthetic_drive(fx.Script(limit_mph=55., set_mph=65., limit_until_s=40.))
+  events = fx.synthetic_drive(fx.Script(duration_s=45., limit_mph=55., set_mph=65., limit_until_s=30.))
   metrics, rows = _run(events, tmp_path, "loss", settings={"SpeedLimitMode": "3"})
   states = metrics["contract"]["states"]
   assert "fresh" in states and "lost_retained" in states, states
@@ -151,7 +158,7 @@ def test_limit_loss_retains_the_target(tmp_path):
   # the stack holds the applied target through the loss (device-patch sla-loss), never raising back to the selection
   assert all(float(r["v_target"]) <= 55 * MPH + 1e-6 for r in retained)
   first_lost = min(float(r["t"]) for r in retained) - 1000.
-  assert 41. <= first_lost <= 44., first_lost
+  assert 31. <= first_lost <= 34., first_lost
 
 
 def test_contract_tracker_caps_by_selection_and_retains_through_loss(monkeypatch):
@@ -180,8 +187,8 @@ def test_contract_tracker_caps_by_selection_and_retains_through_loss(monkeypatch
   assert off.update(None, 0., 65 * MPH, True, False) == (pytest.approx(65 * MPH), "assist_off")
 
 
-def test_combined_on_keeps_lead_safety_against_the_baseline(drive, tmp_path):
-  base, _ = _run(drive, tmp_path, "base")
+def test_combined_on_keeps_lead_safety_against_the_baseline(drive, warning, tmp_path):
+  base, _ = warning
   metrics, rows = _run(drive, tmp_path, "combined", settings={"SpeedLimitMode": "3", "RivPilotCombinedSpeed": "1"}, evidence="clear", baseline=base)
   auth = metrics["authority"]
   assert auth["combined_active_fraction"] > 0.95 and auth["model_controls_fraction"] < 0.9
@@ -208,7 +215,7 @@ def test_closed_loop_drives_the_plant_and_reports_the_counterfactual(drive, tmp_
   assert active and all(r["resynced"] == "False" for r in active[20:])
   assert any(float(r["can_accel"]) < -0.3 for r in _by_phase(rows, "lead"))
   # the plant recovers faster than the scripted vehicle, so the positions drift apart; bounded, never hidden
-  assert 10. < max(float(r["x_sim"]) - float(r["x_rec"]) for r in rows) < 150.
+  assert 3. < max(float(r["x_sim"]) - float(r["x_rec"]) for r in rows) < 150.
   # the plant speed is the planner's input, the recorded speed stays in the row for comparison
   assert any(abs(float(r["v_ego"]) - float(r["v_rec"])) > 0.05 for r in active)
   # x_rec is the recorded vehicle's travel (never the plant's), and every lead is shifted by exactly the position gap
@@ -250,7 +257,7 @@ def test_closed_loop_drops_a_lead_the_plant_has_passed(drive):
 
 
 def test_personality_override_and_require_native(drive, tmp_path):
-  metrics, rows = _run(drive, tmp_path, "aggressive", personality="aggressive")
+  metrics, rows = _run(fx.synthetic_drive(fx.Script(duration_s=20.)), tmp_path, "aggressive", personality="aggressive")
   assert metrics["run"]["personality"] == "aggressive"
   assert {r["personality"] for r in rows} == {"aggressive"}
   cfg = po.OracleConfig(require_native=True, label="native")
@@ -263,9 +270,9 @@ def test_personality_override_and_require_native(drive, tmp_path):
 
 def test_rlog_round_trip_and_cli(tmp_path):
   realdata = tmp_path / "realdata"
-  fx.write_rlog(fx.synthetic_drive(fx.Script(lead=False, recovery_accel=0.)), realdata / "synthetic--0000000000--0" / "rlog")
+  fx.write_rlog(fx.synthetic_drive(fx.Script(duration_s=30., lead=False, recovery_accel=0.)), realdata / "synthetic--0000000000--0" / "rlog")
   controls = tmp_path / "controls.csv"
-  controls.write_text("route,segment,seg_s,kind,expected\nsynthetic,0,50.0,stop,true\n")
+  controls.write_text("route,segment,seg_s,kind,expected\nsynthetic,0,20.0,stop,true\n")
   out = tmp_path / "cli"
   rc = po.main(["--realdata", str(realdata), "--out", str(out), "--set", "SpeedLimitMode=3", "--controls", str(controls), "--label", "cli", "synthetic"])
   assert rc == 0

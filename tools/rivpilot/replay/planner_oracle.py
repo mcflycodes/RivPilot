@@ -960,7 +960,7 @@ def run_segments(config: OracleConfig, route: str, segments, out: Path, controls
     metrics["run"] = {"label": config.label, "route": route, "mode": config.mode, "solver": replay.solver, "solver_label": replay.solver_label,
                       "solver_is_approximation": replay.solver != "native", "settings": {k: str(v) for k, v in replay.settings.items()},
                       "overrides": dict(config.settings), "personality": config.personality or "recorded", "evidence": config.evidence or "lookup",
-                      "osm": [str(p) for p in config.osm], "segments": seen, "frames": len(frames), "recorded_by": provenance,
+                      "osm": [str(p) for p in config.osm], "segments": seen, "frames": len(frames), "recorded_by": provenance, "out": str(out),
                       "counterfactual": replay.counterfactual if config.mode == "closed" else None}
     (out / "metrics.json").write_text(json.dumps(metrics, indent=1, default=_json_default) + "\n")
     (out / "report.md").write_text(oracle_metrics.report(metrics))
