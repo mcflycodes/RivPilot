@@ -1033,6 +1033,55 @@ def test_report_series_and_labelled_misses(tmp_path):
   assert "| 1 | 1 |" in row  # one labelled-only miss counts as newly missed
 
 
+def test_lead_relevance_rules_and_recovery_as_handled():
+  run = {"route": "rows", "mode": "open", "segments": [0]}
+  # a worse TTC far above the relevance bound is noise; a later onset that ends further away is not a regression
+  far = _lead_rows()
+  for r in far:
+    if r["lead"] == "True":
+      r["lead_d"], r["lead_v"] = str(float(r["lead_d"]) + 200.), str(float(r["v_ego"]) - 2.)  # closing slowly from far: TTC > 100 s
+  base_far = om.compute(far, run=run)
+  slower = [dict(r, lead_v=str(float(r["v_ego"]) - 2.1)) if r["lead"] == "True" else dict(r) for r in far]
+  assert om.compute(slower, baseline=base_far, run=run)["lead"]["ttc_worse"] == 0
+  base = om.compute(_lead_rows(), run=run)
+  later_but_further = _lead_rows()
+  for r in later_but_further:
+    t = float(r["t"])
+    if r["lead"] == "True":
+      r["lead_d"] = str(float(r["lead_d"]) + 10.)
+    if 6. <= t < 6.5:
+      r["a_target"] = 0.
+  assert om.compute(later_but_further, baseline=base, run=run)["lead"]["onset_later"] == 0
+  later_same = _lead_rows()
+  for r in later_same:
+    if 6. <= float(r["t"]) < 6.5:
+      r["a_target"] = 0.
+  assert om.compute(later_same, baseline=base, run=run)["lead"]["onset_later"] == 1
+  # a crossing while the driver had control, or with the plant's error larger than half the recorded gap, is not a verdict
+  rows = om.synthetic_rows(seconds=10., contract_mph=60., speed_mph=[(0., 60.)])
+  for r in rows:
+    r["x_sim"], r["x_rec"] = 1004., 1000.
+  rows[50]["lead_crossed"], rows[50]["lead_crossings"], rows[50]["long_active"] = "True", 1, "False"
+  closed = {"route": "rows", "mode": "closed", "segments": [0]}
+  m = om.compute(rows, run=closed)["lead"]
+  assert m["crossings_valid"] == 0 and m["crossings_post_divergence"] == 1 and m["status"] == om.INCONCLUSIVE
+  rows[50]["long_active"], rows[50]["lead_d_rec"] = "True", 5.  # 4 m of error against a 5 m gap: the scene is not valid
+  m = om.compute(rows, run=closed)["lead"]
+  assert m["crossings_valid"] == 0 and m["crossings_post_divergence"] == 1
+  rows[50]["lead_d_rec"] = 30.
+  assert om.compute(rows, run=closed)["lead"]["crossings_valid"] == 1
+  # a recovery episode is the guard acting: handled, not silent; open-loop tracking of another configuration is not applicable
+  deficit = om.synthetic_rows(seconds=30., contract_mph=60., speed_mph=[(0., 60.), (10., 50.)])
+  for r in deficit:
+    r["guard_base_target"] = 60. / om.MPH
+    r["guard_recovery"] = str(float(r["t"]) >= 14.)
+  gt = om.guard_timing(deficit, "closed")
+  assert gt["silent_seconds"] == pytest.approx(4., abs=0.1) and gt["announced_seconds"] == pytest.approx(16., abs=0.1) and gt["status"] == om.PASS
+  track = om.compute(deficit, run={**_good_run(), "overrides": {"RivPilotCombinedSpeed": "1"}})["tracking"]
+  assert track["status"] == om.NOT_APPLICABLE
+  assert om.compute(deficit, run={**_good_run(), "overrides": {"RivPilotCombinedSpeed": "1"}, "mode": "closed"})["tracking"]["status"] == om.FAIL
+
+
 def test_metrics_on_rows_alone():
   """The metric definitions on hand-made rows: deficit threshold and duration, tracking band, reproduction."""
   rows = om.synthetic_rows(seconds=60., contract_mph=60., speed_mph=[(0., 60.), (20., 55.), (30., 60.)])

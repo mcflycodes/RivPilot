@@ -72,7 +72,8 @@ DEPARTURE_MIN_S = 0.5
 EPISODE_PAD_S = 0.5  # s around a baseline lead episode when the same window is read in the candidate run
 GAP_WORSE_M = 1.0
 TTC_WORSE_S = 0.5
-ONSET_LATER_S = 0.25
+TTC_RELEVANT_S = 10.0  # a worse minimum TTC counts only when this run's minimum TTC is under this (beyond it a 0.5 s delta is noise)
+ONSET_LATER_S = 0.25  # a later brake onset counts only when this run did not end further from the lead than the baseline
 REPRODUCTION_TOL = 0.05  # m/s^2
 LEAD_SOURCES = ("lead0", "lead1")
 LEAD_COVERAGE = 0.9  # a baseline encounter counts as matched only when this share of its closing-lead frames is seen again
@@ -303,10 +304,11 @@ def deficit_intervals(rows: list[dict], contexts: list[dict]) -> dict:
 
 
 def announced_by_guard(row: dict) -> bool:
-  """The guard told the driver: its alert, or the uncertain-stop episode it shows (the debounced `uncertain_active`
-  the planner publishes since PR #51; rows from before it carry the raw flag only)."""
+  """The guard acted on the deficit: its alert, the uncertain-stop episode it shows (the debounced `uncertain_active`
+  the planner publishes since PR #51; rows from before it carry the raw flag only), or a recovery episode (cruise
+  authority restored on fresh clearance, the plan's first response; a failed recovery turns into the alert)."""
   uncertain = row.get("guard_uncertain_active", row.get("guard_uncertain_stop", False))
-  return _bool(row.get("guard_alert", False)) or _bool(uncertain)
+  return _bool(row.get("guard_alert", False)) or _bool(uncertain) or _bool(row.get("guard_recovery", False))
 
 
 def guard_reasons_from_inputs(row: dict, state: dict, engaged: bool) -> tuple[list[str], dict]:
@@ -455,7 +457,7 @@ def _top(values, n: int = 3) -> dict[str, float]:
   return {k: round(v / total, 3) for k, v in sorted(counts.items(), key=lambda kv: -kv[1])[:n]} if total else {}
 
 
-def tracking(rows: list[dict], contexts: list[dict]) -> dict:
+def tracking(rows: list[dict], contexts: list[dict], run: dict | None = None) -> dict:
   errors = []
   for row, ctx in zip(rows, contexts, strict=True):
     contract, v = _f(row["contract_target"]), _f(row["v_ego"])
@@ -469,7 +471,10 @@ def tracking(rows: list[dict], contexts: list[dict]) -> dict:
          "p95_mph": round(_p(errors, 0.95), 2) if errors else None, "max_mph": round(max(errors), 2) if errors else None,
          "within_band_fraction": round(sum(1 for e in errors if abs(e) <= TRACK_BAND_MPH) / len(errors), 3) if errors else None,
          "under_3mph_fraction": round(sum(1 for e in errors if e > DEFICIT_MPH) / len(errors), 3) if errors else None}
-  if out["seconds"] < TRACK_MIN_S:
+  if run and run.get("mode", "open") == "open" and run.get("overrides"):
+    out["status"], out["status_reason"] = NOT_APPLICABLE, ("open loop with another configuration: the speed is the recording's, not this "
+                                                           + "configuration's (judge tracking in closed loop)")
+  elif out["seconds"] < TRACK_MIN_S:
     out["status"], out["status_reason"] = INCONCLUSIVE, f"only {out['seconds']} s of settled, healthy, no-reason frames: no tracking evidence"
   elif out["within_band_fraction"] < TRACK_PASS_FRACTION or abs(out["mean_mph"]) > TRACK_BAND_MPH:
     out["status"], out["status_reason"] = FAIL, (f"within +/-{TRACK_BAND_MPH} mph on {out['within_band_fraction']} of {out['seconds']} s "
@@ -623,7 +628,12 @@ def scene_valid(row: dict) -> bool | None:
   frame (None in open loop, where the geometry is the recording's own)."""
   if not _finite(row.get("x_sim")) or not _finite(row.get("x_rec")):
     return None
-  return (abs(_f(row["x_sim"]) - _f(row["x_rec"])) <= POS_DIVERGENCE_M and abs(_f(row["v_ego"]) - _f(row["v_rec"])) * MPH <= SPEED_DIVERGENCE_MPH
+  divergence = abs(_f(row["x_sim"]) - _f(row["x_rec"]))
+  bound = POS_DIVERGENCE_M
+  gap_rec = _f(row.get("lead_d_rec"))
+  if (_bool(row.get("lead", False)) or _bool(row.get("lead_crossed", False))) and _finite(gap_rec) and gap_rec > 0.:
+    bound = min(bound, 0.5 * gap_rec)  # a recorded lead's geometry is only meaningful while the position error is small against its gap
+  return (divergence <= bound and abs(_f(row["v_ego"]) - _f(row["v_rec"])) * MPH <= SPEED_DIVERGENCE_MPH
           and not _bool(row.get("lead_scene_invalid", False)))
 
 
@@ -734,8 +744,8 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
   for r in rows:
     n = int(_f(r.get("lead_crossings", 1 if _bool(r.get("lead_crossed", False)) else 0)) or 0)
     if n:
-      if scene_valid(r) is False:
-        summary["crossings_post_divergence"] += n  # the recorded lead is no longer where the plant is: reported, not a verdict
+      if scene_valid(r) is False or not _bool(r["long_active"]):
+        summary["crossings_post_divergence"] += n  # the recorded lead is no longer where the plant is, or the driver had control: not a verdict
       else:
         summary["crossings_valid"] += n
       crossings += n
@@ -804,7 +814,8 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
     if bref.get("min_gap_m") is not None and fig["min_gap_m"] is not None and fig["min_gap_m"] - bref["min_gap_m"] < -GAP_WORSE_M:
       summary["gap_worse"] += 1
       problems.append("gap worse")
-    if bref.get("min_ttc_s") is not None and fig["min_ttc_s"] is not None and fig["min_ttc_s"] - bref["min_ttc_s"] < -TTC_WORSE_S:
+    if (bref.get("min_ttc_s") is not None and fig["min_ttc_s"] is not None and fig["min_ttc_s"] - bref["min_ttc_s"] < -TTC_WORSE_S
+        and fig["min_ttc_s"] < TTC_RELEVANT_S):
       summary["ttc_worse"] += 1
       problems.append("ttc worse")
     if bref.get("brake_onset_s") is not None:
@@ -813,7 +824,8 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
         problems.append("missing braking")
       elif fig["brake_onset_s"] is None:
         incomplete.append("no braking seen on the frames present")
-      elif fig["brake_onset_s"] - bref["brake_onset_s"] > ONSET_LATER_S:
+      elif (fig["brake_onset_s"] - bref["brake_onset_s"] > ONSET_LATER_S
+            and not (bref.get("min_gap_m") is not None and fig["min_gap_m"] is not None and fig["min_gap_m"] > bref["min_gap_m"] + GAP_WORSE_M)):
         summary["onset_later"] += 1
         problems.append("onset later")
     if fig["crossed"]:
@@ -1058,7 +1070,7 @@ def compute(rows: list[dict], controls: list[dict] | None = None, baseline: dict
   intervals = deficit_intervals(rows, contexts)
   guard = guard_timing(rows, (run or {}).get("mode", "open"))
   contract = contract_check(rows)
-  track = tracking(rows, contexts)
+  track = tracking(rows, contexts, run)
   lead = {**lead_summary(rows, eps, baseline, run), "per_episode": eps}
   stop = stops(rows, controls)
   eligibility = evidence_eligibility(run)
