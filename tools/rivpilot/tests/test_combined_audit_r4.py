@@ -172,3 +172,26 @@ def test_nearby_signs_retain_the_documented_early_crawl_hold(monkeypatch):
   r.evidence = pair(13.)
   assert r.evidence.control_id == 202
   assert r.advance()[1] and r.p.hold_stop  # 11 m before sign 2, not its stop line
+
+
+@pytest.mark.parametrize('pending_press', [False, True])
+def test_unknown_expiry_cannot_release_an_unresolved_sign(monkeypatch, pending_press):
+  r = rig(monkeypatch, v=0.)
+  r.evidence = sign(101, 2.)
+  r.p.combined_speed.map.evidence = lambda now=None: r.evidence
+  trajectory(r.source['modelV2'], 0., -.2, stop=True)
+  assert r.advance()[1]
+  if pending_press:
+    press(r)  # request not accepted: the braking model retains authority
+    assert r.p.model_controls_speed
+  r.evidence = mc.UNKNOWN
+  drive(r, 45)  # both UNKNOWN identity memory and an unaccepted press expire
+  trajectory(r.source['modelV2'], 0., 1., stop=False)
+  rows = drive(r, 60)
+  assert all(row[1] and row[4] and not row[5] for row in rows)
+  assert r.p.combined_speed.output.hold is arb.Hold.SIGN
+  # A newly identified light still replaces the unresolved sign kind (B2).
+  r.evidence = replace(sign(909, 20.), control_kind='signal')
+  drive(r, 6)
+  assert r.p.combined_speed.output.hold is arb.Hold.LIGHT
+  assert r.p.combined_speed.output.go and not r.p.hold_stop

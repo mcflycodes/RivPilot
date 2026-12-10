@@ -354,8 +354,12 @@ class SpeedArbiter:
       forget_control = ((self.control.control_id is not None and not in_window)
                         or (in_window and inputs.control_id != self.control.control_id))
     if forget_control:
-      self.control = ControlState(control_id=inputs.control_id if in_window else None,
-                                  hold=control_at_standstill(inputs))
+      new_hold = control_at_standstill(inputs)
+      if inputs.map_evidence is MapEvidence.UNKNOWN and self.control.hold is Hold.SIGN and not self.departing:
+        # Expire identity/permissions, not an unresolved stop requirement. No new
+        # control has been observed: map loss cannot turn SIGN into model-go LIGHT.
+        new_hold = Hold.SIGN
+      self.control = ControlState(control_id=inputs.control_id if in_window else None, hold=new_hold)
       if self.control.hold is Hold.SIGN and inputs.control_distance_m >= 0.:
         self.departing = False
 

@@ -920,7 +920,9 @@
     "tools/rivpilot/tests/test_combined_audit_r4.py::test_action_only_inhibition_yields_to_new_evidence[unknown]",
     "tools/rivpilot/tests/test_combined_audit_r4.py::test_action_only_inhibition_yields_to_new_evidence[lead]",
     "tools/rivpilot/tests/test_combined_audit_r4.py::test_action_only_inhibition_yields_to_new_evidence[invalid]",
-    "tools/rivpilot/tests/test_combined_audit_r4.py::test_nearby_signs_retain_the_documented_early_crawl_hold"
+    "tools/rivpilot/tests/test_combined_audit_r4.py::test_nearby_signs_retain_the_documented_early_crawl_hold",
+    "tools/rivpilot/tests/test_combined_audit_r4.py::test_unknown_expiry_cannot_release_an_unresolved_sign[False]",
+    "tools/rivpilot/tests/test_combined_audit_r4.py::test_unknown_expiry_cannot_release_an_unresolved_sign[True]"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

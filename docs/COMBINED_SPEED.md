@@ -689,7 +689,10 @@ stateDiagram-v2
 ```
 
 UNKNOWN keeps node identity for at most 40 frames / 15 m, as before. Expiry discards
-sign-specific permission; it does not revoke an already accepted departure. A newly
+sign-specific permission; it does not revoke an already accepted departure. If a SIGN
+stop has not been released and accepted, the replacement record retains that unresolved
+hold kind without the expired node identity. Map loss alone cannot turn a sign into an
+unmapped model-go stop. A newly identified LIGHT still replaces the hold kind. A newly
 identified sign ahead must still be released separately. A light's new identity resets
 `Hold.SIGN` to `Hold.LIGHT`, so model go is available without another driver press.
 
