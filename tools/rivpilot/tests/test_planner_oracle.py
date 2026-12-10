@@ -88,7 +88,8 @@ def test_quiet_slowdown_is_an_unexplained_deficit(tmp_path):
   di = metrics["deficit_intervals"]
   assert di["silent_over_deadline"] == 0 and di["longest_silent_s"] <= om.DEFICIT_S and di["announced_seconds"] > 20., di
   assert metrics["acceptance"]["deficits"] == om.PASS and metrics["acceptance"]["lead"] == om.INCONCLUSIVE  # no baseline: no lead evidence
-  assert metrics["acceptance"]["overall"] == om.INCONCLUSIVE
+  assert metrics["acceptance"]["tracking"] == om.FAIL and metrics["acceptance"]["overall"] == om.FAIL  # 24 mph under on settled frames
+  assert not metrics["acceptance"]["evidence"]["eligible"]  # the recorded solve is an approximation: diagnostic
 
 
 def test_lead_and_recovery_are_evidence_backed(warning):
@@ -265,6 +266,32 @@ def test_closed_loop_drives_the_plant_and_reports_the_counterfactual(tmp_path):
   assert set(run["recorded_by"]) >= {"version", "git_commit", "git_branch", "dirty"}
 
 
+def test_closed_loop_crossings_persist_across_radar_updates_within_a_model_frame(drive):
+  from openpilot.cereal import messaging
+  replay = po.Replay(po.OracleConfig(mode="closed", label="persist"), po.recorded_params(drive))
+  try:
+    vehicle = replay.vehicle
+    vehicle.plant.x = 100.
+
+    def radar(d_rel):
+      msg = messaging.new_message("radarState")
+      msg.radarState.leadOne.present = msg.radarState.leadOne.radar = True
+      msg.radarState.leadOne.dRel, msg.radarState.leadOne.vLead, msg.radarState.leadOne.modelProb = d_rel, 10., 0.9
+      return msg.as_reader()
+    for d in range(30, 30 - po.ESTABLISHED_FRAMES, -1):
+      vehicle.radarstate(radar(float(d)), 80.)
+    vehicle.radarstate(radar(20.5), 80.)  # a crossing on this radar update
+    vehicle.radarstate(radar(60.), 80.)  # the next radar update, before any model frame: a fresh lead far ahead
+    assert not vehicle.lead_crossed  # the per-update flag is gone ...
+    assert vehicle.consume_events() == (1, 0)  # ... the record is not, until a model frame consumes it
+    assert vehicle.consume_events() == (0, 0)
+    vehicle.radarstate(radar(-5.), 60.)  # already behind the plant on first sight: invalid scene, counted the same way
+    vehicle.radarstate(radar(80.), 60.)
+    assert vehicle.consume_events() == (0, 1) and vehicle.crossings_total == 1 and vehicle.scene_invalid_total == 1
+  finally:
+    replay.close()
+
+
 def test_closed_loop_crossing_an_established_lead_fails_and_an_invalid_scene_is_counted(drive):
   from openpilot.cereal import messaging
   replay = po.Replay(po.OracleConfig(mode="closed", label="overtaken"), po.recorded_params(drive))
@@ -295,11 +322,42 @@ def test_closed_loop_crossing_an_established_lead_fails_and_an_invalid_scene_is_
     assert not hasattr(vehicle, "modelv2")
   finally:
     replay.close()
-  # a crossing anywhere fails the run's lead acceptance, whatever the baseline says
+  # a crossing anywhere fails the run's lead acceptance, whatever the baseline says; two in one frame count twice
   rows = om.synthetic_rows(seconds=10., contract_mph=60., speed_mph=[(0., 60.)])
-  rows[50]["lead_crossed"] = "True"
+  rows[50]["lead_crossed"], rows[50]["lead_crossings"] = "True", 2
   m = om.compute(rows, run={"route": "rows", "mode": "closed", "segments": [0]})
-  assert m["lead"]["crossings"] == 1 and m["lead"]["status"] == om.FAIL and m["acceptance"]["overall"] == om.FAIL
+  assert m["lead"]["crossings"] == 2 and m["lead"]["status"] == om.FAIL and m["acceptance"]["overall"] == om.FAIL
+
+
+def test_partial_lead_evidence_is_inconclusive_and_a_seen_regression_still_fails():
+  run = {"route": "rows", "mode": "open", "segments": [0]}
+  base = om.compute(_lead_rows(), run=run)
+  # the lead vanishes after the first second of braking: 40 of 200 closing frames seen, no regression visible -> inconclusive
+  lost = _lead_rows()
+  for r in lost:
+    if float(r["t"]) >= 7.:
+      r["lead"], r["lead_d"], r["lead_v"] = "False", 0., 0.
+  lead = om.compute(lost, baseline=base, run=run)["lead"]
+  assert lead["matched"] == 0 and lead["unmatched"] == 1 and lead["status"] == om.INCONCLUSIVE, lead["deltas"]
+  assert "closing lead seen on" in lead["deltas"][0]["result"]
+  # 8 s of frames missing from the window -> inconclusive, with the gap named
+  missing = [r for r in _lead_rows() if not 7. <= float(r["t"]) < 15.]
+  lead = om.compute(missing, baseline=base, run=run)["lead"]
+  assert lead["unmatched"] == 1 and lead["status"] == om.INCONCLUSIVE and "frames missing" in lead["deltas"][0]["result"]
+  # an invalid-scene frame inside the window -> inconclusive
+  invalid = _lead_rows()
+  invalid[150]["lead_scene_invalid"] = "True"
+  lead = om.compute(invalid, baseline=base, run=run)["lead"]
+  assert lead["unmatched"] == 1 and lead["status"] == om.INCONCLUSIVE and "invalid-scene" in lead["deltas"][0]["result"]
+  # partial evidence with a regression on the frames present still fails: a closer gap before the lead vanished
+  worse = _lead_rows()
+  for r in worse:
+    if 5. <= float(r["t"]) < 7.:
+      r["lead_d"] = str(float(r["lead_d"]) - 55.)  # 25 m closing in: under the baseline's 30 m minimum
+    elif float(r["t"]) >= 7.:
+      r["lead"] = "False"
+  lead = om.compute(worse, baseline=base, run=run)["lead"]
+  assert lead["gap_worse"] == 1 and lead["status"] == om.FAIL and lead["deltas"][0].get("coverage")
 
 
 def test_personality_override_and_require_native(drive, tmp_path):
@@ -402,6 +460,30 @@ def test_stop_regressions_count_without_labels_and_missing_labels_are_inconclusi
   assert len(uncovered["uncovered_labels"]) == 1 and uncovered["status"] == om.INCONCLUSIVE
   none = om.compute(om.synthetic_rows(seconds=10., contract_mph=60., speed_mph=[(0., 60.)]))["stops"]
   assert none["autonomous_count"] == 0 and none["status"] == om.INCONCLUSIVE
+  # one handled recorded stop (10-20 s) plus a labelled stop at 32 s the recording asked for and the run did not
+  # (no recorded standstill there, the label's window clear of the handled stop): a failure, not a pass
+  def two_stops(run_asks_at_label: bool, driver_at_label: bool = False):
+    rows = om.synthetic_rows(seconds=45., contract_mph=60., speed_mph=[(0., 60.), (8., 20.), (10., 0.), (20., 30.)])
+    for r in rows:
+      t = float(r["t"])
+      if 8. <= t < 20.:
+        r["rec_should_stop"] = r["should_stop"] = "True"
+      if 30. <= t < 34.:
+        r["rec_should_stop"], r["should_stop"] = "True", str(run_asks_at_label)
+      if driver_at_label and 22. <= t <= 42.:
+        r["gas"] = "True"  # the driver in charge throughout the label's window
+    return rows
+  label = [{"route": "rows", "segment": 0, "seg_s": 32., "kind": "sign", "expected": "stop"}]
+  both = om.compute(two_stops(False), controls=label)["stops"]
+  assert both["newly_missed"] == 0 and both["newly_missed_labelled_only"] == 1 and both["status"] == om.FAIL, both["status_reason"]
+  assert om.compute(two_stops(True), controls=label)["stops"]["status"] == om.PASS
+  # the same label at the handled recorded stop is one miss, not two
+  at_stop = [{"route": "rows", "segment": 0, "seg_s": 10., "kind": "sign", "expected": "stop"}]
+  only = om.compute(stop_rows(False), controls=at_stop)["stops"]
+  assert only["newly_missed"] == 1 and only["newly_missed_labelled"] == 1 and only["newly_missed_labelled_only"] == 0
+  # a label with frames but the driver in charge throughout is not evaluable: inconclusive, never a pass
+  unevaluable = om.compute(two_stops(True, driver_at_label=True), controls=label)["stops"]
+  assert len(unevaluable["unevaluable_labels"]) == 1 and unevaluable["status"] == om.INCONCLUSIVE
   # a standstill the recording's own planner did not hold (a creep in traffic) is no departure, whatever the run asked
   creep = stop_rows(True, depart_after_s=3.)
   for r in creep:
@@ -434,6 +516,42 @@ def test_silent_deficits_are_measured_against_the_deadline():
   assert hidden_iv["unexplained_seconds"] == pytest.approx(3., abs=0.1) and hidden_iv["silent_seconds"] == pytest.approx(3., abs=0.1)
 
 
+def _good_run() -> dict:
+  return {"route": "rows", "mode": "open", "segments": [0], "solver": "native", "solver_is_approximation": False,
+          "pairing": {"model_frames": 200, "paired": 200, "missing": 0, "duplicates": 0, "unpaired_plans": 0, "unstamped_plans": 0}, "counterfactual": None}
+
+
+def test_acceptance_never_passes_without_evidence():
+  # settled, tracked rows with Assist on: with the production solver and paired plans this is the only way to a pass
+  rows = om.synthetic_rows(seconds=40., contract_mph=60., speed_mph=[(0., 60.)], contract_state="fresh", sla_active="True")
+  for r in rows:
+    r["rec_should_stop"] = "True" if 30. <= float(r["t"]) < 31. else "False"  # (a held stop is not needed for the other statuses)
+  base = om.compute(_lead_rows(), run=_good_run())
+  good = om.compute(rows, run=_good_run())
+  assert good["contract"]["status"] == om.PASS and good["tracking"]["status"] == om.PASS and good["acceptance"]["evidence"]["eligible"]
+  assert good["acceptance"]["overall"] == om.INCONCLUSIVE  # no lead encounter, no held stop: still not a pass
+  # Assist on with no evaluable target is missing evidence, not "Assist off"
+  nan_rows = om.synthetic_rows(seconds=40., contract_mph=60., speed_mph=[(0., 60.)], contract_state="fresh", v_target=float("nan"))
+  c = om.compute(nan_rows, run=_good_run())["contract"]
+  assert c["assist_frames"] > 0 and c["frames_checked"] == 0 and c["invalid_frames"] == c["assist_frames"] and c["status"] == om.INCONCLUSIVE, c
+  assert om.compute(om.synthetic_rows(seconds=40., contract_mph=60., speed_mph=[(0., 60.)]), run=_good_run())["contract"]["status"] == om.NOT_APPLICABLE
+  # tracking outside +/-1 mph fails on its own
+  off = om.compute(om.synthetic_rows(seconds=40., contract_mph=60., speed_mph=[(0., 58.)]), run=_good_run())
+  assert off["tracking"]["status"] == om.FAIL and off["acceptance"]["tracking"] == om.FAIL and off["acceptance"]["overall"] == om.FAIL
+  short = om.compute(om.synthetic_rows(seconds=12., contract_mph=60., speed_mph=[(0., 60.)]), run=_good_run())
+  assert short["tracking"]["status"] == om.INCONCLUSIVE
+  # approximate solver, missing pairs, unstamped plans or a closed-loop crossing make the figures diagnostic only
+  approx = om.compute(rows, run={**_good_run(), "solver": "recorded", "solver_is_approximation": True})["acceptance"]
+  assert not approx["evidence"]["eligible"] and approx["overall"] == om.INCONCLUSIVE and "diagnostic" in approx["reasons"]["evidence"]
+  unpaired = om.compute(rows, run={**_good_run(), "pairing": {"model_frames": 200, "paired": 180, "missing": 20, "duplicates": 0, "unpaired_plans": 0,
+                                                            "unstamped_plans": 0}})["acceptance"]
+  assert not unpaired["evidence"]["eligible"] and "90.0 %" in unpaired["reasons"]["evidence"]
+  crossed = om.compute(rows, run={**_good_run(), "mode": "closed", "counterfactual": {"lead_crossings": 1}})["acceptance"]
+  assert not crossed["evidence"]["eligible"] and crossed["overall"] == om.INCONCLUSIVE
+  assert not om.compute(rows)["acceptance"]["evidence"]["eligible"]  # no run metadata at all
+  del base
+
+
 def test_recorded_plans_pair_by_model_time_through_delays_and_skips(tmp_path):
   events = list(fx.synthetic_drive(fx.Script(duration_s=15., lead=False)))
   model_keys = [e.logMonoTime for e in events if e.which() == "modelV2"]
@@ -454,6 +572,50 @@ def test_recorded_plans_pair_by_model_time_through_delays_and_skips(tmp_path):
     assert float(rows[i]["rec_a_target"]) == pytest.approx(by_key[int(round(float(rows[i]["t"]) * 1e9))]), i
   assert rows[200]["rec_a_target"] == "nan" and rows[200]["rec_target_source"] == ""
   assert "partial reconstruction" in metrics["run"]["solver_label"]
+
+
+def _fake_metrics(route, cfg, mode="open", **statuses):
+  acc = {"deficits": "pass", "tracking": "pass", "lead": "pass", "stops": "pass", "contract": "pass", **statuses}
+  acc["overall"] = "fail" if "fail" in acc.values() else ("inconclusive" if "inconclusive" in acc.values() else "pass")
+  acc["evidence"] = {"eligible": True, "problems": []}
+  acc["reasons"] = {k: f"{k} reason" for k in ("deficits", "tracking", "lead", "stops", "contract", "evidence")}
+  return {"run": {"label": cfg, "route": route, "mode": mode, "segments": [0], "solver": "native", "solver_is_approximation": False,
+                  "recorded_by": {"version": "v", "git_commit": "abcdef0123"}, "pairing": {"model_frames": 10, "paired": 10, "missing": 0},
+                  "counterfactual": {"max_speed_divergence_mph": 1., "resyncs": 0, "lead_scene_invalid_frames": 0, "lead_crossings": 0,
+                                     "lead_crossing_min_separation_m": float("inf")} if mode == "closed" else None},
+          "acceptance": acc, "tracking": {"mean_mph": 0.1, "within_band_fraction": 1.0, "seconds": 20.},
+          "deficit_intervals": {"deficit_seconds": 0., "unexplained_seconds": 0., "announced_seconds": 0., "silent_seconds": 0.,
+                                "longest_silent_s": 0., "silent_over_deadline": 0, "status": acc["deficits"]},
+          "contract": {"frames_checked": 5, "violations": 0, "worst_excess_mph": 0., "states": {}, "status": acc["contract"]},
+          "lead": {"status": acc["lead"], "status_reason": "r", "geometry": "recorded", "baseline_episodes": 1, "matched": 1, "unmatched": 0,
+                   "new_episodes": 0, "missing_braking": 0, "gap_worse": 0, "ttc_worse": 0, "onset_later": 0, "crossings": 0, "min_gap_m": 30.,
+                   "min_ttc_s": 5., "episodes": 1, "deltas": []},
+          "stops": {"status": acc["stops"], "status_reason": "s", "recorded_count": 1, "autonomous_count": 1, "newly_missed": 0,
+                    "departures": {}, "labelled": [], "uncovered_labels": [], "recorded_stops": []},
+          "reproduction": {"frames": 10, "a_target_mean_abs": 0., "a_target_p95_abs": 0., "a_target_max_abs": 0., "a_target_within_tol": 1.,
+                           "source_match": 1., "should_stop_match": 1., "v_target_match": 1., "target_source_match": 1., "sla_state_match": 1.},
+          "authority": {"active_seconds": 20., "active_frames": 400}}
+
+
+def test_report_conclusions_follow_the_statuses_and_absent_configs():
+  from tools.rivpilot.replay import oracle_report as orp
+  runs = {("r1", "build3"): _fake_metrics("r1", "build3", lead="inconclusive"), ("r1", "combined"): _fake_metrics("r1", "combined", deficits="fail")}
+  text = orp.render(runs, main_ref="main", head="head")
+  assert "overall fail 1, inconclusive 1" in text and "No run passes overall" in text and "combined" in text
+  assert "closed loop" not in text.lower() or "no closed-loop run" in text.lower()
+  # the same drive with every status passing: the sentences change with the statuses
+  good = {("r1", "build3"): _fake_metrics("r1", "build3"), ("r1", "closed-combined"): _fake_metrics("r1", "closed-combined", mode="closed")}
+  text2 = orp.render(good, main_ref="main", head="head")
+  assert "overall pass 2" in text2 and "No run passes overall" not in text2 and "2 run(s) pass overall" in text2
+  assert "closed-combined" in text2 and "| closed-combined | 1.00 |" in text2  # the counterfactual table appears only with closed runs
+  # a conclusion derived from a status: the deficit sentence names the failing configurations, or says none fail
+  assert "Deficit criterion failed by: r1/combined" in text and "no configuration fails the deficit criterion" in text2
+  # windows are rendered only from identified inputs that lie inside the run's frames
+  rows = om.synthetic_rows(seconds=10., contract_mph=60., speed_mph=[(0., 60.)])
+  spec = {"route": "rows", "windows": {"inside": (2., 4.), "outside": (50., 60.)}}
+  table = orp.windows_table({"combined": rows}, spec)
+  assert "inside" in table and "outside: no frames" in table
+  assert orp.windows_table({"combined": rows}, {"route": "other", "windows": {"inside": (2., 4.)}}) == "windows skipped: spec names route other, runs are rows"
 
 
 def test_metrics_on_rows_alone():

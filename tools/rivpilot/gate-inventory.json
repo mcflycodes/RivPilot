@@ -1440,13 +1440,17 @@
     "tools/rivpilot/tests/test_planner_oracle.py::test_contract_tracker_retention_is_the_limit_target_capped_by_the_current_selection",
     "tools/rivpilot/tests/test_planner_oracle.py::test_combined_on_keeps_lead_safety_against_the_baseline",
     "tools/rivpilot/tests/test_planner_oracle.py::test_closed_loop_drives_the_plant_and_reports_the_counterfactual",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_closed_loop_crossings_persist_across_radar_updates_within_a_model_frame",
     "tools/rivpilot/tests/test_planner_oracle.py::test_closed_loop_crossing_an_established_lead_fails_and_an_invalid_scene_is_counted",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_partial_lead_evidence_is_inconclusive_and_a_seen_regression_still_fails",
     "tools/rivpilot/tests/test_planner_oracle.py::test_personality_override_and_require_native",
     "tools/rivpilot/tests/test_planner_oracle.py::test_rlog_round_trip_and_cli",
     "tools/rivpilot/tests/test_planner_oracle.py::test_lead_comparison_fails_on_missing_braking_and_never_passes_without_evidence",
     "tools/rivpilot/tests/test_planner_oracle.py::test_stop_regressions_count_without_labels_and_missing_labels_are_inconclusive",
     "tools/rivpilot/tests/test_planner_oracle.py::test_silent_deficits_are_measured_against_the_deadline",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_acceptance_never_passes_without_evidence",
     "tools/rivpilot/tests/test_planner_oracle.py::test_recorded_plans_pair_by_model_time_through_delays_and_skips",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_report_conclusions_follow_the_statuses_and_absent_configs",
     "tools/rivpilot/tests/test_planner_oracle.py::test_metrics_on_rows_alone"
   ],
   "upstream_modules": {

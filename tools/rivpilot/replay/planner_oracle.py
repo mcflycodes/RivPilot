@@ -313,8 +313,10 @@ class Frame:
   x_sim: float = float("nan")
   x_rec: float = float("nan")
   resynced: bool = False
-  lead_crossed: bool = False  # closed loop: the plant drove through an established recorded lead this frame
-  lead_scene_invalid: bool = False  # closed loop: a recorded lead was already behind the plant when it appeared
+  lead_crossed: bool = False  # closed loop: the plant drove through an established recorded lead since the previous frame
+  lead_scene_invalid: bool = False  # closed loop: a recorded lead was already behind the plant on a radar update since the previous frame
+  lead_crossings: int = 0  # closed loop: crossing events since the previous frame (several radar updates per model frame)
+  lead_scene_invalid_updates: int = 0  # closed loop: invalid-scene radar updates since the previous frame
   # the planner's own explanation of the final acceleration (final_limiter) and the no-silent-slowdown guard
   a_curve_cand: float = float("nan")
   winner: str = ""
@@ -571,8 +573,8 @@ class Replay:
     self.pairing: dict[str, int] = {}
     self.next_lookup = 0.
     self.release_toggle = None
-    self.counterfactual = {"frames": 0, "resyncs": 0, "lead_overtaken_frames": 0, "lead_scene_invalid_frames": 0, "lead_crossings": 0,
-                           "lead_crossing_min_separation_m": math.inf, "max_speed_divergence_mph": 0.}
+    self.counterfactual = {"frames": 0, "resyncs": 0, "lead_overtaken_frames": 0, "lead_scene_invalid_frames": 0, "lead_scene_invalid_updates": 0,
+                           "lead_crossings": 0, "lead_crossing_min_separation_m": math.inf, "max_speed_divergence_mph": 0.}
     self._instrument()
 
   def _instrument(self):
@@ -746,13 +748,17 @@ class Replay:
       self.counterfactual["frames"] += 1
       self.counterfactual["max_speed_divergence_mph"] = max(self.counterfactual["max_speed_divergence_mph"],
                                                             abs(frame.v_ego - frame.v_rec) * MPH)
-      frame.lead_crossed, frame.lead_scene_invalid = self.vehicle.lead_crossed, self.vehicle.lead_scene_invalid
-      self.counterfactual["lead_overtaken_frames"] += int(self.vehicle.lead_scene_invalid)
-      self.counterfactual["lead_scene_invalid_frames"] += int(self.vehicle.lead_scene_invalid)
-      self.counterfactual["lead_crossings"] += int(self.vehicle.lead_crossed)
-      if self.vehicle.lead_crossed:
+      # cumulative records, consumed per model frame: nothing between two frames is lost
+      crossings, invalid = self.vehicle.consume_events()
+      frame.lead_crossings, frame.lead_scene_invalid_updates = crossings, invalid
+      frame.lead_crossed, frame.lead_scene_invalid = crossings > 0, invalid > 0
+      self.counterfactual["lead_overtaken_frames"] += int(invalid > 0)
+      self.counterfactual["lead_scene_invalid_frames"] += int(invalid > 0)
+      self.counterfactual["lead_scene_invalid_updates"] += invalid
+      self.counterfactual["lead_crossings"] += crossings
+      if crossings:
         self.counterfactual["lead_crossing_min_separation_m"] = min(self.counterfactual["lead_crossing_min_separation_m"],
-                                                                    self.vehicle.last_crossing_separation)
+                                                                    self.vehicle.min_crossing_separation)
     self.frames.append(frame)
 
   def _driver_speed_choice(self, sm) -> bool:
@@ -875,9 +881,13 @@ class ClosedLoopVehicle:
     self.last_can = 0.
     self.active = False
     self.resynced_this_frame = False
-    self.lead_crossed = False
+    self.lead_crossed = False  # the latest radar update
     self.lead_scene_invalid = False
     self.last_crossing_separation = math.inf
+    self.min_crossing_separation = math.inf
+    self.crossings_total = 0  # cumulative records (every radar update), consumed by the replay per model frame
+    self.scene_invalid_total = 0
+    self._consumed = (0, 0)
     self.first = True
     # per radar lead: consecutive radar frames seen ahead of the plant (shifted) and the smallest separation seen
     self.encounters = {"leadOne": [0, math.inf], "leadTwo": [0, math.inf]}
@@ -909,6 +919,13 @@ class ClosedLoopVehicle:
   _rec_v = 0.
   _rec_a = 0.
   _rec_long_active = False
+
+  def consume_events(self) -> tuple[int, int]:
+    """(crossings, invalid-scene updates) recorded since the previous call; the totals stay."""
+    crossings = self.crossings_total - self._consumed[0]
+    invalid = self.scene_invalid_total - self._consumed[1]
+    self._consumed = (self.crossings_total, self.scene_invalid_total)
+    return crossings, invalid
 
   def carstate(self, evt):
     cs = evt.carState
@@ -954,9 +971,12 @@ class ClosedLoopVehicle:
       if d < LEAD_MIN_M:
         if history[0] >= ESTABLISHED_FRAMES:
           self.lead_crossed = True
+          self.crossings_total += 1
           self.last_crossing_separation = min(history[1], max(d, 0.))
+          self.min_crossing_separation = min(self.min_crossing_separation, self.last_crossing_separation)
         else:
           self.lead_scene_invalid = True
+          self.scene_invalid_total += 1
         history[0], history[1] = 0, math.inf
         lead.present = lead.radar = False
         lead.dRel = lead.vRel = lead.vLead = lead.modelProb = 0.
@@ -1017,13 +1037,12 @@ def run_segments(config: OracleConfig, route: str, segments, out: Path, controls
     out.mkdir(parents=True, exist_ok=True)
     write_frames(frames, out / "frames.csv")
     rows = [asdict(fr) for fr in frames]
-    metrics = oracle_metrics.compute(rows, controls=controls, baseline=baseline, run={"route": route, "mode": config.mode, "segments": seen})
-    metrics["run"] = {"label": config.label, "route": route, "mode": config.mode, "solver": replay.solver, "solver_label": replay.solver_label,
-                      "solver_is_approximation": replay.solver != "native", "settings": {k: str(v) for k, v in replay.settings.items()},
-                      "overrides": dict(config.settings), "personality": config.personality or "recorded", "evidence": config.evidence or "lookup",
-                      "osm": [str(p) for p in config.osm], "segments": seen, "frames": len(frames), "recorded_by": provenance, "out": str(out),
-                      "pairing": dict(replay.pairing),
-                      "counterfactual": replay.counterfactual if config.mode == "closed" else None}
+    run = {"label": config.label, "route": route, "mode": config.mode, "solver": replay.solver, "solver_label": replay.solver_label,
+           "solver_is_approximation": replay.solver != "native", "settings": {k: str(v) for k, v in replay.settings.items()},
+           "overrides": dict(config.settings), "personality": config.personality or "recorded", "evidence": config.evidence or "lookup",
+           "osm": [str(p) for p in config.osm], "segments": seen, "frames": len(frames), "recorded_by": provenance, "out": str(out),
+           "pairing": dict(replay.pairing), "counterfactual": replay.counterfactual if config.mode == "closed" else None}
+    metrics = oracle_metrics.compute(rows, controls=controls, baseline=baseline, run=run)
     (out / "metrics.json").write_text(json.dumps(metrics, indent=1, default=_json_default) + "\n")
     (out / "report.md").write_text(oracle_metrics.report(metrics))
     return metrics
