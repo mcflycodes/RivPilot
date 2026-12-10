@@ -21,15 +21,20 @@ class DrivingLayoutMici(NavScroller):
                                                                "Use the steering wheel distance button on supported cars.")
     self._initial_cruise_speed = InitialCruiseSpeedButton()
     self._initial_cruise_speed.set_visible(lambda: ui_state.CP is not None and ui_state.has_longitudinal_control and not ui_state.CP.pcmCruise)
+    self._speed_limit_mode = BigMultiParamToggle("Speed Limit Assist", "SpeedLimitMode", ["off", "info", "warning", "assist"],
+                                                description="Off: no speed-limit cap. Assist: cap at the map limit plus offset,\n" +
+                                                            "never above your selected speed. Camera signs are display only.")
+    self._speed_limit_mode.set_enabled(lambda: ui_state.is_offroad())
     self._curve_speed_toggle = BigParamControl("curve speed control", "CurveSpeedControl")
     self._combined_speed_toggle = BigParamControl("combined speed control", "RivPilotCombinedSpeed",
-                                                  description="Default OFF. Experimental: enable deliberately after on-road validation.\n" +
+                                                  description="Enabled by default for validated Rivian longitudinal control.\n" +
                                                               "On: cruise holds the set speed and follows a lead car;\n" +
                                                               "the driving model gets the speed only for a stop or slowdown ahead,\n" +
                                                               "at a standstill or on a collision warning. The set speed shows amber\n" +
                                                               "while the model has it. Absence on the map never prevents a model stop.\n" +
                                                               "NO MAP marks stops without map confirmation and refused non-stop\n" +
-                                                              "slowdowns. Override a phantom stop with the gas. Off: the model can slow at any time.")
+                                                              "slowdowns. Override a phantom stop with the gas.\n" +
+                                                              "Off: ordinary Autospeed (model longitudinal). Legacy is a separate explicit choice.")
     self._model_controls_speed_toggle = BigParamControl("use legacy (chill) speed control", "LegacySpeedControl",
                                                         description="On: cruise holds the set speed and slows only for a lead car.\n" +
                                                                     "It will not slow for stop lights, stop signs or curves.\n" +
@@ -48,6 +53,7 @@ class DrivingLayoutMici(NavScroller):
     self._scroller.add_widgets([
       self._personality_toggle,
       self._initial_cruise_speed,
+      self._speed_limit_mode,
       self._curve_speed_toggle,
       self._combined_speed_toggle,
       self._model_controls_speed_toggle,
@@ -93,10 +99,14 @@ class DrivingLayoutMici(NavScroller):
   def _update_toggles(self):
     ui_state.update_params()
     self._initial_cruise_speed.refresh()
+    mode = ui_state.params.get("SpeedLimitMode", return_default=True) or 0
+    mode = max(0, min(len(self._speed_limit_mode._options) - 1, mode))
+    self._speed_limit_mode.set_value(self._speed_limit_mode._options[mode])
 
     # CP gating: personality and curve speed control only apply with OP longitudinal control.
     # Hide-only -- do NOT delete the param (that clobbers a value set via sunnylink); the
     # refresh loop below mirrors the param back into the widget when it's shown again.
+    self._speed_limit_mode.set_visible(ui_state.CP is not None and ui_state.CP.brand == "rivian" and ui_state.has_longitudinal_control)
     if ui_state.CP is not None:
       long_avail = ui_state.has_longitudinal_control
       for w in (self._personality_toggle, self._curve_speed_toggle, self._combined_speed_toggle, self._model_controls_speed_toggle):

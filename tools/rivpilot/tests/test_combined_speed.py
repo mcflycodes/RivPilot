@@ -858,7 +858,7 @@ def test_setting_registered_off_by_default_offered_parked_only_and_states_the_li
   items = [i for s in cruise["sections"] for i in s.get("items", [])]
   item = next(i for i in items if i.get("key") == "RivPilotCombinedSpeed")
   assert item["widget"] == "toggle" and {"type": "offroad_only"} in item["enablement"]
-  assert "Default OFF" in item["description"]
+  assert "Enabled by default for validated Rivian longitudinal control" in item["description"]
   assert LIMITATION in item["description"] and "NO MAP" in item["description"]
   for ui in ("openpilot/selfdrive/ui/mici/layouts/settings/driving.py", "openpilot/selfdrive/ui/sunnypilot/layouts/settings/cruise.py"):
     text = (ROOT / ui).read_text()

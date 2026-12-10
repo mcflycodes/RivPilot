@@ -77,10 +77,10 @@ class CruiseLayout(Widget):
              "refused non-stop slowdowns. Override a phantom stop with the gas.")
     self.combined_speed_toggle = toggle_item_sp(
       title=tr("Combined Speed Control"),
-      description=tr("Default OFF. Experimental: enable deliberately after on-road validation. " +
+      description=tr("Enabled by default for validated Rivian longitudinal control. " +
                      "On: cruise holds the set speed and follows a lead car; the driving model gets the speed only for a " +
                      "stop or slowdown ahead, at a standstill or on a collision warning, and the set speed shows amber while it has it. " +
-                     LIMIT + " Off: the driving model can slow the car below the set speed at any time. Can only be changed while parked."),
+                     LIMIT + " Off: ordinary Autospeed (model longitudinal). Legacy is a separate explicit choice. Can only be changed while parked."),
       param="RivPilotCombinedSpeed")
 
     self.model_controls_speed_toggle = toggle_item_sp(

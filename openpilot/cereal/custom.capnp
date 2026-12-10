@@ -714,6 +714,12 @@ struct CarStateSP @0xb86e6369214c01c8 {
   bsmValid @1 :Bool;
   wheelTouchValid @2 :Bool;
   wheelTouched @3 :Bool;
+  # Rivian camera display / instantaneous shadow only. Not an SLA control source.
+  rivianCameraLimitValid @4 :Bool;
+  rivianCameraLimit @5 :Float32;  # m/s
+  rivianCameraShadowCap @6 :Float32;  # hypothetical ceiling, m/s
+  rivianCameraMapDisagreement @7 :Float32;  # camera minus map, m/s
+  rivianCameraMapValid @8 :Bool;
 }
 
 struct LiveMapDataSP @0xf416ec09499d9d19 {
