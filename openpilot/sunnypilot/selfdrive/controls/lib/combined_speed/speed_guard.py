@@ -83,6 +83,7 @@ class GuardInputs:
   mpc_lead: bool  # the MPC candidate follows a lead
   lead_guard: bool  # the closing-lead guard or the corroborated lead brake is active
   base_is_curve_cap: bool = False  # planner compares capnp enum values, not display names
+  base_is_limit_cap: bool = False  # only a binding SLA cap can explain a limit transition
   lead_stopped_close: bool = False
   curve_offset: float = 0.  # the model's curve offset this frame
   turn_accel_limit: float = math.inf  # the cruise law's grip budget in the current turn (model out)
@@ -177,8 +178,10 @@ class SpeedGuard:
     # the bounded progress allowance restarts on engage and on a base-target increase; a drop starts a limit transition
     if engaged or (target_ok and inputs.base_target > self.base_target_prev + TARGET_INCREASE_V):
       self.allowance_frames = round(min(ALLOWANCE_MAX_S, max(ALLOWANCE_MIN_S, max(0., deficit) / ALLOWANCE_RAMP_ACCEL)) / PLANNER_DT)
-    elif target_ok and inputs.base_target < self.base_target_prev - TARGET_INCREASE_V:
+    elif inputs.base_is_limit_cap and target_ok and inputs.base_target < self.base_target_prev - TARGET_INCREASE_V:
       self.limit_transition_frames = round(LIMIT_TRANSITION_S / PLANNER_DT)
+    if not inputs.base_is_limit_cap:
+      self.limit_transition_frames = 0  # A stalk-bound frame cannot inherit SLA evidence.
     self.base_target_prev = inputs.base_target if target_ok else self.base_target_prev
     trend = inputs.v_ego - self.speeds[0] if len(self.speeds) > FRAMES else 0.
     progress = inputs.a_final >= PROGRESS_ACCEL or trend >= PROGRESS_RATE * PROGRESS_WINDOW_S

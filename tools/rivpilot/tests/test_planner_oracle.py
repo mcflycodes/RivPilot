@@ -138,16 +138,19 @@ def test_assist_targets_the_limit_within_the_contract(tmp_path):
   assert 12. <= first_fresh <= 13.1, first_fresh
 
 
-def test_assist_offset_and_follow_above_set_are_judged_by_the_contract(tmp_path):
-  # a limit + offset above the driver's selection: the current stack follows it (the build-3 rule); the build-4
-  # contract caps at the selection, so the oracle must report every such frame rather than pass it
+def test_assist_offset_above_selection_is_capped_by_the_contract(tmp_path):
+  # a limit + offset above the driver's selection: the build-4 contract (PR #46) caps the target at the selection, and
+  # the oracle checks every Assist-on frame against it; the build-3 stack followed the limit here and was reported
   events = fx.synthetic_drive(fx.Script(duration_s=40., limit_mph=60., set_mph=60.))
   metrics, rows = _run(events, tmp_path, "offset", settings={"SpeedLimitMode": "3", "SpeedLimitOffsetType": "2", "SpeedLimitValueOffset": "10"})
   c = metrics["contract"]
-  assert c["violations"] > 300 and c["worst_excess_mph"] == pytest.approx(6., abs=0.1), c
+  assert c["frames_checked"] > 500 and c["violations"] == 0 and c["status"] == om.PASS, c
   fresh = [r for r in rows if r["contract_state"] == "fresh"]
-  assert all(abs(float(r["contract_target"]) - 60 * MPH) < 1e-6 for r in fresh)
-  assert any(float(r["v_target"]) > 65 * MPH for r in fresh)
+  assert fresh and all(abs(float(r["contract_target"]) - 60 * MPH) < 1e-6 for r in fresh)
+  assert all(float(r["v_target"]) <= 60 * MPH + 1e-6 for r in fresh)
+  # the check itself still bites: a published target above the contract is a violation
+  rows[len(rows) // 2]["v_target"] = str(66 * MPH)
+  assert om.contract_check(rows)["violations"] == 1
   # a limit below the selection with the same offset: contract is limit + offset, met
   events = fx.synthetic_drive(fx.Script(duration_s=40., limit_mph=50., set_mph=65.))
   metrics, rows = _run(events, tmp_path, "offset-under", settings={"SpeedLimitMode": "3", "SpeedLimitOffsetType": "2", "SpeedLimitValueOffset": "10"})

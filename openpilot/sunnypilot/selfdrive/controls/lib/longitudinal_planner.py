@@ -5,6 +5,8 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
+from typing import TYPE_CHECKING
+
 from openpilot.cereal import messaging, custom
 from opendbc.car import structs
 from openpilot.common.constants import CV
@@ -20,6 +22,9 @@ from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolve
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.models.helpers import get_active_bundle
 
+if TYPE_CHECKING:
+  from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc
+
 LongitudinalPlanSource = custom.LongitudinalPlanSP.LongitudinalPlanSource
 
 
@@ -33,6 +38,7 @@ class NoCurveSpeed:
 
 class LongitudinalPlannerSP:
   dt: float
+  mpc: "LongitudinalMpc"
   fresh_limit = FreshLimit()  # device-patch sla-fresh: the limit SLA sees, debounced both ways (one per planner)
 
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP, mpc):
@@ -91,6 +97,11 @@ class LongitudinalPlannerSP:
     }
 
     self.source = min(targets, key=lambda k: targets[k][0])
+    # Preserve the cap-controller path when SLA supplied the identical cruise target.
+    if (self.source == LongitudinalPlanSource.cruise and cruise_target > 0.
+        and (self.sla.is_active or self.fresh_limit.faulted)
+        and self.sla.output_v_target == cruise_target):
+      self.source = LongitudinalPlanSource.speedLimitAssist
     self.output_v_target, self.output_a_target = targets[self.source]
     shadow.arbitrate(self, targets)  # device-patch sla-shadow: replay the minimum without changing controls
 
@@ -200,8 +211,13 @@ class LongitudinalPlannerSP:
     assist.active = bool(self.sla.is_active)
     assist.vTarget = float(getattr(self.sla, "reported_v_target", self.sla.output_v_target))  # device-patch sla-safety
     assist.aTarget = float(self.sla.output_a_target)
-    assist.heldTarget = (float(self.fresh_limit.last_target or 0.)
+    held_target = min(self.fresh_limit.last_target or 0., assist.vTarget) if assist.vTarget > 0. else self.fresh_limit.last_target or 0.
+    assist.heldTarget = (float(held_target)
                          if (self.sla.is_active or self.fresh_limit.faulted) and self.fresh_limit.applied is None else 0.)
+    assist.effectiveTargetValid = bool(getattr(self.sla, "rivpilot_supported", False) and self.sla.enabled and self.sla.long_enabled)
+    assist.appliedLimit = float(self.fresh_limit.retained_limit) if assist.effectiveTargetValid else 0.
+    assist.stale = bool(assist.effectiveTargetValid and (self.fresh_limit.faulted or self.fresh_limit.deadline is not None
+                       or (self.fresh_limit.last_target is not None and self.fresh_limit.applied is None)))
     shadow.publish(self, assist)  # device-patch sla-shadow: publication faults cannot escape
 
     # E2E Alerts
