@@ -1620,6 +1620,12 @@
     "tools/rivpilot/tests/test_planner_oracle.py::test_recovery_credit_is_a_progress_budget_not_a_wall_clock",
     "tools/rivpilot/tests/test_planner_oracle.py::test_native_solver_build_record_is_verified_before_use",
     "tools/rivpilot/tests/test_planner_oracle.py::test_host_solver_fidelity_gates_native_eligibility",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_guard_disabled_is_a_negative_control_and_alerts_are_counted",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_native_provenance_binds_to_the_source_tree_not_only_head",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_fidelity_reference_is_bound_to_the_same_solver_code_and_config",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_lead_tail_loss_and_missing_guard_inputs_are_inconclusive",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_closed_loop_scene_validity_bounds_decide_what_is_judged",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_report_series_and_labelled_misses",
     "tools/rivpilot/tests/test_planner_oracle.py::test_metrics_on_rows_alone"
   ],
   "upstream_modules": {

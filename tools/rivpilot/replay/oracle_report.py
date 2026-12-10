@@ -140,16 +140,89 @@ def render(runs: dict[tuple[str, str], dict], main_ref: str = "", head: str = ""
   w("")
   w("## Per run")
   w("")
-  w("| route | config | tracking mean mph | in band | deficit s | unexplained s | announced s | silent s | longest silent s | silent > deadline | " +
-    "contract frames | violations | lead matched/unmatched | lead regressions | crossings | stops autonomous | newly missed | reproduction within tol |")
-  w("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+  w("| route | config | tracking mean mph | in band | guard: deficit s | guard: unexplained s | guard: announced s | guard: silent s | " +
+    "guard: longest silent s | guard: silent > deadline (acceptance) | contract-target silent s (diagnostic) | contract-target silent > deadline | " +
+    "contract frames | violations | lead matched/unmatched | lead regressions | crossings valid/post-divergence | stops autonomous | " +
+    "newly missed (recorded + labelled-only) | reproduction within tol |")
+  w("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
   for (r, c), m in sorted(runs.items()):
-    t, di, cc, le, st, rep = m["tracking"], m["deficit_intervals"], m["contract"], m["lead"], m["stops"], m["reproduction"]
+    t, cc, le, st, rep = m["tracking"], m["contract"], m["lead"], m["stops"], m["reproduction"]
+    gt = m.get("guard_timing") or {}  # the acceptance series: the guard's base target and the agreed predicates
+    di = m["deficit_intervals"]  # the contract-target series: tracking diagnostics only
     regressions = le.get("missing_braking", 0) + le.get("gap_worse", 0) + le.get("ttc_worse", 0) + le.get("onset_later", 0)
-    w(f"| {r} | {c} | {_fmt(t.get('mean_mph'))} | {_fmt(t.get('within_band_fraction'))} | {di['deficit_seconds']} | {di['unexplained_seconds']} | " +
-      f"{di['announced_seconds']} | {di['silent_seconds']} | {di['longest_silent_s']} | **{di['silent_over_deadline']}** | {cc['frames_checked']} | " +
-      f"{cc['violations']} | {le.get('matched')}/{le.get('unmatched')} | {regressions} | {le.get('crossings')} | {st.get('autonomous_count')} | " +
-      f"{st.get('newly_missed')} | {_fmt(rep.get('a_target_within_tol'))} |")
+    missed = (st.get("newly_missed") or 0) + (st.get("newly_missed_labelled_only") or 0)
+    w(f"| {r} | {c} | {_fmt(t.get('mean_mph'))} | {_fmt(t.get('within_band_fraction'))} | {gt.get('deficit_seconds', '-')} | " +
+      f"{gt.get('unexplained_seconds', '-')} | {gt.get('announced_seconds', '-')} | {gt.get('silent_seconds', '-')} | {gt.get('longest_silent_s', '-')} | " +
+      f"**{gt.get('silent_over_deadline', '-')}** | {di['silent_seconds']} | {di['silent_over_deadline']} | {cc['frames_checked']} | " +
+      f"{cc['violations']} | {le.get('matched')}/{le.get('unmatched')} | {regressions} | " +
+      f"{le.get('crossings_valid', le.get('crossings'))}/{le.get('crossings_post_divergence', 0)} | {st.get('autonomous_count')} | {missed} | " +
+      f"{_fmt(rep.get('a_target_within_tol'))} |")
+  w("")
+  w("## Every failure, with its place and cause")
+  w("")
+  any_fail = False
+  for (r, c), m in sorted(runs.items()):
+    a = m["acceptance"]
+    if FAIL not in a.values():
+      continue
+    any_fail = True
+    w(f"### {r} / {c} ({m['run'].get('mode')} loop)")
+    w("")
+    gt = m.get("guard_timing") or {}
+    if a.get("deficits") == FAIL:
+      w(f"- deficits: {a['reasons']['deficits']}")
+      for iv in [iv for iv in gt.get("silent_intervals", []) if iv.get("over_deadline")]:
+        w(f"  - silent {iv['seconds']} s from segment {iv['segment']} at {iv['seg_s']} s (log t {iv['t']}), span {iv['span_s']} s, " +
+          f"min {iv['v_min_mph']} mph against {iv['contract_mph']} mph")
+    if a.get("tracking") == FAIL:
+      w(f"- tracking: {a['reasons']['tracking']}")
+    if a.get("lead") == FAIL:
+      w(f"- lead: {a['reasons']['lead']}")
+      bad = [d for d in m["lead"].get("deltas", []) if d.get("result") not in ("ok", None) and not str(d.get("result", "")).startswith("unmatched")]
+      for d in bad:
+        cand = d.get("candidate") or {}
+        diverged = cand.get("max_position_divergence_m")
+        where = f"judged after a position divergence of {diverged} m" if diverged else "judged on the recorded geometry"
+        w(f"  - segment {d['segment']} at {d['seg_s']} s: {d['result']}; baseline {d.get('baseline')}; candidate {cand}; {where}")
+    if a.get("stops") == FAIL:
+      w(f"- stops: {a['reasons']['stops']}")
+      stops = m["stops"].get("recorded_stops", [])
+      missed = [st for st in stops if st.get("early_departure") or (st.get("rec_should_stop") and not st.get("run_should_stop") and not st.get("driver_only"))]
+      for st in missed:
+        w(f"  - recorded stop segment {st['segment']} at {st['seg_s']} s: {st}")
+    if a.get("contract") == FAIL:
+      w(f"- contract: {a['reasons']['contract']}; by segment {m['contract'].get('violations_by_segment')}")
+    w("")
+  if not any_fail:
+    w("No run fails any metric.")
+    w("")
+  w("## Every inconclusive result, with its reason")
+  w("")
+  absent = {"no baseline": "absent scenario", "no closing-lead encounter": "absent scenario", "no recorded autonomous stop": "absent scenario",
+            "no active longitudinal": "absent scenario", "Assist off": "absent scenario", "only ": "insufficient evidence",
+            "unmatched": "insufficient evidence", "no frames": "insufficient evidence", "no frame with the run in charge": "insufficient evidence",
+            "saturation": "insufficient evidence", "another route": "insufficient evidence", "different segments": "insufficient evidence"}
+  for (r, c), m in sorted(runs.items()):
+    a = m["acceptance"]
+    items = [(k, a["reasons"][k]) for k in ("deficits", "tracking", "lead", "stops", "contract") if a.get(k) == INCONCLUSIVE]
+    if not a.get("evidence", {}).get("eligible"):
+      items.append(("evidence", a["reasons"]["evidence"]))
+    if not items:
+      continue
+    w(f"- {r} / {c}:")
+    for k, reason in items:
+      kind = next((v for key, v in absent.items() if key in str(reason)), "insufficient evidence")
+      w(f"  - {k} ({kind}): {reason}")
+  w("")
+  w("## Guard announcements")
+  w("")
+  w("| route | config | alert episodes | alert s | uncertain-stop episodes | uncertain s | recovery s | announced deficit s | silent s |")
+  w("|---|---|---|---|---|---|---|---|---|")
+  for (r, c), m in sorted(runs.items()):
+    g = m.get("guard_alerts") or {}
+    gt = m.get("guard_timing") or {}
+    w(f"| {r} | {c} | {g.get('alert_episodes')} | {g.get('alert_seconds')} | {g.get('uncertain_episodes')} | {g.get('uncertain_seconds')} | " +
+      f"{g.get('recovery_seconds')} | {gt.get('announced_seconds')} | {gt.get('silent_seconds')} |")
   closed = {(r, c): m for (r, c), m in sorted(runs.items()) if m["run"].get("mode") == "closed" and m["run"].get("counterfactual")}
   w("")
   if closed:

@@ -58,6 +58,57 @@ def checkout_commit(root: Path = ROOT) -> str | None:
     return None
 
 
+# the paths whose contents decide what the solver and the replayed planner are: the record binds to their working-tree
+# contents (not only to HEAD), to the tracked-file cleanliness of the checkout and to the submodule commits
+IDENTITY_PATHS = ("openpilot/selfdrive/controls", "openpilot/sunnypilot/selfdrive/controls", "openpilot/selfdrive/modeld/constants.py",
+                  "openpilot/cereal", "openpilot/common", "opendbc_repo/opendbc/car/rivian", "tools/rivpilot/acados/build.py",
+                  "tools/rivpilot/replay", "tools/rivpilot/sim", "uv.lock")
+
+
+def source_identity(root: Path = ROOT, paths: tuple[str, ...] = IDENTITY_PATHS) -> dict:
+  """What the source tree is: HEAD, whether tracked files are clean, the submodule commits, and a hash over the
+  working-tree contents of the identity paths (so an edit without a commit changes it)."""
+  commit = checkout_commit(root)
+  try:
+    status = subprocess.check_output(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no", "--", *paths], text=True)
+    files = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z", "--", *paths], text=True).split("\0")
+    submodules = subprocess.check_output(["git", "-C", str(root), "submodule", "status", "--recursive"], text=True)
+  except (OSError, subprocess.CalledProcessError):
+    return {"commit": commit, "clean": False, "tree_hash": None, "submodules": {}, "files": 0, "problem": "not a git checkout"}
+  h = hashlib.sha256()
+  count = 0
+  for rel in sorted(f for f in files if f):
+    path = root / rel
+    if not path.is_file():
+      continue  # a deleted tracked file is already a dirty status
+    count += 1
+    h.update(rel.encode() + b"\0")
+    h.update(_sha256(path).encode() + b"\0")
+  subs = {}
+  for line in submodules.splitlines():
+    parts = line.strip().lstrip("+-U").split()
+    if len(parts) >= 2:
+      subs[parts[1]] = parts[0]
+  clean = status.strip() == "" and not any(line.startswith(("+", "-", "U")) for line in submodules.splitlines())
+  return {"commit": commit, "clean": clean, "tree_hash": h.hexdigest(), "submodules": subs, "files": count, "dirty": status.strip().splitlines()[:20]}
+
+
+def identity_matches(a: dict | None, b: dict | None) -> tuple[bool, list[str]]:
+  """Whether two source identities name the same code, with the reasons when they do not."""
+  problems = []
+  if not a or not b:
+    return False, ["no source identity"]
+  if a.get("commit") != b.get("commit"):
+    problems.append(f"commit {str(a.get('commit'))[:9]} vs {str(b.get('commit'))[:9]}")
+  if a.get("tree_hash") != b.get("tree_hash") or not a.get("tree_hash"):
+    problems.append("source tree contents differ (or are unhashed)")
+  if a.get("submodules") != b.get("submodules"):
+    problems.append("submodule commits differ")
+  if not a.get("clean") or not b.get("clean"):
+    problems.append("working tree has uncommitted changes to the identity paths")
+  return not problems, problems
+
+
 def gcc_version() -> str | None:
   try:
     return subprocess.check_output(["gcc", "--version"], text=True).splitlines()[0]
@@ -83,22 +134,30 @@ def layout(base: Path) -> list[tuple[str, Path]]:
   return [(BINDING, base / BINDING)] + [(f"{GENERATED}/{lib}", base / GENERATED / lib) for lib in RUNTIME_LIBS]
 
 
-def write_build_info(directory: Path, commit: str | None = None) -> dict:
-  """The record of the build kept in `directory`: commit, gcc, toolchain and the hash of every file."""
+def write_build_info(directory: Path, commit: str | None = None, identity: dict | None = None) -> dict:
+  """The record of the build kept in `directory`: the source identity (commit, cleanliness, tree hash, submodules),
+  gcc, toolchain and the hash of every file."""
   missing = [rel for rel, path in layout(directory) if not path.is_file()]
   if missing:
     raise NativeSolverError("native solver files missing: " + ", ".join(missing))
-  info = {"format": 1, "source_commit": commit or checkout_commit(), "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "toolchain": toolchain(),
-          "files": {rel: {"sha256": _sha256(path), "bytes": path.stat().st_size} for rel, path in layout(directory)}}
+  identity = identity if identity is not None else source_identity()
+  if commit is not None:
+    identity = {**identity, "commit": commit}
+  info = {"format": 2, "source_commit": identity.get("commit"), "source_identity": identity, "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+          "toolchain": toolchain(), "files": {rel: {"sha256": _sha256(path), "bytes": path.stat().st_size} for rel, path in layout(directory)}}
   (directory / BUILD_INFO).write_text(json.dumps(info, indent=1) + "\n")
   return info
 
 
 def build(directory: Path, commit: str | None = None, mpc: Path = MPC) -> dict:
-  """Build with tools/rivpilot/acados/build.py (gcc, cython, the acados python package), move the products into
-  `directory`, clear the binding from the tree, record the build; returns the record."""
+  """Build with tools/rivpilot/acados/build.py (gcc, cython, the acados python package) from a clean checkout, move the
+  products into `directory`, clear the binding from the tree, record the build; returns the record."""
   if gcc_version() is None:
     raise NativeSolverError("no gcc on this host: the native solver cannot be built")
+  identity = source_identity()
+  if not identity.get("clean"):
+    raise NativeSolverError("the checkout has uncommitted changes to the identity paths; commit or restore them before building: "
+                            + "; ".join(identity.get("dirty") or [str(identity.get("problem"))]))
   subprocess.run([sys.executable, "-m", "tools.rivpilot.acados.build"], check=True, cwd=str(ROOT))
   directory = Path(directory)
   (directory / GENERATED).mkdir(parents=True, exist_ok=True)
@@ -107,12 +166,13 @@ def build(directory: Path, commit: str | None = None, mpc: Path = MPC) -> dict:
       raise NativeSolverError(f"build.py left no {rel}")
     shutil.copy2(src, dest)
   (mpc / BINDING).unlink()  # the tree stays compiler-free for the gate; c_generated_code is build.py's own cache
-  return write_build_info(directory, commit)
+  return write_build_info(directory, commit, identity)
 
 
-def verify(directory: Path, commit: str | None = None) -> dict:
-  """The build record in `directory` against its files, this interpreter and the checkout. Raises on a missing or
-  damaged build; a build from another commit verifies but is not eligible."""
+def verify(directory: Path, commit: str | None = None, identity: dict | None = None) -> dict:
+  """The build record in `directory` against its files, this interpreter and the source tree. Raises on a missing or
+  damaged build; a build from other code, or any uncommitted change in the identity paths now, verifies but is not
+  eligible. `identity` defaults to the checkout's source_identity() (`commit` alone keeps old callers working)."""
   directory = Path(directory)
   info_path = directory / BUILD_INFO
   if not info_path.is_file():
@@ -137,15 +197,22 @@ def verify(directory: Path, commit: str | None = None) -> dict:
     problems.append("numpy not importable")
   if problems:
     raise NativeSolverError(f"{directory}: " + "; ".join(problems))
-  expected = commit or checkout_commit()
-  matches = bool(expected) and info.get("source_commit") == expected
-  record = {"dir": str(directory), "source_commit": info.get("source_commit"), "checkout_commit": expected, "commit_matches": matches,
-            "gcc": tool.get("gcc"), "built_at": info.get("built_at"), "toolchain": tool,
+  if identity is None:
+    identity = source_identity() if commit is None else {"commit": commit, "clean": True, "tree_hash": None, "submodules": {}}
+  built_identity = info.get("source_identity") or {"commit": info.get("source_commit"), "clean": False, "tree_hash": None, "submodules": {}}
+  if commit is not None and identity.get("tree_hash") is None:  # a bare commit comparison, for callers that only know the commit
+    matches = bool(commit) and built_identity.get("commit") == commit
+    problems = ([] if matches else
+                [f"built from {str(built_identity.get('commit'))[:9]}, the code under replay is {str(commit)[:9]} (rebuild with {BUILD_ARG})"])
+  else:
+    matches, problems = identity_matches(built_identity, identity)
+    if not matches:
+      problems = [f"the build does not match the code under replay: {'; '.join(problems)} (rebuild from a clean checkout with {BUILD_ARG})"]
+  record = {"dir": str(directory), "source_commit": built_identity.get("commit"), "checkout_commit": identity.get("commit"),
+            "source_identity": built_identity, "checkout_identity": identity, "commit_matches": built_identity.get("commit") == identity.get("commit"),
+            "identity_matches": matches, "gcc": tool.get("gcc"), "built_at": info.get("built_at"), "toolchain": tool,
             "file_hashes": {rel: entry.get("sha256") for rel, entry in info["files"].items()}, "verified": True, "imported": False,
-            "eligible": matches, "problems": []}
-  if not matches:
-    record["problems"].append(f"built from {str(info.get('source_commit'))[:9]}, the code under replay is {str(expected)[:9]} "
-                              + f"(rebuild with {BUILD_ARG})")
+            "eligible": matches, "problems": problems}
   return record
 
 
@@ -202,3 +269,10 @@ def prepare() -> dict | None:
     if stale:
       build(directory)
   return install(directory)
+
+
+def unverified_record(reason: str) -> dict:
+  """The record of a native binding the oracle did not verify (an in-tree build without a provenance record): native,
+  never acceptance evidence."""
+  return {"verified": False, "imported": True, "eligible": False, "commit_matches": False, "identity_matches": False,
+          "source_commit": None, "checkout_commit": checkout_commit(), "file_hashes": {}, "problems": [reason]}

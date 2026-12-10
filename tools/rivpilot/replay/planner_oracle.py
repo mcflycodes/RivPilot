@@ -146,6 +146,7 @@ class OracleConfig:
   plant: str = "default"  # closed loop: default | ideal
   label: str = "run"
   fidelity: str | None = None  # metrics.json of the cross-architecture fidelity run that qualifies the host solver for this run
+  disable_guard: bool = False  # negative control for the deficit metric: the speed guard never announces (run is diagnostic)
 
   def solver(self) -> str:
     if self.mpc == "auto":
@@ -226,6 +227,15 @@ class ObservedGuard(speed_guard.SpeedGuard):
   def update(self, inputs):
     self.last_inputs = inputs
     return super().update(inputs)
+
+
+class DisabledGuard(ObservedGuard):
+  """A negative control: the production guard's inputs are kept, its output is always idle (no alert, no uncertain
+  stop, no recovery). A run with it is a diagnostic of the deficit metric, never acceptance evidence."""
+  def update(self, inputs):
+    self.last_inputs = inputs
+    self.output = speed_guard.GuardOutput()
+    return self.output
 
 
 class Publisher:
@@ -597,7 +607,7 @@ class Replay:
     finally:
       self.planner_module.LongitudinalMpc = original_mpc
       self.planner_module.CombinedSpeedControl = original_combined
-    self.planner.speed_guard = ObservedGuard()  # the same guard, with its inputs kept for the rows
+    self.planner.speed_guard = DisabledGuard() if config.disable_guard else ObservedGuard()  # the same guard, with its inputs kept for the rows
     if self.solver == "native":
       assert type(self.planner.mpc).__name__ == "LongitudinalMpc" and type(self.planner.mpc.solver).__module__.endswith("acados_ocp_solver_pyx")
       self.solver_label = "native acados (production solver)"
@@ -1109,7 +1119,11 @@ def run_segments(config: OracleConfig, route: str, segments, out: Path, controls
            "overrides": dict(config.settings), "personality": config.personality or "recorded", "evidence": config.evidence or "lookup",
            "osm": [str(p) for p in config.osm], "segments": seen, "frames": len(frames), "recorded_by": provenance, "out": str(out),
            "pairing": dict(replay.pairing), "counterfactual": replay.counterfactual if config.mode == "closed" else None,
-           "native_solver": dict(native_solver.RECORD) if native_solver.RECORD else None}
+           "native_solver": (dict(native_solver.RECORD) if native_solver.RECORD else
+                             native_solver.unverified_record("in-tree native binding without a provenance record (not built through "
+                                                             + f"{native_solver.DIR_ARG} {native_solver.BUILD_ARG}): diagnostic only")
+                             if replay.solver == "native" else None),
+           "guard_disabled": bool(config.disable_guard)}
     if run["native_solver"] is not None:
       # the host is x86_64, the device aarch64: a locally built solver qualifies for acceptance only through a measured
       # fidelity check against what the device logged (this run, when it is the build-3 open-loop one, or the --fidelity run given)
@@ -1162,6 +1176,7 @@ def main(argv=None) -> int:
   parser.add_argument("--segments", help="first-last segment window, e.g. 10-25")
   parser.add_argument("--plant", choices=["default", "ideal"], default="default")
   parser.add_argument("--label", default="run")
+  parser.add_argument("--disable-guard", action="store_true", help="negative control: the speed guard never announces; the run is diagnostic")
   parser.add_argument("routes", nargs="+")
   args = parser.parse_args(argv)
   window = None
@@ -1170,7 +1185,7 @@ def main(argv=None) -> int:
     window = (int(a), int(b or a))
   config = OracleConfig(mode=args.mode, mpc=args.mpc, settings=dict(args.set), personality=args.personality, evidence=args.evidence,
                         osm=args.osm, require_native=args.require_native, segments=window, plant=args.plant, label=args.label,
-                        fidelity=str(args.fidelity) if args.fidelity else None)
+                        fidelity=str(args.fidelity) if args.fidelity else None, disable_guard=args.disable_guard)
   controls = oracle_metrics.load_controls(args.controls) if args.controls else None
   baseline = json.loads(args.baseline.read_text()) if args.baseline else None
   for route in args.routes:

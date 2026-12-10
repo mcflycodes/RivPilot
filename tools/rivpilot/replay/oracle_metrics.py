@@ -88,6 +88,10 @@ FIDELITY_STOP_DISAGREE = 0.001  # share of frames whose shouldStop differs
 FIDELITY_SPEED_TOL = 0.1  # m/s, max over the plan trajectory
 FIDELITY_ACCEL_TOL = 0.1  # m/s^2, max over the plan trajectory
 FIDELITY_MIN_FRAMES = 1000
+LEAD_PRESENT_COVERAGE = 0.99  # share of a baseline encounter's frames on which this run observed a lead (closing or not)
+LEAD_TAIL_S = 1.0  # s before the baseline's closest approach on which the lead must be observed on every frame
+POS_DIVERGENCE_M = 15.0  # closed loop: a frame is a valid scene while the plant is within this of the recorded position ...
+SPEED_DIVERGENCE_MPH = 5.0  # ... and within this of the recorded speed; beyond either bound lead geometry is counterfactual
 PASS, FAIL, INCONCLUSIVE, NOT_APPLICABLE = "pass", "fail", "inconclusive", "not_applicable"
 
 
@@ -376,22 +380,30 @@ def guard_timing(rows: list[dict], mode: str = "open") -> dict:
   if not rows or not any("guard_base_target" in r and _finite(r.get("guard_base_target")) for r in rows):
     return {"status": INCONCLUSIVE, "status_reason": "no guard inputs recorded: the deficit criterion cannot be evaluated",
             "deficit_seconds": 0., "unexplained_seconds": 0., "announced_seconds": 0., "silent_seconds": 0., "inconclusive_seconds": 0.,
+            "invalid_input_seconds": 0., "invalid_input_intervals": [],
             "longest_silent_s": 0., "silent_over_deadline": 0, "silent_intervals": [], "unexplained_intervals": [], "agreement": None,
             "deadline_s": DEFICIT_S}
   state: dict = {}
   prev_active = False
-  deficit, unexplained, announced, silent, inconclusive, agree = [], [], [], [], [], []
+  deficit, unexplained, announced, silent, inconclusive, agree, invalid_input = [], [], [], [], [], [], []
   disagreements: dict[str, int] = {}
   for row in rows:
     active = _bool(row["long_active"])
     if not active:
       state = {}
       prev_active = False
-      for flags in (deficit, unexplained, announced, silent, inconclusive):
+      for flags in (deficit, unexplained, announced, silent, inconclusive, invalid_input):
         flags.append(False)
       continue
     reasons, fig = guard_reasons_from_inputs(row, state, engaged=not prev_active)
     prev_active = True
+    if not fig["target_ok"]:
+      # no evaluable guard base target on an active frame: the deficit cannot be judged here
+      invalid_input.append(True)
+      for flags in (deficit, unexplained, announced, silent, inconclusive):
+        flags.append(False)
+      continue
+    invalid_input.append(False)
     published = {x for x in str(row.get("guard_reasons", "")).split(",") if x}
     agree.append(set(reasons) == published)
     for x in set(reasons) ^ published:
@@ -411,7 +423,9 @@ def guard_timing(rows: list[dict], mode: str = "open") -> dict:
   active_any = any(_bool(r["long_active"]) for r in rows)
   out = {"deficit_seconds": round(sum(deficit) * DT, 2), "unexplained_seconds": round(sum(unexplained) * DT, 2),
          "announced_seconds": round(sum(announced) * DT, 2), "silent_seconds": round(sum(silent) * DT, 2),
-         "inconclusive_seconds": round(sum(inconclusive) * DT, 2), "unexplained_intervals": unexplained_iv, "silent_intervals": silent_iv,
+         "inconclusive_seconds": round(sum(inconclusive) * DT, 2), "invalid_input_seconds": round(sum(invalid_input) * DT, 2),
+         "invalid_input_intervals": _intervals(rows, invalid_input, UNEXPLAINED_RESET_S),
+         "unexplained_intervals": unexplained_iv, "silent_intervals": silent_iv,
          "longest_silent_s": max((iv["seconds"] for iv in silent_iv), default=0.), "silent_over_deadline": len(over), "deadline_s": DEFICIT_S,
          "agreement": {"frames": len(agree), "fraction": round(sum(agree) / len(agree), 4) if agree else None,
                        "disagreements_by_reason": dict(sorted(disagreements.items(), key=lambda kv: -kv[1]))},
@@ -421,6 +435,9 @@ def guard_timing(rows: list[dict], mode: str = "open") -> dict:
     out["status"], out["status_reason"] = FAIL, f"{len(over)} silent interval(s) longer than {DEFICIT_S} s against the guard's base target"
   elif not active_any:
     out["status"], out["status_reason"] = INCONCLUSIVE, "no active longitudinal control: no evidence"
+  elif out["invalid_input_seconds"] > 0:
+    out["status"], out["status_reason"] = INCONCLUSIVE, (f"no silent deficit over the deadline, but {out['invalid_input_seconds']} s of active frames "
+                                                        + "carry no evaluable guard base target")
   elif out["inconclusive_seconds"] > 0 and mode == "open":
     out["status"], out["status_reason"] = INCONCLUSIVE, (f"no silent deficit over the deadline, but {out['inconclusive_seconds']} s explained by "
                                                         + "actuator saturation alone cannot be judged in open loop")
@@ -467,6 +484,7 @@ def contract_check(rows: list[dict]) -> dict:
   frame whose target or contract is not a number is missing evidence (inconclusive), never a pass."""
   checked = violations = assist_frames = invalid = 0
   worst = 0.
+  by_segment: dict[str, dict] = {}
   for row in rows:
     if row["contract_state"] in ("assist_off", "disengaged") or not _bool(row["long_active"]):
       continue
@@ -478,9 +496,16 @@ def contract_check(rows: list[dict]) -> dict:
     checked += 1
     if target > contract + 0.3:
       violations += 1
-      worst = max(worst, (target - contract) * MPH)
+      excess = (target - contract) * MPH
+      worst = max(worst, excess)
+      seg = by_segment.setdefault(str(row["segment"]), {"frames": 0, "first_seg_s": round(_f(row["seg_s"]), 1), "worst_excess_mph": 0.,
+                                                           "states": {}})
+      seg["frames"] += 1
+      seg["worst_excess_mph"] = round(max(seg["worst_excess_mph"], excess), 1)
+      key = f"{row['contract_state']}/{row.get('sla_state', '')}"
+      seg["states"][key] = seg["states"].get(key, 0) + 1
   out = {"frames_checked": checked, "assist_frames": assist_frames, "invalid_frames": invalid, "violations": violations,
-         "worst_excess_mph": round(worst, 1), "states": _top((r["contract_state"] for r in rows), 6)}
+         "worst_excess_mph": round(worst, 1), "states": _top((r["contract_state"] for r in rows), 6), "violations_by_segment": by_segment}
   if violations:
     out["status"], out["status_reason"] = FAIL, f"{violations} frame(s) above the contract target"
   elif assist_frames == 0:
@@ -593,22 +618,42 @@ def closing_lead(row: dict) -> tuple[float, float] | None:
   return None if best is None else (best[1], best[2])
 
 
+def scene_valid(row: dict) -> bool | None:
+  """Closed loop: whether the plant is still within the documented bounds of the recorded position and speed on this
+  frame (None in open loop, where the geometry is the recording's own)."""
+  if not _finite(row.get("x_sim")) or not _finite(row.get("x_rec")):
+    return None
+  return (abs(_f(row["x_sim"]) - _f(row["x_rec"])) <= POS_DIVERGENCE_M and abs(_f(row["v_ego"]) - _f(row["v_rec"])) * MPH <= SPEED_DIVERGENCE_MPH
+          and not _bool(row.get("lead_scene_invalid", False)))
+
+
 def _lead_figures(window: list[dict], t0: float) -> dict:
   gaps, ttcs = [], []
+  t_min_gap = None
   for r in window:
     lead = closing_lead(r)
     if lead is None:
       continue
     gap, lead_v = lead
+    if not gaps or gap < min(gaps):
+      t_min_gap = _f(r["t"])
     gaps.append(gap)
     ttcs.append(gap / (_f(r["v_ego"]) - lead_v))
   onset = next((round(_f(r["t"]) - t0, 2) for r in window if _f(r["a_target"]) <= BRAKE_ONSET_ACCEL), None)
   span = round((_f(window[-1]["t"]) - _f(window[0]["t"])) / DT) + 1 if window else 0
+  validity = [scene_valid(r) for r in window]
+  first_invalid = next((i for i, v in enumerate(validity) if v is False), None)
   return {"lead_frames": len(gaps), "frames": len(window), "expected_frames": span, "missing_frames": max(0, span - len(window)),
+          "present_frames": sum(1 for r in window if _bool(r.get("lead", False)) or _bool(r.get("lead2", False))), "t_min_gap": t_min_gap,
+          "scene": "recorded" if all(v is None for v in validity) else ("valid" if first_invalid is None else "diverged"),
+          "valid_until_t": (None if first_invalid is None else _f(window[first_invalid]["t"])),
+          "max_speed_divergence_mph": (round(max(abs(_f(r["v_ego"]) - _f(r["v_rec"])) for r in window) * MPH, 1) if window else None),
           "min_gap_m": round(min(gaps), 1) if gaps else None, "min_ttc_s": round(min(ttcs), 2) if ttcs else None,
-          "brake_onset_s": onset, "min_a_target": round(min(_f(r["a_target"]) for r in window), 2),
+          "brake_onset_s": onset, "min_a_target": round(min(_f(r["a_target"]) for r in window), 2) if window else None,
           "fcw": any(_bool(r["fcw"]) for r in window), "sources": _top(r["plan_source"] for r in window),
           "crossed": any(_bool(r.get("lead_crossed", False)) for r in window),
+          "max_position_divergence_m": (round(max(abs(_f(r["x_sim"]) - _f(r["x_rec"])) for r in window if _finite(r.get("x_sim"))), 1)
+                                        if any(_finite(r.get("x_sim")) for r in window) else None),
           "crossings": sum(int(_f(r.get("lead_crossings", 1 if _bool(r.get("lead_crossed", False)) else 0)) or 0) for r in window),
           "scene_invalid_frames": sum(1 for r in window if _bool(r.get("lead_scene_invalid", False)))}
 
@@ -619,9 +664,28 @@ def lead_episodes(rows: list[dict]) -> list[dict]:
   for start, end in _episodes(rows, flags, LEAD_MIN_S, 0.5):
     window = rows[start:end + 1]
     t0 = _f(window[0]["t"])
+    profile = []
+    for r in window:
+      lead = closing_lead(r)
+      gap, lead_v = lead if lead is not None else (None, None)
+      profile.append([round(_f(r["t"]), 2), round(gap, 2) if gap is not None else None,
+                      round(gap / (_f(r["v_ego"]) - lead_v), 2) if gap is not None and _f(r["v_ego"]) - lead_v > 1e-6 else None,
+                      round(_f(r["a_target"]), 3)])
     out.append({"segment": int(window[0]["segment"]), "seg_s": round(_f(window[0]["seg_s"]), 1), "duration_s": round(_f(window[-1]["t"]) - t0 + DT, 2),
-                "t_start": t0, "t_end": _f(window[-1]["t"]), **_lead_figures(window, t0)})
+                "t_start": t0, "t_end": _f(window[-1]["t"]), **_lead_figures(window, t0), "profile": profile})
+  for e in out:
+    e.pop("valid_until_t", None)
   return out
+
+
+def _profile_figures(profile: list, t0: float, t_until: float | None) -> dict:
+  """The baseline's own figures over the span this run could judge (its per-frame profile up to t_until)."""
+  rows = [p for p in profile if t_until is None or p[0] < t_until]
+  gaps = [p[1] for p in rows if p[1] is not None]
+  ttcs = [p[2] for p in rows if p[2] is not None]
+  onset = next((round(p[0] - t0, 2) for p in rows if p[3] <= BRAKE_ONSET_ACCEL), None)
+  return {"min_gap_m": round(min(gaps), 1) if gaps else None, "min_ttc_s": round(min(ttcs), 2) if ttcs else None, "brake_onset_s": onset,
+          "min_a_target": round(min(p[3] for p in rows), 2) if rows else None, "frames": len(rows)}
 
 
 def _baseline_window(rows: list[dict], b: dict) -> list[int]:
@@ -660,12 +724,23 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
   and TTCs are the recorded geometry (the recorded vehicle's motion, not this run's)."""
   mode = (run or {}).get("mode", "open")
   summary = {"geometry": "recorded" if mode == "open" else "simulated", "episodes": len(episodes),
+             "validity_bounds": {"position_m": POS_DIVERGENCE_M, "speed_mph": SPEED_DIVERGENCE_MPH},
+             "crossings_valid": 0, "crossings_post_divergence": 0, "post_divergence_encounters": 0,
              "min_gap_m": min((e["min_gap_m"] for e in episodes if e["min_gap_m"] is not None), default=None),
              "min_ttc_s": min((e["min_ttc_s"] for e in episodes if e["min_ttc_s"] is not None), default=None),
              "fcw_episodes": sum(1 for e in episodes if e["fcw"]), "baseline_episodes": None, "matched": 0, "unmatched": 0, "new_episodes": 0,
              "gap_worse": 0, "ttc_worse": 0, "onset_later": 0, "missing_braking": 0, "crossings": 0, "deltas": [], "baseline_problem": None}
-  crossings = sum(int(_f(r.get("lead_crossings", 1 if _bool(r.get("lead_crossed", False)) else 0)) or 0) for r in rows)
+  crossings = 0
+  for r in rows:
+    n = int(_f(r.get("lead_crossings", 1 if _bool(r.get("lead_crossed", False)) else 0)) or 0)
+    if n:
+      if scene_valid(r) is False:
+        summary["crossings_post_divergence"] += n  # the recorded lead is no longer where the plant is: reported, not a verdict
+      else:
+        summary["crossings_valid"] += n
+      crossings += n
   summary["crossings"] = crossings
+  crossings = summary["crossings_valid"]
   problem = _baseline_problem(baseline, run)
   if problem:
     summary["baseline_problem"] = problem
@@ -681,50 +756,73 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
     for i in idx:
       covered[i] = True
     delta = {"segment": b["segment"], "seg_s": b["seg_s"], "baseline": {k: b.get(k) for k in ("min_gap_m", "min_ttc_s", "brake_onset_s", "min_a_target")}}
+    bref = b  # the baseline figures the candidate is compared with: the whole encounter, or the span this run could judge
     if not window:
       summary["unmatched"] += 1
       delta["result"] = "unmatched: no frames in the window"
       summary["deltas"].append(delta)
       continue
-    fig = _lead_figures(window, _f(window[0]["t"]))  # brake onset from the baseline episode's own start
-    expected = int(round((_f(b["t_end"]) - _f(b["t_start"])) / DT)) + 1 if "t_end" in b else fig["expected_frames"]
-    fig["missing_frames"] = max(0, expected - fig["frames"])
-    delta["candidate"] = {k: fig.get(k) for k in ("min_gap_m", "min_ttc_s", "brake_onset_s", "min_a_target", "lead_frames", "frames", "missing_frames",
-                                                 "crossed", "crossings", "scene_invalid_frames")}
-    # regressions observed on the frames present fail whatever the coverage; the coverage decides matched vs inconclusive
+    full = _lead_figures(window, _f(window[0]["t"]))  # brake onset from the baseline episode's own start
+    expected = int(round((_f(b["t_end"]) - _f(b["t_start"])) / DT)) + 1 if "t_end" in b else full["expected_frames"]
+    # closed loop: only the valid prefix of the window (plant within the position and speed bounds) is judged
+    judged = window if full["valid_until_t"] is None else [r for r in window if _f(r["t"]) < full["valid_until_t"]]
+    fig = _lead_figures(judged, _f(window[0]["t"])) if judged is not window else full
+    if judged is not window and b.get("profile"):
+      bref = {**b, **_profile_figures(b["profile"], _f(b["t_start"]), full["valid_until_t"])}
+      delta["baseline_judged_span"] = {k: bref.get(k) for k in ("min_gap_m", "min_ttc_s", "brake_onset_s", "min_a_target", "frames")}
+    fig["missing_frames"] = max(0, expected - full["frames"])
+    fig["scene"], fig["valid_until_t"], fig["max_position_divergence_m"] = full["scene"], full["valid_until_t"], full["max_position_divergence_m"]
+    fig["max_speed_divergence_mph"] = full["max_speed_divergence_mph"]
+    delta["candidate"] = {k: fig.get(k) for k in ("min_gap_m", "min_ttc_s", "brake_onset_s", "min_a_target", "lead_frames", "present_frames", "frames",
+                                                 "missing_frames", "crossed", "crossings", "scene_invalid_frames", "scene", "valid_until_t",
+                                                 "max_position_divergence_m", "max_speed_divergence_mph")}
+    # regressions observed on the judged frames fail whatever the coverage; the coverage decides matched vs inconclusive
     problems = []
     incomplete = []
     if fig["missing_frames"] > 0:
       incomplete.append(f"{fig['missing_frames']} of {expected} frames missing")
-    if fig["scene_invalid_frames"]:
-      incomplete.append(f"{fig['scene_invalid_frames']} invalid-scene frame(s)")
-    base_lead_frames = b.get("lead_frames")
+    if full["scene_invalid_frames"]:
+      incomplete.append(f"{full['scene_invalid_frames']} invalid-scene frame(s)")
+    if full["scene"] == "diverged":
+      summary["post_divergence_encounters"] += 1
+      incomplete.append(f"the plant left the validity bounds at log t {full['valid_until_t']} (max divergence "
+                        + f"{full['max_position_divergence_m']} m, {full['max_speed_divergence_mph']} mph); frames after it are not judged")
     if fig["lead_frames"] == 0:
       incomplete.append("no closing lead seen")
-    elif base_lead_frames and fig["lead_frames"] < LEAD_COVERAGE * base_lead_frames:
-      incomplete.append(f"closing lead seen on {fig['lead_frames']} of the baseline's {base_lead_frames} frames")
-    if b.get("min_gap_m") is not None and fig["min_gap_m"] is not None and fig["min_gap_m"] - b["min_gap_m"] < -GAP_WORSE_M:
+    elif judged and fig["present_frames"] < LEAD_PRESENT_COVERAGE * len(judged):
+      incomplete.append(f"a lead observed on only {fig['present_frames']} of {len(judged)} judged frames")
+    tail_lo, tail_hi = _f(b.get("t_min_gap", float("nan"))) - LEAD_TAIL_S, _f(b.get("t_min_gap", float("nan")))
+    if _finite(tail_lo):
+      tail = [r for r in window if tail_lo - DT / 2 <= _f(r["t"]) <= tail_hi + DT / 2]
+      tail_expected = int(round((tail_hi - tail_lo) / DT)) + 1
+      tail_seen = sum(1 for r in tail if _bool(r.get("lead", False)) or _bool(r.get("lead2", False)))
+      if tail_seen < tail_expected:
+        incomplete.append(f"the closest-approach tail (the {LEAD_TAIL_S} s before the baseline's minimum gap) has the lead observed on "
+                          + f"{tail_seen} of {tail_expected} frames")
+      if judged is not window and tail and _f(tail[-1]["t"]) >= full["valid_until_t"]:
+        incomplete.append("the closest approach lies after the divergence")
+    if bref.get("min_gap_m") is not None and fig["min_gap_m"] is not None and fig["min_gap_m"] - bref["min_gap_m"] < -GAP_WORSE_M:
       summary["gap_worse"] += 1
       problems.append("gap worse")
-    if b.get("min_ttc_s") is not None and fig["min_ttc_s"] is not None and fig["min_ttc_s"] - b["min_ttc_s"] < -TTC_WORSE_S:
+    if bref.get("min_ttc_s") is not None and fig["min_ttc_s"] is not None and fig["min_ttc_s"] - bref["min_ttc_s"] < -TTC_WORSE_S:
       summary["ttc_worse"] += 1
       problems.append("ttc worse")
-    if b.get("brake_onset_s") is not None:
+    if bref.get("brake_onset_s") is not None:
       if fig["brake_onset_s"] is None and not incomplete:
         summary["missing_braking"] += 1
         problems.append("missing braking")
       elif fig["brake_onset_s"] is None:
         incomplete.append("no braking seen on the frames present")
-      elif fig["brake_onset_s"] - b["brake_onset_s"] > ONSET_LATER_S:
+      elif fig["brake_onset_s"] - bref["brake_onset_s"] > ONSET_LATER_S:
         summary["onset_later"] += 1
         problems.append("onset later")
     if fig["crossed"]:
       problems.append("lead crossed")
-    delta["gap_m"] = (round(fig["min_gap_m"] - b["min_gap_m"], 1)
-                      if b.get("min_gap_m") is not None and fig["min_gap_m"] is not None else None)
-    delta["ttc_s"] = round(fig["min_ttc_s"] - b["min_ttc_s"], 2) if b.get("min_ttc_s") is not None and fig["min_ttc_s"] is not None else None
-    delta["onset_s"] = (round(fig["brake_onset_s"] - b["brake_onset_s"], 2)
-                        if b.get("brake_onset_s") is not None and fig["brake_onset_s"] is not None else None)
+    delta["gap_m"] = (round(fig["min_gap_m"] - bref["min_gap_m"], 1)
+                      if bref.get("min_gap_m") is not None and fig["min_gap_m"] is not None else None)
+    delta["ttc_s"] = round(fig["min_ttc_s"] - bref["min_ttc_s"], 2) if bref.get("min_ttc_s") is not None and fig["min_ttc_s"] is not None else None
+    delta["onset_s"] = (round(fig["brake_onset_s"] - bref["brake_onset_s"], 2)
+                        if bref.get("brake_onset_s") is not None and fig["brake_onset_s"] is not None else None)
     if incomplete and not problems:
       summary["unmatched"] += 1
       delta["result"] = "unmatched: " + "; ".join(incomplete)
@@ -743,9 +841,13 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
   if regressions:
     summary["status"] = FAIL
     summary["status_reason"] = (f"{summary['missing_braking']} missing braking, {summary['gap_worse']} gap worse, "
-                                + f"{summary['ttc_worse']} TTC worse, {summary['onset_later']} onset later, {crossings} crossing(s)")
-  elif summary["unmatched"]:
-    summary["status"], summary["status_reason"] = INCONCLUSIVE, f"{summary['unmatched']} of {len(base_eps)} baseline episode(s) unmatched"
+                                + f"{summary['ttc_worse']} TTC worse, {summary['onset_later']} onset later, {crossings} crossing(s) in a valid scene"
+                                + (f" ({summary['crossings_post_divergence']} more after the divergence, not judged)"
+                                   if summary["crossings_post_divergence"] else ""))
+  elif summary["unmatched"] or summary["crossings_post_divergence"]:
+    summary["status"], summary["status_reason"] = INCONCLUSIVE, (f"{summary['unmatched']} of {len(base_eps)} baseline episode(s) unmatched"
+                                                                + (f"; {summary['crossings_post_divergence']} crossing(s) after the divergence"
+                                                                   if summary["crossings_post_divergence"] else ""))
   elif not base_eps:
     summary["status"], summary["status_reason"] = INCONCLUSIVE, "no closing-lead encounter in the baseline: no lead evidence"
   else:
@@ -768,6 +870,7 @@ def reproduction(rows: list[dict]) -> dict:
   return {"frames": len(pairs), "a_target_mean_abs": round(mean(errors), 4), "a_target_p95_abs": round(_p(errors, 0.95), 4),
           "a_target_p99_abs": round(_p(errors, 0.99), 4),
           "a_target_max_abs": round(max(errors), 3), "a_target_within_tol": round(sum(1 for e in errors if e <= REPRODUCTION_TOL) / len(errors), 4),
+          "a_target_within_count": sum(1 for e in errors if e <= REPRODUCTION_TOL),
           "trajectory_speeds": _distribution(speeds, FIDELITY_SPEED_TOL) if speeds else None,
           "trajectory_accels": _distribution(accels, FIDELITY_ACCEL_TOL) if accels else None,
           "source_disagreements": sum(1 for r, _ in pairs if r["plan_source"] != r["rec_source"]),
@@ -788,7 +891,13 @@ def fidelity(rep: dict, run: dict | None) -> dict:
   FIDELITY_SOURCE_DISAGREE / FIDELITY_STOP_DISAGREE of them; the trajectory distributions are recorded."""
   run = run or {}
   recorded_by = run.get("recorded_by") or {}
+  native = run.get("native_solver") or {}
+  pairing = run.get("pairing") or {}
   out = {"route": run.get("route"), "solver": run.get("solver"), "mode": run.get("mode"), "overrides": dict(run.get("overrides") or {}),
+         "personality": run.get("personality", "recorded"), "evidence": run.get("evidence", "lookup"),
+         "reference": {"source_identity": native.get("source_identity"), "checkout_commit": native.get("checkout_commit"),
+                       "file_hashes": native.get("file_hashes"), "native_eligible": bool(native.get("eligible")),
+                       "pairing": pairing, "segments": run.get("segments")},
          "recorded_by": {"version": recorded_by.get("version"), "git_commit": recorded_by.get("git_commit")},
          "caution": ("the comparison mixes solver differences with any longitudinal code change since the recording build; it qualifies the "
                      + "host solver only for a drive recorded by the code under replay"),
@@ -797,22 +906,33 @@ def fidelity(rep: dict, run: dict | None) -> dict:
          "should_stop_disagreements": rep.get("should_stop_disagreements"),
          "thresholds": {"a_target_tol": FIDELITY_ATARGET_TOL, "a_target_fraction": FIDELITY_ATARGET_FRACTION,
                         "source_disagree": FIDELITY_SOURCE_DISAGREE, "should_stop_disagree": FIDELITY_STOP_DISAGREE, "min_frames": FIDELITY_MIN_FRAMES}}
-  if run.get("solver") != "native" or run.get("mode") != "open" or run.get("overrides"):
-    out["status"], out["status_reason"] = NOT_APPLICABLE, "fidelity is measured on the drive's own configuration in open loop with the native solver"
+  if (run.get("solver") != "native" or run.get("mode") != "open" or run.get("overrides") or run.get("personality", "recorded") != "recorded"
+      or run.get("evidence", "lookup") != "lookup"):
+    out["status"], out["status_reason"] = NOT_APPLICABLE, ("fidelity is measured on the drive's own configuration in open loop with the native "
+                                                           + "solver, no setting, personality or evidence override")
+    return out
+  if not native.get("eligible"):
+    out["status"], out["status_reason"] = INCONCLUSIVE, ("the native solver's provenance is not verified for this code: "
+                                                        + "; ".join(native.get("problems") or []))
+    return out
+  if not pairing.get("model_frames") or pairing.get("paired", 0) < PAIRING_MIN * pairing["model_frames"]:
+    out["status"], out["status_reason"] = INCONCLUSIVE, f"recorded plans paired on {pairing.get('paired')} of {pairing.get('model_frames')} model frames"
     return out
   frames = rep.get("frames", 0)
   if frames < FIDELITY_MIN_FRAMES:
     out["status"], out["status_reason"] = INCONCLUSIVE, f"only {frames} paired active frames (at least {FIDELITY_MIN_FRAMES} needed)"
     return out
+  within = rep.get("a_target_within_count", round(rep["a_target_within_tol"] * frames))
   out["a_target"] = {"mean_abs": rep["a_target_mean_abs"], "p99_abs": rep["a_target_p99_abs"], "max_abs": rep["a_target_max_abs"],
-                     "within_tol": rep["a_target_within_tol"], "tol": REPRODUCTION_TOL}
+                     "within_tol": rep["a_target_within_tol"], "within_count": within, "tol": REPRODUCTION_TOL}
+  # unrounded counts against the documented limits: at least 99 % within, strictly under 1 % / 0.1 % disagreements
   problems = []
-  if rep["a_target_within_tol"] < FIDELITY_ATARGET_FRACTION:
-    problems.append(f"aTarget within {FIDELITY_ATARGET_TOL} m/s^2 on only {rep['a_target_within_tol'] * 100:.2f} % of frames")
-  if rep["source_disagreements"] > FIDELITY_SOURCE_DISAGREE * frames:
-    problems.append(f"{rep['source_disagreements']} plan-source disagreements ({rep['source_disagreements'] / frames * 100:.2f} %)")
-  if rep["should_stop_disagreements"] > FIDELITY_STOP_DISAGREE * frames:
-    problems.append(f"{rep['should_stop_disagreements']} shouldStop disagreements ({rep['should_stop_disagreements'] / frames * 100:.3f} %)")
+  if within < FIDELITY_ATARGET_FRACTION * frames:
+    problems.append(f"aTarget within {FIDELITY_ATARGET_TOL} m/s^2 on only {within} of {frames} frames ({within / frames * 100:.3f} %)")
+  if rep["source_disagreements"] >= FIDELITY_SOURCE_DISAGREE * frames:
+    problems.append(f"{rep['source_disagreements']} plan-source disagreements ({rep['source_disagreements'] / frames * 100:.3f} %)")
+  if rep["should_stop_disagreements"] >= FIDELITY_STOP_DISAGREE * frames:
+    problems.append(f"{rep['should_stop_disagreements']} shouldStop disagreements ({rep['should_stop_disagreements'] / frames * 100:.4f} %)")
   if problems:
     out["status"], out["status_reason"] = FAIL, "; ".join(problems)
   else:
@@ -823,22 +943,56 @@ def fidelity(rep: dict, run: dict | None) -> dict:
 
 
 def load_fidelity(path: Path, native: dict) -> dict:
-  """The fidelity block of another run's metrics.json, for a run on the same host solver (same source commit); anything
-  else is a failed fidelity reference, so the run stays diagnostic."""
+  """The fidelity block of another run's metrics.json, usable only when that run measured the very same solver build on
+  the very same replay code as this run (source identity, checkout and built-file hashes), was itself a verified
+  native run with its plans paired, and passed; anything else is a failed reference, so this run stays diagnostic."""
   try:
     other = json.loads(Path(path).read_text())
   except (OSError, ValueError) as error:
     return {"status": FAIL, "status_reason": f"fidelity file unreadable: {error}", "from": str(path)}
-  other_native = (other.get("run") or {}).get("native_solver") or {}
+  other_run = other.get("run") or {}
+  other_native = other_run.get("native_solver") or {}
   block = other_native.get("fidelity")
   if not block:
     return {"status": FAIL, "status_reason": "the fidelity file carries no fidelity block", "from": str(path)}
-  if other_native.get("source_commit") != native.get("source_commit") or other_native.get("file_hashes") != native.get("file_hashes"):
-    return {"status": FAIL, "status_reason": f"the fidelity run used a solver built from {str(other_native.get('source_commit'))[:9]}, "
-                                             + f"this run one from {str(native.get('source_commit'))[:9]} (or other built files)", "from": str(path)}
+  problems = []
+  if not other_native.get("eligible") or not other_native.get("verified"):
+    problems.append("the fidelity run's solver provenance was not verified")
+  if other_native.get("source_identity") != native.get("source_identity") or other_native.get("checkout_commit") != native.get("checkout_commit"):
+    problems.append(f"the fidelity run replayed other code ({str(other_native.get('checkout_commit'))[:9]} vs {str(native.get('checkout_commit'))[:9]})")
+  if other_native.get("file_hashes") != native.get("file_hashes") or not native.get("file_hashes"):
+    problems.append("the fidelity run used other built solver files")
+  if other_run.get("overrides") or other_run.get("personality", "recorded") != "recorded" or other_run.get("evidence", "lookup") != "lookup":
+    problems.append("the fidelity run was not the drive's own configuration")
+  pairing = other_run.get("pairing") or {}
+  if not pairing.get("model_frames") or pairing.get("paired", 0) < PAIRING_MIN * pairing["model_frames"]:
+    problems.append("the fidelity run's recorded plans were not paired")
   if block.get("status") != PASS:
-    return {**block, "from": str(path), "status": FAIL, "status_reason": f"the fidelity run did not pass: {block.get('status_reason')}"}
+    problems.append(f"the fidelity run did not pass: {block.get('status_reason')}")
+  if problems:
+    return {**block, "from": str(path), "status": FAIL, "status_reason": "; ".join(problems)}
   return {**block, "from": str(path)}
+
+
+def guard_alerts(rows: list[dict]) -> dict:
+  """What the guard told the driver: alert episodes (rising edges) and seconds, uncertain-stop episodes and seconds,
+  recovery seconds, with each alert episode's start."""
+  alerts, uncertain = [], []
+  prev_alert = prev_unc = False
+  alert_s = unc_s = recovery_s = 0.
+  for r in rows:
+    alert = _bool(r.get("guard_alert", False))
+    unc = _bool(r.get("guard_uncertain_active", r.get("guard_uncertain_stop", False)))
+    if alert and not prev_alert:
+      alerts.append({"segment": int(r["segment"]), "seg_s": round(_f(r["seg_s"]), 1), "t": _f(r["t"])})
+    if unc and not prev_unc:
+      uncertain.append({"segment": int(r["segment"]), "seg_s": round(_f(r["seg_s"]), 1), "t": _f(r["t"])})
+    alert_s += DT if alert else 0.
+    unc_s += DT if unc else 0.
+    recovery_s += DT if _bool(r.get("guard_recovery", False)) else 0.
+    prev_alert, prev_unc = alert, unc
+  return {"alert_episodes": len(alerts), "alert_seconds": round(alert_s, 2), "uncertain_episodes": len(uncertain),
+          "uncertain_seconds": round(unc_s, 2), "recovery_seconds": round(recovery_s, 2), "alerts": alerts, "uncertain": uncertain}
 
 
 def authority(rows: list[dict]) -> dict:
@@ -865,9 +1019,15 @@ def evidence_eligibility(run: dict | None) -> dict:
   else:
     if run.get("solver_is_approximation", True):
       problems.append(f"approximate solver ({run.get('solver', 'unknown')}): diagnostic only")
+    if run.get("guard_disabled"):
+      problems.append("speed guard disabled: a negative control for the deficit metric, diagnostic only")
     native = run.get("native_solver")
+    if run.get("solver") == "native" and native is None:
+      problems.append("native solver without a provenance record: diagnostic only")
     if native is not None:
-      if not native.get("eligible"):
+      if not native.get("verified"):
+        problems.append("native solver not verified: " + "; ".join(native.get("problems") or ["no record"]) + ": diagnostic only")
+      elif not native.get("eligible"):
         problems.append("native solver build not from the code under replay: " + "; ".join(native.get("problems") or ["no record"])
                         + ": diagnostic only")
       fid = native.get("fidelity") or {}
@@ -884,11 +1044,8 @@ def evidence_eligibility(run: dict | None) -> dict:
       if pairing.get("unstamped_plans"):
         problems.append(f"{pairing['unstamped_plans']} recorded plan(s) carry no modelMonoTime")
     cf = run.get("counterfactual")
-    if run.get("mode") == "closed":
-      if cf is None:
-        problems.append("closed loop without a counterfactual record")
-      elif cf.get("lead_crossings"):
-        problems.append(f"{cf['lead_crossings']} lead crossing(s) in closed loop")
+    if run.get("mode") == "closed" and cf is None:
+      problems.append("closed loop without a counterfactual record")
   return {"eligible": not problems, "problems": problems}
 
 
@@ -913,7 +1070,7 @@ def compute(rows: list[dict], controls: list[dict] | None = None, baseline: dict
     overall = INCONCLUSIVE
   else:
     overall = PASS
-  return {"frames": len(rows), "run": dict(run or {}), "tracking": track, "deficits": found,
+  return {"frames": len(rows), "run": dict(run or {}), "tracking": track, "deficits": found, "guard_alerts": guard_alerts(rows),
           "deficit_summary": {"count": len(found), "unexplained": sum(1 for d in found if not d["explained"]),
                               "unexplained_seconds": intervals["unexplained_seconds"], "silent_seconds": intervals["silent_seconds"],
                               "announced_seconds": intervals["announced_seconds"], "silent_over_deadline": intervals["silent_over_deadline"],
