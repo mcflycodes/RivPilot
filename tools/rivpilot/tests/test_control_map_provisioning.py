@@ -20,6 +20,18 @@ NOW = 1_700_000_000.
 LAT, LON = 1., 1.
 
 
+@pytest.fixture
+def real_compile_headroom():
+  """Opt admission tests into the real headroom check with controlled meminfo."""
+
+
+@pytest.fixture(autouse=True)
+def compile_headroom(monkeypatch, request):
+  # Compiler/watchdog tests must not depend on the host's available RAM.
+  if 'real_compile_headroom' not in request.fixturenames:
+    monkeypatch.setattr(p, 'check_compile_headroom', lambda: None)
+
+
 def region(ident='local', parent=None, west=0, east=2):
   return {'type': 'Feature', 'properties': {'id': ident, 'parent': parent,
           'urls': {'pbf': f'https://download.geofabrik.de/{ident}-latest.osm.pbf'}},

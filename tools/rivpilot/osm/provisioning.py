@@ -52,6 +52,10 @@ class Unavailable(ValueError):
   pass
 
 
+class CompileDeferred(Unavailable):
+  """No compiler started: retry at the next ignition cycle or after the six-hour gate."""
+
+
 def read_json(path: Path) -> dict:
   try:
     if path.stat().st_size > 8 * MIB:
@@ -310,6 +314,19 @@ def download(url: str, output: Path, limit: int, allowed: Callable[[], bool]) ->
   check_offroad(allowed)
 
 
+def check_compile_headroom() -> None:
+  try:
+    line = next(line for line in Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:'))
+    _, value, unit = line.split()
+    if unit != 'kB':
+      raise ValueError('unexpected memory unit')
+    available = int(value) * 1024
+  except (OSError, ValueError, StopIteration) as exc:
+    raise CompileDeferred('compile_memory_headroom_unknown') from exc
+  if available < COMPILE_MAX_RSS:
+    raise CompileDeferred('compile_memory_headroom')
+
+
 def compiler_memory(pid: int) -> tuple[int, int]:
   """Linux high-water marks include peaks between the watchdog's 250 ms samples."""
   try:
@@ -331,6 +348,7 @@ def compile_extract(source: Path, output: Path, work: Path, allowed: Callable[[]
   command = [sys.executable, '-m', 'tools.rivpilot.osm.provisioning', '--compile', str(source), str(output), str(work / 'bounds.json')]
   check_offroad(allowed)
   budget = staging_budget(source.stat().st_size)
+  check_compile_headroom()
   with subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
     previous = time.monotonic()
     active_elapsed = 0.
@@ -367,9 +385,11 @@ def compile_extract(source: Path, output: Path, work: Path, allowed: Callable[[]
       if process.poll() is None:
         process.kill()
         process.wait()
-      print(json.dumps({'event': 'control_map_compile_memory', 'peak_rss_bytes': peak_rss,
-                        'peak_virtual_bytes': peak_virtual, 'rss_limit_bytes': COMPILE_MAX_RSS,
-                        'address_space_limit_bytes': COMPILE_MAX_AS}), flush=True)
+      from openpilot.common.swaglog import cloudlog
+      metrics = {'peak_rss_bytes': peak_rss, 'peak_virtual_bytes': peak_virtual,
+                 'rss_limit_bytes': COMPILE_MAX_RSS, 'address_space_limit_bytes': COMPILE_MAX_AS}
+      cloudlog.event('control_map_compile_memory', **metrics)
+      print(json.dumps({'event': 'control_map_compile_memory', **metrics}), flush=True)
 
 
 def provision(root: Path, lat: float, lon: float, allowed: Callable[[], bool], *, now: float | None = None,
@@ -398,6 +418,7 @@ def provision(root: Path, lat: float, lon: float, allowed: Callable[[], bool], *
   if now < retry:
     return 'waiting_retry'
   check_capacity(root, 16 * MIB)
+  check_compile_headroom()  # Do not consume a retry before we can start a compiler.
   atomic_json(root / 'attempt.json', {'after': now + RETRY_DELAY}, allowed)
   keep = {e['sha256'] + '.sqlite3' for e in read_json(root / 'catalog.json').get('regions', []) if isinstance(e, dict) and isinstance(e.get('sha256'), str)}
   for orphan in root.glob('*.sqlite3'):
@@ -480,6 +501,13 @@ def provision(root: Path, lat: float, lon: float, allowed: Callable[[], bool], *
       if re.fullmatch(r'[0-9a-f]{64}\.sqlite3', path.name) and path.name not in keep:
         path.unlink()
     return 'ready'
+  except CompileDeferred:
+    # Headroom can disappear during download. Keep the separate download budget,
+    # but release this compile retry when still parked; never write onroad.
+    if allowed():
+      (root / 'attempt.json').unlink(missing_ok=True)
+      fsync_dir(root)
+    raise
   finally:
     if allowed():
       shutil.rmtree(work, ignore_errors=True)
@@ -489,6 +517,7 @@ def main() -> None:
   import resource
   if len(sys.argv) != 5 or sys.argv[1] != '--compile':
     raise SystemExit('internal compiler invocation only')
+  Path('/proc/self/oom_score_adj').write_text('1000')
   resource.setrlimit(resource.RLIMIT_AS, (COMPILE_MAX_AS, COMPILE_MAX_AS))
   resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_DATABASE, MAX_DATABASE))
   resource.setrlimit(resource.RLIMIT_CPU, (3600, 3600))
