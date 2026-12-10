@@ -55,6 +55,7 @@ def migrate_directory(path, CP, CP_SP, *, offroad):
   path = Path(path)
   stage = None
   link = None
+  rollback = None
   committed = False
   try:
     if not path.is_symlink():
@@ -74,23 +75,33 @@ def migrate_directory(path, CP, CP_SP, *, offroad):
       _sync_dir(stage)
       link = stage.with_suffix('.link')
       link.symlink_to(stage)
+      rollback = stage.with_suffix('.rollback')
+      rollback.symlink_to(path.readlink())
       _sync_dir(path.parent)
       os.replace(link, path)  # sole commit point, marker and values together
       committed = True
       try:
         _sync_dir(path.parent)
       except OSError:
-        cloudlog.exception('RivPilot defaults committed; directory sync failed')
+        # The old target was prepared before commit, so restoring it requires
+        # only a rename, even when the failed sync reflects a full filesystem.
+        os.replace(rollback, path)
+        committed = False
+        raise
       return True
   except Exception:
-    cloudlog.exception('RivPilot defaults migration deferred; params unchanged')
+    cloudlog.exception('RivPilot defaults rollback failed; complete new snapshot retained' if committed else
+                       'RivPilot defaults migration deferred; params unchanged')
     return False
   finally:
-    if not committed:
-      if link is not None:
-        link.unlink(missing_ok=True)
-      if stage is not None:
+    try:
+      for temporary in (link, rollback):
+        if temporary is not None:
+          temporary.unlink(missing_ok=True)
+      if not committed and stage is not None:
         shutil.rmtree(stage)
+    except OSError:
+      cloudlog.exception('RivPilot defaults temporary snapshot cleanup deferred')
 
 
 def initialize_defaults(params, *, offroad):

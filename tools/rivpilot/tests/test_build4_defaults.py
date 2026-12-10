@@ -153,3 +153,25 @@ def test_initialize_uses_persisted_identity_and_offroad_gate(tmp_path):
   assert contents(path) == {}
   assert defaults.initialize_defaults(params, offroad=True)
   assert contents(path)['SpeedLimitMode'] == b'3'
+
+
+def test_post_commit_sync_error_restores_original_snapshot(tmp_path):
+  path = store(tmp_path, {'SpeedLimitMode': b'2', 'LegacySpeedControl': b'1'})
+  before = contents(path)
+  original_link = path.readlink()
+  real_sync = defaults._sync_dir
+  calls = 0
+
+  def fail_after_commit(p):
+    nonlocal calls
+    calls += 1
+    if calls == 3:
+      assert contents(path)['RivPilotDefaultsVersion'] == b'4'
+      raise OSError('directory sync failed after commit')
+    real_sync(p)
+
+  with patch.object(defaults, '_sync_dir', fail_after_commit):
+    assert not defaults.migrate_directory(path, CP, CP_SP, offroad=True)
+  assert path.readlink() == original_link
+  assert contents(path) == before
+  assert not list(tmp_path.glob('.rivpilot-defaults-*'))

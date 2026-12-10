@@ -1465,7 +1465,8 @@
     "tools/rivpilot/tests/test_build4_defaults.py::test_rivian_map_only_preserves_stored_policy[False-0-1]",
     "tools/rivpilot/tests/test_build4_defaults.py::test_rivian_map_only_preserves_stored_policy[False-4-1]",
     "tools/rivpilot/tests/test_build4_defaults.py::test_rivian_map_only_preserves_stored_policy[True-0-2]",
-    "tools/rivpilot/tests/test_build4_defaults.py::test_rivian_map_only_preserves_stored_policy[True-4-2]"
+    "tools/rivpilot/tests/test_build4_defaults.py::test_rivian_map_only_preserves_stored_policy[True-4-2]",
+    "tools/rivpilot/tests/test_build4_defaults.py::test_post_commit_sync_error_restores_original_snapshot"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,
