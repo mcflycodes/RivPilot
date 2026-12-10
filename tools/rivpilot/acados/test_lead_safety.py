@@ -88,6 +88,7 @@ class Rig:
     self.source['radarState'].leadOne.present = self.source['radarState'].leadTwo.present = False
     lead = getattr(self.source['radarState'], track)
     lead.present = gap is not None
+    lead.radar = gap is not None  # these scenarios inject a matched radar track
     lead.dRel, lead.vLead, lead.vRel = gap or 0., lead_v, lead_v - self.speed
     # radard Track.update: first-order tau filter, rc=.45 s, DT=.05 s.
     self.lead_tau = 1.5 if abs(lead_a) < .5 else .9 * self.lead_tau
@@ -128,7 +129,7 @@ class Rig:
     row = {'t': self.t, 'v': self.speed, 'a': a, 'x': self.distance, 'gap': gap, 'lead_v': lead_v, 'closing': closing,
                'ttc': gap / closing if gap is not None and closing > 1e-6 else None,
                'fcw': bool(self.p.fcw), 'guard': self.p.combined_lead_guard_remaining > 1e-6,
-               'off_same_state': stock_bound, 'previous_a': previous_output,
+               'off_same_state': stock_bound, 'off_model': stock_model, 'previous_a': previous_output,
                'envelope': closing_lead(self.sm), 'source': str(self.p.mpc.source), 'lead_tau': self.lead_tau,
                'model': bool(self.p.model_controls_speed), 'mpc_a': mpc_a,
                'stop': bool(self.p.output_should_stop), 'reason': str(pub.combinedSpeed.reason), 'solve_s': float(self.p.mpc.solve_time)}
@@ -267,9 +268,14 @@ def test_renewed_stop(pause):
   assert stats['ON']['stop_distance'] <= stats['OFF']['stop_distance'] + 1.8
   previous = 0.
   for row in runs['ON'][:10]:
-    assert previous - .4 - 1e-6 <= row['a'] <= 0.
+    # Strict stops use the same OFF timing exception as ordinary admission.
+    assert min(previous - .4, row['off_model'], row['mpc_a']) - 1e-6 <= row['a'] <= 0.
+    assert row['a'] <= row['off_same_state'] + 1e-6
     previous = row['a']
   assert runs['ON'][4]['a'] == pytest.approx(-1.8)
+  on_target = next(i for i, row in enumerate(runs['ON']) if row['a'] <= -1.78)
+  off_target = next(i for i, row in enumerate(runs['OFF']) if row['a'] <= -1.78)
+  assert on_target <= off_target + 1
 
 
 @pytest.mark.parametrize('window', [0, 1, 2])
@@ -449,7 +455,9 @@ def test_native_lead_outside_entry_envelope(ttc):
       runs['ON' if enabled else 'OFF'] = rows
   stats = save(f'outside_envelope_{ttc}', runs)
   assert not runs['ON'][0]['guard']
-  assert any(r['guard'] for r in runs['ON'])
+  # Corroborated model braking can now resolve closure before the urgent envelope
+  # is reached. Require braking, not an eventual guard entry made unnecessary by it.
+  assert any(r['a'] < 0. for r in runs['ON'])
   assert stats['ON']['min_gap'] >= 5.
   assert stats['ON']['min_ttc'] >= 2.
   assert not stats['ON']['fcw']
@@ -501,6 +509,34 @@ def test_native_noisy_settling():
   assert stats['ON']['min_gap'] >= stats['MAIN']['min_gap'] - 1e-6
   assert stats['ON']['min_gap'] >= 5.
   assert not stats['ON']['fcw']
+
+
+def test_native_admission_ramp_starts_from_coasting():
+  # Ordinary entry uses 8 m/s^3 unless the continuously updated OFF candidate
+  # requires earlier braking. Surface road, no map control, no stop in the plan.
+  with pytest.MonkeyPatch.context() as patch:
+    r = Rig(patch, True, speed=25.)
+    r.road = ''
+    r.evidence = MapEvidence.CLEAR
+    times = np.linspace(0., 10., 33)
+    rising = {'times': times.tolist(), 'plan': {'v': (1. + .004 * times).tolist(), 'x': (times * (1. + .002 * times)).tolist()}}
+    # a mild, continuing decline: not settled at a lower speed, no stop inside the horizon, not kinematically a stop
+    falling = {'times': times.tolist(), 'plan': {'v': (1. - .01 * times).tolist(), 'x': (times * (1. - .005 * times)).tolist()}}
+    rows = [r.step(.3, recorded=rising) for _ in range(40)]
+    assert not rows[-1]['model'] and rows[-1]['a'] > .5  # cruise, accelerating towards the set speed
+    rows += [r.step(-1.2, recorded=falling) for _ in range(60)]
+    save('admission_ramp', {'ON': rows})
+  admitted = next(i for i, row in enumerate(rows) if row['model'])
+  assert 40 <= admitted <= 40 + 3
+  pre = rows[admitted - 1]['a']
+  # Include the pre-admission frame; the only jerk exception is the same-frame OFF candidate.
+  assert rows[admitted]['a'] <= max(0., pre - planner.COMBINED_STOP_JERK * DT) + 1e-6
+  reached = next(i for i, row in enumerate(rows) if row['a'] <= -1.2 + .02)
+  assert reached <= admitted + int(np.ceil((pre + 1.2) / (planner.COMBINED_STOP_JERK * DT))) + 1
+  for before, after in zip(rows[admitted - 1:reached], rows[admitted:reached + 1], strict=False):
+    limit = planner.COMBINED_STOP_JERK
+    assert after['a'] >= min(before['a'] - limit * DT, after['off_model'], after['mpc_a']) - 1e-6
+    assert after['a'] <= after['off_same_state'] + 1e-6
 
 
 def test_native_shadow_off_filter_history():

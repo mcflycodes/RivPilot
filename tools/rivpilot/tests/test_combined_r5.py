@@ -6,6 +6,8 @@ import pytest
 
 from openpilot.cereal import custom, messaging
 from openpilot.common.constants import CV
+from openpilot.common.realtime import DT_MDL
+from openpilot.selfdrive.controls.lib.longitudinal_planner import COMBINED_STOP_JERK
 from openpilot.selfdrive.car.cruise import VCruiseHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.tests.test_model_controls_speed import _setup_combined, _stop_at, _model_go, _plan, arb, Evidence
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.limit_freshness import FreshLimit
@@ -373,7 +375,10 @@ def test_speed_press_during_model_go_is_not_a_driver_hold_release(monkeypatch):
   frame(p, sm, authority=True, stopped=True, ceiling=0.)
 
 
-def test_invalid_radar_press_is_used_up_until_a_new_press(monkeypatch):
+@pytest.mark.parametrize('invalid_frames', [1, 8, arb.RELEASE_EXPIRE_FRAMES])
+def test_invalid_radar_press_is_latched_until_valid_or_expiry(monkeypatch, invalid_frames):
+  # A press while the radar is invalid is not swallowed: it is held, with the stop, and departs on the first valid
+  # frame. If the inputs stay invalid for RELEASE_EXPIRE_FRAMES the press lapses and a fresh one is needed.
   p, sm = _setup_combined(monkeypatch)
   _stop_at(p, sm, 'stop')
   state = custom.SelfdriveStateSP.new_message()
@@ -382,14 +387,15 @@ def test_invalid_radar_press_is_used_up_until_a_new_press(monkeypatch):
   _model_go(sm)
   sm.valid = {'radarState': False}
   state.buttonsPressed = 1 << int(Button.accelCruise)
-  frame(p, sm, authority=True, stopped=True, ceiling=0.)
-  sm.valid = {'radarState': True}
-  for _ in range(8):
+  for _ in range(invalid_frames):
     frame(p, sm, authority=True, stopped=True, ceiling=0.)
-  state.buttonsPressed = 0
-  state.buttonsReleaseToggle = 1 << int(Button.accelCruise)
-  frame(p, sm, authority=True, stopped=True, ceiling=0.)
-  frame(p, sm, authority=True, stopped=True, ceiling=0.)
+    state.buttonsPressed = 0
+  sm.valid = {'radarState': True}
+  if invalid_frames < arb.RELEASE_EXPIRE_FRAMES:
+    frame(p, sm, authority=False, stopped=False)
+    return
+  for _ in range(8):
+    frame(p, sm, authority=True, stopped=True, ceiling=0.)  # lapsed: a fresh press is needed
   state.buttonsPressed = 1 << int(Button.accelCruise)
   frame(p, sm, authority=False, stopped=False)
 
@@ -408,6 +414,7 @@ def test_missing_map_control_admitted_on_first_braking_frame(monkeypatch, mph, p
     sm['modelV2'].action.desiredAcceleration = raw
     v = sm['carState'].vEgo
     sm['modelV2'].velocity.x = [max(0., v - .2 * j / 3.2) for j in range(33)]
+    before = float(p.output_a_target)
     frame(p, sm, authority=True, stopped=False, ceiling=1. + 1e-9)
     msg = custom.LongitudinalPlanSP.new_message()
     p.combined_speed.publish(msg.combinedSpeed)
@@ -416,10 +423,9 @@ def test_missing_map_control_admitted_on_first_braking_frame(monkeypatch, mph, p
                                       else ('stopAhead' if raw > arb.MODEL_BRAKE_ACCEL else 'braking'))
     assert not p.combined_speed.output.hard
     if i == 0:
-      if evidence is arb.MapEvidence.CONTROL_AHEAD:
-        assert p.output_a_target <= 0.  # mapped stop entry cannot ease through positive cruise acceleration
-      else:
-        assert p.model_switch_blending  # ordinary ambiguous entry retains normal easing
+      # no entry eases through positive cruise acceleration at the switch rate: a mapped stop starts its bounded ramp
+      # at or below coasting, an ordinary entry brings positive acceleration to coasting at COMBINED_STOP_JERK first
+      assert min(before, 0.) - COMBINED_STOP_JERK * DT_MDL - 1e-9 <= p.output_a_target <= max(0., before - COMBINED_STOP_JERK * DT_MDL) + 1e-9
   assert p.output_a_target == pytest.approx(peak)
 
 
@@ -499,9 +505,8 @@ def test_ambiguous_braking_is_admitted_immediately(monkeypatch, evidence, tail):
     'dip_and_recover': [20.] * 28 + [20., 19., 18., 19., 20.],
   }
   sm['modelV2'].velocity.x = profiles[tail]
+  before = float(p.output_a_target)
   frame(p, sm, authority=True, stopped=False, ceiling=1. + 1e-9)
   assert not p.combined_speed.output.hard
-  if evidence is arb.MapEvidence.CONTROL_AHEAD:
-    assert p.output_a_target <= 0.
-  else:
-    assert p.model_switch_blending
+  # whatever the map says: a mapped stop from at or below coasting, anything else one firm step towards coasting
+  assert min(before, 0.) - COMBINED_STOP_JERK * DT_MDL - 1e-9 <= p.output_a_target <= max(0., before - COMBINED_STOP_JERK * DT_MDL) + 1e-9
