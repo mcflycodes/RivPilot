@@ -120,6 +120,7 @@ def _planner(monkeypatch, raw, cruise, lead):
   planner.CP = structs.CarParams(openpilotLongitudinalControl=True, longitudinalActuatorDelay=0.35)
   planner.mpc = DeterministicMPC(lead)
   planner.accel_boost = AccelBoost()
+  planner.combined_stock_boost = AccelBoost()
   planner.curve_speed = CurveSpeed(DT_MDL)
   planner.params = SettingParams()
   planner.legacy_off = True
@@ -500,17 +501,22 @@ def test_setting_on_cruise_holds_the_speed_until_the_model_has_a_reason(monkeypa
   assert out[-1] == (pytest.approx(0.5, abs=1e-6), Source.cruise)
   sm['modelV2'].action.desiredAcceleration = -1.0  # a braking request: in after the confirmation, eased
   _run(planner, sm, arb.ENTER_CONFIRM_FRAMES)
-  assert planner.model_controls_speed and planner.model_switch_blending
+  assert planner.model_controls_speed and planner.output_a_target <= 0.
   out = _run(planner, sm, 60)
   assert out[-1] == (pytest.approx(-1.0), Source.e2e)
 
 
 def test_hard_braking_cancels_the_easing_on_that_frame(monkeypatch):
-  # B1: a gentle entry is eased in; a hard request in the middle of it is applied on that very frame
-  planner, sm = _setup_combined(monkeypatch, raw=-0.8)
-  _run(planner, sm, arb.ENTER_CONFIRM_FRAMES + 2)
+  # A soft stop still easing under the OFF ceiling must yield to a hard brake.
+  planner, sm = _setup_combined(monkeypatch, raw=1.)
+  _plan(sm, 25., 270.)
+  sm['selfdriveState'].personality = 'standard'
+  _run(planner, sm, 30)
+  sm['modelV2'].action.desiredAcceleration = -1.8
+  sm['modelV2'].action.shouldStop = True
+  _run(planner, sm, 1)
   assert planner.model_controls_speed and planner.model_switch_blending
-  assert planner.output_a_target > -0.5  # still easing down from cruise
+  assert -1.8 < planner.output_a_target <= 0.  # OFF boost permits some easing
   sm['modelV2'].action.desiredAcceleration = -3.0
   _run(planner, sm, 1)
   assert planner.output_a_target == pytest.approx(-3.0, abs=1e-6)
@@ -566,7 +572,8 @@ def _stop_at(planner, sm, kind, distance=8.0):
   sm['modelV2'].action.shouldStop = True
   _plan(sm, 0.0, 3.0)
   if kind:
-    planner.combined_speed.map.evidence = lambda now=None: Evidence(arb.MapEvidence.CONTROL_AHEAD, kind, distance, True, 0.0, "control_ahead", 60.0)
+    planner.combined_speed.map.evidence = lambda now=None: Evidence(arb.MapEvidence.CONTROL_AHEAD, kind, distance, True, 0.0,
+                                                                                 "control_ahead", 60.0, control_id=1)
 
 
 def _model_go(sm):

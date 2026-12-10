@@ -65,7 +65,7 @@ run every 20 Hz planner frame and replayed offline on the same inputs. In priori
 | Tier | Condition | Map gate | Entry |
 |---|---|---|---|
 | hard | lead MPC collision warning (this cycle's solve), or the model asks for −2.0 m/s² or harder | none | at once, not eased; every hard frame cancels any easing |
-| standstill | at or below 1.5 m/s with openpilot controlling the speed | none | at once; released as below |
+| standstill | at or below 1.5 m/s with openpilot controlling the speed | none | at once; released as below. The stop itself (the planner's shouldStop hold) is only held once actually stopped: `carState.standstill` or below 0.3 m/s, except before an unreleased mapped stop sign still ahead in its window, which is held at any crawl speed. Any other crawl is never a forced stop |
 | strict stop | valid plan reaches a stop, shouldStop, or a kinematic stop within the plan distance | every map state and road class admits | at once, start from coast/existing braking with an 8 m/s³ soft-brake ramp |
 | ambiguous braking | braking without a demonstrably settled non-stop plan | every map state; motorway controls/confirmed-braking exceptions below | at once where admitted; mapped braking uses bounded stop entry |
 | ask | plan reaches a standstill in its 10 s horizon, drops by max(2 m/s, 25 % of speed), or asks for −0.6 m/s² or more braking | yes | after 0.15 s of asking |
@@ -75,7 +75,32 @@ Once admitted, braking authority survives road/map transitions. Hand-back above 
 requires 20 consecutive valid frames (1 s) of affirmative reset, judged against the
 plan's **own initial speed**, not the measured vehicle speed (the model often starts
 below it). Acceleration at or above −0.1 m/s² counts as cruise noise only with no strict
-stop, no lead reason and no mapped control ahead. The plan must lose no more than
+stop, no lead reason and no mapped control ahead. A lead reason is bounded by
+max(50 m, 5 s of headway). Within that bound, nearby following (2.5 s / 30 m),
+closing by more than 0.5 m/s, or a slower-than-set lead consistent with the model's
+forecast can retain authority. The last case requires the terminal model speed to
+be no more than 3 m/s below the lead's speed; a lead merely below set speed cannot
+keep an unrelated 48 mph preference. The independent radar MPC still follows after
+hand-back. The 3 m/s tolerance accommodates slowing to open a following gap;
+it does not excuse a 48 mph preference behind a 62.6 mph pulling-away lead.
+
+There is no provisional confirmation acceleration cap. Any negative model request
+towards a radar-confirmed closing lead within max(50 m, 5 s) contributes an immediate
+transient braking candidate, without changing model authority,
+with >0.3 m/s closing to enter and >0.1 m/s to retain. A firm request (at or below
+−1 m/s²) plus a forecast-relevant lead also brakes at smaller positive closure:
+this corroborated brake does not wait for the urgent guard's threshold. It applies
+only outside an active urgent guard, preserving that guard's taper and holds, and
+uses its own 1.5 s quiet-track / 0.75 s lost-track release holds and the same
+0.15 m/s closing taper so radar noise cannot alternate braking and acceleration.
+These timers do not change the urgent guard's timers. A nonbraking model request
+ends the extra candidate; acceleration recovers at 1 m/s³. Its raw
+braking candidate prevents positive acceleration, including for weak −0.05, −0.5
+and −0.59 requests. Radar noise of ±0.01 m/s alone cannot latch a zero-acceleration
+cap on a refused −0.65 request. The urgent closing-lead guard's TTC/headway envelope,
+1.5 s reported-track hold, and 0.75 s lost-track hold remain unchanged.
+
+The plan must lose no more than
 0.1 m/s from its initial speed; its final two seconds must lie within
 max(0.3 m/s, 2% of initial speed), span at most 0.25 m/s and end within ±0.1 m/s².
 A forecast recovering well above its initial speed is still ambiguous, not a reset.
@@ -90,10 +115,16 @@ Once reset is confirmed, the same noisy plan cannot immediately reacquire author
 fresh braking beyond the tolerance, changing forecasts and strict stops clear that
 inhibition. Strict stops still enter on their first frame. Every new strict braking request starts
 from min(previous acceleration, 0), irrespective of time since hand-back, including
-a request that resumes while model authority was retained. The remaining soft braking
-is bounded at 8 m/s³ (0.4 m/s² per 20 Hz update): −1.2 takes three updates and −1.8
-five, avoiding the previous 2–2.5 m/s² one-frame step without easing through positive
-cruise acceleration. Hard braking/FCW and the independent MPC candidate remain immediate;
+a request that resumes while model authority was retained. Strict stops and ordinary slowdowns use 8 m/s³ (0.4 m/s² per 20 Hz update),
+with an Autospeed timing ceiling on both paths: if that comfort ramp would
+brake later than the continuously updated Autospeed model candidate, that candidate
+wins. This explicitly permits Autospeed's sharper entry; an unconditional 8 m/s³
+limit and OFF timing cannot both hold (from +1.52 to −1.99, the former needs 0.45 s,
+while the same-state OFF regression takes 0.10 s). Tests allow at most one 20 Hz
+frame (0.05 s) of timing difference, and bound the admission drop by the larger of
+8 m/s³ or OFF's own entry drop. The extra boost history runs only while Combined
+is active and valid. Degraded mild requests retain their existing conservative
+gate/easing. Hard braking/FCW and the independent MPC candidate remain immediate;
 soft braking is not labeled hard. Mapped-control and confirmed motorway braking use
 the same bounded entry. The existing N2 acceleration
 ramp applies on hand-back; MPC and hard braking remain immediate. A stale
@@ -138,13 +169,15 @@ commit to driving through a newly sustained stop request. It consumes the old re
 not future stopping evidence. Hard braking/FCW/close lead still take priority immediately.
 A late mapped stop sign revokes a model release; only a driver release blocks that upgrade. Once confirmed,
 go stays latched until speed exceeds 1.5 m/s, even if the model's acceleration briefly dips.
-Invalid inputs prevent a new release and cap acceleration at zero without clearing an already
-confirmed go. Recovery ramps from the last sent acceleration using the normal 1 m/s³ switch jerk.
+A press while the model or radar is invalid is latched and takes effect on the first valid
+frame; until then acceleration stays capped at zero and the stop is held. A brief invalid frame does not clear an already
+confirmed go. A release the model does not accept within 2 s (it keeps the speed with a braking
+request, or the inputs stay invalid) lapses: the stop is held again and a fresh press is needed,
+so no press is applied later on a stale release; a press on the lapsing frame itself is a new release. A press the model accepts (its request is at or
+above zero) hands the speed back at once. Recovery ramps from the last sent acceleration using the normal 1 m/s³ switch jerk.
 Resume and '+' use selfdriveStateSP's accumulated buttonsPressed/buttonsReleaseToggle, so
 100 Hz edges survive 20 Hz planner sampling. The Rivian stalk emits resume only with
-`RivianResumeEnabled`; with that setting off, use '+' or the gas. A '+' pressed while radar
-is invalid is used up: it cannot authorize go, and the driver must press again once inputs
-are valid. A press consumed as a hold release does not change the set speed or count as an
+`RivianResumeEnabled`; with that setting off, use '+' or the gas. A press consumed as a hold release does not change the set speed or count as an
 SLA speed choice. Further '+' or resume presses during the published release window
 (`go`, through 1.5 m/s) are also consumed by SLA and both set-speed decoders. Above
 that window, ordinary speed choices resume. A '+' with no hold or release pending
@@ -171,8 +204,8 @@ worker. The lookup is asked to cover the stopping horizon:
 
 1.2 m/s² is the comfortable stop the model should be allowed to make; 4.85 s is the whole
 delay budget before the brakes act on a control that has just entered range: the lookup
-period (0.5 s), the evidence's allowed age (2 s), the entry confirmation (0.15 s), easing
-the model's request in at 1 m/s³ down to 1.2 m/s² (1.2 s) and the actuator (1 s); 10 % and
+period (0.5 s), the evidence's allowed age (2 s), the entry confirmation (0.15 s), the conservative legacy easing allowance
+of 1.2 s (retained even though admitted valid braking now enters faster) and the actuator (1 s); 10 % and
 25 m cover GPS and map-matching error. That is 142 m at 25 mph, 267 m at 40 mph, 446 m at
 56 mph, 641 m at 70 mph and 802 m at 80 mph (the old 250 m cap was too short above about
 38 mph). Each lookup costs well under a millisecond on the Colorado database at any of
@@ -486,7 +519,10 @@ shapes still expose this limitation; do not interpret the clean sweep as a cure.
   `holdStop`, `modelValid`.
 - With the setting off the planner runs the upstream switching path unchanged (Legacy
   applied on its refresh frame, above 5 m/s unless nothing is controlled); the arbiter is
-  idle and nothing here is in the candidates.
+  idle and nothing here is in the candidates. Switching the combined setting off mid-drive
+  brings the model back in on that refresh frame at any speed, as the arbiter's own
+  switching rule lets it in; the held stop is dropped with it, as Autospeed has none, and
+  acceleration rises from the value last sent at 1 m/s³ (a departure's ramp continues).
 - `longitudinalPlanSP.modelSpeedOff` stays the Legacy indication; it is false in combined
   mode while cruise has the speed, so the amber tint is the combined indication.
 
@@ -511,7 +547,27 @@ this fork as a whole; the acknowledgment is in the README.
   sign the stop is released by the model's go, as Autospeed; R6 holds only for mapped signs.
 - The model's go at a standstill depends on the model; with a lead ahead the lead MPC
   takes over after the go, which pulls away more firmly than the model.
-- At or below 1.5 m/s an unreleased stop forces shouldStop, which may hold earlier than the recorded truck stopped. Crawl and pull-away feel require a road check.
+- The stop hold (the planner's shouldStop candidate) engages only once the truck has actually
+  stopped: `carState.standstill` or below 0.3 m/s. A crawl at or below 1.5 m/s behind a creeping
+  lead, the last metres of a stop approach, or a dip after a released sign is never a forced stop
+  (the model, the lead MPC and cruise decide it, as with Autospeed). The one exception is an
+  unreleased mapped stop sign still ahead inside its 30 m window: that stop is held at any crawl
+  speed, so the sign cannot be rolled through. The driver's release is remembered while that
+  sign stays in the window, so a creep past it that dips is not held again even if the mapped
+  position reads a few metres ahead; the next unreleased sign is held again even if it is only 4 m away.
+  Identity is the OSM node ID carried through lookup, cached evidence and planner
+  inputs; distance changes never identify a new control. A different node revokes
+  the per-control state, including hold kind and every release counter, before
+  handling a fresh press. An accepted departure is separate from control identity: a
+  new light or map dropout cannot cancel it. A new unreleased SIGN ahead does cancel it.
+  UNKNOWN preserves the identity for at most 40 planner frames (2 s) or 15 m of
+  integrated travel, whichever comes first. The same node can recover with position
+  error without a mid-intersection crawl hold; a different unreleased sign ahead holds immediately.
+  Definite absence / leaving the control window or expiry discards that memory.
+  Evidence without a node ID cannot retain a moving sign release.
+  Crawl and pull-away feel require a road check.
+- A '+' or resume press the model does not accept within 2 s lapses, and the press looks dead
+  for those 2 s; the gas always overrides.
 - Cached CLEAR can persist up to 2 s through UNKNOWN results other than missing coverage; missing coverage invalidates it immediately.
 - The lookup thread shares the planner process; a slow database read delays nothing on
   the control path (the evidence is just stale, then unknown) but does take CPU.
@@ -525,8 +581,14 @@ Round 12 adds ideal-vehicle closed-loop tests through the real planner and SubMa
 with a deterministic MPC solver and isolated unrelated cap controllers. These complement
 archive authority/exposure masks; neither predicts the model's response at a different
 vehicle speed. No road validation has been performed. Driver attention is required at
-every intersection. Soft crawl stop handling at 1.5 m/s (NB5) and ordinary non-hard
-entry easing (NB6) are unchanged; only hard braking/FCW bypass that easing.
+every intersection. The audit fixes removed the 1.5 m/s crawl hold (NB5): the hold now
+engages once stopped. Ordinary non-hard entry easing (NB6) uses 8 m/s³, bounded above by Autospeed's
+continuous model candidate so comfort cannot postpone the brake. This safety exception
+can exceed 8 m/s³; hard braking/FCW and the urgent closing-lead guard remain immediate.
+Transient corroborated braking outside that guard uses the same 8 m/s³ ramp and
+Autospeed ceiling, additionally capped at zero so it never accelerates toward the lead. `test_combined_audit.py` pins
+these cases closed loop and `test_combined_off_trace.py` pins OFF to the upstream planner
+over a seeded 4000-frame drive.
 
 
 ### Closing-lead acceleration guard (combined ON only)
@@ -605,3 +667,65 @@ policy with the new hold in the same production planner and requires at least
 gap. Longer episodes are expected; the no-track expiry and lane-change recovery
 are checked separately. Entry remains immediate and unfiltered, including the
 history-independent raw-model bound that takes priority over comfort.
+
+
+### Control identity and departure state (round-four audit)
+
+`ControlState` owns the OSM node ID, hold kind, driver/model/sign releases, go latch,
+confirmation counters, release expiry and UNKNOWN memory. An identity change replaces
+that record wholesale and derives the new hold kind. `departing` belongs to the vehicle,
+not the map node; it becomes true only after an accepted go hands authority back.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Held
+    Held --> Pending: driver press or confirmed model go (not SIGN)
+    Pending --> Held: unaccepted for 2 seconds
+    Pending --> Departing: valid go and model authority handed back
+    Departing --> Departing: CLEAR, UNKNOWN expiry, or new LIGHT (replace ControlState)
+    Departing --> Held: new unreleased SIGN ahead, hard brake, close stopped lead, or renewed stop
+    Departing --> Moving: above 1.5 m/s
+    Moving --> Held: subsequent stop or unreleased sign at crawl
+```
+
+UNKNOWN keeps node identity for at most 40 frames / 15 m, as before. Expiry discards
+sign-specific permission; it does not revoke an already accepted departure. If a SIGN
+stop has not been released and accepted, the replacement record retains that unresolved
+hold kind without the expired node identity. Map loss alone cannot turn a sign into an
+unmapped model-go stop. A newly identified LIGHT still replaces the hold kind. A newly
+identified sign ahead must still be released separately. A light's new identity resets
+`Hold.SIGN` to `Hold.LIGHT`, so model go is available without another driver press.
+
+**Nearby-sign limitation (N3):** two signs 24 m apart can still cause an early hold
+between their stop lines. With exact positions, nearest-by-absolute-distance changes
+identity just past the midpoint (the regression samples −11/+13 then −13/+11 m).
+At crawl speed the existing R6 rule holds any unreleased sign inside 30 m. Choosing
+“next ahead” as soon as sign 1 is behind would activate that same hold even earlier.
+Deferring the hold to sign 2 needs reliable stop-line positioning and a separate approach
+policy; it cannot safely be achieved by transferring sign 1's release. This limitation
+is retained and tested, rather than claiming precise stop-line behavior from these inputs.
+
+### Action-only preference and recorded-plan limits (N4)
+
+Initial ambiguous braking remains admitted. After the existing one-second nonbraking
+reset has handed back, a weak action alone cannot repeatedly reopen the same episode
+on CLEAR with no relevant lead and an effectively constant-speed plan. The action must
+remain above the existing −1 m/s² firm-brake threshold; the forecast must stay within
+0.01 m/s of its initial speed, with a tail range at most 0.02 m/s and terminal trend at
+most 0.01 m/s². This narrow rule only retains an existing inhibition. It never initiates
+hand-back. A falling forecast, strict/hard stop, relevant lead, mapped control, UNKNOWN,
+or invalid input ends it. The flat-plan 48-in-65 regressions cover action preferences
+from −0.05 to −0.65 m/s² and recover at least 64.5 mph.
+
+R13's fixture contains twelve recorded quiet trajectory windows from nine rlogs, but
+intentionally strips original action offsets. The action preference in its loop is
+synthetic. Running all twelve windows at their recorded road classes for 60 seconds
+with a synthetic 48 mph preference gives 65 mph for the four motorway windows and
+about 48–49.5 mph for the eight primary/trunk windows, both before and after this change.
+At 48 mph their median intra-plan dips span 0.024–0.156 m/s and median tail ranges
+0.033–0.087 m/s: they are not the exact flat-plan repro. This is evidence that noisy
+surface-road forecasts can still retain drag in the counterfactual harness, not proof
+of an original recorded 48-in-65 event. The narrow fix does not resolve that broader
+limitation. Broadening the surface-road reset tolerances is deliberately deferred until
+matched original action/trajectory stop and cruise sequences can distinguish harmless
+noise from an early stop approach. The model's braking retains priority meanwhile.

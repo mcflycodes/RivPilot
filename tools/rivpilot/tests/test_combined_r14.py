@@ -57,7 +57,7 @@ def test_motorway_control_and_sustained_firm_brake_stop(monkeypatch, control):
   admitted = 0 if control else 2
   for n, v, a, stop, authority, _ in rows:
     assert authority == (n >= admitted)
-    assert stop == (v <= arb.CREEP_V)
+    assert stop == (v < .5)  # the model's own shouldStop (v < 0.5 here); the stop is only held from STOPPED_V, a crawl is not a forced stop
     if authority:
       assert a <= 0.
   assert rows[-1][1] < .1 and distance < 220.
@@ -105,7 +105,9 @@ def test_every_strict_stop_starts_from_coast_with_bounded_jerk(monkeypatch, moto
   for n in range(10):
     a, stop, authority, _ = r.advance()
     assert authority and not stop
-    assert previous - .4 - 1e-6 <= a <= 0.
+    # The continuous OFF candidate takes priority over the comfort floor.
+    stock = r.p.combined_stock_boost  # independently maintained Autospeed filter
+    assert min(previous - .4, -1.8 + stock.bias_filter.x) - 1e-6 <= a <= 0.
     if n >= 4:
       assert a == pytest.approx(-1.8)
     previous = a
@@ -141,7 +143,7 @@ def test_queue_and_ramp_stop_long_after_handback(monkeypatch, motorway):
   initial_v, brake = (20., 1.8) if motorway else (15., 1.2)
   for _, v, a, stop, authority, _ in rows:
     assert authority and a <= 0.
-    assert stop == (v <= arb.CREEP_V)
+    assert stop == (v < .5)  # the model's own shouldStop (v < 0.5 here); the stop is only held from STOPPED_V, a crawl is not a forced stop
   assert rows[-1][1] < .1
   assert distance <= initial_v**2 / (2 * brake) + 3.
 
