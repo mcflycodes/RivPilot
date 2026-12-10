@@ -143,6 +143,7 @@ class OracleConfig:
   segments: tuple[int, int] | None = None
   plant: str = "default"  # closed loop: default | ideal
   label: str = "run"
+  fidelity: str | None = None  # metrics.json of the cross-architecture fidelity run that qualifies the host solver for this run
 
   def solver(self) -> str:
     if self.mpc == "auto":
@@ -322,6 +323,8 @@ class Frame:
   rec_target_source: str
   rec_sla_state: str
   rec_fcw: bool
+  rec_speeds_max_err: float  # max |published - recorded| over the plan trajectory this frame (nan without a recorded plan)
+  rec_accels_max_err: float
   events: str
   driver_button: bool = False
   # closed loop
@@ -430,6 +433,13 @@ def _install_params(recorded: dict[str, bytes], overrides: dict[str, str]) -> Pa
     params.check_key(key)
     store[key.encode()] = str(value).encode()
   return params
+
+
+def _trajectory_error(published, recorded) -> float:
+  """Largest absolute difference between the published and the recorded plan trajectory (same length), else nan."""
+  if published is None or recorded is None or len(published) == 0 or len(published) != len(recorded):
+    return float("nan")
+  return max(abs(float(a) - float(b)) for a, b in zip(published, recorded, strict=True))
 
 
 def _plan_source_name(value) -> str:
@@ -770,7 +780,10 @@ class Replay:
       rec_v_target=float(rec_sp.vTarget) if rec_sp is not None else float("nan"),
       rec_target_source=_sp_source_name(rec_sp.longitudinalPlanSource) if rec_sp is not None else "",
       rec_sla_state=str(rec_sp.speedLimit.assist.state) if rec_sp is not None else "",
-      rec_fcw=bool(rec_plan.fcw) if rec_plan is not None else False, events=events, driver_button=driver_choice,
+      rec_fcw=bool(rec_plan.fcw) if rec_plan is not None else False,
+      rec_speeds_max_err=_trajectory_error(plan.get("speeds"), rec_plan.speeds if rec_plan is not None else None),
+      rec_accels_max_err=_trajectory_error(plan.get("accels"), rec_plan.accels if rec_plan is not None else None),
+      events=events, driver_button=driver_choice,
       a_curve_cand=cands.get("curve", nan), winner=str(limiter.winner), limiter=str(limiter.limiter), model_authority=str(limiter.model_authority),
       guard_state=str(getattr(guard.state, "value", guard.state)), guard_alert=bool(guard.alert), guard_uncertain_stop=bool(guard.uncertain_stop),
       guard_recovery=bool(guard.recovery), guard_reasons=",".join(str(getattr(r, "value", r)) for r in guard.reasons),
@@ -1093,6 +1106,13 @@ def run_segments(config: OracleConfig, route: str, segments, out: Path, controls
            "osm": [str(p) for p in config.osm], "segments": seen, "frames": len(frames), "recorded_by": provenance, "out": str(out),
            "pairing": dict(replay.pairing), "counterfactual": replay.counterfactual if config.mode == "closed" else None,
            "native_solver": dict(native_solver.RECORD) if native_solver.RECORD else None}
+    if run["native_solver"] is not None:
+      # a host-loaded solver is cross-architecture: it qualifies for acceptance only through a measured fidelity check
+      # against what the device logged (this run, when it is the build-3 open-loop one, or the --fidelity run given)
+      if config.fidelity:
+        run["native_solver"]["fidelity"] = oracle_metrics.load_fidelity(Path(config.fidelity), run["native_solver"])
+      else:
+        run["native_solver"]["fidelity"] = oracle_metrics.fidelity(oracle_metrics.reproduction(rows), run)
     metrics = oracle_metrics.compute(rows, controls=controls, baseline=baseline, run=run)
     (out / "metrics.json").write_text(json.dumps(metrics, indent=1, default=_json_default) + "\n")
     (out / "report.md").write_text(oracle_metrics.report(metrics))
@@ -1132,6 +1152,8 @@ def main(argv=None) -> int:
   parser.add_argument("--osm", action="append", default=[], help="control database(s) for the combined-speed map corroboration")
   parser.add_argument("--controls", type=Path, help="labelled controls CSV (route,segment,seg_s,kind,expected)")
   parser.add_argument("--baseline", type=Path, help="metrics.json of the baseline run for lead comparisons")
+  parser.add_argument("--fidelity", type=Path, help="metrics.json of the build-3 open-loop run on the same host solver that measured its "
+                      + "cross-architecture fidelity (needed for any other native run to count as evidence)")
   parser.add_argument("--segments", help="first-last segment window, e.g. 10-25")
   parser.add_argument("--plant", choices=["default", "ideal"], default="default")
   parser.add_argument("--label", default="run")
@@ -1142,7 +1164,8 @@ def main(argv=None) -> int:
     a, _, b = args.segments.partition("-")
     window = (int(a), int(b or a))
   config = OracleConfig(mode=args.mode, mpc=args.mpc, settings=dict(args.set), personality=args.personality, evidence=args.evidence,
-                        osm=args.osm, require_native=args.require_native, segments=window, plant=args.plant, label=args.label)
+                        osm=args.osm, require_native=args.require_native, segments=window, plant=args.plant, label=args.label,
+                        fidelity=str(args.fidelity) if args.fidelity else None)
   controls = oracle_metrics.load_controls(args.controls) if args.controls else None
   baseline = json.loads(args.baseline.read_text()) if args.baseline else None
   for route in args.routes:

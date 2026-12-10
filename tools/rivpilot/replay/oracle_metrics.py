@@ -21,6 +21,7 @@ reviewer can see them in one place.
 from __future__ import annotations
 
 import csv
+import json
 import math
 from pathlib import Path
 from statistics import mean, median
@@ -78,6 +79,15 @@ LEAD_COVERAGE = 0.9  # a baseline encounter counts as matched only when this sha
 TRACK_PASS_FRACTION = 0.95  # settled, healthy, no-reason frames within +/-1 mph for a tracking pass
 TRACK_MIN_S = 10.0  # s of judged frames below which tracking is no evidence
 PAIRING_MIN = 0.99  # share of model frames with their recorded plan for the reproduction evidence to count
+# cross-architecture fidelity of a host-loaded solver (x86_64 here, aarch64 on the device): the build-3 open-loop replay must
+# reproduce what the device logged; documented thresholds, every figure recorded in the run
+FIDELITY_ATARGET_TOL = 0.05  # m/s^2
+FIDELITY_ATARGET_FRACTION = 0.99  # of paired active frames within the tolerance
+FIDELITY_SOURCE_DISAGREE = 0.01  # share of frames whose plan source differs (ties and boundary frames)
+FIDELITY_STOP_DISAGREE = 0.001  # share of frames whose shouldStop differs
+FIDELITY_SPEED_TOL = 0.1  # m/s, max over the plan trajectory
+FIDELITY_ACCEL_TOL = 0.1  # m/s^2, max over the plan trajectory
+FIDELITY_MIN_FRAMES = 1000
 PASS, FAIL, INCONCLUSIVE, NOT_APPLICABLE = "pass", "fail", "inconclusive", "not_applicable"
 
 
@@ -737,19 +747,92 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
   return summary
 
 
+def _distribution(values: list[float], tol: float) -> dict:
+  return {"mean_abs": round(mean(values), 4), "p99_abs": round(_p(values, 0.99), 4), "max_abs": round(max(values), 4),
+          "within_tol": round(sum(1 for e in values if e <= tol) / len(values), 4), "tol": tol, "frames": len(values)}
+
+
 def reproduction(rows: list[dict]) -> dict:
   pairs = [(r, _f(r["rec_a_target"])) for r in rows if _finite(r["rec_a_target"]) and _bool(r["long_active"])]
   if not pairs:
     return {"frames": 0}
   errors = [abs(_f(r["a_target"]) - rec) for r, rec in pairs]
+  speeds = [_f(r.get("rec_speeds_max_err")) for r, _ in pairs if _finite(r.get("rec_speeds_max_err"))]
+  accels = [_f(r.get("rec_accels_max_err")) for r, _ in pairs if _finite(r.get("rec_accels_max_err"))]
   return {"frames": len(pairs), "a_target_mean_abs": round(mean(errors), 4), "a_target_p95_abs": round(_p(errors, 0.95), 4),
+          "a_target_p99_abs": round(_p(errors, 0.99), 4),
           "a_target_max_abs": round(max(errors), 3), "a_target_within_tol": round(sum(1 for e in errors if e <= REPRODUCTION_TOL) / len(errors), 4),
+          "trajectory_speeds": _distribution(speeds, FIDELITY_SPEED_TOL) if speeds else None,
+          "trajectory_accels": _distribution(accels, FIDELITY_ACCEL_TOL) if accels else None,
+          "source_disagreements": sum(1 for r, _ in pairs if r["plan_source"] != r["rec_source"]),
+          "should_stop_disagreements": sum(1 for r, _ in pairs if _bool(r["should_stop"]) != _bool(r["rec_should_stop"])),
           "source_match": round(sum(1 for r, _ in pairs if r["plan_source"] == r["rec_source"]) / len(pairs), 4),
           "should_stop_match": round(sum(1 for r, _ in pairs if _bool(r["should_stop"]) == _bool(r["rec_should_stop"])) / len(pairs), 4),
           "v_target_match": round(sum(1 for r, _ in pairs
                                       if _finite(r["rec_v_target"]) and abs(_f(r["v_target"]) - _f(r["rec_v_target"])) <= 0.15) / len(pairs), 4),
           "target_source_match": round(sum(1 for r, _ in pairs if r["target_source"] == r["rec_target_source"]) / len(pairs), 4),
           "sla_state_match": round(sum(1 for r, _ in pairs if r["sla_state"] == r["rec_sla_state"]) / len(pairs), 4)}
+
+
+def fidelity(rep: dict, run: dict | None) -> dict:
+  """Cross-architecture fidelity of the solver on this host: on the drive's own configuration in open loop, the native
+  solve fed the device's recorded inputs must reproduce what the device logged. Applicable only to such a run
+  (native solver, open loop, no setting override); pass when aTarget is within FIDELITY_ATARGET_TOL on at least
+  FIDELITY_ATARGET_FRACTION of the paired active frames and the source / shouldStop disagreements stay under
+  FIDELITY_SOURCE_DISAGREE / FIDELITY_STOP_DISAGREE of them; the trajectory distributions are recorded."""
+  run = run or {}
+  recorded_by = run.get("recorded_by") or {}
+  out = {"route": run.get("route"), "solver": run.get("solver"), "mode": run.get("mode"), "overrides": dict(run.get("overrides") or {}),
+         "recorded_by": {"version": recorded_by.get("version"), "git_commit": recorded_by.get("git_commit")},
+         "caution": ("the comparison mixes solver differences with any longitudinal code change since the recording build; it qualifies the "
+                     + "host solver only for a drive recorded by the code under replay"),
+         "frames": rep.get("frames", 0), "a_target": None, "trajectory_speeds": rep.get("trajectory_speeds"),
+         "trajectory_accels": rep.get("trajectory_accels"), "source_disagreements": rep.get("source_disagreements"),
+         "should_stop_disagreements": rep.get("should_stop_disagreements"),
+         "thresholds": {"a_target_tol": FIDELITY_ATARGET_TOL, "a_target_fraction": FIDELITY_ATARGET_FRACTION,
+                        "source_disagree": FIDELITY_SOURCE_DISAGREE, "should_stop_disagree": FIDELITY_STOP_DISAGREE, "min_frames": FIDELITY_MIN_FRAMES}}
+  if run.get("solver") != "native" or run.get("mode") != "open" or run.get("overrides"):
+    out["status"], out["status_reason"] = NOT_APPLICABLE, "fidelity is measured on the drive's own configuration in open loop with the native solver"
+    return out
+  frames = rep.get("frames", 0)
+  if frames < FIDELITY_MIN_FRAMES:
+    out["status"], out["status_reason"] = INCONCLUSIVE, f"only {frames} paired active frames (at least {FIDELITY_MIN_FRAMES} needed)"
+    return out
+  out["a_target"] = {"mean_abs": rep["a_target_mean_abs"], "p99_abs": rep["a_target_p99_abs"], "max_abs": rep["a_target_max_abs"],
+                     "within_tol": rep["a_target_within_tol"], "tol": REPRODUCTION_TOL}
+  problems = []
+  if rep["a_target_within_tol"] < FIDELITY_ATARGET_FRACTION:
+    problems.append(f"aTarget within {FIDELITY_ATARGET_TOL} m/s^2 on only {rep['a_target_within_tol'] * 100:.2f} % of frames")
+  if rep["source_disagreements"] > FIDELITY_SOURCE_DISAGREE * frames:
+    problems.append(f"{rep['source_disagreements']} plan-source disagreements ({rep['source_disagreements'] / frames * 100:.2f} %)")
+  if rep["should_stop_disagreements"] > FIDELITY_STOP_DISAGREE * frames:
+    problems.append(f"{rep['should_stop_disagreements']} shouldStop disagreements ({rep['should_stop_disagreements'] / frames * 100:.3f} %)")
+  if problems:
+    out["status"], out["status_reason"] = FAIL, "; ".join(problems)
+  else:
+    out["status"], out["status_reason"] = PASS, (f"aTarget within {FIDELITY_ATARGET_TOL} m/s^2 on {rep['a_target_within_tol'] * 100:.2f} % of "
+                                                 + f"{frames} frames, {rep['source_disagreements']} source and {rep['should_stop_disagreements']} "
+                                                 + "shouldStop disagreements")
+  return out
+
+
+def load_fidelity(path: Path, native: dict) -> dict:
+  """The fidelity block of another run's metrics.json, for a run on the same host solver (same source commit); anything
+  else is a failed fidelity reference, so the run stays diagnostic."""
+  try:
+    other = json.loads(Path(path).read_text())
+  except (OSError, ValueError) as error:
+    return {"status": FAIL, "status_reason": f"fidelity file unreadable: {error}", "from": str(path)}
+  other_native = (other.get("run") or {}).get("native_solver") or {}
+  block = other_native.get("fidelity")
+  if not block:
+    return {"status": FAIL, "status_reason": "the fidelity file carries no fidelity block", "from": str(path)}
+  if other_native.get("source_commit") != native.get("source_commit"):
+    return {"status": FAIL, "status_reason": f"the fidelity run used a solver from {str(other_native.get('source_commit'))[:9]}, "
+                                             + f"this run {str(native.get('source_commit'))[:9]}", "from": str(path)}
+  if block.get("status") != PASS:
+    return {**block, "from": str(path), "status": FAIL, "status_reason": f"the fidelity run did not pass: {block.get('status_reason')}"}
+  return {**block, "from": str(path)}
 
 
 def authority(rows: list[dict]) -> dict:
@@ -777,9 +860,14 @@ def evidence_eligibility(run: dict | None) -> dict:
     if run.get("solver_is_approximation", True):
       problems.append(f"approximate solver ({run.get('solver', 'unknown')}): diagnostic only")
     native = run.get("native_solver")
-    if native is not None and not native.get("eligible"):
-      problems.append(f"CI-built solver from {str(native.get('source_commit'))[:9]} does not match the code under replay "
-                      + f"{str(native.get('checkout_commit'))[:9]}: diagnostic only")
+    if native is not None:
+      if not native.get("eligible"):
+        problems.append(f"CI-built solver from {str(native.get('source_commit'))[:9]} does not match the code under replay "
+                        + f"{str(native.get('checkout_commit'))[:9]}: diagnostic only")
+      fid = native.get("fidelity") or {}
+      if fid.get("status") != PASS:
+        problems.append("host solver without a passing cross-architecture fidelity check: "
+                        + str(fid.get("status_reason") or "none measured (run the build-3 open-loop replay first, or pass --fidelity)"))
     pairing = run.get("pairing")
     if not pairing or not pairing.get("model_frames"):
       problems.append("no plan pairing record")
@@ -969,6 +1057,10 @@ def report(metrics: dict) -> str:
               f"- {rep['frames']} active frames; |aTarget - recorded| mean {rep['a_target_mean_abs']}, p95 {rep['a_target_p95_abs']}, "
               + f"max {rep['a_target_max_abs']}; within {REPRODUCTION_TOL} m/s^2: {rep['a_target_within_tol']}",
               f"- plan source match {rep['source_match']}; shouldStop match {rep['should_stop_match']}; vTarget match {rep['v_target_match']}; "
-              + f"target source match {rep['target_source_match']}; SLA state match {rep['sla_state_match']}"]
+              + f"target source match {rep['target_source_match']}; SLA state match {rep['sla_state_match']}",
+              f"- trajectory speeds {rep.get('trajectory_speeds')}; trajectory accels {rep.get('trajectory_accels')}"]
+    fid = ((run.get("native_solver") or {}).get("fidelity")) if run.get("native_solver") else None
+    if fid:
+      lines.append(f"- host solver fidelity: **{fid.get('status')}**: {fid.get('status_reason')}" + (f" (from {fid['from']})" if fid.get("from") else ""))
   lines += ["", "Offline evidence on recorded inputs, not road validation."]
   return "\n".join(lines) + "\n"

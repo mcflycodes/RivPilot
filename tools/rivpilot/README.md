@@ -36,6 +36,16 @@ A failed verification refuses the directory (nothing is approximated silently); 
 runs only with `--native-solver-allow-mismatch` and its figures are diagnostic, never acceptance evidence. The drive
 data, metrics and reports never leave this host.
 
+The artifact is x86_64 while the device is aarch64 (other BLASFEO/HPIPM kernels, FMA and libm differences), so a
+host-loaded solver qualifies for acceptance only through a measured cross-architecture fidelity check: the drive's
+own configuration replayed in open loop with the native solver on the device's recorded inputs must reproduce what
+the device logged (aTarget within 0.05 m/s² on at least 99 % of paired active frames, plan-source disagreements under
+1 %, shouldStop disagreements under 0.1 %; trajectory speed/accel distributions recorded). The oracle measures it on
+that run (`run.native_solver.fidelity` in metrics.json) and every other native run names it with
+`--fidelity OUT/build3/<route>/metrics.json`; without a passing check the run is diagnostic and says why. The check is
+only meaningful on a drive recorded by the code under replay: on an older recording, code changes and solver differences
+mix.
+
 ## Gates
 
 From the checkout root, initialize the neural-network-data submodule and install the

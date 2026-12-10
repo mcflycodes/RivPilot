@@ -781,7 +781,51 @@ def test_native_solver_package_is_verified_before_use(tmp_path, monkeypatch):
   acc = om.compute(rows, run=run)["acceptance"]
   assert not acc["evidence"]["eligible"] and "does not match" in acc["reasons"]["evidence"]
   run["native_solver"] = {"source_commit": "abc123", "checkout_commit": "abc123", "eligible": True, "verified": True, "imported": True}
+  acc = om.compute(rows, run=run)["acceptance"]
+  assert not acc["evidence"]["eligible"] and "fidelity" in acc["reasons"]["evidence"]  # verified, but not yet measured against the device
+  run["native_solver"]["fidelity"] = {"status": om.PASS, "status_reason": "measured"}
   assert om.compute(rows, run=run)["acceptance"]["evidence"]["eligible"]
+
+
+def test_host_solver_fidelity_gates_native_eligibility(tmp_path):
+  def rows_with_recorded(err: float, source_mismatch_every: int = 0, stop_mismatch: int = 0, n_s: float = 60.):
+    rows = om.synthetic_rows(seconds=n_s, contract_mph=60., speed_mph=[(0., 60.)])
+    for i, r in enumerate(rows):
+      r["a_target"], r["rec_a_target"], r["rec_source"] = 0.3, 0.3 + (err if i % 2 else 0.), "cruise"
+      r["rec_speeds_max_err"], r["rec_accels_max_err"] = 0.01, 0.02
+      if source_mismatch_every and i % source_mismatch_every == 0:
+        r["rec_source"] = "e2e"
+      if i < stop_mismatch:
+        r["rec_should_stop"] = "True"
+    return rows
+  native_run = {**_good_run(), "overrides": {}}
+  rep = om.reproduction(rows_with_recorded(0.01))
+  assert rep["a_target_p99_abs"] == pytest.approx(0.01) and rep["trajectory_speeds"]["within_tol"] == 1.0 and rep["source_disagreements"] == 0
+  good = om.fidelity(rep, native_run)
+  assert good["status"] == om.PASS and good["a_target"]["within_tol"] == 1.0, good
+  # half the frames 0.06 off: under 99 % within tolerance -> fail; 2 % source disagreements -> fail; shouldStop -> fail
+  assert om.fidelity(om.reproduction(rows_with_recorded(0.06)), native_run)["status"] == om.FAIL
+  assert "plan-source" in om.fidelity(om.reproduction(rows_with_recorded(0.01, source_mismatch_every=50)), native_run)["status_reason"]
+  assert "shouldStop" in om.fidelity(om.reproduction(rows_with_recorded(0.01, stop_mismatch=3)), native_run)["status_reason"]
+  # not applicable off the drive's own open-loop configuration, inconclusive on too few frames
+  assert om.fidelity(rep, {**native_run, "mode": "closed"})["status"] == om.NOT_APPLICABLE
+  assert om.fidelity(rep, {**native_run, "overrides": {"RivPilotCombinedSpeed": "1"}})["status"] == om.NOT_APPLICABLE
+  assert om.fidelity(om.reproduction(rows_with_recorded(0.01, n_s=20.)), native_run)["status"] == om.INCONCLUSIVE
+  # a host-loaded solver is evidence only with a passing fidelity block; another run takes it from the fidelity file
+  base = {"source_commit": "abc", "checkout_commit": "abc", "eligible": True, "verified": True, "imported": True}
+  rows = om.synthetic_rows(seconds=40., contract_mph=60., speed_mph=[(0., 60.)])
+  none = om.compute(rows, run={**native_run, "native_solver": dict(base)})["acceptance"]
+  assert not none["evidence"]["eligible"] and "fidelity" in none["reasons"]["evidence"]
+  with_fid = om.compute(rows, run={**native_run, "native_solver": {**base, "fidelity": good}})["acceptance"]
+  assert with_fid["evidence"]["eligible"]
+  fid_file = tmp_path / "metrics.json"
+  fid_file.write_text(json.dumps({"run": {"native_solver": {**base, "fidelity": good}}}))
+  loaded = om.load_fidelity(fid_file, base)
+  assert loaded["status"] == om.PASS and loaded["from"] == str(fid_file)
+  assert om.load_fidelity(fid_file, {**base, "source_commit": "other"})["status"] == om.FAIL
+  fid_file.write_text(json.dumps({"run": {"native_solver": {**base, "fidelity": {**good, "status": om.FAIL, "status_reason": "x"}}}}))
+  assert "did not pass" in om.load_fidelity(fid_file, base)["status_reason"]
+  assert om.load_fidelity(tmp_path / "missing.json", base)["status"] == om.FAIL
 
 
 def test_metrics_on_rows_alone():
