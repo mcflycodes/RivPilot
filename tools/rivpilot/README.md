@@ -19,17 +19,21 @@ on the road. See the root README, [SLA behavior](../../docs/SPEED_LIMIT_ASSIST.m
 
 ## Native solver on this host
 
-With gcc installed, the replay oracle builds the production acados longitudinal solver in the tree itself
-(`tools/rivpilot/acados/build.py`: codegen, gcc, cython) and records the build in
-`longitudinal_mpc_lib/c_generated_code/build-info.json`: source commit, gcc version, toolchain and the sha256 of every
-built file. Every native run verifies that record against the files and the checkout before any frame runs and keeps
-it in `run.native_solver`; a stale or unrecorded build is native but diagnostic and says why.
+With gcc installed, the replay oracle builds the production acados longitudinal solver
+(`tools/rivpilot/acados/build.py`: codegen, gcc, cython), keeps the products in a directory of your choice outside
+the tree (so the compiler-free gate keeps testing the approximation path) and records the build there in
+`build-info.json`: source commit, gcc version, toolchain and the sha256 of every file. Every native run verifies that
+record against the files, this interpreter and the checkout before any frame runs, imports the binding from the
+directory and keeps the record in `run.native_solver`; a damaged build is refused, one from another commit is native
+but diagnostic and says why.
 
 ```bash
 uv run --no-sync --with pytest==9.2.0 --with pycryptodome python -m tools.rivpilot.replay.planner_oracle \
-  --build-native --require-native --realdata DIR --out OUT/build3 ROUTE          # builds (or rebuilds a stale solver), measures fidelity
+  --native-solver-dir <scratch>/native-solver --build-native --require-native \
+  --realdata DIR --out OUT/build3 ROUTE                       # builds (or rebuilds a stale solver), measures fidelity
 uv run --no-sync --with pytest==9.2.0 --with pycryptodome python -m tools.rivpilot.replay.planner_oracle \
-  --require-native --mode closed --fidelity OUT/build3/ROUTE/metrics.json --realdata DIR --out OUT/closed ROUTE
+  --native-solver-dir <scratch>/native-solver --require-native --mode closed \
+  --fidelity OUT/build3/ROUTE/metrics.json --realdata DIR --out OUT/closed ROUTE
 ```
 
 This host is x86_64 while the device is aarch64 (other BLASFEO/HPIPM kernels, FMA and libm differences), so a built

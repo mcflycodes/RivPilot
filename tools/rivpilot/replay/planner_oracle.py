@@ -45,7 +45,8 @@ none, stops at labelled controls, lead TTC/gap/brake onset against a baseline ru
   uv run --no-sync --with pytest==9.2.0 --with pycryptodome python -m tools.rivpilot.replay.planner_oracle \\
       --realdata DIR --out DIR [--mode open|closed] [--mpc auto|native|recorded|synthetic] \\
       [--set SpeedLimitMode=3 --set RivPilotCombinedSpeed=1 ...] [--personality relaxed] [--osm controls.sqlite3] \\
-      [--controls labels.csv] [--baseline OUT/baseline/metrics.json] [--segments 10-25] [--build-native] [--fidelity F.json] ROUTE...
+      [--controls labels.csv] [--baseline OUT/baseline/metrics.json] [--segments 10-25] \\
+      [--native-solver-dir DIR [--build-native]] [--fidelity F.json] ROUTE...
 
 Offline evidence, not road validation.
 """
@@ -75,9 +76,10 @@ MPC_SOLVER_MODULE = native_solver.MODULE
 
 
 def _ensure_solver_importable() -> None:
-  """The compiled solver: the tree's own build (built or rebuilt here with --build-native / RIVPILOT_BUILD_NATIVE=1
-  when gcc is available; its build record is verified against the checkout and the files), or a placeholder class so
-  the planner module imports and the run uses a labelled approximation (never the placeholder)."""
+  """The compiled solver: a build kept outside the tree and named with --native-solver-dir / RIVPILOT_NATIVE_SOLVER_DIR
+  (built or rebuilt there with --build-native when gcc is available; its record is verified against the files and the
+  checkout, and it is refused rather than approximated when damaged), the tree's own build in CI, or a placeholder
+  class so the planner module imports and the run uses a labelled approximation (never the placeholder)."""
   import importlib
   import sys
   from types import SimpleNamespace
@@ -1143,8 +1145,10 @@ def main(argv=None) -> int:
   parser.add_argument("--mode", choices=["open", "closed"], default="open")
   parser.add_argument("--mpc", choices=["auto", "native", "recorded", "synthetic"], default="auto")
   parser.add_argument("--require-native", action="store_true")
-  parser.add_argument(native_solver.BUILD_ARG, action="store_true", help="build (or rebuild a stale) production solver in the tree with gcc "
-                      + f"before the replay; also {native_solver.BUILD_ENV}=1")
+  parser.add_argument(native_solver.DIR_ARG, metavar="DIR", help="the production solver built on this host, kept outside the tree and "
+                      + f"verified before use; also {native_solver.DIR_ENV}")
+  parser.add_argument(native_solver.BUILD_ARG, action="store_true", help="build (or rebuild a stale) production solver into that directory "
+                      + f"with gcc before the replay; also {native_solver.BUILD_ENV}=1")
   parser.add_argument("--set", action="append", default=[], type=parse_setting, metavar="KEY=VALUE", help="param override, repeatable")
   parser.add_argument("--personality", choices=sorted(PERSONALITIES))
   parser.add_argument("--evidence", choices=["clear", "unknown", "excluded"], help="assume this map evidence instead of a lookup")

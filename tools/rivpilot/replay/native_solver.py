@@ -1,19 +1,24 @@
-"""The production solver built on this host, with a record the oracle verifies before counting a run as native.
+"""The production solver built on this host and kept outside the tree, with a record the oracle verifies.
 
-tools/rivpilot/acados/build.py generates and compiles the longitudinal MPC into the tree (the Cython binding next to
-long_mpc.py, the solver and acados runtime libraries under c_generated_code/). build() runs it and writes
-c_generated_code/build-info.json: the source commit, the gcc version, the toolchain and the sha256 of every built
-file. verify() reads that record back: every file present with its recorded hash and the commit equal to the
-checkout's HEAD, or the run is native but not evidence (a stale or unrecorded build is diagnostic and says why; a
-missing build is a RuntimeError when native was required). The host is x86_64 and the device aarch64, so a verified
-build still qualifies for acceptance only through the measured fidelity check in oracle_metrics.fidelity().
+tools/rivpilot/acados/build.py generates and compiles the longitudinal MPC into the tree. build() runs it, moves the
+products the planner needs (the Cython binding, the solver library and the acados runtime libraries it links with
+$ORIGIN rpaths) into a directory of the user's choice, removes the binding from the tree so the compiler-free gate
+keeps testing the approximation path, and writes build-info.json there: source commit, gcc version, toolchain and
+the sha256 of every file. install() verifies such a directory (every file with its recorded hash, the Python ABI and
+numpy against this interpreter, the source commit against the checkout) and imports the binding from it under the
+planner's module name (the rpaths resolve next to the binding, nothing is copied into the tree). A verified build
+from the code under replay is eligible; one from another commit is native but diagnostic and says why; a failed
+hash or import refuses the directory. The host is x86_64 and the device aarch64, so even a verified build qualifies
+for acceptance only through the measured fidelity check in oracle_metrics.fidelity().
 """
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -27,9 +32,11 @@ BINDING = "acados_ocp_solver_pyx.so"
 GENERATED = "c_generated_code"
 RUNTIME_LIBS = ("libacados_ocp_solver_long.so", "libacados.so", "libblasfeo.so", "libhpipm.so", "libqpOASES_e.so.3.1")
 BUILD_INFO = "build-info.json"
+DIR_ARG = "--native-solver-dir"
+DIR_ENV = "RIVPILOT_NATIVE_SOLVER_DIR"
 BUILD_ARG = "--build-native"
 BUILD_ENV = "RIVPILOT_BUILD_NATIVE"
-RECORD: dict | None = None  # what this process verified, for the run metadata
+RECORD: dict | None = None  # what this process verified and installed, for the run metadata
 
 
 class NativeSolverError(RuntimeError):
@@ -72,74 +79,126 @@ def toolchain() -> dict:
           "ext_suffix": sysconfig.get_config_var("EXT_SUFFIX"), "numpy": numpy_version, "gcc": gcc_version()}
 
 
-def built_files(mpc: Path = MPC) -> list[tuple[str, Path]]:
-  return [(BINDING, mpc / BINDING)] + [(f"{GENERATED}/{lib}", mpc / GENERATED / lib) for lib in RUNTIME_LIBS]
+def layout(base: Path) -> list[tuple[str, Path]]:
+  return [(BINDING, base / BINDING)] + [(f"{GENERATED}/{lib}", base / GENERATED / lib) for lib in RUNTIME_LIBS]
 
 
-def write_build_info(mpc: Path = MPC, commit: str | None = None) -> dict:
-  """The record of the build now in `mpc`: commit, gcc, toolchain and the hash of every built file."""
-  missing = [rel for rel, path in built_files(mpc) if not path.is_file()]
+def write_build_info(directory: Path, commit: str | None = None) -> dict:
+  """The record of the build kept in `directory`: commit, gcc, toolchain and the hash of every file."""
+  missing = [rel for rel, path in layout(directory) if not path.is_file()]
   if missing:
-    raise NativeSolverError("native solver files not built: " + ", ".join(missing))
+    raise NativeSolverError("native solver files missing: " + ", ".join(missing))
   info = {"format": 1, "source_commit": commit or checkout_commit(), "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "toolchain": toolchain(),
-          "files": {rel: {"sha256": _sha256(path), "bytes": path.stat().st_size} for rel, path in built_files(mpc)}}
-  (mpc / GENERATED).mkdir(exist_ok=True)
-  (mpc / GENERATED / BUILD_INFO).write_text(json.dumps(info, indent=1) + "\n")
+          "files": {rel: {"sha256": _sha256(path), "bytes": path.stat().st_size} for rel, path in layout(directory)}}
+  (directory / BUILD_INFO).write_text(json.dumps(info, indent=1) + "\n")
   return info
 
 
-def build(mpc: Path = MPC, commit: str | None = None) -> dict:
-  """Generate and compile the production solver with tools/rivpilot/acados/build.py (gcc, cython, the acados python
-  package) and record it; returns the build record."""
+def build(directory: Path, commit: str | None = None, mpc: Path = MPC) -> dict:
+  """Build with tools/rivpilot/acados/build.py (gcc, cython, the acados python package), move the products into
+  `directory`, clear the binding from the tree, record the build; returns the record."""
   if gcc_version() is None:
     raise NativeSolverError("no gcc on this host: the native solver cannot be built")
   subprocess.run([sys.executable, "-m", "tools.rivpilot.acados.build"], check=True, cwd=str(ROOT))
-  return write_build_info(mpc, commit)
+  directory = Path(directory)
+  (directory / GENERATED).mkdir(parents=True, exist_ok=True)
+  for (rel, dest), (_, src) in zip(layout(directory), layout(mpc), strict=True):
+    if not src.is_file():
+      raise NativeSolverError(f"build.py left no {rel}")
+    shutil.copy2(src, dest)
+  (mpc / BINDING).unlink()  # the tree stays compiler-free for the gate; c_generated_code is build.py's own cache
+  return write_build_info(directory, commit)
 
 
-def verify(mpc: Path = MPC, commit: str | None = None) -> dict:
-  """The record of the solver in `mpc` against the files and the checkout: eligible only when every built file is
-  present with its recorded hash and the build's commit is the code under replay."""
-  info_path = mpc / GENERATED / BUILD_INFO
-  present = all(path.is_file() for _, path in built_files(mpc))
-  expected = commit or checkout_commit()
-  record = {"present": present, "recorded": info_path.is_file(), "checkout_commit": expected, "source_commit": None, "gcc": None,
-            "built_at": None, "files_ok": False, "commit_matches": False, "eligible": False, "problems": []}
-  if not present:
-    record["problems"].append(f"no native solver built in {mpc} (pass {BUILD_ARG})")
-    return record
+def verify(directory: Path, commit: str | None = None) -> dict:
+  """The build record in `directory` against its files, this interpreter and the checkout. Raises on a missing or
+  damaged build; a build from another commit verifies but is not eligible."""
+  directory = Path(directory)
+  info_path = directory / BUILD_INFO
   if not info_path.is_file():
-    record["problems"].append(f"the built solver carries no {BUILD_INFO} record (build it with {BUILD_ARG})")
-    return record
+    raise NativeSolverError(f"{directory}: no {BUILD_INFO} (build it with {BUILD_ARG})")
   info = json.loads(info_path.read_text())
-  record.update(source_commit=info.get("source_commit"), gcc=(info.get("toolchain") or {}).get("gcc"), built_at=info.get("built_at"),
-                toolchain=info.get("toolchain"), file_hashes={rel: entry.get("sha256") for rel, entry in (info.get("files") or {}).items()})
-  bad = [rel for rel, path in built_files(mpc) if (info.get("files") or {}).get(rel, {}).get("sha256") != _sha256(path)]
-  record["files_ok"] = not bad
-  if bad:
-    record["problems"].append("built files differ from the build record: " + ", ".join(bad))
-  record["commit_matches"] = bool(expected) and info.get("source_commit") == expected
-  if not record["commit_matches"]:
-    record["problems"].append(f"built from {str(info.get('source_commit'))[:9]}, the code under replay is {str(expected)[:9]} (rebuild with {BUILD_ARG})")
-  record["eligible"] = record["files_ok"] and record["commit_matches"]
+  problems = []
+  for rel, path in layout(directory):
+    entry = (info.get("files") or {}).get(rel)
+    if not path.is_file():
+      problems.append(f"missing {rel}")
+    elif entry is None or entry.get("sha256") != _sha256(path):
+      problems.append(f"sha256 mismatch {rel}")
+  tool = info.get("toolchain") or {}
+  ext = sysconfig.get_config_var("EXT_SUFFIX")
+  if tool.get("ext_suffix") != ext:
+    problems.append(f"python ABI {tool.get('ext_suffix')} is not this interpreter's {ext}")
+  try:
+    import numpy
+    if tool.get("numpy") != numpy.__version__:
+      problems.append(f"numpy {tool.get('numpy')} is not this environment's {numpy.__version__}")
+  except ImportError:
+    problems.append("numpy not importable")
+  if problems:
+    raise NativeSolverError(f"{directory}: " + "; ".join(problems))
+  expected = commit or checkout_commit()
+  matches = bool(expected) and info.get("source_commit") == expected
+  record = {"dir": str(directory), "source_commit": info.get("source_commit"), "checkout_commit": expected, "commit_matches": matches,
+            "gcc": tool.get("gcc"), "built_at": info.get("built_at"), "toolchain": tool,
+            "file_hashes": {rel: entry.get("sha256") for rel, entry in info["files"].items()}, "verified": True, "imported": False,
+            "eligible": matches, "problems": []}
+  if not matches:
+    record["problems"].append(f"built from {str(info.get('source_commit'))[:9]}, the code under replay is {str(expected)[:9]} "
+                              + f"(rebuild with {BUILD_ARG})")
   return record
 
 
-def requested_build() -> bool:
-  return BUILD_ARG in sys.argv or os.environ.get(BUILD_ENV) == "1"
-
-
-def prepare(mpc: Path = MPC) -> dict | None:
-  """Before the planner is imported: build (or rebuild a stale build) when asked, then verify whatever is in the tree.
-  Returns the record, or None when there is no built solver and none was asked for."""
+def install(directory: Path, commit: str | None = None) -> dict:
+  """verify() then import the binding from the directory under the planner's module name."""
   global RECORD
-  record = verify(mpc)
-  if requested_build() and not record["eligible"]:
-    build(mpc)
-    record = verify(mpc)
-    if not record["eligible"]:
-      raise NativeSolverError("the native solver was built but does not verify: " + "; ".join(record["problems"]))
-  if not record["present"]:
-    return None
+  record = verify(directory, commit)
+  binding = Path(directory) / BINDING
+  if MODULE in sys.modules and not str(getattr(sys.modules[MODULE], "__file__", "")).endswith(".so"):
+    del sys.modules[MODULE]
+  spec = importlib.util.spec_from_file_location(MODULE, binding)
+  if spec is None or spec.loader is None:
+    raise NativeSolverError(f"{binding}: not loadable as an extension module")
+  try:
+    module = importlib.util.module_from_spec(spec)  # the extension is loaded here: an ABI or glibc problem surfaces now
+    spec.loader.exec_module(module)
+  except Exception as error:  # refuse, never approximate
+    raise NativeSolverError(f"{binding}: import failed on this host: {error}") from error
+  if not hasattr(module, "AcadosOcpSolverCython"):
+    raise NativeSolverError(f"{binding}: no AcadosOcpSolverCython in the binding")
+  sys.modules[MODULE] = module
+  record["imported"] = True
   RECORD = record
   return record
+
+
+def requested() -> tuple[Path | None, bool]:
+  """(directory, build) asked for by the environment or the command line, read before the planner is imported."""
+  directory = os.environ.get(DIR_ENV)
+  argv = sys.argv
+  for i, arg in enumerate(argv):
+    if arg == DIR_ARG and i + 1 < len(argv):
+      directory = argv[i + 1]
+    elif arg.startswith(DIR_ARG + "="):
+      directory = arg.split("=", 1)[1]
+  build_asked = BUILD_ARG in argv or os.environ.get(BUILD_ENV) == "1"
+  return (Path(directory) if directory else None), build_asked
+
+
+def prepare() -> dict | None:
+  """Build (or rebuild a stale or missing build) when asked, then verify and install the directory given; None when
+  no directory was asked for."""
+  directory, build_asked = requested()
+  if directory is None:
+    if build_asked:
+      raise NativeSolverError(f"{BUILD_ARG} needs {DIR_ARG} (or {DIR_ENV}): where to keep the built solver")
+    return None
+  if build_asked:
+    stale = True
+    try:
+      stale = not verify(directory)["eligible"]
+    except NativeSolverError:
+      pass
+    if stale:
+      build(directory)
+  return install(directory)

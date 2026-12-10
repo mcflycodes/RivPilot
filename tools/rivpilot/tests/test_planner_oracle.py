@@ -1,7 +1,8 @@
 """Planner replay oracle on the synthetic drive: the real planner stack, the contract tracker and the metrics.
 
-Everything is scripted (tools/rivpilot/replay/oracle_fixture.py): no log, no coordinates, no route. The native
-acados solver is not importable here, so every run is the recorded-plan approximation and must say so.
+Everything is scripted (tools/rivpilot/replay/oracle_fixture.py): no log, no coordinates, no route. The suite pins
+the recorded-plan and synthetic-seam approximations and checks they say so; the native solver has its own suite under
+tools/rivpilot/acados/ and, on a host that built one, is loaded only from a --native-solver-dir.
 """
 import json
 from pathlib import Path
@@ -16,6 +17,7 @@ MPH = CV.MPH_TO_MS
 
 
 def _run(events, tmp_path, name, mode="open", settings=None, evidence=None, baseline=None, **config):
+  config.setdefault("mpc", "synthetic" if mode == "closed" else "recorded")  # the approximation paths, whatever the host holds
   cfg = po.OracleConfig(mode=mode, settings=settings or {}, evidence=evidence, label=name, **config)
   metrics = po.run_segments(cfg, "synthetic", [(0, events)], tmp_path / name, baseline=baseline)
   rows = po.read_frames(tmp_path / name / "frames.csv")
@@ -364,12 +366,17 @@ def test_personality_override_and_require_native(drive, tmp_path):
   metrics, rows = _run(fx.synthetic_drive(fx.Script(duration_s=20.)), tmp_path, "aggressive", personality="aggressive")
   assert metrics["run"]["personality"] == "aggressive"
   assert {r["personality"] for r in rows} == {"aggressive"}
-  cfg = po.OracleConfig(require_native=True, label="native")
-  with pytest.raises(RuntimeError, match="native"):
-    po.Replay(cfg, po.recorded_params(drive))
-  cfg = po.OracleConfig(mpc="native", label="native")
-  with pytest.raises(RuntimeError, match="native"):
-    po.Replay(cfg, po.recorded_params(drive))
+  if po.native_solver_available():  # a solver installed from --native-solver-dir in this process: the request is honoured
+    replay = po.Replay(po.OracleConfig(require_native=True, label="native"), po.recorded_params(drive))
+    assert replay.solver == "native"
+    replay.close()
+  else:
+    cfg = po.OracleConfig(require_native=True, label="native")
+    with pytest.raises(RuntimeError, match="native"):
+      po.Replay(cfg, po.recorded_params(drive))
+    cfg = po.OracleConfig(mpc="native", label="native")
+    with pytest.raises(RuntimeError, match="native"):
+      po.Replay(cfg, po.recorded_params(drive))
 
 
 def test_rlog_round_trip_and_cli(tmp_path):
@@ -385,7 +392,7 @@ def test_rlog_round_trip_and_cli(tmp_path):
   assert metrics["frames"] == len(po.read_frames(out / "synthetic" / "frames.csv"))
   assert metrics["stops"]["labelled"] and metrics["stops"]["labelled"][0]["kind"] == "stop"
   assert metrics["contract"]["frames_checked"] > 0
-  assert po.main(["--realdata", str(realdata), "--out", str(out), "--require-native", "synthetic"]) == 2
+  assert po.main(["--realdata", str(realdata), "--out", str(out), "--mpc", "recorded", "--require-native", "synthetic"]) == 2
 
 
 def _lead_rows(brake: bool = True, lead_key: str = "lead", route: str = "rows") -> list[dict]:
@@ -733,44 +740,58 @@ def test_recovery_credit_is_a_progress_budget_not_a_wall_clock():
 
 def test_native_solver_build_record_is_verified_before_use(tmp_path, monkeypatch):
   from tools.rivpilot.replay import native_solver as ns
-  mpc = tmp_path / "mpc"
-  (mpc / ns.GENERATED).mkdir(parents=True)
-  with pytest.raises(ns.NativeSolverError, match="not built"):
-    ns.write_build_info(mpc, commit="abc123")
-  (mpc / ns.BINDING).write_bytes(b"binding")
+  out = tmp_path / "native"
+  (out / ns.GENERATED).mkdir(parents=True)
+  with pytest.raises(ns.NativeSolverError, match="missing"):
+    ns.write_build_info(out, commit="abc123")
+  (out / ns.BINDING).write_bytes(b"not an extension")
   for lib in ns.RUNTIME_LIBS:
-    (mpc / ns.GENERATED / lib).write_bytes(lib.encode())
-  # no record yet: present but not eligible, and the reason names the flag
-  rec = ns.verify(mpc, commit="abc123")
-  assert rec["present"] and not rec["recorded"] and not rec["eligible"] and ns.BUILD_ARG in rec["problems"][0]
-  info = ns.write_build_info(mpc, commit="abc123")
+    (out / ns.GENERATED / lib).write_bytes(lib.encode())
+  with pytest.raises(ns.NativeSolverError, match="build-info"):
+    ns.verify(out, commit="abc123")  # no record: not a build the oracle trusts
+  info = ns.write_build_info(out, commit="abc123")
   assert set(info["files"]) == {ns.BINDING, *(f"{ns.GENERATED}/{lib}" for lib in ns.RUNTIME_LIBS)} and "gcc" in info["toolchain"]
-  rec = ns.verify(mpc, commit="abc123")
-  assert rec["eligible"] and rec["files_ok"] and rec["commit_matches"] and rec["source_commit"] == "abc123" and rec["problems"] == []
+  rec = ns.verify(out, commit="abc123")
+  assert rec["verified"] and rec["commit_matches"] and rec["eligible"] and rec["source_commit"] == "abc123" and rec["problems"] == []
   assert rec["file_hashes"][ns.BINDING] == info["files"][ns.BINDING]["sha256"]
-  # the code moved on, or a built file changed: native but diagnostic, with the reason
-  stale = ns.verify(mpc, commit="def456")
-  assert not stale["eligible"] and not stale["commit_matches"] and "built from abc123" in stale["problems"][0]
-  (mpc / ns.GENERATED / "libhpipm.so").write_bytes(b"changed")
-  tampered = ns.verify(mpc, commit="abc123")
-  assert not tampered["eligible"] and not tampered["files_ok"] and "libhpipm.so" in tampered["problems"][0]
-  (mpc / ns.GENERATED / "libhpipm.so").unlink()
-  assert not ns.verify(mpc, commit="abc123")["present"]
-  # the build flag is read from the command line or the environment before the planner is imported
-  monkeypatch.setattr(ns.sys, "argv", ["planner_oracle", ns.BUILD_ARG, "00000038"])
-  assert ns.requested_build()
+  # the code moved on: native but diagnostic, with the reason; a changed or missing file, or a foreign ABI, is refused
+  stale = ns.verify(out, commit="def456")
+  assert stale["verified"] and not stale["eligible"] and "built from abc123" in stale["problems"][0]
+  (out / ns.GENERATED / "libhpipm.so").write_bytes(b"changed")
+  with pytest.raises(ns.NativeSolverError, match="sha256 mismatch"):
+    ns.verify(out, commit="abc123")
+  (out / ns.GENERATED / "libhpipm.so").unlink()
+  with pytest.raises(ns.NativeSolverError, match="missing"):
+    ns.verify(out, commit="abc123")
+  (out / ns.GENERATED / "libhpipm.so").write_bytes(b"libhpipm.so")
+  ns.write_build_info(out, commit="abc123")
+  m = json.loads((out / ns.BUILD_INFO).read_text())
+  m["toolchain"]["ext_suffix"] = ".cpython-311-x86_64-linux-gnu.so"
+  (out / ns.BUILD_INFO).write_text(json.dumps(m))
+  with pytest.raises(ns.NativeSolverError, match="python ABI"):
+    ns.verify(out, commit="abc123")
+  # an unloadable binding is refused at import, never approximated, and nothing is left installed
+  ns.write_build_info(out, commit="abc123")
+  with pytest.raises(ns.NativeSolverError, match="import failed"):
+    ns.install(out, commit="abc123")
+  assert ns.RECORD is None
+  # the directory and the build request are read from the command line or the environment before the planner is imported
+  monkeypatch.setattr(ns.sys, "argv", ["planner_oracle", ns.DIR_ARG, str(out), ns.BUILD_ARG, "00000038"])
+  assert ns.requested() == (out, True)
   monkeypatch.setattr(ns.sys, "argv", ["planner_oracle"])
-  assert not ns.requested_build()
+  monkeypatch.setenv(ns.DIR_ENV, str(out))
+  assert ns.requested() == (out, False)
+  monkeypatch.delenv(ns.DIR_ENV)
   monkeypatch.setenv(ns.BUILD_ENV, "1")
-  assert ns.requested_build()
-  # a native run without a verified build record is diagnostic only; with one it still needs the fidelity check
+  with pytest.raises(ns.NativeSolverError, match="needs"):
+    ns.prepare()  # a build without a place to keep it
+  # a native run from another commit is diagnostic; from this commit it still needs the fidelity check
   rows = om.synthetic_rows(seconds=40., contract_mph=60., speed_mph=[(0., 60.)])
-  run = {**_good_run(), "native_solver": {**stale}}
+  acc = om.compute(rows, run={**_good_run(), "native_solver": dict(stale)})["acceptance"]
+  assert not acc["evidence"]["eligible"] and "not from the code under replay" in acc["reasons"]["evidence"]
+  run = {**_good_run(), "native_solver": dict(rec)}
   acc = om.compute(rows, run=run)["acceptance"]
-  assert not acc["evidence"]["eligible"] and "not verified" in acc["reasons"]["evidence"]
-  run["native_solver"] = {**ns.verify(mpc, commit="abc123")} if False else {**rec}
-  acc = om.compute(rows, run=run)["acceptance"]
-  assert not acc["evidence"]["eligible"] and "fidelity" in acc["reasons"]["evidence"]  # verified, but not yet measured against the device
+  assert not acc["evidence"]["eligible"] and "fidelity" in acc["reasons"]["evidence"]
   run["native_solver"]["fidelity"] = {"status": om.PASS, "status_reason": "measured"}
   assert om.compute(rows, run=run)["acceptance"]["evidence"]["eligible"]
 

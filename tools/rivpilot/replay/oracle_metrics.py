@@ -862,7 +862,8 @@ def evidence_eligibility(run: dict | None) -> dict:
     native = run.get("native_solver")
     if native is not None:
       if not native.get("eligible"):
-        problems.append("native solver build not verified: " + "; ".join(native.get("problems") or ["no record"]) + ": diagnostic only")
+        problems.append("native solver build not from the code under replay: " + "; ".join(native.get("problems") or ["no record"])
+                        + ": diagnostic only")
       fid = native.get("fidelity") or {}
       if fid.get("status") != PASS:
         problems.append("host solver without a passing cross-architecture fidelity check: "
