@@ -15,7 +15,7 @@ class StalkRequestFilter:
     self.suppressed = False
     self.gear_operation = False
 
-  def update(self, request: int, cs: structs.CarState, prndl_request: int) -> int:
+  def update(self, request: int, cs: structs.CarState, prndl_request: int, mads_enabled: bool = False) -> int:
     # PRNDL request is latched (including Drive=4 while driving), not an edge.
     # No request=0 is also defined by the DBC. Any other destination is unsafe
     # for ADAS even if the reported gear has not caught up yet.
@@ -26,12 +26,17 @@ class StalkRequestFilter:
     # Preserve an existing ACC session's stop-and-go resume and cancel gestures.
     admissible = in_drive and valid_speed and (cs.cruiseState.enabled or
                                                (not cs.standstill and min(speeds) >= minimum))
+    # Keep cancellation available for a lateral-only session at a stop. Map it
+    # to the disable-only full pull: delayed session feedback must never turn
+    # an UP_1 toggle into a fresh enable when MADS has already disengaged.
+    cancel_only = (in_drive and valid_speed and mads_enabled and request in (1, 2) and
+                   not cs.cruiseState.enabled and (cs.standstill or min(speeds) < MADS_MIN_ENGAGE_SPEED))
     if request == 0:
       self.suppressed = False
-    elif not admissible:
+    elif not admissible and not cancel_only:
       self.suppressed = True
 
     # A press rejected while shifting must not become an ADAS edge when speed,
     # gear, or ACM state changes underneath a held stalk. Require neutral first.
     self.gear_operation = not in_drive or self.suppressed
-    return 0 if self.gear_operation else request
+    return 0 if self.gear_operation else (2 if cancel_only else request)

@@ -18,7 +18,7 @@ from opendbc.car.rivian.interface import CarInterface
 from opendbc.car.rivian.values import CAR, GEAR_MAP, RivianFlags
 from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
 from openpilot.selfdrive.selfdrived.events import ET
-from openpilot.sunnypilot.mads.tests.test_rivian_authorization import setup as setup_mads, real_step, grant, E, State
+from openpilot.sunnypilot.mads.tests.test_rivian_authorization import setup as setup_mads, real_step, grant, E, SP, State
 
 ROOT = Path(__file__).resolve().parents[3]
 Button = structs.CarState.ButtonEvent.Type
@@ -68,7 +68,8 @@ class Rig:
     self.card = SimpleNamespace(CI=SimpleNamespace(CS=self.cs, CC=self.cc))
     self.sd, _ = setup_mads()
 
-  def tick(self, stalk=0, speed=0., gear=4, gear_request=4, door=False, brake=False, acc=0, supervisor=0, batch=None):
+  def tick(self, stalk=0, speed=0., gear=4, gear_request=4, door=False, brake=False, acc=0, supervisor=0, batch=None, mads_enabled=None):
+    self.cs.mads_enabled = self.sd.mads.enabled if mads_enabled is None else mads_enabled
     self.frame += 1
     counter = self.frame % 15
     packets = [
@@ -98,6 +99,8 @@ class Rig:
       self.sd.events.add(E.doorOpen)
     if ret.buttonEnable:
       self.sd.events.add(E.buttonEnable)
+    if any(b.type == Button.altButton2 and b.pressed for b in ret.buttonEvents):
+      self.sd.events_sp.add(SP.lkasDisable)  # production car-specific UP_2 event
     real_step(self.sd, ret)
     return ret, forwarded
 
@@ -235,3 +238,26 @@ def test_existing_adas_speed_floors_bound_ambiguous_gestures(stalk, below, above
     rig.tick(0, above)
   ret, forwarded = rig.tick(stalk, above)
   assert forwarded == [stalk]
+
+
+@pytest.mark.parametrize('stale', [False, True])
+def test_low_speed_mads_session_feedback_can_only_cancel(stale):
+  rig = Rig()
+  # Unknown/no session: the same upward gear gesture must stay silent.
+  for stalk in (1, 1, 0):
+    ret, forwarded = rig.tick(stalk)
+    no_request(rig, ret, forwarded)
+  grant(rig.sd)
+  if not stale:
+    rig.tick(0, 20.)
+    rig.tick(1, 20.)
+    rig.tick(1, 20.)
+    assert rig.sd.mads.enabled
+    rig.tick(0)
+  ret, forwarded = rig.tick(1, mads_enabled=True)
+  assert forwarded == [2]
+  assert not any(b.type == Button.lkas for b in ret.buttonEvents)
+  assert any(b.type == Button.altButton2 and b.pressed for b in ret.buttonEvents)
+  assert not rig.sd.mads.enabled
+  assert not rig.sd.mads.active
+  assert ET.NO_ENTRY not in rig.sd.state_machine.current_alert_types

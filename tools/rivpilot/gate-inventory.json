@@ -841,7 +841,9 @@
     "tools/rivpilot/tests/test_rivian_gear_stalk.py::test_real_at_speed_refusal_still_alerts_without_arming_mads",
     "tools/rivpilot/tests/test_rivian_gear_stalk.py::test_rejected_batch_cancels_deferred_up_event",
     "tools/rivpilot/tests/test_rivian_gear_stalk.py::test_existing_adas_speed_floors_bound_ambiguous_gestures[4-32.18-32.19]",
-    "tools/rivpilot/tests/test_rivian_gear_stalk.py::test_existing_adas_speed_floors_bound_ambiguous_gestures[1-8.04-8.05]"
+    "tools/rivpilot/tests/test_rivian_gear_stalk.py::test_existing_adas_speed_floors_bound_ambiguous_gestures[1-8.04-8.05]",
+    "tools/rivpilot/tests/test_rivian_gear_stalk.py::test_low_speed_mads_session_feedback_can_only_cancel[False]",
+    "tools/rivpilot/tests/test_rivian_gear_stalk.py::test_low_speed_mads_session_feedback_can_only_cancel[True]"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

@@ -217,6 +217,9 @@ class Car:
     # Update carState from CAN
     # A hold-release gesture must not become a speed choice in Rivian's PCM set-speed decoder.
     if self.CP.brand == "rivian":
+      # Rivian-only extension to the generic CarStateBase. Used solely to
+      # preserve a disable gesture, never to authorize a new MADS engagement.
+      setattr(self.CI.CS, 'mads_enabled', bool(self.sm['carControlSP'].mads.enabled))
       combined = self.sm['longitudinalPlanSP'].combinedSpeed
       self.CI.CS.combined_hold = bool(combined.enabled and (combined.holdStop or combined.go))
     CS, CS_SP = self.CI.update(can_list)

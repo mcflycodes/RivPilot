@@ -38,6 +38,7 @@ class CarStateExt:
     self.vdm_adas_status: list[dict] | None = None
     self.stalk_filter = StalkRequestFilter()
     self.stalk_gear_operation = False
+    self.mads_enabled = False  # card supplies session feedback for disable-only stalk handling
     self.filtered_stalk_request: int | None = None
     self.vdm_user_adas_request = 0
     self._lkas_pending = False
@@ -215,11 +216,12 @@ class CarStateExt:
     # Preserve every counter-bearing frame, including batches; neutralize only
     # the ADAS request on the ACM-facing copy. Native PRNDL CAN is untouched.
     for msg in messages:
-      request = self.stalk_filter.update(int(msg["VDM_UserAdasRequest"]), ret, prndl_request)
+      request = self.stalk_filter.update(int(msg["VDM_UserAdasRequest"]), ret, prndl_request, self.mads_enabled)
       rejected_in_batch |= msg["VDM_UserAdasRequest"] != 0 and request == 0
       filtered.append(dict(msg, VDM_UserAdasRequest=request))
     self.vdm_adas_status = filtered
-    self.filtered_stalk_request = self.stalk_filter.update(int(cp.vl["VDM_AdasSts"]["VDM_UserAdasRequest"]), ret, prndl_request)
+    self.filtered_stalk_request = self.stalk_filter.update(
+      int(cp.vl["VDM_AdasSts"]["VDM_UserAdasRequest"]), ret, prndl_request, self.mads_enabled)
     self.stalk_gear_operation = self.stalk_filter.gear_operation or rejected_in_batch
     if self.stalk_gear_operation:
       self._lkas_pending = False
