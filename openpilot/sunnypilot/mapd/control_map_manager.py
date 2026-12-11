@@ -120,7 +120,7 @@ class Supervisor:
       self.permission.clear()
       log_map_error(exc)
       if offroad:
-        self.skip_park = isinstance(exc, OSError)
+        self.skip_park |= isinstance(exc, OSError)
         unreadable = isinstance(exc, CorruptState)
         # Reporting and repair can themselves fail (read-only/full disk). Stay alive.
         with contextlib.suppress(Exception):
@@ -163,8 +163,8 @@ class Supervisor:
         self.publish_status('map software version unknown')
       return
     if offroad and self.refund_token is not None:
-      self.attempts.refund(self.refund_token, 'Map setup interrupted by ignition', self.permission.is_set)
-      self.refund_token = None
+      token, self.refund_token = self.refund_token, None
+      self.attempts.refund(token, 'Map setup interrupted by ignition', self.permission.is_set)
     if offroad and self.skip_park:
       self.publish_status(DEFERRED)
       return

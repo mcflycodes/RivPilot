@@ -22,7 +22,7 @@ def load_state(path: Path) -> dict:
     return value
   except FileNotFoundError:
     return {}
-  except ValueError as exc:
+  except (ValueError, RecursionError) as exc:
     raise CorruptState('map_attempt_state_unavailable') from exc
 
 

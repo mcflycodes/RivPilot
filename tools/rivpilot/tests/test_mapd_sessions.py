@@ -1,4 +1,5 @@
 """Park-session admission survives reboot; updates reset consecutive failures."""
+import errno
 from types import SimpleNamespace
 
 import pytest
@@ -433,3 +434,58 @@ def test_position_write_failure_does_not_bypass_ignition_kill_or_refund(rig, mon
   assert len(writes) == 3 and len(errors) == 3
   assert killed == ['group', 'worker']
   assert p.read_json(rig.root / 'attempt.json')['failures'] == 0
+
+
+@pytest.mark.parametrize('error_number', [errno.ENOSPC, errno.EIO], ids=['ENOSPC', 'EIO'])
+def test_failed_ignition_refund_is_attempted_once_per_park(rig, monkeypatch, error_number):
+  from tools.rivpilot.osm import attempts
+  class Running:
+    pid = 123
+    alive = True
+    def __init__(self, **kwargs):
+      pass
+    def start(self):
+      pass
+    def is_alive(self):
+      return self.alive
+    def kill(self):
+      self.alive = False
+    def join(self):
+      pass
+  s = m.Supervisor(rig.root, factory=Running, version='v1', kill_group=lambda *_: None)
+  rig.tick(s)
+  rig.tick(s, offroad=False, onroad=True)
+  assert s.refund_token is not None
+  writes, errors = [], []
+  original = attempts.atomic_json
+  def fail_refund(path, *args):
+    if path.name == 'attempt.json':
+      writes.append(path)
+      raise OSError(error_number, 'refund unavailable')
+    return original(path, *args)
+  monkeypatch.setattr(attempts, 'atomic_json', fail_refund)
+  monkeypatch.setattr(m, 'log_map_error', errors.append)
+  for _ in range(20):
+    rig.tick(s)
+  assert len(writes) == 1 and len(errors) == 1
+  assert s.refund_token is None and s.skip_park
+  assert p.read_json(rig.root / 'attempt.json')['failures'] == 1
+
+
+def test_non_io_error_does_not_clear_park_skip(rig, monkeypatch):
+  s = rig.supervisor()
+  s.skip_park = True
+  def fail(*args, **kwargs):
+    raise RuntimeError('later error')
+  monkeypatch.setattr(s, '_tick', fail)
+  rig.tick(s)
+  assert s.skip_park and not rig.calls
+
+
+def test_recursive_json_is_corrupt_state(rig):
+  from tools.rivpilot.osm.attempts import CorruptState, load_state
+  path = rig.root / 'attempt.json'
+  path.write_text('[' * 10000 + ']' * 10000)
+  with pytest.raises(CorruptState) as caught:
+    load_state(path)
+  assert isinstance(caught.value.__cause__, RecursionError)
