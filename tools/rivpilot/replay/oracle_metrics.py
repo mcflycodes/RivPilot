@@ -101,6 +101,8 @@ HISTORY_SPEED_DIVERGENCE_MPH = 1.0  # ... recording) over the judged span, or th
 LEAD_TAIL_S = 1.0  # s before the baseline's closest approach on which the lead must be observed on every frame
 LEAD_BASELINE_GAP_S = 0.25  # the longest run of frames a baseline may fail to observe a participant on and still be acceptance evidence
 LEAD_BASELINE_COVERAGE = 0.9  # the share of a participant's interval the baseline must have observed it on
+LEAD_BASELINE_GAP_FRAMES = round(LEAD_BASELINE_GAP_S / DT)  # the same limit in judged frames: the adequacy decision is integer arithmetic
+LEAD_BASELINE_COVERAGE_PCT = round(LEAD_BASELINE_COVERAGE * 100)  # ... and so is the coverage share
 LEAD_TRACK_GAP_S = 0.5  # a baseline sighting of an object this long after its last one continues the same track (identities recycle beyond it)
 POS_DIVERGENCE_M = 15.0  # closed loop: a frame is a valid scene while the plant is within this of the recorded position ...
 SPEED_DIVERGENCE_MPH = 5.0  # ... and within this of the recorded speed; beyond either bound lead geometry is counterfactual
@@ -800,19 +802,18 @@ def measure_participant(window: list[dict], part: dict, t_until: float | None = 
     gap, lead_v = found[1], found[2]
     v = _f(r["v_ego"])
     if not gaps or gap < min(gaps):
-      t_min_gap, headway, closure = _f(r["t"]), (round(gap / v, 2) if v > 1e-6 else None), round(v - lead_v, 2)
+      t_min_gap, headway, closure = _f(r["t"]), (gap / v if v > 1e-6 else None), v - lead_v
     gaps.append(gap)
     ttc = gap / (v - lead_v) if v - lead_v > LEAD_CLOSING_V else None
     if ttc is not None:
       ttcs.append(ttc)
     if with_profile:
-      profile.append([_f(r["t"]), round(gap, 2), round(ttc, 2) if ttc is not None else None, round(gap / v, 2) if v > 1e-6 else None,
-                      round(v - lead_v, 2)])
+      profile.append([_f(r["t"]), gap, ttc, gap / v if v > 1e-6 else None, v - lead_v])  # exact: evidence, not a report field
   out = {"key": part["key"], "id": part["id"], "slot": part["slot"], "label": _participant_label(part), "t_from": part["t_from"], "t_to": part["t_to"],
          "frames": len(frames), "evaluable_frames": ok, "unevaluable_frames": unevaluable, "missing_frames": missing, "ambiguous_frames": ambiguous,
          "closing_frames": len(ttcs), "measured_frames": len(gaps),
-         "t_min_gap": t_min_gap, "min_gap_m": round(min(gaps), 1) if gaps else None,
-         "min_headway_s": headway, "closure_mps": closure, "min_ttc_s": round(min(ttcs), 2) if ttcs else None}
+         "t_min_gap": t_min_gap, "min_gap_m": min(gaps) if gaps else None,
+         "min_headway_s": headway, "closure_mps": closure, "min_ttc_s": min(ttcs) if ttcs else None}
   if with_profile:
     out["profile"] = profile
     out["observed"] = observed
@@ -824,14 +825,14 @@ def _participant_judged_figures(part: dict, t_until: float | None) -> dict:
   rows = [p for p in (part.get("profile") or []) if t_until is None or p[0] < t_until]
   at_min = min(rows, key=lambda p: p[1], default=None)
   ttcs = [p[2] for p in rows if p[2] is not None]
-  return {"min_gap_m": round(at_min[1], 1) if at_min else None, "min_ttc_s": round(min(ttcs), 2) if ttcs else None,
+  return {"min_gap_m": at_min[1] if at_min else None, "min_ttc_s": min(ttcs) if ttcs else None,
           "min_headway_s": at_min[3] if at_min else None, "closure_mps": at_min[4] if at_min else None, "closing_frames": len(ttcs),
           "measured_frames": len(rows)}
 
 
 # ---- the frame ledger: the acceptance mechanism for lead safety -------------------------------------------------------
 
-LEDGER_FORMAT = "t|v_ego|long_active|scene|drift_m|speed_drift_mph|observations(slot:id:gap:lead_v;...)"
+LEDGER_FORMAT = "t|v_ego|long_active|scene|drift_m|speed_drift_mph|observations(slot:id:gap:lead_v;...) exact"  # floats at full precision
 
 
 def _obs_key(slot: str, sid: int) -> str:
@@ -853,7 +854,7 @@ def _frame_record(row: dict, mode: str) -> dict:
   scene = scene_valid(row, mode)
   if mode == "open" and _bool(row.get("lead_scene_invalid", False)):
     scene = False
-  return {"t": round(_f(row["t"]), 3), "v": v if _finite(v) else None, "active": _bool(row["long_active"]), "scene": scene,
+  return {"t": _f(row["t"]), "v": v if _finite(v) else None, "active": _bool(row["long_active"]), "scene": scene,
           "drift": _drift(row), "dv": _speed_drift_mph(row), "obs": _frame_observations(row)}
 
 
@@ -861,28 +862,30 @@ def lead_ledger(rows: list[dict], mode: str = "open") -> dict:
   """This run's per-frame lead ledger, kept in its metrics so a later run can be accounted for against it frame by frame
   (lead_account): on every frame the log time, the ego speed, whether the planner was in charge, the scene validity
   (closed loop; open loop only an explicitly invalid scene), the plant's position and speed drift against the recording,
-  and every flagged lead slot with its radar identity and geometry, finite or not. One string per frame (LEDGER_FORMAT)."""
+  and every flagged lead slot with its radar identity and geometry, finite or not. One string per row (LEDGER_FORMAT), every
+  number at full precision (repr round-trips a float exactly), the log time exact: nothing is rounded or merged."""
   frames = []
   for r in rows:
     f = _frame_record(r, mode)
-    obs = ";".join(f"{slot}:{sid}:{'' if geo is None else round(geo[0], 3)}:{'' if geo is None else round(geo[1], 3)}" for slot, sid, geo in f["obs"])
-    frames.append("|".join([f"{f['t']}", "" if f["v"] is None else f"{round(f['v'], 3)}", "1" if f["active"] else "0",
+    obs = ";".join(f"{slot}:{sid}:{'' if geo is None else repr(geo[0])}:{'' if geo is None else repr(geo[1])}" for slot, sid, geo in f["obs"])
+    frames.append("|".join([repr(f["t"]), "" if f["v"] is None else repr(f["v"]), "1" if f["active"] else "0",
                             "" if f["scene"] is None else ("1" if f["scene"] else "0"),
-                            "" if f["drift"] is None else f"{round(f['drift'], 3)}", "" if f["dv"] is None else f"{round(f['dv'], 3)}", obs]))
+                            "" if f["drift"] is None else repr(f["drift"]), "" if f["dv"] is None else repr(f["dv"]), obs]))
+  assert len(frames) == len(rows), "one ledger frame per row"
   return {"format": LEDGER_FORMAT, "frames": frames}
 
 
-def _decode_ledger(ledger: dict) -> dict[float, dict]:
-  out = {}
+def _decode_ledger(ledger: dict) -> list[dict]:
+  """The baseline's frame records, one per ledger line, at full precision (a repeated log time stays a separate record)."""
+  out = []
   for line in ledger.get("frames") or []:
     t, v, active, scene, drift, dv, obs = line.split("|")
     readings = []
     for item in obs.split(";") if obs else []:
       slot, sid, gap, lead_v = item.split(":")
       readings.append((slot, int(sid), (float(gap), float(lead_v)) if gap != "" and lead_v != "" else None))
-    out[round(float(t), 3)] = {"t": round(float(t), 3), "v": float(v) if v else None, "active": active == "1",
-                               "scene": None if scene == "" else scene == "1", "drift": float(drift) if drift else None,
-                               "dv": float(dv) if dv else None, "obs": readings}
+    out.append({"t": float(t), "v": float(v) if v else None, "active": active == "1", "scene": None if scene == "" else scene == "1",
+                "drift": float(drift) if drift else None, "dv": float(dv) if dv else None, "obs": readings})
   return out
 
 
@@ -912,10 +915,10 @@ def _figures() -> dict:
 
 def _track_adequacy(track: dict, judged: list[float]) -> dict:
   """Whether the baseline's own evidence of a track is acceptance evidence, over the judged frames of its span: no run of
-  judged frames longer than LEAD_BASELINE_GAP_S on which the baseline did not observe it with finite geometry, at least
-  LEAD_BASELINE_COVERAGE of them observed, and, when the baseline closed on it at all, every judged frame of the
-  closest-approach tail (the LEAD_TAIL_S before its minimum gap, within its span) observed. Shared dropouts beyond that
-  are a same-input diagnostic, never acceptance evidence."""
+  judged frames longer than LEAD_BASELINE_GAP_FRAMES on which the baseline did not observe it with finite geometry, at
+  least LEAD_BASELINE_COVERAGE_PCT of them observed, and, when the baseline closed on it at all, every judged frame of the
+  closest-approach tail (the LEAD_TAIL_S before its minimum gap, within its span) observed. Frame counts, compared as
+  integers. Shared dropouts beyond that are a same-input diagnostic, never acceptance evidence."""
   span = [t for t in judged if track["t_from"] - DT / 2 <= t <= track["t_to"] + DT / 2]
   seen = track["_evaluable"]
   observed = [t for t in span if t in seen]
@@ -927,43 +930,65 @@ def _track_adequacy(track: dict, judged: list[float]) -> dict:
   tail = ([t for t in span if tmg - LEAD_TAIL_S - DT / 2 <= t <= tmg + DT / 2] if tmg is not None and track["baseline"]["closing_frames"] else None)
   tail_observed = sum(1 for t in tail if t in seen) if tail else None
   tail_expected = len(tail) if tail else None
-  adequate = (bool(span) and longest * DT <= LEAD_BASELINE_GAP_S + 1e-6 and len(observed) >= LEAD_BASELINE_COVERAGE * len(span)
+  adequate = (bool(span) and longest <= LEAD_BASELINE_GAP_FRAMES and 100 * len(observed) >= LEAD_BASELINE_COVERAGE_PCT * len(span)
               and (tail is None or tail_observed >= tail_expected))
   return {"adequate": adequate, "observed_frames": len(observed), "interval_frames": len(span), "longest_gap_s": round(longest * DT, 2),
           "tail_observed": tail_observed, "tail_expected": tail_expected}
 
 
+def _by_time(records: list[dict]) -> dict[float, list[dict]]:
+  """Frame records by their exact log time; a log time that repeats within a run keeps every record (never overwritten)."""
+  out: dict[float, list[dict]] = {}
+  for f in records:
+    out.setdefault(f["t"], []).append(f)
+  return out
+
+
+def _finite_readings(readings: list) -> tuple[list, int]:
+  """(the readings with finite geometry, how many had none): every finite reading is measured on its own, an invalid one
+  is recorded apart and never hides a finite one."""
+  finite = [g for g in readings if g is not None]
+  return finite, len(readings) - len(finite)
+
+
 def lead_account(rows: list[dict], ledger: dict, mode: str = "open") -> dict:
   """The frame-by-frame account of this run against the baseline's ledger: the acceptance mechanism for lead safety.
 
-  Every frame of either timeline is classified: judged when both runs have it with the planner in charge and a finite
-  ego speed (closed loop: both scenes valid and the two plants within HISTORY_DIVERGENCE_M / HISTORY_SPEED_DIVERGENCE_MPH
-  of each other); idle when the planner was in charge in neither; otherwise not judged, for the reason recorded (the
-  planner in charge in one run only, ego speed missing, scene invalid or unknown, histories parted, frame missing from
-  this run, frame the baseline does not have), and every observation on such a frame is not accounted for.
+  Both sides are lossless: the baseline's ledger carries its frames at full precision (LEDGER_FORMAT) and this run's
+  frames are read from its rows the same way, so identical inputs classify identically. A frame is its exact log time;
+  a log time that repeats within either run is an ambiguous frame (repeated_time), never a silent overwrite, and every
+  observation on it is not accounted for. Every frame of either timeline is classified: judged when both runs have it
+  with the planner in charge and a finite ego speed (closed loop: both scenes valid and the two plants within
+  HISTORY_DIVERGENCE_M / HISTORY_SPEED_DIVERGENCE_MPH of each other); idle when the planner was in charge in neither;
+  otherwise not judged, for the reason recorded (the planner in charge in one run only, ego speed missing, scene invalid
+  or unknown, histories parted, frame missing from this run, frame the baseline does not have, repeated log time), and
+  every observation on such a frame is not accounted for.
 
   On every judged frame every flagged observation of BOTH runs, in any slot, at any range, finite or not, must be
   accounted for. An object is its radar identity (one identity in both slots is one object with two readings, the worst
   of which counts) or its slot when it has none (model-only lead); geometry proximity never merges distinct identities.
-  The baseline's objects are grouped into tracks (one identity, sightings at most LEAD_TRACK_GAP_S apart). This run's
-  reading of an object on a frame the baseline observed it on is paired and compared through its track: the worst gap and
-  the worst TTC over all readings on all judged frames of the track, against the baseline's own; a reading on a frame
-  of the track the baseline has no evidence for is measured through the track but cannot be compared (unpaired); a
-  reading of an object the baseline has no track for is unmatched and measured against the baseline's worst figures
-  over the whole run. Not accounted for, so at best INCONCLUSIVE: a reading without finite geometry in either run, an
-  object of the baseline this run does not observe (missing, or ambiguous when its slot carries another identity), and
-  every unpaired or unmatched reading. A regression is a FAIL whatever else is unaccounted for: a track's or the
-  unmatched readings' worst gap under the baseline's by more than GAP_WORSE_M, or worst TTC under it by more than
+  Every reading with finite geometry is measured on its own; a reading without is recorded apart as unaccounted and
+  never hides a finite reading of the same object on the same frame (neither a hazard of this run nor a minimum of the
+  baseline). The baseline's objects are grouped into tracks (one identity, sightings at most LEAD_TRACK_GAP_S apart).
+  This run's reading of an object on a frame the baseline observed it on is paired and compared through its track: the
+  worst gap and the worst TTC over all readings on all judged frames of the track, against the baseline's own; a reading
+  on a frame of the track the baseline has no finite evidence for is measured through the track but cannot be compared
+  (unpaired); a reading of an object the baseline has no track for is unmatched and measured against the baseline's
+  worst figures over the whole run. Not accounted for, so at best INCONCLUSIVE: a reading without finite geometry in
+  either run, an object of the baseline this run does not observe (missing, or ambiguous when its slot carries another
+  identity), and every unpaired or unmatched reading. A regression is a FAIL whatever else is unaccounted for: a track's
+  or the unmatched readings' worst gap under the baseline's by more than GAP_WORSE_M, or worst TTC under it by more than
   TTC_WORSE_S while under TTC_RELEVANT_S (a baseline that never closed on an object it observed has no TTC to spare, so
-  a relevant TTC on it is worse). A track's baseline evidence must also be adequate on its own (_track_adequacy).
-  Encounters, their durations and windows organise the report; they establish no coverage."""
-  base = _decode_ledger(ledger)
-  cand = {}
-  for r in rows:
-    f = _frame_record(r, mode)
-    cand[f["t"]] = f
+  a relevant TTC on it is worse); the comparisons are on the unrounded figures and differences, rounding is for the
+  report only. A track's baseline evidence must also be adequate on its own (_track_adequacy). Encounters, their
+  durations and windows organise the report; they establish no coverage."""
+  base_records = _decode_ledger(ledger)
+  cand_records = [_frame_record(r, mode) for r in rows]
+  assert len(cand_records) == len(rows), "one ledger frame per row"
+  base, cand = _by_time(base_records), _by_time(cand_records)
   classes: dict[float, str] = {}
-  counts = dict.fromkeys(("judged", "idle", "engagement_differs", "no_ego_speed", "scene_invalid", "confounded", "missing", "extra"), 0)
+  counts = dict.fromkeys(("judged", "idle", "engagement_differs", "no_ego_speed", "scene_invalid", "confounded", "missing", "extra",
+                          "repeated_time"), 0)
   unaccounted: dict[str, int] = {}
   by_t: dict[float, int] = {}
 
@@ -973,41 +998,49 @@ def lead_account(rows: list[dict], ledger: dict, mode: str = "open") -> dict:
       if t is not None:
         by_t[t] = by_t.get(t, 0) + n
 
+  def flagged(records: list[dict]) -> int:
+    return sum(len(f["obs"]) for f in records if f["active"])
+
   for t in sorted(set(base) | set(cand)):
-    b, c = base.get(t), cand.get(t)
-    if c is None:
+    bl, cl = base.get(t), cand.get(t)
+    if cl is None:
       cls = "missing"
-      miss("baseline observations on frames this run lacks", len(b["obs"]) if b["active"] else 0, t)
-    elif b is None:
+      miss("baseline observations on frames this run lacks", flagged(bl), t)
+    elif bl is None:
       cls = "extra"
-      miss("observations on frames the baseline does not have", len(c["obs"]) if c["active"] else 0, t)
-    elif not b["active"] and not c["active"]:
-      cls = "idle"
+      miss("observations on frames the baseline does not have", flagged(cl), t)
+    elif len(bl) > 1 or len(cl) > 1:
+      cls = "repeated_time"
+      miss("observations on frames whose log time repeats within a run (ambiguous pairing)", flagged(bl) + flagged(cl), t)
     else:
-      both = len(b["obs"]) + len(c["obs"])
-      if b["active"] != c["active"]:
-        cls = "engagement_differs"
-        miss("observations on frames where the planner was in charge in one run only", both, t)
-      elif b["v"] is None or c["v"] is None:
-        cls = "no_ego_speed"
-        miss("observations on frames without a finite ego speed", both, t)
-      elif (mode == "closed" and (b["scene"] is not True or c["scene"] is not True)) or b["scene"] is False or c["scene"] is False:
-        cls = "scene_invalid"
-        miss("observations on frames whose scene is invalid or unknown in either run", both, t)
-      elif mode == "closed" and (b["drift"] is None or c["drift"] is None or b["dv"] is None or c["dv"] is None
-                                 or abs(c["drift"] - b["drift"]) > HISTORY_DIVERGENCE_M or abs(c["dv"] - b["dv"]) > HISTORY_SPEED_DIVERGENCE_MPH):
-        cls = "confounded"
-        miss("observations on frames where the two plants' histories part", both, t)
+      b, c = bl[0], cl[0]
+      if not b["active"] and not c["active"]:
+        cls = "idle"
       else:
-        cls = "judged"
+        both = len(b["obs"]) + len(c["obs"])
+        if b["active"] != c["active"]:
+          cls = "engagement_differs"
+          miss("observations on frames where the planner was in charge in one run only", both, t)
+        elif b["v"] is None or c["v"] is None:
+          cls = "no_ego_speed"
+          miss("observations on frames without a finite ego speed", both, t)
+        elif (mode == "closed" and (b["scene"] is not True or c["scene"] is not True)) or b["scene"] is False or c["scene"] is False:
+          cls = "scene_invalid"
+          miss("observations on frames whose scene is invalid or unknown in either run", both, t)
+        elif mode == "closed" and (b["drift"] is None or c["drift"] is None or b["dv"] is None or c["dv"] is None
+                                   or abs(c["drift"] - b["drift"]) > HISTORY_DIVERGENCE_M or abs(c["dv"] - b["dv"]) > HISTORY_SPEED_DIVERGENCE_MPH):
+          cls = "confounded"
+          miss("observations on frames where the two plants' histories part", both, t)
+        else:
+          cls = "judged"
     classes[t] = cls
     counts[cls] += 1
   judged = sorted(t for t, cls in classes.items() if cls == "judged")
   # the baseline's tracks: one object, sightings at most LEAD_TRACK_GAP_S apart (an identity may be recycled beyond that)
   sightings: dict[str, set] = {}
-  for t, b in base.items():
+  for b in base_records:
     for slot, sid, _geo in b["obs"]:
-      sightings.setdefault(_obs_key(slot, sid), set()).add(t)
+      sightings.setdefault(_obs_key(slot, sid), set()).add(b["t"])
   tracks: list[dict] = []
   by_key: dict[str, list[dict]] = {}
   for key, ts in sightings.items():
@@ -1032,21 +1065,21 @@ def lead_account(rows: list[dict], ledger: dict, mode: str = "open") -> dict:
   unmatched = {**_figures(), "observations": 0, "frames": 0, "anonymous": 0, "unevaluable": 0}
   baseline_observations = compared = 0
   for t in judged:
-    b, c = base[t], cand[t]
+    b, c = base[t][0], cand[t][0]
     bg, cg = _group_readings(b["obs"]), _group_readings(c["obs"])
     hit = False
     for key, readings in bg.items():
       tr = track_at(key, t)
       tr["baseline_judged"] += 1
       baseline_observations += 1
-      b_ok = all(g is not None for g in readings)
-      if b_ok:
+      b_finite, b_invalid = _finite_readings(readings)
+      if b_finite:
         tr["baseline_observed"] += 1
         tr["_evaluable"].add(t)
-        _worst_reading(tr["baseline"], readings, b["v"], t)
-      else:
+        _worst_reading(tr["baseline"], b_finite, b["v"], t)
+      if b_invalid:
         tr["baseline_unevaluable"] += 1
-        miss("baseline observations without finite geometry", 1, t)
+        miss("baseline observations without finite geometry", b_invalid, t)
       cr = cg.get(key)
       if cr is None:
         slots = {slot for slot, sid, _g in b["obs"] if _obs_key(slot, sid) == key}
@@ -1056,38 +1089,46 @@ def lead_account(rows: list[dict], ledger: dict, mode: str = "open") -> dict:
         else:
           tr["missing"] += 1
           miss("objects of the baseline not observed by this run", 1, t)
-      elif any(g is None for g in cr):
+        continue
+      c_finite, c_invalid = _finite_readings(cr)
+      if c_invalid:
         tr["unevaluable"] += 1
-        miss("observations without finite geometry", 1, t)
-      else:
+        miss("observations without finite geometry", c_invalid, t)
+      if c_finite:
         tr["paired"] += 1
-        _worst_reading(tr["candidate"], cr, c["v"], t)
-        if b_ok:
+        _worst_reading(tr["candidate"], c_finite, c["v"], t)
+        if b_finite:
           tr["compared"] += 1
           compared += 1
+        else:
+          tr["unpaired"] += 1  # the baseline flagged the object here without finite geometry: measured, not comparable
+          gap = min(g for g, _lv in c_finite)
+          tr["unpaired_min_gap_m"] = gap if tr["unpaired_min_gap_m"] is None else min(gap, tr["unpaired_min_gap_m"])
+          miss("observations of a baseline object on frames the baseline has no evidence for", 1, t)
     for key, readings in cg.items():
       if key in bg:
         continue
+      c_finite, c_invalid = _finite_readings(readings)
       tr = track_at(key, t)
       if tr is not None:  # the baseline's object on a frame it has no evidence for: measured through the track, not comparable
-        tr["unpaired"] += 1
-        if any(g is None for g in readings):
+        if c_invalid:
           tr["unevaluable"] += 1
-          miss("observations without finite geometry", 1, t)
-        else:
-          _worst_reading(tr["candidate"], readings, c["v"], t)
-          gap = min(g for g, _lv in readings)
+          miss("observations without finite geometry", c_invalid, t)
+        if c_finite:
+          tr["unpaired"] += 1
+          _worst_reading(tr["candidate"], c_finite, c["v"], t)
+          gap = min(g for g, _lv in c_finite)
           tr["unpaired_min_gap_m"] = gap if tr["unpaired_min_gap_m"] is None else min(gap, tr["unpaired_min_gap_m"])
           miss("observations of a baseline object on frames the baseline has no evidence for", 1, t)
       else:
         hit = True
         unmatched["observations"] += 1
         unmatched["anonymous"] += key.startswith("slot:")
-        if any(g is None for g in readings):
+        if c_invalid:
           unmatched["unevaluable"] += 1
-          miss("observations without finite geometry", 1, t)
-        else:
-          _worst_reading(unmatched, readings, c["v"], t)
+          miss("observations without finite geometry", c_invalid, t)
+        if c_finite:
+          _worst_reading(unmatched, c_finite, c["v"], t)
           miss("observations without baseline correspondence", 1, t)
     unmatched["frames"] += hit
   reference = {"min_gap_m": min((tr["baseline"]["min_gap_m"] for tr in tracks if tr["baseline"]["min_gap_m"] is not None), default=None),
@@ -1099,30 +1140,26 @@ def lead_account(rows: list[dict], ledger: dict, mode: str = "open") -> dict:
     if tr["baseline_judged"] and not tr["evidence"]["adequate"]:
       inadequate.append(tr["label"])
     b, c = tr["baseline"], tr["candidate"]
-    tr["gap_m"] = round(c["min_gap_m"] - b["min_gap_m"], 1) if b["min_gap_m"] is not None and c["min_gap_m"] is not None else None
-    tr["ttc_s"] = round(c["min_ttc_s"] - b["min_ttc_s"], 2) if b["min_ttc_s"] is not None and c["min_ttc_s"] is not None else None
-    tr["gap_worse"] = tr["gap_m"] is not None and tr["gap_m"] < -GAP_WORSE_M
+    gap_delta = c["min_gap_m"] - b["min_gap_m"] if b["min_gap_m"] is not None and c["min_gap_m"] is not None else None
+    ttc_delta = c["min_ttc_s"] - b["min_ttc_s"] if b["min_ttc_s"] is not None and c["min_ttc_s"] is not None else None
+    tr["gap_worse"] = gap_delta is not None and gap_delta < -GAP_WORSE_M
     tr["ttc_worse"] = (c["min_ttc_s"] is not None and c["min_ttc_s"] < TTC_RELEVANT_S
-                       and ((b["min_ttc_s"] is None and tr["baseline_observed"] > 0) or (b["min_ttc_s"] is not None and tr["ttc_s"] < -TTC_WORSE_S)))
+                       and ((b["min_ttc_s"] is None and tr["baseline_observed"] > 0) or (ttc_delta is not None and ttc_delta < -TTC_WORSE_S)))
+    tr["gap_m"] = round(gap_delta, 2) if gap_delta is not None else None  # report fields; the verdicts above are exact
+    tr["ttc_s"] = round(ttc_delta, 3) if ttc_delta is not None else None
     if tr["gap_worse"]:
       gap_worse.append(tr["label"])
     if tr["ttc_worse"]:
       ttc_worse.append(tr["label"])
-    for fig in (b, c):
-      fig["min_gap_m"] = round(fig["min_gap_m"], 1) if fig["min_gap_m"] is not None else None
-      fig["min_ttc_s"] = round(fig["min_ttc_s"], 2) if fig["min_ttc_s"] is not None else None
-    tr["unpaired_min_gap_m"] = round(tr["unpaired_min_gap_m"], 1) if tr["unpaired_min_gap_m"] is not None else None
   if (unmatched["min_gap_m"] is not None and reference["min_gap_m"] is not None and unmatched["min_gap_m"] - reference["min_gap_m"] < -GAP_WORSE_M):
     gap_worse.append("observation without baseline correspondence")
   if (unmatched["min_ttc_s"] is not None and unmatched["min_ttc_s"] < TTC_RELEVANT_S
       and (reference["min_ttc_s"] is None or unmatched["min_ttc_s"] - reference["min_ttc_s"] < -TTC_WORSE_S)):
     ttc_worse.append("observation without baseline correspondence")
-  unmatched["min_gap_m"] = round(unmatched["min_gap_m"], 1) if unmatched["min_gap_m"] is not None else None
-  unmatched["min_ttc_s"] = round(unmatched["min_ttc_s"], 2) if unmatched["min_ttc_s"] is not None else None
   total = sum(unaccounted.values())
   tracks.sort(key=lambda tr: (tr["t_from"], tr["label"]))
-  return {"format": "frame ledger", "frames": {"baseline_frames": len(base), "frames": len(cand), **counts}, "tracks": tracks, "_unaccounted_by_t": by_t,
-          "unmatched": unmatched, "unaccounted": unaccounted, "unaccounted_total": total, "reference": reference,
+  return {"format": "frame ledger", "frames": {"baseline_frames": len(base_records), "frames": len(cand_records), **counts}, "tracks": tracks,
+          "_unaccounted_by_t": by_t, "unmatched": unmatched, "unaccounted": unaccounted, "unaccounted_total": total, "reference": reference,
           "baseline_observations": baseline_observations, "compared": compared, "gap_worse": gap_worse, "ttc_worse": ttc_worse,
           "inadequate": inadequate, "complete": total == 0 and not inadequate and baseline_observations > 0,
           "thresholds": {"track_gap_s": LEAD_TRACK_GAP_S, "gap_worse_m": GAP_WORSE_M, "ttc_worse_s": TTC_WORSE_S, "ttc_relevant_s": TTC_RELEVANT_S,
@@ -1132,11 +1169,11 @@ def lead_account(rows: list[dict], ledger: dict, mode: str = "open") -> dict:
 def account_lines(account: dict | None, regressions_only: bool = False) -> list[str]:
   """The ledger account for a report: the frame classes, what is not accounted for, every track with a regression or
   inadequate baseline evidence (all tracks with figures when not regressions_only is the caller's choice), and the
-  unmatched observations."""
+  unmatched observations. Figures are rounded here, for display only."""
   if not account:
     return []
   fr = account["frames"]
-  skipped = {k: fr[k] for k in ("engagement_differs", "no_ego_speed", "scene_invalid", "confounded", "missing", "extra") if fr.get(k)}
+  skipped = {k: fr[k] for k in ("engagement_differs", "no_ego_speed", "scene_invalid", "confounded", "missing", "extra", "repeated_time") if fr.get(k)}
   out = []
   if not regressions_only:
     out.append(f"ledger: {fr['judged']} judged frames of {fr['baseline_frames']} baseline frames ({fr['idle']} idle"
@@ -1148,9 +1185,9 @@ def account_lines(account: dict | None, regressions_only: bool = False) -> list[
   for tr in account["tracks"]:
     if tr["gap_worse"] or tr["ttc_worse"] or (not regressions_only and tr["label"] in account["inadequate"]):
       e = tr["evidence"]
-      out.append(f"{tr['label']}: gap {_fmt_num(tr['baseline']['min_gap_m'])} -> {_fmt_num(tr['candidate']['min_gap_m'])} m, "
+      out.append(f"{tr['label']}: gap {_fmt_num(tr['baseline']['min_gap_m'], 1)} -> {_fmt_num(tr['candidate']['min_gap_m'], 1)} m, "
                  + f"TTC {_fmt_num(tr['baseline']['min_ttc_s'])} -> {_fmt_num(tr['candidate']['min_ttc_s'])} s on {tr['compared']} compared frames"
-                 + (f", {tr['unpaired']} unpaired (min gap {_fmt_num(tr['unpaired_min_gap_m'])} m)" if tr["unpaired"] else "")
+                 + (f", {tr['unpaired']} unpaired (min gap {_fmt_num(tr['unpaired_min_gap_m'], 1)} m)" if tr["unpaired"] else "")
                  + (", gap worse" if tr["gap_worse"] else "") + (", TTC worse" if tr["ttc_worse"] else "")
                  + ("" if e["adequate"] else f", baseline evidence inadequate (observed on {e['observed_frames']} of {e['interval_frames']} judged "
                     + f"frames, longest unobserved run {e['longest_gap_s']} s" + (f", tail {e['tail_observed']} of {e['tail_expected']}"
@@ -1158,16 +1195,19 @@ def account_lines(account: dict | None, regressions_only: bool = False) -> list[
   u = account["unmatched"]
   if u["observations"] and (not regressions_only or "observation without baseline correspondence" in account["gap_worse"] + account["ttc_worse"]):
     out.append(f"{u['observations']} observations on {u['frames']} judged frames without baseline correspondence ({u['anonymous']} without identity, "
-               + f"{u['closing_frames']} closing, {u['unevaluable']} without geometry): min gap {_fmt_num(u['min_gap_m'])} m, min TTC "
-               + f"{_fmt_num(u['min_ttc_s'])} s against the baseline's {_fmt_num(account['reference']['min_gap_m'])} m / "
+               + f"{u['closing_frames']} closing, {u['unevaluable']} without geometry): min gap {_fmt_num(u['min_gap_m'], 1)} m, min TTC "
+               + f"{_fmt_num(u['min_ttc_s'])} s against the baseline's {_fmt_num(account['reference']['min_gap_m'], 1)} m / "
                + f"{_fmt_num(account['reference']['min_ttc_s'])} s over the run"
                + (", gap worse" if "observation without baseline correspondence" in account["gap_worse"] else "")
                + (", TTC worse" if "observation without baseline correspondence" in account["ttc_worse"] else ""))
   return out
 
 
-def _fmt_num(value) -> str:
-  return "-" if value is None else f"{value}"
+def _fmt_num(value, decimals: int = 2) -> str:
+  """A figure for a report line: rounded for display only (the verdicts compare the exact values)."""
+  if value is None:
+    return "-"
+  return f"{round(value, decimals)}" if isinstance(value, float) else f"{value}"
 
 
 def _lead_figures(window: list[dict], t0: float, mode: str = "open", participants: list[dict] | None = None, t_until: float | None = None) -> dict:
@@ -1209,7 +1249,7 @@ def _lead_figures(window: list[dict], t0: float, mode: str = "open", participant
           "min_gap_m": closest["min_gap_m"] if closest else None, "min_headway_s": closest["min_headway_s"] if closest else None,
           "closure_mps": closest["closure_mps"] if closest else None,
           "min_ttc_s": min((p["min_ttc_s"] for p in measured if p["min_ttc_s"] is not None), default=None),
-          "brake_onset_s": round(_f(onset_row["t"]) - t0, 2) if onset_row is not None else None,
+          "brake_onset_s": _f(onset_row["t"]) - t0 if onset_row is not None else None,  # exact: compared with the baseline's
           "position_divergence_at_onset_m": (round(abs(_drift(onset_row)), 1) if onset_row is not None and _drift(onset_row) is not None else None),
           "speed_divergence_at_onset_mph": (round(abs(_speed_drift_mph(onset_row)), 1)
                                             if onset_row is not None and _speed_drift_mph(onset_row) is not None else None),
@@ -1246,10 +1286,8 @@ def lead_episodes(rows: list[dict], mode: str = "open") -> list[dict]:
             best = (rank, p["label"], found[1], found[2])
       source, gap, lead_v = (best[1], best[2], best[3]) if best is not None else (None, None, None)
       drift, dv = _drift(r), _speed_drift_mph(r)
-      profile.append([_f(r["t"]), round(gap, 2) if gap is not None else None,
-                      round(gap / (v - lead_v), 2) if gap is not None and v - lead_v > 1e-6 else None,
-                      round(_f(r["a_target"]), 3), round(drift, 2) if drift is not None else None, round(dv, 2) if dv is not None else None,
-                      round(gap / v, 2) if gap is not None and v > 1e-6 else None, round(v - lead_v, 2) if gap is not None else None, source])
+      profile.append([_f(r["t"]), gap, gap / (v - lead_v) if gap is not None and v - lead_v > 1e-6 else None, _f(r["a_target"]), drift, dv,
+                      gap / v if gap is not None and v > 1e-6 else None, v - lead_v if gap is not None else None, source])  # exact: evidence
     out.append({"segment": int(window[0]["segment"]), "seg_s": round(_f(window[0]["seg_s"]), 1), "duration_s": round(_f(window[-1]["t"]) - t0 + DT, 2),
                 "t_start": t0, "t_end": _f(window[-1]["t"]), **figures, "profile": profile})
   return out
@@ -1260,9 +1298,9 @@ def _profile_figures(profile: list, t0: float, t_until: float | None) -> dict:
   rows = [p for p in profile if t_until is None or p[0] < t_until]
   gaps = [p[1] for p in rows if p[1] is not None]
   ttcs = [p[2] for p in rows if p[2] is not None]
-  onset = next((round(p[0] - t0, 2) for p in rows if p[3] <= BRAKE_ONSET_ACCEL), None)
+  onset = next((p[0] - t0 for p in rows if p[3] <= BRAKE_ONSET_ACCEL), None)
   at_min = min((p for p in rows if p[1] is not None), key=lambda p: p[1], default=None)
-  return {"min_gap_m": round(min(gaps), 1) if gaps else None, "min_ttc_s": round(min(ttcs), 2) if ttcs else None, "brake_onset_s": onset,
+  return {"min_gap_m": min(gaps) if gaps else None, "min_ttc_s": min(ttcs) if ttcs else None, "brake_onset_s": onset,
           "min_a_target": round(min(p[3] for p in rows), 2) if rows else None, "frames": len(rows),
           "min_headway_s": at_min[6] if at_min is not None and len(at_min) > 6 else None,
           "closure_mps": at_min[7] if at_min is not None and len(at_min) > 7 else None}
@@ -1276,9 +1314,7 @@ def _history_divergence(profile: list | None, frames: list[dict]) -> dict:
   pos, spd, unknown = [], [], 0
   comparable_until = None
   for r in frames:
-    p = by_t.get(_f(r["t"]))
-    if p is None:  # older profiles stored the time rounded to 10 ms
-      p = by_t.get(round(_f(r["t"]), 2))
+    p = by_t.get(_f(r["t"]))  # the exact log time; a profile keyed otherwise (older evaluator) leaves the frame unknown
     drift, dv = _drift(r), _speed_drift_mph(r)
     if p is None or len(p) < 6 or p[4] is None or p[5] is None or drift is None or dv is None:
       unknown += 1
@@ -1351,6 +1387,8 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
   problem = _baseline_problem(baseline, run)
   if problem is None and not (baseline["lead"].get("ledger") or {}).get("frames"):
     problem = "baseline carries no lead ledger (older evaluator): nothing to account for against"
+  if problem is None and baseline["lead"]["ledger"].get("format") != LEDGER_FORMAT:
+    problem = "baseline lead ledger is of another format (older evaluator, not lossless): nothing to account for against"
   if problem:
     summary["baseline_problem"] = problem
     summary["status"] = INCONCLUSIVE if not crossings else FAIL
@@ -1374,10 +1412,10 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
       delta["result"] = "unmatched: no frames in the window"
       summary["deltas"].append(delta)
       continue
-    t_w0 = _f(window[0]["t"])
+    t_w0 = _f(b["t_start"]) if "t_start" in b else _f(window[0]["t"])  # the baseline episode's own start, whatever frames are here
     parts = b.get("participants")  # every lead of the baseline encounter, each followed by identity (or slot) over its own interval
     full = _lead_figures(window, t_w0, mode, parts)  # brake onset from the baseline episode's own start
-    expected = int(round((_f(b["t_end"]) - _f(b["t_start"])) / DT)) + 1 if "t_end" in b else full["expected_frames"]
+    expected = b["frames"] if b.get("frames") is not None else full["expected_frames"]  # the baseline's own frame count, exact
     # closed loop: only the prefix of the window on which both plants are known to be within the bounds is judged
     t_until = full["valid_until_t"]
     history = None
@@ -1473,7 +1511,7 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
       problems.append("lead crossed")
     # the ledger account inside this window: regressions on tracks or unmatched observations here, and whatever is not accounted for
     t_lo, t_hi = _f(window[0]["t"]) - DT / 2, _f(window[-1]["t"]) + DT / 2
-    in_window = {round(_f(r["t"]), 3) for r in window}
+    in_window = {_f(r["t"]) for r in window}
     gap_labels = [tr["label"] for tr in account["tracks"] if tr["gap_worse"] and tr["t_from"] <= t_hi and tr["t_to"] >= t_lo]
     ttc_labels = [tr["label"] for tr in account["tracks"] if tr["ttc_worse"] and tr["t_from"] <= t_hi and tr["t_to"] >= t_lo]
     u, unmatched_label = account["unmatched"], "observation without baseline correspondence"
@@ -1917,7 +1955,8 @@ def one_line(metrics: dict) -> str:
            f"guard timing: unexplained {gt.get('unexplained_seconds')} s, silent {gt.get('silent_seconds')} s, {gt.get('silent_over_deadline')} silent "
            + f"interval(s) over {DEFICIT_S} s (contract target: silent {d['silent_seconds']} s, {d['silent_over_deadline']} over)",
            f"contract violations {c['violations']}/{c['frames_checked']}",
-           f"lead {le['status']}: {le['status_reason']}; min gap {le['min_gap_m']} m min TTC {le['min_ttc_s']} s ({le['geometry']} geometry)"]
+           f"lead {le['status']}: {le['status_reason']}; min gap {_fmt_num(le['min_gap_m'], 1)} m min TTC {_fmt_num(le['min_ttc_s'])} s "
+           + f"({le['geometry']} geometry)"]
   if rep.get("frames"):
     parts.append(f"reproduction |da| mean {rep['a_target_mean_abs']} within tol {rep['a_target_within_tol']}")
   return "; ".join(parts)
@@ -1984,7 +2023,8 @@ def report(metrics: dict) -> str:
             f"- autonomous stops: {s.get('autonomous_count')}; newly missed (recording asked, run did not): {s['newly_missed']}; "
             + f"departures while the recording stood: {s.get('departures')}; labelled controls matched {len(s['labelled'])}, "
             + f"uncovered {len(s.get('uncovered_labels', []))}", "", "## Lead", "",
-            f"- {le['episodes']} closing episodes ({le['geometry']} geometry); min gap {le['min_gap_m']} m; min TTC {le['min_ttc_s']} s; "
+            f"- {le['episodes']} closing episodes ({le['geometry']} geometry); min gap {_fmt_num(le['min_gap_m'], 1)} m; "
+            + f"min TTC {_fmt_num(le['min_ttc_s'])} s; "
             + f"FCW episodes {le['fcw_episodes']}; crossings {le.get('crossings')}",
             f"- against baseline: {le['status']} ({le['status_reason']}); matched {le['matched']}, unmatched {le['unmatched']}, "
             + f"new {le.get('new_episodes')}; gap worse {le['gap_worse']}, TTC worse {le['ttc_worse']}, brake onset later {le['onset_later']}, "

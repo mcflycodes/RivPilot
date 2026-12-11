@@ -1848,7 +1848,7 @@ def test_a_flagged_lead_without_geometry_is_never_silently_skipped():
       m = om.compute(rows, baseline=b, run=judged)
       track = _tracks(m["lead"])["id 7"]
       assert m["lead"]["status"] == om.INCONCLUSIVE and m["acceptance"]["overall"] != om.PASS, (mode, paired, m["lead"]["status_reason"])
-      assert (track["unevaluable"], track["unpaired"]) == ((1, 0) if paired else (1, 1))
+      assert (track["unevaluable"], track["unpaired"]) == (1, 0)  # without geometry it is unevaluable, never a measured (unpaired) reading
 
 
 def test_unmatched_observations_are_judged_at_any_range_and_relative_speed():
@@ -2088,3 +2088,135 @@ def test_missing_ego_speed_makes_the_frame_unevaluable():
       fr = m["account"]["frames"]
       assert m["status"] == expected, (mode, base_off, cand_off, m["status_reason"])
       assert (fr["engagement_differs"], fr["idle"]) == ((0, 20) if base_off and cand_off else (20, 0))
+
+
+def _lead_geometry(shape, gap, closure, v_ego=None):
+  """_tracked_full_rows with the lead held at a constant gap and closure speed over the encounter (and the ego speed, when given)."""
+  rows = _tracked_full_rows(shape)
+  for r in rows:
+    if r["lead"] == "True":
+      if v_ego is not None:
+        r["v_ego"] = v_ego
+      r["lead_d"], r["lead_v"] = gap, float(r["v_ego"]) - closure
+  return rows
+
+
+def test_verdicts_compare_exact_values_never_rounded():
+  """Round 13, hole 1: the gap and TTC verdicts compare the unrounded figures and differences. A gap 1.04 m worse (which rounds to
+  -1.0) and a minimum TTC of 4.496 s against 5.0 s (a difference that rounds to -0.50) are regressions; 0.96 m and 4.504 s are not,
+  and exactly the threshold is not. Both modes, lead and aggregate."""
+  for mode, shape, make_run in _MODES:
+    run = make_run()
+    judged = {**run, "overrides": {"RivPilotCombinedSpeed": "1"}}
+    base = om.compute(_lead_geometry(shape, 20., 4.), run=run)
+    assert base["lead"]["per_episode"][0]["min_ttc_s"] == pytest.approx(5., abs=1e-9)
+    for gap, expected in ((20. - 1.04, om.FAIL), (20. - 0.96, om.PASS), (19., om.PASS)):
+      m = om.compute(_lead_geometry(shape, gap, 4.), baseline=base, run=judged)
+      track = _tracks(m["lead"])["id 7"]
+      assert m["lead"]["status"] == expected, (mode, gap, m["lead"]["status_reason"])
+      assert (m["acceptance"]["overall"] == om.FAIL) == (expected == om.FAIL)
+      assert track["gap_worse"] == (expected == om.FAIL) and track["gap_m"] == pytest.approx(gap - 20., abs=1e-9)
+    for ttc, expected in ((4.496, om.FAIL), (4.504, om.PASS), (4.5, om.PASS)):
+      m = om.compute(_lead_geometry(shape, 20., 20. / ttc), baseline=base, run=judged)
+      track = _tracks(m["lead"])["id 7"]
+      assert m["lead"]["status"] == expected, (mode, ttc, m["lead"]["status_reason"])
+      assert (m["acceptance"]["overall"] == om.FAIL) == (expected == om.FAIL)
+      assert track["ttc_worse"] == (expected == om.FAIL) and track["candidate"]["min_ttc_s"] == pytest.approx(ttc, abs=1e-9)
+      assert (track["ttc_s"] < -om.TTC_WORSE_S) == (expected == om.FAIL) or abs(ttc - 4.5) < 1e-9
+
+
+def test_invalid_readings_never_hide_finite_ones():
+  """Round 13, hole 2: every finite reading is measured on its own and an invalid one is recorded apart. This run's track 7 at 5 m
+  with a NaN duplicate of id 7 in the second slot on the same frames is a hazard (gap worse, FAIL) with the invalid readings
+  unaccounted; a baseline 5 m reading with a NaN duplicate keeps the baseline's minimum at 5 m, so this run at 10 m is not worse
+  (and at 3 m it is). Both modes."""
+  def with_duplicate(shape, gap) -> list[dict]:
+    rows = _tracked_full_rows(shape)
+    for r in rows:
+      if 7. <= float(r["t"]) < 8.:
+        r["lead_d"], r["lead_v"] = gap, 0.
+        r["lead2"], r["lead2_id"], r["lead2_d"], r["lead2_v"] = "True", 7, float("nan"), 0.
+    return rows
+  for mode, shape, make_run in _MODES:
+    run = make_run()
+    judged = {**run, "overrides": {"RivPilotCombinedSpeed": "1"}}
+    base = om.compute(_tracked_full_rows(shape), run=run)
+    m = om.compute(with_duplicate(shape, 5.), baseline=base, run=judged)
+    track = _tracks(m["lead"])["id 7"]
+    assert m["lead"]["status"] == om.FAIL and m["acceptance"]["overall"] == om.FAIL, (mode, m["lead"]["status_reason"])
+    assert m["lead"]["account"]["gap_worse"] == ["id 7"]
+    assert track["candidate"]["min_gap_m"] == 5. and track["unevaluable"] == 20 and track["paired"] == 200 and track["compared"] == 200
+    assert m["lead"]["account"]["unaccounted"] == {"observations without finite geometry": 20}
+    dup_base = om.compute(with_duplicate(shape, 5.), run=run)
+    for gap, expected in ((10., om.INCONCLUSIVE), (3., om.FAIL)):
+      rows = _tracked_full_rows(shape)
+      for r in rows:
+        if 7. <= float(r["t"]) < 8.:
+          r["lead_d"], r["lead_v"] = gap, 0.
+      m = om.compute(rows, baseline=dup_base, run=judged)
+      track = _tracks(m["lead"])["id 7"]
+      assert m["lead"]["status"] == expected and m["acceptance"]["overall"] != om.PASS, (mode, gap, m["lead"]["status_reason"])
+      assert track["baseline"]["min_gap_m"] == 5. and track["candidate"]["min_gap_m"] == gap and track["baseline_unevaluable"] == 20
+      assert track["gap_worse"] == (expected == om.FAIL) and m["lead"]["account"]["unaccounted"]["baseline observations without finite geometry"] == 20
+      assert expected == om.FAIL or "20 baseline observations without finite geometry" in m["lead"]["status_reason"]
+
+
+def test_frame_identity_is_exact_and_a_repeated_log_time_is_ambiguous():
+  """Round 13, hole 3: a frame is its exact log time. An extra row at 6.9996 s (track 7 at 5 m, stationary) is a frame the baseline
+  does not have, never merged into 7.0 s: its observation is unaccounted, the ledger keeps one frame per row, and the verdict is
+  INCONCLUSIVE. A log time that repeats within either run is an ambiguous frame: nothing is overwritten, every observation on it
+  is unaccounted, INCONCLUSIVE. Both modes."""
+  for mode, shape, make_run in _MODES:
+    run = make_run()
+    judged = {**run, "overrides": {"RivPilotCombinedSpeed": "1"}}
+    base = om.compute(_tracked_full_rows(shape), run=run)
+    assert base["lead"]["ledger"]["format"] == om.LEDGER_FORMAT and len(base["lead"]["ledger"]["frames"]) == 800
+    rows = _tracked_full_rows(shape)
+    i = next(i for i, r in enumerate(rows) if abs(float(r["t"]) - 7.) < 1e-6)
+    extra = {**rows[i], "t": "6.9996", "lead_d": 5., "lead_v": 0.}
+    rows.insert(i, extra)
+    assert len(om.lead_ledger(rows, mode)["frames"]) == 801
+    m = om.compute(rows, baseline=base, run=judged)
+    fr = m["lead"]["account"]["frames"]
+    assert m["lead"]["status"] == om.INCONCLUSIVE and m["acceptance"]["overall"] != om.PASS, (mode, m["lead"]["status_reason"])
+    assert fr["frames"] == 801 and fr["baseline_frames"] == 800 and fr["extra"] == 1 and fr["judged"] == 800 - fr["idle"]
+    assert m["lead"]["account"]["unaccounted"] == {"observations on frames the baseline does not have": 1}
+    assert _tracks(m["lead"])["id 7"]["candidate"]["min_gap_m"] == pytest.approx(30.25, abs=1e-9)  # the 5 m reading is not merged in
+    for side in ("candidate", "baseline"):
+      rows = _tracked_full_rows(shape)
+      rows.insert(i, {**rows[i], "lead_d": 5., "lead_v": 0.})  # the same log time twice, one of them a hazard
+      assert len(om.lead_ledger(rows, mode)["frames"]) == 801
+      b = base if side == "candidate" else om.compute(rows, run=run)
+      m = om.compute(rows if side == "candidate" else _tracked_full_rows(shape), baseline=b, run=judged)
+      fr = m["lead"]["account"]["frames"]
+      assert m["lead"]["status"] == om.INCONCLUSIVE and m["acceptance"]["overall"] != om.PASS, (mode, side, m["lead"]["status_reason"])
+      assert fr["repeated_time"] == 1 and fr["judged"] == 799 - fr["idle"]
+      assert (fr["frames"], fr["baseline_frames"]) == ((801, 800) if side == "candidate" else (800, 801))
+      assert m["lead"]["account"]["unaccounted"] == {"observations on frames whose log time repeats within a run (ambiguous pairing)": 3}
+      assert "repeats within a run" in m["lead"]["status_reason"]
+
+
+def test_identical_inputs_judge_identically_at_full_precision():
+  """Round 13, hole 4: the baseline's ledger keeps every number at full precision, so the same rows judged against their own ledger
+  compare exactly: an ego speed that does not survive rounding to 3 decimals (the recording's 26.8224 m/s + 0.0004) on both sides is
+  a PASS with zero deltas, every decoded frame equals the frame read from the rows, and a ledger of another format (older
+  evaluator, rounded) is refused. Both modes."""
+  for mode, shape, make_run in _MODES:
+    run = make_run()
+    judged = {**run, "overrides": {"RivPilotCombinedSpeed": "1"}}
+    v_ego = 60. / om.MPH + 0.0004
+    rows = _lead_geometry(shape, 30.25, 6., v_ego=v_ego)
+    base = om.compute(rows, run=run)
+    ledger = base["lead"]["ledger"]
+    decoded = om._decode_ledger(ledger)
+    assert len(decoded) == len(rows) == 800 and all(d == om._frame_record(r, mode) for d, r in zip(decoded, rows, strict=True))
+    assert any(f"|{v_ego!r}|" in line for line in ledger["frames"]) and round(v_ego, 3) != v_ego
+    m = om.compute([dict(r) for r in rows], baseline=base, run=judged)
+    track = _tracks(m["lead"])["id 7"]
+    assert m["lead"]["status"] == om.PASS and m["acceptance"]["overall"] != om.FAIL, (mode, m["lead"]["status_reason"])
+    assert track["gap_m"] == 0. and track["ttc_s"] == 0. and track["candidate"]["min_ttc_s"] == track["baseline"]["min_ttc_s"] == pytest.approx(30.25 / 6.)
+    assert m["lead"]["deltas"][0]["onset_s"] == 0. and m["lead"]["deltas"][0]["result"] == "ok"
+    rounded_format = "t|v_ego|long_active|scene|drift_m|speed_drift_mph|observations(slot:id:gap:lead_v;...)"
+    older = {**base, "lead": {**base["lead"], "ledger": {**ledger, "format": rounded_format}}}
+    o = om.compute([dict(r) for r in rows], baseline=older, run=judged)["lead"]
+    assert o["status"] == om.INCONCLUSIVE and "another format" in o["status_reason"] and o["account"] is None
