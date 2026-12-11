@@ -8,6 +8,7 @@ Run by gates.py as the `selftest` gate, or alone:
 
   uv run --no-sync --with pytest==9.2.0 --with pycryptodome python -m tools.rivpilot.gate_selftest
 """
+import argparse
 import json
 import os
 import shutil
@@ -659,18 +660,29 @@ def run_control(root, workdir):
   return out
 
 
-def run_selftests(root, workdir, shard=1, shard_count=1):
+def run_selftests(root, workdir, shard=1, shard_count=1, *, result_path=None):
   """Returns (problems, summary) like the gates."""
   workdir = Path(workdir)
   workdir.mkdir(parents=True, exist_ok=True)
   # Preserve global case indices and assign each case to exactly one shard.
   cases = list(enumerate(CASES))[shard - 1::shard_count]
+
+  def run_indexed_case(indexed_case):
+    index, case = indexed_case
+    return index, run_case(root, workdir, index, case)
+
   with ThreadPoolExecutor(max_workers=6) as pool:
     control = pool.submit(run_control, root, workdir) if shard == 1 else None
-    results = list(pool.map(lambda ic: run_case(root, workdir, *ic), cases))
+    results = list(pool.map(run_indexed_case, cases))
     control_problems = control.result() if control else []
-  problems = control_problems + [r for r in results if r]
-  caught = sum(r is None for r in results)
+  if result_path is not None:
+    result = {"shard": shard, "shard_count": shard_count,
+              "faults": [{"index": index, "passed": problem is None} for index, problem in results]}
+    if control:
+      result["control_passed"] = not control_problems
+    result_path.write_text(json.dumps(result) + "\n")
+  problems = control_problems + [problem for _, problem in results if problem]
+  caught = sum(problem is None for _, problem in results)
   summary = f"{caught}/{len(cases)} injected faults failed the gates as expected"
   if shard_count > 1:
     summary += f" (shard {shard}/{shard_count}, {len(CASES)} total faults)"
@@ -680,7 +692,53 @@ def run_selftests(root, workdir, shard=1, shard_count=1):
   return problems, summary
 
 
+def verify_shards(directory, shard_count):
+  if not 1 <= shard_count <= len(CASES):
+    raise ValueError(f"invalid shard count {shard_count}")
+  shards = set()
+  fault_indices = []
+  for artifact in sorted(directory.glob("c8-selftest-*")):
+    path = artifact / "result.json"
+    result = json.loads(path.read_text())
+    shard = result["shard"]
+    if type(shard) is not int or not 1 <= shard <= shard_count or shard in shards:
+      raise ValueError(f"{path}: invalid or duplicate shard index {shard!r}")
+    if type(result["shard_count"]) is not int or result["shard_count"] != shard_count:
+      raise ValueError(f"{path}: expected shard count {shard_count}")
+    if shard == 1:
+      if result.get("control_passed") is not True:
+        raise ValueError(f"{path}: missing or failed unmodified-copy control")
+    elif "control_passed" in result:
+      raise ValueError(f"{path}: unexpected duplicate unmodified-copy control")
+    shards.add(shard)
+    for fault in result["faults"]:
+      index = fault["index"]
+      if type(index) is not int or fault["passed"] is not True:
+        raise ValueError(f"{path}: invalid or failed fault result {fault!r}")
+      fault_indices.append(index)
+
+  missing_shards = set(range(1, shard_count + 1)) - shards
+  if missing_shards:
+    raise ValueError(f"missing shard results: {sorted(missing_shards)}")
+  if sorted(fault_indices) != list(range(len(CASES))):
+    raise ValueError(f"expected each fault index 0..{len(CASES) - 1} exactly once, got {sorted(fault_indices)}")
+  coverage = f"{len(fault_indices)}/{len(CASES)} fault indices (0..{len(CASES) - 1}) exactly once"
+  return f"Verified {shard_count}/{shard_count} shards, {coverage}, and 1/1 passing unmodified-copy control."
+
+
 if __name__ == "__main__":
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument("--verify-shards", nargs=2, metavar=("DIRECTORY", "COUNT"),
+                      help="verify results downloaded from the self-test shard jobs")
+  args = parser.parse_args()
+  if args.verify_shards:
+    directory, count = args.verify_shards
+    try:
+      print(verify_shards(Path(directory), int(count)))
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+      sys.exit(f"C8 shard verification failed: {exc}")
+    sys.exit(0)
+
   with tempfile.TemporaryDirectory(prefix="rivpilot-selftest-") as work:
     problems, summary = run_selftests(gates.ROOT, Path(work))
   for p in problems:

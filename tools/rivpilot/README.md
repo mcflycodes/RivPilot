@@ -70,9 +70,10 @@ verify that incomplete or damaged test runs fail. `gate-inventory.json` records 
 collected cases/modules and the narrowly expected upstream assertion failures. A skipped,
 missing, interrupted or newly failing required test is not a pass. The default command
 runs all five gates locally and for releases. CI runs ruff, harness, patches and upstream
-with `--no-selftest` alongside four `--selftest-shard INDEX COUNT` jobs. The first shard
-also runs the unmodified-copy control. The required `C8 gates` check passes only when
-every CI job in this matrix passes.
+with `--no-selftest` alongside the generated `--selftest-shard INDEX COUNT` jobs. The first
+shard also runs the unmodified-copy control. The required `C8 gates` check requires every
+job in the matrix to pass and verifies their result artifacts against the complete fault
+inventory and the control.
 
 The harness tripwire records files that shape test execution. After an intentional,
 reviewed harness change (including renamed imports), regenerate it and commit it with

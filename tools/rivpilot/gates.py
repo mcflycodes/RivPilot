@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Verification gates for the rivpilot fork that run on a build host without a scons build.
 
-  uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/rivpilot/gates.py [--base REF] [--no-selftest]
+  uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/rivpilot/gates.py
+    [[--base REF] [--no-selftest] | --selftest-shard INDEX COUNT [--selftest-result PATH]]
 
 Gates, in order (all must pass):
   ruff      ruff check on Python files changed since REF (default: merge-base with upstream/dev-a-src),
@@ -667,14 +668,19 @@ def print_inventory(root):
 def main():
   parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   parser.add_argument("--base", help="ref to diff against for ruff (default: merge-base with upstream/dev-a-src)")
+  parser.add_argument("--no-selftest", action="store_true", help="skip the gate self-tests")
+  parser.add_argument("--selftest-result", type=Path, help="write the shard's JSON result to this path")
   mode = parser.add_mutually_exclusive_group()
-  mode.add_argument("--no-selftest", action="store_true", help="skip the gate self-tests")
   mode.add_argument("--selftest-shard", nargs=2, type=int, metavar=("INDEX", "COUNT"),
                     help="run only the given 1-based self-test shard (shard 1 also runs the unmodified-copy control)")
   mode.add_argument("--print-inventory", action="store_true", help="print what is collected now and exit")
   mode.add_argument("--write-harness-manifest", action="store_true",
                     help=f"rewrite {HARNESS_MANIFEST} from the current tree and exit (commit it with the harness change)")
   args = parser.parse_args()
+  if args.selftest_shard and (args.base is not None or args.no_selftest):
+    parser.error("--selftest-shard cannot be combined with --base or --no-selftest")
+  if args.selftest_result and not args.selftest_shard:
+    parser.error("--selftest-result requires --selftest-shard")
 
   import pytest
   if int(pytest.__version__.split(".")[0]) < PYTEST_MIN_MAJOR:
@@ -705,7 +711,8 @@ def main():
                   ("upstream", lambda: check_upstream(ROOT, Path(work, "upstream")))])
   work = tempfile.mkdtemp(prefix="rivpilot-gates-")
   if not args.no_selftest:
-    gates.append(("selftest", lambda: run_selftests(ROOT, Path(work, "selftest"), shard, shard_count)))
+    gates.append(("selftest", lambda: run_selftests(ROOT, Path(work, "selftest"), shard, shard_count,
+                                                   result_path=args.selftest_result)))
   verdicts = {}
   for name, gate in gates:
     print(f"\n== gate: {name}", flush=True)
