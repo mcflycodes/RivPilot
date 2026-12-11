@@ -6,7 +6,7 @@ import textwrap
 
 import pytest
 
-WORKFLOW = Path(__file__).resolve().parents[3] / '.github/workflows/build-prebuilt-arm.yaml'
+WORKFLOW = Path(__file__).resolve().parents[3] / '.github/workflows/build-prebuilt-arm-job.yaml'
 
 
 def guard_source():
