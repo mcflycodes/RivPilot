@@ -7,6 +7,11 @@ from tools.rivpilot.osm.provisioning import Unavailable, atomic_json
 
 MAX_FAILURES = 3
 BLOCKED = 'Map setup failed 3 times; will retry after a software update'
+DEFERRED = 'Map setup temporarily unavailable; will retry next parked session'
+
+
+class CorruptState(Unavailable):
+  """State parsed incorrectly or failed validation; I/O failures are not corruption."""
 
 
 def load_state(path: Path) -> dict:
@@ -17,8 +22,8 @@ def load_state(path: Path) -> dict:
     return value
   except FileNotFoundError:
     return {}
-  except (OSError, ValueError) as exc:
-    raise Unavailable('map_attempt_state_unavailable') from exc
+  except (ValueError, RecursionError) as exc:
+    raise CorruptState('map_attempt_state_unavailable') from exc
 
 
 class Attempts:
@@ -29,11 +34,15 @@ class Attempts:
     self.session = None
     self.session_error = None
     self.drive_observed = False
+    self.load_session()
+
+  def load_session(self) -> None:
+    self.session_error = None
     try:
-      self.session = load_state(root / 'park-session.json')
+      self.session = load_state(self.root / 'park-session.json')
       if self.session and (not isinstance(self.session.get('onroad'), bool) or not isinstance(self.session.get('id'), str)
                            or not isinstance(self.session.get('version'), str) or not self.session['version']):
-        raise Unavailable('map_session_state_unavailable')
+        raise CorruptState('map_session_state_unavailable')
     except Exception as exc:
       self.session_error = exc
 
@@ -58,14 +67,23 @@ class Attempts:
       return None  # Unknown/stale state never creates a parked session.
     if onroad and self.drive_observed:
       return None  # No per-tick filesystem reads or repeated write attempts while driving.
+    new_park = offroad and self.drive_observed
     self.drive_observed = onroad
+    if new_park and isinstance(self.session_error, OSError):
+      # Retry transient storage only after a confirmed drive, never every tick.
+      # A failed drive-start save still has the observed onroad state in memory.
+      if self.session is None:
+        self.load_session()
+      else:
+        self.session_error = None
+      if self.session_error is None and self.session:
+        self.session['onroad'] = True
     if self.session_error is not None:
       raise self.session_error
     path = self.root / 'park-session.json'
     state = dict(self.session or {})
     if not state or state.get('version') != self.version or (offroad and state['onroad']):
       state = {'version': self.version, 'id': uuid4().hex, 'onroad': onroad}
-      self.root.mkdir(parents=True, exist_ok=True)
       self.save_session(path, state, lambda: offroad or onroad)
     elif onroad and not state['onroad']:
       # Only session bookkeeping is written onroad, from fresh started=True.
@@ -75,11 +93,13 @@ class Attempts:
     self.session = state
     session = state['id']
     if not isinstance(session, str):
-      raise Unavailable('map_session_state_unavailable')
+      raise CorruptState('map_session_state_unavailable')
     return session if offroad else None
 
   def save_session(self, path, state, allowed) -> None:
+    self.session = state
     try:
+      self.root.mkdir(parents=True, exist_ok=True)
       atomic_json(path, state, allowed)
     except Exception as exc:
       self.session_error = exc
@@ -92,12 +112,12 @@ class Attempts:
     if not state:
       return {}
     if not isinstance(state.get('version'), str) or not state['version']:
-      raise Unavailable('map_attempt_state_unavailable')
+      raise CorruptState('map_attempt_state_unavailable')
     if state['version'] != self.version:
       return {}
     if (type(state.get('failures')) is not int or not 0 <= state['failures'] <= MAX_FAILURES
         or not all(isinstance(state.get(k), str) for k in ('session', 'token', 'status'))):
-      raise Unavailable('map_attempt_state_unavailable')
+      raise CorruptState('map_attempt_state_unavailable')
     return state
 
   def reserve(self, session: str, allowed) -> str:

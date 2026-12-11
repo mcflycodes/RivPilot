@@ -17,7 +17,7 @@ from pathlib import Path
 
 from openpilot.cereal import log
 
-from tools.rivpilot.osm.attempts import Attempts, BLOCKED, MAX_FAILURES
+from tools.rivpilot.osm.attempts import Attempts, BLOCKED, DEFERRED, MAX_FAILURES, CorruptState
 from tools.rivpilot.osm.provisioning import (
   MAX_POSITION_AGE, ROOT, CompileDeferred, Unavailable, atomic_json, compile_extract, covers_position, download, provision, read_json,
 )
@@ -105,6 +105,7 @@ class Supervisor:
     self.attempts = None
     self.token = None
     self.refund_token = None
+    self.skip_park = False
     try:
       self.attempts = Attempts(root, installed_version() if version is None else version)
     except Exception as exc:
@@ -119,14 +120,14 @@ class Supervisor:
       self.permission.clear()
       log_map_error(exc)
       if offroad:
-        unreadable = isinstance(exc, OSError) or (isinstance(exc, Unavailable) and str(exc) in (
-          'map_attempt_state_unavailable', 'map_session_state_unavailable'))
+        self.skip_park |= isinstance(exc, OSError)
+        unreadable = isinstance(exc, CorruptState)
         # Reporting and repair can themselves fail (read-only/full disk). Stay alive.
         with contextlib.suppress(Exception):
           if unreadable and self.attempts is not None:
             self.attempts.block_unreadable(lambda: offroad)
         with contextlib.suppress(Exception):
-          self.publish_status('map state unreadable' if unreadable else 'map setup unavailable', allowed=lambda: offroad)
+          self.publish_status('map state unreadable' if unreadable else DEFERRED, allowed=lambda: offroad)
 
   def _tick(self, offroad: bool, connected: bool, position: dict, now: float, *, cool: bool, onroad: bool) -> None:
     self.network.set() if connected else self.network.clear()
@@ -145,6 +146,8 @@ class Supervisor:
         self.process.kill()
         self.process.join()
         self.process = None
+    if onroad:
+      self.skip_park = False
     if not offroad:
       self.last_status = None
     self.last_offroad = offroad
@@ -160,8 +163,11 @@ class Supervisor:
         self.publish_status('map software version unknown')
       return
     if offroad and self.refund_token is not None:
-      self.attempts.refund(self.refund_token, 'Map setup interrupted by ignition', self.permission.is_set)
-      self.refund_token = None
+      token, self.refund_token = self.refund_token, None
+      self.attempts.refund(token, 'Map setup interrupted by ignition', self.permission.is_set)
+    if offroad and self.skip_park:
+      self.publish_status(DEFERRED)
+      return
     session = self.attempts.observe(offroad=offroad, onroad=onroad)
     if not offroad or session is None or self.process is not None:
       return
@@ -179,9 +185,15 @@ class Supervisor:
     if connected and recent:
       token = self.attempts.reserve(session, self.permission.is_set)
       self.token = token
-      process = self.factory(target=worker, args=(self.root, position, self.permission, self.network, self.cool,
-                                  (self.attempts.version, token)), daemon=True)
-      process.start()
+      try:
+        process = self.factory(target=worker, args=(self.root, position, self.permission, self.network, self.cool,
+                                    (self.attempts.version, token)), daemon=True)
+        process.start()
+      except OSError:
+        # Fork failed before starting work. Keep the consumed session but refund
+        # this reservation; a reboot cannot turn it into an immediate retry.
+        self.attempts.refund(token, DEFERRED, self.permission.is_set)
+        raise
       self.process = process
 
   def publish_status(self, status: str, allowed=None) -> None:
@@ -224,7 +236,10 @@ def main() -> None:
         position = {'lat': gps.latitude, 'lon': gps.longitude, 'time': now}
         if now - last_save >= 60:
           # Position is a private local seed, not a map/database publication.
-          atomic_json(ROOT / 'position.json', position, lambda: True)
+          try:
+            atomic_json(ROOT / 'position.json', position, lambda: True)
+          except Exception as exc:
+            log_map_error(exc)
           last_save = now
       offroad = (sm.all_checks(['deviceState']) and not sm['deviceState'].started
                  and params.get_bool('IsOffroad'))
