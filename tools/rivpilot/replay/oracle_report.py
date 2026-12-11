@@ -157,7 +157,9 @@ def lead_delta_line(d: dict) -> str:
     out += "; participants: " + ", ".join(
       f"{p['label']} [gap {_fmt((p.get('baseline') or {}).get('min_gap_m'))} -> {_fmt((p.get('candidate') or {}).get('min_gap_m'))} m, "
       + f"TTC {_fmt((p.get('baseline') or {}).get('min_ttc_s'))} -> {_fmt((p.get('candidate') or {}).get('min_ttc_s'))} s"
-      + (", gap worse" if p.get("gap_worse") else "") + (", TTC worse" if p.get("ttc_worse") else "") + "]" for p in parts)
+      + (", gap worse" if p.get("gap_worse") else "") + (", TTC worse" if p.get("ttc_worse") else "")
+      + (f", baseline observed it on {p['baseline_observed_frames']} of {p['interval_frames']} frames of its interval"
+         if p.get("interval_frames") and p.get("baseline_observed_frames", 0) < p["interval_frames"] else "") + "]" for p in parts)
   diag = d.get("candidate_full_window_diagnostic")
   if diag:
     out += (f"; DIAGNOSTIC over the whole window, not judged: min gap {_fmt(diag.get('min_gap_m'))} m, headway {_fmt(diag.get('min_headway_s'))} s, "

@@ -770,10 +770,17 @@ def detect_participants(window: list[dict]) -> list[dict]:
 def measure_participant(window: list[dict], part: dict, t_until: float | None = None, with_profile: bool = False) -> dict:
   """One participant over its interval within the window (up to t_until when judged on a prefix): its minimum gap, the
   time headway and closure speed there, its minimum TTC (over its closing frames, at any range), and the coverage of
-  its interval (frames found with geometry, found without, missing, ambiguous)."""
+  its interval (frames found with geometry, found without, missing, ambiguous). A baseline participant carries the
+  log times on which the baseline observed it (`observed`); this run is then required on exactly those frames (a
+  radar dropout the baseline had as well is not a hole in this run's evidence), and its own detection (no
+  `observed` yet) records them."""
   lo, hi = _f(part["t_from"]) - DT / 2, _f(part["t_to"]) + DT / 2
   frames = [r for r in window if lo <= _f(r["t"]) <= hi and (t_until is None or _f(r["t"]) < t_until)]
-  gaps, ttcs, profile = [], [], []
+  required = part.get("observed")
+  if required is not None:
+    wanted = {round(float(t), 3) for t in required}
+    frames = [r for r in frames if round(_f(r["t"]), 3) in wanted]
+  gaps, ttcs, profile, observed = [], [], [], []
   ok = unevaluable = missing = ambiguous = 0
   t_min_gap = headway = closure = None
   for r in frames:
@@ -784,6 +791,7 @@ def measure_participant(window: list[dict], part: dict, t_until: float | None = 
       ambiguous += found[0] == "ambiguous"
       continue
     ok += 1
+    observed.append(_f(r["t"]))
     gap, lead_v = found[1], found[2]
     v = _f(r["v_ego"])
     if v - lead_v <= LEAD_CLOSING_V:
@@ -800,6 +808,7 @@ def measure_participant(window: list[dict], part: dict, t_until: float | None = 
          "min_headway_s": headway, "closure_mps": closure, "min_ttc_s": round(min(ttcs), 2) if ttcs else None}
   if with_profile:
     out["profile"] = profile
+    out["observed"] = observed
   return out
 
 
@@ -821,6 +830,9 @@ def _lead_figures(window: list[dict], t0: float, mode: str = "open", participant
   own = participants is None
   parts = detect_participants(window) if own else participants
   measured = [measure_participant(window, p, t_until, with_profile=own) for p in parts]
+  if own:
+    for p, mp in zip(parts, measured, strict=True):
+      p["observed"] = mp["observed"]
   closest = min((p for p in measured if p["min_gap_m"] is not None), key=lambda p: p["min_gap_m"], default=None)
   lead_frames = 0
   for r in window:
@@ -1090,15 +1102,17 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
                           + ", ".join(d for d in detail if d) + ")")
       tail_lo, tail_hi = _f(bp.get("t_min_gap", float("nan"))) - LEAD_TAIL_S, _f(bp.get("t_min_gap", float("nan")))
       if _finite(tail_lo):
-        tail = [r for r in window if tail_lo - DT / 2 <= _f(r["t"]) <= tail_hi + DT / 2]
-        tail_expected = int(round((tail_hi - tail_lo) / DT)) + 1
+        seen_by_baseline = {round(float(t), 3) for t in (bp.get("observed") or [])}
+        tail = [r for r in window if tail_lo - DT / 2 <= _f(r["t"]) <= tail_hi + DT / 2 and (not seen_by_baseline or round(_f(r["t"]), 3) in seen_by_baseline)]
+        tail_expected = (sum(1 for t in seen_by_baseline if tail_lo - DT / 2 <= t <= tail_hi + DT / 2) if seen_by_baseline
+                         else int(round((tail_hi - tail_lo) / DT)) + 1)
         tail_seen = sum(1 for r in tail if participant_lookup(r, cp)[0] == "ok")
         if tail_seen < tail_expected:
           incomplete.append(f"the closest-approach tail (the {LEAD_TAIL_S} s before the baseline's minimum gap) has an evaluable lead on "
                             + f"{what} on {tail_seen} of {tail_expected} frames")
         if judged is not window and tail and _f(tail[-1]["t"]) >= t_until:
           incomplete.append(f"the baseline's closest approach lies after the judged span ({what})")
-      pd = {"key": cp["key"], "label": cp["label"],
+      pd = {"key": cp["key"], "label": cp["label"], "baseline_observed_frames": len(bp.get("observed") or []), "interval_frames": bp.get("frames"),
             "baseline": {k: bp.get(k) for k in ("min_gap_m", "min_ttc_s", "min_headway_s", "closure_mps", "closing_frames")},
             "candidate": {k: cp.get(k) for k in ("min_gap_m", "min_ttc_s", "min_headway_s", "closure_mps", "closing_frames", "frames", "evaluable_frames",
                                                  "unevaluable_frames", "missing_frames", "ambiguous_frames")}}

@@ -498,6 +498,24 @@ def test_every_participant_of_an_encounter_is_followed_over_its_own_interval():
   twin_base = om.compute(twin, run=run)
   assert [p["key"] for p in twin_base["lead"]["per_episode"][0]["participants"]] == ["id:7"]
   assert om.compute(twin, baseline=twin_base, run=run)["lead"]["status"] == om.PASS
+  # a one-cycle radar dropout the baseline had as well (the object absent from both slots, a model-only lead in its place)
+  # is not a hole in this run's evidence: this run is required on the frames the baseline observed the participant on
+  dropout = _two_lead_rows()
+  for r in dropout:
+    if abs(float(r["t"]) - 7.) < 1e-6:
+      r["lead"] = "False"  # the radar track dropped for one cycle
+  drop_base = om.compute(dropout, run=run)
+  part = drop_base["lead"]["per_episode"][0]["participants"]
+  assert [p["key"] for p in part] == ["id:7"] and len(part[0]["observed"]) == 199 and part[0]["frames"] == 200
+  same = om.compute(dropout, baseline=drop_base, run=run)["lead"]
+  assert same["status"] == om.PASS and same["deltas"][0]["participants"][0]["baseline_observed_frames"] == 199
+  assert om.compute(_two_lead_rows(drop_second=True), baseline=drop_base, run=run)["lead"]["status"] == om.INCONCLUSIVE
+  # a model-only lead standing in for the dropped track for that cycle is a participant of its own (identity-less), followed as such
+  model_cycle = _two_lead_rows()
+  for r in model_cycle:
+    if abs(float(r["t"]) - 7.) < 1e-6:
+      r["lead_id"] = -1
+  assert [p["key"] for p in om.compute(model_cycle, run=run)["lead"]["per_episode"][0]["participants"]] == ["id:7", "slot:lead"]
   # an identity-less slot that closes in, loses its lead and closes in again is two participants, numbered per slot
   twice = om.synthetic_rows(seconds=20., contract_mph=60., speed_mph=[(0., 60.)])
   for r in twice:
@@ -1452,6 +1470,10 @@ def test_lead_invariant_and_evaluation_identity(tmp_path):
                              "participants": [{"label": "lead", "baseline": {"min_gap_m": 55.}, "candidate": {"min_gap_m": 5.}, "gap_worse": True},
                                               {"label": "lead2", "baseline": {"min_gap_m": 30.}, "candidate": {"min_gap_m": 30.}}]})
   assert "participants: lead [gap 55.0 -> 5.00 m" in two and "gap worse]" in two and "lead2 [gap 30.0 -> 30.0 m" in two
+  seen = orp.lead_delta_line({"segment": 1, "seg_s": 2., "result": "ok", "participants": [
+    {"label": "id 7", "baseline": {"min_gap_m": 30.}, "candidate": {"min_gap_m": 30.}, "baseline_observed_frames": 199, "interval_frames": 200},
+    {"label": "id 9", "baseline": {}, "candidate": {}}]})
+  assert "baseline observed it on 199 of 200 frames of its interval" in seen
   assert "divergence at onset 0.40 m / 0.10 mph, maximum over the window 6.80 m / 1.80 mph" in line and "headway 1.50 s" in line
   assert "baseline scene diverged, its maximum 46.0 m" in line and "plants apart by up to 46.4 m" in line
   assert "over the window frames before the scene bound" in line and "over the judged span" not in line
