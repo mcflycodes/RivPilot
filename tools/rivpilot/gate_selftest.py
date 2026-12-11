@@ -659,18 +659,25 @@ def run_control(root, workdir):
   return out
 
 
-def run_selftests(root, workdir):
+def run_selftests(root, workdir, shard=1, shard_count=1):
   """Returns (problems, summary) like the gates."""
   workdir = Path(workdir)
   workdir.mkdir(parents=True, exist_ok=True)
+  # Preserve global case indices and assign each case to exactly one shard.
+  cases = list(enumerate(CASES))[shard - 1::shard_count]
   with ThreadPoolExecutor(max_workers=6) as pool:
-    control = pool.submit(run_control, root, workdir)
-    results = list(pool.map(lambda ic: run_case(root, workdir, *ic), enumerate(CASES)))
-    control_problems = control.result()
+    control = pool.submit(run_control, root, workdir) if shard == 1 else None
+    results = list(pool.map(lambda ic: run_case(root, workdir, *ic), cases))
+    control_problems = control.result() if control else []
   problems = control_problems + [r for r in results if r]
   caught = sum(r is None for r in results)
-  control_state = "passes" if not control_problems else "FAILS"
-  return problems, f"{caught}/{len(CASES)} injected faults failed the gates as expected; unmodified copy {control_state}"
+  summary = f"{caught}/{len(cases)} injected faults failed the gates as expected"
+  if shard_count > 1:
+    summary += f" (shard {shard}/{shard_count}, {len(CASES)} total faults)"
+  if control:
+    control_state = "FAILS" if control_problems else "passes"
+    summary += f"; unmodified copy {control_state}"
+  return problems, summary
 
 
 if __name__ == "__main__":

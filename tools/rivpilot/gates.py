@@ -667,10 +667,13 @@ def print_inventory(root):
 def main():
   parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   parser.add_argument("--base", help="ref to diff against for ruff (default: merge-base with upstream/dev-a-src)")
-  parser.add_argument("--no-selftest", action="store_true", help="skip the gate self-tests")
-  parser.add_argument("--print-inventory", action="store_true", help="print what is collected now and exit")
-  parser.add_argument("--write-harness-manifest", action="store_true",
-                      help=f"rewrite {HARNESS_MANIFEST} from the current tree and exit (commit it with the harness change)")
+  mode = parser.add_mutually_exclusive_group()
+  mode.add_argument("--no-selftest", action="store_true", help="skip the gate self-tests")
+  mode.add_argument("--selftest-shard", nargs=2, type=int, metavar=("INDEX", "COUNT"),
+                    help="run only the given 1-based self-test shard (shard 1 also runs the unmodified-copy control)")
+  mode.add_argument("--print-inventory", action="store_true", help="print what is collected now and exit")
+  mode.add_argument("--write-harness-manifest", action="store_true",
+                    help=f"rewrite {HARNESS_MANIFEST} from the current tree and exit (commit it with the harness change)")
   args = parser.parse_args()
 
   import pytest
@@ -684,19 +687,25 @@ def main():
     print(f"{HARNESS_MANIFEST}: {len(items)} items")
     return
 
-  base = args.base or subprocess.run(["git", "merge-base", "HEAD", "upstream/dev-a-src"], cwd=ROOT,
-                                     capture_output=True, text=True).stdout.strip()
-  if not base:
-    sys.exit("no --base given and no merge-base with upstream/dev-a-src")
-
-  work = tempfile.mkdtemp(prefix="rivpilot-gates-")
-  gates = [("ruff", lambda: check_ruff(ROOT, base)),
-           ("harness", lambda: check_harness(ROOT)),
-           ("patches", lambda: check_patches(ROOT, Path(work, "patches"))),
-           ("upstream", lambda: check_upstream(ROOT, Path(work, "upstream")))]
+  shard, shard_count = args.selftest_shard or (1, 1)
   if not args.no_selftest:
-    from tools.rivpilot.gate_selftest import run_selftests
-    gates.append(("selftest", lambda: run_selftests(ROOT, Path(work, "selftest"))))
+    from tools.rivpilot.gate_selftest import CASES, run_selftests
+    if args.selftest_shard and not 1 <= shard <= shard_count <= len(CASES):
+      parser.error(f"--selftest-shard requires 1 <= INDEX <= COUNT <= {len(CASES)}")
+
+  gates = []
+  if not args.selftest_shard:
+    base = args.base or subprocess.run(["git", "merge-base", "HEAD", "upstream/dev-a-src"], cwd=ROOT,
+                                       capture_output=True, text=True).stdout.strip()
+    if not base:
+      sys.exit("no --base given and no merge-base with upstream/dev-a-src")
+    gates.extend([("ruff", lambda: check_ruff(ROOT, base)),
+                  ("harness", lambda: check_harness(ROOT)),
+                  ("patches", lambda: check_patches(ROOT, Path(work, "patches"))),
+                  ("upstream", lambda: check_upstream(ROOT, Path(work, "upstream")))])
+  work = tempfile.mkdtemp(prefix="rivpilot-gates-")
+  if not args.no_selftest:
+    gates.append(("selftest", lambda: run_selftests(ROOT, Path(work, "selftest"), shard, shard_count)))
   verdicts = {}
   for name, gate in gates:
     print(f"\n== gate: {name}", flush=True)

@@ -68,8 +68,11 @@ The full gate runs ruff on fork-changed Python files, verifies the harness manif
 runs every required patch case and inventoried upstream module, and injects faults to
 verify that incomplete or damaged test runs fail. `gate-inventory.json` records exact
 collected cases/modules and the narrowly expected upstream assertion failures. A skipped,
-missing, interrupted or newly failing required test is not a pass. `--no-selftest` is for
-local diagnosis only; CI and releases must run the full gate.
+missing, interrupted or newly failing required test is not a pass. The default command
+runs all five gates locally and for releases. CI runs ruff, harness, patches and upstream
+with `--no-selftest` alongside four `--selftest-shard INDEX COUNT` jobs. The first shard
+also runs the unmodified-copy control. The required `C8 gates` check passes only when
+every CI job in this matrix passes.
 
 The harness tripwire records files that shape test execution. After an intentional,
 reviewed harness change (including renamed imports), regenerate it and commit it with
