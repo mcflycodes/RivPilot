@@ -77,7 +77,7 @@ def test_manager_ticks_with_native_params(native_params, tmp_path, monkeypatch, 
   alerts, ticks = [], []
   monkeypatch.setattr(alertmanager, 'set_offroad_alert', lambda *args: alerts.append(args))
 
-  class StopLoop(Exception):
+  class StopLoop(BaseException):
     pass
 
   class State:

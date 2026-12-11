@@ -26,33 +26,74 @@ class Attempts:
     if not version:
       raise Unavailable('map_software_version_unknown')
     self.root, self.version = root, version
+    self.session = None
+    self.session_error = None
+    self.drive_observed = False
+    try:
+      self.session = load_state(root / 'park-session.json')
+      if self.session and (not isinstance(self.session.get('onroad'), bool) or not isinstance(self.session.get('id'), str)
+                           or not isinstance(self.session.get('version'), str) or not self.session['version']):
+        raise Unavailable('map_session_state_unavailable')
+    except Exception as exc:
+      self.session_error = exc
+
+  def block_unreadable(self, allowed) -> None:
+    # Repair only while parked. A versioned block survives restart but not an update.
+    self.root.mkdir(parents=True, exist_ok=True)
+    atomic_json(self.root / 'attempt.json', {'version': self.version, 'session': '', 'token': '',
+                'failures': MAX_FAILURES, 'status': 'map state unreadable'}, allowed)
+    state = {'version': self.version, 'id': uuid4().hex, 'onroad': False}
+    atomic_json(self.root / 'park-session.json', state, allowed)
+    self.session, self.session_error = state, None
+
+  def refund(self, token: str, status: str, allowed) -> None:
+    state = self.state()
+    if state.get('token') == token and state.get('status') == 'running':
+      state['failures'] = max(0, state['failures'] - 1)
+      state['status'] = status
+      atomic_json(self.root / 'attempt.json', state, allowed)
 
   def observe(self, *, offroad: bool, onroad: bool) -> str | None:
     if not offroad and not onroad:
       return None  # Unknown/stale state never creates a parked session.
+    if onroad and self.drive_observed:
+      return None  # No per-tick filesystem reads or repeated write attempts while driving.
+    self.drive_observed = onroad
+    if self.session_error is not None:
+      raise self.session_error
     path = self.root / 'park-session.json'
-    state = load_state(path)
-    if state and (not isinstance(state.get('onroad'), bool) or not isinstance(state.get('id'), str)):
-      raise Unavailable('map_session_state_unavailable')
+    state = dict(self.session or {})
     if not state or state.get('version') != self.version or (offroad and state['onroad']):
       state = {'version': self.version, 'id': uuid4().hex, 'onroad': onroad}
       self.root.mkdir(parents=True, exist_ok=True)
-      atomic_json(path, state, lambda: offroad or onroad)
+      self.save_session(path, state, lambda: offroad or onroad)
     elif onroad and not state['onroad']:
       # Only session bookkeeping is written onroad, from fresh started=True.
       # Persist before returning so a reboot in this drive cannot lose the transition.
       state['onroad'] = True
-      atomic_json(path, state, lambda: onroad)
+      self.save_session(path, state, lambda: onroad)
+    self.session = state
     session = state['id']
     if not isinstance(session, str):
       raise Unavailable('map_session_state_unavailable')
     return session if offroad else None
 
+  def save_session(self, path, state, allowed) -> None:
+    try:
+      atomic_json(path, state, allowed)
+    except Exception as exc:
+      self.session_error = exc
+      raise
+
   def state(self) -> dict:
     state = load_state(self.root / 'attempt.json')
     if set(state) == {'after'} and isinstance(state['after'], (int, float)):
       return {}  # Build 4's obsolete six-hour deadline does not block admission.
-    if not state or state.get('version') != self.version:
+    if not state:
+      return {}
+    if not isinstance(state.get('version'), str) or not state['version']:
+      raise Unavailable('map_attempt_state_unavailable')
+    if state['version'] != self.version:
       return {}
     if (type(state.get('failures')) is not int or not 0 <= state['failures'] <= MAX_FAILURES
         or not all(isinstance(state.get(k), str) for k in ('session', 'token', 'status'))):

@@ -124,8 +124,7 @@ def test_crash_before_worker_runs_cannot_retry_after_reboot(rig):
     def start(self):
       raise RuntimeError('simulated reboot')
   s = m.Supervisor(rig.root, factory=Crash, version='v1')
-  with pytest.raises(RuntimeError, match='simulated reboot'):
-    rig.tick(s)
+  rig.tick(s)
   rig.tick(rig.supervisor())
   assert not rig.calls
   assert p.read_json(rig.root / 'attempt.json')['failures'] == 1
@@ -148,11 +147,122 @@ def test_stale_worker_cannot_reset_new_attempt(rig):
   assert p.read_json(rig.root / 'attempt.json')['version'] == 'v2'
 
 
-def test_corrupt_session_state_fails_closed(rig):
-  (rig.root / 'park-session.json').write_text('not json')
-  with pytest.raises(p.Unavailable, match='map_attempt_state_unavailable'):
-    rig.tick(rig.supervisor())
+@pytest.mark.parametrize('filename', ['park-session.json', 'attempt.json'])
+@pytest.mark.parametrize('content', ['not json', '{"invalid":true}', '{"version":"v1","onroad":5,"failures":-1}'])
+@pytest.mark.parametrize('offroad', [True, False])
+def test_corrupt_state_never_escapes_and_update_clears_block(rig, filename, content, offroad):
+  (rig.root / filename).write_text(content)
+  s = rig.supervisor()
+  rig.tick(s, offroad=offroad, onroad=not offroad)
   assert not rig.calls
+  rig.tick(s)  # repair is only allowed parked
+  assert not rig.calls
+  state = p.read_json(rig.root / 'attempt.json')
+  assert state['failures'] == 3 and state['version'] == 'v1'
+  assert rig.alerts[-1][2] == 'map state unreadable'
+  rig.tick(rig.supervisor())
+  assert not rig.calls
+  rig.tick(rig.supervisor('v2'))
+  assert len(rig.calls) == 1
+
+
+@pytest.mark.parametrize('offroad', [True, False])
+@pytest.mark.parametrize('operation', ['read', 'write'])
+def test_state_oserror_never_escapes_or_starts_worker(rig, monkeypatch, offroad, operation):
+  from pathlib import Path
+  from tools.rivpilot.osm import attempts
+  def fail(*args, **kwargs):
+    raise OSError('unavailable disk')
+  if operation == 'read':
+    monkeypatch.setattr(Path, 'read_text', fail)
+  else:
+    monkeypatch.setattr(attempts, 'atomic_json', fail)
+  s = rig.supervisor()
+  for _ in range(3):
+    rig.tick(s, offroad=offroad, onroad=not offroad)
+  assert not rig.calls
+  if offroad:
+    assert rig.alerts[-1][2] == 'map state unreadable'
+
+
+@pytest.mark.parametrize('offroad', [True, False])
+@pytest.mark.parametrize('discovery', [False, True])
+def test_unknown_version_is_ineligible_without_crashing(rig, monkeypatch, offroad, discovery):
+  def fail():
+    raise RuntimeError('missing build stamp')
+  monkeypatch.setattr(m, 'installed_version', fail)
+  s = rig.supervisor(None if discovery else '')
+  rig.tick(s, offroad=offroad, onroad=not offroad)
+  assert not rig.calls
+  if offroad:
+    assert rig.alerts[-1][2] == 'map software version unknown'
+
+
+@pytest.mark.parametrize('write_fails', [False, True])
+def test_driving_session_bookkeeping_has_no_per_tick_io(rig, monkeypatch, write_fails):
+  from tools.rivpilot.osm import attempts
+  s = rig.supervisor()
+  rig.tick(s, connected=False)
+  writes = []
+  original = attempts.atomic_json
+  def write(*args):
+    writes.append(args[0])
+    if write_fails:
+      raise OSError('read-only disk')
+    return original(*args)
+  monkeypatch.setattr(attempts, 'atomic_json', write)
+  monkeypatch.setattr(attempts, 'load_state', lambda *_: pytest.fail('driving state read'))
+  for _ in range(10):
+    rig.tick(s, offroad=False, onroad=True)
+  assert writes == [rig.root / 'park-session.json']
+
+
+@pytest.mark.parametrize('reboot', [False, True])
+def test_ignition_refund_is_token_checked_and_not_persisted_onroad(rig, reboot):
+  class Running:
+    pid = 123
+    alive = True
+    def __init__(self, **kwargs):
+      pass
+    def start(self):
+      pass
+    def is_alive(self):
+      return self.alive
+    def kill(self):
+      self.alive = False
+    def join(self):
+      pass
+  s = m.Supervisor(rig.root, factory=Running, version='v1', kill_group=lambda *_: None)
+  rig.tick(s)
+  rig.tick(s, offroad=False, onroad=True)
+  assert p.read_json(rig.root / 'attempt.json')['failures'] == 1
+  if reboot:
+    s = rig.supervisor()
+  rig.tick(s, connected=False)
+  assert p.read_json(rig.root / 'attempt.json')['failures'] == int(reboot)
+  rig.tick(s, connected=False)
+  assert p.read_json(rig.root / 'attempt.json')['failures'] == int(reboot)
+
+
+def test_stale_refund_cannot_change_new_token(rig):
+  rig.tick(rig.supervisor())
+  old = p.read_json(rig.root / 'attempt.json')['token']
+  rig.tick(rig.supervisor('v2'))
+  before = p.read_json(rig.root / 'attempt.json')
+  Attempts(rig.root, 'v1').refund(old, 'ignition', lambda: True)
+  assert p.read_json(rig.root / 'attempt.json') == before
+
+
+def test_memory_floor_deferral_refunds_strike_but_consumes_park(rig, monkeypatch):
+  def defer(*args, **kwargs):
+    raise p.CompileDeferred('compile_memory_headroom')
+  monkeypatch.setattr(m, 'provision', defer)
+  s = rig.supervisor()
+  rig.tick(s)
+  state = p.read_json(rig.root / 'attempt.json')
+  assert state['failures'] == 0 and state['status'] == 'compile_memory_headroom'
+  rig.tick(rig.supervisor())
+  assert p.read_json(rig.root / 'attempt.json') == state
 
 
 @pytest.mark.parametrize('head,stamp,expected', [('a' * 40, 'b' * 40, 'a' * 40), ('', 'b' * 40, 'b' * 40), ('', '', None)])
@@ -165,3 +275,28 @@ def test_installed_version_uses_head_or_build_stamp(monkeypatch, head, stamp, ex
       m.installed_version()
   else:
     assert m.installed_version() == expected
+
+
+def test_main_loop_logs_map_error_and_continues(rig, monkeypatch):
+  from openpilot.cereal import messaging
+  class StopLoop(BaseException):
+    pass
+  calls, errors = [], []
+  class State:
+    def update(self, _):
+      calls.append(True)
+      if len(calls) == 3:
+        raise StopLoop
+    def __getitem__(self, _):
+      raise OSError('map input unavailable')
+  monkeypatch.setattr(m, 'ROOT', rig.root)
+  supervisor = rig.supervisor()
+  supervisor.permission.set()
+  monkeypatch.setattr(m, 'Supervisor', lambda _: supervisor)
+  monkeypatch.setattr(messaging, 'SubMaster', lambda _: State())
+  monkeypatch.setattr(m, 'log_map_error', lambda exc: errors.append(exc))
+  monkeypatch.setattr(m.time, 'sleep', lambda _: None)
+  with pytest.raises(StopLoop):
+    m.main()
+  assert len(errors) == 2 and len(calls) == 3
+  assert not supervisor.permission.is_set() and not rig.calls
