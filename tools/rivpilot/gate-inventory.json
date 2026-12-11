@@ -1801,7 +1801,8 @@
     "tools/rivpilot/tests/test_speed_guard.py::test_settled_braking_expires_across_clear_map_transition",
     "tools/rivpilot/tests/test_speed_guard_review.py::test_ambiguous_braking_is_refused_on_clear_map",
     "tools/rivpilot/tests/test_speed_guard_review.py::test_developing_stop_requires_continued_credible_backing[MapEvidence.CLEAR]",
-    "tools/rivpilot/tests/test_speed_guard_review.py::test_developing_stop_requires_continued_credible_backing[MapEvidence.UNKNOWN]"
+    "tools/rivpilot/tests/test_speed_guard_review.py::test_developing_stop_requires_continued_credible_backing[MapEvidence.UNKNOWN]",
+    "tools/rivpilot/tests/test_model_retained_slowdown.py::test_model_lead_backing_does_not_explain_a_lower_cruise_candidate"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

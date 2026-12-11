@@ -5,6 +5,14 @@ import pytest
 from . import host_env  # noqa: F401
 from .test_combined_r12 import ClosedLoop, arb
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed import speed_guard
+from openpilot.sunnypilot.selfdrive.controls.lib.tests.test_model_controls_speed import DeterministicMPC
+
+
+class LeadMPC(DeterministicMPC):
+  def update(self, model, radar, personality):
+    # A real solve refreshes its source every frame; the planner overwrites it
+    # after selection. Preserve lead-source presence throughout the regression.
+    self.source = DeterministicMPC.source
 
 
 @pytest.mark.parametrize('speed,gap,receding,brake', [
@@ -12,6 +20,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed import speed_gua
 ])
 def test_reported_clear_road_shapes_release_unbacked_model(monkeypatch, speed, gap, receding, brake):
   r = ClosedLoop(monkeypatch, arb.MapEvidence.CLEAR)
+  r.p.mpc = LeadMPC(1.)
   cs, md = r.source['carState'], r.source['modelV2']
   cs.vEgo, cs.vCruise = speed, 105.
   lead = r.source['radarState'].leadOne
@@ -74,6 +83,7 @@ def test_distant_receding_lead_does_not_hide_remaining_unexplained_brake(monkeyp
   # Unknown coverage still trusts the model. Presence in the MPC source must not
   # conceal that unexplained slowdown from the existing driver alert.
   r = ClosedLoop(monkeypatch, arb.MapEvidence.UNKNOWN)
+  r.p.mpc = LeadMPC(1.)
   md = r.source['modelV2']
   md.action.desiredAcceleration = -.2
   lead = r.source['radarState'].leadOne
@@ -86,9 +96,8 @@ def test_distant_receding_lead_does_not_hide_remaining_unexplained_brake(monkeyp
 
 @pytest.mark.parametrize('mpc', [-4., -2., -.4, 0., 1.])
 def test_expiring_model_cannot_raise_target_above_lead_mpc(monkeypatch, mpc):
-  from openpilot.sunnypilot.selfdrive.controls.lib.tests.test_model_controls_speed import DeterministicMPC
   r = ClosedLoop(monkeypatch, arb.MapEvidence.CLEAR)
-  r.p.mpc = DeterministicMPC(mpc)
+  r.p.mpc = LeadMPC(mpc)
   md = r.source['modelV2']
   md.action.desiredAcceleration = -.2
   lead = r.source['radarState'].leadOne
@@ -97,6 +106,8 @@ def test_expiring_model_cannot_raise_target_above_lead_mpc(monkeypatch, mpc):
   for _ in range(100):
     a, _, _, _ = r.advance()
     assert a <= max(mpc, -3.5) + 1e-7
+    if a < max(mpc, -3.5) - 1e-6:
+      assert speed_guard.Reason.LEAD_CONSTRAINT not in r.p.guard.reasons
 
 
 @pytest.mark.parametrize('highway', ['primary', 'motorway'])
@@ -112,3 +123,16 @@ def test_sustained_action_alone_cannot_readmit_on_clear_road(monkeypatch, highwa
   for _ in range(100):
     a, stop, authority, _ = r.advance()
     assert not authority and not stop and a >= 0.
+
+
+def test_model_lead_backing_does_not_explain_a_lower_cruise_candidate(monkeypatch):
+  r = ClosedLoop(monkeypatch, arb.MapEvidence.CLEAR)
+  r.p.mpc = LeadMPC(1.)
+  r.p.a_cruise = r.p.output_a_target = r.p.model_switch_prev_a = -1.
+  r.source['modelV2'].action.desiredAcceleration = -.2
+  lead = r.source['radarState'].leadOne
+  lead.present, lead.dRel, lead.vLead = True, 40., 21.
+  r.advance()
+  assert r.p.final_limiter.winner == 'cruise'
+  assert r.p.combined_speed.output.backing is arb.Backing.LEAD
+  assert speed_guard.Reason.LEAD_CONSTRAINT not in r.p.guard.reasons

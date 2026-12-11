@@ -206,7 +206,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.hold_stop = decision.hold_stop
     self.combined_speed.applied(self.model_controls_speed)
 
-  def _explain_and_guard(self, sm, reset_state: bool, base_target: float, candidates, winner: str, limiter: str, mpc_lead: bool,
+  def _explain_and_guard(self, sm, reset_state: bool, base_target: float, candidates, winner: str, limiter: str, winner_constrains: bool, mpc_lead: bool,
                          lead_guard: bool, curve_offset: float, turn_accel_limit: float) -> None:
     """device-patch speed-guard: publish why the final acceleration is what it is, and run the no-silent-slowdown guard
     on it. Runs after the final selection; the guard's `recover` is applied by the arbiter on the next frame."""
@@ -252,12 +252,16 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       lead_guard_remaining=float(self.combined_lead_guard_remaining), lead_brake_remaining=float(self.combined_lead_brake_remaining),
       recovering=bool(getattr(self, 'combined_recovering', False)), blending=bool(self.model_switch_blending),
       guard_recovery=bool(self.guard.recovery), a_final=float(self.output_a_target))
+    # Permission to use the model is not proof that its lead actually bounds the
+    # selected command. Preserve authority telemetry, qualify only the explanation.
+    guard_backing = (Backing.NONE if backing is Backing.LEAD and not (winner == final_limiter.MODEL and winner_constrains)
+                     else backing)
     self.guard = self.speed_guard.update(speed_guard.GuardInputs(
       long_active=not reset_state and bool(self.CP.openpilotLongitudinalControl), v_ego=float(cs.vEgo), a_ego=float(cs.aEgo),
       base_target=float(base_target), base_source=TARGET_SOURCE_NAMES.get(self.source, 'unknown'), base_is_curve_cap=self.source in CAP_SOURCES,
       base_is_limit_cap=self.source == TargetSource.speedLimitAssist,
       a_final=float(self.output_a_target),
-      model_in=bool(self.model_controls_speed), backing=backing, combined_active=bool(self.combined_active),
+      model_in=bool(self.model_controls_speed), backing=guard_backing, combined_active=bool(self.combined_active),
       mpc_lead=mpc_lead, lead_guard=lead_guard, lead_stopped_close=bool(inputs.lead_stopped_close) if inputs is not None else False,
       curve_offset=float(curve_offset), turn_accel_limit=turn_accel_limit, hold_stop=bool(self.hold_stop),
       go=bool(decision.go) if decision is not None else False, standstill=bool(cs.standstill),
@@ -467,6 +471,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       candidates.append((HOLD_STOP_ACCEL, LongitudinalPlanSource.e2e, True, final_limiter.HOLD_STOP))
 
     output_a_target, self.mpc.source, _, winner = min(candidates, key=lambda c: c[0])
+    winning_accel = output_a_target
     limiter = final_limiter.LIMIT_NONE  # device-patch speed-guard: what bounds the winner after the minimum
     if self.model_switch_blending and not self.model_controls_speed:
       # just switched off: the model's braking went away, so let the acceleration rise gradually. This only ever
@@ -494,14 +499,16 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
 
+    # A candidate does not explain a slower command imposed by a later limiter.
+    winner_constrains = max(winning_accel, ACCEL_MIN) <= self.output_a_target + 1e-6
     # device-patch speed-guard: explain the final acceleration and watch for a silent slowdown, after the selection
     self._explain_and_guard(sm, reset_state, v_cruise, [final_limiter.Candidate(kind, float(a), bool(stop)) for a, _, stop, kind in candidates],
-                            winner, limiter,
+                            winner, limiter, winner_constrains,
                             mpc_lead=(mpc_source in (LongitudinalPlanSource.lead0, LongitudinalPlanSource.lead1)
-                                      and winner == final_limiter.MPC and output_a_target_mpc < self.a_cruise
+                                      and winner == final_limiter.MPC and winner_constrains and output_a_target_mpc < self.a_cruise
                                       and bool(getattr(sm['radarState'], 'leadOne' if mpc_source == LongitudinalPlanSource.lead0
                                                        else 'leadTwo').present)),
-                            lead_guard=winner in (final_limiter.LEAD_GUARD, final_limiter.LEAD_BRAKE),
+                            lead_guard=winner_constrains and winner in (final_limiter.LEAD_GUARD, final_limiter.LEAD_BRAKE),
                             curve_offset=float(curve_offset), turn_accel_limit=turn_accel_limit)
 
   def publish(self, sm, pm):
