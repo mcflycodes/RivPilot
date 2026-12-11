@@ -22,7 +22,9 @@ A firm model brake with a radar-confirmed lead still protects smaller positive
 closure through the independent transient brake guard, without latching authority.
 Hard requests, mapped controls, strict stops and the existing bounded developing-stop
 classification remain protected. A developing forecast alone loses corroboration
-after its ten-second horizon. Unknown map coverage retains conservative admission.
+after its ten-second horizon. Unknown/excluded coverage retains conservative admission
+and blocks ordinary reset while a lead is present. Presence under uncertain coverage
+is a reset veto, not corroboration or a `leadConstraint` explanation.
 
 The independent lead MPC, curve governor and held-stop candidates still participate
 in the final minimum. `leadConstraint` identifies a winning lead candidate or

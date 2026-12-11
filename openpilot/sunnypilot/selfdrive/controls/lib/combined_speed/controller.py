@@ -247,10 +247,11 @@ def arbiter_inputs(sm, long_active: bool, fcw: bool, evidence: Evidence, model_v
   target = nonmodel_target if nonmodel_target is not None else float(getattr(cs, 'vCruise', 0.)) / 3.6
   try:
     lead_reason = lead_is_reason(sm['radarState'], v_ego, target, float(v[-1]) if plan_valid else v_ego)
+    lead_present = any(lead.present for lead in (sm['radarState'].leadOne, sm['radarState'].leadTwo))
   except KeyError:
-    lead_reason = False
+    lead_reason = lead_present = False
   return ArbiterInputs(nonmodel_target=target, plan_tail_min=min(tail) if tail else 0., plan_tail_max=max(tail) if tail else 0.,
-                       lead_reason=lead_reason,
+                       lead_reason=lead_reason, lead_present=lead_present,
                        junction_clear=(getattr(evidence, "junction_clear", False) and evidence.highway in {"primary", "trunk", "secondary"}
                                        and evidence.horizon_m >= stopping_horizon_m(v_ego)),
                        v_ego=v_ego, long_active=long_active, model_accel=accel, model_should_stop=bool(md.action.shouldStop),

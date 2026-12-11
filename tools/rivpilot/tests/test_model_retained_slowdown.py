@@ -136,3 +136,21 @@ def test_model_lead_backing_does_not_explain_a_lower_cruise_candidate(monkeypatc
   assert r.p.final_limiter.winner == 'cruise'
   assert r.p.combined_speed.output.backing is arb.Backing.LEAD
   assert speed_guard.Reason.LEAD_CONSTRAINT not in r.p.guard.reasons
+
+
+@pytest.mark.parametrize('coverage', [arb.MapEvidence.UNKNOWN, arb.MapEvidence.EXCLUDED, arb.MapEvidence.CLEAR])
+def test_uncertain_coverage_lead_presence_blocks_reset_not_explanation(monkeypatch, coverage):
+  r = ClosedLoop(monkeypatch, coverage)
+  r.p.mpc = LeadMPC(1.)
+  md, lead = r.source['modelV2'], r.source['radarState'].leadOne
+  md.action.desiredAcceleration = -.04
+  md.velocity.x = np.full(33, 20.).tolist()
+  lead.present, lead.dRel, lead.vLead = True, 65., 20.4
+  r.p.combined_speed.arbiter.model_controls_speed = True
+  for frame in range(100):
+    _, _, authority, _ = r.advance()
+    assert speed_guard.Reason.LEAD_CONSTRAINT not in r.p.guard.reasons
+    if coverage is not arb.MapEvidence.CLEAR:
+      assert authority
+    elif frame >= arb.CLEAR_DROP_FRAMES - 1:
+      assert not authority

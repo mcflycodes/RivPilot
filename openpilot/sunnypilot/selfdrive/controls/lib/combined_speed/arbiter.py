@@ -162,6 +162,7 @@ class ArbiterInputs:
   plan_tail_min: float = 0.
   plan_tail_max: float = 0.
   lead_reason: bool = False
+  lead_present: bool = False  # uncertainty blocks ordinary reset outside positively clear coverage
   plan_settled: bool = False  # demonstrably settles at a lower positive speed, computed from the whole plan tail
   plan_v_start: float = 0.0  # model-relative speed baseline; vEgo and model velocity can be biased
   plan_v_end: float = 0.0
@@ -302,6 +303,7 @@ def reset_evidence(inputs: ArbiterInputs) -> bool:
           and inputs.plan_v_min >= inputs.plan_v_start - dip
           and (inputs.motorway or inputs.plan_tail_max <= inputs.plan_v_start + tolerance)
           and not inputs.lead_reason and inputs.map_evidence is not MapEvidence.CONTROL_AHEAD
+          and not (inputs.lead_present and inputs.map_evidence in (MapEvidence.UNKNOWN, MapEvidence.EXCLUDED))
           and inputs.plan_tail_min >= inputs.plan_v_start - tolerance
           and abs(inputs.plan_end_accel) <= .1 and inputs.plan_tail_max - inputs.plan_tail_min <= .25)
 
