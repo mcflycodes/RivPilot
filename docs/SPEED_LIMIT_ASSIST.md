@@ -1,0 +1,248 @@
+# Speed Limit Assist on Rivian
+
+**Driver assistance only. Watch the actual road signs and vehicle behavior. Be ready
+to brake or take over. Fresh map data can still contain an incorrect speed limit.**
+
+RivPilot enables automatic Speed Limit Assist (SLA) in the supported Rivian control
+configuration. Build 4 treats the driver's selected cruise speed as a ceiling:
+
+- Qualified limit: `min(selection, limit + offset, vehicle ceiling)`.
+- No limit known: use the selection.
+- Data loss: retain the limit-derived target, capped by the current selection at use time.
+- Forced slowdown, lead braking, stops and curve constraints still win.
+
+The +/− buttons and Resume change the ceiling without disabling Assist. To drive
+above the limit plus offset, disable Assist or use the accelerator. A target is not
+a guarantee of actual vehicle speed.
+
+## Settings
+
+While parked, use the settings surface for your device:
+
+| Device | Where to change mode and offset |
+| --- | --- |
+| comma four (mici UI) | Use sunnylink's **Cruise → Speed Limits → Speed Limit Settings**. This UI has no on-device SLA mode or offset panel. |
+| comma 3X (tici UI) | On the device, open **Cruise → Speed Limit**. The same sunnylink settings also work. |
+
+For sunnylink, the device must be awake, online, running this version of RivPilot,
+and connected to your sunnylink account. In **Speed Limit Assist Mode** (`SpeedLimitMode`),
+select **Assist**. Set **Speed Limit Offset Type** (`SpeedLimitOffsetType`) to
+**Percentage**, then **Speed Limit Offset Value** (`SpeedLimitValueOffset`) to **15**.
+On the tici panel, select **Assist**, choose **%** under **Speed Limit Offset**, and
+set the offset value to **15**. The local tici panel does not require sunnylink or internet.
+Assist requires longitudinal control or Intelligent Cruise Button Management (ICBM).
+
+The sunnylink website only allows changing the mode, source (`SpeedLimitPolicy`),
+offset type and offset value while parked (the device reports offroad). The website
+enforces this restriction using the device-provided schema; the device's remote
+settings API does not enforce it. The device's own tici Speed Limit panel has no
+parked gate. Always park before changing these settings on either surface.
+
+This is the configuration covered by this fork's tests. The target is the minimum of the selection, accepted limit × 1.15, and car/model ceiling below.
+Other offsets are configurable. The shipped parameter defaults are Information mode,
+offset Off and value 0; the tests do not change those defaults.
+
+To disable automatic speed changes, choose **Warning** or **Off** in the same Speed Limit
+mode control. Warning retains limit information/warnings; Off disables the speed-limit
+feature. Do not operate settings while driving. Changing modes is not a substitute for
+immediate driver intervention when behavior is wrong.
+
+## Safety boundary and supported configuration
+
+RivPilot automatic following is limited to Rivian with openpilot longitudinal control,
+PCM cruise and PCM cruise-speed handling. Other configurations retain upstream confirmation
+behavior; they do not receive RivPilot's automatic confirmation or raising cruise source.
+The final Assist target cannot exceed the lower of Rivian's 85 mph maximum and
+openpilot's V_CRUISE_MAX (145 km/h). The configured offset is bounded to −30 through +30 (percent or
+display-speed units, depending on offset type); invalid settings use bounded defaults.
+The offset target is floored at the lower of the raw sign and 8.33 m/s, so an offset
+cannot command a stop or lower an already-low sign further.
+
+Warning/Off still run the resolver for display data. Inputs and runtime params are validated
+in those modes too. Resolver/Assist exceptions are logged and contained inside the planner;
+Assist becomes inactive and the fallback is the driver's selection or lower. Map bridge
+exceptions invalidate the message and reset freshness observation, then retry on a later
+tick. A failed invalidation send is contained too; consumer expiry still applies. Repeated
+tracebacks are limited to once every 30 seconds per subsystem context and exception type;
+failure containment runs on every frame. During loss, assist.vTarget reports the effective
+retained/selection target, rather than a maximum-speed placeholder.
+mapd_manager remains subject to process-health monitoring: genuine process death is not ignored.
+
+## Freshness, loss and driver controls
+
+The source, sign and offset target must agree continuously for two seconds before
+application. A sign, source or offset change restarts qualification in either direction.
+The previous qualified limit remains for a fixed two-second grace after its last
+qualified observation. Flickering returns cannot renew that deadline. After grace,
+the last authorized target persists, capped by the selection, until a qualified map
+limit replaces it or Assist is disabled or longitudinal control disengages.
+
+The retained cap is independent of selection: raising selection during loss may
+restore speed up to that cap, never above it. Stalk-bound frames remain attributed
+to cruise; SLA owns a frame only when its limit-derived cap binds or ties cruise.
+
+No button gesture clears the cap. Selection changes apply immediately, including
+Resume and delayed button echoes. Re-engagement uses the selection until a current
+candidate qualifies; observation can continue while disengaged. An already-qualified
+cap applies on the very first Resume frame, without the disabled-state guard delay. Car-sourced limits
+can only tighten the previously authorized target, since current CAN reception does
+not establish a fresh sign observation.
+
+A contained resolver/Assist fault also retains the previous target capped by the
+selection. It requires fresh qualification before map authority returns. A sustained
+loss produces one four-second notification and an optional single chime per episode.
+The comma-four HUD persistently shows the effective Assist target and qualified sign;
+HELD and STALE remain visible throughout grace or retention. With no qualified sign,
+it shows NO LIMIT. A zero or invalid target hides the target box. The display uses the planner's qualified data, not a new candidate.
+
+Lower signs are anticipated using stopping distance to the offset target, plus the
+two-second qualification distance, including when the current sign is unknown and
+the upcoming sign is below ego speed. SLA acceleration feedforward is used only
+while adapting to a positive target at a positive, fresh distance, bounded at
+−1.2 m/s². Grace, loss, and zero-distance signs preserve incoming acceleration.
+Higher signs are never applied early. These inputs
+remain subordinate to other planner braking and stop constraints.
+
+The producer's solution window is 2.5 seconds. The planner requires receipt within
+1.5 seconds and GPS within 3 seconds, without extending the producer's expiry.
+The maximum originating solution age authorizing a new target is 4.5 seconds including
+grace; unchanged target retention can persist longer. The shared monotonic clock is
+required, so replay across boots must translate timestamps. Map freshness does not
+establish when a road sign was surveyed.
+
+## Evidence in this tree
+
+- [Rivian eligibility](../openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/helpers.py)
+  and [Assist state machine](../openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_assist.py).
+- [FreshLimit](../openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/limit_freshness.py),
+  [producer freshness](../openpilot/sunnypilot/mapd/live_map_data/solution_freshness.py)
+  and [planner integration](../openpilot/sunnypilot/selfdrive/controls/lib/longitudinal_planner.py).
+- [Offset calculation](../openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_resolver.py),
+  [UI controls](../openpilot/selfdrive/ui/sunnypilot/layouts/settings/cruise_sub_layouts/speed_limit_settings.py)
+  and [parameter defaults](../openpilot/common/params_keys.h).
+- [sunnylink settings schema source](../openpilot/sunnypilot/sunnylink/settings_ui_src/pages/cruise.yaml)
+  and [mici settings menu](../openpilot/selfdrive/ui/sunnypilot/mici/layouts/settings.py).
+- [Settings eligibility tests](../tools/rivpilot/tests/test_sla_settings.py) cover Rivian,
+  other brands, control capabilities and the Tesla release restriction.
+- [Behavior tests](../tools/rivpilot/tests/test_sla.py) and
+  [independent acceptance oracle](../tools/rivpilot/tests/test_sla_oracle.py).
+
+## Shadow telemetry (version 2)
+
+Every planner frame records `longitudinalPlanSP.speedLimit.assist.shadow` in every mode,
+including off, Info and Warning. This is an independent, always-Assist counterfactual from
+process start: its state survives real mode changes, while disengagement and driver intent
+follow the C8 rules. It uses read-only settings (only the hypothetical mode is forced), its
+own state/events, the resolver outputs and the live decision's exact monotonic timestamps.
+It never supplies a control target, changes params, or adds real driver alerts.
+
+`slaTarget` is the hypothetical C8 cruise source after hold, grace, selection ceiling, loss-cap,
+forced-zero and ceiling rules. `vTarget` also applies the existing independent speed-controller
+minimum, using their outputs from this frame. MPC lead constraints still operate downstream;
+these fields are not a predicted trajectory or a promise of acceleration. In non-Assist
+modes the actual SLA cruise input remains the selection (or forced zero); independent lowering
+controllers continue to work exactly as before. Compare this field with the actual plan when
+reviewing Warning-mode drives.
+
+The existing Assist fields @0–@4 retain their ordinals. `shadow @5 :ShadowDecision` is appended.
+The new nested struct has the following ordinals (speeds in m/s, durations in seconds):
+
+| Field | Ordinal | Meaning |
+|---|---:|---|
+| version | 0 | Contract version; 0 means absent in older logs, 1 is the old follow-above-set contract; 2 is the build-4 ceiling contract. |
+| valid | 1 | Computation succeeded; interpret targets only when true. |
+| supported | 2 | Tested Rivian C8 configuration; false reports the selection without simulating unsupported behavior. |
+| vTarget | 3 | Hypothetical planner cruise input with Assist, after the independent lowering sources. |
+| fresh | 4 | Resolver candidate's envelope is usable now; qualification additionally requires the hold. |
+| solutionExpiryMonoTime | 5 | Last received map producer expiry in monotonic nanoseconds; 0 if unavailable. May already be expired. |
+| graceDeadlineMonoTime | 6 | Fixed applied-limit grace deadline in monotonic nanoseconds; 0 outside grace. |
+| mayRaise | 7 | Applied map-source provenance; selection always caps the target; grace cannot raise the retained limit-derived cap. |
+| appliedLimit | 8 | Currently applied raw limit; 0 after grace expires or while none is applied. |
+| appliedSource | 9 | Existing Source enum: none=0, car=1, map=2. |
+| lossGrace | 10 | An applied limit is being retained within its fixed grace. |
+| lossCap | 11 | Legacy name: no applied limit remains, but a retained target hold exists. |
+| cappedValue | 12 | Legacy name: last authorized target in m/s; vTarget additionally applies the current selection ceiling. |
+| manualLock | 13 | Legacy field, always false under build 4. |
+| intent | 14 | none=0; build-4 engagementCeiling=5, resumeCeiling=6, selectionCeiling=7; old ordinals remain reserved. |
+| candidateLimit | 15 | Current candidate's raw limit, 0 without a candidate. |
+| candidateSource | 16 | Candidate's Source enum. |
+| holdProgress | 17 | Continuous candidate time, clamped to [0, 2]. |
+| fault | 18 | Internal telemetry or contained C8 input/decision fault; valid is false. |
+| state | 19 | Hypothetical AssistState, using the existing enum. |
+| slaTarget | 20 | C8 cruise source before independent lowering controllers, including driver priority and the ceiling. |
+| faultReason | 21 | Desynchronization cause: none=0, realC8=1, shadowC8=2, computation=3, resyncing=4. |
+
+For unsupported configurations, only version, valid, supported, vTarget and slaTarget are populated;
+other fields use schema defaults. A computation or publication error emits version=2,
+valid=false and fault=true where the writer remains usable. The rest of the plan and its
+control target are preserved. Errors are rate-limited in logs. After a real C8 fault, a contained shadow C8 fault, or an unexpected computation failure,
+observational history remains invalid until a healthy disengaged frame rebuilds the observer,
+then stays invalid with reason `resyncing` until its own map hold completes and Assist is active. A real fault resets
+qualification even in Warning mode; matching targets later does not prove equal timers or
+manual locks. The original fault reason stays latched until that rebuild, then changes to
+`resyncing`. A missed frame could
+also have contained a driver action. The real candidate hold survives disengagement; rebuilding
+the observer loses that history, so disengagement alone does not establish convergence.
+Recovery requires a positive cruise selection and a qualified active map limit, which replaces
+the retained target. A car limit only tightens a potentially earlier cap and cannot establish
+convergence by itself. A ceiling change during resynchronization does not discard qualified map history. A publication-only failure leaves its
+completed decision history intact. A contained C8 failure may retain its own safe
+cap, but consumers must disregard its shadow target while valid=false.
+
+Older readers ignore the appended field. New readers see version=0/valid=false for old logs;
+zero must never be interpreted as a recorded zero-speed command without checking validity.
+
+Build-4 Assist publication appends `effectiveTargetValid @7`, `appliedLimit @8` and
+`stale @9`; earlier ordinals are unchanged. The HUD checks validity and message liveness.
+Shadow intent adds engagementCeiling=5, resumeCeiling=6 and selectionCeiling=7;
+legacy intent ordinals remain readable. `manualLock` is false under build 4.
+
+## Build 4 defaults and camera signs
+
+For validated Rivian openpilot longitudinal control, build 4 initializes Speed Limit
+Assist and Combined speed ON, Legacy OFF, and the limit-loss chime ON. New offset
+settings are None / 0. The control source remains map-only on Rivian.
+
+| Setting | First eligible startup, version below 4 | Version 4 or later |
+| --- | --- | --- |
+| Speed Limit mode | Assist | Preserve |
+| Combined speed | On | Preserve |
+| Legacy | Off | Preserve |
+| Limit-loss chime | On | Preserve |
+| Offset type and value | Preserve; absent = None / 0 | Preserve |
+| Source policy | Preserve; absent = Map Only | Preserve |
+| Every other setting | Preserve | Preserve |
+| Non-Rivian | Version marker only | Preserve |
+
+Migration runs only at manager startup with an offroad state, before managed
+processes start. It uses persisted validated vehicle parameters. With no known
+vehicle, or with unvalidated longitudinal control, initialization waits for an
+eligible offroad startup. An onroad manager restart defers migration. All changes
+and the version marker commit together; preparation errors leave settings untouched
+and are logged. Once version 4 is recorded, rebooting or updating never resets
+these choices. Existing source preferences are retained, but Rivian's resolver
+continues to enforce map-only control.
+
+In either UI, **Speed Limit Assist → Off** removes the limit cap. **Combined speed →
+Off** restores ordinary Autospeed with Legacy off; it does not switch Legacy on.
+Legacy remains its own explicit choice. Change these settings while parked.
+
+The smaller **camera** sign shows the Rivian camera reading beside the map limit.
+It disappears on invalid/unknown values, checksum or counter errors, missing unit
+information, or more than two seconds without a frame. It is display-only and does
+not change the map sign or any control target. Camera readings can persist past a
+zone boundary or be wrong; disappearance does not mean a restriction ended.
+
+`carStateSP` logs the camera limit, an instantaneous hypothetical cap using the
+selected speed and configured offset, and camera-minus-map disagreement with a
+separate map-valid flag. This shadow cap is not a qualified SLA target and is never
+fed to the resolver, planner, combined-speed arbiter or speed guard.
+
+The defaults version marker is included in settings backups. Restoring a build-4
+backup preserves deliberate Assist/Combined Off choices without re-migrating them.
+A build-3 backup without the marker does not remove version 4 from an already
+migrated device. Migration remains startup-only.
+
+After installation, check the mici camera sign placement (HUD x + 205) on the
+parked device for readability beside the map limit. This placement has not been
+validated on-device; the tici sign behavior is unchanged.
