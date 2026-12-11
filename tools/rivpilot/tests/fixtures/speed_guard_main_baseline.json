@@ -1,0 +1,30 @@
+{
+  "revision": "7b736189099c68f1f952817018cb26877c117e50",
+  "frames": 1280,
+  "first": {
+    "t": 0.0,
+    "mph": 61.9,
+    "a": -0.1283333140327817,
+    "model": true,
+    "stop": false,
+    "alert": false
+  },
+  "last": {
+    "t": 63.95,
+    "mph": 48.23175501230636,
+    "a": -0.09500001954117397,
+    "model": true,
+    "stop": false,
+    "alert": false
+  },
+  "model_frames": 1280,
+  "stop_frames": 0,
+  "first_alert_s": null,
+  "message_bytes": 384,
+  "bytes_per_second_20hz": 7680,
+  "update_us_median": 145.8285,
+  "update_us_p95": 155.4366,
+  "publish_serialize_us_median": 21.346,
+  "publish_serialize_us_p95": 27.075,
+  "scenario": "synthetic UNKNOWN-map, 80 mph selected, 61.9 mph initial, -0.13 model action, 64 seconds"
+}
