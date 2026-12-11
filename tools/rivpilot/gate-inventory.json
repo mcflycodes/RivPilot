@@ -1652,6 +1652,8 @@
     "tools/rivpilot/tests/test_planner_oracle.py::test_every_participant_of_an_encounter_is_followed_over_its_own_interval",
     "tools/rivpilot/tests/test_planner_oracle.py::test_candidate_hazards_during_baseline_dropouts_are_never_discarded",
     "tools/rivpilot/tests/test_planner_oracle.py::test_sparse_baseline_evidence_is_a_same_input_diagnostic_never_acceptance",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_unresolved_candidate_observations_block_and_hazards_fail",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_an_identity_less_blip_is_exempt_only_as_a_covered_tracks_own_reading",
     "tools/rivpilot/tests/test_planner_oracle.py::test_long_control_command_can_differ_from_the_published_a_target",
     "tools/rivpilot/tests/test_planner_oracle.py::test_report_tracking_stretches_come_from_the_frames",
     "tools/rivpilot/tests/test_planner_oracle.py::test_metrics_on_rows_alone",

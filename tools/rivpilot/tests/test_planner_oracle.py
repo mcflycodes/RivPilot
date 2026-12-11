@@ -536,7 +536,8 @@ def test_every_participant_of_an_encounter_is_followed_over_its_own_interval():
   track, blip = cycle["deltas"][0]["participants"]
   assert track["candidate"]["unpaired_ambiguous_frames"] == 1 and track["candidate"]["unpaired_observed_frames"] == 0
   assert track["baseline_evidence"]["adequate"]
-  assert cycle["status"] == om.INCONCLUSIVE and "no evidence for" not in cycle["deltas"][0]["result"]
+  assert cycle["status"] == om.INCONCLUSIVE and "is observed on" not in cycle["deltas"][0]["result"]
+  assert "an unidentified lead stands on 1 frames of the interval of the baseline's radar track `id 7`" in cycle["deltas"][0]["result"]
   assert blip["baseline_evidence"] == {"adequate": False, "observed_frames": 1, "interval_frames": 1, "longest_gap_s": 0., "tail_observed": 1,
                                        "tail_expected": 21}
   assert "radar track `lead` is inadequate for acceptance: observed on 1 of 1 frames" in cycle["deltas"][0]["result"]
@@ -1597,6 +1598,7 @@ def test_candidate_hazards_during_baseline_dropouts_are_never_discarded():
     p = seen["deltas"][0]["participants"][0]
     assert p["gap_worse"] and p["candidate"]["min_gap_m"] == pytest.approx(5.) and p["candidate"]["unpaired_observed_frames"] == 8
     assert p["candidate"]["unpaired_min_gap_m"] == pytest.approx(5.) and "gap worse (id 7)" in seen["deltas"][0]["result"]
+    assert seen["deltas"][0]["candidate_only"]["observations"] == 0  # attributed to track 7, reported through it
     assert "8 frames of its interval the baseline has no evidence for" in seen["deltas"][0]["coverage"]
     # the same frames observed at the undisturbed range: nothing to compare them with, and the baseline's own gap is over the tolerated run
     plain = om.compute(shape(_two_lead_rows()), baseline=base, run=run)["lead"]
@@ -1646,3 +1648,122 @@ def test_sparse_baseline_evidence_is_a_same_input_diagnostic_never_acceptance():
   assert m["lead"]["status"] == om.INCONCLUSIVE and m["acceptance"]["overall"] != om.PASS, m["acceptance"]
   assert all(d["participants"] and all(p["baseline_evidence"]["adequate"] is False for p in d["participants"]) for d in m["lead"]["deltas"])
   assert m["lead"]["deltas"][0]["candidate"]["scene"] == "valid"
+
+
+
+def test_unresolved_candidate_observations_block_and_hazards_fail():
+  """Round 9: the baseline's radar track 7 drops for one frame (otherwise complete, tail observed). This run's unresolved
+  observation on that frame, an unidentified lead or a conflicting duplicate of track 7, leaves the encounter INCONCLUSIVE;
+  when it is a hazard it establishes a FAIL, in open and closed loop, and the aggregate fails on a complete fixture."""
+  for mode, shape in (("open", lambda rows: rows), ("closed", _closed)):
+    run = {"route": "rows", "mode": mode, "segments": [0]}
+    def dropped(shape=shape):
+      rows = shape(_two_lead_rows())
+      for r in rows:
+        if abs(float(r["t"]) - 7.) < 1e-6:
+          r["lead"] = "False"
+      return rows
+    base = om.compute(dropped(), run=run)
+    bp = base["lead"]["per_episode"][0]["participants"][0]
+    assert len(bp["observed"]) == 199 and om.baseline_evidence_adequacy(bp)["adequate"]
+    assert om.compute(dropped(), baseline=base, run=run)["lead"]["status"] == om.PASS
+    # an unidentified lead at 5 m, stationary, on the dropped frame: a hazard with no baseline correspondence
+    anon = shape(_two_lead_rows())
+    for r in anon:
+      if abs(float(r["t"]) - 7.) < 1e-6:
+        r["lead_id"], r["lead_d"], r["lead_v"] = -1, 5., 0.
+    seen = om.compute(anon, baseline=base, run=run)["lead"]
+    assert seen["status"] == om.FAIL and seen["gap_worse"] == 1, (mode, seen["deltas"][0]["result"])
+    d = seen["deltas"][0]
+    assert "gap worse (observation without baseline correspondence)" in d["result"]
+    assert d["candidate_only"] == {"frames": 1, "observations": 1, "anonymous": 1, "min_gap_m": 5., "t_min_gap": pytest.approx(7.),
+                                   "min_ttc_s": pytest.approx(0.19, abs=0.01)}
+    assert d["participants"][0]["candidate"]["unpaired_ambiguous_frames"] == 1
+    # the same unidentified lead at the undisturbed range: nothing to compare, identity not settled, INCONCLUSIVE
+    plain = shape(_two_lead_rows())
+    for r in plain:
+      if abs(float(r["t"]) - 7.) < 1e-6:
+        r["lead_id"] = -1
+    unresolved = om.compute(plain, baseline=base, run=run)["lead"]
+    assert unresolved["status"] == om.INCONCLUSIVE and unresolved["matched"] == 0 and unresolved["gap_worse"] == 0
+    assert "an unidentified lead stands on 1 frames" in unresolved["deltas"][0]["result"]
+    assert "1 closing observations of this run on 1 judged frames have no baseline correspondence (1 without identity" in unresolved["deltas"][0]["result"]
+    # track 7 in both slots on the dropped frame with disagreeing range: ambiguous, INCONCLUSIVE; a 5 m duplicate is a hazard: FAIL
+    for other_gap, expected in ((72., om.INCONCLUSIVE), (5., om.FAIL)):
+      dup = shape(_two_lead_rows())
+      for r in dup:
+        if abs(float(r["t"]) - 7.) < 1e-6:
+          r["lead2"], r["lead2_d"], r["lead2_v"], r["lead2_id"] = "True", other_gap, (float(r["lead_v"]) if other_gap > 10. else 0.), 7
+      conflict = om.compute(dup, baseline=base, run=run)["lead"]
+      assert conflict["status"] == expected, (mode, other_gap, conflict["deltas"][0]["result"])
+      assert conflict["deltas"][0]["participants"][0]["candidate"]["unpaired_ambiguous_frames"] == 1
+      assert conflict["deltas"][0]["candidate_only"]["observations"] == 2 and conflict["deltas"][0]["candidate_only"]["anonymous"] == 0
+  # the aggregate on a complete closed-loop fixture: the hazard on the dropped frame fails overall
+  closed = {**_good_run(), "mode": "closed", "counterfactual": {}}
+  rows = _full_rows()
+  for r in rows:
+    if abs(float(r["t"]) - 7.) < 1e-6:
+      r["lead"] = "False"
+  base_closed = om.compute(rows, run=closed)
+  hazard = _full_rows()
+  for r in hazard:
+    if abs(float(r["t"]) - 7.) < 1e-6:
+      r["lead_d"], r["lead_v"] = 5., 0.
+  m = om.compute(hazard, baseline=base_closed, run={**closed, "overrides": {"RivPilotCombinedSpeed": "1"}})
+  assert m["lead"]["status"] == om.FAIL and m["acceptance"]["overall"] == om.FAIL, m["acceptance"]
+  assert m["lead"]["deltas"][0]["candidate_only"]["min_gap_m"] == 5.
+  # and the identical fixture passes (the one-cycle dropout splits the slot run; both halves are adequate)
+  assert om.compute(_full_rows_dropped(), baseline=base_closed, run={**closed, "overrides": {"RivPilotCombinedSpeed": "1"}})["acceptance"]["overall"] == om.PASS
+  # the evaluation record states the working-tree state the evaluator ran from
+  rec = om.evaluation_record(None)
+  assert "checkout_clean" in rec and isinstance(rec["dirty"], list)
+
+
+def _full_rows_dropped() -> list[dict]:
+  rows = _full_rows()
+  for r in rows:
+    if abs(float(r["t"]) - 7.) < 1e-6:
+      r["lead"] = "False"
+  return rows
+
+
+def test_an_identity_less_blip_is_exempt_only_as_a_covered_tracks_own_reading():
+  """Round 9: an identity-less participant too short for its closest-approach tail blocks acceptance, unless it is positively
+  shown to be an adequately covered radar track's own reading: the track observed on every frame of the blip with agreeing
+  range and closure in the baseline and in this run, and on the blip's whole tail. Its observations still take part in the
+  regression checks."""
+  def rows(offset: float = 0.2, blip_gap: float | None = None) -> list[dict]:
+    rows = om.synthetic_rows(seconds=20., contract_mph=60., speed_mph=[(0., 60.)])
+    for r in rows:
+      t = float(r["t"])
+      if 5. <= t < 15.:
+        r["lead"], r["lead_d"], r["lead_v"], r["lead_id"] = "True", 80. - 5. * (t - 5.), 50. / om.MPH, 7
+      if 12. <= t < 12.15:
+        r["lead2"], r["lead2_d"], r["lead2_v"], r["lead2_id"] = "True", (blip_gap if blip_gap is not None else 80. - 5. * (t - 5.) + offset), 50. / om.MPH, -1
+      if t >= 6.:
+        r["a_target"] = -0.8
+    return rows
+  for mode, shape in (("open", lambda rows: rows), ("closed", _closed)):
+    run = {"route": "rows", "mode": mode, "segments": [0]}
+    base = om.compute(shape(rows()), run=run)
+    assert [p["key"] for p in base["lead"]["per_episode"][0]["participants"]] == ["id:7", "slot:lead2"]
+    same = om.compute(shape(rows()), baseline=base, run=run)["lead"]
+    track, blip = same["deltas"][0]["participants"]
+    assert same["status"] == om.PASS and blip["duplicate_of"] == "id 7" and blip["baseline_evidence"]["adequate"] is False, same["deltas"][0]["result"]
+    assert track["duplicate_of"] is None and same["deltas"][0]["candidate_only"]["observations"] == 0
+    # the blip's reading 8 m off the track: not shown to be its reading, stays blocking
+    far_base = om.compute(shape(rows(offset=8.)), run=run)
+    far = om.compute(shape(rows(offset=8.)), baseline=far_base, run=run)["lead"]
+    assert far["status"] == om.INCONCLUSIVE and far["deltas"][0]["participants"][1]["duplicate_of"] is None
+    assert "radar track `lead2` is inadequate for acceptance" in far["deltas"][0]["result"]
+    # this run's blip at 5 m: its observations take part in the regression checks, and it is no longer the track's reading here
+    hazard = om.compute(shape(rows(blip_gap=5.)), baseline=base, run=run)["lead"]
+    assert hazard["status"] == om.FAIL and "gap worse (lead2)" in hazard["deltas"][0]["result"]
+    assert hazard["deltas"][0]["participants"][1]["duplicate_of"] is None
+    # the track gone from this run while the blip stays: an unexplained disappearance, INCONCLUSIVE
+    gone = shape(rows())
+    for r in gone:
+      if 12. <= float(r["t"]) < 12.15:
+        r["lead"] = "False"
+    missing = om.compute(gone, baseline=base, run=run)["lead"]
+    assert missing["status"] == om.INCONCLUSIVE and missing["deltas"][0]["participants"][1]["duplicate_of"] is None

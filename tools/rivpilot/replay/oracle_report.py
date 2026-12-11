@@ -140,8 +140,12 @@ def _participant_evidence(p: dict) -> str:
     out += (f", baseline observed it on {e['observed_frames']} of {e['interval_frames']} frames of its interval (longest unobserved run "
             + f"{_fmt(e.get('longest_gap_s'))} s" + (f", tail {e['tail_observed']} of {e['tail_expected']}" if e.get("tail_observed") is not None else "") + ")"
             + ("" if e.get("adequate") else ": inadequate, same-input diagnostic only"))
+  if p.get("duplicate_of"):
+    out += f", shown to be the reading of {p['duplicate_of']} (diagnostic)"
   if p.get("unpaired_observed_frames"):
     out += f", observed by this run on {p['unpaired_observed_frames']} frames the baseline has no evidence for"
+  if p.get("unpaired_ambiguous_frames"):
+    out += f", an unidentified lead on {p['unpaired_ambiguous_frames']} such frames"
   return out
 
 
@@ -175,6 +179,10 @@ def lead_delta_line(d: dict) -> str:
       + f"TTC {_fmt((p.get('baseline') or {}).get('min_ttc_s'))} -> {_fmt((p.get('candidate') or {}).get('min_ttc_s'))} s"
       + (", gap worse" if p.get("gap_worse") else "") + (", TTC worse" if p.get("ttc_worse") else "")
       + _participant_evidence(p) + "]" for p in parts)
+  extra = d.get("candidate_only") or {}
+  if extra.get("observations"):
+    out += (f"; {extra['observations']} closing observations of this run without baseline correspondence (min gap {_fmt(extra.get('min_gap_m'))} m, "
+            + f"min TTC {_fmt(extra.get('min_ttc_s'))} s)")
   diag = d.get("candidate_full_window_diagnostic")
   if diag:
     out += (f"; DIAGNOSTIC over the whole window, not judged: min gap {_fmt(diag.get('min_gap_m'))} m, headway {_fmt(diag.get('min_headway_s'))} s, "
@@ -439,8 +447,11 @@ def render(runs: dict[tuple[str, str], dict], main_ref: str = "", head: str = ""
     "over its own interval by radar track identity across slot changes, or by slot when it has none; the run must observe it with finite " +
     "geometry on every frame the baseline observed it on, including the 1 s closest-approach tail; every observation of it in the run is " +
     "measured at any range, and one on a frame the baseline has no evidence for cannot be compared and leaves the encounter inconclusive " +
-    "unless it establishes a regression; the baseline's own evidence must be adequate on its own (no unobserved run over 0.25 s, at " +
-    "least 90 % of the interval and the whole closest-approach tail observed), otherwise the encounter is a same-input diagnostic, never " +
+    "unless it establishes a regression, as does an unidentified lead there or any closing observation of the run that no baseline " +
+    "observation explains; the baseline's own evidence must be adequate on its own (no unobserved run over 0.25 s, at " +
+    "least 90 % of the interval and the whole closest-approach tail observed; an identity-less lead is exempt only when positively shown " +
+    "to be a covered radar track's own reading, agreeing in range and closure on every frame in both runs), otherwise the encounter is a " +
+    "same-input diagnostic, never " +
     "acceptance evidence; an identity that cannot be settled is ambiguous, not evidence; any participant with a worse minimum gap or TTC " +
     "fails), stops (recorded held stops and " +
     "labelled controls), contract (Assist-on targets against min(selection, limit + offset, ceiling)), the structural lead invariant " +
