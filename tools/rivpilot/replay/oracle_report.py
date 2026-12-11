@@ -152,6 +152,12 @@ def lead_delta_line(d: dict) -> str:
               + "the scene bound" + (f", comparable until log t {h.get('comparable_until_t')}" if h.get("comparable_until_t") is not None else ""))
   else:
     out += "; recorded geometry"
+  parts = d.get("participants") or []
+  if len(parts) > 1 or any(p.get("gap_worse") or p.get("ttc_worse") for p in parts):
+    out += "; participants: " + ", ".join(
+      f"{p['label']} [gap {_fmt((p.get('baseline') or {}).get('min_gap_m'))} -> {_fmt((p.get('candidate') or {}).get('min_gap_m'))} m, "
+      + f"TTC {_fmt((p.get('baseline') or {}).get('min_ttc_s'))} -> {_fmt((p.get('candidate') or {}).get('min_ttc_s'))} s"
+      + (", gap worse" if p.get("gap_worse") else "") + (", TTC worse" if p.get("ttc_worse") else "") + "]" for p in parts)
   diag = d.get("candidate_full_window_diagnostic")
   if diag:
     out += (f"; DIAGNOSTIC over the whole window, not judged: min gap {_fmt(diag.get('min_gap_m'))} m, headway {_fmt(diag.get('min_headway_s'))} s, "
@@ -412,7 +418,10 @@ def render(runs: dict[tuple[str, str], dict], main_ref: str = "", head: str = ""
   w("")
   w("Each run replays the recorded drive through the production longitudinal stack (planner_oracle.py) and is judged by oracle_metrics.py: " +
     "deficits (contiguous unexplained time without a guard announcement, 5 s deadline), tracking (settled, healthy, no-reason frames within " +
-    "+/-1 mph), lead safety (one to one on the baseline's episode log times, complete coverage required), stops (recorded held stops and " +
+    "+/-1 mph), lead safety (one to one on the baseline's episode log times; every lead that took part in the baseline encounter is followed " +
+    "over its own interval by radar track identity across slot changes, or by slot when it has none, and must be observed with finite " +
+    "geometry throughout and on its closest-approach tail, measured at any range; an identity that cannot be settled is ambiguous, not " +
+    "evidence; any participant with a worse minimum gap or TTC fails), stops (recorded held stops and " +
     "labelled controls), contract (Assist-on targets against min(selection, limit + offset, ceiling)), the structural lead invariant " +
     "(aTarget never above the lead MPC candidate on an active lead frame); a run is acceptance evidence only with the production solver " +
     "(verified provenance bound to the replay source tree, a passing fidelity reference), its recorded plans paired and its frames evaluated " +

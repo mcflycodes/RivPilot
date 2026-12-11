@@ -6,6 +6,7 @@ tools/rivpilot/acados/ and, on a host that built one, is loaded only from a --na
 """
 import json
 import subprocess
+from dataclasses import fields
 from pathlib import Path
 
 import pytest
@@ -419,6 +420,87 @@ def test_partial_lead_evidence_is_inconclusive_and_a_seen_regression_still_fails
   assert lead["deltas"][0]["candidate"]["min_ttc_s"] == pytest.approx(101. / (60. / om.MPH), abs=0.02)
   assert lead["deltas"][0]["candidate"]["track"] == "lead" and lead["deltas"][0]["candidate"]["min_gap_m"] == pytest.approx(101., abs=0.1)
   assert lead["deltas"][0]["candidate"]["evaluable_frames"] == 200
+
+
+def _two_lead_rows(first=("lead", 7), second=("lead2", 7), filler=("lead", 9), ids=True, first_gap=None, drop_first=False, drop_second=False):
+  """20 s at 60 mph: object A closes in slot `first` from 5 to 10 s (80 -> 55 m), then in slot `second` from 10 to 15 s
+  (55 -> 30 m, closer) while object B fills `filler` at 100 m at ego speed; braking from 6 s. With ids, A is radar
+  track 7 and B track 9; without, both slots carry -1."""
+  rows = om.synthetic_rows(seconds=20., contract_mph=60., speed_mph=[(0., 60.)])
+  for r in rows:
+    t = float(r["t"])
+    if 5. <= t < 10. and not drop_first:
+      slot, sid = first
+      r[slot], r[slot + "_d"], r[slot + "_v"], r[slot + "_id"] = "True", first_gap if first_gap is not None else 80. - 5. * (t - 5.), \
+        (0. if first_gap is not None else 50. / om.MPH), (sid if ids else -1)
+    if 10. <= t < 15.:
+      if not drop_second:
+        slot, sid = second
+        r[slot], r[slot + "_d"], r[slot + "_v"], r[slot + "_id"] = "True", 55. - 5. * (t - 10.), 50. / om.MPH, (sid if ids else -1)
+      slot, sid = filler
+      r[slot], r[slot + "_d"], r[slot + "_v"], r[slot + "_id"] = "True", 100., 60. / om.MPH, (sid if ids else -1)
+    if 6. <= t < 15.:
+      r["a_target"] = -0.8
+  return rows
+
+
+def test_every_participant_of_an_encounter_is_followed_over_its_own_interval():
+  """Round 7: an encounter keeps every lead that took part, each over its own interval, followed by radar identity
+  across slot changes (or by slot when it has none); choosing one slot for the whole encounter would hide an early
+  hazard, a missing early observation, or an object that moved slots while another filled the vacated one."""
+  run = {"route": "rows", "mode": "open", "segments": [0]}
+  # (a) identity-less leads: leadOne closes in the first half, leadTwo closer in the second half
+  base = om.compute(_two_lead_rows(first=("lead", -1), second=("lead2", -1), filler=("lead", -1), ids=False), run=run)
+  ep = base["lead"]["per_episode"][0]
+  keys = [p["key"] for p in ep["participants"]]
+  assert keys == ["slot:lead", "slot:lead2"], keys
+  assert ep["min_gap_m"] == pytest.approx(30.0, abs=0.3) and ep["track"] == "lead2"
+  same = om.compute(_two_lead_rows(first=("lead", -1), second=("lead2", -1), filler=("lead", -1), ids=False), baseline=base, run=run)["lead"]
+  assert same["status"] == om.PASS and same["matched"] == 1
+  # the early regression: leadOne a stationary obstacle at 5 m in the first half, the closer second-half lead unchanged -> FAIL
+  early = om.compute(_two_lead_rows(first=("lead", -1), second=("lead2", -1), filler=("lead", -1), ids=False, first_gap=5.), baseline=base, run=run)["lead"]
+  assert early["status"] == om.FAIL and early["gap_worse"] == 1, early["deltas"]
+  assert "gap worse (lead)" in early["deltas"][0]["result"]
+  parts = {p["label"]: p for p in early["deltas"][0]["participants"]}
+  assert parts["lead"]["gap_worse"] and parts["lead"]["candidate"]["min_gap_m"] == pytest.approx(5.0) and "gap_worse" not in parts["lead2"]
+  # (b) the early lead missing in the first half -> its interval is not covered: INCONCLUSIVE, never a pass
+  missing = om.compute(_two_lead_rows(first=("lead", -1), second=("lead2", -1), filler=("lead", -1), ids=False, drop_first=True),
+                       baseline=base, run=run)["lead"]
+  assert missing["status"] == om.INCONCLUSIVE and missing["matched"] == 0, missing["deltas"]
+  assert "radar track `lead` has an evaluable lead on only" in missing["deltas"][0]["result"] and "not flagged" in missing["deltas"][0]["result"]
+  # (c) with radar identity: object 7 moves from leadOne to leadTwo at 10 s while object 9 fills leadOne: one participant (id 7)
+  base_id = om.compute(_two_lead_rows(), run=run)
+  ep = base_id["lead"]["per_episode"][0]
+  assert [p["key"] for p in ep["participants"]] == ["id:7"], ep["participants"]
+  assert ep["participants"][0]["t_from"] == pytest.approx(5.0, abs=0.06) and ep["participants"][0]["t_to"] == pytest.approx(14.95, abs=0.06)
+  assert ep["min_gap_m"] == pytest.approx(30.0, abs=0.3) and ep["track"] == "id 7"
+  same = om.compute(_two_lead_rows(), baseline=base_id, run=run)["lead"]
+  assert same["status"] == om.PASS and same["matched"] == 1 and same["deltas"][0]["participants"][0]["candidate"]["evaluable_frames"] == 200
+  # object 7 gone in the second half while object 9 still fills leadOne: the participant's interval is not covered
+  gone = om.compute(_two_lead_rows(drop_second=True), baseline=base_id, run=run)["lead"]
+  assert gone["status"] == om.INCONCLUSIVE and gone["matched"] == 0, gone["deltas"]
+  assert "radar track `id 7` has an evaluable lead on only 100 of 200" in gone["deltas"][0]["result"] and "100 not flagged" in gone["deltas"][0]["result"]
+  # the same slot structure without identities: the correspondence is ambiguous, not evidence
+  anonymous = om.compute(_two_lead_rows(ids=False), baseline=base_id, run=run)["lead"]
+  assert anonymous["status"] == om.INCONCLUSIVE and anonymous["matched"] == 0 and "ambiguous" in anonymous["deltas"][0]["result"]
+  # and an identity-less baseline against a candidate whose slot carries an identity is ambiguous too
+  identified = om.compute(_two_lead_rows(first=("lead", 7), second=("lead2", 7), filler=("lead", 9)), baseline=base, run=run)["lead"]
+  assert identified["status"] == om.INCONCLUSIVE and "ambiguous" in identified["deltas"][0]["result"]
+  # the same object in both slots at once (radard can fill leadTwo with the leadOne track) is one participant
+  twin = om.synthetic_rows(seconds=20., contract_mph=60., speed_mph=[(0., 60.)])
+  for r in twin:
+    t = float(r["t"])
+    if 5. <= t < 15.:
+      for slot in ("lead", "lead2"):
+        r[slot], r[slot + "_d"], r[slot + "_v"], r[slot + "_id"] = "True", 80. - 5. * (t - 5.), 50. / om.MPH, 7
+      if t >= 6.:
+        r["a_target"] = -0.8
+  twin_base = om.compute(twin, run=run)
+  assert [p["key"] for p in twin_base["lead"]["per_episode"][0]["participants"]] == ["id:7"]
+  assert om.compute(twin, baseline=twin_base, run=run)["lead"]["status"] == om.PASS
+  # the frames record the identity per slot
+  from tools.rivpilot.replay.planner_oracle import Frame
+  assert "lead_id" in {f.name for f in fields(Frame)} and "lead2_id" in {f.name for f in fields(Frame)}
   # partial evidence with a regression on the frames present still fails: a closer gap before the lead vanished
   worse = _lead_rows()
   for r in worse:
@@ -1354,6 +1436,10 @@ def test_lead_invariant_and_evaluation_identity(tmp_path):
                               "candidate_full_window_diagnostic": {"min_gap_m": 43.7, "min_headway_s": 1.54, "closure_mps": 0.31, "min_ttc_s": 33.01,
                                                                    "brake_onset_s": 0., "min_a_target": -0.49, "lead_frames": 115, "frames": 418}})
   assert "DIAGNOSTIC over the whole window, not judged: min gap 43.7 m" in line and "115 closing of 418 frames" in line
+  two = orp.lead_delta_line({"segment": 1, "seg_s": 2., "result": "gap worse (lead)", "gap_m": -25., "ttc_s": None, "onset_s": 0.,
+                             "participants": [{"label": "lead", "baseline": {"min_gap_m": 55.}, "candidate": {"min_gap_m": 5.}, "gap_worse": True},
+                                              {"label": "lead2", "baseline": {"min_gap_m": 30.}, "candidate": {"min_gap_m": 30.}}]})
+  assert "participants: lead [gap 55.0 -> 5.00 m" in two and "gap worse]" in two and "lead2 [gap 30.0 -> 30.0 m" in two
   assert "divergence at onset 0.40 m / 0.10 mph, maximum over the window 6.80 m / 1.80 mph" in line and "headway 1.50 s" in line
   assert "baseline scene diverged, its maximum 46.0 m" in line and "plants apart by up to 46.4 m" in line
   assert "over the window frames before the scene bound" in line and "over the judged span" not in line

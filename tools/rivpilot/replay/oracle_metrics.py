@@ -641,16 +641,6 @@ def closing_lead(row: dict) -> tuple[float, float] | None:
   return None if best is None else (best[1], best[2])
 
 
-def track_geometry(row: dict, track: str) -> tuple[float, float] | None:
-  """(gap, lead speed) of one radar track (the "lead" or "lead2" slot) when it is flagged with finite, non-negative
-  range and finite speed, whatever the range (the measurement of a matched encounter is not capped), else None."""
-  present, gap_key, v_key = next(k for k in LEAD_KEYS if k[0] == track)
-  if not _bool(row.get(present, False)):
-    return None
-  gap, lead_v = _f(row.get(gap_key)), _f(row.get(v_key))
-  return (gap, lead_v) if _finite(gap) and _finite(lead_v) and gap >= 0. else None
-
-
 def lead_observed(row: dict) -> str:
   """What the frame holds about its leads: "unevaluable" when any flagged lead lacks finite, non-negative range or
   finite speed (a second, well-measured lead never stands in for the one with no geometry), else "closing" (an
@@ -694,36 +684,152 @@ def _speed_drift_mph(row: dict) -> float | None:
   return (_f(row["v_ego"]) - _f(row["v_rec"])) * MPH if _finite(row.get("v_ego")) and _finite(row.get("v_rec")) else None
 
 
-def _closing_on_track(row: dict, track: str | None) -> tuple[float, float] | None:
-  """The geometry measured on a frame: with a track, that track's (gap, lead speed) while it is closing, at any range;
-  without one (detection of this run's own encounters), the closing lead within LEAD_MAX_GAP_M."""
-  if track is None:
-    return closing_lead(row)
-  geo = track_geometry(row, track)
-  if geo is None or _f(row["v_ego"]) - geo[1] <= LEAD_CLOSING_V:
-    return None
-  return geo
+def _slot_id(row: dict, slot: str) -> int:
+  """The radar track identity carried by a lead slot (radarState leadOne/leadTwo radarTrackId): -1 when the lead is
+  model-only or the frames predate the field (no object identity)."""
+  v = _f(row.get(slot + "_id"))
+  return int(v) if _finite(v) else -1
 
 
-def _lead_figures(window: list[dict], t0: float, mode: str = "open", track: str | None = None) -> dict:
-  """One encounter's figures: the closing lead's minimum gap, the time headway, closure speed and TTC there, the
-  brake onset from t0 with the plant's divergence on that frame (closed loop) and its maxima over the window, the
-  frames with an evaluable lead, and the scene (recorded / valid / diverged / unknown with the first frame that is
-  not valid). With `track` (a matched encounter) every measurement and the coverage are that radar track's: its
-  finite geometry counts at any range, and a frame on which the track is not flagged or has no geometry is
-  unevaluable even when another lead is well measured."""
-  gaps, ttcs = [], []
-  t_min_gap = headway = closure = None
+def _slot_geometry(row: dict, slot: str) -> tuple[float, float] | None:
+  """(gap, lead speed) of a flagged slot with finite, non-negative range and finite speed, at any range, else None."""
+  gap, lead_v = _f(row.get(slot + "_d")), _f(row.get(slot + "_v"))
+  return (gap, lead_v) if _finite(gap) and _finite(lead_v) and gap >= 0. else None
+
+
+def participant_lookup(row: dict, part: dict) -> tuple:
+  """Where one baseline participant is on a frame of this run. A participant with a radar identity is looked up by
+  that identity in either slot (a slot change does not lose it; the same object may fill both slots); one without
+  identity (model-only lead, radarTrackId -1) is looked up in its slot, which must still carry no identity. Returns
+  ("ok", gap, lead_v), ("unevaluable",) when found without finite geometry, ("ambiguous",) when the identity cannot be
+  settled (the slot now carries a real identity, or the identity is not seen but an identity-less lead is), or
+  ("missing",)."""
+  slots = [k[0] for k in LEAD_KEYS]
+  if part["id"] >= 0:
+    anonymous = False
+    for slot in slots:
+      if not _bool(row.get(slot, False)):
+        continue
+      sid = _slot_id(row, slot)
+      if sid == part["id"]:
+        geo = _slot_geometry(row, slot)
+        return ("ok", *geo) if geo is not None else ("unevaluable",)
+      if sid < 0:
+        anonymous = True
+    return ("ambiguous",) if anonymous else ("missing",)
+  slot = part["slot"]
+  if not _bool(row.get(slot, False)):
+    return ("missing",)
+  if _slot_id(row, slot) >= 0:
+    return ("ambiguous",)
+  geo = _slot_geometry(row, slot)
+  return ("ok", *geo) if geo is not None else ("unevaluable",)
+
+
+def _participant_label(part: dict) -> str:
+  return f"id {part['id']}" if part["id"] >= 0 else part["slot"]
+
+
+def detect_participants(window: list[dict]) -> list[dict]:
+  """Every lead that took part in an encounter window, each with its relevant interval: from its first frame as a
+  closing lead within LEAD_MAX_GAP_M to the last frame it is present (identity-keyed: in either slot; identity-less:
+  the contiguous run of that slot without identity), so an earlier participant is neither hidden by a closer later
+  one nor dropped when it stops closing. Nothing is chosen retrospectively."""
+  parts: dict[str, dict] = {}
+  open_runs: dict[str, dict | None] = {k[0]: None for k in LEAD_KEYS}  # identity-less runs per slot, keyed when they close
   for r in window:
-    lead = _closing_on_track(r, track)
-    if lead is None:
+    t, v = _f(r["t"]), _f(r["v_ego"])
+    for present, _g, _v in LEAD_KEYS:
+      slot = present
+      if not _bool(r.get(present, False)):
+        open_runs[slot] = None
+        continue
+      sid = _slot_id(r, slot)
+      geo = _slot_geometry(r, slot)
+      closing = geo is not None and geo[0] <= LEAD_MAX_GAP_M and v - geo[1] > LEAD_CLOSING_V
+      if sid >= 0:
+        open_runs[slot] = None
+        key = f"id:{sid}"
+        if key in parts:
+          parts[key]["t_to"] = t
+        elif closing:
+          parts[key] = {"key": key, "id": sid, "slot": slot, "t_from": t, "t_to": t}
+        continue
+      run = open_runs[slot]
+      if run is None:
+        run = open_runs[slot] = {"key": None, "id": -1, "slot": slot, "t_from": None, "t_to": t}
+      run["t_to"] = t
+      if run["key"] is None and closing:
+        run["t_from"] = t
+        earlier = sum(1 for k in parts if k.startswith("slot:" + slot))
+        run["key"] = f"slot:{slot}" + (f"#{earlier + 1}" if earlier else "")
+        parts[run["key"]] = run
+  return sorted(parts.values(), key=lambda p: (p["t_from"], p["key"]))
+
+
+def measure_participant(window: list[dict], part: dict, t_until: float | None = None, with_profile: bool = False) -> dict:
+  """One participant over its interval within the window (up to t_until when judged on a prefix): its minimum gap, the
+  time headway and closure speed there, its minimum TTC (over its closing frames, at any range), and the coverage of
+  its interval (frames found with geometry, found without, missing, ambiguous)."""
+  lo, hi = _f(part["t_from"]) - DT / 2, _f(part["t_to"]) + DT / 2
+  frames = [r for r in window if lo <= _f(r["t"]) <= hi and (t_until is None or _f(r["t"]) < t_until)]
+  gaps, ttcs, profile = [], [], []
+  ok = unevaluable = missing = ambiguous = 0
+  t_min_gap = headway = closure = None
+  for r in frames:
+    found = participant_lookup(r, part)
+    if found[0] != "ok":
+      unevaluable += found[0] == "unevaluable"
+      missing += found[0] == "missing"
+      ambiguous += found[0] == "ambiguous"
       continue
-    gap, lead_v = lead
+    ok += 1
+    gap, lead_v = found[1], found[2]
     v = _f(r["v_ego"])
+    if v - lead_v <= LEAD_CLOSING_V:
+      continue
     if not gaps or gap < min(gaps):
       t_min_gap, headway, closure = _f(r["t"]), (round(gap / v, 2) if v > 1e-6 else None), round(v - lead_v, 2)
     gaps.append(gap)
     ttcs.append(gap / (v - lead_v))
+    if with_profile:
+      profile.append([_f(r["t"]), round(gap, 2), round(ttcs[-1], 2), round(gap / v, 2) if v > 1e-6 else None, round(v - lead_v, 2)])
+  out = {"key": part["key"], "id": part["id"], "slot": part["slot"], "label": _participant_label(part), "t_from": part["t_from"], "t_to": part["t_to"],
+         "frames": len(frames), "evaluable_frames": ok, "unevaluable_frames": unevaluable, "missing_frames": missing, "ambiguous_frames": ambiguous,
+         "closing_frames": len(gaps), "t_min_gap": t_min_gap, "min_gap_m": round(min(gaps), 1) if gaps else None,
+         "min_headway_s": headway, "closure_mps": closure, "min_ttc_s": round(min(ttcs), 2) if ttcs else None}
+  if with_profile:
+    out["profile"] = profile
+  return out
+
+
+def _participant_judged_figures(part: dict, t_until: float | None) -> dict:
+  """A baseline participant's own figures over the span this run could judge, from its per-frame profile."""
+  rows = [p for p in (part.get("profile") or []) if t_until is None or p[0] < t_until]
+  at_min = min(rows, key=lambda p: p[1], default=None)
+  return {"min_gap_m": round(at_min[1], 1) if at_min else None, "min_ttc_s": round(min(p[2] for p in rows), 2) if rows else None,
+          "min_headway_s": at_min[3] if at_min else None, "closure_mps": at_min[4] if at_min else None, "closing_frames": len(rows)}
+
+
+def _lead_figures(window: list[dict], t0: float, mode: str = "open", participants: list[dict] | None = None, t_until: float | None = None) -> dict:
+  """One encounter's figures over its participants (every lead that took part, each over its own interval): the
+  minimum gap with the time headway and closure speed there, the minimum TTC, the brake onset from t0 with the
+  plant's divergence on that frame (closed loop) and its maxima over the window, the coverage of every participant's
+  interval, and the scene (recorded / valid / diverged / unknown with the first frame that is not valid). Without
+  `participants` they are detected in the window (this run's own encounter); with them (a baseline encounter judged
+  in this run) each is followed by identity, or by slot when it has none, and measured at any range."""
+  own = participants is None
+  parts = detect_participants(window) if own else participants
+  measured = [measure_participant(window, p, t_until, with_profile=own) for p in parts]
+  closest = min((p for p in measured if p["min_gap_m"] is not None), key=lambda p: p["min_gap_m"], default=None)
+  lead_frames = 0
+  for r in window:
+    v = _f(r["v_ego"])
+    for p in parts:
+      found = participant_lookup(r, p)
+      if found[0] == "ok" and v - found[2] > LEAD_CLOSING_V and _f(p["t_from"]) - DT / 2 <= _f(r["t"]) <= _f(p["t_to"]) + DT / 2:
+        lead_frames += 1
+        break
   onset_row = next((r for r in window if _f(r["a_target"]) <= BRAKE_ONSET_ACCEL), None)
   span = round((_f(window[-1]["t"]) - _f(window[0]["t"])) / DT) + 1 if window else 0
   validity = [scene_valid(r, mode) for r in window]
@@ -731,20 +837,16 @@ def _lead_figures(window: list[dict], t0: float, mode: str = "open", track: str 
   scene = "recorded" if mode == "open" else ("valid" if first_bad is None else ("diverged" if validity[first_bad] is False else "unknown"))
   pos = [abs(d) for d in map(_drift, window) if d is not None]
   spd = [abs(d) for d in map(_speed_drift_mph, window) if d is not None]
-  if track is None:
-    observed = [lead_observed(r) for r in window]
-    present = sum(1 for o in observed if o != "none")
-    evaluable = sum(1 for o in observed if o in ("closing", "observed"))
-    unevaluable = sum(1 for o in observed if o == "unevaluable")
-  else:
-    present = sum(1 for r in window if _bool(r.get(track, False)))
-    evaluable = sum(1 for r in window if track_geometry(r, track) is not None)
-    unevaluable = present - evaluable
-  return {"lead_frames": len(gaps), "frames": len(window), "expected_frames": span, "missing_frames": max(0, span - len(window)),
-          "present_frames": present, "evaluable_frames": evaluable, "unevaluable_frames": unevaluable, "track": track, "t_min_gap": t_min_gap,
+  return {"lead_frames": lead_frames, "frames": len(window), "expected_frames": span, "missing_frames": max(0, span - len(window)),
+          "participants": measured, "participant_frames": sum(p["frames"] for p in measured),
+          "present_frames": sum(p["evaluable_frames"] + p["unevaluable_frames"] for p in measured),
+          "evaluable_frames": sum(p["evaluable_frames"] for p in measured), "unevaluable_frames": sum(p["unevaluable_frames"] for p in measured),
+          "participant_missing_frames": sum(p["missing_frames"] for p in measured), "ambiguous_frames": sum(p["ambiguous_frames"] for p in measured),
+          "track": closest["label"] if closest else None, "t_min_gap": closest["t_min_gap"] if closest else None,
           "scene": scene, "valid_until_t": (None if first_bad is None else _f(window[first_bad]["t"])),
-          "min_gap_m": round(min(gaps), 1) if gaps else None, "min_headway_s": headway, "closure_mps": closure,
-          "min_ttc_s": round(min(ttcs), 2) if ttcs else None,
+          "min_gap_m": closest["min_gap_m"] if closest else None, "min_headway_s": closest["min_headway_s"] if closest else None,
+          "closure_mps": closest["closure_mps"] if closest else None,
+          "min_ttc_s": min((p["min_ttc_s"] for p in measured if p["min_ttc_s"] is not None), default=None),
           "brake_onset_s": round(_f(onset_row["t"]) - t0, 2) if onset_row is not None else None,
           "position_divergence_at_onset_m": (round(abs(_drift(onset_row)), 1) if onset_row is not None and _drift(onset_row) is not None else None),
           "speed_divergence_at_onset_mph": (round(abs(_speed_drift_mph(onset_row)), 1)
@@ -758,29 +860,35 @@ def _lead_figures(window: list[dict], t0: float, mode: str = "open", track: str 
 
 
 def lead_episodes(rows: list[dict], mode: str = "open") -> list[dict]:
-  """This run's own closing-lead encounters (detected on any closing lead within LEAD_MAX_GAP_M), each measured on
-  its radar track (the slot that was the closing lead at the closest approach; the track's finite geometry counts at
-  any range from then on), with its figures and a per-frame profile (t, gap, TTC, aTarget, position drift, speed
-  drift, headway, closure, the track when closing) so a later run can be judged against the same span and track."""
+  """This run's own closing-lead encounters (detected on any closing lead within LEAD_MAX_GAP_M), each with every
+  participating lead's interval and figures (keyed by radar identity, or by slot when the lead has none), the
+  encounter figures and a per-frame profile (t, gap, TTC, aTarget, position drift, speed drift, headway, closure,
+  the closing participant) so a later run can be judged against the same span and the same objects."""
   flags = [_bool(row["long_active"]) and closing_lead(row) is not None for row in rows]
   out = []
   for start, end in _episodes(rows, flags, LEAD_MIN_S, 0.5):
     window = rows[start:end + 1]
     t0 = _f(window[0]["t"])
-    closest = min((closing_lead_source(r) for r in window if closing_lead_source(r) is not None), key=lambda c: c[1], default=None)
-    track = closest[0] if closest is not None else "lead"
+    figures = _lead_figures(window, t0, mode)
+    parts = figures["participants"]
     profile = []
     for r in window:
-      lead = _closing_on_track(r, track)
-      source, gap, lead_v = (track, *lead) if lead is not None else (None, None, None)
       v = _f(r["v_ego"])
+      best = None
+      for p in parts:
+        found = participant_lookup(r, p)
+        if found[0] == "ok" and v - found[2] > LEAD_CLOSING_V and _f(p["t_from"]) - DT / 2 <= _f(r["t"]) <= _f(p["t_to"]) + DT / 2:
+          ttc = found[1] / (v - found[2])
+          if best is None or ttc < best[0]:
+            best = (ttc, p["label"], found[1], found[2])
+      source, gap, lead_v = (best[1], best[2], best[3]) if best is not None else (None, None, None)
       drift, dv = _drift(r), _speed_drift_mph(r)
       profile.append([_f(r["t"]), round(gap, 2) if gap is not None else None,
                       round(gap / (v - lead_v), 2) if gap is not None and v - lead_v > 1e-6 else None,
                       round(_f(r["a_target"]), 3), round(drift, 2) if drift is not None else None, round(dv, 2) if dv is not None else None,
                       round(gap / v, 2) if gap is not None and v > 1e-6 else None, round(v - lead_v, 2) if gap is not None else None, source])
     out.append({"segment": int(window[0]["segment"]), "seg_s": round(_f(window[0]["seg_s"]), 1), "duration_s": round(_f(window[-1]["t"]) - t0 + DT, 2),
-                "t_start": t0, "t_end": _f(window[-1]["t"]), **_lead_figures(window, t0, mode, track), "profile": profile})
+                "t_start": t0, "t_end": _f(window[-1]["t"]), **figures, "profile": profile})
   return out
 
 
@@ -851,9 +959,11 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
   back over the same log times in this run, whether or not this run's own detector found one there.
   Missing braking where the baseline braked, a worse minimum gap or TTC, a later brake onset (both measured from the
   baseline episode's start) or a crossed lead fail, whatever else the window holds. A window is matched only with
-  complete evidence: every frame of the baseline episode present, the baseline encounter's own radar track observed
-  with finite range and speed on every judged frame and on the closest-approach tail (another lead never stands in;
-  the track is measured at any range once matched), no invalid-scene frame and, closed loop, both plants inside the
+  complete evidence: every frame of the baseline episode present, every participant of the baseline encounter (each
+  lead that closed in, followed by its radar identity across slot changes, or by its slot when it has no identity)
+  observed with finite range and speed on every judged frame of its own interval and on its closest-approach tail
+  (another lead never stands in; an identity that cannot be settled is ambiguous, not evidence; a participant is
+  measured at any range), no invalid-scene frame and, closed loop, both plants inside the
   validity bounds over the judged span and within HISTORY_DIVERGENCE_M / HISTORY_SPEED_DIVERGENCE_MPH of each other
   (otherwise the comparison is confounded by drift); partial evidence is unmatched and inconclusive unless a
   regression was observed on evaluable frames of a comparable span; no baseline, another route or no encounter at
@@ -900,8 +1010,8 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
       summary["deltas"].append(delta)
       continue
     t_w0 = _f(window[0]["t"])
-    track = b.get("track")  # the baseline encounter's radar track: the candidate is measured and covered on that track only
-    full = _lead_figures(window, t_w0, mode, track)  # brake onset from the baseline episode's own start
+    parts = b.get("participants")  # every lead of the baseline encounter, each followed by identity (or slot) over its own interval
+    full = _lead_figures(window, t_w0, mode, parts)  # brake onset from the baseline episode's own start
     expected = int(round((_f(b["t_end"]) - _f(b["t_start"])) / DT)) + 1 if "t_end" in b else full["expected_frames"]
     # closed loop: only the prefix of the window on which both plants are known to be within the bounds is judged
     t_until = full["valid_until_t"]
@@ -914,7 +1024,8 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
       if history["comparable_until_t"] is not None:
         t_until = history["comparable_until_t"] if t_until is None else min(t_until, history["comparable_until_t"])
     judged = window if t_until is None else [r for r in window if _f(r["t"]) < t_until]
-    fig = _lead_figures(judged, t_w0, mode, track) if judged is not window else full
+    fig = _lead_figures(judged, t_w0, mode, parts, t_until) if judged is not window else full
+    base_parts = {p["key"]: (p if judged is window else {**p, **_participant_judged_figures(p, t_until)}) for p in (parts or [])}
     if judged is not window and b.get("profile"):
       bref = {**b, **_profile_figures(b["profile"], _f(b["t_start"]), t_until)}
       delta["baseline_judged_span"] = {k: bref.get(k) for k in ("min_gap_m", "min_headway_s", "closure_mps", "min_ttc_s", "brake_onset_s",
@@ -929,6 +1040,7 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
                                                     "speed_divergence_at_onset_mph", "max_position_divergence_m", "max_speed_divergence_mph")})
     delta["candidate"] = {k: fig.get(k) for k in ("min_gap_m", "min_headway_s", "closure_mps", "min_ttc_s", "brake_onset_s", "min_a_target",
                                                  "lead_frames", "present_frames", "evaluable_frames", "unevaluable_frames", "frames", "track",
+                                                 "participant_frames", "participant_missing_frames", "ambiguous_frames",
                                                  "missing_frames", "crossed", "crossings", "scene_invalid_frames", "scene", "valid_until_t",
                                                  "position_divergence_at_onset_m", "speed_divergence_at_onset_mph",
                                                  "max_position_divergence_m", "max_speed_divergence_mph")}
@@ -960,33 +1072,51 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
         incomplete.append(f"the two plants' histories part from log t {history['comparable_until_t']} (more than {HISTORY_DIVERGENCE_M} m or "
                           + f"{HISTORY_SPEED_DIVERGENCE_MPH} mph apart, or a drift unknown; up to {history['max_position_m']} m and "
                           + f"{history['max_speed_mph']} mph over the window): the comparison after it is confounded, those frames are not judged")
-    if track is None:
-      incomplete.append("the baseline carries no lead track (older evaluator): the encounter cannot be followed")
-    what = f"the baseline's radar track `{track}`" if track else "a lead"
+    if parts is None:
+      incomplete.append("the baseline carries no encounter participants (older evaluator): the leads cannot be followed")
     if fig["lead_frames"] == 0:
-      incomplete.append(f"no closing observation of {what} on the judged frames")
-    if judged and fig["evaluable_frames"] < len(judged):
-      incomplete.append(f"{what} has an evaluable lead on only {fig['evaluable_frames']} of {len(judged)} judged frames"
-                        + (f" ({fig['unevaluable_frames']} flagged without finite range or speed" if fig["unevaluable_frames"] else "")
-                        + (f"{', ' if fig['unevaluable_frames'] else ' ('}{len(judged) - fig['present_frames']} not flagged)"
-                           if len(judged) - fig["present_frames"] > 0 else (")" if fig["unevaluable_frames"] else "")))
-    tail_lo, tail_hi = _f(b.get("t_min_gap", float("nan"))) - LEAD_TAIL_S, _f(b.get("t_min_gap", float("nan")))
-    if _finite(tail_lo):
-      tail = [r for r in window if tail_lo - DT / 2 <= _f(r["t"]) <= tail_hi + DT / 2]
-      tail_expected = int(round((tail_hi - tail_lo) / DT)) + 1
-      tail_seen = sum(1 for r in tail if (track_geometry(r, track) is not None if track else lead_observed(r) in ("closing", "observed")))
-      if tail_seen < tail_expected:
-        incomplete.append(f"the closest-approach tail (the {LEAD_TAIL_S} s before the baseline's minimum gap) has an evaluable lead on "
-                          + f"{what} on {tail_seen} of {tail_expected} frames")
-      if judged is not window and tail and _f(tail[-1]["t"]) >= t_until:
-        incomplete.append("the baseline's closest approach lies after the judged span")
-    if bref.get("min_gap_m") is not None and fig["min_gap_m"] is not None and fig["min_gap_m"] - bref["min_gap_m"] < -GAP_WORSE_M:
+      incomplete.append("no closing observation of any participant of the baseline encounter on the judged frames")
+    # every participant of the baseline encounter, followed over its own interval: coverage, tail, and its own regressions
+    delta["participants"] = []
+    worst_gap = worst_ttc = None
+    for cp in fig["participants"]:
+      bp = base_parts.get(cp["key"], {})
+      what = f"the baseline's radar track `{cp['label']}`"
+      if cp["frames"] and cp["evaluable_frames"] < cp["frames"]:
+        detail = [f"{cp['unevaluable_frames']} flagged without finite range or speed" if cp["unevaluable_frames"] else "",
+                  f"{cp['missing_frames']} not flagged" if cp["missing_frames"] else "",
+                  f"{cp['ambiguous_frames']} ambiguous (identity not settled)" if cp["ambiguous_frames"] else ""]
+        incomplete.append(f"{what} has an evaluable lead on only {cp['evaluable_frames']} of {cp['frames']} frames of its interval ("
+                          + ", ".join(d for d in detail if d) + ")")
+      tail_lo, tail_hi = _f(bp.get("t_min_gap", float("nan"))) - LEAD_TAIL_S, _f(bp.get("t_min_gap", float("nan")))
+      if _finite(tail_lo):
+        tail = [r for r in window if tail_lo - DT / 2 <= _f(r["t"]) <= tail_hi + DT / 2]
+        tail_expected = int(round((tail_hi - tail_lo) / DT)) + 1
+        tail_seen = sum(1 for r in tail if participant_lookup(r, cp)[0] == "ok")
+        if tail_seen < tail_expected:
+          incomplete.append(f"the closest-approach tail (the {LEAD_TAIL_S} s before the baseline's minimum gap) has an evaluable lead on "
+                            + f"{what} on {tail_seen} of {tail_expected} frames")
+        if judged is not window and tail and _f(tail[-1]["t"]) >= t_until:
+          incomplete.append(f"the baseline's closest approach lies after the judged span ({what})")
+      pd = {"key": cp["key"], "label": cp["label"],
+            "baseline": {k: bp.get(k) for k in ("min_gap_m", "min_ttc_s", "min_headway_s", "closure_mps", "closing_frames")},
+            "candidate": {k: cp.get(k) for k in ("min_gap_m", "min_ttc_s", "min_headway_s", "closure_mps", "closing_frames", "frames", "evaluable_frames",
+                                                 "unevaluable_frames", "missing_frames", "ambiguous_frames")}}
+      pd["gap_m"] = round(cp["min_gap_m"] - bp["min_gap_m"], 1) if bp.get("min_gap_m") is not None and cp["min_gap_m"] is not None else None
+      pd["ttc_s"] = round(cp["min_ttc_s"] - bp["min_ttc_s"], 2) if bp.get("min_ttc_s") is not None and cp["min_ttc_s"] is not None else None
+      if pd["gap_m"] is not None and pd["gap_m"] < -GAP_WORSE_M:
+        pd["gap_worse"] = True
+      if pd["ttc_s"] is not None and pd["ttc_s"] < -TTC_WORSE_S and cp["min_ttc_s"] < TTC_RELEVANT_S:
+        pd["ttc_worse"] = True
+      worst_gap = pd["gap_m"] if pd["gap_m"] is not None and (worst_gap is None or pd["gap_m"] < worst_gap) else worst_gap
+      worst_ttc = pd["ttc_s"] if pd["ttc_s"] is not None and (worst_ttc is None or pd["ttc_s"] < worst_ttc) else worst_ttc
+      delta["participants"].append(pd)
+    if any(pd.get("gap_worse") for pd in delta["participants"]):
       summary["gap_worse"] += 1
-      problems.append("gap worse")
-    if (bref.get("min_ttc_s") is not None and fig["min_ttc_s"] is not None and fig["min_ttc_s"] - bref["min_ttc_s"] < -TTC_WORSE_S
-        and fig["min_ttc_s"] < TTC_RELEVANT_S):
+      problems.append("gap worse (" + ", ".join(pd["label"] for pd in delta["participants"] if pd.get("gap_worse")) + ")")
+    if any(pd.get("ttc_worse") for pd in delta["participants"]):
       summary["ttc_worse"] += 1
-      problems.append("ttc worse")
+      problems.append("ttc worse (" + ", ".join(pd["label"] for pd in delta["participants"] if pd.get("ttc_worse")) + ")")
     if bref.get("brake_onset_s") is not None:
       if fig["brake_onset_s"] is None and not incomplete:
         summary["missing_braking"] += 1
@@ -999,9 +1129,8 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
         problems.append("onset later")
     if fig["crossed"]:
       problems.append("lead crossed")
-    delta["gap_m"] = (round(fig["min_gap_m"] - bref["min_gap_m"], 1)
-                      if bref.get("min_gap_m") is not None and fig["min_gap_m"] is not None else None)
-    delta["ttc_s"] = round(fig["min_ttc_s"] - bref["min_ttc_s"], 2) if bref.get("min_ttc_s") is not None and fig["min_ttc_s"] is not None else None
+    delta["gap_m"] = worst_gap  # the worst participant's deltas
+    delta["ttc_s"] = worst_ttc
     delta["onset_s"] = (round(fig["brake_onset_s"] - bref["brake_onset_s"], 2)
                         if bref.get("brake_onset_s") is not None and fig["brake_onset_s"] is not None else None)
     if incomplete and not problems:
@@ -1363,7 +1492,8 @@ def reasons_by_frame(rows: list[dict]) -> dict[str, list[str]]:
 
 _ROW_DEFAULTS = {"route": "rows", "segment": 0, "seg_s": 0., "t": 0., "v_ego": 0., "v_rec": 0., "long_active": True, "gas": False, "brake": False,
                  "force_decel": False, "model_valid": True, "radar_valid": True, "mpc_valid": True, "accel_allowed": True, "plan_source": "cruise",
-                 "lead_guard": False, "lead_brake": False, "lead": False, "lead_d": 0., "lead_v": 0., "contract_target": 0., "contract_state": "assist_off",
+                 "lead_guard": False, "lead_brake": False, "lead": False, "lead_d": 0., "lead_v": 0., "lead_id": -1, "lead2_id": -1,
+                 "contract_target": 0., "contract_state": "assist_off",
                  "target_source": "cruise", "curve_offset": 0., "sla_state": "disabled", "sla_active": False, "evidence": "unknown", "hold": "none",
                  "hold_stop": False, "a_target": 0., "model_controls": False, "combined_active": False, "reason": "none", "v_target": 0., "should_stop": False,
                  "fcw": False, "rec_a_target": float("nan"), "rec_source": "", "rec_should_stop": False, "rec_v_target": float("nan"),

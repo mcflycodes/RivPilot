@@ -323,6 +323,8 @@ class Frame:
   lead2: bool
   lead2_d: float
   lead2_v: float
+  lead_id: int  # radarState radarTrackId of each slot (-1: model-only lead, no object identity); the slots are re-selected every
+  lead2_id: int  # radar cycle, so an encounter's leads are followed by this identity, not by slot
   # model
   model_accel: float
   model_stop: bool
@@ -785,6 +787,7 @@ class Replay:
       lead=bool(lead.present), lead_d=float(lead.dRel), lead_v=float(lead.vLead),
       lead_d_rec=float(self._recorded_lead_d if self.vehicle is not None else lead.dRel),
       lead2=bool(radar.leadTwo.present), lead2_d=float(radar.leadTwo.dRel), lead2_v=float(radar.leadTwo.vLead),
+      lead_id=int(lead.radarTrackId) if lead.present else -1, lead2_id=int(radar.leadTwo.radarTrackId) if radar.leadTwo.present else -1,
       model_accel=float(md.action.desiredAcceleration), model_stop=bool(md.action.shouldStop),
       plan_v_end=float(md.velocity.x[-1]) if len(md.velocity.x) else float("nan"),
       rec_a_target=float(rec_plan.aTarget) if rec_plan is not None else float("nan"),
