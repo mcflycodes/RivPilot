@@ -76,6 +76,25 @@ No 1.2 GB prebuilt artifact is uploaded. The small provenance receipt expires af
 promote before it expires or build a new candidate. The code and build workflow must both come
 from protected main history. A failed or incomplete build, or missing receipt, cannot be promoted.
 
+## Non-release trial
+
+For workflow validation before merge, dispatch the reviewed workflow branch with
+`-f source_sha=FULL_MAIN_SHA -f trial=true`. Source ancestry and exact main push CI
+remain mandatory. This uses the same standard ARM runner and AGNOS build/import
+checks, but uploads `prebuilt-trial-RUN_ID` for seven days instead of publishing
+staging. The separate trial caller grants only `contents: read` and `actions: read`;
+the reusable build job inherits those permissions and never configures Git credentials
+in the trial path (the source and release record are public). Normal staging uses
+a separate caller with `contents: write` and the existing staging-writer lock.
+The trial repeats the publication guards, manifest, local commit and receipt validation,
+but never pushes a ref or release record. Its local receipt is not uploaded; only
+normal publication uploads `staging-provenance`. `SHA256SUMS` uses relative filenames
+so it can be checked from the downloaded artifact directory.
+The artifact includes the payload, manifest, size and checksum. Its numeric
+`RIVPILOT_BUILD` stamp is unchanged; only the run summary uses `Build N-trial`.
+The trial does not authorize installation or promotion. Normal builds still require
+the workflow to run from main and retain their existing publication guards.
+
 ## Build numbers
 
 On the promoted `rivpilot` channel the device identifies a release by a human build number. The
@@ -226,7 +245,9 @@ translated (an offline replay limitation, not an onroad one).
 
 Two other upstream files carry fork changes and can conflict the same way:
 
-- `.github/workflows/build-prebuilt-arm.yaml`: preserve manual-only dispatch, exact source SHA,
+- `.github/workflows/build-prebuilt-arm.yaml` (caller) and
+  `.github/workflows/build-prebuilt-arm-job.yaml` (shared job): port upstream build-body
+  changes into the shared job even when Git reports no conflict; keep watching the caller too. Preserve manual-only dispatch, exact source SHA,
   main ancestry and successful main push CI checks, local gates, candidate-only publishing,
   hash manifest and authenticated build receipt. Do not restore upstream auto-publishing.
 - `.github/workflows/promote-release.yaml`: preserve environment approval, exact-commit

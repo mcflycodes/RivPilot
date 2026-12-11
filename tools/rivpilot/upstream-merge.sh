@@ -37,8 +37,10 @@ echo "== merging $upstream_ref $(git rev-parse --short "$upstream_sha") into $br
 git log --oneline --no-merges main.."$upstream_sha" -- \
   openpilot/sunnypilot/selfdrive/controls/lib/speed_limit openpilot/sunnypilot/selfdrive/controls/lib/longitudinal_planner.py \
   openpilot/sunnypilot/selfdrive/controls/lib/tests/test_longitudinal_planner_sp_targets.py \
-  .github/workflows/build-prebuilt-arm.yaml \
+  .github/workflows/build-prebuilt-arm.yaml .github/workflows/build-prebuilt-arm-job.yaml \
   | sed 's/^/  upstream touched fork-changed code: /' || true
+
+echo "Port upstream ARM build-body changes into build-prebuilt-arm-job.yaml; review the caller too, even without conflicts."
 
 # rerere remembers how a conflict on a patched line was resolved, so the next merge reuses it
 if ! git -c rerere.enabled=true merge --no-ff --no-edit -m "Merge upstream AdventurePilot dev-a-src $(git rev-parse --short "$upstream_sha")" "$upstream_sha"; then
