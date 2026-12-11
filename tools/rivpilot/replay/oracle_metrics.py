@@ -881,18 +881,27 @@ def candidate_only_observations(rows: list[dict], baseline_parts: list[dict]) ->
   agreeing, is one observation); an observation of a participant on a frame the baseline has no evidence for is
   accounted for here and reported through that participant. What is left has no baseline correspondence: an
   unidentified lead where the baseline had its track, a conflicting duplicate, a lead on frames outside every
-  participant's interval. It is measured (a hazard still fails) and never evidence of a match."""
-  out = {"frames": 0, "observations": 0, "anonymous": 0, "min_gap_m": None, "t_min_gap": None, "min_ttc_s": None}
+  participant's interval. It is measured (a hazard still fails) and never evidence of a match. A flagged slot without
+  finite range or speed that no covering participant owns (its identity, or its slot for an identity-less one) is
+  counted apart as `unevaluable`: it may be anything, so the encounter is not evaluable on it."""
+  out = {"frames": 0, "observations": 0, "anonymous": 0, "unevaluable": 0, "min_gap_m": None, "t_min_gap": None, "min_ttc_s": None}
   gaps, ttcs = [], []
   for r in rows:
     t, v = _f(r["t"]), _f(r["v_ego"])
-    found = [participant_lookup(r, p) for p in baseline_parts if _f(p["t_from"]) - DT / 2 <= t <= _f(p["t_to"]) + DT / 2]
+    covering = [p for p in baseline_parts if _f(p["t_from"]) - DT / 2 <= t <= _f(p["t_to"]) + DT / 2]
+    found = [participant_lookup(r, p) for p in covering]
     hit = False
     for slot, _g, _v in LEAD_KEYS:
       if not _bool(r.get(slot, False)):
         continue
       geo = _slot_geometry(r, slot)
-      if geo is None or geo[0] > LEAD_MAX_GAP_M or v - geo[1] <= LEAD_CLOSING_V:
+      if geo is None:
+        sid = _slot_id(r, slot)
+        if not any((p["id"] >= 0 and sid == p["id"]) or (p["id"] < 0 and sid < 0 and p["slot"] == slot) for p in covering):
+          out["unevaluable"] += 1  # a participant's own sighting without geometry is reported through that participant
+          hit = True
+        continue
+      if geo[0] > LEAD_MAX_GAP_M or v - geo[1] <= LEAD_CLOSING_V:
         continue
       if any(f[0] == "ok" and abs(f[1] - geo[0]) <= LEAD_DUPLICATE_GAP_M and abs(f[2] - geo[1]) <= LEAD_DUPLICATE_V for f in found):
         continue
@@ -1294,6 +1303,9 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
     delta["candidate_only"] = extra
     gap_worse_labels = [pd["label"] for pd in delta["participants"] if pd.get("gap_worse")]
     ttc_worse_labels = [pd["label"] for pd in delta["participants"] if pd.get("ttc_worse")]
+    if extra and extra["unevaluable"]:
+      incomplete.append(f"{extra['unevaluable']} flagged observations of this run on judged frames without finite range or speed that no "
+                        + "baseline participant accounts for: not evaluable")
     if extra and extra["observations"]:
       incomplete.append(f"{extra['observations']} closing observations of this run on {extra['frames']} judged frames have no baseline "
                         + f"correspondence ({extra['anonymous']} without identity; minimum gap {extra['min_gap_m']} m, minimum TTC "

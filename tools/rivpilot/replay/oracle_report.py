@@ -180,6 +180,8 @@ def lead_delta_line(d: dict) -> str:
       + (", gap worse" if p.get("gap_worse") else "") + (", TTC worse" if p.get("ttc_worse") else "")
       + _participant_evidence(p) + "]" for p in parts)
   extra = d.get("candidate_only") or {}
+  if extra.get("unevaluable"):
+    out += f"; {extra['unevaluable']} flagged observations of this run without finite range or speed and no baseline participant"
   if extra.get("observations"):
     out += (f"; {extra['observations']} closing observations of this run without baseline correspondence (min gap {_fmt(extra.get('min_gap_m'))} m, "
             + f"min TTC {_fmt(extra.get('min_ttc_s'))} s)")

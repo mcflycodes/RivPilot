@@ -1676,7 +1676,7 @@ def test_unresolved_candidate_observations_block_and_hazards_fail():
     assert seen["status"] == om.FAIL and seen["gap_worse"] == 1, (mode, seen["deltas"][0]["result"])
     d = seen["deltas"][0]
     assert "gap worse (observation without baseline correspondence)" in d["result"]
-    assert d["candidate_only"] == {"frames": 1, "observations": 1, "anonymous": 1, "min_gap_m": 5., "t_min_gap": pytest.approx(7.),
+    assert d["candidate_only"] == {"frames": 1, "observations": 1, "anonymous": 1, "unevaluable": 0, "min_gap_m": 5., "t_min_gap": pytest.approx(7.),
                                    "min_ttc_s": pytest.approx(0.19, abs=0.01)}
     assert d["participants"][0]["candidate"]["unpaired_ambiguous_frames"] == 1
     # the same unidentified lead at the undisturbed range: nothing to compare, identity not settled, INCONCLUSIVE
@@ -1767,3 +1767,56 @@ def test_an_identity_less_blip_is_exempt_only_as_a_covered_tracks_own_reading():
         r["lead"] = "False"
     missing = om.compute(gone, baseline=base, run=run)["lead"]
     assert missing["status"] == om.INCONCLUSIVE and missing["deltas"][0]["participants"][1]["duplicate_of"] is None
+
+
+
+def test_a_flagged_lead_without_geometry_is_never_silently_skipped():
+  """Round 10: this run flags a second lead (track 9) with no finite range, or no finite speed, for a second while the baseline's
+  track 7 is fully covered and unchanged. The observation may be anything: neither lead safety nor the aggregate passes, in
+  open and closed loop. The same hole closed where a participant's own sighting lacks geometry (reported through it)."""
+  def tracked(shape):
+    rows = shape(_full_rows())
+    for r in rows:
+      if r["lead"] == "True":
+        r["lead_id"] = 7
+    return rows
+  for mode, shape, run in (("open", lambda rows: rows, _good_run()), ("closed", _closed, {**_good_run(), "mode": "closed", "counterfactual": {}})):
+    base = om.compute(tracked(shape), run=run)
+    bp = base["lead"]["per_episode"][0]["participants"]
+    assert [p["key"] for p in bp] == ["id:7"] and om.baseline_evidence_adequacy(bp[0])["adequate"]
+    judged = {**run, "overrides": {"RivPilotCombinedSpeed": "1"}}
+    same = om.compute(tracked(shape), baseline=base, run=judged)
+    assert same["lead"]["status"] == om.PASS and (mode == "open" or same["acceptance"]["overall"] == om.PASS), same["acceptance"]
+    for missing in ("lead2_d", "lead2_v"):
+      rows = tracked(shape)
+      for r in rows:
+        if 7. <= float(r["t"]) < 8.:
+          r["lead2"], r["lead2_id"], r["lead2_d"], r["lead2_v"] = "True", 9, 40., 0.
+          r[missing] = float("nan")
+      m = om.compute(rows, baseline=base, run=judged)
+      assert m["lead"]["status"] == om.INCONCLUSIVE and m["acceptance"]["overall"] != om.PASS, (mode, missing, m["lead"]["deltas"][0]["result"])
+      extra = m["lead"]["deltas"][0]["candidate_only"]
+      assert extra["unevaluable"] == 20 and extra["observations"] == 0, extra
+      assert "20 flagged observations of this run on judged frames without finite range or speed that no baseline participant accounts for" \
+        in m["lead"]["deltas"][0]["result"]
+      # the regression check is not disarmed by it: track 7 at 5 m on those frames still fails
+      for r in rows:
+        if 7. <= float(r["t"]) < 8.:
+          r["lead_d"], r["lead_v"] = 5., 0.
+      assert om.compute(rows, baseline=base, run=judged)["lead"]["status"] == om.FAIL
+    # the participant's own sighting without geometry: the baseline's frame it observed (coverage) or one it did not (unpaired), never skipped
+    for paired in (True, False):
+      base_rows = tracked(shape)
+      if not paired:
+        for r in base_rows:
+          if abs(float(r["t"]) - 7.) < 1e-6:
+            r["lead"] = "False"
+      b = om.compute(base_rows, run=run)
+      rows = tracked(shape)
+      for r in rows:
+        if abs(float(r["t"]) - 7.) < 1e-6:
+          r["lead_d"] = float("nan")
+      m = om.compute(rows, baseline=b, run=judged)
+      cand = m["lead"]["deltas"][0]["participants"][0]["candidate"]
+      assert m["lead"]["status"] == om.INCONCLUSIVE and m["acceptance"]["overall"] != om.PASS, (mode, paired, m["lead"]["deltas"][0]["result"])
+      assert (cand["unevaluable_frames"], cand["unpaired_observed_frames"]) == ((1, 0) if paired else (0, 1))
