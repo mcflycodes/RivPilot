@@ -8,7 +8,6 @@ import re
 import shlex
 import shutil
 import subprocess
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import capnproto
@@ -64,7 +63,7 @@ def native_params(tmp_path_factory):
 @pytest.mark.parametrize('started,healthy,offroad', [(False, True, True), (True, True, True),
                                                    (False, False, True), (False, True, False)])
 def test_manager_ticks_with_native_params(native_params, tmp_path, monkeypatch, started, healthy, offroad):
-  from openpilot.cereal import messaging
+  from openpilot.cereal import log, messaging
   from openpilot.common import params
   from openpilot.selfdrive.selfdrived import alertmanager
   from openpilot.sunnypilot.mapd import control_map_manager as manager
@@ -90,7 +89,12 @@ def test_manager_ticks_with_native_params(native_params, tmp_path, monkeypatch, 
       assert services == ['deviceState']
       return healthy
     def __getitem__(self, name):
-      return SimpleNamespace(started=started, networkMetered=False, networkType='wifi', thermalStatus='green')
+      device = log.DeviceState.new_message()
+      device.started = started
+      device.networkMetered = False
+      device.networkType = log.DeviceState.NetworkType.wifi
+      device.thermalStatus = log.DeviceState.ThermalStatus.ok
+      return device
 
   supervisor = manager.Supervisor(tmp_path / 'maps')
   real_tick = supervisor.tick
@@ -105,6 +109,8 @@ def test_manager_ticks_with_native_params(native_params, tmp_path, monkeypatch, 
   allowed = offroad and healthy and not started
   assert supervisor.permission.is_set() == allowed
   assert ticks[0][0] == allowed
+  assert supervisor.cool.is_set()
+  assert supervisor.network.is_set()
   assert bool(alerts) == allowed
   if allowed:
     assert 'Checking maps' in alerts[0][2]

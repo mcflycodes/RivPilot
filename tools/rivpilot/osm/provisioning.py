@@ -41,6 +41,8 @@ MAX_DATABASE = 512 * MIB
 # 2.79 GiB virtual / 1.0 GiB RSS). Bound resident use separately below.
 COMPILE_MAX_AS = 6144 * MIB
 COMPILE_MAX_RSS = 1536 * MIB
+# Cumulative thermal pause budget per attempt; cooling cannot extend it indefinitely.
+COMPILE_MAX_PAUSE = 10 * 60
 CACHE_BUDGET = 1024 * MIB
 WORK_BUDGET = 2048 * MIB
 MIN_FREE = 1024 * MIB
@@ -387,7 +389,7 @@ def compile_extract(source: Path, output: Path, work: Path, allowed: Callable[[]
   check_compile_headroom()
   with CompilerProcess(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
     previous = time.monotonic()
-    active_elapsed = 0.
+    active_elapsed = paused_elapsed = 0.
     paused = False
     peak_rss = peak_virtual = 0
     try:
@@ -417,9 +419,16 @@ def compile_extract(source: Path, output: Path, work: Path, allowed: Callable[[]
         if peak_rss > COMPILE_MAX_RSS:
           raise Unavailable('compile_memory_budget')
         current = time.monotonic()
-        if not paused:
+        if paused:
+          paused_elapsed += current - previous
+        else:
           active_elapsed += current - previous
         previous = current
+        if paused_elapsed >= COMPILE_MAX_PAUSE:
+          from openpilot.common.swaglog import cloudlog
+          cloudlog.event('control_map_compile_thermal_timeout', paused_seconds=paused_elapsed,
+                         pause_limit_seconds=COMPILE_MAX_PAUSE, error=True)
+          raise Unavailable('compile_thermal_timeout')
         if paused == cool():
           paused = not paused
           process.send_signal(signal.SIGSTOP if paused else signal.SIGCONT)

@@ -571,7 +571,7 @@ def test_compiler_excludes_thermal_pause_from_active_clock(tmp_path, monkeypatch
   work = tmp_path / 'work'
   work.mkdir()
   (tmp_path / 'source').write_bytes(b'source')
-  clock = iter([0, 1, 8000, 9000])
+  clock = iter([0, 7100, 7300, 7400])
   monkeypatch.setattr(p.time, 'monotonic', lambda: next(clock))
   signals = []
   temperatures = iter([False, False, True])

@@ -14,9 +14,22 @@ import time
 from functools import partial
 from pathlib import Path
 
+from openpilot.cereal import log
+
 from tools.rivpilot.osm.provisioning import (
   MAX_POSITION_AGE, RETRY_DELAY, ROOT, CompileDeferred, Unavailable, atomic_json, compile_extract, covers_position, download, provision, read_json,
 )
+
+
+def compiler_cool(device) -> bool:
+  return device.thermalStatus in (log.DeviceState.ThermalStatus.ok, log.DeviceState.ThermalStatus.warmDEPRECATED)
+
+
+def download_connected(device) -> bool:
+  network = log.DeviceState.NetworkType
+  return not device.networkMetered and device.networkType in (
+    network.wifi, network.ethernet, network.cell2G, network.cell3G, network.cell4G, network.cell5G,
+  )
 
 
 def worker(root: Path, position: dict, permission, network, cool) -> None:
@@ -123,11 +136,11 @@ def main() -> None:
         last_save = now
     offroad = (sm.all_checks(['deviceState']) and not sm['deviceState'].started
                and params.get_bool('IsOffroad'))
-    connected = not sm['deviceState'].networkMetered and sm['deviceState'].networkType != 'none'
+    connected = download_connected(sm['deviceState'])
     if offroad and not supervisor.last_offroad:
       set_offroad_alert('Offroad_ControlMapUnknown', not covers_position(ROOT, position, now),
                         'Checking maps; connect to unmetered internet while parked.')
-    supervisor.tick(offroad, connected, position, now, cool=sm['deviceState'].thermalStatus in ('green', 'yellow'))
+    supervisor.tick(offroad, connected, position, now, cool=compiler_cool(sm['deviceState']))
 
 
 if __name__ == '__main__':
