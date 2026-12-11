@@ -142,12 +142,15 @@ class Soundd(QuietMode):
 
   def update_alert(self, new_alert, episode=None):
     if episode is not None:
-      if episode == getattr(self, 'speed_guard_sound_episode', None):
+      episode_key = episode.split('/', 1)[0]
+      delivered = getattr(self, 'guard_sound_episodes', {})
+      if episode == delivered.get(episode_key):
         # Keep an ongoing single shot, but never restart it after preemption.
         if self.current_alert != new_alert:
           new_alert = AudibleAlert.none
       else:
-        self.speed_guard_sound_episode = episode
+        delivered[episode_key] = episode
+        self.guard_sound_episodes = delivered
         # A new episode must sound even if the last selected alert used prompt.
         self.current_alert = AudibleAlert.none
         self.current_sound_frame = 0
@@ -172,7 +175,7 @@ class Soundd(QuietMode):
     if sm.updated['selfdriveState']:
       new_alert = sm['selfdriveState'].alertSound.raw
       alert_type = sm['selfdriveState'].alertType
-      episode = alert_type if alert_type.startswith('speedBelowTarget/warning/episode/') else None
+      episode = alert_type if alert_type.startswith(('speedBelowTarget/warning/episode/', 'uncertainStop/warning/episode/')) else None
       self.update_alert(new_alert, episode)
     elif check_selfdrive_timeout_alert(sm):
       self.update_alert(AudibleAlert.warningImmediateSystem)

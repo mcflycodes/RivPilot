@@ -28,7 +28,7 @@ env:
 
 jobs:
   build:
-    name: Build staging prebuilt
+    name: ${{ inputs.trial && 'Trial prebuilt (read-only)' || 'Build staging prebuilt' }}
     if: github.repository == 'mcflycodes/RivPilot' && (inputs.trial || github.ref == 'refs/heads/main')
     timeout-minutes: 120
     runs-on: ubuntu-24.04-arm
@@ -402,6 +402,8 @@ jobs:
 
           # --- guard: every shared lib the binaries need must be resolvable (verbatim from 3X workflow) ---
           fail=0
+          test -e /usr/lib/aarch64-linux-gnu/libz.so.1 || { echo "::error::AGNOS rootfs lacks libz.so.1"; exit 1; }
+          test -e /usr/lib/aarch64-linux-gnu/libexpat.so.1 || { echo "::error::AGNOS rootfs lacks libexpat.so.1"; exit 1; }
           while read -r bin; do
             head -c 4 "$bin" | grep -q ELF || continue
             d=$(dirname "$bin")
@@ -414,6 +416,11 @@ jobs:
             for need in $(readelf -d "$bin" 2>/dev/null | grep -oP 'Shared library: \[\K[^]]+'); do
               case "$need" in
                 libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|libstdc++.so.*|libgcc_s.so.*) continue ;;
+              esac
+              # Verified AGNOS 20.6 system sonames needed by the vendored osmium wheel only.
+              case "$bin:$need" in
+                "${OUTPUT_DIR}/openpilot/third_party/control_map_deps/"*:libz.so.1|\
+                "${OUTPUT_DIR}/openpilot/third_party/control_map_deps/"*:libexpat.so.1) continue ;;
               esac
               found=0
               for p in "${dirs[@]}"; do

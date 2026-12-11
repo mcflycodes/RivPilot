@@ -245,7 +245,9 @@ translated (an offline replay limitation, not an onroad one).
 
 Two other upstream files carry fork changes and can conflict the same way:
 
-- `.github/workflows/build-prebuilt-arm.yaml`: preserve manual-only dispatch, exact source SHA,
+- `.github/workflows/build-prebuilt-arm.yaml` (caller) and
+  `.github/workflows/build-prebuilt-arm-job.yaml` (shared job): port upstream build-body
+  changes into the shared job even when Git reports no conflict; keep watching the caller too. Preserve manual-only dispatch, exact source SHA,
   main ancestry and successful main push CI checks, local gates, candidate-only publishing,
   hash manifest and authenticated build receipt. Do not restore upstream auto-publishing.
 - `.github/workflows/promote-release.yaml`: preserve environment approval, exact-commit

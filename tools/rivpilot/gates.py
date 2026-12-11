@@ -21,7 +21,7 @@ Gates, in order (all must pass):
             literal list of names, any other use of that name in a scanned file, a name that cannot
             be resolved without importing it, or a star import, fails the gate. A harness change has
             to be committed in the manifest and shows up in review (`--write-harness-manifest`
-            regenerates it)
+            regenerates it); the standalone guard baseline generator is also hashed to pin its base-source hashes
   patches   tools/rivpilot/tests: the collected tests are exactly gate-inventory.json "patch_tests",
             and every one of them passes (no failure, error, skip, xfail, or failing subtest)
   upstream  upstream tests for the code the fork touches: every module in "upstream_modules" is
@@ -85,6 +85,8 @@ DISABLED_PLUGINS = ["cacheprovider", "unraisableexception", "threadexception"]
 # printed at the start of a line on stderr, which the runs' log captures; "in: <obj>", "in sys.unraisablehook: ...",
 # "on calling ctypes callback", "while calling deallocator" (3.13)
 IGNORED_REPORT = re.compile(r"^Exception ignored ")
+# Standalone subprocess source, pinned as bytes (not a pytest plugin import closure).
+BASELINE_GENERATOR = "tools/rivpilot/replay/generate_guard_baseline.py"
 HARNESS_FILES = [INVENTORY, "tools/rivpilot/tests/__init__.py", "tools/rivpilot/tests/host_env.py"]
 RUN_ENV_DROPPED = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
 PATCH_TESTS = "tools/rivpilot/tests"
@@ -569,7 +571,7 @@ def harness_items(root):
   from _pytest.config.findpaths import CONFIG_LOADERS_BY_NAME  # pytest's own list of configuration file names
   targets = [Path(PATCH_TESTS), *(Path(d) for d in UPSTREAM_DIRS)]
   folders = sorted({anc for t in targets for anc in (t, *t.parents)})
-  items = {}
+  items = {BASELINE_GENERATOR: file_digest(root / BASELINE_GENERATOR)}
   tree_seeds = [("gate package", p.relative_to(root)) for p in sorted((root / GATE_PACKAGE).glob("*.py"))]
   tree_seeds += [("harness file", Path(rel)) for rel in HARNESS_FILES]
   for dotted in [*GATE_PLUGINS, GATE_RUNNER]:
@@ -610,7 +612,8 @@ def harness_items(root):
 
 def read_manifest(root):
   lines = (Path(root) / HARNESS_MANIFEST).read_text().splitlines()
-  return dict(reversed(line.split("  ", 1)) for line in lines if line and not line.startswith("#"))
+  entries = (line.split("  ", 1) for line in lines if line and not line.startswith("#"))
+  return {label: digest for digest, label in entries}
 
 
 def write_manifest(root):

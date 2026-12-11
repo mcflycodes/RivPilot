@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import resource
 import shutil
 import signal
 import sqlite3
@@ -36,16 +37,25 @@ MIB = 1024 * 1024
 MAX_SOURCE = 1024 * MIB
 RETAIN_SOURCE = 512 * MIB
 MAX_DATABASE = 512 * MIB
+# Sparse indexes reserve more address space than resident RAM (Colorado measured
+# 2.79 GiB virtual / 1.0 GiB RSS). Bound resident use separately below.
+COMPILE_MAX_AS = 6144 * MIB
+COMPILE_MAX_RSS = 1536 * MIB
+# Cumulative thermal pause budget per attempt; cooling cannot extend it indefinitely.
+COMPILE_MAX_PAUSE = 10 * 60
 CACHE_BUDGET = 1024 * MIB
 WORK_BUDGET = 2048 * MIB
 MIN_FREE = 1024 * MIB
 MAX_REGIONS = 3
-RETRY_DELAY = 6 * 3600
 CATALOG_VERSION = 1
 
 
 class Unavailable(ValueError):
   pass
+
+
+class CompileDeferred(Unavailable):
+  """No compiler started; the session owner records this failed attempt."""
 
 
 def read_json(path: Path) -> dict:
@@ -306,6 +316,65 @@ def download(url: str, output: Path, limit: int, allowed: Callable[[], bool]) ->
   check_offroad(allowed)
 
 
+def check_compile_headroom() -> None:
+  try:
+    line = next(line for line in Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:'))
+    _, value, unit = line.split()
+    if unit != 'kB':
+      raise ValueError('unexpected memory unit')
+    available = int(value) * 1024
+  except (OSError, ValueError, StopIteration) as exc:
+    raise CompileDeferred('compile_memory_headroom_unknown') from exc
+  if available < COMPILE_MAX_RSS:
+    raise CompileDeferred('compile_memory_headroom')
+
+
+class CompilerMemoryTeardown(Unavailable):
+  """Readable status with no memory fields: the mm is gone, possibly before exit_notify."""
+
+
+class CompilerProcess(subprocess.Popen):
+  """Keep Popen's wait/timeout/locking semantics, collecting this PID's Linux rusage."""
+  peak_rss_bytes: int | None = None
+
+  def _wait4(self, pid, flags):
+    waited, status, usage = os.wait4(pid, flags)
+    if waited == self.pid:
+      self.peak_rss_bytes = usage.ru_maxrss * 1024  # Linux reports KiB.
+    return waited, status
+
+  def _internal_poll(self, _deadstate=None):
+    # Popen.poll and send_signal otherwise reap via waitpid, losing final rusage.
+    # CPython's POSIX implementation hook is absent from the public type stub.
+    return super()._internal_poll(_deadstate, _waitpid=self._wait4)  # ty: ignore[missing-attribute]
+
+  def _try_wait(self, wait_flags):
+    # Popen.wait calls this with its waitpid lock held.
+    try:
+      return self._wait4(self.pid, wait_flags)
+    except ChildProcessError:
+      # A vanished /proc entry can mean another waiter already reaped the child.
+      # Popen also maps ECHILD to returncode 0, but that cannot prove its RSS peak.
+      # The final memory check fails closed; database/digest checks separately
+      # reject missing or invalid output before any publication.
+      return self.pid, 0
+
+
+def compiler_memory(pid: int) -> tuple[int, int]:
+  """Linux high-water marks include peaks between the watchdog's 250 ms samples."""
+  try:
+    fields = {line.split(':', 1)[0]: int(line.split()[1]) * 1024
+              for line in Path(f'/proc/{pid}/status').read_text().splitlines()
+              if line.startswith(('VmRSS:', 'VmHWM:', 'VmPeak:'))}
+    if not fields:
+      raise CompilerMemoryTeardown('compile_memory_teardown')
+    return max(fields['VmRSS'], fields['VmHWM']), fields['VmPeak']
+  except CompilerMemoryTeardown:
+    raise
+  except (OSError, KeyError, ValueError, IndexError) as exc:
+    raise Unavailable('compile_memory_unavailable') from exc
+
+
 def compile_extract(source: Path, output: Path, work: Path, allowed: Callable[[], bool],
                     *, cool: Callable[[], bool] = lambda: True) -> None:
   """Bound disk, memory, CPU and elapsed time; cancellation kills the compiler as well."""
@@ -316,31 +385,73 @@ def compile_extract(source: Path, output: Path, work: Path, allowed: Callable[[]
   command = [sys.executable, '-m', 'tools.rivpilot.osm.provisioning', '--compile', str(source), str(output), str(work / 'bounds.json')]
   check_offroad(allowed)
   budget = staging_budget(source.stat().st_size)
-  with subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+  check_compile_headroom()
+  with CompilerProcess(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
     previous = time.monotonic()
-    active_elapsed = 0.
+    active_elapsed = paused_elapsed = 0.
     paused = False
+    peak_rss = peak_virtual = 0
     try:
       while process.poll() is None:
         check_offroad(allowed)
         size = sum(p.stat().st_size for p in work.rglob('*') if p.is_file())
         check_space(work, MAX_DATABASE)
+        try:
+          rss, virtual = compiler_memory(process.pid)
+        except Unavailable as exc:
+          # Only a readable status with all Vm fields absent gets the longer
+          # grace: its mm cannot allocate again. Unreadable/malformed status
+          # retains the short fail-closed bound.
+          deadline = time.monotonic() + (10. if isinstance(exc, CompilerMemoryTeardown) else .25)
+          while True:
+            check_offroad(allowed)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+              raise Unavailable('compile_memory_unavailable') from None
+            try:
+              process.wait(timeout=min(.25, remaining))
+              break
+            except subprocess.TimeoutExpired:
+              pass
+          break
+        peak_rss, peak_virtual = max(peak_rss, rss), max(peak_virtual, virtual)
+        if peak_rss > COMPILE_MAX_RSS:
+          raise Unavailable('compile_memory_budget')
         current = time.monotonic()
-        if not paused:
+        if paused:
+          paused_elapsed += current - previous
+        else:
           active_elapsed += current - previous
         previous = current
+        if paused_elapsed >= COMPILE_MAX_PAUSE:
+          from openpilot.common.swaglog import cloudlog
+          cloudlog.event('control_map_compile_thermal_timeout', paused_seconds=paused_elapsed,
+                         pause_limit_seconds=COMPILE_MAX_PAUSE, error=True)
+          raise Unavailable('compile_thermal_timeout')
         if paused == cool():
           paused = not paused
           process.send_signal(signal.SIGSTOP if paused else signal.SIGCONT)
         if size > budget or active_elapsed > 7200:
           raise Unavailable('compile_resource_budget')
         time.sleep(.25)
+      # Every reap path uses wait4, including poll and Popen's signal checks.
+      # Missing per-child accounting (e.g. an external reaper) is not a zero peak.
+      if process.peak_rss_bytes is None:
+        raise Unavailable('compile_memory_unavailable')
+      peak_rss = max(peak_rss, process.peak_rss_bytes)
+      if peak_rss > COMPILE_MAX_RSS:
+        raise Unavailable('compile_memory_budget')
       if process.returncode:
         raise Unavailable('compile_failed')
     finally:
       if process.poll() is None:
         process.kill()
         process.wait()
+      from openpilot.common.swaglog import cloudlog
+      metrics = {'peak_rss_bytes': peak_rss, 'peak_virtual_bytes': peak_virtual,
+                 'rss_limit_bytes': COMPILE_MAX_RSS, 'address_space_limit_bytes': COMPILE_MAX_AS}
+      cloudlog.event('control_map_compile_memory', **metrics)
+      print(json.dumps({'event': 'control_map_compile_memory', **metrics}), flush=True)
 
 
 def provision(root: Path, lat: float, lon: float, allowed: Callable[[], bool], *, now: float | None = None,
@@ -365,11 +476,8 @@ def provision(root: Path, lat: float, lon: float, allowed: Callable[[], bool], *
     if (entry['id'].split(':', 1)[0] == selected and west + .125 <= lon <= east - .125 and south + .125 <= lat <= north - .125
         and now - entry['source_time'] < REFRESH_AGE):
       return 'ready'
-  retry = read_json(root / 'attempt.json').get('after', 0)
-  if now < retry:
-    return 'waiting_retry'
   check_capacity(root, 16 * MIB)
-  atomic_json(root / 'attempt.json', {'after': now + RETRY_DELAY}, allowed)
+  check_compile_headroom()
   keep = {e['sha256'] + '.sqlite3' for e in read_json(root / 'catalog.json').get('regions', []) if isinstance(e, dict) and isinstance(e.get('sha256'), str)}
   for orphan in root.glob('*.sqlite3'):
     check_offroad(allowed)
@@ -408,11 +516,6 @@ def provision(root: Path, lat: float, lon: float, allowed: Callable[[], bool], *
     if not re.fullmatch('[0-9a-fA-F]{32}', checksum):
       raise Unavailable('invalid_source_checksum')
     if cached_source.get('url') != url or cached_source.get('md5') != checksum.lower() or not source.exists() or digest(source, 'md5') != checksum.lower():
-      # At most one regional download per day, including failed transfers/reboots.
-      budget = read_json(root / 'download.json').get('after', 0)
-      if now < budget:
-        return 'waiting_download_budget'
-      atomic_json(root / 'download.json', {'after': now + DAY}, allowed)
       fetch(url, work / 'source.osm.pbf', MAX_SOURCE, allowed)
       if digest(work / 'source.osm.pbf', 'md5') != checksum.lower():
         raise Unavailable('source_checksum_mismatch')
@@ -457,10 +560,10 @@ def provision(root: Path, lat: float, lon: float, allowed: Callable[[], bool], *
 
 
 def main() -> None:
-  import resource
   if len(sys.argv) != 5 or sys.argv[1] != '--compile':
     raise SystemExit('internal compiler invocation only')
-  resource.setrlimit(resource.RLIMIT_AS, (2 * 1024 ** 3, 2 * 1024 ** 3))
+  Path('/proc/self/oom_score_adj').write_text('1000')
+  resource.setrlimit(resource.RLIMIT_AS, (COMPILE_MAX_AS, COMPILE_MAX_AS))
   resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_DATABASE, MAX_DATABASE))
   resource.setrlimit(resource.RLIMIT_CPU, (3600, 3600))
   os.nice(15)
@@ -468,7 +571,9 @@ def main() -> None:
   bounds = tuple(read_json(Path(sys.argv[4]))['bounds'])
   if len(bounds) != 4:
     raise SystemExit('invalid bounds')
-  build(Path(sys.argv[2]), Path(sys.argv[3]), location_index='sparse_file_array', bounds=bounds,
+  # Anonymous mmap avoids an index backing file that exceeds RLIMIT_FSIZE.
+  # The RSS watchdog bounds resident use; database/staging disk limits are unchanged.
+  build(Path(sys.argv[2]), Path(sys.argv[3]), location_index='sparse_mmap_array', bounds=bounds,
         geometry=read_json(Path(sys.argv[4])).get('geometry'))
 
 
