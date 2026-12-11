@@ -182,7 +182,7 @@ def test_state_oserror_never_escapes_or_starts_worker(rig, monkeypatch, offroad,
     rig.tick(s, offroad=offroad, onroad=not offroad)
   assert not rig.calls
   if offroad:
-    assert rig.alerts[-1][2] == 'map state unreadable'
+    assert rig.alerts[-1][2] == 'Map setup temporarily unavailable; will retry next parked session'
 
 
 @pytest.mark.parametrize('offroad', [True, False])
@@ -300,3 +300,136 @@ def test_main_loop_logs_map_error_and_continues(rig, monkeypatch):
     m.main()
   assert len(errors) == 2 and len(calls) == 3
   assert not supervisor.permission.is_set() and not rig.calls
+
+
+def test_fork_enomem_skips_park_then_retries(rig):
+  import errno
+  s = rig.supervisor()
+  factory = s.factory
+  launches = []
+  class NoMemory:
+    def __init__(self, **kwargs):
+      pass
+    def start(self):
+      launches.append(True)
+      raise OSError(errno.ENOMEM, 'fork')
+  s.factory = NoMemory
+  rig.tick(s)
+  assert p.read_json(rig.root / 'attempt.json')['failures'] == 0
+  assert rig.alerts[-1][2] == 'Map setup temporarily unavailable; will retry next parked session'
+  s.factory = factory
+  for _ in range(3):
+    rig.tick(s)
+  rig.tick(rig.supervisor())  # the consumed reservation survives reboot
+  assert len(launches) == 1 and not rig.calls
+  rig.tick(s, offroad=False, onroad=True)
+  rig.tick(s)
+  assert len(rig.calls) == 1
+  assert p.read_json(rig.root / 'attempt.json')['failures'] == 1
+
+
+def test_drive_start_enospc_retries_next_park_without_driving_io(rig, monkeypatch):
+  import errno
+  from tools.rivpilot.osm import attempts
+  s = rig.supervisor()
+  rig.tick(s)
+  original = attempts.atomic_json
+  writes = []
+  def fail_once(path, *args):
+    if path.name == 'park-session.json':
+      writes.append(path)
+      if len(writes) == 1:
+        raise OSError(errno.ENOSPC, 'session write')
+    return original(path, *args)
+  monkeypatch.setattr(attempts, 'atomic_json', fail_once)
+  for _ in range(10):
+    rig.tick(s, offroad=False, onroad=True)
+  assert len(writes) == 1 and len(rig.calls) == 1
+  rig.tick(s)
+  assert len(rig.calls) == 2
+  assert p.read_json(rig.root / 'attempt.json')['failures'] == 2
+  assert all(alert[2] != 'map state unreadable' for alert in rig.alerts)
+
+
+def test_state_read_eio_skips_park_then_recovers(rig, monkeypatch):
+  import errno
+  from tools.rivpilot.osm import attempts
+  original = attempts.load_state
+  reads = []
+  def fail_once(path):
+    reads.append(path)
+    if len(reads) == 1:
+      raise OSError(errno.EIO, 'session read')
+    return original(path)
+  monkeypatch.setattr(attempts, 'load_state', fail_once)
+  s = rig.supervisor()
+  for _ in range(3):
+    rig.tick(s)
+  assert len(reads) == 1 and not rig.calls
+  for _ in range(10):
+    rig.tick(s, offroad=False, onroad=True)
+  assert len(reads) == 1
+  rig.tick(s)
+  assert len(rig.calls) == 1
+  assert p.read_json(rig.root / 'attempt.json')['failures'] == 1
+
+
+def test_position_write_failure_does_not_bypass_ignition_kill_or_refund(rig, monkeypatch):
+  from openpilot.cereal import log, messaging
+  from openpilot.common import params
+  class StopLoop(BaseException):
+    pass
+  killed, errors, writes = [], [], []
+  class Running:
+    pid = 123
+    alive = True
+    def __init__(self, **kwargs):
+      pass
+    def start(self):
+      pass
+    def is_alive(self):
+      return self.alive
+    def kill(self):
+      self.alive = False
+      killed.append('worker')
+    def join(self):
+      pass
+  s = m.Supervisor(rig.root, factory=Running, version='v1', kill_group=lambda *_: killed.append('group'))
+  rig.tick(s)  # a running attempt whose ignition cancellation must be refunded
+  step = [-1]
+  class State:
+    updated = {'gpsLocationSP': True}
+    valid = {'gpsLocationSP': True}
+    def update(self, _):
+      step[0] += 1
+      if step[0] == 3:
+        raise StopLoop
+    def all_checks(self, _):
+      return True
+    def __getitem__(self, name):
+      if name == 'gpsLocationSP':
+        return SimpleNamespace(hasFix=True, latitude=1., longitude=1., horizontalAccuracy=1.)
+      device = log.DeviceState.new_message()
+      device.started = step[0] < 2
+      device.networkType = log.DeviceState.NetworkType.none  # don't start another worker after refund
+      device.thermalStatus = log.DeviceState.ThermalStatus.ok
+      return device
+  original = m.atomic_json
+  def write(path, *args):
+    if path.name == 'position.json':
+      writes.append(path)
+      raise OSError('position storage unavailable')
+    return original(path, *args)
+  monkeypatch.setattr(m, 'atomic_json', write)
+  monkeypatch.setattr(m, 'ROOT', rig.root)
+  monkeypatch.setattr(m, 'Supervisor', lambda _: s)
+  monkeypatch.setattr(params, 'Params', lambda: SimpleNamespace(get_bool=lambda _: step[0] == 2))
+  monkeypatch.setattr(messaging, 'SubMaster', lambda _: State())
+  monkeypatch.setattr(m.time, 'time', lambda: 1000. + step[0] * 61.)
+  monkeypatch.setattr(m.time, 'sleep', lambda _: None)
+  monkeypatch.setattr(m, 'log_map_error', lambda exc: errors.append(exc))
+  with pytest.raises(StopLoop):
+    m.main()
+  assert len(writes) == 3 and len(errors) == 3
+  assert killed == ['group', 'worker']
+  assert p.read_json(rig.root / 'attempt.json')['failures'] == 0

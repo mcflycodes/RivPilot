@@ -1711,6 +1711,10 @@
     "tools/rivpilot/tests/test_mapd_sessions.py::test_installed_version_uses_head_or_build_stamp[-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb]",
     "tools/rivpilot/tests/test_mapd_sessions.py::test_installed_version_uses_head_or_build_stamp[--None]",
     "tools/rivpilot/tests/test_mapd_sessions.py::test_main_loop_logs_map_error_and_continues",
+    "tools/rivpilot/tests/test_mapd_sessions.py::test_fork_enomem_skips_park_then_retries",
+    "tools/rivpilot/tests/test_mapd_sessions.py::test_drive_start_enospc_retries_next_park_without_driving_io",
+    "tools/rivpilot/tests/test_mapd_sessions.py::test_state_read_eio_skips_park_then_recovers",
+    "tools/rivpilot/tests/test_mapd_sessions.py::test_position_write_failure_does_not_bypass_ignition_kill_or_refund",
     "tools/rivpilot/tests/test_mapd_thermal.py::test_thermal_failure_reuses_source_on_next_attempt"
   ],
   "upstream_modules": {
