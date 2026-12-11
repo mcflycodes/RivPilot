@@ -505,8 +505,6 @@ jobs:
             -v "${RUNNER_TEMP}/venv:/root/venv" \
             -v "${RUNNER_TEMP}/ap_build.sh:/build.sh:ro" \
             ap-agnos:local bash /build.sh
-          # SCons creates cache directories as container root. The host cache action runs as the runner.
-          sudo chown -R "$(id -u):$(id -g)" "${SCONS_CACHE_DIR}"
 
       - name: Release docker image + build dir (14 GB disk)
         run: |
