@@ -1,4 +1,4 @@
-name: Build Prebuilt (ARM)
+name: Build Prebuilt (ARM) — FFmpeg diagnostic
 
 # RivPilot release builds are dispatched manually with a reviewed source SHA on main.
 # The existing publisher generates rivpilot-staging; promotion is a separate approved operation.
@@ -41,19 +41,6 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    if: github.repository == 'mcflycodes/RivPilot' && !inputs.trial && github.ref == 'refs/heads/main'
-    permissions:
-      contents: write
-      actions: read
-    concurrency:
-      group: rivpilot-staging-writer
-      cancel-in-progress: false
-    uses: ./.github/workflows/build-prebuilt-arm-job.yaml
-    with:
-      source_sha: ${{ inputs.source_sha }}
-      trial: false
-
   trial:
     if: github.repository == 'mcflycodes/RivPilot' && inputs.trial
     permissions:
