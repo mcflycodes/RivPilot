@@ -5,6 +5,7 @@ the recorded-plan and synthetic-seam approximations and checks they say so; the 
 tools/rivpilot/acados/ and, on a host that built one, is loaded only from a --native-solver-dir.
 """
 import json
+import math
 import subprocess
 from dataclasses import fields
 from pathlib import Path
@@ -2220,3 +2221,51 @@ def test_identical_inputs_judge_identically_at_full_precision():
     older = {**base, "lead": {**base["lead"], "ledger": {**ledger, "format": rounded_format}}}
     o = om.compute([dict(r) for r in rows], baseline=older, run=judged)["lead"]
     assert o["status"] == om.INCONCLUSIVE and "another format" in o["status_reason"] and o["account"] is None
+
+
+def test_gap_regressions_count_only_under_the_relevance_floor():
+  """Round 14 (coordinator's design decision): a gap regression counts only when this run's reading is under max(10 m, 3 s x ego
+  speed) on its frame, mirroring the TTC floor; relative plant drift is never netted out. A non-closing lead about 88 m ahead at
+  highway speed 1.0075 m closer is no FAIL (a diagnostic); the same regression at 25 m is; stopped behind a lead at 4 m against 6 m
+  is; at the floor the comparison is exact (just inside counts, at and just outside do not), on both terms. Both modes."""
+  def with_second(shape, gap, v_ego=None, lead_v=None) -> list[dict]:
+    rows = _tracked_full_rows(shape)
+    for r in rows:
+      if 20. <= float(r["t"]) < 22.:
+        if v_ego is not None:
+          r["v_ego"] = r["v_rec"] = v_ego  # the recording's speed too: the closed-loop scene stays valid
+        r["lead2"], r["lead2_id"], r["lead2_d"], r["lead2_v"] = "True", 9, gap, float(r["v_ego"]) if lead_v is None else lead_v
+    return rows
+  highway = 60. / om.MPH
+  for mode, shape, make_run in _MODES:
+    run = make_run()
+    judged = {**run, "overrides": {"RivPilotCombinedSpeed": "1"}}
+    for base_gap, cand_gap, v_ego, expected in ((88.52142333984375, 88.52142333984375 - 1.0075, None, om.PASS), (25., 25. - 1.04, None, om.FAIL),
+                                                (6., 4., 0., om.FAIL),
+                                                (62., math.nextafter(60., 0.), 20., om.FAIL), (62., 60., 20., om.PASS),
+                                                (62., math.nextafter(60., 100.), 20., om.PASS), (12., math.nextafter(10., 0.), 0., om.FAIL),
+                                                (12., 10., 0., om.PASS), (12., math.nextafter(10., 100.), 0., om.PASS)):
+      base = om.compute(with_second(shape, base_gap, v_ego), run=run)
+      m = om.compute(with_second(shape, cand_gap, v_ego), baseline=base, run=judged)
+      track = _tracks(m["lead"])["id 9"]
+      assert m["lead"]["status"] == expected, (mode, base_gap, cand_gap, v_ego, m["lead"]["status_reason"])
+      assert expected != om.FAIL or m["acceptance"]["overall"] == om.FAIL  # (a changed ego speed moves other components, not the lead)
+      assert track["gap_worse"] == (expected == om.FAIL) and track["gap_closer_beyond_floor"] == (expected == om.PASS)
+      assert track["candidate"]["min_gap_m"] == cand_gap and track["gap_m"] == pytest.approx(cand_gap - base_gap, abs=0.006)  # a report field
+      assert track["candidate"]["min_relevant_gap_m"] == (cand_gap if expected == om.FAIL else None)
+      assert om.gap_relevance_floor(highway if v_ego is None else v_ego) == max(10., 3. * (highway if v_ego is None else v_ego))
+      if expected == om.FAIL:
+        assert m["lead"]["account"]["gap_worse"] == ["id 9"] and "gap worse (id 9)" in m["lead"]["status_reason"]
+      else:
+        lines = om.account_lines(m["lead"]["account"])
+        assert any("id 9:" in line and "closer beyond the gap relevance floor (diagnostic, not a verdict)" in line for line in lines)
+        assert om.account_lines(m["lead"]["account"], regressions_only=True) == []
+    # an unmatched reading (no baseline track) against the baseline's worst gap over the run (30.25 m here): the same rule; under the
+    # floor it fails, beyond the floor (20 m at 5 m/s, floor 15 m) it is a diagnostic on an inconclusive verdict
+    base = om.compute(_tracked_full_rows(shape), run=run)
+    for cand_gap, v_ego, worse, diagnostic in ((25., None, True, False), (88., None, False, False), (20., 5., False, True)):
+      m = om.compute(with_second(shape, cand_gap, v_ego), baseline=base, run=judged)
+      u = m["lead"]["account"]["unmatched"]
+      assert m["lead"]["status"] == (om.FAIL if worse else om.INCONCLUSIVE), (mode, cand_gap, v_ego, m["lead"]["status_reason"])
+      assert u["min_gap_m"] == cand_gap and u["min_relevant_gap_m"] == (cand_gap if worse else None) and u["gap_closer_beyond_floor"] == diagnostic
+      assert ("observation without baseline correspondence" in m["lead"]["account"]["gap_worse"]) == worse

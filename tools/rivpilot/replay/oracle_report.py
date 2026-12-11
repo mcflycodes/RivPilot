@@ -427,8 +427,9 @@ def render(runs: dict[tuple[str, str], dict], main_ref: str = "", head: str = ""
     "is compared through the object's track on the worst gap and worst TTC over all readings; a reading on a frame the baseline has no " +
     "evidence for, a reading of an object the baseline never tracked (measured against the baseline's worst figures over the run), a " +
     "reading without finite geometry in either run, an object of the baseline the run does not observe, and every observation on a frame " +
-    "that is not judged is not accounted for, so the verdict is at best inconclusive; a worse gap (1 m) or TTC (0.5 s, under 10 s; a " +
-    "baseline that never closed on the object has no TTC to spare) is a FAIL whatever else is unaccounted for; the baseline's own " +
+    "that is not judged is not accounted for, so the verdict is at best inconclusive; a worse gap (1 m, on a reading under max(10 m, 3 s x " +
+    "ego speed); a closer gap beyond that floor is a diagnostic) or TTC (0.5 s, under 10 s; a baseline that never closed on the object " +
+    "has no TTC to spare) is a FAIL whatever else is unaccounted for; the baseline's own " +
     "evidence of a track must be adequate (no unobserved run of judged frames over 0.25 s, 90 % of them observed, the 1 s " +
     "closest-approach tail within its span observed), else it is a same-input diagnostic; the baseline's encounters organise the report " +
     "and carry the brake-onset comparison, they establish no coverage), stops (recorded held stops and " +

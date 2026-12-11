@@ -1666,6 +1666,7 @@
     "tools/rivpilot/tests/test_planner_oracle.py::test_invalid_readings_never_hide_finite_ones",
     "tools/rivpilot/tests/test_planner_oracle.py::test_frame_identity_is_exact_and_a_repeated_log_time_is_ambiguous",
     "tools/rivpilot/tests/test_planner_oracle.py::test_identical_inputs_judge_identically_at_full_precision",
+    "tools/rivpilot/tests/test_planner_oracle.py::test_gap_regressions_count_only_under_the_relevance_floor",
     "tools/rivpilot/tests/test_planner_oracle.py::test_long_control_command_can_differ_from_the_published_a_target",
     "tools/rivpilot/tests/test_planner_oracle.py::test_report_tracking_stretches_come_from_the_frames",
     "tools/rivpilot/tests/test_planner_oracle.py::test_metrics_on_rows_alone",

@@ -77,6 +77,8 @@ EPISODE_PAD_S = 0.5  # s around a baseline lead episode when the same window is 
 GAP_WORSE_M = 1.0
 TTC_WORSE_S = 0.5
 TTC_RELEVANT_S = 10.0  # a worse minimum TTC counts only when this run's minimum TTC is under this (beyond it a 0.5 s delta is noise)
+GAP_RELEVANT_MIN_M = 10.0  # a worse gap counts only on a reading under max(GAP_RELEVANT_MIN_M, GAP_RELEVANT_HEADWAY_S x ego speed): the
+GAP_RELEVANT_HEADWAY_S = 3.0  # ... 10 m term keeps stopped and crawling queues in scope; beyond the floor a 1 m delta on a distant lead is noise
 ONSET_LATER_S = 0.25  # a later brake onset counts only when this run did not end further from the lead than the baseline
 REPRODUCTION_TOL = 0.05  # m/s^2
 LEAD_SOURCES = ("lead0", "lead1")
@@ -896,13 +898,22 @@ def _group_readings(obs: list) -> dict[str, list]:
   return grouped
 
 
+def gap_relevance_floor(v: float) -> float:
+  """A gap reading under this on a frame with ego speed v is within the gap verdict's scope (exact: no rounding)."""
+  return max(GAP_RELEVANT_MIN_M, GAP_RELEVANT_HEADWAY_S * v)
+
+
 def _worst_reading(fig: dict, readings: list, v: float, t: float) -> None:
-  """Fold one frame's readings of one object into its figures: the worst gap over the readings, the worst TTC over the
-  closing ones (a reading that is not closing has no TTC)."""
+  """Fold one frame's readings of one object into its figures: the worst gap over the readings, the worst gap over the
+  readings under the gap relevance floor on this frame (the gap verdict's scope), the worst TTC over the closing ones (a
+  reading that is not closing has no TTC)."""
   gap = min(g for g, _lv in readings)
   ttcs = [g / (v - lv) for g, lv in readings if v - lv > LEAD_CLOSING_V]
   if fig["min_gap_m"] is None or gap < fig["min_gap_m"]:
     fig["min_gap_m"], fig["t_min_gap"] = gap, t
+  relevant = [g for g, _lv in readings if g < gap_relevance_floor(v)]
+  if relevant and (fig["min_relevant_gap_m"] is None or min(relevant) < fig["min_relevant_gap_m"]):
+    fig["min_relevant_gap_m"], fig["t_min_relevant_gap"] = min(relevant), t
   if ttcs:
     fig["closing_frames"] += 1
     if fig["min_ttc_s"] is None or min(ttcs) < fig["min_ttc_s"]:
@@ -910,7 +921,8 @@ def _worst_reading(fig: dict, readings: list, v: float, t: float) -> None:
 
 
 def _figures() -> dict:
-  return {"min_gap_m": None, "t_min_gap": None, "min_ttc_s": None, "t_min_ttc": None, "closing_frames": 0}
+  return {"min_gap_m": None, "t_min_gap": None, "min_relevant_gap_m": None, "t_min_relevant_gap": None, "min_ttc_s": None, "t_min_ttc": None,
+          "closing_frames": 0}
 
 
 def _track_adequacy(track: dict, judged: list[float]) -> dict:
@@ -977,11 +989,14 @@ def lead_account(rows: list[dict], ledger: dict, mode: str = "open") -> dict:
   worst figures over the whole run. Not accounted for, so at best INCONCLUSIVE: a reading without finite geometry in
   either run, an object of the baseline this run does not observe (missing, or ambiguous when its slot carries another
   identity), and every unpaired or unmatched reading. A regression is a FAIL whatever else is unaccounted for: a track's
-  or the unmatched readings' worst gap under the baseline's by more than GAP_WORSE_M, or worst TTC under it by more than
-  TTC_WORSE_S while under TTC_RELEVANT_S (a baseline that never closed on an object it observed has no TTC to spare, so
-  a relevant TTC on it is worse); the comparisons are on the unrounded figures and differences, rounding is for the
-  report only. A track's baseline evidence must also be adequate on its own (_track_adequacy). Encounters, their
-  durations and windows organise the report; they establish no coverage."""
+  or the unmatched readings' worst gap among this run's readings under the gap relevance floor of their frame
+  (max(GAP_RELEVANT_MIN_M, GAP_RELEVANT_HEADWAY_S x ego speed), mirroring the TTC floor; relative plant drift is this run
+  driving differently and is never netted out) under the baseline's worst gap by more than GAP_WORSE_M, or worst TTC
+  under it by more than TTC_WORSE_S while under TTC_RELEVANT_S (a baseline that never closed on an object it observed
+  has no TTC to spare, so a relevant TTC on it is worse); a closer gap beyond the floor is a report diagnostic, not a
+  verdict; the comparisons are on the unrounded figures and differences, rounding is for the report only. A track's
+  baseline evidence must also be adequate on its own (_track_adequacy). Encounters, their durations and windows organise
+  the report; they establish no coverage."""
   base_records = _decode_ledger(ledger)
   cand_records = [_frame_record(r, mode) for r in rows]
   assert len(cand_records) == len(rows), "one ledger frame per row"
@@ -1142,7 +1157,10 @@ def lead_account(rows: list[dict], ledger: dict, mode: str = "open") -> dict:
     b, c = tr["baseline"], tr["candidate"]
     gap_delta = c["min_gap_m"] - b["min_gap_m"] if b["min_gap_m"] is not None and c["min_gap_m"] is not None else None
     ttc_delta = c["min_ttc_s"] - b["min_ttc_s"] if b["min_ttc_s"] is not None and c["min_ttc_s"] is not None else None
-    tr["gap_worse"] = gap_delta is not None and gap_delta < -GAP_WORSE_M
+    relevant_delta = (c["min_relevant_gap_m"] - b["min_gap_m"]
+                      if b["min_gap_m"] is not None and c["min_relevant_gap_m"] is not None else None)
+    tr["gap_worse"] = relevant_delta is not None and relevant_delta < -GAP_WORSE_M
+    tr["gap_closer_beyond_floor"] = not tr["gap_worse"] and gap_delta is not None and gap_delta < -GAP_WORSE_M  # diagnostic only
     tr["ttc_worse"] = (c["min_ttc_s"] is not None and c["min_ttc_s"] < TTC_RELEVANT_S
                        and ((b["min_ttc_s"] is None and tr["baseline_observed"] > 0) or (ttc_delta is not None and ttc_delta < -TTC_WORSE_S)))
     tr["gap_m"] = round(gap_delta, 2) if gap_delta is not None else None  # report fields; the verdicts above are exact
@@ -1151,8 +1169,11 @@ def lead_account(rows: list[dict], ledger: dict, mode: str = "open") -> dict:
       gap_worse.append(tr["label"])
     if tr["ttc_worse"]:
       ttc_worse.append(tr["label"])
-  if (unmatched["min_gap_m"] is not None and reference["min_gap_m"] is not None and unmatched["min_gap_m"] - reference["min_gap_m"] < -GAP_WORSE_M):
+  if (unmatched["min_relevant_gap_m"] is not None and reference["min_gap_m"] is not None
+      and unmatched["min_relevant_gap_m"] - reference["min_gap_m"] < -GAP_WORSE_M):
     gap_worse.append("observation without baseline correspondence")
+  unmatched["gap_closer_beyond_floor"] = ("observation without baseline correspondence" not in gap_worse and unmatched["min_gap_m"] is not None
+                                          and reference["min_gap_m"] is not None and unmatched["min_gap_m"] - reference["min_gap_m"] < -GAP_WORSE_M)
   if (unmatched["min_ttc_s"] is not None and unmatched["min_ttc_s"] < TTC_RELEVANT_S
       and (reference["min_ttc_s"] is None or unmatched["min_ttc_s"] - reference["min_ttc_s"] < -TTC_WORSE_S)):
     ttc_worse.append("observation without baseline correspondence")
@@ -1163,6 +1184,7 @@ def lead_account(rows: list[dict], ledger: dict, mode: str = "open") -> dict:
           "baseline_observations": baseline_observations, "compared": compared, "gap_worse": gap_worse, "ttc_worse": ttc_worse,
           "inadequate": inadequate, "complete": total == 0 and not inadequate and baseline_observations > 0,
           "thresholds": {"track_gap_s": LEAD_TRACK_GAP_S, "gap_worse_m": GAP_WORSE_M, "ttc_worse_s": TTC_WORSE_S, "ttc_relevant_s": TTC_RELEVANT_S,
+                         "gap_relevant_min_m": GAP_RELEVANT_MIN_M, "gap_relevant_headway_s": GAP_RELEVANT_HEADWAY_S,
                          "baseline_gap_s": LEAD_BASELINE_GAP_S, "baseline_coverage": LEAD_BASELINE_COVERAGE, "tail_s": LEAD_TAIL_S}}
 
 
@@ -1183,12 +1205,14 @@ def account_lines(account: dict | None, regressions_only: bool = False) -> list[
     for reason, n in account["unaccounted"].items():
       out.append(f"not accounted for: {n} {reason}")
   for tr in account["tracks"]:
-    if tr["gap_worse"] or tr["ttc_worse"] or (not regressions_only and tr["label"] in account["inadequate"]):
+    diagnostic = tr["label"] in account["inadequate"] or tr.get("gap_closer_beyond_floor")
+    if tr["gap_worse"] or tr["ttc_worse"] or (not regressions_only and diagnostic):
       e = tr["evidence"]
       out.append(f"{tr['label']}: gap {_fmt_num(tr['baseline']['min_gap_m'], 1)} -> {_fmt_num(tr['candidate']['min_gap_m'], 1)} m, "
                  + f"TTC {_fmt_num(tr['baseline']['min_ttc_s'])} -> {_fmt_num(tr['candidate']['min_ttc_s'])} s on {tr['compared']} compared frames"
                  + (f", {tr['unpaired']} unpaired (min gap {_fmt_num(tr['unpaired_min_gap_m'], 1)} m)" if tr["unpaired"] else "")
                  + (", gap worse" if tr["gap_worse"] else "") + (", TTC worse" if tr["ttc_worse"] else "")
+                 + (", closer beyond the gap relevance floor (diagnostic, not a verdict)" if tr.get("gap_closer_beyond_floor") else "")
                  + ("" if e["adequate"] else f", baseline evidence inadequate (observed on {e['observed_frames']} of {e['interval_frames']} judged "
                     + f"frames, longest unobserved run {e['longest_gap_s']} s" + (f", tail {e['tail_observed']} of {e['tail_expected']}"
                                                                                    if e["tail_observed"] is not None else "") + ")"))
@@ -1199,7 +1223,8 @@ def account_lines(account: dict | None, regressions_only: bool = False) -> list[
                + f"{_fmt_num(u['min_ttc_s'])} s against the baseline's {_fmt_num(account['reference']['min_gap_m'], 1)} m / "
                + f"{_fmt_num(account['reference']['min_ttc_s'])} s over the run"
                + (", gap worse" if "observation without baseline correspondence" in account["gap_worse"] else "")
-               + (", TTC worse" if "observation without baseline correspondence" in account["ttc_worse"] else ""))
+               + (", TTC worse" if "observation without baseline correspondence" in account["ttc_worse"] else "")
+               + (", closer beyond the gap relevance floor (diagnostic, not a verdict)" if u.get("gap_closer_beyond_floor") else ""))
   return out
 
 
