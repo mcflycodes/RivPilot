@@ -7,6 +7,26 @@ Replay evidence below is offline and open-loop, not road validation.**
 Owner requirement (2026-12-08): drive predictably and stop at lights and stop signs
 predictably; no running 48 in a 65 without a valid reason such as a car ahead.
 
+## Build 6: corroboration on clear roads
+
+This supersedes the earlier unconditional ambiguous-brake retention rules below.
+On a positively clear road, a model request alone cannot admit a slowdown. Existing
+model authority ends after 0.5 seconds continuously without corroboration, above
+5 m/s. Returning evidence resets that timer; invalid inputs retain the fail-safe
+behavior. Acceleration still rises through the existing handback ramp.
+
+A lead corroborates within the existing 2.5-second / 30 m following envelope, or
+when closing faster than 0.1 m/s within the five-second / 50 m relevance envelope. Being below SET
+alone is insufficient: a distant pulling-away lead cannot keep the model braking.
+Hard requests, mapped controls, strict stops and the existing bounded developing-stop
+classification remain protected. A developing forecast alone loses corroboration
+after its ten-second horizon. Unknown map coverage retains conservative admission.
+
+The independent lead MPC, curve governor and held-stop candidates still participate
+in the final minimum. `leadConstraint` identifies a winning lead candidate or
+corroborated following, rather than mere lead presence in the MPC source. Remaining
+unexplained deficits use the existing speed-below-target alert.
+
 ## What it does
 
 AdventurePilot has two speed modes. Autospeed lets the driving model's acceleration

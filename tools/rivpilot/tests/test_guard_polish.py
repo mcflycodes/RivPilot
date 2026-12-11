@@ -19,7 +19,7 @@ def test_baseline_is_reproduced_by_executing_bundled_base_sources():
   from tools.rivpilot.replay.generate_guard_baseline import BASELINE, BUNDLE, bundled_baseline, execute_sources
   baseline = json.loads(BASELINE.read_text())
   assert bundled_baseline() == baseline
-  assert len(baseline['sources_sha256']) == 2
+  assert len(baseline['sources_sha256']) == 4
   sources = json.loads(gzip.decompress(BUNDLE.read_bytes()))
   sources[next(iter(sources))] += '\n'
   with pytest.raises(ValueError, match='pinned base blobs'):

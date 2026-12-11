@@ -28,8 +28,7 @@ LEAD_REASON_HEADWAY_S = 2.5  # s: a lead inside this headway is a reason for the
 LEAD_REASON_MIN_DISTANCE_M = 30.0  # m: ... or inside this at low speed ...
 LEAD_REASON_MAX_DISTANCE_M = 50.0
 LEAD_REASON_MAX_HEADWAY_S = 5.0
-LEAD_REASON_CLOSING_V = 0.5
-LEAD_REASON_SPEED_MARGIN = 3.0  # m/s: a forecast much slower than the lead is not explained by following it
+LEAD_REASON_CLOSING_V = 0.1  # m/s: reject track/float noise, matching the lead guard retention margin
 ButtonType = structs.CarState.ButtonEvent.Type
 GO_BUTTONS = (ButtonType.accelCruise, ButtonType.resumeCruise)  # the resume path selfdrived uses
 
@@ -187,13 +186,12 @@ def lead_closing_speed(sm) -> float | None:
 
 
 def lead_is_reason(radar, v_ego: float, v_target: float, model_target: float | None = None) -> bool:
-  """Retain nearby following, actual closing, or a forecast consistent with a slower lead.
+  """A close or closing lead backs model braking; a distant receding lead does not.
 
-  Beyond five seconds / 50 m a lead cannot keep an unrelated preference. Inside
-  that bound, a pulling-away lead only explains a forecast within 3 m/s of its
-  speed. The independent radar MPC continues following after hand-back.
+  Keep the speed-scaled following envelope and five-second relevance bound.
+  A lead below the cruise target alone cannot justify braking away from it.
+  The independent lead MPC remains a candidate regardless of this permission.
   """
-  forecast = v_ego if model_target is None else model_target
   for lead in (radar.leadOne, radar.leadTwo):
     if not lead.present:
       continue
@@ -203,8 +201,6 @@ def lead_is_reason(radar, v_ego: float, v_target: float, model_target: float | N
     if not math.isfinite(speed):
       return True  # invalid radar blocks reset independently too
     if gap <= max(LEAD_REASON_MIN_DISTANCE_M, LEAD_REASON_HEADWAY_S * v_ego) or speed < v_ego - LEAD_REASON_CLOSING_V:
-      return True
-    if math.isfinite(v_target) and speed < v_target - .1 and forecast >= speed - LEAD_REASON_SPEED_MARGIN:
       return True
   return False
 

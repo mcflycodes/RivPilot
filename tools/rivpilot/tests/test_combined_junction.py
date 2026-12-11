@@ -148,9 +148,9 @@ def drag(**kwargs):
 
 def test_priority_releases_previously_admitted_drag_and_revokes_immediately():
   state = arb.SpeedArbiter()
-  assert run(state, replace(drag(), junction_clear=False), 50).model_controls_speed
+  assert run(state, replace(drag(), map_evidence=arb.MapEvidence.UNKNOWN, junction_clear=False), 50).model_controls_speed
   assert not run(state, drag(), arb.EXIT_CLEAR_FRAMES).model_controls_speed
-  assert state.update(replace(drag(), junction_clear=False)).model_controls_speed
+  assert not state.update(replace(drag(), junction_clear=False)).model_controls_speed
 
 
 @pytest.mark.parametrize('change', [{'model_should_stop': True}, {'plan_v_min': 0.}, {'model_accel': -2.},
@@ -159,7 +159,7 @@ def test_priority_releases_previously_admitted_drag_and_revokes_immediately():
                                   {'map_evidence': arb.MapEvidence.CONTROL_AHEAD}, {'map_evidence': arb.MapEvidence.UNKNOWN}])
 def test_priority_never_releases_safety_countercase(change):
   state = arb.SpeedArbiter()
-  run(state, replace(drag(), junction_clear=False), 50)
+  run(state, replace(drag(), map_evidence=arb.MapEvidence.UNKNOWN, junction_clear=False), 50)
   assert run(state, replace(drag(), **change), 50).model_controls_speed
 
 
@@ -179,8 +179,8 @@ def test_synthetic_planner_replay(monkeypatch, tmp_path, scenario):
   r.p.combined_speed.map.evidence = lambda now=None: evidence
   trajectory(r.source['modelV2'], 22., -.2, stop=False)
   rows = [r.advance() for _ in range(100)]
-  assert r.p.combined_speed.output.model_controls_speed is (scenario != 'green_through')
-  assert (rows[-1][0] > 0.) is (scenario == 'green_through')
+  assert r.p.combined_speed.output.model_controls_speed is (scenario not in ('green_through', 'unknown_junction'))
+  assert (rows[-1][0] > 0.) is (scenario in ('green_through', 'unknown_junction'))
 
 
 @pytest.mark.parametrize('hazard', ['unknown', 'signal', 'stop'])
@@ -201,12 +201,12 @@ def test_stop_or_lost_proof_readmitted_in_one_frame(change):
   state = arb.SpeedArbiter()
   run(state, replace(drag(), junction_clear=False), 40)
   assert not run(state, drag(), 20).model_controls_speed
-  assert state.update(replace(drag(), **change)).model_controls_speed
+  assert state.update(replace(drag(), **change)).model_controls_speed == (change != {'junction_clear': False})
 
 
 def test_sustained_braking_overrides_priority():
   state = arb.SpeedArbiter()
-  firm = replace(drag(), model_accel=-1.1)
+  firm = replace(drag(), model_accel=-1.1, model_should_stop=True)
   assert run(state, firm, arb.MOTORWAY_BRAKE_FRAMES).model_controls_speed
 
 
@@ -243,10 +243,10 @@ def test_other_extracts_only_vote_when_covering_position(tmp_path, overlap):
 def test_junction_release_never_latches_model_only_inhibition():
   state = arb.SpeedArbiter()
   flat = replace(drag(), plan_v_min=22., plan_v_end=22., plan_tail_min=22., plan_tail_max=22.)
-  assert run(state, replace(flat, junction_clear=False), 40).model_controls_speed
+  assert run(state, replace(flat, map_evidence=arb.MapEvidence.UNKNOWN, junction_clear=False), 40).model_controls_speed
   assert not run(state, flat, 20).model_controls_speed
   assert not state.reset_confirmed
-  assert state.update(replace(flat, junction_clear=False)).model_controls_speed
+  assert not state.update(replace(flat, junction_clear=False)).model_controls_speed
 
 
 @pytest.mark.parametrize('distance', [126., 250.])

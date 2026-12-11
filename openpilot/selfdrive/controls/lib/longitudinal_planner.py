@@ -493,8 +493,12 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # device-patch speed-guard: explain the final acceleration and watch for a silent slowdown, after the selection
     self._explain_and_guard(sm, reset_state, v_cruise, [final_limiter.Candidate(kind, float(a), bool(stop)) for a, _, stop, kind in candidates],
                             winner, limiter,
-                            mpc_lead=mpc_source in (LongitudinalPlanSource.lead0, LongitudinalPlanSource.lead1) and bool(sm['radarState'].leadOne.present),
-                            lead_guard=lead_guard or lead_brake, curve_offset=float(curve_offset), turn_accel_limit=turn_accel_limit)
+                            mpc_lead=(mpc_source in (LongitudinalPlanSource.lead0, LongitudinalPlanSource.lead1)
+                                      and winner == final_limiter.MPC and output_a_target_mpc < self.a_cruise
+                                      and bool(getattr(sm['radarState'], 'leadOne' if mpc_source == LongitudinalPlanSource.lead0
+                                                       else 'leadTwo').present)),
+                            lead_guard=winner in (final_limiter.LEAD_GUARD, final_limiter.LEAD_BRAKE),
+                            curve_offset=float(curve_offset), turn_accel_limit=turn_accel_limit)
 
   def publish(self, sm, pm):
     plan_send = messaging.new_message('longitudinalPlan')

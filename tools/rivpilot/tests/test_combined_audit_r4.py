@@ -133,7 +133,7 @@ def test_action_only_inhibition_yields_to_new_evidence(monkeypatch, renewal):
   md = r.source['modelV2']
   md.velocity.x, md.position.x = [25.] * 33, (25. * T).tolist()
   md.action.desiredAcceleration, md.action.shouldStop = -.05, False
-  assert r.advance()[2]  # initial ambiguous braking remains admitted
+  assert not r.advance()[2]  # uncorroborated braking on CLEAR is refused
   drive(r, 25)
   assert not r.p.model_controls_speed
   md.action.desiredAcceleration = -.65
@@ -143,7 +143,7 @@ def test_action_only_inhibition_yields_to_new_evidence(monkeypatch, renewal):
   elif renewal == 'strict':
     md.action.shouldStop = True
   elif renewal == 'falling_plan':
-    md.velocity.x = (25. - .2 * T).tolist()
+    md.velocity.x = (25. - .8 * T).tolist()
   elif renewal in ('control', 'unknown'):
     evidence = sign(505, 25.) if renewal == 'control' else mc.UNKNOWN
     r.p.combined_speed.map.evidence = lambda now=None: evidence

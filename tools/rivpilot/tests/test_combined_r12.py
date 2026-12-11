@@ -72,7 +72,7 @@ def test_r12_preferred_speed_does_not_latch_closed_loop(monkeypatch, preferred, 
 
 
 def test_r12_biased_curved_plan_hands_back_and_clears_stale_stop_reason(monkeypatch):
-  r = ClosedLoop(monkeypatch, arb.MapEvidence.CLEAR)
+  r = ClosedLoop(monkeypatch, arb.MapEvidence.UNKNOWN)
   md = r.source['modelV2']
   md.action.desiredAcceleration = -.4
   assert r.advance()[2]
@@ -205,7 +205,7 @@ def test_r12_motorway_held_class_expires_and_refusal_is_not_no_map(monkeypatch):
 def test_r12_quiet_action_does_not_reset_an_unfinished_approach(monkeypatch, remaining_reason):
   r = ClosedLoop(monkeypatch, arb.MapEvidence.CLEAR)
   md = r.source['modelV2']
-  md.action.desiredAcceleration = -.4
+  md.action.desiredAcceleration = -3.
   assert r.advance()[2]
   md.action.desiredAcceleration = 0.
   md.velocity.x = [20.] * 33
@@ -219,7 +219,10 @@ def test_r12_quiet_action_does_not_reset_an_unfinished_approach(monkeypatch, rem
     md.velocity.x = [20. - min(i, 25) * .2 / 25 for i in range(33)]
   else:
     md.velocity.x = [20. + min(i, 25) / 25 for i in range(33)]
-  for _ in range(80):
+  for frame in range(80):
     a, stop, authority, _ = r.advance()
-    assert authority and not stop
-    assert a <= 0.  # quiet action during an unfinished approach cannot ramp toward cruise
+    assert not stop
+    if remaining_reason in ('control', 'lead'):
+      assert authority and a <= 0.
+    elif frame >= arb.CLEAR_DROP_FRAMES - 1:
+      assert not authority

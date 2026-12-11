@@ -18,7 +18,7 @@ def test_guard_never_blocks_sustained_braking(motorway):
   state = arb.SpeedArbiter()
   quiet = replace(inputs(v_ego=27., accel=.2, evidence=CLEAR), motorway=motorway)
   run(state, quiet, 100)
-  braking = replace(quiet, model_accel=-1.2, guard_recover=True)
+  braking = replace(quiet, model_accel=-1.2, model_should_stop=True, guard_recover=True)
   rows = [state.update(braking) for _ in range(600)]
   assert all(row.model_controls_speed for row in rows[arb.MOTORWAY_BRAKE_FRAMES - 1:])
 
@@ -32,19 +32,20 @@ def test_guard_retains_available_brake_on_input_loss(field):
 
 
 @pytest.mark.parametrize('evidence', [UNKNOWN, CLEAR])
-def test_developing_stop_never_expires_braking(evidence):
+def test_developing_stop_requires_continued_credible_backing(evidence):
   state = arb.SpeedArbiter()
   braking = replace(inputs(v_ego=27., accel=-.4, plan_v_min=18., evidence=evidence), plan_end_accel=-.8)
   assert run(state, braking, 100).model_controls_speed
-  for _ in range(600):
-    assert state.update(replace(braking, guard_recover=True)).model_controls_speed
+  for frame in range(600):
+    retained = evidence is UNKNOWN or frame < arb.DEVELOPING_STOP_FRAMES + arb.CLEAR_DROP_FRAMES - 100
+    assert state.update(replace(braking, guard_recover=True)).model_controls_speed == retained
 
 
-def test_ambiguous_braking_never_expires_on_clear_map():
+def test_ambiguous_braking_is_refused_on_clear_map():
   state = arb.SpeedArbiter()
   braking = inputs(v_ego=27., accel=-.13, evidence=CLEAR)
   for _ in range(600):
-    assert state.update(braking).model_controls_speed
+    assert not state.update(braking).model_controls_speed
 
 
 def test_recovery_is_cancelled_when_a_curve_appears():
@@ -167,6 +168,7 @@ def test_clearance_is_positive_current_and_revocable(monkeypatch, fault):
     monkeypatch.setattr(r.p.curve_speed, 'update', lambda model, roll: -.3)
   elif fault == 'brake':
     r.source['modelV2'].action.desiredAcceleration = -1.2
+    r.source['modelV2'].action.shouldStop = True
   r.advance(radar_valid=fault != 'radar')
   assert r.p.combined_speed.inputs.guard_clearance is (fault == 'none')
   if fault != 'none':
@@ -289,6 +291,6 @@ def test_evidence_backed_refusal_is_not_an_uncorroborated_request(monkeypatch, r
     assert not r.p.final_limiter.model_refused and not r.p.guard.recover
     r.p.combined_speed.map.evidence = evidence
     md.action.desiredAcceleration = -1.2
-    for _ in range(arb.MOTORWAY_BRAKE_FRAMES + 20):
-      assert r.advance()[2]  # sustained braking defeats renewed junction clearance
+    for frame in range(arb.MOTORWAY_BRAKE_FRAMES + 20):
+      assert r.advance()[2] == (frame < arb.CLEAR_DROP_FRAMES - 1)  # sustained action alone is not corroboration on CLEAR
       assert not r.p.guard.recover

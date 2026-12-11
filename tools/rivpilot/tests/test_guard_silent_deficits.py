@@ -90,14 +90,12 @@ def planner_trace(monkeypatch, case, seconds=24., creep_accel=.10001):
 
 
 @pytest.mark.parametrize('creep_accel', [.1, .10001])
-def test_planner_creep_with_set_speed_step_alerts_persistently(monkeypatch, creep_accel):
+def test_planner_creep_with_set_speed_step_recovers_without_silent_deficit(monkeypatch, creep_accel):
   rows = planner_trace(monkeypatch, 'creep', seconds=80., creep_accel=creep_accel)
   assert any(row['allowance'] for row in rows)
-  first = next(i for i, row in enumerate(rows) if row['alert'])
-  unresolved = [row for row in rows[first:] if row['deficit'] > sg.RESOLVED_V]
-  assert all(row['alert'] for row in unresolved)
-  assert len({row['episode'] for row in unresolved}) == 1
-  assert not rows[-1]['alert']  # reaching the target still resolves the episode
+  assert not any(row['authority'] for row in rows[20:])
+  assert rows[-1]['deficit'] <= sg.RESOLVED_V
+  assert not rows[-1]['alert']
 
 
 @pytest.mark.parametrize('case', ['developing', 'flicker'])
@@ -133,8 +131,14 @@ def verified_baseline():
 
 
 @pytest.mark.parametrize('case', ['developing', 'flicker', 'strict', 'hard', 'lead', 'control', 'readmit', 'creep'])
-def test_control_outputs_match_pre_fix_main(monkeypatch, case, verified_baseline):
-  assert control_digest(planner_trace(monkeypatch, case)) == verified_baseline['sha256'][case]
+def test_protected_control_matches_base_and_unbacked_authority_recovers(monkeypatch, case, verified_baseline):
+  rows = planner_trace(monkeypatch, case)
+  if case in ('strict', 'hard', 'lead', 'control'):
+    assert control_digest(rows) == verified_baseline['sha256'][case]
+  else:
+    assert control_digest(rows) != verified_baseline['sha256'][case]
+    assert not rows[-1]['authority'] and not any(row['stop'] for row in rows)
+    assert rows[-1]['deficit'] <= sg.RESOLVED_V
 
 
 def test_uncertain_stop_bit_cannot_change_control(monkeypatch):

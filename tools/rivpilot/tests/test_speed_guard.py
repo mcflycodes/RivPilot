@@ -278,26 +278,26 @@ def test_reason_none_requires_positive_reset_evidence():
   assert a.backing is Backing.RETAINED
 
 
-def test_settled_braking_is_retained_across_clear_map_transition():
+def test_settled_braking_expires_across_clear_map_transition():
   a = arb.SpeedArbiter()
   assert run(a, arbiter_inputs(settled=True, v_ego=21.5, accel=-.8), 40).model_controls_speed
   clear = arbiter_inputs(settled=True, v_ego=21.5, accel=-.8, evidence=CLEAR)
-  assert run(a, clear, 600).model_controls_speed
+  assert not run(a, clear, 600).model_controls_speed
 
 
 def test_admitted_braking_survives_motorway_transition():
   a = arb.SpeedArbiter()
-  surface = arbiter_inputs(v_ego=25., accel=-.4, evidence=CLEAR)
+  surface = replace(arbiter_inputs(v_ego=25., accel=-.4, evidence=CLEAR), lead_reason=True)
   assert a.update(surface).model_controls_speed
   assert run(a, replace(surface, motorway=True), 600).model_controls_speed
 
 
 @pytest.mark.parametrize('evidence', [CLEAR, EXCLUDED])
-def test_ambiguous_weak_admission_is_never_expired(evidence):
+def test_ambiguous_weak_admission_requires_unknown_coverage(evidence):
   a = arb.SpeedArbiter()
   weak = arbiter_inputs(v_ego=27., accel=-.2, evidence=evidence)
-  assert run(a, weak, 600).model_controls_speed
-  assert a.update(replace(weak, model_accel=-.8)).model_controls_speed
+  assert run(a, weak, 600).model_controls_speed == (evidence is not CLEAR)
+  assert a.update(replace(weak, model_accel=-.8)).model_controls_speed == (evidence is not CLEAR)
 
 
 @pytest.mark.parametrize('lift', ['strict', 'unknown', 'control', 'lead', 'crawl'])
@@ -305,7 +305,7 @@ def test_new_evidence_is_classified_after_prolonged_ambiguous_braking(lift):
   a = arb.SpeedArbiter()
   weak = arbiter_inputs(v_ego=27., accel=-0.2, evidence=CLEAR)
   run(a, weak, 600)
-  assert a.model_controls_speed
+  assert not a.model_controls_speed
   if lift == 'strict':
     out = a.update(arbiter_inputs(v_ego=27., accel=-0.2, evidence=CLEAR, plan_v_min=0.))
     assert out.model_controls_speed and out.backing is Backing.STRICT_STOP
@@ -389,6 +389,8 @@ def test_braking_admission_timing_is_unchanged(evidence, case, frames, prewarmed
   else:
     kw.update(accel=-0.3, plan_v_min=18., settled=True)
     frames = None if evidence in (CLEAR, EXCLUDED) else arb.ENTER_CONFIRM_FRAMES - 1
+  if evidence is CLEAR and case in ('ambiguous_firm', 'ambiguous_weak'):
+    frames = None
   a = arb.SpeedArbiter()
   if prewarmed:
     run(a, arbiter_inputs(v_ego=25., accel=.2), 100)
