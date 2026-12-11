@@ -94,6 +94,7 @@ jobs:
           version: '0.13.7'
           # setup-uv owns its key prefix, so disable its cache for trials.
           enable-cache: ${{ inputs.trial && 'false' || 'auto' }}
+          cache-local-path: ${{ inputs.trial && format('{0}/setup-uv-cache', runner.temp) || '' }}
 
       - name: Gates on the gated commit
         id: gates
