@@ -23,8 +23,8 @@ env:
   BUILD_DIR: "/data/openpilot"  # MUST equal the device's runtime path (RUNPATH)
   OUTPUT_DIR: ${{ github.workspace }}/output
   SCONS_CACHE_DIR: ${{ github.workspace }}/release/ci/scons_cache
-  # A workflow revision's first trial downloads the image and later trials can restore it.
-  AGNOS_CACHE_SCOPE: ${{ inputs.trial && format('trial-{0}-', github.sha) || '' }}
+  # Keep trial saves and restores separate from staging, even on a main dispatch.
+  CACHE_PREFIX: ${{ inputs.trial && format('trial-{0}-', github.sha) || '' }}
   CACHEDB: "/data/cache/tinygrad/cache.db"
   XDG_CACHE_HOME: "/data/cache"
 
@@ -92,6 +92,8 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.13.7'
+          # setup-uv owns its key prefix, so disable its cache for trials.
+          enable-cache: ${{ inputs.trial && 'false' || 'auto' }}
 
       - name: Gates on the gated commit
         id: gates
@@ -123,7 +125,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/agnos/system.img.xz
-          key: agnos-xz-${{ env.AGNOS_CACHE_SCOPE }}${{ steps.agnos.outputs.hash }}
+          key: ${{ env.CACHE_PREFIX }}agnos-xz-${{ steps.agnos.outputs.hash }}
 
       - name: Download + decompress AGNOS .xz
         id: agnosdl
@@ -145,10 +147,10 @@ jobs:
       - name: Save AGNOS .xz cache (fresh download only)
         if: steps.agnosdl.outputs.dl == '1'
         continue-on-error: true
-        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/agnos/system.img.xz
-          key: agnos-xz-${{ env.AGNOS_CACHE_SCOPE }}${{ steps.agnos.outputs.hash }}
+          key: ${{ env.CACHE_PREFIX }}agnos-xz-${{ steps.agnos.outputs.hash }}
 
       - name: Free .xz (14 GB disk)
         run: rm -f /tmp/agnos/system.img.xz
@@ -203,19 +205,19 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.SCONS_CACHE_DIR }}
-          key: scons-${{ runner.os }}-${{ runner.arch }}-${{ env.SOURCE_BRANCH }}-${{ github.sha }}
+          key: ${{ env.CACHE_PREFIX }}scons-${{ runner.os }}-${{ runner.arch }}-${{ env.SOURCE_BRANCH }}-${{ github.sha }}
           restore-keys: |
-            scons-${{ runner.os }}-${{ runner.arch }}-${{ env.SOURCE_BRANCH }}
-            scons-${{ runner.os }}-${{ runner.arch }}
+            ${{ env.CACHE_PREFIX }}scons-${{ runner.os }}-${{ runner.arch }}-${{ env.SOURCE_BRANCH }}
+            ${{ env.CACHE_PREFIX }}scons-${{ runner.os }}-${{ runner.arch }}
 
       - name: Cache tinygrad
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/cache
-          key: tgrad-${{ runner.arch }}-${{ env.SOURCE_BRANCH }}-${{ env.AGNOS_HASH }}-${{ github.sha }}
+          key: ${{ env.CACHE_PREFIX }}tgrad-${{ runner.arch }}-${{ env.SOURCE_BRANCH }}-${{ env.AGNOS_HASH }}-${{ github.sha }}
           restore-keys: |
-            tgrad-${{ runner.arch }}-${{ env.SOURCE_BRANCH }}-${{ env.AGNOS_HASH }}
-            tgrad-${{ runner.arch }}-${{ env.SOURCE_BRANCH }}
+            ${{ env.CACHE_PREFIX }}tgrad-${{ runner.arch }}-${{ env.SOURCE_BRANCH }}-${{ env.AGNOS_HASH }}
+            ${{ env.CACHE_PREFIX }}tgrad-${{ runner.arch }}-${{ env.SOURCE_BRANCH }}
 
       - name: Compute venv cache key
         id: venvkey
@@ -225,9 +227,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/venv
-          key: venv-${{ runner.arch }}-${{ env.SOURCE_BRANCH }}-${{ env.AGNOS_HASH }}-${{ steps.venvkey.outputs.lockhash }}
+          key: ${{ env.CACHE_PREFIX }}venv-${{ runner.arch }}-${{ env.SOURCE_BRANCH }}-${{ env.AGNOS_HASH }}-${{ steps.venvkey.outputs.lockhash }}
           restore-keys: |
-            venv-${{ runner.arch }}-${{ env.SOURCE_BRANCH }}-${{ env.AGNOS_HASH }}
+            ${{ env.CACHE_PREFIX }}venv-${{ runner.arch }}-${{ env.SOURCE_BRANCH }}-${{ env.AGNOS_HASH }}
       - name: Write helper scripts (Python unsparsify fallback + in-container build)
         run: |
           # Quoted heredocs: no expansion by the runner shell. Bodies sit at the block-scalar base
