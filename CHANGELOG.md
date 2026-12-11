@@ -16,6 +16,13 @@ RivPilot release notes
 
 ## Unreleased
 
+- Add **sign-confirmed raise** (`SpeedLimitSignConfirmedRaise`), **default OFF**. When on, the Assist target
+  may exceed the selected cruise speed, up to the limit plus offset and the vehicle ceiling, only while the
+  qualified map limit and a fresh camera sign read exactly the same value; the hold lasts while that map
+  limit stays qualified on the same road and drops at once on a limit change, a stale or invalid map, a
+  different camera reading, disengagement, Resume, a lowered selection or the setting going off. The HUD
+  reads `RAISED` while the target is above the selection. Toggle in both device UIs and sunnylink. Off is
+  exactly the build-4 behaviour. See `docs/SPEED_LIMIT_ASSIST.md` "Build 6: sign-confirmed raise".
 - Publish the final acceleration candidates, winner, validity and authority every planner frame.
   An unexplained deficit over 3 mph for over 5 s raises a persistent speed-below-target alert,
   with one chime delivered per episode after alert selection. Recovery requires fresh positive

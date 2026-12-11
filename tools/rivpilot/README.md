@@ -10,7 +10,7 @@ on the road. See the root README, [SLA behavior](../../docs/SPEED_LIMIT_ASSIST.m
 | osm/ | Offline map compilation, control lookup and coverage evaluation |
 | detector/ | Offline detector evaluation and explicitly authorized parked benchmarking |
 | tests/ | SLA behavior and acceptance oracle |
-| replay/ | Log replays: arbiter-only combined speed audits, and planner_oracle.py, the full longitudinal stack over archived drives (SLA, SCC, combined speed, MPC, selection, stops) with per-frame CSV and acceptance metrics |
+| replay/ | Log replays: arbiter-only combined speed audits, planner_oracle.py, the full longitudinal stack over archived drives (SLA, SCC, combined speed, MPC, selection, stops) with per-frame CSV and acceptance metrics, and sign_confirm_replay.py, labelled camera recognition events scored with the sign-confirmed raise's agreement rule |
 | sim/ | Rivian launch plant and deterministic lead seam used by the closed-loop variants |
 | acados/ | CI-only native MPC fixtures: lead safety and the planner oracle with the production solver |
 | release/ | Release provenance, manifests and validation tests |

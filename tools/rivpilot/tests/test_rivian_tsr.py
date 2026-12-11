@@ -89,10 +89,15 @@ def test_ui_draws_and_hides_missing_or_invalid_data():
   assert camera_limit_label(sm, False, False) is None
 
 
-def test_control_modules_cannot_read_camera_fields():
+def test_only_the_opt_in_raise_module_reads_camera_fields():
+  # Build 6: the sign-confirmed raise (off by default) is the one control reader; everything else stays display-only.
   root = Path(__file__).resolve().parents[3]
+  reader = root / 'openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/sign_confirmed_raise.py'
+  assert 'rivianCameraLimit' in reader.read_text() and 'rivian_tsr' not in reader.read_text()
   for folder in ['openpilot/selfdrive/controls', 'openpilot/sunnypilot/selfdrive/controls']:
     for path in (root / folder).rglob('*.py'):
+      if path == reader:
+        continue
       text = path.read_text()
       assert 'rivianCamera' not in text, path
       assert 'rivian_tsr' not in text, path

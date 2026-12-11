@@ -13,7 +13,9 @@ configuration. Build 4 treats the driver's selected cruise speed as a ceiling:
 
 The +/− buttons and Resume change the ceiling without disabling Assist. To drive
 above the limit plus offset, disable Assist or use the accelerator. A target is not
-a guarantee of actual vehicle speed.
+a guarantee of actual vehicle speed. Build 6 adds an opt-in exception to the
+selection ceiling, [sign-confirmed raise](#build-6-sign-confirmed-raise-opt-in),
+which is off unless you turn it on.
 
 ## Settings
 
@@ -230,8 +232,10 @@ Legacy remains its own explicit choice. Change these settings while parked.
 The smaller **camera** sign shows the Rivian camera reading beside the map limit.
 It disappears on invalid/unknown values, checksum or counter errors, missing unit
 information, or more than two seconds without a frame. It is display-only and does
-not change the map sign or any control target. Camera readings can persist past a
-zone boundary or be wrong; disappearance does not mean a restriction ended.
+not change the map sign or any control target, unless the opt-in sign-confirmed
+raise below is on, and then only by exact agreement with the qualified map limit.
+Camera readings can persist past a zone boundary or be wrong; disappearance does
+not mean a restriction ended.
 
 `carStateSP` logs the camera limit, an instantaneous hypothetical cap using the
 selected speed and configured offset, and camera-minus-map disagreement with a
@@ -246,3 +250,50 @@ migrated device. Migration remains startup-only.
 After installation, check the mici camera sign placement (HUD x + 205) on the
 parked device for readability beside the map limit. This placement has not been
 validated on-device; the tici sign behavior is unchanged.
+
+## Build 6: sign-confirmed raise (opt-in)
+
+**Off by default.** With **Sign-Confirmed Raise** (`SpeedLimitSignConfirmedRaise`) on, the
+Assist target may exceed your selected cruise speed, up to `min(limit + offset, vehicle
+ceiling)`, and only while the qualified map limit and a fresh camera sign read exactly the
+same value. The camera reading is the same display field as the camera sign above:
+checksum, counter and unit checked, invalid after two seconds without a frame. Exact
+means the same whole number in the same unit after both sides' conversion to m/s; a value
+read in km/h never passes for a different number in mph. With the setting off, the
+behaviour is exactly the build-4 ceiling above: the planner reads the toggle and nothing
+else changes.
+
+The truck's camera repeats a reading for about 20 s after a sign and sends no zone-end
+signal, so a confirmed raise is held only while the same map limit value stays
+continuously qualified on the same map road. The target drops back to
+`min(selection, limit + offset, ceiling)` at once when:
+
+- the map limit value changes (the raise returns when the camera reads the new value
+  and the new limit has qualified, in either order);
+- the map goes stale or invalid: the existing data-loss hold keeps the limit-derived
+  target capped by the selection, never the raised cap;
+- the camera reads a different value than the qualified limit;
+- the map road changes with the same limit value;
+- longitudinal control disengages, the driver presses Resume, or the selection is
+  lowered (a lowered selection is a request to go slower; raising it keeps the hold);
+- the setting is turned off.
+
+After a driver action (engagement, Resume, a lowered selection) the camera reading
+present at that moment cannot confirm again: a raise then needs a reading that has
+been absent since, or has changed, agreeing with a qualified map limit. After a
+map-side drop the next agreement with the requalified limit is enough. Combined
+speed, lead, stop, curve and forced-slowdown constraints still win; lowering below the
+selection is unchanged. The HUD's Assist label reads `LIMIT N RAISED` while the target
+is above your selection, and the `TARGET` box shows the raised target.
+`longitudinalPlanSP.speedLimit.assist.signConfirmedRaise` (`@10`, appended) records it.
+The shadow observer keeps the build-4 contract and never models the raise. A contained
+failure in the raise logic drops the raise and keeps the build-4 target.
+
+Change the setting while parked: in the comma four **Driving** settings, in the tici
+**Cruise → Speed Limit** panel, or in sunnylink's Speed Limit Settings (parked only).
+`tools/rivpilot/replay/sign_confirm_replay.py` scores labelled camera recognition
+events with the production agreement rule and counts false raises against posted-sign
+truth; `tools/rivpilot/tests/test_sla_sign_confirmed_raise.py` covers agreement,
+every fall-back, the ceiling, a lower camera, the toggle-off parity and the HUD.
+The 15 % offset and the Colorado 75 mph statutory maximum are not special-cased: the
+ceiling is the lower of the car's 85 mph and `V_CRUISE_MAX`.

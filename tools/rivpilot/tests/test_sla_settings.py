@@ -53,7 +53,8 @@ def test_schema_assist_eligibility_by_brand_and_capabilities():
   items = sla_items()
   assert {i["key"]: i.get("enablement") for i in items} == {
     key: [{"type": "offroad_only"}]
-    for key in ("SpeedLimitMode", "SpeedLimitPolicy", "SpeedLimitOffsetType", "SpeedLimitValueOffset", "SpeedLimitAssistLossChime")
+    for key in ("SpeedLimitMode", "SpeedLimitPolicy", "SpeedLimitOffsetType", "SpeedLimitValueOffset", "SpeedLimitAssistLossChime",
+                "SpeedLimitSignConfirmedRaise")
   }
   item = next(i for i in items if i["key"] == "SpeedLimitMode")
   assert item["options"][3]["enablement"] == [
@@ -130,7 +131,8 @@ def test_tici_loss_chime_uses_existing_persistent_toggle():
                    multiple_button_item_sp=Mock(), simple_button_item_sp=Mock(), option_item_sp=Mock(),
                    LineSeparatorSP=Mock(), toggle_item_sp=toggle)
   items = panel._initialize_items()
-  toggle.assert_called_once()
-  assert toggle.call_args.kwargs['param'] == 'SpeedLimitAssistLossChime'
-  assert toggle.call_args.kwargs['title']() == 'Speed Limit Data Loss Chime'
-  assert toggle.return_value in items
+  calls = {call.kwargs['param']: call.kwargs for call in toggle.call_args_list}
+  assert set(calls) == {'SpeedLimitAssistLossChime', 'SpeedLimitSignConfirmedRaise'}
+  assert calls['SpeedLimitAssistLossChime']['title']() == 'Speed Limit Data Loss Chime'
+  assert calls['SpeedLimitSignConfirmedRaise']['title']() == 'Sign-Confirmed Raise'
+  assert items.count(toggle.return_value) == 2

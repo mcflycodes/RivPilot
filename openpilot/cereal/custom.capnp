@@ -467,6 +467,7 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
       effectiveTargetValid @7 :Bool; # build-4 Assist target (including no-limit selection and retained cap)
       appliedLimit @8 :Float32; # qualified sign, m/s; retained during loss
       stale @9 :Bool; # qualification grace, data loss, or contained subsystem fault
+      signConfirmedRaise @10 :Bool; # build-6 opt-in: the target is above the selection on an exact camera and map agreement
 
       struct ShadowDecision {
         version @0 :UInt8; # 0: absent; 1: follow-above-set; 2: build-4 selection ceiling

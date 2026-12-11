@@ -30,7 +30,7 @@ support with upstream before considering an installation.
 
 | Area | Available now | Still planned or unverified |
 |---|---|---|
-| Speed Limit Assist | Rivian enablement; automatic changes both ways; fresh-limit safeguards; tested with a configurable +15% offset | Broad road validation; reliable interpretation of every posted limit |
+| Speed Limit Assist | Rivian enablement; automatic changes both ways; fresh-limit safeguards; tested with a configurable +15% offset; opt-in sign-confirmed raise above the set speed on exact camera and map agreement (**default OFF**) | Broad road validation; reliable interpretation of every posted limit |
 | Drive archive | Local log/video synchronization and indexing tools | Drive scorecard for speed tracking, stops, slowdowns and takeovers |
 | Map lookup | Offline OSM stop-sign and signal lookup, coverage and replay tools; corroboration of the model's stops in combined speed control | Road validation of the gate |
 | Combined speed control | Experimental, **default OFF**; deliberate user opt-in after supervised on-road validation. Cruise holds the set speed; the model gets the speed for a stop, a slowdown the map does not contradict, a standstill or a collision warning; mapped stop signs wait for the driver, mapped lights go on the model's go; amber set-speed box while the model has it, red `NO MAP` for model stops without map confirmation and map-refused slowdowns; offline replay evidence | Road validation; driver attention required at every intersection |
