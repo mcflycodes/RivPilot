@@ -183,8 +183,8 @@ def lead_delta_line(d: dict) -> str:
   if extra.get("unevaluable"):
     out += f"; {extra['unevaluable']} flagged observations of this run without finite range or speed and no baseline participant"
   if extra.get("observations"):
-    out += (f"; {extra['observations']} closing observations of this run without baseline correspondence (min gap {_fmt(extra.get('min_gap_m'))} m, "
-            + f"min TTC {_fmt(extra.get('min_ttc_s'))} s)")
+    out += (f"; {extra['observations']} observations of this run without baseline correspondence ({extra.get('closing', 0)} closing; "
+            + f"min gap {_fmt(extra.get('min_gap_m'))} m, min TTC {_fmt(extra.get('min_ttc_s'))} s)")
   diag = d.get("candidate_full_window_diagnostic")
   if diag:
     out += (f"; DIAGNOSTIC over the whole window, not judged: min gap {_fmt(diag.get('min_gap_m'))} m, headway {_fmt(diag.get('min_headway_s'))} s, "
@@ -449,8 +449,10 @@ def render(runs: dict[tuple[str, str], dict], main_ref: str = "", head: str = ""
     "over its own interval by radar track identity across slot changes, or by slot when it has none; the run must observe it with finite " +
     "geometry on every frame the baseline observed it on, including the 1 s closest-approach tail; every observation of it in the run is " +
     "measured at any range, and one on a frame the baseline has no evidence for cannot be compared and leaves the encounter inconclusive " +
-    "unless it establishes a regression, as does an unidentified lead there or any closing observation of the run that no baseline " +
-    "observation explains; the baseline's own evidence must be adequate on its own (no unobserved run over 0.25 s, at " +
+    "unless it establishes a regression, as does an unidentified lead there or any observation of the run, at any range and whether " +
+    "closing or not, that no baseline observation explains (the 100 m threshold detects encounters, never limits what is judged inside " +
+    "one), and so does an encounter of the run outside every baseline window; the baseline's own evidence must be adequate on its own " +
+    "(no unobserved run over 0.25 s, at " +
     "least 90 % of the interval and the whole closest-approach tail observed; an identity-less lead is exempt only when positively shown " +
     "to be a covered radar track's own reading, agreeing in range and closure on every frame in both runs), otherwise the encounter is a " +
     "same-input diagnostic, never " +

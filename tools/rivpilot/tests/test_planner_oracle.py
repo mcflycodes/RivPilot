@@ -471,7 +471,7 @@ def test_every_participant_of_an_encounter_is_followed_over_its_own_interval():
   # (c) with radar identity: object 7 moves from leadOne to leadTwo at 10 s while object 9 fills leadOne: one participant (id 7)
   base_id = om.compute(_two_lead_rows(), run=run)
   ep = base_id["lead"]["per_episode"][0]
-  assert [p["key"] for p in ep["participants"]] == ["id:7"], ep["participants"]
+  assert [p["key"] for p in ep["participants"]] == ["id:7", "id:9"], ep["participants"]  # the non-closing filler is followed too
   assert ep["participants"][0]["t_from"] == pytest.approx(5.0, abs=0.06) and ep["participants"][0]["t_to"] == pytest.approx(14.95, abs=0.06)
   assert ep["min_gap_m"] == pytest.approx(30.0, abs=0.3) and ep["track"] == "id 7"
   same = om.compute(_two_lead_rows(), baseline=base_id, run=run)["lead"]
@@ -506,7 +506,7 @@ def test_every_participant_of_an_encounter_is_followed_over_its_own_interval():
       r["lead"] = "False"  # the radar track dropped for one cycle
   drop_base = om.compute(dropout, run=run)
   part = drop_base["lead"]["per_episode"][0]["participants"]
-  assert [p["key"] for p in part] == ["id:7"] and len(part[0]["observed"]) == 199 and part[0]["frames"] == 200
+  assert [p["key"] for p in part] == ["id:7", "id:9"] and len(part[0]["observed"]) == 199 and part[0]["frames"] == 200
   same = om.compute(dropout, baseline=drop_base, run=run)["lead"]
   evidence = same["deltas"][0]["participants"][0]["baseline_evidence"]
   assert evidence == {"adequate": True, "observed_frames": 199, "interval_frames": 200, "longest_gap_s": 0.05, "tail_observed": 21, "tail_expected": 21}
@@ -529,11 +529,11 @@ def test_every_participant_of_an_encounter_is_followed_over_its_own_interval():
     if abs(float(r["t"]) - 7.) < 1e-6:
       r["lead_id"] = -1
   cycle_base = om.compute(model_cycle, run=run)
-  assert [p["key"] for p in cycle_base["lead"]["per_episode"][0]["participants"]] == ["id:7", "slot:lead"]
+  assert [p["key"] for p in cycle_base["lead"]["per_episode"][0]["participants"]] == ["id:7", "slot:lead", "id:9"]
   # the same frames again: the unidentified lead on that frame is no sighting of track 7 (the baseline had the same ambiguity), reported,
   # not blocking; the one-frame model lead is a participant with no observed approach, so the encounter is inconclusive on that alone
   cycle = om.compute(model_cycle, baseline=cycle_base, run=run)["lead"]
-  track, blip = cycle["deltas"][0]["participants"]
+  track, blip, _filler = cycle["deltas"][0]["participants"]
   assert track["candidate"]["unpaired_ambiguous_frames"] == 1 and track["candidate"]["unpaired_observed_frames"] == 0
   assert track["baseline_evidence"]["adequate"]
   assert cycle["status"] == om.INCONCLUSIVE and "is observed on" not in cycle["deltas"][0]["result"]
@@ -1619,7 +1619,7 @@ def test_sparse_baseline_evidence_is_a_same_input_diagnostic_never_acceptance():
       r["lead"] = r["lead2"] = "False"
   base = om.compute(sparse, run=run)
   part = base["lead"]["per_episode"][0]["participants"]
-  assert [p["key"] for p in part] == ["id:7"] and len(part[0]["observed"]) == 23
+  assert [p["key"] for p in part] == ["id:7", "id:9"] and len(part[0]["observed"]) == 23
   same = om.compute(sparse, baseline=base, run=run)["lead"]
   assert same["status"] == om.INCONCLUSIVE and same["matched"] == 0, same["deltas"][0]["result"]
   e = same["deltas"][0]["participants"][0]["baseline_evidence"]
@@ -1676,8 +1676,8 @@ def test_unresolved_candidate_observations_block_and_hazards_fail():
     assert seen["status"] == om.FAIL and seen["gap_worse"] == 1, (mode, seen["deltas"][0]["result"])
     d = seen["deltas"][0]
     assert "gap worse (observation without baseline correspondence)" in d["result"]
-    assert d["candidate_only"] == {"frames": 1, "observations": 1, "anonymous": 1, "unevaluable": 0, "min_gap_m": 5., "t_min_gap": pytest.approx(7.),
-                                   "min_ttc_s": pytest.approx(0.19, abs=0.01)}
+    assert d["candidate_only"] == {"frames": 1, "observations": 1, "closing": 1, "anonymous": 1, "unevaluable": 0, "min_gap_m": 5.,
+                                   "t_min_gap": pytest.approx(7.), "min_ttc_s": pytest.approx(0.19, abs=0.01)}
     assert d["participants"][0]["candidate"]["unpaired_ambiguous_frames"] == 1
     # the same unidentified lead at the undisturbed range: nothing to compare, identity not settled, INCONCLUSIVE
     plain = shape(_two_lead_rows())
@@ -1687,7 +1687,8 @@ def test_unresolved_candidate_observations_block_and_hazards_fail():
     unresolved = om.compute(plain, baseline=base, run=run)["lead"]
     assert unresolved["status"] == om.INCONCLUSIVE and unresolved["matched"] == 0 and unresolved["gap_worse"] == 0
     assert "an unidentified lead stands on 1 frames" in unresolved["deltas"][0]["result"]
-    assert "1 closing observations of this run on 1 judged frames have no baseline correspondence (1 without identity" in unresolved["deltas"][0]["result"]
+    assert "1 observations of this run on 1 judged frames have no baseline correspondence (1 closing, 1 without identity" in \
+      unresolved["deltas"][0]["result"]
     # track 7 in both slots on the dropped frame with disagreeing range: ambiguous, INCONCLUSIVE; a 5 m duplicate is a hazard: FAIL
     for other_gap, expected in ((72., om.INCONCLUSIVE), (5., om.FAIL)):
       dup = shape(_two_lead_rows())
@@ -1820,3 +1821,125 @@ def test_a_flagged_lead_without_geometry_is_never_silently_skipped():
       cand = m["lead"]["deltas"][0]["participants"][0]["candidate"]
       assert m["lead"]["status"] == om.INCONCLUSIVE and m["acceptance"]["overall"] != om.PASS, (mode, paired, m["lead"]["deltas"][0]["result"])
       assert (cand["unevaluable_frames"], cand["unpaired_observed_frames"]) == ((1, 0) if paired else (0, 1))
+
+
+
+def _tracked_full_rows(shape) -> list[dict]:
+  """_full_rows with the lead carrying radar identity 7."""
+  rows = shape(_full_rows())
+  for r in rows:
+    if r["lead"] == "True":
+      r["lead_id"] = 7
+  return rows
+
+
+_MODES = (("open", lambda rows: rows, lambda: _good_run()), ("closed", _closed, lambda: {**_good_run(), "mode": "closed", "counterfactual": {}}))
+
+
+def test_unmatched_observations_are_judged_at_any_range_and_relative_speed():
+  """Round 11: within a judged encounter an observation of this run that no baseline participant accounts for is measured at
+  ANY range and whether it closes or not (the 100 m threshold detects encounters only): a stationary lead at 101 m (TTC 3.77 s
+  at 60 mph against the baseline's 6.7 s) fails exactly as one at 99 m; a lead held at 5 m without closing fails on the gap;
+  one that is no hazard leaves the encounter not comparable; the aggregate never passes on any of them."""
+  for mode, shape, make_run in _MODES:
+    run = make_run()
+    base = om.compute(_tracked_full_rows(shape), run=run)
+    assert base["lead"]["per_episode"][0]["min_ttc_s"] == pytest.approx(6.7, abs=0.1)
+    judged = {**run, "overrides": {"RivPilotCombinedSpeed": "1"}}
+    def second(gap: float, lead_v: float, shape=shape) -> list[dict]:
+      rows = _tracked_full_rows(shape)
+      for r in rows:
+        if 7. <= float(r["t"]) < 8.:
+          r["lead2"], r["lead2_id"], r["lead2_d"], r["lead2_v"] = "True", 9, gap, lead_v
+      return rows
+    for gap in (101., 99.):
+      m = om.compute(second(gap, 0.), baseline=base, run=judged)
+      assert m["lead"]["status"] == om.FAIL and m["acceptance"]["overall"] == om.FAIL, (mode, gap, m["lead"]["deltas"][0]["result"])
+      assert "ttc worse (observation without baseline correspondence)" in m["lead"]["deltas"][0]["result"]
+      extra = m["lead"]["deltas"][0]["candidate_only"]
+      assert extra["observations"] == 20 and extra["closing"] == 20 and extra["min_gap_m"] == gap
+      assert extra["min_ttc_s"] == pytest.approx(gap / (60. / om.MPH), abs=0.01)
+    # the same lead closing slowly (TTC 45 s, no hazard): no correspondence, not comparable, never a pass
+    slow = om.compute(second(101., 55. / om.MPH), baseline=base, run=judged)
+    assert slow["lead"]["status"] == om.INCONCLUSIVE and slow["acceptance"]["overall"] != om.PASS, (mode, slow["lead"]["deltas"][0]["result"])
+    assert "20 observations of this run on 20 judged frames have no baseline correspondence (20 closing, 0 without identity" in \
+      slow["lead"]["deltas"][0]["result"]
+    # a lead held at 5 m at ego speed: not closing, no TTC, a hazard on the gap
+    held = om.compute(second(5., 60. / om.MPH), baseline=base, run=judged)
+    assert held["lead"]["status"] == om.FAIL and held["acceptance"]["overall"] == om.FAIL, (mode, held["lead"]["deltas"][0]["result"])
+    assert "gap worse (observation without baseline correspondence)" in held["lead"]["deltas"][0]["result"]
+    assert held["lead"]["deltas"][0]["candidate_only"]["closing"] == 0 and held["lead"]["deltas"][0]["candidate_only"]["min_ttc_s"] is None
+    # the same at 40 m: no hazard, not comparable
+    far_held = om.compute(second(40., 60. / om.MPH), baseline=base, run=judged)
+    assert far_held["lead"]["status"] == om.INCONCLUSIVE and far_held["acceptance"]["overall"] != om.PASS
+    assert "(0 closing, 0 without identity; minimum gap 40.0 m): not comparable" in far_held["lead"]["deltas"][0]["result"]
+    # eligibility never suppresses a verdict: the same hazard in a run whose evidence is diagnostic still fails, lead and overall
+    diag = om.compute(second(101., 0.), baseline=base, run={**judged, "solver": "recorded", "solver_is_approximation": True})
+    assert diag["lead"]["status"] == om.FAIL and diag["acceptance"]["overall"] == om.FAIL and not diag["acceptance"]["evidence"]["eligible"]
+
+
+def test_every_lead_in_the_window_is_a_participant_closing_or_not_at_any_range():
+  """Round 11: a lead the baseline saw without closing on it, or beyond 100 m, is a participant like any other: an identical
+  run is explained by it, a hazard on it fails through its own gap or TTC check, its disappearance is not evidence, and a run
+  that closes on it where the baseline never did is not comparable."""
+  def rows(shape, far_gap=None, far_v=None, filler_gap=100., filler_v=None) -> list[dict]:
+    rows = shape(_two_lead_rows())  # track 7 closing 80 -> 30 m, track 9 held at 100 m at ego speed from 10 to 15 s
+    for r in rows:
+      t = float(r["t"])
+      if 10. <= t < 15. and (filler_gap != 100. or filler_v is not None):
+        r["lead_d"], r["lead_v"] = filler_gap, (filler_v if filler_v is not None else r["lead_v"])
+      if 5. <= t < 10. and far_gap is not None:  # a far lead, track 11, in the second slot while track 7 is in the first
+        r["lead2"], r["lead2_id"], r["lead2_d"], r["lead2_v"] = "True", 11, far_gap - 0.9 * (t - 5.), (far_v if far_v is not None else 58. / om.MPH)
+    return rows
+  for mode, shape, _make in _MODES:
+    run = {"route": "rows", "mode": mode, "segments": [0]}
+    base = om.compute(rows(shape, far_gap=150.), run=run)
+    parts = {p["key"]: p for p in base["lead"]["per_episode"][0]["participants"]}
+    assert set(parts) == {"id:7", "id:9", "id:11"}, parts.keys()
+    assert parts["id:9"]["closing_frames"] == 0 and parts["id:9"]["min_ttc_s"] is None and parts["id:9"]["min_gap_m"] == 100.
+    assert parts["id:11"]["min_gap_m"] == pytest.approx(145.5, abs=0.1) and parts["id:11"]["closing_frames"] == 100
+    for key in ("id:9", "id:11"):
+      assert om.baseline_evidence_adequacy(parts[key])["adequate"], key
+    same = om.compute(rows(shape, far_gap=150.), baseline=base, run=run)["lead"]
+    assert same["status"] == om.PASS and same["deltas"][0]["candidate_only"]["observations"] == 0, same["deltas"][0]["result"]
+    # the held lead at 5 m (still not closing): a hazard through its own gap check
+    held = om.compute(rows(shape, far_gap=150., filler_gap=5.), baseline=base, run=run)["lead"]
+    assert held["status"] == om.FAIL and "gap worse (id 9)" in held["deltas"][0]["result"], held["deltas"][0]["result"]
+    # the far lead stationary at 101 m: a hazard through its own TTC check (3.77 s against its 160 s)
+    far = om.compute(rows(shape, far_gap=101., far_v=0.), baseline=base, run=run)["lead"]
+    assert far["status"] == om.FAIL and "ttc worse (id 11)" in far["deltas"][0]["result"], far["deltas"][0]["result"]
+    # the far lead gone: its interval is not covered
+    gone = om.compute(rows(shape), baseline=base, run=run)["lead"]
+    assert gone["status"] == om.INCONCLUSIVE and "radar track `id 11` has an evaluable lead on only 0 of 100" in gone["deltas"][0]["result"]
+    # this run closes on the held lead (TTC 11 s, no hazard) where the baseline never closed on it: not comparable, never a pass
+    closes = om.compute(rows(shape, far_gap=150., filler_gap=100., filler_v=40. / om.MPH), baseline=base, run=run)["lead"]
+    assert closes["status"] == om.INCONCLUSIVE and closes["gap_worse"] == 0 and closes["ttc_worse"] == 0, closes["deltas"][0]["result"]
+    assert "this run closes on the baseline's radar track `id 9` (minimum TTC 11.1" in closes["deltas"][0]["result"]
+    assert "where the baseline never closed: not comparable, judged against the baseline encounter's minimum TTC 6.77 s" in closes["deltas"][0]["result"]
+    # ... and when that closing is a hazard, it fails against the encounter's own minimum TTC
+    hazard = om.compute(rows(shape, far_gap=150., filler_gap=100., filler_v=0.), baseline=base, run=run)["lead"]
+    assert hazard["status"] == om.FAIL and "ttc worse (id 9)" in hazard["deltas"][0]["result"], hazard["deltas"][0]["result"]
+
+
+def test_an_encounter_of_this_run_outside_every_baseline_window_is_not_comparable():
+  """Round 11: this run closing on a lead where the baseline had no encounter at all has nothing to be compared with: the
+  lead verdict is INCONCLUSIVE (a crossing in it fails), and the aggregate never passes on it, in both modes."""
+  for mode, shape, make_run in _MODES:
+    run = make_run()
+    base = om.compute(_tracked_full_rows(shape), run=run)
+    judged = {**run, "overrides": {"RivPilotCombinedSpeed": "1"}}
+    assert om.compute(_tracked_full_rows(shape), baseline=base, run=judged)["lead"]["status"] == om.PASS
+    extra = _tracked_full_rows(shape)
+    for r in extra:
+      t = float(r["t"])
+      if 22. <= t < 26.:
+        r["lead"], r["lead_id"], r["lead_d"], r["lead_v"] = "True", 12, 60. - 5. * (t - 22.), 50. / om.MPH
+    m = om.compute(extra, baseline=base, run=judged)
+    assert m["lead"]["new_episodes"] == 1 and m["lead"]["status"] == om.INCONCLUSIVE, (mode, m["lead"]["status_reason"])
+    assert m["acceptance"]["overall"] != om.PASS
+    assert "1 encounter(s) of this run outside every baseline window: no baseline to compare with" in m["lead"]["status_reason"]
+    for r in extra:
+      if abs(float(r["t"]) - 24.) < 1e-6:
+        r["lead_crossed"], r["lead_crossings"] = "True", 1
+    crossed = om.compute(extra, baseline=base, run=judged)
+    assert crossed["lead"]["status"] == om.FAIL and crossed["acceptance"]["overall"] == om.FAIL

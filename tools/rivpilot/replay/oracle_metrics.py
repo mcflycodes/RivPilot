@@ -725,7 +725,7 @@ def participant_lookup(row: dict, part: dict) -> tuple:
       return ("unevaluable",) if all(g is None for g in found) else ("ambiguous",)
     if any(abs(g[0] - found[0][0]) > LEAD_DUPLICATE_GAP_M or abs(g[1] - found[0][1]) > LEAD_DUPLICATE_V for g in found[1:]):
       return ("ambiguous",)
-    return ("ok", *found[0])
+    return ("ok", *min(found))  # the closer of the agreeing readings: the further one can hide nothing
   slot = part["slot"]
   if not _bool(row.get(slot, False)):
     return ("missing",)
@@ -744,14 +744,16 @@ def _participant_label(part: dict) -> str:
 
 
 def detect_participants(window: list[dict]) -> list[dict]:
-  """Every lead that took part in an encounter window, each with its relevant interval: from its first frame as a
-  closing lead within LEAD_MAX_GAP_M to the last frame it is present (identity-keyed: in either slot; identity-less:
-  the contiguous run of that slot without identity), so an earlier participant is neither hidden by a closer later
-  one nor dropped when it stops closing. Nothing is chosen retrospectively."""
+  """Every lead that took part in an encounter window, each with its relevant interval: from its first frame with
+  finite geometry, at any range and closing or not (LEAD_MAX_GAP_M and the closing test detect encounters, they never
+  limit what is followed inside one: a lead held at 5 m is a hazard whether or not it closes), to the last frame it is
+  present (identity-keyed: in either slot; identity-less: the contiguous run of that slot without identity), so an
+  earlier participant is neither hidden by a closer later one nor dropped when it stops closing. Nothing is chosen
+  retrospectively."""
   parts: dict[str, dict] = {}
   open_runs: dict[str, dict | None] = {k[0]: None for k in LEAD_KEYS}  # identity-less runs per slot, keyed when they close
   for r in window:
-    t, v = _f(r["t"]), _f(r["v_ego"])
+    t = _f(r["t"])
     for present, _g, _v in LEAD_KEYS:
       slot = present
       if not _bool(r.get(present, False)):
@@ -759,20 +761,20 @@ def detect_participants(window: list[dict]) -> list[dict]:
         continue
       sid = _slot_id(r, slot)
       geo = _slot_geometry(r, slot)
-      closing = geo is not None and geo[0] <= LEAD_MAX_GAP_M and v - geo[1] > LEAD_CLOSING_V
+      seen = geo is not None
       if sid >= 0:
         open_runs[slot] = None
         key = f"id:{sid}"
         if key in parts:
           parts[key]["t_to"] = t
-        elif closing:
+        elif seen:
           parts[key] = {"key": key, "id": sid, "slot": slot, "t_from": t, "t_to": t}
         continue
       run = open_runs[slot]
       if run is None:
         run = open_runs[slot] = {"key": None, "id": -1, "slot": slot, "t_from": None, "t_to": t}
       run["t_to"] = t
-      if run["key"] is None and closing:
+      if run["key"] is None and seen:
         run["t_from"] = t
         earlier = sum(1 for k in parts if k == f"slot:{slot}" or k.startswith(f"slot:{slot}#"))
         run["key"] = f"slot:{slot}" + (f"#{earlier + 1}" if earlier else "")
@@ -781,9 +783,10 @@ def detect_participants(window: list[dict]) -> list[dict]:
 
 
 def measure_participant(window: list[dict], part: dict, t_until: float | None = None, with_profile: bool = False) -> dict:
-  """One participant over its interval within the window (up to t_until when judged on a prefix): its minimum gap, the
-  time headway and closure speed there, its minimum TTC (over its closing frames, at any range), and the coverage of
-  its interval. Every observation of the participant in this run is measured (a hazard is never discarded). A
+  """One participant over its interval within the window (up to t_until when judged on a prefix): its minimum gap over
+  every evaluable frame (closing or not, at any range: a lead held at 5 m is a hazard whether or not it closes), the
+  time headway and closure speed there, its minimum TTC over its closing frames (undefined otherwise), and the
+  coverage of its interval. Every observation of the participant in this run is measured (a hazard is never discarded). A
   baseline participant carries the log times on which the baseline observed it (`observed`): on those (paired)
   frames this run must observe it too, and that is the comparison coverage (evaluable / unevaluable / missing /
   ambiguous); an observation on a frame the baseline has no evidence for is counted apart (unpaired) because nothing
@@ -820,19 +823,21 @@ def measure_participant(window: list[dict], part: dict, t_until: float | None = 
     observed.append(t)
     gap, lead_v = found[1], found[2]
     v = _f(r["v_ego"])
-    if v - lead_v <= LEAD_CLOSING_V:
-      continue
     if not gaps or gap < min(gaps):
       t_min_gap, headway, closure = _f(r["t"]), (round(gap / v, 2) if v > 1e-6 else None), round(v - lead_v, 2)
     gaps.append(gap)
-    ttcs.append(gap / (v - lead_v))
+    ttc = gap / (v - lead_v) if v - lead_v > LEAD_CLOSING_V else None
+    if ttc is not None:
+      ttcs.append(ttc)
     if with_profile:
-      profile.append([_f(r["t"]), round(gap, 2), round(ttcs[-1], 2), round(gap / v, 2) if v > 1e-6 else None, round(v - lead_v, 2)])
+      profile.append([_f(r["t"]), round(gap, 2), round(ttc, 2) if ttc is not None else None, round(gap / v, 2) if v > 1e-6 else None,
+                      round(v - lead_v, 2)])
   out = {"key": part["key"], "id": part["id"], "slot": part["slot"], "label": _participant_label(part), "t_from": part["t_from"], "t_to": part["t_to"],
          "frames": len(frames), "evaluable_frames": ok, "paired_frames": paired, "paired_evaluable_frames": paired_ok,
          "unevaluable_frames": unevaluable, "missing_frames": missing, "ambiguous_frames": ambiguous,
          "unpaired_observed_frames": unpaired_observed, "unpaired_evaluable_frames": unpaired_ok, "unpaired_ambiguous_frames": unpaired_ambiguous,
-         "unpaired_min_gap_m": round(min(unpaired_gaps), 1) if unpaired_gaps else None, "closing_frames": len(gaps),
+         "unpaired_min_gap_m": round(min(unpaired_gaps), 1) if unpaired_gaps else None,
+         "closing_frames": len(ttcs), "measured_frames": len(gaps),
          "t_min_gap": t_min_gap, "min_gap_m": round(min(gaps), 1) if gaps else None,
          "min_headway_s": headway, "closure_mps": closure, "min_ttc_s": round(min(ttcs), 2) if ttcs else None}
   if with_profile:
@@ -845,16 +850,19 @@ def _participant_judged_figures(part: dict, t_until: float | None) -> dict:
   """A baseline participant's own figures over the span this run could judge, from its per-frame profile."""
   rows = [p for p in (part.get("profile") or []) if t_until is None or p[0] < t_until]
   at_min = min(rows, key=lambda p: p[1], default=None)
-  return {"min_gap_m": round(at_min[1], 1) if at_min else None, "min_ttc_s": round(min(p[2] for p in rows), 2) if rows else None,
-          "min_headway_s": at_min[3] if at_min else None, "closure_mps": at_min[4] if at_min else None, "closing_frames": len(rows)}
+  ttcs = [p[2] for p in rows if p[2] is not None]
+  return {"min_gap_m": round(at_min[1], 1) if at_min else None, "min_ttc_s": round(min(ttcs), 2) if ttcs else None,
+          "min_headway_s": at_min[3] if at_min else None, "closure_mps": at_min[4] if at_min else None, "closing_frames": len(ttcs),
+          "measured_frames": len(rows)}
 
 
 def baseline_evidence_adequacy(part: dict, t_until: float | None = None) -> dict | None:
   """Whether a baseline participant's own observations are acceptance evidence, judged on their own (never on what
   this run happens to observe on the same frames): no unobserved run longer than LEAD_BASELINE_GAP_S inside its
-  interval, at least LEAD_BASELINE_COVERAGE of the interval observed, and every frame of the closest-approach tail
-  observed. Shared dropouts can support a same-input diagnostic only. None when the baseline carries no
-  observations (older evaluator)."""
+  interval, at least LEAD_BASELINE_COVERAGE of the interval observed, and, when the participant closed in at all,
+  every frame of the closest-approach tail observed (a lead that never closed made no approach; its minimum gap is
+  guarded by the coverage rules and by this run's unmatched observations instead). Shared dropouts can support a
+  same-input diagnostic only. None when the baseline carries no observations (older evaluator)."""
   if not part or part.get("observed") is None or part.get("t_from") is None:
     return None
   t_from, t_to = _f(part["t_from"]), _f(part["t_to"])
@@ -866,8 +874,9 @@ def baseline_evidence_adequacy(part: dict, t_until: float | None = None) -> dict
   expected = max(1, int(round((t_to - t_from) / DT)) + 1)
   tmg = _f(part.get("t_min_gap", float("nan")))
   tail_expected = int(round(LEAD_TAIL_S / DT)) + 1
-  tail_observed = (sum(1 for t in obs if tmg - LEAD_TAIL_S - DT / 2 <= t <= tmg + DT / 2) if _finite(tmg) and (t_until is None or tmg < t_until)
-                   else None)
+  approached = bool(part.get("closing_frames"))  # never closed: no approach, no tail to have watched
+  tail_observed = (sum(1 for t in obs if tmg - LEAD_TAIL_S - DT / 2 <= t <= tmg + DT / 2)
+                   if approached and _finite(tmg) and (t_until is None or tmg < t_until) else None)
   adequate = (longest <= LEAD_BASELINE_GAP_S + 1e-6 and len(obs) >= LEAD_BASELINE_COVERAGE * expected
               and (tail_observed is None or tail_observed >= tail_expected))
   return {"adequate": adequate, "observed_frames": len(obs), "interval_frames": expected, "longest_gap_s": longest,
@@ -875,8 +884,8 @@ def baseline_evidence_adequacy(part: dict, t_until: float | None = None) -> dict
 
 
 def candidate_only_observations(rows: list[dict], baseline_parts: list[dict]) -> dict:
-  """This run's closing observations (a flagged slot with finite geometry, closing within LEAD_MAX_GAP_M) on the judged
-  frames that no baseline participant accounts for. An observation is accounted for when a baseline participant whose
+  """This run's observations (a flagged slot with finite geometry, at any range, closing or not) on the judged frames
+  that no baseline participant accounts for. An observation is accounted for when a baseline participant whose
   interval covers the frame is found on it and the slot's geometry is that observation (one track in both slots,
   agreeing, is one observation); an observation of a participant on a frame the baseline has no evidence for is
   accounted for here and reported through that participant. What is left has no baseline correspondence: an
@@ -884,7 +893,7 @@ def candidate_only_observations(rows: list[dict], baseline_parts: list[dict]) ->
   participant's interval. It is measured (a hazard still fails) and never evidence of a match. A flagged slot without
   finite range or speed that no covering participant owns (its identity, or its slot for an identity-less one) is
   counted apart as `unevaluable`: it may be anything, so the encounter is not evaluable on it."""
-  out = {"frames": 0, "observations": 0, "anonymous": 0, "unevaluable": 0, "min_gap_m": None, "t_min_gap": None, "min_ttc_s": None}
+  out = {"frames": 0, "observations": 0, "closing": 0, "anonymous": 0, "unevaluable": 0, "min_gap_m": None, "t_min_gap": None, "min_ttc_s": None}
   gaps, ttcs = [], []
   for r in rows:
     t, v = _f(r["t"]), _f(r["v_ego"])
@@ -901,19 +910,19 @@ def candidate_only_observations(rows: list[dict], baseline_parts: list[dict]) ->
           out["unevaluable"] += 1  # a participant's own sighting without geometry is reported through that participant
           hit = True
         continue
-      if geo[0] > LEAD_MAX_GAP_M or v - geo[1] <= LEAD_CLOSING_V:
-        continue
       if any(f[0] == "ok" and abs(f[1] - geo[0]) <= LEAD_DUPLICATE_GAP_M and abs(f[2] - geo[1]) <= LEAD_DUPLICATE_V for f in found):
-        continue
+        continue  # the covering participant's own reading (judged through it); a further agreeing reading can hide nothing
       hit = True
       out["observations"] += 1
       out["anonymous"] += _slot_id(r, slot) < 0
       gaps.append((geo[0], t))
-      ttcs.append(geo[0] / (v - geo[1]))
+      if v - geo[1] > LEAD_CLOSING_V:
+        out["closing"] += 1
+        ttcs.append(geo[0] / (v - geo[1]))
     out["frames"] += hit
   if gaps:
     g, t = min(gaps)
-    out.update({"min_gap_m": round(g, 1), "t_min_gap": t, "min_ttc_s": round(min(ttcs), 2)})
+    out.update({"min_gap_m": round(g, 1), "t_min_gap": t, "min_ttc_s": round(min(ttcs), 2) if ttcs else None})
   return out
 
 
@@ -1027,10 +1036,11 @@ def lead_episodes(rows: list[dict], mode: str = "open") -> list[dict]:
       best = None
       for p in parts:
         found = participant_lookup(r, p)
-        if found[0] == "ok" and v - found[2] > LEAD_CLOSING_V and _f(p["t_from"]) - DT / 2 <= _f(r["t"]) <= _f(p["t_to"]) + DT / 2:
-          ttc = found[1] / (v - found[2])
-          if best is None or ttc < best[0]:
-            best = (ttc, p["label"], found[1], found[2])
+        if found[0] == "ok" and _f(p["t_from"]) - DT / 2 <= _f(r["t"]) <= _f(p["t_to"]) + DT / 2:
+          closing = v - found[2] > LEAD_CLOSING_V
+          rank = (0, found[1] / (v - found[2])) if closing else (1, found[1])  # closing by TTC first, then non-closing by gap
+          if best is None or rank < best[0]:
+            best = (rank, p["label"], found[1], found[2])
       source, gap, lead_v = (best[1], best[2], best[3]) if best is not None else (None, None, None)
       drift, dv = _drift(r), _speed_drift_mph(r)
       profile.append([_f(r["t"]), round(gap, 2) if gap is not None else None,
@@ -1115,7 +1125,7 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
   closest-approach tail (another lead never stands in; an identity that cannot be settled is ambiguous, not evidence),
   every observation of it in this run measured at any range (an observation where the baseline has none cannot be
   compared and leaves the encounter inconclusive unless it establishes a regression; the same for an unidentified lead
-  there, and for any closing observation of this run that no baseline observation explains), the baseline's own evidence
+  there, and for any observation of this run, at any range, closing or not, that no baseline observation explains), the baseline's own evidence
   adequate on its own (no unobserved run over LEAD_BASELINE_GAP_S, LEAD_BASELINE_COVERAGE of the interval, the
   whole closest-approach tail; shared dropouts are a same-input diagnostic, never acceptance evidence; an identity-less
   participant is exempt only when positively shown to be a covered radar track's own reading), no
@@ -1123,8 +1133,9 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
   validity bounds over the judged span and within HISTORY_DIVERGENCE_M / HISTORY_SPEED_DIVERGENCE_MPH of each other
   (otherwise the comparison is confounded by drift); partial evidence is unmatched and inconclusive unless a
   regression was observed on evaluable frames of a comparable span; no baseline, another route or no encounter at
-  all is inconclusive, never a pass. Candidate episodes outside every baseline window are listed as new. Open-loop
-  gaps and TTCs are the recorded geometry (the recorded vehicle's motion, not this run's)."""
+  all is inconclusive, never a pass. This run's own encounters outside every baseline window are new: nothing to
+  compare them with, so they leave the verdict inconclusive (a crossing in them fails). Open-loop gaps and TTCs are
+  the recorded geometry (the recorded vehicle's motion, not this run's)."""
   mode = (run or {}).get("mode", "open")
   summary = {"geometry": "recorded" if mode == "open" else "simulated", "episodes": len(episodes),
              "validity_bounds": {"position_m": POS_DIVERGENCE_M, "speed_mph": SPEED_DIVERGENCE_MPH},
@@ -1290,7 +1301,11 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
                                                  "paired_frames", "paired_evaluable_frames", "unevaluable_frames", "missing_frames", "ambiguous_frames",
                                                  "unpaired_observed_frames", "unpaired_min_gap_m", "unpaired_ambiguous_frames")}}
       pd["gap_m"] = round(cp["min_gap_m"] - bp["min_gap_m"], 1) if bp.get("min_gap_m") is not None and cp["min_gap_m"] is not None else None
-      pd["ttc_s"] = round(cp["min_ttc_s"] - bp["min_ttc_s"], 2) if bp.get("min_ttc_s") is not None and cp["min_ttc_s"] is not None else None
+      ttc_ref = bp.get("min_ttc_s") if bp.get("min_ttc_s") is not None else bref.get("min_ttc_s")  # the encounter's minimum when the
+      if cp["min_ttc_s"] is not None and bp.get("min_ttc_s") is None:  # baseline never closed on this participant
+        incomplete.append(f"this run closes on {what} (minimum TTC {cp['min_ttc_s']} s) where the baseline never closed: not comparable"
+                          + (f", judged against the baseline encounter's minimum TTC {ttc_ref} s" if ttc_ref is not None else ""))
+      pd["ttc_s"] = round(cp["min_ttc_s"] - ttc_ref, 2) if ttc_ref is not None and cp["min_ttc_s"] is not None else None
       if pd["gap_m"] is not None and pd["gap_m"] < -GAP_WORSE_M:
         pd["gap_worse"] = True
       if pd["ttc_s"] is not None and pd["ttc_s"] < -TTC_WORSE_S and cp["min_ttc_s"] < TTC_RELEVANT_S:
@@ -1307,12 +1322,13 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
       incomplete.append(f"{extra['unevaluable']} flagged observations of this run on judged frames without finite range or speed that no "
                         + "baseline participant accounts for: not evaluable")
     if extra and extra["observations"]:
-      incomplete.append(f"{extra['observations']} closing observations of this run on {extra['frames']} judged frames have no baseline "
-                        + f"correspondence ({extra['anonymous']} without identity; minimum gap {extra['min_gap_m']} m, minimum TTC "
-                        + f"{extra['min_ttc_s']} s): not comparable")
+      incomplete.append(f"{extra['observations']} observations of this run on {extra['frames']} judged frames have no baseline "
+                        + f"correspondence ({extra['closing']} closing, {extra['anonymous']} without identity; minimum gap {extra['min_gap_m']} m"
+                        + (f", minimum TTC {extra['min_ttc_s']} s" if extra["min_ttc_s"] is not None else "") + "): not comparable")
       if bref.get("min_gap_m") is not None and extra["min_gap_m"] - bref["min_gap_m"] < -GAP_WORSE_M:
         gap_worse_labels.append("observation without baseline correspondence")
-      if bref.get("min_ttc_s") is not None and extra["min_ttc_s"] - bref["min_ttc_s"] < -TTC_WORSE_S and extra["min_ttc_s"] < TTC_RELEVANT_S:
+      if (bref.get("min_ttc_s") is not None and extra["min_ttc_s"] is not None and extra["min_ttc_s"] - bref["min_ttc_s"] < -TTC_WORSE_S
+          and extra["min_ttc_s"] < TTC_RELEVANT_S):
         ttc_worse_labels.append("observation without baseline correspondence")
     if gap_worse_labels:
       summary["gap_worse"] += 1
@@ -1357,10 +1373,12 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
                                 + f"{summary['ttc_worse']} TTC worse, {summary['onset_later']} onset later, {crossings} crossing(s) in a valid scene"
                                 + (f" ({summary['crossings_post_divergence']} more after the divergence, not judged)"
                                    if summary["crossings_post_divergence"] else ""))
-  elif summary["unmatched"] or summary["crossings_post_divergence"]:
+  elif summary["unmatched"] or summary["crossings_post_divergence"] or summary["new_episodes"]:
     summary["status"], summary["status_reason"] = INCONCLUSIVE, (f"{summary['unmatched']} of {len(base_eps)} baseline episode(s) unmatched"
                                                                 + (f"; {summary['crossings_post_divergence']} crossing(s) after the divergence"
-                                                                   if summary["crossings_post_divergence"] else ""))
+                                                                   if summary["crossings_post_divergence"] else "")
+                                                                + (f"; {summary['new_episodes']} encounter(s) of this run outside every baseline "
+                                                                   + "window: no baseline to compare with" if summary["new_episodes"] else ""))
   elif not base_eps:
     summary["status"], summary["status_reason"] = INCONCLUSIVE, "no closing-lead encounter in the baseline: no lead evidence"
   else:
