@@ -253,10 +253,12 @@ validated on-device; the tici sign behavior is unchanged.
 
 ## Build 6: sign-confirmed raise (opt-in)
 
-**Off by default.** With **Sign-Confirmed Raise** (`SpeedLimitSignConfirmedRaise`) on, the
-Assist target may exceed your selected cruise speed, up to `min(limit + offset, vehicle
-ceiling)`, and only while the qualified map limit and a fresh camera sign read exactly the
-same value. The camera reading is the same display field as the camera sign above:
+**Off by default.** With **Sign-Confirmed Raise** (`SpeedLimitSignConfirmedRaise`) on,
+an exact agreement between the qualified map limit and a fresh camera sign makes that
+limit plus offset the effective set speed, in both directions, with no driver input: the
+target is `min(limit + offset, vehicle ceiling)` whether that is above or below your
+selected cruise speed. Below the selection this is the build-4 cap you have today; above
+it is the raise this setting adds, and it happens only while the agreement holds. The camera reading is the same display field as the camera sign above:
 checksum, counter and unit checked, invalid after two seconds without a frame. Exact
 means the same whole number in the same unit after both sides' conversion to m/s; a value
 read in km/h never passes for a different number in mph. With the setting off, the
@@ -281,12 +283,26 @@ continuously qualified on the same map road. The target drops back to
 After a driver action (engagement, Resume, a lowered selection) the camera reading
 present at that moment cannot confirm again: a raise then needs a reading that has
 been absent since, or has changed, agreeing with a qualified map limit. After a
-map-side drop the next agreement with the requalified limit is enough. Combined
-speed, lead, stop, curve and forced-slowdown constraints still win; lowering below the
-selection is unchanged. The HUD's Assist label reads `LIMIT N RAISED` while the target
-is above your selection, and the `TARGET` box shows the raised target.
-`longitudinalPlanSP.speedLimit.assist.signConfirmedRaise` (`@10`, appended) records it.
-The shadow observer keeps the build-4 contract and never models the raise. A contained
+map-side drop the next agreement with the requalified limit is enough.
+
+The camera sign is one input, never the only one. A camera reading with no qualified
+map limit (missing, invalid, still in its 2 s hold, in the data-loss grace or hold)
+changes nothing, up or down: the target is the build-4 target frame for frame, with
+or without the reading. A reading below a qualified map limit does not lower the
+target either; lowering comes from the map limit alone, as today.
+
+The raise is decided in the Speed Limit Assist layer, before the planner's candidates
+and the combined-speed arbiter, so it is the same with `RivPilotCombinedSpeed` on or
+off and with any driving model: the raised target is the cruise candidate's speed and
+the model, the lead MPC, combined-speed braking, stops, curve and forced-slowdown
+constraints can only lower the acceleration, never the other way round.
+
+On the comma four the set-speed box shows the effective Assist target whenever Assist
+applies (`TARGET`, or `HELD` through a data loss); while an agreement holds it reads
+`SIGN` instead, so the number in the box is the adopted limit plus offset, up or down.
+`longitudinalPlanSP.speedLimit.assist.signConfirmed` (`@10`) records the agreement and
+`signConfirmedRaise` (`@11`) that the effective set speed is above the selection. The HUD's Assist label reads `LIMIT N RAISED` while the target
+is above your selection. The shadow observer keeps the build-4 contract and never models the raise. A contained
 failure in the raise logic drops the raise and keeps the build-4 target.
 
 Change the setting while parked: in the comma four **Driving** settings, in the tici
@@ -294,6 +310,8 @@ Change the setting while parked: in the comma four **Driving** settings, in the 
 `tools/rivpilot/replay/sign_confirm_replay.py` scores labelled camera recognition
 events with the production agreement rule and counts false raises against posted-sign
 truth; `tools/rivpilot/tests/test_sla_sign_confirmed_raise.py` covers agreement,
-every fall-back, the ceiling, a lower camera, the toggle-off parity and the HUD.
+every fall-back, the ceiling, a lower camera, the camera-alone parity, the toggle-off
+parity and the HUD, and `test_sla_sign_confirmed_raise_combined.py` the same through
+the fork's full planner with the combined-speed setting off and on.
 The 15 % offset and the Colorado 75 mph statutory maximum are not special-cased: the
 ceiling is the lower of the car's 85 mph and `V_CRUISE_MAX`.

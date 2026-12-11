@@ -1,4 +1,7 @@
-"""Display the planner's authorized Assist target, never an unqualified resolver value."""
+"""Display the planner's authorized Assist target, never an unqualified resolver value.
+
+Returns (target m/s, limit label, stale, sign-confirmed): sign-confirmed while an exact camera and map agreement
+makes the limit plus offset the effective set speed (build 6, opt-in), so the HUD can label the set-speed box SIGN."""
 import math
 
 from openpilot.common.constants import CV
@@ -14,6 +17,7 @@ def sla_target_display(sm, received, engaged, metric):
   label = f"LIMIT {round(limit * (CV.MS_TO_KPH if metric else CV.MS_TO_MPH))}" if math.isfinite(limit) and limit > 0. else "NO LIMIT"
   if assist.stale:
     label += " STALE"
-  if getattr(assist, "signConfirmedRaise", False):
-    label += " RAISED"  # build 6: the target is above the driver's selection on a sign-confirmed raise
-  return assist.vTarget, label, assist.stale
+  confirmed = bool(getattr(assist, "signConfirmed", False)) and not assist.stale
+  if confirmed and getattr(assist, "signConfirmedRaise", False):
+    label += " RAISED"  # build 6: the effective set speed is above the driver's selection
+  return assist.vTarget, label, assist.stale, confirmed

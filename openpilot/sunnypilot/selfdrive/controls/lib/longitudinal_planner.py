@@ -219,7 +219,8 @@ class LongitudinalPlannerSP:
     assist.appliedLimit = float(self.fresh_limit.retained_limit) if assist.effectiveTargetValid else 0.
     assist.stale = bool(assist.effectiveTargetValid and (self.fresh_limit.faulted or self.fresh_limit.deadline is not None
                        or (self.fresh_limit.last_target is not None and self.fresh_limit.applied is None)))
-    assist.signConfirmedRaise = bool(assist.effectiveTargetValid and self.sla.is_active and self.sign_raise.above_selection)
+    assist.signConfirmed = bool(assist.effectiveTargetValid and self.sla.is_active and self.sign_raise.active)
+    assist.signConfirmedRaise = bool(assist.signConfirmed and self.sign_raise.above_selection)
     shadow.publish(self, assist)  # device-patch sla-shadow: publication faults cannot escape
 
     # E2E Alerts

@@ -69,20 +69,43 @@ def test_exact_agreement_raises_to_limit_plus_offset(rig):
   assert rig.planner.source == PlanSource.speedLimitAssist
   assert rig.planner.output_v_target == pytest.approx(RAISED * MPH)
   assist = published(rig)
-  assert assist.signConfirmedRaise and assist.effectiveTargetValid and not assist.stale
+  assert assist.signConfirmed and assist.signConfirmedRaise and assist.effectiveTargetValid and not assist.stale
   assert assist.vTarget / MPH == pytest.approx(RAISED)
   assert assist.appliedLimit / MPH == pytest.approx(65)
+  assert hud(rig, assist) == (pytest.approx(RAISED * MPH), 'LIMIT 65 RAISED', False, True)
+
+
+def hud(rig, assist):
   from openpilot.selfdrive.ui.sunnypilot.onroad.sla_target import sla_target_display
   rig.sm['longitudinalPlanSP'] = SimpleNamespace(speedLimit=SimpleNamespace(assist=assist))
   rig.sm.alive['longitudinalPlanSP'] = rig.sm.valid['longitudinalPlanSP'] = True
-  assert sla_target_display(rig.sm, True, True, False)[1] == 'LIMIT 65 RAISED'
+  return sla_target_display(rig.sm, True, True, False)
+
+
+def test_agreed_limit_below_the_selection_is_the_set_speed_too(rig):
+  # owner: on agreement the limit plus offset is the effective set speed in both directions; down is the build-4 cap
+  rig.set_speed = 80
+  camera(rig, 65)
+  assert rig.drive(STEP, 70)[1] == pytest.approx(RAISED)  # 74.75 < 80: the same target as the map alone gives today
+  assert rig.planner.sign_raise.active and not rig.planner.sign_raise.above_selection
+  assist = published(rig)
+  assert assist.signConfirmed and not assist.signConfirmedRaise
+  assert hud(rig, assist) == (pytest.approx(RAISED * MPH), 'LIMIT 65', False, True)  # the set-speed box reads 75 SIGN, no RAISED
+  camera(rig, 0)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)
+  assert published(rig).signConfirmed  # held while the same limit stays qualified, as a raise is
+  rig.sm['liveMapDataSP'].speedLimit = 55 * MPH  # the limit changes without the camera: the map alone, no SIGN
+  rig.drive(STEP, 60)
+  assist = published(rig)
+  assert rig.planner.output_v_target / MPH == pytest.approx(55 * 1.15) and not assist.signConfirmed
+  assert hud(rig, assist) == (pytest.approx(55 * 1.15 * MPH), 'LIMIT 55', False, False)
 
 
 def test_raise_survives_camera_expiry_while_the_same_limit_stays_qualified(rig):
   raise_now(rig)
   camera(rig, 0)  # the truck's reading expires about 20 s after the sign
   assert rig.drive(30., 70)[1] == pytest.approx(RAISED)
-  assert published(rig).signConfirmedRaise
+  assert published(rig).signConfirmed and published(rig).signConfirmedRaise
 
 
 @pytest.mark.parametrize('reading', [60, 55, 70, 64.999, 65.001])
@@ -133,7 +156,7 @@ def test_stale_map_drops_at_once_with_no_retained_raised_cap(rig):
   assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)  # first grace frame
   assert not rig.planner.sign_raise.active
   assert rig.targets(HOLD_FRAMES * 3, v_ego_mph=70) == [60.] * HOLD_FRAMES * 3  # grace, then loss retention capped by selection
-  assert published(rig).stale and not published(rig).signConfirmedRaise
+  assert published(rig).stale and not published(rig).signConfirmed and not published(rig).signConfirmedRaise
   rig.mapd_publishing = True  # the same reading is still fresh: a map-side drop ends with the map requalified
   assert rig.drive(STEP, 55)[1] == pytest.approx(RAISED)
 
@@ -310,7 +333,8 @@ def test_param_registered_off_by_default_and_in_every_settings_surface():
   schema = (ROOT / 'openpilot/sunnypilot/sunnylink/settings_ui.json').read_text()
   for text in (mici, tici, schema):
     assert f'"{PARAM}"' in text
-  assert 'signConfirmedRaise @10 :Bool;' in (ROOT / 'openpilot/cereal/custom.capnp').read_text()
+  schema_text = (ROOT / 'openpilot/cereal/custom.capnp').read_text()
+  assert 'signConfirmed @10 :Bool;' in schema_text and 'signConfirmedRaise @11 :Bool;' in schema_text
   from openpilot.sunnypilot.system.rivpilot_defaults import RIVIAN_DEFAULTS
   assert PARAM not in RIVIAN_DEFAULTS  # opt-in: never migrated on
 
@@ -321,3 +345,68 @@ def test_descriptor_hands_each_planner_its_own_state():
   a, b = Planner(), Planner()
   assert a.sign_raise is a.sign_raise and a.sign_raise is not b.sign_raise
   assert isinstance(Planner.sign_raise, SignConfirmedRaise)
+
+
+# Owner direction: the camera sign is one input, never the only one. Without a qualified map limit it changes nothing.
+
+def camera_only_schedule(r, readings):
+  """A drive where the map never qualifies at a moment the camera could matter: missing, then qualified and lost."""
+  trace = []
+  for mph, map_valid, publishing, seconds in [(65, False, True, STEP), (45, False, True, 1.), (0, True, True, STEP), (65, True, False, STEP),
+                                               (45, True, False, 1.), (75, True, False, 1.), (0, True, False, 1.), (65, True, False, STEP)]:
+    camera(r, mph if readings else 0)
+    r.sm['liveMapDataSP'].speedLimitValid = map_valid
+    if publishing:
+      r.mapd_publishing = True
+    else:
+      r.freeze()
+    for _ in range(int(round(seconds / DT_MDL))):
+      r.drive(DT_MDL, 62)
+      fresh = r.planner.fresh_limit
+      trace.append((round(r.planner.output_v_target / MPH, 4), r.planner.source, r.sla.state, fresh.deadline is not None or fresh.applied is None,
+                    r.planner.sign_raise.active))
+  return trace
+
+
+@pytest.mark.parametrize('selection', [60, 70])
+def test_camera_alone_never_changes_the_target(selection):
+  traces = []
+  for readings in (False, True):
+    r = MessageRig('setUp')
+    r.setUp()
+    try:
+      r.set_speed = selection
+      r.sm['liveMapDataSP'].speedLimit = 65 * MPH
+      enable(r)
+      r.drive(DT_MDL, 62)
+      traces.append(camera_only_schedule(r, readings))
+    finally:
+      r.doCleanups()
+  assert traces[0] == traces[1]
+  assert not any(row[4] for row in traces[0])  # the map was never qualified at a frame with an agreeing fresh reading
+  assert {row[0] for row in traces[0]} <= {float(selection), 60., 70.}
+
+
+def test_camera_below_a_qualified_map_never_lowers(rig):
+  rig.set_speed = 80
+  camera(rig, 45)
+  assert rig.drive(STEP, 70)[1] == pytest.approx(RAISED)  # min(80, 65 x 1.15): the map alone, as today
+  assert rig.planner.fresh_limit.applied[1] == pytest.approx(65 * MPH)
+  camera(rig, 0)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)
+
+
+def test_camera_with_a_stale_map_cannot_raise_or_lower(rig):
+  camera(rig, 0)
+  assert rig.drive(STEP, 55)[1] == pytest.approx(60)  # qualified map, no reading: the selection caps
+  rig.freeze()
+  rig.drive(STEP, 55)  # grace over, the loss hold carries the limit-derived target under the selection
+  assert rig.planner.fresh_limit.applied is None and rig.planner.fresh_limit.last_target is not None  # the loss hold
+  for reading in (65, 45, 75):
+    camera(rig, reading)
+    assert rig.targets(20, v_ego_mph=55) == [60.] * 20
+    assert not rig.planner.sign_raise.active
+  rig.set_speed = 55
+  assert rig.drive(DT_MDL, 50, set_by_hand=55)[1] == pytest.approx(55)  # the selection still caps the hold
+  camera(rig, 65)
+  assert rig.targets(20, v_ego_mph=50) == [55.] * 20
