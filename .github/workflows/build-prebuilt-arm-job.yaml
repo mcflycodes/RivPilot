@@ -87,7 +87,7 @@ jobs:
       # rivpilot fork: the same gates the README documents, on this exact checkout, before anything is built. A
       # dispatcher runs them locally first; this run repeats them so that what is published is what passed.
       - name: Install uv for the gates
-        uses: astral-sh/setup-uv@6b9c6063abd6010835644d4c2e1bef4cf5cd0fca # v6.0.1
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Gates on the gated commit
         id: gates
