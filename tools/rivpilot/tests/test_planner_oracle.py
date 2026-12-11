@@ -498,8 +498,8 @@ def test_every_participant_of_an_encounter_is_followed_over_its_own_interval():
   twin_base = om.compute(twin, run=run)
   assert [p["key"] for p in twin_base["lead"]["per_episode"][0]["participants"]] == ["id:7"]
   assert om.compute(twin, baseline=twin_base, run=run)["lead"]["status"] == om.PASS
-  # a one-cycle radar dropout the baseline had as well (the object absent from both slots, a model-only lead in its place)
-  # is not a hole in this run's evidence: this run is required on the frames the baseline observed the participant on
+  # a one-cycle radar dropout the baseline had as well (the object absent from both slots) is within the tolerated unobserved run:
+  # this run is required on the frames the baseline observed the participant on, and the baseline's evidence is still adequate
   dropout = _two_lead_rows()
   for r in dropout:
     if abs(float(r["t"]) - 7.) < 1e-6:
@@ -508,8 +508,21 @@ def test_every_participant_of_an_encounter_is_followed_over_its_own_interval():
   part = drop_base["lead"]["per_episode"][0]["participants"]
   assert [p["key"] for p in part] == ["id:7"] and len(part[0]["observed"]) == 199 and part[0]["frames"] == 200
   same = om.compute(dropout, baseline=drop_base, run=run)["lead"]
-  assert same["status"] == om.PASS and same["deltas"][0]["participants"][0]["baseline_observed_frames"] == 199
+  evidence = same["deltas"][0]["participants"][0]["baseline_evidence"]
+  assert evidence == {"adequate": True, "observed_frames": 199, "interval_frames": 200, "longest_gap_s": 0.05, "tail_observed": 21, "tail_expected": 21}
+  assert same["status"] == om.PASS and evidence["longest_gap_s"] <= om.LEAD_BASELINE_GAP_S
   assert om.compute(_two_lead_rows(drop_second=True), baseline=drop_base, run=run)["lead"]["status"] == om.INCONCLUSIVE
+  # a shared dropout longer than the tolerated run is never acceptance evidence, however well this run matches on the shared frames
+  long_drop = _two_lead_rows()
+  for r in long_drop:
+    if 7. <= float(r["t"]) < 7.4:
+      r["lead"] = "False"
+  long_base = om.compute(long_drop, run=run)
+  shared = om.compute(long_drop, baseline=long_base, run=run)["lead"]
+  assert shared["status"] == om.INCONCLUSIVE and shared["matched"] == 0
+  assert "inadequate for acceptance: observed on 192 of 200 frames of its interval (longest unobserved run 0.4 s" in shared["deltas"][0]["result"]
+  assert "same-input diagnostic only: this run observes it on all 192 shared frames" in shared["deltas"][0]["result"]
+  assert shared["deltas"][0]["participants"][0]["baseline_evidence"]["adequate"] is False
   # a model-only lead standing in for the dropped track for that cycle is a participant of its own (identity-less), followed as such
   model_cycle = _two_lead_rows()
   for r in model_cycle:
@@ -528,6 +541,15 @@ def test_every_participant_of_an_encounter_is_followed_over_its_own_interval():
       r["a_target"] = -0.8
   keys = [p["key"] for p in om.compute(twice, run=run)["lead"]["per_episode"][0]["participants"]]
   assert keys == ["slot:lead", "slot:lead2", "slot:lead#2"], keys
+  # one radar track in both slots is one observation only when the slots agree; disagreeing range or speed is ambiguous
+  conflict = [dict(r) for r in twin]
+  for r in conflict:
+    if r["lead2"] == "True":
+      r["lead2_d"] = float(r["lead2_d"]) + 30.
+  assert om.participant_lookup(conflict[150], {"id": 7, "slot": "lead"})[0] == "ambiguous"
+  assert om.participant_lookup(twin[150], {"id": 7, "slot": "lead"})[0] == "ok"
+  conflicted = om.compute(conflict, baseline=twin_base, run=run)["lead"]
+  assert conflicted["status"] == om.INCONCLUSIVE and "ambiguous (identity not settled)" in conflicted["deltas"][0]["result"]
   # the frames record the identity per slot
   from tools.rivpilot.replay.planner_oracle import Frame
   assert "lead_id" in {f.name for f in fields(Frame)} and "lead2_id" in {f.name for f in fields(Frame)}
@@ -1471,9 +1493,11 @@ def test_lead_invariant_and_evaluation_identity(tmp_path):
                                               {"label": "lead2", "baseline": {"min_gap_m": 30.}, "candidate": {"min_gap_m": 30.}}]})
   assert "participants: lead [gap 55.0 -> 5.00 m" in two and "gap worse]" in two and "lead2 [gap 30.0 -> 30.0 m" in two
   seen = orp.lead_delta_line({"segment": 1, "seg_s": 2., "result": "ok", "participants": [
-    {"label": "id 7", "baseline": {"min_gap_m": 30.}, "candidate": {"min_gap_m": 30.}, "baseline_observed_frames": 199, "interval_frames": 200},
+    {"label": "id 7", "baseline": {"min_gap_m": 30.}, "candidate": {"min_gap_m": 30.}, "unpaired_observed_frames": 3,
+     "baseline_evidence": {"adequate": False, "observed_frames": 22, "interval_frames": 190, "longest_gap_s": 0.4, "tail_observed": 3, "tail_expected": 21}},
     {"label": "id 9", "baseline": {}, "candidate": {}}]})
-  assert "baseline observed it on 199 of 200 frames of its interval" in seen
+  assert ("baseline observed it on 22 of 190 frames of its interval (longest unobserved run 0.40 s, tail 3 of 21): inadequate, same-input "
+          + "diagnostic only, observed by this run on 3 frames the baseline has no evidence for") in seen
   assert "divergence at onset 0.40 m / 0.10 mph, maximum over the window 6.80 m / 1.80 mph" in line and "headway 1.50 s" in line
   assert "baseline scene diverged, its maximum 46.0 m" in line and "plants apart by up to 46.4 m" in line
   assert "over the window frames before the scene bound" in line and "over the judged span" not in line
@@ -1529,3 +1553,84 @@ def test_long_control_command_can_differ_from_the_published_a_target():
     stop_cmd = long.update(True, cs, -1.5, True, limits)
   assert stop_cmd == pytest.approx(cp.stopAccel, abs=0.02)  # settles on the car's stopAccel, not on aTarget
   assert cp.stopAccel == pytest.approx(-0.2)
+
+
+
+def _closed(rows: list[dict]) -> list[dict]:
+  """The same rows as a closed-loop run whose plant sits exactly on the recording (no divergence, scene valid throughout)."""
+  for r in rows:
+    r["x_sim"] = r["x_rec"] = 1000. + 26.8 * float(r["t"])
+  return rows
+
+
+def test_candidate_hazards_during_baseline_dropouts_are_never_discarded():
+  """Round 8: the baseline loses radar track 7 for 0.4 s; this run sees track 7 as a stationary obstacle at 5 m on exactly those
+  frames. The observation is measured (FAIL on the regression it establishes) and never filtered away because the baseline has
+  no frame to pair it with; the same observation at an unremarkable range cannot be compared there and is inconclusive, in open
+  and in closed loop."""
+  for mode, shape in (("open", lambda rows: rows), ("closed", _closed)):
+    run = {"route": "rows", "mode": mode, "segments": [0]}
+    base_rows = shape(_two_lead_rows())
+    for r in base_rows:
+      if 7. <= float(r["t"]) < 7.4:
+        r["lead"] = "False"
+    base = om.compute(base_rows, run=run)
+    assert base["lead"]["episodes"] == 1 and len(base["lead"]["per_episode"][0]["participants"][0]["observed"]) == 192
+    hazard = shape(_two_lead_rows())
+    for r in hazard:
+      if 7. <= float(r["t"]) < 7.4:
+        r["lead_d"], r["lead_v"] = 5., 0.
+    seen = om.compute(hazard, baseline=base, run=run)["lead"]
+    assert seen["status"] == om.FAIL and seen["gap_worse"] == 1 and seen["matched"] == 1, (mode, seen["deltas"][0]["result"])
+    p = seen["deltas"][0]["participants"][0]
+    assert p["gap_worse"] and p["candidate"]["min_gap_m"] == pytest.approx(5.) and p["candidate"]["unpaired_observed_frames"] == 8
+    assert p["candidate"]["unpaired_min_gap_m"] == pytest.approx(5.) and "gap worse (id 7)" in seen["deltas"][0]["result"]
+    assert "8 frames of its interval the baseline has no evidence for" in seen["deltas"][0]["coverage"]
+    # the same frames observed at the undisturbed range: nothing to compare them with, and the baseline's own gap is over the tolerated run
+    plain = om.compute(shape(_two_lead_rows()), baseline=base, run=run)["lead"]
+    assert plain["status"] == om.INCONCLUSIVE and plain["matched"] == 0 and plain["gap_worse"] == 0
+    assert "observed on 8 frames of its interval the baseline has no evidence for (no comparison there; this run's minimum gap on them" in \
+      plain["deltas"][0]["result"]
+    assert "inadequate for acceptance" in plain["deltas"][0]["result"]
+
+
+def test_sparse_baseline_evidence_is_a_same_input_diagnostic_never_acceptance():
+  """Round 8: a baseline that observed its participant on one frame in nine, or that lacks the closest-approach tail, is not
+  acceptance evidence however exactly this run matches it on the shared frames, and the aggregate never passes on it."""
+  run = {"route": "rows", "mode": "open", "segments": [0]}
+  sparse = _two_lead_rows()
+  for r in sparse:
+    t = float(r["t"])
+    if 5. <= t < 15. and int(round((t - 5.) / 0.05)) % 9:
+      r["lead"] = r["lead2"] = "False"
+  base = om.compute(sparse, run=run)
+  part = base["lead"]["per_episode"][0]["participants"]
+  assert [p["key"] for p in part] == ["id:7"] and len(part[0]["observed"]) == 23
+  same = om.compute(sparse, baseline=base, run=run)["lead"]
+  assert same["status"] == om.INCONCLUSIVE and same["matched"] == 0, same["deltas"][0]["result"]
+  e = same["deltas"][0]["participants"][0]["baseline_evidence"]
+  assert e["adequate"] is False and e["observed_frames"] == 23 and e["longest_gap_s"] == pytest.approx(0.4) and e["tail_observed"] == 3
+  assert "same-input diagnostic only: this run observes it on all 23 shared frames" in same["deltas"][0]["result"]
+  # the closest-approach tail alone: every other frame of the last second unobserved keeps the runs short and the coverage high
+  thin = _two_lead_rows()
+  for r in thin:
+    t = float(r["t"])
+    if 14. <= t < 15. and int(round((t - 14.) / 0.05)) % 2:
+      r["lead2"] = "False"
+  thin_base = om.compute(thin, run=run)
+  judged = om.compute(thin, baseline=thin_base, run=run)["lead"]
+  e = judged["deltas"][0]["participants"][0]["baseline_evidence"]
+  assert e["longest_gap_s"] == pytest.approx(0.05) and e["observed_frames"] == 190 and e["tail_observed"] == 12 and e["adequate"] is False
+  assert judged["status"] == om.INCONCLUSIVE and "the closest-approach tail on 12 of 21 frames" in judged["deltas"][0]["result"]
+  # the aggregate: a complete closed-loop fixture whose lead was observed on one frame in nine never passes overall
+  closed = {**_good_run(), "mode": "closed", "counterfactual": {}}
+  rows = _full_rows()
+  for r in rows:
+    t = float(r["t"])
+    if 5. <= t < 15. and int(round((t - 5.) / 0.05)) % 9:
+      r["lead"] = "False"
+  base_closed = om.compute(rows, run=closed)
+  m = om.compute(rows, baseline=base_closed, run={**closed, "overrides": {"RivPilotCombinedSpeed": "1"}})
+  assert m["lead"]["status"] == om.INCONCLUSIVE and m["acceptance"]["overall"] != om.PASS, m["acceptance"]
+  assert all(d["participants"] and all(p["baseline_evidence"]["adequate"] is False for p in d["participants"]) for d in m["lead"]["deltas"])
+  assert m["lead"]["deltas"][0]["candidate"]["scene"] == "valid"

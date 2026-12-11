@@ -130,6 +130,21 @@ def stretches_table(frames_by_run: dict[tuple[str, str], list[dict]]) -> str:
   return "\n".join(lines) if len(lines) > 2 else "no off-band stretch in any closed-loop run"
 
 
+def _participant_evidence(p: dict) -> str:
+  """The honest coverage of one participant: the baseline's own evidence (observed frames of its interval, longest unobserved run,
+  closest-approach tail) when it is not complete, and this run's observations the baseline has no evidence for."""
+  e = p.get("baseline_evidence") or {}
+  out = ""
+  thin_tail = e.get("tail_observed") is not None and e["tail_observed"] < e.get("tail_expected", 0)
+  if e and (e.get("observed_frames", 0) < e.get("interval_frames", 0) or thin_tail):
+    out += (f", baseline observed it on {e['observed_frames']} of {e['interval_frames']} frames of its interval (longest unobserved run "
+            + f"{_fmt(e.get('longest_gap_s'))} s" + (f", tail {e['tail_observed']} of {e['tail_expected']}" if e.get("tail_observed") is not None else "") + ")"
+            + ("" if e.get("adequate") else ": inadequate, same-input diagnostic only"))
+  if p.get("unpaired_observed_frames"):
+    out += f", observed by this run on {p['unpaired_observed_frames']} frames the baseline has no evidence for"
+  return out
+
+
 def lead_delta_line(d: dict) -> str:
   """One judged encounter: the verdict, then both sides' absolute figures (minimum gap, time headway, closure speed,
   minimum TTC, brake onset, peak braking) next to the deltas, and the plant's divergence at the brake onset and its
@@ -153,13 +168,13 @@ def lead_delta_line(d: dict) -> str:
   else:
     out += "; recorded geometry"
   parts = d.get("participants") or []
-  if len(parts) > 1 or any(p.get("gap_worse") or p.get("ttc_worse") for p in parts):
+  if len(parts) > 1 or any(p.get("gap_worse") or p.get("ttc_worse") or p.get("unpaired_observed_frames")
+                           or (p.get("baseline_evidence") or {}).get("adequate") is False for p in parts):
     out += "; participants: " + ", ".join(
       f"{p['label']} [gap {_fmt((p.get('baseline') or {}).get('min_gap_m'))} -> {_fmt((p.get('candidate') or {}).get('min_gap_m'))} m, "
       + f"TTC {_fmt((p.get('baseline') or {}).get('min_ttc_s'))} -> {_fmt((p.get('candidate') or {}).get('min_ttc_s'))} s"
       + (", gap worse" if p.get("gap_worse") else "") + (", TTC worse" if p.get("ttc_worse") else "")
-      + (f", baseline observed it on {p['baseline_observed_frames']} of {p['interval_frames']} frames of its interval"
-         if p.get("interval_frames") and p.get("baseline_observed_frames", 0) < p["interval_frames"] else "") + "]" for p in parts)
+      + _participant_evidence(p) + "]" for p in parts)
   diag = d.get("candidate_full_window_diagnostic")
   if diag:
     out += (f"; DIAGNOSTIC over the whole window, not judged: min gap {_fmt(diag.get('min_gap_m'))} m, headway {_fmt(diag.get('min_headway_s'))} s, "
@@ -421,9 +436,13 @@ def render(runs: dict[tuple[str, str], dict], main_ref: str = "", head: str = ""
   w("Each run replays the recorded drive through the production longitudinal stack (planner_oracle.py) and is judged by oracle_metrics.py: " +
     "deficits (contiguous unexplained time without a guard announcement, 5 s deadline), tracking (settled, healthy, no-reason frames within " +
     "+/-1 mph), lead safety (one to one on the baseline's episode log times; every lead that took part in the baseline encounter is followed " +
-    "over its own interval by radar track identity across slot changes, or by slot when it has none, and must be observed with finite " +
-    "geometry throughout and on its closest-approach tail, measured at any range; an identity that cannot be settled is ambiguous, not " +
-    "evidence; any participant with a worse minimum gap or TTC fails), stops (recorded held stops and " +
+    "over its own interval by radar track identity across slot changes, or by slot when it has none; the run must observe it with finite " +
+    "geometry on every frame the baseline observed it on, including the 1 s closest-approach tail; every observation of it in the run is " +
+    "measured at any range, and one on a frame the baseline has no evidence for cannot be compared and leaves the encounter inconclusive " +
+    "unless it establishes a regression; the baseline's own evidence must be adequate on its own (no unobserved run over 0.25 s, at " +
+    "least 90 % of the interval and the whole closest-approach tail observed), otherwise the encounter is a same-input diagnostic, never " +
+    "acceptance evidence; an identity that cannot be settled is ambiguous, not evidence; any participant with a worse minimum gap or TTC " +
+    "fails), stops (recorded held stops and " +
     "labelled controls), contract (Assist-on targets against min(selection, limit + offset, ceiling)), the structural lead invariant " +
     "(aTarget never above the lead MPC candidate on an active lead frame); a run is acceptance evidence only with the production solver " +
     "(verified provenance bound to the replay source tree, a passing fidelity reference), its recorded plans paired and its frames evaluated " +
