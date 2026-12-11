@@ -300,7 +300,7 @@ def test_real_compiler_subprocess(tmp_path, source, monkeypatch):
 def test_supervisor_requires_offroad_network_and_recent_fix(tmp_path, offroad, connected, age):
   from openpilot.sunnypilot.mapd.control_map_manager import Supervisor
   launched = []
-  supervisor = Supervisor(tmp_path, factory=lambda **kwargs: launched.append(kwargs))
+  supervisor = Supervisor(tmp_path, version='test-build', factory=lambda **kwargs: launched.append(kwargs))
   supervisor.tick(offroad, connected, {'time': NOW - age}, NOW)
   assert launched == []
 
@@ -328,7 +328,7 @@ def test_supervisor_cancels_process_group_on_ignition_but_not_network_loss(tmp_p
     def join(self):
       events.append('join')
 
-  supervisor = Supervisor(tmp_path, factory=Process, kill_group=lambda *_: events.append('group'))
+  supervisor = Supervisor(tmp_path, version='test-build', factory=Process, kill_group=lambda *_: events.append('group'))
   supervisor.tick(True, True, {'time': NOW}, NOW)
   supervisor.tick(False, True, {'time': NOW}, NOW + 1, onroad=True)
   assert events == ['start', 'group', 'kill', 'join']
@@ -507,7 +507,7 @@ def test_supervisor_cleans_killed_staging_without_network_fix_or_retry(tmp_path)
       self.live = False
     def join(self):
       pass
-  supervisor = Supervisor(tmp_path, factory=Process, kill_group=lambda *_: None)
+  supervisor = Supervisor(tmp_path, version='test-build', factory=Process, kill_group=lambda *_: None)
   supervisor.tick(True, True, {'time': NOW}, NOW)
   work = tmp_path / 'work'
   work.mkdir()

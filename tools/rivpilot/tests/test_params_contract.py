@@ -96,7 +96,7 @@ def test_manager_ticks_with_native_params(native_params, tmp_path, monkeypatch, 
       device.thermalStatus = log.DeviceState.ThermalStatus.ok
       return device
 
-  supervisor = manager.Supervisor(tmp_path / 'maps')
+  supervisor = manager.Supervisor(tmp_path / 'maps', version='test-build')
   real_tick = supervisor.tick
   def tick(*args, **kwargs):
     ticks.append(args)
