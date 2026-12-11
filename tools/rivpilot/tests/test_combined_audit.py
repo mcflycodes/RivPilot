@@ -278,7 +278,7 @@ def preferred_run(monkeypatch, gap, lead_v, preferred=48., cruise=65., seconds=6
 def test_far_lead_at_our_speed_does_not_keep_the_preference(monkeypatch):
   # P17/P10: 48-in-a-65 preference with a car 120 m ahead holding 65. The lead is no reason: hand back and recover.
   rows = preferred_run(monkeypatch, 120., lambda v: 65. * CV.MPH_TO_MS)
-  assert rows[7][2]  # a real entry preceded the preference
+  assert rows[7][2]  # initial cruise overshoot briefly closes on the lead
   assert np.mean([mph for mph, _, _ in rows[-200:]]) >= 65. - .5
   assert sum(authority for _, _, authority in rows[-200:]) == 0
 
@@ -375,10 +375,10 @@ def radar(gap, speed, present=True):
   (29., 120., float('nan'), 29., True),  # a lead without a finite speed counts as closing
   (29., float('nan'), 10., 29., False),  # no finite gap: not a track
   (29., -1., 10., 29., False),
-  (24., 120., 24., 29., True),  # far, holding our speed but below the set speed: cruise would close on it
+  (24., 120., 24., 29., False),  # far, holding our speed: below SET alone is not backing
   (24., 120., 28.6, 29., False),  # within 0.5 m/s of the set speed
   (24., 120., 24., float('nan'), False),  # no finite target: judged against our speed only
-  (29., 120., 28.7, 20., False),  # the target is below us (a cap): the lead is neither closing nor below the target
+  (29., 120., 28.7, 20., True),  # closing evidence is independent of the cruise target
 ])
 def test_lead_is_reason(v_ego, gap, speed, target, reason):
   assert ctl.lead_is_reason(radar(gap, speed), v_ego, target) is reason
@@ -392,7 +392,7 @@ def test_slowdown_admitted_while_accelerating_is_eased_in_at_bounded_jerk(monkey
   # P9 / review B4: cruise is accelerating (+0.9 m/s^2 at 20 m/s) when the model asks for a non-strict slowdown. The
   # entry uses COMBINED_STOP_JERK with the OFF timing ceiling. The pre-admission
   # frame is part of the bound; audit_r3 compares identical ON/OFF states.
-  r = rig(monkeypatch, v=20.)
+  r = rig(monkeypatch, evidence=arb.MapEvidence.UNKNOWN, v=20.)
   r.p.mpc = DeterministicMPC(1.)
   md = r.source['modelV2']
   trajectory(md, 20., .3, stop=False)

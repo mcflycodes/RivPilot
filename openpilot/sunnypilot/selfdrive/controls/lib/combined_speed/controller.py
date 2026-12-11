@@ -28,8 +28,7 @@ LEAD_REASON_HEADWAY_S = 2.5  # s: a lead inside this headway is a reason for the
 LEAD_REASON_MIN_DISTANCE_M = 30.0  # m: ... or inside this at low speed ...
 LEAD_REASON_MAX_DISTANCE_M = 50.0
 LEAD_REASON_MAX_HEADWAY_S = 5.0
-LEAD_REASON_CLOSING_V = 0.5
-LEAD_REASON_SPEED_MARGIN = 3.0  # m/s: a forecast much slower than the lead is not explained by following it
+LEAD_REASON_CLOSING_V = 0.1  # m/s: reject track/float noise, matching the lead guard retention margin
 ButtonType = structs.CarState.ButtonEvent.Type
 GO_BUTTONS = (ButtonType.accelCruise, ButtonType.resumeCruise)  # the resume path selfdrived uses
 
@@ -157,12 +156,12 @@ def closing_lead(sm, *, retaining: bool = False) -> bool:
   return False
 
 
-def lead_braking(sm, *, retaining: bool = False, relevant: bool = False) -> bool:
+def lead_braking(sm, *, retaining: bool = False) -> bool:
   """Real closing evidence for ANY model brake, including weak motorway requests.
 
   Match the guard's >0.3 / >0.1 m/s entry/retention margins. Inside five seconds
   the lead may explain braking before the urgent guard's TTC / two-second envelope.
-  A firm (<=-1 m/s^2) model brake and a forecast-relevant lead also corroborate
+  A firm (<=-1 m/s^2) model brake and a radar lead inside that envelope also corroborate
   smaller positive closure: neither alone is sufficient. Apply the brake on that
   frame without latching model authority. There is no provisional admission cap.
   """
@@ -171,7 +170,7 @@ def lead_braking(sm, *, retaining: bool = False, relevant: bool = False) -> bool
   v_ego = float(sm['carState'].vEgo)
   return any(lead.present and lead.radar and 0. <= lead.dRel <= max(LEAD_REASON_MAX_DISTANCE_M, LEAD_REASON_MAX_HEADWAY_S * v_ego)
              and (v_ego - lead.vLead > (.1 if retaining else .3)
-                  or (relevant and sm['modelV2'].action.desiredAcceleration <= -1. and v_ego > lead.vLead))
+                  or (sm['modelV2'].action.desiredAcceleration <= -1. and v_ego > lead.vLead))
              for lead in (sm['radarState'].leadOne, sm['radarState'].leadTwo))
 
 
@@ -187,13 +186,12 @@ def lead_closing_speed(sm) -> float | None:
 
 
 def lead_is_reason(radar, v_ego: float, v_target: float, model_target: float | None = None) -> bool:
-  """Retain nearby following, actual closing, or a forecast consistent with a slower lead.
+  """A close or closing lead backs model braking; a distant receding lead does not.
 
-  Beyond five seconds / 50 m a lead cannot keep an unrelated preference. Inside
-  that bound, a pulling-away lead only explains a forecast within 3 m/s of its
-  speed. The independent radar MPC continues following after hand-back.
+  Keep the speed-scaled following envelope and five-second relevance bound.
+  A lead below the cruise target alone cannot justify braking away from it.
+  The independent lead MPC remains a candidate regardless of this permission.
   """
-  forecast = v_ego if model_target is None else model_target
   for lead in (radar.leadOne, radar.leadTwo):
     if not lead.present:
       continue
@@ -203,8 +201,6 @@ def lead_is_reason(radar, v_ego: float, v_target: float, model_target: float | N
     if not math.isfinite(speed):
       return True  # invalid radar blocks reset independently too
     if gap <= max(LEAD_REASON_MIN_DISTANCE_M, LEAD_REASON_HEADWAY_S * v_ego) or speed < v_ego - LEAD_REASON_CLOSING_V:
-      return True
-    if math.isfinite(v_target) and speed < v_target - .1 and forecast >= speed - LEAD_REASON_SPEED_MARGIN:
       return True
   return False
 
@@ -251,10 +247,11 @@ def arbiter_inputs(sm, long_active: bool, fcw: bool, evidence: Evidence, model_v
   target = nonmodel_target if nonmodel_target is not None else float(getattr(cs, 'vCruise', 0.)) / 3.6
   try:
     lead_reason = lead_is_reason(sm['radarState'], v_ego, target, float(v[-1]) if plan_valid else v_ego)
+    lead_present = any(lead.present for lead in (sm['radarState'].leadOne, sm['radarState'].leadTwo))
   except KeyError:
-    lead_reason = False
+    lead_reason = lead_present = False
   return ArbiterInputs(nonmodel_target=target, plan_tail_min=min(tail) if tail else 0., plan_tail_max=max(tail) if tail else 0.,
-                       lead_reason=lead_reason,
+                       lead_reason=lead_reason, lead_present=lead_present,
                        junction_clear=(getattr(evidence, "junction_clear", False) and evidence.highway in {"primary", "trunk", "secondary"}
                                        and evidence.horizon_m >= stopping_horizon_m(v_ego)),
                        v_ego=v_ego, long_active=long_active, model_accel=accel, model_should_stop=bool(md.action.shouldStop),
@@ -352,7 +349,7 @@ class CombinedSpeedControl:
     inputs = replace(inputs, guard_recover=guard_recover, guard_clearance=clearance)
     self.inputs = inputs
     self.lead_braking = (long_active and inputs.model_valid and inputs.longitudinal_valid
-                         and lead_braking(sm, retaining=self.lead_braking or retain_lead_brake, relevant=inputs.lead_reason))
+                         and lead_braking(sm, retaining=self.lead_braking or retain_lead_brake))
     self.acceleration_allowed = inputs.model_valid and inputs.longitudinal_valid
     self.output = self.arbiter.update(inputs)
     if self.output.suppressed and not self._refusal_logged:

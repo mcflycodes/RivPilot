@@ -114,7 +114,9 @@ def test_only_strict_unmapped_stop_warns_and_warning_clears(monkeypatch):
   for strict in (False, True, False):
     md.action.desiredAcceleration = -.4
     md.velocity.x = [0.] * 33 if strict else [20.] * 33
-    assert r.advance()[2]
+    authority = r.advance()[2]
+    if strict:
+      assert authority
     msg = custom.LongitudinalPlanSP.new_message()
     r.p.combined_speed.publish(msg.combinedSpeed)
     assert scope['model_map_warning']({'longitudinalPlanSP': msg}, True, True) == strict

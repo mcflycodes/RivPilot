@@ -46,11 +46,11 @@ def test_braking_persists_then_nonbraking_reset_hands_back_at_one_second(monkeyp
     r.step(False)
   r.source['modelV2'].action.desiredAcceleration = -.4
   for _ in range(40):
-    r.step(True)
+    r.step(evidence is not arb.MapEvidence.CLEAR)
   r.source['modelV2'].action.desiredAcceleration = 0.
   for i in range(80):
     previous = r.p.output_a_target
-    accel = r.step(i < 19)
+    accel = r.step(evidence is not arb.MapEvidence.CLEAR and i < 19)
     if i >= 19:
       assert accel <= previous + .05 + 1e-9  # normal hand-back jerk, every frame
   assert r.p.output_a_target > 0.
@@ -58,13 +58,14 @@ def test_braking_persists_then_nonbraking_reset_hands_back_at_one_second(monkeyp
 
 @pytest.mark.parametrize('renewal', ['stop', 'hard', 'fcw', 'continuing_decel'])
 def test_new_stop_or_hard_request_reenters_immediately_after_reset(monkeypatch, renewal):
-  r = Rig(monkeypatch, arb.MapEvidence.CLEAR)
+  r = Rig(monkeypatch, arb.MapEvidence.UNKNOWN)
   r.source['modelV2'].action.desiredAcceleration = -.4
   for _ in range(40):
     r.step(True)
   r.source['modelV2'].action.desiredAcceleration = 0.
   for i in range(20):
     r.step(i < 19)
+  r.p.combined_speed.map.evidence = lambda now=None: Evidence(arb.MapEvidence.CLEAR)
   md = r.source['modelV2']
   md.action.desiredAcceleration = -.4
   if renewal == 'stop':
@@ -75,14 +76,14 @@ def test_new_stop_or_hard_request_reenters_immediately_after_reset(monkeypatch, 
   elif renewal == 'fcw':
     r.p.mpc.crash_cnt = 1
   else:
-    md.velocity.x = [20. - j / 8. for j in range(33)]
+    md.velocity.x = [20. - j / 4. for j in range(33)]
   accel = r.step(True, stopped=renewal == 'stop')
   if renewal == 'hard':
     assert accel == pytest.approx(-3.)
 
 
 @pytest.mark.parametrize('protection', ['control', 'lead', 'continuing_decel', 'recovering_tail'])
-def test_valid_braking_reason_is_not_timed_out(monkeypatch, protection):
+def test_only_corroborated_braking_is_retained(monkeypatch, protection):
   r = Rig(monkeypatch, arb.MapEvidence.CONTROL_AHEAD if protection == 'control' else arb.MapEvidence.CLEAR)
   r.source['modelV2'].action.desiredAcceleration = -.4
   if protection == 'lead':
@@ -93,12 +94,12 @@ def test_valid_braking_reason_is_not_timed_out(monkeypatch, protection):
   elif protection == 'recovering_tail':
     r.source['modelV2'].velocity.x = [20. + j / 16. for j in range(33)]
   for _ in range(80):
-    r.step(True)
+    r.step(protection in ('control', 'lead'))
 
 
 def test_mpc_brake_is_not_eased_during_handback(monkeypatch):
   from openpilot.sunnypilot.selfdrive.controls.lib.tests.test_model_controls_speed import DeterministicMPC
-  r = Rig(monkeypatch, arb.MapEvidence.CLEAR)
+  r = Rig(monkeypatch, arb.MapEvidence.UNKNOWN)
   r.source['modelV2'].action.desiredAcceleration = -.4
   for _ in range(20):
     r.step(True)
@@ -114,6 +115,6 @@ def test_settling_uses_capped_target_not_driver_set_speed(monkeypatch):
   r = Rig(monkeypatch, arb.MapEvidence.CLEAR)
   monkeypatch.setattr(LongitudinalPlannerSP, 'update_targets', lambda self, sm, v, a, cruise: (19., a))
   r.source['modelV2'].action.desiredAcceleration = -.4
-  # A flat 20 m/s plan is not below this 19 m/s cap, despite the driver's 30 m/s selection.
+  # A speed cap does not corroborate unrelated model braking on a clear road.
   for _ in range(40):
-    r.step(True)
+    r.step(False)

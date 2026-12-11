@@ -28,13 +28,14 @@ def test_r10_braking_survives_settle_and_map_transitions(monkeypatch, map_state,
   r.source['modelV2'].velocity.x = [20.] * 28 + [19.] * 5  # a future loss, not an initial-speed bias
   r.p.combined_speed.map.evidence = lambda now=None: Evidence(map_state)
   for i in range(100):
-    a = r.step(True)
-    if i >= 20:
+    retained = map_state is not arb.MapEvidence.CLEAR or i < arb.CLEAR_DROP_FRAMES - 1
+    a = r.step(retained)
+    if i >= 20 and retained:
       assert a <= 0.
 
 
 def test_r10_reset_requires_full_valid_nonbraking_second_and_ramps(monkeypatch):
-  r = Rig(monkeypatch, arb.MapEvidence.CLEAR)
+  r = Rig(monkeypatch, arb.MapEvidence.UNKNOWN)
   md = r.source['modelV2']
   md.action.desiredAcceleration = -.4
   for _ in range(40):
@@ -100,6 +101,7 @@ def test_r10_other_roads_admit_immediately_and_motorway_transition_keeps_braking
   r = Rig(monkeypatch, arb.MapEvidence.CLEAR)
   r.p.combined_speed.map.evidence = lambda now=None: road_evidence(arb.MapEvidence.CLEAR, road_class)
   r.source['modelV2'].action.desiredAcceleration = -.4
+  r.source['modelV2'].velocity.x = [20. - i / 4. for i in range(33)]  # developing stop
   r.step(True)
   r.p.combined_speed.map.evidence = lambda now=None: road_evidence(arb.MapEvidence.CLEAR, 'motorway')
   for i in range(80):

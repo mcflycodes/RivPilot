@@ -517,7 +517,7 @@ def test_native_admission_ramp_starts_from_coasting():
   with pytest.MonkeyPatch.context() as patch:
     r = Rig(patch, True, speed=25.)
     r.road = ''
-    r.evidence = MapEvidence.CLEAR
+    r.evidence = MapEvidence.UNKNOWN
     times = np.linspace(0., 10., 33)
     rising = {'times': times.tolist(), 'plan': {'v': (1. + .004 * times).tolist(), 'x': (times * (1. + .002 * times)).tolist()}}
     # a mild, continuing decline: not settled at a lower speed, no stop inside the horizon, not kinematically a stop

@@ -147,14 +147,14 @@ def test_map_cache_keeps_osm_identity_when_holding_definite_evidence():
 
 
 
-@pytest.mark.parametrize('gap,forecast,expected', [(80., 21.5, False), (80., 27., True), (200., 27., False)])
-def test_lead_reason_requires_distance_and_a_relevant_forecast(gap, forecast, expected):
+@pytest.mark.parametrize('gap,forecast,expected', [(80., 21.5, False), (80., 27., False), (200., 27., False)])
+def test_receding_lead_outside_envelope_is_not_backing(gap, forecast, expected):
   from .test_combined_audit import radar
   assert ctl.lead_is_reason(radar(gap, 28.), 25., 29., forecast) is expected
 
 
 def brake_trace(monkeypatch, combined, initial, brake):
-  r = rig(monkeypatch, combined=combined, v=20.)
+  r = rig(monkeypatch, evidence=arb.MapEvidence.UNKNOWN, combined=combined, v=20.)
   r.p.mpc = DeterministicMPC(2.)
   md = r.source['modelV2']
   trajectory(md, 20., .3, stop=False)

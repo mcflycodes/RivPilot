@@ -125,14 +125,14 @@ def test_comfort_braking_below_the_hard_threshold_is_still_gated():
   assert not out.model_controls_speed and out.suppressed
 
 
-def test_an_admitted_brake_survives_a_clear_map():
+def test_unbacked_admitted_brake_expires_on_clear_map():
   a = arb.SpeedArbiter()
   asking = inputs(settled=True, v_ego=15.0, accel=-0.8)
   assert run(a, asking, arb.ENTER_CONFIRM_FRAMES).model_controls_speed
   clear = inputs(settled=True, v_ego=15.0, accel=-0.8, evidence=CLEAR)
-  for _ in range(100):
+  for frame in range(100):
     out = a.update(clear)
-    assert out.model_controls_speed and not out.suppressed
+    assert out.model_controls_speed == (frame < arb.CLEAR_DROP_FRAMES - 1)
 
 
 def test_a_hard_request_or_a_standstill_is_not_dropped_by_a_clear_map():

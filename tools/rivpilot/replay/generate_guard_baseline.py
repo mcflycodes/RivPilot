@@ -20,14 +20,22 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[3]
 REVISION = '1b88ef6c33f036f9f35a57e7b2e42fc1313348da'
 SOURCES = {
+  'openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.controller':
+    'openpilot/sunnypilot/selfdrive/controls/lib/combined_speed/controller.py',
+  'openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter':
+    'openpilot/sunnypilot/selfdrive/controls/lib/combined_speed/arbiter.py',
   'openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.speed_guard':
     'openpilot/sunnypilot/selfdrive/controls/lib/combined_speed/speed_guard.py',
   'openpilot.selfdrive.controls.lib.longitudinal_planner':
     'openpilot/selfdrive/controls/lib/longitudinal_planner.py',
 }
-# Independent pins for the two Git blobs: a revision label or regenerated JSON
+# Independent pins for the Git blobs: a revision label or regenerated JSON
 # alone cannot authenticate a substituted candidate implementation.
 SOURCE_SHA256 = {
+  'openpilot/sunnypilot/selfdrive/controls/lib/combined_speed/controller.py':
+    'fcf546b3e137477c48c197432a54d42f07e20a4f26564ee888942bcc9fc3fe1f',
+  'openpilot/sunnypilot/selfdrive/controls/lib/combined_speed/arbiter.py':
+    'a23e0edf14159d4f4f8ef245649d427d92bcea1b40a5150731ee15a63f9a2e98',
   'openpilot/sunnypilot/selfdrive/controls/lib/combined_speed/speed_guard.py':
     '4fb669ca16b2a6ce3473cdd34179d864f0e6afd4ebf0b4982de124c3ad45677b',
   'openpilot/selfdrive/controls/lib/longitudinal_planner.py':
@@ -70,7 +78,7 @@ def worker(work):
         return importlib.util.spec_from_file_location(fullname, work / (fullname + '.py'))
       return None
   # The fixture installs its normal MPC solver seam before importing the planner.
-  # Redirect only these two imports; every other dependency uses the same harness
+  # Redirect these pinned imports; every other dependency uses the same harness
   # as the candidate, so the comparison isolates the actual pre-fix implementations.
   sys.meta_path.insert(0, BaseSources())
   from pytest import MonkeyPatch

@@ -402,7 +402,7 @@ def test_invalid_radar_press_is_latched_until_valid_or_expiry(monkeypatch, inval
 
 @pytest.mark.parametrize('mph,peak', [(37., -1.63), (28., -1.80)])
 @pytest.mark.parametrize('evidence', list(arb.MapEvidence))
-def test_missing_map_control_admitted_on_first_braking_frame(monkeypatch, mph, peak, evidence):
+def test_missing_map_control_admitted_when_stop_is_corroborated(monkeypatch, mph, peak, evidence):
   # Taft/WCR14 signal and Meadowlark/WCR8 sign: early plan still ends above zero.
   p, sm = _setup_combined(monkeypatch, raw=0., v_ego=mph * CV.MPH_TO_MS)
   sm['radarState'].leadOne.present = False
@@ -415,10 +415,14 @@ def test_missing_map_control_admitted_on_first_braking_frame(monkeypatch, mph, p
     v = sm['carState'].vEgo
     sm['modelV2'].velocity.x = [max(0., v - .2 * j / 3.2) for j in range(33)]
     before = float(p.output_a_target)
-    frame(p, sm, authority=True, stopped=False, ceiling=1. + 1e-9)
+    strict = v * v <= -2 * raw * float(sm['modelV2'].position.x[-1])
+    admitted = evidence is not arb.MapEvidence.CLEAR or strict
+    frame(p, sm, authority=admitted, stopped=False, ceiling=1. + 1e-9)
     msg = custom.LongitudinalPlanSP.new_message()
     p.combined_speed.publish(msg.combinedSpeed)
-    strict = v * v <= -2 * raw * float(sm['modelV2'].position.x[-1])
+    if not admitted:
+      assert msg.combinedSpeed.suppressed
+      continue
     assert msg.combinedSpeed.reason == ('unmappedStop' if strict and evidence in (arb.MapEvidence.CLEAR, arb.MapEvidence.EXCLUDED)
                                       else ('stopAhead' if raw > arb.MODEL_BRAKE_ACCEL else 'braking'))
     assert not p.combined_speed.output.hard

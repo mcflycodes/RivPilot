@@ -66,6 +66,7 @@ def test_motorway_control_and_sustained_firm_brake_stop(monkeypatch, control):
 @pytest.mark.parametrize('invalid', [False, True])
 def test_motorway_firm_confirmation_requires_three_valid_frames(monkeypatch, invalid):
   r = cruising(monkeypatch)
+  r.p.combined_speed.map.evidence = lambda now=None: road_evidence(arb.MapEvidence.UNKNOWN, 'motorway', r.t)
   md = r.source['modelV2']
   md.action.desiredAcceleration = -1.
   md.velocity.x = [20.] * 33
@@ -84,6 +85,7 @@ def test_motorway_firm_confirmation_requires_three_valid_frames(monkeypatch, inv
 
 def test_motorway_moderate_braking_needs_five_frames(monkeypatch):
   r = cruising(monkeypatch)
+  r.p.combined_speed.map.evidence = lambda now=None: road_evidence(arb.MapEvidence.UNKNOWN, 'motorway', r.t)
   md = r.source['modelV2']
   md.action.desiredAcceleration = -.7
   md.velocity.x = [20.] * 33
