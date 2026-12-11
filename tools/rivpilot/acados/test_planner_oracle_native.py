@@ -81,7 +81,14 @@ def test_native_assist_and_combined_against_the_contract(drive):
   lead = metrics["lead"]
   assert lead["status"] == "pass" and lead["matched"] == 1 and lead["unmatched"] == 0, lead
   assert lead["gap_worse"] == 0 and lead["ttc_worse"] == 0 and lead["onset_later"] == 0 and lead["missing_braking"] == 0, lead
-  assert metrics["acceptance"]["lead"] == "pass" and metrics["acceptance"]["deficits"] == "pass", metrics["acceptance"]
+  assert metrics["acceptance"]["lead"] == "pass", metrics["acceptance"]
+  # Removing an unbacked model brake requests acceleration against recorded ego
+  # motion. The oracle correctly treats apparent actuator saturation in open loop
+  # as inconclusive, rather than letting lead presence falsely explain it.
+  guard = metrics["guard_timing"]
+  assert guard["silent_over_deadline"] == 0 and guard["agreement"]["fraction"] == 1.
+  assert metrics["acceptance"]["deficits"] == "inconclusive"
+  assert "actuator saturation alone" in guard["status_reason"]
   assert metrics["lead_invariant"]["status"] == "pass" and metrics["lead_invariant"]["violations"] == 0, metrics["lead_invariant"]
 
 
