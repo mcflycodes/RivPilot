@@ -736,7 +736,11 @@ def participant_lookup(row: dict, part: dict) -> tuple:
 
 
 def _participant_label(part: dict) -> str:
-  return f"id {part['id']}" if part["id"] >= 0 else part["slot"]
+  """`id N` for a radar track; the slot for an identity-less lead, with the run number when that slot closed in more than once."""
+  if part["id"] >= 0:
+    return f"id {part['id']}"
+  key = str(part.get("key") or "")
+  return part["slot"] + (key[key.index("#"):] if "#" in key else "")
 
 
 def detect_participants(window: list[dict]) -> list[dict]:
@@ -789,7 +793,7 @@ def measure_participant(window: list[dict], part: dict, t_until: float | None = 
   required = part.get("observed")
   wanted = None if required is None else {round(float(t), 3) for t in required}
   gaps, ttcs, profile, observed, unpaired_gaps = [], [], [], [], []
-  paired = ok = paired_ok = unevaluable = missing = ambiguous = unpaired_observed = unpaired_ok = 0
+  paired = ok = paired_ok = unevaluable = missing = ambiguous = unpaired_observed = unpaired_ok = unpaired_ambiguous = 0
   t_min_gap = headway = closure = None
   for r in frames:
     t = _f(r["t"])
@@ -801,8 +805,10 @@ def measure_participant(window: list[dict], part: dict, t_until: float | None = 
         unevaluable += found[0] == "unevaluable"
         missing += found[0] == "missing"
         ambiguous += found[0] == "ambiguous"
-      elif found[0] != "missing":
+      elif found[0] == "unevaluable":  # a sighting of the participant without geometry where the baseline has none
         unpaired_observed += 1
+      elif found[0] == "ambiguous":  # an unidentified lead where the baseline has no observation: not a sighting of this participant
+        unpaired_ambiguous += 1
       continue
     ok += 1
     if is_paired:
@@ -825,7 +831,7 @@ def measure_participant(window: list[dict], part: dict, t_until: float | None = 
   out = {"key": part["key"], "id": part["id"], "slot": part["slot"], "label": _participant_label(part), "t_from": part["t_from"], "t_to": part["t_to"],
          "frames": len(frames), "evaluable_frames": ok, "paired_frames": paired, "paired_evaluable_frames": paired_ok,
          "unevaluable_frames": unevaluable, "missing_frames": missing, "ambiguous_frames": ambiguous,
-         "unpaired_observed_frames": unpaired_observed, "unpaired_evaluable_frames": unpaired_ok,
+         "unpaired_observed_frames": unpaired_observed, "unpaired_evaluable_frames": unpaired_ok, "unpaired_ambiguous_frames": unpaired_ambiguous,
          "unpaired_min_gap_m": round(min(unpaired_gaps), 1) if unpaired_gaps else None, "closing_frames": len(gaps),
          "t_min_gap": t_min_gap, "min_gap_m": round(min(gaps), 1) if gaps else None,
          "min_headway_s": headway, "closure_mps": closure, "min_ttc_s": round(min(ttcs), 2) if ttcs else None}
@@ -1186,7 +1192,7 @@ def lead_summary(rows: list[dict], episodes: list[dict], baseline: dict | None, 
             "baseline": {k: bp.get(k) for k in ("min_gap_m", "min_ttc_s", "min_headway_s", "closure_mps", "closing_frames")},
             "candidate": {k: cp.get(k) for k in ("min_gap_m", "min_ttc_s", "min_headway_s", "closure_mps", "closing_frames", "frames", "evaluable_frames",
                                                  "paired_frames", "paired_evaluable_frames", "unevaluable_frames", "missing_frames", "ambiguous_frames",
-                                                 "unpaired_observed_frames", "unpaired_min_gap_m")}}
+                                                 "unpaired_observed_frames", "unpaired_min_gap_m", "unpaired_ambiguous_frames")}}
       pd["gap_m"] = round(cp["min_gap_m"] - bp["min_gap_m"], 1) if bp.get("min_gap_m") is not None and cp["min_gap_m"] is not None else None
       pd["ttc_s"] = round(cp["min_ttc_s"] - bp["min_ttc_s"], 2) if bp.get("min_ttc_s") is not None and cp["min_ttc_s"] is not None else None
       if pd["gap_m"] is not None and pd["gap_m"] < -GAP_WORSE_M:

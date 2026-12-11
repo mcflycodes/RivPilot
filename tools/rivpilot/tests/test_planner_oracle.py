@@ -528,7 +528,18 @@ def test_every_participant_of_an_encounter_is_followed_over_its_own_interval():
   for r in model_cycle:
     if abs(float(r["t"]) - 7.) < 1e-6:
       r["lead_id"] = -1
-  assert [p["key"] for p in om.compute(model_cycle, run=run)["lead"]["per_episode"][0]["participants"]] == ["id:7", "slot:lead"]
+  cycle_base = om.compute(model_cycle, run=run)
+  assert [p["key"] for p in cycle_base["lead"]["per_episode"][0]["participants"]] == ["id:7", "slot:lead"]
+  # the same frames again: the unidentified lead on that frame is no sighting of track 7 (the baseline had the same ambiguity), reported,
+  # not blocking; the one-frame model lead is a participant with no observed approach, so the encounter is inconclusive on that alone
+  cycle = om.compute(model_cycle, baseline=cycle_base, run=run)["lead"]
+  track, blip = cycle["deltas"][0]["participants"]
+  assert track["candidate"]["unpaired_ambiguous_frames"] == 1 and track["candidate"]["unpaired_observed_frames"] == 0
+  assert track["baseline_evidence"]["adequate"]
+  assert cycle["status"] == om.INCONCLUSIVE and "no evidence for" not in cycle["deltas"][0]["result"]
+  assert blip["baseline_evidence"] == {"adequate": False, "observed_frames": 1, "interval_frames": 1, "longest_gap_s": 0., "tail_observed": 1,
+                                       "tail_expected": 21}
+  assert "radar track `lead` is inadequate for acceptance: observed on 1 of 1 frames" in cycle["deltas"][0]["result"]
   # an identity-less slot that closes in, loses its lead and closes in again is two participants, numbered per slot
   twice = om.synthetic_rows(seconds=20., contract_mph=60., speed_mph=[(0., 60.)])
   for r in twice:
@@ -541,6 +552,7 @@ def test_every_participant_of_an_encounter_is_followed_over_its_own_interval():
       r["a_target"] = -0.8
   keys = [p["key"] for p in om.compute(twice, run=run)["lead"]["per_episode"][0]["participants"]]
   assert keys == ["slot:lead", "slot:lead2", "slot:lead#2"], keys
+  assert [p["label"] for p in om.compute(twice, run=run)["lead"]["per_episode"][0]["participants"]] == ["lead", "lead2", "lead#2"]
   # one radar track in both slots is one observation only when the slots agree; disagreeing range or speed is ambiguous
   conflict = [dict(r) for r in twin]
   for r in conflict:
