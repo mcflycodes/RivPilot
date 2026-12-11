@@ -156,12 +156,12 @@ def closing_lead(sm, *, retaining: bool = False) -> bool:
   return False
 
 
-def lead_braking(sm, *, retaining: bool = False, relevant: bool = False) -> bool:
+def lead_braking(sm, *, retaining: bool = False) -> bool:
   """Real closing evidence for ANY model brake, including weak motorway requests.
 
   Match the guard's >0.3 / >0.1 m/s entry/retention margins. Inside five seconds
   the lead may explain braking before the urgent guard's TTC / two-second envelope.
-  A firm (<=-1 m/s^2) model brake and a forecast-relevant lead also corroborate
+  A firm (<=-1 m/s^2) model brake and a radar lead inside that envelope also corroborate
   smaller positive closure: neither alone is sufficient. Apply the brake on that
   frame without latching model authority. There is no provisional admission cap.
   """
@@ -170,7 +170,7 @@ def lead_braking(sm, *, retaining: bool = False, relevant: bool = False) -> bool
   v_ego = float(sm['carState'].vEgo)
   return any(lead.present and lead.radar and 0. <= lead.dRel <= max(LEAD_REASON_MAX_DISTANCE_M, LEAD_REASON_MAX_HEADWAY_S * v_ego)
              and (v_ego - lead.vLead > (.1 if retaining else .3)
-                  or (relevant and sm['modelV2'].action.desiredAcceleration <= -1. and v_ego > lead.vLead))
+                  or (sm['modelV2'].action.desiredAcceleration <= -1. and v_ego > lead.vLead))
              for lead in (sm['radarState'].leadOne, sm['radarState'].leadTwo))
 
 
@@ -348,7 +348,7 @@ class CombinedSpeedControl:
     inputs = replace(inputs, guard_recover=guard_recover, guard_clearance=clearance)
     self.inputs = inputs
     self.lead_braking = (long_active and inputs.model_valid and inputs.longitudinal_valid
-                         and lead_braking(sm, retaining=self.lead_braking or retain_lead_brake, relevant=inputs.lead_reason))
+                         and lead_braking(sm, retaining=self.lead_braking or retain_lead_brake))
     self.acceleration_allowed = inputs.model_valid and inputs.longitudinal_valid
     self.output = self.arbiter.update(inputs)
     if self.output.suppressed and not self._refusal_logged:

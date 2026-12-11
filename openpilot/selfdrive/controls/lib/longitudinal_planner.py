@@ -377,6 +377,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     remaining = getattr(self, 'combined_lead_guard_remaining', 0.)
     rate = lead_closing_speed(sm) if self.combined_active else None
+    # Firm, radar-corroborated closing brakes keep the OFF timing ceiling even
+    # before model authority enters. Only weaker requests use the settling taper.
+    firm_closing_brake = (self.combined_active and self.combined_speed.lead_braking and rate is not None and rate > 0.
+                          and sm['modelV2'].action.desiredAcceleration <= -1.)
     if self.combined_active and not reset_state:
       qualifying = closing_lead(sm) or (remaining > 1e-6 and closing_lead(sm, retaining=True))
       hold = COMBINED_LEAD_TRACK_HOLD if rate is not None else COMBINED_LEAD_LOST_HOLD
@@ -391,7 +395,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       target = min(raw_model, 0.) if math.isfinite(raw_model) else 0.
       comfort = max(target, prev_output_a_target - MODEL_SWITCH_JERK * self.dt) if prev_output_a_target > 0. else target
       bound = min(comfort, raw_model) if math.isfinite(raw_model) else target
-      if rate is not None and rate <= .3 and not closing_lead(sm):
+      if rate is not None and rate <= .3 and not closing_lead(sm) and not firm_closing_brake:
         # Outside the original entry envelope: approach 0.15 m/s closing without
         # overshooting it and cycling between model braking and positive cruise.
         settling = max(bound, -max(0., rate - .15))
@@ -417,7 +421,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       bound = min(max(raw_brake, prev_output_a_target - COMBINED_STOP_JERK * self.dt), stock_model, 0.)
       if self.combined_speed.output.hard or not self.combined_speed.acceleration_allowed:
         bound = raw_brake
-      if rate is not None and rate <= .3:
+      if rate is not None and rate <= .3 and not firm_closing_brake:
         settling = max(bound, -max(0., rate - .15))
         bound = min(settling, prev_output_a_target + MODEL_SWITCH_JERK * self.dt)
       candidates.append((bound, LongitudinalPlanSource.e2e, output_should_stop_e2e, final_limiter.LEAD_BRAKE))

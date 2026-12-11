@@ -353,7 +353,7 @@ def test_lead_below_the_set_speed_is_never_accelerated_into(monkeypatch, scenari
     rows.append(n.step(raw, gap, lead_v, mpc_a))
     lead_x += lead_v * DT_MDL
   assert any(row['gap'] > 2.5 * row['v'] + 1. for row in rows)  # the gap did open past the lead-reason headway
-  assert max(row['a'] for row in rows if row['closing'] > ctl.LEAD_REASON_CLOSING_V) <= 1e-6
+  assert max(row['a'] for row in rows if row['closing'] > .01) <= 1e-6
   # A near-set-speed lead can also explain the forecast; no forced hand-back is required.
   assert any(row['model'] for row in rows[3:])
   assert min(row['gap'] for row in rows) >= 5.

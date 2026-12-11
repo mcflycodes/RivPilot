@@ -18,6 +18,8 @@ behavior. Acceleration still rises through the existing handback ramp.
 A lead corroborates within the existing 2.5-second / 30 m following envelope, or
 when closing faster than 0.1 m/s within the five-second / 50 m relevance envelope. Being below SET
 alone is insufficient: a distant pulling-away lead cannot keep the model braking.
+A firm model brake with a radar-confirmed lead still protects smaller positive
+closure through the independent transient brake guard, without latching authority.
 Hard requests, mapped controls, strict stops and the existing bounded developing-stop
 classification remain protected. A developing forecast alone loses corroboration
 after its ten-second horizon. Unknown map coverage retains conservative admission.
