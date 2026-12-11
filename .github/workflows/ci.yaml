@@ -11,12 +11,39 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
-  gates:
-    name: C8 gates
+  gate-matrix:
+    name: Plan C8 jobs
     runs-on: ubuntu-24.04
-    # Full fault injection exceeds 35 minutes with the guard and provisioning suites on slower hosted runners, and
-    # reached 45 with the planner-oracle ledger suite (40.6 min on the round before it, cancelled at 44.7 after).
-    timeout-minutes: 60
+    timeout-minutes: 5
+    outputs:
+      shard-count: ${{ steps.plan.outputs.shard-count }}
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - name: Generate matrix
+        id: plan
+        env:
+          SHARD_COUNT: '4'
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+
+          count = int(os.environ["SHARD_COUNT"])
+          if count < 1:
+              raise ValueError("C8 needs at least one self-test shard")
+          print(f"shard-count={count}")
+          # Job 0 runs ruff, the harness check, and both full pytest suites.
+          print(f"shards={json.dumps(list(range(count + 1)))}")
+          PY
+  gate-checks:
+    name: C8 ${{ matrix.shard == 0 && 'ruff, harness, patches and upstream' || format('selftest {0}/{1}', matrix.shard, needs.gate-matrix.outputs.shard-count) }}
+    needs: gate-matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.gate-matrix.outputs.shards) }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -31,8 +58,50 @@ jobs:
           git remote add upstream https://github.com/AdventurePilotDev/AdventurePilot.git
           git fetch --no-tags upstream dev-a-src
           uv sync --frozen --no-default-groups --extra testing
-      - name: Full gate including fault injection
-        run: uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/rivpilot/gates.py
+      - name: Run gates
+        if: matrix.shard == 0
+        run: uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/rivpilot/gates.py --no-selftest
+      - name: Run self-test shard
+        if: matrix.shard != 0
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ needs.gate-matrix.outputs.shard-count }}
+        run: |
+          uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/rivpilot/gates.py \
+            --selftest-shard "$SHARD" "$SHARD_COUNT" --selftest-result "$RUNNER_TEMP/result.json"
+      - name: Upload self-test result
+        if: always() && matrix.shard != 0
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: c8-selftest-${{ matrix.shard }}
+          path: ${{ runner.temp }}/result.json
+          if-no-files-found: error
+          overwrite: true
+  gates:
+    name: C8 gates
+    needs: [gate-matrix, gate-checks]
+    # Report a failure under the required check name even if a matrix job fails or is skipped.
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Download self-test results
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: c8-selftest-*
+          path: ${{ runner.temp }}/c8-selftest
+      - name: Verify self-test coverage
+        env:
+          SHARD_COUNT: ${{ needs.gate-matrix.outputs.shard-count }}
+        run: python3 -m tools.rivpilot.gate_selftest --verify-shards "$RUNNER_TEMP/c8-selftest" "$SHARD_COUNT"
+      - name: Require all C8 matrix jobs to pass
+        if: always()
+        env:
+          GATE_RESULT: ${{ needs.gate-checks.result }}
+        run: test "$GATE_RESULT" = success
   rivian-safety:
     name: Rivian panda safety
     runs-on: ubuntu-24.04
