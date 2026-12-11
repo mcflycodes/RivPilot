@@ -182,24 +182,25 @@ def test_atomic_catalog_check_after_fsync(tmp_path):
   assert p.read_json(target) == {'old': True}
 
 
-def test_restart_backoff_and_download_budget(harness):
+def test_provisioning_has_no_independent_retry_or_download_timer(harness):
   def failure(*_args):
     raise p.Unavailable('offline')
   with pytest.raises(p.Unavailable):
     p.provision(harness.root, LAT, LON, lambda: True, now=NOW, fetch=failure)
-  assert harness.run(NOW + 1) == 'waiting_retry'
-  assert not harness.calls
-  assert harness.run(NOW + p.RETRY_DELAY) == 'ready'
+  # Session admission belongs to the supervisor. Obsolete Build 4 timers are ignored.
+  p.atomic_json(harness.root / 'attempt.json', {'after': NOW + 999999}, lambda: True)
+  p.atomic_json(harness.root / 'download.json', {'after': NOW + 999999}, lambda: True)
+  assert harness.run(NOW) == 'ready'
   (harness.root / 'catalog.json').unlink()
   (harness.root / 'source.json').unlink()
-  assert harness.run(NOW + 2 * p.RETRY_DELAY) == 'waiting_download_budget'
+  assert harness.run(NOW) == 'ready'
 
 
 def test_new_window_reuses_source_and_keeps_old_snapshot(harness):
   harness.run()
-  assert p.provision(harness.root, 1.5, 1.5, lambda: True, now=NOW + p.RETRY_DELAY,
+  assert p.provision(harness.root, 1.5, 1.5, lambda: True, now=NOW + 1,
                      fetch=harness.fetch, compile_map=harness.compile) == 'ready'
-  assert len(p.verified_entries(harness.root, NOW + p.RETRY_DELAY)) == 2
+  assert len(p.verified_entries(harness.root, NOW + 1)) == 2
   assert sum(url.endswith('.osm.pbf') for url in harness.calls) == 1
 
 
@@ -329,7 +330,7 @@ def test_supervisor_cancels_process_group_on_ignition_but_not_network_loss(tmp_p
 
   supervisor = Supervisor(tmp_path, factory=Process, kill_group=lambda *_: events.append('group'))
   supervisor.tick(True, True, {'time': NOW}, NOW)
-  supervisor.tick(False, True, {'time': NOW}, NOW + 1)
+  supervisor.tick(False, True, {'time': NOW}, NOW + 1, onroad=True)
   assert events == ['start', 'group', 'kill', 'join']
   supervisor.tick(True, True, {'time': NOW}, NOW + 2)
   supervisor.tick(True, False, {'time': NOW}, NOW + 3)
@@ -342,9 +343,9 @@ def test_region_cache_eviction_and_staging_cleanup(harness, monkeypatch):
   harness.run()
   old, = p.verified_entries(harness.root, NOW)
   (harness.root / ('0' * 64 + '.sqlite3')).write_bytes(b'not published')
-  assert p.provision(harness.root, 1.5, 1.5, lambda: True, now=NOW + p.RETRY_DELAY,
+  assert p.provision(harness.root, 1.5, 1.5, lambda: True, now=NOW + 1,
                      fetch=harness.fetch, compile_map=harness.compile) == 'ready'
-  assert len(p.verified_entries(harness.root, NOW + p.RETRY_DELAY)) == 1
+  assert len(p.verified_entries(harness.root, NOW + 1)) == 1
   assert not old['path'].exists() and not (harness.root / ('0' * 64 + '.sqlite3')).exists()
   assert len(list(harness.root.glob('*.sqlite3'))) == 1
 
@@ -474,9 +475,9 @@ def test_parked_edge_position_compiles_overlapping_window(harness):
   harness.run()
   entry, = p.verified_entries(harness.root, NOW)
   near_edge = entry['bounds'][2] - .05
-  assert p.provision(harness.root, LAT, near_edge, lambda: True, now=NOW + p.RETRY_DELAY,
+  assert p.provision(harness.root, LAT, near_edge, lambda: True, now=NOW + 1,
                      fetch=harness.fetch, compile_map=harness.compile) == 'ready'
-  entries = p.verified_entries(harness.root, NOW + p.RETRY_DELAY)
+  entries = p.verified_entries(harness.root, NOW + 1)
   assert len(entries) == 2
   assert any(e['bounds'][0] + .125 <= near_edge <= e['bounds'][2] - .125 for e in entries)
   assert sum(url.endswith('.osm.pbf') for url in harness.calls) == 1
@@ -515,7 +516,6 @@ def test_supervisor_cleans_killed_staging_without_network_fix_or_retry(tmp_path)
   assert work.exists()  # live worker owns it
   supervisor.tick(False, True, {}, NOW + 2)
   assert work.exists()  # never clean onroad
-  supervisor.last_attempt = NOW + 3
   supervisor.tick(True, False, {}, NOW + 3)
   assert not work.exists()  # SIGKILL skipped finally, cleanup does not require a retry
 
@@ -530,7 +530,7 @@ def test_worker_cached_compile_survives_network_loss_and_writes_status(harness, 
   monkeypatch.setattr(manager.os, 'setsid', lambda: None)
   monkeypatch.setattr(params, 'Params', lambda: SimpleNamespace(get_bool=lambda k: k == 'IsOffroad'))
   monkeypatch.setattr(alertmanager, 'set_offroad_alert', lambda *args: alerts.append(args))
-  monkeypatch.setattr(manager.time, 'time', lambda: NOW + p.RETRY_DELAY)
+  monkeypatch.setattr(manager.time, 'time', lambda: NOW + 1)
   monkeypatch.setattr(manager, 'compile_extract', lambda *args, cool: harness.compile(*args))
   monkeypatch.setattr(manager, 'download', lambda *_: pytest.fail('cached compile must not need network'))
   permission, network, cool = (multiprocessing.Event() for _ in range(3))
@@ -539,14 +539,14 @@ def test_worker_cached_compile_survives_network_loss_and_writes_status(harness, 
   manager.worker(harness.root, {'lat': 1.5, 'lon': 1.5}, permission, network, cool)
   assert p.read_json(harness.root / 'status.json')['status'] == 'ready'
   assert alerts[-1][1] is False
-  assert len(p.verified_entries(harness.root, NOW + p.RETRY_DELAY)) == 2
+  assert len(p.verified_entries(harness.root, NOW + 1)) == 2
 
 
 def test_expired_window_excluded_while_another_remains_fresh(harness, monkeypatch):
   from tools.rivpilot.osm import lookup as lookup_module
   harness.run()
-  p.provision(harness.root, 1.5, 1.5, lambda: True, now=NOW + p.RETRY_DELAY, fetch=harness.fetch, compile_map=harness.compile)
-  entries = p.verified_entries(harness.root, NOW + p.RETRY_DELAY)
+  p.provision(harness.root, 1.5, 1.5, lambda: True, now=NOW + 1, fetch=harness.fetch, compile_map=harness.compile)
+  entries = p.verified_entries(harness.root, NOW + 1)
   paths = [e['path'] for e in entries]
   wall = [NOW]
   monkeypatch.setattr(mc.time, 'time', lambda: wall[0])

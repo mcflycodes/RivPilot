@@ -75,19 +75,16 @@ def test_cumulative_thermal_timeout(source, tmp_path, monkeypatch, intermittent)
   })
 
 
-def test_thermal_failure_reuses_source_after_retry(harness):
+def test_thermal_failure_reuses_source_on_next_attempt(harness):
   def timeout(*a):
     raise p.Unavailable('compile_thermal_timeout')
   with pytest.raises(p.Unavailable, match='compile_thermal_timeout'):
     p.provision(harness.root, 1., 1., lambda: True, now=NOW, fetch=harness.fetch, compile_map=timeout)
   cached = (harness.root / 'source.osm.pbf').read_bytes()
-  download_lock = p.read_json(harness.root / 'download.json')
   assert 'source_time' not in p.read_json(harness.root / 'source.json')
   harness.calls.clear()
-  assert harness.run(NOW + p.RETRY_DELAY - 1) == 'waiting_retry'
-  assert not harness.calls
-  assert harness.run(NOW + p.RETRY_DELAY) == 'ready'
+  assert harness.run(NOW) == 'ready'
   assert len(harness.calls) == 1 and harness.calls[0].endswith('.md5')
   assert (harness.root / 'source.osm.pbf').read_bytes() == cached
-  assert p.read_json(harness.root / 'download.json') == download_lock
-  assert p.read_json(harness.root / 'attempt.json')['after'] == NOW + 2 * p.RETRY_DELAY
+  assert not (harness.root / 'download.json').exists()
+  assert not (harness.root / 'attempt.json').exists()

@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import multiprocessing
 import os
+import re
 import shutil
 import signal
 import time
@@ -16,8 +17,9 @@ from pathlib import Path
 
 from openpilot.cereal import log
 
+from tools.rivpilot.osm.attempts import Attempts, BLOCKED, MAX_FAILURES
 from tools.rivpilot.osm.provisioning import (
-  MAX_POSITION_AGE, RETRY_DELAY, ROOT, CompileDeferred, Unavailable, atomic_json, compile_extract, covers_position, download, provision, read_json,
+  MAX_POSITION_AGE, ROOT, CompileDeferred, Unavailable, atomic_json, compile_extract, covers_position, download, provision, read_json,
 )
 
 
@@ -32,7 +34,7 @@ def download_connected(device) -> bool:
   )
 
 
-def worker(root: Path, position: dict, permission, network, cool) -> None:
+def worker(root: Path, position: dict, permission, network, cool, attempt=None) -> None:
   os.setsid()
   from openpilot.common.params import Params
   from openpilot.common.swaglog import cloudlog
@@ -58,6 +60,9 @@ def worker(root: Path, position: dict, permission, network, cool) -> None:
     cloudlog.event('control_map_provision_failed', reason=status, **({} if isinstance(exc, CompileDeferred) else {'error': True}))
   try:
     if allowed():
+      if attempt is not None:
+        version, token = attempt
+        status = Attempts(root, version).finish(token, status, allowed)
       atomic_json(root / 'status.json', {'status': status, 'time': time.time()}, allowed)  # noqa: TID251 - persisted OSM timestamps use UTC epoch time
       set_offroad_alert('Offroad_ControlMapUnknown', status != 'ready', status.replace('_', ' '))
   except Exception as exc:
@@ -65,9 +70,19 @@ def worker(root: Path, position: dict, permission, network, cool) -> None:
     raise
 
 
+def installed_version() -> str:
+  from openpilot.common.basedir import BASEDIR
+  from openpilot.common.git import get_commit
+  from openpilot.common.version import get_build_metadata
+  version = get_commit(BASEDIR) or get_build_metadata().openpilot.git_commit
+  if not isinstance(version, str) or not re.fullmatch(r'[0-9a-f]{40}', version):
+    raise Unavailable('map_software_version_unknown')
+  return version
+
+
 class Supervisor:
   """Offroad permission is separate from download connectivity and compiler temperature."""
-  def __init__(self, root: Path, *, event=None, factory=None, kill_group=os.killpg):
+  def __init__(self, root: Path, *, event=None, factory=None, kill_group=os.killpg, version=None):
     self.root = root
     self.permission = event if event is not None else multiprocessing.Event()
     self.network = multiprocessing.Event()
@@ -75,10 +90,11 @@ class Supervisor:
     self.factory = factory if factory is not None else multiprocessing.Process
     self.kill_group = kill_group
     self.process = None
-    self.last_attempt = -float('inf')
+    self.attempts = Attempts(root, installed_version() if version is None else version)
+    self.last_status = None
     self.last_offroad = False
 
-  def tick(self, offroad: bool, connected: bool, position: dict, now: float, *, cool: bool = True) -> None:
+  def tick(self, offroad: bool, connected: bool, position: dict, now: float, *, cool: bool = True, onroad: bool = False) -> None:
     self.network.set() if connected else self.network.clear()
     self.cool.set() if cool else self.cool.clear()
     allowed = offroad
@@ -93,8 +109,8 @@ class Supervisor:
         self.process.kill()
         self.process.join()
         self.process = None
-    if offroad and not self.last_offroad:
-      self.last_attempt = -float('inf')
+    if not offroad:
+      self.last_status = None
     self.last_offroad = offroad
     if self.process is not None and not self.process.is_alive():
       self.process.join()
@@ -103,11 +119,33 @@ class Supervisor:
       # SIGKILL cannot run provision()'s finally. Recover even without GPS,
       # connectivity or an eligible retry; never remove an active worker's files.
       shutil.rmtree(self.root / 'work', ignore_errors=True)
+    session = self.attempts.observe(offroad=offroad, onroad=onroad)
+    if not offroad or session is None or self.process is not None:
+      return
+    state = self.attempts.state()
+    if state.get('failures', 0) >= MAX_FAILURES:
+      self.publish_status(BLOCKED)
+      return
+    if state.get('session') == session:
+      status = state['status']
+      if status == 'running':
+        status = 'Map setup interrupted; will retry next parked session'
+      self.publish_status(status)
+      return
     recent = isinstance(position.get('time'), (int, float)) and 0 <= now - position['time'] <= MAX_POSITION_AGE
-    if allowed and recent and self.process is None and now - self.last_attempt >= RETRY_DELAY:
-      self.last_attempt = now
-      self.process = self.factory(target=worker, args=(self.root, position, self.permission, self.network, self.cool), daemon=True)
+    if connected and recent:
+      token = self.attempts.reserve(session, self.permission.is_set)
+      self.process = self.factory(target=worker, args=(self.root, position, self.permission, self.network, self.cool,
+                                  (self.attempts.version, token)), daemon=True)
       self.process.start()
+
+  def publish_status(self, status: str) -> None:
+    if self.last_status == status:
+      return
+    from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
+    atomic_json(self.root / 'status.json', {'status': status}, self.permission.is_set)
+    set_offroad_alert('Offroad_ControlMapUnknown', status != 'ready', status.replace('_', ' '))
+    self.last_status = status
 
 
 def main() -> None:
@@ -140,7 +178,8 @@ def main() -> None:
     if offroad and not supervisor.last_offroad:
       set_offroad_alert('Offroad_ControlMapUnknown', not covers_position(ROOT, position, now),
                         'Checking maps; connect to unmetered internet while parked.')
-    supervisor.tick(offroad, connected, position, now, cool=compiler_cool(sm['deviceState']))
+    supervisor.tick(offroad, connected, position, now, cool=compiler_cool(sm['deviceState']),
+                    onroad=sm.all_checks(['deviceState']) and sm['deviceState'].started)
 
 
 if __name__ == '__main__':

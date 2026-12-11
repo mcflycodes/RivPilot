@@ -46,7 +46,7 @@ def deny_headroom():
 
 
 @pytest.mark.usefixtures('real_compile_headroom')
-def test_headroom_refusal_does_not_consume_retry(harness, monkeypatch):
+def test_headroom_refusal_does_not_download(harness, monkeypatch):
   monkeypatch.setattr(p, 'check_compile_headroom', deny_headroom)
   with pytest.raises(p.CompileDeferred):
     harness.run()
@@ -57,7 +57,7 @@ def test_headroom_refusal_does_not_consume_retry(harness, monkeypatch):
 
 @pytest.mark.parametrize('onroad', [False, True])
 @pytest.mark.usefixtures('real_compile_headroom')
-def test_late_headroom_refusal_releases_retry_only_while_parked(harness, monkeypatch, onroad):
+def test_late_headroom_refusal_never_starts_compiler(harness, monkeypatch, onroad):
   calls = []
   allowed = [True]
   def headroom():
@@ -70,8 +70,9 @@ def test_late_headroom_refusal_releases_retry_only_while_parked(harness, monkeyp
   with pytest.raises(p.CompileDeferred):
     p.provision(harness.root, LAT, LON, lambda: allowed[0], now=NOW, fetch=harness.fetch, compile_map=p.compile_extract)
   assert len(calls) == 2
-  assert (harness.root / 'attempt.json').exists() == onroad
-  assert (harness.root / 'download.json').exists()  # the download really happened
+  assert not (harness.root / 'attempt.json').exists()  # supervisor owns admission
+  assert not (harness.root / 'download.json').exists()
+  assert harness.calls  # the download really happened
   assert not (harness.root / 'catalog.json').exists()
 
 

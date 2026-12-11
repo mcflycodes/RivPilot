@@ -47,7 +47,6 @@ CACHE_BUDGET = 1024 * MIB
 WORK_BUDGET = 2048 * MIB
 MIN_FREE = 1024 * MIB
 MAX_REGIONS = 3
-RETRY_DELAY = 6 * 3600
 CATALOG_VERSION = 1
 
 
@@ -56,7 +55,7 @@ class Unavailable(ValueError):
 
 
 class CompileDeferred(Unavailable):
-  """No compiler started: retry at the next ignition cycle or after the six-hour gate."""
+  """No compiler started; the session owner records this failed attempt."""
 
 
 def read_json(path: Path) -> dict:
@@ -477,12 +476,8 @@ def provision(root: Path, lat: float, lon: float, allowed: Callable[[], bool], *
     if (entry['id'].split(':', 1)[0] == selected and west + .125 <= lon <= east - .125 and south + .125 <= lat <= north - .125
         and now - entry['source_time'] < REFRESH_AGE):
       return 'ready'
-  retry = read_json(root / 'attempt.json').get('after', 0)
-  if now < retry:
-    return 'waiting_retry'
   check_capacity(root, 16 * MIB)
-  check_compile_headroom()  # Do not consume a retry before we can start a compiler.
-  atomic_json(root / 'attempt.json', {'after': now + RETRY_DELAY}, allowed)
+  check_compile_headroom()
   keep = {e['sha256'] + '.sqlite3' for e in read_json(root / 'catalog.json').get('regions', []) if isinstance(e, dict) and isinstance(e.get('sha256'), str)}
   for orphan in root.glob('*.sqlite3'):
     check_offroad(allowed)
@@ -521,11 +516,6 @@ def provision(root: Path, lat: float, lon: float, allowed: Callable[[], bool], *
     if not re.fullmatch('[0-9a-fA-F]{32}', checksum):
       raise Unavailable('invalid_source_checksum')
     if cached_source.get('url') != url or cached_source.get('md5') != checksum.lower() or not source.exists() or digest(source, 'md5') != checksum.lower():
-      # At most one regional download per day, including failed transfers/reboots.
-      budget = read_json(root / 'download.json').get('after', 0)
-      if now < budget:
-        return 'waiting_download_budget'
-      atomic_json(root / 'download.json', {'after': now + DAY}, allowed)
       fetch(url, work / 'source.osm.pbf', MAX_SOURCE, allowed)
       if digest(work / 'source.osm.pbf', 'md5') != checksum.lower():
         raise Unavailable('source_checksum_mismatch')
@@ -564,13 +554,6 @@ def provision(root: Path, lat: float, lon: float, allowed: Callable[[], bool], *
       if re.fullmatch(r'[0-9a-f]{64}\.sqlite3', path.name) and path.name not in keep:
         path.unlink()
     return 'ready'
-  except CompileDeferred:
-    # Headroom can disappear during download. Keep the separate download budget,
-    # but release this compile retry when still parked; never write onroad.
-    if allowed():
-      (root / 'attempt.json').unlink(missing_ok=True)
-      fsync_dir(root)
-    raise
   finally:
     if allowed():
       shutil.rmtree(work, ignore_errors=True)
