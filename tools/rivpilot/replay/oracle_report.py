@@ -130,25 +130,6 @@ def stretches_table(frames_by_run: dict[tuple[str, str], list[dict]]) -> str:
   return "\n".join(lines) if len(lines) > 2 else "no off-band stretch in any closed-loop run"
 
 
-def _participant_evidence(p: dict) -> str:
-  """The honest coverage of one participant: the baseline's own evidence (observed frames of its interval, longest unobserved run,
-  closest-approach tail) when it is not complete, and this run's observations the baseline has no evidence for."""
-  e = p.get("baseline_evidence") or {}
-  out = ""
-  thin_tail = e.get("tail_observed") is not None and e["tail_observed"] < e.get("tail_expected", 0)
-  if e and (e.get("observed_frames", 0) < e.get("interval_frames", 0) or thin_tail):
-    out += (f", baseline observed it on {e['observed_frames']} of {e['interval_frames']} frames of its interval (longest unobserved run "
-            + f"{_fmt(e.get('longest_gap_s'))} s" + (f", tail {e['tail_observed']} of {e['tail_expected']}" if e.get("tail_observed") is not None else "") + ")"
-            + ("" if e.get("adequate") else ": inadequate, same-input diagnostic only"))
-  if p.get("duplicate_of"):
-    out += f", shown to be the reading of {p['duplicate_of']} (diagnostic)"
-  if p.get("unpaired_observed_frames"):
-    out += f", observed by this run on {p['unpaired_observed_frames']} frames the baseline has no evidence for"
-  if p.get("unpaired_ambiguous_frames"):
-    out += f", an unidentified lead on {p['unpaired_ambiguous_frames']} such frames"
-  return out
-
-
 def lead_delta_line(d: dict) -> str:
   """One judged encounter: the verdict, then both sides' absolute figures (minimum gap, time headway, closure speed,
   minimum TTC, brake onset, peak braking) next to the deltas, and the plant's divergence at the brake onset and its
@@ -172,19 +153,10 @@ def lead_delta_line(d: dict) -> str:
   else:
     out += "; recorded geometry"
   parts = d.get("participants") or []
-  if len(parts) > 1 or any(p.get("gap_worse") or p.get("ttc_worse") or p.get("unpaired_observed_frames")
-                           or (p.get("baseline_evidence") or {}).get("adequate") is False for p in parts):
-    out += "; participants: " + ", ".join(
+  if len(parts) > 1:
+    out += "; leads of the encounter: " + ", ".join(
       f"{p['label']} [gap {_fmt((p.get('baseline') or {}).get('min_gap_m'))} -> {_fmt((p.get('candidate') or {}).get('min_gap_m'))} m, "
-      + f"TTC {_fmt((p.get('baseline') or {}).get('min_ttc_s'))} -> {_fmt((p.get('candidate') or {}).get('min_ttc_s'))} s"
-      + (", gap worse" if p.get("gap_worse") else "") + (", TTC worse" if p.get("ttc_worse") else "")
-      + _participant_evidence(p) + "]" for p in parts)
-  extra = d.get("candidate_only") or {}
-  if extra.get("unevaluable"):
-    out += f"; {extra['unevaluable']} flagged observations of this run without finite range or speed and no baseline participant"
-  if extra.get("observations"):
-    out += (f"; {extra['observations']} observations of this run without baseline correspondence ({extra.get('closing', 0)} closing; "
-            + f"min gap {_fmt(extra.get('min_gap_m'))} m, min TTC {_fmt(extra.get('min_ttc_s'))} s)")
+      + f"TTC {_fmt((p.get('baseline') or {}).get('min_ttc_s'))} -> {_fmt((p.get('candidate') or {}).get('min_ttc_s'))} s]" for p in parts)
   diag = d.get("candidate_full_window_diagnostic")
   if diag:
     out += (f"; DIAGNOSTIC over the whole window, not judged: min gap {_fmt(diag.get('min_gap_m'))} m, headway {_fmt(diag.get('min_headway_s'))} s, "
@@ -378,6 +350,8 @@ def render(runs: dict[tuple[str, str], dict], main_ref: str = "", head: str = ""
       bad = [d for d in m["lead"].get("deltas", []) if d.get("result") not in ("ok", None) and not str(d.get("result", "")).startswith("unmatched")]
       for d in bad:
         w("  - " + lead_delta_line(d))
+      for line in om.account_lines(m["lead"].get("account"), regressions_only=True):
+        w("  - ledger: " + line)
     if a.get("stops") == FAIL:
       w(f"- stops: {a['reasons']['stops']}")
       stops = m["stops"].get("recorded_stops", [])
@@ -445,19 +419,19 @@ def render(runs: dict[tuple[str, str], dict], main_ref: str = "", head: str = ""
   w("")
   w("Each run replays the recorded drive through the production longitudinal stack (planner_oracle.py) and is judged by oracle_metrics.py: " +
     "deficits (contiguous unexplained time without a guard announcement, 5 s deadline), tracking (settled, healthy, no-reason frames within " +
-    "+/-1 mph), lead safety (one to one on the baseline's episode log times; every lead that took part in the baseline encounter is followed " +
-    "over its own interval by radar track identity across slot changes, or by slot when it has none; the run must observe it with finite " +
-    "geometry on every frame the baseline observed it on, including the 1 s closest-approach tail; every observation of it in the run is " +
-    "measured at any range, and one on a frame the baseline has no evidence for cannot be compared and leaves the encounter inconclusive " +
-    "unless it establishes a regression, as does an unidentified lead there or any observation of the run, at any range and whether " +
-    "closing or not, that no baseline observation explains (the 100 m threshold detects encounters, never limits what is judged inside " +
-    "one), and so does an encounter of the run outside every baseline window; the baseline's own evidence must be adequate on its own " +
-    "(no unobserved run over 0.25 s, at " +
-    "least 90 % of the interval and the whole closest-approach tail observed; an identity-less lead is exempt only when positively shown " +
-    "to be a covered radar track's own reading, agreeing in range and closure on every frame in both runs), otherwise the encounter is a " +
-    "same-input diagnostic, never " +
-    "acceptance evidence; an identity that cannot be settled is ambiguous, not evidence; any participant with a worse minimum gap or TTC " +
-    "fails), stops (recorded held stops and " +
+    "+/-1 mph), lead safety (a frame-by-frame ledger against the baseline run: every frame of the common timeline where the planner was " +
+    "in charge in both runs with a finite ego speed is judged (closed loop: both scenes valid and the two plants within 1 m / 1 mph of " +
+    "each other), and on every judged frame every flagged lead observation of BOTH runs, in any slot, at any range, finite or not, must be " +
+    "accounted for: an object is its radar identity, or its slot when it has none, geometry proximity never merges identities, and one " +
+    "identity in both slots is one object whose worst reading counts; the run's reading of an object the baseline observed on that frame " +
+    "is compared through the object's track on the worst gap and worst TTC over all readings; a reading on a frame the baseline has no " +
+    "evidence for, a reading of an object the baseline never tracked (measured against the baseline's worst figures over the run), a " +
+    "reading without finite geometry in either run, an object of the baseline the run does not observe, and every observation on a frame " +
+    "that is not judged is not accounted for, so the verdict is at best inconclusive; a worse gap (1 m) or TTC (0.5 s, under 10 s; a " +
+    "baseline that never closed on the object has no TTC to spare) is a FAIL whatever else is unaccounted for; the baseline's own " +
+    "evidence of a track must be adequate (no unobserved run of judged frames over 0.25 s, 90 % of them observed, the 1 s " +
+    "closest-approach tail within its span observed), else it is a same-input diagnostic; the baseline's encounters organise the report " +
+    "and carry the brake-onset comparison, they establish no coverage), stops (recorded held stops and " +
     "labelled controls), contract (Assist-on targets against min(selection, limit + offset, ceiling)), the structural lead invariant " +
     "(aTarget never above the lead MPC candidate on an active lead frame); a run is acceptance evidence only with the production solver " +
     "(verified provenance bound to the replay source tree, a passing fidelity reference), its recorded plans paired and its frames evaluated " +
