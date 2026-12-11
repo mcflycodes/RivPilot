@@ -498,6 +498,18 @@ def test_every_participant_of_an_encounter_is_followed_over_its_own_interval():
   twin_base = om.compute(twin, run=run)
   assert [p["key"] for p in twin_base["lead"]["per_episode"][0]["participants"]] == ["id:7"]
   assert om.compute(twin, baseline=twin_base, run=run)["lead"]["status"] == om.PASS
+  # an identity-less slot that closes in, loses its lead and closes in again is two participants, numbered per slot
+  twice = om.synthetic_rows(seconds=20., contract_mph=60., speed_mph=[(0., 60.)])
+  for r in twice:
+    t = float(r["t"])
+    if 5. <= t < 8. or 9. <= t < 15.:
+      r["lead"], r["lead_d"], r["lead_v"] = "True", 60. - 2. * (t - 5.), 50. / om.MPH
+    if 5. <= t < 15.:
+      r["lead2"], r["lead2_d"], r["lead2_v"] = "True", 70. - 2. * (t - 5.), 50. / om.MPH
+    if t >= 6.:
+      r["a_target"] = -0.8
+  keys = [p["key"] for p in om.compute(twice, run=run)["lead"]["per_episode"][0]["participants"]]
+  assert keys == ["slot:lead", "slot:lead2", "slot:lead#2"], keys
   # the frames record the identity per slot
   from tools.rivpilot.replay.planner_oracle import Frame
   assert "lead_id" in {f.name for f in fields(Frame)} and "lead2_id" in {f.name for f in fields(Frame)}

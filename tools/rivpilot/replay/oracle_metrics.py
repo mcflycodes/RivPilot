@@ -761,7 +761,7 @@ def detect_participants(window: list[dict]) -> list[dict]:
       run["t_to"] = t
       if run["key"] is None and closing:
         run["t_from"] = t
-        earlier = sum(1 for k in parts if k.startswith("slot:" + slot))
+        earlier = sum(1 for k in parts if k == f"slot:{slot}" or k.startswith(f"slot:{slot}#"))
         run["key"] = f"slot:{slot}" + (f"#{earlier + 1}" if earlier else "")
         parts[run["key"]] = run
   return sorted(parts.values(), key=lambda p: (p["t_from"], p["key"]))
