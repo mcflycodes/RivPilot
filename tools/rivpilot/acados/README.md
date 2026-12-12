@@ -63,3 +63,24 @@ decays exactly as radard's constant-acceleration filter: alpha=0.05/(0.45+0.05),
 reset to 1.5 s when |aLeadK|<0.5, otherwise multiply by 0.9 per frame. Both paths
 receive the same lead motion and tau update. Source, tau, guard transitions,
 acceleration sign changes and peak steps are included in the artifacts.
+
+## Radar fallback port
+
+`test_native_radar_fallback` compares the pinned fd4930f9 lead computation with
+production `process_lead`, using the same native solver and initial plant state.
+Four scenarios run with Aggressive personality and Combined Speed both off and on:
+40 mph at a 1.5-second gap with a lead braking at 3.5 or 5 m/s², a stopped lead
+80 m ahead at 40 mph, and a lead 6 m ahead that waits three seconds before
+accelerating at 0.6 m/s². Vision predicts +2 m/s² throughout. The launch ego plan
+also requests departure, so an unchanged model hold cannot trivially pass it.
+The default behavior of the existing fixtures is unchanged.
+
+Assertions require no loss of minimum gap, no contact or FCW, and no TTC regression
+below the existing suite's 2-second boundary. Above that boundary TTC is reported
+rather than required to increase monotonically: the 3.5 m/s² case changes from
+2.173 s to 2.144 s while minimum gap grows from 1.970 m to 3.524 m and peak
+braking falls from 3.500 to 3.485 m/s². This is a measured tradeoff, not a claim
+that every safety metric improves. The harder 5 m/s² case improves both gap and
+TTC. Pre-launch ideal-plant travel must stay below 3 cm (small solver residuals)
+and no greater than baseline; the car must subsequently move after the lead does.
+These tests do not establish vehicle stopping distance or road safety.

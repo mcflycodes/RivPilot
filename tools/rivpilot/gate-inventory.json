@@ -7,6 +7,14 @@
     "(path:line). A new entry needs the repository owner's approval."
   ],
   "patch_tests": [
+    "tools/rivpilot/tests/test_radar_fallback.py::test_standstill_fallback_uses_radar_despite_optimistic_model",
+    "tools/rivpilot/tests/test_radar_fallback.py::test_standstill_distance_blend[6.0]",
+    "tools/rivpilot/tests/test_radar_fallback.py::test_standstill_distance_blend[6.125]",
+    "tools/rivpilot/tests/test_radar_fallback.py::test_standstill_distance_blend[6.25]",
+    "tools/rivpilot/tests/test_radar_fallback.py::test_standstill_distance_blend[6.375]",
+    "tools/rivpilot/tests/test_radar_fallback.py::test_standstill_distance_blend[6.5]",
+    "tools/rivpilot/tests/test_radar_fallback.py::test_measured_hard_braking_enables_full_radar_fallback",
+    "tools/rivpilot/tests/test_radar_fallback.py::test_distant_lead_retains_model_trajectory",
     "tools/rivpilot/tests/test_drive_report.py::test_standstill_departure_and_stopping_drift",
     "tools/rivpilot/tests/test_drive_report.py::test_speed_step_and_recovery_evidence[True]",
     "tools/rivpilot/tests/test_drive_report.py::test_speed_step_and_recovery_evidence[False]",
