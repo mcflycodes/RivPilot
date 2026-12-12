@@ -199,7 +199,8 @@ def test_soft_or_brief_flicker_does_not_revoke_early(monkeypatch, frames):
 @pytest.mark.parametrize('button', [Button.accelCruise, Button.resumeCruise])
 @pytest.mark.parametrize('path', ['direct', 'accumulated'])
 @pytest.mark.parametrize('clear_frames', [5, 6])
-def test_second_release_press_keeps_sla_and_set_speed(sla_planner, monkeypatch, kind, button, path, clear_frames):
+def test_second_release_press_keeps_released_sla_and_set_speed(sla_planner, monkeypatch, kind, button, path, clear_frames):
+  # The fixture freezes map data: raising selection 65 -> 80 releases the held SLA cap.
   p, sm, clock = sla_planner
   c = cruise_helper(monkeypatch)
   cs = messaging.new_message('carState').carState
@@ -239,7 +240,8 @@ def test_second_release_press_keeps_sla_and_set_speed(sla_planner, monkeypatch, 
     p.update(sm)
     p.combined_speed.publish(plan.combinedSpeed)
     assert plan.combinedSpeed.modelControls == p.model_controls_speed
-    assert p.output_v_target == pytest.approx(74.75 * MPH)
+    assert p.output_v_target == pytest.approx(80 * MPH)
+    assert p.fresh_limit.hold_released
     assert p.fresh_limit.manual_since is None
     assert c.v_cruise_kph == pytest.approx(80 * CV.MPH_TO_KPH)
     assert np.isfinite(p.output_a_target)
