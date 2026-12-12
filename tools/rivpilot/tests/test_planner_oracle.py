@@ -2291,3 +2291,40 @@ def test_contract_tracker_button_release_requires_stale_authority(monkeypatch, b
   tracker.update(sm, 5., 46 * MPH, True, False)
   sm["carState"].buttonEvents = [event]
   assert tracker.update(sm, 5.1, 46 * MPH, True, False)[0] == pytest.approx((46 if releases else 28.75) * MPH)
+
+
+@pytest.mark.parametrize('recovery', [False, True])
+def test_contract_tracker_live_candidate_blocks_driver_release(monkeypatch, recovery):
+  tracker = po.ContractTracker(True, 2, 15., False, 'gpsLocation')
+  limit = {'value': (45 if recovery else 65) * MPH}
+  monkeypatch.setattr(tracker, 'current_map_limit', lambda sm, now: limit['value'])
+  sm = {'carState': po.messaging.new_message('carState').carState}
+  tracker.update(sm, 0., 80 * MPH, True, False)
+  tracker.update(sm, 2., 80 * MPH, True, False)
+  if recovery:
+    limit['value'] = 0.
+    tracker.update(sm, 2.05, 80 * MPH, True, False)
+  limit['value'] = 45 * MPH
+  sm['carState'].buttonEvents = [{'type': 'accelCruise', 'pressed': True}]
+  target, _ = tracker.update(sm, 2.1, 85 * MPH, True, False)
+  assert target / MPH == pytest.approx(51.75 if recovery else 74.75)
+  assert tracker.applied is not None
+  assert tracker.update(sm, 4.1 + 1e-9, 85 * MPH, True, False)[0] / MPH == pytest.approx(51.75)
+
+
+def test_contract_tracker_release_requires_above_cap_then_follows_raises(monkeypatch):
+  tracker = po.ContractTracker(True, 2, 15., False, 'gpsLocation')
+  limit = {'value': 45 * MPH}
+  monkeypatch.setattr(tracker, 'current_map_limit', lambda sm, now: limit['value'])
+  sm = {'carState': po.messaging.new_message('carState').carState}
+  tracker.update(sm, 0., 40 * MPH, True, False)
+  tracker.update(sm, 2., 40 * MPH, True, False)
+  limit['value'] = 0.
+  sm['carState'].buttonEvents = [{'type': 'accelCruise', 'pressed': True}]
+  assert tracker.update(sm, 2.1, 40 * MPH, True, False)[0] / MPH == pytest.approx(40.)
+  assert tracker.applied is not None
+  tracker.update(sm, 5., 51.75 * MPH, True, False)
+  assert tracker.retained / MPH == pytest.approx(51.75)
+  assert tracker.update(sm, 5.1, 52 * MPH, True, False)[0] / MPH == pytest.approx(52.)
+  assert tracker.retained is None and tracker.applied is None
+  assert tracker.update(sm, 5.2, 60 * MPH, True, False)[0] / MPH == pytest.approx(60.)

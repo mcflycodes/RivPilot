@@ -233,8 +233,9 @@ class FreshLimit:
     self.accel_event_prev = accel  # A retained message/held button is not another action.
     raised = (self.selection_prev is not None and selection > self.selection_prev + 1e-4 and
               int(car.CarState.ButtonEvent.Type.decelCruise) not in buttons)
-    held_cap = self.last_target is not None and (self.applied is None or self.deadline is not None or self.faulted)
-    if engaged and self.engaged_prev and held_cap and (accel_action or (raised and selection > self.last_target + 1e-4)):
+    held_cap = self.last_target is not None and (self.applied is None or self.faulted or
+                                               (self.deadline is not None and self.candidate is None))
+    if engaged and self.engaged_prev and held_cap and selection > self.last_target + 1e-4 and (accel_action or raised):
       self.hold_released = self.hold_release_event = True
       self.last_target = self.engagement_target = None
       self.retained_limit = 0.

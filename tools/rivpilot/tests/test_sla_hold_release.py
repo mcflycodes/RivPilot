@@ -111,3 +111,68 @@ def test_main_planner_release_keeps_other_safety_constraints(rig, monkeypatch, c
   assert planner.sla.reported_v_target / MPH == pytest.approx(56.)
   assert planner.output_v_target / MPH == pytest.approx(56.)
   assert planner.output_a_target <= 0.  # Releasing SLA does not override lead braking.
+
+
+@pytest.mark.parametrize('action', ['accel', 'selection'])
+def test_live_lower_candidate_blocks_release_and_applies_on_time(rig, action):
+  rig.set_speed = 80.
+  rig.sm['liveMapDataSP'].speedLimit = 65 * MPH
+  assert rig.drive(STEP, 60)[1] == pytest.approx(74.75)
+  rig.sm['liveMapDataSP'].speedLimit = 45 * MPH
+  rig.drive(DT_MDL, 60)
+  since = rig.planner.fresh_limit.candidate_since
+  if action == 'accel':
+    rig.sm['carState'].buttonEvents = [SimpleNamespace(type=Button.accelCruise, pressed=True)]
+  else:
+    rig.set_speed = 85.
+  assert rig.drive(DT_MDL, 60)[1] == pytest.approx(74.75)
+  assert not rig.planner.fresh_limit.hold_released
+  rig.sm['carState'].buttonEvents = []
+  while rig.now < since + 2. - DT_MDL / 2:
+    assert rig.sla.reported_v_target / MPH == pytest.approx(74.75)
+    rig.drive(DT_MDL, 60)
+  assert rig.sla.reported_v_target / MPH == pytest.approx(51.75)
+  assert rig.now <= since + 2. + DT_MDL / 2
+
+
+@pytest.mark.parametrize('action', ['accel', 'selection'])
+def test_live_same_limit_recovery_blocks_release(rig, action):
+  rig.set_speed = 60.
+  rig.sm['liveMapDataSP'].speedLimit = 45 * MPH
+  rig.drive(STEP, 50)
+  rig.mapd_publishing = False
+  rig.sm['liveMapDataSP'].solutionExpiryMonoTime = round(rig.now * 1e9)
+  rig.drive(DT_MDL, 50)
+  rig.mapd_publishing = True
+  rig.drive(DT_MDL, 50)
+  f = rig.planner.fresh_limit
+  assert f.recovering and f.deadline is not None and f.candidate is not None
+  if action == 'accel':
+    rig.sm['carState'].buttonEvents = [SimpleNamespace(type=Button.accelCruise, pressed=True)]
+  else:
+    rig.set_speed = 70.
+  assert rig.drive(DT_MDL, 50)[1] == pytest.approx(51.75)
+  assert not f.hold_released and not f.hold_release_event
+  assert rig.drive(STEP, 50)[1] == pytest.approx(51.75)
+
+
+@pytest.mark.parametrize('phase', [DT_MDL, STEP], ids=['stale', 'lost'])
+@pytest.mark.parametrize('selection', [40., 51.75], ids=['below-cap', 'at-cap'])
+def test_release_requires_selection_above_cap_then_follows_further_raises(rig, phase, selection):
+  rig.set_speed = selection
+  rig.sm['liveMapDataSP'].speedLimit = 45 * MPH
+  rig.drive(STEP, 50)
+  rig.freeze()
+  rig.drive(phase, 50)
+  rig.sm['carState'].buttonEvents = [SimpleNamespace(type=Button.accelCruise, pressed=True)]
+  assert rig.drive(DT_MDL, 50)[1] == pytest.approx(selection)
+  assert not rig.planner.fresh_limit.hold_released
+  rig.sm['carState'].buttonEvents = []
+  rig.set_speed = 51.75
+  assert rig.drive(DT_MDL, 50)[1] == pytest.approx(51.75)
+  assert not rig.planner.fresh_limit.hold_released
+  rig.set_speed = 52.
+  assert rig.drive(DT_MDL, 50)[1] == pytest.approx(52.)
+  assert rig.planner.fresh_limit.hold_released
+  rig.set_speed = 60.
+  assert rig.drive(DT_MDL, 50)[1] == pytest.approx(60.)

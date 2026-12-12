@@ -131,7 +131,8 @@ class Oracle:
         evidence = retained = None
       elif qualifies:
         evidence = (f.now, f.current)
-      if (f.engaged and not qualifies and f.action is not True and retained is not None and i > 0 and frames[i - 1].engaged and
+      releasable = f.current is None or (evidence is not None and f.now > evidence[0] + GRACE + 1e-9)
+      if (f.engaged and not qualifies and releasable and f.action is not True and retained is not None and i > 0 and frames[i - 1].engaged and
           f.selection > frames[i - 1].selection + EPS and f.selection > retained + EPS):
         retained = None  # Deliberate speed-up replaces stale authority, never a fresh limit.
       if f.forced:

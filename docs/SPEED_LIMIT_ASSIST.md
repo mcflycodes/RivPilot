@@ -89,8 +89,10 @@ the last authorized target persists, capped by the selection, until a qualified 
 limit replaces it, the driver releases the held cap as described below, Assist is disabled,
 or longitudinal control disengages.
 
-While a cap is HELD (during grace or after loss), a new accelCruise action or a
-selection increase above that cap releases it. The target and HUD then follow the
+While a cap is HELD with no live replacement/recovery candidate during grace, or
+after its applied limit is lost, a new accelCruise action or selection increase
+releases it only when the selection is above the cap. A press at or below the cap
+does not release it. A live nonzero transition or same-limit recovery keeps its cap. The target and HUD then follow the
 driver's selection until a fresh limit qualifies. Minus/decel and no input do not
 release it. A freshly qualified limit cannot be released this way, and a retained
 button message is not a new action. Releasing a HELD cap also cancels sign-confirmed

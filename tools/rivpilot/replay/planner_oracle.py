@@ -580,7 +580,8 @@ class ContractTracker:
               and int(decel_type) not in buttons)
     cap = min(self.applied + self.offset(self.applied), target_ceiling()) if self.applied is not None else self.retained
     release = (engaged and self.engaged_prev and not qualified and cap is not None and
-               ((accel and not self.accel_prev) or (raised and selection > cap + 1e-4)))
+               (self.applied is None or limit <= 0.) and selection is not None and selection > cap + 1e-4 and
+               ((accel and not self.accel_prev) or raised))
     self.selection_prev, self.engaged_prev, self.accel_prev = selection, engaged, accel
     if release:
       self.applied = self.retained = self.last_seen = None
