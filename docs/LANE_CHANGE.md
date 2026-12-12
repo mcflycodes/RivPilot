@@ -68,6 +68,11 @@ The existing take-control presentation/sound is used only when all are true:
 - Both blinkers are off.
 - For at least **2 consecutive seconds**, steeringPressed is false and absolute
   driver torque is below 1.0 Nm, absolute wheel rate is below 5 degrees/s, and no fresh capacitive wheel touch is detected.
+- Throughout those 2 seconds MADS (or openpilot) is enabled and the vehicle is moving in Drive with a
+  valid, finite speed of at least **2.5 m/s** and standstill false. The hands-off counter resets, not
+  merely pauses, at a stop, while creeping, in Park, Neutral or Reverse, without a valid speed, or with MADS
+  off, so moving off again needs a fresh two seconds without hands. A stop downgrades the siren at once and
+  drops its retained alert-manager entry.
 
 An actively steering driver gets the normal pause warning, not the siren. Driver
 input immediately removes any retained critical alert from the alert manager;
@@ -85,12 +90,37 @@ warning-only and use existing sounds.
 
 ## Recovery: settled motion, with lane-boundary clearance
 
-Recovery requires signal-off >=1 s, helper/turn desire none, model lane-change
+Measured recovery requires signal-off >=1 s, helper/turn desire none, model lane-change
 probability <0.02, steeringPressed false, absolute driver torque <1 Nm, fresh BSM
 and a clear committed target side. Capacitive touch does not prevent normal recovery when the driver releases
 override torque and the plan is settled. Ten distinct fresh model publications must
 pass the geometric/command checks. Invalid or repeated publications cannot advance
-that counter. Re-engagement does not bypass a latched maneuver's recovery checks.
+that counter. Re-engagement does not bypass a latched maneuver's recovery checks within the bounded window below.
+
+## Bounded ends: every pause is escapable
+
+Lateral is held off while paused, so the driver must steer, which the measured path reads as "not released";
+a turn lane, an unmarked road, a parking lot or a stop never satisfies its geometry. The 2026-12-12 drive
+latched a pause this way and kept it for the rest of the drive, with the hands-off siren firing at a stop.
+A pause therefore also ends, always with both lamps off for >=1 s and the committed target side clear, when
+any of these holds:
+
+- **Manual driving:** the pause is at least **5 s** old and a fresh model reports helper and turn desire none
+  with lane-change probability <0.02. The helper is off while lateral is inactive, so the lane change cannot
+  restart; the model's own prediction of the interrupted change decays within about a second of the cancel.
+- **A stop:** carState standstill has held for **1 s** and the fresh model reports the maneuver over (a stale
+  or invalid model cannot keep a stop paused).
+- **A deliberate MADS off/on** with the lamps off, once the model reports the maneuver over. A cycle while the
+  model still predicts the change re-pauses as before.
+- **The cap:** the pause is **30 s** old, whatever the model reports.
+
+Park or Reverse ends a pause outright: nothing is mid-maneuver. A lit turn signal or an occupied target blind
+spot blocks every end except that gear change, so there is no automatic resume into an occupied lane and no
+resume under a signal. Resuming lateral through a bounded end is the ordinary engagement path: controlsd
+restarts from the current curvature under the usual rate limits, so no stale lane-change command is replayed.
+The properties "no permanent latch once the lamps are off and the target side is clear" and "no end under a
+lamp or into an occupied target side" are tested over randomized input streams, and the incident's recorded
+100 Hz inputs are replayed in `tools/rivpilot/tests/test_lane_change_pause_bound.py`.
 
 The next two seconds / at least 20 m must have finite monotonic geometry, inner
 lane confidence >=0.5 and lane width 2.6–4.5 m. Both the actual vehicle at x=0 and

@@ -16,6 +16,18 @@ RivPilot release notes
 
 ## Unreleased
 
+- Give the Rivian lane-change pause a bounded end. Once paused, the guard resumed lateral only after ten clean
+  model frames with both lane lines confident, the vehicle centred and the driver's hands released. Lateral is
+  held off while paused, so the driver had to steer, and a turn lane, an unmarked road or a stop never
+  satisfied the geometry: a pause latched by counter torque during a lane change the helper had cancelled
+  below its minimum speed (2026-12-12, Build 7) stayed for the rest of the drive, and its hands-off siren fired
+  while the truck sat stopped in Drive at a pay station. Now a pause also ends, always with both lamps off
+  for 1 s and the target blind spot clear, after 5 s once the model reports the maneuver over, after a 1 s
+  confirmed stop, on a deliberate MADS off/on with the lamps off, or after 30 s regardless; Park or Reverse
+  ends it outright. The take-control siren needs two seconds without hands while enabled and moving in Drive
+  with a valid speed of at least 2.5 m/s; a stop, creep, Park, Neutral, Reverse, an invalid speed or MADS off
+  resets it and drops the retained critical alert at once. The measured recovery path, the lamps-off debounce
+  and the no-resume-into-an-occupied-lane rule are unchanged. See `docs/LANE_CHANGE.md` "Bounded ends".
 - Parse the driving model's lead head by its explicit layout (sunnypilot #2168). Cheddar emits one
   144-float vector, the three lead selections' means and then their log-stds; inferring the layout from
   its size split it into three hypotheses, so `leadsV3[0]` carried `exp(2 s means)` as its stds

@@ -6,6 +6,7 @@ import pytest
 
 from . import host_env  # noqa: F401
 from openpilot.cereal import log, custom
+from opendbc.car.structs import car
 from openpilot.selfdrive.controls.lib.lane_change_override import LaneChangeOverride, lane_keeping_plan
 from openpilot.selfdrive.selfdrived.events import Events, ET, EVENTS
 from openpilot.selfdrive.selfdrived.state import StateMachine
@@ -18,7 +19,7 @@ from opendbc.car.rivian.values import RivianFlags
 
 def inputs(left=True, curvature=0.):
   cs = SimpleNamespace(steeringRateDeg=0., steeringTorque=0., canValid=True, steeringPressed=False, leftBlindspot=False, rightBlindspot=False,
-                       leftBlinker=left, rightBlinker=not left, vEgo=25.)
+                       leftBlinker=left, rightBlinker=not left, vEgo=25., standstill=False, gearShifter=car.CarState.GearShifter.drive)
   x = np.linspace(0., 100., 33)
   centre = 0.5 * curvature * x ** 2
   lines = [SimpleNamespace(x=x.tolist(), y=(centre + offset).tolist()) for offset in (-5.25, -1.75, 1.75, 5.25)]
@@ -83,7 +84,7 @@ def test_pending_0004_command_cannot_resume_even_with_clean_position_plan():
   assert tick(guard, cs, model, 5)
   settled(cs, model)
   model.action.desiredCurvature = .004
-  assert tick(guard, cs, model, 500)
+  assert tick(guard, cs, model, 400)  # Strict recovery rejects the stale command for the whole bounded window.
   assert not lane_keeping_plan(model, cs.vEgo)
   model.action.desiredCurvature = 0.
   assert tick(guard, cs, model, 44)
@@ -111,7 +112,7 @@ def test_no_resume_for_offset_path_turn_desire_blindspot_or_invalid_model():
       model.laneLines = []
     if failure == 'nan':
       model.position.y[10] = float('nan')
-    assert tick(guard, cs, model, 500, **kw)
+    assert tick(guard, cs, model, 450, **kw)  # Within the bounded window only the measured path can resume.
 
 
 def test_stale_model_is_not_ten_distinct_clear_frames():
@@ -121,7 +122,7 @@ def test_stale_model_is_not_ten_distinct_clear_frames():
   for _ in range(5):
     guard.update(True, cs, model, model_id=0, bsm_valid=True)
   settled(cs, model)
-  for _ in range(500):
+  for _ in range(400):
     assert guard.update(True, cs, model, model_id=1, bsm_valid=True)
   assert guard.clear_frames == 1
 
@@ -273,9 +274,9 @@ def test_reengagement_cannot_erase_pending_lane_change_protection():
   model.action.desiredCurvature = .004
   guard.update(False, cs, model, model_id=1, bsm_valid=True)
   cs.leftBlinker = False
-  assert tick(guard, cs, model, 500)  # Previous pulse survives helper cancellation/re-engagement.
+  assert tick(guard, cs, model, 300)  # Previous pulse survives helper cancellation/re-engagement.
   settled(cs, model)
-  assert tick(guard, cs, model, 100)  # Clean desire cannot hide stale command.
+  assert tick(guard, cs, model, 100)  # Clean desire cannot hide stale command within the bounded window.
   model.action.desiredCurvature = 0.
   assert not tick(guard, cs, model, 50)
   # A pulse first observed while disengaged must also be retained.
@@ -331,11 +332,11 @@ def test_escalation_uses_pause_age_and_hands_off_not_expired_tap():
   normal = custom.OnroadEventSP.EventName.laneChangePaused
   critical = custom.OnroadEventSP.EventName.laneChangePausedTakeControl
   assert guard.pause_event == normal
-  assert tick(guard, cs, model, 400)
+  assert tick(guard, cs, model, 100)
   assert guard.pause_event == normal  # Active steering never gets a siren.
   cs.steeringTorque = 0.
   cs.steeringPressed = True
-  tick(guard, cs, model, 300)
+  tick(guard, cs, model, 100)
   assert guard.pause_event == normal
   cs.steeringPressed = False
   tick(guard, cs, model, 199)
@@ -416,6 +417,7 @@ def test_light_torque_manual_turn_unwind_never_escalates():
   assert tick(guard, cs, model, 5)
   settled(cs, model)
   model.action.desiredCurvature = .004  # Keep pause active during the unwind.
+  model.meta.desireState = [0., 0., 0., .5, 0.]  # The model still predicts the change: no bounded end before the 30 s cap.
   cs.steeringTorque = .99
   cs.steeringRateDeg = 165.
   assert tick(guard, cs, model, 500)
@@ -430,6 +432,7 @@ def test_light_torque_manual_turn_unwind_never_escalates():
   assert guard.pause_event == custom.OnroadEventSP.EventName.laneChangePausedTakeControl
   # Resting hands must not prevent recovery once override torque and plan settle.
   model.action.desiredCurvature = 0.
+  model.meta.desireState = [0.] * 8
   cs.steeringTorque = 0.
   assert not tick(guard, cs, model, 60, wheel_touch=True)
   assert guard.pause_event is None
