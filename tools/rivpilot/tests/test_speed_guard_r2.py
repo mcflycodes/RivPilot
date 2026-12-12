@@ -1,7 +1,5 @@
 """Round-two regressions using real capnp source values and planner publication."""
-from types import SimpleNamespace
 
-import numpy as np
 import pytest
 
 from .test_speed_guard import sg, drive, FRAMES_5S
@@ -69,19 +67,12 @@ def test_refused_model_drag_does_not_leak_into_curve_braking(monkeypatch, drag):
   assert authority and accel < -1.2  # sustained braking still admits, with its curve offset
 
 
-def test_planner_restart_does_not_reuse_delivered_sound_episode(monkeypatch):
+def test_planner_restart_preserves_distinct_visual_episode_ids(monkeypatch):
   from opendbc.car import structs
-  from openpilot.selfdrive.ui.soundd import Soundd, AudibleAlert
   from openpilot.sunnypilot.selfdrive.selfdrived import events
-  sound = Soundd.__new__(Soundd)
-  sound.current_alert = AudibleAlert.none
-  sound.current_sound_frame = 0
-  sound.pending_stop = False
-  sound.current_volume = 1.
-  sound.loaded_sounds = {AudibleAlert.prompt: np.ones(10)}
   tokens = []
   for session in (101, 202):
-    # Deterministic process nonces model a plannerd restart while soundd stays alive.
+    # A planner restart can produce the same episode number in a different session.
     monkeypatch.setattr(sg, 'SESSION_NONCE', session, raising=False)
     guard = sg.SpeedGuard()
     out = drive(guard, FRAMES_5S + 1)
@@ -93,13 +84,5 @@ def test_planner_restart_does_not_reuse_delivered_sound_episode(monkeypatch):
     alert = receiver.create_alerts([events.ET.WARNING], [structs.CarParams(), structs.CarState(),
                                                         {'longitudinalPlanSP': plan}, False, 0, None])[0]
     tokens.append(alert.alert_type)
-    class SM(dict):
-      updated = {'selfdriveState': True}
-    sm = SM(selfdriveState=SimpleNamespace(alertSound=SimpleNamespace(raw=alert.audible_alert), alertType=alert.alert_type))
-    sound.get_audible_alert(sm)
-    assert sound.current_alert == AudibleAlert.prompt
-    assert sound.current_sound_frame == 0  # new process must deliver even with the same episode number
-    sound.current_sound_frame = 10
-    sound.get_audible_alert(sm)
-    assert sound.current_sound_frame == 10  # repeated publication cannot replay
-  assert tokens[0] != tokens[1]
+    assert alert.audible_alert == events.AudibleAlert.none
+  assert tokens == ['speedBelowTarget/warning/episode/101:1', 'speedBelowTarget/warning/episode/202:1']

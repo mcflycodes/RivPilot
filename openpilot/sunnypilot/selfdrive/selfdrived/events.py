@@ -51,13 +51,11 @@ def speed_limit_data_lost_alert(CP: car.CarParams, CS: car.CarState, sm: messagi
 
 
 def speed_below_target_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
-  # Carry episode identity through alert selection to soundd. A preempted alert
-  # remains eligible; an already delivered episode cannot replay on resumption.
   alert = Alert(
     "Speed below target",
     "Check road / take control",
-    AlertStatus.userPrompt, AlertSize.mid,
-    Priority.LOW, VisualAlert.none, AudibleAlert.prompt, .2)  # guard order is LOW > LOWER; equal-priority safety alerts win
+    AlertStatus.normal, AlertSize.small,
+    Priority.LOW, VisualAlert.none, AudibleAlert.none, .2)
   guard = sm['longitudinalPlanSP'].speedGuard
   alert.sound_episode = f'{guard.sessionNonce}:{guard.episodes}'
   return alert
@@ -68,7 +66,7 @@ def uncertain_stop_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubM
     "Uncertain stop ahead",
     "Model stopping, not on map",
     AlertStatus.normal, AlertSize.small,
-    Priority.LOWER, VisualAlert.none, AudibleAlert.prompt, .2)
+    Priority.LOW, VisualAlert.none, AudibleAlert.none, .2)
   guard = sm['longitudinalPlanSP'].speedGuard
   alert.sound_episode = f'{guard.sessionNonce}:{guard.uncertainEpisodes}'
   return alert

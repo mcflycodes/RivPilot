@@ -6,6 +6,7 @@ See the LICENSE.md file in the root directory for more details.
 """
 
 from openpilot.cereal import messaging, custom
+from opendbc.car.structs import car
 
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
@@ -71,7 +72,8 @@ class E2EAlertsHelper:
       self.last_moving_frame = self.frame
     recent_moving = self.last_moving_frame == -1 or (self.frame - self.last_moving_frame) * DT_MDL < 2.0
 
-    self.allowed = not moving and not CS.gasPressed and not CC.enabled and not recent_moving
+    in_drive = CS.gearShifter == car.CarState.GearShifter.drive
+    self.allowed = in_drive and not moving and not CS.gasPressed and not CC.enabled and not recent_moving
 
     # Green Light Alert
     green_light_trigger = False
@@ -120,7 +122,8 @@ class E2EAlertsHelper:
 
     self.last_allowed = self.allowed
 
-    return green_light_trigger, lead_depart_trigger
+    # The timers can reach the trigger threshold on the same frame as a shift.
+    return in_drive and green_light_trigger, in_drive and lead_depart_trigger
 
   @staticmethod
   def update_state_machine(state: int, enabled: bool, allowed: bool, triggered: bool) -> tuple[int, bool]:
