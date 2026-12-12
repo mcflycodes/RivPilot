@@ -24,8 +24,8 @@ RivPilot release notes
   last agreement (the camera's natural lapse to "none" does not end it), and drops at once on a limit,
   source or road change, a stale or invalid map, a camera fault, a different camera reading, the distance
   bound, disengagement, Resume, any minus/decel button event, a lowered selection or the setting going off.
-  The comma four's set-speed box reads `SIGN` with the adopted limit as the number while the agreement holds
-  and the limit label `RAISED` while the target is above the selection. `carStateSP.rivianCameraFault`
+  The comma four's set-speed box keeps the selection as its number, with `SIGN` and the target on the line
+  under it while the agreement holds. `carStateSP.rivianCameraFault`
   distinguishes a camera fault from a lapse, `rivianCameraFaultCount` counts every fault event and `rivianCameraSession`
   identifies the observer, so a fault that came and went between two planner frames, a replacement observer or missing
   producer identity still cancels; the hold distance is the live measured speed times the elapsed time and the raise is
@@ -43,6 +43,12 @@ RivPilot release notes
   clearance and a healthy nonbraking forecast; no braking admission or retention is weakened.
   Curve braking survives model handback, and uncertain stops are visible in Autospeed too.
   See `docs/COMBINED_SPEED.md` "No silent slowdown".
+- Keep the driver's own set speed as the comma four's set-speed number. When the planner's effective
+  target is at least 1 mph away (a Speed Limit Assist, curve, map or held cap, or a sign raise), a compact
+  yellow line under it shows that target and why: `LIMIT 38`, `LIMIT 29 HELD`, `SIGN 52`, `CURVE 41`,
+  `MAP 35` or `TARGET 44`. The box now stays up, compact in the bottom left, under small alerts
+  (Speed Limit Assist prompts, speed below target, uncertain stop); only mid and full alerts hide it.
+  Display only: no control, planner, event or sound change.
 - Show the promoted build number (`Build N`) on the comma four home screen and in Settings >
   Software on the `rivpilot` channel, with the version string and short commit kept below it in
   smaller text. Numbers come from an append-only release record written with each promotion;
