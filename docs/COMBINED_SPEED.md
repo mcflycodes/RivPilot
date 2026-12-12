@@ -804,3 +804,31 @@ of an original recorded 48-in-65 event. The narrow fix does not resolve that bro
 limitation. Broadening the surface-road reset tolerances is deliberately deferred until
 matched original action/trajectory stop and cruise sequences can distinguish harmless
 noise from an early stop approach. The model's braking retains priority meanwhile.
+
+## Autospeed clear-road recovery
+
+With `RivPilotCombinedSpeed=0` and Legacy Speed Control off,
+`RivPilotSpeedRecovery` (persistent boolean, default **1**) lets a small nonnegative
+model acceleration recover toward the existing effective cruise target. Set it to
+`0` to restore the original Autospeed minimum; the planner refreshes it within
+0.5 seconds. Combined Speed ON does not use this feature.
+
+Recovery starts beyond 3 mph below target and continues until within 1 mph.
+Every frame reuses SpeedGuard's explanations and the arbiter's stop/lead
+classification. Engagement, healthy model/plan/radar/MPC inputs, no driver override,
+no forced deceleration, no lead constraint, no binding curve/map cap and no
+credible/developing stop are required. The model's raw acceleration and candidate
+must both be nonnegative, and `shouldStop` must be false. Existing hold, turn grip,
+limit-transition and saturation explanations also block recovery.
+
+Only the model acceleration candidate can rise: it is bounded by cruise,
+`get_max_accel`, turn grip and the cruise jerk table measured from the last output.
+MPC and all stop candidates retain their minimum/stop veto. Any new constraint
+restores the ordinary model candidate that cycle, without a braking handback ramp.
+The effective speed target is unchanged. Final-limiter `recovering` identifies
+frames where recovery raises the model candidate.
+
+The thresholds do not prove the road is clear; they reuse available planner evidence.
+Archived-input replay and a simulated plant cannot predict how the driving model
+would respond at the recovered speed. This is experimental control behavior and
+requires separate vehicle validation before relying on it on the road.
