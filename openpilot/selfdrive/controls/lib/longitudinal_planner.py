@@ -32,6 +32,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed import final_lim
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
 A_CRUISE_MIN = -0.5
+A_FORCE_DECEL_MIN = -1.2  # unresponsive driver, soft disable
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 CAP_SOURCES = frozenset((TargetSource.curveSpeed, TargetSource.sccVision, TargetSource.sccMap))
 TARGET_SOURCE_NAMES = {value: name for name, value in TargetSource.schema.enumerants.items()}
@@ -435,7 +436,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     if self.combined_active and self.combined_speed.acceleration_allowed:
       stock_model = self.combined_stock_boost.update(sm, output_a_target_e2e, curve_offset)
 
-    min_accel = A_CRUISE_MIN
+    min_accel = A_FORCE_DECEL_MIN if sm['controlsState'].forceDecel else A_CRUISE_MIN
     turn_accel_limit = math.inf  # device-patch speed-guard
     if self.model_controls_speed:
       max_accel = ACCEL_MAX
@@ -444,7 +445,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       turn_accel_limit = limit_accel_in_turns(v_ego, steer_angle_without_offset, self.CP)
       max_accel = min(get_max_accel(v_ego), turn_accel_limit)
       if self.source != TargetSource.cruise:
-        min_accel = A_CRUISE_MIN_SPEED_CAP
+        min_accel = min(min_accel, A_CRUISE_MIN_SPEED_CAP)
     self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, prev_output_a_target, self.dt, max_accel, min_accel)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
