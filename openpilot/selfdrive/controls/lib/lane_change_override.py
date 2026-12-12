@@ -1,5 +1,6 @@
 """Rivian lane-change hand-back and measured-plan recovery, at 100 Hz."""
 import math
+import time
 
 import numpy as np
 
@@ -7,6 +8,10 @@ from openpilot.cereal import log, custom
 from opendbc.car.structs import car
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.common.realtime import DT_CTRL
+from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import LaneCenteringController
+from openpilot.sunnypilot.selfdrive.controls.lib.lateral_target import shaped_target
+from openpilot.sunnypilot.selfdrive.controls.lib.rivian_offtrack import RivianOfftrack
 
 MANUAL_STEERING_RATE = 5.0  # deg/s; wheel motion prevents hands-off escalation.
 COUNTER_TORQUE = 1.0
@@ -29,7 +34,6 @@ PAUSE_QUIET_TIME = 5.0  # s after which the pause shows as a small persistent in
 ESCALATION_MIN_SPEED = 2.5  # m/s; the siren needs a vehicle moving in Drive with valid speed, not a stop or creep.
 HANDS_OFF_SAMPLES = 200
 PAUSE_ESCALATION_SAMPLES = 300
-PAUSE_HANDOVER_TIME = 1.0  # s after a release during which controlsd holds its target within the agreement bound of the driven path.
 # AlertManager keys the pause events as EventsSP names them; the enum values are integers.
 PAUSE_ALERT_KEYS = {
   custom.OnroadEventSP.EventName.laneChangePaused: 'laneChangePaused/warning',
@@ -37,16 +41,6 @@ PAUSE_ALERT_KEYS = {
   custom.OnroadEventSP.EventName.laneChangePausedTakeControl: 'laneChangePausedTakeControl/warning',
 }
 
-
-def handover_curvature(target, measured, v_ego):
-  """A resumed target held within the agreement bound of the path the driver is steering.
-
-  The driver-path release compared the raw command with the driven curvature; lane centering, off-track
-  compensation and the limits then shape that command in controlsd. During the handover the shaped target may
-  not leave the band the release accepted, so resuming never steers toward a different path than the driver's.
-  The band never widens below DRIVER_AGREEMENT_MIN_SPEED, the lowest speed at which a release can happen."""
-  band = MAX_COMMAND_ACCEL_ERROR / max(v_ego, DRIVER_AGREEMENT_MIN_SPEED) ** 2
-  return float(min(max(target, measured - band), measured + band))
 
 
 def bsm_data_valid(sm):
@@ -113,8 +107,13 @@ def lane_keeping_plan(model, speed, commanded_curvature=None):
 
 
 class LaneChangeOverride:
-  def __init__(self, CP=None):
+  def __init__(self, CP=None, params=None):
     self.VM = VehicleModel(CP) if CP is not None else None
+    # controlsd's own shaping of a selected command, held in the state controlsd's has while lateral is off,
+    # reading the same params on the same period. None (the raw command stands) only without Params, off-device.
+    self.lane_centering = LaneCenteringController(params) if params is not None else None
+    self.rivian_offtrack = RivianOfftrack(CP, params) if params is not None and CP is not None else None
+    self._param_update_time = -PARAMS_UPDATE_PERIOD
     self.direction = log.LaneChangeDirection.none
     self.paused = False
     self.off_time = 0.0
@@ -173,6 +172,22 @@ class LaneChangeOverride:
       return None
     self.VM.update_params(lp.stiffnessFactor, lp.steerRatio)
     return -self.VM.calc_curvature(math.radians(cs.steeringAngleDeg - lp.angleOffsetDeg), cs.vEgo, lp.roll)
+
+  def first_resume_target(self, command, model, cs, model_valid):
+    """The curvature controlsd would steer to on the first resumed frame, before the limits: the command through
+    lane centering from its reset state (as on any fresh engagement; lateral off resets it every frame) and
+    off-track compensation, by the code controlsd runs. The limits only move a target toward the previous one."""
+    if self.lane_centering is None or self.rivian_offtrack is None:
+      return command
+    now = time.monotonic()
+    if now - self._param_update_time > PARAMS_UPDATE_PERIOD:
+      self.lane_centering.get_params()
+      self.rivian_offtrack.get_params()
+      self._param_update_time = now
+    self.lane_centering.reset()
+    target = shaped_target(command, self.lane_centering, self.rivian_offtrack, model, cs, True, model_valid)
+    self.lane_centering.reset()
+    return target
 
   def update_from_state(self, enabled, mads, cs, sm):
     return self.update(
@@ -261,16 +276,19 @@ class LaneChangeOverride:
     measured = new_model and self.clear_frames >= PLAN_CLEAR_FRAMES
 
     # The driver's own path as the reference, for roads without lane lines and hands that stay on the
-    # wheel: the command controlsd would apply on resume (the maneuver plan when valid, else the model
-    # action) must match the curvature it attributes to the current steering angle, so resuming changes
-    # nothing the driver is not already doing, and driver torque still overrides. Both blind spots must
-    # be clear and known: after an interrupted change the vehicle may sit between lanes, next to either.
+    # wheel: the target controlsd would steer to on the first resumed frame (the maneuver plan when valid,
+    # else the model action, shaped as controlsd shapes it) must be within the agreement bound of the
+    # curvature it attributes to the current steering angle. Resuming then behaves as any fresh engagement,
+    # with every limit intact, and starts within 0.3 m/s^2 of the driver's path; driver torque still
+    # overrides. Both blind spots must be clear and known: after an interrupted change the vehicle may
+    # sit between lanes, next to either.
     command = model.action.desiredCurvature if commanded_curvature is None else commanded_curvature
+    resume_target = self.first_resume_target(command, model, cs, model_valid) if math.isfinite(command) else command
     agreement = (maneuver_over and bsm_valid and not cs.leftBlindspot and not cs.rightBlindspot and
                  speed_valid and not cs.standstill and in_drive and cs.vEgo >= DRIVER_AGREEMENT_MIN_SPEED and
                  self.off_time >= BLINKER_OFF_TIME and actual_curvature is not None and
-                 math.isfinite(actual_curvature) and math.isfinite(command) and
-                 abs(command - actual_curvature) * cs.vEgo ** 2 <= MAX_COMMAND_ACCEL_ERROR)
+                 math.isfinite(actual_curvature) and math.isfinite(resume_target) and
+                 abs(resume_target - actual_curvature) * cs.vEgo ** 2 <= MAX_COMMAND_ACCEL_ERROR)
     if not agreement:
       self.agreement_frames = 0
     elif new_model:

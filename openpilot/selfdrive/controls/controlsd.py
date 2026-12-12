@@ -147,9 +147,7 @@ class Controls(ControlsExt):
     else:
       new_desired_curvature = model_v2.action.desiredCurvature if CC.latActive else self.curvature
     self.desired_curvature, curvature_limited = self.lateral_target(new_desired_curvature, model_v2, CS, CC.latActive,
-                                                                    bool(self.sm.all_checks(['modelV2'])),
-                                                                    bool(self.sm['selfdriveStateSP'].laneChangePaused),
-                                                                    self.curvature, self.desired_curvature, lp.roll)
+                                                                    bool(self.sm.all_checks(['modelV2'])), self.desired_curvature, lp.roll)
     lat_delay = self.sm["lateralDelay"].lateralDelay + get_lat_smooth_seconds(CS.vEgo, self.CP.lateralSmoothSeconds)
 
     actuators.curvature = self.desired_curvature

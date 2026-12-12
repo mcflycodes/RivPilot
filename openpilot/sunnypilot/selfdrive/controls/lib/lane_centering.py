@@ -116,10 +116,6 @@ class LaneCenteringController:
     self.steer_hold_frames = 0
     self._clear_telemetry()
 
-  def hold_off(self, seconds: float) -> None:
-    """Keep centering out of it for a while from now, as if the driver had just steered."""
-    self.steer_hold_frames = max(self.steer_hold_frames, round(seconds / DT_CTRL))
-
   def _clear_telemetry(self) -> None:
     self.active = False
     self.holding = False

@@ -23,7 +23,6 @@ from openpilot.cereal import log, custom
 from opendbc.car.structs import car
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.controls.lib import lane_change_override as lco
-from openpilot.selfdrive.controls.lib.drive_helpers import MAX_LATERAL_JERK
 from openpilot.selfdrive.controls.lib.lane_change_override import LaneChangeOverride, lane_keeping_plan
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
 from openpilot.selfdrive.selfdrived.events import ET
@@ -466,12 +465,13 @@ def test_alert_cleanup_uses_the_real_alertmanager_keys():
   assert am.alerts[lco.PAUSE_ALERT_KEYS[QUIET]].start_frame >= 500
 
 
-# controlsd's post-selection pipeline with lane centering and off-track compensation ENABLED.
-class CenteringParams:
-  def __init__(self, enabled):
-    self.values = {'LaneCenteringEnabled': enabled, 'LaneCenteringOffset': 0., 'LaneCenteringE2EAuthority': 0., 'LaneCenteringGain': 1.,
+# controlsd's post-selection pipeline, and the guard evaluating the first resumed target with the same code.
+class ShapingParams:
+  def __init__(self, centering=True, offtrack=True, gain=1., offtrack_gain=1.):
+    self.values = {'LaneCenteringEnabled': centering, 'LaneCenteringOffset': 0., 'LaneCenteringE2EAuthority': 0., 'LaneCenteringGain': gain,
                    'LaneCenteringDeadband': 0., 'LaneCenteringSingleLine': False, 'LaneCenteringSingleLineEdgeDist': 1.5,
-                   'LaneCenteringSingleLineLaneDist': 1.5, 'RivianOfftrackCompensationEnabled': enabled, 'RivianOfftrackCompensationGain': 1.}
+                   'LaneCenteringSingleLineLaneDist': 1.5, 'RivianOfftrackCompensationEnabled': offtrack,
+                   'RivianOfftrackCompensationGain': offtrack_gain}
 
   def get_bool(self, key):
     return bool(self.values[key])
@@ -480,106 +480,148 @@ class CenteringParams:
     return self.values[key]
 
 
-def controls(enabled=True):
+def controls(params, cp=CP):
   from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
   from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import LaneCenteringController
   from openpilot.sunnypilot.selfdrive.controls.lib.rivian_offtrack import RivianOfftrack
   c = ControlsExt.__new__(ControlsExt)
-  c.CP = CP
-  c.lane_centering = LaneCenteringController(CenteringParams(enabled))
-  c.rivian_offtrack = RivianOfftrack(CP, CenteringParams(enabled))
+  c.CP = cp
+  c.lane_centering = LaneCenteringController(params)
+  c.rivian_offtrack = RivianOfftrack(cp, params)
   c.lane_centering.get_params()
   c.rivian_offtrack.get_params()
-  c.lane_change_paused = False
-  c.pause_handover_frames = 0
   return c
 
 
-def off_center_model(offset=0.8):
+def off_center_model(offset=0.8, lane_change=log.LaneChangeState.off):
   """Lane lines placing the car well off center, so lane centering demands its full correction."""
   import numpy as np
   xs = np.linspace(0., 50., 52)
   line = lambda y: SimpleNamespace(x=xs.copy(), y=np.full_like(xs, y), yStd=np.full_like(xs, .1))  # noqa: E731
   return SimpleNamespace(laneLines=[line(0.), line(-1.8 + offset), line(1.8 + offset), line(0.)], laneLineProbs=[0., .9, .9, 0.],
-                         laneLineStds=[0., .1, .1, 0.], position=line(0.), meta=SimpleNamespace(laneChangeState=log.LaneChangeState.off))
+                         laneLineStds=[0., .1, .1, 0.], position=line(0.), meta=SimpleNamespace(laneChangeState=lane_change))
 
 
-def resume(c, *, speed, measured, command, frames, paused_first=50, model=None, measured_path=None):
-  """Drive the pipeline through a pause and its release. Yields (frame after release, target, measured)."""
-  model = model or off_center_model()
-  cs = SimpleNamespace(vEgo=speed, leftBlinker=False, rightBlinker=False, steeringPressed=False)
-  prev = measured
-  for frame in range(-paused_first, frames):
-    released = frame >= 0
-    m = measured if measured_path is None else measured_path(frame)
-    prev, _ = c.lateral_target(command if released else m, model, cs, released, True, not released, m, prev, 0.)
-    if released:
-      yield frame, prev, m
+def base_controlsd_lines(c, command, model_v2, CS, lat_active, model_valid, prev_curvature, roll):
+  """controlsd.py at the base commit, verbatim: the three lines lateral_target replaced."""
+  from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
+  new_desired_curvature = c.lane_centering.update(command, model_v2, CS.vEgo,
+                                                  bool(CS.leftBlinker or CS.rightBlinker), lat_active,
+                                                  model_valid, CS.steeringPressed)
+  new_desired_curvature = c.rivian_offtrack.update(new_desired_curvature, lat_active)
+  return clip_curvature(CS.vEgo, prev_curvature, new_desired_curvature, roll)
 
 
-def within_bound(target, measured, speed):
-  return abs(target - measured) * speed ** 2 <= lco.MAX_COMMAND_ACCEL_ERROR + 1e-9
+@pytest.mark.parametrize('brand', ['rivian', 'toyota'])
+def test_lateral_target_is_bit_identical_to_the_base_controlsd_lines(brand):
+  rng = random.Random(7)
+  cp = SimpleNamespace(brand=brand, wheelbase=3.45)
+  a, b = controls(ShapingParams(), cp), controls(ShapingParams(), cp)
+  prev_a = prev_b = 0.
+  for _ in range(4000):
+    model = off_center_model(rng.uniform(-1., 1.), rng.choice([log.LaneChangeState.off] * 5 + [log.LaneChangeState.laneChangeStarting]))
+    cs = SimpleNamespace(vEgo=rng.choice([0., 3., 8., 20., 30.]), leftBlinker=rng.random() < .1, rightBlinker=rng.random() < .1,
+                         steeringPressed=rng.random() < .2)
+    command, lat_active, model_valid, roll = rng.uniform(-.05, .05), rng.random() < .8, rng.random() < .9, rng.uniform(-.05, .05)
+    prev_a, lim_a = a.lateral_target(command, model, cs, lat_active, model_valid, prev_a, roll)
+    prev_b, lim_b = base_controlsd_lines(b, command, model, cs, lat_active, model_valid, prev_b, roll)
+    assert (prev_a, lim_a) == (prev_b, lim_b)  # Float-bit identical, including the limit metadata.
+    assert (a.lane_centering.correction, a.lane_centering.steer_hold_frames) == (b.lane_centering.correction, b.lane_centering.steer_hold_frames)
 
 
-def test_resumed_target_stays_within_the_agreement_bound_through_the_handover():
-  c = controls()
-  speed, measured = 25., .0004
-  command = measured + .99 * lco.MAX_COMMAND_ACCEL_ERROR / speed ** 2  # Agreed at the edge of the bound.
-  handover = round(lco.PAUSE_HANDOVER_TIME / DT)
-  first = None
-  for frame, target, m in resume(c, speed=speed, measured=measured, command=command, frames=handover + 200):
-    if frame == 0:
-      first = target
-    if frame < handover:
-      assert within_bound(target, m, speed), (frame, target)
-  assert first == pytest.approx(measured, abs=MAX_LATERAL_JERK / speed ** 2 * DT)  # Continuous with the driven path.
-  # Meaningful: once the handover ends, centering is free to pull toward the lane, past the bound.
-  assert not within_bound(target, measured, speed)
-  assert c.lane_centering.correction != 0.
+def resume_guard(params=None, command=.1, speed=10., prob=0.):
+  guard = LaneChangeOverride(CP, params)
+  cs, model = inputs()
+  cs.steeringTorque = -1.
+  assert tick(guard, cs, model, 5)
+  settled(cs, model)
+  model.laneLines = []
+  model.action.desiredCurvature = command
+  model.meta.desireState = [0., 0., 0., prob, 0.]
+  cs.vEgo = speed
+  return guard, cs, model
 
 
-def test_without_the_handover_centering_would_leave_the_agreed_path_at_once():
-  c = controls()
-  c.CP = SimpleNamespace(brand='toyota', wheelbase=3.45)  # No handover on other brands: the pause itself is Rivian-only.
-  speed, measured = 25., 0.
-  for frame, target, _ in resume(c, speed=speed, measured=measured, command=0., frames=60):
-    if frame == 59:
-      assert not within_bound(target, measured, speed)  # The bound this fork holds through the handover.
+def test_agreement_uses_the_effective_first_target_so_off_track_widening_can_block_a_release():
+  from openpilot.sunnypilot.selfdrive.controls.lib.rivian_offtrack import offtrack_curvature
+  raw = .1  # A 10 m bend at 10 m/s: off-track compensation at gain 1.0 widens it by 0.0058 1/m, 0.58 m/s^2.
+  widened = offtrack_curvature(raw, CP.wheelbase, 1.)
+  assert abs(widened - raw) * 100. > lco.MAX_COMMAND_ACCEL_ERROR
+  guard, cs, model = resume_guard(ShapingParams(offtrack=True), command=raw)
+  assert guard.first_resume_target(raw, model, cs, True) == widened
+  assert tick(guard, cs, model, 100 + N * 5 + 50, actual_curvature=raw)  # The wheel matches the raw command: no release.
+  guard, cs, model = resume_guard(ShapingParams(offtrack=False), command=raw)
+  assert guard.first_resume_target(raw, model, cs, True) == raw
+  assert tick(guard, cs, model, 99 + (N - 1) * 5, actual_curvature=raw)
+  assert not tick(guard, cs, model, 10, actual_curvature=raw)  # The same case without the widening releases.
+  guard, cs, model = resume_guard(ShapingParams(offtrack=True), command=raw)
+  assert tick(guard, cs, model, 99 + (N - 1) * 5, actual_curvature=widened)
+  assert not tick(guard, cs, model, 10, actual_curvature=widened)  # The driver already on the widened path releases.
 
 
-def test_handover_follows_the_driver_s_own_steering_and_the_off_track_widening():
-  c = controls()
-  speed = 8.  # A tight bend: off-track compensation widens the turn by its largest fraction here.
-  path = lambda frame: .03 + .0002 * frame  # noqa: E731  The driver keeps winding the wheel in.
-  handover = round(lco.PAUSE_HANDOVER_TIME / DT)
-  for frame, target, m in resume(c, speed=speed, measured=0., command=.03, frames=handover, measured_path=path):
-    assert within_bound(target, m, speed), (frame, target, m)
+def test_agreement_uses_lane_centering_from_its_reset_state_as_controlsd_does_on_a_fresh_engagement():
+  from openpilot.selfdrive.controls.lib.drive_helpers import smooth_value
+  from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import LaneCenteringController, MAX_RAW_CORRECTION, SMOOTH_TAU
+  params = ShapingParams(offtrack=False)
+  guard, cs, model = resume_guard(params, command=0., speed=20.)
+  lines = off_center_model()
+  model.laneLines, model.laneLineProbs, model.laneLineStds, model.position = lines.laneLines, lines.laneLineProbs, lines.laneLineStds, lines.position
+  # Hands on the wheel: controlsd's centering holds off and the first target is the command exactly.
+  cs.steeringPressed = True
+  assert guard.first_resume_target(0., model, cs, True) == 0.
+  # Hands off: controlsd's first active frame already carries one smoothing step of the correction. The guard
+  # evaluates that same step, from the same reset state, every time (its controller is reset around each call).
+  cs.steeringPressed = False
+  first = guard.first_resume_target(0., model, cs, True)
+  assert abs(first) == pytest.approx(smooth_value(MAX_RAW_CORRECTION, 0., SMOOTH_TAU, dt=DT), abs=1e-9)
+  assert guard.first_resume_target(0., model, cs, True) == first
+  reference = LaneCenteringController(params)
+  reference.get_params()
+  for _ in range(300):  # controlsd while paused: lateral off, reset every frame.
+    reference.update(0., model, 20., False, False, True, False)
+  assert reference.update(0., model, 20., False, True, True, False) == first  # Its first resumed frame.
+  assert guard.lane_centering.correction == 0. and guard.lane_centering.steer_hold_frames == 0
 
 
-def test_handover_band_never_widens_below_the_release_speed():
-  assert lco.handover_curvature(1., 0., 2.) == lco.handover_curvature(1., 0., lco.DRIVER_AGREEMENT_MIN_SPEED)
-  assert lco.handover_curvature(1., 0., 10.) == pytest.approx(lco.MAX_COMMAND_ACCEL_ERROR / 100.)
-  assert lco.handover_curvature(-1., .001, 10.) == pytest.approx(.001 - lco.MAX_COMMAND_ACCEL_ERROR / 100.)
-  assert lco.handover_curvature(.0005, 0., 10.) == .0005
-
-
-def test_handover_holds_centering_off_and_a_new_pause_rearms_it():
-  from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import LaneCenteringController, STEER_HOLD_OFF
-  lc = LaneCenteringController(CenteringParams(True))
-  lc.hold_off(3.)
-  assert lc.steer_hold_frames == 300
-  lc.hold_off(1.)
-  assert lc.steer_hold_frames == 300  # Never shortens an existing hold.
-  lc.steer_hold_frames = round(STEER_HOLD_OFF / DT)
-  c = controls()
-  handover = round(lco.PAUSE_HANDOVER_TIME / DT)
-  for _frame, _target, _ in resume(c, speed=20., measured=0., command=0., frames=handover):
-    assert not c.lane_centering.active
-  assert c.pause_handover_frames == 0
+def test_release_does_not_depend_on_lateral_being_active_and_an_inactive_resume_changes_nothing():
+  import inspect
+  assert 'lat_active' not in inspect.signature(LaneChangeOverride.update).parameters
+  c = controls(ShapingParams())
   cs = SimpleNamespace(vEgo=20., leftBlinker=False, rightBlinker=False, steeringPressed=False)
-  c.lateral_target(0., off_center_model(), cs, False, True, True, 0., 0., 0.)  # Paused again.
-  c.lateral_target(0., off_center_model(), cs, True, True, False, 0., 0., 0.)  # Released again: a fresh handover.
-  assert c.pause_handover_frames == handover - 1
+  measured = .003
+  from openpilot.sunnypilot.selfdrive.controls.lib.rivian_offtrack import offtrack_curvature
+  for model_valid in (True, False):
+    target, limited = c.lateral_target(measured, off_center_model(), cs, False, model_valid, measured, 0.)
+    assert (target, limited) == (measured, False)  # controlsd steers to the measured curvature while lateral is off.
+    assert c.lane_centering.correction == 0. and c.lane_centering.steer_hold_frames == 0  # Nothing engages or accumulates.
+  target, _ = c.lateral_target(measured, off_center_model(), cs, True, False, measured, 0.)
+  assert target == offtrack_curvature(measured, CP.wheelbase, 1.)  # Active with an invalid model: centering stays reset, as on any drive.
+  assert c.lane_centering.correction == 0.
+
+
+def test_guard_shaping_reads_params_on_controlsd_s_period():
+  params = ShapingParams(offtrack=True)
+  guard, cs, model = resume_guard(params, command=.1)
+  from openpilot.sunnypilot.selfdrive.controls.lib.rivian_offtrack import offtrack_curvature
+  assert guard.first_resume_target(.1, model, cs, True) == offtrack_curvature(.1, CP.wheelbase, 1.)
+  params.values['RivianOfftrackCompensationEnabled'] = False
+  assert guard.first_resume_target(.1, model, cs, True) != .1  # Not re-read within the period.
+  guard._param_update_time -= lco.PARAMS_UPDATE_PERIOD + 1
+  assert guard.first_resume_target(.1, model, cs, True) == .1
+  assert LaneChangeOverride(CP).first_resume_target(.1, model, cs, True) == .1  # Without Params (off-device) the raw command stands.
+
+
+def test_incident_replay_clears_the_same_with_off_track_compensation_at_full_gain():
+  guard = LaneChangeOverride(CP, ShapingParams(offtrack=True, offtrack_gain=1.))
+  latched = lamps_off = cleared = None
+  for t, row, paused in replay('interrupted_lane_change_pause.csv', guard):
+    if paused and latched is None:
+      latched = t
+    if latched is not None and lamps_off is None and row['L'] == row['R'] == '0':
+      lamps_off = t
+    if latched is not None and cleared is None and not paused:
+      cleared = t
+  assert cleared is not None and cleared - lamps_off <= 2 * (lco.BLINKER_OFF_TIME + N * 0.05)
 
 
 def test_renderers_give_the_quiet_pause_the_compact_treatment():

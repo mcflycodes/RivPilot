@@ -112,10 +112,15 @@ publications**:
 - a fresh model reporting helper and turn desire none and lane-change probability <0.02;
 - valid, finite speed of at least **5 m/s**, standstill false, in Drive (below that speed the angle-derived
   curvature is noise and no lane change runs);
-- the command controlsd would resume with (the lateral maneuver plan when valid, else the model action)
-  agrees with the curvature controlsd attributes to the current steering angle (its VehicleModel with the live
-  steer ratio, stiffness, angle offset and roll): |command − driven| · v² <= **0.3 m/s²**, the same lateral
-  acceleration bound the measured path applies between command and lane bend. The estimate counts only when
+- the target controlsd would steer to on the first resumed frame agrees with the curvature controlsd
+  attributes to the current steering angle (its VehicleModel with the live steer ratio, stiffness, angle
+  offset and roll): |target − driven| · v² <= **0.3 m/s²**, the same lateral acceleration bound the measured
+  path applies between command and lane bend. The target is the selected command (the lateral maneuver plan
+  when valid, else the model action) shaped as controlsd shapes it before the curvature limits: lane
+  centering from its reset state (lateral off resets it every frame, so this is what any fresh engagement
+  starts from: nothing with the driver's hands on the wheel, one smoothing step otherwise) and off-track
+  compensation, computed by the same `shaped_target` code controlsd runs, with the same params read on the
+  same period. The limits only move a target toward the previous one. The estimate counts only when
   the `vehicleParameters` message is fresh and valid **and** its payload declares itself valid (paramsd sets
   that separately, from the steer ratio, stiffness, offset and roll ranges), with every input finite and
   plausible; a distorted model would make a false path agree with a false command.
@@ -126,18 +131,10 @@ lateral acceleration away from the path the driver is already holding, and drive
 A repeated publication, an invalid model or estimator, invalid BSM, an occupied blind spot, a lit lamp or a
 disagreeing command resets the count. The measured lane-keeping path remains as the alternative.
 
-**Handover.** The release compared the raw command, but controlsd shapes it before steering: lane centering,
-off-track compensation and the curvature limits. Lane centering is reset while lateral is off and would
-otherwise start building a correction on the first resumed frame, with the driver's hands counting for
-nothing. So controlsd runs that whole post-selection pipeline in one place (`ControlsExt.lateral_target`),
-and for 1 s after any pause ends it holds lane centering off and clamps the shaped, limited target to
-within the same 0.3 m/s² band of the measured curvature. The first resumed target is therefore continuous
-with the driver's path, and nothing in the handover window steers toward a different one.
-
-There is **no release on pause age, at a stop, on a gear change or on an engagement edge**: a stale command,
-unknown blind spots or an unfinished maneuver may outlive all of those. If neither release is ever satisfied,
-steering stays paused; that is the fail-safe state. After 5 s the orange prompt gives way to a small persistent
-"Lane change paused / Steering paused: steer manually" indication without a sound, until a release.
+**After the release** lateral behaves exactly like an ordinary fresh MADS engagement, with every existing
+limit intact (`clip_curvature`, the lateral controller's own limits, the driver's torque), and its first
+target is within 0.3 m/s² of the driver's current path. Lane centering then ramps in as it does on every
+engagement on every drive; that is standard behaviour and not part of the pause.
 
 ## Factory BSM, separate freshness, and limitations
 
