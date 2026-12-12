@@ -5,7 +5,6 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 import codecs
-import math
 from pathlib import Path
 import pickle
 import numpy as np
@@ -17,15 +16,7 @@ from openpilot.sunnypilot.modeld_v2.compile_modeld import (POLICY_INPUTS, derive
                                                            make_split_input_queues, make_supercombo_input_queues)
 from openpilot.sunnypilot.modeld_v2.stock_dependencies import make_input_queues as stock_make_input_queues, nv12_copy_size
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
-from tinygrad.device import Buffer
-from tinygrad.dtype import DType
 from tinygrad.tensor import Tensor
-from tinygrad.uop.ops import UOp
-
-
-def input_view(buffer: Buffer, shape: tuple[int, ...], dtype: DType, offset: int) -> Tensor:
-  view = buffer.view(math.prod(shape) * dtype.itemsize, offset).ensure_allocated()
-  return Tensor(UOp.from_buffer(view, dtype)).reshape(shape)
 
 
 class BaseModelAdapter:
@@ -50,12 +41,16 @@ class BaseModelAdapter:
     self._blob_cache = {}
     self.nv12_info = get_nv12_info(cam_w, cam_h)
     self.is_native = False
+    self.state_pairs: dict[str, str] = {}  # recurrent state input -> the output that holds its next value
 
   def _init_common(self):
     self._desire_key = next((key for key in getattr(self, 'numpy_inputs', {}) if key.startswith('desire')), 'desire')
     self._road_key = next((key for key in getattr(self, '_vision_input_names', []) if 'big' not in key), 'img')
     self._wide_key = next((key for key in getattr(self, '_vision_input_names', []) if 'big' in key), 'big_img')
     self.frame_buf_params = dict.fromkeys(getattr(self, '_vision_input_names', ['img', 'big_img']), self.nv12_info)
+
+  def swap_states(self) -> None:
+    """No recurrent state buffers on the device: a legacy model's hidden state goes through numpy_inputs."""
 
   def get_dummy_inputs(self):
     dummy_size = getattr(self, 'warp_frame_size', self.frame_copy_size if self.is_native else self.frame_buf_params[self._road_key][3])
@@ -186,10 +181,9 @@ class NativeTinygradAdapter(BaseModelAdapter):
                          for name, shape in ({'tfm': (2, 3, 3)} | shapes).items()}
     self.frames = self.packed_input[offsets['frames']:].reshape(2, -1)
 
+    # every next_* output keeps its own buffer: the model must not write the next state over the state it is
+    # reading (comma openpilot #39534); swap_states hands the written buffer to the next run after the sync
     self.outputs = {name: Tensor(np.zeros(shape, dtype=dtype), device=device).realize() for name, (shape, dtype, device) in self.jits['output_specs'].items()}
-    for name, next_name in self.state_pairs.items():
-      state = self.input_queues[name]
-      self.outputs[next_name] = input_view(state._buffer(), self.input_shapes[name][0], state.dtype, 0)
 
   def copy_frames(self, bufs):
     for i, key in enumerate(self._vision_input_names):
@@ -211,12 +205,20 @@ class NativeTinygradAdapter(BaseModelAdapter):
     self.packed_input[:] = 0
     self.frame_inputs.clear()
     self._blob_cache.clear()
-    for key in self.state_pairs:
-      self.input_queues[key].assign(0).realize()
+    for name, next_name in self.state_pairs.items():
+      self.input_queues[name].assign(0).realize()
+      self.outputs[next_name].assign(0).realize()
 
   def run(self):
     self.run_model(host=self.host, **self.input_queues, **self.frame_inputs, output_buffers=self.outputs)
     return self.outputs['outputs']
+
+  def swap_states(self) -> None:
+    """Make each next_* output the next run's state input, and the input the run just read the buffer the next
+    run writes. Call only after the run's outputs were synced (a .numpy() of them), never while the GPU may
+    still be writing them."""
+    for name, next_name in self.state_pairs.items():
+      self.input_queues[name], self.outputs[next_name] = self.outputs[next_name], self.input_queues[name]
 
 
 def get_model_adapter(jits, cam_w, cam_h, model_device, queue_device, warp_device, chestnut=False):
