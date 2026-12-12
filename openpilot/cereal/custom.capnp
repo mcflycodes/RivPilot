@@ -722,6 +722,7 @@ struct CarStateSP @0xb86e6369214c01c8 {
   rivianCameraShadowCap @6 :Float32;  # hypothetical ceiling, m/s
   rivianCameraMapDisagreement @7 :Float32;  # camera minus map, m/s
   rivianCameraMapValid @8 :Bool;
+  rivianCameraFault @9 :Bool;  # build 6: the camera observer is faulted (bad checksum/counter/status, 253-255, timeout); a lapse to "none" is not a fault
 }
 
 struct LiveMapDataSP @0xf416ec09499d9d19 {

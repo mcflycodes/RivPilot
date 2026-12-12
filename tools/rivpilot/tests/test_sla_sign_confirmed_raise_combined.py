@@ -7,7 +7,7 @@ and the combined arbiter, the model, the lead MPC and the curve cap can only low
 import pytest
 
 from .test_sla import MessageRig, MPH, STEP, DT_MDL, EXPIRY_LEAD, PlanSource, expiry_ns
-from .test_sla_sign_confirmed_raise import camera, enable
+from .test_sla_sign_confirmed_raise import LAPSE, camera, enable
 from openpilot.common.constants import CV
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed import arbiter as arb
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
@@ -102,7 +102,8 @@ def rig(request, monkeypatch):
   enable(r)
   FullPlannerRig.build(r, monkeypatch, request.param)
   r.__class__ = FullPlannerRig
-  r.drive(DT_MDL, 60)  # engaged before any sign
+  camera(r, 0)
+  r.drive(LAPSE, 60)  # engaged before any sign, then the camera's usual "none"
   yield r
   r.doCleanups()
 
@@ -150,7 +151,7 @@ def test_lower_candidates_still_win_over_the_raise(rig):
 
 def schedule(r, readings):
   trace = []
-  for mph, limit, selection, seconds, engaged in [(0, 65, 60, 1., True), (65, 65, 60, STEP, True), (65, 65, 60, 1., True), (0, 65, 60, 1., True),
+  for mph, limit, selection, seconds, engaged in [(0, 65, 60, LAPSE, True), (65, 65, 60, STEP, True), (65, 65, 60, 1., True), (0, 65, 60, 1., True),
                                                    (65, 75, 60, STEP, True), (75, 75, 60, 1., True), (75, 75, 59, 1., True),
                                                    (75, 0, 59, STEP, True), (75, 75, 59, STEP, False), (75, 75, 59, STEP, True)]:
     camera(r, mph if readings else 0)

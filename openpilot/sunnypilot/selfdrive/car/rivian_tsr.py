@@ -2,6 +2,12 @@
 
 The shadow cap is an instantaneous hypothetical ceiling, not an authorized or
 qualified SLA target. A retained camera value is not evidence of a zone ending.
+
+Three camera states are published: a valid reading (rivianCameraLimitValid, the value in m/s), a natural
+lapse to "none" (the ACM reports TSR_Speed_No_Recognition_Default, value 0, about 20 s after a sign;
+rivianCameraLimitValid False, rivianCameraFault False) and a fault (rivianCameraFault True: a checksum
+or counter failure, ACM_tsrStatus not valid, an unlimited/reserved/invalid code at 253-255, a frame or
+cluster-unit timeout, or no frame yet).
 """
 import math
 
@@ -27,6 +33,7 @@ class RivianTSR:
     self.units = None
     self.speed = 0
     self.valid = False
+    self.fault = True  # no frame yet
 
   def update(self, packets, now):
     for _timestamp, frames in packets:
@@ -45,6 +52,7 @@ class RivianTSR:
         if address != self.message.address:
           continue
         self.valid = False
+        self.fault = True
         if len(data) != self.message.size:
           continue
         signals = self.message.sigs
@@ -56,15 +64,20 @@ class RivianTSR:
         self.counter = counter
         self.last_frame = now
         self.speed = signals['ACM_tsrSpdDisClsMain'].get_raw_value(data)
-        self.valid = continuous and 0 < self.speed < 253 and signals['ACM_tsrStatus'].get_raw_value(data) == 0
-    valid = self.valid and now - self.last_frame <= TIMEOUT and now - self.last_units <= TIMEOUT and self.units in (0, 1)
+        sound = continuous and self.speed < 253 and signals['ACM_tsrStatus'].get_raw_value(data) == 0
+        self.fault = not sound  # a sound frame reading 0 is the natural lapse to "none", not a fault
+        self.valid = sound and self.speed > 0
+    timely = now - self.last_frame <= TIMEOUT and now - self.last_units <= TIMEOUT and self.units in (0, 1)
+    self.fault = self.fault or not timely
+    valid = self.valid and timely
     return self.speed * (CV.KPH_TO_MS if self.units == 0 else CV.MPH_TO_MS) if valid else 0.0
 
 
-def publish_shadow(output, speed, selection, map_limit, offset_type, offset_value, is_metric):
+def publish_shadow(output, speed, selection, map_limit, offset_type, offset_value, is_metric, fault=False):
   """Write dedicated log/display fields only; caller never consumes a target."""
   output.rivianCameraLimitValid = math.isfinite(speed) and speed > 0
   output.rivianCameraLimit = speed if output.rivianCameraLimitValid else 0.
+  output.rivianCameraFault = bool(fault) or not (math.isfinite(speed) and speed >= 0)
   output.rivianCameraShadowCap = 0.
   output.rivianCameraMapDisagreement = 0.
   output.rivianCameraMapValid = math.isfinite(map_limit) and map_limit > 0

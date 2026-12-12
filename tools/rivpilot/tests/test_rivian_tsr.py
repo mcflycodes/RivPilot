@@ -139,3 +139,53 @@ def test_camera_values_do_not_change_full_planner_arbiter_or_guard(monkeypatch):
         trace.append((output_bits(planner), planner.guard, planner.final_limiter, planner.combined_speed.output))
       samples.append(trace)
   assert samples == [samples[0]] * len(samples)
+
+
+# Build 6: a fault is distinct from the natural lapse to "none", for the sign-confirmed raise's hold rules.
+
+def test_lapse_to_none_is_not_a_fault_but_corruption_timeout_and_codes_are():
+  observer = RivianTSR()
+  assert observer.fault  # no frame yet
+  assert observer.update(frames(), 10.) > 0 and not observer.fault
+  assert observer.update(frames(0, 1), 10.1) == 0 and not observer.fault  # TSR_Speed_No_Recognition_Default: the lapse
+  assert observer.update([], 11.) == 0 and not observer.fault  # still within the 2 s frame timeout
+  assert observer.update([], 12.2) == 0 and observer.fault  # frame timeout
+  assert observer.update(frames(65, 2), 12.3) > 0 and not observer.fault
+  for code in (253, 254, 255):
+    observer.update(frames(65, 3), 12.4)
+    assert observer.update(frames(code, 4), 12.5) == 0 and observer.fault
+    observer.counter = 3
+  observer.update(frames(65, 4), 12.6)
+  assert observer.update(frames(65, 9), 12.7) == 0 and observer.fault  # counter jump
+  corrupt = frames(65, 10)
+  address, data, bus = corrupt[0][1][1]
+  corrupt[0][1][1] = (address, bytes([data[0] ^ 1]) + data[1:], bus)
+  assert observer.update(corrupt, 12.8) == 0 and observer.fault
+  packer = CANPacker('rivian_primary_actuator')
+  status = [(0, [packer.make_can_msg('Cluster', 1, {'Cluster_Unit': 1}),
+                 packer.make_can_msg('ACM_tsrCmd', 1, {'ACM_tsrSpdDisClsMain': 65, 'ACM_tsrCmd_Counter': 11, 'ACM_tsrStatus': 2})])]
+  observer.counter = 10
+  assert observer.update(status, 12.9) == 0 and observer.fault  # TSR information temporarily unavailable
+
+
+def test_publish_shadow_carries_the_fault():
+  output = custom.CarStateSP.new_message()
+  publish_shadow(output, 0., 30., 0., 0, 0, False, fault=False)
+  assert not output.rivianCameraLimitValid and not output.rivianCameraFault  # a lapse: none
+  publish_shadow(output, 0., 30., 0., 0, 0, False, fault=True)
+  assert not output.rivianCameraLimitValid and output.rivianCameraFault
+  publish_shadow(output, 65 * CV.MPH_TO_MS, 30., 0., 0, 0, False)
+  assert output.rivianCameraLimitValid and not output.rivianCameraFault
+  publish_shadow(output, float('nan'), 30., 0., 0, 0, False)
+  assert not output.rivianCameraLimitValid and output.rivianCameraFault
+
+
+def test_card_failed_closed_path_publishes_a_fault():
+  from .test_pr50_review_r1 import method, CARD
+  update = method(CARD, 'Car', '_update_rivian_tsr', {'time': SimpleNamespace(monotonic=lambda: 100.), 'cloudlog': Mock()})
+  owner = SimpleNamespace(rivian_tsr=Mock(update=Mock(side_effect=RuntimeError('boom')), fault=False), sm=Mock(), rivian_tsr_offset=(0, 0),
+                          is_metric=False, last_rivian_tsr_error=-float('inf'))
+  out = custom.CarStateSP.new_message()
+  update(owner, SimpleNamespace(vCruiseCluster=100.), out, [])
+  assert out.rivianCameraFault and not out.rivianCameraLimitValid
+  owner.rivian_tsr.reset.assert_called_once()

@@ -13,17 +13,28 @@ import pytest
 from .test_sla import MessageRig, MPH, STEP, DT_MDL, HOLD_FRAMES, PlanSource, speed_limit_assist
 from openpilot.common.constants import CV
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import sign_confirmed_raise
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.sign_confirmed_raise import PARAM, SignConfirmedRaise, agrees
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.sign_confirmed_raise import (PARAM, MAX_HOLD_DISTANCE, NONE_REARM_SECONDS,
+                                                                                            SignConfirmedRaise, agrees)
 
 ROOT = Path(__file__).resolve().parents[3]
 BUILD4 = {'limit': 65, 'selection': 60, 'target': 60.}  # min(selection, 65 x 1.15 = 74.75, 85)
 RAISED = 74.75
+LAPSE = NONE_REARM_SECONDS + 0.5  # a lapse to "none" long enough that the next reading is new evidence
+Button = speed_limit_assist.ButtonType
 
 
-def camera(rig, mph):
+def camera(rig, mph, fault=False):
+  """The camera this frame: a reading in mph, 0 for the natural lapse to "none" (a sound message), or a fault."""
   state = rig.sm['carStateSP']
-  state.rivianCameraLimitValid = mph > 0
-  state.rivianCameraLimit = mph * MPH
+  state.rivianCameraLimitValid = mph > 0 and not fault
+  state.rivianCameraLimit = mph * MPH if not fault else 0.
+  state.rivianCameraFault = fault
+
+
+def lapse(rig, v_ego_mph=70):
+  """A lapse to "none" long enough to re-arm; the hold, if any, survives it."""
+  camera(rig, 0)
+  return rig.drive(LAPSE, v_ego_mph)
 
 
 def enable(rig, on=True):
@@ -53,7 +64,8 @@ def rig():
   r.sm['liveMapDataSP'].speedLimit = BUILD4['limit'] * MPH
   r.sm['liveMapDataSP'].roadName = 'Ute Highway'
   enable(r)
-  r.drive(DT_MDL, 55)  # engaged before any sign: a reading present at engagement is the driver's ceiling, not a confirmation
+  camera(r, 0)
+  r.drive(LAPSE, 55)  # engaged before any sign: a reading present at engagement is the driver's ceiling, not a confirmation
   yield r
   r.doCleanups()
 
@@ -72,7 +84,7 @@ def test_exact_agreement_raises_to_limit_plus_offset(rig):
   assert assist.signConfirmed and assist.signConfirmedRaise and assist.effectiveTargetValid and not assist.stale
   assert assist.vTarget / MPH == pytest.approx(RAISED)
   assert assist.appliedLimit / MPH == pytest.approx(65)
-  assert hud(rig, assist) == (pytest.approx(RAISED * MPH), 'LIMIT 65 RAISED', False, True)
+  assert hud(rig, assist) == (pytest.approx(RAISED * MPH), 'LIMIT 65 RAISED', False, pytest.approx(65 * MPH))  # the box shows the limit
 
 
 def hud(rig, assist):
@@ -90,7 +102,7 @@ def test_agreed_limit_below_the_selection_is_the_set_speed_too(rig):
   assert rig.planner.sign_raise.active and not rig.planner.sign_raise.above_selection
   assist = published(rig)
   assert assist.signConfirmed and not assist.signConfirmedRaise
-  assert hud(rig, assist) == (pytest.approx(RAISED * MPH), 'LIMIT 65', False, True)  # the set-speed box reads 75 SIGN, no RAISED
+  assert hud(rig, assist) == (pytest.approx(RAISED * MPH), 'LIMIT 65', False, pytest.approx(65 * MPH))  # the box reads 65 SIGN, no RAISED
   camera(rig, 0)
   assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)
   assert published(rig).signConfirmed  # held while the same limit stays qualified, as a raise is
@@ -98,14 +110,94 @@ def test_agreed_limit_below_the_selection_is_the_set_speed_too(rig):
   rig.drive(STEP, 60)
   assist = published(rig)
   assert rig.planner.output_v_target / MPH == pytest.approx(55 * 1.15) and not assist.signConfirmed
-  assert hud(rig, assist) == (pytest.approx(55 * 1.15 * MPH), 'LIMIT 55', False, False)
+  assert hud(rig, assist) == (pytest.approx(55 * 1.15 * MPH), 'LIMIT 55', False, 0.)
 
 
-def test_raise_survives_camera_expiry_while_the_same_limit_stays_qualified(rig):
+def test_natural_lapse_to_none_holds_the_raise(rig):
   raise_now(rig)
-  camera(rig, 0)  # the truck's reading expires about 20 s after the sign
+  camera(rig, 0)  # the truck's reading lapses to "none" about 20 s after the sign, on a sound message
   assert rig.drive(30., 70)[1] == pytest.approx(RAISED)
+  assert rig.planner.sign_raise.event == 'lapse'
   assert published(rig).signConfirmed and published(rig).signConfirmedRaise
+  assert hud(rig, published(rig))[1:] == ('LIMIT 65 RAISED', False, pytest.approx(65 * MPH))
+
+
+@pytest.mark.parametrize('how', ['flag', 'dead', 'not_valid', 'absent', 'nan', 'invalid_code'])
+def test_camera_fault_cancels_at_once(rig, how):
+  raise_now(rig)
+  if how == 'flag':
+    camera(rig, 0, fault=True)
+  elif how == 'dead':
+    rig.sm.alive['carStateSP'] = False
+  elif how == 'not_valid':
+    rig.sm.valid['carStateSP'] = False
+  elif how == 'absent':
+    rig.sm['carStateSP'] = SimpleNamespace(speedLimit=0.)
+  elif how == 'nan':
+    rig.sm['carStateSP'].rivianCameraLimit = float('nan')
+  else:
+    camera(rig, 255)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)
+  assert rig.planner.sign_raise.event == 'cancel:fault' and not rig.planner.sign_raise.active
+  assert rig.targets(20, v_ego_mph=70) == [60.] * 20
+  assert not published(rig).signConfirmed
+
+
+def test_a_reading_after_a_fault_is_a_fresh_agreement(rig):
+  raise_now(rig)
+  camera(rig, 0, fault=True)
+  assert rig.drive(1., 70)[1] == pytest.approx(60)
+  camera(rig, 65)  # the observer recovers on the same sign: map and camera agree again
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)
+  assert rig.planner.sign_raise.event == 'confirm'
+
+
+def test_distance_bound_expires_the_hold_until_the_next_sign(rig):
+  raise_now(rig)
+  camera(rig, 0)
+  frames_to_bound = int(MAX_HOLD_DISTANCE / (70 * MPH * DT_MDL))
+  assert rig.targets(frames_to_bound - 5, v_ego_mph=70) == [RAISED] * (frames_to_bound - 5)  # held to just under 8 km
+  around = []
+  for _ in range(10):
+    around.append((rig.drive(DT_MDL, 70)[1], rig.planner.sign_raise.event))
+  assert around[0][0] == pytest.approx(RAISED) and around[-1][0] == pytest.approx(60)  # 8 km since the sign, no new agreement
+  assert [e for _, e in around].count('cancel:distance') == 1 and rig.planner.sign_raise.inhibit == 0.
+  assert sorted((t for t, _ in around), reverse=True) == [t for t, _ in around]
+  assert rig.targets(20, v_ego_mph=70) == [60.] * 20
+  camera(rig, 65)  # a reading within the re-arm minimum of the bound is not yet new evidence
+  assert rig.targets(20, v_ego_mph=70) == [60.] * 20
+  lapse(rig)
+  camera(rig, 65)  # the next sign
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)
+  assert rig.planner.sign_raise.event == 'confirm'
+
+
+def test_a_standstill_does_not_spend_the_distance_bound(rig):
+  raise_now(rig)
+  camera(rig, 0)
+  assert rig.targets(100, v_ego_mph=0) == [RAISED] * 100
+  assert rig.planner.sign_raise.distance == pytest.approx(0.)
+
+
+def test_a_repeated_agreeing_sign_restarts_the_distance(rig):
+  raise_now(rig)
+  camera(rig, 0)
+  half = int(MAX_HOLD_DISTANCE / 2 / (70 * MPH * DT_MDL))
+  rig.targets(half, v_ego_mph=70)
+  camera(rig, 65)  # a repeater sign
+  rig.drive(DT_MDL, 70)
+  assert rig.planner.sign_raise.distance == pytest.approx(0.)
+  camera(rig, 0)
+  assert rig.targets(half + 10, v_ego_mph=70) == [RAISED] * (half + 10)
+
+
+@pytest.mark.parametrize('reading', [75, 55, 45, 64])
+def test_a_different_valid_reading_cancels_whether_higher_or_lower(rig, reading):
+  raise_now(rig)
+  camera(rig, reading)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)
+  assert rig.planner.sign_raise.event == 'cancel:reading' and not rig.planner.sign_raise.active
+  assert rig.targets(20, v_ego_mph=70) == [60.] * 20
 
 
 @pytest.mark.parametrize('reading', [60, 55, 70, 64.999, 65.001])
@@ -211,8 +303,7 @@ def test_disengage_drops_and_reengagement_requalifies_on_a_fresh_reading(rig):
   assert rig.drive(DT_MDL, 70, engaged=False)[1] == pytest.approx(60)
   assert not rig.planner.sign_raise.active
   assert rig.drive(STEP, 70)[1] == pytest.approx(60)  # engaged again with the old reading present
-  camera(rig, 0)
-  rig.drive(DT_MDL, 70)
+  lapse(rig)
   camera(rig, 65)
   assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)
 
@@ -220,21 +311,152 @@ def test_disengage_drops_and_reengagement_requalifies_on_a_fresh_reading(rig):
 def test_lowered_selection_drops_and_a_higher_selection_keeps(rig):
   raise_now(rig)
   assert rig.drive(DT_MDL, 70, set_by_hand=59)[1] == pytest.approx(59)
+  assert rig.planner.sign_raise.event == 'cancel:driver'
   assert rig.targets(20, v_ego_mph=70) == [59.] * 20
-  camera(rig, 0)
-  rig.drive(DT_MDL, 70)
+  lapse(rig)
   camera(rig, 65)
   assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)
   assert rig.drive(DT_MDL, 70, set_by_hand=66)[1] == pytest.approx(RAISED)
   assert rig.planner.sign_raise.active and rig.planner.sign_raise.above_selection
 
 
+# B3: any minus/decel event cancels, the event itself, including one clamped at the cruise minimum and selfdrived's
+# accumulated indications; the inhibition then survives faulted and short "none" intervals and only new evidence re-arms.
+
+def press(rig, button, pressed=False):
+  rig.sm['carState'].buttonEvents = [SimpleNamespace(type=button, pressed=pressed)]
+  state, target = rig.drive(DT_MDL, 70)
+  rig.sm['carState'].buttonEvents = []
+  return target
+
+
+def test_minus_event_clamped_at_the_minimum_cancels(rig):
+  rig.set_speed = 20  # the cruise minimum: a minus press changes nothing numerically
+  lapse(rig, 55)
+  camera(rig, 65)
+  assert rig.drive(STEP, 55)[1] == pytest.approx(RAISED)
+  assert rig.planner.sign_raise.above_selection
+  assert press(rig, Button.decelCruise) == pytest.approx(20)
+  assert rig.planner.sign_raise.event == 'cancel:driver' and not rig.planner.sign_raise.active
+  assert rig.targets(40, v_ego_mph=55) == [20.] * 40  # the unchanged reading cannot re-confirm
+
+
+@pytest.mark.parametrize('pressed', [True, False])
+def test_minus_event_edges_cancel_the_raise(rig, pressed):
+  raise_now(rig)
+  assert press(rig, Button.decelCruise, pressed) == pytest.approx(60)
+  assert rig.planner.sign_raise.event == 'cancel:driver'
+
+
+def test_accumulated_minus_indication_cancels(rig):
+  raise_now(rig)
+  rig.sm['selfdriveStateSP'] = SimpleNamespace(buttonsPressed=1 << int(Button.decelCruise), buttonsReleaseToggle=0)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)
+  assert rig.planner.sign_raise.event == 'cancel:driver'
+  rig.sm['selfdriveStateSP'].buttonsPressed = 0
+  assert rig.targets(20, v_ego_mph=70) == [60.] * 20
+  lapse(rig)
+  camera(rig, 65)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)  # new evidence confirmed
+  rig.sm['selfdriveStateSP'].buttonsReleaseToggle = 1 << int(Button.decelCruise)  # a release-only indication
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)
+  assert rig.planner.sign_raise.event == 'cancel:driver'
+
+
+def test_inhibition_survives_faulted_and_short_none_intervals(rig):
+  raise_now(rig)
+  press(rig, Button.decelCruise)
+  camera(rig, 0, fault=True)
+  rig.drive(5., 70)
+  camera(rig, 65)  # the observer recovers on the same reading: no new evidence
+  assert rig.targets(20, v_ego_mph=70) == [60.] * 20
+  camera(rig, 0)
+  rig.drive(NONE_REARM_SECONDS - 0.5, 70)  # a lapse shorter than the minimum
+  camera(rig, 65)
+  assert rig.targets(20, v_ego_mph=70) == [60.] * 20
+  rig.sm.alive['carStateSP'] = False  # a dead interval, however long, never re-arms
+  rig.drive(10., 70)
+  rig.sm.alive['carStateSP'] = True
+  assert rig.targets(20, v_ego_mph=70) == [60.] * 20
+  camera(rig, 0, fault=True)
+  rig.drive(10., 70)
+  camera(rig, 65)
+  assert rig.targets(20, v_ego_mph=70) == [60.] * 20
+
+
+def test_inhibition_rearms_on_a_different_reading_or_a_real_lapse(rig):
+  raise_now(rig)
+  press(rig, Button.decelCruise)
+  camera(rig, 75)  # a different reading: new evidence, but it disagrees with the map
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60) and rig.planner.sign_raise.inhibit is None
+  rig.sm['liveMapDataSP'].speedLimit = 75 * MPH
+  assert rig.drive(STEP, 70)[1] == pytest.approx(85)  # 75 x 1.15 capped by the ceiling
+  press(rig, Button.decelCruise)
+  assert rig.targets(20, v_ego_mph=70) == [60.] * 20
+  lapse(rig)
+  camera(rig, 75)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(85)
+  assert rig.planner.sign_raise.event == 'confirm'
+
+
+# B2: a road transition ends the hold and needs camera evidence acquired after it; an unknown road holds nothing.
+
 def test_another_road_with_the_same_limit_does_not_carry_the_hold(rig):
   raise_now(rig)
   camera(rig, 0)
   rig.sm['liveMapDataSP'].roadName = 'Hover Street'
   assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)
+  assert rig.planner.sign_raise.event == 'cancel:road'
   assert rig.targets(20, v_ego_mph=70) == [60.] * 20
+
+
+def test_road_change_needs_a_reading_acquired_after_the_transition(rig):
+  raise_now(rig)  # the camera still reads 65 on the new road
+  rig.sm['liveMapDataSP'].roadName = 'Hover Street'
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)  # no same-frame re-confirmation from the unchanged reading
+  assert rig.planner.sign_raise.event == 'cancel:road'
+  assert rig.targets(40, v_ego_mph=70) == [60.] * 40
+  camera(rig, 0, fault=True)
+  rig.drive(5., 70)
+  camera(rig, 65)
+  assert rig.targets(20, v_ego_mph=70) == [60.] * 20  # a faulted interval is not new evidence either
+  lapse(rig)
+  camera(rig, 65)  # the first sign on the new road
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)
+
+
+def test_road_change_back_and_forth_does_not_restore_the_hold(rig):
+  raise_now(rig)
+  camera(rig, 0)
+  rig.sm['liveMapDataSP'].roadName = 'Hover Street'
+  rig.drive(DT_MDL, 70)
+  rig.sm['liveMapDataSP'].roadName = 'Ute Highway'
+  assert rig.targets(20, v_ego_mph=70) == [60.] * 20
+
+
+@pytest.mark.parametrize('identity', ['', '  ', None])
+def test_unknown_road_holds_nothing_and_needs_continuous_agreement(rig, identity):
+  rig.sm['liveMapDataSP'].roadName = identity
+  lapse(rig)
+  camera(rig, 65)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)  # agreement on every frame
+  assert rig.targets(20, v_ego_mph=70) == [RAISED] * 20
+  camera(rig, 0)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)  # the lapse that a named road holds through
+  assert rig.planner.sign_raise.event == 'cancel:road'
+  camera(rig, 65)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)
+
+
+def test_road_identity_is_the_name_this_mapd_publishes():
+  from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.sign_confirmed_raise import road_identity
+  schema = (ROOT / 'openpilot/cereal/custom.capnp').read_text()
+  live_map = schema[schema.index('struct LiveMapDataSP'):]
+  live_map = live_map[:live_map.index('}')]
+  assert 'roadName @5 :Text;' in live_map and 'wayId' not in live_map and 'ref' not in live_map  # nothing more reliable exposed
+  assert road_identity({'liveMapDataSP': SimpleNamespace(roadName=' Ute Highway ')}) == 'Ute Highway'
+  assert road_identity({'liveMapDataSP': SimpleNamespace(roadName=None)}) == ''
+  assert road_identity({}) == ''
 
 
 def test_other_lowering_sources_still_win(rig):
@@ -257,7 +479,7 @@ def test_toggle_off_mid_drive_drops_and_toggle_on_needs_a_new_agreement(rig):
 
 def test_contained_failure_drops_the_raise_and_keeps_the_target(rig, monkeypatch):
   raise_now(rig)
-  monkeypatch.setattr(sign_confirmed_raise, 'camera_reading', Mock(side_effect=RuntimeError('boom')))
+  monkeypatch.setattr(sign_confirmed_raise, 'camera_state', Mock(side_effect=RuntimeError('boom')))
   assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)
   assert not rig.planner.sign_raise.active and rig.sla.is_active
 
@@ -265,7 +487,7 @@ def test_contained_failure_drops_the_raise_and_keeps_the_target(rig, monkeypatch
 def schedule(rig, readings):
   """Per-frame (target, source, a_target, assist state) over a schedule with the camera as given."""
   trace = []
-  for mph, limit, selection, seconds, engaged in [(0, 65, 60, 1., True), (65, 65, 60, STEP, True), (65, 65, 60, 1., True), (0, 65, 60, 1., True),
+  for mph, limit, selection, seconds, engaged in [(0, 65, 60, LAPSE, True), (65, 65, 60, STEP, True), (65, 65, 60, 1., True), (0, 65, 60, 1., True),
                                                    (65, 75, 60, STEP, True), (75, 75, 60, 1., True), (75, 75, 59, 1., True),
                                                    (75, 0, 59, STEP, True), (75, 75, 59, STEP, False), (75, 75, 59, STEP, True)]:
     camera(rig, mph if readings else 0)
@@ -335,6 +557,7 @@ def test_param_registered_off_by_default_and_in_every_settings_surface():
     assert f'"{PARAM}"' in text
   schema_text = (ROOT / 'openpilot/cereal/custom.capnp').read_text()
   assert 'signConfirmed @10 :Bool;' in schema_text and 'signConfirmedRaise @11 :Bool;' in schema_text
+  assert 'rivianCameraFault @9 :Bool;' in schema_text
   from openpilot.sunnypilot.system.rivpilot_defaults import RIVIAN_DEFAULTS
   assert PARAM not in RIVIAN_DEFAULTS  # opt-in: never migrated on
 
@@ -410,3 +633,68 @@ def test_camera_with_a_stale_map_cannot_raise_or_lower(rig):
   assert rig.drive(DT_MDL, 50, set_by_hand=55)[1] == pytest.approx(55)  # the selection still caps the hold
   camera(rig, 65)
   assert rig.targets(20, v_ego_mph=50) == [55.] * 20
+
+
+# NB1: the map-source guard. A qualified limit from any other source (the car's own sign field) never confirms.
+
+def test_a_qualified_non_map_source_limit_never_confirms(rig):
+  from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy
+  rig.sla.params.put('SpeedLimitPolicy', int(Policy.combined))
+  rig.planner.resolver.policy = int(Policy.combined)
+  rig.sm['liveMapDataSP'].speedLimitValid = False  # no map limit: the car source carries the same 65
+  rig.sm['carStateSP'].speedLimit = 65 * MPH
+  lapse(rig, 55)
+  assert rig.planner.fresh_limit.applied is not None and rig.planner.fresh_limit.applied[0] != sign_confirmed_raise.SpeedLimitSource.map
+  camera(rig, 65)
+  assert rig.targets(40, v_ego_mph=55) == [60.] * 40  # exact agreement with a car-source limit: the selection still caps
+  assert not rig.planner.sign_raise.active and rig.planner.sign_raise.event == ''
+  rig.sm['liveMapDataSP'].speedLimitValid = True  # the map source takes over with the same value: the agreement is now map-backed
+  rig.sm['carStateSP'].speedLimit = 0.
+  assert rig.drive(STEP, 55)[1] == pytest.approx(RAISED)
+  assert rig.planner.fresh_limit.applied[0] == sign_confirmed_raise.SpeedLimitSource.map
+
+
+def mici_update_state(rig, assist):
+  """Run the comma four HUD's production _update_state over a stub renderer with raylib and the widgets stubbed out."""
+  from .test_pr50_review_r1 import method
+  from openpilot.selfdrive.ui.sunnypilot.onroad.sla_target import sla_target_display
+  rig.sm['longitudinalPlanSP'] = SimpleNamespace(speedLimit=SimpleNamespace(assist=assist))
+  rig.sm.alive['longitudinalPlanSP'] = rig.sm.valid['longitudinalPlanSP'] = True
+  ui_state = SimpleNamespace(sm=rig.sm, is_metric=False, received_since_started=lambda _s: True, engaged=True)
+  namespace = {'rl': SimpleNamespace(get_time=lambda: 1.), 'ui_state': ui_state, 'CV': CV, 'sla_target_display': sla_target_display,
+               'lateral_mode': SimpleNamespace(update=lambda: None, wheel_tint=None), 'MODEL_OFF_COLOR': 'off', 'REFUSED_COLOR': 'red',
+               'REFUSED_LABEL': 'NO MAP', 'MODEL_ACTIVE_COLOR': 'amber', 'UNKNOWN_MAP_LABEL': 'MAP?',
+               'model_map_warning': lambda *a: False, 'model_map_unknown': lambda *a: False, 'model_has_speed': lambda *a: False,
+               '__class__': type('Base', (), {'_update_state': lambda self: None})}
+
+  class Base:
+    def _update_state(self):
+      pass
+  namespace['super'] = lambda: Base()
+  update = method('openpilot/selfdrive/ui/sunnypilot/mici/onroad/hud_renderer.py', 'HudRendererSP', '_update_state', namespace)
+  renderer = SimpleNamespace(set_speed=0., is_cruise_set=False, set_speed_label=None, _engaged=True, _sla_limit_label=None,
+                             blind_spot_indicators=SimpleNamespace(update=lambda: None), lane_centering_indicator=SimpleNamespace(update=lambda: None),
+                             model_speed_button=SimpleNamespace(refresh=lambda: None, visible=lambda: False, model_on=False), _sp_engaged=True)
+  update(renderer)
+  return renderer
+
+
+def test_mici_set_speed_box_shows_the_adopted_limit(rig):
+  """B4: while a confirmation holds the comma four's set-speed number is the limit (SIGN); otherwise the Assist target."""
+  raise_now(rig)
+  assist = published(rig)
+  renderer = mici_update_state(rig, assist)
+  assert renderer.set_speed == pytest.approx(65 * MPH * CV.MS_TO_KPH) and renderer.set_speed_label == 'SIGN' and renderer.is_cruise_set
+  assert renderer._sla_limit_label == 'LIMIT 65 RAISED'
+  assert assist.vTarget / MPH == pytest.approx(RAISED)  # the planner's target stays offset-inclusive
+  rig.set_speed = 80
+  camera(rig, 0)
+  rig.drive(DT_MDL, 70)
+  renderer = mici_update_state(rig, published(rig))  # adopted below the selection: the box still reads the limit, no RAISED
+  assert renderer.set_speed == pytest.approx(65 * MPH * CV.MS_TO_KPH) and renderer.set_speed_label == 'SIGN'
+  assert renderer._sla_limit_label == 'LIMIT 65'
+  camera(rig, 75)  # a different reading: no confirmation, the box is the Assist target again
+  rig.drive(DT_MDL, 70)
+  renderer = mici_update_state(rig, published(rig))
+  assert renderer.set_speed == pytest.approx(RAISED * MPH * CV.MS_TO_KPH) and renderer.set_speed_label == 'TARGET'
+  assert renderer._sla_limit_label == 'LIMIT 65'

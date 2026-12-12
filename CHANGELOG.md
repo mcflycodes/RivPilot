@@ -19,10 +19,14 @@ RivPilot release notes
 - Add **sign-confirmed raise** (`SpeedLimitSignConfirmedRaise`), **default OFF**. When on, an exact agreement
   between the qualified map limit and a fresh camera sign makes the limit plus offset (under the vehicle
   ceiling) the effective set speed in both directions, so the Assist target may exceed the selected cruise
-  speed; the hold lasts while that map limit stays qualified on the same road and drops at once on a limit
-  change, a stale or invalid map, a different camera reading, disengagement, Resume, a lowered selection or
-  the setting going off. The comma four's set-speed box reads `SIGN` while the agreement holds and the limit
-  label `RAISED` while the target is above the selection. The camera alone never changes the target, and the
+  speed; the agreement is held while the same map limit stays qualified on the same road, the camera does
+  not fault or read a different value, no driver action arrives and at most 8 km has been driven since the
+  last agreement (the camera's natural lapse to "none" does not end it), and drops at once on a limit,
+  source or road change, a stale or invalid map, a camera fault, a different camera reading, the distance
+  bound, disengagement, Resume, any minus/decel button event, a lowered selection or the setting going off.
+  The comma four's set-speed box reads `SIGN` with the adopted limit as the number while the agreement holds
+  and the limit label `RAISED` while the target is above the selection. `carStateSP.rivianCameraFault`
+  distinguishes a camera fault from a lapse. The camera alone never changes the target, and the
   raise is the same with the combined-speed setting off or on. Toggle in both device UIs and sunnylink. Off is
   exactly the build-4 behaviour. See `docs/SPEED_LIMIT_ASSIST.md` "Build 6: sign-confirmed raise".
 - Publish the final acceleration candidates, winner, validity and authority every planner frame.
