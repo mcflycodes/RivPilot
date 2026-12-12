@@ -104,6 +104,10 @@ class SettingParams:
     self.model_controls_speed = model_controls_speed
     self.combined = combined
 
+  def get(self, key, return_default=False):
+    assert key == "RivPilotSpeedRecovery"
+    return False  # Historical Autospeed assertions explicitly disable the new recovery.
+
   def get_bool(self, key):
     if key == "RivPilotCombinedSpeed":
       return self.combined

@@ -70,7 +70,7 @@ class Script:
 
 
 DEFAULT_PARAMS = {"SpeedLimitMode": "2", "SpeedLimitOffsetType": "0", "SpeedLimitValueOffset": "0", "SpeedLimitPolicy": "3",
-                  "RivPilotCombinedSpeed": "0", "LegacySpeedControl": "0", "LongitudinalPersonality": "1", "IsMetric": "0",
+                  "RivPilotCombinedSpeed": "0", "RivPilotSpeedRecovery": "0", "LegacySpeedControl": "0", "LongitudinalPersonality": "1", "IsMetric": "0",
                   "SmartCruiseControlMap": "0", "SmartCruiseControlVision": "0", "CurveSpeedControl": "0"}
 
 

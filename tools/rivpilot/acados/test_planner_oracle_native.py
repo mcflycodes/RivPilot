@@ -107,3 +107,17 @@ def test_native_planner_holds_the_production_mpc(drive):
     assert type(replay.planner).__mro__[1] is LongitudinalPlannerSP or LongitudinalPlannerSP in type(replay.planner).__mro__
   finally:
     replay.close()
+
+
+def test_native_clear_road_speed_recovery():
+  # Explicit ON fixture: the historical drive remains OFF for reproduction tests.
+  events = fx.synthetic_drive(fx.Script(duration_s=10., engage_s=.5, set_mph=70., v0=63 * MPH,
+                                       lead=False, quiet_decel=-.003, quiet_decel_s=10., limit_from_s=100.,
+                                       params={"RivPilotSpeedRecovery": "1", "LongitudinalPersonality": "0"}))
+  metrics, rows = _run(events, "clear-road-recovery", mode="closed")
+  assert metrics["run"]["settings"]["RivPilotSpeedRecovery"] == "True"
+  active = [r for r in rows if r["long_active"] == "True"]
+  assert any(r["guard_recovering_ramp"] == "True" for r in active)
+  reached = next(float(r["t"]) for r in active if float(r["v_ego"]) >= 69 * MPH)
+  assert reached - float(active[0]["t"]) < 7.
+  assert all(abs(float(r["v_target"]) - 70 * MPH) < 1e-5 and r["should_stop"] == "False" for r in active)

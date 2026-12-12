@@ -120,7 +120,7 @@ OPTIONAL_SERVICES = ["liveMapDataSP", "carStateSP", "selfdriveStateSP", "gpsLoca
 SETTING_KEYS = ("SpeedLimitMode", "SpeedLimitOffsetType", "SpeedLimitValueOffset", "SpeedLimitPolicy", "RivPilotCombinedSpeed",
                 "LegacySpeedControl", "LongitudinalPersonality", "IsMetric", "UbloxAvailable", "SmartCruiseControlMap",
                 "SmartCruiseControlVision", "CurveSpeedControl", "SPStopDistance", "SPStopDistancePersonality", "SPFollowingTimeOffset",
-                "SpeedLimitSignConfirmedRaise")
+                "SpeedLimitSignConfirmedRaise", "RivPilotSpeedRecovery")
 PERSONALITIES = {"relaxed": capnp_log.LongitudinalPersonality.relaxed, "standard": capnp_log.LongitudinalPersonality.standard,
                  "aggressive": capnp_log.LongitudinalPersonality.aggressive}
 

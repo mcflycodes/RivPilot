@@ -55,6 +55,10 @@ MODEL_SWITCH_REFRESH_FRAMES = 10  # 0.5 s at the 20 Hz planner rate
 # on-screen tap needs 20 mph / 30 km/h, this is the backstop
 MODEL_SWITCH_MIN_SPEED = HANDBACK_MIN_SPEED
 MODEL_SWITCH_JERK = 1.0  # m/s^3
+SPEED_RECOVERY_DEFICIT = speed_guard.DEFICIT_V  # the same 3 mph entry as speedBelowTarget
+SPEED_RECOVERY_MIN_EGO = 25.0 * CV.MPH_TO_MS
+SPEED_RECOVERY_MIN_TARGET = 40.0 * CV.MPH_TO_MS
+SPEED_RECOVERY_BRAKE_ACCEL = -0.02  # m/s^2: tolerate tiny dither, preserve early model braking
 COMBINED_STOP_JERK = 8.0  # m/s^3: 0.4 m/s^2 per model frame; soft stop entry without positive cruise easing
 # PR #35 follow-up raw-exit hold study: longer quiet-track confirmation reduces
 # noise cycling; retain the shorter hold for dropouts and departed leads.
@@ -119,6 +123,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.speed_guard = speed_guard.SpeedGuard()
     self.guard = speed_guard.IDLE
     self.final_limiter = final_limiter.FinalLimiter()
+    self.speed_recovery_enabled = True
+    self.speed_recovering = False
+    self.speed_recovery_tapering = False
+    self.speed_recovery_saturated = False
+    self.speed_recovery_target = None
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -141,6 +150,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     if refresh:
       self.legacy_off = self._read_model_controls_speed()
       self.combined_speed.read_params()  # device-patch combined-speed
+      recovery = self.params.get("RivPilotSpeedRecovery", return_default=True)
+      self.speed_recovery_enabled = recovery is None or bool(recovery)
     self.model_switch_frame += 1
     was_combined = self.combined_active
     self.combined_active = self.combined_speed.enabled and self.legacy_off  # device-patch combined-speed
@@ -206,6 +217,73 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.hold_stop = decision.hold_stop
     self.combined_speed.applied(self.model_controls_speed)
 
+  def _recover_model_speed(self, sm, reset_state, target, model_accel, curve_offset, mpc_source, previous):
+    """Raise only a nonbraking Autospeed candidate; all other candidates still take the minimum.
+
+    Share SpeedGuard's current-frame explanations, not its alert/allowance timer.
+    Enter beyond 3 mph; only a resolved deficit may taper. Safety exits revoke this frame.
+    """
+    recovering = getattr(self, 'speed_recovering', False)
+    tapering = getattr(self, 'speed_recovery_tapering', False)
+    self.speed_recovering = self.speed_recovery_tapering = False
+    cs = sm['carState']
+    long_active = not reset_state and self.CP.openpilotLongitudinalControl and sm['selfdriveState'].enabled
+    target_prev = getattr(self, 'speed_recovery_target', None)
+    fresh_target = math.isfinite(target) and target_prev is not None and abs(target - target_prev) > speed_guard.TARGET_INCREASE_V
+    if not long_active or target - cs.vEgo <= speed_guard.RESOLVED_V or fresh_target:
+      self.speed_recovery_saturated = False
+    if fresh_target:
+      recovering = tapering = False
+    if math.isfinite(target):
+      self.speed_recovery_target = target
+    if (self.combined_speed.enabled or not self.model_controls_speed
+        or not getattr(self, 'speed_recovery_enabled', False)):
+      return model_accel
+    try:
+      override = bool(sm['carControl'].cruiseControl.override)
+    except KeyError:
+      return model_accel  # Missing driver intent cannot authorize recovery.
+    inputs = arbiter_inputs(sm, not reset_state, self.mpc.crash_cnt > 0, self.combined_speed.evidence,
+                           self.model_valid, self.combined_mpc_valid, nonmodel_target=target)
+    turn_limit = limit_accel_in_turns(cs.vEgo, cs.steeringAngleDeg - sm['vehicleParameters'].angleOffsetDeg, self.CP)
+    guard_inputs = speed_guard.GuardInputs(
+      long_active=long_active,
+      v_ego=cs.vEgo, a_ego=cs.aEgo, base_target=target, base_source=TARGET_SOURCE_NAMES.get(self.source, 'unknown'),
+      a_final=model_accel, model_in=True, backing=arb_backing(inputs), combined_active=False,
+      mpc_lead=(mpc_source in (LongitudinalPlanSource.lead0, LongitudinalPlanSource.lead1)
+                and any(getattr(sm['radarState'], name).present for name in ('leadOne', 'leadTwo'))),
+      lead_guard=inputs.lead_reason or closing_lead(sm), lead_stopped_close=inputs.lead_stopped_close,
+      base_is_curve_cap=self.source in CAP_SOURCES, base_is_limit_cap=self.source == TargetSource.speedLimitAssist,
+      curve_offset=curve_offset, turn_accel_limit=turn_limit, hold_stop=self.hold_stop, standstill=cs.standstill,
+      inputs_healthy=(inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
+                      and all(service_ok(sm, name) for name in ('carControl', 'carState', 'controlsState', 'selfdriveState', 'vehicleParameters'))),
+      gas_pressed=cs.gasPressed, brake_pressed=cs.brakePressed,
+      override=override, force_decel=sm['controlsState'].forceDecel)
+    reasons = self.speed_guard._reasons(guard_inputs, progress=False)
+    if recovering and speed_guard.Reason.ACTUATOR_SATURATION in reasons:
+      self.speed_recovery_saturated = True
+    # The floors tolerate only float32 serialization roundoff (1 micrometre/s).
+    if (not guard_inputs.long_active
+        or not all(math.isfinite(v) for v in (target, cs.vEgo, cs.aEgo, model_accel, curve_offset, previous, turn_limit, self.a_cruise))
+        or cs.vEgo + 1e-6 < SPEED_RECOVERY_MIN_EGO or target + 1e-6 < SPEED_RECOVERY_MIN_TARGET
+        or inputs.model_should_stop or inputs.model_accel < SPEED_RECOVERY_BRAKE_ACCEL or model_accel < SPEED_RECOVERY_BRAKE_ACCEL
+        or reasons or getattr(self, 'speed_recovery_saturated', False)):
+      return model_accel
+    jerk = float(np.interp(cs.vEgo, J_CRUISE_BP, J_CRUISE_VALS))
+    resolved = target - cs.vEgo <= speed_guard.RESOLVED_V
+    if tapering or (recovering and resolved):
+      # Only successful recovery gets a comfort exit. All safety checks precede
+      # this branch, so a hazard during the taper restores the model immediately.
+      bounded = min(self.a_cruise, get_max_accel(cs.vEgo), turn_limit, previous - jerk * self.dt)
+      self.speed_recovery_tapering = bounded > model_accel
+    else:
+      threshold = speed_guard.RESOLVED_V if recovering else SPEED_RECOVERY_DEFICIT
+      if target - cs.vEgo <= threshold:
+        return model_accel
+      bounded = min(self.a_cruise, get_max_accel(cs.vEgo), turn_limit, previous + jerk * self.dt)
+    self.speed_recovering = bounded > model_accel
+    return max(model_accel, bounded)
+
   def _explain_and_guard(self, sm, reset_state: bool, base_target: float, candidates, winner: str, limiter: str, mpc_lead: bool,
                          lead_guard: bool, curve_offset: float, turn_accel_limit: float) -> None:
     """device-patch speed-guard: publish why the final acceleration is what it is, and run the no-silent-slowdown guard
@@ -250,7 +328,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       plan_valid=bool(inputs.plan_valid) if inputs is not None else True, model_authority=authority, model_retained=retained,
       model_refused=bool(evidence_refusal),
       lead_guard_remaining=float(self.combined_lead_guard_remaining), lead_brake_remaining=float(self.combined_lead_brake_remaining),
-      recovering=bool(getattr(self, 'combined_recovering', False)), blending=bool(self.model_switch_blending),
+      recovering=bool(getattr(self, 'combined_recovering', False) or getattr(self, 'speed_recovering', False)), blending=bool(self.model_switch_blending),
       guard_recovery=bool(self.guard.recovery), a_final=float(self.output_a_target))
     self.guard = self.speed_guard.update(speed_guard.GuardInputs(
       long_active=not reset_state and bool(self.CP.openpilotLongitudinalControl), v_ego=float(cs.vEgo), a_ego=float(cs.aEgo),
@@ -263,7 +341,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       go=bool(decision.go) if decision is not None else False, standstill=bool(cs.standstill),
       inputs_healthy=self.final_limiter.inputs_healthy, gas_pressed=bool(cs.gasPressed), brake_pressed=bool(cs.brakePressed), override=override,
       force_decel=bool(sm['controlsState'].forceDecel), uncorroborated_stop=uncorroborated,
-      recovering_ramp=bool(getattr(self, 'combined_recovering', False)), request_pending=bool(request_pending),
+      recovering_ramp=bool(getattr(self, 'combined_recovering', False) or getattr(self, 'speed_recovering', False)), request_pending=bool(request_pending),
       clearance=bool(inputs.guard_clearance) if inputs is not None else False))
     events = getattr(self, 'events_sp', None)
     if events is not None and hasattr(events, 'add'):
@@ -293,7 +371,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     self._update_model_controls_speed(sm, v_ego, reset_state)
 
+    if reset_state or not self.model_controls_speed or self.combined_speed.enabled:
+      self.speed_recovering = self.speed_recovery_tapering = False
     if reset_state:
+      self.speed_recovery_saturated = False
+      self.speed_recovery_target = None
       self.model_switch_blending = False
       self.combined_recovering = self.combined_entry_easing = False
       self.v_desired_filter.x = v_ego
@@ -451,6 +533,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
           eased_e2e = min(eased_e2e, stock_model)
         self.model_switch_blending = eased_e2e != output_a_target_e2e
         output_a_target_e2e = eased_e2e
+      output_a_target_e2e = self._recover_model_speed(sm, reset_state, v_cruise, output_a_target_e2e,
+                                                       curve_offset, mpc_source, prev_output_a_target)
       candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e, final_limiter.MODEL))
     if self.combined_active and not self.model_controls_speed and math.isfinite(curve_offset) and curve_offset < 0.:
       # Curve braking is independent of the model's speed authority. Preserve its

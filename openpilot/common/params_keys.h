@@ -337,6 +337,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
 
     // RivPilot combined speed control (docs/COMBINED_SPEED.md): cruise holds the set speed, the model gets it for a reason
     {"RivPilotDefaultsVersion", {PERSISTENT | BACKUP, INT, "0"}},
+    {"RivPilotSpeedRecovery", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"RivPilotCombinedSpeed", {PERSISTENT | BACKUP, BOOL, "0"}},
 
     // Smart Cruise Control
