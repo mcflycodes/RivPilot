@@ -75,12 +75,33 @@ accelerating at 0.6 m/s². Vision predicts +2 m/s² throughout. The launch ego p
 also requests departure, so an unchanged model hold cannot trivially pass it.
 The default behavior of the existing fixtures is unchanged.
 
-Assertions require no loss of minimum gap, no contact or FCW, and no TTC regression
-below the existing suite's 2-second boundary. Above that boundary TTC is reported
-rather than required to increase monotonically: the 3.5 m/s² case changes from
-2.173 s to 2.144 s while minimum gap grows from 1.970 m to 3.524 m and peak
-braking falls from 3.500 to 3.485 m/s². This is a measured tradeoff, not a claim
-that every safety metric improves. The harder 5 m/s² case improves both gap and
-TTC. Pre-launch ideal-plant travel must stay below 3 cm (small solver residuals)
-and no greater than baseline; the car must subsequently move after the lead does.
+Assertions require no loss of minimum gap and no contact or FCW. Per-scenario
+minimum-TTC delta bounds pin the measured results: −0.030 s for the 3.5 m/s²
+case, +0.165 s for 5 m/s², +0.034 s for the stopped lead and +0.001 s for launch
+(the smaller of Combined Speed on/off), with 0.001 s numerical tolerance.
+Same-timestamp TTC loss is separately bounded at 0.150 s for the 3.5 m/s² case
+and zero otherwise, when both histories close faster than 0.3 m/s.
+
+The tradeoff comes from upstream's closed-form index-0 stopping-distance estimate
+removing the old backward-Euler horizon-min pessimism. The old estimate
+underestimated a hard-braking lead's stopping distance by up to about 18%.
+Behind a confidently hard-braking lead (`a_lead <= -3`, `aLeadTau` below about
+0.3), the new blend gives 0.1–0.26 m/s² less braking mid-approach. Fable's
+575-case sweep found a worst paired-gap cost of about 0.32 m (0.324 m in the
+rounded CSV), up to 0.15 s loss of minimum TTC in noncontact cases, and up to
+0.053 m loss of minimum gap. The sweep's minimum-TTC comparison is distinct
+from its same-timestamp TTC column; it is not a universal 0.15 s paired bound.
+
+In exchange, standstill creep falls from 1.81 m to 0.02 m, and the optimistic-model
+cases gain about 1.5 m of minimum gap. Across the sweep, contacts fall from 172
+to 166 and FCWs from 180 to 173, with no new contacts or FCWs. Evidence is retained
+read-only on the review host in
+`/home/marty.cannon/projects/marty/comma-ai/scratchpad/claude-20261212-1027-ocvK/analysis/`:
+`sweep.csv`, `sweep-17.9.csv`, `sweep-24.6.csv`, `sweep-29.0.csv`, and the analysis
+scripts `sweep.py`, `sweep1.py`, `regime.py`, `instrument.py` and `series.py`.
+The artifacts are not copied into the repository. Fable approved the review with
+no blockers; owner acceptance of the driving tradeoff remains separate.
+
+Pre-launch ideal-plant travel must stay below 3 cm (small solver residuals) and
+no greater than baseline; the car must subsequently move after the lead does.
 These tests do not establish vehicle stopping distance or road safety.

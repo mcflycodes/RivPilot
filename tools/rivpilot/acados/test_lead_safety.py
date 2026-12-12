@@ -636,12 +636,18 @@ def test_native_radar_fallback(scenario, enabled):
   stats = save(f'radar_fallback_{scenario}_{enabled}', runs)
   before, after = stats['BEFORE'], stats['AFTER']
   assert after['min_gap'] >= before['min_gap'] - .001
+  # Pin the measured minimum-TTC changes (seconds), including the reviewed
+  # -3.5 m/s² tradeoff. No arbitrary regression above a 2 s floor is allowed.
+  min_ttc_delta = {'short_gap_braking': -.030, 'short_gap_hard_braking': .165,
+                   'stopped_40mph': .034, 'optimistic_launch': .001}[scenario]
   if before['min_ttc'] is not None:
-    # TTC is instantaneous gap/closing speed, not stopping margin. Above the
-    # existing suite's 2 s bound, a tiny dip can accompany a larger final gap
-    # and lower peak braking; retain it in the report, never call it unchanged.
-    # Below that bound (severe braking), require strict non-regression.
-    assert after['min_ttc'] is None or after['min_ttc'] >= min(2., before['min_ttc']) - .001
+    assert after['min_ttc'] is None or after['min_ttc'] >= before['min_ttc'] + min_ttc_delta - .001
+  # Also bound same-timestamp loss while both histories are materially closing.
+  # The -3.5 case measured -0.148729 s; other cases showed no paired loss.
+  paired_ttc_delta = -.150 if scenario == 'short_gap_braking' else 0.
+  for b, a in zip(runs['BEFORE'], runs['AFTER'], strict=True):
+    if b['ttc'] is not None and a['ttc'] is not None and b['closing'] > .3 and a['closing'] > .3:
+      assert a['ttc'] >= b['ttc'] + paired_ttc_delta - .001
   assert after['min_gap'] > long_mpc.CRASH_DISTANCE
   assert not after['fcw']
   if scenario == 'optimistic_launch':
