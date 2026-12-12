@@ -7,6 +7,13 @@
     "(path:line). A new entry needs the repository owner's approval."
   ],
   "patch_tests": [
+    "tools/rivpilot/tests/test_drive_report.py::test_standstill_departure_and_stopping_drift",
+    "tools/rivpilot/tests/test_drive_report.py::test_speed_step_and_recovery_evidence[True]",
+    "tools/rivpilot/tests/test_drive_report.py::test_speed_step_and_recovery_evidence[False]",
+    "tools/rivpilot/tests/test_drive_report.py::test_alerts_count_sound_transitions_and_visual_selections",
+    "tools/rivpilot/tests/test_drive_report.py::test_stop_from_forty_and_recovery_lookback",
+    "tools/rivpilot/tests/test_drive_report.py::test_lane_changes_completion_and_abort_reasons",
+    "tools/rivpilot/tests/test_drive_report.py::test_summary_uses_qlogs_and_does_not_bridge_missing_segments",
     "tools/rivpilot/tests/test_sla_review_r1.py::test_sla_source_drives_guard_limit_evidence",
     "tools/rivpilot/tests/test_sla_alerts.py::test_sla_prompts_are_visual_only[active]",
     "tools/rivpilot/tests/test_sla_alerts.py::test_sla_prompts_are_visual_only[changed]",
