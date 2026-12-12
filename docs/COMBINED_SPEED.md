@@ -817,7 +817,7 @@ Every frame reuses SpeedGuard's explanations and the arbiter's stop/lead
 classification. Engagement, healthy model/plan/radar/MPC inputs, no driver override,
 no forced deceleration, no lead constraint, no binding curve/map cap and no
 credible/developing stop are required. The model's raw acceleration and candidate
-must both be nonnegative, and `shouldStop` must be false. Existing hold, turn grip,
+must both be nonnegative, and `shouldStop` must be false. Non-finite acceleration or turn-grip inputs also prevent recovery. Existing hold, turn grip,
 limit-transition and saturation explanations also block recovery.
 
 Only the model acceleration candidate can rise: it is bounded by cruise,

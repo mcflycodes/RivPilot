@@ -240,11 +240,12 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       base_is_curve_cap=self.source in CAP_SOURCES, base_is_limit_cap=self.source == TargetSource.speedLimitAssist,
       curve_offset=curve_offset, turn_accel_limit=turn_limit, hold_stop=self.hold_stop, standstill=cs.standstill,
       inputs_healthy=(inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
-                      and all(service_ok(sm, name) for name in ('carControl', 'carState', 'controlsState', 'selfdriveState'))),
+                      and all(service_ok(sm, name) for name in ('carControl', 'carState', 'controlsState', 'selfdriveState', 'vehicleParameters'))),
       gas_pressed=cs.gasPressed, brake_pressed=cs.brakePressed,
       override=override, force_decel=sm['controlsState'].forceDecel)
     threshold = speed_guard.RESOLVED_V if recovering else SPEED_RECOVERY_DEFICIT
-    if (not guard_inputs.long_active or not all(math.isfinite(v) for v in (target, cs.vEgo, model_accel, curve_offset, previous))
+    if (not guard_inputs.long_active
+        or not all(math.isfinite(v) for v in (target, cs.vEgo, cs.aEgo, model_accel, curve_offset, previous, turn_limit, self.a_cruise))
         or target - cs.vEgo <= threshold or inputs.model_should_stop or inputs.model_accel < 0. or model_accel < 0.
         or self.speed_guard._reasons(guard_inputs, progress=False)):
       return model_accel

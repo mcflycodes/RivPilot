@@ -58,6 +58,7 @@ def test_episode_three_recovers_with_cruise_limits(monkeypatch):
 
 @pytest.mark.parametrize('block', ['developing', 'lead', 'curve', 'map', 'vision', 'shouldStop', 'brake', 'gas',
                                   'override', 'missingIntent', 'invalidIntent', 'notEnabled', 'unhealthy',
+                                  'turnNonfinite', 'egoAccelNonfinite', 'vehicleInvalid',
                                   'radar', 'solver', 'fcw', 'curveOffset', 'forceDecel', 'disengaged', 'disabled', 'modelBrake'])
 def test_constraints_revoke_recovery_in_same_cycle(monkeypatch, block):
   p, sm = setup(monkeypatch)
@@ -86,6 +87,12 @@ def test_constraints_revoke_recovery_in_same_cycle(monkeypatch, block):
     sm['selfdriveState'].enabled = False
   elif block == 'unhealthy':
     sm.valid['modelV2'] = False
+  elif block == 'turnNonfinite':
+    sm['carState'].steeringAngleDeg = float('nan')
+  elif block == 'egoAccelNonfinite':
+    sm['carState'].aEgo = float('nan')
+  elif block == 'vehicleInvalid':
+    sm.valid['vehicleParameters'] = False
   elif block == 'radar':
     sm.valid['radarState'] = False
   elif block == 'solver':
