@@ -143,10 +143,12 @@ def step(rows: list[Sample], before: float, onset: Sample, tracking: bool) -> di
   assert target is not None
   increasing = target > before
   reached = next((r for r in rows if abs(r.speed - target) <= MPH), None) if tracking else None
+  shortfalls = [max(0., ((target - r.speed) if increasing else (r.speed - target)) / MPH)
+                for r in rows] if tracking and reached is None else []
   transient_end = reached.t if reached is not None else rows[-1].t
   transient = [r for r in rows if r.t <= transient_end]
   dt_by_limiter: dict[str, float] = {}
-  for left, right in pairwise(transient):
+  for left, right in pairwise(rows):
     if left.limiter:
       dt_by_limiter[left.limiter] = dt_by_limiter.get(left.limiter, 0.) + right.t - left.t
   limiter = max(dt_by_limiter, key=lambda k: dt_by_limiter[k]) if dt_by_limiter else first.limiter
@@ -160,6 +162,9 @@ def step(rows: list[Sample], before: float, onset: Sample, tracking: bool) -> di
   recovery, source = recovery_status(transient)
   return {"t": first.t, "onset_t": onset.t, "from_mph": before / MPH, "to_mph": target / MPH,
           "grade": "graded" if tracking else "not graded (not tracking)",
+          "target_reached": reached is not None if tracking else None,
+          "final_shortfall_mph": shortfalls[-1] if shortfalls else None,
+          "largest_shortfall_mph": max(shortfalls, default=None),
           "time_to_within_1_mph_s": reached.t - first.t if reached is not None else None,
           "time_from_burst_start_to_within_1_mph_s": reached.t - onset.t if reached is not None else None,
           "observation_seconds": rows[-1].t - first.t,
@@ -244,12 +249,15 @@ def stops(rows: list[Sample]) -> list[dict]:
     lookback = rows[bisect_left(times, rows[start].t - 10., hi=start):start]
     recovering, source = recovery_status(lookback)
     decel = max((-r.accel for r in window if r.accel is not None), default=None)
-    if any(r.brake for r in window):
+    control_states = {r.longitudinal for r in rows[min(start, fast):end + 1]}
+    if control_states == {False}:
+      outcome = "not engaged"
+    elif any(r.brake for r in window):
       outcome = "driver braked"
-    elif any(r.longitudinal is False for r in window):
+    elif False in control_states:
       outcome = "disengaged"
     else:
-      outcome = "under control" if all(r.longitudinal is True for r in window) else "unavailable"
+      outcome = "under control" if control_states == {True} else "unavailable"
     results.append({"t": rows[end].t, "crossing_40_t": rows[fast].t, "near_stop_t": rows[near_stop].t,
                     "braking_t": rows[start].t, "outcome": outcome, "min_speed_mph": rows[end].speed / MPH,
                     "peak_decel_mps2": max(0., decel) if decel is not None else None, "model_braking_t": model_t,
@@ -470,7 +478,7 @@ def analyze(drive: Drive) -> dict:
     "speed_tracking": steps,
     "alerts": {"audible_total": drive.audible.total() if drive.alert_samples else None, "audible_per_hour": per_hour(drive.audible.total()),
                "emulated_chime_total": drive.emulated.total() if drive.alert_samples else None, "emulated_chimes_per_hour": per_hour(drive.emulated.total()),
-               "observed_seconds": drive.alert_seconds, "state_observed": drive.alert_samples > 0,
+               "soundd_rule": drive.soundd_rule, "observed_seconds": drive.alert_seconds, "state_observed": drive.alert_samples > 0,
                "audible": counts(drive.audible), "emulated_chimes": counts(drive.emulated),
                "visual_only": {name: drive.visual[name] for name in VISUAL_ALERTS} if drive.alert_samples else None},
     "stops": events,

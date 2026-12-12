@@ -92,9 +92,18 @@ def render_markdown(report: dict) -> str:
   lines += ["## Speed tracking", "",
             "A burst spans up to two seconds. Grading requires two seconds of tracking at the old target.", ""]
   lines += coverage_line(report, "speed_tracking")
-  lines += table(report["speed_tracking"], (*WHEN, ("From (mph)", "from_mph"), ("To (mph)", "to_mph"),
+  speed_rows = []
+  for row in report["speed_tracking"]:
+    if row["target_reached"] is False:
+      from_final = row["observation_seconds"]
+      from_burst = from_final + row["route_seconds"] - row["onset_route_seconds"]
+      row = {**row, "time_to_within_1_mph_s": f"not reached in {from_final:.2f} s",
+             "time_from_burst_start_to_within_1_mph_s": f"not reached in {from_burst:.2f} s"}
+    speed_rows.append(row)
+  lines += table(speed_rows, (*WHEN, ("From (mph)", "from_mph"), ("To (mph)", "to_mph"),
                  ("Grade", "grade"), ("From final change (s)", "time_to_within_1_mph_s"),
                  ("From burst start (s)", "time_from_burst_start_to_within_1_mph_s"), ("Observed (s)", "observation_seconds"),
+                 ("Final shortfall (mph)", "final_shortfall_mph"), ("Largest shortfall (mph)", "largest_shortfall_mph"),
                  ("Dominant limiter", "limiter"), ("Recovery active", "recovery_active"), ("Recovery evidence", "recovery_source"),
                  ("Combined Speed", "combined_speed_states"), ("Steady error (mph)", "steady_state_error_mph"),
                  ("Steady error grade", "steady_state_grade"), ("vEgo overshoot (mph)", "overshoot_v_ego_mph"),
@@ -105,7 +114,7 @@ def render_markdown(report: dict) -> str:
   lines += ["## Alerts", ""]
   lines += coverage_line(report, "alerts")
   if alerts["state_observed"]:
-    lines += [f"{alerts['observed_seconds'] / 60.:.2f} observed min", ""]
+    lines += [f"{alerts['observed_seconds'] / 60.:.2f} observed min · Soundd rule · {alerts['soundd_rule']}", ""]
     columns = (("Alert type", "alert_type"), ("Sound", "sound"), ("Count", "count"), ("Per hour", "per_hour"))
     lines += [f"Sound transitions · {alerts['audible_total']} ({display(alerts['audible_per_hour'])}/h)", ""]
     lines += table(alerts["audible"], columns)

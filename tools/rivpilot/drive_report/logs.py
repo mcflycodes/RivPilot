@@ -7,7 +7,7 @@ from math import isfinite
 from pathlib import Path
 import re
 
-from tools.rivpilot.drive_report.sounds import SoundReplay
+from tools.rivpilot.drive_report.sounds import UNKNOWN_RULE, SoundReplay, sound_rule
 
 MPH = 0.44704
 MAX_GAP = 2.0
@@ -69,6 +69,7 @@ class Drive:
   emulated: Counter[tuple[str, str]] = field(default_factory=Counter)
   frames: Counter[str] = field(default_factory=Counter)
   recorded_commit: str | None = None
+  soundd_rule: str = UNKNOWN_RULE
   visual: Counter[str] = field(default_factory=Counter)
 
 
@@ -178,7 +179,6 @@ def planner_sample(row: Sample, plan, base_plan) -> None:
   lead = winner in ("leadGuard", "leadBrake") or (source in ("lead0", "lead1") and winner in (None, "mpc"))
   if lead:
     row.lead_present = True
-  active_cap = row.cap or ("curve cap" if winner == "curve" else None)
   if published:
     row.recovery = bool(final.recovering)
     row.recovery_source = "published"
@@ -186,22 +186,27 @@ def planner_sample(row: Sample, plan, base_plan) -> None:
     # Older logs: look for positive planner lift over a nonbraking model, on a clear
     # road with a speed deficit. A lift is evidence only, not proof of recovery.
     row.recovery_source = "inferred"
-    row.recovery = (row.target is not None and row.target - row.speed > MPH and not active_cap
+    row.recovery = (row.target is not None and row.target - row.speed > MPH and not row.cap
                     and not lead and (base_plan is None or not base_plan.hasLead)
                     and row.model_accel >= -0.02 and plan.aTarget > max(0., row.model_accel) + 0.05)
-  if lead:
+  if published:
+    if lead:
+      row.limiter = "lead"
+    elif winner == "cruise":
+      row.limiter = row.cap or "cruise"
+    elif winner != "none":
+      row.limiter = winner
+  elif lead:
     row.limiter = "lead"
   elif row.recovery:
     row.limiter = "recovery"
-  elif active_cap:
-    row.limiter = active_cap
-  elif winner == "model" or (winner == "none" and row.model_accel is not None
-                              and enum_name(final.modelAuthority) != "cruise"):
+  elif row.cap:
+    row.limiter = row.cap
+  elif row.model_accel is not None and not plan.modelSpeedOff:
     row.limiter = "model"
-  elif not published and row.model_accel is not None and not plan.modelSpeedOff:
-    row.limiter = "model"
-  elif published or source == "cruise":
+  elif source == "cruise":
     row.limiter = "cruise"
+
 
 
 def lane_alert_reasons(*sources) -> frozenset[str]:
@@ -322,6 +327,7 @@ def read_drive(segments: Iterable[tuple[int, Iterable]]) -> Drive:
     name = event.which()
     if name == "initData" and drive.recorded_commit is None:
       drive.recorded_commit = str(event.initData.gitCommit) or None
+      drive.soundd_rule = alerts.soundd.rule = sound_rule(drive.recorded_commit)
     if name not in TOPICS:
       continue
     if last_t is not None and (t < last_t or t - last_t > MAX_GAP):

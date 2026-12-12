@@ -90,7 +90,8 @@ def test_speed_step_and_recovery_evidence(tmp_path, published):
   assert step["combined_speed_states"] == (["model"] if published else [])
   assert step["recovery_active"] is True
   assert step["recovery_source"] == ("published" if published else "inferred")
-  assert step["limiter"] == "recovery"
+  assert step["limiter"] == "model"
+  assert ("recovery" in step["limiter_seconds"]) is not published
   assert step["steady_state_error_mph"] == pytest.approx(1., abs=1e-5)
   assert step["overshoot_v_ego_mph"] == pytest.approx(1., abs=1e-5)
   assert step["overshoot_cluster_mph"] == pytest.approx(2., abs=1e-5)
@@ -295,3 +296,63 @@ def test_missing_service_coverage_is_visible_in_both_formats(tmp_path):
   assert "Required telemetry unavailable." in markdown
   assert "selfdriveState 0" in markdown
   assert "wheel touch 0" in markdown
+
+
+def test_published_limiter_follows_dominant_winner(tmp_path):
+  events = []
+  for i in range(30):
+    t = i / 2.
+    target = 46. if i < 6 else 52. if i < 16 else 48.
+    speed = 46. if i < 8 else 52. if i < 18 else 48.
+    winner = "model" if 8 <= i < 15 else "cruise"
+    events += [control(t), planner(t, target, winner == "model", winner=winner, source="speedLimitAssist"), car(t, speed * MPH)]
+  model_step, cruise_step = report(tmp_path, events)["speed_tracking"]
+  assert model_step["limiter"] == "model"
+  assert model_step["limiter_seconds"]["model"] > model_step["limiter_seconds"]["speed limit cap"]
+  assert cruise_step["limiter"] == "speed limit cap"
+
+
+def test_unreached_graded_step_reports_both_shortfalls(tmp_path):
+  events = []
+  for i in range(14):
+    t = i / 2.
+    target = 46. if i < 6 else 52.
+    speed = 46. if i <= 6 else 38. if i == 9 else 43.
+    events += [control(t), planner(t, target, False), car(t, speed * MPH)]
+  result = report(tmp_path, events)
+  step, = result["speed_tracking"]
+  assert step["grade"] == "graded"
+  assert step["target_reached"] is False
+  assert step["final_shortfall_mph"] == pytest.approx(9., abs=1e-5)
+  assert step["largest_shortfall_mph"] == pytest.approx(14., abs=1e-5)
+  row = next(line for line in render_markdown(result).splitlines() if "not reached in" in line)
+  assert "not reached in 3.50 s" in row
+  assert "| 9 | 14 |" in row
+
+
+def test_stop_without_longitudinal_control_is_not_engaged(tmp_path):
+  events = []
+  for i in range(25):
+    t = i / 10.
+    speed = max(0., 43. - 2. * i)
+    events += [control(t, False), car(t, speed * MPH, aEgo=-1., brakePressed=True)]
+  stop, = report(tmp_path, events)["stops"]
+  assert stop["outcome"] == "not engaged"
+
+
+@pytest.mark.parametrize(("commit", "rule", "accepted"), [
+  ("a5bd40ac95a06310b3e3e4eac4618b71ee55e861", "guard episodes", "speedBelowTarget/warning"),
+  ("b86e390e396937d20e9c6850d4225b9601cf3d03", "road-edge episodes", "laneChangeRoadEdge/warning"),
+])
+def test_recorded_commit_selects_soundd_rule(tmp_path, commit, rule, accepted):
+  events = [message(0., "initData", gitCommit=commit), car(0., 20.)]
+  for i, kind in enumerate(("speedBelowTarget", "speedBelowTarget", "laneChangeRoadEdge", "laneChangeRoadEdge"), start=1):
+    events.append(message(i * .2, "selfdriveState", alertType=f"{kind}/warning/episode/{i}", alertSound="prompt", alertSize="small"))
+  result = report(tmp_path, events)
+  alerts = result["alerts"]
+  assert alerts["soundd_rule"] == rule
+  assert alerts["audible_total"] == 1
+  assert alerts["emulated_chime_total"] == (2 if rule == "guard episodes" else 3)
+  selected = {a["alert_type"]: a["count"] for a in alerts["emulated_chimes"]}
+  assert selected[accepted] == 2
+  assert rule in render_markdown(result)

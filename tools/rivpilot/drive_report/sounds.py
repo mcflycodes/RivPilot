@@ -11,10 +11,32 @@ DURATION = {raw: frames / 48000 for raw, frames in {
 }.items()}
 LOOPING = {4, 5, 7, 8, 11}
 PROMPT = 6
+GUARD_RULE = "guard episodes"
+ROAD_EDGE_RULE = "road-edge episodes"
+UNKNOWN_RULE = "observed episode families (unknown commit)"
+# Published build commits and their corresponding source commits.
+GUARD_COMMITS = {
+  "c3effbb95b52a7a335da659e4383f458b5ea9476", "c6b6d1153ae33ab8e11ee05cbe903822d60b66a9",  # Build 4
+  "a5bd40ac95a06310b3e3e4eac4618b71ee55e861", "3062ce1e0ef2d00f9f67e00f23db76b2d9ef036e",  # Build 5
+  "622e8eaf319241f07a9ac1b86e10f78fce3797f3", "9c294d727d87f9d8b76fc62c3c63ef5ca21f7426",  # Build 6
+}
+ROAD_EDGE_COMMITS = {
+  "b86e390e396937d20e9c6850d4225b9601cf3d03", "d2a0f0df53b701988213022266611779342699a0",  # Build 7
+  "ea5f8691bf27da0c95d411f09cd9b2c1b8bfdb50",  # Quiet-alert change
+}
+
+
+def sound_rule(commit: str | None) -> str:
+  if commit in GUARD_COMMITS:
+    return GUARD_RULE
+  if commit in ROAD_EDGE_COMMITS:
+    return ROAD_EDGE_RULE
+  return UNKNOWN_RULE
 
 
 @dataclass
 class SoundReplay:
+  rule: str = UNKNOWN_RULE
   current: int = 0
   started: float = 0.
   stop_at: float | None = None
@@ -30,10 +52,8 @@ class SoundReplay:
     if self.stop_at is not None and t >= self.stop_at:
       self.gap()
 
-    # Build 5 used the two guard families. The quiet-alert build instead emits
-    # road-edge episode IDs. The recorded alert type selects the applicable rule.
-    road_edge = selection.startswith(ROAD_EDGE_PREFIX)
-    guard = selection.startswith(GUARD_PREFIXES)
+    road_edge = self.rule != GUARD_RULE and selection.startswith(ROAD_EDGE_PREFIX)
+    guard = self.rule != ROAD_EDGE_RULE and selection.startswith(GUARD_PREFIXES)
     playing_edge = self.road_edge_playing and self.current == PROMPT
     if road_edge or guard:
       family = selection.partition("/")[0]

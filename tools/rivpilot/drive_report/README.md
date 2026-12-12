@@ -24,7 +24,11 @@ to show local clock times when the log contains a clock reference.
   `longitudinalPlanSP.vTarget` on older recordings. Changes within two seconds of
   the first change form a burst. A step is graded only after at least two seconds
   within two mph of the old target. Times to within one mph are reported from the
-  final target change and from the first change in the burst. Overshoot starts
+  final target change and from the first change in the burst. A graded step
+  that misses its target reports the observation time and the final and largest
+  directional shortfalls. The dominant limiter is weighted by elapsed time
+  across the step, using the published winner when available. A target cap
+  labels a cruise win. Overshoot starts
   after crossing the final target and uses samples while that target governs.
   Steady error is the median signed vEgo error in the latest five-second,
   steady-speed window with confirmed lead-free and non-stopping telemetry.
@@ -35,7 +39,9 @@ to show local clock times when the log contains a clock reference.
   nonbraking model during a clear-road speed deficit is labeled inferred.
 - The transition count records changes into a different nonzero `alertSound`.
   The separate emulated count replays soundd starts on observed states, using the
-  episode families emitted by the recorded build. A new episode can start the
+  recorded source or prebuilt commit to choose guard episodes for Builds 4–6
+  or road-edge episodes for Build 7. Unknown commits fall back to the observed
+  episode families. Both outputs identify the applied rule. A new episode can start the
   same sound. Re-showing a preempted episode does not replay it. This estimates
   starts from the log and has no access to actual audio-device playback or the
   sound daemon's polling phase. Rates use observed alert-state time. Visual-only
@@ -45,8 +51,9 @@ to show local clock times when the log contains a clock reference.
   threshold is 5 mph. The report records standstill below 0.3 m/s when present,
   or the minimum before a speed rebound of at least 2 mph or the end of coverage.
   A rebound resets the approach and requires reaching 40 mph again. The outcome
-  identifies driver braking, interrupted longitudinal control, or continuous
-  control. Recovery lookback uses the ten seconds before sustained braking began.
+  identifies continuous longitudinal control, interrupted control, driver
+  braking during an engaged approach, or an approach with no longitudinal
+  engagement. Recovery lookback uses the ten seconds before sustained braking began.
 - Lane-change rows distinguish cancellation before a start, abort after a start,
   confirmed completion, and incomplete evidence. Reasons report observed signal
   changes, torque, blockers, or gaps in evidence. A direct starting-to-off
