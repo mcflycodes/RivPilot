@@ -52,7 +52,7 @@ class Rig:
     self.p = LongitudinalPlanner(cp, structs.CarParamsSP(), init_v=speed)
     assert type(self.p.mpc) is LongitudinalMpc
     assert type(self.p.mpc.solver) is native.AcadosOcpSolverCython
-    self.services = ['carState', 'radarState', 'modelV2', 'controlsState', 'selfdriveState', 'vehicleParameters', 'selfdriveStateSP']
+    self.services = ['carControl', 'carState', 'radarState', 'modelV2', 'controlsState', 'selfdriveState', 'vehicleParameters', 'selfdriveStateSP']
     self.sm = messaging.SubMaster(self.services)
     self.source = {s: getattr(messaging.new_message(s), s) for s in self.services}
     self.source['carState'].vCruise = 65 * MPH * 3.6

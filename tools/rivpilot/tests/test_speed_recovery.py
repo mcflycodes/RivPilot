@@ -33,7 +33,8 @@ def setup(monkeypatch, enabled=True):
 
 
 def step(p, sm):
-  p.mpc.source = Source.cruise
+  # The native solver names lead0 even for its distant placeholder with no track.
+  p.mpc.source = Source.lead0
   p.update(sm)
   return float(p.output_a_target)
 
@@ -56,7 +57,8 @@ def test_episode_three_recovers_with_cruise_limits(monkeypatch):
 
 
 @pytest.mark.parametrize('block', ['developing', 'lead', 'curve', 'map', 'vision', 'shouldStop', 'brake', 'gas',
-                                  'override', 'unhealthy', 'radar', 'solver', 'fcw', 'curveOffset', 'forceDecel', 'disengaged', 'disabled', 'modelBrake'])
+                                  'override', 'missingIntent', 'invalidIntent', 'notEnabled', 'unhealthy',
+                                  'radar', 'solver', 'fcw', 'curveOffset', 'forceDecel', 'disengaged', 'disabled', 'modelBrake'])
 def test_constraints_revoke_recovery_in_same_cycle(monkeypatch, block):
   p, sm = setup(monkeypatch)
   for _ in range(30):
@@ -76,6 +78,12 @@ def test_constraints_revoke_recovery_in_same_cycle(monkeypatch, block):
     setattr(sm['carState'], block + 'Pressed', True)
   elif block == 'override':
     sm['carControl'].cruiseControl.override = True
+  elif block == 'missingIntent':
+    del sm.data['carControl']
+  elif block == 'invalidIntent':
+    sm.valid['carControl'] = False
+  elif block == 'notEnabled':
+    sm['selfdriveState'].enabled = False
   elif block == 'unhealthy':
     sm.valid['modelV2'] = False
   elif block == 'radar':

@@ -221,21 +221,27 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     if (self.combined_speed.enabled or not self.model_controls_speed
         or not getattr(self, 'speed_recovery_enabled', False)):
       return model_accel
+    try:
+      override = bool(sm['carControl'].cruiseControl.override)
+    except KeyError:
+      return model_accel  # Missing driver intent cannot authorize recovery.
     cs = sm['carState']
     inputs = arbiter_inputs(sm, not reset_state, self.mpc.crash_cnt > 0, self.combined_speed.evidence,
                            self.model_valid, self.combined_mpc_valid, nonmodel_target=target)
     turn_limit = limit_accel_in_turns(cs.vEgo, cs.steeringAngleDeg - sm['vehicleParameters'].angleOffsetDeg, self.CP)
     guard_inputs = speed_guard.GuardInputs(
-      long_active=not reset_state and self.CP.openpilotLongitudinalControl,
+      long_active=not reset_state and self.CP.openpilotLongitudinalControl and sm['selfdriveState'].enabled,
       v_ego=cs.vEgo, a_ego=cs.aEgo, base_target=target, base_source=TARGET_SOURCE_NAMES.get(self.source, 'unknown'),
       a_final=model_accel, model_in=True, backing=arb_backing(inputs), combined_active=False,
-      mpc_lead=mpc_source in (LongitudinalPlanSource.lead0, LongitudinalPlanSource.lead1),
+      mpc_lead=(mpc_source in (LongitudinalPlanSource.lead0, LongitudinalPlanSource.lead1)
+                and any(getattr(sm['radarState'], name).present for name in ('leadOne', 'leadTwo'))),
       lead_guard=inputs.lead_reason or closing_lead(sm), lead_stopped_close=inputs.lead_stopped_close,
       base_is_curve_cap=self.source in CAP_SOURCES, base_is_limit_cap=self.source == TargetSource.speedLimitAssist,
       curve_offset=curve_offset, turn_accel_limit=turn_limit, hold_stop=self.hold_stop, standstill=cs.standstill,
-      inputs_healthy=inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid,
+      inputs_healthy=(inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
+                      and all(service_ok(sm, name) for name in ('carControl', 'carState', 'controlsState', 'selfdriveState'))),
       gas_pressed=cs.gasPressed, brake_pressed=cs.brakePressed,
-      override=bool(sm['carControl'].cruiseControl.override), force_decel=sm['controlsState'].forceDecel)
+      override=override, force_decel=sm['controlsState'].forceDecel)
     threshold = speed_guard.RESOLVED_V if recovering else speed_guard.DEFICIT_V
     if (not guard_inputs.long_active or not all(math.isfinite(v) for v in (target, cs.vEgo, model_accel, curve_offset, previous))
         or target - cs.vEgo <= threshold or inputs.model_should_stop or inputs.model_accel < 0. or model_accel < 0.
