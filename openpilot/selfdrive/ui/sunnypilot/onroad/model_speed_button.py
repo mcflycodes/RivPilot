@@ -25,54 +25,51 @@ REFUSED_LABEL = "NO MAP"
 UNKNOWN_MAP_LABEL = "MAP ?"
 
 
-def _combined_speed(sm):
-  """The planner's combined-speed decision, or None when the message lacks it (a field-limited, partial or older planner
-  message). The HUD reads it every frame, so nothing here may raise."""
-  try:
-    return sm['longitudinalPlanSP'].combinedSpeed
-  except Exception:
-    return None
-
-
-def _combined_field(combined, name: str, default=None):
-  try:
-    value = getattr(combined, name, default)
-  except Exception:
-    return default
-  return default if value is None else value
-
-
-def _combined_on(sm, received: bool, engaged: bool):
-  """combinedSpeed when the decision applies (received, engaged, combined speed control on), else None."""
-  if not received or not engaged:
-    return None
-  combined = _combined_speed(sm)
-  return combined if combined is not None and _combined_field(combined, 'enabled', False) else None
-
+# Each reader is self-contained (tests run them from the source one at a time). A partial, field-limited or older planner
+# message gives no decision rather than an exception: the HUD reads these every frame and must never raise onroad.
 
 def model_has_speed(sm, received: bool, engaged: bool) -> bool:
   """The planner's published decision: combined speed control is on and the model's request is in this frame."""
-  combined = _combined_on(sm, received, engaged)
-  return combined is not None and bool(_combined_field(combined, 'modelControls', False))
+  if not received or not engaged:
+    return False
+  try:
+    combined = sm['longitudinalPlanSP'].combinedSpeed
+    return bool(combined.enabled and combined.modelControls)
+  except Exception:
+    return False
 
 
 def model_refused(sm, received: bool, engaged: bool) -> bool:
   """The planner's published decision: the model asked to slow or stop and the map gate refused it."""
-  combined = _combined_on(sm, received, engaged)
-  return combined is not None and bool(_combined_field(combined, 'suppressed', False))
+  if not received or not engaged:
+    return False
+  try:
+    combined = sm['longitudinalPlanSP'].combinedSpeed
+    return bool(combined.enabled and combined.suppressed)
+  except Exception:
+    return False
 
 
 def model_map_warning(sm, received: bool, engaged: bool) -> bool:
   """Strict model stop without map confirmation; ordinary slowdowns are not map warnings."""
-  combined = _combined_on(sm, received, engaged)
-  return (combined is not None and bool(_combined_field(combined, 'modelControls', False)) and
-          _combined_field(combined, 'reason') == 'unmappedStop')
+  if not received or not engaged:
+    return False
+  try:
+    combined = sm['longitudinalPlanSP'].combinedSpeed
+    return bool(combined.enabled and combined.modelControls and combined.reason == 'unmappedStop')
+  except Exception:
+    return False
 
 
 def model_map_unknown(sm, received: bool, engaged: bool) -> bool:
   """Show missing/expired/uncovered map evidence even without a model stop request."""
-  combined = _combined_on(sm, received, engaged)
-  return combined is not None and _combined_field(combined, 'mapEvidence') == 'unknown'
+  if not received or not engaged:
+    return False
+  try:
+    combined = sm['longitudinalPlanSP'].combinedSpeed
+    return bool(combined.enabled and combined.mapEvidence == 'unknown')
+  except Exception:
+    return False
 
 
 # a tap is ignored below these, so switching the model out can never set the car off from a stop

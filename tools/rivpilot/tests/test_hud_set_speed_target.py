@@ -415,12 +415,12 @@ def test_the_hud_draws_the_compact_text_through_fit_text():
 MICI_SP = 'openpilot/selfdrive/ui/sunnypilot/mici/onroad/hud_renderer.py'
 MICI = 'openpilot/selfdrive/ui/mici/onroad/hud_renderer.py'
 MODEL_SPEED = 'openpilot/selfdrive/ui/sunnypilot/onroad/model_speed_button.py'
-MODEL_FUNCTIONS = ('_combined_speed', '_combined_field', '_combined_on', 'model_has_speed', 'model_refused', 'model_map_warning',
-                   'model_map_unknown')
+MODEL_FUNCTIONS = ('model_has_speed', 'model_refused', 'model_map_warning', 'model_map_unknown')
 
 
 def model_functions():
-  """model_speed_button.py's planner readers, run from its source (the module needs raylib and the UI state)."""
+  """model_speed_button.py's planner readers, run from its source (the module needs raylib and the UI state); each is
+  self-contained, as the combined-speed tests also run them one at a time."""
   tree = ast.parse((ROOT / MODEL_SPEED).read_text())
   body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in MODEL_FUNCTIONS]
   assert {n.name for n in body} == set(MODEL_FUNCTIONS)
