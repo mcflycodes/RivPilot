@@ -2040,6 +2040,7 @@
     "openpilot/selfdrive/controls/tests/test_longcontrol.py": 2,
     "openpilot/selfdrive/controls/tests/test_torqued_lat_accel_offset.py": 2,
     "openpilot/selfdrive/monitoring/test_monitoring.py": 20,
+    "openpilot/sunnypilot/modeld_v2/tests/test_action_curvature_floor.py": 30,
     "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/tests/test_speed_limit_assist.py": 25,
     "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/tests/test_speed_limit_resolver.py": 24,
     "openpilot/sunnypilot/selfdrive/controls/lib/tests/test_auto_lane_change.py": 55,
