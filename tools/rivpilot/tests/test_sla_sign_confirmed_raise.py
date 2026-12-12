@@ -477,7 +477,8 @@ def test_toggle_off_mid_drive_drops_and_toggle_on_needs_a_new_agreement(rig):
   assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)
   assert not rig.planner.sign_raise.active and rig.planner.sign_raise.confirmed is None
   enable(rig, True)
-  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)  # the reading and the limit agree now
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)  # the first frame on is the producer identity's first sighting
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)  # the reading and the limit agree, under a continuous identity
 
 
 def fail_once(rig, monkeypatch):
@@ -600,8 +601,11 @@ def test_nothing_is_acquired_without_a_producer_identity(rig):
     else:
       state.rivianCameraSession = 0
     assert rig.targets(int(STEP / DT_MDL), v_ego_mph=70) == [60.] * int(STEP / DT_MDL), strip
-    assert not rig.planner.sign_raise.active and rig.planner.sign_raise.inhibit is None
+    assert not rig.planner.sign_raise.active and rig.planner.sign_raise.event == ''
     state.rivianCameraFaultCount, state.rivianCameraSession = saved
+    assert rig.targets(5, v_ego_mph=70) == [60.] * 5, strip  # the identity's return re-establishes nothing
+    lapse(rig)
+    camera(rig, 65)
     assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED), strip  # the identity's first appearance with nothing held is fine
     camera(rig, 75)  # a disagreeing reading drops the hold cleanly for the next round
     rig.drive(DT_MDL, 70)
@@ -633,6 +637,7 @@ def test_a_session_change_with_nothing_held_is_a_first_sighting(rig):
   rig.sm['carStateSP'].rivianCameraSession = 5
   rig.drive(DT_MDL, 70)
   assert rig.planner.sign_raise.event == '' and rig.planner.sign_raise.health == (5, 0)
+  lapse(rig)  # evidence under the new identity
   camera(rig, 65)
   assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)
 
@@ -645,6 +650,104 @@ def test_the_generation_wraps_with_the_session_unchanged(rig):
   assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)
   state.rivianCameraFaultCount = 0  # the UInt32 wrapped
   assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60) and rig.planner.sign_raise.event == 'cancel:fault'
+
+
+# G1: re-arm evidence is validated before it counts.
+
+def test_a_lapse_without_a_producer_identity_is_no_evidence(rig):
+  """G1 (a) repro: confirmed 65/selection 60 -> 74.75; 'none' and the generation disappear -> 60; 2.5 s of 'none' with no
+  identity; identity plus 65 return -> must not confirm."""
+  raise_now(rig)
+  state = rig.sm['carStateSP']
+  camera(rig, 0)
+  del state.rivianCameraFaultCount
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60) and rig.planner.sign_raise.event == 'cancel:health'
+  assert rig.targets(int(LAPSE / DT_MDL), v_ego_mph=70) == [60.] * int(LAPSE / DT_MDL)
+  assert rig.planner.sign_raise.none_since is None  # nothing accumulated without an identity
+  state.rivianCameraFaultCount = 0
+  camera(rig, 65)
+  assert rig.targets(20, v_ego_mph=70) == [60.] * 20  # the 65 under a returned identity: still inhibited
+  assert rig.planner.sign_raise.inhibit == 0.  # "none" was present at the cancel: only a validated lapse re-arms
+  lapse(rig)
+  camera(rig, 65)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)  # a validated lapse under a continuous identity
+
+
+def test_a_gap_inside_a_lapse_resets_it_and_keeps_the_inhibition(rig):
+  """G1 (b) repro: Resume -> 60; one 'none' frame; the clock advances 3 s; the same 65 returns: the gap frame is 60 and
+  so is the next frame (the inhibition survives the gap)."""
+  raise_now(rig)
+  assert press(rig, Button.resumeCruise) == pytest.approx(60)
+  camera(rig, 0)
+  rig.drive(DT_MDL, 70)
+  skip_time(rig, 3.0)
+  camera(rig, 65)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)  # the gap frame
+  assert rig.planner.sign_raise.inhibit == pytest.approx(65 * MPH) and rig.planner.sign_raise.event != 'rearm'
+  assert rig.targets(20, v_ego_mph=70) == [60.] * 20  # and the frames after it
+  camera(rig, 0)
+  rig.drive(LAPSE / 2, 70)
+  skip_time(rig, 1.0)  # a gap in the middle of a lapse resets what was accumulated
+  rig.drive(LAPSE / 2 + DT_MDL, 70)
+  camera(rig, 65)
+  assert rig.targets(5, v_ego_mph=70) == [60.] * 5
+  lapse(rig)
+  camera(rig, 65)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)
+
+
+@pytest.mark.parametrize('how', ['fault', 'generation', 'session', 'gap', 'no_identity'])
+def test_a_different_reading_re_arms_only_with_sound_provenance(rig, how):
+  raise_now(rig)
+  assert press(rig, Button.resumeCruise) == pytest.approx(60)
+  state = rig.sm['carStateSP']
+  camera(rig, 75)  # a different valid reading, which disagrees with the 65 map
+  if how == 'fault':
+    camera(rig, 75, fault=True)
+  elif how == 'generation':
+    state.rivianCameraFaultCount += 1
+  elif how == 'session':
+    state.rivianCameraSession += 1
+  elif how == 'gap':
+    skip_time(rig, 1.0)
+  else:
+    state.rivianCameraSession = 0
+  rig.drive(DT_MDL, 70)
+  assert rig.planner.sign_raise.event != 'rearm' and rig.planner.sign_raise.inhibit == pytest.approx(65 * MPH)
+  if how == 'no_identity':
+    state.rivianCameraSession = 1
+    camera(rig, 0)
+    rig.drive(DT_MDL, 70)  # the identity's first sighting is not yet continuous
+    assert rig.planner.sign_raise.inhibit == pytest.approx(65 * MPH)
+  camera(rig, 75)
+  rig.drive(DT_MDL, 70)  # the frame after: provenance is continuous again
+  assert rig.planner.sign_raise.event == 'rearm' and rig.planner.sign_raise.inhibit is None
+  rig.sm['liveMapDataSP'].speedLimit = 75 * MPH
+  assert rig.drive(STEP, 70)[1] == pytest.approx(85)
+
+
+def test_a_lapse_with_a_fault_or_identity_change_in_it_restarts(rig):
+  raise_now(rig)
+  assert press(rig, Button.resumeCruise) == pytest.approx(60)
+  state = rig.sm['carStateSP']
+  for disturb in ('fault', 'generation', 'session'):
+    camera(rig, 0)
+    rig.drive(LAPSE / 2, 70)
+    if disturb == 'fault':
+      camera(rig, 0, fault=True)
+      rig.drive(DT_MDL, 70)
+      camera(rig, 0)
+    elif disturb == 'generation':
+      state.rivianCameraFaultCount += 1
+    else:
+      state.rivianCameraSession += 1
+    rig.drive(LAPSE / 2 + DT_MDL, 70)
+    camera(rig, 65)
+    assert rig.targets(5, v_ego_mph=70) == [60.] * 5, disturb
+    assert rig.planner.sign_raise.inhibit == pytest.approx(65 * MPH), disturb
+  lapse(rig)
+  camera(rig, 65)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)
 
 
 # F2: the measured speed must be live (alive, valid, fresh, finite) before an agreement is acquired or continued.

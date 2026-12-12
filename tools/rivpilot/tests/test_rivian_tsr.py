@@ -231,10 +231,13 @@ def test_fault_generation_survives_a_batch_a_timeout_and_a_reset():
   assert output.rivianCameraFaultCount == base + 5 and not output.rivianCameraFault and output.rivianCameraSession == observer.session
 
 
-def test_the_producer_session_identifies_the_observer_object():
+def test_the_producer_session_identifies_the_observer_object(monkeypatch):
   """Round 3 (F1): a non-zero session drawn once per observer, kept across resets, different for a replacement."""
+  from openpilot.sunnypilot.selfdrive.car import rivian_tsr
+  draws = iter([7, 0xFFFFFFFF])
+  monkeypatch.setattr(rivian_tsr.random, 'randrange', lambda low, high: (lambda value: value if low <= value < high else 1 / 0)(next(draws)))
   first, second = RivianTSR(), RivianTSR()
-  assert 0 < first.session < (1 << 32) and 0 < second.session < (1 << 32) and first.session != second.session
+  assert (first.session, second.session) == (7, 0xFFFFFFFF)  # drawn in [1, 2^32): never 0
   session = first.session
   first.reset()
   first.update(frames(counter=15), 1.)

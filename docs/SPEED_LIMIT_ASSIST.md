@@ -297,7 +297,9 @@ The target drops back to `min(selection, limit + offset, ceiling)` at once when:
   producer identity (no fields, or session 0 as on a message written before the fields
   existed) drops it with the reading inhibited, and the identity's return re-establishes
   nothing; with nothing held, an identity's first appearance is just that. Nothing is
-  acquired without a producer identity;
+  acquired without a producer identity continuous from the previous frame, and what the
+  camera shows on a frame without identity, or after an unaccounted gap, is inhibited
+  like the reading at a driver action;
 - the camera reads a **different** valid value, higher or lower;
 - the map limit value changes (the raise returns when the camera reads the new value
   and the new limit has qualified, in either order);
@@ -315,7 +317,12 @@ The target drops back to `min(selection, limit + offset, ceiling)` at once when:
 After a driver action, a road change, the distance bound, a speed or gap drop, or a
 contained failure in the raise logic (which keeps every inhibition it had and inhibits
 the reading present, or anything short of a real lapse when the camera cannot be read),
-the camera reading present at that moment cannot confirm again: a raise then needs distinguishable new evidence, a
+the camera reading present at that moment cannot confirm again (evidence is validated
+before it counts: a lapse accumulates only over continuous frames with a live, sound
+camera, the same producer session and generation, and the elapsed time within the gap
+bound every frame, and a different reading re-arms only on such a frame; a missing
+identity, a session or generation change, a fault or an excessive gap resets the
+accumulated lapse and keeps the inhibition, held agreement or not): a raise then needs distinguishable new evidence, a
 valid reading **different** from that one, or a lapse to "none" of at least 2 s on a
 sound message followed by a valid reading. Faulted, invalid or dead camera intervals,
 however long, never re-arm. After a camera fault or a map-side drop the next agreement

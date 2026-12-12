@@ -25,13 +25,17 @@ frames is still seen, through the observer's fault generation (rivianCameraFault
 (rivianCameraSession): a changed generation of the same session is a fault; while an agreement is held, a
 changed session (a replacement observer, whose generation restarts) or missing producer identity drops it,
 with the reading inhibited, and the identity's return re-establishes nothing. Nothing is acquired without
-a producer identity.
+a producer identity continuous from the previous frame, and what the camera shows on a frame without
+identity, or after an unaccounted gap, is inhibited like the reading at a driver action.
 
 Re-arming after a driver action, a road change, the distance bound, a speed or gap drop, or a contained
 failure (which keeps every inhibition and inhibits the reading present) needs distinguishable new camera
-evidence: a valid reading DIFFERENT from the one present at the cancel, or a lapse to "none" of at least
+evidence, validated before it counts (a live, sound camera, the same producer session and generation, and
+the elapsed time within the gap bound on every frame of a lapse and on the frame of a different reading):
+a valid reading DIFFERENT from the one present at the cancel, or a lapse to "none" of at least
 NONE_REARM_SECONDS on a live, valid message followed by a valid reading. Invalid, faulted or dead camera
-intervals never re-arm. An empty or unknown road identity gives no hold: on an unnamed road the agreement
+intervals, a missing or changed producer identity and an excessive gap never re-arm and reset the lapse.
+An empty or unknown road identity gives no hold: on an unnamed road the agreement
 must be continuous, a valid agreeing reading on every frame.
 
 Road identity: this mapd exposes only the road name (liveMapDataSP.roadName, from the RoadName memory
@@ -211,17 +215,27 @@ class SignConfirmedRaise:
         # The same observer faulted since the previous update (it publishes faster than we read), or, while an
         # agreement is held, another observer took over: its generation says nothing about the one we were following.
         camera = FAULT
+    continuous = health is not None and health == self.health  # the same producer, no fault since the previous frame
     self.health = health
     elapsed = 0. if self.last_now is None else now - self.last_now
     self.last_now = now
     speed = measured_speed(sm, now)
     speed_sound = math.isfinite(speed)
     elapsed_sound = 0. <= elapsed <= MAX_UPDATE_GAP
-    if camera == NONE:
+    # Evidence for re-arming is validated before it is counted: a lapse accumulates only over continuous frames with a
+    # live, sound camera, the same producer session and generation, and the elapsed time within the gap bound every
+    # frame; a different valid reading re-arms only on such a frame. A missing identity, a session or generation change,
+    # a fault or an excessive gap resets the accumulated lapse and preserves the inhibition, held agreement or not.
+    sound = camera != FAULT and continuous and elapsed_sound
+    if not sound:
+      self.none_since = None
+      if self.inhibit is None and (health is None or not elapsed_sound):
+        # What is present with no producer identity, or after travel the planner did not account for, cannot be told
+        # from something stale: it is not evidence later either (a fault keeps its rule: a reading after it is fresh).
+        self.inhibit = camera if isinstance(camera, float) else 0.
+    elif camera == NONE:
       self.none_since = now if self.none_since is None else self.none_since
-    elif camera == FAULT:
-      self.none_since = None  # a faulted or dead interval never counts toward re-arming
-    if self.inhibit is not None and isinstance(camera, float):
+    if self.inhibit is not None and isinstance(camera, float) and sound:
       lapsed = self.none_since is not None and now - self.none_since >= NONE_REARM_SECONDS
       if (self.inhibit > 0. and not agrees(camera, self.inhibit)) or lapsed:
         self.inhibit = None  # distinguishable new evidence: a different reading, or a reading after a real lapse
@@ -265,7 +279,7 @@ class SignConfirmedRaise:
         elif self.distance > MAX_HOLD_DISTANCE and not (isinstance(camera, float) and agrees(camera, key[0])):
           self._cancel("distance", camera, inhibit=True)
       if (isinstance(camera, float) and agrees(camera, key[0]) and self.inhibit is None
-          and health is not None and speed_sound and elapsed_sound):
+          and continuous and speed_sound and elapsed_sound):
         self.event = "confirm" if self.confirmed is None else "hold"
         self.confirmed, self.distance = key, 0.
       elif self.confirmed is not None:
