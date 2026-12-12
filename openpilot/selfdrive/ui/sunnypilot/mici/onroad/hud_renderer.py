@@ -74,11 +74,12 @@ class HudRendererSP(HudRenderer):
     display = sla_target_display(ui_state.sm, received, self._engaged, ui_state.is_metric)
     self._sla_limit_label = None
     if display is not None:
-      target, self._sla_limit_label, stale = display
-      self.set_speed = target * CV.MS_TO_KPH
+      target, self._sla_limit_label, stale, confirmed_limit = display
+      # SIGN: the sign-confirmed map limit is the adopted set speed (the target stays limit plus offset)
+      self.set_speed = (confirmed_limit if confirmed_limit > 0. else target) * CV.MS_TO_KPH
       self.is_cruise_set = True
       if self.set_speed_label is None:
-        self.set_speed_label = "HELD" if stale else "TARGET"
+        self.set_speed_label = "HELD" if stale else ("SIGN" if confirmed_limit > 0. else "TARGET")
       self._set_speed_changed_time = rl.get_time() - 0.001
 
     sp_engaged = ui_state.engaged

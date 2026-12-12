@@ -92,6 +92,14 @@ class SpeedLimitSettingsLayout(Widget):
       param="SpeedLimitAssistLossChime",
     )
 
+    self._sign_confirmed_raise = toggle_item_sp(
+      title=lambda: tr("Sign-Confirmed Raise"),
+      description=lambda: tr("Assist may exceed your set speed, up to the limit plus offset, only while the map limit and a fresh " +
+                             "camera sign read exactly the same value. Back to your set speed on any disagreement, a missing or " +
+                             "stale reading, a limit change, Resume or disengagement. Change while parked."),
+      param="SpeedLimitSignConfirmedRaise",
+    )
+
     items = [
       self._speed_limit_mode,
       LineSeparatorSP(40),
@@ -100,6 +108,7 @@ class SpeedLimitSettingsLayout(Widget):
       self._speed_limit_offset_type,
       self._speed_limit_value_offset,
       self._loss_chime,
+      self._sign_confirmed_raise,
     ]
     return items
 

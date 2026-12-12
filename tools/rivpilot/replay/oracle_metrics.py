@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import csv
 import functools
+from collections import Counter
 import json
 import math
 import time
@@ -497,6 +498,31 @@ def tracking(rows: list[dict], contexts: list[dict], run: dict | None = None) ->
   else:
     out["status"], out["status_reason"] = PASS, f"within +/-{TRACK_BAND_MPH} mph on {out['within_band_fraction']} of {out['seconds']} s"
   return out
+
+
+def sign_raise_summary(rows: list[dict]) -> dict:
+  """The build-6 sign-confirmed raise over the run (frames.csv columns sign_*, camera*): confirmation frames, frames with the
+  cruise candidate above the driver's selection, the largest raise, the hold and cancel events, and the camera the planner saw."""
+  if not rows or "sign_confirmed" not in rows[0]:
+    return {"present": False}
+  confirmed = [r for r in rows if _bool(r["sign_confirmed"])]
+  above = [r for r in rows if _bool(r["sign_raise"])]
+  cruise_above = [r for r in rows if _finite(_f(r["t_cruise"])) and _finite(_f(r["v_cruise"])) and _f(r["t_cruise"]) > _f(r["v_cruise"]) + 0.3]
+  raises = [(_f(r["v_target"]) - _f(r["v_cruise"])) * MPH for r in above if _finite(_f(r["v_target"])) and _finite(_f(r["v_cruise"]))]
+  events = Counter(str(r["sign_event"]) for r in rows if str(r["sign_event"]) not in ("", "hold"))
+  cancels = {k.split(":", 1)[1]: v for k, v in events.items() if k.startswith("cancel:")}
+  camera_valid = sum(1 for r in rows if _finite(_f(r["camera"])) and _f(r["camera"]) > 0.)
+  camera_fault = sum(1 for r in rows if _bool(r["camera_fault"]))
+  readings = Counter(round(_f(r["camera"]) * MPH) for r in rows if _finite(_f(r["camera"])) and _f(r["camera"]) > 0.)
+  agreement_frames = sum(1 for r in rows if _finite(_f(r["camera"])) and _f(r["camera"]) > 0. and _finite(_f(r["limit"]))
+                         and abs(_f(r["camera"]) - _f(r["limit"])) <= 1e-4)
+  return {"present": True, "confirmed_frames": len(confirmed), "confirmed_seconds": round(len(confirmed) * DT, 1),
+          "raise_frames": len(above), "cruise_above_selection_frames": len(cruise_above),
+          "max_raise_mph": round(max(raises), 1) if raises else 0.,
+          "confirmations": events.get("confirm", 0), "lapse_frames": events.get("lapse", 0), "rearms": events.get("rearm", 0),
+          "cancels": cancels, "camera_valid_frames": camera_valid, "camera_fault_frames": camera_fault,
+          "camera_readings_mph": {str(k): v for k, v in sorted(readings.items())}, "camera_map_agreement_frames": agreement_frames,
+          "segments_with_confirmation": sorted({int(r["segment"]) for r in confirmed})}
 
 
 def contract_check(rows: list[dict]) -> dict:
@@ -1895,6 +1921,7 @@ def compute(rows: list[dict], controls: list[dict] | None = None, baseline: dict
   intervals = deficit_intervals(rows, contexts)
   guard = guard_timing(rows, (run or {}).get("mode", "open"))
   contract = contract_check(rows)
+  sign = sign_raise_summary(rows)
   track = tracking(rows, contexts, run)
   lead = {**lead_summary(rows, eps, baseline, run), "per_episode": eps, "ledger": lead_ledger(rows, (run or {}).get("mode", "open"))}
   stop = stops(rows, controls)
@@ -1918,6 +1945,7 @@ def compute(rows: list[dict], controls: list[dict] | None = None, baseline: dict
                               "announced_seconds": intervals["announced_seconds"], "silent_over_deadline": intervals["silent_over_deadline"],
                               "longest_silent_s": intervals["longest_silent_s"], "status": intervals["status"]},
           "deficit_intervals": intervals, "guard_timing": guard, "contract": contract, "stops": stop, "lead": lead, "lead_invariant": invariant,
+          "sign_raise": sign,
           "reproduction": reproduction(rows), "authority": authority(rows),
           "acceptance": {**statuses, "overall": overall, "overall_reason": overall_reason, "evidence": eligibility,
                          "reasons": {"deficits": guard["status_reason"], "contract_tracking": intervals["status_reason"],
@@ -2016,6 +2044,16 @@ def report(metrics: dict) -> str:
   for key in ("deficits", "tracking", "lead", "stops", "contract"):
     lines.append(f"- {key}: **{acc.get(key)}**: {acc.get('reasons', {}).get(key)}")
   lines.append(f"- evidence: **{'eligible' if acc.get('evidence', {}).get('eligible') else 'diagnostic only'}**: {acc.get('reasons', {}).get('evidence')}")
+  sr = metrics.get("sign_raise", {})
+  if sr.get("present"):
+    lines += ["", "## Sign-confirmed raise (build 6)", "",
+              f"- confirmation held on {sr['confirmed_frames']} frames ({sr['confirmed_seconds']} s), {sr['confirmations']} confirmation(s), "
+              + f"{sr['rearms']} re-arm(s); target above the selection on {sr['raise_frames']} frames (cruise candidate above the selection on "
+              + f"{sr['cruise_above_selection_frames']}); largest raise {sr['max_raise_mph']} mph",
+              f"- lapse frames held {sr['lapse_frames']}; cancels {sr['cancels'] or 'none'}; segments with a confirmation "
+              + f"{sr['segments_with_confirmation'] or 'none'}",
+              f"- camera: valid reading on {sr['camera_valid_frames']} frames, faulted on {sr['camera_fault_frames']}, readings (mph: frames) "
+              + f"{sr['camera_readings_mph'] or 'none'}; exact map agreement on {sr['camera_map_agreement_frames']} frames"]
   lines += ["", "## Tracking against the contract target (settled, healthy, no-reason frames)", "",
             f"- {t['seconds']} s judged; mean error {t['mean_mph']} mph, median {t['median_mph']}, p95 {t['p95_mph']}, max {t['max_mph']}",
             f"- within +/-{TRACK_BAND_MPH} mph: {t['within_band_fraction']}; more than {DEFICIT_MPH} mph under: {t['under_3mph_fraction']}", "",

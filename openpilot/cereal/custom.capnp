@@ -467,6 +467,8 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
       effectiveTargetValid @7 :Bool; # build-4 Assist target (including no-limit selection and retained cap)
       appliedLimit @8 :Float32; # qualified sign, m/s; retained during loss
       stale @9 :Bool; # qualification grace, data loss, or contained subsystem fault
+      signConfirmed @10 :Bool; # build-6 opt-in: an exact camera and map agreement holds, the limit plus offset is the effective set speed
+      signConfirmedRaise @11 :Bool; # build-6 opt-in: that effective set speed is above the driver's selection
 
       struct ShadowDecision {
         version @0 :UInt8; # 0: absent; 1: follow-above-set; 2: build-4 selection ceiling
@@ -720,6 +722,9 @@ struct CarStateSP @0xb86e6369214c01c8 {
   rivianCameraShadowCap @6 :Float32;  # hypothetical ceiling, m/s
   rivianCameraMapDisagreement @7 :Float32;  # camera minus map, m/s
   rivianCameraMapValid @8 :Bool;
+  rivianCameraFault @9 :Bool;  # build 6: the camera observer is faulted (bad checksum/counter/status, 253-255, timeout); a lapse to "none" is not a fault
+  rivianCameraFaultCount @10 :UInt32;  # build 6: fault generation, incremented on every fault event (a 20 Hz reader sees faults over before its sample)
+  rivianCameraSession @11 :UInt32;  # build 6: the observer's producer session (random, non-zero, per observer object); 0 = no producer identity
 }
 
 struct LiveMapDataSP @0xf416ec09499d9d19 {

@@ -119,7 +119,8 @@ PLANNER_SERVICES = ["carControl", "carState", "controlsState", "radarState", "mo
 OPTIONAL_SERVICES = ["liveMapDataSP", "carStateSP", "selfdriveStateSP", "gpsLocation", "gpsLocationSP", "gpsLocationExternal"]
 SETTING_KEYS = ("SpeedLimitMode", "SpeedLimitOffsetType", "SpeedLimitValueOffset", "SpeedLimitPolicy", "RivPilotCombinedSpeed",
                 "LegacySpeedControl", "LongitudinalPersonality", "IsMetric", "UbloxAvailable", "SmartCruiseControlMap",
-                "SmartCruiseControlVision", "CurveSpeedControl", "SPStopDistance", "SPStopDistancePersonality", "SPFollowingTimeOffset")
+                "SmartCruiseControlVision", "CurveSpeedControl", "SPStopDistance", "SPStopDistancePersonality", "SPFollowingTimeOffset",
+                "SpeedLimitSignConfirmedRaise")
 PERSONALITIES = {"relaxed": capnp_log.LongitudinalPersonality.relaxed, "standard": capnp_log.LongitudinalPersonality.standard,
                  "aggressive": capnp_log.LongitudinalPersonality.aggressive}
 
@@ -138,6 +139,7 @@ class OracleConfig:
   mode: str = "open"  # open | closed
   mpc: str = "auto"  # auto | native | recorded | synthetic
   settings: dict[str, str] = field(default_factory=dict)  # param overrides over the drive's recorded initData
+  camera_from_can: bool = False  # decode the Rivian camera sign (ACM_tsrCmd) from the recorded CAN and publish it in carStateSP
   personality: str | None = None  # overrides selfdriveState.personality in every frame
   evidence: str | None = None  # clear | unknown | excluded: assume this map evidence instead of a lookup
   osm: list[str] = field(default_factory=list)  # control databases for the combined-speed map corroboration
@@ -384,6 +386,13 @@ class Frame:
   guard_recovering_ramp: bool = False
   guard_clearance: bool = False
   guard_allowance_remaining: float = 0.
+  # build 6 sign-confirmed raise (the planner's own state this frame) and the camera sign the planner was given
+  sign_confirmed: bool = False  # an exact map and camera agreement is held
+  sign_raise: bool = False  # the applied target is above the driver's selection because of it
+  sign_event: str = ""  # confirm | hold | lapse | rearm | cancel:<driver|road|map|fault|reading|distance|error>
+  sign_hold_m: float = float("nan")  # distance driven since the last agreement
+  camera: float = float("nan")  # the camera reading the planner saw (m/s; 0 none)
+  camera_fault: bool = False
 
 
 def _segments(realdata: Path, route: str, window: tuple[int, int] | None) -> dict[int, Path]:
@@ -530,7 +539,9 @@ class ContractTracker:
     limit = float(lmd.speedLimit) if lmd.speedLimitValid else 0.
     return limit if 0. < limit < 255. / 3.6 and math.isfinite(limit) else 0.
 
-  def update(self, sm, now: float, selection: float, engaged: bool, forced: bool) -> tuple[float, str]:
+  def update(self, sm, now: float, selection: float, engaged: bool, forced: bool, raise_held: bool = False) -> tuple[float, str]:
+    """`raise_held`: the planner holds a sign-confirmed agreement (build 6, opt-in) this frame, which lifts the selection cap
+    to the limit-derived target; the limit, hold and ceiling are still this tracker's own."""
     if forced:
       # a forced slowdown wins over everything, with Assist on or off (the retention state keeps running below)
       self.state = "forced"
@@ -545,7 +556,11 @@ class ContractTracker:
       return selection, self.state
     if self.applied is not None:
       self.state = "fresh"
-      return min(selection, self.applied + self.offset(self.applied), target_ceiling()), self.state
+      limit_target = min(self.applied + self.offset(self.applied), target_ceiling())
+      if raise_held:
+        self.state = "sign_confirmed"
+        return limit_target, self.state
+      return min(selection, limit_target), self.state
     if self.retained is not None:
       self.state = "lost_retained"
       return min(selection, self.retained), self.state
@@ -637,6 +652,10 @@ class Replay:
     self.pairing: dict[str, int] = {}
     self.next_lookup = 0.
     self.release_toggle = None
+    self.camera = None
+    if config.camera_from_can:
+      from openpilot.sunnypilot.selfdrive.car.rivian_tsr import RivianTSR
+      self.camera = RivianTSR()
     self.counterfactual = {"frames": 0, "resyncs": 0, "lead_overtaken_frames": 0, "lead_scene_invalid_frames": 0, "lead_scene_invalid_updates": 0,
                            "lead_crossings": 0, "lead_crossing_min_separation_m": math.inf, "max_speed_divergence_mph": 0.}
     self._instrument()
@@ -691,6 +710,11 @@ class Replay:
     try:
       for evt in events:
         kind = evt.which()
+        if self.camera is not None:
+          if kind == "can":
+            self.camera.update([(0, [(int(m.address), bytes(m.dat), int(m.src)) for m in evt.can])], evt.logMonoTime / 1e9)
+          elif kind == "carStateSP":
+            evt = self._camera_overlay(evt)
         if kind not in self.sm.services:
           continue
         if self.config.personality and kind == "selfdriveState":
@@ -721,6 +745,15 @@ class Replay:
     finally:
       time.monotonic = original_monotonic
 
+  def _camera_overlay(self, evt):
+    """The recorded carStateSP with the camera sign fields the observer derives from the recorded CAN at this moment, as
+    card.py publishes them (the recordings predate the observer, so the recorded fields are empty)."""
+    from openpilot.sunnypilot.selfdrive.car.rivian_tsr import publish_shadow
+    builder = evt.as_builder()
+    speed = self.camera.update([], evt.logMonoTime / 1e9)
+    publish_shadow(builder.carStateSP, speed, 0., 0., 0, 0., False, fault=self.camera.fault, faults=self.camera.faults, session=self.camera.session)
+    return builder.as_reader()
+
   def _integrate_recorded(self, cs_event) -> None:
     """The recorded vehicle's travel, from the recorded carState (closed loop shifts leads by x_rec - plant x)."""
     t = cs_event.logMonoTime / 1e9
@@ -744,7 +777,9 @@ class Replay:
     long_active = not long_off and v_cruise_kph != V_CRUISE_UNSET
     forced = bool(ctrl.forceDecel)
     driver_choice = self._driver_speed_choice(sm)
-    contract, contract_state = self.contract.update(sm, t, selection if math.isfinite(selection) else 0., engaged, forced)
+    sign = getattr(p, "sign_raise", None)
+    contract, contract_state = self.contract.update(sm, t, selection if math.isfinite(selection) else 0., engaged, forced,
+                                                    raise_held=bool(getattr(sign, "active", False)))
     limiter = p.final_limiter  # device-patch speed-guard: every candidate the planner chose between, by kind
     cands = {c.kind: float(c.accel) for c in limiter.candidates}
     nan = float("nan")
@@ -806,6 +841,15 @@ class Replay:
       guard_recovery=bool(guard.recovery), guard_reasons=",".join(str(getattr(r, "value", r)) for r in guard.reasons),
       guard_deficit_s=float(guard.deficit_s),
     )
+    if sign is not None:
+      frame.sign_confirmed, frame.sign_raise = bool(sign.active), bool(sign.above_selection)
+      frame.sign_event, frame.sign_hold_m = str(sign.event), float(sign.distance) if sign.active else float("nan")
+    try:
+      cssp = sm["carStateSP"]
+      frame.camera = float(cssp.rivianCameraLimit) if cssp.rivianCameraLimitValid else 0.
+      frame.camera_fault = bool(cssp.rivianCameraFault)
+    except (KeyError, AttributeError):
+      pass
     gi = getattr(p.speed_guard, "last_inputs", None)
     if gi is not None:
       frame.a_ego, frame.guard_base_target, frame.guard_base_source = float(gi.a_ego), float(gi.base_target), str(gi.base_source)
@@ -1180,6 +1224,8 @@ def main(argv=None) -> int:
   parser.add_argument("--plant", choices=["default", "ideal"], default="default")
   parser.add_argument("--label", default="run")
   parser.add_argument("--disable-guard", action="store_true", help="negative control: the speed guard never announces; the run is diagnostic")
+  parser.add_argument("--camera-from-can", action="store_true", help="decode the Rivian camera sign from the recorded CAN (ACM_tsrCmd) and "
+                      + "publish it in carStateSP as card.py does, for drives recorded before the observer existed")
   parser.add_argument("routes", nargs="+")
   args = parser.parse_args(argv)
   window = None
@@ -1188,7 +1234,8 @@ def main(argv=None) -> int:
     window = (int(a), int(b or a))
   config = OracleConfig(mode=args.mode, mpc=args.mpc, settings=dict(args.set), personality=args.personality, evidence=args.evidence,
                         osm=args.osm, require_native=args.require_native, segments=window, plant=args.plant, label=args.label,
-                        fidelity=str(args.fidelity) if args.fidelity else None, disable_guard=args.disable_guard)
+                        fidelity=str(args.fidelity) if args.fidelity else None, disable_guard=args.disable_guard,
+                        camera_from_can=args.camera_from_can)
   controls = oracle_metrics.load_controls(args.controls) if args.controls else None
   baseline = json.loads(args.baseline.read_text()) if args.baseline else None
   for route in args.routes:

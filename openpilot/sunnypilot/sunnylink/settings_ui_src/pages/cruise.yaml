@@ -246,6 +246,12 @@ sections:
       description: Play a gentle chime when speed limit data is lost. The holding-speed alert always appears.
       enablement:
       - $ref: '#/macros/offroad'
+    - key: SpeedLimitSignConfirmedRaise
+      widget: toggle
+      title: Sign-Confirmed Raise
+      description: Off by default. Assist may exceed your set speed, up to the limit plus offset, only while the map limit and a fresh camera sign read exactly the same value. Back to your set speed on any disagreement, a missing or stale reading, a limit change, Resume or disengagement.
+      enablement:
+      - $ref: '#/macros/offroad'
     - key: SpeedLimitOffsetType
       widget: multiple_button
       title: Speed Limit Offset Type

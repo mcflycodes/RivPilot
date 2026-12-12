@@ -16,6 +16,25 @@ RivPilot release notes
 
 ## Unreleased
 
+- Add **sign-confirmed raise** (`SpeedLimitSignConfirmedRaise`), **default OFF**. When on, an exact agreement
+  between the qualified map limit and a fresh camera sign makes the limit plus offset (under the vehicle
+  ceiling) the effective set speed in both directions, so the Assist target may exceed the selected cruise
+  speed; the agreement is held while the same map limit stays qualified on the same road, the camera does
+  not fault or read a different value, no driver action arrives and at most 8 km has been driven since the
+  last agreement (the camera's natural lapse to "none" does not end it), and drops at once on a limit,
+  source or road change, a stale or invalid map, a camera fault, a different camera reading, the distance
+  bound, disengagement, Resume, any minus/decel button event, a lowered selection or the setting going off.
+  The comma four's set-speed box reads `SIGN` with the adopted limit as the number while the agreement holds
+  and the limit label `RAISED` while the target is above the selection. `carStateSP.rivianCameraFault`
+  distinguishes a camera fault from a lapse, `rivianCameraFaultCount` counts every fault event and `rivianCameraSession`
+  identifies the observer, so a fault that came and went between two planner frames, a replacement observer or missing
+  producer identity still cancels; the hold distance is the live measured speed times the elapsed time and the raise is
+  neither acquired nor kept without a live, valid, fresh carState or across an unaccounted gap; a contained failure keeps
+  every inhibition, and re-arm evidence is validated before it counts. The camera alone never changes the target, and the
+  raise is the same with the combined-speed setting off or on. Toggle in both device UIs and sunnylink. Off is
+  exactly the build-4 behaviour. See `docs/SPEED_LIMIT_ASSIST.md` "Build 6: sign-confirmed raise".
+- Fix the camera observer's counter check: the truck's `ACM_tsrCmd` counter wraps 14 to 0 (measured on archived
+  drives), so every wrap counted as a counter failure and invalidated the reading for one message.
 - Show Speed Limit Assist adjustment and confirmation prompts without a chime. These prompts and the data-loss
   banner yield to higher-priority driving warnings. The data-loss sound still follows the loss-chime setting.
 - Publish the final acceleration candidates, winner, validity and authority every planner frame.
