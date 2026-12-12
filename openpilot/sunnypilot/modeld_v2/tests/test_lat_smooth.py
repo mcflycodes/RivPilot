@@ -31,8 +31,8 @@ def _state(generation=12, lat=0.0):
 
 
 def _action(state, v_ego, lat_smooth_seconds=None, raw_curvature=0.01):
-  # the 'action' output path: desired_curvature = action[0, 0] / max(1, v)^2
-  output = {'action': np.array([[raw_curvature * max(1.0, v_ego) ** 2, 0.0]], dtype=np.float32)}
+  # the 'action' output path: desired_curvature = action[0, 0] / max(2.5, v)^2
+  output = {'action': np.array([[raw_curvature * max(2.5, v_ego) ** 2, 0.0]], dtype=np.float32)}
   prev = log.ModelDataV2.Action(desiredCurvature=0.0, desiredAcceleration=0.0)
   return ModelState.get_action_from_model(state, output, prev, 0.3, 0.3, v_ego, None, lat_smooth_seconds=lat_smooth_seconds)
 
