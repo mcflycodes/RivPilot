@@ -106,7 +106,7 @@ def speed_limit_pre_active_alert(CP: car.CarParams, CS: car.CarState, sm: messag
     alert_1_str,
     "",
     AlertStatus.normal, alert_size,
-    Priority.LOW, VisualAlert.none, AudibleAlertSP.promptSingleLow, .1)
+    Priority.LOW, VisualAlert.none, AudibleAlert.none, .1)
 
 
 class EventsSP(EventsBase):
@@ -268,7 +268,7 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       "Auto adjusting to speed limit",
       "",
       AlertStatus.normal, AlertSize.small,
-      Priority.LOW, VisualAlert.none, AudibleAlertSP.promptSingleHigh, 5.),
+      Priority.LOW, VisualAlert.none, AudibleAlert.none, 5.),
   },
 
   EventNameSP.speedLimitDataLost: {
@@ -280,7 +280,7 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       "Set speed changed",
       "",
       AlertStatus.normal, AlertSize.small,
-      Priority.LOW, VisualAlert.none, AudibleAlertSP.promptSingleHigh, 5.),
+      Priority.LOW, VisualAlert.none, AudibleAlert.none, 5.),
   },
 
   EventNameSP.speedLimitPreActive: {
@@ -292,7 +292,7 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       "Auto adjusting to last speed limit",
       "",
       AlertStatus.normal, AlertSize.small,
-      Priority.LOW, VisualAlert.none, AudibleAlertSP.promptSingleHigh, 5.),
+      Priority.LOW, VisualAlert.none, AudibleAlert.none, 5.),
   },
 
   EventNameSP.speedBelowTarget: {
