@@ -59,12 +59,18 @@ def test_episode_three_recovers_with_cruise_limits(monkeypatch):
 @pytest.mark.parametrize('block', ['developing', 'lead', 'curve', 'map', 'vision', 'shouldStop', 'brake', 'gas',
                                   'override', 'missingIntent', 'invalidIntent', 'notEnabled', 'unhealthy',
                                   'turnNonfinite', 'egoAccelNonfinite', 'vehicleInvalid',
-                                  'radar', 'solver', 'fcw', 'curveOffset', 'forceDecel', 'disengaged', 'disabled', 'modelBrake'])
-def test_constraints_revoke_recovery_in_same_cycle(monkeypatch, block):
+                                  'radar', 'solver', 'fcw', 'curveOffset', 'forceDecel', 'disengaged', 'disabled',
+                                  'modelBrake', 'floor', 'targetFloor', 'saturation'])
+@pytest.mark.parametrize('phase', ['recovery', 'taper'])
+def test_constraints_revoke_recovery_in_same_cycle(monkeypatch, block, phase):
   p, sm = setup(monkeypatch)
   for _ in range(30):
     step(p, sm)
   assert p.output_a_target > .5
+  if phase == 'taper':
+    set_speed(sm, 69.2)
+    step(p, sm)
+    assert p.speed_recovery_tapering and p.output_a_target > .5
   if block == 'developing':
     sm['modelV2'].velocity.x = np.linspace(28., 12., 33).tolist()
   elif block == 'lead':
@@ -110,8 +116,14 @@ def test_constraints_revoke_recovery_in_same_cycle(monkeypatch, block):
     p.model_switch_frame = 0
   elif block == 'modelBrake':
     sm['modelV2'].action.desiredAcceleration = -.8
+  elif block == 'floor':
+    set_speed(sm, 24.9)
+  elif block == 'targetFloor':
+    sm['carState'].vCruise = 39 * CV.MPH_TO_KPH
+  elif block == 'saturation':
+    p.speed_guard.saturation_frames = round(speed_guard.SATURATION_S / p.dt)
   a = step(p, sm)
-  assert not p.speed_recovering
+  assert not p.speed_recovering and not p.speed_recovery_tapering
   assert a <= (.05 if block != 'modelBrake' else -.8) + 1e-6
   if block == 'shouldStop':
     assert p.output_should_stop
@@ -137,11 +149,89 @@ def test_default_and_live_disable(monkeypatch):
   assert not p.speed_recovering and p.output_a_target == pytest.approx(.05)
 
 
-def test_small_deficit_does_not_start_recovery(monkeypatch):
-  # Episode-two-like small positive requests before a developing stop must remain
-  # with the model: a three-to-four mph shortfall alone is insufficient admission.
+def set_speed(sm, mph):
+  sm['carState'].vEgo = mph * CV.MPH_TO_MS
+  times = np.asarray(ModelConstants.T_IDXS)
+  sm['modelV2'].position.x = ((sm['carState'].vEgo - 1.) * times).tolist()
+  sm['modelV2'].velocity.x = (sm['carState'].vEgo - 1. + .05 * np.cos(times)).tolist()
+
+
+@pytest.mark.parametrize('deficit,admit', [(2.9, False), (3.1, True)])
+def test_three_mph_entry(monkeypatch, deficit, admit):
   p, sm = setup(monkeypatch)
-  sm['carState'].vEgo = 66 * CV.MPH_TO_MS
-  for _ in range(40):
+  set_speed(sm, 70 - deficit)
+  step(p, sm)
+  assert p.speed_recovering == admit
+
+
+@pytest.mark.parametrize('ego,target,admit', [(24.9, 40, False), (25, 40, True), (25, 39, False)])
+def test_surface_street_floors(monkeypatch, ego, target, admit):
+  p, sm = setup(monkeypatch)
+  set_speed(sm, ego)
+  sm['carState'].vCruise = target * CV.MPH_TO_KPH
+  step(p, sm)
+  assert p.speed_recovering == admit
+
+
+@pytest.mark.parametrize('raw,candidate,admit', [(-.003, -.003, True), (-.049, .05, True),
+                                               (.05, -.049, True), (-.051, .05, False), (.05, -.051, False)])
+def test_brake_deadband_checks_raw_and_eased_candidate(monkeypatch, raw, candidate, admit):
+  p, sm = setup(monkeypatch)
+  step(p, sm)
+  sm['modelV2'].action.desiredAcceleration = raw
+  a = p._recover_model_speed(sm, False, 70 * CV.MPH_TO_MS, candidate, 0., Source.cruise, .4)
+  assert p.speed_recovering == admit
+  assert (a > candidate) == admit
+
+
+def test_dither_does_not_drop_recovery_below_entry_threshold(monkeypatch):
+  p, sm = setup(monkeypatch)
+  step(p, sm)
+  set_speed(sm, 68)
+  for frame in range(100):
+    sm['modelV2'].action.desiredAcceleration = -.003 if frame % 2 else .003
+    sm['carState'].aEgo = step(p, sm)
+    assert p.speed_recovering
+
+
+@pytest.mark.parametrize('reset', ['resolved', 'disengage', 'target'])
+def test_saturation_latches_until_episode_reset(monkeypatch, reset):
+  p, sm = setup(monkeypatch)
+  # A plant that cannot accelerate must not get another command burst every 2.4s.
+  for _frame in range(200):
+    step(p, sm)
+    if getattr(p, 'speed_recovery_saturated', False):
+      break
+  assert _frame < 70 and p.speed_recovery_saturated and not p.speed_recovering
+  for _ in range(150):
     assert step(p, sm) == pytest.approx(.05)
-    assert not p.speed_recovering
+    assert p.speed_recovery_saturated and not p.speed_recovering
+  if reset == 'resolved':
+    set_speed(sm, 69.2)
+    step(p, sm)
+    set_speed(sm, 63)
+  elif reset == 'disengage':
+    sm['controlsState'].longControlState = 'off'
+    step(p, sm)
+    sm['controlsState'].longControlState = 'pid'
+  else:
+    sm['carState'].vCruise = 72 * CV.MPH_TO_KPH
+  step(p, sm)
+  assert p.speed_recovering and not p.speed_recovery_saturated
+
+
+def test_resolved_exit_tapers_at_cruise_jerk(monkeypatch):
+  p, sm = setup(monkeypatch)
+  for _ in range(30):
+    sm['carState'].aEgo = step(p, sm)
+  set_speed(sm, 69.2)
+  previous = p.output_a_target
+  jerk_step = np.interp(sm['carState'].vEgo, J_CRUISE_BP, J_CRUISE_VALS) * p.dt
+  for _frame in range(50):
+    a = step(p, sm)
+    assert a == pytest.approx(max(.05, min(get_max_accel(sm['carState'].vEgo), previous - jerk_step)), abs=1e-6)
+    sm['carState'].aEgo = a
+    previous = a
+    if not p.speed_recovery_tapering:
+      break
+  assert 1 < _frame < 50 and not p.speed_recovering
