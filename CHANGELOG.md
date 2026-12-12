@@ -29,6 +29,8 @@ RivPilot release notes
   distinguishes a camera fault from a lapse. The camera alone never changes the target, and the
   raise is the same with the combined-speed setting off or on. Toggle in both device UIs and sunnylink. Off is
   exactly the build-4 behaviour. See `docs/SPEED_LIMIT_ASSIST.md` "Build 6: sign-confirmed raise".
+- Fix the camera observer's counter check: the truck's `ACM_tsrCmd` counter wraps 14 to 0 (measured on archived
+  drives), so every wrap counted as a counter failure and invalidated the reading for one message.
 - Publish the final acceleration candidates, winner, validity and authority every planner frame.
   An unexplained deficit over 3 mph for over 5 s raises a persistent speed-below-target alert,
   with one chime delivered per episode after alert selection. Recovery requires fresh positive
