@@ -552,7 +552,7 @@ class ContractTracker:
     qualified = limit > 0. and now - self.since >= limit_freshness.HOLD
     from opendbc.car.structs import car
     accel_type, decel_type = car.CarState.ButtonEvent.Type.accelCruise, car.CarState.ButtonEvent.Type.decelCruise
-    buttons = {int(b.type) for b in getattr(sm["carState"], "buttonEvents", ())} if sm is not None else set()
+    buttons = {int(getattr(b.type, "raw", b.type)) for b in getattr(sm["carState"], "buttonEvents", ())} if sm is not None else set()
     try:
       state = sm["selfdriveStateSP"]
       mask = state.buttonsPressed | (state.buttonsReleaseToggle ^ self.release_toggle)

@@ -2275,15 +2275,13 @@ def test_gap_regressions_count_only_under_the_relevance_floor():
 
 @pytest.mark.parametrize("button, releases", [("accelCruise", True), ("decelCruise", False)])
 def test_contract_tracker_button_release_requires_stale_authority(monkeypatch, button, releases):
-  from types import SimpleNamespace
-  from opendbc.car.structs import car
   tracker = po.ContractTracker(True, 2, 15., False, "gpsLocation")
   limit = {"value": 25 * MPH}
   monkeypatch.setattr(tracker, "current_map_limit", lambda sm, now: limit["value"])
-  sm = {"carState": SimpleNamespace(buttonEvents=[])}
+  sm = {"carState": po.messaging.new_message("carState").carState}
   tracker.update(sm, 0., 46 * MPH, True, False)
   tracker.update(sm, 2., 46 * MPH, True, False)
-  event = SimpleNamespace(type=getattr(car.CarState.ButtonEvent.Type, button))
+  event = {"type": button, "pressed": True}
   sm["carState"].buttonEvents = [event]
   assert tracker.update(sm, 2.1, 46 * MPH, True, False)[0] == pytest.approx(28.75 * MPH)
   limit["value"] = 0.
