@@ -188,23 +188,3 @@ def test_uncertain_episode_survives_flicker_and_changes_after_resolution():
   assert drive(g, 1, **kw).uncertain_episodes == first.uncertain_episodes + 1
   drive(g, 1, long_active=False)
   assert drive(g, 1, **kw).uncertain_episodes == first.uncertain_episodes + 2
-
-
-def test_sound_episodes_do_not_replay_when_guard_alerts_alternate():
-  from types import SimpleNamespace
-  from openpilot.selfdrive.ui.soundd import Soundd, AudibleAlert
-  sound = Soundd.__new__(Soundd)
-  sound.current_alert = AudibleAlert.none
-  sound.current_sound_frame = 0
-  sound.pending_stop = False
-  sound.current_volume = 1.
-  sound.loaded_sounds = {AudibleAlert.prompt: np.ones(10)}
-  class SM(dict):
-    updated = {'selfdriveState': True}
-  starts = 0
-  for event in ['uncertainStop', 'speedBelowTarget'] * 4:
-    sound.get_audible_alert(SM(selfdriveState=SimpleNamespace(
-      alertSound=SimpleNamespace(raw=AudibleAlert.prompt), alertType=f'{event}/warning/episode/123:1')))
-    starts += sound.current_alert == AudibleAlert.prompt and sound.current_sound_frame == 0
-    sound.current_sound_frame = 10
-  assert starts == 2

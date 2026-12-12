@@ -21,6 +21,7 @@ from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.selfdrived.events import Events, ET
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
 from openpilot.selfdrive.selfdrived.state import StateMachine
+from openpilot.selfdrive.controls.lib.desire_helper import BLINKER_REARM_TIME
 from openpilot.selfdrive.controls.lib.lane_change_override import LaneChangeOverride, lane_change_data_event, bsm_data_valid
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
 
@@ -55,6 +56,7 @@ MonitoringPolicy = log.DriverMonitoringState.MonitoringPolicy
 TurnDirection = custom.ModelDataV2SP.TurnDirection
 
 IGNORED_SAFETY_MODES = (SafetyModel.silent, SafetyModel.noOutput)
+ROAD_EDGE_REARM_FRAMES = round(BLINKER_REARM_TIME / DT_CTRL)
 
 
 class SelfdriveD:
@@ -133,6 +135,8 @@ class SelfdriveD:
 
     self.CS_prev = car.CarState.new_message()
     self.AM = AlertManager()
+    self.road_edge_blinker_off_frames = ROAD_EDGE_REARM_FRAMES
+    self.road_edge_sound_episode: int | None = None
     self.events = Events()
 
     self.initialized = False
@@ -618,6 +622,18 @@ class SelfdriveD:
     return CS
 
   def update_alerts(self, CS):
+    if CS.leftBlinker or CS.rightBlinker:
+      if self.road_edge_blinker_off_frames >= ROAD_EDGE_REARM_FRAMES:
+        self.road_edge_sound_episode = time.monotonic_ns()
+      self.road_edge_blinker_off_frames = 0
+    else:
+      self.road_edge_blinker_off_frames = min(self.road_edge_blinker_off_frames + 1, ROAD_EDGE_REARM_FRAMES)
+
+    if CS.gearShifter != car.CarState.GearShifter.drive:
+      # A planner message or retained alert can outlive the gear it was generated in.
+      self.events_sp.remove(EventNameSP.e2eChime)
+      self.AM.alerts.pop('e2eChime/permanent', None)
+
     clear_event_types = set()
     if ET.WARNING not in self.state_machine.current_alert_types:
       clear_event_types.add(ET.WARNING)
@@ -653,6 +669,11 @@ class SelfdriveD:
     ss.alertStatus = self.AM.current_alert.alert_status
     ss.alertType = self.AM.current_alert.alert_type
     ss.alertSound = self.AM.current_alert.audible_alert
+    if ss.alertType == 'laneChangeRoadEdge/warning':
+      if self.road_edge_sound_episode is None:
+        ss.alertSound = log.SelfdriveState.AudibleAlert.none
+      else:
+        ss.alertType += f'/episode/{self.road_edge_sound_episode}'
     ss.alertHudVisual = self.AM.current_alert.visual_alert
 
     self.pm.send('selfdriveState', ss_msg)
