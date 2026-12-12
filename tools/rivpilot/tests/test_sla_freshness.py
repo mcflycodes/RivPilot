@@ -67,12 +67,14 @@ def test_same_limit_returns_inside_grace_without_loss_or_requalification():
 
 
 def test_flicker_cannot_renew_original_grace():
-  fresh, sm, res = qualified()
-  for now, valid in ((12.1, False), (13.5, True), (13.6, False), (13.9, True), (14.1, False)):
-    frame(fresh, sm, res, now, valid=valid)
-  assert fresh.speed_limit == 0.
-  assert fresh.loss_pending
-  assert frame(fresh, sm, res, 14.2) == 0.
+  for timing_gap in (False, True):
+    fresh, sm, res = qualified()
+    for now, valid in ((12.1, False), (13.5, True), (13.6, False), (13.9, True), (14.1, False)):
+      frame(fresh, sm, res, now, valid=valid or timing_gap,
+            expiry=now - .1 if timing_gap and not valid else None)
+    assert fresh.speed_limit == 0.
+    assert fresh.loss_pending
+    assert frame(fresh, sm, res, 14.2) == 0.
 
 
 @pytest.mark.parametrize("value", [10., 30.])
