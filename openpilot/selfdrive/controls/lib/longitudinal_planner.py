@@ -58,7 +58,7 @@ MODEL_SWITCH_JERK = 1.0  # m/s^3
 SPEED_RECOVERY_DEFICIT = speed_guard.DEFICIT_V  # the same 3 mph entry as speedBelowTarget
 SPEED_RECOVERY_MIN_EGO = 25.0 * CV.MPH_TO_MS
 SPEED_RECOVERY_MIN_TARGET = 40.0 * CV.MPH_TO_MS
-SPEED_RECOVERY_BRAKE_ACCEL = speed_guard.CURVE_OFFSET_ACCEL  # -0.05 m/s^2; tolerate model dither
+SPEED_RECOVERY_BRAKE_ACCEL = -0.02  # m/s^2: tolerate tiny dither, preserve early model braking
 COMBINED_STOP_JERK = 8.0  # m/s^3: 0.4 m/s^2 per model frame; soft stop entry without positive cruise easing
 # PR #35 follow-up raw-exit hold study: longer quiet-track confirmation reduces
 # noise cycling; retain the shorter hold for dropouts and departed leads.

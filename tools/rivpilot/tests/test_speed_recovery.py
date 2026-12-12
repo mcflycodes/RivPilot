@@ -173,8 +173,10 @@ def test_surface_street_floors(monkeypatch, ego, target, admit):
   assert p.speed_recovering == admit
 
 
-@pytest.mark.parametrize('raw,candidate,admit', [(-.003, -.003, True), (-.049, .05, True),
-                                               (.05, -.049, True), (-.051, .05, False), (.05, -.051, False)])
+@pytest.mark.parametrize('raw,candidate,admit', [(-.003, -.003, True), (-.019, .05, True), (.05, -.019, True),
+                                               (-.02, .05, True), (.05, -.02, True),
+                                               (-.020001, .05, False), (.05, -.020001, False),
+                                               (-.029, .05, False), (-.049, .05, False)])
 def test_brake_deadband_checks_raw_and_eased_candidate(monkeypatch, raw, candidate, admit):
   p, sm = setup(monkeypatch)
   step(p, sm)

@@ -821,9 +821,9 @@ Every frame reuses SpeedGuard's explanations and the arbiter's stop/lead
 classification. Engagement, healthy model/plan/radar/MPC inputs, no driver override,
 no forced deceleration, no lead constraint, no binding curve/map cap and no
 credible/developing stop are required. Both raw and eased/boosted model acceleration
-must be at least -0.05 m/s² (`SPEED_RECOVERY_BRAKE_ACCEL`, shared with
+must be at least -0.02 m/s² (`SPEED_RECOVERY_BRAKE_ACCEL`, independent of
 `CURVE_OFFSET_ACCEL`), and `shouldStop` must be false. The deadband tolerates tiny
-model dither; no lead, curve or stop veto is relaxed. Non-finite inputs also block recovery.
+model dither (about -0.003 m/s²) while preserving early stop easing; no lead, curve or stop veto is relaxed. Non-finite inputs also block recovery.
 
 Only the model acceleration candidate can rise: it is bounded by cruise,
 `get_max_accel`, turn grip and the cruise jerk table measured from the last output.
