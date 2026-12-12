@@ -1,0 +1,22 @@
+{
+  "base": "2335943d9d65e7e9e8afcf8625773f3e92b58b71",
+  "traces": {
+    "off": {
+      "frames": 4093,
+      "sha256": "dc5e30ec367958ee6f86c2ce0aba2ad589a25f4301d14e6e85fbd4b9c1f5a6db"
+    },
+    "information": {
+      "frames": 4093,
+      "sha256": "dc5e30ec367958ee6f86c2ce0aba2ad589a25f4301d14e6e85fbd4b9c1f5a6db"
+    },
+    "warning": {
+      "frames": 4093,
+      "sha256": "dc5e30ec367958ee6f86c2ce0aba2ad589a25f4301d14e6e85fbd4b9c1f5a6db"
+    },
+    "assist": {
+      "frames": 4093,
+      "sha256": "d8cfc9ec2b3820faa7cbe100167de303ff117d002594735cf71a0522c1c0301e"
+    }
+  },
+  "contract": "build4 review R1: limit-derived retention, first-frame Resume, bounded approach acceleration; validated by independent input oracle"
+}
