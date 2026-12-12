@@ -34,8 +34,10 @@ class AlertEntry:
     assert self.alert is not None
     # Persistent guard diagnostics yield to non-guard alerts at equal priority.
     # Upstream alerts retain their original priority/start-frame ordering.
-    guard = self.alert.alert_type.split('/', 1)[0] in ('speedBelowTarget', 'uncertainStop')
-    return self.alert.priority, not guard, self.start_frame
+    name = self.alert.alert_type.split('/', 1)[0]
+    guard = name in ('speedBelowTarget', 'uncertainStop')
+    # A sustained speed deficit keeps precedence over an uncorroborated stop.
+    return self.alert.priority, not guard, name != 'uncertainStop', self.start_frame
 
   def active(self, frame: int) -> bool:
     return frame <= self.end_frame

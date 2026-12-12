@@ -73,7 +73,7 @@ def test_sla_loss_chime_follows_setting(enabled, monkeypatch, tmp_path):
 ], ids=['active', 'changed', 'pending', 'pre-active', 'loss-silent', 'loss-chime'])
 @pytest.mark.parametrize('warning_name,expected_sound', [
   ('steerSaturated', events.AudibleAlert.promptRepeat),
-  ('speedBelowTarget', events.AudibleAlert.prompt),
+  ('speedBelowTarget', events.AudibleAlert.none),
 ], ids=['steer-saturated', 'speed-below-target'])
 def test_later_sla_alert_preserves_active_warning_and_sound(sla_name, loss_chime, warning_name, expected_sound, monkeypatch):
   monkeypatch.setattr(events, 'PARAMS', host_env.MemoryParams({'SpeedLimitAssistLossChime': loss_chime}))
@@ -107,13 +107,13 @@ def test_later_sla_alert_preserves_active_warning_and_sound(sla_name, loss_chime
   sound.current_alert = events.AudibleAlert.none
   sound.current_sound_frame = 0
   sound.current_volume = 1.
-  sound.loaded_sounds = {expected_sound: np.ones(2)}
+  sound.loaded_sounds = {events.AudibleAlert.promptRepeat: np.ones(2)}
   sm = SM(selfdriveState=SimpleNamespace(alertSound=SimpleNamespace(raw=selected.audible_alert), alertType=selected.alert_type))
   sound.get_audible_alert(sm)
-  np.testing.assert_array_equal(sound.get_sound_data(2), [1., 1.])
+  sample = 1. if expected_sound == events.AudibleAlert.promptRepeat else 0.
+  np.testing.assert_array_equal(sound.get_sound_data(2), [sample, sample])
   sound.get_audible_alert(sm)
-  next_sample = 1. if expected_sound == events.AudibleAlert.promptRepeat else 0.
-  np.testing.assert_array_equal(sound.get_sound_data(2), [next_sample, next_sample])
+  np.testing.assert_array_equal(sound.get_sound_data(2), [sample, sample])
 
 
 @pytest.mark.parametrize('name,event_type,sound', [

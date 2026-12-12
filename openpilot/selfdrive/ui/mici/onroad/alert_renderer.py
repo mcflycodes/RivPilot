@@ -5,7 +5,7 @@ import raylib_nb as rl
 import random
 import string
 from openpilot.cereal import log
-from openpilot.selfdrive.ui.onroad.alert_renderer import Alert, get_alert
+from openpilot.selfdrive.ui.onroad.alert_renderer import Alert, COMPACT_GUARD_ALERTS, get_alert
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.common.filter_simple import BounceFilter, FirstOrderFilter
 from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment
@@ -232,6 +232,8 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     elif event_name == 'preLaneChangeRight':
       bg_height = small_alert_height
     elif event_name == 'laneChange':
+      bg_height = small_alert_height
+    elif event_name in COMPACT_GUARD_ALERTS:
       bg_height = small_alert_height
     elif event_name == 'laneChangeBlocked':
       bg_height = medium_alert_height

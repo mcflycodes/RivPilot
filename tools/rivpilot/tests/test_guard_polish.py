@@ -2,7 +2,6 @@
 import gzip
 import json
 from dataclasses import replace
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -77,22 +76,12 @@ def test_raw_and_debounced_uncertainty_cannot_change_control(monkeypatch, field)
 
 
 @pytest.mark.parametrize('first', ['uncertainStop', 'speedBelowTarget'])
-def test_take_control_explicitly_wins_and_each_episode_sounds_once(first):
+def test_speed_below_target_keeps_visual_precedence_without_chimes(first):
   from opendbc.car import structs
   from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
-  from openpilot.selfdrive.ui.soundd import Soundd, AudibleAlert
-  sound = Soundd.__new__(Soundd)
-  sound.current_alert = AudibleAlert.none
-  sound.current_sound_frame = 0
-  sound.pending_stop = False
-  sound.current_volume = 1.
-  sound.loaded_sounds = {AudibleAlert.prompt: np.ones(10)}
   plan = custom.LongitudinalPlanSP.new_message()
   plan.speedGuard.episodes = plan.speedGuard.uncertainEpisodes = 1
   manager = AlertManager()
-  starts = {'speedBelowTarget': 0, 'uncertainStop': 0}
-  class SM(dict):
-    updated = {'selfdriveState': True}
   for frame in range(100):
     names = [first] if frame < 10 else ['uncertainStop', 'speedBelowTarget'] if frame < 60 else ['uncertainStop']
     receiver = events.EventsSP()
@@ -100,21 +89,13 @@ def test_take_control_explicitly_wins_and_each_episode_sounds_once(first):
       receiver.add(getattr(custom.OnroadEventSP.EventName, name))
     alerts = receiver.create_alerts([events.ET.WARNING], [structs.CarParams(), structs.CarState(),
                                                         {'longitudinalPlanSP': plan}, False, 0, None])
-    if len(alerts) == 2:
-      by_name = {a.alert_type.split('/')[0]: a for a in alerts}
-      assert by_name['speedBelowTarget'].priority > by_name['uncertainStop'].priority
     manager.add_many(frame, alerts)
     manager.process_alerts(frame, set())
     selected = manager.current_alert
     if 10 <= frame < 60:
       assert selected.alert_text_1 == 'Speed below target'
       assert selected.alert_text_2 == 'Check road / take control'
-    sound.get_audible_alert(SM(selfdriveState=SimpleNamespace(
-      alertSound=SimpleNamespace(raw=selected.audible_alert), alertType=selected.alert_type)))
-    if sound.current_alert == AudibleAlert.prompt and sound.current_sound_frame == 0:
-      starts[selected.alert_type.split('/')[0]] += 1
-    sound.current_sound_frame = 10
-  assert starts == {'speedBelowTarget': 1, 'uncertainStop': 1}
+    assert selected.audible_alert == events.AudibleAlert.none
 
 
 def test_recovery_log_says_not_yet_eligible(monkeypatch):
