@@ -97,6 +97,10 @@ UPSTREAM_DIRS = [
   "openpilot/sunnypilot/selfdrive/controls/lib/tests",
   "openpilot/selfdrive/controls/tests",
 ]
+# Run this lightweight source-level check without collecting the other modeld tests.
+UPSTREAM_FILES = [
+  "openpilot/sunnypilot/modeld_v2/tests/test_action_curvature_floor.py",
+]
 NEEDS_SCONS = {
   "openpilot/selfdrive/controls/tests/test_following_distance.py": "acados MPC solver (scons)",
   "openpilot/selfdrive/controls/tests/test_leads.py": "VisionIPC via process_replay (scons)",
@@ -275,9 +279,10 @@ def check_patches(root, workdir):
 
 
 def upstream_modules_on_disk(root):
-  found = set()
+  root = Path(root)
+  found = {m for m in UPSTREAM_FILES if (root / m).is_file()}
   for d in UPSTREAM_DIRS:
-    for path in (Path(root) / d).glob("test_*.py"):
+    for path in (root / d).glob("test_*.py"):
       found.add(str(path.relative_to(root)))
   return found - set(NEEDS_SCONS)
 
@@ -571,7 +576,8 @@ def harness_items(root):
   root = Path(root)
   from _pytest.config.findpaths import CONFIG_LOADERS_BY_NAME  # pytest's own list of configuration file names
   targets = [Path(PATCH_TESTS), *(Path(d) for d in UPSTREAM_DIRS)]
-  folders = sorted({anc for t in targets for anc in (t, *t.parents)})
+  folders = sorted({anc for t in targets for anc in (t, *t.parents)}
+                   | {parent for m in UPSTREAM_FILES for parent in Path(m).parents})
   items = {BASELINE_GENERATOR: file_digest(root / BASELINE_GENERATOR)}
   tree_seeds = [("gate package", p.relative_to(root)) for p in sorted((root / GATE_PACKAGE).glob("*.py"))]
   tree_seeds += [("harness file", Path(rel)) for rel in HARNESS_FILES]

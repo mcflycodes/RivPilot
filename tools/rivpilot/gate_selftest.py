@@ -464,6 +464,9 @@ CASES = [
    lambda t: first_statement(t, PLANNER_TEST, "  def test_cap_still_wins_the_speed_contest(self):\n",
                             "    raise AttributeError('selftest')\n"),
    "NEW ERROR"),
+  ("modeld v2 curvature floor reverted", "upstream",
+   lambda t: edit(t, "openpilot/sunnypilot/modeld_v2/modeld.py", "max(2.5, v_ego)", "max(1.0, v_ego)"),
+   "NEW FAILURE: openpilot/sunnypilot/modeld_v2/tests/test_action_curvature_floor.py::test_action_curvature_floor"),
 ]
 # session-finalization faults (N5), each against both test gates: an abort after the tests ran must
 # be rejected whatever exit status it chooses, and however the finalization hook chain is left
