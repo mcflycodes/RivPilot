@@ -7,6 +7,18 @@
     "(path:line). A new entry needs the repository owner's approval."
   ],
   "patch_tests": [
+    "tools/rivpilot/tests/test_force_decel.py::test_force_decel_off_bit_exact_randomized_frames[combined]",
+    "tools/rivpilot/tests/test_force_decel.py::test_force_decel_off_bit_exact_randomized_frames[legacy]",
+    "tools/rivpilot/tests/test_force_decel.py::test_force_decel_off_bit_exact_randomized_frames[model]",
+    "tools/rivpilot/tests/test_force_decel.py::test_force_decel_reaches_upstream_bound[0-combined]",
+    "tools/rivpilot/tests/test_force_decel.py::test_force_decel_reaches_upstream_bound[0-legacy]",
+    "tools/rivpilot/tests/test_force_decel.py::test_force_decel_reaches_upstream_bound[0-model]",
+    "tools/rivpilot/tests/test_force_decel.py::test_force_decel_reaches_upstream_bound[3-combined]",
+    "tools/rivpilot/tests/test_force_decel.py::test_force_decel_reaches_upstream_bound[3-legacy]",
+    "tools/rivpilot/tests/test_force_decel.py::test_force_decel_reaches_upstream_bound[3-model]",
+    "tools/rivpilot/tests/test_force_decel.py::test_force_decel_revokes_active_recovery_until_released",
+    "tools/rivpilot/tests/test_force_decel.py::test_force_decel_wins_over_sla_raise[combined-off]",
+    "tools/rivpilot/tests/test_force_decel.py::test_force_decel_wins_over_sla_raise[combined-on]",
     "tools/rivpilot/tests/test_drive_report.py::test_standstill_departure_and_stopping_drift",
     "tools/rivpilot/tests/test_drive_report.py::test_speed_step_and_recovery_evidence[True]",
     "tools/rivpilot/tests/test_drive_report.py::test_speed_step_and_recovery_evidence[False]",
