@@ -34,10 +34,12 @@ def test_unknown_invalidates_immediately(speed):
 
 def test_corruption_counter_jump_and_recovery():
   observer = RivianTSR()
-  assert observer.update(frames(counter=15), 10.) > 0
-  assert observer.update(frames(counter=0), 10.1) > 0
+  assert observer.update(frames(counter=14), 10.) > 0
+  assert observer.update(frames(counter=0), 10.1) > 0  # the truck's counter wraps 14 -> 0 (archived CAN), never through 15
   assert observer.update(frames(counter=3), 10.2) == 0
   assert observer.update(frames(counter=4), 10.3) > 0
+  assert observer.update(frames(counter=15), 10.35) == 0 and observer.fault  # 15 is not part of the sequence
+  observer.counter = 4
   corrupt = frames(counter=5)
   address, data, bus = corrupt[0][1][1]
   corrupt[0][1][1] = (address, bytes([data[0] ^ 1]) + data[1:], bus)

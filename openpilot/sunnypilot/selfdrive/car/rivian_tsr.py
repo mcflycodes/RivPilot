@@ -17,6 +17,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_safety impor
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import LIMIT_MIN_SPEED
 
 TIMEOUT = 2.0
+COUNTER_PERIOD = 15  # ACM_tsrCmd_Counter wraps 14 -> 0
 
 
 class RivianTSR:
@@ -60,7 +61,9 @@ class RivianTSR:
         if checksum.calc_checksum is None or checksum.get_raw_value(data) != checksum.calc_checksum(address, checksum, bytearray(data)):
           continue
         counter = int(signals['ACM_tsrCmd_Counter'].get_raw_value(data))
-        continuous = self.counter is None or counter == (self.counter + 1) % 16
+        # The truck's counter runs 0..14 (modulo COUNTER_PERIOD, measured on archived drives: 14 -> 0 every 1.5 s at 10 Hz),
+        # not the 4-bit field's full 0..15; a 15 is itself a discontinuity.
+        continuous = self.counter is None or counter == (self.counter + 1) % COUNTER_PERIOD
         self.counter = counter
         self.last_frame = now
         self.speed = signals['ACM_tsrSpdDisClsMain'].get_raw_value(data)
