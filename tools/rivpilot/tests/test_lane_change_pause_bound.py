@@ -23,6 +23,7 @@ from openpilot.cereal import log, custom
 from opendbc.car.structs import car
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.controls.lib import lane_change_override as lco
+from openpilot.selfdrive.controls.lib.drive_helpers import MAX_LATERAL_JERK
 from openpilot.selfdrive.controls.lib.lane_change_override import LaneChangeOverride, lane_keeping_plan
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
 from openpilot.selfdrive.selfdrived.events import ET
@@ -263,7 +264,8 @@ def test_presentation_prompt_then_quiet_and_the_retained_alert_follows():
   quiet = show(1)  # The prompt's one-second minimum must not outlive the downgrade.
   assert quiet.alert_size == AlertSize.small and quiet.alert_status == AlertStatus.normal
   assert quiet.audible_alert == log.SelfdriveState.AudibleAlert.none
-  assert quiet.alert_text_1 == 'Lane change paused' and 'paused' in quiet.alert_text_2
+  assert quiet.alert_text_1 == 'Steering paused: steer manually'  # The instruction where every renderer shows it.
+  assert quiet.alert_text_2 == 'Lane change interrupted'
   assert set(EVENTS_SP[QUIET]) == {ET.WARNING}
   guard._release()
   assert show(2).alert_text_1 == ''
@@ -299,7 +301,7 @@ def test_stop_downgrades_the_siren_at_once_and_drops_the_retained_alert():
   ev.add(guard.pause_event)
   am.add_many(1001, ev.create_alerts([ET.WARNING], []))
   am.process_alerts(1001, set())
-  assert am.current_alert.alert_text_1 == 'Lane change paused'  # No four-second minimum keeps the siren.
+  assert am.current_alert.alert_text_1 == 'Lane change paused'  # No four-second minimum keeps the siren; the prompt (age < 5 s).
   assert tick(guard, cs, model, 1000)
   assert guard.pause_event == QUIET
 
@@ -340,12 +342,12 @@ def test_measured_curvature_is_controlsd_s_steering_angle_curvature():
                        tireStiffnessRearPerMass=110., steerRatio=15.2)
   guard = LaneChangeOverride(cp)
   cs = SimpleNamespace(steeringAngleDeg=12., vEgo=15.)
-  lp = SimpleNamespace(angleOffsetDeg=1.5, roll=.01, stiffnessFactor=.9, steerRatio=14.8)
+  lp = estimator(angleOffsetDeg=1.5, roll=.01, stiffnessFactor=.9, steerRatio=14.8)
   vm = VehicleModel(cp)
   vm.update_params(.9, 14.8)
   expected = -vm.calc_curvature(math.radians(10.5), 15., .01)
   assert guard.measured_curvature(cs, lp, True) == pytest.approx(expected)
-  assert guard.measured_curvature(cs, lp, False) is None
+  assert guard.measured_curvature(cs, lp, False) is None  # Stale or invalid message.
   assert LaneChangeOverride().measured_curvature(cs, lp, True) is None  # No CarParams: the driver path is unavailable.
   cs, model = inputs()
   cs.steeringAngleDeg = 0.
@@ -357,8 +359,7 @@ def test_measured_curvature_is_controlsd_s_steering_angle_curvature():
 
   sm = SM(modelV2=model, carStateSP=SimpleNamespace(bsmValid=True, wheelTouchValid=False, wheelTouched=False),
           modelDataV2SP=SimpleNamespace(laneTurnDirection=custom.ModelDataV2SP.TurnDirection.none),
-          lateralManeuverPlan=SimpleNamespace(desiredCurvature=.004),
-          vehicleParameters=SimpleNamespace(angleOffsetDeg=0., roll=0., stiffnessFactor=1., steerRatio=15.2))
+          lateralManeuverPlan=SimpleNamespace(desiredCurvature=.004), vehicleParameters=estimator())
   mads = SimpleNamespace(enabled_toggle=True, enabled=True)
   with mock.patch.object(guard, 'update', wraps=guard.update) as update:
     guard.update_from_state(False, mads, cs, sm)
@@ -372,6 +373,236 @@ def test_lane_keeping_plan_tolerates_a_stopped_vehicle_s_filtered_speed():
   assert lane_keeping_plan(model, -0.0009)
   assert lane_keeping_plan(model, 0.)
   assert not lane_keeping_plan(model, -1.)
+
+
+def estimator(valid=True, **kw):
+  """A vehicleParameters payload as paramsd publishes it: the per-input range flags and the overall flag."""
+  lp = SimpleNamespace(angleOffsetDeg=0., roll=0., stiffnessFactor=1., steerRatio=15.2, valid=valid,
+                       steerRatioValid=True, stiffnessFactorValid=True, angleOffsetValid=True)
+  for k, v in kw.items():
+    setattr(lp, k, v)
+  return lp
+
+
+CP = SimpleNamespace(brand='rivian', rotationalInertiaPerMass=2.6, wheelbase=3.45, centerToFront=1.7, tireStiffnessFrontPerMass=90.,
+                     tireStiffnessRearPerMass=110., steerRatio=15.2)
+
+
+def test_invalid_estimator_payload_never_releases_even_when_a_distorted_model_agrees():
+  # paramsd sets the message validity and the payload's own flag separately: the payload says whether the
+  # steer ratio, stiffness, offsets and roll are in range. A distorted steer ratio makes a straight wheel
+  # look like any curvature at all, so a payload that is not valid gives no measured path.
+  guard = LaneChangeOverride(CP)
+  cs = SimpleNamespace(steeringAngleDeg=12., vEgo=15.)
+  good = estimator()
+  assert guard.measured_curvature(cs, good, True) is not None
+  for bad in (estimator(valid=False), estimator(valid=False, steerRatio=0.5, steerRatioValid=False),
+              estimator(steerRatioValid=False), estimator(stiffnessFactorValid=False), estimator(angleOffsetValid=False),
+              estimator(steerRatio=float('nan')), estimator(roll=float('inf')), estimator(angleOffsetDeg=float('nan')),
+              estimator(steerRatio=0.), estimator(stiffnessFactor=0.05)):
+    assert guard.measured_curvature(cs, bad, True) is None
+  assert guard.measured_curvature(SimpleNamespace(steeringAngleDeg=float('nan'), vEgo=15.), good, True) is None
+
+  class SM(dict):
+    valid = {'modelV2': True, 'modelDataV2SP': True, 'lateralManeuverPlan': False, 'carStateSP': True, 'vehicleParameters': True}
+    alive = dict(valid)
+    logMonoTime = {'modelV2': 0}
+
+  cs, model = inputs()
+  cs.steeringTorque = -1.
+  assert tick(guard, cs, model, 5)
+  settled(cs, model)
+  model.laneLines = []
+  model.action.desiredCurvature = 0.
+  cs.steeringAngleDeg = 0.  # Straight wheel, zero command: perfect agreement on a valid estimator.
+  distorted = estimator(valid=False, steerRatio=0.3, steerRatioValid=False)
+  sm = SM(modelV2=model, carStateSP=SimpleNamespace(bsmValid=True, wheelTouchValid=False, wheelTouched=False),
+          modelDataV2SP=SimpleNamespace(laneTurnDirection=custom.ModelDataV2SP.TurnDirection.none),
+          lateralManeuverPlan=SimpleNamespace(desiredCurvature=0.), vehicleParameters=distorted)
+  mads = SimpleNamespace(enabled_toggle=True, enabled=True)
+  for frame in range(1, 1001):  # Fresh model ids throughout, lamps off: only the estimator is wrong.
+    SM.logMonoTime['modelV2'] = frame // 5
+    assert guard.update_from_state(False, mads, cs, sm)
+  assert guard.agreement_frames == 0
+  sm['vehicleParameters'] = estimator()  # The same inputs with a valid payload release in ten publications.
+  for frame in range(1001, 1060):  # Eleven publications: the id of the last invalid frame is not fresh.
+    SM.logMonoTime['modelV2'] = frame // 5
+    guard.update_from_state(False, mads, cs, sm)
+  assert not guard.paused
+  sm['vehicleParameters'] = estimator()
+  guard.paused, guard.direction, guard.was_enabled = True, LEFT, True
+  guard.off_samples, guard.off_time = 300, 3.
+  for frame in range(2000, 2040):  # Agreement under way, then the payload goes invalid: the count resets.
+    SM.logMonoTime['modelV2'] = frame // 5
+    guard.update_from_state(False, mads, cs, sm)
+  assert guard.agreement_frames == 8 and guard.paused
+  sm['vehicleParameters'] = estimator(valid=False)
+  SM.logMonoTime['modelV2'] = 408
+  assert guard.update_from_state(False, mads, cs, sm)
+  assert guard.agreement_frames == 0
+
+
+def test_alert_cleanup_uses_the_real_alertmanager_keys():
+  from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP as Receiver
+  names = Receiver()
+  assert {e: f'{names.get_event_name(e)}/warning' for e in lco.PAUSE_ALERT_KEYS} == lco.PAUSE_ALERT_KEYS
+  guard, cs, model = paused_guard(command=.004)
+  cs.steeringPressed = True
+  am = AlertManager()
+  for frame in range(1, 700):
+    tick(guard, cs, model, actual_curvature=0.)
+    ev = EventsSP()
+    ev.add(guard.pause_event)
+    guard.clear_inactive_alerts(am)
+    am.add_many(frame, ev.create_alerts([ET.WARNING], []))
+    am.process_alerts(frame, set())
+    key = lco.PAUSE_ALERT_KEYS[guard.pause_event]
+    assert set(am.alerts) == {key}  # The current alert is kept and the integer enum never leaks into a key.
+    if frame == 1:
+      first = am.alerts[key].start_frame
+    elif guard.pause_event == PROMPT:
+      assert am.alerts[key].start_frame == first  # Bookkeeping is not reset every frame.
+  assert guard.pause_event == QUIET
+  assert am.alerts[lco.PAUSE_ALERT_KEYS[QUIET]].start_frame >= 500
+
+
+# controlsd's post-selection pipeline with lane centering and off-track compensation ENABLED.
+class CenteringParams:
+  def __init__(self, enabled):
+    self.values = {'LaneCenteringEnabled': enabled, 'LaneCenteringOffset': 0., 'LaneCenteringE2EAuthority': 0., 'LaneCenteringGain': 1.,
+                   'LaneCenteringDeadband': 0., 'LaneCenteringSingleLine': False, 'LaneCenteringSingleLineEdgeDist': 1.5,
+                   'LaneCenteringSingleLineLaneDist': 1.5, 'RivianOfftrackCompensationEnabled': enabled, 'RivianOfftrackCompensationGain': 1.}
+
+  def get_bool(self, key):
+    return bool(self.values[key])
+
+  def get(self, key, return_default=False):
+    return self.values[key]
+
+
+def controls(enabled=True):
+  from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
+  from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import LaneCenteringController
+  from openpilot.sunnypilot.selfdrive.controls.lib.rivian_offtrack import RivianOfftrack
+  c = ControlsExt.__new__(ControlsExt)
+  c.CP = CP
+  c.lane_centering = LaneCenteringController(CenteringParams(enabled))
+  c.rivian_offtrack = RivianOfftrack(CP, CenteringParams(enabled))
+  c.lane_centering.get_params()
+  c.rivian_offtrack.get_params()
+  c.lane_change_paused = False
+  c.pause_handover_frames = 0
+  return c
+
+
+def off_center_model(offset=0.8):
+  """Lane lines placing the car well off center, so lane centering demands its full correction."""
+  import numpy as np
+  xs = np.linspace(0., 50., 52)
+  line = lambda y: SimpleNamespace(x=xs.copy(), y=np.full_like(xs, y), yStd=np.full_like(xs, .1))  # noqa: E731
+  return SimpleNamespace(laneLines=[line(0.), line(-1.8 + offset), line(1.8 + offset), line(0.)], laneLineProbs=[0., .9, .9, 0.],
+                         laneLineStds=[0., .1, .1, 0.], position=line(0.), meta=SimpleNamespace(laneChangeState=log.LaneChangeState.off))
+
+
+def resume(c, *, speed, measured, command, frames, paused_first=50, model=None, measured_path=None):
+  """Drive the pipeline through a pause and its release. Yields (frame after release, target, measured)."""
+  model = model or off_center_model()
+  cs = SimpleNamespace(vEgo=speed, leftBlinker=False, rightBlinker=False, steeringPressed=False)
+  prev = measured
+  for frame in range(-paused_first, frames):
+    released = frame >= 0
+    m = measured if measured_path is None else measured_path(frame)
+    prev, _ = c.lateral_target(command if released else m, model, cs, released, True, not released, m, prev, 0.)
+    if released:
+      yield frame, prev, m
+
+
+def within_bound(target, measured, speed):
+  return abs(target - measured) * speed ** 2 <= lco.MAX_COMMAND_ACCEL_ERROR + 1e-9
+
+
+def test_resumed_target_stays_within_the_agreement_bound_through_the_handover():
+  c = controls()
+  speed, measured = 25., .0004
+  command = measured + .99 * lco.MAX_COMMAND_ACCEL_ERROR / speed ** 2  # Agreed at the edge of the bound.
+  handover = round(lco.PAUSE_HANDOVER_TIME / DT)
+  first = None
+  for frame, target, m in resume(c, speed=speed, measured=measured, command=command, frames=handover + 200):
+    if frame == 0:
+      first = target
+    if frame < handover:
+      assert within_bound(target, m, speed), (frame, target)
+  assert first == pytest.approx(measured, abs=MAX_LATERAL_JERK / speed ** 2 * DT)  # Continuous with the driven path.
+  # Meaningful: once the handover ends, centering is free to pull toward the lane, past the bound.
+  assert not within_bound(target, measured, speed)
+  assert c.lane_centering.correction != 0.
+
+
+def test_without_the_handover_centering_would_leave_the_agreed_path_at_once():
+  c = controls()
+  c.CP = SimpleNamespace(brand='toyota', wheelbase=3.45)  # No handover on other brands: the pause itself is Rivian-only.
+  speed, measured = 25., 0.
+  for frame, target, _ in resume(c, speed=speed, measured=measured, command=0., frames=60):
+    if frame == 59:
+      assert not within_bound(target, measured, speed)  # The bound this fork holds through the handover.
+
+
+def test_handover_follows_the_driver_s_own_steering_and_the_off_track_widening():
+  c = controls()
+  speed = 8.  # A tight bend: off-track compensation widens the turn by its largest fraction here.
+  path = lambda frame: .03 + .0002 * frame  # noqa: E731  The driver keeps winding the wheel in.
+  handover = round(lco.PAUSE_HANDOVER_TIME / DT)
+  for frame, target, m in resume(c, speed=speed, measured=0., command=.03, frames=handover, measured_path=path):
+    assert within_bound(target, m, speed), (frame, target, m)
+
+
+def test_handover_band_never_widens_below_the_release_speed():
+  assert lco.handover_curvature(1., 0., 2.) == lco.handover_curvature(1., 0., lco.DRIVER_AGREEMENT_MIN_SPEED)
+  assert lco.handover_curvature(1., 0., 10.) == pytest.approx(lco.MAX_COMMAND_ACCEL_ERROR / 100.)
+  assert lco.handover_curvature(-1., .001, 10.) == pytest.approx(.001 - lco.MAX_COMMAND_ACCEL_ERROR / 100.)
+  assert lco.handover_curvature(.0005, 0., 10.) == .0005
+
+
+def test_handover_holds_centering_off_and_a_new_pause_rearms_it():
+  from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import LaneCenteringController, STEER_HOLD_OFF
+  lc = LaneCenteringController(CenteringParams(True))
+  lc.hold_off(3.)
+  assert lc.steer_hold_frames == 300
+  lc.hold_off(1.)
+  assert lc.steer_hold_frames == 300  # Never shortens an existing hold.
+  lc.steer_hold_frames = round(STEER_HOLD_OFF / DT)
+  c = controls()
+  handover = round(lco.PAUSE_HANDOVER_TIME / DT)
+  for _frame, _target, _ in resume(c, speed=20., measured=0., command=0., frames=handover):
+    assert not c.lane_centering.active
+  assert c.pause_handover_frames == 0
+  cs = SimpleNamespace(vEgo=20., leftBlinker=False, rightBlinker=False, steeringPressed=False)
+  c.lateral_target(0., off_center_model(), cs, False, True, True, 0., 0., 0.)  # Paused again.
+  c.lateral_target(0., off_center_model(), cs, True, True, False, 0., 0., 0.)  # Released again: a fresh handover.
+  assert c.pause_handover_frames == handover - 1
+
+
+def test_renderers_give_the_quiet_pause_the_compact_treatment():
+  import ast
+  root = Path(__file__).resolve().parents[3]
+  base = (root / 'openpilot/selfdrive/ui/onroad/alert_renderer.py').read_text()
+  tree = ast.parse(base)
+  compact = next(ast.literal_eval(node.value) for node in ast.walk(tree)
+                 if isinstance(node, ast.Assign) and any(getattr(t, 'id', None) == 'COMPACT_GUARD_ALERTS' for t in node.targets))
+  assert 'laneChangePausedQuiet' in compact and 'speedBelowTarget' in compact and 'uncertainStop' in compact
+  assert "alert.alert_type.split('/', 1)[0] in COMPACT_GUARD_ALERTS" in base  # tici: title and detail lines.
+  mici = (root / 'openpilot/selfdrive/ui/mici/onroad/alert_renderer.py').read_text()
+  assert 'from openpilot.selfdrive.ui.onroad.alert_renderer import' in mici and 'COMPACT_GUARD_ALERTS' in mici
+  assert 'elif event_name in COMPACT_GUARD_ALERTS:\n      bg_height = small_alert_height' in mici  # mici: compact height.
+  sp = (root / 'openpilot/selfdrive/ui/sunnypilot/onroad/alert_renderer.py').read_text()
+  assert 'self._draw_multiline_centered(alert.text1, rect' in sp  # sunnypilot: text1 only, so text1 carries the instruction.
+  from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP as Receiver
+  ev = Receiver()
+  ev.add(QUIET)
+  alert = ev.create_alerts([ET.WARNING], [])[0]
+  assert alert.alert_type == 'laneChangePausedQuiet/warning'
+  assert 'steer manually' in alert.alert_text_1 and 'paused' in alert.alert_text_1.lower()
+  assert alert.alert_size == AlertSize.small and alert.alert_status == AlertStatus.normal
 
 
 # Property tests over randomized 100 Hz input streams.

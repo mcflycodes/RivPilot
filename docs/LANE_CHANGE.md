@@ -115,12 +115,24 @@ publications**:
 - the command controlsd would resume with (the lateral maneuver plan when valid, else the model action)
   agrees with the curvature controlsd attributes to the current steering angle (its VehicleModel with the live
   steer ratio, stiffness, angle offset and roll): |command − driven| · v² <= **0.3 m/s²**, the same lateral
-  acceleration bound the measured path applies between command and lane bend.
+  acceleration bound the measured path applies between command and lane bend. The estimate counts only when
+  the `vehicleParameters` message is fresh and valid **and** its payload declares itself valid (paramsd sets
+  that separately, from the steer ratio, stiffness, offset and roll ranges), with every input finite and
+  plausible; a distorted model would make a false path agree with a false command.
 
-The driver's steering is then the reference: resuming changes nothing the driver is not already doing, and
-driver torque still overrides. A repeated publication, an invalid model, invalid BSM, an occupied blind spot,
-a lit lamp or a disagreeing command resets the count. The measured lane-keeping path remains as the
-alternative.
+This is **bounded agreement, not proof that the command is current**: at 5 m/s the bound admits a 0.012 1/m
+difference, at 25 m/s 0.0005 1/m. What it establishes is that resuming cannot steer more than 0.3 m/s² of
+lateral acceleration away from the path the driver is already holding, and driver torque still overrides.
+A repeated publication, an invalid model or estimator, invalid BSM, an occupied blind spot, a lit lamp or a
+disagreeing command resets the count. The measured lane-keeping path remains as the alternative.
+
+**Handover.** The release compared the raw command, but controlsd shapes it before steering: lane centering,
+off-track compensation and the curvature limits. Lane centering is reset while lateral is off and would
+otherwise start building a correction on the first resumed frame, with the driver's hands counting for
+nothing. So controlsd runs that whole post-selection pipeline in one place (`ControlsExt.lateral_target`),
+and for 1 s after any pause ends it holds lane centering off and clamps the shaped, limited target to
+within the same 0.3 m/s² band of the measured curvature. The first resumed target is therefore continuous
+with the driver's path, and nothing in the handover window steers toward a different one.
 
 There is **no release on pause age, at a stop, on a gear change or on an engagement edge**: a stale command,
 unknown blind spots or an unfinished maneuver may outlive all of those. If neither release is ever satisfied,

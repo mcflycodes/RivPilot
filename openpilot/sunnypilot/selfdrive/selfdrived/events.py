@@ -144,7 +144,9 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   EventNameSP.laneChangePausedQuiet: {
     # The same pause after its first seconds: steering stays paused until a measured release, so
     # say so persistently without holding the orange prompt on the screen.
-    ET.WARNING: Alert("Lane change paused", "Steering paused: steer manually",
+    # The instruction is text1: the tici and sunnypilot renderers show only text1 of a small alert, and
+    # the compact-guard treatment gives text2 its own line on the renderers that show it.
+    ET.WARNING: Alert("Steering paused: steer manually", "Lane change interrupted",
                       AlertStatus.normal, AlertSize.small, Priority.LOW,
                       VisualAlert.steerRequired, AudibleAlert.none, .2),
   },

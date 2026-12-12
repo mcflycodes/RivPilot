@@ -29,7 +29,24 @@ PAUSE_QUIET_TIME = 5.0  # s after which the pause shows as a small persistent in
 ESCALATION_MIN_SPEED = 2.5  # m/s; the siren needs a vehicle moving in Drive with valid speed, not a stop or creep.
 HANDS_OFF_SAMPLES = 200
 PAUSE_ESCALATION_SAMPLES = 300
-PAUSE_ALERTS = ('laneChangePaused/warning', 'laneChangePausedQuiet/warning', 'laneChangePausedTakeControl/warning')
+PAUSE_HANDOVER_TIME = 1.0  # s after a release during which controlsd holds its target within the agreement bound of the driven path.
+# AlertManager keys the pause events as EventsSP names them; the enum values are integers.
+PAUSE_ALERT_KEYS = {
+  custom.OnroadEventSP.EventName.laneChangePaused: 'laneChangePaused/warning',
+  custom.OnroadEventSP.EventName.laneChangePausedQuiet: 'laneChangePausedQuiet/warning',
+  custom.OnroadEventSP.EventName.laneChangePausedTakeControl: 'laneChangePausedTakeControl/warning',
+}
+
+
+def handover_curvature(target, measured, v_ego):
+  """A resumed target held within the agreement bound of the path the driver is steering.
+
+  The driver-path release compared the raw command with the driven curvature; lane centering, off-track
+  compensation and the limits then shape that command in controlsd. During the handover the shaped target may
+  not leave the band the release accepted, so resuming never steers toward a different path than the driver's.
+  The band never widens below DRIVER_AGREEMENT_MIN_SPEED, the lowest speed at which a release can happen."""
+  band = MAX_COMMAND_ACCEL_ERROR / max(v_ego, DRIVER_AGREEMENT_MIN_SPEED) ** 2
+  return float(min(max(target, measured - band), measured + band))
 
 
 def bsm_data_valid(sm):
@@ -134,18 +151,27 @@ class LaneChangeOverride:
   def clear_inactive_alerts(self, manager):
     # AlertManager otherwise retains an alert's minimum display time (four seconds for the critical
     # one), even after the driver starts steering, the pause ends or the presentation changes.
-    current = f'{self.pause_event}/warning' if self.paused else None
-    for alert in PAUSE_ALERTS:
+    current = PAUSE_ALERT_KEYS[self.pause_event] if self.paused else None
+    for alert in PAUSE_ALERT_KEYS.values():
       if alert != current:
         manager.alerts.pop(alert, None)
     if self.paused:
       manager.alerts.pop('laneChangeDataUnavailable/warning', None)
 
   def measured_curvature(self, cs, lp, lp_valid):
-    """The curvature controlsd attributes to the current steering angle, with its VehicleModel, offset and roll."""
-    if self.VM is None or not lp_valid:
+    """The curvature controlsd attributes to the current steering angle, with its VehicleModel, offset and roll.
+
+    None unless the estimate is usable: the message must be fresh and valid, the payload must declare itself
+    valid (paramsd reports that separately, from the steer ratio, stiffness, offset and roll ranges), and every
+    input must be finite and plausible. A distorted model would make a false path agree with a false command."""
+    if self.VM is None or not lp_valid or not lp.valid:
       return None
-    self.VM.update_params(max(lp.stiffnessFactor, 0.1), max(lp.steerRatio, 0.1))
+    if not (lp.steerRatioValid and lp.stiffnessFactorValid and lp.angleOffsetValid):
+      return None
+    inputs = (lp.steerRatio, lp.stiffnessFactor, lp.angleOffsetDeg, lp.roll, cs.steeringAngleDeg, cs.vEgo)
+    if not all(math.isfinite(x) for x in inputs) or lp.steerRatio <= 0.1 or lp.stiffnessFactor <= 0.1:
+      return None
+    self.VM.update_params(lp.stiffnessFactor, lp.steerRatio)
     return -self.VM.calc_curvature(math.radians(cs.steeringAngleDeg - lp.angleOffsetDeg), cs.vEgo, lp.roll)
 
   def update_from_state(self, enabled, mads, cs, sm):

@@ -13,7 +13,6 @@ from openpilot.common.swaglog import cloudlog
 
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.vehicle_model import VehicleModel
-from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, STEER_ANGLE_SATURATION_THRESHOLD
@@ -147,11 +146,10 @@ class Controls(ControlsExt):
       new_desired_curvature = self.sm['lateralManeuverPlan'].desiredCurvature if CC.latActive else self.curvature
     else:
       new_desired_curvature = model_v2.action.desiredCurvature if CC.latActive else self.curvature
-    new_desired_curvature = self.lane_centering.update(new_desired_curvature, model_v2, CS.vEgo,
-                                                       bool(CS.leftBlinker or CS.rightBlinker), CC.latActive,
-                                                       bool(self.sm.all_checks(['modelV2'])), CS.steeringPressed)
-    new_desired_curvature = self.rivian_offtrack.update(new_desired_curvature, CC.latActive)
-    self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
+    self.desired_curvature, curvature_limited = self.lateral_target(new_desired_curvature, model_v2, CS, CC.latActive,
+                                                                    bool(self.sm.all_checks(['modelV2'])),
+                                                                    bool(self.sm['selfdriveStateSP'].laneChangePaused),
+                                                                    self.curvature, self.desired_curvature, lp.roll)
     lat_delay = self.sm["lateralDelay"].lateralDelay + get_lat_smooth_seconds(CS.vEgo, self.CP.lateralSmoothSeconds)
 
     actuators.curvature = self.desired_curvature

@@ -11,11 +11,14 @@ from openpilot.cereal import log, custom
 
 from opendbc.car import structs
 from openpilot.common.params import Params
+from openpilot.common.realtime import DT_CTRL
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import BlinkerPauseLateral
+from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
+from openpilot.selfdrive.controls.lib.lane_change_override import PAUSE_HANDOVER_TIME, handover_curvature
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import LaneCenteringController
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_v0 import LatControlTorque as LatControlTorqueV0
 from openpilot.sunnypilot.selfdrive.controls.lib.rivian_offtrack import RivianOfftrack
@@ -30,6 +33,8 @@ class ControlsExt(ModelStateBase):
     self.blinker_pause_lateral = BlinkerPauseLateral()
     self.lane_centering = LaneCenteringController(params)
     self.rivian_offtrack = RivianOfftrack(CP, params)
+    self.lane_change_paused = False
+    self.pause_handover_frames = 0
 
     cloudlog.info("controlsd_ext is waiting for CarParamsSP")
     self.CP_SP = messaging.log_from_bytes(params.get("CarParamsSP", block=True), custom.CarParamsSP)
@@ -61,6 +66,37 @@ class ControlsExt(ModelStateBase):
         self.lat_delay = get_lat_delay(self.params, sm["lateralDelay"].lateralDelay)
 
       self._param_update_time = time.monotonic()
+
+  def lateral_target(self, command: float, model_v2, CS, lat_active: bool, model_valid: bool, lane_change_paused: bool,
+                     measured_curvature: float, prev_curvature: float, roll: float) -> tuple[float, bool]:
+    """Everything controlsd applies between selecting the command and steering to it: lane centering,
+    off-track compensation, the pause handover and the curvature limits. One place, so the guard's
+    release in selfdrived and the target controlsd resumes with cannot drift apart.
+
+    A Rivian lane-change pause ends only when the command agrees with the driven path (or the lane plan).
+    For PAUSE_HANDOVER_TIME after it ends, lane centering stays off (it starts from zero either way:
+    lateral was inactive) and the shaped, limited target is held within the agreement bound of the
+    measured curvature, so the first resumed frames steer to the path the driver is already on."""
+    if self.CP.brand == 'rivian':
+      if self.lane_change_paused and not lane_change_paused:
+        self.pause_handover_frames = round(PAUSE_HANDOVER_TIME / DT_CTRL)
+        self.lane_centering.hold_off(PAUSE_HANDOVER_TIME)
+      self.lane_change_paused = lane_change_paused
+    handover = self.pause_handover_frames > 0
+    if handover:
+      self.pause_handover_frames -= 1
+
+    target = self.lane_centering.update(command, model_v2, CS.vEgo, bool(CS.leftBlinker or CS.rightBlinker), lat_active,
+                                        model_valid, CS.steeringPressed)
+    target = self.rivian_offtrack.update(target, lat_active)
+    if handover and lat_active:
+      target = handover_curvature(target, measured_curvature, CS.vEgo)
+    target, limited = clip_curvature(CS.vEgo, prev_curvature, target, roll)
+    if handover and lat_active:
+      # The rate limit works from the previous target; if the driver's own steering moved faster than it,
+      # the driven path is still the reference.
+      target = handover_curvature(target, measured_curvature, CS.vEgo)
+    return target, limited
 
   def get_lat_active(self, sm: messaging.SubMaster) -> bool:
     if self.CP.brand == 'rivian' and sm['selfdriveStateSP'].laneChangePaused:

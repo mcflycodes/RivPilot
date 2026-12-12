@@ -24,7 +24,9 @@ RivPilot release notes
   of the drive, and its hands-off siren later fired while the truck sat stopped in Drive. A pause now also
   ends when, over ten fresh model publications with both lamps off, fresh BSM, both blind spots clear, the
   maneuver over, a valid speed of at least 5 m/s in Drive, the command controlsd would resume with matches the
-  curvature of the driver's own steering within 0.3 m/s²; hands may stay on the wheel. There is no release on
+  curvature of the driver's own steering within 0.3 m/s² (bounded agreement on a valid estimator, not proof
+  the command is current); hands may stay on the wheel. For one second after any pause ends, controlsd holds
+  lane centering off and keeps its shaped target within that band of the driven path. There is no release on
   age, at a stop, on a gear change or on an engagement edge. The take-control siren needs its two hands-off
   seconds while enabled and moving in Drive with a valid speed of at least 2.5 m/s; a stop, creep, Park,
   Neutral, Reverse, an invalid speed or MADS off resets it and drops the retained critical alert at once.

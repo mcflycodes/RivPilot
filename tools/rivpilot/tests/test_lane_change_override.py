@@ -357,7 +357,7 @@ def test_escalation_uses_pause_age_and_hands_off_not_expired_tap():
   ev.add(guard.pause_event)
   am.add_many(1001, ev.create_alerts([ET.WARNING], []))
   am.process_alerts(1001, set())
-  assert am.current_alert.alert_text_1 == 'Lane change paused'  # No retained four-second siren.
+  assert am.current_alert.alert_text_1 == 'Steering paused: steer manually'  # No retained four-second siren; the quiet form after 5 s.
 
 
 def test_desire_probability_without_our_pulse_never_creates_a_pause():
