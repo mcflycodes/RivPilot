@@ -22,8 +22,8 @@ dependencies = [
 
   # core
   "scons",
-  "pycapnp==2.1.0",  # 2.2 introduces a memory leak due to cyclic references
-  "numpy >=2.0",
+  "pycapnp==2.2.4",  # 2.2 introduces a memory leak due to cyclic references
+  "numpy>=2.5.5",
 
   # vendored native dependencies
   "comma-deps-capnproto",
@@ -42,7 +42,7 @@ dependencies = [
   "inputs",
 
   # offroad regional control-map compiler (binary wheels, no on-device build)
-  "osmium==4.1.1",
+  "osmium==4.3.2",
 
   # sunnypilot
   "pyzmq",  # sunnypilot/system/statsd, sunnypilot/sunnylink/statsd
@@ -77,7 +77,7 @@ tools = [
   "matplotlib",
 
   # LFS uploads (lfs.py pre-push)
-  "hf-xet==1.7.0",
+  "hf-xet==1.8.2",
 
   "comma-deps-imgui",
   "comma-deps-bootstrap-icons",
