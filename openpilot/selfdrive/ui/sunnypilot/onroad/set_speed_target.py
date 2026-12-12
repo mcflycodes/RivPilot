@@ -125,6 +125,25 @@ def compact_boxes(rect: Box, bar: Box) -> tuple[Box, Box]:
   return number, Box(x, below_y, w, max(0., rect.bottom - COMPACT_BOTTOM_MARGIN - below_y))
 
 
+ELIDE = "."  # an abbreviation mark the app font always has (no ellipsis glyph is guaranteed)
+
+
+def fit_text(measure, text: str, size: int, min_size: int, width: float) -> tuple[str, int]:
+  """The text and font size to draw in a column width: the largest size down to min_size that fits, then, at min_size,
+  the text cut short with an abbreviation mark ("LIM."), or nothing at all. measure(text, size) is the drawn width.
+  Whatever comes back is never wider than the column."""
+  size = max(size, min_size)
+  while size > min_size and measure(text, size) > width:
+    size -= 1
+  if measure(text, size) <= width:
+    return text, size
+  for end in range(len(text) - 1, 0, -1):
+    short = text[:end].rstrip() + ELIDE
+    if measure(short, size) <= width:
+      return short, size
+  return "", size
+
+
 @dataclass(frozen=True)
 class TargetLine:
   kind: str  # LIMIT, SIGN, CURVE, MAP or TARGET
@@ -181,14 +200,20 @@ def _service_ok(sm, service: str) -> bool:
     return False
 
 
-def long_control_active(sm, received_car_control: bool, received_selfdrive: bool) -> bool:
-  """openpilot longitudinal control is actually commanding: selfdrived active (not preEnabled) and controlsd's longActive
-  without an override. ACC cancel clears it on the next carControl frame, whatever the planner last published."""
-  if not received_car_control or not received_selfdrive or not _service_ok(sm, 'carControl') or not _service_ok(sm, 'selfdriveState'):
+def long_control_active(sm, received_car_state: bool, received_car_control: bool, received_selfdrive: bool) -> bool:
+  """openpilot longitudinal control is actually commanding: the car's own cruise is engaged (carState.cruiseState.enabled,
+  what the Rivian carcontroller gates on), selfdrived is active (not preEnabled) and controlsd's longActive holds without
+  an override. The first carState frame with ACC off clears it, before selfdriveState or carControl catch up, whatever
+  the planner last published."""
+  if not received_car_state or not received_car_control or not received_selfdrive:
+    return False
+  if not all(_service_ok(sm, service) for service in ('carState', 'carControl', 'selfdriveState')):
     return False
   try:
-    selfdrive, car_control = sm['selfdriveState'], sm['carControl']
+    car_state, selfdrive, car_control = sm['carState'], sm['selfdriveState'], sm['carControl']
   except (KeyError, TypeError):
+    return False
+  if not _field(_field(car_state, 'cruiseState'), 'enabled', False):
     return False
   override = _field(_field(car_control, 'cruiseControl'), 'override', False)
   return bool(_field(selfdrive, 'active', False) and _field(car_control, 'longActive', False) and not override)

@@ -113,8 +113,9 @@ selection. It requires fresh qualification before map authority returns. A susta
 loss produces one four-second notification and an optional single chime per episode.
 The comma-four HUD keeps the set-speed box up while Assist applies. The big number is
 always your own selection; while openpilot longitudinal control is active
-(`selfdriveState.active` and `carControl.longActive` without an override) and the planner's
-effective target is at least 1 mph away from it, a line under the box shows that target
+(`carState.cruiseState.enabled`, `selfdriveState.active` and `carControl.longActive` without an
+override) and the planner's effective target is at least 1 mph away from it, a line under the
+box shows that target
 (`LIMIT 29`, `LIMIT 29 HELD` through grace or retention). `LIMIT` needs a qualified Assist
 limit (`effectiveTargetValid`, a real `appliedLimit`) whose `vTarget` is that target; any other
 Assist or cruise target reads `TARGET`. A zero or invalid target, an ACC cancel, or a planner

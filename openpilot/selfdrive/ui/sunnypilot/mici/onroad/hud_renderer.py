@@ -80,7 +80,8 @@ class HudRendererSP(HudRenderer):
       sm = ui_state.sm
       log_ns = getattr(sm, 'logMonoTime', None) or {}
       self._selection.update(self.set_speed, log_ns.get('carState', 0))
-      line = target_line(sm, received, long_control_active(sm, ui_state.received_since_started("carControl"),
+      line = target_line(sm, received, long_control_active(sm, ui_state.received_since_started("carState"),
+                                                           ui_state.received_since_started("carControl"),
                                                            ui_state.received_since_started("selfdriveState")),
                          self.set_speed, ui_state.is_metric, self._selection.settled(log_ns.get('longitudinalPlanSP', 0)))
     except Exception:
@@ -90,8 +91,10 @@ class HudRendererSP(HudRenderer):
       assist_applies = sla_target_display(ui_state.sm, received, self._engaged, ui_state.is_metric) is not None
     except Exception:
       assist_applies = False
+    # holds the box up without touching the set-speed-changed time, which only a real selection change (or a tap) moves:
+    # the MAX-box tap waits half a second after that, and a held box must still switch on a tap
     if line is not None or assist_applies:
-      self._set_speed_changed_time = rl.get_time() - 0.001
+      self._set_speed_held_time = rl.get_time()
 
     sp_engaged = ui_state.engaged
     if sp_engaged != self._sp_engaged:

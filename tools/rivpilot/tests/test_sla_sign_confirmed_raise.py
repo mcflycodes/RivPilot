@@ -1114,7 +1114,8 @@ def mici_update_state(rig, assist):
   # openpilot longitudinal actively commanding; the planner frame logged well after the selection last changed
   rig.sm['selfdriveState'] = SimpleNamespace(active=True)
   rig.sm['carControl'].longActive = True
-  for service in ('selfdriveState', 'carControl'):
+  rig.sm['carState'].cruiseState = SimpleNamespace(enabled=True)
+  for service in ('carState', 'selfdriveState', 'carControl'):
     rig.sm.alive[service] = rig.sm.valid[service] = True
   rig.sm.logMonoTime = {'carState': 10**9, 'longitudinalPlanSP': 2 * 10**9}
   ui_state = SimpleNamespace(sm=rig.sm, is_metric=False, received_since_started=lambda _s: True, engaged=True)
@@ -1132,7 +1133,7 @@ def mici_update_state(rig, assist):
   update = method('openpilot/selfdrive/ui/sunnypilot/mici/onroad/hud_renderer.py', 'HudRendererSP', '_update_state', namespace)
   # the base read the driver's selection from carState.vCruiseCluster, in km/h
   renderer = SimpleNamespace(set_speed=rig.set_speed * MPH * CV.MS_TO_KPH, is_cruise_set=True, set_speed_label=None, _engaged=True,
-                             set_speed_target=None, _set_speed_changed_time=0., _selection=SelectionTracker(),
+                             set_speed_target=None, _set_speed_changed_time=0., _set_speed_held_time=float('-inf'), _selection=SelectionTracker(),
                              blind_spot_indicators=SimpleNamespace(update=lambda: None), lane_centering_indicator=SimpleNamespace(update=lambda: None),
                              model_speed_button=SimpleNamespace(refresh=lambda: None, visible=lambda: False, model_on=False), _sp_engaged=True)
   update(renderer)
@@ -1146,7 +1147,8 @@ def test_mici_set_speed_box_keeps_the_selection_and_shows_the_target(rig):
   renderer = mici_update_state(rig, assist)
   assert renderer.set_speed == pytest.approx(60 * MPH * CV.MS_TO_KPH) and renderer.set_speed_label is None and renderer.is_cruise_set
   assert renderer.set_speed_target.text == 'SIGN 75'  # the confirmed limit plus offset, above the selection
-  assert renderer._set_speed_changed_time == pytest.approx(1. - 0.001)  # the box stays up while the target differs
+  assert renderer._set_speed_held_time == 1.  # the box stays up while the target differs
+  assert renderer._set_speed_changed_time == 0.  # without touching the set-speed-changed time (the MAX-box tap waits on it)
   assert assist.vTarget / MPH == pytest.approx(RAISED)  # the planner's target stays offset-inclusive
   rig.set_speed = 80
   camera(rig, 0)

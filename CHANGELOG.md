@@ -44,7 +44,7 @@ RivPilot release notes
   Curve braking survives model handback, and uncertain stops are visible in Autospeed too.
   See `docs/COMBINED_SPEED.md` "No silent slowdown".
 - Keep the driver's own set speed as the comma four's set-speed number. While openpilot longitudinal
-  control is actually active (not preEnabled, and gone the moment ACC cancels), when the planner's
+  control is actually active (not preEnabled, and gone on the first car-state frame with ACC off), when the planner's
   effective target is at least 1 mph away (a Speed Limit Assist, curve, map or held cap, or a sign
   raise), a compact yellow line under it shows that target and why: `LIMIT 38`, `LIMIT 29 HELD`,
   `SIGN 52`, `CURVE 41`, `MAP 35` or `TARGET 44`. `LIMIT` and `SIGN` need a qualified Assist limit

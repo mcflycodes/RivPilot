@@ -2,6 +2,7 @@
 
 Pure functions over real cereal messages; no raylib, no UI state.
 """
+import ast
 import math
 import re
 from pathlib import Path
@@ -14,8 +15,11 @@ from openpilot.common.constants import CV
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.selfdrive.ui.sunnypilot.onroad import set_speed_target as sst
 from openpilot.selfdrive.ui.sunnypilot.onroad.set_speed_target import (Box, SelectionTracker, SetSpeedFade, SetSpeedLayout, TargetLine,
-                                                                       compact_boxes, long_control_active, set_speed_layout, set_speed_value,
-                                                                       target_line, torque_bar_envelope)
+                                                                       compact_boxes, fit_text, long_control_active, set_speed_layout,
+                                                                       set_speed_value, target_line, torque_bar_envelope)
+from openpilot.selfdrive.ui.sunnypilot.onroad.sla_target import sla_target_display
+
+from .test_pr50_review_r1 import method
 
 ROOT = Path(__file__).resolve().parents[3]
 AlertSize = log.SelfdriveState.AlertSize
@@ -172,7 +176,7 @@ def test_nothing_to_show_never_raises(plan_sp):
 
 def test_a_missing_service_never_raises():
   assert line(SM({})) is None
-  assert long_control_active(SM({}), True, True) is False
+  assert long_control_active(SM({}), True, True, True) is False
 
 
 @pytest.mark.parametrize('bad', [0., -1., math.nan, math.inf, 255. / 3.6], ids=['zero', 'negative', 'nan', 'inf', 'unset'])
@@ -227,7 +231,9 @@ def test_nothing_from_a_dead_or_invalid_plan(sm_kwargs):
 
 # B4: only while openpilot longitudinal is actually commanding
 
-def controls(state='enabled', long_active=True, override=False, **sm_kwargs):
+def controls(state='enabled', long_active=True, override=False, cruise=True, **sm_kwargs):
+  cs = messaging.new_message('carState')
+  cs.carState.cruiseState.enabled = cruise
   ss = messaging.new_message('selfdriveState')
   ss.selfdriveState.state = state
   ss.selfdriveState.enabled = state in ('preEnabled', 'enabled', 'softDisabling', 'overriding')
@@ -236,27 +242,30 @@ def controls(state='enabled', long_active=True, override=False, **sm_kwargs):
   cc.carControl.enabled = ss.selfdriveState.enabled
   cc.carControl.longActive = long_active
   cc.carControl.cruiseControl.override = override
-  return SM({'selfdriveState': ss.as_reader().selfdriveState, 'carControl': cc.as_reader().carControl}, **sm_kwargs)
+  return SM({'carState': cs.as_reader().carState, 'selfdriveState': ss.as_reader().selfdriveState, 'carControl': cc.as_reader().carControl},
+            **sm_kwargs)
 
 
 def test_long_control_active_only_while_commanding():
-  assert long_control_active(controls(), True, True)
+  assert long_control_active(controls(), True, True, True)
   # preEnabled: selfdriveState.enabled but not active, even if controlsd already calls it longActive
-  assert not long_control_active(controls('preEnabled'), True, True)
-  assert not long_control_active(controls(long_active=False), True, True)  # a gas override or ACC cancel
-  assert not long_control_active(controls(override=True), True, True)
-  assert not long_control_active(controls('disabled', long_active=False), True, True)
-  assert not long_control_active(controls(), False, True)
-  assert not long_control_active(controls(), True, False)
-  assert not long_control_active(controls(alive=False), True, True)
+  assert not long_control_active(controls('preEnabled'), True, True, True)
+  assert not long_control_active(controls(long_active=False), True, True, True)  # a gas override or ACC cancel
+  assert not long_control_active(controls(override=True), True, True, True)
+  assert not long_control_active(controls('disabled', long_active=False), True, True, True)
+  assert not long_control_active(controls(), True, False, True)
+  assert not long_control_active(controls(), True, True, False)
+  assert not long_control_active(controls(), False, True, True)  # no carState yet
+  assert not long_control_active(controls(cruise=False), True, True, True)  # the car's ACC is off
+  assert not long_control_active(controls(alive=False), True, True, True)
 
 
 def test_an_acc_cancel_hides_the_target_despite_a_stale_plan_frame():
   frame = held_cap()  # the last planner frame still carries the cap
-  assert line(frame, long_active=long_control_active(controls(), True, True)).text == 'LIMIT 29 HELD'
+  assert line(frame, long_active=long_control_active(controls(), True, True, True)).text == 'LIMIT 29 HELD'
   cancelled = controls('disabled', long_active=False)
-  assert line(frame, long_active=long_control_active(cancelled, True, True)) is None
-  assert line(frame, long_active=long_control_active(controls('preEnabled'), True, True)) is None
+  assert line(frame, long_active=long_control_active(cancelled, True, True, True)) is None
+  assert line(frame, long_active=long_control_active(controls('preEnabled'), True, True, True)) is None
 
 
 # the alert-size visibility rule
@@ -341,3 +350,255 @@ def test_the_compact_column_on_the_mici_view():
   number, below = compact_boxes(MICI_VIEW, torque_bar_envelope(MICI_VIEW))
   assert number.w > 60 and below.h >= 36  # room for 130 at 44 px and two 16 px lines
   assert number.y >= 138  # under a small alert's text
+
+
+# B1 residual: the compact column's text never leaves the column
+
+# Advance widths per pixel of font size, measured with raylib from the app's Inter fonts (loaded at 200 px and scaled, as
+# gui_app does; raylib does not kern, so a string is the sum of its glyphs). The fonts are LFS objects the host gates do
+# not have, so their metrics are kept here.
+INTER_SEMIBOLD = {' ': 0.205, '.': 0.24, '0': 0.55, '1': 0.395, '2': 0.51, '3': 0.535, '4': 0.55, '5': 0.52, '6': 0.535,
+                  '7': 0.485, '8': 0.53, '9': 0.535, 'A': 0.595, 'B': 0.54, 'C': 0.61, 'D': 0.595, 'E': 0.5, 'F': 0.48, 'G': 0.62,
+                  'H': 0.61, 'I': 0.225, 'J': 0.46, 'K': 0.555, 'L': 0.465, 'M': 0.745, 'N': 0.61, 'O': 0.64, 'P': 0.53, 'Q': 0.64,
+                  'R': 0.535, 'S': 0.535, 'T': 0.545, 'U': 0.605, 'V': 0.595, 'W': 0.83, 'X': 0.57, 'Y': 0.58, 'Z': 0.535,
+                  '?': 0.445, '-': 0.38, '–': 0.41}
+INTER_BOLD = {' ': 0.19, '.': 0.245, '0': 0.565, '1': 0.4, '2': 0.52, '3': 0.54, '4': 0.56, '5': 0.53, '6': 0.545, '7': 0.49,
+              '8': 0.545, '9': 0.545, '–': 0.41}
+
+
+def inter(table):
+  return lambda text, size: sum(table[c] for c in text) * size
+
+
+COMPACT_TEXTS = [(INTER_BOLD, '130', 44), (INTER_BOLD, '56', 44), (INTER_BOLD, '–', 44), (INTER_SEMIBOLD, 'MAX', 16),
+                 (INTER_SEMIBOLD, 'NO MAP', 16), (INTER_SEMIBOLD, 'MAP ?', 16), (INTER_SEMIBOLD, 'TARGET', 16),
+                 (INTER_SEMIBOLD, '115 HELD', 16), (INTER_SEMIBOLD, 'LIMIT', 16), (INTER_SEMIBOLD, 'CURVE', 16)]
+
+
+def test_fit_text_shrinks_then_shortens_and_never_overflows():
+  measure = inter(INTER_SEMIBOLD)
+  assert fit_text(measure, 'LIMIT', 16, 11, 200) == ('LIMIT', 16)
+  text, size = fit_text(measure, 'LIMIT', 16, 11, 30)
+  assert text == 'LIMIT' and size < 16 and measure(text, size) <= 30
+  text, size = fit_text(measure, '115 HELD', 16, 11, 40)  # cut short at the smallest size
+  assert size == 11 and text.startswith('115 ') and text.endswith('.') and measure(text, size) <= 40
+  assert fit_text(measure, 'LIMIT', 16, 11, 2) == ('', 11)  # nothing fits: nothing drawn
+  for width in range(120):
+    for table, text, size in COMPACT_TEXTS:
+      fitted, fitted_size = fit_text(inter(table), text, size, 11, width)
+      assert inter(table)(fitted, fitted_size) <= width
+      assert fitted_size >= 11
+
+
+@pytest.mark.parametrize('width', [464, 400, 330, 300, 280, 250], ids=lambda w: f'view-{w}')
+def test_the_compact_text_measures_inside_its_column(width):
+  view = Box(MICI_VIEW.x, MICI_VIEW.y, width, MICI_VIEW.h)
+  number, below = compact_boxes(view, torque_bar_envelope(view))
+  inner = below.w - 2 * 4  # the pill's padding (COMPACT_PAD)
+  for table, text, size in COMPACT_TEXTS:
+    box_w = number.w if size == 44 else inner
+    fitted, fitted_size = fit_text(inter(table), text, size, 11, box_w)
+    assert inter(table)(fitted, fitted_size) <= max(0., box_w)
+  if width == MICI_VIEW.w:  # the real view: everything whole, at full size
+    assert all(fit_text(inter(table), text, size, 11, number.w if size == 44 else inner) == (text, size)
+               for table, text, size in COMPACT_TEXTS)
+
+
+def test_the_hud_draws_the_compact_text_through_fit_text():
+  src = (ROOT / 'openpilot/selfdrive/ui/mici/onroad/hud_renderer.py').read_text()
+  assert 'return fit_text(lambda t, s: measure_text_cached(font, t, s).x, text, size, COMPACT_MIN_FONT, width)' in src
+  assert re.search(r'^COMPACT_MIN_FONT = 11$', src, re.M)
+
+
+# the HUD's production update over a stub renderer (no window, raylib stubbed)
+
+MICI_SP = 'openpilot/selfdrive/ui/sunnypilot/mici/onroad/hud_renderer.py'
+MICI = 'openpilot/selfdrive/ui/mici/onroad/hud_renderer.py'
+MODEL_SPEED = 'openpilot/selfdrive/ui/sunnypilot/onroad/model_speed_button.py'
+MODEL_FUNCTIONS = ('_combined_speed', '_combined_field', '_combined_on', 'model_has_speed', 'model_refused', 'model_map_warning',
+                   'model_map_unknown')
+
+
+def model_functions():
+  """model_speed_button.py's planner readers, run from its source (the module needs raylib and the UI state)."""
+  tree = ast.parse((ROOT / MODEL_SPEED).read_text())
+  body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in MODEL_FUNCTIONS]
+  assert {n.name for n in body} == set(MODEL_FUNCTIONS)
+  namespace = {}
+  exec(compile(ast.Module(body=body, type_ignores=[]), MODEL_SPEED, 'exec'), namespace)
+  return namespace
+
+
+class Clock:
+  def __init__(self, now=100.):
+    self.now = now
+
+  def __call__(self):
+    return self.now
+
+
+def rl_stub(clock):
+  return SimpleNamespace(get_time=clock, Vector2=lambda x, y: (x, y), Rectangle=lambda x, y, w, h: (x, y, w, h),
+                         check_collision_point_rec=lambda p, r: r[0] <= p[0] <= r[0] + r[2] and r[1] <= p[1] <= r[1] + r[3])
+
+
+class Button:
+  def __init__(self, model_on=True):
+    self.model_on = model_on
+    self.toggles = 0
+
+  def refresh(self):
+    pass
+
+  @staticmethod
+  def visible():
+    return True
+
+  def toggle(self):
+    self.model_on = not self.model_on
+    self.toggles += 1
+    return True
+
+
+def sp_hud(sm, clock, set_kph=None):
+  """The renderer's state and its production SP methods, bound to it."""
+  model = model_functions()
+  class Base:
+    def _update_state(self):
+      pass
+  namespace = {'rl': rl_stub(clock), 'target_line': target_line, 'long_control_active': long_control_active,
+               'sla_target_display': sla_target_display, 'lateral_mode': SimpleNamespace(update=lambda: None, wheel_tint=None),
+               'MODEL_OFF_COLOR': 'off', 'REFUSED_COLOR': 'red', 'REFUSED_LABEL': 'NO MAP', 'MODEL_ACTIVE_COLOR': 'amber',
+               'UNKNOWN_MAP_LABEL': 'MAP ?', 'SWITCH_AFTER_SHOWN_S': 0.5, 'MAX_SHOWING_ALPHA': 0.5, 'MAX_TAP_WIDTH': 162,
+               'MAX_TAP_HEIGHT': 150, 'super': lambda: Base(), 'MousePos': tuple,
+               'ui_state': SimpleNamespace(sm=sm, is_metric=False, received_since_started=lambda _s: True, engaged=True),
+               **{name: model[name] for name in ('model_has_speed', 'model_map_warning', 'model_map_unknown')}}
+  ui_state = namespace['ui_state']
+  hud = SimpleNamespace(ui_state=ui_state, set_speed=cruise_kph(56) if set_kph is None else set_kph, is_cruise_set=True, set_speed_label=None,
+                        set_speed_tint=None, _engaged=True, set_speed_target=None, _set_speed_changed_time=clock.now,
+                        _set_speed_held_time=float('-inf'), _selection=SelectionTracker(), _sp_engaged=True,
+                        blind_spot_indicators=SimpleNamespace(update=lambda: None),
+                        lane_centering_indicator=SimpleNamespace(update=lambda: None), model_speed_button=Button(),
+                        _rect=SimpleNamespace(x=0, y=0), _wheel_hit_rect=None, _angle_tap_armed=False, _angle_tap_consumed=False,
+                        _max_tap_armed=False, _max_was_showing=False, _hud_tap_consumed=False, _can_draw_top_icons=True,
+                        _set_speed_alpha=0., _set_speed_fade=SetSpeedFade(FirstOrderFilter(0., 0.1, 1 / 20)),
+                        _set_speed_layout=SetSpeedLayout.FULL, _status=SimpleNamespace(weight=lambda _s: 0.),
+                        _draw_set_speed_compact=lambda rect, alpha: None)
+  for name in ('_update_state', '_handle_mouse_press', '_handle_mouse_release', '_max_showing', '_max_tap_rect', '_max_tap_ctx'):
+    setattr(hud, name, (lambda f: lambda *a: f(hud, *a))(method(MICI_SP, 'HudRendererSP', name, namespace)))
+  # the base's fade over the same clock; the box is drawn in its compact place so nothing real is drawn
+  base = method(MICI, 'HudRenderer', '_draw_set_speed', {'rl': rl_stub(clock), 'SET_SPEED_PERSISTENCE': 2.5,
+                                                          'UIStatus': SimpleNamespace(DISENGAGED='disengaged'),
+                                                          'SetSpeedLayout': SimpleNamespace(COMPACT=SetSpeedLayout.FULL)})
+  hud._draw_set_speed = lambda: base(hud, None)
+  return hud
+
+
+def planner_sm(plan_sp, cruise=True, plan_ns=2 * 10**9):
+  sm = SM({'longitudinalPlanSP': plan_sp, **controls(cruise=cruise).services})
+  sm.logMonoTime = {'carState': 10**9, 'longitudinalPlanSP': plan_ns}
+  return sm
+
+
+# C1: a partial planner message never raises in the HUD update
+
+FIELD_LIMITED = [
+  SimpleNamespace(speedLimit=SimpleNamespace(assist=assist()), finalLimiter=SimpleNamespace(baseTarget=29 * MPH, baseSource=3)),
+  SimpleNamespace(speedLimit=SimpleNamespace(assist=assist())),
+  SimpleNamespace(combinedSpeed=None),
+  SimpleNamespace(combinedSpeed=SimpleNamespace()),
+  SimpleNamespace(combinedSpeed=SimpleNamespace(enabled=True)),
+  SimpleNamespace(combinedSpeed=SimpleNamespace(enabled=True, modelControls=None, reason=None, mapEvidence=None, suppressed=None)),
+  SimpleNamespace(),
+  None,
+]
+FIELD_LIMITED_IDS = ['no-combined-speed', 'assist-only', 'combined-none', 'combined-empty', 'combined-enabled-only', 'combined-none-fields',
+                     'empty', 'none']
+
+
+@pytest.mark.parametrize('plan_sp', FIELD_LIMITED, ids=FIELD_LIMITED_IDS)
+def test_model_speed_readers_never_raise_on_a_partial_planner_message(plan_sp):
+  model = model_functions()
+  for name in ('model_has_speed', 'model_refused', 'model_map_warning', 'model_map_unknown'):
+    assert model[name](SM({'longitudinalPlanSP': plan_sp}), True, True) is False
+    assert model[name](SM({}), True, True) is False  # no planner message at all
+
+
+def test_model_speed_readers_still_read_a_full_message():
+  model = model_functions()
+  msg = messaging.new_message('longitudinalPlanSP')
+  combined = msg.longitudinalPlanSP.combinedSpeed
+  combined.enabled = combined.modelControls = combined.suppressed = True
+  combined.reason = 'unmappedStop'
+  combined.mapEvidence = 'unknown'
+  sm = SM({'longitudinalPlanSP': msg.as_reader().longitudinalPlanSP})
+  assert all(model[name](sm, True, True) for name in ('model_has_speed', 'model_refused', 'model_map_warning', 'model_map_unknown'))
+  assert not any(model[name](sm, True, False) for name in ('model_has_speed', 'model_map_warning'))
+
+
+@pytest.mark.parametrize('plan_sp', FIELD_LIMITED, ids=FIELD_LIMITED_IDS)
+def test_the_hud_update_never_raises_on_a_partial_planner_message(plan_sp):
+  hud = sp_hud(planner_sm(plan_sp), Clock())
+  assert hud.model_speed_button.visible() and hud.set_speed_tint is None  # the combined-speed readers run
+  hud._update_state()
+  assert hud.set_speed == cruise_kph(56) and hud.set_speed_label is None
+
+
+def test_the_hud_shows_the_assist_target_from_the_field_limited_shape():
+  hud = sp_hud(planner_sm(FIELD_LIMITED[0]), Clock())
+  hud._update_state()
+  assert hud.set_speed_target.text == 'LIMIT 29 HELD'
+
+
+# C2: the first carState frame with ACC off hides the target
+
+def test_an_acc_off_car_state_hides_the_target_before_the_controls_catch_up():
+  frame = held_cap().services['longitudinalPlanSP']
+  hud = sp_hud(planner_sm(frame), Clock())
+  hud._update_state()
+  assert hud.set_speed_target.text == 'LIMIT 29 HELD'
+  # ACC off on the car: carState says so first; selfdriveState and carControl still say active, alive and valid
+  sm = planner_sm(frame, cruise=False)
+  assert sm['selfdriveState'].active and sm['carControl'].longActive and sm.alive['carControl'] and sm.valid['selfdriveState']
+  hud.ui_state.sm = sm
+  hud._update_state()
+  assert hud.set_speed_target is None
+  assert hud.set_speed == cruise_kph(56) and hud.is_cruise_set  # the SET number is the base's, unchanged
+
+
+# C3: a held target never blocks the MAX-box tap
+
+def test_a_tap_switches_while_a_target_is_continuously_shown():
+  clock = Clock(100.)
+  hud = sp_hud(planner_sm(plan(38 * MPH, 'curveSpeed').services['longitudinalPlanSP']), clock)  # a persistent curve target
+  changed = hud._set_speed_changed_time  # the last real set-speed change
+  for _ in range(80):  # 4 s at 20 Hz, past the 2.5 s the box shows after a change
+    hud._update_state()
+    hud._draw_set_speed()
+    assert hud.set_speed_target.text == 'CURVE 38'
+    assert hud._set_speed_changed_time == changed  # the target never touches the set-speed-changed time
+    clock.now += 0.05
+  assert clock.now - changed > 2.5 and hud._set_speed_alpha > 0.99  # still up: held by the target line
+  assert hud._max_showing()
+  on_box = SimpleNamespace(x=60, y=60)  # a MousePos over the MAX box
+  hud._handle_mouse_press(on_box)
+  hud._handle_mouse_release(on_box)
+  assert hud.model_speed_button.toggles == 1 and not hud.model_speed_button.model_on
+  assert hud._set_speed_changed_time == clock.now and hud._hud_tap_consumed  # the tap's own refresh, as before
+
+
+def test_the_box_lingers_after_the_target_clears_then_fades():
+  clock = Clock(100.)
+  hud = sp_hud(planner_sm(plan(38 * MPH, 'curveSpeed').services['longitudinalPlanSP']), clock)
+  clock.now = 110.
+  hud._update_state()
+  hud._draw_set_speed()
+  hud.set_speed_target = None
+  hud._set_speed_fade.filter.x = 1.
+  clock.now = 112.  # 2 s after the last target frame: still up
+  hud._draw_set_speed()
+  assert hud._set_speed_alpha > 0.5
+  clock.now = 113.  # 3 s: fading away
+  for _ in range(40):
+    hud._draw_set_speed()
+  assert hud._set_speed_alpha < 0.01

@@ -7,7 +7,7 @@ from openpilot.selfdrive.ui.mici.onroad.status import StatusFade, lerp_color
 from openpilot.selfdrive.ui.mici.onroad.torque_bar import TorqueBar
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus, ChestnutState
 from openpilot.selfdrive.ui.sunnypilot.onroad.set_speed_target import (Box, SetSpeedFade, SetSpeedLayout, TargetLine, compact_boxes,
-                                                                       set_speed_layout, torque_bar_envelope)
+                                                                       fit_text, set_speed_layout, torque_bar_envelope)
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.text_measure import measure_text_cached
@@ -62,7 +62,8 @@ class HudRenderer(Widget):
     self.is_cruise_set: bool = False
     self.is_cruise_available: bool = True
     self.set_speed: float = SET_SPEED_NA
-    self._set_speed_changed_time: float = 0
+    self._set_speed_changed_time: float = 0  # the driver's last real set-speed change (the MAX-box tap waits on it)
+    self._set_speed_held_time: float = float('-inf')  # last frame something (a target line, an Assist cap) held the box up
     self.speed: float = 0.0
     self.v_ego_cluster_seen: bool = False
     self._engaged: bool = False
@@ -224,7 +225,8 @@ class HudRenderer(Widget):
   def _draw_set_speed(self, rect: rl.Rectangle) -> None:
     """Draw the MAX speed indicator box."""
     # a mid or full alert takes the box off at once; a change of layout fades it in again rather than moving it on screen
-    showing = 0 < rl.get_time() - self._set_speed_changed_time < SET_SPEED_PERSISTENCE
+    now = rl.get_time()
+    showing = 0 < now - self._set_speed_changed_time < SET_SPEED_PERSISTENCE or now - self._set_speed_held_time < SET_SPEED_PERSISTENCE
     alpha = self._set_speed_fade.update(showing, self._set_speed_layout)
     alpha = self._set_speed_alpha = alpha * (1 - self._status.weight(UIStatus.DISENGAGED))
     if alpha < 1e-2:
@@ -277,18 +279,18 @@ class HudRenderer(Widget):
     number, below = compact_boxes(view, torque_bar_envelope(view))
     if number.w <= 0:
       return
-    size = self._fit(self._font_display, text, FONT_SIZES.set_speed_compact, number.w)
+    text, size = self._fit(self._font_display, text, FONT_SIZES.set_speed_compact, number.w)
     rl.draw_text_ex(self._font_display, text, rl.Vector2(number.x, number.y), size, 0, set_speed_color)
 
     target = self.set_speed_target
     if target is None:
       label = self.set_speed_label if self.set_speed_label is not None else tr("MAX")
-      size = self._fit(self._font_semi_bold, label, FONT_SIZES.compact_line, below.w)
+      label, size = self._fit(self._font_semi_bold, label, FONT_SIZES.compact_line, below.w)
       rl.draw_text_ex(self._font_semi_bold, label, rl.Vector2(number.x, below.y), size, 0, max_color)
       return
-    lines = (target.kind, target.value_text)
     inner = below.w - 2 * COMPACT_PAD
-    size = min(self._fit(self._font_semi_bold, line, FONT_SIZES.compact_line, inner) for line in lines)
+    size = min(self._fit(self._font_semi_bold, line, FONT_SIZES.compact_line, inner)[1] for line in (target.kind, target.value_text))
+    lines = [self._fit(self._font_semi_bold, line, size, inner)[0] for line in (target.kind, target.value_text)]
     pill = rl.Color(TARGET_PILL_COLOR.r, TARGET_PILL_COLOR.g, TARGET_PILL_COLOR.b, int(TARGET_PILL_COLOR.a * alpha))
     rl.draw_rectangle_rounded(rl.Rectangle(below.x, below.y, below.w, below.h), 0.3, 8, pill)
     color = rl.Color(TARGET_COLOR.r, TARGET_COLOR.g, TARGET_COLOR.b, int(255 * alpha))
@@ -299,10 +301,9 @@ class HudRenderer(Widget):
                       size, 0, color)
 
   @staticmethod
-  def _fit(font: rl.Font, text: str, size: int, width: float) -> int:
-    while size > COMPACT_MIN_FONT and measure_text_cached(font, text, size).x > width:
-      size -= 1
-    return size
+  def _fit(font: rl.Font, text: str, size: int, width: float) -> tuple[str, int]:
+    # shrink to fit, and at the smallest size cut the text short, so nothing ever leaves the column
+    return fit_text(lambda t, s: measure_text_cached(font, t, s).x, text, size, COMPACT_MIN_FONT, width)
 
   def _draw_target(self, x: float, y: float, alpha: float) -> None:
     if self.set_speed_target is None:
