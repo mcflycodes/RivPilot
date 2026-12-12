@@ -161,12 +161,12 @@ wheels = [
 
 [[package]]
 name = "comma-deps-ffmpeg"
-version = "7.1.0.post103"
+version = "7.1.0.post116"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/90/10/1407eb09f39d036c2c4d101c3e429f69059a20c78197669a2b10023ac30e/comma_deps_ffmpeg-7.1.0.post103-py3-none-macosx_11_0_arm64.whl", hash = "sha256:4b5074ae64ff44f32e5d2b44ea577cafeee5279e6f1029cc05ab74429f72a64f", size = 7326617, upload-time = "2026-09-11T22:32:04.765Z" },
-    { url = "https://files.pythonhosted.org/packages/4a/3b/770c32c1a232dc73bfb43f5f5834ecb2ff8fe55ff627513e1ef458214c7c/comma_deps_ffmpeg-7.1.0.post103-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:c0da5b62987de3375d1f8fa2e68d85d1a4a11bbb19a42235ae1f907f372bc364", size = 4437978, upload-time = "2026-09-11T22:32:08.792Z" },
-    { url = "https://files.pythonhosted.org/packages/eb/c8/a17c8c293b64ed75074510d9460135b2875ac1832028f950d8f69982df53/comma_deps_ffmpeg-7.1.0.post103-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:8756f18e5b1fd760663dfed3b0762fd6b6a5f5e5acfb695e64d06605d2d9ce68", size = 4681802, upload-time = "2026-09-11T22:32:12.583Z" },
+    { url = "https://files.pythonhosted.org/packages/ae/d8/8a89edf1b8a14172a22cddcc5235cd7bb0b8ffe8a51cc8fa3b08e30cc5ab/comma_deps_ffmpeg-7.1.0.post116-py3-none-macosx_11_0_arm64.whl", hash = "sha256:a99ae9b44426263fe46f3b12b6b952424b420f326be674f019b2e712f1b6ff5e", size = 7326581, upload-time = "2026-12-01T23:26:17.847Z" },
+    { url = "https://files.pythonhosted.org/packages/53/a3/02b6c46dddab41a68054d9e6f4daf0910392b030da7d8438a0a523a887c5/comma_deps_ffmpeg-7.1.0.post116-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:09954e9f8a086f0ab44fe83b5d09a894ca623b1c573d9acd169e5c8b1b92ab6f", size = 4437955, upload-time = "2026-12-01T23:26:22.556Z" },
+    { url = "https://files.pythonhosted.org/packages/58/f2/8d5780d5be653b72e2cec45a9fa0d0c07539083f325550bec48005bbcbe8/comma_deps_ffmpeg-7.1.0.post116-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:d5d4eea8ac49641abc68e62ec86b657c7c08c14513b11e56b248bb02b9d2ed31", size = 4681722, upload-time = "2026-12-01T23:26:26.714Z" },
 ]
 
 [[package]]
