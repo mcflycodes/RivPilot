@@ -101,6 +101,7 @@ class FreshLimit:
     self.manual_value = None
     self.last_current = None
     self.release_toggle = 0
+    self.buttons: set[int] = set()  # this frame's cruise-button events, by raw type (driver_override)
     self.hold_release_buttons = 0
     self.hold_release_direct_echo = 0
     self.hold_release_direct_frame = None
@@ -236,6 +237,7 @@ class FreshLimit:
       self.last_target = self.engagement_target = None
       self.retained_limit = 0.
       self.loss_pending = self.loss_notified = False
+    self.buttons = buttons  # this frame's cruise-button events (edges and selfdrived's accumulated indications), by raw type
     self.intent = "none"
     if engaged:
       if not self.engaged_prev:

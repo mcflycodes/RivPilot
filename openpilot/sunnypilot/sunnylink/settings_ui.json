@@ -690,7 +690,7 @@
                   "min": 0.1,
                   "max": 5.0,
                   "step": 0.1,
-                  "unit": "m/s²",
+                  "unit": "m/s\u00b2",
                   "enablement": [
                     {
                       "type": "param",
@@ -1247,6 +1247,17 @@
                   "widget": "toggle",
                   "title": "Speed Limit Data Loss Chime",
                   "description": "Play a gentle chime when speed limit data is lost. The holding-speed alert always appears.",
+                  "enablement": [
+                    {
+                      "type": "offroad_only"
+                    }
+                  ]
+                },
+                {
+                  "key": "SpeedLimitSignConfirmedRaise",
+                  "widget": "toggle",
+                  "title": "Sign-Confirmed Raise",
+                  "description": "Off by default. Assist may exceed your set speed, up to the limit plus offset, only while the map limit and a fresh camera sign read exactly the same value. Back to your set speed on any disagreement, a missing or stale reading, a limit change, Resume or disengagement.",
                   "enablement": [
                     {
                       "type": "offroad_only"

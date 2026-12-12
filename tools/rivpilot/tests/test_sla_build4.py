@@ -122,7 +122,7 @@ def test_hud_effective_target_and_sign(rig, metric, stale, label):
   assist = SimpleNamespace(effectiveTargetValid=True, vTarget=40 * MPH, appliedLimit=45 * MPH, stale=stale)
   rig.sm['longitudinalPlanSP'] = SimpleNamespace(speedLimit=SimpleNamespace(assist=assist))
   rig.sm.alive['longitudinalPlanSP'] = rig.sm.valid['longitudinalPlanSP'] = True
-  assert sla_target_display(rig.sm, True, True, metric) == (40 * MPH, label, stale)
+  assert sla_target_display(rig.sm, True, True, metric) == (40 * MPH, label, stale, 0.)
   assert sla_target_display(rig.sm, True, False, metric) is None
   rig.sm.alive['longitudinalPlanSP'] = False
   assert sla_target_display(rig.sm, True, True, metric) is None

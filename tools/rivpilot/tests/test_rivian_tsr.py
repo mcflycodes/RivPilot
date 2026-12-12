@@ -34,10 +34,12 @@ def test_unknown_invalidates_immediately(speed):
 
 def test_corruption_counter_jump_and_recovery():
   observer = RivianTSR()
-  assert observer.update(frames(counter=15), 10.) > 0
-  assert observer.update(frames(counter=0), 10.1) > 0
+  assert observer.update(frames(counter=14), 10.) > 0
+  assert observer.update(frames(counter=0), 10.1) > 0  # the truck's counter wraps 14 -> 0 (archived CAN), never through 15
   assert observer.update(frames(counter=3), 10.2) == 0
   assert observer.update(frames(counter=4), 10.3) > 0
+  assert observer.update(frames(counter=15), 10.35) == 0 and observer.fault  # 15 is not part of the sequence
+  observer.counter = 4
   corrupt = frames(counter=5)
   address, data, bus = corrupt[0][1][1]
   corrupt[0][1][1] = (address, bytes([data[0] ^ 1]) + data[1:], bus)
@@ -89,10 +91,15 @@ def test_ui_draws_and_hides_missing_or_invalid_data():
   assert camera_limit_label(sm, False, False) is None
 
 
-def test_control_modules_cannot_read_camera_fields():
+def test_only_the_opt_in_raise_module_reads_camera_fields():
+  # Build 6: the sign-confirmed raise (off by default) is the one control reader; everything else stays display-only.
   root = Path(__file__).resolve().parents[3]
+  reader = root / 'openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/sign_confirmed_raise.py'
+  assert 'rivianCameraLimit' in reader.read_text() and 'rivian_tsr' not in reader.read_text()
   for folder in ['openpilot/selfdrive/controls', 'openpilot/sunnypilot/selfdrive/controls']:
     for path in (root / folder).rglob('*.py'):
+      if path == reader:
+        continue
       text = path.read_text()
       assert 'rivianCamera' not in text, path
       assert 'rivian_tsr' not in text, path
@@ -134,3 +141,109 @@ def test_camera_values_do_not_change_full_planner_arbiter_or_guard(monkeypatch):
         trace.append((output_bits(planner), planner.guard, planner.final_limiter, planner.combined_speed.output))
       samples.append(trace)
   assert samples == [samples[0]] * len(samples)
+
+
+# Build 6: a fault is distinct from the natural lapse to "none", for the sign-confirmed raise's hold rules.
+
+def test_lapse_to_none_is_not_a_fault_but_corruption_timeout_and_codes_are():
+  observer = RivianTSR()
+  assert observer.fault  # no frame yet
+  assert observer.update(frames(), 10.) > 0 and not observer.fault
+  assert observer.update(frames(0, 1), 10.1) == 0 and not observer.fault  # TSR_Speed_No_Recognition_Default: the lapse
+  assert observer.update([], 11.) == 0 and not observer.fault  # still within the 2 s frame timeout
+  assert observer.update([], 12.2) == 0 and observer.fault  # frame timeout
+  assert observer.update(frames(65, 2), 12.3) > 0 and not observer.fault
+  for code in (253, 254, 255):
+    observer.update(frames(65, 3), 12.4)
+    assert observer.update(frames(code, 4), 12.5) == 0 and observer.fault
+    observer.counter = 3
+  observer.update(frames(65, 4), 12.6)
+  assert observer.update(frames(65, 9), 12.7) == 0 and observer.fault  # counter jump
+  corrupt = frames(65, 10)
+  address, data, bus = corrupt[0][1][1]
+  corrupt[0][1][1] = (address, bytes([data[0] ^ 1]) + data[1:], bus)
+  assert observer.update(corrupt, 12.8) == 0 and observer.fault
+  packer = CANPacker('rivian_primary_actuator')
+  status = [(0, [packer.make_can_msg('Cluster', 1, {'Cluster_Unit': 1}),
+                 packer.make_can_msg('ACM_tsrCmd', 1, {'ACM_tsrSpdDisClsMain': 65, 'ACM_tsrCmd_Counter': 11, 'ACM_tsrStatus': 2})])]
+  observer.counter = 10
+  assert observer.update(status, 12.9) == 0 and observer.fault  # TSR information temporarily unavailable
+
+
+def test_publish_shadow_carries_the_fault():
+  output = custom.CarStateSP.new_message()
+  publish_shadow(output, 0., 30., 0., 0, 0, False, fault=False)
+  assert not output.rivianCameraLimitValid and not output.rivianCameraFault  # a lapse: none
+  publish_shadow(output, 0., 30., 0., 0, 0, False, fault=True)
+  assert not output.rivianCameraLimitValid and output.rivianCameraFault
+  publish_shadow(output, 65 * CV.MPH_TO_MS, 30., 0., 0, 0, False)
+  assert output.rivianCameraLimitValid and not output.rivianCameraFault
+  publish_shadow(output, float('nan'), 30., 0., 0, 0, False)
+  assert not output.rivianCameraLimitValid and output.rivianCameraFault
+
+
+def test_card_failed_closed_path_publishes_a_fault():
+  from .test_pr50_review_r1 import method, CARD
+  update = method(CARD, 'Car', '_update_rivian_tsr', {'time': SimpleNamespace(monotonic=lambda: 100.), 'cloudlog': Mock()})
+  owner = SimpleNamespace(rivian_tsr=Mock(update=Mock(side_effect=RuntimeError('boom')), fault=False, faults=3, session=99), sm=Mock(),
+                          rivian_tsr_offset=(0, 0), is_metric=False, last_rivian_tsr_error=-float('inf'))
+  out = custom.CarStateSP.new_message()
+  update(owner, SimpleNamespace(vCruiseCluster=100.), out, [])
+  assert out.rivianCameraFault and not out.rivianCameraLimitValid and out.rivianCameraFaultCount == 3 and out.rivianCameraSession == 99
+  owner.rivian_tsr.reset.assert_called_once()
+
+
+# Round 2: the fault generation (R2). A fault inside one drained batch, or between two planner samples, is never lost.
+
+def test_counter_15_is_a_fault_at_startup_after_reset_and_mid_sequence():
+  observer = RivianTSR()
+  assert observer.update(frames(counter=15), 10.) == 0 and observer.fault  # the first frame ever
+  assert observer.update(frames(counter=0), 10.1) > 0 and not observer.fault  # 0 after an out-of-range value starts the sequence
+  observer.reset()
+  assert observer.update(frames(counter=15), 10.2) == 0 and observer.fault  # the first frame after a reset
+  observer.reset()
+  observer.update(frames(counter=14), 10.3)
+  assert observer.update(frames(counter=15), 10.4) == 0 and observer.fault  # 14 -> 15 mid-sequence
+  assert observer.update(frames(counter=0), 10.5) > 0 and not observer.fault
+
+
+def test_fault_generation_survives_a_batch_a_timeout_and_a_reset():
+  observer = RivianTSR()
+  assert observer.update(frames(counter=0), 10.) > 0 and not observer.fault
+  base = observer.faults
+  batch = frames(65, 3) + frames(65, 4)  # one drained batch: a counter jump, then a sound frame
+  assert observer.update(batch, 10.2) > 0 and not observer.fault  # the batch ends sound
+  assert observer.faults == base + 1  # but the jump happened
+  assert observer.update(frames(65, 5), 10.3) > 0 and observer.faults == base + 1  # sound frames add nothing
+  assert observer.update(frames(255, 6), 10.4) == 0 and observer.faults == base + 2  # an invalid code
+  observer.counter = 6
+  corrupt = frames(65, 7)
+  address, data, bus = corrupt[0][1][1]
+  corrupt[0][1][1] = (address, bytes([data[0] ^ 1]) + data[1:], bus)
+  assert observer.update(corrupt, 10.5) == 0 and observer.faults == base + 3  # a bad checksum
+  assert observer.update(frames(65, 7), 10.6) > 0 and observer.faults == base + 3
+  assert observer.update([], 12.7) == 0 and observer.faults == base + 4  # the frame timeout, counted once
+  assert observer.update([], 13.0) == 0 and observer.faults == base + 4
+  observer.reset()
+  assert observer.faults == base + 5
+  output = custom.CarStateSP.new_message()
+  publish_shadow(output, 65 * CV.MPH_TO_MS, 30., 0., 0, 0, False, fault=False, faults=observer.faults, session=observer.session)
+  assert output.rivianCameraFaultCount == base + 5 and not output.rivianCameraFault and output.rivianCameraSession == observer.session
+
+
+def test_the_producer_session_identifies_the_observer_object(monkeypatch):
+  """Round 3 (F1): a non-zero session drawn once per observer, kept across resets, different for a replacement."""
+  from openpilot.sunnypilot.selfdrive.car import rivian_tsr
+  draws = iter([7, 0xFFFFFFFF])
+  monkeypatch.setattr(rivian_tsr.random, 'randrange', lambda low, high: (lambda value: value if low <= value < high else 1 / 0)(next(draws)))
+  first, second = RivianTSR(), RivianTSR()
+  assert (first.session, second.session) == (7, 0xFFFFFFFF)  # drawn in [1, 2^32): never 0
+  session = first.session
+  first.reset()
+  first.update(frames(counter=15), 1.)
+  assert first.session == session
+  output = custom.CarStateSP.new_message()
+  publish_shadow(output, 0., 30., 0., 0, 0, False, session=first.session)
+  assert output.rivianCameraSession == session
+  publish_shadow(output, 0., 30., 0., 0, 0, False)
+  assert output.rivianCameraSession == 0  # no producer identity unless the caller gives one

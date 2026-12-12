@@ -23,8 +23,15 @@ class DrivingLayoutMici(NavScroller):
     self._initial_cruise_speed.set_visible(lambda: ui_state.CP is not None and ui_state.has_longitudinal_control and not ui_state.CP.pcmCruise)
     self._speed_limit_mode = BigMultiParamToggle("Speed Limit Assist", "SpeedLimitMode", ["off", "info", "warning", "assist"],
                                                 description="Off: no speed-limit cap. Assist: cap at the map limit plus offset,\n" +
-                                                            "never above your selected speed. Camera signs are display only.")
+                                                            "never above your selected speed unless sign-confirmed raise is on.")
     self._speed_limit_mode.set_enabled(lambda: ui_state.is_offroad())
+    self._sign_confirmed_raise_toggle = BigParamControl("sign-confirmed raise", "SpeedLimitSignConfirmedRaise",
+                                                        description="Off by default. On: Assist may exceed your set speed, up to the\n" +
+                                                                    "limit plus offset, only while the map limit and a fresh camera sign\n" +
+                                                                    "read exactly the same value. Back to your set speed on any\n" +
+                                                                    "disagreement, a missing or stale reading, a limit change, Resume\n" +
+                                                                    "or disengagement. RAISED shows while the target is above your set speed.")
+    self._sign_confirmed_raise_toggle.set_enabled(lambda: ui_state.is_offroad())
     self._curve_speed_toggle = BigParamControl("curve speed control", "CurveSpeedControl")
     self._combined_speed_toggle = BigParamControl("combined speed control", "RivPilotCombinedSpeed",
                                                   description="Enabled by default for validated Rivian longitudinal control.\n" +
@@ -54,6 +61,7 @@ class DrivingLayoutMici(NavScroller):
       self._personality_toggle,
       self._initial_cruise_speed,
       self._speed_limit_mode,
+      self._sign_confirmed_raise_toggle,
       self._curve_speed_toggle,
       self._combined_speed_toggle,
       self._model_controls_speed_toggle,
@@ -65,6 +73,7 @@ class DrivingLayoutMici(NavScroller):
 
     # Toggle lists
     self._refresh_toggles = (
+      ("SpeedLimitSignConfirmedRaise", self._sign_confirmed_raise_toggle),
       ("CurveSpeedControl", self._curve_speed_toggle),
       ("RivPilotCombinedSpeed", self._combined_speed_toggle),
       ("LegacySpeedControl", self._model_controls_speed_toggle),
@@ -106,7 +115,9 @@ class DrivingLayoutMici(NavScroller):
     # CP gating: personality and curve speed control only apply with OP longitudinal control.
     # Hide-only -- do NOT delete the param (that clobbers a value set via sunnylink); the
     # refresh loop below mirrors the param back into the widget when it's shown again.
-    self._speed_limit_mode.set_visible(ui_state.CP is not None and ui_state.CP.brand == "rivian" and ui_state.has_longitudinal_control)
+    rivian_long = ui_state.CP is not None and ui_state.CP.brand == "rivian" and ui_state.has_longitudinal_control
+    self._speed_limit_mode.set_visible(rivian_long)
+    self._sign_confirmed_raise_toggle.set_visible(rivian_long)
     if ui_state.CP is not None:
       long_avail = ui_state.has_longitudinal_control
       for w in (self._personality_toggle, self._curve_speed_toggle, self._combined_speed_toggle, self._model_controls_speed_toggle):
