@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from .test_sla import MessageRig, MPH, STEP, DT_MDL, HOLD_FRAMES, PlanSource, speed_limit_assist
+from .test_sla import MessageRig, Messages, MPH, STEP, DT_MDL, HOLD_FRAMES, PlanSource, speed_limit_assist
 from openpilot.common.constants import CV
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import sign_confirmed_raise
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.sign_confirmed_raise import (PARAM, MAX_HOLD_DISTANCE, NONE_REARM_SECONDS,
@@ -30,7 +30,8 @@ def camera(rig, mph, fault=False):
   state.rivianCameraLimit = mph * MPH if not fault else 0.
   state.rivianCameraFault = fault
   if not hasattr(state, 'rivianCameraFaultCount'):
-    state.rivianCameraFaultCount = 0
+    state.rivianCameraFaultCount = 0  # one observer, generation and session as card publishes them
+    state.rivianCameraSession = 1
 
 
 def lapse(rig, v_ego_mph=70):
@@ -553,14 +554,193 @@ def test_a_fault_between_two_planner_frames_cancels(rig):
   assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60) and rig.planner.sign_raise.event == 'cancel:fault'
 
 
-def test_a_fault_generation_that_first_appears_does_not_cancel(rig):
+# F1: the producer's identity (session, generation) must be continuous for the whole hold.
+
+def test_missing_generation_metadata_cancels_and_its_return_restores_nothing(rig):
+  """F1 (a) repro: an active 65 agreement with selection 60; the generation disappears, then returns as 7."""
   raise_now(rig)
-  del rig.sm['carStateSP'].rivianCameraFaultCount  # a message without the generation (an older card)
-  assert rig.targets(5, v_ego_mph=70) == [RAISED] * 5 and rig.planner.sign_raise.fault_generation is None
-  rig.sm['carStateSP'].rivianCameraFaultCount = 7  # first seen: nothing to compare with
-  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)
-  rig.sm['carStateSP'].rivianCameraFaultCount = 8
+  state = rig.sm['carStateSP']
+  del state.rivianCameraFaultCount  # a message without the generation (an older card)
   assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)
+  assert rig.planner.sign_raise.event == 'cancel:health' and rig.planner.sign_raise.health is None
+  assert rig.planner.sign_raise.inhibit == pytest.approx(65 * MPH)
+  assert rig.targets(5, v_ego_mph=70) == [60.] * 5
+  state.rivianCameraFaultCount = 7  # the metadata returns: first seen, nothing authorised, nothing re-established
+  assert rig.targets(20, v_ego_mph=70) == [60.] * 20  # the unchanged 65 stays inhibited
+  assert rig.planner.sign_raise.health == (1, 7)
+  lapse(rig)
+  camera(rig, 65)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)  # new evidence under a continuous identity
+  state.rivianCameraFaultCount = 8
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60) and rig.planner.sign_raise.event == 'cancel:fault'
+
+
+def test_a_session_without_identity_cancels_too(rig):
+  raise_now(rig)
+  rig.sm['carStateSP'].rivianCameraSession = 0  # the field reads 0 on a message written before it existed
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60) and rig.planner.sign_raise.event == 'cancel:health'
+  assert rig.targets(20, v_ego_mph=70) == [60.] * 20
+  rig.sm['carStateSP'].rivianCameraSession = 1
+  lapse(rig)
+  camera(rig, 65)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)
+
+
+def test_nothing_is_acquired_without_a_producer_identity(rig):
+  """A reading with no session or generation is not evidence: the raise needs an observer it can follow."""
+  for strip in ('generation', 'session', 'zero'):
+    lapse(rig)
+    state = rig.sm['carStateSP']
+    saved = (state.rivianCameraFaultCount, state.rivianCameraSession)
+    camera(rig, 65)
+    if strip == 'generation':
+      del state.rivianCameraFaultCount
+    elif strip == 'session':
+      del state.rivianCameraSession
+    else:
+      state.rivianCameraSession = 0
+    assert rig.targets(int(STEP / DT_MDL), v_ego_mph=70) == [60.] * int(STEP / DT_MDL), strip
+    assert not rig.planner.sign_raise.active and rig.planner.sign_raise.inhibit is None
+    state.rivianCameraFaultCount, state.rivianCameraSession = saved
+    assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED), strip  # the identity's first appearance with nothing held is fine
+    camera(rig, 75)  # a disagreeing reading drops the hold cleanly for the next round
+    rig.drive(DT_MDL, 70)
+
+
+def test_a_replacement_observer_cancels_a_hold(rig):
+  """F1 (b) repro: a replacement observer restarts at generation 1: previous (session A, 1), replacement (session B, 1),
+  sound 'none' -> the hold must not survive."""
+  raise_now(rig)
+  state = rig.sm['carStateSP']
+  state.rivianCameraFaultCount = 1
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60) and rig.planner.sign_raise.event == 'cancel:fault'
+  camera(rig, 65)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)  # a reading after a fault is a fresh agreement, generation 1 continuous
+  camera(rig, 0)
+  rig.drive(5 * DT_MDL, 70)
+  assert rig.planner.sign_raise.active
+  state.rivianCameraSession = 2  # a new observer object, its generation also 1
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60) and rig.planner.sign_raise.event == 'cancel:fault'
+  assert rig.planner.sign_raise.health == (2, 1)
+  camera(rig, 65)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)  # a fresh agreement with the new observer
+  state.rivianCameraSession = 3  # and again while the agreeing reading is present
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60) and rig.planner.sign_raise.event == 'cancel:fault'
+
+
+def test_a_session_change_with_nothing_held_is_a_first_sighting(rig):
+  camera(rig, 0)
+  rig.sm['carStateSP'].rivianCameraSession = 5
+  rig.drive(DT_MDL, 70)
+  assert rig.planner.sign_raise.event == '' and rig.planner.sign_raise.health == (5, 0)
+  camera(rig, 65)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)
+
+
+def test_the_generation_wraps_with_the_session_unchanged(rig):
+  raise_now(rig)
+  state = rig.sm['carStateSP']
+  state.rivianCameraFaultCount = 0xFFFFFFFF
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60) and rig.planner.sign_raise.event == 'cancel:fault'
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)
+  state.rivianCameraFaultCount = 0  # the UInt32 wrapped
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60) and rig.planner.sign_raise.event == 'cancel:fault'
+
+
+# F2: the measured speed must be live (alive, valid, fresh, finite) before an agreement is acquired or continued.
+
+def break_car_state(rig, how):
+  if how == 'missing':
+    rig.measured_speed_patch = lambda sm_, now: rig.real_measured_speed({'carState': SimpleNamespace()}, now)
+  elif how == 'nan':
+    rig.measured_speed_patch = lambda sm_, now: float('nan')
+  elif how == 'dead':
+    rig.liveness = ('alive', False)
+  elif how == 'invalid':
+    rig.liveness = ('valid', False)
+  elif how == 'stale':
+    rig.liveness = ('stale', 2.0)
+
+
+@pytest.fixture
+def unhealthy(rig, monkeypatch):
+  """A rig whose carState can be broken in a named way, applied every frame."""
+  real_update = rig.planner.sign_raise.update
+  rig.real_measured_speed = sign_confirmed_raise.measured_speed
+  rig.liveness = None
+  rig.measured_speed_patch = None
+
+  def update(sm, *args, **kwargs):
+    if rig.liveness is not None:
+      kind, value = rig.liveness
+      if kind == 'stale':
+        sm.recv_time['carState'] = rig.now - value
+      else:
+        getattr(sm, kind)['carState'] = value
+    monkeypatch.setattr(sign_confirmed_raise, 'measured_speed', rig.measured_speed_patch or rig.real_measured_speed)
+    return real_update(sm, *args, **kwargs)
+  monkeypatch.setattr(rig.planner.sign_raise, 'update', update)
+  return rig
+
+
+@pytest.mark.parametrize('how', ['missing', 'nan', 'dead', 'invalid', 'stale'])
+def test_acquisition_needs_a_live_measured_speed(unhealthy, how):
+  rig = unhealthy
+  break_car_state(rig, how)
+  camera(rig, 65)
+  assert rig.targets(int(STEP / DT_MDL), v_ego_mph=70) == [60.] * int(STEP / DT_MDL)
+  assert not rig.planner.sign_raise.active and rig.planner.sign_raise.inhibit is None
+
+
+@pytest.mark.parametrize('how', ['dead', 'invalid', 'stale', 'nan'])
+def test_a_hold_cancels_when_the_car_state_goes_unhealthy(unhealthy, how):
+  rig = unhealthy
+  raise_now(rig)
+  camera(rig, 0)
+  rig.drive(5 * DT_MDL, 70)
+  break_car_state(rig, how)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)
+  assert rig.planner.sign_raise.event == 'cancel:speed' and rig.planner.sign_raise.inhibit == 0.
+  assert rig.targets(20, v_ego_mph=70) == [60.] * 20
+  rig.liveness = rig.measured_speed_patch = None
+  rig.sm.alive['carState'] = rig.sm.valid['carState'] = True
+  camera(rig, 65)  # healthy again, but the cancel inhibited "none": a reading needs a real lapse first
+  assert rig.targets(5, v_ego_mph=70) == [60.] * 5
+  lapse(rig)
+  camera(rig, 65)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)
+
+
+def test_a_dead_car_state_reading_zero_does_not_keep_a_hold(unhealthy):
+  """F2 repro: a dead and invalid carState with speed 0 kept the hold and counted zero travel."""
+  rig = unhealthy
+  raise_now(rig)
+  camera(rig, 0)
+  rig.sm['carState'].vEgo = 0.
+  rig.liveness = ('alive', False)
+  rig.sm.valid['carState'] = False
+  assert rig.drive(DT_MDL, 0)[1] == pytest.approx(60) and rig.planner.sign_raise.event == 'cancel:speed'
+
+
+def test_startup_and_normal_operation_are_unaffected(rig):
+  """The first frames after the toggle comes on, with the car's messages live, acquire at once."""
+  camera(rig, 65)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED) and rig.planner.sign_raise.event == 'confirm'
+  camera(rig, 0)
+  assert rig.targets(100, v_ego_mph=70) == [RAISED] * 100  # 5 s at 20 Hz, a lapse held
+  assert rig.planner.sign_raise.distance == pytest.approx(70 * MPH * 100 * DT_MDL, rel=1e-6)
+
+
+def test_measured_speed_needs_a_live_message():
+  from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.sign_confirmed_raise import measured_speed
+  sm = Messages({'carState': SimpleNamespace(vEgo=20.)}, now=100.)
+  assert measured_speed(sm, 100.) == 20. and measured_speed(sm, 101.) == 20.
+  assert np.isnan(measured_speed(sm, 102.))  # stale
+  sm.valid['carState'] = False
+  assert np.isnan(measured_speed(sm, 100.))
+  sm.valid['carState'], sm.alive['carState'] = True, False
+  assert np.isnan(measured_speed(sm, 100.))
+  assert np.isnan(measured_speed({}, 100.))
 
 
 # R3: the hold distance is the measured speed times the elapsed monotonic time; it fails closed, never open.
@@ -609,26 +789,27 @@ def test_a_nonfinite_or_unavailable_speed_drops_the_hold(rig, monkeypatch, speed
   raise_now(rig)
   real = sign_confirmed_raise.measured_speed
   if speed == 'unavailable':
-    monkeypatch.setattr(sign_confirmed_raise, 'measured_speed', lambda sm: real({}))
+    monkeypatch.setattr(sign_confirmed_raise, 'measured_speed', lambda sm, now: real({}, now))
   else:
-    monkeypatch.setattr(sign_confirmed_raise, 'measured_speed', lambda sm: float('nan') if speed is None else speed)
+    monkeypatch.setattr(sign_confirmed_raise, 'measured_speed', lambda sm, now: float('nan') if speed is None else speed)
   assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)
   assert rig.planner.sign_raise.event == 'cancel:speed' and rig.targets(20, v_ego_mph=70) == [60.] * 20
 
 
 def test_measured_speed_validation():
   from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.sign_confirmed_raise import measured_speed
-  assert measured_speed({}) != measured_speed({})  # nan
-  assert np.isnan(measured_speed({'carState': SimpleNamespace()}))
-  assert np.isnan(measured_speed({'carState': SimpleNamespace(vEgo='fast')}))
-  assert np.isnan(measured_speed({'carState': SimpleNamespace(vEgo=float('inf'))}))
-  assert measured_speed({'carState': SimpleNamespace(vEgo=-3.)}) == -3.
+  live = lambda cs: Messages({'carState': cs}, now=100.)  # noqa: E731
+  assert np.isnan(measured_speed({}, 100.))
+  assert np.isnan(measured_speed(live(SimpleNamespace()), 100.))
+  assert np.isnan(measured_speed(live(SimpleNamespace(vEgo='fast')), 100.))
+  assert np.isnan(measured_speed(live(SimpleNamespace(vEgo=float('inf'))), 100.))
+  assert measured_speed(live(SimpleNamespace(vEgo=-3.)), 100.) == -3.
 
 
 def test_reverse_travel_counts_by_magnitude(rig, monkeypatch):
   raise_now(rig)
   camera(rig, 0)
-  monkeypatch.setattr(sign_confirmed_raise, 'measured_speed', lambda sm: -20.)
+  monkeypatch.setattr(sign_confirmed_raise, 'measured_speed', lambda sm, now: -20.)
   rig.drive(DT_MDL, 70)
   assert rig.planner.sign_raise.distance == pytest.approx(20. * DT_MDL) and rig.planner.sign_raise.active
   rig.planner.sign_raise.distance = MAX_HOLD_DISTANCE - 0.5
@@ -721,6 +902,7 @@ def test_param_registered_off_by_default_and_in_every_settings_surface():
   schema_text = (ROOT / 'openpilot/cereal/custom.capnp').read_text()
   assert 'signConfirmed @10 :Bool;' in schema_text and 'signConfirmedRaise @11 :Bool;' in schema_text
   assert 'rivianCameraFault @9 :Bool;' in schema_text and 'rivianCameraFaultCount @10 :UInt32;' in schema_text
+  assert 'rivianCameraSession @11 :UInt32;' in schema_text
   from openpilot.sunnypilot.system.rivpilot_defaults import RIVIAN_DEFAULTS
   assert PARAM not in RIVIAN_DEFAULTS  # opt-in: never migrated on
 

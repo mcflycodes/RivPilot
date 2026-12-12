@@ -10,6 +10,7 @@ or counter failure, ACM_tsrStatus not valid, an unlimited/reserved/invalid code 
 cluster-unit timeout, or no frame yet).
 """
 import math
+import random
 
 from opendbc.can.dbc import DBC
 from openpilot.common.constants import CV
@@ -27,6 +28,10 @@ class RivianTSR:
     self.cluster = dbc.name_to_msg['Cluster']
     self.faults = 0  # fault generation: incremented on every fault event, never reset, so a consumer polling slower than
     self.reset()     # the 100 Hz publish (the 20 Hz planner) sees a fault that was over before its next sample
+    # Producer session: a random non-zero id drawn once per observer object, published with the generation so a consumer
+    # can tell a replacement observer (whose generation restarts) from the one it was following. Never 0: a message
+    # without the field reads 0, which the consumer treats as "no producer identity".
+    self.session = random.randrange(1, 1 << 32)
 
   def reset(self):
     self.counter = None
@@ -86,12 +91,14 @@ class RivianTSR:
     return self.speed * (CV.KPH_TO_MS if self.units == 0 else CV.MPH_TO_MS) if valid else 0.0
 
 
-def publish_shadow(output, speed, selection, map_limit, offset_type, offset_value, is_metric, fault=False, faults=0):
-  """Write dedicated log/display fields only; caller never consumes a target. `faults` is the observer's fault generation."""
+def publish_shadow(output, speed, selection, map_limit, offset_type, offset_value, is_metric, fault=False, faults=0, session=0):
+  """Write dedicated log/display fields only; caller never consumes a target. `faults` is the observer's fault generation
+  and `session` its producer session id."""
   output.rivianCameraLimitValid = math.isfinite(speed) and speed > 0
   output.rivianCameraLimit = speed if output.rivianCameraLimitValid else 0.
   output.rivianCameraFault = bool(fault) or not (math.isfinite(speed) and speed >= 0)
   output.rivianCameraFaultCount = int(faults) & 0xFFFFFFFF
+  output.rivianCameraSession = int(session) & 0xFFFFFFFF
   output.rivianCameraShadowCap = 0.
   output.rivianCameraMapDisagreement = 0.
   output.rivianCameraMapValid = math.isfinite(map_limit) and map_limit > 0

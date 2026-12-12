@@ -283,13 +283,14 @@ class Car:
       map_limit = resolver.speedLimit if (self.sm.alive['longitudinalPlanSP'] and self.sm.valid['longitudinalPlanSP']
                                          and resolver.speedLimitValid) else 0.
       publish_shadow(CS_SP, camera_limit, CS.vCruiseCluster / 3.6, map_limit, *self.rivian_tsr_offset, self.is_metric,
-                     fault=self.rivian_tsr.fault, faults=self.rivian_tsr.faults)
+                     fault=self.rivian_tsr.fault, faults=self.rivian_tsr.faults, session=self.rivian_tsr.session)
     except Exception:
       # Reset state without reconstructing the DBC parser on the control thread.
       self.rivian_tsr.reset()
       CS_SP.rivianCameraLimitValid = False
       CS_SP.rivianCameraFault = True
       CS_SP.rivianCameraFaultCount = self.rivian_tsr.faults & 0xFFFFFFFF
+      CS_SP.rivianCameraSession = self.rivian_tsr.session & 0xFFFFFFFF
       CS_SP.rivianCameraLimit = CS_SP.rivianCameraShadowCap = CS_SP.rivianCameraMapDisagreement = 0.
       CS_SP.rivianCameraMapValid = False
       if now - self.last_rivian_tsr_error >= 10.:

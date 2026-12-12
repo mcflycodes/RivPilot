@@ -275,9 +275,12 @@ the hold. The 8 km bound covers the typical spacing of posted-limit repeaters (r
 1 to 5 mi on US roads; the camera reports every sign it recognises) but not a limit
 change the camera never saw. It is driven distance, the car's measured speed
 (`carState.vEgo`) times the time between planner updates, by magnitude (reverse travel
-counts), so a stop does not spend it. The distance can only fail closed: a missing or
-non-finite measured speed, or a gap between updates longer than 0.5 s (travel the
-planner did not account for), drops the hold like a driver action.
+counts), so a stop does not spend it. The distance can only fail closed: the measured
+speed must come from a `carState` that is alive, valid and fresh and be a finite
+number, and the time between updates must be at most 0.5 s, both to acquire an
+agreement and to keep it. A dead, invalid, stale or missing `carState`, a non-finite
+speed, or a longer gap (travel the planner did not account for) drops the hold like a
+driver action and acquires nothing.
 
 The target drops back to `min(selection, limit + offset, ceiling)` at once when:
 
@@ -287,7 +290,14 @@ The target drops back to `min(selection, limit + offset, ceiling)` at once when:
   passes, or the value is not finite (`carStateSP.rivianCameraFault`, `@9`). A fault
   that came and went inside one drained CAN batch, or between two 20 Hz planner frames,
   still cancels: the observer counts every fault event in `rivianCameraFaultCount`
-  (`@10`) and the planner compares it with the last generation it saw;
+  (`@10`) and publishes its producer session, a random non-zero id drawn once per
+  observer object (`rivianCameraSession`, `@11`); the planner compares both with what it
+  saw last. A changed generation of the same session is a fault. While an agreement is
+  held, a changed session (a replacement observer, whose generation restarts) or missing
+  producer identity (no fields, or session 0 as on a message written before the fields
+  existed) drops it with the reading inhibited, and the identity's return re-establishes
+  nothing; with nothing held, an identity's first appearance is just that. Nothing is
+  acquired without a producer identity;
 - the camera reads a **different** valid value, higher or lower;
 - the map limit value changes (the raise returns when the camera reads the new value
   and the new limit has qualified, in either order);

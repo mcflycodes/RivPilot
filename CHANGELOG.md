@@ -26,9 +26,11 @@ RivPilot release notes
   bound, disengagement, Resume, any minus/decel button event, a lowered selection or the setting going off.
   The comma four's set-speed box reads `SIGN` with the adopted limit as the number while the agreement holds
   and the limit label `RAISED` while the target is above the selection. `carStateSP.rivianCameraFault`
-  distinguishes a camera fault from a lapse and `rivianCameraFaultCount` counts every fault event so a fault that came and
-  went between two planner frames still cancels; the hold distance is the measured speed times the elapsed time and drops the
-  hold on an unavailable speed or an unaccounted gap; a contained failure keeps every inhibition. The camera alone never changes the target, and the
+  distinguishes a camera fault from a lapse, `rivianCameraFaultCount` counts every fault event and `rivianCameraSession`
+  identifies the observer, so a fault that came and went between two planner frames, a replacement observer or missing
+  producer identity still cancels; the hold distance is the live measured speed times the elapsed time and the raise is
+  neither acquired nor kept without a live, valid, fresh carState or across an unaccounted gap; a contained failure keeps
+  every inhibition. The camera alone never changes the target, and the
   raise is the same with the combined-speed setting off or on. Toggle in both device UIs and sunnylink. Off is
   exactly the build-4 behaviour. See `docs/SPEED_LIMIT_ASSIST.md` "Build 6: sign-confirmed raise".
 - Fix the camera observer's counter check: the truck's `ACM_tsrCmd` counter wraps 14 to 0 (measured on archived

@@ -78,7 +78,7 @@ class FullPlannerRig(MessageRig):
         self.sm.recv_time['liveMapDataSP'] = self.now
         self.sm['liveMapDataSP'].solutionExpiryMonoTime = expiry_ns(self.now - self.delivery_delay + EXPIRY_LEAD)
         self.sm.alive['liveMapDataSP'] = self.sm.valid['liveMapDataSP'] = True
-      self.sm.recv_time['carStateSP'] = self.now
+      self.sm.recv_time['carStateSP'] = self.sm.recv_time['carState'] = self.now
       self.sm.logMonoTime['modelV2'] = int(self.now * 1e9)
       self.feed_gps()
       self.planner.update(self.sm)

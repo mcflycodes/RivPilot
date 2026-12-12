@@ -185,11 +185,11 @@ def test_publish_shadow_carries_the_fault():
 def test_card_failed_closed_path_publishes_a_fault():
   from .test_pr50_review_r1 import method, CARD
   update = method(CARD, 'Car', '_update_rivian_tsr', {'time': SimpleNamespace(monotonic=lambda: 100.), 'cloudlog': Mock()})
-  owner = SimpleNamespace(rivian_tsr=Mock(update=Mock(side_effect=RuntimeError('boom')), fault=False, faults=3), sm=Mock(), rivian_tsr_offset=(0, 0),
-                          is_metric=False, last_rivian_tsr_error=-float('inf'))
+  owner = SimpleNamespace(rivian_tsr=Mock(update=Mock(side_effect=RuntimeError('boom')), fault=False, faults=3, session=99), sm=Mock(),
+                          rivian_tsr_offset=(0, 0), is_metric=False, last_rivian_tsr_error=-float('inf'))
   out = custom.CarStateSP.new_message()
   update(owner, SimpleNamespace(vCruiseCluster=100.), out, [])
-  assert out.rivianCameraFault and not out.rivianCameraLimitValid and out.rivianCameraFaultCount == 3
+  assert out.rivianCameraFault and not out.rivianCameraLimitValid and out.rivianCameraFaultCount == 3 and out.rivianCameraSession == 99
   owner.rivian_tsr.reset.assert_called_once()
 
 
@@ -227,5 +227,20 @@ def test_fault_generation_survives_a_batch_a_timeout_and_a_reset():
   observer.reset()
   assert observer.faults == base + 5
   output = custom.CarStateSP.new_message()
-  publish_shadow(output, 65 * CV.MPH_TO_MS, 30., 0., 0, 0, False, fault=False, faults=observer.faults)
-  assert output.rivianCameraFaultCount == base + 5 and not output.rivianCameraFault
+  publish_shadow(output, 65 * CV.MPH_TO_MS, 30., 0., 0, 0, False, fault=False, faults=observer.faults, session=observer.session)
+  assert output.rivianCameraFaultCount == base + 5 and not output.rivianCameraFault and output.rivianCameraSession == observer.session
+
+
+def test_the_producer_session_identifies_the_observer_object():
+  """Round 3 (F1): a non-zero session drawn once per observer, kept across resets, different for a replacement."""
+  first, second = RivianTSR(), RivianTSR()
+  assert 0 < first.session < (1 << 32) and 0 < second.session < (1 << 32) and first.session != second.session
+  session = first.session
+  first.reset()
+  first.update(frames(counter=15), 1.)
+  assert first.session == session
+  output = custom.CarStateSP.new_message()
+  publish_shadow(output, 0., 30., 0., 0, 0, False, session=first.session)
+  assert output.rivianCameraSession == session
+  publish_shadow(output, 0., 30., 0., 0, 0, False)
+  assert output.rivianCameraSession == 0  # no producer identity unless the caller gives one

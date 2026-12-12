@@ -19,8 +19,13 @@ target capped by the selection, never the raised cap), a road-identity change, t
 disengagement, Resume, any minus/decel button event (the event itself, so a press clamped at the cruise
 minimum counts), a lowered selection, or the toggle going off. The distance is the measured speed
 (carState.vEgo) times the monotonic time between updates, by magnitude; an unavailable or non-finite speed or
-an unaccounted gap between updates (over MAX_UPDATE_GAP) drops the hold too. A fault that came and went
-between two planner frames is still seen, through the observer's fault generation (rivianCameraFaultCount).
+an unaccounted gap between updates (over MAX_UPDATE_GAP) drops the hold too, and neither acquires one: the
+measured speed must come from a live, valid, fresh carState. A fault that came and went between two planner
+frames is still seen, through the observer's fault generation (rivianCameraFaultCount) and producer session
+(rivianCameraSession): a changed generation of the same session is a fault; while an agreement is held, a
+changed session (a replacement observer, whose generation restarts) or missing producer identity drops it,
+with the reading inhibited, and the identity's return re-establishes nothing. Nothing is acquired without
+a producer identity.
 
 Re-arming after a driver action, a road change, the distance bound, a speed or gap drop, or a contained
 failure (which keeps every inhibition and inhibits the reading present) needs distinguishable new camera
@@ -72,8 +77,8 @@ FAULT, NONE = "fault", "none"
 def camera_state(sm, now: float):
   """The camera this frame: FAULT (service dead, not alive or valid, missing or stale message, observer fault,
   non-finite or out-of-range value), NONE (a sound message with no reading: the natural lapse), or the valid
-  reading in m/s. A fault that came and went between two planner frames is in the fault generation
-  (rivianCameraFaultCount), which `SignConfirmedRaise.update` compares with the one it saw last."""
+  reading in m/s. A fault that came and went between two planner frames is in the producer's health
+  (rivianCameraSession, rivianCameraFaultCount), which `SignConfirmedRaise.update` compares with the one it saw last."""
   try:
     state = sm["carStateSP"]
     valid = bool(state.rivianCameraLimitValid)
@@ -100,23 +105,24 @@ def agrees(camera: float, limit: float) -> bool:
           and abs(camera - limit) <= AGREEMENT_TOLERANCE)
 
 
-def fault_generation(sm):
-  """The observer's fault generation, or None when the message does not carry one."""
+def camera_health(sm):
+  """The observer's (producer session, fault generation), or None when the message carries no producer identity:
+  no fields (a stand-in), unreadable values, or session 0 (a message written before the fields existed)."""
   try:
-    count = sm["carStateSP"].rivianCameraFaultCount
-  except (KeyError, AttributeError):
+    state = sm["carStateSP"]
+    session, generation = int(state.rivianCameraSession), int(state.rivianCameraFaultCount)
+  except (KeyError, AttributeError, TypeError, ValueError):
     return None
-  try:
-    return int(count)
-  except (TypeError, ValueError):
-    return None
+  return (session, generation) if session > 0 else None
 
 
-def measured_speed(sm) -> float:
-  """The car's measured speed (carState.vEgo) in m/s, or nan when unavailable or not a finite number."""
+def measured_speed(sm, now: float) -> float:
+  """The car's measured speed (carState.vEgo) in m/s from a carState that is alive, valid and fresh, or nan when the
+  message is dead, invalid, stale or missing, or the value is not a finite number."""
+  if not message_is_live(sm, "carState", now):
+    return math.nan
   try:
-    cs = sm["carState"]
-    speed = float(cs.vEgo)
+    speed = float(sm["carState"].vEgo)
   except (KeyError, AttributeError, TypeError, ValueError):
     return math.nan
   return speed if math.isfinite(speed) else math.nan
@@ -140,7 +146,7 @@ class SignConfirmedRaise:
     self.confirmed: tuple | None = None  # (map limit m/s, road identity) of the held agreement
     self.distance = 0.  # m driven since the last agreement (measured speed times elapsed time, by magnitude)
     self.last_now: float | None = None  # monotonic time of the previous update, for the distance
-    self.fault_generation: int | None = None  # the observer's fault generation at the previous update
+    self.health: tuple | None = None  # the observer's (session, fault generation) at the previous update
     self.inhibit: float | None = None  # after a driver action, road change or the distance bound: the reading then (0 for none)
     self.none_since: float | None = None  # start of the current lapse to "none" on a sound message
     self.road_prev: str | None = None
@@ -164,7 +170,7 @@ class SignConfirmedRaise:
 
   def _reset(self):
     self.confirmed = self.inhibit = self.none_since = self.road_prev = self.selection_prev = self.last_now = None
-    self.fault_generation = None
+    self.health = None
     self.distance = 0.
     self.active = self.above_selection = False
 
@@ -199,12 +205,18 @@ class SignConfirmedRaise:
       self._reset()
       return False
     camera = camera_state(sm, now)
-    generation = fault_generation(sm)
-    if generation is not None and self.fault_generation is not None and generation != self.fault_generation:
-      camera = FAULT  # a fault came and went since the previous update (the observer publishes faster than we read)
-    self.fault_generation = generation
+    health = camera_health(sm)
+    if health is not None and self.health is not None and health != self.health:
+      if health[0] == self.health[0] or self.confirmed is not None:
+        # The same observer faulted since the previous update (it publishes faster than we read), or, while an
+        # agreement is held, another observer took over: its generation says nothing about the one we were following.
+        camera = FAULT
+    self.health = health
     elapsed = 0. if self.last_now is None else now - self.last_now
     self.last_now = now
+    speed = measured_speed(sm, now)
+    speed_sound = math.isfinite(speed)
+    elapsed_sound = 0. <= elapsed <= MAX_UPDATE_GAP
     if camera == NONE:
       self.none_since = now if self.none_since is None else self.none_since
     elif camera == FAULT:
@@ -237,13 +249,14 @@ class SignConfirmedRaise:
       if self.confirmed is not None and self.confirmed != key:
         self._cancel("map", camera, inhibit=False)  # another limit value or road: the agreement does not carry over
       if self.confirmed is not None:
-        speed = measured_speed(sm)
-        self.distance += abs(speed) * max(0., elapsed) if math.isfinite(speed) else 0.
+        self.distance += abs(speed) * max(0., elapsed) if speed_sound else 0.
         if camera == FAULT:
           self._cancel("fault", camera, inhibit=False)
-        elif not math.isfinite(speed):
-          self._cancel("speed", camera, inhibit=True)  # no measured speed: the distance since the sign is unknown
-        elif elapsed > MAX_UPDATE_GAP or elapsed < 0.:
+        elif health is None:
+          self._cancel("health", camera, inhibit=True)  # no producer identity: faults between frames would go unseen
+        elif not speed_sound:
+          self._cancel("speed", camera, inhibit=True)  # no live measured speed: the distance since the sign is unknown
+        elif not elapsed_sound:
           self._cancel("gap", camera, inhibit=True)  # unaccounted travel between updates
         elif not road:
           self._cancel("road", camera, inhibit=False)  # an unnamed road holds nothing: agreement must be continuous
@@ -251,7 +264,8 @@ class SignConfirmedRaise:
           self._cancel("reading", camera, inhibit=False)
         elif self.distance > MAX_HOLD_DISTANCE and not (isinstance(camera, float) and agrees(camera, key[0])):
           self._cancel("distance", camera, inhibit=True)
-      if isinstance(camera, float) and agrees(camera, key[0]) and self.inhibit is None:
+      if (isinstance(camera, float) and agrees(camera, key[0]) and self.inhibit is None
+          and health is not None and speed_sound and elapsed_sound):
         self.event = "confirm" if self.confirmed is None else "hold"
         self.confirmed, self.distance = key, 0.
       elif self.confirmed is not None:
