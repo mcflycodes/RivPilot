@@ -14,11 +14,17 @@ keeps the setting's default and the 25 mph ego / 40 mph target floors.
   ceiling by `(deficit - 1 mph) / 2 mph`. The ceiling reaches zero at the exit;
   no positive recovery tail survives that exit. A stronger model request is
   never capped by these recovery limits.
-- After any veto, disabled mode, target reset or loss of an active recovery
+- After any veto, disabled mode or loss of an active recovery
   contribution, require one continuously eligible second before admission.
   This also applies at startup. Do not debounce the veto itself. Raw and adjusted
   model requests below -0.02 m/s², stops, leads, curves, health, driver intent and
   saturation still revoke recovery in the same planner frame.
+- A target change is not a veto: retain earned clearance and active recovery in
+  both directions. A falling target immediately reduces the error-dependent
+  ceiling or resolves the deficit; existing braking gates remain immediate.
+  Disengagement and model bypass (including Legacy) clear the timer in `update`.
+  The obsolete `speed_recovery_tapering` state is removed; arrival is now entirely
+  represented by the scheduled ceiling.
 
 The maintenance excursion motivating this change spans about 4 mph, including
 3 mph re-entry. A 4 mph gentle region therefore contains it; it is not restricted
@@ -39,7 +45,15 @@ from `8a61cf15ae8ecdbb86e18e05e8b569055a9876e4` by SHA-256. It compares the
 recovery-disabled planner bit for bit over 1,000 randomized frames in each of
 model, legacy and combined modes. The existing hazard matrix still checks
 immediate exits during recovery and arrival. The gate inventory includes the
-new tests, and the selftest reverts the maintenance ceiling to verify detection.
+new tests, and two selftest faults revert the maintenance ceiling and remove
+its clear interval. Inventory cases stay grouped with their test file.
+
+The review regression reproduces a 12 mph deficit at 58 mph, followed by a
+2 mph target increase while recovery commands 0.787622 m/s². At reviewed head
+`8028234a`, frames 1–19 drop to 0.050000, frame 20 rises to 0.089381 and frame 40
+returns to 0.787622. This revision holds 0.787622 through all 40 frames, for both
+cruise and Speed Limit Assist target sources. The large-boost assertions remain
+above 0.5 m/s²; the unnecessary measured-acceleration seed was removed.
 
 The deterministic closed-loop test uses a model that alternates nonbraking
 recovery opportunities with -0.14 m/s² sag, a 0.2 s first-order acceleration
@@ -52,6 +66,10 @@ of Cheddar or a fitted vehicle model. Over 120 s:
 | Peak absolute plant jerk, m/s³ | 4.720 | 0.800 |
 | Speed range, mph | 52.167–55.302 | 52.162–55.052 |
 | Peak absolute command jerk, m/s³ | 18.226 | 3.200 |
+
+With sag starting 1.5 mph short of target (the observed early-veto case), peak
+plant acceleration is 0.824→0.384 m/s², peak absolute plant jerk 4.800→1.251 m/s³,
+and speed range 52.166–54.760→52.160–54.508 mph.
 
 Every sag/braking frame in this loop must immediately receive the braking
 candidate. Large-deficit catch-up from 40 to 62 mph toward 70 mph takes 12.00 s
@@ -73,6 +91,22 @@ Rivian plant but retains recorded model outputs: the model did not see simulated
 motion. These are diagnostic comparisons, not cross-architecture or road-safety
 qualification.
 
+Three limitations remain explicit:
+
+- The near-target fade can settle 1–2 mph short with a steady 0.1 m/s² command
+  and no re-entries. With a constant opposing load requiring that command to
+  hold speed, the regression settles at 54.5 mph toward 56 mph: one recovery
+  entry, no retries. The fade is not an integral speed-holding controller.
+- Each flickering lead or curve gate during catch-up costs about one second
+  of clearance after its release; another gate restarts the full interval.
+- Slow model-sag wander of about 2–4 mph at +0.4/−0.14 m/s² remains. It is a
+  follow-up on the model-brake side, not fixed by this recovery-only schedule.
+  Required braking must not be suppressed to hide that wander.
+
+The route-replay figures below and in the PR were measured at `8028234a` before
+this review revision; the target-change/reset fix has new focused and native
+coverage, but those private route replays have not been repeated.
+
 In particular, large-deficit authority being unchanged does **not** promise
 unchanged elapsed recovery after a veto. The clear interval deliberately delays
 re-admission. A sampled catch-up window takes about one additional second to
@@ -81,7 +115,7 @@ is never delayed to recover that time. The model's sustained braking sag is also
 preserved: this fix reduces propulsion pulses and overshoot, not every possible
 speed oscillation or underspeed event.
 
-Reproduce the focused suite (108 collected cases) from the repository root:
+Reproduce the focused suite (118 collected cases) from the repository root:
 
 ```sh
 TMPDIR=<scratch>/tmp uv run --no-sync --with pytest==9.2.0 --with pycryptodome \

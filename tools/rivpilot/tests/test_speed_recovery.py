@@ -18,7 +18,6 @@ def setup(monkeypatch, enabled=True):
   p.speed_guard = speed_guard.SpeedGuard()
   p.output_a_target = .05
   p.speed_recovery_clear_s = 1.
-  sm['carState'].aEgo = .05
   sm['carControl'] = structs.CarControl()
   sm['carState'].vEgo = 63 * CV.MPH_TO_MS
   sm['carState'].vCruise = 70 * CV.MPH_TO_KPH
@@ -63,13 +62,13 @@ def test_episode_three_recovers_with_cruise_limits(monkeypatch):
                                   'turnNonfinite', 'egoAccelNonfinite', 'vehicleInvalid',
                                   'radar', 'solver', 'fcw', 'curveOffset', 'forceDecel', 'disengaged', 'disabled',
                                   'modelBrake', 'floor', 'targetFloor', 'saturation'])
-@pytest.mark.parametrize('phase', ['recovery', 'taper'])
+@pytest.mark.parametrize('phase', ['recovery', 'arrival'])
 def test_constraints_revoke_recovery_in_same_cycle(monkeypatch, block, phase):
   p, sm = setup(monkeypatch)
   for _ in range(30):
     step(p, sm)
-  assert p.output_a_target > .1
-  if phase == 'taper':
+  assert p.output_a_target > .5
+  if phase == 'arrival':
     set_speed(sm, 68.5)
     step(p, sm)
     assert p.speed_recovering and p.output_a_target > .05
@@ -125,7 +124,7 @@ def test_constraints_revoke_recovery_in_same_cycle(monkeypatch, block, phase):
   elif block == 'saturation':
     p.speed_guard.saturation_frames = round(speed_guard.SATURATION_S / p.dt)
   a = step(p, sm)
-  assert not p.speed_recovering and not p.speed_recovery_tapering
+  assert not p.speed_recovering
   assert a <= (.05 if block != 'modelBrake' else -.8) + 1e-6
   if block == 'shouldStop':
     assert p.output_should_stop

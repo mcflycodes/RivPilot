@@ -33,11 +33,11 @@ def test_force_decel_revokes_active_recovery_until_released(monkeypatch):
   p, sm = setup(monkeypatch)
   for _ in range(30):
     step(p, sm)
-  assert p.speed_recovering and p.output_a_target > .1
+  assert p.speed_recovering and p.output_a_target > .5
   sm['controlsState'].forceDecel = True
   for _ in range(120):
     step(p, sm)
-    assert not p.speed_recovering and not p.speed_recovery_tapering
+    assert not p.speed_recovering
   assert p.a_cruise == -1.2 and p.output_a_target == -1.2
 
 
@@ -50,11 +50,21 @@ def test_force_decel_wins_over_sla_raise(rig):  # noqa: F811 (imported pytest fi
   assert rig.planner.output_a_target <= -1.2
 
 
+def pre_recovery_update_source():
+  # Undo only the recovery bookkeeping edits; the original body hash is checked
+  # by both callers, so a shared behavior regression cannot silently pass.
+  source = textwrap.dedent(inspect.getsource(planner.LongitudinalPlanner.update)).rstrip()
+  source = source.replace('    self.speed_recovering = False\n    self.speed_recovery_clear_s = 0.',
+                          '    self.speed_recovering = self.speed_recovery_tapering = False')
+  source = source.replace('  else:\n    self.speed_recovery_clear_s = 0.  # No earned clearance across a model bypass.\n', '')
+  return source
+
+
 def pre_port_update():
   # Reconstruct ONLY the changed statements, then require the exact update body from
   # fd4930f9e6650da66cd78501388ec9dabd9523e6. The hash prevents a shared regression
   # from silently changing both sides. No git/network dependency in the test.
-  source = textwrap.dedent(inspect.getsource(planner.LongitudinalPlanner.update)).rstrip()
+  source = pre_recovery_update_source()
   source = source.replace("min_accel = A_FORCE_DECEL_MIN if sm['controlsState'].forceDecel else A_CRUISE_MIN",
                           'min_accel = A_CRUISE_MIN')
   source = source.replace('min_accel = min(min_accel, A_CRUISE_MIN_SPEED_CAP)', 'min_accel = A_CRUISE_MIN_SPEED_CAP')

@@ -131,7 +131,6 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.final_limiter = final_limiter.FinalLimiter()
     self.speed_recovery_enabled = True
     self.speed_recovering = False
-    self.speed_recovery_tapering = False
     self.speed_recovery_saturated = False
     self.speed_recovery_target = None
     self.speed_recovery_clear_s = 0.
@@ -232,16 +231,16 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     Safety exits revoke this frame, including during arrival or re-admission.
     """
     recovering = getattr(self, 'speed_recovering', False)
-    self.speed_recovering = self.speed_recovery_tapering = False
+    self.speed_recovering = False
     cs = sm['carState']
     long_active = not reset_state and self.CP.openpilotLongitudinalControl and sm['selfdriveState'].enabled
     target_prev = getattr(self, 'speed_recovery_target', None)
     fresh_target = math.isfinite(target) and target_prev is not None and abs(target - target_prev) > speed_guard.TARGET_INCREASE_V
     if not long_active or target - cs.vEgo <= speed_guard.RESOLVED_V or fresh_target:
       self.speed_recovery_saturated = False
-    if fresh_target:
-      recovering = False
-      self.speed_recovery_clear_s = 0.
+    # A target change is not a veto: retain earned clearance and active recovery.
+    # A lower target immediately reduces the scheduled ceiling (or resolves the
+    # deficit); braking and every other gate below still revoke this frame.
     if math.isfinite(target):
       self.speed_recovery_target = target
     if (self.combined_speed.enabled or not self.model_controls_speed
@@ -398,7 +397,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self._update_model_controls_speed(sm, v_ego, reset_state)
 
     if reset_state or not self.model_controls_speed or self.combined_speed.enabled:
-      self.speed_recovering = self.speed_recovery_tapering = False
+      self.speed_recovering = False
+      self.speed_recovery_clear_s = 0.
     if reset_state:
       self.speed_recovery_saturated = False
       self.speed_recovery_target = None
@@ -562,6 +562,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       output_a_target_e2e = self._recover_model_speed(sm, reset_state, v_cruise, output_a_target_e2e,
                                                        curve_offset, mpc_source, prev_output_a_target)
       candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e, final_limiter.MODEL))
+    else:
+      self.speed_recovery_clear_s = 0.  # No earned clearance across a model bypass.
     if self.combined_active and not self.model_controls_speed and math.isfinite(curve_offset) and curve_offset < 0.:
       # Curve braking is independent of the model's speed authority. Preserve its
       # offset only: neither refused model drag nor its stop flag may leak back in.
