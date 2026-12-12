@@ -434,12 +434,11 @@ def revert_lead_parse_layout(tree):
 LANE_CHANGE_OVERRIDE = "openpilot/selfdrive/controls/lib/lane_change_override.py"
 
 
-def reintroduce_pause_deadlock(tree):
-  """Leave the measured plan as the pause's only end again (RivPilot before the 2026-12-12 incident fix): with
-  lateral held off the driver must steer, so on a road without lane lines, in a turn lane or at a stop the
-  pause never clears and its hands-off siren can fire at a standstill."""
-  edit(tree, LANE_CHANGE_OVERRIDE, "    escapable = custody or standstill or cycled or capped\n",
-       "    escapable = False  # (fault) only the measured path can end a pause\n")
+def reintroduce_pause_age_release(tree):
+  """Let a pause end on its age again: a stale command, unknown blind spots or an unfinished maneuver may
+  outlive any timer, so the fork's tests require a measured release (lane plan or the driver's own path)."""
+  edit(tree, LANE_CHANGE_OVERRIDE, "    if self.off_time >= BLINKER_OFF_TIME and not occupied and (measured or driver_agreed):\n",
+       "    if self.off_time >= BLINKER_OFF_TIME and not occupied and (measured or driver_agreed or self.pause_samples >= 500):  # (fault)\n")
 
 
 def realias_next_states(tree):
@@ -495,7 +494,7 @@ CASES = [
   ("lost patch that no upstream test notices", "patches", revert_sla_rearm, "required patch test failed"),
   ("read/stat race back in the bridge", "patches", reintroduce_read_stat_race, "required patch test failed"),
   ("source identity dropped from the hold", "patches", drop_source_from_debounce, "required patch test failed"),
-  ("lane-change pause deadlock back (only the measured plan ends a pause)", "patches", reintroduce_pause_deadlock,
+  ("lane-change pause released on its age (stale command, unknown blind spots)", "patches", reintroduce_pause_age_release,
    "required patch test failed"),
   ("new assertion failure in a passing upstream test", "upstream",
    lambda t: first_statement(t, MONITORING_TEST, "  def test_fully_aware_driver(self):\n", "    assert False, 'selftest'\n"),

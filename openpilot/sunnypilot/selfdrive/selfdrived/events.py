@@ -141,6 +141,13 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
     # the pause must not disengage MADS/openpilot or longitudinal control.
     ET.WARNING: ImmediateDisableAlert("Lane change paused"),
   },
+  EventNameSP.laneChangePausedQuiet: {
+    # The same pause after its first seconds: steering stays paused until a measured release, so
+    # say so persistently without holding the orange prompt on the screen.
+    ET.WARNING: Alert("Lane change paused", "Steering paused: steer manually",
+                      AlertStatus.normal, AlertSize.small, Priority.LOW,
+                      VisualAlert.steerRequired, AudibleAlert.none, .2),
+  },
   # sunnypilot
   EventNameSP.lkasEnable: {
     ET.ENABLE: EngagementAlert(AudibleAlert.engage),

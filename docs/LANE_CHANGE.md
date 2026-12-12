@@ -97,50 +97,35 @@ override torque and the plan is settled. Ten distinct fresh model publications m
 pass the geometric/command checks. Invalid or repeated publications cannot advance
 that counter. Re-engagement does not bypass a latched maneuver's recovery checks within the bounded window below.
 
-## Bounded ends: every pause is escapable
+## Driver-path release: the resume command must match the driven path
 
-Lateral is held off while paused, so the driver must steer, which the measured path reads as "not released";
-a turn lane, an unmarked road, a parking lot or a stop never satisfies its geometry. The 2026-12-12 drive
-latched a pause this way and kept it for the rest of the drive, with the hands-off siren firing at a stop.
-A pause therefore also ends, always with both lamps off for >=1 s and the committed target side clear, when
-any of these holds:
+Lateral is held off while paused, so the driver must steer, which the measured path above reads as "not
+released"; a turn lane, an unmarked road or a parking lot gives it no lane to measure either. A lane change
+interrupted during a slow-down for a turn once left a pause latched for the rest of a drive this way, with the
+hands-off siren later sounding at a stop. A pause therefore also ends through the driver's own path, with
+hands on the wheel allowed. All of these must hold on every 100 Hz frame across **10 distinct fresh model
+publications**:
 
-- **Manual driving:** the pause is at least **5 s** old and a fresh model reports helper and turn desire none
-  with lane-change probability <0.02. The helper is off while lateral is inactive, so the lane change cannot
-  restart; the model's own prediction of the interrupted change decays within about a second of the cancel.
-- **A stop:** carState standstill has held for **1 s** and the fresh model reports the maneuver over (a stale
-  or invalid model cannot keep a stop paused).
-- **A deliberate MADS off/on** with the lamps off, once the model reports the maneuver over. A cycle while the
-  model still predicts the change re-pauses as before.
-- **The cap:** the pause is **30 s** old, whatever the model reports.
+- both lamps off for >=1 s;
+- fresh BSM and **both** blind spots clear (after an interrupted change the vehicle may sit between lanes,
+  next to either);
+- a fresh model reporting helper and turn desire none and lane-change probability <0.02;
+- valid, finite speed of at least **5 m/s**, standstill false, in Drive (below that speed the angle-derived
+  curvature is noise and no lane change runs);
+- the command controlsd would resume with (the lateral maneuver plan when valid, else the model action)
+  agrees with the curvature controlsd attributes to the current steering angle (its VehicleModel with the live
+  steer ratio, stiffness, angle offset and roll): |command − driven| · v² <= **0.3 m/s²**, the same lateral
+  acceleration bound the measured path applies between command and lane bend.
 
-Park or Reverse ends a pause outright: nothing is mid-maneuver. A lit turn signal or an occupied target blind
-spot blocks every end except that gear change, so there is no automatic resume into an occupied lane and no
-resume under a signal. Resuming lateral through a bounded end is the ordinary engagement path: controlsd
-restarts from the current curvature under the usual rate limits, so no stale lane-change command is replayed.
-The properties "no permanent latch once the lamps are off and the target side is clear" and "no end under a
-lamp or into an occupied target side" are tested over randomized input streams, and the incident's recorded
-100 Hz inputs are replayed in `tools/rivpilot/tests/test_lane_change_pause_bound.py`.
+The driver's steering is then the reference: resuming changes nothing the driver is not already doing, and
+driver torque still overrides. A repeated publication, an invalid model, invalid BSM, an occupied blind spot,
+a lit lamp or a disagreeing command resets the count. The measured lane-keeping path remains as the
+alternative.
 
-The next two seconds / at least 20 m must have finite monotonic geometry, inner
-lane confidence >=0.5 and lane width 2.6–4.5 m. Both the actual vehicle at x=0 and
-the entire sampled predicted path must preserve the existing **1.08 m vehicle
-margin inside the lane boundaries**. A vehicle straddling a line cannot resume.
-
-Recovery does **not** require the path to be within 0.35 m of the lane center.
-A steady 0.4 m offset can recover. Instead, the path's offset relative to the lane
-center is differentiated over nine spatial samples. Its maximum speed-scaled
-slope must be <=**0.25 m/s**, and its curvature difference must imply <=**0.3 m/s²**
-lateral acceleration. Speed is floored at 5 m/s for these checks. The command's
-curvature must also agree with the detected lane bend within **0.3 m/s²**. This
-rejects continuing sideways motion and stale commands while allowing steady
-lane-keeping offsets and curves. The ten-frame persistence check is additional.
-
-At 25 m/s the stale 0.004 m^-1 straight-road command implies 2.5 m/s² discrepancy
-and cannot resume, even with a centered or steady-offset position plan. Uncertain
-geometry can prolong a pause; hands-off escalation remains the backstop. See the
-[generated replay and threshold evidence](LANE_CHANGE_REPLAY.md) for distributions
-and limitations. No engagement action is needed after recovery passes.
+There is **no release on pause age, at a stop, on a gear change or on an engagement edge**: a stale command,
+unknown blind spots or an unfinished maneuver may outlive all of those. If neither release is ever satisfied,
+steering stays paused; that is the fail-safe state. After 5 s the orange prompt gives way to a small persistent
+"Lane change paused / Steering paused: steer manually" indication without a sound, until a release.
 
 ## Factory BSM, separate freshness, and limitations
 

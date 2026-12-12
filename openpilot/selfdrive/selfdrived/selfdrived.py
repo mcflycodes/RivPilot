@@ -85,7 +85,7 @@ class SelfdriveD:
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
     self.excessive_actuation_check = ExcessiveActuationCheck()
-    self.lane_change_override = LaneChangeOverride()
+    self.lane_change_override = LaneChangeOverride(self.CP)
     self.excessive_actuation = self.params.get("Offroad_ExcessiveActuation") is not None
     self.big_model_loading = False
     self.big_model_active = False

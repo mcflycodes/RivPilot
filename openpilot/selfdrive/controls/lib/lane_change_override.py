@@ -5,6 +5,7 @@ import numpy as np
 
 from openpilot.cereal import log, custom
 from opendbc.car.structs import car
+from opendbc.car.vehicle_model import VehicleModel
 from openpilot.common.realtime import DT_CTRL
 
 MANUAL_STEERING_RATE = 5.0  # deg/s; wheel motion prevents hands-off escalation.
@@ -19,14 +20,16 @@ MAX_LATERAL_VELOCITY = 0.25  # m/s relative to the detected lane; a steady offse
 MAX_PLAN_ACCEL_ERROR = 0.3  # m/s^2 from path curvature relative to the detected lane.
 MAX_COMMAND_ACCEL_ERROR = 0.3  # m/s^2 relative to detected lane curvature.
 MIN_LANE_PROB = 0.5
-# A pause the measured path cannot clear (no lane lines, a stop, a driver who keeps steering because
-# lateral is held off) must still end. Every end below keeps the lamps-off and clear-blind-spot gates.
-PAUSE_RECOVERY_TIME = 5.0  # s paused: the interrupted maneuver is over once the model no longer predicts it.
-PAUSE_TIME_MAX = 30.0  # s paused: the end no longer waits for the model (stale, invalid or still predicting).
-STANDSTILL_RELEASE_TIME = 1.0  # s of confirmed standstill: nothing is mid-maneuver at a stop.
+# A pause ends only through a measured release: the lane-keeping plan (above) or the driver's own path
+# (below). There is no release on age, at a stop, on a gear change or on an engagement edge: a stale
+# command, unknown blind spots or an unfinished maneuver may outlive all of those.
+DRIVER_AGREEMENT_FRAMES = 10  # Distinct 20 Hz model publications on which the resume command matches the driven path.
+DRIVER_AGREEMENT_MIN_SPEED = 5.0  # m/s; below this the angle-derived curvature is noise and no lane change runs.
+PAUSE_QUIET_TIME = 5.0  # s after which the pause shows as a small persistent indication instead of the orange prompt.
 ESCALATION_MIN_SPEED = 2.5  # m/s; the siren needs a vehicle moving in Drive with valid speed, not a stop or creep.
 HANDS_OFF_SAMPLES = 200
 PAUSE_ESCALATION_SAMPLES = 300
+PAUSE_ALERTS = ('laneChangePaused/warning', 'laneChangePausedQuiet/warning', 'laneChangePausedTakeControl/warning')
 
 
 def bsm_data_valid(sm):
@@ -93,7 +96,8 @@ def lane_keeping_plan(model, speed, commanded_curvature=None):
 
 
 class LaneChangeOverride:
-  def __init__(self):
+  def __init__(self, CP=None):
+    self.VM = VehicleModel(CP) if CP is not None else None
     self.direction = log.LaneChangeDirection.none
     self.paused = False
     self.off_time = 0.0
@@ -106,7 +110,7 @@ class LaneChangeOverride:
     self.was_enabled = None
     self.pause_samples = 0
     self.hands_off_samples = 0
-    self.standstill_samples = 0
+    self.agreement_frames = 0
 
   @property
   def pause_event(self):
@@ -114,26 +118,35 @@ class LaneChangeOverride:
       return None
     # hands_off_samples only accrues while enabled and moving in Drive with valid speed, so the
     # siren cannot fire at a stop, creeping, in Park/Reverse, without a speed or when MADS is off.
-    return (custom.OnroadEventSP.EventName.laneChangePausedTakeControl
-            if self.pause_samples >= PAUSE_ESCALATION_SAMPLES and self.off_samples > 0 and self.hands_off_samples >= HANDS_OFF_SAMPLES else
-            custom.OnroadEventSP.EventName.laneChangePaused)
+    if self.pause_samples >= PAUSE_ESCALATION_SAMPLES and self.off_samples > 0 and self.hands_off_samples >= HANDS_OFF_SAMPLES:
+      return custom.OnroadEventSP.EventName.laneChangePausedTakeControl
+    if self.pause_samples * DT_CTRL >= PAUSE_QUIET_TIME:
+      return custom.OnroadEventSP.EventName.laneChangePausedQuiet
+    return custom.OnroadEventSP.EventName.laneChangePaused
 
   def _release(self):
     self.paused = False
     self.direction = log.LaneChangeDirection.none
-    self.release_samples = self.counter_samples = self.clear_frames = 0
+    self.release_samples = self.counter_samples = self.clear_frames = self.agreement_frames = 0
     self.takeover_armed = False
     self.pause_samples = self.hands_off_samples = 0
 
   def clear_inactive_alerts(self, manager):
-    # AlertManager otherwise retains the critical alert's four-second minimum,
-    # even after the driver starts steering or the plan recovers.
-    if self.pause_event != custom.OnroadEventSP.EventName.laneChangePausedTakeControl:
-      manager.alerts.pop('laneChangePausedTakeControl/warning', None)
+    # AlertManager otherwise retains an alert's minimum display time (four seconds for the critical
+    # one), even after the driver starts steering, the pause ends or the presentation changes.
+    current = f'{self.pause_event}/warning' if self.paused else None
+    for alert in PAUSE_ALERTS:
+      if alert != current:
+        manager.alerts.pop(alert, None)
     if self.paused:
       manager.alerts.pop('laneChangeDataUnavailable/warning', None)
-    if not self.paused:
-      manager.alerts.pop('laneChangePaused/warning', None)
+
+  def measured_curvature(self, cs, lp, lp_valid):
+    """The curvature controlsd attributes to the current steering angle, with its VehicleModel, offset and roll."""
+    if self.VM is None or not lp_valid:
+      return None
+    self.VM.update_params(max(lp.stiffnessFactor, 0.1), max(lp.steerRatio, 0.1))
+    return -self.VM.calc_curvature(math.radians(cs.steeringAngleDeg - lp.angleOffsetDeg), cs.vEgo, lp.roll)
 
   def update_from_state(self, enabled, mads, cs, sm):
     return self.update(
@@ -142,9 +155,11 @@ class LaneChangeOverride:
       sm['modelDataV2SP'].laneTurnDirection != custom.ModelDataV2SP.TurnDirection.none,
       sm.logMonoTime['modelV2'],
       sm['lateralManeuverPlan'].desiredCurvature if sm.valid['lateralManeuverPlan'] else None,
-      bsm_valid=bsm_data_valid(sm), wheel_touch=wheel_touch_active(sm))
+      bsm_valid=bsm_data_valid(sm), wheel_touch=wheel_touch_active(sm),
+      actual_curvature=self.measured_curvature(cs, sm['vehicleParameters'], sm.valid['vehicleParameters'] and sm.alive['vehicleParameters']))
 
-  def update(self, enabled, cs, model, model_valid=True, turn_desire=False, model_id=None, commanded_curvature=None, bsm_valid=False, wheel_touch=False):
+  def update(self, enabled, cs, model, model_valid=True, turn_desire=False, model_id=None, commanded_curvature=None, bsm_valid=False, wheel_touch=False,
+             actual_curvature=None):
     was_paused = self.paused
     reenabled = enabled and self.was_enabled is False
     self.was_enabled = enabled
@@ -200,11 +215,8 @@ class LaneChangeOverride:
     hands_off = (driver_released and not wheel_touch and
                  abs(cs.steeringRateDeg) < MANUAL_STEERING_RATE)
     speed_valid = cs.canValid and math.isfinite(cs.vEgo)
-    stopped = speed_valid and cs.standstill
-    parked = cs.gearShifter in (car.CarState.GearShifter.park, car.CarState.GearShifter.reverse)
-    moving = (speed_valid and not cs.standstill and cs.vEgo >= ESCALATION_MIN_SPEED and
-              cs.gearShifter == car.CarState.GearShifter.drive)
-    self.standstill_samples = min(int(STANDSTILL_RELEASE_TIME / DT_CTRL), self.standstill_samples + 1) if stopped else 0
+    in_drive = cs.gearShifter == car.CarState.GearShifter.drive
+    moving = speed_valid and not cs.standstill and cs.vEgo >= ESCALATION_MIN_SPEED and in_drive
     self.pause_samples = self.pause_samples + 1 if was_paused else 0
     # Reset, not suspended, at a stop: moving off again needs a fresh two seconds without hands.
     self.hands_off_samples = (min(HANDS_OFF_SAMPLES, self.hands_off_samples + 1)
@@ -220,19 +232,25 @@ class LaneChangeOverride:
       self.clear_frames = 0
     elif new_model:
       self.clear_frames = min(PLAN_CLEAR_FRAMES, self.clear_frames + 1) if lane_keeping_plan(model, cs.vEgo, commanded_curvature) else 0
-
     measured = new_model and self.clear_frames >= PLAN_CLEAR_FRAMES
-    # Bounded ends. Lateral is held off while paused, so the driver must steer, which the measured
-    # path reads as "not released"; roads without lane lines and stops never satisfy its geometry.
-    # The lane change itself cannot restart: the helper is off while lateral is inactive.
-    pause_age = self.pause_samples * DT_CTRL
-    custody = pause_age >= PAUSE_RECOVERY_TIME and maneuver_over
-    # A fresh model that still predicts the change keeps a stop paused; a stale or invalid one cannot.
-    standstill = self.standstill_samples * DT_CTRL >= STANDSTILL_RELEASE_TIME and (maneuver_over or not model_valid)
-    cycled = reenabled and maneuver_over  # A deliberate MADS off/on with the lamps off, once the pulse is gone.
-    capped = pause_age >= PAUSE_TIME_MAX
-    escapable = custody or standstill or cycled or capped
-    lamps_clear = self.off_time >= BLINKER_OFF_TIME and not occupied
-    if parked or (lamps_clear and (measured or escapable)):
+
+    # The driver's own path as the reference, for roads without lane lines and hands that stay on the
+    # wheel: the command controlsd would apply on resume (the maneuver plan when valid, else the model
+    # action) must match the curvature it attributes to the current steering angle, so resuming changes
+    # nothing the driver is not already doing, and driver torque still overrides. Both blind spots must
+    # be clear and known: after an interrupted change the vehicle may sit between lanes, next to either.
+    command = model.action.desiredCurvature if commanded_curvature is None else commanded_curvature
+    agreement = (maneuver_over and bsm_valid and not cs.leftBlindspot and not cs.rightBlindspot and
+                 speed_valid and not cs.standstill and in_drive and cs.vEgo >= DRIVER_AGREEMENT_MIN_SPEED and
+                 self.off_time >= BLINKER_OFF_TIME and actual_curvature is not None and
+                 math.isfinite(actual_curvature) and math.isfinite(command) and
+                 abs(command - actual_curvature) * cs.vEgo ** 2 <= MAX_COMMAND_ACCEL_ERROR)
+    if not agreement:
+      self.agreement_frames = 0
+    elif new_model:
+      self.agreement_frames = min(DRIVER_AGREEMENT_FRAMES, self.agreement_frames + 1)
+    driver_agreed = new_model and self.agreement_frames >= DRIVER_AGREEMENT_FRAMES
+
+    if self.off_time >= BLINKER_OFF_TIME and not occupied and (measured or driver_agreed):
       self._release()
     return self.paused
