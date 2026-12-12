@@ -75,7 +75,9 @@ application. A sign, source or offset change restarts qualification in either di
 The previous qualified limit remains for a fixed two-second grace after its last
 qualified observation. An uninterrupted nonzero change anchors grace at the first
 replacement frame, so its two-second hold completes without a loss frame. Returning
-to the same qualified limit within grace reuses its qualification while live; the
+to the same qualified limit after a timing gap within grace reuses its qualification
+while live. Explicit zero roads, invalid maps and GPS loss still require full
+qualification. The
 original loss deadline remains fixed until two continuous seconds of recovery. A
 second interruption after that deadline loses the limit. Flickering returns cannot
 renew that deadline. After grace,

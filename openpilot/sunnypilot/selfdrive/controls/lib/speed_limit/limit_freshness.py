@@ -82,6 +82,7 @@ class FreshLimit:
     self.applied_seen: float | None = None  # monotonic time of the last frame the applied limit was current with its hold complete
     self.deadline: float | None = None  # monotonic time the applied limit is kept until, fixed when its data stopped
     self.recovering = False
+    self.recovery_allowed = True
     self.retained_limit = 0.
     self.speed_limit = 0.
     self.speed_limit_final = 0.
@@ -122,11 +123,24 @@ class FreshLimit:
     current_limit = current_speed_limit(sm, resolver, now)
     final = float(getattr(resolver, "speed_limit_final_last", 0.))
     current = (getattr(resolver, "source", None), current_limit, final) if current_limit > 0. and math.isfinite(final) else None
+    if current is None:
+      # Reuse qualification only for a delivery/expiry gap. An explicit unknown
+      # road, invalid map or dead GPS revokes it even if the same sign returns.
+      try:
+        map_data = sm["liveMapDataSP"]
+        gps_service = resolver._gps_location_service
+        timing_gap = (self.applied is not None and self.applied[0] == SpeedLimitSource.map and
+                      message_is_live(sm, "liveMapDataSP", now) and map_data.speedLimitValid and
+                      0. < map_data.speedLimit < 255. / 3.6 and map_data.solutionExpiryMonoTime > 0 and
+                      message_is_live(sm, gps_service, now, MAX_GPS_AGE) and sm[gps_service].hasFix)
+      except (AttributeError, KeyError, TypeError, ValueError):
+        timing_gap = False
+      self.recovery_allowed = self.recovery_allowed and timing_gap
     previous = self.candidate
     if current != self.candidate:
       # Only a return inside the original grace can reuse qualification. A second
       # interruption cancels recovery; it does not move the original deadline.
-      self.recovering = (current is not None and current == self.applied and
+      self.recovering = (self.recovery_allowed and current is not None and current == self.applied and
                          self.deadline is not None and now <= self.deadline)
       self.candidate, self.candidate_since = current, now
     held = current is not None and self.candidate_since is not None and now - self.candidate_since >= HOLD
@@ -138,6 +152,7 @@ class FreshLimit:
       self.recovering = False
       self.applied = self.deadline = None  # terminal: nothing applied or held outlives a disengagement
     elif held:
+      self.recovery_allowed = True
       self.loss_notified = self.loss_pending = False
       self.applied, self.applied_seen, self.deadline = current, now, None
       self.retained_limit = current_limit

@@ -1790,7 +1790,10 @@
     "tools/rivpilot/tests/test_sla_freshness.py::test_strict_loss_for_unusable_road_or_envelope[expiry]",
     "tools/rivpilot/tests/test_sla_freshness.py::test_strict_loss_for_unusable_road_or_envelope[gps]",
     "tools/rivpilot/tests/test_sla_freshness.py::test_strict_loss_for_unusable_road_or_envelope[invalid]",
-    "tools/rivpilot/tests/test_sla_freshness.py::test_strict_loss_for_unusable_road_or_envelope[zero]"
+    "tools/rivpilot/tests/test_sla_freshness.py::test_strict_loss_for_unusable_road_or_envelope[zero]",
+    "tools/rivpilot/tests/test_sla_freshness.py::test_explicit_loss_does_not_reuse_qualification_after_short_gap[gps]",
+    "tools/rivpilot/tests/test_sla_freshness.py::test_explicit_loss_does_not_reuse_qualification_after_short_gap[invalid]",
+    "tools/rivpilot/tests/test_sla_freshness.py::test_explicit_loss_does_not_reuse_qualification_after_short_gap[zero]"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

@@ -152,10 +152,10 @@ class TestLossHoldNotification(unittest.TestCase):
       notifications = 0
       for frame in range(60):
         target, notify = self.step(r)
-        self.assertEqual(notify, count == 40 and frame == 0)
+        self.assertEqual(notify, frame == 40 - count)
         notifications += notify
         self.assertAlmostEqual(target, 74.75)
-      self.assertEqual(notifications, int(count == 40))
+      self.assertEqual(notifications, 1)
       r.doCleanups()
 
   def test_fresh_higher_and_lower_limits_wait_full_hold(self):

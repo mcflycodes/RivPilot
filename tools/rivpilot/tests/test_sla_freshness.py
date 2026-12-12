@@ -9,7 +9,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import limit_freshn
 
 
 def rig():
-  sm = {"liveMapDataSP": SimpleNamespace(solutionExpiryMonoTime=0), "gpsLocation": SimpleNamespace(hasFix=True)}
+  sm = {"liveMapDataSP": SimpleNamespace(solutionExpiryMonoTime=0, speedLimitValid=True, speedLimit=20.), "gpsLocation": SimpleNamespace(hasFix=True)}
 
   class Messages(dict):
     alive = dict.fromkeys(sm, True)
@@ -60,7 +60,7 @@ def test_real_stall_loses_limit_within_budget():
 
 def test_same_limit_returns_inside_grace_without_loss_or_requalification():
   fresh, sm, res = qualified()
-  frame(fresh, sm, res, 12.05, valid=False)
+  frame(fresh, sm, res, 12.05, expiry=12.)
   for i in range(51):
     assert frame(fresh, sm, res, 12.5 + i * .05) == 20.
     assert not fresh.loss_pending
@@ -95,3 +95,17 @@ def test_strict_loss_for_unusable_road_or_envelope(failure):
                   valid=failure != "invalid", expiry=11. if failure == "expiry" else None)
   assert value == 0.
   assert fresh.loss_pending
+
+
+@pytest.mark.parametrize("failure", ["zero", "invalid", "gps"])
+def test_explicit_loss_does_not_reuse_qualification_after_short_gap(failure):
+  fresh, sm, res = qualified()
+  sm["liveMapDataSP"].speedLimitValid = failure != "zero"
+  sm["gpsLocation"].hasFix = failure != "gps"
+  frame(fresh, sm, res, 12.05, value=0. if failure == "zero" else 20., valid=failure != "invalid")
+  sm["liveMapDataSP"].speedLimitValid = True
+  sm["gpsLocation"].hasFix = True
+  frame(fresh, sm, res, 12.5)
+  assert frame(fresh, sm, res, 14.125) == 0.
+  assert fresh.loss_pending
+  assert frame(fresh, sm, res, 14.5) == 20.
