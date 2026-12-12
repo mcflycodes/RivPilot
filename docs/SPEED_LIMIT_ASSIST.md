@@ -12,7 +12,7 @@ configuration. Build 4 treats the driver's selected cruise speed as a ceiling:
 - Forced slowdown, lead braking, stops and curve constraints still win.
 
 The +/− buttons and Resume change the ceiling without disabling Assist. To drive
-above the limit plus offset, disable Assist or use the accelerator. A target is not
+above a freshly qualified limit plus offset, disable Assist or use the accelerator. A target is not
 a guarantee of actual vehicle speed.
 
 ## Settings
@@ -82,14 +82,18 @@ original loss deadline remains fixed until two continuous seconds of recovery. A
 second interruption after that deadline loses the limit. Flickering returns cannot
 renew that deadline. After grace,
 the last authorized target persists, capped by the selection, until a qualified map
-limit replaces it or Assist is disabled or longitudinal control disengages.
+limit replaces it, the driver releases the held cap as described below, Assist is disabled,
+or longitudinal control disengages.
 
-The retained cap is independent of selection: raising selection during loss may
-restore speed up to that cap, never above it. Stalk-bound frames remain attributed
-to cruise; SLA owns a frame only when its limit-derived cap binds or ties cruise.
+While a cap is HELD (during grace or after loss), a new accelCruise action or a
+selection increase above that cap releases it. The target and HUD then follow the
+driver's selection until a fresh limit qualifies. Minus/decel and no input do not
+release it. A freshly qualified limit cannot be released this way, and a retained
+button message is not a new action. Lead, stop and curve constraints still apply.
+Stalk-bound frames remain attributed to cruise; SLA owns a frame only when its
+limit-derived cap binds or ties cruise.
 
-No button gesture clears the cap. Selection changes apply immediately, including
-Resume and delayed button echoes. Re-engagement uses the selection until a current
+Selection changes apply immediately, including Resume and delayed button echoes. Re-engagement uses the selection until a current
 candidate qualifies; observation can continue while disengaged. An already-qualified
 cap applies on the very first Resume frame, without the disabled-state guard delay. Car-sourced limits
 can only tighten the previously authorized target, since current CAN reception does

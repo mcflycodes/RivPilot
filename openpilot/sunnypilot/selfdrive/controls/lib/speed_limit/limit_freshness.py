@@ -83,6 +83,8 @@ class FreshLimit:
     self.deadline: float | None = None  # monotonic time the applied limit is kept until, fixed when its data stopped
     self.recovering = False
     self.recovery_allowed = True
+    self.hold_released = False
+    self.accel_event_prev = False
     self.retained_limit = 0.
     self.speed_limit = 0.
     self.speed_limit_final = 0.
@@ -150,8 +152,10 @@ class FreshLimit:
       self.last_target = self.engagement_target = None
       self.retained_limit = 0.
       self.recovering = False
+      self.hold_released = False
       self.applied = self.deadline = None  # terminal: nothing applied or held outlives a disengagement
     elif held:
+      self.hold_released = False
       self.recovery_allowed = True
       self.loss_notified = self.loss_pending = False
       self.applied, self.applied_seen, self.deadline = current, now, None
@@ -179,7 +183,7 @@ class FreshLimit:
 
   def cruise_target(self, sla, selection: float) -> float:
     """Apply the selected ceiling to fresh, grace and retained targets."""
-    if selection <= 0.:
+    if selection <= 0. or self.hold_released:
       return selection
     if not sla.is_active:
       if self.faulted and self.last_target is not None:
@@ -207,8 +211,9 @@ class FreshLimit:
     return False
 
   def driver_override(self, sm, selection, engaged, now=None, hold_release=False):
-    """Observe ceiling changes for telemetry; no cruise gesture disables Assist."""
+    """A deliberate speed-up releases only an unqualified held cap, until fresh qualification."""
     from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_safety import BUTTONS, RESUME_BUTTON
+    from opendbc.car.structs import car
     self.intent_observed_at = time.monotonic() if now is None else now
     changed = self.selection_prev is not None and abs(selection - self.selection_prev) > 1e-4
     events = getattr(sm["carState"], "buttonEvents", ())
@@ -220,6 +225,17 @@ class FreshLimit:
       buttons.update(int(b) for b in BUTTONS if mask & (1 << int(b)))
     except (KeyError, AttributeError):
       pass
+    accel = int(car.CarState.ButtonEvent.Type.accelCruise) in buttons
+    accel_action = accel and not self.accel_event_prev
+    self.accel_event_prev = accel  # A retained message/held button is not another action.
+    raised = (self.selection_prev is not None and selection > self.selection_prev + 1e-4 and
+              int(car.CarState.ButtonEvent.Type.decelCruise) not in buttons)
+    held_cap = self.last_target is not None and (self.applied is None or self.deadline is not None or self.faulted)
+    if engaged and self.engaged_prev and held_cap and (accel_action or (raised and selection > self.last_target + 1e-4)):
+      self.hold_released = True
+      self.last_target = self.engagement_target = None
+      self.retained_limit = 0.
+      self.loss_pending = self.loss_notified = False
     self.intent = "none"
     if engaged:
       if not self.engaged_prev:

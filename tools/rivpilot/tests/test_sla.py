@@ -432,14 +432,17 @@ class TestLossHold(MessageRig):
       self.assertEqual(self.targets(HOLD_FRAMES), [round(expected, 2)] * HOLD_FRAMES)
       self.assertAlmostEqual(self.drive(DT_MDL, 50)[1], min(self.set_speed, 85., limit * 1.15), delta=0.01)
 
-  def test_loss_manual_plus_and_minus_and_same_limit_block(self):
+  def test_loss_plus_releases_minus_retains_and_same_limit_recaps(self):
+    """Speed-up releases a held cap; minus retains it; either re-caps after fresh qualification."""
     self.acquire()
     for selection in (61., 59.):
       self.freeze()
       self.drive(3., 50)
-      self.assertAlmostEqual(self.drive(DT_MDL, 50, selection)[1], 51.75)
+      released = selection > self.set_speed
+      self.assertAlmostEqual(self.drive(DT_MDL, 50, selection)[1], selection if released else 51.75)
       self.mapd_publishing = True
-      self.assertEqual(self.targets(100), [51.75] * 100)
+      self.assertEqual(self.targets(HOLD_FRAMES), [selection if released else 51.75] * HOLD_FRAMES)
+      self.assertEqual(self.targets(60), [51.75] * 60)
     self.sm["liveMapDataSP"].speedLimit = 55 * MPH
     self.assertAlmostEqual(self.drive(STEP, 50)[1], 59.)
 

@@ -483,22 +483,10 @@ def _evidence_override(kind: str):
 
 
 class ContractTracker:
-  """The build-4 target contract, computed from the messages and the run's settings, independently of FreshLimit.
-
-  fresh qualified limit: min(driver selection, limit + offset, vehicle ceiling); no limit ever known: driver selection;
-  limit data lost: retain the limit-derived target, capped by the driver selection; forced slowdown: 0, with Assist
-  on or off. A limit is qualified after HOLD seconds continuously current (the fork's own freshness predicates are
-  the spec) and retained GRACE seconds after it stops being current.
-
-  Retention semantics (coordinator decision, PR #46): what is retained is the limit-derived target (limit + offset,
-  ceiling-capped), and it is capped by the CURRENT selection at use time. So a selection below the limit caps the
-  retained target while it stays below, and raising the stalk during the loss may return the target up to the
-  retained limit target, never above it. Only a fresh qualified limit or disengagement replaces the retained target:
-  a cruise button changes the selection (already the cap) and never disables the limit cap, so where the stack
-  releases its cap on an ordinary +/- (the build-3 rule) the oracle reports the excess. Assist off means the
-  contract is the driver selection. The tracker models the map limit only: a car-sourced limit can only lower
-  the stack's target, which this contract never counts as a violation. Where the stack still follows a map limit
-  above the selection (the build-3 rule) the oracle reports the excess as a violation.
+  """Input-derived SLA contract: qualified limits cap selection; an unqualified held
+  cap can be released by a deliberate speed-up, until fresh qualification returns.
+  Forced slowdown remains zero. The map-only ceiling is conservative for car limits
+  and anticipated lower signs, which can tighten the production target further.
   """
   def __init__(self, assist: bool, offset_type: int, offset_value: float, metric: bool, gps_service: str):
     self.assist = assist
@@ -510,6 +498,10 @@ class ContractTracker:
     self.last_seen = None
     self.retained = None
     self.state = "no_limit"
+    self.selection_prev = None
+    self.engaged_prev = False
+    self.accel_prev = False
+    self.release_toggle = 0
 
   def offset(self, limit: float) -> float:
     if self.offset_type == OffsetType.fixed:
@@ -535,12 +527,12 @@ class ContractTracker:
       # a forced slowdown wins over everything, with Assist on or off (the retention state keeps running below)
       self.state = "forced"
       if self.assist:
-        self._track(sm, now, engaged)
+        self._track(sm, now, engaged, selection)
       return 0., self.state
     if not self.assist:
       self.state = "assist_off"
       return selection, self.state
-    if not self._track(sm, now, engaged):
+    if not self._track(sm, now, engaged, selection):
       self.state = "disengaged"
       return selection, self.state
     if self.applied is not None:
@@ -552,12 +544,31 @@ class ContractTracker:
     self.state = "no_limit"
     return selection, self.state
 
-  def _track(self, sm, now: float, engaged: bool) -> bool:
+  def _track(self, sm, now: float, engaged: bool, selection: float | None = None) -> bool:
     """Advance the hold/grace/retention state; False while disengaged (which releases everything)."""
     limit = self.current_map_limit(sm, now)
     if limit != self.candidate:
       self.candidate, self.since = limit, now
     qualified = limit > 0. and now - self.since >= limit_freshness.HOLD
+    from opendbc.car.structs import car
+    accel_type, decel_type = car.CarState.ButtonEvent.Type.accelCruise, car.CarState.ButtonEvent.Type.decelCruise
+    buttons = {int(b.type) for b in getattr(sm["carState"], "buttonEvents", ())} if sm is not None else set()
+    try:
+      state = sm["selfdriveStateSP"]
+      mask = state.buttonsPressed | (state.buttonsReleaseToggle ^ self.release_toggle)
+      self.release_toggle = state.buttonsReleaseToggle
+      buttons.update(int(b) for b in (accel_type, decel_type) if mask & (1 << int(b)))
+    except (KeyError, AttributeError, TypeError):
+      pass
+    accel = int(accel_type) in buttons
+    raised = (selection is not None and self.selection_prev is not None and selection > self.selection_prev + 1e-4
+              and int(decel_type) not in buttons)
+    cap = min(self.applied + self.offset(self.applied), target_ceiling()) if self.applied is not None else self.retained
+    release = (engaged and self.engaged_prev and not qualified and cap is not None and
+               ((accel and not self.accel_prev) or (raised and selection > cap + 1e-4)))
+    self.selection_prev, self.engaged_prev, self.accel_prev = selection, engaged, accel
+    if release:
+      self.applied = self.retained = self.last_seen = None
     if not engaged:
       self.applied = self.retained = self.last_seen = None
       return False

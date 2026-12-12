@@ -69,8 +69,8 @@ def test_stalk_bound_frames_keep_cruise_source(rig):
   rig.freeze()
   assert rig.drive(STEP, 60)[1] == pytest.approx(40)
   assert rig.planner.source == PlanSource.cruise
-  assert rig.drive(DT_MDL, 60, 80)[1] == pytest.approx(74.75)
-  assert rig.planner.source == PlanSource.speedLimitAssist
+  assert rig.drive(DT_MDL, 60, 80)[1] == pytest.approx(80.)
+  assert rig.planner.source == PlanSource.cruise
 
 
 def test_resume_qualified_cap_applies_on_first_frame(rig):

@@ -12,7 +12,7 @@ Every frame checks:
 - P7: qualified, unblocked map limits apply with the 85 mph car ceiling; car evidence can
   only tighten the previous target or driver selection.
 - P8: the target cannot exceed the car/model ceiling or a higher explicit driver selection.
-- P10: after grace, the last authorized target persists unchanged; stored selection is not an override.
+- P10: stale authority persists unless the driver deliberately speeds up; fresh qualification restores the cap.
 - P9: bridge payload, generation, validity and expiry match the independently dated input.
 
 Source selection uses valid, fresh envelopes, including producer expiry, before map priority.
@@ -131,6 +131,9 @@ class Oracle:
         evidence = retained = None
       elif qualifies:
         evidence = (f.now, f.current)
+      if (f.engaged and not qualifies and f.action is not True and retained is not None and i > 0 and frames[i - 1].engaged and
+          f.selection > frames[i - 1].selection + EPS and f.selection > retained + EPS):
+        retained = None  # Deliberate speed-up replaces stale authority, never a fresh limit.
       if f.forced:
         test.assertEqual(f.target, 0., f"P1 forced: {where}")
         continue
@@ -461,8 +464,9 @@ class TestScriptedRows(unittest.TestCase):
       r = self.planner()
       r.run(100, 45, selection=60.)
       r.run(100, 45, valid=False)
-      self.assertEqual(r.run(1, 45, valid=False, selection=new_selection), [51.75])
-      self.assertEqual(r.run(100, 45), [51.75] * 100)
+      self.assertEqual(r.run(1, 45, valid=False, selection=new_selection), [new_selection if new_selection > 60. else 51.75])
+      self.assertEqual(r.run(40, 45), [new_selection if new_selection > 60. else 51.75] * 40)
+      self.assertEqual(r.run(60, 45), [51.75] * 60)
       self.assertEqual(r.run(100, 55)[-1], new_selection)
       r.run(100, 55, valid=False)
       self.assertEqual(r.run(1, 55, valid=False, engaged=False), [new_selection])
