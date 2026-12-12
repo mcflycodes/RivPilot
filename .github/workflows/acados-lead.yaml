@@ -26,6 +26,7 @@ on:
       - 'openpilot/__init__.py'
       - 'openpilot/**/__init__.py'
       - 'openpilot/sunnypilot/exception_guard.py'
+      - 'openpilot/sunnypilot/mapd/live_map_data/solution_freshness.py'
       - 'openpilot/sunnypilot/navd/**'
       - 'tools/rivpilot/__init__.py'
       - 'tools/rivpilot/tests/__init__.py'

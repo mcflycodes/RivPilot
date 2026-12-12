@@ -51,7 +51,7 @@ def test_loss_retention_cannot_exceed_selection(rig):
   rig.set_speed = 40
   assert rig.drive(DT_MDL, 50)[1] == pytest.approx(40)
   rig.set_speed = 80
-  assert rig.drive(DT_MDL, 50)[1] <= 51.75
+  assert rig.drive(DT_MDL, 50)[1] == pytest.approx(80.)
 
 
 def test_sla_cruise_tie_keeps_cap_source(rig):
@@ -176,16 +176,16 @@ def test_hud_publication_tracks_grace_loss_and_selection(rig):
   assert not published().effectiveTargetValid
 
 
-def test_selection_increase_during_loss_grace_cannot_raise_target(rig):
+def test_selection_increase_during_loss_grace_releases_target(rig):
   rig.set_speed = 40
   rig.sm['liveMapDataSP'].speedLimit = 65 * MPH
   rig.drive(STEP, 50)
   rig.freeze()
   rig.set_speed = 80
-  assert rig.drive(DT_MDL, 50)[1] == pytest.approx(74.75)
-  assert rig.drive(STEP, 50)[1] == pytest.approx(74.75)
+  assert rig.drive(DT_MDL, 50)[1] == pytest.approx(80.)
+  assert rig.drive(STEP, 50)[1] == pytest.approx(80.)
   rig.mapd_publishing = True
-  assert rig.drive(1., 50)[1] == pytest.approx(74.75)
+  assert rig.drive(1., 50)[1] == pytest.approx(80.)
   assert rig.drive(STEP, 50)[1] == pytest.approx(74.75)
 
 
@@ -207,7 +207,7 @@ def test_enabling_assist_after_loss_cannot_authorize_a_stale_limit(rig):
 
 
 @pytest.mark.parametrize('loss_duration', [DT_MDL, STEP])
-def test_loss_keeps_original_authorization_when_selection_moves_down_then_up(rig, loss_duration):
+def test_loss_cap_releases_when_selection_moves_down_then_above_it(rig, loss_duration):
   rig.set_speed = 80
   rig.sm['liveMapDataSP'].speedLimit = 45 * MPH
   rig.drive(STEP, 50)
@@ -216,4 +216,4 @@ def test_loss_keeps_original_authorization_when_selection_moves_down_then_up(rig
   rig.set_speed = 40
   assert rig.drive(DT_MDL, 50)[1] == pytest.approx(40)
   rig.set_speed = 80
-  assert rig.drive(DT_MDL, 50)[1] == pytest.approx(51.75)
+  assert rig.drive(DT_MDL, 50)[1] == pytest.approx(80.)

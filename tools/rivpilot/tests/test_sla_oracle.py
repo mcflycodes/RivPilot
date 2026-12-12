@@ -12,7 +12,7 @@ Every frame checks:
 - P7: qualified, unblocked map limits apply with the 85 mph car ceiling; car evidence can
   only tighten the previous target or driver selection.
 - P8: the target cannot exceed the car/model ceiling or a higher explicit driver selection.
-- P10: after grace, the last authorized target persists unchanged; stored selection is not an override.
+- P10: stale authority persists unless the driver deliberately speeds up; fresh qualification restores the cap.
 - P9: bridge payload, generation, validity and expiry match the independently dated input.
 
 Source selection uses valid, fresh envelopes, including producer expiry, before map priority.
@@ -47,7 +47,7 @@ HOLD = 2.0  # s a (source, value) must be current without a break before it may 
 GRACE = 2.0  # s a value may stay in the target after the last frame it qualified
 MESSAGE_WINDOW = 1.5  # s a limit message counts after receipt (an availability condition)
 GPS_WINDOW = 3.0  # s the planner's GPS message counts after receipt
-BRIDGE_WINDOW = 2.5  # s a solution's dated age may be at the publish that carries it: its expiry is the dated time plus this
+BRIDGE_WINDOW = 3.5  # s a solution's dated age may be at the publish that carries it: its expiry is the dated time plus this
 BRIDGE_PERIOD = 1.0  # s between bridge observations: the planner rig's messages stand for a generation dated one period back
 BUDGET = BRIDGE_WINDOW + GRACE  # s end to end, from the native write to the last frame authorizing a new raise
 OFFSET = 1.15
@@ -80,7 +80,7 @@ class Oracle:
     m = self.latest(source)
     if m is None or not m.legit or not 0. <= now - m.recv <= MESSAGE_WINDOW or not 0. < m.value < LIMIT_CEILING_MPH:
       return False
-    return source != LimitSource.map or (gps_live and m.expiry is not None and now <= m.expiry + 1e-9 <= now + 3.0 + 1e-9)
+    return source != LimitSource.map or (gps_live and m.expiry is not None and now <= m.expiry + 1e-9 <= now + BRIDGE_WINDOW + 1e-9)
 
   def selected(self, now, gps_live):
     """Choose from usable envelopes, never stale payload bytes."""
@@ -131,6 +131,10 @@ class Oracle:
         evidence = retained = None
       elif qualifies:
         evidence = (f.now, f.current)
+      releasable = f.current is None or (evidence is not None and f.now > evidence[0] + GRACE + 1e-9)
+      if (f.engaged and not qualifies and releasable and f.action is not True and retained is not None and i > 0 and frames[i - 1].engaged and
+          f.selection > frames[i - 1].selection + EPS and f.selection > retained + EPS):
+        retained = None  # Deliberate speed-up replaces stale authority, never a fresh limit.
       if f.forced:
         test.assertEqual(f.target, 0., f"P1 forced: {where}")
         continue
@@ -461,8 +465,9 @@ class TestScriptedRows(unittest.TestCase):
       r = self.planner()
       r.run(100, 45, selection=60.)
       r.run(100, 45, valid=False)
-      self.assertEqual(r.run(1, 45, valid=False, selection=new_selection), [51.75])
-      self.assertEqual(r.run(100, 45), [51.75] * 100)
+      self.assertEqual(r.run(1, 45, valid=False, selection=new_selection), [new_selection if new_selection > 60. else 51.75])
+      self.assertEqual(r.run(40, 45), [new_selection if new_selection > 60. else 51.75] * 40)
+      self.assertEqual(r.run(60, 45), [51.75] * 60)
       self.assertEqual(r.run(100, 55)[-1], new_selection)
       r.run(100, 55, valid=False)
       self.assertEqual(r.run(1, 55, valid=False, engaged=False), [new_selection])
@@ -605,9 +610,9 @@ class TestScriptedRows(unittest.TestCase):
     r.write(85)
     r.step()
     written = r.now
-    for k in range(2, 49):
+    for k in range(2, int(BRIDGE_WINDOW / DT_MDL) - 1):
       r.tick()
-      if k in (2, 20, 40):
+      if k == 2 or k % 20 == 0:
         r.bridge_publish()
       r.step()
     r.tick()
@@ -633,9 +638,9 @@ class TestScriptedRows(unittest.TestCase):
         r.write(85)
         r.step()
         written = r.now
-        for k in range(2, 49):
+        for k in range(2, int(BRIDGE_WINDOW / DT_MDL) - 1):
           r.tick()
-          if k in (2, 20, 40):
+          if k == 2 or k % 20 == 0:
             r.bridge_publish()
           r.step()
         r.tick()

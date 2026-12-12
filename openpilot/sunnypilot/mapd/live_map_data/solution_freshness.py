@@ -49,26 +49,31 @@ is at or before that expiry, as well as while the message is recent. Forwarding 
 End-to-end age budget (one budget, END_TO_END_BUDGET, for the age of the originating solution behind
 any target raised above the driver's selection or held after its data stopped, whatever the delivery
 delay):
-  bridge   MAX_SOLUTION_AGE  2.5 s  the expiry: dated age of the generation (one native loop of 1 s
-                                   observed by a 1 Hz bridge, one missed loop tolerated, half a
-                                   second of jitter), carried in the message and enforced at the
+  bridge   MAX_SOLUTION_AGE  3.5 s  the expiry: one native loop of 1 s, one bridge interval for
+                                   prior-observation dating, one bridge interval until delivery
+                                   of the next publish, and 0.5 s work/scheduling jitter; enforced at the
                                    planner on the same clock
   planner  GRACE             2.0 s  the applied limit kept after the last frame it counted, a frame
                                    at or before the expiry (limit_freshness)
-                             4.5 s  = END_TO_END_BUDGET, every bound inclusive on one clock
+                             5.5 s  = END_TO_END_BUDGET, every bound inclusive on one clock
 The planner's receipt window (limit_freshness.MAX_MESSAGE_AGE, 1.5 s: the bridge publishes every
 1.0 s) is an availability condition ANDed with the expiry, not a term of the budget: a message
-delivered late counts for less, never for longer. The owner's requirement was at most 6 s; 4.5 s
-holds it with 1.5 s to spare. A bridge that keeps running invalidates earlier than that (its next
+delivered late counts for less, never for longer. The owner's requirement was at most 6 s; 5.5 s
+holds it with 0.5 s to spare. A bridge that keeps running invalidates earlier than that (its next
 publish re-dates the generation); the budget is the stopped-bridge, stopped-writer worst case. The
 SubMaster's own alive flag (ten periods, 10 s for this 1 Hz service) is not relied on.
 """
 import os
 import time
 
-MAX_SOLUTION_AGE = 2.5  # s: see the budget above
+NATIVE_PERIOD = 1.0  # s: native mapd sleeps after doing its work
+BRIDGE_PERIOD = 1.0  # s: mapd_manager Ratekeeper
+PUBLISH_JITTER = 0.5  # s: bounded allowance for native work and scheduling
+# Prior-observation dating + a duplicate tick + delivery until the next bridge tick.
+# Re-observing a generation never moves its deadline.
+MAX_SOLUTION_AGE = NATIVE_PERIOD + 2 * BRIDGE_PERIOD + PUBLISH_JITTER
 MAX_GPS_AGE = 3.  # s: gpsLocationSP arrives at 20 Hz; three seconds without one is a dead feed
-END_TO_END_BUDGET = 4.5  # s: MAX_SOLUTION_AGE + limit_freshness.GRACE, whatever the delivery delay (the owner's ceiling: 6 s)
+END_TO_END_BUDGET = 5.5  # s: MAX_SOLUTION_AGE + limit_freshness.GRACE, whatever the delivery delay (the owner's ceiling: 6 s)
 SOLUTION_KEY = "MapSpeedLimit"
 GPS_SERVICE = "gpsLocationSP"
 

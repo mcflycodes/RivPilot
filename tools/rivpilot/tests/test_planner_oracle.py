@@ -175,7 +175,7 @@ def test_limit_loss_retains_the_target(tmp_path):
 
 def test_contract_tracker_caps_by_selection_and_retains_through_loss(monkeypatch):
   """The build-4 contract on its own: fresh = min(selection, limit + offset), lost = the retained target capped by
-  the selection, a changed selection never releases the cap, only disengagement does, forced slowdown wins."""
+  the selection; deliberate speed-up releases stale authority, and forced slowdown wins."""
   tracker = po.ContractTracker(assist=True, offset_type=0, offset_value=0., metric=False, gps_service="gpsLocation")
   limit = {"value": 0.}
   monkeypatch.setattr(tracker, "current_map_limit", lambda sm, now: limit["value"])
@@ -186,12 +186,12 @@ def test_contract_tracker_caps_by_selection_and_retains_through_loss(monkeypatch
   assert tracker.update(None, 1. + hold, 65 * MPH, True, False) == (pytest.approx(55 * MPH), "fresh")
   assert tracker.update(None, 2. + hold, 50 * MPH, True, False) == (pytest.approx(50 * MPH), "fresh")  # the selection caps too
   limit["value"] = 0.
-  assert tracker.update(None, 3. + hold, 65 * MPH, True, False)[1] == "fresh"  # inside GRACE
+  assert tracker.update(None, 3. + hold, 50 * MPH, True, False)[1] == "fresh"  # inside GRACE
   lost = 3. + hold + grace + 0.1
-  assert tracker.update(None, lost, 65 * MPH, True, False) == (pytest.approx(55 * MPH), "lost_retained")
-  # a cruise +/- changes the selection only: raised, the retained cap holds; lowered, the selection caps
-  assert tracker.update(None, lost + 1., 75 * MPH, True, False) == (pytest.approx(55 * MPH), "lost_retained")
-  assert tracker.update(None, lost + 2., 45 * MPH, True, False) == (pytest.approx(45 * MPH), "lost_retained")
+  assert tracker.update(None, lost, 50 * MPH, True, False) == (pytest.approx(50 * MPH), "lost_retained")
+  # A deliberate speed-up releases the held cap; later selection changes follow the driver.
+  assert tracker.update(None, lost + 1., 75 * MPH, True, False) == (pytest.approx(75 * MPH), "no_limit")
+  assert tracker.update(None, lost + 2., 45 * MPH, True, False) == (pytest.approx(45 * MPH), "no_limit")
   assert tracker.update(None, lost + 3., 65 * MPH, True, True) == (0., "forced")
   assert tracker.update(None, lost + 4., 65 * MPH, False, False) == (pytest.approx(65 * MPH), "disengaged")
   assert tracker.update(None, lost + 5., 65 * MPH, True, False) == (pytest.approx(65 * MPH), "no_limit")  # released by disengaging
@@ -210,8 +210,7 @@ def test_contract_tracker_forced_slowdown_wins_with_assist_off_and_on(monkeypatc
 
 
 def test_contract_tracker_retention_is_the_limit_target_capped_by_the_current_selection(monkeypatch):
-  """PR #46 semantics (coordinator decision): a selection below the limit caps the fresh and the retained target; a
-  raised stalk during the loss returns the target up to the retained limit target (55), never above it."""
+  """Selection caps retention until a deliberate raise above the cap; fresh qualification restores SLA."""
   tracker = po.ContractTracker(assist=True, offset_type=0, offset_value=0., metric=False, gps_service="gpsLocation")
   limit = {"value": 55 * MPH}
   monkeypatch.setattr(tracker, "current_map_limit", lambda sm, now: limit["value"])
@@ -221,8 +220,11 @@ def test_contract_tracker_retention_is_the_limit_target_capped_by_the_current_se
   limit["value"] = 0.
   lost = hold + grace + 0.1
   assert tracker.update(None, lost, 50 * MPH, True, False) == (pytest.approx(50 * MPH), "lost_retained")
-  assert tracker.update(None, lost + 1., 65 * MPH, True, False) == (pytest.approx(55 * MPH), "lost_retained")  # up to the limit target
-  assert tracker.update(None, lost + 2., 52 * MPH, True, False) == (pytest.approx(52 * MPH), "lost_retained")  # and back down with it
+  assert tracker.update(None, lost + 1., 65 * MPH, True, False) == (pytest.approx(65 * MPH), "no_limit")  # deliberate release
+  assert tracker.update(None, lost + 2., 52 * MPH, True, False) == (pytest.approx(52 * MPH), "no_limit")  # follows the selection
+  limit["value"] = 35 * MPH
+  tracker.update(None, lost + 3., 65 * MPH, True, False)
+  assert tracker.update(None, lost + 3. + hold, 65 * MPH, True, False) == (pytest.approx(35 * MPH), "fresh")
 
 
 def test_combined_on_keeps_lead_safety_against_the_baseline(drive, warning, tmp_path):
@@ -2269,3 +2271,60 @@ def test_gap_regressions_count_only_under_the_relevance_floor():
       assert m["lead"]["status"] == (om.FAIL if worse else om.INCONCLUSIVE), (mode, cand_gap, v_ego, m["lead"]["status_reason"])
       assert u["min_gap_m"] == cand_gap and u["min_relevant_gap_m"] == (cand_gap if worse else None) and u["gap_closer_beyond_floor"] == diagnostic
       assert ("observation without baseline correspondence" in m["lead"]["account"]["gap_worse"]) == worse
+
+
+@pytest.mark.parametrize("button, releases", [("accelCruise", True), ("decelCruise", False)])
+def test_contract_tracker_button_release_requires_stale_authority(monkeypatch, button, releases):
+  tracker = po.ContractTracker(True, 2, 15., False, "gpsLocation")
+  limit = {"value": 25 * MPH}
+  monkeypatch.setattr(tracker, "current_map_limit", lambda sm, now: limit["value"])
+  sm = {"carState": po.messaging.new_message("carState").carState}
+  tracker.update(sm, 0., 46 * MPH, True, False)
+  tracker.update(sm, 2., 46 * MPH, True, False)
+  event = {"type": button, "pressed": True}
+  sm["carState"].buttonEvents = [event]
+  assert tracker.update(sm, 2.1, 46 * MPH, True, False)[0] == pytest.approx(28.75 * MPH)
+  limit["value"] = 0.
+  # A retained button message from the fresh interval is not a new action.
+  assert tracker.update(sm, 3., 46 * MPH, True, False)[0] == pytest.approx(28.75 * MPH)
+  sm["carState"].buttonEvents = []
+  tracker.update(sm, 5., 46 * MPH, True, False)
+  sm["carState"].buttonEvents = [event]
+  assert tracker.update(sm, 5.1, 46 * MPH, True, False)[0] == pytest.approx((46 if releases else 28.75) * MPH)
+
+
+@pytest.mark.parametrize('recovery', [False, True])
+def test_contract_tracker_live_candidate_blocks_driver_release(monkeypatch, recovery):
+  tracker = po.ContractTracker(True, 2, 15., False, 'gpsLocation')
+  limit = {'value': (45 if recovery else 65) * MPH}
+  monkeypatch.setattr(tracker, 'current_map_limit', lambda sm, now: limit['value'])
+  sm = {'carState': po.messaging.new_message('carState').carState}
+  tracker.update(sm, 0., 80 * MPH, True, False)
+  tracker.update(sm, 2., 80 * MPH, True, False)
+  if recovery:
+    limit['value'] = 0.
+    tracker.update(sm, 2.05, 80 * MPH, True, False)
+  limit['value'] = 45 * MPH
+  sm['carState'].buttonEvents = [{'type': 'accelCruise', 'pressed': True}]
+  target, _ = tracker.update(sm, 2.1, 85 * MPH, True, False)
+  assert target / MPH == pytest.approx(51.75 if recovery else 74.75)
+  assert tracker.applied is not None
+  assert tracker.update(sm, 4.1 + 1e-9, 85 * MPH, True, False)[0] / MPH == pytest.approx(51.75)
+
+
+def test_contract_tracker_release_requires_above_cap_then_follows_raises(monkeypatch):
+  tracker = po.ContractTracker(True, 2, 15., False, 'gpsLocation')
+  limit = {'value': 45 * MPH}
+  monkeypatch.setattr(tracker, 'current_map_limit', lambda sm, now: limit['value'])
+  sm = {'carState': po.messaging.new_message('carState').carState}
+  tracker.update(sm, 0., 40 * MPH, True, False)
+  tracker.update(sm, 2., 40 * MPH, True, False)
+  limit['value'] = 0.
+  sm['carState'].buttonEvents = [{'type': 'accelCruise', 'pressed': True}]
+  assert tracker.update(sm, 2.1, 40 * MPH, True, False)[0] / MPH == pytest.approx(40.)
+  assert tracker.applied is not None
+  tracker.update(sm, 5., 51.75 * MPH, True, False)
+  assert tracker.retained / MPH == pytest.approx(51.75)
+  assert tracker.update(sm, 5.1, 52 * MPH, True, False)[0] / MPH == pytest.approx(52.)
+  assert tracker.retained is None and tracker.applied is None
+  assert tracker.update(sm, 5.2, 60 * MPH, True, False)[0] / MPH == pytest.approx(60.)

@@ -14,6 +14,7 @@ import time
 import math
 
 from openpilot.cereal import custom
+from openpilot.sunnypilot.mapd.live_map_data.solution_freshness import MAX_SOLUTION_AGE
 
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
 
@@ -65,7 +66,7 @@ def solution_is_unexpired(sm, now: float) -> bool:
     expiry_ns = int(sm[SOURCE_SERVICE[SpeedLimitSource.map]].solutionExpiryMonoTime)
   except (AttributeError, KeyError, TypeError, ValueError):
     return False
-  return expiry_ns > 0 and now <= expiry_ns / 1e9 <= now + 3.0
+  return expiry_ns > 0 and now <= expiry_ns / 1e9 <= now + MAX_SOLUTION_AGE
 
 
 class FreshLimit:
@@ -80,6 +81,11 @@ class FreshLimit:
     self.applied: tuple | None = None  # (source, speed limit) SLA is given: a candidate that completed its hold
     self.applied_seen: float | None = None  # monotonic time of the last frame the applied limit was current with its hold complete
     self.deadline: float | None = None  # monotonic time the applied limit is kept until, fixed when its data stopped
+    self.recovering = False
+    self.recovery_allowed = True
+    self.hold_released = False
+    self.hold_release_event = False  # one-frame driver action for sign-confirmed raise inhibition
+    self.accel_event_prev = False
     self.retained_limit = 0.
     self.speed_limit = 0.
     self.speed_limit_final = 0.
@@ -121,7 +127,25 @@ class FreshLimit:
     current_limit = current_speed_limit(sm, resolver, now)
     final = float(getattr(resolver, "speed_limit_final_last", 0.))
     current = (getattr(resolver, "source", None), current_limit, final) if current_limit > 0. and math.isfinite(final) else None
+    if current is None:
+      # Reuse qualification only for a delivery/expiry gap. An explicit unknown
+      # road, invalid map or dead GPS revokes it even if the same sign returns.
+      try:
+        map_data = sm["liveMapDataSP"]
+        gps_service = resolver._gps_location_service
+        timing_gap = (self.applied is not None and self.applied[0] == SpeedLimitSource.map and
+                      message_is_live(sm, "liveMapDataSP", now) and map_data.speedLimitValid and
+                      0. < map_data.speedLimit < 255. / 3.6 and map_data.solutionExpiryMonoTime > 0 and
+                      message_is_live(sm, gps_service, now, MAX_GPS_AGE) and sm[gps_service].hasFix)
+      except (AttributeError, KeyError, TypeError, ValueError):
+        timing_gap = False
+      self.recovery_allowed = self.recovery_allowed and timing_gap
+    previous = self.candidate
     if current != self.candidate:
+      # Only a return inside the original grace can reuse qualification. A second
+      # interruption cancels recovery; it does not move the original deadline.
+      self.recovering = (self.recovery_allowed and current is not None and current == self.applied and
+                         self.deadline is not None and now <= self.deadline)
       self.candidate, self.candidate_since = current, now
     held = current is not None and self.candidate_since is not None and now - self.candidate_since >= HOLD
     if not engaged:
@@ -129,8 +153,12 @@ class FreshLimit:
       self.loss_notified = self.loss_pending = False
       self.last_target = self.engagement_target = None
       self.retained_limit = 0.
+      self.recovering = False
+      self.hold_released = False
       self.applied = self.deadline = None  # terminal: nothing applied or held outlives a disengagement
     elif held:
+      self.hold_released = False
+      self.recovery_allowed = True
       self.loss_notified = self.loss_pending = False
       self.applied, self.applied_seen, self.deadline = current, now, None
       self.retained_limit = current_limit
@@ -139,8 +167,12 @@ class FreshLimit:
     elif self.applied is not None:
       if self.deadline is None:
         assert self.applied_seen is not None
-        self.deadline = self.applied_seen + GRACE
-      if not now <= self.deadline:
+        # A live nonzero replacement starts its hold on this frame. Bridge that
+        # hold from the same frame, avoiding the one-frame hole between clocks.
+        # Subsequent changes/flicker cannot restart this fixed deadline.
+        transition = current is not None and previous == self.applied
+        self.deadline = (now if transition else self.applied_seen) + GRACE
+      if not now <= self.deadline and not (self.recovering and current == self.applied):
         self.loss_pending = True
         self.applied = self.deadline = None
     if self.deadline is not None:
@@ -153,7 +185,7 @@ class FreshLimit:
 
   def cruise_target(self, sla, selection: float) -> float:
     """Apply the selected ceiling to fresh, grace and retained targets."""
-    if selection <= 0.:
+    if selection <= 0. or self.hold_released:
       return selection
     if not sla.is_active:
       if self.faulted and self.last_target is not None:
@@ -181,8 +213,10 @@ class FreshLimit:
     return False
 
   def driver_override(self, sm, selection, engaged, now=None, hold_release=False):
-    """Observe ceiling changes for telemetry; no cruise gesture disables Assist."""
+    """A deliberate speed-up releases only an unqualified held cap, until fresh qualification."""
     from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_safety import BUTTONS, RESUME_BUTTON
+    from opendbc.car.structs import car
+    self.hold_release_event = False
     self.intent_observed_at = time.monotonic() if now is None else now
     changed = self.selection_prev is not None and abs(selection - self.selection_prev) > 1e-4
     events = getattr(sm["carState"], "buttonEvents", ())
@@ -194,6 +228,18 @@ class FreshLimit:
       buttons.update(int(b) for b in BUTTONS if mask & (1 << int(b)))
     except (KeyError, AttributeError):
       pass
+    accel = int(car.CarState.ButtonEvent.Type.accelCruise) in buttons
+    accel_action = accel and not self.accel_event_prev
+    self.accel_event_prev = accel  # A retained message/held button is not another action.
+    raised = (self.selection_prev is not None and selection > self.selection_prev + 1e-4 and
+              int(car.CarState.ButtonEvent.Type.decelCruise) not in buttons)
+    held_cap = self.last_target is not None and (self.applied is None or self.faulted or
+                                               (self.deadline is not None and self.candidate is None))
+    if engaged and self.engaged_prev and held_cap and selection > self.last_target + 1e-4 and (accel_action or raised):
+      self.hold_released = self.hold_release_event = True
+      self.last_target = self.engagement_target = None
+      self.retained_limit = 0.
+      self.loss_pending = self.loss_notified = False
     self.buttons = buttons  # this frame's cruise-button events (edges and selfdrived's accumulated indications), by raw type
     self.intent = "none"
     if engaged:

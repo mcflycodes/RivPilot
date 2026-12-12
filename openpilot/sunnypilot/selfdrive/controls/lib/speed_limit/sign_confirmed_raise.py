@@ -16,8 +16,8 @@ build-4 target, on: a camera fault (service dead, not alive, not valid, missing 
 observer's fault flag, a non-finite or out-of-range value), a different valid reading (higher or lower),
 a map limit change, a map source change, a stale or invalid map (the data-loss hold keeps the limit-derived
 target capped by the selection, never the raised cap), a road-identity change, the distance bound,
-disengagement, Resume, any minus/decel button event (the event itself, so a press clamped at the cruise
-minimum counts), a lowered selection, or the toggle going off. The distance is the measured speed
+disengagement, a driver release of the stale SLA cap, Resume, any minus/decel button event (the event itself,
+so a press clamped at the cruise minimum counts), a lowered selection, or the toggle going off. The distance is the measured speed
 (carState.vEgo) times the monotonic time between updates, by magnitude; an unavailable or non-finite speed or
 an unaccounted gap between updates (over MAX_UPDATE_GAP) drops the hold too, and neither acquires one: the
 measured speed must come from a live, valid, fresh carState. A fault that came and went between two planner
@@ -248,10 +248,11 @@ class SignConfirmedRaise:
     lowered = self.selection_prev is not None and selection < self.selection_prev - 1e-4
     self.selection_prev = selection
     minus = MINUS_BUTTON in getattr(fresh, "buttons", ())
-    driver_action = lowered or minus or getattr(fresh, "intent", "none") in DROPPING_INTENTS
+    driver_action = (lowered or minus or getattr(fresh, "intent", "none") in DROPPING_INTENTS
+                     or getattr(fresh, "hold_release_event", False))
     qualified = (engaged and bool(sla.is_active) and not fresh.faulted and selection > 0.
                  and fresh.applied is not None and fresh.deadline is None and fresh.applied[0] == SpeedLimitSource.map
-                 and fresh.last_target is not None)
+                 and fresh.last_target is not None and not getattr(fresh, "hold_released", False))
     if driver_action:
       self._cancel("driver", camera, inhibit=True)
     if road_changed:

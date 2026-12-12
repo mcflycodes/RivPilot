@@ -12,7 +12,7 @@ configuration. Build 4 treats the driver's selected cruise speed as a ceiling:
 - Forced slowdown, lead braking, stops and curve constraints still win.
 
 The +/− buttons and Resume change the ceiling without disabling Assist. To drive
-above the limit plus offset, disable Assist or use the accelerator. A target is not
+above a freshly qualified limit plus offset, disable Assist or use the accelerator. A target is not
 a guarantee of actual vehicle speed. Build 6 adds an opt-in exception to the
 selection ceiling, [sign-confirmed raise](#build-6-sign-confirmed-raise-opt-in),
 which is off unless you turn it on.
@@ -75,16 +75,34 @@ mapd_manager remains subject to process-health monitoring: genuine process death
 The source, sign and offset target must agree continuously for two seconds before
 application. A sign, source or offset change restarts qualification in either direction.
 The previous qualified limit remains for a fixed two-second grace after its last
-qualified observation. Flickering returns cannot renew that deadline. After grace,
+qualified observation. An uninterrupted nonzero change anchors grace at the first
+replacement frame, so its two-second hold completes without a loss frame. Returning
+to the same qualified limit after a timing gap within grace reuses its qualification
+while live. Explicit zero roads, invalid maps and GPS loss still require full
+qualification. The
+original loss deadline remains fixed until two continuous seconds of recovery. A
+second interruption after that deadline loses the limit. Flickering returns cannot
+renew that deadline. Sign-confirmed authority remains cancelled throughout grace,
+even while ordinary SLA reuses the same qualification; it can return only after
+two continuous fresh seconds and valid camera agreement. After grace,
 the last authorized target persists, capped by the selection, until a qualified map
-limit replaces it or Assist is disabled or longitudinal control disengages.
+limit replaces it, the driver releases the held cap as described below, Assist is disabled,
+or longitudinal control disengages.
 
-The retained cap is independent of selection: raising selection during loss may
-restore speed up to that cap, never above it. Stalk-bound frames remain attributed
-to cruise; SLA owns a frame only when its limit-derived cap binds or ties cruise.
+While a cap is HELD with no live replacement/recovery candidate during grace, or
+after its applied limit is lost, a new accelCruise action or selection increase
+releases it only when the selection is above the cap. A press at or below the cap
+does not release it. A live nonzero transition or same-limit recovery keeps its cap. The target and HUD then follow the
+driver's selection until a fresh limit qualifies. Minus/decel and no input do not
+release it. A freshly qualified limit cannot be released this way, and a retained
+button message is not a new action. Releasing a HELD cap also cancels sign-confirmed
+authority and inhibits the camera reading present at the release. A fresh qualified
+map limit restores ordinary SLA; sign-confirmed authority additionally needs the
+existing distinguishable-camera-evidence re-arm rule. Lead, stop and curve constraints still apply.
+Stalk-bound frames remain attributed to cruise; SLA owns a frame only when its
+limit-derived cap binds or ties cruise.
 
-No button gesture clears the cap. Selection changes apply immediately, including
-Resume and delayed button echoes. Re-engagement uses the selection until a current
+Selection changes apply immediately, including Resume and delayed button echoes. Re-engagement uses the selection until a current
 candidate qualifies; observation can continue while disengaged. An already-qualified
 cap applies on the very first Resume frame, without the disabled-state guard delay. Car-sourced limits
 can only tighten the previously authorized target, since current CAN reception does
@@ -105,9 +123,11 @@ while adapting to a positive target at a positive, fresh distance, bounded at
 Higher signs are never applied early. These inputs
 remain subordinate to other planner braking and stop constraints.
 
-The producer's solution window is 2.5 seconds. The planner requires receipt within
+The producer's solution window is 3.5 seconds: one native loop, one bridge interval
+for prior-observation dating, one for delivery of the next publish, and 0.5 seconds
+for work and scheduling jitter. Duplicate generations never renew the expiry. The planner requires receipt within
 1.5 seconds and GPS within 3 seconds, without extending the producer's expiry.
-The maximum originating solution age authorizing a new target is 4.5 seconds including
+The maximum originating solution age authorizing a new target is 5.5 seconds including
 grace; unchanged target retention can persist longer. The shared monotonic clock is
 required, so replay across boots must translate timestamps. Map freshness does not
 establish when a road sign was surveyed.

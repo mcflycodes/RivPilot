@@ -4,12 +4,13 @@ from unittest.mock import Mock
 
 import pytest
 
+from . import host_env  # noqa: F401
+from openpilot.sunnypilot.selfdrive.controls.lib.tests.test_model_controls_speed import _setup_combined, _stop_at, _model_go, _plan, arb, Evidence
 from openpilot.cereal import custom, messaging
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.controls.lib.longitudinal_planner import COMBINED_STOP_JERK
 from openpilot.selfdrive.car.cruise import VCruiseHelper
-from openpilot.sunnypilot.selfdrive.controls.lib.tests.test_model_controls_speed import _setup_combined, _stop_at, _model_go, _plan, arb, Evidence
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.limit_freshness import FreshLimit
 from opendbc.car import structs
 from .test_combined_safety import frame, sla_planner as _sla_planner
@@ -34,7 +35,8 @@ def cruise_helper(monkeypatch, set_mph=80.):
 @pytest.mark.parametrize('kind', ['stop', 'signal', ''])
 @pytest.mark.parametrize('button', [Button.accelCruise, Button.resumeCruise])
 @pytest.mark.parametrize('path', ['direct', 'accumulated'])
-def test_release_keeps_sla_and_set_speed_for_four_seconds(sla_planner, monkeypatch, kind, button, path):
+def test_release_clears_held_sla_and_keeps_set_speed_for_four_seconds(sla_planner, monkeypatch, kind, button, path):
+  # The fixture freezes map data: raising selection 65 -> 80 releases the held SLA cap.
   p, sm, r = sla_planner
   c = cruise_helper(monkeypatch)
   cs = messaging.new_message('carState').carState
@@ -48,7 +50,8 @@ def test_release_keeps_sla_and_set_speed_for_four_seconds(sla_planner, monkeypat
     r.tick()
     r.feed_gps()
     frame(p, sm, authority=True, stopped=True, ceiling=0.)
-  assert p.output_v_target == pytest.approx(74.75 * MPH)
+  assert p.output_v_target == pytest.approx(80 * MPH)
+  assert p.fresh_limit.hold_released
   _model_go(sm)
   toggle = 0
   for i in range(80):
@@ -78,7 +81,8 @@ def test_release_keeps_sla_and_set_speed_for_four_seconds(sla_planner, monkeypat
     msg = custom.LongitudinalPlanSP.new_message()
     p.combined_speed.publish(msg.combinedSpeed)
     assert msg.combinedSpeed.modelControls == p.model_controls_speed
-    assert p.output_v_target == pytest.approx(74.75 * MPH)
+    assert p.output_v_target == pytest.approx(80 * MPH)
+    assert p.fresh_limit.hold_released
     assert not p.sla_update_faulted
     assert p.fresh_limit.manual_since is None
     assert c.v_cruise_kph == pytest.approx(80 * CV.MPH_TO_KPH)
@@ -297,6 +301,7 @@ def test_rivian_can_decoder_keeps_release_speed(monkeypatch, hold, button):
 
 @pytest.mark.parametrize('direct_first', [False, True])
 def test_release_echo_is_consumed_but_next_plus_is_a_speed_choice(sla_planner, direct_first):
+  # The fixture freezes map data: raising selection 65 -> 80 releases the held SLA cap.
   p, sm, r = sla_planner
   cs = messaging.new_message('carState').carState
   sm['carState'] = cs
@@ -327,13 +332,15 @@ def test_release_echo_is_consumed_but_next_plus_is_a_speed_choice(sla_planner, d
       state.buttonsReleaseToggle = mask
     step()
     assert p.fresh_limit.manual_since is None
-    assert p.output_v_target == pytest.approx(74.75 * MPH)
+    assert p.output_v_target == pytest.approx(80 * MPH)
+    assert p.fresh_limit.hold_released
     if direct:
       # Same received carState can be read by several planner frames.
       for _ in range(3):
         step()
         assert p.fresh_limit.manual_since is None
-        assert p.output_v_target == pytest.approx(74.75 * MPH)
+        assert p.output_v_target == pytest.approx(80 * MPH)
+        assert p.fresh_limit.hold_released
   cs.vEgo = 2.
   cs.standstill = False
   cs.buttonEvents = []
