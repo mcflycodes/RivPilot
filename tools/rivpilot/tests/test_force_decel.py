@@ -33,7 +33,7 @@ def test_force_decel_revokes_active_recovery_until_released(monkeypatch):
   p, sm = setup(monkeypatch)
   for _ in range(30):
     step(p, sm)
-  assert p.speed_recovering and p.output_a_target > .5
+  assert p.speed_recovering and p.output_a_target > .1
   sm['controlsState'].forceDecel = True
   for _ in range(120):
     step(p, sm)

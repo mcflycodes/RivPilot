@@ -60,6 +60,11 @@ SPEED_RECOVERY_DEFICIT = speed_guard.DEFICIT_V  # the same 3 mph entry as speedB
 SPEED_RECOVERY_MIN_EGO = 25.0 * CV.MPH_TO_MS
 SPEED_RECOVERY_MIN_TARGET = 40.0 * CV.MPH_TO_MS
 SPEED_RECOVERY_BRAKE_ACCEL = -0.02  # m/s^2: tolerate tiny dither, preserve early model braking
+SPEED_RECOVERY_NEAR_ACCEL = 0.4  # m/s^2 in the maintenance region, recovery only
+SPEED_RECOVERY_NEAR_DEFICIT = 4.0 * CV.MPH_TO_MS
+SPEED_RECOVERY_FULL_DEFICIT = 8.0 * CV.MPH_TO_MS
+SPEED_RECOVERY_JERK = 0.2  # m/s^3 upward only; vetoes remain immediate
+SPEED_RECOVERY_CLEAR_S = 1.0  # continuous eligible time after any revocation
 COMBINED_STOP_JERK = 8.0  # m/s^3: 0.4 m/s^2 per model frame; soft stop entry without positive cruise easing
 # PR #35 follow-up raw-exit hold study: longer quiet-track confirmation reduces
 # noise cycling; retain the shorter hold for dropouts and departed leads.
@@ -129,6 +134,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.speed_recovery_tapering = False
     self.speed_recovery_saturated = False
     self.speed_recovery_target = None
+    self.speed_recovery_clear_s = 0.
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -222,10 +228,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     """Raise only a nonbraking Autospeed candidate; all other candidates still take the minimum.
 
     Share SpeedGuard's current-frame explanations, not its alert/allowance timer.
-    Enter beyond 3 mph; only a resolved deficit may taper. Safety exits revoke this frame.
+    Enter beyond 3 mph after continuously clear inputs; fade toward the 1 mph exit.
+    Safety exits revoke this frame, including during arrival or re-admission.
     """
     recovering = getattr(self, 'speed_recovering', False)
-    tapering = getattr(self, 'speed_recovery_tapering', False)
     self.speed_recovering = self.speed_recovery_tapering = False
     cs = sm['carState']
     long_active = not reset_state and self.CP.openpilotLongitudinalControl and sm['selfdriveState'].enabled
@@ -234,15 +240,18 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     if not long_active or target - cs.vEgo <= speed_guard.RESOLVED_V or fresh_target:
       self.speed_recovery_saturated = False
     if fresh_target:
-      recovering = tapering = False
+      recovering = False
+      self.speed_recovery_clear_s = 0.
     if math.isfinite(target):
       self.speed_recovery_target = target
     if (self.combined_speed.enabled or not self.model_controls_speed
         or not getattr(self, 'speed_recovery_enabled', False)):
+      self.speed_recovery_clear_s = 0.
       return model_accel
     try:
       override = bool(sm['carControl'].cruiseControl.override)
     except KeyError:
+      self.speed_recovery_clear_s = 0.
       return model_accel  # Missing driver intent cannot authorize recovery.
     inputs = arbiter_inputs(sm, not reset_state, self.mpc.crash_cnt > 0, self.combined_speed.evidence,
                            self.model_valid, self.combined_mpc_valid, nonmodel_target=target)
@@ -269,20 +278,36 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
         or cs.vEgo + 1e-6 < SPEED_RECOVERY_MIN_EGO or target + 1e-6 < SPEED_RECOVERY_MIN_TARGET
         or inputs.model_should_stop or inputs.model_accel < SPEED_RECOVERY_BRAKE_ACCEL or model_accel < SPEED_RECOVERY_BRAKE_ACCEL
         or reasons or getattr(self, 'speed_recovery_saturated', False)):
+      self.speed_recovery_clear_s = 0.
       return model_accel
-    jerk = float(np.interp(cs.vEgo, J_CRUISE_BP, J_CRUISE_VALS))
-    resolved = target - cs.vEgo <= speed_guard.RESOLVED_V
-    if tapering or (recovering and resolved):
-      # Only successful recovery gets a comfort exit. All safety checks precede
-      # this branch, so a hazard during the taper restores the model immediately.
-      bounded = min(self.a_cruise, get_max_accel(cs.vEgo), turn_limit, previous - jerk * self.dt)
-      self.speed_recovery_tapering = bounded > model_accel
-    else:
-      threshold = speed_guard.RESOLVED_V if recovering else SPEED_RECOVERY_DEFICIT
-      if target - cs.vEgo <= threshold:
-        return model_accel
-      bounded = min(self.a_cruise, get_max_accel(cs.vEgo), turn_limit, previous + jerk * self.dt)
+    self.speed_recovery_clear_s = min(SPEED_RECOVERY_CLEAR_S, getattr(self, 'speed_recovery_clear_s', 0.) + self.dt)
+    if self.speed_recovery_clear_s + 1e-9 < SPEED_RECOVERY_CLEAR_S:
+      return model_accel
+    deficit = target - cs.vEgo
+    threshold = speed_guard.RESOLVED_V if recovering else SPEED_RECOVERY_DEFICIT
+    if deficit <= threshold:
+      if recovering:
+        self.speed_recovery_clear_s = 0.
+      return model_accel
+    # The observed maintenance excursion spans about 4 mph, including re-entry
+    # at 3 mph. Beyond 8 mph retain the cruise cap and cruise ramp for catch-up.
+    # Smoothstep joins the two regimes without a slope discontinuity.
+    blend = float(np.clip((deficit - SPEED_RECOVERY_NEAR_DEFICIT) /
+                          (SPEED_RECOVERY_FULL_DEFICIT - SPEED_RECOVERY_NEAR_DEFICIT), 0., 1.))
+    blend = blend * blend * (3. - 2. * blend)
+    cruise_cap = get_max_accel(cs.vEgo)
+    cruise_jerk = float(np.interp(cs.vEgo, J_CRUISE_BP, J_CRUISE_VALS))
+    ceiling = SPEED_RECOVERY_NEAR_ACCEL + blend * (cruise_cap - SPEED_RECOVERY_NEAR_ACCEL)
+    jerk = SPEED_RECOVERY_JERK + blend * (cruise_jerk - SPEED_RECOVERY_JERK)
+    # Fade the recovery ceiling across the existing 3-to-1 mph hysteresis band.
+    # It meets zero at the exit, rather than carrying a cruise-sized command into
+    # a hand-back. The model itself is never capped. No shaping survives a veto.
+    fraction = min(1., max(0., (deficit - speed_guard.RESOLVED_V) /
+                              (SPEED_RECOVERY_DEFICIT - speed_guard.RESOLVED_V)))
+    bounded = min(self.a_cruise, get_max_accel(cs.vEgo), turn_limit, ceiling * fraction, previous + jerk * self.dt)
     self.speed_recovering = bounded > model_accel
+    if recovering and not self.speed_recovering:
+      self.speed_recovery_clear_s = 0.
     return max(model_accel, bounded)
 
   def _explain_and_guard(self, sm, reset_state: bool, base_target: float, candidates, winner: str, limiter: str, mpc_lead: bool,
