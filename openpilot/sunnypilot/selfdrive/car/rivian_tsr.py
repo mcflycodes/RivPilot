@@ -25,7 +25,8 @@ class RivianTSR:
     dbc = DBC('rivian_primary_actuator')
     self.message = dbc.name_to_msg['ACM_tsrCmd']
     self.cluster = dbc.name_to_msg['Cluster']
-    self.reset()
+    self.faults = 0  # fault generation: incremented on every fault event, never reset, so a consumer polling slower than
+    self.reset()     # the 100 Hz publish (the 20 Hz planner) sees a fault that was over before its next sample
 
   def reset(self):
     self.counter = None
@@ -35,6 +36,8 @@ class RivianTSR:
     self.speed = 0
     self.valid = False
     self.fault = True  # no frame yet
+    self.timed_out = True
+    self.faults += 1
 
   def update(self, packets, now):
     for _timestamp, frames in packets:
@@ -55,32 +58,40 @@ class RivianTSR:
         self.valid = False
         self.fault = True
         if len(data) != self.message.size:
+          self.faults += 1
           continue
         signals = self.message.sigs
         checksum = signals['ACM_tsrCmd_Checksum']
         if checksum.calc_checksum is None or checksum.get_raw_value(data) != checksum.calc_checksum(address, checksum, bytearray(data)):
+          self.faults += 1
           continue
         counter = int(signals['ACM_tsrCmd_Counter'].get_raw_value(data))
         # The truck's counter runs 0..14 (modulo COUNTER_PERIOD, measured on archived drives: 14 -> 0 every 1.5 s at 10 Hz),
-        # not the 4-bit field's full 0..15; a 15 is itself a discontinuity.
-        continuous = self.counter is None or counter == (self.counter + 1) % COUNTER_PERIOD
-        self.counter = counter
+        # not the 4-bit field's full 0..15: a 15 is out of range whatever came before it, including nothing.
+        in_range = counter < COUNTER_PERIOD
+        continuous = in_range and (self.counter is None or counter == (self.counter + 1) % COUNTER_PERIOD)
+        self.counter = counter if in_range else None
         self.last_frame = now
         self.speed = signals['ACM_tsrSpdDisClsMain'].get_raw_value(data)
         sound = continuous and self.speed < 253 and signals['ACM_tsrStatus'].get_raw_value(data) == 0
         self.fault = not sound  # a sound frame reading 0 is the natural lapse to "none", not a fault
+        self.faults += int(not sound)
         self.valid = sound and self.speed > 0
     timely = now - self.last_frame <= TIMEOUT and now - self.last_units <= TIMEOUT and self.units in (0, 1)
+    if not timely and not self.timed_out:
+      self.faults += 1
+    self.timed_out = not timely
     self.fault = self.fault or not timely
     valid = self.valid and timely
     return self.speed * (CV.KPH_TO_MS if self.units == 0 else CV.MPH_TO_MS) if valid else 0.0
 
 
-def publish_shadow(output, speed, selection, map_limit, offset_type, offset_value, is_metric, fault=False):
-  """Write dedicated log/display fields only; caller never consumes a target."""
+def publish_shadow(output, speed, selection, map_limit, offset_type, offset_value, is_metric, fault=False, faults=0):
+  """Write dedicated log/display fields only; caller never consumes a target. `faults` is the observer's fault generation."""
   output.rivianCameraLimitValid = math.isfinite(speed) and speed > 0
   output.rivianCameraLimit = speed if output.rivianCameraLimitValid else 0.
   output.rivianCameraFault = bool(fault) or not (math.isfinite(speed) and speed >= 0)
+  output.rivianCameraFaultCount = int(faults) & 0xFFFFFFFF
   output.rivianCameraShadowCap = 0.
   output.rivianCameraMapDisagreement = 0.
   output.rivianCameraMapValid = math.isfinite(map_limit) and map_limit > 0

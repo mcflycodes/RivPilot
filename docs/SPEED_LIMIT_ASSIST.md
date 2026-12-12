@@ -273,14 +273,21 @@ no different valid camera reading, no driver action, and at most 8 km driven sin
 last agreement. The natural lapse to "none" (value 0 on a sound message) does not end
 the hold. The 8 km bound covers the typical spacing of posted-limit repeaters (roughly
 1 to 5 mi on US roads; the camera reports every sign it recognises) but not a limit
-change the camera never saw. It is driven distance, so a stop does not spend it.
+change the camera never saw. It is driven distance, the car's measured speed
+(`carState.vEgo`) times the time between planner updates, by magnitude (reverse travel
+counts), so a stop does not spend it. The distance can only fail closed: a missing or
+non-finite measured speed, or a gap between updates longer than 0.5 s (travel the
+planner did not account for), drops the hold like a driver action.
 
 The target drops back to `min(selection, limit + offset, ceiling)` at once when:
 
 - the camera **faults**: the observer's message is dead, not alive or not valid, its
   checksum, counter or status check fails, it reports an unlimited, reserved or invalid
-  code (253 to 255), its frame or cluster-unit timeout passes, or the value is not
-  finite (`carStateSP.rivianCameraFault`, `@9`);
+  code (253 to 255) or an out-of-range counter (15), its frame or cluster-unit timeout
+  passes, or the value is not finite (`carStateSP.rivianCameraFault`, `@9`). A fault
+  that came and went inside one drained CAN batch, or between two 20 Hz planner frames,
+  still cancels: the observer counts every fault event in `rivianCameraFaultCount`
+  (`@10`) and the planner compares it with the last generation it saw;
 - the camera reads a **different** valid value, higher or lower;
 - the map limit value changes (the raise returns when the camera reads the new value
   and the new limit has qualified, in either order);
@@ -295,8 +302,10 @@ The target drops back to `min(selection, limit + offset, ceiling)` at once when:
   selfdrived's accumulated indications count too), or the selection is lowered;
 - the setting is turned off.
 
-After a driver action, a road change or the distance bound, the camera reading present
-at that moment cannot confirm again: a raise then needs distinguishable new evidence, a
+After a driver action, a road change, the distance bound, a speed or gap drop, or a
+contained failure in the raise logic (which keeps every inhibition it had and inhibits
+the reading present, or anything short of a real lapse when the camera cannot be read),
+the camera reading present at that moment cannot confirm again: a raise then needs distinguishable new evidence, a
 valid reading **different** from that one, or a lapse to "none" of at least 2 s on a
 sound message followed by a valid reading. Faulted, invalid or dead camera intervals,
 however long, never re-arm. After a camera fault or a map-side drop the next agreement

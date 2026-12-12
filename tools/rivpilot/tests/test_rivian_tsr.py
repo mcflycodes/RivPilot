@@ -185,9 +185,47 @@ def test_publish_shadow_carries_the_fault():
 def test_card_failed_closed_path_publishes_a_fault():
   from .test_pr50_review_r1 import method, CARD
   update = method(CARD, 'Car', '_update_rivian_tsr', {'time': SimpleNamespace(monotonic=lambda: 100.), 'cloudlog': Mock()})
-  owner = SimpleNamespace(rivian_tsr=Mock(update=Mock(side_effect=RuntimeError('boom')), fault=False), sm=Mock(), rivian_tsr_offset=(0, 0),
+  owner = SimpleNamespace(rivian_tsr=Mock(update=Mock(side_effect=RuntimeError('boom')), fault=False, faults=3), sm=Mock(), rivian_tsr_offset=(0, 0),
                           is_metric=False, last_rivian_tsr_error=-float('inf'))
   out = custom.CarStateSP.new_message()
   update(owner, SimpleNamespace(vCruiseCluster=100.), out, [])
-  assert out.rivianCameraFault and not out.rivianCameraLimitValid
+  assert out.rivianCameraFault and not out.rivianCameraLimitValid and out.rivianCameraFaultCount == 3
   owner.rivian_tsr.reset.assert_called_once()
+
+
+# Round 2: the fault generation (R2). A fault inside one drained batch, or between two planner samples, is never lost.
+
+def test_counter_15_is_a_fault_at_startup_after_reset_and_mid_sequence():
+  observer = RivianTSR()
+  assert observer.update(frames(counter=15), 10.) == 0 and observer.fault  # the first frame ever
+  assert observer.update(frames(counter=0), 10.1) > 0 and not observer.fault  # 0 after an out-of-range value starts the sequence
+  observer.reset()
+  assert observer.update(frames(counter=15), 10.2) == 0 and observer.fault  # the first frame after a reset
+  observer.reset()
+  observer.update(frames(counter=14), 10.3)
+  assert observer.update(frames(counter=15), 10.4) == 0 and observer.fault  # 14 -> 15 mid-sequence
+  assert observer.update(frames(counter=0), 10.5) > 0 and not observer.fault
+
+
+def test_fault_generation_survives_a_batch_a_timeout_and_a_reset():
+  observer = RivianTSR()
+  assert observer.update(frames(counter=0), 10.) > 0 and not observer.fault
+  base = observer.faults
+  batch = frames(65, 3) + frames(65, 4)  # one drained batch: a counter jump, then a sound frame
+  assert observer.update(batch, 10.2) > 0 and not observer.fault  # the batch ends sound
+  assert observer.faults == base + 1  # but the jump happened
+  assert observer.update(frames(65, 5), 10.3) > 0 and observer.faults == base + 1  # sound frames add nothing
+  assert observer.update(frames(255, 6), 10.4) == 0 and observer.faults == base + 2  # an invalid code
+  observer.counter = 6
+  corrupt = frames(65, 7)
+  address, data, bus = corrupt[0][1][1]
+  corrupt[0][1][1] = (address, bytes([data[0] ^ 1]) + data[1:], bus)
+  assert observer.update(corrupt, 10.5) == 0 and observer.faults == base + 3  # a bad checksum
+  assert observer.update(frames(65, 7), 10.6) > 0 and observer.faults == base + 3
+  assert observer.update([], 12.7) == 0 and observer.faults == base + 4  # the frame timeout, counted once
+  assert observer.update([], 13.0) == 0 and observer.faults == base + 4
+  observer.reset()
+  assert observer.faults == base + 5
+  output = custom.CarStateSP.new_message()
+  publish_shadow(output, 65 * CV.MPH_TO_MS, 30., 0., 0, 0, False, fault=False, faults=observer.faults)
+  assert output.rivianCameraFaultCount == base + 5 and not output.rivianCameraFault

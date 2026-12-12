@@ -382,6 +382,7 @@ class MessageRig(FreshnessCase):
     """Run the planner at the model rate; while mapd publishes, every tick receives a map message the bridge
     published delivery_delay ago, carrying the expiry a 1 Hz bridge stamps (EXPIRY_LEAD after its publish)."""
     self.begin_step(set_by_hand, engaged)
+    self.sm["carState"].vEgo = v_ego_mph * MPH
     v_target = None
     for _ in range(int(round(seconds / DT_MDL))):
       self.tick()

@@ -723,6 +723,7 @@ struct CarStateSP @0xb86e6369214c01c8 {
   rivianCameraMapDisagreement @7 :Float32;  # camera minus map, m/s
   rivianCameraMapValid @8 :Bool;
   rivianCameraFault @9 :Bool;  # build 6: the camera observer is faulted (bad checksum/counter/status, 253-255, timeout); a lapse to "none" is not a fault
+  rivianCameraFaultCount @10 :UInt32;  # build 6: fault generation, incremented on every fault event (a 20 Hz reader sees faults over before its sample)
 }
 
 struct LiveMapDataSP @0xf416ec09499d9d19 {

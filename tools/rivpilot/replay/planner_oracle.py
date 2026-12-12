@@ -751,7 +751,7 @@ class Replay:
     from openpilot.sunnypilot.selfdrive.car.rivian_tsr import publish_shadow
     builder = evt.as_builder()
     speed = self.camera.update([], evt.logMonoTime / 1e9)
-    publish_shadow(builder.carStateSP, speed, 0., 0., 0, 0., False, fault=self.camera.fault)
+    publish_shadow(builder.carStateSP, speed, 0., 0., 0, 0., False, fault=self.camera.fault, faults=self.camera.faults)
     return builder.as_reader()
 
   def _integrate_recorded(self, cs_event) -> None:

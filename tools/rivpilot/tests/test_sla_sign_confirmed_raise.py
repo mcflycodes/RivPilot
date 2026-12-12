@@ -29,6 +29,8 @@ def camera(rig, mph, fault=False):
   state.rivianCameraLimitValid = mph > 0 and not fault
   state.rivianCameraLimit = mph * MPH if not fault else 0.
   state.rivianCameraFault = fault
+  if not hasattr(state, 'rivianCameraFaultCount'):
+    state.rivianCameraFaultCount = 0
 
 
 def lapse(rig, v_ego_mph=70):
@@ -477,11 +479,172 @@ def test_toggle_off_mid_drive_drops_and_toggle_on_needs_a_new_agreement(rig):
   assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)  # the reading and the limit agree now
 
 
+def fail_once(rig, monkeypatch):
+  """One exception from camera_state on the next frame, the real function afterwards."""
+  real = sign_confirmed_raise.camera_state
+  calls = {'n': 0}
+
+  def flaky(sm, now):
+    calls['n'] += 1
+    if calls['n'] == 1:
+      raise RuntimeError('boom')
+    return real(sm, now)
+  monkeypatch.setattr(sign_confirmed_raise, 'camera_state', flaky)
+
+
 def test_contained_failure_drops_the_raise_and_keeps_the_target(rig, monkeypatch):
   raise_now(rig)
-  monkeypatch.setattr(sign_confirmed_raise, 'camera_state', Mock(side_effect=RuntimeError('boom')))
+  fail_once(rig, monkeypatch)
   assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)
-  assert not rig.planner.sign_raise.active and rig.sla.is_active
+  assert not rig.planner.sign_raise.active and rig.sla.is_active and rig.planner.sign_raise.event == 'cancel:error'
+  assert rig.targets(20, v_ego_mph=70) == [60.] * 20  # R1: the reading present at the failure is inhibited
+  assert rig.planner.sign_raise.inhibit == pytest.approx(65 * MPH)
+  lapse(rig)
+  camera(rig, 65)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)
+
+
+def test_contained_failure_keeps_the_driver_inhibition(rig, monkeypatch):
+  """R1 repro: confirmed 65 with selection 60 -> 74.75; Resume -> 60, inhibited; an exception -> 60; the next frame with the
+  unchanged 65 reading must stay at 60."""
+  raise_now(rig)
+  assert press(rig, Button.resumeCruise) == pytest.approx(60)
+  assert rig.planner.sign_raise.inhibit == pytest.approx(65 * MPH)
+  fail_once(rig, monkeypatch)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)  # the frame after the exception
+  assert rig.planner.sign_raise.inhibit == pytest.approx(65 * MPH) and not rig.planner.sign_raise.active
+  assert rig.targets(40, v_ego_mph=70) == [60.] * 40
+  camera(rig, 75)  # new evidence: a different reading, which disagrees with the map
+  assert rig.targets(5, v_ego_mph=70) == [60.] * 5 and rig.planner.sign_raise.inhibit is None
+  rig.sm['liveMapDataSP'].speedLimit = 75 * MPH
+  assert rig.drive(STEP, 70)[1] == pytest.approx(85)
+
+
+def test_contained_failure_keeps_the_road_inhibition_and_an_unreadable_camera_needs_a_lapse(rig, monkeypatch):
+  raise_now(rig)
+  rig.sm['liveMapDataSP'].roadName = 'Hover Street'
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)  # road inhibition of the unchanged 65
+  monkeypatch.setattr(sign_confirmed_raise, 'camera_state', Mock(side_effect=RuntimeError('boom')))
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)  # the camera cannot be read at all at the failure
+  monkeypatch.undo()
+  assert rig.targets(20, v_ego_mph=70) == [60.] * 20
+  assert rig.planner.sign_raise.inhibit is not None
+  camera(rig, 75)  # a different reading alone does not re-arm an unreadable inhibition (value 0)
+  rig.sm['liveMapDataSP'].speedLimit = 75 * MPH
+  assert rig.targets(int(STEP / DT_MDL), v_ego_mph=70) == [60.] * int(STEP / DT_MDL)
+  lapse(rig)
+  camera(rig, 75)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(85)
+
+
+# R2: a fault that came and went between two planner frames is in the observer's fault generation.
+
+def test_a_fault_between_two_planner_frames_cancels(rig):
+  raise_now(rig)
+  state = rig.sm['carStateSP']
+  state.rivianCameraFaultCount += 1  # the observer faulted and recovered between our samples: the reading is valid again
+  assert state.rivianCameraLimitValid and not state.rivianCameraFault
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)
+  assert rig.planner.sign_raise.event == 'cancel:fault'
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)  # the same generation again: the reading is a fresh agreement
+  assert rig.planner.sign_raise.event == 'confirm'
+  state.rivianCameraFaultCount += 5
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60) and rig.planner.sign_raise.event == 'cancel:fault'
+
+
+def test_a_fault_generation_that_first_appears_does_not_cancel(rig):
+  raise_now(rig)
+  del rig.sm['carStateSP'].rivianCameraFaultCount  # a message without the generation (an older card)
+  assert rig.targets(5, v_ego_mph=70) == [RAISED] * 5 and rig.planner.sign_raise.fault_generation is None
+  rig.sm['carStateSP'].rivianCameraFaultCount = 7  # first seen: nothing to compare with
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)
+  rig.sm['carStateSP'].rivianCameraFaultCount = 8
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)
+
+
+# R3: the hold distance is the measured speed times the elapsed monotonic time; it fails closed, never open.
+
+def skip_time(rig, seconds):
+  rig.frame += int(round(seconds / DT_MDL))  # the next tick lands this much later
+
+
+def test_distance_is_measured_speed_times_elapsed_time(rig):
+  raise_now(rig)
+  camera(rig, 0)
+  rig.drive(DT_MDL, 70)
+  assert rig.planner.sign_raise.distance == pytest.approx(70 * MPH * DT_MDL, rel=1e-6)
+  skip_time(rig, 0.3)
+  rig.drive(DT_MDL, 70)  # 0.35 s elapsed, under the gap bound
+  assert rig.planner.sign_raise.distance == pytest.approx(70 * MPH * (DT_MDL + 0.35), rel=1e-6) and rig.planner.sign_raise.active
+
+
+def test_reviewer_gap_repro_drops_the_hold_instead_of_holding(rig):
+  """7,990 m into the hold the clock advances 1.05 s at 30 m/s: the old code counted 1.5 m and held; now the travel is
+  unaccounted and the hold is dropped, with the reading present inhibited."""
+  raise_now(rig)
+  camera(rig, 0)
+  rig.planner.sign_raise.distance = 7990.
+  skip_time(rig, 1.0)
+  assert rig.drive(DT_MDL, 30. / MPH)[1] == pytest.approx(60)
+  assert rig.planner.sign_raise.event == 'cancel:gap' and rig.planner.sign_raise.inhibit == 0.
+  camera(rig, 65)
+  assert rig.targets(20, v_ego_mph=70) == [60.] * 20  # the lapse before the reading was too short
+  lapse(rig)
+  camera(rig, 65)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)
+
+
+@pytest.mark.parametrize('gap', [0.55, 2.0, 30.])
+def test_an_unaccounted_gap_between_updates_drops_the_hold(rig, gap):
+  raise_now(rig)
+  skip_time(rig, gap)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)  # even with the agreeing reading still present
+  assert rig.planner.sign_raise.event == 'cancel:gap'
+  assert rig.targets(20, v_ego_mph=70) == [60.] * 20
+
+
+@pytest.mark.parametrize('speed', [float('nan'), float('inf'), None, 'unavailable'])
+def test_a_nonfinite_or_unavailable_speed_drops_the_hold(rig, monkeypatch, speed):
+  raise_now(rig)
+  real = sign_confirmed_raise.measured_speed
+  if speed == 'unavailable':
+    monkeypatch.setattr(sign_confirmed_raise, 'measured_speed', lambda sm: real({}))
+  else:
+    monkeypatch.setattr(sign_confirmed_raise, 'measured_speed', lambda sm: float('nan') if speed is None else speed)
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)
+  assert rig.planner.sign_raise.event == 'cancel:speed' and rig.targets(20, v_ego_mph=70) == [60.] * 20
+
+
+def test_measured_speed_validation():
+  from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.sign_confirmed_raise import measured_speed
+  assert measured_speed({}) != measured_speed({})  # nan
+  assert np.isnan(measured_speed({'carState': SimpleNamespace()}))
+  assert np.isnan(measured_speed({'carState': SimpleNamespace(vEgo='fast')}))
+  assert np.isnan(measured_speed({'carState': SimpleNamespace(vEgo=float('inf'))}))
+  assert measured_speed({'carState': SimpleNamespace(vEgo=-3.)}) == -3.
+
+
+def test_reverse_travel_counts_by_magnitude(rig, monkeypatch):
+  raise_now(rig)
+  camera(rig, 0)
+  monkeypatch.setattr(sign_confirmed_raise, 'measured_speed', lambda sm: -20.)
+  rig.drive(DT_MDL, 70)
+  assert rig.planner.sign_raise.distance == pytest.approx(20. * DT_MDL) and rig.planner.sign_raise.active
+  rig.planner.sign_raise.distance = MAX_HOLD_DISTANCE - 0.5
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60) and rig.planner.sign_raise.event == 'cancel:distance'
+
+
+def test_the_planner_speed_argument_is_not_the_distance_source(rig):
+  """The distance comes from carState.vEgo, not from the speed the planner was handed."""
+  raise_now(rig)
+  camera(rig, 0)
+  rig.sm['carState'].vEgo = 0.
+  rig.drive(DT_MDL, 70)
+  original = rig.planner.sign_raise.distance
+  rig.drive = lambda seconds, v, **kw: MessageRig.drive(rig, seconds, v, **kw)  # the rig sets vEgo from v each call
+  rig.drive(DT_MDL, 70)
+  assert rig.planner.sign_raise.distance == pytest.approx(original + 70 * MPH * DT_MDL)
 
 
 def schedule(rig, readings):
@@ -557,7 +720,7 @@ def test_param_registered_off_by_default_and_in_every_settings_surface():
     assert f'"{PARAM}"' in text
   schema_text = (ROOT / 'openpilot/cereal/custom.capnp').read_text()
   assert 'signConfirmed @10 :Bool;' in schema_text and 'signConfirmedRaise @11 :Bool;' in schema_text
-  assert 'rivianCameraFault @9 :Bool;' in schema_text
+  assert 'rivianCameraFault @9 :Bool;' in schema_text and 'rivianCameraFaultCount @10 :UInt32;' in schema_text
   from openpilot.sunnypilot.system.rivpilot_defaults import RIVIAN_DEFAULTS
   assert PARAM not in RIVIAN_DEFAULTS  # opt-in: never migrated on
 

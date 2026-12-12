@@ -84,8 +84,7 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override, now=
     target = fresh.cruise_target(sla, selection)
     sign_raise = getattr(planner, "sign_raise", None)  # Build 6 opt-in raise; the shadow observer has none
     if sign_raise is not None:
-      target = sign_raise.apply(planner, sm, fresh, sla, engaged, selection, target, now if now is not None else fresh.observed_at,
-                                v_ego=v_ego)
+      target = sign_raise.apply(planner, sm, fresh, sla, engaged, selection, target, now if now is not None else fresh.observed_at)
     if (sla.is_active or fresh.faulted) and fresh.notify_loss():
       planner.events_sp.add(custom.OnroadEventSP.EventName.speedLimitDataLost)
     sla.reported_v_target = target

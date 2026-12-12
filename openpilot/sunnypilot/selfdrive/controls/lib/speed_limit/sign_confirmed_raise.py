@@ -17,9 +17,13 @@ observer's fault flag, a non-finite or out-of-range value), a different valid re
 a map limit change, a map source change, a stale or invalid map (the data-loss hold keeps the limit-derived
 target capped by the selection, never the raised cap), a road-identity change, the distance bound,
 disengagement, Resume, any minus/decel button event (the event itself, so a press clamped at the cruise
-minimum counts), a lowered selection, or the toggle going off.
+minimum counts), a lowered selection, or the toggle going off. The distance is the measured speed
+(carState.vEgo) times the monotonic time between updates, by magnitude; an unavailable or non-finite speed or
+an unaccounted gap between updates (over MAX_UPDATE_GAP) drops the hold too. A fault that came and went
+between two planner frames is still seen, through the observer's fault generation (rivianCameraFaultCount).
 
-Re-arming after a driver action, a road change or the distance bound needs distinguishable new camera
+Re-arming after a driver action, a road change, the distance bound, a speed or gap drop, or a contained
+failure (which keeps every inhibition and inhibits the reading present) needs distinguishable new camera
 evidence: a valid reading DIFFERENT from the one present at the cancel, or a lapse to "none" of at least
 NONE_REARM_SECONDS on a live, valid message followed by a valid reading. Invalid, faulted or dead camera
 intervals never re-arm. An empty or unknown road identity gives no hold: on an unnamed road the agreement
@@ -57,6 +61,9 @@ MINUS_BUTTON = int(ButtonType.decelCruise)  # any minus/decel event cancels, whe
 # never saw, which the map alone then caps as today. Driven distance, not time, so a stop does not spend it.
 MAX_HOLD_DISTANCE = 8000.  # m
 NONE_REARM_SECONDS = 2.0  # a lapse to "none" at least this long on a sound message counts as new evidence afterwards
+# The hold distance is the measured vehicle speed (carState.vEgo) times the monotonic time between planner updates, by
+# magnitude so reverse travel counts. A gap longer than this between updates is unaccounted travel: the hold is dropped.
+MAX_UPDATE_GAP = 0.5  # s (the planner runs at 20 Hz)
 
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
 FAULT, NONE = "fault", "none"
@@ -65,7 +72,8 @@ FAULT, NONE = "fault", "none"
 def camera_state(sm, now: float):
   """The camera this frame: FAULT (service dead, not alive or valid, missing or stale message, observer fault,
   non-finite or out-of-range value), NONE (a sound message with no reading: the natural lapse), or the valid
-  reading in m/s."""
+  reading in m/s. A fault that came and went between two planner frames is in the fault generation
+  (rivianCameraFaultCount), which `SignConfirmedRaise.update` compares with the one it saw last."""
   try:
     state = sm["carStateSP"]
     valid = bool(state.rivianCameraLimitValid)
@@ -92,6 +100,28 @@ def agrees(camera: float, limit: float) -> bool:
           and abs(camera - limit) <= AGREEMENT_TOLERANCE)
 
 
+def fault_generation(sm):
+  """The observer's fault generation, or None when the message does not carry one."""
+  try:
+    count = sm["carStateSP"].rivianCameraFaultCount
+  except (KeyError, AttributeError):
+    return None
+  try:
+    return int(count)
+  except (TypeError, ValueError):
+    return None
+
+
+def measured_speed(sm) -> float:
+  """The car's measured speed (carState.vEgo) in m/s, or nan when unavailable or not a finite number."""
+  try:
+    cs = sm["carState"]
+    speed = float(cs.vEgo)
+  except (KeyError, AttributeError, TypeError, ValueError):
+    return math.nan
+  return speed if math.isfinite(speed) else math.nan
+
+
 def road_identity(sm) -> str:
   """The map road identity, or "" when unknown (no hold then)."""
   try:
@@ -108,7 +138,9 @@ class SignConfirmedRaise:
     self.frame = -1
     self.enabled = False
     self.confirmed: tuple | None = None  # (map limit m/s, road identity) of the held agreement
-    self.distance = 0.  # m driven since the last agreement
+    self.distance = 0.  # m driven since the last agreement (measured speed times elapsed time, by magnitude)
+    self.last_now: float | None = None  # monotonic time of the previous update, for the distance
+    self.fault_generation: int | None = None  # the observer's fault generation at the previous update
     self.inhibit: float | None = None  # after a driver action, road change or the distance bound: the reading then (0 for none)
     self.none_since: float | None = None  # start of the current lapse to "none" on a sound message
     self.road_prev: str | None = None
@@ -131,9 +163,24 @@ class SignConfirmedRaise:
       self.enabled = bool(params.get_bool(PARAM))
 
   def _reset(self):
-    self.confirmed = self.inhibit = self.none_since = self.road_prev = self.selection_prev = None
+    self.confirmed = self.inhibit = self.none_since = self.road_prev = self.selection_prev = self.last_now = None
+    self.fault_generation = None
     self.distance = 0.
     self.active = self.above_selection = False
+
+  def _fail_closed(self, sm, now: float | None) -> None:
+    """After an exception: drop the authorization, keep every inhibition (driver, road, distance) and inhibit the
+    reading present now, if it can be read (else anything short of a real lapse stays inhibited)."""
+    self.confirmed = None
+    self.distance = 0.
+    self.active = self.above_selection = False
+    self.none_since = None
+    self.last_now = None
+    try:
+      reading = camera_reading(sm, time.monotonic() if now is None else now)
+    except Exception:
+      reading = 0.
+    self.inhibit = reading
 
   def _cancel(self, why: str, camera, inhibit: bool) -> None:
     if self.confirmed is not None:
@@ -144,7 +191,7 @@ class SignConfirmedRaise:
       self.inhibit = camera if isinstance(camera, float) else 0.
       self.none_since = None
 
-  def update(self, sm, fresh, sla, engaged: bool, selection: float, now: float | None = None, v_ego: float = 0.) -> bool:
+  def update(self, sm, fresh, sla, engaged: bool, selection: float, now: float | None = None) -> bool:
     """One planner frame after FreshLimit.update, driver_override and cruise_target: whether an agreement is held."""
     now = time.monotonic() if now is None else now
     self.event = ""
@@ -152,6 +199,12 @@ class SignConfirmedRaise:
       self._reset()
       return False
     camera = camera_state(sm, now)
+    generation = fault_generation(sm)
+    if generation is not None and self.fault_generation is not None and generation != self.fault_generation:
+      camera = FAULT  # a fault came and went since the previous update (the observer publishes faster than we read)
+    self.fault_generation = generation
+    elapsed = 0. if self.last_now is None else now - self.last_now
+    self.last_now = now
     if camera == NONE:
       self.none_since = now if self.none_since is None else self.none_since
     elif camera == FAULT:
@@ -184,9 +237,14 @@ class SignConfirmedRaise:
       if self.confirmed is not None and self.confirmed != key:
         self._cancel("map", camera, inhibit=False)  # another limit value or road: the agreement does not carry over
       if self.confirmed is not None:
-        self.distance += max(0., float(v_ego)) * DT_MDL
+        speed = measured_speed(sm)
+        self.distance += abs(speed) * max(0., elapsed) if math.isfinite(speed) else 0.
         if camera == FAULT:
           self._cancel("fault", camera, inhibit=False)
+        elif not math.isfinite(speed):
+          self._cancel("speed", camera, inhibit=True)  # no measured speed: the distance since the sign is unknown
+        elif elapsed > MAX_UPDATE_GAP or elapsed < 0.:
+          self._cancel("gap", camera, inhibit=True)  # unaccounted travel between updates
         elif not road:
           self._cancel("road", camera, inhibit=False)  # an unnamed road holds nothing: agreement must be continuous
         elif isinstance(camera, float) and not agrees(camera, key[0]):
@@ -201,20 +259,20 @@ class SignConfirmedRaise:
     self.active = self.confirmed is not None
     return self.active
 
-  def apply(self, planner, sm, fresh, sla, engaged: bool, selection: float, target: float, now: float | None = None,
-            v_ego: float = 0.) -> float:
+  def apply(self, planner, sm, fresh, sla, engaged: bool, selection: float, target: float, now: float | None = None) -> float:
     """The frame's cruise target with a held agreement applied: min(limit + offset, ceiling) from the frame's
-    authorized target, never below the build-4 target. Any failure drops the agreement and keeps the target."""
+    authorized target, never below the build-4 target. Any failure drops the agreement, keeps every inhibition,
+    inhibits the reading present and keeps the target."""
     self.above_selection = False
     try:
       self.read_params(sla.params)
-      if self.update(sm, fresh, sla, engaged, selection, now, v_ego) and fresh.last_target is not None:
+      if self.update(sm, fresh, sla, engaged, selection, now) and fresh.last_target is not None:
         raised = max(target, float(fresh.last_target))
         self.above_selection = raised > selection + 1e-4
         return raised
     except Exception as error:
       from openpilot.sunnypilot.exception_guard import log_exception
-      self._reset()
+      self._fail_closed(sm, now)
       self.event = "cancel:error"
       log_exception(planner, "Sign-confirmed raise failed closed", error)
     return target
