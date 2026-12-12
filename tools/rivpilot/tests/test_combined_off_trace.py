@@ -3,8 +3,10 @@
 The trace is the audit's OFF-equivalence probe: the setting never written, the Legacy toggle flipped now and then,
 and every kind of moment (cruise, stops, leads, standstill, creeping, disengaged, NaN inputs) drawn from a seeded
 generator through the real planner with the deterministic MPC. Its outputs are digested; the digests were recorded
-on main at ea46ee62 (before the audit fixes) and must not move. A legitimate upstream change to the OFF path
-regenerates them in a reviewed commit, as the harness manifest is.
+on main at ea46ee62 (before the audit fixes), then updated for the upstream forceDecel port
+7bee781af5a1ccb6b9624ea679734234044b4f15: these traces include forced braking even with Combined OFF.
+The pinned pre-port update reproduced all six old digests before regeneration. ForceDecel OFF equivalence
+is tested separately in test_force_decel.py. Legitimate upstream changes regenerate these in a reviewed commit.
 """
 import hashlib
 import json
@@ -23,9 +25,9 @@ T = np.linspace(0., 10., 33)
 BT = structs.CarState.ButtonEvent.Type
 FRAMES = 4000
 DIGESTS = {
-  1: '0d2de2f44ae3e339bf96ee65c101e47235a0d55f87a7763d9ceff34bf9e47d89',
-  2: 'ad20f4ad9f0b8d62f178c9859acba82bbe3c0b60d7bb0ebeac93cafed798fd25',
-  3: 'cbe8d0d01dbc72837ff1de2326218b2ab49ad4478660db23eac24f0b22b354ee',
+  1: '6ecde138150da5144d00c9fc768f3cae15a510447d7123ffaaaae7fce97c1766',
+  2: '8ca899ead95ac9e7be7a47c94f66b762e7a88386db013fc9c956bfa4714ae926',
+  3: '12caf7446c7cf7462acb7f07d603432234f36373d8610324db4ba15470164ac4',
 }
 
 
@@ -105,11 +107,11 @@ def test_off_trace_is_bit_identical_to_the_recorded_upstream_planner(monkeypatch
   assert digest(rows) == DIGESTS[seed]
 
 
-# Raw IEEE-754 bytes recorded independently on ea46ee62, without decimal rounding or NaN normalization.
+# Raw IEEE-754 bytes, without decimal rounding or NaN normalization; refreshed for forceDecel as above.
 EXACT_DIGESTS = {
-  1: '5ccbd1332c7fb44fe1a61c9fd623247475b429ba747030195bd0c0eaa72d0c09',
-  2: '8f9919e41e1849d8f2014ad37def8824a24a94103f20f0bb7ffe7fef725314bc',
-  3: '51684cca20044155dfe18e94f9d13aea7ed9353b1d5ca12cf5de1cb5ea80925c',
+  1: '4f7d901be7a5f373f52d4b29b3c34e00de7299d4f4fba78f58b5bdec5e42df0d',
+  2: '56e2915a78b5c3cb98584f874f85446633d757cc741a0865cbadb29d54f98c06',
+  3: '484ffc99761fc971f49c811fd3d5444bdc33e7ad13e86920b14a2618a2b33ea2',
 }
 
 
