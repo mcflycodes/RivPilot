@@ -148,7 +148,7 @@ def step(rows: list[Sample], before: float, onset: Sample, tracking: bool) -> di
   transient_end = reached.t if reached is not None else rows[-1].t
   transient = [r for r in rows if r.t <= transient_end]
   dt_by_limiter: dict[str, float] = {}
-  for left, right in pairwise(rows):
+  for left, right in pairwise(transient):
     if left.limiter:
       dt_by_limiter[left.limiter] = dt_by_limiter.get(left.limiter, 0.) + right.t - left.t
   limiter = max(dt_by_limiter, key=lambda k: dt_by_limiter[k]) if dt_by_limiter else first.limiter

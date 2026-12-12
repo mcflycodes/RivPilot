@@ -33,6 +33,7 @@
     "tools/rivpilot/tests/test_drive_report.py::test_stop_without_longitudinal_control_is_not_engaged",
     "tools/rivpilot/tests/test_drive_report.py::test_recorded_commit_selects_soundd_rule[a5bd40ac95a06310b3e3e4eac4618b71ee55e861-guard episodes-speedBelowTarget/warning]",
     "tools/rivpilot/tests/test_drive_report.py::test_recorded_commit_selects_soundd_rule[b86e390e396937d20e9c6850d4225b9601cf3d03-road-edge episodes-laneChangeRoadEdge/warning]",
+    "tools/rivpilot/tests/test_drive_report.py::test_reached_step_excludes_longer_cruise_hold_from_limiter",
     "tools/rivpilot/tests/test_sla_review_r1.py::test_sla_source_drives_guard_limit_evidence",
     "tools/rivpilot/tests/test_sla_alerts.py::test_sla_prompts_are_visual_only[active]",
     "tools/rivpilot/tests/test_sla_alerts.py::test_sla_prompts_are_visual_only[changed]",

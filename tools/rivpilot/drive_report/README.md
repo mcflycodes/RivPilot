@@ -26,9 +26,9 @@ to show local clock times when the log contains a clock reference.
   within two mph of the old target. Times to within one mph are reported from the
   final target change and from the first change in the burst. A graded step
   that misses its target reports the observation time and the final and largest
-  directional shortfalls. The dominant limiter is weighted by elapsed time
-  across the step, using the published winner when available. A target cap
-  labels a cruise win. Overshoot starts
+  directional shortfalls. The dominant limiter is weighted by elapsed time up
+  to reaching the target tolerance or ending the observation, using the
+  published winner when available. A target cap labels a cruise win. Overshoot starts
   after crossing the final target and uses samples while that target governs.
   Steady error is the median signed vEgo error in the latest five-second,
   steady-speed window with confirmed lead-free and non-stopping telemetry.

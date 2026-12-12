@@ -90,7 +90,7 @@ def test_speed_step_and_recovery_evidence(tmp_path, published):
   assert step["combined_speed_states"] == (["model"] if published else [])
   assert step["recovery_active"] is True
   assert step["recovery_source"] == ("published" if published else "inferred")
-  assert step["limiter"] == "model"
+  assert step["limiter"] == ("model" if published else "recovery")
   assert ("recovery" in step["limiter_seconds"]) is not published
   assert step["steady_state_error_mph"] == pytest.approx(1., abs=1e-5)
   assert step["overshoot_v_ego_mph"] == pytest.approx(1., abs=1e-5)
@@ -303,8 +303,8 @@ def test_published_limiter_follows_dominant_winner(tmp_path):
   for i in range(30):
     t = i / 2.
     target = 46. if i < 6 else 52. if i < 16 else 48.
-    speed = 46. if i < 8 else 52. if i < 18 else 48.
-    winner = "model" if 8 <= i < 15 else "cruise"
+    speed = 46. if i < 10 else 52. if i < 18 else 48.
+    winner = "model" if 7 <= i < 10 else "cruise"
     events += [control(t), planner(t, target, winner == "model", winner=winner, source="speedLimitAssist"), car(t, speed * MPH)]
   model_step, cruise_step = report(tmp_path, events)["speed_tracking"]
   assert model_step["limiter"] == "model"
@@ -356,3 +356,18 @@ def test_recorded_commit_selects_soundd_rule(tmp_path, commit, rule, accepted):
   selected = {a["alert_type"]: a["count"] for a in alerts["emulated_chimes"]}
   assert selected[accepted] == 2
   assert rule in render_markdown(result)
+
+
+def test_reached_step_excludes_longer_cruise_hold_from_limiter(tmp_path):
+  events = []
+  for t in range(16):
+    target = 60. if t < 3 else 66.
+    speed = 60. + min(6., 1.5 * max(0, t - 3))
+    winner = "model" if 3 <= t < 7 else "cruise"
+    events += [control(t), planner(t, target, False, winner=winner), car(t, speed * MPH)]
+  step, = report(tmp_path, events)["speed_tracking"]
+  assert step["target_reached"] is True
+  assert step["time_to_within_1_mph_s"] == 4.
+  assert step["observation_seconds"] == 12.
+  assert step["limiter"] == "model"
+  assert step["limiter_seconds"] == {"model": 4.}
