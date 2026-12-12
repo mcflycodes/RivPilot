@@ -413,6 +413,7 @@ def drop_source_from_debounce(tree):
 
 
 PARSE_OUTPUTS = "openpilot/sunnypilot/modeld_v2/parse_model_outputs.py"
+MODEL_ADAPTERS = "openpilot/sunnypilot/modeld_v2/model_adapters.py"
 LEAD_LAYOUT_PARSE = """      lead_shape = (ModelConstants.LEAD_TRAJ_LEN, ModelConstants.LEAD_WIDTH)
       lead_mhp_size = ModelConstants.LEAD_MHP_N * (2 * int(np.prod(lead_shape)) + ModelConstants.LEAD_MHP_SELECTION)
       if outs['lead'].shape[1] == lead_mhp_size:
@@ -420,6 +421,7 @@ LEAD_LAYOUT_PARSE = """      lead_shape = (ModelConstants.LEAD_TRAJ_LEN, ModelCo
       else:
         self.parse_mdn('lead', outs, out_shape=(ModelConstants.LEAD_MHP_SELECTION, *lead_shape), in_N=1, out_N=0)
 """
+NEXT_STATE_OUTPUTS = "    self.outputs = {name: Tensor(np.zeros(shape, dtype=dtype), device=device).realize() for name, (shape, dtype, device) in self.jits['output_specs'].items()}\n"  # noqa: E501
 
 
 def revert_lead_parse_layout(tree):
@@ -427,6 +429,14 @@ def revert_lead_parse_layout(tree):
   144-float means-then-stds vector reads as three weightless hypotheses, so its stds are exp(means)."""
   edit(tree, PARSE_OUTPUTS, LEAD_LAYOUT_PARSE,
        "      self.parse_mdn('lead', outs, out_shape=(ModelConstants.LEAD_TRAJ_LEN, ModelConstants.LEAD_WIDTH))\n")
+
+
+def realias_next_states(tree):
+  """Make every next_* output a view of its state input again (before comma #39534), so the model writes the next
+  state over the state the same run is reading."""
+  edit(tree, MODEL_ADAPTERS, NEXT_STATE_OUTPUTS,
+       NEXT_STATE_OUTPUTS + "    for name, next_name in self.state_pairs.items():  # (fault) alias\n"
+       + "      self.outputs[next_name] = self.input_queues[name]\n")
 
 
 # (name, gate, fault, text the gate's problems must contain)
@@ -487,6 +497,9 @@ CASES = [
   ("modeld v2 lead parse fix reverted (sunnypilot #2168: Cheddar's means-then-stds vector inferred as hypotheses)", "upstream",
    revert_lead_parse_layout,
    "NEW FAILURE: openpilot/sunnypilot/modeld_v2/tests/test_parse_model_outputs.py::TestParseModelOutputs::test_parse_lead_means_then_stds"),
+  ("modeld v2 next-state outputs aliased to the state inputs again (comma #39534)", "upstream",
+   realias_next_states,
+   "NEW FAILURE: openpilot/sunnypilot/modeld_v2/tests/test_recurrent_state_buffers.py::test_state_buffers_are_separate"),
 ]
 # session-finalization faults (N5), each against both test gates: an abort after the tests ran must
 # be rejected whatever exit status it chooses, and however the finalization hook chain is left

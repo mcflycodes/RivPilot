@@ -21,6 +21,9 @@ RivPilot release notes
   its size split it into three hypotheses, so `leadsV3[0]` carried `exp(2 s means)` as its stds
   (saturating at 59874 m on most lead frames), `leadsV3[1]` the 4 s prediction and `leadsV3[2]` log-stds.
   radard's vision-radar matching, which weights by those stds, had degraded to the lateral term.
+- Keep a native model's recurrent state inputs and `next_*` outputs in separate buffers and swap them after
+  each run's output sync (comma openpilot #39534), instead of letting the model write its next state over
+  the state it is reading. The same change is applied to the stock `modeld`.
 
 - Add **sign-confirmed raise** (`SpeedLimitSignConfirmedRaise`), **default OFF**. When on, an exact agreement
   between the qualified map limit and a fresh camera sign makes the limit plus offset (under the vehicle
