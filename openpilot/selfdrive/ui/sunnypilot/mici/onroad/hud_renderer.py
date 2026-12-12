@@ -8,7 +8,7 @@ import raylib_nb as rl
 from openpilot.selfdrive.ui.sunnypilot.onroad.camera_limit import draw_camera_limit
 
 from opendbc.car.rivian.values import RivianFlags
-from openpilot.selfdrive.ui.sunnypilot.onroad.set_speed_target import target_line
+from openpilot.selfdrive.ui.sunnypilot.onroad.set_speed_target import SelectionTracker, long_control_active, target_line
 from openpilot.selfdrive.ui.sunnypilot.onroad.sla_target import sla_target_display
 from openpilot.common.params import Params
 from openpilot.selfdrive.ui.mici.onroad.hud_renderer import HudRenderer
@@ -44,6 +44,7 @@ class HudRendererSP(HudRenderer):
     self._max_tap_armed = False
     self._max_was_showing = False
     self._hud_tap_consumed = False
+    self._selection = SelectionTracker()
 
   def _update_state(self) -> None:
     super()._update_state()
@@ -73,9 +74,23 @@ class HudRendererSP(HudRenderer):
     # The big number stays the driver's own selection (the base reads carState.vCruiseCluster). The planner's effective
     # target goes on its own line when it is at least 1 mph off (an Assist, curve, map or held cap, or a sign raise),
     # and the box stays up for as long as that, or an Assist ceiling, applies.
-    line = target_line(ui_state.sm, received, self._engaged, self.set_speed, ui_state.is_metric)
-    self.set_speed_target = line.text if line is not None else None
-    if line is not None or sla_target_display(ui_state.sm, received, self._engaged, ui_state.is_metric) is not None:
+    # Only while openpilot is actually commanding longitudinal (not preEnabled, not after an ACC cancel), and never from a
+    # planner frame older than the last selection change. The UI must never raise onroad: any failure shows no line.
+    try:
+      sm = ui_state.sm
+      log_ns = getattr(sm, 'logMonoTime', None) or {}
+      self._selection.update(self.set_speed, log_ns.get('carState', 0))
+      line = target_line(sm, received, long_control_active(sm, ui_state.received_since_started("carControl"),
+                                                           ui_state.received_since_started("selfdriveState")),
+                         self.set_speed, ui_state.is_metric, self._selection.settled(log_ns.get('longitudinalPlanSP', 0)))
+    except Exception:
+      line = None
+    self.set_speed_target = line
+    try:
+      assist_applies = sla_target_display(ui_state.sm, received, self._engaged, ui_state.is_metric) is not None
+    except Exception:
+      assist_applies = False
+    if line is not None or assist_applies:
       self._set_speed_changed_time = rl.get_time() - 0.001
 
     sp_engaged = ui_state.engaged

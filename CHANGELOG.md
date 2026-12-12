@@ -43,12 +43,15 @@ RivPilot release notes
   clearance and a healthy nonbraking forecast; no braking admission or retention is weakened.
   Curve braking survives model handback, and uncertain stops are visible in Autospeed too.
   See `docs/COMBINED_SPEED.md` "No silent slowdown".
-- Keep the driver's own set speed as the comma four's set-speed number. When the planner's effective
-  target is at least 1 mph away (a Speed Limit Assist, curve, map or held cap, or a sign raise), a compact
-  yellow line under it shows that target and why: `LIMIT 38`, `LIMIT 29 HELD`, `SIGN 52`, `CURVE 41`,
-  `MAP 35` or `TARGET 44`. The box now stays up, compact in the bottom left, under small alerts
-  (Speed Limit Assist prompts, speed below target, uncertain stop); only mid and full alerts hide it.
-  Display only: no control, planner, event or sound change.
+- Keep the driver's own set speed as the comma four's set-speed number. While openpilot longitudinal
+  control is actually active (not preEnabled, and gone the moment ACC cancels), when the planner's
+  effective target is at least 1 mph away (a Speed Limit Assist, curve, map or held cap, or a sign
+  raise), a compact yellow line under it shows that target and why: `LIMIT 38`, `LIMIT 29 HELD`,
+  `SIGN 52`, `CURVE 41`, `MAP 35` or `TARGET 44`. `LIMIT` and `SIGN` need a qualified Assist limit
+  behind that very target; a set-speed press shows nothing until the planner has caught up. The box
+  now stays up under small alerts (Speed Limit Assist prompts, speed below target, uncertain stop), as
+  a small column in the bottom left that keeps clear of the torque bar at full torque; mid and full
+  alerts take it off at once. Display only: no control, planner, event or sound change.
 - Show the promoted build number (`Build N`) on the comma four home screen and in Settings >
   Software on the `rivpilot` channel, with the version string and short commit kept below it in
   smaller text. Numbers come from an append-only release record written with each promotion;

@@ -112,11 +112,15 @@ A contained resolver/Assist fault also retains the previous target capped by the
 selection. It requires fresh qualification before map authority returns. A sustained
 loss produces one four-second notification and an optional single chime per episode.
 The comma-four HUD keeps the set-speed box up while Assist applies. The big number is
-always your own selection; when the planner's effective target is at least 1 mph away from
-it, a line under the box shows that target (`LIMIT 29`, `LIMIT 29 HELD` through grace or
-retention). A zero or invalid target shows no line. The display uses the planner's
+always your own selection; while openpilot longitudinal control is active
+(`selfdriveState.active` and `carControl.longActive` without an override) and the planner's
+effective target is at least 1 mph away from it, a line under the box shows that target
+(`LIMIT 29`, `LIMIT 29 HELD` through grace or retention). `LIMIT` needs a qualified Assist
+limit (`effectiveTargetValid`, a real `appliedLimit`) whose `vTarget` is that target; any other
+Assist or cruise target reads `TARGET`. A zero or invalid target, an ACC cancel, or a planner
+frame from before your last set-speed change shows no line. The display uses the planner's
 published data (`finalLimiter.baseTarget` and `baseSource`, with Assist's `stale` and
-`signConfirmed`), not a new candidate.
+`signConfirmed`, and Assist's own target when the final limiter is absent), not a new candidate.
 
 Lower signs are anticipated using stopping distance to the offset target, plus the
 two-second qualification distance, including when the current sign is unknown and
