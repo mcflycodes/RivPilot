@@ -97,9 +97,12 @@ UPSTREAM_DIRS = [
   "openpilot/sunnypilot/selfdrive/controls/lib/tests",
   "openpilot/selfdrive/controls/tests",
 ]
-# Run this lightweight source-level check without collecting the other modeld tests.
+# Run these lightweight modeld_v2 modules (no model, no GPU runtime) without collecting the other modeld tests.
 UPSTREAM_FILES = [
   "openpilot/sunnypilot/modeld_v2/tests/test_action_curvature_floor.py",
+  "openpilot/sunnypilot/modeld_v2/tests/test_lead_parse_layout.py",
+  "openpilot/sunnypilot/modeld_v2/tests/test_parse_model_outputs.py",
+  "openpilot/sunnypilot/modeld_v2/tests/test_recurrent_state_buffers.py",
 ]
 NEEDS_SCONS = {
   "openpilot/selfdrive/controls/tests/test_following_distance.py": "acados MPC solver (scons)",
