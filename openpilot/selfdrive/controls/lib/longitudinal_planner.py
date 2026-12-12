@@ -372,8 +372,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self._update_model_controls_speed(sm, v_ego, reset_state)
 
     if reset_state or not self.model_controls_speed or self.combined_speed.enabled:
-      self.speed_recovering = False
+      self.speed_recovering = self.speed_recovery_tapering = False
     if reset_state:
+      self.speed_recovery_saturated = False
+      self.speed_recovery_target = None
       self.model_switch_blending = False
       self.combined_recovering = self.combined_entry_easing = False
       self.v_desired_filter.x = v_ego
