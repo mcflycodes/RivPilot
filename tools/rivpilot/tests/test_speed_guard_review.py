@@ -77,7 +77,7 @@ def test_curve_braking_survives_model_handback(monkeypatch):
 
 @pytest.mark.parametrize('event', ['speedBelowTarget', 'uncertainStop'])
 @pytest.mark.parametrize('preempt_before_first', [False, True])
-def test_episode_chime_survives_alert_selection_without_replaying(preempt_before_first, event):
+def test_guard_stays_silent_after_takeover_warning(preempt_before_first, event):
   from types import SimpleNamespace
   from opendbc.car import structs
   from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
@@ -88,29 +88,29 @@ def test_episode_chime_survives_alert_selection_without_replaying(preempt_before
 
   sound = Soundd.__new__(Soundd)
   sound.current_alert = AudibleAlert.none
+  sound.enabled = False
   sound.current_sound_frame = 0
   sound.pending_stop = False
   sound.current_volume = 1.
-  sound.loaded_sounds = {AudibleAlert.prompt: np.ones(10), AudibleAlert.warningImmediateUser: np.ones(10)}
+  sound.loaded_sounds = {AudibleAlert.warningImmediateUser: np.ones(10)}
   manager = AlertManager()
   plan = custom.LongitudinalPlanSP.new_message()
   plan.speedGuard.episodes = 1
   plan.speedGuard.uncertainEpisodes = 1
   plan.speedGuard.alert = True
-  starts = 0
-  # Preempt either before delivery (longer than the old one-second window), or
-  # after delivery; then resume the SAME episode and finally start a new one.
+  # Exercise the guard before and after a higher-priority warning and across an episode change.
   for frame in range(400):
     if frame == 300:
       plan.speedGuard.episodes = 2
       plan.speedGuard.uncertainEpisodes = 2
-    plan.speedGuard.chime = frame < 100 or 300 <= frame < 400
+    plan.speedGuard.chime = frame < 100 or frame >= 300
     receiver = events.EventsSP()
     receiver.add(getattr(custom.OnroadEventSP.EventName, event))
     low = receiver.create_alerts([events.ET.WARNING], [structs.CarParams(), structs.CarState(),
                                                        {'longitudinalPlanSP': plan}, False, 0, None])
     manager.add_many(frame, low)
-    if (0 <= frame < 150 if preempt_before_first else 10 <= frame < 30):
+    warning_active = frame < 150 if preempt_before_first else 10 <= frame < 30
+    if warning_active:
       high = events.Alert('urgent', '', events.AlertStatus.critical, events.AlertSize.full,
                           events.Priority.HIGHEST, events.VisualAlert.none, AudibleAlert.warningImmediateUser, .01)
       high.alert_type, high.event_type = 'urgent/warning', events.ET.WARNING
@@ -121,11 +121,14 @@ def test_episode_chime_survives_alert_selection_without_replaying(preempt_before
       updated = {'selfdriveState': True}
     sm = SM(selfdriveState=SimpleNamespace(alertSound=SimpleNamespace(raw=selected.audible_alert), alertType=selected.alert_type))
     sound.get_audible_alert(sm)
-    if sound.current_alert == AudibleAlert.prompt and sound.current_sound_frame == 0:
-      starts += 1
-    if sound.current_alert != AudibleAlert.none:
-      sound.current_sound_frame = 10  # the audio callback finishes one playback
-  assert starts == 2  # once in each episode, including one initially preempted
+    if selected.alert_type == 'urgent/warning':
+      assert sound.current_alert == AudibleAlert.warningImmediateUser
+    else:
+      assert selected.alert_type.startswith(f'{event}/warning/')
+      assert selected.audible_alert == AudibleAlert.none
+    sound.get_sound_data(10)
+    if selected.alert_type != 'urgent/warning':
+      assert sound.current_alert == AudibleAlert.none
 
 
 @pytest.mark.parametrize('fault', ['none', 'unknown', 'stale', 'horizon', 'gps', 'radar', 'track', 'curve', 'brake', 'held', 'worker'])

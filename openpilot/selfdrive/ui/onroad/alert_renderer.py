@@ -22,6 +22,7 @@ ALERT_BORDER_RADIUS = 30
 ALERT_FONT_SMALL = 66
 ALERT_FONT_MEDIUM = 74
 ALERT_FONT_BIG = 88
+COMPACT_GUARD_ALERTS = ('speedBelowTarget', 'uncertainStop')
 
 ALERT_HEIGHTS = {
   AlertSize.small: 271,
@@ -157,7 +158,14 @@ class AlertRenderer(Widget):
 
   def _draw_text(self, rect: rl.Rectangle, alert: Alert) -> None:
     if alert.size == AlertSize.small:
-      self._draw_centered(alert.text1, rect, self.font_bold, ALERT_FONT_MEDIUM)
+      if alert.alert_type.split('/', 1)[0] in COMPACT_GUARD_ALERTS:
+        title_height = rect.height * 0.6
+        title_rect = rl.Rectangle(rect.x, rect.y, rect.width, title_height)
+        detail_rect = rl.Rectangle(rect.x, rect.y + title_height, rect.width, rect.height - title_height)
+        self._draw_centered(alert.text1, title_rect, self.font_bold, 42)
+        self._draw_centered(alert.text2, detail_rect, self.font_regular, 28)
+      else:
+        self._draw_centered(alert.text1, rect, self.font_bold, ALERT_FONT_MEDIUM)
 
     elif alert.size == AlertSize.mid:
       self._draw_centered(alert.text1, rect, self.font_bold, ALERT_FONT_BIG, center_y=False)

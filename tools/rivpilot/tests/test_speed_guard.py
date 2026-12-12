@@ -597,7 +597,7 @@ def test_final_limiter_and_guard_are_published_every_frame(monkeypatch):
     assert 'standstill' in [str(x) for x in guard.reasons] and 'hold' in [str(x) for x in guard.reasons]
 
 
-def test_speed_below_target_alert_is_delivered_with_one_chime(monkeypatch):
+def test_speed_below_target_alert_is_published_without_a_chime(monkeypatch):
   from openpilot.sunnypilot.selfdrive.selfdrived import events
   from opendbc.car import structs
   r = ClosedLoop(monkeypatch, arb.MapEvidence.UNKNOWN)
@@ -614,7 +614,7 @@ def test_speed_below_target_alert_is_delivered_with_one_chime(monkeypatch):
   md.velocity.x = [27.] * 33
   r.source['carState'].vEgo = 27.
   pm = Mock()
-  chimes, shown = 0, 0
+  shown = 0
   for frame in range(1, FRAMES_5S + 60):
     r.advance()
     r.p.publish_longitudinal_plan_sp(r.sm, pm)
@@ -628,13 +628,13 @@ def test_speed_below_target_alert_is_delivered_with_one_chime(monkeypatch):
       if alerts:
         shown += 1
         assert alerts[0].alert_text_1 == 'Speed below target' and alerts[0].alert_text_2 == 'Check road / take control'
-        chimes += alerts[0].audible_alert == events.AudibleAlert.prompt
-  assert shown == 59 and chimes == shown  # delivery is deduplicated by episode in Soundd, after selection
+        assert alerts[0].audible_alert == events.AudibleAlert.none
+  assert shown == 59
 
 
 @pytest.mark.parametrize("combined", [True, False])
 @pytest.mark.parametrize("developing", [True, False])
-def test_uncertain_stop_alert_is_delivered_with_episode_chime(monkeypatch, combined, developing):
+def test_uncertain_stop_alert_is_published_without_a_chime(monkeypatch, combined, developing):
   from openpilot.sunnypilot.selfdrive.selfdrived import events
   from opendbc.car import structs
   r = ClosedLoop(monkeypatch, arb.MapEvidence.UNKNOWN)
@@ -660,7 +660,7 @@ def test_uncertain_stop_alert_is_delivered_with_episode_chime(monkeypatch, combi
     receiver.add_from_msg(plan.events)
     args = [structs.CarParams(), r.source['carState'], {'longitudinalPlanSP': plan}, False, 0, None]
     alerts = [a for a in receiver.create_alerts([events.ET.WARNING], args) if a.alert_type.startswith('uncertainStop/')]
-    assert len(alerts) == 1 and alerts[0].audible_alert == events.AudibleAlert.prompt
+    assert len(alerts) == 1 and alerts[0].audible_alert == events.AudibleAlert.none
     assert '/episode/' in alerts[0].alert_type
   # a mapped control ahead corroborates the stop: not uncertain
   r.p.combined_speed.map.evidence = lambda now=None: road_evidence(arb.MapEvidence.CONTROL_AHEAD, '', r.t)

@@ -607,7 +607,7 @@ struct OnroadEventSP @0xda96579883444c35 {
     laneChangePausedTakeControl @40;
     laneChangeDataUnavailable @41;
     rivianLateralUnavailable @42;
-    speedBelowTarget @43;  # RivPilot no-silent-slowdown guard: persistent, one chime per episode (longitudinalPlanSP.speedGuard)
+    speedBelowTarget @43;  # RivPilot speed guard: persistent visual warning (longitudinalPlanSP.speedGuard)
     uncertainStop @44;     # RivPilot: the model is stopping on its own evidence, uncorroborated by the map or a lead
   }
 }

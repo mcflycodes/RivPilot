@@ -555,10 +555,9 @@ final selection; runs whenever openpilot controls the speed, in combined mode an
 - Recovery uses the existing handback easing and acceleration envelope. If it makes no progress
   for 5 s, the guard alerts. The alert stays until speed is within 1 mph of target, a reason
   explains the deficit for a full second, the driver acts, or longitudinal control ends.
-  Start and resolution are logged. Episode identity travels through alert selection to soundd:
-  preemption cannot consume an undelivered chime or restart one already delivered. The
-  `speedGuard.chime` first-second field is diagnostic; sound delivery uses the process
-  `sessionNonce` plus `episodes`, so restarting plannerd cannot reuse an already delivered sound token.
+  The alert is visual only. Start and resolution are logged. `speedGuard.chime` remains a
+  diagnostic field for the first second of an episode, and `sessionNonce` and `episodes`
+  identify guard episodes across planner restarts.
 - Bounded progress allowance: after engage or a base-target increase, frames in which the planner
   accelerates or the speed rises are excused for the time the cruise ramp needs (deficit over
   0.3 m/s², 5 to 30 s); frames without progress still count.

@@ -16,19 +16,27 @@ def alerts_for(name, guard=False):
   plan.speedGuard.episodes = plan.speedGuard.uncertainEpisodes = 1
   receiver = events.EventsSP() if guard else upstream.Events()
   receiver.add(getattr(custom.OnroadEventSP.EventName if guard else upstream.EventName, name))
-  result = receiver.create_alerts([events.ET.WARNING, events.ET.PERMANENT],
+  result = receiver.create_alerts([events.ET.WARNING, events.ET.PERMANENT, events.ET.USER_DISABLE],
                                   [structs.CarParams(), structs.CarState(), {'longitudinalPlanSP': plan}, False, 0, None])
   assert len(result) == 1
   return deepcopy(result[0])
 
 
-@pytest.mark.parametrize('name,priority', [('speedBelowTarget', events.Priority.LOW), ('uncertainStop', events.Priority.LOWER)])
-def test_guard_priorities_are_low_and_lower(name, priority):
-  assert alerts_for(name, guard=True).priority == priority
+@pytest.mark.parametrize('name,priority,text,detail,status,size', [
+  ('speedBelowTarget', events.Priority.LOW, 'Speed below target', 'Check road / take control',
+   events.AlertStatus.normal, events.AlertSize.small),
+  ('uncertainStop', events.Priority.LOW, 'Uncertain stop ahead', 'Model stopping, not on map',
+   events.AlertStatus.normal, events.AlertSize.small),
+], ids=['speedBelowTarget', 'uncertainStop'])
+def test_guard_warnings_are_small_normal_silent_and_low_priority(name, priority, text, detail, status, size):
+  alert = alerts_for(name, guard=True)
+  assert alert.audible_alert == events.AudibleAlert.none
+  assert alert.priority == priority
+  assert (alert.alert_text_1, alert.alert_text_2, alert.alert_status, alert.alert_size) == (text, detail, status, size)
 
 
 @pytest.mark.parametrize('safety', ['driverDistracted1', 'driverUnresponsive1', 'driverDistracted2', 'driverUnresponsive2',
-                                    'ldw', 'steerSaturated', 'laneChangeBlocked'])
+                                    'ldw', 'steerSaturated', 'laneChangeBlocked', 'fcw', 'buttonCancel'])
 @pytest.mark.parametrize('guard', ['speedBelowTarget', 'uncertainStop'])
 @pytest.mark.parametrize('first', ['guard', 'safety', 'same_guard_first', 'same_safety_first'])
 def test_guard_never_wins_or_ties_safety_selection(safety, guard, first):
