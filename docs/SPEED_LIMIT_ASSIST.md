@@ -111,9 +111,17 @@ not establish a fresh sign observation.
 A contained resolver/Assist fault also retains the previous target capped by the
 selection. It requires fresh qualification before map authority returns. A sustained
 loss produces one four-second notification and an optional single chime per episode.
-The comma-four HUD persistently shows the effective Assist target and qualified sign;
-HELD and STALE remain visible throughout grace or retention. With no qualified sign,
-it shows NO LIMIT. A zero or invalid target hides the target box. The display uses the planner's qualified data, not a new candidate.
+The comma-four HUD keeps the set-speed box up while Assist applies. The big number is
+always your own selection; while openpilot longitudinal control is active
+(`carState.cruiseState.enabled`, `selfdriveState.active` and `carControl.longActive` without an
+override) and the planner's effective target is at least 1 mph away from it, a line under the
+box shows that target
+(`LIMIT 29`, `LIMIT 29 HELD` through grace or retention). `LIMIT` needs a qualified Assist
+limit (`effectiveTargetValid`, a real `appliedLimit`) whose `vTarget` is that target; any other
+Assist or cruise target reads `TARGET`. A zero or invalid target, an ACC cancel, or a planner
+frame from before your last set-speed change shows no line. The display uses the planner's
+published data (`finalLimiter.baseTarget` and `baseSource`, with Assist's `stale` and
+`signConfirmed`, and Assist's own target when the final limiter is absent), not a new candidate.
 
 Lower signs are anticipated using stopping distance to the offset target, plus the
 two-second qualification distance, including when the current sign is unknown and
@@ -360,14 +368,11 @@ off and with any driving model: the raised target is the cruise candidate's spee
 the model, the lead MPC, combined-speed braking, stops, curve and forced-slowdown
 constraints can only lower the acceleration, never the other way round.
 
-On the comma four the set-speed box shows the effective Assist target whenever Assist
-applies (`TARGET`, or `HELD` through a data loss); while an agreement holds it reads
-`SIGN` and the number in the box is the adopted **limit** (`assist.appliedLimit`), up or
-down from your selection, while `assist.vTarget` stays the planner's offset-inclusive
-target. `longitudinalPlanSP.speedLimit.assist.signConfirmed` (`@10`) records the
-agreement and `signConfirmedRaise` (`@11`) that the effective set speed is above the
-selection. The HUD's Assist label reads `LIMIT N RAISED` while the target is above your
-selection. The shadow observer keeps the build-4 contract and never models the raise. A contained
+On the comma four the set-speed box keeps your selection as its number; while an agreement
+holds, the target line under it reads `SIGN` and the planner's offset-inclusive target
+(`SIGN 75` with a 60 selection and an agreed 65 limit), up or down from your selection.
+`longitudinalPlanSP.speedLimit.assist.signConfirmed` (`@10`) records the agreement and
+`signConfirmedRaise` (`@11`) that the effective set speed is above the selection. The shadow observer keeps the build-4 contract and never models the raise. A contained
 failure in the raise logic drops the raise and keeps the build-4 target.
 
 Change the setting while parked: in the comma four **Driving** settings, in the tici

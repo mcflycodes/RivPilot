@@ -25,35 +25,51 @@ REFUSED_LABEL = "NO MAP"
 UNKNOWN_MAP_LABEL = "MAP ?"
 
 
+# Each reader is self-contained (tests run them from the source one at a time). A partial, field-limited or older planner
+# message gives no decision rather than an exception: the HUD reads these every frame and must never raise onroad.
+
 def model_has_speed(sm, received: bool, engaged: bool) -> bool:
   """The planner's published decision: combined speed control is on and the model's request is in this frame."""
   if not received or not engaged:
     return False
-  combined = sm['longitudinalPlanSP'].combinedSpeed
-  return bool(combined.enabled and combined.modelControls)
+  try:
+    combined = sm['longitudinalPlanSP'].combinedSpeed
+    return bool(combined.enabled and combined.modelControls)
+  except Exception:
+    return False
 
 
 def model_refused(sm, received: bool, engaged: bool) -> bool:
   """The planner's published decision: the model asked to slow or stop and the map gate refused it."""
   if not received or not engaged:
     return False
-  combined = sm['longitudinalPlanSP'].combinedSpeed
-  return bool(combined.enabled and combined.suppressed)
+  try:
+    combined = sm['longitudinalPlanSP'].combinedSpeed
+    return bool(combined.enabled and combined.suppressed)
+  except Exception:
+    return False
+
 
 def model_map_warning(sm, received: bool, engaged: bool) -> bool:
   """Strict model stop without map confirmation; ordinary slowdowns are not map warnings."""
   if not received or not engaged:
     return False
-  combined = sm['longitudinalPlanSP'].combinedSpeed
-  return bool(combined.enabled and combined.modelControls and combined.reason == 'unmappedStop')
+  try:
+    combined = sm['longitudinalPlanSP'].combinedSpeed
+    return bool(combined.enabled and combined.modelControls and combined.reason == 'unmappedStop')
+  except Exception:
+    return False
 
 
 def model_map_unknown(sm, received: bool, engaged: bool) -> bool:
   """Show missing/expired/uncovered map evidence even without a model stop request."""
   if not received or not engaged:
     return False
-  combined = sm['longitudinalPlanSP'].combinedSpeed
-  return bool(combined.enabled and combined.mapEvidence == 'unknown')
+  try:
+    combined = sm['longitudinalPlanSP'].combinedSpeed
+    return bool(combined.enabled and combined.mapEvidence == 'unknown')
+  except Exception:
+    return False
 
 
 # a tap is ignored below these, so switching the model out can never set the car off from a stop

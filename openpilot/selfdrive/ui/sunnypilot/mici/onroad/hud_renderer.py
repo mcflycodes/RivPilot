@@ -8,7 +8,7 @@ import raylib_nb as rl
 from openpilot.selfdrive.ui.sunnypilot.onroad.camera_limit import draw_camera_limit
 
 from opendbc.car.rivian.values import RivianFlags
-from openpilot.common.constants import CV
+from openpilot.selfdrive.ui.sunnypilot.onroad.set_speed_target import SelectionTracker, long_control_active, target_line
 from openpilot.selfdrive.ui.sunnypilot.onroad.sla_target import sla_target_display
 from openpilot.common.params import Params
 from openpilot.selfdrive.ui.mici.onroad.hud_renderer import HudRenderer
@@ -44,6 +44,7 @@ class HudRendererSP(HudRenderer):
     self._max_tap_armed = False
     self._max_was_showing = False
     self._hud_tap_consumed = False
+    self._selection = SelectionTracker()
 
   def _update_state(self) -> None:
     super()._update_state()
@@ -70,17 +71,30 @@ class HudRendererSP(HudRenderer):
       self.set_speed_tint = MODEL_ACTIVE_COLOR
       self._set_speed_changed_time = rl.get_time()
 
-    # Show the effective Assist ceiling and its qualified sign for as long as it applies.
-    display = sla_target_display(ui_state.sm, received, self._engaged, ui_state.is_metric)
-    self._sla_limit_label = None
-    if display is not None:
-      target, self._sla_limit_label, stale, confirmed_limit = display
-      # SIGN: the sign-confirmed map limit is the adopted set speed (the target stays limit plus offset)
-      self.set_speed = (confirmed_limit if confirmed_limit > 0. else target) * CV.MS_TO_KPH
-      self.is_cruise_set = True
-      if self.set_speed_label is None:
-        self.set_speed_label = "HELD" if stale else ("SIGN" if confirmed_limit > 0. else "TARGET")
-      self._set_speed_changed_time = rl.get_time() - 0.001
+    # The big number stays the driver's own selection (the base reads carState.vCruiseCluster). The planner's effective
+    # target goes on its own line when it is at least 1 mph off (an Assist, curve, map or held cap, or a sign raise),
+    # and the box stays up for as long as that, or an Assist ceiling, applies.
+    # Only while openpilot is actually commanding longitudinal (not preEnabled, not after an ACC cancel), and never from a
+    # planner frame older than the last selection change. The UI must never raise onroad: any failure shows no line.
+    try:
+      sm = ui_state.sm
+      log_ns = getattr(sm, 'logMonoTime', None) or {}
+      self._selection.update(self.set_speed, log_ns.get('carState', 0))
+      line = target_line(sm, received, long_control_active(sm, ui_state.received_since_started("carState"),
+                                                           ui_state.received_since_started("carControl"),
+                                                           ui_state.received_since_started("selfdriveState")),
+                         self.set_speed, ui_state.is_metric, self._selection.settled(log_ns.get('longitudinalPlanSP', 0)))
+    except Exception:
+      line = None
+    self.set_speed_target = line
+    try:
+      assist_applies = sla_target_display(ui_state.sm, received, self._engaged, ui_state.is_metric) is not None
+    except Exception:
+      assist_applies = False
+    # holds the box up without touching the set-speed-changed time, which only a real selection change (or a tap) moves:
+    # the MAX-box tap waits half a second after that, and a held box must still switch on a tap
+    if line is not None or assist_applies:
+      self._set_speed_held_time = rl.get_time()
 
     sp_engaged = ui_state.engaged
     if sp_engaged != self._sp_engaged:
@@ -92,10 +106,6 @@ class HudRendererSP(HudRenderer):
     if self._can_draw_top_icons:
       draw_camera_limit(ui_state.sm, ui_state.received_since_started("carStateSP"), ui_state.is_metric,
                         self._font_semi_bold, rect.x + 205, rect.y + 145)
-    label = getattr(self, "_sla_limit_label", None)
-    if label and self._can_draw_top_icons:
-      rl.draw_text_ex(self._font_semi_bold, label, rl.Vector2(rect.x + 20, rect.y + 150),
-                      22, 0, rl.Color(255, 255, 255, 230))
     self.blind_spot_indicators.render(rect)
     self.lane_centering_indicator.render(rect)
 

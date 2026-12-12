@@ -1105,11 +1105,22 @@ def test_a_qualified_non_map_source_limit_never_confirms(rig):
 def mici_update_state(rig, assist):
   """Run the comma four HUD's production _update_state over a stub renderer with raylib and the widgets stubbed out."""
   from .test_pr50_review_r1 import method
+  from openpilot.selfdrive.ui.sunnypilot.onroad.set_speed_target import SelectionTracker, long_control_active, target_line
   from openpilot.selfdrive.ui.sunnypilot.onroad.sla_target import sla_target_display
-  rig.sm['longitudinalPlanSP'] = SimpleNamespace(speedLimit=SimpleNamespace(assist=assist))
+  # the final-limiter explanation as the full planner publishes it: the effective base target and the cap that set it
+  rig.sm['longitudinalPlanSP'] = SimpleNamespace(speedLimit=SimpleNamespace(assist=assist), finalLimiter=SimpleNamespace(
+    baseTarget=float(rig.planner.output_v_target), baseSource=int(rig.planner.source)))
   rig.sm.alive['longitudinalPlanSP'] = rig.sm.valid['longitudinalPlanSP'] = True
+  # openpilot longitudinal actively commanding; the planner frame logged well after the selection last changed
+  rig.sm['selfdriveState'] = SimpleNamespace(active=True)
+  rig.sm['carControl'].longActive = True
+  rig.sm['carState'].cruiseState = SimpleNamespace(enabled=True)
+  for service in ('carState', 'selfdriveState', 'carControl'):
+    rig.sm.alive[service] = rig.sm.valid[service] = True
+  rig.sm.logMonoTime = {'carState': 10**9, 'longitudinalPlanSP': 2 * 10**9}
   ui_state = SimpleNamespace(sm=rig.sm, is_metric=False, received_since_started=lambda _s: True, engaged=True)
-  namespace = {'rl': SimpleNamespace(get_time=lambda: 1.), 'ui_state': ui_state, 'CV': CV, 'sla_target_display': sla_target_display,
+  namespace = {'rl': SimpleNamespace(get_time=lambda: 1.), 'ui_state': ui_state, 'target_line': target_line, 'sla_target_display': sla_target_display,
+               'long_control_active': long_control_active,
                'lateral_mode': SimpleNamespace(update=lambda: None, wheel_tint=None), 'MODEL_OFF_COLOR': 'off', 'REFUSED_COLOR': 'red',
                'REFUSED_LABEL': 'NO MAP', 'MODEL_ACTIVE_COLOR': 'amber', 'UNKNOWN_MAP_LABEL': 'MAP?',
                'model_map_warning': lambda *a: False, 'model_map_unknown': lambda *a: False, 'model_has_speed': lambda *a: False,
@@ -1120,29 +1131,37 @@ def mici_update_state(rig, assist):
       pass
   namespace['super'] = lambda: Base()
   update = method('openpilot/selfdrive/ui/sunnypilot/mici/onroad/hud_renderer.py', 'HudRendererSP', '_update_state', namespace)
-  renderer = SimpleNamespace(set_speed=0., is_cruise_set=False, set_speed_label=None, _engaged=True, _sla_limit_label=None,
+  # the base read the driver's selection from carState.vCruiseCluster, in km/h
+  renderer = SimpleNamespace(set_speed=rig.set_speed * MPH * CV.MS_TO_KPH, is_cruise_set=True, set_speed_label=None, _engaged=True,
+                             set_speed_target=None, _set_speed_changed_time=0., _set_speed_held_time=float('-inf'), _selection=SelectionTracker(),
                              blind_spot_indicators=SimpleNamespace(update=lambda: None), lane_centering_indicator=SimpleNamespace(update=lambda: None),
                              model_speed_button=SimpleNamespace(refresh=lambda: None, visible=lambda: False, model_on=False), _sp_engaged=True)
   update(renderer)
   return renderer
 
 
-def test_mici_set_speed_box_shows_the_adopted_limit(rig):
-  """B4: while a confirmation holds the comma four's set-speed number is the limit (SIGN); otherwise the Assist target."""
+def test_mici_set_speed_box_keeps_the_selection_and_shows_the_target(rig):
+  """The comma four's big set-speed number is always the driver's selection; the planner's target goes on its own line."""
   raise_now(rig)
   assist = published(rig)
   renderer = mici_update_state(rig, assist)
-  assert renderer.set_speed == pytest.approx(65 * MPH * CV.MS_TO_KPH) and renderer.set_speed_label == 'SIGN' and renderer.is_cruise_set
-  assert renderer._sla_limit_label == 'LIMIT 65 RAISED'
+  assert renderer.set_speed == pytest.approx(60 * MPH * CV.MS_TO_KPH) and renderer.set_speed_label is None and renderer.is_cruise_set
+  assert renderer.set_speed_target.text == 'SIGN 75'  # the confirmed limit plus offset, above the selection
+  assert renderer._set_speed_held_time == 1.  # the box stays up while the target differs
+  assert renderer._set_speed_changed_time == 0.  # without touching the set-speed-changed time (the MAX-box tap waits on it)
   assert assist.vTarget / MPH == pytest.approx(RAISED)  # the planner's target stays offset-inclusive
   rig.set_speed = 80
   camera(rig, 0)
   rig.drive(DT_MDL, 70)
-  renderer = mici_update_state(rig, published(rig))  # adopted below the selection: the box still reads the limit, no RAISED
-  assert renderer.set_speed == pytest.approx(65 * MPH * CV.MS_TO_KPH) and renderer.set_speed_label == 'SIGN'
-  assert renderer._sla_limit_label == 'LIMIT 65'
-  camera(rig, 75)  # a different reading: no confirmation, the box is the Assist target again
+  renderer = mici_update_state(rig, published(rig))  # adopted below the selection: the box reads 80, the sign caps at 75
+  assert renderer.set_speed == pytest.approx(80 * MPH * CV.MS_TO_KPH) and renderer.set_speed_label is None
+  assert renderer.set_speed_target.text == 'SIGN 75'
+  camera(rig, 75)  # a different reading: no confirmation, the Assist target still caps the selection
   rig.drive(DT_MDL, 70)
   renderer = mici_update_state(rig, published(rig))
-  assert renderer.set_speed == pytest.approx(RAISED * MPH * CV.MS_TO_KPH) and renderer.set_speed_label == 'TARGET'
-  assert renderer._sla_limit_label == 'LIMIT 65'
+  assert renderer.set_speed == pytest.approx(80 * MPH * CV.MS_TO_KPH) and renderer.set_speed_label is None
+  assert renderer.set_speed_target.text == 'LIMIT 75'
+  assert rig.planner.output_v_target == pytest.approx(RAISED * MPH)
+  rig.set_speed = 75  # the driver selects what the planner is aiming for: one number, no second line
+  rig.drive(DT_MDL, 70)
+  assert mici_update_state(rig, published(rig)).set_speed_target is None

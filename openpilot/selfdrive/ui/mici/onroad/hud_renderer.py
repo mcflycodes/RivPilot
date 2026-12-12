@@ -6,6 +6,8 @@ from openpilot.selfdrive.ui.mici.onroad import DIMMED_ICON_ALPHA, glow_highlight
 from openpilot.selfdrive.ui.mici.onroad.status import StatusFade, lerp_color
 from openpilot.selfdrive.ui.mici.onroad.torque_bar import TorqueBar
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus, ChestnutState
+from openpilot.selfdrive.ui.sunnypilot.onroad.set_speed_target import (Box, SetSpeedFade, SetSpeedLayout, TargetLine, compact_boxes,
+                                                                       fit_text, set_speed_layout, torque_bar_envelope)
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.text_measure import measure_text_cached
@@ -23,6 +25,13 @@ WHEEL_SIZE = 52
 WHEEL_WHITE = rl.Color(255, 255, 255, 255)
 WHEEL_GREEN = rl.Color(0, 255, 64, 255)
 WHEEL_ORANGE = rl.Color(255, 115, 0, 255)
+# the planner's effective target, on its own line under the set speed: yellow on a dark pill, unlike the white camera sign
+TARGET_COLOR = rl.Color(255, 214, 10, 255)
+TARGET_PILL_COLOR = rl.Color(0, 0, 0, 170)
+TARGET_PAD_X = 8
+TARGET_PILL_HEIGHT = 28
+COMPACT_PAD = 4
+COMPACT_MIN_FONT = 11
 
 
 @dataclass(frozen=True)
@@ -31,6 +40,9 @@ class FontSizes:
   speed_unit: int = 66
   max_speed: int = 36
   set_speed: int = 112
+  set_speed_compact: int = 44
+  compact_line: int = 16
+  target: int = 22
 
 
 @dataclass(frozen=True)
@@ -50,7 +62,8 @@ class HudRenderer(Widget):
     self.is_cruise_set: bool = False
     self.is_cruise_available: bool = True
     self.set_speed: float = SET_SPEED_NA
-    self._set_speed_changed_time: float = 0
+    self._set_speed_changed_time: float = 0  # the driver's last real set-speed change (the MAX-box tap waits on it)
+    self._set_speed_held_time: float = float('-inf')  # last frame something (a target line, an Assist cap) held the box up
     self.speed: float = 0.0
     self.v_ego_cluster_seen: bool = False
     self._engaged: bool = False
@@ -79,8 +92,11 @@ class HudRenderer(Widget):
     self._wheel_hit_rect: rl.Rectangle | None = None  # padded tap target, set while drawing the wheel
     self.set_speed_tint: rl.Color | None = None  # optional RGB tint for the set speed number
     self.set_speed_label: str | None = None  # optional text in place of MAX under the set speed
+    self.set_speed_target: TargetLine | None = None  # optional line under the box: the planner's effective target, when it differs
+    self._set_speed_layout = SetSpeedLayout.FULL
 
     self._set_speed_alpha_filter = FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps)
+    self._set_speed_fade = SetSpeedFade(self._set_speed_alpha_filter)
     self._set_speed_alpha = 0.0
     self._chestnut_alpha_filter = FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps)
 
@@ -104,6 +120,10 @@ class HudRenderer(Widget):
   def set_can_draw_top_icons(self, can_draw_top_icons: bool):
     """Set whether to draw the top part of the HUD."""
     self._can_draw_top_icons = can_draw_top_icons
+
+  def set_alert_size(self, alert_size: int | None) -> None:
+    """The size of the alert on screen, or None: the set speed stays up, compact, under a small one."""
+    self._set_speed_layout = set_speed_layout(alert_size)
 
   def drawing_top_icons(self) -> bool:
     # whether we're drawing any top icons currently
@@ -204,9 +224,15 @@ class HudRenderer(Widget):
 
   def _draw_set_speed(self, rect: rl.Rectangle) -> None:
     """Draw the MAX speed indicator box."""
-    alpha = self._set_speed_alpha_filter.update(0 < rl.get_time() - self._set_speed_changed_time < SET_SPEED_PERSISTENCE and self._can_draw_top_icons)
+    # a mid or full alert takes the box off at once; a change of layout fades it in again rather than moving it on screen
+    now = rl.get_time()
+    showing = 0 < now - self._set_speed_changed_time < SET_SPEED_PERSISTENCE or now - self._set_speed_held_time < SET_SPEED_PERSISTENCE
+    alpha = self._set_speed_fade.update(showing, self._set_speed_layout)
     alpha = self._set_speed_alpha = alpha * (1 - self._status.weight(UIStatus.DISENGAGED))
     if alpha < 1e-2:
+      return
+    if self._set_speed_layout is SetSpeedLayout.COMPACT:
+      self._draw_set_speed_compact(rect, alpha)
       return
 
     x = rect.x
@@ -217,16 +243,7 @@ class HudRenderer(Widget):
     rl.draw_circle_gradient(rl.Vector2(x + circle_radius, y + circle_radius), circle_radius,
                             rl.Color(0, 0, 0, int(255 / 2 * alpha)), rl.BLANK)
 
-    # rl.WHITE is a plain tuple, not a Color, so the default is spelled out
-    r, g, b = (self.set_speed_tint.r, self.set_speed_tint.g, self.set_speed_tint.b) if self.set_speed_tint is not None else (255, 255, 255)
-    set_speed_color = rl.Color(r, g, b, int(255 * 0.9 * alpha))
-    max_color = rl.Color(255, 255, 255, int(255 * 0.9 * alpha))
-
-    set_speed = self.set_speed
-    if self.is_cruise_set and not ui_state.is_metric:
-      set_speed *= KM_TO_MILE
-
-    set_speed_text = CRUISE_DISABLED_CHAR if not self.is_cruise_set else str(round(set_speed))
+    set_speed_text, set_speed_color, max_color = self._set_speed_text_and_colors(alpha)
     rl.draw_text_ex(
       self._font_display,
       set_speed_text,
@@ -245,6 +262,59 @@ class HudRenderer(Widget):
       0,
       max_color,
     )
+    self._draw_target(x + 17, y + 150, alpha)
+
+  def _set_speed_text_and_colors(self, alpha: float) -> tuple[str, rl.Color, rl.Color]:
+    # rl.WHITE is a plain tuple, not a Color, so the default is spelled out
+    r, g, b = (self.set_speed_tint.r, self.set_speed_tint.g, self.set_speed_tint.b) if self.set_speed_tint is not None else (255, 255, 255)
+    set_speed = self.set_speed * (KM_TO_MILE if self.is_cruise_set and not ui_state.is_metric else 1)
+    text = CRUISE_DISABLED_CHAR if not self.is_cruise_set else str(round(set_speed))
+    return text, rl.Color(r, g, b, int(255 * 0.9 * alpha)), rl.Color(255, 255, 255, int(255 * 0.9 * alpha))
+
+  def _draw_set_speed_compact(self, rect: rl.Rectangle, alpha: float) -> None:
+    """Below a small alert's text: a column in the bottom left, left of the torque bar at its largest. The set speed,
+    then the target pill (kind over value) or the MAX label, each shrunk to fit the column."""
+    text, set_speed_color, max_color = self._set_speed_text_and_colors(alpha)
+    view = Box(rect.x, rect.y, rect.width, rect.height)
+    number, below = compact_boxes(view, torque_bar_envelope(view))
+    if number.w <= 0:
+      return
+    text, size = self._fit(self._font_display, text, FONT_SIZES.set_speed_compact, number.w)
+    rl.draw_text_ex(self._font_display, text, rl.Vector2(number.x, number.y), size, 0, set_speed_color)
+
+    target = self.set_speed_target
+    if target is None:
+      label = self.set_speed_label if self.set_speed_label is not None else tr("MAX")
+      label, size = self._fit(self._font_semi_bold, label, FONT_SIZES.compact_line, below.w)
+      rl.draw_text_ex(self._font_semi_bold, label, rl.Vector2(number.x, below.y), size, 0, max_color)
+      return
+    inner = below.w - 2 * COMPACT_PAD
+    size = min(self._fit(self._font_semi_bold, line, FONT_SIZES.compact_line, inner)[1] for line in (target.kind, target.value_text))
+    lines = [self._fit(self._font_semi_bold, line, size, inner)[0] for line in (target.kind, target.value_text)]
+    pill = rl.Color(TARGET_PILL_COLOR.r, TARGET_PILL_COLOR.g, TARGET_PILL_COLOR.b, int(TARGET_PILL_COLOR.a * alpha))
+    rl.draw_rectangle_rounded(rl.Rectangle(below.x, below.y, below.w, below.h), 0.3, 8, pill)
+    color = rl.Color(TARGET_COLOR.r, TARGET_COLOR.g, TARGET_COLOR.b, int(255 * alpha))
+    line_h = below.h / 2
+    for i, line in enumerate(lines):
+      line_size = measure_text_cached(self._font_semi_bold, line, size)
+      rl.draw_text_ex(self._font_semi_bold, line, rl.Vector2(below.x + COMPACT_PAD, below.y + i * line_h + (line_h - line_size.y) / 2),
+                      size, 0, color)
+
+  @staticmethod
+  def _fit(font: rl.Font, text: str, size: int, width: float) -> tuple[str, int]:
+    # shrink to fit, and at the smallest size cut the text short, so nothing ever leaves the column
+    return fit_text(lambda t, s: measure_text_cached(font, t, s).x, text, size, COMPACT_MIN_FONT, width)
+
+  def _draw_target(self, x: float, y: float, alpha: float) -> None:
+    if self.set_speed_target is None:
+      return
+    text = self.set_speed_target.text
+    size = measure_text_cached(self._font_semi_bold, text, FONT_SIZES.target)
+    pill = rl.Color(TARGET_PILL_COLOR.r, TARGET_PILL_COLOR.g, TARGET_PILL_COLOR.b, int(TARGET_PILL_COLOR.a * alpha))
+    rl.draw_rectangle_rounded(rl.Rectangle(x, y, size.x + 2 * TARGET_PAD_X, TARGET_PILL_HEIGHT), 0.5, 8, pill)
+    color = rl.Color(TARGET_COLOR.r, TARGET_COLOR.g, TARGET_COLOR.b, int(255 * alpha))
+    rl.draw_text_ex(self._font_semi_bold, text, rl.Vector2(x + TARGET_PAD_X, y + (TARGET_PILL_HEIGHT - size.y) / 2),
+                    FONT_SIZES.target, 0, color)
 
   def _draw_current_speed(self, rect: rl.Rectangle) -> None:
     """Draw the current vehicle speed and unit."""
