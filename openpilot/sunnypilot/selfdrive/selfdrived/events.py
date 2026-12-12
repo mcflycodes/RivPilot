@@ -1,0 +1,421 @@
+"""
+Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
+
+This file is part of sunnypilot and is licensed under the MIT License.
+See the LICENSE.md file in the root directory for more details.
+"""
+import openpilot.cereal.messaging as messaging
+from openpilot.cereal import log, custom
+from opendbc.car.structs import car
+from openpilot.common.constants import CV
+from openpilot.common.params import Params
+from openpilot.sunnypilot.selfdrive.selfdrived.events_base import EventsBase, Priority, ET, Alert, \
+  NoEntryAlert, EmptyAlert, ImmediateDisableAlert, EngagementAlert, AlertCallbackType, wrong_car_mode_alert
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import PCM_LONG_REQUIRED_MAX_SET_SPEED, CONFIRM_SPEED_THRESHOLD
+from openpilot.common.hardware import HARDWARE
+
+AlertSize = log.SelfdriveState.AlertSize
+AlertStatus = log.SelfdriveState.AlertStatus
+VisualAlert = car.CarControl.HUDControl.VisualAlert
+AudibleAlert = car.CarControl.HUDControl.AudibleAlert
+AudibleAlertSP = custom.SelfdriveStateSP.AudibleAlert
+EventNameSP = custom.OnroadEventSP.EventName
+
+
+# get event name from enum
+EVENT_NAME_SP = {v: k for k, v in EventNameSP.schema.enumerants.items()}
+
+IS_MICI = HARDWARE.get_device_type() == 'mici'
+PARAMS = Params()
+
+
+def speed_limit_adjust_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  speedLimit = sm['longitudinalPlanSP'].speedLimit.resolver.speedLimit
+  speed = round(speedLimit * (CV.MS_TO_KPH if metric else CV.MS_TO_MPH))
+  message = f'Adjusting to {speed} {"km/h" if metric else "mph"} speed limit'
+  return Alert(
+    message,
+    "",
+    AlertStatus.normal, AlertSize.small,
+    Priority.LOW, VisualAlert.none, AudibleAlert.none, 4.)
+
+
+def speed_limit_data_lost_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  target = sm['longitudinalPlanSP'].speedLimit.assist.heldTarget
+  speed = round(target * (CV.MS_TO_KPH if metric else CV.MS_TO_MPH))
+  chime = PARAMS.get("SpeedLimitAssistLossChime", return_default=True)
+  return Alert(
+    f'Speed limit data lost, holding {speed} {"km/h" if metric else "mph"}',
+    "", AlertStatus.normal, AlertSize.small, Priority.LOWER, VisualAlert.none,
+    AudibleAlertSP.promptSingleLow if chime else AudibleAlert.none, 4.)
+
+
+def speed_below_target_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  # Carry episode identity through alert selection to soundd. A preempted alert
+  # remains eligible; an already delivered episode cannot replay on resumption.
+  alert = Alert(
+    "Speed below target",
+    "Check road / take control",
+    AlertStatus.userPrompt, AlertSize.mid,
+    Priority.LOW, VisualAlert.none, AudibleAlert.prompt, .2)  # guard order is LOW > LOWER; equal-priority safety alerts win
+  guard = sm['longitudinalPlanSP'].speedGuard
+  alert.sound_episode = f'{guard.sessionNonce}:{guard.episodes}'
+  return alert
+
+
+def uncertain_stop_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  alert = Alert(
+    "Uncertain stop ahead",
+    "Model stopping, not on map",
+    AlertStatus.normal, AlertSize.small,
+    Priority.LOWER, VisualAlert.none, AudibleAlert.prompt, .2)
+  guard = sm['longitudinalPlanSP'].speedGuard
+  alert.sound_episode = f'{guard.sessionNonce}:{guard.uncertainEpisodes}'
+  return alert
+
+
+def speed_limit_pre_active_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  speed_conv = CV.MS_TO_KPH if metric else CV.MS_TO_MPH
+  v_cruise_cluster = CS.vCruiseCluster
+  set_speed = sm['controlsState'].deprecated.vCruise if v_cruise_cluster == 0.0 else v_cruise_cluster
+  set_speed_conv = round(set_speed * speed_conv)
+
+  speed_limit_final_last = sm['longitudinalPlanSP'].speedLimit.resolver.speedLimitFinalLast
+  speed_limit_final_last_conv = round(speed_limit_final_last * speed_conv)
+  alert_1_str = ""
+  alert_size = AlertSize.small
+
+  if CP.openpilotLongitudinalControl and CP.pcmCruise:
+    # PCM long
+    cst_low, cst_high = PCM_LONG_REQUIRED_MAX_SET_SPEED[metric]
+    pcm_long_required_max = cst_low if speed_limit_final_last_conv < CONFIRM_SPEED_THRESHOLD[metric] else cst_high
+    pcm_long_required_max_set_speed_conv = round(pcm_long_required_max * speed_conv)
+    speed_unit = "km/h" if metric else "mph"
+
+    alert_1_str = f"Speed Limit Assist: set to {pcm_long_required_max_set_speed_conv} {speed_unit} to engage"
+  else:
+    if IS_MICI:
+      if set_speed_conv < speed_limit_final_last_conv:
+        alert_1_str = "Press + to confirm speed limit"
+      elif set_speed_conv > speed_limit_final_last_conv:
+        alert_1_str = "Press - to confirm speed limit"
+    else:
+      alert_size = AlertSize.none
+
+  return Alert(
+    alert_1_str,
+    "",
+    AlertStatus.normal, alert_size,
+    Priority.LOWER, VisualAlert.none, AudibleAlert.none, .1)
+
+
+class EventsSP(EventsBase):
+  def __init__(self):
+    super().__init__()
+    self.event_counters = dict.fromkeys(EVENTS_SP.keys(), 0)
+
+  def get_events_mapping(self) -> dict[int, dict[str, Alert | AlertCallbackType]]:
+    return EVENTS_SP
+
+  def get_event_name(self, event: int):
+    return EVENT_NAME_SP[event]
+
+  def get_event_msg_type(self):
+    return custom.OnroadEventSP.Event
+
+
+EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
+  EventNameSP.rivianLateralUnavailable: {
+    ET.NO_ENTRY: NoEntryAlert("Tap stalk up to enable steering"),
+  },
+  EventNameSP.laneChangeDataUnavailable: {
+    ET.WARNING: Alert("Lane change blocked", "Blind-spot data unavailable",
+                      AlertStatus.userPrompt, AlertSize.mid, Priority.MID,
+                      VisualAlert.steerRequired, AudibleAlert.prompt, 1.),
+  },
+  EventNameSP.laneChangePaused: {
+    ET.WARNING: Alert("Lane change paused", "Steer manually",
+                      AlertStatus.userPrompt, AlertSize.mid, Priority.MID,
+                      VisualAlert.steerRequired, AudibleAlert.prompt, 1.),
+  },
+  EventNameSP.laneChangePausedTakeControl: {
+    # Reuse the existing take-control presentation and sound, but WARNING only:
+    # the pause must not disengage MADS/openpilot or longitudinal control.
+    ET.WARNING: ImmediateDisableAlert("Lane change paused"),
+  },
+  # sunnypilot
+  EventNameSP.lkasEnable: {
+    ET.ENABLE: EngagementAlert(AudibleAlert.engage),
+  },
+
+  EventNameSP.lkasDisable: {
+    ET.USER_DISABLE: EngagementAlert(AudibleAlert.disengage),
+  },
+
+  EventNameSP.manualSteeringRequired: {
+    ET.USER_DISABLE: Alert(
+      "Automatic Lane Centering is OFF",
+      "Manual Steering Required",
+      AlertStatus.normal, AlertSize.mid,
+      Priority.LOW, VisualAlert.none, AudibleAlert.disengage, 1.),
+  },
+
+  EventNameSP.manualLongitudinalRequired: {
+    ET.WARNING: Alert(
+      "Smart/Adaptive Cruise Control: OFF",
+      "Manual Speed Control Required",
+      AlertStatus.normal, AlertSize.mid,
+      Priority.LOW, VisualAlert.none, AudibleAlert.none, 1.),
+  },
+
+  EventNameSP.silentLkasEnable: {
+    ET.ENABLE: EngagementAlert(AudibleAlert.none),
+  },
+
+  EventNameSP.silentLkasDisable: {
+    ET.USER_DISABLE: EngagementAlert(AudibleAlert.none),
+  },
+
+  EventNameSP.silentBrakeHold: {
+    ET.WARNING: EngagementAlert(AudibleAlert.none),
+    ET.NO_ENTRY: NoEntryAlert("Brake Hold Active"),
+  },
+
+  EventNameSP.silentWrongGear: {
+    ET.WARNING: Alert(
+      "",
+      "",
+      AlertStatus.normal, AlertSize.none,
+      Priority.LOWEST, VisualAlert.none, AudibleAlert.none, 0.),
+    ET.NO_ENTRY: Alert(
+      "Gear not D",
+      "openpilot Unavailable",
+      AlertStatus.normal, AlertSize.mid,
+      Priority.LOW, VisualAlert.none, AudibleAlert.none, 0.),
+  },
+
+  EventNameSP.silentReverseGear: {
+    ET.PERMANENT: Alert(
+      "Reverse\nGear",
+      "",
+      AlertStatus.normal, AlertSize.full,
+      Priority.LOWEST, VisualAlert.none, AudibleAlert.none, .2, creation_delay=0.5),
+    ET.NO_ENTRY: NoEntryAlert("Reverse Gear"),
+  },
+
+  EventNameSP.silentDoorOpen: {
+    ET.WARNING: Alert(
+      "",
+      "",
+      AlertStatus.normal, AlertSize.none,
+      Priority.LOWEST, VisualAlert.none, AudibleAlert.none, 0.),
+    ET.NO_ENTRY: NoEntryAlert("Door Open"),
+  },
+
+  EventNameSP.silentSeatbeltNotLatched: {
+    ET.WARNING: Alert(
+      "",
+      "",
+      AlertStatus.normal, AlertSize.none,
+      Priority.LOWEST, VisualAlert.none, AudibleAlert.none, 0.),
+    ET.NO_ENTRY: NoEntryAlert("Seatbelt Unlatched"),
+  },
+
+  EventNameSP.silentParkBrake: {
+    ET.WARNING: Alert(
+      "",
+      "",
+      AlertStatus.normal, AlertSize.none,
+      Priority.LOWEST, VisualAlert.none, AudibleAlert.none, 0.),
+    ET.NO_ENTRY: NoEntryAlert("Parking Brake Engaged"),
+  },
+
+  EventNameSP.controlsMismatchLateral: {
+    ET.IMMEDIATE_DISABLE: ImmediateDisableAlert("Controls Mismatch: Lateral"),
+    ET.NO_ENTRY: NoEntryAlert("Controls Mismatch: Lateral"),
+  },
+
+  EventNameSP.wrongCarModeAlertOnly: {
+    ET.WARNING: wrong_car_mode_alert,
+  },
+
+  EventNameSP.pedalPressedAlertOnly: {
+    ET.WARNING: NoEntryAlert("Pedal Pressed")
+  },
+
+  EventNameSP.belowMadsMinEngageSpeed: {
+    ET.NO_ENTRY: EmptyAlert,
+  },
+
+  EventNameSP.laneTurnLeft: {
+    ET.WARNING: Alert(
+      "Turning Left",
+      "",
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOW, VisualAlert.none, AudibleAlert.none, 1.),
+  },
+
+  EventNameSP.laneTurnRight: {
+    ET.WARNING: Alert(
+      "Turning Right",
+      "",
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOW, VisualAlert.none, AudibleAlert.none, 1.),
+  },
+
+  EventNameSP.speedLimitActive: {
+    ET.WARNING: Alert(
+      "Auto adjusting to speed limit",
+      "",
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOWER, VisualAlert.none, AudibleAlert.none, 5.),
+  },
+
+  EventNameSP.speedLimitDataLost: {
+    ET.WARNING: speed_limit_data_lost_alert,
+  },
+
+  EventNameSP.speedLimitChanged: {
+    ET.WARNING: Alert(
+      "Set speed changed",
+      "",
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOWER, VisualAlert.none, AudibleAlert.none, 5.),
+  },
+
+  EventNameSP.speedLimitPreActive: {
+    ET.WARNING: speed_limit_pre_active_alert,
+  },
+
+  EventNameSP.speedLimitPending: {
+    ET.WARNING: Alert(
+      "Auto adjusting to last speed limit",
+      "",
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOWER, VisualAlert.none, AudibleAlert.none, 5.),
+  },
+
+  EventNameSP.speedBelowTarget: {
+    ET.WARNING: speed_below_target_alert,
+  },
+
+  EventNameSP.uncertainStop: {
+    ET.WARNING: uncertain_stop_alert,
+  },
+
+  EventNameSP.e2eChime: {
+    ET.PERMANENT: Alert(
+      "",
+      "",
+      AlertStatus.normal, AlertSize.none,
+      Priority.MID, VisualAlert.none, AudibleAlert.prompt, 3.),
+  },
+
+  # Rivian angle-steering hold-to-confirm toggle. Phase is driven by CarController via a param and
+  # mapped to these events in car_specific.py: pending phases are re-emitted every frame; transient
+  # phases are emitted once on the edge (their duration controls display). All ET.PERMANENT so they
+  # show through any MADS state.
+  EventNameSP.rivianAngleDeactivated: {
+    ET.PERMANENT: Alert(
+      "Angle steering deactivated.",
+      "Using only torque steering.",
+      AlertStatus.normal, AlertSize.mid,
+      Priority.LOW, VisualAlert.none, AudibleAlert.none, 3.),
+  },
+
+  EventNameSP.rivianAngleReactivated: {
+    ET.PERMANENT: Alert(
+      "Angle steering reactivated",
+      "",
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOW, VisualAlert.none, AudibleAlert.none, 1.5),
+  },
+
+  EventNameSP.rivianHoldToDeactivate: {
+    ET.PERMANENT: Alert(
+      "Hold wheel to deactivate angle steering",
+      "",
+      AlertStatus.userPrompt, AlertSize.mid,
+      Priority.MID, VisualAlert.none, AudibleAlert.none, .3),
+  },
+
+  EventNameSP.rivianHoldToReactivate: {
+    ET.PERMANENT: Alert(
+      "Hold wheel to reactivate angle steering",
+      "",
+      AlertStatus.userPrompt, AlertSize.mid,
+      Priority.MID, VisualAlert.none, AudibleAlert.none, .3),
+  },
+
+  EventNameSP.rivianDeactivateTimeout: {
+    ET.PERMANENT: Alert(
+      "Angle steering not deactivated - timeout",
+      "",
+      AlertStatus.userPrompt, AlertSize.mid,
+      Priority.MID, VisualAlert.none, AudibleAlert.refuse, 3.),
+  },
+
+  EventNameSP.rivianActivateTimeout: {
+    ET.PERMANENT: Alert(
+      "Angle steering not activated - timeout",
+      "",
+      AlertStatus.userPrompt, AlertSize.mid,
+      Priority.MID, VisualAlert.none, AudibleAlert.refuse, 3.),
+  },
+
+  EventNameSP.rivianDeactivateCanceled: {
+    ET.PERMANENT: Alert(
+      "Angle steering deactivation canceled",
+      "",
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOW, VisualAlert.none, AudibleAlert.none, 2.),
+  },
+
+  EventNameSP.rivianActivateCanceled: {
+    ET.PERMANENT: Alert(
+      "Angle steering reactivation canceled",
+      "",
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOW, VisualAlert.none, AudibleAlert.none, 2.),
+    },
+
+  EventNameSP.laneChangeRoadEdge: {
+    ET.WARNING: Alert(
+      "Lane Change Unavailable: Road Edge",
+      "",
+      AlertStatus.userPrompt, AlertSize.small,
+      Priority.LOW, VisualAlert.none, AudibleAlert.prompt, 0.1),
+  },
+
+  EventNameSP.bigModelReady: {
+    ET.PERMANENT: Alert(
+      "Big Model Ready",
+      "",
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOW, VisualAlert.none, AudibleAlert.prompt, 2.),
+  },
+
+  EventNameSP.jetlinkReady: {
+    ET.PERMANENT: Alert(
+      "Jetlink Ready",
+      "Disengage fully to switch",
+      AlertStatus.normal, AlertSize.mid,
+      Priority.LOW, VisualAlert.none, AudibleAlert.prompt, 3.),
+  },
+
+  EventNameSP.jetlinkLinkLost: {
+    ET.PERMANENT: Alert(
+      "Jetlink Lost",
+      "Small model driving",
+      AlertStatus.normal, AlertSize.mid,
+      Priority.MID, VisualAlert.none, AudibleAlert.prompt, 5.),
+  },
+
+  EventNameSP.jetlinkChime: {
+    ET.PERMANENT: Alert(
+      "Jetlink Active",
+      "",
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOW, VisualAlert.none, AudibleAlert.prompt, 1.),
+  },
+}

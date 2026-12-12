@@ -1,0 +1,2 @@
+# CPython 3.12 manylinux aarch64 wheel from uv.lock; shipped in prebuilt releases.
+osmium==4.1.1 --hash=sha256:f1c8648d262994eca6e9b5c662fd5eff1ae7c1e7e2bff1f5b5d135f5b5b31f5b

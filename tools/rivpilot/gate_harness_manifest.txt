@@ -1,0 +1,20 @@
+# Harness manifest for gates.py: sha256 of everything that shapes the gated pytest runs.
+# Regenerate after a harness change (reviewed like code) with:
+#   uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/rivpilot/gates.py --write-harness-manifest
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  openpilot/__init__.py
+72fea22180ef49968dd924360ef0638b762680dd4f0931fbb8a8cebf69574e22  openpilot/cereal/__init__.py
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  openpilot/common/__init__.py
+74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b  pyproject.toml#tool.pytest
+missing  tools/__init__.py
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  tools/rivpilot/__init__.py
+6fdaf1b399853363e7cba0621dd0ea20293eb580e169438fffa7bb29cbdd9085  tools/rivpilot/gate-inventory.json
+c11cf41a77230b3db56a39d480c2f3742a09f2f8ac0c0ed85a2deab813962f7a  tools/rivpilot/gate_plugin.py
+missing  tools/rivpilot/gate_plugin/__init__.py
+1e31d01e4ba3f42579ee6513c15709d14080c023a4b5c5e06cd4d945c7455dee  tools/rivpilot/gate_runner.py
+missing  tools/rivpilot/gate_runner/__init__.py
+fb02e4167df78f7efa842acbc1d1441391245456012de05d6716c8c7640d03a3  tools/rivpilot/gate_selftest.py
+42491cc023e58be99ea2b5a2120a839cda1657082a42f6a317bc36224f62577f  tools/rivpilot/gates.py
+0389ab6839cb945064081d500e5ad9ec37e274e120896339be6107db7ff7a58a  tools/rivpilot/replay/generate_guard_baseline.py
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  tools/rivpilot/tests/__init__.py
+08db53814aae9d14a87d3e5b8f1e43bf3043254e30d0bba1a7ee74e5f9ca587a  tools/rivpilot/tests/host_env.py
+missing  tools/rivpilot/tests/host_env/__init__.py

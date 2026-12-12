@@ -1,0 +1,102 @@
+## Build 4: Rivian defaults and camera sign preview
+
+- Initialize validated Rivian longitudinal settings once, offroad: Speed Limit Assist
+  and Combined speed on, Legacy off, loss chime on. Preserve offsets and other settings;
+  preserve every subsequent user change. Non-Rivian vehicles receive only a version marker.
+- Expose Speed Limit Assist Off in both UIs; Combined Off retains ordinary Autospeed
+  when Legacy is off. Legacy stays a separate explicit selection.
+- Show a secondary camera sign with strict checksum, counter and freshness checks.
+  Log an instantaneous shadow cap and map disagreement; camera signs never control speed.
+- See [settings and migration](docs/SPEED_LIMIT_ASSIST.md#build-4-defaults-and-camera-signs).
+
+RivPilot release notes
+=====================
+
+* Updated boot, driving, home, and settings screens to show the RivPilot name.
+
+## Unreleased
+
+- Add **sign-confirmed raise** (`SpeedLimitSignConfirmedRaise`), **default OFF**. When on, an exact agreement
+  between the qualified map limit and a fresh camera sign makes the limit plus offset (under the vehicle
+  ceiling) the effective set speed in both directions, so the Assist target may exceed the selected cruise
+  speed; the agreement is held while the same map limit stays qualified on the same road, the camera does
+  not fault or read a different value, no driver action arrives and at most 8 km has been driven since the
+  last agreement (the camera's natural lapse to "none" does not end it), and drops at once on a limit,
+  source or road change, a stale or invalid map, a camera fault, a different camera reading, the distance
+  bound, disengagement, Resume, any minus/decel button event, a lowered selection or the setting going off.
+  The comma four's set-speed box reads `SIGN` with the adopted limit as the number while the agreement holds
+  and the limit label `RAISED` while the target is above the selection. `carStateSP.rivianCameraFault`
+  distinguishes a camera fault from a lapse, `rivianCameraFaultCount` counts every fault event and `rivianCameraSession`
+  identifies the observer, so a fault that came and went between two planner frames, a replacement observer or missing
+  producer identity still cancels; the hold distance is the live measured speed times the elapsed time and the raise is
+  neither acquired nor kept without a live, valid, fresh carState or across an unaccounted gap; a contained failure keeps
+  every inhibition, and re-arm evidence is validated before it counts. The camera alone never changes the target, and the
+  raise is the same with the combined-speed setting off or on. Toggle in both device UIs and sunnylink. Off is
+  exactly the build-4 behaviour. See `docs/SPEED_LIMIT_ASSIST.md` "Build 6: sign-confirmed raise".
+- Fix the camera observer's counter check: the truck's `ACM_tsrCmd` counter wraps 14 to 0 (measured on archived
+  drives), so every wrap counted as a counter failure and invalidated the reading for one message.
+- Show Speed Limit Assist adjustment and confirmation prompts without a chime. These prompts and the data-loss
+  banner yield to higher-priority driving warnings. The data-loss sound still follows the loss-chime setting.
+- Publish the final acceleration candidates, winner, validity and authority every planner frame.
+  An unexplained deficit over 3 mph for over 5 s raises a persistent speed-below-target alert,
+  with one chime delivered per episode after alert selection. Recovery requires fresh positive
+  clearance and a healthy nonbraking forecast; no braking admission or retention is weakened.
+  Curve braking survives model handback, and uncertain stops are visible in Autospeed too.
+  See `docs/COMBINED_SPEED.md` "No silent slowdown".
+- Show the promoted build number (`Build N`) on the comma four home screen and in Settings >
+  Software on the `rivpilot` channel, with the version string and short commit kept below it in
+  smaller text. Numbers come from an append-only release record written with each promotion;
+  promoted releases are titled `RivPilot Build N`. Display only: the version string and tag names
+  are unchanged, and staging candidates, source checkouts and earlier releases show the previous
+  display. See `docs/RELEASING.md`.
+
+- Add experimental combined speed control (`RivPilotCombinedSpeed`), **default OFF**.
+  Enable deliberately while parked after supervised on-road validation. Missing, unreadable
+  or corrupt parameters leave it OFF; existing explicit choices are preserved. When enabled
+  with Legacy off, cruise/SLA and lead MPC remain candidates, and the model may slow for
+  stops. Map absence never vetoes a stop; confident motorways filter new ambiguous slowing.
+  Mapped signs require a driver release; lights and unmapped stops require confirmed go or
+  a driver release. No road validation is claimed; driver attention is required at every
+  intersection. See `docs/COMBINED_SPEED.md` for the reset, holds and map limitations.
+- Combined speed predictability fixes from the closed-loop audit (ON only; OFF is pinned bit for
+  bit to the upstream planner): a crawl at or below 1.5 m/s is no longer a forced stop, the stop
+  hold engages once actually stopped (an unreleased mapped stop sign still ahead is held at any
+  crawl speed, and the driver's release of it is remembered); a far car holding the set speed no
+  longer keeps the model's lower preference (one below the set speed still does, and cruise never
+  accelerates towards a closing car while the model's firm slowdown is being confirmed); a
+  slowdown admitted while cruise accelerates reaches coasting at 8 m/s³ before easing in at
+  1 m/s³; a '+' or resume press the model does not accept lapses after 2 s instead of departing
+  later on a stale release (a press on the lapsing frame is a new release); a press during invalid
+  inputs is kept until they are valid; switching the setting off mid-drive returns the model at
+  any speed with the acceleration ramp kept across the switch.
+
+- Record isolated, nonacting C8 Assist decisions in every mode, with versioned freshness,
+  hold, loss-cap, driver-intent and fault telemetry for Warning-mode drive evaluation.
+  After a real or shadow C8 fault, mark the shadow invalid until healthy disengagement
+  rebuilds its history, then wait for qualified map authority before marking it valid;
+  log the desynchronization reason without changing control targets.
+
+- Preserve SLA overrides during engagement and pending-limit holds, including Rivian wheel
+  actions at set-speed bounds and stalk set changes while cruising; only a new post-action limit can re-arm.
+- Treat engaging taps, Resume engagement and disengaged selection drift as engagement,
+  not manual overrides. Rate-limit repeated fault tracebacks and publish the effective SLA loss target.
+- Restrict automatic SLA following to tested Rivian PCM-long configurations, clamp targets
+  to car/model ceilings, sanitize runtime inputs/settings, and contain planner/bridge failures.
+- Ignore invalid or expired map envelopes during source selection, and assert override
+  persistence and source validity in the independent acceptance oracle.
+- Keep Speed Limit Assist at the lower of the driver selection and last applied target
+  after map-data loss; preserve manual overrides, disengagement resets and forced slowdowns.
+
+- Require successful GitHub CI on the exact main commit before building a staging candidate.
+  Staging validation does not publish a device release.
+
+## Initial public release — unreleased
+
+- Establish RivPilot identity, licensing acknowledgments, safety documentation and reporting policies.
+- Enable Rivian Speed Limit Assist with configurable offsets, fresh-limit safeguards,
+  automatic limit changes in both directions and manual set-speed priority.
+- Include local drive archive, offline OSM control-point lookup and detector benchmark tools.
+- Add source CI and security analysis, candidate prebuilt generation, reviewed promotion and rollback.
+
+No public release or hosted build is claimed by this entry. The drive scorecard, automatic
+speed arbitration and map-aware stop policy remain planned.

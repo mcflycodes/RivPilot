@@ -1,0 +1,18 @@
+{
+  "revision": "1b88ef6c33f036f9f35a57e7b2e42fc1313348da",
+  "sources_sha256": {
+    "openpilot/sunnypilot/selfdrive/controls/lib/combined_speed/speed_guard.py": "4fb669ca16b2a6ce3473cdd34179d864f0e6afd4ebf0b4982de124c3ad45677b",
+    "openpilot/selfdrive/controls/lib/longitudinal_planner.py": "34b438f8263a4b99f5a7739d9932323f8780538af01a0d8e867c9d5e45395f69"
+  },
+  "sha256": {
+    "developing": "020739698c6ad7f7f10c13e5d30e9959abfa83af672443074d834a5d7150b363",
+    "flicker": "020739698c6ad7f7f10c13e5d30e9959abfa83af672443074d834a5d7150b363",
+    "strict": "020739698c6ad7f7f10c13e5d30e9959abfa83af672443074d834a5d7150b363",
+    "hard": "88bd2fa94a32ba25ddd4299e2824bf00772aa5077b044649fe2bb526edeb868e",
+    "lead": "f0c4248024ed035902af5043b5b81c30f415f56a2ee45d3f0fde084d0f0870a6",
+    "control": "020739698c6ad7f7f10c13e5d30e9959abfa83af672443074d834a5d7150b363",
+    "readmit": "397b756109fbb680ce7555b4e43cb0480f365b749b23cc868e7d367e8e6dbbe0",
+    "creep": "e8b6c811159c20e872304a40b6bc262c3453ad73742984904f38f4e473b592c1"
+  },
+  "recovery_sha256": "c6ca82de69260be351172a6c4ee5094db9dea69e8c14825f93fa67a23dd2fe22"
+}
