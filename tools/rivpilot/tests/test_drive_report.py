@@ -34,10 +34,12 @@ def model(t, accel=0., curvature=0., state="off", probability=0.):
                  meta={"laneChangeState": state, "desireState": [0., 0., 0., probability, 0.]})
 
 
-def planner(t, mph, recovering=None, winner="model", source="cruise", accel=0.):
+def planner(t, mph, recovering=None, winner="model", source="cruise", accel=0., combined=None):
   data = {"vTarget": mph * MPH, "aTarget": accel, "longitudinalPlanSource": source}
   if recovering is not None:
     data["finalLimiter"] = {"baseTarget": mph * MPH, "recovering": recovering, "winner": winner, "baseSource": source}
+  if combined is not None:
+    data["combinedSpeed"] = combined
   return message(t, "longitudinalPlanSP", **data)
 
 
@@ -57,6 +59,9 @@ def test_standstill_departure_and_stopping_drift(tmp_path):
                message(t, "carStateSP", wheelTouchValid=True, wheelTouched=t == 1.), car(t, speed, steeringAngleDeg=angle)]
   standstill = report(tmp_path, events)["standstill_departures"]
   assert standstill["max_stopping_drift_deg"] == 14.
+  assert standstill["signed_max_stopping_drift_deg"] == -14.
+  drift, = standstill["stopping_drift"]
+  assert (drift["peak_angle_change_deg"], drift["direction"]) == (-14., "right")
   departure, = standstill["events"]
   assert departure["peak_angle_change_deg"] == -78.
   assert departure["max_abs_angle_change_deg"] == 78.
@@ -68,17 +73,21 @@ def test_standstill_departure_and_stopping_drift(tmp_path):
 @pytest.mark.parametrize("published", [True, False])
 def test_speed_step_and_recovery_evidence(tmp_path, published):
   events = []
-  for i in range(18):
+  for i in range(26):
     t = i / 2.
-    target = 63 if i < 2 else 64 if i == 2 else 70
-    speed = 63 if i < 5 else 69.5 if i == 5 else 71.
-    events += [control(t), model(t), planner(t, target, None if not published else i in (3, 4),
-                                            accel=0.3 if i in (3, 4) else 0.),
+    target = 63 if i < 5 else 64 if i < 8 else 70
+    speed = 63 if i < 10 else 69.5 if i == 10 else 71.
+    events += [control(t), model(t), message(t, "longitudinalPlan"),
+               planner(t, target, None if not published else i in (8, 9), accel=0.3 if i in (8, 9) else 0.,
+                       combined={"enabled": True, "modelControls": True} if published else None),
                car(t, speed * MPH, vEgoCluster=(speed + 1.) * MPH)]
   step, = report(tmp_path, events)["speed_tracking"]
   assert step["from_mph"] == pytest.approx(63.)
   assert step["to_mph"] == pytest.approx(70.)
+  assert step["grade"] == "graded"
   assert step["time_to_within_1_mph_s"] == pytest.approx(1.)
+  assert step["time_from_burst_start_to_within_1_mph_s"] == pytest.approx(2.5)
+  assert step["combined_speed_states"] == (["model"] if published else [])
   assert step["recovery_active"] is True
   assert step["recovery_source"] == ("published" if published else "inferred")
   assert step["limiter"] == "recovery"
@@ -107,16 +116,17 @@ def test_alerts_count_sound_transitions_and_visual_selections(tmp_path):
 
 
 def test_stop_from_forty_and_recovery_lookback(tmp_path):
-  data = [(43, 0., 0., True), (42, -0.3, -0.4, False), (38, -0.5, -0.6, False),
-          (18, -2.5, -2., False), (0, -1., -1., False), (0, 0., 0., False)]
   events = []
-  for i, (speed, actual, predicted, recovering) in enumerate(data):
-    t = i / 2.
-    events += [control(t), model(t, predicted), planner(t, 50., recovering), car(t, speed * MPH, aEgo=actual)]
+  for i in range(31):
+    t = i / 10.
+    decel = 0. if t < 0.5 else -2.5 if i == 17 else -1.
+    speed = 43. if i < 5 else max(0., 43. - 2. * (i - 5))
+    events += [control(t), model(t, decel), planner(t, 50., t < 0.5), car(t, speed * MPH, aEgo=decel)]
   stop, = report(tmp_path, events)["stops"]
+  assert stop["outcome"] == "under control"
   assert stop["peak_decel_mps2"] == 2.5
   assert stop["model_braking_route_seconds"] == 0.5
-  assert stop["model_braking_to_stop_s"] == 1.5
+  assert stop["model_braking_to_stop_s"] == pytest.approx(2.2)
   assert stop["recovery_in_previous_10s"] is True
   assert stop["recovery_source"] == "published"
 
@@ -149,3 +159,139 @@ def test_summary_uses_qlogs_and_does_not_bridge_missing_segments(tmp_path):
   markdown = render_markdown(result)
   for heading in ("Standstill departures", "Speed tracking", "Alerts", "Stops", "Lane changes", "Summary"):
     assert f"## {heading}" in markdown
+
+
+def test_overlapping_segments_preserve_departure_and_chime(tmp_path):
+  setting = {"alertType": "speedBelowTarget/warning/episode/123:1", "alertSound": "prompt", "alertSize": "small"}
+  report(tmp_path, [control(0.), car(0., 0.), car(.3, 1.), message(.35, "selfdriveState", **setting), car(.4, 2.)])
+  result = report(tmp_path, [control(.375), message(.38, "selfdriveState", **setting), car(.39, 2.5),
+                            car(.5, 4.), message(.55, "selfdriveState", **setting)], segment=1)
+  assert len(result["standstill_departures"]["events"]) == 1
+  assert result["summary"]["engaged_seconds"] == pytest.approx(.5)
+  assert result["alerts"]["audible_total"] == result["alerts"]["emulated_chime_total"] == 1
+  assert result["alerts"]["observed_seconds"] == pytest.approx(.2)
+
+
+@pytest.mark.parametrize(("driver_braked", "expected"), [(True, "driver braked"), (False, "disengaged")])
+def test_approach_survives_disengagement_and_reports_near_stop(tmp_path, driver_braked, expected):
+  events = []
+  for i in range(39):
+    t = i / 10.
+    speed = max(4., 44. - 2. * i) if i < 24 else min(25., 4. + 2. * (i - 23))
+    decel = -0.7 if i < 21 else 1.
+    events += [control(t, i < 10), planner(t, 50., False, accel=decel),
+               car(t, speed * MPH, aEgo=decel, brakePressed=driver_braked and 11 <= i < 20)]
+  stop, = report(tmp_path, events)["stops"]
+  assert stop["outcome"] == expected
+  assert stop["min_speed_mph"] == pytest.approx(4.)
+  assert stop["crossing_40_route_seconds"] == pytest.approx(.2)
+  assert stop["near_stop_route_seconds"] == pytest.approx(2.)
+  assert stop["model_braking_route_seconds"] is None
+
+
+@pytest.mark.parametrize("rebound", [True, False])
+def test_stop_requires_sustained_braking_on_uninterrupted_approach(tmp_path, rebound):
+  events = []
+  for i in range(56):
+    t = i / 10.
+    if rebound:
+      speed = 44. - 2. * i if i < 10 else 26. + (i - 9) if i < 20 else max(0., 36. - 2. * (i - 20))
+      brake = -0.6 if i < 10 or i >= 20 else 0.6
+    else:
+      speed = max(0., 42. - i)
+      brake = -0.03 if i != 13 else -0.3
+    events += [control(t), planner(t, 50., False, accel=brake), model(t, brake), car(t, speed * MPH, aEgo=brake)]
+  assert report(tmp_path, events)["stops"] == []
+
+
+def test_speed_step_marks_old_target_not_tracking(tmp_path):
+  events = []
+  for i in range(26):
+    t = i / 4.
+    events += [control(t), planner(t, 52. if i < 12 else 63., False), car(t, 63. * MPH)]
+  step, = report(tmp_path, events)["speed_tracking"]
+  assert step["grade"] == "not graded (not tracking)"
+  for field in ("time_to_within_1_mph_s", "time_from_burst_start_to_within_1_mph_s",
+                "steady_state_error_mph", "overshoot_v_ego_mph", "overshoot_cluster_mph"):
+    assert step[field] is None
+
+
+def test_speed_overshoot_waits_for_crossing_and_steady_grade_requires_clear_road(tmp_path):
+  events = []
+  for i in range(26):
+    t = i / 2.
+    target = 60. if i < 6 else 65.
+    speed = 60. if i <= 6 else 64.5 if i < 9 else 66. if i < 11 else 72.
+    cluster = 75. if i < 9 or i >= 11 else 67.
+    source = "lead0" if i >= 11 else "cruise"
+    events += [control(t), model(t), planner(t, target, False, winner="mpc"),
+               message(t, "longitudinalPlan", hasLead=i >= 11, shouldStop=i >= 11, longitudinalPlanSource=source),
+               car(t, speed * MPH, vEgoCluster=cluster * MPH)]
+  step, = report(tmp_path, events)["speed_tracking"]
+  assert step["time_to_within_1_mph_s"] == .5
+  assert step["overshoot_v_ego_mph"] == pytest.approx(1., abs=1e-5)
+  assert step["overshoot_cluster_mph"] == pytest.approx(2., abs=1e-5)
+  assert step["steady_state_error_mph"] is None
+  assert step["steady_state_grade"] == "not graded (no steady clear-road window)"
+
+
+@pytest.mark.parametrize(("reason", "event_name", "torque"), [
+  ("no nudge", None, 0.), ("held torque before the blinker", None, 2.),
+  ("laneChangeBlocked", "laneChangeBlocked", 0.), ("roadEdge", "laneChangeRoadEdge", 0.),
+])
+def test_lane_cancellation_reports_observed_reason(tmp_path, reason, event_name, torque):
+  events = [control(0.), model(0.), car(0., 20., steeringTorque=torque)]
+  for t in (.2, .4, .6):
+    if event_name == "laneChangeBlocked":
+      events.append(message(t, "onroadEvents", names=[event_name]))
+    elif event_name:
+      events.append(message(t, "onroadEventsSP", events=[{"name": event_name}]))
+    events += [control(t), model(t, state="preLaneChange" if t < .6 else "off"),
+               car(t, 20., leftBlinker=t < .6, steeringTorque=torque)]
+  lanes = report(tmp_path, events)["lane_changes"]
+  assert lanes["aborted"] == lanes["started"] == 0
+  assert lanes["cancelled_before_start"] == 1
+  event, = lanes["events"]
+  assert event["outcome"] == "cancelled before start"
+  assert {reason, "blinker off"} <= set(event["reasons"])
+
+
+def test_guard_chime_episode_takeover_and_reshow(tmp_path):
+  guard = "speedBelowTarget/warning/episode/1:1"
+  stop = "uncertainStop/warning/episode/1:1"
+  events = [car(0., 20.)]
+  for i, (alert, sound) in enumerate([(guard, "prompt"), (stop, "prompt"), ("", "none"),
+                                      (guard, "prompt"), (stop, "prompt"), (guard[:-1] + "2", "prompt")]):
+    events.append(message(i * .8, "selfdriveState", alertType=alert, alertSound=sound, alertSize="small"))
+  alerts = report(tmp_path, events)["alerts"]
+  assert alerts["audible_total"] == 2
+  assert alerts["emulated_chime_total"] == 3
+  assert {a["alert_type"]: a["count"] for a in alerts["emulated_chimes"]} == {"speedBelowTarget/warning": 2, "uncertainStop/warning": 1}
+
+
+def test_road_edge_chime_yields_to_other_prompt_and_does_not_replay(tmp_path):
+  road = "laneChangeRoadEdge/warning/episode/1"
+  choices = [(road, "prompt"), ("laneChangePaused/warning", "prompt"), (road, "prompt"),
+             ("", "none"), (road, "prompt"), (road[:-1] + "2", "prompt")]
+  events = [car(0., 20.)]
+  for i, (alert, sound) in enumerate(choices):
+    events.append(message(i * .8, "selfdriveState", alertType=alert, alertSound=sound, alertSize="small"))
+  alerts = report(tmp_path, events)["alerts"]
+  assert alerts["audible_total"] == 2
+  assert alerts["emulated_chime_total"] == 3
+
+
+def test_missing_service_coverage_is_visible_in_both_formats(tmp_path):
+  result = report(tmp_path, [car(0., 15.), car(1., 15.)])
+  coverage = result["coverage"]
+  assert coverage["alerts"]["service_frames"] == {"selfdriveState": 0}
+  assert coverage["speed_tracking"]["joined_car_state_frames"]["target"] == 0
+  assert coverage["standstill_departures"]["joined_car_state_frames"]["wheel_touch"] == 0
+  assert coverage["stops"]["service_frames"]["carState"] == 2
+  assert result["alerts"]["visual_only"] is None
+  assert result["alerts"]["audible_total"] is None
+  assert result["summary"]["engaged_seconds"] is None
+  markdown = render_markdown(result)
+  assert "Required telemetry unavailable." in markdown
+  assert "selfdriveState 0" in markdown
+  assert "wheel touch 0" in markdown

@@ -2,12 +2,16 @@
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from heapq import heappop, heappush
 from math import isfinite
 from pathlib import Path
 import re
 
+from tools.rivpilot.drive_report.sounds import SoundReplay
+
 MPH = 0.44704
 MAX_GAP = 2.0
+SEGMENT_OVERLAP_NS = 100_000_000
 VISUAL_ALERTS = ("speedBelowTarget", "uncertainStop", "speedLimitPreActive", "speedLimitActive",
                  "speedLimitChanged", "speedLimitPending", "speedLimitDataLost")
 LANE_ALERTS = {"laneChangeBlocked": "laneChangeBlocked", "laneChangeRoadEdge": "roadEdge",
@@ -40,6 +44,10 @@ class Sample:
   limiter: str | None = None
   recovery: bool | None = None
   recovery_source: str | None = None
+  combined_state: str | None = None
+  planner_accel: float | None = None
+  lead_present: bool | None = None
+  should_stop: bool | None = None
   model_t: float | None = None
   model_accel: float | None = None
   curvature: float | None = None
@@ -58,6 +66,9 @@ class Drive:
   alert_seconds: float = 0.
   alert_samples: int = 0
   audible: Counter[tuple[str, str]] = field(default_factory=Counter)
+  emulated: Counter[tuple[str, str]] = field(default_factory=Counter)
+  frames: Counter[str] = field(default_factory=Counter)
+  recorded_commit: str | None = None
   visual: Counter[str] = field(default_factory=Counter)
 
 
@@ -107,6 +118,7 @@ class Alerts:
   previous_sound: int = 0
   selection: str = ""
   sounded: bool = False
+  soundd: SoundReplay = field(default_factory=SoundReplay)
 
   def flush(self, drive: Drive) -> None:
     name = self.selection.partition("/")[0]
@@ -114,6 +126,12 @@ class Alerts:
       drive.visual[name] += 1
     self.selection = ""
     self.sounded = False
+
+  def gap(self, drive: Drive) -> None:
+    self.flush(drive)
+    self.previous_t = None
+    self.previous_sound = 0
+    self.soundd.gap()
 
   def add(self, drive: Drive, t: float, state) -> None:
     drive.alert_samples += 1
@@ -127,16 +145,29 @@ class Alerts:
       self.selection = selection
     self.sounded |= raw != 0
     name = selection.split("/episode/", 1)[0]
-    if raw and raw != self.previous_sound and name and not EXCLUDED_ALERT.search(name):
+    starts = self.soundd.update(t, raw, selection)
+    if raw and name and not EXCLUDED_ALERT.search(name):
       sound = {31: "promptSingleLow", 32: "promptSingleHigh"}.get(raw) or enum_name(state.alertSound)
-      drive.audible[name, sound] += 1
+      if raw != self.previous_sound:
+        drive.audible[name, sound] += 1
+      if starts:
+        drive.emulated[name, sound] += 1
     self.previous_sound = raw
 
 
 def planner_sample(row: Sample, plan, base_plan) -> None:
+  if base_plan is not None:
+    row.planner_accel = finite(base_plan.aTarget)
+    row.lead_present = bool(base_plan.hasLead or enum_name(base_plan.longitudinalPlanSource) in ("lead0", "lead1"))
+    row.should_stop = bool(base_plan.shouldStop or row.should_stop)
   if plan is None:
     return
 
+  row.planner_accel = finite(plan.aTarget)
+  if plan._has("combinedSpeed"):
+    combined = plan.combinedSpeed
+    row.combined_state = ("off" if not combined.enabled else
+                          "model" if combined.modelControls else "cruise")
   published = plan._has("finalLimiter")
   final = plan.finalLimiter
   target = final.baseTarget if published and final.baseTarget > 0 else plan.vTarget
@@ -145,6 +176,8 @@ def planner_sample(row: Sample, plan, base_plan) -> None:
   source = enum_name(base_plan.longitudinalPlanSource) if base_plan is not None else None
   winner = enum_name(final.winner) if published else None
   lead = winner in ("leadGuard", "leadBrake") or (source in ("lead0", "lead1") and winner in (None, "mpc"))
+  if lead:
+    row.lead_present = True
   active_cap = row.cap or ("curve cap" if winner == "curve" else None)
   if published:
     row.recovery = bool(final.recovering)
@@ -224,6 +257,7 @@ def sample(t: float, car, latest: dict) -> Sample:
       row.model_t = latest[topic][0]
       row.model_accel = finite(model.action.desiredAcceleration)
       row.curvature = finite(model.action.desiredCurvature)
+      row.should_stop = bool(model.action.shouldStop)
     if model._has("meta"):
       row.lane_state = enum_name(model.meta.laneChangeState)
       if topic == "modelV2" and len(model.meta.desireState) > 4:
@@ -241,53 +275,79 @@ def sample(t: float, car, latest: dict) -> Sample:
   return row
 
 
+def ordered_events(segments: Iterable[tuple[int, Iterable]]) -> Iterable:
+  """Reorder a bounded tail across adjacent segments. Yield a marker for missing segments."""
+  pending = []
+  order = 0
+  last_segment = None
+  newest = 0
+  for segment, events in segments:
+    if last_segment is not None and segment != last_segment + 1:
+      while pending:
+        yield heappop(pending)[2]
+      yield None
+      newest = 0
+    last_segment = segment
+    for event in events:
+      t = event.logMonoTime
+      if not t:
+        continue
+      newest = max(newest, t)
+      heappush(pending, (t, order, event))
+      order += 1
+      while pending and pending[0][0] < newest - SEGMENT_OVERLAP_NS:
+        yield heappop(pending)[2]
+  while pending:
+    yield heappop(pending)[2]
+
+
 def read_drive(segments: Iterable[tuple[int, Iterable]]) -> Drive:
-  """Read ordered segment events into contiguous runs; clear held signals across gaps."""
+  """Read route events into contiguous runs; clear held signals across gaps."""
   drive = Drive()
   latest: dict = {}
   alerts = Alerts()
-  last_seg = None
   last_t = None
   rows: list[Sample] = []
-  for segment, events in segments:
-    reset = last_seg is not None and segment != last_seg + 1
-    last_seg = segment
-    for event in events:
-      if not event.logMonoTime:
-        continue
-      t = event.logMonoTime / 1e9
-      if drive.start is None:
-        drive.start = t
-      drive.end = t
-      name = event.which()
-      if name not in TOPICS:
-        continue
-      if reset or (last_t is not None and (t < last_t or t - last_t > MAX_GAP)):
-        latest.clear()
-        alerts.flush(drive)
-        alerts = Alerts()
-        rows = []
-        reset = False
-      last_t = t
-      if not event.valid:
-        latest.pop(name, None)
-        continue
-      data = getattr(event, name)
-      if name == "clocks":
-        if drive.wall_offset is None and data.wallTimeNanos:
-          drive.wall_offset = data.wallTimeNanos / 1e9 - t
-      elif name == "carState":
-        if isfinite(data.vEgo):
-          if not rows or t - rows[-1].t > MAX_GAP:
-            rows = []
-            drive.chunks.append(rows)
-          rows.append(sample(t, data, latest))
-      else:
-        latest[name] = (t, data)
-        if name == "selfdriveState":
-          if alerts.previous_t is not None and t - alerts.previous_t > MAX_GAP:
-            alerts.flush(drive)
-            alerts = Alerts()
-          alerts.add(drive, t, data)
+  for event in ordered_events(segments):
+    if event is None:
+      latest.clear()
+      alerts.gap(drive)
+      rows = []
+      last_t = None
+      continue
+    t = event.logMonoTime / 1e9
+    if drive.start is None:
+      drive.start = t
+    drive.end = t
+    name = event.which()
+    if name == "initData" and drive.recorded_commit is None:
+      drive.recorded_commit = str(event.initData.gitCommit) or None
+    if name not in TOPICS:
+      continue
+    if last_t is not None and (t < last_t or t - last_t > MAX_GAP):
+      latest.clear()
+      alerts.gap(drive)
+      rows = []
+    last_t = t
+    if not event.valid:
+      latest.pop(name, None)
+      continue
+    drive.frames[name] += 1
+    data = getattr(event, name)
+    if name == "clocks":
+      if drive.wall_offset is None and data.wallTimeNanos:
+        drive.wall_offset = data.wallTimeNanos / 1e9 - t
+    elif name == "carState":
+      if isfinite(data.vEgo):
+        if not rows or t - rows[-1].t > MAX_GAP:
+          rows = []
+          drive.chunks.append(rows)
+        rows.append(sample(t, data, latest))
+    else:
+      latest[name] = (t, data)
+      if name == "selfdriveState":
+        if alerts.previous_t is not None and t - alerts.previous_t > MAX_GAP:
+          alerts.gap(drive)
+        alerts.add(drive, t, data)
   alerts.flush(drive)
   return drive

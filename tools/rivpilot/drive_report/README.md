@@ -17,32 +17,46 @@ to show local clock times when the log contains a clock reference.
   cover up to four seconds from crossing 0.3 m/s, after confirming the truck
   reaches more than 3 m/s with lateral control active. Stopping drift measures
   the largest angle change between falling below 3 m/s and entering standstill.
-  Applied torque uses `carOutput.actuatorsOutput.torqueOutputCan` and stays in
-  Rivian CAN units. Wheel touch uses the vehicle's validity-gated sensor.
+  Positive steeringAngleDeg change is left and negative is right.
+  `carOutput.actuatorsOutput.torqueOutputCan` is the commanded steering
+  torque in Rivian CAN units. Wheel touch uses the vehicle's validity-gated sensor.
 - Speed tracking uses the published effective base target and falls back to
-  `longitudinalPlanSP.vTarget` on older recordings. Changes within one second
-  of one another form a single step. The response clock starts at the final
-  change. The dominant limiter is the one observed longest before reaching the
-  tolerance or ending the observation. Overshoot is the largest excursion
-  past the final target in the direction of the step before the target next
-  changes or longitudinal control ends. The median signed error over the final
-  five observed seconds estimates steady-state error.
-- Recovery uses `longitudinalPlanSP.finalLimiter.recovering`. On recordings
-  without that field, a positive lift over a nonbraking model during a clear-road
-  speed deficit is labeled inferred. Missing observations are recorded as null.
-- Audible selections count transitions to a different nonzero `alertSound`.
-  Rates use observed alert-state time. A visual-only selection has no nonzero
-  sound throughout its selected alert type or episode.
-- Stops require a continuous longitudinal-active slowdown through 40 mph to below
-  0.3 m/s. Model braking uses desired acceleration below −0.02 m/s², including
-  braking already underway at 40 mph. Peak decel uses measured `aEgo`.
-- Lane-change rows start with a single blinker activation. A finishing state or
-  the full model's completion signal can confirm completion. A direct
-  starting-to-off transition with sparse telemetry can remain undetermined.
+  `longitudinalPlanSP.vTarget` on older recordings. Changes within two seconds of
+  the first change form a burst. A step is graded only after at least two seconds
+  within two mph of the old target. Times to within one mph are reported from the
+  final target change and from the first change in the burst. Overshoot starts
+  after crossing the final target and uses samples while that target governs.
+  Steady error is the median signed vEgo error in the latest five-second,
+  steady-speed window with confirmed lead-free and non-stopping telemetry.
+- Published recovery uses `longitudinalPlanSP.finalLimiter.recovering`, which also
+  includes Combined Speed acceleration ramps. The report shows whether observed
+  Combined Speed states were off, assigning authority to the model, or assigning
+  authority to cruise. On older recordings, planner acceleration above a
+  nonbraking model during a clear-road speed deficit is labeled inferred.
+- The transition count records changes into a different nonzero `alertSound`.
+  The separate emulated count replays soundd starts on observed states, using the
+  episode families emitted by the recorded build. A new episode can start the
+  same sound. Re-showing a preempted episode does not replay it. This estimates
+  starts from the log and has no access to actual audio-device playback or the
+  sound daemon's polling phase. Rates use observed alert-state time. Visual-only
+  selections have no nonzero sound throughout the selected type or episode.
+- Stop approaches start at 40 mph or above and need at least one second of
+  commanded or measured deceleration at or below −0.3 m/s². The near-stop
+  threshold is 5 mph. The report records standstill below 0.3 m/s when present,
+  or the minimum before a speed rebound of at least 2 mph or the end of coverage.
+  A rebound resets the approach and requires reaching 40 mph again. The outcome
+  identifies driver braking, interrupted longitudinal control, or continuous
+  control. Recovery lookback uses the ten seconds before sustained braking began.
+- Lane-change rows distinguish cancellation before a start, abort after a start,
+  confirmed completion, and incomplete evidence. Reasons report observed signal
+  changes, torque, blockers, or gaps in evidence. A direct starting-to-off
+  transition with sparse telemetry can remain undetermined.
 - Engagement counts when controls are enabled or a control axis is active.
   Overrides count rising pedal or steering-press signals while engaged.
-  Missing segments and telemetry gaps break continuity. Qlogs sample more
-  sparsely and can miss brief alerts, controls transitions and extrema.
+  Up to 100 ms of timestamp overlap at adjacent segment boundaries is merged.
+  Missing segments and telemetry gaps break continuity. Qlogs can miss brief
+  alerts, control transitions and extrema.
 
 JSON uses numeric seconds from route start for event times, plus ISO clock times
-where available. It records the input segment numbers and selected log formats.
+where available. Both outputs show coverage per section, including valid service
+frames and counts of car-state frames that could be matched with required signals.
