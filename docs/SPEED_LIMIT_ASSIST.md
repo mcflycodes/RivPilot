@@ -73,7 +73,12 @@ mapd_manager remains subject to process-health monitoring: genuine process death
 The source, sign and offset target must agree continuously for two seconds before
 application. A sign, source or offset change restarts qualification in either direction.
 The previous qualified limit remains for a fixed two-second grace after its last
-qualified observation. Flickering returns cannot renew that deadline. After grace,
+qualified observation. An uninterrupted nonzero change anchors grace at the first
+replacement frame, so its two-second hold completes without a loss frame. Returning
+to the same qualified limit within grace reuses its qualification while live; the
+original loss deadline remains fixed until two continuous seconds of recovery. A
+second interruption after that deadline loses the limit. Flickering returns cannot
+renew that deadline. After grace,
 the last authorized target persists, capped by the selection, until a qualified map
 limit replaces it or Assist is disabled or longitudinal control disengages.
 
@@ -103,9 +108,11 @@ while adapting to a positive target at a positive, fresh distance, bounded at
 Higher signs are never applied early. These inputs
 remain subordinate to other planner braking and stop constraints.
 
-The producer's solution window is 2.5 seconds. The planner requires receipt within
+The producer's solution window is 3.5 seconds: one native loop, one bridge interval
+for prior-observation dating, one for delivery of the next publish, and 0.5 seconds
+for work and scheduling jitter. Duplicate generations never renew the expiry. The planner requires receipt within
 1.5 seconds and GPS within 3 seconds, without extending the producer's expiry.
-The maximum originating solution age authorizing a new target is 4.5 seconds including
+The maximum originating solution age authorizing a new target is 5.5 seconds including
 grace; unchanged target retention can persist longer. The shared monotonic clock is
 required, so replay across boots must translate timestamps. Map freshness does not
 establish when a road sign was surveyed.

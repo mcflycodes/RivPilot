@@ -1780,7 +1780,17 @@
     "tools/rivpilot/tests/test_mapd_sessions.py::test_failed_ignition_refund_is_attempted_once_per_park[EIO]",
     "tools/rivpilot/tests/test_mapd_sessions.py::test_non_io_error_does_not_clear_park_skip",
     "tools/rivpilot/tests/test_mapd_sessions.py::test_recursive_json_is_corrupt_state",
-    "tools/rivpilot/tests/test_mapd_thermal.py::test_thermal_failure_reuses_source_on_next_attempt"
+    "tools/rivpilot/tests/test_mapd_thermal.py::test_thermal_failure_reuses_source_on_next_attempt",
+    "tools/rivpilot/tests/test_sla_freshness.py::test_duplicate_generation_tick_covers_next_publish_without_renewing_expiry",
+    "tools/rivpilot/tests/test_sla_freshness.py::test_flicker_cannot_renew_original_grace",
+    "tools/rivpilot/tests/test_sla_freshness.py::test_nonzero_change_has_no_loss_frame_and_preserves_qualification_timing[10.0]",
+    "tools/rivpilot/tests/test_sla_freshness.py::test_nonzero_change_has_no_loss_frame_and_preserves_qualification_timing[30.0]",
+    "tools/rivpilot/tests/test_sla_freshness.py::test_real_stall_loses_limit_within_budget",
+    "tools/rivpilot/tests/test_sla_freshness.py::test_same_limit_returns_inside_grace_without_loss_or_requalification",
+    "tools/rivpilot/tests/test_sla_freshness.py::test_strict_loss_for_unusable_road_or_envelope[expiry]",
+    "tools/rivpilot/tests/test_sla_freshness.py::test_strict_loss_for_unusable_road_or_envelope[gps]",
+    "tools/rivpilot/tests/test_sla_freshness.py::test_strict_loss_for_unusable_road_or_envelope[invalid]",
+    "tools/rivpilot/tests/test_sla_freshness.py::test_strict_loss_for_unusable_road_or_envelope[zero]"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

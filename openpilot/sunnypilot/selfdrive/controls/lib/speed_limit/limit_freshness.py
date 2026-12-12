@@ -14,6 +14,7 @@ import time
 import math
 
 from openpilot.cereal import custom
+from openpilot.sunnypilot.mapd.live_map_data.solution_freshness import MAX_SOLUTION_AGE
 
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
 
@@ -65,7 +66,7 @@ def solution_is_unexpired(sm, now: float) -> bool:
     expiry_ns = int(sm[SOURCE_SERVICE[SpeedLimitSource.map]].solutionExpiryMonoTime)
   except (AttributeError, KeyError, TypeError, ValueError):
     return False
-  return expiry_ns > 0 and now <= expiry_ns / 1e9 <= now + 3.0
+  return expiry_ns > 0 and now <= expiry_ns / 1e9 <= now + MAX_SOLUTION_AGE
 
 
 class FreshLimit:
@@ -80,6 +81,7 @@ class FreshLimit:
     self.applied: tuple | None = None  # (source, speed limit) SLA is given: a candidate that completed its hold
     self.applied_seen: float | None = None  # monotonic time of the last frame the applied limit was current with its hold complete
     self.deadline: float | None = None  # monotonic time the applied limit is kept until, fixed when its data stopped
+    self.recovering = False
     self.retained_limit = 0.
     self.speed_limit = 0.
     self.speed_limit_final = 0.
@@ -120,7 +122,12 @@ class FreshLimit:
     current_limit = current_speed_limit(sm, resolver, now)
     final = float(getattr(resolver, "speed_limit_final_last", 0.))
     current = (getattr(resolver, "source", None), current_limit, final) if current_limit > 0. and math.isfinite(final) else None
+    previous = self.candidate
     if current != self.candidate:
+      # Only a return inside the original grace can reuse qualification. A second
+      # interruption cancels recovery; it does not move the original deadline.
+      self.recovering = (current is not None and current == self.applied and
+                         self.deadline is not None and now <= self.deadline)
       self.candidate, self.candidate_since = current, now
     held = current is not None and self.candidate_since is not None and now - self.candidate_since >= HOLD
     if not engaged:
@@ -128,6 +135,7 @@ class FreshLimit:
       self.loss_notified = self.loss_pending = False
       self.last_target = self.engagement_target = None
       self.retained_limit = 0.
+      self.recovering = False
       self.applied = self.deadline = None  # terminal: nothing applied or held outlives a disengagement
     elif held:
       self.loss_notified = self.loss_pending = False
@@ -138,8 +146,12 @@ class FreshLimit:
     elif self.applied is not None:
       if self.deadline is None:
         assert self.applied_seen is not None
-        self.deadline = self.applied_seen + GRACE
-      if not now <= self.deadline:
+        # A live nonzero replacement starts its hold on this frame. Bridge that
+        # hold from the same frame, avoiding the one-frame hole between clocks.
+        # Subsequent changes/flicker cannot restart this fixed deadline.
+        transition = current is not None and previous == self.applied
+        self.deadline = (now if transition else self.applied_seen) + GRACE
+      if not now <= self.deadline and not (self.recovering and current == self.applied):
         self.loss_pending = True
         self.applied = self.deadline = None
     if self.deadline is not None:
