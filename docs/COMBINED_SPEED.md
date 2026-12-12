@@ -813,7 +813,7 @@ model acceleration recover toward the existing effective cruise target. Set it t
 `0` to restore the original Autospeed minimum; the planner refreshes it within
 0.5 seconds. Combined Speed ON does not use this feature.
 
-Recovery starts beyond 3 mph below target and continues until within 1 mph.
+Recovery starts beyond 5 mph below target and continues until within 1 mph.
 Every frame reuses SpeedGuard's explanations and the arbiter's stop/lead
 classification. Engagement, healthy model/plan/radar/MPC inputs, no driver override,
 no forced deceleration, no lead constraint, no binding curve/map cap and no

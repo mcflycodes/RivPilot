@@ -55,6 +55,7 @@ MODEL_SWITCH_REFRESH_FRAMES = 10  # 0.5 s at the 20 Hz planner rate
 # on-screen tap needs 20 mph / 30 km/h, this is the backstop
 MODEL_SWITCH_MIN_SPEED = HANDBACK_MIN_SPEED
 MODEL_SWITCH_JERK = 1.0  # m/s^3
+SPEED_RECOVERY_DEFICIT = 5.0 * CV.MPH_TO_MS  # reserve intervention for a substantial clear-road deficit
 COMBINED_STOP_JERK = 8.0  # m/s^3: 0.4 m/s^2 per model frame; soft stop entry without positive cruise easing
 # PR #35 follow-up raw-exit hold study: longer quiet-track confirmation reduces
 # noise cycling; retain the shorter hold for dropouts and departed leads.
@@ -214,7 +215,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     """Raise only a nonbraking Autospeed candidate; all other candidates still take the minimum.
 
     Share SpeedGuard's current-frame explanations, not its alert/allowance timer.
-    Enter beyond 3 mph and finish within 1 mph; a new constraint revokes this frame.
+    Enter beyond 5 mph and finish within 1 mph; a new constraint revokes this frame.
     """
     recovering = getattr(self, 'speed_recovering', False)
     self.speed_recovering = False
@@ -242,7 +243,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                       and all(service_ok(sm, name) for name in ('carControl', 'carState', 'controlsState', 'selfdriveState'))),
       gas_pressed=cs.gasPressed, brake_pressed=cs.brakePressed,
       override=override, force_decel=sm['controlsState'].forceDecel)
-    threshold = speed_guard.RESOLVED_V if recovering else speed_guard.DEFICIT_V
+    threshold = speed_guard.RESOLVED_V if recovering else SPEED_RECOVERY_DEFICIT
     if (not guard_inputs.long_active or not all(math.isfinite(v) for v in (target, cs.vEgo, model_accel, curve_offset, previous))
         or target - cs.vEgo <= threshold or inputs.model_should_stop or inputs.model_accel < 0. or model_accel < 0.
         or self.speed_guard._reasons(guard_inputs, progress=False)):

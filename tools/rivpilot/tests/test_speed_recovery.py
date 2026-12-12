@@ -128,3 +128,13 @@ def test_default_and_live_disable(monkeypatch):
   for _ in range(10):
     step(p, sm)
   assert not p.speed_recovering and p.output_a_target == pytest.approx(.05)
+
+
+def test_small_deficit_does_not_start_recovery(monkeypatch):
+  # Episode-two-like small positive requests before a developing stop must remain
+  # with the model: a three-to-four mph shortfall alone is insufficient admission.
+  p, sm = setup(monkeypatch)
+  sm['carState'].vEgo = 66 * CV.MPH_TO_MS
+  for _ in range(40):
+    assert step(p, sm) == pytest.approx(.05)
+    assert not p.speed_recovering

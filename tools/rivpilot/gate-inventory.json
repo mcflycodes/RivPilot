@@ -2021,7 +2021,8 @@
     "tools/rivpilot/tests/test_speed_recovery.py::test_constraints_revoke_recovery_in_same_cycle[modelBrake]",
     "tools/rivpilot/tests/test_speed_recovery.py::test_combined_path_never_uses_recovery[False]",
     "tools/rivpilot/tests/test_speed_recovery.py::test_combined_path_never_uses_recovery[True]",
-    "tools/rivpilot/tests/test_speed_recovery.py::test_default_and_live_disable"
+    "tools/rivpilot/tests/test_speed_recovery.py::test_default_and_live_disable",
+    "tools/rivpilot/tests/test_speed_recovery.py::test_small_deficit_does_not_start_recovery"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,
