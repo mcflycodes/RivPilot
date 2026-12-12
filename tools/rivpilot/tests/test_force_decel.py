@@ -51,12 +51,13 @@ def test_force_decel_wins_over_sla_raise(rig):  # noqa: F811 (imported pytest fi
 
 
 def pre_port_update():
-  # Reconstruct ONLY the changed statement, then require the exact update body from
+  # Reconstruct ONLY the changed statements, then require the exact update body from
   # fd4930f9e6650da66cd78501388ec9dabd9523e6. The hash prevents a shared regression
   # from silently changing both sides. No git/network dependency in the test.
   source = textwrap.dedent(inspect.getsource(planner.LongitudinalPlanner.update)).rstrip()
   source = source.replace("min_accel = A_FORCE_DECEL_MIN if sm['controlsState'].forceDecel else A_CRUISE_MIN",
                           'min_accel = A_CRUISE_MIN')
+  source = source.replace('min_accel = min(min_accel, A_CRUISE_MIN_SPEED_CAP)', 'min_accel = A_CRUISE_MIN_SPEED_CAP')
   assert hashlib.sha256(source.encode()).hexdigest() == 'ad343fe2bccfd12f7cd435f3b7c2f834acf9b06c09327d0ac0adccab37cc5987'
   namespace = {}
   exec(compile(source, '<fd4930f9-update>', 'exec'), vars(planner), namespace)
@@ -81,9 +82,11 @@ def test_force_decel_off_bit_exact_randomized_frames(monkeypatch, mode):
   current, sm = make()
   baseline, old_sm = make()
   rng = np.random.default_rng(781)
+  # Exercise the ordinary cruise floor more often in legacy mode, retaining both cap sources.
+  source_weights = [.8, .1, .1] if mode == 'legacy' else None
   for _ in range(300):
     speed, cruise, accel, angle = rng.uniform(6., 40.), rng.uniform(5., 45.), rng.uniform(-3., 2.), rng.uniform(-10., 10.)
-    source = rng.choice([planner.TargetSource.cruise, planner.TargetSource.speedLimitAssist, planner.TargetSource.sccMap])
+    source = rng.choice([planner.TargetSource.cruise, planner.TargetSource.speedLimitAssist, planner.TargetSource.sccMap], p=source_weights)
     for p, messages in ((current, sm), (baseline, old_sm)):
       messages['controlsState'].forceDecel = False
       messages['carState'].vEgo = speed

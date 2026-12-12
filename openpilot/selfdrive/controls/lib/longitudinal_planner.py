@@ -445,7 +445,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       turn_accel_limit = limit_accel_in_turns(v_ego, steer_angle_without_offset, self.CP)
       max_accel = min(get_max_accel(v_ego), turn_accel_limit)
       if self.source != TargetSource.cruise:
-        min_accel = A_CRUISE_MIN_SPEED_CAP
+        min_accel = min(min_accel, A_CRUISE_MIN_SPEED_CAP)
     self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, prev_output_a_target, self.dt, max_accel, min_accel)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
