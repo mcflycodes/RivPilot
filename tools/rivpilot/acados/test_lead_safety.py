@@ -19,6 +19,7 @@ from tools.rivpilot.tests import host_env
 # Fail collection, never skip or install a substitute, if the native solver is absent.
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib import acados_ocp_solver_pyx as native
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib import long_mpc
 from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner, CONTROL_N_T_IDX, get_cruise_accel, ACCEL_MAX, ACCEL_MIN, A_CRUISE_MIN
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
@@ -70,7 +71,8 @@ class Rig:
     self.lead_tau = 1.5
     self.shadow_boost = AccelBoost()
 
-  def step(self, raw=0., gap=None, lead_v=0., lead_a=0., stop_plan=False, recorded=None, track='leadOne', radar_valid=True):
+  def step(self, raw=0., gap=None, lead_v=0., lead_a=0., stop_plan=False, recorded=None, track='leadOne',
+           radar_valid=True, model_lead_a=None, ego_launch=False):
     self.t += DT
     cs = self.source['carState']
     cs.vEgo, cs.aEgo, cs.standstill = self.speed, self.accel, self.speed < .01
@@ -79,6 +81,9 @@ class Rig:
     md.position.t = times.tolist()
     md.velocity.x = (np.linspace(self.speed, 0., 33) if stop_plan else np.full(33, max(0., self.speed - 1.))).tolist()
     md.position.x = (times * max(1., self.speed - 1.)).tolist()
+    if ego_launch:
+      md.velocity.x = (self.speed + .8 * times).tolist()
+      md.position.x = (self.speed * times + .4 * times**2).tolist()
     if recorded:
       md.position.t = recorded['times']
       md.velocity.x = (np.asarray(recorded['plan']['v']) * self.speed).tolist()
@@ -95,7 +100,7 @@ class Rig:
     lead.aLeadK, lead.aLeadTau, lead.modelProb = lead_a, self.lead_tau, 1.
     # Consistent model/radar acceleration, with confidence enabling the real FCW path.
     for ml in md.leadsV3:
-      ml.a = [lead_a] * 6
+      ml.a = [lead_a if model_lead_a is None else model_lead_a] * 6
     events = []
     for s in self.services:
       event = messaging.new_message(s)
@@ -551,3 +556,97 @@ def test_native_shadow_off_filter_history():
       row = r.step(.5, 40., r.speed - 5., recorded=fast if n % 40 < 20 else None)
       rows.append(row)
     save('shadow_off_history', {'ON': rows})
+
+
+# Pinned fd4930f9 lead computation: compare identical native planner/plant histories.
+def baseline_process_lead(self, model_lead, radar_lead):
+  v_ego = self.x0[1]
+  if radar_lead is not None and radar_lead.present:
+    x_lead = radar_lead.dRel
+    v_lead = radar_lead.vLead
+    a_lead = radar_lead.aLeadK
+    a_lead_tau = radar_lead.aLeadTau
+    model_prob = radar_lead.modelProb
+  else:
+    # Fake a fast lead car, so mpc can keep running in the same mode
+    x_lead = 50.0
+    v_lead = v_ego + 10.0
+    a_lead = 0.0
+    a_lead_tau = long_mpc._LEAD_ACCEL_TAU
+    model_prob = 0.0
+
+  # MPC will not converge if immediate crash is expected
+  # Clip lead distance to what is still possible to brake for
+  min_x_lead = long_mpc.MIN_X_LEAD_FACTOR * (v_ego + v_lead) * (v_ego - v_lead) / (-long_mpc.ACCEL_MIN * 2)
+  x_lead = np.clip(x_lead, min_x_lead, 1e8)
+  v_lead = np.clip(v_lead, 0.0, 1e8)
+  a_lead = np.clip(a_lead, -10., 5.)
+
+  # radar only lead traj estimate
+  a_radar = a_lead * np.exp(-a_lead_tau * (long_mpc.T_IDXS**2) / 2.)
+  radar_xv = self.integrate_lead(x_lead, v_lead, a_radar)
+
+  if model_lead is not None and model_prob > 0.5:
+    a_model = np.interp(long_mpc.T_IDXS, long_mpc.ModelConstants.LEAD_T_IDXS, np.clip(model_lead.a, -10., long_mpc.CLIP_MODEL_LEAD_ACCEL))
+    a_lead_traj = np.clip(a_model + (a_lead - a_model[0]) * long_mpc.RADAR_RESIDUAL_W, -10., np.maximum(a_radar, long_mpc.CLIP_MODEL_LEAD_ACCEL))
+    lead_xv = self.integrate_lead(x_lead, v_lead, a_lead_traj)
+
+    # smoothly fall back to the more pessimistic radar trajectory when radar requires hard braking
+    x_obs_radar = radar_xv[:, 0] + long_mpc.get_stopped_equivalence_factor(radar_xv[:, 1], brake=-long_mpc.ACCEL_MIN)
+    a_req = v_ego**2 / (2. * max(np.min(x_obs_radar) - long_mpc.STOP_DISTANCE, 0.5))
+    w = np.interp(a_req, long_mpc.LEAD_FALLBACK_RANGE, [0.0, 1.0])
+    if w > 0.0:
+      x_obs_fused_comfort = lead_xv[:, 0] + long_mpc.get_stopped_equivalence_factor(lead_xv[:, 1])
+      x_obs_radar_comfort = radar_xv[:, 0] + long_mpc.get_stopped_equivalence_factor(radar_xv[:, 1])
+      pessimistic = np.where((x_obs_radar_comfort < x_obs_fused_comfort)[:, None], radar_xv, lead_xv)
+      lead_xv = (1.0 - w) * lead_xv + w * pessimistic
+    return lead_xv
+
+  return radar_xv
+
+
+
+@pytest.mark.parametrize('enabled', [False, True], ids=['combined_off', 'combined_on'])
+@pytest.mark.parametrize('scenario', ['short_gap_braking', 'short_gap_hard_braking', 'stopped_40mph', 'optimistic_launch'])
+def test_native_radar_fallback(scenario, enabled):
+  runs = {}
+  for version in ('BEFORE', 'AFTER'):
+    with pytest.MonkeyPatch.context() as patch:
+      if version == 'BEFORE':
+        patch.setattr(LongitudinalMpc, 'process_lead', baseline_process_lead)
+      speed = 0. if scenario == 'optimistic_launch' else 40. * MPH
+      r = Rig(patch, enabled, speed=speed, personality='aggressive')
+      braking = scenario.startswith('short_gap')
+      lead_v = speed if braking else 0.
+      lead_x = speed * 1.5 if braking else 80. if scenario == 'stopped_40mph' else 6.
+      rows = []
+      for n in range(400):
+        # Optimistic vision requests +2 m/s² while radar observes braking or
+        # a stationary lead for three seconds, then a gentle actual launch.
+        decel = 5. if scenario == 'short_gap_hard_braking' else 3.5
+        lead_a = (-decel if lead_v > 0. else 0.) if braking else (
+          .6 if scenario == 'optimistic_launch' and n >= 60 else 0.)
+        row = r.step(.5, lead_x - r.distance, lead_v, lead_a, model_lead_a=2.,
+                     ego_launch=scenario == 'optimistic_launch')
+        rows.append(row)
+        next_lead_v = max(0., lead_v + DT * lead_a)
+        lead_x += (lead_v + next_lead_v) * DT / 2
+        lead_v = next_lead_v
+      runs[version] = rows
+  stats = save(f'radar_fallback_{scenario}_{enabled}', runs)
+  before, after = stats['BEFORE'], stats['AFTER']
+  assert after['min_gap'] >= before['min_gap'] - .001
+  if before['min_ttc'] is not None:
+    # TTC is instantaneous gap/closing speed, not stopping margin. Above the
+    # existing suite's 2 s bound, a tiny dip can accompany a larger final gap
+    # and lower peak braking; retain it in the report, never call it unchanged.
+    # Below that bound (severe braking), require strict non-regression.
+    assert after['min_ttc'] is None or after['min_ttc'] >= min(2., before['min_ttc']) - .001
+  assert after['min_gap'] > long_mpc.CRASH_DISTANCE
+  assert not after['fcw']
+  if scenario == 'optimistic_launch':
+    # The ideal plant integrates small solver residuals: bound pre-launch
+    # travel to 3 cm, and require less motion than the pinned fallback.
+    assert max(row['x'] for row in runs['AFTER'][:60]) < .03
+    assert runs['AFTER'][59]['x'] <= runs['BEFORE'][59]['x'] + 1e-6
+    assert runs['AFTER'][-1]['x'] > 1.
