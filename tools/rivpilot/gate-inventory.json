@@ -1980,7 +1980,14 @@
     "tools/rivpilot/tests/test_sla_sign_freshness.py::test_stalled_generation_cancels_raise_at_expiry_without_waiting_for_grace[combined-off-raise-off]",
     "tools/rivpilot/tests/test_sla_sign_freshness.py::test_stalled_generation_cancels_raise_at_expiry_without_waiting_for_grace[combined-off-raise-on]",
     "tools/rivpilot/tests/test_sla_sign_freshness.py::test_stalled_generation_cancels_raise_at_expiry_without_waiting_for_grace[combined-on-raise-off]",
-    "tools/rivpilot/tests/test_sla_sign_freshness.py::test_stalled_generation_cancels_raise_at_expiry_without_waiting_for_grace[combined-on-raise-on]"
+    "tools/rivpilot/tests/test_sla_sign_freshness.py::test_stalled_generation_cancels_raise_at_expiry_without_waiting_for_grace[combined-on-raise-on]",
+    "tools/rivpilot/tests/test_lane_change.py::TestLaneChange::test_held_torque_counts_only_signalled_samples",
+    "tools/rivpilot/tests/test_lane_change.py::test_edge_clearance_counts_only_clear_samples_for_preheld_torque",
+    "tools/rivpilot/tests/test_lane_change.py::test_held_nudge_21_mph_turn_ramp_aborts",
+    "tools/rivpilot/tests/test_lane_change.py::test_held_nudge_lane_change_profile_completes",
+    "tools/rivpilot/tests/test_lane_change.py::test_held_start_angle_guard_window_and_fresh_nudge_unchanged",
+    "tools/rivpilot/tests/test_lane_change.py::test_engagement_with_existing_signal_requires_fresh_nudge",
+    "tools/rivpilot/tests/test_lane_change.py::test_d10_held_nudge_aborts_before_developing"
   ],
   "upstream_modules": {
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,

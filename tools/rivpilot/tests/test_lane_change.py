@@ -7,6 +7,7 @@ from unittest import TestCase, mock
 
 from . import host_env
 from openpilot.cereal import log
+from openpilot.common.constants import CV
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.sunnypilot.selfdrive.controls.lib import auto_lane_change, lane_turn_desire
 
@@ -66,7 +67,8 @@ class TestLaneChange(TestCase):
       assert step(dh, cs) == START
       dh = helper()
       step(dh, state('none', 1.73 * sign), 20)
-      assert step(dh, state(side, 1.73 * sign), 40) == PRE
+      assert step(dh, state(side, 1.73 * sign), 6) == PRE
+      assert step(dh, state(side, 1.73 * sign)) == START
 
   def test_deliberate_highway_both_directions(self):
     for brand in ('rivian', 'other'):
@@ -173,20 +175,18 @@ class TestLaneChange(TestCase):
     assert replay('d8_first') == (1, 1)
     assert replay('d8_second') == (1, 0)
 
-  def test_held_torque_requires_release(self):
-    for side, sign in [('left', 1), ('right', -1)]:
-      dh = helper()
-      cs = state(side, 4 * sign)
-      assert step(dh, cs, 40) == PRE
-      cs.steeringTorque = 0.
-      cs.steeringPressed = False
-      step(dh, cs)
-      cs.steeringTorque = 4 * sign
-      cs.steeringPressed = True
-      assert step(dh, cs, 6) == START
+  def test_held_torque_counts_only_signalled_samples(self):
+    # Held torque now qualifies without release, using only signalled samples.
+    for brand, samples in [('rivian', 6), ('toyota', 6)]:
+      for side, sign in [('left', 1), ('right', -1)]:
+        dh = helper(brand=brand)
+        assert step(dh, state('none', 4 * sign), 100) == OFF
+        cs = state(side, 4 * sign)
+        assert step(dh, cs, samples) == PRE
+        assert step(dh, cs) == START
 
   def test_resting_and_short_pulses(self):
-    for torque in (0.73, 1.0, 1.19):
+    for torque in (0.73, 1.0, 1.19, 1.2):
       dh = helper()
       cs = state()
       step(dh, cs)
@@ -223,10 +223,8 @@ class TestLaneChange(TestCase):
       step(dh, state('none', 4 * sign))
       cs = state(side, 4 * sign)
       assert step(dh, cs, edge=True) == PRE
-      assert step(dh, cs) == PRE
-      assert step(dh, cs, 20) == PRE  # Pre-signal held torque never gains a fresh rise.
-      step(dh, state(side))
-      assert step(dh, cs, 2) == START
+      assert step(dh, cs, 5) == PRE
+      assert step(dh, cs) == START  # All six clear-side samples are required.
       for block in ('edge', 'bsm'):
         dh, cs = helper(), state(side)
         step(dh, cs)
@@ -361,6 +359,15 @@ class TestLaneChange(TestCase):
     assert step(dh, cs, 30) == OFF
 
   def test_off_unchanged_and_low_speed_turn_after_change(self):
+    for brand in ('rivian', 'toyota'):
+      for side, sign, desire in [('left', 1, log.Desire.turnLeft), ('right', -1, log.Desire.turnRight)]:
+        for mph in (0., 18.99, 19., 19.99):
+          dh = helper(brand=brand)
+          cs = state('none', 4 * sign, mph * CV.MPH_TO_MS)
+          assert step(dh, cs, 20) == OFF
+          cs.leftBlinker, cs.rightBlinker = side == 'left', side == 'right'
+          assert step(dh, cs, 20) == OFF
+          assert dh.desire == (desire if mph < 19 else log.Desire.none)
     dh, cs = helper(-1), state('left', 4.)
     assert step(dh, cs, 100) == OFF
     cs.vEgo = 0.
@@ -381,11 +388,13 @@ class TestLaneChange(TestCase):
     assert dh.desire == log.Desire.turnLeft
 
   def test_incident_replays(self):
+    # d10 may enter START, but must abort during the guarded start window (tested below).
+    # c9 and d6_7 still reach the angle abort before confirmation.
     for name in ('c3_4', 'c9', 'd6_7', 'd10'):
       arms, starts = replay(name)
       assert arms <= 1, (name, arms, starts)
       assert starts <= 1, (name, arms, starts)
-      assert starts == (1 if name == "c3_4" else 0), (name, arms, starts)
+      assert starts == (1 if name in ("c3_4", "d10") else 0), (name, arms, starts)
 
   def test_base_replay_regression(self):
     # Exact public-base source snapshots keep replay portable to the gate's git-free copy.
@@ -407,10 +416,10 @@ class TestLaneChange(TestCase):
     dh.AutoLaneChangeController = BaseController
     for name, expected in [('c3_4', (4, 4)), ('c9', (1, 1)), ('d6_7', (4, 2)), ('d10', (3, 2))]:
       assert replay(name, dh.DesireHelper) == expected
-      assert replay(name) == (1, 1 if name == "c3_4" else 0)
+      assert replay(name) == (1, 1 if name in ("c3_4", "d10") else 0)
 
 
-def test_obstacle_clearance_cannot_create_a_release_for_preheld_torque():
+def test_edge_clearance_counts_only_clear_samples_for_preheld_torque():
   for brand in ('rivian', 'toyota'):
     for side, sign in [('left', 1), ('right', -1)]:
       dh = helper(brand=brand)
@@ -418,10 +427,7 @@ def test_obstacle_clearance_cannot_create_a_release_for_preheld_torque():
       step(dh, cs)
       cs.leftBlinker, cs.rightBlinker = side == 'left', side == 'right'
       assert step(dh, cs, 10, edge=True) == PRE
-      assert step(dh, cs, 20) == PRE
-      cs.steeringTorque, cs.steeringPressed = 0., False
-      step(dh, cs)
-      cs.steeringTorque, cs.steeringPressed = 4 * sign, True
+      assert step(dh, cs) == PRE
       assert step(dh, cs, 10) == START
 
 
@@ -440,3 +446,85 @@ def test_bsm_then_edge_cannot_reauthorize_a_held_nudge():
     step(dh, cs)
     cs.steeringTorque, cs.steeringPressed = 4., True
     assert step(dh, cs, 10) == START
+
+
+def test_held_nudge_21_mph_turn_ramp_aborts():
+  for side, sign in [('left', 1), ('right', -1)]:
+    for ramp_after_start in (False, True):
+      dh = helper()
+      step(dh, state('none', 4 * sign))
+      cs = state(side, 4 * sign, 21 * CV.MPH_TO_MS)
+      assert step(dh, cs) == PRE
+      if ramp_after_start:
+        assert step(dh, cs, 6) == START
+        # Releasing after commitment must not remove the held-start angle guard.
+        cs.steeringTorque, cs.steeringPressed = 0., False
+      for angle in (3., 6., 9., 12., 15.):
+        cs.steeringAngleDeg = angle * sign
+        assert step(dh, cs) == (START if ramp_after_start else PRE)
+      cs.steeringAngleDeg = 18. * sign
+      assert step(dh, cs) == OFF
+      assert dh.desire == log.Desire.none
+      cs.steeringAngleDeg = 0.
+      assert step(dh, cs, 40) == OFF  # The consumed signal cannot retry.
+
+
+def test_held_nudge_lane_change_profile_completes():
+  for side, sign in [('left', 1), ('right', -1)]:
+    dh = helper()
+    step(dh, state('none', 4 * sign))
+    cs = state(side, 4 * sign, 21 * CV.MPH_TO_MS)
+    assert step(dh, cs, 6) == PRE
+    assert step(dh, cs) == START
+    for angle in (2., 4., 6., 8., 8., 6., 4., 2., 0., 0.):
+      cs.steeringAngleDeg = angle * sign
+      assert step(dh, cs) == START
+    assert step(dh, cs, prob=0.) == OFF
+    assert dh.desire == log.Desire.none
+
+
+def test_held_start_angle_guard_window_and_fresh_nudge_unchanged():
+  for held in (False, True):
+    for elapsed_frames in (9, 10):
+      dh = helper()
+      step(dh, state('none', 4. if held else 0.))
+      cs = state('left', 4.)
+      assert step(dh, cs) == PRE
+      assert step(dh, cs, 6 if held else 1) == START
+      assert step(dh, cs, elapsed_frames) == START
+      cs.steeringAngleDeg = 15.01
+      # At 0.50 s held starts still abort; at 0.55 s the guard has expired.
+      assert step(dh, cs) == (OFF if held and elapsed_frames == 9 else START)
+
+
+def test_engagement_with_existing_signal_requires_fresh_nudge():
+  for brand in ('rivian', 'toyota'):
+    for side, sign in [('left', 1), ('right', -1)]:
+      for signal_already_on in (False, True):
+        dh = helper(brand=brand)
+        cs = state(side if signal_already_on else 'none', 4 * sign)
+        assert step(dh, cs, 20, active=False) == OFF
+        cs.leftBlinker, cs.rightBlinker = side == 'left', side == 'right'
+        assert step(dh, cs, 40) == PRE
+        cs.steeringTorque, cs.steeringPressed = 0., False
+        assert step(dh, cs) == PRE
+        cs.steeringTorque, cs.steeringPressed = 4 * sign, True
+        assert step(dh, cs, 1 if brand == 'rivian' else 5) == PRE
+        assert step(dh, cs) == START
+
+
+def test_d10_held_nudge_aborts_before_developing():
+  dh = helper()
+  starts = aborts = 0
+  for row in csv.DictReader((FIXTURES / 'd10.csv').open()):
+    v = {k: float(value) for k, value in row.items()}
+    cs = SimpleNamespace(**v)
+    old, elapsed = dh.lane_change_state, dh.lane_change_timer
+    dh.update(cs, bool(v['latActive']), v['laneChangeProb'], bool(v['leftEdge']), bool(v['rightEdge']), bsm_valid=True)
+    starts += old != START and dh.lane_change_state == START
+    if old == START and dh.lane_change_state == OFF:
+      assert dh.held_nudge
+      assert abs(cs.steeringAngleDeg) > 15
+      assert elapsed + 0.05 <= 0.5
+      aborts += 1
+  assert starts == aborts == 1

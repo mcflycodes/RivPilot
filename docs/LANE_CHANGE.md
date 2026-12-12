@@ -1,14 +1,20 @@
 # Blinker lane changes
 
-Rivian changes require a signal and fresh directional nudge in every non-Off mode,
+Rivian changes require a signal and directional nudge in every non-Off mode,
 including stored timer settings. The floor is 20 mph; 35 mph is supported. The
 **1.2 Nm nudge threshold is provisional pending a labeled drive**.
 
 ## Initiation and one attempt per activation
 
-Directional torque must exceed 1.2 Nm for two consecutive 20 Hz samples while the
-signal is on. A rise first observed with signal-on may count that sample; pre-held
-torque must release and rise again. No pre-signal or post-signal duration counts.
+Fresh directional torque must exceed 1.2 Nm for two consecutive 20 Hz samples while
+the signal is on. A rise first observed with signal-on may count that sample.
+Pre-held torque can qualify without release, but must remain above the threshold
+for 0.3 seconds after signal onset, measured only while the target side is clear.
+That signal onset must occur while lateral control is already active. Engaging
+with a signal already on (or switching it on at engagement) cannot authorize a
+held nudge; a fresh nudge after engagement still works. No pre-signal or
+post-signal duration counts. Releasing before confirmation returns to the fresh
+nudge rule.
 Arming consumes the activation, even if canceled. Both signals must remain off for
 one second before a fresh activation can arm again. Opposite cancellation flashes
 and short off gaps do not re-arm. The first turn-lane move may start; waiting and
@@ -16,14 +22,20 @@ turning on that same signal cannot produce another attempt.
 
 Target road-edge and occupied-BSM flags block starts without a nudge bypass. Blocked
 duration is discarded, including a blocked signal-on sample. After edge clearance,
-a nudge that already qualified as a fresh rise during this activation may remain held and qualify using only
-new clear-side samples while still signaled. Edge blockage never turns pre-signal held torque into a fresh
-rise.
+an eligible nudge may remain held and qualify using only new clear-side samples
+while still signaled; a pre-held nudge still needs the full 0.3 seconds. Edge
+clearance cannot authorize held torque from an engagement with an existing signal.
 After BSM clearance, release and a fresh nudge are required. Confirmation cancels
 on braking, loss/change of signal, lateral inactivity, low speed, wheel angle beyond
-15 degrees or opposing confirmation torque above 2.0 Nm. A committed change keeps
-its original direction and may complete after a tap's lamps end. The helper has a
-10-second timeout; low-speed turn desire remains separate.
+15 degrees or opposing confirmation torque above 2.0 Nm.
+
+For a Rivian start authorized by a pre-held nudge, the 15-degree wheel-angle abort
+remains armed through the first 0.5 seconds of laneChangeStarting, even if torque
+releases or the tap's lamps end. This rejects a developing intersection turn;
+a sub-10-degree lane-change wheel profile can continue normally. Fresh-nudge starts
+retain their existing behavior: the angle guard applies before confirmation only.
+A committed change keeps its original direction and may complete after a tap's
+lamps end. The helper has a 10-second timeout; low-speed turn desire remains separate.
 
 ## Driver hand-back and visible pause
 
@@ -131,13 +143,15 @@ needs separate work. BSM availability alone cannot establish detection accuracy.
 
 ## Non-Rivian changes relative to main
 
-Main had no 0.30 s nudge hold. This PR adds a fresh-directional 0.30 s
-steeringPressed hold for other brands, without the Rivian raw torque threshold.
-Their timer modes remain available without a nudge. Shared changes consume one
-attempt per activation, require one second off to re-arm, remove the road-edge
-nudge bypass, reset blocked duration and require a new nudge after BSM clearance. For every brand, an edge
-never creates release eligibility from pre-held torque or restores eligibility lost to BSM; release followed
-by a fresh nudge is required in those cases.
+Other brands retain their 0.30-second directional steeringPressed hold, without
+the Rivian raw torque threshold or wheel-angle calibration. Pre-held torque is
+eligible only when signal onset occurs while lateral control is already active;
+a fresh nudge remains available after engagement with an existing signal.
+Their timer modes remain available without a nudge. Shared behavior consumes one
+attempt per activation, requires one second off to re-arm, blocks road-edge nudge
+bypasses, resets blocked duration and requires a new nudge after BSM clearance.
+Edge clearance can resume an eligible held nudge using only newly clear samples;
+it cannot restore eligibility lost to BSM or create a held-nudge gesture at engagement.
 Confirmation cancels on direction loss/change, opposing steeringPressed torque
 or braking in NUDGE mode; starting changes cancel on opposing torque or low speed.
 Completion returns to off instead of repeating on a persistent signal. The raw
