@@ -16,7 +16,8 @@ RivPilot release notes
 
 ## Unreleased
 
-- Show Speed Limit Assist adjustment and confirmation prompts without a chime. The speed-limit data-loss sound still follows the loss-chime setting.
+- Show Speed Limit Assist adjustment and confirmation prompts without a chime. These prompts and the data-loss
+  banner yield to higher-priority driving warnings. The data-loss sound still follows the loss-chime setting.
 - Publish the final acceleration candidates, winner, validity and authority every planner frame.
   An unexplained deficit over 3 mph for over 5 s raises a persistent speed-below-target alert,
   with one chime delivered per episode after alert selection. Recovery requires fresh positive
