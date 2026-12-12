@@ -31,6 +31,12 @@ RivPilot release notes
   After 5 s the orange prompt becomes a small persistent indication without a sound. The measured recovery
   path, the lamps-off debounce and the no-resume-into-an-occupied-lane rule are unchanged. See
   `docs/LANE_CHANGE.md` "Driver-path release".
+- Soften Autospeed recovery near the target: retain full catch-up authority beyond an 8 mph deficit,
+  blend to a 0.4 m/s² maintenance ceiling and 0.2 m/s³ upward ramp at 4 mph, then fade the ceiling
+  to zero at the existing 1 mph exit. Require one continuously clear second after revocation;
+  braking and every hazard/driver gate still revoke recovery immediately. The 25/40 mph floors,
+  default setting and recovery-disabled behavior are unchanged.
+
 - Parse the driving model's lead head by its explicit layout (sunnypilot #2168). Cheddar emits one
   144-float vector, the three lead selections' means and then their log-stds; inferring the layout from
   its size split it into three hypotheses, so `leadsV3[0]` carried `exp(2 s means)` as its stds
