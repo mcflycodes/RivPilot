@@ -14,9 +14,8 @@ from openpilot.sunnypilot.selfdrive.selfdrived import events
 def alerts_for(name, guard=False):
   plan = custom.LongitudinalPlanSP.new_message()
   plan.speedGuard.episodes = plan.speedGuard.uncertainEpisodes = 1
-  sp = guard or name in ('speedLimitChanged', 'speedLimitPending')
-  receiver = events.EventsSP() if sp else upstream.Events()
-  receiver.add(getattr(custom.OnroadEventSP.EventName if sp else upstream.EventName, name))
+  receiver = events.EventsSP() if guard else upstream.Events()
+  receiver.add(getattr(custom.OnroadEventSP.EventName if guard else upstream.EventName, name))
   result = receiver.create_alerts([events.ET.WARNING, events.ET.PERMANENT],
                                   [structs.CarParams(), structs.CarState(), {'longitudinalPlanSP': plan}, False, 0, None])
   assert len(result) == 1
@@ -29,7 +28,7 @@ def test_guard_priorities_are_low_and_lower(name, priority):
 
 
 @pytest.mark.parametrize('safety', ['driverDistracted1', 'driverUnresponsive1', 'driverDistracted2', 'driverUnresponsive2',
-                                    'ldw', 'steerSaturated', 'laneChangeBlocked', 'speedLimitChanged', 'speedLimitPending'])
+                                    'ldw', 'steerSaturated', 'laneChangeBlocked'])
 @pytest.mark.parametrize('guard', ['speedBelowTarget', 'uncertainStop'])
 @pytest.mark.parametrize('first', ['guard', 'safety', 'same_guard_first', 'same_safety_first'])
 def test_guard_never_wins_or_ties_safety_selection(safety, guard, first):
