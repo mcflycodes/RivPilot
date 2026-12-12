@@ -13,7 +13,9 @@ configuration. Build 4 treats the driver's selected cruise speed as a ceiling:
 
 The +/− buttons and Resume change the ceiling without disabling Assist. To drive
 above the limit plus offset, disable Assist or use the accelerator. A target is not
-a guarantee of actual vehicle speed.
+a guarantee of actual vehicle speed. Build 6 adds an opt-in exception to the
+selection ceiling, [sign-confirmed raise](#build-6-sign-confirmed-raise-opt-in),
+which is off unless you turn it on.
 
 ## Settings
 
@@ -230,8 +232,10 @@ Legacy remains its own explicit choice. Change these settings while parked.
 The smaller **camera** sign shows the Rivian camera reading beside the map limit.
 It disappears on invalid/unknown values, checksum or counter errors, missing unit
 information, or more than two seconds without a frame. It is display-only and does
-not change the map sign or any control target. Camera readings can persist past a
-zone boundary or be wrong; disappearance does not mean a restriction ended.
+not change the map sign or any control target, unless the opt-in sign-confirmed
+raise below is on, and then only by exact agreement with the qualified map limit.
+Camera readings can persist past a zone boundary or be wrong; disappearance does
+not mean a restriction ended.
 
 `carStateSP` logs the camera limit, an instantaneous hypothetical cap using the
 selected speed and configured offset, and camera-minus-map disagreement with a
@@ -246,3 +250,121 @@ migrated device. Migration remains startup-only.
 After installation, check the mici camera sign placement (HUD x + 205) on the
 parked device for readability beside the map limit. This placement has not been
 validated on-device; the tici sign behavior is unchanged.
+
+## Build 6: sign-confirmed raise (opt-in)
+
+**Off by default.** With **Sign-Confirmed Raise** (`SpeedLimitSignConfirmedRaise`) on,
+an exact agreement between the qualified map limit and a fresh camera sign makes that
+limit plus offset the effective set speed, in both directions, with no driver input: the
+target is `min(limit + offset, vehicle ceiling)` whether that is above or below your
+selected cruise speed. Below the selection this is the build-4 cap you have today; above
+it is the raise this setting adds, and it happens only while the agreement holds. The camera reading is the same display field as the camera sign above:
+checksum, counter and unit checked, invalid after two seconds without a frame. Exact
+means the same whole number in the same unit after both sides' conversion to m/s; a value
+read in km/h never passes for a different number in mph. With the setting off, the
+behaviour is exactly the build-4 ceiling above: the planner reads the toggle and nothing
+else changes.
+
+The truck's camera repeats a reading for about 20 s after a sign and then lapses to
+"none" with no zone-end signal, so an agreement adopted at a sign is **held** while all
+of the following stay true: the same qualified limit value from the map source, the same
+map road (the road name mapd publishes; it exposes no way id or ref), no camera fault,
+no different valid camera reading, no driver action, and at most 8 km driven since the
+last agreement. The natural lapse to "none" (value 0 on a sound message) does not end
+the hold. The 8 km bound covers the typical spacing of posted-limit repeaters (roughly
+1 to 5 mi on US roads; the camera reports every sign it recognises) but not a limit
+change the camera never saw. It is driven distance, the car's measured speed
+(`carState.vEgo`) times the time between planner updates, by magnitude (reverse travel
+counts), so a stop does not spend it. The distance can only fail closed: the measured
+speed must come from a `carState` that is alive, valid and fresh and be a finite
+number, and the time between updates must be at most 0.5 s, both to acquire an
+agreement and to keep it. A dead, invalid, stale or missing `carState`, a non-finite
+speed, or a longer gap (travel the planner did not account for) drops the hold like a
+driver action and acquires nothing.
+
+The target drops back to `min(selection, limit + offset, ceiling)` at once when:
+
+- the camera **faults**: the observer's message is dead, not alive or not valid, its
+  checksum, counter or status check fails, it reports an unlimited, reserved or invalid
+  code (253 to 255) or an out-of-range counter (15), its frame or cluster-unit timeout
+  passes, or the value is not finite (`carStateSP.rivianCameraFault`, `@9`). A fault
+  that came and went inside one drained CAN batch, or between two 20 Hz planner frames,
+  still cancels: the observer counts every fault event in `rivianCameraFaultCount`
+  (`@10`) and publishes its producer session, a random non-zero id drawn once per
+  observer object (`rivianCameraSession`, `@11`); the planner compares both with what it
+  saw last. A changed generation of the same session is a fault. While an agreement is
+  held, a changed session (a replacement observer, whose generation restarts) or missing
+  producer identity (no fields, or session 0 as on a message written before the fields
+  existed) drops it with the reading inhibited, and the identity's return re-establishes
+  nothing; with nothing held, an identity's first appearance is just that. Nothing is
+  acquired without a producer identity continuous from the previous frame, and what the
+  camera shows on a frame without identity, or after an unaccounted gap, is inhibited
+  like the reading at a driver action;
+- the camera reads a **different** valid value, higher or lower;
+- the map limit value changes (the raise returns when the camera reads the new value
+  and the new limit has qualified, in either order);
+- the map source changes, or the map goes stale or invalid: the existing data-loss
+  hold keeps the limit-derived target capped by the selection, never the raised cap;
+- the map road changes, with any limit value; an empty or unknown road name holds
+  nothing, so on an unnamed road the agreement must be continuous (a valid agreeing
+  reading on every frame);
+- the distance bound passes without a new agreement;
+- longitudinal control disengages, the driver presses Resume, any minus/decel button
+  event arrives (the event itself, so a press clamped at the cruise minimum counts, and
+  selfdrived's accumulated indications count too), or the selection is lowered;
+- the setting is turned off.
+
+After a driver action, a road change, the distance bound, a speed or gap drop, or a
+contained failure in the raise logic (which keeps every inhibition it had and inhibits
+the reading present, or anything short of a real lapse when the camera cannot be read),
+the camera reading present at that moment cannot confirm again (evidence is validated
+before it counts: a lapse accumulates only over continuous frames with a live, sound
+camera, the same producer session and generation, and the elapsed time within the gap
+bound every frame, and a different reading re-arms only on such a frame; a missing
+identity, a session or generation change, a fault or an excessive gap resets the
+accumulated lapse and keeps the inhibition, held agreement or not): a raise then needs distinguishable new evidence, a
+valid reading **different** from that one, or a lapse to "none" of at least 2 s on a
+sound message followed by a valid reading. Faulted, invalid or dead camera intervals,
+however long, never re-arm. After a camera fault or a map-side drop the next agreement
+with the requalified limit is enough.
+
+The camera sign is one input, never the only one. A camera reading with no qualified
+map limit (missing, invalid, still in its 2 s hold, in the data-loss grace or hold)
+changes nothing, up or down: the target is the build-4 target frame for frame, with
+or without the reading. A reading below a qualified map limit does not lower the
+target either; lowering comes from the map limit alone, as today.
+
+The raise is decided in the Speed Limit Assist layer, before the planner's candidates
+and the combined-speed arbiter, so it is the same with `RivPilotCombinedSpeed` on or
+off and with any driving model: the raised target is the cruise candidate's speed and
+the model, the lead MPC, combined-speed braking, stops, curve and forced-slowdown
+constraints can only lower the acceleration, never the other way round.
+
+On the comma four the set-speed box shows the effective Assist target whenever Assist
+applies (`TARGET`, or `HELD` through a data loss); while an agreement holds it reads
+`SIGN` and the number in the box is the adopted **limit** (`assist.appliedLimit`), up or
+down from your selection, while `assist.vTarget` stays the planner's offset-inclusive
+target. `longitudinalPlanSP.speedLimit.assist.signConfirmed` (`@10`) records the
+agreement and `signConfirmedRaise` (`@11`) that the effective set speed is above the
+selection. The HUD's Assist label reads `LIMIT N RAISED` while the target is above your
+selection. The shadow observer keeps the build-4 contract and never models the raise. A contained
+failure in the raise logic drops the raise and keeps the build-4 target.
+
+Change the setting while parked: in the comma four **Driving** settings, in the tici
+**Cruise → Speed Limit** panel, or in sunnylink's Speed Limit Settings (parked only).
+`tools/rivpilot/replay/sign_confirm_replay.py` scores labelled camera recognition
+events with the production agreement rule and counts false raises against posted-sign
+truth; `tools/rivpilot/tests/test_sla_sign_confirmed_raise.py` covers agreement,
+every fall-back (fault, different reading, limit, source, road, distance bound, driver
+actions, the re-arm rules), the ceiling, a lower camera, the camera-alone parity, the
+map-source guard, the toggle-off parity and the HUD, and
+`test_sla_sign_confirmed_raise_combined.py` the same through the fork's full planner
+with the combined-speed setting off and on. `planner_oracle.py --camera-from-can`
+replays an archived drive with the camera sign decoded from its recorded CAN.
+
+Agreement is not proof of the posted limit: a wrong-high map limit and a matching camera
+misread will raise. The exposure is bounded by the 85 mph ceiling, the 8 km hold
+distance, the exact-value rule, and the fact that a lead, a curve, a stop or a model
+brake request always wins over the raised target.
+The 15 % offset and the Colorado 75 mph statutory maximum are not special-cased: the
+ceiling is the lower of the car's 85 mph and `V_CRUISE_MAX`.

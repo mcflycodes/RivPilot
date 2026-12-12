@@ -18,6 +18,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_crui
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import assist_safety, shadow  # device-patch sla-safety
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.limit_freshness import FreshLimit  # device-patch sla-fresh
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.sign_confirmed_raise import SignConfirmedRaise
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.models.helpers import get_active_bundle
@@ -40,6 +41,7 @@ class LongitudinalPlannerSP:
   dt: float
   mpc: "LongitudinalMpc"
   fresh_limit = FreshLimit()  # device-patch sla-fresh: the limit SLA sees, debounced both ways (one per planner)
+  sign_raise = SignConfirmedRaise()  # Build 6: opt-in raise above the selection on exact camera and map agreement
 
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP, mpc):
     self.events_sp = EventsSP()
@@ -217,6 +219,8 @@ class LongitudinalPlannerSP:
     assist.appliedLimit = float(self.fresh_limit.retained_limit) if assist.effectiveTargetValid else 0.
     assist.stale = bool(assist.effectiveTargetValid and (self.fresh_limit.faulted or self.fresh_limit.deadline is not None
                        or (self.fresh_limit.last_target is not None and self.fresh_limit.applied is None)))
+    assist.signConfirmed = bool(assist.effectiveTargetValid and self.sla.is_active and self.sign_raise.active)
+    assist.signConfirmedRaise = bool(assist.signConfirmed and self.sign_raise.above_selection)
     shadow.publish(self, assist)  # device-patch sla-shadow: publication faults cannot escape
 
     # E2E Alerts

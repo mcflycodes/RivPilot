@@ -126,6 +126,6 @@ def test_mici_mode_index_clamped(value, expected):
   state = SimpleNamespace(CP=None, params=Mock(), update_params=Mock())
   state.params.get.return_value = value
   update = method('openpilot/selfdrive/ui/mici/layouts/settings/driving.py', 'DrivingLayoutMici', '_update_toggles', {'ui_state': state})
-  owner = SimpleNamespace(_initial_cruise_speed=Mock(), _speed_limit_mode=toggle, _refresh_toggles=[])
+  owner = SimpleNamespace(_initial_cruise_speed=Mock(), _speed_limit_mode=toggle, _sign_confirmed_raise_toggle=Mock(), _refresh_toggles=[])
   update(owner)
   toggle.set_value.assert_called_once_with(expected)
