@@ -82,7 +82,9 @@ while live. Explicit zero roads, invalid maps and GPS loss still require full
 qualification. The
 original loss deadline remains fixed until two continuous seconds of recovery. A
 second interruption after that deadline loses the limit. Flickering returns cannot
-renew that deadline. After grace,
+renew that deadline. Sign-confirmed authority remains cancelled throughout grace,
+even while ordinary SLA reuses the same qualification; it can return only after
+two continuous fresh seconds and valid camera agreement. After grace,
 the last authorized target persists, capped by the selection, until a qualified map
 limit replaces it, the driver releases the held cap as described below, Assist is disabled,
 or longitudinal control disengages.
@@ -91,7 +93,10 @@ While a cap is HELD (during grace or after loss), a new accelCruise action or a
 selection increase above that cap releases it. The target and HUD then follow the
 driver's selection until a fresh limit qualifies. Minus/decel and no input do not
 release it. A freshly qualified limit cannot be released this way, and a retained
-button message is not a new action. Lead, stop and curve constraints still apply.
+button message is not a new action. Releasing a HELD cap also cancels sign-confirmed
+authority and inhibits the camera reading present at the release. A fresh qualified
+map limit restores ordinary SLA; sign-confirmed authority additionally needs the
+existing distinguishable-camera-evidence re-arm rule. Lead, stop and curve constraints still apply.
 Stalk-bound frames remain attributed to cruise; SLA owns a frame only when its
 limit-derived cap binds or ties cruise.
 

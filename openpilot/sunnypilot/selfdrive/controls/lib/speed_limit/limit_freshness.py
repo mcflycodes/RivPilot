@@ -84,6 +84,7 @@ class FreshLimit:
     self.recovering = False
     self.recovery_allowed = True
     self.hold_released = False
+    self.hold_release_event = False  # one-frame driver action for sign-confirmed raise inhibition
     self.accel_event_prev = False
     self.retained_limit = 0.
     self.speed_limit = 0.
@@ -215,6 +216,7 @@ class FreshLimit:
     """A deliberate speed-up releases only an unqualified held cap, until fresh qualification."""
     from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_safety import BUTTONS, RESUME_BUTTON
     from opendbc.car.structs import car
+    self.hold_release_event = False
     self.intent_observed_at = time.monotonic() if now is None else now
     changed = self.selection_prev is not None and abs(selection - self.selection_prev) > 1e-4
     events = getattr(sm["carState"], "buttonEvents", ())
@@ -233,7 +235,7 @@ class FreshLimit:
               int(car.CarState.ButtonEvent.Type.decelCruise) not in buttons)
     held_cap = self.last_target is not None and (self.applied is None or self.deadline is not None or self.faulted)
     if engaged and self.engaged_prev and held_cap and (accel_action or (raised and selection > self.last_target + 1e-4)):
-      self.hold_released = True
+      self.hold_released = self.hold_release_event = True
       self.last_target = self.engagement_target = None
       self.retained_limit = 0.
       self.loss_pending = self.loss_notified = False
