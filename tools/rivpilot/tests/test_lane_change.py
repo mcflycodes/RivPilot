@@ -7,6 +7,7 @@ from unittest import TestCase, mock
 
 from . import host_env
 from openpilot.cereal import log
+from openpilot.common.constants import CV
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.sunnypilot.selfdrive.controls.lib import auto_lane_change, lane_turn_desire
 
@@ -66,7 +67,9 @@ class TestLaneChange(TestCase):
       assert step(dh, cs) == START
       dh = helper()
       step(dh, state('none', 1.73 * sign), 20)
-      assert step(dh, state(side, 1.73 * sign), 40) == PRE
+      assert step(dh, state(side, 1.73 * sign)) == PRE
+      assert step(dh, state(side, 1.73 * sign)) == PRE
+      assert step(dh, state(side, 1.73 * sign)) == START
 
   def test_deliberate_highway_both_directions(self):
     for brand in ('rivian', 'other'):
@@ -173,20 +176,18 @@ class TestLaneChange(TestCase):
     assert replay('d8_first') == (1, 1)
     assert replay('d8_second') == (1, 0)
 
-  def test_held_torque_requires_release(self):
-    for side, sign in [('left', 1), ('right', -1)]:
-      dh = helper()
-      cs = state(side, 4 * sign)
-      assert step(dh, cs, 40) == PRE
-      cs.steeringTorque = 0.
-      cs.steeringPressed = False
-      step(dh, cs)
-      cs.steeringTorque = 4 * sign
-      cs.steeringPressed = True
-      assert step(dh, cs, 6) == START
+  def test_held_torque_counts_only_signalled_samples(self):
+    # Held torque now qualifies without release, using only signalled samples.
+    for brand, samples in [('rivian', 2), ('toyota', 6)]:
+      for side, sign in [('left', 1), ('right', -1)]:
+        dh = helper(brand=brand)
+        assert step(dh, state('none', 4 * sign), 100) == OFF
+        cs = state(side, 4 * sign)
+        assert step(dh, cs, samples) == PRE
+        assert step(dh, cs) == START
 
   def test_resting_and_short_pulses(self):
-    for torque in (0.73, 1.0, 1.19):
+    for torque in (0.73, 1.0, 1.19, 1.2):
       dh = helper()
       cs = state()
       step(dh, cs)
@@ -224,9 +225,7 @@ class TestLaneChange(TestCase):
       cs = state(side, 4 * sign)
       assert step(dh, cs, edge=True) == PRE
       assert step(dh, cs) == PRE
-      assert step(dh, cs, 20) == PRE  # Pre-signal held torque never gains a fresh rise.
-      step(dh, state(side))
-      assert step(dh, cs, 2) == START
+      assert step(dh, cs) == START  # Only clear-side samples count after onset.
       for block in ('edge', 'bsm'):
         dh, cs = helper(), state(side)
         step(dh, cs)
@@ -361,6 +360,15 @@ class TestLaneChange(TestCase):
     assert step(dh, cs, 30) == OFF
 
   def test_off_unchanged_and_low_speed_turn_after_change(self):
+    for brand in ('rivian', 'toyota'):
+      for side, sign, desire in [('left', 1, log.Desire.turnLeft), ('right', -1, log.Desire.turnRight)]:
+        for mph in (0., 18.99, 19., 19.99):
+          dh = helper(brand=brand)
+          cs = state('none', 4 * sign, mph * CV.MPH_TO_MS)
+          assert step(dh, cs, 20) == OFF
+          cs.leftBlinker, cs.rightBlinker = side == 'left', side == 'right'
+          assert step(dh, cs, 20) == OFF
+          assert dh.desire == (desire if mph < 19 else log.Desire.none)
     dh, cs = helper(-1), state('left', 4.)
     assert step(dh, cs, 100) == OFF
     cs.vEgo = 0.
@@ -381,11 +389,13 @@ class TestLaneChange(TestCase):
     assert dh.desire == log.Desire.turnLeft
 
   def test_incident_replays(self):
+    # d10 now confirms pre-held torque after the full hold interval.
+    # c9 and d6_7 still reach the angle abort before confirmation.
     for name in ('c3_4', 'c9', 'd6_7', 'd10'):
       arms, starts = replay(name)
       assert arms <= 1, (name, arms, starts)
       assert starts <= 1, (name, arms, starts)
-      assert starts == (1 if name == "c3_4" else 0), (name, arms, starts)
+      assert starts == (1 if name in ("c3_4", "d10") else 0), (name, arms, starts)
 
   def test_base_replay_regression(self):
     # Exact public-base source snapshots keep replay portable to the gate's git-free copy.
@@ -407,10 +417,10 @@ class TestLaneChange(TestCase):
     dh.AutoLaneChangeController = BaseController
     for name, expected in [('c3_4', (4, 4)), ('c9', (1, 1)), ('d6_7', (4, 2)), ('d10', (3, 2))]:
       assert replay(name, dh.DesireHelper) == expected
-      assert replay(name) == (1, 1 if name == "c3_4" else 0)
+      assert replay(name) == (1, 1 if name in ("c3_4", "d10") else 0)
 
 
-def test_obstacle_clearance_cannot_create_a_release_for_preheld_torque():
+def test_edge_clearance_counts_only_clear_samples_for_preheld_torque():
   for brand in ('rivian', 'toyota'):
     for side, sign in [('left', 1), ('right', -1)]:
       dh = helper(brand=brand)
@@ -418,10 +428,7 @@ def test_obstacle_clearance_cannot_create_a_release_for_preheld_torque():
       step(dh, cs)
       cs.leftBlinker, cs.rightBlinker = side == 'left', side == 'right'
       assert step(dh, cs, 10, edge=True) == PRE
-      assert step(dh, cs, 20) == PRE
-      cs.steeringTorque, cs.steeringPressed = 0., False
-      step(dh, cs)
-      cs.steeringTorque, cs.steeringPressed = 4 * sign, True
+      assert step(dh, cs) == PRE
       assert step(dh, cs, 10) == START
 
 

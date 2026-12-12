@@ -12,8 +12,8 @@ LANE_CHANGE_SPEED_MIN = 20 * CV.MPH_TO_MS
 LANE_CHANGE_TIME_MAX = 10.
 LANE_CHANGE_START_TIME = 0.5
 BLINKER_REARM_TIME = 1.0  # Both signals continuously off; brief gaps do not authorize another attempt.
-NUDGE_HOLD_TIME = 0.3  # Fresh directional torque must persist, never a latched/queued nudge.
-RIVIAN_NUDGE_TORQUE = 1.2  # Nm; provisional pending a labeled drive. Fresh rise, not pre-held load.
+NUDGE_HOLD_TIME = 0.3  # Directional torque must persist, never a latched/queued nudge.
+RIVIAN_NUDGE_TORQUE = 1.2  # Nm; provisional pending a labeled drive. Directional driver confirmation.
 RIVIAN_NUDGE_HOLD_TIME = 0.1  # Two consecutive 20 Hz samples while signalled and clear.
 RIVIAN_CONFIRM_COUNTER_TORQUE = 2.0
 
@@ -94,12 +94,14 @@ class DesireHelper:
         self.lane_change_state = LaneChangeState.preLaneChange
         self.lane_change_timer = 0.0
         self.blinker_ready = False  # Consume even a cancelled preLaneChange; only a fresh activation can retry.
-        self.nudge_released = not nudge_high
         self.nudge_time = 0.0
         blindspot_at_onset = carstate.leftBlindspot if carstate.leftBlinker else carstate.rightBlindspot
         edge_at_onset = left_edge_detected if carstate.leftBlinker else right_edge_detected
-        # Accept a newly observed rise on the signal-on sample; never credit a
-        # nudge observed before the signal or time spent steering before it.
+        # Allow held torque to qualify using only duration measured after signal
+        # onset. A blind spot still requires release and a new nudge.
+        self.nudge_released = not blindspot_at_onset or not nudge_high
+        # Preserve the existing fresh-rise sample credit; pre-held torque starts
+        # at zero and must persist for the full hold interval after signal onset.
         if self.car_brand == "rivian" and self.previous_torque is not None:
           previous_directional = self.previous_torque * (1 if direction == LaneChangeDirection.left else -1)
           if nudge_high and previous_directional <= RIVIAN_NUDGE_TORQUE and not blindspot_at_onset:
