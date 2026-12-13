@@ -9,8 +9,18 @@ used by MPC, Speed Limit Assist and recovery in the same planning cycle.
 | Standard (normal) | +8% | 75% above the near ceiling |
 | Relaxed | 0% | 50% above the near ceiling |
 
-`RivPilotPersonalitySpeedOffset` defaults ON. The toggle lives in Speed Limit
-settings beside the existing offset controls. OFF restores the stored
+`RivPilotPersonalitySpeedOffset` defaults ON. The toggle, Driving Profile Speed
+Offset, appears in three places:
+
+- comma 3/3X (tici) settings: Cruise > Speed Limit, beside the offset controls.
+- comma four (mici) settings: Driving, below Speed Limit Assist and above
+  Sign-Confirmed Raise. Like its neighbours it shows only with Rivian openpilot
+  longitudinal control and can be changed only while parked.
+- sunnylink: Cruise > Speed Limits > Speed Limit Settings, after Speed Limit Offset
+  Value, from the settings schema the device publishes. Changeable only offroad.
+
+None of them hide it by offset type; it only has an effect when Speed Limit Offset
+Type is Percentage. OFF restores the stored
 `SpeedLimitValueOffset` and the unscaled recovery schedule for every personality.
 Fixed and disabled SLA offsets ignore the toggle; the stored value is never
 rewritten. The description shows the live profile, or the stored

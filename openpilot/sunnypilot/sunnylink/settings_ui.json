@@ -1312,6 +1312,17 @@
                       "type": "offroad_only"
                     }
                   ]
+                },
+                {
+                  "key": "RivPilotPersonalitySpeedOffset",
+                  "widget": "toggle",
+                  "title": "Driving Profile Speed Offset",
+                  "description": "On by default. When Speed Limit Offset Type is Percentage, the offset follows your driving personality: Aggressive +15%, Standard +8%, Relaxed 0%. Off uses your configured offset. Fixed or Off offset types are unchanged. Existing speed-limit qualification still applies.",
+                  "enablement": [
+                    {
+                      "type": "offroad_only"
+                    }
+                  ]
                 }
               ]
             }
