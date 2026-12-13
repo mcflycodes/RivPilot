@@ -27,10 +27,11 @@ class DrivingLayoutMici(NavScroller):
     self._speed_limit_mode.set_enabled(lambda: ui_state.is_offroad())
     self._personality_offset_toggle = BigParamControl("driving profile speed offset", "RivPilotPersonalitySpeedOffset",
                                                       description="On by default. When Speed Limit Offset Type is Percentage,\n" +
-                                                                  "the offset follows your driving personality:\n" +
-                                                                  "Aggressive +15%, Standard +8%, Relaxed 0%.\n" +
-                                                                  "Off uses your configured offset. Fixed or Off offset types\n" +
-                                                                  "are unchanged. Existing speed-limit qualification still applies.")
+                                                                  "the speed-limit offset follows your driving personality:\n" +
+                                                                  "Aggressive +15%, Standard +8%, Relaxed 0%. Off uses your configured offset.\n" +
+                                                                  "When speed recovery is active, this setting also changes catch-up\n" +
+                                                                  "acceleration well below target in every offset mode.\n" +
+                                                                  "With the setting off, all profiles use Aggressive's full catch-up.")
     self._personality_offset_toggle.set_enabled(lambda: ui_state.is_offroad())
     self._sign_confirmed_raise_toggle = BigParamControl("sign-confirmed raise", "SpeedLimitSignConfirmedRaise",
                                                         description="Off by default. On: Assist may exceed your set speed, up to the\n" +

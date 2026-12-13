@@ -19,11 +19,13 @@ Offset, appears in three places:
 - sunnylink: Cruise > Speed Limits > Speed Limit Settings, after Speed Limit Offset
   Value, from the settings schema the device publishes. Changeable only offroad.
 
-None of them hide it by offset type; it only has an effect when Speed Limit Offset
-Type is Percentage. OFF restores the stored
-`SpeedLimitValueOffset` and the unscaled recovery schedule for every personality.
-Fixed and disabled SLA offsets ignore the toggle; the stored value is never
-rewritten. The description shows the live profile, or the stored
+None of them hide it by offset type. The speed-limit offset follows the profile
+only when Speed Limit Offset Type is Percentage. When speed recovery is active, the
+setting also changes catch-up acceleration well below target in every offset mode
+(see the recovery scaling below). OFF restores the stored `SpeedLimitValueOffset`
+and the unscaled recovery schedule for every personality: all profiles use
+Aggressive's full catch-up. Fixed and disabled SLA offsets ignore the toggle for the
+offset only; the stored value is never rewritten. The description shows the live profile, or the stored
 `LongitudinalPersonality` before the first selfdriveState message. Manager's
 missing-parameter initialization enables the setting on installations that already
 completed build-4 migration, while preserving a saved OFF setting.

@@ -20,8 +20,11 @@ ROOT = Path(__file__).resolve().parents[3]
 SCHEMA = ROOT / "openpilot/sunnypilot/sunnylink/settings_ui.json"
 PANEL = ROOT / "openpilot/selfdrive/ui/sunnypilot/layouts/settings/cruise_sub_layouts/speed_limit_settings.py"
 MICI_DRIVING = ROOT / "openpilot/selfdrive/ui/mici/layouts/settings/driving.py"
-PROFILE_OFFSET_WORDING = ("When Speed Limit Offset Type is Percentage, the offset follows your driving personality: " +
+PROFILE_OFFSET_WORDING = ("When Speed Limit Offset Type is Percentage, the speed-limit offset follows your driving personality: " +
                           "Aggressive +15%, Standard +8%, Relaxed 0%.")
+# The same bool scales far-deficit speed recovery in every offset mode (longitudinal_planner RECOVERY_FAR_SCALE).
+RECOVERY_WORDING = ("When speed recovery is active, this setting also changes catch-up acceleration well below target in " +
+                    "every offset mode. With the setting off, all profiles use Aggressive's full catch-up.")
 
 
 def sla_items():
@@ -161,6 +164,7 @@ def test_schema_profile_offset_toggle_beside_offset_controls():
   assert item['title'] == 'Driving Profile Speed Offset'
   assert PROFILE_OFFSET_WORDING in item['description']
   assert 'Off uses your configured offset.' in item['description']
+  assert RECOVERY_WORDING in item['description']
   assert item['enablement'] == [{'type': 'offroad_only'}]
   assert 'visibility' not in item
 
@@ -222,6 +226,7 @@ def test_mici_profile_offset_toggle_beside_speed_limit_controls():
   assert toggle.args[:2] == ("driving profile speed offset", "RivPilotPersonalitySpeedOffset")
   assert PROFILE_OFFSET_WORDING in flat_description(toggle.kwargs["description"])
   assert "Off uses your configured offset." in flat_description(toggle.kwargs["description"])
+  assert RECOVERY_WORDING in flat_description(toggle.kwargs["description"])
   # beside the other Speed Limit Assist controls
   assert layout.widgets.index(toggle) == layout.widgets.index(layout._speed_limit_mode) + 1
   assert layout.widgets.index(toggle) + 1 == layout.widgets.index(layout._sign_confirmed_raise_toggle)
