@@ -190,7 +190,7 @@ class Car:
     self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
 
     self.rivian_tsr = RivianTSR() if defaults_supported(self.CP, self.CP_SP) else None
-    self.rivian_tsr_offset = (0, 0, False)
+    self.rivian_tsr_offset = (0, 0, None)
     self.last_rivian_tsr_error = -float('inf')
     self._read_rivian_tsr_params()
 
@@ -270,22 +270,32 @@ class Car:
 
   def _read_rivian_tsr_params(self):
     if self.rivian_tsr is not None:
-      # Publish the settings together; the 100 Hz control thread reads only this cache.
-      self.rivian_tsr_offset = (self.params.get('SpeedLimitOffsetType', return_default=True),
-                                self.params.get('SpeedLimitValueOffset', return_default=True),
-                                self.params.get_bool('RivPilotPersonalitySpeedOffset'))
+      offset_type = self.params.get('SpeedLimitOffsetType', return_default=True)
+      stored_offset = self.params.get('SpeedLimitValueOffset', return_default=True)
+      # selfdrived persists distance-button changes. Card has no selfdriveState
+      # subscription; cache the enabled profile with the other offset settings.
+      personality = None
+      try:
+        if self.params.get_bool('RivPilotPersonalitySpeedOffset'):
+          personality = self.params.get('LongitudinalPersonality', return_default=True)
+      except Exception:
+        pass  # A profile lookup failure uses the stored offset, not a camera fault.
+      self.rivian_tsr_offset = (offset_type, stored_offset, personality)
 
   def _update_rivian_tsr(self, CS, CS_SP, can_list):
     if self.rivian_tsr is None:
       return
+    offset_type, stored_offset, personality = self.rivian_tsr_offset
+    try:
+      offset = float(effective_offset_value(offset_type, stored_offset, personality is not None, personality))
+    except Exception:
+      offset = stored_offset  # Offset failures must not reset or fault the camera observer.
     now = time.monotonic()
     try:
       camera_limit = self.rivian_tsr.update(can_list, now)
       resolver = self.sm['longitudinalPlanSP'].speedLimit.resolver
       map_limit = resolver.speedLimit if (self.sm.alive['longitudinalPlanSP'] and self.sm.valid['longitudinalPlanSP']
                                          and resolver.speedLimitValid) else 0.
-      offset_type, stored_offset, personality_offset = self.rivian_tsr_offset
-      offset = effective_offset_value(offset_type, stored_offset, personality_offset, self.sm["selfdriveState"].personality)
       publish_shadow(CS_SP, camera_limit, CS.vCruiseCluster / 3.6, map_limit, offset_type, offset, self.is_metric,
                      fault=self.rivian_tsr.fault, faults=self.rivian_tsr.faults, session=self.rivian_tsr.session)
     except Exception:

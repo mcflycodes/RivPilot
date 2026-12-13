@@ -23,7 +23,10 @@ seconds. An offset-only change keeps the applied target without starting a data
 loss deadline or notification. Rapid button presses restart only the qualification
 hold; the final personality applies two seconds after the last press. A real
 source/limit change or loss during that hold retains the existing fixed grace,
-retained target and one-shot loss notification. Sign-Confirmed Raise still revokes
+retained target and one-shot loss notification. A live replacement starts its grace
+on the same frame as its own qualification hold, including during an offset hold;
+a missing source still uses the last observed frame. This avoids an expiry gap
+when monotonic frame times jitter. Sign-Confirmed Raise still revokes
 during a transition and requires its existing agreement and qualification again,
 even when a full button cycle returns to the original profile.
 A missing or disagreeing sign cannot be bypassed.
@@ -38,8 +41,11 @@ when enabled. The jerk schedule, admission timer, near-target fade, model
 arbitration, stop/lead/curve/health/driver vetoes and braking remain intact.
 Existing accel_boost personality behavior is unchanged.
 
-The camera shadow cap uses the same effective offset calculation and live
-personality as the resolver. It remains log-only and never writes the car-source
+The camera shadow cap uses the same effective offset calculation as the resolver.
+Card reads the personality persisted by selfdrived through its existing 0.1-second
+parameter polling; its service subscriptions are unchanged. An offset lookup or
+calculation failure uses the stored offset without resetting or faulting the camera
+observer. It remains log-only and never writes the car-source
 speed-limit control input. SET/TARGET display behavior is unchanged.
 
 Tests pin the resolver and recovery method from main `732d9fbd`, compare 1,000
@@ -47,5 +53,7 @@ randomized frames per equivalence case, and cover repeated button cycles, real
 loss during an offset hold, sign qualification, offroad settings, unknown profile
 fallbacks and shadow/live parity. Numerical planner calls sweep 20–90 mph and
 4–16 mph deficit for monotonic recovery authority; existing recovery floors still
-apply. A gate selftest deliberately restores the offset-only data-loss bug.
+apply. Gate selftests deliberately restore the offset-only data-loss bug and an
+unsubscribed service read in the camera fault path. Camera regressions construct
+the real card subscription list with stubbed sockets and decode valid CAN frames.
 These synthetic tests do not establish onroad validation.

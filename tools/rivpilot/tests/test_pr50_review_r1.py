@@ -96,7 +96,6 @@ def test_camera_loop_never_reads_params_and_rate_limits_errors():
 
   owner.sm = SM(longitudinalPlanSP=SimpleNamespace(speedLimit=SimpleNamespace(
     resolver=SimpleNamespace(speedLimit=30., speedLimitValid=True))))
-  owner.sm['selfdriveState'] = SimpleNamespace(personality=0)
   observer.update.side_effect = None
   observer.update.return_value = 20.
   for _ in range(100):
@@ -111,10 +110,10 @@ def test_camera_loop_never_reads_params_and_rate_limits_errors():
 def test_offset_refresh_runs_on_existing_params_thread():
   read = method(CARD, 'Car', '_read_rivian_tsr_params', {})
   owner = SimpleNamespace(rivian_tsr=object(), params=Mock(), rivian_tsr_offset=(0, 0))
-  owner.params.get.side_effect = [2, 15]
+  owner.params.get.side_effect = [2, 15, 0]
   owner.params.get_bool.return_value = True
   read(owner)
-  assert owner.rivian_tsr_offset == (2, 15, True)
+  assert owner.rivian_tsr_offset == (2, 15, 0)
   thread = method(CARD, 'Car', 'params_thread', {'time': SimpleNamespace(sleep=lambda _: None)})
   owner._read_rivian_tsr_params = Mock()
   owner.v_cruise_helper = Mock()

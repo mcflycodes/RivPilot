@@ -226,7 +226,7 @@ def test_real_loss_during_offset_hold_retains_grace(rig, loss):
   rig.drive(DT_MDL, 60)
   fresh = rig.planner.fresh_limit
   deadline = fresh.deadline
-  assert deadline == pytest.approx(rig.now + 2 - DT_MDL)
+  assert deadline == pytest.approx(rig.now + 2 - (DT_MDL if loss == 'missing' else 0.))
   # A second real interruption prevents the replacement earning qualification.
   rig.sm['liveMapDataSP'].speedLimitValid = False
   rig.sm['carStateSP'].speedLimit = 0.
@@ -317,3 +317,41 @@ def test_full_cycle_does_not_requalify_sign_raise_early(rig, start):
     assert no_loss_step(rig) == 50.
   for _ in range(100):
     assert no_loss_step(rig) == pytest.approx(target)
+
+
+
+@pytest.mark.parametrize('press_first', [False, True])
+@pytest.mark.parametrize('jitter', [0., .001, .02])
+@pytest.mark.parametrize('replacement', ['limit', 'source'])
+def test_live_replacement_grace_covers_jittered_hold(rig, press_first, jitter, replacement):
+  assert rig.drive(STEP, 60)[1] == pytest.approx(63.25)
+  if press_first:
+    rig.sm['selfdriveState'].personality = Personality.relaxed
+    for _ in range(20):
+      no_loss_step(rig)
+  if replacement == 'limit':
+    rig.sm['liveMapDataSP'].speedLimit = 45 * MPH
+  else:
+    rig.sla.params.put('SpeedLimitPolicy', 0)
+    rig.planner.resolver.frame = 0
+    rig.sm['carStateSP'].speedLimit = 45 * MPH
+  tick = rig.tick
+  for frame in range(HOLD_FRAMES + 5):
+    if frame == HOLD_FRAMES - 1:
+      def late_tick():
+        tick()
+        rig.now += jitter
+      rig.tick = late_tick
+    else:
+      rig.tick = tick
+    rig.planner.events_sp.clear()
+    target = rig.drive(DT_MDL, 60)[1]
+    fresh = rig.planner.fresh_limit
+    assert fresh.applied is not None and not fresh.loss_pending
+    assert custom.OnroadEventSP.EventName.speedLimitDataLost not in rig.planner.events_sp.names
+    if frame == 0:
+      assert fresh.deadline == pytest.approx(rig.now + 2.)
+    if frame < HOLD_FRAMES:
+      assert target == pytest.approx(63.25)
+    else:
+      assert target == pytest.approx(45. if press_first else 51.75)

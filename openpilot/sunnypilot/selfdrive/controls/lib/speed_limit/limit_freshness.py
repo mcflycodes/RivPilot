@@ -175,7 +175,7 @@ class FreshLimit:
         # A live nonzero replacement starts its hold on this frame. Bridge that
         # hold from the same frame, avoiding the one-frame hole between clocks.
         # Subsequent changes/flicker cannot restart this fixed deadline.
-        transition = current is not None and previous == self.applied
+        transition = current is not None and previous is not None and previous[:2] == self.applied[:2]
         self.deadline = (now if transition else self.applied_seen) + GRACE
       if self.deadline is not None and not now <= self.deadline and not (self.recovering and current == self.applied):
         self.loss_pending = True
