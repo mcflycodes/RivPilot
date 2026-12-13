@@ -125,10 +125,12 @@ publications**:
   within the bound, and the clamps must not have acted: the rate limit alone would make the first frame agree
   with almost any command (at 25 m/s a frame may move 8e-5 1/m, 0.05 m/s²), while the acceleration clamp can
   move it away from the driver's path (a 3.5 m/s² bend at 25 m/s is clamped 0.5 m/s² away, and never releases).
-  The settings the shaping uses are the ones controlsd publishes as applied each frame
-  (`carControlSP.laneShaping`), never this process's own read of Params: if that message is absent, stale or
-  not finite, agreement does not accumulate, and a change in the published settings restarts the count, so
-  the guard can never approve against settings controlsd no longer uses. The estimate counts only when
+  The settings the shaping uses are the ones controlsd publishes each frame as in force for its next control
+  update (`carControlSP.laneShaping`; controlsd reads Params after each update and publishes after that, which
+  is exactly the frame a resume preview wants), never this process's own read of Params: if that message is
+  invalid or stale, lacks the field (an older publisher; Cap'n Proto would read it as all zeros) or is not
+  finite, agreement does not accumulate, and a change in the published settings restarts the count, so the
+  guard can never approve against settings controlsd no longer uses. The estimate counts only when
   the `vehicleParameters` message is fresh and valid **and** its payload declares itself valid (paramsd sets
   that separately, from the steer ratio, stiffness, offset and roll ranges), with every input finite and
   plausible; a distorted model would make a false path agree with a false command.

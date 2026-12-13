@@ -1137,6 +1137,7 @@
     "tools/rivpilot/tests/test_lane_change_pause_bound.py::test_release_does_not_depend_on_lateral_being_active_and_an_inactive_resume_changes_nothing",
     "tools/rivpilot/tests/test_lane_change_pause_bound.py::test_controlsd_publishes_the_shaping_it_applied_and_the_guard_parses_it_identically",
     "tools/rivpilot/tests/test_lane_change_pause_bound.py::test_guard_uses_controlsd_s_published_settings_and_a_change_mid_count_resets_the_count",
+    "tools/rivpilot/tests/test_lane_change_pause_bound.py::test_published_settings_are_taken_only_from_a_message_that_carries_the_field",
     "tools/rivpilot/tests/test_lane_change_pause_bound.py::test_absent_stale_or_non_finite_published_settings_never_accumulate_agreement",
     "tools/rivpilot/tests/test_lane_change_pause_bound.py::test_first_frame_history_is_controlsd_s_accel_clamped_measured_curvature",
     "tools/rivpilot/tests/test_lane_change_pause_bound.py::test_incident_replay_clears_the_same_with_off_track_compensation_at_full_gain",

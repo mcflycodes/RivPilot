@@ -105,6 +105,17 @@ def lane_keeping_plan(model, speed, commanded_curvature=None):
     return False
 
 
+def published_shaping(sm):
+  """controlsd's laneShaping, or None when the message is invalid or stale, or comes from a publisher without the
+  field. Cap'n Proto reads an absent struct as all zeros, which would pass for 'centering off, off-track off'."""
+  if not (sm.valid['carControlSP'] and sm.alive['carControlSP']):
+    return None
+  msg = sm['carControlSP']
+  if not msg._has('laneShaping'):
+    return None
+  return msg.laneShaping
+
+
 class PublishedShaping:
   """A Params-shaped view of the settings controlsd published, so the guard's controllers parse and clip them
   with their own get_params, exactly as controlsd's did."""
@@ -140,8 +151,9 @@ class LaneChangeOverride:
   def __init__(self, CP=None):
     self.VM = VehicleModel(CP) if CP is not None else None
     # controlsd's own shaping of a selected command, configured only from the settings controlsd publishes as
-    # applied (carControlSP.laneShaping), never from this process's read of Params, and held in the state
-    # controlsd's controllers have while lateral is off. Without CarParams (off-device) the shaping is unavailable.
+    # in force for its next control update (carControlSP.laneShaping), never from this process's read of Params,
+    # and held in the state controlsd's controllers have while lateral is off. Without CarParams (off-device)
+    # the shaping is unavailable.
     self.published = PublishedShaping()
     self.lane_centering = LaneCenteringController(self.published)
     self.rivian_offtrack = RivianOfftrack(CP, self.published) if CP is not None else None
@@ -249,7 +261,7 @@ class LaneChangeOverride:
       sm['lateralManeuverPlan'].desiredCurvature if sm.valid['lateralManeuverPlan'] else None,
       bsm_valid=bsm_data_valid(sm), wheel_touch=wheel_touch_active(sm),
       actual_curvature=self.measured_curvature(cs, lp, lp_valid),
-      shaping=sm['carControlSP'].laneShaping if sm.valid['carControlSP'] and sm.alive['carControlSP'] else None,
+      shaping=published_shaping(sm),
       roll=lp.roll if lp_valid else float('nan'))
 
   def update(self, enabled, cs, model, model_valid=True, turn_desire=False, model_id=None, commanded_curvature=None, bsm_valid=False, wheel_touch=False,

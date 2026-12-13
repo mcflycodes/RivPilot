@@ -135,8 +135,9 @@ class ControlsExt(ModelStateBase):
     return CC_SP
 
   def publish_shaping(self, shaping) -> None:
-    """The lane-centering and off-track settings in force this frame, as the controllers hold them after their
-    own get_params parsing and clipping: what the lane-change guard must evaluate a first resumed target with."""
+    """The lane-centering and off-track settings in force for the next control update, as the controllers hold
+    them after their own get_params parsing and clipping: controlsd refreshes params after state_control and
+    publishes after that, so a resumed frame previewed from these is the frame controlsd produces next."""
     lc = self.lane_centering
     shaping.centeringEnabled = bool(lc.enabled)
     shaping.offset = float(lc.offset)

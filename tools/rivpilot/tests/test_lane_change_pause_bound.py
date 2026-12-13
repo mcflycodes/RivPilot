@@ -43,6 +43,17 @@ CP = SimpleNamespace(brand='rivian', rotationalInertiaPerMass=2.6, wheelbase=3.4
                      tireStiffnessRearPerMass=110., steerRatio=15.2)
 
 
+class PublishedMessage(SimpleNamespace):
+  """A carControlSP reader stand-in: the field is present unless built with present=False."""
+  def __init__(self, laneShaping=None, present=True):
+    super().__init__(laneShaping=laneShaping)
+    self.present = present
+
+  def _has(self, field):
+    assert field == 'laneShaping'
+    return self.present
+
+
 def snapshot(centering=False, offtrack=0., gain=.6, **kw):
   """carControlSP.laneShaping as controlsd publishes it: the settings it applied this frame."""
   s = SimpleNamespace(centeringEnabled=centering, offset=0., e2eAuthority=1., gain=gain, deadband=.02, singleLine=False,
@@ -380,7 +391,7 @@ def test_measured_curvature_is_controlsd_s_steering_angle_curvature():
   sm = SM(modelV2=model, carStateSP=SimpleNamespace(bsmValid=True, wheelTouchValid=False, wheelTouched=False),
           modelDataV2SP=SimpleNamespace(laneTurnDirection=custom.ModelDataV2SP.TurnDirection.none),
           lateralManeuverPlan=SimpleNamespace(desiredCurvature=.004), vehicleParameters=estimator(roll=.02),
-          carControlSP=SimpleNamespace(laneShaping=published))
+          carControlSP=PublishedMessage(published))
   mads = SimpleNamespace(enabled_toggle=True, enabled=True)
   with mock.patch.object(guard, 'update', wraps=guard.update) as update:
     guard.update_from_state(False, mads, cs, sm)
@@ -442,7 +453,7 @@ def test_invalid_estimator_payload_never_releases_even_when_a_distorted_model_ag
   sm = SM(modelV2=model, carStateSP=SimpleNamespace(bsmValid=True, wheelTouchValid=False, wheelTouched=False),
           modelDataV2SP=SimpleNamespace(laneTurnDirection=custom.ModelDataV2SP.TurnDirection.none),
           lateralManeuverPlan=SimpleNamespace(desiredCurvature=0.), vehicleParameters=distorted,
-          carControlSP=SimpleNamespace(laneShaping=snapshot()))
+          carControlSP=PublishedMessage(snapshot()))
   mads = SimpleNamespace(enabled_toggle=True, enabled=True)
   for frame in range(1, 1001):  # Fresh model ids throughout, lamps off: only the estimator is wrong.
     SM.logMonoTime['modelV2'] = frame // 5
@@ -720,6 +731,47 @@ def test_guard_uses_controlsd_s_published_settings_and_a_change_mid_count_resets
   assert guard.agreement_frames == N - 2
   assert tick(guard, cs, model, 1, actual_curvature=0., shaping=snapshot(gain=.7))
   assert guard.agreement_frames == 0
+
+
+def published_sm(cc_sp, valid=True, alive=True):
+  class SM(dict):
+    pass
+  sm = SM(carControlSP=cc_sp)
+  sm.valid, sm.alive = {'carControlSP': valid}, {'carControlSP': alive}
+  return sm
+
+
+def test_published_settings_are_taken_only_from_a_message_that_carries_the_field():
+  # Real serialized messages. A publisher without the field (an older build, or any message serialized before
+  # it is set) leaves a null pointer, which Cap'n Proto reads as an all-zero struct: 'centering off, off-track
+  # off'. That must not count as a snapshot.
+  without = custom.CarControlSP.new_message()
+  without.mads.enabled = True
+  with custom.CarControlSP.from_bytes(without.to_bytes()) as msg:
+    assert not msg._has('laneShaping') and msg.laneShaping.gain == 0. and msg.mads.enabled  # Valid-looking parent, absent field.
+    assert lco.published_shaping(published_sm(msg)) is None
+    assert lco.PublishedShaping.snapshot(msg.laneShaping) is not None  # The zeros alone would have passed.
+  with_field = custom.CarControlSP.new_message()
+  with_field.laneShaping.gain = .6
+  with_field.laneShaping.offtrackGain = .5
+  with custom.CarControlSP.from_bytes(with_field.to_bytes()) as msg:
+    assert msg._has('laneShaping')
+    assert lco.published_shaping(published_sm(msg)) is msg.laneShaping or lco.published_shaping(published_sm(msg)).gain == pytest.approx(.6)
+    assert lco.published_shaping(published_sm(msg, valid=False)) is None
+    assert lco.published_shaping(published_sm(msg, alive=False)) is None
+  # Through the guard: the absent field never accumulates agreement, the present one releases.
+  for present, releases in ((False, False), (True, True)):
+    guard, cs, model = resume_guard(command=0.)
+    message = custom.CarControlSP.new_message()
+    if present:
+      message.laneShaping.gain = .6
+    with custom.CarControlSP.from_bytes(message.to_bytes()) as msg:
+      shaping = lco.published_shaping(published_sm(msg))
+      assert (shaping is not None) == present
+      paused = tick(guard, cs, model, 99 + N * 5 + 10, actual_curvature=0., shaping=shaping)
+    assert paused != releases  # The release itself zeroes the count; the absent field never built one.
+    if not present:
+      assert guard.agreement_frames == 0 and guard.shaping_snapshot is None
 
 
 def test_absent_stale_or_non_finite_published_settings_never_accumulate_agreement():

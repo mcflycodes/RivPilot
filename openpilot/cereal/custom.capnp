@@ -643,9 +643,10 @@ struct CarControlSP @0xa5cd762cd951a455 {
   laneShaping @6 :LaneShaping;
 
   struct LaneShaping {
-    # RivPilot: the lane-centering and off-track settings controlsd applied this frame. The lane-change guard in
-    # selfdrived evaluates the target controlsd would steer to on the first resumed frame from these, never from
-    # its own read of Params, so the two processes cannot disagree across a settings change.
+    # RivPilot: the lane-centering and off-track settings in force for controlsd's next control update (it reads
+    # Params after each update and publishes after that). The lane-change guard in selfdrived evaluates the target
+    # controlsd would steer to on the first resumed frame from these, never from its own read of Params, so the two
+    # processes cannot disagree across a settings change. Absent from an older publisher: check presence first.
     centeringEnabled @0 :Bool;
     offset @1 :Float32;           # m, signed, LaneCenteringOffset after its clip
     e2eAuthority @2 :Float32;     # 0-1

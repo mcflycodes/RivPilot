@@ -27,7 +27,7 @@ RivPilot release notes
   curvature of the driver's own steering within 0.3 m/s² (bounded agreement on a valid estimator, not proof
   the command is current); hands may stay on the wheel. The compared target is the one controlsd would steer
   to on the first resumed frame, shaped by the same lane-centering and off-track code it runs on the settings
-  it publishes as applied (new `carControlSP.laneShaping`) and clipped from the history it carries, so the
+  it publishes for its next update (new `carControlSP.laneShaping`) and clipped from the history it carries, so the
   release hands over to an ordinary fresh engagement with every limit intact. There is no release on age, at
   a stop, on a gear change or on an engagement edge. The take-control siren needs its two hands-off
   seconds while enabled and moving in Drive with a valid speed of at least 2.5 m/s; a stop, creep, Park,
