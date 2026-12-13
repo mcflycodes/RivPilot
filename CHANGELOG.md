@@ -1,3 +1,9 @@
+RivPilot Build 9
+================
+* Fix a Build 8 bug that made the truck report its front sensors unavailable whenever the comma was connected. The part of RivPilot that talks to the vehicle stopped as soon as you started driving.
+* Do not drive with the comma connected on Build 8.
+* Everything else in Build 8 is unchanged.
+
 RivPilot Build 8
 ================
 * comma four: the set-speed box now always shows the speed you selected. When RivPilot is aiming for a different speed, a line under it shows that speed and why (LIMIT, SIGN, CURVE, MAP or TARGET; HELD when stale). The box also stays up during small alerts.
@@ -11,6 +17,19 @@ RivPilot Build 8
 * Fix the Cheddar model's lead-output parsing and separate its recurrent input and output buffers.
 * Add an offline drive-report tool.
 * Update the certifi and urllib3 dependencies.
+
+## Build 9 technical notes
+
+- Fix the `card` crash on the first control cycle (#83). The `CarControlSP.laneShaping` field
+  added in #76 reached the car-interface conversion before the interface schema recognized it.
+  On Gen 1 Rivians, the comma kept intercepting the forward-camera path after `card` stopped
+  sending replacement messages, leaving the front sensors unavailable. `convert_carControlSP`
+  now drops unknown fields at every converted level, including within `params`, whose entries
+  become typed `CarControlSP.Param` instances. It warns once per unknown field per type and
+  suppresses logging errors so they cannot interrupt conversion. The release gate now runs the
+  upstream Rivian car-interface test case that would have caught the crash.
+- Organize shipped changelog entries by build (#80) and remove a local path from the acados
+  README (#82).
 
 ## Build 8 technical notes
 
@@ -69,6 +88,18 @@ RivPilot Build 8
   now stays up under small alerts (Speed Limit Assist prompts, speed below target, uncertain stop), as
   a small column in the bottom left that keeps clear of the torque bar at full torque; mid and full
   alerts take it off at once. Display only: no control, planner, event or sound change.
+
+## Build 7 technical notes
+
+- Restore bounded clear-road speed recovery in Autospeed (#67). When the model is nearly neutral
+  and the road is clear, recovery helps close a deficit to the existing target. Model braking,
+  hazards and driver overrides still end recovery immediately.
+- Run the low-speed action-to-curvature regression test in the release gate (#68).
+- Restore the 2.5 m/s speed floor when converting the lateral action to curvature in
+  `openpilot/sunnypilot/modeld_v2/modeld.py` (#66) to prevent the low-speed steering swing
+  when stopping and pulling away.
+- Play the green-light cue only in Drive and the road-edge chime at most once per turn-signal
+  episode (#65). Keep the speed-below-target alert visual only.
 
 ## Build 6 technical notes
 
