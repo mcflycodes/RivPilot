@@ -7,6 +7,9 @@
     "(path:line). A new entry needs the repository owner's approval."
   ],
   "patch_tests": [
+    "tools/rivpilot/tests/test_carcontrolsp.py::test_published_control",
+    "tools/rivpilot/tests/test_carcontrolsp.py::test_unknown_fields_warn_once",
+    "tools/rivpilot/tests/test_carcontrolsp.py::test_rivian_first_control_cycle",
     "tools/rivpilot/tests/test_personality_speed_offset.py::test_live_offset[0-15]",
     "tools/rivpilot/tests/test_personality_speed_offset.py::test_live_offset[1-8]",
     "tools/rivpilot/tests/test_personality_speed_offset.py::test_live_offset[2-0]",
@@ -2559,6 +2562,7 @@
     "tools/rivpilot/tests/test_preserve_model_braking.py::test_combined_on_cap_is_exercised_after_admission[-1.2-aggressive]"
   ],
   "upstream_modules": {
+    "openpilot/selfdrive/car/tests/test_car_interfaces.py": 1,
     "openpilot/selfdrive/controls/tests/test_latcontrol.py": 5,
     "openpilot/selfdrive/controls/tests/test_latcontrol_torque_buffer.py": 1,
     "openpilot/selfdrive/controls/tests/test_longcontrol.py": 2,
