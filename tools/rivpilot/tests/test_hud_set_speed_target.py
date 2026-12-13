@@ -14,10 +14,14 @@ from openpilot.cereal import log, messaging
 from openpilot.common.constants import CV
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.selfdrive.ui.sunnypilot.onroad import set_speed_target as sst
-from openpilot.selfdrive.ui.sunnypilot.onroad.set_speed_target import (Box, SelectionTracker, SetSpeedFade, SetSpeedLayout, TargetLine,
-                                                                       compact_boxes, fit_text, long_control_active, set_speed_layout,
-                                                                       set_speed_value, target_line, torque_bar_envelope)
+from openpilot.selfdrive.ui.sunnypilot.onroad.set_speed_target import (Box, OffsetSettings, SelectionTracker, SetSpeedFade, SetSpeedLayout,
+                                                                       TargetLine, compact_boxes, fit_text, long_control_active,
+                                                                       set_speed_layout, set_speed_value, speed_offset, target_line,
+                                                                       torque_bar_envelope)
 from openpilot.selfdrive.ui.sunnypilot.onroad.sla_target import sla_target_display
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import OffsetType
+
+from . import host_env
 
 from .test_pr50_review_r1 import method
 
@@ -460,7 +464,13 @@ class Button:
     return True
 
 
-def sp_hud(sm, clock, set_kph=None):
+def owner_params(**values):
+  """The owner's offset settings: 15% with the profile offset off unless changed."""
+  return host_env.MemoryParams({'SpeedLimitOffsetType': int(OffsetType.percentage), 'SpeedLimitValueOffset': 15,
+                                'RivPilotPersonalitySpeedOffset': False} | values)
+
+
+def sp_hud(sm, clock, set_kph=None, params=None):
   """The renderer's state and its production SP methods, bound to it."""
   model = model_functions()
   class Base:
@@ -470,7 +480,8 @@ def sp_hud(sm, clock, set_kph=None):
                'sla_target_display': sla_target_display, 'lateral_mode': SimpleNamespace(update=lambda: None, wheel_tint=None),
                'MODEL_OFF_COLOR': 'off', 'REFUSED_COLOR': 'red', 'REFUSED_LABEL': 'NO MAP', 'MODEL_ACTIVE_COLOR': 'amber',
                'UNKNOWN_MAP_LABEL': 'MAP ?', 'SWITCH_AFTER_SHOWN_S': 0.5, 'MAX_SHOWING_ALPHA': 0.5, 'MAX_TAP_WIDTH': 162,
-               'MAX_TAP_HEIGHT': 150, 'super': lambda: Base(), 'MousePos': tuple,
+               'MAX_TAP_HEIGHT': 150, 'super': lambda: Base(), 'MousePos': tuple, 'OffsetSettings': OffsetSettings,
+               'speed_offset': speed_offset, 'OFFSET_PARAMS_PERIOD': 1.,
                'ui_state': SimpleNamespace(sm=sm, is_metric=False, received_since_started=lambda _s: True, engaged=True),
                **{name: model[name] for name in ('model_has_speed', 'model_map_warning', 'model_map_unknown')}}
   ui_state = namespace['ui_state']
@@ -483,7 +494,8 @@ def sp_hud(sm, clock, set_kph=None):
                         _max_tap_armed=False, _max_was_showing=False, _hud_tap_consumed=False, _can_draw_top_icons=True,
                         _set_speed_alpha=0., _set_speed_fade=SetSpeedFade(FirstOrderFilter(0., 0.1, 1 / 20)),
                         _set_speed_layout=SetSpeedLayout.FULL, _status=SimpleNamespace(weight=lambda _s: 0.),
-                        _draw_set_speed_compact=lambda rect, alpha: None)
+                        _draw_set_speed_compact=lambda rect, alpha: None, _params=owner_params() if params is None else params,
+                        _offset_settings=None, _offset_read_time=float('-inf'))
   for name in ('_update_state', '_handle_mouse_press', '_handle_mouse_release', '_max_showing', '_max_tap_rect', '_max_tap_ctx'):
     setattr(hud, name, (lambda f: lambda *a: f(hud, *a))(method(MICI_SP, 'HudRendererSP', name, namespace)))
   # the base's fade over the same clock; the box is drawn in its compact place so nothing real is drawn
@@ -547,7 +559,7 @@ def test_the_hud_update_never_raises_on_a_partial_planner_message(plan_sp):
 def test_the_hud_shows_the_assist_target_from_the_field_limited_shape():
   hud = sp_hud(planner_sm(FIELD_LIMITED[0]), Clock())
   hud._update_state()
-  assert hud.set_speed_target.text == 'LIMIT 29 HELD'
+  assert hud.set_speed_target.text == 'LIMIT 25 +15% HELD'
 
 
 # C2: the first carState frame with ACC off hides the target
@@ -556,7 +568,7 @@ def test_an_acc_off_car_state_hides_the_target_before_the_controls_catch_up():
   frame = held_cap().services['longitudinalPlanSP']
   hud = sp_hud(planner_sm(frame), Clock())
   hud._update_state()
-  assert hud.set_speed_target.text == 'LIMIT 29 HELD'
+  assert hud.set_speed_target.text == 'LIMIT 25 +15% HELD'
   # ACC off on the car: carState says so first; selfdriveState and carControl still say active, alive and valid
   sm = planner_sm(frame, cruise=False)
   assert sm['selfdriveState'].active and sm['carControl'].longActive and sm.alive['carControl'] and sm.valid['selfdriveState']
@@ -602,3 +614,314 @@ def test_the_box_lingers_after_the_target_clears_then_fades():
   for _ in range(40):
     hud._draw_set_speed()
   assert hud._set_speed_alpha < 0.01
+
+
+# the LIMIT line names the qualified limit and the offset in effect, in every driving profile
+
+Personality = log.LongitudinalPersonality
+PROFILE_PERCENT = {'aggressive': 15, 'standard': 8, 'relaxed': 0}
+
+
+def profile(name, on=True, offset_type=OffsetType.percentage, value=15):
+  """The offset the HUD derives from the settings and the live selfdriveState.personality."""
+  return speed_offset(OffsetSettings(int(offset_type), value, on), getattr(Personality, name))
+
+
+def assist_frame(limit, offset_target, set_kph, **kw):
+  """What the planner publishes for a qualified limit (m/s): its target is the offset target capped by the selection."""
+  target = min(offset_target, set_kph * CV.KPH_TO_MS)
+  source = 'speedLimitAssist' if offset_target < set_kph * CV.KPH_TO_MS else 'cruise'
+  return plan(target, source, assist_target=target, limit=limit, **kw)
+
+
+def limit_line(limit_mph, name, set_mph, **kw):
+  """The line for a limit in mph under the profile's offset, the planner applying that same offset."""
+  offset = profile(name)
+  frame = assist_frame(limit_mph * MPH, limit_mph * MPH * (1 + PROFILE_PERCENT[name] / 100), cruise_kph(set_mph), **kw)
+  return target_line(frame, True, True, cruise_kph(set_mph), False, True, offset)
+
+
+@pytest.mark.parametrize('name, text, applies', [
+  ('aggressive', 'LIMIT 75 +15%', False),  # 86 is above the 85 selection: the line no longer vanishes, and it is not yellow
+  ('standard', 'LIMIT 75 +8%', True),  # 81 caps the 85 selection; the number is the posted limit, not 81
+  ('relaxed', 'LIMIT 75', True),  # no offset: just the limit
+], ids=['aggressive', 'standard', 'relaxed'])
+def test_every_profile_shows_the_limit_and_its_offset(name, text, applies):
+  result = limit_line(75, name, 85)
+  assert result.text == text and result.applies is applies
+
+
+@pytest.mark.parametrize('limit_mph, name, set_mph, applies', [
+  (70, 'aggressive', 85, True),  # 80.5: below the selection
+  (75, 'standard', 81, False),  # 81: equal to it
+  (75, 'aggressive', 85, False),  # 86.25: above it, capped by it
+  (60, 'aggressive', 69, False),  # 69: equal
+  (70, 'aggressive', 81, False),  # 80.5: within 1 mph below
+  (70, 'aggressive', 82, True),  # 80.5: 1.5 mph below
+  (50, 'standard', 54, False),  # 54: equal
+  (50, 'standard', 55, True),  # 54: 1 mph below (the stored 55 mph is 88.5 km/h)
+  (75, 'relaxed', 75, False),  # 75: equal
+  (75, 'relaxed', 76, True),  # 75: 1 mph below
+], ids=lambda v: str(v))
+def test_the_line_is_yellow_only_while_the_limit_lowers_the_speed(limit_mph, name, set_mph, applies):
+  result = limit_line(limit_mph, name, set_mph)
+  assert result.kind == 'LIMIT' and result.limit == limit_mph and result.offset == (f"+{PROFILE_PERCENT[name]}%" if PROFILE_PERCENT[name] else "")
+  assert result.applies is applies
+
+
+def test_the_line_shows_whatever_the_profile_at_any_selection():
+  for name in PROFILE_PERCENT:
+    for set_mph in range(30, 86):
+      result = limit_line(45, name, set_mph)
+      assert result is not None and result.limit == 45, (name, set_mph)
+      assert result.applies == (45 * (1 + PROFILE_PERCENT[name] / 100) <= set_mph - 1 + 1e-9), (name, set_mph)  # 1 mph under what it reads
+
+
+def test_a_sign_confirmed_limit_names_the_limit_and_offset():
+  sm = plan(52 * MPH, 'cruise', assist_target=52 * MPH, limit=45 * MPH, sign=True, raised=True)
+  result = target_line(sm, True, True, cruise_kph(45), False, True, profile('aggressive'))
+  assert result.text == 'SIGN 45 +15%' and result.applies  # the raise above the selection applies
+  at_selection = plan(cruise_kph(52) * CV.KPH_TO_MS, 'cruise', assist_target=cruise_kph(52) * CV.KPH_TO_MS, limit=45 * MPH, sign=True)
+  result = target_line(at_selection, True, True, cruise_kph(52), False, True, profile('aggressive'))
+  assert result.text == 'SIGN 45 +15%' and not result.applies
+
+
+# the offset in effect: the profile's while the toggle is on with a percentage offset, else the configured one
+
+@pytest.mark.parametrize('settings, personality, text', [
+  (OffsetSettings(int(OffsetType.percentage), 15, True), 'aggressive', '+15%'),
+  (OffsetSettings(int(OffsetType.percentage), 15, True), 'standard', '+8%'),
+  (OffsetSettings(int(OffsetType.percentage), 15, True), 'relaxed', ''),
+  (OffsetSettings(int(OffsetType.percentage), 10, False), 'relaxed', '+10%'),  # toggle off: the configured offset
+  (OffsetSettings(int(OffsetType.percentage), -10, False), 'aggressive', '-10%'),
+  (OffsetSettings(int(OffsetType.fixed), 5, True), 'relaxed', '+5'),  # a fixed offset ignores the toggle
+  (OffsetSettings(int(OffsetType.fixed), -3, False), 'standard', '-3'),
+  (OffsetSettings(int(OffsetType.off), 15, True), 'aggressive', ''),
+], ids=['aggr', 'std', 'relaxed', 'toggle-off', 'negative', 'fixed', 'fixed-negative', 'off'])
+def test_the_offset_in_effect(settings, personality, text):
+  assert speed_offset(settings, getattr(Personality, personality)).text == text
+
+
+@pytest.mark.parametrize('settings, limit_mph, set_mph, text', [
+  (OffsetSettings(int(OffsetType.percentage), 10, False), 60, 85, 'LIMIT 60 +10%'),
+  (OffsetSettings(int(OffsetType.fixed), 5, True), 60, 85, 'LIMIT 60 +5'),
+  (OffsetSettings(int(OffsetType.off), 15, True), 60, 85, 'LIMIT 60'),
+])
+def test_offset_types_on_the_line(settings, limit_mph, set_mph, text):
+  offset = speed_offset(settings, Personality.aggressive)
+  frame = assist_frame(limit_mph * MPH, offset.target(limit_mph * MPH, False), cruise_kph(set_mph))
+  assert target_line(frame, True, True, cruise_kph(set_mph), False, True, offset).text == text
+
+
+def test_the_offset_target_matches_the_resolver():
+  # the HUD's own limit plus offset is the resolver's, for every type, profile, value, unit and a sweep of limits
+  from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver, effective_offset_value
+  from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import LIMIT_MIN_SPEED
+  assert sst.LIMIT_MIN_SPEED == LIMIT_MIN_SPEED
+  resolver = SpeedLimitResolver.__new__(SpeedLimitResolver)
+  for offset_type in (0, 1, 2):
+    for toggle in (False, True):
+      for personality in (0, 1, 2, 7):
+        for value in (-30, -8, 0, 5, 15, 30):
+          for metric in (False, True):
+            resolver.offset_type, resolver.offset_value, resolver.personality_offset = offset_type, value, toggle
+            resolver.personality, resolver.is_metric = personality, metric
+            offset = speed_offset(OffsetSettings(offset_type, value, toggle), personality)
+            if offset_type == OffsetType.percentage:
+              assert offset.value == effective_offset_value(offset_type, value, toggle, personality)
+            for limit in (5., 8.33, 12., 20.1, 33.5, 37.):
+              assert offset.target(limit, metric) == pytest.approx(resolver._offset_target(limit), abs=1e-9)
+
+
+@pytest.mark.parametrize('values, settings', [
+  ({}, OffsetSettings(int(OffsetType.off), 0, False)),  # nothing stored: the resolver's defaults
+  ({'SpeedLimitOffsetType': 2, 'SpeedLimitValueOffset': 15, 'RivPilotPersonalitySpeedOffset': True}, OffsetSettings(2, 15, True)),
+  ({'SpeedLimitOffsetType': 9, 'SpeedLimitValueOffset': 200}, OffsetSettings(2, 30, False)),  # clamped as the resolver clamps
+  ({'SpeedLimitOffsetType': 'junk', 'SpeedLimitValueOffset': 'junk'}, OffsetSettings(0, 0, False)),
+], ids=['missing', 'owner', 'out-of-range', 'malformed'])
+def test_offset_settings_read_like_the_resolver(values, settings):
+  assert OffsetSettings.read(host_env.MemoryParams(values)) == settings
+
+
+def test_an_unreadable_profile_shows_the_target_as_before():
+  assert speed_offset(OffsetSettings(int(OffsetType.percentage), 15, True), None) is None
+  assert speed_offset(OffsetSettings(int(OffsetType.percentage), 15, True), 'junk') is None
+  assert speed_offset(OffsetSettings(int(OffsetType.percentage), 15, True), 7).text == ''  # an unknown profile authorizes none
+  frame = assist_frame(75 * MPH, 81 * MPH, cruise_kph(85))
+  assert target_line(frame, True, True, cruise_kph(85), False, True, None).text == 'LIMIT 81'  # no offset known: as before
+  capped = assist_frame(75 * MPH, 86.25 * MPH, cruise_kph(85))
+  assert target_line(capped, True, True, cruise_kph(85), False, True, None) is None
+
+
+# units
+
+@pytest.mark.parametrize('limit_kph, name, set_kph, text, applies', [
+  (100, 'standard', 120, 'LIMIT 100 +8%', True),
+  (100, 'aggressive', 110, 'LIMIT 100 +15%', False),  # 115 above the selection
+  (80, 'relaxed', 100, 'LIMIT 80', True),
+  (75 * CV.MPH_TO_KPH, 'standard', 140, 'LIMIT 121 +8%', True),  # a limit posted in mph reads in km/h, rounded
+  (89.6, 'aggressive', 100, 'LIMIT 90 +15%', False),  # 103: above
+  (89.4, 'standard', 100, 'LIMIT 89 +8%', True),  # 96.6: more than 1 mph under
+], ids=['std', 'aggr-above', 'relaxed', 'mph-sign', 'round-up', 'round-down'])
+def test_metric_names_the_limit_in_kmh(limit_kph, name, set_kph, text, applies):
+  limit = limit_kph * CV.KPH_TO_MS
+  frame = assist_frame(limit, limit * (1 + PROFILE_PERCENT[name] / 100), set_kph)
+  result = target_line(frame, True, True, set_kph, True, True, profile(name))
+  assert result.text == text and result.applies is applies
+
+
+def test_a_fixed_offset_is_in_the_huds_units():
+  offset = speed_offset(OffsetSettings(int(OffsetType.fixed), 5, False), Personality.standard)
+  limit = 100 * CV.KPH_TO_MS
+  frame = assist_frame(limit, limit + 5 * CV.KPH_TO_MS, 120.)
+  assert target_line(frame, True, True, 120., True, True, offset).text == 'LIMIT 100 +5'
+  # the same frame read as mph would claim 5 mph: that is not the target, so the line reads the target instead
+  assert target_line(frame, True, True, 120., False, True, offset).text == 'TARGET 65'
+
+
+# a target that is not limit plus the offset in effect never pairs the limit with that offset
+
+@pytest.mark.parametrize('start, end', [('standard', 'aggressive'), ('aggressive', 'standard'), ('relaxed', 'aggressive'),
+                                        ('standard', 'relaxed')], ids=lambda v: v)
+def test_a_profile_switch_while_the_new_offset_qualifies(start, end):
+  # the planner keeps the old offset target for the hold after a distance-button press; the HUD reads the new profile at once
+  limit, set_kph = 75 * MPH, cruise_kph(85)
+  for applied in (start, end):  # during the hold, then after it
+    frame = assist_frame(limit, limit * (1 + PROFILE_PERCENT[applied] / 100), set_kph)
+    result = target_line(frame, True, True, set_kph, False, True, profile(end))
+    target = min(limit * (1 + PROFILE_PERCENT[applied] / 100), set_kph * CV.KPH_TO_MS)
+    if result.applies and result.kind == 'LIMIT':
+      assert result.offset == (f"+{PROFILE_PERCENT[end]}%" if PROFILE_PERCENT[end] else "")
+      assert profile(end).target(limit, False) == pytest.approx(target, abs=0.25)  # the named offset is the one capping
+    elif result.applies:
+      assert result.text == f'TARGET {round(target / MPH)}'  # the old offset still caps: shown as the target, not as LIMIT
+    else:
+      assert result.text == f'LIMIT 75 {"+" + str(PROFILE_PERCENT[end]) + "%" if PROFILE_PERCENT[end] else ""}'.strip()
+  final = target_line(assist_frame(limit, limit * (1 + PROFILE_PERCENT[end] / 100), set_kph), True, True, set_kph, False, True,
+                      profile(end))
+  assert final.kind == 'LIMIT' and final.limit == 75
+
+
+def test_a_target_held_below_a_new_limit_is_the_target():
+  # a camera limit only tightens: a 55 cap stays while a 75 limit is applied, so the line must not read LIMIT 75 +8%
+  frame = plan(59.4 * MPH, 'speedLimitAssist', assist_target=59.4 * MPH, limit=75 * MPH)
+  assert target_line(frame, True, True, cruise_kph(85), False, True, profile('standard')).text == 'TARGET 59'
+
+
+# stale, missing or invalid: nothing new
+
+def test_a_stale_limit_that_caps_is_held_and_one_that_does_not_shows_nothing():
+  assert limit_line(75, 'standard', 85, stale=True).text == 'LIMIT 75 +8% HELD'
+  assert limit_line(75, 'aggressive', 85, stale=True) is None  # not lowering and not fresh: nothing, as before
+
+
+@pytest.mark.parametrize('kwargs', [{'received': False}, {'long_active': False}, {'settled': False}, {'set_kph': 255.}, {'set_kph': 0.}],
+                         ids=['not-received', 'long-inactive', 'unsettled', 'cruise-unset', 'cruise-zero'])
+def test_a_limit_that_does_not_lower_the_speed_has_the_same_gating(kwargs):
+  frame = assist_frame(75 * MPH, 86.25 * MPH, cruise_kph(85))
+  args = {'received': True, 'long_active': True, 'settled': True, 'set_kph': cruise_kph(85)} | kwargs
+  assert target_line(frame, args['received'], args['long_active'], args['set_kph'], False, args['settled'], profile('aggressive')) is None
+
+
+@pytest.mark.parametrize('assist_kw', [
+  {'effectiveTargetValid': False},
+  {'appliedLimit': 0.},
+  {'appliedLimit': math.nan},
+  {'appliedLimit': -5.},
+  {'appliedLimit': 255. / 3.6},
+  {'stale': True},
+  {'appliedLimit': 'junk'},
+], ids=['invalid', 'no-limit', 'nan', 'negative', 'unset', 'stale', 'junk'])
+def test_no_qualified_fresh_limit_no_line_at_the_selection(assist_kw):
+  fields = {'effectiveTargetValid': True, 'vTarget': cruise_kph(85) * CV.KPH_TO_MS, 'appliedLimit': 75 * MPH, 'stale': False,
+            'signConfirmed': False} | assist_kw
+  plan_sp = SimpleNamespace(speedLimit=SimpleNamespace(assist=SimpleNamespace(**fields)),
+                            finalLimiter=SimpleNamespace(baseTarget=cruise_kph(85) * CV.KPH_TO_MS, baseSource=0))
+  assert target_line(SM({'longitudinalPlanSP': plan_sp}), True, True, cruise_kph(85), False, True, profile('aggressive')) is None
+
+
+def test_a_dead_plan_shows_no_limit():
+  for sm_kwargs in ({'alive': False}, {'valid': False}):
+    frame = assist_frame(75 * MPH, 86.25 * MPH, cruise_kph(85), **sm_kwargs)
+    assert target_line(frame, True, True, cruise_kph(85), False, True, profile('aggressive')) is None
+
+
+def test_a_curve_below_a_limit_is_still_the_curve():
+  frame = plan(41 * MPH, 'curveSpeed', assist_target=cruise_kph(85) * CV.KPH_TO_MS, limit=75 * MPH)
+  assert target_line(frame, True, True, cruise_kph(85), False, True, profile('aggressive')) == TargetLine('CURVE', 41)
+
+
+# the HUD: the offset read from the params and the live profile, the line's text and colour
+
+def profile_sm(frame, name):
+  sm = planner_sm(frame)
+  ss = messaging.new_message('selfdriveState')
+  ss.selfdriveState.state = 'enabled'
+  ss.selfdriveState.enabled = ss.selfdriveState.active = True
+  ss.selfdriveState.personality = name
+  sm.services['selfdriveState'] = ss.as_reader().selfdriveState
+  return sm
+
+
+def test_the_hud_reads_the_profile_and_the_params():
+  clock = Clock()
+  capped = assist_frame(75 * MPH, 86.25 * MPH, cruise_kph(85)).services['longitudinalPlanSP']
+  params = owner_params(RivPilotPersonalitySpeedOffset=True)
+  hud = sp_hud(profile_sm(capped, 'aggressive'), clock, set_kph=cruise_kph(85), params=params)
+  hud._update_state()
+  assert hud.set_speed_target.text == 'LIMIT 75 +15%' and not hud.set_speed_target.applies
+  assert hud._set_speed_held_time == clock.now  # the box stays up with it
+  lowered = assist_frame(75 * MPH, 81 * MPH, cruise_kph(85)).services['longitudinalPlanSP']
+  hud.ui_state.sm = profile_sm(lowered, 'standard')
+  hud._update_state()
+  assert hud.set_speed_target.text == 'LIMIT 75 +8%' and hud.set_speed_target.applies
+  # the toggle turned off: read on the next params period, not every frame
+  params.put_bool('RivPilotPersonalitySpeedOffset', False)
+  clock.now += 0.5
+  hud._update_state()
+  assert hud.set_speed_target.text == 'LIMIT 75 +8%'
+  clock.now += 0.5
+  hud._update_state()
+  assert hud.set_speed_target.text == 'TARGET 81'  # the configured 15% does not give 81 (the planner reads it again too)
+
+
+def test_the_hud_survives_unreadable_params():
+  class Broken:
+    def get(self, *a, **kw):
+      raise OSError('params')
+    get_bool = get
+  capped = assist_frame(75 * MPH, 81 * MPH, cruise_kph(85)).services['longitudinalPlanSP']
+  hud = sp_hud(profile_sm(capped, 'standard'), Clock(), set_kph=cruise_kph(85), params=Broken())
+  hud._update_state()
+  assert hud.set_speed_target.text == 'LIMIT 81'  # as before the offset was shown
+
+
+def test_the_renderer_colours_the_line_by_whether_it_applies():
+  src = (ROOT / MICI).read_text()
+  assert 'base = TARGET_COLOR if target.applies else TARGET_NEUTRAL_COLOR' in src
+  assert src.count('self._target_color(') == 2  # the full-size pill and the compact column
+  assert re.search(r'^TARGET_MAX_WIDTH = 180 ', src, re.M)
+  # the full-size pill at x + 17 stays clear of the camera sign the SP HUD draws at x + 205
+  assert 'self._draw_target(x + 17, y + 150, alpha)' in src
+  assert 'rect.x + 205, rect.y + 145)' in (ROOT / MICI_SP).read_text()
+  assert 17 + 180 < 205
+
+
+INTER_SEMIBOLD_SIGNS = INTER_SEMIBOLD | {'+': 0.6, '%': 0.8}  # generous estimates for the two glyphs not measured above
+
+
+@pytest.mark.parametrize('text', ['LIMIT 75 +15%', 'LIMIT 75 +8%', 'SIGN 45 +15%', 'LIMIT 25 +15% HELD', 'LIMIT 121 +8% HELD',
+                                  'LIMIT 105 -30% HELD'])
+def test_the_full_size_line_fits_beside_the_camera_sign(text):
+  measure = inter(INTER_SEMIBOLD_SIGNS)
+  fitted, size = fit_text(measure, text, 22, 16, 180 - 2 * 8)
+  assert measure(fitted, size) <= 180 - 2 * 8 and size >= 16
+  if len(text) <= 14:
+    assert (fitted, size) == (text, 22)  # the usual lines at full size
+
+
+@pytest.mark.parametrize('text', ['75 +15%', '121 +8%', '45 +15%'])
+def test_the_compact_value_line_fits_its_column(text):
+  number, below = compact_boxes(MICI_VIEW, torque_bar_envelope(MICI_VIEW))
+  measure = inter(INTER_SEMIBOLD_SIGNS)
+  assert fit_text(measure, text, 16, 11, below.w - 2 * 4)[0] == text

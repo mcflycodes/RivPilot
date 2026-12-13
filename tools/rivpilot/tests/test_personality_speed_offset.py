@@ -92,6 +92,37 @@ def test_mid_drive_switch_qualification_and_no_flapping(rig):
   assert rig.drive(STEP, 60)[1] == pytest.approx(63.25)
 
 
+def test_hud_names_the_limit_and_profile_offset_through_switches(rig):
+  """The comma four line at a 75 limit under an 85 selection, through the real planner: the limit and the offset in every
+  profile (Aggressive's 86 is above the selection, so it shows without yellow), and while a new profile qualifies the line
+  never pairs the limit with an offset that is not the one capping."""
+  from .test_sla_sign_confirmed_raise import mici_update_state, published
+  percent = {Personality.aggressive: 15, Personality.standard: 8, Personality.relaxed: 0}
+  final = {Personality.aggressive: ('LIMIT 75 +15%', False), Personality.standard: ('LIMIT 75 +8%', True),
+           Personality.relaxed: ('LIMIT 75', True)}
+  rig.set_speed = 85
+  rig.sm['liveMapDataSP'].speedLimit = 75 * MPH
+  rig.drive(STEP, 70)
+  line = mici_update_state(rig, published(rig)).set_speed_target
+  assert (line.text, line.applies) == final[Personality.aggressive]
+  for profile in (Personality.standard, Personality.relaxed, Personality.aggressive, Personality.standard):
+    rig.sm['selfdriveState'].personality = profile
+    for frame in range(HOLD_FRAMES + 8):
+      rig.drive(DT_MDL, 70)
+      if frame % 4:
+        continue
+      line = mici_update_state(rig, published(rig)).set_speed_target
+      target = rig.planner.output_v_target / MPH
+      assert line is not None, (profile, frame)  # never vanishes
+      if line.kind == 'LIMIT' and line.applies:
+        assert 75 * (1 + percent[profile] / 100) == pytest.approx(target, abs=0.1), (profile, frame)
+      elif line.applies:
+        assert line.text == f'TARGET {round(target)}', (profile, frame)  # the previous offset still capping: the target
+      else:
+        assert line.kind == 'LIMIT' and target > 84, (profile, frame)
+    assert (line.text, line.applies) == final[profile]
+
+
 def test_profile_cannot_bypass_sign_raise(rig):
   rig.set_speed = 50
   enable(rig)

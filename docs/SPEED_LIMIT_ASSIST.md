@@ -115,11 +115,18 @@ The comma-four HUD keeps the set-speed box up while Assist applies. The big numb
 always your own selection; while openpilot longitudinal control is active
 (`carState.cruiseState.enabled`, `selfdriveState.active` and `carControl.longActive` without an
 override) and the planner's effective target is at least 1 mph away from it, a line under the
-box shows that target
-(`LIMIT 29`, `LIMIT 29 HELD` through grace or retention). `LIMIT` needs a qualified Assist
-limit (`effectiveTargetValid`, a real `appliedLimit`) whose `vTarget` is that target; any other
-Assist or cruise target reads `TARGET`. A zero or invalid target, an ACC cancel, or a planner
-frame from before your last set-speed change shows no line. The display uses the planner's
+box shows that target. An Assist cap names the qualified limit and the offset in effect rather
+than the offset target, so the number reads as the posted limit (`LIMIT 35 +8%`, `LIMIT 25 +15% HELD`
+through grace or retention, just `LIMIT 75` with no offset). The offset is the driving profile's
+while `RivPilotPersonalitySpeedOffset` is on with a percentage offset, otherwise the configured one
+(`+5` for a fixed offset, in the HUD's units). `LIMIT` needs a qualified Assist limit
+(`effectiveTargetValid`, a real `appliedLimit`) whose `vTarget` is that target and equals that limit
+plus that offset; any other Assist or cruise target reads `TARGET` with the target itself, for
+example for the two seconds a new profile's offset qualifies. A fresh qualified limit whose offset
+target is at or above your selection, or within 1 mph of it, still shows in the same words in a
+neutral colour instead of yellow: it is known, but not lowering the speed. A zero or invalid target,
+an ACC cancel, a stale limit that is not capping, or a planner frame from before your last
+set-speed change shows no line. The display uses the planner's
 published data (`finalLimiter.baseTarget` and `baseSource`, with Assist's `stale` and
 `signConfirmed`, and Assist's own target when the final limiter is absent), not a new candidate.
 
