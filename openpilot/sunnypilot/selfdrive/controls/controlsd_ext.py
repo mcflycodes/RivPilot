@@ -131,7 +131,22 @@ class ControlsExt(ModelStateBase):
     CC_SP.laneCentering.singleLine = bool(self.lane_centering.single_line)
     CC_SP.laneCentering.lineSide = int(self.lane_centering.line_side)
 
+    self.publish_shaping(CC_SP.laneShaping)
     return CC_SP
+
+  def publish_shaping(self, shaping) -> None:
+    """The lane-centering and off-track settings in force this frame, as the controllers hold them after their
+    own get_params parsing and clipping: what the lane-change guard must evaluate a first resumed target with."""
+    lc = self.lane_centering
+    shaping.centeringEnabled = bool(lc.enabled)
+    shaping.offset = float(lc.offset)
+    shaping.e2eAuthority = float(lc.e2e_authority)
+    shaping.gain = float(lc.gain)
+    shaping.deadband = float(lc.deadband)
+    shaping.singleLine = bool(lc.single_line_enabled)
+    shaping.edgeLineDistance = float(lc.edge_line_distance)
+    shaping.laneLineDistance = float(lc.lane_line_distance)
+    shaping.offtrackGain = float(self.rivian_offtrack.gain)
 
   @staticmethod
   def publish_ext(CC_SP: custom.CarControlSP, sm: messaging.SubMaster, pm: messaging.PubMaster) -> None:

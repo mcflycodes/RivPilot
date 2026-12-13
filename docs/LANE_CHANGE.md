@@ -119,8 +119,16 @@ publications**:
   when valid, else the model action) shaped as controlsd shapes it before the curvature limits: lane
   centering from its reset state (lateral off resets it every frame, so this is what any fresh engagement
   starts from: nothing with the driver's hands on the wheel, one smoothing step otherwise) and off-track
-  compensation, computed by the same `shaped_target` code controlsd runs, with the same params read on the
-  same period. The limits only move a target toward the previous one. The estimate counts only when
+  compensation, computed by the same `shaped_target` code controlsd runs, then `clip_curvature` from the
+  previous target controlsd carries while paused (lateral off resets its target to the measured curvature,
+  through the acceleration and curvature clamps). Both the shaped target and that clipped first frame must be
+  within the bound, and the clamps must not have acted: the rate limit alone would make the first frame agree
+  with almost any command (at 25 m/s a frame may move 8e-5 1/m, 0.05 m/s²), while the acceleration clamp can
+  move it away from the driver's path (a 3.5 m/s² bend at 25 m/s is clamped 0.5 m/s² away, and never releases).
+  The settings the shaping uses are the ones controlsd publishes as applied each frame
+  (`carControlSP.laneShaping`), never this process's own read of Params: if that message is absent, stale or
+  not finite, agreement does not accumulate, and a change in the published settings restarts the count, so
+  the guard can never approve against settings controlsd no longer uses. The estimate counts only when
   the `vehicleParameters` message is fresh and valid **and** its payload declares itself valid (paramsd sets
   that separately, from the steer ratio, stiffness, offset and roll ranges), with every input finite and
   plausible; a distorted model would make a false path agree with a false command.

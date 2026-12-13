@@ -18,11 +18,13 @@ from unittest import mock
 import pytest
 
 from . import host_env  # noqa: F401
-from .test_lane_change_override import inputs, settled, tick
+from .test_lane_change_override import inputs, settled, tick as raw_tick
 from openpilot.cereal import log, custom
 from opendbc.car.structs import car
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.controls.lib import lane_change_override as lco
+from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
+from openpilot.sunnypilot.selfdrive.controls.lib.rivian_offtrack import offtrack_curvature
 from openpilot.selfdrive.controls.lib.lane_change_override import LaneChangeOverride, lane_keeping_plan
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
 from openpilot.selfdrive.selfdrived.events import ET
@@ -37,15 +39,33 @@ GEAR = car.CarState.GearShifter
 LEFT, RIGHT, NONE = log.LaneChangeDirection.left, log.LaneChangeDirection.right, log.LaneChangeDirection.none
 DT = lco.DT_CTRL
 N = lco.DRIVER_AGREEMENT_FRAMES
+CP = SimpleNamespace(brand='rivian', rotationalInertiaPerMass=2.6, wheelbase=3.45, centerToFront=1.7, tireStiffnessFrontPerMass=90.,
+                     tireStiffnessRearPerMass=110., steerRatio=15.2)
+
+
+def snapshot(centering=False, offtrack=0., gain=.6, **kw):
+  """carControlSP.laneShaping as controlsd publishes it: the settings it applied this frame."""
+  s = SimpleNamespace(centeringEnabled=centering, offset=0., e2eAuthority=1., gain=gain, deadband=.02, singleLine=False,
+                      edgeLineDistance=1.5, laneLineDistance=1.5, offtrackGain=offtrack)
+  for k, v in kw.items():
+    setattr(s, k, v)
+  return s
+
+
+def tick(guard, cs, model, frames=1, **kw):
+  """The guard at 100 Hz with controlsd's published shaping present (centering off, off-track off) unless given."""
+  kw.setdefault('shaping', snapshot())
+  return raw_tick(guard, cs, model, frames, **kw)
 
 
 def rows(name):
   return list(csv.DictReader((FIXTURES / name).open()))
 
 
-def replay(name, guard, *, model_valid=None, blindspot=None):
+def replay(name, guard, *, model_valid=None, blindspot=None, shaping=None):
   """Yield (t, row, paused) per recorded 100 Hz frame, with lane_keeping_plan returning the recorded outcome."""
   plan = {'value': False}
+  shaping = snapshot() if shaping is None else shaping
   with mock.patch.object(lco, 'lane_keeping_plan', side_effect=lambda *a, **k: plan['value']):
     for row in rows(name):
       plan['value'] = row['plan'] == '1'
@@ -61,12 +81,12 @@ def replay(name, guard, *, model_valid=None, blindspot=None):
                               action=SimpleNamespace(desiredCurvature=float(row['cmd'])))
       paused = guard.update(row['en'] == '1', cs, model, row['mvalid'] == '1' if model_valid is None else model_valid,
                             row['turn'] == '1', model_id=int(row['mid']), bsm_valid=row['bsm'] == '1', wheel_touch=row['touch'] == '1',
-                            actual_curvature=float(row['actual']))
+                            actual_curvature=float(row['actual']), shaping=shaping, roll=float(row['roll']))
       yield float(row['t']), row, paused
 
 
 def test_incident_replay_latches_as_recorded_and_clears_through_the_driver_path():
-  guard = LaneChangeOverride()
+  guard = LaneChangeOverride(CP)
   latched = cleared = lamps_off = None
   for t, row, paused in replay('interrupted_lane_change_pause.csv', guard):
     assert row['plan'] == '0'  # The measured lane-keeping path never had a lane to prove on any recorded frame.
@@ -99,7 +119,7 @@ def seeded_stale_pause(guard, age=9000):
 
 
 def test_stopped_replay_never_escalates_and_stays_paused_through_the_stop_and_reverse():
-  guard = LaneChangeOverride()
+  guard = LaneChangeOverride(CP)
   seeded_stale_pause(guard)
   am = AlertManager()
   stop = None
@@ -121,7 +141,7 @@ def test_stopped_replay_never_escalates_and_stays_paused_through_the_stop_and_re
 
 def paused_guard(prob=0., command=.004):
   """A hand-back pause at 25 m/s whose measured lane-keeping recovery is impossible (no lane lines)."""
-  guard = LaneChangeOverride()
+  guard = LaneChangeOverride(CP)
   cs, model = inputs()
   cs.steeringTorque = -1.
   assert tick(guard, cs, model, 5)
@@ -162,7 +182,7 @@ def test_driver_path_counts_only_fresh_publications():
   guard, cs, model = paused_guard(command=.001)
   tick(guard, cs, model, 100, actual_curvature=.001)
   for _ in range(3000):
-    assert guard.update(True, cs, model, model_id=guard.test_frame // 5, bsm_valid=True, actual_curvature=.001)  # Repeated id: stale.
+    assert guard.update(True, cs, model, model_id=guard.test_frame // 5, bsm_valid=True, actual_curvature=.001, shaping=snapshot())  # Repeated id.
   assert guard.agreement_frames == 1
   assert not tick(guard, cs, model, N * 5, actual_curvature=.001)
 
@@ -337,8 +357,7 @@ def test_moving_off_from_a_stop_needs_a_fresh_hands_off_window():
 
 
 def test_measured_curvature_is_controlsd_s_steering_angle_curvature():
-  cp = SimpleNamespace(rotationalInertiaPerMass=2.6, wheelbase=3.45, centerToFront=1.7, tireStiffnessFrontPerMass=90.,
-                       tireStiffnessRearPerMass=110., steerRatio=15.2)
+  cp = CP
   guard = LaneChangeOverride(cp)
   cs = SimpleNamespace(steeringAngleDeg=12., vEgo=15.)
   lp = estimator(angleOffsetDeg=1.5, roll=.01, stiffnessFactor=.9, steerRatio=14.8)
@@ -352,18 +371,26 @@ def test_measured_curvature_is_controlsd_s_steering_angle_curvature():
   cs.steeringAngleDeg = 0.
 
   class SM(dict):
-    valid = {'modelV2': True, 'modelDataV2SP': True, 'lateralManeuverPlan': True, 'carStateSP': True, 'vehicleParameters': True}
+    valid = {'modelV2': True, 'modelDataV2SP': True, 'lateralManeuverPlan': True, 'carStateSP': True, 'vehicleParameters': True,
+             'carControlSP': True}
     alive = dict(valid)
     logMonoTime = {'modelV2': 1}
 
+  published = snapshot(offtrack=.7)
   sm = SM(modelV2=model, carStateSP=SimpleNamespace(bsmValid=True, wheelTouchValid=False, wheelTouched=False),
           modelDataV2SP=SimpleNamespace(laneTurnDirection=custom.ModelDataV2SP.TurnDirection.none),
-          lateralManeuverPlan=SimpleNamespace(desiredCurvature=.004), vehicleParameters=estimator())
+          lateralManeuverPlan=SimpleNamespace(desiredCurvature=.004), vehicleParameters=estimator(roll=.02),
+          carControlSP=SimpleNamespace(laneShaping=published))
   mads = SimpleNamespace(enabled_toggle=True, enabled=True)
   with mock.patch.object(guard, 'update', wraps=guard.update) as update:
     guard.update_from_state(False, mads, cs, sm)
-  assert update.call_args.kwargs['actual_curvature'] == pytest.approx(0.)
+  assert update.call_args.kwargs['actual_curvature'] == guard.measured_curvature(cs, estimator(roll=.02), True)  # Roll included.
+  assert update.call_args.kwargs['shaping'] is published and update.call_args.kwargs['roll'] == .02
   assert update.call_args.args[6] == .004  # The maneuver plan's command, the one controlsd resumes with.
+  SM.valid['carControlSP'] = False
+  with mock.patch.object(guard, 'update', wraps=guard.update) as update:
+    guard.update_from_state(False, mads, cs, sm)
+  assert update.call_args.kwargs['shaping'] is None  # Invalid or stale: no shaping, so no agreement.
 
 
 def test_lane_keeping_plan_tolerates_a_stopped_vehicle_s_filtered_speed():
@@ -383,10 +410,6 @@ def estimator(valid=True, **kw):
   return lp
 
 
-CP = SimpleNamespace(brand='rivian', rotationalInertiaPerMass=2.6, wheelbase=3.45, centerToFront=1.7, tireStiffnessFrontPerMass=90.,
-                     tireStiffnessRearPerMass=110., steerRatio=15.2)
-
-
 def test_invalid_estimator_payload_never_releases_even_when_a_distorted_model_agrees():
   # paramsd sets the message validity and the payload's own flag separately: the payload says whether the
   # steer ratio, stiffness, offsets and roll are in range. A distorted steer ratio makes a straight wheel
@@ -403,7 +426,8 @@ def test_invalid_estimator_payload_never_releases_even_when_a_distorted_model_ag
   assert guard.measured_curvature(SimpleNamespace(steeringAngleDeg=float('nan'), vEgo=15.), good, True) is None
 
   class SM(dict):
-    valid = {'modelV2': True, 'modelDataV2SP': True, 'lateralManeuverPlan': False, 'carStateSP': True, 'vehicleParameters': True}
+    valid = {'modelV2': True, 'modelDataV2SP': True, 'lateralManeuverPlan': False, 'carStateSP': True, 'vehicleParameters': True,
+             'carControlSP': True}
     alive = dict(valid)
     logMonoTime = {'modelV2': 0}
 
@@ -417,7 +441,8 @@ def test_invalid_estimator_payload_never_releases_even_when_a_distorted_model_ag
   distorted = estimator(valid=False, steerRatio=0.3, steerRatioValid=False)
   sm = SM(modelV2=model, carStateSP=SimpleNamespace(bsmValid=True, wheelTouchValid=False, wheelTouched=False),
           modelDataV2SP=SimpleNamespace(laneTurnDirection=custom.ModelDataV2SP.TurnDirection.none),
-          lateralManeuverPlan=SimpleNamespace(desiredCurvature=0.), vehicleParameters=distorted)
+          lateralManeuverPlan=SimpleNamespace(desiredCurvature=0.), vehicleParameters=distorted,
+          carControlSP=SimpleNamespace(laneShaping=snapshot()))
   mads = SimpleNamespace(enabled_toggle=True, enabled=True)
   for frame in range(1, 1001):  # Fresh model ids throughout, lamps off: only the estimator is wrong.
     SM.logMonoTime['modelV2'] = frame // 5
@@ -529,8 +554,8 @@ def test_lateral_target_is_bit_identical_to_the_base_controlsd_lines(brand):
     assert (a.lane_centering.correction, a.lane_centering.steer_hold_frames) == (b.lane_centering.correction, b.lane_centering.steer_hold_frames)
 
 
-def resume_guard(params=None, command=.1, speed=10., prob=0.):
-  guard = LaneChangeOverride(CP, params)
+def resume_guard(command=.1, speed=10., prob=0.):
+  guard = LaneChangeOverride(CP)
   cs, model = inputs()
   cs.steeringTorque = -1.
   assert tick(guard, cs, model, 5)
@@ -542,40 +567,98 @@ def resume_guard(params=None, command=.1, speed=10., prob=0.):
   return guard, cs, model
 
 
+def first_frame(guard, command, model, cs, shaping, roll=0., measured=None):
+  """The guard's evaluation of controlsd's first resumed frame, with the history it would carry."""
+  guard.apply_shaping(shaping)
+  if measured is not None:
+    guard.resume_prev = clip_curvature(cs.vEgo, measured, measured, roll)[0]
+  return guard.first_resume_target(command, model, cs, True, roll)
+
+
+def controlsd_first_frame(params, command, model, cs, measured, roll=0., paused_frames=300):
+  """What controlsd actually produces: paused frames (lateral off, target reset to the measured curvature),
+  then the first active frame, through lateral_target with real controllers on real settings."""
+  c = controls(params)
+  prev = measured
+  for _ in range(paused_frames):
+    prev, _ = c.lateral_target(measured, model, cs, False, True, prev, roll)
+  return c.lateral_target(command, model, cs, True, True, prev, roll)
+
+
+# Off-track widening is a cube of the curvature, and the 3.0 m/s^2 clamp keeps releasable bends gentle enough that
+# at gain 1.0 it stays inside the band; the clamp then rejects any tighter bend. Only roll compensation, which
+# raises the clamp on one side, admits a bend tight enough for the widening to exceed the band: a 7 m bend at the
+# 5 m/s floor on a 0.06 rad roll (3.59 m/s^2 allowed) widens by 0.0155 1/m, 0.39 m/s^2.
+TIGHT_RAW, TIGHT_SPEED, TIGHT_ROLL = .14, 5., .06
+
+
 def test_agreement_uses_the_effective_first_target_so_off_track_widening_can_block_a_release():
-  from openpilot.sunnypilot.selfdrive.controls.lib.rivian_offtrack import offtrack_curvature
-  raw = .1  # A 10 m bend at 10 m/s: off-track compensation at gain 1.0 widens it by 0.0058 1/m, 0.58 m/s^2.
+  raw, v, roll = TIGHT_RAW, TIGHT_SPEED, TIGHT_ROLL
   widened = offtrack_curvature(raw, CP.wheelbase, 1.)
-  assert abs(widened - raw) * 100. > lco.MAX_COMMAND_ACCEL_ERROR
-  guard, cs, model = resume_guard(ShapingParams(offtrack=True), command=raw)
-  assert guard.first_resume_target(raw, model, cs, True) == widened
-  assert tick(guard, cs, model, 100 + N * 5 + 50, actual_curvature=raw)  # The wheel matches the raw command: no release.
-  guard, cs, model = resume_guard(ShapingParams(offtrack=False), command=raw)
-  assert guard.first_resume_target(raw, model, cs, True) == raw
-  assert tick(guard, cs, model, 99 + (N - 1) * 5, actual_curvature=raw)
-  assert not tick(guard, cs, model, 10, actual_curvature=raw)  # The same case without the widening releases.
-  guard, cs, model = resume_guard(ShapingParams(offtrack=True), command=raw)
-  assert tick(guard, cs, model, 99 + (N - 1) * 5, actual_curvature=widened)
-  assert not tick(guard, cs, model, 10, actual_curvature=widened)  # The driver already on the widened path releases.
+  assert abs(widened - raw) * v ** 2 > lco.MAX_COMMAND_ACCEL_ERROR
+  assert raw * v ** 2 <= 3.0 + roll * 9.81  # Inside the clamp with the roll.
+  on, off = snapshot(offtrack=1.), snapshot(offtrack=0.)
+  guard, cs, model = resume_guard(command=raw, speed=v)
+  shaped, final, limited = first_frame(guard, raw, model, cs, on, roll=roll, measured=raw)
+  assert shaped == widened and not limited
+  assert (final, limited) == controlsd_first_frame(ShapingParams(centering=False, offtrack=True), raw, model, cs, raw, roll)  # controlsd's output.
+  assert tick(guard, cs, model, 100 + N * 5 + 50, actual_curvature=raw, shaping=on, roll=roll)  # The wheel matches the raw command: no release.
+  guard, cs, model = resume_guard(command=raw, speed=v)
+  shaped, final, limited = first_frame(guard, raw, model, cs, off, roll=roll, measured=raw)
+  assert (shaped, final, limited) == (raw, raw, False)
+  assert (final, limited) == controlsd_first_frame(ShapingParams(centering=False, offtrack=False), raw, model, cs, raw, roll)
+  assert tick(guard, cs, model, 99 + (N - 1) * 5, actual_curvature=raw, shaping=off, roll=roll)
+  assert not tick(guard, cs, model, 10, actual_curvature=raw, shaping=off, roll=roll)  # The same case without the widening releases.
+  guard, cs, model = resume_guard(command=raw, speed=v)
+  assert tick(guard, cs, model, 99 + (N - 1) * 5, actual_curvature=widened, shaping=on, roll=roll)
+  assert not tick(guard, cs, model, 10, actual_curvature=widened, shaping=on, roll=roll)  # The driver already on the widened path releases.
+
+
+def test_a_first_frame_the_acceleration_clamp_moves_never_releases():
+  # 3.5 m/s^2 at 25 m/s: measured and shaped agree exactly, but controlsd clamps its first target to 3.0 m/s^2,
+  # 0.5 m/s^2 away from the driver's path. The pre-clip comparison alone would have released.
+  v, k = 25., 3.5 / 25. ** 2
+  guard, cs, model = resume_guard(command=k, speed=v)
+  shaped, final, limited = first_frame(guard, k, model, cs, snapshot(), measured=k)
+  assert shaped == k and limited and abs(final - k) * v ** 2 == pytest.approx(.5, abs=1e-6)
+  assert (final, limited) == controlsd_first_frame(ShapingParams(centering=False, offtrack=False), k, model, cs, k)
+  assert tick(guard, cs, model, 100 + N * 5 + 100, actual_curvature=k)
+  # Roll raises the limit on one side: the same bend releases where the clamp no longer acts, as controlsd would see it.
+  roll = .06  # 0.59 m/s^2 of roll compensation
+  _, final, limited = first_frame(guard, k, model, cs, snapshot(), roll=roll, measured=k)
+  assert not limited and final == k
+  assert tick(guard, cs, model, 40, actual_curvature=k, roll=roll)  # The lamps-off second has long passed: ten fresh ids.
+  assert not tick(guard, cs, model, 20, actual_curvature=k, roll=roll)
+
+
+def test_first_frame_rate_limit_does_not_stand_in_for_agreement():
+  # At 25 m/s the rate limit lets the first frame move only 8e-5 1/m from the previous target, so the clipped
+  # first frame is within 0.05 m/s^2 of the driver's path whatever the command. That must not count: the shaped
+  # (pre-clip) target has to agree as well.
+  v = 25.
+  guard, cs, model = resume_guard(command=.004, speed=v)
+  shaped, final, limited = first_frame(guard, .004, model, cs, snapshot(), measured=0.)
+  assert shaped == .004 and not limited and abs(final) * v ** 2 < .06
+  assert tick(guard, cs, model, 1000, actual_curvature=0.)
 
 
 def test_agreement_uses_lane_centering_from_its_reset_state_as_controlsd_does_on_a_fresh_engagement():
   from openpilot.selfdrive.controls.lib.drive_helpers import smooth_value
   from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import LaneCenteringController, MAX_RAW_CORRECTION, SMOOTH_TAU
-  params = ShapingParams(offtrack=False)
-  guard, cs, model = resume_guard(params, command=0., speed=20.)
+  centering = snapshot(centering=True, gain=1., deadband=0., e2eAuthority=0.)
+  guard, cs, model = resume_guard(command=0., speed=20.)
   lines = off_center_model()
   model.laneLines, model.laneLineProbs, model.laneLineStds, model.position = lines.laneLines, lines.laneLineProbs, lines.laneLineStds, lines.position
   # Hands on the wheel: controlsd's centering holds off and the first target is the command exactly.
   cs.steeringPressed = True
-  assert guard.first_resume_target(0., model, cs, True) == 0.
+  assert first_frame(guard, 0., model, cs, centering, measured=0.)[0] == 0.
   # Hands off: controlsd's first active frame already carries one smoothing step of the correction. The guard
   # evaluates that same step, from the same reset state, every time (its controller is reset around each call).
   cs.steeringPressed = False
-  first = guard.first_resume_target(0., model, cs, True)
+  first = first_frame(guard, 0., model, cs, centering, measured=0.)[0]
   assert abs(first) == pytest.approx(smooth_value(MAX_RAW_CORRECTION, 0., SMOOTH_TAU, dt=DT), abs=1e-9)
-  assert guard.first_resume_target(0., model, cs, True) == first
-  reference = LaneCenteringController(params)
+  assert first_frame(guard, 0., model, cs, centering, measured=0.)[0] == first
+  reference = LaneCenteringController(ShapingParams(centering=True, offtrack=False))
   reference.get_params()
   for _ in range(300):  # controlsd while paused: lateral off, reset every frame.
     reference.update(0., model, 20., False, False, True, False)
@@ -589,7 +672,6 @@ def test_release_does_not_depend_on_lateral_being_active_and_an_inactive_resume_
   c = controls(ShapingParams())
   cs = SimpleNamespace(vEgo=20., leftBlinker=False, rightBlinker=False, steeringPressed=False)
   measured = .003
-  from openpilot.sunnypilot.selfdrive.controls.lib.rivian_offtrack import offtrack_curvature
   for model_valid in (True, False):
     target, limited = c.lateral_target(measured, off_center_model(), cs, False, model_valid, measured, 0.)
     assert (target, limited) == (measured, False)  # controlsd steers to the measured curvature while lateral is off.
@@ -599,22 +681,77 @@ def test_release_does_not_depend_on_lateral_being_active_and_an_inactive_resume_
   assert c.lane_centering.correction == 0.
 
 
-def test_guard_shaping_reads_params_on_controlsd_s_period():
-  params = ShapingParams(offtrack=True)
-  guard, cs, model = resume_guard(params, command=.1)
-  from openpilot.sunnypilot.selfdrive.controls.lib.rivian_offtrack import offtrack_curvature
-  assert guard.first_resume_target(.1, model, cs, True) == offtrack_curvature(.1, CP.wheelbase, 1.)
-  params.values['RivianOfftrackCompensationEnabled'] = False
-  assert guard.first_resume_target(.1, model, cs, True) != .1  # Not re-read within the period.
-  guard._param_update_time -= lco.PARAMS_UPDATE_PERIOD + 1
-  assert guard.first_resume_target(.1, model, cs, True) == .1
-  assert LaneChangeOverride(CP).first_resume_target(.1, model, cs, True) == .1  # Without Params (off-device) the raw command stands.
+def test_controlsd_publishes_the_shaping_it_applied_and_the_guard_parses_it_identically():
+  c = controls(ShapingParams(centering=True, offtrack=True, gain=.6, offtrack_gain=.5))
+  c.lane_centering.params.values.update({'LaneCenteringOffset': .9, 'LaneCenteringE2EAuthority': 2., 'LaneCenteringDeadband': .3,
+                                         'LaneCenteringSingleLineEdgeDist': 9.})
+  c.lane_centering.get_params()  # Clipped on read; the published values are the clipped ones in force.
+  published = custom.CarControlSP.new_message().laneShaping
+  c.publish_shaping(published)
+  assert (published.centeringEnabled, published.gain, published.offtrackGain) == (True, pytest.approx(.6), pytest.approx(.5))
+  assert (published.offset, published.e2eAuthority, published.deadband, published.edgeLineDistance) == \
+         (pytest.approx(.3), pytest.approx(1.), pytest.approx(.15), pytest.approx(1.8))
+  guard = LaneChangeOverride(CP)
+  assert guard.apply_shaping(published)
+  for attr in ('enabled', 'offset', 'e2e_authority', 'gain', 'deadband', 'single_line_enabled', 'edge_line_distance', 'lane_line_distance'):
+    assert getattr(guard.lane_centering, attr) == pytest.approx(getattr(c.lane_centering, attr))
+  assert guard.rivian_offtrack.gain == pytest.approx(c.rivian_offtrack.gain)
+  assert not guard.apply_shaping(published)  # Unchanged: no reset.
+  import inspect
+  source = inspect.getsource(lco)
+  assert 'openpilot.common.params' not in source and 'Params()' not in source  # The guard never reads Params itself.
+
+
+def test_guard_uses_controlsd_s_published_settings_and_a_change_mid_count_resets_the_count():
+  raw, v, roll = TIGHT_RAW, TIGHT_SPEED, TIGHT_ROLL
+  widened = offtrack_curvature(raw, CP.wheelbase, 1.)
+  guard, cs, model = resume_guard(command=raw, speed=v)
+  # The driver sits on the widened path. The published snapshot, not any local setting, decides what agrees.
+  assert tick(guard, cs, model, 99 + (N - 2) * 5, actual_curvature=widened, shaping=snapshot(offtrack=1.), roll=roll)
+  assert guard.agreement_frames == N - 2
+  assert tick(guard, cs, model, 5, actual_curvature=widened, shaping=snapshot(offtrack=0.), roll=roll)  # controlsd flipped the setting.
+  assert guard.agreement_frames == 0  # Discarded, not carried over, and the new setting does not agree with the wheel.
+  assert tick(guard, cs, model, 200, actual_curvature=widened, shaping=snapshot(offtrack=0.), roll=roll)
+  assert tick(guard, cs, model, 40, actual_curvature=widened, shaping=snapshot(offtrack=1.), roll=roll)
+  assert not tick(guard, cs, model, 20, actual_curvature=widened, shaping=snapshot(offtrack=1.), roll=roll)
+  # A changed centering value also resets, even one the current frame does not use.
+  guard, cs, model = resume_guard(command=0.)
+  assert tick(guard, cs, model, 99 + (N - 2) * 5, actual_curvature=0., shaping=snapshot(gain=.6))
+  assert guard.agreement_frames == N - 2
+  assert tick(guard, cs, model, 1, actual_curvature=0., shaping=snapshot(gain=.7))
+  assert guard.agreement_frames == 0
+
+
+def test_absent_stale_or_non_finite_published_settings_never_accumulate_agreement():
+  for bad in (None, snapshot(offtrack=float('nan')), snapshot(gain=float('inf'))):
+    guard, cs, model = resume_guard(command=0.)
+    assert tick(guard, cs, model, 1000, actual_curvature=0., shaping=bad)
+    assert guard.agreement_frames == 0 and guard.shaping_snapshot is None
+  guard, cs, model = resume_guard(command=0.)
+  assert tick(guard, cs, model, 99 + (N - 2) * 5, actual_curvature=0.)
+  assert guard.agreement_frames == N - 2
+  assert tick(guard, cs, model, 3, actual_curvature=0., shaping=None)  # Dropped out mid-count.
+  assert guard.agreement_frames == 0
+  assert LaneChangeOverride().first_resume_target(0., model, cs, True, 0.) == (None, None, True)  # No CarParams: unavailable.
+
+
+def test_first_frame_history_is_controlsd_s_accel_clamped_measured_curvature():
+  guard, cs, model = resume_guard(command=0., speed=25.)
+  k = 3.5 / 25. ** 2
+  tick(guard, cs, model, actual_curvature=k)
+  assert guard.resume_prev == pytest.approx(3.0 / 25. ** 2)
+  tick(guard, cs, model, actual_curvature=k, roll=.06)
+  assert guard.resume_prev == pytest.approx(k)  # Roll compensation lifts the limit, as in controlsd.
+  tick(guard, cs, model, actual_curvature=float('nan'))
+  assert guard.resume_prev is None
+  tick(guard, cs, model, actual_curvature=0.)
+  assert guard.resume_prev == 0.
 
 
 def test_incident_replay_clears_the_same_with_off_track_compensation_at_full_gain():
-  guard = LaneChangeOverride(CP, ShapingParams(offtrack=True, offtrack_gain=1.))
+  guard = LaneChangeOverride(CP)
   latched = lamps_off = cleared = None
-  for t, row, paused in replay('interrupted_lane_change_pause.csv', guard):
+  for t, row, paused in replay('interrupted_lane_change_pause.csv', guard, shaping=snapshot(centering=True, offtrack=1.)):
     if paused and latched is None:
       latched = t
     if latched is not None and lamps_off is None and row['L'] == row['R'] == '0':
@@ -663,17 +800,28 @@ def random_sequence(rng, frames):
               'direction': rng.choice([LEFT, RIGHT]), 'prob': rng.choice([0., 0., .01, .5, 1.]),
               'turn': rng.random() < .2, 'plan': rng.random() < .3, 'enabled': rng.random() < .8,
               'cmd': cmd, 'actual': rng.choice([cmd, cmd, cmd + .0002, cmd + .002, 0., float('nan')]),
-              'released': rng.random() < .3}
+              'released': rng.random() < .3, 'offtrack': rng.choice([0., 0., 1., None]), 'roll': rng.choice([0., 0., .03])}
     seq += [regime] * run
     t += run
   return seq[:frames]
 
 
-def agreement(r):
-  return (r['model_valid'] and r['lc'] == log.LaneChangeState.off and not r['turn'] and r['prob'] < .02 and r['bsm'] and
+def agreement(records, j):
+  """Recomputed from the inputs alone: the conditions, the shaped target under the published off-track gain
+  (no lane lines in these streams, so centering adds nothing), and controlsd's first clipped frame from the
+  accel-clamped measured curvature of the previous frame."""
+  r = records[j]['r']
+  prev = records[j - 1]['r'] if j > 0 else None
+  if not (r['model_valid'] and r['lc'] == log.LaneChangeState.off and not r['turn'] and r['prob'] < .02 and r['bsm'] and
           not r['bsL'] and not r['bsR'] and r['canValid'] and math.isfinite(r['speed']) and not r['standstill'] and
           r['gear'] == GEAR.drive and r['speed'] >= lco.DRIVER_AGREEMENT_MIN_SPEED and not r['L'] and not r['R'] and
-          math.isfinite(r['actual']) and abs(r['cmd'] - r['actual']) * r['speed'] ** 2 <= lco.MAX_COMMAND_ACCEL_ERROR)
+          math.isfinite(r['actual']) and r['offtrack'] is not None and prev is not None and math.isfinite(prev['actual']) and prev['canValid']):
+    return False
+  shaped = offtrack_curvature(r['cmd'], CP.wheelbase, r['offtrack'])
+  history = clip_curvature(prev['speed'], prev['actual'], prev['actual'], prev['roll'])[0]
+  final, limited = clip_curvature(r['speed'], history, shaped, r['roll'])
+  bound = lco.MAX_COMMAND_ACCEL_ERROR / r['speed'] ** 2
+  return not limited and abs(shaped - r['actual']) <= bound and abs(final - r['actual']) <= bound
 
 
 def drive(guard, seq):
@@ -693,7 +841,8 @@ def drive(guard, seq):
                               laneLines=[], laneLineProbs=[], action=SimpleNamespace(desiredCurvature=r['cmd']))
       was_paused, direction = guard.paused, guard.direction
       paused = guard.update(r['enabled'], cs, model, r['model_valid'], r['turn'], model_id=model_id, bsm_valid=r['bsm'],
-                            wheel_touch=r['touch'], actual_curvature=r['actual'])
+                            wheel_touch=r['touch'], actual_curvature=r['actual'],
+                            shaping=None if r['offtrack'] is None else snapshot(offtrack=r['offtrack']), roll=r['roll'])
       records.append({'frame': frame, 'r': r, 'model_id': model_id, 'was_paused': was_paused, 'paused': paused,
                       'direction': direction, 'event': guard.pause_event, 'off_time': guard.off_time,
                       'released': not pressed and abs(torque) < lco.COUNTER_TORQUE})
@@ -712,7 +861,7 @@ def fresh_streak(records, i, pred):
 @pytest.mark.parametrize('seed', range(40))
 def test_property_every_release_is_measured_with_lamps_off_bsm_valid_and_the_target_clear(seed):
   rng = random.Random(seed)
-  records = drive(LaneChangeOverride(), random_sequence(rng, 6000))
+  records = drive(LaneChangeOverride(CP), random_sequence(rng, 6000))
   releases = 0
   for i, rec in enumerate(records):
     r = rec['r']
@@ -723,13 +872,21 @@ def test_property_every_release_is_measured_with_lamps_off_bsm_valid_and_the_tar
     assert not r['L'] and not r['R'] and rec['off_time'] >= lco.BLINKER_OFF_TIME and not occupied and r['bsm'], (seed, i)
     assert r['model_valid'] and r['lc'] == log.LaneChangeState.off and not r['turn'] and r['prob'] < .02, (seed, i)
     # Ten fresh publications of agreement (the driver's path) or of a passing lane plan with released hands.
-    by_driver = fresh_streak(records, i, lambda w: agreement(w['r'])) >= N
+    by_driver = fresh_streak(records, i, lambda w: agreement(records, w['frame'])) >= N
     by_plan = fresh_streak(records, i, lambda w: w['r']['plan'] and w['released'] and w['r']['bsm'] and w['r']['model_valid']) >= lco.PLAN_CLEAR_FRAMES
     assert by_driver or by_plan, (seed, i)
     if not by_plan:
-      assert abs(r['cmd'] - r['actual']) * r['speed'] ** 2 <= lco.MAX_COMMAND_ACCEL_ERROR and not r['bsL'] and not r['bsR'], (seed, i)
+      assert not r['bsL'] and not r['bsR'] and r['offtrack'] is not None, (seed, i)
+      # Under a changed snapshot the count restarts: every publication in the streak carried the same settings.
+      streak = records[:i + 1][::-1]
+      same = set()
+      for w in streak:
+        if not agreement(records, w['frame']):
+          break
+        same.add(w['r']['offtrack'])
+      assert len(same) == 1, (seed, i)
   # A stale command never releases on age: with a disagreeing command and no lane plan, a pause lasts the stream.
-  guard = LaneChangeOverride()
+  guard = LaneChangeOverride(CP)
   seq = random_sequence(rng, 4000)
   for r in seq:
     r.update(plan=False, actual=r['cmd'] + .01)
@@ -742,7 +899,7 @@ def test_property_every_release_is_measured_with_lamps_off_bsm_valid_and_the_tar
 @pytest.mark.parametrize('seed', range(40))
 def test_property_siren_needs_two_seconds_moving_in_drive_with_valid_speed_while_enabled(seed):
   rng = random.Random(seed)
-  records = drive(LaneChangeOverride(), random_sequence(rng, 4000))
+  records = drive(LaneChangeOverride(CP), random_sequence(rng, 4000))
   for i, rec in enumerate(records):
     if rec['event'] == CRITICAL:
       window = records[max(0, i - lco.HANDS_OFF_SAMPLES + 1):i + 1]

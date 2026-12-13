@@ -640,6 +640,22 @@ struct CarControlSP @0xa5cd762cd951a455 {
   leadTwo @3 :LeadData;
   intelligentCruiseButtonManagement @4 :IntelligentCruiseButtonManagement;
   laneCentering @5 :LaneCentering;
+  laneShaping @6 :LaneShaping;
+
+  struct LaneShaping {
+    # RivPilot: the lane-centering and off-track settings controlsd applied this frame. The lane-change guard in
+    # selfdrived evaluates the target controlsd would steer to on the first resumed frame from these, never from
+    # its own read of Params, so the two processes cannot disagree across a settings change.
+    centeringEnabled @0 :Bool;
+    offset @1 :Float32;           # m, signed, LaneCenteringOffset after its clip
+    e2eAuthority @2 :Float32;     # 0-1
+    gain @3 :Float32;             # 0-1
+    deadband @4 :Float32;         # m
+    singleLine @5 :Bool;
+    edgeLineDistance @6 :Float32; # m
+    laneLineDistance @7 :Float32; # m
+    offtrackGain @8 :Float32;     # 0-1, zero when off-track compensation is off or the car is not a Rivian
+  }
 
   struct LaneCentering {
     active @0 :Bool;         # the lane lines passed every gate this frame

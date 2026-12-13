@@ -169,8 +169,8 @@ def test_real_daemon_entrypoint_handles_mads_only_engagement():
   cs.steeringTorque = -1.
 
   class SM(dict):
-    valid = {'modelV2': True, 'modelDataV2SP': True, 'lateralManeuverPlan': False, 'carStateSP': True, 'vehicleParameters': False}
-    alive = {'modelV2': True, 'modelDataV2SP': True, 'carStateSP': True, 'vehicleParameters': False}
+    valid = {'modelV2': True, 'modelDataV2SP': True, 'lateralManeuverPlan': False, 'carStateSP': True, 'vehicleParameters': False, 'carControlSP': False}
+    alive = {'modelV2': True, 'modelDataV2SP': True, 'carStateSP': True, 'vehicleParameters': False, 'carControlSP': False}
     logMonoTime = {'modelV2': 123}
 
   sm = SM(modelV2=model, carStateSP=SimpleNamespace(bsmValid=True, wheelTouchValid=False, wheelTouched=False), vehicleParameters=None,

@@ -1,6 +1,5 @@
 """Rivian lane-change hand-back and measured-plan recovery, at 100 Hz."""
 import math
-import time
 
 import numpy as np
 
@@ -8,7 +7,7 @@ from openpilot.cereal import log, custom
 from opendbc.car.structs import car
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.common.realtime import DT_CTRL
-from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
+from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import LaneCenteringController
 from openpilot.sunnypilot.selfdrive.controls.lib.lateral_target import shaped_target
 from openpilot.sunnypilot.selfdrive.controls.lib.rivian_offtrack import RivianOfftrack
@@ -106,14 +105,48 @@ def lane_keeping_plan(model, speed, commanded_curvature=None):
     return False
 
 
+class PublishedShaping:
+  """A Params-shaped view of the settings controlsd published, so the guard's controllers parse and clip them
+  with their own get_params, exactly as controlsd's did."""
+  FIELDS = ('centeringEnabled', 'offset', 'e2eAuthority', 'gain', 'deadband', 'singleLine', 'edgeLineDistance', 'laneLineDistance', 'offtrackGain')
+  KEYS = {'LaneCenteringEnabled': 'centeringEnabled', 'LaneCenteringOffset': 'offset', 'LaneCenteringE2EAuthority': 'e2eAuthority',
+          'LaneCenteringGain': 'gain', 'LaneCenteringDeadband': 'deadband', 'LaneCenteringSingleLine': 'singleLine',
+          'LaneCenteringSingleLineEdgeDist': 'edgeLineDistance', 'LaneCenteringSingleLineLaneDist': 'laneLineDistance',
+          'RivianOfftrackCompensationGain': 'offtrackGain'}
+
+  def __init__(self):
+    self.values = dict.fromkeys(self.FIELDS, 0.)
+
+  @classmethod
+  def snapshot(cls, shaping):
+    if shaping is None:
+      return None
+    values = tuple(getattr(shaping, field) for field in cls.FIELDS)
+    return values if all(math.isfinite(float(v)) for v in values) else None
+
+  def load(self, shaping):
+    self.values = {field: getattr(shaping, field) for field in self.FIELDS}
+
+  def get_bool(self, key):
+    if key == 'RivianOfftrackCompensationEnabled':
+      return self.values['offtrackGain'] > 0.
+    return bool(self.values[self.KEYS[key]])
+
+  def get(self, key, return_default=False):
+    return float(self.values[self.KEYS[key]])
+
+
 class LaneChangeOverride:
-  def __init__(self, CP=None, params=None):
+  def __init__(self, CP=None):
     self.VM = VehicleModel(CP) if CP is not None else None
-    # controlsd's own shaping of a selected command, held in the state controlsd's has while lateral is off,
-    # reading the same params on the same period. None (the raw command stands) only without Params, off-device.
-    self.lane_centering = LaneCenteringController(params) if params is not None else None
-    self.rivian_offtrack = RivianOfftrack(CP, params) if params is not None and CP is not None else None
-    self._param_update_time = -PARAMS_UPDATE_PERIOD
+    # controlsd's own shaping of a selected command, configured only from the settings controlsd publishes as
+    # applied (carControlSP.laneShaping), never from this process's read of Params, and held in the state
+    # controlsd's controllers have while lateral is off. Without CarParams (off-device) the shaping is unavailable.
+    self.published = PublishedShaping()
+    self.lane_centering = LaneCenteringController(self.published)
+    self.rivian_offtrack = RivianOfftrack(CP, self.published) if CP is not None else None
+    self.shaping_snapshot = None
+    self.resume_prev = None  # controlsd's previous target at the next frame: the accel-clamped measured curvature
     self.direction = log.LaneChangeDirection.none
     self.paused = False
     self.off_time = 0.0
@@ -173,23 +206,41 @@ class LaneChangeOverride:
     self.VM.update_params(lp.stiffnessFactor, lp.steerRatio)
     return -self.VM.calc_curvature(math.radians(cs.steeringAngleDeg - lp.angleOffsetDeg), cs.vEgo, lp.roll)
 
-  def first_resume_target(self, command, model, cs, model_valid):
-    """The curvature controlsd would steer to on the first resumed frame, before the limits: the command through
-    lane centering from its reset state (as on any fresh engagement; lateral off resets it every frame) and
-    off-track compensation, by the code controlsd runs. The limits only move a target toward the previous one."""
-    if self.lane_centering is None or self.rivian_offtrack is None:
-      return command
-    now = time.monotonic()
-    if now - self._param_update_time > PARAMS_UPDATE_PERIOD:
-      self.lane_centering.get_params()
-      self.rivian_offtrack.get_params()
-      self._param_update_time = now
+  def apply_shaping(self, shaping):
+    """Take controlsd's published settings. None, or a value that is not finite, leaves the shaping unavailable.
+    Returns True when the snapshot changed, so an agreement count built on other settings is discarded."""
+    snapshot = PublishedShaping.snapshot(shaping) if self.rivian_offtrack is not None else None
+    if snapshot is None:
+      self.shaping_snapshot = None
+      return False
+    if snapshot == self.shaping_snapshot:
+      return False
+    self.shaping_snapshot = snapshot
+    self.published.load(shaping)
+    self.lane_centering.get_params()
+    self.rivian_offtrack.get_params()
+    return True
+
+  def first_resume_target(self, command, model, cs, model_valid, roll):
+    """The curvature controlsd would steer to on the first resumed frame, exactly as its pipeline produces it: the
+    command through lane centering from its reset state (lateral off resets it every frame, as on any fresh
+    engagement) and off-track compensation, by the code controlsd runs with the settings it published, then
+    clip_curvature from the previous target controlsd carries while paused (the accel-clamped measured curvature
+    of the previous frame). Returns (shaped, final, limited); (None, None, True) when the shaping or that history
+    is unknown. Both the shaped target and the final one are held to the bound: the rate limit alone would make
+    the final one agree with almost any command (at 25 m/s a frame may move 8e-5 1/m, 0.05 m/s^2), while the
+    acceleration and curvature clamps can move the final one away from the driver's path."""
+    if self.rivian_offtrack is None or self.shaping_snapshot is None or self.resume_prev is None:
+      return None, None, True
     self.lane_centering.reset()
-    target = shaped_target(command, self.lane_centering, self.rivian_offtrack, model, cs, True, model_valid)
+    shaped = shaped_target(command, self.lane_centering, self.rivian_offtrack, model, cs, True, model_valid)
     self.lane_centering.reset()
-    return target
+    final, limited = clip_curvature(cs.vEgo, self.resume_prev, shaped, roll)
+    return shaped, final, limited
 
   def update_from_state(self, enabled, mads, cs, sm):
+    lp_valid = sm.valid['vehicleParameters'] and sm.alive['vehicleParameters']
+    lp = sm['vehicleParameters'] if lp_valid else None
     return self.update(
       mads.enabled if mads.enabled_toggle else enabled, cs, sm['modelV2'],
       sm.valid['modelV2'] and sm.alive['modelV2'] and sm.valid['modelDataV2SP'] and sm.alive['modelDataV2SP'],
@@ -197,10 +248,12 @@ class LaneChangeOverride:
       sm.logMonoTime['modelV2'],
       sm['lateralManeuverPlan'].desiredCurvature if sm.valid['lateralManeuverPlan'] else None,
       bsm_valid=bsm_data_valid(sm), wheel_touch=wheel_touch_active(sm),
-      actual_curvature=self.measured_curvature(cs, sm['vehicleParameters'], sm.valid['vehicleParameters'] and sm.alive['vehicleParameters']))
+      actual_curvature=self.measured_curvature(cs, lp, lp_valid),
+      shaping=sm['carControlSP'].laneShaping if sm.valid['carControlSP'] and sm.alive['carControlSP'] else None,
+      roll=lp.roll if lp_valid else float('nan'))
 
   def update(self, enabled, cs, model, model_valid=True, turn_desire=False, model_id=None, commanded_curvature=None, bsm_valid=False, wheel_touch=False,
-             actual_curvature=None):
+             actual_curvature=None, shaping=None, roll=0.):
     was_paused = self.paused
     reenabled = enabled and self.was_enabled is False
     self.was_enabled = enabled
@@ -283,13 +336,21 @@ class LaneChangeOverride:
     # overrides. Both blind spots must be clear and known: after an interrupted change the vehicle may
     # sit between lanes, next to either.
     command = model.action.desiredCurvature if commanded_curvature is None else commanded_curvature
-    resume_target = self.first_resume_target(command, model, cs, model_valid) if math.isfinite(command) else command
+    settings_changed = self.apply_shaping(shaping)
+    path_known = actual_curvature is not None and math.isfinite(actual_curvature) and math.isfinite(roll)
+    if path_known and math.isfinite(command):
+      shaped, final, limited = self.first_resume_target(command, model, cs, model_valid, roll)
+    else:
+      shaped, final, limited = None, None, True
+    bound = MAX_COMMAND_ACCEL_ERROR / cs.vEgo ** 2 if speed_valid and cs.vEgo > 0. else 0.
     agreement = (maneuver_over and bsm_valid and not cs.leftBlindspot and not cs.rightBlindspot and
                  speed_valid and not cs.standstill and in_drive and cs.vEgo >= DRIVER_AGREEMENT_MIN_SPEED and
-                 self.off_time >= BLINKER_OFF_TIME and actual_curvature is not None and
-                 math.isfinite(actual_curvature) and math.isfinite(resume_target) and
-                 abs(resume_target - actual_curvature) * cs.vEgo ** 2 <= MAX_COMMAND_ACCEL_ERROR)
-    if not agreement:
+                 self.off_time >= BLINKER_OFF_TIME and shaped is not None and math.isfinite(shaped) and not limited and
+                 abs(shaped - actual_curvature) <= bound and abs(final - actual_curvature) <= bound)
+    # What controlsd carries into the next frame while paused: lateral off resets its target to the measured
+    # curvature, through the same limits (prev == new, so only the acceleration and curvature clamps act).
+    self.resume_prev = clip_curvature(cs.vEgo, actual_curvature, actual_curvature, roll)[0] if path_known and speed_valid else None
+    if not agreement or settings_changed:
       self.agreement_frames = 0
     elif new_model:
       self.agreement_frames = min(DRIVER_AGREEMENT_FRAMES, self.agreement_frames + 1)
