@@ -5,6 +5,7 @@ import numpy as np
 import openpilot.cereal.messaging as messaging
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from openpilot.common.constants import CV
+from openpilot.sunnypilot.selfdrive.controls.lib.personality import RECOVERY_FAR_SCALE, personality_index
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
@@ -158,6 +159,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.combined_speed.read_params()  # device-patch combined-speed
       recovery = self.params.get("RivPilotSpeedRecovery", return_default=True)
       self.speed_recovery_enabled = recovery is None or bool(recovery)
+      self.personality_speed_offset = self.params.get_bool("RivPilotPersonalitySpeedOffset")
     self.model_switch_frame += 1
     was_combined = self.combined_active
     self.combined_active = self.combined_speed.enabled and self.legacy_off  # device-patch combined-speed
@@ -289,14 +291,16 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
         self.speed_recovery_clear_s = 0.
       return model_accel
     # The observed maintenance excursion spans about 4 mph, including re-entry
-    # at 3 mph. Beyond 8 mph retain the cruise cap and cruise ramp for catch-up.
+    # at 3 mph. Beyond 8 mph use the profile-scaled cruise cap and cruise ramp.
     # Smoothstep joins the two regimes without a slope discontinuity.
     blend = float(np.clip((deficit - SPEED_RECOVERY_NEAR_DEFICIT) /
                           (SPEED_RECOVERY_FULL_DEFICIT - SPEED_RECOVERY_NEAR_DEFICIT), 0., 1.))
     blend = blend * blend * (3. - 2. * blend)
     cruise_cap = get_max_accel(cs.vEgo)
+    scale = (RECOVERY_FAR_SCALE.get(personality_index(sm["selfdriveState"].personality), .5)
+             if getattr(self, "personality_speed_offset", False) else 1.)
     cruise_jerk = float(np.interp(cs.vEgo, J_CRUISE_BP, J_CRUISE_VALS))
-    ceiling = SPEED_RECOVERY_NEAR_ACCEL + blend * (cruise_cap - SPEED_RECOVERY_NEAR_ACCEL)
+    ceiling = SPEED_RECOVERY_NEAR_ACCEL + blend * scale * (cruise_cap - SPEED_RECOVERY_NEAR_ACCEL)
     jerk = SPEED_RECOVERY_JERK + blend * (cruise_jerk - SPEED_RECOVERY_JERK)
     # Fade the recovery ceiling across the existing 3-to-1 mph hysteresis band.
     # It meets zero at the exit, rather than carrying a cruise-sized command into

@@ -1,8 +1,8 @@
 """Qualify live SLA limits and retain authorized targets across data loss.
 
 A source, sign and offset target must agree for two continuous seconds. Changes in
-any component restart qualification; an old applied limit has a fixed two-second
-grace. Map envelope expiry and GPS liveness are checked on the monotonic clock.
+any component restart qualification; only source/limit loss starts the fixed
+two-second grace. Offset-only changes keep the applied target while qualifying. Map envelope expiry and GPS liveness are checked on the monotonic clock.
 
 Build 4 bounds every target by the driver's selection. A qualified map limit may
 replace the authorized cap, while a car limit may only tighten it. Loss retains
@@ -165,14 +165,19 @@ class FreshLimit:
       self.speed_limit_final = final
       self.distance = float(getattr(resolver, "distance", 0.))
     elif self.applied is not None:
-      if self.deadline is None:
+      if self.deadline is None and current is not None and current[:2] == self.applied[:2]:
+        # The source and sign are still live. Offset changes restart only the
+        # qualification hold, never a data-loss deadline. Track liveness so a
+        # real loss during this hold still gets the original grace duration.
+        self.applied_seen = now
+      elif self.deadline is None:
         assert self.applied_seen is not None
         # A live nonzero replacement starts its hold on this frame. Bridge that
         # hold from the same frame, avoiding the one-frame hole between clocks.
         # Subsequent changes/flicker cannot restart this fixed deadline.
-        transition = current is not None and previous == self.applied
+        transition = current is not None and previous is not None and previous[:2] == self.applied[:2]
         self.deadline = (now if transition else self.applied_seen) + GRACE
-      if not now <= self.deadline and not (self.recovering and current == self.applied):
+      if self.deadline is not None and not now <= self.deadline and not (self.recovering and current == self.applied):
         self.loss_pending = True
         self.applied = self.deadline = None
     if self.deadline is not None:

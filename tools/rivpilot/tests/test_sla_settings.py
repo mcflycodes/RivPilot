@@ -132,7 +132,8 @@ def test_tici_loss_chime_uses_existing_persistent_toggle():
                    LineSeparatorSP=Mock(), toggle_item_sp=toggle)
   items = panel._initialize_items()
   calls = {call.kwargs['param']: call.kwargs for call in toggle.call_args_list}
-  assert set(calls) == {'SpeedLimitAssistLossChime', 'SpeedLimitSignConfirmedRaise'}
+  assert set(calls) == {'SpeedLimitAssistLossChime', 'SpeedLimitSignConfirmedRaise', 'RivPilotPersonalitySpeedOffset'}
   assert calls['SpeedLimitAssistLossChime']['title']() == 'Speed Limit Data Loss Chime'
   assert calls['SpeedLimitSignConfirmedRaise']['title']() == 'Sign-Confirmed Raise'
-  assert items.count(toggle.return_value) == 2
+  assert calls['RivPilotPersonalitySpeedOffset']['title']() == 'Driving Profile Speed Offset'
+  assert items.count(toggle.return_value) == 3

@@ -16,6 +16,12 @@ RivPilot release notes
 
 ## Unreleased
 
+- Driving profiles now select the percentage speed-limit offset: Aggressive +15%, Standard +8%,
+  Relaxed 0%. Turn off Driving Profile Speed Offset in Speed Limit settings to use the configured
+  offset. Fixed offsets are unchanged. Profile changes retain speed-limit and sign-raise qualification.
+  Rapid profile changes restart qualification without a false data-loss alert. With the setting
+  on, far-deficit recovery headroom above the near ceiling is 100%, 75%, and 50% respectively;
+  off restores unscaled recovery. Near-target soft hold, braking and vetoes are unchanged.
 - Do not add personality acceleration bias to a negative model action. After all adjustments,
   cap retained model braking and Combined's continuous model ceiling at the raw request only
   below -0.02 m/s². This removes entry easing for stronger raw brakes, including the former

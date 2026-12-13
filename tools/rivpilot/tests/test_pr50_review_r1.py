@@ -73,10 +73,12 @@ def test_observer_constructed_only_in_init_and_resolver_once():
 def test_camera_loop_never_reads_params_and_rate_limits_errors():
   clock = SimpleNamespace(now=0., monotonic=lambda: clock.now)
   log = Mock()
-  update = method(CARD, 'Car', '_update_rivian_tsr', {'time': clock, 'cloudlog': log, 'publish_shadow': publish_shadow})
+  from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import effective_offset_value
+  update = method(CARD, 'Car', '_update_rivian_tsr', {'time': clock, 'cloudlog': log, 'publish_shadow': publish_shadow,
+                                                 'effective_offset_value': effective_offset_value})
   observer = RivianTSR()
   observer.update = Mock(side_effect=ValueError('injected observer failure'))
-  owner = SimpleNamespace(rivian_tsr=observer, rivian_tsr_offset=(1, 8), is_metric=False,
+  owner = SimpleNamespace(rivian_tsr=observer, rivian_tsr_offset=(1, 8, False), is_metric=False,
                           last_rivian_tsr_error=-float('inf'), params=Mock())
   owner.params.get.side_effect = AssertionError('disk read on control thread')
   output = custom.CarStateSP.new_message(rivianCameraLimitValid=True, rivianCameraLimit=20, rivianCameraShadowCap=20)
@@ -108,9 +110,10 @@ def test_camera_loop_never_reads_params_and_rate_limits_errors():
 def test_offset_refresh_runs_on_existing_params_thread():
   read = method(CARD, 'Car', '_read_rivian_tsr_params', {})
   owner = SimpleNamespace(rivian_tsr=object(), params=Mock(), rivian_tsr_offset=(0, 0))
-  owner.params.get.side_effect = [2, 15]
+  owner.params.get.side_effect = [2, 15, 0]
+  owner.params.get_bool.return_value = True
   read(owner)
-  assert owner.rivian_tsr_offset == (2, 15)
+  assert owner.rivian_tsr_offset == (2, 15, 0)
   thread = method(CARD, 'Car', 'params_thread', {'time': SimpleNamespace(sleep=lambda _: None)})
   owner._read_rivian_tsr_params = Mock()
   owner.v_cruise_helper = Mock()

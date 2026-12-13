@@ -186,7 +186,7 @@ def test_card_failed_closed_path_publishes_a_fault():
   from .test_pr50_review_r1 import method, CARD
   update = method(CARD, 'Car', '_update_rivian_tsr', {'time': SimpleNamespace(monotonic=lambda: 100.), 'cloudlog': Mock()})
   owner = SimpleNamespace(rivian_tsr=Mock(update=Mock(side_effect=RuntimeError('boom')), fault=False, faults=3, session=99), sm=Mock(),
-                          rivian_tsr_offset=(0, 0), is_metric=False, last_rivian_tsr_error=-float('inf'))
+                          rivian_tsr_offset=(0, 0, None), is_metric=False, last_rivian_tsr_error=-float('inf'))
   out = custom.CarStateSP.new_message()
   update(owner, SimpleNamespace(vCruiseCluster=100.), out, [])
   assert out.rivianCameraFault and not out.rivianCameraLimitValid and out.rivianCameraFaultCount == 3 and out.rivianCameraSession == 99
@@ -247,3 +247,127 @@ def test_the_producer_session_identifies_the_observer_object(monkeypatch):
   assert output.rivianCameraSession == session
   publish_shadow(output, 0., 30., 0., 0, 0, False)
   assert output.rivianCameraSession == 0  # no producer identity unless the caller gives one
+
+
+@pytest.mark.parametrize('enabled', [False, True])
+@pytest.mark.parametrize('offset_type', [0, 1, 2])
+@pytest.mark.parametrize('metric', [False, True])
+def test_card_shadow_uses_live_effective_offset(enabled, offset_type, metric):
+  from .test_pr50_review_r1 import method, CARD
+  from .host_env import MemoryParams
+  from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver, effective_offset_value
+  read = method(CARD, 'Car', '_read_rivian_tsr_params', {})
+  update = method(CARD, 'Car', '_update_rivian_tsr', {
+    'time': SimpleNamespace(monotonic=lambda: 100.), 'cloudlog': Mock(),
+    'publish_shadow': publish_shadow, 'effective_offset_value': effective_offset_value})
+  params = MemoryParams({'SpeedLimitOffsetType': offset_type, 'SpeedLimitValueOffset': -5,
+                         'RivPilotPersonalitySpeedOffset': enabled, 'IsMetric': metric})
+  sm = card_submaster()
+  owner = SimpleNamespace(params=params, sm=sm, is_metric=metric, last_rivian_tsr_error=-float('inf'),
+                          rivian_tsr=SimpleNamespace(update=lambda *args: 55 * CV.MPH_TO_MS, fault=False, faults=0, session=1))
+  read(owner)
+  live = SpeedLimitResolver()
+  live.offset_type, live.offset_value, live.is_metric, live.personality_offset = offset_type, -5, metric, enabled
+  # Distance-button changes persist to params and are picked up by the existing poll.
+  for profile in (0, 2, 1, 3):
+    live.personality = profile
+    params.put('LongitudinalPersonality', profile)
+    read(owner)
+    output = custom.CarStateSP.new_message()
+    update(owner, SimpleNamespace(vCruiseCluster=80 * CV.MPH_TO_KPH), output, [])
+    assert not output.rivianCameraFault
+    assert output.rivianCameraShadowCap == pytest.approx(live._offset_target(55 * CV.MPH_TO_MS))
+    assert output.speedLimit == 0  # remains log-only, never the car-source control input
+    assert params.get('SpeedLimitValueOffset') == -5
+
+
+
+def card_submaster():
+  """Execute the real constructor's subscription expression; only sockets are stubbed."""
+  import ast
+  from openpilot.cereal import messaging
+  from .test_pr50_review_r1 import ROOT, CARD
+  tree = ast.parse((ROOT / CARD).read_text())
+  car = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Car')
+  init = next(n for n in car.body if isinstance(n, ast.FunctionDef) and n.name == '__init__')
+  assignment = next(n for n in init.body if isinstance(n, ast.Assign) and any(
+    isinstance(t, ast.Attribute) and t.attr == 'sm' for t in n.targets))
+  with patch.object(messaging, 'sub_sock', lambda *args, **kwargs: object()), patch.object(messaging, 'Poller', lambda: object()):
+    sm = eval(compile(ast.Expression(assignment.value), CARD, 'eval'), {'messaging': messaging})
+  assert set(sm.data) == {'pandaStates', 'carControl', 'onroadEvents', 'vehicleParameters', 'carControlSP', 'longitudinalPlanSP'}
+  assert 'selfdriveState' not in sm.data
+  return sm
+
+
+def card_camera_rig(enabled=True):
+  from .test_pr50_review_r1 import method, CARD
+  from .host_env import MemoryParams
+  from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import effective_offset_value
+  clock = SimpleNamespace(now=100.)
+  namespace = {'time': SimpleNamespace(monotonic=lambda: clock.now), 'cloudlog': Mock(),
+               'publish_shadow': publish_shadow, 'effective_offset_value': effective_offset_value}
+  read = method(CARD, 'Car', '_read_rivian_tsr_params', namespace)
+  update = method(CARD, 'Car', '_update_rivian_tsr', namespace)
+  params = MemoryParams({'SpeedLimitOffsetType': 2, 'SpeedLimitValueOffset': -5,
+                         'RivPilotPersonalitySpeedOffset': enabled, 'LongitudinalPersonality': 1})
+  observer = RivianTSR()
+  # Construction establishes a fault generation; valid frames must never add to it.
+  observer.reset = Mock(wraps=observer.reset)
+  owner = SimpleNamespace(params=params, sm=card_submaster(), is_metric=False, rivian_tsr=observer,
+                          last_rivian_tsr_error=-float('inf'), initial_faults=observer.faults)
+  return owner, read, update, clock, namespace
+
+
+@pytest.mark.parametrize('enabled', [False, True])
+def test_card_real_submaster_keeps_camera_healthy(enabled):
+  owner, read, update, clock, namespace = card_camera_rig(enabled)
+  read(owner)
+  for frame in range(60):
+    clock.now += .01
+    out = custom.CarStateSP.new_message()
+    update(owner, SimpleNamespace(vCruiseCluster=80 * CV.MPH_TO_KPH), out, frames(55, frame % 15))
+    assert out.rivianCameraLimitValid and not out.rivianCameraFault
+    assert out.rivianCameraFaultCount == owner.initial_faults
+    assert out.rivianCameraShadowCap == pytest.approx((59.4 if enabled else 52.25) * CV.MPH_TO_MS)
+  owner.rivian_tsr.reset.assert_not_called()
+  namespace['cloudlog'].exception.assert_not_called()
+
+
+@pytest.mark.parametrize('failure', ['offset_function', 'offset_conversion', 'personality_param', 'toggle_param'])
+def test_card_offset_failure_preserves_camera_and_stored_offset(monkeypatch, failure):
+  owner, read, update, clock, namespace = card_camera_rig()
+  read(owner)
+  if failure in ('offset_function', 'offset_conversion'):
+    namespace['effective_offset_value'] = (Mock(side_effect=KeyError('offset lookup')) if failure == 'offset_function'
+                                           else Mock(return_value=object()))
+  else:
+    method_name = 'get' if failure == 'personality_param' else 'get_bool'
+    key = 'LongitudinalPersonality' if failure == 'personality_param' else 'RivPilotPersonalitySpeedOffset'
+    original = getattr(owner.params, method_name)
+    def failed_lookup(name, *args, **kwargs):
+      if name == key:
+        raise RuntimeError('param lookup')
+      return original(name, *args, **kwargs)
+    monkeypatch.setattr(owner.params, method_name, failed_lookup)
+    read(owner)
+  for frame in range(60):
+    clock.now += .01
+    out = custom.CarStateSP.new_message()
+    update(owner, SimpleNamespace(vCruiseCluster=80 * CV.MPH_TO_KPH), out, frames(55, frame % 15))
+    assert out.rivianCameraLimitValid and not out.rivianCameraFault and out.rivianCameraFaultCount == owner.initial_faults
+    assert out.rivianCameraShadowCap == pytest.approx(52.25 * CV.MPH_TO_MS)
+  owner.rivian_tsr.reset.assert_not_called()
+  namespace['cloudlog'].exception.assert_not_called()
+
+
+def test_card_shadow_follows_polled_personality():
+  owner, read, update, clock, _ = card_camera_rig()
+  for frame, (profile, target) in enumerate([(0, 63.25), (2, 55.), (1, 59.4), (3, 55.)]):
+    owner.params.put('LongitudinalPersonality', profile)
+    read(owner)
+    clock.now += .01
+    out = custom.CarStateSP.new_message()
+    update(owner, SimpleNamespace(vCruiseCluster=80 * CV.MPH_TO_KPH), out, frames(55, frame))
+    assert out.rivianCameraShadowCap == pytest.approx(target * CV.MPH_TO_MS)
+    assert not out.rivianCameraFault and out.rivianCameraFaultCount == owner.initial_faults
+  owner.rivian_tsr.reset.assert_not_called()

@@ -13,6 +13,7 @@ from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode as SpeedLimitMode
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import OffsetType as SpeedLimitOffsetType
 from openpilot.system.ui.lib.multilang import tr
+from openpilot.sunnypilot.selfdrive.controls.lib.personality import SPEED_OFFSET_PERCENT, personality_index
 from openpilot.system.ui.sunnypilot.widgets import get_highlighted_description
 from openpilot.system.ui.sunnypilot.widgets.list_view import multiple_button_item_sp, option_item_sp, simple_button_item_sp, toggle_item_sp, LineSeparatorSP
 from openpilot.system.ui.widgets import Widget
@@ -86,6 +87,13 @@ class SpeedLimitSettingsLayout(Widget):
       label_callback=self._get_offset_label,
     )
 
+    self._personality_offset = toggle_item_sp(
+      title=lambda: tr("Driving Profile Speed Offset"),
+      description=lambda: tr("With percent offsets: Aggressive +15%, Standard +8%, Relaxed 0%. " +
+                             "Off uses your configured offset. Existing speed-limit qualification still applies."),
+      param="RivPilotPersonalitySpeedOffset",
+    )
+
     self._loss_chime = toggle_item_sp(
       title=lambda: tr("Speed Limit Data Loss Chime"),
       description=lambda: tr("Play a gentle chime when speed limit data is lost. The holding-speed alert always appears."),
@@ -107,6 +115,7 @@ class SpeedLimitSettingsLayout(Widget):
       LineSeparatorSP(40),
       self._speed_limit_offset_type,
       self._speed_limit_value_offset,
+      self._personality_offset,
       self._loss_chime,
       self._sign_confirmed_raise,
     ]
@@ -123,7 +132,14 @@ class SpeedLimitSettingsLayout(Widget):
 
   @staticmethod
   def _get_offset_description():
-    return get_highlighted_description(ui_state.params, "SpeedLimitOffsetType", SPEED_LIMIT_OFFSET_DESCRIPTIONS)
+    description = get_highlighted_description(ui_state.params, "SpeedLimitOffsetType", SPEED_LIMIT_OFFSET_DESCRIPTIONS)
+    if (ui_state.params.get_bool("RivPilotPersonalitySpeedOffset") and
+        ui_state.params.get("SpeedLimitOffsetType", return_default=True) == int(SpeedLimitOffsetType.percentage)):
+      personality = (ui_state.sm["selfdriveState"].personality if ui_state.sm.seen["selfdriveState"]
+                     else ui_state.params.get("LongitudinalPersonality", return_default=True))
+      offset = SPEED_OFFSET_PERCENT.get(personality_index(personality), 0)
+      description += tr(" Active profile offset: ") + f"+{offset}%"
+    return description
 
   @staticmethod
   def _get_offset_label(value):

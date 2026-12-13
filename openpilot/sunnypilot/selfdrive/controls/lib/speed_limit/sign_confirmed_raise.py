@@ -56,7 +56,7 @@ import time
 from openpilot.cereal import custom
 from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.limit_freshness import message_is_live
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.limit_freshness import HOLD, message_is_live
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import ButtonType
 
 PARAM = "SpeedLimitSignConfirmedRaise"
@@ -252,6 +252,8 @@ class SignConfirmedRaise:
                      or getattr(fresh, "hold_release_event", False))
     qualified = (engaged and bool(sla.is_active) and not fresh.faulted and selection > 0.
                  and fresh.applied is not None and fresh.deadline is None and fresh.applied[0] == SpeedLimitSource.map
+                 and fresh.candidate == fresh.applied and fresh.candidate_since is not None
+                 and fresh.observed_at is not None and fresh.observed_at - fresh.candidate_since >= HOLD
                  and fresh.last_target is not None and not getattr(fresh, "hold_released", False))
     if driver_action:
       self._cancel("driver", camera, inhibit=True)
