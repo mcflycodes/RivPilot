@@ -1,30 +1,42 @@
 {
-  "revision": "7b736189099c68f1f952817018cb26877c117e50",
+  "base": "cc791d7044cf1423b0ae5c8599fd6b71a92c9ec8",
+  "policy": "braking-preservation-v2",
+  "source_sha256": {
+    "openpilot/selfdrive/controls/lib/longitudinal_planner.py": "311e823f33a2cf584e3335a696b2d22480828aa2d51c43b1dec60e7447a1b68a",
+    "openpilot/selfdrive/controls/lib/accel_boost.py": "ab9ac3ad07f7e600b9bd46af8a94e54182a014cb45fe04e0fc520b84a9eb5d72"
+  },
+  "revision": "cc791d7044cf1423b0ae5c8599fd6b71a92c9ec8",
+  "original_revision": "7b736189099c68f1f952817018cb26877c117e50",
   "frames": 1280,
   "first": {
     "t": 0.0,
     "mph": 61.9,
-    "a": -0.1283333140327817,
+    "a": -0.12999999523162842,
     "model": true,
-    "stop": false,
-    "alert": false
+    "reason": "stopAhead",
+    "guard": "watching",
+    "winner": "model",
+    "alert": false,
+    "chime": false,
+    "authority": "request",
+    "retained": true,
+    "reasons": [],
+    "recovery": false
   },
   "last": {
     "t": 63.95,
-    "mph": 48.23175501230636,
-    "a": -0.09500001954117397,
+    "mph": 43.30323081813524,
+    "a": -0.12999999523162842,
     "model": true,
-    "stop": false,
-    "alert": false
+    "reason": "stopAhead",
+    "guard": "alerting",
+    "winner": "model",
+    "alert": true,
+    "chime": false,
+    "authority": "request",
+    "retained": true,
+    "reasons": [],
+    "recovery": false
   },
-  "model_frames": 1280,
-  "stop_frames": 0,
-  "first_alert_s": null,
-  "message_bytes": 384,
-  "bytes_per_second_20hz": 7680,
-  "update_us_median": 145.8285,
-  "update_us_p95": 155.4366,
-  "publish_serialize_us_median": 21.346,
-  "publish_serialize_us_p95": 27.075,
-  "scenario": "synthetic UNKNOWN-map, 80 mph selected, 61.9 mph initial, -0.13 model action, 64 seconds"
+  "model_frames": 1280
 }

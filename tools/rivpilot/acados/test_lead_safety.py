@@ -511,9 +511,9 @@ def test_native_noisy_settling():
   assert not stats['ON']['fcw']
 
 
-def test_native_admission_ramp_starts_from_coasting():
-  # Ordinary entry uses 8 m/s^3 unless the continuously updated OFF candidate
-  # requires earlier braking. Surface road, no map control, no stop in the plan.
+def test_native_strong_brake_is_immediate_on_admission():
+  # Braking beyond the dither band overrides entry easing on admission.
+  # Surface road, no map control, no stop in the plan.
   with pytest.MonkeyPatch.context() as patch:
     r = Rig(patch, True, speed=25.)
     r.road = ''
@@ -532,7 +532,7 @@ def test_native_admission_ramp_starts_from_coasting():
   # Include the pre-admission frame; the only jerk exception is the same-frame OFF candidate.
   assert rows[admitted]['a'] <= max(0., pre - planner.COMBINED_STOP_JERK * DT) + 1e-6
   reached = next(i for i, row in enumerate(rows) if row['a'] <= -1.2 + .02)
-  assert reached <= admitted + int(np.ceil((pre + 1.2) / (planner.COMBINED_STOP_JERK * DT))) + 1
+  assert reached == admitted
   for before, after in zip(rows[admitted - 1:reached], rows[admitted:reached + 1], strict=False):
     limit = planner.COMBINED_STOP_JERK
     assert after['a'] >= min(before['a'] - limit * DT, after['off_model'], after['mpc_a']) - 1e-6

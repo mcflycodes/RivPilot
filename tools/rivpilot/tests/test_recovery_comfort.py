@@ -8,6 +8,7 @@ import pytest
 
 from .test_speed_recovery import setup, set_speed, step, Source
 from .test_force_decel import bits, pre_recovery_update_source
+from .braking_reference import use_baseline_boost, same_state_planner
 from openpilot.selfdrive.controls.lib import longitudinal_planner as planner
 from openpilot.sunnypilot.selfdrive.controls.lib.tests import test_model_controls_speed as fixture
 
@@ -23,7 +24,7 @@ def baseline_methods():
 
 
 @pytest.mark.parametrize('mode', ['model', 'legacy', 'combined'])
-def test_recovery_off_bit_exact_randomized_frames(monkeypatch, mode):
+def test_recovery_off_same_state_randomized_frames(monkeypatch, mode):
   old = baseline_methods()
   def make():
     p, sm = fixture._setup_combined(monkeypatch) if mode == 'combined' else fixture._setup(monkeypatch, mode == 'model')
@@ -31,6 +32,7 @@ def test_recovery_off_bit_exact_randomized_frames(monkeypatch, mode):
     return p, sm
   current, sm = make()
   baseline, old_sm = make()
+  use_baseline_boost(baseline)
   baseline._recover_model_speed = types.MethodType(old['_recover_model_speed'], baseline)
   rng = np.random.default_rng(20261212)
   for _ in range(1000):
@@ -48,9 +50,15 @@ def test_recovery_off_bit_exact_randomized_frames(monkeypatch, mode):
       messages['modelV2'].action.shouldStop = bool(stop)
       messages.valid['modelV2'] = not invalid
       p.source = source
+    baseline = same_state_planner(current)
+    use_baseline_boost(baseline)
+    baseline._recover_model_speed = types.MethodType(old['_recover_model_speed'], baseline)
     current.update(sm)
-    old['update'](baseline, old_sm)
-    assert bits(current) == bits(baseline)
+    old['update'](baseline, sm)
+    if accel < 0.:
+      assert current.output_a_target <= baseline.output_a_target
+    else:
+      assert bits(current) == bits(baseline)
 
 
 @pytest.mark.parametrize('deficit', [3.1, 3.8, 4.0])
