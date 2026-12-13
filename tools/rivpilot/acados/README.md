@@ -94,9 +94,8 @@ from its same-timestamp TTC column; it is not a universal 0.15 s paired bound.
 
 In exchange, standstill creep falls from 1.81 m to 0.02 m, and the optimistic-model
 cases gain about 1.5 m of minimum gap. Across the sweep, contacts fall from 172
-to 166 and FCWs from 180 to 173, with no new contacts or FCWs. Evidence is retained
-read-only on the review host in
-`/home/marty.cannon/projects/marty/comma-ai/scratchpad/claude-20261212-1027-ocvK/analysis/`:
+to 166 and FCWs from 180 to 173, with no new contacts or FCWs. The maintainer keeps
+the sweep artifacts privately:
 `sweep.csv`, `sweep-17.9.csv`, `sweep-24.6.csv`, `sweep-29.0.csv`, and the analysis
 scripts `sweep.py`, `sweep1.py`, `regime.py`, `instrument.py` and `series.py`.
 The artifacts are not copied into the repository. Fable approved the review with
