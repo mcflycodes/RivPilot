@@ -92,35 +92,46 @@ def test_mid_drive_switch_qualification_and_no_flapping(rig):
   assert rig.drive(STEP, 60)[1] == pytest.approx(63.25)
 
 
-def test_hud_names_the_limit_and_profile_offset_through_switches(rig):
-  """The comma four line at a 75 limit under an 85 selection, through the real planner: the limit and the offset in every
-  profile (Aggressive's 86 is above the selection, so it shows without yellow), and while a new profile qualifies the line
-  never pairs the limit with an offset that is not the one capping."""
+A, S, R = Personality.aggressive, Personality.standard, Personality.relaxed
+SETTLE = HOLD_FRAMES + 5  # the HUD's offset tracker allows the planner's hold plus a quarter second
+
+
+@pytest.mark.parametrize('limit, sequence', [
+  (75, [(S, [(0, None), (HOLD_FRAMES, ('LIMIT 75 +8%', True))]),  # 85 under +15% until +8% applies: nothing, then the 81 cap
+        (R, [(0, ('TARGET 81', True)), (HOLD_FRAMES, ('LIMIT 75', True))]),  # +8% still capping: the target, not 75 with no offset
+        (A, [(0, ('TARGET 75', True)), (HOLD_FRAMES, None), (SETTLE, ('LIMIT 75 +15%', False))]),
+        (S, [(0, None), (HOLD_FRAMES, ('LIMIT 75 +8%', True))])]),
+  # 80: Aggressive and Standard both put the target above the selection, so which one applies is invisible until settled
+  (80, [(S, [(0, None), (SETTLE, ('LIMIT 80 +8%', False))]),
+        (R, [(0, None), (HOLD_FRAMES, ('LIMIT 80', True))]),
+        (A, [(0, ('TARGET 80', True)), (HOLD_FRAMES, None), (SETTLE, ('LIMIT 80 +15%', False))]),
+        (S, [(0, None), (SETTLE, ('LIMIT 80 +8%', False))])]),
+], ids=['75', '80'])
+def test_hud_line_frame_by_frame_through_profile_switches(rig, limit, sequence):
+  """The comma four line under an 85 selection, through the real planner and the production HUD update, every frame: it
+  names the limit and an offset only when that offset is the one the planner has applied (its own applied offset target),
+  yellow while it lowers the speed, neutral at the selection, the target itself while an old offset still caps, and
+  nothing while the offset it would name cannot be told apart from the one applied."""
   from .test_sla_sign_confirmed_raise import mici_update_state, published
-  percent = {Personality.aggressive: 15, Personality.standard: 8, Personality.relaxed: 0}
-  final = {Personality.aggressive: ('LIMIT 75 +15%', False), Personality.standard: ('LIMIT 75 +8%', True),
-           Personality.relaxed: ('LIMIT 75', True)}
+  percent = {A: 15, S: 8, R: 0}
   rig.set_speed = 85
-  rig.sm['liveMapDataSP'].speedLimit = 75 * MPH
+  rig.sm['liveMapDataSP'].speedLimit = limit * MPH
   rig.drive(STEP, 70)
-  line = mici_update_state(rig, published(rig)).set_speed_target
-  assert (line.text, line.applies) == final[Personality.aggressive]
-  for profile in (Personality.standard, Personality.relaxed, Personality.aggressive, Personality.standard):
+  hud = mici_update_state(rig, published(rig))
+  assert (hud.set_speed_target.text, hud.set_speed_target.applies) == (f'LIMIT {limit} +15%', False)
+  for profile, expected in sequence:
     rig.sm['selfdriveState'].personality = profile
-    for frame in range(HOLD_FRAMES + 8):
+    seen = []
+    for frame in range(SETTLE + 10):
       rig.drive(DT_MDL, 70)
-      if frame % 4:
-        continue
-      line = mici_update_state(rig, published(rig)).set_speed_target
-      target = rig.planner.output_v_target / MPH
-      assert line is not None, (profile, frame)  # never vanishes
-      if line.kind == 'LIMIT' and line.applies:
-        assert 75 * (1 + percent[profile] / 100) == pytest.approx(target, abs=0.1), (profile, frame)
-      elif line.applies:
-        assert line.text == f'TARGET {round(target)}', (profile, frame)  # the previous offset still capping: the target
-      else:
-        assert line.kind == 'LIMIT' and target > 84, (profile, frame)
-    assert (line.text, line.applies) == final[profile]
+      line = mici_update_state(rig, published(rig), hud).set_speed_target
+      shown = None if line is None else (line.text, line.applies)
+      if not seen or seen[-1][1] != shown:
+        seen.append((frame, shown))
+      if line is not None and line.limit is not None:  # the offset named is the planner's applied one, every frame
+        named = percent[profile]
+        assert limit * (1 + named / 100) == pytest.approx(rig.planner.fresh_limit.speed_limit_final / MPH, abs=1e-4), (profile, frame)
+    assert seen == expected, profile
 
 
 def test_profile_cannot_bypass_sign_raise(rig):

@@ -8,7 +8,8 @@ import raylib_nb as rl
 from openpilot.selfdrive.ui.sunnypilot.onroad.camera_limit import draw_camera_limit
 
 from opendbc.car.rivian.values import RivianFlags
-from openpilot.selfdrive.ui.sunnypilot.onroad.set_speed_target import OffsetSettings, SelectionTracker, long_control_active, speed_offset, target_line
+from openpilot.selfdrive.ui.sunnypilot.onroad.set_speed_target import (OffsetSettings, OffsetTracker, SelectionTracker, long_control_active,
+                                                                       speed_offset, target_line)
 from openpilot.selfdrive.ui.sunnypilot.onroad.sla_target import sla_target_display
 from openpilot.common.params import Params
 from openpilot.selfdrive.ui.mici.onroad.hud_renderer import HudRenderer
@@ -48,6 +49,7 @@ class HudRendererSP(HudRenderer):
     self._selection = SelectionTracker()
     self._offset_settings: OffsetSettings | None = None
     self._offset_read_time = float('-inf')
+    self._offset_tracker = OffsetTracker()
 
   def _update_state(self) -> None:
     super()._update_state()
@@ -75,13 +77,14 @@ class HudRendererSP(HudRenderer):
       self._set_speed_changed_time = rl.get_time()
 
     # The big number stays the driver's own selection (the base reads carState.vCruiseCluster). The planner's effective
-    # target goes on its own line when it is at least 1 mph off (an Assist, curve, map or held cap, or a sign raise),
-    # and the box stays up for as long as that, or an Assist ceiling, applies. A qualified Assist limit that is not
-    # lowering the speed (its offset target at or above the selection) still gets the line, in a neutral colour.
+    # target goes on its own line when it is at least 1 mph off (a curve, map or held cap), or at any distance when it is
+    # exactly an Assist limit plus its offset (a cap, or a sign raise), and the box stays up for as long as that, or an
+    # Assist ceiling, applies. A fresh limit that is not lowering the speed (its offset target at or above the selection,
+    # with an offset the planner has had time to apply) still gets the line, in a neutral colour.
     # Only while openpilot is actually commanding longitudinal (not preEnabled, not after an ACC cancel), and never from a
     # planner frame older than the last selection change. The UI must never raise onroad: any failure shows no line.
     # A LIMIT line names the qualified limit and the offset in effect (the profile's while its offset is on), read the
-    # way the planner reads them; an unreadable offset shows the target as before.
+    # way the planner reads them; an unreadable or empty offset setting shows the target as before.
     if rl.get_time() - self._offset_read_time >= OFFSET_PARAMS_PERIOD:
       self._offset_read_time = rl.get_time()
       try:
@@ -93,10 +96,12 @@ class HudRendererSP(HudRenderer):
       log_ns = getattr(sm, 'logMonoTime', None) or {}
       self._selection.update(self.set_speed, log_ns.get('carState', 0))
       offset = None if self._offset_settings is None else speed_offset(self._offset_settings, getattr(sm['selfdriveState'], 'personality', None))
+      self._offset_tracker.update(self._offset_settings, offset, log_ns.get('selfdriveState', 0))
+      plan_ns = log_ns.get('longitudinalPlanSP', 0)
       line = target_line(sm, received, long_control_active(sm, ui_state.received_since_started("carState"),
                                                            ui_state.received_since_started("carControl"),
                                                            ui_state.received_since_started("selfdriveState")),
-                         self.set_speed, ui_state.is_metric, self._selection.settled(log_ns.get('longitudinalPlanSP', 0)), offset)
+                         self.set_speed, ui_state.is_metric, self._selection.settled(plan_ns), offset, self._offset_tracker.settled(plan_ns))
     except Exception:
       line = None
     self.set_speed_target = line

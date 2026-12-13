@@ -117,16 +117,20 @@ always your own selection; while openpilot longitudinal control is active
 override) and the planner's effective target is at least 1 mph away from it, a line under the
 box shows that target. An Assist cap names the qualified limit and the offset in effect rather
 than the offset target, so the number reads as the posted limit (`LIMIT 35 +8%`, `LIMIT 25 +15% HELD`
-through grace or retention, just `LIMIT 75` with no offset). The offset is the driving profile's
-while `RivPilotPersonalitySpeedOffset` is on with a percentage offset, otherwise the configured one
-(`+5` for a fixed offset, in the HUD's units). `LIMIT` needs a qualified Assist limit
-(`effectiveTargetValid`, a real `appliedLimit`) whose `vTarget` is that target and equals that limit
-plus that offset; any other Assist or cruise target reads `TARGET` with the target itself, for
-example for the two seconds a new profile's offset qualifies. A fresh qualified limit whose offset
-target is at or above your selection, or within 1 mph of it, still shows in the same words in a
-neutral colour instead of yellow: it is known, but not lowering the speed. A zero or invalid target,
-an ACC cancel, a stale limit that is not capping, or a planner frame from before your last
-set-speed change shows no line. The display uses the planner's
+through grace or retention, just `LIMIT 75` with no offset), in yellow whenever it lowers the speed
+at all. The offset is the driving profile's while `RivPilotPersonalitySpeedOffset` is on with a
+percentage offset, otherwise the configured one (`+5` for a fixed offset, in the HUD's units); an
+empty or unreadable offset setting keeps the target wording. `LIMIT` needs every Assist input
+valid (`effectiveTargetValid`, `stale`, a real `appliedLimit` and `vTarget`), and the published
+target must be exactly that limit plus that offset (to float32 precision, rounding to the same
+speed, and not set by the 8.33 m/s floor); any other Assist or cruise target reads `TARGET` with the
+target itself, for example while a new profile's offset is still qualifying. A fresh, active limit
+whose offset target is at or above your selection, so the planner aims for the selection itself,
+still shows in the same words in a neutral colour. The planner does not publish which offset it
+has applied, so after a profile or offset change that neutral line waits until the change has had
+time to qualify (2.25 s, or 5.5 s after a settings change) and shows nothing until then. A zero or
+invalid target, an ACC cancel, a stale limit that is not capping, or a planner frame from before
+your last set-speed change shows no line. The display uses the planner's
 published data (`finalLimiter.baseTarget` and `baseSource`, with Assist's `stale` and
 `signConfirmed`, and Assist's own target when the final limiter is absent), not a new candidate.
 
