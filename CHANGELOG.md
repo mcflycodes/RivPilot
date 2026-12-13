@@ -1,13 +1,13 @@
 RivPilot Build 8
 ================
-* Keep your selected cruise speed visible on comma four, with the effective target and its reason shown separately.
-* Driving Profile Speed Offset defaults ON: percentage offsets are Aggressive +15%, Standard +8%, Relaxed 0%; fixed offsets stay unchanged. Turn it off to use your configured offset.
-* With Driving Profile Speed Offset on, catch-up acceleration well below target is strongest in Aggressive, gentler in Standard, and gentlest in Relaxed. Turning it off restores the previous catch-up behavior.
-* Keep strong speed recovery far below target, soften the approach near target, and wait for one clear second before resuming recovery after an interruption. Speed recovery remains enabled by default.
-* Preserve model braking when applying driving-profile acceleration adjustments, with the existing tolerance for tiny requests near zero.
-* Preserve stronger cruise braking during forced slowdown.
-* Update radar fallback to account for measured lead braking and a stationary lead at standstill.
-* Allow a lane-change pause to clear when the driver steers a matching path under the required checks; suppress its take-control siren while stopped or creeping.
+* comma four: the set-speed box now always shows the speed you selected. When RivPilot is aiming for a different speed, a line under it shows that speed and why (LIMIT, SIGN, CURVE, MAP or TARGET; HELD when stale). The box also stays up during small alerts.
+* Driving Profile Speed Offset (new, on by default): when Speed Limit Offset Type is Percentage, the offset follows your driving personality: Aggressive +15%, Standard +8%, Relaxed 0%. Fixed or Off offsets are unchanged; turning the setting off restores your saved percentage. The comma four's settings and sunnylink don't show this toggle yet.
+* With Driving Profile Speed Offset on, catch-up acceleration well below target is full in Aggressive, reduced in Standard and gentlest in Relaxed; with it off, every profile gets Aggressive's full catch-up.
+* Speed recovery now eases in near your target: strong catch-up when more than 8 mph below, a gentle push within 4 mph, and a one-second wait after anything interrupts it. Braking still takes over immediately.
+* When the driving model asks to slow, RivPilot no longer softens or ramps in that braking; only requests under 0.02 m/s² keep the old tolerance. This does not make the truck stop for lights or signs the model misses.
+* When RivPilot slows the truck for an unresponsive driver or a soft disable, cruise can now brake at up to 1.2 m/s² instead of 0.5 m/s².
+* When radar shows the car ahead braking harder than the driving model expects, lean on the radar's measurement, now also while stopped, so the truck creeps less toward a stopped car.
+* A paused lane change now clears while you steer: with both turn signals off for 1 s, both blind spots clear and at least 5 m/s (about 11 mph) in Drive, steering resumes once RivPilot's path matches the one you're holding. After 5 s the prompt becomes a small, silent "Steering paused: steer manually". The take-control siren sounds only while moving in Drive.
 * Fix the Cheddar model's lead-output parsing and separate its recurrent input and output buffers.
 * Add an offline drive-report tool.
 * Update the certifi and urllib3 dependencies.
