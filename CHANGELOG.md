@@ -1,3 +1,17 @@
+RivPilot Build 8
+================
+* Keep your selected cruise speed visible on comma four, with the effective target and its reason shown separately.
+* Driving Profile Speed Offset defaults ON: percentage offsets are Aggressive +15%, Standard +8%, Relaxed 0%; fixed offsets stay unchanged. Turn it off to use your configured offset.
+* With Driving Profile Speed Offset on, catch-up acceleration well below target is strongest in Aggressive, gentler in Standard, and gentlest in Relaxed. Turning it off restores the previous catch-up behavior.
+* Keep strong speed recovery far below target, soften the approach near target, and wait for one clear second before resuming recovery after an interruption. Speed recovery remains enabled by default.
+* Preserve model braking when applying driving-profile acceleration adjustments, with the existing tolerance for tiny requests near zero.
+* Preserve stronger cruise braking during forced slowdown.
+* Update radar fallback to account for measured lead braking and a stationary lead at standstill.
+* Allow a lane-change pause to clear when the driver steers a matching path under the required checks; suppress its take-control siren while stopped or creeping.
+* Fix the Cheddar model's lead-output parsing and separate its recurrent input and output buffers.
+* Add an offline drive-report tool.
+* Update the certifi and urllib3 dependencies.
+
 ## Build 4: Rivian defaults and camera sign preview
 
 - Initialize validated Rivian longitudinal settings once, offroad: Speed Limit Assist
