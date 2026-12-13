@@ -6,7 +6,9 @@ generator through the real planner with the deterministic MPC. Its outputs are d
 on main at ea46ee62 (before the audit fixes), then updated for the upstream forceDecel port
 7bee781af5a1ccb6b9624ea679734234044b4f15: these traces include forced braking even with Combined OFF.
 The pinned pre-port update reproduced all six old digests before regeneration. ForceDecel OFF equivalence
-is tested separately in test_force_decel.py. Legitimate upstream changes regenerate these in a reviewed commit.
+is tested separately in test_force_decel.py. The cc791d7044 baseline reproduced all six prior digests before refreshing for raw-brake
+preservation: negative actions now override boost and entry easing. Nonnegative equivalence
+is pinned separately in test_preserve_model_braking.py.
 """
 import hashlib
 import json
@@ -25,9 +27,9 @@ T = np.linspace(0., 10., 33)
 BT = structs.CarState.ButtonEvent.Type
 FRAMES = 4000
 DIGESTS = {
-  1: '6ecde138150da5144d00c9fc768f3cae15a510447d7123ffaaaae7fce97c1766',
-  2: '8ca899ead95ac9e7be7a47c94f66b762e7a88386db013fc9c956bfa4714ae926',
-  3: '12caf7446c7cf7462acb7f07d603432234f36373d8610324db4ba15470164ac4',
+  1: 'ea75521b72067991aa5b5969d867f773b1726515e4024b96f092f55f1961c783',
+  2: '8c08afa00c17e5789435c44544e4bab2a0b2afef90760edc2713c51a2e8f7926',
+  3: 'c91d48f2907b11d26f5aed01bb1f91a2467c3cc603835836c06f65b79ac9248b',
 }
 
 
@@ -109,9 +111,9 @@ def test_off_trace_is_bit_identical_to_the_recorded_upstream_planner(monkeypatch
 
 # Raw IEEE-754 bytes, without decimal rounding or NaN normalization; refreshed for forceDecel as above.
 EXACT_DIGESTS = {
-  1: '4f7d901be7a5f373f52d4b29b3c34e00de7299d4f4fba78f58b5bdec5e42df0d',
-  2: '56e2915a78b5c3cb98584f874f85446633d757cc741a0865cbadb29d54f98c06',
-  3: '484ffc99761fc971f49c811fd3d5444bdc33e7ad13e86920b14a2618a2b33ea2',
+  1: '16bfa028eefff7a0d704eab007b553727d5367f1ae0d07d2723b550153e3a3f2',
+  2: 'b2f5e102cf2269048b4688eeed4c9c9ff77f99a9f0ba82f7ae63c2733f67f568',
+  3: '313fb1f523abb8008160d671313879f3e18fe2f6427a421981af20b0030a470f',
 }
 
 

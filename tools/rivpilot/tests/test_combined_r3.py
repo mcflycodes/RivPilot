@@ -173,6 +173,6 @@ def test_degraded_soft_ask_still_uses_map_gate_and_easing(monkeypatch, evidence)
     admitted = evidence is arb.MapEvidence.UNKNOWN and i >= arb.ENTER_CONFIRM_FRAMES - 1
     frame(p, sm, authority=admitted, stopped=False, ceiling=0.)
     assert not p.combined_speed.output.hard
-    assert p.output_a_target >= previous - MODEL_SWITCH_JERK * p.dt - 1e-9
+    assert p.output_a_target <= -1. if admitted else p.output_a_target == 0.
     previous = float(p.output_a_target)
   assert previous < 0. if evidence is arb.MapEvidence.UNKNOWN else previous == 0.

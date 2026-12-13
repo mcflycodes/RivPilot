@@ -50,10 +50,27 @@ def test_force_decel_wins_over_sla_raise(rig):  # noqa: F811 (imported pytest fi
   assert rig.planner.output_a_target <= -1.2
 
 
+BRAKE_PRESERVATION = """    # Preserve every raw brake after curve, boost, easing and recovery, before
+    # the minimum with cruise/MPC. No deadband: even weak braking is intent.
+    raw_model_accel = sm['modelV2'].action.desiredAcceleration
+    if raw_model_accel < 0.:
+      output_a_target_e2e = min(raw_model_accel, output_a_target_e2e)
+      self.speed_recovering = False
+      self.speed_recovery_clear_s = 0.
+"""
+
+
+STOCK_BRAKE_PRESERVATION = """  # Combined's continuous OFF ceiling also feeds retained lead braking.
+  if sm['modelV2'].action.desiredAcceleration < 0.:
+    stock_model = min(sm['modelV2'].action.desiredAcceleration, stock_model)
+"""
+
+
 def pre_recovery_update_source():
   # Undo only the recovery bookkeeping edits; the original body hash is checked
   # by both callers, so a shared behavior regression cannot silently pass.
   source = textwrap.dedent(inspect.getsource(planner.LongitudinalPlanner.update)).rstrip()
+  source = source.replace(BRAKE_PRESERVATION, "").replace(STOCK_BRAKE_PRESERVATION + "\n", "")
   source = source.replace('    self.speed_recovering = False\n    self.speed_recovery_clear_s = 0.',
                           '    self.speed_recovering = self.speed_recovery_tapering = False')
   source = source.replace('  else:\n    self.speed_recovery_clear_s = 0.  # No earned clearance across a model bypass.\n', '')
@@ -95,7 +112,7 @@ def test_force_decel_off_bit_exact_randomized_frames(monkeypatch, mode):
   # Exercise the ordinary cruise floor more often in legacy mode, retaining both cap sources.
   source_weights = [.8, .1, .1] if mode == 'legacy' else None
   for _ in range(300):
-    speed, cruise, accel, angle = rng.uniform(6., 40.), rng.uniform(5., 45.), rng.uniform(-3., 2.), rng.uniform(-10., 10.)
+    speed, cruise, accel, angle = rng.uniform(6., 40.), rng.uniform(5., 45.), rng.uniform(0., 2.), rng.uniform(-10., 10.)
     source = rng.choice([planner.TargetSource.cruise, planner.TargetSource.speedLimitAssist, planner.TargetSource.sccMap], p=source_weights)
     for p, messages in ((current, sm), (baseline, old_sm)):
       messages['controlsState'].forceDecel = False

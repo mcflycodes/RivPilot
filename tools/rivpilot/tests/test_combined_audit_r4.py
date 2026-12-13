@@ -91,7 +91,7 @@ def test_transient_brake_entry_uses_ramp_with_off_ceiling(monkeypatch, brake):
   on = brake_entry(monkeypatch, True, brake, far_lead=True)
   off = brake_entry(monkeypatch, False, brake, far_lead=True)
   for i in range(1, 10):
-    expected = min(max(brake, on[i - 1] - .4), off[i], 0.)
+    expected = min(brake, off[i], 0.)
     assert on[i] == pytest.approx(expected, abs=1e-6), (on[:10], off[:10])
     assert on[i] <= 0.
 

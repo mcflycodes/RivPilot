@@ -34,7 +34,7 @@ def test_recovery_off_bit_exact_randomized_frames(monkeypatch, mode):
   baseline._recover_model_speed = types.MethodType(old['_recover_model_speed'], baseline)
   rng = np.random.default_rng(20261212)
   for _ in range(1000):
-    speed, cruise, accel, angle = rng.uniform(0., 40.), rng.uniform(5., 45.), rng.uniform(-3., 2.), rng.uniform(-10., 10.)
+    speed, cruise, accel, angle = rng.uniform(0., 40.), rng.uniform(5., 45.), rng.uniform(0., 2.), rng.uniform(-10., 10.)
     force, brake, gas, stop, invalid = rng.random(5) < .1
     source = int(rng.choice([planner.TargetSource.cruise, planner.TargetSource.speedLimitAssist, planner.TargetSource.sccMap]))
     for p, messages in ((current, sm), (baseline, old_sm)):

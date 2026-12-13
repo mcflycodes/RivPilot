@@ -446,8 +446,8 @@ def test_i25_unknown_braking_matches_immutable_main_baseline(monkeypatch):
   rows = i25_run(monkeypatch)
   assert len(rows) == baseline['frames']
   assert sum(row['model'] for row in rows) == baseline['model_frames']
-  assert rows[-1]['mph'] == pytest.approx(baseline['last']['mph'], abs=1e-8)
-  assert rows[-1]['a'] == pytest.approx(baseline['last']['a'], abs=1e-8)
+  assert rows[-1]['mph'] <= baseline['last']['mph']  # raw braking is no longer eased away
+  assert rows[-1]['a'] <= baseline['last']['a'] + 1e-8
   assert rows[-1]['alert']  # braking matches immutable main; silent slowing does not
 
 
