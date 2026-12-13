@@ -24,7 +24,8 @@ loss deadline or notification. Rapid button presses restart only the qualificati
 hold; the final personality applies two seconds after the last press. A real
 source/limit change or loss during that hold retains the existing fixed grace,
 retained target and one-shot loss notification. Sign-Confirmed Raise still revokes
-during a transition and requires its existing agreement and qualification again.
+during a transition and requires its existing agreement and qualification again,
+even when a full button cycle returns to the original profile.
 A missing or disagreeing sign cannot be bypassed.
 
 With the toggle ON, recovery scales the headroom above the unchanged 0.4 m/s² near

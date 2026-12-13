@@ -295,3 +295,25 @@ def test_recovery_scale_updates_with_polled_toggle(monkeypatch):
     for _ in range(planner.MODEL_SWITCH_REFRESH_FRAMES):
       step(p, sm)
     assert p.personality_speed_offset == enabled
+
+
+@pytest.mark.parametrize('start', [0, 2, 1])
+def test_full_cycle_does_not_requalify_sign_raise_early(rig, start):
+  rig.set_speed = 50
+  rig.sm['selfdriveState'].personality = start
+  enable(rig)
+  camera(rig, 0)
+  rig.drive(LAPSE, 50)
+  camera(rig, 55)
+  target = {0: 63.25, 1: 59.4, 2: 55.}[start]
+  assert rig.drive(STEP, 50)[1] == pytest.approx(target)
+  profile = start
+  for _ in range(3):
+    profile = {0: 2, 2: 1, 1: 0}[profile]
+    rig.sm['selfdriveState'].personality = profile
+    for _ in range(10):
+      assert no_loss_step(rig) == 50.
+  for _ in range(HOLD_FRAMES - 10):
+    assert no_loss_step(rig) == 50.
+  for _ in range(100):
+    assert no_loss_step(rig) == pytest.approx(target)
