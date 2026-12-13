@@ -38,4 +38,4 @@ class AccelBoost:
     self.bias_filter.update(bias * gate)  # come back slowly once it clears
 
     gas_boost = gate * gain * max(output_a_target_e2e, 0.0)  # boost gas only while the road ahead is clear, braking is left to the model
-    return output_a_target_e2e + gas_boost + self.bias_filter.x
+    return output_a_target_e2e + gas_boost + (self.bias_filter.x if output_a_target_e2e >= 0. else 0.)

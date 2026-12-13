@@ -68,6 +68,11 @@ The existing take-control presentation/sound is used only when all are true:
 - Both blinkers are off.
 - For at least **2 consecutive seconds**, steeringPressed is false and absolute
   driver torque is below 1.0 Nm, absolute wheel rate is below 5 degrees/s, and no fresh capacitive wheel touch is detected.
+- Throughout those 2 seconds MADS (or openpilot) is enabled and the vehicle is moving in Drive with a
+  valid, finite speed of at least **2.5 m/s** and standstill false. The hands-off counter resets, not
+  merely pauses, at a stop, while creeping, in Park, Neutral or Reverse, without a valid speed, or with MADS
+  off, so moving off again needs a fresh two seconds without hands. A stop downgrades the siren at once and
+  drops its retained alert-manager entry.
 
 An actively steering driver gets the normal pause warning, not the siren. Driver
 input immediately removes any retained critical alert from the alert manager;
@@ -85,32 +90,61 @@ warning-only and use existing sounds.
 
 ## Recovery: settled motion, with lane-boundary clearance
 
-Recovery requires signal-off >=1 s, helper/turn desire none, model lane-change
+Measured recovery requires signal-off >=1 s, helper/turn desire none, model lane-change
 probability <0.02, steeringPressed false, absolute driver torque <1 Nm, fresh BSM
 and a clear committed target side. Capacitive touch does not prevent normal recovery when the driver releases
 override torque and the plan is settled. Ten distinct fresh model publications must
 pass the geometric/command checks. Invalid or repeated publications cannot advance
-that counter. Re-engagement does not bypass a latched maneuver's recovery checks.
+that counter. Re-engagement does not bypass a latched maneuver's recovery checks within the bounded window below.
 
-The next two seconds / at least 20 m must have finite monotonic geometry, inner
-lane confidence >=0.5 and lane width 2.6–4.5 m. Both the actual vehicle at x=0 and
-the entire sampled predicted path must preserve the existing **1.08 m vehicle
-margin inside the lane boundaries**. A vehicle straddling a line cannot resume.
+## Driver-path release: the resume command must match the driven path
 
-Recovery does **not** require the path to be within 0.35 m of the lane center.
-A steady 0.4 m offset can recover. Instead, the path's offset relative to the lane
-center is differentiated over nine spatial samples. Its maximum speed-scaled
-slope must be <=**0.25 m/s**, and its curvature difference must imply <=**0.3 m/s²**
-lateral acceleration. Speed is floored at 5 m/s for these checks. The command's
-curvature must also agree with the detected lane bend within **0.3 m/s²**. This
-rejects continuing sideways motion and stale commands while allowing steady
-lane-keeping offsets and curves. The ten-frame persistence check is additional.
+Lateral is held off while paused, so the driver must steer, which the measured path above reads as "not
+released"; a turn lane, an unmarked road or a parking lot gives it no lane to measure either. A lane change
+interrupted during a slow-down for a turn once left a pause latched for the rest of a drive this way, with the
+hands-off siren later sounding at a stop. A pause therefore also ends through the driver's own path, with
+hands on the wheel allowed. All of these must hold on every 100 Hz frame across **10 distinct fresh model
+publications**:
 
-At 25 m/s the stale 0.004 m^-1 straight-road command implies 2.5 m/s² discrepancy
-and cannot resume, even with a centered or steady-offset position plan. Uncertain
-geometry can prolong a pause; hands-off escalation remains the backstop. See the
-[generated replay and threshold evidence](LANE_CHANGE_REPLAY.md) for distributions
-and limitations. No engagement action is needed after recovery passes.
+- both lamps off for >=1 s;
+- fresh BSM and **both** blind spots clear (after an interrupted change the vehicle may sit between lanes,
+  next to either);
+- a fresh model reporting helper and turn desire none and lane-change probability <0.02;
+- valid, finite speed of at least **5 m/s**, standstill false, in Drive (below that speed the angle-derived
+  curvature is noise and no lane change runs);
+- the target controlsd would steer to on the first resumed frame agrees with the curvature controlsd
+  attributes to the current steering angle (its VehicleModel with the live steer ratio, stiffness, angle
+  offset and roll): |target − driven| · v² <= **0.3 m/s²**, the same lateral acceleration bound the measured
+  path applies between command and lane bend. The target is the selected command (the lateral maneuver plan
+  when valid, else the model action) shaped as controlsd shapes it before the curvature limits: lane
+  centering from its reset state (lateral off resets it every frame, so this is what any fresh engagement
+  starts from: nothing with the driver's hands on the wheel, one smoothing step otherwise) and off-track
+  compensation, computed by the same `shaped_target` code controlsd runs, then `clip_curvature` from the
+  previous target controlsd carries while paused (lateral off resets its target to the measured curvature,
+  through the acceleration and curvature clamps). Both the shaped target and that clipped first frame must be
+  within the bound, and the clamps must not have acted: the rate limit alone would make the first frame agree
+  with almost any command (at 25 m/s a frame may move 8e-5 1/m, 0.05 m/s²), while the acceleration clamp can
+  move it away from the driver's path (a 3.5 m/s² bend at 25 m/s is clamped 0.5 m/s² away, and never releases).
+  The settings the shaping uses are the ones controlsd publishes each frame as in force for its next control
+  update (`carControlSP.laneShaping`; controlsd reads Params after each update and publishes after that, which
+  is exactly the frame a resume preview wants), never this process's own read of Params: if that message is
+  invalid or stale, lacks the field (an older publisher; Cap'n Proto would read it as all zeros) or is not
+  finite, agreement does not accumulate, and a change in the published settings restarts the count, so the
+  guard can never approve against settings controlsd no longer uses. The estimate counts only when
+  the `vehicleParameters` message is fresh and valid **and** its payload declares itself valid (paramsd sets
+  that separately, from the steer ratio, stiffness, offset and roll ranges), with every input finite and
+  plausible; a distorted model would make a false path agree with a false command.
+
+This is **bounded agreement, not proof that the command is current**: at 5 m/s the bound admits a 0.012 1/m
+difference, at 25 m/s 0.0005 1/m. What it establishes is that resuming cannot steer more than 0.3 m/s² of
+lateral acceleration away from the path the driver is already holding, and driver torque still overrides.
+A repeated publication, an invalid model or estimator, invalid BSM, an occupied blind spot, a lit lamp or a
+disagreeing command resets the count. The measured lane-keeping path remains as the alternative.
+
+**After the release** lateral behaves exactly like an ordinary fresh MADS engagement, with every existing
+limit intact (`clip_curvature`, the lateral controller's own limits, the driver's torque), and its first
+target is within 0.3 m/s² of the driver's current path. Lane centering then ramps in as it does on every
+engagement on every drive; that is standard behaviour and not part of the pause.
 
 ## Factory BSM, separate freshness, and limitations
 

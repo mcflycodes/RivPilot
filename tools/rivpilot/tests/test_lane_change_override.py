@@ -6,6 +6,7 @@ import pytest
 
 from . import host_env  # noqa: F401
 from openpilot.cereal import log, custom
+from opendbc.car.structs import car
 from openpilot.selfdrive.controls.lib.lane_change_override import LaneChangeOverride, lane_keeping_plan
 from openpilot.selfdrive.selfdrived.events import Events, ET, EVENTS
 from openpilot.selfdrive.selfdrived.state import StateMachine
@@ -18,7 +19,8 @@ from opendbc.car.rivian.values import RivianFlags
 
 def inputs(left=True, curvature=0.):
   cs = SimpleNamespace(steeringRateDeg=0., steeringTorque=0., canValid=True, steeringPressed=False, leftBlindspot=False, rightBlindspot=False,
-                       leftBlinker=left, rightBlinker=not left, vEgo=25.)
+                       leftBlinker=left, rightBlinker=not left, vEgo=25., standstill=False, gearShifter=car.CarState.GearShifter.drive,
+                       steeringAngleDeg=0.)
   x = np.linspace(0., 100., 33)
   centre = 0.5 * curvature * x ** 2
   lines = [SimpleNamespace(x=x.tolist(), y=(centre + offset).tolist()) for offset in (-5.25, -1.75, 1.75, 5.25)]
@@ -167,11 +169,11 @@ def test_real_daemon_entrypoint_handles_mads_only_engagement():
   cs.steeringTorque = -1.
 
   class SM(dict):
-    valid = {'modelV2': True, 'modelDataV2SP': True, 'lateralManeuverPlan': False, 'carStateSP': True}
-    alive = {'modelV2': True, 'modelDataV2SP': True, 'carStateSP': True}
+    valid = {'modelV2': True, 'modelDataV2SP': True, 'lateralManeuverPlan': False, 'carStateSP': True, 'vehicleParameters': False, 'carControlSP': False}
+    alive = {'modelV2': True, 'modelDataV2SP': True, 'carStateSP': True, 'vehicleParameters': False, 'carControlSP': False}
     logMonoTime = {'modelV2': 123}
 
-  sm = SM(modelV2=model, carStateSP=SimpleNamespace(bsmValid=True, wheelTouchValid=False, wheelTouched=False),
+  sm = SM(modelV2=model, carStateSP=SimpleNamespace(bsmValid=True, wheelTouchValid=False, wheelTouched=False), vehicleParameters=None,
           modelDataV2SP=SimpleNamespace(laneTurnDirection=custom.ModelDataV2SP.TurnDirection.none))
   # available is an unused member in the daemon; enabled_toggle is what is
   # published as mads.available and what the real control path consumes.
@@ -329,6 +331,7 @@ def test_escalation_uses_pause_age_and_hands_off_not_expired_tap():
   cs.steeringTorque = -1.
   assert tick(guard, cs, model, 5)
   normal = custom.OnroadEventSP.EventName.laneChangePaused
+  quiet = custom.OnroadEventSP.EventName.laneChangePausedQuiet
   critical = custom.OnroadEventSP.EventName.laneChangePausedTakeControl
   assert guard.pause_event == normal
   assert tick(guard, cs, model, 400)
@@ -336,10 +339,10 @@ def test_escalation_uses_pause_age_and_hands_off_not_expired_tap():
   cs.steeringTorque = 0.
   cs.steeringPressed = True
   tick(guard, cs, model, 300)
-  assert guard.pause_event == normal
+  assert guard.pause_event == quiet
   cs.steeringPressed = False
   tick(guard, cs, model, 199)
-  assert guard.pause_event == normal
+  assert guard.pause_event == quiet
   tick(guard, cs, model)
   assert guard.pause_event == critical
   am, ev = AlertManager(), EventsSP()
@@ -354,7 +357,7 @@ def test_escalation_uses_pause_age_and_hands_off_not_expired_tap():
   ev.add(guard.pause_event)
   am.add_many(1001, ev.create_alerts([ET.WARNING], []))
   am.process_alerts(1001, set())
-  assert am.current_alert.alert_text_1 == 'Lane change paused'  # No retained four-second siren.
+  assert am.current_alert.alert_text_1 == 'Steering paused: steer manually'  # No retained four-second siren; the quiet form after 5 s.
 
 
 def test_desire_probability_without_our_pulse_never_creates_a_pause():
@@ -419,13 +422,13 @@ def test_light_torque_manual_turn_unwind_never_escalates():
   cs.steeringTorque = .99
   cs.steeringRateDeg = 165.
   assert tick(guard, cs, model, 500)
-  assert guard.pause_event == custom.OnroadEventSP.EventName.laneChangePaused
+  assert guard.pause_event == custom.OnroadEventSP.EventName.laneChangePausedQuiet  # The small persistent form after 5 s.
   # Touch covers pauses in wheel motion; stale/unavailable touch falls back to rate/torque.
   cs.steeringRateDeg = 0.
   assert tick(guard, cs, model, 500, wheel_touch=True)
-  assert guard.pause_event == custom.OnroadEventSP.EventName.laneChangePaused
+  assert guard.pause_event == custom.OnroadEventSP.EventName.laneChangePausedQuiet
   assert tick(guard, cs, model, 199, wheel_touch=False)
-  assert guard.pause_event == custom.OnroadEventSP.EventName.laneChangePaused
+  assert guard.pause_event == custom.OnroadEventSP.EventName.laneChangePausedQuiet
   assert tick(guard, cs, model, wheel_touch=False)
   assert guard.pause_event == custom.OnroadEventSP.EventName.laneChangePausedTakeControl
   # Resting hands must not prevent recovery once override torque and plan settle.

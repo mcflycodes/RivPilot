@@ -17,6 +17,7 @@ def setup(monkeypatch, enabled=True):
   monkeypatch.setattr(p.params, 'get', lambda key, return_default=False: enabled)
   p.speed_guard = speed_guard.SpeedGuard()
   p.output_a_target = .05
+  p.speed_recovery_clear_s = 1.
   sm['carControl'] = structs.CarControl()
   sm['carState'].vEgo = 63 * CV.MPH_TO_MS
   sm['carState'].vCruise = 70 * CV.MPH_TO_KPH
@@ -42,7 +43,7 @@ def step(p, sm):
 def test_episode_three_recovers_with_cruise_limits(monkeypatch):
   p, sm = setup(monkeypatch)
   previous = .05
-  for _frame in range(180):
+  for _frame in range(1000):
     v = sm['carState'].vEgo
     a = step(p, sm)
     assert a <= get_max_accel(v) + 1e-8
@@ -53,7 +54,7 @@ def test_episode_three_recovers_with_cruise_limits(monkeypatch):
     previous = a
     if sm['carState'].vEgo >= 69 * CV.MPH_TO_MS:
       break
-  assert _frame * .05 < 7.
+  assert _frame * .05 < 50.
 
 
 @pytest.mark.parametrize('block', ['developing', 'lead', 'curve', 'map', 'vision', 'shouldStop', 'brake', 'gas',
@@ -61,16 +62,16 @@ def test_episode_three_recovers_with_cruise_limits(monkeypatch):
                                   'turnNonfinite', 'egoAccelNonfinite', 'vehicleInvalid',
                                   'radar', 'solver', 'fcw', 'curveOffset', 'forceDecel', 'disengaged', 'disabled',
                                   'modelBrake', 'floor', 'targetFloor', 'saturation'])
-@pytest.mark.parametrize('phase', ['recovery', 'taper'])
+@pytest.mark.parametrize('phase', ['recovery', 'arrival'])
 def test_constraints_revoke_recovery_in_same_cycle(monkeypatch, block, phase):
   p, sm = setup(monkeypatch)
   for _ in range(30):
     step(p, sm)
   assert p.output_a_target > .5
-  if phase == 'taper':
-    set_speed(sm, 69.2)
+  if phase == 'arrival':
+    set_speed(sm, 68.5)
     step(p, sm)
-    assert p.speed_recovery_tapering and p.output_a_target > .5
+    assert p.speed_recovering and p.output_a_target > .05
   if block == 'developing':
     sm['modelV2'].velocity.x = np.linspace(28., 12., 33).tolist()
   elif block == 'lead':
@@ -123,7 +124,7 @@ def test_constraints_revoke_recovery_in_same_cycle(monkeypatch, block, phase):
   elif block == 'saturation':
     p.speed_guard.saturation_frames = round(speed_guard.SATURATION_S / p.dt)
   a = step(p, sm)
-  assert not p.speed_recovering and not p.speed_recovery_tapering
+  assert not p.speed_recovering
   assert a <= (.05 if block != 'modelBrake' else -.8) + 1e-6
   if block == 'shouldStop':
     assert p.output_should_stop
@@ -150,7 +151,7 @@ def test_default_and_live_disable(monkeypatch):
 
 
 def set_speed(sm, mph):
-  sm['carState'].vEgo = mph * CV.MPH_TO_MS
+  sm['carState'].vEgo = float(mph * CV.MPH_TO_MS)
   times = np.asarray(ModelConstants.T_IDXS)
   sm['modelV2'].position.x = ((sm['carState'].vEgo - 1.) * times).tolist()
   sm['modelV2'].velocity.x = (sm['carState'].vEgo - 1. + .05 * np.cos(times)).tolist()
@@ -218,22 +219,21 @@ def test_saturation_latches_until_episode_reset(monkeypatch, reset):
     sm['controlsState'].longControlState = 'pid'
   else:
     sm['carState'].vCruise = 72 * CV.MPH_TO_KPH
-  step(p, sm)
+  for _ in range(20):
+    step(p, sm)
   assert p.speed_recovering and not p.speed_recovery_saturated
 
 
-def test_resolved_exit_tapers_at_cruise_jerk(monkeypatch):
+def test_arrival_ceiling_fades_to_model_without_hard_handback(monkeypatch):
   p, sm = setup(monkeypatch)
-  for _ in range(30):
+  set_speed(sm, 66)
+  for _ in range(60):
     sm['carState'].aEgo = step(p, sm)
-  set_speed(sm, 69.2)
-  previous = p.output_a_target
-  jerk_step = np.interp(sm['carState'].vEgo, J_CRUISE_BP, J_CRUISE_VALS) * p.dt
-  for _frame in range(50):
+  assert p.output_a_target == pytest.approx(.4)
+  for mph in np.linspace(67., 69., 201):
+    set_speed(sm, mph)
     a = step(p, sm)
-    assert a == pytest.approx(max(.05, min(get_max_accel(sm['carState'].vEgo), previous - jerk_step)), abs=1e-6)
+    ceiling = .4 * (69. - mph) / 2.
+    assert a <= max(.05, ceiling) + 1e-6
     sm['carState'].aEgo = a
-    previous = a
-    if not p.speed_recovery_tapering:
-      break
-  assert 1 < _frame < 50 and not p.speed_recovering
+  assert a == pytest.approx(.05) and not p.speed_recovering

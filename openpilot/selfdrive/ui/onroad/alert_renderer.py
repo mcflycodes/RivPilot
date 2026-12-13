@@ -22,7 +22,7 @@ ALERT_BORDER_RADIUS = 30
 ALERT_FONT_SMALL = 66
 ALERT_FONT_MEDIUM = 74
 ALERT_FONT_BIG = 88
-COMPACT_GUARD_ALERTS = ('speedBelowTarget', 'uncertainStop')
+COMPACT_GUARD_ALERTS = ('speedBelowTarget', 'uncertainStop', 'laneChangePausedQuiet')
 
 ALERT_HEIGHTS = {
   AlertSize.small: 271,

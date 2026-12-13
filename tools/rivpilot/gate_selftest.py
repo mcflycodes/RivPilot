@@ -431,6 +431,16 @@ def revert_lead_parse_layout(tree):
        "      self.parse_mdn('lead', outs, out_shape=(ModelConstants.LEAD_TRAJ_LEN, ModelConstants.LEAD_WIDTH))\n")
 
 
+LANE_CHANGE_OVERRIDE = "openpilot/selfdrive/controls/lib/lane_change_override.py"
+
+
+def reintroduce_pause_age_release(tree):
+  """Let a pause end on its age again: a stale command, unknown blind spots or an unfinished maneuver may
+  outlive any timer, so the fork's tests require a measured release (lane plan or the driver's own path)."""
+  edit(tree, LANE_CHANGE_OVERRIDE, "    if self.off_time >= BLINKER_OFF_TIME and not occupied and (measured or driver_agreed):\n",
+       "    if self.off_time >= BLINKER_OFF_TIME and not occupied and (measured or driver_agreed or self.pause_samples >= 500):  # (fault)\n")
+
+
 def realias_next_states(tree):
   """Make every next_* output a view of its state input again (before comma #39534), so the model writes the next
   state over the state the same run is reading."""
@@ -477,6 +487,18 @@ CASES = [
   ("pytest.exit in the last patch test's teardown", "patches",
    lambda t: abort_in_last_teardown(t, "tools/rivpilot/tests"),
    "interrupted"),
+  ("raw model brake preservation reverted", "patches",
+   lambda t: edit(t, "openpilot/selfdrive/controls/lib/longitudinal_planner.py",
+                  "if raw_model_accel < SPEED_RECOVERY_BRAKE_ACCEL:", "if raw_model_accel < -100.:"),
+   "required patch test failed"),
+  ("recovery clear interval removed", "patches",
+   lambda t: edit(t, "openpilot/selfdrive/controls/lib/longitudinal_planner.py",
+                  "SPEED_RECOVERY_CLEAR_S = 1.0", "SPEED_RECOVERY_CLEAR_S = 0.0"),
+   "required patch test failed"),
+  ("recovery maintenance ceiling reverted", "patches",
+   lambda t: edit(t, "openpilot/selfdrive/controls/lib/longitudinal_planner.py",
+                  "SPEED_RECOVERY_NEAR_ACCEL = 0.4", "SPEED_RECOVERY_NEAR_ACCEL = 1.6"),
+   "required patch test failed"),
   ("lost patch (sla-rivian reverted)", "upstream", revert_sla_rivian, "now passes"),
   ("lost patch fails the patch tests too", "patches", revert_sla_rivian, "required patch test failed"),
   # a patch no upstream test contradicts (qualified map replacement): the upstream gate still passes with it gone,
@@ -484,6 +506,16 @@ CASES = [
   ("lost patch that no upstream test notices", "patches", revert_sla_rearm, "required patch test failed"),
   ("read/stat race back in the bridge", "patches", reintroduce_read_stat_race, "required patch test failed"),
   ("source identity dropped from the hold", "patches", drop_source_from_debounce, "required patch test failed"),
+  ("lane-change pause released on its age (stale command, unknown blind spots)", "patches", reintroduce_pause_age_release,
+   "required patch test failed"),
+  ("published shaping accepted without a presence check (absent field reads as all zeros)", "patches",
+   lambda t: edit(t, LANE_CHANGE_OVERRIDE, "  if not msg._has('laneShaping'):\n    return None\n", "  if False:  # (fault)\n    return None\n"),
+   "required patch test failed"),
+  ("pause release compares the raw command, not controlsd's shaped first target", "patches",
+   lambda t: edit(t, LANE_CHANGE_OVERRIDE,
+                  "      shaped, final, limited = self.first_resume_target(command, model, cs, model_valid, roll)\n",
+                  "      shaped, final, limited = command, command, False  # (fault)\n"),
+   "required patch test failed"),
   ("new assertion failure in a passing upstream test", "upstream",
    lambda t: first_statement(t, MONITORING_TEST, "  def test_fully_aware_driver(self):\n", "    assert False, 'selftest'\n"),
    "NEW FAILURE"),
