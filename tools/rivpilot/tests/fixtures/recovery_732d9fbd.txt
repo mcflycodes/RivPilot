@@ -1,0 +1,85 @@
+def _recover_model_speed(self, sm, reset_state, target, model_accel, curve_offset, mpc_source, previous):
+  """Raise only a nonbraking Autospeed candidate; all other candidates still take the minimum.
+
+  Share SpeedGuard's current-frame explanations, not its alert/allowance timer.
+  Enter beyond 3 mph after continuously clear inputs; fade toward the 1 mph exit.
+  Safety exits revoke this frame, including during arrival or re-admission.
+  """
+  recovering = getattr(self, 'speed_recovering', False)
+  self.speed_recovering = False
+  cs = sm['carState']
+  long_active = not reset_state and self.CP.openpilotLongitudinalControl and sm['selfdriveState'].enabled
+  target_prev = getattr(self, 'speed_recovery_target', None)
+  fresh_target = math.isfinite(target) and target_prev is not None and abs(target - target_prev) > speed_guard.TARGET_INCREASE_V
+  if not long_active or target - cs.vEgo <= speed_guard.RESOLVED_V or fresh_target:
+    self.speed_recovery_saturated = False
+  # A target change is not a veto: retain earned clearance and active recovery.
+  # A lower target immediately reduces the scheduled ceiling (or resolves the
+  # deficit); braking and every other gate below still revoke this frame.
+  if math.isfinite(target):
+    self.speed_recovery_target = target
+  if (self.combined_speed.enabled or not self.model_controls_speed
+      or not getattr(self, 'speed_recovery_enabled', False)):
+    self.speed_recovery_clear_s = 0.
+    return model_accel
+  try:
+    override = bool(sm['carControl'].cruiseControl.override)
+  except KeyError:
+    self.speed_recovery_clear_s = 0.
+    return model_accel  # Missing driver intent cannot authorize recovery.
+  inputs = arbiter_inputs(sm, not reset_state, self.mpc.crash_cnt > 0, self.combined_speed.evidence,
+                         self.model_valid, self.combined_mpc_valid, nonmodel_target=target)
+  turn_limit = limit_accel_in_turns(cs.vEgo, cs.steeringAngleDeg - sm['vehicleParameters'].angleOffsetDeg, self.CP)
+  guard_inputs = speed_guard.GuardInputs(
+    long_active=long_active,
+    v_ego=cs.vEgo, a_ego=cs.aEgo, base_target=target, base_source=TARGET_SOURCE_NAMES.get(self.source, 'unknown'),
+    a_final=model_accel, model_in=True, backing=arb_backing(inputs), combined_active=False,
+    mpc_lead=(mpc_source in (LongitudinalPlanSource.lead0, LongitudinalPlanSource.lead1)
+              and any(getattr(sm['radarState'], name).present for name in ('leadOne', 'leadTwo'))),
+    lead_guard=inputs.lead_reason or closing_lead(sm), lead_stopped_close=inputs.lead_stopped_close,
+    base_is_curve_cap=self.source in CAP_SOURCES, base_is_limit_cap=self.source == TargetSource.speedLimitAssist,
+    curve_offset=curve_offset, turn_accel_limit=turn_limit, hold_stop=self.hold_stop, standstill=cs.standstill,
+    inputs_healthy=(inputs.model_valid and inputs.longitudinal_valid and inputs.plan_valid
+                    and all(service_ok(sm, name) for name in ('carControl', 'carState', 'controlsState', 'selfdriveState', 'vehicleParameters'))),
+    gas_pressed=cs.gasPressed, brake_pressed=cs.brakePressed,
+    override=override, force_decel=sm['controlsState'].forceDecel)
+  reasons = self.speed_guard._reasons(guard_inputs, progress=False)
+  if recovering and speed_guard.Reason.ACTUATOR_SATURATION in reasons:
+    self.speed_recovery_saturated = True
+  # The floors tolerate only float32 serialization roundoff (1 micrometre/s).
+  if (not guard_inputs.long_active
+      or not all(math.isfinite(v) for v in (target, cs.vEgo, cs.aEgo, model_accel, curve_offset, previous, turn_limit, self.a_cruise))
+      or cs.vEgo + 1e-6 < SPEED_RECOVERY_MIN_EGO or target + 1e-6 < SPEED_RECOVERY_MIN_TARGET
+      or inputs.model_should_stop or inputs.model_accel < SPEED_RECOVERY_BRAKE_ACCEL or model_accel < SPEED_RECOVERY_BRAKE_ACCEL
+      or reasons or getattr(self, 'speed_recovery_saturated', False)):
+    self.speed_recovery_clear_s = 0.
+    return model_accel
+  self.speed_recovery_clear_s = min(SPEED_RECOVERY_CLEAR_S, getattr(self, 'speed_recovery_clear_s', 0.) + self.dt)
+  if self.speed_recovery_clear_s + 1e-9 < SPEED_RECOVERY_CLEAR_S:
+    return model_accel
+  deficit = target - cs.vEgo
+  threshold = speed_guard.RESOLVED_V if recovering else SPEED_RECOVERY_DEFICIT
+  if deficit <= threshold:
+    if recovering:
+      self.speed_recovery_clear_s = 0.
+    return model_accel
+  # The observed maintenance excursion spans about 4 mph, including re-entry
+  # at 3 mph. Beyond 8 mph retain the cruise cap and cruise ramp for catch-up.
+  # Smoothstep joins the two regimes without a slope discontinuity.
+  blend = float(np.clip((deficit - SPEED_RECOVERY_NEAR_DEFICIT) /
+                        (SPEED_RECOVERY_FULL_DEFICIT - SPEED_RECOVERY_NEAR_DEFICIT), 0., 1.))
+  blend = blend * blend * (3. - 2. * blend)
+  cruise_cap = get_max_accel(cs.vEgo)
+  cruise_jerk = float(np.interp(cs.vEgo, J_CRUISE_BP, J_CRUISE_VALS))
+  ceiling = SPEED_RECOVERY_NEAR_ACCEL + blend * (cruise_cap - SPEED_RECOVERY_NEAR_ACCEL)
+  jerk = SPEED_RECOVERY_JERK + blend * (cruise_jerk - SPEED_RECOVERY_JERK)
+  # Fade the recovery ceiling across the existing 3-to-1 mph hysteresis band.
+  # It meets zero at the exit, rather than carrying a cruise-sized command into
+  # a hand-back. The model itself is never capped. No shaping survives a veto.
+  fraction = min(1., max(0., (deficit - speed_guard.RESOLVED_V) /
+                            (SPEED_RECOVERY_DEFICIT - speed_guard.RESOLVED_V)))
+  bounded = min(self.a_cruise, get_max_accel(cs.vEgo), turn_limit, ceiling * fraction, previous + jerk * self.dt)
+  self.speed_recovering = bounded > model_accel
+  if recovering and not self.speed_recovering:
+    self.speed_recovery_clear_s = 0.
+  return max(model_accel, bounded)
