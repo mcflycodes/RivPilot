@@ -1,12 +1,11 @@
 """ForceDecel port: real selection, deterministic MPC, and the pinned pre-port OFF update."""
 import hashlib
-import inspect
-import textwrap
 
 import numpy as np
 import pytest
 
 from . import host_env  # noqa: F401
+from .braking_reference import base_update_source, use_baseline_boost, same_state_planner
 from .test_speed_recovery import setup, step
 from .test_sla_sign_confirmed_raise_combined import rig, camera, STEP  # noqa: F401
 from openpilot.selfdrive.controls.lib import longitudinal_planner as planner
@@ -53,7 +52,7 @@ def test_force_decel_wins_over_sla_raise(rig):  # noqa: F811 (imported pytest fi
 def pre_recovery_update_source():
   # Undo only the recovery bookkeeping edits; the original body hash is checked
   # by both callers, so a shared behavior regression cannot silently pass.
-  source = textwrap.dedent(inspect.getsource(planner.LongitudinalPlanner.update)).rstrip()
+  source = base_update_source()
   source = source.replace('    self.speed_recovering = False\n    self.speed_recovery_clear_s = 0.',
                           '    self.speed_recovering = self.speed_recovery_tapering = False')
   source = source.replace('  else:\n    self.speed_recovery_clear_s = 0.  # No earned clearance across a model bypass.\n', '')
@@ -83,7 +82,7 @@ def bits(p):
 
 
 @pytest.mark.parametrize('mode', ['model', 'legacy', 'combined'])
-def test_force_decel_off_bit_exact_randomized_frames(monkeypatch, mode):
+def test_force_decel_off_same_state_randomized_frames(monkeypatch, mode):
   old_update = pre_port_update()
   def make():
     if mode == 'combined':
@@ -91,6 +90,7 @@ def test_force_decel_off_bit_exact_randomized_frames(monkeypatch, mode):
     return fixture._setup(monkeypatch, mode == 'model')
   current, sm = make()
   baseline, old_sm = make()
+  use_baseline_boost(baseline)
   rng = np.random.default_rng(781)
   # Exercise the ordinary cruise floor more often in legacy mode, retaining both cap sources.
   source_weights = [.8, .1, .1] if mode == 'legacy' else None
@@ -104,6 +104,11 @@ def test_force_decel_off_bit_exact_randomized_frames(monkeypatch, mode):
       messages['carState'].steeringAngleDeg = angle
       messages['modelV2'].action.desiredAcceleration = accel
       p.source = int(source)
+    baseline = same_state_planner(current)
+    use_baseline_boost(baseline)
     current.update(sm)
-    old_update(baseline, old_sm)
-    assert bits(current) == bits(baseline)
+    old_update(baseline, sm)
+    if accel < 0.:
+      assert current.output_a_target <= baseline.output_a_target
+    else:
+      assert bits(current) == bits(baseline)

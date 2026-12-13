@@ -24,7 +24,7 @@ def use_params(planner, params):
   planner.combined_speed.read_params()
 
 
-def test_fresh_store_is_bit_identical_to_main_off_reference(monkeypatch, tmp_path):
+def test_fresh_store_matches_pinned_off_reference(monkeypatch, tmp_path):
   params = Params(str(tmp_path))
   assert params.get(PARAM) is None
   assert params.get(PARAM, return_default=True) is False
