@@ -16,7 +16,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_safety impor
 
 VERSION = 4
 MARKER = 'RivPilotDefaultsVersion'
-RIVIAN_DEFAULTS = {'SpeedLimitMode': b'3', 'RivPilotCombinedSpeed': b'1',
+RIVIAN_DEFAULTS = {'RivPilotPersonalitySpeedOffset': b'1', 'SpeedLimitMode': b'3', 'RivPilotCombinedSpeed': b'1',
                    'LegacySpeedControl': b'0', 'SpeedLimitAssistLossChime': b'1'}
 
 

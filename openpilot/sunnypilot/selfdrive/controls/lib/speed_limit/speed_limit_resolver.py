@@ -13,6 +13,7 @@ from openpilot.common.gps import get_gps_location_service
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
+from openpilot.sunnypilot.selfdrive.controls.lib.personality import Personality, SPEED_OFFSET_PERCENT, personality_index
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_ADAPT_ACC
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy, OffsetType
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import LIMIT_MIN_SPEED
@@ -61,6 +62,9 @@ class SpeedLimitResolver:
     self.offset_type = bounded_param(self.params, "SpeedLimitOffsetType", 0, 2, 0)  # device-patch sla-safety
     self.offset_value = bounded_param(self.params, "SpeedLimitValueOffset", -30, 30, 0)  # device-patch sla-safety
 
+    self.personality_offset = self.params.get_bool("RivPilotPersonalitySpeedOffset")
+    self.personality = Personality.standard
+
     self.speed_limit = 0.
     self.speed_limit_last = 0.
     self.speed_limit_final = 0.
@@ -84,6 +88,7 @@ class SpeedLimitResolver:
 
   def update_params(self):
     if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
+      self.personality_offset = self.params.get_bool("RivPilotPersonalitySpeedOffset")
       self.policy = bounded_param(self.params, "SpeedLimitPolicy", 0, 4, 4)  # device-patch sla-safety
       self.is_metric = self.params.get_bool("IsMetric")
       self.offset_type = bounded_param(self.params, "SpeedLimitOffsetType", 0, 2, 0)  # device-patch sla-safety
@@ -95,7 +100,8 @@ class SpeedLimitResolver:
     elif self.offset_type == OffsetType.fixed:
       return float(self.offset_value * (CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS))
     elif self.offset_type == OffsetType.percentage:
-      return float(self.offset_value * 0.01 * (self.speed_limit if speed_limit is None else speed_limit))
+      value = SPEED_OFFSET_PERCENT[personality_index(self.personality)] if getattr(self, "personality_offset", False) else self.offset_value
+      return float(value * 0.01 * (self.speed_limit if speed_limit is None else speed_limit))
     else:
       raise NotImplementedError("Offset not supported")
 
@@ -184,6 +190,9 @@ class SpeedLimitResolver:
   def update(self, v_ego: float, sm: messaging.SubMaster) -> None:
     self.v_ego = v_ego
     self.update_params()
+    if self.personality_offset and self.offset_type == OffsetType.percentage:
+      # Same live message as MPC: no parameter polling delay on distance-button changes.
+      self.personality = sm["selfdriveState"].personality
 
     self.speed_limit, self.distance, self.source = self._resolve_limit_sources(sm)
     self.speed_limit_offset = self._get_speed_limit_offset()

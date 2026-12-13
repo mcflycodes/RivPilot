@@ -16,6 +16,12 @@ RivPilot release notes
 
 ## Unreleased
 
+- Driving profiles now select the percentage speed-limit offset: Aggressive +15%, Standard +8%,
+  Relaxed 0%. Turn off Driving Profile Speed Offset in Speed Limit settings to use the configured
+  offset. Fixed offsets are unchanged. Profile changes retain speed-limit and sign-raise qualification.
+  Far-deficit recovery acceleration authority is 100%, 75%, and 50% respectively; near-target soft
+  hold, braking and vetoes are unchanged.
+
 - Add a driver-path release to the Rivian lane-change pause and gate its siren on motion. Once paused, the
   guard resumed lateral only after ten clean model frames with both lane lines confident, the vehicle centred
   and the driver's hands released; lateral is held off while paused, so the driver had to steer, and a turn
