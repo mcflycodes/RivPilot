@@ -80,8 +80,9 @@ RivPilot Build 8
   last agreement (the camera's natural lapse to "none" does not end it), and drops at once on a limit,
   source or road change, a stale or invalid map, a camera fault, a different camera reading, the distance
   bound, disengagement, Resume, any minus/decel button event, a lowered selection or the setting going off.
-  The comma four's set-speed box keeps the selection as its number, with `SIGN` and the target on the line
-  under it while the agreement holds (display updated in Build 8). `carStateSP.rivianCameraFault`
+  The comma four's set-speed box showed `SIGN` with the adopted limit as its number while the agreement held
+  (from Build 8 it keeps the selection as its number, with `SIGN` and the target on the line under it).
+  Build 6 also showed the limit label `RAISED` while the target was above the selection. `carStateSP.rivianCameraFault`
   distinguishes a camera fault from a lapse, `rivianCameraFaultCount` counts every fault event and `rivianCameraSession`
   identifies the observer, so a fault that came and went between two planner frames, a replacement observer or missing
   producer identity still cancels; the hold distance is the live measured speed times the elapsed time and the raise is
@@ -144,9 +145,7 @@ RivPilot Build 8
 
 ## Build 2 technical notes
 
-### RivPilot release notes
-
-* Updated boot, driving, home, and settings screens to show the RivPilot name.
+- Updated boot, driving, home, and settings screens to show the RivPilot name.
 
 ## Build 1 technical notes
 
