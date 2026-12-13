@@ -1,0 +1,174 @@
+RivPilot Build 8
+================
+* comma four: the set-speed box now always shows the speed you selected. When RivPilot is aiming for a different speed, a line under it shows that speed and why (LIMIT, SIGN, CURVE, MAP or TARGET; HELD when stale). The box also stays up during small alerts.
+* Driving Profile Speed Offset (new, on by default): when Speed Limit Offset Type is Percentage, the offset follows your driving personality: Aggressive +15%, Standard +8%, Relaxed 0%. Fixed or Off offsets are unchanged; turning the setting off restores your saved percentage. The comma four's settings and sunnylink don't show this toggle yet.
+* With Driving Profile Speed Offset on, catch-up acceleration well below target is full in Aggressive, reduced in Standard and gentlest in Relaxed; with it off, every profile gets Aggressive's full catch-up.
+* Speed recovery now eases in near your target: strong catch-up when more than 8 mph below, a gentle push within 4 mph, and a one-second wait after anything interrupts it. Braking still takes over immediately.
+* When the driving model asks to slow, RivPilot no longer softens or ramps in that braking; only requests under 0.02 m/s² keep the old tolerance. This does not make the truck stop for lights or signs the model misses.
+* When RivPilot slows the truck for an unresponsive driver or a soft disable, cruise can now brake at up to 1.2 m/s² instead of 0.5 m/s².
+* When radar shows the car ahead braking harder than the driving model expects, lean on the radar's measurement, now also while stopped, so the truck creeps less toward a stopped car.
+* A paused lane change now clears while you steer: with both turn signals off for 1 s, both blind spots clear and at least 5 m/s (about 11 mph) in Drive, steering resumes once RivPilot's path matches the one you're holding. After 5 s the prompt becomes a small, silent "Steering paused: steer manually". The take-control siren sounds only while moving in Drive.
+* Fix the Cheddar model's lead-output parsing and separate its recurrent input and output buffers.
+* Add an offline drive-report tool.
+* Update the certifi and urllib3 dependencies.
+
+## Build 4: Rivian defaults and camera sign preview
+
+- Initialize validated Rivian longitudinal settings once, offroad: Speed Limit Assist
+  and Combined speed on, Legacy off, loss chime on. Preserve offsets and other settings;
+  preserve every subsequent user change. Non-Rivian vehicles receive only a version marker.
+- Expose Speed Limit Assist Off in both UIs; Combined Off retains ordinary Autospeed
+  when Legacy is off. Legacy stays a separate explicit selection.
+- Show a secondary camera sign with strict checksum, counter and freshness checks.
+  Log an instantaneous shadow cap and map disagreement; camera signs never control speed.
+- See [settings and migration](docs/SPEED_LIMIT_ASSIST.md#build-4-defaults-and-camera-signs).
+
+RivPilot release notes
+=====================
+
+* Updated boot, driving, home, and settings screens to show the RivPilot name.
+
+## Unreleased
+
+- Driving profiles now select the percentage speed-limit offset: Aggressive +15%, Standard +8%,
+  Relaxed 0%. Turn off Driving Profile Speed Offset in Speed Limit settings to use the configured
+  offset. Fixed offsets are unchanged. Profile changes retain speed-limit and sign-raise qualification.
+  Rapid profile changes restart qualification without a false data-loss alert. With the setting
+  on, far-deficit recovery headroom above the near ceiling is 100%, 75%, and 50% respectively;
+  off restores unscaled recovery. Near-target soft hold, braking and vetoes are unchanged.
+- Do not add personality acceleration bias to a negative model action. After all adjustments,
+  cap retained model braking and Combined's continuous model ceiling at the raw request only
+  below -0.02 m/s². This removes entry easing for stronger raw brakes, including the former
+  Autospeed 1 m/s³ switch-on ramp and Combined 8 m/s³ entry ramp; cruise/MPC minima still apply.
+  Preserve recovery bookkeeping and the existing dither tolerance: in [-0.02, 0), no new
+  final cap overrides recovery or the existing easing logic. The braking request that may be weakened in that band is at
+  most 0.02 m/s²; recovery may still add positive acceleration under its existing ceilings.
+  This does not supply a stop forecast the driving model missed.
+
+- Add a driver-path release to the Rivian lane-change pause and gate its siren on motion. Once paused, the
+  guard resumed lateral only after ten clean model frames with both lane lines confident, the vehicle centred
+  and the driver's hands released; lateral is held off while paused, so the driver had to steer, and a turn
+  lane, an unmarked road or a stop never satisfied the geometry. A lane change the helper cancelled during a
+  slow-down for a turn, paused by the driver's opposing torque under the held lamp, stayed paused for the rest
+  of the drive, and its hands-off siren later fired while the truck sat stopped in Drive. A pause now also
+  ends when, over ten fresh model publications with both lamps off, fresh BSM, both blind spots clear, the
+  maneuver over, a valid speed of at least 5 m/s in Drive, the command controlsd would resume with matches the
+  curvature of the driver's own steering within 0.3 m/s² (bounded agreement on a valid estimator, not proof
+  the command is current); hands may stay on the wheel. The compared target is the one controlsd would steer
+  to on the first resumed frame, shaped by the same lane-centering and off-track code it runs on the settings
+  it publishes for its next update (new `carControlSP.laneShaping`) and clipped from the history it carries, so the
+  release hands over to an ordinary fresh engagement with every limit intact. There is no release on age, at
+  a stop, on a gear change or on an engagement edge. The take-control siren needs its two hands-off
+  seconds while enabled and moving in Drive with a valid speed of at least 2.5 m/s; a stop, creep, Park,
+  Neutral, Reverse, an invalid speed or MADS off resets it and drops the retained critical alert at once.
+  After 5 s the orange prompt becomes a small persistent indication without a sound. The measured recovery
+  path, the lamps-off debounce and the no-resume-into-an-occupied-lane rule are unchanged. See
+  `docs/LANE_CHANGE.md` "Driver-path release".
+- Soften Autospeed recovery near the target: retain full catch-up authority beyond an 8 mph deficit,
+  blend to a 0.4 m/s² maintenance ceiling and 0.2 m/s³ upward ramp at 4 mph, then fade the ceiling
+  to zero at the existing 1 mph exit. Require one continuously clear second after revocation;
+  braking and every hazard/driver gate still revoke recovery immediately. The 25/40 mph floors,
+  default setting and recovery-disabled behavior are unchanged.
+
+- Parse the driving model's lead head by its explicit layout (sunnypilot #2168). Cheddar emits one
+  144-float vector, the three lead selections' means and then their log-stds; inferring the layout from
+  its size split it into three hypotheses, so `leadsV3[0]` carried `exp(2 s means)` as its stds
+  (saturating at 59874 m on most lead frames), `leadsV3[1]` the 4 s prediction and `leadsV3[2]` log-stds.
+  radard's vision-radar matching, which weights by those stds, had degraded to the lateral term.
+- Keep a native model's recurrent state inputs and `next_*` outputs in separate buffers and swap them after
+  each run's output sync (comma openpilot #39534), instead of letting the model write its next state over
+  the state it is reading. The same change is applied to the stock `modeld`.
+
+- Add **sign-confirmed raise** (`SpeedLimitSignConfirmedRaise`), **default OFF**. When on, an exact agreement
+  between the qualified map limit and a fresh camera sign makes the limit plus offset (under the vehicle
+  ceiling) the effective set speed in both directions, so the Assist target may exceed the selected cruise
+  speed; the agreement is held while the same map limit stays qualified on the same road, the camera does
+  not fault or read a different value, no driver action arrives and at most 8 km has been driven since the
+  last agreement (the camera's natural lapse to "none" does not end it), and drops at once on a limit,
+  source or road change, a stale or invalid map, a camera fault, a different camera reading, the distance
+  bound, disengagement, Resume, any minus/decel button event, a lowered selection or the setting going off.
+  The comma four's set-speed box keeps the selection as its number, with `SIGN` and the target on the line
+  under it while the agreement holds. `carStateSP.rivianCameraFault`
+  distinguishes a camera fault from a lapse, `rivianCameraFaultCount` counts every fault event and `rivianCameraSession`
+  identifies the observer, so a fault that came and went between two planner frames, a replacement observer or missing
+  producer identity still cancels; the hold distance is the live measured speed times the elapsed time and the raise is
+  neither acquired nor kept without a live, valid, fresh carState or across an unaccounted gap; a contained failure keeps
+  every inhibition, and re-arm evidence is validated before it counts. The camera alone never changes the target, and the
+  raise is the same with the combined-speed setting off or on. Toggle in both device UIs and sunnylink. Off is
+  exactly the build-4 behaviour. See `docs/SPEED_LIMIT_ASSIST.md` "Build 6: sign-confirmed raise".
+- Fix the camera observer's counter check: the truck's `ACM_tsrCmd` counter wraps 14 to 0 (measured on archived
+  drives), so every wrap counted as a counter failure and invalidated the reading for one message.
+- Show Speed Limit Assist adjustment and confirmation prompts without a chime. These prompts and the data-loss
+  banner yield to higher-priority driving warnings. The data-loss sound still follows the loss-chime setting.
+- Publish the final acceleration candidates, winner, validity and authority every planner frame.
+  An unexplained deficit over 3 mph for over 5 s raises a persistent speed-below-target alert,
+  with one chime delivered per episode after alert selection. Recovery requires fresh positive
+  clearance and a healthy nonbraking forecast; no braking admission or retention is weakened.
+  Curve braking survives model handback, and uncertain stops are visible in Autospeed too.
+  See `docs/COMBINED_SPEED.md` "No silent slowdown".
+- Keep the driver's own set speed as the comma four's set-speed number. While openpilot longitudinal
+  control is actually active (not preEnabled, and gone on the first car-state frame with ACC off), when the planner's
+  effective target is at least 1 mph away (a Speed Limit Assist, curve, map or held cap, or a sign
+  raise), a compact yellow line under it shows that target and why: `LIMIT 38`, `LIMIT 29 HELD`,
+  `SIGN 52`, `CURVE 41`, `MAP 35` or `TARGET 44`. `LIMIT` and `SIGN` need a qualified Assist limit
+  behind that very target; a set-speed press shows nothing until the planner has caught up. The box
+  now stays up under small alerts (Speed Limit Assist prompts, speed below target, uncertain stop), as
+  a small column in the bottom left that keeps clear of the torque bar at full torque; mid and full
+  alerts take it off at once. Display only: no control, planner, event or sound change.
+- Show the promoted build number (`Build N`) on the comma four home screen and in Settings >
+  Software on the `rivpilot` channel, with the version string and short commit kept below it in
+  smaller text. Numbers come from an append-only release record written with each promotion;
+  promoted releases are titled `RivPilot Build N`. Display only: the version string and tag names
+  are unchanged, and staging candidates, source checkouts and earlier releases show the previous
+  display. See `docs/RELEASING.md`.
+
+- Add experimental combined speed control (`RivPilotCombinedSpeed`), **default OFF**.
+  Enable deliberately while parked after supervised on-road validation. Missing, unreadable
+  or corrupt parameters leave it OFF; existing explicit choices are preserved. When enabled
+  with Legacy off, cruise/SLA and lead MPC remain candidates, and the model may slow for
+  stops. Map absence never vetoes a stop; confident motorways filter new ambiguous slowing.
+  Mapped signs require a driver release; lights and unmapped stops require confirmed go or
+  a driver release. No road validation is claimed; driver attention is required at every
+  intersection. See `docs/COMBINED_SPEED.md` for the reset, holds and map limitations.
+- Combined speed predictability fixes from the closed-loop audit (ON only; OFF is pinned bit for
+  bit to the upstream planner): a crawl at or below 1.5 m/s is no longer a forced stop, the stop
+  hold engages once actually stopped (an unreleased mapped stop sign still ahead is held at any
+  crawl speed, and the driver's release of it is remembered); a far car holding the set speed no
+  longer keeps the model's lower preference (one below the set speed still does, and cruise never
+  accelerates towards a closing car while the model's firm slowdown is being confirmed); a
+  slowdown admitted while cruise accelerates reaches coasting at 8 m/s³ before easing in at
+  1 m/s³; a '+' or resume press the model does not accept lapses after 2 s instead of departing
+  later on a stale release (a press on the lapsing frame is a new release); a press during invalid
+  inputs is kept until they are valid; switching the setting off mid-drive returns the model at
+  any speed with the acceleration ramp kept across the switch.
+
+- Record isolated, nonacting C8 Assist decisions in every mode, with versioned freshness,
+  hold, loss-cap, driver-intent and fault telemetry for Warning-mode drive evaluation.
+  After a real or shadow C8 fault, mark the shadow invalid until healthy disengagement
+  rebuilds its history, then wait for qualified map authority before marking it valid;
+  log the desynchronization reason without changing control targets.
+
+- Preserve SLA overrides during engagement and pending-limit holds, including Rivian wheel
+  actions at set-speed bounds and stalk set changes while cruising; only a new post-action limit can re-arm.
+- Treat engaging taps, Resume engagement and disengaged selection drift as engagement,
+  not manual overrides. Rate-limit repeated fault tracebacks and publish the effective SLA loss target.
+- Restrict automatic SLA following to tested Rivian PCM-long configurations, clamp targets
+  to car/model ceilings, sanitize runtime inputs/settings, and contain planner/bridge failures.
+- Ignore invalid or expired map envelopes during source selection, and assert override
+  persistence and source validity in the independent acceptance oracle.
+- Keep Speed Limit Assist at the lower of the driver selection and last applied target
+  after map-data loss; preserve manual overrides, disengagement resets and forced slowdowns.
+
+- Require successful GitHub CI on the exact main commit before building a staging candidate.
+  Staging validation does not publish a device release.
+
+## Initial public release — unreleased
+
+- Establish RivPilot identity, licensing acknowledgments, safety documentation and reporting policies.
+- Enable Rivian Speed Limit Assist with configurable offsets, fresh-limit safeguards,
+  automatic limit changes in both directions and manual set-speed priority.
+- Include local drive archive, offline OSM control-point lookup and detector benchmark tools.
+- Add source CI and security analysis, candidate prebuilt generation, reviewed promotion and rollback.
+
+No public release or hosted build is claimed by this entry. The drive scorecard, automatic
+speed arbitration and map-aware stop policy remain planned.
