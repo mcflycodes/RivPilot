@@ -10,7 +10,6 @@
 - See [settings and migration](docs/SPEED_LIMIT_ASSIST.md#build-4-defaults-and-camera-signs).
 
 RivPilot release notes
-=====================
 
 * Updated boot, driving, home, and settings screens to show the RivPilot name.
 
@@ -25,6 +24,25 @@ RivPilot release notes
   most 0.02 m/s²; recovery may still add positive acceleration under its existing ceilings.
   This does not supply a stop forecast the driving model missed.
 
+- Add a driver-path release to the Rivian lane-change pause and gate its siren on motion. Once paused, the
+  guard resumed lateral only after ten clean model frames with both lane lines confident, the vehicle centred
+  and the driver's hands released; lateral is held off while paused, so the driver had to steer, and a turn
+  lane, an unmarked road or a stop never satisfied the geometry. A lane change the helper cancelled during a
+  slow-down for a turn, paused by the driver's opposing torque under the held lamp, stayed paused for the rest
+  of the drive, and its hands-off siren later fired while the truck sat stopped in Drive. A pause now also
+  ends when, over ten fresh model publications with both lamps off, fresh BSM, both blind spots clear, the
+  maneuver over, a valid speed of at least 5 m/s in Drive, the command controlsd would resume with matches the
+  curvature of the driver's own steering within 0.3 m/s² (bounded agreement on a valid estimator, not proof
+  the command is current); hands may stay on the wheel. The compared target is the one controlsd would steer
+  to on the first resumed frame, shaped by the same lane-centering and off-track code it runs on the settings
+  it publishes for its next update (new `carControlSP.laneShaping`) and clipped from the history it carries, so the
+  release hands over to an ordinary fresh engagement with every limit intact. There is no release on age, at
+  a stop, on a gear change or on an engagement edge. The take-control siren needs its two hands-off
+  seconds while enabled and moving in Drive with a valid speed of at least 2.5 m/s; a stop, creep, Park,
+  Neutral, Reverse, an invalid speed or MADS off resets it and drops the retained critical alert at once.
+  After 5 s the orange prompt becomes a small persistent indication without a sound. The measured recovery
+  path, the lamps-off debounce and the no-resume-into-an-occupied-lane rule are unchanged. See
+  `docs/LANE_CHANGE.md` "Driver-path release".
 - Soften Autospeed recovery near the target: retain full catch-up authority beyond an 8 mph deficit,
   blend to a 0.4 m/s² maintenance ceiling and 0.2 m/s³ upward ramp at 4 mph, then fade the ceiling
   to zero at the existing 1 mph exit. Require one continuously clear second after revocation;

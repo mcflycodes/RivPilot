@@ -16,7 +16,9 @@ from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import BlinkerPauseLateral
+from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import LaneCenteringController
+from openpilot.sunnypilot.selfdrive.controls.lib.lateral_target import shaped_target
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_v0 import LatControlTorque as LatControlTorqueV0
 from openpilot.sunnypilot.selfdrive.controls.lib.rivian_offtrack import RivianOfftrack
 
@@ -61,6 +63,14 @@ class ControlsExt(ModelStateBase):
         self.lat_delay = get_lat_delay(self.params, sm["lateralDelay"].lateralDelay)
 
       self._param_update_time = time.monotonic()
+
+  def lateral_target(self, command: float, model_v2, CS, lat_active: bool, model_valid: bool,
+                     prev_curvature: float, roll: float) -> tuple[float, bool]:
+    """Everything controlsd applies between selecting the command and steering to it: lane centering,
+    off-track compensation and the curvature limits. An exact move of the controlsd lines, so the
+    Rivian lane-change guard can evaluate the first resumed target with shaped_target, the same code."""
+    target = shaped_target(command, self.lane_centering, self.rivian_offtrack, model_v2, CS, lat_active, model_valid)
+    return clip_curvature(CS.vEgo, prev_curvature, target, roll)
 
   def get_lat_active(self, sm: messaging.SubMaster) -> bool:
     if self.CP.brand == 'rivian' and sm['selfdriveStateSP'].laneChangePaused:
@@ -121,7 +131,23 @@ class ControlsExt(ModelStateBase):
     CC_SP.laneCentering.singleLine = bool(self.lane_centering.single_line)
     CC_SP.laneCentering.lineSide = int(self.lane_centering.line_side)
 
+    self.publish_shaping(CC_SP.laneShaping)
     return CC_SP
+
+  def publish_shaping(self, shaping) -> None:
+    """The lane-centering and off-track settings in force for the next control update, as the controllers hold
+    them after their own get_params parsing and clipping: controlsd refreshes params after state_control and
+    publishes after that, so a resumed frame previewed from these is the frame controlsd produces next."""
+    lc = self.lane_centering
+    shaping.centeringEnabled = bool(lc.enabled)
+    shaping.offset = float(lc.offset)
+    shaping.e2eAuthority = float(lc.e2e_authority)
+    shaping.gain = float(lc.gain)
+    shaping.deadband = float(lc.deadband)
+    shaping.singleLine = bool(lc.single_line_enabled)
+    shaping.edgeLineDistance = float(lc.edge_line_distance)
+    shaping.laneLineDistance = float(lc.lane_line_distance)
+    shaping.offtrackGain = float(self.rivian_offtrack.gain)
 
   @staticmethod
   def publish_ext(CC_SP: custom.CarControlSP, sm: messaging.SubMaster, pm: messaging.PubMaster) -> None:

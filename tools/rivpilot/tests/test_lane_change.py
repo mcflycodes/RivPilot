@@ -7,6 +7,7 @@ from unittest import TestCase, mock
 
 from . import host_env
 from openpilot.cereal import log
+from opendbc.car.structs import car
 from openpilot.common.constants import CV
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.sunnypilot.selfdrive.controls.lib import auto_lane_change, lane_turn_desire
@@ -30,7 +31,8 @@ def helper(mode=0, brand='rivian', cls=DesireHelper):
 def state(side='left', torque=0., speed=27.):
   return SimpleNamespace(vEgo=speed, leftBlinker=side == 'left', rightBlinker=side == 'right',
                          steeringTorque=torque, canValid=True, steeringPressed=abs(torque) > 1., steeringAngleDeg=0., steeringRateDeg=0.,
-                         leftBlindspot=False, rightBlindspot=False, brakePressed=False)
+                         leftBlindspot=False, rightBlindspot=False, brakePressed=False, standstill=False,
+                         gearShifter=car.CarState.GearShifter.drive)
 
 
 def step(dh, cs, frames=1, active=True, prob=1., edge=False, bsm_valid=True):
