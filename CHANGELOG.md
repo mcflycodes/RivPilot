@@ -16,10 +16,14 @@ RivPilot release notes
 
 ## Unreleased
 
-- Preserve every negative raw model acceleration after curve adjustment, personality boost,
-  transition easing and speed recovery, before the minimum with cruise/MPC. Positive raw
-  actions retain their existing boost behavior. This prevents weak model braking from being
-  reduced by acceleration bias; it cannot supply a stop request the model did not forecast.
+- Do not add personality acceleration bias to a negative model action. After all adjustments,
+  cap retained model braking and Combined's continuous model ceiling at the raw request only
+  below -0.02 m/s². This removes entry easing for stronger raw brakes, including the former
+  Autospeed 1 m/s³ switch-on ramp and Combined 8 m/s³ entry ramp; cruise/MPC minima still apply.
+  Preserve recovery bookkeeping and the existing dither tolerance: in [-0.02, 0), no new
+  final cap overrides recovery or the existing easing logic. The braking request that may be weakened in that band is at
+  most 0.02 m/s²; recovery may still add positive acceleration under its existing ceilings.
+  This does not supply a stop forecast the driving model missed.
 
 - Soften Autospeed recovery near the target: retain full catch-up authority beyond an 8 mph deficit,
   blend to a 0.4 m/s² maintenance ceiling and 0.2 m/s³ upward ramp at 4 mph, then fade the ceiling

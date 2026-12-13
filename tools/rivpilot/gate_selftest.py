@@ -479,7 +479,7 @@ CASES = [
    "interrupted"),
   ("raw model brake preservation reverted", "patches",
    lambda t: edit(t, "openpilot/selfdrive/controls/lib/longitudinal_planner.py",
-                  "if raw_model_accel < 0.:", "if raw_model_accel < -100.:"),
+                  "if raw_model_accel < SPEED_RECOVERY_BRAKE_ACCEL:", "if raw_model_accel < -100.:"),
    "required patch test failed"),
   ("recovery clear interval removed", "patches",
    lambda t: edit(t, "openpilot/selfdrive/controls/lib/longitudinal_planner.py",

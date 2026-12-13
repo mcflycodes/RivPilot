@@ -8,9 +8,11 @@ solver result and the unrelated sunnypilot controllers are seams; the planner up
 
 RivPilot's combined speed setting (off by default on the device, off in the upstream tests above) is covered at the end:
 with it on the arbiter decides every frame; with it off the planner must behave exactly as upstream
-(`test_setting_off_is_the_upstream_planner`).
+(`test_setting_off_matches_pinned_preservation_reference`, with the deliberate braking change).
 """
 import sys
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -300,12 +302,17 @@ def test_switching_off_eases_out_of_the_model_braking(monkeypatch):
   assert out[-1][1] == Source.cruise
 
 
-def test_switching_on_preserves_raw_model_braking(monkeypatch):
-  planner, sm = _setup(monkeypatch, False, raw=-1.0, cruise=0.5, lead=1.0)
+@pytest.mark.parametrize('raw', [-1., -.003])
+def test_switching_on_respects_brake_threshold(monkeypatch, raw):
+  planner, sm = _setup(monkeypatch, False, raw=raw, cruise=0.5, lead=1.0)
   assert _switch(planner, sm, True) == pytest.approx(0.5, abs=1e-6)
   out = _run(planner, sm, 60)
-  # Raw braking now overrides entry comfort easing on its first frame.
-  assert all(a == pytest.approx(-1.0) for a, _ in out)
+  accels = [0.5] + [a for a, _ in out]
+  steps = [b - a for a, b in zip(accels, accels[1:], strict=False)]
+  assert min(steps) == pytest.approx(raw - .5 if raw < -.02 else -STEP)
+  if raw >= -.02:
+    assert all(s >= -STEP - 1e-9 for s in steps)
+  assert accels[-1] == pytest.approx(raw)
   assert not planner.model_switch_blending
   assert out[-1][1] == Source.e2e
 
@@ -505,8 +512,8 @@ def test_setting_on_cruise_holds_the_speed_until_the_model_has_a_reason(monkeypa
   assert out[-1] == (pytest.approx(-1.0), Source.e2e)
 
 
-def test_hard_braking_cancels_the_easing_on_that_frame(monkeypatch):
-  # Both the first soft stop and a subsequent hard brake preserve raw braking.
+def test_strong_model_brakes_take_effect_without_entry_easing(monkeypatch):
+  # Both strong raw brakes must take effect without entry easing.
   planner, sm = _setup_combined(monkeypatch, raw=1.)
   _plan(sm, 25., 270.)
   sm['selfdriveState'].personality = 'standard'
@@ -515,7 +522,7 @@ def test_hard_braking_cancels_the_easing_on_that_frame(monkeypatch):
   sm['modelV2'].action.shouldStop = True
   _run(planner, sm, 1)
   assert planner.model_controls_speed and not planner.model_switch_blending
-  assert planner.output_a_target <= sm['modelV2'].action.desiredAcceleration
+  assert planner.output_a_target == pytest.approx(-1.8, abs=1e-6)
   sm['modelV2'].action.desiredAcceleration = -3.0
   _run(planner, sm, 1)
   assert planner.output_a_target == pytest.approx(-3.0, abs=1e-6)
@@ -682,11 +689,12 @@ def _scenario():
   return steps
 
 
-def test_setting_off_is_the_upstream_planner(monkeypatch):
+def test_setting_off_matches_pinned_preservation_reference(monkeypatch):
   # B7: with RivPilot's setting off the planner switches exactly as upstream does, whatever the arbiter would say
   planner, sm = _setup(monkeypatch, True, raw=-1.0)
   planner.params.combined = False
   reference = UpstreamSwitching()
+  expected_rows = iter(json.loads(Path(__file__).with_name('model_controls_speed_off_reference.json').read_text())['rows'])
   for on, v_ego, engaged, raw in _scenario():
     planner.params.model_controls_speed = on
     sm['carState'].vEgo = v_ego
@@ -695,12 +703,12 @@ def test_setting_off_is_the_upstream_planner(monkeypatch):
     planner.update(sm)
     reference.step(on, v_ego, reset_state=not engaged)
     assert planner.model_controls_speed is reference.model_controls_speed, (reference.frame, on, v_ego, engaged)
-    # Authority still follows upstream. The historical acceleration fixture
-    # delayed raw braking during entry, which the preservation rule forbids.
-    if planner.model_controls_speed:
-      assert planner.output_a_target <= sm['modelV2'].action.desiredAcceleration
-    assert planner.output_a_target <= min(c.accel for c in planner.final_limiter.candidates)
-    assert not planner.output_should_stop
+    authority, blending, accel, stop, source = next(expected_rows)
+    assert planner.model_controls_speed == authority
+    assert bool(planner.model_switch_blending) == blending
+    assert planner.output_a_target == pytest.approx(accel, abs=1e-12)
+    assert planner.output_should_stop == stop
+    assert int(planner.mpc.source) == source
     assert not planner.combined_active and not planner.hold_stop
     assert not planner.combined_speed.output.asking
 

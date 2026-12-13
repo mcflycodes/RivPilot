@@ -112,8 +112,6 @@ class Rig:
     mpc_a = float(get_accel_from_plan(self.p.v_desired_trajectory, self.p.a_desired_trajectory, CONTROL_N_T_IDX, action_t=.4))
     curve_offset = curve.update(self.sm['modelV2'], self.sm['vehicleParameters'].roll)
     stock_model = self.shadow_boost.update(self.sm, self.sm['modelV2'].action.desiredAcceleration + curve_offset, curve_offset)
-    if self.sm['modelV2'].action.desiredAcceleration < 0.:
-      stock_model = min(self.sm['modelV2'].action.desiredAcceleration, stock_model)
     stock_cruise = get_cruise_accel(self.sm['carState'].vCruise / 3.6, self.sm['carState'].vEgo,
                                    previous_cruise, previous_output, DT, ACCEL_MAX, A_CRUISE_MIN)
     stock_bound = float(np.clip(min(stock_model, stock_cruise, mpc_a), ACCEL_MIN, ACCEL_MAX))
@@ -513,8 +511,8 @@ def test_native_noisy_settling():
   assert not stats['ON']['fcw']
 
 
-def test_native_admission_ramp_starts_from_coasting():
-  # Raw braking overrides entry comfort immediately on admission.
+def test_native_strong_brake_is_immediate_on_admission():
+  # Braking beyond the dither band overrides entry easing on admission.
   # Surface road, no map control, no stop in the plan.
   with pytest.MonkeyPatch.context() as patch:
     r = Rig(patch, True, speed=25.)
@@ -531,11 +529,10 @@ def test_native_admission_ramp_starts_from_coasting():
   admitted = next(i for i, row in enumerate(rows) if row['model'])
   assert 40 <= admitted <= 40 + 3
   pre = rows[admitted - 1]['a']
-  # The same-frame OFF ceiling now preserves raw braking too.
+  # Include the pre-admission frame; the only jerk exception is the same-frame OFF candidate.
   assert rows[admitted]['a'] <= max(0., pre - planner.COMBINED_STOP_JERK * DT) + 1e-6
   reached = next(i for i, row in enumerate(rows) if row['a'] <= -1.2 + .02)
   assert reached == admitted
-  assert rows[admitted]['a'] <= -1.2
   for before, after in zip(rows[admitted - 1:reached], rows[admitted:reached + 1], strict=False):
     limit = planner.COMBINED_STOP_JERK
     assert after['a'] >= min(before['a'] - limit * DT, after['off_model'], after['mpc_a']) - 1e-6

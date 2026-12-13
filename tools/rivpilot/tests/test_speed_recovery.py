@@ -194,9 +194,7 @@ def test_dither_does_not_drop_recovery_below_entry_threshold(monkeypatch):
   for frame in range(100):
     sm['modelV2'].action.desiredAcceleration = -.003 if frame % 2 else .003
     sm['carState'].aEgo = step(p, sm)
-    if frame % 2:
-      assert not p.speed_recovering
-      assert p.output_a_target <= sm['modelV2'].action.desiredAcceleration
+    assert p.speed_recovering
 
 
 @pytest.mark.parametrize('reset', ['resolved', 'disengage', 'target'])

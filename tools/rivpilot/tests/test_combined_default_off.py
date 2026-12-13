@@ -1,4 +1,5 @@
 """Explicit opt-in and exact planner-output parity for a fresh parameter store."""
+import json
 import struct
 from pathlib import Path
 
@@ -23,26 +24,20 @@ def use_params(planner, params):
   planner.combined_speed.read_params()
 
 
-def test_fresh_store_is_bit_identical_to_main_off_reference(monkeypatch, tmp_path):
+def test_fresh_store_matches_pinned_off_reference(monkeypatch, tmp_path):
   params = Params(str(tmp_path))
   assert params.get(PARAM) is None
   assert params.get(PARAM, return_default=True) is False
   planner, sm = fixture._setup(monkeypatch, True, raw=-1.)
   use_params(planner, params)
-  reference, old_sm = fixture._setup(monkeypatch, True, raw=-1.)
-  reference.params.combined = False
-  for on, speed, engaged, accel in fixture._scenario():
+  reference = json.loads(Path(fixture.__file__).with_name('model_controls_speed_off_reference.json').read_text())['rows']
+  for (on, speed, engaged, accel), expected in zip(fixture._scenario(), reference, strict=True):
     params.put_bool('LegacySpeedControl', not on)
     sm['carState'].vEgo = speed
     sm['controlsState'].longControlState = 'pid' if engaged else 'off'
     sm['modelV2'].action.desiredAcceleration = accel
     planner.update(sm)
-    reference.params.model_controls_speed = on
-    old_sm['carState'].vEgo = speed
-    old_sm['controlsState'].longControlState = 'pid' if engaged else 'off'
-    old_sm['modelV2'].action.desiredAcceleration = accel
-    reference.update(old_sm)
-    assert output_bits(planner) == output_bits(reference)
+    assert output_bits(planner) == struct.pack('<??d?i', *expected)
     assert not planner.combined_active and not planner.hold_stop
   assert params.get(PARAM) is None  # merely reading never opts the user in
 

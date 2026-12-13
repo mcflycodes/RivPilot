@@ -87,7 +87,7 @@ def brake_entry(monkeypatch, combined, brake, strict=False, far_lead=False):
 
 
 @pytest.mark.parametrize('brake', [-.2, -.6, -1.2])
-def test_transient_brake_entry_uses_ramp_with_off_ceiling(monkeypatch, brake):
+def test_strong_brake_entry_preserves_raw_with_off_ceiling(monkeypatch, brake):
   on = brake_entry(monkeypatch, True, brake, far_lead=True)
   off = brake_entry(monkeypatch, False, brake, far_lead=True)
   for i in range(1, 10):

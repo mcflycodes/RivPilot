@@ -109,19 +109,14 @@ def test_native_planner_holds_the_production_mpc(drive):
     replay.close()
 
 
-@pytest.mark.parametrize('raw', [-.003, 0., .003])
-def test_native_clear_road_speed_recovery(raw):
+def test_native_clear_road_speed_recovery():
   # Explicit ON fixture: the historical drive remains OFF for reproduction tests.
   events = fx.synthetic_drive(fx.Script(duration_s=20., engage_s=.5, set_mph=70., v0=63 * MPH,
-                                       lead=False, quiet_decel=raw, quiet_decel_s=20., limit_from_s=100.,
+                                       lead=False, quiet_decel=-.003, quiet_decel_s=20., limit_from_s=100.,
                                        params={"RivPilotSpeedRecovery": "1", "LongitudinalPersonality": "0"}))
-  metrics, rows = _run(events, f"clear-road-recovery-{raw}", mode="closed")
+  metrics, rows = _run(events, "clear-road-recovery", mode="closed")
   assert metrics["run"]["settings"]["RivPilotSpeedRecovery"] == "True"
   active = [r for r in rows if r["long_active"] == "True"]
-  if raw < 0.:
-    assert all(float(r["a_target"]) <= float(r["a_model_raw"]) for r in active)
-    assert not any(r["guard_recovering_ramp"] == "True" for r in active)
-    return
   assert any(r["guard_recovering_ramp"] == "True" for r in active)
   # Scheduled maintenance approaches the 1 mph band gently rather than charging
   # through it in seven seconds. Require progress and a quiet settled tail.

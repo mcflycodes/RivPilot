@@ -440,15 +440,16 @@ def i25_run(monkeypatch, combined=True, evidence=arb.MapEvidence.UNKNOWN, second
   return rows
 
 
-def test_i25_unknown_braking_matches_immutable_main_baseline(monkeypatch):
+def test_i25_unknown_braking_matches_preservation_reference(monkeypatch):
   baseline = json.loads((Path(__file__).parent / 'fixtures/speed_guard_main_baseline.json').read_text())
-  assert baseline['revision'] == '7b736189099c68f1f952817018cb26877c117e50'
+  assert baseline['revision'] == 'cc791d7044cf1423b0ae5c8599fd6b71a92c9ec8'
+  assert baseline['policy'] == 'braking-preservation-v2'
   rows = i25_run(monkeypatch)
   assert len(rows) == baseline['frames']
   assert sum(row['model'] for row in rows) == baseline['model_frames']
-  assert rows[-1]['mph'] <= baseline['last']['mph']  # raw braking is no longer eased away
-  assert rows[-1]['a'] <= baseline['last']['a'] + 1e-8
-  assert rows[-1]['alert']  # braking matches immutable main; silent slowing does not
+  assert rows[-1]['mph'] == pytest.approx(baseline['last']['mph'], abs=1e-8)
+  assert rows[-1]['a'] == pytest.approx(baseline['last']['a'], abs=1e-8)
+  assert rows[-1]['alert']  # the updated braking reference still announces the deficit
 
 
 def test_i25_unknown_clearance_preserves_braking_and_announces_deficit(monkeypatch):
@@ -475,7 +476,7 @@ def test_i25_decay_in_autospeed_is_announced_once_and_persistently(monkeypatch):
   assert sg.DEFICIT_S <= first['t'] <= sg.DEFICIT_S + .2
   assert all(row['alert'] for row in rows if row['t'] >= first['t'])
   assert sum(row['chime'] for row in rows) == round(sg.CHIME_S / DT)
-  assert rows[-1]['mph'] < 50.  # the decay itself is unchanged: OFF behaviour is pinned elsewhere bit for bit
+  assert rows[-1]['mph'] < 50.  # the slowdown remains visible; the revised OFF behavior is pinned separately
 
 
 def test_autospeed_guard_does_not_change_the_acceleration(monkeypatch):

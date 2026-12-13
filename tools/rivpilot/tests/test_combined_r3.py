@@ -144,12 +144,13 @@ def test_full_horizon_coverage_controls_planner(monkeypatch, tmp_path, covered_t
       assert p.output_a_target >= 0. and p.combined_speed.output.suppressed
 
 
-def test_off_reference_is_main():
+def test_off_reference_records_base_and_preservation_policy():
   import json
   from pathlib import Path
   root = Path(__file__).resolve().parents[3]
   reference = root / 'openpilot/sunnypilot/selfdrive/controls/lib/tests/model_controls_speed_off_reference.json'
-  assert json.loads(reference.read_text())['base'] == 'bd5b89df758ac03b7635802539ece4a8ba5cf379'
+  assert json.loads(reference.read_text())['base'] == 'cc791d7044cf1423b0ae5c8599fd6b71a92c9ec8'
+  assert json.loads(reference.read_text())['policy'] == 'braking-preservation-v2'
 
 
 def test_driver_contract_is_documented():
@@ -164,7 +165,7 @@ def test_driver_contract_is_documented():
 
 
 @pytest.mark.parametrize('evidence', [arb.MapEvidence.CLEAR, arb.MapEvidence.UNKNOWN])
-def test_degraded_soft_ask_still_uses_map_gate_and_easing(monkeypatch, evidence):
+def test_degraded_soft_ask_keeps_map_gate_and_strong_brake(monkeypatch, evidence):
   p, sm = _setup_combined(monkeypatch, raw=-1., v_ego=20.)
   p.combined_speed.map.evidence = lambda now=None: Evidence(evidence)
   sm.valid = {'radarState': False}
@@ -173,6 +174,6 @@ def test_degraded_soft_ask_still_uses_map_gate_and_easing(monkeypatch, evidence)
     admitted = evidence is arb.MapEvidence.UNKNOWN and i >= arb.ENTER_CONFIRM_FRAMES - 1
     frame(p, sm, authority=admitted, stopped=False, ceiling=0.)
     assert not p.combined_speed.output.hard
-    assert p.output_a_target <= -1. if admitted else p.output_a_target == 0.
+    assert p.output_a_target == pytest.approx(-1. if admitted else 0.)
     previous = float(p.output_a_target)
   assert previous < 0. if evidence is arb.MapEvidence.UNKNOWN else previous == 0.

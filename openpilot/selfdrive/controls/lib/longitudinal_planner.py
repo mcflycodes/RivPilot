@@ -462,7 +462,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       stock_model = self.combined_stock_boost.update(sm, output_a_target_e2e, curve_offset)
 
     # Combined's continuous OFF ceiling also feeds retained lead braking.
-    if sm['modelV2'].action.desiredAcceleration < 0.:
+    if sm['modelV2'].action.desiredAcceleration < SPEED_RECOVERY_BRAKE_ACCEL:
       stock_model = min(sm['modelV2'].action.desiredAcceleration, stock_model)
 
     min_accel = A_FORCE_DECEL_MIN if sm['controlsState'].forceDecel else A_CRUISE_MIN
@@ -565,13 +565,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
         output_a_target_e2e = eased_e2e
       output_a_target_e2e = self._recover_model_speed(sm, reset_state, v_cruise, output_a_target_e2e,
                                                        curve_offset, mpc_source, prev_output_a_target)
-      # Preserve every raw brake after curve, boost, easing and recovery, before
-      # the minimum with cruise/MPC. No deadband: even weak braking is intent.
+      # Preserve braking beyond the recovery dither band after all adjustments,
+      # before the minimum with cruise/MPC. Keep recovery and easing inside the band.
       raw_model_accel = sm['modelV2'].action.desiredAcceleration
-      if raw_model_accel < 0.:
+      if raw_model_accel < SPEED_RECOVERY_BRAKE_ACCEL:
         output_a_target_e2e = min(raw_model_accel, output_a_target_e2e)
-        self.speed_recovering = False
-        self.speed_recovery_clear_s = 0.
       candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e, final_limiter.MODEL))
     else:
       self.speed_recovery_clear_s = 0.  # No earned clearance across a model bypass.
