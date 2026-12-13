@@ -58,7 +58,10 @@ def _init_fields(cls) -> frozenset[str]:
 
 @cache
 def _warn_unknown_field(cls, name: str) -> None:
-  cloudlog.warning(f"card: dropping unknown field {cls.__qualname__}.{name}")
+  try:
+    cloudlog.warning(f"card: dropping unknown field {cls.__qualname__}.{name}")
+  except Exception:
+    pass  # A logging failure must not interrupt the control loop.
 
 
 def _control_fields(cls, data: dict) -> dict:

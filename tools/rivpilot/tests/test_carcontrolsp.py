@@ -1,4 +1,5 @@
 """Exercise the real controlsd publisher and card's first Rivian control update without IPC."""
+from dataclasses import fields
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -10,6 +11,7 @@ from opendbc.car.rivian.interface import CarInterface
 from opendbc.car.rivian.values import CAR
 
 from openpilot.cereal import custom, log
+from openpilot.selfdrive.car import helpers
 from openpilot.selfdrive.car.card import Car
 from openpilot.selfdrive.car.helpers import convert_carControlSP
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
@@ -41,10 +43,11 @@ def test_published_control():
 
 
 def test_unknown_fields_warn_once():
+  helpers._warn_unknown_field.cache_clear()
   # Exercise future scalar and nested fields that the current schema cannot encode.
   data = {"futureFlag": True, "mads": {"enabled": True, "futureState": {}},
           "params": [{"key": "example", "value": b"test", "futureValue": 1, "valueDEPRECATED": "old"}]}
-  with patch("openpilot.selfdrive.car.helpers.cloudlog.warning") as warning:
+  with patch("openpilot.selfdrive.car.helpers.cloudlog.warning", side_effect=RuntimeError("logger unavailable")) as warning:
     for _ in range(2):
       cc = convert_carControlSP(SimpleNamespace(to_dict=lambda: data))
       assert cc.mads.enabled and cc.params[0].value == b"test"
@@ -54,11 +57,16 @@ def test_unknown_fields_warn_once():
 
 
 def test_rivian_first_control_cycle():
+  # Wire each new opendbc field into convert_carControlSP so it cannot silently take its default.
+  assert {f.name for f in fields(structs.CarControlSP)} == {
+    "mads", "params", "leadOne", "leadTwo", "intelligentCruiseButtonManagement", "laneCentering",
+  }
   msg = published_control()
   msg.params = [{"key": "example", "type": "bytes", "value": b"test"}]
   cc_sp = msg.as_reader()
   assert set(cc_sp.to_dict()) == set(custom.CarControlSP.schema.fields)
   converted = convert_carControlSP(cc_sp)
+  # Param.type stays a string like the other CarControlSP enums. StrEnum members compare equal to their strings.
   assert converted.params == [structs.CarControlSP.Param(key="example", type=structs.CarControlSP.ParamType.bytes, value=b"test")]
 
   # Gen 1 with angle and longitudinal harnesses. Use the real interface, parser and controller.
