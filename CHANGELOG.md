@@ -1,6 +1,6 @@
 RivPilot Build 9
 ================
-* Fix a Build 8 bug that made the truck report its front sensors unavailable whenever the comma was connected. The part of RivPilot that talks to the vehicle stopped as soon as you started driving.
+* Fix a Build 8 bug that made the truck report its front sensors unavailable whenever the comma was connected. The part of RivPilot that talks to the vehicle stopped as soon as the truck was switched on.
 * Do not drive with the comma connected on Build 8.
 * Everything else in Build 8 is unchanged.
 
@@ -20,11 +20,12 @@ RivPilot Build 8
 
 ## Build 9 technical notes
 
-- Fix the `card` crash on the first control cycle (#83). The `CarControlSP.laneShaping` field
-  added in #76 reached the car-interface conversion before the interface schema recognized it.
-  On Gen 1 Rivians, the comma kept intercepting the forward-camera path after `card` stopped
-  sending replacement messages, leaving the front sensors unavailable. `convert_carControlSP`
-  now drops unknown fields at every converted level, including within `params`, whose entries
+- Fix the `card` crash on the first onroad cycle, including in Park (#83). The
+  `CarControlSP.laneShaping` field added in #76 reached the car-interface conversion before
+  the opendbc `CarControlSP` dataclass had it. On Gen 1 Rivians, the panda stayed in intercept
+  mode after `card` stopped, so nothing sent the replacement ACM/VDM messages and the truck
+  reported its front sensors unavailable. `convert_carControlSP` now drops unknown fields
+  at every converted level, including within `params`, whose entries
   become typed `CarControlSP.Param` instances. It warns once per unknown field per type and
   suppresses logging errors so they cannot interrupt conversion. The release gate now runs the
   upstream Rivian car-interface test case that would have caught the crash.
