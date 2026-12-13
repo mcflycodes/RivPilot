@@ -4,7 +4,13 @@ import math
 import numpy as np
 
 from openpilot.cereal import log, custom
+from opendbc.car.structs import car
+from opendbc.car.vehicle_model import VehicleModel
 from openpilot.common.realtime import DT_CTRL
+from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import LaneCenteringController
+from openpilot.sunnypilot.selfdrive.controls.lib.lateral_target import shaped_target
+from openpilot.sunnypilot.selfdrive.controls.lib.rivian_offtrack import RivianOfftrack
 
 MANUAL_STEERING_RATE = 5.0  # deg/s; wheel motion prevents hands-off escalation.
 COUNTER_TORQUE = 1.0
@@ -18,6 +24,22 @@ MAX_LATERAL_VELOCITY = 0.25  # m/s relative to the detected lane; a steady offse
 MAX_PLAN_ACCEL_ERROR = 0.3  # m/s^2 from path curvature relative to the detected lane.
 MAX_COMMAND_ACCEL_ERROR = 0.3  # m/s^2 relative to detected lane curvature.
 MIN_LANE_PROB = 0.5
+# A pause ends only through a measured release: the lane-keeping plan (above) or the driver's own path
+# (below). There is no release on age, at a stop, on a gear change or on an engagement edge: a stale
+# command, unknown blind spots or an unfinished maneuver may outlive all of those.
+DRIVER_AGREEMENT_FRAMES = 10  # Distinct 20 Hz model publications on which the resume command matches the driven path.
+DRIVER_AGREEMENT_MIN_SPEED = 5.0  # m/s; below this the angle-derived curvature is noise and no lane change runs.
+PAUSE_QUIET_TIME = 5.0  # s after which the pause shows as a small persistent indication instead of the orange prompt.
+ESCALATION_MIN_SPEED = 2.5  # m/s; the siren needs a vehicle moving in Drive with valid speed, not a stop or creep.
+HANDS_OFF_SAMPLES = 200
+PAUSE_ESCALATION_SAMPLES = 300
+# AlertManager keys the pause events as EventsSP names them; the enum values are integers.
+PAUSE_ALERT_KEYS = {
+  custom.OnroadEventSP.EventName.laneChangePaused: 'laneChangePaused/warning',
+  custom.OnroadEventSP.EventName.laneChangePausedQuiet: 'laneChangePausedQuiet/warning',
+  custom.OnroadEventSP.EventName.laneChangePausedTakeControl: 'laneChangePausedTakeControl/warning',
+}
+
 
 
 def bsm_data_valid(sm):
@@ -38,8 +60,9 @@ def lane_change_data_event(cs, bsm_valid=False, paused=False):
 def lane_keeping_plan(model, speed, commanded_curvature=None):
   """Fail closed on missing/uncertain geometry; a low desire probability alone is insufficient."""
   try:
-    if not math.isfinite(speed) or not 0 <= speed <= 100:
+    if not math.isfinite(speed) or not -0.5 <= speed <= 100:
       return False
+    speed = max(speed, 0.)  # A stopped vehicle's filtered speed sits a few mm/s either side of zero.
     if len(model.laneLines) != 4 or len(model.laneLineProbs) != 4:
       return False
     if not all(math.isfinite(p) and MIN_LANE_PROB <= p <= 1 for p in (model.laneLineProbs[1], model.laneLineProbs[2])):
@@ -82,8 +105,60 @@ def lane_keeping_plan(model, speed, commanded_curvature=None):
     return False
 
 
-class LaneChangeOverride:
+def published_shaping(sm):
+  """controlsd's laneShaping, or None when the message is invalid or stale, or comes from a publisher without the
+  field. Cap'n Proto reads an absent struct as all zeros, which would pass for 'centering off, off-track off'."""
+  if not (sm.valid['carControlSP'] and sm.alive['carControlSP']):
+    return None
+  msg = sm['carControlSP']
+  if not msg._has('laneShaping'):
+    return None
+  return msg.laneShaping
+
+
+class PublishedShaping:
+  """A Params-shaped view of the settings controlsd published, so the guard's controllers parse and clip them
+  with their own get_params, exactly as controlsd's did."""
+  FIELDS = ('centeringEnabled', 'offset', 'e2eAuthority', 'gain', 'deadband', 'singleLine', 'edgeLineDistance', 'laneLineDistance', 'offtrackGain')
+  KEYS = {'LaneCenteringEnabled': 'centeringEnabled', 'LaneCenteringOffset': 'offset', 'LaneCenteringE2EAuthority': 'e2eAuthority',
+          'LaneCenteringGain': 'gain', 'LaneCenteringDeadband': 'deadband', 'LaneCenteringSingleLine': 'singleLine',
+          'LaneCenteringSingleLineEdgeDist': 'edgeLineDistance', 'LaneCenteringSingleLineLaneDist': 'laneLineDistance',
+          'RivianOfftrackCompensationGain': 'offtrackGain'}
+
   def __init__(self):
+    self.values = dict.fromkeys(self.FIELDS, 0.)
+
+  @classmethod
+  def snapshot(cls, shaping):
+    if shaping is None:
+      return None
+    values = tuple(getattr(shaping, field) for field in cls.FIELDS)
+    return values if all(math.isfinite(float(v)) for v in values) else None
+
+  def load(self, shaping):
+    self.values = {field: getattr(shaping, field) for field in self.FIELDS}
+
+  def get_bool(self, key):
+    if key == 'RivianOfftrackCompensationEnabled':
+      return self.values['offtrackGain'] > 0.
+    return bool(self.values[self.KEYS[key]])
+
+  def get(self, key, return_default=False):
+    return float(self.values[self.KEYS[key]])
+
+
+class LaneChangeOverride:
+  def __init__(self, CP=None):
+    self.VM = VehicleModel(CP) if CP is not None else None
+    # controlsd's own shaping of a selected command, configured only from the settings controlsd publishes as
+    # in force for its next control update (carControlSP.laneShaping), never from this process's read of Params,
+    # and held in the state controlsd's controllers have while lateral is off. Without CarParams (off-device)
+    # the shaping is unavailable.
+    self.published = PublishedShaping()
+    self.lane_centering = LaneCenteringController(self.published)
+    self.rivian_offtrack = RivianOfftrack(CP, self.published) if CP is not None else None
+    self.shaping_snapshot = None
+    self.resume_prev = None  # controlsd's previous target at the next frame: the accel-clamped measured curvature
     self.direction = log.LaneChangeDirection.none
     self.paused = False
     self.off_time = 0.0
@@ -96,35 +171,101 @@ class LaneChangeOverride:
     self.was_enabled = None
     self.pause_samples = 0
     self.hands_off_samples = 0
+    self.agreement_frames = 0
 
   @property
   def pause_event(self):
     if not self.paused:
       return None
-    return (custom.OnroadEventSP.EventName.laneChangePausedTakeControl
-            if self.pause_samples >= 300 and self.off_samples > 0 and self.hands_off_samples >= 200 else
-            custom.OnroadEventSP.EventName.laneChangePaused)
+    # hands_off_samples only accrues while enabled and moving in Drive with valid speed, so the
+    # siren cannot fire at a stop, creeping, in Park/Reverse, without a speed or when MADS is off.
+    if self.pause_samples >= PAUSE_ESCALATION_SAMPLES and self.off_samples > 0 and self.hands_off_samples >= HANDS_OFF_SAMPLES:
+      return custom.OnroadEventSP.EventName.laneChangePausedTakeControl
+    if self.pause_samples * DT_CTRL >= PAUSE_QUIET_TIME:
+      return custom.OnroadEventSP.EventName.laneChangePausedQuiet
+    return custom.OnroadEventSP.EventName.laneChangePaused
+
+  def _release(self):
+    self.paused = False
+    self.direction = log.LaneChangeDirection.none
+    self.release_samples = self.counter_samples = self.clear_frames = self.agreement_frames = 0
+    self.takeover_armed = False
+    self.pause_samples = self.hands_off_samples = 0
 
   def clear_inactive_alerts(self, manager):
-    # AlertManager otherwise retains the critical alert's four-second minimum,
-    # even after the driver starts steering or the plan recovers.
-    if self.pause_event != custom.OnroadEventSP.EventName.laneChangePausedTakeControl:
-      manager.alerts.pop('laneChangePausedTakeControl/warning', None)
+    # AlertManager otherwise retains an alert's minimum display time (four seconds for the critical
+    # one), even after the driver starts steering, the pause ends or the presentation changes.
+    current = PAUSE_ALERT_KEYS[self.pause_event] if self.paused else None
+    for alert in PAUSE_ALERT_KEYS.values():
+      if alert != current:
+        manager.alerts.pop(alert, None)
     if self.paused:
       manager.alerts.pop('laneChangeDataUnavailable/warning', None)
-    if not self.paused:
-      manager.alerts.pop('laneChangePaused/warning', None)
+
+  def measured_curvature(self, cs, lp, lp_valid):
+    """The curvature controlsd attributes to the current steering angle, with its VehicleModel, offset and roll.
+
+    None unless the estimate is usable: the message must be fresh and valid, the payload must declare itself
+    valid (paramsd reports that separately, from the steer ratio, stiffness, offset and roll ranges), and every
+    input must be finite and plausible. A distorted model would make a false path agree with a false command."""
+    if self.VM is None or not lp_valid or not lp.valid:
+      return None
+    if not (lp.steerRatioValid and lp.stiffnessFactorValid and lp.angleOffsetValid):
+      return None
+    inputs = (lp.steerRatio, lp.stiffnessFactor, lp.angleOffsetDeg, lp.roll, cs.steeringAngleDeg, cs.vEgo)
+    if not all(math.isfinite(x) for x in inputs) or lp.steerRatio <= 0.1 or lp.stiffnessFactor <= 0.1:
+      return None
+    self.VM.update_params(lp.stiffnessFactor, lp.steerRatio)
+    return -self.VM.calc_curvature(math.radians(cs.steeringAngleDeg - lp.angleOffsetDeg), cs.vEgo, lp.roll)
+
+  def apply_shaping(self, shaping):
+    """Take controlsd's published settings. None, or a value that is not finite, leaves the shaping unavailable.
+    Returns True when the snapshot changed, so an agreement count built on other settings is discarded."""
+    snapshot = PublishedShaping.snapshot(shaping) if self.rivian_offtrack is not None else None
+    if snapshot is None:
+      self.shaping_snapshot = None
+      return False
+    if snapshot == self.shaping_snapshot:
+      return False
+    self.shaping_snapshot = snapshot
+    self.published.load(shaping)
+    self.lane_centering.get_params()
+    self.rivian_offtrack.get_params()
+    return True
+
+  def first_resume_target(self, command, model, cs, model_valid, roll):
+    """The curvature controlsd would steer to on the first resumed frame, exactly as its pipeline produces it: the
+    command through lane centering from its reset state (lateral off resets it every frame, as on any fresh
+    engagement) and off-track compensation, by the code controlsd runs with the settings it published, then
+    clip_curvature from the previous target controlsd carries while paused (the accel-clamped measured curvature
+    of the previous frame). Returns (shaped, final, limited); (None, None, True) when the shaping or that history
+    is unknown. Both the shaped target and the final one are held to the bound: the rate limit alone would make
+    the final one agree with almost any command (at 25 m/s a frame may move 8e-5 1/m, 0.05 m/s^2), while the
+    acceleration and curvature clamps can move the final one away from the driver's path."""
+    if self.rivian_offtrack is None or self.shaping_snapshot is None or self.resume_prev is None:
+      return None, None, True
+    self.lane_centering.reset()
+    shaped = shaped_target(command, self.lane_centering, self.rivian_offtrack, model, cs, True, model_valid)
+    self.lane_centering.reset()
+    final, limited = clip_curvature(cs.vEgo, self.resume_prev, shaped, roll)
+    return shaped, final, limited
 
   def update_from_state(self, enabled, mads, cs, sm):
+    lp_valid = sm.valid['vehicleParameters'] and sm.alive['vehicleParameters']
+    lp = sm['vehicleParameters'] if lp_valid else None
     return self.update(
       mads.enabled if mads.enabled_toggle else enabled, cs, sm['modelV2'],
       sm.valid['modelV2'] and sm.alive['modelV2'] and sm.valid['modelDataV2SP'] and sm.alive['modelDataV2SP'],
       sm['modelDataV2SP'].laneTurnDirection != custom.ModelDataV2SP.TurnDirection.none,
       sm.logMonoTime['modelV2'],
       sm['lateralManeuverPlan'].desiredCurvature if sm.valid['lateralManeuverPlan'] else None,
-      bsm_valid=bsm_data_valid(sm), wheel_touch=wheel_touch_active(sm))
+      bsm_valid=bsm_data_valid(sm), wheel_touch=wheel_touch_active(sm),
+      actual_curvature=self.measured_curvature(cs, lp, lp_valid),
+      shaping=published_shaping(sm),
+      roll=lp.roll if lp_valid else float('nan'))
 
-  def update(self, enabled, cs, model, model_valid=True, turn_desire=False, model_id=None, commanded_curvature=None, bsm_valid=False, wheel_touch=False):
+  def update(self, enabled, cs, model, model_valid=True, turn_desire=False, model_id=None, commanded_curvature=None, bsm_valid=False, wheel_touch=False,
+             actual_curvature=None, shaping=None, roll=0.):
     was_paused = self.paused
     reenabled = enabled and self.was_enabled is False
     self.was_enabled = enabled
@@ -179,24 +320,54 @@ class LaneChangeOverride:
     driver_released = not cs.steeringPressed and abs(cs.steeringTorque) < COUNTER_TORQUE
     hands_off = (driver_released and not wheel_touch and
                  abs(cs.steeringRateDeg) < MANUAL_STEERING_RATE)
+    speed_valid = cs.canValid and math.isfinite(cs.vEgo)
+    in_drive = cs.gearShifter == car.CarState.GearShifter.drive
+    moving = speed_valid and not cs.standstill and cs.vEgo >= ESCALATION_MIN_SPEED and in_drive
     self.pause_samples = self.pause_samples + 1 if was_paused else 0
-    self.hands_off_samples = min(200, self.hands_off_samples + 1) if self.paused and hands_off else 0
+    # Reset, not suspended, at a stop: moving off again needs a fresh two seconds without hands.
+    self.hands_off_samples = (min(HANDS_OFF_SAMPLES, self.hands_off_samples + 1)
+                              if self.paused and hands_off and enabled and moving else 0)
     if self.direction == log.LaneChangeDirection.none and not self.paused:
       self.clear_frames = 0
       return False
     desire_none = model.meta.laneChangeState == log.LaneChangeState.off and not turn_desire
-    settled = (model_valid and bsm_valid and desire_none and len(prob) > 4 and
-               math.isfinite(prob[3] + prob[4]) and prob[3] + prob[4] < 0.02 and
-               driver_released and not occupied)
+    maneuver_over = (model_valid and desire_none and len(prob) > 4 and
+                     math.isfinite(prob[3] + prob[4]) and prob[3] + prob[4] < 0.02)
+    settled = maneuver_over and bsm_valid and driver_released and not occupied
     if not settled:
       self.clear_frames = 0
     elif new_model:
       self.clear_frames = min(PLAN_CLEAR_FRAMES, self.clear_frames + 1) if lane_keeping_plan(model, cs.vEgo, commanded_curvature) else 0
+    measured = new_model and self.clear_frames >= PLAN_CLEAR_FRAMES
 
-    if new_model and self.off_time >= BLINKER_OFF_TIME and self.clear_frames >= PLAN_CLEAR_FRAMES:
-      self.paused = False
-      self.direction = log.LaneChangeDirection.none
-      self.release_samples = self.counter_samples = 0
-      self.takeover_armed = False
-      self.pause_samples = self.hands_off_samples = 0
+    # The driver's own path as the reference, for roads without lane lines and hands that stay on the
+    # wheel: the target controlsd would steer to on the first resumed frame (the maneuver plan when valid,
+    # else the model action, shaped as controlsd shapes it) must be within the agreement bound of the
+    # curvature it attributes to the current steering angle. Resuming then behaves as any fresh engagement,
+    # with every limit intact, and starts within 0.3 m/s^2 of the driver's path; driver torque still
+    # overrides. Both blind spots must be clear and known: after an interrupted change the vehicle may
+    # sit between lanes, next to either.
+    command = model.action.desiredCurvature if commanded_curvature is None else commanded_curvature
+    settings_changed = self.apply_shaping(shaping)
+    path_known = actual_curvature is not None and math.isfinite(actual_curvature) and math.isfinite(roll)
+    if path_known and math.isfinite(command):
+      shaped, final, limited = self.first_resume_target(command, model, cs, model_valid, roll)
+    else:
+      shaped, final, limited = None, None, True
+    bound = MAX_COMMAND_ACCEL_ERROR / cs.vEgo ** 2 if speed_valid and cs.vEgo > 0. else 0.
+    agreement = (maneuver_over and bsm_valid and not cs.leftBlindspot and not cs.rightBlindspot and
+                 speed_valid and not cs.standstill and in_drive and cs.vEgo >= DRIVER_AGREEMENT_MIN_SPEED and
+                 self.off_time >= BLINKER_OFF_TIME and shaped is not None and math.isfinite(shaped) and not limited and
+                 abs(shaped - actual_curvature) <= bound and abs(final - actual_curvature) <= bound)
+    # What controlsd carries into the next frame while paused: lateral off resets its target to the measured
+    # curvature, through the same limits (prev == new, so only the acceleration and curvature clamps act).
+    self.resume_prev = clip_curvature(cs.vEgo, actual_curvature, actual_curvature, roll)[0] if path_known and speed_valid else None
+    if not agreement or settings_changed:
+      self.agreement_frames = 0
+    elif new_model:
+      self.agreement_frames = min(DRIVER_AGREEMENT_FRAMES, self.agreement_frames + 1)
+    driver_agreed = new_model and self.agreement_frames >= DRIVER_AGREEMENT_FRAMES
+
+    if self.off_time >= BLINKER_OFF_TIME and not occupied and (measured or driver_agreed):
+      self._release()
     return self.paused
