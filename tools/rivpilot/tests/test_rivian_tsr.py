@@ -247,3 +247,35 @@ def test_the_producer_session_identifies_the_observer_object(monkeypatch):
   assert output.rivianCameraSession == session
   publish_shadow(output, 0., 30., 0., 0, 0, False)
   assert output.rivianCameraSession == 0  # no producer identity unless the caller gives one
+
+
+@pytest.mark.parametrize('enabled', [False, True])
+@pytest.mark.parametrize('offset_type', [0, 1, 2])
+@pytest.mark.parametrize('metric', [False, True])
+def test_card_shadow_uses_live_effective_offset(enabled, offset_type, metric):
+  from .test_pr50_review_r1 import method, CARD
+  from .host_env import MemoryParams
+  from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver, effective_offset_value
+  read = method(CARD, 'Car', '_read_rivian_tsr_params', {})
+  update = method(CARD, 'Car', '_update_rivian_tsr', {
+    'time': SimpleNamespace(monotonic=lambda: 100.), 'cloudlog': Mock(),
+    'publish_shadow': publish_shadow, 'effective_offset_value': effective_offset_value})
+  params = MemoryParams({'SpeedLimitOffsetType': offset_type, 'SpeedLimitValueOffset': -5,
+                         'RivPilotPersonalitySpeedOffset': enabled, 'IsMetric': metric})
+  sm = SM(longitudinalPlanSP=SimpleNamespace(speedLimit=SimpleNamespace(
+    resolver=SimpleNamespace(speedLimit=55 * CV.MPH_TO_MS, speedLimitValid=True))), selfdriveState=SimpleNamespace(personality=0))
+  sm.alive = sm.valid = {'longitudinalPlanSP': True}
+  owner = SimpleNamespace(params=params, sm=sm, is_metric=metric, last_rivian_tsr_error=-float('inf'),
+                          rivian_tsr=SimpleNamespace(update=lambda *args: 55 * CV.MPH_TO_MS, fault=False, faults=0, session=1))
+  read(owner)
+  live = SpeedLimitResolver()
+  live.offset_type, live.offset_value, live.is_metric, live.personality_offset = offset_type, -5, metric, enabled
+  # The live personality changes without another params-thread read.
+  for profile in (0, 2, 1, 3):
+    sm['selfdriveState'].personality = live.personality = profile
+    output = custom.CarStateSP.new_message()
+    update(owner, SimpleNamespace(vCruiseCluster=80 * CV.MPH_TO_KPH), output, [])
+    assert not output.rivianCameraFault
+    assert output.rivianCameraShadowCap == pytest.approx(live._offset_target(55 * CV.MPH_TO_MS))
+    assert output.speedLimit == 0  # remains log-only, never the car-source control input
+    assert params.get('SpeedLimitValueOffset') == -5

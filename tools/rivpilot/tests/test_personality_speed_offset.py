@@ -8,10 +8,10 @@ import pytest
 
 from .test_sla import MessageRig, MPH, STEP, DT_MDL, HOLD_FRAMES
 from .test_sla_sign_confirmed_raise import camera, enable, LAPSE
-from .test_speed_recovery import setup, set_speed, step
+from .test_speed_recovery import setup, set_speed, step, Source
 from .test_force_decel import bits
 from openpilot.sunnypilot.selfdrive.controls.lib.personality import Personality
-from openpilot.cereal import log
+from openpilot.cereal import log, custom
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import speed_limit_resolver as resolver
 from openpilot.selfdrive.controls.lib import longitudinal_planner as planner
 
@@ -21,6 +21,7 @@ def rig():
   r = MessageRig('setUp')
   r.setUp()
   r.sm['selfdriveState'] = log.SelfdriveState.new_message(personality=Personality.aggressive)
+  r.sm.seen = {'selfdriveState': True}
   r.sla.params.put_bool('RivPilotPersonalitySpeedOffset', True)
   r.planner.resolver.frame = 0
   r.set_speed = 80
@@ -115,23 +116,29 @@ def test_profile_cannot_bypass_sign_raise(rig):
 @pytest.mark.parametrize('deficit', [4., 6., 12.])
 def test_recovery_authority(monkeypatch, profile, scale, deficit):
   p, sm = setup(monkeypatch)
+  p.params.personality_speed_offset = True
   sm['selfdriveState'].personality = profile
   set_speed(sm, 70 - deficit)
   for _ in range(200):
     sm['carState'].aEgo = step(p, sm)
   blend = np.clip((deficit - 4) / 4, 0, 1)
   blend = blend * blend * (3 - 2 * blend)
-  expected = .4 + blend * (planner.get_max_accel(sm['carState'].vEgo) * scale - .4)
+  expected = .4 + blend * scale * (planner.get_max_accel(sm['carState'].vEgo) - .4)
   assert p.output_a_target == pytest.approx(expected, abs=1e-6)
   sm['modelV2'].action.desiredAcceleration = -.2
   assert step(p, sm) <= -.2 + 1e-8  # every personality retains the braking veto
 
 
-def test_aggressive_recovery_bit_exact_randomized_frames(monkeypatch):
+@pytest.mark.parametrize('profile,enabled', [(Personality.aggressive, True), (Personality.aggressive, False),
+                                              (Personality.standard, False), (Personality.relaxed, False)])
+def test_recovery_bit_exact_randomized_frames(monkeypatch, profile, enabled):
   old = baseline('recovery', '073c6dda1a2f58b97937fe60d921564f33b470a0a6b9f4621450dade5def218a', planner)['_recover_model_speed']
   current, sm = setup(monkeypatch)
   previous, old_sm = setup(monkeypatch)
   previous._recover_model_speed = MethodType(old, previous)
+  current.params.personality_speed_offset = enabled
+  for messages in (sm, old_sm):
+    messages["selfdriveState"].personality = profile
   rng = np.random.default_rng(75)
   recovering_frames = 0
   for _ in range(1000):
@@ -171,3 +178,120 @@ def test_settings_description_shows_live_profile(rig):
     assert panel._get_offset_description() == f'Percent Active profile offset: +{percent}%'
   rig.sla.params.put_bool('RivPilotPersonalitySpeedOffset', False)
   assert panel._get_offset_description() == 'Percent'
+
+
+@pytest.mark.parametrize('start', [0, 2, 1])
+@pytest.mark.parametrize('presses', [2, 3])
+def test_rapid_cycle_never_reports_data_loss(rig, start, presses):
+  cycle = {0: 2, 2: 1, 1: 0}
+  targets = {0: 63.25, 1: 59.4, 2: 55.}
+  rig.sm['selfdriveState'].personality = start
+  assert rig.drive(STEP, 60)[1] == pytest.approx(targets[start])
+  profile = start
+  for _ in range(presses):
+    profile = cycle[profile]
+    rig.sm['selfdriveState'].personality = profile
+    for _ in range(10):
+      assert no_loss_step(rig) == pytest.approx(targets[start])
+  # Ten frames already elapsed since the final press; finish its own full hold.
+  for _ in range(HOLD_FRAMES - 10):
+    assert no_loss_step(rig) == pytest.approx(targets[start])
+  for _ in range(100):
+    assert no_loss_step(rig) == pytest.approx(targets[profile])
+
+
+def no_loss_step(rig):
+  rig.planner.events_sp.clear()
+  target = rig.drive(DT_MDL, 60)[1]
+  fresh = rig.planner.fresh_limit
+  assert fresh.deadline is None and not fresh.loss_pending
+  assert custom.OnroadEventSP.EventName.speedLimitDataLost not in rig.planner.events_sp.names
+  return target
+
+
+@pytest.mark.parametrize('loss', ['missing', 'changed_limit', 'changed_source'])
+def test_real_loss_during_offset_hold_retains_grace(rig, loss):
+  assert rig.drive(STEP, 60)[1] == pytest.approx(63.25)
+  rig.sm['selfdriveState'].personality = Personality.relaxed
+  for _ in range(20):
+    no_loss_step(rig)
+  if loss == 'missing':
+    rig.sm['liveMapDataSP'].speedLimitValid = False
+  elif loss == 'changed_limit':
+    rig.sm['liveMapDataSP'].speedLimit = 45 * MPH
+  else:
+    rig.sla.params.put('SpeedLimitPolicy', 0)
+    rig.planner.resolver.frame = 0
+    rig.sm['carStateSP'].speedLimit = 55 * MPH
+  rig.drive(DT_MDL, 60)
+  fresh = rig.planner.fresh_limit
+  deadline = fresh.deadline
+  assert deadline == pytest.approx(rig.now + 2 - DT_MDL)
+  # A second real interruption prevents the replacement earning qualification.
+  rig.sm['liveMapDataSP'].speedLimitValid = False
+  rig.sm['carStateSP'].speedLimit = 0.
+  notifications = 0
+  for _ in range(250):
+    rig.planner.events_sp.clear()
+    assert rig.drive(DT_MDL, 60)[1] == pytest.approx(63.25)
+    event = custom.OnroadEventSP.EventName.speedLimitDataLost in rig.planner.events_sp.names
+    if rig.now <= deadline:
+      assert not event and fresh.applied is not None
+      assert fresh.deadline == deadline
+    else:
+      assert fresh.loss_pending and fresh.applied is None
+    notifications += event
+  assert notifications == 1
+
+
+@pytest.mark.parametrize('profile', [Personality.aggressive, Personality.standard, Personality.relaxed, 3])
+def test_recovery_ceiling_nondecreasing_numerically(monkeypatch, profile):
+  p, sm = setup(monkeypatch)
+  p.params.personality_speed_offset = True
+  step(p, sm)  # load the real parameter polling path
+  sm['selfdriveState'].personality = profile
+  for mph in range(20, 91):
+    set_speed(sm, mph)
+    ceilings = []
+    for deficit in np.linspace(4., 16., 49):
+      p.speed_recovering = False
+      p.speed_recovery_clear_s = 1.
+      p.speed_recovery_saturated = False
+      p.a_cruise = 3.
+      ceilings.append(p._recover_model_speed(sm, False, (mph + deficit) * MPH, .05, 0., Source.cruise, 3.))
+    assert np.all(np.diff(ceilings) >= -1e-12), (profile, mph, ceilings)
+    if mph == 70:
+      assert ceilings[0] == pytest.approx(.4)
+      assert ceilings[-1] == pytest.approx({0: .716096, 1: .637072,
+                                          2: .558048, 3: .558048}[int(profile)])
+
+
+def test_invalid_personality_has_no_overage_or_fault(rig):
+  rig.sm['selfdriveState'].personality = 3
+  assert rig.drive(STEP, 60)[1] == pytest.approx(55.)
+  assert not rig.planner.sla_update_faulted
+  assert rig.planner.resolver.speed_limit_offset == 0.
+  no_loss_step(rig)
+
+
+@pytest.mark.parametrize('stored,percent', [(0, 15), (1, 8), (2, 0), (3, 0)])
+def test_settings_before_first_message_uses_stored_profile(rig, stored, percent):
+  from .test_sla_settings import load_panel
+  from openpilot.sunnypilot.selfdrive.controls.lib.personality import SPEED_OFFSET_PERCENT, personality_index
+  rig.sm.seen['selfdriveState'] = False
+  rig.sla.params.put('LongitudinalPersonality', stored)
+  panel = load_panel(SimpleNamespace(params=rig.sla.params, sm=rig.sm))
+  panel._get_offset_description.__globals__.update(
+    SPEED_OFFSET_PERCENT=SPEED_OFFSET_PERCENT, personality_index=personality_index,
+    tr=lambda value: value, SPEED_LIMIT_OFFSET_DESCRIPTIONS=[], get_highlighted_description=lambda *args: 'Percent')
+  assert panel._get_offset_description() == f'Percent Active profile offset: +{percent}%'
+
+
+def test_recovery_scale_updates_with_polled_toggle(monkeypatch):
+  p, sm = setup(monkeypatch)
+  sm['selfdriveState'].personality = Personality.relaxed
+  for enabled in (True, False, True):
+    p.params.personality_speed_offset = enabled
+    for _ in range(planner.MODEL_SWITCH_REFRESH_FRAMES):
+      step(p, sm)
+    assert p.personality_speed_offset == enabled

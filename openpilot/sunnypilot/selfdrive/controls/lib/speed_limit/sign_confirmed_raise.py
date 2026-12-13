@@ -252,6 +252,7 @@ class SignConfirmedRaise:
                      or getattr(fresh, "hold_release_event", False))
     qualified = (engaged and bool(sla.is_active) and not fresh.faulted and selection > 0.
                  and fresh.applied is not None and fresh.deadline is None and fresh.applied[0] == SpeedLimitSource.map
+                 and fresh.candidate == fresh.applied
                  and fresh.last_target is not None and not getattr(fresh, "hold_released", False))
     if driver_action:
       self._cancel("driver", camera, inhibit=True)

@@ -25,6 +25,13 @@ SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
 ALL_SOURCES = tuple(SpeedLimitSource.schema.enumerants.values())
 
 
+def effective_offset_value(offset_type, offset_value, personality_offset, personality):
+  """Shared live and shadow offset; an unknown profile never authorizes overage."""
+  if personality_offset and offset_type == OffsetType.percentage:
+    return SPEED_OFFSET_PERCENT.get(personality_index(personality), 0)
+  return offset_value
+
+
 class SpeedLimitResolver:
   limit_solutions: dict[custom.LongitudinalPlanSP.SpeedLimit.Source, float]
   distance_solutions: dict[custom.LongitudinalPlanSP.SpeedLimit.Source, float]
@@ -100,7 +107,8 @@ class SpeedLimitResolver:
     elif self.offset_type == OffsetType.fixed:
       return float(self.offset_value * (CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS))
     elif self.offset_type == OffsetType.percentage:
-      value = SPEED_OFFSET_PERCENT[personality_index(self.personality)] if getattr(self, "personality_offset", False) else self.offset_value
+      value = effective_offset_value(self.offset_type, self.offset_value, getattr(self, "personality_offset", False),
+                                     getattr(self, "personality", -1))
       return float(value * 0.01 * (self.speed_limit if speed_limit is None else speed_limit))
     else:
       raise NotImplementedError("Offset not supported")

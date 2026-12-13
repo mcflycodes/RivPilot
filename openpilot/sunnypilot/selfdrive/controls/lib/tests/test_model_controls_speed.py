@@ -109,6 +109,8 @@ class SettingParams:
     return False  # Historical Autospeed assertions explicitly disable the new recovery.
 
   def get_bool(self, key):
+    if key == "RivPilotPersonalitySpeedOffset":
+      return getattr(self, "personality_speed_offset", False)
     if key == "RivPilotCombinedSpeed":
       return self.combined
     assert key == "LegacySpeedControl"

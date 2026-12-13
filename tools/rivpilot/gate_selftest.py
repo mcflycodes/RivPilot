@@ -451,9 +451,13 @@ def realias_next_states(tree):
 
 # (name, gate, fault, text the gate's problems must contain)
 CASES = [
+  ("offset-only changes trigger data loss", "patches",
+   lambda t: edit(t, "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/limit_freshness.py",
+                  'current[:2] == self.applied[:2]', 'current == self.applied'),
+   "required patch test failed"),
   ("profile offset ignores personality", "patches",
    lambda t: edit(t, "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_resolver.py",
-                  'SPEED_OFFSET_PERCENT[personality_index(self.personality)]', '15'),
+                  'SPEED_OFFSET_PERCENT.get(personality_index(personality), 0)', '15'),
    "required patch test failed"),
   ("renamed patch test file", "patches",
    lambda t: (t / SLA_TEST).rename(t / "tools/rivpilot/tests/sla_checks.py"),

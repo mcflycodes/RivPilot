@@ -135,7 +135,9 @@ class SpeedLimitSettingsLayout(Widget):
     description = get_highlighted_description(ui_state.params, "SpeedLimitOffsetType", SPEED_LIMIT_OFFSET_DESCRIPTIONS)
     if (ui_state.params.get_bool("RivPilotPersonalitySpeedOffset") and
         ui_state.params.get("SpeedLimitOffsetType", return_default=True) == int(SpeedLimitOffsetType.percentage)):
-      offset = SPEED_OFFSET_PERCENT[personality_index(ui_state.sm["selfdriveState"].personality)]
+      personality = (ui_state.sm["selfdriveState"].personality if ui_state.sm.seen["selfdriveState"]
+                     else ui_state.params.get("LongitudinalPersonality", return_default=True))
+      offset = SPEED_OFFSET_PERCENT.get(personality_index(personality), 0)
       description += tr(" Active profile offset: ") + f"+{offset}%"
     return description
 
