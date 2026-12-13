@@ -97,8 +97,11 @@ UPSTREAM_DIRS = [
   "openpilot/sunnypilot/selfdrive/controls/lib/tests",
   "openpilot/selfdrive/controls/tests",
 ]
-# Run these lightweight modeld_v2 modules (no model, no GPU runtime) without collecting the other modeld tests.
+# Only exercise the Rivian interface in each fault injection. Pin the node so renames fail collection.
+CAR_INTERFACES = "openpilot/selfdrive/car/tests/test_car_interfaces.py"
 UPSTREAM_FILES = [
+  CAR_INTERFACES,
+  # Lightweight modeld_v2 modules (no model, no GPU runtime).
   "openpilot/sunnypilot/modeld_v2/tests/test_action_curvature_floor.py",
   "openpilot/sunnypilot/modeld_v2/tests/test_lead_parse_layout.py",
   "openpilot/sunnypilot/modeld_v2/tests/test_parse_model_outputs.py",
@@ -290,6 +293,10 @@ def upstream_modules_on_disk(root):
   return found - set(NEEDS_SCONS)
 
 
+def upstream_targets(modules):
+  return [m + "::TestCarInterfaces::test_car_interfaces_208_RIVIAN_R1" if m == CAR_INTERFACES else m for m in sorted(modules)]
+
+
 def check_upstream(root, workdir):
   inventory = load_inventory(root)
   expected = inventory["expected_failures"]
@@ -298,7 +305,7 @@ def check_upstream(root, workdir):
   problems = [f"upstream test module not in the inventory (add it, or to NEEDS_SCONS with a reason): {m}"
               for m in sorted(on_disk - listed)]
   problems += [f"inventory module not found: {m}" for m in sorted(listed - on_disk)]
-  run = run_pytest(root, sorted(listed & on_disk), workdir)
+  run = run_pytest(root, upstream_targets(listed & on_disk), workdir)
   problems += run.problems()
   if run.results is None:
     return problems, "no results"
@@ -657,7 +664,7 @@ def check_harness(root):
 def print_inventory(root):
   with tempfile.TemporaryDirectory() as work:
     patch = run_pytest(root, [PATCH_TESTS], Path(work, "patches"))
-    upstream = run_pytest(root, sorted(upstream_modules_on_disk(root)), Path(work, "upstream"))
+    upstream = run_pytest(root, upstream_targets(upstream_modules_on_disk(root)), Path(work, "upstream"))
   for run in (patch, upstream):
     for p in run.problems():
       print(f"WARNING {p}", file=sys.stderr)

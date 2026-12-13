@@ -1,7 +1,10 @@
 import capnp
+from dataclasses import fields
+from functools import cache
 from typing import Any
 
 from openpilot.cereal import custom
+from openpilot.common.swaglog import cloudlog
 from opendbc.car import structs
 
 _FIELDS = '__dataclass_fields__'  # copy of dataclasses._FIELDS
@@ -48,21 +51,43 @@ def convert_to_capnp(struct: structs.CarParamsSP | structs.CarStateSP) -> capnp.
   return struct_capnp
 
 
+@cache
+def _init_fields(cls) -> frozenset[str]:
+  return frozenset(f.name for f in fields(cls) if f.init)
+
+
+@cache
+def _warn_unknown_field(cls, name: str) -> None:
+  cloudlog.warning(f"card: dropping unknown field {cls.__qualname__}.{name}")
+
+
+def _control_fields(cls, data: dict) -> dict:
+  # Cereal can carry fields for other consumers (e.g. laneShaping) ahead of opendbc.
+  # Filter at each level and warn only once per field in the control loop.
+  known = _init_fields(cls)
+  values = {}
+  for name, value in data.items():
+    if name.endswith('DEPRECATED'):
+      continue
+    if name not in known:
+      _warn_unknown_field(cls, name)
+    elif not isinstance(value, dict):
+      values[name] = value
+  return values
+
+
 def convert_carControlSP(struct: capnp.lib.capnp._DynamicStructReader) -> structs.CarControlSP:
-  # TODO: recursively handle any car struct as needed
-  def remove_deprecated(s: dict) -> dict:
-    return {k: v for k, v in s.items() if not k.endswith('DEPRECATED')}
+  def nested(cls, values):
+    return cls(**_control_fields(cls, values))
 
-  struct_dict = struct.to_dict()
-  struct_dataclass = structs.CarControlSP(**remove_deprecated({k: v for k, v in struct_dict.items() if not isinstance(k, dict)}))
-
-  struct_dataclass.mads = structs.ModularAssistiveDrivingSystem(**remove_deprecated(struct_dict.get('mads', {})))
-  # struct_dataclass.params = [structs.CarControlSP.Param(**remove_deprecated(p)) for p in struct_dict.get('params', [])]
-  struct_dataclass.leadOne = structs.LeadData(**remove_deprecated(struct_dict.get('leadOne', {})))
-  struct_dataclass.leadTwo = structs.LeadData(**remove_deprecated(struct_dict.get('leadTwo', {})))
-  struct_dataclass.intelligentCruiseButtonManagement = structs.IntelligentCruiseButtonManagement(
-    **remove_deprecated(struct_dict.get('intelligentCruiseButtonManagement', {}))
+  data = struct.to_dict()
+  values = _control_fields(structs.CarControlSP, data)
+  values['params'] = [nested(structs.CarControlSP.Param, p) for p in values.get('params', [])]
+  return structs.CarControlSP(
+    **values,
+    mads=nested(structs.ModularAssistiveDrivingSystem, data.get('mads', {})),
+    leadOne=nested(structs.LeadData, data.get('leadOne', {})),
+    leadTwo=nested(structs.LeadData, data.get('leadTwo', {})),
+    intelligentCruiseButtonManagement=nested(structs.IntelligentCruiseButtonManagement, data.get('intelligentCruiseButtonManagement', {})),
+    laneCentering=nested(structs.CarControlSP.LaneCentering, data.get('laneCentering', {})),
   )
-  struct_dataclass.laneCentering = structs.CarControlSP.LaneCentering(**remove_deprecated(struct_dict.get('laneCentering', {})))
-
-  return struct_dataclass
