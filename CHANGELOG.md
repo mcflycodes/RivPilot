@@ -10,6 +10,7 @@
 - See [settings and migration](docs/SPEED_LIMIT_ASSIST.md#build-4-defaults-and-camera-signs).
 
 RivPilot release notes
+=====================
 
 * Updated boot, driving, home, and settings screens to show the RivPilot name.
 
