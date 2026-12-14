@@ -62,6 +62,13 @@ BLOCKED_PARAMS = {
   "HasAcceptedTermsSP",
   "OnroadCycleRequested",      # Prevent remote cycle trigger
   "ParamsVersion",         # Device-managed version counter
+  # RivPilot: device-managed state. The onroad lock (onroad_lock.py) trusts IsOffroad, and the Rivian
+  # car controller takes any change of RivianForceTorqueSteerReq as a tap on the steering-mode button.
+  "IsOffroad",
+  "RivianForceTorqueSteerReq",
+  "RivianForceTorqueSteer",   # status written by the Rivian car controller
+  "RivianAngleSteerPhase",    # status written by the Rivian car controller
+  "RivianAngleSaturated",     # status written by the Rivian car controller
 }
 
 
@@ -264,7 +271,7 @@ def saveParams(params_to_update: dict[str, str], compression: bool = False) -> N
   # Increment version counter for frontend change detection
   try:
     current = int(params.get("ParamsVersion") or "0")
-    params.put("ParamsVersion", str(current + 1), block=True)
+    params.put("ParamsVersion", current + 1, block=True)  # INT param: Params rejects a str
   except Exception:
     pass
 

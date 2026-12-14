@@ -77,10 +77,18 @@ out. In builds after Build 10, the device itself refuses a remote write of these
 driving, because each is reread during a drive: `RivPilotCombinedSpeed`, `LegacySpeedControl`,
 `RivPilotPersonalitySpeedOffset`, `RivPilotSpeedRecovery`, `SpeedLimitSignConfirmedRaise`,
 `RivianEnableAngleSteering`, `RivianAngleSteerMinSpeed`, `RivianOfftrackCompensationEnabled`
-and `RivianOfftrackCompensationGain` (`openpilot/sunnypilot/sunnylink/onroad_lock.py`). The request gets an error naming them, the
-value is not stored and nothing is applied later; other settings in the same request are still
-saved. Any other setting, including the inherited sunnypilot ones, is still written remotely
-while driving. The refusal has host tests only; it has not been tried on a device.
+and `RivianOfftrackCompensationGain` (`openpilot/sunnypilot/sunnylink/onroad_lock.py`). The
+request gets an error naming them, the value is not stored and nothing is applied later; other
+settings in the same request are still saved. Other remotely writable settings, including the
+inherited sunnypilot ones, are still written remotely while driving.
+
+A few values are never written remotely, parked or driving; a request for one is skipped without
+an error. These are sunnypilot's own list (SSH keys, ADB, accepted terms and similar) and, in
+builds after Build 10, the state the device manages itself: `IsOffroad`, which the refusal above
+relies on, and the Rivian steering-mode state `RivianForceTorqueSteerReq`,
+`RivianForceTorqueSteer`, `RivianAngleSteerPhase` and `RivianAngleSaturated`. The steering-mode
+button on the driving screen still works. The refusal and these blocks have host tests only;
+they have not been tried on a device.
 
 ## Speed
 

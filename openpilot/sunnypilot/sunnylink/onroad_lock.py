@@ -8,6 +8,7 @@ that is read only when a drive starts does not belong here. `sunnylinkd.savePara
 Only settings this fork adds or inherits from AdventurePilot belong here. Upstream sunnypilot
 settings keep their upstream behavior.
 """
+from openpilot.common.swaglog import cloudlog
 
 ONROAD_LOCKED_PARAMS = frozenset({
   "RivPilotCombinedSpeed",           # planner: combined speed control
@@ -23,8 +24,15 @@ ONROAD_LOCKED_PARAMS = frozenset({
 
 
 def is_onroad(params) -> bool:
-  """Anything but a stored IsOffroad=1 counts as driving, so a missing or unreadable value locks."""
-  return not params.get_bool("IsOffroad")
+  """Anything but a stored IsOffroad=1 counts as driving, so a missing or unreadable value locks.
+
+  IsOffroad is written by the manager only; sunnylinkd blocks remote writes of it (BLOCKED_PARAMS)."""
+  try:
+    return not params.get_bool("IsOffroad")
+  except Exception:
+    # the native store can raise on a failed read: that must lock, not abort the request
+    cloudlog.exception("sunnylink onroad lock: IsOffroad unreadable, treated as driving")
+    return True
 
 
 def refused_onroad(key: str, params) -> bool:

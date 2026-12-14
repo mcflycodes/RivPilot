@@ -10,15 +10,18 @@ import ast
 import base64
 import json
 import re
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
 from opendbc.car.rivian.values import RivianFlags
+from openpilot.common.params import Params
 from openpilot.sunnypilot.sunnylink import onroad_lock
+from openpilot.sunnypilot.sunnylink import utils as sunnylink_utils
 from openpilot.system.athena import rpc
 from tools.rivpilot.tests.host_env import MemoryParams
 
@@ -35,15 +38,32 @@ NO_SETTINGS_CONTROL = ("RivPilotSpeedRecovery",)  # on no settings screen and no
 START_ONLY = ("RivianResumeEnabled", "RivianEnhancedMads")
 # upstream sunnypilot settings: remote writes while driving behave as upstream
 UNLOCKED = ("SpeedLimitMode", "SpeedLimitOffsetType", "Mads", "CurveSpeedControl", "LongitudinalPersonality")
+# never remotely writable, in any state: device-managed state the lock or the car controller trusts
+BLOCKED_STATE = ("IsOffroad", "RivianForceTorqueSteerReq", "RivianForceTorqueSteer", "RivianAngleSteerPhase", "RivianAngleSaturated")
 OFFROAD, ONROAD, UNKNOWN = {"IsOffroad": True}, {"IsOffroad": False}, {}
+STORES = count()
 
 
 def b64(value: str) -> str:
   return base64.b64encode(value.encode()).decode()
 
 
+def typed(params, key, text):
+  """What production stores for a value sent as text: sunnylink's own conversion by the key's registered type."""
+  return sunnylink_utils._convert_param_to_type(text.encode(), params.get_type(key))
+
+
+def store(state):
+  """The real Params class with its real key table and type checks, on its own in-memory store (host_env)."""
+  params = Params(f"settings-lock-{next(STORES)}")
+  params.store.clear()
+  for key, value in state.items():
+    params.put(key, typed(params, key, value) if isinstance(value, str) else value)
+  return params
+
+
 def load_save_params(state):
-  """The production saveParams with its own import of the lock and its own BLOCKED_PARAMS, on an in-memory store."""
+  """The production saveParams with its own import of the lock and its own BLOCKED_PARAMS, on a host store."""
   tree = ast.parse(SUNNYLINKD.read_text())
   lock_import = next(n for n in tree.body if isinstance(n, ast.ImportFrom) and n.module == "openpilot.sunnypilot.sunnylink.onroad_lock")
   blocked = next(n for n in tree.body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", None) == "BLOCKED_PARAMS")
@@ -51,16 +71,22 @@ def load_save_params(state):
   # still the registered remote method, with every argument validated
   assert [ast.unparse(d) for d in function.decorator_list] == ["dispatcher.add_method(params_to_update=dict_of(PARAM_KEY, BASE64), compression=boolean)"]
   function.decorator_list = []
-  params = MemoryParams(state)
+  params = store(state)
   saved: list[str] = []
 
   def save(key, value, compression=False):
+    # as sunnylink.utils.save_param_from_base64_encoded_string, on this test's store
     saved.append(key)
-    params.put(key, base64.b64decode(value).decode())
+    params.put(key, typed(params, key, base64.b64decode(value).decode()), block=True)
 
   namespace: dict[str, Any] = {"params": params, "cloudlog": Mock(), "save_param_from_base64_encoded_string": save}
   exec(compile(ast.Module(body=[lock_import, blocked, function], type_ignores=[]), str(SUNNYLINKD), "exec"), namespace)
   return namespace["saveParams"], params, saved, namespace["cloudlog"]
+
+
+def blocked_params():
+  tree = ast.parse(SUNNYLINKD.read_text())
+  return ast.literal_eval(next(n for n in tree.body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", None) == "BLOCKED_PARAMS").value)
 
 
 def test_locked_list_is_exactly_the_reviewed_one():
@@ -115,7 +141,7 @@ def test_locked_params_are_the_ones_reread_during_a_drive():
 def test_remote_write_of_a_start_only_param_is_unaffected(key, state):
   save_params, params, saved, cloudlog = load_save_params(state)
   assert save_params({key: b64("1")}) is None
-  assert saved == [key] and params.get(key) == "1"
+  assert saved == [key] and params.get(key) == 1
   cloudlog.warning.assert_not_called()
 
 
@@ -123,13 +149,13 @@ def test_remote_write_of_a_start_only_param_is_unaffected(key, state):
 @pytest.mark.parametrize("key", LOCKED)
 def test_remote_write_of_a_locked_param_is_refused_while_driving(key, state):
   for stored, sent in (("0", "1"), ("1", "0"), (None, "1")):
-    before = dict(state) if stored is None else {**state, key: stored}
-    save_params, params, saved, cloudlog = load_save_params(before)
+    save_params, params, saved, cloudlog = load_save_params(dict(state) if stored is None else {**state, key: stored})
+    before = dict(params.store)
     with pytest.raises(RuntimeError, match=f"Refused while driving, change while parked: {key}$"):
       save_params({key: b64(sent)})
     assert saved == []
-    assert params.get(key) == stored  # not written, and nothing is kept to apply later
-    assert {k: v for k, v in params.v.items() if k != "ParamsVersion"} == before
+    # not written, and nothing is kept to apply later: only the version counter moved
+    assert params.store == {**before, b"ParamsVersion": b"1"}
     cloudlog.warning.assert_called_once()
     assert key in cloudlog.warning.call_args.args[0]
 
@@ -139,7 +165,7 @@ def test_remote_write_of_a_locked_param_is_accepted_while_parked(key):
   for sent in ("0", "1"):
     save_params, params, saved, cloudlog = load_save_params(OFFROAD)
     assert save_params({key: b64(sent)}) is None
-    assert saved == [key] and params.get(key) == sent
+    assert saved == [key] and params.get(key) == int(sent)
     cloudlog.warning.assert_not_called()
 
 
@@ -148,29 +174,29 @@ def test_remote_write_of_a_locked_param_is_accepted_while_parked(key):
 def test_remote_write_of_an_unlocked_param_is_unaffected(key, state):
   save_params, params, saved, cloudlog = load_save_params(state)
   assert save_params({key: b64("1")}) is None
-  assert saved == [key] and params.get(key) == "1"
+  assert saved == [key] and params.get(key) == 1
   cloudlog.warning.assert_not_called()
 
 
 def test_mixed_request_while_driving_saves_the_rest_and_names_only_the_refused():
-  save_params, params, saved, _ = load_save_params({**ONROAD, "RivPilotCombinedSpeed": "0", "ParamsVersion": "7"})
+  save_params, params, saved, _ = load_save_params({**ONROAD, "RivPilotCombinedSpeed": "0", "ParamsVersion": 7})
   request = {"SpeedLimitMode": b64("2"), "RivPilotCombinedSpeed": b64("1"), "GithubUsername": b64("someone"),
              "RivianAngleSteerMinSpeed": b64("25"), "Mads": b64("0")}
   with pytest.raises(RuntimeError) as error:
     save_params(request)
   assert str(error.value) == "Refused while driving, change while parked: RivPilotCombinedSpeed, RivianAngleSteerMinSpeed"
   assert saved == ["SpeedLimitMode", "Mads"]
-  assert params.get("RivPilotCombinedSpeed") == "0" and params.get("RivianAngleSteerMinSpeed") is None
+  assert params.get("RivPilotCombinedSpeed") is False and params.get("RivianAngleSteerMinSpeed") is None
   assert params.get("GithubUsername") is None  # blocked params stay blocked, silently as before
-  assert params.get("ParamsVersion") == "8"  # the page is still told to reread
+  assert params.get("ParamsVersion") == 8  # the page is still told to reread
 
 
 def test_same_mixed_request_while_parked_saves_all_but_the_blocked():
-  save_params, params, saved, _ = load_save_params({**OFFROAD, "ParamsVersion": "7"})
+  save_params, params, saved, _ = load_save_params({**OFFROAD, "ParamsVersion": 7})
   save_params({"SpeedLimitMode": b64("2"), "RivPilotCombinedSpeed": b64("1"), "GithubUsername": b64("someone"),
                "RivianAngleSteerMinSpeed": b64("25")})
   assert saved == ["SpeedLimitMode", "RivPilotCombinedSpeed", "RivianAngleSteerMinSpeed"]
-  assert params.get("ParamsVersion") == "8"
+  assert params.get("ParamsVersion") == 8
 
 
 def test_refusal_reaches_the_remote_caller_as_a_json_rpc_error():
@@ -188,16 +214,103 @@ def test_refusal_reaches_the_remote_caller_as_a_json_rpc_error():
   assert response["error"] == {"code": rpc.SERVER_ERROR, "message": "Refused while driving, change while parked: RivPilotCombinedSpeed"}
   assert "result" not in response and params.get("RivPilotCombinedSpeed") is None
   response, params = call(OFFROAD, {"RivPilotCombinedSpeed": b64("1")})
-  assert response == {"jsonrpc": "2.0", "id": 1, "result": None} and params.get("RivPilotCombinedSpeed") == "1"
+  assert response == {"jsonrpc": "2.0", "id": 1, "result": None} and params.get("RivPilotCombinedSpeed") is True
   response, params = call(ONROAD, {"SpeedLimitMode": b64("2")})
-  assert response == {"jsonrpc": "2.0", "id": 1, "result": None} and params.get("SpeedLimitMode") == "2"
+  assert response == {"jsonrpc": "2.0", "id": 1, "result": None} and params.get("SpeedLimitMode") == 2
+
+
+# *** the state the lock trusts ***
+
+def test_device_state_keys_are_blocked_apart_from_the_locked_settings():
+  blocked = blocked_params()
+  assert set(BLOCKED_STATE) <= blocked
+  assert not blocked & onroad_lock.ONROAD_LOCKED_PARAMS  # two inventories: never writable, and writable only while parked
+  keys = (ROOT / "openpilot/common/params_keys.h").read_text()
+  for key in BLOCKED_STATE:
+    assert re.search(rf'\{{"{key}",\s+\{{CLEAR_ON_MANAGER_START', keys), key  # runtime state, not a stored setting
+  # none of them is a setting on the sunnylink page
+  page = (ROOT / "openpilot/sunnypilot/sunnylink/settings_ui.json").read_text()
+  assert not [key for key in BLOCKED_STATE if f'"{key}"' in page]
+
+
+@pytest.mark.parametrize("state", [ONROAD, UNKNOWN, OFFROAD], ids=["onroad", "offroad state unknown", "offroad"])
+@pytest.mark.parametrize("key", BLOCKED_STATE)
+def test_remote_write_of_device_state_is_never_stored(key, state):
+  for sent in ("0", "1"):
+    save_params, params, saved, cloudlog = load_save_params(state)
+    before = dict(params.store)
+    assert save_params({key: b64(sent)}) is None  # silently, like the other blocked params
+    assert saved == [] and params.store == {**before, b"ParamsVersion": b"1"}
+    cloudlog.warning.assert_called_once()
+
+
+@pytest.mark.parametrize("state", [ONROAD, UNKNOWN], ids=["onroad", "offroad state unknown"])
+@pytest.mark.parametrize("offroad_first", [True, False], ids=["IsOffroad first", "IsOffroad last"])
+@pytest.mark.parametrize("key", LOCKED)
+def test_offroad_state_cannot_be_forged_in_the_same_request(key, offroad_first, state):
+  save_params, params, saved, _ = load_save_params(state)
+  before = dict(params.store)
+  pair = [("IsOffroad", b64("1")), (key, b64("1"))]
+  with pytest.raises(RuntimeError, match=f"Refused while driving, change while parked: {key}$"):
+    save_params(dict(pair if offroad_first else reversed(pair)))
+  assert saved == [] and params.store == {**before, b"ParamsVersion": b"1"}
+  assert params.get_bool("IsOffroad") is False
+
+
+@pytest.mark.parametrize("state", [ONROAD, UNKNOWN], ids=["onroad", "offroad state unknown"])
+@pytest.mark.parametrize("key", LOCKED)
+def test_offroad_state_cannot_be_forged_by_an_earlier_request(key, state):
+  save_params, params, saved, _ = load_save_params(state)
+  before = dict(params.store)
+  assert save_params({"IsOffroad": b64("1")}) is None
+  assert params.get_bool("IsOffroad") is False
+  with pytest.raises(RuntimeError, match=f"Refused while driving, change while parked: {key}$"):
+    save_params({key: b64("1")})
+  assert saved == [] and params.store == {**before, b"ParamsVersion": b"2"}
+
+
+def test_unreadable_offroad_state_locks_without_aborting_the_request():
+  save_params, params, saved, _ = load_save_params({**OFFROAD, "RivPilotCombinedSpeed": "0"})
+  read = params.get_bool
+
+  def failing(key, block=False):
+    if key == "IsOffroad":
+      raise RuntimeError("params: read failed")  # what the native binding raises (common/params.py)
+    return read(key, block)
+
+  params.get_bool = failing
+  with pytest.raises(RuntimeError) as error:
+    save_params({"SpeedLimitMode": b64("2"), "RivPilotCombinedSpeed": b64("1"), "Mads": b64("1"), "RivPilotSpeedRecovery": b64("0")})
+  assert str(error.value) == "Refused while driving, change while parked: RivPilotCombinedSpeed, RivPilotSpeedRecovery"
+  assert saved == ["SpeedLimitMode", "Mads"]
+  assert params.get("SpeedLimitMode") == 2 and params.get("Mads") is True
+  assert params.get("RivPilotCombinedSpeed") is False and params.get("RivPilotSpeedRecovery") is None
+  assert params.get("ParamsVersion") == 1
 
 
 def test_onroad_state_fails_closed():
-  assert onroad_lock.is_onroad(MemoryParams({})) and onroad_lock.is_onroad(MemoryParams({"IsOffroad": False}))
-  assert not onroad_lock.is_onroad(MemoryParams({"IsOffroad": True}))
-  assert not onroad_lock.refused_onroad("SpeedLimitMode", MemoryParams({}))
-  assert not onroad_lock.refused_onroad("rivpilotcombinedspeed", MemoryParams({}))  # Params rejects a key in the wrong case itself
+  assert onroad_lock.is_onroad(store({})) and onroad_lock.is_onroad(store({"IsOffroad": False}))
+  assert not onroad_lock.is_onroad(store({"IsOffroad": True}))
+  with patch.object(onroad_lock, "cloudlog") as cloudlog:
+    assert onroad_lock.is_onroad(SimpleNamespace(get_bool=Mock(side_effect=RuntimeError("params: read failed"))))
+    assert onroad_lock.is_onroad(SimpleNamespace(get_bool=Mock(side_effect=OSError("disk"))))
+  assert cloudlog.exception.call_count == 2  # the failed read is reported, not swallowed
+  assert not onroad_lock.refused_onroad("SpeedLimitMode", store({}))
+  assert not onroad_lock.refused_onroad("rivpilotcombinedspeed", store({}))  # Params rejects a key in the wrong case itself
+
+
+# *** the version counter ***
+
+def test_version_counter_is_written_as_the_int_production_params_requires():
+  params = store({})
+  with pytest.raises(TypeError, match="Type mismatch while writing param"):
+    params.put("ParamsVersion", "1")  # what saveParams wrote before: rejected, and the exception was swallowed
+  for start, expected in ((None, 1), (7, 8)):
+    save_params, params, _, _ = load_save_params({} if start is None else {"ParamsVersion": start})
+    save_params({"SpeedLimitMode": b64("2")})
+    assert params.get("ParamsVersion") == expected and type(params.get("ParamsVersion")) is int
+    save_params({})
+    assert params.get("ParamsVersion") == expected + 1
 
 
 # *** comma 3X steering screen ***
