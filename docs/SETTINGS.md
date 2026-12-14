@@ -328,11 +328,14 @@ no setting: it runs automatically, only while parked.
 
 From Build 8, the set-speed box always shows the speed you selected. When RivPilot aims for a
 different speed, a line under it shows that target and why (`LIMIT`, `SIGN`, `CURVE`, `MAP`,
-`TARGET`; `HELD` when stale). From Build 10, a `LIMIT` or `SIGN` line names the limit in every
-driving profile, with the target in brackets when it lowers or raises the speed and reads
-differently (`LIMIT 75 (81)`), and moves to the speed-limit sign below whenever the sign is drawn.
-It stays under the set speed when the sign cannot be drawn (for example with the navigation
-panel open) and in the compact column under a small alert. The box stays up during small alerts.
+`TARGET`; `HELD` when stale). From Build 10, a `LIMIT` or `SIGN` line that names a qualified
+limit shows that limit in every driving profile, with the target in brackets when it lowers or
+raises the speed and reads differently (`LIMIT 75 (81)`), and moves to the speed-limit sign below
+whenever the sign is drawn. It stays under the set speed when the sign cannot be drawn (for
+example with the navigation panel open) and in the compact column under a small alert. A line
+that does not name a limit (for example Build 9's wording, kept when a field is invalid or when a
+target above the selection has no reported raise) always stays under the set speed, and the sign
+may then show the camera's reading alone. The box stays up during small alerts.
 Display only; there is no setting.
 
 - Validation: new in Build 8; driven on one Gen 1 R1T (display only), limited road use so far.

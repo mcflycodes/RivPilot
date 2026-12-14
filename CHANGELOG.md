@@ -1,7 +1,7 @@
 RivPilot Build 10
 =================
-* Combined Speed is now off by default on fresh installs. Builds 4 to 9 turned it on automatically the first time they started on a Rivian, even though it was described as off. Existing installs keep their current setting: check it in Settings while parked and turn it off if you did not choose it. Combined Speed itself is unchanged: experimental, with offline replay evidence only.
-* comma four: a speed-limit sign in the top right, just left of the status dot, shows the speed limit RivPilot is using, in every driving profile, or the camera's reading when there is no limit to show. It replaces the camera chip and the LIMIT line under the set speed, and hides during alerts. A yellow badge shows RivPilot's target when the limit holds you below your set speed or a confirmed sign raises it; HELD dims it when the limit is stale; a corner icon shows camera or map, plus a camera tag when they disagree. km/h uses a round red-ring sign, and the sign is dimmer at night. When the sign can't be drawn (for example with the navigation panel open), the limit stays under the set speed, with a CAM reading where there is room.
+* Combined Speed is now off by default on fresh installs. Builds 4 to 9 turned it on automatically once, at the first parked startup after the comma had learned the truck, even though it was described as off. Existing installs keep their current setting: check it in Settings while parked and turn it off if you did not choose it. Combined Speed itself is unchanged: experimental, with offline replay evidence only.
+* comma four: a speed-limit sign in the top right, just left of the status dot, shows the speed limit RivPilot is using, in every driving profile, or the camera's reading when there is no limit to show. It replaces the camera chip and the LIMIT line under the set speed. A yellow badge shows RivPilot's target when the limit holds you below your set speed or a confirmed sign raises it; HELD dims it when the limit is stale; a corner icon shows camera or map, plus a camera tag when they disagree. km/h uses a round red-ring sign, and the sign is dimmer at night. When the sign can't be drawn (for example with the navigation panel open), the limit stays under the set speed, with a CAM reading if the camera has one and there is room. Alerts hide the sign and the CAM reading.
 * A paused lane change now says why: Blind-spot data lost, Blind spot occupied, Assist reset, Steering input or Strong steering.
 * Driving Profile Speed Offset now has a toggle on the comma four (change it while parked) and in sunnylink.
 * Clearer settings text for Sign-Confirmed Raise and Auto Lane Change by Blinker, and a new settings guide: docs/SETTINGS.md.
@@ -60,13 +60,19 @@ RivPilot Build 8
   now shows the qualified Assist limit (`assist.appliedLimit`) in every driving profile. When the
   line is yellow and the planner's target (`finalLimiter.baseTarget`) rounds differently, the
   target follows in brackets, for example `LIMIT 75 (81)`, `LIMIT 25 (29) HELD` or `SIGN 45 (52)`;
-  a neutral line shows the limit alone. It never infers an offset. Besides Build 9's lines (the
-  planner target at least 1 mph from the selection), a fresh, valid, active Assist limit whose
-  planner target is within 1 mph of the selection now also shows. Yellow needs a real cap (the
-  target more than 0.001 m/s below both the selection and the planner's 85 mph ceiling) or a
-  reported sign-confirmed raise; a new line whose target is the selection or the ceiling is
-  neutral. Any invalid field or missing final-limiter telemetry gives Build 9's line exactly; an
-  unreadable curve or map target now shows nothing instead of the Assist's line. On the road view,
+  a neutral line shows the limit alone. It never infers an offset. Two terms: the target caps
+  when it is more than 0.001 m/s below both the selection and the planner's 85 mph ceiling, and
+  it raises when the planner reports a sign-confirmed raise and the target is above the selection
+  (including a raise that reaches the ceiling from below). A line Build 9 showed (the planner
+  target at least about 1 mph from the selection, and not reading as the selection) still shows;
+  it names its limit, in yellow, only when the target caps or raises, and is otherwise Build 9's
+  line exactly. Where Build 9 showed no line, a line is added only for a fresh (not stale),
+  active Assist limit with every field valid: yellow when the target caps or raises; neutral when
+  the target is within 0.001 m/s of the selection, or of the ceiling while the selection is at or
+  above the ceiling; and nothing otherwise, so a target just above the selection without a
+  reported raise stays hidden. Any invalid field or missing final-limiter telemetry gives Build
+  9's line exactly; an unreadable curve or map target now shows nothing instead of the Assist's
+  line. On the road view,
   a line that names a limit is drawn instead as a speed-limit sign in the top right, 12 px left of
   the status dot's column, replacing the white camera chip and the line: a US plate in mph, a
   red-ring sign in km/h. A yellow target badge shows exactly when the line is yellow, and a `HELD`
