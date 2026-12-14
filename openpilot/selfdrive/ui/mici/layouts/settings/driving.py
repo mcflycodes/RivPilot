@@ -25,6 +25,14 @@ class DrivingLayoutMici(NavScroller):
                                                 description="Off: no speed-limit cap. Assist: cap at the map limit plus offset,\n" +
                                                             "never above your selected speed unless sign-confirmed raise is on.")
     self._speed_limit_mode.set_enabled(lambda: ui_state.is_offroad())
+    self._personality_offset_toggle = BigParamControl("driving profile speed offset", "RivPilotPersonalitySpeedOffset",
+                                                      description="On by default. When Speed Limit Offset Type is Percentage,\n" +
+                                                                  "the speed-limit offset follows your driving personality:\n" +
+                                                                  "Aggressive +15%, Standard +8%, Relaxed 0%. Off uses your configured offset.\n" +
+                                                                  "When speed recovery is active, this setting also changes catch-up\n" +
+                                                                  "acceleration well below target in every offset mode.\n" +
+                                                                  "With the setting off, all profiles use Aggressive's full catch-up.")
+    self._personality_offset_toggle.set_enabled(lambda: ui_state.is_offroad())
     self._sign_confirmed_raise_toggle = BigParamControl("sign-confirmed raise", "SpeedLimitSignConfirmedRaise",
                                                         description="Off by default. On: Assist may exceed your set speed, up to the\n" +
                                                                     "limit plus offset, once the map limit and a fresh camera sign read\n" +
@@ -63,6 +71,7 @@ class DrivingLayoutMici(NavScroller):
       self._personality_toggle,
       self._initial_cruise_speed,
       self._speed_limit_mode,
+      self._personality_offset_toggle,
       self._sign_confirmed_raise_toggle,
       self._curve_speed_toggle,
       self._combined_speed_toggle,
@@ -75,6 +84,7 @@ class DrivingLayoutMici(NavScroller):
 
     # Toggle lists
     self._refresh_toggles = (
+      ("RivPilotPersonalitySpeedOffset", self._personality_offset_toggle),
       ("SpeedLimitSignConfirmedRaise", self._sign_confirmed_raise_toggle),
       ("CurveSpeedControl", self._curve_speed_toggle),
       ("RivPilotCombinedSpeed", self._combined_speed_toggle),
@@ -119,6 +129,7 @@ class DrivingLayoutMici(NavScroller):
     # refresh loop below mirrors the param back into the widget when it's shown again.
     rivian_long = ui_state.CP is not None and ui_state.CP.brand == "rivian" and ui_state.has_longitudinal_control
     self._speed_limit_mode.set_visible(rivian_long)
+    self._personality_offset_toggle.set_visible(rivian_long)
     self._sign_confirmed_raise_toggle.set_visible(rivian_long)
     if ui_state.CP is not None:
       long_avail = ui_state.has_longitudinal_control

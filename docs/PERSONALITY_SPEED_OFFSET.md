@@ -9,12 +9,27 @@ used by MPC, Speed Limit Assist and recovery in the same planning cycle.
 | Standard (normal) | +8% | 75% above the near ceiling |
 | Relaxed | 0% | 50% above the near ceiling |
 
-`RivPilotPersonalitySpeedOffset` defaults ON. The toggle lives in Speed Limit
-settings beside the existing offset controls. OFF restores the stored
-`SpeedLimitValueOffset` and the unscaled recovery schedule for every personality.
-Fixed and disabled SLA offsets ignore the toggle; the stored value is never
-rewritten. The description shows the live profile, or the stored
-`LongitudinalPersonality` before the first selfdriveState message. Manager's
+`RivPilotPersonalitySpeedOffset` defaults ON. The toggle, Driving Profile Speed
+Offset, appears in three places:
+
+- comma 3/3X (tici) settings: Cruise > Speed Limit, beside the offset controls.
+- comma four (mici) settings: Driving, below Speed Limit Assist and above
+  Sign-Confirmed Raise. Like its neighbours it shows only with Rivian openpilot
+  longitudinal control and can be changed only while parked.
+- sunnylink: Cruise > Speed Limits > Speed Limit Settings, after Speed Limit Offset
+  Value, from the settings schema the device publishes. Changeable only offroad.
+
+None of them hide it by offset type. The speed-limit offset follows the profile
+only when Speed Limit Offset Type is Percentage. When speed recovery is active, the
+setting also changes catch-up acceleration well below target in every offset mode
+(see the recovery scaling below). OFF restores the stored `SpeedLimitValueOffset`
+and the unscaled recovery schedule for every personality: all profiles use
+Aggressive's full catch-up. Fixed and disabled SLA offsets ignore the toggle for the
+offset only; the stored value is never rewritten. On comma 3/3X, the Speed Limit
+Offset Value description shows an "Active profile offset" percentage when the
+toggle is ON and the offset type is Percentage. It reads the profile from
+`selfdriveState.personality` and uses the saved `LongitudinalPersonality` until
+the first `selfdriveState` message arrives. Manager's
 missing-parameter initialization enables the setting on installations that already
 completed build-4 migration, while preserving a saved OFF setting.
 
