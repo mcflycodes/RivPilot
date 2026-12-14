@@ -90,7 +90,8 @@ class SpeedLimitSettingsLayout(Widget):
     self._personality_offset = toggle_item_sp(
       title=lambda: tr("Driving Profile Speed Offset"),
       description=lambda: tr("With percent offsets: Aggressive +15%, Standard +8%, Relaxed 0%. " +
-                             "Off uses your configured offset. Existing speed-limit qualification still applies."),
+                             "Off uses your configured offset. Existing speed-limit qualification still applies. " +
+                             "In every offset mode it also scales speed recovery's catch-up by profile; off, all use full catch-up."),
       param="RivPilotPersonalitySpeedOffset",
     )
 
@@ -102,9 +103,10 @@ class SpeedLimitSettingsLayout(Widget):
 
     self._sign_confirmed_raise = toggle_item_sp(
       title=lambda: tr("Sign-Confirmed Raise"),
-      description=lambda: tr("Assist may exceed your set speed, up to the limit plus offset, only while the map limit and a fresh " +
-                             "camera sign read exactly the same value. Back to your set speed on any disagreement, a missing or " +
-                             "stale reading, a limit change, Resume or disengagement. Change while parked."),
+      description=lambda: tr("Assist may exceed your set speed, up to the limit plus offset, once the map limit and a fresh " +
+                             "camera sign read exactly the same value. It holds up to 5 mi (8 km) on the same road while the " +
+                             "camera shows no sign. Back to your set speed on a different reading, a camera fault, a limit or " +
+                             "road change, Resume or disengagement. Change while parked."),
       param="SpeedLimitSignConfirmedRaise",
     )
 

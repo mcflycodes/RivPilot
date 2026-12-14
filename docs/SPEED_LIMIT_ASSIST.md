@@ -279,14 +279,18 @@ legacy intent ordinals remain readable. `manualLock` is false under build 4.
 
 ## Build 4 defaults and camera signs
 
-For validated Rivian openpilot longitudinal control, build 4 initializes Speed Limit
-Assist and Combined speed ON, Legacy OFF, and the limit-loss chime ON. New offset
-settings are None / 0. The control source remains map-only on Rivian.
+For validated Rivian openpilot longitudinal control, the one-time initialization sets Speed
+Limit Assist ON, Legacy OFF, Driving Profile Speed Offset ON and the limit-loss chime ON. New
+offset settings are None / 0. The control source remains map-only on Rivian. Combined speed
+stays OFF (its params default) and is never written. **Builds 4 to 9 also turned Combined speed
+ON** here, overwriting any stored choice; a device that ran one of those builds keeps that value.
+See [the settings reference](SETTINGS.md) for every default.
 
 | Setting | First eligible startup, version below 4 | Version 4 or later |
 | --- | --- | --- |
 | Speed Limit mode | Assist | Preserve |
-| Combined speed | On | Preserve |
+| Combined speed | Preserve; absent = Off (Builds 4 to 9: On) | Preserve |
+| Driving Profile Speed Offset | On | Preserve |
 | Legacy | Off | Preserve |
 | Limit-loss chime | On | Preserve |
 | Offset type and value | Preserve; absent = None / 0 | Preserve |
