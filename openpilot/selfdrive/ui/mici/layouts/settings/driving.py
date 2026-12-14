@@ -35,14 +35,16 @@ class DrivingLayoutMici(NavScroller):
     self._personality_offset_toggle.set_enabled(lambda: ui_state.is_offroad())
     self._sign_confirmed_raise_toggle = BigParamControl("sign-confirmed raise", "SpeedLimitSignConfirmedRaise",
                                                         description="Off by default. On: Assist may exceed your set speed, up to the\n" +
-                                                                    "limit plus offset, only while the map limit and a fresh camera sign\n" +
-                                                                    "read exactly the same value. Back to your set speed on any\n" +
-                                                                    "disagreement, a missing or stale reading, a limit change, Resume\n" +
-                                                                    "or disengagement. RAISED shows while the target is above your set speed.")
+                                                                    "limit plus offset, once the map limit and a fresh camera sign read\n" +
+                                                                    "exactly the same value. It holds up to 5 mi (8 km) on the same road\n" +
+                                                                    "while the camera shows no sign. Back to your set speed on a\n" +
+                                                                    "different reading, a camera fault, a limit or road change, Resume\n" +
+                                                                    "or disengagement.")
     self._sign_confirmed_raise_toggle.set_enabled(lambda: ui_state.is_offroad())
     self._curve_speed_toggle = BigParamControl("curve speed control", "CurveSpeedControl")
     self._combined_speed_toggle = BigParamControl("combined speed control", "RivPilotCombinedSpeed",
-                                                  description="Enabled by default for validated Rivian longitudinal control.\n" +
+                                                  description="Experimental, off by default. Offline replay evidence only;\n" +
+                                                              "not validated on the road. Change it while parked.\n" +
                                                               "On: cruise holds the set speed and follows a lead car;\n" +
                                                               "the driving model gets the speed only for a stop or slowdown ahead,\n" +
                                                               "at a standstill or on a collision warning. The set speed shows amber\n" +

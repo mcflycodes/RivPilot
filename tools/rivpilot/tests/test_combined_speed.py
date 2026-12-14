@@ -858,13 +858,15 @@ def test_setting_registered_off_by_default_offered_parked_only_and_states_the_li
   items = [i for s in cruise["sections"] for i in s.get("items", [])]
   item = next(i for i in items if i.get("key") == "RivPilotCombinedSpeed")
   assert item["widget"] == "toggle" and {"type": "offroad_only"} in item["enablement"]
-  assert "Enabled by default for validated Rivian longitudinal control" in item["description"]
+  assert item["description"].startswith("Experimental, off by default. Offline replay evidence only; not validated on the road.")
   assert LIMITATION in item["description"] and "NO MAP" in item["description"]
   for ui in ("openpilot/selfdrive/ui/mici/layouts/settings/driving.py", "openpilot/selfdrive/ui/sunnypilot/layouts/settings/cruise.py"):
     text = (ROOT / ui).read_text()
     assert '"RivPilotCombinedSpeed"' in text
     flat = text.replace('\\n" +', '').replace('" +', '').replace('"', '').replace("\n", " ")
     assert " ".join(flat.split()).count(LIMITATION) >= 1, ui
+    assert "Experimental, off by default. Offline replay evidence only;" in " ".join(flat.split()), ui
+    assert "Enabled by default" not in text, ui  # the setting is OFF unless the user turns it on
 
 
 def test_plannerd_subscribes_to_the_fused_fix():

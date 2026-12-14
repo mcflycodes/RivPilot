@@ -32,6 +32,43 @@ def test_fresh_defaults(tmp_path):
     'RivPilotDefaultsVersion': b'4', 'SpeedLimitOffsetType': b'0', 'SpeedLimitValueOffset': b'0', 'SpeedLimitPolicy': b'1'}
 
 
+def test_fresh_rivian_leaves_combined_speed_off(tmp_path):
+  # Combined speed is experimental (offline replay evidence only): the migration never writes it, so a fresh
+  # store stays on the registered default "0", which the controller reads as OFF.
+  assert 'RivPilotCombinedSpeed' not in defaults.RIVIAN_DEFAULTS
+  path = store(tmp_path, {})
+  assert defaults.migrate_directory(path, CP, CP_SP, offroad=True)
+  migrated = contents(path)
+  assert migrated['RivPilotDefaultsVersion'] == b'4' and migrated['SpeedLimitMode'] == b'3'
+  assert 'RivPilotCombinedSpeed' not in migrated
+  keys = (Path(__file__).resolve().parents[3] / 'openpilot/common/params_keys.h').read_text()
+  assert '{"RivPilotCombinedSpeed", {PERSISTENT | BACKUP, BOOL, "0"}},' in keys
+
+
+@pytest.mark.parametrize('stored', [b'0', b'1'])
+def test_pre_v4_combined_choice_is_never_rewritten(tmp_path, stored):
+  initial = {'RivPilotCombinedSpeed': stored, 'SpeedLimitMode': b'2', 'RivPilotDefaultsVersion': b'3'}
+  path = store(tmp_path, initial)
+  assert defaults.migrate_directory(path, CP, CP_SP, offroad=True)
+  migrated = contents(path)
+  assert migrated['RivPilotCombinedSpeed'] == stored
+  assert migrated == initial | defaults.RIVIAN_DEFAULTS | {
+    'RivPilotDefaultsVersion': b'4', 'SpeedLimitOffsetType': b'0', 'SpeedLimitValueOffset': b'0', 'SpeedLimitPolicy': b'1'}
+
+
+@pytest.mark.parametrize('stored', [b'0', b'1'])
+def test_v4_device_keeps_stored_combined_value(tmp_path, stored):
+  # Builds 4-9 wrote '1' at this migration. A device that already recorded version 4 is not migrated again,
+  # so whatever it stores (defaulted or chosen; the two cannot be told apart) stays as it is.
+  initial = {'RivPilotDefaultsVersion': b'4', 'RivPilotCombinedSpeed': stored, 'SpeedLimitMode': b'3',
+             'LegacySpeedControl': b'0', 'SpeedLimitAssistLossChime': b'1', 'RivPilotPersonalitySpeedOffset': b'1'}
+  path = store(tmp_path, initial)
+  original_link = path.readlink()
+  assert not defaults.migrate_directory(path, CP, CP_SP, offroad=True)
+  assert path.readlink() == original_link
+  assert contents(path) == initial
+
+
 @pytest.mark.parametrize('offset_type,value', [(b'1', b'8'), (b'2', b'15')])
 def test_migration_preserves_offsets_and_all_other_settings(tmp_path, offset_type, value):
   initial = {'SpeedLimitMode': b'2', 'RivPilotCombinedSpeed': b'0', 'LegacySpeedControl': b'0',
@@ -47,10 +84,12 @@ def test_migration_preserves_offsets_and_all_other_settings(tmp_path, offset_typ
   assert contents(path) == after
 
 
-def test_other_vehicle_marker_only(tmp_path):
-  path = store(tmp_path, {'SpeedLimitMode': b'2', 'Other': b'7'})
+@pytest.mark.parametrize('extra', [{}, {'RivPilotCombinedSpeed': b'1'}, {'RivPilotCombinedSpeed': b'0'}])
+def test_other_vehicle_marker_only(tmp_path, extra):
+  initial = {'SpeedLimitMode': b'2', 'Other': b'7'} | extra
+  path = store(tmp_path, initial)
   assert defaults.migrate_directory(path, SimpleNamespace(brand='toyota'), CP_SP, offroad=True)
-  assert contents(path) == {'SpeedLimitMode': b'2', 'Other': b'7', 'RivPilotDefaultsVersion': b'4'}
+  assert contents(path) == initial | {'RivPilotDefaultsVersion': b'4'}
 
 
 @pytest.mark.parametrize('cp,sp,offroad', [(CP, CP_SP, False), (None, CP_SP, True),

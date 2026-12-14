@@ -15,12 +15,15 @@ light, a stop sign, or nothing at all. "Use Legacy (Chill) Speed Control" leaves
 model out, so cruise holds the set speed and only the lead MPC, curve and limit caps slow
 it; the truck then does not stop for lights.
 
-Combined speed control is a third behaviour (`RivPilotCombinedSpeed`). Build 4 enables
-it once for validated Rivian openpilot longitudinal control. Other vehicles keep their
-existing settings and defaults. Turning Combined speed off restores ordinary Autospeed
-(model longitudinal) when Legacy is off; it never enables Legacy. Legacy remains an
-independent explicit choice. Both switches are available while parked in either UI.
-See [defaults and migration](SPEED_LIMIT_ASSIST.md#build-4-defaults-and-camera-signs).
+Combined speed control is a third behaviour (`RivPilotCombinedSpeed`). It is experimental,
+**off by default**, and the settings screens lock it while driving; turn it on deliberately, while parked. Its evidence is
+offline replay only; it has not been road validated. Builds 4 to 9 turned it on once for
+validated Rivian openpilot longitudinal control; later builds leave it at the default and never
+rewrite a stored choice, so a device that ran one of those builds keeps whatever it stores.
+Turning Combined speed off restores ordinary Autospeed (model longitudinal) when Legacy is off;
+it never enables Legacy. Legacy remains an independent explicit choice. Both switches are
+available while parked in either UI. See [defaults and migration](SPEED_LIMIT_ASSIST.md#build-4-defaults-and-camera-signs)
+and [the settings reference](SETTINGS.md#combined-speed-control).
 Missing, unreadable or corrupt combined parameters still take the OFF path.
 
 When enabled:
@@ -582,7 +585,7 @@ unchanged by the guard (the alert only); combined-off behaviour stays pinned to 
 
 ## Settings and telemetry
 
-- `RivPilotCombinedSpeed` (default off, parked only): comma four driving settings
+- `RivPilotCombinedSpeed` (default off; the settings screens lock it while driving, but sunnylink's remote settings interface does not check and the planner rereads it every 0.5 s; Builds 4 to 9 turned it on for Rivians): comma four driving settings
   ("combined speed control"), comma 3X Cruise panel ("Combined Speed Control"), sunnylink
   Cruise panel. Off restores Autospeed exactly. The Legacy toggle wins over both.
 - `longitudinalPlanSP.combinedSpeed`: `enabled`, `modelControls`, `reason`,

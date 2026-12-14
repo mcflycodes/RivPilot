@@ -9,7 +9,7 @@ on the road. See the root README, [SLA behavior](../../docs/SPEED_LIMIT_ASSIST.m
 | archive/ | Local drive log/video copying and indexing |
 | osm/ | Offline map compilation, control lookup and coverage evaluation |
 | detector/ | Offline detector evaluation and explicitly authorized parked benchmarking |
-| tests/ | SLA behavior and acceptance oracle |
+| tests/ | Patch tests for RivPilot's changes, and how the review-round file names and the gate inventory work ([guide](tests/README.md)) |
 | replay/ | Log replays: arbiter-only combined speed audits, planner_oracle.py, the full longitudinal stack over archived drives (SLA, SCC, combined speed, MPC, selection, stops) with per-frame CSV and acceptance metrics, and sign_confirm_replay.py, labelled camera recognition events scored with the sign-confirmed raise's agreement rule |
 | sim/ | Rivian launch plant and deterministic lead seam used by the closed-loop variants |
 | acados/ | CI-only native MPC fixtures: lead safety and the planner oracle with the production solver |

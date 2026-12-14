@@ -13,7 +13,7 @@ used by MPC, Speed Limit Assist and recovery in the same planning cycle.
 Offset, appears in three places:
 
 - comma 3/3X (tici) settings: Cruise > Speed Limit, beside the offset controls.
-- comma four (mici) settings: Driving, below Speed Limit Assist and above
+- comma four (mici) settings: Driving, between Speed Limit Assist and
   Sign-Confirmed Raise. Like its neighbours it shows only with Rivian openpilot
   longitudinal control and can be changed only while parked.
 - sunnylink: Cruise > Speed Limits > Speed Limit Settings, after Speed Limit Offset
