@@ -150,15 +150,16 @@ It does two separate things:
   usual speed-limit qualification. Fixed and None offsets ignore it for the offset. Off restores
   your stored percentage, which is never rewritten.
 - **Speed recovery catch-up.** In **every** offset mode, including Fixed and None, it scales
-  clear-road speed recovery's catch-up acceleration well below the target by the live profile:
-  Aggressive full, Standard 75%, Relaxed 50%. This does not wait for speed-limit qualification.
-  Off gives every profile Aggressive's full catch-up.
+  clear-road speed recovery's catch-up well below the target by the live profile: Aggressive
+  100%, Standard 75%, Relaxed 50%. The percentage applies to the acceleration headroom above the
+  unchanged 0.4 m/s² near-target ceiling, not to the whole acceleration. This does not wait for
+  speed-limit qualification. Off gives every profile Aggressive's full headroom.
 See [driving profile speed offsets](PERSONALITY_SPEED_OFFSET.md).
 
 - Default: **on**, by params and by the Rivian initialization.
 - comma 3X: Settings → Cruise → Speed Limit → Driving Profile Speed Offset.
-- comma four: Settings → driving → driving profile speed offset (on `main` after Build 9).
-- sunnylink: Cruise → Speed Limits → Driving Profile Speed Offset (on `main` after Build 9).
+- comma four: Settings → driving → driving profile speed offset (from Build 10).
+- sunnylink: Cruise → Speed Limits → Driving Profile Speed Offset (from Build 10).
 - Param: `RivPilotPersonalitySpeedOffset`. Greyed out while driving on the comma four and in
   sunnylink; the comma 3X screen does not lock it.
 - Applies: the speed-limit resolver rereads it every 3 seconds, and an offset change then
@@ -324,7 +325,7 @@ no setting: it runs automatically, only while parked.
 
 From Build 8, the set-speed box always shows the speed you selected. When RivPilot aims for a
 different speed, a line under it shows that target and why (`LIMIT`, `SIGN`, `CURVE`, `MAP`,
-`TARGET`; `HELD` when stale). On `main` after Build 9, `LIMIT` and `SIGN` lines move to the
+`TARGET`; `HELD` when stale). From Build 10, `LIMIT` and `SIGN` lines move to the
 speed-limit sign below. The box stays up during small alerts. Display only; there is no setting.
 
 - Validation: new in Build 8; driven on one Gen 1 R1T (display only), limited road use so far.
@@ -338,14 +339,14 @@ stale or unchecked readings. Display only; there is no setting.
 - comma 3X: the map limit sign with a smaller camera sign beside it.
 - comma four, Builds 4 to 9: a camera chip beside the map limit. Builds 8 and 9 also show the
   limit as a `LIMIT` line under the set speed.
-- comma four, `main` after Build 9: a speed-limit sign in the top right replaces the camera chip
+- comma four, from Build 10: a speed-limit sign in the top right replaces the camera chip
   and the `LIMIT` line, with a yellow target badge, a `HELD` tag, a camera or map source disc and a
   camera tag when the camera disagrees. It hides while an alert shows. See
   [Speed Limit Assist](SPEED_LIMIT_ASSIST.md).
 - Validation: the comma four camera chip and map limit were driven on one Gen 1 R1T from
   Build 4. The comma 3X display has never been used on the road with RivPilot. The comma four
-  top-right sign is not in a release yet, has not been driven, and its placement has not been
-  checked on a device.
+  top-right sign (Build 10) has not been driven, and its placement has not been checked on a
+  device.
 
 ### Quieter chimes
 
