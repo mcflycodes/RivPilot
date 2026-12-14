@@ -134,8 +134,8 @@ def publish(planner, assist):
     # A bad sample/schema assignment must not suppress the real plan's publication.
     try:
       assist.shadow = {"version": 2, "valid": False, "fault": True}
-    except Exception:
-      pass
+    except Exception as fallback_error:
+      report_fault(planner, "SLA shadow fault marker publication failed", fallback_error)
     report_fault(planner, "SLA shadow publication failed", error)
 
 

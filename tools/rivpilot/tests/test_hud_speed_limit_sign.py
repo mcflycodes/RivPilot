@@ -370,7 +370,7 @@ def sp_render(state, line, can_draw=True, view=MICI_VIEW, light=60., set_speed='
   src = (ROOT / MICI_SP).read_text()
   for name in ('CAMERA_TEXT_GAP', 'CAMERA_TEXT_MARGIN'):
     assert f'{name} = {namespace[name]}\n' in src
-  for name in ('_render', '_layout_sign', '_draw_target', '_pill_width', '_camera_text_origin', '_draw_camera_text'):
+  for name in ('_log_hud_exception', '_render', '_layout_sign', '_draw_target', '_pill_width', '_camera_text_origin', '_draw_camera_text'):
     setattr(hud, name, (lambda f: lambda *a: f(hud, *a))(method(MICI_SP, 'HudRendererSP', name, namespace)))
   hud._render(SimpleNamespace(x=view.x, y=view.y, width=view.w, height=view.h))
   return hud, rl
