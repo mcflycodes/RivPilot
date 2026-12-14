@@ -491,7 +491,7 @@ def sp_hud(sm, clock, set_kph=None):
                         _set_speed_alpha=0., _set_speed_fade=SetSpeedFade(FirstOrderFilter(0., 0.1, 1 / 20)),
                         _set_speed_layout=SetSpeedLayout.FULL, _status=SimpleNamespace(weight=lambda _s: 0.), _sign_state=None,
                         _draw_set_speed_compact=lambda rect, alpha: None)
-  for name in ('_update_state', '_handle_mouse_press', '_handle_mouse_release', '_max_showing', '_max_tap_rect', '_max_tap_ctx'):
+  for name in ('_log_hud_exception', '_update_state', '_handle_mouse_press', '_handle_mouse_release', '_max_showing', '_max_tap_rect', '_max_tap_ctx'):
     setattr(hud, name, (lambda f: lambda *a: f(hud, *a))(method(MICI_SP, 'HudRendererSP', name, namespace)))
   # the base's fade over the same clock; the box is drawn in its compact place so nothing real is drawn
   base = method(MICI, 'HudRenderer', '_draw_set_speed', {'rl': rl_stub(clock), 'SET_SPEED_PERSISTENCE': 2.5,

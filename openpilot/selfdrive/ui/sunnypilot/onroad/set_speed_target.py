@@ -207,7 +207,7 @@ def speed_value(v: float, metric: bool) -> int:
 def _field(obj, name, default=None):
   try:
     value = getattr(obj, name, default)
-  except Exception:  # a schema without the field, or a message that cannot be read
+  except Exception:  # Missing or unreadable fields are expected every HUD frame on older schemas.
     return default
   return default if value is None else value
 
