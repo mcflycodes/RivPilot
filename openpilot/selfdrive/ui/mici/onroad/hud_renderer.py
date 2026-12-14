@@ -27,8 +27,12 @@ WHEEL_GREEN = rl.Color(0, 255, 64, 255)
 WHEEL_ORANGE = rl.Color(255, 115, 0, 255)
 # the planner's effective target, on its own line under the set speed: yellow on a dark pill, unlike the white camera sign
 TARGET_COLOR = rl.Color(255, 214, 10, 255)
+# a qualified limit that is not lowering the speed (its target is the set speed): shown, but not yellow
+TARGET_NEUTRAL_COLOR = rl.Color(255, 255, 255, 178)
 TARGET_PILL_COLOR = rl.Color(0, 0, 0, 170)
 TARGET_PAD_X = 8
+TARGET_MAX_WIDTH = 180  # the full-size pill at x + 17 ends clear of the camera sign at x + 205
+TARGET_MIN_FONT = 16
 TARGET_PILL_HEIGHT = 28
 COMPACT_PAD = 4
 COMPACT_MIN_FONT = 11
@@ -289,11 +293,11 @@ class HudRenderer(Widget):
       rl.draw_text_ex(self._font_semi_bold, label, rl.Vector2(number.x, below.y), size, 0, max_color)
       return
     inner = below.w - 2 * COMPACT_PAD
-    size = min(self._fit(self._font_semi_bold, line, FONT_SIZES.compact_line, inner)[1] for line in (target.kind, target.value_text))
-    lines = [self._fit(self._font_semi_bold, line, size, inner)[0] for line in (target.kind, target.value_text)]
+    size = min(self._fit(self._font_semi_bold, line, FONT_SIZES.compact_line, inner)[1] for line in target.compact_lines)
+    lines = [self._fit(self._font_semi_bold, line, size, inner)[0] for line in target.compact_lines]
     pill = rl.Color(TARGET_PILL_COLOR.r, TARGET_PILL_COLOR.g, TARGET_PILL_COLOR.b, int(TARGET_PILL_COLOR.a * alpha))
     rl.draw_rectangle_rounded(rl.Rectangle(below.x, below.y, below.w, below.h), 0.3, 8, pill)
-    color = rl.Color(TARGET_COLOR.r, TARGET_COLOR.g, TARGET_COLOR.b, int(255 * alpha))
+    color = self._target_color(target, alpha)
     line_h = below.h / 2
     for i, line in enumerate(lines):
       line_size = measure_text_cached(self._font_semi_bold, line, size)
@@ -305,16 +309,22 @@ class HudRenderer(Widget):
     # shrink to fit, and at the smallest size cut the text short, so nothing ever leaves the column
     return fit_text(lambda t, s: measure_text_cached(font, t, s).x, text, size, COMPACT_MIN_FONT, width)
 
+  @staticmethod
+  def _target_color(target: TargetLine, alpha: float) -> rl.Color:
+    # yellow while the target lowers or raises the speed, neutral for a limit shown whose target is the set speed
+    base = TARGET_COLOR if target.applies else TARGET_NEUTRAL_COLOR
+    return rl.Color(base.r, base.g, base.b, int(base.a * alpha))
+
   def _draw_target(self, x: float, y: float, alpha: float) -> None:
     if self.set_speed_target is None:
       return
-    text = self.set_speed_target.text
-    size = measure_text_cached(self._font_semi_bold, text, FONT_SIZES.target)
+    text, font_size = fit_text(lambda t, s: measure_text_cached(self._font_semi_bold, t, s).x, self.set_speed_target.text,
+                               FONT_SIZES.target, TARGET_MIN_FONT, TARGET_MAX_WIDTH - 2 * TARGET_PAD_X)
+    size = measure_text_cached(self._font_semi_bold, text, font_size)
     pill = rl.Color(TARGET_PILL_COLOR.r, TARGET_PILL_COLOR.g, TARGET_PILL_COLOR.b, int(TARGET_PILL_COLOR.a * alpha))
     rl.draw_rectangle_rounded(rl.Rectangle(x, y, size.x + 2 * TARGET_PAD_X, TARGET_PILL_HEIGHT), 0.5, 8, pill)
-    color = rl.Color(TARGET_COLOR.r, TARGET_COLOR.g, TARGET_COLOR.b, int(255 * alpha))
     rl.draw_text_ex(self._font_semi_bold, text, rl.Vector2(x + TARGET_PAD_X, y + (TARGET_PILL_HEIGHT - size.y) / 2),
-                    FONT_SIZES.target, 0, color)
+                    font_size, 0, self._target_color(self.set_speed_target, alpha))
 
   def _draw_current_speed(self, rect: rl.Rectangle) -> None:
     """Draw the current vehicle speed and unit."""

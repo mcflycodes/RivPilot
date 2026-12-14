@@ -46,7 +46,13 @@ Card reads the personality persisted by selfdrived through its existing 0.1-seco
 parameter polling; its service subscriptions are unchanged. An offset lookup or
 calculation failure uses the stored offset without resetting or faulting the camera
 observer. It remains log-only and never writes the car-source
-speed-limit control input. SET/TARGET display behavior is unchanged.
+speed-limit control input.
+
+The comma four HUD's line under the set speed shows the qualified limit in every
+profile, with the target the planner applies beside it when they differ (`LIMIT 75 (81)`
+in Standard under an 85 mph selection, a neutral `LIMIT 75` in Aggressive). It shows
+only what the planner publishes and never names the offset; see
+[Speed Limit Assist](SPEED_LIMIT_ASSIST.md).
 
 Tests pin the resolver and recovery method from main `732d9fbd`, compare 1,000
 randomized frames per equivalence case, and cover repeated button cycles, real

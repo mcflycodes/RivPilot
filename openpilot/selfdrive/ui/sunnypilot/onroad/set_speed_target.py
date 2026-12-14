@@ -3,9 +3,17 @@
 The big number is always the driver's cruise selection (carState.vCruiseCluster). While openpilot longitudinal control
 is actually active, and once the planner has caught up with the selection, a planner effective base target
 (longitudinalPlanSP.finalLimiter.baseTarget) at least 1 mph from the selection gets a compact line under the box that
-names it and why, for example LIMIT 38, LIMIT 29 HELD, SIGN 50, CURVE 41, MAP 35 or TARGET 44. LIMIT and SIGN need a
-qualified Assist limit behind that very target. Planners without the final-limiter explanation, or messages without it,
-fall back to the Assist target.
+names it and why, for example CURVE 41, MAP 35 or TARGET 44. Planners without the final-limiter explanation, or messages
+without it, fall back to the Assist target.
+
+A Speed Limit Assist target (LIMIT, or SIGN for a sign-confirmed limit) names the qualified limit the planner publishes
+(assist.appliedLimit) and, when it rounds differently, the target the planner publishes beside it in brackets:
+LIMIT 75 (81), LIMIT 25 (29) HELD, SIGN 40 (46). Only published facts are shown: no offset is named or inferred. The line
+is visible exactly when main shows one, with one addition: a fresh, active limit whose target is closer to the selection
+than 1 mph, yellow while it is below the selection beyond float32 precision (or a reported sign raise above it), and as
+LIMIT 75 in a neutral colour when the planner aims for the selection itself (the planner is not lowering the speed). The
+limit is named only when every field that depends on is a real value of its type (booleans that are bools, speeds that
+are finite floats); otherwise the line is main's.
 
 The box stays up under small alerts, compact in the bottom left and clear of the torque bar at its largest, and is
 taken off at once (no fade over the alert) under mid and full alerts.
@@ -15,6 +23,8 @@ Pure: no raylib or UI state, so the host gates test it directly. Nothing here ra
 import math
 from dataclasses import dataclass
 from enum import Enum
+
+import numpy as np
 
 from openpilot.cereal import custom, log
 from openpilot.common.constants import CV
@@ -34,6 +44,13 @@ SELECTION_SETTLE_NS = 200_000_000
 
 LIMIT, SIGN, CURVE, MAP, TARGET = "LIMIT", "SIGN", "CURVE", "MAP", "TARGET"
 HELD = "HELD"
+# the planner aims for the selection itself: Rivian's vCruiseCluster is its vCruise (no speedCluster), and the target is
+# float32 on the wire (about 4e-6 m/s at 40 m/s), so a target this close to the selection is not lowering or raising it
+AT_SELECTION = 0.001  # m/s
+# the planner's own ceiling on an Assist target (assist_safety.target_ceiling: the Rivian's 85 mph maximum set speed, within
+# cruise V_CRUISE_MAX 145 km/h). A selection stored at or above it (85 mph as 136.8 km/h) is aimed for at the ceiling,
+# which is not a cap by the limit.
+PLANNER_CEILING = min(85 * CV.MPH_TO_MS, 145 * CV.KPH_TO_MS)
 
 # the mici torque bar at its largest (torque_bar.py TorqueBar._render at |torque| = 1, full alpha); the end caps reach past
 # the angle span (its own TODO), so the envelope adds the cap radius on both sides
@@ -149,10 +166,27 @@ class TargetLine:
   kind: str  # LIMIT, SIGN, CURVE, MAP or TARGET
   value: int  # the target in the driver's units
   held: bool = False  # Speed Limit Assist holding through data loss or grace
+  limit: int | None = None  # LIMIT and SIGN: the qualified limit (assist.appliedLimit) in the driver's units
+  # the target lowers or raises the speed (yellow); False: a qualified limit shown whose target is the selection (neutral)
+  applies: bool = True
+
+  @property
+  def number_text(self) -> str:
+    if self.limit is None:
+      return f"{self.value}"
+    # the target beside the limit only when it lowers or raises the speed and reads differently
+    return f"{self.limit}" + (f" ({self.value})" if self.applies and self.value != self.limit else "")
 
   @property
   def value_text(self) -> str:
-    return f"{self.value}" + (f" {HELD}" if self.held else "")
+    return self.number_text + (f" {HELD}" if self.held else "")
+
+  @property
+  def compact_lines(self) -> tuple[str, str]:
+    """The two lines of the compact column: a held limit and its target are too wide for one, so HELD joins the kind."""
+    if self.limit is not None and self.held:
+      return f"{self.kind} {HELD}", self.number_text
+    return self.kind, self.value_text
 
   @property
   def text(self) -> str:
@@ -257,21 +291,18 @@ def _kind(target: float, source: str, assist) -> tuple[str, bool]:
   return TARGET, False
 
 
-def target_line(sm, received: bool, long_active: bool, set_speed_kph: float, metric: bool, settled: bool = True) -> TargetLine | None:
-  """The planner's effective target, when it is at least 1 mph from the driver's set speed; otherwise None.
+CAP_SOURCES = ("curveSpeed", "sccVision", "sccMap")  # caps that are never the Assist's: no Assist label on their target
 
-  received: longitudinalPlanSP arrived since going onroad. long_active: long_control_active(). settled: the planner frame
-  is newer than the last selection change (SelectionTracker)."""
-  if not received or not long_active or not settled or not 0. < set_speed_kph < 255. or not _service_ok(sm, 'longitudinalPlanSP'):
-    return None
-  try:
-    plan = sm['longitudinalPlanSP']
-  except (KeyError, TypeError):
-    return None
-  assist = _field(_field(plan, 'speedLimit'), 'assist')
+
+def _legacy_line(plan, assist, set_speed_kph: float, metric: bool) -> TargetLine | None:
+  """The line as main shows it: the planner's effective target, when it is at least 1 mph from the set speed, with no limit
+  named. Missing or unreadable final-limiter telemetry falls back to the Assist target, except that a curve or map target
+  that cannot be read never becomes the Assist's."""
   limiter = _field(plan, 'finalLimiter')
   target, source = _speed(_field(limiter, 'baseTarget', math.nan)), _source_name(_field(limiter, 'baseSource'))
   if not _valid_speed(target):
+    if source in CAP_SOURCES:
+      return None
     # no final-limiter explanation (an older planner or schema): the Assist target, if Assist has one
     target = _speed(_field(assist, 'vTarget', math.nan))
     if not (_field(assist, 'effectiveTargetValid', False) and _valid_speed(target)):
@@ -284,3 +315,80 @@ def target_line(sm, received: bool, long_active: bool, set_speed_kph: float, met
     return None  # never a second line repeating the set speed
   kind, held = _kind(target, source, assist)
   return TargetLine(kind, value, held)
+
+
+def _real_speed(value) -> float:
+  """A published speed that is a finite real float (not an int, a bool or a numeric string) and a real speed, else NaN."""
+  if not isinstance(value, (float, np.floating)):
+    return math.nan
+  value = float(value)
+  return value if _valid_speed(value) else math.nan
+
+
+@dataclass(frozen=True)
+class AssistFacts:
+  """The published fields a line naming the limit depends on, every one a real value of its type."""
+  target: float  # finalLimiter.baseTarget, m/s
+  source: str  # finalLimiter.baseSource
+  limit: float  # assist.appliedLimit, m/s
+  stale: bool
+  active: bool
+  raised: bool  # assist.signConfirmedRaise: the planner reports a sign raise above the selection
+
+
+def _assist_facts(plan, assist) -> AssistFacts | None:
+  """The facts, or None when any is missing or not a real value of its type: booleans that are bools (type(x) is bool),
+  speeds that are finite real floats. effectiveTargetValid must be True."""
+  limiter = _field(plan, 'finalLimiter')
+  target, limit = _real_speed(_field(limiter, 'baseTarget')), _real_speed(_field(assist, 'appliedLimit'))
+  v_target = _real_speed(_field(assist, 'vTarget'))
+  flags = {name: _field(assist, name) for name in ('effectiveTargetValid', 'stale', 'active', 'signConfirmed', 'signConfirmedRaise')}
+  if math.isnan(target) or math.isnan(limit) or math.isnan(v_target) or any(type(flag) is not bool for flag in flags.values()):
+    return None
+  if flags['effectiveTargetValid'] is not True:
+    return None
+  return AssistFacts(target, _source_name(_field(limiter, 'baseSource')), limit, flags['stale'], flags['active'],
+                     flags['signConfirmedRaise'])
+
+
+def target_line(sm, received: bool, long_active: bool, set_speed_kph: float, metric: bool, settled: bool = True) -> TargetLine | None:
+  """The line under the set speed. Visible exactly when main shows it (the planner's effective target at least 1 mph from
+  the set speed), except that a fresh, active Assist limit also shows when its target is closer: yellow while it is below
+  the set speed at all (and not the planner's ceiling) or a reported sign raise is above it, neutral (applies=False) when
+  it is the set speed or the ceiling at or below it, and nothing otherwise. An Assist line names its qualified limit, and
+  its target when they differ, only when every field that depends on is valid and its colour has one of those reasons;
+  otherwise the line is main's.
+
+  received: longitudinalPlanSP arrived since going onroad. long_active: long_control_active(). settled: the planner frame
+  is newer than the last selection change (SelectionTracker)."""
+  if not received or not long_active or not settled or not 0. < set_speed_kph < 255. or not _service_ok(sm, 'longitudinalPlanSP'):
+    return None
+  try:
+    plan = sm['longitudinalPlanSP']
+  except (KeyError, TypeError):
+    return None
+  assist = _field(_field(plan, 'speedLimit'), 'assist')
+  legacy = _legacy_line(plan, assist, set_speed_kph, metric)
+  facts = _assist_facts(plan, assist)
+  if facts is None:
+    return legacy
+  kind, held = _kind(facts.target, facts.source, assist)  # the source first, as on main: a curve or map cap is never a limit
+  if kind not in (LIMIT, SIGN):
+    return legacy
+  named = TargetLine(kind, speed_value(facts.target, metric), held, speed_value(facts.limit, metric))
+  selection = set_speed_kph * CV.KPH_TO_MS
+  caps = facts.target < min(selection, PLANNER_CEILING) - AT_SELECTION  # below the selection, and not the planner's ceiling
+  raises = facts.raised and facts.target > selection  # a confirmed sign raise the planner reports above the selection
+  if legacy is not None:
+    # main shows this line (held or not): named by its limit when its colour has a reason, else main's line exactly
+    return named if caps or raises else legacy
+  if facts.stale or not facts.active:
+    return None  # only a fresh, active limit adds a line
+  if caps or raises:
+    return named  # yellow: a cap below the selection by any amount, or a reported raise above it
+  at_selection = abs(facts.target - selection) <= AT_SELECTION
+  at_ceiling = abs(facts.target - PLANNER_CEILING) <= AT_SELECTION and selection >= PLANNER_CEILING - AT_SELECTION
+  if at_selection or at_ceiling:
+    # the planner aims for the selection itself (or its ceiling, at or below it): the limit is not lowering the speed
+    return TargetLine(kind, named.value, held, named.limit, applies=False)
+  return None  # above the selection with no reported raise: nothing new
