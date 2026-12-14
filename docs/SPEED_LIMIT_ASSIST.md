@@ -139,6 +139,25 @@ The display uses the planner's
 published data (`finalLimiter.baseTarget` and `baseSource`, with Assist's `stale` and
 `signConfirmed`, and Assist's own target when the final limiter is absent), not a new candidate.
 
+On the comma four, a line that names a limit (`LIMIT` or `SIGN`) is shown as a **speed-limit sign** in the
+top right of the road view instead, just left of the status dot and level with its highest position: a
+white US plate (SPEED LIMIT over the number) in mph, a round red-ring sign in km/h. The sign follows the
+line exactly. It appears when that line would, and shows the qualified limit. A yellow badge beside it
+shows the planner's target (`81`) exactly when the line would be yellow: a real cap below your selection,
+or a reported sign raise above it. A neutral line (`LIMIT 75` at your selection) is the sign alone. A held
+line dims the sign under a small `HELD` tag. A small disc on the sign's corner names the source: a camera
+when the camera reads the number on the sign (or the limit is sign-confirmed), otherwise a map pin. A camera
+reading that differs from the limit in use shows as a small camera tag with its own number beside the sign.
+With no limit line, the sign shows the camera's reading alone (camera disc, no badge), with the same validity
+rules the camera chip had. `CURVE`, `MAP` and `TARGET` lines, and an unnamed line, stay under the set speed.
+Like the chip it replaces, the sign hides while any alert shows; under a small alert the compact set speed
+keeps its limit text. Everything the sign draws stays within the sign's height near the top of the view,
+clear of the status dot, the set-speed box and the right blind-spot indicator, and above where the path and
+lane lines normally meet the horizon. When
+the view is too narrow for that (the navigation panel takes most of it), no sign is drawn and the line under
+the set speed carries the limit. At night the sign's white is toned down, using the light level the UI
+already derives from the road camera's exposure to set the screen brightness.
+
 Lower signs are anticipated using stopping distance to the offset target, plus the
 two-second qualification distance, including when the current sign is unknown and
 the upcoming sign is below ego speed. SLA acceleration feedforward is used only
@@ -273,7 +292,9 @@ In either UI, **Speed Limit Assist → Off** removes the limit cap. **Combined s
 Off** restores ordinary Autospeed with Legacy off; it does not switch Legacy on.
 Legacy remains its own explicit choice. Change these settings while parked.
 
-The smaller **camera** sign shows the Rivian camera reading beside the map limit.
+The smaller **camera** sign shows the Rivian camera reading beside the map limit (on the
+comma four, on the speed-limit sign described above: as the sign itself when there is no limit line,
+as its camera disc when it agrees, as a camera tag when it differs).
 It disappears on invalid/unknown values, checksum or counter errors, missing unit
 information, or more than two seconds without a frame. It is display-only and does
 not change the map sign or any control target, unless the opt-in sign-confirmed
@@ -291,9 +312,9 @@ backup preserves deliberate Assist/Combined Off choices without re-migrating the
 A build-3 backup without the marker does not remove version 4 from an already
 migrated device. Migration remains startup-only.
 
-After installation, check the mici camera sign placement (HUD x + 205) on the
-parked device for readability beside the map limit. This placement has not been
-validated on-device; the tici sign behavior is unchanged.
+After installation, check the comma four speed-limit sign (top right, left of the status
+dot) on the parked device for readability. Its placement has not been validated on-device;
+the tici sign behavior is unchanged.
 
 ## Build 6: sign-confirmed raise (opt-in)
 

@@ -5,13 +5,15 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 import raylib_nb as rl
-from openpilot.selfdrive.ui.sunnypilot.onroad.camera_limit import draw_camera_limit
+from openpilot.selfdrive.ui.sunnypilot.onroad.camera_limit import camera_limit_value
 
 from opendbc.car.rivian.values import RivianFlags
-from openpilot.selfdrive.ui.sunnypilot.onroad.set_speed_target import SelectionTracker, long_control_active, target_line
+from openpilot.selfdrive.ui.sunnypilot.onroad.set_speed_target import Box, SelectionTracker, long_control_active, target_line
+from openpilot.selfdrive.ui.sunnypilot.onroad.speed_limit_sign import names_limit, plate_white, set_speed_keepout, sign_layout, sign_state
+from openpilot.selfdrive.ui.sunnypilot.mici.onroad.speed_limit_sign import draw_speed_limit_sign
 from openpilot.selfdrive.ui.sunnypilot.onroad.sla_target import sla_target_display
 from openpilot.common.params import Params
-from openpilot.selfdrive.ui.mici.onroad.hud_renderer import HudRenderer
+from openpilot.selfdrive.ui.mici.onroad.hud_renderer import FONT_SIZES, HudRenderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.blind_spot_indicators import BlindSpotIndicators
 from openpilot.selfdrive.ui.sunnypilot.onroad.lane_centering_indicator import LaneCenteringIndicator
 from openpilot.selfdrive.ui.sunnypilot.onroad.lateral_mode import lateral_mode
@@ -19,6 +21,7 @@ from openpilot.selfdrive.ui.sunnypilot.onroad.model_speed_button import (ModelSp
                                                                         REFUSED_LABEL, model_has_speed, model_map_warning, model_map_unknown, UNKNOWN_MAP_LABEL)
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import MousePos
+from openpilot.system.ui.lib.text_measure import measure_text_cached
 
 # tap target over the MAX box in the top-left corner (the box is about 162 px wide and ends near 145 px down)
 MAX_TAP_WIDTH = 162
@@ -45,6 +48,9 @@ class HudRendererSP(HudRenderer):
     self._max_was_showing = False
     self._hud_tap_consumed = False
     self._selection = SelectionTracker()
+    # the speed-limit sign in the top right: what it shows (from the line and the camera), and where, this frame
+    self._sign_state = None
+    self._sign_layout = None
 
   def _update_state(self) -> None:
     super()._update_state()
@@ -89,6 +95,11 @@ class HudRendererSP(HudRenderer):
       line = None
     self.set_speed_target = line
     try:
+      camera = camera_limit_value(ui_state.sm, ui_state.received_since_started("carStateSP"), ui_state.is_metric)
+      self._sign_state = sign_state(line, camera, ui_state.is_metric)
+    except Exception:
+      self._sign_state = None
+    try:
       assist_applies = sla_target_display(ui_state.sm, received, self._engaged, ui_state.is_metric) is not None
     except Exception:
       assist_applies = False
@@ -103,12 +114,33 @@ class HudRendererSP(HudRenderer):
     self._sp_engaged = sp_engaged
 
   def _render(self, rect: rl.Rectangle) -> None:
+    # laid out first: the line under the set speed leaves a limit to the sign only when the sign is drawn. Like the
+    # camera chip before it, the sign hides while any alert shows (the compact set speed keeps its limit text)
+    try:
+      self._sign_layout = self._layout_sign(rect) if self._can_draw_top_icons and self._sign_state is not None else None
+    except Exception:
+      self._sign_layout = None  # never raise onroad: the line under the set speed keeps the limit
     super()._render(rect)
-    if self._can_draw_top_icons:
-      draw_camera_limit(ui_state.sm, ui_state.received_since_started("carStateSP"), ui_state.is_metric,
-                        self._font_semi_bold, rect.x + 205, rect.y + 145)
+    if self._sign_layout is not None:
+      try:
+        draw_speed_limit_sign(self._sign_state, self._sign_layout, plate_white(ui_state.light_sensor),
+                              (self._font_bold, self._font_display, self._font_semi_bold))
+      except Exception:
+        pass
     self.blind_spot_indicators.render(rect)
     self.lane_centering_indicator.render(rect)
+
+  def _layout_sign(self, rect: rl.Rectangle):
+    view = Box(rect.x, rect.y, rect.width, rect.height)
+    number = measure_text_cached(self._font_display, self._set_speed_text_and_colors(1.0)[0], FONT_SIZES.set_speed).x if self.is_cruise_set else 0.
+    keepout = set_speed_keepout(view, number, MAX_TAP_WIDTH, MAX_TAP_HEIGHT)
+    return sign_layout(view, keepout, self._sign_state, lambda text, size: measure_text_cached(self._font_semi_bold, text, size).x)
+
+  def _draw_target(self, x: float, y: float, alpha: float) -> None:
+    # the sign carries a line that names a limit; CURVE, MAP, TARGET and unnamed lines stay under the set speed
+    if self._sign_layout is not None and names_limit(self.set_speed_target):
+      return
+    super()._draw_target(x, y, alpha)
 
   def _torque_toggle_ctx(self) -> bool:
     # C4 wheel is display-only for Experimental (no shared ExpButton), so unlike the big-UI path
