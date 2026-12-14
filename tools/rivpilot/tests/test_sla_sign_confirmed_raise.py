@@ -1195,4 +1195,3 @@ def test_mici_line_for_a_sign_confirmed_limit_near_the_selection(rig, set_kph, e
   assert (line.text, line.applies) == expected
   assert line.limit == speed_value(assist.appliedLimit, False) == 40 and line.value == speed_value(rig.planner.output_v_target, False)
   assert assist.signConfirmed and rig.planner.output_v_target == pytest.approx(46 * MPH)  # 40 + 15%: a cap, a raise or the selection
-

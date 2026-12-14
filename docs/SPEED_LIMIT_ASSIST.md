@@ -118,18 +118,21 @@ override) and the planner's effective target is at least 1 mph away from it, a l
 box shows that target. A Speed Limit Assist target names the qualified limit the planner publishes
 (`appliedLimit`) and, when it rounds differently, the target the planner publishes beside it in
 brackets: `LIMIT 75 (81)`, `LIMIT 25 (29) HELD` through grace or retention, `SIGN 40 (46)` for a
-sign-confirmed limit, or just `LIMIT 75` when the target reads the same as the limit. It is yellow
-whenever that target is below your selection by any amount (beyond float32 precision), and for a
-sign raise above it. A fresh, active limit whose target is your selection, or the planner's own
-85 mph ceiling when your selection is at or above it, is not lowering the speed and shows as
-`LIMIT 75` in a neutral colour. At a 75 mph limit under an 85 mph selection that gives Aggressive
-a neutral `LIMIT 75`, Standard a yellow `LIMIT 75 (81)` and Relaxed a yellow `LIMIT 75`. The line
-shows only what the planner publishes: it never names or infers an offset. `LIMIT` and `SIGN` need
-every Assist input they name to be present and real values of their type (`effectiveTargetValid`,
-`stale` and `active` booleans, `appliedLimit` and `vTarget` finite positive speeds, never strings);
-otherwise the line reads `TARGET` and the target, or nothing near your selection. A curve or map
-cap keeps its own `CURVE` or `MAP` line. A zero or invalid target, an ACC cancel, a stale limit
-that is not capping, or a planner frame from before your last set-speed change shows no line.
+sign-confirmed limit, or just `LIMIT 75` when the target reads the same as the limit. The line is
+visible exactly when it was before this naming, with one addition: a fresh (not stale), active
+limit also shows when its target is within 1 mph of your selection. That line is yellow while the
+target is below your selection by any amount (beyond float32 precision) or a reported sign raise
+is above it, and a neutral `LIMIT 75` when the target is your selection, or the planner's own
+85 mph ceiling when your selection is at or above it: the limit is not lowering the speed. At a
+75 mph limit under an 85 mph selection that gives Aggressive a neutral `LIMIT 75`, Standard a
+yellow `LIMIT 75 (81)` and Relaxed a yellow `LIMIT 75`. The line shows only what the planner
+publishes: it never names or infers an offset. The limit is named only when every field it
+depends on is a real value of its type (`effectiveTargetValid`, `stale`, `active`, `signConfirmed`
+and `signConfirmedRaise` booleans; `baseTarget`, `appliedLimit` and `vTarget` finite positive
+floats, never strings); otherwise the line is the target alone, exactly as before. A curve or map
+cap keeps its own `CURVE` or `MAP` line, and one whose target cannot be read shows nothing rather
+than the Assist's. A zero or invalid target, an ACC cancel, a stale limit within 1 mph, or a
+planner frame from before your last set-speed change shows no line.
 The display uses the planner's
 published data (`finalLimiter.baseTarget` and `baseSource`, with Assist's `stale` and
 `signConfirmed`, and Assist's own target when the final limiter is absent), not a new candidate.

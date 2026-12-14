@@ -147,7 +147,7 @@ def test_a_set_press_never_flashes_a_target_from_the_previous_selection():
 # B3: never raise, fall back to the Assist target
 
 def test_without_the_final_limiter_the_assist_target_is_used():
-  assert line(plan(None, assist_target=29 * MPH, limit=25 * MPH, stale=True)).text == 'LIMIT 25 (29) HELD'
+  assert line(plan(None, assist_target=29 * MPH, limit=25 * MPH, stale=True)).text == 'LIMIT 29 HELD'  # missing telemetry: main's line exactly
   assert line(plan(None)) is None
 
 
@@ -165,7 +165,7 @@ def assist(**kw):
   SimpleNamespace(speedLimit=SimpleNamespace(assist=assist()), finalLimiter=SimpleNamespace(baseTarget='junk', baseSource='junk')),
 ], ids=['none', 'missing', 'no-fields', 'none-fields', 'nan', 'junk'])
 def test_a_missing_or_broken_final_limiter_falls_back_to_assist(plan_sp):
-  assert line(SM({'longitudinalPlanSP': plan_sp})).text == 'LIMIT 25 (29) HELD'
+  assert line(SM({'longitudinalPlanSP': plan_sp})).text == 'LIMIT 29 HELD'  # missing telemetry: main's line exactly
 
 
 @pytest.mark.parametrize('plan_sp', [
@@ -551,7 +551,7 @@ def test_the_hud_update_never_raises_on_a_partial_planner_message(plan_sp):
 def test_the_hud_shows_the_assist_target_from_the_field_limited_shape():
   hud = sp_hud(planner_sm(FIELD_LIMITED[0]), Clock())
   hud._update_state()
-  assert hud.set_speed_target.text == 'LIMIT 25 (29) HELD'
+  assert hud.set_speed_target.text == 'LIMIT 29 HELD'  # missing telemetry: main's line exactly
 
 
 # C2: the first carState frame with ACC off hides the target
@@ -670,16 +670,32 @@ def test_every_number_is_the_published_limit_or_target_at_any_selection():
       assert result.text == expected, (factor, set_mph)
 
 
-@pytest.mark.parametrize('set_kph, expected', [
-  (75.6, ('SIGN 40 (46)', True)),  # 47 mph: a confirmed 40 + 15% caps it
-  (74.0, ('SIGN 40 (46)', True)),  # 46 mph stored as 74.0 km/h (45.98 mph): 46.0 raises it, by 0.02 mph
-  (46 * MPH * CV.MS_TO_KPH, ('SIGN 40', False)),  # exactly 46 mph: the planner aims for the selection
-  (72.4, ('SIGN 40 (46)', True)),  # 45 mph: a raise above the selection stays yellow
+@pytest.mark.parametrize('set_kph, raised, expected', [
+  (75.6, False, ('SIGN 40 (46)', True)),  # 47 mph: a confirmed 40 + 15% caps it
+  (74.0, True, ('SIGN 40 (46)', True)),  # 46 mph stored as 74.0 km/h (45.98 mph): 46.0 raises it, by 0.02 mph
+  (46 * MPH * CV.MS_TO_KPH, False, ('SIGN 40', False)),  # exactly 46 mph: the planner aims for the selection
+  (72.4, True, ('SIGN 40 (46)', True)),  # 45 mph: a raise above the selection stays yellow
 ], ids=['47', '46-stored', '46-exact', '45'])
-def test_a_sign_confirmed_limit_near_the_selection(set_kph, expected):
+def test_a_sign_confirmed_limit_near_the_selection(set_kph, raised, expected):
   limit, target = f32(40 * MPH), f32(40 * MPH * 1.15)
-  sm = plan(target, 'cruise', assist_target=target, limit=limit, sign=True, raised=target > set_kph * CV.KPH_TO_MS, active=True)
+  sm = plan(target, 'cruise', assist_target=target, limit=limit, sign=True, raised=raised, active=True)
   assert text(target_line(sm, True, True, set_kph, False)) == expected
+
+
+@pytest.mark.parametrize('above, raised, expected', [
+  (0.0005, True, ('SIGN 40 (46)', True)),  # a reported raise is yellow however small
+  (0.0005, False, ('SIGN 40', False)),  # float32 noise above the selection without a reported raise is the selection
+  (0.002, False, ('SIGN 40 (46)', True)),
+  (-0.0005, True, ('SIGN 40', False)),  # at the selection: nothing is raised
+  (-0.002, False, ('SIGN 40 (46)', True)),  # a cap, however small
+], ids=lambda v: str(v))
+def test_a_reported_raise_is_always_yellow(above, raised, expected):
+  set_kph = 74.0
+  target = set_kph * CV.KPH_TO_MS + above  # a plain float: the published value exactly
+  plan_sp = SimpleNamespace(finalLimiter=SimpleNamespace(baseTarget=target, baseSource=0), speedLimit=SimpleNamespace(assist=SimpleNamespace(
+    effectiveTargetValid=True, vTarget=target, appliedLimit=f32(40 * MPH), stale=False, active=True, signConfirmed=True,
+    signConfirmedRaise=raised)))
+  assert text(target_line(SM({'longitudinalPlanSP': plan_sp}), True, True, set_kph, False)) == expected
 
 
 @pytest.mark.parametrize('source, kind', [('curveSpeed', 'CURVE'), ('sccVision', 'CURVE'), ('sccMap', 'MAP')])
@@ -742,9 +758,34 @@ INVALID_INPUTS = [
 ]
 
 
+EXTRA_INVALID = [('signConfirmed', 'False'), ('signConfirmed', 1), ('signConfirmed', NO_VALUE), ('signConfirmedRaise', 'True'),
+                 ('signConfirmedRaise', NO_VALUE), ('vTarget', 38), ('appliedLimit', 33)]  # ints are not the published floats
+
+
+def main_module():
+  """main's set_speed_target (4a519536), pinned: the line the PR must match wherever it adds nothing."""
+  import hashlib
+  code = (Path(__file__).with_name('fixtures') / 'set_speed_target_4a519536.txt').read_text()
+  assert hashlib.sha256(code.encode()).hexdigest() == 'efc83c7d177745dbeefd87ba0034325bbfc7ec245f3786a6a7ada118f0222810'
+  namespace = {'__name__': __name__}
+  exec(compile(code, '<main-4a519536-set_speed_target>', 'exec'), namespace)
+  return SimpleNamespace(**namespace)
+
+
+MAIN = main_module()
+
+
+def mains(line, main_line) -> bool:
+  """The PR's line is main's line exactly: none when main shows none, else the same kind, target and HELD, no limit, yellow."""
+  if line is None or main_line is None:
+    return line is None and main_line is None
+  return (line.text, line.limit, line.applies) == (main_line.text, None, True) and (line.kind, line.value, line.held) == \
+         (main_line.kind, main_line.value, main_line.held)
+
+
 def invalid_assist(target, field, bad):
   fields = {'effectiveTargetValid': True, 'vTarget': target, 'appliedLimit': f32(75 * MPH), 'stale': False, 'signConfirmed': False,
-            'active': True}
+            'signConfirmedRaise': False, 'active': True}
   if bad is NO_VALUE:
     del fields[field]
   else:
@@ -766,16 +807,144 @@ def test_no_new_line_at_the_selection_without_every_valid_input(field, bad):
   assert text(target_line(invalid_plan(base, 0, 'signConfirmed', False), True, True, set_kph, False)) == ('LIMIT 75', False)
 
 
-@pytest.mark.parametrize('field, bad', [i for i in INVALID_INPUTS if i[0] != 'active' and i != ('stale', True)],
+# a held cap, or an inactive one main shows, is still named: those booleans are valid
+@pytest.mark.parametrize('field, bad', [i for i in INVALID_INPUTS if i not in (('stale', True), ('active', False))] + EXTRA_INVALID,
                          ids=lambda v: 'absent' if v is NO_VALUE else str(v))
 def test_a_cap_never_names_a_limit_without_every_valid_input(field, bad):
-  # below the selection the line may still show the target, as before, but never a limit (a held cap needs no active flag)
-  target = f32(75 * 1.08 * MPH)
-  result = target_line(invalid_plan(target, 3, field, bad), True, True, cruise_kph(85), False)
-  assert result is not None and result.limit is None and result.text in ('TARGET 81', 'TARGET 81 HELD'), result
-  valid = target_line(invalid_plan(target, 3, 'signConfirmed', False), True, True, cruise_kph(85), False)
+  # with any field invalid the line is main's, exactly: never a limit named, never a line main would not show
+  for target_mph, source in ((75 * 1.08, 3), (84.5, 3), (75 * 1.08, 0)):
+    target = f32(target_mph * MPH)
+    sm = invalid_plan(target, source, field, bad)
+    assert mains(target_line(sm, True, True, cruise_kph(85), False), MAIN.target_line(sm, True, True, cruise_kph(85), False)), target_mph
+  valid = target_line(invalid_plan(f32(75 * 1.08 * MPH), 3, 'signConfirmed', False), True, True, cruise_kph(85), False)
   assert text(valid) == ('LIMIT 75 (81)', True)
 
+
+# the PR adds a line only for a fresh, valid, active limit; everywhere else the line shows exactly when main's does
+
+def fields_plan(target, source, set_target=None, **assist_fields):
+  fields = {'effectiveTargetValid': True, 'vTarget': target if set_target is None else set_target, 'appliedLimit': f32(70 * MPH),
+            'stale': False, 'active': True, 'signConfirmed': False, 'signConfirmedRaise': False} | assist_fields
+  return SM({'longitudinalPlanSP': SimpleNamespace(finalLimiter=SimpleNamespace(baseTarget=target, baseSource=source),
+                                                   speedLimit=SimpleNamespace(assist=SimpleNamespace(**fields)))})
+
+
+def both(sm, set_kph):
+  return target_line(sm, True, True, set_kph, False), MAIN.target_line(sm, True, True, set_kph, False)
+
+
+def test_a_stale_cap_within_1_mph_stays_hidden_as_on_main():
+  # a stale 70 mph limit holding 80.5 under 81 (130.4 km/h): main shows nothing, and so does the PR
+  sm = fields_plan(f32(70 * 1.15 * MPH), 3, stale=True)
+  assert both(sm, cruise_kph(81)) == (None, None)
+  # the same held cap under 85, which main shows: named, with HELD
+  line, main_line = both(sm, cruise_kph(85))
+  assert (main_line.text, text(line)) == ('LIMIT 81 HELD', ('LIMIT 70 (81) HELD', True))
+  # and a fresh one under 81 is the one addition: a cap, however small
+  assert both(fields_plan(f32(70 * 1.15 * MPH), 3), cruise_kph(81))[1] is None
+  assert text(both(fields_plan(f32(70 * 1.15 * MPH), 3), cruise_kph(81))[0]) == ('LIMIT 70 (81)', True)
+
+
+@pytest.mark.parametrize('target', ['37.9', '38.0', b'38', 38, True], ids=['str', 'str-selection', 'bytes', 'int', 'bool'])
+def test_a_base_target_that_is_not_a_float_adds_nothing(target):
+  for set_kph in (cruise_kph(85), 136.8):  # at the selection, and the selection 85 mph
+    sm = fields_plan(target, 0, set_target=f32(38.))
+    line, main_line = both(sm, set_kph)
+    assert mains(line, main_line), (target, set_kph)
+  sm = fields_plan(target, 3, set_target=f32(38.))
+  assert mains(*both(sm, cruise_kph(95)))  # main shows a line for a parseable string: the PR shows the same, unnamed
+
+
+@pytest.mark.parametrize('source', [1, 2, 4, 'curveSpeed', 'sccMap'])
+@pytest.mark.parametrize('target', [math.nan, math.inf, None, 'junk', -1.], ids=['nan', 'inf', 'none', 'junk', 'negative'])
+def test_an_unreadable_curve_or_map_target_never_becomes_the_assists(source, target):
+  # main falls through to the Assist's 81; that would label a curve or map cap as the limit's: the PR shows nothing
+  sm = fields_plan(target, source, set_target=f32(75 * 1.08 * MPH), appliedLimit=f32(75 * MPH))
+  line, main_line = both(sm, cruise_kph(85))
+  assert line is None and main_line.text == 'LIMIT 81'
+
+
+def test_missing_final_limiter_telemetry_keeps_mains_fallback():
+  for plan_sp in (SimpleNamespace(speedLimit=SimpleNamespace(assist=assist())),
+                  SimpleNamespace(speedLimit=SimpleNamespace(assist=assist()), finalLimiter=SimpleNamespace(baseTarget=math.nan, baseSource=3)),
+                  SimpleNamespace(speedLimit=SimpleNamespace(assist=assist(active=True, signConfirmedRaise=False)), finalLimiter=None)):
+    line, main_line = both(SM({'longitudinalPlanSP': plan_sp}), cruise_kph(56))
+    assert mains(line, main_line) and line.text == 'LIMIT 29 HELD'
+
+
+@pytest.mark.parametrize('field, bad', [('active', 'True'), ('active', 1), ('signConfirmed', 'False'), ('signConfirmed', 0),
+                                        ('signConfirmedRaise', 'False'), ('stale', 'False'), ('effectiveTargetValid', 'True')],
+                         ids=lambda v: repr(v))
+def test_a_flag_that_is_not_a_bool_never_gets_the_new_format(field, bad):
+  for target_mph, set_mph in ((75 * 1.08, 81), (75 * 1.08, 85), (85, 85), (75 * 1.15, 81)):  # near, far, at, above
+    sm = fields_plan(f32(target_mph * MPH), 3 if target_mph * MPH < cruise_kph(set_mph) * CV.KPH_TO_MS else 0, appliedLimit=f32(75 * MPH),
+                     **({'signConfirmed': True} | {field: bad}))
+    line, main_line = both(sm, cruise_kph(set_mph))
+    assert mains(line, main_line), (target_mph, set_mph, line, main_line)
+
+
+def optional(rng, values):
+  return values[int(rng.integers(len(values)))]
+
+
+def fuzz_plan(rng, set_kph):
+  selection = set_kph * CV.KPH_TO_MS
+  near = [selection, selection - 0.0005, selection - 0.002, selection + 0.0005, selection + 0.002, selection - 0.3 * MPH,
+          selection - 0.95 * MPH, selection - 1.2 * MPH, selection - 6 * MPH, selection + 6 * MPH, sst.PLANNER_CEILING]
+  floats = near + [f32(v) for v in near]
+  target = optional(rng, floats * 3 + [math.nan, math.inf, -1., 0., None, '37.9', 'junk', 30, True, NO_VALUE])
+  limiter = {'baseTarget': target, 'baseSource': optional(rng, [0, 0, 3, 3, 1, 2, 4, 9, 'curveSpeed', 'cruise', 'junk', None, NO_VALUE])}
+  booleans = [True, False, True, False, 1, 0, 'True', 'False', None, NO_VALUE]
+  limits = [f32(70 * MPH), f32(75 * MPH), f32(40 * MPH)] * 4 + [0., math.nan, '33.5', 33, NO_VALUE]
+  v_target = target if isinstance(target, float) and rng.integers(4) else optional(rng, floats + [math.nan, '38', 38, NO_VALUE])
+  assist = {'effectiveTargetValid': optional(rng, [True] * 20 + booleans), 'vTarget': v_target, 'appliedLimit': optional(rng, limits),
+            'stale': optional(rng, [False] * 12 + booleans), 'active': optional(rng, [True] * 12 + booleans),
+            'signConfirmed': optional(rng, [False] * 12 + booleans), 'signConfirmedRaise': optional(rng, [False] * 12 + booleans)}
+  def namespace(d):
+    return SimpleNamespace(**{k: v for k, v in d.items() if v is not NO_VALUE})
+  parts = {'finalLimiter': namespace(limiter), 'speedLimit': SimpleNamespace(assist=namespace(assist))}
+  if not rng.integers(15):
+    del parts['finalLimiter']
+  return SM({'longitudinalPlanSP': SimpleNamespace(**parts)}), limiter, assist
+
+
+def strict_facts(limiter, assist):
+  """An independent statement of what makes a published Assist line valid."""
+  def speed(v):
+    return type(v) is float and math.isfinite(v) and 0. < v < 255. / 3.6
+  flags = ('effectiveTargetValid', 'stale', 'active', 'signConfirmed', 'signConfirmedRaise')
+  return (speed(limiter.get('baseTarget')) and speed(assist.get('vTarget')) and speed(assist.get('appliedLimit'))
+          and all(type(assist.get(f)) is bool for f in flags) and assist['effectiveTargetValid'] is True)
+
+
+def test_differential_the_pr_adds_lines_only_for_a_fresh_valid_active_limit():
+  rng = np.random.default_rng(85)
+  counts = {'same': 0, 'named': 0, 'added': 0, 'neutral': 0, 'suppressed': 0, 'none': 0}
+  for i in range(12000):
+    set_kph = optional(rng, [cruise_kph(45), cruise_kph(46), 74.0, cruise_kph(81), cruise_kph(85), 136.8, 100.])
+    sm, limiter, assist = fuzz_plan(rng, set_kph)
+    line, main_line = both(sm, set_kph)
+    where = (i, set_kph, limiter, assist, line, main_line)
+    fresh = strict_facts(limiter, assist) and assist['stale'] is False and assist['active'] is True
+    source = sst._source_name(limiter.get('baseSource'))
+    if line is None and main_line is None:
+      counts['none'] += 1
+    elif line is None:  # only main's fall-through from an unreadable curve or map target to the Assist's
+      assert source in sst.CAP_SOURCES and not sst._valid_speed(sst._speed(limiter.get('baseTarget', math.nan))), where
+      counts['suppressed'] += 1
+    elif main_line is None:  # an addition: only a fresh, valid, active limit
+      assert fresh and line.kind in ('LIMIT', 'SIGN') and line.limit is not None, where
+      counts['neutral' if not line.applies else 'added'] += 1
+    elif line.limit is None:
+      assert mains(line, main_line), where
+      counts['same'] += 1
+    else:  # main's line, named by its limit: only with every field valid, the same kind, target and HELD
+      assert strict_facts(limiter, assist) and line.applies, where
+      assert (line.kind, line.value, line.held) == (main_line.kind, main_line.value, main_line.held), where
+      counts['named'] += 1
+    if line is not None and line.limit is not None:
+      assert line.limit == speed_value(assist['appliedLimit'], False) and line.value == speed_value(limiter['baseTarget'], False), where
+  assert min(counts.values()) > 20, counts
 
 def test_the_hud_shows_a_limit_that_is_not_lowering_and_keeps_the_box_up():
   clock = Clock()
@@ -902,4 +1071,3 @@ def test_the_compact_line_draws_kind_over_limit_and_target(line, drawn_text, col
   assert len(pills) == 1 and (pills[0][1].x, pills[0][1].y, pills[0][1].width, pills[0][1].height) == (below.x, below.y, below.w, below.h)
   for _, drawn, pos, size, _ in texts[1:]:  # whole, never cut short, and inside the column
     assert '.' not in drawn and below.x <= pos.x and pos.x + inter(INTER_SEMIBOLD_LINE)(drawn, size) <= below.right
-
