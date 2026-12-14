@@ -39,15 +39,17 @@ has **111 cases in 37 test functions**, versus 49 cases at the reviewed head.
 Existing combined-speed/OSM test files and replay harnesses are untouched.
 
 Run these commands from a task worktree with `TMPDIR` in dedicated project scratch
-space. The Ruff pin follows the current lock. The recorded run used Ruff 0.16.7.
+space. The testing extra installs Ruff from the lock. The recorded run used
+Ruff 0.16.7.
 
 ```bash
-uv run --no-sync --with pytest==9.2.0 --with pycryptodome --with ruff==0.17.6 python tools/rivpilot/gates.py
+uv sync --frozen --no-default-groups --extra testing
+uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/rivpilot/gates.py
 uv run --no-sync --with pytest==9.2.0 --with osmium==4.1.1 python -m pytest -q tools/rivpilot/osm/tests
 uv run --no-sync --with pytest==9.2.0 --with pycryptodome python -m pytest -q -p tools.rivpilot.tests.host_env tools/rivpilot/tests/test_combined*.py
 tools/rivpilot/test-tools.sh
 tools/rivpilot/check-spelling.sh
-uv run --no-sync --with ruff==0.17.6 ruff check tools/rivpilot/osm
+uv run --no-sync ruff check tools/rivpilot/osm
 ```
 
 Results:
