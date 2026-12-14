@@ -23,7 +23,8 @@ No support or response time is promised. Issues are welcome and pull requests ar
 
 The target is a Gen 1 Rivian R1T or R1S with a comma four and the xnor Extreme Dev Kit
 harness that AdventurePilot uses. All development and road use so far has been on one Gen 1
-R1T. **The R1S is untested in this fork**, as are other harnesses, vehicle firmware, devices,
+R1T with a comma four. **The R1S is untested in this fork**, as is the comma 3X user interface
+on the road, and other harnesses, vehicle firmware, devices,
 generations and vehicles. This is not a claim of general compatibility or road safety. Confirm
 hardware and vehicle support with AdventurePilot before installing.
 
@@ -66,15 +67,17 @@ release that contains them has been.
 | Feature or mode | Default | Status |
 |---|---|---|
 | Speed Limit Assist (map limit, Assist mode) | On for Rivian | Driven on one Gen 1 R1T |
-| Driving profile speed offset | On | Driven on one Gen 1 R1T |
-| Clear-road speed recovery (Autospeed) | On | Driven on one Gen 1 R1T |
-| Lane-change pause and driver-path release | Always (Rivian lane changes) | Driven on one Gen 1 R1T |
-| comma four set-speed display and target line | Always | Driven on one Gen 1 R1T (display only) |
+| Driving profile speed offset (Build 8) | On | Driven on one Gen 1 R1T; limited road use so far |
+| Clear-road speed recovery (Autospeed) | On | Driven on one Gen 1 R1T; the Build 8 near-target easing has had limited road use so far |
+| Lane-change pause | Always (Rivian lane changes) | Driven on one Gen 1 R1T |
+| Lane-change driver-path release and quiet prompt (Build 8) | Always (Rivian lane changes) | Driven on one Gen 1 R1T; limited road use so far |
+| comma four set-speed display and target line (Build 8) | Always | Driven on one Gen 1 R1T (display only); limited road use so far |
 | comma four top-right speed-limit sign (merged after Build 9) | Always | Not yet driven; not in a release |
 | Sign-confirmed raise | Off | Offline replay and synthetic tests only; not road validated |
 | Combined speed control | Off | Offline replay only; not road validated |
 | Map lookup gate (used only by combined speed control) | Off with combined speed | Offline replay only |
 | Detector benchmark | Tooling | Offline and parked only |
+| comma 3X user interface (settings screens and driving display) | | Not used on the road with RivPilot |
 | Gen 1 R1S, other harnesses, firmware, devices or vehicles | | Untested |
 
 ## Installing

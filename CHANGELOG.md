@@ -23,9 +23,10 @@ RivPilot Build 8
 - Stop turning combined speed control on during the one-time Rivian settings initialization
   (`RivPilotCombinedSpeed` is no longer in the Build-4 defaults). A fresh Rivian install now
   leaves it at the registered default, OFF, matching what the README and settings text say.
-  The initialization still never rewrites a stored setting: a device that already ran it
-  keeps whatever it stores, and an earlier explicit choice on a device that had not run it is
-  preserved. Combined speed control remains experimental, with offline replay evidence only
+  No stored combined speed setting is rewritten: a device that already ran the
+  initialization keeps whatever it stores, and an earlier explicit choice on a device that had
+  not run it is preserved. (The initialization still writes its other four Rivian values once,
+  as before.) Combined speed control remains experimental, with offline replay evidence only
   and no road validation, and can be changed only while parked.
 - Note for anyone who installed Builds 4 to 9: those builds turned combined speed control on
   for Rivians even though the README and Build 3 notes said it was off by default. If you did

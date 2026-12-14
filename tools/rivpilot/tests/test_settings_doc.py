@@ -17,18 +17,26 @@ CP_SP = SimpleNamespace(pcmCruiseSpeed=True)
 # User-facing parameters RivPilot added (params_keys.h); the defaults version marker is internal.
 RIVPILOT_SETTINGS = {'SpeedLimitAssistLossChime', 'SpeedLimitSignConfirmedRaise', 'RivPilotPersonalitySpeedOffset',
                      'RivPilotSpeedRecovery', 'RivPilotCombinedSpeed'}
-ROW = re.compile(r'^\| `(?P<key>\w+)` \| `(?P<default>[^`]*)` \| (?P<rivian>[^|]+?) \| [^|]*\|$')
+# Exactly one shape per row: a backticked params default, then exactly one of the three initialization policies
+# ("`value`" written always, "`value` if absent", or "not written"), then a non-empty meaning. Every line of the table
+# must match: a row this does not parse fails the test instead of being skipped.
+ROW = re.compile(r'^\| `(?P<key>\w+)` \| `(?P<default>[^`|]*)` \| (?P<rivian>`[^`|]+`(?: if absent)?|not written) \| [^|]*\S[^|]* \|$')
+HEADER = '| Param | Params default | Rivian initialization | Meaning of the values |'
+SEPARATOR = '|---|---|---|---|'
 
 
 def documented_rows():
   text = DOC.read_text()
-  table = text.split('### Defaults at a glance', 1)[1].split('\n### ', 1)[0]
+  assert text.count('### Defaults at a glance') == 1, 'SETTINGS.md needs exactly one "Defaults at a glance" section'
+  section = text.split('### Defaults at a glance', 1)[1].split('\n### ', 1)[0]
+  lines = [line.strip() for line in section.splitlines() if line.strip().startswith('|')]
+  assert lines[:2] == [HEADER, SEPARATOR], f'unexpected table header: {lines[:2]}'
   rows = {}
-  for line in table.splitlines():
-    match = ROW.match(line.strip())
-    if match:
-      assert match['key'] not in rows, f"duplicate row for {match['key']}"
-      rows[match['key']] = (match['default'], match['rivian'].strip())
+  for line in lines[2:]:
+    match = ROW.match(line)
+    assert match, f'malformed row in the defaults table: {line!r}'
+    assert match['key'] not in rows, f"duplicate row for {match['key']}"
+    rows[match['key']] = (match['default'], match['rivian'])
   return rows
 
 
@@ -60,9 +68,14 @@ def test_documented_params_defaults_match_params_keys():
 def test_documented_rivian_initialization_matches_migration():
   for key, (_, rivian) in documented_rows().items():
     expected = rivian_initialization(key)
-    assert rivian.startswith(expected), f'{key}: SETTINGS.md says {rivian!r}, the Rivian initialization gives {expected!r}'
-    if expected == 'not written':
-      assert rivian == 'not written' or rivian.startswith('not written '), key
+    assert rivian == expected, f'{key}: SETTINGS.md says {rivian!r}, the Rivian initialization gives {expected!r}'
+
+
+def test_rivian_initialization_policies_are_distinguished():
+  # The three policies the table names are told apart by the code itself, not by the doc text.
+  assert rivian_initialization('SpeedLimitMode') == '`3`'
+  assert rivian_initialization('SpeedLimitPolicy') == '`1` if absent'
+  assert rivian_initialization('RivPilotCombinedSpeed') == 'not written'
 
 
 def test_every_rivpilot_and_initialized_setting_is_documented():
@@ -74,6 +87,6 @@ def test_every_rivpilot_and_initialized_setting_is_documented():
 
 def test_combined_speed_is_documented_off_with_the_builds_4_to_9_note():
   rows = documented_rows()
-  assert rows['RivPilotCombinedSpeed'][0] == '0' and 'not written' in rows['RivPilotCombinedSpeed'][1]
+  assert rows['RivPilotCombinedSpeed'] == ('0', 'not written')
   text = DOC.read_text()
   assert 'Builds 4 to 9' in text and 'offline replay only; not road validated' in text

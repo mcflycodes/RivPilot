@@ -89,7 +89,7 @@ with its [operator guidance](https://dev.overpass-api.de/overpass-doc/en/preface
 |---|---|
 | Source transfer | Up to 1 GiB per attempt |
 | Index / checksum | 8 MiB index at most weekly when needed; 1 KiB checksum |
-| Retry | At most one attempt per parked session (a park that follows a drive), persisted across reboots; after three failures, none until a software update; no tight retry loops |
+| Retry | At most one attempt per parked session, persisted across reboots. A session opens when the truck parks after a drive, when the device starts after a drive it did not see end, on the first run and after a software update. Each attempt is charged as a failure when it starts; an ignition interruption, a compile deferred for memory headroom or a worker that could not start is refunded. After three consecutive charged failures, none until a software update; a successful attempt resets the count. No tight retry loops |
 | Retained source | One PBF up to 512 MiB after success; larger sources deleted after compilation |
 | Compiled cache | Up to three databases, 1 GiB total, 512 MiB per database |
 | Compiler work | Twice source size (minimum 16 MiB), capped at 2 GiB; checked every 250 ms |
@@ -124,8 +124,10 @@ latest position onroad for a later parked attempt.
 Downloads occur only on unmetered connections. Regional source downloads are the
 cost of avoiding a separate hosted tile service; they can still be large. A
 partial interrupted transfer is discarded, not resumed.
-A short parking interval or interrupted downloads can delay availability. An interrupted or
-temporarily unavailable attempt is retried in the next parked session.
+A short parking interval or interrupted downloads can delay availability. An attempt
+interrupted by the ignition, or deferred for memory headroom, is refunded and retried in the
+next parked session; other failures count toward the three consecutive failures that stop
+attempts until a software update.
 Network loss during compilation does not discard work.
 
 ## Driver behavior, installation and limitations

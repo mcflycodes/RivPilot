@@ -128,6 +128,7 @@
     "tools/rivpilot/tests/test_settings_doc.py::test_table_parses_and_is_not_empty",
     "tools/rivpilot/tests/test_settings_doc.py::test_documented_params_defaults_match_params_keys",
     "tools/rivpilot/tests/test_settings_doc.py::test_documented_rivian_initialization_matches_migration",
+    "tools/rivpilot/tests/test_settings_doc.py::test_rivian_initialization_policies_are_distinguished",
     "tools/rivpilot/tests/test_settings_doc.py::test_every_rivpilot_and_initialized_setting_is_documented",
     "tools/rivpilot/tests/test_settings_doc.py::test_combined_speed_is_documented_off_with_the_builds_4_to_9_note",
     "tools/rivpilot/tests/test_sla_review_r1.py::test_sla_source_drives_guard_limit_evidence",

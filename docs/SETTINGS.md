@@ -7,15 +7,17 @@ has been validated. Behavior details live in the linked feature documents.
 
 **Driver assistance only. A setting being on is not evidence that the feature is safe or
 correct on your vehicle. "Driven" below means used on public roads on the maintainer's one
-Gen 1 R1T; it is not broad validation. Everything is untested on the R1S and on other
-harnesses, firmware and devices.**
+Gen 1 R1T with a comma four; it is not broad validation. Everything is untested on the R1S and
+on other harnesses, firmware and devices, and the comma 3X user interface has never been used on
+the road with RivPilot.**
 
 ## How defaults work
 
 Each setting is a stored parameter (`param`). Two things decide its value on a device:
 
-1. **Params default.** The value a device uses when the parameter has never been stored,
-   registered in `openpilot/common/params_keys.h`.
+1. **Params default.** Registered in `openpilot/common/params_keys.h`. At every startup the
+   manager stores this value for any registered parameter that has none, so a fresh install
+   holds it from its first boot.
 2. **Rivian initialization.** Once, at an offroad startup with validated Rivian openpilot
    longitudinal control, RivPilot writes a few values and records `RivPilotDefaultsVersion=4`
    (`openpilot/sunnypilot/system/rivpilot_defaults.py`). It never runs again on that device,
@@ -32,7 +34,8 @@ installed one of those builds and did not choose combined speed control, check i
 The table is checked against the code by `tools/rivpilot/tests/test_settings_doc.py`: the
 params default must match `params_keys.h`, and the Rivian initialization column must match what
 the initialization writes. "not written" means the initialization leaves the stored value alone;
-"if absent" means it writes the value only when nothing is stored.
+"if absent" means it writes the value only when nothing is stored. Because the manager has
+usually stored the params default by then, an "if absent" value rarely applies in practice.
 
 | Param | Params default | Rivian initialization | Meaning of the values |
 |---|---|---|---|
@@ -52,7 +55,7 @@ the initialization writes. "not written" means the initialization leaves the sto
 | `QuietMode` | `0` | not written | 1 on |
 | `Mads` | `1` | not written | 1 on |
 | `RivianEnhancedMads` | `0` | not written | 1 on |
-| `MadsSteeringMode` | `0` | not written | 0 Remain Active, 1 Pause, 2 Disengage |
+| `MadsSteeringMode` | `0` | not written | 0 Remain Active, 1 Pause, 2 Disengage; a Rivian without enhanced MADS always uses 2 |
 | `MadsMinEngageSpeed` | `5` | not written | mph; 0 no minimum |
 | `RivianEnableAngleSteering` | `1` | not written | 1 on (angle harness only) |
 | `RivianAngleSteerMinSpeed` | `0` | not written | speed below which steering always uses torque; 0 no minimum |
@@ -65,8 +68,10 @@ the initialization writes. "not written" means the initialization leaves the sto
 - **comma 3X (larger screen):** Settings → Cruise, Steering, Visuals, Device or Vehicle.
 - **sunnylink:** the panel and section named below.
 
-Some settings exist on only one or two of these. Settings marked parked only are greyed out
-while driving; where one UI does not lock a setting, change it while parked anyway.
+Some settings exist on only one or two of these. "Greyed out while driving" below describes
+only what each settings screen does. Nothing on the device itself refuses a change made while
+driving: sunnylink's remote settings interface writes a value at any time, and some comma 3X
+screens do not lock. Each entry says when a change takes effect. Change settings while parked.
 
 ## Speed
 
@@ -81,7 +86,8 @@ camera sign never controls speed on its own. See [Speed Limit Assist](SPEED_LIMI
 - comma four: Settings → driving → Speed Limit Assist (Rivian with openpilot longitudinal only).
 - comma 3X: Settings → Cruise → Speed Limit → Speed Limit Assist.
 - sunnylink: Cruise → Speed Limits → Speed Limit Assist Mode.
-- Param: `SpeedLimitMode`. Parked only on the comma four and in sunnylink.
+- Param: `SpeedLimitMode`. Greyed out while driving on the comma four; neither the comma 3X
+  screen nor sunnylink locks it. The planner rereads it every 3 seconds.
 - Applies: the planner rereads it every 3 seconds.
 - Validation: driven on one Gen 1 R1T.
 
@@ -99,22 +105,28 @@ setting is kept, but Rivian's resolver uses the map whatever is stored.
 - sunnylink: Cruise → Speed Limits → Speed Limit Offset Type, Speed Limit Offset Value,
   Speed Limit Source.
 - Not on the comma four. Params: `SpeedLimitOffsetType`, `SpeedLimitValueOffset`,
-  `SpeedLimitPolicy`. Parked only in sunnylink.
+  `SpeedLimitPolicy`. Greyed out while driving in sunnylink; the comma 3X screen does not lock
+  them.
 - Applies: the planner rereads them every 3 seconds.
 - Validation: driven on one Gen 1 R1T with a +15% offset.
 
 ### Sign-confirmed raise
 
-Lets Assist go above your selected speed, up to the limit plus offset, only while the map limit
-and a fresh camera sign read exactly the same value. Any disagreement, missing or stale reading,
-limit change, Resume or disengagement returns to your set speed.
+Lets Assist go above your selected speed, up to the limit plus offset, once the map limit and a
+fresh camera sign read exactly the same value. The camera repeats a reading for about 20 s after a
+sign and then reports no sign; that natural lapse does **not** end the raise. It is held on the
+same road with the same qualified map limit for up to 8 km (about 5 mi) driven since the last
+agreement. It returns to your set speed at once on a different camera reading, a camera fault
+(including missing or stale camera data), a limit or road change, a stale map, a minus press
+or a lowered selection, Resume or disengagement, or after the 8 km.
 See [sign-confirmed raise](SPEED_LIMIT_ASSIST.md#build-6-sign-confirmed-raise-opt-in).
 
 - Default: **off**; the Rivian initialization never turns it on.
 - comma four: Settings → driving → sign-confirmed raise.
 - comma 3X: Settings → Cruise → Speed Limit → Sign-Confirmed Raise.
 - sunnylink: Cruise → Speed Limits → Sign-Confirmed Raise.
-- Param: `SpeedLimitSignConfirmedRaise`. Parked only on the comma four and in sunnylink.
+- Param: `SpeedLimitSignConfirmedRaise`. Greyed out while driving on the comma four and in
+  sunnylink; the comma 3X screen does not lock it. The planner rereads it every 3 seconds.
 - Validation: offline replay and synthetic tests only; not road validated.
 
 ### Speed-limit data loss chime
@@ -125,7 +137,8 @@ this setting adds a chime to it.
 - Default: **on**, by params and by the Rivian initialization.
 - comma 3X: Settings → Cruise → Speed Limit → Speed Limit Data Loss Chime.
 - sunnylink: Cruise → Speed Limits → Speed Limit Data Loss Chime.
-- Not on the comma four. Param: `SpeedLimitAssistLossChime`. Parked only in sunnylink.
+- Not on the comma four. Param: `SpeedLimitAssistLossChime`. Greyed out while driving in
+  sunnylink.
 - Validation: driven on one Gen 1 R1T.
 
 ### Driving Profile Speed Offset
@@ -140,7 +153,7 @@ See [driving profile speed offsets](PERSONALITY_SPEED_OFFSET.md).
 - Not yet on the comma four or in sunnylink. Param: `RivPilotPersonalitySpeedOffset`.
 - Applies: the planner rereads it every 3 seconds; a profile change applies after the
   2-second qualification hold.
-- Validation: driven on one Gen 1 R1T.
+- Validation: new in Build 8; driven on one Gen 1 R1T, limited road use so far.
 
 ### Clear-road speed recovery
 
@@ -154,7 +167,8 @@ request or driver input ends it. See
 - No settings toggle in any UI. Param: `RivPilotSpeedRecovery` (`0` restores the original
   Autospeed behavior).
 - Applies: the planner rereads it within 0.5 seconds.
-- Validation: driven on one Gen 1 R1T.
+- Validation: driven on one Gen 1 R1T from Build 7. The Build 8 near-target easing has had
+  limited road use so far.
 
 ### Combined speed control
 
@@ -168,8 +182,12 @@ See [combined speed control](COMBINED_SPEED.md).
 - comma four: Settings → driving → combined speed control.
 - comma 3X: Settings → Cruise → Combined Speed Control.
 - sunnylink: Cruise → Combined Speed Control.
-- Param: `RivPilotCombinedSpeed`. **Parked only** everywhere.
-- Applies: on the next drive (it can change only while parked).
+- Param: `RivPilotCombinedSpeed`. Greyed out while driving on the comma four, the comma 3X
+  and the sunnylink settings page. sunnylink's remote settings interface does not check, though,
+  and the planner rereads the value every 0.5 seconds, so a change that arrives while driving
+  takes effect within half a second: switching it off returns speed control to Autospeed (or
+  Legacy, if that is on), and switching it on starts combined speed control mid-drive. Change it
+  only while parked.
 - Validation: **offline replay only; not road validated.**
 
 ### Legacy (Chill) speed control and how it interacts
@@ -183,7 +201,8 @@ combined speed control. With both off, the driving model can slow the truck at a
 - comma four: Settings → driving → use legacy (chill) speed control.
 - comma 3X: Settings → Cruise → Use Legacy (Chill) Speed Control.
 - sunnylink: Cruise → Use Legacy (Chill) Speed Control.
-- Param: `LegacySpeedControl`. Parked only in settings; the MAX tap works while driving.
+- Param: `LegacySpeedControl`. Greyed out while driving on all three settings screens; the MAX
+  tap switches it while driving.
 - Inherited from AdventurePilot; RivPilot keeps it as a separate explicit choice.
 
 ## Steering and lane changes
@@ -214,7 +233,8 @@ both blind spots clear, at least 5 m/s in Drive). After 5 s the prompt becomes a
 See [driver hand-back and visible pause](LANE_CHANGE.md#driver-hand-back-and-visible-pause).
 
 - Default: always on for Rivian lane changes; there is no setting.
-- Validation: driven on one Gen 1 R1T.
+- Validation: the pause has been driven on one Gen 1 R1T (a latch found on the road was fixed in
+  Build 8). The Build 8 driver-path release and quiet prompt have had limited road use so far.
 
 ### Rivian angle steering
 
@@ -225,34 +245,50 @@ torque for the current drive (`RivianForceTorqueSteerReq`, cleared when a drive 
 
 - Default: angle steering **on** (`1`); always-torque speed `0` (no minimum).
 - comma 3X: Settings → Steering → Rivian: Enable angle steering, and Rivian: Always-Torque
-  Below Speed (shown only for the angle harness).
+  Below Speed (shown only for the angle harness while angle steering is on).
 - sunnylink: Steering → Modular Assistive Driving System (MADS).
-- Params: `RivianEnableAngleSteering`, `RivianAngleSteerMinSpeed`. Parked only.
+- Params: `RivianEnableAngleSteering`, `RivianAngleSteerMinSpeed`. Both are greyed out while
+  driving in sunnylink. On the comma 3X only the angle-steering switch is locked while driving;
+  Always-Torque Below Speed is not. The car controller rereads both about every 0.5 seconds,
+  so a change made while driving takes effect at once, although the comma 3X description says
+  it applies from the next drive.
 - Inherited from AdventurePilot; not changed by RivPilot.
 
 ### MADS on a Rivian
 
 MADS keeps steering assist available separately from cruise. With "Use enhanced Rivian MADS",
 one click up on the stalk toggles steering assist, every brake mode can be chosen, Park, Reverse
-or a full stalk pull switches MADS off, and a minimum engage speed applies. The lane-change
-take-control siren resets when MADS is off.
+or a full stalk pull switches MADS off, and a minimum engage speed applies. On a Rivian, steering
+assist always engages with cruise. The lane-change take-control siren resets when MADS is off.
 
-- Default: MADS **on** (`1`); enhanced Rivian MADS **off** (`0`); steering on brake Remain
-  Active (`0`); minimum engage speed 5 mph.
+**What happens when you brake on a Rivian:** with enhanced Rivian MADS off (the default),
+pressing the brake **disengages steering assist**, whatever "Steering Mode on Brake Pedal"
+says: RivPilot treats the Rivian as Disengage-only, stores Disengage for that setting and greys
+out the other choices. Only with enhanced Rivian MADS on does the brake-mode choice apply
+(Remain Active, Pause or Disengage). Do not expect steering to continue after braking unless
+you have turned enhanced Rivian MADS on and chosen Remain Active or Pause.
+
+- Default: MADS **on** (`1`); enhanced Rivian MADS **off** (`0`). Steering Mode on Brake Pedal
+  is registered as Remain Active (`0`), but on a Rivian with enhanced MADS off the effective
+  behavior is Disengage and the stored value becomes `2`. The minimum engage speed (5 mph)
+  applies only with enhanced MADS, to engaging from the stalk; engaging cruise always brings
+  steering.
 - comma 3X: Settings → Steering → Modular Assistive Driving System (MADS) and its settings.
 - sunnylink: Steering → Modular Assistive Driving System (MADS).
-- Params: `Mads`, `RivianEnhancedMads`, `MadsSteeringMode`, `MadsMinEngageSpeed`. Parked only.
+- Params: `Mads`, `RivianEnhancedMads`, `MadsSteeringMode`, `MadsMinEngageSpeed`. Greyed out
+  while driving on the comma 3X and in sunnylink; they are read when the car starts, so a
+  change applies from the next drive.
 - Inherited from sunnypilot and AdventurePilot; not changed by RivPilot.
 
 ### Other inherited Rivian settings
 
 - **Rivian: Enable Resume** (`RivianResumeEnabled`, default **off**): a held full stalk-down
   sets the previous cruise speed. comma 3X: Settings → Cruise; sunnylink: Rivian Settings.
-  Parked only. Inherited from AdventurePilot.
+  Greyed out while driving. Inherited from AdventurePilot.
 - **Rear-Axle Off-Tracking Compensation** (`RivianOfftrackCompensationEnabled`, default **off**;
   gain `RivianOfftrackCompensationGain`, default 0.5): widens tight turns from a wheelbase
-  estimate. comma 3X: Settings → Vehicle; sunnylink: Rivian Settings. Parked only. Inherited
-  from AdventurePilot.
+  estimate. comma 3X: Settings → Vehicle; sunnylink: Rivian Settings. Greyed out while driving.
+  Inherited from AdventurePilot.
 
 ## Maps, display and sounds
 
@@ -264,20 +300,23 @@ no setting: it runs automatically, only while parked.
 
 - Needs one good GPS fix (up to seven days old), unmetered internet, correct UTC time and free
   storage. Nothing is downloaded or compiled while driving.
-- Retries: at most one attempt per parked session (a park that follows a drive). An interrupted
-  or temporarily unavailable attempt waits for the next parked session. After three failures it
-  stops until a software update. Status appears as an offroad alert.
+- Retries: at most one attempt per parked session. A new session opens when the truck parks
+  after a drive, when the device starts after a drive it did not see end, on the first run, and
+  after a software update. Every attempt is charged as a failure when it starts. A few
+  interruptions are refunded: the ignition coming on mid-attempt, a compile deferred for lack of
+  memory, or a worker that could not start. After three consecutive charged failures it stops
+  until a software update; a success resets the count. Status appears as an offroad alert.
 - Maps are refreshed after 14 days and treated as unknown after 30 days.
 - Validation: offline replay only. See [automatic control maps](../tools/rivpilot/osm/PROVISIONING.md).
 
 ### comma four set-speed box and target line
 
-The set-speed box always shows the speed you selected. When RivPilot aims for a different speed,
-a line under it shows that target and why (`LIMIT`, `SIGN`, `CURVE`, `MAP`, `TARGET`; `HELD` when
-stale). On `main` after Build 9, `LIMIT` and `SIGN` lines move to the speed-limit sign below. The box
-stays up during small alerts. Display only; there is no setting.
+From Build 8, the set-speed box always shows the speed you selected. When RivPilot aims for a
+different speed, a line under it shows that target and why (`LIMIT`, `SIGN`, `CURVE`, `MAP`,
+`TARGET`; `HELD` when stale). On `main` after Build 9, `LIMIT` and `SIGN` lines move to the
+speed-limit sign below. The box stays up during small alerts. Display only; there is no setting.
 
-- Validation: driven on one Gen 1 R1T (display only).
+- Validation: new in Build 8; driven on one Gen 1 R1T (display only), limited road use so far.
 
 ### Speed-limit sign and camera reading
 
@@ -286,15 +325,16 @@ when it is valid; the camera reading never changes speed on its own. It disappea
 stale or unchecked readings. Display only; there is no setting.
 
 - comma 3X: the map limit sign with a smaller camera sign beside it.
-- comma four, Builds 4 to 9: a camera chip beside the map limit and a `LIMIT` line under the set
-  speed.
+- comma four, Builds 4 to 9: a camera chip beside the map limit. Builds 8 and 9 also show the
+  limit as a `LIMIT` line under the set speed.
 - comma four, `main` after Build 9: a speed-limit sign in the top right replaces the camera chip
   and the `LIMIT` line, with a yellow target badge, a `HELD` tag, a camera or map source disc and a
   camera tag when the camera disagrees. It hides while an alert shows. See
   [Speed Limit Assist](SPEED_LIMIT_ASSIST.md).
-- Validation: the comma 3X sign and the Builds 4 to 9 comma four display were driven on one
-  Gen 1 R1T. The comma four top-right sign is not in a release yet, has not been driven, and its
-  placement has not been checked on a device.
+- Validation: the comma four camera chip and map limit were driven on one Gen 1 R1T from
+  Build 4. The comma 3X display has never been used on the road with RivPilot. The comma four
+  top-right sign is not in a release yet, has not been driven, and its placement has not been
+  checked on a device.
 
 ### Quieter chimes
 
