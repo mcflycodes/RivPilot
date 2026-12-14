@@ -168,8 +168,10 @@ geometry, such as a lane line 50 m up a steep crest.
 
 When the sign is not drawn because the view is too narrow (the navigation panel takes most of it) or its
 drawing failed, nothing the chip showed is lost. The line under the set speed keeps the limit that frame, and
-the camera's reading follows it as `CAM 65` in the line's dark pill and neutral colour. The CAM pill sits
-beside the line when both fit, under it when they don't, and in the line's place when there is no line. The
+the camera's reading follows it as `CAM 65` in the line's dark pill and neutral colour. With no line, the CAM pill
+takes the line's place. With a line, it goes beside the line if both fit. Otherwise it goes beside the MAX
+label above the line, because the navigation layout puts the steering wheel at the bottom left. It goes
+under the line only when neither of those fits. The
 `CAM` text hides under alerts exactly as the sign does. At night the sign's white is toned down, using the
 light level the UI already derives from the road camera's exposure to set the screen brightness.
 

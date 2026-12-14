@@ -2693,6 +2693,8 @@
     "tools/rivpilot/tests/test_hud_speed_limit_sign.py::test_the_sign_never_covers_the_near_path_or_lanes[uphill]",
     "tools/rivpilot/tests/test_hud_speed_limit_sign.py::test_the_sign_never_covers_the_near_path_or_lanes[downhill]",
     "tools/rivpilot/tests/test_hud_speed_limit_sign.py::test_distant_road_may_pass_under_the_sign",
+    "tools/rivpilot/tests/test_hud_speed_limit_sign.py::test_in_the_navigation_view_the_camera_follows_the_line[wide]",
+    "tools/rivpilot/tests/test_hud_speed_limit_sign.py::test_under_the_line_only_when_nothing_else_fits",
     "tools/rivpilot/tests/test_recovery_comfort.py::test_braking_never_waits_for_clear_interval[-0.020001]",
     "tools/rivpilot/tests/test_recovery_comfort.py::test_braking_never_waits_for_clear_interval[-0.14]",
     "tools/rivpilot/tests/test_recovery_comfort.py::test_braking_never_waits_for_clear_interval[-1.0]",

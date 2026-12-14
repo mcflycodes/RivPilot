@@ -23,6 +23,7 @@ from openpilot.selfdrive.ui.sunnypilot.onroad.model_speed_button import (ModelSp
                                                                         REFUSED_LABEL, model_has_speed, model_map_warning, model_map_unknown, UNKNOWN_MAP_LABEL)
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import MousePos
+from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 
 # tap target over the MAX box in the top-left corner (the box is about 162 px wide and ends near 145 px down)
@@ -166,12 +167,19 @@ class HudRendererSP(HudRenderer):
     return measure(fitted, size) + 2 * TARGET_PAD_X
 
   def _camera_text_origin(self, rect: rl.Rectangle, width: float) -> tuple[float, float]:
-    """Where the CAM text goes: the line's row under the set speed, after the line when both fit, else under it."""
+    """Where the CAM text goes: in the line's place under the set speed; with a line, beside it when both fit, else
+    beside the MAX label above it (the left of the bottom row holds the steering wheel when the navigation panel is open),
+    and only when neither fits, under the line."""
     x, y = rect.x + 17, rect.y + 150
     if self._line_right is None:
       return x, y
-    if self._line_right + CAMERA_TEXT_GAP + width <= rect.x + rect.width - CAMERA_TEXT_MARGIN:
+    right = rect.x + rect.width - CAMERA_TEXT_MARGIN
+    if self._line_right + CAMERA_TEXT_GAP + width <= right:
       return self._line_right + CAMERA_TEXT_GAP, y
+    label = self.set_speed_label if self.set_speed_label is not None else tr("MAX")
+    label_right = rect.x + 25 + measure_text_cached(self._font_semi_bold, label, FONT_SIZES.max_speed).x
+    if label_right + 2 * CAMERA_TEXT_GAP + width <= right:
+      return label_right + 2 * CAMERA_TEXT_GAP, y - TARGET_PILL_HEIGHT - CAMERA_TEXT_GAP
     return x, y + TARGET_PILL_HEIGHT + CAMERA_TEXT_GAP
 
   def _draw_camera_text(self, rect: rl.Rectangle) -> None:

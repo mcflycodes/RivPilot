@@ -332,11 +332,12 @@ class DrawFailed(Exception):
   pass
 
 
-def sp_render(state, line, can_draw=True, view=MICI_VIEW, light=60., set_speed='85', max_shown=True, draw_fails=False):
+def sp_render(state, line, can_draw=True, view=MICI_VIEW, light=60., set_speed='85', max_shown=True, draw_fails=False, label=None):
   """HudRendererSP's _render and the methods it calls, from source; the base renderer draws the set-speed box (when it is
   showing), whose full layout draws the line under it through _draw_target. draw_fails: the sign's drawing raises midway."""
   rl = Raylib()
   hud = SimpleNamespace(_sign_state=state, _sign_layout='stale', _sign_drawn='stale', _line_right='stale', set_speed_target=line,
+                        set_speed_label=label,
                         _can_draw_top_icons=can_draw, is_cruise_set=True,
                         _font_bold='bold', _font_display='display', _font_semi_bold='semibold',
                         _set_speed_text_and_colors=lambda alpha: (set_speed, None, None),
@@ -361,7 +362,8 @@ def sp_render(state, line, can_draw=True, view=MICI_VIEW, light=60., set_speed='
 
   namespace = {'rl': rl, 'Box': Box, 'names_limit': names_limit, 'sign_layout': sign_layout, 'set_speed_keepout': set_speed_keepout,
                'plate_white': plate_white, 'draw_speed_limit_sign': failing, 'camera_text': camera_text, 'fit_text': fit_text,
-               'measure_text_cached': font_measure, 'FONT_SIZES': SimpleNamespace(set_speed=112, target=mici_constant('  target: int')),
+               'measure_text_cached': font_measure, 'FONT_SIZES': SimpleNamespace(set_speed=112, target=mici_constant('  target: int'),
+                                                                     max_speed=mici_constant('  max_speed: int')), 'tr': lambda text: text,
                'MAX_TAP_WIDTH': 162, 'MAX_TAP_HEIGHT': 150, 'ui_state': SimpleNamespace(light_sensor=light), 'super': lambda: Base(),
                'TARGET_PILL_COLOR': PILL, 'TARGET_NEUTRAL_COLOR': NEUTRAL, 'CAMERA_TEXT_GAP': 6, 'CAMERA_TEXT_MARGIN': 8} | \
               {name: mici_constant(name) for name in ('TARGET_MAX_WIDTH', 'TARGET_MIN_FONT', 'TARGET_PAD_X', 'TARGET_PILL_HEIGHT')}
@@ -507,23 +509,38 @@ def test_in_the_navigation_view_the_camera_alone_is_cam_text_in_the_lines_place(
     assert box.right <= NAV_VIEW.right and box.h == 28
 
 
-@pytest.mark.parametrize('line, camera, after', [
-  (CAP, 65, True),  # disagreeing: the named line, then the camera's reading
-  (CAP, 75, True),  # agreeing: the chip showed it too
-  (TargetLine('LIMIT', 110, True, 100), 105, False),  # a held 3-digit line: too wide for both, so under it
-  (TargetLine('CURVE', 41), 75, True),
-], ids=['disagree', 'agree', 'held-wide', 'curve'])
-def test_in_the_navigation_view_the_camera_follows_the_line(line, camera, after):
+@pytest.mark.parametrize('line, camera, where', [
+  (TargetLine('LIMIT', 25, False, 25), 35, 'beside'),  # disagreeing: the named line, then the camera's reading
+  (TargetLine('LIMIT', 25, False, 25), 25, 'beside'),  # agreeing: the chip showed it too
+  (TargetLine('CURVE', 41), 75, 'beside'),
+  (TargetLine('LIMIT', 110, False, 100), 65, 'max-row'),  # too wide for both: beside the MAX label above the line
+  (TargetLine('LIMIT', 110, True, 100), 105, 'max-row'),  # a held 3-digit line
+], ids=['disagree', 'agree', 'curve', 'wide', 'held-wide'])
+def test_in_the_navigation_view_the_camera_follows_the_line(line, camera, where):
   hud, rl = sp_render(sign_state(line, f32(camera * MPH), False), line, view=NAV_VIEW)
   box, text = camera_pill(rl)
   assert lines(rl) == [line.text] and text == f'CAM {camera}'
   drawn = line_box(rl, line)
-  assert not box.overlaps(drawn) and NAV_VIEW.x <= box.x and box.right <= NAV_VIEW.right - 8 and box.bottom <= NAV_VIEW.bottom - 28
-  if after:
+  label = Box(NAV_VIEW.x + 25, NAV_VIEW.y + 112 - 7 + 4, SEMIBOLD('MAX', 36), 36)  # the MAX label as the base draws it
+  number = Box(NAV_VIEW.x + 17, NAV_VIEW.y, BOLD('85', 112), 102)  # the set speed's digits
+  for other in (drawn, label, number):
+    assert not box.overlaps(other), other
+  assert NAV_VIEW.x <= box.x and box.right <= NAV_VIEW.right - 8 and box.bottom <= drawn.bottom
+  if where == 'beside':
     assert box.y == drawn.y and box.x == pytest.approx(drawn.right + 6)
   else:
     assert drawn.right + 6 + box.w > NAV_VIEW.right - 8  # it would not fit beside the line
-    assert box.x == drawn.x and box.y == drawn.bottom + 6
+    assert box.bottom == drawn.y - 6 and box.x == pytest.approx(label.right + 12)
+
+
+def test_under_the_line_only_when_nothing_else_fits():
+  # a long label (the combined-speed NO MAP style) and a wide line in a narrow view: the last resort, under the line
+  line = TargetLine('LIMIT', 110, True, 100)
+  view = Box(0, 0, 230, 240)
+  hud, rl = sp_render(sign_state(line, f32(105 * MPH), False), line, view=view, label='WIDE LABEL')
+  box, _ = camera_pill(rl)
+  drawn = line_box(rl, line)
+  assert box.x == drawn.x and box.y == drawn.bottom + 6
 
 
 def test_cam_text_hides_under_an_alert_like_the_chip():
