@@ -69,9 +69,26 @@ usually stored the params default by then, an "if absent" value rarely applies i
 - **sunnylink:** the panel and section named below.
 
 Some settings exist on only one or two of these. "Greyed out while driving" below describes
-only what each settings screen does. Nothing on the device itself refuses a change made while
-driving: sunnylink's remote settings interface writes a value at any time, and some comma 3X
-screens do not lock. Each entry says when a change takes effect. Change settings while parked.
+what each settings screen does, and some comma 3X screens do not lock. Each entry says when a
+change takes effect. Change settings while parked.
+
+sunnylink's remote settings interface writes most values at any time, whatever its page greys
+out. In builds after Build 10, the device itself refuses a remote write of these nine while
+driving, because each is reread during a drive: `RivPilotCombinedSpeed`, `LegacySpeedControl`,
+`RivPilotPersonalitySpeedOffset`, `RivPilotSpeedRecovery`, `SpeedLimitSignConfirmedRaise`,
+`RivianEnableAngleSteering`, `RivianAngleSteerMinSpeed`, `RivianOfftrackCompensationEnabled`
+and `RivianOfftrackCompensationGain` (`openpilot/sunnypilot/sunnylink/onroad_lock.py`). The
+request gets an error naming them, the value is not stored and nothing is applied later; other
+settings in the same request are still saved. Other remotely writable settings, including the
+inherited sunnypilot ones, are still written remotely while driving.
+
+A few values are never written remotely, parked or driving; a request for one is skipped without
+an error. These are sunnypilot's own list (SSH keys, ADB, accepted terms and similar) and, in
+builds after Build 10, the state the device manages itself: `IsOffroad`, which the refusal above
+relies on, and the Rivian steering-mode state `RivianForceTorqueSteerReq`,
+`RivianForceTorqueSteer`, `RivianAngleSteerPhase` and `RivianAngleSaturated`. The steering-mode
+button on the driving screen still works. The refusal and these blocks have host tests only;
+they have not been tried on a device.
 
 ## Speed
 
@@ -179,7 +196,8 @@ request or driver input ends it. See
 - Default: **on** by params; the Rivian initialization does not write it.
 - No settings toggle in any UI. Param: `RivPilotSpeedRecovery` (`0` restores the original
   Autospeed behavior).
-- Applies: the planner rereads it within 0.5 seconds.
+- Applies: the planner rereads it within 0.5 seconds. The device refuses a remote write while
+  driving (see "Where settings live").
 - Validation: driven on one Gen 1 R1T from Build 7. The Build 8 near-target easing has had
   limited road use so far.
 
@@ -196,11 +214,10 @@ See [combined speed control](COMBINED_SPEED.md).
 - comma 3X: Settings → Cruise → Combined Speed Control.
 - sunnylink: Cruise → Combined Speed Control.
 - Param: `RivPilotCombinedSpeed`. Greyed out while driving on the comma four, the comma 3X
-  and the sunnylink settings page. sunnylink's remote settings interface does not check, though,
-  and the planner rereads the value every 0.5 seconds, so a change that arrives while driving
-  takes effect within half a second: switching it off returns speed control to Autospeed (or
-  Legacy, if that is on), and switching it on starts combined speed control mid-drive. Change it
-  only while parked.
+  and the sunnylink settings page, and the device refuses a remote write while driving (see
+  "Where settings live"). The planner rereads the value every 0.5 seconds. In Builds 4 to 10
+  the remote interface did not check, so a change that arrived while driving took effect within
+  half a second. Change it only while parked.
 - Validation: **offline replay only; not road validated.**
 
 ### Legacy (Chill) speed control and how it interacts
@@ -263,10 +280,10 @@ torque for the current drive (`RivianForceTorqueSteerReq`, cleared when a drive 
   Below Speed (shown only for the angle harness while angle steering is on).
 - sunnylink: Steering → Modular Assistive Driving System (MADS).
 - Params: `RivianEnableAngleSteering`, `RivianAngleSteerMinSpeed`. Both are greyed out while
-  driving in sunnylink. On the comma 3X only the angle-steering switch is locked while driving;
-  Always-Torque Below Speed is not. The car controller rereads both about every 0.5 seconds,
-  so a change made while driving takes effect at once, although the comma 3X description says
-  it applies from the next drive.
+  driving in sunnylink and on the comma 3X, and the device refuses a remote write of either
+  while driving (see "Where settings live"). The car controller rereads both about every 0.5
+  seconds. Up to Build 10 the comma 3X did not lock Always-Torque Below Speed, so a change made
+  there while driving took effect at once.
 - Inherited from AdventurePilot; not changed by RivPilot.
 
 ### MADS on a Rivian
@@ -299,11 +316,13 @@ you have turned enhanced Rivian MADS on and chosen Remain Active or Pause.
 
 - **Rivian: Enable Resume** (`RivianResumeEnabled`, default **off**): a held full stalk-down
   sets the previous cruise speed. comma 3X: Settings → Cruise; sunnylink: Rivian Settings.
-  Greyed out while driving. Inherited from AdventurePilot.
+  Greyed out while driving. It is read when a drive starts, so a change applies from the next
+  drive. Inherited from AdventurePilot.
 - **Rear-Axle Off-Tracking Compensation** (`RivianOfftrackCompensationEnabled`, default **off**;
   gain `RivianOfftrackCompensationGain`, default 0.5): widens tight turns from a wheelbase
-  estimate. comma 3X: Settings → Vehicle; sunnylink: Rivian Settings. Greyed out while driving.
-  Inherited from AdventurePilot.
+  estimate. comma 3X: Settings → Vehicle; sunnylink: Rivian Settings. Greyed out while driving,
+  and the device refuses a remote write of either while driving (see "Where settings live");
+  both are reread every 3 seconds. Inherited from AdventurePilot.
 
 ## Maps, display and sounds
 

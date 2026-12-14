@@ -33,6 +33,7 @@ from openpilot.sunnypilot.selfdrive.car.sync_sunnylink_params import update_car_
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
 from openpilot.sunnypilot.sunnylink.utils import sunnylink_need_register, sunnylink_ready, get_param_as_byte, save_param_from_base64_encoded_string
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities, CAPABILITY_LABELS, CAR_CAPABILITY_FIELDS
+from openpilot.sunnypilot.sunnylink.onroad_lock import refused_onroad
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import generate_schema
 
 SUNNYLINK_ATHENA_HOST = os.getenv('SUNNYLINK_ATHENA_HOST', 'wss://athena.sunnylink.ai')
@@ -61,6 +62,13 @@ BLOCKED_PARAMS = {
   "HasAcceptedTermsSP",
   "OnroadCycleRequested",      # Prevent remote cycle trigger
   "ParamsVersion",         # Device-managed version counter
+  # RivPilot: device-managed state. The onroad lock (onroad_lock.py) trusts IsOffroad, and the Rivian
+  # car controller takes any change of RivianForceTorqueSteerReq as a tap on the steering-mode button.
+  "IsOffroad",
+  "RivianForceTorqueSteerReq",
+  "RivianForceTorqueSteer",   # status written by the Rivian car controller
+  "RivianAngleSteerPhase",    # status written by the Rivian car controller
+  "RivianAngleSaturated",     # status written by the Rivian car controller
 }
 
 
@@ -242,10 +250,17 @@ def getParams(params_keys: list[str], compression: bool = False) -> str | dict[s
 
 @dispatcher.add_method(params_to_update=dict_of(PARAM_KEY, BASE64), compression=boolean)
 def saveParams(params_to_update: dict[str, str], compression: bool = False) -> None:
+  refused: list[str] = []
   for key, value in params_to_update.items():
     # disallow modifications to blocked parameters
     if key in BLOCKED_PARAMS:
       cloudlog.warning(f"sunnylinkd.saveParams.blocked: Attempted to modify blocked parameter '{key}'")
+      continue
+
+    # RivPilot: settings locked while driving are refused, never stored for later (onroad_lock.py)
+    if refused_onroad(key, params):
+      cloudlog.warning(f"sunnylinkd.saveParams.onroad_locked: Refused to modify '{key}' while driving")
+      refused.append(key)
       continue
 
     try:
@@ -256,9 +271,13 @@ def saveParams(params_to_update: dict[str, str], compression: bool = False) -> N
   # Increment version counter for frontend change detection
   try:
     current = int(params.get("ParamsVersion") or "0")
-    params.put("ParamsVersion", str(current + 1), block=True)
+    params.put("ParamsVersion", current + 1, block=True)  # INT param: Params rejects a str
   except Exception:
     pass
+
+  # the other params in the request were saved; the caller is told which ones were not
+  if refused:
+    raise RuntimeError(f"Refused while driving, change while parked: {', '.join(refused)}")
 
 
 def startLocalProxy(global_end_event: threading.Event, remote_ws_uri: str, local_port: int) -> dict[str, int]:
