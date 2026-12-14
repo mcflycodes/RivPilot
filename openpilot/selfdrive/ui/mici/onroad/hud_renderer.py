@@ -25,13 +25,13 @@ WHEEL_SIZE = 52
 WHEEL_WHITE = rl.Color(255, 255, 255, 255)
 WHEEL_GREEN = rl.Color(0, 255, 64, 255)
 WHEEL_ORANGE = rl.Color(255, 115, 0, 255)
-# the planner's effective target, on its own line under the set speed: yellow on a dark pill, unlike the white camera sign
+# the planner's effective target, on its own line under the set speed: yellow on a dark pill
 TARGET_COLOR = rl.Color(255, 214, 10, 255)
 # a qualified limit that is not lowering the speed (its target is the set speed): shown, but not yellow
 TARGET_NEUTRAL_COLOR = rl.Color(255, 255, 255, 178)
 TARGET_PILL_COLOR = rl.Color(0, 0, 0, 170)
 TARGET_PAD_X = 8
-TARGET_MAX_WIDTH = 180  # the full-size pill at x + 17 ends clear of the camera sign at x + 205
+TARGET_MAX_WIDTH = 180  # the full-size pill at x + 17, under the set speed
 TARGET_MIN_FONT = 16
 TARGET_PILL_HEIGHT = 28
 COMPACT_PAD = 4

@@ -21,7 +21,7 @@ taken off at once (no fade over the alert) under mid and full alerts.
 Pure: no raylib or UI state, so the host gates test it directly. Nothing here raises on a missing or malformed message.
 """
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 import numpy as np
@@ -169,6 +169,8 @@ class TargetLine:
   limit: int | None = None  # LIMIT and SIGN: the qualified limit (assist.appliedLimit) in the driver's units
   # the target lowers or raises the speed (yellow); False: a qualified limit shown whose target is the selection (neutral)
   applies: bool = True
+  # LIMIT and SIGN: the qualified limit as published (m/s, unrounded), for comparing it with another reading; not compared
+  limit_ms: float | None = field(default=None, compare=False, repr=False)
 
   @property
   def number_text(self) -> str:
@@ -375,7 +377,7 @@ def target_line(sm, received: bool, long_active: bool, set_speed_kph: float, met
   kind, held = _kind(facts.target, facts.source, assist)  # the source first, as on main: a curve or map cap is never a limit
   if kind not in (LIMIT, SIGN):
     return legacy
-  named = TargetLine(kind, speed_value(facts.target, metric), held, speed_value(facts.limit, metric))
+  named = TargetLine(kind, speed_value(facts.target, metric), held, speed_value(facts.limit, metric), limit_ms=facts.limit)
   selection = set_speed_kph * CV.KPH_TO_MS
   caps = facts.target < min(selection, PLANNER_CEILING) - AT_SELECTION  # below the selection, and not the planner's ceiling
   raises = facts.raised and facts.target > selection  # a confirmed sign raise the planner reports above the selection
@@ -390,5 +392,5 @@ def target_line(sm, received: bool, long_active: bool, set_speed_kph: float, met
   at_ceiling = abs(facts.target - PLANNER_CEILING) <= AT_SELECTION and selection >= PLANNER_CEILING - AT_SELECTION
   if at_selection or at_ceiling:
     # the planner aims for the selection itself (or its ceiling, at or below it): the limit is not lowering the speed
-    return TargetLine(kind, named.value, held, named.limit, applies=False)
+    return TargetLine(kind, named.value, held, named.limit, applies=False, limit_ms=facts.limit)
   return None  # above the selection with no reported raise: nothing new

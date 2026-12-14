@@ -21,6 +21,8 @@ from openpilot.selfdrive.ui.sunnypilot.onroad.set_speed_target import (Box, Sele
                                                                        compact_boxes, fit_text, long_control_active, set_speed_layout,
                                                                        set_speed_value, speed_value, target_line, torque_bar_envelope)
 from openpilot.selfdrive.ui.sunnypilot.onroad.sla_target import sla_target_display
+from openpilot.selfdrive.ui.sunnypilot.onroad.camera_limit import camera_limit_speed
+from openpilot.selfdrive.ui.sunnypilot.onroad.speed_limit_sign import sign_state
 
 from .test_pr50_review_r1 import method
 
@@ -471,7 +473,8 @@ def sp_hud(sm, clock, set_kph=None):
     def _update_state(self):
       pass
   namespace = {'rl': rl_stub(clock), 'target_line': target_line, 'long_control_active': long_control_active,
-               'sla_target_display': sla_target_display, 'lateral_mode': SimpleNamespace(update=lambda: None, wheel_tint=None),
+               'sla_target_display': sla_target_display, 'camera_limit_speed': camera_limit_speed, 'sign_state': sign_state,
+               'lateral_mode': SimpleNamespace(update=lambda: None, wheel_tint=None),
                'MODEL_OFF_COLOR': 'off', 'REFUSED_COLOR': 'red', 'REFUSED_LABEL': 'NO MAP', 'MODEL_ACTIVE_COLOR': 'amber',
                'UNKNOWN_MAP_LABEL': 'MAP ?', 'SWITCH_AFTER_SHOWN_S': 0.5, 'MAX_SHOWING_ALPHA': 0.5, 'MAX_TAP_WIDTH': 162,
                'MAX_TAP_HEIGHT': 150, 'super': lambda: Base(), 'MousePos': tuple,
@@ -486,7 +489,7 @@ def sp_hud(sm, clock, set_kph=None):
                         _rect=SimpleNamespace(x=0, y=0), _wheel_hit_rect=None, _angle_tap_armed=False, _angle_tap_consumed=False,
                         _max_tap_armed=False, _max_was_showing=False, _hud_tap_consumed=False, _can_draw_top_icons=True,
                         _set_speed_alpha=0., _set_speed_fade=SetSpeedFade(FirstOrderFilter(0., 0.1, 1 / 20)),
-                        _set_speed_layout=SetSpeedLayout.FULL, _status=SimpleNamespace(weight=lambda _s: 0.),
+                        _set_speed_layout=SetSpeedLayout.FULL, _status=SimpleNamespace(weight=lambda _s: 0.), _sign_state=None,
                         _draw_set_speed_compact=lambda rect, alpha: None)
   for name in ('_update_state', '_handle_mouse_press', '_handle_mouse_release', '_max_showing', '_max_tap_rect', '_max_tap_ctx'):
     setattr(hud, name, (lambda f: lambda *a: f(hud, *a))(method(MICI_SP, 'HudRendererSP', name, namespace)))
@@ -1077,8 +1080,8 @@ def test_the_full_size_line_draws_its_text_and_colour_clear_of_the_camera_sign(l
   hud._draw_target(17, 150, 1.)
   (_, pill, pill_color), (_, drawn, pos, size, text_color) = rl.calls
   assert line.text == drawn == drawn_text and text_color == color and pill_color == Color(0, 0, 0, 170)
-  assert pill.x == 17 and pill.x + pill.width <= 17 + ns['TARGET_MAX_WIDTH'] < 205  # the SP HUD's camera sign is at x + 205
-  assert 'rect.x + 205, rect.y + 145)' in (ROOT / MICI_SP).read_text()
+  assert pill.x == 17 and pill.x + pill.width <= 17 + ns['TARGET_MAX_WIDTH'] < 205
+  assert 'draw_camera_limit' not in (ROOT / MICI_SP).read_text()  # the camera chip is gone: the sign is in the top right
   assert size >= ns['TARGET_MIN_FONT'] and inter(INTER_SEMIBOLD_LINE)(drawn, size) <= pill.width - 2 * ns['TARGET_PAD_X'] + 1e-9
   rl.calls.clear()
   hud._draw_target(17, 150, 0.5)  # fading with the box
