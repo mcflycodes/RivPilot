@@ -33,6 +33,8 @@ RivPilot Build 8
   for Rivians even though the README and Build 3 notes said it was off by default. If you did
   not choose it, check Settings while parked and turn it off. The next release notes must
   say this too.
+- Driving Profile Speed Offset now also has a toggle on the comma four and in sunnylink
+  (Build 8 had it on the comma 3X only).
 - Settings descriptions on the comma four, comma 3X and sunnylink now say "Experimental, off
   by default. Offline replay evidence only; not validated on the road." instead of "Enabled
   by default for validated Rivian longitudinal control."

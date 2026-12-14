@@ -150,7 +150,10 @@ See [driving profile speed offsets](PERSONALITY_SPEED_OFFSET.md).
 
 - Default: **on**, by params and by the Rivian initialization.
 - comma 3X: Settings → Cruise → Speed Limit → Driving Profile Speed Offset.
-- Not yet on the comma four or in sunnylink. Param: `RivPilotPersonalitySpeedOffset`.
+- comma four: Settings → driving → driving profile speed offset (on `main` after Build 9).
+- sunnylink: Cruise → Speed Limits → Driving Profile Speed Offset (on `main` after Build 9).
+- Param: `RivPilotPersonalitySpeedOffset`. Greyed out while driving on the comma four and in
+  sunnylink; the comma 3X screen does not lock it.
 - Applies: the planner rereads it every 3 seconds; a profile change applies after the
   2-second qualification hold.
 - Validation: new in Build 8; driven on one Gen 1 R1T, limited road use so far.
