@@ -92,46 +92,81 @@ def test_mid_drive_switch_qualification_and_no_flapping(rig):
   assert rig.drive(STEP, 60)[1] == pytest.approx(63.25)
 
 
-A, S, R = Personality.aggressive, Personality.standard, Personality.relaxed
-SETTLE = HOLD_FRAMES + 5  # the HUD's offset tracker allows the planner's hold plus a quarter second
+def hud_frame(rig, update):
+  """One planner frame and the comma four line over it: (line, published target m/s, published applied limit m/s, selection m/s)."""
+  rig.drive(DT_MDL, 70)
+  assist = rig_published(rig)
+  line = update(rig, assist).set_speed_target
+  return line, float(rig.planner.output_v_target), float(assist.appliedLimit), rig.set_speed * MPH
 
 
-@pytest.mark.parametrize('limit, sequence', [
-  (75, [(S, [(0, None), (HOLD_FRAMES, ('LIMIT 75 +8%', True))]),  # 85 under +15% until +8% applies: nothing, then the 81 cap
-        (R, [(0, ('TARGET 81', True)), (HOLD_FRAMES, ('LIMIT 75', True))]),  # +8% still capping: the target, not 75 with no offset
-        (A, [(0, ('TARGET 75', True)), (HOLD_FRAMES, None), (SETTLE, ('LIMIT 75 +15%', False))]),
-        (S, [(0, None), (HOLD_FRAMES, ('LIMIT 75 +8%', True))])]),
-  # 80: Aggressive and Standard both put the target above the selection, so which one applies is invisible until settled
-  (80, [(S, [(0, None), (SETTLE, ('LIMIT 80 +8%', False))]),
-        (R, [(0, None), (HOLD_FRAMES, ('LIMIT 80', True))]),
-        (A, [(0, ('TARGET 80', True)), (HOLD_FRAMES, None), (SETTLE, ('LIMIT 80 +15%', False))]),
-        (S, [(0, None), (SETTLE, ('LIMIT 80 +8%', False))])]),
-], ids=['75', '80'])
-def test_hud_line_frame_by_frame_through_profile_switches(rig, limit, sequence):
-  """The comma four line under an 85 selection, through the real planner and the production HUD update, every frame: it
-  names the limit and an offset only when that offset is the one the planner has applied (its own applied offset target),
-  yellow while it lowers the speed, neutral at the selection, the target itself while an old offset still caps, and
-  nothing while the offset it would name cannot be told apart from the one applied."""
-  from .test_sla_sign_confirmed_raise import mici_update_state, published
-  percent = {A: 15, S: 8, R: 0}
-  rig.set_speed = 85
-  rig.sm['liveMapDataSP'].speedLimit = limit * MPH
-  rig.drive(STEP, 70)
-  hud = mici_update_state(rig, published(rig))
-  assert (hud.set_speed_target.text, hud.set_speed_target.applies) == (f'LIMIT {limit} +15%', False)
-  for profile, expected in sequence:
+def rig_published(rig):
+  from .test_sla_sign_confirmed_raise import published
+  return published(rig)
+
+
+def check_facts(line, target, limit, selection, where):
+  """Any number on the line is the planner's own published limit or target at display rounding, and it is yellow exactly when that
+  target lowers (or raises) the speed. A fresh, active limit is always shown, in every profile."""
+  from openpilot.selfdrive.ui.sunnypilot.onroad.set_speed_target import AT_SELECTION, PLANNER_CEILING, speed_value
+  assert line is not None and line.kind == 'LIMIT', where
+  assert line.limit == speed_value(limit, False) and line.value == speed_value(target, False), where
+  numbers = [int(n) for n in line.text.replace('(', ' ').replace(')', ' ').split() if n.isdigit()]
+  assert set(numbers) <= {speed_value(limit, False), speed_value(target, False)} and numbers[0] == line.limit, where
+  aim = min(selection, PLANNER_CEILING)  # the planner's own ceiling on a selection above it
+  assert line.applies == (abs(target - aim) > AT_SELECTION), where
+  assert line.applies == (target < aim - AT_SELECTION), where  # an Assist cap never raises without a sign
+
+
+def stored(mph):
+  """A selection as the cruise stores it, km/h rounded to 0.1 (81 mph is 130.4 km/h, 81.03 mph), back in mph."""
+  return round(mph * 1.609344, 1) / 1.609344
+
+
+@pytest.mark.parametrize('set_mph', [85, 81, 80])
+@pytest.mark.parametrize('toggle', [True, False], ids=['profile-offset', 'configured-offset'])
+def test_hud_shows_only_published_facts_through_profile_switches(rig, set_mph, toggle):
+  """The real planner and the production HUD update at a 75 mph limit, every frame through Standard, Aggressive, Relaxed and
+  back (the 2 s qualification hold included), with the profile offset on and off: the line names the published limit and,
+  when it rounds differently, the published target; yellow exactly when that target is below the selection."""
+  from .test_sla_sign_confirmed_raise import mici_update_state
+  rig.sla.params.put_bool('RivPilotPersonalitySpeedOffset', toggle)
+  rig.set_speed = stored(set_mph)
+  rig.sm['liveMapDataSP'].speedLimit = 75 * MPH
+  rig.sm['selfdriveState'].personality = Personality.standard
+  rig.drive(STEP, 70)  # params read and the limit qualified
+  frames = 0
+  for profile in (Personality.standard, Personality.aggressive, Personality.relaxed, Personality.aggressive, Personality.standard,
+                  Personality.relaxed, Personality.standard):
     rig.sm['selfdriveState'].personality = profile
-    seen = []
-    for frame in range(SETTLE + 10):
-      rig.drive(DT_MDL, 70)
-      line = mici_update_state(rig, published(rig), hud).set_speed_target
-      shown = None if line is None else (line.text, line.applies)
-      if not seen or seen[-1][1] != shown:
-        seen.append((frame, shown))
-      if line is not None and line.limit is not None:  # the offset named is the planner's applied one, every frame
-        named = percent[profile]
-        assert limit * (1 + named / 100) == pytest.approx(rig.planner.fresh_limit.speed_limit_final / MPH, abs=1e-4), (profile, frame)
-    assert seen == expected, profile
+    for frame in range(HOLD_FRAMES + 20):
+      check_facts(*hud_frame(rig, mici_update_state), where=(set_mph, toggle, int(profile), frame))
+      frames += 1
+  assert frames == 7 * (HOLD_FRAMES + 20)
+
+
+@pytest.mark.parametrize('set_mph, profile, held, after', [
+  # 85: Standard caps at 81; Aggressive's 86.25 is above, so the planner aims for 85
+  (85, Personality.aggressive, ('LIMIT 75 (81)', True), ('LIMIT 75', False)),
+  (85, Personality.relaxed, ('LIMIT 75 (81)', True), ('LIMIT 75', True)),
+  # 81 (130.4 km/h, 81.03 mph): Standard's 81.0 still caps it, through the hold after switching to Aggressive
+  (81, Personality.aggressive, ('LIMIT 75 (81)', True), ('LIMIT 75', False)),
+  (80, Personality.aggressive, ('LIMIT 75', False), ('LIMIT 75', False)),  # 81 and 86.25 are both above an 80 selection
+  (80, Personality.relaxed, ('LIMIT 75', False), ('LIMIT 75', True)),
+], ids=['85-aggr', '85-relaxed', '81-aggr', '80-aggr', '80-relaxed'])
+def test_hud_line_from_standard_through_the_hold(rig, set_mph, profile, held, after):
+  from .test_sla_sign_confirmed_raise import mici_update_state
+  rig.set_speed = stored(set_mph)
+  rig.sm['liveMapDataSP'].speedLimit = 75 * MPH
+  rig.sm['selfdriveState'].personality = Personality.standard
+  rig.drive(STEP, 70)
+  rig.sm['selfdriveState'].personality = profile
+  seen = []
+  for frame in range(HOLD_FRAMES + 10):
+    line, target, limit, selection = hud_frame(rig, mici_update_state)
+    check_facts(line, target, limit, selection, frame)
+    seen.append((line.text, line.applies))
+  assert seen[:HOLD_FRAMES - 1] == [held] * (HOLD_FRAMES - 1) and seen[-5:] == [after] * 5
 
 
 def test_profile_cannot_bypass_sign_raise(rig):

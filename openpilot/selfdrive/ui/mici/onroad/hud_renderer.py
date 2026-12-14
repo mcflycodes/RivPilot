@@ -27,7 +27,7 @@ WHEEL_GREEN = rl.Color(0, 255, 64, 255)
 WHEEL_ORANGE = rl.Color(255, 115, 0, 255)
 # the planner's effective target, on its own line under the set speed: yellow on a dark pill, unlike the white camera sign
 TARGET_COLOR = rl.Color(255, 214, 10, 255)
-# a qualified limit that is not lowering the speed (its offset target at or above the set speed): shown, but not yellow
+# a qualified limit that is not lowering the speed (its target is the set speed): shown, but not yellow
 TARGET_NEUTRAL_COLOR = rl.Color(255, 255, 255, 178)
 TARGET_PILL_COLOR = rl.Color(0, 0, 0, 170)
 TARGET_PAD_X = 8
@@ -293,8 +293,8 @@ class HudRenderer(Widget):
       rl.draw_text_ex(self._font_semi_bold, label, rl.Vector2(number.x, below.y), size, 0, max_color)
       return
     inner = below.w - 2 * COMPACT_PAD
-    size = min(self._fit(self._font_semi_bold, line, FONT_SIZES.compact_line, inner)[1] for line in (target.kind, target.value_text))
-    lines = [self._fit(self._font_semi_bold, line, size, inner)[0] for line in (target.kind, target.value_text)]
+    size = min(self._fit(self._font_semi_bold, line, FONT_SIZES.compact_line, inner)[1] for line in target.compact_lines)
+    lines = [self._fit(self._font_semi_bold, line, size, inner)[0] for line in target.compact_lines]
     pill = rl.Color(TARGET_PILL_COLOR.r, TARGET_PILL_COLOR.g, TARGET_PILL_COLOR.b, int(TARGET_PILL_COLOR.a * alpha))
     rl.draw_rectangle_rounded(rl.Rectangle(below.x, below.y, below.w, below.h), 0.3, 8, pill)
     color = self._target_color(target, alpha)
@@ -311,7 +311,7 @@ class HudRenderer(Widget):
 
   @staticmethod
   def _target_color(target: TargetLine, alpha: float) -> rl.Color:
-    # yellow while the target applies (a cap or raise at least 1 mph off the set speed), neutral for a limit that is not
+    # yellow while the target lowers or raises the speed, neutral for a limit shown whose target is the set speed
     base = TARGET_COLOR if target.applies else TARGET_NEUTRAL_COLOR
     return rl.Color(base.r, base.g, base.b, int(base.a * alpha))
 

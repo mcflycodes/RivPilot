@@ -115,22 +115,22 @@ The comma-four HUD keeps the set-speed box up while Assist applies. The big numb
 always your own selection; while openpilot longitudinal control is active
 (`carState.cruiseState.enabled`, `selfdriveState.active` and `carControl.longActive` without an
 override) and the planner's effective target is at least 1 mph away from it, a line under the
-box shows that target. An Assist cap names the qualified limit and the offset in effect rather
-than the offset target, so the number reads as the posted limit (`LIMIT 35 +8%`, `LIMIT 25 +15% HELD`
-through grace or retention, just `LIMIT 75` with no offset), in yellow whenever it lowers the speed
-at all. The offset is the driving profile's while `RivPilotPersonalitySpeedOffset` is on with a
-percentage offset, otherwise the configured one (`+5` for a fixed offset, in the HUD's units); an
-empty or unreadable offset setting keeps the target wording. `LIMIT` needs every Assist input
-valid (`effectiveTargetValid`, `stale`, a real `appliedLimit` and `vTarget`), and the published
-target must be exactly that limit plus that offset (to float32 precision, rounding to the same
-speed, and not set by the 8.33 m/s floor); any other Assist or cruise target reads `TARGET` with the
-target itself, for example while a new profile's offset is still qualifying. A fresh, active limit
-whose offset target is at or above your selection, so the planner aims for the selection itself,
-still shows in the same words in a neutral colour. The planner does not publish which offset it
-has applied, so after a profile or offset change that neutral line waits until the change has had
-time to qualify (2.25 s, or 5.5 s after a settings change) and shows nothing until then. A zero or
-invalid target, an ACC cancel, a stale limit that is not capping, or a planner frame from before
-your last set-speed change shows no line. The display uses the planner's
+box shows that target. A Speed Limit Assist target names the qualified limit the planner publishes
+(`appliedLimit`) and, when it rounds differently, the target the planner publishes beside it in
+brackets: `LIMIT 75 (81)`, `LIMIT 25 (29) HELD` through grace or retention, `SIGN 40 (46)` for a
+sign-confirmed limit, or just `LIMIT 75` when the target reads the same as the limit. It is yellow
+whenever that target is below your selection by any amount (beyond float32 precision), and for a
+sign raise above it. A fresh, active limit whose target is your selection, or the planner's own
+85 mph ceiling when your selection is at or above it, is not lowering the speed and shows as
+`LIMIT 75` in a neutral colour. At a 75 mph limit under an 85 mph selection that gives Aggressive
+a neutral `LIMIT 75`, Standard a yellow `LIMIT 75 (81)` and Relaxed a yellow `LIMIT 75`. The line
+shows only what the planner publishes: it never names or infers an offset. `LIMIT` and `SIGN` need
+every Assist input they name to be present and real values of their type (`effectiveTargetValid`,
+`stale` and `active` booleans, `appliedLimit` and `vTarget` finite positive speeds, never strings);
+otherwise the line reads `TARGET` and the target, or nothing near your selection. A curve or map
+cap keeps its own `CURVE` or `MAP` line. A zero or invalid target, an ACC cancel, a stale limit
+that is not capping, or a planner frame from before your last set-speed change shows no line.
+The display uses the planner's
 published data (`finalLimiter.baseTarget` and `baseSource`, with Assist's `stale` and
 `signConfirmed`, and Assist's own target when the final limiter is absent), not a new candidate.
 

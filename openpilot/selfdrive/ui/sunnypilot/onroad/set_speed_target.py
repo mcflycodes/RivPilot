@@ -6,16 +6,13 @@ is actually active, and once the planner has caught up with the selection, a pla
 names it and why, for example CURVE 41, MAP 35 or TARGET 44. Planners without the final-limiter explanation, or messages
 without it, fall back to the Assist target.
 
-An Assist cap names the qualified limit and the offset in effect instead of the offset target, so the number reads as
-the posted limit: LIMIT 35 +8%, LIMIT 25 +15% HELD, SIGN 45 +15%, in yellow whenever its target differs from the
-selection at all. It needs every Assist input valid, and the published target must be exactly that limit plus that
-offset (to serialization precision, and the same rounded speed); otherwise it reads TARGET and the target, as while a
-new profile's offset is still qualifying.
-
-A fresh, active Assist limit whose offset target is at or above the selection, so that the planner aims for the selection
-itself, still shows, in every profile: the same LIMIT line in a neutral colour. As the planner does not publish which
-offset it has applied, that line waits until an offset change has had time to qualify (OffsetTracker), and otherwise
-shows nothing, as before.
+A Speed Limit Assist target (LIMIT, or SIGN for a sign-confirmed limit) names the qualified limit the planner publishes
+(assist.appliedLimit) and, when it rounds differently, the target the planner publishes beside it in brackets:
+LIMIT 75 (81), LIMIT 25 (29) HELD, SIGN 40 (46). It is yellow at any distance from the selection beyond float32
+precision, below it (a cap) or above it (a sign raise). A fresh, active limit whose target is the selection itself (the
+planner is not lowering the speed) still shows, as LIMIT 75 in a neutral colour. Only published facts are shown: no
+offset is named or inferred. Every Assist input the line names must be present and a real value of its type; otherwise
+the line reads TARGET and the target, or nothing near the selection.
 
 The box stays up under small alerts, compact in the bottom left and clear of the torque bar at its largest, and is
 taken off at once (no fade over the alert) under mid and full alerts.
@@ -23,14 +20,13 @@ taken off at once (no fade over the alert) under mid and full alerts.
 Pure: no raylib or UI state, so the host gates test it directly. Nothing here raises on a missing or malformed message.
 """
 import math
-import struct
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from enum import Enum
+
+import numpy as np
 
 from openpilot.cereal import custom, log
 from openpilot.common.constants import CV
-from openpilot.sunnypilot.selfdrive.controls.lib.personality import SPEED_OFFSET_PERCENT, personality_index
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import OffsetType
 
 AlertSize = log.SelfdriveState.AlertSize
 Source = custom.LongitudinalPlanSP.LongitudinalPlanSource
@@ -47,24 +43,13 @@ SELECTION_SETTLE_NS = 200_000_000
 
 LIMIT, SIGN, CURVE, MAP, TARGET = "LIMIT", "SIGN", "CURVE", "MAP", "TARGET"
 HELD = "HELD"
-# the resolver's floor on an offset target (speed_limit_assist.LIMIT_MIN_SPEED): an offset never lowers a sign below this
-LIMIT_MIN_SPEED = 8.33
-# the published target is limit plus offset when within this: the HUD repeats the resolver's arithmetic on the same float32
-# limit and rounds it to float32 as the planner publishes it, so they agree exactly (float32 resolution is about 4e-6 m/s
-# at 40 m/s); it must also round to the same displayed speed. Tight enough that LIMIT_MIN_SPEED (8.33) is not a 30 km/h
-# limit (8.333).
-OFFSET_MATCH = 0.001  # m/s
-# the planner aims for the selection itself: Rivian's vCruiseCluster is its vCruise (no speedCluster), float32 on the wire
-AT_SELECTION = 0.01  # m/s
-# how long an offset change takes to reach the planner's applied target: limit_freshness.HOLD after the planner reads it,
-# from the same selfdriveState for a profile change, within sunnypilot.PARAMS_UPDATE_PERIOD for a settings change
-LIMIT_HOLD = 2.
-PARAMS_UPDATE_PERIOD = 3.
-PROFILE_SETTLE_NS = int((LIMIT_HOLD + 0.25) * 1e9)
-SETTINGS_SETTLE_NS = int((PARAMS_UPDATE_PERIOD + LIMIT_HOLD + 0.5) * 1e9)
-# the resolver's bounds on the offset params (assist_safety.bounded_param: type 0-2, value -30 to 30)
-OFFSET_TYPE_BOUNDS = (0, 2)
-OFFSET_VALUE_BOUNDS = (-30, 30)
+# the planner aims for the selection itself: Rivian's vCruiseCluster is its vCruise (no speedCluster), and the target is
+# float32 on the wire (about 4e-6 m/s at 40 m/s), so a target this close to the selection is not lowering or raising it
+AT_SELECTION = 0.001  # m/s
+# the planner's own ceiling on an Assist target (assist_safety.target_ceiling: the Rivian's 85 mph maximum set speed, within
+# cruise V_CRUISE_MAX 145 km/h). A selection stored at or above it (85 mph as 136.8 km/h) is aimed for at the ceiling,
+# which is not a cap by the limit.
+PLANNER_CEILING = min(85 * CV.MPH_TO_MS, 145 * CV.KPH_TO_MS)
 
 # the mici torque bar at its largest (torque_bar.py TorqueBar._render at |torque| = 1, full alpha); the end caps reach past
 # the angle span (its own TODO), so the envelope adds the cap radius on both sides
@@ -175,115 +160,32 @@ def fit_text(measure, text: str, size: int, min_size: int, width: float) -> tupl
   return "", size
 
 
-def _bounded(value, low, high) -> int | None:
-  """The resolver's clamp, or None for a missing or unparseable value (which the resolver would replace with a default)."""
-  if value is None or isinstance(value, bool):
-    return None
-  try:
-    return max(low, min(high, int(value)))
-  except (TypeError, ValueError, OverflowError):
-    return None
-
-
-@dataclass(frozen=True)
-class OffsetSettings:
-  """The Speed Limit Assist offset params, bounded as the resolver bounds them."""
-  offset_type: int = int(OffsetType.off)
-  value: int = 0  # percent, or the driver's units for a fixed offset
-  personality_offset: bool = False  # RivPilotPersonalitySpeedOffset: the driving profile sets a percentage offset
-
-  @staticmethod
-  def read(params) -> "OffsetSettings | None":
-    """The stored settings, or None when any is empty or unparseable (a store that failed open): no offset is known then,
-    and the HUD shows the target as before. Never the param defaults, which need not be what the planner uses."""
-    offset_type = _bounded(params.get("SpeedLimitOffsetType"), *OFFSET_TYPE_BOUNDS)
-    value = _bounded(params.get("SpeedLimitValueOffset"), *OFFSET_VALUE_BOUNDS)
-    toggle = params.get("RivPilotPersonalitySpeedOffset")
-    if offset_type is None or value is None or not isinstance(toggle, bool):
-      return None
-    return OffsetSettings(offset_type, value, toggle)
-
-
-@dataclass(frozen=True)
-class SpeedOffset:
-  """The offset the resolver applies to a qualified limit: percent of it, or a fixed amount in the driver's units."""
-  offset_type: int
-  value: int
-
-  def _offset(self, limit: float, metric: bool) -> float:
-    if self.offset_type == OffsetType.fixed:
-      return self.value * (CV.KPH_TO_MS if metric else CV.MPH_TO_MS)
-    if self.offset_type == OffsetType.percentage:
-      return self.value * 0.01 * limit
-    return 0.
-
-  def target(self, limit: float, metric: bool) -> float:
-    """limit plus this offset in m/s, as speed_limit_resolver._offset_target computes it."""
-    return max(min(limit, LIMIT_MIN_SPEED), limit + self._offset(limit, metric))
-
-  def floored(self, limit: float, metric: bool) -> bool:
-    """The resolver's floor, not this offset, sets the target: a negative offset on a low limit. The line cannot then
-    say the offset took it there."""
-    return limit + self._offset(limit, metric) < min(limit, LIMIT_MIN_SPEED)
-
-  @property
-  def text(self) -> str:
-    """+15% or +5 (mph or km/h, as the set speed); nothing for no offset."""
-    if self.value == 0 or self.offset_type not in (OffsetType.fixed, OffsetType.percentage):
-      return ""
-    return f"{self.value:+d}" + ("%" if self.offset_type == OffsetType.percentage else "")
-
-
-def speed_offset(settings: OffsetSettings, personality) -> SpeedOffset | None:
-  """The offset in effect: the driving profile's percentage while RivPilotPersonalitySpeedOffset is on with a percentage
-  offset type (speed_limit_resolver.effective_offset_value; an unknown profile authorizes none), else the configured one.
-  personality is the live selfdriveState.personality the planner uses; None when the profile is needed and unreadable."""
-  if settings.personality_offset and settings.offset_type == OffsetType.percentage:
-    try:
-      return SpeedOffset(settings.offset_type, SPEED_OFFSET_PERCENT.get(personality_index(personality), 0))
-    except (TypeError, ValueError, OverflowError):
-      return None
-  return SpeedOffset(settings.offset_type, settings.value)
-
-
-class OffsetTracker:
-  """When the offset in effect last changed, on the log clock, and so from which planner frame on the planner has applied
-  it (it publishes only the result, and an offset target at or above the selection hides which offset that was). A profile
-  change applies LIMIT_HOLD after the selfdriveState that carries it; a settings change may first wait for the planner's
-  params poll. The first offset seen is the planner's already. An unknown offset changes nothing."""
-
-  def __init__(self):
-    self.offset: SpeedOffset | None = None
-    self.settings: OffsetSettings | None = None
-    self.settled_ns = 0
-
-  def update(self, settings: OffsetSettings | None, offset: "SpeedOffset | None", now_ns: int) -> None:
-    if offset is None or settings is None:
-      return
-    if self.offset is not None and offset != self.offset:
-      settle = PROFILE_SETTLE_NS if settings == self.settings else SETTINGS_SETTLE_NS
-      self.settled_ns = max(self.settled_ns, now_ns + settle)
-    self.offset, self.settings = offset, settings
-
-  def settled(self, plan_ns: int) -> bool:
-    return plan_ns >= self.settled_ns
-
-
 @dataclass(frozen=True)
 class TargetLine:
   kind: str  # LIMIT, SIGN, CURVE, MAP or TARGET
   value: int  # the target in the driver's units
   held: bool = False  # Speed Limit Assist holding through data loss or grace
-  limit: int | None = None  # LIMIT and SIGN: the qualified limit in the driver's units, shown in place of the target
-  offset: str = ""  # with limit: the offset in effect, "+15%"
-  # the target is at least 1 mph off the selection, so its cap or raise applies (yellow); False: a qualified limit shown
-  # that is not lowering the speed (neutral)
+  limit: int | None = None  # LIMIT and SIGN: the qualified limit (assist.appliedLimit) in the driver's units
+  # the target lowers or raises the speed (yellow); False: a qualified limit shown whose target is the selection (neutral)
   applies: bool = True
 
   @property
+  def number_text(self) -> str:
+    if self.limit is None:
+      return f"{self.value}"
+    # the target beside the limit only when it lowers or raises the speed and reads differently
+    return f"{self.limit}" + (f" ({self.value})" if self.applies and self.value != self.limit else "")
+
+  @property
   def value_text(self) -> str:
-    number = f"{self.value}" if self.limit is None else " ".join(t for t in (f"{self.limit}", self.offset) if t)
-    return number + (f" {HELD}" if self.held else "")
+    return self.number_text + (f" {HELD}" if self.held else "")
+
+  @property
+  def compact_lines(self) -> tuple[str, str]:
+    """The two lines of the compact column: a held limit and its target are too wide for one, so HELD joins the kind."""
+    if self.limit is not None and self.held:
+      return f"{self.kind} {HELD}", self.number_text
+    return self.kind, self.value_text
 
   @property
   def text(self) -> str:
@@ -388,40 +290,31 @@ def _kind(target: float, source: str, assist) -> tuple[str, bool]:
   return TARGET, False
 
 
+def _real_speed(value) -> float:
+  """A published speed that is a real number (not a bool or a numeric string) and a real speed, else NaN."""
+  if isinstance(value, bool) or not isinstance(value, (int, float, np.floating, np.integer)):
+    return math.nan
+  value = float(value)
+  return value if _valid_speed(value) else math.nan
+
+
 def _assist_inputs(assist) -> tuple[float, bool] | None:
   """(applied limit m/s, stale) when every Assist input a named limit depends on is present and valid: effectiveTargetValid
   and stale real booleans, appliedLimit and vTarget finite real speeds. Otherwise None."""
   valid, stale = _field(assist, 'effectiveTargetValid'), _field(assist, 'stale')
-  limit, v_target = _speed(_field(assist, 'appliedLimit', math.nan)), _speed(_field(assist, 'vTarget', math.nan))
-  if valid is not True or not isinstance(stale, bool) or not (_valid_speed(limit) and _valid_speed(v_target)):
+  limit, v_target = _real_speed(_field(assist, 'appliedLimit')), _real_speed(_field(assist, 'vTarget'))
+  if valid is not True or not isinstance(stale, bool) or math.isnan(limit) or math.isnan(v_target):
     return None
   return limit, stale
 
 
-def _float32(v: float) -> float:
-  """v as the planner publishes it (Float32): so a value on a rounding boundary rounds the same way on screen."""
-  try:
-    return struct.unpack('f', struct.pack('f', v))[0]
-  except (OverflowError, struct.error):
-    return math.nan
-
-
-def _reproduces(expected: float, target: float, metric: bool) -> bool:
-  """The target is limit plus this offset: to serialization precision, and the same speed on screen."""
-  expected = _float32(expected)
-  return abs(expected - target) <= OFFSET_MATCH and speed_value(expected, metric) == speed_value(target, metric)
-
-
-def target_line(sm, received: bool, long_active: bool, set_speed_kph: float, metric: bool, settled: bool = True,
-                offset: SpeedOffset | None = None, offset_settled: bool = True) -> TargetLine | None:
-  """The planner's effective target, when it is at least 1 mph from the driver's set speed, with an Assist cap that is
-  exactly the qualified limit plus the offset in effect named as that limit and offset (at any distance from the set
-  speed); else a fresh limit whose offset target is at or above the set speed (applies=False); otherwise None.
+def target_line(sm, received: bool, long_active: bool, set_speed_kph: float, metric: bool, settled: bool = True) -> TargetLine | None:
+  """The planner's effective target, when it is at least 1 mph from the driver's set speed; an Assist target at any distance
+  from it, named by its qualified limit; a fresh, active Assist limit whose target is the set speed (applies=False);
+  otherwise None.
 
   received: longitudinalPlanSP arrived since going onroad. long_active: long_control_active(). settled: the planner frame
-  is newer than the last selection change (SelectionTracker). offset: speed_offset(), the offset in effect; without it
-  LIMIT and SIGN show the target (as before the offset was shown) and a limit that is not lowering shows nothing.
-  offset_settled: the planner frame is late enough to have applied that offset (OffsetTracker)."""
+  is newer than the last selection change (SelectionTracker)."""
   if not received or not long_active or not settled or not 0. < set_speed_kph < 255. or not _service_ok(sm, 'longitudinalPlanSP'):
     return None
   try:
@@ -441,21 +334,17 @@ def target_line(sm, received: bool, long_active: bool, set_speed_kph: float, met
   value = speed_value(target, metric)
   # never a second line repeating the set speed
   near = abs(target - set_speed) < TARGET_THRESHOLD - SET_QUANTUM or value == set_speed_value(set_speed_kph, metric)
-  kind, held = _kind(target, source, assist)  # the source first: a curve or map cap is never a limit
-  inputs = _assist_inputs(assist) if kind in (LIMIT, SIGN) else None
-  if offset is None or inputs is None:
+  kind, held = _kind(target, source, assist)  # the source first, as before: a curve or map cap is never a limit
+  if kind not in (LIMIT, SIGN):
     return None if near else TargetLine(kind, value, held)
-  limit, stale = inputs
-  if offset.floored(limit, metric):
+  inputs = _assist_inputs(assist)
+  if inputs is None:  # a limit that cannot be named: its target alone, as any other target
     return None if near else TargetLine(TARGET, value, held)
-  expected = offset.target(limit, metric)
-  named = TargetLine(kind, value, held, speed_value(limit, metric), offset.text)
-  if abs(target - set_speed) <= AT_SELECTION:
-    # the planner aims for the selection itself: a limit that is not lowering the speed, shown only while fresh and active
-    # and only with an offset it has had time to apply that puts the offset target at or above the selection
-    if stale or _field(assist, 'active') is not True or not offset_settled or _float32(expected) < set_speed - AT_SELECTION:
+  limit, stale = inputs
+  if abs(target - min(set_speed, PLANNER_CEILING)) <= AT_SELECTION:
+    # the planner aims for the selection itself (or its ceiling, at or below it): the limit is not lowering the speed, shown
+    # only while fresh and active
+    if stale or _field(assist, 'active') is not True:
       return None
-    return replace(named, value=set_speed_value(set_speed_kph, metric), applies=False)
-  if _reproduces(expected, target, metric):
-    return named  # a cap below the selection (or a confirmed raise above it), however small
-  return None if near else TargetLine(TARGET, value, held)  # not this limit and offset: the target itself
+    return TargetLine(kind, value, held, speed_value(limit, metric), applies=False)
+  return TargetLine(kind, value, held, speed_value(limit, metric))  # a cap below the selection or a raise above it

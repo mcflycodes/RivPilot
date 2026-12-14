@@ -48,8 +48,10 @@ calculation failure uses the stored offset without resetting or faulting the cam
 observer. It remains log-only and never writes the car-source
 speed-limit control input.
 
-The comma four HUD's line under the set speed names the qualified limit and the
-profile offset (`LIMIT 75 +15%`) in every profile; see
+The comma four HUD's line under the set speed shows the qualified limit in every
+profile, with the target the planner applies beside it when they differ (`LIMIT 75 (81)`
+in Standard under an 85 mph selection, a neutral `LIMIT 75` in Aggressive). It shows
+only what the planner publishes and never names the offset; see
 [Speed Limit Assist](SPEED_LIMIT_ASSIST.md).
 
 Tests pin the resolver and recovery method from main `732d9fbd`, compare 1,000
