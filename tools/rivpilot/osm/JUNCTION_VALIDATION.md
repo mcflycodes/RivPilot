@@ -38,16 +38,16 @@ Counts below are collected cases, including parametrizations. The junction suite
 has **111 cases in 37 test functions**, versus 49 cases at the reviewed head.
 Existing combined-speed/OSM test files and replay harnesses are untouched.
 
-Commands run from the task worktree with `TMPDIR` in dedicated project scratch
-space outside the worktree:
+Run these commands from a task worktree with `TMPDIR` in dedicated project scratch
+space. The Ruff pin follows the current lock. The recorded run used Ruff 0.16.7.
 
 ```bash
-uv run --no-sync --with pytest==9.2.0 --with pycryptodome --with ruff==0.16.7 python tools/rivpilot/gates.py
+uv run --no-sync --with pytest==9.2.0 --with pycryptodome --with ruff==0.17.6 python tools/rivpilot/gates.py
 uv run --no-sync --with pytest==9.2.0 --with osmium==4.1.1 python -m pytest -q tools/rivpilot/osm/tests
 uv run --no-sync --with pytest==9.2.0 --with pycryptodome python -m pytest -q -p tools.rivpilot.tests.host_env tools/rivpilot/tests/test_combined*.py
 tools/rivpilot/test-tools.sh
 tools/rivpilot/check-spelling.sh
-uv run --no-sync --with ruff==0.16.7 ruff check tools/rivpilot/osm
+uv run --no-sync --with ruff==0.17.6 ruff check tools/rivpilot/osm
 ```
 
 Results:

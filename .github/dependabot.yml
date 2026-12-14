@@ -12,7 +12,14 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # Upstream pinned 2.1.0 after memory growth in cereal consumers.
+      # https://github.com/commaai/openpilot/pull/38126
+      - dependency-name: pycapnp
+        versions: [">=2.2"]
     groups:
       python-minor-patch:
         patterns: ["*"]
+        # Give updates that need individual device review their own PRs.
+        exclude-patterns: ["numpy", "osmium", "comma-deps-ffmpeg"]
         update-types: [minor, patch]
