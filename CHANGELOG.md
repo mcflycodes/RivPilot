@@ -1,10 +1,10 @@
 RivPilot Build 10
 =================
-* Combined Speed is now off by default on fresh installs. Builds 4 to 9 turned it on during install, even though it was described as off. Existing installs keep their current setting: check it in Settings while parked and turn it off if you did not choose it. Combined Speed itself is unchanged: experimental, with offline replay evidence only.
-* comma four: a speed-limit sign in the top right, just left of the status dot, shows the limit RivPilot is using, in every driving profile. It replaces the camera chip and the LIMIT line under the set speed. A yellow badge beside it shows RivPilot's target when the limit holds you below your set speed (or a confirmed sign raises it), HELD dims it when the limit is stale, and a corner icon shows camera or map. km/h uses a round red-ring sign, and the sign is dimmer at night. With the navigation panel open, the limit stays under the set speed with a CAM reading.
-* A paused lane change now says why: blind spot occupied, blind-spot data lost, assist reset, or your steering.
+* Combined Speed is now off by default on fresh installs. Builds 4 to 9 turned it on automatically the first time they started on a Rivian, even though it was described as off. Existing installs keep their current setting: check it in Settings while parked and turn it off if you did not choose it. Combined Speed itself is unchanged: experimental, with offline replay evidence only.
+* comma four: a speed-limit sign in the top right, just left of the status dot, shows the speed limit RivPilot is using, in every driving profile, or the camera's reading when there is no limit to show. It replaces the camera chip and the LIMIT line under the set speed, and hides during alerts. A yellow badge shows RivPilot's target when the limit holds you below your set speed or a confirmed sign raises it; HELD dims it when the limit is stale; a corner icon shows camera or map, plus a camera tag when they disagree. km/h uses a round red-ring sign, and the sign is dimmer at night. When the sign can't be drawn (for example with the navigation panel open), the limit stays under the set speed, with a CAM reading where there is room.
+* A paused lane change now says why: Blind-spot data lost, Blind spot occupied, Assist reset, Steering input or Strong steering.
 * Driving Profile Speed Offset now has a toggle on the comma four (change it while parked) and in sunnylink.
-* New settings guide: docs/SETTINGS.md.
+* Clearer settings text for Sign-Confirmed Raise and Auto Lane Change by Blinker, and a new settings guide: docs/SETTINGS.md.
 * Behind the scenes: errors that were silently ignored are now logged, at a limited rate; new Rivian safety tests; host and CI dependency updates (nothing changes on the device).
 * None of these changes has been driven yet: they have tests and offline renders only.
 
@@ -56,37 +56,50 @@ RivPilot Build 8
   value, where to change it on each device and in sunnylink, whether the settings screens lock it
   while driving, when a change applies and its validation status. `tools/rivpilot/tests/test_settings_doc.py`
   checks its defaults table against `params_keys.h` and the initialization code (#91).
-- comma four speed-limit display (#85, #87). The target line under the set speed now names the
-  qualified Assist limit (`assist.appliedLimit`) in every driving profile, with the target the
-  planner applies (`finalLimiter.baseTarget`) in brackets when it rounds differently, for example
-  `LIMIT 75 (81)`, `LIMIT 25 (29) HELD` or `SIGN 45 (52)`; it never infers an offset. A fresh,
-  valid, active limit within 1 mph of the selection now also shows. It is yellow only for a real
-  cap (more than 0.001 m/s below both the selection and the planner's 85 mph ceiling) or a
-  reported sign-confirmed raise, and neutral otherwise. Any invalid field or missing final-limiter
-  telemetry gives Build 9's line exactly; an unreadable curve or map target now shows nothing
-  instead of the Assist's line. On the road view, a line that names a limit (`LIMIT` or `SIGN`) is
-  drawn instead as a speed-limit sign in the top right, 12 px left of the status dot's column,
-  replacing the white camera chip and the line: a US plate in mph, a red-ring sign in km/h. A
-  yellow target badge shows exactly when the line would be yellow, a `HELD` tag dims it exactly
-  when the line would say HELD, and a corner disc shows a camera (the camera reads the same limit,
-  or the limit is sign-confirmed) or a map pin. A camera tag with the camera's number appears when
-  camera and map disagree, compared on the published m/s values within the sign-confirmed raise's
-  1e-4 m/s tolerance. With no named line, a valid camera reading alone shows on the sign. The sign
-  hides while any alert shows; the compact set-speed column under a small alert keeps the line's
-  text. When the view is too narrow (navigation panel) or the sign fails to draw, the line under
-  the set speed keeps the limit, with the camera's reading as `CAM 75` text where it fits. The
-  plate's white is toned down at night using the UI's existing `light_sensor` value. `CURVE`, `MAP` and `TARGET`
-  lines are unchanged. Display only: no planner, control or message change, and the comma 3X
-  display is unchanged. Synthetic tests and offline renders only; not checked on a device or driven.
+- comma four speed-limit display (#85, #87). A target line that names a limit (`LIMIT` or `SIGN`)
+  now shows the qualified Assist limit (`assist.appliedLimit`) in every driving profile. When the
+  line is yellow and the planner's target (`finalLimiter.baseTarget`) rounds differently, the
+  target follows in brackets, for example `LIMIT 75 (81)`, `LIMIT 25 (29) HELD` or `SIGN 45 (52)`;
+  a neutral line shows the limit alone. It never infers an offset. Besides Build 9's lines (the
+  planner target at least 1 mph from the selection), a fresh, valid, active Assist limit whose
+  planner target is within 1 mph of the selection now also shows. Yellow needs a real cap (the
+  target more than 0.001 m/s below both the selection and the planner's 85 mph ceiling) or a
+  reported sign-confirmed raise; a new line whose target is the selection or the ceiling is
+  neutral. Any invalid field or missing final-limiter telemetry gives Build 9's line exactly; an
+  unreadable curve or map target now shows nothing instead of the Assist's line. On the road view,
+  a line that names a limit is drawn instead as a speed-limit sign in the top right, 12 px left of
+  the status dot's column, replacing the white camera chip and the line: a US plate in mph, a
+  red-ring sign in km/h. A yellow target badge shows exactly when the line is yellow, and a `HELD`
+  tag dims it exactly when the line says HELD. The corner disc is a camera when a valid camera
+  reading agrees with the limit (published m/s within the sign-confirmed raise's 1e-4 m/s
+  tolerance), or on a `SIGN` line with no current camera reading; otherwise it is a map pin. A
+  valid camera reading that disagrees adds a camera tag with its number, including on a `SIGN`
+  line. With no line that names a limit, a valid camera reading alone shows on the sign, with the
+  camera disc and no badge. The sign hides while any alert shows; under a small alert the compact
+  set-speed column keeps the line's text. When the view is too narrow (navigation panel) or the
+  sign fails to draw, the line under the set speed keeps the limit, and a valid camera reading
+  shows as `CAM 75` text in the line's place, beside the line or beside MAX, whichever fits, or
+  not at all. The plate's white is toned down at night using the UI's existing `light_sensor`
+  value. `CURVE`, `MAP` and `TARGET` lines are unchanged. Display only: no planner, control or
+  message change, and the comma 3X display is unchanged. Synthetic tests and offline renders only;
+  not checked on a device or driven.
 - Explain why a Rivian lane-change pause began (#86). The guard records the trigger when a pause
-  starts (invalid or stale blind-spot data first, then an occupied target blind spot, an assist
-  disable or re-enable, and steering input) and clears it on recovery. The existing warnings carry
-  it: `Steering input: you have control`, `Blind spot occupied: steer manually`, `Blind-spot data
-  lost: steer manually`, `Assist reset: steer manually` and `Strong steering: you have control`,
-  with quiet and take-control details such as `Paused: blind spot occupied` and `Lane change
-  paused: blind spot occupied`. The first lines, and every pause decision, threshold, timing,
-  recovery, sound, size and priority, are unchanged; a missing reason keeps the previous text. No
-  schema or message change. Host tests only.
+  starts and clears it on recovery. If several coincide, the first applies: invalid or stale
+  blind-spot data (`Blind-spot data lost: steer manually`), an occupied target blind spot (`Blind
+  spot occupied: steer manually`), assist disabled or re-enabled (`Assist reset: steer manually`),
+  opposing steering (`Steering input: you have control`), then strong steering in the committed
+  direction (`Strong steering: you have control`). The quiet and take-control details name it too,
+  for example `Paused: blind spot occupied` and `Lane change paused: blind spot occupied`. The
+  first lines, and every pause decision, threshold, timing, recovery, sound, size and priority,
+  are unchanged; a missing reason keeps the previous text. No schema or message change. Host
+  tests only; not driven.
+- Settings text only (#91): the Sign-Confirmed Raise description on the comma four, comma 3X and
+  sunnylink now says the raise holds up to 5 mi (8 km) on the same road while the camera shows no
+  sign, and drops on a different reading, a camera fault, a limit or road change, Resume or
+  disengagement; the comma four's obsolete `RAISED` sentence is gone. The Auto Lane Change by
+  Blinker description on the comma 3X and sunnylink now says that on a Rivian RivPilot ignores the
+  timer and every mode except Off needs the turn signal and a nudge of the wheel. Behaviour is
+  unchanged.
 - Log 16 fallback paths that used to fail silently (#88): card's personality and stored-offset
   fallbacks, five comma four HUD fallbacks, two control-map storage errors (exception type only),
   combined speed's opt-in read, the speed-limit shadow's fault marker, the sign-confirmed raise's

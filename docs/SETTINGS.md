@@ -165,7 +165,8 @@ See [driving profile speed offsets](PERSONALITY_SPEED_OFFSET.md).
 - Applies: the speed-limit resolver rereads it every 3 seconds, and an offset change then
   goes through the 2-second qualification hold. The planner rereads it every 0.5 seconds for
   recovery, which uses the current profile at once.
-- Validation: new in Build 8; driven on one Gen 1 R1T, limited road use so far.
+- Validation: new in Build 8; driven on one Gen 1 R1T, limited road use so far. The comma four
+  and sunnylink toggles (Build 10) have not been used on the road yet.
 
 ### Clear-road speed recovery
 
@@ -247,6 +248,8 @@ See [driver hand-back and visible pause](LANE_CHANGE.md#driver-hand-back-and-vis
 - Default: always on for Rivian lane changes; there is no setting.
 - Validation: the pause has been driven on one Gen 1 R1T (a latch found on the road was fixed in
   Build 8). The Build 8 driver-path release and quiet prompt have had limited road use so far.
+  The Build 10 pause reason text (`Blind-spot data lost`, `Blind spot occupied`, `Assist reset`,
+  `Steering input`, `Strong steering`) has not been driven yet.
 
 ### Rivian angle steering
 
@@ -325,10 +328,15 @@ no setting: it runs automatically, only while parked.
 
 From Build 8, the set-speed box always shows the speed you selected. When RivPilot aims for a
 different speed, a line under it shows that target and why (`LIMIT`, `SIGN`, `CURVE`, `MAP`,
-`TARGET`; `HELD` when stale). From Build 10, `LIMIT` and `SIGN` lines move to the
-speed-limit sign below. The box stays up during small alerts. Display only; there is no setting.
+`TARGET`; `HELD` when stale). From Build 10, a `LIMIT` or `SIGN` line names the limit in every
+driving profile, with the target in brackets when it lowers or raises the speed and reads
+differently (`LIMIT 75 (81)`), and moves to the speed-limit sign below whenever the sign is drawn.
+It stays under the set speed when the sign cannot be drawn (for example with the navigation
+panel open) and in the compact column under a small alert. The box stays up during small alerts.
+Display only; there is no setting.
 
 - Validation: new in Build 8; driven on one Gen 1 R1T (display only), limited road use so far.
+  The Build 10 limit wording has not been driven yet.
 
 ### Speed-limit sign and camera reading
 
@@ -340,8 +348,14 @@ stale or unchecked readings. Display only; there is no setting.
 - comma four, Builds 4 to 9: a camera chip beside the map limit. Builds 8 and 9 also show the
   limit as a `LIMIT` line under the set speed.
 - comma four, from Build 10: a speed-limit sign in the top right replaces the camera chip
-  and the `LIMIT` line, with a yellow target badge, a `HELD` tag, a camera or map source disc and a
-  camera tag when the camera disagrees. It hides while an alert shows. See
+  and the `LIMIT` line. It shows the limit Speed Limit Assist names, or a valid camera reading
+  alone when no limit is named. A yellow target badge appears when the limit holds the speed below
+  the selection or a confirmed sign raises it; a `HELD` tag dims it when the limit is held. The
+  corner disc is a camera when a valid camera reading agrees, or on a `SIGN` line with no current
+  camera reading, and a map pin otherwise; a valid camera reading that disagrees adds a camera
+  tag. It hides while an alert shows. When the sign cannot be drawn (for example with the
+  navigation panel open), the limit stays on the line under the set speed and a valid camera
+  reading shows as `CAM` text where there is room, or not at all. See
   [Speed Limit Assist](SPEED_LIMIT_ASSIST.md).
 - Validation: the comma four camera chip and map limit were driven on one Gen 1 R1T from
   Build 4. The comma 3X display has never been used on the road with RivPilot. The comma four
