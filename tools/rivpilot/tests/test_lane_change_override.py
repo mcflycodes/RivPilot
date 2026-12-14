@@ -288,6 +288,106 @@ def test_reengagement_cannot_erase_pending_lane_change_protection():
   assert tick(guard, cs, model, 5)
 
 
+def pause_alert(events, event):
+  events.clear()
+  events.add(event)
+  alert, = events.create_alerts([ET.WARNING], [None] * 6)
+  return alert
+
+
+@pytest.mark.parametrize('trigger,reason,instruction', [
+  ('countersteer', 'Steering input', 'you have control'),
+  ('occupied', 'Blind spot occupied', 'steer manually'),
+  ('unavailable', 'Blind-spot data lost', 'steer manually'),
+  ('disabled', 'Assist reset', 'steer manually'),
+  ('reenabled', 'Assist reset', 'steer manually'),
+  ('strong', 'Strong steering', 'you have control'),
+], ids=['countersteer', 'occupied', 'unavailable', 'disabled', 'reenabled', 'strong'])
+def test_pause_reason_follows_original_trigger_through_escalation_and_quiet(trigger, reason, instruction):
+  guard = LaneChangeOverride()
+  events = EventsSP(guard)
+  cs, model = inputs()
+  if trigger == 'countersteer':
+    cs.steeringTorque = -1.
+    assert not tick(guard, cs, model, 4)
+  elif trigger == 'occupied':
+    cs.leftBlindspot = True
+  elif trigger == 'reenabled':
+    model.meta.laneChangeState = log.LaneChangeState.off
+    assert not guard.update(False, cs, model, bsm_valid=True)
+    model.meta.laneChangeState = log.LaneChangeState.laneChangeStarting
+  elif trigger == 'strong':
+    assert not tick(guard, cs, model, 30)
+    cs.steeringTorque = 2.5
+  assert guard.update(trigger != 'disabled', cs, model, bsm_valid=trigger != 'unavailable')
+  prompt = pause_alert(events, guard.pause_event)
+  assert prompt.alert_type == 'laneChangePaused/warning'
+  assert (prompt.alert_text_1, prompt.alert_text_2) == ('Lane change paused', f'{reason}: {instruction}')
+
+  # A later loss of data or re-engagement must not rewrite the reason.
+  cs.leftBlinker = cs.leftBlindspot = False
+  cs.steeringTorque = 0.
+  assert tick(guard, cs, model, bsm_valid=False)
+  assert tick(guard, cs, model, 298)
+  assert guard.pause_event == custom.OnroadEventSP.EventName.laneChangePaused
+  assert tick(guard, cs, model)
+  critical = pause_alert(events, guard.pause_event)
+  assert critical.alert_type == 'laneChangePausedTakeControl/warning'
+  assert (critical.alert_text_1, critical.alert_text_2) == ('TAKE CONTROL IMMEDIATELY', f'Lane change paused: {reason.lower()}')
+
+  cs.steeringPressed = True
+  assert tick(guard, cs, model, 200)
+  quiet = pause_alert(events, guard.pause_event)
+  assert quiet.alert_type == 'laneChangePausedQuiet/warning'
+  assert (quiet.alert_text_1, quiet.alert_text_2) == ('Steering paused: steer manually', reason)
+  cs.steeringPressed = False
+  settled(cs, model)
+  assert not tick(guard, cs, model, 50)
+  assert guard.pause_reason is None
+
+
+def test_pause_alert_fallback_and_presentation():
+  from openpilot.sunnypilot.selfdrive.selfdrived.events_base import AlertSize, AlertStatus, AudibleAlert, Priority, VisualAlert
+  names = custom.OnroadEventSP.EventName
+  cases = [
+    (names.laneChangePaused, 'Lane change paused', 'Steer manually',
+     AlertStatus.userPrompt, AlertSize.mid, Priority.MID, AudibleAlert.prompt, 100),
+    (names.laneChangePausedTakeControl, 'TAKE CONTROL IMMEDIATELY', 'Lane change paused',
+     AlertStatus.critical, AlertSize.full, Priority.HIGHEST, AudibleAlert.warningImmediateSystem, 400),
+    (names.laneChangePausedQuiet, 'Steering paused: steer manually', 'Lane change interrupted',
+     AlertStatus.normal, AlertSize.small, Priority.LOW, AudibleAlert.none, 20),
+  ]
+  for guard in (None, SimpleNamespace(), SimpleNamespace(pause_reason=None), SimpleNamespace(pause_reason='unknown'), SimpleNamespace(pause_reason=[])):
+    events = EventsSP(guard)
+    for name, title, detail, status, size, priority, sound, duration in cases:
+      assert set(events.get_events_mapping()[name]) == {ET.WARNING}
+      alert = pause_alert(events, name)
+      assert (alert.alert_text_1, alert.alert_text_2) == (title, detail)
+      assert (alert.alert_status, alert.alert_size, alert.priority, alert.audible_alert, alert.duration) == (status, size, priority, sound, duration)
+      assert alert.visual_alert == VisualAlert.steerRequired and alert.creation_delay == 0.
+
+
+def test_pause_reason_is_per_guard_and_prefers_blind_spot_on_simultaneous_triggers():
+  first, second = LaneChangeOverride(), LaneChangeOverride()
+  a, b = EventsSP(first), EventsSP(second)
+  cs, model = inputs()
+  cs.steeringTorque = -1.
+  assert not tick(first, cs, model, 4)
+  cs.leftBlindspot = True
+  assert tick(first, cs, model)
+  assert tick(second, cs, model, bsm_valid=False)
+  assert pause_alert(a, first.pause_event).alert_text_2 == 'Blind spot occupied: steer manually'
+  assert pause_alert(b, second.pause_event).alert_text_2 == 'Blind-spot data lost: steer manually'
+  assert pause_alert(EventsSP(), first.pause_event).alert_text_2 == 'Steer manually'
+  settled(cs, model)
+  cs.leftBlindspot = False
+  assert not tick(first, cs, model, 105)
+  cs, model = inputs(left=False)
+  cs.steeringTorque = 1.
+  assert tick(first, cs, model, 5)
+  assert pause_alert(a, first.pause_event).alert_text_2 == 'Steering input: you have control'
+
+
 def test_pause_has_distinct_warning_and_take_control_after_three_seconds_off():
   from openpilot.sunnypilot.selfdrive.selfdrived.events import EVENTS_SP
   guard = LaneChangeOverride()
@@ -296,7 +396,7 @@ def test_pause_has_distinct_warning_and_take_control_after_three_seconds_off():
   assert tick(guard, cs, model, 5)
   event = custom.OnroadEventSP.EventName.laneChangePaused
   assert guard.pause_event == event
-  warning = EVENTS_SP[event][ET.WARNING]
+  warning = pause_alert(EventsSP(), event)
   assert warning.alert_text_1 == 'Lane change paused'
   assert warning.alert_text_2 == 'Steer manually'
   settled(cs, model)
@@ -305,7 +405,7 @@ def test_pause_has_distinct_warning_and_take_control_after_three_seconds_off():
   assert guard.pause_event == event
   assert tick(guard, cs, model)
   escalated = guard.pause_event
-  alert = EVENTS_SP[escalated][ET.WARNING]
+  alert = pause_alert(EventsSP(), escalated)
   assert alert.alert_text_1 == 'TAKE CONTROL IMMEDIATELY'
   assert alert.alert_text_2 == 'Lane change paused'
   assert alert.audible_alert == log.SelfdriveState.AudibleAlert.warningImmediateSystem

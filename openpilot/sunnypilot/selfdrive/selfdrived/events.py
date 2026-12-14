@@ -107,13 +107,53 @@ def speed_limit_pre_active_alert(CP: car.CarParams, CS: car.CarState, sm: messag
     Priority.LOWER, VisualAlert.none, AudibleAlert.none, .1)
 
 
+PAUSE_TEXT = {
+  'countersteer': ('Steering input', 'you have control'),
+  'occupied': ('Blind spot occupied', 'steer manually'),
+  'bsm_unavailable': ('Blind-spot data lost', 'steer manually'),
+  'assist': ('Assist reset', 'steer manually'),
+  'strong_steering': ('Strong steering', 'you have control'),
+}
+
+
+def lane_change_pause_alerts(guard=None) -> dict[int, dict[str, Alert | AlertCallbackType]]:
+  # Bind only this receiver's callbacks to selfdrived's guard. No reason travels over IPC.
+  def detail():
+    reason = getattr(guard, 'pause_reason', None)
+    return PAUSE_TEXT.get(reason) if isinstance(reason, str) else None
+
+  def prompt(*_args) -> Alert:
+    text = detail()
+    return Alert("Lane change paused", ": ".join(text) if text else "Steer manually",
+                 AlertStatus.userPrompt, AlertSize.mid, Priority.MID,
+                 VisualAlert.steerRequired, AudibleAlert.prompt, 1.)
+
+  def take_control(*_args) -> Alert:
+    text = detail()
+    return ImmediateDisableAlert(f"Lane change paused: {text[0].lower()}" if text else "Lane change paused")
+
+  def quiet(*_args) -> Alert:
+    # Some renderers only show the first line of a small alert. Keep the instruction there.
+    text = detail()
+    return Alert("Steering paused: steer manually", text[0] if text else "Lane change interrupted",
+                 AlertStatus.normal, AlertSize.small, Priority.LOW,
+                 VisualAlert.steerRequired, AudibleAlert.none, .2)
+
+  return {
+    EventNameSP.laneChangePaused: {ET.WARNING: prompt},
+    EventNameSP.laneChangePausedTakeControl: {ET.WARNING: take_control},
+    EventNameSP.laneChangePausedQuiet: {ET.WARNING: quiet},
+  }
+
+
 class EventsSP(EventsBase):
-  def __init__(self):
+  def __init__(self, lane_change_override=None):
     super().__init__()
     self.event_counters = dict.fromkeys(EVENTS_SP.keys(), 0)
+    self._events = EVENTS_SP if lane_change_override is None else {**EVENTS_SP, **lane_change_pause_alerts(lane_change_override)}
 
   def get_events_mapping(self) -> dict[int, dict[str, Alert | AlertCallbackType]]:
-    return EVENTS_SP
+    return self._events
 
   def get_event_name(self, event: int):
     return EVENT_NAME_SP[event]
@@ -131,25 +171,7 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
                       AlertStatus.userPrompt, AlertSize.mid, Priority.MID,
                       VisualAlert.steerRequired, AudibleAlert.prompt, 1.),
   },
-  EventNameSP.laneChangePaused: {
-    ET.WARNING: Alert("Lane change paused", "Steer manually",
-                      AlertStatus.userPrompt, AlertSize.mid, Priority.MID,
-                      VisualAlert.steerRequired, AudibleAlert.prompt, 1.),
-  },
-  EventNameSP.laneChangePausedTakeControl: {
-    # Reuse the existing take-control presentation and sound, but WARNING only:
-    # the pause must not disengage MADS/openpilot or longitudinal control.
-    ET.WARNING: ImmediateDisableAlert("Lane change paused"),
-  },
-  EventNameSP.laneChangePausedQuiet: {
-    # The same pause after its first seconds: steering stays paused until a measured release, so
-    # say so persistently without holding the orange prompt on the screen.
-    # The instruction is text1: the tici and sunnypilot renderers show only text1 of a small alert, and
-    # the compact-guard treatment gives text2 its own line on the renderers that show it.
-    ET.WARNING: Alert("Steering paused: steer manually", "Lane change interrupted",
-                      AlertStatus.normal, AlertSize.small, Priority.LOW,
-                      VisualAlert.steerRequired, AudibleAlert.none, .2),
-  },
+  **lane_change_pause_alerts(),
   # sunnypilot
   EventNameSP.lkasEnable: {
     ET.ENABLE: EngagementAlert(AudibleAlert.engage),

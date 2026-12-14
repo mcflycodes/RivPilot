@@ -59,8 +59,29 @@ not cancel themselves, while a later takeover still pauses output.
 
 A hand-back pauses steering: latActive is false, torque/angle/curvature actuators
 are zero, controller memory is reset, and Rivian steering requests are released.
-MADS/openpilot engagement and longitudinal control remain enabled. The on-screen
-state says **“Lane change paused / Steer manually.”**
+The pause itself leaves MADS/openpilot engagement and longitudinal control alone.
+The **“Lane change paused”** prompt explains what triggered the hand-back.
+
+| Trigger | Prompt detail |
+|---|---|
+| Opposing steering torque | Steering input: you have control |
+| Target blind spot occupied | Blind spot occupied: steer manually |
+| Invalid or stale blind-spot data | Blind-spot data lost: steer manually |
+| MADS/openpilot disabled or re-enabled | Assist reset: steer manually |
+| Strong steering in the committed direction after release | Strong steering: you have control |
+
+“Steering input” describes measured torque. It can occur while settling the wheel
+or deliberately interrupting a change. Steer manually until lateral assist resumes.
+The reason stays fixed until recovery. For simultaneous triggers, unavailable
+blind-spot data takes precedence, followed by occupancy, assist state and steering input.
+
+Once the pause is five seconds old, unless escalation is active, the quiet warning shows
+**“Steering paused: steer manually”** with the original reason where a second
+line is visible. Escalation shows **“TAKE CONTROL IMMEDIATELY”** with
+**“Lane change paused”** and the reason below it. The reason is local to
+selfdrived. If missing or unknown, the prompt, quiet warning and escalation
+keep their generic details (“Steer manually”, “Lane change interrupted” and
+“Lane change paused”, respectively).
 
 The existing take-control presentation/sound is used only when all are true:
 
@@ -85,7 +106,7 @@ below the measured 13.8 degrees/s median during the reviewed manual unwind; comb
 every hands-off sample in that window. This is an escalation backstop, not a guarantee of hand detection.
 
 Normal recovery clears the pause and prevents escalation. The BSM-unavailable start warning is suppressed and
-any retained copy cleared while paused. Both pause events are
+any retained copy cleared while paused. All three pause events are
 warning-only and use existing sounds.
 
 ## Recovery: settled motion, with lane-boundary clearance
