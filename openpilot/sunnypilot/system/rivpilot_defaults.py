@@ -16,7 +16,12 @@ from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_safety impor
 
 VERSION = 4
 MARKER = 'RivPilotDefaultsVersion'
-RIVIAN_DEFAULTS = {'RivPilotPersonalitySpeedOffset': b'1', 'SpeedLimitMode': b'3', 'RivPilotCombinedSpeed': b'1',
+# RivPilotCombinedSpeed is deliberately absent: combined speed control is experimental, has offline replay evidence
+# only, and stays OFF unless the user turns it on while parked. Leaving the key out keeps whatever a device already
+# stores (an explicit choice is never rewritten) and leaves a fresh store on the params default, "0". Builds 4 to 9
+# wrote b'1' here; devices that already recorded version 4 keep their stored value, because the marker check below
+# never re-runs this migration on them.
+RIVIAN_DEFAULTS = {'RivPilotPersonalitySpeedOffset': b'1', 'SpeedLimitMode': b'3',
                    'LegacySpeedControl': b'0', 'SpeedLimitAssistLossChime': b'1'}
 
 
