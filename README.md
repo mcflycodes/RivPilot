@@ -1,83 +1,121 @@
 # RivPilot
 
-Experimental driver assistance for a Gen 1 Rivian with a comma four.
+Experimental driver assistance for Gen 1 Rivian R1T and R1S vehicles with a comma four,
+built on AdventurePilot.
 
 **Safety: RivPilot is not a self-driving system. You are responsible for the vehicle
 at all times. Keep your eyes on the road and your hands ready to take control.
 Expect errors, unexpected acceleration or braking, and missed hazards. Read the
 [disclaimer](DISCLAIMER.md) before installing or using it.**
 
-## What it is
+## What it is, and what it is not
 
-RivPilot is a personal project exploring more predictable driving on one vehicle.
-The lineage is [comma.ai openpilot](https://github.com/commaai/openpilot) →
+RivPilot is one person's fork aimed at more predictable driving on a Gen 1 Rivian. The
+lineage is [comma.ai openpilot](https://github.com/commaai/openpilot) →
 [sunnypilot](https://github.com/sunnypilot/sunnypilot) →
 [AdventurePilot](https://github.com/AdventurePilotDev/AdventurePilot) → RivPilot.
 Upstream functionality and limitations remain unless a change is listed below.
-This is experimental software, not a supported product; no support or response time
-is promised. Issues are welcome and pull requests are considered.
 
-## Hardware and scope
+It is experimental software, not a supported product. It has been driven on one truck.
+No support or response time is promised. Issues are welcome and pull requests are considered.
 
-The target family is a Gen 1 Rivian R1T/R1S with a comma four and the compatible
-xnor Extreme Dev Kit/harness used by AdventurePilot. Development and validation
-are limited to one R1T; R1S behavior is untested in this fork. Other vehicles,
-generations, devices and harness combinations are untested. This is not a claim
-of general compatibility or road safety. Confirm the exact hardware and vehicle
-support with upstream before considering an installation.
+## Vehicles and hardware
 
-## Changes and roadmap
+The target is a Gen 1 Rivian R1T or R1S with a comma four and the xnor Extreme Dev Kit
+harness that AdventurePilot uses. All development and road use so far has been on one Gen 1
+R1T. **The R1S is untested in this fork**, as are other harnesses, vehicle firmware, devices,
+generations and vehicles. This is not a claim of general compatibility or road safety. Confirm
+hardware and vehicle support with AdventurePilot before installing.
+
+## Features
 
 | Area | Available now | Still planned or unverified |
 |---|---|---|
 | Speed Limit Assist | Rivian enablement; automatic changes both ways; fresh-limit safeguards; tested with a configurable +15% offset; opt-in sign-confirmed raise above the set speed on exact camera and map agreement (**default OFF**) | Broad road validation; reliable interpretation of every posted limit |
-| Drive archive | Local log/video synchronization and indexing tools | Drive scorecard for speed tracking, stops, slowdowns and takeovers |
-| Map lookup | Offline OSM stop-sign and signal lookup, coverage and replay tools; corroboration of the model's stops in combined speed control | Road validation of the gate |
-| Combined speed control | Experimental, **default OFF**; deliberate user opt-in after supervised on-road validation. Cruise holds the set speed; the model gets the speed for a stop, a slowdown the map does not contradict, a standstill or a collision warning; mapped stop signs wait for the driver, mapped lights go on the model's go; amber set-speed box while the model has it, red `NO MAP` for model stops without map confirmation and map-refused slowdowns; offline replay evidence | Road validation; driver attention required at every intersection |
+| Driving profile speed offset | Percentage offset follows the driving profile (Aggressive +15%, Standard +8%, Relaxed 0%); **default ON**; toggle on the comma 3X | Toggle on the comma four and in sunnylink |
+| Clear-road speed recovery | Bounded catch-up toward the set speed in Autospeed when the model is nearly neutral on a clear road (**default ON**) | Broad road validation |
+| Lane changes | Rivian lane changes need the signal and a nudge in every mode except Off; steering pauses on a blind spot or driver hand-back and resumes when the driver's path matches RivPilot's | Broad road validation |
+| comma four set-speed display | The set-speed box keeps the driver's selection; a line under it shows a different planner target and why | |
+| Combined speed control | Experimental, **default OFF**, changeable only while parked. Cruise holds the set speed; the model gets the speed for a stop, a slowdown the map does not contradict, a standstill or a collision warning; amber set-speed box while the model has it, red `NO MAP` for model stops without map confirmation; offline replay evidence only | Road validation; driver attention required at every intersection |
+| Map lookup | Automatic parked download of a regional OpenStreetMap control map; offline stop-sign and signal lookup that corroborates the model's stops in combined speed control | Road validation of the gate |
+| Drive archive | Local log and video synchronization and indexing tools; offline drive-report tool | Drive scorecard for speed tracking, stops, slowdowns and takeovers |
 | Detector benchmark | Offline evaluation and guarded parked benchmark tooling | Real-world accuracy and device performance sufficient for driving use |
-| Releases | Source CI, staged prebuilts, reviewed promotion and rollback workflows | First hosted build and end-to-end release validation |
+| Releases | Source CI, hosted ARM prebuilts, reviewed promotion and rollback; numbered releases (`RivPilot Build N`) | Validation of any release beyond one truck |
 
-[Speed Limit Assist behavior and settings](docs/SPEED_LIMIT_ASSIST.md) explains the
-2-second hold, data-loss grace, manual override and limitations. +15% is a tested
-configuration, **not a hard-coded default or permission to exceed a legal limit**.
-[Combined speed control](docs/COMBINED_SPEED.md) explains who sets the speed when,
-the map gate against phantom stops and its cost at unmapped stops, and the replay
-evidence. It is offline evidence only; the mode has not been road validated.
+[The settings reference](docs/SETTINGS.md) lists every RivPilot setting: what it does, whether
+it is on by default, where to change it and whether it can only be changed while parked.
++15% is a tested offset configuration, **not a hard-coded default or permission to exceed a
+legal limit**. Feature guides: [Speed Limit Assist](docs/SPEED_LIMIT_ASSIST.md),
+[driving profile speed offsets](docs/PERSONALITY_SPEED_OFFSET.md),
+[combined speed control](docs/COMBINED_SPEED.md), [lane changes](docs/LANE_CHANGE.md) and
+[automatic control maps](tools/rivpilot/osm/PROVISIONING.md).
 
-## Installation and returning upstream
+**If you installed Builds 4 to 9:** those builds turned combined speed control on once, at
+their first eligible startup on a Rivian, even though it was described as off by default.
+Later builds no longer do this, and they do not change a stored setting either way. If you
+did not choose combined speed control, check Settings while parked and turn it off.
 
-Do not install until a reviewed release exists and its notes confirm the build was
-validated. Installation replaces software that controls vehicle behavior. Keep the
-vehicle stationary and in Park throughout installation, updates and configuration.
-Back up anything you need using the supported device workflow; understand the
-upstream recovery procedure before proceeding.
+## Validation status
 
-The intended custom installer URL is:
+"Driven" means used on public roads on the maintainer's one Gen 1 R1T with this fork, as
+described in the [changelog](CHANGELOG.md) and docs. It is not broad validation, and it says
+nothing about another truck, harness, firmware or road. Passing tests is not evidence that a
+mode is safe. Changes merged to `main` after the latest release have not been driven until a
+release that contains them has been.
+
+| Feature or mode | Default | Status |
+|---|---|---|
+| Speed Limit Assist (map limit, Assist mode) | On for Rivian | Driven on one Gen 1 R1T |
+| Driving profile speed offset | On | Driven on one Gen 1 R1T |
+| Clear-road speed recovery (Autospeed) | On | Driven on one Gen 1 R1T |
+| Lane-change pause and driver-path release | Always (Rivian lane changes) | Driven on one Gen 1 R1T |
+| comma four set-speed display and target line | Always | Driven on one Gen 1 R1T (display only) |
+| Sign-confirmed raise | Off | Offline replay and synthetic tests only; not road validated |
+| Combined speed control | Off | Offline replay only; not road validated |
+| Map lookup gate (used only by combined speed control) | Off with combined speed | Offline replay only |
+| Detector benchmark | Tooling | Offline and parked only |
+| Gen 1 R1S, other harnesses, firmware, devices or vehicles | | Untested |
+
+## Installing
+
+Install only a published release, and read its notes first: releases are listed on
+[GitHub Releases](https://github.com/mcflycodes/RivPilot/releases) as `RivPilot Build N`.
+Installation replaces software that controls vehicle behavior. Keep the vehicle stationary
+and in Park throughout installation, updates and configuration. Back up anything you need
+using the supported device workflow, and understand the upstream recovery procedure first.
+
+In the comma device's custom software installer, enter:
 
 ```text
 installer.comma.ai/mcflycodes/rivpilot
 ```
 
-Enter it in the comma device's custom software installer. It selects the generated
-`rivpilot` release branch, not source `main` or candidate `rivpilot-staging`. The URL
-is not a promise that a release is already available. Public HTTPS pulls need no
-deploy key or repository credential. Do not install `rivpilot-staging` for ordinary use.
+It installs the `rivpilot` release channel, the generated branch that holds promoted
+prebuilt releases. It is not source `main`. `rivpilot-staging` holds release candidates;
+do not install it for ordinary use. No account or credential is needed.
 
-To return upstream, use the device's supported uninstall/reinstall flow while parked,
-then follow [AdventurePilot's current installation instructions](https://github.com/AdventurePilotDev/AdventurePilot).
-Choose its compatible release for your hardware. Changing only a branch name does
-not switch the updater's repository. If the device cannot boot, use comma's supported
-recovery documentation. Do not improvise a recovery while driving.
+To return upstream, use the device's supported uninstall and reinstall flow while parked,
+then follow [AdventurePilot's current installation instructions](https://github.com/AdventurePilotDev/AdventurePilot)
+and choose its compatible release for your hardware. Changing only a branch name does not
+switch the updater's repository. If the device cannot boot, use comma's supported recovery
+documentation. Do not improvise a recovery while driving.
 
 ## Updates and releases
 
-`main` contains source. PRs and main pushes run CI. A maintainer manually selects a
-full source SHA with successful main CI to build `rivpilot-staging`. Promotion requires
-approval in the GitHub `release` environment and verifies provenance and file hashes.
-It moves `rivpilot` to exactly the staged commit without rebuilding, then records a
-release tag and notes. Devices tracking `rivpilot` can install whatever is published
-there; promotion is a deployment. Rollback uses the same approval to restore a previous
-released commit. See [releasing and upstream merges](docs/RELEASING.md).
+`main` holds source; pull requests and pushes to `main` run CI. The maintainer selects a
+source commit with successful CI on `main` and builds it into `rivpilot-staging`. Promotion
+needs approval in the GitHub `release` environment, verifies provenance and file hashes, and
+moves `rivpilot` to exactly the staged commit without rebuilding. It then records a release
+tag and notes. Devices tracking `rivpilot` can install whatever is published there, so a
+promotion is a deployment. Rollback uses the same approval to restore an earlier release.
+See [releasing and upstream merges](docs/RELEASING.md).
+
+## How RivPilot is built
+
+RivPilot has one maintainer and is written with AI coding agents (Claude and Codex) under the
+maintainer's direction. Every change is reviewed by an independent agent from a different
+vendor and must pass the gate suite before it merges; release and install decisions are the
+maintainer's. Details: [how this fork is built](CONTRIBUTING.md#how-this-fork-is-built).
 
 ## Building and testing from source
 
@@ -96,24 +134,29 @@ tools/rivpilot/check-spelling.sh
 ```
 
 The tool suites run separately to isolate native schema loaders. The local model-weight
-case skips explicitly when weights are absent; no private drive data is needed.
+case skips explicitly when weights are absent; no private drive data is needed. The
+[test suite guide](tools/rivpilot/tests/README.md) explains the gates and test names.
 For a native development build, initialize the remaining upstream submodules and use
 [the upstream development tools](tools/README.md). The release build runs on hosted ARM
 inside the pinned AGNOS image; [its workflow](.github/workflows/build-prebuilt-arm.yaml)
 is the reproducible build recipe. Host tests do not prove a device build or road behavior.
 
-## Repository layout
+## Repository layout and documentation
 
 - `openpilot/`, `opendbc_repo/` and other upstream components: vehicle and device software.
-- `tools/rivpilot/`: gates, archive, OSM, detector and release verification tools.
+- `tools/rivpilot/`: gates, archive, OSM, detector and release verification tools
+  ([guide](tools/rivpilot/README.md)).
 - `.github/workflows/`: CI, security analysis and manual release workflows.
-- `docs/SPEED_LIMIT_ASSIST.md`: user behavior and evidence links.
-- `docs/COMBINED_SPEED.md`: combined speed control design, map gate and replay evidence.
-- `docs/RELEASING.md`: build, promotion, rollback and upstream merge procedure.
+- [`docs/SETTINGS.md`](docs/SETTINGS.md): every RivPilot setting, its default and where to change it.
+- [`docs/SPEED_LIMIT_ASSIST.md`](docs/SPEED_LIMIT_ASSIST.md): Speed Limit Assist behavior and evidence.
+- [`docs/COMBINED_SPEED.md`](docs/COMBINED_SPEED.md): combined speed control design, map gate and replay evidence.
+- [`docs/LANE_CHANGE.md`](docs/LANE_CHANGE.md): Rivian lane changes, the pause and hand-back.
+- [`docs/RELEASING.md`](docs/RELEASING.md): build, promotion, rollback and upstream merge procedure.
+- [`CHANGELOG.md`](CHANGELOG.md): release notes by build.
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md), the [code of conduct](CODE_OF_CONDUCT.md),
-[security reporting policy](SECURITY.md) and [changelog](CHANGELOG.md).
-Never publish credentials, identifying vehicle details or private driving data.
+Read [CONTRIBUTING.md](CONTRIBUTING.md), the [code of conduct](CODE_OF_CONDUCT.md) and the
+[security reporting policy](SECURITY.md) before contributing. Never publish credentials,
+identifying vehicle details or private driving data.
 
 ## License, attributions and disclaimer
 

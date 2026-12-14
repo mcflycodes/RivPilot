@@ -50,6 +50,11 @@ automatically canceled midway through publication.
 
 The device shows the first block of `CHANGELOG.md`. Put each release's notes at the top with an `=`-underlined heading and `*` bullets, followed by a blank line.
 
+Release notes must state, for every mode or feature the release changes, whether the change has
+been road validated (driven on the maintainer's truck, and on which vehicle) or has only offline
+replay or synthetic test evidence. A new or changed default must be stated as such. Keep the
+README's validation status table and [the settings reference](SETTINGS.md) in step with the notes.
+
 1. Merge reviewed source through a PR. Wait for the **CI** workflow's push run on main to succeed.
 2. Dispatch **Build Prebuilt (ARM)** from main with the full 40-character `source_sha`:
 

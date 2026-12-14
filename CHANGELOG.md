@@ -18,6 +18,28 @@ RivPilot Build 8
 * Add an offline drive-report tool.
 * Update the certifi and urllib3 dependencies.
 
+## Unreleased technical notes
+
+- Stop turning combined speed control on during the one-time Rivian settings initialization
+  (`RivPilotCombinedSpeed` is no longer in the Build-4 defaults). A fresh Rivian install now
+  leaves it at the registered default, OFF, matching what the README and settings text say.
+  The initialization still never rewrites a stored setting: a device that already ran it
+  keeps whatever it stores, and an earlier explicit choice on a device that had not run it is
+  preserved. Combined speed control remains experimental, with offline replay evidence only
+  and no road validation, and can be changed only while parked.
+- Note for anyone who installed Builds 4 to 9: those builds turned combined speed control on
+  for Rivians even though the README and Build 3 notes said it was off by default. If you did
+  not choose it, check Settings while parked and turn it off. The next release notes must
+  say this too.
+- Settings descriptions on the comma four, comma 3X and sunnylink now say "Experimental, off
+  by default. Offline replay evidence only; not validated on the road." instead of "Enabled
+  by default for validated Rivian longitudinal control."
+- README: per-feature validation status (driven on one Gen 1 R1T, offline replay only, or
+  untested), current features in the "Available now" table, and a pointer to how the fork is
+  built. CONTRIBUTING: how the fork is built (AI-assisted, cross-vendor review, gates).
+  Release notes must state road-validated versus replay-only for each changed mode
+  (`docs/RELEASING.md`). `tools/rivpilot/tests/README.md` explains the test file names and the gates.
+
 ## Build 9 technical notes
 
 - Fix the `card` crash on the first onroad cycle, including in Park (#83). The
@@ -158,6 +180,10 @@ RivPilot Build 8
 - Initialize validated Rivian longitudinal settings once, offroad: Speed Limit Assist
   and Combined speed on, Legacy off, loss chime on. Preserve offsets and other settings;
   preserve every subsequent user change. Non-Rivian vehicles receive only a version marker.
+  (Clarified later: this turned combined speed control on by default for Rivians on Builds 4
+  to 9, and overwrote a stored Build 3 choice, despite the Build 3 "default OFF" note above
+  and the README. Later builds leave combined speed control out of this initialization; see
+  "Unreleased technical notes".)
 - Expose Speed Limit Assist Off in both UIs; Combined Off retains ordinary Autospeed
   when Legacy is off. Legacy stays a separate explicit selection.
 - Show a secondary camera sign with strict checksum, counter and freshness checks.
