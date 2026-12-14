@@ -279,7 +279,12 @@ class Car:
         if self.params.get_bool('RivPilotPersonalitySpeedOffset'):
           personality = self.params.get('LongitudinalPersonality', return_default=True)
       except Exception:
-        pass  # A profile lookup failure uses the stored offset, not a camera fault.
+        # A profile lookup failure uses the stored offset, not a camera fault.
+        try:
+          from openpilot.sunnypilot.exception_guard import log_exception
+          log_exception(self, 'Rivian personality lookup failed')
+        except Exception:
+          pass  # Even a broken logger import must leave card running.
       self.rivian_tsr_offset = (offset_type, stored_offset, personality)
 
   def _update_rivian_tsr(self, CS, CS_SP, can_list):
@@ -289,6 +294,11 @@ class Car:
     try:
       offset = float(effective_offset_value(offset_type, stored_offset, personality is not None, personality))
     except Exception:
+      try:
+        from openpilot.sunnypilot.exception_guard import log_exception
+        log_exception(self, 'Rivian speed offset calculation failed')
+      except Exception:
+        pass  # Even a broken logger import must leave card running.
       offset = stored_offset  # Offset failures must not reset or fault the camera observer.
     now = time.monotonic()
     try:

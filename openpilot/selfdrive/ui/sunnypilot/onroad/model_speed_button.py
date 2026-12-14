@@ -36,6 +36,7 @@ def model_has_speed(sm, received: bool, engaged: bool) -> bool:
     combined = sm['longitudinalPlanSP'].combinedSpeed
     return bool(combined.enabled and combined.modelControls)
   except Exception:
+    # Older planner messages can lack this field every HUD frame.
     return False
 
 
@@ -47,6 +48,7 @@ def model_refused(sm, received: bool, engaged: bool) -> bool:
     combined = sm['longitudinalPlanSP'].combinedSpeed
     return bool(combined.enabled and combined.suppressed)
   except Exception:
+    # Older planner messages can lack this field every HUD frame.
     return False
 
 
@@ -58,6 +60,7 @@ def model_map_warning(sm, received: bool, engaged: bool) -> bool:
     combined = sm['longitudinalPlanSP'].combinedSpeed
     return bool(combined.enabled and combined.modelControls and combined.reason == 'unmappedStop')
   except Exception:
+    # Older planner messages can lack this field every HUD frame.
     return False
 
 
@@ -69,6 +72,7 @@ def model_map_unknown(sm, received: bool, engaged: bool) -> bool:
     combined = sm['longitudinalPlanSP'].combinedSpeed
     return bool(combined.enabled and combined.mapEvidence == 'unknown')
   except Exception:
+    # Older planner messages can lack this field every HUD frame.
     return False
 
 

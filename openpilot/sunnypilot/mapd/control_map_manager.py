@@ -75,9 +75,14 @@ def worker(root: Path, position: dict, permission, network, cool, attempt=None) 
     raise
 
 
-def log_map_error(exc) -> None:
-  # Neither map persistence nor logging must take down this always-run process.
+def log_map_error(exc, *, context: str | None = None) -> None:
+  # A failed logging import or sink must not take down the supervisor.
   with contextlib.suppress(Exception):
+    if context is not None:
+      # Keep private position data and exception text out of map diagnostics.
+      from openpilot.sunnypilot.exception_guard import log_exception
+      log_exception(log_map_error, context, exc, include_traceback=False)
+      return
     from openpilot.common.swaglog import cloudlog
     cloudlog.event('control_map_manager_failed', reason=type(exc).__name__, error=True)
 
@@ -122,10 +127,11 @@ class Supervisor:
       if offroad:
         self.skip_park |= isinstance(exc, OSError)
         unreadable = isinstance(exc, CorruptState)
-        # Reporting and repair can themselves fail (read-only/full disk). Stay alive.
+        # The original fault is already reported. A failed repair must not prevent the status alert.
         with contextlib.suppress(Exception):
           if unreadable and self.attempts is not None:
             self.attempts.block_unreadable(lambda: offroad)
+        # Status is best effort after the reported fault, even on a full or read-only disk.
         with contextlib.suppress(Exception):
           self.publish_status('map state unreadable' if unreadable else DEFERRED, allowed=lambda: offroad)
 
@@ -202,8 +208,10 @@ class Supervisor:
     from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
     allowed = self.permission.is_set if allowed is None else allowed
     # The alert remains useful even when status storage is unavailable.
-    with contextlib.suppress(Exception):
+    try:
       atomic_json(self.root / 'status.json', {'status': status, 'time': time.time()}, allowed)  # noqa: TID251 - persisted status time
+    except Exception as exc:
+      log_map_error(exc, context='control_map_status_write_failed')
     set_offroad_alert('Offroad_ControlMapUnknown', status != 'ready', status.replace('_', ' '))
     self.last_status = status
 
@@ -223,8 +231,10 @@ def main() -> None:
   supervisor = Supervisor(ROOT)
   last_save = 0.
   position = {}
-  with contextlib.suppress(Exception):
+  try:
     position = read_json(ROOT / 'position.json')
+  except Exception as exc:
+    log_map_error(exc, context='control_map_position_read_failed')
   while True:
     try:
       sm.update(500)

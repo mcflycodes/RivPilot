@@ -50,6 +50,7 @@ def _offroad_ok(path: str) -> bool:
     with open(path, "rb") as fh:
       return fh.read() == b"1"
   except Exception:
+    # Trip immediately: logging here could block the kill. The watchdog records the trip afterwards.
     return False
 
 

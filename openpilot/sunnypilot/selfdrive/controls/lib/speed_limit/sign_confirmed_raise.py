@@ -56,6 +56,7 @@ import time
 from openpilot.cereal import custom
 from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
+from openpilot.sunnypilot.exception_guard import log_exception
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.limit_freshness import HOLD, message_is_live
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import ButtonType
 
@@ -189,6 +190,7 @@ class SignConfirmedRaise:
     try:
       reading = camera_reading(sm, time.monotonic() if now is None else now)
     except Exception:
+      log_exception(self, "Sign-confirmed raise camera inhibition read failed")
       reading = 0.
     self.inhibit = reading
 
@@ -302,7 +304,6 @@ class SignConfirmedRaise:
         self.above_selection = raised > selection + 1e-4
         return raised
     except Exception as error:
-      from openpilot.sunnypilot.exception_guard import log_exception
       self._fail_closed(sm, now)
       self.event = "cancel:error"
       log_exception(planner, "Sign-confirmed raise failed closed", error)
