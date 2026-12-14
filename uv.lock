@@ -133,10 +133,10 @@ wheels = [
 
 [[package]]
 name = "comma-deps-bootstrap-icons"
-version = "1.10.5.0.post103"
+version = "1.10.5.0.post116"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/21/17/277a473fb1f6b28f88ca0b6c477b1ddf439f68371c0d4e80fdc7925f98ea/comma_deps_bootstrap_icons-1.10.5.0.post103-py3-none-any.whl", hash = "sha256:9879fa2b3b112d20f4acf6cc83bb9732f95f0864db74d25224a31fa9827f37ae", size = 386008, upload-time = "2026-09-11T22:31:27.373Z" },
+    { url = "https://files.pythonhosted.org/packages/71/ba/962a42c0a17e149ff916fd0192d690f3bff047a0a7bb7e56447ba0a82c5b/comma_deps_bootstrap_icons-1.10.5.0.post116-py3-none-any.whl", hash = "sha256:16a123ed64293c264c93fbb3244cf521ad28047c0ec0e4b37d3de3b80ac29134", size = 386017, upload-time = "2026-12-01T23:25:37.629Z" },
 ]
 
 [[package]]
