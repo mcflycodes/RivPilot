@@ -580,6 +580,88 @@ class TestRivianLongitudinalSafetyEnhancedMads(TestRivianLongitudinalSafety):
   ENHANCED_MADS = True
 
 
+class TestRivPilotAngleContract(unittest.TestCase):
+  """Unlike ef5d0c131a, RivPilot requires the angle channel even with primary word 0 or 1."""
+
+  @classmethod
+  def setUpClass(cls):
+    # Load separately so the rest of the suite keeps its usual ALLOW_DEBUG library.
+    cls.release = libsafety_py.ffi.dlopen(libsafety_py._build_libsafety(release=True))
+
+  def test_rivpilot_angle_without_flag(self):
+    for release, safety in ((False, libsafety_py.libsafety), (True, self.release)):
+      for primary in (0, 1):
+        for sp in (0, 1):
+          with self.subTest(release=release, primary=primary, sp=sp):
+            safety.set_current_safety_param_sp(sp)
+            self.assertEqual(safety.set_safety_hooks(CarParams.SafetyModel.rivian, primary), 0)
+            safety.init_tests()  # advance past the relay grace period, then restore SP storage
+            safety.set_current_safety_param_sp(sp)
+            self.check_tx_and_relay(safety, primary == 1 and not release)
+            self.check_angle_rx(safety)
+            self.assertFalse(safety.safety_redundancy_fault)
+
+  def check_tx_and_relay(self, safety, long_allowed):
+    frames = {(0x100, 0, 8): {}, (0x110, 0, 8): {"ACM_SteeringAngleRequest": 0}, (0x120, 0, 8): {"ACM_lkaStrToqReq": 0},
+              (0x160, 0, 5): {"ACM_AccelerationRequest": 0}, (0x162, 2, 8): {}, (0x321, 2, 7): {}}
+    expected = set(frames)
+    if not long_allowed:
+      expected.remove((0x160, 0, 5))
+    cfg = safety.safety_a.setup.current_safety_config
+    self.assertCountEqual([(m.addr, m.bus, m.len) for m in cfg.tx_msgs[0:cfg.tx_msgs_len]], expected)
+
+    packer = common.CANPackerSafety("rivian_primary_actuator")
+    for (addr, bus, length), values in frames.items():
+      with self.subTest(addr=hex(addr)):
+        allowed = (addr, bus, length) in expected
+        _, data, _ = packer.make_can_msg(addr, bus, values)
+        self.assertEqual(len(data), length)
+        self.assertEqual(safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, data)), allowed)
+        self.assertFalse(safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, data[:-1])))
+        for other in {0, 1, 2} - {bus}:
+          self.assertFalse(safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, other, data)))
+
+        # Stock copies arriving on the opposite bus must only be blocked for replacement frames.
+        self.assertEqual(safety.safety_fwd_hook(2 - bus, addr), -1 if allowed else bus)
+        self.assertEqual(safety.safety_fwd_hook(bus, addr), 2 - bus)
+        safety.safety_rx_hook(libsafety_py.make_CANPacket(addr, bus, data))
+        self.assertEqual(safety.get_relay_malfunction(), allowed)
+        safety.set_relay_malfunction(False)
+
+  def check_angle_rx(self, safety):
+    cfg = safety.safety_a.setup.current_safety_config
+    index, = [i for i in range(cfg.rx_checks_len) if cfg.rx_checks[i].msg[0].addr == 0x390]
+    check = cfg.rx_checks[index].msg[0]
+    self.assertEqual((check.bus, check.len, check.frequency), (0, 7, 100))
+    self.assertTrue(check.ignore_checksum and check.ignore_counter and check.ignore_quality_flag)
+    self.assertFalse(check.ignore_frequency_check)
+
+    packer = common.CANPackerSafety("rivian_primary_actuator")
+    angle = packer.make_can_msg_safety("EPAS_AdasStatus", 0, {"EPAS_InternalSas": -12.3})
+    self.assertTrue(safety.safety_rx_hook(angle))
+    self.assertEqual(safety.get_angle_meas_min(), -123)
+    safety.set_unseen_rx_checks_valid()
+    safety.set_controls_allowed(True)
+    safety.set_timer(1_000_000)
+    safety.safety_tick()
+    self.assertTrue(safety.safety_config_valid())
+    self.assertTrue(safety.get_controls_allowed())
+
+    # Keep all other inputs current. Neither a wrong bus nor a short frame can refresh the measurement.
+    safety.set_timer(1_000_001)
+    safety.set_rx_checks_received(index, 1_000_001)
+    safety.safety_rx_hook(common.make_msg(2, 0x390, 7))
+    safety.safety_rx_hook(common.make_msg(0, 0x390, 6))
+    self.assertEqual(safety.get_angle_meas_min(), -123)
+    safety.safety_tick()
+    self.assertFalse(safety.safety_config_valid())
+    self.assertFalse(safety.get_controls_allowed())
+    self.assertTrue(safety.safety_rx_hook(angle))
+    safety.safety_tick()
+    self.assertTrue(safety.safety_config_valid())
+    self.assertFalse(safety.get_controls_allowed())
+
+
 class TestRivianIgnition(common.CanIgnitionSafetyTest):
   DBC = "rivian_primary_actuator"
   IGNITION_VALUES = range(4)
