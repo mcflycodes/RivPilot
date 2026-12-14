@@ -978,7 +978,7 @@
     "tools/rivpilot/tests/test_lane_change_override.py::test_pause_reason_follows_original_trigger_through_escalation_and_quiet[occupied]",
     "tools/rivpilot/tests/test_lane_change_override.py::test_pause_reason_follows_original_trigger_through_escalation_and_quiet[unavailable]",
     "tools/rivpilot/tests/test_lane_change_override.py::test_pause_reason_follows_original_trigger_through_escalation_and_quiet[disabled]",
-    "tools/rivpilot/tests/test_lane_change_override.py::test_pause_reason_follows_original_trigger_through_escalation_and_quiet[reenabled]",
+    "tools/rivpilot/tests/test_lane_change_override.py::test_pause_reason_follows_original_trigger_through_escalation_and_quiet[re-enabled]",
     "tools/rivpilot/tests/test_lane_change_override.py::test_pause_reason_follows_original_trigger_through_escalation_and_quiet[strong]",
     "tools/rivpilot/tests/test_lane_change_override.py::test_pause_alert_fallback_and_presentation",
     "tools/rivpilot/tests/test_lane_change_override.py::test_pause_reason_is_per_guard_and_prefers_blind_spot_on_simultaneous_triggers",

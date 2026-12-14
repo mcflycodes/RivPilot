@@ -300,9 +300,9 @@ def pause_alert(events, event):
   ('occupied', 'Blind spot occupied', 'steer manually'),
   ('unavailable', 'Blind-spot data lost', 'steer manually'),
   ('disabled', 'Assist reset', 'steer manually'),
-  ('reenabled', 'Assist reset', 'steer manually'),
+  ('re-enabled', 'Assist reset', 'steer manually'),
   ('strong', 'Strong steering', 'you have control'),
-], ids=['countersteer', 'occupied', 'unavailable', 'disabled', 'reenabled', 'strong'])
+], ids=['countersteer', 'occupied', 'unavailable', 'disabled', 're-enabled', 'strong'])
 def test_pause_reason_follows_original_trigger_through_escalation_and_quiet(trigger, reason, instruction):
   guard = LaneChangeOverride()
   events = EventsSP(guard)
@@ -312,7 +312,7 @@ def test_pause_reason_follows_original_trigger_through_escalation_and_quiet(trig
     assert not tick(guard, cs, model, 4)
   elif trigger == 'occupied':
     cs.leftBlindspot = True
-  elif trigger == 'reenabled':
+  elif trigger == 're-enabled':
     model.meta.laneChangeState = log.LaneChangeState.off
     assert not guard.update(False, cs, model, bsm_valid=True)
     model.meta.laneChangeState = log.LaneChangeState.laneChangeStarting
