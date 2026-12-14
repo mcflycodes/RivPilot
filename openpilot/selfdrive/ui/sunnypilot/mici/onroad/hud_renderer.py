@@ -72,8 +72,9 @@ class HudRendererSP(HudRenderer):
       self._set_speed_changed_time = rl.get_time()
 
     # The big number stays the driver's own selection (the base reads carState.vCruiseCluster). The planner's effective
-    # target goes on its own line when it is at least 1 mph off (an Assist, curve, map or held cap, or a sign raise),
-    # and the box stays up for as long as that, or an Assist ceiling, applies.
+    # target goes on its own line when it is at least 1 mph off (a curve, map or other cap), an Assist target at any
+    # distance (named by its qualified limit: a cap, a held cap or a sign raise), and a fresh limit whose target is the
+    # selection in a neutral colour; the box stays up for as long as that, or an Assist ceiling, applies.
     # Only while openpilot is actually commanding longitudinal (not preEnabled, not after an ACC cancel), and never from a
     # planner frame older than the last selection change. The UI must never raise onroad: any failure shows no line.
     try:
