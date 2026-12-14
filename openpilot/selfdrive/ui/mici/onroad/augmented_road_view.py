@@ -284,13 +284,6 @@ class AugmentedRoadView(CameraView):
     self._hud_renderer.set_wheel_critical_icon(warning and event not in DM_ALERTS)
     self._driver_state_renderer.set_warning(warning and event in DM_ALERTS and (ui_state.status != UIStatus.DISENGAGED or ui_state.always_on_dm))
     self._alert_renderer.render(self._content_rect)
-    # the near road as drawn this frame: the HUD's speed-limit sign stays off it
-    if hasattr(self._hud_renderer, 'set_near_road'):
-      try:
-        near_road = self._model_renderer.near_road_points()
-      except Exception:
-        near_road = None  # cannot be verified this frame
-      self._hud_renderer.set_near_road(near_road)
     self._hud_renderer.render(self._content_rect)
 
     if not show_navigation:

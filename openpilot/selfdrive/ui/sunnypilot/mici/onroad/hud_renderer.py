@@ -9,8 +9,8 @@ from openpilot.selfdrive.ui.sunnypilot.onroad.camera_limit import camera_limit_s
 
 from opendbc.car.rivian.values import RivianFlags
 from openpilot.selfdrive.ui.sunnypilot.onroad.set_speed_target import Box, SelectionTracker, fit_text, long_control_active, target_line
-from openpilot.selfdrive.ui.sunnypilot.onroad.speed_limit_sign import (NearRoadGate, camera_text, covers_near_road, names_limit, plate_white,
-                                                                      set_speed_keepout, sign_layout, sign_state)
+from openpilot.selfdrive.ui.sunnypilot.onroad.speed_limit_sign import (camera_text, names_limit, plate_white, set_speed_keepout, sign_layout,
+                                                                      sign_state)
 from openpilot.selfdrive.ui.sunnypilot.mici.onroad.speed_limit_sign import draw_speed_limit_sign
 from openpilot.selfdrive.ui.sunnypilot.onroad.sla_target import sla_target_display
 from openpilot.common.params import Params
@@ -59,8 +59,6 @@ class HudRendererSP(HudRenderer):
     self._sign_layout = None
     self._sign_drawn = False  # this frame: the sign was drawn, so the line under the set speed leaves it the limit
     self._line_right = None  # this frame: the right edge of the line drawn under the set speed, if any
-    self._near_road = None  # this frame's near-road points from the model renderer, or None when they cannot be verified
-    self._near_road_gate = NearRoadGate()
 
   def _update_state(self) -> None:
     super()._update_state()
@@ -132,7 +130,7 @@ class HudRendererSP(HudRenderer):
     if shown:
       try:
         self._sign_layout = self._layout_sign(rect)
-        if self._sign_layout is not None and not self._near_road_gate.update(covers_near_road(self._sign_layout, self._near_road), rl.get_time()):
+        if self._sign_layout is not None:
           draw_speed_limit_sign(self._sign_state, self._sign_layout, plate_white(ui_state.light_sensor),
                                 (self._font_bold, self._font_display, self._font_semi_bold))
           self._sign_drawn = True
@@ -146,10 +144,6 @@ class HudRendererSP(HudRenderer):
         pass
     self.blind_spot_indicators.render(rect)
     self.lane_centering_indicator.render(rect)
-
-  def set_near_road(self, points) -> None:
-    """The near road as the model renderer drew it this frame (near_road_points), or None when it cannot be verified."""
-    self._near_road = points
 
   def _layout_sign(self, rect: rl.Rectangle):
     view = Box(rect.x, rect.y, rect.width, rect.height)

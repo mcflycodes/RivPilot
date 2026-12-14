@@ -12,7 +12,6 @@ from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.polygon import Gradient, draw_polygon
 
 from openpilot.selfdrive.ui.sunnypilot.mici.onroad.model_renderer import LANE_LINE_COLORS_SP, ModelRendererSP
-from openpilot.selfdrive.ui.sunnypilot.onroad.speed_limit_sign import near_road_points
 
 LEAD_BAR_LENGTH = 10.0  # px
 LEAD_BAR_WIDTH = 1.8  # m
@@ -109,16 +108,6 @@ class ModelRenderer(BaseModelRenderer, ModelRendererSP):
   def _draw_offset(self) -> np.ndarray:
     # car space transform maps to rect-origin space
     return np.array([self._rect.x, self._rect.y], dtype=np.float32)
-
-  def near_road_points(self):
-    """The path, lane lines and road edges nearer than the HUD's speed-limit sign may cover, projected as they are
-    drawn (their own model points, half widths and heights, and this frame's transform), or None when they cannot be
-    verified. The HUD hides the sign while any is under it."""
-    lines = [(self._path.raw_points, self._path_half_width, self._path_offset_z)]
-    lines += [(line.raw_points, self.LANE_LINE_WIDTHS[i] * float(self._lane_line_probs[i]) if i < len(self._lane_line_probs) else 0., 0.)
-              for i, line in enumerate(self._lane_lines)]
-    lines += [(edge.raw_points, self.ROAD_EDGE_WIDTH, 0.) for edge in self._road_edges]
-    return near_road_points(lines, self._car_space_transform, self._draw_offset())
 
   def _render(self, rect: rl.Rectangle):
     sm = ui_state.sm

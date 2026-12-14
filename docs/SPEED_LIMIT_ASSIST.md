@@ -160,23 +160,12 @@ The plate starts 10 px below the top of the view (80 px tall in mph, 72 in km/h)
 tag sit to its left, within its height. The source disc is centred near the plate's top-right corner and
 reaches 8 px above the plate. The `HELD` tag is centred on the plate's lower edge and reaches 8 px below it.
 So everything ends by y + 98, clear of the status dot and its shadow, the set-speed number and its tap area,
-and the right blind-spot indicator, and above the bottom 45 % of the view. That static bound keeps a flat or gently
-climbing road clear, but a steep climb or a sag can lift the near road into the top right. So every frame the HUD
-also checks the near road as the model renderer draws it. It takes the path (with its drawn half width), the four
-lane lines and the two road edges, samples each every 0.5 m from 0 to 30 m along the model's own distances, and
-projects them with the frame's own transform. If any of those points falls inside the sign's whole footprint
-(plate, badge, source disc, camera and HELD tags, plus 4 px), the sign is not drawn that frame. It returns only after
-the near road has been seen clear for 0.5 s, so it does not flicker. This uses no new messages.
+and the right blind-spot indicator. The sign is not kept off the road: like alerts and the set-speed box, it may
+cover part of the road view, including the path and lane lines, for example on a steep climb.
 
-When the geometry cannot be verified (no model or transform yet, or points that are missing, too short, unordered or
-not finite), the last decision stands. A sign that was showing stays, because nothing was last seen under it and the
-static bound still holds. A sign hidden by a recent overlap stays hidden until a clear road has been verified for
-0.5 s: a road last seen under the sign is never assumed gone, and the fallback below loses nothing. Like the
-set-speed box, the sign may still cover distant road geometry, such as a lane line 50 m up a steep crest.
-
-When the sign is not drawn, nothing the chip showed is lost. That happens when the near road is under it, when the
-view is too narrow (the navigation panel takes most of it), or when its drawing failed (a failure midway may leave
-part of the sign on screen for that frame). The line under the set speed keeps the limit that frame, and
+When the sign is not drawn, nothing the chip showed is lost. That happens when the view is too narrow (the
+navigation panel takes most of it), or when its drawing failed (a failure midway may leave part of the sign
+on screen for that frame). The line under the set speed keeps the limit that frame, and
 the camera's reading follows it as `CAM 65` in the line's dark pill and neutral colour. With no line, the CAM pill
 takes the line's place. With a line, it goes beside the line if both fit. Otherwise it goes beside the MAX
 label above the line. It is never put under the line, where the navigation layout puts the steering wheel: when
