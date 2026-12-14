@@ -27,7 +27,8 @@ RivPilot Build 8
   initialization keeps whatever it stores, and an earlier explicit choice on a device that had
   not run it is preserved. (The initialization still writes its other four Rivian values once,
   as before.) Combined speed control remains experimental, with offline replay evidence only
-  and no road validation, and can be changed only while parked.
+  and no road validation. The settings screens lock it while driving; change it only while
+  parked (sunnylink's remote settings interface does not enforce this yet).
 - Note for anyone who installed Builds 4 to 9: those builds turned combined speed control on
   for Rivians even though the README and Build 3 notes said it was off by default. If you did
   not choose it, check Settings while parked and turn it off. The next release notes must

@@ -37,14 +37,15 @@ hardware and vehicle support with AdventurePilot before installing.
 | Clear-road speed recovery | Bounded catch-up toward the set speed in Autospeed when the model is nearly neutral on a clear road (**default ON**) | Broad road validation |
 | Lane changes | Rivian lane changes need the signal and a nudge in every mode except Off; steering pauses on a blind spot or driver hand-back and resumes when the driver's path matches RivPilot's | Broad road validation |
 | comma four set-speed display | The set-speed box keeps the driver's selection; a line under it shows a different planner target and why; on `main`, a speed-limit sign in the top right shows the limit, the target and the camera reading | On-device check of the speed-limit sign |
-| Combined speed control | Experimental, **default OFF**, changeable only while parked. Cruise holds the set speed; the model gets the speed for a stop, a slowdown the map does not contradict, a standstill or a collision warning; amber set-speed box while the model has it, red `NO MAP` for model stops without map confirmation; offline replay evidence only | Road validation; driver attention required at every intersection |
+| Combined speed control | Experimental, **default OFF**; the settings screens lock it while driving. Cruise holds the set speed; the model gets the speed for a stop, a slowdown the map does not contradict, a standstill or a collision warning; amber set-speed box while the model has it, red `NO MAP` for model stops without map confirmation; offline replay evidence only | Road validation; driver attention required at every intersection |
 | Map lookup | Automatic parked download of a regional OpenStreetMap control map; offline stop-sign and signal lookup that corroborates the model's stops in combined speed control | Road validation of the gate |
 | Drive archive | Local log and video synchronization and indexing tools; offline drive-report tool | Drive scorecard for speed tracking, stops, slowdowns and takeovers |
 | Detector benchmark | Offline evaluation and guarded parked benchmark tooling | Real-world accuracy and device performance sufficient for driving use |
 | Releases | Source CI, hosted ARM prebuilts, reviewed promotion and rollback; numbered releases (`RivPilot Build N`) | Validation of any release beyond one truck |
 
 [The settings reference](docs/SETTINGS.md) lists every RivPilot setting: what it does, whether
-it is on by default, where to change it and whether it can only be changed while parked.
+it is on by default, where to change it, whether the settings screens lock it while driving and
+when a change takes effect.
 +15% is a tested offset configuration, **not a hard-coded default or permission to exceed a
 legal limit**. Feature guides: [Speed Limit Assist](docs/SPEED_LIMIT_ASSIST.md),
 [driving profile speed offsets](docs/PERSONALITY_SPEED_OFFSET.md),

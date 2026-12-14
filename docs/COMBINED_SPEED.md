@@ -16,7 +16,7 @@ model out, so cruise holds the set speed and only the lead MPC, curve and limit 
 it; the truck then does not stop for lights.
 
 Combined speed control is a third behaviour (`RivPilotCombinedSpeed`). It is experimental,
-**off by default** and changeable only while parked; turn it on deliberately. Its evidence is
+**off by default**, and the settings screens lock it while driving; turn it on deliberately, while parked. Its evidence is
 offline replay only; it has not been road validated. Builds 4 to 9 turned it on once for
 validated Rivian openpilot longitudinal control; later builds leave it at the default and never
 rewrite a stored choice, so a device that ran one of those builds keeps whatever it stores.
@@ -585,7 +585,7 @@ unchanged by the guard (the alert only); combined-off behaviour stays pinned to 
 
 ## Settings and telemetry
 
-- `RivPilotCombinedSpeed` (default off, parked only; Builds 4 to 9 turned it on for Rivians): comma four driving settings
+- `RivPilotCombinedSpeed` (default off; the settings screens lock it while driving, but sunnylink's remote settings interface does not check and the planner rereads it every 0.5 s; Builds 4 to 9 turned it on for Rivians): comma four driving settings
   ("combined speed control"), comma 3X Cruise panel ("Combined Speed Control"), sunnylink
   Cruise panel. Off restores Autospeed exactly. The Legacy toggle wins over both.
 - `longitudinalPlanSP.combinedSpeed`: `enabled`, `modelControls`, `reason`,

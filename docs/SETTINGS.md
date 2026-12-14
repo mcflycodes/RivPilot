@@ -2,7 +2,7 @@
 
 This page lists the features RivPilot added or changed, and the inherited Rivian settings
 they interact with. For each one it says what it does, whether it is on by default, where to
-change it, whether it can only be changed while parked, when a change applies, and how far it
+change it, whether the settings screens lock it while driving, when a change applies, and how far it
 has been validated. Behavior details live in the linked feature documents.
 
 **Driver assistance only. A setting being on is not evidence that the feature is safe or
