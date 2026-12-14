@@ -54,8 +54,10 @@ struct FlatArrayMessageReader {
 
 struct Params {
   static inline std::string cp, sp;
-  static inline bool ready = false;
-  bool getBool(const std::string &key) { return key == "FirmwareQueryDone" || (key == "ControlsReady" && ready); }
+  static inline bool firmware_done = false, ready = false;
+  bool getBool(const std::string &key) {
+    return (key == "FirmwareQueryDone" && firmware_done) || (key == "ControlsReady" && ready);
+  }
   void putBool(const std::string &, bool) {}
   std::string get(const std::string &key) {
     if (key == "CarParams") return cp;
@@ -81,8 +83,17 @@ int main() {
   std::getline(std::cin, Params::sp);
   Panda panda;
   PandaSafety safety(&panda);
+
+  // Exercise each prerequisite independently with both parameter blobs already present.
+  Params::ready = true;
+  safety.configureSafetyMode(true);
+  std::cout << "firmware done\n";
+  Params::firmware_done = true;
+  Params::ready = false;
   safety.configureSafetyMode(true);
   std::cout << "ready\n";
   Params::ready = true;
+  safety.configureSafetyMode(true);
+  std::cout << "repeat\n";
   safety.configureSafetyMode(true);
 }

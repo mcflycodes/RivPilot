@@ -597,6 +597,11 @@ class TestRivPilotAngleContract(unittest.TestCase):
             self.assertEqual(safety.set_safety_hooks(CarParams.SafetyModel.rivian, primary), 0)
             safety.init_tests()  # advance past the relay grace period, then restore SP storage
             safety.set_current_safety_param_sp(sp)
+            # With ACC off, stalk UP_1 is a MADS button only when the SP bit was latched at init.
+            packer = common.CANPackerSafety("rivian_primary_actuator")
+            stalk = packer.make_can_msg_safety("VDM_AdasSts", 0, {"VDM_UserAdasRequest": 1})
+            self.assertTrue(safety.safety_rx_hook(stalk))
+            self.assertEqual(safety.get_mads_button_press(), 1 if sp else -1)
             self.check_tx_and_relay(safety, primary == 1 and not release)
             self.check_angle_rx(safety)
             self.assertFalse(safety.safety_redundancy_fault)
