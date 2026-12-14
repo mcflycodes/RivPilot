@@ -12,7 +12,23 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # Upstream pinned 2.1.0 after memory growth in cereal consumers.
+      # Revisit manually with serialization tests and a device soak.
+      # https://github.com/commaai/openpilot/pull/38126
+      - dependency-name: pycapnp
+        versions: [">=2.2"]
+      # Cython generates the device solver. Bump manually with ARM and device tests.
+      - dependency-name: cython
+      # NumPy is used by the device planner. Bump manually with ARM and device tests.
+      - dependency-name: numpy
+      # The parked map compiler ships a separate ARM wheel. Bump manually and
+      # update pyproject.toml, uv.lock and the pin and hash in
+      # tools/rivpilot/osm/compiler-requirements.txt together.
+      - dependency-name: osmium
     groups:
       python-minor-patch:
         patterns: ["*"]
+        # Keep manual holds out of the group and review FFmpeg in its own PR.
+        exclude-patterns: ["cython", "numpy", "osmium", "comma-deps-ffmpeg"]
         update-types: [minor, patch]
