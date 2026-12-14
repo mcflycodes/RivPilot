@@ -274,18 +274,27 @@ no setting: it runs automatically, only while parked.
 
 The set-speed box always shows the speed you selected. When RivPilot aims for a different speed,
 a line under it shows that target and why (`LIMIT`, `SIGN`, `CURVE`, `MAP`, `TARGET`; `HELD` when
-stale). The box stays up during small alerts. Display only; there is no setting.
+stale). On `main` after Build 9, `LIMIT` and `SIGN` lines move to the speed-limit sign below. The box
+stays up during small alerts. Display only; there is no setting.
 
 - Validation: driven on one Gen 1 R1T (display only).
 
-### Map limit and camera sign
+### Speed-limit sign and camera reading
 
-The map speed-limit sign shows the limit Speed Limit Assist uses. A smaller camera sign shows the
-Rivian camera's reading beside it; it disappears on invalid, stale or unchecked readings and never
-changes speed on its own. Display only; there is no setting.
+The speed-limit display shows the limit Speed Limit Assist uses, and the Rivian camera's reading
+when it is valid; the camera reading never changes speed on its own. It disappears on invalid,
+stale or unchecked readings. Display only; there is no setting.
 
-- Validation: driven on one Gen 1 R1T. The comma four camera-sign placement has not been checked
-  on the device.
+- comma 3X: the map limit sign with a smaller camera sign beside it.
+- comma four, Builds 4 to 9: a camera chip beside the map limit and a `LIMIT` line under the set
+  speed.
+- comma four, `main` after Build 9: a speed-limit sign in the top right replaces the camera chip
+  and the `LIMIT` line, with a yellow target badge, a `HELD` tag, a camera or map source disc and a
+  camera tag when the camera disagrees. It hides while an alert shows. See
+  [Speed Limit Assist](SPEED_LIMIT_ASSIST.md).
+- Validation: the comma 3X sign and the Builds 4 to 9 comma four display were driven on one
+  Gen 1 R1T. The comma four top-right sign is not in a release yet, has not been driven, and its
+  placement has not been checked on a device.
 
 ### Quieter chimes
 

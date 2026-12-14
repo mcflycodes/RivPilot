@@ -35,7 +35,7 @@ hardware and vehicle support with AdventurePilot before installing.
 | Driving profile speed offset | Percentage offset follows the driving profile (Aggressive +15%, Standard +8%, Relaxed 0%); **default ON**; toggle on the comma 3X | Toggle on the comma four and in sunnylink |
 | Clear-road speed recovery | Bounded catch-up toward the set speed in Autospeed when the model is nearly neutral on a clear road (**default ON**) | Broad road validation |
 | Lane changes | Rivian lane changes need the signal and a nudge in every mode except Off; steering pauses on a blind spot or driver hand-back and resumes when the driver's path matches RivPilot's | Broad road validation |
-| comma four set-speed display | The set-speed box keeps the driver's selection; a line under it shows a different planner target and why | |
+| comma four set-speed display | The set-speed box keeps the driver's selection; a line under it shows a different planner target and why; on `main`, a speed-limit sign in the top right shows the limit, the target and the camera reading | On-device check of the speed-limit sign |
 | Combined speed control | Experimental, **default OFF**, changeable only while parked. Cruise holds the set speed; the model gets the speed for a stop, a slowdown the map does not contradict, a standstill or a collision warning; amber set-speed box while the model has it, red `NO MAP` for model stops without map confirmation; offline replay evidence only | Road validation; driver attention required at every intersection |
 | Map lookup | Automatic parked download of a regional OpenStreetMap control map; offline stop-sign and signal lookup that corroborates the model's stops in combined speed control | Road validation of the gate |
 | Drive archive | Local log and video synchronization and indexing tools; offline drive-report tool | Drive scorecard for speed tracking, stops, slowdowns and takeovers |
@@ -70,6 +70,7 @@ release that contains them has been.
 | Clear-road speed recovery (Autospeed) | On | Driven on one Gen 1 R1T |
 | Lane-change pause and driver-path release | Always (Rivian lane changes) | Driven on one Gen 1 R1T |
 | comma four set-speed display and target line | Always | Driven on one Gen 1 R1T (display only) |
+| comma four top-right speed-limit sign (merged after Build 9) | Always | Not yet driven; not in a release |
 | Sign-confirmed raise | Off | Offline replay and synthetic tests only; not road validated |
 | Combined speed control | Off | Offline replay only; not road validated |
 | Map lookup gate (used only by combined speed control) | Off with combined speed | Offline replay only |

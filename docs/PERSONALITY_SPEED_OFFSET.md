@@ -51,8 +51,9 @@ speed-limit control input.
 The comma four HUD's line under the set speed shows the qualified limit in every
 profile, with the target the planner applies beside it when they differ (`LIMIT 75 (81)`
 in Standard under an 85 mph selection, a neutral `LIMIT 75` in Aggressive). It shows
-only what the planner publishes and never names the offset; see
-[Speed Limit Assist](SPEED_LIMIT_ASSIST.md).
+only what the planner publishes and never names the offset. Without an alert on screen it shows that limit
+as a speed-limit sign in the top right, with the target as a yellow badge beside it when the line would be
+yellow; see [Speed Limit Assist](SPEED_LIMIT_ASSIST.md).
 
 Tests pin the resolver and recovery method from main `732d9fbd`, compare 1,000
 randomized frames per equivalence case, and cover repeated button cycles, real
