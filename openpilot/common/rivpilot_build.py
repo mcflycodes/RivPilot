@@ -15,7 +15,6 @@ import re
 import stat
 
 from openpilot.common.basedir import BASEDIR
-from openpilot.sunnypilot.exception_guard import log_exception
 
 BUILD_NUMBER_FILE = "RIVPILOT_BUILD"
 # Byte-for-byte the check in tools/rivpilot/release/release.py, which writes and validates the file.
@@ -45,8 +44,14 @@ def get_build_number(path: str = BASEDIR) -> int | None:
       data = os.read(fd, BUILD_NUMBER_MAX_BYTES + 1)
     finally:
       os.close(fd)
+  except FileNotFoundError:
+    return None  # Older releases and source trees normally have no stamp.
   except Exception:
-    log_exception(get_build_number, "RivPilot build stamp read failed")
+    try:
+      from openpilot.sunnypilot.exception_guard import log_exception
+      log_exception(get_build_number, "RivPilot build stamp read failed")
+    except Exception:
+      pass  # Displaying an unstamped build must work without the logger.
     return None
   if len(data) > BUILD_NUMBER_MAX_BYTES:
     return None

@@ -49,8 +49,11 @@ def is_rivpilot_prebuilt() -> bool:
     # Missing/unreadable metadata must never enable prebuilt deletion or source
     # branch choices. A healthy channel remains cached until process restart.
     _rivpilot_channel_retry_at = time.monotonic() + RIVPILOT_CHANNEL_RETRY_SECONDS
-    from openpilot.sunnypilot.exception_guard import log_exception
-    log_exception(is_rivpilot_prebuilt, "RivPilot channel lookup failed")
+    try:
+      from openpilot.sunnypilot.exception_guard import log_exception
+      log_exception(is_rivpilot_prebuilt, "RivPilot channel lookup failed")
+    except Exception:
+      pass  # A broken logger must leave prebuilt protections enabled.
     return True
 
 

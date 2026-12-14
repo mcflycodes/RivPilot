@@ -1105,6 +1105,8 @@ def test_a_qualified_non_map_source_limit_never_confirms(rig):
 def mici_update_state(rig, assist):
   """Run the comma four HUD's production _update_state over a stub renderer with raylib and the widgets stubbed out."""
   from .test_pr50_review_r1 import method
+  from openpilot.selfdrive.ui.sunnypilot.onroad.camera_limit import camera_limit_speed
+  from openpilot.selfdrive.ui.sunnypilot.onroad.speed_limit_sign import sign_state
   from openpilot.selfdrive.ui.sunnypilot.onroad.set_speed_target import SelectionTracker, long_control_active, target_line
   from openpilot.selfdrive.ui.sunnypilot.onroad.sla_target import sla_target_display
   # the final-limiter explanation as the full planner publishes it: the effective base target and the cap that set it
@@ -1122,7 +1124,7 @@ def mici_update_state(rig, assist):
   rig.sm.logMonoTime = {'carState': 10**9, 'longitudinalPlanSP': 2 * 10**9}
   ui_state = SimpleNamespace(sm=rig.sm, is_metric=False, received_since_started=lambda _s: True, engaged=True)
   namespace = {'rl': SimpleNamespace(get_time=lambda: 1.), 'ui_state': ui_state, 'target_line': target_line, 'sla_target_display': sla_target_display,
-               'long_control_active': long_control_active,
+               'long_control_active': long_control_active, 'camera_limit_speed': camera_limit_speed, 'sign_state': sign_state,
                'lateral_mode': SimpleNamespace(update=lambda: None, wheel_tint=None), 'MODEL_OFF_COLOR': 'off', 'REFUSED_COLOR': 'red',
                'REFUSED_LABEL': 'NO MAP', 'MODEL_ACTIVE_COLOR': 'amber', 'UNKNOWN_MAP_LABEL': 'MAP?',
                'model_map_warning': lambda *a: False, 'model_map_unknown': lambda *a: False, 'model_has_speed': lambda *a: False,
@@ -1132,12 +1134,15 @@ def mici_update_state(rig, assist):
     def _update_state(self):
       pass
   namespace['super'] = lambda: Base()
-  update = method('openpilot/selfdrive/ui/sunnypilot/mici/onroad/hud_renderer.py', 'HudRendererSP', '_update_state', namespace)
+  hud_path = 'openpilot/selfdrive/ui/sunnypilot/mici/onroad/hud_renderer.py'
+  update = method(hud_path, 'HudRendererSP', '_update_state', namespace)
+  log_fault = method(hud_path, 'HudRendererSP', '_log_hud_exception', namespace)
   # the base read the driver's selection from carState.vCruiseCluster, in km/h
   renderer = SimpleNamespace(set_speed=rig.set_speed * MPH * CV.MS_TO_KPH, is_cruise_set=True, set_speed_label=None, _engaged=True,
                              set_speed_target=None, _set_speed_changed_time=0., _set_speed_held_time=float('-inf'), _selection=SelectionTracker(),
                              blind_spot_indicators=SimpleNamespace(update=lambda: None), lane_centering_indicator=SimpleNamespace(update=lambda: None),
                              model_speed_button=SimpleNamespace(refresh=lambda: None, visible=lambda: False, model_on=False), _sp_engaged=True)
+  renderer._log_hud_exception = lambda context: log_fault(renderer, context)
   update(renderer)
   return renderer
 

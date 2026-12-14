@@ -60,6 +60,13 @@ class HudRendererSP(HudRenderer):
     self._sign_drawn = False  # this frame: the sign was drawn, so the line under the set speed leaves it the limit
     self._line_right = None  # this frame: the right edge of the line drawn under the set speed, if any
 
+  def _log_hud_exception(self, context: str) -> None:
+    try:
+      from openpilot.sunnypilot.exception_guard import log_exception
+      log_exception(self, context)
+    except Exception:
+      pass  # Rendering must continue even if the logger cannot be imported.
+
   def _update_state(self) -> None:
     super()._update_state()
     self.blind_spot_indicators.update()
@@ -100,19 +107,19 @@ class HudRendererSP(HudRenderer):
                                                            ui_state.received_since_started("selfdriveState")),
                          self.set_speed, ui_state.is_metric, self._selection.settled(log_ns.get('longitudinalPlanSP', 0)))
     except Exception:
-      # Skip the target line without logging on the HUD render path.
+      self._log_hud_exception("HUD target line failed")
       line = None
     self.set_speed_target = line
     try:
       camera = camera_limit_speed(ui_state.sm, ui_state.received_since_started("carStateSP"))
       self._sign_state = sign_state(line, camera, ui_state.is_metric)
     except Exception:
-      # Hide the sign without logging on each unreadable frame.
+      self._log_hud_exception("HUD speed sign state failed")
       self._sign_state = None
     try:
       assist_applies = sla_target_display(ui_state.sm, received, self._engaged, ui_state.is_metric) is not None
     except Exception:
-      # A missing Assist display must not add traceback work to each HUD frame.
+      self._log_hud_exception("HUD Assist display failed")
       assist_applies = False
     # holds the box up without touching the set-speed-changed time, which only a real selection change (or a tap) moves:
     # the MAX-box tap waits half a second after that, and a held box must still switch on a tap
@@ -138,15 +145,14 @@ class HudRendererSP(HudRenderer):
                                 (self._font_bold, self._font_display, self._font_semi_bold))
           self._sign_drawn = True
       except Exception:
-        # Fall back to text without logging each failed draw.
+        self._log_hud_exception("HUD speed sign drawing failed")
         self._sign_drawn = False
     super()._render(rect)
     if shown and not self._sign_drawn:
       try:
         self._draw_camera_text(rect)
       except Exception:
-        # Leave the optional camera text off this frame without blocking rendering.
-        pass
+        self._log_hud_exception("HUD camera text drawing failed")
     self.blind_spot_indicators.render(rect)
     self.lane_centering_indicator.render(rect)
 
