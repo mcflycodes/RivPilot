@@ -129,13 +129,15 @@ def lane_change_pause_alerts(guard=None) -> dict[int, dict[str, Alert | AlertCal
                  VisualAlert.steerRequired, AudibleAlert.prompt, 1.)
 
   def take_control(*_args) -> Alert:
+    # Reuse the take-control presentation and sound as a WARNING only. The pause must never
+    # disengage MADS/openpilot or longitudinal control.
     text = detail()
     return ImmediateDisableAlert(f"Lane change paused: {text[0].lower()}" if text else "Lane change paused")
 
   def quiet(*_args) -> Alert:
     # Some renderers only show the first line of a small alert. Keep the instruction there.
     text = detail()
-    return Alert("Steering paused: steer manually", text[0] if text else "Lane change interrupted",
+    return Alert("Steering paused: steer manually", f"Paused: {text[0].lower()}" if text else "Lane change interrupted",
                  AlertStatus.normal, AlertSize.small, Priority.LOW,
                  VisualAlert.steerRequired, AudibleAlert.none, .2)
 

@@ -75,11 +75,14 @@ or deliberately interrupting a change. Steer manually until lateral assist resum
 The reason stays fixed until recovery. For simultaneous triggers, unavailable
 blind-spot data takes precedence, followed by occupancy, assist state and steering input.
 
-Once the pause is five seconds old, unless escalation is active, the quiet warning shows
-**“Steering paused: steer manually”** with the original reason where a second
-line is visible. Escalation shows **“TAKE CONTROL IMMEDIATELY”** with
-**“Lane change paused”** and the reason below it. The reason is local to
-selfdrived. If missing or unknown, the prompt, quiet warning and escalation
+After five seconds, unless escalation is active, the quiet warning shows
+**“Steering paused: steer manually”**. Where visible, line 2 gives the original
+cause, for example **“Paused: blind spot occupied”**. The blind spot may have
+cleared since the pause began. Escalation shows **“TAKE CONTROL IMMEDIATELY”**
+on line 1 and the pause and its cause together on line 2, for example
+**“Lane change paused: blind spot occupied”**.
+
+The reason is local to selfdrived. If missing or unknown, the prompt, quiet warning and escalation
 keep their generic details (“Steer manually”, “Lane change interrupted” and
 “Lane change paused”, respectively).
 
