@@ -102,9 +102,10 @@ class SpeedLimitSettingsLayout(Widget):
 
     self._sign_confirmed_raise = toggle_item_sp(
       title=lambda: tr("Sign-Confirmed Raise"),
-      description=lambda: tr("Assist may exceed your set speed, up to the limit plus offset, only while the map limit and a fresh " +
-                             "camera sign read exactly the same value. Back to your set speed on any disagreement, a missing or " +
-                             "stale reading, a limit change, Resume or disengagement. Change while parked."),
+      description=lambda: tr("Assist may exceed your set speed, up to the limit plus offset, once the map limit and a fresh " +
+                             "camera sign read exactly the same value. It holds up to 5 mi (8 km) on the same road while the " +
+                             "camera shows no sign. Back to your set speed on a different reading, a camera fault, a limit or " +
+                             "road change, Resume or disengagement. Change while parked."),
       param="SpeedLimitSignConfirmedRaise",
     )
 
