@@ -9,8 +9,8 @@ from openpilot.selfdrive.ui.sunnypilot.onroad.camera_limit import camera_limit_s
 
 from opendbc.car.rivian.values import RivianFlags
 from openpilot.selfdrive.ui.sunnypilot.onroad.set_speed_target import Box, SelectionTracker, fit_text, long_control_active, target_line
-from openpilot.selfdrive.ui.sunnypilot.onroad.speed_limit_sign import (camera_text, names_limit, plate_white, set_speed_keepout, sign_layout,
-                                                                      sign_state)
+from openpilot.selfdrive.ui.sunnypilot.onroad.speed_limit_sign import (NearRoadGate, camera_text, covers_near_road, names_limit, plate_white,
+                                                                      set_speed_keepout, sign_layout, sign_state)
 from openpilot.selfdrive.ui.sunnypilot.mici.onroad.speed_limit_sign import draw_speed_limit_sign
 from openpilot.selfdrive.ui.sunnypilot.onroad.sla_target import sla_target_display
 from openpilot.common.params import Params
@@ -59,6 +59,8 @@ class HudRendererSP(HudRenderer):
     self._sign_layout = None
     self._sign_drawn = False  # this frame: the sign was drawn, so the line under the set speed leaves it the limit
     self._line_right = None  # this frame: the right edge of the line drawn under the set speed, if any
+    self._near_road = None  # this frame's near-road points from the model renderer, or None when they cannot be verified
+    self._near_road_gate = NearRoadGate()
 
   def _update_state(self) -> None:
     super()._update_state()
@@ -130,7 +132,7 @@ class HudRendererSP(HudRenderer):
     if shown:
       try:
         self._sign_layout = self._layout_sign(rect)
-        if self._sign_layout is not None:
+        if self._sign_layout is not None and not self._near_road_gate.update(covers_near_road(self._sign_layout, self._near_road), rl.get_time()):
           draw_speed_limit_sign(self._sign_state, self._sign_layout, plate_white(ui_state.light_sensor),
                                 (self._font_bold, self._font_display, self._font_semi_bold))
           self._sign_drawn = True
@@ -144,6 +146,10 @@ class HudRendererSP(HudRenderer):
         pass
     self.blind_spot_indicators.render(rect)
     self.lane_centering_indicator.render(rect)
+
+  def set_near_road(self, points) -> None:
+    """The near road as the model renderer drew it this frame (near_road_points), or None when it cannot be verified."""
+    self._near_road = points
 
   def _layout_sign(self, rect: rl.Rectangle):
     view = Box(rect.x, rect.y, rect.width, rect.height)
@@ -166,10 +172,10 @@ class HudRendererSP(HudRenderer):
     fitted, size = fit_text(measure, text, FONT_SIZES.target, TARGET_MIN_FONT, TARGET_MAX_WIDTH - 2 * TARGET_PAD_X)
     return measure(fitted, size) + 2 * TARGET_PAD_X
 
-  def _camera_text_origin(self, rect: rl.Rectangle, width: float) -> tuple[float, float]:
+  def _camera_text_origin(self, rect: rl.Rectangle, width: float) -> tuple[float, float] | None:
     """Where the CAM text goes: in the line's place under the set speed; with a line, beside it when both fit, else
-    beside the MAX label above it (the left of the bottom row holds the steering wheel when the navigation panel is open),
-    and only when neither fits, under the line."""
+    beside the MAX label above it. Under the line would meet the steering wheel at the bottom left (it is there when the
+    navigation panel is open), so when neither fits there is no CAM text (None)."""
     x, y = rect.x + 17, rect.y + 150
     if self._line_right is None:
       return x, y
@@ -180,7 +186,7 @@ class HudRendererSP(HudRenderer):
     label_right = rect.x + 25 + measure_text_cached(self._font_semi_bold, label, FONT_SIZES.max_speed).x
     if label_right + 2 * CAMERA_TEXT_GAP + width <= right:
       return label_right + 2 * CAMERA_TEXT_GAP, y - TARGET_PILL_HEIGHT - CAMERA_TEXT_GAP
-    return x, y + TARGET_PILL_HEIGHT + CAMERA_TEXT_GAP
+    return None
 
   def _draw_camera_text(self, rect: rl.Rectangle) -> None:
     """The camera's reading when the sign is not drawn, in the line's style and a neutral colour, as the chip showed it."""
@@ -189,7 +195,10 @@ class HudRendererSP(HudRenderer):
       return
     size = measure_text_cached(self._font_semi_bold, text, FONT_SIZES.target)
     width = size.x + 2 * TARGET_PAD_X
-    x, y = self._camera_text_origin(rect, width)
+    origin = self._camera_text_origin(rect, width)
+    if origin is None:
+      return
+    x, y = origin
     rl.draw_rectangle_rounded(rl.Rectangle(x, y, width, TARGET_PILL_HEIGHT), 0.5, 8, TARGET_PILL_COLOR)
     rl.draw_text_ex(self._font_semi_bold, text, rl.Vector2(x + TARGET_PAD_X, y + (TARGET_PILL_HEIGHT - size.y) / 2), FONT_SIZES.target, 0,
                     TARGET_NEUTRAL_COLOR)

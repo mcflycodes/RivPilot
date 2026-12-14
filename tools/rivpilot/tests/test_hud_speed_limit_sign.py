@@ -7,6 +7,7 @@ from its source over a recording raylib stand-in, as the set-speed line's tests 
 import ast
 import math
 import re
+import time
 from collections import namedtuple
 from types import SimpleNamespace
 
@@ -18,8 +19,9 @@ from openpilot.common.constants import CV
 from openpilot.selfdrive.ui.sunnypilot.onroad import speed_limit_sign as sls
 from openpilot.selfdrive.ui.sunnypilot.onroad.camera_limit import camera_limit_label, camera_limit_speed, camera_limit_value
 from openpilot.selfdrive.ui.sunnypilot.onroad.set_speed_target import Box, TargetLine, fit_text
-from openpilot.selfdrive.ui.sunnypilot.onroad.speed_limit_sign import (CAMERA, MAP, SignState, camera_text, names_limit, plate_white,
-                                                                       set_speed_keepout, sign_layout, sign_right, sign_state)
+from openpilot.selfdrive.ui.sunnypilot.onroad.speed_limit_sign import (CAMERA, MAP, NearRoadGate, SignState, camera_text, covers_near_road,
+                                                                       names_limit, near_road_points, plate_white, set_speed_keepout, sign_layout,
+                                                                       sign_right, sign_state)
 
 from .test_hud_set_speed_target import (INTER_BOLD, INTER_SEMIBOLD, MICI, MICI_SP, MICI_VIEW, ROOT, Clock, assist_frame, both, cruise_kph,
                                         f32, fields_plan, fuzz_plan, optional, planner_sm, sp_hud, strict_facts)
@@ -288,8 +290,12 @@ YELLOW = (255, 214, 10)
 class Raylib:
   Color = staticmethod(Color)
 
-  def __init__(self):
+  def __init__(self, now=100.):
     self.calls = []
+    self.now = now
+
+  def get_time(self):
+    return self.now
 
   @staticmethod
   def Rectangle(x, y, w, h):
@@ -332,11 +338,13 @@ class DrawFailed(Exception):
   pass
 
 
-def sp_render(state, line, can_draw=True, view=MICI_VIEW, light=60., set_speed='85', max_shown=True, draw_fails=False, label=None):
+def sp_render(state, line, can_draw=True, view=MICI_VIEW, light=60., set_speed='85', max_shown=True, draw_fails=False, label=None,
+              near_road=None, gate=None, now=100.):
   """HudRendererSP's _render and the methods it calls, from source; the base renderer draws the set-speed box (when it is
   showing), whose full layout draws the line under it through _draw_target. draw_fails: the sign's drawing raises midway."""
-  rl = Raylib()
-  hud = SimpleNamespace(_sign_state=state, _sign_layout='stale', _sign_drawn='stale', _line_right='stale', set_speed_target=line,
+  rl = Raylib(now)
+  hud = SimpleNamespace(_near_road=near_road, _near_road_gate=gate or NearRoadGate(), _sign_state=state, _sign_layout='stale',
+                        _sign_drawn='stale', _line_right='stale', set_speed_target=line,
                         set_speed_label=label,
                         _can_draw_top_icons=can_draw, is_cruise_set=True,
                         _font_bold='bold', _font_display='display', _font_semi_bold='semibold',
@@ -361,7 +369,8 @@ def sp_render(state, line, can_draw=True, view=MICI_VIEW, light=60., set_speed='
       raise DrawFailed
 
   namespace = {'rl': rl, 'Box': Box, 'names_limit': names_limit, 'sign_layout': sign_layout, 'set_speed_keepout': set_speed_keepout,
-               'plate_white': plate_white, 'draw_speed_limit_sign': failing, 'camera_text': camera_text, 'fit_text': fit_text,
+               'plate_white': plate_white, 'draw_speed_limit_sign': failing, 'covers_near_road': covers_near_road, 'camera_text': camera_text,
+               'fit_text': fit_text,
                'measure_text_cached': font_measure, 'FONT_SIZES': SimpleNamespace(set_speed=112, target=mici_constant('  target: int'),
                                                                      max_speed=mici_constant('  max_speed: int')), 'tr': lambda text: text,
                'MAX_TAP_WIDTH': 162, 'MAX_TAP_HEIGHT': 150, 'ui_state': SimpleNamespace(light_sensor=light), 'super': lambda: Base(),
@@ -533,14 +542,25 @@ def test_in_the_navigation_view_the_camera_follows_the_line(line, camera, where)
     assert box.bottom == drawn.y - 6 and box.x == pytest.approx(label.right + 12)
 
 
-def test_under_the_line_only_when_nothing_else_fits():
-  # a long label (the combined-speed NO MAP style) and a wide line in a narrow view: the last resort, under the line
+def test_no_cam_text_when_neither_place_fits():
+  # a long label (the combined-speed NO MAP style) and a wide line in a narrow view: under the line would meet the steering
+  # wheel at the bottom left, so there is no CAM text; the line keeps the limit
   line = TargetLine('LIMIT', 110, True, 100)
-  view = Box(0, 0, 230, 240)
-  hud, rl = sp_render(sign_state(line, f32(105 * MPH), False), line, view=view, label='WIDE LABEL')
-  box, _ = camera_pill(rl)
-  drawn = line_box(rl, line)
-  assert box.x == drawn.x and box.y == drawn.bottom + 6
+  for width in (200, 230, 250):
+    hud, rl = sp_render(sign_state(line, f32(105 * MPH), False), line, view=Box(0, 0, width, 240), label='WIDE LABEL')
+    assert camera_pill(rl) is None and lines(rl) == [line.text]
+  src = (ROOT / MICI_SP).read_text()
+  assert 'y + TARGET_PILL_HEIGHT + CAMERA_TEXT_GAP' not in src  # nothing is ever placed under the line
+
+
+def test_cam_text_never_reaches_the_bottom_row():
+  # wherever it goes, CAM text ends above the line's bottom: clear of the steering wheel and the side panel's icons below
+  for view in (NAV_VIEW, MICI_VIEW, Box(0, 0, 230, 240), Box(0, 0, 200, 240)):
+    for line in (None, CAP, TargetLine('LIMIT', 110, True, 100), TargetLine('CURVE', 41)):
+      for label in (None, 'WIDE LABEL'):
+        _, rl = sp_render(sign_state(line, f32(105 * MPH), False), line, view=view, label=label)
+        pill = camera_pill(rl)
+        assert pill is None or pill[0].bottom <= view.y + 150 + 28, (view, line, label, pill)
 
 
 def test_cam_text_hides_under_an_alert_like_the_chip():
@@ -654,3 +674,187 @@ def test_distant_road_may_pass_under_the_sign():
   view = MICI_VIEW
   x, y = project(car_space_transform(view, 25., 0.), view, np.array([[50., 5.4, 1.22 - 0.06 * 50]]))[0]
   assert any(box.x <= x <= box.right and box.y <= y <= box.bottom for box in worst_signs(view))
+
+
+# the near road, checked every frame from the geometry the model renderer draws
+
+MODEL_X = np.array([192. * (i / 32) ** 2 for i in range(33)])  # the model's distances (modeld constants X_IDXS)
+HEIGHT = 1.22
+
+
+def model_lines(profile, curvature=0., path_half_width=0.9):
+  """The lines the mici model renderer hands near_road_points: the path (its height offset added at draw time), four
+  lane lines and two road edges, on a road whose height above the car's ground follows profile(x)."""
+  rise = profile(MODEL_X)
+  bend = curvature * MODEL_X ** 2 / 2
+  lines = [(np.stack([MODEL_X, bend, -rise], axis=1), path_half_width, HEIGHT)]
+  lines += [(np.stack([MODEL_X, bend + y, HEIGHT - rise], axis=1), 0.16, 0.) for y in (-5.4, -1.8, 1.8, 5.4)]
+  lines += [(np.stack([MODEL_X, bend + y, HEIGHT - rise], axis=1), 0.16, 0.) for y in (-7.2, 7.2)]
+  return lines
+
+
+def near_road(profile, view=MICI_VIEW, v_ego=25., pitch=0., curvature=0.):
+  return near_road_points(model_lines(profile, curvature), car_space_transform(view, v_ego, pitch), (view.x, view.y))
+
+
+def climb(grade):
+  return lambda x: grade * x
+
+
+def sag(radius):
+  return lambda x: x ** 2 / (2 * radius)
+
+
+PLATE = SignState(75, MAP, 81)  # the mph plate with its badge
+METRIC_HELD = SignState(100, MAP, 110, held=True, metric=True)  # the km/h sign with its HELD tag
+
+
+def test_the_model_distances_are_the_models():
+  src = (ROOT / 'openpilot/selfdrive/modeld/constants.py').read_text()
+  assert 'return (max_val) * ((idx/max_idx)**2)' in src and 'X_IDXS = [index_function(idx, max_val=192.0) for idx in range(IDX_N)]' in src
+
+
+@pytest.mark.parametrize('road, state', [(climb(0.06), PLATE), (climb(0.06), METRIC_HELD), (sag(300.), PLATE), (sag(250.), METRIC_HELD),
+                                         (sag(200.), PLATE)],
+                         ids=['uphill-6pct-mph', 'uphill-6pct-kmh-held', 'sag-300m-mph', 'sag-250m-kmh-held', 'sag-200m-mph'])
+def test_a_near_road_under_the_sign_is_seen(road, state):
+  # the reviewer's cases: a +6 % climb puts the right lane line 25 m ahead into the sign; a smooth sag reaches it by 29 m
+  assert covers_near_road(layout(state), near_road(road)) is True
+
+
+def test_the_reviewers_points_are_inside():
+  # the review's +6 % lane point 25 m ahead, inside the mph plate and the km/h HELD tag; a 300 m sag's lane point 29 m ahead
+  view = MICI_VIEW
+  lane_25 = np.array([433.1, 87.9])
+  sag_29 = project(car_space_transform(view, 25., 0.), view, np.array([[29., 1.8, HEIGHT - 29 ** 2 / 600]]))[0]
+  m = sls.FOOTPRINT_MARGIN
+  for point, state in ((lane_25, PLATE), (lane_25, METRIC_HELD), (sag_29, PLATE)):
+    assert any(b.x - m <= point[0] <= b.right + m and b.y - m <= point[1] <= b.bottom + m for b in layout(state).boxes()), (point, state)
+  assert covers_near_road(layout(PLATE), near_road(climb(0.06))) and covers_near_road(layout(METRIC_HELD), near_road(climb(0.06)))
+  assert covers_near_road(layout(PLATE), near_road(sag(300.)))
+
+
+@pytest.mark.parametrize('road', [climb(0.), climb(0.03), climb(-0.06), sag(-300.)], ids=['flat', 'uphill-3pct', 'downhill', 'crest'])
+def test_a_clear_near_road_keeps_the_sign(road):
+  for state in (PLATE, METRIC_HELD, SignState(105, MAP, 115, held=True, camera=199)):
+    for v_ego in (3., 25.):
+      points = near_road(road, v_ego=v_ego)
+      assert len(points) > 500 and covers_near_road(layout(state), points) is False
+
+
+def test_only_the_near_road_counts():
+  # a climb that starts 30 m ahead lifts only distant road, which may pass under the sign: its lane line 50 m ahead does
+  def beyond(x):
+    return np.where(x > 30., 0.15 * (x - 30.), 0.)
+  for state in (PLATE, METRIC_HELD):
+    assert covers_near_road(layout(state), near_road(beyond)) is False
+  far = project(car_space_transform(MICI_VIEW, 25., 0.), MICI_VIEW, np.array([[50., 5.4, HEIGHT - 3.]]))[0]
+  assert any(b.x <= far[0] <= b.right and b.y <= far[1] <= b.bottom for b in worst_signs(MICI_VIEW))
+
+
+def test_near_road_points_samples_to_30_m_and_skips_points_behind():
+  lines = [(np.array([[0., 0., 1.], [10., 0., 1.], [40., 0., 1.]]), 0., 0.)]
+  identity = np.eye(3)  # screen = (x/z, y/z): x is the distance itself here
+  points = near_road_points(lines, identity, (0., 0.))
+  assert points[:, 0].max() == pytest.approx(sls.NEAR_ROAD) and points[:, 0].min() == 0.
+  assert np.allclose(np.diff(np.unique(points[:, 0]))[:-1], sls.NEAR_SAMPLE)
+  behind = [(np.array([[0., 0., -1.], [30., 0., -1.]]), 0., 0.)]
+  assert near_road_points(behind, identity, (0., 0.)).size == 0  # all behind the camera: nothing near on screen
+
+
+@pytest.mark.parametrize('lines, transform', [
+  ([], np.zeros((3, 3))),  # no transform yet
+  ([(np.empty((0, 3)), 0.9, 1.22)], np.eye(3)),  # no model yet
+  ([(np.array([[0., 0., 1.]]), 0.9, 1.22)], np.eye(3)),  # one point
+  ([(np.array([[0., 0., 1.], [10., math.nan, 1.]]), 0.9, 1.22)], np.eye(3)),
+  ([(np.array([[0., 0., 1.], [10., 0., 1.]]), math.nan, 1.22)], np.eye(3)),
+  ([(np.array([[10., 0., 1.], [0., 0., 1.]]), 0.9, 1.22)], np.eye(3)),  # not ordered by distance
+  ([(np.array([[0., 0., 1.], [10., 0., 1.]]), 0.9, 1.22)], np.full((3, 3), math.inf)),
+  ([(np.zeros((4,)), 0.9, 1.22)], np.eye(3)),
+], ids=['no-transform', 'empty', 'one-point', 'nan-point', 'nan-width', 'unordered', 'inf-transform', 'wrong-shape'])
+def test_geometry_that_cannot_be_verified_is_none(lines, transform):
+  assert near_road_points(lines, transform, (0., 0.)) is None
+  assert covers_near_road(layout(PLATE), None) is None
+
+
+def test_covers_rejects_bad_points_and_accepts_none_near():
+  lay = layout(PLATE)
+  assert covers_near_road(lay, np.empty((0, 2))) is False
+  assert covers_near_road(lay, np.array([[math.nan, 1.]])) is None
+  assert covers_near_road(lay, np.array([[lay.plate.x - 3, lay.plate.y + 5]])) is True  # within the margin
+  assert covers_near_road(lay, np.array([[lay.plate.x - 5, lay.plate.y + 5]])) is False
+
+
+def test_the_gate_hides_at_once_and_returns_after_half_a_second_clear():
+  gate = NearRoadGate()
+  assert gate.update(False, 0.) is False and gate.update(None, 0.1) is False  # unknown keeps the sign shown
+  assert gate.update(True, 1.) is True  # an overlap hides it at once
+  assert gate.update(False, 1.1) is True and gate.update(False, 1.5) is True  # 0.4 s clear
+  assert gate.update(False, 1.6) is False  # 0.5 s clear
+  assert gate.update(True, 2.) is True and gate.update(False, 2.1) is True
+  assert gate.update(True, 2.3) is True and gate.update(False, 2.4) is True and gate.update(False, 2.8) is True  # restarted
+  assert gate.update(None, 2.85) is True  # unknown after a recent overlap: stays hidden, and restarts the clear time
+  assert gate.update(False, 2.9) is True and gate.update(False, 3.3) is True and gate.update(False, 3.4) is False
+
+
+def test_unknown_geometry_never_shows_a_sign_last_seen_over_the_road():
+  gate = NearRoadGate()
+  gate.update(True, 0.)
+  assert all(gate.update(None, t) for t in np.arange(0.1, 10., 0.1))
+
+
+def test_the_hud_hides_the_sign_over_the_near_road_and_falls_back():
+  state = sign_state(CAP, f32(65 * MPH), False)
+  hud, rl = sp_render(state, CAP, near_road=near_road(climb(0.06)))
+  assert not hud._sign_drawn and 'SPEED' not in rl.texts()
+  assert lines(rl) == ['LIMIT 75 (81)'] and camera_pill(rl)[1] == 'CAM 65'  # the named line and the camera's reading
+  hud, rl = sp_render(state, CAP, near_road=near_road(climb(0.)))
+  assert hud._sign_drawn and lines(rl) == [] and camera_pill(rl) is None
+
+
+def test_the_hud_keeps_the_sign_off_until_the_road_has_been_clear_for_half_a_second():
+  state, gate = sign_state(CAP, None, False), NearRoadGate()
+  over, clear = near_road(climb(0.06)), near_road(climb(0.))
+  frames = [(100.0, over, False), (100.1, clear, False), (100.3, clear, False), (100.55, clear, False), (100.6, clear, True),
+            (100.7, None, True), (100.8, over, False), (100.9, None, False), (101.5, clear, False), (102.0, clear, True)]
+  for now, points, drawn in frames:
+    hud, rl = sp_render(state, CAP, near_road=points, gate=gate, now=now)
+    assert hud._sign_drawn == drawn and (lines(rl) == []) == drawn, now
+
+
+def test_the_hud_never_raises_on_bad_near_road_geometry():
+  for points in (None, np.empty((0, 2)), np.array([[math.nan, 2.]]), 'garbage', np.zeros((3, 3))):
+    hud, rl = sp_render(sign_state(CAP, None, False), CAP, near_road=points)
+    assert hud._sign_drawn or lines(rl) == ['LIMIT 75 (81)']
+
+
+def test_the_check_is_cheap():
+  lay, points = layout(PLATE), near_road(climb(0.))
+  transform = car_space_transform(MICI_VIEW, 25., 0.)
+  lines_ = model_lines(climb(0.))
+  start = time.perf_counter()
+  for _ in range(200):
+    covers_near_road(lay, near_road_points(lines_, transform, (MICI_VIEW.x, MICI_VIEW.y)))
+  assert (time.perf_counter() - start) / 200 < 0.01  # well under a 16 ms frame even on a loaded host; typically about 0.1 ms
+  assert len(points) < 2000
+
+
+def test_the_model_renderer_hands_its_drawn_geometry_to_the_hud():
+  # ModelRenderer.near_road_points from source: the path with its half width and height offset, the lane lines with their
+  # drawn widths, the road edges, this frame's transform and draw offset
+  mici_model = 'openpilot/selfdrive/ui/mici/onroad/model_renderer.py'
+  got = {}
+  fn = method(mici_model, 'ModelRenderer', 'near_road_points', {})
+  fn.__globals__['near_road_points'] = lambda *a: got.setdefault('args', a)  # the module function the method calls
+  raw = np.array([[0., 0., 0.], [10., 0., 0.]])
+  me = SimpleNamespace(_path=SimpleNamespace(raw_points=raw), _path_half_width=0.9, _path_offset_z=1.3,
+                       _lane_lines=[SimpleNamespace(raw_points=raw + i) for i in range(4)], _lane_line_probs=np.array([1., .5, .5, 0.]),
+                       LANE_LINE_WIDTHS=(0.12, 0.16, 0.16, 0.16), _road_edges=[SimpleNamespace(raw_points=raw)] * 2, ROAD_EDGE_WIDTH=0.16,
+                       _car_space_transform='T', _draw_offset=lambda: (72., 0.))
+  fn(me)
+  lines_, transform, offset = got['args']
+  assert transform == 'T' and offset == (72., 0.) and len(lines_) == 7
+  assert lines_[0][1:] == (0.9, 1.3) and [line[1] for line in lines_[1:5]] == [0.12, 0.08, 0.08, 0.] and lines_[5][1:] == (0.16, 0.)
+  road_view = (ROOT / AUGMENTED).read_text()
+  wiring = road_view.index('self._hud_renderer.set_near_road(near_road)')
+  assert road_view.index('self._model_renderer.render(self._content_rect)') < wiring < road_view.index('self._hud_renderer.render(self._content_rect)')

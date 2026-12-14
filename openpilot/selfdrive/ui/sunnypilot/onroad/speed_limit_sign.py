@@ -18,12 +18,19 @@ own sign-confirmation tolerance: a 50 mph camera sign and an 80 km/h map limit d
 80). Lines that name no limit (CURVE, MAP, TARGET, and main's unnamed LIMIT line) stay under the set speed.
 
 The sign sits in the top of the view: the plate, the badge and camera tag beside it, the source disc on its corner and
-the HELD tag on its lower edge all end above y + 100, far above the bottom 45 % of the view and above where the real
-projection puts any path or lane point nearer than 30 m (tests). Like the set-speed box it may cover distant road
-geometry, as on a steep crest. When the view is too narrow (the navigation panel takes most of it), or the sign cannot
-be drawn, nothing of it is left on screen: the line under the set speed keeps the limit, and the camera's reading
-follows as a compact CAM text (camera_text) in the line's style.
+the HELD tag on its lower edge all end by y + 98, far above the bottom 45 % of the view. That static bound is not enough
+on its own: a steep climb or a sag can lift the road nearer than 30 m into the top right. So every frame the HUD also
+checks the path, lane lines and road edges the model renderer draws, projected from their own model points out to
+NEAR_ROAD (near_road_points), against the sign's whole footprint plus FOOTPRINT_MARGIN (covers_near_road). While any of
+them is inside, and until the near road has been seen clear for CLEAR_S, the sign is not drawn (NearRoadGate). Like the
+set-speed box, the sign may still cover distant road geometry.
+
+When the sign is not drawn (the near road under it, the view too narrow because the navigation panel takes most of it,
+or its drawing failed), the line under the set speed keeps the limit and the camera's reading follows as a compact CAM
+text (camera_text) in the line's style. A drawing that fails midway may leave part of the sign on screen for that frame;
+the line and the CAM text are drawn all the same.
 """
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -55,6 +62,15 @@ DISC_R = 10  # the source disc, centred on the plate's top-right corner
 DISC_INSET_PLATE = 2
 DISC_INSET_ROUND = 9
 KEEPOUT_PAD = 8  # right of the set-speed number
+
+# the near road the sign never covers: path, lane line and road edge points nearer than NEAR_ROAD, sampled every
+# NEAR_SAMPLE along the model's own points, against the sign's footprint grown by FOOTPRINT_MARGIN; after an overlap the
+# sign stays off until the near road has been verified clear for CLEAR_S, so a road at the edge of the footprint does not
+# make it flicker
+NEAR_ROAD = 30.  # m
+NEAR_SAMPLE = 0.5  # m
+FOOTPRINT_MARGIN = 4  # px
+CLEAR_S = 0.5
 
 # the plate's white: toned down in the dark, from the light reading the UI already derives for the screen brightness
 # (ui_state.light_sensor: 100 - the road camera's exposure percent, -1 when unknown)
@@ -160,3 +176,77 @@ def plate_white(light_sensor: float) -> int:
   if not light_sensor >= 0:  # unknown (-1) or not a number
     return PLATE_DAY
   return round(float(np.interp(light_sensor, [LIGHT_NIGHT, LIGHT_DAY], [PLATE_NIGHT, PLATE_DAY])))
+
+
+def near_road_points(lines, transform, offset) -> np.ndarray | None:
+  """The screen points of the near road: each line (raw model points, N x 3 in the calibrated frame, with the half width
+  and height offset the model renderer draws it with) sampled every NEAR_SAMPLE from 0 to NEAR_ROAD and projected with the
+  renderer's car-space transform, plus its draw offset. Points behind the camera are left out. None when the geometry
+  cannot be verified: no transform, or a line that is missing, too short, not finite, or not ordered by distance."""
+  transform = np.asarray(transform, dtype=np.float64)
+  if transform.shape != (3, 3) or not np.all(np.isfinite(transform)) or not np.any(transform):
+    return None
+  points = []
+  for raw, half_width, z_offset in lines:
+    raw = np.asarray(raw, dtype=np.float64)
+    if raw.ndim != 2 or raw.shape[0] < 2 or raw.shape[1] < 3 or not np.all(np.isfinite(raw[:, :3])):
+      return None
+    x = raw[:, 0]
+    if np.any(np.diff(x) <= 0) or not math.isfinite(half_width) or not math.isfinite(z_offset):
+      return None
+    end = min(NEAR_ROAD, x[-1])
+    if end < max(x[0], 0.):
+      continue  # nothing of this line is near
+    xs = np.append(np.arange(max(x[0], 0.), end, NEAR_SAMPLE), end)
+    ys, zs = np.interp(xs, x, raw[:, 1]), np.interp(xs, x, raw[:, 2]) + z_offset
+    for side in (-half_width, half_width):
+      points.append(np.stack([xs, ys + side, zs], axis=1))
+  if not points:
+    return np.empty((0, 2))
+  q = transform @ np.concatenate(points).T
+  ahead = q[2] > 1e-6
+  return (q[:2, ahead] / q[2, ahead]).T + np.asarray(offset, dtype=np.float64)[:2]
+
+
+def covers_near_road(layout: SignLayout, points: np.ndarray | None) -> bool | None:
+  """Whether any near-road point is inside the sign's footprint (every box it draws, grown by FOOTPRINT_MARGIN); None
+  when the geometry cannot be verified. A bounding box around the whole footprint filters the points first."""
+  if points is None:
+    return None
+  points = np.asarray(points, dtype=np.float64)
+  if points.size == 0:
+    return False
+  if points.ndim != 2 or points.shape[1] != 2 or not np.all(np.isfinite(points)):
+    return None
+  m = FOOTPRINT_MARGIN
+  boxes = [(b.x - m, b.y - m, b.right + m, b.bottom + m) for b in layout.boxes()]
+  x0, y0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
+  x1, y1 = max(b[2] for b in boxes), max(b[3] for b in boxes)
+  px, py = points[:, 0], points[:, 1]
+  near = points[(px >= x0) & (px <= x1) & (py >= y0) & (py <= y1)]
+  if near.size == 0:
+    return False
+  nx, ny = near[:, 0], near[:, 1]
+  return any(bool(np.any((nx >= b[0]) & (nx <= b[2]) & (ny >= b[1]) & (ny <= b[3]))) for b in boxes)
+
+
+class NearRoadGate:
+  """Whether the near road keeps the sign off. An overlap hides it at once; it returns after CLEAR_S of frames verified
+  clear. A frame that cannot be verified (covered is None) changes nothing and restarts the clear time: the sign stays
+  shown if it was, and stays hidden after a recent overlap, so a road last seen under the sign is never assumed gone."""
+
+  def __init__(self):
+    self.blocked = False
+    self._clear_since: float | None = None
+
+  def update(self, covered: bool | None, now: float) -> bool:
+    if covered is None:
+      self._clear_since = None
+    elif covered:
+      self.blocked, self._clear_since = True, None
+    elif self.blocked:
+      if self._clear_since is None:
+        self._clear_since = now
+      if now - self._clear_since >= CLEAR_S:
+        self.blocked, self._clear_since = False, None
+    return self.blocked
