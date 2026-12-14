@@ -354,8 +354,10 @@ def _assist_facts(plan, assist) -> AssistFacts | None:
 def target_line(sm, received: bool, long_active: bool, set_speed_kph: float, metric: bool, settled: bool = True) -> TargetLine | None:
   """The line under the set speed. Visible exactly when main shows it (the planner's effective target at least 1 mph from
   the set speed), except that a fresh, active Assist limit also shows when its target is closer: yellow while it is below
-  the set speed at all, neutral (applies=False) when it is the set speed. An Assist line names its qualified limit, and its
-  target when they differ, only when every field that depends on is valid; otherwise the line is main's.
+  the set speed at all (and not the planner's ceiling) or a reported sign raise is above it, neutral (applies=False) when
+  it is the set speed or the ceiling at or below it, and nothing otherwise. An Assist line names its qualified limit, and
+  its target when they differ, only when every field that depends on is valid and its colour has one of those reasons;
+  otherwise the line is main's.
 
   received: longitudinalPlanSP arrived since going onroad. long_active: long_control_active(). settled: the planner frame
   is newer than the last selection change (SelectionTracker)."""
@@ -374,12 +376,19 @@ def target_line(sm, received: bool, long_active: bool, set_speed_kph: float, met
   if kind not in (LIMIT, SIGN):
     return legacy
   named = TargetLine(kind, speed_value(facts.target, metric), held, speed_value(facts.limit, metric))
+  selection = set_speed_kph * CV.KPH_TO_MS
+  caps = facts.target < min(selection, PLANNER_CEILING) - AT_SELECTION  # below the selection, and not the planner's ceiling
+  raises = facts.raised and facts.target > selection  # a confirmed sign raise the planner reports above the selection
   if legacy is not None:
-    return named  # main shows this cap or raise (held or not): the same line, named by its limit
+    # main shows this line (held or not): named by its limit when its colour has a reason, else main's line exactly
+    return named if caps or raises else legacy
   if facts.stale or not facts.active:
     return None  # only a fresh, active limit adds a line
-  aim = min(set_speed_kph * CV.KPH_TO_MS, PLANNER_CEILING)
-  if facts.target < aim - AT_SELECTION or facts.target > aim + AT_SELECTION or (facts.raised and facts.target > aim):
-    return named  # a cap below the selection by any amount, or a raise above it (always, when the planner reports one)
-  # the planner aims for the selection itself (or its ceiling, at or below it): the limit is not lowering the speed
-  return TargetLine(kind, named.value, held, named.limit, applies=False)
+  if caps or raises:
+    return named  # yellow: a cap below the selection by any amount, or a reported raise above it
+  at_selection = abs(facts.target - selection) <= AT_SELECTION
+  at_ceiling = abs(facts.target - PLANNER_CEILING) <= AT_SELECTION and selection >= PLANNER_CEILING - AT_SELECTION
+  if at_selection or at_ceiling:
+    # the planner aims for the selection itself (or its ceiling, at or below it): the limit is not lowering the speed
+    return TargetLine(kind, named.value, held, named.limit, applies=False)
+  return None  # above the selection with no reported raise: nothing new

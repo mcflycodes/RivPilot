@@ -123,7 +123,9 @@ visible exactly when it was before this naming, with one addition: a fresh (not 
 limit also shows when its target is within 1 mph of your selection. That line is yellow while the
 target is below your selection by any amount (beyond float32 precision) or a reported sign raise
 is above it, and a neutral `LIMIT 75` when the target is your selection, or the planner's own
-85 mph ceiling when your selection is at or above it: the limit is not lowering the speed. At a
+85 mph ceiling when your selection is at or above it: the limit is not lowering the speed. A target
+above your selection without a reported raise adds nothing, and a line that was already shown
+for one keeps its old, unnamed wording. At a
 75 mph limit under an 85 mph selection that gives Aggressive a neutral `LIMIT 75`, Standard a
 yellow `LIMIT 75 (81)` and Relaxed a yellow `LIMIT 75`. The line shows only what the planner
 publishes: it never names or infers an offset. The limit is named only when every field it

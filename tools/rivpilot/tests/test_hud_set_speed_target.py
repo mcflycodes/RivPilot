@@ -685,7 +685,7 @@ def test_a_sign_confirmed_limit_near_the_selection(set_kph, raised, expected):
 @pytest.mark.parametrize('above, raised, expected', [
   (0.0005, True, ('SIGN 40 (46)', True)),  # a reported raise is yellow however small
   (0.0005, False, ('SIGN 40', False)),  # float32 noise above the selection without a reported raise is the selection
-  (0.002, False, ('SIGN 40 (46)', True)),
+  (0.002, False, None),  # above the selection with no reported raise: nothing new
   (-0.0005, True, ('SIGN 40', False)),  # at the selection: nothing is raised
   (-0.002, False, ('SIGN 40 (46)', True)),  # a cap, however small
 ], ids=lambda v: str(v))
@@ -833,6 +833,26 @@ def both(sm, set_kph):
   return target_line(sm, True, True, set_kph, False), MAIN.target_line(sm, True, True, set_kph, False)
 
 
+@pytest.mark.parametrize('raised', [False, True])
+def test_a_target_above_the_selection_is_yellow_only_for_a_reported_raise(raised):
+  # MAX 80 (128.7 km/h, 79.97 mph) and a published 80.2 mph: main shows nothing; without a reported raise neither does the PR
+  sm = fields_plan(80.2 * MPH, 0, appliedLimit=f32(75 * MPH), signConfirmed=raised, signConfirmedRaise=raised)
+  line, main_line = both(sm, cruise_kph(80))
+  assert main_line is None and text(line) == (('SIGN 75 (80)', True) if raised else None)
+  # one main shows (82 under 80) keeps main's unnamed line unless the planner reports the raise
+  line, main_line = both(fields_plan(82. * MPH, 0, appliedLimit=f32(75 * MPH), signConfirmed=raised, signConfirmedRaise=raised), cruise_kph(80))
+  assert text(line) == (('SIGN 75 (82)', True) if raised else (main_line.text, True)) and (raised or line.limit is None)
+
+
+@pytest.mark.parametrize('target', [136.8 * CV.KPH_TO_MS, f32(136.8 * CV.KPH_TO_MS), sst.PLANNER_CEILING, f32(sst.PLANNER_CEILING),
+                                    (136.8 * CV.KPH_TO_MS + sst.PLANNER_CEILING) / 2], ids=['selection', 'selection-f32', 'ceiling',
+                                                                                         'ceiling-f32', 'between'])
+def test_a_target_at_the_stored_selection_or_the_ceiling_is_neutral(target):
+  # 85 mph stored as 136.8 km/h (38.0 m/s) sits 0.0016 m/s above the planner's 85 mph ceiling: either one is not a cap
+  line, main_line = both(fields_plan(target, 0, appliedLimit=f32(75 * MPH)), 136.8)
+  assert main_line is None and text(line) == ('LIMIT 75', False)
+
+
 def test_a_stale_cap_within_1_mph_stays_hidden_as_on_main():
   # a stale 70 mph limit holding 80.5 under 81 (130.4 km/h): main shows nothing, and so does the PR
   sm = fields_plan(f32(70 * 1.15 * MPH), 3, stale=True)
@@ -890,7 +910,8 @@ def optional(rng, values):
 def fuzz_plan(rng, set_kph):
   selection = set_kph * CV.KPH_TO_MS
   near = [selection, selection - 0.0005, selection - 0.002, selection + 0.0005, selection + 0.002, selection - 0.3 * MPH,
-          selection - 0.95 * MPH, selection - 1.2 * MPH, selection - 6 * MPH, selection + 6 * MPH, sst.PLANNER_CEILING]
+          selection - 0.95 * MPH, selection - 1.2 * MPH, selection - 6 * MPH, selection + 6 * MPH, selection + 0.2 * MPH,
+          selection + 0.6 * MPH, sst.PLANNER_CEILING, sst.PLANNER_CEILING + 0.0005, sst.PLANNER_CEILING - 0.0005]
   floats = near + [f32(v) for v in near]
   target = optional(rng, floats * 3 + [math.nan, math.inf, -1., 0., None, '37.9', 'junk', 30, True, NO_VALUE])
   limiter = {'baseTarget': target, 'baseSource': optional(rng, [0, 0, 3, 3, 1, 2, 4, 9, 'curveSpeed', 'cruise', 'junk', None, NO_VALUE])}
@@ -919,7 +940,7 @@ def strict_facts(limiter, assist):
 
 def test_differential_the_pr_adds_lines_only_for_a_fresh_valid_active_limit():
   rng = np.random.default_rng(85)
-  counts = {'same': 0, 'named': 0, 'added': 0, 'neutral': 0, 'suppressed': 0, 'none': 0}
+  counts = {'same': 0, 'named': 0, 'added': 0, 'raise': 0, 'neutral': 0, 'suppressed': 0, 'none': 0}
   for i in range(12000):
     set_kph = optional(rng, [cruise_kph(45), cruise_kph(46), 74.0, cruise_kph(81), cruise_kph(85), 136.8, 100.])
     sm, limiter, assist = fuzz_plan(rng, set_kph)
@@ -934,7 +955,7 @@ def test_differential_the_pr_adds_lines_only_for_a_fresh_valid_active_limit():
       counts['suppressed'] += 1
     elif main_line is None:  # an addition: only a fresh, valid, active limit
       assert fresh and line.kind in ('LIMIT', 'SIGN') and line.limit is not None, where
-      counts['neutral' if not line.applies else 'added'] += 1
+      counts['neutral' if not line.applies else 'raise' if limiter['baseTarget'] > set_kph * CV.KPH_TO_MS else 'added'] += 1
     elif line.limit is None:
       assert mains(line, main_line), where
       counts['same'] += 1
@@ -944,7 +965,16 @@ def test_differential_the_pr_adds_lines_only_for_a_fresh_valid_active_limit():
       counts['named'] += 1
     if line is not None and line.limit is not None:
       assert line.limit == speed_value(assist['appliedLimit'], False) and line.value == speed_value(limiter['baseTarget'], False), where
-  assert min(counts.values()) > 20, counts
+      target, selection = limiter['baseTarget'], set_kph * CV.KPH_TO_MS
+      caps = target < min(selection, sst.PLANNER_CEILING) - 0.001
+      raises = assist['signConfirmedRaise'] is True and target > selection
+      at_selection = abs(target - selection) <= 0.001 or (abs(target - sst.PLANNER_CEILING) <= 0.001 and selection >= sst.PLANNER_CEILING - 0.001)
+      if line.applies:  # yellow: a real cap below the selection, or a confirmed raise the planner reports above it
+        assert caps or raises, where
+        assert target <= selection or raises, where  # never yellow above the selection without a confirmed raise
+      else:  # neutral: the selection (or the ceiling at or below it), not a cap
+        assert at_selection and not caps and main_line is None, where
+  assert min(counts.values()) > 10, counts
 
 def test_the_hud_shows_a_limit_that_is_not_lowering_and_keeps_the_box_up():
   clock = Clock()
