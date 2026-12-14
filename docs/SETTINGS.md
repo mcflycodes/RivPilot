@@ -69,9 +69,17 @@ usually stored the params default by then, an "if absent" value rarely applies i
 - **sunnylink:** the panel and section named below.
 
 Some settings exist on only one or two of these. "Greyed out while driving" below describes
-only what each settings screen does. Nothing on the device itself refuses a change made while
-driving: sunnylink's remote settings interface writes a value at any time, and some comma 3X
-screens do not lock. Each entry says when a change takes effect. Change settings while parked.
+what each settings screen does, and some comma 3X screens do not lock. Each entry says when a
+change takes effect. Change settings while parked.
+
+sunnylink's remote settings interface writes most values at any time, whatever its page greys
+out. In builds after Build 10, the device itself refuses a remote write of these six while
+driving: `RivPilotCombinedSpeed`, `LegacySpeedControl`, `RivPilotPersonalitySpeedOffset`,
+`SpeedLimitSignConfirmedRaise`, `RivianEnableAngleSteering` and `RivianAngleSteerMinSpeed`
+(`openpilot/sunnypilot/sunnylink/onroad_lock.py`). The request gets an error naming them, the
+value is not stored and nothing is applied later; other settings in the same request are still
+saved. Any other setting, including the inherited sunnypilot ones, is still written remotely
+while driving. The refusal has host tests only; it has not been tried on a device.
 
 ## Speed
 
@@ -196,11 +204,10 @@ See [combined speed control](COMBINED_SPEED.md).
 - comma 3X: Settings → Cruise → Combined Speed Control.
 - sunnylink: Cruise → Combined Speed Control.
 - Param: `RivPilotCombinedSpeed`. Greyed out while driving on the comma four, the comma 3X
-  and the sunnylink settings page. sunnylink's remote settings interface does not check, though,
-  and the planner rereads the value every 0.5 seconds, so a change that arrives while driving
-  takes effect within half a second: switching it off returns speed control to Autospeed (or
-  Legacy, if that is on), and switching it on starts combined speed control mid-drive. Change it
-  only while parked.
+  and the sunnylink settings page, and the device refuses a remote write while driving (see
+  "Where settings live"). The planner rereads the value every 0.5 seconds. In Builds 4 to 10
+  the remote interface did not check, so a change that arrived while driving took effect within
+  half a second. Change it only while parked.
 - Validation: **offline replay only; not road validated.**
 
 ### Legacy (Chill) speed control and how it interacts
@@ -263,10 +270,10 @@ torque for the current drive (`RivianForceTorqueSteerReq`, cleared when a drive 
   Below Speed (shown only for the angle harness while angle steering is on).
 - sunnylink: Steering → Modular Assistive Driving System (MADS).
 - Params: `RivianEnableAngleSteering`, `RivianAngleSteerMinSpeed`. Both are greyed out while
-  driving in sunnylink. On the comma 3X only the angle-steering switch is locked while driving;
-  Always-Torque Below Speed is not. The car controller rereads both about every 0.5 seconds,
-  so a change made while driving takes effect at once, although the comma 3X description says
-  it applies from the next drive.
+  driving in sunnylink and on the comma 3X, and the device refuses a remote write of either
+  while driving (see "Where settings live"). The car controller rereads both about every 0.5
+  seconds. Up to Build 10 the comma 3X did not lock Always-Torque Below Speed, so a change made
+  there while driving took effect at once.
 - Inherited from AdventurePilot; not changed by RivPilot.
 
 ### MADS on a Rivian

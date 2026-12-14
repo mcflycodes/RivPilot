@@ -191,6 +191,8 @@ class SteeringLayout(Widget):
       self._enable_angle_steering.set_description(desc)
     # "always torque below speed" is only relevant when angle steering is available and enabled
     self._angle_min_speed.set_visible(angle_avail and self._enable_angle_steering.action_item.get_state())
+    # RivPilot: the car controller rereads it about every 0.5 s, so like the switch above it only changes offroad
+    self._angle_min_speed.action_item.set_enabled(ui_state.is_offroad())
     self._lane_centering_settings_button.action_item.set_enabled(self._lane_centering_toggle.action_item.get_state())
     self._blinker_control_options.set_visible(self._blinker_control_toggle.action_item.get_state())
     self._blinker_reengage_delay.set_visible(self._blinker_control_toggle.action_item.get_state())
