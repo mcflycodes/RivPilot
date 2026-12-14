@@ -146,17 +146,32 @@ line exactly. It appears when that line would, and shows the qualified limit. A 
 shows the planner's target (`81`) exactly when the line would be yellow: a real cap below your selection,
 or a reported sign raise above it. A neutral line (`LIMIT 75` at your selection) is the sign alone. A held
 line dims the sign under a small `HELD` tag. A small disc on the sign's corner names the source: a camera
-when the camera reads the number on the sign (or the limit is sign-confirmed), otherwise a map pin. A camera
+when the camera reads the limit on the sign (or the limit is sign-confirmed), otherwise a map pin. A camera
 reading that differs from the limit in use shows as a small camera tag with its own number beside the sign.
-With no limit line, the sign shows the camera's reading alone (camera disc, no badge), with the same validity
-rules the camera chip had. `CURVE`, `MAP` and `TARGET` lines, and an unnamed line, stay under the set speed.
-Like the chip it replaces, the sign hides while any alert shows; under a small alert the compact set speed
-keeps its limit text. Everything the sign draws stays within the sign's height near the top of the view,
-clear of the status dot, the set-speed box and the right blind-spot indicator, and above where the path and
-lane lines normally meet the horizon. When
-the view is too narrow for that (the navigation panel takes most of it), no sign is drawn and the line under
-the set speed carries the limit. At night the sign's white is toned down, using the light level the UI
-already derives from the road camera's exposure to set the screen brightness.
+Agreement is decided on the published speeds before any rounding, with the same 1e-4 m/s tolerance the
+planner's sign-confirmed raise uses: a 50 mph camera sign and an 80 km/h map limit are different signs, so
+the plate shows the map's limit with its pin and the tag shows the camera's reading, even though both print
+as 50 (or 80 in km/h). Only the displayed numbers are rounded. With no limit line, the sign shows the
+camera's reading alone (camera disc, no badge), with the same validity rules the camera chip had. `CURVE`,
+`MAP` and `TARGET` lines, and an unnamed line, stay under the set speed. Like the chip it replaces, the sign
+hides while any alert shows; under a small alert the compact set speed keeps its limit text.
+
+The plate starts 10 px below the top of the view (80 px tall in mph, 72 in km/h). The badge and the camera
+tag sit to its left, within its height. The source disc is centred near the plate's top-right corner and
+reaches 8 px above the plate. The `HELD` tag is centred on the plate's lower edge and reaches 8 px below it.
+So everything ends by y + 98, clear of the status dot and its shadow, the set-speed number and its tap area,
+and the right blind-spot indicator. The sign never covers the near road: the bottom 45 % of the view, or any
+path or lane point nearer than 30 m as the HUD's own projection places it. The tests check this on flat roads,
+on a constant 4 % climb or a 6 % descent from the car (far steeper than a design sag curve), on curves down to
+a 33 m radius and with lane lines out to the next lanes. Like the set-speed box, it may cover distant road
+geometry, such as a lane line 50 m up a steep crest.
+
+When the sign is not drawn because the view is too narrow (the navigation panel takes most of it) or its
+drawing failed, nothing the chip showed is lost. The line under the set speed keeps the limit that frame, and
+the camera's reading follows it as `CAM 65` in the line's dark pill and neutral colour. The CAM pill sits
+beside the line when both fit, under it when they don't, and in the line's place when there is no line. The
+`CAM` text hides under alerts exactly as the sign does. At night the sign's white is toned down, using the
+light level the UI already derives from the road camera's exposure to set the screen brightness.
 
 Lower signs are anticipated using stopping distance to the offset target, plus the
 two-second qualification distance, including when the current sign is unknown and
@@ -294,7 +309,8 @@ Legacy remains its own explicit choice. Change these settings while parked.
 
 The smaller **camera** sign shows the Rivian camera reading beside the map limit (on the
 comma four, on the speed-limit sign described above: as the sign itself when there is no limit line,
-as its camera disc when it agrees, as a camera tag when it differs).
+as its camera disc when it agrees, as a camera tag when it differs, and as `CAM` text under the set speed
+when the sign is not drawn).
 It disappears on invalid/unknown values, checksum or counter errors, missing unit
 information, or more than two seconds without a frame. It is display-only and does
 not change the map sign or any control target, unless the opt-in sign-confirmed

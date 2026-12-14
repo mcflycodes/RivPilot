@@ -21,7 +21,7 @@ from openpilot.selfdrive.ui.sunnypilot.onroad.set_speed_target import (Box, Sele
                                                                        compact_boxes, fit_text, long_control_active, set_speed_layout,
                                                                        set_speed_value, speed_value, target_line, torque_bar_envelope)
 from openpilot.selfdrive.ui.sunnypilot.onroad.sla_target import sla_target_display
-from openpilot.selfdrive.ui.sunnypilot.onroad.camera_limit import camera_limit_value
+from openpilot.selfdrive.ui.sunnypilot.onroad.camera_limit import camera_limit_speed
 from openpilot.selfdrive.ui.sunnypilot.onroad.speed_limit_sign import sign_state
 
 from .test_pr50_review_r1 import method
@@ -473,7 +473,7 @@ def sp_hud(sm, clock, set_kph=None):
     def _update_state(self):
       pass
   namespace = {'rl': rl_stub(clock), 'target_line': target_line, 'long_control_active': long_control_active,
-               'sla_target_display': sla_target_display, 'camera_limit_value': camera_limit_value, 'sign_state': sign_state,
+               'sla_target_display': sla_target_display, 'camera_limit_speed': camera_limit_speed, 'sign_state': sign_state,
                'lateral_mode': SimpleNamespace(update=lambda: None, wheel_tint=None),
                'MODEL_OFF_COLOR': 'off', 'REFUSED_COLOR': 'red', 'REFUSED_LABEL': 'NO MAP', 'MODEL_ACTIVE_COLOR': 'amber',
                'UNKNOWN_MAP_LABEL': 'MAP ?', 'SWITCH_AFTER_SHOWN_S': 0.5, 'MAX_SHOWING_ALPHA': 0.5, 'MAX_TAP_WIDTH': 162,

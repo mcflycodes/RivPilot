@@ -4,18 +4,24 @@ import math
 from openpilot.common.constants import CV
 
 
-def camera_limit_value(sm, received, metric):
-  """The camera's reading in the driver's units, or None when there is none to show."""
+def camera_limit_speed(sm, received):
+  """The camera's reading as published (m/s, unrounded), or None when there is none to show."""
   try:
     if not received or not sm.alive['carStateSP'] or not sm.valid['carStateSP']:
       return None
     state = sm['carStateSP']
-    speed = state.rivianCameraLimit
+    speed = float(state.rivianCameraLimit)
     if not state.rivianCameraLimitValid or not math.isfinite(speed) or speed <= 0:
       return None
-    return round(speed * (CV.MS_TO_KPH if metric else CV.MS_TO_MPH))
-  except (AttributeError, KeyError):
+    return speed
+  except (AttributeError, KeyError, TypeError, ValueError):
     return None
+
+
+def camera_limit_value(sm, received, metric):
+  """The camera's reading in the driver's units, or None when there is none to show."""
+  speed = camera_limit_speed(sm, received)
+  return None if speed is None else round(speed * (CV.MS_TO_KPH if metric else CV.MS_TO_MPH))
 
 
 def camera_limit_label(sm, received, metric):
