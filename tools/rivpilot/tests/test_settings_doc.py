@@ -17,27 +17,48 @@ CP_SP = SimpleNamespace(pcmCruiseSpeed=True)
 # User-facing parameters RivPilot added (params_keys.h); the defaults version marker is internal.
 RIVPILOT_SETTINGS = {'SpeedLimitAssistLossChime', 'SpeedLimitSignConfirmedRaise', 'RivPilotPersonalitySpeedOffset',
                      'RivPilotSpeedRecovery', 'RivPilotCombinedSpeed'}
-# Exactly one shape per row: a backticked params default, then exactly one of the three initialization policies
-# ("`value`" written always, "`value` if absent", or "not written"), then a non-empty meaning. Every line of the table
-# must match: a row this does not parse fails the test instead of being skipped.
-ROW = re.compile(r'^\| `(?P<key>\w+)` \| `(?P<default>[^`|]*)` \| (?P<rivian>`[^`|]+`(?: if absent)?|not written) \| [^|]*\S[^|]* \|$')
+# Every line from the separator to the end of the table is a row, and each row has exactly four cells: a backticked
+# params default, then exactly one of the three initialization policies ("`value`" written always, "`value` if
+# absent", or "not written"), then a non-empty meaning. The table ends at the first blank line. Anything else in it (a
+# line without the opening or closing pipe, a fifth cell, an unparseable cell) fails the test instead of being skipped.
+CELL_KEY = re.compile(r'`(?P<key>\w+)`')
+CELL_DEFAULT = re.compile(r'`(?P<default>[^`]*)`')
+CELL_RIVIAN = re.compile(r'`[^`]+`(?: if absent)?|not written')
 HEADER = '| Param | Params default | Rivian initialization | Meaning of the values |'
 SEPARATOR = '|---|---|---|---|'
 
 
-def documented_rows():
+def table_lines():
   text = DOC.read_text()
   assert text.count('### Defaults at a glance') == 1, 'SETTINGS.md needs exactly one "Defaults at a glance" section'
-  section = text.split('### Defaults at a glance', 1)[1].split('\n### ', 1)[0]
-  lines = [line.strip() for line in section.splitlines() if line.strip().startswith('|')]
-  assert lines[:2] == [HEADER, SEPARATOR], f'unexpected table header: {lines[:2]}'
-  rows = {}
-  for line in lines[2:]:
-    match = ROW.match(line)
-    assert match, f'malformed row in the defaults table: {line!r}'
-    assert match['key'] not in rows, f"duplicate row for {match['key']}"
-    rows[match['key']] = (match['default'], match['rivian'])
+  lines = text.split('### Defaults at a glance', 1)[1].splitlines()
+  start = lines.index(HEADER)
+  assert lines[start + 1] == SEPARATOR, f'unexpected table separator: {lines[start + 1]!r}'
+  rows = []
+  for line in lines[start + 2:]:
+    if not line.strip():
+      break
+    rows.append(line)
   return rows
+
+
+def documented_rows():
+  rows = {}
+  for line in table_lines():
+    assert line.startswith('| ') and line.endswith(' |'), f'row must start with "| " and end with " |": {line!r}'
+    cells = [cell.strip() for cell in line[2:-2].split(' | ')]
+    assert len(cells) == 4 and '|' not in ''.join(cells), f'row must have exactly four cells: {line!r}'
+    key, default, rivian, meaning = cells
+    key_match, default_match = CELL_KEY.fullmatch(key), CELL_DEFAULT.fullmatch(default)
+    assert key_match and default_match and CELL_RIVIAN.fullmatch(rivian) and meaning, f'malformed row: {line!r}'
+    assert key_match['key'] not in rows, f"duplicate row for {key_match['key']}"
+    rows[key_match['key']] = (default_match['default'], rivian)
+  return rows
+
+
+def test_table_rows_are_all_well_formed():
+  lines = table_lines()
+  assert len(documented_rows()) == len(lines)
 
 
 def params_default(key):

@@ -90,7 +90,8 @@ class SpeedLimitSettingsLayout(Widget):
     self._personality_offset = toggle_item_sp(
       title=lambda: tr("Driving Profile Speed Offset"),
       description=lambda: tr("With percent offsets: Aggressive +15%, Standard +8%, Relaxed 0%. " +
-                             "Off uses your configured offset. Existing speed-limit qualification still applies."),
+                             "Off uses your configured offset. Existing speed-limit qualification still applies. " +
+                             "In every offset mode it also scales speed recovery's catch-up by profile; off, all use full catch-up."),
       param="RivPilotPersonalitySpeedOffset",
     )
 

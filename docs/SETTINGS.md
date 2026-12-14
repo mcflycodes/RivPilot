@@ -87,7 +87,7 @@ camera sign never controls speed on its own. See [Speed Limit Assist](SPEED_LIMI
 - comma 3X: Settings → Cruise → Speed Limit → Speed Limit Assist.
 - sunnylink: Cruise → Speed Limits → Speed Limit Assist Mode.
 - Param: `SpeedLimitMode`. Greyed out while driving on the comma four and in sunnylink; the
-  comma 3X screen does not lock it. The planner rereads it every 3 seconds.
+  comma 3X screen does not lock it.
 - Applies: the planner rereads it every 3 seconds.
 - Validation: driven on one Gen 1 R1T.
 
@@ -99,7 +99,7 @@ and a percent offset, the percentage follows the driving profile instead (below)
 setting is kept, but Rivian's resolver uses the map whatever is stored.
 
 - Default: no offset (`SpeedLimitOffsetType=0`, `SpeedLimitValueOffset=0`); the Rivian
-  initialization keeps any stored offset and source, and writes None / 0 and map only only
+  initialization keeps any stored offset and source, and writes None / 0 and map only, but only
   when nothing is stored.
 - comma 3X: Settings → Cruise → Speed Limit → Speed Limit Offset, and Customize Source.
 - sunnylink: Cruise → Speed Limits → Speed Limit Offset Type, Speed Limit Offset Value,
@@ -143,9 +143,16 @@ this setting adds a chime to it.
 
 ### Driving Profile Speed Offset
 
-With a percent offset, the offset follows the driving profile: Aggressive +15%, Standard +8%,
-Relaxed 0%. It also scales catch-up acceleration well below the target. Off restores your stored
-percentage, which is never rewritten. Fixed and None offsets ignore it.
+It does two separate things:
+
+- **Speed-limit offset.** Only when Speed Limit Offset Type is Percentage, the offset follows the
+  driving profile: Aggressive +15%, Standard +8%, Relaxed 0%. The changed limit goes through the
+  usual speed-limit qualification. Fixed and None offsets ignore it for the offset. Off restores
+  your stored percentage, which is never rewritten.
+- **Speed recovery catch-up.** In **every** offset mode, including Fixed and None, it scales
+  clear-road speed recovery's catch-up acceleration well below the target by the live profile:
+  Aggressive full, Standard 75%, Relaxed 50%. This does not wait for speed-limit qualification.
+  Off gives every profile Aggressive's full catch-up.
 See [driving profile speed offsets](PERSONALITY_SPEED_OFFSET.md).
 
 - Default: **on**, by params and by the Rivian initialization.
@@ -154,8 +161,9 @@ See [driving profile speed offsets](PERSONALITY_SPEED_OFFSET.md).
 - sunnylink: Cruise → Speed Limits → Driving Profile Speed Offset (on `main` after Build 9).
 - Param: `RivPilotPersonalitySpeedOffset`. Greyed out while driving on the comma four and in
   sunnylink; the comma 3X screen does not lock it.
-- Applies: the planner rereads it every 3 seconds; a profile change applies after the
-  2-second qualification hold.
+- Applies: the speed-limit resolver rereads it every 3 seconds, and an offset change then
+  goes through the 2-second qualification hold. The planner rereads it every 0.5 seconds for
+  recovery, which uses the current profile at once.
 - Validation: new in Build 8; driven on one Gen 1 R1T, limited road use so far.
 
 ### Clear-road speed recovery

@@ -126,6 +126,7 @@
     "tools/rivpilot/tests/test_drive_report.py::test_recorded_commit_selects_soundd_rule[b86e390e396937d20e9c6850d4225b9601cf3d03-road-edge episodes-laneChangeRoadEdge/warning]",
     "tools/rivpilot/tests/test_drive_report.py::test_reached_step_excludes_longer_cruise_hold_from_limiter",
     "tools/rivpilot/tests/test_settings_doc.py::test_table_parses_and_is_not_empty",
+    "tools/rivpilot/tests/test_settings_doc.py::test_table_rows_are_all_well_formed",
     "tools/rivpilot/tests/test_settings_doc.py::test_documented_params_defaults_match_params_keys",
     "tools/rivpilot/tests/test_settings_doc.py::test_documented_rivian_initialization_matches_migration",
     "tools/rivpilot/tests/test_settings_doc.py::test_rivian_initialization_policies_are_distinguished",
