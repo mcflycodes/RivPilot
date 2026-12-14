@@ -34,7 +34,8 @@ class DrivingLayoutMici(NavScroller):
     self._sign_confirmed_raise_toggle.set_enabled(lambda: ui_state.is_offroad())
     self._curve_speed_toggle = BigParamControl("curve speed control", "CurveSpeedControl")
     self._combined_speed_toggle = BigParamControl("combined speed control", "RivPilotCombinedSpeed",
-                                                  description="Enabled by default for validated Rivian longitudinal control.\n" +
+                                                  description="Experimental, off by default. Offline replay evidence only;\n" +
+                                                              "not validated on the road. Change it while parked.\n" +
                                                               "On: cruise holds the set speed and follows a lead car;\n" +
                                                               "the driving model gets the speed only for a stop or slowdown ahead,\n" +
                                                               "at a standstill or on a collision warning. The set speed shows amber\n" +
