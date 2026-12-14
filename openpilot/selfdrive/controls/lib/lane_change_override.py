@@ -161,6 +161,7 @@ class LaneChangeOverride:
     self.resume_prev = None  # controlsd's previous target at the next frame: the accel-clamped measured curvature
     self.direction = log.LaneChangeDirection.none
     self.paused = False
+    self.pause_reason: str | None = None
     self.off_time = 0.0
     self.clear_frames = 0
     self.last_model_id = None
@@ -187,6 +188,7 @@ class LaneChangeOverride:
 
   def _release(self):
     self.paused = False
+    self.pause_reason = None
     self.direction = log.LaneChangeDirection.none
     self.release_samples = self.counter_samples = self.clear_frames = self.agreement_frames = 0
     self.takeover_armed = False
@@ -313,6 +315,19 @@ class LaneChangeOverride:
       if opposed or same_direction_takeover or occupied:
         self.paused = True
         self.clear_frames = 0
+
+      # Describe the original hand-back only. Prefer blind-spot information on simultaneous triggers.
+      if self.paused and not was_paused:
+        if not bsm_valid:
+          self.pause_reason = 'bsm_unavailable'
+        elif occupied:
+          self.pause_reason = 'occupied'
+        elif not enabled or reenabled:
+          self.pause_reason = 'assist'
+        elif opposed:
+          self.pause_reason = 'countersteer'
+        elif same_direction_takeover:
+          self.pause_reason = 'strong_steering'
 
     signal_off = not cs.leftBlinker and not cs.rightBlinker
     self.off_samples = min(300, self.off_samples + 1) if signal_off else 0

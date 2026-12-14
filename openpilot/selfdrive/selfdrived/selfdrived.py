@@ -186,7 +186,7 @@ class SelfdriveD:
     elif self.CP.passive:
       self.events.add(EventName.dashcamMode, static=True)
 
-    self.events_sp = EventsSP()
+    self.events_sp = EventsSP(self.lane_change_override)
     self.events_sp_prev = []
 
     self.mads = ModularAssistiveDrivingSystem(self)
