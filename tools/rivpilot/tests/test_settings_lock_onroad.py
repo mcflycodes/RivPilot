@@ -19,10 +19,10 @@ from unittest.mock import Mock, patch
 import pytest
 
 from opendbc.car.rivian.values import RivianFlags
-from openpilot.common.params import Params
 from openpilot.sunnypilot.sunnylink import onroad_lock
 from openpilot.sunnypilot.sunnylink import utils as sunnylink_utils
 from openpilot.system.athena import rpc
+from tools.rivpilot.tests import host_env
 from tools.rivpilot.tests.host_env import MemoryParams
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -42,6 +42,10 @@ UNLOCKED = ("SpeedLimitMode", "SpeedLimitOffsetType", "Mads", "CurveSpeedControl
 BLOCKED_STATE = ("IsOffroad", "RivianForceTorqueSteerReq", "RivianForceTorqueSteer", "RivianAngleSteerPhase", "RivianAngleSaturated")
 OFFROAD, ONROAD, UNKNOWN = {"IsOffroad": True}, {"IsOffroad": False}, {}
 STORES = count()
+# The production Params class (key table from params_keys.h, type checks on every write) on host_env's in-memory
+# store. Built here and not taken from openpilot.common.params: that module is this class only on a host without
+# the native libparams_c, and the native class would write real param directories.
+HOST_PARAMS = host_env._params_with_memory_store()
 
 
 def b64(value: str) -> str:
@@ -50,13 +54,14 @@ def b64(value: str) -> str:
 
 def typed(params, key, text):
   """What production stores for a value sent as text: sunnylink's own conversion by the key's registered type."""
-  return sunnylink_utils._convert_param_to_type(text.encode(), params.get_type(key))
+  # by name: HOST_PARAMS is its own load of params.py, so its ParamKeyType is not the class sunnylink.utils imported
+  return sunnylink_utils._convert_param_to_type(text.encode(), sunnylink_utils.ParamKeyType[params.get_type(key).name])
 
 
 def store(state):
   """The real Params class with its real key table and type checks, on its own in-memory store (host_env)."""
-  params = Params(f"settings-lock-{next(STORES)}")
-  params.store.clear()
+  params = HOST_PARAMS.Params(f"settings-lock-{next(STORES)}")
+  assert params.store == {}  # a new name each time: nothing shared between tests or with other modules
   for key, value in state.items():
     params.put(key, typed(params, key, value) if isinstance(value, str) else value)
   return params
@@ -297,6 +302,23 @@ def test_onroad_state_fails_closed():
   assert cloudlog.exception.call_count == 2  # the failed read is reported, not swallowed
   assert not onroad_lock.refused_onroad("SpeedLimitMode", store({}))
   assert not onroad_lock.refused_onroad("rivpilotcombinedspeed", store({}))  # Params rejects a key in the wrong case itself
+
+
+# *** the store these tests run on ***
+
+def test_store_is_in_memory_and_enforces_production_types_whatever_params_library_is_installed():
+  import openpilot.common.params as installed
+  params = store({})
+  assert type(params) is HOST_PARAMS.Params and type(params) is not installed.Params
+  assert isinstance(params.store, dict) and params.get_param_path("IsOffroad").startswith("/rivpilot-host-params/settings-lock-")
+  assert store({}).store is not params.store
+  assert params.get_type("ParamsVersion").name == "INT" and params.get_type("RivianOfftrackCompensationGain").name == "FLOAT"
+  with pytest.raises(TypeError, match="Type mismatch while writing param"):
+    params.put("ParamsVersion", "1")
+  with pytest.raises(HOST_PARAMS.UnknownKeyName):
+    params.put("NotARegisteredParam", 1)
+  assert (typed(params, "ParamsVersion", "7"), typed(params, "Mads", "1"), typed(params, "RivianOfftrackCompensationGain", "1")) == (7, True, 1.0)
+  assert type(typed(params, "ParamsVersion", "7")) is int and type(typed(params, "RivianOfftrackCompensationGain", "1")) is float
 
 
 # *** the version counter ***

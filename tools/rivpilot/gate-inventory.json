@@ -299,6 +299,7 @@
     "tools/rivpilot/tests/test_settings_lock_onroad.py::test_offroad_state_cannot_be_forged_by_an_earlier_request[RivianOfftrackCompensationGain-offroad state unknown]",
     "tools/rivpilot/tests/test_settings_lock_onroad.py::test_unreadable_offroad_state_locks_without_aborting_the_request",
     "tools/rivpilot/tests/test_settings_lock_onroad.py::test_version_counter_is_written_as_the_int_production_params_requires",
+    "tools/rivpilot/tests/test_settings_lock_onroad.py::test_store_is_in_memory_and_enforces_production_types_whatever_params_library_is_installed",
     "tools/rivpilot/tests/test_sla_review_r1.py::test_sla_source_drives_guard_limit_evidence",
     "tools/rivpilot/tests/test_sla_alerts.py::test_sla_prompts_are_visual_only[active]",
     "tools/rivpilot/tests/test_sla_alerts.py::test_sla_prompts_are_visual_only[changed]",
