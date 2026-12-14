@@ -73,10 +73,11 @@ what each settings screen does, and some comma 3X screens do not lock. Each entr
 change takes effect. Change settings while parked.
 
 sunnylink's remote settings interface writes most values at any time, whatever its page greys
-out. In builds after Build 10, the device itself refuses a remote write of these six while
-driving: `RivPilotCombinedSpeed`, `LegacySpeedControl`, `RivPilotPersonalitySpeedOffset`,
-`SpeedLimitSignConfirmedRaise`, `RivianEnableAngleSteering` and `RivianAngleSteerMinSpeed`
-(`openpilot/sunnypilot/sunnylink/onroad_lock.py`). The request gets an error naming them, the
+out. In builds after Build 10, the device itself refuses a remote write of these nine while
+driving, because each is reread during a drive: `RivPilotCombinedSpeed`, `LegacySpeedControl`,
+`RivPilotPersonalitySpeedOffset`, `RivPilotSpeedRecovery`, `SpeedLimitSignConfirmedRaise`,
+`RivianEnableAngleSteering`, `RivianAngleSteerMinSpeed`, `RivianOfftrackCompensationEnabled`
+and `RivianOfftrackCompensationGain` (`openpilot/sunnypilot/sunnylink/onroad_lock.py`). The request gets an error naming them, the
 value is not stored and nothing is applied later; other settings in the same request are still
 saved. Any other setting, including the inherited sunnypilot ones, is still written remotely
 while driving. The refusal has host tests only; it has not been tried on a device.
@@ -187,7 +188,8 @@ request or driver input ends it. See
 - Default: **on** by params; the Rivian initialization does not write it.
 - No settings toggle in any UI. Param: `RivPilotSpeedRecovery` (`0` restores the original
   Autospeed behavior).
-- Applies: the planner rereads it within 0.5 seconds.
+- Applies: the planner rereads it within 0.5 seconds. The device refuses a remote write while
+  driving (see "Where settings live").
 - Validation: driven on one Gen 1 R1T from Build 7. The Build 8 near-target easing has had
   limited road use so far.
 
@@ -306,11 +308,13 @@ you have turned enhanced Rivian MADS on and chosen Remain Active or Pause.
 
 - **Rivian: Enable Resume** (`RivianResumeEnabled`, default **off**): a held full stalk-down
   sets the previous cruise speed. comma 3X: Settings → Cruise; sunnylink: Rivian Settings.
-  Greyed out while driving. Inherited from AdventurePilot.
+  Greyed out while driving. It is read when a drive starts, so a change applies from the next
+  drive. Inherited from AdventurePilot.
 - **Rear-Axle Off-Tracking Compensation** (`RivianOfftrackCompensationEnabled`, default **off**;
   gain `RivianOfftrackCompensationGain`, default 0.5): widens tight turns from a wheelbase
-  estimate. comma 3X: Settings → Vehicle; sunnylink: Rivian Settings. Greyed out while driving.
-  Inherited from AdventurePilot.
+  estimate. comma 3X: Settings → Vehicle; sunnylink: Rivian Settings. Greyed out while driving,
+  and the device refuses a remote write of either while driving (see "Where settings live");
+  both are reread every 3 seconds. Inherited from AdventurePilot.
 
 ## Maps, display and sounds
 

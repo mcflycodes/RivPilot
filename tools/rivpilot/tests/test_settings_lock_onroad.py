@@ -26,8 +26,13 @@ ROOT = Path(__file__).resolve().parents[3]
 SUNNYLINKD = ROOT / "openpilot/sunnypilot/sunnylink/athena/sunnylinkd.py"
 STEERING = ROOT / "openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering.py"
 
-LOCKED = ("RivPilotCombinedSpeed", "LegacySpeedControl", "RivPilotPersonalitySpeedOffset", "SpeedLimitSignConfirmedRaise",
-          "RivianEnableAngleSteering", "RivianAngleSteerMinSpeed")
+LOCKED = ("RivPilotCombinedSpeed", "LegacySpeedControl", "RivPilotPersonalitySpeedOffset", "RivPilotSpeedRecovery",
+          "SpeedLimitSignConfirmedRaise", "RivianEnableAngleSteering", "RivianAngleSteerMinSpeed",
+          "RivianOfftrackCompensationEnabled", "RivianOfftrackCompensationGain")
+NO_SETTINGS_CONTROL = ("RivPilotSpeedRecovery",)  # on no settings screen and not on the sunnylink page
+# read once when a drive starts (the Rivian car state and the car interface), so a remote write cannot change the
+# current drive: deliberately not locked
+START_ONLY = ("RivianResumeEnabled", "RivianEnhancedMads")
 # upstream sunnypilot settings: remote writes while driving behave as upstream
 UNLOCKED = ("SpeedLimitMode", "SpeedLimitOffsetType", "Mads", "CurveSpeedControl", "LongitudinalPersonality")
 OFFROAD, ONROAD, UNKNOWN = {"IsOffroad": True}, {"IsOffroad": False}, {}
@@ -60,7 +65,7 @@ def load_save_params(state):
 
 def test_locked_list_is_exactly_the_reviewed_one():
   assert onroad_lock.ONROAD_LOCKED_PARAMS == frozenset(LOCKED)
-  assert not set(LOCKED) & set(UNLOCKED)
+  assert not set(LOCKED) & set(UNLOCKED) and not set(LOCKED) & set(START_ONLY)
 
 
 @pytest.mark.parametrize("key", LOCKED)
@@ -80,7 +85,38 @@ def test_locked_params_are_registered_and_offroad_only_on_the_sunnylink_page(key
         yield from items(value)
 
   found = list(items(schema))
+  if key in NO_SETTINGS_CONTROL:
+    assert not found
+    return
   assert found and all({"type": "offroad_only"} in item["enablement"] for item in found)
+
+
+def test_locked_params_are_the_ones_reread_during_a_drive():
+  # the readers that decide the list: a periodic reread is locked, a read at construction is not
+  read = lambda path: (ROOT / path).read_text()  # noqa: E731
+  planner = read("openpilot/selfdrive/controls/lib/longitudinal_planner.py")
+  refresh = planner[planner.index("    if refresh:\n      self.legacy_off"):planner.index("    self.model_switch_frame += 1")]
+  assert 'self.params.get("RivPilotSpeedRecovery", return_default=True)' in refresh
+  offtrack = read("openpilot/sunnypilot/selfdrive/controls/lib/rivian_offtrack.py")
+  get_params = offtrack[offtrack.index("  def get_params(self)"):offtrack.index("  def update(self")]
+  assert '"RivianOfftrackCompensationEnabled"' in get_params and '"RivianOfftrackCompensationGain"' in get_params
+  controlsd = read("openpilot/sunnypilot/selfdrive/controls/controlsd_ext.py")
+  periodic = controlsd[controlsd.index("  def get_params_sp(self"):]
+  assert periodic.index("> PARAMS_UPDATE_PERIOD:") < periodic.index("self.rivian_offtrack.get_params()")
+  carstate = read("opendbc_repo/opendbc/sunnypilot/car/rivian/carstate_ext.py")
+  assert carstate.count("RivianResumeEnabled") == 1
+  assert 'self._resume_enabled: bool = Params().get_bool("RivianResumeEnabled")' in carstate.split("  def __init__(")[1].split("\n  def ")[0]
+  interfaces = read("opendbc_repo/opendbc/sunnypilot/car/interfaces.py")
+  assert interfaces.count('"RivianEnhancedMads"') == 1 and 'params_dict.get("RivianEnhancedMads", False)' in interfaces
+
+
+@pytest.mark.parametrize("state", [ONROAD, UNKNOWN, OFFROAD], ids=["onroad", "offroad state unknown", "offroad"])
+@pytest.mark.parametrize("key", START_ONLY)
+def test_remote_write_of_a_start_only_param_is_unaffected(key, state):
+  save_params, params, saved, cloudlog = load_save_params(state)
+  assert save_params({key: b64("1")}) is None
+  assert saved == [key] and params.get(key) == "1"
+  cloudlog.warning.assert_not_called()
 
 
 @pytest.mark.parametrize("state", [ONROAD, UNKNOWN], ids=["onroad", "offroad state unknown"])
