@@ -84,7 +84,7 @@ jobs:
         run: uv run --no-sync --with pytest==9.2.0 --with pycryptodome python -m pytest -v tools/rivpilot/acados/test_planner_oracle_native.py
       - name: Preserve oracle report (including failures)
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: oracle-native
           path: ${{ runner.temp }}/oracle-native
@@ -97,14 +97,14 @@ jobs:
         run: uv run --no-sync --with pytest==9.2.0 --with pycryptodome python -m pytest -q tools/rivpilot/sim/test_launch.py
       - name: Preserve launch report (including failures)
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: launch-native
           path: ${{ runner.temp }}/launch-native
           if-no-files-found: error
       - name: Preserve every frame and summary (including failures)
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: acados-safety-series
           path: ${{ runner.temp }}/acados-report
@@ -129,7 +129,7 @@ jobs:
         run: uv run --no-sync --with pytest==9.2.0 --with pycryptodome python -m pytest -q tools/rivpilot/sim/test_launch.py
       - name: Preserve launch report (including failures)
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: launch-host
           path: ${{ runner.temp }}/launch-host
