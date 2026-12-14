@@ -86,8 +86,8 @@ camera sign never controls speed on its own. See [Speed Limit Assist](SPEED_LIMI
 - comma four: Settings → driving → Speed Limit Assist (Rivian with openpilot longitudinal only).
 - comma 3X: Settings → Cruise → Speed Limit → Speed Limit Assist.
 - sunnylink: Cruise → Speed Limits → Speed Limit Assist Mode.
-- Param: `SpeedLimitMode`. Greyed out while driving on the comma four; neither the comma 3X
-  screen nor sunnylink locks it. The planner rereads it every 3 seconds.
+- Param: `SpeedLimitMode`. Greyed out while driving on the comma four and in sunnylink; the
+  comma 3X screen does not lock it. The planner rereads it every 3 seconds.
 - Applies: the planner rereads it every 3 seconds.
 - Validation: driven on one Gen 1 R1T.
 
@@ -138,7 +138,7 @@ this setting adds a chime to it.
 - comma 3X: Settings → Cruise → Speed Limit → Speed Limit Data Loss Chime.
 - sunnylink: Cruise → Speed Limits → Speed Limit Data Loss Chime.
 - Not on the comma four. Param: `SpeedLimitAssistLossChime`. Greyed out while driving in
-  sunnylink.
+  sunnylink; the comma 3X screen does not lock it.
 - Validation: driven on one Gen 1 R1T.
 
 ### Driving Profile Speed Offset
