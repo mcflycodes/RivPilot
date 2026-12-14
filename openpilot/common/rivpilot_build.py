@@ -15,6 +15,7 @@ import re
 import stat
 
 from openpilot.common.basedir import BASEDIR
+from openpilot.sunnypilot.exception_guard import log_exception
 
 BUILD_NUMBER_FILE = "RIVPILOT_BUILD"
 # Byte-for-byte the check in tools/rivpilot/release/release.py, which writes and validates the file.
@@ -45,6 +46,7 @@ def get_build_number(path: str = BASEDIR) -> int | None:
     finally:
       os.close(fd)
   except Exception:
+    log_exception(get_build_number, "RivPilot build stamp read failed")
     return None
   if len(data) > BUILD_NUMBER_MAX_BYTES:
     return None

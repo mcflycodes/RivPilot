@@ -99,6 +99,7 @@ from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N
 from openpilot.selfdrive.modeld.constants import ModelConstants
+from openpilot.sunnypilot.exception_guard import log_exception
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed import speed_guard
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import MapEvidence
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.controller import CombinedSpeedControl
@@ -451,6 +452,7 @@ def _install_params(recorded: dict[str, bytes], overrides: dict[str, str]) -> Pa
     try:
       params.check_key(key)
     except Exception:
+      log_exception(_install_params, "Replay skipped an unrecognized recorded param")
       continue
     store[key.encode()] = value
   for key, value in overrides.items():
@@ -470,6 +472,7 @@ def _plan_source_name(value) -> str:
   try:
     return str(value)
   except Exception:
+    log_exception(_plan_source_name, "Replay plan source conversion failed")
     return repr(value)
 
 

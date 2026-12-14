@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from opendbc.car import structs
 from openpilot.cereal import custom
 from openpilot.common.swaglog import cloudlog
+from openpilot.sunnypilot.exception_guard import log_exception
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.arbiter import (HANDBACK_MIN_SPEED, ArbiterInputs, ArbiterOutput, Hold,
                                                                                 MapEvidence, Reason, SpeedArbiter, reset_evidence, model_ask)
 from openpilot.sunnypilot.selfdrive.controls.lib.combined_speed.map_corroboration import (Evidence, MapCorroboration, MAX_SAMPLE_AGE_S,
@@ -288,6 +289,7 @@ class CombinedSpeedControl:
     try:
       return self.params.get_bool(PARAM) is True
     except Exception:
+      log_exception(self, "Combined speed opt-in read failed")
       # Experimental longitudinal behavior requires an explicit, readable opt-in.
       return False
 
