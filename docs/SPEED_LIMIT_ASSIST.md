@@ -353,14 +353,14 @@ Details:
   and no fault since the previous planner frame. Any failure inside the camera-priority code is
   logged and the map is used.
 
-The arbiter is a small state machine with six written invariants (the module docstring has
+The arbiter is a small state machine with seven written invariants (the module docstring has
 the state behind each):
 
 - **I1.** A reading 15 mph or more below the applied or retained limit is used only after an
   earlier reading of the same value that ended at least 2 s before it began, with no camera
   fault or mode change between them, and with the camera in between either showing nothing
-  for an uninterrupted 2 s or reading another plate. Rejected values in between count for
-  nothing.
+  for an uninterrupted 2 s or reading one other plate for an uninterrupted 2 s. Rejected values
+  in between count for nothing, and nor does another plate shown more briefly.
 - **I2.** A reading is never used over a lower map limit that changed after the reading's plate
   was first read; that time is renewed only by an uninterrupted 2 s of no reading. A unit
   change does not make a plate new (65 mph and 105 km/h are one plate; the camera observer
@@ -376,6 +376,12 @@ the state behind each):
   within the usual anticipation distance of a map limit below the reading in force (braking
   distance to its offset target plus the 2 s qualification), the upcoming limit is used.
   Increases are never anticipated.
+- **I7.** Anticipation never raises the target, and a qualified anticipated reduction holds
+  until zone entry, withdrawal, replacement or invalidation. The upcoming limit replaces a
+  reading only as a reduction from the limit in force (or from the map's own answer); against
+  a reading that is not yet in force the map's own answer stands. Once taken up it stays, even
+  after the truck has slowed out of anticipation distance, until the map withdraws or replaces
+  it, the distance to it grows by more than 30 m, or the truck is in its zone.
 
 Tests: `tools/rivpilot/tests/test_sla_camera_priority.py` (synthetic schedules through the real
 resolver, qualification, Assist state machine and planner) and

@@ -29,7 +29,8 @@ Rules, in order. Whenever the camera is not offered the answer is the map soluti
       (invariant I2 below).
    c. Ahead of a reading: the map's next limit is below the reading and within the resolver's anticipation distance.
       The resolver's own anticipation (a) only compares the next limit with the map's current one, which is not the
-      limit in force while a higher reading is (invariant I6 below).
+      limit in force while a higher reading is (invariant I6 below). That upcoming limit is the answer only as a
+      reduction, and once taken up it keeps its place until the car is in its zone (invariant I7 below).
    Camera priority returns with the next distinct reading.
 5. Large drop: a reading LARGE_DROP (15 mph) or more below the limit in force is held back (school-zone "when
    flashing", ramp advisory, truck and work-zone plates read as plain limits) until a
@@ -38,7 +39,8 @@ Rules, in order. Whenever the camera is not offered the answer is the map soluti
    never qualified is not a step, and a map limit that agreed with the reading but was never applied confirms
    nothing. The rule is evaluated on every frame of a reading, not once at its start (invariant I1 below). Separate
    means the first reading ended on a sound message at least HOLD seconds earlier, no fault came between the two,
-   and in between the camera let go for an uninterrupted HOLD or read another plate. Held back means
+   and in between the camera let go for an uninterrupted HOLD or read one other plate for an uninterrupted HOLD (a
+   plate shown more briefly is no more credible than a flicker). Held back means
    not applied: no deceleration is commanded on the first reading, and the confirmed one uses the ordinary
    limit-change deceleration.
 6. Flicker: a reading that ended in under HOLD seconds marks the camera unsteady; the next reading must then stay
@@ -64,14 +66,20 @@ small pieces of state, each changed only by the events listed:
            While it is set, a plate not yet listed is dated at the floor, not at the frame it appears. Cleared only
            by a rearm.
   pending  the last held-back large drop: its value, when it ended on a sound message, and whether the camera has
-           since let go (NONE for an uninterrupted HOLD) or read another plate. Dropped by any FAULT, by a reset, by
-           CONFIRM_DISTANCE, or when it confirms a second reading.
+           since let go (NONE for an uninterrupted HOLD) or read another plate for an uninterrupted HOLD. Dropped by
+           any FAULT, by a reset, by CONFIRM_DISTANCE, or when it confirms a second reading.
   fault_in_episode  a FAULT has been seen since the camera's answer last stood, without a fault, for HOLD.
+  ahead_latch  the upcoming map limit that has been taken up, and the closest the car has been to it. Set when a
+           higher reading shows within the resolver's anticipation distance of it, or when the resolver's own
+           anticipation of it is the answer. Dropped when the map no longer has that limit next (withdrawn, replaced
+           or invalid), when the distance to it grows by more than APPROACH_SLACK, when the map's limit where the
+           car is becomes that limit (zone entry), and by a reset.
 
   I1  A reading LARGE_DROP or more below the limit Assist has applied or retained is the answer only if an earlier
       reading of the same value ended on a sound message at least HOLD before this one began, with no FAULT and no
-      reset between them, and between them the camera either showed NONE for an uninterrupted HOLD or read another
-      plate. REJECTED values between them count for nothing, and nor does the same plate in the other unit.
+      reset between them, and between them the camera either showed NONE for an uninterrupted HOLD or read one
+      other plate for an uninterrupted HOLD. REJECTED values between them count for nothing, and nor does the same
+      plate in the other unit, or another plate shown for less than HOLD.
       Agreement with a map limit confirms nothing: once that map limit is applied the reading is no drop.
   I2  A reading is never the answer over a lower map limit whose solution changed after the plate's time in `ages`.
       That time is renewed only by a rearm: never by an interruption, a rejected value, a fault, a unit change or a
@@ -85,8 +93,16 @@ small pieces of state, each changed only by the events listed:
       the upcoming limit's offset target plus the qualification time) of a map limit lower than the reading: the
       answer is then that upcoming limit, as the map's. Only reductions are anticipated; the distance and the
       qualification are the resolver's and FreshLimit's own.
+  I7  Anticipation never raises the target, and a qualified anticipated reduction holds until zone entry,
+      withdrawal, replacement or invalidation. The upcoming limit taken up under I6 is the answer only when it is at
+      or below the limit Assist has applied or retained, or below the map's own answer; otherwise the map's own
+      answer stands (and the reading still does not outrank the limit that is coming). Where the map has no limit
+      for the car's position and the resolver anticipates a limit above the one in force, the answer under a reading
+      of anything else is no map limit. While `ahead_latch` is set no reading above it is the answer and no map
+      answer above it is given, however slow the car has become and whatever the camera shows. (The resolver's
+      anticipation of a limit below the map's current one is not changed.)
 
-tools/rivpilot/tests/test_sla_camera_priority_invariants.py checks I1 to I6 on every frame of seeded random
+tools/rivpilot/tests/test_sla_camera_priority_invariants.py checks I1 to I7 on every frame of seeded random
 schedules, with oracles that share no constant with this file.
 """
 import math
@@ -115,6 +131,8 @@ REFERENCE_DISTANCE = MAX_HOLD_DISTANCE  # m the last limit in force stays the la
 REQUALIFY = 2. * HOLD  # s an unsteady camera's next reading must stay sound and unchanged before it is offered
 
 CROSS_UNIT = 2.5 * CV.MPH_TO_MS  # m/s: a plate re-expressed in the other unit and rounded to a multiple of 5 moves by at most this
+
+APPROACH_SLACK = 30.  # m the distance to an anticipated limit may grow (map and GPS jitter) while the car still approaches it
 
 MAX_AGES = 16  # values `ages` lists before it is folded into the floor (plates give a handful)
 
@@ -175,7 +193,9 @@ class CameraPriority:
     self.reference = 0.  # the last applied limit, or without one (not engaged) the last answer that stood for HOLD
     self.reference_distance = 0.  # m driven since then
     self.offer: tuple | None = None  # (value, since) of the answer being given without a break
+    # Anticipation under a reading (I6, I7).
     self.map_ahead = 0.
+    self.ahead_latch: tuple | None = None  # (the upcoming limit taken up, the closest the car has been to it)
     self.reason = "none"  # why this frame's answer, for logs, replays and tests
 
   def distrust(self) -> None:
@@ -199,13 +219,25 @@ class CameraPriority:
     return reference > 0. and reference - camera >= LARGE_DROP - AGREEMENT_TOLERANCE
 
   def update(self, sm, map_limit: float, road: str, v_ego: float, now: float, map_current: float = 0., map_distance: float = 0.,
-             applied: float = 0., map_ahead: float = 0.) -> tuple[str, float]:
+             applied: float = 0., map_ahead: float = 0., map_next: float = 0., next_distance: float = 0.) -> tuple[str, float]:
     """(MAP, limit) or (CAMERA, reading) for this frame. map_limit is the resolver's map solution, map_current the
     map's limit where the car is, map_distance the distance to an anticipated lower limit (0 when not anticipating),
-    applied the limit Assist has qualified and applied or retained (0 when none, as when not engaged), map_ahead the
-    map's next limit once the car is within the resolver's anticipation distance of it (0 otherwise). The MAP limit
-    is map_limit, except (MAP, map_ahead) when that upcoming limit is below the reading that would have been used."""
+    applied the limit Assist has qualified and applied or retained (0 when none, as when not engaged), map_next and
+    next_distance the map's next limit and the distance to it (0 when it has none), map_ahead that next limit once
+    the car is within the resolver's anticipation distance of it (0 otherwise). The MAP limit is map_limit, except
+    (MAP, map_next) when that upcoming limit has been taken up (I6, I7), and (MAP, 0) when the map has no limit
+    where the car is and the resolver's anticipation would raise the target before its sign with another reading
+    showing (I7)."""
     self.map_ahead = map_ahead if math.isfinite(map_ahead) and map_ahead > 0. else 0.
+    # I7: an upcoming limit that was taken up keeps its place while the map still has that same limit ahead and the
+    # car approaches it. It is let go when the map withdraws or replaces it, or the car enters its zone.
+    if self.ahead_latch is not None:
+      held, closest = self.ahead_latch
+      if (not (math.isfinite(map_next) and same(map_next, held)) or not next_distance <= closest + APPROACH_SLACK
+          or same(map_current, held)):
+        self.ahead_latch = None
+      else:
+        self.ahead_latch = held, min(closest, next_distance)
     elapsed = 0. if self.last_now is None else now - self.last_now
     self.last_now = now
     gap = not 0. <= elapsed <= MAX_UPDATE_GAP
@@ -240,6 +272,7 @@ class CameraPriority:
     if math.isfinite(applied) and applied > 0.:
       self.reference, self.reference_distance = applied, 0.
     in_force = self.reference if self.reference > 0. else map_limit
+    self.next_distance = next_distance if math.isfinite(next_distance) else math.inf
 
     if camera == FAULT:
       self._end_run(now)
@@ -265,7 +298,26 @@ class CameraPriority:
       self.reason = "implausible"
       choice = MAP, map_limit
     else:
-      choice = self._reading(camera, map_limit, now, map_distance > 0., in_force)
+      if 0. < self.map_ahead < camera - AGREEMENT_TOLERANCE and not same(map_current, self.map_ahead):
+        # I6: a lower map limit is coming and the car is within braking and qualification distance of it. The
+        # resolver's own anticipation only looks below the map's current limit, which is not the limit in force here.
+        self.ahead_latch = self.map_ahead, self.next_distance
+      choice = self._reading(camera, map_limit, now, map_distance > 0., in_force, self.reference)
+      if (choice == (MAP, map_limit) and map_distance > 0. and not map_current > 0. and not same(camera, map_limit)
+          and 0. < self.reference < map_limit - AGREEMENT_TOLERANCE):
+        # I7: where the map has no limit for the car's position the resolver anticipates any limit below the car's
+        # speed. This one is above the limit in force and this reading is not of it: a raise before its sign. The
+        # map's answer is then what it has where the car is, which is none.
+        choice = MAP, 0.
+    if map_distance > 0. and map_limit > 0. and choice == (MAP, map_limit):
+      self.ahead_latch = map_limit, self.next_distance  # the resolver's own anticipation is held the same way (I7)
+    held = self.ahead_latch[0] if self.ahead_latch is not None else 0.
+    if choice[0] == MAP and 0. < held < choice[1] - AGREEMENT_TOLERANCE:
+      # I7: the upcoming limit was taken up. As the car slows for it the resolver's anticipation distance shrinks
+      # and its map answer goes back to the higher limit where the car is: not before the zone, whatever the camera
+      # shows. (Below the map's own answer it is the lower of the two, as the resolver's own anticipation is.)
+      self.reason = "map-ahead"
+      choice = MAP, held
     if camera != FAULT:
       self.last_sound = now
 
@@ -288,7 +340,10 @@ class CameraPriority:
       self.offer = None
     return choice
 
-  def _reading(self, camera: float, map_limit: float, now: float, anticipating: bool, in_force: float) -> tuple[str, float]:
+  def _reading(self, camera: float, map_limit: float, now: float, anticipating: bool, in_force: float,
+               qualified: float) -> tuple[str, float]:
+    """in_force: the large-drop reference (the qualified limit, or the map's while there is none). qualified: the
+    limit Assist has applied or retained, or its stand-in; 0 when there is none."""
     self.none_since = None
     if self.run_since is not None and not same(camera, self.run_value):
       self._end_run(now)
@@ -299,8 +354,8 @@ class CameraPriority:
           self.floor = min([since for _, since in self.ages] + ([self.floor] if self.floor is not None else []))
           self.ages = []
         self.ages.append((camera, self.floor if self.floor is not None else now))
-      if self.pending is not None and not same_sign(camera, self.pending[0]):
-        self.pending = (*self.pending[:3], True)  # I1: another plate was read between the two readings
+    if self.pending is not None and not same_sign(camera, self.pending[0]) and now - self.run_since >= HOLD:
+      self.pending = (*self.pending[:3], True)  # I1: another plate was read, for long enough to count, between the two
     if self.unsteady and now - self.run_since >= REQUALIFY:
       self.unsteady = False
 
@@ -327,10 +382,11 @@ class CameraPriority:
     if self.unsteady:
       self.reason = "unsteady"
       return MAP, map_limit
-    if 0. < self.map_ahead < camera - AGREEMENT_TOLERANCE:
-      # A lower map limit is coming and the car is within braking and qualification distance of it. The resolver's
-      # own anticipation only looks below the map's current limit, which is not the limit in force here.
+    if self.ahead_latch is not None and self.ahead_latch[0] < camera - AGREEMENT_TOLERANCE:
       self.reason = "map-ahead"
-      return MAP, self.map_ahead
+      # I7: the upcoming limit is the answer only as a reduction from the limit in force. Above it (the reading is
+      # not in force, or something lower is) it would be a raise before its sign: then the map's own answer stands,
+      # and the reading still does not outrank the limit that is coming.
+      return MAP, self.ahead_latch[0] if self.ahead_latch[0] <= qualified + AGREEMENT_TOLERANCE else map_limit
     self.reason = "camera"
     return CAMERA, camera
