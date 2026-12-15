@@ -7,8 +7,8 @@ always does), False means it is left out (as "Use Legacy (Chill) Speed Control" 
 truck go faster than cruise, the lead MPC or the caps would: it only decides whether the model may slow it, and
 whether a stop is held.
 
-Owner requirement (2026-12-08): drive predictably and stop at lights and stop signs predictably; no running 48 in a 65
-without a valid reason such as a car ahead. Requirements R5 (lights: stop on red, go on green), R6 (stop signs: stop,
+Owner requirement (2026-12-08): drive predictably and stop at lights and stop signs predictably; no running well
+under the set speed without a valid reason such as a car ahead. Requirements R5 (lights: stop on red, go on green), R6 (stop signs: stop,
 never proceed on its own) and R7 (signs and lights are separate behaviours) shape the standstill rules.
 
 Decision, in priority order:
@@ -79,7 +79,7 @@ GO_CONFIRM_FRAMES = 6  # 0.3 s of a stretched plan before a stop hold is release
 EXIT_CLEAR_FRAMES = 20  # 1.0 s without an ask before the model is handed back
 MOTORWAY_BRAKE_ACCEL = -1.0  # m/s^2: sustained firm braking cannot be treated as ordinary motorway drag
 MOTORWAY_BRAKE_FRAMES = 3  # 0.15 s of valid requests; strict/hard and mapped controls need no confirmation
-MOTORWAY_MODERATE_FRAMES = 5  # 0.25 s at MODEL_BRAKE_ACCEL; archived refusals reach -0.82, not -1.0
+MOTORWAY_MODERATE_FRAMES = 5  # 0.25 s at MODEL_BRAKE_ACCEL; recorded refusals can stay short of MOTORWAY_BRAKE_ACCEL
 RELEASE_RESET_FRAMES = 6  # a new soft stop may revoke a driver release only after 0.3 s of valid non-stop
 RELEASE_EXPIRE_FRAMES = 40  # 2 s: a release the model has not accepted (no hand-back) lapses; a fresh press is needed
 MODEL_MIN_DWELL_FRAMES = 40  # 2 s: no flapping around a threshold

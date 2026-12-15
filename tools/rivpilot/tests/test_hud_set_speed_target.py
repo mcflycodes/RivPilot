@@ -71,7 +71,7 @@ def line(sm, set_mph=56, metric=False, received=True, long_active=True, settled=
 
 
 def held_cap():
-  # the drive that started this: a held 25 mph limit +15% capped at 29 while the driver had 56 selected
+  # the case that started this: a held low limit plus the offset capped the speed far below the selection
   return plan(29 * MPH, 'speedLimitAssist', assist_target=29 * MPH, limit=25 * MPH, stale=True)
 
 

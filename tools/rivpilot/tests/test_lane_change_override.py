@@ -600,8 +600,8 @@ def test_finished_lane_change_releases_guard_during_held_signal_turn(left, trigg
   assert guard.direction != log.LaneChangeDirection.none
   # Unmarked turn geometry cannot satisfy paused-maneuver recovery.
   model.laneLineProbs = [0.] * 4
-  # The instant 1.0 -> 0.0 step matches the model under a turn pulse: routes
-  # 1d, 1e and 2d drop to 0.000 one model frame after turn desire starts.
+  # The instant 1.0 -> 0.0 step matches the model under a turn pulse:
+  # on recorded drives it drops to 0.000 one model frame after turn desire starts.
   advance(6, 0.)  # Stop between helper updates, on a 100 Hz guard-only tick.
   assert guard.direction == log.LaneChangeDirection.none
   assert not guard.takeover_armed

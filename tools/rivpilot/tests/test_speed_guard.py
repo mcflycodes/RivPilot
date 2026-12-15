@@ -1,8 +1,8 @@
 """Build 4 workstream B: the final-limiter explanation, the no-silent-slowdown guard and the closed arbiter paths.
 
-Motivating case (private drive report, 2026-12-09, route 00000038, I-25 23:15:42-23:16:46, reproduced synthetically here
-without any personal data): 64 s of weak model braking (mean -0.13 m/s^2) on a straight, empty motorway took the truck
-from 61.9 to 42.3 mph against an 80 mph selection; the model's plan never reached a stop and nothing announced it.
+Motivating case (a recorded highway drive, reproduced synthetically here without any personal data): a long stretch of
+weak model braking on a straight, empty motorway took the truck far below its selected speed; the model's plan never
+reached a stop and nothing announced it.
 With no control map on the device the arbiter kept the model throughout (UNKNOWN trusts the model).
 
 Pure-logic cases drive `SpeedGuard` and `SpeedArbiter` directly; planner cases drive the real planner, SubMaster,
@@ -400,12 +400,12 @@ def test_braking_admission_timing_is_unchanged(evidence, case, frames, prewarmed
   assert admitted == frames
 
 
-# --- the planner: the I-25 decay, telemetry, alerts, never overriding a reason -------------------------------------------
+# --- the planner: the motorway decay, telemetry, alerts, never overriding a reason ---------------------------------------
 
 def i25_run(monkeypatch, combined=True, evidence=arb.MapEvidence.UNKNOWN, seconds=64., action=-.13, guard=True):
-  """The I-25 decay shape, synthetic: 61.9 mph with 80 selected, straight and empty, the model asking for a weak
+  """The motorway decay shape, synthetic: well under the selected speed, straight and empty, the model asking for a weak
   deceleration with a plan that slopes down a little and never reaches a stop. The truck follows the request (the
-  recorded tracking error was 0.01 m/s^2). No map on the device: evidence UNKNOWN."""
+  recorded tracking error was negligible). No map on the device: evidence UNKNOWN."""
   r = ClosedLoop(monkeypatch, evidence)
   if evidence is not arb.MapEvidence.UNKNOWN:
     r.p.combined_speed.map.evidence = lambda now=None: road_evidence(evidence, 'motorway', r.t)

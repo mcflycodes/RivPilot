@@ -37,7 +37,7 @@ MIB = 1024 * 1024
 MAX_SOURCE = 1024 * MIB
 RETAIN_SOURCE = 512 * MIB
 MAX_DATABASE = 512 * MIB
-# Sparse indexes reserve more address space than resident RAM (Colorado measured
+# Sparse indexes reserve more address space than resident RAM (one US state measured
 # 2.79 GiB virtual / 1.0 GiB RSS). Bound resident use separately below.
 COMPILE_MAX_AS = 6144 * MIB
 COMPILE_MAX_RSS = 1536 * MIB

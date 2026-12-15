@@ -290,7 +290,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       if recovering:
         self.speed_recovery_clear_s = 0.
       return model_accel
-    # The observed maintenance excursion spans about 4 mph, including re-entry
+    # The near region contains a small maintenance excursion, including re-entry
     # at 3 mph. Beyond 8 mph use the profile-scaled cruise cap and cruise ramp.
     # Smoothstep joins the two regimes without a slope discontinuity.
     blend = float(np.clip((deficit - SPEED_RECOVERY_NEAR_DEFICIT) /

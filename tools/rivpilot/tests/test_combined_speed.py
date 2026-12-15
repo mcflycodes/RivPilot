@@ -3,8 +3,8 @@
 Drives the real arbiter, map classification, lookup thread (with a real schema-5 database built here), planner-side
 controller and switch rule. The planner's own update is covered by
 openpilot/sunnypilot/selfdrive/controls/lib/tests/test_model_controls_speed.py, which is constructed with these pieces.
-Owner requirement (2026-12-08): predictable driving, predictable stops at lights and signs, no 48 in a 65 without a
-reason such as a car ahead. R5: lights go on green. R6: stop signs never proceed on their own. R7: separate paths.
+Owner requirement (2026-12-08): predictable driving, predictable stops at lights and signs, no running well under
+the set speed without a reason such as a car ahead. R5: lights go on green. R6: stop signs never proceed on their own. R7: separate paths.
 """
 import ast
 import json
@@ -53,7 +53,7 @@ def run(a, inp, frames):
 # --- the arbiter -------------------------------------------------------------------------------------------------------
 
 def test_open_road_flat_plan_is_cruise():
-  # the US-287 case: the model's plan runs on settles above zero, so cruise climbs to the set speed
+  # an open highway: the model's plan runs on settles above zero, so cruise climbs to the set speed
   a = arb.SpeedArbiter()
   out = run(a, inputs(settled=True, v_ego=22.1, accel=-0.0045, plan_v_min=21.0), 100)
   assert not out.model_controls_speed and not out.asking and out.reason is arb.Reason.NONE
@@ -377,7 +377,7 @@ def test_stopping_horizon_covers_a_comfortable_stop_after_the_delay_budget():
   assert mc.stopping_horizon_m(0.0) == mc.MIN_HORIZON_M
   assert mc.stopping_horizon_m(31.3) == pytest.approx(641, abs=1)  # 70 mph: beyond the old 250 m cap
   assert mc.stopping_horizon_m(60.0) == mc.MAX_HORIZON_M
-  # the old cap would not have covered the drive 1 light at 39 mph
+  # the old cap would not have covered a light approached at this speed
   assert mc.stopping_horizon_m(17.4) > 250.0
 
 

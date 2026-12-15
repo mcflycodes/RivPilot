@@ -10,7 +10,7 @@ PYTHONPATH=opendbc_repo uv run --no-sync python -m tools.rivpilot.drive_report \
 The directory must contain `ROUTE--SEGMENT` subdirectories with plain, Zstandard,
 or bzip2 logs. The reader prefers rlogs in each segment by default. Use
 `--logs qlog` or `--logs rlog` to require that log kind. Without `--out`, the
-command prints Markdown. Use `--format json` for JSON or `--timezone America/Denver`
+command prints Markdown. Use `--format json` for JSON or `--timezone Europe/London`
 to show local clock times when the log contains a clock reference.
 
 - A departure uses the last wheel angle below 0.3 m/s as its reference. Peaks

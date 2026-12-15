@@ -91,8 +91,8 @@ eligible query-class packing and one-time integrity validation.
 The original packer from `ea46ee623` was run against the same committed extraction,
 with optional junction metadata omitted. Its `way`, `control`, `control_way`,
 `bounds`, `coverage`, `tile` and legacy metadata values match the new map exactly:
-4,047,495 tiles and 63,880 controls included. Across 61 reconstructed archive
-positions and five horizons (60/120/250/500/1000 m), all **305 existing control
+4,047,495 tiles and 63,880 controls included. Across positions reconstructed from
+recorded drives and five horizons (60/120/250/500/1000 m), all **existing control
 lookup results match** between the base-format and extended maps.
 
 The unchanged planner harnesses were rerun with the base lookup loaded from git
@@ -111,30 +111,27 @@ legacy control lookup can remain CLEAR while the new junction API vetoes it.
 
 ## Archive coverage after restricting query classes
 
-Reused the retained Geofabrik Colorado PBF, replication timestamp
-`2026-12-06T21:21:20Z`, SHA-256
-`925a0bf7cc01ed935b664bc22743838c54ec026f97715472fd74d6e0cadffa82`.
-Rebuilt approach positions from 106 archived rlog segments and retained GPS
-telemetry. The original stop-window/last-moving-frame method and graph prototype
-again reproduce **54/61 (88.5%, rounded 89%)** within 100 m, two unmatched
-approaches, and **16/16** missing-control anchors on raw junction nodes.
-Interpolation is per selected frame rather than the report's original
-fifth-frame/asof sampling: aggregate reproduction, not byte-identical parquet.
+Reused a retained state-sized Geofabrik extract. Approach positions were rebuilt
+from archived rlog segments and retained GPS telemetry, with the original
+stop-window/last-moving-frame method and graph prototype. Interpolation is per
+selected frame rather than the report's original fifth-frame/asof sampling:
+aggregate reproduction, not byte-identical parquet. Figures from recorded drives
+are kept out of this repository; the outcome was:
 
-| Topology coverage within 100 m | Result |
-|---|---:|
-| Original prototype, all reconstructed control stops | 54/61 |
-| New stored `(way, node)` pairs along the prototype continuation walk, all stops | 34/61 |
-| Matched approaches on one of the six eligible query classes | 37 |
-| Original prototype within that eligible subset | 32/37 |
-| New stored pairs, allowing the prototype's continuation | 33/37 (89.2%) |
-| New stored pairs on the current way only | 32/37 (86.5%) |
-| Missing-control anchors adjoining an eligible query way | 8/16 |
-| Those eligible anchors present in the new index | 8/8 |
+- The original prototype's topology coverage within 100 m was reproduced: most
+  reconstructed control stops matched, and every missing-control anchor lies on a
+  raw junction node.
+- Storing only six road classes lowers coverage over all stops, because many
+  approaches are on roads that are not query ways.
+- Among approaches on an eligible query class, the new stored `(way, node)` pairs
+  cover about as many stops as the prototype, on the current way only and with the
+  prototype's continuation allowed.
+- Every missing-control anchor adjoining an eligible query way is present in the
+  new index.
 
-The all-road 54/61 and 16/16 numbers cannot be presented as device-query coverage
-after restricting storage to six road classes. Unsupported current-way queries
-return unknown. These are topology counts, not grant rates: the prototype's
+All-road coverage cannot be presented as device-query coverage after restricting
+storage to six road classes. Unsupported current-way queries
+return unknown. These are topology results, not grant rates: the prototype's
 continuation is not implemented by the new API, and map-match ambiguity,
 freshness, horizon completeness and controls still need phase-2 handling.
 
@@ -161,7 +158,7 @@ The full new map is 537.93 MiB. No decoded per-way cache is added; the existing
 2 MiB SQLite cache is reused.
 
 ```bash
-uv run --no-sync python -m tools.rivpilot.osm.junction_benchmark /path/to/colorado.sqlite3
+uv run --no-sync python -m tools.rivpilot.osm.junction_benchmark /path/to/region.sqlite3
 ```
 
 Host: x86-64 i7-14700KF, Python 3.12.13, reused connection and host page cache.

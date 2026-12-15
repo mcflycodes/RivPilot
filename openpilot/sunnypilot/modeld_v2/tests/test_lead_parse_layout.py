@@ -14,7 +14,7 @@ from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser, _infer_mh
 # Cheddar, RivPilot's native model bundle, emits one 144-float lead vector: the 72 means of its three
 # selections (LEAD_MHP_SELECTION x LEAD_TRAJ_LEN x LEAD_WIDTH, now / 2 s / 4 s) followed by their 72 log-stds.
 # Shape inference reads 144 as three weightless 48-float hypotheses, so leadsV3[0] got exp(2 s means) as its
-# stds, saturating at exp(11) = 59874.14 m (88.7% of lead frames on route 42), leadsV3[1] the 4 s means and
+# stds, saturating at exp(11) = 59874.14 m (most lead frames of a recorded drive), leadsV3[1] the 4 s means and
 # leadsV3[2] log-stds as distances. sunnypilot #2168 (8c35e9a5) parses the vector by its explicit layout.
 SELECTIONS = (ModelConstants.LEAD_MHP_SELECTION, ModelConstants.LEAD_TRAJ_LEN, ModelConstants.LEAD_WIDTH)
 SATURATED = float(safe_exp(np.float32(11.0)))
