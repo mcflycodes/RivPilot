@@ -1,0 +1,105 @@
+{
+  "_comment": "Provenance of every file under <archive>/detector/weights. sha256 computed locally on 2026-12-06. 'verified' says what the hash or size was checked against; GitHub release assets publish only a size, so those hashes are locally computed and not independently published. Downloads were anonymous (no account).",
+  "files": [
+    {
+      "file": "nanodet-plus-m_416.onnx",
+      "sha256": "59d2f166088889c902f523bf08079391993491324f0d84847e3c4016a8f7cc3d",
+      "size": 4793616,
+      "url": "https://github.com/RangiLyu/nanodet/releases/download/v1.0.0-alpha-1/nanodet-plus-m_416.onnx",
+      "source": "RangiLyu/nanodet release v1.0.0-alpha-1, official ONNX export",
+      "license": "Apache-2.0",
+      "verified": "size equals the release asset's size (GitHub release API); sha256 computed locally",
+      "sanitization": "none (raw download)"
+    },
+    {
+      "file": "nanodet-plus-m_416_clean.onnx",
+      "sha256": "ba89e0af46b91cb4538417c61fb4dd697b825adc351b3595377dfc66a3518abd",
+      "size": 4786923,
+      "url": null,
+      "source": "derived locally from nanodet-plus-m_416.onnx",
+      "license": "Apache-2.0",
+      "verified": "sha256 computed locally; regenerable with models.sanitize_onnx_for_tinygrad",
+      "sanitization": "sanitize_onnx_for_tinygrad: graph inputs that duplicate initializers removed; input 'data' pinned to [1, 3, 416, 416]"
+    },
+    {
+      "file": "yolox_tiny.onnx",
+      "sha256": "427cc366d34e27ff7a03e2899b5e3671425c262ea2291f88bb942bc1cc70b0f7",
+      "size": 20219662,
+      "url": "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_tiny.onnx",
+      "source": "Megvii-BaseDetection/YOLOX release 0.1.1rc0, official ONNX export (static 1x3x416x416, BGR 0..255 convention)",
+      "license": "Apache-2.0",
+      "verified": "size equals the release asset's size (GitHub release API); sha256 computed locally",
+      "sanitization": "none"
+    },
+    {
+      "file": "yolox_s.onnx",
+      "sha256": "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063",
+      "size": 35858002,
+      "url": "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_s.onnx",
+      "source": "Megvii-BaseDetection/YOLOX release 0.1.1rc0 (downloaded for comparison; not a registered candidate)",
+      "license": "Apache-2.0",
+      "verified": "size equals the release asset's size (GitHub release API); sha256 computed locally",
+      "sanitization": "none; unused by the evaluation"
+    },
+    {
+      "file": "dfine_n_coco.onnx",
+      "sha256": "0f684f409618ee8a822410e754a29caa817d1aa16283ce89cad936d0a48e2f35",
+      "size": 15258358,
+      "url": "https://huggingface.co/onnx-community/dfine_n_coco-ONNX/resolve/main/onnx/model.onnx",
+      "source": "onnx-community/dfine_n_coco-ONNX (Hugging Face), fp32 export of Peterande/D-FINE dfine_n_coco",
+      "license": "Apache-2.0",
+      "verified": "sha256 equals the Hugging Face LFS oid for onnx/model.onnx",
+      "sanitization": "none (raw download)"
+    },
+    {
+      "file": "dfine_n_coco_640.onnx",
+      "sha256": "ace5d415f433379752c01fd743cd68f0b77c4829421bd22952859bc94ed68bc2",
+      "size": 15258339,
+      "url": null,
+      "source": "derived locally from dfine_n_coco.onnx",
+      "license": "Apache-2.0",
+      "verified": "sha256 computed locally; regenerable with models.sanitize_onnx_for_tinygrad",
+      "sanitization": "sanitize_onnx_for_tinygrad: input 'pixel_values' pinned to [1, 3, 640, 640]"
+    },
+    {
+      "file": "dfine_n_config.json",
+      "sha256": "a5c7533f3b72be6bb102b93e1b34ca3643af4e0590408a7881543cbb0aa80c4c",
+      "size": 6597,
+      "url": "https://huggingface.co/onnx-community/dfine_n_coco-ONNX/resolve/main/config.json",
+      "source": "onnx-community/dfine_n_coco-ONNX config.json",
+      "license": "Apache-2.0",
+      "verified": "size equals the Hugging Face tree listing; sha256 computed locally",
+      "sanitization": "none"
+    },
+    {
+      "file": "dfine_n_preprocessor.json",
+      "sha256": "cd38cd59999e7a95d68e487fbe5132df3d4e5c32a0836add57e6126ba0c4eaf1",
+      "size": 444,
+      "url": "https://huggingface.co/onnx-community/dfine_n_coco-ONNX/resolve/main/preprocessor_config.json",
+      "source": "onnx-community/dfine_n_coco-ONNX preprocessor_config.json",
+      "license": "Apache-2.0",
+      "verified": "size equals the Hugging Face tree listing; sha256 computed locally",
+      "sanitization": "none"
+    },
+    {
+      "file": "reference/driving_supercombo.onnx",
+      "sha256": "962396e7909556af6a9c7bfb7ad6db01a8d2c8da0760379eb71efda004cb3548",
+      "size": 69699272,
+      "url": "https://huggingface.co/sunnypilot/sunnypilot-lfs (git LFS store named in this repo's .lfsconfig); object for openpilot/selfdrive/modeld/models/driving_supercombo.onnx",
+      "source": "sunnypilot public LFS; stock openpilot driving model used only to count MACs for the planning heuristic",
+      "license": "MIT (sunnypilot) / openpilot model license as distributed by comma.ai",
+      "verified": "sha256 equals the LFS pointer oid committed at openpilot/selfdrive/modeld/models/driving_supercombo.onnx in this checkout",
+      "sanitization": "none; never run, only shape-inferred"
+    },
+    {
+      "file": "reference/dmonitoring_model.onnx",
+      "sha256": "107163fb8f7846310db4e4b1a2354dd9cd19ef707647463225c8049c3b5c2af0",
+      "size": 7844470,
+      "url": "https://huggingface.co/sunnypilot/sunnypilot-lfs (git LFS store named in this repo's .lfsconfig); object for openpilot/selfdrive/modeld/models/dmonitoring_model.onnx",
+      "source": "sunnypilot public LFS; stock driver-monitoring model used only to count MACs for the planning heuristic",
+      "license": "MIT (sunnypilot) / openpilot model license as distributed by comma.ai",
+      "verified": "sha256 equals the LFS pointer oid committed at openpilot/selfdrive/modeld/models/dmonitoring_model.onnx in this checkout",
+      "sanitization": "none; never run, only shape-inferred"
+    }
+  ]
+}

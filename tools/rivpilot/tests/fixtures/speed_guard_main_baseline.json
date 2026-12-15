@@ -1,0 +1,42 @@
+{
+  "base": "cc791d7044cf1423b0ae5c8599fd6b71a92c9ec8",
+  "policy": "braking-preservation-v2",
+  "source_sha256": {
+    "openpilot/selfdrive/controls/lib/longitudinal_planner.py": "f66ca207ab0f62da40144dea132fcc734bb2ae956bd6782022209df39a7fde21",
+    "openpilot/selfdrive/controls/lib/accel_boost.py": "ab9ac3ad07f7e600b9bd46af8a94e54182a014cb45fe04e0fc520b84a9eb5d72"
+  },
+  "revision": "cc791d7044cf1423b0ae5c8599fd6b71a92c9ec8",
+  "original_revision": "7b736189099c68f1f952817018cb26877c117e50",
+  "frames": 1280,
+  "first": {
+    "t": 0.0,
+    "mph": 61.9,
+    "a": -0.12999999523162842,
+    "model": true,
+    "reason": "stopAhead",
+    "guard": "watching",
+    "winner": "model",
+    "alert": false,
+    "chime": false,
+    "authority": "request",
+    "retained": true,
+    "reasons": [],
+    "recovery": false
+  },
+  "last": {
+    "t": 63.95,
+    "mph": 43.30323081813524,
+    "a": -0.12999999523162842,
+    "model": true,
+    "reason": "stopAhead",
+    "guard": "alerting",
+    "winner": "model",
+    "alert": true,
+    "chime": false,
+    "authority": "request",
+    "retained": true,
+    "reasons": [],
+    "recovery": false
+  },
+  "model_frames": 1280
+}
