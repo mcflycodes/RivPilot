@@ -3,6 +3,7 @@
 import os
 import signal
 import subprocess
+import time
 
 from panda import Panda, PandaDFU
 from openpilot.common.basedir import BASEDIR
@@ -11,14 +12,30 @@ from openpilot.common.hardware import HARDWARE
 from openpilot.common.swaglog import cloudlog
 
 
+def wait_for_internal_panda(timeout: float) -> str | None:
+  """RivPilot: the serial of the device's own panda, which is the one on SPI.
+
+  Rivian's xnor longitudinal upgrade is a second panda on USB running its own firmware. Asking for any panda
+  finds that one first, and it must never be checked against, or flashed with, the firmware we ship."""
+  t_start = time.monotonic()
+  while True:
+    serials = Panda.spi_list()
+    if serials:
+      return serials[0]
+    if time.monotonic() - t_start > timeout:
+      return None
+    time.sleep(0.1)
+
+
 def panda_ready() -> bool:
   """Is the panda up and running the firmware we ship?"""
   try:
     # a healthy panda answers on SPI within ~200ms of reset
-    if not Panda.wait_for_panda(None, timeout=1):
+    serial = wait_for_internal_panda(timeout=1)
+    if serial is None:
       cloudlog.warning("no panda found")
       return False
-    with Panda(cli=False) as p:
+    with Panda(serial, cli=False) as p:
       if p.bootstub:
         cloudlog.warning(f"panda stuck in bootstub, version {p.get_version()}")
         return False
@@ -40,8 +57,9 @@ def flash_panda() -> None:
   with PandaDFU(None) as dfu:
     dfu.recover()
 
-  assert Panda.wait_for_panda(None, timeout=5), "panda didn't boot into bootstub"
-  with Panda(cli=False) as p:
+  serial = wait_for_internal_panda(timeout=5)
+  assert serial is not None, "panda didn't boot into bootstub"
+  with Panda(serial, cli=False) as p:
     p.flash()
   cloudlog.warning("done flashing panda")
 
@@ -61,7 +79,7 @@ def main() -> None:
 
   # check health for lost heartbeat
   try:
-    for s in Panda.list():
+    for s in Panda.spi_list():  # RivPilot: the internal panda only, see wait_for_internal_panda
       with Panda(s) as p:
         health = p.health()
         if p.is_internal() and health["heartbeat_lost"]:

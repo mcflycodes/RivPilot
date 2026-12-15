@@ -1,0 +1,84 @@
+name: rivpilot
+
+# RivPilot's own checks, on top of openpilot's tests.yaml (which runs unchanged, and outside commaai/openpilot
+# already picks GitHub's standard hosted runners). Standard hosted runners only: never larger or self-hosted.
+
+on:
+  push:
+    branches:
+      - dev-1.0
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: rivpilot-${{ github.head_ref || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  opendbc:
+    name: opendbc ./test.sh
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: true
+    # lint, MISRA and every opendbc unit test, the Rivian harness tests among them
+    - run: ./test.sh
+      working-directory: opendbc_repo
+
+  safety:
+    name: opendbc safety
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: true
+    # every safety mode under UBSan, then again for 100% line and branch coverage
+    - run: ./opendbc/safety/tests/test.sh
+      working-directory: opendbc_repo
+
+  mutation:
+    name: opendbc safety mutation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: true
+    - name: Run mutation tests
+      working-directory: opendbc_repo
+      run: |
+        source setup.sh
+        python opendbc/safety/tests/mutation.py
+
+  rivian:
+    name: rivian
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CI: 1
+      PYTHONPATH: ${{ github.workspace }}
+      GIT_CONFIG_COUNT: 1
+      GIT_CONFIG_KEY_0: lfs.fetchexclude
+      GIT_CONFIG_VALUE_0: openpilot/selfdrive/modeld/models/big_driving_tinygrad.pkl
+    steps:
+    - uses: actions/checkout@v7
+    - run: ./tools/op.sh setup
+    - name: Build openpilot
+      run: tools/op.sh build
+    - name: pandad sendcan keepalive
+      run: ./openpilot/selfdrive/pandad/tests/test_rivian_keepalive
+    - name: Rivian car port and safety
+      run: |
+        source .venv/bin/activate
+        python -m unittest -v opendbc.car.rivian.tests.test_harness opendbc.car.rivian.tests.test_rivian
+        cd opendbc_repo/opendbc/safety/tests && python -m unittest test_rivian
+    - name: Rivian in card, selfdrived and pandad
+      run: |
+        source .venv/bin/activate
+        python -m unittest -v openpilot.selfdrive.car.tests.test_rivian_ext openpilot.selfdrive.pandad.tests.test_pandad_internal

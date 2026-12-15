@@ -16,6 +16,7 @@
 #include "common/timing.h"
 #include "common/util.h"
 #include "common/hardware/hw.h"
+#include "selfdrive/pandad/rivian_sendcan.h"
 
 #define MAX_IR_PANDA_VAL 50
 #define CUTOFF_IL 400
@@ -54,11 +55,13 @@ void can_send_thread(Panda *panda, bool fake_send) {
   std::unique_ptr<SubSocket> subscriber(SubSocket::create("sendcan", false, services.at("sendcan").queue_size));
   assert(subscriber != NULL);
   subscriber->setTimeout(100);
+  RivianSendcan rivian(subscriber.get());  // RivPilot: does nothing unless the car is a Rivian on the angle harness
 
   // run as fast as messages come in
   while (!do_exit) {
     std::unique_ptr<Message> msg(subscriber->receive());
     if (!msg) {
+      rivian.on_quiet(panda);
       continue;
     }
 
@@ -67,7 +70,9 @@ void can_send_thread(Panda *panda, bool fake_send) {
 
     // Don't send if older than 1 second
     if ((nanos_since_boot() - event.getLogMonoTime() < 1e9) && !fake_send) {
-      panda->can_send(event.getSendcan());
+      if (!rivian.send(panda, event.getSendcan())) {
+        panda->can_send(event.getSendcan());
+      }
     } else {
       LOGE("sendcan too old to send: %" PRIu64 ", %" PRIu64, nanos_since_boot(), event.getLogMonoTime());
     }
