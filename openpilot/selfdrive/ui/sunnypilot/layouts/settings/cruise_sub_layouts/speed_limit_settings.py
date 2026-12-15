@@ -22,6 +22,7 @@ from openpilot.system.ui.widgets.scroller_tici import Scroller
 
 SPEED_LIMIT_MODE_BUTTONS = [tr("Off"), tr("Info"), tr("Warning"), tr("Assist")]
 SPEED_LIMIT_OFFSET_TYPE_BUTTONS = [tr("None"), tr("Fixed"), tr("%")]
+SET_SPEED_CEILING_BUTTONS = [tr("Always"), tr("Highways"), tr("Never")]
 
 SPEED_LIMIT_MODE_DESCRIPTIONS = [
   tr("Off: Disables Speed Limit Assist; no speed-limit cap."),
@@ -110,6 +111,16 @@ class SpeedLimitSettingsLayout(Widget):
       param="SpeedLimitSignConfirmedRaise",
     )
 
+    self._set_speed_ceiling = multiple_button_item_sp(
+      title=lambda: tr("Set Speed Ceiling"),
+      description=lambda: tr("Whether Speed Limit Assist may go above your set speed. Always: never above it (default). " +
+                             "Highways: the set speed caps at limits of 65 mph (105 km/h) and above; below that Assist may go " +
+                             "to the limit plus offset. Never: limit plus offset, whatever the set speed. Change while parked."),
+      buttons=SET_SPEED_CEILING_BUTTONS,
+      param="RivPilotSetSpeedCeiling",
+      button_width=380,
+    )
+
     items = [
       self._speed_limit_mode,
       LineSeparatorSP(40),
@@ -120,6 +131,7 @@ class SpeedLimitSettingsLayout(Widget):
       self._personality_offset,
       self._loss_chime,
       self._sign_confirmed_raise,
+      self._set_speed_ceiling,
     ]
     return items
 
@@ -187,6 +199,7 @@ class SpeedLimitSettingsLayout(Widget):
     else:
       self._speed_limit_mode.action_item.set_enabled_buttons(None)
 
+    self._set_speed_ceiling.action_item.set_enabled(ui_state.is_offroad())  # like sunnylink: only while parked
     offset_type = ui_state.params.get("SpeedLimitOffsetType", return_default=True)
     self._speed_limit_value_offset.set_visible(offset_type != int(SpeedLimitOffsetType.off))
 

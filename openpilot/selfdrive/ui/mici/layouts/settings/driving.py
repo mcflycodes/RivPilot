@@ -41,6 +41,14 @@ class DrivingLayoutMici(NavScroller):
                                                                     "different reading, a camera fault, a limit or road change, Resume\n" +
                                                                     "or disengagement.")
     self._sign_confirmed_raise_toggle.set_enabled(lambda: ui_state.is_offroad())
+    self._set_speed_ceiling = BigMultiParamToggle("set speed ceiling", "RivPilotSetSpeedCeiling", ["always", "highways", "never"],
+                                                  description="Whether Speed Limit Assist may go above your set speed.\n" +
+                                                              "Always (default): never above it.\n" +
+                                                              "Highways: capped at limits of 65 mph (105 km/h) and above;\n" +
+                                                              "below that Assist may go to the limit plus offset.\n" +
+                                                              "Never: limit plus offset, whatever the set speed.\n" +
+                                                              "Change it while parked.")
+    self._set_speed_ceiling.set_enabled(lambda: ui_state.is_offroad())
     self._curve_speed_toggle = BigParamControl("curve speed control", "CurveSpeedControl")
     self._combined_speed_toggle = BigParamControl("combined speed control", "RivPilotCombinedSpeed",
                                                   description="Experimental, off by default. Offline replay evidence only;\n" +
@@ -73,6 +81,7 @@ class DrivingLayoutMici(NavScroller):
       self._speed_limit_mode,
       self._personality_offset_toggle,
       self._sign_confirmed_raise_toggle,
+      self._set_speed_ceiling,
       self._curve_speed_toggle,
       self._combined_speed_toggle,
       self._model_controls_speed_toggle,
@@ -123,6 +132,9 @@ class DrivingLayoutMici(NavScroller):
     mode = ui_state.params.get("SpeedLimitMode", return_default=True) or 0
     mode = max(0, min(len(self._speed_limit_mode._options) - 1, mode))
     self._speed_limit_mode.set_value(self._speed_limit_mode._options[mode])
+    ceiling = ui_state.params.get("RivPilotSetSpeedCeiling", return_default=True) or 0
+    ceiling = ceiling if isinstance(ceiling, int) and 0 <= ceiling < len(self._set_speed_ceiling._options) else 0
+    self._set_speed_ceiling.set_value(self._set_speed_ceiling._options[ceiling])
 
     # CP gating: personality and curve speed control only apply with OP longitudinal control.
     # Hide-only -- do NOT delete the param (that clobbers a value set via sunnylink); the
@@ -131,6 +143,7 @@ class DrivingLayoutMici(NavScroller):
     self._speed_limit_mode.set_visible(rivian_long)
     self._personality_offset_toggle.set_visible(rivian_long)
     self._sign_confirmed_raise_toggle.set_visible(rivian_long)
+    self._set_speed_ceiling.set_visible(rivian_long)
     if ui_state.CP is not None:
       long_avail = ui_state.has_longitudinal_control
       for w in (self._personality_toggle, self._curve_speed_toggle, self._combined_speed_toggle, self._model_controls_speed_toggle):

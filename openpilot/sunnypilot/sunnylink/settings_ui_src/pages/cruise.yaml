@@ -253,6 +253,19 @@ sections:
       description: Off by default. Assist may exceed your set speed, up to the limit plus offset, once the map limit and a fresh camera sign read exactly the same value. It holds up to 5 mi (8 km) on the same road while the camera shows no sign. Back to your set speed on a different reading, a camera fault, a limit or road change, Resume or disengagement.
       enablement:
       - $ref: '#/macros/offroad'
+    - key: RivPilotSetSpeedCeiling
+      widget: multiple_button
+      title: Set Speed Ceiling
+      description: 'Whether Speed Limit Assist may go above your set speed. Always: never above it (default). Highways: the set speed caps at limits of 65 mph (105 km/h) and above; below that Assist may go to the limit plus offset. Never: Assist aims for the limit plus offset whatever the set speed. Going above the set speed needs a live, qualified limit.'
+      options:
+      - value: 0
+        label: Always
+      - value: 1
+        label: Highways
+      - value: 2
+        label: Never
+      enablement:
+      - $ref: '#/macros/offroad'
     - key: SpeedLimitOffsetType
       widget: multiple_button
       title: Speed Limit Offset Type

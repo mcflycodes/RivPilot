@@ -45,6 +45,7 @@ usually stored the params default by then, an "if absent" value rarely applies i
 | `SpeedLimitPolicy` | `3` | `1` if absent | 1 map only; Rivian ignores the stored value (Assist mode: camera reading first, map as fallback) |
 | `SpeedLimitAssistLossChime` | `1` | `1` | 1 chime on speed-limit data loss |
 | `SpeedLimitSignConfirmedRaise` | `0` | not written | 1 on |
+| `RivPilotSetSpeedCeiling` | `0` | not written | 0 set speed always caps Assist, 1 only at limits of 65 mph and above, 2 never |
 | `RivPilotPersonalitySpeedOffset` | `1` | `1` | 1 on |
 | `RivPilotSpeedRecovery` | `1` | not written | 1 on |
 | `RivPilotCombinedSpeed` | `0` | not written | 1 on (Builds 4 to 9 wrote `1`) |
@@ -73,9 +74,9 @@ what each settings screen does, and some comma 3X screens do not lock. Each entr
 change takes effect. Change settings while parked.
 
 sunnylink's remote settings interface writes most values at any time, whatever its page greys
-out. In builds after Build 10, the device itself refuses a remote write of these nine while
+out. In builds after Build 10, the device itself refuses a remote write of these ten while
 driving, because each is reread during a drive: `RivPilotCombinedSpeed`, `LegacySpeedControl`,
-`RivPilotPersonalitySpeedOffset`, `RivPilotSpeedRecovery`, `SpeedLimitSignConfirmedRaise`,
+`RivPilotPersonalitySpeedOffset`, `RivPilotSpeedRecovery`, `SpeedLimitSignConfirmedRaise`, `RivPilotSetSpeedCeiling`,
 `RivianEnableAngleSteering`, `RivianAngleSteerMinSpeed`, `RivianOfftrackCompensationEnabled`
 and `RivianOfftrackCompensationGain` (`openpilot/sunnypilot/sunnylink/onroad_lock.py`). The
 request gets an error naming them, the value is not stored and nothing is applied later; other
@@ -151,6 +152,38 @@ See [sign-confirmed raise](SPEED_LIMIT_ASSIST.md#build-6-sign-confirmed-raise-op
 - Param: `SpeedLimitSignConfirmedRaise`. Greyed out while driving on the comma four and in
   sunnylink; the comma 3X screen does not lock it. The planner rereads it every 3 seconds.
 - Validation: offline replay and synthetic tests only; not road validated.
+
+### Set speed ceiling
+
+Whether Speed Limit Assist may take the truck above the speed you set. Lowering below your set
+speed is the same in every mode.
+
+- **Always** (`0`, default): your set speed is the ceiling. Assist never raises the target above
+  it (sign-confirmed raise, above, is a separate opt-in and keeps its own rules).
+- **Highways** (`1`): your set speed is the ceiling while the limit in force is 65 mph (about
+  105 km/h) or more. Below that, Assist may go above your set speed, to the limit plus offset.
+  The map gives no road class, so the limit itself stands in for "highway": a 65 mph two-lane
+  road counts as one and a 55 mph freeway does not.
+- **Never** (`2`): Assist aims for the limit plus offset whatever your set speed, up to the
+  85 mph vehicle ceiling. Example: limit 45, Aggressive (+15%), set 50 gives 51.75 mph; limit
+  75, set 80 gives 85 mph (86.25 by the formula).
+
+Going above your set speed needs a limit that has passed its 2-second qualification and is live
+now, from the camera or the map alike: the same limit, profile, set speed and mode always give
+the same target. If the limit is lost, held or stale, or you release a held limit, the target
+is back at your set speed at once. A lead car, curve control, stops and the accelerator work as
+before.
+
+- Default: **Always**. Install note: the setting is new in Build 11 and no earlier build stored
+  it, so every existing install starts on Always without any migration, the same as a new one.
+  The Rivian initialization does not write it.
+- comma four: Settings → driving → set speed ceiling.
+- comma 3X: Settings → Cruise → Speed Limit → Set Speed Ceiling.
+- sunnylink: Cruise → Speed Limits → Set Speed Ceiling.
+- Param: `RivPilotSetSpeedCeiling`. Greyed out while driving on all three, and a remote write
+  while driving is refused. The planner rereads it every 3 seconds.
+- Validation: synthetic tests only; not driven. With Highways or Never, the set-speed box still
+  shows your selection and the line under it shows the higher target.
 
 ### Speed-limit data loss chime
 

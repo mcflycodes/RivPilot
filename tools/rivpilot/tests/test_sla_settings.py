@@ -60,7 +60,7 @@ def test_schema_assist_eligibility_by_brand_and_capabilities():
   assert {i["key"]: i.get("enablement") for i in items} == {
     key: [{"type": "offroad_only"}]
     for key in ("SpeedLimitMode", "SpeedLimitPolicy", "SpeedLimitOffsetType", "SpeedLimitValueOffset", "SpeedLimitAssistLossChime",
-                "SpeedLimitSignConfirmedRaise", "RivPilotPersonalitySpeedOffset")
+                "SpeedLimitSignConfirmedRaise", "RivPilotSetSpeedCeiling", "RivPilotPersonalitySpeedOffset")
   }
   item = next(i for i in items if i["key"] == "SpeedLimitMode")
   assert item["options"][3]["enablement"] == [
@@ -91,6 +91,9 @@ def load_panel(state):
   panel = namespace["SpeedLimitSettingsLayout"].__new__(namespace["SpeedLimitSettingsLayout"])
   panel._speed_limit_mode = Mock()
   panel._speed_limit_value_offset = Mock()
+  panel._set_speed_ceiling = Mock()
+  if not hasattr(state, "is_offroad"):
+    state.is_offroad = lambda: True
   return panel
 
 
@@ -133,7 +136,7 @@ def test_tici_loss_chime_uses_existing_persistent_toggle():
   panel = load_panel(SimpleNamespace())
   toggle = Mock(return_value=object())
   namespace = panel._initialize_items.__globals__
-  namespace.update(tr=lambda value: value, SPEED_LIMIT_MODE_BUTTONS=[], SPEED_LIMIT_OFFSET_TYPE_BUTTONS=[],
+  namespace.update(tr=lambda value: value, SPEED_LIMIT_MODE_BUTTONS=[], SPEED_LIMIT_OFFSET_TYPE_BUTTONS=[], SET_SPEED_CEILING_BUTTONS=[],
                    multiple_button_item_sp=Mock(), simple_button_item_sp=Mock(), option_item_sp=Mock(),
                    LineSeparatorSP=Mock(), toggle_item_sp=toggle)
   items = panel._initialize_items()

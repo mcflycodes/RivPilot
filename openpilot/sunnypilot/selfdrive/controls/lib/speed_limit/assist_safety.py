@@ -85,6 +85,9 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override, now=
     sign_raise = getattr(planner, "sign_raise", None)  # Build 6 opt-in raise; the shadow observer has none
     if sign_raise is not None:
       target = sign_raise.apply(planner, sm, fresh, sla, engaged, selection, target, now if now is not None else fresh.observed_at)
+    ceiling = getattr(planner, "set_speed_ceiling", None)  # Build 11 setting; the shadow observer has none
+    if ceiling is not None:
+      target = ceiling.apply(planner, fresh, sla, engaged, selection, target)
     if (fresh.loss_pending and not fresh.loss_notified and getattr(fresh, "lost_source", None) == custom.LongitudinalPlanSP.SpeedLimit.Source.car
         and getattr(planner.resolver, "quiet_loss", False)):
       # Camera priority: a reading lapses about 20 s after every sign. The target is retained like any lost limit and

@@ -340,6 +340,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"RivPilotPersonalitySpeedOffset", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"RivPilotSpeedRecovery", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"RivPilotCombinedSpeed", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"RivPilotSetSpeedCeiling", {PERSISTENT | BACKUP, INT, "0"}},  // Speed Limit Assist: 0 set speed always caps, 1 only at 65 mph limits and above, 2 never
 
     // Smart Cruise Control
     {"MapTargetVelocities", {CLEAR_ON_ONROAD_TRANSITION, STRING}},
