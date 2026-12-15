@@ -85,6 +85,11 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override, now=
     sign_raise = getattr(planner, "sign_raise", None)  # Build 6 opt-in raise; the shadow observer has none
     if sign_raise is not None:
       target = sign_raise.apply(planner, sm, fresh, sla, engaged, selection, target, now if now is not None else fresh.observed_at)
+    if (fresh.loss_pending and not fresh.loss_notified and getattr(fresh, "lost_source", None) == custom.LongitudinalPlanSP.SpeedLimit.Source.car
+        and getattr(planner.resolver, "quiet_loss", False)):
+      # Camera priority: a reading lapses about 20 s after every sign. The target is retained like any lost limit and
+      # shown as held, but only a camera fault is announced as data loss.
+      fresh.loss_notified = True
     if (sla.is_active or fresh.faulted) and fresh.notify_loss():
       planner.events_sp.add(custom.OnroadEventSP.EventName.speedLimitDataLost)
     sla.reported_v_target = target

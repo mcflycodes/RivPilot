@@ -92,13 +92,17 @@ def test_ui_draws_and_hides_missing_or_invalid_data():
 
 
 def test_only_the_opt_in_raise_module_reads_camera_fields():
-  # Build 6: the sign-confirmed raise (off by default) is the one control reader; everything else stays display-only.
+  # Build 6: the sign-confirmed raise (off by default) is the one module that reads the camera fields. Camera priority
+  # (Assist mode) is the only other control user, through that module's validated camera_state; the rest is display-only.
   root = Path(__file__).resolve().parents[3]
-  reader = root / 'openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/sign_confirmed_raise.py'
+  limits = root / 'openpilot/sunnypilot/selfdrive/controls/lib/speed_limit'
+  reader, arbiter = limits / 'sign_confirmed_raise.py', limits / 'camera_priority.py'
   assert 'rivianCameraLimit' in reader.read_text() and 'rivian_tsr' not in reader.read_text()
+  assert 'camera_state(sm, now)' in arbiter.read_text() and 'rivian_tsr' not in arbiter.read_text()
+  assert 'sm[' not in arbiter.read_text() and 'rivianCamera' not in arbiter.read_text().split('"""', 2)[2]  # docstring only
   for folder in ['openpilot/selfdrive/controls', 'openpilot/sunnypilot/selfdrive/controls']:
     for path in (root / folder).rglob('*.py'):
-      if path == reader:
+      if path in (reader, arbiter):
         continue
       text = path.read_text()
       assert 'rivianCamera' not in text, path

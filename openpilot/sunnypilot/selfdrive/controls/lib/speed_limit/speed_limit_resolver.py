@@ -15,10 +15,13 @@ from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.selfdrive.controls.lib.personality import Personality, SPEED_OFFSET_PERCENT, personality_index
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_ADAPT_ACC
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy, OffsetType
+from openpilot.sunnypilot.exception_guard import log_exception
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import camera_priority
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode, Policy, OffsetType
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import LIMIT_MIN_SPEED
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_safety import bounded_param, finite  # device-patch sla-safety
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.limit_freshness import HOLD, message_is_live, solution_is_unexpired  # device-patch sla-safety
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.sign_confirmed_raise import road_identity
 
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
 
@@ -45,9 +48,14 @@ class SpeedLimitResolver:
   speed_limit_offset: float
 
   def __init__(self, *, rivian_map_only=False):
+    # The supported Rivian ignores the stored policy. Outside Assist mode it is map only; in Assist mode the camera
+    # sign reading outranks the map through the camera_priority arbiter (owner decision, 2026-12-15).
     self.rivian_map_only = rivian_map_only
     self.params = Params()
     self.frame = -1
+    self.camera_priority = camera_priority.CameraPriority() if rivian_map_only else None
+    self.camera_priority_active = False
+    self._update_camera_priority_params()
 
     self._gps_location_service = get_gps_location_service(self.params)
     self.limit_solutions = {}  # Store for speed limit solutions from different sources
@@ -93,8 +101,31 @@ class SpeedLimitResolver:
   def speed_limit_last_valid(self) -> bool:
     return self.speed_limit_last > 0.
 
+  def _update_camera_priority_params(self) -> None:
+    if getattr(self, "camera_priority", None) is None:
+      return
+    self.camera_priority_active = self.params.get("SpeedLimitMode", return_default=True) == Mode.assist
+    self.camera_priority.max_limit = camera_priority.region_max(self.params.get("OsmLocationName"), self.params.get("OsmStateName"),
+                                                                self.params.get_bool("IsMetric"))
+
+  @property
+  def raising_sources(self) -> tuple:
+    """Sources whose qualified limit may replace the retained cap (FreshLimit.may_raise): the map, and under camera
+    priority the camera reading the arbiter accepted, published as the car source."""
+    if getattr(self, "camera_priority_active", False):
+      return SpeedLimitSource.map, SpeedLimitSource.car
+    return (SpeedLimitSource.map,)
+
+  @property
+  def quiet_loss(self) -> bool:
+    """Losing the camera's limit is not announced as data loss unless the camera faulted: a reading lapses to "none"
+    about 20 s after every sign."""
+    arbiter = getattr(self, "camera_priority", None)
+    return bool(getattr(self, "camera_priority_active", False)) and arbiter is not None and not arbiter.camera_fault
+
   def update_params(self):
     if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
+      self._update_camera_priority_params()
       self.personality_offset = self.params.get_bool("RivPilotPersonalitySpeedOffset")
       self.policy = bounded_param(self.params, "SpeedLimitPolicy", 0, 4, 4)  # device-patch sla-safety
       self.is_metric = self.params.get_bool("IsMetric")
@@ -130,6 +161,7 @@ class SpeedLimitResolver:
 
   def _get_from_map_data(self, sm: messaging.SubMaster) -> None:
     self._reset_limit_sources(SpeedLimitSource.map)
+    self.map_current_limit = 0.
     self._process_map_data(sm)
 
   def _process_map_data(self, sm: messaging.SubMaster) -> None:
@@ -146,6 +178,7 @@ class SpeedLimitResolver:
     speed_limit = speed_limit if 0. < speed_limit < 255. / 3.6 else 0.
     next_speed_limit = next_speed_limit if 0. < next_speed_limit < 255. / 3.6 else 0.
 
+    self.map_current_limit = speed_limit  # where the car is, before any anticipation of a lower limit ahead
     self._calculate_map_data_limits(sm, speed_limit, next_speed_limit)
 
   def _calculate_map_data_limits(self, sm: messaging.SubMaster, speed_limit: float, next_speed_limit: float) -> None:
@@ -190,10 +223,35 @@ class SpeedLimitResolver:
     self._get_from_map_data(sm)
 
     source = self._get_source_solution_according_to_policy()
+    if getattr(self, "camera_priority", None) is not None:
+      source = self._apply_camera_priority(sm, source)
     speed_limit = self.limit_solutions[source] if source else 0.
     distance = self.distance_solutions[source] if source else 0.
 
     return speed_limit, distance, source
+
+  def _apply_camera_priority(self, sm: messaging.SubMaster, source):
+    """In Assist mode on the supported Rivian, let the arbiter put an accepted camera reading in place of the map
+    solution, as the car source. A failure in the arbiter resets it and keeps the map answer."""
+    arbiter = self.camera_priority
+    if not self.camera_priority_active:
+      if arbiter.last_now is not None:
+        arbiter.reset()
+      return source
+    map_limit = self.limit_solutions[SpeedLimitSource.map]
+    try:
+      choice, limit = arbiter.update(sm, map_limit, road_identity(sm), self.v_ego, time.monotonic(),
+                                     self.map_current_limit, self.distance_solutions[SpeedLimitSource.map])
+    except Exception as error:
+      arbiter.reset()
+      arbiter.camera_fault = True
+      log_exception(self, "Camera priority failed closed", error)
+      return source
+    if choice != camera_priority.CAMERA:
+      return source
+    self.limit_solutions[SpeedLimitSource.car] = limit
+    self.distance_solutions[SpeedLimitSource.car] = 0.
+    return SpeedLimitSource.car
 
   def update(self, v_ego: float, sm: messaging.SubMaster) -> None:
     self.v_ego = v_ego

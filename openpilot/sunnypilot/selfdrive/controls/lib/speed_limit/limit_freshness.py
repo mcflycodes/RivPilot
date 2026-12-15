@@ -5,7 +5,8 @@ any component restart qualification; only source/limit loss starts the fixed
 two-second grace. Offset-only changes keep the applied target while qualifying. Map envelope expiry and GPS liveness are checked on the monotonic clock.
 
 Build 4 bounds every target by the driver's selection. A qualified map limit may
-replace the authorized cap, while a car limit may only tighten it. Loss retains
+replace the authorized cap, while a car limit may only tighten it (except the Rivian camera reading that the
+resolver's camera-priority arbiter accepted, which is published as the car source and treated like the map). Loss retains
 the last authorized target, capped by selection. Speed buttons and Resume adjust
 that ceiling without disabling Assist. Forced zero wins without clearing retention;
 disengagement or disabling Assist clears it. Other planner constraints still win.
@@ -96,6 +97,7 @@ class FreshLimit:
     self.engagement_target: float | None = None
     self.loss_pending = False
     self.loss_notified = False
+    self.lost_source = None  # the source of the applied limit that was last lost at its deadline
     self.selection_prev = None
     self.pending_selection = None  # (carState receive frame, original action time, blocked limit)
     self.manual_since = None
@@ -179,13 +181,15 @@ class FreshLimit:
         self.deadline = (now if transition else self.applied_seen) + GRACE
       if self.deadline is not None and not now <= self.deadline and not (self.recovering and current == self.applied):
         self.loss_pending = True
+        self.lost_source = self.applied[0]
         self.applied = self.deadline = None
     if self.deadline is not None:
       self.distance = 0.  # A stale approach distance cannot authorize acceleration feedforward.
     if self.applied is None:
       self.speed_limit_final = self.distance = 0.
     self.speed_limit = self.applied[1] if self.applied is not None else 0.
-    self.may_raise = self.applied is not None and self.applied[0] == SpeedLimitSource.map
+    # The map, and under Rivian camera priority the camera reading the resolver's arbiter accepted (the car source).
+    self.may_raise = self.applied is not None and self.applied[0] in getattr(resolver, "raising_sources", (SpeedLimitSource.map,))
     return self.speed_limit
 
   def cruise_target(self, sla, selection: float) -> float:

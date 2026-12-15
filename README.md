@@ -32,7 +32,7 @@ hardware and vehicle support with AdventurePilot before installing.
 
 | Area | Available now | Still planned or unverified |
 |---|---|---|
-| Speed Limit Assist | Rivian enablement (Assist mode **default ON** for Rivian); automatic changes both ways; fresh-limit safeguards; tested with a configurable +15% offset; opt-in sign-confirmed raise above the set speed on exact camera and map agreement (**default OFF**) | Broad road validation; reliable interpretation of every posted limit |
+| Speed Limit Assist | Rivian enablement (Assist mode **default ON** for Rivian); automatic changes both ways; fresh-limit safeguards; the truck's camera sign reading outranks the map limit while it is valid, with the map as fallback (not yet driven); tested with a configurable +15% offset; opt-in sign-confirmed raise above the set speed on exact camera and map agreement (**default OFF**) | Broad road validation; reliable interpretation of every posted limit |
 | Driving profile speed offset | Percentage offset follows the driving profile (Aggressive +15%, Standard +8%, Relaxed 0%); in every offset mode it also scales speed recovery's catch-up by profile; **default ON**; toggle on the comma 3X, and from Build 10 also on the comma four and in sunnylink | Broad road validation |
 | Clear-road speed recovery | Bounded catch-up toward the set speed in Autospeed when the model is nearly neutral on a clear road (**default ON**) | Broad road validation |
 | Lane changes | Rivian lane changes need the signal and a nudge in every mode except Off; steering pauses on a blind spot or driver hand-back and resumes when the driver's path matches RivPilot's | Broad road validation |

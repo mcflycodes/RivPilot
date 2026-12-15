@@ -40,6 +40,9 @@ class Shadow:
     names = ("speed_limit", "speed_limit_final_last", "distance", "source", "_gps_location_service",
              "speed_limit_valid", "speed_limit_last_valid")
     self.resolver = SimpleNamespace(**{name: getattr(planner.resolver, name) for name in names}, update=lambda *_args: None)
+    for name in ("raising_sources", "quiet_loss"):  # camera priority: the same qualification rules as the real planner
+      if hasattr(planner.resolver, name):
+        setattr(self.resolver, name, getattr(planner.resolver, name))
     fresh = self.fresh_limit
     self.events_sp.clear()
     now = planner.fresh_limit.observed_at
