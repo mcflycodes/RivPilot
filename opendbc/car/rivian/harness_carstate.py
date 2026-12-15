@@ -18,6 +18,10 @@ ButtonType = structs.CarState.ButtonEvent.Type
 TOI_FAULT_FRAMES = 30  # 0.3 s at 100 Hz
 
 MAX_SET_SPEED = 85 * CV.MPH_TO_MS
+
+# The panda ends steering when its two speed sources are more than 2 m/s apart. A little less here, so the
+# controller has stopped asking by then.
+SPEED_MISMATCH = 1.95
 MIN_SET_SPEED = ACC_MIN_ENGAGE_SPEED
 
 # The factory blind spot indicator is forwarded on bus 1 by the longitudinal upgrade. Once it has been seen, a
@@ -103,12 +107,13 @@ class HarnessCarState:
     self.acm_fault_supervisor_state = int(cp_cam.vl["ACM_Status"]["ACM_FaultSupervisorState"])
     self.torque_tx_refused = len(can_parsers[Bus.main].vl_all["ACM_lkaHbaCmd"]["ACM_lkaStrToqReq"]) > 0
 
-    raw_requests = [int(msg["VDM_UserAdasRequest"]) for msg in vdm_adas_status]
     vdm_adas_status = self.filter_stalk_requests(vdm_adas_status, ret, cp)
 
     button_events = []
-    if self.lateral_grant.update(raw_requests, [msg["VDM_UserAdasRequest"] for msg in vdm_adas_status], ret):
+    if self.lateral_grant.update([msg["VDM_UserAdasRequest"] for msg in vdm_adas_status], ret):
       button_events.append(structs.CarState.ButtonEvent(pressed=True, type=ButtonType.lkas))
+    if self.lateral_permission_lost(ret, cp, can_parsers[Bus.main]) and self.lateral_grant.withdraw():
+      button_events.append(structs.CarState.ButtonEvent(pressed=False, type=ButtonType.lkas))
     if self.long_harness:
       cp_park = can_parsers[Bus.alt]
       if self.CP.openpilotLongitudinalControl:
@@ -119,6 +124,19 @@ class HarnessCarState:
     # Watch the ACC command and response channel so a cruise fault leaves a readable record.
     self.acc_fault_recorder.update(ret, cp, cp_cam)
     return vdm_adas_status
+
+  def lateral_permission_lost(self, ret: structs.CarState, cp, cp_refused) -> bool:
+    """The panda has ended steering without ACC, or will on the frames just read (safety.h)."""
+    # it refused a frame that asked for angle steering: the request itself, or the status that unlocks it
+    refused = (any(v != 0 for v in cp_refused.vl_all["ACM_SteeringControl"]["ACM_EacEnabled"]) or
+               any(v == 2 for v in cp_refused.vl_all["ACM_Status"]["ACM_FeatureStatus"]))
+    # it refused torque requests while steering on that permission alone
+    torque_refused = self.torque_tx_refused and not ret.cruiseState.enabled
+    # the two speed sources the angle limits go by disagree
+    vdm_speed = cp.vl["VDM_PropStatus"]["VDM_VehicleSpeed"] * CV.KPH_TO_MS
+    speed_mismatch = abs(vdm_speed - ret.vEgoRaw) > SPEED_MISMATCH
+    # a checked message is missing or invalid
+    return refused or torque_refused or speed_mismatch or not cp.can_valid
 
   def update_steering(self, ret: structs.CarState, cp) -> None:
     self.hands_on_level = int(cp.vl["EPAS_SystemStatus"]["EPAS_HandsOnLevel"])

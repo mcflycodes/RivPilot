@@ -64,9 +64,17 @@ static bool rivian_angle_harness(void) {
 
 // RivPilot MADS, angle harness only: steering may be on without ACC.
 //   granted by: the ACM entering ACC, or the driver pushing the stalk up one detent while ACC is off
-//   ended by:   the brake pedal (if set so), an invalid or missing rx message, or openpilot not reporting
-//               itself engaged for a few seconds (safety.h)
+//   ended by:   the brake pedal (if set so), an invalid or missing rx message, two speed sources that disagree,
+//               or openpilot not reporting steering engaged for a few seconds (safety.h)
 // Whether the brake ends it, suspends it while pressed, or leaves it alone is the driver's setting.
+//
+// The ACC stalk is also the gear selector. A stalk movement is a request to steer only if it began in Drive,
+// with no other gear asked for, and above walking pace. One that began otherwise is a gear selection for as
+// long as the stalk is held, whatever the truck does meanwhile: it has to come back to idle first.
+// openpilot applies the same rule a little more strictly (car/rivian/stalk.py, 5 mph), so that it never
+// counts on a permission the panda did not give.
+#define RIVIAN_STALK_MIN_SPEED 2000  // 2 m/s, in vehicle_speed units
+
 static void rivian_lateral_request(void) {
   if (safety_setup.rivian_mads && !(safety_setup.rivian_mads_disengage_on_brake && safety.brake_pressed)) {
     enter_lateral_controls();
@@ -142,6 +150,11 @@ static void rivian_rx_hook(const CANPacket_t *msg) {
   if (msg_matches(msg, 0x150U, 0U)) {
     safety.gas_pressed = (msg->data[3] | (msg->data[4] & 0xC0U)) != 0U;
 
+    // VDM_Prndl_Status is Drive and VDM_Prndl_Request is none or Drive
+    const uint8_t prndl_status = msg->data[2] & 0xFU;
+    const uint8_t prndl_request = msg->data[2] >> 4U;
+    safety.rivian_in_drive = (prndl_status == 4U) && ((prndl_request == 0U) || (prndl_request == 4U));
+
     // Disable controls if speeds from VDM and ESP ECUs are too far apart.
     float vdm_speed = (float)GET_BYTES_BE(msg, 5, 2) * 0.01f * KPH_TO_MS;
     speed_mismatch_check(vdm_speed);
@@ -186,9 +199,18 @@ static void rivian_rx_hook(const CANPacket_t *msg) {
     safety.rivian_stalk_request_seen[request] = true;
     safety.rivian_stalk_request_ts[request] = safety_ts;
 
+    const bool admissible = safety.rivian_in_drive && (safety.vehicle_speed.min >= RIVIAN_STALK_MIN_SPEED);
+    if (request == 0U) {
+      safety.rivian_stalk_suppressed = false;
+    } else if (!admissible) {
+      safety.rivian_stalk_suppressed = true;
+    } else {
+      // a request, unless this movement of the stalk already counted as a gear selection
+    }
+
     // MADS: one detent up while ACC is off asks for steering without ACC. With ACC on the same movement
     // cancels ACC and is no request.
-    const bool stalk_up = request == 1U;
+    const bool stalk_up = (request == 1U) && !safety.rivian_stalk_suppressed;
     if (stalk_up && !safety.rivian_stalk_up_prev && !safety.cruise_engaged_prev) {
       rivian_lateral_request();
     }

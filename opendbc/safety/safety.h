@@ -304,7 +304,7 @@ static void heartbeat_check_copy(void) {
   }
 
   // RivPilot: the same for steering without ACC
-  if (safety.controls_allowed_lateral && !safety.heartbeat_engaged) {
+  if (safety.controls_allowed_lateral && !safety.heartbeat_engaged_lateral) {
     safety.heartbeat_engaged_lateral_mismatches += 1U;
     if (safety.heartbeat_engaged_lateral_mismatches >= 3U) {
       exit_lateral_controls();
@@ -384,6 +384,7 @@ static int set_hooks_copy(uint16_t mode, uint16_t param) {
   safety = (SafetyState){
     .heartbeat_engaged = safety.heartbeat_engaged,
     .heartbeat_engaged_mismatches = safety.heartbeat_engaged_mismatches,
+    .heartbeat_engaged_lateral = safety.heartbeat_engaged_lateral,
   };
 
   safety_config cfg = {0};
@@ -452,6 +453,11 @@ void safety_tick(void) {
 void safety_heartbeat(bool engaged) {
   safety_a.state.heartbeat_engaged = engaged;
   safety_b.state.heartbeat_engaged = engaged;
+}
+
+void safety_heartbeat_lateral(bool engaged) {
+  safety_a.state.heartbeat_engaged_lateral = engaged;
+  safety_b.state.heartbeat_engaged_lateral = engaged;
 }
 
 void safety_alternative_experience(int alt_exp) {

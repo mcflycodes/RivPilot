@@ -56,6 +56,7 @@ class Truck:
     self.CC: Any = getattr(self.CI.CC, "harness", None)
     self.frame = 0
     self.refused: list[tuple[int, int]] = []
+    self.echo: list[tuple[int, bytes, int]] = []
     self.sent: list[tuple[int, bytes, int]] = []
     self.car_state = structs.CarState()
 
@@ -68,6 +69,7 @@ class Truck:
 
     # the truck: what the next frame of every message says
     self.speed = 20.0
+    self.speed_vdm: float | None = None  # the VDM's own speed, when it is to differ from the ESP's
     self.gear = 4  # VDM_Prndl_Status_Drive
     self.gear_request = 4
     self.gas = 0.0
@@ -110,10 +112,11 @@ class Truck:
 
   def bus_frames(self):
     speed_kph = self.speed * CV.MS_TO_KPH
+    vdm_speed_kph = speed_kph if self.speed_vdm is None else self.speed_vdm * CV.MS_TO_KPH
     cluster = self.speed * (CV.MS_TO_KPH if self.metric else CV.MS_TO_MPH)
     msgs = [
       self._msg("pt", "ESP_Status", 0, {"ESP_Vehicle_Speed": speed_kph, "ESP_Vehicle_Speed_Q": 1}),
-      self._msg("pt", "VDM_PropStatus", 0, {"VDM_AcceleratorPedalPosition": self.gas, "VDM_VehicleSpeed": speed_kph, "VDM_VehicleSpeedQ": 1,
+      self._msg("pt", "VDM_PropStatus", 0, {"VDM_AcceleratorPedalPosition": self.gas, "VDM_VehicleSpeed": vdm_speed_kph, "VDM_VehicleSpeedQ": 1,
                                             "VDM_Prndl_Status": self.gear, "VDM_Prndl_Request": self.gear_request}),
       self._msg("pt", "iBESP2", 0, {"iBESP2_BrakePedalApplied": int(self.brake), "iBESP2_BrakePedalApplied_Q": 1}),
       self._msg("pt", "EPAS_AdasStatus", 0, {"EPAS_InternalSas": self.angle, "EPAS_SteeringAngleSpeed": self.angle_rate,
@@ -142,7 +145,8 @@ class Truck:
   def step(self, lat_active=False, long_active=False, enabled=None, curvature=0.0, torque=0.0, accel=0.0, cancel=False,
            extra_rx=(), allow_refused=False):
     """One 100 Hz cycle: the truck talks, CarState reads it, CarController answers, the panda checks the answer."""
-    msgs = self.bus_frames() + list(extra_rx)
+    # the panda sends a frame it refused back on bus 192
+    msgs = self.bus_frames() + list(extra_rx) + [(addr, dat, 192) for addr, dat, _ in self.echo]
     if self.safety is not None:
       self.safety.set_timer(self.frame * 10_000)
       for addr, dat, bus in msgs:
@@ -162,10 +166,12 @@ class Truck:
 
     self.sent = [(addr, bytes(dat), bus) for addr, dat, bus in can_sends]
     refused = []
+    self.echo = []
     if self.safety is not None:
       for addr, dat, bus in self.sent:
         if not self.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)):
           refused.append((addr, bus))
+          self.echo.append((addr, dat, bus))
       if refused and not allow_refused:
         raise AssertionError(f"frame {self.frame}: the panda would refuse {[(hex(a), b) for a, b in refused]}")
     self.refused = refused

@@ -509,7 +509,13 @@ class TestMads(unittest.TestCase):
     return (truck.sent_values("ACM_SteeringControl")["ACM_EacEnabled"], truck.sent_values("ACM_Status", 0)["ACM_FeatureStatus"])
 
   def _toggles(self, truck):
-    return [be for be in truck.car_state.buttonEvents if be.type == ButtonType.lkas]
+    return [be for be in truck.car_state.buttonEvents if be.type == ButtonType.lkas and be.pressed]
+
+  def _lost(self, truck):
+    return [be for be in truck.car_state.buttonEvents if be.type == ButtonType.lkas and not be.pressed]
+
+  def _panda_allows(self, truck):
+    return bool(truck.safety.get_controls_allowed_lateral())
 
   def _stalk_up(self, truck):
     """One push up and back. Returns how many toggle requests it made."""
@@ -609,6 +615,140 @@ class TestMads(unittest.TestCase):
       self.assertEqual(self._stalk_up(truck), 0, (gear, gear_request))
     truck.gear, truck.gear_request = 4, 4
     self.assertEqual(self._stalk_up(truck), 1)
+
+  def test_gear_selection_gets_no_permission_from_the_panda_either(self):
+    # (speed, gear, gear asked for): stationary, creeping, reversing, shifting
+    for speed, gear, gear_request in ((0.0, 4, 4), (1.0, 4, 0), (0.0, 2, 2), (3.0, 2, 2), (10.0, 2, 2), (10.0, 4, 2), (0.0, 1, 4), (10.0, 3, 3)):
+      truck = Truck(mads=MADS_REMAIN_ACTIVE)
+      truck.speed, truck.gear, truck.gear_request = speed, gear, gear_request
+      truck.run(5)
+      self.assertEqual(self._stalk_up(truck), 0, (speed, gear, gear_request))
+      self.assertFalse(truck.CS.lateral_grant.granted)
+      self.assertFalse(self._panda_allows(truck), (speed, gear, gear_request))
+      # and the car port asks for nothing, whatever the host wants
+      self._lat_only(truck, 5)
+      self.assertEqual(self._steering(truck), (0, 0))
+
+  def test_held_stalk_gets_no_permission(self):
+    truck = Truck(mads=MADS_REMAIN_ACTIVE)
+    truck.speed, truck.gear, truck.gear_request = 0.0, 2, 2
+    truck.run(5)
+    truck.stalk = 1
+    truck.run(5)
+    # into Drive and away with the stalk still up
+    truck.gear, truck.gear_request = 4, 4
+    for speed in (0.5, 2.0, 5.0, 12.0):
+      truck.speed = speed
+      truck.run(20)
+      self.assertFalse(self._toggles(truck))
+      self.assertFalse(truck.CS.lateral_grant.granted)
+      self.assertFalse(self._panda_allows(truck))
+    truck.stalk = 0
+    truck.run(2)
+    self.assertEqual(self._stalk_up(truck), 1)
+    self.assertTrue(self._panda_allows(truck))
+
+  def test_car_port_and_panda_agree_across_the_speed_floor(self):
+    # the car port asks at 5 mph and above, the panda grants from a little below: the car port never counts on a
+    # permission the panda did not give
+    for speed in (1.5, 1.9, 2.0, 2.1, 2.2, 2.3, 2.5, 5.0):
+      truck = Truck(mads=MADS_REMAIN_ACTIVE)
+      truck.speed = speed
+      truck.run(10)
+      asked = self._stalk_up(truck) == 1
+      self.assertEqual(asked, speed >= 5 * CV.MPH_TO_MS, speed)
+      self.assertEqual(asked, truck.CS.lateral_grant.granted)
+      if asked:
+        self.assertTrue(self._panda_allows(truck), speed)
+      self.assertEqual(self._panda_allows(truck), speed >= 2.0, speed)
+
+  def _steering_only(self, **kwargs):
+    truck = Truck(mads=MADS_REMAIN_ACTIVE, **kwargs)
+    truck.run(5)
+    self.assertEqual(self._stalk_up(truck), 1)
+    self._lat_only(truck, 30)
+    self.assertEqual(self._steering(truck), (1, 2))
+    return truck
+
+  def _assert_lost_and_quiet(self, truck):
+    """Reported once, nothing asked for from then on, and only a new push of the stalk brings it back."""
+    self.assertEqual(len(self._lost(truck)), 1)
+    self.assertFalse(truck.CS.lateral_grant.granted)
+    self.assertEqual(self._steering(truck), (0, 0))
+    for _ in range(50):
+      self._lat_only(truck)  # raises if the panda refuses anything
+      self.assertFalse(self._lost(truck))
+      self.assertEqual(self._steering(truck), (0, 0))
+    self.assertEqual(self._stalk_up(truck), 1)
+    self._lat_only(truck, 10)
+    self.assertEqual(self._steering(truck), (1, 2))
+
+  def test_permission_lost_in_the_panda(self):
+    # the panda restarts, or its watchdog fires: nothing on the bus says so. Its first refusal does.
+    truck = self._steering_only()
+    truck.safety.set_controls_allowed_lateral(False)
+    truck.step(lat_active=True, enabled=False, curvature=0.001, allow_refused=True)
+    self.assertTrue((0x110, 0) in truck.refused)
+    self.assertTrue((0x100, 0) in truck.refused)
+    self._lat_only(truck)
+    self._assert_lost_and_quiet(truck)
+
+  def test_permission_lost_on_a_corrupted_frame(self):
+    # one frame of a checked message with a bad checksum: the panda ends steering, the car port's parser just
+    # drops the frame
+    truck = self._steering_only()
+    addr, dat, bus = truck._msg("pt", "ESP_Status", 0, {"ESP_Vehicle_Speed": truck.speed * CV.MS_TO_KPH, "ESP_Vehicle_Speed_Q": 1})
+    corrupted = (addr, bytes([dat[0] ^ 0xFF]) + bytes(dat[1:]), bus)
+    truck.step(lat_active=True, enabled=False, curvature=0.001, extra_rx=[corrupted], allow_refused=True)
+    self.assertFalse(self._panda_allows(truck))
+    self.assertTrue(truck.refused)
+    self._lat_only(truck)
+    self._assert_lost_and_quiet(truck)
+
+  def test_permission_lost_on_refused_torque(self):
+    # steering on torque (driver override) when the permission goes: the refused torque frame says so
+    truck = self._steering_only()
+    refused = truck.packers["pt"].make_can_msg("ACM_lkaHbaCmd", 192, {"ACM_lkaStrToqReq": 10, "ACM_lkaActToi": 1})
+    truck.step(lat_active=True, enabled=False, curvature=0.001, extra_rx=[refused])
+    self.assertEqual(len(self._lost(truck)), 1)
+    self.assertEqual(self._steering(truck), (0, 0))
+    # with ACC on a refused torque frame is the torque limiter's business, as in the baseline
+    truck = Truck(mads=MADS_REMAIN_ACTIVE)
+    truck.engage_acc()
+    truck.run(20, lat_active=True, curvature=0.001)
+    truck.step(lat_active=True, curvature=0.001, extra_rx=[refused])
+    self.assertFalse(self._lost(truck))
+    self.assertTrue(truck.CS.lateral_grant.granted)
+
+  def test_speed_sources_disagree(self):
+    # the car port sees this itself and has stopped asking by the time the panda ends steering: no frame refused
+    for delta, lost in ((1.5, False), (-1.5, False), (2.5, True), (-2.5, True)):
+      truck = self._steering_only()
+      truck.speed_vdm = truck.speed + delta
+      self._lat_only(truck)  # raises if the panda refuses anything
+      self.assertEqual(lost, not self._panda_allows(truck), delta)
+      self.assertEqual(lost, len(self._lost(truck)) == 1, delta)
+      self.assertEqual(self._steering(truck), ((0, 0) if lost else (1, 2)), delta)
+      if lost:
+        truck.speed_vdm = None
+        self._lat_only(truck, 20)
+        self.assertEqual(self._steering(truck), (0, 0))
+        self.assertEqual(self._stalk_up(truck), 1)
+
+  def test_bus_goes_invalid(self):
+    truck = self._steering_only()
+    with mock.patch.object(type(truck.CI.can_parsers[Bus.pt]), "can_valid", new_callable=mock.PropertyMock, return_value=False):
+      self._lat_only(truck)
+      self.assertEqual(len(self._lost(truck)), 1)
+      self.assertEqual(self._steering(truck), (0, 0))
+      self._lat_only(truck)
+      self.assertFalse(self._lost(truck))
+
+  def test_nothing_reported_without_a_permission_to_lose(self):
+    truck = Truck(mads=MADS_REMAIN_ACTIVE)
+    truck.speed_vdm = truck.speed + 5
+    truck.run(20)
+    self.assertFalse(self._lost(truck))
 
   def test_with_acc_on_stalk_up_only_cancels_and_steering_stays(self):
     truck = Truck(mads=MADS_REMAIN_ACTIVE)

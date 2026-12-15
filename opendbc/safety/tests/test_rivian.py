@@ -68,9 +68,11 @@ class TestRivianSafetyBase(common.CarSafetyTest, common.DriverTorqueSteeringSafe
     self.__class__.cnt_brake += 1
     return self.packer.make_can_msg_safety("iBESP2", 0, values)
 
-  def _user_gas_msg(self, gas, speed=0):
+  def _user_gas_msg(self, gas, speed=0, gear=4, gear_request=0):
+    # VDM_Prndl_Status: 1 park, 2 reverse, 3 neutral, 4 drive. VDM_Prndl_Request: 0 none, then the same
     values = {"VDM_AcceleratorPedalPosition": gas, "VDM_VehicleSpeed": speed * 3.6,
-              "VDM_PropStatus_Counter": self.cnt_speed_2 % 15, "VDM_VehicleSpeedQ": 1}
+              "VDM_PropStatus_Counter": self.cnt_speed_2 % 15, "VDM_VehicleSpeedQ": 1,
+              "VDM_Prndl_Status": gear, "VDM_Prndl_Request": gear_request}
     self.__class__.cnt_speed_2 += 1
     return self.packer.make_can_msg_safety("VDM_PropStatus", 0, values)
 
@@ -577,14 +579,16 @@ class TestRivianMadsSafetyBase(TestRivianAngleSafetyBase):
   BRAKE_DISENGAGES = False
   BRAKE_PAUSES = False
 
-  cnt_stalk = 0
+  STALK_MIN_SPEED = 2.0  # m/s, RIVIAN_STALK_MIN_SPEED
 
-  def _stalk_msg(self, request, counter=None):
-    values = {"VDM_UserAdasRequest": request, "VDM_AdasStatus_Counter": self.cnt_stalk % 15 if counter is None else counter}
-    self.__class__.cnt_stalk += 1
-    return self.packer.make_can_msg_safety("VDM_AdasSts", 0, values)
+  def _truck(self, speed=10., gear=4, gear_request=0):
+    """Both speed sources and the gear, as the bus says them"""
+    self._reset_speed_measurement(speed)
+    self.assertTrue(self._rx(self._user_gas_msg(0, speed, gear, gear_request)))
 
-  def _stalk_up(self):
+  def _stalk_up(self, driving=True):
+    if driving:
+      self._truck()
     self.assertTrue(self._rx(self._stalk_msg(0)))
     self.assertTrue(self._rx(self._stalk_msg(1)))
     self.assertTrue(self._rx(self._stalk_msg(0)))
@@ -592,9 +596,10 @@ class TestRivianMadsSafetyBase(TestRivianAngleSafetyBase):
   def _lateral(self):
     return self.safety.get_controls_allowed_lateral()
 
-  def _steering_accepted(self, controls_allowed=None):
+  def _steering_accepted(self, controls_allowed=None, speed=10):
     """An active angle request, the status that unlocks it, and a torque request are all accepted."""
-    self._reset_speed_measurement(10)
+    if speed is not None:
+      self._reset_speed_measurement(speed)
     self._reset_angle_measurement(0)
     if controls_allowed is not None:
       self.safety.set_controls_allowed(controls_allowed)
@@ -607,11 +612,6 @@ class TestRivianMadsSafetyBase(TestRivianAngleSafetyBase):
     self.assertEqual(angle, status)
     self.assertEqual(angle, torque)
     return angle
-
-  def test_adas_status(self):
-    for interface_status in range(4):
-      values = {"VDM_AdasInterfaceStatus": interface_status}
-      self.assertTrue(self._tx(self.packer.make_can_msg_safety("VDM_AdasSts", 2, values)))
 
   def test_nothing_without_a_request(self):
     self.assertFalse(self._lateral())
@@ -626,15 +626,87 @@ class TestRivianMadsSafetyBase(TestRivianAngleSafetyBase):
     self.assertFalse(self._tx(self._accel_msg(0.5)))
 
   def test_only_the_first_detent_up_and_only_its_rising_edge(self):
+    self._truck()
     for request in (2, 3, 4, 5, 6, 7):
       self._rx(self._stalk_msg(0))
       self._rx(self._stalk_msg(request))
       self.assertFalse(self._lateral(), request)
     # held from before the mode was set: no edge, no grant
     self._reset_safety_hooks()
+    self._truck()
     self.safety.set_rivian_stalk_up_prev(True)
     self._rx(self._stalk_msg(1))
     self.assertFalse(self._lateral())
+
+  def _press_up(self):
+    """The stalk goes up one detent and stays there. Returns whether the panda then accepts steering."""
+    self._rx(self._stalk_msg(0))
+    self._rx(self._stalk_msg(1))
+    return self._lateral()
+
+  def test_gear_selection_is_not_a_request_to_steer(self):
+    # stationary, creeping, in another gear, or with another gear asked for: the stalk is selecting a gear
+    cases = [(speed, 4, 0, speed >= self.STALK_MIN_SPEED) for speed in (0., 1., self.STALK_MIN_SPEED - 0.01, self.STALK_MIN_SPEED, 10., 30.)]
+    cases += [(10., gear, 0, False) for gear in (0, 1, 2, 3, 5)]            # not in Drive: undefined, park, reverse, neutral
+    cases += [(10., 4, request, request == 4) for request in (1, 2, 3, 4, 5)]  # shifting out of Drive
+    cases += [(10., 2, 4, False), (10., 1, 4, False)]                        # shifting into Drive, not there yet
+    for speed, gear, gear_request, granted in cases:
+      self._reset_safety_hooks()
+      self._truck(speed, gear, gear_request)
+      self.assertEqual(granted, self._press_up(), (speed, gear, gear_request))
+      # the permission itself: an active angle request, the status that unlocks it and a torque request
+      self._reset_angle_measurement(0)
+      self.safety.set_desired_angle_last(0)
+      self.assertEqual(granted, self._tx(self._angle_cmd_msg(0, True)), (speed, gear, gear_request))
+      self.assertEqual(granted, self._tx(self._acm_status_cmd_msg(2)), (speed, gear, gear_request))
+      self.assertEqual(granted, self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)), (speed, gear, gear_request))
+
+  def test_slowest_wheel_decides(self):
+    # one fast sample among slow ones is not driving
+    self._truck(self.STALK_MIN_SPEED - 0.5)
+    self._rx(self._speed_msg(self.STALK_MIN_SPEED + 0.5))
+    self.assertFalse(self._press_up())
+
+  def test_held_stalk_never_becomes_a_request(self):
+    # pushed up at a stop to select a gear and still held when the truck is under way in Drive
+    self._truck(0., gear=2)
+    self.assertFalse(self._press_up())
+    for speed in (1., 3., 10.):
+      self._truck(speed)
+      for _ in range(20):
+        self._rx(self._stalk_msg(1))
+      self.assertFalse(self._lateral(), speed)
+    # any other held position, then up: still the same movement of the stalk
+    self._reset_safety_hooks()
+    self._truck(0.)
+    self._rx(self._stalk_msg(0))
+    self._rx(self._stalk_msg(3))
+    self._truck(10.)
+    self._rx(self._stalk_msg(1))
+    self.assertFalse(self._lateral())
+    # back to idle first, then it is a request
+    self._rx(self._stalk_msg(0))
+    self._rx(self._stalk_msg(1))
+    self.assertTrue(self._lateral())
+
+  def test_request_held_through_a_stop_stays_a_request(self):
+    # a push that began as a request is not turned into a gear selection by what happens while it is held,
+    # and grants once only
+    self._truck()
+    self.assertTrue(self._press_up())
+    self.safety.set_controls_allowed_lateral(False)
+    self._truck(0.)
+    self._rx(self._stalk_msg(1))
+    self.assertFalse(self._lateral())
+    self._rx(self._stalk_msg(0))
+    self.assertFalse(self._press_up())
+
+  def test_reversing(self):
+    for speed in (0., 1., 3., 10.):
+      self._reset_safety_hooks()
+      self._truck(speed, gear=2)
+      self.assertFalse(self._press_up(), speed)
+      self.assertFalse(self._steering_accepted(speed=None))
 
   def test_stalk_up_with_acc_on_is_a_cancel_not_a_request(self):
     self._rx(self._pcm_status_msg(True))
@@ -699,11 +771,11 @@ class TestRivianMadsSafetyBase(TestRivianAngleSafetyBase):
       self.safety.safety_tick()
       self.assertFalse(self._lateral())
 
-  def test_openpilot_not_engaged_ends_it(self):
-    # the panda's 1 Hz tick: openpilot has to report itself engaged within a few seconds, and keep doing so
+  def test_openpilot_not_steering_ends_it(self):
+    # the panda's 1 Hz tick: openpilot has to report steering engaged within a few seconds, and keep doing so
     tick = self.safety.safety_heartbeat_check
 
-    self.safety.safety_heartbeat(False)
+    self.safety.safety_heartbeat_lateral(False)
     self._stalk_up()
     tick()
     tick()
@@ -711,15 +783,15 @@ class TestRivianMadsSafetyBase(TestRivianAngleSafetyBase):
     tick()
     self.assertFalse(self._lateral())
 
-    # reported engaged in time: it stays, for as long as that lasts
+    # reported in time: it stays, for as long as that lasts
     self._stalk_up()
     tick()
     tick()
-    self.safety.safety_heartbeat(True)
+    self.safety.safety_heartbeat_lateral(True)
     for _ in range(10):
       tick()
     self.assertTrue(self._lateral())
-    self.safety.safety_heartbeat(False)
+    self.safety.safety_heartbeat_lateral(False)
     tick()
     tick()
     self.assertTrue(self._lateral())
@@ -737,16 +809,59 @@ class TestRivianMadsSafetyBase(TestRivianAngleSafetyBase):
     tick()
     self.assertFalse(self._lateral())
 
+  def test_two_heartbeats(self):
+    # Steering only: openpilot reports steering engaged and ACC not. The ACM is in ACC all the same, because
+    # openpilot's cancel did not take. The watchdog on controls_allowed is the upstream one and still fires,
+    # and steering stays.
+    tick = self.safety.safety_heartbeat_check
+    self._truck()
+    self._rx(self._pcm_status_msg(False))
+    self._rx(self._pcm_status_msg(True))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertTrue(self._lateral())
+    self.safety.safety_heartbeat(False)
+    self.safety.safety_heartbeat_lateral(True)
+    tick()
+    tick()
+    self.assertTrue(self.safety.get_controls_allowed())
+    tick()
+    self.assertFalse(self.safety.get_controls_allowed())
+    for _ in range(10):
+      self._rx(self._pcm_status_msg(True))  # ACC still on: no new edge, no new permission
+      tick()
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertTrue(self._lateral())
+    self.assertTrue(self._steering_accepted())
+    if self.LONGITUDINAL:
+      self.assertFalse(self._tx(self._accel_msg(0.5)))
+
+    # the other way round: ACC reported engaged alone does not keep steering without ACC
+    self._reset_safety_hooks()
+    self._stalk_up()
+    self.safety.safety_heartbeat(True)
+    self.safety.safety_heartbeat_lateral(False)
+    tick()
+    tick()
+    tick()
+    self.assertFalse(self._lateral())
+
+  def test_heartbeats_survive_a_mode_change(self):
+    self.safety.safety_heartbeat_lateral(True)
+    self._reset_safety_hooks()
+    self._stalk_up()
+    for _ in range(5):
+      self.safety.safety_heartbeat_check()
+    self.assertTrue(self._lateral())
+
   def test_speed_mismatch_ends_it(self):
     # the angle limits go by speed, so two speed sources that disagree end steering without ACC as well
-    for speed_2, allowed in ((20, True), (30, False)):
-      self._rx(self._speed_msg(20))
+    for speed_2, allowed in ((20, True), (22, True), (22.01, False), (17.99, False), (30, False)):
+      self._reset_speed_measurement(20)
       self.safety.set_controls_allowed_lateral(True)
       self._rx(self._speed_msg_2(speed_2))
-      self.assertEqual(allowed, self._lateral())
+      self.assertEqual(allowed, self._lateral(), speed_2)
 
   def test_brake(self):
-    self._rx(self._speed_msg(10))
     self._stalk_up()
     self.assertTrue(self._steering_accepted())
     self._rx(self._user_brake_msg(True))

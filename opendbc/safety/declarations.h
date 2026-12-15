@@ -249,6 +249,7 @@ uint32_t microsecond_timer_get(void);
 
 void safety_tick(void);
 void safety_heartbeat(bool engaged);
+void safety_heartbeat_lateral(bool engaged);
 void safety_heartbeat_check(void);
 void safety_alternative_experience(int alt_exp);
 
@@ -315,6 +316,11 @@ typedef struct {
   bool controls_allowed_lateral;
   uint32_t heartbeat_engaged_lateral_mismatches;  // as above, for controls_allowed_lateral
   bool rivian_stalk_up_prev;
+  bool rivian_stalk_suppressed;  // the stalk is making a gear selection, until it is back at idle
+  bool rivian_in_drive;
+  // openpilot steering, with or without ACC, passed in the heartbeat USB command next to heartbeat_engaged.
+  // heartbeat_engaged keeps its upstream meaning, so the watchdog on controls_allowed is the upstream one.
+  bool heartbeat_engaged_lateral;
 
   // for safety modes with angle steering control
   uint32_t rt_angle_msgs;

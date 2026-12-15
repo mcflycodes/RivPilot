@@ -55,10 +55,11 @@ class TorqueRtLimiter:
 
 
 def refused_torque_parser(dbc_name: str) -> CANParser:
-  """Frames the panda refuses to send come back on bus 192 (128 + 64); only ACM_lkaHbaCmd (the torque request) is read
-  from it. These frames are rare and not a continuous stream, so exempt the parser from the timeout, counter and
-  checksum validity checks that would otherwise raise canError."""
-  parser = CANParser(dbc_name, [("ACM_lkaHbaCmd", math.nan)], 192)
+  """Frames the panda refuses to send come back on bus 192 (128 + 64). Read from it: ACM_lkaHbaCmd (the torque
+  request), and the two frames that ask for angle steering, ACM_SteeringControl and ACM_Status. These frames are
+  rare and not a continuous stream, so exempt the parser from the timeout, counter and checksum validity checks
+  that would otherwise raise canError."""
+  parser = CANParser(dbc_name, [("ACM_lkaHbaCmd", math.nan), ("ACM_SteeringControl", math.nan), ("ACM_Status", math.nan)], 192)
   for state in parser.message_states.values():
     state.ignore_counter = True
     state.ignore_checksum = True

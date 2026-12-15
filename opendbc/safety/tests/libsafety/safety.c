@@ -249,6 +249,7 @@ bool get_honda_fwd_brake(void){
 void init_tests(void){
   SAFETY_SET(safety_mode_cnt, 2U);  // avoid ignoring relay_malfunction logic
   safety_alternative_experience(0);
+  safety_heartbeat_lateral(false);
   set_timer(0);
   timer_step = 0;
   SAFETY_SET(ts_steer_req_mismatch_last, 0);
