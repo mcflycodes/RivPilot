@@ -1,10 +1,12 @@
 """RivPilot MADS: selfdrived's lateral state machine (selfdrived/mads_ext.py)."""
 from openpilot.cereal import log
+import openpilot.cereal.messaging as messaging
 from opendbc.car.structs import car
 from opendbc.car.rivian.harness import MADS_DISENGAGE, MADS_PAUSE, MADS_REMAIN_ACTIVE, apply_mads
 from opendbc.car.rivian.tests.harness_sim import get_params
 from openpilot.common.realtime import DT_CTRL
 from openpilot.common.test import OpenpilotTestCase
+from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
 from openpilot.selfdrive.selfdrived.events import ET, Events
 from openpilot.selfdrive.selfdrived.mads_ext import LONGITUDINAL_ONLY, Mads
 from openpilot.selfdrive.selfdrived.state import ACTIVE_STATES, ENABLED_STATES, SOFT_DISABLE_TIME, StateMachine
@@ -21,12 +23,21 @@ def make_cp(mode=MADS_REMAIN_ACTIVE, mads=True, **kwargs):
   return CP
 
 
+class Messages:
+  """What the alert texts read their numbers from: every message at its defaults."""
+  def __getitem__(self, service):
+    return getattr(messaging.new_message(service), service)
+
+
 class Selfdrived:
   """The part of selfdrived.step() that MADS hooks into."""
 
   def __init__(self, mode=MADS_REMAIN_ACTIVE):
-    mads = Mads.create(make_cp(mode))
+    self.cp = make_cp(mode)
+    mads = Mads.create(self.cp)
     assert mads is not None
+    self.AM = AlertManager()
+    self.frame = 0
     self.mads: Mads = mads
     self.stock = StateMachine()
     self.enabled = self.active = False
@@ -43,8 +54,20 @@ class Selfdrived:
       self.events.add(name)
     if brake:
       self.events.add(EventName.pedalPressed)
+    if stalk and lost:
+      CS.buttonEvents = [car.CarState.ButtonEvent(pressed=True, type=ButtonType.lkas), car.CarState.ButtonEvent(pressed=False, type=ButtonType.lkas)]
+    CS = CS.as_reader()
+    self.mads.add_events(CS, self.events)
     self.enabled, self.active = self.stock.update(self.events)
-    self.active = self.mads.update(CS.as_reader(), self.events, self.stock, self.enabled, self.active)
+    self.active = self.mads.update(CS, self.events, self.stock, self.enabled, self.active)
+    # selfdrived.update_alerts
+    clear_event_types = set() if ET.WARNING in self.stock.current_alert_types else {ET.WARNING}
+    if self.enabled:
+      clear_event_types.add(ET.NO_ENTRY)
+    alerts = self.events.create_alerts(self.stock.current_alert_types, [self.cp, CS, Messages(), False, self.stock.soft_disable_timer, None])
+    self.AM.add_many(self.frame, alerts + self.mads.alerts)
+    self.AM.process_alerts(self.frame, clear_event_types | self.mads.clear_alert_types)
+    self.frame += 1
     return self.active
 
   @property
@@ -323,24 +346,56 @@ class TestPermissionLost(OpenpilotTestCase):
     sd.step(EventName.doorOpen, lost=True)
     assert sd.state == State.disabled
 
-  def test_with_acc_on_steering_ends_with_acc(self):
+  def test_with_acc_on_everything_ends_at_once(self):
+    # what the car port takes for a loss ends the panda's permission for ACC too: openpilot is not left
+    # enabled and asking
     sd = Selfdrived()
     sd.step(EventName.pcmEnable)
-    assert sd.step() and sd.mads.armed
-    # nothing is said and openpilot goes on as upstream would
-    assert sd.step(lost=True)
-    assert sd.enabled and not sd.mads.armed
-    assert EventName.controlsMismatch not in sd.events.events
-    assert sd.step()
-    # ACC off: steering goes with it
-    assert not sd.step(EventName.pcmDisable)
-    assert sd.state == State.disabled
+    assert sd.step() and sd.enabled and sd.mads.armed
+    assert not sd.step(lost=True)
+    assert not sd.enabled and not sd.mads.armed
+    assert sd.state == State.disabled and sd.stock.state == State.disabled
+    assert sd.AM.current_alert.alert_text_1 == "TAKE CONTROL IMMEDIATELY"
     assert not sd.mads.alerts
+    # the ACM still in ACC does not bring anything back
+    for _ in range(300):
+      assert not sd.step()
+      assert sd.state == State.disabled
+    # ACC engaged anew does
+    sd.step(EventName.pcmEnable)
+    assert sd.enabled
+    assert sd.step() and sd.enabled and sd.mads.armed
+
+  def test_loss_and_stalk_push_in_the_same_frame(self):
+    # the car port never reports both. If it did, or if the push arrives with the loss in any other way,
+    # nothing is armed
+    sd = Selfdrived()
+    assert not sd.step(stalk=True, lost=True)
+    assert not sd.mads.armed and sd.state == State.disabled
+    assert EventName.pcmEnable not in sd.events.events
+    for _ in range(100):
+      assert not sd.step()
+      assert not sd.mads.armed
+    # a new push, with nothing wrong any more
+    assert sd.step(stalk=True)
+    assert sd.mads.armed
+
+  def test_loss_as_acc_comes_on(self):
+    # openpilot does not enable on ACC coming on in the frame of a loss, and steering is not armed by it
+    sd = Selfdrived()
+    assert not sd.step(EventName.pcmEnable, lost=True)
+    assert not sd.enabled and not sd.mads.armed
+    assert ET.NO_ENTRY in sd.alert_types
+    for _ in range(100):
+      assert not sd.step()
+      assert not sd.enabled and not sd.mads.armed
 
   def test_nothing_to_lose(self):
+    # nothing is on: nothing ends, and nothing is shown
     sd = Selfdrived()
     assert not sd.step(lost=True)
-    assert not sd.events.events
+    assert sd.state == State.disabled
+    assert sd.AM.current_alert.alert_text_1 == ""
 
 
 class TestAccOffNotice(OpenpilotTestCase):
@@ -361,15 +416,62 @@ class TestAccOffNotice(OpenpilotTestCase):
     sd.step()
     assert not sd.mads.alerts
 
-  def test_alert_manager_shows_it(self):
-    from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
+  def _showing(self, sd):
+    return sd.AM.current_alert.alert_text_2 == "Steering Stays On"
+
+  def test_alert_manager_shows_it_for_three_seconds(self):
     sd = self._acc_then_off()
-    AM = AlertManager()
-    AM.add_many(0, list(sd.mads.alerts))
-    AM.process_alerts(0, set())
-    assert AM.current_alert.alert_text_2 == "Steering Stays On"
-    AM.process_alerts(int(3. / DT_CTRL) + 1, set())
-    assert AM.current_alert.alert_text_2 == ""
+    # the chime for ACC going off has the screen for its moment, then the notice
+    for _ in range(40):
+      sd.step()
+    assert self._showing(sd)
+    for _ in range(int(3. / DT_CTRL) - 60):
+      sd.step()
+      assert self._showing(sd)
+    for _ in range(40):
+      sd.step()
+    assert not self._showing(sd)
+    assert sd.active
+
+  def test_taken_down_when_the_driver_turns_steering_off(self):
+    sd = self._acc_then_off()
+    for _ in range(40):
+      sd.step()
+    assert self._showing(sd)
+    sd.step(stalk=True)
+    assert not sd.active
+    assert not self._showing(sd)
+    for _ in range(300):
+      sd.step()
+      assert not self._showing(sd)
+
+  def test_taken_down_when_acc_is_on_again(self):
+    sd = self._acc_then_off()
+    for _ in range(40):
+      sd.step()
+    assert self._showing(sd)
+    sd.step(EventName.pcmEnable)
+    assert sd.enabled
+    assert not self._showing(sd)
+    for _ in range(300):
+      sd.step()
+      assert not self._showing(sd)
+    # and shown again the next time ACC goes off
+    sd.step(EventName.pcmDisable)
+    for _ in range(40):
+      sd.step()
+    assert self._showing(sd)
+
+  def test_taken_down_when_steering_is_suspended_or_lost(self):
+    for kwargs in ({"lost": True}, {"gear": GearShifter.reverse, "speed": 0.0, "standstill": True}):
+      sd = self._acc_then_off()
+      for _ in range(40):
+        sd.step()
+      assert self._showing(sd)
+      names = (EventName.wrongGear,) if "gear" in kwargs else ()
+      sd.step(*names, **kwargs)
+      assert not sd.active
+      assert not self._showing(sd)
 
   def test_not_when_steering_goes_too(self):
     sd = self._acc_then_off(MADS_DISENGAGE, brake=True)

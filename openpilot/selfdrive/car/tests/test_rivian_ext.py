@@ -330,6 +330,7 @@ class MadsDrive:
     self.corrupted: list = []       # frames on the bus that fail their checks, for the next step only
     self.refused: list = []         # what the panda refused in the last step
     self.refused_total = 0
+    self.refused_cycles = 0         # control cycles in which it refused anything
     self.allow_refused = False      # a refused frame is a test failure unless the test expects it
 
   def step(self):
@@ -360,6 +361,7 @@ class MadsDrive:
       events.add(e)
     selfdrived_ext.filter_events(self.truck.CP, events)
     self.events = events
+    self.mads.add_events(CS, events)
     self.enabled, self.active = self.stock.update(events)
     self.active = self.mads.update(CS, events, self.stock, self.enabled, self.active)
     self.state = self.mads.state(self.stock.state)
@@ -384,6 +386,7 @@ class MadsDrive:
     self.refused = [(addr, bytes(dat), bus) for addr, dat, bus in can_sends
                     if not safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat))]
     self.refused_total += len(self.refused)
+    self.refused_cycles += bool(self.refused)
     assert self.allow_refused or not self.refused, f"frame {frame}: {[hex(a) for a, _, _ in self.refused]} refused"
     truck.sent = [(a, bytes(d), b) for a, d, b in can_sends]
     steer = truck.sent_values("ACM_SteeringControl")
@@ -555,22 +558,125 @@ class TestMadsEndToEnd(OpenpilotTestCase):
     assert not d.step()
     self._assert_taken_over(d, refused_cycles=1)
 
-  def test_speed_disagreement_with_acc_on(self):
-    # the panda ends ACC's permission as well, upstream's way; steering does not outlive ACC afterwards
-    d = MadsDrive()
+  def _with_acc(self, **kwargs):
+    d = MadsDrive(**kwargs)
     d.run(100)
     d.truck.acc = True
     d.run(300, steering=True)
-    d.truck.speed_vdm = d.truck.speed + 3.0
-    d.allow_refused = True
-    d.run(2)
-    assert not d.mads.armed
-    d.truck.speed_vdm = None
-    d.truck.acc = False
-    d.run(5)
+    assert d.enabled and d.active and d.mads.armed
+    return d
+
+  def _assert_taken_over_with_acc_on(self, d, refused_cycles, alert=True):
+    """Steering and ACC have ended in openpilot with the takeover alert, and the panda refused frames in at most
+    that many control cycles. The ACM stays in ACC (this truck ignores the cancel request): nothing that needs
+    the panda's permission is sent for as long as it does, and only ACC engaged anew brings anything back."""
+    assert not d.enabled and not d.active and not d.mads.armed and d.state == State.disabled
+    if alert:
+      assert EventName.controlsMismatch in d.events.events
+      alerts = d.events.create_alerts(d.stock.current_alert_types, [d.truck.CP, d.CS_prev, None, False, 0, None])
+      assert "TAKE CONTROL IMMEDIATELY" in [a.alert_text_1 for a in alerts]
+    assert not d.safety.get_controls_allowed() and not d.safety.get_controls_allowed_lateral()
+    assert d.refused_cycles <= refused_cycles, d.refused_cycles
     d.allow_refused = False
-    d.run(300, steering=False)
-    assert d.state == State.disabled
+    for _ in range(600):
+      assert not d.step()
+      assert d.truck.acc and d.state == State.disabled
+      request = d.truck.sent_values("ACM_longitudinalRequest")
+      if request is not None:
+        assert request["ACM_AccelerationRequest"] == 0
+    assert d.refused_cycles <= refused_cycles
+    d.truck.acc = False
+    d.run(50, steering=False)
+    d.truck.acc = True
+    d.run(300, steering=True)
+    assert d.enabled and d.active
+
+  def test_speed_disagreement_with_acc_on(self):
+    # The panda ends both permissions and the ACM stays in ACC. card sees the disagreement on the bus itself:
+    # not one frame is refused (bound: 0 cycles), and openpilot ends steering and ACC at once.
+    for kwargs in ({}, {"long_kit": True, "alpha_long": True}):
+      d = self._with_acc(**kwargs)
+      d.truck.speed_vdm = d.truck.speed + 3.0
+      assert not d.step()
+      d.truck.speed_vdm = None
+      self._assert_taken_over_with_acc_on(d, refused_cycles=0)
+
+  def test_speed_disagreement_that_lasts_with_acc_on(self):
+    for kwargs in ({}, {"long_kit": True, "alpha_long": True}):
+      d = self._with_acc(**kwargs)
+      d.truck.speed_vdm = d.truck.speed + 3.0
+      assert not d.step()
+      assert EventName.controlsMismatch in d.events.events
+      d.run(300, steering=False)
+      assert d.state == State.disabled
+      d.truck.speed_vdm = None
+      self._assert_taken_over_with_acc_on(d, refused_cycles=0, alert=False)
+
+  def test_transient_invalid_rx_with_acc_on(self):
+    # One corrupted frame of a message the panda checks, which card's parser only drops. The panda's refusal of
+    # that cycle's frames is the only sign: one refused cycle (bound: 1), then nothing more is asked.
+    for kwargs in ({}, {"long_kit": True, "alpha_long": True}):
+      d = self._with_acc(**kwargs)
+      truck = d.truck
+      addr, dat, bus = truck._msg("pt", "ESP_Status", 0, {"ESP_Vehicle_Speed": truck.speed * 3.6, "ESP_Vehicle_Speed_Q": 1})
+      d.corrupted = [(addr, bytes([dat[0] ^ 0xFF]) + bytes(dat[1:]), bus)]
+      d.allow_refused = True
+      d.step()
+      assert d.refused and d.refused_cycles == 1
+      assert not d.step()
+      assert not d.refused
+      self._assert_taken_over_with_acc_on(d, refused_cycles=1)
+
+  def test_both_permissions_lost_in_the_panda_with_acc_on(self):
+    # nothing on the bus says so: the panda restarted in the same mode
+    d = self._with_acc()
+    d.safety.set_controls_allowed(False)
+    d.safety.set_controls_allowed_lateral(False)
+    d.allow_refused = True
+    d.step()
+    assert d.refused
+    assert not d.step()
+    self._assert_taken_over_with_acc_on(d, refused_cycles=1)
+
+  def test_loss_and_stalk_push_together(self):
+    # the two speed sources disagree as the driver pushes the stalk. The panda grants nothing, card passes no
+    # request on, selfdrived arms nothing: no steering-only state, no frame refused
+    d = MadsDrive()
+    d.run(100)
+    d.truck.speed_vdm = d.truck.speed + 3.0
+    d.truck.stalk = 1
+    for _ in range(5):
+      assert not d.step()
+      assert not d.active and not d.mads.armed and d.state == State.disabled
+    d.truck.stalk = 0
+    d.run(5, steering=False)
+    assert not d.safety.get_controls_allowed_lateral()
+    # pushed while they still disagree: the same
+    d.stalk_up()
+    assert not d.active and not d.mads.armed
+    # They agree again. That brings nothing back; a new, deliberate push does
+    d.truck.speed_vdm = None
+    d.run(600, steering=False)
+    assert not d.mads.armed and d.state == State.disabled
+    d.stalk_up()
+    d.run(300, steering=True)
+    assert d.active and not d.enabled
+    assert d.refused_total == 0
+
+  def test_loss_on_the_frame_of_the_push_while_steering(self):
+    # steering only; the push that would turn it off comes with a loss: the takeover alert, not the quiet chime
+    d = self._steering_only()
+    d.truck.speed_vdm = d.truck.speed + 3.0
+    d.truck.stalk = 1
+    assert not d.step()
+    d.truck.speed_vdm = None
+    d.truck.stalk = 0
+    d.run(5, steering=False)
+    assert not d.active and not d.mads.armed and d.state == State.disabled
+    assert d.refused_total == 0
+    d.run(600, steering=False)
+    d.stalk_up()
+    d.run(300, steering=True)
 
   def test_acc_that_openpilot_did_not_engage_and_cannot_cancel(self):
     # Steering only. The ACM goes into ACC, openpilot refuses to engage and asks the ACM to cancel, and the

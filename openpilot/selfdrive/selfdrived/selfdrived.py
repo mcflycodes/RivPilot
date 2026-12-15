@@ -536,6 +536,7 @@ class SelfdriveD:
                                                                                 self.state_machine.soft_disable_timer, pers])
     if self.mads is not None:
       alerts += self.mads.alerts  # RivPilot: what upstream has no event for (selfdrived/mads_ext.py)
+      clear_event_types |= self.mads.clear_alert_types
     self.AM.add_many(self.sm.frame, alerts)
     self.AM.process_alerts(self.sm.frame, clear_event_types)
 
@@ -572,6 +573,8 @@ class SelfdriveD:
     CS = self.data_sample()
     self.update_events(CS)
     rivian_ext.filter_events(self.CP, self.events)  # RivPilot: does nothing unless the car is a Rivian on the angle harness
+    if self.mads is not None:
+      self.mads.add_events(CS, self.events)
     if not self.CP.passive and self.initialized:
       self.enabled, self.active = self.state_machine.update(self.events)
       if self.mads is not None:

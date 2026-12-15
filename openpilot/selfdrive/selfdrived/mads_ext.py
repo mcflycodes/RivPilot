@@ -12,9 +12,11 @@ No message changes. Steering without ACC is published with fields selfdriveState
 controlsd steers on `active` and accelerates on `enabled`, so it needs no change. The lateral state machine
 is a second instance of selfdrived's own, fed the same events minus the ones that only concern ACC.
 
-The panda can take its permission to steer without ACC back at any time. The car port sees that, stops asking
-on the same frame and reports it as an lkas button release. Here that ends steering at once with the takeover
-alert, and only a new push of the stalk, or ACC, turns it on again.
+The panda can take its permissions back at any time. The car port sees that, stops asking on the same frame
+and reports it as an lkas button release (opendbc/car/rivian/mads.py). That comes before anything else in the
+same frame: it ends steering, and ACC with it if ACC is on, at once with the takeover alert, and nothing is
+turned on by a stalk push or by ACC coming on in that frame. After it only a new push of the stalk, or ACC
+engaged anew, turns steering on again.
 
 ACC going off while steering stays on is said to the driver with an alert made here, because upstream has no
 event for it. The UI shows steering alone in a color of its own (ui/ui_state.py).
@@ -39,12 +41,16 @@ LONGITUDINAL_ONLY = frozenset((
 GEAR_PAUSE_SPEED = 2.5  # m/s. Out of Drive below this is parking or a three-point turn, above it a fault
 
 
+ACC_OFF_NOTICE = "madsCruiseOff"
+
+
 def acc_off_alert() -> Alert:
   """ACC has gone off and steering has not. The chime is the one for ACC going off, which the event that ended it
   plays; this is the text that says what is left."""
   alert = Alert("Cruise Off", "Steering Stays On", AlertStatus.normal, AlertSize.mid, Priority.LOW, VisualAlert.none, AudibleAlert.none, 3.)
-  alert.alert_type = "madsCruiseOff/permanent"
-  alert.event_type = ET.PERMANENT
+  alert.alert_type = f"{ACC_OFF_NOTICE}/permanent"
+  # a type of its own, so that it can be taken down when it is no longer true (Mads.clear_alert_types)
+  alert.event_type = ACC_OFF_NOTICE
   return alert
 
 
@@ -62,6 +68,7 @@ class Mads:
     self.paused = False
     self.enabled_prev = False
     self.alerts: list[Alert] = []  # for selfdrived to show, this frame
+    self.clear_alert_types: set[str] = set()  # and to take down
 
   @property
   def armed(self) -> bool:
@@ -72,13 +79,24 @@ class Mads:
     the panda's permission alive (pandad's heartbeat)."""
     return self.lateral.state if stock_state == State.disabled else stock_state
 
+  @staticmethod
+  def permission_lost(CS: structs.CarState) -> bool:
+    return any(be.type == ButtonType.lkas and not be.pressed for be in CS.buttonEvents)
+
+  def add_events(self, CS: structs.CarState, events: Events) -> None:
+    """Runs before selfdrived's own state machine. The panda has taken its permissions back: openpilot's own
+    event for the panda and openpilot disagreeing, which ends whatever is on at once and refuses anything that
+    would come on in this frame."""
+    if self.permission_lost(CS):
+      events.add(EventName.controlsMismatch)
+
   def update(self, CS: structs.CarState, events: Events, stock: StateMachine, enabled: bool, active: bool) -> bool:
     """Runs right after selfdrived's own state machine. Returns selfdriveState.active."""
     braking = CS.brakePressed or CS.regenBraking
-    # the car port reports the stalk pushed up one detent with ACC off, in Drive and moving, as an lkas press
-    toggle = not enabled and any(be.type == ButtonType.lkas and be.pressed for be in CS.buttonEvents)
-    # ... and the panda's permission to steer without ACC being lost as an lkas release
-    lost = self.armed and any(be.type == ButtonType.lkas and not be.pressed for be in CS.buttonEvents)
+    lost = self.permission_lost(CS)
+    # the car port reports the stalk pushed up one detent with ACC off, in Drive and moving, as an lkas press.
+    # Never together with a loss, and if it ever were, the loss comes first
+    toggle = not enabled and not lost and any(be.type == ButtonType.lkas and be.pressed for be in CS.buttonEvents)
     self.alerts = []
 
     lat_events = Events()
@@ -87,11 +105,9 @@ class Mads:
 
     was_armed = self.armed
     if lost:
-      # Ends at once, whatever else is going on, and stays off until asked for again. With ACC on the driver is
-      # told nothing now: steering goes on as upstream's does, and ends with ACC as upstream's does.
-      lat_events.add(EventName.controlsMismatch)
-      if not enabled:
-        events.add(EventName.controlsMismatch)
+      # Ends at once, whatever else is going on, and nothing comes on. add_events has put the event in already
+      if EventName.controlsMismatch not in lat_events.events:
+        lat_events.add(EventName.controlsMismatch)
     elif was_armed:
       if toggle or (self.disengage_on_brake and braking and EventName.pedalPressed in events.events):
         lat_events.add(EventName.pcmDisable)
@@ -114,6 +130,11 @@ class Mads:
       stock.current_alert_types += [t for t in types if t not in stock.current_alert_types]
       if stock.state == State.disabled:
         stock.soft_disable_timer = self.lateral.soft_disable_timer
+
+    # "Steering Stays On" is true only while it does: not once the driver turns it off, it is suspended or
+    # ended, or ACC is on again
+    steering_only = self.armed and not enabled and not self.paused
+    self.clear_alert_types = set() if steering_only else {ACC_OFF_NOTICE}
 
     return active or (lat_active and not self.paused)
 
