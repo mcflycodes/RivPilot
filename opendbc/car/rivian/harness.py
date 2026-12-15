@@ -18,6 +18,7 @@ from opendbc.car.vin import Vin
 ANGLE_HARNESS_ADDR = 0x1310
 LONG_HARNESS_ADDR = 0x131a
 HARNESS_BUS = 1
+RADAR_TRACK_ADDR = 0x500  # the first of the radar interface's track messages
 
 # The R1T and R1S share one platform. The R1T is the longer of the two: 3.45 m against the R1S's 3.08 m.
 # Only the vehicle model controlsd uses changes. The panda and the angle limits stay on the platform's 3.08 m.
@@ -70,7 +71,10 @@ def detect(ret: structs.CarParams, fingerprint: dict[int, dict[int, int]]) -> No
     return
 
   ret.flags |= RivianFlags.LONG_HARNESS.value
-  ret.radarUnavailable = False
+  # The upgrade forwards the front radar's tracks on bus 1, where the upstream RadarInterface reads them. Use
+  # them only when they are really there at startup. Without them openpilot finds leads from the camera alone,
+  # as the upstream port does, instead of waiting on a radar that never talks.
+  ret.radarUnavailable = RADAR_TRACK_ADDR not in fingerprint[HARNESS_BUS]
 
   # Calibration measured on the angle harness with the longitudinal upgrade. The command to acceleration lag
   # measures closer to 0.3 s than upstream's 0.35 s.
@@ -86,6 +90,10 @@ def apply_vin(CP: structs.CarParams) -> None:
   """The VIN is only known after get_params. Give an R1T on the angle harness its own wheelbase and everything
   derived from it. The panda never sees a VIN, so it and the angle limits stay on 3.08 m together."""
   if not (CP.flags & RivianFlags.ANGLE_HARNESS) or not is_r1t(CP.carVin):
+    return
+  # card builds the interface first, on the CarParams it then publishes. Every other process builds its own
+  # from that published copy, which is read-only and already carries the R1T's values.
+  if not hasattr(CP, "as_reader"):
     return
   CP.wheelbase = R1T_WHEELBASE
   CP.centerToFront = CP.wheelbase * CAR.RIVIAN_R1.config.specs.centerToFrontRatio

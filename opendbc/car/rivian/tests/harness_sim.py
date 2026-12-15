@@ -10,7 +10,7 @@ from typing import Any
 from opendbc.can import CANPacker
 from opendbc.car import Bus, gen_empty_fingerprint, structs
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.rivian.harness import ANGLE_HARNESS_ADDR, LONG_HARNESS_ADDR
+from opendbc.car.rivian.harness import ANGLE_HARNESS_ADDR, LONG_HARNESS_ADDR, RADAR_TRACK_ADDR
 from opendbc.car.rivian.interface import CarInterface
 from opendbc.car.rivian.values import CAR, DBC
 from opendbc.safety.tests.libsafety import libsafety_py
@@ -26,7 +26,7 @@ CAM_MSGS = ("ACM_Status", "ACM_AebRequest", "ACM_lkaHbaCmd")
 ALT_MSGS = ("WheelButtons_Fwd", "BSM_BlindSpotIndicator_Fwd")
 
 
-def fingerprint(angle=False, long_kit=False, gen2=False):
+def fingerprint(angle=False, long_kit=False, gen2=False, radar=False):
   fp = gen_empty_fingerprint()
   if not gen2:
     fp[0][0x321] = 7  # SCCM_WheelTouch
@@ -34,11 +34,13 @@ def fingerprint(angle=False, long_kit=False, gen2=False):
     fp[1][ANGLE_HARNESS_ADDR] = 8
   if long_kit:
     fp[1][LONG_HARNESS_ADDR] = 8
+  if radar:
+    fp[1][RADAR_TRACK_ADDR] = 8
   return fp
 
 
-def get_params(angle=False, long_kit=False, alpha_long=False, gen2=False, vin=R1S_VIN):
-  CP = CarInterface.get_params(CAR.RIVIAN_R1, fingerprint(angle, long_kit, gen2), [], alpha_long, False, False)
+def get_params(angle=False, long_kit=False, alpha_long=False, gen2=False, vin=R1S_VIN, radar=False):
+  CP = CarInterface.get_params(CAR.RIVIAN_R1, fingerprint(angle, long_kit, gen2, radar), [], alpha_long, False, False)
   CP.carVin = vin
   return CP
 

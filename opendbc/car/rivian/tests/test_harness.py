@@ -12,6 +12,7 @@ from opendbc.car.rivian.harness import HarnessControllerParams, R1T_WHEELBASE
 from opendbc.car.rivian.harness_carstate import BSM_TIMEOUT_NS, MAX_SET_SPEED, MIN_SET_SPEED, TOI_FAULT_FRAMES
 from opendbc.car.rivian.harness_controller import ACM_ENGAGE_TIMEOUT_FRAMES
 from opendbc.car.rivian.interface import CarInterface
+from opendbc.car.rivian.radar_interface import RadarInterface
 from opendbc.car.rivian.tests.harness_sim import DT_NS, R1S_VIN, R1T_VIN, Truck, fingerprint, get_params
 from opendbc.car.rivian.values import CAR, CarControllerParams, RivianFlags, RivianSafetyFlags
 from opendbc.car.vehicle_model import VehicleModel
@@ -81,7 +82,7 @@ class TestHarnessDetection(unittest.TestCase):
       self.assertEqual(CP.safetyConfigs[0].safetyParam, expected)
       self.assertEqual(CP.openpilotLongitudinalControl, alpha_long)
       self.assertTrue(CP.alphaLongitudinalAvailable)
-      self.assertFalse(CP.radarUnavailable)
+      self.assertTrue(CP.radarUnavailable)  # no radar tracks seen: leads from the camera alone
       self.assertAlmostEqual(CP.longitudinalActuatorDelay, 0.3)
       self.assertAlmostEqual(CP.stopAccel, -0.2)
       self.assertEqual(set(CI.can_parsers), {Bus.pt, Bus.adas, Bus.cam, Bus.main, Bus.alt})
@@ -100,6 +101,31 @@ class TestHarnessDetection(unittest.TestCase):
     self.assertAlmostEqual(CarInterface(get_params(vin=R1T_VIN)).CP.wheelbase, PLATFORM_WHEELBASE, places=5)
     # the limits the panda mirrors never see a VIN
     self.assertAlmostEqual(CarInterface.get_non_essential_params(CAR.RIVIAN_R1).wheelbase, PLATFORM_WHEELBASE, places=5)
+
+  def test_radar_only_when_its_tracks_are_seen(self):
+    # the upgrade forwards the radar: use it when it is there at startup
+    CP = get_params(angle=True, long_kit=True, alpha_long=True, radar=True)
+    self.assertFalse(CP.radarUnavailable)
+    RI = RadarInterface(CP)
+    self.assertIsNotNone(RI.rcp)
+    # radar tracks on bus 1 mean nothing without the upgrade, or without the angle harness: upstream
+    for kwargs in ({"angle": True}, {}, {"long_kit": True}):
+      CP = get_params(radar=True, **kwargs)
+      self.assertTrue(CP.radarUnavailable, kwargs)
+      self.assertIsNone(RadarInterface(CP).rcp)
+
+  def test_read_only_car_params(self):
+    """controlsd, plannerd and the rest build their own interface from the CarParams card published, which they
+    cannot write to. It has to build and run from that copy, with the values card gave it."""
+    for angle, long_kit, alpha_long, vin in ((False, False, False, R1T_VIN), (True, False, False, R1T_VIN), (True, True, True, R1T_VIN),
+                                             (True, True, True, R1S_VIN)):
+      published = CarInterface(get_params(angle, long_kit, alpha_long, vin=vin)).CP.as_reader()
+      CI = CarInterface(published)
+      self.assertAlmostEqual(CI.CP.wheelbase, 3.45 if (angle and vin == R1T_VIN) else 3.08, places=5)
+      CC = structs.CarControl().as_reader()
+      for frame in range(5):
+        CI.update([])
+        CI.apply(CC, frame * 10_000_000)
 
 
 class TestUpstreamPath(unittest.TestCase):
