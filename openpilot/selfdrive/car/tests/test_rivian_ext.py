@@ -325,6 +325,12 @@ class MadsDrive:
     self.CC = car.CarControl.new_message()
     self.enabled = self.active = False
     self.state = State.disabled
+    self.events = Events()
+    self.extra_events: tuple = ()   # what the rest of selfdrived adds
+    self.corrupted: list = []       # frames on the bus that fail their checks, for the next step only
+    self.refused: list = []         # what the panda refused in the last step
+    self.refused_total = 0
+    self.allow_refused = False      # a refused frame is a test failure unless the test expects it
 
   def step(self):
     truck, safety = self.truck, self.safety
@@ -333,6 +339,11 @@ class MadsDrive:
     safety.set_timer(frame * 10_000)
     for addr, dat, bus in msgs:
       assert safety.safety_rx_hook(libsafety_py.make_CANPacket(addr, bus, dat)), hex(addr)
+    for addr, dat, bus in self.corrupted:
+      assert not safety.safety_rx_hook(libsafety_py.make_CANPacket(addr, bus, dat)), hex(addr)
+    # card reads the same bus, and what the panda refused to send comes back to it on bus 192
+    msgs = msgs + self.corrupted + [(addr, dat, 192) for addr, dat, _ in self.refused]
+    self.corrupted = []
     CS = self.card.CI.update([(frame * 10_000_000, msgs)])
     self.card.rivian.update_state(CS)
 
@@ -345,15 +356,19 @@ class MadsDrive:
         events.add(EventName.pedalPressed)
     else:
       events.add(EventName.canError)
+    for e in self.extra_events:
+      events.add(e)
     selfdrived_ext.filter_events(self.truck.CP, events)
+    self.events = events
     self.enabled, self.active = self.stock.update(events)
     self.active = self.mads.update(CS, events, self.stock, self.enabled, self.active)
     self.state = self.mads.state(self.stock.state)
     self.CS_prev = CS
 
-    # pandad's heartbeat at 10 Hz, the panda's own check of it at 1 Hz
+    # pandad's two heartbeats at 10 Hz (pandad.cc), the panda's own check of them at 1 Hz
     if frame % 10 == 0:
-      safety.safety_heartbeat(self.enabled or self.state != State.disabled)
+      safety.safety_heartbeat(self.enabled)
+      safety.safety_heartbeat_lateral(self.enabled or self.state != State.disabled)
     if frame % 100 == 0:
       safety.safety_heartbeat_check()
 
@@ -362,11 +377,14 @@ class MadsDrive:
     self.CC.enabled = self.enabled
     self.CC.latActive = self.active and not CS.steerFaultTemporary and not CS.steerFaultPermanent
     self.CC.actuators.curvature = 0.001
+    self.CC.cruiseControl.cancel = CS.cruiseState.enabled and not self.enabled
 
     self.card.rivian.update_controls(onroad_events())
     _, can_sends = self.card.CI.apply(self.CC.as_reader(), frame * 10_000_000)
-    for addr, dat, bus in can_sends:
-      assert safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)), f"frame {frame}: {hex(addr)} refused"
+    self.refused = [(addr, bytes(dat), bus) for addr, dat, bus in can_sends
+                    if not safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat))]
+    self.refused_total += len(self.refused)
+    assert self.allow_refused or not self.refused, f"frame {frame}: {[hex(a) for a, _, _ in self.refused]} refused"
     truck.sent = [(a, bytes(d), b) for a, d, b in can_sends]
     steer = truck.sent_values("ACM_SteeringControl")
     if steer["ACM_EacEnabled"]:
@@ -429,15 +447,163 @@ class TestMadsEndToEnd(OpenpilotTestCase):
     d.run(300, steering=True)
     assert d.enabled
 
-  def test_a_stalk_push_openpilot_does_not_take_up_lapses(self):
-    # a gear selection at a stop: the panda sees the stalk go up, openpilot does not turn steering on
+  def test_gear_selection_asks_for_nothing_anywhere(self):
+    # the stalk pushed up at a stop, creeping, in reverse, or while shifting: neither the panda nor openpilot
+    # takes it for a request to steer, and holding it into Drive and up to speed does not make it one
+    for speed, gear, gear_request in ((0.0, 4, 4), (1.0, 4, 4), (0.0, 2, 2), (3.0, 2, 2), (10.0, 4, 2), (0.0, 1, 4)):
+      d = MadsDrive()
+      d.truck.speed, d.truck.gear, d.truck.gear_request = speed, gear, gear_request
+      d.run(100)
+      d.truck.stalk = 1
+      d.run(20, steering=False)
+      assert not d.safety.get_controls_allowed_lateral(), (speed, gear, gear_request)
+      assert not d.mads.armed
+      d.truck.gear = d.truck.gear_request = 4
+      d.truck.speed = 15.0
+      d.run(300, steering=False)
+      assert not d.safety.get_controls_allowed_lateral(), (speed, gear, gear_request)
+      assert not d.mads.armed and d.state == State.disabled
+      # let go and pushed again, under way in Drive: now it is
+      d.truck.stalk = 0
+      d.run(5)
+      d.stalk_up()
+      d.run(300, steering=True)
+
+  def test_a_permission_openpilot_does_not_take_up_lapses(self):
+    # openpilot refuses to turn steering on (here: a door is open), the panda granted it
     d = MadsDrive()
-    d.truck.speed = 0.0
     d.run(100)
+    d.extra_events = (EventName.doorOpen,)
+    d.run(20)
     d.stalk_up()
     assert d.safety.get_controls_allowed_lateral()
     assert not d.mads.armed
     d.run(400, steering=False)
+    assert not d.safety.get_controls_allowed_lateral()
+
+  def _steering_only(self, **kwargs):
+    d = MadsDrive(**kwargs)
+    d.run(100)
+    d.stalk_up()
+    d.run(300, steering=True)
+    assert d.active and not d.enabled
+    return d
+
+  def _assert_taken_over(self, d, refused_cycles):
+    """Steering has ended with the takeover alert, the panda refused frames for at most that many control
+    cycles, and nothing but a new push of the stalk brings steering back."""
+    assert not d.active and not d.mads.armed and d.state == State.disabled
+    assert EventName.controlsMismatch in d.events.events
+    alerts = d.events.create_alerts(d.stock.current_alert_types, [d.truck.CP, d.CS_prev, None, False, 0, None])
+    assert "TAKE CONTROL IMMEDIATELY" in [a.alert_text_1 for a in alerts]
+    assert not d.safety.get_controls_allowed_lateral()
+    # one cycle is the angle request and the status that unlocks it
+    assert d.refused_total <= 2 * refused_cycles, d.refused_total
+    d.allow_refused = False
+    d.run(600, steering=False)
+    assert d.state == State.disabled and not d.safety.get_controls_allowed_lateral()
+    d.stalk_up()
+    d.run(300, steering=True)
+    assert d.active and not d.enabled
+
+  def test_transient_invalid_rx(self):
+    # one corrupted frame of a message the panda checks. The panda ends steering; card's parser only drops the
+    # frame. The panda's refusal of the next steering frame is what tells openpilot.
+    d = self._steering_only()
+    truck = d.truck
+    addr, dat, bus = truck._msg("pt", "ESP_Status", 0, {"ESP_Vehicle_Speed": truck.speed * 3.6, "ESP_Vehicle_Speed_Q": 1})
+    d.corrupted = [(addr, bytes([dat[0] ^ 0xFF]) + bytes(dat[1:]), bus)]
+    d.allow_refused = True
+    d.step()
+    assert not d.safety.get_controls_allowed_lateral()
+    assert d.refused
+    assert not d.step()
+    self._assert_taken_over(d, refused_cycles=1)
+
+  def test_speed_disagreement(self):
+    # card sees this on the bus itself and stops asking on the same frame the panda ends steering
+    d = self._steering_only()
+    d.truck.speed_vdm = d.truck.speed + 3.0
+    assert not d.step()
+    d.truck.speed_vdm = None
+    self._assert_taken_over(d, refused_cycles=0)
+
+  def test_permission_lost_in_the_panda(self):
+    # nothing on the bus says so: the panda restarted in the same mode, or its own watchdog fired
+    d = self._steering_only()
+    d.safety.set_controls_allowed_lateral(False)
+    d.allow_refused = True
+    d.step()
+    assert d.refused
+    assert not d.step()
+    self._assert_taken_over(d, refused_cycles=1)
+
+  def test_permission_lost_with_acc_on(self):
+    # With ACC on the panda allows steering on ACC's account, so nothing is refused and nothing shows. When ACC
+    # goes off, steering does not stay: one refused cycle, then the takeover alert.
+    d = MadsDrive()
+    d.run(100)
+    d.truck.acc = True
+    d.run(300, steering=True)
+    d.safety.set_controls_allowed_lateral(False)
+    d.run(300, steering=True)
+    assert d.enabled
+    d.truck.acc = False
+    d.allow_refused = True
+    d.step()
+    assert d.refused
+    assert not d.step()
+    self._assert_taken_over(d, refused_cycles=1)
+
+  def test_speed_disagreement_with_acc_on(self):
+    # the panda ends ACC's permission as well, upstream's way; steering does not outlive ACC afterwards
+    d = MadsDrive()
+    d.run(100)
+    d.truck.acc = True
+    d.run(300, steering=True)
+    d.truck.speed_vdm = d.truck.speed + 3.0
+    d.allow_refused = True
+    d.run(2)
+    assert not d.mads.armed
+    d.truck.speed_vdm = None
+    d.truck.acc = False
+    d.run(5)
+    d.allow_refused = False
+    d.run(300, steering=False)
+    assert d.state == State.disabled
+
+  def test_acc_that_openpilot_did_not_engage_and_cannot_cancel(self):
+    # Steering only. The ACM goes into ACC, openpilot refuses to engage and asks the ACM to cancel, and the
+    # ACM stays in ACC. The panda allowed longitudinal on the ACM entering ACC; its watchdog (upstream's) has
+    # to take that back, with steering armed all the while.
+    for kwargs in ({}, {"long_kit": True, "alpha_long": True}):
+      d = self._steering_only(**kwargs)
+      d.extra_events = (EventName.wrongCruiseMode,)
+      d.truck.acc = True
+      d.step()
+      assert d.safety.get_controls_allowed()
+      cancels = 0
+      for _ in range(1500):
+        assert d.step()
+        assert not d.enabled and d.active
+        cancels += d.truck.sent_values("VDM_AdasSts", 2)["VDM_UserAdasRequest"] == 1
+        request = d.truck.sent_values("ACM_longitudinalRequest")
+        if request is not None:
+          assert (request["ACM_AccelerationRequest"], request["ACM_longInterfaceEnable"]) == (0, 0)
+        if d.truck.frame % 100 == 99 and d.truck.frame > 800:
+          assert not d.safety.get_controls_allowed(), d.truck.frame
+      assert cancels > 0
+      assert d.truck.acc
+      assert not d.safety.get_controls_allowed()
+      assert d.safety.get_controls_allowed_lateral()
+
+  def test_openpilot_stops_reporting_steering(self):
+    # selfdrived gone: pandad reports neither heartbeat as engaged (pandad.cc), and the panda ends steering
+    d = self._steering_only()
+    for _ in range(4):
+      d.safety.safety_heartbeat(False)
+      d.safety.safety_heartbeat_lateral(False)
+      d.safety.safety_heartbeat_check()
     assert not d.safety.get_controls_allowed_lateral()
 
   def test_reverse_suspends_and_drive_resumes(self):

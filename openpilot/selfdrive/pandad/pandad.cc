@@ -249,14 +249,14 @@ void send_peripheral_state(Panda *panda, PubMaster *pm) {
   pm->send("peripheralState", msg);
 }
 
-void process_panda_state(Panda *panda, PubMaster *pm, bool engaged, bool is_onroad, bool spoofing_started) {
+void process_panda_state(Panda *panda, PubMaster *pm, bool engaged, bool engaged_lateral, bool is_onroad, bool spoofing_started) {
   auto ignition_opt = send_panda_states(pm, panda, is_onroad, spoofing_started);
   if (!ignition_opt) {
     LOGE("Failed to get ignition_opt");
     return;
   }
 
-  panda->send_heartbeat(engaged);
+  panda->send_heartbeat(engaged, engaged_lateral);
 }
 
 void process_peripheral_state(Panda *panda, PubMaster *pm, bool no_fan_control, bool is_onroad) {
@@ -353,6 +353,7 @@ void pandad_run(Panda *panda) {
   PubMaster pm({"can", "pandaStates", "peripheralState"});
   PandaSafety panda_safety(panda);
   bool engaged = false;
+  bool engaged_lateral = false;
   bool is_onroad = false;
 
   // Main loop: receive CAN first, then process lower priority panda and peripheral state.
@@ -367,15 +368,17 @@ void pandad_run(Panda *panda) {
     // Process panda state at 10 Hz
     if (rk.frame() % 10 == 0) {
       sm.update(0);
-      // RivPilot: steering without ACC (selfdrived/mads_ext.py) is engaged too. Upstream, state is something other
-      // than disabled exactly when enabled is set, so this is the same test for every other car.
+      engaged = sm.allAliveAndValid({"selfdriveState"}) && sm["selfdriveState"].getSelfdriveState().getEnabled();
+      // RivPilot: steering without ACC (selfdrived/mads_ext.py) has a heartbeat of its own, so that `engaged` and
+      // the panda's check of it against the car's cruise state stay exactly upstream's. Upstream, state is
+      // something other than disabled exactly when enabled is set.
       const auto ss = sm["selfdriveState"].getSelfdriveState();
-      engaged = sm.allAliveAndValid({"selfdriveState"}) &&
-                (ss.getEnabled() || ss.getState() != cereal::SelfdriveState::OpenpilotState::DISABLED);
+      engaged_lateral = sm.allAliveAndValid({"selfdriveState"}) &&
+                        (ss.getEnabled() || ss.getState() != cereal::SelfdriveState::OpenpilotState::DISABLED);
       if (sm.updated("deviceState")) {
         is_onroad = sm["deviceState"].getDeviceState().getStarted();
       }
-      process_panda_state(panda, &pm, engaged, is_onroad, spoofing_started);
+      process_panda_state(panda, &pm, engaged, engaged_lateral, is_onroad, spoofing_started);
       panda_safety.configureSafetyMode(is_onroad);
     }
 
@@ -399,7 +402,7 @@ void pandad_run(Panda *panda) {
   }
 
   // Close relay on exit to prevent a fault
-  if (is_onroad && !engaged) {
+  if (is_onroad && !engaged && !engaged_lateral) {
     panda->set_safety_model(cereal::CarParams::SafetyModel::NO_OUTPUT);
   }
 

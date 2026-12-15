@@ -28,6 +28,14 @@ class UIStatus(Enum):
   DISENGAGED = "disengaged"
   ENGAGED = "engaged"
   OVERRIDE = "override"
+  # RivPilot: steering without the car's cruise control (selfdrived/mads_ext.py). Never set by upstream, where
+  # active is never set without enabled.
+  STEERING_ONLY = "steering_only"
+
+
+# What stands for UIStatus.STEERING_ONLY wherever UIStatus.ENGAGED is green: (r, g, b)
+STEERING_ONLY_RGB = (0x00, 0xC8, 0xFF)
+STEERING_ONLY_BORDER_RGB = (0x0A, 0x78, 0xB4)
 
 
 class ChestnutState(Enum):
@@ -203,8 +211,8 @@ class UIState:
       if state in (log.SelfdriveState.OpenpilotState.preEnabled, log.SelfdriveState.OpenpilotState.overriding):
         self.status = UIStatus.OVERRIDE
       else:
-        # RivPilot: steering without ACC shows as engaged. Upstream, active is never set without enabled
-        self.status = UIStatus.ENGAGED if (ss.enabled or ss.active) else UIStatus.DISENGAGED
+        # RivPilot: steering without ACC has a status of its own. Upstream, active is never set without enabled
+        self.status = UIStatus.ENGAGED if ss.enabled else UIStatus.STEERING_ONLY if ss.active else UIStatus.DISENGAGED
 
     # Check for engagement state changes
     if self.engaged != self._engaged_prev:
