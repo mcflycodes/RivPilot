@@ -145,11 +145,12 @@ int main() {
   }
 
   {
-    // VDM_AdasSts relay on bus 2, three consecutive recorded frames (VDM counters 4, 5, 6 with an
-    // unchanged payload): the fill after counter 4 must be exactly the frame the VDM sent next
-    const uint8_t v4[8] = {0x38, 0x04, 0x10, 0x01, 0x03, 0xfe, 0x04, 0x08};
-    const uint8_t v5[8] = {0x65, 0x05, 0x10, 0x01, 0x03, 0xfe, 0x04, 0x08};
-    const uint8_t v6[8] = {0x82, 0x06, 0x10, 0x01, 0x03, 0xfe, 0x04, 0x08};
+    // VDM_AdasSts relay on bus 2, three consecutive frames (counters 4, 5, 6) with an unchanged payload: the
+    // fill after counter 4 must be exactly the frame that follows it. Made-up payload; the checksums were
+    // computed separately with the CRC the car port uses for this message.
+    const uint8_t v4[8] = {0x99, 0x04, 0x12, 0x34, 0x56, 0x78, 0x9a, 0x00};
+    const uint8_t v5[8] = {0xc4, 0x05, 0x12, 0x34, 0x56, 0x78, 0x9a, 0x00};
+    const uint8_t v6[8] = {0x23, 0x06, 0x12, 0x34, 0x56, 0x78, 0x9a, 0x00};
     assert(KA::checksum(v4, 8, 0xD1) == v4[0] && KA::checksum(v6, 8, 0xD1) == v6[0]);
 
     KA ka;
