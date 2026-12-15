@@ -316,8 +316,11 @@ Details:
   `HELD`) until the next sign, a map limit, a driver release or disengagement. Each such lapse
   shows the "Speed limit data lost, holding …" message once, on screen only, with no chime
   whatever the loss-chime setting is (the planner sends the pending event while a target is
-  held, and `events.py` shows the holding text for it). A camera fault while the camera's limit
-  is in use, and a lost map limit, give the usual one-time data-loss notification with its chime.
+  held, and `events.py` shows the holding text for it). A lost map limit gives the usual
+  one-time data-loss notification with its chime, and so does a camera loss with any camera
+  fault in it: once a fault is seen (a fault frame, a changed fault count, a restarted camera
+  producer), the loss is the chiming kind until a camera reading has stood for two seconds
+  without one.
 - **Maximum.** A reading above 75 mph is rejected. A reading that is a whole multiple of 5 km/h
   (a km/h instrument cluster) is judged against 130 km/h instead. The check is made in m/s on
   the reading itself; the display-unit setting and the offline-map download region play no part,
@@ -326,16 +329,20 @@ Details:
   not used by camera priority and the map limit stays.
 - **Missed signs.** A reading can outlive its zone when the camera misses the next sign. A
   lower map limit that is ahead, or that began after the reading did, therefore wins. A reading
-  taken inside the lower map zone is newer than the map's change and wins again. An interrupted
-  reading is no newer than it was: the same value returning after a camera fault, a restarted
-  camera producer or a lapse of under 2 s keeps its original age, and a reading first seen
-  after a fault is dated from before the fault.
+  taken inside the lower map zone is newer than the map's change and wins again. A value keeps
+  the time it was first read until the camera has shown nothing for an uninterrupted 2 s: a
+  fault, a restarted camera producer, a short lapse, a rejected value or another reading in
+  between does not make it newer. A value first read after a fault is dated from before the
+  fault.
 - **Large drops.** School-zone "when flashing" plates, ramp advisories and truck plates can be
   read as plain limits. A reading 15 mph or more below the limit in force changes nothing the
   first time; a repeat on a separate sign applies it. The limit in force is the one Assist has
   qualified and applied, or is holding after a loss: the camera's own earlier reading once it
   has passed its two-second hold, otherwise the map's. A reading that was shown for less than
-  the hold never counts as a step. The check is repeated on every frame of a reading. Steps of less than 15 mph apply on one reading, so a
+  the hold never counts as a step, and a map limit that briefly agreed with the reading without
+  being applied confirms nothing. The two readings must be separated by at least two seconds
+  of sound camera messages; a camera fault between them means the second one does not count.
+  The check is repeated on every frame of a reading. Steps of less than 15 mph apply on one reading, so a
   posted 65, 55, 45 sequence is followed sign by sign. The cost: a real drop of 15 mph or more
   that is posted once, including a work-zone limit, is not followed until a second sign or the
   map shows it. The driver must slow for it, as before camera priority.
@@ -346,8 +353,23 @@ Details:
   and no fault since the previous planner frame. Any failure inside the camera-priority code is
   logged and the map is used.
 
+The arbiter is a small state machine with five written invariants (the module docstring has
+the state behind each):
+
+- **I1.** A reading 15 mph or more below the applied or retained limit is used only after an
+  earlier reading of the same value that ended at least 2 s before it began, with no camera
+  fault between them.
+- **I2.** A reading is never used over a lower map limit that changed after the reading's value
+  was first read; that time is renewed only by an uninterrupted 2 s of no reading.
+- **I3.** A rejected (implausible) value is never used and never changes any of that state.
+- **I4.** A camera loss with any fault in it is never the quiet kind.
+- **I5.** The arbiter only names a source: every answer still needs the 2 s qualification, and
+  the target stays under the set speed and the vehicle ceiling.
+
 Tests: `tools/rivpilot/tests/test_sla_camera_priority.py` (synthetic schedules through the real
-resolver, qualification, Assist state machine and planner). Evidence so far is unit tests and
+resolver, qualification, Assist state machine and planner) and
+`tools/rivpilot/tests/test_sla_camera_priority_invariants.py` (the invariants asserted on every
+frame of seeded random schedules, and named regressions). Evidence so far is unit tests and
 an offline replay of recorded drives against a public posted-limit inventory. Camera priority
 has **not** been driven. Known limits: the camera reads truck, advisory, school and work-zone
 plates as limits; a static inventory cannot grade temporary limits; drops of less than 15 mph are

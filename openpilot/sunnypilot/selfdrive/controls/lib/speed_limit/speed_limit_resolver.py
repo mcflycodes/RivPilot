@@ -117,10 +117,10 @@ class SpeedLimitResolver:
   @property
   def quiet_loss(self) -> bool:
     """Losing the camera's limit to its natural lapse (a reading goes to "none" about 20 s after every sign) is shown
-    once without a chime. False when the reading ended on a fault or the camera is faulted now: that is data loss."""
+    once without a chime. False once any camera fault has been seen since the camera's answer last stood for the
+    qualification time without one (camera_priority.py, invariant I4): that loss is data loss."""
     arbiter = getattr(self, "camera_priority", None)
-    return (bool(getattr(self, "camera_priority_active", False)) and arbiter is not None and not arbiter.camera_fault
-            and arbiter.ended_sound)
+    return bool(getattr(self, "camera_priority_active", False)) and arbiter is not None and not arbiter.fault_in_episode
 
   def update_params(self):
     if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
@@ -244,8 +244,7 @@ class SpeedLimitResolver:
                                      float(getattr(self, "applied_limit", 0.)))
     except Exception as error:
       arbiter.reset()
-      arbiter.camera_fault = True
-      arbiter.unknown_age = True  # whatever the camera shows next may be an old reading
+      arbiter.distrust()
       log_exception(self, "Camera priority failed closed", error)
       return source
     if choice != camera_priority.CAMERA:
