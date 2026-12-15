@@ -20,6 +20,7 @@ from opendbc.car.car_helpers import get_car, interfaces
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
+from openpilot.selfdrive.car.rivian_ext import RivianHarness
 
 REPLAY = "REPLAY" in os.environ
 
@@ -152,6 +153,9 @@ class Car:
 
     self.v_cruise_helper = VCruiseHelper(self.CP)
 
+    # RivPilot: None unless this is a Rivian on the xnor angle harness
+    self.rivian = RivianHarness.create(self.CI, self.params)
+
     self.is_metric = self.params.get_bool("IsMetric")
     self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
 
@@ -166,6 +170,8 @@ class Car:
 
     # Update carState from CAN
     CS = self.CI.update(can_list)
+    if self.rivian is not None:
+      self.rivian.update_state(CS)
 
     # Update radar tracks from CAN
     RD: structs.RadarDataT | None = self.RI.update(can_list)
@@ -236,6 +242,8 @@ class Car:
     if self.sm.all_alive(['carControl']):
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
+      if self.rivian is not None:
+        self.rivian.update_controls(self.sm['onroadEvents'])
       self.last_actuators_output, can_sends = self.CI.apply(CC, now_nanos)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
@@ -258,6 +266,8 @@ class Car:
     while not evt.is_set():
       self.is_metric = self.params.get_bool("IsMetric")
       self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
+      if self.rivian is not None:
+        self.rivian.read_params()
       time.sleep(0.1)
 
   def card_thread(self):
