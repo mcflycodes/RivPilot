@@ -15,6 +15,13 @@ HIST_FRAMES = 30            # reference is at most one 250 ms interval (26 frame
 REF_AGE_FRAMES = 28         # how far before a blip the stale reference can have been taken, plus margin
 HIST_MAX = HIST_FRAMES + 2 * REF_AGE_FRAMES
 
+# After the panda refuses a torque frame, the next request is this small, toward the side the driver is turning
+# the wheel. With its memory zeroed by the refusal the panda takes that whatever the driver torque limit says
+# (lateral.h, driver_limit_check), unless it has no permission to steer at all. So a refusal of this one is not
+# the torque limiter's business: the permission is gone (harness_carstate.py, lateral_permission_lost).
+TORQUE_PROBE = 1
+TORQUE_PROBE_FRAMES = 20     # how long after it a refused frame of that size is taken for the probe
+
 
 class TorqueRtLimiter:
   def __init__(self):

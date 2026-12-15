@@ -96,6 +96,7 @@ class HarnessController:
     apply_torque = self.erc.torque_cmd
     # the EPAS is ignoring our torque and releasing the request has not brought it back: carstate reports it next frame
     HS.toi_dropout_warn = self.erc.toi_dropout_warn
+    HS.torque_probe_sent = self.erc.torque_probe_frames > 0
 
     # torque is 0 and the torque request low unless the torque channel is in use, and during a release blip
     # the cluster's lane symbol also shows while steering without ACC

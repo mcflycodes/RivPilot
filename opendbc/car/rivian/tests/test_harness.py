@@ -8,6 +8,7 @@ from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.rivian import acc_fault_recorder
 from opendbc.car.rivian.ext_controller import EAC_RECOVER_FRAMES, MIN_TORQUE_FRAMES, TOI_BLIP_FRAMES, TOI_MAX_ANGLE_FRAMES
+from opendbc.car.rivian.torque_rt import TORQUE_PROBE
 from opendbc.car.rivian.harness import MADS_DISENGAGE, MADS_PAUSE, MADS_REMAIN_ACTIVE, HarnessControllerParams, R1T_WHEELBASE, apply_mads
 from opendbc.car.rivian.harness_carstate import BSM_TIMEOUT_NS, MAX_SET_SPEED, MIN_SET_SPEED, TOI_FAULT_FRAMES, WHEEL_BUTTONS_TIMEOUT_NS
 from opendbc.car.rivian.harness_controller import ACM_ENGAGE_TIMEOUT_FRAMES
@@ -712,13 +713,94 @@ class TestMads(unittest.TestCase):
     truck.step(lat_active=True, enabled=False, curvature=0.001, extra_rx=[refused])
     self.assertEqual(len(self._lost(truck)), 1)
     self.assertEqual(self._steering(truck), (0, 0))
-    # with ACC on a refused torque frame is the torque limiter's business, as in the baseline
+    # with ACC on one refused torque frame is the torque limiter's business first, as in the baseline
     truck = Truck(mads=MADS_REMAIN_ACTIVE)
     truck.engage_acc()
     truck.run(20, lat_active=True, curvature=0.001)
     truck.step(lat_active=True, curvature=0.001, extra_rx=[refused])
     self.assertFalse(self._lost(truck))
     self.assertTrue(truck.CS.lateral_grant.granted)
+
+  def _torque_fallback_with_acc(self, **kwargs):
+    """ACC on, the EPAS never takes the angle: steering on the torque channel, with a torque well off zero."""
+    truck = Truck(mads=MADS_REMAIN_ACTIVE, **kwargs)
+    truck.epas_follows = False
+    truck.eac_status = 0
+    truck.engage_acc()
+    truck.run(150, lat_active=True, long_active=True, torque=0.5, accel=0.3)
+    self.assertTrue(truck.CC.erc.torque_active)
+    # neither of the frames whose refusal shows a loss on the angle channel asks for anything
+    self.assertEqual(self._steering(truck), (0, 1))
+    torque = truck.sent_values("ACM_lkaHbaCmd")
+    self.assertGreater(torque["ACM_lkaStrToqReq"], 50)
+    self.assertEqual(torque["ACM_lkaActToi"], 1)
+    return truck
+
+  def test_permissions_lost_on_torque_with_acc_on(self):
+    # Both permissions go inside the panda and nothing on the bus says so. The first refused torque frame could be
+    # the torque limiter's; the probe that follows it is refused too, and that could not. Bound: the panda
+    # refuses in 2 control cycles, then nothing more is asked of it while the ACM stays in ACC for 6 s.
+    for kwargs in (dict(), dict(long_kit=True, alpha_long=True)):
+      truck = self._torque_fallback_with_acc(**kwargs)
+      truck.safety.set_controls_allowed(False)
+      truck.safety.set_controls_allowed_lateral(False)
+      refused_cycles = 0
+      lost = 0
+      for _ in range(10):
+        truck.step(lat_active=True, long_active=True, torque=0.5, accel=0.3, allow_refused=True)
+        refused_cycles += bool(truck.refused)
+        lost += len(self._lost(truck))
+        if truck.CS.lateral_grant.blocked:
+          break
+      self.assertEqual(lost, 1)
+      self.assertTrue(truck.CS.lateral_grant.blocked)
+      self.assertFalse(truck.refused)
+      self.assertEqual(refused_cycles, 2)
+      for _ in range(600):
+        # Truck.step raises on a refused frame
+        truck.step(lat_active=True, long_active=True, torque=0.5, accel=0.3)
+        self.assertTrue(truck.acc)
+        self.assertFalse(self._lost(truck))
+        self.assertEqual(self._steering(truck), (0, 1))
+        torque = truck.sent_values("ACM_lkaHbaCmd")
+        self.assertEqual((torque["ACM_lkaStrToqReq"], torque["ACM_lkaActToi"]), (0, 0))
+        request = truck.sent_values("ACM_longitudinalRequest")
+        if request is not None:
+          self.assertEqual(request["ACM_AccelerationRequest"], 0)
+
+  def test_torque_limiter_recovery_with_acc_on_is_not_a_loss(self):
+    # The panda refuses a torque frame for its own limits, with its permissions in place: its memory is zeroed
+    # (here from outside, as after a real-time limit refusal). One refused cycle, the probe goes through, the
+    # ramp starts again, and nothing is reported. Over and over, with the driver turning the wheel either way.
+    for driver_torque, torque in ((0.0, 0.5), (0.0, -0.5), (6.0, 0.5), (-6.0, -0.5)):
+      truck = self._torque_fallback_with_acc()
+      truck.driver_torque = driver_torque
+      controls = dict(lat_active=True, long_active=True, torque=torque, accel=0.3)
+      truck.run(150, **controls)
+      for _ in range(8):
+        truck.safety.set_desired_torque_last(0)
+        truck.safety.set_rt_torque_last(0)
+        truck.step(allow_refused=True, **controls)
+        self.assertEqual(truck.refused, [(0x120, 0)])
+        truck.step(**controls)
+        probe = truck.sent_values("ACM_lkaHbaCmd")
+        self.assertEqual((probe["ACM_lkaStrToqReq"], probe["ACM_lkaActToi"]), (-TORQUE_PROBE if driver_torque < 0 else TORQUE_PROBE, 1))
+        for _ in range(80):
+          truck.step(**controls)
+          self.assertFalse(self._lost(truck))
+        self.assertFalse(truck.CS.lateral_grant.blocked)
+        self.assertTrue(truck.CS.lateral_grant.granted)
+        self.assertTrue(truck.CC.erc.torque_active)
+        self.assertGreater(abs(truck.sent_values("ACM_lkaHbaCmd")["ACM_lkaStrToqReq"]), 50)
+
+  def test_a_refused_frame_the_size_of_the_probe_long_after_it_is_not_a_loss(self):
+    truck = self._torque_fallback_with_acc()
+    refused = truck.packers["pt"].make_can_msg("ACM_lkaHbaCmd", 192, {"ACM_lkaStrToqReq": TORQUE_PROBE, "ACM_lkaActToi": 1})
+    truck.step(lat_active=True, long_active=True, torque=0.5, accel=0.3, extra_rx=[refused])
+    self.assertFalse(self._lost(truck))
+    # that refusal sends a probe; the same echo while it is recent is a loss
+    truck.step(lat_active=True, long_active=True, torque=0.5, accel=0.3, extra_rx=[refused])
+    self.assertEqual(len(self._lost(truck)), 1)
 
   def test_speed_sources_disagree(self):
     # the car port sees this itself and has stopped asking by the time the panda ends steering: no frame refused

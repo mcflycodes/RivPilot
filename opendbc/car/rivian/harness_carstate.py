@@ -7,7 +7,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.rivian.acc_fault_recorder import AccFaultRecorder
 from opendbc.car.rivian.mads import LateralGrant
 from opendbc.car.rivian.stalk import ACC_MIN_ENGAGE_SPEED, StalkRequestFilter
-from opendbc.car.rivian.torque_rt import refused_torque_parser
+from opendbc.car.rivian.torque_rt import TORQUE_PROBE, refused_torque_parser
 from opendbc.car.rivian.values import DBC, RivianFlags
 
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -51,6 +51,7 @@ class HarnessCarState:
     self.toi_fault = False
     # the panda refused a torque frame this update (its echo comes back on bus 192)
     self.torque_tx_refused = False
+    self.torque_probe_sent = False  # set by the controller: its probe after a refused torque frame went out lately
     # EPAS taking torque (ToiActive); the controller releases the torque request when it stops without a ToiFlt
     self.toi_active = False
     # set by the controller: the EPAS has been ignoring our torque and releasing the request did not bring it back
@@ -137,12 +138,19 @@ class HarnessCarState:
                any(v == 2 for v in cp_refused.vl_all["ACM_Status"]["ACM_FeatureStatus"]))
     # it refused torque requests while steering on that permission alone
     torque_refused = self.torque_tx_refused and not ret.cruiseState.enabled
+    # With ACC on a refused torque frame is the torque limiter's business first: the controller starts again
+    # from a request so small that the panda takes it whatever its limits say (ext_controller.py, TORQUE_PROBE).
+    # It refused that one too: it has no permission to steer.
+    refused_torque = cp_refused.vl_all["ACM_lkaHbaCmd"]
+    probe_refused = self.torque_probe_sent and any(
+      abs(torque) == TORQUE_PROBE and active != 0
+      for torque, active in zip(refused_torque["ACM_lkaStrToqReq"], refused_torque["ACM_lkaActToi"], strict=True))
     # the two speed sources the angle limits go by disagree
     vdm_speed = cp.vl["VDM_PropStatus"]["VDM_VehicleSpeed"] * CV.KPH_TO_MS
     speed_mismatch = abs(vdm_speed - ret.vEgoRaw) > SPEED_MISMATCH
     # a checked message is missing or invalid. Not before the bus has been valid once: at start it is not yet
     self._bus_was_valid = self._bus_was_valid or cp.can_valid
-    return refused or torque_refused or speed_mismatch or (self._bus_was_valid and not cp.can_valid)
+    return refused or torque_refused or probe_refused or speed_mismatch or (self._bus_was_valid and not cp.can_valid)
 
   def update_steering(self, ret: structs.CarState, cp) -> None:
     self.hands_on_level = int(cp.vl["EPAS_SystemStatus"]["EPAS_HandsOnLevel"])

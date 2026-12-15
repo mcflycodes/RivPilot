@@ -5,7 +5,7 @@ import numpy as np
 from opendbc.car import rate_limit
 from opendbc.car.lateral import apply_driver_steer_torque_limits, common_fault_avoidance, get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.rivian.harness import HarnessControllerParams as CCP
-from opendbc.car.rivian.torque_rt import TorqueRtLimiter
+from opendbc.car.rivian.torque_rt import TORQUE_PROBE, TORQUE_PROBE_FRAMES, TorqueRtLimiter
 from opendbc.car.rivian.values import RivianFlags
 from opendbc.car.vehicle_model import VehicleModel
 
@@ -156,6 +156,7 @@ class ExternalController:
     self.toi_act_cmd = False     # sent into ACM_lkaActToi, low for 2 frames during a blip
     self.rt_limiter = TorqueRtLimiter()  # keeps requests inside the panda's real-time check
     self.torque_refused = False  # the panda refused a torque frame: it has zeroed its torque memory
+    self.torque_probe_frames = 0  # a probe went out this many frames ago or less (counts down)
     # releasing the torque request to clear a latched EPAS ToiFlt
     self.toi_fault_frames = 0
     self.frames_since_refusal = TOI_CLEAR_QUIET_FRAMES
@@ -346,6 +347,7 @@ class ExternalController:
       self.toi_angle_limit_counter = 0
       self.rt_limiter.reset()
       self.torque_refused = False
+      self.torque_probe_frames = max(self.torque_probe_frames - 1, 0)
       self.toi_fault_frames = 0
       self.toi_clear_frames = 0
       self.toi_clear_cooldown = 0
@@ -354,6 +356,8 @@ class ExternalController:
       self._count_down_toi_dropout_warn()
       return
 
+    probe = self.torque_refused
+    self.torque_probe_frames = max(self.torque_probe_frames - 1, 0)
     if self.torque_refused:
       self.apply_torque_last = 0
       self.rt_limiter.refused()
@@ -372,6 +376,8 @@ class ExternalController:
       cap = int(round(steer_max * HIGH_ANGLE_CAP_FRAC))
       apply_torque = max(-cap, min(cap, apply_torque))
     apply_torque = self.rt_limiter.limit(apply_torque)
+    if probe:
+      apply_torque = TORQUE_PROBE if CS.out.steeringTorque >= 0 else -TORQUE_PROBE
 
     # blip the torque request when held at high angle so the EPAS does not latch ToiFlt.
     # apply_torque_last is FROZEN through the blip so torque resumes at the pre-blip value
@@ -387,6 +393,8 @@ class ExternalController:
       self.apply_torque_last = apply_torque
       self.torque_cmd = apply_torque
       self.rt_limiter.sent(apply_torque)
+      if probe:
+        self.torque_probe_frames = TORQUE_PROBE_FRAMES
     else:
       self.torque_cmd = 0
       self.rt_limiter.blip()
