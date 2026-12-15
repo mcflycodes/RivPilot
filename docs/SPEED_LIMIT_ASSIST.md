@@ -16,9 +16,11 @@ configuration. Build 4 treats the driver's selected cruise speed as a ceiling:
 
 The +/− buttons and Resume change the ceiling without disabling Assist. To drive
 above a freshly qualified limit plus offset, disable Assist or use the accelerator. A target is not
-a guarantee of actual vehicle speed. Build 6 adds an opt-in exception to the
-selection ceiling, [sign-confirmed raise](#build-6-sign-confirmed-raise-opt-in),
-which is off unless you turn it on.
+a guarantee of actual vehicle speed. From Build 11, the [set speed ceiling](#set-speed-ceiling)
+setting decides whether Assist may exceed the selection: Always (the default) never allows it;
+Highways and Never can. With those two, the opt-in
+[sign-confirmed raise](#build-6-sign-confirmed-raise-opt-in) from Build 6 makes exceeding it need
+a sign confirmation.
 
 ## Settings
 
@@ -472,17 +474,22 @@ and cancel rules), and off means any live qualified limit is enough. Code:
 
 ## Build 6: sign-confirmed raise (opt-in)
 
-**Off by default.** With **Sign-Confirmed Raise** (`SpeedLimitSignConfirmedRaise`) on,
-an exact agreement between the qualified map limit and a fresh camera sign makes that
+**From Build 11 the [set speed ceiling](#set-speed-ceiling) governs this setting.** With the
+ceiling on Always (the default), this setting has no effect and nothing exceeds your selected
+speed. With Highways (only at limits under 65 mph) or Never, the raise works as described in
+this section.
+
+**Off by default.** With **Sign-Confirmed Raise** (`SpeedLimitSignConfirmedRaise`) on
+and the ceiling allowing it, an exact agreement between the qualified map limit and a fresh camera sign makes that
 limit plus offset the effective set speed, in both directions, with no driver input: the
 target is `min(limit + offset, vehicle ceiling)` whether that is above or below your
 selected cruise speed. Below the selection this is the build-4 cap you have today; above
 it is the raise this setting adds, and it happens only while the agreement holds. The camera reading is the same display field as the camera sign above:
 checksum, counter and unit checked, invalid after two seconds without a frame. Exact
 means the same whole number in the same unit after both sides' conversion to m/s; a value
-read in km/h never passes for a different number in mph. With the setting off, the
-behaviour is exactly the build-4 ceiling above: the planner reads the toggle and nothing
-else changes.
+read in km/h never passes for a different number in mph. With the setting off, the set speed
+ceiling alone decides: Always is exactly the build-4 ceiling above, while Highways and Never
+let any live, qualified limit go above the selection without a sign confirmation.
 
 The truck's camera repeats a reading for about 20 s after a sign and then lapses to
 "none" with no zone-end signal, so an agreement adopted at a sign is **held** while all

@@ -64,12 +64,10 @@ RivPilot Build 8
     not followed until a second sign or the map shows it; between variable electronic signs the map
     limit returns; and if the map keeps reporting a next limit at 0 m without making it current,
     that lower limit stays held.
-  - Evidence: synthetic and randomized tests, and an offline replay of 632 engaged minutes of
-    recorded drives against a public posted-limit inventory that matched 534 of them. Time with the
-    target above the posted limit fell from 104 to 71 minutes. Time with the limit 10 mph or more
-    under the posted one rose from 17 to 34 minutes; road-camera frames show the largest such
-    groups are temporary work-zone limits that the inventory does not contain. The replay predates
-    the last two fixes (the map-loss and map-gap rules above), which have tests only. Not driven.
+  - Evidence: synthetic and randomized tests, and an offline replay of recorded drives against a
+    public posted-limit inventory: less time above the posted limit, and more time well under it,
+    mostly at temporary work-zone limits the inventory lacks. The replay predates the last two
+    fixes (the map-loss and map-gap rules above), which have tests only. Not driven.
 - Set Speed Ceiling (#105): `RivPilotSetSpeedCeiling`, 0 Always (default), 1 Highways, 2 Never. It
   is a new param, so existing installs read the default without a migration.
   - The setting governs the sign-confirmed raise. With Always, nothing exceeds the set speed
