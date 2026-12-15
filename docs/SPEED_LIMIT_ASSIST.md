@@ -302,9 +302,9 @@ camera uses the same deceleration as a limit drop from the map; there is no new 
 | Sound camera reading, different from the map or no map limit | The camera reading, after the 2 s hold |
 | Camera reading equals the map limit | The map limit, as before (sign-confirmed raise unchanged) |
 | No reading: the natural lapse about 20 s after a sign, a camera fault, stale or missing camera data | The map limit, after its own 2 s hold. No map limit either: the last target is retained, as after map loss |
-| Reading above the region's maximum posted limit, or below 5.5 m/s (about 12 mph) | Rejected, never clamped: the map |
+| Reading above the maximum for its unit (75 mph, or 130 km/h for a km/h reading), or below 5.5 m/s (about 12 mph) | Rejected, never clamped: the map |
 | The map anticipates a lower limit ahead, or its limit or road changed after the reading began, and the map is now lower | The map, until the camera reads a new sign |
-| Large drop: 15 mph or more below the limit in force | Held back until a second, separate reading of the same value within 3 km |
+| Large drop: 15 mph or more below the limit Assist has applied or is holding | Held back until a second, separate reading of the same value within 3 km |
 | A reading that ended in under 2 s (flicker) | The next reading must stay unchanged for 4 s before it counts |
 
 Details:
@@ -313,21 +313,29 @@ Details:
   nothing. Nothing is held on the camera's behalf: the map limit takes over after its own
   two-second hold, with the camera's target kept meanwhile, so there is no jump to a higher map
   limit or to the set speed. Where the map has no limit, the last target is retained (shown as
-  `HELD`) until the next sign, a map limit, a driver release or disengagement. That natural
-  lapse is silent; a camera fault while the camera's limit is in use gives the usual one-time
-  data-loss notification.
-- **Region maximum.** 75 mph, or 130 km/h on a metric display. It is higher only where the
-  offline-map download region (`OsmLocationName` `US` with `OsmStateName`) is a US state that
-  posts more: 80 mph for ID, MT, NV, ND, OK, SD, UT and WY, 85 mph for TX. The download region
-  says where your maps are, not where the truck is, so a legal 80 mph sign is ignored (the map
-  is used) unless that state's maps are selected.
+  `HELD`) until the next sign, a map limit, a driver release or disengagement. Each such lapse
+  shows the "Speed limit data lost, holding …" message once, on screen only, with no chime
+  whatever the loss-chime setting is (the planner sends the pending event while a target is
+  held, and `events.py` shows the holding text for it). A camera fault while the camera's limit
+  is in use, and a lost map limit, give the usual one-time data-loss notification with its chime.
+- **Maximum.** A reading above 75 mph is rejected. A reading that is a whole multiple of 5 km/h
+  (a km/h instrument cluster) is judged against 130 km/h instead. The check is made in m/s on
+  the reading itself; the display-unit setting and the offline-map download region play no part,
+  because neither says what the camera read or where the truck is. No message tells Assist
+  which region it is in, so there is no exception for places that post more: an 80 mph sign is
+  not used by camera priority and the map limit stays.
 - **Missed signs.** A reading can outlive its zone when the camera misses the next sign. A
   lower map limit that is ahead, or that began after the reading did, therefore wins. A reading
-  taken inside the lower map zone is newer than the map's change and wins again.
+  taken inside the lower map zone is newer than the map's change and wins again. An interrupted
+  reading is no newer than it was: the same value returning after a camera fault, a restarted
+  camera producer or a lapse of under 2 s keeps its original age, and a reading first seen
+  after a fault is dated from before the fault.
 - **Large drops.** School-zone "when flashing" plates, ramp advisories and truck plates can be
-  read as plain limits. A reading 15 mph or more below the limit in force (the camera's own
-  earlier reading while it is the limit, otherwise the map's) changes nothing the first time; a
-  repeat on a separate sign applies it. Steps of less than 15 mph apply on one reading, so a
+  read as plain limits. A reading 15 mph or more below the limit in force changes nothing the
+  first time; a repeat on a separate sign applies it. The limit in force is the one Assist has
+  qualified and applied, or is holding after a loss: the camera's own earlier reading once it
+  has passed its two-second hold, otherwise the map's. A reading that was shown for less than
+  the hold never counts as a step. The check is repeated on every frame of a reading. Steps of less than 15 mph apply on one reading, so a
   posted 65, 55, 45 sequence is followed sign by sign. The cost: a real drop of 15 mph or more
   that is posted once, including a work-zone limit, is not followed until a second sign or the
   map shows it. The driver must slow for it, as before camera priority.

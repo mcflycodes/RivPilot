@@ -69,6 +69,7 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override, now=
       return selection
     fresh = planner.fresh_limit
     limit = fresh.update(sm, planner.resolver, engaged and getattr(sla, "enabled", True), now=now)
+    planner.resolver.applied_limit = fresh.retained_limit  # camera priority's large-drop reference on the next frame
     # Build 4: selection is a ceiling on every frame, including Resume and button echoes.
     # Cruise owns button interpretation; no speed-selection gesture disables Assist.
     fresh.driver_override(sm, cluster, engaged, now=intent_now)
@@ -85,13 +86,14 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override, now=
     sign_raise = getattr(planner, "sign_raise", None)  # Build 6 opt-in raise; the shadow observer has none
     if sign_raise is not None:
       target = sign_raise.apply(planner, sm, fresh, sla, engaged, selection, target, now if now is not None else fresh.observed_at)
-    if (fresh.loss_pending and not fresh.loss_notified and getattr(fresh, "lost_source", None) == custom.LongitudinalPlanSP.SpeedLimit.Source.car
-        and getattr(planner.resolver, "quiet_loss", False)):
-      # Camera priority: a reading lapses about 20 s after every sign. The target is retained like any lost limit and
-      # shown as held, but only a camera fault is announced as data loss.
-      fresh.loss_notified = True
+    # Camera priority: a reading lapses about 20 s after every sign. The target is retained like any lost limit and the
+    # driver is told once per lapse, on screen only (events.py shows the holding message without the chime for this
+    # event while a target is held). A camera fault and a lost map limit keep the data-loss event and its chime.
+    quiet = (getattr(fresh, "lost_source", None) == custom.LongitudinalPlanSP.SpeedLimit.Source.car
+             and getattr(planner.resolver, "quiet_loss", False))
     if (sla.is_active or fresh.faulted) and fresh.notify_loss():
-      planner.events_sp.add(custom.OnroadEventSP.EventName.speedLimitDataLost)
+      names = custom.OnroadEventSP.EventName
+      planner.events_sp.add(names.speedLimitPending if quiet and not fresh.faulted else names.speedLimitDataLost)
     sla.reported_v_target = target
     if sla.is_active or (fresh.faulted and fresh.last_target is not None):
       sla.output_v_target = fresh.last_target if fresh.last_target is not None else 255.
