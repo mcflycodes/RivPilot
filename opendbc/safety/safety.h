@@ -289,6 +289,14 @@ static void tick_copy(void) {
     }
   }
 
+  if (rx_checks_invalid) {
+    // RivPilot: what the Rivian stalk asked for (modes/rivian.h) does not outlast the car going quiet. The mode
+    // forgets a request by its age when it processes a frame, and none may come for longer than its timer runs.
+    safety.rivian_stalk_request_seen[2] = false;
+    safety.rivian_stalk_request_seen[3] = false;
+    safety.rivian_stalk_request_seen[4] = false;
+  }
+
   safety.safety_rx_checks_invalid = rx_checks_invalid;
 }
 

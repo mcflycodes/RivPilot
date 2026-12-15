@@ -301,6 +301,33 @@ class TestRivianAngleSafetyBase(TestRivianSafetyBase, common.AngleSteeringSafety
         self.assertTrue(self._relay_allowed(request, t + 60_000))
         self._stalk(0, t + 1_000_000)
 
+  def test_relayed_requests_are_forgotten_when_the_car_goes_quiet(self):
+    # No frame from the car means nothing in the mode runs to forget a request by its age. The rx check's
+    # timeout does it, so the request cannot count again one timer period later.
+    period = 2 ** 32
+    lag_us = 1_000_000
+    for request in (2, 3, 4):
+      for stale in range(self.safety.get_rx_checks_len()):
+        self._reset_safety_hooks()
+        t = 13_000_000
+        self._stalk(request, t)
+        # a tick with every checked message fresh enough changes nothing
+        self.safety.set_timer(t + 100_000)
+        self.safety.set_rx_checks_received(stale, lag_us)
+        self.safety.safety_tick()
+        self.assertTrue(self.safety.safety_config_valid())
+        self.assertTrue(self.safety.get_rivian_stalk_request_seen(request))
+        # one of them is late: the car has gone quiet
+        self.safety.set_rx_checks_received(stale, lag_us + 1)
+        self.safety.safety_tick()
+        self.assertFalse(self.safety.safety_config_valid())
+        self.assertFalse(self.safety.get_rivian_stalk_request_seen(request), (request, stale))
+        for later in (0, 1, 100_000, self.STALK_REQUEST_MAX_AGE):
+          self.assertFalse(self._relay_allowed(request, (t + period + later) % period), (request, later))
+        # the stalk moving again brings it back
+        self._stalk(request, t + 3_000_000)
+        self.assertTrue(self._relay_allowed(request, t + 3_000_000 + 1))
+
   def test_relayed_request_window_across_the_timer_rollover(self):
     period = 2 ** 32
     for request in (2, 3, 4):
@@ -465,6 +492,26 @@ class TestRivianAngleSafetyBase(TestRivianSafetyBase, common.AngleSteeringSafety
       self.safety.set_desired_angle_last(0)
       self.assertFalse(self._tx(self._angle_cmd_msg(self._can_to_deg(self.MAX_ANGLE_DELTA_CAN + 1), True)))
       self.assertEqual(expected, self.safety.get_desired_angle_last())
+
+  def test_recovery_after_the_reference_is_reset_to_the_measured_angle(self):
+    # After a refused step the request is measured from where the wheel is. Following the wheel from there is
+    # accepted at once; the old reference counts for nothing, in either direction.
+    for meas_deg, old_can in ((3, 100), (-12, 400), (40, -300)):
+      meas_can = meas_deg * 10
+      self._angle_setup(1_000_000)
+      self._reset_angle_measurement(meas_deg)
+      self.safety.set_desired_angle_last(old_can)
+      step = self.MAX_ANGLE_DELTA_CAN + 1
+      self.assertFalse(self._angle_at(1_010_000, old_can + (step if old_can > meas_can else -step)))
+      self.assertEqual(meas_can, self.safety.get_desired_angle_last())
+      # the old reference is too far from the wheel now
+      self.assertFalse(self._angle_at(1_020_000, old_can))
+      self.assertEqual(meas_can, self.safety.get_desired_angle_last())
+      # from the wheel: accepted, and the ramp goes on from there at the full rate
+      for i, sign in enumerate((1, 1, -1, -1, -1)):
+        target = self.safety.get_desired_angle_last() + sign * self.MAX_ANGLE_DELTA_CAN
+        self.assertTrue(self._angle_at(1_030_000 + i * 10_000, target), (meas_deg, i))
+        self.assertEqual(target, self.safety.get_desired_angle_last())
 
   def test_angle_rate_ceiling_only_while_requesting(self):
     # not steering, the request follows the measured angle however far that is from the last request
