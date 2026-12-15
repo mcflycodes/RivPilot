@@ -160,7 +160,7 @@ class TestRivianAngleSafetyBase(TestRivianSafetyBase, common.AngleSteeringSafety
   MAX_RELEASE_FRAMES = 2
   MIN_FRAMES_BETWEEN_RELEASES = 2
 
-  cnt_angle_cmd = 0
+  cnt_angle_cmd = 100  # times 10 ms: the first request of a test is not at the very start of the timer
   cnt_stalk = 0
   cnt_angle_meas = 0
 
@@ -264,6 +264,61 @@ class TestRivianAngleSafetyBase(TestRivianSafetyBase, common.AngleSteeringSafety
     last = (self.STALK_REQUEST_MAX_AGE - 25_000) // 10_000
     self.assertEqual(accepted, [i <= last for i in range(40)])
     self.assertGreaterEqual(last + 1, 15)  # pandad's longest fill
+
+  def test_relayed_request_expires_for_good(self):
+    # The timer is 32 bits of microseconds and comes around after a little over an hour. A request the stalk
+    # made once must not count again when it does.
+    period = 2 ** 32
+    for request in (2, 3, 4):
+      for forgets in ("relay", "rx"):
+        t = 13_000_000
+        self._stalk(request, t)
+        self.assertTrue(self.safety.get_rivian_stalk_request_seen(request))
+        if forgets == "relay":
+          # asked about too late: refused, and forgotten
+          self.assertTrue(self._relay_allowed(request, t + self.STALK_REQUEST_MAX_AGE))
+          self.assertTrue(self.safety.get_rivian_stalk_request_seen(request))
+          self.assertFalse(self._relay_allowed(request, t + self.STALK_REQUEST_MAX_AGE + 1))
+        else:
+          # never asked about: any checked frame from the car forgets it once it is too old
+          self.safety.set_timer(t + self.STALK_REQUEST_MAX_AGE)
+          self.assertTrue(self._rx(self._speed_msg(0)))
+          self.assertTrue(self.safety.get_rivian_stalk_request_seen(request))
+          self.safety.set_timer(t + self.STALK_REQUEST_MAX_AGE + 1)
+          self.assertTrue(self._rx(self._speed_msg(0)))
+        self.assertFalse(self.safety.get_rivian_stalk_request_seen(request), (request, forgets))
+        # one full timer period after the stalk moved, the timer reads as it did then
+        for later in (0, 1, 100_000, self.STALK_REQUEST_MAX_AGE):
+          self.assertFalse(self._relay_allowed(request, (t + period + later) % period), (request, forgets, later))
+        # and stays forgotten through frames from the car at that time
+        self.assertTrue(self._rx(self._speed_msg(0)))
+        self.assertTrue(self._rx(self._stalk_msg(0)))
+        self.assertFalse(self._relay_allowed(request, (t + period + 50_000) % period))
+        # only the stalk moving again brings it back
+        self._stalk(request, t + 60_000)
+        self.assertTrue(self._relay_allowed(request, t + 60_000))
+        self._stalk(0, t + 1_000_000)
+
+  def test_relayed_request_window_across_the_timer_rollover(self):
+    period = 2 ** 32
+    for request in (2, 3, 4):
+      for before in (1, 1_000, self.STALK_REQUEST_MAX_AGE - 1, self.STALK_REQUEST_MAX_AGE):
+        t = period - before
+        self._stalk(request, t)
+        for age, allowed in ((before - 1, True), (before, True), (self.STALK_REQUEST_MAX_AGE, True), (self.STALK_REQUEST_MAX_AGE + 1, False),
+                             (self.STALK_REQUEST_MAX_AGE, False)):
+          self.assertEqual(allowed, self._relay_allowed(request, (t + age) % period), (request, before, age))
+
+  def test_one_request_expiring_leaves_the_others(self):
+    t = 15_000_000
+    self._stalk(3, t)
+    self._stalk(4, t + 150_000)
+    self.assertFalse(self._relay_allowed(3, t + 200_001))
+    self.assertTrue(self._relay_allowed(4, t + 200_001))
+    self.assertFalse(self._relay_allowed(4, t + 350_001))
+    # idle and cancel were never a matter of time
+    for request in (0, 1):
+      self.assertTrue(self._relay_allowed(request, t + 2 ** 31))
 
   def test_relayed_request_undefined_values(self):
     # 5 to 7 are not requests the stalk makes: never relayed, even if a frame from the VDM carried one
@@ -416,6 +471,220 @@ class TestRivianAngleSafetyBase(TestRivianSafetyBase, common.AngleSteeringSafety
     self._reset_angle_measurement(0)
     self.safety.set_desired_angle_last(200)
     self.assertTrue(self._tx(self._angle_cmd_msg(0, False)))
+
+  # *** the angle request moves no faster than time passes ***
+
+  ANGLE_UNIT_US = 400          # RIVIAN_ANGLE_UNIT_US
+  ANGLE_FRAME_US = 10_000      # RIVIAN_ANGLE_FRAME_US
+  ANGLE_CREDIT_MAX_US = 20_000  # RIVIAN_ANGLE_CREDIT_MAX_US
+  TIMER_PERIOD = 2 ** 32
+
+  def _angle_setup(self, t=1_000_000, credit=None, angle_can=0):
+    """Steering allowed at walking pace, where the vehicle model allows any step. The wheel and the last request
+    at angle_can, and this much unspent time at t (all of it by default)."""
+    self.safety.set_controls_allowed(True)
+    self._reset_speed_measurement(1)
+    self._reset_angle_measurement(self._can_to_deg(angle_can))
+    self.safety.set_desired_angle_last(angle_can)
+    self.safety.set_rivian_angle_credit(self.ANGLE_CREDIT_MAX_US if credit is None else credit, t % self.TIMER_PERIOD)
+    # the count of requests per quarter second is another check, with tests of its own
+    self.safety.set_rt_angle_window(t % self.TIMER_PERIOD)
+
+  def _angle_at(self, t, angle_can, enabled=True):
+    """Returns whether a request for angle_can at time t (us) is accepted."""
+    self.safety.set_timer(t % self.TIMER_PERIOD)
+    return self._tx(self._angle_cmd_msg(self._can_to_deg(angle_can), enabled, increment_timer=False))
+
+  def _ramp(self, times, step=None):
+    """A request that moves by a full frame's worth at each of these times. Returns which were accepted."""
+    step = self.MAX_ANGLE_DELTA_CAN if step is None else step
+    accepted = []
+    for t in times:
+      target = self.safety.get_desired_angle_last() + step
+      accepted.append(self._angle_at(t, target))
+      if not accepted[-1]:
+        # the wheel has followed the request so far
+        self.safety.set_desired_angle_last(target - step)
+    return accepted
+
+  def test_angle_time_constants(self):
+    self.assertEqual(self.ANGLE_FRAME_US, self.ANGLE_UNIT_US * self.MAX_ANGLE_DELTA_CAN)
+    self.assertEqual(self.ANGLE_FRAME_US, 1e6 / self.LATERAL_FREQUENCY)
+    self.assertEqual(self.ANGLE_CREDIT_MAX_US, 2 * self.ANGLE_FRAME_US)
+
+  def test_angle_movement_costs_time(self):
+    t = 5_000_000
+    for credit in (0, 399, 400, 401, 3999, 4000, 4001, 9999, 10_000, 10_001, 20_000):
+      for sign in (-1, 1):
+        units = min(credit // self.ANGLE_UNIT_US, self.MAX_ANGLE_DELTA_CAN)
+        # one unit more than the time buys
+        self._angle_setup(t, credit)
+        self.assertFalse(self._angle_at(t, sign * (units + 1)), credit)
+        self.assertEqual(credit, self.safety.get_rivian_angle_credit())
+        self.assertEqual(0, self.safety.get_desired_angle_last())
+        # exactly what it buys, and it is spent
+        self._angle_setup(t, credit)
+        self.assertTrue(self._angle_at(t, sign * units), credit)
+        self.assertEqual(credit - units * self.ANGLE_UNIT_US, self.safety.get_rivian_angle_credit())
+        # standing still is free
+        self.assertTrue(self._angle_at(t, sign * units))
+        self.assertEqual(credit - units * self.ANGLE_UNIT_US, self.safety.get_rivian_angle_credit())
+
+  def test_angle_time_is_earned_as_it_passes_and_only_so_much_is_kept(self):
+    t = 5_000_000
+    for credit, elapsed, expected in ((0, 0, 0), (0, 1, 1), (0, 9_999, 9_999), (5_000, 5_000, 10_000), (0, 19_999, 19_999), (0, 20_000, 20_000),
+                                      (0, 20_001, 20_000), (19_999, 1, 20_000), (19_999, 2, 20_000), (20_000, 0, 20_000), (1, 20_000, 20_000),
+                                      (20_000, 1_000_000, 20_000), (0, 2 ** 31, 20_000), (0, 2 ** 32 - 1, 20_000)):
+      self._angle_setup(t, credit)
+      self.assertTrue(self._angle_at(t + elapsed, 0))
+      self.assertEqual(expected, self.safety.get_rivian_angle_credit(), (credit, elapsed))
+      # and it is not earned twice
+      self.assertTrue(self._angle_at(t + elapsed, 0))
+      self.assertEqual(expected, self.safety.get_rivian_angle_credit(), (credit, elapsed))
+
+  def test_closely_spaced_angle_requests(self):
+    # All the time kept, then requests 1 ms apart, each for a full frame's worth. Two frame periods are kept and
+    # 1 ms passes: the second is accepted, the third is not, and from then on movement is what the time buys.
+    t = 7_000_000
+    self._angle_setup(t)
+    self.assertEqual([True, True, False, False, False], self._ramp([t, t + 1_000, t + 2_000, t + 3_000, t + 4_000]))
+    # the same instant: two, never three, and not even one unit more
+    self._angle_setup(t)
+    self.assertEqual([True, True, False], self._ramp([t, t, t]))
+    self._angle_setup(t)
+    self.assertEqual([True, True], self._ramp([t, t]))
+    self.assertFalse(self._angle_at(t, self.safety.get_desired_angle_last() + 1))
+    # nothing kept: one frame period has to pass first
+    self._angle_setup(t, credit=0)
+    self.assertEqual([False, False, True, False, False, True], self._ramp([t, t + 9_999, t + 10_000, t + 10_001, t + 19_999, t + 20_000]))
+
+  def test_angle_movement_is_bounded_by_the_time_that_passed(self):
+    # however the frames are spaced and whatever they ask for, what is accepted over any stretch of time is no
+    # more than that time buys, plus the two frame periods that can be kept
+    rng = np.random.default_rng(0)
+    for spacing in (0, 100, 1_000, 2_500, 5_000, 9_000, 10_000, 30_000):
+      t = 3_000_000
+      self._angle_setup(t)
+      accepted = []  # (time, units moved)
+      for _ in range(400):
+        t += int(rng.integers(0, 2 * spacing + 1))
+        step = int(rng.integers(1, self.MAX_ANGLE_DELTA_CAN + 6)) * int(rng.choice((-1, 1)))
+        last = self.safety.get_desired_angle_last()
+        if self._angle_at(t, last + step):
+          self.assertLessEqual(abs(step), self.MAX_ANGLE_DELTA_CAN)
+          accepted.append((t, abs(step)))
+        else:
+          self.safety.set_desired_angle_last(last)
+      if spacing >= 2_500:
+        self.assertGreater(len(accepted), 50, spacing)
+      for i in range(len(accepted)):
+        moved = 0
+        for j in range(i, len(accepted)):
+          moved += accepted[j][1]
+          bought = (accepted[j][0] - accepted[i][0] + self.ANGLE_CREDIT_MAX_US) / self.ANGLE_UNIT_US
+          self.assertLessEqual(moved, bought, (spacing, i, j))
+
+  def test_angle_requests_at_the_full_rate_with_scheduling_jitter(self):
+    # openpilot at its own rate limit for seconds on end, the frames not evenly spaced: none is refused
+    patterns = {
+      "even": [10_000],
+      "early and late by half a frame": [5_000, 15_000],
+      "late by most of a frame, then on time": [18_000, 2_000],
+      "a whole frame late, both at once": [20_000, 0],
+      "late, then three on time": [16_000, 4_000, 10_000, 10_000],
+      "a little off every frame": [9_000, 11_500, 9_500, 10_000, 8_500, 11_500],
+    }
+    for name, intervals in patterns.items():
+      self.assertEqual(0, sum(intervals) % self.ANGLE_FRAME_US, name)
+      t = 9_000_000
+      self._angle_setup(t, angle_can=-4000)
+      times = []
+      for i in range(300):
+        times.append(t)
+        t += intervals[i % len(intervals)]
+      self.assertTrue(all(self._ramp(times)), name)
+
+    # below the full rate there is room for more: a whole frame late and two more with it
+    t = 9_000_000
+    self._angle_setup(t)
+    times = [t + 30_000 * (i // 3) for i in range(300)]
+    self.assertTrue(all(self._ramp(times, step=16)))
+
+    # frames that keep coming faster than time passes are refused once what was kept is used up
+    t = 9_000_000
+    self._angle_setup(t, angle_can=-4000)
+    accepted = self._ramp([t + 9_900 * i for i in range(300)])
+    self.assertTrue(all(accepted[:100]))
+    self.assertFalse(all(accepted))
+
+  def test_angle_requests_after_a_keepalive_fill(self):
+    # card stalls while ramping at the full rate. pandad repeats its last frame (rivian_keepalive.h): 25 ms after
+    # it, then every 10 ms. card's next frame comes right behind a fill and moves on by a full frame's worth.
+    t = 4_000_000
+    self._angle_setup(t)
+    self.assertTrue(all(self._ramp([t + 10_000 * i for i in range(50)])))
+    t += 10_000 * 49
+    held = self.safety.get_desired_angle_last()
+    fills = [t + 25_000 + 10_000 * i for i in range(6)]
+    for fill in fills:
+      self.assertTrue(self._angle_at(fill, held))
+    t = fills[-1] + 500
+    # card's frame, and the one it had queued behind it, then back on schedule
+    self.assertEqual([True, True], self._ramp([t, t + 200]))
+    self.assertTrue(all(self._ramp([t + 10_000 * i for i in range(1, 50)])))
+    # a third frame in that burst would have been more than the time that passed
+    self._angle_setup(t)
+    self.assertEqual([True, True, False], self._ramp([t, t + 200, t + 400]))
+
+  def test_angle_time_is_not_spent_on_a_refused_request_or_while_not_steering(self):
+    t = 6_000_000
+    # refused for another reason: no permission to steer
+    self._angle_setup(t, credit=10_000)
+    self.safety.set_controls_allowed(False)
+    self.assertFalse(self._angle_at(t, 10))
+    self.assertEqual(10_000, self.safety.get_rivian_angle_credit())
+    # past the EPAS's range, which the vehicle model check does not know
+    self._angle_setup(t, credit=10_000, angle_can=4990)
+    self._reset_angle_measurement(499)
+    self.assertFalse(self._angle_at(t, 5010))
+    self.assertEqual(10_000, self.safety.get_rivian_angle_credit())
+    # not steering: the request follows the wheel for free, however far
+    self._angle_setup(t, credit=10_000)
+    self._reset_angle_measurement(30)
+    self.assertTrue(self._angle_at(t, 300, enabled=False))
+    self.assertEqual(10_000, self.safety.get_rivian_angle_credit())
+    # and time is earned meanwhile
+    self.assertTrue(self._angle_at(t + 4_000, 300, enabled=False))
+    self.assertEqual(14_000, self.safety.get_rivian_angle_credit())
+
+  def test_angle_time_across_the_timer_rollover(self):
+    # the timer is 32 bits of microseconds. Time that passes across its rollover counts as it is
+    t = self.TIMER_PERIOD - 4_000
+    self._angle_setup(t, credit=0)
+    self.assertEqual([False, True], self._ramp([t + 9_999, t + 10_000]))
+    self._angle_setup(t)
+    times = [t + 10_000 * i for i in range(100)]
+    self.assertTrue(all(self._ramp(times)))
+    # A whole timer period and a little more since the last request looks like a little: less time than
+    # really passed, never more
+    t = 8_000_000
+    self._angle_setup(t, credit=0)
+    self.assertFalse(self._angle_at(t + self.TIMER_PERIOD + 3_000, 8))
+    self._angle_setup(t, credit=0)
+    self.assertTrue(self._angle_at(t + self.TIMER_PERIOD + 3_000, 7))
+    self.assertEqual(200, self.safety.get_rivian_angle_credit())
+
+  def test_angle_time_after_the_mode_is_set(self):
+    # nothing kept and no last request: whatever the timer says then, no more than two frame periods
+    for t in (0, 1, 15_000, 3_000_000, 2 ** 31, self.TIMER_PERIOD - 1):
+      self._reset_safety_hooks()
+      self.assertEqual(0, self.safety.get_rivian_angle_credit())
+      self.safety.set_controls_allowed(True)
+      self._reset_speed_measurement(1)
+      self._reset_angle_measurement(0)
+      self.safety.set_timer(t)
+      self.assertTrue(self._tx(self._angle_cmd_msg(0, True, increment_timer=False)))
+      self.assertEqual(min(t, self.ANGLE_CREDIT_MAX_US), self.safety.get_rivian_angle_credit())
 
   def test_angle_request_needs_controls_allowed(self):
     self._reset_speed_measurement(10)

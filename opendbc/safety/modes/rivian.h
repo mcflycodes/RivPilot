@@ -62,8 +62,20 @@ static bool rivian_angle_harness(void) {
 #define RIVIAN_MAX_RELEASE_FRAMES 2
 #define RIVIAN_MIN_FRAMES_BETWEEN_RELEASES 2
 
-// Angle harness: the most the angle request may move in one 10 ms frame, in the 0.1 deg units of the request
-#define RIVIAN_MAX_ANGLE_DELTA 25
+// Angle harness: how fast the angle request may move, in the 0.1 deg units of the request. One frame may move it
+// by no more than this, however much time has passed: the rate openpilot limits itself to (2.5 deg per 10 ms
+// frame, HarnessControllerParams.ANGLE_LIMITS.MAX_ANGLE_RATE).
+#define RIVIAN_MAX_ANGLE_DELTA 25U
+// And each unit it moves costs this much time that has really passed: the same rate.
+#define RIVIAN_ANGLE_UNIT_US 400U
+// Time not yet spent on movement is kept, up to two frame periods: a frame that comes late and the one after
+// it may both move by a full frame's worth. Beyond that, movement is bounded by the time that really passed,
+// however many frames arrive in it.
+#define RIVIAN_ANGLE_CREDIT_MAX_US 20000U
+
+static uint32_t rivian_min_u32(uint32_t a, uint32_t b) {
+  return (a < b) ? a : b;
+}
 
 static bool rivian_torque_release_allowed(int desired_torque, bool steer_req) {
   const bool release = rivian_angle_harness() && safety.controls_allowed && !steer_req &&
@@ -91,11 +103,27 @@ static uint8_t rivian_stalk_request(const CANPacket_t *msg) {
   return msg->data[7] & 0x7U;
 }
 
+// A request the stalk made too long ago is forgotten for good, not just found too old when asked about: the
+// timer is 32 bits of microseconds and comes around again after a little over an hour.
+static void rivian_expire_stalk_request(uint8_t request) {
+  const uint32_t age = safety_get_ts_elapsed(safety_ts, safety.rivian_stalk_request_ts[request]);
+  if (age > RIVIAN_STALK_REQUEST_MAX_AGE) {
+    safety.rivian_stalk_request_seen[request] = false;
+  }
+}
+
+// On every checked frame received and before every relayed request is judged
+static void rivian_expire_stalk_requests(void) {
+  rivian_expire_stalk_request(2U);
+  rivian_expire_stalk_request(3U);
+  rivian_expire_stalk_request(4U);
+}
+
 static bool rivian_relayed_stalk_request_allowed(uint8_t request) {
   bool allowed = request <= 1U;
   if (!allowed && (request <= RIVIAN_STALK_REQUEST_MAX)) {
-    const uint32_t age = safety_get_ts_elapsed(safety_ts, safety.rivian_stalk_request_ts[request]);
-    allowed = safety.rivian_stalk_request_seen[request] && (age <= RIVIAN_STALK_REQUEST_MAX_AGE);
+    rivian_expire_stalk_requests();
+    allowed = safety.rivian_stalk_request_seen[request];
   }
   return allowed;
 }
@@ -115,6 +143,8 @@ static bool rivian_get_quality_flag_valid(const CANPacket_t *msg) {
 }
 
 static void rivian_rx_hook(const CANPacket_t *msg) {
+  rivian_expire_stalk_requests();
+
   // Vehicle speed
   if (msg_matches(msg, 0x208U, 0U)) {
     float speed = (float)GET_BYTES_BE(msg, 6, 2) * 0.01f;
@@ -206,11 +236,20 @@ static bool rivian_tx_hook(const CANPacket_t *msg) {
     int desired_angle = ((msg->data[2] << 7) | (msg->data[3] >> 1)) - 16384U;
     bool eac_enabled = ((msg->data[1] >> 4) & 0x3U) != 0U;
 
-    // The vehicle model's jerk limit allows an ever larger step as speed falls. Cap the step per frame as well,
-    // at the rate openpilot limits itself to (HarnessControllerParams.ANGLE_LIMITS.MAX_ANGLE_RATE).
-    const int max_delta = RIVIAN_MAX_ANGLE_DELTA;
-    const bool rate_ceiling_violation = eac_enabled && safety_max_limit_check(desired_angle, safety.desired_angle_last + max_delta,
-                                                                              safety.desired_angle_last - max_delta);
+    // The vehicle model's jerk limit allows an ever larger step as speed falls, and the check shared with other
+    // cars counts frames over a quarter of a second, not the time between them. So the movement of the request
+    // is paid for in time that has really passed (RIVIAN_ANGLE_UNIT_US). A timer that came around makes the
+    // time passed look shorter, never longer.
+    const uint32_t elapsed = safety_get_ts_elapsed(safety_ts, safety.rivian_angle_ts_last);
+    safety.rivian_angle_ts_last = safety_ts;
+    uint32_t credit = safety.rivian_angle_credit + rivian_min_u32(elapsed, RIVIAN_ANGLE_CREDIT_MAX_US);
+    credit = rivian_min_u32(credit, RIVIAN_ANGLE_CREDIT_MAX_US);
+
+    const int delta = (desired_angle > safety.desired_angle_last) ? (desired_angle - safety.desired_angle_last) :
+                                                                    (safety.desired_angle_last - desired_angle);
+    const uint32_t moved = eac_enabled ? (uint32_t)delta : 0U;
+    const uint32_t cost = moved * RIVIAN_ANGLE_UNIT_US;
+    const bool rate_ceiling_violation = (moved > RIVIAN_MAX_ANGLE_DELTA) || (cost > credit);
 
     if (steer_angle_cmd_checks_vm(desired_angle, eac_enabled, RIVIAN_ANGLE_STEERING_LIMITS, RIVIAN_ANGLE_STEERING_PARAMS)) {
       tx = false;
@@ -227,6 +266,9 @@ static bool rivian_tx_hook(const CANPacket_t *msg) {
     if (eac_enabled && safety_max_limit_check(desired_angle, RIVIAN_ANGLE_STEERING_LIMITS.max_angle, -RIVIAN_ANGLE_STEERING_LIMITS.max_angle)) {
       tx = false;
     }
+
+    // only a request that was accepted has moved anything
+    safety.rivian_angle_credit = tx ? (credit - cost) : credit;
   }
 
   // ACM status sent in place of the stock ACM's, only in the TX list with the angle harness.

@@ -326,6 +326,9 @@ typedef struct {
   // so a request relayed to the ACM can be checked against what the driver really did
   bool rivian_stalk_request_seen[8];
   uint32_t rivian_stalk_request_ts[8];
+  // RivPilot, Rivian angle harness: time not yet spent on moving the angle request (us), and when it was last counted
+  uint32_t rivian_angle_credit;
+  uint32_t rivian_angle_ts_last;
 
   uint32_t honda_brake;
   bool honda_brake_switch_prev;
