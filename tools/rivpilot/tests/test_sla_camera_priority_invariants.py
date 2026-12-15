@@ -35,6 +35,7 @@ MAX_MPH, MAX_KPH = 75., 130.  # the highest reading believed, by the reading's o
 MIN_READING = 12. * MPH  # the lowest
 LARGE_DROP = 15. * MPH  # a drop this far below the limit in force needs a second, separate reading
 CROSS_UNIT = 2.5 * MPH  # the most one plate moves when it is shown in the other unit, rounded to a multiple of 5
+APPROACH_SLACK = 30.  # m the distance to an upcoming limit may grow, in map and GPS jitter, while the car still approaches it
 OFFSET = 1.15  # the rig's 15 % offset
 VEHICLE_CEILING = 85.  # mph
 EPS = 1e-3  # m/s: two readings this close are the same number
@@ -99,11 +100,13 @@ class Bench:
     self.answer: tuple | None = None  # (value, frames it has stood)
     self.state = camera_priority.NONE  # what camera_state reports this frame
 
-  def step(self, value=0., fault=False, map_mph=0, road='road', bump=False, kph=False, ahead=0, active=True):
+  def step(self, value=0., fault=False, map_mph=0, road='road', bump=False, kph=False, ahead=0, active=True, distance=0.,
+           in_range=None):
     """One planner frame. value: the camera's m/s (0 none), kph: its unit. fault: the camera's own fault. bump: the
-    producer's fault count moves on this frame, whatever it shows. ahead: the map's next limit (mph) once the car is
-    within anticipation distance of it. active False: another mode, in which the resolver does not consult the arbiter
-    and resets it, as speed_limit_resolver._apply_camera_priority does."""
+    producer's fault count moves on this frame, whatever it shows. ahead: the map's next limit (mph), distance: the
+    metres to it, in_range: whether the car is within anticipation distance of it (the resolver's judgement, which
+    falls away as the car slows; by default it is). active False: another mode, in which the resolver does not consult
+    the arbiter and resets it, as speed_limit_resolver._apply_camera_priority does."""
     self.frame += 1
     bump = bump and self.frame > 0  # the arbiter's first frame is its first sight of the producer: nothing to compare
     if bump:
@@ -115,6 +118,8 @@ class Bench:
         self.map_changes.append(self.frame)
       self.identity = identity
     applied_in = self.applied
+    in_range = ahead > 0 if in_range is None else bool(in_range and ahead > 0)
+    self.ahead = (speed(ahead), distance, in_range)
     if not active:
       self.history.append(Frame('O', value, kph))
       if self.arbiter.last_now is not None:
@@ -123,7 +128,8 @@ class Bench:
       return (MAP, limit), applied_in, limit
     self.history.append(Frame(kind(value, fault or bump, kph), value, kph))
     self.state = camera_priority.FAULT if fault else (value if value else camera_priority.NONE)
-    choice = self.arbiter.update(self, limit, road, 25., 1000. + self.frame * DT, limit, 0., applied_in, speed(ahead))
+    choice = self.arbiter.update(self, limit, road, 25., 1000. + self.frame * DT, limit, 0., applied_in,
+                                 speed(ahead) if in_range else 0., speed(ahead), distance)
     if choice[1] > 0.:
       stood = self.answer[1] + 1 if self.answer is not None and near(self.answer[0], choice[1]) else 0
       self.answer = (choice[1], stood)
@@ -149,10 +155,10 @@ def run_start(history, frame):
 
 def separately_read_before(history, frame):
   """I1: an earlier reading of this value ended at least 2 s before this one began; nothing between them was a fault
-  or a mode change; and between them the camera either showed nothing for an uninterrupted 2 s or read another plate.
-  Rejected values between them are neither."""
+  or a mode change; and between them the camera either showed nothing for an uninterrupted 2 s or showed one other
+  plate for an uninterrupted 2 s. Rejected values between them are neither, and nor is a plate shown more briefly."""
   start = run_start(history, frame)
-  nones = longest = 0
+  nones = longest = others = 0
   another = False
   for earlier in range(start - 1, -1, -1):
     shown = history[earlier]
@@ -160,13 +166,13 @@ def separately_read_before(history, frame):
       return False
     nones = nones + 1 if shown.kind == 'N' else 0
     longest = max(longest, nones)
-    if shown.kind == 'R':
-      if near(shown.value, history[frame].value):
-        ended = not (history[earlier + 1].kind == 'R' and near(history[earlier + 1].value, shown.value))  # its last frame
-        if ended and start - (earlier + 1) >= HOLD_FRAMES and (another or longest >= REARM_FRAMES):
-          return True
-      elif not same_plate(shown, history[frame]):
-        another = True
+    distinct = shown.kind == 'R' and not same_plate(shown, history[frame])
+    others = 0 if not distinct else others + 1 if others and near(history[earlier + 1].value, shown.value) else 1
+    another = another or others >= REARM_FRAMES
+    if shown.kind == 'R' and near(shown.value, history[frame].value):
+      ended = not (history[earlier + 1].kind == 'R' and near(history[earlier + 1].value, shown.value))  # its last frame
+      if ended and start - (earlier + 1) >= HOLD_FRAMES and (another or longest >= REARM_FRAMES):
+        return True
   return False
 
 
@@ -191,16 +197,30 @@ def evidence_frame(history, frame):
   raise AssertionError('the reading showing is not in its own history')
 
 
-def check_arbiter_frame(bench, choice, applied_in, limit, ahead=0.):
+def check_arbiter_frame(bench, choice, applied_in, limit):
   shown = bench.history[bench.frame]
+  ahead, distance, in_range = bench.ahead
+  # I6, I7: the upcoming limit is taken up when a higher reading shows within anticipation distance of it, and is
+  # held while the map still has it ahead and the car approaches it (to within the jitter allowed), short of its zone.
+  taken, closest = getattr(bench, 'taken', (None, 0.))
+  if taken is not None and (shown.kind == 'O' or not near(ahead, taken) or distance > closest + APPROACH_SLACK or near(limit, taken)):
+    taken = None
+  if shown.kind == 'R' and in_range and 0. < ahead < shown.value - EPS and not near(limit, ahead):
+    taken, closest = ahead, distance if taken is None else closest
+  bench.taken = (taken, min(closest, distance) if taken is not None else 0.)
   if shown.kind == 'O':
     return
+  # I7: only ever a reduction, from the limit in force or from the map's limit where the car is
+  reduction = taken is not None and (taken <= applied_in + EPS or taken < limit - EPS)
   if choice[0] != CAMERA:
-    if choice[1] != limit:  # I6: the only other map answer is a lower limit ahead of a reading
-      assert shown.kind == 'R' and 0. < ahead < shown.value and choice == (MAP, ahead), 'I6: not the upcoming lower limit'
+    if choice[1] != limit:  # the only other map answer is the upcoming limit that was taken up
+      assert taken is not None and choice == (MAP, ahead), 'I6: not an upcoming limit that was taken up'
+      assert reduction, 'I7: an upcoming limit above the limit in force and the map limit here'
+    else:
+      assert not (taken is not None and limit > taken + EPS), 'I7: the map limit here over the upcoming limit that had been taken up'
     return
   assert shown.kind == 'R' and choice[1] == shown.value, 'I3: only a sound, plausible reading is ever the answer'
-  assert not 0. < ahead < shown.value - EPS, 'I6: a reading over a lower limit within anticipation distance'
+  assert taken is None or shown.value <= taken + EPS, 'I6, I7: a reading over the upcoming limit that had been taken up'
   if applied_in > 0. and applied_in - shown.value >= LARGE_DROP - EPS:
     assert separately_read_before(bench.history, bench.frame), 'I1'
   if limit > 0. and shown.value > limit + EPS:
@@ -210,8 +230,9 @@ def check_arbiter_frame(bench, choice, applied_in, limit, ahead=0.):
 
 
 def schedule(rng, frames):
-  """Per-frame inputs from random camera, map, upcoming-limit and mode segments: dicts with value (m/s), kph, fault,
-  bump, map_mph, road, ahead (mph, 0 none), distance (m to it), active."""
+  """Per-frame inputs from random camera, map, upcoming-limit, speed and mode segments: dicts with value (m/s), kph,
+  fault, bump, map_mph, road, ahead (mph, 0 none), distance (m to it, closing), in_range (for the arbiter bench: the
+  resolver's judgement, which can fall away while the car still approaches), active, v (mph)."""
   cam = []
   kph = rng.random() < 0.3  # the cluster's unit
   last = None  # the plate showing, as (number, km/h)
@@ -251,12 +272,23 @@ def schedule(rng, frames):
   ahead = []
   while len(ahead) < frames:
     length = rng.choice(MAP_FRAMES)
-    ahead += [(rng.choice(MAPS[2:]), rng.choice([5., 10., 50., 150., 400., 1500.])) if rng.random() < 0.3 else (0, 0.)] * length
+    if rng.random() < 0.4:
+      limit, start = rng.choice(MAPS[2:]), rng.choice([10., 50., 150., 250., 400., 1500.])
+      slows = rng.choice([None, None, rng.randrange(1, length + 1)])  # the frame from which the car is too slow to be in range
+      for k in range(length):
+        metres = max(1., start - 1.5 * k)  # closing at 30 m/s
+        ahead.append((limit, metres, metres <= 150. and (slows is None or k < slows)))
+    else:
+      ahead += [(0, 0., False)] * length
   active = []
   while len(active) < frames:
     active += [False] * rng.choice(OFF_FRAMES) if rng.random() < 0.06 else [True] * rng.choice(MAP_FRAMES)
-  keys = ('value', 'kph', 'fault', 'bump', 'map_mph', 'road', 'ahead', 'distance', 'active')
-  return [dict(zip(keys, c + m + a + (on,), strict=True)) for c, m, a, on in zip(cam[:frames], maps[:frames], ahead[:frames], active[:frames], strict=True)]
+  speeds = []
+  while len(speeds) < frames:
+    speeds += [rng.choice([40, 55, 60, 65, 70, 80])] * rng.choice(MAP_FRAMES)
+  keys = ('value', 'kph', 'fault', 'bump', 'map_mph', 'road', 'ahead', 'distance', 'in_range', 'active', 'v')
+  rows = zip(cam[:frames], maps[:frames], ahead[:frames], active[:frames], speeds[:frames], strict=True)
+  return [dict(zip(keys, c + m + a + (on, v), strict=True)) for c, m, a, on, v in rows]
 
 
 ARBITER_SCHEDULES, ARBITER_FRAMES, ARBITER_BLOCKS = 5000, 400, 10
@@ -265,18 +297,17 @@ RIG_SCHEDULES, RIG_FRAMES, RIG_BLOCKS = 120, 500, 4
 
 @pytest.mark.parametrize('block', range(ARBITER_BLOCKS))
 def test_arbiter_invariants_on_random_schedules(block):
-  """I1, I2, I3 and I6 on every frame of 5,000 seeded schedules of 400 frames (2,000,000 frames in all), with both
-  units, unit changes, mode changes and upcoming map limits in them."""
+  """I1, I2, I3, I6 and I7 on every frame of 5,000 seeded schedules of 400 frames (2,000,000 frames in all), with
+  both units, unit changes, mode changes and upcoming map limits in them."""
   each = ARBITER_SCHEDULES // ARBITER_BLOCKS
-  seen = dict.fromkeys(['camera', 'large-drop', 'map-newer', 'map-ahead', 'confirmed', 'over-map', 'off'], 0)
+  seen = dict.fromkeys(['camera', 'large-drop', 'map-newer', 'map-ahead', 'confirmed', 'over-map', 'off', 'held', 'not-raised'], 0)
   for seed in range(block * each, (block + 1) * each):
     rng, bench = random.Random(1215_000 + seed), Bench()
     for inputs in schedule(rng, ARBITER_FRAMES):
-      distance = inputs.pop('distance')
-      ahead = inputs['ahead'] if distance <= 150. else 0  # the bench has no braking model: near is in range, far is not
-      choice, applied_in, limit = bench.step(**{**inputs, 'ahead': ahead})
+      inputs.pop('v')
+      choice, applied_in, limit = bench.step(**inputs)
       try:
-        check_arbiter_frame(bench, choice, applied_in, limit, speed(ahead))
+        check_arbiter_frame(bench, choice, applied_in, limit)
       except AssertionError as error:
         raise AssertionError(f'seed {seed} frame {bench.frame}: {error}') from error
       if not inputs['active']:
@@ -289,94 +320,135 @@ def test_arbiter_invariants_on_random_schedules(block):
       seen['map-ahead'] += reason == 'map-ahead'
       seen['confirmed'] += choice[0] == CAMERA and applied_in - choice[1] >= LARGE_DROP - EPS
       seen['over-map'] += choice[0] == CAMERA and 0. < limit < choice[1] - EPS
+      seen['held'] += reason == 'map-ahead' and not bench.ahead[2]  # kept after the car fell out of range
+      seen['not-raised'] += reason == 'map-ahead' and choice[1] == limit != bench.ahead[0]  # above the limit in force
   # the schedules reach every rule the invariants are about
   assert seen['camera'] > 1000 and seen['large-drop'] > 1000 and seen['map-newer'] > 1000 and seen['map-ahead'] > 100, seen
-  assert seen['confirmed'] > 10 and seen['over-map'] > 100 and seen['off'] > 1000, seen
+  assert seen['confirmed'] > 10 and seen['over-map'] > 100 and seen['off'] > 1000 and seen['held'] > 20 and seen['not-raised'] > 20, seen
 
 
-class Qualified:
-  """The limits the inputs have qualified, tracked from the inputs alone: a (source, value) pair that has been in
-  the inputs on every one of the last HOLD_FRAMES frames, with the target the contract gives it (value + offset).
-  The map's current limit and its upcoming limit are one source: the resolver may publish either as the map's."""
+class PlannerOracle:
+  """One rig, one frame at a time, with every check the planner-level invariants need. What the resolver selected
+  each frame is taken from its published output; whether that selection was eligible, how long it has stood and
+  what it authorises are worked out here from the inputs and the contract's literals."""
 
-  def __init__(self):
-    self.runs: dict[tuple, int] = {}
+  def __init__(self, selection, map_mph=0, other_mode=Mode.information):
+    self.rig = make_rig(map_mph=map_mph, selection=selection)
+    self.selection, self.other_mode = selection, other_mode
+    self.history: list[Frame] = []
+    self.frames = -1
+    self.assist_frames = 10 ** 6
+    self.key, self.stood = None, 0  # the resolver's selection and the frames it has stood
+    self.ahead_run, self.held, self.last_distance = 0, None, 0.
+    self.last_fault, self.camera_applied_at, self.before, self.target_before = -10 ** 6, None, None, None
+    self.seen = dict.fromkeys(['quiet', 'loud', 'raised', 'ceiling', 'off', 'ahead', 'held'], 0)
 
-  def frame(self, camera_frame, map_value, ahead_value):
-    current = set()
-    if camera_frame.kind == 'R':
-      current.add(('camera', round(camera_frame.value, 3)))
-    current |= {('map', round(value, 3)) for value in (map_value, ahead_value) if value > 0.}
-    self.runs = {key: self.runs.get(key, 0) + 1 for key in current}
+  def frame(self, value=0., kph=False, fault=False, bump=False, map_mph=0, ahead=0, distance=0., active=True, v=60, where='', **_unused):
+    rig, selection, seen = self.rig, self.selection, self.seen
+    state, fresh, live, params = rig.sm['carStateSP'], rig.planner.fresh_limit, rig.sm['liveMapDataSP'], rig.sla.params
+    self.frames += 1
+    where = f'{where} frame {self.frames}'
+    camera(rig, 1 if value else 0, fault)
+    if value and not fault:
+      state.rivianCameraLimit = value
+    state.rivianCameraFaultCount += int(bump)
+    map_limit(rig, map_mph)
+    live.speedLimitAhead, live.speedLimitAheadValid, live.speedLimitAheadDistance = speed(ahead), ahead > 0, distance
+    if active != (params.get('SpeedLimitMode') == int(Mode.assist)):
+      params.put('SpeedLimitMode', int(Mode.assist if active else self.other_mode))
+    # Settings are read every 3 s: Assist is certainly in effect only after that long with Assist stored.
+    self.assist_frames = self.assist_frames + 1 if active else 0
+    assist = self.assist_frames > 61
+    shown = Frame(kind(value, fault or bump, kph), value, kph)
+    self.history.append(shown)
+    if shown.kind == 'F':
+      self.last_fault = self.frames
+    applied_in = fresh.retained_limit
+    rig.planner.events_sp.clear()
+    target = rig.drive(DT, v)[1]
+    map_now, ahead_now = speed(map_mph), speed(ahead)
+    source, selected = rig.planner.resolver.source, rig.planner.resolver.speed_limit
 
-  def targets(self):
-    """mph targets of every limit qualified now."""
-    return [value / MPH * OFFSET for (_source, value), frames in self.runs.items() if frames >= HOLD_FRAMES]
+    # The resolver's selection: eligible from this frame's inputs, and how long it has stood.
+    anticipated = False
+    if assist and selected > 0.:
+      if source == LimitSource.car:
+        assert shown.kind == 'R' and near(selected, value), f'I5: a camera limit the camera does not show, {where}'
+      else:
+        anticipated = ahead_now > 0. and near(selected, ahead_now) and not near(selected, map_now)
+        assert anticipated or near(selected, map_now), f'I5: a map limit the map does not hold, {where}'
+    key = (source, round(selected, 3)) if selected > 0. else None
+    self.stood = self.stood + 1 if key is not None and key == self.key else int(key is not None)
+    self.key = key
+
+    assert target <= selection + 1e-6, f'I5: above the set speed, {where}'
+    if assist:
+      # The vehicle ceiling bounds a target that comes from a limit; with no limit the target is the set speed.
+      if fresh.applied is not None or fresh.retained_limit > 0.:
+        assert target <= VEHICLE_CEILING + 1e-6, f'I5: above the vehicle ceiling, {where}'
+      seen['ceiling'] += selection > VEHICLE_CEILING and target > 80.
+      if self.target_before is not None and target > self.target_before + 1e-6:
+        seen['raised'] += 1
+        authorised = min(selected / MPH * OFFSET, selection, VEHICLE_CEILING)
+        assert self.stood >= HOLD_FRAMES and target <= authorised + 0.01, \
+          f'I5: the target rose to {target:.2f} without the selected limit ({key}, {self.stood} frames) authorising it, {where}'
+        # An anticipated limit raises the target only as the map's own anticipation does without camera priority: a
+        # limit below the map's limit where the car is, or, where it has none, below the car's speed, and then not
+        # with a reading of anything else showing.
+        other = shown.kind == 'R' and not near(value, selected)
+        own = ahead_now < map_now if map_now > 0. else ahead_now < speed(v) and not other
+        assert not anticipated or own, f'I7: an anticipated limit raised the target to {target:.2f}, {where}'
+    else:
+      seen['off'] += 1
+
+    # I7: an anticipated limit that has qualified is held until the map withdraws or replaces it, the car stops
+    # approaching it, or the car enters its zone.
+    if self.held is not None and (not assist or not near(ahead_now, self.held) or distance > self.last_distance + EPS or near(map_now, self.held)):
+      self.held = None
+    self.last_distance = distance
+    self.ahead_run = self.ahead_run + 1 if anticipated else 0
+    if self.ahead_run >= HOLD_FRAMES:
+      self.held = ahead_now
+    if self.held is not None:
+      seen['held'] += 1
+      # Nothing above it is selected, from the camera or the map, whatever the camera shows.
+      assert selected <= self.held + EPS, f'I7: a qualified anticipated reduction was abandoned, {where}'
+
+    now = fresh.applied
+    if now is not None and now[0] == LimitSource.car and (self.before is None or self.before[:2] != now[:2]):
+      self.camera_applied_at = self.frames
+      recent = self.history[-HOLD_FRAMES:]
+      assert len(recent) == HOLD_FRAMES and all(past.kind == 'R' and near(past.value, now[1]) for past in recent), f'I5: no hold, {where}'
+      if applied_in > 0. and applied_in - now[1] >= LARGE_DROP - EPS:
+        assert separately_read_before(self.history, self.frames), f'I1, {where}'
+    seen['ahead'] += anticipated and now is not None and near(now[1], ahead_now)
+    names = rig.planner.events_sp.names
+    if assist and HOLDING in names and rig.sla.state != AssistState.pending:
+      seen['quiet'] += 1
+      assert self.camera_applied_at is not None and self.last_fault <= self.camera_applied_at - HOLD_FRAMES, f'I4: quiet notice after a fault, {where}'
+    seen['loud'] += LOST in names
+    self.before, self.target_before = now, target
+    return round(target, 2)
+
+  def run(self, frames, **inputs):
+    return [self.frame(**inputs) for _ in range(frames)]
 
 
 @pytest.mark.parametrize('block', range(RIG_BLOCKS))
 def test_planner_invariants_on_random_schedules(block):
-  """I1, I4 and I5 through the real resolver, FreshLimit, SLA and planner: 120 seeded schedules of 500 frames with
-  both units, mode changes, upcoming limits at several distances and speeds, and a set speed above the vehicle
-  ceiling. Every rise of the target is checked against the limits the inputs qualified in the two seconds before."""
+  """I1, I4, I5 and I7 through the real resolver, FreshLimit, SLA and planner: 120 seeded schedules of 500 frames
+  with both units, mode changes, upcoming limits closing at several distances, changing speeds, and a set speed above
+  the vehicle ceiling. Every rise of the target is checked against the limit the resolver had selected for the two
+  seconds before it."""
   each = RIG_SCHEDULES // RIG_BLOCKS
-  seen = dict.fromkeys(['quiet', 'loud', 'raised', 'ceiling', 'off', 'ahead'], 0)
+  seen: dict[str, int] = {}
   for seed in range(block * each, (block + 1) * each):
     rng = random.Random(1216_000 + seed)
-    selection, v_ego = rng.choice([50, 60, 70, 80, 90]), rng.choice([40, 60, 70])
-    rig = make_rig(map_mph=0, selection=selection)
-    state, fresh, live, params = rig.sm['carStateSP'], rig.planner.fresh_limit, rig.sm['liveMapDataSP'], rig.sla.params
-    history, qualified = [], Qualified()
-    last_fault, camera_applied_at, before, target_before, assist_frames = -10 ** 6, None, None, None, 10 ** 6
-    for frame, inputs in enumerate(schedule(rng, RIG_FRAMES)):
-      value, fault = inputs['value'], inputs['fault']
-      camera(rig, 1 if value else 0, fault)
-      if value and not fault:
-        state.rivianCameraLimit = value
-      state.rivianCameraFaultCount += int(inputs['bump'])
-      map_limit(rig, inputs['map_mph'])
-      live.speedLimitAhead, live.speedLimitAheadValid = speed(inputs['ahead']), inputs['ahead'] > 0
-      live.speedLimitAheadDistance = inputs['distance']
-      if inputs['active'] != (params.get('SpeedLimitMode') == int(Mode.assist)):
-        params.put('SpeedLimitMode', int(Mode.assist if inputs['active'] else rng.choice([Mode.off, Mode.information, Mode.warning])))
-      # Settings are read every 3 s: Assist is certainly in effect only after that long with Assist stored.
-      assist_frames = assist_frames + 1 if inputs['active'] else 0
-      assist = assist_frames > 61
-      history.append(Frame(kind(value, fault or inputs['bump'], inputs['kph']), value, inputs['kph']))
-      qualified.frame(history[-1], speed(inputs['map_mph']), speed(inputs['ahead']))
-      if history[-1].kind == 'F':
-        last_fault = frame
-      applied_in = fresh.retained_limit
-      rig.planner.events_sp.clear()
-      target = rig.drive(DT, v_ego)[1]
-      where = f'seed {seed} frame {frame}'
-      assert target <= selection + 1e-6, f'I5: above the set speed, {where}'
-      if assist:
-        # The vehicle ceiling bounds a target that comes from a limit; with no limit the target is the set speed.
-        if fresh.applied is not None or fresh.retained_limit > 0.:
-          assert target <= VEHICLE_CEILING + 1e-6, f'I5: above the vehicle ceiling, {where}'
-        seen['ceiling'] += selection > VEHICLE_CEILING and target > 80.
-        if target_before is not None and target > target_before + 1e-6:
-          seen['raised'] += 1
-          allowed = [limit for limit in qualified.targets() if target <= min(limit, selection, VEHICLE_CEILING) + 0.01]
-          assert allowed, f'I5: the target rose to {target:.2f} with no limit qualified for it ({qualified.runs}), {where}'
-      else:
-        seen['off'] += 1
-      now = fresh.applied
-      if now is not None and now[0] == LimitSource.car and (before is None or before[:2] != now[:2]):
-        camera_applied_at = frame
-        recent = history[-HOLD_FRAMES:]
-        assert len(recent) == HOLD_FRAMES and all(shown.kind == 'R' and near(shown.value, now[1]) for shown in recent), f'I5: no hold, {where}'
-        if applied_in > 0. and applied_in - now[1] >= LARGE_DROP - EPS:
-          assert separately_read_before(history, frame), f'I1, {where}'
-      seen['ahead'] += assist and now is not None and now[0] == LimitSource.map and inputs['ahead'] > 0 and near(now[1], speed(inputs['ahead']))
-      names = rig.planner.events_sp.names
-      if assist and HOLDING in names and rig.sla.state != AssistState.pending:
-        seen['quiet'] += 1
-        assert camera_applied_at is not None and last_fault <= camera_applied_at - HOLD_FRAMES, f'I4: quiet notice after a fault, {where}'
-      seen['loud'] += LOST in names
-      before, target_before = now, target
-    rig.doCleanups()
+    oracle = PlannerOracle(rng.choice([50, 60, 70, 80, 90]), other_mode=rng.choice([Mode.off, Mode.information, Mode.warning]))
+    for inputs in schedule(rng, RIG_FRAMES):
+      oracle.frame(where=f'seed {seed}', **inputs)
+    oracle.rig.doCleanups()
+    seen = {name: seen.get(name, 0) + count for name, count in oracle.seen.items()}
   assert all(count > 0 for count in seen.values()), seen
 
 
@@ -411,7 +483,8 @@ def test_regression_a_fault_between_two_readings_is_not_separation():
   ('short-none', False),
   ('none', True),
   ('another-plate', True),
-  ('another-plate-briefly', False),  # credible, but the second reading began under two seconds after the first ended
+  ('another-plate-briefly', False),  # another plate, but not shown for the two seconds that make it credible
+  ('another-plate-one-frame', False),  # a single frame of 65 in three seconds of none
   ('same-plate-other-unit', False),
 ])
 def test_regression_only_the_camera_letting_go_or_another_plate_separates_two_readings(between, confirmed):
@@ -432,7 +505,12 @@ def test_regression_only_the_camera_letting_go_or_another_plate_separates_two_re
   elif between == 'another-plate':
     bench.run(45, value=65 * MPH, map_mph=65)
   elif between == 'another-plate-briefly':
-    bench.run(HOLD_FRAMES - 1, value=65 * MPH, map_mph=65)
+    bench.run(HOLD_FRAMES, value=65 * MPH, map_mph=65)
+    bench.run(20, map_mph=65)
+  elif between == 'another-plate-one-frame':
+    bench.run(30, map_mph=65)
+    bench.run(1, value=65 * MPH, map_mph=65)
+    bench.run(30, map_mph=65)
   else:
     bench.run(45, value=70 * KPH, kph=True, map_mph=65)  # 45 mph is 72 km/h: the same plate after a unit change
   after = bench.run(100, value=45 * MPH, map_mph=65)
@@ -450,9 +528,6 @@ def test_the_same_plate_in_the_other_unit_is_not_another_plate_between_two_readi
   bench.run(15, map_mph=55)
   after = bench.run(200, value=40 * MPH, map_mph=55)
   assert all(c[0] != CAMERA for c in after) and bench.arbiter.reason == 'large-drop'
-  bench.run(30, value=50 * MPH, map_mph=55)  # another plate
-  bench.run(15, map_mph=55)
-  assert bench.run(200, value=40 * MPH, map_mph=55)[-1] == (CAMERA, 40 * MPH)
 
 
 def test_regression_a_rejected_value_does_not_renew_the_reading_it_interrupts():
@@ -678,6 +753,114 @@ def test_regression_a_lower_limit_ahead_is_anticipated_under_a_camera_reading(v,
   rig.doCleanups()
 
 
+def closing(start, v_mph, frame, floor=10.):
+  """Metres to the upcoming limit `frame` frames after it was `start` away, at a steady speed."""
+  return max(floor, start - v_mph * MPH * DT * frame)
+
+
+@pytest.mark.parametrize('case', ['live', 'retained'])
+def test_regression_an_upcoming_limit_above_the_limit_in_force_is_not_applied_before_its_sign(case):
+  """I7. A lower limit is in force (the map's own 45, live; or a camera 45, retained after its lapse with no map
+  limit), a new 75 appears on the camera and the map's next limit is 55, 150 m ahead at 70 mph. The 55 is below the
+  reading but above what is in force: taking it up would be a raise before its sign."""
+  oracle = PlannerOracle(80, map_mph=45 if case == 'live' else 0)
+  here = 45 if case == 'live' else 0
+  if case == 'live':
+    assert oracle.run(120, map_mph=45, v=70)[-1] == 51.75
+  else:
+    assert oracle.run(120, value=45 * MPH, v=70)[-1] == 51.75
+    assert oracle.run(200, v=70)[-1] == 51.75  # lapsed: retained
+  targets = [oracle.frame(value=75 * MPH, map_mph=here, ahead=55, distance=closing(150., 70, k), v=70) for k in range(300)]
+  assert targets == [51.75] * 300  # neither the 55 before its sign nor the 75 over the 55 that is coming
+  after = oracle.run(120, value=75 * MPH, map_mph=55, v=70)  # in the zone, the 75 still showing
+  assert after[:HOLD_FRAMES] == [51.75] * HOLD_FRAMES and after[-1] == 63.25 and max(after) == 63.25
+  assert resolved(oracle.rig) == (LimitSource.map, 55)
+  oracle.rig.doCleanups()
+
+
+def test_regression_an_upcoming_limit_above_the_limit_in_force_metric_fixed_offset():
+  """The same in km/h with a fixed +5 km/h offset: 70 in force (target 75 km/h), a new 120 on the camera, 90 ahead."""
+  rig = make_rig(map_mph=0, selection=80)
+  params, resolver, state = rig.sla.params, rig.planner.resolver, rig.sm['carStateSP']
+  params.put_bool('IsMetric', True)
+  params.put('SpeedLimitOffsetType', 1)  # fixed
+  params.put('SpeedLimitValueOffset', 5)
+  resolver.frame = 0
+  rig.sm['liveMapDataSP'].speedLimit, rig.sm['liveMapDataSP'].speedLimitValid = 70 * KPH, True
+  rig.drive(6., 70)
+  in_force = rig.drive(DT, 70)[1]
+  assert in_force == pytest.approx(75 * KPH / MPH, abs=0.01)
+  camera(rig, 1)
+  state.rivianCameraLimit = 120 * KPH
+  for k in range(300):
+    ahead_limit(rig, 90 * KPH / MPH, closing(150., 70, k))
+    assert rig.drive(DT, 70)[1] == pytest.approx(in_force, abs=1e-6)
+  ahead_limit(rig, 0, 0.)
+  rig.sm['liveMapDataSP'].speedLimit = 90 * KPH
+  assert rig.drive(6., 70)[1] == pytest.approx(min(80., 95 * KPH / MPH), abs=0.01)
+  rig.doCleanups()
+
+
+@pytest.mark.parametrize('start', [310., 500.])
+@pytest.mark.parametrize('slowest', [55, 62])
+@pytest.mark.parametrize('here', [45, 65])
+def test_regression_an_anticipated_reduction_is_kept_as_the_truck_slows_towards_it(start, slowest, here):
+  """I7. Camera 75 in force over the map's 45 (or 65, where the anticipation is the resolver's own), the next limit
+  55: from 80 mph the truck brakes for the 55, and as it slows the anticipation distance shrinks to nothing. The 55
+  keeps its place until the truck is in its zone."""
+  oracle = PlannerOracle(80, map_mph=here)
+  oracle.run(100, map_mph=here, v=80)
+  assert oracle.run(100, value=75 * MPH, map_mph=here, v=80)[-1] == 80.
+  v, metres, taken, targets = 80., start, None, []
+  while metres > 5.:
+    target = oracle.frame(value=75 * MPH, map_mph=here, ahead=55, distance=metres, v=v)
+    targets.append(target)
+    if target == 63.25:
+      taken = metres if taken is None else taken
+      v = max(float(slowest), v - 2. / MPH * DT)  # braking at 2 m/s^2
+    metres -= v * MPH * DT
+  assert taken is not None and v == slowest  # slower than the 55's own target of 63.25: no longer in anticipation range
+  first = targets.index(63.25)
+  assert targets[:first] == [80.] * first and targets[first:] == [63.25] * (len(targets) - first)
+  assert oracle.seen['held'] > 0 and resolved(oracle.rig) == (LimitSource.map, 55)
+  after = oracle.run(200, value=75 * MPH, map_mph=55, v=v)  # in the zone
+  assert after == [63.25] * 200
+  oracle.rig.doCleanups()
+
+
+@pytest.mark.parametrize('current', [0, 55])
+@pytest.mark.parametrize('shown', [75, 20, 45])
+def test_the_maps_own_anticipation_does_not_raise_the_target_under_another_reading(current, shown):
+  """I7 for the resolver's own anticipation: 35 in force, the resolver anticipating the map's next limit of 45, the
+  camera showing another plate. Where the map has no limit for the car's position the answer is none, not the 45; a
+  reading of 45 itself is the sign, and is answered. Below the map's own limit of 55 the anticipation stands."""
+  arbiter, sm = camera_priority.CameraPriority(), Bench()
+  answers = []
+  for frame in range(100):
+    sm.state = shown * MPH
+    answers.append(arbiter.update(sm, 45 * MPH, 'road', 25., 1000. + frame * DT, current * MPH, 80., 35 * MPH, 45 * MPH, 45 * MPH, 80.))
+  assert answers == [(MAP, (45 if shown == 45 or current else 0) * MPH)] * 100
+
+
+@pytest.mark.parametrize('release', ['withdrawn', 'replaced', 'moved-away', 'still-there'])
+def test_an_anticipated_reduction_is_let_go_only_when_the_map_lets_it_go(release):
+  bench = Bench()
+  bench.run(80, map_mph=45)
+  assert bench.run(80, value=75 * MPH, map_mph=45)[-1] == (CAMERA, 75 * MPH)
+  assert bench.run(60, value=75 * MPH, map_mph=45, ahead=55, distance=100.)[-1] == (MAP, 55 * MPH)
+  out_of_range = {'value': 75 * MPH, 'map_mph': 45, 'in_range': False}
+  assert bench.run(60, ahead=55, distance=60., **out_of_range) == [(MAP, 55 * MPH)] * 60  # too slow to be in range: kept
+  if release == 'withdrawn':
+    after = bench.run(5, **out_of_range)
+  elif release == 'replaced':
+    after = bench.run(5, ahead=65, distance=60., **out_of_range)
+  elif release == 'moved-away':
+    after = bench.run(5, ahead=55, distance=200., **out_of_range)
+  else:
+    after = bench.run(5, ahead=55, distance=75., **out_of_range)  # within the jitter the map and GPS allow
+  assert after == [(MAP, 55 * MPH) if release == 'still-there' else (CAMERA, 75 * MPH)] * 5
+
+
 @pytest.mark.parametrize('case', ['no-braking-needed', 'increase-over-the-reading', 'equal-to-the-reading', 'map-in-force', 'held-back-reading'])
 def test_anticipation_under_camera_priority_never_raises_and_only_brakes(case):
   rig = make_rig(map_mph=45, selection=80)
@@ -717,8 +900,10 @@ def test_oracles_reject_what_they_should():
   assert not separately_read_before([none] * 50 + [reading], 50)
   assert not separately_read_before([reading] * 5 + [rejected] * 45 + [reading], 50)
   assert not separately_read_before([reading] * 5 + [none] * 30 + [rejected] + [none] * 30 + [reading], 66)
-  assert separately_read_before([reading] * 5 + [other] * 45 + [reading], 50)
-  assert not separately_read_before([reading] * 5 + [other] * 39 + [reading], 44)
+  assert separately_read_before([reading] * 5 + [other] * 41 + [reading], 46)
+  assert not separately_read_before([reading] * 5 + [other] * 40 + [none] * 20 + [reading], 65)
+  assert not separately_read_before([reading] * 5 + [none] * 30 + [other] + [none] * 30 + [reading], 66)
+  assert not separately_read_before([reading] * 5 + [other] * 30 + [Frame('R', 55 * MPH, False)] * 30 + [reading], 65)  # two plates, neither for 2 s
   assert not separately_read_before([reading] * 5 + [metric] * 45 + [reading], 50)
   rearmed = [none] * 41
   assert evidence_frame([reading] * 5, 4) is None  # showing from the start
@@ -732,11 +917,3 @@ def test_oracles_reject_what_they_should():
   assert [kind(85 * MPH, False), kind(8 * MPH, False), kind(0., False), kind(45 * MPH, True)] == ['X', 'X', 'N', 'F']
   assert [kind(130 * KPH, False, True), kind(135 * KPH, False, True), kind(80 * MPH, False), kind(75 * MPH, False)] == ['R', 'X', 'X', 'R']
   assert other_unit(65, False) == (105, True) and other_unit(105, True) == (65, False) and other_unit(45, False) == (70, True)
-  tracked = Qualified()
-  for _ in range(HOLD_FRAMES - 1):
-    tracked.frame(reading, 55 * MPH, 0.)
-  assert tracked.targets() == []
-  tracked.frame(reading, 65 * MPH, 55 * MPH)  # the 55 moves from the map's current limit to its upcoming one
-  assert sorted(round(target, 2) for target in tracked.targets()) == [51.75, 63.25]
-  tracked.frame(none, 65 * MPH, 0.)
-  assert tracked.targets() == []

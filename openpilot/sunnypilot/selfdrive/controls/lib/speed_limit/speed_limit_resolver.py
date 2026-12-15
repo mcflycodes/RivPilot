@@ -161,7 +161,8 @@ class SpeedLimitResolver:
   def _get_from_map_data(self, sm: messaging.SubMaster) -> None:
     self._reset_limit_sources(SpeedLimitSource.map)
     self.map_current_limit = 0.
-    self.map_ahead = 0., 0.  # the next limit and its distance, once within anticipation distance of it
+    self.map_next = 0., 0.  # the map's next limit and the distance to it
+    self.map_ahead = 0., 0.  # the same, once within anticipation distance of it
     self._process_map_data(sm)
 
   def _process_map_data(self, sm: messaging.SubMaster) -> None:
@@ -193,6 +194,8 @@ class SpeedLimitResolver:
     # Anticipate only a lower sign, using the offset target and enough distance to
     # qualify it before braking must start. Never authorize an increase before its sign.
     ahead_target = self._offset_target(next_speed_limit)
+    if next_speed_limit > 0.:
+      self.map_next = next_speed_limit, distance_to_speed_limit_ahead
     if 0. < next_speed_limit and ahead_target < self.v_ego:
       braking_distance = max(0., (ahead_target ** 2 - self.v_ego ** 2) / (2. * LIMIT_ADAPT_ACC))
       if distance_to_speed_limit_ahead <= braking_distance + self.v_ego * HOLD:
@@ -246,17 +249,24 @@ class SpeedLimitResolver:
     try:
       choice, limit = arbiter.update(sm, map_limit, road_identity(sm), self.v_ego, time.monotonic(),
                                      self.map_current_limit, self.distance_solutions[SpeedLimitSource.map],
-                                     float(getattr(self, "applied_limit", 0.)), self.map_ahead[0])
+                                     float(getattr(self, "applied_limit", 0.)), self.map_ahead[0], *self.map_next)
     except Exception as error:
       arbiter.reset()
       arbiter.distrust()
       log_exception(self, "Camera priority failed closed", error)
       return source
     if choice != camera_priority.CAMERA:
-      if 0. < limit == self.map_ahead[0] and limit != map_limit:
-        # The upcoming map limit, below the camera reading that was in force.
-        self.limit_solutions[SpeedLimitSource.map], self.distance_solutions[SpeedLimitSource.map] = self.map_ahead
+      if limit == map_limit:
+        return source
+      if limit > 0. and abs(limit - self.map_next[0]) < 1e-3 and limit != self.map_current_limit:
+        # The upcoming map limit, taken up in place of a higher camera reading.
+        self.limit_solutions[SpeedLimitSource.map], self.distance_solutions[SpeedLimitSource.map] = self.map_next
         return SpeedLimitSource.map
+      if limit == 0.:
+        # The resolver's anticipation declined (it would have raised the target before its sign, where the map has
+        # no limit for the car's position): no map limit.
+        self.limit_solutions[SpeedLimitSource.map] = self.distance_solutions[SpeedLimitSource.map] = 0.
+        return SpeedLimitSource.none
       return source
     self.limit_solutions[SpeedLimitSource.car] = limit
     self.distance_solutions[SpeedLimitSource.car] = 0.
