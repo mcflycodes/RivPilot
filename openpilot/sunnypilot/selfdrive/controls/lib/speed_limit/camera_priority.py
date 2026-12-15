@@ -21,8 +21,8 @@ Rules, in order. Whenever the camera is not offered the answer is the map soluti
       road name) after this reading began and is now below it. The camera repeats a reading for about 20 s and can
       carry it past a sign it missed; a reading that predates the map's change is not evidence against it.
    Camera priority returns with the next distinct reading.
-5. Large drop: a reading more than LARGE_DROP below the limit in force, or at or below LOW_LIMIT from HIGH_LIMIT or
-   more, is held back (school-zone "when flashing", ramp advisory and work-zone plates read as plain limits) until a
+5. Large drop: a reading LARGE_DROP (15 mph) or more below the limit in force is held back (school-zone "when
+   flashing", ramp advisory, truck and work-zone plates read as plain limits) until a
    second, separate reading of the same value arrives within CONFIRM_DISTANCE. Separate means the first reading ended
    on a sound message (a lapse to "none" or another value, not a fault) at least HOLD seconds earlier. Held back means
    not applied: no deceleration is commanded on the first reading, and the confirmed one uses the ordinary
@@ -50,9 +50,7 @@ DEFAULT_MAX_KPH = 130.
 US_STATE_MAX_MPH = {"ID": 80., "MT": 80., "NV": 80., "ND": 80., "OK": 80., "SD": 80., "TX": 85., "UT": 80., "WY": 80.}
 MIN_PLAUSIBLE = 5.5  # m/s (about 12 mph, 20 km/h): below every posted road limit the camera has reported
 
-LARGE_DROP = 25. * CV.MPH_TO_MS  # a drop of more than this below the limit in force needs a second reading
-LOW_LIMIT = 25. * CV.MPH_TO_MS  # ... as does a reading at or below this
-HIGH_LIMIT = 45. * CV.MPH_TO_MS  # ... when the limit in force is at least this
+LARGE_DROP = 15. * CV.MPH_TO_MS  # a drop of this much or more below the limit in force needs a second reading
 CONFIRM_DISTANCE = 3000.  # m after a held-back reading ends within which a separate reading of the same value confirms it
 REFERENCE_DISTANCE = MAX_HOLD_DISTANCE  # m the last limit in force stays the large-drop reference once nothing is live
 REQUALIFY = 2. * HOLD  # s an unsteady camera's next reading must stay sound and unchanged before it is offered
@@ -106,8 +104,7 @@ class CameraPriority:
     self.run_since, self.run_value, self.run_confirmed, self.pending_live = None, 0., False, False
 
   def _large_drop(self, camera: float, reference: float) -> bool:
-    return reference > 0. and (reference - camera > LARGE_DROP + AGREEMENT_TOLERANCE
-                               or (camera <= LOW_LIMIT + AGREEMENT_TOLERANCE and reference >= HIGH_LIMIT - AGREEMENT_TOLERANCE))
+    return reference > 0. and reference - camera >= LARGE_DROP - AGREEMENT_TOLERANCE
 
   def update(self, sm, map_limit: float, road: str, v_ego: float, now: float, map_current: float = 0., map_distance: float = 0.) -> tuple[str, float]:
     """(MAP, map_limit) or (CAMERA, reading) for this frame. map_limit is the resolver's map solution, map_current the
@@ -173,7 +170,9 @@ class CameraPriority:
         self.reason = "map-newer"
         return MAP, map_limit
     if not self.run_confirmed:
-      if self._large_drop(camera, map_limit if map_limit > 0. else self.reference):
+      # The limit in force: what was offered on the previous frame (the camera's own earlier reading while it is the
+      # limit, else the map), or the last one within REFERENCE_DISTANCE once nothing is live.
+      if self._large_drop(camera, self.reference if self.reference > 0. else map_limit):
         if (self.pending is not None and not self.pending_live and same(camera, self.pending[0])
             and self.run_since - self.pending[2] >= HOLD):
           self.pending = None  # the second, separate reading of the same value

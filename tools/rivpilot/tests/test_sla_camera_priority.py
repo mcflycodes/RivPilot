@@ -117,10 +117,10 @@ def test_valid_camera_replaces_a_target_held_after_map_loss():
 
 
 def test_camera_lapse_returns_to_the_map_through_qualification(rig):
-  camera(rig, 45)
-  assert rig.drive(STEP, 50)[1] == pytest.approx(51.75)
+  camera(rig, 55)
+  assert rig.drive(STEP, 50)[1] == pytest.approx(63.25)
   camera(rig, 0)
-  assert rig.targets(HOLD_FRAMES) == [51.75] * HOLD_FRAMES  # no step up until the map limit has qualified
+  assert rig.targets(HOLD_FRAMES) == [63.25] * HOLD_FRAMES  # no step up until the map limit has qualified
   assert rig.targets(100) == [74.75] * 100
   assert applied(rig) == (LimitSource.map, 65) and not lost_event(rig) and reason(rig) == 'none'
 
@@ -222,7 +222,9 @@ def test_map_rise_does_not_lift_a_live_lower_reading(rig):
 
 
 @pytest.mark.parametrize('map_mph,camera_mph,held_back', [(45, 20, True), (45, 25, True), (75, 45, True), (65, 35, True),
-                                                           (65, 40, False), (40, 25, False), (35, 20, False)])
+                                                           (65, 40, True), (40, 25, True), (35, 20, True), (65, 50, True),
+                                                           (75, 60, True), (65, 55, False), (45, 35, False), (40, 30, False),
+                                                           (75, 65, False)])
 def test_large_drop_needs_a_second_separate_reading(map_mph, camera_mph, held_back):
   rig = make_rig(map_mph=map_mph, selection=85)
   before, after = min(85., map_mph * 1.15), camera_mph * 1.15
@@ -269,6 +271,22 @@ def test_large_drop_is_not_confirmed_by_itself_a_fault_another_value_or_a_far_re
     camera(rig, 0)
     rig.drive(CONFIRM_DISTANCE / (80 * MPH) + 1., 80)  # forget this reading before the next case
   rig.doCleanups()
+
+
+def test_large_drop_is_measured_from_the_limit_in_force(rig):
+  camera(rig, 55)  # 10 below the mapped 65
+  assert rig.drive(STEP, 50)[1] == pytest.approx(63.25)
+  camera(rig, 45)  # the next sign while 55 is in force: 10 below it, though 20 below the map
+  assert rig.drive(STEP, 50)[1] == pytest.approx(51.75) and applied(rig) == (LimitSource.car, 45)
+  camera(rig, 0)
+  rig.drive(STEP, 50)  # the reading lapses and the map's 65 is in force again
+  assert applied(rig) == (LimitSource.map, 65)
+  camera(rig, 45)  # now a 20 mph drop on one reading: held back
+  assert rig.targets(200, 50) == [74.75] * 200 and reason(rig) == 'large-drop'
+  camera(rig, 0)
+  rig.drive(LAPSE, 50)
+  camera(rig, 45)  # the second sign
+  assert rig.drive(STEP, 50)[1] == pytest.approx(51.75)
 
 
 def test_large_drop_reference_is_the_held_limit_when_the_map_is_gone(rig):

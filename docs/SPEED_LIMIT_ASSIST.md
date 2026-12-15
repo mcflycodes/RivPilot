@@ -304,7 +304,7 @@ camera uses the same deceleration as a limit drop from the map; there is no new 
 | No reading: the natural lapse about 20 s after a sign, a camera fault, stale or missing camera data | The map limit, after its own 2 s hold. No map limit either: the last target is retained, as after map loss |
 | Reading above the region's maximum posted limit, or below 5.5 m/s (about 12 mph) | Rejected, never clamped: the map |
 | The map anticipates a lower limit ahead, or its limit or road changed after the reading began, and the map is now lower | The map, until the camera reads a new sign |
-| Large drop: more than 25 mph below the limit in force, or to 25 mph or less from 45 mph or more | Held back until a second, separate reading of the same value within 3 km |
+| Large drop: 15 mph or more below the limit in force | Held back until a second, separate reading of the same value within 3 km |
 | A reading that ended in under 2 s (flicker) | The next reading must stay unchanged for 4 s before it counts |
 
 Details:
@@ -324,10 +324,13 @@ Details:
 - **Missed signs.** A reading can outlive its zone when the camera misses the next sign. A
   lower map limit that is ahead, or that began after the reading did, therefore wins. A reading
   taken inside the lower map zone is newer than the map's change and wins again.
-- **Large drops.** School-zone "when flashing" plates, ramp advisories and work-zone signs can be
-  read as plain limits. The first such reading changes nothing; a repeat on a separate sign
-  applies it. A real single-sign drop of that size without a map limit is therefore missed
-  until the driver acts, as it was before camera priority.
+- **Large drops.** School-zone "when flashing" plates, ramp advisories and truck plates can be
+  read as plain limits. A reading 15 mph or more below the limit in force (the camera's own
+  earlier reading while it is the limit, otherwise the map's) changes nothing the first time; a
+  repeat on a separate sign applies it. Steps of less than 15 mph apply on one reading, so a
+  posted 65, 55, 45 sequence is followed sign by sign. The cost: a real drop of 15 mph or more
+  that is posted once, including a work-zone limit, is not followed until a second sign or the
+  map shows it. The driver must slow for it, as before camera priority.
 - **Variable signs.** An electronic sign that differs from the map is followed while the camera
   reports it (about 20 s per sign). Between signs the map limit returns, so on a long variable
   stretch the target follows the map again until the next sign.
@@ -339,8 +342,8 @@ Tests: `tools/rivpilot/tests/test_sla_camera_priority.py` (synthetic schedules t
 resolver, qualification, Assist state machine and planner). Evidence so far is unit tests and
 an offline replay of recorded drives against a public posted-limit inventory. Camera priority
 has **not** been driven. Known limits: the camera reads truck, advisory, school and work-zone
-plates as limits; a static inventory cannot grade temporary limits; and smaller drops (15 to 25
-mph) are applied on a single reading.
+plates as limits; a static inventory cannot grade temporary limits; drops of less than 15 mph are
+applied on a single reading; and real single-sign drops of 15 mph or more are held back.
 
 ## Build 4 defaults and camera signs
 
