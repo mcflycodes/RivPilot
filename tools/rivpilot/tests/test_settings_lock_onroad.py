@@ -30,7 +30,7 @@ SUNNYLINKD = ROOT / "openpilot/sunnypilot/sunnylink/athena/sunnylinkd.py"
 STEERING = ROOT / "openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering.py"
 
 LOCKED = ("RivPilotCombinedSpeed", "LegacySpeedControl", "RivPilotPersonalitySpeedOffset", "RivPilotSpeedRecovery",
-          "SpeedLimitSignConfirmedRaise", "RivianEnableAngleSteering", "RivianAngleSteerMinSpeed",
+          "SpeedLimitSignConfirmedRaise", "RivPilotSetSpeedCeiling", "RivianEnableAngleSteering", "RivianAngleSteerMinSpeed",
           "RivianOfftrackCompensationEnabled", "RivianOfftrackCompensationGain")
 NO_SETTINGS_CONTROL = ("RivPilotSpeedRecovery",)  # on no settings screen and not on the sunnylink page
 # read once when a drive starts (the Rivian car state and the car interface), so a remote write cannot change the

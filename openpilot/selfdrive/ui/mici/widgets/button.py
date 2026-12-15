@@ -436,7 +436,10 @@ class BigMultiParamToggle(BigMultiToggle):
     self._load_value()
 
   def _load_value(self):
-    self.set_value(self._options[self._params.get(self._param) or 0])
+    # A stored value outside the options (an older or newer build, a bad write) shows the first option: no IndexError
+    # while the settings screen is built.
+    index = self._params.get(self._param) or 0
+    self.set_value(self._options[index if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(self._options) else 0])
 
   def _handle_mouse_release(self, mouse_pos: MousePos):
     super()._handle_mouse_release(mouse_pos)

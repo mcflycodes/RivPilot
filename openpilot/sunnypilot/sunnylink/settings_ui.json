@@ -1257,7 +1257,32 @@
                   "key": "SpeedLimitSignConfirmedRaise",
                   "widget": "toggle",
                   "title": "Sign-Confirmed Raise",
-                  "description": "Off by default. Assist may exceed your set speed, up to the limit plus offset, once the map limit and a fresh camera sign read exactly the same value. It holds up to 5 mi (8 km) on the same road while the camera shows no sign. Back to your set speed on a different reading, a camera fault, a limit or road change, Resume or disengagement.",
+                  "description": "Off by default. No effect while Set Speed Ceiling is Always. With Highways or Never: Assist may exceed your set speed, up to the limit plus offset, once the map limit and a fresh camera sign read exactly the same value. It holds up to 5 mi (8 km) on the same road while the camera shows no sign. Back to your set speed on a different reading, a camera fault, a limit or road change, Resume or disengagement.",
+                  "enablement": [
+                    {
+                      "type": "offroad_only"
+                    }
+                  ]
+                },
+                {
+                  "key": "RivPilotSetSpeedCeiling",
+                  "widget": "multiple_button",
+                  "title": "Set Speed Ceiling",
+                  "description": "Whether Speed Limit Assist may go above your set speed. Always: never above it (default). Highways: the set speed caps at limits of 65 mph (105 km/h) and above; below that Assist may go to the limit plus offset. Never: Assist aims for the limit plus offset whatever the set speed. Going above the set speed needs a live, qualified limit, and with Sign-Confirmed Raise on also a sign confirmation (the camera and the map agreed, held up to 5 mi (8 km) while the camera shows no sign).",
+                  "options": [
+                    {
+                      "value": 0,
+                      "label": "Always"
+                    },
+                    {
+                      "value": 1,
+                      "label": "Highways"
+                    },
+                    {
+                      "value": 2,
+                      "label": "Never"
+                    }
+                  ],
                   "enablement": [
                     {
                       "type": "offroad_only"

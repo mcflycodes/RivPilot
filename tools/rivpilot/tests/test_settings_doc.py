@@ -15,7 +15,7 @@ KEYS = ROOT / 'openpilot/common/params_keys.h'
 CP = SimpleNamespace(brand='rivian', openpilotLongitudinalControl=True, pcmCruise=True)
 CP_SP = SimpleNamespace(pcmCruiseSpeed=True)
 # User-facing parameters RivPilot added (params_keys.h); the defaults version marker is internal.
-RIVPILOT_SETTINGS = {'SpeedLimitAssistLossChime', 'SpeedLimitSignConfirmedRaise', 'RivPilotPersonalitySpeedOffset',
+RIVPILOT_SETTINGS = {'RivPilotSetSpeedCeiling', 'SpeedLimitAssistLossChime', 'SpeedLimitSignConfirmedRaise', 'RivPilotPersonalitySpeedOffset',
                      'RivPilotSpeedRecovery', 'RivPilotCombinedSpeed'}
 # Every line from the separator to the end of the table is a row, and each row has exactly four cells: a backticked
 # params default, then exactly one of the three initialization policies ("`value`" written always, "`value` if

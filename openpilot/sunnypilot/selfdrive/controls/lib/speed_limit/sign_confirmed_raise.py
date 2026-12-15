@@ -141,6 +141,25 @@ def road_identity(sm) -> str:
     return ""
 
 
+def stored_setting(params) -> bool | None:
+  """The stored setting: True, False, or None when it cannot be told. get_bool() is no use here: it compares the
+  file's bytes with "1", so a file that cannot be opened, is empty or holds anything else reads as False, the same as
+  an explicit off. get() without a default returns None for an empty, missing or unreadable value (it cannot tell
+  those apart) and casts any other bytes but "1" to False, so an off is accepted only when the file's bytes are
+  exactly "0". A missing key is therefore unknown too; the manager writes every key's default at start, so a running
+  system has "0" or "1" stored."""
+  value = params.get(PARAM)
+  if value is True:
+    return True
+  if value is False:
+    try:
+      with open(params.get_param_path(PARAM), "rb") as stored:
+        return False if stored.read() == b"0" else None
+    except OSError:
+      return None
+  return None
+
+
 class SignConfirmedRaise:
   """Per-planner state of the opt-in raise. As a class attribute of the planner it hands each planner its own
   instance on first use (like FreshLimit); the shadow observer has none and keeps the build-4 contract."""
@@ -148,6 +167,7 @@ class SignConfirmedRaise:
   def __init__(self):
     self.frame = -1
     self.enabled = False
+    self.setting_known = False  # the last read of the setting succeeded; until then nothing may exceed the selection
     self.confirmed: tuple | None = None  # (map limit m/s, road identity) of the held agreement
     self.distance = 0.  # m driven since the last agreement (measured speed times elapsed time, by magnitude)
     self.last_now: float | None = None  # monotonic time of the previous update, for the distance
@@ -171,7 +191,13 @@ class SignConfirmedRaise:
   def read_params(self, params) -> None:
     self.frame += 1
     if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
-      self.enabled = bool(params.get_bool(PARAM))
+      # A read that fails or tells nothing (stored_setting) leaves the setting unknown, which is neither on nor off:
+      # no raise here, and the set-speed ceiling (set_speed_ceiling.py) keeps the target under the selection until a
+      # read gives an explicit stored value.
+      self.enabled = self.setting_known = False
+      value = stored_setting(params)
+      if value is not None:
+        self.enabled, self.setting_known = value, True
 
   def _reset(self):
     self.confirmed = self.inhibit = self.none_since = self.road_prev = self.selection_prev = self.last_now = None

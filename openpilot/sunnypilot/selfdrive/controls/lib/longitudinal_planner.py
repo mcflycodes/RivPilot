@@ -19,6 +19,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist 
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import assist_safety, shadow  # device-patch sla-safety
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.limit_freshness import FreshLimit  # device-patch sla-fresh
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.sign_confirmed_raise import SignConfirmedRaise
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.set_speed_ceiling import SetSpeedCeiling
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.models.helpers import get_active_bundle
@@ -41,6 +42,7 @@ class LongitudinalPlannerSP:
   dt: float
   mpc: "LongitudinalMpc"
   fresh_limit = FreshLimit()  # device-patch sla-fresh: the limit SLA sees, debounced both ways (one per planner)
+  set_speed_ceiling = SetSpeedCeiling()  # Build 11: whether the set speed caps Speed Limit Assist (default: always)
   sign_raise = SignConfirmedRaise()  # Build 6: opt-in raise above the selection on exact camera and map agreement
 
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP, mpc):

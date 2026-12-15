@@ -16,6 +16,7 @@ ONROAD_LOCKED_PARAMS = frozenset({
   "RivPilotPersonalitySpeedOffset",  # planner and Speed Limit Assist
   "RivPilotSpeedRecovery",           # planner: clear-road speed recovery
   "SpeedLimitSignConfirmedRaise",    # Speed Limit Assist: may raise the target above the set speed
+  "RivPilotSetSpeedCeiling",         # Speed Limit Assist: whether the set speed caps the target
   "RivianEnableAngleSteering",       # Rivian car controller: angle or torque steering
   "RivianAngleSteerMinSpeed",        # Rivian car controller: speed below which steering uses torque
   "RivianOfftrackCompensationEnabled",  # controlsd: rear-axle off-tracking compensation of the steering target

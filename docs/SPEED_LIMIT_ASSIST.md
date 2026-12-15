@@ -454,6 +454,22 @@ After installation, check the comma four speed-limit sign (top right, left of th
 dot) on the parked device for readability. Its placement has not been validated on-device;
 the tici sign behavior is unchanged.
 
+## Set speed ceiling
+
+`RivPilotSetSpeedCeiling` (default 0) decides whether the driver's set speed caps the Assist
+target: 0 always, 1 only while the limit in force is 65 mph or more, 2 never. With 1 or 2 the
+target may be `min(limit + offset, vehicle ceiling)` above the selection, but only while engaged
+with Assist active on a qualified limit that is live this frame (not in the data-loss grace, not
+retained, not after a fault) and with no driver release of a held limit. Otherwise the target is
+the capped one, so a lost limit returns the truck to the set speed. The source of the limit
+(camera or map) never changes the target. The setting also governs the sign-confirmed raise
+below: with 0 nothing exceeds the selection whatever `SpeedLimitSignConfirmedRaise` is; with 1
+or 2, that setting on means exceeding it needs a sign confirmation in force (the exact camera and map agreement with its hold
+and cancel rules), and off means any live qualified limit is enough. Code:
+`openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/set_speed_ceiling.py`; tests:
+`tools/rivpilot/tests/test_sla_set_speed_ceiling.py`. See
+[the settings reference](SETTINGS.md#set-speed-ceiling). Not driven.
+
 ## Build 6: sign-confirmed raise (opt-in)
 
 **Off by default.** With **Sign-Confirmed Raise** (`SpeedLimitSignConfirmedRaise`) on,
