@@ -74,7 +74,7 @@ what each settings screen does, and some comma 3X screens do not lock. Each entr
 change takes effect. Change settings while parked.
 
 sunnylink's remote settings interface writes most values at any time, whatever its page greys
-out. In builds after Build 10, the device itself refuses a remote write of these ten while
+out. From Build 11, the device itself refuses a remote write of these ten while
 driving, because each is reread during a drive: `RivPilotCombinedSpeed`, `LegacySpeedControl`,
 `RivPilotPersonalitySpeedOffset`, `RivPilotSpeedRecovery`, `SpeedLimitSignConfirmedRaise`, `RivPilotSetSpeedCeiling`,
 `RivianEnableAngleSteering`, `RivianAngleSteerMinSpeed`, `RivianOfftrackCompensationEnabled`
@@ -84,8 +84,8 @@ settings in the same request are still saved. Other remotely writable settings, 
 inherited sunnypilot ones, are still written remotely while driving.
 
 A few values are never written remotely, parked or driving; a request for one is skipped without
-an error. These are sunnypilot's own list (SSH keys, ADB, accepted terms and similar) and, in
-builds after Build 10, the state the device manages itself: `IsOffroad`, which the refusal above
+an error. These are sunnypilot's own list (SSH keys, ADB, accepted terms and similar) and, from
+Build 11, the state the device manages itself: `IsOffroad`, which the refusal above
 relies on, and the Rivian steering-mode state `RivianForceTorqueSteerReq`,
 `RivianForceTorqueSteer`, `RivianAngleSteerPhase` and `RivianAngleSaturated`. The steering-mode
 button on the driving screen still works. The refusal and these blocks have host tests only;
@@ -97,7 +97,7 @@ they have not been tried on a device.
 
 Caps the cruise target at the speed limit plus your offset, with a 2-second qualification
 hold, a data-loss grace and manual override. Assist never raises the target above the speed you
-selected unless the set speed ceiling allows it (default: never). On Rivian in Assist mode the limit is the truck's
+selected unless the set speed ceiling allows it (default: never). From Build 11, on Rivian in Assist mode, the limit is the truck's
 camera sign reading while it has a sound, plausible one (higher or lower than the map), and
 the map limit otherwise; the camera reading lapses about 20 s after each sign. Guards: readings
 above 75 mph (130 km/h for a km/h reading) are ignored, a lower map limit that is ahead or newer than the
@@ -112,7 +112,8 @@ priority has not been driven yet. See
 - Param: `SpeedLimitMode`. Greyed out while driving on the comma four and in sunnylink; the
   comma 3X screen does not lock it.
 - Applies: the planner rereads it every 3 seconds.
-- Validation: driven on one Gen 1 R1T.
+- Validation: driven on one Gen 1 R1T with the map limit. Camera priority (Build 11): offline
+  replay and synthetic tests only; not driven.
 
 ### Speed limit offset and source
 

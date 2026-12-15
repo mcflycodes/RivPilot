@@ -1,3 +1,14 @@
+RivPilot Build 11
+=================
+* Changed for every Rivian using Speed Limit Assist in Assist mode: when the truck's camera and the map disagree about the speed limit, RivPilot now follows the camera, whether its limit is higher or lower. The map is used when the camera has no valid reading, and when the map's limit is lower and is either just ahead or newer than the sign. There is no setting to turn this off in Assist mode.
+* Changed by default, also on existing installs: the new Set Speed Ceiling setting starts on Always, so Speed Limit Assist never aims above your set speed, even with Sign-Confirmed Raise on. If you used Sign-Confirmed Raise to go above it, leave that on and choose Never to get the old behaviour back. If you did not, your set speed was already the ceiling.
+* Set Speed Ceiling's other choices: Highways keeps the ceiling only where the limit is 65 mph or more; Never removes it. Assist can then go up to the limit plus your offset (85 mph at most). With Sign-Confirmed Raise off, a limit from the camera or the map alone is enough for that. Change it only while parked.
+* Slow down yourself for big drops: a camera reading 15 mph or more below the current limit is ignored until a second sign repeats it or the map shows it. Smaller drops are followed at the first sign, and the camera can mistake school-zone, work-zone, ramp or truck signs for the limit. Readings above 75 mph (130 km/h) or below about 12 mph are ignored.
+* RivPilot now also slows ahead of a lower map limit while the camera still shows a higher one, and holds that slowdown until the new limit starts.
+* A camera reading ends about 20 seconds after its sign. If the map has no limit either, RivPilot keeps the last target and shows "Speed limit data lost, holding" without a chime. Camera faults still chime, unless you turned that chime off.
+* sunnylink can no longer change ten driving settings while you drive, including Combined Speed, Sign-Confirmed Raise, Set Speed Ceiling and angle steering, and can never change the Rivian steering-mode state. On the comma 3X, Always-Torque Below Speed is now locked while driving. docs/SETTINGS.md has the full list.
+* None of these changes has been driven yet: they have tests only, plus offline replay of recorded drives for the camera and map changes. Watch the signs and be ready to take over.
+
 RivPilot Build 10
 =================
 * Combined Speed is now off by default on fresh installs. Builds 4 to 9 turned it on automatically once, at the first parked startup after the comma had learned the truck, even though it was described as off. Existing installs keep their current setting: check it in Settings while parked and turn it off if you did not choose it. Combined Speed itself is unchanged: experimental, with offline replay evidence only.
@@ -27,6 +38,64 @@ RivPilot Build 8
 * Fix the Cheddar model's lead-output parsing and separate its recurrent input and output buffers.
 * Add an offline drive-report tool.
 * Update the certifi and urllib3 dependencies.
+
+## Build 11 technical notes
+
+- Camera priority (#104), on the supported Rivian in Assist mode only. A sound, plausible camera
+  reading (`carStateSP.rivianCameraLimit`) is the limit, higher or lower than the map; the map
+  limit is the fallback. `speed_limit/camera_priority.py` only chooses which limit is offered: the
+  2-second qualification, grace, retention, offsets, ceilings and deceleration are the existing
+  ones. Off, Information and Warning modes and every other car resolve limits as before.
+  - A reading 15 mph or more below the limit Assist has applied or is holding needs a second,
+    separate reading of the same value within 3 km, with no camera fault in between. A reading that
+    ended in under 2 s makes the next one wait 4 s.
+  - A lower map limit that is ahead, or that changed after the reading began, wins until the
+    camera reads a new sign, and stays in force if the map then has no limit to offer.
+  - Readings above 75 mph (130 km/h for a km/h reading) or below 5.5 m/s (about 12 mph) are
+    rejected, never clamped. An 80 mph sign is therefore not used, and the map limit stays.
+  - An upcoming lower map limit is anticipated under a camera reading too. It never raises the
+    target. Once taken up it holds until its zone starts, the map withdraws or replaces it (a map
+    gap of up to 2 s does not count), or the distance to it grows by more than 30 m.
+  - A natural camera lapse (about 20 s after a sign) with no map limit keeps the last target and
+    shows the holding message once, without a chime. A camera fault or a lost map limit still
+    follows `SpeedLimitAssistLossChime`.
+  - Known limits: the camera reads truck, advisory, school and work-zone plates as limits; drops
+    of less than 15 mph apply on one reading; a real drop of 15 mph or more that is posted once is
+    not followed until a second sign or the map shows it; between variable electronic signs the map
+    limit returns; and if the map keeps reporting a next limit at 0 m without making it current,
+    that lower limit stays held.
+  - Evidence: synthetic and randomized tests, and an offline replay of recorded drives against a
+    public posted-limit inventory: less time above the posted limit, and more time well under it,
+    mostly at temporary work-zone limits the inventory lacks. The replay predates the last two
+    fixes (the map-loss and map-gap rules above), which have tests only. Not driven.
+- Set Speed Ceiling (#105): `RivPilotSetSpeedCeiling`, 0 Always (default), 1 Highways, 2 Never. It
+  is a new param, so existing installs read the default without a migration.
+  - The setting governs the sign-confirmed raise. With Always, nothing exceeds the set speed
+    whatever `SpeedLimitSignConfirmedRaise` is. **Behaviour change:** an install that had
+    sign-confirmed raise on holds the set speed until Highways or Never is chosen while parked;
+    the stored raise value is kept.
+  - With Highways or Never, exceeding the set speed needs an engaged, qualified limit that is live
+    in that frame, and also a sign confirmation in force when sign-confirmed raise is on. A lost,
+    held or stale limit returns the target to the set speed. The 85 mph ceiling is unchanged.
+  - Highways uses the limit itself (65 mph, or 105 km/h, and above) as the proxy for a highway,
+    because the map publishes no road class.
+  - Known limitation: if the stored sign-confirmed raise setting becomes unreadable, the manager
+    writes its default (off) at the next start. With Highways or Never, one source is then enough to
+    exceed the set speed. Always is not affected.
+  - On the comma four, comma 3X and in sunnylink; locked while driving on all three. Synthetic
+    tests only; not driven.
+- Settings locked while driving (#103, #105). `sunnylinkd.saveParams` refuses a write of the ten
+  params in `sunnylink/onroad_lock.py` unless `IsOffroad` is stored as true: the value is not stored
+  or applied later, the rest of the request is saved, and the caller gets an error naming the
+  refused params. `IsOffroad`, `RivianForceTorqueSteerReq`, `RivianForceTorqueSteer`,
+  `RivianAngleSteerPhase` and `RivianAngleSaturated` are never remotely writable. Other
+  remotely writable settings, including the inherited sunnypilot ones, can still be written
+  while driving.
+  - `ParamsVersion`, the counter sunnylink uses to notice changed settings, now advances: it was
+    written as a string to an integer param, so every write failed silently.
+  - The comma 3X now locks Always-Torque Below Speed (`RivianAngleSteerMinSpeed`) while driving.
+  - Host tests only; not tried on a device or against the sunnylink service.
+- No cereal, capnp or message-field changes in this build.
 
 ## Build 10 technical notes
 

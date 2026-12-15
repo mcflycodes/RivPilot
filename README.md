@@ -32,7 +32,7 @@ hardware and vehicle support with AdventurePilot before installing.
 
 | Area | Available now | Still planned or unverified |
 |---|---|---|
-| Speed Limit Assist | Rivian enablement (Assist mode **default ON** for Rivian); automatic changes both ways; fresh-limit safeguards; the truck's camera sign reading outranks the map limit while it is valid, with the map as fallback (not yet driven); tested with a configurable +15% offset; opt-in sign-confirmed raise above the set speed on exact camera and map agreement (**default OFF**) | Broad road validation; reliable interpretation of every posted limit |
+| Speed Limit Assist | Rivian enablement (Assist mode **default ON** for Rivian); automatic changes both ways; fresh-limit safeguards; from Build 11, the truck's camera sign reading outranks the map limit while it is valid, with the map as fallback (not yet driven); tested with a configurable +15% offset; the set speed is the ceiling unless the Build 11 set speed ceiling setting allows more (**default Always**); opt-in sign-confirmed raise on exact camera and map agreement (**default OFF**; from Build 11 it also needs that ceiling on Highways or Never) | Broad road validation; reliable interpretation of every posted limit |
 | Driving profile speed offset | Percentage offset follows the driving profile (Aggressive +15%, Standard +8%, Relaxed 0%); in every offset mode it also scales speed recovery's catch-up by profile; **default ON**; toggle on the comma 3X, and from Build 10 also on the comma four and in sunnylink | Broad road validation |
 | Clear-road speed recovery | Bounded catch-up toward the set speed in Autospeed when the model is nearly neutral on a clear road (**default ON**) | Broad road validation |
 | Lane changes | Rivian lane changes need the signal and a nudge in every mode except Off; steering pauses on a blind spot or driver hand-back and resumes when the driver's path matches RivPilot's | Broad road validation |
@@ -68,15 +68,18 @@ release that contains them has been.
 | Feature or mode | Default | Status |
 |---|---|---|
 | Speed Limit Assist (map limit, Assist mode) | On for Rivian | Driven on one Gen 1 R1T |
+| Camera sign reading ahead of the map limit (Build 11) | Always, on Rivian in Assist mode | Not yet driven; offline replay and synthetic tests only |
+| Set speed ceiling (Build 11) | Always | Not yet driven; synthetic tests only |
 | Driving profile speed offset (Build 8) | On | Driven on one Gen 1 R1T; limited road use so far; the Build 10 comma four and sunnylink toggles have not been used on the road |
 | Clear-road speed recovery (Autospeed) | On | Driven on one Gen 1 R1T; the Build 8 near-target easing has had limited road use so far |
 | Lane-change pause | Always (Rivian lane changes) | Driven on one Gen 1 R1T; the Build 10 pause reason text has not been driven |
 | Lane-change driver-path release and quiet prompt (Build 8) | Always (Rivian lane changes) | Driven on one Gen 1 R1T; limited road use so far |
 | comma four set-speed display and target line (Build 8) | Always | Driven on one Gen 1 R1T (display only); limited road use so far; the Build 10 limit wording has not been driven |
 | comma four top-right speed-limit sign (Build 10) | Always | Not yet driven; offline renders and synthetic tests only |
-| Sign-confirmed raise | Off | Offline replay and synthetic tests only; not road validated |
+| Sign-confirmed raise | Off; from Build 11 no effect while the set speed ceiling is Always | Offline replay and synthetic tests only; not road validated |
 | Combined speed control | Off | Offline replay only; not road validated |
 | Map lookup gate (used only by combined speed control) | Off with combined speed | Offline replay only |
+| Driving settings locked against remote changes while driving (Build 11) | Always | Host tests only; not tried on a device |
 | Detector benchmark | Tooling | Offline and parked only |
 | comma 3X user interface (settings screens and driving display) | | Not used on the road with RivPilot |
 | Gen 1 R1S, other harnesses, firmware, devices or vehicles | | Untested |
