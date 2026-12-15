@@ -388,6 +388,8 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
         heartbeat_disabled = false;
         mpu_safety_open();
         safety_heartbeat(req->param1 == 1U);
+        // steering engaged, which a safety mode may allow without the car's cruise control
+        safety_heartbeat_lateral(req->param2 == 1U);
         mpu_safety_close();
         break;
       }
