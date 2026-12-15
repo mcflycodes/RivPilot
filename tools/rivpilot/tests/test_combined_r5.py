@@ -410,7 +410,7 @@ def test_invalid_radar_press_is_latched_until_valid_or_expiry(monkeypatch, inval
 @pytest.mark.parametrize('mph,peak', [(37., -1.63), (28., -1.80)])
 @pytest.mark.parametrize('evidence', list(arb.MapEvidence))
 def test_missing_map_control_admitted_on_first_braking_frame(monkeypatch, mph, peak, evidence):
-  # Taft/WCR14 signal and Meadowlark/WCR8 sign: early plan still ends above zero.
+  # Recorded approaches to a signal and a stop sign: early plan still ends above zero.
   p, sm = _setup_combined(monkeypatch, raw=0., v_ego=mph * CV.MPH_TO_MS)
   sm['radarState'].leadOne.present = False
   p.combined_speed.map.evidence = lambda now=None: Evidence(evidence)

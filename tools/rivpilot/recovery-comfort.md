@@ -26,15 +26,15 @@ keeps the setting's default and the 25 mph ego / 40 mph target floors.
   The obsolete `speed_recovery_tapering` state is removed; arrival is now entirely
   represented by the scheduled ceiling.
 
-The maintenance excursion motivating this change spans about 4 mph, including
-3 mph re-entry. A 4 mph gentle region therefore contains it; it is not restricted
-to the last fraction of a mph. The observed large-deficit acceleration episode
-spans about 12–20 mph initially, and a later interval starts around 9 mph. An
-8 mph full-authority boundary preserves that acceleration schedule. The 4–8 mph
+The maintenance excursion motivating this change is small and includes 3 mph
+re-entry. A 4 mph gentle region contains it; it is not restricted to the last
+fraction of a mph. The recorded large-deficit acceleration episodes start well
+above that region. An 8 mph full-authority boundary preserves their acceleration
+schedule. The 4–8 mph
 transition separates those regimes without a discontinuous limit. The 0.4 m/s²
 ceiling is the midpoint of the investigated 0.3–0.5 range and roughly half the
 old maintenance command. The 0.2 m/s³ ramp is about one quarter of the cruise
-ramp at these speeds. One second exceeds the observed sub-second retries.
+ramp at these speeds. One second exceeds the recorded retry intervals.
 These are vehicle-independent error/authority rules, with no driver, model,
 location, grade or load lookup.
 
@@ -67,7 +67,7 @@ of Cheddar or a fitted vehicle model. Over 120 s:
 | Speed range, mph | 52.167–55.302 | 52.162–55.052 |
 | Peak absolute command jerk, m/s³ | 18.226 | 3.200 |
 
-With sag starting 1.5 mph short of target (the observed early-veto case), peak
+With sag starting 1.5 mph short of target (the early-veto case), peak
 plant acceleration is 0.824→0.384 m/s², peak absolute plant jerk 4.800→1.251 m/s³,
 and speed range 52.166–54.760→52.160–54.508 mph.
 
@@ -103,14 +103,13 @@ Three limitations remain explicit:
   follow-up on the model-brake side, not fixed by this recovery-only schedule.
   Required braking must not be suppressed to hide that wander.
 
-The route-replay figures below and in the PR were measured at `8028234a` before
-this review revision; the target-change/reset fix has new focused and native
-coverage, but those private route replays have not been repeated.
+The private route replays were run at `8028234a`, before this review revision; the target-change/reset fix has new focused and native
+coverage, but those replays have not been repeated.
 
 In particular, large-deficit authority being unchanged does **not** promise
 unchanged elapsed recovery after a veto. The clear interval deliberately delays
-re-admission. A sampled catch-up window takes about one additional second to
-reach 40 mph after a veto; repeated gates can delay it further. Required braking
+re-admission, so catch-up after a veto takes longer by about that interval;
+repeated gates can delay it further. Required braking
 is never delayed to recover that time. The model's sustained braking sag is also
 preserved: this fix reduces propulsion pulses and overshoot, not every possible
 speed oscillation or underspeed event.

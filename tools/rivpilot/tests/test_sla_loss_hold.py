@@ -1,7 +1,7 @@
 """Loss and requalification regression: synthetic schedules, no private route data.
 
-The half-second outage followed by a two-second reacquisition covers the observed
-failure shape. Exact private log replay is kept outside the public repository.
+A short outage followed by a slower reacquisition covers the recorded failure
+shape. Exact private log replay is kept outside the public repository.
 """
 import ast
 from contextlib import ExitStack

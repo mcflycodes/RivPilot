@@ -5,7 +5,7 @@ decides who sets the speed; it does not see a traffic light or a stop sign itsel
 Replay evidence below is offline and open-loop, not road validation.**
 
 Owner requirement (2026-12-08): drive predictably and stop at lights and stop signs
-predictably; no running 48 in a 65 without a valid reason such as a car ahead.
+predictably; no running well under the set speed without a valid reason such as a car ahead.
 
 ## What it does
 
@@ -666,7 +666,7 @@ remain above the existing −1 m/s² firm-brake threshold; the forecast must sta
 0.01 m/s of its initial speed, with a tail range at most 0.02 m/s and terminal trend at
 most 0.01 m/s². This narrow rule only retains an existing inhibition. It never initiates
 hand-back. A falling forecast, strict/hard stop, relevant lead, mapped control, UNKNOWN,
-or invalid input ends it. The flat-plan 48-in-65 regressions cover action preferences
+or invalid input ends it. The flat-plan slow-preference regressions cover action preferences
 from −0.05 to −0.65 m/s² and recover at least 64.5 mph.
 
 R13's fixture contains recorded quiet trajectory windows, but intentionally strips original
@@ -675,7 +675,7 @@ preference at 65 mph, the motorway windows recover the set speed and the primary
 stay close to the preference, both before and after this change. The recorded plans dip and drift
 more than the exact flat-plan case allows. This is evidence that noisy
 surface-road forecasts can still retain drag in the counterfactual harness, not proof
-of an original recorded 48-in-65 event. The narrow fix does not resolve that broader
+of an original recorded under-speed event. The narrow fix does not resolve that broader
 limitation. Broadening the surface-road reset tolerances is deliberately deferred until
 matched original action/trajectory stop and cruise sequences can distinguish harmless
 noise from an early stop approach. The model's braking retains priority meanwhile.
