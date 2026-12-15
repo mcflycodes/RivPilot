@@ -276,6 +276,157 @@ def test_always_caps_a_raise_already_above_the_set_speed():
 
 # *** the setting: stored default, lock, screens ***
 
+@pytest.mark.parametrize('mode,limit,selection', [(HIGHWAY, 45, 40), (NEVER, 65, 60), (NEVER, 45, 40)])
+@pytest.mark.parametrize('clear', ['map-change', 'camera-disagrees', 'camera-fault', 'map-loss', 'disengage'])
+def test_held_sign_confirmation_survives_the_camera_blank_and_every_clear_ends_it(mode, limit, selection, clear):
+  """Raise on, ceiling 1 or 2: the target is above the set speed while a sign confirmation is in force. The camera
+  blanks about 20 s after each sign, so the confirmation is held (existing rules, up to 8 km); each of its clears
+  returns the target to the set speed, and only a new agreement goes above it again."""
+  from .test_sla_sign_confirmed_raise import enable
+  r = ceiling_rig(mode, selection)
+  enable(r, True, ceiling=mode)
+  sign_raise, raised = r.planner.sign_raise, limit * 1.15
+  map_limit(r, limit)
+  camera(r, limit)
+  assert r.drive(STEP, 40)[1] == pytest.approx(raised) and sign_raise.active
+  camera(r, 0)  # the camera shows no sign: held, no bounce to the set speed
+  assert r.targets(800, 40) == [round(raised, 2)] * 800 and sign_raise.active and sign_raise.above_selection
+  engaged = True
+  if clear == 'map-change':
+    map_limit(r, limit - 5)
+  elif clear == 'camera-disagrees':
+    camera(r, limit - 5)
+  elif clear == 'camera-fault':
+    camera(r, 0, fault=True)
+  elif clear == 'map-loss':
+    r.freeze()
+  else:
+    engaged = False
+  after = [r.drive(DT_MDL, 40, engaged=engaged)[1] for _ in range(400)]
+  assert max(after) <= selection + 1e-6, clear  # from the first frame of the clear
+  assert not sign_raise.active and sign_raise.confirmed is None and not r.planner.set_speed_ceiling.above_selection
+  if clear == 'map-loss':
+    r.mapd_publishing = True
+  map_limit(r, limit)  # the same limit again with no new sign: no agreement, so not above the set speed
+  camera(r, 0)
+  assert max(r.targets(400, 40)) <= selection + 1e-6 and not sign_raise.active
+  camera(r, limit)  # a new sign agreeing with the map
+  assert r.drive(STEP, 40)[1] == pytest.approx(raised) and sign_raise.active
+  r.doCleanups()
+
+
+@pytest.mark.parametrize('mode', [HIGHWAY, NEVER])
+@pytest.mark.parametrize('stored', [False, True])
+def test_unreadable_sign_confirmed_raise_setting_is_capped_until_it_reads(mode, stored):
+  """A failed read of SpeedLimitSignConfirmedRaise is not "off": off would let any qualified limit exceed the set speed."""
+  from .test_sla_sign_confirmed_raise import PARAM as RAISE_PARAM, enable
+  r = ceiling_rig(mode, 40)
+  enable(r, stored, ceiling=mode)
+  map_limit(r, 45)
+  camera(r, 45)
+  assert r.drive(STEP, 40)[1] == pytest.approx(51.75)  # readable: off needs a live limit, on a confirmation; both hold
+  real = r.sla.params.get_bool
+
+  def failing(key, *args, **kwargs):
+    if key == RAISE_PARAM:
+      raise OSError('params')
+    return real(key, *args, **kwargs)
+
+  sign_raise, cap = r.planner.sign_raise, r.planner.set_speed_ceiling
+  with mock.patch.object(r.sla.params, 'get_bool', side_effect=failing):
+    sign_raise.frame = -1  # the next periodic read fails
+    out = r.targets(200, 40)
+    assert out == [40] * 200 and not sign_raise.setting_known and not sign_raise.enabled
+    assert not cap.above_selection and not sign_raise.above_selection and cap.mode == mode
+  assert not sign_raise.setting_known and r.drive(DT_MDL, 40)[1] == pytest.approx(40)  # until a read succeeds
+  sign_raise.frame = -1
+  assert r.drive(STEP, 40)[1] == pytest.approx(51.75) and sign_raise.setting_known and sign_raise.enabled == stored
+  r.doCleanups()
+
+
+def test_setting_unread_at_start_is_capped():
+  cap, sign_raise = set_speed_ceiling.SetSpeedCeiling(), SimpleNamespace(setting_known=False, enabled=False, above_selection=True)
+  cap.mode, cap.frame = NEVER, 0  # no periodic read on this call
+  fresh = SimpleNamespace(faulted=False, applied=(2, 45 * MPH), deadline=None, last_target=51.75 * MPH, hold_released=False)
+  sla = SimpleNamespace(is_active=True, params=MemoryParams({}))
+  assert cap.apply(None, fresh, sla, True, 40 * MPH, 40 * MPH, 40 * MPH, sign_raise) == pytest.approx(40 * MPH)
+  assert not cap.above_selection and not sign_raise.above_selection
+  sign_raise.setting_known = True
+  assert cap.apply(None, fresh, sla, True, 40 * MPH, 40 * MPH, 40 * MPH, sign_raise) == pytest.approx(51.75 * MPH)
+
+
+def test_unreadable_ceiling_setting_is_always_until_it_reads():
+  r = ceiling_rig(NEVER, 40)
+  map_limit(r, 45)
+  assert r.drive(STEP, 40)[1] == pytest.approx(51.75)
+  cap = r.planner.set_speed_ceiling
+  with mock.patch.object(set_speed_ceiling, 'read_mode', side_effect=OSError('params')), mock.patch.object(set_speed_ceiling, 'log_exception'):
+    cap.frame = -1
+    assert r.targets(200, 40) == [40] * 200 and cap.mode == ALWAYS  # not the stale Never between failed reads
+  assert r.drive(DT_MDL, 40)[1] == pytest.approx(40)
+  cap.frame = -1
+  assert r.drive(STEP, 40)[1] == pytest.approx(51.75) and cap.mode == NEVER
+  r.doCleanups()
+
+
+KPH = 1 / 3.6
+
+
+@pytest.mark.parametrize('limit,highway', [
+  (100 * KPH, False), (104 * KPH, False), (105 * KPH, True), (110 * KPH, True),  # whole km/h limits around 65 mph (104.6 km/h)
+  (64 * MPH, False), (65 * MPH, True), (66 * MPH, True),
+  (65 * MPH - 0.04, True), (65 * MPH - 0.06, False),  # the 0.05 m/s unit-rounding tolerance under the threshold
+])
+@pytest.mark.parametrize('source', ['camera', 'map'])
+def test_highway_threshold_in_both_units(limit, highway, source):
+  r = ceiling_rig(HIGHWAY, 50)
+  map_limit(r, 1)
+  camera(r, 1)
+  if source == 'map':
+    r.sm['liveMapDataSP'].speedLimit = limit
+    camera(r, 0)
+  else:
+    r.sm['carStateSP'].rivianCameraLimit = limit
+    map_limit(r, 0)
+  target = r.drive(STEP, 40)[1] * MPH
+  assert r.planner.fresh_limit.applied[1] == pytest.approx(limit, abs=1e-4)
+  assert target == pytest.approx(50 * MPH if highway else limit * 1.15, abs=1e-3)
+  assert r.planner.set_speed_ceiling.above_selection == (not highway)
+  assert set_speed_ceiling.TOLERANCE == 0.05 and set_speed_ceiling.HIGHWAY_LIMIT == pytest.approx(65 * MPH)
+  r.doCleanups()
+
+
+def real_mici_selector(stored, options):
+  """The real BigMultiParamToggle constructor and value loader over a recording base widget."""
+  import ast
+  from collections.abc import Callable
+  from typing import Union
+  tree = ast.parse((ROOT / 'openpilot/selfdrive/ui/mici/widgets/button.py').read_text())
+  node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'BigMultiParamToggle')
+
+  class BigMultiToggle:
+    def __init__(self, text, options, toggle_callback=None, select_callback=None, *, description='', description_icon=None):
+      self._options, self.value = options, None
+
+    def set_value(self, value):
+      assert value in self._options
+      self.value = value
+
+  namespace = {'BigMultiToggle': BigMultiToggle, 'Params': lambda: SimpleNamespace(get=lambda key: stored), 'Callable': Callable,
+               'Union': Union, 'rl': SimpleNamespace(Texture=object), 'MousePos': object}
+  exec(compile(ast.Module(body=[node], type_ignores=[]), 'button.py', 'exec'), namespace)
+  return namespace['BigMultiParamToggle']('set speed ceiling', PARAM, options)
+
+
+@pytest.mark.parametrize('stored,shown', [(0, 'always'), (1, 'highways'), (2, 'never'), (None, 'always'), (3, 'always'), (99, 'always'),
+                                          (-1, 'always'), (True, 'always'), ('2', 'always'), (1.5, 'always')])
+def test_mici_selector_is_built_with_an_invalid_stored_value(stored, shown):
+  assert real_mici_selector(stored, ['always', 'highways', 'never']).value == shown
+  # the layout builds the selector with exactly these options, and mirrors the stored value the same way afterwards
+  layout = load_mici_driving(mici_state(MemoryParams({'SpeedLimitMode': 3})))
+  assert layout._set_speed_ceiling.args[1:3] == (PARAM, ['always', 'highways', 'never'])
+
+
 def test_setting_is_new_so_every_install_starts_on_always():
   # No build before this one stored the key, so an existing device reads the params default (0, Always) like a new one.
   # The one-time Rivian initialization does not write it and is not re-run for it.

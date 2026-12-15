@@ -148,6 +148,7 @@ class SignConfirmedRaise:
   def __init__(self):
     self.frame = -1
     self.enabled = False
+    self.setting_known = False  # the last read of the setting succeeded; until then nothing may exceed the selection
     self.confirmed: tuple | None = None  # (map limit m/s, road identity) of the held agreement
     self.distance = 0.  # m driven since the last agreement (measured speed times elapsed time, by magnitude)
     self.last_now: float | None = None  # monotonic time of the previous update, for the distance
@@ -171,7 +172,11 @@ class SignConfirmedRaise:
   def read_params(self, params) -> None:
     self.frame += 1
     if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
+      # A read that fails leaves the setting unknown, which is neither on nor off: no raise here, and the set-speed
+      # ceiling (set_speed_ceiling.py) keeps the target under the selection until a read succeeds.
+      self.enabled = self.setting_known = False
       self.enabled = bool(params.get_bool(PARAM))
+      self.setting_known = True
 
   def _reset(self):
     self.confirmed = self.inhibit = self.none_since = self.road_prev = self.selection_prev = self.last_now = None

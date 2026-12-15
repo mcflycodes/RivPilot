@@ -138,8 +138,9 @@ and in Assist mode the camera reading first and the map as fallback.
 
 From Build 11 this setting does nothing while [set speed ceiling](#set-speed-ceiling) is Always
 (the default): your set speed is the ceiling. With the ceiling on Highways or Never, turning it
-on makes going above your set speed need an exact agreement, as described here; turning it off
-lets any live, qualified limit do it.
+on makes going above your set speed need a sign confirmation, as described here (it starts with
+an exact agreement and is then held while the camera shows no sign); turning it off lets any
+live, qualified limit do it.
 
 Lets Assist go above your selected speed, up to the limit plus offset, once the map limit and a
 fresh camera sign read exactly the same value. The camera repeats a reading for about 20 s after a
@@ -165,8 +166,9 @@ speed is the same in every mode.
 
 - **Always** (`0`, default): your set speed is the ceiling. Assist never raises the target above
   it, whether sign-confirmed raise is on or off.
-- **Highways** (`1`): your set speed is the ceiling while the limit in force is 65 mph (about
-  105 km/h) or more. Below that, Assist may go above your set speed, to the limit plus offset.
+- **Highways** (`1`): your set speed is the ceiling while the limit in force is 65 mph or more.
+  In km/h that is 105 km/h and up; 104 km/h and below are not highway limits. A limit within
+  0.05 m/s (about 0.1 mph) under 65 mph counts as 65, to absorb unit rounding. Below that, Assist may go above your set speed, to the limit plus offset.
   The map gives no road class, so the limit itself stands in for "highway": a 65 mph two-lane
   road counts as one and a 55 mph freeway does not.
 - **Never** (`2`): Assist aims for the limit plus offset whatever your set speed, up to the
@@ -178,11 +180,21 @@ How it works with sign-confirmed raise (limit 75, Aggressive, set 80; then limit
 | Set speed ceiling | Sign-confirmed raise off | Sign-confirmed raise on |
 |---|---|---|
 | Always | 80; 50 | 80; 50 |
-| Highways | 80; 51.75 | 80; 51.75 only while camera and map agree, else 50 |
-| Never | 85; 51.75 | 85 and 51.75 only while camera and map agree, else 80 and 50 |
+| Highways | 80; 51.75 | 80; 51.75 only while a sign confirmation is in force, else 50 |
+| Never | 85; 51.75 | 85 and 51.75 only while a sign confirmation is in force, else 80 and 50 |
 
 The ceiling setting decides whether Assist may exceed your set speed at all. Sign-confirmed raise
-only decides whether that needs the camera and the map to agree.
+only decides whether that needs a sign confirmation.
+
+A sign confirmation is the same thing in both sections. It starts when the qualified map limit
+and a fresh camera sign read exactly the same value. The camera goes blank about 20 s after each
+sign, so the confirmation is then held, not dropped: on the same road, with the same qualified
+map limit, for up to 8 km (about 5 mi) since the last agreement. Without that hold the target
+would fall back to your set speed after every sign. It ends at once, and the target returns to
+your set speed, on a map limit or road change, a camera reading that disagrees, a camera fault,
+loss of the qualified map limit, a minus press or lowered selection, Resume, disengagement, or
+after the 8 km. If the sign-confirmed raise setting cannot be read, it counts as neither on nor
+off and nothing goes above your set speed until it reads again.
 
 Going above your set speed needs a limit that has passed its 2-second qualification and is live
 now, from the camera or the map alike: the same limit, profile, set speed and mode always give

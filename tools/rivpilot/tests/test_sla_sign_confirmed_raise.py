@@ -477,13 +477,33 @@ def test_other_lowering_sources_still_win(rig):
 
 
 def test_toggle_off_mid_drive_drops_and_toggle_on_needs_a_new_agreement(rig):
-  raise_now(rig)
-  enable(rig, False)
-  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)
-  assert not rig.planner.sign_raise.active and rig.planner.sign_raise.confirmed is None
-  enable(rig, True)
+  toggle_confirmation_only(rig, 2)
+
+
+def test_toggle_mid_drive_under_the_always_ceiling_never_goes_above(rig):
+  toggle_confirmation_only(rig, 0)
+
+
+def toggle_confirmation_only(rig, ceiling):
+  """Only the confirmation setting changes; the ceiling setting stays where it is. With the ceiling on Never (2) a
+  target above the selection then rests on the live qualified limit alone; with Always (0) it is never above."""
+  sign_raise, cap = rig.planner.sign_raise, rig.planner.set_speed_ceiling
+  raise_now(rig)  # confirmation on, ceiling Never
+  assert sign_raise.active and sign_raise.above_selection and cap.above_selection
+  enable(rig, True, ceiling=ceiling)
+  above = RAISED if ceiling == 2 else 60
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(above)
+  assert sign_raise.active and sign_raise.above_selection == (ceiling == 2) and cap.above_selection == (ceiling == 2)
+  enable(rig, False, ceiling=ceiling)  # confirmation off
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(above)  # Never: any live qualified limit now suffices
+  assert not sign_raise.active and sign_raise.confirmed is None and not sign_raise.above_selection
+  assert cap.above_selection == (ceiling == 2) and cap.mode == ceiling
+  assert rig.targets(100, 70) == [above] * 100
+  enable(rig, True, ceiling=ceiling)  # confirmation on again: the held agreement is gone, a new one is needed
   assert rig.drive(DT_MDL, 70)[1] == pytest.approx(60)  # the first frame on is the producer identity's first sighting
-  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(RAISED)  # the reading and the limit agree, under a continuous identity
+  assert not sign_raise.active and not cap.above_selection
+  assert rig.drive(DT_MDL, 70)[1] == pytest.approx(above)  # the reading and the limit agree, under a continuous identity
+  assert sign_raise.active and sign_raise.above_selection == (ceiling == 2) and cap.mode == ceiling
 
 
 def fail_once(rig, monkeypatch):

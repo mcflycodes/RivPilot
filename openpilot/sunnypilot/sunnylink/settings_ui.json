@@ -1268,7 +1268,7 @@
                   "key": "RivPilotSetSpeedCeiling",
                   "widget": "multiple_button",
                   "title": "Set Speed Ceiling",
-                  "description": "Whether Speed Limit Assist may go above your set speed. Always: never above it (default). Highways: the set speed caps at limits of 65 mph (105 km/h) and above; below that Assist may go to the limit plus offset. Never: Assist aims for the limit plus offset whatever the set speed. Going above the set speed needs a live, qualified limit, and with Sign-Confirmed Raise on also the camera and the map agreeing.",
+                  "description": "Whether Speed Limit Assist may go above your set speed. Always: never above it (default). Highways: the set speed caps at limits of 65 mph (105 km/h) and above; below that Assist may go to the limit plus offset. Never: Assist aims for the limit plus offset whatever the set speed. Going above the set speed needs a live, qualified limit, and with Sign-Confirmed Raise on also a sign confirmation (the camera and the map agreed, held up to 5 mi (8 km) while the camera shows no sign).",
                   "options": [
                     {
                       "value": 0,

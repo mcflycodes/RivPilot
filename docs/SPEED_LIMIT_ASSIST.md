@@ -425,7 +425,7 @@ retained, not after a fault) and with no driver release of a held limit. Otherwi
 the capped one, so a lost limit returns the truck to the set speed. The source of the limit
 (camera or map) never changes the target. The setting also governs the sign-confirmed raise
 below: with 0 nothing exceeds the selection whatever `SpeedLimitSignConfirmedRaise` is; with 1
-or 2, that setting on means exceeding it needs the exact camera and map agreement (with its hold
+or 2, that setting on means exceeding it needs a sign confirmation in force (the exact camera and map agreement with its hold
 and cancel rules), and off means any live qualified limit is enough. Code:
 `openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/set_speed_ceiling.py`; tests:
 `tools/rivpilot/tests/test_sla_set_speed_ceiling.py`. See

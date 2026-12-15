@@ -90,7 +90,7 @@ def update(planner, sm, v_ego, a_ego, v_cruise, cluster, engaged, override, now=
     ceiling = getattr(planner, "set_speed_ceiling", None)  # Build 11 setting; the shadow observer has none
     if ceiling is not None:
       # The ceiling setting decides whether anything may exceed the selection; the sign-confirmed raise setting only
-      # decides whether exceeding it needs the camera and the map to agree.
+      # decides whether exceeding it needs a sign confirmation (an agreement, held under that module's rules).
       target = ceiling.apply(planner, fresh, sla, engaged, selection, capped, target, sign_raise)
     # Camera priority: a reading lapses about 20 s after every sign. The target is retained like any lost limit and the
     # driver is told once per lapse, on screen only (events.py shows the holding message without the chime for this

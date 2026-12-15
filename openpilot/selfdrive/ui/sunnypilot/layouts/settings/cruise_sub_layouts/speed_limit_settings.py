@@ -117,7 +117,8 @@ class SpeedLimitSettingsLayout(Widget):
       description=lambda: tr("Whether Speed Limit Assist may go above your set speed. Always: never above it (default). " +
                              "Highways: the set speed caps at limits of 65 mph (105 km/h) and above; below that Assist may go " +
                              "to the limit plus offset. Never: limit plus offset, whatever the set speed. With Sign-Confirmed Raise on, " +
-                             "going above also needs the camera and the map to agree. Change while parked."),
+                             "going above also needs a sign confirmation: the camera and the map agreed, held up to 5 mi (8 km) " +
+                             "while the camera shows no sign. Change while parked."),
       buttons=SET_SPEED_CEILING_BUTTONS,
       param="RivPilotSetSpeedCeiling",
       button_width=380,

@@ -49,7 +49,8 @@ class DrivingLayoutMici(NavScroller):
                                                               "below that Assist may go to the limit plus offset.\n" +
                                                               "Never: limit plus offset, whatever the set speed.\n" +
                                                               "With sign-confirmed raise on, going above also needs\n" +
-                                                              "the camera and the map to agree.\n" +
+                                                              "a sign confirmation: the camera and the map agreed,\n" +
+                                                              "held up to 5 mi (8 km) while the camera shows no sign.\n" +
                                                               "Change it while parked.")
     self._set_speed_ceiling.set_enabled(lambda: ui_state.is_offroad())
     self._curve_speed_toggle = BigParamControl("curve speed control", "CurveSpeedControl")
