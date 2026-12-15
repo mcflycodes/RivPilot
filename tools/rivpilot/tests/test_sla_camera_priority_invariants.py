@@ -289,7 +289,7 @@ def test_a_rejected_value_interrupts_the_two_seconds_of_none():
 
 
 def test_a_rejected_value_changes_no_evidence_state():
-  """I3, on the state itself: ages, floor and pending are the same objects' values before and after rejected frames."""
+  """I3, on the state itself: ages, floor and pending are the same before and after rejected frames."""
   bench = Bench()
   bench.run(80, map_mph=65)
   bench.run(20, value=45 * MPH, map_mph=65)  # held back

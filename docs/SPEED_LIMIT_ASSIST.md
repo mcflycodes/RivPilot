@@ -361,7 +361,8 @@ the state behind each):
   fault between them.
 - **I2.** A reading is never used over a lower map limit that changed after the reading's value
   was first read; that time is renewed only by an uninterrupted 2 s of no reading.
-- **I3.** A rejected (implausible) value is never used and never changes any of that state.
+- **I3.** A rejected (implausible) value is never used and never changes what the camera has
+  read or when; it only ends the reading it interrupts.
 - **I4.** A camera loss with any fault in it is never the quiet kind.
 - **I5.** The arbiter only names a source: every answer still needs the 2 s qualification, and
   the target stays under the set speed and the vehicle ceiling.

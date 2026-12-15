@@ -61,12 +61,13 @@ value). The arbiter keeps four small pieces of state, each changed only by the e
       them. Agreement with a map limit confirms nothing: once that map limit is applied the reading is no drop.
   I2  A reading is never the answer over a lower map limit whose solution changed after the reading's time in `ages`.
       That time is renewed only by a rearm, never by an interruption, a rejected value or a fault.
-  I3  A REJECTED value is never the answer and never changes `ages`, `floor` or `pending`.
+  I3  A REJECTED value is never the answer and never changes `ages` or `floor`. It ends the reading it interrupts,
+      as NONE does (which is when a held-back drop becomes `pending`), and it is not NONE for the rearm.
   I4  A loss of the camera's limit is the quiet kind (resolver.quiet_loss) only while fault_in_episode is false.
   I5  The arbiter only names a source. Every answer still passes FreshLimit's two-second qualification before it can
       move the target, and the target stays min(selection, limit + offset, vehicle ceiling).
 
-tools/rivpilot/tests/test_sla_camera_priority.py checks I1 to I5 on every frame of seeded random schedules.
+tools/rivpilot/tests/test_sla_camera_priority_invariants.py checks I1 to I5 on every frame of seeded random schedules.
 """
 import math
 
