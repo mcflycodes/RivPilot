@@ -24,6 +24,10 @@ MIN_SET_SPEED = ACC_MIN_ENGAGE_SPEED
 # on a signal that has gone quiet.
 BSM_TIMEOUT_NS = 500_000_000
 
+# The steering wheel buttons are forwarded on bus 1 at 20 Hz. A forward that has been quiet this long is not a
+# held button: the last frame seen says nothing about the wheel any more.
+WHEEL_BUTTONS_TIMEOUT_NS = 250_000_000
+
 
 class HarnessCarState:
   def __init__(self, CP: structs.CarParams):
@@ -60,6 +64,10 @@ class HarnessCarState:
     self.increase_counter = 0
     self.decrease_counter = 0
     self.distance_button = 0
+    # Until a fresh frame shows a button released, a press of it is not taken: at startup, and after the forward
+    # went quiet, a "pressed" frame may be the tail of a press that began unseen.
+    self.increase_needs_release = True
+    self.decrease_needs_release = True
 
     # Rivian Resume: hold the stalk fully down to return to the last set speed. Off unless the host turns it on.
     self.resume_enabled = False
@@ -78,7 +86,8 @@ class HarnessCarState:
   def get_can_parsers(CP: structs.CarParams) -> dict:
     parsers = {Bus.main: refused_torque_parser(DBC[CP.carFingerprint][Bus.pt])}
     if CP.flags & RivianFlags.LONG_HARNESS:
-      # NaN frequency: these forwards do not count towards canValid. BSM freshness is judged in update_bsm().
+      # NaN frequency: these forwards do not count towards canValid. Freshness is judged where each is read:
+      # the buttons in update_set_speed(), the blind spot indicator in update_bsm().
       parsers[Bus.alt] = CANParser(DBC[CP.carFingerprint][Bus.alt], [("WheelButtons_Fwd", math.nan), ("BSM_BlindSpotIndicator_Fwd", math.nan)], 1)
     return parsers
 
@@ -147,15 +156,25 @@ class HarnessCarState:
     prev_increase_button = self.increase_button
     prev_decrease_button = self.decrease_button
 
+    # Only a frame that just arrived counts. The parser keeps the last values for good, so a forward that stops
+    # in the middle of a press would otherwise read as that button held down from then on.
+    last_seen = cp_park.ts_nanos["WheelButtons_Fwd"]["RightButton_RightClick"]
+    fresh = last_seen > 0 and 0 <= cp_park._last_update_nanos - last_seen <= WHEEL_BUTTONS_TIMEOUT_NS
+    buttons = cp_park.vl["WheelButtons_Fwd"]
+
     # distance scroll wheel
-    right_scroll = cp_park.vl["WheelButtons_Fwd"]["RightButton_Scroll"]
-    if right_scroll != 255:
+    right_scroll = buttons["RightButton_Scroll"]
+    if fresh and right_scroll != 255:
       if self.distance_button != right_scroll:
         button_events.append(structs.CarState.ButtonEvent(pressed=False, type=ButtonType.gapAdjustCruise))
       self.distance_button = right_scroll
 
-    self.increase_button = cp_park.vl["WheelButtons_Fwd"]["RightButton_RightClick"] == 2
-    self.decrease_button = cp_park.vl["WheelButtons_Fwd"]["RightButton_LeftClick"] == 2
+    increase = fresh and buttons["RightButton_RightClick"] == 2
+    decrease = fresh and buttons["RightButton_LeftClick"] == 2
+    self.increase_needs_release = not fresh or (self.increase_needs_release and increase)
+    self.decrease_needs_release = not fresh or (self.decrease_needs_release and decrease)
+    self.increase_button = increase and not self.increase_needs_release
+    self.decrease_button = decrease and not self.decrease_needs_release
     self.increase_counter = self.increase_counter + 1 if self.increase_button else 0
     self.decrease_counter = self.decrease_counter + 1 if self.decrease_button else 0
 
@@ -198,6 +217,11 @@ class HarnessCarState:
       elif (ret.cruiseState.enabled and not self._prev_stalk_down2 and stalk_down2
             and ret.vEgoCluster < MIN_SET_SPEED and not self._resume_eligible):
         self._resume_eligible = True
+
+      # A hold let go before it completed is over. Without this the next full press, however much later in the
+      # same ACC session, would count as the rest of it.
+      if self._prev_stalk_down2 and not stalk_down2:
+        self._resume_eligible = False
 
     if not ret.cruiseState.enabled:
       self.set_speed = ret.vEgoCluster

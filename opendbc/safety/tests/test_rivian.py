@@ -154,10 +154,14 @@ class TestRivianAngleSafetyBase(TestRivianSafetyBase, common.AngleSteeringSafety
   DEG_TO_CAN = 10
   LATERAL_FREQUENCY = 100
 
+  MAX_ANGLE_DELTA_CAN = 25  # RIVIAN_MAX_ANGLE_DELTA
+  STALK_REQUEST_MAX_AGE = 200_000  # us, RIVIAN_STALK_REQUEST_MAX_AGE
+
   MAX_RELEASE_FRAMES = 2
   MIN_FRAMES_BETWEEN_RELEASES = 2
 
   cnt_angle_cmd = 0
+  cnt_stalk = 0
   cnt_angle_meas = 0
 
   def setUp(self):
@@ -175,6 +179,117 @@ class TestRivianAngleSafetyBase(TestRivianSafetyBase, common.AngleSteeringSafety
     values = {"EPAS_InternalSas": angle, "EPAS_AdasStatus_Counter": self.cnt_angle_meas % 15 if counter is None else counter}
     self.__class__.cnt_angle_meas += 1
     return self.packer.make_can_msg_safety("EPAS_AdasStatus", 0, values)
+
+  def _stalk_msg(self, request, counter=None):
+    """The VDM's own frame: what the driver is doing with the stalk"""
+    values = {"VDM_UserAdasRequest": request, "VDM_AdasStatus_Counter": self.cnt_stalk % 15 if counter is None else counter}
+    self.__class__.cnt_stalk += 1
+    return self.packer.make_can_msg_safety("VDM_AdasSts", 0, values)
+
+  def _relayed_stalk_msg(self, request, interface_status=0):
+    """openpilot's copy of it for the ACM"""
+    values = {"VDM_UserAdasRequest": request, "VDM_AdasInterfaceStatus": interface_status}
+    return self.packer.make_can_msg_safety("VDM_AdasSts", 2, values)
+
+  def _stalk(self, request, t):
+    self.safety.set_timer(t)
+    self.assertTrue(self._rx(self._stalk_msg(request)))
+
+  def _relay_allowed(self, request, t):
+    self.safety.set_timer(t)
+    return self._tx(self._relayed_stalk_msg(request))
+
+  def test_adas_status(self):
+    # idle and cancel are relayed whatever the stalk does: they can only withhold or end ACC
+    for controls_allowed in (True, False):
+      self.safety.set_controls_allowed(controls_allowed)
+      for interface_status in range(4):
+        for request in (0, 1):
+          self.assertTrue(self._tx(self._relayed_stalk_msg(request, interface_status)))
+
+  def test_relayed_request_openpilot_made_up(self):
+    # nothing but idle and cancel while the stalk has not moved
+    for controls_allowed in (True, False):
+      self.safety.set_controls_allowed(controls_allowed)
+      for t in (0, 1, self.STALK_REQUEST_MAX_AGE, 10 * self.STALK_REQUEST_MAX_AGE):
+        self._stalk(0, t)
+        for request in range(2, 8):
+          self.assertFalse(self._relay_allowed(request, t), (t, request))
+        self.assertFalse(any(self.safety.get_rivian_stalk_request_seen(r) for r in range(1, 5)))
+
+  def test_relayed_request_follows_the_stalk(self):
+    t = 1_000_000
+    for request in (2, 3, 4):
+      t += 10 * self.STALK_REQUEST_MAX_AGE
+      self._stalk(request, t)
+      # that request, and no other
+      for other in range(2, 8):
+        self.assertEqual(other == request, self._relay_allowed(other, t), (request, other))
+      # for as long as the stalk makes it
+      for _ in range(100):
+        t += 10_000
+        self._stalk(request, t)
+        self.assertTrue(self._relay_allowed(request, t))
+
+  def test_relayed_request_goes_stale(self):
+    for request in (2, 3, 4):
+      t0 = 5_000_000 * request
+      self._stalk(request, t0)
+      self._stalk(0, t0 + 10_000)
+      self.assertTrue(self._relay_allowed(request, t0 + self.STALK_REQUEST_MAX_AGE - 1))
+      self.assertTrue(self._relay_allowed(request, t0 + self.STALK_REQUEST_MAX_AGE))
+      self.assertFalse(self._relay_allowed(request, t0 + self.STALK_REQUEST_MAX_AGE + 1))
+      self.assertFalse(self._relay_allowed(request, t0 + 100 * self.STALK_REQUEST_MAX_AGE))
+      # idle and cancel are never stale
+      self.assertTrue(self._relay_allowed(0, t0 + 100 * self.STALK_REQUEST_MAX_AGE))
+      self.assertTrue(self._relay_allowed(1, t0 + 100 * self.STALK_REQUEST_MAX_AGE))
+
+  def test_relayed_request_through_the_first_detent(self):
+    # a full press passes the first detent: the relay of that frame may reach the panda after the stalk moved on
+    t = 3_000_000
+    self._stalk(3, t)
+    self._stalk(4, t + 10_000)
+    self.assertTrue(self._relay_allowed(3, t + 15_000))
+    self.assertTrue(self._relay_allowed(4, t + 15_000))
+    self.assertFalse(self._relay_allowed(2, t + 15_000))
+    self.assertFalse(self._relay_allowed(3, t + self.STALK_REQUEST_MAX_AGE + 1))
+    self.assertTrue(self._relay_allowed(4, t + self.STALK_REQUEST_MAX_AGE + 1))
+
+  def test_relayed_request_repeated_through_a_stall(self):
+    # pandad repeats the last relayed frame for a short while when card stalls. A repeat is checked like any
+    # other frame: taken while the driver's request is recent, refused once it is not.
+    t = 7_000_000
+    self._stalk(4, t)
+    accepted = [self._relay_allowed(4, t + 25_000 + 10_000 * i) for i in range(40)]
+    last = (self.STALK_REQUEST_MAX_AGE - 25_000) // 10_000
+    self.assertEqual(accepted, [i <= last for i in range(40)])
+    self.assertGreaterEqual(last + 1, 15)  # pandad's longest fill
+
+  def test_relayed_request_undefined_values(self):
+    # 5 to 7 are not requests the stalk makes: never relayed, even if a frame from the VDM carried one
+    t = 9_000_000
+    for request in (5, 6, 7):
+      self._stalk(request, t)
+      self.assertFalse(self._relay_allowed(request, t))
+
+  def test_relayed_request_needs_a_valid_stalk_frame(self):
+    t = 11_000_000
+    self.safety.set_timer(t)
+    msg = self._stalk_msg(3)
+    msg[0].data[0] ^= 0xFF
+    self.assertFalse(self._rx(msg))
+    self.assertFalse(self._relay_allowed(3, t))
+    self._stalk(3, t)
+    self.assertTrue(self._relay_allowed(3, t))
+
+  def test_stalk_frame_checksum_and_counter(self):
+    self.safety.set_controls_allowed(True)
+    for counter in range(15):
+      self.assertTrue(self._rx(self._stalk_msg(0, counter=counter)))
+    self.assertTrue(self.safety.get_controls_allowed())
+    for _ in range(common.MAX_WRONG_COUNTERS + 1):
+      self._rx(self._stalk_msg(0, counter=3))
+    self.assertFalse(self.safety.get_controls_allowed())
 
   def _acm_status_cmd_msg(self, feature_status):
     return self.packer.make_can_msg_safety("ACM_Status", 0, {"ACM_FeatureStatus": feature_status})
@@ -235,8 +350,9 @@ class TestRivianAngleSafetyBase(TestRivianSafetyBase, common.AngleSteeringSafety
         self._reset_speed_measurement(speed + 1)
         self._tx(self._angle_cmd_msg(0, True))
 
-        # safety: max_delta_can = (max_delta_deg * DEG_TO_CAN) + 1
+        # safety: max_delta_can = (max_delta_deg * DEG_TO_CAN) + 1, and never more than the fixed ceiling
         max_delta_can = int(get_max_angle_delta_vm(speed, self.VM, HarnessControllerParams) * self.DEG_TO_CAN) + 1
+        max_delta_can = min(max_delta_can, self.MAX_ANGLE_DELTA_CAN)
 
         # within limits
         self.assertTrue(self._tx(self._angle_cmd_msg(self._can_to_deg(max_delta_can) * sign, True)))
@@ -252,6 +368,54 @@ class TestRivianAngleSafetyBase(TestRivianSafetyBase, common.AngleSteeringSafety
         self.assertTrue(self._tx(self._angle_cmd_msg(self._can_to_deg(above_can) * sign, True)))
         self.assertFalse(self._tx(self._angle_cmd_msg(0, True)))
         self.assertTrue(self._tx(self._angle_cmd_msg(0, True)))
+
+  def test_angle_rate_ceiling(self):
+    # The vehicle model's jerk limit allows a larger step the slower the truck goes. The step is capped at the
+    # rate openpilot limits itself to, at every speed and from any angle.
+    self.assertEqual(self.MAX_ANGLE_DELTA_CAN, round(HarnessControllerParams.ANGLE_LIMITS.MAX_ANGLE_RATE * self.DEG_TO_CAN))
+    binds = 0
+    for speed in np.linspace(0, 40, 81):
+      speed = max(self._round_speed(speed), 1)
+      vm_delta_can = int(get_max_angle_delta_vm(speed, self.VM, HarnessControllerParams) * self.DEG_TO_CAN) + 1
+      max_delta_can = min(vm_delta_can, self.MAX_ANGLE_DELTA_CAN)
+      binds += vm_delta_can > self.MAX_ANGLE_DELTA_CAN
+      for start_can in (0, 40, -40):
+        for sign in (-1, 1):
+          for delta_can, should_tx in ((max_delta_can - 1, True), (max_delta_can, True), (max_delta_can + 1, False),
+                                       (self.MAX_ANGLE_DELTA_CAN + 1, False)):
+            self.safety.set_controls_allowed(True)
+            self._reset_speed_measurement(speed + 1)
+            self._reset_angle_measurement(self._can_to_deg(start_can))
+            self.safety.set_desired_angle_last(start_can)
+            angle_can = start_can + sign * delta_can
+            self.assertEqual(should_tx, self._tx(self._angle_cmd_msg(self._can_to_deg(angle_can), True)), (speed, start_can, sign, delta_can))
+            # an accepted request is the new reference, a refused one puts it back at the measured angle
+            self.assertEqual(angle_can if should_tx else start_can, self.safety.get_desired_angle_last())
+    # the ceiling is the tighter of the two over the low speed range, the jerk limit above it
+    self.assertGreater(binds, 5)
+    self.assertLess(binds, 40)
+
+  def test_angle_rate_ceiling_violation_resets_to_the_measured_angle(self):
+    self.safety.set_controls_allowed(True)
+    self._reset_speed_measurement(1)
+    self._reset_angle_measurement(3)
+    self.safety.set_desired_angle_last(100)
+    self.assertFalse(self._tx(self._angle_cmd_msg(self._can_to_deg(100 + self.MAX_ANGLE_DELTA_CAN + 1), True)))
+    self.assertEqual(30, self.safety.get_desired_angle_last())
+    # and the EPAS's range bounds that reference
+    for meas, expected in ((600, 5000), (-600, -5000)):
+      self._reset_angle_measurement(meas)
+      self.safety.set_desired_angle_last(0)
+      self.assertFalse(self._tx(self._angle_cmd_msg(self._can_to_deg(self.MAX_ANGLE_DELTA_CAN + 1), True)))
+      self.assertEqual(expected, self.safety.get_desired_angle_last())
+
+  def test_angle_rate_ceiling_only_while_requesting(self):
+    # not steering, the request follows the measured angle however far that is from the last request
+    self.safety.set_controls_allowed(True)
+    self._reset_speed_measurement(1)
+    self._reset_angle_measurement(0)
+    self.safety.set_desired_angle_last(200)
+    self.assertTrue(self._tx(self._angle_cmd_msg(0, False)))
 
   def test_angle_request_needs_controls_allowed(self):
     self._reset_speed_measurement(10)
@@ -388,14 +552,6 @@ class TestRivianAngleStockSafety(TestRivianAngleSafetyBase):
 
   LONGITUDINAL = False
 
-  def test_adas_status(self):
-    # For canceling stock ACC
-    for controls_allowed in (True, False):
-      self.safety.set_controls_allowed(controls_allowed)
-      for interface_status in range(4):
-        values = {"VDM_AdasInterfaceStatus": interface_status}
-        self.assertTrue(self._tx(self.packer.make_can_msg_safety("VDM_AdasSts", 2, values)))
-
 
 class TestRivianAngleLongitudinalSafety(TestRivianAngleSafetyBase):
 
@@ -404,14 +560,6 @@ class TestRivianAngleLongitudinalSafety(TestRivianAngleSafetyBase):
   TX_MSGS = [[0x100, 0], [0x110, 0], [0x120, 0], [0x321, 2], [0x160, 0], [0x162, 2]]
   RELAY_MALFUNCTION_ADDRS = {0: (0x100, 0x110, 0x120, 0x160), 2: (0x321, 0x162)}
   FWD_BLACKLISTED_ADDRS = {0: [0x321, 0x162], 2: [0x100, 0x110, 0x120, 0x160]}
-
-  def test_adas_status(self):
-    # openpilot keeps relaying VDM_AdasSts to the ACM under openpilot longitudinal, to cancel or withhold ACC requests
-    for controls_allowed in (True, False):
-      self.safety.set_controls_allowed(controls_allowed)
-      for user_request in range(5):
-        values = {"VDM_UserAdasRequest": user_request}
-        self.assertTrue(self._tx(self.packer.make_can_msg_safety("VDM_AdasSts", 2, values)))
 
 
 class TestRivianIgnition(common.CanIgnitionSafetyTest):

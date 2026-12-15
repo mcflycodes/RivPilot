@@ -43,6 +43,9 @@ static uint32_t rivian_compute_checksum(const CANPacket_t *msg) {
   if (msg->addr == 0x390U) {
     chksum = rivian_checksum(msg, 0x1D, 0xC2);
   }
+  if (msg->addr == 0x162U) {
+    chksum = rivian_checksum(msg, 0x1D, 0xD1);
+  }
   return chksum;
 }
 
@@ -59,6 +62,9 @@ static bool rivian_angle_harness(void) {
 #define RIVIAN_MAX_RELEASE_FRAMES 2
 #define RIVIAN_MIN_FRAMES_BETWEEN_RELEASES 2
 
+// Angle harness: the most the angle request may move in one 10 ms frame, in the 0.1 deg units of the request
+#define RIVIAN_MAX_ANGLE_DELTA 25
+
 static bool rivian_torque_release_allowed(int desired_torque, bool steer_req) {
   const bool release = rivian_angle_harness() && safety.controls_allowed && !steer_req &&
                        (desired_torque == 0) && (safety.desired_torque_last != 0);
@@ -68,6 +74,28 @@ static bool rivian_torque_release_allowed(int desired_torque, bool steer_req) {
   if (allowed) {
     safety.invalid_steer_req_count += 1;
     safety.valid_steer_req_count = 0;
+  }
+  return allowed;
+}
+
+// Angle harness: openpilot relays the VDM's VDM_AdasSts (0x162) to the ACM, so it can withhold the driver's ACC
+// request or tell the ACM the driver canceled. VDM_UserAdasRequest in it is the ACC stalk:
+//   0 = idle, 1 = up one detent (cancel), 2 = up two, 3 = down one and 4 = down two (ACC on, resume)
+// Idle and cancel may always be relayed: they can only withhold or end ACC. Any other request may be relayed
+// only while the stalk itself, on a checked frame from the VDM, made that same request this recently. openpilot
+// can then delay a request by no more than this and can never make one up.
+#define RIVIAN_STALK_REQUEST_MAX 4U
+#define RIVIAN_STALK_REQUEST_MAX_AGE 200000U  // us
+
+static uint8_t rivian_stalk_request(const CANPacket_t *msg) {
+  return msg->data[7] & 0x7U;
+}
+
+static bool rivian_relayed_stalk_request_allowed(uint8_t request) {
+  bool allowed = request <= 1U;
+  if (!allowed && (request <= RIVIAN_STALK_REQUEST_MAX)) {
+    const uint32_t age = safety_get_ts_elapsed(safety_ts, safety.rivian_stalk_request_ts[request]);
+    allowed = safety.rivian_stalk_request_seen[request] && (age <= RIVIAN_STALK_REQUEST_MAX_AGE);
   }
   return allowed;
 }
@@ -126,6 +154,13 @@ static void rivian_rx_hook(const CANPacket_t *msg) {
     const uint8_t feature_status = msg->data[2] >> 5U;
     pcm_cruise_check(feature_status == 1U);
   }
+
+  // The physical stalk, only an rx check with the angle harness
+  if (msg_matches(msg, 0x162U, 0U)) {
+    const uint8_t request = rivian_stalk_request(msg);
+    safety.rivian_stalk_request_seen[request] = true;
+    safety.rivian_stalk_request_ts[request] = safety_ts;
+  }
 }
 
 static bool rivian_tx_hook(const CANPacket_t *msg) {
@@ -171,7 +206,20 @@ static bool rivian_tx_hook(const CANPacket_t *msg) {
     int desired_angle = ((msg->data[2] << 7) | (msg->data[3] >> 1)) - 16384U;
     bool eac_enabled = ((msg->data[1] >> 4) & 0x3U) != 0U;
 
+    // The vehicle model's jerk limit allows an ever larger step as speed falls. Cap the step per frame as well,
+    // at the rate openpilot limits itself to (HarnessControllerParams.ANGLE_LIMITS.MAX_ANGLE_RATE).
+    const int max_delta = RIVIAN_MAX_ANGLE_DELTA;
+    const bool rate_ceiling_violation = eac_enabled && safety_max_limit_check(desired_angle, safety.desired_angle_last + max_delta,
+                                                                              safety.desired_angle_last - max_delta);
+
     if (steer_angle_cmd_checks_vm(desired_angle, eac_enabled, RIVIAN_ANGLE_STEERING_LIMITS, RIVIAN_ANGLE_STEERING_PARAMS)) {
+      tx = false;
+    }
+
+    if (rate_ceiling_violation) {
+      // as for any other violation: the next request is measured from where the wheel is
+      safety.desired_angle_last = safety_clamp_int(safety.angle_meas.values[0], -RIVIAN_ANGLE_STEERING_LIMITS.max_angle,
+                                                   RIVIAN_ANGLE_STEERING_LIMITS.max_angle);
       tx = false;
     }
 
@@ -204,6 +252,13 @@ static bool rivian_tx_hook(const CANPacket_t *msg) {
       } else {
         // idle or ramped to zero: nothing to hold
       }
+    }
+  }
+
+  // VDM_AdasSts relayed to the ACM. Upstream sends it only to cancel stock ACC and it is not checked there.
+  if (rivian_angle_harness() && msg_matches(msg, 0x162U, 2U)) {
+    if (!rivian_relayed_stalk_request_allowed(rivian_stalk_request(msg))) {
+      tx = false;
     }
   }
 
@@ -272,6 +327,7 @@ static safety_config rivian_init(uint16_t param) {
     {.msg = {{0x380, 0, 5, 100U, .max_counter = 14U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // EPAS_SystemStatus (driver torque)
     {.msg = {{0x390, 0, 7, 100U, .max_counter = 14U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // EPAS_AdasStatus (measured angle)
     {.msg = {{0x100, 2, 8, 100U, .max_counter = 14U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // ACM_Status (cruise state)
+    {.msg = {{0x162, 0, 8, 100U, .max_counter = 14U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // VDM_AdasSts (stalk)
   };
 
   safety_config ret = BUILD_SAFETY_CFG(rivian_rx_checks, RIVIAN_TX_MSGS);

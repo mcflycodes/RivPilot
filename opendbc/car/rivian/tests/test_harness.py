@@ -9,7 +9,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.rivian import acc_fault_recorder
 from opendbc.car.rivian.ext_controller import EAC_RECOVER_FRAMES, MIN_TORQUE_FRAMES, TOI_BLIP_FRAMES, TOI_MAX_ANGLE_FRAMES
 from opendbc.car.rivian.harness import HarnessControllerParams, R1T_WHEELBASE
-from opendbc.car.rivian.harness_carstate import BSM_TIMEOUT_NS, MAX_SET_SPEED, MIN_SET_SPEED, TOI_FAULT_FRAMES
+from opendbc.car.rivian.harness_carstate import BSM_TIMEOUT_NS, MAX_SET_SPEED, MIN_SET_SPEED, TOI_FAULT_FRAMES, WHEEL_BUTTONS_TIMEOUT_NS
 from opendbc.car.rivian.harness_controller import ACM_ENGAGE_TIMEOUT_FRAMES
 from opendbc.car.rivian.interface import CarInterface
 from opendbc.car.rivian.radar_interface import RadarInterface
@@ -211,6 +211,29 @@ class TestAngleSteering(unittest.TestCase):
           self.assertLessEqual(abs(truck.angle), abs(wanted) + 0.1)
           if abs(curvature * speed ** 2) < 1.0:
             self.assertAlmostEqual(truck.angle, wanted, delta=0.11)
+
+  def test_angle_step_never_exceeds_the_fixed_ceiling(self):
+    # The panda refuses a step of more than MAX_ANGLE_RATE per frame at any speed. Truck.step raises on a refused
+    # frame, so this also proves the panda takes every frame of a hard reversal across the speed range.
+    max_rate = HarnessControllerParams.ANGLE_LIMITS.MAX_ANGLE_RATE
+    reached = 0
+    for speed in (0.0, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 9.0, 12.0, 20.0, 30.0, 40.0):
+      truck = Truck(vin=R1S_VIN)
+      truck.speed = speed
+      truck.run(5)
+      truck.engage_acc()
+      last = None
+      largest = 0.0
+      for i in range(600):
+        truck.step(lat_active=True, curvature=0.2 if (i // 150) % 2 == 0 else -0.2)
+        cmd = truck.sent_values("ACM_SteeringControl")
+        if cmd["ACM_EacEnabled"] and last is not None:
+          largest = max(largest, abs(cmd["ACM_SteeringAngleRequest"] - last))
+        last = cmd["ACM_SteeringAngleRequest"] if cmd["ACM_EacEnabled"] else None
+      self.assertLessEqual(largest, max_rate + 1e-6, speed)
+      reached += largest > max_rate - 0.11
+    # at low speed the ceiling is what binds
+    self.assertGreaterEqual(reached, 3)
 
   def test_r1t_asks_for_its_longer_wheelbase(self):
     angles = {}
@@ -702,6 +725,60 @@ class TestSetSpeed(unittest.TestCase):
     truck.run(3)
     self.assertAlmostEqual(self._set_speed_mph(), 65, delta=0.01)
 
+  def test_forward_lost_during_a_held_button(self):
+    # the parser keeps the last frame for good: a forward that stops mid-press must not read as a held button
+    for button, sign in (("increase", 1), ("decrease", -1)):
+      truck = self.truck = Truck(long_kit=True, alpha_long=True)
+      truck.speed = 60 * CV.MPH_TO_MS
+      truck.run(10)
+      truck.engage_acc()
+      setattr(truck, button, True)
+      truck.run(5)
+      self.assertAlmostEqual(self._set_speed_mph(), 60 + sign, delta=0.01)
+      truck.send_buttons = False
+      truck.run(1000)
+      self.assertAlmostEqual(self._set_speed_mph(), 60 + sign, delta=0.01, msg=button)
+      self.assertFalse(truck.CS.increase_button or truck.CS.decrease_button)
+      self.assertEqual(truck.CS.increase_counter + truck.CS.decrease_counter, 0)
+
+      # the forward comes back still showing the button down: not a new press, and not a held one
+      truck.send_buttons = True
+      truck.run(200)
+      self.assertAlmostEqual(self._set_speed_mph(), 60 + sign, delta=0.01, msg=button)
+      # after a release the button works again
+      setattr(truck, button, False)
+      truck.run(3)
+      self._click(button)
+      self.assertAlmostEqual(self._set_speed_mph(), 60 + 2 * sign, delta=0.01, msg=button)
+
+  def test_short_gap_in_the_forward_is_not_a_timeout(self):
+    truck = self.truck
+    truck.run(10)
+    truck.engage_acc()
+    truck.increase = True
+    truck.run(5)
+    truck.send_buttons = False
+    truck.run(WHEEL_BUTTONS_TIMEOUT_NS // DT_NS)
+    self.assertTrue(truck.CS.increase_button)
+    truck.step()
+    self.assertFalse(truck.CS.increase_button)
+
+  def test_button_down_before_the_first_frame_is_not_a_press(self):
+    truck = self.truck
+    truck.increase = True
+    truck.decrease = True
+    truck.run(10)
+    truck.engage_acc()
+    truck.run(200)
+    self.assertAlmostEqual(self._set_speed_mph(), 60, delta=0.1)
+
+  def test_no_gap_event_from_a_stale_forward(self):
+    truck = self.truck
+    truck.run(10)
+    truck.send_buttons = False
+    truck.run(WHEEL_BUTTONS_TIMEOUT_NS // DT_NS + 2)
+    self.assertFalse(truck.car_state.buttonEvents)
+
   def test_gap_button(self):
     truck = self.truck
     truck.run(10)
@@ -751,6 +828,23 @@ class TestSetSpeed(unittest.TestCase):
     self._drive_then_cancel()
     self._hold_down(frames=20)
     self.assertAlmostEqual(self._set_speed_mph(), 40, delta=0.5)
+
+  def test_interrupted_hold_does_not_leave_resume_armed(self):
+    self.truck.CS.resume_enabled = True
+    self._drive_then_cancel()
+    truck = self.truck
+    # ACC comes on with the stalk fully down, and the stalk is let go before the hold completes
+    self._hold_down(frames=20)
+    self.assertAlmostEqual(self._set_speed_mph(), 40, delta=0.5)
+    self.assertFalse(truck.CS._resume_eligible)
+    # much later in the same ACC session a full press is a plain press, not the rest of that hold
+    truck.run(300)
+    truck.stalk = 4
+    truck.run(80)
+    truck.stalk = 0
+    truck.run(2)
+    self.assertAlmostEqual(self._set_speed_mph(), 40, delta=0.5)
+    self.assertIsNotNone(truck.CS.last_active_set_speed)
 
 
 class TestBlindSpot(unittest.TestCase):

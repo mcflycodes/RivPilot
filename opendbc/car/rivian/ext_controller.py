@@ -22,6 +22,9 @@ EPAS_FW_RATE_MARGIN  = 0.94
 
 # final per-frame cap inside panda's jerk limit
 PANDA_STEP_MARGIN = 0.9
+# The panda refuses a step of more than MAX_ANGLE_RATE in the 0.1 deg units of the request. Stay a hair inside,
+# so rounding the two angles to those units can never make the step one unit larger.
+PANDA_MAX_STEP = CCP.ANGLE_LIMITS.MAX_ANGLE_RATE - 1e-6
 
 MIN_TORQUE_FRAMES = 50
 HANDOFF_EXIT_DEG = 15.0      # hand back to angle when the wheel is within this of the commanded angle
@@ -276,8 +279,8 @@ class ExternalController:
       lo, hi = self.rate_budget.bounds(thr_dps, EPAS_FW_RATE_MARGIN)
       apply_angle = float(np.clip(apply_angle, lo, hi))
 
-      # panda's per-frame jerk limit
-      step = get_max_angle_delta_vm(max(CS.out.vEgoRaw, 1.0), self.VM, CCP) * PANDA_STEP_MARGIN
+      # panda's per-frame limits: the vehicle model's jerk limit, and the fixed ceiling that binds at low speed
+      step = min(get_max_angle_delta_vm(max(CS.out.vEgoRaw, 1.0), self.VM, CCP) * PANDA_STEP_MARGIN, PANDA_MAX_STEP)
       apply_angle = float(np.clip(apply_angle, self.apply_angle_last - step, self.apply_angle_last + step))
 
     # debounce so a transient clamp/slew doesn't warn; counter resets whenever not saturated
