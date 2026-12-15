@@ -1,11 +1,20 @@
 """Set-speed ceiling for Speed Limit Assist on the supported Rivian (`RivPilotSetSpeedCeiling`).
 
 0  Always (default): the driver's set speed is the ceiling. Assist lowers the target below it and never raises it
-   above (the opt-in sign-confirmed raise is a separate setting and keeps its own rules).
+   above, whatever `SpeedLimitSignConfirmedRaise` is.
 1  Highways only: the set speed is the ceiling while the limit in force is 65 mph (about 105 km/h) or more. Below
    that, Assist may go above the set speed, to limit + offset. The map publishes no road class, so the limit itself
    is the proxy for "highway": a 65 mph two-lane road counts, a 55 mph freeway does not.
 2  Never: Assist aims for limit + offset whatever the set speed.
+
+This setting alone decides whether the target may exceed the set speed. `SpeedLimitSignConfirmedRaise` only decides
+what that takes, in the modes that allow it: off, any live qualified limit; on, an exact agreement between the
+qualified map limit and the camera sign (sign_confirmed_raise.py, with its hold and cancel rules unchanged).
+
+  ceiling   sign-confirmed raise off            sign-confirmed raise on
+  0         never above the set speed           never above the set speed
+  1         limit + offset below 65 mph limits  the same, only while camera and map agree
+  2         limit + offset                      limit + offset only while camera and map agree
 
 Going above the set speed needs what a sign-confirmed raise needs from the limit: engaged, Assist active, a limit that
 passed its two-second qualification and is live now (not in the data-loss grace, not retained after a loss, not after
@@ -68,15 +77,23 @@ class SetSpeedCeiling:
       return False
     return self.mode == NEVER or float(fresh.applied[1]) < HIGHWAY_LIMIT - TOLERANCE
 
-  def apply(self, planner, fresh, sla, engaged: bool, selection: float, target: float) -> float:
+  def apply(self, planner, fresh, sla, engaged: bool, selection: float, capped: float, confirmed: float | None = None,
+            sign_raise=None) -> float:
+    """The frame's cruise target. capped: the target under the selection. confirmed: the sign-confirmed raise's target
+    (capped itself unless that setting is on and an agreement is held). sign_raise: its state, or None without one."""
     self.above_selection = False
     try:
       self.read_params(sla.params)
       if self.allows(fresh, sla, engaged, selection):
-        raised = max(target, float(fresh.last_target))
+        if sign_raise is not None and sign_raise.enabled:
+          raised = max(capped, float(capped if confirmed is None else confirmed))  # only an agreement goes above
+        else:
+          raised = max(capped, float(fresh.last_target))
         self.above_selection = raised > selection + 1e-4
         return raised
     except Exception as error:
       self.above_selection = False
       log_exception(planner, "Set-speed ceiling failed closed", error)
-    return target
+    if sign_raise is not None:
+      sign_raise.above_selection = False  # an agreement may still be held, but nothing is above the selection
+    return capped

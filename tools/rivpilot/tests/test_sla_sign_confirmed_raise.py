@@ -40,9 +40,14 @@ def lapse(rig, v_ego_mph=70):
   return rig.drive(LAPSE, v_ego_mph)
 
 
-def enable(rig, on=True):
+def enable(rig, on=True, ceiling=None):
   rig.sla.params.put_bool(PARAM, on)
   rig.planner.sign_raise.frame = -1  # read on the next frame, as the 3 s cadence would
+  # Build 11: the set speed is the ceiling by default, whatever this setting is. These tests exercise the raise where
+  # the ceiling setting allows it (2, never cap) and the build-4 contract with both off (0, always cap);
+  # test_sla_set_speed_ceiling.py covers every combination.
+  rig.sla.params.put('RivPilotSetSpeedCeiling', (2 if on else 0) if ceiling is None else ceiling)
+  rig.planner.set_speed_ceiling.frame = -1
 
 
 def published(rig):

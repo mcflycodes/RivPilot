@@ -223,14 +223,54 @@ def test_failure_is_contained_and_capped():
   r.doCleanups()
 
 
-def test_sign_confirmed_raise_is_independent_of_the_mode():
+RAISE_CASES = [
+  # limit, set speed, then per ceiling mode: (raise off, raise on with one source, raise on with camera and map agreeing)
+  (75, 80, ((80, 80, 80), (80, 80, 80), (85, 80, 85))),  # the owner's truck: raise on, mode 0 -> 80
+  (45, 50, ((50, 50, 50), (51.75, 50, 51.75), (51.75, 50, 51.75))),
+  (65, 60, ((60, 60, 60), (60, 60, 60), (74.75, 60, 74.75))),
+]
+
+
+@pytest.mark.parametrize('limit,selection,by_mode', RAISE_CASES)
+def test_ceiling_setting_governs_the_sign_confirmed_raise(limit, selection, by_mode):
+  """The ceiling setting decides whether the target may exceed the set speed at all; the sign-confirmed raise setting
+  only decides whether that needs the camera and the map to agree."""
   from .test_sla_sign_confirmed_raise import enable
-  r = ceiling_rig(ALWAYS, 60)
-  enable(r)
-  map_limit(r, 65)
-  camera(r, 65)
-  assert r.drive(STEP, 55)[1] == pytest.approx(74.75) and r.planner.sign_raise.active
-  assert not r.planner.set_speed_ceiling.above_selection
+
+  def final(mode, raise_on, source):
+    r = ceiling_rig(mode, selection)
+    enable(r, raise_on, ceiling=mode)
+    map_limit(r, limit if source in ('map', 'agree') else 0)
+    camera(r, limit if source in ('camera', 'agree') else 0)
+    out = [r.drive(DT_MDL, 40)[1] for _ in range(HOLD_FRAMES + 40)]
+    flags = (r.planner.set_speed_ceiling.above_selection, r.planner.sign_raise.above_selection, r.planner.sign_raise.active)
+    r.doCleanups()
+    return out, flags
+
+  for mode, (off, one_source, agreeing) in zip(MODES, by_mode, strict=True):
+    for source in ('camera', 'map', 'agree'):
+      out, flags = final(mode, False, source)
+      assert out[-1] == pytest.approx(off), (mode, source)
+      assert flags == (off > selection, False, False)
+    camera_only, map_only = final(mode, True, 'camera'), final(mode, True, 'map')
+    assert camera_only == map_only and camera_only[0][-1] == pytest.approx(one_source), mode
+    assert camera_only[1] == (False, False, False)
+    out, flags = final(mode, True, 'agree')
+    assert out[-1] == pytest.approx(agreeing), mode
+    assert flags == (agreeing > selection, agreeing > selection, True)  # an agreement can be held without a raise
+    assert max(out) <= max(agreeing, selection) + 1e-6
+
+
+def test_always_caps_a_raise_already_above_the_set_speed():
+  from .test_sla_sign_confirmed_raise import enable
+  r = ceiling_rig(NEVER, 80)
+  enable(r, True, ceiling=NEVER)
+  map_limit(r, 75)
+  camera(r, 75)
+  assert r.drive(STEP, 70)[1] == pytest.approx(85) and r.planner.sign_raise.above_selection
+  set_mode(r, ALWAYS)  # as after an update: the stored raise setting stays on, the ceiling is the default
+  assert r.drive(DT_MDL, 70)[1] == pytest.approx(80)
+  assert r.targets(200, 70) == [80] * 200 and r.planner.sign_raise.active and not r.planner.sign_raise.above_selection
   r.doCleanups()
 
 

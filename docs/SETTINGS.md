@@ -97,7 +97,7 @@ they have not been tried on a device.
 
 Caps the cruise target at the speed limit plus your offset, with a 2-second qualification
 hold, a data-loss grace and manual override. Assist never raises the target above the speed you
-selected unless sign-confirmed raise is on. On Rivian in Assist mode the limit is the truck's
+selected unless the set speed ceiling allows it (default: never). On Rivian in Assist mode the limit is the truck's
 camera sign reading while it has a sound, plausible one (higher or lower than the map), and
 the map limit otherwise; the camera reading lapses about 20 s after each sign. Guards: readings
 above the region's maximum are ignored, a lower map limit that is ahead or newer than the
@@ -136,6 +136,11 @@ and in Assist mode the camera reading first and the map as fallback.
 
 ### Sign-confirmed raise
 
+From Build 11 this setting does nothing while [set speed ceiling](#set-speed-ceiling) is Always
+(the default): your set speed is the ceiling. With the ceiling on Highways or Never, turning it
+on makes going above your set speed need an exact agreement, as described here; turning it off
+lets any live, qualified limit do it.
+
 Lets Assist go above your selected speed, up to the limit plus offset, once the map limit and a
 fresh camera sign read exactly the same value. The camera repeats a reading for about 20 s after a
 sign and then reports no sign; that natural lapse does **not** end the raise. It is held on the
@@ -159,7 +164,7 @@ Whether Speed Limit Assist may take the truck above the speed you set. Lowering 
 speed is the same in every mode.
 
 - **Always** (`0`, default): your set speed is the ceiling. Assist never raises the target above
-  it (sign-confirmed raise, above, is a separate opt-in and keeps its own rules).
+  it, whether sign-confirmed raise is on or off.
 - **Highways** (`1`): your set speed is the ceiling while the limit in force is 65 mph (about
   105 km/h) or more. Below that, Assist may go above your set speed, to the limit plus offset.
   The map gives no road class, so the limit itself stands in for "highway": a 65 mph two-lane
@@ -167,6 +172,17 @@ speed is the same in every mode.
 - **Never** (`2`): Assist aims for the limit plus offset whatever your set speed, up to the
   85 mph vehicle ceiling. Example: limit 45, Aggressive (+15%), set 50 gives 51.75 mph; limit
   75, set 80 gives 85 mph (86.25 by the formula).
+
+How it works with sign-confirmed raise (limit 75, Aggressive, set 80; then limit 45, set 50):
+
+| Set speed ceiling | Sign-confirmed raise off | Sign-confirmed raise on |
+|---|---|---|
+| Always | 80; 50 | 80; 50 |
+| Highways | 80; 51.75 | 80; 51.75 only while camera and map agree, else 50 |
+| Never | 85; 51.75 | 85 and 51.75 only while camera and map agree, else 80 and 50 |
+
+The ceiling setting decides whether Assist may exceed your set speed at all. Sign-confirmed raise
+only decides whether that needs the camera and the map to agree.
 
 Going above your set speed needs a limit that has passed its 2-second qualification and is live
 now, from the camera or the map alike: the same limit, profile, set speed and mode always give
@@ -176,7 +192,11 @@ before.
 
 - Default: **Always**. Install note: the setting is new in Build 11 and no earlier build stored
   it, so every existing install starts on Always without any migration, the same as a new one.
-  The Rivian initialization does not write it.
+  The Rivian initialization does not write it. **This changes behaviour on an install that had
+  sign-confirmed raise on:** before Build 11 it could take the truck above the set speed (for
+  example to 85 with limit 75, Aggressive and set 80); from Build 11 the same install holds the
+  set speed (80) until you choose Highways or Never while parked. The stored sign-confirmed
+  raise value is kept.
 - comma four: Settings → driving → set speed ceiling.
 - comma 3X: Settings → Cruise → Speed Limit → Set Speed Ceiling.
 - sunnylink: Cruise → Speed Limits → Set Speed Ceiling.

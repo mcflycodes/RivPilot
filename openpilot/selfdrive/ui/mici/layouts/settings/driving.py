@@ -23,7 +23,7 @@ class DrivingLayoutMici(NavScroller):
     self._initial_cruise_speed.set_visible(lambda: ui_state.CP is not None and ui_state.has_longitudinal_control and not ui_state.CP.pcmCruise)
     self._speed_limit_mode = BigMultiParamToggle("Speed Limit Assist", "SpeedLimitMode", ["off", "info", "warning", "assist"],
                                                 description="Off: no speed-limit cap. Assist: cap at the map limit plus offset,\n" +
-                                                            "never above your selected speed unless sign-confirmed raise is on.")
+                                                            "never above your selected speed unless set speed ceiling allows it.")
     self._speed_limit_mode.set_enabled(lambda: ui_state.is_offroad())
     self._personality_offset_toggle = BigParamControl("driving profile speed offset", "RivPilotPersonalitySpeedOffset",
                                                       description="On by default. When Speed Limit Offset Type is Percentage,\n" +
@@ -34,7 +34,8 @@ class DrivingLayoutMici(NavScroller):
                                                                   "With the setting off, all profiles use Aggressive's full catch-up.")
     self._personality_offset_toggle.set_enabled(lambda: ui_state.is_offroad())
     self._sign_confirmed_raise_toggle = BigParamControl("sign-confirmed raise", "SpeedLimitSignConfirmedRaise",
-                                                        description="Off by default. On: Assist may exceed your set speed, up to the\n" +
+                                                        description="Off by default. No effect while set speed ceiling is Always.\n" +
+                                                                    "With Highways or Never, on: Assist may exceed your set speed, up to the\n" +
                                                                     "limit plus offset, once the map limit and a fresh camera sign read\n" +
                                                                     "exactly the same value. It holds up to 5 mi (8 km) on the same road\n" +
                                                                     "while the camera shows no sign. Back to your set speed on a\n" +
@@ -47,6 +48,8 @@ class DrivingLayoutMici(NavScroller):
                                                               "Highways: capped at limits of 65 mph (105 km/h) and above;\n" +
                                                               "below that Assist may go to the limit plus offset.\n" +
                                                               "Never: limit plus offset, whatever the set speed.\n" +
+                                                              "With sign-confirmed raise on, going above also needs\n" +
+                                                              "the camera and the map to agree.\n" +
                                                               "Change it while parked.")
     self._set_speed_ceiling.set_enabled(lambda: ui_state.is_offroad())
     self._curve_speed_toggle = BigParamControl("curve speed control", "CurveSpeedControl")

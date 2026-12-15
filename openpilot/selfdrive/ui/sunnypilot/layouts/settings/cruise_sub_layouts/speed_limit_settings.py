@@ -104,7 +104,8 @@ class SpeedLimitSettingsLayout(Widget):
 
     self._sign_confirmed_raise = toggle_item_sp(
       title=lambda: tr("Sign-Confirmed Raise"),
-      description=lambda: tr("Assist may exceed your set speed, up to the limit plus offset, once the map limit and a fresh " +
+      description=lambda: tr("No effect while Set Speed Ceiling is Always. With Highways or Never: " +
+                             "Assist may exceed your set speed, up to the limit plus offset, once the map limit and a fresh " +
                              "camera sign read exactly the same value. It holds up to 5 mi (8 km) on the same road while the " +
                              "camera shows no sign. Back to your set speed on a different reading, a camera fault, a limit or " +
                              "road change, Resume or disengagement. Change while parked."),
@@ -115,7 +116,8 @@ class SpeedLimitSettingsLayout(Widget):
       title=lambda: tr("Set Speed Ceiling"),
       description=lambda: tr("Whether Speed Limit Assist may go above your set speed. Always: never above it (default). " +
                              "Highways: the set speed caps at limits of 65 mph (105 km/h) and above; below that Assist may go " +
-                             "to the limit plus offset. Never: limit plus offset, whatever the set speed. Change while parked."),
+                             "to the limit plus offset. Never: limit plus offset, whatever the set speed. With Sign-Confirmed Raise on, " +
+                             "going above also needs the camera and the map to agree. Change while parked."),
       buttons=SET_SPEED_CEILING_BUTTONS,
       param="RivPilotSetSpeedCeiling",
       button_width=380,
