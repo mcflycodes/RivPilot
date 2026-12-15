@@ -7,7 +7,8 @@ the truck's camera can misread a sign or read one that does not apply to you.**
 RivPilot enables automatic Speed Limit Assist (SLA) in the supported Rivian control
 configuration. Build 4 treats the driver's selected cruise speed as a ceiling:
 
-- Qualified limit: `min(selection, limit + offset, vehicle ceiling)`. The limit is the
+- Qualified limit: `min(selection, limit + offset, vehicle ceiling)` with the default
+  [set speed ceiling](#set-speed-ceiling), Always. The limit is the
   truck's camera sign reading while it has a sound one, otherwise the map limit
   ([camera priority](#camera-priority)).
 - No limit known: use the selection.
@@ -45,7 +46,7 @@ enforces this restriction using the device-provided schema; the device's remote
 settings API does not enforce it. The device's own tici Speed Limit panel has no
 parked gate. Always park before changing these settings on either surface.
 
-This is the configuration covered by this fork's tests. The target is the minimum of the selection, accepted limit × 1.15, and car/model ceiling below.
+This is the configuration covered by this fork's tests. With the default set speed ceiling, the target is the minimum of the selection, accepted limit × 1.15, and car/model ceiling below.
 Other offsets are configurable. The shipped parameter defaults are Information mode,
 offset Off and value 0; the tests do not change those defaults.
 
@@ -113,7 +114,8 @@ cap applies on the very first Resume frame, without the disabled-state guard del
 can only tighten the previously authorized target, since current CAN reception does
 not establish a fresh sign observation. The exception is the supported Rivian in Assist mode:
 a camera reading accepted by [camera priority](#camera-priority) is published as the car
-source and replaces the authorized target like a map limit, up to the selection.
+source and replaces the authorized target like a map limit, up to the selection or, where the
+[set speed ceiling](#set-speed-ceiling) allows it, above it.
 
 A contained resolver/Assist fault also retains the previous target capped by the
 selection. It requires fresh qualification before map authority returns. A sustained
@@ -293,8 +295,11 @@ Information and Warning modes, and every other car, resolve limits exactly as be
 
 The camera only changes which limit is chosen. That choice goes through the same two-second
 qualification, grace and retention as a map limit, the same offset (including the driving
-profile offset), and the same ceiling: the target is still
-`min(selection, limit + offset, vehicle ceiling)` and never above your selected speed. A lead
+profile offset), and the same [set speed ceiling](#set-speed-ceiling). With Always (the default)
+the target is `min(selection, limit + offset, vehicle ceiling)`, never above your selected speed.
+With Highways (only at limits under 65 mph) or Never it can be
+`min(limit + offset, vehicle ceiling)`, above your selected speed, for a camera limit exactly as
+for a map limit; with sign-confirmed raise on, that also needs a sign confirmation. A lead
 car, curve control, stops and your accelerator win exactly as before. A limit drop from the
 camera uses the same deceleration as a limit drop from the map; there is no new braking path.
 `openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/camera_priority.py` holds the rules:
@@ -373,7 +378,8 @@ the state behind each):
   read or when; it only ends the reading it interrupts.
 - **I4.** A camera loss with any fault in it is never the quiet kind.
 - **I5.** The arbiter only names a source: every answer still needs the 2 s qualification, and
-  the target stays under the set speed and the vehicle ceiling.
+  the target stays under the vehicle ceiling, and under the set speed unless the
+  [set speed ceiling](#set-speed-ceiling) allows more.
 - **I6.** A lower map limit ahead is anticipated under a camera reading too: once the truck is
   within the usual anticipation distance of a map limit below the reading in force (braking
   distance to its offset target plus the 2 s qualification), the upcoming limit is used.
@@ -435,9 +441,12 @@ as its camera disc when it agrees, as a camera tag when it differs, and as `CAM`
 when the sign is not drawn).
 It disappears on invalid/unknown values, checksum or counter errors, missing unit
 information, or more than two seconds without a frame. The sign itself is display-only.
-The reading behind it becomes the limit in Assist mode under [camera priority](#camera-priority),
-and can lift the target above the selection only through the opt-in sign-confirmed
-raise below, by exact agreement with the qualified map limit.
+The reading behind it becomes the limit in Assist mode under [camera priority](#camera-priority).
+Whether it can lift the target above the selection depends on the
+[set speed ceiling](#set-speed-ceiling). With Always (the default) it never does. With Highways
+(only at limits under 65 mph) or Never, a live, qualified camera limit can; with the opt-in
+sign-confirmed raise below also on, that takes a sign confirmation, which starts with exact
+agreement with the qualified map limit.
 Camera readings can persist past a zone boundary or be wrong; disappearance does
 not mean a restriction ended.
 
@@ -498,7 +507,7 @@ map road (the road name mapd publishes; it exposes no way id or ref), no camera 
 no different valid camera reading, no driver action, and at most 8 km driven since the
 last agreement. The natural lapse to "none" (value 0 on a sound message) does not end
 the hold. The 8 km bound covers the typical spacing of posted-limit repeaters (roughly
-1 to 5 mi on US roads; the camera reports every sign it recognises) but not a limit
+1 to 5 mi; the camera reports every sign it recognises) but not a limit
 change the camera never saw. It is driven distance, the car's measured speed
 (`carState.vEgo`) times the time between planner updates, by magnitude (reverse travel
 counts), so a stop does not spend it. The distance can only fail closed: the measured
@@ -554,7 +563,8 @@ sound message followed by a valid reading. Faulted, invalid or dead camera inter
 however long, never re-arm. After a camera fault or a map-side drop the next agreement
 with the requalified limit is enough.
 
-For the raise above the selection, the camera sign is one input, never the only one. A
+With this setting on, the camera sign is one input to a raise above the selection, never the
+only one (with it off, the [set speed ceiling](#set-speed-ceiling) alone decides). A
 camera reading with no qualified map limit (missing, invalid, still in its 2 s hold, in
 the data-loss grace or hold) never raises the target above the selection, and neither does
 a reading that differs from the map. Below the selection, [camera priority](#camera-priority)
@@ -589,5 +599,5 @@ Agreement is not proof of the posted limit: a wrong-high map limit and a matchin
 misread will raise. The exposure is bounded by the 85 mph ceiling, the 8 km hold
 distance, the exact-value rule, and the fact that a lead, a curve, a stop or a model
 brake request always wins over the raised target.
-The 15 % offset and the Colorado 75 mph statutory maximum are not special-cased: the
+The 15 % offset and statutory maximum speed limits are not special-cased: the
 ceiling is the lower of the car's 85 mph and `V_CRUISE_MAX`.
