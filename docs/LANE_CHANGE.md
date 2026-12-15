@@ -105,7 +105,7 @@ Wheel motion or fresh capacitive touch also resets the hands-off counter. Wheel 
 SCCM_WheelTouch on bus 0, comparing capacitance with 90% of calibration, matching the existing Rivian
 controller. Its own 0.5-second freshness flag is published through carStateSP; stale, unavailable or invalid
 touch falls back to torque and wheel rate. No bus-2 synthetic hands-on frame counts. The 5 degrees/s bound is
-below the measured 13.8 degrees/s median during the reviewed manual unwind; combined touch and motion reject
+below the typical wheel rate measured during a reviewed manual unwind; combined touch and motion reject
 every hands-off sample in that window. This is an escalation backstop, not a guarantee of hand detection.
 
 Normal recovery clears the pause and prevents escalation. The BSM-unavailable start warning is suppressed and
