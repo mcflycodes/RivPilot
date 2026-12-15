@@ -375,3 +375,24 @@ def test_card_shadow_follows_polled_personality():
     assert out.rivianCameraShadowCap == pytest.approx(target * CV.MPH_TO_MS)
     assert not out.rivianCameraFault and out.rivianCameraFaultCount == owner.initial_faults
   owner.rivian_tsr.reset.assert_not_called()
+
+
+@pytest.mark.parametrize('first,second', [(1, 0), (0, 1)])
+def test_a_cluster_unit_change_mid_session_moves_the_fault_generation(first, second):
+  """The same plate is reported as another number after the cluster's unit changes (65 mph as 105 km/h). The fault
+  generation moves once, so a consumer that dates readings does not take the new number for a new sign."""
+  observer = RivianTSR()
+  assert observer.update(frames(65, 0, units=first), 10.) > 0  # the first unit seen is not a change
+  base = observer.faults
+  assert observer.update(frames(65, 1, units=first), 10.1) > 0 and observer.faults == base
+  observer.update(frames(105, 2, units=second), 10.2)
+  assert observer.faults == base + 1
+  conversion = CV.KPH_TO_MS if second == 0 else CV.MPH_TO_MS
+  assert observer.update(frames(105, 3, units=second), 10.3) == pytest.approx(105 * conversion) and observer.faults == base + 1
+  assert not observer.fault  # the camera itself is sound: only the generation moved
+  observer.update(frames(65, 4, units=first), 10.4)  # and back
+  assert observer.faults == base + 2
+  observer.reset()  # after a reset the first unit seen is again not a change (the reset itself is counted)
+  after = observer.faults
+  observer.update(frames(65, 0, units=second), 10.5)
+  assert observer.faults == after

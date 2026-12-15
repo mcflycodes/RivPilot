@@ -353,19 +353,29 @@ Details:
   and no fault since the previous planner frame. Any failure inside the camera-priority code is
   logged and the map is used.
 
-The arbiter is a small state machine with five written invariants (the module docstring has
+The arbiter is a small state machine with six written invariants (the module docstring has
 the state behind each):
 
 - **I1.** A reading 15 mph or more below the applied or retained limit is used only after an
   earlier reading of the same value that ended at least 2 s before it began, with no camera
-  fault between them.
-- **I2.** A reading is never used over a lower map limit that changed after the reading's value
-  was first read; that time is renewed only by an uninterrupted 2 s of no reading.
+  fault or mode change between them, and with the camera in between either showing nothing
+  for an uninterrupted 2 s or reading another plate. Rejected values in between count for
+  nothing.
+- **I2.** A reading is never used over a lower map limit that changed after the reading's plate
+  was first read; that time is renewed only by an uninterrupted 2 s of no reading. A unit
+  change does not make a plate new (65 mph and 105 km/h are one plate; the camera observer
+  also reports a unit change as a fault), and nor does leaving Assist mode and returning. A
+  reading already showing at the start, or when Assist mode is entered, is of unknown age and
+  is not used over a lower map limit until the camera has let go once.
 - **I3.** A rejected (implausible) value is never used and never changes what the camera has
   read or when; it only ends the reading it interrupts.
 - **I4.** A camera loss with any fault in it is never the quiet kind.
 - **I5.** The arbiter only names a source: every answer still needs the 2 s qualification, and
   the target stays under the set speed and the vehicle ceiling.
+- **I6.** A lower map limit ahead is anticipated under a camera reading too: once the truck is
+  within the usual anticipation distance of a map limit below the reading in force (braking
+  distance to its offset target plus the 2 s qualification), the upcoming limit is used.
+  Increases are never anticipated.
 
 Tests: `tools/rivpilot/tests/test_sla_camera_priority.py` (synthetic schedules through the real
 resolver, qualification, Assist state machine and planner) and

@@ -24,15 +24,21 @@ Rules, in order. Whenever the camera is not offered the answer is the map soluti
       A reading does not become newer by being interrupted: a value keeps the time it was first read until the camera
       has shown nothing for an uninterrupted NONE_REARM_SECONDS, whatever interrupts it meanwhile (a fault, a producer
       change, an unaccounted gap, a short lapse, a rejected value or another reading). A value first read after a
-      fault counts from the last sound message before the fault (invariant I2 below).
+      fault counts from the last sound message before the fault, the same plate in the other unit is not a new
+      value, and a reading already showing at the start or when Assist mode is entered is older than any map limit
+      (invariant I2 below).
+   c. Ahead of a reading: the map's next limit is below the reading and within the resolver's anticipation distance.
+      The resolver's own anticipation (a) only compares the next limit with the map's current one, which is not the
+      limit in force while a higher reading is (invariant I6 below).
    Camera priority returns with the next distinct reading.
 5. Large drop: a reading LARGE_DROP (15 mph) or more below the limit in force is held back (school-zone "when
    flashing", ramp advisory, truck and work-zone plates read as plain limits) until a
    second, separate reading of the same value arrives within CONFIRM_DISTANCE. The limit in force is the one Assist
    has qualified and applied or retained (FreshLimit, passed in by the planner); a reading that was only offered and
    never qualified is not a step, and a map limit that agreed with the reading but was never applied confirms
-   nothing. The rule is evaluated on every frame of a reading, not once at its start (invariant I1 below). Separate means the first reading ended
-   on a sound message at least HOLD seconds earlier and no fault came between the two. Held back means
+   nothing. The rule is evaluated on every frame of a reading, not once at its start (invariant I1 below). Separate
+   means the first reading ended on a sound message at least HOLD seconds earlier, no fault came between the two,
+   and in between the camera let go for an uninterrupted HOLD or read another plate. Held back means
    not applied: no deceleration is commanded on the first reading, and the confirmed one uses the ordinary
    limit-change deceleration.
 6. Flicker: a reading that ended in under HOLD seconds marks the camera unsteady; the next reading must then stay
@@ -45,29 +51,43 @@ Any exception in here is contained by the resolver, which resets the arbiter and
 State and invariants. Each planner frame the camera is exactly one of four things: FAULT (camera_state's fault, no
 producer identity, a changed producer session or fault count, or an unaccounted gap between updates), NONE (a sound
 message with no reading), REJECTED (a sound message whose value is implausible) or a READING (a sound, plausible
-value). The arbiter keeps four small pieces of state, each changed only by the events listed:
+value). A change of the instrument cluster's unit reaches here as a FAULT: the car-side camera observer moves its
+fault count when the unit changes, because the same plate is then reported as another number. The arbiter keeps four
+small pieces of state, each changed only by the events listed:
 
-  ages     the time each plausible value was first read since the last rearm. Rearm: an uninterrupted
-           NONE_REARM_SECONDS of NONE, which empties it. A value already listed keeps its time however often it is
-           interrupted or comes back.
-  floor    the time of the last sound message before the first FAULT since the last rearm. While it is set, a value
-           not yet listed is dated at the floor, not at the frame it appears. Cleared only by a rearm.
-  pending  the last held-back large drop: its value and when it ended on a sound message. Dropped by any FAULT, by
+  ages     the time each plate was first read since the last rearm. Rearm: an uninterrupted NONE_REARM_SECONDS of
+           NONE, which empties it. A plate already listed keeps its time however often it is interrupted or comes
+           back, and in whichever unit: 65 mph and 105 km/h are one plate (same_sign).
+  floor    the time before which nothing is known. -inf at the start and after every reset (the resolver resets the
+           arbiter when Assist mode is left, and after a contained failure): a reading that is showing then may have
+           been showing all along. After a rearm: the last sound message before the first FAULT since, or unset.
+           While it is set, a plate not yet listed is dated at the floor, not at the frame it appears. Cleared only
+           by a rearm.
+  pending  the last held-back large drop: its value, when it ended on a sound message, and whether the camera has
+           since let go (NONE for an uninterrupted HOLD) or read another plate. Dropped by any FAULT, by a reset, by
            CONFIRM_DISTANCE, or when it confirms a second reading.
   fault_in_episode  a FAULT has been seen since the camera's answer last stood, without a fault, for HOLD.
 
   I1  A reading LARGE_DROP or more below the limit Assist has applied or retained is the answer only if an earlier
-      reading of the same value ended on a sound message at least HOLD before this one began, with no FAULT between
-      them. Agreement with a map limit confirms nothing: once that map limit is applied the reading is no drop.
-  I2  A reading is never the answer over a lower map limit whose solution changed after the reading's time in `ages`.
-      That time is renewed only by a rearm, never by an interruption, a rejected value or a fault.
+      reading of the same value ended on a sound message at least HOLD before this one began, with no FAULT and no
+      reset between them, and between them the camera either showed NONE for an uninterrupted HOLD or read another
+      plate. REJECTED values between them count for nothing, and nor does the same plate in the other unit.
+      Agreement with a map limit confirms nothing: once that map limit is applied the reading is no drop.
+  I2  A reading is never the answer over a lower map limit whose solution changed after the plate's time in `ages`.
+      That time is renewed only by a rearm: never by an interruption, a rejected value, a fault, a unit change or a
+      mode change. A plate of unknown age (floor -inf) is never the answer over a lower map limit.
   I3  A REJECTED value is never the answer and never changes `ages` or `floor`. It ends the reading it interrupts,
-      as NONE does (which is when a held-back drop becomes `pending`), and it is not NONE for the rearm.
+      as NONE does (which is when a held-back drop becomes `pending`), and it is not NONE for the rearm or for I1.
   I4  A loss of the camera's limit is the quiet kind (resolver.quiet_loss) only while fault_in_episode is false.
   I5  The arbiter only names a source. Every answer still passes FreshLimit's two-second qualification before it can
       move the target, and the target stays min(selection, limit + offset, vehicle ceiling).
+  I6  A reading is never the answer once the car is within the resolver's anticipation distance (braking distance to
+      the upcoming limit's offset target plus the qualification time) of a map limit lower than the reading: the
+      answer is then that upcoming limit, as the map's. Only reductions are anticipated; the distance and the
+      qualification are the resolver's and FreshLimit's own.
 
-tools/rivpilot/tests/test_sla_camera_priority_invariants.py checks I1 to I5 on every frame of seeded random schedules.
+tools/rivpilot/tests/test_sla_camera_priority_invariants.py checks I1 to I6 on every frame of seeded random
+schedules, with oracles that share no constant with this file.
 """
 import math
 
@@ -94,24 +114,33 @@ CONFIRM_DISTANCE = 3000.  # m after a held-back reading ends within which a sepa
 REFERENCE_DISTANCE = MAX_HOLD_DISTANCE  # m the last limit in force stays the large-drop reference once nothing is live
 REQUALIFY = 2. * HOLD  # s an unsteady camera's next reading must stay sound and unchanged before it is offered
 
+CROSS_UNIT = 2.5 * CV.MPH_TO_MS  # m/s: a plate re-expressed in the other unit and rounded to a multiple of 5 moves by at most this
+
 MAX_AGES = 16  # values `ages` lists before it is folded into the floor (plates give a handful)
 
 MAP, CAMERA = "map", "camera"
 REJECTED = "rejected"
 
 
+def kph_plate(reading: float) -> bool:
+  """A whole multiple of 5 km/h. No multiple of 5 km/h up to 180 is within the tolerance of one of 5 mph."""
+  value = reading / CV.KPH_TO_MS
+  return abs(value - 5. * round(value / 5.)) * CV.KPH_TO_MS <= UNIT_TOLERANCE
+
+
 def plausible_max(reading: float) -> float:
   """The maximum in m/s for this reading's own unit system (see DEFAULT_MAX_MPH above)."""
-  def off_plate(unit: float) -> float:
-    value = reading / unit
-    return abs(value - 5. * round(value / 5.)) * unit
-  if off_plate(CV.KPH_TO_MS) <= UNIT_TOLERANCE:  # no multiple of 5 km/h up to 180 is within the tolerance of one of 5 mph
-    return DEFAULT_MAX_KPH * CV.KPH_TO_MS
-  return DEFAULT_MAX_MPH * CV.MPH_TO_MS
+  return DEFAULT_MAX_KPH * CV.KPH_TO_MS if kph_plate(reading) else DEFAULT_MAX_MPH * CV.MPH_TO_MS
 
 
 def same(a: float, b: float) -> bool:
   return abs(a - b) <= AGREEMENT_TOLERANCE
+
+
+def same_sign(a: float, b: float) -> bool:
+  """The same value, or what one plate becomes when the instrument cluster's unit changes (65 mph shown as 105 km/h):
+  one reading in each unit system, no further apart than the rounding to a multiple of 5 allows."""
+  return same(a, b) or (kph_plate(a) != kph_plate(b) and abs(a - b) <= CROSS_UNIT + AGREEMENT_TOLERANCE)
 
 
 class CameraPriority:
@@ -128,11 +157,13 @@ class CameraPriority:
     self.unsteady = False  # a reading ended before HOLD: the next must last REQUALIFY
     # Sign evidence (I2, I3).
     self.ages: list[tuple[float, float]] = []
-    self.floor: float | None = None
+    # Unknown at the start and after every reset (a mode change, a contained failure): whatever the camera shows
+    # first may have been showing all along, so it is older than any map limit until the camera has let go once.
+    self.floor: float | None = -math.inf
     self.last_sound: float | None = None  # monotonic time of the last sound camera message
     self.none_since: float | None = None  # start of the current uninterrupted NONE
     # Large drops (I1).
-    self.pending: tuple | None = None  # (value, metres driven since it ended, when it ended)
+    self.pending: tuple | None = None  # (value, metres driven since it ended, when it ended, separated since)
     self.pending_live = False  # the reading showing now is being held back
     # Loss class (I4).
     self.fault_in_episode = False
@@ -144,32 +175,37 @@ class CameraPriority:
     self.reference = 0.  # the last applied limit, or without one (not engaged) the last answer that stood for HOLD
     self.reference_distance = 0.  # m driven since then
     self.offer: tuple | None = None  # (value, since) of the answer being given without a break
+    self.map_ahead = 0.
     self.reason = "none"  # why this frame's answer, for logs, replays and tests
 
   def distrust(self) -> None:
-    """After a contained failure: whatever the camera shows next is of unknown age, and a loss is not the quiet kind."""
-    self.floor = -math.inf
+    """After a contained failure (reset() has made every age unknown): a loss is not the quiet kind either."""
     self.fault_in_episode = self.camera_fault = True
 
   def age(self, value: float) -> float | None:
-    return next((since for listed, since in self.ages if same(listed, value)), None)
+    """When this value was first read since the last rearm; a unit change does not make a plate a new one."""
+    exact = [since for listed, since in self.ages if same(listed, value)]
+    return min(exact or [since for listed, since in self.ages if same_sign(listed, value)], default=None)
 
   def _end_run(self, now: float) -> None:
     if self.run_since is not None:
       if now - self.run_since < HOLD:
         self.unsteady = True
       if self.pending_live:
-        self.pending = (self.run_value, 0., now)  # a FAULT ending it drops this again at once
+        self.pending = (self.run_value, 0., now, False)  # a FAULT ending it drops this again at once
     self.run_since, self.run_value, self.run_confirmed, self.pending_live = None, 0., False, False
 
   def _large_drop(self, camera: float, reference: float) -> bool:
     return reference > 0. and reference - camera >= LARGE_DROP - AGREEMENT_TOLERANCE
 
   def update(self, sm, map_limit: float, road: str, v_ego: float, now: float, map_current: float = 0., map_distance: float = 0.,
-             applied: float = 0.) -> tuple[str, float]:
-    """(MAP, map_limit) or (CAMERA, reading) for this frame. map_limit is the resolver's map solution, map_current the
+             applied: float = 0., map_ahead: float = 0.) -> tuple[str, float]:
+    """(MAP, limit) or (CAMERA, reading) for this frame. map_limit is the resolver's map solution, map_current the
     map's limit where the car is, map_distance the distance to an anticipated lower limit (0 when not anticipating),
-    applied the limit Assist has qualified and applied or retained (0 when none, as when not engaged)."""
+    applied the limit Assist has qualified and applied or retained (0 when none, as when not engaged), map_ahead the
+    map's next limit once the car is within the resolver's anticipation distance of it (0 otherwise). The MAP limit
+    is map_limit, except (MAP, map_ahead) when that upcoming limit is below the reading that would have been used."""
+    self.map_ahead = map_ahead if math.isfinite(map_ahead) and map_ahead > 0. else 0.
     elapsed = 0. if self.last_now is None else now - self.last_now
     self.last_now = now
     gap = not 0. <= elapsed <= MAX_UPDATE_GAP
@@ -195,7 +231,7 @@ class CameraPriority:
     self.camera_fault = camera == FAULT
 
     if self.pending is not None and not self.pending_live:
-      self.pending = (self.pending[0], self.pending[1] + moved, self.pending[2])
+      self.pending = (self.pending[0], self.pending[1] + moved, *self.pending[2:])
       if not self.pending[1] <= CONFIRM_DISTANCE:
         self.pending = None
     self.reference_distance += moved
@@ -219,6 +255,8 @@ class CameraPriority:
       self.none_since = now if self.none_since is None else self.none_since
       if now - self.none_since >= NONE_REARM_SECONDS:
         self.ages, self.floor = [], None  # rearm: the camera let go, the next reading is a new sign
+      if self.pending is not None and now - self.none_since >= HOLD:
+        self.pending = (*self.pending[:3], True)  # I1: the camera let go between the two readings
       self.reason = "none"
       choice = MAP, map_limit
     elif camera == REJECTED:
@@ -256,11 +294,13 @@ class CameraPriority:
       self._end_run(now)
     if self.run_since is None:
       self.run_value, self.run_since = camera, now
-      if self.age(camera) is None:  # I2: listed once; an interruption or a return never renews it
+      if self.age(camera) is None:  # I2: listed once, in one unit; an interruption or a return never renews it
         if len(self.ages) >= MAX_AGES:
           self.floor = min([since for _, since in self.ages] + ([self.floor] if self.floor is not None else []))
           self.ages = []
         self.ages.append((camera, self.floor if self.floor is not None else now))
+      if self.pending is not None and not same_sign(camera, self.pending[0]):
+        self.pending = (*self.pending[:3], True)  # I1: another plate was read between the two readings
     if self.unsteady and now - self.run_since >= REQUALIFY:
       self.unsteady = False
 
@@ -277,7 +317,7 @@ class CameraPriority:
     # I1, on every frame against the limit in force now: only a confirmation is remembered, and only for this reading.
     if not self.run_confirmed and self._large_drop(camera, in_force):
       if (self.pending is not None and not self.pending_live and same(camera, self.pending[0])
-          and self.run_since - self.pending[2] >= HOLD):
+          and self.pending[3] and self.run_since - self.pending[2] >= HOLD):
         self.pending = None  # the second, separate reading of the same value
         self.run_confirmed = True
       else:
@@ -287,5 +327,10 @@ class CameraPriority:
     if self.unsteady:
       self.reason = "unsteady"
       return MAP, map_limit
+    if 0. < self.map_ahead < camera - AGREEMENT_TOLERANCE:
+      # A lower map limit is coming and the car is within braking and qualification distance of it. The resolver's
+      # own anticipation only looks below the map's current limit, which is not the limit in force here.
+      self.reason = "map-ahead"
+      return MAP, self.map_ahead
     self.reason = "camera"
     return CAMERA, camera
