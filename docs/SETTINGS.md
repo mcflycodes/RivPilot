@@ -202,10 +202,10 @@ so a missing one is not normal).
 Known limitation: that protection lasts until the next start. At startup the system writes the
 default over any setting that is missing, empty or unreadable, and the default here is off. Off
 is then a stored value like any other, so a confirmation setting that was on and became
-unreadable comes back as off after a restart. With the set-speed ceiling at "Highways only" or
-"Never", a qualified limit from one source (camera or map) can then go above your set speed
+unreadable comes back as off after a restart. With the set speed ceiling on Highways or
+Never, a qualified limit from one source (camera or map) can then go above your set speed
 without sign confirmation, which is what those modes do with confirmation off. The default
-ceiling, "Always", is not affected: nothing goes above your set speed.
+ceiling, Always, is not affected: nothing goes above your set speed.
 
 Going above your set speed needs a limit that has passed its 2-second qualification and is live
 now, from the camera or the map alike: the same limit, profile, set speed and mode always give
