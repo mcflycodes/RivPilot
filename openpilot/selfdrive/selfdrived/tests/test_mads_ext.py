@@ -419,25 +419,33 @@ class TestAccOffNotice(OpenpilotTestCase):
   def _showing(self, sd):
     return sd.AM.current_alert.alert_text_2 == "Steering Stays On"
 
+  def _past_the_chime(self, sd):
+    """The chime for ACC going off has the screen first. How long is not counted on here: upstream's alert
+    manager test changes the length of the alerts all tests share."""
+    for _ in range(120):
+      if self._showing(sd):
+        return
+      sd.step()
+    raise AssertionError("the notice never showed")
+
   def test_alert_manager_shows_it_for_three_seconds(self):
     sd = self._acc_then_off()
-    # the chime for ACC going off has the screen for its moment, then the notice
-    for _ in range(40):
+    said = sd.frame - 1
+    self._past_the_chime(sd)
+    while sd.frame < said + int(3. / DT_CTRL):
       sd.step()
-    assert self._showing(sd)
-    for _ in range(int(3. / DT_CTRL) - 60):
-      sd.step()
-      assert self._showing(sd)
-    for _ in range(40):
-      sd.step()
+      assert self._showing(sd), sd.frame
+    sd.step()
+    sd.step()
     assert not self._showing(sd)
+    for _ in range(200):
+      sd.step()
+      assert not self._showing(sd)
     assert sd.active
 
   def test_taken_down_when_the_driver_turns_steering_off(self):
     sd = self._acc_then_off()
-    for _ in range(40):
-      sd.step()
-    assert self._showing(sd)
+    self._past_the_chime(sd)
     sd.step(stalk=True)
     assert not sd.active
     assert not self._showing(sd)
@@ -447,9 +455,7 @@ class TestAccOffNotice(OpenpilotTestCase):
 
   def test_taken_down_when_acc_is_on_again(self):
     sd = self._acc_then_off()
-    for _ in range(40):
-      sd.step()
-    assert self._showing(sd)
+    self._past_the_chime(sd)
     sd.step(EventName.pcmEnable)
     assert sd.enabled
     assert not self._showing(sd)
@@ -458,16 +464,12 @@ class TestAccOffNotice(OpenpilotTestCase):
       assert not self._showing(sd)
     # and shown again the next time ACC goes off
     sd.step(EventName.pcmDisable)
-    for _ in range(40):
-      sd.step()
-    assert self._showing(sd)
+    self._past_the_chime(sd)
 
   def test_taken_down_when_steering_is_suspended_or_lost(self):
     for kwargs in ({"lost": True}, {"gear": GearShifter.reverse, "speed": 0.0, "standstill": True}):
       sd = self._acc_then_off()
-      for _ in range(40):
-        sd.step()
-      assert self._showing(sd)
+      self._past_the_chime(sd)
       names = (EventName.wrongGear,) if "gear" in kwargs else ()
       sd.step(*names, **kwargs)
       assert not sd.active
