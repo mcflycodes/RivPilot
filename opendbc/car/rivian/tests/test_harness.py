@@ -744,6 +744,130 @@ class TestMads(unittest.TestCase):
       self._lat_only(truck)
       self.assertFalse(self._lost(truck))
 
+  def test_loss_and_a_stalk_push_in_the_same_update(self):
+    # the two speed sources disagree while the driver pushes the stalk: the loss comes first. No request is
+    # passed on, nothing is asked of the panda, and the host is told
+    truck = Truck(mads=MADS_REMAIN_ACTIVE)
+    truck.run(5)
+    truck.speed_vdm = truck.speed + 3.0
+    truck.run(5)
+    self.assertFalse(self._lost(truck))
+    truck.stalk = 1
+    truck.step()
+    self.assertFalse(self._toggles(truck))
+    self.assertEqual(len(self._lost(truck)), 1)
+    self.assertFalse(truck.CS.lateral_grant.granted)
+    self.assertTrue(truck.CS.lateral_grant.blocked)
+    # whatever the host asks for
+    for _ in range(20):
+      self._lat_only(truck)
+      self.assertEqual(self._steering(truck), (0, 0))
+      self.assertFalse(self._toggles(truck) or self._lost(truck))
+    truck.stalk = 0
+    truck.step()
+    # pushed again while they still disagree: the same
+    self.assertEqual(self._stalk_up(truck), 0)
+    self.assertFalse(truck.CS.lateral_grant.granted)
+    # They agree again. Nothing comes back by itself, and the push made back then does not count now
+    truck.speed_vdm = None
+    for _ in range(100):
+      self._lat_only(truck)
+      self.assertEqual(self._steering(truck), (0, 0))
+      self.assertFalse(self._toggles(truck))
+    # a new, deliberate push does
+    self.assertEqual(self._stalk_up(truck), 1)
+    self.assertFalse(truck.CS.lateral_grant.blocked)
+    self._lat_only(truck, 10)
+    self.assertEqual(self._steering(truck), (1, 2))
+    self.assertTrue(self._panda_allows(truck))
+
+  def test_stalk_held_through_a_loss_is_not_a_request_afterwards(self):
+    truck = Truck(mads=MADS_REMAIN_ACTIVE)
+    truck.run(5)
+    truck.speed_vdm = truck.speed + 3.0
+    truck.stalk = 1
+    truck.run(10)
+    truck.speed_vdm = None
+    truck.run(50)
+    self.assertFalse(self._toggles(truck))
+    self._lat_only(truck, 10)
+    self.assertEqual(self._steering(truck), (0, 0))
+
+  def _acc_steering(self, **kwargs):
+    truck = Truck(mads=MADS_REMAIN_ACTIVE, **kwargs)
+    truck.engage_acc()
+    truck.run(30, lat_active=True, long_active=True, curvature=0.001, accel=0.5)
+    self.assertEqual(self._steering(truck), (1, 2))
+    return truck
+
+  def _assert_blocked_with_acc_on(self, truck):
+    """Told once. With the ACM still in ACC and the host still asking, nothing that needs the panda's permission
+    is sent, for as long as that lasts: Truck.step raises on a refused frame."""
+    self.assertEqual(len(self._lost(truck)), 1)
+    self.assertTrue(truck.CS.lateral_grant.blocked)
+    self.assertFalse(truck.safety.get_controls_allowed() or truck.safety.get_controls_allowed_lateral())
+    for _ in range(300):
+      truck.step(lat_active=True, long_active=True, curvature=0.001, accel=0.5)
+      self.assertTrue(truck.acc)
+      self.assertEqual(self._steering(truck), (0, 1))
+      self.assertFalse(self._lost(truck))
+      request = truck.sent_values("ACM_longitudinalRequest")
+      if request is not None:
+        self.assertEqual(request["ACM_AccelerationRequest"], 0)
+    # ACC off and on again is a new permission, from the panda too
+    truck.acc = False
+    truck.run(5)
+    truck.engage_acc()
+    truck.run(10, lat_active=True, long_active=True, curvature=0.001, accel=0.5)
+    self.assertEqual(self._steering(truck), (1, 2))
+    self.assertFalse(truck.CS.lateral_grant.blocked)
+
+  def test_speed_sources_disagree_with_acc_on(self):
+    # the panda ends its permission for ACC too, and the ACM stays in ACC. Not one frame is refused
+    for kwargs in (dict(), dict(long_kit=True, alpha_long=True)):
+      truck = self._acc_steering(**kwargs)
+      truck.speed_vdm = truck.speed - 3.0
+      truck.step(lat_active=True, long_active=True, curvature=0.001, accel=0.5)
+      self.assertEqual(self._steering(truck), (0, 1))
+      truck.speed_vdm = None
+      self._assert_blocked_with_acc_on(truck)
+
+  def test_corrupted_frame_with_acc_on(self):
+    # the panda's refusal of the next cycle is the only sign of it: one cycle refused, and no more
+    for kwargs in (dict(), dict(long_kit=True, alpha_long=True)):
+      truck = self._acc_steering(**kwargs)
+      addr, dat, bus = truck._msg("pt", "ESP_Status", 0, {"ESP_Vehicle_Speed": truck.speed * CV.MS_TO_KPH, "ESP_Vehicle_Speed_Q": 1})
+      corrupted = (addr, bytes([dat[0] ^ 0xFF]) + bytes(dat[1:]), bus)
+      truck.step(lat_active=True, long_active=True, curvature=0.001, accel=0.5, extra_rx=[corrupted], allow_refused=True)
+      self.assertTrue((0x110, 0) in truck.refused)
+      truck.step(lat_active=True, long_active=True, curvature=0.001, accel=0.5)
+      self.assertEqual(self._steering(truck), (0, 1))
+      self._assert_blocked_with_acc_on(truck)
+
+  def test_loss_as_the_acm_enters_acc(self):
+    truck = Truck(mads=MADS_REMAIN_ACTIVE)
+    truck.run(5)
+    truck.speed_vdm = truck.speed + 3.0
+    truck.run(5)
+    truck.acc = True
+    truck.step(lat_active=True, curvature=0.001)
+    self.assertEqual(len(self._lost(truck)), 1)
+    for _ in range(50):
+      truck.step(lat_active=True, curvature=0.001)
+      self.assertEqual(self._steering(truck), (0, 1))
+      self.assertFalse(self._lost(truck))
+
+  def test_without_mads_a_loss_changes_nothing(self):
+    # the baseline: no report, and steering goes by the ACM's cruise state alone
+    truck = Truck()
+    truck.engage_acc()
+    truck.run(30, lat_active=True, curvature=0.001)
+    truck.speed_vdm = truck.speed - 3.0
+    truck.step(lat_active=True, curvature=0.001, allow_refused=True)
+    self.assertFalse(self._lost(truck))
+    self.assertFalse(truck.CS.lateral_grant.blocked)
+    self.assertEqual(self._steering(truck), (1, 2))
+
   def test_nothing_reported_without_a_permission_to_lose(self):
     truck = Truck(mads=MADS_REMAIN_ACTIVE)
     truck.speed_vdm = truck.speed + 5

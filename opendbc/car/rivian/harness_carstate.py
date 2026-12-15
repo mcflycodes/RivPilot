@@ -63,6 +63,7 @@ class HarnessCarState:
     self.filtered_stalk_request = 0
     # MADS: the panda's permission to steer without ACC, followed here. Never granted unless the host turns MADS on.
     self.lateral_grant = LateralGrant(CP)
+    self._bus_was_valid = False
 
     # set speed kept here: the ACM's own set speed is not on the bus
     self.set_speed = MIN_SET_SPEED
@@ -110,9 +111,12 @@ class HarnessCarState:
     vdm_adas_status = self.filter_stalk_requests(vdm_adas_status, ret, cp)
 
     button_events = []
-    if self.lateral_grant.update([msg["VDM_UserAdasRequest"] for msg in vdm_adas_status], ret):
+    # never both: a loss comes before a request made in the same update
+    toggle, lost = self.lateral_grant.update([msg["VDM_UserAdasRequest"] for msg in vdm_adas_status], ret,
+                                             self.lateral_permission_lost(ret, cp, can_parsers[Bus.main]))
+    if toggle:
       button_events.append(structs.CarState.ButtonEvent(pressed=True, type=ButtonType.lkas))
-    if self.lateral_permission_lost(ret, cp, can_parsers[Bus.main]) and self.lateral_grant.withdraw():
+    if lost:
       button_events.append(structs.CarState.ButtonEvent(pressed=False, type=ButtonType.lkas))
     if self.long_harness:
       cp_park = can_parsers[Bus.alt]
@@ -126,7 +130,8 @@ class HarnessCarState:
     return vdm_adas_status
 
   def lateral_permission_lost(self, ret: structs.CarState, cp, cp_refused) -> bool:
-    """The panda has ended steering without ACC, or will on the frames just read (safety.h)."""
+    """The panda has taken its permissions back, or will on the frames just read (safety.h). Each of these ends
+    its permission for ACC as well as the one for steering without ACC, or shows it refusing already."""
     # it refused a frame that asked for angle steering: the request itself, or the status that unlocks it
     refused = (any(v != 0 for v in cp_refused.vl_all["ACM_SteeringControl"]["ACM_EacEnabled"]) or
                any(v == 2 for v in cp_refused.vl_all["ACM_Status"]["ACM_FeatureStatus"]))
@@ -135,8 +140,9 @@ class HarnessCarState:
     # the two speed sources the angle limits go by disagree
     vdm_speed = cp.vl["VDM_PropStatus"]["VDM_VehicleSpeed"] * CV.KPH_TO_MS
     speed_mismatch = abs(vdm_speed - ret.vEgoRaw) > SPEED_MISMATCH
-    # a checked message is missing or invalid
-    return refused or torque_refused or speed_mismatch or not cp.can_valid
+    # a checked message is missing or invalid. Not before the bus has been valid once: at start it is not yet
+    self._bus_was_valid = self._bus_was_valid or cp.can_valid
+    return refused or torque_refused or speed_mismatch or (self._bus_was_valid and not cp.can_valid)
 
   def update_steering(self, ret: structs.CarState, cp) -> None:
     self.hands_on_level = int(cp.vl["EPAS_SystemStatus"]["EPAS_HandsOnLevel"])

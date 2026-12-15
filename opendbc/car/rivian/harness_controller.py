@@ -82,7 +82,9 @@ class HarnessController:
     # frames as a counter jump and can latch a steering fault that needs the truck restarted. Agreeing with the
     # panda here, against this frame's CarState, keeps the 0x110 stream unbroken.
     # With MADS the panda also allows steering without ACC, and what the brake does then is the driver's setting.
-    lat_active = (CC.latActive and CS.out.gearShifter == GearShifter.drive and
+    # And once the panda has taken its permissions back (mads.py), nothing is asked of it, with ACC on or not.
+    panda_blocked = HS.lateral_grant.blocked
+    lat_active = (CC.latActive and CS.out.gearShifter == GearShifter.drive and not panda_blocked and
                   ((CS.out.cruiseState.enabled and not CS.out.brakePressed) or HS.lateral_grant.allows(CS.out)))
 
     steer_max = round(float(np.interp(CS.out.vEgoRaw, HarnessControllerParams.STEER_MAX_LOOKUP[0],
@@ -131,7 +133,8 @@ class HarnessController:
       # before carControl can react. The VDM tolerates only a few missing frames before it reports an
       # implausible command, after which the ACM can shut itself down until the truck is restarted.
       # Nothing about the safety checks changes; openpilot just agrees with them sooner.
-      long_allowed = CC.longActive and CS.out.cruiseState.enabled and not CS.out.gasPressed and not CS.out.brakePressed
+      long_allowed = (CC.longActive and CS.out.cruiseState.enabled and not CS.out.gasPressed and not CS.out.brakePressed and
+                      not panda_blocked)
       if long_allowed:
         accel = actuators.accel + float(np.interp(CS.out.vEgo, HarnessControllerParams.ACCEL_FF_DRAG_BP, HarnessControllerParams.ACCEL_FF_DRAG_V))
         accel = float(np.clip(accel, HarnessControllerParams.ACCEL_MIN, HarnessControllerParams.ACCEL_MAX))
