@@ -20,7 +20,7 @@ from opendbc.car.car_helpers import get_car, interfaces
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
-from openpilot.selfdrive.car.rivian_ext import RivianHarness
+from openpilot.selfdrive.car.rivian_ext import RivianHarness, configure_car_params
 
 REPLAY = "REPLAY" in os.environ
 
@@ -111,6 +111,7 @@ class Car:
       self.RI = RI
 
     self.CP.alternativeExperience = 0
+    configure_car_params(self.CP, self.params)  # RivPilot: only changes a Rivian on the xnor angle harness
     openpilot_enabled_toggle = self.params.get_bool("OpenpilotEnabledToggle")
     controller_available = self.CI.CC is not None and openpilot_enabled_toggle and not self.CP.dashcamOnly
     self.CP.passive = not controller_available or self.CP.dashcamOnly

@@ -19,6 +19,7 @@ from openpilot.common.gps import get_gps_location_service
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.selfdrived import rivian_ext
+from openpilot.selfdrive.selfdrived.mads_ext import Mads
 from openpilot.selfdrive.selfdrived.events import Events, ET
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
 from openpilot.selfdrive.selfdrived.state import StateMachine
@@ -133,6 +134,7 @@ class SelfdriveD:
     self.dm_lockout_set = False
     self.dm_uncertain_alerted = False
     self.state_machine = StateMachine()
+    self.mads = Mads.create(self.CP)  # RivPilot: None unless this is a Rivian on the angle harness with MADS on
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
     # Determine startup event
@@ -542,7 +544,7 @@ class SelfdriveD:
     ss = ss_msg.selfdriveState
     ss.enabled = self.enabled
     ss.active = self.active
-    ss.state = self.state_machine.state
+    ss.state = self.state_machine.state if self.mads is None else self.mads.state(self.state_machine.state)
     ss.engageable = not self.events.contains(ET.NO_ENTRY)
     ss.personality = self.personality
 
@@ -570,6 +572,8 @@ class SelfdriveD:
     rivian_ext.filter_events(self.CP, self.events)  # RivPilot: does nothing unless the car is a Rivian on the angle harness
     if not self.CP.passive and self.initialized:
       self.enabled, self.active = self.state_machine.update(self.events)
+      if self.mads is not None:
+        self.active = self.mads.update(CS, self.events, self.state_machine, self.enabled, self.active)
     self.update_alerts(CS)
 
     self.publish_selfdriveState(CS)

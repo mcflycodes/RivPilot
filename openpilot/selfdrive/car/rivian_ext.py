@@ -9,9 +9,18 @@ import sys
 import openpilot.cereal.messaging as messaging
 from opendbc.car import structs
 from opendbc.car.interfaces import CarInterfaceBase
+from opendbc.car.rivian.harness import apply_mads
 from openpilot.common.hardware import PC
 from openpilot.common.params import Params
 from openpilot.common.realtime import Priority
+
+
+def configure_car_params(CP: structs.CarParams, params: Params) -> None:
+  """Before card publishes CarParams: settings of the angle harness that the car port and the panda both go
+  by. Does nothing for any other car, or for a Rivian without the angle harness."""
+  if CP.brand != "rivian":
+    return
+  apply_mads(CP, bool(params.get("RivianMads", return_default=True)), int(params.get("RivianMadsSteeringMode", return_default=True)))
 
 
 class RivianHarness:

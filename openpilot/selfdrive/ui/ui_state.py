@@ -203,7 +203,8 @@ class UIState:
       if state in (log.SelfdriveState.OpenpilotState.preEnabled, log.SelfdriveState.OpenpilotState.overriding):
         self.status = UIStatus.OVERRIDE
       else:
-        self.status = UIStatus.ENGAGED if ss.enabled else UIStatus.DISENGAGED
+        # RivPilot: steering without ACC shows as engaged. Upstream, active is never set without enabled
+        self.status = UIStatus.ENGAGED if (ss.enabled or ss.active) else UIStatus.DISENGAGED
 
     # Check for engagement state changes
     if self.engaged != self._engaged_prev:

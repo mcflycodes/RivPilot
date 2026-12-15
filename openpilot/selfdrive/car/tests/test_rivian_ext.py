@@ -2,6 +2,7 @@
 from openpilot.cereal import log
 from opendbc.car.structs import car
 import openpilot.cereal.messaging as messaging
+from opendbc.car.rivian.harness import MADS_DISENGAGE, MADS_PAUSE, MADS_REMAIN_ACTIVE
 from opendbc.car.rivian.radar_interface import RadarInterface
 from opendbc.car.rivian.tests.harness_sim import Truck
 from opendbc.car.rivian.values import RivianFlags, RivianSafetyFlags
@@ -13,6 +14,7 @@ from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.car.rivian_ext import RivianHarness
 from openpilot.selfdrive.selfdrived import rivian_ext as selfdrived_ext
 from openpilot.selfdrive.selfdrived.events import ET, Events
+from openpilot.selfdrive.selfdrived.mads_ext import Mads
 from openpilot.selfdrive.selfdrived.state import StateMachine
 
 EventName = log.OnroadEvent.EventName
@@ -31,7 +33,13 @@ def onroad_events(*names):
 def make_car(**kwargs):
   Params().put_bool("OpenpilotEnabledToggle", True)
   truck = Truck(**kwargs)
-  return truck, Car(CI=truck.CI, RI=RadarInterface(truck.CP))
+  card = Car(CI=truck.CI, RI=RadarInterface(truck.CP))
+  if truck.safety is not None:
+    # the panda is set up from the CarParams card publishes
+    cfg = truck.CP.safetyConfigs[0]
+    truck.safety.set_safety_hooks(cfg.safetyModel.raw, cfg.safetyParam)
+    truck.safety.init_tests()
+  return truck, card
 
 
 class TestCreate(OpenpilotTestCase):
@@ -250,3 +258,236 @@ class TestSelfdrivedFilter(OpenpilotTestCase):
     before = list(events.events)
     selfdrived_ext.filter_events(CP, events)
     assert events.events == before
+
+
+MADS_FLAGS = RivianFlags.MADS | RivianFlags.MADS_PAUSE_ON_BRAKE | RivianFlags.MADS_DISENGAGE_ON_BRAKE
+
+
+class TestMadsParams(OpenpilotTestCase):
+  """card puts the MADS setting in the CarParams it publishes, for the car port, selfdrived and the panda alike."""
+
+  def _published(self, **kwargs):
+    make_car(check_safety=False, **kwargs)
+    with car.CarParams.from_bytes(Params().get("CarParams")) as CP:
+      return CP.flags, CP.safetyConfigs[0].safetyParam
+
+  def test_on_by_default_on_the_angle_harness(self):
+    flags, safety_param = self._published(angle=True)
+    assert flags & MADS_FLAGS == RivianFlags.MADS
+    assert safety_param & MADS_FLAGS == RivianSafetyFlags.MADS
+
+  def test_brake_setting(self):
+    for mode, expected in ((MADS_REMAIN_ACTIVE, RivianFlags.MADS), (MADS_PAUSE, RivianFlags.MADS | RivianFlags.MADS_PAUSE_ON_BRAKE),
+                           (MADS_DISENGAGE, RivianFlags.MADS | RivianFlags.MADS_DISENGAGE_ON_BRAKE)):
+      Params().put("RivianMadsSteeringMode", mode)
+      flags, safety_param = self._published(angle=True, long_kit=True, alpha_long=True)
+      assert flags & MADS_FLAGS == expected
+      assert safety_param & MADS_FLAGS == expected
+
+  def test_off(self):
+    Params().put_bool("RivianMads", False)
+    flags, safety_param = self._published(angle=True)
+    assert not flags & MADS_FLAGS
+    assert not safety_param & MADS_FLAGS
+    with car.CarParams.from_bytes(Params().get("CarParams")) as CP:
+      assert Mads.create(CP) is None
+
+  def test_never_without_the_angle_harness(self):
+    for long_kit in (False, True):
+      assert self._published(angle=False, long_kit=long_kit) == (0, 0)
+
+  def test_not_while_passive(self):
+    # openpilot off: the panda stays in no output, and nothing is added to that
+    Params().put_bool("OpenpilotEnabledToggle", False)
+    truck = Truck(angle=True, check_safety=False)
+    Car(CI=truck.CI, RI=RadarInterface(truck.CP))
+    with car.CarParams.from_bytes(Params().get("CarParams")) as CP:
+      assert CP.passive
+      assert CP.safetyConfigs[0].safetyModel == SafetyModel.noOutput
+      assert CP.safetyConfigs[0].safetyParam == 0
+
+
+class MadsDrive:
+  """card, selfdrived's two state machines, what controlsd and pandad make of selfdriveState, and the panda, on
+  the simulated truck. The panda has to accept every frame card sends."""
+
+  def __init__(self, mode=MADS_REMAIN_ACTIVE, **kwargs):
+    Params().put("RivianMadsSteeringMode", mode)
+    self.truck, self.card = make_car(angle=True, **kwargs)
+    self.safety = self.truck.safety
+    with car.CarParams.from_bytes(Params().get("CarParams")) as CP:
+      mads = Mads.create(CP)
+    assert mads is not None
+    self.mads: Mads = mads
+    self.car_events = CarEvents(self.truck.CP)
+    self.stock = StateMachine()
+    self.CS_prev = car.CarState.new_message()
+    self.CC = car.CarControl.new_message()
+    self.enabled = self.active = False
+    self.state = State.disabled
+
+  def step(self):
+    truck, safety = self.truck, self.safety
+    frame = truck.frame
+    msgs = truck.bus_frames()
+    safety.set_timer(frame * 10_000)
+    for addr, dat, bus in msgs:
+      assert safety.safety_rx_hook(libsafety_py.make_CANPacket(addr, bus, dat)), hex(addr)
+    CS = self.card.CI.update([(frame * 10_000_000, msgs)])
+    self.card.rivian.update_state(CS)
+
+    # selfdrived
+    events = Events()
+    if CS.canValid:
+      for e in self.car_events.update(CS, self.CS_prev, self.CC).events:
+        events.add(e)
+      if CS.brakePressed and (not self.CS_prev.brakePressed or not CS.standstill):
+        events.add(EventName.pedalPressed)
+    else:
+      events.add(EventName.canError)
+    selfdrived_ext.filter_events(self.truck.CP, events)
+    self.enabled, self.active = self.stock.update(events)
+    self.active = self.mads.update(CS, events, self.stock, self.enabled, self.active)
+    self.state = self.mads.state(self.stock.state)
+    self.CS_prev = CS
+
+    # pandad's heartbeat at 10 Hz, the panda's own check of it at 1 Hz
+    if frame % 10 == 0:
+      safety.safety_heartbeat(self.enabled or self.state != State.disabled)
+    if frame % 100 == 0:
+      safety.safety_heartbeat_check()
+
+    # controlsd
+    self.CC = car.CarControl.new_message()
+    self.CC.enabled = self.enabled
+    self.CC.latActive = self.active and not CS.steerFaultTemporary and not CS.steerFaultPermanent
+    self.CC.actuators.curvature = 0.001
+
+    self.card.rivian.update_controls(onroad_events())
+    _, can_sends = self.card.CI.apply(self.CC.as_reader(), frame * 10_000_000)
+    for addr, dat, bus in can_sends:
+      assert safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)), f"frame {frame}: {hex(addr)} refused"
+    truck.sent = [(a, bytes(d), b) for a, d, b in can_sends]
+    steer = truck.sent_values("ACM_SteeringControl")
+    if steer["ACM_EacEnabled"]:
+      truck.eac_status = 2
+      truck.angle = steer["ACM_SteeringAngleRequest"]
+    elif truck.eac_status == 2:
+      truck.eac_status = 1
+    truck.frame += 1
+    return bool(steer["ACM_EacEnabled"])
+
+  def run(self, frames, steering=None):
+    for _ in range(frames):
+      steers = self.step()
+      if steering is not None:
+        assert steers == steering, self.truck.frame
+
+  def stalk_up(self):
+    self.truck.stalk = 1
+    self.run(5)
+    self.truck.stalk = 0
+    self.run(5)
+
+
+class TestMadsEndToEnd(OpenpilotTestCase):
+  def test_stalk_on_and_off(self):
+    d = MadsDrive()
+    d.run(100, steering=False)
+    d.stalk_up()
+    assert d.active and not d.enabled
+    # well past the few seconds the panda waits for openpilot to say it is engaged
+    d.run(1000, steering=True)
+    assert d.safety.get_controls_allowed_lateral() and not d.safety.get_controls_allowed()
+    d.stalk_up()
+    assert not d.active and d.state == State.disabled
+    # openpilot stopped using the permission, so the panda takes it back
+    d.run(400, steering=False)
+    assert not d.safety.get_controls_allowed_lateral()
+    # and gives it again on the next push
+    d.stalk_up()
+    d.run(500, steering=True)
+
+  def test_with_acc(self):
+    d = MadsDrive()
+    d.run(100)
+    d.truck.acc = True
+    d.run(20)
+    assert d.enabled and d.active and d.mads.armed
+    d.run(300, steering=True)
+    # the driver cancels ACC with the stalk: steering stays, and openpilot is no longer enabled
+    d.truck.stalk = 1
+    d.run(3, steering=True)
+    d.truck.acc = False
+    d.run(3, steering=True)
+    d.truck.stalk = 0
+    d.run(1000, steering=True)
+    assert d.active and not d.enabled
+    assert not d.safety.get_controls_allowed() and d.safety.get_controls_allowed_lateral()
+    # ACC again
+    d.truck.acc = True
+    d.run(300, steering=True)
+    assert d.enabled
+
+  def test_a_stalk_push_openpilot_does_not_take_up_lapses(self):
+    # a gear selection at a stop: the panda sees the stalk go up, openpilot does not turn steering on
+    d = MadsDrive()
+    d.truck.speed = 0.0
+    d.run(100)
+    d.stalk_up()
+    assert d.safety.get_controls_allowed_lateral()
+    assert not d.mads.armed
+    d.run(400, steering=False)
+    assert not d.safety.get_controls_allowed_lateral()
+
+  def test_reverse_suspends_and_drive_resumes(self):
+    d = MadsDrive()
+    d.run(100)
+    d.stalk_up()
+    d.run(100, steering=True)
+    d.truck.speed = 0.0
+    d.run(50)
+    d.truck.gear = d.truck.gear_request = 2  # Reverse
+    d.run(1000, steering=False)
+    assert d.mads.armed and d.mads.paused and d.state == State.enabled
+    # the panda still holds the permission, so steering can come back without the driver asking again
+    assert d.safety.get_controls_allowed_lateral()
+    d.truck.gear = d.truck.gear_request = 4
+    d.truck.speed = 5.0
+    d.run(20)
+    d.run(300, steering=True)
+
+  def test_brake(self):
+    for mode in (MADS_REMAIN_ACTIVE, MADS_PAUSE, MADS_DISENGAGE):
+      d = MadsDrive(mode)
+      d.run(100)
+      d.stalk_up()
+      d.run(100, steering=True)
+      d.truck.brake = True
+      d.run(600, steering=(mode == MADS_REMAIN_ACTIVE))
+      assert d.mads.armed == (mode != MADS_DISENGAGE)
+      assert d.safety.get_controls_allowed_lateral() == (mode != MADS_DISENGAGE)
+      d.truck.brake = False
+      d.run(5)
+      d.run(300, steering=(mode != MADS_DISENGAGE))
+
+  def test_openpilot_longitudinal_never_accelerates_without_acc(self):
+    d = MadsDrive(long_kit=True, alpha_long=True)
+    d.run(100)
+    d.stalk_up()
+    for _ in range(500):
+      assert d.step()
+      request = d.truck.sent_values("ACM_longitudinalRequest")
+      assert (request["ACM_AccelerationRequest"], request["ACM_longInterfaceEnable"]) == (0, 0)
+
+  def test_off_is_the_baseline(self):
+    Params().put_bool("RivianMads", False)
+    truck, _ = make_car(angle=True)
+    assert not truck.CP.flags & MADS_FLAGS
+    with car.CarParams.from_bytes(Params().get("CarParams")) as CP:
+      assert Mads.create(CP) is None
+    truck.run(50)
+    truck.stalk = 1
+    truck.run(5)
+    assert not [be for be in truck.car_state.buttonEvents if be.type == car.CarState.ButtonEvent.Type.lkas]
+    assert not truck.safety.get_controls_allowed_lateral()

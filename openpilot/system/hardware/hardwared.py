@@ -391,7 +391,8 @@ def hardware_thread(end_event, hw_queue) -> None:
       engaged_prev = False
 
     if sm.updated['selfdriveState']:
-      engaged = sm['selfdriveState'].enabled
+      # RivPilot: steering without ACC counts. Upstream, active is never set without enabled
+      engaged = sm['selfdriveState'].enabled or sm['selfdriveState'].active
       if engaged != engaged_prev:
         params.put_bool("IsEngaged", engaged, block=True)
         engaged_prev = engaged

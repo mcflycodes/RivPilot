@@ -367,7 +367,11 @@ void pandad_run(Panda *panda) {
     // Process panda state at 10 Hz
     if (rk.frame() % 10 == 0) {
       sm.update(0);
-      engaged = sm.allAliveAndValid({"selfdriveState"}) && sm["selfdriveState"].getSelfdriveState().getEnabled();
+      // RivPilot: steering without ACC (selfdrived/mads_ext.py) is engaged too. Upstream, state is something other
+      // than disabled exactly when enabled is set, so this is the same test for every other car.
+      const auto ss = sm["selfdriveState"].getSelfdriveState();
+      engaged = sm.allAliveAndValid({"selfdriveState"}) &&
+                (ss.getEnabled() || ss.getState() != cereal::SelfdriveState::OpenpilotState::DISABLED);
       if (sm.updated("deviceState")) {
         is_onroad = sm["deviceState"].getDeviceState().getStarted();
       }
