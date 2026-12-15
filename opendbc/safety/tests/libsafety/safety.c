@@ -70,6 +70,18 @@ bool get_controls_allowed(void){
   return safety.controls_allowed;
 }
 
+bool get_controls_allowed_lateral(void){
+  return safety.controls_allowed_lateral;
+}
+
+void set_controls_allowed_lateral(bool c){
+  SAFETY_SET(controls_allowed_lateral, c);
+}
+
+void set_rivian_stalk_up_prev(bool c){
+  SAFETY_SET(rivian_stalk_up_prev, c);
+}
+
 bool get_ignition_can(void){
   return ignition_can;
 }

@@ -8,7 +8,7 @@ from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.rivian import acc_fault_recorder
 from opendbc.car.rivian.ext_controller import EAC_RECOVER_FRAMES, MIN_TORQUE_FRAMES, TOI_BLIP_FRAMES, TOI_MAX_ANGLE_FRAMES
-from opendbc.car.rivian.harness import HarnessControllerParams, R1T_WHEELBASE
+from opendbc.car.rivian.harness import MADS_DISENGAGE, MADS_PAUSE, MADS_REMAIN_ACTIVE, HarnessControllerParams, R1T_WHEELBASE, apply_mads
 from opendbc.car.rivian.harness_carstate import BSM_TIMEOUT_NS, MAX_SET_SPEED, MIN_SET_SPEED, TOI_FAULT_FRAMES
 from opendbc.car.rivian.harness_controller import ACM_ENGAGE_TIMEOUT_FRAMES
 from opendbc.car.rivian.interface import CarInterface
@@ -472,6 +472,196 @@ class TestStalk(unittest.TestCase):
       truck.stalk = request
       truck.step()
       self.assertEqual(self._relayed(truck), request)
+
+
+class TestMads(unittest.TestCase):
+  """Steering that stays on without ACC. The simulated panda checks every frame sent, so each of these also
+  shows the car port and the panda agreeing on when that is allowed."""
+
+  MADS = RivianFlags.MADS
+  PAUSE = RivianFlags.MADS_PAUSE_ON_BRAKE
+  DISENGAGE = RivianFlags.MADS_DISENGAGE_ON_BRAKE
+
+  def _steering(self, truck):
+    return (truck.sent_values("ACM_SteeringControl")["ACM_EacEnabled"], truck.sent_values("ACM_Status", 0)["ACM_FeatureStatus"])
+
+  def _toggles(self, truck):
+    return [be for be in truck.car_state.buttonEvents if be.type == ButtonType.lkas]
+
+  def _stalk_up(self, truck):
+    """One push up and back. Returns how many toggle requests it made."""
+    truck.stalk = 1
+    truck.step()
+    toggles = len(self._toggles(truck))
+    truck.run(3)
+    toggles += len(self._toggles(truck))
+    truck.stalk = 0
+    truck.step()
+    return toggles + len(self._toggles(truck))
+
+  def _lat_only(self, truck, frames=1):
+    # what controlsd asks for while steering without ACC: lateral active, openpilot not enabled
+    truck.run(frames, lat_active=True, enabled=False, curvature=0.001)
+
+  def test_set_by_the_host_only(self):
+    for kwargs in (dict(angle=True), dict(angle=True, long_kit=True, alpha_long=True)):
+      CP = get_params(**kwargs)
+      self.assertFalse(CP.flags & (self.MADS | self.PAUSE | self.DISENGAGE))
+      self.assertFalse(CP.safetyConfigs[0].safetyParam & (8 | 16 | 32))
+
+    for mode, flags in ((MADS_REMAIN_ACTIVE, self.MADS), (MADS_PAUSE, self.MADS | self.PAUSE), (MADS_DISENGAGE, self.MADS | self.DISENGAGE),
+                        (7, self.MADS | self.DISENGAGE)):
+      CP = get_params(angle=True)
+      before = (CP.flags, CP.safetyConfigs[0].safetyParam)
+      apply_mads(CP, True, mode)
+      self.assertEqual(CP.flags, before[0] | flags)
+      # the panda's bits are the same bits
+      self.assertEqual(CP.safetyConfigs[0].safetyParam, before[1] | flags)
+      self.assertEqual(int(RivianSafetyFlags.MADS | RivianSafetyFlags.MADS_PAUSE_ON_BRAKE | RivianSafetyFlags.MADS_DISENGAGE_ON_BRAKE),
+                       int(self.MADS | self.PAUSE | self.DISENGAGE))
+
+    # off, or no angle harness: nothing at all
+    for kwargs, enabled in ((dict(angle=True), False), (dict(), True), (dict(long_kit=True), True)):
+      CP = get_params(**kwargs)
+      before = CP.to_dict()
+      apply_mads(CP, enabled, MADS_PAUSE)
+      self.assertEqual(CP.to_dict(), before)
+
+  def test_off_is_the_baseline(self):
+    truck = Truck()
+    truck.run(5)
+    self.assertEqual(self._stalk_up(truck), 0)
+    self._lat_only(truck, 5)
+    self.assertEqual(self._steering(truck), (0, 0))
+    # and with ACC it steers and stops exactly as before
+    truck.engage_acc()
+    truck.run(5, lat_active=True, curvature=0.001)
+    self.assertEqual(self._steering(truck), (1, 2))
+    truck.acc = False
+    truck.step(lat_active=True, curvature=0.001)
+    self.assertEqual(self._steering(truck), (0, 0))
+
+  def test_stalk_up_asks_once_and_steering_follows_the_host(self):
+    for kwargs in (dict(), dict(long_kit=True, alpha_long=True)):
+      truck = Truck(mads=MADS_REMAIN_ACTIVE, **kwargs)
+      truck.run(5)
+      # not before the driver asks
+      self._lat_only(truck)
+      self.assertEqual(self._steering(truck), (0, 0))
+      self.assertEqual(self._stalk_up(truck), 1)
+      # the host has not taken it up yet
+      truck.step()
+      self.assertEqual(self._steering(truck), (0, 0))
+      self._lat_only(truck, 50)
+      self.assertEqual(self._steering(truck), (1, 2))
+      self.assertNotEqual(truck.sent_values("ACM_SteeringControl")["ACM_SteeringAngleRequest"], 0)
+      # the lane symbol on the cluster shows
+      self.assertEqual(truck.sent_values("ACM_lkaHbaCmd")["ACM_lkaSymbolState"], 3)
+      # never any acceleration
+      request = truck.sent_values("ACM_longitudinalRequest")
+      if truck.CP.openpilotLongitudinalControl:
+        self.assertEqual((request["ACM_AccelerationRequest"], request["ACM_longInterfaceEnable"]), (0, 0))
+      else:
+        self.assertIsNone(request)
+      # the second push is the host's cue to turn it off: it stops asking, and the streams go quiet
+      self.assertEqual(self._stalk_up(truck), 1)
+      self.assertEqual(self._steering(truck), (0, 0))
+
+  def test_gear_selection_is_not_a_request(self):
+    truck = Truck(mads=MADS_REMAIN_ACTIVE)
+    truck.speed = 0.0
+    truck.run(5)
+    self.assertEqual(self._stalk_up(truck), 0)
+    # held from a stop as the truck pulls away
+    truck.stalk = 1
+    truck.step()
+    truck.speed = 10.0
+    truck.run(20)
+    self.assertFalse(self._toggles(truck))
+    truck.stalk = 0
+    truck.step()
+    # not in Drive
+    for gear, gear_request in ((2, 2), (3, 3), (1, 1), (4, 2)):
+      truck.gear, truck.gear_request = gear, gear_request
+      self.assertEqual(self._stalk_up(truck), 0, (gear, gear_request))
+    truck.gear, truck.gear_request = 4, 4
+    self.assertEqual(self._stalk_up(truck), 1)
+
+  def test_with_acc_on_stalk_up_only_cancels_and_steering_stays(self):
+    truck = Truck(mads=MADS_REMAIN_ACTIVE)
+    truck.engage_acc()
+    truck.run(20, lat_active=True, curvature=0.001)
+    truck.stalk = 1
+    truck.step(lat_active=True, curvature=0.001)
+    self.assertFalse(self._toggles(truck))
+    self.assertEqual(truck.sent_values("VDM_AdasSts", 2)["VDM_UserAdasRequest"], 1)
+    # the ACM leaves ACC with the stalk still up: no request appears from the held stalk, and steering never blinks
+    truck.acc = False
+    for _ in range(5):
+      truck.step(lat_active=True, enabled=False, curvature=0.001)
+      self.assertFalse(self._toggles(truck))
+      self.assertEqual(self._steering(truck), (1, 2))
+    truck.stalk = 0
+    self._lat_only(truck, 20)
+    self.assertEqual(self._steering(truck), (1, 2))
+
+  def test_steers_only_in_drive(self):
+    truck = Truck(mads=MADS_REMAIN_ACTIVE)
+    truck.run(5)
+    self._stalk_up(truck)
+    for gear in (1, 2, 3, 0):
+      truck.gear = gear
+      self._lat_only(truck, 5)
+      self.assertEqual(self._steering(truck), (0, 0))
+
+  def test_brake(self):
+    for mode in (MADS_REMAIN_ACTIVE, MADS_PAUSE, MADS_DISENGAGE):
+      with self.subTest(mode=mode):
+        truck = Truck(mads=mode)
+        truck.run(5)
+        self._stalk_up(truck)
+        self._lat_only(truck, 20)
+        self.assertEqual(self._steering(truck), (1, 2))
+        # the same frame the pedal goes down, before the host can react
+        truck.brake = True
+        self._lat_only(truck)
+        self.assertEqual(self._steering(truck), ((1, 2) if mode == MADS_REMAIN_ACTIVE else (0, 0)))
+        self._lat_only(truck, 20)
+        if mode == MADS_DISENGAGE:
+          # nothing is granted with the pedal down
+          self.assertEqual(self._stalk_up(truck), 0)
+        truck.brake = False
+        self._lat_only(truck, 5)
+        self.assertEqual(self._steering(truck), ((0, 0) if mode == MADS_DISENGAGE else (1, 2)))
+        if mode == MADS_DISENGAGE:
+          self.assertEqual(self._stalk_up(truck), 1)
+          self._lat_only(truck, 5)
+          self.assertEqual(self._steering(truck), (1, 2))
+
+  def test_brake_with_acc(self):
+    # braking ends ACC. What happens to steering is the same setting
+    for mode in (MADS_REMAIN_ACTIVE, MADS_PAUSE, MADS_DISENGAGE):
+      with self.subTest(mode=mode):
+        truck = Truck(mads=mode, long_kit=True, alpha_long=True)
+        truck.engage_acc()
+        truck.run(20, lat_active=True, long_active=True, curvature=0.001, accel=0.5)
+        truck.brake = True
+        truck.step(lat_active=True, long_active=True, curvature=0.001, accel=0.5)
+        self.assertEqual(truck.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], 0)
+        self.assertEqual(self._steering(truck)[0], 1 if mode == MADS_REMAIN_ACTIVE else 0)
+        truck.acc = False
+        self._lat_only(truck, 5)
+        truck.brake = False
+        self._lat_only(truck, 5)
+        self.assertEqual(self._steering(truck), ((0, 0) if mode == MADS_DISENGAGE else (1, 2)))
+
+  def test_read_only_car_params(self):
+    # every process but card builds the interface from the published, read-only CarParams
+    CP = get_params(angle=True, long_kit=True, alpha_long=True, vin=R1T_VIN)
+    apply_mads(CP, True, MADS_PAUSE)
+    CI = CarInterface(CP.as_reader())
+    self.assertTrue(CI.CP.flags & self.MADS)
+    apply_mads(CI.CP, False)
 
 
 class TestLongitudinal(unittest.TestCase):

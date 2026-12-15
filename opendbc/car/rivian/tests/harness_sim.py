@@ -10,7 +10,7 @@ from typing import Any
 from opendbc.can import CANPacker
 from opendbc.car import Bus, gen_empty_fingerprint, structs
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.rivian.harness import ANGLE_HARNESS_ADDR, LONG_HARNESS_ADDR, RADAR_TRACK_ADDR
+from opendbc.car.rivian.harness import ANGLE_HARNESS_ADDR, LONG_HARNESS_ADDR, RADAR_TRACK_ADDR, apply_mads
 from opendbc.car.rivian.interface import CarInterface
 from opendbc.car.rivian.values import CAR, DBC
 from opendbc.safety.tests.libsafety import libsafety_py
@@ -46,8 +46,11 @@ def get_params(angle=False, long_kit=False, alpha_long=False, gen2=False, vin=R1
 
 
 class Truck:
-  def __init__(self, angle=True, long_kit=False, alpha_long=False, vin=R1T_VIN, check_safety=True):
+  def __init__(self, angle=True, long_kit=False, alpha_long=False, vin=R1T_VIN, check_safety=True, mads=None):
     self.CP = get_params(angle, long_kit, alpha_long, vin=vin)
+    if mads is not None:
+      # the host turns MADS on, with what the brake pedal does to it
+      apply_mads(self.CP, True, mads)
     self.CI = CarInterface(self.CP)
     self.CS: Any = getattr(self.CI.CS, "harness", None)
     self.CC: Any = getattr(self.CI.CC, "harness", None)

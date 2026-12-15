@@ -309,6 +309,13 @@ typedef struct {
   bool heartbeat_engaged;             // openpilot enabled, passed in heartbeat USB command
   uint32_t heartbeat_engaged_mismatches;  // count of mismatches between heartbeat_engaged and controls_allowed
 
+  // RivPilot: steering allowed without the car's cruise control being engaged. Only a safety mode that
+  // supports it ever sets this (Rivian with the MADS param). For every other mode it stays false and the
+  // steering checks are exactly the stock ones.
+  bool controls_allowed_lateral;
+  uint32_t heartbeat_engaged_lateral_mismatches;  // as above, for controls_allowed_lateral
+  bool rivian_stalk_up_prev;
+
   // for safety modes with angle steering control
   uint32_t rt_angle_msgs;
   uint32_t ts_angle_check_last;
@@ -378,6 +385,10 @@ typedef struct {
 
   bool subaru_gen2;
   bool subaru_pg_reversed_driver_torque;
+
+  bool rivian_mads;                     // RivPilot: steering may stay on without ACC
+  bool rivian_mads_disengage_on_brake;  // the brake pedal ends it
+  bool rivian_mads_pause_on_brake;      // the brake pedal suspends it while pressed
 
   bool tesla_longitudinal;
 

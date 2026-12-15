@@ -81,8 +81,9 @@ class HarnessController:
     # catches up, and from then on rejects every 0x110 still asking for angle. The EPAS sees those missing
     # frames as a counter jump and can latch a steering fault that needs the truck restarted. Agreeing with the
     # panda here, against this frame's CarState, keeps the 0x110 stream unbroken.
+    # With MADS the panda also allows steering without ACC, and what the brake does then is the driver's setting.
     lat_active = (CC.latActive and CS.out.gearShifter == GearShifter.drive and
-                  CS.out.cruiseState.enabled and not CS.out.brakePressed)
+                  ((CS.out.cruiseState.enabled and not CS.out.brakePressed) or HS.lateral_grant.allows(CS.out)))
 
     steer_max = round(float(np.interp(CS.out.vEgoRaw, HarnessControllerParams.STEER_MAX_LOOKUP[0],
                                       HarnessControllerParams.STEER_MAX_LOOKUP[1])))
@@ -95,7 +96,8 @@ class HarnessController:
     HS.toi_dropout_warn = self.erc.toi_dropout_warn
 
     # torque is 0 and the torque request low unless the torque channel is in use, and during a release blip
-    can_sends.append(create_lka_steering(self.packer, frame, CS.acm_lka_hba_cmd, apply_torque, CC.enabled, self.erc.toi_act_cmd))
+    # the cluster's lane symbol also shows while steering without ACC
+    can_sends.append(create_lka_steering(self.packer, frame, CS.acm_lka_hba_cmd, apply_torque, CC.enabled or lat_active, self.erc.toi_act_cmd))
 
     # 0x110 angle stream and 0x100 status, sent continuously: the harness cuts the stock ACM's copies, so ours
     # replace them. EacEnabled and the Hwp status only go high while actively steering on angle; otherwise

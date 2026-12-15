@@ -45,12 +45,21 @@ class RivianFlags(IntFlag):
   ANGLE_HARNESS = 2
   # RivPilot: xnor longitudinal upgrade on the angle harness (announces 0x131a on bus 1): radar, wheel buttons, BSM
   LONG_HARNESS = 4
+  # RivPilot MADS on the angle harness, set by the host (harness.apply_mads): steering may stay on without ACC,
+  # and what the brake pedal does to it. Same values as the RivianSafetyFlags they go with.
+  MADS = 8
+  MADS_DISENGAGE_ON_BRAKE = 16
+  MADS_PAUSE_ON_BRAKE = 32
 
 
 class RivianSafetyFlags(IntFlag):
   LONG_CONTROL = 1
   # RivPilot: 2 is reserved. 4 unlocks the angle harness TX set and angle checks in the panda
   ANGLE_CONTROL = 4
+  # RivPilot MADS, angle harness only: steering may stay on without ACC, and what the brake pedal does to it
+  MADS = 8
+  MADS_DISENGAGE_ON_BRAKE = 16
+  MADS_PAUSE_ON_BRAKE = 32
 
 
 class CAR(Platforms):

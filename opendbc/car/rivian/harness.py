@@ -86,6 +86,25 @@ def detect(ret: structs.CarParams, fingerprint: dict[int, dict[int, int]]) -> No
   ret.longitudinalTuning.kiV = [0.2]
 
 
+MADS_REMAIN_ACTIVE, MADS_PAUSE, MADS_DISENGAGE = range(3)  # what the brake pedal does to steering without ACC
+
+
+def apply_mads(CP: structs.CarParams, enabled: bool, steering_mode: int = MADS_REMAIN_ACTIVE) -> None:
+  """Called by the host before it publishes CarParams. MADS exists only on the angle harness; for every other
+  car, and when off, nothing is set and both the car port and the panda behave exactly as without it."""
+  if not enabled or not (CP.flags & RivianFlags.ANGLE_HARNESS):
+    return
+  flags = RivianFlags.MADS.value
+  # an unknown setting ends steering on the brake: the strictest of the three
+  if steering_mode == MADS_PAUSE:
+    flags |= RivianFlags.MADS_PAUSE_ON_BRAKE.value
+  elif steering_mode != MADS_REMAIN_ACTIVE:
+    flags |= RivianFlags.MADS_DISENGAGE_ON_BRAKE.value
+  CP.flags |= flags
+  # the panda's bits have the same values
+  CP.safetyConfigs[0].safetyParam |= flags
+
+
 def apply_vin(CP: structs.CarParams) -> None:
   """The VIN is only known after get_params. Give an R1T on the angle harness its own wheelbase and everything
   derived from it. The panda never sees a VIN, so it and the angle limits stay on 3.08 m together."""

@@ -5,6 +5,7 @@ from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.rivian.acc_fault_recorder import AccFaultRecorder
+from opendbc.car.rivian.mads import LateralGrant
 from opendbc.car.rivian.stalk import ACC_MIN_ENGAGE_SPEED, StalkRequestFilter
 from opendbc.car.rivian.torque_rt import refused_torque_parser
 from opendbc.car.rivian.values import DBC, RivianFlags
@@ -52,6 +53,8 @@ class HarnessCarState:
     self.stalk_filter = StalkRequestFilter()
     self.stalk_gear_operation = False
     self.filtered_stalk_request = 0
+    # MADS: the panda's permission to steer without ACC, followed here. Never granted unless the host turns MADS on.
+    self.lateral_grant = LateralGrant(CP)
 
     # set speed kept here: the ACM's own set speed is not on the bus
     self.set_speed = MIN_SET_SPEED
@@ -91,13 +94,16 @@ class HarnessCarState:
     self.acm_fault_supervisor_state = int(cp_cam.vl["ACM_Status"]["ACM_FaultSupervisorState"])
     self.torque_tx_refused = len(can_parsers[Bus.main].vl_all["ACM_lkaHbaCmd"]["ACM_lkaStrToqReq"]) > 0
 
+    raw_requests = [int(msg["VDM_UserAdasRequest"]) for msg in vdm_adas_status]
     vdm_adas_status = self.filter_stalk_requests(vdm_adas_status, ret, cp)
 
     button_events = []
+    if self.lateral_grant.update(raw_requests, [msg["VDM_UserAdasRequest"] for msg in vdm_adas_status], ret):
+      button_events.append(structs.CarState.ButtonEvent(pressed=True, type=ButtonType.lkas))
     if self.long_harness:
       cp_park = can_parsers[Bus.alt]
       if self.CP.openpilotLongitudinalControl:
-        button_events = self.update_set_speed(ret, cp_park, can_parsers[Bus.adas])
+        button_events += self.update_set_speed(ret, cp_park, can_parsers[Bus.adas])
       self.update_bsm(ret, cp_park)
     ret.buttonEvents = button_events
 

@@ -182,6 +182,7 @@ static bool rx_msg_safety_check(const CANPacket_t *msg,
   bool valid = is_msg_valid(index);
   if (!valid) {
     exit_controls();
+    exit_lateral_controls();
   }
   return valid;
 }
@@ -284,6 +285,7 @@ static void tick_copy(void) {
     if (status->lagging || !is_msg_valid(i)) {
       rx_checks_invalid = true;
       exit_controls();
+      exit_lateral_controls();
     }
   }
 
@@ -299,6 +301,16 @@ static void heartbeat_check_copy(void) {
     }
   } else {
     safety.heartbeat_engaged_mismatches = 0U;
+  }
+
+  // RivPilot: the same for steering without ACC
+  if (safety.controls_allowed_lateral && !safety.heartbeat_engaged) {
+    safety.heartbeat_engaged_lateral_mismatches += 1U;
+    if (safety.heartbeat_engaged_lateral_mismatches >= 3U) {
+      exit_lateral_controls();
+    }
+  } else {
+    safety.heartbeat_engaged_lateral_mismatches = 0U;
   }
 }
 
@@ -518,6 +530,21 @@ static void exit_controls(void) {
   safety.controls_allowed = false;
 }
 
+// RivPilot: the only writers of controls_allowed_lateral (see test_globals.py)
+static void enter_lateral_controls(void) {
+  safety.controls_allowed_lateral = true;
+  safety.heartbeat_engaged_lateral_mismatches = 0U;
+}
+
+static void exit_lateral_controls(void) {
+  safety.controls_allowed_lateral = false;
+}
+
+// what the steering checks go by: stock controls_allowed, or steering without ACC where a mode grants it
+static bool lateral_controls_allowed(void) {
+  return safety.controls_allowed || safety.controls_allowed_lateral;
+}
+
 static void pcm_cruise_check(bool cruise_engaged) {
   // Enter controls on rising edge of stock ACC, exit controls if stock ACC disengages
   if (!cruise_engaged) {
@@ -537,6 +564,7 @@ static void speed_mismatch_check(const float speed_2) {
   const int speed_delta = ROUND(speed_2 * VEHICLE_SPEED_FACTOR) - safety.vehicle_speed.values[0];
   if (safety_max_limit_check(speed_delta, MAX_SPEED_DELTA, -MAX_SPEED_DELTA)) {
     exit_controls();
+    exit_lateral_controls();
   }
 }
 

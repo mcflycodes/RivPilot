@@ -43,6 +43,9 @@ static uint32_t rivian_compute_checksum(const CANPacket_t *msg) {
   if (msg->addr == 0x390U) {
     chksum = rivian_checksum(msg, 0x1D, 0xC2);
   }
+  if (msg->addr == 0x162U) {
+    chksum = rivian_checksum(msg, 0x1D, 0xD1);
+  }
   return chksum;
 }
 
@@ -59,8 +62,24 @@ static bool rivian_angle_harness(void) {
 #define RIVIAN_MAX_RELEASE_FRAMES 2
 #define RIVIAN_MIN_FRAMES_BETWEEN_RELEASES 2
 
+// RivPilot MADS, angle harness only: steering may be on without ACC.
+//   granted by: the ACM entering ACC, or the driver pushing the stalk up one detent while ACC is off
+//   ended by:   the brake pedal (if set so), an invalid or missing rx message, or openpilot not reporting
+//               itself engaged for a few seconds (safety.h)
+// Whether the brake ends it, suspends it while pressed, or leaves it alone is the driver's setting.
+static void rivian_lateral_request(void) {
+  if (safety_setup.rivian_mads && !(safety_setup.rivian_mads_disengage_on_brake && safety.brake_pressed)) {
+    enter_lateral_controls();
+  }
+}
+
+// steering is suspended, not ended: the brake is down in the pause setting and ACC is not holding the truck
+static bool rivian_lateral_paused(void) {
+  return safety_setup.rivian_mads_pause_on_brake && safety.brake_pressed && !safety.controls_allowed;
+}
+
 static bool rivian_torque_release_allowed(int desired_torque, bool steer_req) {
-  const bool release = rivian_angle_harness() && safety.controls_allowed && !steer_req &&
+  const bool release = rivian_angle_harness() && lateral_controls_allowed() && !steer_req &&
                        (desired_torque == 0) && (safety.desired_torque_last != 0);
   const bool continuing = safety.invalid_steer_req_count > 0;
   const bool allowed = release && (safety.invalid_steer_req_count < RIVIAN_MAX_RELEASE_FRAMES) &&
@@ -118,13 +137,32 @@ static void rivian_rx_hook(const CANPacket_t *msg) {
 
   // Brake pressed
   if (msg_matches(msg, 0x38fU, 0U)) {
-    safety.brake_pressed = GET_BIT(msg, 23U);
+    const bool brake_pressed = GET_BIT(msg, 23U);
+    if (safety_setup.rivian_mads_disengage_on_brake && brake_pressed && !safety.brake_pressed) {
+      exit_lateral_controls();
+    }
+    safety.brake_pressed = brake_pressed;
   }
 
   // Cruise state
   if (msg_matches(msg, 0x100U, 2U)) {
     const uint8_t feature_status = msg->data[2] >> 5U;
-    pcm_cruise_check(feature_status == 1U);
+    const bool cruise_engaged = feature_status == 1U;
+    const bool engaging = cruise_engaged && !safety.cruise_engaged_prev;
+    pcm_cruise_check(cruise_engaged);
+    if (engaging) {
+      rivian_lateral_request();
+    }
+  }
+
+  // Stalk, only an rx check with MADS: one detent up while ACC is off asks for steering without ACC.
+  // With ACC on the same movement cancels ACC and is no request.
+  if (safety_setup.rivian_mads && msg_matches(msg, 0x162U, 0U)) {
+    const bool stalk_up = (msg->data[7] & 0x7U) == 1U;
+    if (stalk_up && !safety.rivian_stalk_up_prev && !safety.cruise_engaged_prev) {
+      rivian_lateral_request();
+    }
+    safety.rivian_stalk_up_prev = stalk_up;
   }
 }
 
@@ -179,13 +217,17 @@ static bool rivian_tx_hook(const CANPacket_t *msg) {
     if (eac_enabled && safety_max_limit_check(desired_angle, RIVIAN_ANGLE_STEERING_LIMITS.max_angle, -RIVIAN_ANGLE_STEERING_LIMITS.max_angle)) {
       tx = false;
     }
+
+    if (eac_enabled && rivian_lateral_paused()) {
+      tx = false;
+    }
   }
 
   // ACM status sent in place of the stock ACM's, only in the TX list with the angle harness.
   // 0 = off and 1 = ACC mirror the stock ACM. 2 = HWP is what lets the EPAS accept the angle request.
   if (msg_matches(msg, 0x100U, 0U)) {
     const uint8_t feature_status = msg->data[2] >> 5U;
-    if ((feature_status > 2U) || ((feature_status == 2U) && !safety.controls_allowed)) {
+    if ((feature_status > 2U) || ((feature_status == 2U) && (!lateral_controls_allowed() || rivian_lateral_paused()))) {
       tx = false;
     }
   }
@@ -194,6 +236,10 @@ static bool rivian_tx_hook(const CANPacket_t *msg) {
   if (msg_matches(msg, 0x120U, 0U)) {
     int desired_torque = from_offset(GET_BYTES_BE(msg, 2, 2) >> 5U, 1024);
     bool steer_req = GET_BIT(msg, 28U);
+
+    if ((steer_req || (desired_torque != 0)) && rivian_lateral_paused()) {
+      tx = false;
+    }
 
     if (!rivian_torque_release_allowed(desired_torque, steer_req)) {
       if (steer_torque_cmd_checks(desired_torque, steer_req, RIVIAN_STEERING_LIMITS)) {
@@ -274,18 +320,44 @@ static safety_config rivian_init(uint16_t param) {
     {.msg = {{0x100, 2, 8, 100U, .max_counter = 14U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // ACM_Status (cruise state)
   };
 
+  // RivPilot MADS: the stalk becomes a checked message, since it can grant steering
+  static const RxCheck rivian_angle_mads_rx_checks[] = {
+    {.msg = {{0x208, 0, 8, 50U, .max_counter = 14U}, { 0 }, { 0 }}},   // ESP_Status (speed)
+    {.msg = {{0x150, 0, 7, 50U, .max_counter = 14U}, { 0 }, { 0 }}},   // VDM_PropStatus (gas pedal & 2nd speed)
+    {.msg = {{0x38f, 0, 6, 50U, .max_counter = 14U}, { 0 }, { 0 }}},   // iBESP2 (brakes)
+    {.msg = {{0x380, 0, 5, 100U, .max_counter = 14U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // EPAS_SystemStatus (driver torque)
+    {.msg = {{0x390, 0, 7, 100U, .max_counter = 14U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // EPAS_AdasStatus (measured angle)
+    {.msg = {{0x100, 2, 8, 100U, .max_counter = 14U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // ACM_Status (cruise state)
+    {.msg = {{0x162, 0, 8, 50U, .max_counter = 14U, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // VDM_AdasSts (stalk)
+  };
+
   safety_config ret = BUILD_SAFETY_CFG(rivian_rx_checks, RIVIAN_TX_MSGS);
 
   const uint16_t FLAG_RIVIAN_ANGLE_CONTROL = 4U;
+  const uint16_t FLAG_RIVIAN_MADS = 8U;
+  const uint16_t FLAG_RIVIAN_MADS_DISENGAGE_ON_BRAKE = 16U;
+  const uint16_t FLAG_RIVIAN_MADS_PAUSE_ON_BRAKE = 32U;
   const bool angle_harness = GET_FLAG(param, FLAG_RIVIAN_ANGLE_CONTROL);
-  if (angle_harness) {
+  // MADS exists only on the angle harness. With both brake settings the brake ends it, which leaves nothing to suspend
+  const bool mads = angle_harness && GET_FLAG(param, FLAG_RIVIAN_MADS);
+  safety_setup.rivian_mads = mads;
+  safety_setup.rivian_mads_disengage_on_brake = mads && GET_FLAG(param, FLAG_RIVIAN_MADS_DISENGAGE_ON_BRAKE);
+  safety_setup.rivian_mads_pause_on_brake = mads && GET_FLAG(param, FLAG_RIVIAN_MADS_PAUSE_ON_BRAKE);
+
+  if (mads) {
+    ret = BUILD_SAFETY_CFG(rivian_angle_mads_rx_checks, RIVIAN_ANGLE_TX_MSGS);
+  } else if (angle_harness) {
     ret = BUILD_SAFETY_CFG(rivian_angle_rx_checks, RIVIAN_ANGLE_TX_MSGS);
+  } else {
+    // upstream
   }
 
   #ifdef ALLOW_DEBUG
     const uint16_t FLAG_RIVIAN_LONG_CONTROL = 1U;
     if (GET_FLAG(param, FLAG_RIVIAN_LONG_CONTROL)) {
-      if (angle_harness) {
+      if (mads) {
+        ret = BUILD_SAFETY_CFG(rivian_angle_mads_rx_checks, RIVIAN_ANGLE_LONG_TX_MSGS);
+      } else if (angle_harness) {
         ret = BUILD_SAFETY_CFG(rivian_angle_rx_checks, RIVIAN_ANGLE_LONG_TX_MSGS);
       } else {
         ret = BUILD_SAFETY_CFG(rivian_rx_checks, RIVIAN_LONG_TX_MSGS);

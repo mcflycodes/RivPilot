@@ -40,6 +40,21 @@ class TestGlobals(unittest.TestCase):
         writes[f.name] = n
     self.assertEqual(writes, {"safety.h": 2})
 
+  # RivPilot: the same for steering without ACC, and no safety mode but Rivian's asks for it
+  def test_controls_allowed_lateral_writes(self):
+    writes, requests = {}, {}
+    for f in (ROOT / "opendbc/safety").rglob("*.[ch]"):
+      if "tests" in f.parts:
+        continue
+      n = len(re.findall(r"controls_allowed_lateral\s*[|&^]?=(?!=)", f.read_text()))
+      if n:
+        writes[f.name] = n
+      n = len(re.findall(r"\benter_lateral_controls\(\);", f.read_text()))
+      if n:
+        requests[f.name] = n
+    self.assertEqual(writes, {"safety.h": 2})
+    self.assertEqual(requests, {"rivian.h": 1})
+
 
 if __name__ == "__main__":
   unittest.main()
