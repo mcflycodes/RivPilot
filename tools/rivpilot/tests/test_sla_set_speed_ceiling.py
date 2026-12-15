@@ -5,6 +5,7 @@ FreshLimit, the SLA state machine and the planner (test_sla.MessageRig, as test_
 are mph; the vehicle ceiling is 85 mph, so 75 + 15 % (86.25) is applied as 85.
 """
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -12,7 +13,7 @@ import pytest
 
 from .test_sla import MPH, STEP, DT_MDL, HOLD_FRAMES
 from .test_sla_camera_priority import PROFILE_PERCENT, applied, make_rig, map_limit
-from .test_sla_sign_confirmed_raise import camera
+from .test_sla_sign_confirmed_raise import camera, store
 from .test_sla_settings import ROOT, SCHEMA, load_mici_driving, load_panel, mici_state, sla_items
 from openpilot.cereal import log
 from openpilot.sunnypilot.selfdrive.controls.lib.personality import Personality
@@ -33,6 +34,8 @@ def ceiling_rig(mode, selection, profile=Personality.aggressive):
   r.sm.seen = {'selfdriveState': True}
   r.sla.params.put_bool('RivPilotPersonalitySpeedOffset', True)
   r.planner.resolver.frame = 0  # reread the settings on the next frame
+  store(r, False)  # sign-confirmed raise stored off, as the manager writes its default on every start
+  r.planner.sign_raise.frame = -1
   set_mode(r, mode)
   return r
 
@@ -315,32 +318,129 @@ def test_held_sign_confirmation_survives_the_camera_blank_and_every_clear_ends_i
   r.doCleanups()
 
 
+UNREADABLE = ['exception', 'empty', 'missing', 'garbage', 'newline', 'word', 'unopenable']
+
+
 @pytest.mark.parametrize('mode', [HIGHWAY, NEVER])
 @pytest.mark.parametrize('stored', [False, True])
-def test_unreadable_sign_confirmed_raise_setting_is_capped_until_it_reads(mode, stored):
-  """A failed read of SpeedLimitSignConfirmedRaise is not "off": off would let any qualified limit exceed the set speed."""
+@pytest.mark.parametrize('how', UNREADABLE)
+def test_unreadable_sign_confirmed_raise_setting_is_capped_until_it_reads(mode, stored, how):
+  """A setting that cannot be read is not "off": off would let any qualified limit exceed the set speed. Production
+  Params does not raise for an unreadable file: the C++ read returns an empty string, get_bool() turns that into
+  False and get() into None. Each case here is what the planner then sees."""
   from .test_sla_sign_confirmed_raise import PARAM as RAISE_PARAM, enable
   r = ceiling_rig(mode, 40)
   enable(r, stored, ceiling=mode)
   map_limit(r, 45)
   camera(r, 45)
   assert r.drive(STEP, 40)[1] == pytest.approx(51.75)  # readable: off needs a live limit, on a confirmation; both hold
-  real = r.sla.params.get_bool
+  params, sign_raise, cap = r.sla.params, r.planner.sign_raise, r.planner.set_speed_ceiling
+  path, real_get = Path(params.get_param_path(RAISE_PARAM)), params.get
+  assert path.read_bytes() == (b'1' if stored else b'0')
 
-  def failing(key, *args, **kwargs):
-    if key == RAISE_PARAM:
+  def get(key, *args, **kwargs):
+    if key != RAISE_PARAM:
+      return real_get(key, *args, **kwargs)
+    if how == 'exception':
       raise OSError('params')
-    return real(key, *args, **kwargs)
+    if how in ('empty', 'missing', 'unopenable'):
+      return None  # Params.get: the read gave an empty string
+    return False  # Params.get: bytes that are not "1"
 
-  sign_raise, cap = r.planner.sign_raise, r.planner.set_speed_ceiling
-  with mock.patch.object(r.sla.params, 'get_bool', side_effect=failing):
-    sign_raise.frame = -1  # the next periodic read fails
+  if how == 'empty':
+    path.write_bytes(b'')
+  elif how == 'missing':
+    path.unlink()
+  elif how == 'unopenable':
+    path.unlink()
+    path.mkdir()  # opening it fails whoever runs the test
+  elif how != 'exception':
+    path.write_bytes({'garbage': b'\x00\xff', 'newline': b'0\n', 'word': b'false'}[how])
+  with mock.patch.object(params, 'get', side_effect=get), mock.patch.object(params, 'get_bool', return_value=False):
+    sign_raise.frame = -1  # the next periodic read tells nothing
     out = r.targets(200, 40)
     assert out == [40] * 200 and not sign_raise.setting_known and not sign_raise.enabled
     assert not cap.above_selection and not sign_raise.above_selection and cap.mode == mode
   assert not sign_raise.setting_known and r.drive(DT_MDL, 40)[1] == pytest.approx(40)  # until a read succeeds
-  sign_raise.frame = -1
+  if how == 'unopenable':
+    path.rmdir()
+  enable(r, stored, ceiling=mode)  # stored again, readable
   assert r.drive(STEP, 40)[1] == pytest.approx(51.75) and sign_raise.setting_known and sign_raise.enabled == stored
+  r.doCleanups()
+
+
+class FileParams:
+  """The production read path, line for line, over a real folder (the compiled store is not built on a development
+  host). util.cc read_file: a file that cannot be opened gives an empty string. params.cc get: that string, passed
+  through. params.h getBool: it compared with "1". params.py get: an empty value is None, a BOOL is value == b"1"."""
+
+  def __init__(self, folder):
+    self.folder = Path(folder)
+
+  def get_param_path(self, key=''):
+    return str(self.folder / key)
+
+  def read_file(self, key):
+    try:
+      return Path(self.get_param_path(key)).read_bytes()
+    except OSError:
+      return b''
+
+  def get_bool(self, key, block=False):
+    return self.read_file(key) == b'1'
+
+  def get(self, key, block=False, return_default=False):
+    value = self.read_file(key)
+    return None if value == b'' else value == b'1'
+
+
+@pytest.mark.parametrize('content,expected', [(b'1', True), (b'0', False), (b'', None), (None, None), ('unopenable', None),
+                                              (b'0\n', None), (b'1\n', None), (b'false', None), (b'true', None), (b'\x00', None),
+                                              (b' ', None), (b'00', None), (b'10', None)])
+def test_stored_setting_on_the_production_read_path(content, expected, tmp_path):
+  """Only the exact stored bytes "1" and "0" are a setting. get_bool() calls every other case off, which is the trap
+  stored_setting exists for: empty, missing and unopenable files read as "" in production, not as an exception."""
+  from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.sign_confirmed_raise import PARAM as RAISE_PARAM, SignConfirmedRaise, stored_setting
+  params = FileParams(tmp_path)
+  path = Path(params.get_param_path(RAISE_PARAM))
+  if content == 'unopenable':
+    path.mkdir()
+  elif content is not None:
+    path.write_bytes(content)
+  assert stored_setting(params) is expected
+  assert params.get_bool(RAISE_PARAM) is (expected is True)  # what the old read saw
+  state = SignConfirmedRaise()
+  state.enabled = state.setting_known = True  # a value read earlier does not outlive a read that tells nothing
+  state.frame = -1
+  state.read_params(params)
+  assert (state.setting_known, state.enabled) == (expected is not None, expected is True)
+
+
+def test_an_off_that_cannot_be_confirmed_from_the_stored_bytes_is_unknown(tmp_path):
+  """The value read as not-on and then the file cannot be opened (it went between the two reads): not an off."""
+  from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.sign_confirmed_raise import PARAM as RAISE_PARAM, stored_setting
+  params = FileParams(tmp_path)
+  Path(params.get_param_path(RAISE_PARAM)).write_bytes(b'0')
+  assert stored_setting(params) is False
+  with mock.patch.object(params, 'get', return_value=False):  # the first read saw bytes that are not "1"
+    with mock.patch.object(params, 'get_param_path', return_value=str(tmp_path / 'gone')):
+      assert stored_setting(params) is None
+    with mock.patch.object(params, 'get_param_path', side_effect=OSError('params')):
+      assert stored_setting(params) is None
+
+
+def test_missing_sign_confirmed_raise_setting_is_capped():
+  """Missing and unreadable cannot be told apart, so a missing key is capped too. The manager writes every key's
+  default at start, so this is not a state a running system is in."""
+  r = make_rig(map_mph=0, selection=40)
+  r.sla.params.put(PARAM, NEVER)
+  r.planner.set_speed_ceiling.frame = r.planner.sign_raise.frame = -1
+  map_limit(r, 45)
+  assert r.sla.params.get('SpeedLimitSignConfirmedRaise') is None
+  assert r.targets(200, 40)[-1] == 40 and not r.planner.sign_raise.setting_known
+  store(r, False)
+  r.planner.sign_raise.frame = -1
+  assert r.drive(STEP, 40)[1] == pytest.approx(51.75)
   r.doCleanups()
 
 

@@ -62,6 +62,11 @@ class MemoryParams:
 
   def put_bool(self, key, val, block=False):
     self.v[key] = bool(val)
+    if self.param_dir is not None:  # as Params stores a boolean: the bytes "1" or "0"
+      fd, tmp = tempfile.mkstemp(dir=self.param_dir, prefix=f".{key}.")
+      with os.fdopen(fd, "w") as f:
+        f.write("1" if val else "0")
+      os.replace(tmp, self.get_param_path(key))
 
   put_nonblocking = put
   put_bool_nonblocking = put_bool

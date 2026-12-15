@@ -3,6 +3,8 @@
 Every schedule runs the real resolver, FreshLimit, SLA state machine and planner (test_sla.MessageRig);
 the camera reading is the carStateSP display field the Rivian observer publishes.
 """
+import shutil
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -40,8 +42,17 @@ def lapse(rig, v_ego_mph=70):
   return rig.drive(LAPSE, v_ego_mph)
 
 
+def store(rig, on):
+  """Store the setting as the device does: a param file holding "1" or "0" (the planner reads the stored bytes)."""
+  params = rig.sla.params
+  if params.param_dir is None:
+    params.param_dir = tempfile.mkdtemp(prefix='params-')
+    rig.addCleanup(shutil.rmtree, params.param_dir, True)
+  params.put_bool(PARAM, on)
+
+
 def enable(rig, on=True, ceiling=None):
-  rig.sla.params.put_bool(PARAM, on)
+  store(rig, on)
   rig.planner.sign_raise.frame = -1  # read on the next frame, as the 3 s cadence would
   # Build 11: the set speed is the ceiling by default, whatever this setting is. These tests exercise the raise where
   # the ceiling setting allows it (2, never cap) and the build-4 contract with both off (0, always cap);

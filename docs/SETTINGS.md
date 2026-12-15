@@ -194,7 +194,10 @@ would fall back to your set speed after every sign. It ends at once, and the tar
 your set speed, on a map limit or road change, a camera reading that disagrees, a camera fault,
 loss of the qualified map limit, a minus press or lowered selection, Resume, disengagement, or
 after the 8 km. If the sign-confirmed raise setting cannot be read, it counts as neither on nor
-off and nothing goes above your set speed until it reads again.
+off and nothing goes above your set speed until it reads again. Only a stored on or off counts
+as read: an empty, missing, damaged or unopenable setting is treated as unreadable (the system
+cannot tell a missing setting from an unreadable one, and it writes the default at every start,
+so a missing one is not normal).
 
 Going above your set speed needs a limit that has passed its 2-second qualification and is live
 now, from the camera or the map alike: the same limit, profile, set speed and mode always give
