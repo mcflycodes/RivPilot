@@ -329,6 +329,11 @@ typedef struct {
 
   RxStatus rx_status[MAX_RX_CHECKS];  // dynamic state of current_safety_config.rx_checks
 
+  // RivPilot, Rivian angle harness: when the physical stalk last made each ADAS request (VDM_UserAdasRequest),
+  // so a request relayed to the ACM can be checked against what the driver really did
+  bool rivian_stalk_request_seen[8];
+  uint32_t rivian_stalk_request_ts[8];
+
   uint32_t honda_brake;
   bool honda_brake_switch_prev;
   bool honda_fwd_brake;

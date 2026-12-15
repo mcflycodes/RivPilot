@@ -91,6 +91,7 @@ class Truck:
     self.bsm_left = 0
     self.bsm_right = 0
     self.send_bsm = True
+    self.send_buttons = True
     # the EPAS follows an angle request the way the real one does: at once in this model
     self.epas_follows = True
 
@@ -129,9 +130,10 @@ class Truck:
       self._msg("pt", "ACM_lkaHbaCmd", 2, {}),
     ]
     if Bus.alt in self.CI.can_parsers:
-      msgs.append(self._msg("alt", "WheelButtons_Fwd", 1, {"RightButton_RightClick": 2 if self.increase else 0,
-                                                           "RightButton_LeftClick": 2 if self.decrease else 0,
-                                                           "RightButton_Scroll": self.scroll}))
+      if self.send_buttons:
+        msgs.append(self._msg("alt", "WheelButtons_Fwd", 1, {"RightButton_RightClick": 2 if self.increase else 0,
+                                                             "RightButton_LeftClick": 2 if self.decrease else 0,
+                                                             "RightButton_Scroll": self.scroll}))
       if self.send_bsm:
         msgs.append(self._msg("alt", "BSM_BlindSpotIndicator_Fwd", 1, {"BSM_BlindSpotIndicator_Left": self.bsm_left,
                                                                        "BSM_BlindSpotIndicator_Right": self.bsm_right}))
