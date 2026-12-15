@@ -54,6 +54,10 @@ class RivianTSR:
             units = self.cluster.sigs['Cluster_Unit'].get_raw_value(data)
             if units != self.units:
               self.valid = False
+              if self.units is not None:
+                # The same plate is about to be reported as another number (65 mph as 105 km/h). A consumer that
+                # dates readings must not take that for a new sign: the fault generation tells it so.
+                self.faults += 1
             self.units = units
             self.last_units = now
           else:
