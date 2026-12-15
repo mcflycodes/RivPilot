@@ -42,7 +42,7 @@ usually stored the params default by then, an "if absent" value rarely applies i
 | `SpeedLimitMode` | `1` | `3` | 0 Off, 1 Information, 2 Warning, 3 Assist |
 | `SpeedLimitOffsetType` | `0` | `0` if absent | 0 None, 1 Fixed, 2 Percent |
 | `SpeedLimitValueOffset` | `0` | `0` if absent | offset in mph or km/h, or percent |
-| `SpeedLimitPolicy` | `3` | `1` if absent | 1 map only; Rivian always uses the map whatever is stored |
+| `SpeedLimitPolicy` | `3` | `1` if absent | 1 map only; Rivian ignores the stored value (Assist mode: camera reading first, map as fallback) |
 | `SpeedLimitAssistLossChime` | `1` | `1` | 1 chime on speed-limit data loss |
 | `SpeedLimitSignConfirmedRaise` | `0` | not written | 1 on |
 | `RivPilotPersonalitySpeedOffset` | `1` | `1` | 1 on |
@@ -94,10 +94,15 @@ they have not been tried on a device.
 
 ### Speed Limit Assist mode
 
-Caps the cruise target at the map speed limit plus your offset, with a 2-second qualification
+Caps the cruise target at the speed limit plus your offset, with a 2-second qualification
 hold, a data-loss grace and manual override. Assist never raises the target above the speed you
-selected unless sign-confirmed raise is on. On Rivian the limit comes from the map only; the
-camera sign never controls speed on its own. See [Speed Limit Assist](SPEED_LIMIT_ASSIST.md).
+selected unless sign-confirmed raise is on. On Rivian in Assist mode the limit is the truck's
+camera sign reading while it has a sound, plausible one (higher or lower than the map), and
+the map limit otherwise; the camera reading lapses about 20 s after each sign. Guards: readings
+above 75 mph (130 km/h for a km/h reading) are ignored, a lower map limit that is ahead or newer than the
+reading wins, and a large drop needs a second sign. There is no setting for this. Camera
+priority has not been driven yet. See
+[Speed Limit Assist](SPEED_LIMIT_ASSIST.md#camera-priority).
 
 - Default: Information (`1`) by params; **Assist (`3`)** after the Rivian initialization.
 - comma four: Settings → driving → Speed Limit Assist (Rivian with openpilot longitudinal only).
@@ -113,7 +118,8 @@ camera sign never controls speed on its own. See [Speed Limit Assist](SPEED_LIMI
 The offset adds a fixed amount or a percentage to the limit. +15% is a tested configuration,
 not a recommendation or permission to exceed a legal limit. With Driving Profile Speed Offset on
 and a percent offset, the percentage follows the driving profile instead (below). The source
-setting is kept, but Rivian's resolver uses the map whatever is stored.
+setting is kept, but Rivian's resolver does not use it: outside Assist mode it uses the map,
+and in Assist mode the camera reading first and the map as fallback.
 
 - Default: no offset (`SpeedLimitOffsetType=0`, `SpeedLimitValueOffset=0`); the Rivian
   initialization keeps any stored offset and source, and writes None / 0 and map only, but only
@@ -150,6 +156,10 @@ See [sign-confirmed raise](SPEED_LIMIT_ASSIST.md#build-6-sign-confirmed-raise-op
 
 When speed-limit data is lost while Assist holds a speed, a holding-speed banner always appears;
 this setting adds a chime to it.
+
+One case never chimes, whatever this setting is: on Rivian in Assist mode, when a camera sign
+reading lapses on its own (about 20 s after each sign) and no map limit replaces it, the banner
+appears once for that lapse without a chime. A camera fault or a lost map limit chimes as set here.
 
 - Default: **on**, by params and by the Rivian initialization.
 - comma 3X: Settings → Cruise → Speed Limit → Speed Limit Data Loss Chime.
@@ -363,8 +373,10 @@ Display only; there is no setting.
 ### Speed-limit sign and camera reading
 
 The speed-limit display shows the limit Speed Limit Assist uses, and the Rivian camera's reading
-when it is valid; the camera reading never changes speed on its own. It disappears on invalid,
-stale or unchecked readings. Display only; there is no setting.
+when it is valid. In Assist mode a valid reading becomes that limit after the 2-second hold
+(camera priority, above), so the two usually match; a reading that is being ignored (implausible,
+older than a lower map limit, or a large drop waiting for a second sign) shows as the differing
+camera reading. It disappears on invalid, stale or unchecked readings. There is no setting.
 
 - comma 3X: the map limit sign with a smaller camera sign beside it.
 - comma four, Builds 4 to 9: a camera chip beside the map limit. Builds 8 and 9 also show the

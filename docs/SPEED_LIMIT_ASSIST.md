@@ -1,12 +1,15 @@
 # Speed Limit Assist on Rivian
 
 **Driver assistance only. Watch the actual road signs and vehicle behavior. Be ready
-to brake or take over. Fresh map data can still contain an incorrect speed limit.**
+to brake or take over. Fresh map data can still contain an incorrect speed limit, and
+the truck's camera can misread a sign or read one that does not apply to you.**
 
 RivPilot enables automatic Speed Limit Assist (SLA) in the supported Rivian control
 configuration. Build 4 treats the driver's selected cruise speed as a ceiling:
 
-- Qualified limit: `min(selection, limit + offset, vehicle ceiling)`.
+- Qualified limit: `min(selection, limit + offset, vehicle ceiling)`. The limit is the
+  truck's camera sign reading while it has a sound one, otherwise the map limit
+  ([camera priority](#camera-priority)).
 - No limit known: use the selection.
 - Data loss: retain the limit-derived target, capped by the current selection at use time.
 - Forced slowdown, lead braking, stops and curve constraints still win.
@@ -106,7 +109,9 @@ Selection changes apply immediately, including Resume and delayed button echoes.
 candidate qualifies; observation can continue while disengaged. An already-qualified
 cap applies on the very first Resume frame, without the disabled-state guard delay. Car-sourced limits
 can only tighten the previously authorized target, since current CAN reception does
-not establish a fresh sign observation.
+not establish a fresh sign observation. The exception is the supported Rivian in Assist mode:
+a camera reading accepted by [camera priority](#camera-priority) is published as the car
+source and replaces the authorized target like a map limit, up to the selection.
 
 A contained resolver/Assist fault also retains the previous target capped by the
 selection. It requires fresh qualification before map authority returns. A sustained
@@ -277,11 +282,122 @@ Build-4 Assist publication appends `effectiveTargetValid @7`, `appliedLimit @8` 
 Shadow intent adds engagementCeiling=5, resumeCeiling=6 and selectionCeiling=7;
 legacy intent ordinals remain readable. `manualLock` is false under build 4.
 
+## Camera priority
+
+Owner decision, 2026-12-15. On the supported Rivian in **Assist** mode, the truck's own camera
+sign reading (`carStateSP.rivianCameraLimit`, from `ACM_tsrCmd`) is the limit whenever it is
+sound and plausible, higher or lower than the map. The map limit is the fallback. Off,
+Information and Warning modes, and every other car, resolve limits exactly as before.
+
+The camera only changes which limit is chosen. That choice goes through the same two-second
+qualification, grace and retention as a map limit, the same offset (including the driving
+profile offset), and the same ceiling: the target is still
+`min(selection, limit + offset, vehicle ceiling)` and never above your selected speed. A lead
+car, curve control, stops and your accelerator win exactly as before. A limit drop from the
+camera uses the same deceleration as a limit drop from the map; there is no new braking path.
+`openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/camera_priority.py` holds the rules:
+
+| Situation | What Assist uses |
+| --- | --- |
+| Sound camera reading, different from the map or no map limit | The camera reading, after the 2 s hold |
+| Camera reading equals the map limit | The map limit, as before (sign-confirmed raise unchanged) |
+| No reading: the natural lapse about 20 s after a sign, a camera fault, stale or missing camera data | The map limit, after its own 2 s hold. No map limit either: the last target is retained, as after map loss |
+| Reading above the maximum for its unit (75 mph, or 130 km/h for a km/h reading), or below 5.5 m/s (about 12 mph) | Rejected, never clamped: the map |
+| The map anticipates a lower limit ahead, or its limit or road changed after the reading began, and the map is now lower | The map, until the camera reads a new sign |
+| Large drop: 15 mph or more below the limit Assist has applied or is holding | Held back until a second, separate reading of the same value within 3 km |
+| A reading that ended in under 2 s (flicker) | The next reading must stay unchanged for 4 s before it counts |
+
+Details:
+
+- **Expiry.** The Rivian camera repeats a reading for about 20 s after a sign and then reports
+  nothing. Nothing is held on the camera's behalf: the map limit takes over after its own
+  two-second hold, with the camera's target kept meanwhile, so there is no jump to a higher map
+  limit or to the set speed. Where the map has no limit, the last target is retained (shown as
+  `HELD`) until the next sign, a map limit, a driver release or disengagement. Each such lapse
+  shows the "Speed limit data lost, holding …" message once, on screen only, with no chime
+  whatever the loss-chime setting is (the planner sends the pending event while a target is
+  held, and `events.py` shows the holding text for it). A lost map limit gives the usual
+  one-time data-loss notification with its chime, and so does a camera loss with any camera
+  fault in it: once a fault is seen (a fault frame, a changed fault count, a restarted camera
+  producer), the loss is the chiming kind until a camera reading has stood for two seconds
+  without one.
+- **Maximum.** A reading above 75 mph is rejected. A reading that is a whole multiple of 5 km/h
+  (a km/h instrument cluster) is judged against 130 km/h instead. The check is made in m/s on
+  the reading itself; the display-unit setting and the offline-map download region play no part,
+  because neither says what the camera read or where the truck is. No message tells Assist
+  which region it is in, so there is no exception for places that post more: an 80 mph sign is
+  not used by camera priority and the map limit stays.
+- **Missed signs.** A reading can outlive its zone when the camera misses the next sign. A
+  lower map limit that is ahead, or that began after the reading did, therefore wins. A reading
+  taken inside the lower map zone is newer than the map's change and wins again. A value keeps
+  the time it was first read until the camera has shown nothing for an uninterrupted 2 s: a
+  fault, a restarted camera producer, a short lapse, a rejected value or another reading in
+  between does not make it newer. A value first read after a fault is dated from before the
+  fault.
+- **Large drops.** School-zone "when flashing" plates, ramp advisories and truck plates can be
+  read as plain limits. A reading 15 mph or more below the limit in force changes nothing the
+  first time; a repeat on a separate sign applies it. The limit in force is the one Assist has
+  qualified and applied, or is holding after a loss: the camera's own earlier reading once it
+  has passed its two-second hold, otherwise the map's. A reading that was shown for less than
+  the hold never counts as a step, and a map limit that briefly agreed with the reading without
+  being applied confirms nothing. The two readings must be separated by at least two seconds
+  of sound camera messages; a camera fault between them means the second one does not count.
+  The check is repeated on every frame of a reading. Steps of less than 15 mph apply on one reading, so a
+  posted 65, 55, 45 sequence is followed sign by sign. The cost: a real drop of 15 mph or more
+  that is posted once, including a work-zone limit, is not followed until a second sign or the
+  map shows it. The driver must slow for it, as before camera priority.
+- **Variable signs.** An electronic sign that differs from the map is followed while the camera
+  reports it (about 20 s per sign). Between signs the map limit returns, so on a long variable
+  stretch the target follows the map again until the next sign.
+- **Health.** A reading counts only from a live, valid camera message with a producer identity
+  and no fault since the previous planner frame. Any failure inside the camera-priority code is
+  logged and the map is used.
+
+The arbiter is a small state machine with seven written invariants (the module docstring has
+the state behind each):
+
+- **I1.** A reading 15 mph or more below the applied or retained limit is used only after an
+  earlier reading of the same value that ended at least 2 s before it began, with no camera
+  fault or mode change between them, and with the camera in between either showing nothing
+  for an uninterrupted 2 s or reading one other plate for an uninterrupted 2 s. Rejected values
+  in between count for nothing, and nor does another plate shown more briefly.
+- **I2.** A reading is never used over a lower map limit that changed after the reading's plate
+  was first read; that time is renewed only by an uninterrupted 2 s of no reading. A unit
+  change does not make a plate new (65 mph and 105 km/h are one plate; the camera observer
+  also reports a unit change as a fault), and nor does leaving Assist mode and returning. A
+  reading already showing at the start, or when Assist mode is entered, is of unknown age and
+  is not used over a lower map limit until the camera has let go once.
+- **I3.** A rejected (implausible) value is never used and never changes what the camera has
+  read or when; it only ends the reading it interrupts.
+- **I4.** A camera loss with any fault in it is never the quiet kind.
+- **I5.** The arbiter only names a source: every answer still needs the 2 s qualification, and
+  the target stays under the set speed and the vehicle ceiling.
+- **I6.** A lower map limit ahead is anticipated under a camera reading too: once the truck is
+  within the usual anticipation distance of a map limit below the reading in force (braking
+  distance to its offset target plus the 2 s qualification), the upcoming limit is used.
+  Increases are never anticipated.
+- **I7.** Anticipation never raises the target, and a qualified anticipated reduction holds
+  until zone entry, withdrawal, replacement or invalidation. The upcoming limit replaces a
+  reading only as a reduction from the limit in force (or from the map's own answer); against
+  a reading that is not yet in force the map's own answer stands. Once taken up it stays, even
+  after the truck has slowed out of anticipation distance, until the map withdraws or replaces
+  it, the distance to it grows by more than 30 m, or the truck is in its zone.
+
+Tests: `tools/rivpilot/tests/test_sla_camera_priority.py` (synthetic schedules through the real
+resolver, qualification, Assist state machine and planner) and
+`tools/rivpilot/tests/test_sla_camera_priority_invariants.py` (the invariants asserted on every
+frame of seeded random schedules, and named regressions). Evidence so far is unit tests and
+an offline replay of recorded drives against a public posted-limit inventory. Camera priority
+has **not** been driven. Known limits: the camera reads truck, advisory, school and work-zone
+plates as limits; a static inventory cannot grade temporary limits; drops of less than 15 mph are
+applied on a single reading; and real single-sign drops of 15 mph or more are held back.
+
 ## Build 4 defaults and camera signs
 
 For validated Rivian openpilot longitudinal control, the one-time initialization sets Speed
 Limit Assist ON, Legacy OFF, Driving Profile Speed Offset ON and the limit-loss chime ON. New
-offset settings are None / 0. The control source remains map-only on Rivian. Combined speed
+offset settings are None / 0. On Rivian the stored source policy is not used: the map is the
+only source outside Assist mode, and in Assist mode [camera priority](#camera-priority) applies. Combined speed
 stays OFF (its params default) and is never written. **Builds 4 to 9 also turned Combined speed
 ON** here, overwriting any stored choice; a device that ran one of those builds keeps that value.
 See [the settings reference](SETTINGS.md) for every default.
@@ -305,7 +421,7 @@ eligible offroad startup. An onroad manager restart defers migration. All change
 and the version marker commit together; preparation errors leave settings untouched
 and are logged. Once version 4 is recorded, rebooting or updating never resets
 these choices. Existing source preferences are retained, but Rivian's resolver
-continues to enforce map-only control.
+ignores them (map only outside Assist mode, [camera priority](#camera-priority) in it).
 
 In either UI, **Speed Limit Assist → Off** removes the limit cap. **Combined speed →
 Off** restores ordinary Autospeed with Legacy off; it does not switch Legacy on.
@@ -316,16 +432,18 @@ comma four, on the speed-limit sign described above: as the sign itself when the
 as its camera disc when it agrees, as a camera tag when it differs, and as `CAM` text under the set speed
 when the sign is not drawn).
 It disappears on invalid/unknown values, checksum or counter errors, missing unit
-information, or more than two seconds without a frame. It is display-only and does
-not change the map sign or any control target, unless the opt-in sign-confirmed
-raise below is on, and then only by exact agreement with the qualified map limit.
+information, or more than two seconds without a frame. The sign itself is display-only.
+The reading behind it becomes the limit in Assist mode under [camera priority](#camera-priority),
+and can lift the target above the selection only through the opt-in sign-confirmed
+raise below, by exact agreement with the qualified map limit.
 Camera readings can persist past a zone boundary or be wrong; disappearance does
 not mean a restriction ended.
 
 `carStateSP` logs the camera limit, an instantaneous hypothetical cap using the
 selected speed and configured offset, and camera-minus-map disagreement with a
 separate map-valid flag. This shadow cap is not a qualified SLA target and is never
-fed to the resolver, planner, combined-speed arbiter or speed guard.
+fed to the resolver, planner, combined-speed arbiter or speed guard. The disagreement is
+computed against the resolver's limit, so it reads 0 while the camera reading is that limit.
 
 The defaults version marker is included in settings backups. Restoring a build-4
 backup preserves deliberate Assist/Combined Off choices without re-migrating them.
@@ -413,11 +531,11 @@ sound message followed by a valid reading. Faulted, invalid or dead camera inter
 however long, never re-arm. After a camera fault or a map-side drop the next agreement
 with the requalified limit is enough.
 
-The camera sign is one input, never the only one. A camera reading with no qualified
-map limit (missing, invalid, still in its 2 s hold, in the data-loss grace or hold)
-changes nothing, up or down: the target is the build-4 target frame for frame, with
-or without the reading. A reading below a qualified map limit does not lower the
-target either; lowering comes from the map limit alone, as today.
+For the raise above the selection, the camera sign is one input, never the only one. A
+camera reading with no qualified map limit (missing, invalid, still in its 2 s hold, in
+the data-loss grace or hold) never raises the target above the selection, and neither does
+a reading that differs from the map. Below the selection, [camera priority](#camera-priority)
+decides which limit applies.
 
 The raise is decided in the Speed Limit Assist layer, before the planner's candidates
 and the combined-speed arbiter, so it is the same with `RivPilotCombinedSpeed` on or

@@ -92,13 +92,17 @@ def test_ui_draws_and_hides_missing_or_invalid_data():
 
 
 def test_only_the_opt_in_raise_module_reads_camera_fields():
-  # Build 6: the sign-confirmed raise (off by default) is the one control reader; everything else stays display-only.
+  # Build 6: the sign-confirmed raise (off by default) is the one module that reads the camera fields. Camera priority
+  # (Assist mode) is the only other control user, through that module's validated camera_state; the rest is display-only.
   root = Path(__file__).resolve().parents[3]
-  reader = root / 'openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/sign_confirmed_raise.py'
+  limits = root / 'openpilot/sunnypilot/selfdrive/controls/lib/speed_limit'
+  reader, arbiter = limits / 'sign_confirmed_raise.py', limits / 'camera_priority.py'
   assert 'rivianCameraLimit' in reader.read_text() and 'rivian_tsr' not in reader.read_text()
+  assert 'camera_state(sm, now)' in arbiter.read_text() and 'rivian_tsr' not in arbiter.read_text()
+  assert 'sm[' not in arbiter.read_text() and 'rivianCamera' not in arbiter.read_text().split('"""', 2)[2]  # docstring only
   for folder in ['openpilot/selfdrive/controls', 'openpilot/sunnypilot/selfdrive/controls']:
     for path in (root / folder).rglob('*.py'):
-      if path == reader:
+      if path in (reader, arbiter):
         continue
       text = path.read_text()
       assert 'rivianCamera' not in text, path
@@ -371,3 +375,24 @@ def test_card_shadow_follows_polled_personality():
     assert out.rivianCameraShadowCap == pytest.approx(target * CV.MPH_TO_MS)
     assert not out.rivianCameraFault and out.rivianCameraFaultCount == owner.initial_faults
   owner.rivian_tsr.reset.assert_not_called()
+
+
+@pytest.mark.parametrize('first,second', [(1, 0), (0, 1)])
+def test_a_cluster_unit_change_mid_session_moves_the_fault_generation(first, second):
+  """The same plate is reported as another number after the cluster's unit changes (65 mph as 105 km/h). The fault
+  generation moves once, so a consumer that dates readings does not take the new number for a new sign."""
+  observer = RivianTSR()
+  assert observer.update(frames(65, 0, units=first), 10.) > 0  # the first unit seen is not a change
+  base = observer.faults
+  assert observer.update(frames(65, 1, units=first), 10.1) > 0 and observer.faults == base
+  observer.update(frames(105, 2, units=second), 10.2)
+  assert observer.faults == base + 1
+  conversion = CV.KPH_TO_MS if second == 0 else CV.MPH_TO_MS
+  assert observer.update(frames(105, 3, units=second), 10.3) == pytest.approx(105 * conversion) and observer.faults == base + 1
+  assert not observer.fault  # the camera itself is sound: only the generation moved
+  observer.update(frames(65, 4, units=first), 10.4)  # and back
+  assert observer.faults == base + 2
+  observer.reset()  # after a reset the first unit seen is again not a change (the reset itself is counted)
+  after = observer.faults
+  observer.update(frames(65, 0, units=second), 10.5)
+  assert observer.faults == after

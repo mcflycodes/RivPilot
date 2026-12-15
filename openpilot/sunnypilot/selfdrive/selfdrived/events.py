@@ -50,6 +50,23 @@ def speed_limit_data_lost_alert(CP: car.CarParams, CS: car.CarState, sm: messagi
     AudibleAlertSP.promptSingleLow if chime else AudibleAlert.none, 4.)
 
 
+def speed_limit_pending_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  """Assist entering its pending state, or (Rivian camera priority) the natural lapse of a camera reading with no other
+  limit to replace it: the planner sends this event outside the pending state while it holds a target. That case shows
+  the holding message of a data loss, never with a chime."""
+  assist = sm['longitudinalPlanSP'].speedLimit.assist
+  if assist.heldTarget > 0. and assist.state != custom.LongitudinalPlanSP.SpeedLimit.AssistState.pending:
+    speed = round(assist.heldTarget * (CV.MS_TO_KPH if metric else CV.MS_TO_MPH))
+    return Alert(
+      f'Speed limit data lost, holding {speed} {"km/h" if metric else "mph"}',
+      "", AlertStatus.normal, AlertSize.small, Priority.LOWER, VisualAlert.none, AudibleAlert.none, 4.)
+  return Alert(
+    "Auto adjusting to last speed limit",
+    "",
+    AlertStatus.normal, AlertSize.small,
+    Priority.LOWER, VisualAlert.none, AudibleAlert.none, 5.)
+
+
 def speed_below_target_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
   alert = Alert(
     "Speed below target",
@@ -319,11 +336,7 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   },
 
   EventNameSP.speedLimitPending: {
-    ET.WARNING: Alert(
-      "Auto adjusting to last speed limit",
-      "",
-      AlertStatus.normal, AlertSize.small,
-      Priority.LOWER, VisualAlert.none, AudibleAlert.none, 5.),
+    ET.WARNING: speed_limit_pending_alert,
   },
 
   EventNameSP.speedBelowTarget: {
