@@ -203,7 +203,16 @@ def check_arbiter_frame(bench, choice, applied_in, limit):
   # I6, I7: the upcoming limit is taken up when a higher reading shows within anticipation distance of it, and is
   # held while the map still has it ahead and the car approaches it (to within the jitter allowed), short of its zone.
   taken, closest = getattr(bench, 'taken', (None, 0.))
-  if taken is not None and (shown.kind == 'O' or not near(ahead, taken) or distance > closest + APPROACH_SLACK or near(limit, taken)):
+  # A missing next limit is a gap in the map's data, not a withdrawal, until it has lasted 2 s: the limit must be
+  # kept for 40 frames of it, and may be for one more (the arbiter measures time, not frames).
+  gap = getattr(bench, 'gap', 0) + 1 if taken is not None and ahead == 0. and shown.kind != 'O' and not near(limit, taken) else 0
+  bench.gap = gap
+  if gap:
+    distance = closest
+    if gap > HOLD_FRAMES + 1 or (gap > HOLD_FRAMES and choice[1] != 0. and (choice[0] == CAMERA or choice[1] > taken)):
+      taken = bench.gap = gap = 0
+      taken = None
+  elif taken is not None and (shown.kind == 'O' or not near(ahead, taken) or distance > closest + APPROACH_SLACK or near(limit, taken)):
     taken = None
   if shown.kind == 'R' and in_range and 0. < ahead < shown.value - EPS and not near(limit, ahead):
     taken, closest = ahead, distance if taken is None else closest
@@ -213,7 +222,7 @@ def check_arbiter_frame(bench, choice, applied_in, limit):
   # I7: only ever a reduction, from the limit in force or from the map's limit where the car is
   reduction = taken is not None and (taken <= applied_in + EPS or taken < limit - EPS)
   if choice[0] != CAMERA:
-    if choice[1] != limit:  # the only other map answer is the upcoming limit that was taken up
+    if choice[1] != limit:  # the only other map answer is the upcoming limit that was taken up (none, in a gap)
       assert taken is not None and choice == (MAP, ahead), 'I6: not an upcoming limit that was taken up'
       assert reduction, 'I7: an upcoming limit above the limit in force and the map limit here'
     else:
@@ -339,7 +348,7 @@ class PlannerOracle:
     self.frames = -1
     self.assist_frames = 10 ** 6
     self.key, self.stood = None, 0  # the resolver's selection and the frames it has stood
-    self.ahead_run, self.held, self.last_distance = 0, None, 0.
+    self.ahead_run, self.held, self.last_distance, self.gap = 0, None, 0., 0
     self.last_fault, self.camera_applied_at, self.before, self.target_before = -10 ** 6, None, None, None
     self.seen = dict.fromkeys(['quiet', 'loud', 'raised', 'ceiling', 'off', 'ahead', 'held'], 0)
 
@@ -403,7 +412,12 @@ class PlannerOracle:
 
     # I7: an anticipated limit that has qualified is held until the map withdraws or replaces it, the car stops
     # approaching it, or the car enters its zone.
-    if self.held is not None and (not assist or not near(ahead_now, self.held) or distance > self.last_distance + EPS or near(map_now, self.held)):
+    # A missing next limit is a gap in the map's data, not a withdrawal, until it has lasted 2 s.
+    gap = self.held is not None and assist and ahead_now == 0. and not near(map_now, self.held)
+    self.gap = self.gap + 1 if gap else 0
+    if gap and self.gap <= HOLD_FRAMES:
+      distance = self.last_distance
+    elif self.held is not None and (not assist or not near(ahead_now, self.held) or distance > self.last_distance + EPS or near(map_now, self.held)):
       self.held = None
     self.last_distance = distance
     self.ahead_run = self.ahead_run + 1 if anticipated else 0
@@ -828,6 +842,57 @@ def test_regression_an_anticipated_reduction_is_kept_as_the_truck_slows_towards_
   oracle.rig.doCleanups()
 
 
+@pytest.mark.parametrize('gap', [1, 20])
+@pytest.mark.parametrize('whole_map', [False, True])
+def test_regression_a_map_gap_does_not_release_an_anticipated_reduction(gap, whole_map):
+  """Camera 75 over the map's 45, the next limit 55 taken up from 80 mph. With the truck slowed out of anticipation
+  distance the map's data is interrupted (the next limit, or the whole map, for one frame or a second): the same 55
+  returns, and the 75 does not raise the target on the way to it."""
+  oracle = PlannerOracle(80, map_mph=45)
+  oracle.run(100, map_mph=45, v=80)
+  assert oracle.run(100, value=75 * MPH, map_mph=45, v=80)[-1] == 80.
+  v, metres, targets, interrupted = 80., 310., [], False
+  while metres > 5.:
+    if metres < 100. and not interrupted:
+      interrupted = True
+      for _ in range(gap):
+        targets.append(oracle.frame(value=75 * MPH, map_mph=0 if whole_map else 45, v=v))
+        metres -= v * MPH * DT
+    target = oracle.frame(value=75 * MPH, map_mph=45, ahead=55, distance=metres, v=v)
+    targets.append(target)
+    if target == 63.25:
+      v = max(62., v - 2. / MPH * DT)
+    metres -= v * MPH * DT
+  first = targets.index(63.25)
+  assert interrupted and v == 62. and targets[first:] == [63.25] * (len(targets) - first)
+  assert oracle.run(200, value=75 * MPH, map_mph=55, v=v) == [63.25] * 200  # in the zone
+  oracle.rig.doCleanups()
+
+
+@pytest.mark.parametrize('then', ['still-lost', 'map-back', 'map-changed', 'fresh-plate', 'other-plate'])
+def test_regression_a_reading_a_newer_map_limit_overruled_stays_overruled_when_the_map_is_lost(then):
+  """Camera 65 in force, then a newer map limit of 45 (target 51.75). The map becomes unavailable with the same 65
+  still showing: it stays overruled and the applied target is retained, until a fresh plate or a later map change."""
+  oracle = PlannerOracle(80)
+  assert oracle.run(120, value=65 * MPH, v=60)[-1] == 74.75
+  assert oracle.run(120, value=65 * MPH, map_mph=45, v=60)[-1] == 51.75
+  assert oracle.run(400, value=65 * MPH, v=60) == [51.75] * 400  # the map is lost for 20 s
+  if then == 'still-lost':
+    assert oracle.run(400, value=65 * MPH, v=60) == [51.75] * 400
+  elif then == 'map-back':
+    assert oracle.run(200, value=65 * MPH, map_mph=45, v=60) == [51.75] * 200
+  elif then == 'map-changed':  # a later map limit, above the reading: the reading is the limit again, and stays so
+    assert oracle.run(120, value=65 * MPH, map_mph=75, v=60)[-1] == 74.75
+    assert oracle.run(100, value=65 * MPH, v=60) == [74.75] * 100
+    assert resolved(oracle.rig) == (LimitSource.car, 65)
+  elif then == 'fresh-plate':  # the same value after the camera has let go for two seconds
+    oracle.run(REARM_FRAMES + 1, v=60)
+    assert oracle.run(120, value=65 * MPH, v=60)[-1] == 74.75
+  else:
+    assert oracle.run(120, value=70 * MPH, v=60)[-1] == 80.
+  oracle.rig.doCleanups()
+
+
 @pytest.mark.parametrize('current', [0, 55])
 @pytest.mark.parametrize('shown', [75, 20, 45])
 def test_the_maps_own_anticipation_does_not_raise_the_target_under_another_reading(current, shown):
@@ -851,7 +916,9 @@ def test_an_anticipated_reduction_is_let_go_only_when_the_map_lets_it_go(release
   out_of_range = {'value': 75 * MPH, 'map_mph': 45, 'in_range': False}
   assert bench.run(60, ahead=55, distance=60., **out_of_range) == [(MAP, 55 * MPH)] * 60  # too slow to be in range: kept
   if release == 'withdrawn':
-    after = bench.run(5, **out_of_range)
+    gap = bench.run(HOLD_FRAMES + 5, **out_of_range)  # for two seconds it may be a gap in the map's data: no limit
+    assert gap[:HOLD_FRAMES] == [(MAP, 0.)] * HOLD_FRAMES
+    after = gap[-3:] + bench.run(2, **out_of_range)
   elif release == 'replaced':
     after = bench.run(5, ahead=65, distance=60., **out_of_range)
   elif release == 'moved-away':
