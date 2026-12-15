@@ -2,6 +2,7 @@ import copy
 from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.interfaces import CarStateBase, V_CRUISE_MAX
+from opendbc.car.rivian.harness_carstate import HarnessCarState
 from opendbc.car.rivian.values import DBC, GEAR_MAP, RivianFlags
 from opendbc.car.common.conversions import Conversions as CV
 
@@ -16,6 +17,8 @@ class CarState(CarStateBase):
     self.acm_lka_hba_cmd: dict | None = None
     self.sccm_wheel_touch: dict | None = None
     self.vdm_adas_status: list[dict] | None = None
+    # RivPilot: xnor angle harness, see harness.py
+    self.harness = HarnessCarState(CP) if CP.flags & RivianFlags.ANGLE_HARNESS else None
 
   def update(self, can_parsers) -> structs.CarState:
     cp = can_parsers[Bus.pt]
@@ -94,6 +97,9 @@ class CarState(CarStateBase):
     adas_status_msgs = cp.vl_all["VDM_AdasSts"]
     self.vdm_adas_status = [dict(zip(adas_status_msgs, vals, strict=True)) for vals in zip(*adas_status_msgs.values(), strict=True)]
 
+    if self.harness is not None:
+      self.vdm_adas_status = self.harness.update(self.vdm_adas_status, ret, can_parsers)
+
     return ret
 
   @staticmethod
@@ -102,4 +108,5 @@ class CarState(CarStateBase):
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], 0),
       Bus.adas: CANParser(DBC[CP.carFingerprint][Bus.pt], [], 1),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], 2),
+      **(HarnessCarState.get_can_parsers(CP) if CP.flags & RivianFlags.ANGLE_HARNESS else {}),
     }

@@ -32,7 +32,8 @@ class RivianCarDocs(CarDocs):
 
 @dataclass
 class RivianPlatformConfig(PlatformConfig):
-  dbc_dict: DbcDict = field(default_factory=lambda: {Bus.pt: 'rivian_primary_actuator', Bus.radar: 'rivian_mando_front_radar_generated'})
+  dbc_dict: DbcDict = field(default_factory=lambda: {Bus.pt: 'rivian_primary_actuator', Bus.radar: 'rivian_mando_front_radar_generated',
+                                                     Bus.alt: 'rivian_park_assist_can'})
   wmis: set[WMI] = field(default_factory=set)
   lines: set[ModelLine] = field(default_factory=set)
   years: set[ModelYear] = field(default_factory=set)
@@ -40,10 +41,16 @@ class RivianPlatformConfig(PlatformConfig):
 
 class RivianFlags(IntFlag):
   GEN2 = 1
+  # RivPilot: xnor angle harness (announces 0x1310 on bus 1), see harness.py
+  ANGLE_HARNESS = 2
+  # RivPilot: xnor longitudinal upgrade on the angle harness (announces 0x131a on bus 1): radar, wheel buttons, BSM
+  LONG_HARNESS = 4
 
 
 class RivianSafetyFlags(IntFlag):
   LONG_CONTROL = 1
+  # RivPilot: 2 is reserved. 4 unlocks the angle harness TX set and angle checks in the panda
+  ANGLE_CONTROL = 4
 
 
 class CAR(Platforms):

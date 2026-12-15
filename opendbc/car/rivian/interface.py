@@ -2,6 +2,7 @@ from opendbc.car import get_safety_config, structs
 from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.rivian.carcontroller import CarController
 from opendbc.car.rivian.carstate import CarState
+from opendbc.car.rivian import harness
 from opendbc.car.rivian.radar_interface import RadarInterface
 from opendbc.car.rivian.values import RivianFlags, RivianSafetyFlags
 
@@ -10,6 +11,10 @@ class CarInterface(CarInterfaceBase):
   CarState = CarState
   CarController = CarController
   RadarInterface = RadarInterface
+
+  def __init__(self, CP: structs.CarParams):
+    harness.apply_vin(CP)  # RivPilot: R1T wheelbase from the VIN, angle harness only
+    super().__init__(CP)
 
   @staticmethod
   def _get_params(ret: structs.CarParams, candidate, fingerprint, car_fw, alpha_long, is_release, docs) -> structs.CarParams:
@@ -36,5 +41,7 @@ class CarInterface(CarInterfaceBase):
 
     ret.longitudinalActuatorDelay = 0.35
     ret.stopAccel = 0
+
+    harness.detect(ret, fingerprint)  # RivPilot: does nothing without the xnor angle harness
 
     return ret
