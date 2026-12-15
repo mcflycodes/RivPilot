@@ -331,6 +331,8 @@ class MadsDrive:
     self.refused: list = []         # what the panda refused in the last step
     self.refused_total = 0
     self.refused_cycles = 0         # control cycles in which it refused anything
+    self.torque = 0.0               # what controlsd asks of the torque channel
+    self.epas_takes_angle = True    # False: the EPAS never takes the angle request, steering falls back to torque
     self.allow_refused = False      # a refused frame is a test failure unless the test expects it
 
   def step(self):
@@ -379,6 +381,7 @@ class MadsDrive:
     self.CC.enabled = self.enabled
     self.CC.latActive = self.active and not CS.steerFaultTemporary and not CS.steerFaultPermanent
     self.CC.actuators.curvature = 0.001
+    self.CC.actuators.torque = self.torque
     self.CC.cruiseControl.cancel = CS.cruiseState.enabled and not self.enabled
 
     self.card.rivian.update_controls(onroad_events())
@@ -390,7 +393,7 @@ class MadsDrive:
     assert self.allow_refused or not self.refused, f"frame {frame}: {[hex(a) for a, _, _ in self.refused]} refused"
     truck.sent = [(a, bytes(d), b) for a, d, b in can_sends]
     steer = truck.sent_values("ACM_SteeringControl")
-    if steer["ACM_EacEnabled"]:
+    if steer["ACM_EacEnabled"] and self.epas_takes_angle:
       truck.eac_status = 2
       truck.angle = steer["ACM_SteeringAngleRequest"]
     elif truck.eac_status == 2:
@@ -566,7 +569,7 @@ class TestMadsEndToEnd(OpenpilotTestCase):
     assert d.enabled and d.active and d.mads.armed
     return d
 
-  def _assert_taken_over_with_acc_on(self, d, refused_cycles, alert=True):
+  def _assert_taken_over_with_acc_on(self, d, refused_cycles, alert=True, on_angle=True):
     """Steering and ACC have ended in openpilot with the takeover alert, and the panda refused frames in at most
     that many control cycles. The ACM stays in ACC (this truck ignores the cancel request): nothing that needs
     the panda's permission is sent for as long as it does, and only ACC engaged anew brings anything back."""
@@ -584,11 +587,13 @@ class TestMadsEndToEnd(OpenpilotTestCase):
       request = d.truck.sent_values("ACM_longitudinalRequest")
       if request is not None:
         assert request["ACM_AccelerationRequest"] == 0
+      torque = d.truck.sent_values("ACM_lkaHbaCmd")
+      assert (torque["ACM_lkaStrToqReq"], torque["ACM_lkaActToi"]) == (0, 0)
     assert d.refused_cycles <= refused_cycles
     d.truck.acc = False
     d.run(50, steering=False)
     d.truck.acc = True
-    d.run(300, steering=True)
+    d.run(300, steering=True if on_angle else None)
     assert d.enabled and d.active
 
   def test_speed_disagreement_with_acc_on(self):
@@ -637,6 +642,54 @@ class TestMadsEndToEnd(OpenpilotTestCase):
     assert d.refused
     assert not d.step()
     self._assert_taken_over_with_acc_on(d, refused_cycles=1)
+
+  def test_both_permissions_lost_on_torque_with_acc_on(self):
+    # The EPAS never takes the angle, so steering is on the torque channel: the angle request and the status
+    # frame ask for nothing, and their refusal cannot show a loss. Both permissions go inside the panda. The
+    # first refused torque frame could be the torque limiter's; the probe after it is refused too (bound: 2
+    # refused cycles), then the takeover alert and nothing more while the ACM stays in ACC for 6 s.
+    for kwargs in ({}, {"long_kit": True, "alpha_long": True}):
+      d = MadsDrive(**kwargs)
+      d.epas_takes_angle = False
+      d.truck.eac_status = 0
+      d.torque = 0.5
+      d.run(100)
+      d.truck.acc = True
+      d.run(300, steering=False)
+      assert d.enabled and d.active and d.truck.CC.erc.torque_active
+      assert d.truck.sent_values("ACM_lkaHbaCmd")["ACM_lkaStrToqReq"] > 50
+      d.safety.set_controls_allowed(False)
+      d.safety.set_controls_allowed_lateral(False)
+      d.allow_refused = True
+      d.step()
+      d.step()
+      assert d.refused_cycles == 2
+      d.step()
+      assert not d.refused
+      self._assert_taken_over_with_acc_on(d, refused_cycles=2, on_angle=False)
+      assert d.truck.CC.erc.torque_active and d.refused_cycles == 2
+
+  def test_torque_limiter_recovery_with_acc_on_goes_unnoticed(self):
+    # a torque frame refused for the panda's own limits, permissions in place: openpilot stays engaged
+    d = MadsDrive()
+    d.epas_takes_angle = False
+    d.truck.eac_status = 0
+    d.torque = 0.5
+    d.run(100)
+    d.truck.acc = True
+    d.run(300, steering=False)
+    for _ in range(5):
+      d.safety.set_desired_torque_last(0)
+      d.safety.set_rt_torque_last(0)
+      d.allow_refused = True
+      d.step()
+      assert [a for a, _, _ in d.refused] == [0x120]
+      d.allow_refused = False
+      d.run(100, steering=False)
+      assert d.enabled and d.active and d.mads.armed
+      assert EventName.controlsMismatch not in d.events.events
+      assert d.truck.sent_values("ACM_lkaHbaCmd")["ACM_lkaStrToqReq"] > 50
+    assert d.refused_cycles == 5
 
   def test_loss_and_stalk_push_together(self):
     # the two speed sources disagree as the driver pushes the stalk. The panda grants nothing, card passes no
