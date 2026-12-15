@@ -20,11 +20,12 @@ from openpilot.common.constants import CV
 from openpilot.sunnypilot.selfdrive.controls.lib.personality import Personality
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import camera_priority
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.camera_priority import (CONFIRM_DISTANCE, REQUALIFY, CameraPriority,
-                                                                                    region_max)
+                                                                                    plausible_max)
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver
 
 LOST = custom.OnroadEventSP.EventName.speedLimitDataLost
+HOLDING = custom.OnroadEventSP.EventName.speedLimitPending  # outside the pending state: the holding message, no chime
 REQUALIFY_FRAMES = int(round(REQUALIFY / DT_MDL))
 LAPSE = 3.  # s of "none" between two separate readings
 
@@ -72,6 +73,17 @@ def lost_event(rig):
   return LOST in rig.planner.events_sp.names
 
 
+def notices(rig, frames, v_ego_mph=50):
+  """(holding messages without a chime, data-loss events) sent over these frames, counted frame by frame."""
+  quiet = loud = 0
+  for _ in range(frames):
+    rig.planner.events_sp.clear()
+    rig.drive(DT_MDL, v_ego_mph)
+    quiet += HOLDING in rig.planner.events_sp.names
+    loud += LOST in rig.planner.events_sp.names
+  return quiet, loud
+
+
 def test_camera_above_the_map_wins_after_the_two_second_hold(rig):
   map_limit(rig, 55)
   assert rig.drive(STEP, 50)[1] == pytest.approx(63.25)
@@ -113,6 +125,7 @@ def test_valid_camera_replaces_a_target_held_after_map_loss():
   camera(rig, 0)  # the reading lapses with still no map: the target is retained, no slowdown, no speed-up, no chime
   assert rig.targets(1200) == [70.] * 1200
   assert applied(rig) is None and not lost_event(rig) and published(rig).stale
+  assert HOLDING in rig.planner.events_sp.names  # told once, on screen
   rig.doCleanups()
 
 
@@ -125,20 +138,58 @@ def test_camera_lapse_returns_to_the_map_through_qualification(rig):
   assert applied(rig) == (LimitSource.map, 65) and not lost_event(rig) and reason(rig) == 'none'
 
 
-def test_camera_lapse_without_a_map_holds_quietly_and_a_fault_is_announced():
+def test_camera_lapse_without_a_map_is_shown_once_without_a_chime_and_a_fault_chimes():
+  """Decision 7 with the quiet-chimes target: each natural lapse with nothing to replace the reading is one on-screen
+  holding message and no data-loss event (the chime); a camera fault is one data-loss event."""
   rig = make_rig(map_mph=0)
-  camera(rig, 45)
-  assert rig.drive(STEP, 50)[1] == pytest.approx(51.75)
-  camera(rig, 0)
-  assert rig.targets(GRACE_FRAMES + 600) == [51.75] * (GRACE_FRAMES + 600)
-  assert applied(rig) is None and not lost_event(rig)
-  assert published(rig).stale  # shown as held
+  for mph, held in ((45, 51.75), (55, 63.25), (55, 63.25)):  # three signs, three lapses, the same value twice
+    camera(rig, mph)
+    assert notices(rig, 100) == (0, 0) and rig.drive(DT_MDL, 50)[1] == pytest.approx(held)
+    camera(rig, 0)
+    assert notices(rig, GRACE_FRAMES + 600) == (1, 0)  # once per lapse, however long it lasts
+    assert rig.drive(DT_MDL, 50)[1] == pytest.approx(held) and applied(rig) is None and published(rig).stale
   camera(rig, 55)
-  assert rig.drive(STEP, 50)[1] == pytest.approx(63.25)  # the next sign replaces the held value, up or down
+  assert notices(rig, 100) == (0, 0)
   camera(rig, 0, fault=True)
-  assert rig.targets(GRACE_FRAMES + 100) == [63.25] * (GRACE_FRAMES + 100)
-  assert lost_event(rig)  # a camera fault is real data loss: one notification, target retained
+  assert notices(rig, GRACE_FRAMES + 100) == (0, 1)  # a camera fault is real data loss: the chime's event, once
+  assert rig.drive(DT_MDL, 50)[1] == pytest.approx(63.25)
+  camera(rig, 0)  # the fault clears to "none": still the same loss, nothing more
+  assert notices(rig, 200) == (0, 0)
+  camera(rig, 45)
+  assert notices(rig, 100) == (0, 0)
+  camera(rig, 0, fault=True)  # a reading that ends on a fault which then clears before the grace runs out
+  rig.drive(0.5, 50)
+  camera(rig, 0)
+  assert notices(rig, GRACE_FRAMES + 100) == (0, 1)
   rig.doCleanups()
+
+
+def test_map_loss_keeps_its_data_loss_event_under_camera_priority(rig):
+  rig.freeze()
+  assert notices(rig, GRACE_FRAMES + 200, 60) == (0, 1)
+
+
+def test_holding_message_text_and_sound():
+  from openpilot.common.realtime import DT_CTRL
+  from openpilot.sunnypilot.selfdrive.selfdrived import events
+
+  def alert(name, state, held):
+    plan = custom.LongitudinalPlanSP.new_message()
+    plan.speedLimit.assist.heldTarget = held * MPH
+    plan.speedLimit.assist.state = state
+    receiver = events.EventsSP()
+    receiver.add(name)
+    made, = receiver.create_alerts([events.ET.WARNING], [None, None, {'longitudinalPlanSP': plan}, False, 0, None])
+    return made
+
+  states = custom.LongitudinalPlanSP.SpeedLimit.AssistState
+  quiet = alert(HOLDING, states.active, 55)
+  assert quiet.alert_text_1 == 'Speed limit data lost, holding 55 mph' and quiet.audible_alert == events.AudibleAlert.none
+  assert quiet.duration == int(4. / DT_CTRL) and quiet.priority == events.Priority.LOWER
+  for state, held in ((states.pending, 55), (states.active, 0), (states.pending, 0)):  # the pending prompt is unchanged
+    prompt = alert(HOLDING, state, held)
+    assert prompt.alert_text_1 == 'Auto adjusting to last speed limit' and prompt.audible_alert == events.AudibleAlert.none
+    assert prompt.duration == int(5. / DT_CTRL)
 
 
 def test_camera_fault_from_the_start_is_the_map_only_trace():
@@ -178,6 +229,46 @@ def test_fresh_lower_map_beats_a_reading_that_predates_it(rig):
   rig.drive(LAPSE, 55)
   camera(rig, 65)  # a new reading, after the map's change: now it is evidence against the map
   assert rig.drive(STEP, 55)[1] == pytest.approx(74.75) and applied(rig) == (LimitSource.car, 65)
+
+
+@pytest.mark.parametrize('interruption', ['fault', 'producer', 'blip', 'fault-then-none-blip'])
+def test_an_interrupted_reading_is_no_newer_than_it_was(rig, interruption):
+  """A higher reading that predates a lower map limit stays beaten when the same latched value comes back after a
+  fault, a replaced producer or a short lapse: nothing raises the target until a new sign."""
+  camera(rig, 75)
+  assert rig.drive(STEP, 60)[1] == pytest.approx(80.) and applied(rig) == (LimitSource.car, 75)
+  map_limit(rig, 55)  # the map changes after the reading began
+  assert rig.drive(STEP, 60)[1] == pytest.approx(63.25) and reason(rig) == 'map-newer'
+  if interruption == 'fault':
+    camera(rig, 0, fault=True)
+    rig.drive(1., 60)
+  elif interruption == 'producer':
+    rig.sm['carStateSP'].rivianCameraSession = 2
+    rig.drive(DT_MDL, 60)
+  elif interruption == 'blip':
+    camera(rig, 0)
+    rig.drive(0.5, 60)
+  else:
+    camera(rig, 0, fault=True)
+    rig.drive(1., 60)
+    camera(rig, 0)
+    rig.drive(0.5, 60)
+  camera(rig, 75)  # the unchanged reading again
+  assert rig.targets(400, 60) == [63.25] * 400
+  assert applied(rig) == (LimitSource.map, 55) and reason(rig) == 'map-newer'
+  camera(rig, 0)
+  rig.drive(LAPSE, 60)
+  camera(rig, 75)  # the camera let go and read a sign again: new evidence
+  assert rig.drive(STEP, 60)[1] == pytest.approx(80.) and applied(rig) == (LimitSource.car, 75)
+
+
+def test_a_reading_first_seen_after_a_fault_dates_from_before_it(rig):
+  camera(rig, 0, fault=True)
+  rig.drive(1., 60)
+  map_limit(rig, 55)  # the map changes while the camera is faulted
+  rig.drive(STEP, 60)
+  camera(rig, 75)  # latched at an unknown moment during the fault: not evidence against the newer map
+  assert rig.targets(300, 60) == [63.25] * 300 and reason(rig) == 'map-newer'
 
 
 @pytest.mark.parametrize('sign_first', [True, False])
@@ -289,6 +380,75 @@ def test_large_drop_is_measured_from_the_limit_in_force(rig):
   assert rig.drive(STEP, 50)[1] == pytest.approx(51.75)
 
 
+@pytest.mark.parametrize('seconds', [0.25, 1., 1.9])
+def test_a_reading_that_never_qualified_is_not_a_step(rig, seconds):
+  """65 applied, 55 shown for less than the two-second hold, then 45: the 55 was never the limit in force, so the 45
+  is a 20 mph drop on one reading and is held back."""
+  camera(rig, 55)
+  rig.drive(seconds, 50)
+  assert applied(rig) == (LimitSource.map, 65)
+  camera(rig, 45)
+  assert rig.targets(400, 50) == [74.75] * 400
+  assert reason(rig) == 'large-drop' and applied(rig) == (LimitSource.map, 65)
+  camera(rig, 0)
+  rig.drive(LAPSE, 50)
+  camera(rig, 45)  # only a second, separate 45 confirms it
+  assert rig.drive(STEP, 50)[1] == pytest.approx(51.75) and applied(rig) == (LimitSource.car, 45)
+
+
+def test_large_drop_reference_is_what_assist_applied_not_what_was_offered(rig):
+  """A reading offered for more than two seconds whose qualification restarted (the offset changed) is still not the
+  limit in force."""
+  camera(rig, 55)
+  rig.drive(1.5, 50)
+  rig.planner.resolver.offset_value = 10  # the qualification hold starts again
+  rig.drive(1., 50)
+  fresh = rig.planner.fresh_limit
+  assert applied(rig) != (LimitSource.car, 55) and fresh.retained_limit == pytest.approx(65 * MPH)  # offered for 2.5 s, not applied
+  camera(rig, 45)
+  held = rig.targets(400, 50)
+  assert reason(rig) == 'large-drop' and applied(rig) == (LimitSource.map, 65) and min(held) > 70.
+
+
+def test_large_drop_is_evaluated_on_every_frame_of_a_reading(rig):
+  camera(rig, 0)
+  rig.drive(DT_MDL, 50)
+  camera(rig, 55)  # two short readings leave the camera unsteady: the next one waits REQUALIFY
+  rig.drive(0.5, 50)
+  camera(rig, 60)
+  rig.drive(0.5, 50)
+  camera(rig, 45)
+  assert rig.targets(REQUALIFY_FRAMES + 300, 50) == [74.75] * (REQUALIFY_FRAMES + 300)  # the wait does not launder the drop
+  assert reason(rig) == 'large-drop'
+  map_limit(rig, 55)  # the limit in force changes under the same reading: now a 10 mph step
+  assert rig.drive(STEP + 2., 50)[1] == pytest.approx(51.75) and applied(rig) == (LimitSource.car, 45)
+
+
+def test_large_drop_reference_without_an_applied_limit_needs_the_hold_too():
+  arbiter = CameraPriority()
+  state = SimpleNamespace(rivianCameraLimitValid=False, rivianCameraLimit=0., rivianCameraFault=False, rivianCameraFaultCount=0, rivianCameraSession=1)
+  sm = mock.MagicMock()
+  sm.__getitem__.side_effect = lambda name: state
+  now = [100.]
+
+  def run(mph, seconds, map_mph=0, applied=0.):
+    state.rivianCameraLimitValid, state.rivianCameraLimit = mph > 0, mph * MPH
+    choice = None
+    for _ in range(int(round(seconds / DT_MDL))):
+      now[0] += DT_MDL
+      with mock.patch.object(camera_priority, 'camera_state', return_value=mph * MPH if mph else camera_priority.NONE):
+        choice = arbiter.update(sm, map_mph * MPH, 'road', 20., now[0], applied=applied * MPH)
+    return choice[0], round(choice[1] / MPH, 2), arbiter.reason
+
+  assert run(65, 5.) == ('camera', 65, 'camera')  # not engaged: nothing applied, the arbiter's own two-second stand-in
+  assert run(55, 1.) == ('camera', 55, 'camera')
+  assert run(45, 5.) == ('map', 0, 'large-drop')  # the brief 55 did not become the reference
+  assert run(0, 3.) == ('map', 0, 'none')
+  assert run(50, 5., applied=65) == ('map', 0, 'large-drop')  # an applied limit is the reference when there is one
+  assert run(0, 3.) == ('map', 0, 'none')
+  assert run(50, 5., applied=60) == ('camera', 50, 'camera')
+
+
 def test_large_drop_reference_is_the_held_limit_when_the_map_is_gone(rig):
   rig.freeze()
   assert rig.drive(STEP, 60)[1] == pytest.approx(74.75) and applied(rig) is None
@@ -319,33 +479,44 @@ def test_alternating_values_never_qualify(rig):
   assert applied(rig) == (LimitSource.map, 65) and not lost_event(rig)
 
 
-@pytest.mark.parametrize('camera_mph,region,accepted', [(85, None, False), (80, None, False), (75, None, True), (85, ('US', 'TX'), True),
-                                                         (80, ('US', 'UT'), True), (85, ('US', 'UT'), False), (80, ('CA', 'UT'), False),
-                                                         (5, None, False), (10, None, False), (15, None, True)])
-def test_plausibility_rejects_and_never_clamps(camera_mph, region, accepted):
-  rig = make_rig(map_mph=0 if camera_mph < 30 else 65, selection=85)
-  if region is not None:
-    rig.sla.params.put('OsmLocationName', region[0])
-    rig.sla.params.put('OsmStateName', region[1])
-    rig.planner.resolver.frame = 0  # read on the next frame, as the 3 s cadence would
-  before = rig.drive(DT_MDL, 30)[1]
-  camera(rig, camera_mph)
-  target = rig.drive(STEP, 30)[1]
+KPH = CV.KPH_TO_MS
+
+
+@pytest.mark.parametrize('reading,metric_display,accepted', [
+  (85 * MPH, False, False), (80 * MPH, False, False), (75 * MPH, False, True),
+  (80 * MPH, True, False),  # mph cluster, metric display: the 130 km/h maximum is not for this reading
+  (85 * MPH, True, False), (75 * MPH, True, True),
+  (130 * KPH, False, True),  # km/h cluster, imperial display: a 130 km/h plate is within its own maximum
+  (130 * KPH, True, True), (125 * KPH, False, True), (135 * KPH, True, False), (140 * KPH, False, False),
+  (36., True, False), (36., False, False),  # no plate in either unit: the lower maximum
+  (5 * MPH, False, False), (10 * MPH, False, False), (15 * MPH, False, True),
+])
+def test_plausibility_is_judged_in_the_readings_own_units_and_never_clamps(reading, metric_display, accepted):
+  rig = make_rig(map_mph=0 if reading < 30 * MPH else 65, selection=85)
+  rig.sla.params.put_bool('IsMetric', metric_display)
+  rig.sla.params.put('OsmLocationName', 'US')  # a downloaded 85 mph state authorizes nothing: it is not where the car is
+  rig.sla.params.put('OsmStateName', 'TX')
+  rig.planner.resolver.frame = 0  # read on the next frame, as the 3 s cadence would
+  rig.drive(DT_MDL, 30)
+  before = applied(rig)
+  state = rig.sm['carStateSP']
+  camera(rig, 1)
+  state.rivianCameraLimit = reading
+  rig.drive(STEP, 30)
+  now = rig.planner.fresh_limit.applied
   if accepted:
-    assert target == pytest.approx(min(85., camera_mph * 1.15)) and applied(rig) == (LimitSource.car, camera_mph)
+    assert now is not None and now[0] == LimitSource.car and now[1] == pytest.approx(reading, abs=1e-4) and reason(rig) == 'camera'
   else:
-    assert target == pytest.approx(before) and reason(rig) == 'implausible' and applied(rig) != (LimitSource.car, camera_mph)
+    assert applied(rig) == before and reason(rig) == 'implausible'
   rig.doCleanups()
 
 
-def test_region_maximum_table():
-  assert region_max(None, None, False) == pytest.approx(75 * MPH)
-  assert region_max('US', 'All', False) == pytest.approx(75 * MPH)
-  assert region_max('US', 'CO', False) == pytest.approx(75 * MPH)
-  assert region_max('us', ' tx ', False) == pytest.approx(85 * MPH)
-  assert region_max('DE', None, True) == pytest.approx(130 * CV.KPH_TO_MS)
-  assert region_max(object(), 7, False) == pytest.approx(75 * MPH)
-  assert max(camera_priority.US_STATE_MAX_MPH.values()) == 85 and min(camera_priority.US_STATE_MAX_MPH.values()) > camera_priority.DEFAULT_MAX_MPH
+def test_plausible_maximum_by_unit():
+  assert plausible_max(75 * MPH) == plausible_max(80 * MPH) == plausible_max(36.) == pytest.approx(75 * MPH)
+  assert plausible_max(130 * KPH) == plausible_max(125 * KPH) == plausible_max(140 * KPH) == pytest.approx(130 * KPH)
+  assert plausible_max(np.float32(130 * KPH)) == pytest.approx(130 * KPH)  # as the message carries it
+  assert plausible_max(np.float32(80 * MPH)) == pytest.approx(75 * MPH)
+  assert not hasattr(camera_priority, 'US_STATE_MAX_MPH') and not hasattr(CameraPriority(), 'max_limit')
 
 
 def test_variable_signs_step_down_and_return_to_the_map(rig):

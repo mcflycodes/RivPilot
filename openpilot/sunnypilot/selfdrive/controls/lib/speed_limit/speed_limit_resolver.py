@@ -105,8 +105,6 @@ class SpeedLimitResolver:
     if getattr(self, "camera_priority", None) is None:
       return
     self.camera_priority_active = self.params.get("SpeedLimitMode", return_default=True) == Mode.assist
-    self.camera_priority.max_limit = camera_priority.region_max(self.params.get("OsmLocationName"), self.params.get("OsmStateName"),
-                                                                self.params.get_bool("IsMetric"))
 
   @property
   def raising_sources(self) -> tuple:
@@ -118,10 +116,11 @@ class SpeedLimitResolver:
 
   @property
   def quiet_loss(self) -> bool:
-    """Losing the camera's limit is not announced as data loss unless the camera faulted: a reading lapses to "none"
-    about 20 s after every sign."""
+    """Losing the camera's limit to its natural lapse (a reading goes to "none" about 20 s after every sign) is shown
+    once without a chime. False when the reading ended on a fault or the camera is faulted now: that is data loss."""
     arbiter = getattr(self, "camera_priority", None)
-    return bool(getattr(self, "camera_priority_active", False)) and arbiter is not None and not arbiter.camera_fault
+    return (bool(getattr(self, "camera_priority_active", False)) and arbiter is not None and not arbiter.camera_fault
+            and arbiter.ended_sound)
 
   def update_params(self):
     if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
@@ -241,10 +240,12 @@ class SpeedLimitResolver:
     map_limit = self.limit_solutions[SpeedLimitSource.map]
     try:
       choice, limit = arbiter.update(sm, map_limit, road_identity(sm), self.v_ego, time.monotonic(),
-                                     self.map_current_limit, self.distance_solutions[SpeedLimitSource.map])
+                                     self.map_current_limit, self.distance_solutions[SpeedLimitSource.map],
+                                     float(getattr(self, "applied_limit", 0.)))
     except Exception as error:
       arbiter.reset()
       arbiter.camera_fault = True
+      arbiter.unknown_age = True  # whatever the camera shows next may be an old reading
       log_exception(self, "Camera priority failed closed", error)
       return source
     if choice != camera_priority.CAMERA:

@@ -100,7 +100,7 @@ hold, a data-loss grace and manual override. Assist never raises the target abov
 selected unless the set speed ceiling allows it (default: never). On Rivian in Assist mode the limit is the truck's
 camera sign reading while it has a sound, plausible one (higher or lower than the map), and
 the map limit otherwise; the camera reading lapses about 20 s after each sign. Guards: readings
-above the region's maximum are ignored, a lower map limit that is ahead or newer than the
+above 75 mph (130 km/h for a km/h reading) are ignored, a lower map limit that is ahead or newer than the
 reading wins, and a large drop needs a second sign. There is no setting for this. Camera
 priority has not been driven yet. See
 [Speed Limit Assist](SPEED_LIMIT_ASSIST.md#camera-priority).
@@ -209,6 +209,10 @@ before.
 
 When speed-limit data is lost while Assist holds a speed, a holding-speed banner always appears;
 this setting adds a chime to it.
+
+One case never chimes, whatever this setting is: on Rivian in Assist mode, when a camera sign
+reading lapses on its own (about 20 s after each sign) and no map limit replaces it, the banner
+appears once for that lapse without a chime. A camera fault or a lost map limit chimes as set here.
 
 - Default: **on**, by params and by the Rivian initialization.
 - comma 3X: Settings → Cruise → Speed Limit → Speed Limit Data Loss Chime.
