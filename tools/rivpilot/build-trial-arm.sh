@@ -68,6 +68,8 @@ if [[ ${1:-} == in-container ]]; then
 fi
 
 test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+# the device label's build number (workflow input build_number): empty or 1-9999, checked before the long build
+PYTHONPATH="$PWD" python3 -c 'import os; from tools.rivpilot.trial_manifest import build_number; build_number(os.environ.get("RIVPILOT_BUILD_NUMBER"))'
 root="$RUNNER_TEMP/rivpilot-trial"
 tree="$root/data/openpilot"
 mkdir -p "$tree" "$root/output" "$root/data/manager" "$root/data/media/0/github"

@@ -10,14 +10,21 @@ import raylib_nb as rl
 
 from openpilot.selfdrive.ui.mici.layouts.home import MiciHomeLayout
 from openpilot.selfdrive.ui.ui_state import ui_state, ChestnutState
-from openpilot.system.ui.lib.application import FontWeight
-from openpilot.system.ui.widgets.label import UnifiedLabel
+from openpilot.system.ui.lib.rivpilot_brand import PRODUCT, version_label
+from openpilot.system.ui.widgets.rivpilot_logo import HOME_LOGO, RivPilotLogo
 
 
 class MiciHomeLayoutSP(MiciHomeLayout):
   def __init__(self):
     super().__init__()
-    self._openpilot_label = UnifiedLabel("sunnypilot", font_size=88, font_weight=FontWeight.AUDIOWIDE, max_width=480, wrap_text=False)
+    self._openpilot_label = RivPilotLogo(HOME_LOGO, (520, 96), top_offset=22)
+
+  def _get_version_text(self) -> tuple[str, str, str, str] | None:
+    # RivPilot: '1.0 · Build 13' under the logo; the full build stamp stays in Settings > Software
+    version_text = super()._get_version_text()
+    if version_text is None:
+      return None
+    return (version_label(version_text[0]).removeprefix(f"{PRODUCT} "), *version_text[1:])
 
   def _set_chestnut_visibility(self):
     usb_connected = ui_state.usb_connected

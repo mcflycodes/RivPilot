@@ -9,6 +9,7 @@ from openpilot.selfdrive.ui.layouts.home import HomeLayout, HomeLayoutState, HEA
 from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.lib.multilang import tr, trn
+from openpilot.system.ui.lib.rivpilot_brand import PRODUCT, version_label
 from openpilot.system.ui.widgets.label import gui_label
 
 BRAND_FONT_SIZE = 48
@@ -51,8 +52,8 @@ class HomeLayoutSP(HomeLayout):
     version_right = self.header_rect.x + self.header_rect.width
     version_left = version_right - version_text_width
 
-    brand = "sunnypilot"
-    description = self.params.get("UpdaterCurrentDescription") or ""
+    brand = PRODUCT
+    description = version_label(self.params.get("Version")).removeprefix(f"{PRODUCT} ")  # RivPilot: "1.0 · Build 13"
 
     desc_width = 0
     if description:

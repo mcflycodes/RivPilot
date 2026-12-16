@@ -200,6 +200,45 @@ class TestTrialManifest(unittest.TestCase):
     self.assertFalse(trial_manifest.STAMP.fullmatch('1.0-trial-0-1'))
     self.assertFalse(trial_manifest.STAMP.fullmatch('1.0-trial-12-1-extra'))
 
+  def test_build_number_input(self):
+    for value, expected in (('', None), (None, None), ('  ', None), ('1', 1), ('13', 13), (' 13 ', 13), ('9999', 9999)):
+      self.assertEqual(trial_manifest.build_number(value), expected, value)
+    for value in ('0', '013', '-1', '1.5', 'abc', '10000', '13; rm -rf /'):
+      with self.assertRaises(ValueError, msg=value):
+        trial_manifest.build_number(value)
+
+  def _version_tree(self, directory, comma):
+    root = Path(directory)
+    (root / 'openpilot/common').mkdir(parents=True)
+    (root / 'openpilot/common/version.h').write_text(f'#define COMMA_VERSION "{comma}"\n')
+    return root
+
+  def test_label_takes_the_trees_openpilot_version(self):
+    with tempfile.TemporaryDirectory() as directory:
+      root = self._version_tree(directory, '1.1')
+      self.assertEqual(trial_manifest.rivpilot_info(root, '1.0-trial-7-2', 1),
+                       {'stamp': '1.0-trial-7-2', 'openpilot_version': '1.1', 'build_number': 1, 'label': 'RivPilot 1.1 · Build 1'})
+      self.assertEqual(trial_manifest.rivpilot_info(root, '1.0-trial-7-2', None)['label'], 'RivPilot 1.1 · trial build')
+
+  def test_build_numbers_are_neither_unique_nor_ordered(self):
+    # the same number on two runs, and a lower number after a higher one, both verify: the stamp identifies the build
+    with tempfile.TemporaryDirectory() as directory:
+      root = self._version_tree(directory, '1.0')
+      for stamp, number in (('1.0-trial-20-1', 13), ('1.0-trial-21-1', 13), ('1.0-trial-22-1', 2), ('1.0-trial-23-1', None)):
+        trial_manifest.check_rivpilot_info(root, {'rivpilot': trial_manifest.rivpilot_info(root, stamp, number)}, stamp)
+
+  def test_label_must_match_the_build(self):
+    with tempfile.TemporaryDirectory() as directory:
+      root = self._version_tree(directory, '1.0')
+      good = trial_manifest.rivpilot_info(root, '1.0-trial-20-1', 13)
+      bad = [{}, {**good, 'stamp': '1.0-trial-21-1'}, {**good, 'openpilot_version': '1.1'}, {**good, 'label': 'RivPilot 1.0 · Build 14'},
+             {**good, 'build_number': '13'}, {**good, 'build_number': True}, {**good, 'build_number': 0}, {**good, 'extra': 1}]
+      for info in bad:
+        with self.assertRaises(ValueError, msg=info):
+          trial_manifest.check_rivpilot_info(root, {'rivpilot': info}, '1.0-trial-20-1')
+      with self.assertRaises(ValueError):
+        trial_manifest.check_rivpilot_info(root, {}, '1.0-trial-20-1')
+
 
 if __name__ == '__main__':
   unittest.main()
