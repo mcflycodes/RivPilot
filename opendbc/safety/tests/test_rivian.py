@@ -191,6 +191,19 @@ class TestRivianAngleSafetyBase(TestRivianSafetyBase, common.AngleSteeringSafety
   RELAY_MALFUNCTION_ADDRS = {0: (0x100, 0x110, 0x120), 2: (0x321, 0x162)}
   FWD_BLACKLISTED_ADDRS = {0: [0x321, 0x162], 2: [0x100, 0x110, 0x120]}
 
+  # The inherited pause scenarios model a host that is still engaged at release.
+  def test_brake_disengage_with_control_request(self):
+    self.safety.safety_heartbeat_mads(True)
+    super().test_brake_disengage_with_control_request()
+
+  def test_pause_lateral_on_brake(self):
+    self.safety.safety_heartbeat_mads(True)
+    super().test_pause_lateral_on_brake()
+
+  def test_pause_lateral_on_brake_with_pressed_and_released(self):
+    self.safety.safety_heartbeat_mads(True)
+    super().test_pause_lateral_on_brake_with_pressed_and_released()
+
   # limits come from the vehicle model, there are no breakpoint rates
   STEER_ANGLE_MAX = 500
   DEG_TO_CAN = 10
@@ -1220,6 +1233,7 @@ class TestRivianMadsSafetyBase(TestRivianAngleSafetyBase):
 
   def test_brake(self):
     self._stalk_up()
+    self.safety.safety_heartbeat_mads(True)
     self.assertTrue(self._steering_accepted())
     self._rx(self._user_brake_msg(True))
     if self.BRAKE_DISENGAGES:
@@ -1245,6 +1259,7 @@ class TestRivianMadsSafetyBase(TestRivianAngleSafetyBase):
       self.assertTrue(self._steering_accepted())
 
   def test_request_while_braking(self):
+    self.safety.safety_heartbeat_mads(True)
     self._truck()
     self.assertTrue(self._rx(self._user_brake_msg(True)))
     self._stalk_up(driving=False)
@@ -1267,10 +1282,34 @@ class TestRivianMadsDisengageOnBrakeSafety(TestRivianMadsSafetyBase):
   SAFETY_PARAM = RivianSafetyFlags.ANGLE_CONTROL
   BRAKE_DISENGAGES = True
 
+  def test_stopped_acc_edge_with_brake_held(self):
+    self._truck(speed=0.)
+    self._rx(self._user_brake_msg(True))
+    self._rx(self._pcm_status_msg(True))
+    self.assertFalse(self._lateral())
+    self._rx(self._pcm_status_msg(False))
+    self.assertFalse(self._steering_accepted(speed=0))
+    self._rx(self._user_brake_msg(False))
+    self.assertFalse(self._steering_accepted(speed=0))
+
 
 class TestRivianMadsPauseOnBrakeSafety(TestRivianMadsSafetyBase):
   SAFETY_PARAM = RivianSafetyFlags.ANGLE_CONTROL
   BRAKE_PAUSES = True
+
+  def test_no_resume_after_heartbeat_disengages(self):
+    self._stalk_up()
+    self.safety.safety_heartbeat_mads(True)
+    self._rx(self._user_brake_msg(True))
+    self.safety.safety_heartbeat_mads(False)
+    self._stalk_up(driving=False)
+    self._rx(self._user_brake_msg(False))
+    self.assertFalse(self._lateral())
+    self.safety.safety_heartbeat_mads(True)
+    self._rx(self._stalk_msg(0))
+    self.assertFalse(self._steering_accepted())
+    self._stalk_up()
+    self.assertTrue(self._steering_accepted())
 
 
 class TestRivianMadsBothBrakeFlagsSafety(TestRivianMadsDisengageOnBrakeSafety):

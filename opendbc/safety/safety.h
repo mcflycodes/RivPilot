@@ -201,6 +201,10 @@ static bool rx_hook_copy(const CANPacket_t *msg) {
 
   mads_state_update(safety.vehicle_moving, safety.acc_main_on, safety.controls_allowed, safety.brake_pressed || safety.regen_braking, safety.steering_disengage);
 
+  if (safety_setup.current_safety_mode == SAFETY_RIVIAN) {
+    rivian_check_brake_grant();
+  }
+
   // the relay malfunction hook runs on all incoming rx messages.
   // check all applicable tx msgs for liveness on sending bus.
   // used to detect a relay malfunction or control messages from disabled ECUs like the radar

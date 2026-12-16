@@ -28,7 +28,8 @@ class LateralGrant:
       return []
 
     brake = cs.brakePressed and self.CP.alternativeExperience & Experience.MADS_DISENGAGE_LATERAL_ON_BRAKE
-    eligible = off and not gear_operation and not brake and not lost
+    pause = cs.brakePressed and self.CP.alternativeExperience & Experience.MADS_PAUSE_LATERAL_ON_BRAKE
+    eligible = off and not gear_operation and not brake and not pause and not lost
     toggle = False
     if not eligible:
       self.pending = self.armed = False

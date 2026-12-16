@@ -132,6 +132,22 @@ static void rivian_expire_stalk_requests(void) {
   rivian_expire_stalk_request(4U);
 }
 
+// Apply after the native MADS transition, before any TX can use a new grant.
+// A brake release can resume a paused session only while the host still owns it.
+static void rivian_check_brake_grant(void) {
+  if (rivian_angle_harness()) {
+    if (safety.m_mads_state.disengage_lateral_on_brake && safety.brake_pressed) {
+      mads_exit_controls(MADS_DISENGAGE_REASON_BRAKE);
+      safety.m_mads_state.controls_requested_lateral = false;
+    }
+    if (safety.m_mads_state.pause_lateral_on_brake && (safety.m_mads_state.braking.transition == MADS_EDGE_FALLING) &&
+        !safety.heartbeat_engaged_mads) {
+      mads_exit_controls(MADS_DISENGAGE_REASON_HEARTBEAT_ENGAGED_MISMATCH);
+      safety.m_mads_state.controls_requested_lateral = false;
+    }
+  }
+}
+
 static void rivian_forget_requests(void) {
   safety.rivian_stalk_request_seen[2] = false;
   safety.rivian_stalk_request_seen[3] = false;
