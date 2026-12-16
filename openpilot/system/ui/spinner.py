@@ -38,12 +38,34 @@ def clamp(value, min_value, max_value):
   return max(min(value, max_value), min_value)
 
 
+# RivPilot: the logo drawn large with a small loading ring under it. With status text the logo and ring shrink to the
+# height of sunnypilot's spinner (TEXTURE_SIZE), so every line of text sits exactly where it did there.
+HEAD_HEIGHT = LOGO_SIZE[1] + RING_GAP + RING_SIZE
+TEXT_SCALE = TEXTURE_SIZE / HEAD_HEIGHT
+
+
+def layout(height: float, lines: int, progress: bool) -> tuple[float, float, float]:
+  """(scale of the logo and ring, top of the logo, top of the progress bar or first text line)."""
+  scale = TEXT_SCALE if lines else 1.0
+  head = HEAD_HEIGHT * scale
+  if lines:
+    total = head + WRAPPED_SPACING + lines * LINE_HEIGHT
+  elif progress:
+    total = head + WRAPPED_SPACING + PROGRESS_BAR_HEIGHT
+  else:
+    total = head
+  top = (height - total) / 2.0
+  return scale, top, top + head + WRAPPED_SPACING
+
+
 class Spinner(Widget):
   def __init__(self):
     super().__init__()
-    # RivPilot: the logo drawn large, with a small loading ring under it
-    self._logo_texture = gui_app.texture("rivpilot/logo.png", *LOGO_SIZE)
-    self._spinner_texture = gui_app.texture("images/spinner_track.png", RING_SIZE, RING_SIZE, alpha_premultiply=True)
+    self._logo = {1.0: gui_app.texture("rivpilot/logo.png", *LOGO_SIZE),
+                  TEXT_SCALE: gui_app.texture("rivpilot/logo.png", round(LOGO_SIZE[0] * TEXT_SCALE), round(LOGO_SIZE[1] * TEXT_SCALE))}
+    self._ring = {1.0: gui_app.texture("images/spinner_track.png", RING_SIZE, RING_SIZE, alpha_premultiply=True),
+                  TEXT_SCALE: gui_app.texture("images/spinner_track.png", round(RING_SIZE * TEXT_SCALE), round(RING_SIZE * TEXT_SCALE),
+                                              alpha_premultiply=True)}
     self._rotation = 0.0
     self._progress: int | None = None
     self._wrapped_lines: list[str] = []
@@ -57,33 +79,18 @@ class Spinner(Widget):
       self._wrapped_lines = wrap_text(text, FONT_SIZE, gui_app.width - MARGIN_H)
 
   def _render(self, rect: rl.Rectangle):
-    logo = self._logo_texture
-    head_height = logo.height + RING_GAP + RING_SIZE
-    if self._wrapped_lines:
-      # Calculate total height required for spinner and text
-      spacing = WRAPPED_SPACING
-      total_height = head_height + spacing + len(self._wrapped_lines) * LINE_HEIGHT
-    elif self._progress is not None:
-      spacing = WRAPPED_SPACING
-      total_height = head_height + spacing + PROGRESS_BAR_HEIGHT
-    else:
-      # Center logo and spinner vertically
-      spacing = CENTERED_SPACING
-      total_height = head_height
-    top = round((rect.height - total_height) / 2.0)
-    y_pos = top + head_height + spacing
-
-    center = rl.Vector2(rect.width / 2.0, top + logo.height + RING_GAP + RING_SIZE / 2.0)
-    spinner_origin = rl.Vector2(RING_SIZE / 2.0, RING_SIZE / 2.0)
+    scale, top, y_pos = layout(rect.height, len(self._wrapped_lines), self._progress is not None)
+    logo, ring = self._logo[scale], self._ring[scale]
+    ring_size = ring.width
+    center = rl.Vector2(rect.width / 2.0, top + logo.height + RING_GAP * scale + ring_size / 2.0)
 
     delta_time = rl.get_frame_time()
     self._rotation = (self._rotation + DEGREES_PER_SECOND * delta_time) % 360.0
 
     # Draw the static logo and the rotating spinner under it
-    rl.draw_texture_v(logo, rl.Vector2(round((rect.width - logo.width) / 2.0), top), rl.WHITE)
-    rl.draw_texture_pro(self._spinner_texture, rl.Rectangle(0, 0, RING_SIZE, RING_SIZE),
-                        rl.Rectangle(center.x, center.y, RING_SIZE, RING_SIZE),
-                        spinner_origin, self._rotation, rl.WHITE)
+    rl.draw_texture_v(logo, rl.Vector2(round((rect.width - logo.width) / 2.0), round(top)), rl.WHITE)
+    rl.draw_texture_pro(ring, rl.Rectangle(0, 0, ring_size, ring_size), rl.Rectangle(center.x, center.y, ring_size, ring_size),
+                        rl.Vector2(ring_size / 2.0, ring_size / 2.0), self._rotation, rl.WHITE)
 
     # Display the progress bar or text based on user input
     if self._progress is not None:
