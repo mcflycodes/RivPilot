@@ -1,0 +1,29 @@
+name: Build Prebuilt (ARM)
+
+# RivPilot 1.0 comma four trial build: an artifact only, never pushed to a branch. See docs/RIVPILOT_1_0_TRIAL.md.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  trial:
+    name: 1.0 comma four trial
+    if: github.repository == 'mcflycodes/RivPilot'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      with:
+        submodules: recursive
+        persist-credentials: false
+    - name: Build, check and package the exact workflow commit
+      run: tools/rivpilot/build-trial-arm.sh
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: rivpilot-1.0-arm-trial-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/rivpilot-trial/output/
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 14

@@ -22,13 +22,14 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
 OPENDBC_WORKFLOWS = ROOT / "opendbc_repo" / ".github" / "workflows"
 
-# workflows allowed to run in RivPilot: tests on standard runners, nothing that publishes
+# workflows allowed to run in RivPilot: tests on standard runners and the artifact-only trial build, nothing that publishes
 RUNS_HERE = {
   "rivpilot.yaml",
   "tests.yaml",
   "docs.yaml",
   "cereal_validation.yaml",
   "test-big-warp.yaml",
+  "build-prebuilt-arm.yaml",
 }
 OPENDBC_RUNS_HERE = {"tests.yml"}
 
