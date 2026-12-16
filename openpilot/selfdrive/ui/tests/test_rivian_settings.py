@@ -8,6 +8,9 @@ from opendbc.car.rivian.values import RivianFlags
 from openpilot.common.params import Params, ParamKeyFlag
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.ui.mici.layouts.settings import rivian
+from openpilot.selfdrive.ui.mici.onroad.hud_renderer import HudRenderer
+from openpilot.common.filter_simple import FirstOrderFilter
+import raylib_nb as rl
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton
 
 
@@ -40,3 +43,16 @@ class TestRivianSettings(OpenpilotTestCase):
     params.put("RivianCameraLimit", -10000, block=True)
     params.clear_all(ParamKeyFlag.CLEAR_ON_OFFROAD_TRANSITION)
     self.assertIsNone(params.get("RivianCameraLimit"))
+
+  def test_transient_banner_takes_priority(self):
+    hud = HudRenderer.__new__(HudRenderer)
+    hud.is_cruise_set = True
+    hud._set_speed_alpha = 1.
+    hud._personality_alpha_filter = FirstOrderFilter(1., 0.1, 0.05)
+    with patch.object(rivian.ui_state.params, "get", return_value=0) as get:
+      hud._draw_camera_limit(rl.Rectangle(0, 0, 464, 240))
+      hud._personality_alpha_filter.x = 0.
+      hud._draw_camera_limit(rl.Rectangle(0, 0, 275, 240))
+      get.assert_not_called()
+      hud._draw_camera_limit(rl.Rectangle(0, 0, 464, 240))
+      get.assert_called_once_with("RivianCameraLimit")

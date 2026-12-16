@@ -187,6 +187,9 @@ class HudRenderer(Widget):
       self._draw_camera_limit(rect)
 
   def _draw_camera_limit(self, rect: rl.Rectangle) -> None:
+    # The personality banner and compact navigation layout share this corner.
+    if self.is_cruise_set and self.drawing_top_icons() and (self._personality_alpha_filter.x > 1e-2 or rect.width < 400):
+      return
     value = ui_state.params.get("RivianCameraLimit")
     if not value:
       return
@@ -194,7 +197,7 @@ class HudRenderer(Widget):
     x, y = int(rect.x + rect.width - 135), int(rect.y + 18)
     rl.draw_rectangle(x, y, 84, 88, rl.BLACK)
     rl.draw_rectangle(x + 3, y + 3, 78, 82, rl.WHITE if value > 0 else rl.ORANGE)
-    for text, size, dy in (("LIMIT" if value > 0 else "HELD", 23, 5), (str(speed), 49, 28)):
+    for text, size, dy in (("LIMIT" if value > 0 else "HELD", 23, 5), (str(speed), 42 if speed >= 100 else 49, 28)):
       width = measure_text_cached(self._font_bold, text, size).x
       rl.draw_text_ex(self._font_bold, text, rl.Vector2(x + (84 - width) / 2, y + dy), size, 0, rl.BLACK)
 
