@@ -51,7 +51,8 @@ class TestRivianSettings(OpenpilotTestCase):
     hud._personality_alpha_filter = FirstOrderFilter(1., 0.1, 0.05)
     hud._camera_limit = 20000
     hud._camera_poll = 4.95
-    with patch.object(rivian.ui_state.params, "get", return_value=0) as get, \
+    with patch.dict(rivian.ui_state.sm.alive, longitudinalPlan=False), \
+         patch.object(rivian.ui_state.params, "get", return_value=0) as get, \
          patch.object(rivian.ui_state, "started", True), patch.object(rivian.ui_state, "started_time", 5.), \
          patch.object(rivian.ui_state, "received_since_started", return_value=False) as received, \
          patch("time.monotonic", return_value=5.1) as clock:
@@ -62,6 +63,9 @@ class TestRivianSettings(OpenpilotTestCase):
       hud._draw_camera_limit(rl.Rectangle(0, 0, 464, 240))
       get.assert_not_called()
       received.return_value = True
+      hud._draw_camera_limit(rl.Rectangle(0, 0, 464, 240))
+      get.assert_not_called()
+      rivian.ui_state.sm.alive["longitudinalPlan"] = True
       for _ in range(5):
         hud._draw_camera_limit(rl.Rectangle(0, 0, 464, 240))
       get.assert_called_once_with("RivianCameraLimit")

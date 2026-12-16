@@ -17,7 +17,7 @@ class TestRivianSpeed(unittest.TestCase):
     self.count = 0
     self.packer = CANPacker("rivian_primary_actuator")
     self.cp = SimpleNamespace(brand="rivian", openpilotLongitudinalControl=True, longitudinalActuatorDelay=0.3)
-    self.params = {"SpeedLimitMode": 3, "SpeedLimitOffsetType": 2, "SpeedLimitValueOffset": 15, "RivPilotPersonalitySpeedOffset": True}
+    self.params: dict = {"SpeedLimitMode": 3, "SpeedLimitOffsetType": 2, "SpeedLimitValueOffset": 15, "RivPilotPersonalitySpeedOffset": True}
     self.speed = self.create()
     self.camera = self.speed.camera
 
@@ -192,6 +192,21 @@ class TestRivianSpeed(unittest.TestCase):
       speed = self.create()
       speed.camera.limit = 10.
       self.assertEqual(speed.cap(35., "standard"), 35.)
+
+  def test_bad_offset(self):
+    for value in (None, "bad", [], True, math.nan):
+      self.params.update(RivPilotPersonalitySpeedOffset=False, SpeedLimitValueOffset=value)
+      speed = self.create()
+      speed.camera.limit = 10.
+      self.assertAlmostEqual(speed.cap(35., "standard"), 11.5)
+
+  def test_display_failure_preserves_new_cap(self):
+    self.speed.first_update = False
+    with patch.object(messaging, "drain_sock", return_value=[]), patch.object(self.speed.params, "put", side_effect=OSError), \
+         patch.object(self.camera, "update", side_effect=lambda *_: setattr(self.camera, "limit", 10.)), \
+         patch("openpilot.selfdrive.controls.lib.rivian_speed.cloudlog.exception"):
+      self.speed.update(20.)
+    self.assertEqual(self.speed.cap(35., "relaxed"), 10.)
 
   def test_hud_state(self):
     self.speed.first_update = False
