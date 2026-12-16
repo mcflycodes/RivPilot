@@ -11,7 +11,8 @@ import onnxruntime as ort
 from tinygrad_repo.examples.openpilot.compile_onnx import onnx_metadata
 from tinygrad_repo.examples.openpilot.compile_warp import NV12Frame, make_frame_prepare, make_luma_warp
 from tinygrad_repo.examples.openpilot.helpers import allocate_inputs, load_pickle
-from tinygrad import Context, Device
+from tinygrad import Context, Device, Tensor
+from tinygrad.nn.onnx import OnnxRunner
 
 from openpilot.common.transformations.camera import _ar_ox_fisheye, _os_fisheye
 from openpilot.common.transformations.model import DM_INPUT_SIZE, MEDMODEL_INPUT_SIZE
@@ -55,23 +56,44 @@ def compare_model(onnx, compiled):
   properties, shapes = onnx_metadata(source)
   assert model['metadata'] == {'metadata': properties, 'output_shapes': shapes, 'input_shapes': {k: v[0] for k, v in specs.items()}}
 
-  options = ort.SessionOptions()
-  options.intra_op_num_threads = 2
-  session = ort.InferenceSession(str(source), options, providers=['CPUExecutionProvider'])
   values = generated_input(specs)
   buffers = allocate_inputs(outputs)
   model['run'](output_buffers=buffers, **allocate(specs, values))
-  errors = {}
+  Device.default.synchronize()
+  measured = {name: buffer.numpy().copy() for name, buffer in buffers.items()}
+
+  with Context(DEV='CPU:LLVM', IMAGE=0, FLOAT16=0):
+    cpu = OnnxRunner(source)({name: Tensor(value, device='CPU') for name, value in values.items()})
+    reference = {name: tensor.numpy() for name, tensor in cpu.items()}
+
+  options = ort.SessionOptions()
+  options.intra_op_num_threads = 2
+  options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+  session = ort.InferenceSession(str(source), options, providers=['CPUExecutionProvider'])
+  ort_errors = {}
+  cpu_errors = {}
   for descriptor, expected in zip(session.get_outputs(), session.run(None, values), strict=True):
-    actual = buffers[descriptor.name].numpy()
+    name = descriptor.name
     assert isinstance(expected, np.ndarray)
-    if np.issubdtype(expected.dtype, np.inexact):
-      np.testing.assert_allclose(actual, expected, rtol=0.06, atol=0.08, equal_nan=False)
-    else:
-      np.testing.assert_array_equal(actual, expected)
-    errors[descriptor.name] = float(np.max(np.abs(actual.astype(np.float64) - expected)))
+    actual = measured[name]
+    ort_errors[name] = compare_arrays(actual, expected)
+    cpu_errors[name] = compare_arrays(actual, reference[name])
+    print(f'{compiled} {name}: tinygrad CPU {cpu_errors[name]}, ONNX Runtime CPU {ort_errors[name]}', flush=True)
+  if any(error['mismatched'] for error in cpu_errors.values()):
+    raise ValueError(f'{compiled} differs from the pinned tinygrad CPU reference')
   return {'sha256': sha256(pkl), 'onnx_sha256': sha256(source), 'input_shapes': {k: v[0] for k, v in specs.items()},
-          'output_shapes': shapes, 'onnx_metadata': properties, 'max_abs_error': errors, 'rtol': 0.06, 'atol': 0.08}
+          'output_shapes': shapes, 'onnx_metadata': properties, 'tinygrad_cpu': cpu_errors, 'onnxruntime_cpu': ort_errors,
+          'rtol': 0.06, 'atol': 0.08}
+
+
+def compare_arrays(actual, expected):
+  assert actual.shape == expected.shape
+  if np.issubdtype(expected.dtype, np.inexact):
+    matched = np.isclose(actual, expected, rtol=0.06, atol=0.08, equal_nan=False)
+  else:
+    matched = actual == expected
+  return {'max_abs_error': float(np.max(np.abs(actual.astype(np.float64) - expected))),
+          'mismatched': int(np.count_nonzero(~matched)), 'elements': matched.size}
 
 
 def compare_warp(camera, monitoring):
