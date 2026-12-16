@@ -66,6 +66,42 @@ def inside(name, target):
   return not os.path.isabs(target) and resolved != '..' and not resolved.startswith('../')
 
 
+def check_links(names, links):
+  """With the complete entry list: no entry below a symlink, and every symlink stays inside the tree.
+
+  A target may itself be a symlink (the chain is followed, cycles fail), but no directory on a target's path may
+  be one, so the lexical check of each target is also where it resolves.
+  """
+  for name in names:
+    parts = name.split('/')
+    if any('/'.join(parts[:i]) in links for i in range(1, len(parts))):
+      raise ValueError(f'Entry below a symlink: {name}')
+  resolved = {}
+  for name, target in links.items():
+    if not inside(name, target):
+      raise ValueError(f'Symlink leaves the tree: {name} -> {target}')
+    # walk the target as written: every directory it enters on the way must be a real one
+    parts = name.split('/')[:-1]
+    steps = [step for step in target.split('/') if step not in ('', '.')]
+    for step in steps[:-1]:
+      if step == '..':
+        if not parts:
+          raise ValueError(f'Symlink leaves the tree: {name} -> {target}')
+        parts.pop()
+        continue
+      parts.append(step)
+      if '/'.join(parts) in links:
+        raise ValueError(f'Symlink target passes through another symlink: {name} -> {target}')
+    resolved[name] = os.path.normpath(os.path.join(os.path.dirname(name), target))
+  for name in links:
+    seen, path = {name}, resolved[name]
+    while path in resolved:
+      if path in seen:
+        raise ValueError(f'Symlink cycle: {name}')
+      seen.add(path)
+      path = resolved[path]
+
+
 def walk(root):
   """Every directory, file and symlink under root, without following symlinks."""
   found = []
@@ -77,6 +113,7 @@ def walk(root):
 
 def normalize_modes(root):
   """Directories 0755, files 0755 if executable else 0644: bits that survive tar under a 022 umask."""
+  root.chmod(DIR_MODE)
   for path in walk(root):
     if path.is_symlink():
       continue
@@ -94,10 +131,7 @@ def entries(root):
     info = path.lstat()
     mode = stat.S_IMODE(info.st_mode)
     if stat.S_ISLNK(info.st_mode):
-      target = os.readlink(path)
-      if not inside(name, target):
-        raise ValueError(f'Symlink leaves the tree: {name} -> {target}')
-      result[name] = {'type': 'symlink', 'target': target}
+      result[name] = {'type': 'symlink', 'target': os.readlink(path)}
     elif stat.S_ISDIR(info.st_mode):
       if mode != DIR_MODE:
         raise ValueError(f'Unexpected directory permissions {mode:o}: {name}')
@@ -113,16 +147,20 @@ def entries(root):
       result[name] = {'type': 'file', 'mode': f'{mode:o}', 'sha256': digest(path)}
     else:
       raise ValueError(f'Unsupported file type: {name}')
+  check_links(result, {name: entry['target'] for name, entry in result.items() if entry['type'] == 'symlink'})
   return result
 
 
 def load_manifest(root):
-  """The manifest, only as a regular file directly inside a real root directory."""
-  if root.is_symlink() or not root.is_dir():
-    raise ValueError(f'{root} is not a directory')
+  """The manifest, only as a 0644 regular file directly inside a real 0755 root directory."""
+  info = root.lstat()
+  if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != DIR_MODE:
+    raise ValueError(f'{root} must be a directory with permissions 755')
   info = (root / MANIFEST).lstat()
   if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
     raise ValueError(f'{MANIFEST} must be a regular file inside the tree')
+  if stat.S_IMODE(info.st_mode) != 0o644:
+    raise ValueError(f'{MANIFEST} must have permissions 644')
   return json.loads((root / MANIFEST).read_text())
 
 
@@ -130,18 +168,16 @@ def check_member(member, symlinks, seen):
   """Reject archive entries that could write outside the destination or alter what verify checks."""
   name = member.name[2:] if member.name.startswith('./') else member.name
   if name in ('.', ''):
+    if not member.isdir() or member.mode != DIR_MODE:
+      raise ValueError('The archive root must be a directory with permissions 755')
     return
   parts = name.split('/')
   if name.startswith('/') or '..' in parts or '' in parts or '.' in parts:
     raise ValueError(f'Unsafe archive path: {member.name}')
   if name in seen:
     raise ValueError(f'Duplicate archive entry: {name}')
-  if any('/'.join(parts[:i]) in symlinks for i in range(1, len(parts))):
-    raise ValueError(f'Archive entry under a symlink: {name}')
   if member.issym():
-    if not inside(name, member.linkname):
-      raise ValueError(f'Archive symlink leaves the tree: {name} -> {member.linkname}')
-    symlinks.add(name)
+    symlinks[name] = member.linkname
   elif member.isdir():
     if member.mode != DIR_MODE:
       raise ValueError(f'Unexpected directory permissions {member.mode:o}: {name}')
@@ -157,12 +193,14 @@ def extract(archive, dest):
   """Unpack a trial archive into a new directory after checking every entry."""
   with tarfile.open(archive, 'r:gz') as tar:
     members = tar.getmembers()
-    symlinks, seen = set(), set()
+    symlinks, seen = {}, set()
     for member in members:
       check_member(member, symlinks, seen)
+    check_links(seen, symlinks)
     dest.mkdir()
     # every entry is checked: extract with the exact recorded bits, umask aside
     tar.extractall(dest, members=[m for m in members if m.name not in ('.', './')], filter='fully_trusted')
+  dest.chmod(DIR_MODE)
 
 
 def verify_sources(root, files):

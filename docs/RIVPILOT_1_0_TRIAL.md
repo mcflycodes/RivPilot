@@ -123,8 +123,9 @@ On the trial builds, the warps, the monitoring network and the driving network's
 within tolerance. The driving network's `outputs` do not: on the one random input, 62 of its 2,580 values are
 outside tolerance, with a largest absolute difference of 4.30. The cause is not isolated. FP16 arithmetic on an
 uncorrelated random input is a plausible explanation, but it has not been shown. The compiled file is byte-identical
-to sunnypilot's published one, so this is not a build difference. The gate is the parked check below, which
-replays real-scene inputs on the device's GPU against the mock's outputs and fails on any mismatch.
+to sunnypilot's published one, so this is not a build difference. The gate is the parked check below. It runs the
+synthetic 'scene' inputs on the device's GPU and fails on any value outside tolerance: the networks against the
+mock's outputs, the warps against the CPU warp.
 
 ## Parked acceptance
 
@@ -143,8 +144,11 @@ must equal the one recorded in the verified manifest. The device itself trusts t
 can change, so this check does not. If the model is not selected, has not been downloaded, or differs, the check
 says so and stops.
 
-It then verifies the six packaged models and their fixtures against the manifest, and compares each model's
-outputs on the GPU with the fixtures the mock recorded. It replays the selected model's check frame on the GPU
+It then verifies the six packaged models and their fixtures against the manifest, and runs each fixture on the
+GPU. The 'scene' fixtures are synthetic: generated road-like and cabin-like images, not recorded road scenes. The
+networks' outputs are compared with the mock's outputs within `rtol=0.06, atol=0.08`, and the warps with the CPU
+warp's within one intensity level. Any value outside tolerance on a scene fixture fails the check, while the random
+fixtures are reported only. It replays the selected model's check frame on the GPU
 (sunnypilot's `mock_parity` device check, which must be bit-identical), and hashes the file again afterwards. It
 aborts if the manager leaves offroad, and checks the summed p95 stage time against 50 ms per camera. It does not
 prove onroad behaviour.
@@ -156,7 +160,7 @@ partitions differ, and its manifest downloads from sunnypilot's Hugging Face rep
 [launch_chffrplus.sh](../launch_chffrplus.sh) flashes the pinned OS before the manager starts. An install
 procedure has to plan the OS change and its rollback together.
 
-The tree has no Git metadata, and software and firmware updates for a trial are manual. Install it as a fresh
+The tree has no Git metadata, and software updates for a trial are manual. Install it as a fresh
 tree, not over an existing one, and before its first launch:
 - make sure the tree has no `.overlay_init` file (the artifact has none);
 - set `DisableUpdates=1`.
@@ -165,6 +169,12 @@ The order matters. When `.overlay_init` exists, [launch_chffrplus.sh](../launch_
 that an earlier install's updater already finalized (`/data/safe_staging/finalized`) at boot. That happens before
 [updated.py](../openpilot/system/updated/updated.py) starts, so `DisableUpdates` cannot stop it. Without
 `.overlay_init`, the launcher skips the swap, and with `DisableUpdates=1` the updater stays idle and never creates
-`.overlay_init`. [version.py](../openpilot/common/version.py) reads
+`.overlay_init`.
+
+Panda firmware is not covered by `DisableUpdates`. On first launch,
+[pandad.py](../openpilot/selfdrive/pandad/pandad.py) compares the internal panda's firmware with the tree's, and if
+they differ, or the panda is stuck in its bootstub, it flashes the tree's debug firmware automatically (and in
+recovery, the bootstub too). Plan the install with that in mind: the first launch changes the panda's firmware,
+and a rollback has to flash the previous firmware back. [version.py](../openpilot/common/version.py) reads
 `build.json` before Git, so the manager publishes the trial's version, commit, origin and channel.
 `rivpilot-1.0-trial` is neither a release nor a tested channel.

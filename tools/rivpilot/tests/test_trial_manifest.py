@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import stat
 import tarfile
 import tempfile
 import unittest
@@ -82,6 +83,44 @@ class TestTrialManifest(unittest.TestCase):
       (tree / 'bin' / 'link').symlink_to('tool')
       self._verify_tree_only(tree, receipt)
 
+  def test_verify_requires_root_and_manifest_permissions(self):
+    with tempfile.TemporaryDirectory() as directory:
+      root = Path(directory)
+      tree, receipt = self._tree(root)
+      os.chmod(tree, 0o777)
+      with self.assertRaisesRegex(ValueError, 'permissions 755'):
+        trial_manifest.verify(tree, receipt)
+      os.chmod(tree, 0o755)
+      os.chmod(tree / trial_manifest.MANIFEST, 0o666)
+      with self.assertRaisesRegex(ValueError, 'permissions 644'):
+        trial_manifest.verify(tree, receipt)
+      os.chmod(tree / trial_manifest.MANIFEST, 0o644)
+      self._verify_tree_only(tree, receipt)
+
+      # extract leaves the root at 0755 whatever the umask
+      archive = root / 'prebuilt.tar.gz'
+      with tarfile.open(archive, 'w:gz') as tar:
+        tar.add(tree, arcname='.')
+      previous = os.umask(0o077)
+      try:
+        trial_manifest.extract(archive, root / 'strict')
+      finally:
+        os.umask(previous)
+      self.assertEqual(stat.S_IMODE((root / 'strict').stat().st_mode), 0o755)
+      self._verify_tree_only(root / 'strict', receipt)
+
+  def test_links_through_links_are_rejected_in_the_tree(self):
+    with tempfile.TemporaryDirectory() as directory:
+      tree = Path(directory)
+      (tree / 'dir').mkdir()
+      (tree / 'dir' / 'up').symlink_to('..')
+      (tree / 'chain').symlink_to('dir/up')
+      trial_manifest.normalize_modes(tree)
+      self.assertEqual(trial_manifest.entries(tree)['chain']['target'], 'dir/up')
+      (tree / 'escape').symlink_to('dir/up/../..')
+      with self.assertRaisesRegex(ValueError, 'passes through another symlink'):
+        trial_manifest.entries(tree)
+
   def test_verify_requires_the_manifest_as_a_regular_file_inside_the_tree(self):
     with tempfile.TemporaryDirectory() as directory:
       root = Path(directory)
@@ -121,8 +160,15 @@ class TestTrialManifest(unittest.TestCase):
     cases = {
       'Unsafe archive path': [member('../escape')],
       'Unsafe archive path ': [member('/abs')],
-      'symlink leaves': [member('./link', tarfile.SYMTYPE, 0o777, '../../etc')],
-      'under a symlink': [member('./link', tarfile.SYMTYPE, 0o777, 'dir'), member('./link/file')],
+      'Symlink leaves': [member('./link', tarfile.SYMTYPE, 0o777, '../../etc')],
+      'below a symlink': [member('./link', tarfile.SYMTYPE, 0o777, 'dir'), member('./link/file')],
+      # the same, with the entry before the symlink
+      'below a symlink ': [member('./link/file'), member('./link', tarfile.SYMTYPE, 0o777, 'dir')],
+      # dir/up is the root, so dir/up/../.. leaves it, although the path alone looks inside
+      'passes through another symlink': [member('./dir', tarfile.DIRTYPE, 0o755), member('./dir/up', tarfile.SYMTYPE, 0o777, '..'),
+                                         member('./escape', tarfile.SYMTYPE, 0o777, 'dir/up/../..')],
+      'cycle': [member('./a', tarfile.SYMTYPE, 0o777, 'b'), member('./b', tarfile.SYMTYPE, 0o777, 'a')],
+      'archive root': [member('.', tarfile.DIRTYPE, 0o777)],
       'Duplicate': [member('./a'), member('./a')],
       'permissions 666': [member('./a', mode=0o666)],
       'permissions 777': [member('./d', tarfile.DIRTYPE, 0o777)],
