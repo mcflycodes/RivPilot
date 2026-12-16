@@ -27,11 +27,11 @@ MODELS = Path('openpilot/selfdrive/modeld/models')
 REFERENCES = Path('qcom-reference')
 
 
-def save_reference(name, inputs, outputs):
+def save_reference(name, fixture, inputs, outputs):
   arrays = {f'input__{key}': value for key, value in inputs.items()}
   arrays.update({f'output__{key}': value for key, value in outputs.items()})
   REFERENCES.mkdir(exist_ok=True)
-  np.savez_compressed(REFERENCES / f'{name}.npz', **arrays)
+  np.savez_compressed(REFERENCES / f'{name}.{fixture}.npz', **arrays)
 
 
 class SliceUnpickler(pickle.Unpickler):
@@ -67,7 +67,7 @@ def evaluate(model, values):
   return {name: buffer.numpy().copy() for name, buffer in buffers.items()}
 
 
-def calibrate(paths, model, values, measured, reference, ort_reference):
+def calibrate(controls, model, values, measured, reference, ort_reference):
   props = model['metadata']['metadata']
   raw_cpu = physical_outputs(reference['outputs'], props)
   raw_ort = physical_outputs(ort_reference, props)
@@ -77,13 +77,13 @@ def calibrate(paths, model, values, measured, reference, ort_reference):
               'vs_onnxruntime_cpu': physical_difference(raw_trial, raw_ort)}
   }
   official_reference = None
-  for label, path in zip(('official_1_0', 'rivpilot_build_11_bundled'), paths, strict=True):
-    control = load_pickle(path, out_of_band=True)
+  for label, (path, control) in zip(('official_1_0', 'rivpilot_build_11_bundled'), controls, strict=True):
     assert control['input_specs'] == model['input_specs'] and control['output_specs'] == model['output_specs'], label
     assert control['metadata'] == model['metadata'], label
     outputs = evaluate(control, values)
     if label == 'official_1_0':
       official_reference = outputs
+      require_identical(outputs, measured, 'random driving fixture')
     raw = outputs['outputs']
     values_in_units = physical_outputs(raw, props)
     comparisons[label] = {
@@ -118,6 +118,40 @@ def generated_input(specs):
   return inputs
 
 
+def scene_luma(height, width, monitoring):
+  y, x = np.ogrid[0:1:height * 1j, -1:1:width * 1j]
+  if monitoring:
+    # Soft cabin shading and a head-shaped region under a diffuse light source.
+    head = np.exp(-((x + 0.15) / 0.38)**4 - ((y - 0.47) / 0.3)**4)
+    return 47 + 21 * (1 - y) + 85 * head + 12 * np.cos(2 * x + y)
+  below_horizon = (1 + np.tanh(35 * (y - 0.44))) / 2
+  lane = np.exp(-((np.abs(x) - (0.05 + 0.72 * (y - 0.44))) / 0.028)**2)
+  return (1 - below_horizon) * (177 - 42 * y + 15 * x) + below_horizon * (74 + 24 * y + 68 * lane)
+
+
+def scene_inputs(specs):
+  values = {name: np.zeros(shape, dtype=dtype) for name, (shape, dtype, _) in specs.items()}
+  if 'new_img' in values:
+    image = values['new_img']
+    image[:, :4] = scene_luma(*image.shape[-2:], monitoring=False)
+    image[:, 4:] = 128
+    values['traffic_convention'][0] = (1, 0)
+    values['action_t'][0] = (0.20, 0.30)
+  else:
+    width, height = DM_INPUT_SIZE
+    values['input_img'][0] = scene_luma(height, width, monitoring=True).ravel()
+  # Recurrent states and calibration use modeld's cold-start values.
+  return values
+
+
+def require_identical(actual, expected, fixture):
+  if actual.keys() != expected.keys():
+    raise ValueError(f'Output keys differ from the official model on {fixture}')
+  for key, value in actual.items():
+    if value.dtype != expected[key].dtype or not np.array_equal(value, expected[key]):
+      raise ValueError(f'Output {key} differs from the official model on {fixture}')
+
+
 def allocate(specs, values):
   def populate(arrays):
     for name, value in values.items():
@@ -126,7 +160,7 @@ def allocate(specs, values):
   return allocate_inputs(specs, populate)
 
 
-def compare_model(onnx, compiled, calibration_paths=()):
+def compare_model(onnx, compiled, official_path, main_path=None):
   source, pkl = MODELS / onnx, MODELS / compiled
   model = load_pickle(pkl, out_of_band=True)
   specs, outputs = model['input_specs'], model['output_specs']
@@ -157,13 +191,20 @@ def compare_model(onnx, compiled, calibration_paths=()):
   record = {'sha256': sha256(pkl), 'onnx_sha256': sha256(source), 'input_shapes': {k: v[0] for k, v in specs.items()},
             'output_shapes': shapes, 'onnx_metadata': properties, 'tinygrad_cpu': cpu_errors, 'onnxruntime_cpu': ort_errors,
             'rtol': 0.06, 'atol': 0.08}
-  if calibration_paths:
-    record['calibration'], parked_reference = calibrate(calibration_paths, model, values, measured, reference, results['outputs'])
-    record['parked_reference'] = 'official_1_0_mock'
+  official = load_pickle(official_path, out_of_band=True)
+  if main_path is not None:
+    controls = ((official_path, official), (main_path, load_pickle(main_path, out_of_band=True)))
+    record['calibration'], random_reference = calibrate(controls, model, values, measured, reference, results['outputs'])
   else:
-    parked_reference = reference
-    record['parked_reference'] = 'tinygrad_cpu'
-  save_reference(compiled, values, parked_reference)
+    random_reference = evaluate(official, values)
+  scene = scene_inputs(specs)
+  scene_reference = evaluate(official, scene)
+  if main_path is not None:
+    require_identical(evaluate(model, scene), scene_reference, 'scene driving fixture')
+    record['official_mock_exact'] = {'random': True, 'scene': True}
+  record['parked_reference'] = 'official_1_0_mock'
+  save_reference(compiled, 'random', values, random_reference)
+  save_reference(compiled, 'scene', scene, scene_reference)
   return record
 
 
@@ -197,19 +238,27 @@ def compare_warp(camera, monitoring):
   values = {'input_frame': rng.integers(0, 256, size=frame_shape, dtype=np.uint8),
             'M_inv': transform if monitoring else np.stack((transform, transform))}
   actual = model['run'](**allocate(specs, values)).numpy()
+  scene_frame = np.full(frame_shape, 128, dtype=np.uint8)
+  planes = scene_frame.reshape(-1, frame_shape[-1])
+  planes[:, :stride * y_height].reshape(-1, y_height, stride)[:, :height, :width] = scene_luma(height, width, monitoring)
+  scene = values | {'input_frame': scene_frame}
   with Context(DEV='CPU:LLVM', IMAGE=0, FLOAT16=0):
     cpu_specs = {name: (shape, dtype, 'CPU') for name, (shape, dtype, _) in specs.items()}
-    inputs = allocate(cpu_specs, values)
     frame = NV12Frame(width, height, stride, y_height, uv_height, frame_shape[-1])
-    if monitoring:
-      warp = make_luma_warp(frame, *DM_INPUT_SIZE, border_fill=16)
-      expected = warp(inputs['input_frame'], inputs['M_inv']).numpy()
-    else:
+
+    def cpu_warp(fixture):
+      inputs = allocate(cpu_specs, fixture)
+      if monitoring:
+        return make_luma_warp(frame, *DM_INPUT_SIZE, border_fill=16)(inputs['input_frame'], inputs['M_inv']).numpy()
       warp = make_frame_prepare(frame, *MEDMODEL_INPUT_SIZE)
-      expected = np.stack([warp(inputs['input_frame'][i], inputs['M_inv'][i]).numpy() for i in range(2)])
+      return np.stack([warp(inputs['input_frame'][i], inputs['M_inv'][i]).numpy() for i in range(2)])
+
+    expected = cpu_warp(values)
+    scene_reference = cpu_warp(scene)
   assert actual.shape == expected.shape
   error = np.abs(actual.astype(np.int16) - expected.astype(np.int16))
-  save_reference(name, values, {'warp': expected})
+  save_reference(name, 'random', values, {'warp': expected})
+  save_reference(name, 'scene', scene, {'warp': scene_reference})
   return name, {'sha256': sha256(pkl), 'input_shapes': {k: v[0] for k, v in specs.items()}, 'output_shape': actual.shape,
                 'parked_reference': 'tinygrad_cpu',
                 'tinygrad_cpu': {'warp': {'max_abs_error': int(np.max(error)), 'mismatched': int(np.count_nonzero(error > 1)),
@@ -217,11 +266,13 @@ def compare_warp(camera, monitoring):
 
 
 if __name__ == '__main__':
+  official, main, comparison = map(Path, sys.argv[1:])
   device = Device['QCOM'].arch
   assert device is not None and device.split(',')[0] == 'a630'
   files = {
-    'driving_tinygrad.pkl': compare_model('driving_supercombo.onnx', 'driving_tinygrad.pkl', tuple(map(Path, sys.argv[1:]))),
-    'dmonitoring_model_tinygrad.pkl': compare_model('dmonitoring_model.onnx', 'dmonitoring_model_tinygrad.pkl'),
+    'driving_tinygrad.pkl': compare_model('driving_supercombo.onnx', 'driving_tinygrad.pkl', official / 'driving_tinygrad.pkl', main),
+    'dmonitoring_model_tinygrad.pkl': compare_model('dmonitoring_model.onnx', 'dmonitoring_model_tinygrad.pkl',
+                                                  official / 'dmonitoring_model_tinygrad.pkl'),
   }
   files.update(compare_warp(camera, monitoring) for camera in (_ar_ox_fisheye, _os_fisheye) for monitoring in (False, True))
   cpu_parity = all(error['mismatched'] == 0 for record in files.values() for error in record['tinygrad_cpu'].values())
@@ -229,7 +280,7 @@ if __name__ == '__main__':
     print('::warning::The CPU comparison found QCOM model differences. Check the published control and run parked GPU acceptance before onroad use.')
   report = json.dumps({
     'device': device, 'mock_commit': os.environ['QCOM_MOCK_COMMIT'], 'host_target': os.environ['HCQ_RUNTIME_DEV'],
-    'cpu_parity': cpu_parity, 'files': files,
+    'cpu_parity': cpu_parity, 'official_bytes': json.loads(comparison.read_text()), 'files': files,
   }, sort_keys=True, indent=2, allow_nan=False) + '\n'
   Path('qcom-model-verification.json').write_text(report)
   print(report)

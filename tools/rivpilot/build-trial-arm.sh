@@ -33,6 +33,7 @@ if [[ ${1:-} == in-container ]]; then
   grep -aq '/dev/ion' openpilot/system/camerad/camerad
   find . -type f \( -name '*.a' -o -name '*.o' -o -name '*.os' -o -name '*.pyc' -o -name '*.elf' \) -delete
   find . -depth -type d -name __pycache__ -empty -delete
+  find . -type d -name '*.egg-info' -prune -exec rm -r -- {} +
   rm -f .sconsign.dblite
   touch prebuilt
   exit

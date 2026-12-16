@@ -12,6 +12,8 @@ import struct
 import subprocess
 import zlib
 
+from qcom_pickle_compare import OFFICIAL_COMMIT, OFFICIAL_HASHES
+
 MANIFEST = 'rivpilot-manifest.json'
 CHANNEL = 'rivpilot-1.0-trial'
 FIRMWARE = 'panda/board/obj/panda_h7.bin.signed'
@@ -113,14 +115,23 @@ def verify_compiled_models(root, files):
   cpu_parity = all(error['mismatched'] == 0 for record in report['files'].values() for error in record['tinygrad_cpu'].values())
   if report['cpu_parity'] != cpu_parity:
     raise ValueError('QCOM comparison status differs from the verification report')
+  official = report['official_bytes']
+  if official['commit'] != OFFICIAL_COMMIT or official['files'].keys() != OFFICIAL_HASHES.keys():
+    raise ValueError('Unexpected official QCOM reference commit or file set')
+  driving_mock = report['files']['driving_tinygrad.pkl']['official_mock_exact']
+  if driving_mock != {'random': True, 'scene': True}:
+    raise ValueError('Exact official driving comparison is required for both fixtures')
   for name, record in report['files'].items():
-    if f'qcom-reference/{name}.npz' not in files:
+    if any(f'qcom-reference/{name}.{fixture}.npz' not in files for fixture in ('scene', 'random')):
       raise ValueError(f'Missing parked acceptance fixture: {name}')
     if files[f'{MODELS}/{name}']['sha256'] != record['sha256']:
       raise ValueError(f'Compiled model differs from verification report: {name}')
+    reference = official['files'][name]
+    if reference['official_sha256'] != OFFICIAL_HASHES[name] or reference['trial_sha256'] != record['sha256']:
+      raise ValueError(f'Official model comparison is not bound to the expected bytes: {name}')
     if name in QCOM_MODELS and files[f'{MODELS}/{QCOM_MODELS[name]}']['sha256'] != record['onnx_sha256']:
       raise ValueError(f'Model input differs from verification report: {name}')
-  return cpu_parity
+  return cpu_parity, {'bytes': official, 'driving_mock_exact': driving_mock}
 
 
 def write_json(path, data):
@@ -155,7 +166,7 @@ def create(root, receipt):
   inspect_native(root)
   files = entries(root)
   verify_model_inputs(root, files)
-  cpu_parity = verify_compiled_models(root, files)
+  cpu_parity, official_comparison = verify_compiled_models(root, files)
   write_json(root / MANIFEST, {
     'format': 1,
     'source_sha': sha,
@@ -165,6 +176,7 @@ def create(root, receipt):
     'channel': CHANNEL,
     'panda_firmware': inspect_firmware(root, submodules['panda']),
     'qcom_cpu_parity': cpu_parity,
+    'qcom_official_comparison': official_comparison,
     'files': files,
   })
   write_json(receipt, {
@@ -189,12 +201,16 @@ def verify(root, receipt):
     raise ValueError('Source SHA mismatch')
   if manifest['channel'] != CHANNEL or metadata['channel'] != CHANNEL:
     raise ValueError('Trial channel mismatch')
-  if (root / 'RIVPILOT_BUILD').read_text().strip() != manifest['build']:
-    raise ValueError('Build stamp mismatch')
+  run_stamp = f"1.0-trial-{provenance['run_id']}-{provenance['run_attempt']}"
+  if not re.fullmatch(r'1\.0-trial-[1-9][0-9]*-[1-9][0-9]*', run_stamp) or any(
+    stamp != run_stamp for stamp in (manifest['build'], (root / 'RIVPILOT_BUILD').read_text().strip())
+  ):
+    raise ValueError('Receipt run and attempt do not match the build stamp')
   if manifest['files'] != entries(root):
     raise ValueError('Packaged file digest or mode mismatch')
   inspect_native(root)
-  if manifest['qcom_cpu_parity'] != verify_compiled_models(root, manifest['files']):
+  cpu_parity, official_comparison = verify_compiled_models(root, manifest['files'])
+  if manifest['qcom_cpu_parity'] != cpu_parity or manifest['qcom_official_comparison'] != official_comparison:
     raise ValueError('QCOM comparison status does not match manifest')
   if not manifest['qcom_cpu_parity']:
     print('QCOM CPU parity failed. Check the published control and run parked GPU acceptance before onroad use.')

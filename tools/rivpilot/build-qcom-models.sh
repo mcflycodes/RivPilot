@@ -15,11 +15,18 @@ trap cleanup EXIT
 mkdir "$work/mock"
 curl --fail --silent --show-error --location --retry 5 --remove-on-error \
   "https://codeload.github.com/sunnypilot/tinygrad/tar.gz/$mock_commit" -o "$work/mock.tar.gz"
+printf '%s  %s\n' b04304e8b3f8c90e93c658ea4ce18610c95c3c3a91017f870749fcb57c8fad34 "$work/mock.tar.gz" | sha256sum --check
 tar -xzf "$work/mock.tar.gz" -C "$work/mock" --strip-components=1 \
   "tinygrad-$mock_commit/test/mockgpu/qcom" "tinygrad-$mock_commit/test/mockgpu/mockgpu.py"
 cp -a tinygrad_repo "$work/tinygrad"
 cp -a "$work/mock/test/mockgpu/." "$work/tinygrad/test/mockgpu/"
-uv pip install --python /usr/local/venv/bin/python tinymesa==25.2.7.2 onnxruntime==1.24.4
+# The remaining dependencies are already installed from the frozen project lock.
+uv pip install --python /usr/local/venv/bin/python --require-hashes --no-deps --only-binary :all: -r - <<'REQUIREMENTS'
+tinymesa==25.2.7.2 --hash=sha256:778104a1372229778eed33c271249484733837fdfe662b43c228fef2a5ce1fa3
+onnxruntime==1.24.4 --hash=sha256:1a5c5a544b22f90859c88617ecb30e161ee3349fcc73878854f43d77f00558b5
+flatbuffers==26.12.11 --hash=sha256:d66fbef33012bcb895eed8254f91ced8c3d5ef4ed6019ae3fe96195edd53e6b3
+protobuf==7.37.0 --hash=sha256:368db08a4a6eacc7e49aef867bda17fb7c41cf1e96acab55dd199647717a5a9c
+REQUIREMENTS
 
 # The QCOM renderer and runtime stay at the source gitlink. Only register the
 # emulated KGSL interface in the scratch copy used to run the model compiler.
@@ -59,16 +66,13 @@ PYTHON
 scons --minimal --cache-disable -j2 openpilot/selfdrive/modeld/models
 
 # Read-only calibration controls. These bytes never enter the prebuilt tree.
-official=4cbaf87aa42dba546c8b9cc019bf1a6a6733d2e7
 main=3f591df906f6e31812b453d65c4fd6da3e1a4ea0
 path=openpilot/selfdrive/modeld/models/driving_tinygrad.pkl
-curl --fail --silent --show-error --location --retry 5 \
-  "https://raw.githubusercontent.com/commaai/openpilot/$official/$path" -o "$work/official.pkl"
+python3 tools/rivpilot/qcom_pickle_compare.py "$work/official" "${path%/*}" "$work/official-comparison.json"
 curl --fail --silent --show-error --location --retry 5 \
   "https://raw.githubusercontent.com/mcflycodes/RivPilot/$main/$path" -o "$work/main.pkl"
 printf '%s  %s\n' \
-  66ac18c7695d13296254c0c5ae95cd0ed6b1e89519a24c6a95f9d01b1c3607c5 "$work/official.pkl" \
   6345693ac91e1234e938b0527ba8c65e64a24dd47bf98528b962de95437020ab "$work/main.pkl" | sha256sum --check
 
 QCOM_MOCK_COMMIT="$mock_commit" DEV="MOCK+QCOM;$cpu" HCQ_RUNTIME_DEV="$cpu" IMAGE=1 FLOAT16=1 NOLOCALS=1 JIT_BATCH_SIZE=0 OPENPILOT_HACKS=1 \
-  PYTHONPATH="$work/tinygrad:$PYTHONPATH" python3 tools/rivpilot/check-qcom-models.py "$work/official.pkl" "$work/main.pkl"
+  PYTHONPATH="$work/tinygrad:$PYTHONPATH" python3 tools/rivpilot/check-qcom-models.py "$work/official" "$work/main.pkl" "$work/official-comparison.json"

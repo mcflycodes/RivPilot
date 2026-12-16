@@ -84,3 +84,7 @@ jobs:
         python -m unittest -v openpilot.selfdrive.car.tests.test_rivian_ext openpilot.selfdrive.pandad.tests.test_pandad_internal \
           openpilot.selfdrive.selfdrived.tests.test_mads_ext openpilot.selfdrive.ui.tests.test_steering_only_status
         python -m unittest -v openpilot.selfdrive.controls.tests.test_rivian_speed openpilot.selfdrive.ui.tests.test_rivian_settings
+    - name: Trial model verification and parked acceptance
+      run: |
+        source .venv/bin/activate
+        python -m unittest -v tools.rivpilot.tests.test_qcom_pickle_compare tools.rivpilot.tests.test_check_models_offroad
