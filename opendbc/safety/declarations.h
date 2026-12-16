@@ -359,6 +359,14 @@ typedef struct {
   // MADS, see sunnypilot/mads.h
   ButtonState mads_button_press;
   MADSState m_mads_state;
+  bool rivian_stalk_up_prev;
+  bool rivian_stalk_suppressed;
+  bool rivian_in_drive;
+  bool rivian_stalk_request_seen[8];
+  uint32_t rivian_stalk_request_ts[8];
+  uint32_t rivian_angle_credit;
+  uint32_t rivian_angle_ts_last;
+
   bool controls_allowed_lateral;
   bool heartbeat_engaged_mads;                 // MADS enabled, passed in heartbeat USB command
   uint32_t heartbeat_engaged_mads_mismatches;  // count of mismatches between heartbeat_engaged_mads and controls_allowed_lateral

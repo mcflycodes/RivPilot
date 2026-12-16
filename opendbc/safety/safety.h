@@ -182,6 +182,9 @@ static bool rx_msg_safety_check(const CANPacket_t *msg,
   bool valid = is_msg_valid(index);
   if (!valid) {
     exit_controls();
+    if (safety_setup.current_safety_mode == SAFETY_RIVIAN) {
+      rivian_forget_requests();
+    }
   }
   return valid;
 }
@@ -296,6 +299,9 @@ static void tick_copy(void) {
     }
   }
 
+  if (rx_checks_invalid && (safety_setup.current_safety_mode == SAFETY_RIVIAN)) {
+    rivian_forget_requests();
+  }
   safety.safety_rx_checks_invalid = rx_checks_invalid;
 }
 
@@ -578,6 +584,9 @@ static void speed_mismatch_check(const float speed_2) {
   const int speed_delta = ROUND(speed_2 * VEHICLE_SPEED_FACTOR) - safety.vehicle_speed.values[0];
   if (safety_max_limit_check(speed_delta, MAX_SPEED_DELTA, -MAX_SPEED_DELTA)) {
     exit_controls();
+    if (safety_setup.current_safety_mode == SAFETY_RIVIAN) {
+      rivian_forget_requests();
+    }
   }
 }
 

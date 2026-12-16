@@ -19,6 +19,8 @@ class CarController(CarControllerBase, MadsCarController):
     self.cancel_frames = 0
 
   def update(self, CC, CC_SP, CS, now_nanos):
+    if self.CP.dashcamOnly or self.CP.flags & RivianFlags.ANGLE_HARNESS:
+      return CC.actuators.as_builder(), []
     MadsCarController.update_mads(self, CC, CC_SP, CS)
     actuators = CC.actuators
     can_sends = []

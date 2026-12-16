@@ -322,6 +322,32 @@ uint16_t get_current_safety_param_sp(void){
   return safety_setup.current_safety_param_sp;
 }
 
+void set_rivian_stalk_up_prev(bool c){
+  SAFETY_SET(rivian_stalk_up_prev, c);
+}
+
+int get_desired_angle_last(void){
+  return safety.desired_angle_last;
+}
+
+bool get_rivian_stalk_request_seen(int request){
+  return safety.rivian_stalk_request_seen[request];
+}
+
+uint32_t get_rivian_angle_credit(void){
+  return safety.rivian_angle_credit;
+}
+
+void set_rivian_angle_credit(uint32_t credit, uint32_t ts){
+  SAFETY_SET(rivian_angle_credit, credit);
+  SAFETY_SET(rivian_angle_ts_last, ts);
+}
+
+void set_rt_angle_window(uint32_t ts){
+  SAFETY_SET(rt_angle_msgs, 0U);
+  SAFETY_SET(ts_angle_check_last, ts);
+}
+
 void set_mads_button_press(int c){
   SAFETY_SET(mads_button_press, c);
 }

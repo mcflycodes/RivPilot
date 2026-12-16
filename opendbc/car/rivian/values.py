@@ -41,10 +41,12 @@ class RivianPlatformConfig(PlatformConfig):
 
 class RivianFlags(IntFlag):
   GEN2 = 1
+  ANGLE_HARNESS = 2
 
 
 class RivianSafetyFlags(IntFlag):
   LONG_CONTROL = 1
+  ANGLE_CONTROL = 4
 
 
 class CAR(Platforms):

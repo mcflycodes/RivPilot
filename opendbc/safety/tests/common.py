@@ -296,6 +296,7 @@ class TorqueSteeringSafetyTestBase(SafetyTestBase, abc.ABC):
   def test_steer_safety_check(self):
     for speed in self._torque_speed_range:
       self._reset_speed_measurement(speed)
+      self.safety.set_controls_allowed_lateral(False)
       max_torque = self._get_max_torque(speed)
       for enabled in [0, 1]:
         for t in range(int(-max_torque * 1.5), int(max_torque * 1.5)):
@@ -792,6 +793,7 @@ class AngleSteeringSafetyTest(VehicleSpeedSafetyTest):
       for steer_control_enabled in (True, False):
         for angle_meas in range(-90, 91, 10):
           self._reset_angle_measurement(angle_meas)
+          self.safety.set_controls_allowed_lateral(False)
 
           for angle_cmd in range(-90, 91, 10):
             self._set_prev_desired_angle(angle_cmd)
@@ -1135,6 +1137,8 @@ class SafetyTest(SafetyTestBase):
             if {attr, current_test}.issubset({'TestGmCameraSafety', 'TestGmCameraLongitudinalSafety', 'TestGmAscmSafety',
                                               'TestGmCameraEVSafety', 'TestGmCameraLongitudinalEVSafety', 'TestGmAscmEVSafety',
                                               'TestGmCameraNonACCSafety', 'TestGmCameraEVNonACCSafety'}):
+              continue
+            if attr.startswith('TestRivian') and current_test.startswith('TestRivian'):
               continue
             if attr.startswith('TestFord') and current_test.startswith('TestFord'):
               continue

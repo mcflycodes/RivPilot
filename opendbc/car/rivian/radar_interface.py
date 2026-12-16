@@ -4,6 +4,7 @@ from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.interfaces import RadarInterfaceBase
 from opendbc.car.rivian.values import DBC
+from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
 
 RADAR_START_ADDR = 0x500
 RADAR_MSG_COUNT = 32
@@ -19,6 +20,28 @@ class RadarInterface(RadarInterfaceBase):
     super().__init__(CP, CP_SP)
     self.rcp = None if CP.radarUnavailable else get_radar_can_parser(CP)
     self.trigger_msg = RADAR_START_ADDR + RADAR_MSG_COUNT - 1
+
+    self.expect_tracks = bool(CP_SP.flags & RivianFlagsSP.LONGITUDINAL_HARNESS_UPGRADE)
+    self.last_frame_ns = None
+
+  def update(self, can_strings):
+    ret = super().update(can_strings)
+    if self.expect_tracks:
+      if self.rcp is None:
+        if ret is not None:
+          ret.errors.radarFault = True
+      else:
+        # A missing last track also removes the trigger for the normal can_valid check.
+        now = self.rcp._last_update_nanos
+        if ret is not None or self.last_frame_ns is None:
+          self.last_frame_ns = now
+        elif now - self.last_frame_ns >= 500_000_000:
+          self.pts.clear()
+          self.updated_messages.clear()
+          ret = structs.RadarData()
+          ret.errors.radarFault = True
+          self.last_frame_ns = now
+    return ret
 
   def _update(self, rcp, updated_messages):
     ret = structs.RadarData()
