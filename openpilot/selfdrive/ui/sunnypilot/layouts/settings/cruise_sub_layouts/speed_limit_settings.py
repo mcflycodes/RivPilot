@@ -9,6 +9,7 @@ from enum import IntEnum
 
 import raylib_nb as rl
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.cruise_sub_layouts.speed_limit_policy import SpeedLimitPolicyLayout
+from openpilot.selfdrive.ui.sunnypilot import rivian_camera
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode as SpeedLimitMode
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import OffsetType as SpeedLimitOffsetType
@@ -94,7 +95,14 @@ class SpeedLimitSettingsLayout(Widget):
       self._speed_limit_offset_type,
       self._speed_limit_value_offset
     ]
-    return items
+    self._generic_items = items
+    self._camera_items = [
+      simple_button_item_sp(lambda: tr("Camera limit") + " · " + rivian_camera.label(False),
+                            callback=lambda: rivian_camera.cycle(False), enabled=ui_state.is_offroad, button_width=1000),
+      simple_button_item_sp(lambda: tr("Limit offset") + " · " + rivian_camera.label(True),
+                            callback=lambda: rivian_camera.cycle(True), enabled=ui_state.is_offroad, button_width=1000),
+    ]
+    return items + self._camera_items
 
   def _set_current_panel(self, panel: PanelType):
     self._current_panel = panel
@@ -122,6 +130,15 @@ class SpeedLimitSettingsLayout(Widget):
 
   def _update_state(self):
     super()._update_state()
+
+    camera = rivian_camera.is_rivian()
+    for item in self._generic_items:
+      item.set_visible(not camera)
+    for item in self._camera_items:
+      item.set_visible(camera)
+    if camera:
+      self._current_panel = PanelType.SETTINGS
+      return
 
     speed_limit_mode_param = ui_state.params.get("SpeedLimitMode", return_default=True)
     if ui_state.CP is not None and ui_state.CP_SP is not None:
