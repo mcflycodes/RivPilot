@@ -26,6 +26,7 @@ from openpilot.system.ui.widgets import Widget
 MAX_LOGO_BYTES = 5 * 1024 * 1024
 MAX_LOGO_DIMENSION = 4096
 MAX_LOGO_PIXELS = 4_000_000
+LOGO_BOX_FRACTION = 1.0 / 3.0
 
 
 class ScreenSaverSP(Widget):
@@ -91,8 +92,7 @@ class ScreenSaverSP(Widget):
       if bounds is None:
         return None
       logo = logo.crop(bounds)
-      fraction = 0.4 if self._is_mici else 1.0 / 3.0
-      logo.thumbnail((int(self.rect.width * fraction), int(self.rect.height * fraction)), Image.Resampling.LANCZOS)
+      logo.thumbnail((int(self.rect.width * LOGO_BOX_FRACTION), int(self.rect.height * LOGO_BOX_FRACTION)), Image.Resampling.LANCZOS)
 
       # Keep the pixel buffer alive through upload and use the same raylib binding as the window.
       pixels = np.array(logo, dtype=np.uint8)
