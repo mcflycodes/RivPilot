@@ -92,6 +92,7 @@ class Truck:
     self.bsm_right = 0
     self.send_bsm = True
     self.send_buttons = True
+    self.send_tracks = angle and long_kit and radar
     # the EPAS follows an angle request the way the real one does: at once in this model
     self.epas_follows = True
 
@@ -130,6 +131,8 @@ class Truck:
       self._msg("pt", "ACM_AebRequest", 2, {}),
       self._msg("pt", "ACM_lkaHbaCmd", 2, {}),
     ]
+    if self.send_tracks and self.frame % 5 == 0:
+      msgs.extend((addr, bytes(8), 1) for addr in range(0x500, 0x520))
     if Bus.alt in self.CI.can_parsers:
       if self.send_buttons:
         msgs.append(self._msg("alt", "WheelButtons_Fwd", 1, {"RightButton_RightClick": 2 if self.increase else 0,

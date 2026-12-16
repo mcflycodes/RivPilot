@@ -4,8 +4,10 @@ import unittest
 from opendbc.car import structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.rivian.harness_carstate import BSM_TIMEOUT_NS, MAX_SET_SPEED, MIN_SET_SPEED, WHEEL_BUTTONS_TIMEOUT_NS
+from opendbc.car.rivian.carstate import CarState
 from opendbc.car.rivian.interface import CarInterface
-from opendbc.car.rivian.tests.harness_sim import DT_NS, R1S_VIN, R1T_VIN, Truck, fingerprint
+from opendbc.car.rivian.radar_interface import RadarInterface
+from opendbc.car.rivian.tests.harness_sim import DT_NS, R1S_VIN, R1T_VIN, Truck, fingerprint, get_params
 from opendbc.car.rivian.values import CAR, RivianFlags
 from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
 
@@ -42,8 +44,8 @@ class TestHarnessDetection(unittest.TestCase):
     cp = CarInterface.get_params(CAR.RIVIAN_R1, fp, [], True, False, False)
     sp = CarInterface.get_params_sp(cp, CAR.RIVIAN_R1, fp, [], True, False, False)
     self.assertTrue(sp.flags & RivianFlagsSP.LONGITUDINAL_HARNESS_UPGRADE)
-    self.assertTrue(cp.radarUnavailable)
-    self.assertFalse(cp.openpilotLongitudinalControl)
+    self.assertFalse(cp.radarUnavailable)
+    self.assertTrue(cp.openpilotLongitudinalControl)
 
   def test_cold_start(self):
     for angle in (True, False):
@@ -69,26 +71,54 @@ class TestHarnessDetection(unittest.TestCase):
     truck.step(lat_active=True)
     self.assertFalse(truck.sent)
 
+  def test_gen2_kit(self):
+    for alpha in (True, False):
+      cp, sp = get_params(False, True, alpha, gen2=True)
+      self.assertTrue(sp.flags & RivianFlagsSP.LONGITUDINAL_HARNESS_UPGRADE)
+      self.assertFalse(cp.radarUnavailable)
+      self.assertTrue(cp.alphaLongitudinalAvailable)
+      self.assertEqual(cp.openpilotLongitudinalControl, alpha)
+      self.assertEqual(cp.safetyConfigs[0].safetyParam, int(alpha))
+
   def test_missing_radar(self):
     for angle in (False, True):
       truck = Truck(angle, True, True, radar=False)
       truck.step()
-      self.assertTrue(truck.CP.radarUnavailable)
-      self.assertTrue(truck.car_state.accFaulted)
-      if angle:
-        self.assertFalse(truck.CP.openpilotLongitudinalControl)
+      self.assertFalse(truck.CP.radarUnavailable)
+      self.assertFalse(truck.car_state.accFaulted)
+      self.assertTrue(truck.CP.openpilotLongitudinalControl)
+      radar = RadarInterface(truck.CP, truck.CP_SP)
+      for frame in range(0, 101, 5):
+        result = radar.update([(frame * DT_NS, [])])
+        if frame >= 50 or angle:
+          self.assertTrue(result.errors.radarUnavailableTemporary)
+        else:
+          self.assertIsNone(result)
+      tracks = [(addr, bytes(8), 1) for addr in range(0x500, 0x520)]
+      for missing in (0, -1):
+        result = radar.update([(110 * DT_NS, tracks)])
+        self.assertFalse(any(result.errors.to_dict().values()))
+        tracks[missing] = (tracks[missing][0], bytes(1), 1)
+        result = radar.update([(160 * DT_NS, tracks)])
+        self.assertTrue(result.errors.radarUnavailableTemporary)
+        tracks[missing] = (tracks[missing][0], bytes(8), 1)
+        result = radar.update([(165 * DT_NS, tracks)])
+        self.assertFalse(any(result.errors.to_dict().values()))
 
-  def test_radar_fault_on_missing_trigger(self):
-    for tracks in (False, True):
-      for kit in (False, True):
-        truck = Truck(True, kit, True, radar=tracks)
-        radar = CarInterface.RadarInterface(truck.CP, truck.CP_SP)
-        self.assertEqual(radar.rcp is not None, tracks and kit)
-        result = None
-        for frame in range(55):
-          result = radar.update([(frame * DT_NS, [])]) or result
-        assert result is not None
-        self.assertEqual(result.errors.radarFault, kit)
+  def test_stalk_hold_gap(self):
+    for angle in (False, True):
+      truck = Truck(angle, True, True)
+      truck.run(10)
+      truck.stalk = 4
+      truck.step()
+      original = truck.bus_frames
+      truck.bus_frames = lambda original=original: [m for m in original() if m[0] != 0x162]
+      truck.run(4)
+      self.assertEqual(truck.CS.stalk_down_counter, 5)
+      assert isinstance(truck.CI.CS, CarState)
+      self.assertFalse(truck.CI.CS.vdm_adas_status)
+      truck.step()
+      self.assertEqual(truck.CS.stalk_down_counter, 0)
 
   def test_refused_torque_without_acc(self):
     truck = Truck()
@@ -378,6 +408,15 @@ class TestSetSpeed(unittest.TestCase):
     self._click("decrease", frames=70)
     self._hold_down()
     self.assertAlmostEqual(self._set_speed_mph(), 60, delta=0.01)
+
+  def test_resume_with_a_missing_frame(self):
+    self.truck.CS.resume_enabled = True
+    self._drive_then_cancel()
+    original = self.truck.bus_frames
+    gap = self.truck.frame + 30
+    self.truck.bus_frames = lambda original=original: [m for m in original() if m[0] != 0x162 or self.truck.frame != gap]
+    self._hold_down()
+    self.assertAlmostEqual(self._set_speed_mph(), 65, delta=0.01)
 
   def test_stop_and_go_resume(self):
     self.truck.CS.resume_enabled = True
