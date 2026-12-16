@@ -37,6 +37,7 @@ class ModularAssistiveDrivingSystem:
     self.active = False
     self.available = False
     self.lateral_mismatch_counter = 0
+    self.resume_confirmed = False
     self.allow_always = False
     self.no_main_cruise = False
     self.selfdrive = selfdrive
@@ -133,8 +134,11 @@ class ModularAssistiveDrivingSystem:
     missing = (not sm.valid["pandaStates"] or sm.frame - sm.recv_frame["pandaStates"] > 25 or
                len(pandas) != 1 or pandas[0].safetyModel != SafetyModel.rivian)
     lost = any(be.type == ButtonType.lkas and not be.pressed for be in CS.buttonEvents)
-    # Pause intentionally drops permission. Count distinct publications, never cached states.
-    if not (self.active or self.selfdrive.enabled) or missing:
+    # A pause can outlive the heartbeat that granted it. Wait for a new Panda
+    # publication on release before sending any more steering requests.
+    resuming = self.state_machine.state == State.paused and not (CS.brakePressed or CS.regenBraking)
+    self.resume_confirmed = not missing and sm.updated["pandaStates"] and pandas[0].controlsAllowedLateral
+    if not (self.active or self.selfdrive.enabled or resuming) or missing:
       self.lateral_mismatch_counter = 0
     elif sm.updated["pandaStates"]:
       self.lateral_mismatch_counter = 0 if pandas[0].controlsAllowedLateral else self.lateral_mismatch_counter + 1
@@ -243,7 +247,7 @@ class ModularAssistiveDrivingSystem:
         self.events_sp.remove(EventNameSP.lkasEnable)
 
     if self.should_silent_lkas_enable(CS):
-      if self.state_machine.state == State.paused:
+      if self.state_machine.state == State.paused and (not self.rivian_angle or self.resume_confirmed):
         self.events_sp.add(EventNameSP.silentLkasEnable)
 
     if self.lateral_mismatch_counter >= 200:

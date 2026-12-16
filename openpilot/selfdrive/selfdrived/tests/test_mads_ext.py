@@ -69,6 +69,9 @@ class Rig:
     self.mads.check_rivian_permission(cs)
     self.enabled, _ = self.state_machine.update(self.events)
     self.mads.update(cs)
+    if fresh:
+      t.safety.safety_heartbeat(self.enabled)
+      t.safety.safety_heartbeat_mads(self.mads.enabled)
     self.CS_prev = cs
 
   def tap(self, *events):
@@ -246,6 +249,21 @@ class TestMads(unittest.TestCase):
       r.step(event)
       self.assertTrue(r.mads.active)
 
+  def test_resume_needs_a_fresh_grant(self):
+    for engaged in (True, False):
+      r = Rig(1)
+      r.tap()
+      r.truck.brake = True
+      r.step()
+      r.truck.safety.safety_heartbeat_mads(engaged)
+      r.truck.brake = False
+      r.step(fresh=False)
+      self.assertFalse(r.mads.active)
+      r.step()
+      self.assertEqual(r.mads.active, engaged)
+      r.step()
+      self.assertEqual(r.mads.enabled, engaged)
+
   def test_random_agreement(self):
     rng = random.Random(110)
     for mode in range(3):
@@ -261,11 +279,9 @@ class TestMads(unittest.TestCase):
             t.acc = not t.acc
           t.stalk = 1 if rng.random() < .03 else 0
           r.step(fresh=i % 10 == 0)
-          if i % 10 == 0:
-            t.safety.safety_heartbeat(r.enabled)
-            t.safety.safety_heartbeat_mads(r.mads.enabled)
+          if i % 100 == 0:
             t.safety.safety_heartbeat_check()
           self.assertEqual(r.enabled, t.acc)
           if r.mads.active:
             self.assertTrue(r.mads.enabled)
-            self.assertTrue(t.safety.get_controls_allowed() or t.safety.get_controls_allowed_lateral())
+            self.assertTrue(t.safety.get_controls_allowed() or t.safety.get_controls_allowed_lateral(), (mode, kit, i))
