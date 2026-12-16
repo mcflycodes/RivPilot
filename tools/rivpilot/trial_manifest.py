@@ -114,6 +114,8 @@ def verify_compiled_models(root, files):
   if report['cpu_parity'] != cpu_parity:
     raise ValueError('QCOM comparison status differs from the verification report')
   for name, record in report['files'].items():
+    if f'qcom-reference/{name}.npz' not in files:
+      raise ValueError(f'Missing parked acceptance fixture: {name}')
     if files[f'{MODELS}/{name}']['sha256'] != record['sha256']:
       raise ValueError(f'Compiled model differs from verification report: {name}')
     if name in QCOM_MODELS and files[f'{MODELS}/{QCOM_MODELS[name]}']['sha256'] != record['onnx_sha256']:

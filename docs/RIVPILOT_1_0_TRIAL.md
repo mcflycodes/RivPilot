@@ -45,11 +45,85 @@ A real comma four must still
 validate GPU execution against the installed KGSL driver, live camera buffers,
 timing and thermals, and onroad behavior.
 
-Comma's [published 1.0 comma four tree](https://github.com/commaai/openpilot/tree/4cbaf87aa42dba546c8b9cc019bf1a6a6733d2e7/openpilot/selfdrive/modeld/models)
-also ships six QCOM pickles. Its [release build script](https://github.com/commaai/openpilot/blob/8773a6b3f7a92479638e2e97829a10d067f61e27/tools/release/build_release.sh)
-compiles them on the device release builder, removes the source ONNX files,
-and sets the `prebuilt` marker. That published build uses the same tinygrad
-gitlink but a different driving ONNX blob from RivPilot's 1.0 baseline.
+### Official 1.0 comparison
+
+`release-mici` and `release-mici-staging` both resolved to the
+[published comma four tree](https://github.com/commaai/openpilot/tree/4cbaf87aa42dba546c8b9cc019bf1a6a6733d2e7/openpilot/selfdrive/modeld/models)
+at `4cbaf87aa42dba546c8b9cc019bf1a6a6733d2e7`. It declares
+[`8773a6b3f7a92479638e2e97829a10d067f61e27`](https://github.com/commaai/openpilot/tree/8773a6b3f7a92479638e2e97829a10d067f61e27)
+as `git_src_commit` and uses tinygrad `9ae5c0bd3d41b172e156ad3298b7be17d9321afe`.
+The checked `nightly`, `nightly-dev`, and `nightly-chestnut` tips
+declared 0.11.3.
+
+| Official compiled QCOM file | SHA-256 |
+| --- | --- |
+| `driving_tinygrad.pkl` | `66ac18c7695d13296254c0c5ae95cd0ed6b1e89519a24c6a95f9d01b1c3607c5` |
+| `dmonitoring_model_tinygrad.pkl` | `4a8748d311c92b0babd2138aed65adbe360f4cfb93909067a5cc4117fa334659` |
+| `driving_warp_1344x760_tinygrad.pkl` | `fa76e675c09b9792b80e3f240e825bbe95484f9fc2f9aac09f6e9b0d82ae5799` |
+| `driving_warp_1928x1208_tinygrad.pkl` | `804d13bae87a698a53e5b612f8e65929ed97dfe5a7bc3e956daf61a9b740db50` |
+| `dm_warp_1344x760_tinygrad.pkl` | `b279f696cd2c034a00fb8c6879034d1bdd8dfc1568c4f405a8d990084d3a40e4` |
+| `dm_warp_1928x1208_tinygrad.pkl` | `162720aaa931a941b0eb5dc98801de68f9cfbf79586bbba20a1b25ac951b797b` |
+
+The source tinygrad gitlink, SConscript, model loaders, camera geometry,
+NV12 dimensions and AGNOS 20.8 manifest match. The monitoring ONNX
+matches byte for byte. The driving ONNX has the same graph, all 351
+initializers and model metadata. RivPilot's
+`586696c9557db8523c1bf47d21e6dcb6bfd7a6076eab39e550dbaa21cf80840c`
+adds an empty top-level `doc_string` to comma's
+`962396e7909556af6a9c7bfb7ad6db01a8d2c8da0760379eb71efda004cb3548`.
+Both target QCOM with the same stock feature flags. The
+[official release script](https://github.com/commaai/openpilot/blob/8773a6b3f7a92479638e2e97829a10d067f61e27/tools/release/build_release.sh)
+builds on real hardware and removes the source ONNX, while this trial
+selects the mock interface and explicit Cortex-A75 host code.
+
+The comparison uses only the pinned official driving pickle and the
+public Build 11 bundled Crumbly Cheddar pickle as controls. The original
+November Cheddar selected through the model manager is a separate asset
+and falls outside these pinned sources. The workflow checks both control
+hashes before deserializing them in a read-only build without repository
+credentials or secrets in the model container. The controls stay in the
+temporary build tree. The trial artifact packages the RivPilot model
+outputs.
+
+For the first approved truck install, prefer compiling the stock targets
+on the parked device over treating the mock as a release compiler. The
+real KGSL path matches comma's release builder and avoids relying on
+unresolved emulator parity. Budget the extra time and heat for this
+one-off build and run the parked acceptance check. Fixing the mock is
+worthwhile for repeated CI releases once it can reproduce the official
+control across representative inputs. A later change to the ONNX, tinygrad,
+model loader, flags or camera geometry requires rebuilding the affected
+pickles and refreshing the reference and provenance checks. Official
+pickles are candidates for reuse only after reviewing exact input
+compatibility and pinning their hashes to an official commit.
+
+### Parked acceptance
+
+Before any onroad start, keep the truck parked with ignition off. With
+the device on AGNOS 20.8 and the installed tree's manager reporting
+offroad, run from an SSH shell in the normal device Python environment.
+
+```sh
+cd /data/openpilot
+/usr/local/venv/bin/python tools/rivpilot/check-models-offroad.py \
+  --manifest-sha256 SHA_FROM_VERIFIED_TRIAL_RECEIPT
+```
+
+Use the digest from the independently verified artifact receipt. The
+script checks the six model and reference hashes before loading any
+pickle, requires the real KGSL interface, and aborts if offroad state
+changes. It runs fixed inputs against the archived tinygrad CPU outputs
+with `rtol=0.06` and `atol=0.08` for floats, exact integer model outputs,
+and at most one pixel level for warps. It warms each stage three times,
+takes 40 synchronized samples, and checks the sum of the stage p95s
+for each camera against the 50 ms frame budget. Exit 0 means all
+comparisons and timing checks passed. Exit 1 means a check failed. This
+does not exercise live camera IPC, thermal behavior under sustained
+load, or onroad behavior.
+
+If the pickles are rebuilt on the device, their hashes and the trial
+manifest no longer describe those bytes. Revalidate and produce a
+matching trusted manifest before running the check against that tree.
 
 ## AGNOS 20.8 and rollback
 
@@ -86,6 +160,21 @@ actual download can be smaller.
   guarantee a zero-download rollback. Plan to roll back both the tree and the
   OS. Running Build 11 userspace on 20.8 with the version check bypassed
   remains unverified.
+
+The upgrade writes the inactive slot, so the slot that was running
+20.6 ordinarily still contains 20.6 after switching to 20.8. That slot
+can be reused without a download only if it has not been overwritten and
+passes Build 11's verification. A 20.6 slot previously activated by
+`agnos.py` can have cleared markers even with intact partition data.
+Build 11 then downloads the partitions whose verification fails.
+
+Both versions call `Params.clearAll` when manager starts. That routine
+removes keys absent from the version's registry, along with keys flagged
+for clearing. Back up the contents behind `/data/params/d` with the
+pre-switch tree before starting 1.0. Restore the matching backup while
+manager is stopped during rollback, before launching Build 11. See the
+[1.0 manager](../openpilot/system/manager/manager.py) and
+[Build 11 clearAll implementation](https://github.com/mcflycodes/RivPilot/blob/3f591df906f6e31812b453d65c4fd6da3e1a4ea0/openpilot/common/params.cc).
 
 Promotion needs an approved 1.0 channel such as `rivpilot-1.0-staging`,
 an immutable install tree, exact-source CI and receipt verification, and
