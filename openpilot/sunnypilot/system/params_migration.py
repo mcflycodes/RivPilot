@@ -5,6 +5,9 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 import json
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.car.sync_sunnylink_params import CAR_LIST_JSON_OUT
@@ -40,11 +43,11 @@ def _resolve_brand(_params) -> str:
 
 def _migrate_car_platform_bundle(_params):
   bundle = _params.get("CarPlatformBundle")
-  if bundle is None:
+  if not isinstance(bundle, dict):
     return
 
   old_platform = bundle.get("platform")
-  if not old_platform:
+  if not isinstance(old_platform, str) or not old_platform:
     return
 
   from opendbc.car.fingerprints import MIGRATION  # lazy: avoids heavy import at module level
@@ -156,5 +159,109 @@ def run_migration(_params):
 
   # seed the chestnut model slot from the pre-split single slot
   _migrate_model_bundle_slots(_params)
+  if _resolve_brand(_params) == "rivian":
+    _validate_rivian_models(_params)
 
   _migrate_torque_control_tune(_params)
+
+
+# Explicit allowlist. Never copy the params directory, identity, credentials or navigation data.
+_LEGACY_SETTINGS = """
+CurveSpeedControl JetlinkChargePhone JetlinkLink JetlinkProgress JetlinkSpec
+LaneCenteringDeadband LaneCenteringDisplay LaneCenteringE2EAuthority LaneCenteringEnabled LaneCenteringGain
+LaneCenteringOffset LaneCenteringSingleLine LaneCenteringSingleLineEdgeDist LaneCenteringSingleLineLaneDist
+LegacySpeedControl MadsMinEngageSpeed Offroad_ControlMapUnknown Offroad_JetlinkUnavailable OpviewEnabled
+RivPilotCombinedSpeed RivPilotDefaultsVersion RivPilotSetSpeedCeiling RivPilotSpeedRecovery RivianAggressiveTune
+RivianAngleSaturated RivianAngleSteerMinSpeed RivianAngleSteerPhase RivianEnableAngleSteering RivianEnhancedMads
+RivianForceTorqueSteer RivianForceTorqueSteerReq RivianOfftrackCompensationEnabled RivianOfftrackCompensationGain
+SPFollowingTimeOffset SPStopDistance SPStopDistancePersonality ScreenSaverCustomText ScreenSaverLogo ScreenSaverText
+SpeedLimitAssistLossChime SpeedLimitSignConfirmedRaise SpeedLimitMode SpeedLimitOffsetType SpeedLimitValueOffset
+RivPilotPersonalitySpeedOffset SpeedLimitPolicy SmartCruiseControlMap SmartCruiseControlVision
+Mads MadsSteeringMode MadsMainCruiseAllowed MadsUnifiedEngagementMode SunnylinkEnabled RivianResumeEnabled
+TorqueControlTune OnroadScreenOffBrightness OnroadScreenOffTimer LongitudinalPersonality
+ModelManager_ActiveBundle ModelManager_ActiveBundleChestnut ModelManager_ActiveBundleUSBGPU
+""".split()
+
+
+def _original_settings(active: Path) -> dict[str, bytes]:
+  # Publish a complete snapshot before any write. Replay from it if power failed before the marker.
+  backup = active.with_suffix(".rivpilot-v1.json")
+  if not backup.exists():
+    values = {key: path.read_bytes().hex() for key in _LEGACY_SETTINGS
+              if (path := active / key).is_file() and not path.is_symlink()}
+    with NamedTemporaryFile(dir=active.parent, mode="w") as tmp:
+      json.dump(values, tmp)
+      tmp.flush()
+      os.fsync(tmp.fileno())
+      os.link(tmp.name, backup)
+    fd = os.open(active.parent, os.O_DIRECTORY)
+    try:
+      os.fsync(fd)
+    finally:
+      os.close(fd)
+  return {key: bytes.fromhex(value) for key, value in json.loads(backup.read_bytes()).items()}
+
+
+def migrate_rivpilot(params):
+  """Run before clear_all deletes unknown keys. Leave cleanup itself to Params."""
+  if params.get_bool("RivPilotSettingsMigrated"):
+    return
+  active = Path(params.get_param_path())
+  brand = _resolve_brand(params)
+  if brand != "rivian":
+    # Missing fingerprint: preserve legacy settings before cleanup, defer vehicle-specific writes.
+    if not brand and any((active / key).exists() for key in ("RivPilotDefaultsVersion", "RivianEnhancedMads", "JetlinkLink")):
+      _original_settings(active)
+    return
+
+  old = _original_settings(active)
+
+  def number(key, valid, default):
+    try:
+      value = int(old[key])
+    except (KeyError, ValueError):
+      return default
+    return value if value in valid and str(value).encode() == old[key] else default
+
+  percentage = old.get("SpeedLimitOffsetType") == b"2"
+  settings = {
+    "SpeedLimitMode": number("SpeedLimitMode", (0, 1, 3), 1),
+    "SpeedLimitOffsetType": 2,
+    "SpeedLimitValueOffset": number("SpeedLimitValueOffset", range(-30, 31), 0) if percentage else 0,
+    "RivPilotPersonalitySpeedOffset": percentage and old.get("RivPilotPersonalitySpeedOffset") == b"1",
+    "SpeedLimitPolicy": 0,
+    "SmartCruiseControlMap": False,
+    "SmartCruiseControlVision": False,
+    "MadsSteeringMode": number("MadsSteeringMode", range(3), 0),
+    "LongitudinalPersonality": number("LongitudinalPersonality", range(3), 1),
+  }
+  for key in ("Mads", "MadsMainCruiseAllowed", "MadsUnifiedEngagementMode", "SunnylinkEnabled", "RivianResumeEnabled"):
+    if key in old and old[key] not in (b"0", b"1"):
+      settings[key] = params.get_default_value(key)
+  for key, value in settings.items():
+    params.put(key, value, block=True)
+    if params.get(key) != value:
+      raise OSError(f"Could not persist {key}")
+  params.put_bool("RivPilotSettingsMigrated", True, block=True)
+  if not params.get_bool("RivPilotSettingsMigrated"):
+    raise OSError("Could not persist migration marker")
+
+
+def _validate_rivian_models(params):
+  # Manager can launch modeld before the offroad catalog refresh. Check local files first.
+  from openpilot.sunnypilot.models.fetcher import get_cached_bundles
+  from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, _bundle_needs_reset, get_selected_bundle
+
+  for source, key in ACTIVE_BUNDLE_KEYS.items():
+    if params.get(key) is None:
+      continue
+    bundle = get_selected_bundle(params, source)
+    try:
+      if (bundle is not None and bundle.runner == "tinygrad" and bundle.models and
+          all(Path(m.artifact.fileName).name == m.artifact.fileName and m.artifact.fileName and
+              m.artifact.downloadUri.sha256 for m in bundle.models) and
+          not _bundle_needs_reset(bundle, get_cached_bundles(params, source) or None)):
+        continue
+    except (OSError, ValueError):
+      pass
+    params.remove(key)

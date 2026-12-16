@@ -25,3 +25,20 @@ The HUD reads fresh planner messages only. It hides the sign if the plan is stal
 ## Existing settings
 
 SpeedLimitMode retains Off (0), Information (1) and Assist (3). Warning (2) displays information only. SpeedLimitOffsetType percentage (2), SpeedLimitValueOffset and RivPilotPersonalitySpeedOffset carry over. Restored Off and fixed-unit offsets give zero. Selecting Assist with the stock Off offset and profile preference enabled selects Profile. Select 0% to explicitly keep zero. SpeedLimitPolicy, SpeedLimitSignConfirmedRaise, SpeedLimitAssistLossChime and RivPilotSetSpeedCeiling have no effect.
+
+## Updating from earlier RivPilot or AdventurePilot builds
+
+Off, Information and Assist carry over. Warning becomes Information. Percentage and profile
+offsets carry over. Other offsets become 0%. Assist only caps speed with openpilot longitudinal
+control. Map limits, Smart Cruise curves, combined speed and recovery settings no longer apply.
+
+MADS keeps your on/off choice. Angle trucks keep brake and unified engagement choices.
+Rivian has no separate cruise main button. Torque trucks use unified engagement and disengage
+steering on brake. Harness detection replaces angle and force-torque switches. Custom following,
+stop distance, lane centering, aggressive and offtrack tuning, Jetlink and Opview are retired.
+
+Sunnylink starts off for new installs and keeps an existing choice. Check Models for the active
+model. If the selected files are missing or fail verification, the default runs until you select
+and download a compatible model. The first migration saves original settings locally in
+`/data/params/d.rivpilot-v1.json` (hex-encoded values, owner access only). Keep a full backup
+for rollback.
