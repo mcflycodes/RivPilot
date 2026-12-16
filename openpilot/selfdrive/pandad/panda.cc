@@ -115,8 +115,9 @@ void Panda::set_power_saving(bool power_saving) {
 }
 
 
-void Panda::send_heartbeat(bool engaged) {
-  handle->control_write(0xf3, engaged, 0);
+void Panda::send_heartbeat(bool engaged, bool engaged_lateral) {
+  // RivPilot: the second value is steering engaged. Panda firmware that does not know it ignores it.
+  handle->control_write(0xf3, engaged, engaged_lateral);
 }
 
 

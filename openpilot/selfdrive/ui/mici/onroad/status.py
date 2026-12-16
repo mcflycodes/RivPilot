@@ -6,7 +6,7 @@ Override holds until engaged for OVERRIDE_HOLD, so flapping shows a steady overr
 import numpy as np
 import raylib_nb as rl
 from openpilot.common.filter_simple import FirstOrderFilter
-from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
+from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus, STEERING_ONLY_RGB
 from openpilot.system.ui.lib.application import gui_app
 
 OVERRIDE_HOLD = 0.3
@@ -30,14 +30,20 @@ class StatusFade:
       now = rl.get_time()
       if ui_state.status == UIStatus.OVERRIDE:
         self._override_time = now
-      held = ui_state.status == UIStatus.ENGAGED and now - self._override_time < OVERRIDE_HOLD
+      held = ui_state.status in (UIStatus.ENGAGED, UIStatus.STEERING_ONLY) and now - self._override_time < OVERRIDE_HOLD
       status = UIStatus.OVERRIDE if held else ui_state.status
       self._weights.update(np.array([status == s for s in STATUSES], dtype=float))
     return self._weights.x
 
   def weight(self, status: UIStatus) -> float:
-    return float(self._update()[STATUSES.index(status)])
+    weights = self._update()
+    if status == UIStatus.ENGAGED:
+      # RivPilot: steering without ACC is as bright and as present as engaged. Only its color differs
+      return float(weights[STATUSES.index(UIStatus.ENGAGED)] + weights[STATUSES.index(UIStatus.STEERING_ONLY)])
+    return float(weights[STATUSES.index(status)])
 
   def color(self, colors: dict[UIStatus, rl.Color]) -> rl.Color:
+    # RivPilot: steering without ACC is one color everywhere, at the opacity of the engaged color
+    colors = {UIStatus.STEERING_ONLY: rl.Color(*STEERING_ONLY_RGB, colors[UIStatus.ENGAGED].a)} | colors
     rgba = sum(w * np.array([c.r, c.g, c.b, c.a], dtype=float) for w, c in zip(self._update(), (colors[s] for s in STATUSES), strict=True))
     return rl.Color(*np.round(rgba).astype(int).tolist())
