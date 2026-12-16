@@ -6,6 +6,7 @@ on:
 
 jobs:
   pypi-publish:
+    if: github.repository == 'sunnypilot/opendbc'
     name: Upload release to PyPI
     runs-on: ubuntu-latest
     environment:
