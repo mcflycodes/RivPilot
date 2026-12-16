@@ -23,6 +23,9 @@ sunnypilot or AdventurePilot. All trademarks belong to their owners.
 - [ATTRIBUTION.md](ATTRIBUTION.md): what RivPilot is built from, at which commits, under which licenses.
 - [docs/RIVPILOT_SYNC.md](docs/RIVPILOT_SYNC.md): how RivPilot takes a new sunnypilot master.
 
+For a custom parked screen saver, copy a PNG to `/data/media/0/branding/logo.png`.
+It will appear the next time the screen saver starts. Remove the file to restore the RivPilot text.
+
 ## License and acknowledgments
 
 Every component keeps its own license: [openpilot's MIT license](LICENSE),
