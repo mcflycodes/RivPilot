@@ -56,6 +56,7 @@ class HarnessController:
 
     # set by the host: False while openpilot has a no-entry condition and would refuse to engage
     self.openpilot_engageable = True
+    self.long_session = False
     # set here when a driver ACC engage request was hidden from the ACM; the host reads and clears it
     self.engage_request_blocked = False
     self.engage_request_prev = False
@@ -70,7 +71,7 @@ class HarnessController:
     self.erc.roll = roll
     self.erc.angle_offset_deg = angle_offset_deg
 
-  def update(self, CC, CS, frame: int, mads, mads_available: bool):
+  def update(self, CC, CS, frame: int, mads, mads_available: bool, now_nanos):
     HS = CS.harness
     HS.out = CS.out
     HS.sccm_wheel_touch = CS.sccm_wheel_touch
@@ -98,7 +99,7 @@ class HarnessController:
     self.erc.torque_probe_enabled = mads_available
     if HS.torque_tx_refused:
       self.erc.notify_torque_refused()
-    self.erc.update(HS, lat_active, actuators)
+    self.erc.update(HS, lat_active, actuators, now_nanos)
     apply_torque = self.erc.torque_cmd
     # the EPAS is ignoring our torque and releasing the request has not brought it back: carstate reports it next frame
     HS.toi_dropout_warn = self.erc.toi_dropout_warn
@@ -141,10 +142,13 @@ class HarnessController:
       # before carControl can react. The VDM tolerates only a few missing frames before it reports an
       # implausible command, after which the ACM can shut itself down until the truck is restarted.
       # Nothing about the safety checks changes; openpilot just agrees with them sooner.
-      long_allowed = (HS.radar_ready and CC.longActive and CS.out.cruiseState.enabled and CS.out.gearShifter == GearShifter.drive and
-                      not CS.out.gasPressed and not CS.out.brakePressed and not panda_blocked)
+      long_allowed = ((HS.radar_ready or self.long_session) and CC.longActive and CS.out.cruiseState.enabled and
+                      CS.out.gearShifter == GearShifter.drive and not CS.out.gasPressed and not CS.out.brakePressed and not panda_blocked)
+      self.long_session = long_allowed
       if long_allowed:
-        accel = actuators.accel + float(np.interp(CS.out.vEgo, HarnessControllerParams.ACCEL_FF_DRAG_BP, HarnessControllerParams.ACCEL_FF_DRAG_V))
+        accel = min(actuators.accel, 0.)
+        if HS.radar_ready:
+          accel = actuators.accel + float(np.interp(CS.out.vEgo, HarnessControllerParams.ACCEL_FF_DRAG_BP, HarnessControllerParams.ACCEL_FF_DRAG_V))
         accel = float(np.clip(accel, HarnessControllerParams.ACCEL_MIN, HarnessControllerParams.ACCEL_MAX))
       else:
         accel = 0.0
@@ -154,7 +158,7 @@ class HarnessController:
       # If openpilot would refuse to engage, hide the driver's ACC-on stalk request so the ACM never enters ACC:
       # once it is in ACC with nothing accepting its request, it latches an ACC fault that only clears when the
       # truck sleeps. Cancels pass through.
-      block_engage = (not HS.radar_ready or not self.openpilot_engageable) and not CS.out.cruiseState.enabled
+      block_engage = not HS.radar_ready or (not self.openpilot_engageable and not CS.out.cruiseState.enabled)
       self.update_engage_feedback(CS, HS, block_engage)
 
     for msg in CS.vdm_adas_status:

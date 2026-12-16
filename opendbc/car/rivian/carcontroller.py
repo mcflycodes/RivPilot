@@ -25,7 +25,7 @@ class CarController(CarControllerBase, MadsCarController):
       return CC.actuators.as_builder(), []
     MadsCarController.update_mads(self, CC, CC_SP, CS)
     if self.harness is not None:
-      result = self.harness.update(CC, CS, self.frame, self.mads, CC_SP.mads.available)
+      result = self.harness.update(CC, CS, self.frame, self.mads, CC_SP.mads.available, now_nanos)
       self.frame += 1
       return result
 

@@ -1,4 +1,5 @@
 """Gen 1 Rivian harness identifiers and vehicle model limits."""
+import os
 import time
 
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, scale_rot_inertia_per_mass, scale_tire_stiffness_per_mass, structs
@@ -12,14 +13,14 @@ HARNESS_BUS = 1
 RADAR_TRACK_ADDR = 0x500  # the first of the radar interface's track messages
 
 
-def finish_harness_fingerprint(fingerprint, can_recv):
+def finish_harness_fingerprint(fingerprint, can_recv, cold=False):
   """Give delayed harness announcements a second window before selecting torque."""
   if ANGLE_HARNESS_ADDR in fingerprint[HARNESS_BUS]:
     return
-  # Count packets as in can_fingerprint. Leave room within card's 300-packet
-  # startup budget even after the longest base fingerprint. Bound quiet buses too.
-  remaining = 80
-  deadline = time.monotonic() + 2.
+  # Replay supplies at most 300 packets including the base fingerprint.
+  extended = cold and not os.getenv("REPLAY")
+  remaining = 200 if extended else 80
+  deadline = time.monotonic() + (3. if extended else 2.)
   while remaining > 0 and time.monotonic() < deadline:
     packets = can_recv(wait_for_one=True)
     remaining -= len(packets)

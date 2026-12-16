@@ -2,9 +2,10 @@ from opendbc.car import get_safety_config, structs
 from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.rivian.carcontroller import CarController
 from opendbc.car.rivian.carstate import CarState
-from opendbc.car.rivian.harness import ANGLE_HARNESS_ADDR, HARNESS_BUS, LONG_HARNESS_ADDR, apply_vin
+from opendbc.car.rivian.harness import ANGLE_HARNESS_ADDR, HARNESS_BUS, LONG_HARNESS_ADDR, apply_vin, finish_harness_fingerprint
 from opendbc.car.rivian.radar_interface import RadarInterface, TrackFreshness
-from opendbc.car.rivian.values import RivianFlags, RivianSafetyFlags
+from opendbc.car.rivian.values import CAR, RivianFlags, RivianSafetyFlags
+from opendbc.car.vin import VIN_UNKNOWN, is_valid_vin
 from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
 
 
@@ -17,6 +18,15 @@ class CarInterface(CarInterfaceBase):
   CarState = CarState
   CarController = CarController
   RadarInterface = RadarInterface
+
+  @staticmethod
+  def configure_fingerprint(fingerprint, can_recv, cached, vin) -> bool:
+    warm = cached is not None and cached.carFingerprint == CAR.RIVIAN_R1
+    if warm and all(v != VIN_UNKNOWN and is_valid_vin(v) for v in (vin, cached.carVin)) and vin != cached.carVin:
+      warm = False
+    finish_harness_fingerprint(fingerprint, can_recv, cold=not warm)
+    return bool(warm and (cached.dashcamOnly or cached.flags & RivianFlags.ANGLE_HARNESS)
+                and ANGLE_HARNESS_ADDR not in fingerprint[HARNESS_BUS])
 
   def __init__(self, CP, CP_SP):
     apply_vin(CP)

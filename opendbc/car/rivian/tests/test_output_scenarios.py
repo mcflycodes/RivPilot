@@ -95,6 +95,45 @@ class TestOutputScenarios(unittest.TestCase):
     self.assertFalse(truck.car_state.steerFaultTemporary)
     self.assertGreater(truck.sent_values("ACM_lkaHbaCmd")["ACM_lkaStrToqReq"], 0)
 
+  def test_stale_radar_preserves_only_braking(self):
+    truck = Truck(long_kit=True, alpha_long=True)
+    truck.run(10)
+    truck.engage_acc()
+    truck.step(long_active=True, accel=.5)
+    truck.send_tracks = False
+    truck.run(55, long_active=True, accel=.5)
+    for request in (.5, -1., -.3, 0.):
+      truck.step(long_active=True, accel=request)
+      self.assertAlmostEqual(truck.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], min(request, 0.), places=2)
+    truck.acc = False
+    truck.step()
+    truck.stalk = 3
+    truck.step()
+    self.assertEqual(truck.sent_values("VDM_AdasSts")["VDM_UserAdasRequest"], 0)
+    truck.acc = True
+    truck.step(long_active=True, accel=-1.)
+    self.assertEqual(truck.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], 0.)
+
+  def test_random_stalls_and_bursts(self):
+    rng = random.Random(157)
+    for speed in (2., 5., 10., 20., 30.):
+      truck = Truck()
+      truck.speed = speed
+      truck.run(20)
+      truck.engage_acc()
+      now = truck.frame * 10_000_000
+      for i in range(2000):
+        if i % 20 == 0:
+          curvature = rng.choice((-1, 1)) * rng.uniform(.04, .1)
+        phase = i % 20
+        if phase == 0:
+          stall = rng.randint(40, 75)
+          burst = min(5, stall // 10 - 1)  # only drain frames that could have accumulated at 100 Hz
+        gap = stall if phase == 0 else rng.randint(1, 2) if phase <= burst else 10
+        now += gap * 1_000_000
+        truck.step(lat_active=True, curvature=curvature, now_ns=now)
+        self.assertTrue(truck.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+
   def test_random_drives(self):
     for vin in (R1T_VIN, R1S_VIN):
       for long in (False, True):

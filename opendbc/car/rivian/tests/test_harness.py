@@ -90,6 +90,16 @@ class TestHarnessDetection(unittest.TestCase):
       finish_harness_fingerprint(fp, lambda wait_for_one=False: next(packets))
     self.assertEqual(fp, fingerprint())
 
+  def test_cold_marker_after_warm_budget(self):
+    packets = iter([[[CanData(0x321, bytes(7), 0)]]] * 100 + [[[CanData(0x1310, bytes(8), 1)]]])
+    fp = (CAR.RIVIAN_R1, fingerprint(), "", [], structs.CarParams.FingerprintSource.can, True)
+    with patch("opendbc.car.car_helpers.fingerprint", return_value=fp), patch.dict("os.environ", REPLAY=""):
+      ci = get_car(lambda wait_for_one=False: next(packets), lambda msgs: None, lambda enabled: None, False, False)
+    self.assertTrue(ci.CP.flags & RivianFlags.ANGLE_HARNESS)
+
+  def test_interface_owns_fingerprint(self):
+    self.assertTrue(callable(getattr(CarInterface, "configure_fingerprint", None)))
+
   def test_late_angle_marker(self):
     for kit in (False, True):
       truck = Truck(False, kit)

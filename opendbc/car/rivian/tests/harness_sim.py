@@ -144,16 +144,17 @@ class Truck:
     return msgs
 
   def step(self, lat_active=False, long_active=False, enabled=None, curvature=0.0, torque=0.0, accel=0.0, cancel=False,
-           extra_rx=(), allow_refused=False, mads_available=False):
+           extra_rx=(), allow_refused=False, mads_available=False, now_ns=None):
     """One 100 Hz cycle: the truck talks, CarState reads it, CarController answers, the panda checks the answer."""
+    now_ns = self.frame * DT_NS if now_ns is None else now_ns
     # the panda sends a frame it refused back on bus 192
     msgs = self.bus_frames() + list(extra_rx) + [(addr, dat, 192) for addr, dat, _ in self.echo]
     if self.safety is not None:
-      self.safety.set_timer(self.frame * 10_000)
+      self.safety.set_timer(now_ns // 1000)
       for addr, dat, bus in msgs:
         if bus < 3:
           self.safety.safety_rx_hook(libsafety_py.make_CANPacket(addr, bus, dat))
-    self.car_state, self.car_state_sp = self.CI.update([(self.frame * DT_NS, msgs)])
+    self.car_state, self.car_state_sp = self.CI.update([(now_ns, msgs)])
 
     CC = structs.CarControl()
     CC.enabled = (lat_active or long_active) if enabled is None else enabled
@@ -165,7 +166,7 @@ class Truck:
     CC.cruiseControl.cancel = cancel
     cc_sp = structs.CarControlSP()
     cc_sp.mads.available = mads_available
-    actuators, can_sends = self.CI.apply(CC.as_reader(), cc_sp, self.frame * DT_NS)
+    actuators, can_sends = self.CI.apply(CC.as_reader(), cc_sp, now_ns)
 
     self.sent = [(addr, bytes(dat), bus) for addr, dat, bus in can_sends]
     refused = []

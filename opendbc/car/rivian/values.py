@@ -42,6 +42,7 @@ class RivianPlatformConfig(PlatformConfig):
 class RivianFlags(IntFlag):
   GEN2 = 1
   ANGLE_HARNESS = 2
+  ANGLE_MISSING = 4
 
 
 class RivianSafetyFlags(IntFlag):

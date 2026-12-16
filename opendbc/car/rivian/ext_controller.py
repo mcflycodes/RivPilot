@@ -140,6 +140,8 @@ class ExternalController:
 
     # angle command
     self.apply_angle_last = 0.0
+    self.angle_credit_us = 0
+    self.angle_ts_us = 0
     self.angle_active = False
     self.angle_saturated = False
     self.angle_sat_frames = 0
@@ -169,11 +171,14 @@ class ExternalController:
     self.toi_dropout_warn = False  # releases have not brought it back: carstate reports a steering fault
     self.toi_dropout_warn_hold = 0
 
-  def update(self, CS, lat_active: bool, actuators):
+  def update(self, CS, lat_active: bool, actuators, now_nanos):
     self._update_hands_on(CS)
     desired_angle = math.degrees(self.VM_cmd.get_steer_from_curvature(-float(actuators.curvature), CS.out.vEgo, self.roll)) + self.angle_offset_deg
     self._update_torque_active(CS, lat_active, desired_angle, actuators)
     desired_lat_accel = float(actuators.curvature) * CS.out.vEgo ** 2
+    now_us = now_nanos // 1000
+    self.angle_credit_us = min(20000, self.angle_credit_us + max(0, now_us - self.angle_ts_us))
+    self.angle_ts_us = now_us
     self._update_angle(CS, lat_active, desired_angle, desired_lat_accel)
     self._update_torque(CS, actuators)
 
@@ -284,6 +289,14 @@ class ExternalController:
       # panda's per-frame limits: the vehicle model's jerk limit, and the fixed ceiling that binds at low speed
       step = min(get_max_angle_delta_vm(max(CS.out.vEgoRaw, 1.0), self.VM, CCP) * PANDA_STEP_MARGIN, PANDA_MAX_STEP)
       apply_angle = float(np.clip(apply_angle, self.apply_angle_last - step, self.apply_angle_last + step))
+      # Charge the actual packed displacement in tenths of a degree, as in rivian.h.
+      last = math.floor((self.apply_angle_last + 1638.4) / 0.1 + 0.5) - 16384
+      delta = math.floor((apply_angle + 1638.4) / 0.1 + 0.5) - 16384 - last
+      available = self.angle_credit_us // 400
+      if abs(delta) > available:
+        delta = available if delta > 0 else -available
+        apply_angle = (last + delta) / 10
+      self.angle_credit_us -= abs(delta) * 400
 
     # debounce so a transient clamp/slew doesn't warn; counter resets whenever not saturated
     # (includes angle inactive and a handoff to the torque channel)
