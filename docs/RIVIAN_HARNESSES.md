@@ -1,0 +1,33 @@
+# Rivian Gen 1 harnesses
+
+**Intermediate integration only.** Both angle configurations set `dashcamOnly` and the controller returns an empty send list even for an active request. Controller output, host transport and host MADS integration require separate review.
+
+The table describes the requested Rivian configuration before passive mode takes effect. The two safety parameters in each row correspond to alpha longitudinal off and on. The sunnypilot safety parameter is zero throughout.
+
+| Gen 1 hardware | CP.flags | CP_SP.flags | safetyParam off / on |
+| --- | ---: | ---: | ---: |
+| Stock torque | 0 | 0 | 0 / 1 |
+| Torque and longitudinal kit | 0 | 1 | 0 / 1 |
+| Angle | 2 | 0 | 4 / 4 |
+| Angle and longitudinal kit with tracks | 2 | 1 | 4 / 5 |
+
+Bus 1 carries the angle marker (0x1310), the longitudinal kit marker (0x131a) and the first radar track (0x500). A kit without tracks reports a fault. In that case the angle configuration stays at 4. Gen 2 or an unexpected angle marker length leaves an angle vehicle passive. The angle vehicle model uses R1T dimensions only for a matching truck identifier. The safety model keeps the common platform wheelbase.
+
+Bit 0 of safetyParam selects longitudinal control and bit 2 selects the angle TX list. Release firmware rejects all TX for a longitudinal parameter. Unknown bits and nonzero safetyParamSP also select an empty TX list. The hardware classification belongs to the host. Panda enforces the selected limits and checks the physical stalk when relaying requests. MADS uses sunnypilot alternative experience and its existing separate heartbeat.
+
+## Sources and test correspondence
+
+* [RivPilot opendbc 7f194120ab](https://github.com/mcflycodes/RivPilot/tree/7f194120ab/opendbc), mcflycodes. Adapted the Rivian harness, stalk, synthetic simulation and safety mode to [sunnypilot opendbc bce48b3348](https://github.com/sunnypilot/opendbc/tree/bce48b3348). The existing DBCs already provide the required harness signals.
+* [AdventurePilot e056f4d3a5](https://github.com/AdventurePilotDev/AdventurePilot/tree/e056f4d3a5/opendbc_repo/opendbc). The split between stock and sunnypilot params and synthetic hardware matrix draw on rawsignal's car/rivian/interface.py and tests/test_harness_configs.py. Button and set-speed scenarios draw on Geomglot's sunnypilot/car/rivian/tests/test_cruise_set_speed.py. Torque timing stays with sunnypilot. No donor engagement policy, recordings or tuning tables were imported.
+
+All 68 trial test methods in opendbc/safety/tests/test_rivian.py retain their class and method names. The common fixture sets native MADS options. Seven method bodies changed.
+
+| Trial method | Adaptation |
+| --- | --- |
+| test_angle_time_is_not_spent_on_a_refused_request_or_while_not_steering | Clear both native permissions before simulating denial. |
+| test_no_lateral_only_permission_without_mads | Use the fixture's MADS setting. |
+| test_openpilot_not_steering_ends_it, test_two_heartbeats, test_heartbeats_survive_a_mode_change | Exercise the native MADS heartbeat. |
+| test_brake | Native pause clears lateral permission during braking and restores it on release. |
+| test_no_lateral_only_permission | Verify the stock stalk cannot grant steering. Check ACC cycling with MADS disabled because stock sunnypilot supports ACC-based MADS. |
+
+Additional tests cover unknown parameters, the torque stalk relay, requests during braking and conflicting brake flags.
