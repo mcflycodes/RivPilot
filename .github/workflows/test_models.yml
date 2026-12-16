@@ -14,6 +14,7 @@ env:
 
 jobs:
   plain-artifact:
+    if: github.repository == 'sunnypilot/sunnypilot'
     name: Plain artifact round trip and pickle converter
     runs-on: ubuntu-24.04
     env:
@@ -66,6 +67,7 @@ jobs:
           git -C tinygrad_repo diff "$old" "$new" -- tinygrad/runtime/support/hcq2.py tinygrad/runtime/support/usb.py tinygrad/runtime/ops_amd.py
 
   generate-matrix:
+    if: github.repository == 'sunnypilot/sunnypilot'
     runs-on: ubuntu-latest
     outputs:
       chestnut: ${{ steps.set-matrix.outputs.chestnut }}
@@ -98,6 +100,7 @@ jobs:
           '
 
   chestnut-mock-parity:
+    if: github.repository == 'sunnypilot/sunnypilot'
     name: Mock parity ${{ matrix.artifact.file_name }}
     needs: generate-matrix
     runs-on: ubuntu-24.04
@@ -130,6 +133,7 @@ jobs:
         run: python3 -m openpilot.sunnypilot.modeld_v2.mock_parity check "$RUNNER_TEMP/model.pkl"
 
   qcom-mock-parity:
+    if: github.repository == 'sunnypilot/sunnypilot'
     name: QCOM mock parity ${{ matrix.artifact.file_name }}
     needs: generate-matrix
     runs-on: ubuntu-24.04

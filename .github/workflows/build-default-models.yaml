@@ -27,6 +27,7 @@ env:
 
 jobs:
   resolve:
+    if: github.repository == 'sunnypilot/sunnypilot'
     runs-on: ubuntu-24.04
     outputs:
       model_name: ${{ steps.resolve.outputs.model_name }}
@@ -76,7 +77,7 @@ jobs:
 
   build_small_model:
     needs: resolve
-    if: ${{ inputs.target == 'small' }}
+    if: ${{ github.repository == 'sunnypilot/sunnypilot' && (inputs.target == 'small') }}
     runs-on: ubuntu-24.04-arm
     env:
       COMPILER: tinygrad_repo/examples/openpilot
@@ -145,7 +146,7 @@ jobs:
 
   build_big_model:
     needs: resolve
-    if: ${{ inputs.target == 'big' }}
+    if: ${{ github.repository == 'sunnypilot/sunnypilot' && (inputs.target == 'big') }}
     runs-on: ubuntu-24.04
     env:
       BIG_PKL: openpilot/selfdrive/modeld/models/big_driving_tinygrad.pkl
@@ -208,7 +209,7 @@ jobs:
   upload_defaults:
     needs: [ resolve, build_small_model, build_big_model, build_dm_model ]
     if: |
-      ${{
+      ${{ github.repository == 'sunnypilot/sunnypilot' &&
         !cancelled() &&
         (inputs.target == 'big' && needs.build_big_model.result == 'success' ||
          inputs.target == 'small' && needs.build_small_model.result == 'success' ||
@@ -331,7 +332,7 @@ jobs:
 
   build_dm_model:
     needs: resolve
-    if: ${{ inputs.target == 'dm' }}
+    if: ${{ github.repository == 'sunnypilot/sunnypilot' && (inputs.target == 'dm') }}
     runs-on: ubuntu-24.04-arm
     env:
       DM_ONNX: openpilot/selfdrive/modeld/models/dmonitoring_model.onnx

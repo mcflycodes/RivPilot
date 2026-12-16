@@ -1,74 +1,69 @@
-![](https://user-images.githubusercontent.com/47793918/233812617-beab2e71-57b9-479e-8bff-c3931347ca40.png)
+# RivPilot 1.0 (trial)
 
-## 🌞 What is sunnypilot?
-[sunnypilot](https://github.com/sunnyhaibin/sunnypilot) is a fork of comma.ai's openpilot, an open source driver assistance system. sunnypilot offers the user a unique driving experience for over 300+ supported car makes and models with modified behaviors of driving assist engagements. sunnypilot complies with comma.ai's safety rules as accurately as possible.
+RivPilot is experimental driver assistance for Gen 1 Rivian R1T and R1S vehicles with a
+comma four. RivPilot 1.0 is [sunnypilot](https://github.com/sunnypilot/sunnypilot) 1.0
+(master [`273a337e40`](https://github.com/sunnypilot/sunnypilot/commit/273a337e4017665a383d8dbbc1f2fd9735d769a9),
+sunnypilot version 2026.003.000), which carries [comma.ai openpilot](https://github.com/commaai/openpilot)
+1.0, plus a thin Rivian layer: openpilot → sunnypilot → RivPilot. It sits next to
+[AdventurePilot](https://github.com/AdventurePilotDev/AdventurePilot), another sunnypilot
+fork for Rivian vehicles, not downstream of it; RivPilot borrows its work with credit where it
+helps. Upstream functionality and limitations remain unless a RivPilot change says otherwise.
 
-## 💭 Join our Community Forum
-Join the official sunnypilot community forum to stay up to date with all the latest features and be a part of shaping the future of sunnypilot!
-* https://community.sunnypilot.ai/
+**This is a trial, not a release.** The `sp-1.0` branch is under development and has no
+installable build. Released RivPilot builds come from `main` and are listed on
+[GitHub Releases](https://github.com/mcflycodes/RivPilot/releases).
 
-## Documentation
-https://docs.sunnypilot.ai/ is your one stop shop for everything from features to installation to FAQ about the sunnypilot
+**Safety: RivPilot is not a self-driving system. You are responsible for the vehicle at all
+times. Keep your eyes on the road and your hands ready to take control. Expect errors,
+unexpected acceleration or braking, and missed hazards.**
 
-## 🚘 Running on a dedicated device in a car
-First, check out this list of items you'll need to [get started](https://community.sunnypilot.ai/t/getting-started-using-sunnypilot-in-your-supported-car/251).
+RivPilot is not affiliated with, endorsed by or sponsored by Rivian Automotive, comma.ai,
+sunnypilot or AdventurePilot. All trademarks belong to their owners.
 
-## Installation
-Next, refer to the sunnypilot community forum for [installation instructions](https://community.sunnypilot.ai/t/read-before-installing-sunnypilot/254), as well as a complete list of [Recommended Branch Installations](https://community.sunnypilot.ai/t/recommended-branch-installations/235).
+- [ATTRIBUTION.md](ATTRIBUTION.md): what RivPilot is built from, at which commits, under which licenses.
+- [docs/RIVPILOT_SYNC.md](docs/RIVPILOT_SYNC.md): how RivPilot takes a new sunnypilot master.
 
-## 🎆 Pull Requests
-We welcome both pull requests and issues on GitHub. Bug fixes are encouraged.
+## License and acknowledgments
 
-Pull requests should be against the most current `master` branch.
+Every component keeps its own license: [openpilot's MIT license](LICENSE),
+[sunnypilot's custom license](LICENSE.md) and the license files of each submodule. The custom
+license requires explicit written permission for commercial, for-profit or closed-source use.
 
-## 📊 User Data
+This software is licensed under a custom license requiring permission for use.
 
-By default, sunnypilot uploads the driving data to comma servers. You can also access your data through [comma connect](https://connect.comma.ai/).
+This project uses software from Haibin Wen and SUNNYPILOT LLC and is licensed under a custom license requiring permission for use.
 
-sunnypilot is open source software. The user is free to disable data collection if they wish to do so.
+### Upstream licensing notice
 
-sunnypilot logs the road-facing camera, CAN, GPS, IMU, magnetometer, thermal sensors, crashes, and operating system logs.
-The driver-facing camera and microphone are only logged if you explicitly opt-in in settings.
+Reproduced verbatim from sunnypilot's `README.md` at
+[`273a337e40`](https://github.com/sunnypilot/sunnypilot/blob/273a337e4017665a383d8dbbc1f2fd9735d769a9/README.md):
 
-By using this software, you understand that use of this software or its related services will generate certain types of user data, which may be logged and stored at the sole discretion of comma. By accepting this agreement, you grant an irrevocable, perpetual, worldwide right to comma for the use of this data.
-
-## Licensing
-
-sunnypilot is released under the [MIT License](LICENSE). This repository includes original work as well as significant portions of code derived from [openpilot by comma.ai](https://github.com/commaai/openpilot), which is also released under the MIT license with additional disclaimers.
-
-The original openpilot license notice, including comma.ai’s indemnification and alpha software disclaimer, is reproduced below as required:
-
-> openpilot is released under the MIT license. Some parts of the software are released under other licenses as specified.
+> sunnypilot is released under the [MIT License](LICENSE). This repository includes original work as well as significant portions of code derived from [openpilot by comma.ai](https://github.com/commaai/openpilot), which is also released under the MIT license with additional disclaimers.
 >
-> Any user of this software shall indemnify and hold harmless Comma.ai, Inc. and its directors, officers, employees, agents, stockholders, affiliates, subcontractors and customers from and against all allegations, claims, actions, suits, demands, damages, liabilities, obligations, losses, settlements, judgments, costs and expenses (including without limitation attorneys’ fees and costs) which arise out of, relate to or result from any use of this software by user.
+> The original openpilot license notice, including comma.ai’s indemnification and alpha software disclaimer, is reproduced below as required:
 >
-> **THIS IS ALPHA QUALITY SOFTWARE FOR RESEARCH PURPOSES ONLY. THIS IS NOT A PRODUCT.
-> YOU ARE RESPONSIBLE FOR COMPLYING WITH LOCAL LAWS AND REGULATIONS.
-> NO WARRANTY EXPRESSED OR IMPLIED.**
+> > openpilot is released under the MIT license. Some parts of the software are released under other licenses as specified.
+> >
+> > Any user of this software shall indemnify and hold harmless Comma.ai, Inc. and its directors, officers, employees, agents, stockholders, affiliates, subcontractors and customers from and against all allegations, claims, actions, suits, demands, damages, liabilities, obligations, losses, settlements, judgments, costs and expenses (including without limitation attorneys’ fees and costs) which arise out of, relate to or result from any use of this software by user.
+> >
+> > **THIS IS ALPHA QUALITY SOFTWARE FOR RESEARCH PURPOSES ONLY. THIS IS NOT A PRODUCT.
+> > YOU ARE RESPONSIBLE FOR COMPLYING WITH LOCAL LAWS AND REGULATIONS.
+> > NO WARRANTY EXPRESSED OR IMPLIED.**
+>
+> For full license terms, please see the [`LICENSE`](LICENSE) file.
 
-For full license terms, please see the [`LICENSE`](LICENSE) file.
+### User data
 
-## 💰 Support sunnypilot
-If you find any of the features useful, consider becoming a [sponsor on GitHub](https://github.com/sponsors/sunnyhaibin) to support future feature development and improvements.
+Also from sunnypilot's `README.md` at the same commit; it applies to RivPilot unchanged:
 
+> By default, sunnypilot uploads the driving data to comma servers. You can also access your data through [comma connect](https://connect.comma.ai/).
+>
+> sunnypilot is open source software. The user is free to disable data collection if they wish to do so.
+>
+> sunnypilot logs the road-facing camera, CAN, GPS, IMU, magnetometer, thermal sensors, crashes, and operating system logs.
+> The driver-facing camera and microphone are only logged if you explicitly opt-in in settings.
+>
+> By using this software, you understand that use of this software or its related services will generate certain types of user data, which may be logged and stored at the sole discretion of comma. By accepting this agreement, you grant an irrevocable, perpetual, worldwide right to comma for the use of this data.
 
-By becoming a sponsor, you will gain access to exclusive content, early access to new features, and the opportunity to directly influence the project's development.
-
-
-<h3>GitHub Sponsor</h3>
-
-<a href="https://github.com/sponsors/sunnyhaibin">
-  <img src="https://user-images.githubusercontent.com/47793918/244135584-9800acbd-69fd-4b2b-bec9-e5fa2d85c817.png" alt="Become a Sponsor" width="300" style="max-width: 100%; height: auto;">
-</a>
-<br>
-
-<h3>PayPal</h3>
-
-<a href="https://paypal.me/sunnyhaibin0850" target="_blank">
-<img src="https://www.paypalobjects.com/en_US/i/btn/btn_donateCC_LG.gif" alt="PayPal this" title="PayPal - The safer, easier way to pay online!" border="0" />
-</a>
-<br></br>
-
-Your continuous love and support are greatly appreciated! Enjoy 🥰
-
-<span>-</span> Jason, Founder of sunnypilot
+Thanks to comma.ai, sunnypilot, AdventurePilot and their contributors for the work RivPilot
+is built on.
