@@ -74,16 +74,70 @@ class TestRivianSpeed(unittest.TestCase):
     self.feed(40)
     self.assertAlmostEqual(self.camera.limit, 40 * CV.MPH_TO_MS)
 
-  def test_separate_sign_or_fault(self):
+  def test_transport_keeps_confirmation_without_separating(self):
     self.feed(65)
-    self.feed(45)
-    self.feed(0)
-    self.count = (self.count + 1) % 15
-    self.feed(45)
-    self.assertAlmostEqual(self.camera.limit, 65 * CV.MPH_TO_MS)
-    self.feed(65)
-    self.feed(45)
-    self.assertAlmostEqual(self.camera.limit, 45 * CV.MPH_TO_MS)
+    self.feed(30)
+    for separated in (False, True):
+      if separated:
+        self.feed(0)
+      self.count = (self.count + 1) % 15
+      self.feed(30, 1)
+      self.feed(30, 1, age=1.)
+      self.now += .3
+      distance = self.camera.distance
+      self.camera.update([], self.now, 20.)
+      self.assertAlmostEqual(self.camera.distance, distance + 6.)
+      self.assertEqual(self.camera.separated, separated)
+      self.feed(30)
+      self.assertAlmostEqual(self.camera.limit, (30 if separated else 65) * CV.MPH_TO_MS)
+
+  def test_bad_sign_cancels_confirmation(self):
+    for bad in ({"corrupt": True}, {"status": 1}, {"units": 0}):
+      self.camera = CameraLimit()
+      self.feed(65)
+      self.feed(30)
+      self.feed(0)
+      self.feed(30, 1, **bad)
+      self.assertIsNone(self.camera.pending)
+      self.assertFalse(self.camera.separated)
+      self.assertEqual(self.camera.distance, 0.)
+      self.feed(30)
+      self.assertAlmostEqual(self.camera.limit, 65 * CV.MPH_TO_MS)
+      self.feed(65)
+      self.feed(30)
+      self.assertAlmostEqual(self.camera.limit, 30 * CV.MPH_TO_MS)
+
+  def test_startup_backlog_and_fault_counts(self):
+    with patch.object(messaging, "drain_sock_raw") as discard, patch.object(messaging, "drain_sock", return_value=[]) as drain, \
+         patch("openpilot.selfdrive.controls.lib.rivian_speed.cloudlog.warning") as log, patch("time.monotonic", return_value=20.) as clock:
+      self.speed.update(10.)
+      discard.assert_called_once_with(self.speed.sock)
+      drain.assert_not_called()
+      self.camera._fault("counter")
+      self.speed.update(10.)
+      self.camera._fault("counter")
+      self.camera._fault("counter")
+      self.speed.update(10.)
+      log.assert_called_once()
+      clock.return_value = 81.
+      self.speed.update(10.)
+      assert "'counter': 2" in log.call_args.args[0]
+      self.assertEqual(log.call_count, 2)
+
+  def test_exception_retains_accepted_limit(self):
+    self.feed(40)
+    self.speed.first_update = False
+    def raise_after_change(*args):
+      self.camera.limit = 30.
+      raise RuntimeError
+    with patch.object(messaging, "drain_sock", return_value=[]), patch("time.monotonic", return_value=self.now), \
+         patch("openpilot.selfdrive.controls.lib.rivian_speed.cloudlog.exception") as log:
+      for obj, method in ((self.camera, "update"), (self.speed.params, "put")):
+        with patch.object(obj, method, side_effect=raise_after_change):
+          self.speed.update(10.)
+          self.assertFalse(self.camera.live)
+          self.assertAlmostEqual(self.speed.cap(35., "relaxed"), 40 * CV.MPH_TO_MS)
+      log.assert_called_once()
 
   def test_distance(self):
     self.feed(65)
@@ -130,6 +184,7 @@ class TestRivianSpeed(unittest.TestCase):
       self.assertEqual(speed.cap(35., "standard"), 35.)
 
   def test_hud_state(self):
+    self.speed.first_update = False
     self.feed(55)
     with patch.object(messaging, "drain_sock", return_value=[]), patch("time.monotonic", return_value=self.now):
       self.speed.update(10.)

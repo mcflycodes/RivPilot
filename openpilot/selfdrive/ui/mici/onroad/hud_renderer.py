@@ -1,4 +1,5 @@
 import math
+import time
 import numpy as np
 import raylib_nb as rl
 from dataclasses import dataclass
@@ -98,6 +99,8 @@ class HudRenderer(Widget):
     self._engaged: bool = False
     self._chestnut_fade_time: float = 0
 
+    self._camera_limit = 0
+    self._camera_poll = -math.inf
     self._can_draw_top_icons = True
     self._show_wheel_critical = False
 
@@ -190,7 +193,13 @@ class HudRenderer(Widget):
     # The personality banner and compact navigation layout share this corner.
     if self.is_cruise_set and self.drawing_top_icons() and (self._personality_alpha_filter.x > 1e-2 or rect.width < 400):
       return
-    value = ui_state.params.get("RivianCameraLimit")
+    if not ui_state.started or not ui_state.received_since_started("longitudinalPlan"):
+      return
+    now = time.monotonic()
+    if self._camera_poll < ui_state.started_time or now - self._camera_poll >= 0.25:
+      self._camera_limit = ui_state.params.get("RivianCameraLimit") or 0
+      self._camera_poll = now
+    value = self._camera_limit
     if not value:
       return
     speed = round(abs(value) * (CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH) / 1000)
