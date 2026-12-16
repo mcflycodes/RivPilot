@@ -1,11 +1,11 @@
 [submodule "panda"]
   path = panda
   url = ../../mcflycodes/RivPilot.git
-  branch = feat/op1-mads-panda
+  branch = dev-1.0-panda
 [submodule "opendbc"]
   path = opendbc_repo
   url = ../../mcflycodes/RivPilot.git
-  branch = feat/op1-mads-opendbc
+  branch = dev-1.0-opendbc
   shallow = true
 [submodule "msgq"]
   path = msgq_repo
