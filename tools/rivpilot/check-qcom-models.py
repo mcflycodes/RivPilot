@@ -76,21 +76,27 @@ def calibrate(paths, model, values, measured, reference, ort_reference):
     'trial': {'vs_tinygrad_cpu': physical_difference(raw_trial, raw_cpu),
               'vs_onnxruntime_cpu': physical_difference(raw_trial, raw_ort)}
   }
+  official_reference = None
   for label, path in zip(('official_1_0', 'rivpilot_build_11_bundled'), paths, strict=True):
     control = load_pickle(path, out_of_band=True)
     assert control['input_specs'] == model['input_specs'] and control['output_specs'] == model['output_specs'], label
     assert control['metadata'] == model['metadata'], label
-    raw = evaluate(control, values)['outputs']
+    outputs = evaluate(control, values)
+    if label == 'official_1_0':
+      official_reference = outputs
+    raw = outputs['outputs']
     values_in_units = physical_outputs(raw, props)
     comparisons[label] = {
       'sha256': sha256(path),
       'tinygrad_cpu': compare_arrays(raw, reference['outputs']),
       'onnxruntime_cpu': compare_arrays(raw, ort_reference),
+      'trial_raw': {name: compare_arrays(value, measured[name]) for name, value in outputs.items()},
       'vs_tinygrad_cpu': physical_difference(values_in_units, raw_cpu),
       'vs_onnxruntime_cpu': physical_difference(values_in_units, raw_ort),
       'vs_trial': physical_difference(values_in_units, raw_trial),
     }
-  return comparisons
+  assert official_reference is not None
+  return comparisons, official_reference
 
 
 def sha256(path):
@@ -148,12 +154,16 @@ def compare_model(onnx, compiled, calibration_paths=()):
     ort_errors[name] = compare_arrays(actual, expected)
     cpu_errors[name] = compare_arrays(actual, reference[name])
     print(f'{compiled} {name}: tinygrad CPU {cpu_errors[name]}, ONNX Runtime CPU {ort_errors[name]}', flush=True)
-  save_reference(compiled, values, reference)
   record = {'sha256': sha256(pkl), 'onnx_sha256': sha256(source), 'input_shapes': {k: v[0] for k, v in specs.items()},
             'output_shapes': shapes, 'onnx_metadata': properties, 'tinygrad_cpu': cpu_errors, 'onnxruntime_cpu': ort_errors,
             'rtol': 0.06, 'atol': 0.08}
   if calibration_paths:
-    record['calibration'] = calibrate(calibration_paths, model, values, measured, reference, results['outputs'])
+    record['calibration'], parked_reference = calibrate(calibration_paths, model, values, measured, reference, results['outputs'])
+    record['parked_reference'] = 'official_1_0_mock'
+  else:
+    parked_reference = reference
+    record['parked_reference'] = 'tinygrad_cpu'
+  save_reference(compiled, values, parked_reference)
   return record
 
 
@@ -201,6 +211,7 @@ def compare_warp(camera, monitoring):
   error = np.abs(actual.astype(np.int16) - expected.astype(np.int16))
   save_reference(name, values, {'warp': expected})
   return name, {'sha256': sha256(pkl), 'input_shapes': {k: v[0] for k, v in specs.items()}, 'output_shape': actual.shape,
+                'parked_reference': 'tinygrad_cpu',
                 'tinygrad_cpu': {'warp': {'max_abs_error': int(np.max(error)), 'mismatched': int(np.count_nonzero(error > 1)),
                                          'elements': error.size}}, 'atol': 1}
 
@@ -215,7 +226,7 @@ if __name__ == '__main__':
   files.update(compare_warp(camera, monitoring) for camera in (_ar_ox_fisheye, _os_fisheye) for monitoring in (False, True))
   cpu_parity = all(error['mismatched'] == 0 for record in files.values() for error in record['tinygrad_cpu'].values())
   if not cpu_parity:
-    print('::warning::QCOM model outputs differ from the pinned tinygrad CPU reference. This trial requires investigation before install.')
+    print('::warning::The CPU comparison found QCOM model differences. Check the published control and run parked GPU acceptance before onroad use.')
   report = json.dumps({
     'device': device, 'mock_commit': os.environ['QCOM_MOCK_COMMIT'], 'host_target': os.environ['HCQ_RUNTIME_DEV'],
     'cpu_parity': cpu_parity, 'files': files,

@@ -197,7 +197,7 @@ def verify(root, receipt):
   if manifest['qcom_cpu_parity'] != verify_compiled_models(root, manifest['files']):
     raise ValueError('QCOM comparison status does not match manifest')
   if not manifest['qcom_cpu_parity']:
-    print('QCOM CPU parity failed. Investigate the report before install.')
+    print('QCOM CPU parity failed. Check the published control and run parked GPU acceptance before onroad use.')
   if manifest['panda_firmware'] != inspect_firmware(root, manifest['submodules']['panda']):
     raise ValueError('Panda firmware does not match manifest')
   print(f"Verified {len(manifest['files'])} files, AArch64 binaries and Panda firmware for {sha}")

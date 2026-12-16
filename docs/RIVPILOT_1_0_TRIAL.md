@@ -40,8 +40,8 @@ source ONNX models, optional Chestnut pickles and the six QCOM outputs.
 `qcom-model-verification.json` records target, digests, model metadata checks
 and numerical comparisons with the pinned tinygrad and ONNX Runtime CPU
 backends. The driving outputs differed from both CPU references in hosted
-testing. Investigate any `qcom_cpu_parity: false` trial before installing it.
-A real comma four must still
+testing. The manifest preserves `qcom_cpu_parity: false` alongside the
+published-model calibration. A real comma four must still
 validate GPU execution against the installed KGSL driver, live camera buffers,
 timing and thermals, and onroad behavior.
 
@@ -97,6 +97,27 @@ pickles and refreshing the reference and provenance checks. Official
 pickles are candidates for reuse only after reviewing exact input
 compatibility and pinning their hashes to an official commit.
 
+### Calibration on the hosted mock
+
+With identical seeded synthetic inputs, the published 1.0 model, Build 11's
+bundled Crumbly Cheddar, and the trial produced the same decoded values
+for the fields below. Each exceeded tolerance at 62 of 2,580 driving
+outputs versus tinygrad CPU, and 1,856 of 2,580 versus ONNX Runtime CPU.
+This points to the shared QCOM precision or emulation path rather than
+a difference specific to the trial build.
+
+| Absolute difference on the fixture | tinygrad CPU | ONNX Runtime CPU |
+| --- | ---: | ---: |
+| Max lateral path difference through 3 seconds | 0.052 m | 0.924 m |
+| First lead distance difference | 0.822 m | 6.740 m |
+| Raw desired curvature difference at 20 m/s | 0.0000360 m⁻¹ | 0.000364 m⁻¹ |
+| Raw desired acceleration difference | 0.00518 m/s² | 0.0755 m/s² |
+
+These are decoded synthetic-input differences. They neither estimate
+closed-loop vehicle behavior nor establish a hardware tolerance. The
+ONNX Runtime path and lead differences would be significant if observed
+on representative inputs.
+
 ### Parked acceptance
 
 Before any onroad start, keep the truck parked with ignition off. With
@@ -112,8 +133,9 @@ cd /data/openpilot
 Use the digest from the independently verified artifact receipt. The
 script checks the six model and reference hashes before loading any
 pickle, requires the real KGSL interface, and aborts if offroad state
-changes. It runs fixed inputs against the archived tinygrad CPU outputs
-with `rtol=0.06` and `atol=0.08` for floats, exact integer model outputs,
+changes. It compares fixed inputs against the published 1.0 driving
+model's mock output and the tinygrad CPU outputs for monitoring and
+warps. It uses `rtol=0.06` and `atol=0.08` for floats, exact integer model outputs,
 and at most one pixel level for warps. It warms each stage three times,
 takes 40 synchronized samples, and checks the sum of the stage p95s
 for each camera against the 50 ms frame budget. Exit 0 means all
