@@ -29,6 +29,7 @@ URL = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*://|www\.)\S+|[\w.-]+\.[a-z]{2,}/\S
 # where alerts come from: selfdriveState texts (events) and offroad alerts; shown through alert_text() in both layouts
 EVENT_SOURCES = ("openpilot/selfdrive/selfdrived/events.py", "openpilot/sunnypilot/selfdrive/selfdrived/events.py",
                  "openpilot/sunnypilot/selfdrive/selfdrived/events_base.py")
+GUIDE = "openpilot/selfdrive/ui/layouts/training_guide.py"  # the larger layout's training guide, drawn through alert_text()
 ALERT_DISPLAY = ("openpilot/selfdrive/ui/onroad/alert_renderer.py", "openpilot/selfdrive/ui/widgets/offroad_alerts.py",
                  "openpilot/selfdrive/ui/mici/layouts/offroad_alerts.py")
 
@@ -98,10 +99,10 @@ def alert_residue(text: str) -> bool:
   return bool(brand._ALERT_WORD.search(URL.sub("", text)))
 
 
-def event_strings() -> dict[tuple[str, int], str]:
+def event_strings(sources: tuple[str, ...] = EVENT_SOURCES) -> dict[tuple[str, int], str]:
   """Every string literal in the event sources that names openpilot or sunnypilot, by (file, line)."""
   found: dict[tuple[str, int], str] = {}
-  for rel in EVENT_SOURCES:
+  for rel in sources:
     tree = ast.parse((ROOT / rel).read_text())
     docstrings = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr)}  # license headers and docs, never shown
     for node in ast.walk(tree):
@@ -262,6 +263,52 @@ class TestAlertsUseTheName(unittest.TestCase):
     for _ in range(100):
       alert_text("openpilot Unavailable")
     self.assertEqual(brand._alert_text.cache_info().misses, 1)
+
+
+class TestTrainingGuideUsesTheName(unittest.TestCase):
+  @classmethod
+  def setUpClass(cls):
+    cls.texts = set(event_strings((GUIDE,)).values())
+
+  def test_scan_finds_the_guide_texts(self):
+    self.assertTrue({"Welcome to openpilot", "openpilot is an advanced driver assistance system.",
+                     "Congratulations! You have completed openpilot training."} <= self.texts)
+
+  def test_every_guide_text_names_rivpilot(self):
+    for text in sorted(self.texts):
+      with self.subTest(text):
+        if text in ALERT_KEEP:
+          self.assertEqual(alert_text(text, text), text)
+        else:
+          self.assertFalse(alert_residue(alert_text(text, text)), f"the guide would show {alert_text(text, text)!r}")
+    self.assertEqual(alert_text("Welcome to openpilot", "Welcome to openpilot"), "Welcome to RivPilot")
+
+  def test_every_translation_names_rivpilot(self):
+    for po in sorted(Path(str(TRANSLATIONS_DIR)).glob("app_*.po")):
+      translations, _ = load_translations(po)
+      for msgid in sorted(self.texts & set(translations)):
+        shown = alert_text(display_name(translations[msgid], msgid), msgid)  # as _wrap() draws tr()'s result
+        with self.subTest(f"{po.name}: {msgid}"):
+          if msgid in ALERT_KEEP:
+            self.assertEqual(shown, display_name(translations[msgid], msgid))
+          else:
+            self.assertFalse(alert_residue(shown), f"{po.name} would show {shown!r}")
+
+  def test_comma_openpilot_and_its_links_stay(self):
+    kept = "To read more about openpilot, visit github.com/commaai/openpilot and join the community at discord.comma.ai."
+    assert kept in self.texts
+    self.assertEqual(alert_text(kept, kept), kept)
+    self.assertEqual(alert_text("Mehr über openpilot", kept), "Mehr über openpilot")  # a translation of it stays too
+    self.assertEqual(alert_text("Read more at docs.comma.ai/limitations.", None), "Read more at docs.comma.ai/limitations.")
+
+  def test_guide_draws_every_text_through_alert_text(self):
+    source = (ROOT / GUIDE).read_text()
+    assert "alert_text(tr(span.text), span.text)" in source
+    self.assertEqual(source.count("tr(span.text)"), 1)
+
+  def test_alert_keep_is_still_used(self):
+    offroad = {a["text"] for a in json.loads(OFFROAD_ALERTS.read_text()).values()}
+    self.assertEqual(ALERT_KEEP - self.texts - set(event_strings().values()) - offroad, set(), "ALERT_KEEP lists unused texts")
 
 
 class TestMultilang(unittest.TestCase):

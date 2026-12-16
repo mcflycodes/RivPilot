@@ -10,8 +10,9 @@ left alone, and the text this module sees is UI copy only: params, file paths, n
 text never pass through it. Text that is truthfully about sunnypilot itself, its sunnylink service, servers,
 sponsor program and terms, stays as written (KEEP, REWORD).
 
-Alerts (onroad selfdriveState texts and offroad alerts, both layouts) also call the installed product "openpilot":
-alert_text() shows that as RivPilot too, at display time only. Event data, logs and messages are unchanged.
+Alerts (onroad selfdriveState texts and offroad alerts, both layouts) and the larger layout's training guide also call
+the installed product "openpilot": alert_text() shows that as RivPilot too, at display time only. Event data, logs and
+messages are unchanged.
 """
 from functools import cache, lru_cache
 import json
@@ -61,8 +62,11 @@ REWORD_TRANSLATED = {
     "Vous devez accepter les conditions d'utilisation de sunnypilot pour utiliser RivPilot.",
 }
 
-# Alert texts where "openpilot" or "sunnypilot" truly means that project, not the installed product: shown as written.
-ALERT_KEEP: frozenset[str] = frozenset()
+# Alert and training guide texts (as written in the source) where "openpilot" or "sunnypilot" truly means that project,
+# not the installed product: shown as written, in every language.
+ALERT_KEEP: frozenset[str] = frozenset({
+  "To read more about openpilot, visit github.com/commaai/openpilot and join the community at discord.comma.ai.",
+})
 
 
 def _replace(match: re.Match) -> str:
@@ -92,18 +96,19 @@ def display_name(text, source=None):
   return _rename(_WORD, text) if "unnypilot" in text or "UNNYPILOT" in text else text
 
 
-@lru_cache(maxsize=256)
-def _alert_text(text: str) -> str:
-  if text in ALERT_KEEP:
+@lru_cache(maxsize=512)
+def _alert_text(text: str, source: str | None) -> str:
+  if text in ALERT_KEEP or source in ALERT_KEEP:
     return text
   text = display_name(text)
   return _rename(_ALERT_WORD, text) if "pilot" in text.lower() else text
 
 
-def alert_text(text):
-  """An alert's text as shown: the installed product is RivPilot, whether the text says sunnypilot or openpilot.
-  Memoized, so the onroad screen pays for it once per distinct alert, not per frame."""
-  return _alert_text(text) if isinstance(text, str) else text
+def alert_text(text, source=None):
+  """An alert's or guide text's text as shown: the installed product is RivPilot, whether it says sunnypilot or openpilot.
+  source is the untranslated string, if text is a translation. Memoized, so a screen pays for it once per distinct text,
+  not per frame."""
+  return _alert_text(text, source if isinstance(source, str) else None) if isinstance(text, str) else text
 
 
 @cache

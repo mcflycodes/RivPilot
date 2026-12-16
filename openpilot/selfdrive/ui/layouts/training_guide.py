@@ -7,6 +7,7 @@ import raylib_nb as rl
 from openpilot.common.basedir import BASEDIR
 from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.multilang import tr, tr_noop
+from openpilot.system.ui.lib.rivpilot_brand import alert_text
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.button import Button
@@ -84,7 +85,7 @@ def _wrap(paragraph: Paragraph, font_size: int, max_width: float) -> list[list[t
   """Word wrap a paragraph of space separated styled spans into lines of (text, span) runs."""
   parts = paragraph if isinstance(paragraph, tuple) and not isinstance(paragraph, Span) else (paragraph,)
   spans = [Span(p) if isinstance(p, str) else p for p in parts]
-  words = [(word, span) for span in spans for word in tr(span.text).split()]
+  words = [(word, span) for span in spans for word in alert_text(tr(span.text), span.text).split()]
 
   def width(text: str, span: Span) -> float:
     return measure_text_cached(_font(span.bold), text, font_size).x
