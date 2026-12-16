@@ -22,7 +22,9 @@ if [[ ${1:-} == in-container ]]; then
   touch /dev/ion
   # The pinned 1.0 tinygrad needs a real QCOM GPU for the model targets.
   # Pass the Panda Git directory for its embedded version without packaging Git metadata.
-  GIT_DIR=/panda-git PANDA_DEBUG_BUILD=1 tools/release/build_native.sh --minimal --cache-disable -j2 \
+  export GIT_DIR=/panda-git GIT_WORK_TREE=/data/openpilot/panda
+  git rev-parse --short=8 HEAD
+  PANDA_DEBUG_BUILD=1 tools/release/build_native.sh --minimal --cache-disable -j2 \
     openpilot/common openpilot/cereal msgq_repo panda openpilot/system/loggerd \
     openpilot/system/camerad openpilot/selfdrive/pandad openpilot/selfdrive/controls/lib/longitudinal_mpc_lib \
     openpilot/selfdrive/locationd openpilot/selfdrive/ui
@@ -81,6 +83,21 @@ panda_git=$(git -C panda rev-parse --absolute-git-dir)
 docker run --rm -e CI --mount "type=bind,src=$trial_root/tree,dst=/data/openpilot" \
   --mount "type=bind,src=$panda_git,dst=/panda-git,readonly" \
   rivpilot-trial:agnos bash /data/openpilot/tools/rivpilot/build-trial-arm.sh in-container
+# Confirm the shipped services resolve their libraries using the untouched AGNOS image.
+docker run --rm --mount "type=bind,src=$trial_root/tree,dst=/data/openpilot,readonly" \
+  rivpilot-trial:agnos bash -euo pipefail -c '
+    cd /data/openpilot
+    for binary in openpilot/system/camerad/camerad openpilot/selfdrive/pandad/pandad \
+      openpilot/system/loggerd/{loggerd,encoderd,bootlog} \
+      openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/acados_ocp_solver_pyx.so; do
+      echo "Checking dynamic dependencies of $binary"
+      dependencies=$(ldd "$binary")
+      printf "%s\n" "$dependencies"
+      if grep -q "not found" <<< "$dependencies"; then
+        exit 1
+      fi
+    done
+  '
 docker image rm rivpilot-trial:agnos
 sudo chown -Rh "$(id -u):$(id -g)" "$trial_root/tree"
 python3 tools/rivpilot/trial_manifest.py create "$trial_root/tree" "$trial_root/output/receipt.json"
