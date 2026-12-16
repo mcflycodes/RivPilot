@@ -37,6 +37,24 @@ class TestRivianGap(OpenpilotTestCase):
       gap.update(51, personality, 3.)
       assert gap.active_reduction == 0.
 
+  def test_nonfinite_gap_reference(self):
+    params = Params()
+    params.put(FOLLOW, -20, block=True)
+    mpc = LongitudinalMpc()
+    mpc.gap = RivianGap(params)
+    mpc.set_cur_state(10., 0.)
+    mpc.v_solution[:] = 11.
+    mpc.v_solution[-1] = np.nan
+    solver = Mock(wraps=mpc.solver)
+    mpc.solver = solver
+    for expected in (mpc.gap.reference(get_T_FOLLOW(), 10.), 0.):
+      solver.set.reset_mock()
+      mpc.update(None, log.RadarState())
+      refs = [ref[0] for _, key, ref in (call.args for call in solver.set.call_args_list) if key == "yref"]
+      assert len(refs) == len(mpc.v_solution) and np.isfinite(refs).all()
+      np.testing.assert_allclose(refs, expected)
+      mpc.gap.reference = Mock(return_value=np.full_like(mpc.v_solution, np.nan))
+
   def test_solver_inputs(self):
     params = Params()
     stock, default, closer = LongitudinalMpc(), LongitudinalMpc(), LongitudinalMpc()

@@ -10,7 +10,7 @@ from openpilot.selfdrive.ui.sunnypilot.layouts.settings.cruise_sub_layouts.speed
 from openpilot.selfdrive.ui.sunnypilot import rivian_camera, rivian_gap
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.multilang import tr, tr_noop
-from openpilot.system.ui.sunnypilot.widgets.list_view import toggle_item_sp, option_item_sp, simple_button_item_sp
+from openpilot.system.ui.sunnypilot.widgets.list_view import button_item_sp, toggle_item_sp, option_item_sp, simple_button_item_sp
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.scroller_tici import Scroller
 
@@ -84,6 +84,9 @@ class CruiseLayout(Widget):
     )
 
     self._gap_items = [
+      button_item_sp(rivian_gap.TITLES[key], lambda k=key: rivian_gap.label(k), description=rivian_gap.HELP[key],
+                     callback=lambda k=key: rivian_gap.cycle(k), enabled=ui_state.is_offroad)
+      if key != rivian_gap.LINK else
       simple_button_item_sp(lambda k=key: rivian_gap.TITLES[k] + " · " + rivian_gap.label(k),
                             callback=lambda k=key: rivian_gap.cycle(k), enabled=ui_state.is_offroad, button_width=1000)
       for key in rivian_gap.TITLES

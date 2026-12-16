@@ -352,9 +352,11 @@ class LongitudinalMpc:
       # feed the danger constraint, so leave both untouched. Estimate stage speeds from
       # the previous solution, using current speed on initialization or a large reset.
       speed = np.maximum(self.v_solution, 0.)
-      if abs(speed[0] - self.x0[1]) > 2.:
+      if not np.isfinite(self.v_solution).all() or abs(speed[0] - self.x0[1]) > 2.:
         speed = np.full_like(speed, self.x0[1])
-      self.yref[:,0] = self.gap.reference(t_follow, speed)
+      reference = self.gap.reference(t_follow, speed)
+      if np.isfinite(reference).all():
+        self.yref[:,0] = reference
     for i in range(N):
       self.solver.set(i, "yref", self.yref[i])
     self.solver.set(N, "yref", self.yref[N][:COST_E_DIM])

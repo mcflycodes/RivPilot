@@ -3,9 +3,10 @@ from openpilot.selfdrive.ui.sunnypilot.rivian_camera import is_rivian
 from openpilot.selfdrive.ui.ui_state import ui_state
 
 TITLES = {FOLLOW: "Following time", STOP: "Stop gap", LINK: "Link gap to personality"}
+BRAKING_HELP = "A closer gap leaves less room if the car ahead brakes hard."
 HELP = {
-  FOLLOW: "Adjust RivPilot's following time for all personalities. Negative follows closer. Default 0%.",
-  STOP: "Target gap behind a stopped car at cruise settings up to 50 km/h (31 mph). Default 6 m.",
+  FOLLOW: f"Negative values shorten the gap for all personalities. Default 0%. {BRAKING_HELP}",
+  STOP: f"Shorter gaps apply only at set speeds up to about 50 km/h (30 mph). Default 6 m. {BRAKING_HELP}",
   LINK: "Aggressive uses the selected stop gap. Standard uses the midpoint. Relaxed uses 6 m.",
 }
 
