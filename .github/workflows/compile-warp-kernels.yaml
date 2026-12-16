@@ -8,6 +8,7 @@ env:
 
 jobs:
   compile_warps:
+    if: github.repository == 'sunnypilot/sunnypilot'
     strategy:
       matrix:
         include:
@@ -74,6 +75,7 @@ jobs:
           if-no-files-found: error
 
   create_pr:
+    if: github.repository == 'sunnypilot/sunnypilot'
     needs: compile_warps
     runs-on: ubuntu-24.04
     steps:

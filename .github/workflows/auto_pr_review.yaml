@@ -5,6 +5,7 @@ on:
 
 jobs:
   labeler:
+    if: github.repository == 'sunnypilot/sunnypilot'
     name: review
     permissions:
       contents: read
@@ -38,7 +39,7 @@ jobs:
   update-pr-labels:
     name: Update fork's PR Labels
     runs-on: ubuntu-latest
-    if: (github.event.pull_request.head.repo.fork && (contains(github.event_name, 'pull_request') && github.event.action == 'synchronize'))
+    if: github.repository == 'sunnypilot/sunnypilot' && ((github.event.pull_request.head.repo.fork && (contains(github.event_name, 'pull_request') && github.event.action == 'synchronize')))
     env:
       PR_LABEL: 'dev'
       TRUST_FORK_PR_LABEL: 'trust-fork-pr'
