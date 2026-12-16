@@ -3,11 +3,29 @@ import math
 from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.interfaces import RadarInterfaceBase
-from opendbc.car.rivian.values import DBC
+from opendbc.car.rivian.values import DBC, RivianFlags
 from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
 
 RADAR_START_ADDR = 0x500
 RADAR_MSG_COUNT = 32
+
+
+TRACK_TIMEOUT_NS = 500_000_000
+
+
+class TrackFreshness:
+  """Track reception independently of the fingerprint window and the last-track trigger."""
+  def __init__(self):
+    self.seen: dict[int, int] = {}
+    self.now = 0
+
+  def update(self, packets) -> bool:
+    for timestamp, messages in packets:
+      self.now = timestamp
+      for addr, data, bus in messages:
+        if bus == 1 and RADAR_START_ADDR <= addr < RADAR_START_ADDR + RADAR_MSG_COUNT and len(data) == 8:
+          self.seen[addr] = timestamp
+    return len(self.seen) == RADAR_MSG_COUNT and self.now - min(self.seen.values()) < TRACK_TIMEOUT_NS
 
 
 def get_radar_can_parser(CP):
@@ -22,25 +40,29 @@ class RadarInterface(RadarInterfaceBase):
     self.trigger_msg = RADAR_START_ADDR + RADAR_MSG_COUNT - 1
 
     self.expect_tracks = bool(CP_SP.flags & RivianFlagsSP.LONGITUDINAL_HARNESS_UPGRADE)
-    self.last_frame_ns = None
+    self.tracks = TrackFreshness()
+    self.angle = bool(CP.flags & RivianFlags.ANGLE_HARNESS)
+    self.started = None
+    self.last_report = None
 
   def update(self, can_strings):
     ret = super().update(can_strings)
     if self.expect_tracks:
-      if self.rcp is None:
-        if ret is not None:
-          ret.errors.radarFault = True
-      else:
-        # A missing last track also removes the trigger for the normal can_valid check.
-        now = self.rcp._last_update_nanos
-        if ret is not None or self.last_frame_ns is None:
-          self.last_frame_ns = now
-        elif now - self.last_frame_ns >= 500_000_000:
-          self.pts.clear()
-          self.updated_messages.clear()
+      ready = self.tracks.update(can_strings)
+      now = self.tracks.now
+      if self.started is None:
+        self.started = now
+      if not ready and (self.angle or now - self.started >= TRACK_TIMEOUT_NS):
+        # Keep radard informed even when the last track never arrives.
+        self.pts.clear()
+        self.updated_messages.clear()
+        if self.last_report is None or now - self.last_report >= 50_000_000:
           ret = structs.RadarData()
-          ret.errors.radarFault = True
-          self.last_frame_ns = now
+          ret.errors.radarUnavailableTemporary = True
+        else:
+          ret = None
+      if ret is not None:
+        self.last_report = now
     return ret
 
   def _update(self, rcp, updated_messages):
