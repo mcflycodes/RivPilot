@@ -53,7 +53,7 @@ class TestRivianSpeed(unittest.TestCase):
     self.assertEqual(self.create().camera.limit, 0.)
 
   def test_plausibility(self):
-    for units, low, high in [(1, 13, 75), (0, 20, 130)]:
+    for units, low, high in [(1, 13, 85), (0, 20, 140)]:
       self.camera = CameraLimit()
       for bad in (1, low - 1, high + 1, 253, 254, 255):
         self.feed(bad, units=units)
@@ -151,7 +151,7 @@ class TestRivianSpeed(unittest.TestCase):
     self.feed(25)
     for _ in range(100):
       fault = rng.choice([{"age": 1.}, {"valid": False}, {"corrupt": True}, {"status": 1}, {"bus": 0}])
-      self.feed(rng.randrange(26, 76), **fault)
+      self.feed(rng.randrange(26, 86), **fault)
       self.assertAlmostEqual(self.camera.limit, 25 * CV.MPH_TO_MS)
 
   def test_flicker(self):

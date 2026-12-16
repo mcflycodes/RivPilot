@@ -8,7 +8,7 @@ On comma four, open **Settings → Driving** while offroad. Changes apply on the
 
 **Limit offset** defaults to Profile (Aggressive +15%, Standard +8%, Relaxed +0%). Choose a percentage for the same offset in every profile. The sign shows the limit before the offset. The driver’s set speed and the vehicle ceiling always apply. Autospeed can choose a lower speed. Normal cruise jerk and deceleration limits apply, so actual speed may exceed the target during a slowdown.
 
-Only the truck camera supplies limits. A reading must remain sound for two seconds, within 5.5 m/s to 75 mph or 130 km/h in the cluster units. A drop of at least 15 mph from the accepted sign needs another reading of that value within 3 km, separated by two seconds of no sign or another plausible sign. Checksum, status or unit faults cancel confirmation. Missing or stale frames interrupt qualification without counting as separation.
+Only the truck camera supplies limits. A reading must remain sound for two seconds, within 5.5 m/s to 85 mph or 140 km/h in the cluster units. A drop of at least 15 mph from the accepted sign needs another reading of that value within 3 km, separated by two seconds of no sign or another plausible sign. Checksum, status or unit faults cancel confirmation. Missing or stale frames interrupt qualification without counting as separation.
 
 Before a sign qualifies there is no camera cap. A qualified sign survives cruise disengagement, camera expiry and camera faults. It clears when the onroad planner exits, including at drive end or a planner restart. This prevents carrying a sign into an unrelated drive. Missed signs, exits, work zones and conditional plates can leave the wrong limit in force indefinitely. Watch the road and adjust the set speed as needed.
 

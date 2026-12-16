@@ -95,7 +95,7 @@ class CameraLimit:
     self.last_sign = stamp
     raw = signals["ACM_tsrSpdDisClsMain"].get_raw_value(data)
     speed = raw * (CV.MPH_TO_MS if self.units else CV.KPH_TO_MS)
-    if raw > (75 if self.units else 130) or 0 < speed < 5.5:
+    if raw > (85 if self.units else 140) or 0 < speed < 5.5:
       self._fault("status" if raw >= 253 else "implausible")
       return
     self._sample(speed, stamp)
