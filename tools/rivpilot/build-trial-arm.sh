@@ -45,18 +45,34 @@ df -h /
 INCLUDE_BIG_MODEL=1 tools/release/release_files.py | xargs -0 cp -pR --parents -t "$trial_root/tree" --
 rm "$trial_root/tree/.lfsconfig"
 
-# Use the manifest's raw alternative, with the same hash the device verifies after unsparsifying.
+# Verify both hashes from the same manifest used by the device updater.
 manifest=openpilot/common/hardware/comma/agnos.json
-url=$(jq -er '.[] | select(.name == "system") | .alt.url' "$manifest")
-hash=$(jq -er '.[] | select(.name == "system") | .hash_raw' "$manifest")
-curl --fail --silent --show-error --location --retry 5 --remove-on-error "$url" -o "$trial_root/system.img"
-printf '%s  %s\n' "$hash" "$trial_root/system.img" | sha256sum --check
-sudo mount -o loop,ro "$trial_root/system.img" "$trial_root/agnos"
+url=$(jq -er '.[] | select(.name == "system") | .url' "$manifest")
+sparse_hash=$(jq -er '.[] | select(.name == "system") | .hash' "$manifest")
+raw_hash=$(jq -er '.[] | select(.name == "system") | .hash_raw' "$manifest")
+curl --fail --silent --show-error --location --retry 5 --remove-on-error "$url" -o "$trial_root/system.img.xz"
+xz -d "$trial_root/system.img.xz"
+printf '%s  %s\n' "$sparse_hash" "$trial_root/system.img" | sha256sum --check
+if ! /usr/bin/python3 -c 'import requests'; then
+  sudo apt-get update -qq
+  sudo apt-get install -y -qq python3-requests
+fi
+/usr/bin/python3 - "$trial_root/system.img" "$trial_root/system.raw.img" <<'PYTHON'
+import sys
+from openpilot.common.hardware.comma.agnos import unsparsify
+
+with open(sys.argv[1], 'rb') as sparse, open(sys.argv[2], 'wb') as raw:
+  for chunk in unsparsify(sparse):
+    raw.write(chunk)
+PYTHON
+rm "$trial_root/system.img"
+printf '%s  %s\n' "$raw_hash" "$trial_root/system.raw.img" | sha256sum --check
+sudo mount -o loop,ro "$trial_root/system.raw.img" "$trial_root/agnos"
 trap 'sudo umount "$trial_root/agnos"' EXIT
 sudo tar --numeric-owner -C "$trial_root/agnos" -cf - . | docker import - rivpilot-trial:agnos
 sudo umount "$trial_root/agnos"
 trap - EXIT
-rm "$trial_root/system.img"
+rm "$trial_root/system.raw.img"
 df -h /
 
 panda_git=$(git -C panda rev-parse --absolute-git-dir)
