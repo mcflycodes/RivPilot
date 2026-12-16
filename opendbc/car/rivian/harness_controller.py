@@ -12,6 +12,7 @@ GearShifter = structs.CarState.GearShifter
 
 # The stock ACM answers an ACC stalk press within ~30 ms when it takes it. If it hasn't after this long, it declined.
 ACM_ENGAGE_TIMEOUT_FRAMES = 50  # 0.5 s
+RADAR_RECOVERY_FRAMES = 100  # one second at 100 Hz
 
 
 def create_angle_steering(packer, frame, angle, active):
@@ -57,6 +58,7 @@ class HarnessController:
     # set by the host: False while openpilot has a no-entry condition and would refuse to engage
     self.openpilot_engageable = True
     self.long_session = False
+    self.radar_recovery = RADAR_RECOVERY_FRAMES
     # set here when a driver ACC engage request was hidden from the ACM; the host reads and clears it
     self.engage_request_blocked = False
     self.engage_request_prev = False
@@ -142,6 +144,10 @@ class HarnessController:
       # before carControl can react. The VDM tolerates only a few missing frames before it reports an
       # implausible command, after which the ACM can shut itself down until the truck is restarted.
       # Nothing about the safety checks changes; openpilot just agrees with them sooner.
+      if not HS.radar_ready and self.long_session:
+        self.radar_recovery = 0
+      elif HS.radar_ready:
+        self.radar_recovery = min(self.radar_recovery + 1, RADAR_RECOVERY_FRAMES)
       long_allowed = ((HS.radar_ready or self.long_session) and CC.longActive and CS.out.cruiseState.enabled and
                       CS.out.gearShifter == GearShifter.drive and not CS.out.gasPressed and not CS.out.brakePressed and not panda_blocked)
       self.long_session = long_allowed
@@ -150,6 +156,8 @@ class HarnessController:
         if HS.radar_ready:
           accel = actuators.accel + float(np.interp(CS.out.vEgo, HarnessControllerParams.ACCEL_FF_DRAG_BP, HarnessControllerParams.ACCEL_FF_DRAG_V))
         accel = float(np.clip(accel, HarnessControllerParams.ACCEL_MIN, HarnessControllerParams.ACCEL_MAX))
+        if accel > 0:
+          accel *= self.radar_recovery / RADAR_RECOVERY_FRAMES
       else:
         accel = 0.0
       HS.acc_fault_recorder.record_command(accel, CC.enabled, long_allowed)

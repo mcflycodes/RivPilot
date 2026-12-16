@@ -68,6 +68,7 @@ class HarnessCarState:
     self.filtered_stalk_request = 0
     self.acc_fault_recorder = AccFaultRecorder()
     self.permission_lost = False
+    self.transport_lost = False
     self._bus_was_valid = False
 
     # set speed kept here: the ACM's own set speed is not on the bus
@@ -115,7 +116,8 @@ class HarnessCarState:
       self.acm_fault_supervisor_state = int(cp_cam.vl["ACM_Status"]["ACM_FaultSupervisorState"])
       self.torque_tx_refused = bool(can_parsers[Bus.main].vl_all["ACM_lkaHbaCmd"]["ACM_lkaStrToqReq"])
       vdm_adas_status = self.filter_stalk_requests(vdm_adas_status, ret, cp)
-      self.permission_lost = self.lateral_permission_lost(ret, cp, can_parsers[Bus.main])
+      self.permission_lost = self.lateral_permission_lost(ret, cp, can_parsers[Bus.main]) or self.transport_lost
+      self.transport_lost = False
     # Only the set-speed and resume counters bridge short gaps. Never synthesize a relay or a gesture.
     if vdm_adas_status:
       self.filtered_stalk_request = int(vdm_adas_status[-1]["VDM_UserAdasRequest"])

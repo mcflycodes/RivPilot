@@ -114,6 +114,30 @@ class TestOutputScenarios(unittest.TestCase):
     truck.step(long_active=True, accel=-1.)
     self.assertEqual(truck.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], 0.)
 
+  def test_radar_recovery_ramp(self):
+    truck = Truck(long_kit=True, alpha_long=True)
+    truck.run(10)
+    truck.engage_acc()
+
+    def request(accel):
+      truck.step(long_active=True, accel=accel)
+      return truck.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"]
+
+    full = request(1.)
+    braking = request(-1.)
+    truck.send_tracks = False
+    truck.run(55, long_active=True, accel=1.)
+    self.assertEqual(request(1.), 0.)
+    truck.send_tracks = True
+    while truck.frame % 5:
+      self.assertEqual(request(1.), 0.)
+    self.assertLess(request(1.), full * .1)
+    self.assertEqual(request(-1.), braking)
+    values = [request(1.) for _ in range(100)]
+    self.assertEqual(values, sorted(values))
+    self.assertAlmostEqual(values[47], full * .5, delta=.05)
+    self.assertEqual(values[-1], full)
+
   def test_random_stalls_and_bursts(self):
     rng = random.Random(157)
     for speed in (2., 5., 10., 20., 30.):
