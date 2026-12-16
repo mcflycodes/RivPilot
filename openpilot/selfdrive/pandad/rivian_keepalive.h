@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -48,13 +49,56 @@ public:
     return false;
   }
 
+  static constexpr int MAX_LAG_COUNTS = 30;  // three steering wheel degrees
+
+  void vehicle_state(float angle, float speed, bool cruise) {
+    measured = 16384 + std::clamp(static_cast<int>(std::round(angle * 10)), -5000, 5000);
+    acc = cruise;
+    // Same jerk model as rivian.h, without Panda's 1 m/s speed allowance.
+    const float v = std::max(1.f, speed);
+    const float jerk = 3.f + 9.81f * 0.06f;
+    const float delta = jerk * 15.2f * 3.08f * 57.29578f * (1.f / (v * v) + 0.00054457f) * 10.f / 100.f;
+    max_step = std::min(25, static_cast<int>(delta + 1.f));
+  }
+
+  bool releasing() const { return release_ns != 0; }
+
+  void discard(uint32_t addr, uint8_t bus, const uint8_t *dat, size_t len, uint64_t now_ns) {
+    Slot *s = find(addr, bus);
+    if (!s || len != s->len) return;
+    // Account for the missing host counter, opposite to inserting a fill.
+    s->offset = (s->offset + COUNTER_MOD - 1) % COUNTER_MOD;
+    if (angle_active || torque_active || (addr == 0x110 && (dat[1] & 0x30)) || (addr == 0x120 && (dat[3] & 0x10))) {
+      release_ns = now_ns;
+    }
+  }
+
+  // A queued inactive packet from before the release cannot acknowledge it.
+  void acknowledge(uint64_t sent_ns) {
+    if (sent_ns > release_ns && !angle_active && !torque_active) release_ns = 0;
+  }
+
   // Call for every frame of a real sendcan message. Remembers tracked frames and, if a previous fill
   // shifted that message's counter, rewrites counter and checksum in place. Returns true if dat changed.
   bool on_frame(uint32_t addr, uint8_t bus, uint8_t *dat, size_t len, uint64_t now_ns) {
     Slot *s = find(addr, bus);
     if (s == nullptr || len != s->len) return false;
 
-    const bool limited = addr == 0x110 && limit_angle(dat, now_ns);
+    bool limited = false;
+    if (addr == 0x110) {
+      angle_active = (dat[1] & 0x30) != 0;
+      limited = limit_angle(dat, now_ns);
+    } else if (addr == 0x120) {
+      torque_active = (dat[3] & 0x10) != 0;
+      if (releasing()) {
+        dat[2] = 0x80;  // zero torque, request disabled
+        dat[3] &= 0x0f;
+        limited = true;
+      }
+    } else if (addr == 0x100 && releasing()) {
+      dat[2] = (dat[2] & 0x1f) | (acc ? 0x20 : 0);
+      limited = true;
+    }
     memcpy(s->last, dat, len);
     s->last_ns = now_ns;
 
@@ -155,7 +199,12 @@ private:
   uint64_t angle_us = 0;
   int credit_us = 0;
   int last_angle = -1;
-  int last_target = -1;
+  int measured = 16384;
+  int max_step = 25;
+  bool acc = false;
+  bool angle_active = false;
+  bool torque_active = false;
+  uint64_t release_ns = 0;
 
   bool limit_angle(uint8_t *dat, uint64_t now_ns) {
     const uint64_t now_us = now_ns / 1000;
@@ -163,16 +212,21 @@ private:
     angle_us = now_us;
     const int target = (dat[2] << 7) | (dat[3] >> 1);
     int sent = target;
-    if ((dat[1] & 0x30) && last_angle >= 0) {
-      // Never catch up faster than card's speed-dependent slew. Allow a
-      // single count to converge when the requested angle stops moving.
-      const int step = std::min({25, credit_us / 400, std::max(1, std::abs(target - last_target))});
+    if (angle_active && last_angle >= 0 && !releasing()) {
+      const int step = std::min(max_step, credit_us / 400);
       sent = std::clamp(target, last_angle - step, last_angle + step);
-      credit_us -= 400 * std::abs(sent - last_angle);
+      if (std::abs(target - sent) > MAX_LAG_COUNTS) {
+        release_ns = now_ns;
+      } else {
+        credit_us -= 400 * std::abs(sent - last_angle);
+      }
     }
-    last_target = target;
+    if (releasing()) {
+      dat[1] &= 0xcf;
+      sent = measured;
+    }
     last_angle = sent;
-    if (sent == target) return false;
+    if (!releasing() && sent == target) return false;
     dat[2] = sent >> 7;
     dat[3] = ((sent & 0x7f) << 1) | (dat[3] & 1);
     return true;

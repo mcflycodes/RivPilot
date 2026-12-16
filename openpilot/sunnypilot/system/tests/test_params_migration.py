@@ -296,6 +296,19 @@ class TestRivPilotMigration(OpenpilotTestCase):
       manager.manager_init()
       log.assert_called()
 
+  def test_slot_exception_removes_selection(self):
+    self.params.put("ModelManager_ActiveBundle", {"runner": "tinygrad"}, block=True)
+    with patch("openpilot.sunnypilot.models.helpers.get_selected_bundle", side_effect=RuntimeError):
+      self.boot()
+    assert self.params.get("ModelManager_ActiveBundle") is None
+
+  def test_archive_read_error(self):
+    from openpilot.sunnypilot.system.params_migration import _read_snapshot
+    self.backup.write_bytes(b"{}")
+    with patch.object(Path, "read_bytes", side_effect=PermissionError), self.assertRaises(PermissionError):
+      _read_snapshot(self.backup)
+    assert self.backup.read_bytes() == b"{}"
+
   def test_model_validation_error(self):
     with patch("openpilot.sunnypilot.system.params_migration._validate_rivian_models", side_effect=OSError):
       self.boot()
