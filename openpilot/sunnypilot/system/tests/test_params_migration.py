@@ -5,10 +5,14 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
-from openpilot.common.params import Params
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+from openpilot.common.params import Params, ParamKeyFlag
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.sunnypilot.system.params_migration import TORQUE_CONTROL_TUNE_MIGRATION_VERSION, _migrate_model_bundle_slots, \
-  _migrate_torque_control_tune
+  _migrate_torque_control_tune, migrate_rivpilot, run_migration
 
 
 class TestModelBundleSlotMigration(OpenpilotTestCase):
@@ -65,3 +69,270 @@ class TestTorqueControlTuneMigration(OpenpilotTestCase):
     params.put("TorqueControlTune", 0.0, block=True)
     _migrate_torque_control_tune(params)
     assert params.get("TorqueControlTune") == 0.0
+
+
+class TestRivPilotMigration(OpenpilotTestCase):
+  def setup_method(self):
+    self.params = Params()
+    self.active = Path(self.params.get_param_path())
+    self.backup = self.active.with_suffix(".rivpilot-v1.json")
+    self.params.put("CarPlatformBundle", {"brand": "rivian"}, block=True)
+
+  def seed(self, **values):
+    for key, value in values.items():
+      (self.active / key).write_bytes(str(value).encode())
+
+  def boot(self):
+    migrate_rivpilot(self.params)
+    for flag in (ParamKeyFlag.CLEAR_ON_MANAGER_START, ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION,
+                 ParamKeyFlag.CLEAR_ON_OFFROAD_TRANSITION, ParamKeyFlag.CLEAR_ON_IGNITION_ON):
+      self.params.clear_all(flag)
+    run_migration(self.params)
+
+  def test_owner_and_second_boot(self):
+    from openpilot.selfdrive.controls.lib.rivian_speed import camera_mode, camera_offset
+    self.seed(SpeedLimitMode=3, SpeedLimitOffsetType=2, SpeedLimitValueOffset=12, RivPilotPersonalitySpeedOffset=0,
+              SunnylinkEnabled=1, RivianEnhancedMads=1, RivianForceTorqueSteerReq=1, Mads=0, SPStopDistance=3,
+              LaneCenteringEnabled=1, SmartCruiseControlMap=1, SmartCruiseControlVision=1, SpeedLimitPolicy=3)
+    self.boot()
+    assert camera_mode(self.params) == 3 and camera_offset(self.params) == 12
+    assert self.params.get_bool("SunnylinkEnabled") and not self.params.get_bool("Mads")
+    assert not self.params.get_bool("SmartCruiseControlMap") and not self.params.get_bool("SmartCruiseControlVision")
+    assert self.params.get("SpeedLimitPolicy") == 0
+    assert self.backup.stat().st_mode & 0o777 == 0o600
+    saved = self.backup.read_bytes()
+    for key in ("RivianEnhancedMads", "RivianForceTorqueSteerReq", "SPStopDistance", "LaneCenteringEnabled"):
+      assert not (self.active / key).exists()
+      assert key in json.loads(saved)
+    assert "CarPlatformBundle" not in json.loads(saved)
+    self.seed(SpeedLimitMode=0)
+    state = {f.name: f.read_bytes() for f in self.active.iterdir()}
+    self.boot()
+    assert state == {f.name: f.read_bytes() for f in self.active.iterdir()}
+    assert self.backup.read_bytes() == saved
+
+  def test_defaults(self):
+    self.boot()
+    assert self.params.get("SpeedLimitMode") == 1
+    assert self.params.get("SpeedLimitValueOffset") == 0
+    assert self.params.get("SunnylinkEnabled", return_default=True) is False
+
+  def test_corrupt(self):
+    self.seed(SpeedLimitMode="broken", SpeedLimitOffsetType=1, SpeedLimitValueOffset=27, RivPilotPersonalitySpeedOffset=1,
+              SunnylinkEnabled=9, MadsSteeringMode=-1, LongitudinalPersonality=55, ModelManager_ActiveBundle='{"minimumSelectorVersion":21}')
+    self.boot()
+    for key in ("SpeedLimitMode", "SpeedLimitValueOffset", "SunnylinkEnabled", "MadsSteeringMode", "LongitudinalPersonality"):
+      assert self.params.get(key) == self.params.get_default_value(key)
+    assert not self.params.get_bool("RivPilotPersonalitySpeedOffset")
+    assert self.params.get("ModelManager_ActiveBundle") is None
+
+  def test_interrupted(self):
+    # Stop before each conversion and the completion marker. An unsupported positive fixed
+    # offset must never be reinterpreted as a percentage after a partial rewrite.
+    for index in range(10):
+      self.params.clear_all()
+      self.backup.unlink(missing_ok=True)
+      self.params.put("CarPlatformBundle", {"brand": "rivian"}, block=True)
+      self.seed(SpeedLimitMode=2, SpeedLimitOffsetType=1, SpeedLimitValueOffset=18, RivPilotPersonalitySpeedOffset=1)
+      writes = iter(range(10))
+      put = self.params.put
+
+      def interrupt(key, value, block, writes=writes, index=index, put=put):
+        if next(writes) == index:
+          raise InterruptedError
+        put(key, value, block=block)
+
+      with patch.object(self.params, "put", interrupt), patch.object(self.params, "put_bool", interrupt), self.assertRaises(InterruptedError):
+        migrate_rivpilot(self.params)
+      from openpilot.selfdrive.controls.lib.rivian_speed import camera_offset
+      assert camera_offset(self.params) == 0
+      saved = self.backup.read_bytes()
+      self.boot()
+      assert self.backup.read_bytes() == saved
+      assert self.params.get("SpeedLimitMode") == 1
+      assert self.params.get("SpeedLimitValueOffset") == 0
+      assert not self.params.get_bool("RivPilotPersonalitySpeedOffset")
+
+  def test_snapshot_failure(self):
+    self.seed(SpeedLimitMode=2)
+    with patch("os.link", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+      self.boot()
+    assert not self.backup.exists() and self.params.get("SpeedLimitMode") == 2
+    self.boot()
+    assert self.params.get("SpeedLimitMode") == 1
+
+  def test_harnesses_and_restored_settings(self):
+    from opendbc.car.rivian.tests.harness_sim import Truck
+    from opendbc.safety import ALTERNATIVE_EXPERIENCE as AE
+    from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
+    from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
+    from openpilot.selfdrive.controls.lib.rivian_speed import camera_offset
+    for angle, kit in ((False, False), (True, False), (True, True)):
+      self.params.clear_all()
+      self.backup.unlink(missing_ok=True)
+      truck = Truck(angle=angle, long_kit=kit, alpha_long=kit)
+      cp, sp = truck.CP, truck.CP_SP
+      self.params.put("CarParamsPersistent", cp.to_bytes(), block=True)
+      self.seed(Mads=1, MadsMainCruiseAllowed=0, MadsUnifiedEngagementMode=0, MadsSteeringMode=1,
+                SpeedLimitOffsetType=2, RivPilotPersonalitySpeedOffset=1)
+      self.boot()
+      assert self.backup.exists()
+      assert camera_offset(self.params) is None
+      set_car_specific_params(cp, sp, self.params)
+      set_alternative_experience(cp, sp, self.params)
+      assert self.params.get("MadsSteeringMode") == (1 if angle else 2)
+      assert self.params.get_bool("MadsUnifiedEngagementMode") != angle
+      if angle:
+        assert self.params.get("MadsMainCruiseAllowed") is False
+      assert bool(cp.alternativeExperience & AE.MADS_PAUSE_LATERAL_ON_BRAKE) == angle
+      assert bool(cp.alternativeExperience & AE.MADS_DISENGAGE_LATERAL_ON_BRAKE) != angle
+      self.seed(SpeedLimitPolicy=1, SmartCruiseControlMap=1, SmartCruiseControlVision=1)
+      self.boot()
+      planner = LongitudinalPlannerSP(cp, sp, None)
+      assert all(not hasattr(planner, name) for name in ("resolver", "scc", "sla"))
+
+  @patch("openpilot.selfdrive.modeld.helpers.chestnut_present", new=lambda: False)
+  def test_partial_model(self):
+    import hashlib
+    self.params.put("ModelManager_ActiveBundle", {
+      "minimumSelectorVersion": 21, "runner": "tinygrad",
+      "models": [{"artifact": {"fileName": "test.pkl", "downloadUri": {"sha256": hashlib.sha256(b"complete").hexdigest()}}}],
+    }, block=True)
+    model = self.active.parent / "test.pkl"
+    model.write_bytes(b"complete")
+    with patch("openpilot.sunnypilot.models.helpers.Paths.model_root", return_value=str(self.active.parent)):
+      self.boot()
+      assert self.params.get("ModelManager_ActiveBundle") is not None
+      model.write_bytes(b"comp")
+      self.boot()
+    assert self.params.get("ModelManager_ActiveBundle") is None
+    # No chestnut hardware: leave the inactive slot for its own catalog validation.
+    assert self.params.get("ModelManager_ActiveBundleChestnut") is not None
+
+  def test_other_brand(self):
+    self.params.put("CarPlatformBundle", {"brand": "toyota"}, block=True)
+    self.seed(SpeedLimitMode=2, SpeedLimitPolicy=3, SmartCruiseControlVision=1)
+    state = {f.name: f.read_bytes() for f in self.active.iterdir()}
+    migrate_rivpilot(self.params)
+    assert not self.backup.exists()
+    assert state == {f.name: f.read_bytes() for f in self.active.iterdir()}
+
+  def test_missing_fingerprint(self):
+    self.params.remove("CarPlatformBundle")
+    self.seed(RivianEnhancedMads=0, SpeedLimitMode=2)
+    self.boot()
+    saved = self.backup.read_bytes()
+    assert not self.params.get_bool("RivPilotSettingsMigrated")
+    self.params.put("CarPlatformBundle", {"brand": "rivian"}, block=True)
+    self.boot()
+    assert self.params.get("SpeedLimitMode") == 1 and self.backup.read_bytes() == saved
+
+  @patch.dict("os.environ", RAYLIB_BACKEND="headless")
+  def test_settings_before_fingerprint(self):
+    from unittest.mock import MagicMock
+    from openpilot.selfdrive.ui.sunnypilot.layouts.settings.steering_sub_layouts import mads_settings
+    from openpilot.selfdrive.ui.sunnypilot import rivian_camera
+    self.seed(MadsUnifiedEngagementMode=0, MadsSteeringMode=1, MadsMainCruiseAllowed=0,
+              SpeedLimitMode=2, SpeedLimitOffsetType=2, SpeedLimitValueOffset=9)
+    self.boot()
+    with patch.object(mads_settings, "ui_state", CP=None, params=self.params), patch.object(rivian_camera, "ui_state", params=self.params):
+      layout = MagicMock()
+      layout._mads_limited_settings = mads_settings.MadsSettingsLayout._mads_limited_settings
+      layout._settings_brand = mads_settings.MadsSettingsLayout._settings_brand
+      mads_settings.MadsSettingsLayout._update_toggles(layout)
+      assert self.params.get("MadsSteeringMode") == 1
+      assert self.params.get("MadsUnifiedEngagementMode") is False
+      assert self.params.get("MadsMainCruiseAllowed") is False
+      assert rivian_camera.label(False) == "information"
+      assert rivian_camera.label(True) == "9%"
+
+  def test_bad_archive(self):
+    for data in (b"{", b"", b"[]", b'{"Mads":"zz"}', b'{"Mads":1}', b"\xff"):
+      with self.subTest(data=data):
+        self.params.remove("RivPilotSettingsMigrated")
+        self.seed(SpeedLimitMode=2)
+        self.backup.write_bytes(data)
+        self.boot()
+        assert self.backup.with_suffix(".json.corrupt").read_bytes() == data
+        assert self.params.get("SpeedLimitMode") == 1
+
+  def test_manager_survives_disk_error(self):
+    from openpilot.system.manager import manager
+    with (patch.object(manager, "save_bootlog"), patch.object(manager, "register", return_value="test"),
+          patch.object(manager, "migrate_rivpilot", side_effect=PermissionError), patch.object(manager.cloudlog, "exception") as log):
+      manager.manager_init()
+      log.assert_called()
+
+  def test_model_validation_error(self):
+    with patch("openpilot.sunnypilot.system.params_migration._validate_rivian_models", side_effect=OSError):
+      self.boot()
+
+  def test_readback_failure(self):
+    self.seed(SpeedLimitMode=2)
+    with patch.object(self.params, "put"):
+      migrate_rivpilot(self.params)
+    assert not self.params.get_bool("RivPilotSettingsMigrated")
+    self.boot()
+    assert self.params.get("SpeedLimitMode") == 1
+
+  def test_rollback_then_update(self):
+    self.seed(SpeedLimitMode=3, SpeedLimitOffsetType=2, SpeedLimitValueOffset=15)
+    self.boot()
+    saved = self.backup.read_bytes()
+    self.params.remove("RivPilotSettingsMigrated")
+    self.seed(SpeedLimitMode=0, SpeedLimitValueOffset=-5)
+    self.boot()
+    assert self.params.get("SpeedLimitMode") == 0
+    assert self.params.get("SpeedLimitValueOffset") == -5
+    assert self.backup.read_bytes() == saved
+
+  def test_deferred_owner_edits(self):
+    self.params.remove("CarPlatformBundle")
+    self.seed(RivianEnhancedMads=1, SpeedLimitMode=3, SpeedLimitValueOffset=18, SpeedLimitOffsetType=2)
+    self.boot()
+    self.params.put("CarPlatformBundle", {"brand": "rivian"}, block=True)
+    self.params.remove("SpeedLimitValueOffset")
+    self.seed(SpeedLimitMode=2)
+    self.boot()
+    assert self.params.get("SpeedLimitMode") == 1
+    assert self.params.get("SpeedLimitValueOffset") == 0
+
+  def test_whitespace(self):
+    self.seed(SpeedLimitMode=" 0\n", SpeedLimitOffsetType=" 2", SpeedLimitValueOffset="-5 ", Mads="0\n")
+    self.boot()
+    assert self.params.get("SpeedLimitMode") == 0
+    assert self.params.get("SpeedLimitValueOffset") == -5
+    assert not self.params.get_bool("Mads")
+    assert (self.active / "Mads").read_bytes() == b"0"
+
+  def test_state_and_stale_temp(self):
+    state = self.backup.with_suffix(".state")
+    tmp = self.backup.with_suffix(".tmp")
+    tmp.write_bytes(b"partial")
+    self.params.remove("CarPlatformBundle")
+    self.seed(RivianEnhancedMads=1, SpeedLimitMode=3)
+    self.boot()
+    assert not tmp.exists()
+    assert json.loads(state.read_bytes())["status"] == "deferred"
+    self.params.put("CarPlatformBundle", {"brand": "rivian"}, block=True)
+    self.seed(SpeedLimitMode=0)
+    with patch.object(self.params, "put", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+      migrate_rivpilot(self.params)
+    pending = json.loads(state.read_bytes())
+    assert pending["status"] == "in progress"
+    assert pending["values"]["SpeedLimitMode"] == b"0".hex()
+    assert pending["values"]["RivianEnhancedMads"] == b"1".hex()
+    assert state.stat().st_mode & 0o777 == 0o600
+    self.boot()
+    assert json.loads(state.read_bytes()) == {"status": "complete"}
+
+  def test_bootlog_filters_unknown(self):
+    from openpilot.system.manager import helpers
+    self.seed(RivianEnhancedMads=1, SpeedLimitMode=2)
+    with patch.object(helpers.threading, "Thread") as thread:
+      helpers.save_bootlog()
+      root = Path(thread.call_args.kwargs["args"][0])
+      assert (root / self.active.name / "SpeedLimitMode").read_bytes() == b"2"
+      assert not (root / self.active.name / "RivianEnhancedMads").exists()
+      with patch.object(helpers.subprocess, "call"):
+        thread.call_args.kwargs["target"](str(root))

@@ -87,5 +87,5 @@ def set_car_specific_params(CP: structs.CarParams, CP_SP: structs.CarParamsSP, p
     params.put_bool("MadsUnifiedEngagementMode", True, block=True)
 
   # no ACC MAIN button for these brands
-  if CP.brand in MADS_NO_ACC_MAIN_BUTTON:
+  if CP.brand in MADS_NO_ACC_MAIN_BUTTON and not rivian_angle(CP):
     params.remove("MadsMainCruiseAllowed")
