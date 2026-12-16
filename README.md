@@ -1,9 +1,10 @@
 # RivPilot 1.0 (trial)
 
 RivPilot is experimental driver assistance for Gen 1 Rivian R1T and R1S vehicles with a
-comma four. RivPilot 1.0 is [sunnypilot](https://github.com/sunnypilot/sunnypilot) 1.0,
-which carries [comma.ai openpilot](https://github.com/commaai/openpilot) 1.0, plus a thin
-Rivian layer: openpilot → sunnypilot → RivPilot. It sits next to
+comma four. RivPilot 1.0 is [sunnypilot](https://github.com/sunnypilot/sunnypilot) 1.0
+(master [`273a337e40`](https://github.com/sunnypilot/sunnypilot/commit/273a337e4017665a383d8dbbc1f2fd9735d769a9),
+sunnypilot version 2026.003.000), which carries [comma.ai openpilot](https://github.com/commaai/openpilot)
+1.0, plus a thin Rivian layer: openpilot → sunnypilot → RivPilot. It sits next to
 [AdventurePilot](https://github.com/AdventurePilotDev/AdventurePilot), another sunnypilot
 fork for Rivian vehicles, not downstream of it; RivPilot borrows its work with credit where it
 helps. Upstream functionality and limitations remain unless a RivPilot change says otherwise.

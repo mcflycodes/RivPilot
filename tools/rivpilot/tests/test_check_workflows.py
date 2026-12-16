@@ -15,6 +15,13 @@ class TestRepositoryWorkflows(unittest.TestCase):
   def test_repository_passes(self):
     self.assertEqual(cw.check(), [])
 
+  def test_opendbc_idioms(self):
+    self.assertTrue(cw.guarded("github.repository == 'sunnypilot/opendbc' && always()"))
+    self.assertEqual(cw.runner_problems("${{ github.repository == 'commaai/opendbc' && 'namespace-profile-amd64-8x16' || 'ubuntu-latest' }}"), [])
+    wf = workflow("on: workflow_dispatch\njobs:\n  pypi-publish:\n    runs-on: ubuntu-latest\n")
+    problems = cw.check_workflow("release.yml", wf, cw.OPENDBC_RUNS_HERE, "sunnypilot/opendbc")
+    assert len(problems) == 1 and "sunnypilot/opendbc" in problems[0]
+
 
 class TestGuard(unittest.TestCase):
   def test_guard_forms(self):
@@ -70,12 +77,14 @@ class TestWorkflowsThatRunHere(unittest.TestCase):
       "    steps:",
       "    - run: echo ${{ secrets.DEPLOY_KEY }}",
       "    - run: echo ${{ secrets.GITHUB_TOKEN }}",
+      "    - run: echo ${{ secrets.HF_TOKEN }}",
       "    - if: " + GUARD,
       "      run: echo ${{ secrets.OTHER }}",
     ]))
     problems = cw.check_workflow("tests.yaml", wf)
-    self.assertEqual(len(problems), 1)
+    self.assertEqual(len(problems), 2)
     assert "DEPLOY_KEY" in problems[0]
+    assert "HF_TOKEN" in problems[1]
 
   def test_reusable_workflow_call(self):
     wf = workflow("on: pull_request\njobs:\n  a:\n    uses: ./.github/workflows/sunnypilot-build-model.yaml\n    secrets: inherit\n")

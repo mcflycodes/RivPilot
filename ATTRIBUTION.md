@@ -1,16 +1,24 @@
 # Attribution
 
-RivPilot 1.0 (branch `sp-1.0`) is built from the projects below, pinned at the commits listed.
+RivPilot 1.0 (branch `sp-1.0`) is a trial under development, not a release. It is built from
+the projects below, pinned at the commits listed.
 Every file keeps its own copyright and license notices, and the git history of each project is
 preserved. A pull request that changes a pin, takes a sunnypilot sync or ports code from
 another project updates this file in the same change.
+
+RivPilot is not affiliated with, endorsed by or sponsored by Rivian Automotive, comma.ai,
+sunnypilot or AdventurePilot. All trademarks belong to their owners.
+
+This software is licensed under a custom license requiring permission for use.
+
+This project uses software from Haibin Wen and SUNNYPILOT LLC and is licensed under a custom license requiring permission for use.
 
 ## Base
 
 | Project | Repository | Commit | License |
 |---|---|---|---|
 | openpilot 1.0 | [commaai/openpilot](https://github.com/commaai/openpilot) | [`5df3948e31e94c423a7402d06a19d7c3cf64383d`](https://github.com/commaai/openpilot/commit/5df3948e31e94c423a7402d06a19d7c3cf64383d) ("release: openpilot 1.0"), taken in through sunnypilot's sync | MIT, [`LICENSE`](LICENSE) |
-| sunnypilot | [sunnypilot/sunnypilot](https://github.com/sunnypilot/sunnypilot) | [`273a337e4017665a383d8dbbc1f2fd9735d769a9`](https://github.com/sunnypilot/sunnypilot/commit/273a337e4017665a383d8dbbc1f2fd9735d769a9) (master, sync #2196) | sunnypilot custom license, [`LICENSE.md`](LICENSE.md); openpilot-derived parts MIT |
+| sunnypilot | [sunnypilot/sunnypilot](https://github.com/sunnypilot/sunnypilot) | [`273a337e4017665a383d8dbbc1f2fd9735d769a9`](https://github.com/sunnypilot/sunnypilot/commit/273a337e4017665a383d8dbbc1f2fd9735d769a9) (master, sync #2196; sunnypilot version 2026.003.000) | sunnypilot custom license, [`LICENSE.md`](LICENSE.md); openpilot-derived parts MIT |
 
 ## Submodules
 
@@ -45,7 +53,7 @@ adapted.
 
 | Change | Donor repository and commit | Author | Paths | Adaptations |
 |---|---|---|---|---|
-| None yet | | | | |
+| comma four panda recovery on SPI, kit left owner-managed (#114) | RivPilot `dev-1.0` [`caa4164f74`](https://github.com/mcflycodes/RivPilot/commit/caa4164f748fae0fb7f63c03c5dc13904c153967) (#113: `519678f875`, `f6e5187c24`, `7feec84be7`) | RivPilot | `openpilot/selfdrive/pandad/pandad.py`, `openpilot/selfdrive/pandad/tests/test_pandad_internal.py`, `openpilot/selfdrive/selfdrived/alerts_offroad.json`, `openpilot/common/params_keys.h` | Adapted to sunnypilot's pandad and panda SPI handles; sunnypilot's automatic kit updater call removed |
 
 ## Not covered
 

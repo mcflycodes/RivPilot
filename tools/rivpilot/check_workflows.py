@@ -7,15 +7,20 @@ repository guard (or be `if: false`), so publishing, model uploads, Discourse po
 pull_request_target jobs and jobs that need upstream secrets never start in this repository. The
 workflows that do run here may only use GitHub's standard hosted runners and no upstream secrets.
 
-Run after every upstream sync; CI runs it on every pull request. See docs/RIVPILOT_SYNC.md.
+Run after every upstream sync; CI runs it on every pull request. `--opendbc` audits the workflows of
+the opendbc submodule instead, which run in this repository on its sp-1.0-opendbc branch. See
+docs/RIVPILOT_SYNC.md.
 """
+import argparse
 import re
 import sys
 from pathlib import Path
 
 import yaml
 
-WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS = ROOT / ".github" / "workflows"
+OPENDBC_WORKFLOWS = ROOT / "opendbc_repo" / ".github" / "workflows"
 
 # workflows allowed to run in RivPilot: tests on standard runners, nothing that publishes
 RUNS_HERE = {
@@ -24,8 +29,8 @@ RUNS_HERE = {
   "docs.yaml",
   "cereal_validation.yaml",
   "test-big-warp.yaml",
-  "test_models.yml",
 }
+OPENDBC_RUNS_HERE = {"tests.yml"}
 
 # GitHub's standard hosted runners, free for public repositories; larger and self-hosted runners are not
 STANDARD_RUNNERS = {
@@ -36,11 +41,11 @@ STANDARD_RUNNERS = {
 # triggers that never belong to a workflow running here
 FORBIDDEN_TRIGGERS = {"pull_request_target", "schedule", "issue_comment", "workflow_run"}
 
-# secrets an unguarded step may read: GITHUB_TOKEN is the run's own token; test_models only uses
-# HF_TOKEN as optional download authentication and falls back to anonymous downloads without it
-ALLOWED_SECRETS = {"*": {"GITHUB_TOKEN"}, "test_models.yml": {"HF_TOKEN"}}
+# the only secret an unguarded step may read: the run's own token
+ALLOWED_SECRETS = {"GITHUB_TOKEN"}
 
-UPSTREAM_GUARDS = {"github.repository == 'sunnypilot/sunnypilot'", "github.repository == 'commaai/openpilot'"}
+UPSTREAM_GUARDS = {f"github.repository == '{repo}'" for repo in
+                   ("sunnypilot/sunnypilot", "commaai/openpilot", "sunnypilot/opendbc", "commaai/opendbc")}
 SECRET = re.compile(r"secrets\.([A-Za-z0-9_]+)")
 QUOTED = re.compile(r"'([^']+)'")
 
@@ -99,8 +104,8 @@ def runner_problems(runs_on) -> list[str]:
   for label in labels:
     label = str(label)
     if "${{" in label:
-      # upstream picks larger runners only inside comma's own repository
-      if "github.repository == 'commaai/openpilot'" in label:
+      # upstream picks larger runners only inside comma's own repositories
+      if "github.repository == 'commaai/openpilot'" in label or "github.repository == 'commaai/opendbc'" in label:
         continue
       bad = [q for q in QUOTED.findall(label) if q not in STANDARD_RUNNERS]
       if bad:
@@ -110,47 +115,53 @@ def runner_problems(runs_on) -> list[str]:
   return problems
 
 
-def check_workflow(name: str, workflow: dict) -> list[str]:
+def check_workflow(name: str, workflow: dict, runs_here: set[str] = RUNS_HERE, upstream: str = "sunnypilot/sunnypilot") -> list[str]:
   jobs = workflow.get("jobs") or {}
-  if name not in RUNS_HERE:
-    return [f"{name}: job {job!r} can run in RivPilot; add github.repository == 'sunnypilot/sunnypilot' && to its `if:`"
+  if name not in runs_here:
+    return [f"{name}: job {job!r} can run in RivPilot; add github.repository == '{upstream}' && to its `if:`"
             for job, spec in jobs.items() if not guarded(spec.get("if"))]
 
   problems = [f"{name}: trigger {t!r} is not allowed in a workflow that runs here" for t in sorted(triggers(workflow) & FORBIDDEN_TRIGGERS)]
-  allowed = ALLOWED_SECRETS["*"] | ALLOWED_SECRETS.get(name, set())
   for job, spec in jobs.items():
     if guarded(spec.get("if")):
       continue
     problems += [f"{name}: job {job!r}: {p}" for p in runner_problems(spec.get("runs-on"))]
     uses = spec.get("uses")
-    if uses and not (uses.startswith("./.github/workflows/") and Path(uses).name in RUNS_HERE):
+    if uses and not (uses.startswith("./.github/workflows/") and Path(uses).name in runs_here):
       problems.append(f"{name}: job {job!r} calls {uses}, which is not a workflow that runs here")
     if spec.get("secrets") == "inherit":
       problems.append(f"{name}: job {job!r} passes all secrets to {uses}")
     for step in spec.get("steps") or []:
       if guarded(step.get("if")):
         continue
-      for secret in sorted(set(SECRET.findall(yaml.safe_dump(step))) - allowed):
+      for secret in sorted(set(SECRET.findall(yaml.safe_dump(step))) - ALLOWED_SECRETS):
         problems.append(f"{name}: job {job!r} step {step.get('name') or step.get('uses') or step.get('run', '')[:40]!r} reads secrets.{secret}")
   return problems
 
 
-def check(directory: Path = WORKFLOWS) -> list[str]:
+def check(directory: Path = WORKFLOWS, runs_here: set[str] = RUNS_HERE, upstream: str = "sunnypilot/sunnypilot") -> list[str]:
   problems = []
   files = sorted(p for p in directory.iterdir() if p.suffix in (".yml", ".yaml"))
   for path in files:
-    problems += check_workflow(path.name, yaml.safe_load(path.read_text()) or {})
-  missing = RUNS_HERE - {p.name for p in files}
-  problems += [f"{name}: listed in RUNS_HERE but missing" for name in sorted(missing)]
+    problems += check_workflow(path.name, yaml.safe_load(path.read_text()) or {}, runs_here, upstream)
+  missing = runs_here - {p.name for p in files}
+  problems += [f"{name}: listed as running here but missing" for name in sorted(missing)]
   return problems
 
 
 def main() -> int:
-  problems = check()
+  parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+  parser.add_argument("--opendbc", action="store_true", help="audit opendbc_repo's workflows (the sp-1.0-opendbc branch)")
+  args = parser.parse_args()
+  if args.opendbc:
+    directory, runs_here, upstream = OPENDBC_WORKFLOWS, OPENDBC_RUNS_HERE, "sunnypilot/opendbc"
+  else:
+    directory, runs_here, upstream = WORKFLOWS, RUNS_HERE, "sunnypilot/sunnypilot"
+  problems = check(directory, runs_here, upstream)
   for problem in problems:
     print(problem)
   if not problems:
-    print(f"ok: only {', '.join(sorted(RUNS_HERE))} can run in RivPilot, on standard runners")
+    print(f"ok: only {', '.join(sorted(runs_here))} can run in RivPilot, on standard runners")
   return 1 if problems else 0
 
 

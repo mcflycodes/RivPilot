@@ -12,22 +12,34 @@ history or an unpinned branch tip.
    keep RivPilot's `README.md` and `ATTRIBUTION.md`; keep the `opendbc` URL and branch in
    `.gitmodules`; in workflows take sunnypilot's change and keep the repository guards.
    `LICENSE` and `LICENSE.md` must match sunnypilot's byte for byte. If `LICENSE.md` changed,
-   recheck the acknowledgments in the README against it.
+   recheck the acknowledgments in `README.md` and `ATTRIBUTION.md` against it.
 3. **Pin the submodules.** Take sunnypilot's new gitlinks for every submodule except
    `opendbc_repo`. For opendbc, merge sunnypilot's new opendbc pin into `sp-1.0-opendbc` through
-   its own pull request, then point the gitlink at the merged tip. Push submodule commits only
-   to `https://mcflycodes@github.com/mcflycodes/RivPilot.git`, named explicitly: a submodule's
-   `origin` may be someone else's repository.
-4. **Record it.** Update the pins in `ATTRIBUTION.md` and fill in the PR: the sunnypilot and
-   openpilot commits, every submodule pin that moved, and anything upstream changed in Rivian,
-   MADS, speed limit, pandad or params code (`git diff <old> <new> -- '*rivian*'` in both trees).
-5. **Re-test.** `python tools/rivpilot/check_workflows.py` must pass: a new upstream workflow
+   its own pull request, then point the gitlink at the merged tip. On that branch run
+   `python tools/rivpilot/check_workflows.py --opendbc`: opendbc's workflows run in this
+   repository on `sp-1.0-opendbc`, so every job it lists (publishing to PyPI, scheduled updates,
+   `pull_request_target` comments) gets `github.repository == 'sunnypilot/opendbc' &&` in that
+   pull request.
+4. **Push safely.** Run `./lfs.py pull --exclude ""` on the merged branch first: it downloads
+   every LFS object the branch references and fails if one is missing from sunnypilot's bucket.
+   Then push with the hook's upload turned off and the RivPilot URL named explicitly, never a
+   remote name, for the parent and for submodule commits alike (a submodule's `origin` may be
+   someone else's repository):
+   `GIT_LFS_SKIP_PUSH=1 git push https://mcflycodes@github.com/mcflycodes/RivPilot.git sync/sp-<date>`.
+   Without `GIT_LFS_SKIP_PUSH=1` the repository's pre-push hook tries to upload LFS objects to
+   sunnypilot's bucket. A RivPilot change that adds its own LFS files needs its own LFS storage first.
+5. **Record it.** Update `ATTRIBUTION.md` (the sunnypilot and openpilot commits, every submodule
+   pin, the acknowledgments if `LICENSE.md` changed) and the sunnypilot commit and version in
+   `README.md`. Fill in the PR: the sunnypilot and openpilot commits, every submodule pin that
+   moved, and anything upstream changed in Rivian, MADS, speed limit, pandad or params code
+   (`git diff <old> <new> -- '*rivian*'` in both trees).
+6. **Re-test.** `python tools/rivpilot/check_workflows.py` must pass: a new upstream workflow
    or job must be guarded, or added to its allow list if it is a test that belongs here. CI
    must pass `tests` (build, lint, unit tests, process replay) and `rivpilot` (opendbc,
    safety, mutation, Rivian tests). Compare failures and skips with the baseline below; any new
    one must be explained in the PR. A fresh `git clone --recurse-submodules` of the branch must
    succeed.
-6. **Merge with a merge commit**, never squash or rebase, so the sunnypilot parent stays in the
+7. **Merge with a merge commit**, never squash or rebase, so the sunnypilot parent stays in the
    history.
 
 ## Baseline
