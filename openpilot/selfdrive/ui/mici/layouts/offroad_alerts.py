@@ -23,6 +23,7 @@ from openpilot.system.ui.widgets.label import UnifiedLabel
 from openpilot.system.ui.widgets.scroller import NavScroller
 from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment, TextAlignmentVertical
 from openpilot.system.ui.lib.multilang import tr
+from openpilot.system.ui.lib.rivpilot_brand import display_name
 
 REFRESH_INTERVAL = 5.0  # seconds
 
@@ -380,8 +381,8 @@ class MiciOffroadAlerts(NavScroller):
       if update_available:
         # format: "version / branch / commit / date"
         parts = (pending_params["UpdaterNewDescription"] or "").split(" / ")
-        version = f"sunnypilot {parts[0]} ({parts[3]}) is ready to install. " if len(parts) > 3 else ""
-        update_alert_data.text = f"Update available. {version}Tap to update. Read the release notes at blog.comma.ai."
+        version = f"RivPilot {parts[0]} ({parts[3]}) is ready to install. " if len(parts) > 3 else ""
+        update_alert_data.text = f"Update available. {version}Tap to update. See mcflycodes/RivPilot on GitHub for release notes."
         update_alert_data.visible = True
         active_count += 1
       else:
@@ -397,7 +398,7 @@ class MiciOffroadAlerts(NavScroller):
       alert_json = pending_params[alert_data.key]
 
       if alert_json:
-        text = alert_json.get("text", "").replace("%1", alert_json.get("extra", ""))
+        text = display_name(alert_json.get("text", "")).replace("%1", alert_json.get("extra", ""))
 
       if text and not alert_data.visible:
         # Bump newly visible alerts to the top, severity sort keeps it at the top of its category

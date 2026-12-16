@@ -464,11 +464,15 @@ class TrainingGuide(Widget):
       dm_record,
       PhotoStep("max_speed", tr_noop("Adjust the Max Speed"), (
         tr_noop("Press + or - on your cruise control inputs to adjust the max speed shown in the upper left corner."),
-        tr_noop("This is only a maximum, not a set speed. openpilot may drive slower for curves, the road scene, red lights, and stop signs."),
+        (
+          tr_noop("This is only a maximum, not a set speed."),
+          tr_noop("openpilot may not stop for red lights or stop signs. Be ready to stop for them."),
+        ),
       ), tr_noop("Tap the max speed to continue"), "max_speed", TEAL, loader, MAX_SPEED_RECT, nxt),
       SectionStep(3, tr_noop("How to change lanes with openpilot"), (
         (
           tr_noop("If you are traveling above 20 mph (32 km/h), openpilot can perform a lane change."),
+          tr_noop("It won't start one while your car's blind spot monitor sees a vehicle on that side."),
           tr_noop("Keep in mind that it is not capable of checking if a lane change is safe. This is your job."),
           tr_noop("Once initiated, openpilot will change lanes regardless if another vehicle is present."),
         ),

@@ -62,7 +62,7 @@ class TrainingGuidePreDMTutorial(NavScroller):
       GreyBigButton("driver monitoring\ncheck", "scroll to continue",
                     gui_app.texture("icons_mici/setup/green_dm.png", 64, 64)),
       GreyBigButton("", "Next, we'll confirm comma four can see you."),
-      GreyBigButton("", "sunnypilot uses the cabin camera to monitor driver attentiveness."),
+      GreyBigButton("", "RivPilot uses the cabin camera to monitor driver attentiveness."),
       GreyBigButton("", "If it does not have a clear view of the driver, unplug and remount."),
       continue_button,
     ])
@@ -234,7 +234,7 @@ class TrainingGuideRecordFront(NavScroller):
     self._scroller.add_widgets([
       GreyBigButton("driver camera data", "do you want to share video data for training?",
                     gui_app.texture("icons_mici/setup/green_dm.png", 64, 64)),
-      GreyBigButton("", "Sharing your data with comma helps improve openpilot and sunnypilot for everyone."),
+      GreyBigButton("", "Sharing your data with comma helps improve openpilot and RivPilot for everyone."),
       self._accept_button,
       self._decline_button,
     ])
@@ -248,12 +248,12 @@ class TrainingGuideAttentionNotice(Scroller):
     continue_button.set_click_callback(continue_callback)
 
     self._scroller.add_widgets([
-      GreyBigButton("welcome to sunnypilot", "scroll to continue",
-                    gui_app.texture("icons_mici/setup/green_info.png", 64, 64)),
-      GreyBigButton("", "sunnypilot is a driver assistance system."),
+      GreyBigButton("welcome to RivPilot", "scroll to continue",
+                    gui_app.texture("rivpilot/icon.png", 150, 64)),
+      GreyBigButton("", "RivPilot is a driver assistance system."),
       GreyBigButton("", "It can assist with steering, accelerating, and braking."),
       GreyBigButton("", "It works with an attentive driver, not without one. You must be ready to take over at all times."),
-      GreyBigButton("", "sunnypilot is not a self-driving car. You are fully responsible for driving the car.",
+      GreyBigButton("", "RivPilot is not a self-driving car. You are fully responsible for driving the car.",
                     underline="not a self-driving car"),
       continue_button,
     ])
@@ -267,9 +267,9 @@ class TrainingGuideEngage(NavScroller):
     continue_button.set_click_callback(continue_callback)
 
     self._scroller.add_widgets([
-      GreyBigButton("engaging\nsunnypilot", "scroll to continue",
+      GreyBigButton("engaging\nRivPilot", "scroll to continue",
                     gui_app.texture("icons_mici/wheel.png", 64, 64)),
-      GreyBigButton("", "Engage sunnypilot with your cruise control buttons.",
+      GreyBigButton("", "Engage RivPilot with your cruise control buttons.",
                     gui_app.texture("icons_mici/offroad_alerts/green_wheel.png", 64, 64)),
       GreyBigButton("", "While engaged, you can override the accelerator and steering at any time."),
       GreyBigButton("", "Disengage at any time by pressing the brake or your car's cancel button."),
@@ -291,9 +291,10 @@ class TrainingGuideLaneChange(NavScroller):
     self._scroller.add_widgets([
       GreyBigButton("changing\nlanes", "scroll to continue",
                     gui_app.texture("icons_mici/onroad/turn_signal_left.png", 69, 64, flip_x=True)),
-      GreyBigButton("", "sunnypilot can perform assisted lane changes."),
-      GreyBigButton("", "Above 20 mph (32 km/h), signal and nudge the wheel to initiate."),
-      GreyBigButton("", "Check the lane is clear. Once started, sunnypilot won't stop for other cars.",
+      GreyBigButton("", "RivPilot can perform assisted lane changes."),
+      GreyBigButton("", "Above 20 mph (32 km/h), signal and nudge the wheel toward the new lane to start."),
+      GreyBigButton("", "It won't start while the blind spot monitor sees a car on that side."),
+      GreyBigButton("", "Check the lane is clear. Once started, RivPilot won't stop for other cars.",
                     gui_app.texture("icons_mici/onroad/blind_spot_left.png", 64, 64)),
       continue_button,
     ])
@@ -307,11 +308,13 @@ class TrainingGuideMaxSpeed(NavScroller):
     continue_button.set_click_callback(continue_callback)
 
     self._scroller.add_widgets([
-      GreyBigButton("sunnypilot adaptive cruise control", "scroll to continue",
+      GreyBigButton("RivPilot adaptive cruise control", "scroll to continue",
                     gui_app.texture("icons_mici/longitudinal/speed_dial.png", 75, 64)),
-      GreyBigButton("", "On certain supported cars, sunnypilot controls your speed."),
-      GreyBigButton("", "sunnypilot uses your set speed as a maximum, not a target speed to drive."),
-      GreyBigButton("", "It can slow for curves, stop for stop signs, stop for red lights, and more."),
+      GreyBigButton("", "On certain supported cars, RivPilot controls your speed."),
+      GreyBigButton("", "RivPilot uses your set speed as a maximum, not a target speed to drive."),
+      GreyBigButton("", "It can slow for curves and traffic ahead."),
+      GreyBigButton("", "It may not stop for stop signs or red lights. Be ready to stop for them.",
+                    underline="Be ready to stop"),
       GreyBigButton("", "Adjust the max speed using your cruise control buttons."),
       continue_button,
     ])
@@ -367,7 +370,7 @@ class TermsPage(Scroller):
 
     self._terms_header = GreyBigButton("terms of\nservice", "scroll to continue",
                                        gui_app.texture("icons_mici/setup/green_info.png", 64, 64))
-    self._must_accept_card = GreyBigButton("", "You must accept the Terms of Service to use sunnypilot.")
+    self._must_accept_card = GreyBigButton("", "You must accept sunnypilot's Terms of Service to use RivPilot.")
 
     self._scroller.add_widgets([
       self._terms_header,
