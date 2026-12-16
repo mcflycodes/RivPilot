@@ -34,6 +34,8 @@ SUBMODULES = ('msgq_repo', 'opendbc_repo', 'panda', 'rednose_repo', 'teleoprtc_r
 LFS_POINTER = re.compile(rb'version https://git-lfs.github.com/spec/v1\noid sha256:([0-9a-f]{64})\nsize (\d+)\n')
 STAMP = re.compile(r'1\.0-trial-[1-9][0-9]*-[1-9][0-9]*')
 MAX_FILE = 95 * 1024 * 1024
+RELEASE_NOTES = ' '.join(('RivPilot 1.0 trial build, not a release: sunnypilot 1.0 (master 273a337e40, version 2026.003.000,',
+                          'with openpilot 1.0) plus the Rivian layer. See ATTRIBUTION.md and docs/RIVPILOT_1_0_TRIAL.md.'))
 NATIVE = ('openpilot/system/camerad/camerad', 'openpilot/selfdrive/pandad/pandad',
           'openpilot/system/loggerd/loggerd', 'openpilot/system/loggerd/encoderd',
           'openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/acados_ocp_solver_pyx.so')
@@ -186,7 +188,7 @@ def create(root, receipt, comparison):
     'channel': CHANNEL,
     'openpilot': {
       'version': f'RivPilot {build}',
-      'release_notes': (root / 'CHANGELOG.md').read_text().split('\n\n', 1)[0],
+      'release_notes': RELEASE_NOTES,
       'git_commit': sha,
       'git_commit_date': git('show', '-s', "--format='%ct %ci'", sha),
       'git_origin': 'https://github.com/mcflycodes/RivPilot.git',

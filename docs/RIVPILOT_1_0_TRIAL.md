@@ -22,7 +22,8 @@ expires after 14 days.
    raw hash before importing the image into Docker.
 3. Builds inside that image the way sunnypilot does: with the image's own `/usr/local/venv`, the one the device
    runs, so the native services keep their RUNPATHs into it; with the same mock flags; with `scons --minimal`. Unlike sunnypilot's prebuilt, which downloads its two compiled networks, it compiles all
-   six model files itself (below). The Panda firmware is built without `RELEASE`, so the app and bootstub are
+   six model files itself (below), the driver-monitoring warps without benchmark runs as sunnypilot publishes them.
+   The Panda firmware is built without `RELEASE`, so the app and bootstub are
    **debug-signed**, with the pinned panda commit in their version string.
 4. Starts both model runtimes on tinygrad's a630 mock and records the parked-acceptance fixtures
    ([check-qcom-models.py](../tools/rivpilot/check-qcom-models.py)).
@@ -54,7 +55,7 @@ git blob and LFS files must match their pointer, so everything else in the tree 
 
 The build stamp is `1.0-trial-<run-id>-<attempt>`, in `RIVPILOT_BUILD`. `build.json` sets the version to
 `RivPilot 1.0-trial-<run-id>-<attempt>`, which is what the device shows. It also sets the channel
-`rivpilot-1.0-trial`, the commit and the origin. The native logs keep sunnypilot's compiled-in version
+`rivpilot-1.0-trial`, the commit, the origin and a one-line release note. The native logs keep sunnypilot's compiled-in version
 (`2026.003.000`), because `version.h` is unchanged.
 
 To check a download, compare the run's head SHA with the receipt, then:
