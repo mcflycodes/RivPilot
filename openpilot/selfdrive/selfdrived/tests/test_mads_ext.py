@@ -44,10 +44,13 @@ class Rig:
     self.mads = ModularAssistiveDrivingSystem(self)
     self.truck.run(20)
 
-  def step(self, *events, allowed=None, fresh=True, loss=False):
+  def step(self, *events, allowed=None, fresh=True, loss=False, expect_torque_brake_refusal=False):
     t = self.truck
     t.step(enabled=self.enabled, lat_active=self.mads.active, mads_available=self.mads.enabled_toggle,
-           long_active=self.enabled and self.CP.openpilotLongitudinalControl, accel=.25)
+           long_active=self.enabled and self.CP.openpilotLongitudinalControl, accel=.25, allow_refused=expect_torque_brake_refusal)
+    if expect_torque_brake_refusal:
+      # The unchanged torque controller sends the previous nonzero request on this edge.
+      assert t.refused == [(0x160, 0)]
     cs = t.car_state
     if loss:
       cs.buttonEvents = [structs.CarState.ButtonEvent(type="lkas", pressed=False)]
@@ -93,6 +96,31 @@ class TestMads(unittest.TestCase):
       r.tap()
       self.assertFalse(r.mads.enabled or r.CS_prev.buttonEvents)
       self.assertEqual(r.CP.alternativeExperience, 0)
+
+  def test_torque_retains_native_mismatch_handling(self):
+    for kit in (False, True):
+      r = Rig(angle=False, kit=kit)
+      r.truck.acc = True
+      r.step()
+      self.assertTrue(r.enabled and r.mads.active)
+      for _ in range(3):
+        r.step(allowed=False)
+      self.assertTrue(r.enabled and r.mads.active)
+      self.assertEqual(r.mads.lateral_mismatch_counter, 0)
+      r.truck.acc = False
+      r.truck.brake = True
+      r.step(expect_torque_brake_refusal=kit)
+      self.assertFalse(r.enabled or r.mads.enabled)
+
+  def test_angle_mismatch_even_with_mads_disabled(self):
+    r = Rig(enabled=False)
+    r.truck.acc = True
+    r.step()
+    r.step(allowed=False)
+    self.assertTrue(r.enabled)
+    r.step(allowed=False)
+    self.assertFalse(r.enabled)
+    self.assertTrue(r.events.has(E.controlsMismatch))
 
   def test_stalk_and_unified(self):
     for unified in (False, True):
