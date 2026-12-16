@@ -47,9 +47,11 @@ def unblock_stdout() -> None:
 def save_bootlog():
   # copy current params
   tmp = tempfile.mkdtemp()
-  params_dirname = pathlib.Path(Params().get_param_path()).name
+  params = Params()
+  known = {key.decode() for key in params.all_keys()}
+  params_dirname = pathlib.Path(params.get_param_path()).name
   params_dir = os.path.join(tmp, params_dirname)
-  shutil.copytree(Params().get_param_path(), params_dir, dirs_exist_ok=True)
+  shutil.copytree(params.get_param_path(), params_dir, dirs_exist_ok=True, ignore=lambda _, names: set(names) - known)
 
   def fn(tmpdir):
     env = os.environ.copy()

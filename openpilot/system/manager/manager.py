@@ -20,15 +20,22 @@ from openpilot.common.swaglog import cloudlog, add_file_handler
 from openpilot.common.version import get_build_metadata
 from openpilot.common.hardware.hw import Paths
 
-from openpilot.sunnypilot.system.params_migration import run_migration
+from openpilot.sunnypilot.system.params_migration import migrate_rivpilot, run_migration
 
 
 def manager_init() -> None:
-  save_bootlog()
+  try:
+    save_bootlog()
+  except OSError:
+    cloudlog.exception("Could not save bootlog")
 
   build_metadata = get_build_metadata()
 
   params = Params()
+  try:
+    migrate_rivpilot(params)
+  except Exception:
+    cloudlog.exception("RivPilot settings migration failed, will retry on next boot")
   params.clear_all(ParamKeyFlag.CLEAR_ON_MANAGER_START)
   params.clear_all(ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION)
   params.clear_all(ParamKeyFlag.CLEAR_ON_OFFROAD_TRANSITION)

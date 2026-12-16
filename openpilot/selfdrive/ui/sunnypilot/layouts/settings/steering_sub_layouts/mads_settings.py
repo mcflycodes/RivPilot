@@ -84,15 +84,20 @@ class MadsSettingsLayout(Widget):
     self._scroller.show_event()
 
   @staticmethod
-  def _mads_limited_settings() -> bool:
+  def _settings_brand() -> str:
     brand = ""
     if ui_state.is_offroad():
       bundle = ui_state.params.get("CarPlatformBundle")
-      if bundle:
+      if isinstance(bundle, dict):
         brand = bundle.get("brand", "")
     if not brand:
       brand = ui_state.CP.brand if ui_state.CP is not None else ""
 
+    return brand
+
+  @staticmethod
+  def _mads_limited_settings() -> bool:
+    brand = MadsSettingsLayout._settings_brand()
     if brand == "rivian":
       return ui_state.CP is None or not rivian_angle(ui_state.CP)
     elif brand == "tesla":
@@ -114,9 +119,11 @@ class MadsSettingsLayout(Widget):
   def _update_toggles(self):
     self._update_steering_mode_description(self._steering_mode.action_item.selected_button)
     if self._mads_limited_settings():
-      ui_state.params.remove("MadsMainCruiseAllowed")
-      ui_state.params.put_bool("MadsUnifiedEngagementMode", True)
-      ui_state.params.put("MadsSteeringMode", MadsSteeringModeOnBrake.DISENGAGE)
+      # Rivian restrictions are applied after fingerprinting. A missing CP cannot identify a torque truck.
+      if self._settings_brand() == "tesla":
+        ui_state.params.remove("MadsMainCruiseAllowed")
+        ui_state.params.put_bool("MadsUnifiedEngagementMode", True)
+        ui_state.params.put("MadsSteeringMode", MadsSteeringModeOnBrake.DISENGAGE)
 
       self._main_cruise_toggle.action_item.set_enabled(False)
       self._main_cruise_toggle.action_item.set_state(False)
