@@ -25,14 +25,12 @@ if [[ ${1:-} == in-container ]]; then
   echo "Building on AGNOS $AGNOS_VERSION"
   git config --global --add safe.directory '*'
 
-  # sunnypilot's build environment: a managed Python in a venv outside the tree, since AGNOS's own uv and pip shims
-  # remount / read-only.
-  unset RELEASE CERT
-  export UV_PROJECT_ENVIRONMENT=$HOME/venv UV_PYTHON_PREFERENCE=managed UV_PYTHON_INSTALL_DIR=$HOME/uv/python
-  export VIRTUAL_ENV=$HOME/venv PATH="$HOME/venv/bin:$PATH" UV_LINK_MODE=copy
-  mkdir -p "$HOME"
-  (cd /src && uv sync --frozen --extra tools)  # SConstruct imports the ncurses package from the tools extra
-  uv pip install --python "$HOME/venv/bin/python" --require-hashes --no-deps --only-binary :all: -r - <<< "$TINYMESA"
+  # sunnypilot's build environment is the image's own venv, the one the device runs: its prebuilt binaries carry
+  # RUNPATHs into /usr/local/venv. Only the mock's tinymesa is added, through the image's pip shim.
+  unset RELEASE CERT VIRTUAL_ENV
+  export PATH="/usr/local/venv/bin:$PATH"
+  test "$(command -v python3)" = /usr/local/venv/bin/python3
+  pip install -q --require-hashes --no-deps --only-binary :all: -r /dev/stdin <<< "$TINYMESA"
   export PYTHONPATH="/data/openpilot:/data/openpilot/msgq_repo:/data/openpilot/opendbc_repo:/data/openpilot/rednose_repo:/data/openpilot/teleoprtc_repo:/data/openpilot/tinygrad_repo"
 
   # sunnypilot's prebuilt compiles on tinygrad's a630 mock: scons passes commands only PATH, TMPDIR and PYTHONPATH.

@@ -20,8 +20,8 @@ expires after 14 days.
 2. Imports the AGNOS system image that [agnos.json](../openpilot/common/hardware/comma/agnos.json) pins
    (`20.8-sunnypilot.1`, the version [launch_env.sh](../launch_env.sh) requires). It checks the sparse and the
    raw hash before importing the image into Docker.
-3. Builds inside that image the way sunnypilot does: same venv layout, same mock flags,
-   `scons --minimal`. Unlike sunnypilot's prebuilt, which downloads its two compiled networks, it compiles all
+3. Builds inside that image the way sunnypilot does: with the image's own `/usr/local/venv`, the one the device
+   runs, so the native services keep their RUNPATHs into it; with the same mock flags; with `scons --minimal`. Unlike sunnypilot's prebuilt, which downloads its two compiled networks, it compiles all
    six model files itself (below). The Panda firmware is built without `RELEASE`, so the app and bootstub are
    **debug-signed**, with the pinned panda commit in their version string.
 4. Starts both model runtimes on tinygrad's a630 mock and records the parked-acceptance fixtures
