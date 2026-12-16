@@ -7,6 +7,7 @@ See the LICENSE.md file in the root directory for more details.
 
 from openpilot.common.params import Params
 from opendbc.car import structs
+from opendbc.car.rivian.values import RivianFlags, RivianSafetyFlags
 from opendbc.safety import ALTERNATIVE_EXPERIENCE
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HyundaiSafetyFlagsSP
 from opendbc.sunnypilot.car.tesla.values import MadsScreenButtonType, TeslaFlagsSP
@@ -21,9 +22,20 @@ class MadsSteeringModeOnBrake:
   DISENGAGE = 2
 
 
+def rivian_angle(CP: structs.CarParams) -> bool:
+  return CP.brand == "rivian" and not CP.dashcamOnly and CP.flags == RivianFlags.ANGLE_HARNESS
+
+
+def rivian_steering_engaged(sm) -> bool:
+  # Consumers without CarParams can identify the angle harness from Panda's TX configuration.
+  return sm["selfdriveStateSP"].mads.enabled and any(
+    ps.safetyModel == structs.CarParams.SafetyModel.rivian and ps.safetyParam & RivianSafetyFlags.ANGLE_CONTROL
+    for ps in sm["pandaStates"])
+
+
 def get_mads_limited_brands(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params: Params) -> bool:
   if CP.brand == 'rivian':
-    return True
+    return not rivian_angle(CP)
   if CP.brand == 'tesla':
     if not CP_SP.flags & TeslaFlagsSP.HAS_VEHICLE_BUS:
       return True
@@ -37,7 +49,10 @@ def read_steering_mode_param(CP: structs.CarParams, CP_SP: structs.CarParamsSP, 
   if get_mads_limited_brands(CP, CP_SP, params):
     return MadsSteeringModeOnBrake.DISENGAGE
 
-  return params.get("MadsSteeringMode", return_default=True)
+  mode = params.get("MadsSteeringMode", return_default=True)
+  if rivian_angle(CP) and mode not in (0, 1, 2):
+    return MadsSteeringModeOnBrake.DISENGAGE
+  return mode
 
 
 def set_alternative_experience(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params: Params):

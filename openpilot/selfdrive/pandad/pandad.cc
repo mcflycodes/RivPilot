@@ -1,6 +1,7 @@
 #include "selfdrive/pandad/pandad.h"
 
 #include <array>
+#include <atomic>
 #include <bitset>
 #include <cassert>
 #include <cerrno>
@@ -11,6 +12,7 @@
 #include "openpilot/cereal/gen/cpp/car.capnp.h"
 #include "openpilot/cereal/messaging/messaging.h"
 #include "openpilot/cereal/services.h"
+#include "selfdrive/pandad/rivian_sendcan.h"
 #include "common/ratekeeper.h"
 #include "common/swaglog.h"
 #include "common/timing.h"
@@ -59,18 +61,23 @@ Panda *connect(std::string serial) {
   return panda.release();
 }
 
-void can_send_thread(Panda *panda, bool fake_send) {
+void can_send_thread(Panda *panda, bool fake_send, const std::atomic<bool> &onroad) {
   util::set_thread_name("pandad_can_send");
 
   AlignedBuffer aligned_buf;
   std::unique_ptr<SubSocket> subscriber(SubSocket::create("sendcan", false, services.at("sendcan").queue_size));
   assert(subscriber != NULL);
   subscriber->setTimeout(100);
+  RivianSendcan rivian(subscriber.get());
 
   // run as fast as messages come in
   while (!do_exit) {
     std::unique_ptr<Message> msg(subscriber->receive());
+    if (do_exit) break;
+    const bool allow_fill = onroad.load() && !fake_send;
+    if (!allow_fill) rivian.reset();
     if (!msg) {
+      if (allow_fill) rivian.on_quiet(panda);
       continue;
     }
 
@@ -79,7 +86,9 @@ void can_send_thread(Panda *panda, bool fake_send) {
 
     // Don't send if older than 1 second
     if ((nanos_since_boot() - event.getLogMonoTime() < 1e9) && !fake_send) {
-      panda->can_send(event.getSendcan());
+      if (!allow_fill || !rivian.send(panda, event.getSendcan(), event.getLogMonoTime(), event.getValid())) {
+        panda->can_send(event.getSendcan());
+      }
     } else {
       LOGE("sendcan too old to send: %" PRIu64 ", %" PRIu64, nanos_since_boot(), event.getLogMonoTime());
     }
@@ -355,7 +364,8 @@ void pandad_run(Panda *panda) {
   const bool fake_send = getenv("FAKESEND") != nullptr;
 
   // Start helper thread for event-driven sendcan.
-  std::thread send_thread(can_send_thread, panda, fake_send);
+  std::atomic<bool> onroad{false};
+  std::thread send_thread(can_send_thread, panda, fake_send, std::cref(onroad));
 
   RateKeeper rk("pandad", 100);
   SubMaster sm({"selfdriveState", "deviceState", "selfdriveStateSP"});
@@ -384,6 +394,7 @@ void pandad_run(Panda *panda) {
       }
       engaged_mads = process_mads_heartbeat(&sm);
       always_offroad = panda_safety.getOffroadMode();
+      onroad.store(is_onroad && !always_offroad);
       process_panda_state(panda, &pm, engaged, engaged_mads, is_onroad, spoofing_started, always_offroad);
       panda_safety.configureSafetyMode(is_onroad);
     }

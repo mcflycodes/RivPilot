@@ -24,7 +24,8 @@ GEARS_ALLOW_PAUSED = [EventName.wrongGear, EventName.reverseGear, EventName.brak
 
 
 class StateMachine:
-  def __init__(self, mads):
+  def __init__(self, mads, rivian_angle=False):
+    self.rivian_angle = rivian_angle
     self.selfdrive = mads.selfdrive
     self.ss_state_machine = mads.selfdrive.state_machine
     self._events = mads.selfdrive.events
@@ -50,8 +51,11 @@ class StateMachine:
     # ENABLED, SOFT DISABLING, PAUSED, OVERRIDING
     if self.state != State.disabled:
       # user and immediate disable always have priority in a non-disabled state
-      if self.check_contains(ET.USER_DISABLE):
-        if self._events_sp.has(EventNameSP.silentLkasDisable):
+      if self.rivian_angle and self.check_contains(ET.IMMEDIATE_DISABLE):
+        self.state = State.disabled
+        self.add_current_alert_types(ET.IMMEDIATE_DISABLE)
+      elif self.check_contains(ET.USER_DISABLE):
+        if self._events_sp.has(EventNameSP.silentLkasDisable) and not (self.rivian_angle and self._events_sp.has(EventNameSP.lkasDisable)):
           self.state = State.paused
         else:
           self.state = State.disabled
@@ -115,7 +119,7 @@ class StateMachine:
     elif self.state == State.disabled:
       if self.check_contains(ET.ENABLE):
         if self.check_contains(ET.NO_ENTRY):
-          if self.check_contains_in_list():
+          if self.check_contains_in_list() and not self.rivian_angle:
             self.state = State.paused
           self.add_current_alert_types(ET.NO_ENTRY)
 
