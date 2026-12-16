@@ -27,7 +27,7 @@ The controller and host hooks derive from mcflycodes’ RivPilot trials [7f19412
 
 ## Startup and recovery
 
-On a Rivian without an initial angle marker the host listens for an additional two seconds before selecting torque. A previously cached angle or passive configuration stays passive if the marker is missing. An unexpected bus 1 angle marker during torque operation latches a steering fault and stops host transmission until a fresh identification. The controller never switches modes in motion. A first start without a cache or marker is indistinguishable from stock torque hardware using these identifiers.
+On a Rivian without an initial angle marker the host listens for up to 80 additional CAN packets or two seconds, whichever comes first, before selecting torque. A previously cached angle or passive configuration stays passive if the marker is missing. An unexpected bus 1 angle marker during torque operation latches a steering fault and stops host transmission until a fresh identification. The controller never switches modes in motion. A first start without a cache or marker is indistinguishable from stock torque hardware using these identifiers.
 
 A missing physical stalk message produces no relay. Only the set-speed and resume counters retain the previous request for less than 50 ms. The next fresh message is processed normally. Extended interruptions can end control and require engagement again.
 
