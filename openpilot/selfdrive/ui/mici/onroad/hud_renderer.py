@@ -193,7 +193,7 @@ class HudRenderer(Widget):
     # The personality banner and compact navigation layout share this corner.
     if self.is_cruise_set and self.drawing_top_icons() and (self._personality_alpha_filter.x > 1e-2 or rect.width < 400):
       return
-    if not ui_state.started or not ui_state.received_since_started("longitudinalPlan"):
+    if not ui_state.started or not ui_state.received_since_started("longitudinalPlan") or not ui_state.sm.alive["longitudinalPlan"]:
       return
     now = time.monotonic()
     if self._camera_poll < ui_state.started_time or now - self._camera_poll >= 0.25:

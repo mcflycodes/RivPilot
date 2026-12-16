@@ -147,7 +147,11 @@ class RivianSpeed:
     if params.get("RivianCameraLimit"):
       params.remove("RivianCameraLimit")  # before publishing the first plan of this session
     self.profiles = params.get("RivPilotPersonalitySpeedOffset", return_default=True)
-    self.offset = params.get("SpeedLimitValueOffset", return_default=True)
+    try:
+      offset = params.get("SpeedLimitValueOffset", return_default=True)
+      self.offset = int(offset) if type(offset) in (int, str, bytes) else 15
+    except (TypeError, ValueError, OverflowError):
+      self.offset = 15  # SpeedLimitValueOffset default
     if params.get("SpeedLimitOffsetType", return_default=True) != 2:
       self.offset, self.profiles = 0, False
 
@@ -165,11 +169,6 @@ class RivianSpeed:
         self.last_log = now
         cloudlog.warning(f"Rivian camera faults: {dict(self.camera.faults)}")
         self.camera.faults.clear()
-      # Display only, signed mm/s. Write on transitions.
-      display = round(self.camera.limit * 1000) * (1 if self.camera.live else -1)
-      if display != self.display:
-        self.params.put("RivianCameraLimit", display)
-        self.display = display
     except Exception:
       self.camera.limit = previous
       self.camera._fault("exception")
@@ -177,6 +176,20 @@ class RivianSpeed:
       if now - self.last_exception >= 60:
         self.last_exception = now
         cloudlog.exception("Rivian camera update failed")
+      return
+
+    accepted = self.camera.limit
+    try:
+      # Display only, signed mm/s. Write on transitions.
+      display = round(self.camera.limit * 1000) * (1 if self.camera.live else -1)
+      if display != self.display:
+        self.params.put("RivianCameraLimit", display)
+        self.display = display
+    except Exception:
+      self.camera.limit = accepted
+      if now - self.last_exception >= 60:
+        self.last_exception = now
+        cloudlog.exception("Rivian camera display failed")
 
   def cap(self, cruise, personality):
     if not self.assist or not self.camera.limit:

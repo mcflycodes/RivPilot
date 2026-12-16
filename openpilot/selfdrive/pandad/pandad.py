@@ -5,11 +5,12 @@ import signal
 import subprocess
 import time
 
-from panda import Panda, PandaDFU
+from panda import Panda, PandaDFU, STBootloaderSPIHandle
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.common.hardware import HARDWARE
 from openpilot.common.swaglog import cloudlog
+from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 
 
 def wait_for_internal_panda(timeout: float) -> str | None:
@@ -53,13 +54,29 @@ def flash_panda() -> None:
   """Reflash bootstub + app from the ST bootloader. Works from any state the panda can be in."""
   cloudlog.warning("flashing panda")
   HARDWARE.recover_internal_panda()
-  assert Panda.wait_for_dfu(None, timeout=5), "panda didn't enter DFU"
-  with PandaDFU(None) as dfu:
+  deadline = time.monotonic() + 5
+  while time.monotonic() < deadline:
+    serials = PandaDFU.spi_list()
+    if serials:
+      break
+    time.sleep(0.1)
+  else:
+    raise TimeoutError("internal panda didn't enter DFU")
+  if len(serials) != 1 or not serials[0]:
+    raise RuntimeError("expected one internal panda DFU serial")
+
+  with PandaDFU(serials[0]) as dfu:
+    # PandaDFU tries USB first even with a serial. Reject collisions before erase.
+    if not isinstance(dfu._handle, STBootloaderSPIHandle):
+      raise RuntimeError("refusing non-SPI panda DFU")
     dfu.recover()
 
   serial = wait_for_internal_panda(timeout=5)
-  assert serial is not None, "panda didn't boot into bootstub"
+  if not serial:
+    raise RuntimeError("internal panda did not return")
   with Panda(serial, cli=False) as p:
+    if not p.spi or not p.bootstub:
+      raise RuntimeError("expected internal panda in SPI bootstub")
     p.flash()
   cloudlog.warning("done flashing panda")
 
@@ -88,23 +105,59 @@ def main() -> None:
   except Exception:
     cloudlog.exception("pandad.uncaught_exception")
 
+  failures = 0
   count = 0
   while not do_exit:
+    if failures >= 3:
+      cloudlog.error("Internal panda recovery failed three times. Reboot to retry.")
+      alerted = False
+      logged_failure = False
+      while not do_exit:
+        if not alerted:
+          try:
+            set_offroad_alert("Offroad_PandaRecoveryFailed", True)
+            alerted = True
+          except Exception:
+            if not logged_failure:
+              cloudlog.exception("pandad.alert_failed")
+              logged_failure = True
+        time.sleep(1)
+      return
+
     try:
       cloudlog.event("pandad.flash_and_connect", count=count)
       count += 1
 
       HARDWARE.reset_internal_panda()
       if not panda_ready():
-        flash_panda()
-        assert panda_ready(), "panda not ready after flashing"
+        if do_exit:
+          return
+        try:
+          flash_panda()
+          if not panda_ready():
+            raise RuntimeError("panda not ready after flashing")
+        except Exception:
+          failures += 1
+          raise
+
+      failures = 0
+      if do_exit:
+        return
+      try:
+        set_offroad_alert("Offroad_PandaRecoveryFailed", False)
+      except Exception:
+        cloudlog.exception("pandad.alert_clear_failed")
 
       # run real pandad
       os.environ['MANAGER_DAEMON'] = 'pandad'
       process = subprocess.Popen(["./pandad"], cwd=os.path.join(BASEDIR, "openpilot/selfdrive/pandad"))
+      if do_exit:
+        process.send_signal(signal.SIGINT)
       process.wait()
+      process = None
     except Exception:
       cloudlog.exception("pandad.uncaught_exception")
+      time.sleep(1)
 
 
 if __name__ == "__main__":
