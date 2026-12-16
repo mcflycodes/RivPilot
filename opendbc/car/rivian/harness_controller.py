@@ -139,7 +139,7 @@ class HarnessController:
       # before carControl can react. The VDM tolerates only a few missing frames before it reports an
       # implausible command, after which the ACM can shut itself down until the truck is restarted.
       # Nothing about the safety checks changes; openpilot just agrees with them sooner.
-      long_allowed = (CC.longActive and CS.out.cruiseState.enabled and CS.out.gearShifter == GearShifter.drive and
+      long_allowed = (HS.radar_ready and CC.longActive and CS.out.cruiseState.enabled and CS.out.gearShifter == GearShifter.drive and
                       not CS.out.gasPressed and not CS.out.brakePressed and not panda_blocked)
       if long_allowed:
         accel = actuators.accel + float(np.interp(CS.out.vEgo, HarnessControllerParams.ACCEL_FF_DRAG_BP, HarnessControllerParams.ACCEL_FF_DRAG_V))
@@ -152,7 +152,7 @@ class HarnessController:
       # If openpilot would refuse to engage, hide the driver's ACC-on stalk request so the ACM never enters ACC:
       # once it is in ACC with nothing accepting its request, it latches an ACC fault that only clears when the
       # truck sleeps. Cancels pass through.
-      block_engage = not self.openpilot_engageable and not CS.out.cruiseState.enabled
+      block_engage = (not HS.radar_ready or not self.openpilot_engageable) and not CS.out.cruiseState.enabled
       self.update_engage_feedback(CS, HS, block_engage)
 
     for msg in CS.vdm_adas_status:

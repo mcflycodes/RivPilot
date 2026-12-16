@@ -40,6 +40,7 @@ class HarnessCarState:
     self.long_harness = bool(CP_SP.flags & RivianFlagsSP.LONGITUDINAL_HARNESS_UPGRADE)
     self.angle = bool(CP.flags & RivianFlags.ANGLE_HARNESS)
     self.stalk_down_counter = 0
+    self.radar_ready = False
 
     # read by the controller
     self.hands_on_level = 0
@@ -113,13 +114,14 @@ class HarnessCarState:
       self.torque_tx_refused = bool(can_parsers[Bus.main].vl_all["ACM_lkaHbaCmd"]["ACM_lkaStrToqReq"])
       vdm_adas_status = self.filter_stalk_requests(vdm_adas_status, ret, cp)
       self.permission_lost = self.lateral_permission_lost(ret, cp, can_parsers[Bus.main])
-    else:
-      self.filtered_stalk_request = int(vdm_adas_status[-1]["VDM_UserAdasRequest"]) if vdm_adas_status else 0
+    # Only the set-speed and resume counters bridge short gaps. Never synthesize a relay or a gesture.
+    if vdm_adas_status:
+      self.filtered_stalk_request = int(vdm_adas_status[-1]["VDM_UserAdasRequest"])
+    elif self.stalk_gear_operation or cp._last_update_nanos - cp.ts_nanos["VDM_AdasSts"]["VDM_UserAdasRequest"] >= 50_000_000:
+      self.filtered_stalk_request = 0
 
     button_events = []
     if self.long_harness:
-      if self.CP.radarUnavailable:
-        ret.accFaulted = True
       cp_park = can_parsers[Bus.alt]
       if self.CP.openpilotLongitudinalControl:
         button_events += self.update_set_speed(ret, cp_park, can_parsers[Bus.adas])
@@ -187,7 +189,6 @@ class HarnessCarState:
       request = self.stalk_filter.update(int(msg["VDM_UserAdasRequest"]), ret, prndl_request)
       rejected_in_batch |= msg["VDM_UserAdasRequest"] != 0 and request == 0
       filtered.append(dict(msg, VDM_UserAdasRequest=request))
-    self.filtered_stalk_request = int(filtered[-1]["VDM_UserAdasRequest"]) if filtered else 0
     self.stalk_gear_operation = self.stalk_filter.gear_operation or rejected_in_batch
     if self.stalk_gear_operation:
       self._resume_eligible = False
