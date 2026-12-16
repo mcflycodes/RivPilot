@@ -32,5 +32,23 @@ history or an unpinned branch tip.
 
 ## Baseline
 
-Upstream tests on standard runners at sunnypilot `273a337e40`, before any Rivian change:
-see the foundation pull request for the per-job record.
+Sunnypilot `273a337e40` on standard runners, before any Rivian change (`tests` dispatched on
+the untouched branch, `rivpilot` on the foundation pull request, which changes no tested code):
+
+| Job | Result |
+|---|---|
+| tests: build release, build macOS, static analysis, UI report | pass |
+| tests: unit tests | 1940 test methods collected; 1847 passed, 55 skipped, 1 xfailed, 0 failed |
+| tests: process replay | 0 changed, 80 passed, 0 errors |
+| tests: simulator driving | skipped upstream (`if: false`) |
+| rivpilot: opendbc `./test.sh` | ruff, codespell, ty, cpplint, MISRA pass; 12709 tests OK, 1465 skipped |
+| rivpilot: opendbc safety | 11786 tests OK, 1114 skipped (UBSan run and coverage run) |
+| rivpilot: safety mutation | 2140 mutants, 2140 killed, 0 survived |
+| rivpilot: rivian | 302 test methods collected; 202 passed, 20 skipped |
+
+The unit-test skips are device-only classes (pandad, SPI, loopback, camerad, sensord, encoder,
+amplifier, pigeond, onroad, power draw), tests that need network data (log reader, car
+segments, athena ping, live model manifest) and a few cases upstream skips. The 1 xfail is
+upstream's `test_handle_state_change`. `tools/test_runner.py` collects test methods but reports a
+class skipped in `setUpClass` (such as a safety test base class) as one skip, so its outcomes
+add up to fewer than it collects.
