@@ -15,6 +15,10 @@ import zlib
 MANIFEST = 'rivpilot-manifest.json'
 CHANNEL = 'rivpilot-1.0-trial'
 FIRMWARE = 'panda/board/obj/panda_h7.bin.signed'
+BOOTSTUB = 'panda/board/obj/bootstub.panda_h7.bin'
+QCOM_REPORT = 'qcom-model-verification.json'
+QCOM_MODELS = {'driving_tinygrad.pkl': 'driving_supercombo.onnx', 'dmonitoring_model_tinygrad.pkl': 'dmonitoring_model.onnx'}
+QCOM_WARPS = {f'{mode}_warp_{size}_tinygrad.pkl' for mode in ('driving', 'dm') for size in ('1344x760', '1928x1208')}
 MODELS = 'openpilot/selfdrive/modeld/models'
 BIG_MODEL = f'{MODELS}/big_driving_tinygrad.pkl'
 LFS_POINTER = re.compile(rb'version https://git-lfs.github.com/spec/v1\noid sha256:([0-9a-f]{64})\nsize (\d+)\n')
@@ -67,8 +71,12 @@ def inspect_firmware(root, panda_sha):
   decoded = pow(int.from_bytes(signature, 'big'), int.from_bytes(exponent, 'big'), int.from_bytes(modulus, 'big')).to_bytes(128, 'big')
   expected = b'\x00\x01' + b'\xff' * 105 + b'\x00' + hashlib.sha1(payload[4:]).digest()
   version = (root / 'panda/board/obj/version').read_text()
-  if decoded != expected or not version.startswith(f'DEV-{panda_sha[:8]}') or not version.endswith('-DEBUG') or version.encode() + b'\0' not in payload:
-    raise ValueError('Panda firmware debug signature or version mismatch')
+  revision = re.fullmatch(r'DEV-([0-9a-f]{8,40})-DEBUG', version)
+  embedded = version.encode() + b'\0'
+  if not revision or not panda_sha.startswith(revision[1]) or embedded not in payload or embedded not in (root / BOOTSTUB).read_bytes():
+    raise ValueError('Panda firmware version does not match the gitlink in both the app and bootstub')
+  if decoded != expected:
+    raise ValueError('Panda firmware debug signature mismatch')
   return {'version': version, 'layout_version': layout_version, 'signature': signature.hex()}
 
 
@@ -84,7 +92,6 @@ def git(*args):
   return subprocess.check_output(['git', *args], text=True).strip()
 
 
-
 def verify_model_inputs(root, files):
   for name in git('ls-files', '--', MODELS).splitlines():
     blob = subprocess.check_output(['git', 'show', f'HEAD:{name}'])
@@ -97,6 +104,17 @@ def verify_model_inputs(root, files):
       expected = hashlib.sha256(blob).hexdigest()
     if files[name]['sha256'] != expected:
       raise ValueError(f'Model content differs from source: {name}')
+
+
+def verify_compiled_models(root, files):
+  report = json.loads((root / QCOM_REPORT).read_text())
+  if report['device'].split(',')[0] != 'a630' or report['files'].keys() != QCOM_MODELS.keys() | QCOM_WARPS:
+    raise ValueError('Unexpected QCOM model target or file set')
+  for name, record in report['files'].items():
+    if files[f'{MODELS}/{name}']['sha256'] != record['sha256']:
+      raise ValueError(f'Compiled model differs from verification report: {name}')
+    if name in QCOM_MODELS and files[f'{MODELS}/{QCOM_MODELS[name]}']['sha256'] != record['onnx_sha256']:
+      raise ValueError(f'Model input differs from verification report: {name}')
 
 
 def write_json(path, data):
@@ -131,6 +149,7 @@ def create(root, receipt):
   inspect_native(root)
   files = entries(root)
   verify_model_inputs(root, files)
+  verify_compiled_models(root, files)
   write_json(root / MANIFEST, {
     'format': 1,
     'source_sha': sha,
@@ -168,6 +187,7 @@ def verify(root, receipt):
   if manifest['files'] != entries(root):
     raise ValueError('Packaged file digest or mode mismatch')
   inspect_native(root)
+  verify_compiled_models(root, manifest['files'])
   if manifest['panda_firmware'] != inspect_firmware(root, manifest['submodules']['panda']):
     raise ValueError('Panda firmware does not match manifest')
   print(f"Verified {len(manifest['files'])} files, AArch64 binaries and Panda firmware for {sha}")

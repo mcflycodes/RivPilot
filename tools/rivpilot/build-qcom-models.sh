@@ -19,11 +19,12 @@ tar -xzf "$work/mock.tar.gz" -C "$work/mock" --strip-components=1 \
   "tinygrad-$mock_commit/test/mockgpu/qcom" "tinygrad-$mock_commit/test/mockgpu/mockgpu.py"
 cp -a tinygrad_repo "$work/tinygrad"
 cp -a "$work/mock/test/mockgpu/." "$work/tinygrad/test/mockgpu/"
-uv pip install --python /usr/local/venv/bin/python tinymesa==25.2.7.2
+uv pip install --python /usr/local/venv/bin/python tinymesa==25.2.7.2 onnxruntime==1.24.4
 
 # The QCOM renderer and runtime stay at the source gitlink. Only register the
 # emulated KGSL interface in the scratch copy used to run the model compiler.
-python3 - "$work/tinygrad" "$model_sconscript" <<'PYTHON'
+cpu=CPU:LLVM:arm64,cortex-a75,fp-armv8,sha2,lse,neon,crc,aes
+python3 - "$work/tinygrad" "$model_sconscript" "$cpu" <<'PYTHON'
 from pathlib import Path
 import sys
 
@@ -37,8 +38,8 @@ def replace(path, edits):
   path.write_text(text)
 
 
-tinygrad, scons = map(Path, sys.argv[1:])
-cpu = 'CPU:LLVM:arm64,cortex-a75,fp-armv8,sha2,lse,neon,crc,aes'
+tinygrad, scons = map(Path, sys.argv[1:3])
+cpu = sys.argv[3]
 replace(tinygrad / 'tinygrad/runtime/ops_qcom.py', [
   ('class QCOMDevice(Compiled):', 'class MOCKIface(KGSLIface): pass\n\nclass QCOMDevice(Compiled):'),
   ('ifaces = [KGSLIface, MSMIface]', 'ifaces = [KGSLIface, MSMIface, MOCKIface]'),
@@ -56,3 +57,6 @@ PYTHON
 
 # Both ONNX models and all four warp targets are defined by this SConscript.
 scons --minimal --cache-disable -j2 openpilot/selfdrive/modeld/models
+
+QCOM_MOCK_COMMIT="$mock_commit" DEV="MOCK+QCOM;$cpu" HCQ_RUNTIME_DEV="$cpu" IMAGE=1 FLOAT16=1 NOLOCALS=1 JIT_BATCH_SIZE=0 OPENPILOT_HACKS=1 \
+  PYTHONPATH="$work/tinygrad:$PYTHONPATH" python3 tools/rivpilot/check-qcom-models.py
