@@ -6,6 +6,7 @@ from opendbc.car import structs
 from opendbc.car.car_helpers import get_car
 from opendbc.car.can_definitions import CanData
 from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.rivian.harness import finish_harness_fingerprint
 from opendbc.car.rivian.harness_carstate import BSM_TIMEOUT_NS, MAX_SET_SPEED, MIN_SET_SPEED, WHEEL_BUTTONS_TIMEOUT_NS
 from opendbc.car.rivian.carstate import CarState
 from opendbc.car.rivian.interface import CarInterface
@@ -73,6 +74,13 @@ class TestHarnessDetection(unittest.TestCase):
     self.assertTrue(truck.CP.dashcamOnly)
     truck.step(lat_active=True)
     self.assertFalse(truck.sent)
+
+  def test_fingerprint_budget_with_fast_can(self):
+    packets = iter([[[CanData(0x321, bytes(7), 0)]] * 4 for _ in range(20)])
+    fp = fingerprint()
+    with patch("time.monotonic", return_value=0.):
+      finish_harness_fingerprint(fp, lambda wait_for_one=False: next(packets))
+    self.assertEqual(fp, fingerprint())
 
   def test_late_angle_marker(self):
     for kit in (False, True):

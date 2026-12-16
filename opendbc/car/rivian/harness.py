@@ -16,9 +16,13 @@ def finish_harness_fingerprint(fingerprint, can_recv):
   """Give delayed harness announcements a second window before selecting torque."""
   if ANGLE_HARNESS_ADDR in fingerprint[HARNESS_BUS]:
     return
+  # Count packets as in can_fingerprint. Leave room within card's 300-packet
+  # startup budget even after the longest base fingerprint. Bound quiet buses too.
+  remaining = 80
   deadline = time.monotonic() + 2.
-  while time.monotonic() < deadline:
+  while remaining > 0 and time.monotonic() < deadline:
     packets = can_recv(wait_for_one=True)
+    remaining -= len(packets)
     for packet in packets:
       for addr, data, bus in packet:
         if bus == HARNESS_BUS and addr in (ANGLE_HARNESS_ADDR, LONG_HARNESS_ADDR):
