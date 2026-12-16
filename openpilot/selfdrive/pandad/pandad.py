@@ -5,7 +5,7 @@ import signal
 import subprocess
 import time
 
-from panda import Panda, PandaDFU
+from panda import Panda, PandaDFU, STBootloaderSPIHandle
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.common.hardware import HARDWARE
@@ -53,13 +53,29 @@ def flash_panda() -> None:
   """Reflash bootstub + app from the ST bootloader. Works from any state the panda can be in."""
   cloudlog.warning("flashing panda")
   HARDWARE.recover_internal_panda()
-  assert Panda.wait_for_dfu(None, timeout=5), "panda didn't enter DFU"
-  with PandaDFU(None) as dfu:
+  deadline = time.monotonic() + 5
+  while time.monotonic() < deadline:
+    serials = PandaDFU.spi_list()
+    if serials:
+      break
+    time.sleep(0.1)
+  else:
+    raise TimeoutError("internal panda didn't enter DFU")
+  if len(serials) != 1 or not serials[0]:
+    raise RuntimeError("expected one internal panda DFU serial")
+
+  with PandaDFU(serials[0]) as dfu:
+    # PandaDFU tries USB first even with a serial. Reject collisions before erase.
+    if not isinstance(dfu._handle, STBootloaderSPIHandle):
+      raise RuntimeError("refusing non-SPI panda DFU")
     dfu.recover()
 
   serial = wait_for_internal_panda(timeout=5)
-  assert serial is not None, "panda didn't boot into bootstub"
+  if not serial:
+    raise RuntimeError("internal panda did not return")
   with Panda(serial, cli=False) as p:
+    if not p.spi or not p.bootstub:
+      raise RuntimeError("expected internal panda in SPI bootstub")
     p.flash()
   cloudlog.warning("done flashing panda")
 
