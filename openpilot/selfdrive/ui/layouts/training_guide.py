@@ -472,7 +472,7 @@ class TrainingGuide(Widget):
       SectionStep(3, tr_noop("How to change lanes with openpilot"), (
         (
           tr_noop("If you are traveling above 20 mph (32 km/h), openpilot can perform a lane change."),
-          tr_noop("It won't start one while your car's blind spot monitor sees a vehicle on that side."),
+          tr_noop("Depending on your settings, the signal alone can start it, but not while a blind spot monitor sees a car there."),
           tr_noop("Keep in mind that it is not capable of checking if a lane change is safe. This is your job."),
           tr_noop("Once initiated, openpilot will change lanes regardless if another vehicle is present."),
         ),

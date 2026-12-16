@@ -293,6 +293,7 @@ class TrainingGuideLaneChange(NavScroller):
                     gui_app.texture("icons_mici/onroad/turn_signal_left.png", 69, 64, flip_x=True)),
       GreyBigButton("", "RivPilot can perform assisted lane changes."),
       GreyBigButton("", "Above 20 mph (32 km/h), signal and nudge the wheel toward the new lane to start."),
+      GreyBigButton("", "Depending on your settings, the signal alone can start it."),
       GreyBigButton("", "It won't start while the blind spot monitor sees a car on that side."),
       GreyBigButton("", "Check the lane is clear. Once started, RivPilot won't stop for other cars.",
                     gui_app.texture("icons_mici/onroad/blind_spot_left.png", 64, 64)),
