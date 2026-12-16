@@ -80,7 +80,7 @@ class TestScreenSaver(unittest.TestCase):
       self.saver.initialize()
       self.saver._update_state()
       upload.assert_called_once()
-      self.assertEqual((self.saver.logo_width, self.saver.logo_height), (192, 96))
+      self.assertEqual((self.saver.logo_width, self.saver.logo_height), (160, 80))
       with patch.object(rl, "draw_texture_ex") as draw_texture, patch.object(rl, "draw_text_ex") as draw_text:
         self.saver._render(self.saver.rect)
       draw_text.assert_not_called()
@@ -100,7 +100,7 @@ class TestScreenSaver(unittest.TestCase):
     edges = set()
     for _ in range(600):
       self.saver._update_state()
-      self.assertEqual((self.saver.logo_width, self.saver.logo_height), (48, 96))
+      self.assertEqual((self.saver.logo_width, self.saver.logo_height), (40, 80))
       x, y = self.saver.x, self.saver.y
       right, bottom = WIDTH - self.saver.logo_width, HEIGHT - self.saver.logo_height
       self.assertTrue(0 <= x <= right and 0 <= y <= bottom)
@@ -109,3 +109,19 @@ class TestScreenSaver(unittest.TestCase):
       if y in (0, bottom):
         edges.add(("y", y))
     self.assertEqual(len(edges), 4)
+
+  def test_tint_changes_only_on_bounce(self):
+    Image.new("RGBA", (80, 40), "white").save(self.path)
+    self.saver.initialize()
+    initial_color = self.saver.color
+    self.saver._update_state()
+    self.assertIs(self.saver.color, initial_color)
+
+    self.saver.x = WIDTH - self.saver.logo_width
+    with patch("random.randint", return_value=0) as hue:
+      self.saver._update_state()
+      bounce_color = self.saver.color
+      self.assertNotEqual((bounce_color.r, bounce_color.g, bounce_color.b), (initial_color.r, initial_color.g, initial_color.b))
+      self.saver._update_state()
+      self.assertIs(self.saver.color, bounce_color)
+      hue.assert_called_once()
