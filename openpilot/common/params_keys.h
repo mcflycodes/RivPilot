@@ -119,6 +119,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"RecordAudio", {PERSISTENT, BOOL}},
     {"RecordFront", {PERSISTENT, BOOL}},
     {"RecordFrontLock", {PERSISTENT, BOOL}},  // for the internal fleet
+    {"RivianMads", {PERSISTENT, BOOL, "1"}},  // RivPilot, angle harness: steering stays on without ACC
+    {"RivianMadsSteeringMode", {PERSISTENT, INT, "0"}},  // RivPilot: the brake pedal 0=leaves steering on, 1=suspends it, 2=ends it
     {"RivianResumeEnabled", {PERSISTENT, BOOL}},  // RivPilot: hold the stalk fully down to resume the last set speed
     {"SecOCKey", {PERSISTENT | DONT_LOG, STRING}},
     {"Notifications", {PERSISTENT, JSON}},

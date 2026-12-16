@@ -81,4 +81,5 @@ jobs:
     - name: Rivian in card, selfdrived and pandad
       run: |
         source .venv/bin/activate
-        python -m unittest -v openpilot.selfdrive.car.tests.test_rivian_ext openpilot.selfdrive.pandad.tests.test_pandad_internal
+        python -m unittest -v openpilot.selfdrive.car.tests.test_rivian_ext openpilot.selfdrive.pandad.tests.test_pandad_internal \
+          openpilot.selfdrive.selfdrived.tests.test_mads_ext openpilot.selfdrive.ui.tests.test_steering_only_status
