@@ -12,13 +12,13 @@ Only the truck camera supplies limits. A reading must remain sound for two secon
 
 ## Large drops
 
-A drop of 30 mph or more waits for a second qualified lower reading. The latest value wins, even when the two differ. For example, with 75 mph held, 35 followed by 30 ends at 30 once confirmed.
+For a drop of 30 mph or more, Assist may wait for a second lower sign. It uses the latest reading once confirmed. **Two unrelated signs can slow the truck**, for example an exit advisory followed by a ramp sign.
 
-- After two continuous seconds of valid blank readings, the same or a different lower sign can confirm. A shorter blank, missing frames or a counter gap cannot separate two identical signs.
-- Without that blank, a **different** lower value must stay steady for at least two seconds and the truck must travel at least 40 metres during that uninterrupted reading. Flicker resets this measurement. The camera does not identify physical signs. The travel requirement rejects brief changes and changes while stopped, but a persistent second interpretation of one sign can still confirm.
-- Confirmation expires after 3 km or three minutes from the last qualified sample of the first reading, whichever comes first. A qualified return to the held speed or above cancels the pending drop. Checksum, status and unit faults cancel it too. The held limit survives.
+- For the **same limit** to count twice, the camera must report no sign for at least two seconds between readings. The second reading must qualify within ten minutes, with no distance limit. Missing camera data does not count as a blank.
+- For **different lower limits**, the second reading must qualify within three minutes and 3 km. Without a two-second blank, the truck must also travel at least 150 metres between the points where the two readings qualify. This helps reject a single sign read two ways. A reading that qualifies too close becomes a new first reading.
+- A confirmed return to the held speed or above cancels the pending drop. Camera checksum, status or unit faults also cancel it.
 
-Before a sign qualifies there is no camera cap. A qualified sign survives cruise disengagement, camera expiry and camera faults. It clears when the onroad planner exits, including at drive end or a planner restart. This prevents carrying a sign into an unrelated drive. Missed signs, exits, work zones and conditional plates can leave the wrong limit in force indefinitely. Watch the road and adjust the set speed as needed.
+Before the first confirmed sign, there is no camera cap. **A held sign stays in effect until the camera confirms another one**, even through camera faults or cruise disengagement. If you turn onto a faster road, Assist can keep you at the old lower limit. Press the accelerator to override it temporarily, or turn Assist off while parked for the next drive. The held sign clears at drive end or when the planner restarts.
 
 The HUD reads fresh planner messages only. It hides the sign if the plan is stale. The planner never reads the display state. Generic speed-limit control and both Smart Cruise curve targets are bypassed on Rivian. The normal model and curve slowdown remain active.
 
