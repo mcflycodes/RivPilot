@@ -54,6 +54,7 @@ adapted.
 | Change | Donor repository and commit | Author | Paths | Adaptations |
 |---|---|---|---|---|
 | comma four panda recovery on SPI, kit left owner-managed (#114) | RivPilot `dev-1.0` [`caa4164f74`](https://github.com/mcflycodes/RivPilot/commit/caa4164f748fae0fb7f63c03c5dc13904c153967) (#113: `519678f875`, `f6e5187c24`, `7feec84be7`) | RivPilot | `openpilot/selfdrive/pandad/pandad.py`, `openpilot/selfdrive/pandad/tests/test_pandad_internal.py`, `openpilot/selfdrive/selfdrived/alerts_offroad.json`, `openpilot/common/params_keys.h` | Adapted to sunnypilot's pandad and panda SPI handles; sunnypilot's automatic kit updater call removed |
+| Rivian camera speed ceiling (#116) | RivPilot `dev-1.0` [#112](https://github.com/mcflycodes/RivPilot/pull/112) (`248120536b`, camera commits `f8cf5a249d`, `66ee5a7555`, `8ec7dfeeff`, `9f6f3685da`, `f6841a436a`) and [`26eb17bbb0`](https://github.com/mcflycodes/RivPilot/commit/26eb17bbb0) | mcflycodes | `openpilot/selfdrive/controls/{plannerd.py,lib/{rivian_speed,longitudinal_planner}.py,tests/test_rivian_speed.py}`, `openpilot/selfdrive/ui/{mici,sunnypilot,tests/test_rivian_settings.py}`, `openpilot/sunnypilot/selfdrive/{controls,car}`, `openpilot/common/params_keys.h`, `openpilot/system/manager/process_config.py`, `docs/RIVIAN_SPEED_LIMITS.md` | Added confirmation across differing lower readings, bypassed competing sunnypilot targets and used existing planner messages for the HUD. |
 
 ## Not covered
 

@@ -8,6 +8,7 @@ import raylib_nb as rl
 
 from openpilot.selfdrive.ui.mici.onroad.hud_renderer import HudRenderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.blind_spot_indicators import BlindSpotIndicators
+from openpilot.selfdrive.ui.sunnypilot import rivian_camera
 from openpilot.selfdrive.ui.ui_state import ui_state
 
 
@@ -29,3 +30,7 @@ class HudRendererSP(HudRenderer):
   def _render(self, rect: rl.Rectangle) -> None:
     super()._render(rect)
     self.blind_spot_indicators.render(rect)
+    if self._can_draw_top_icons and rivian_camera.is_rivian():
+      if self.is_cruise_set and self.drawing_top_icons() and (self._personality_alpha_filter.x > 1e-2 or rect.width < 400):
+        return
+      rivian_camera.draw_camera_limit(rect, self._font_bold)
