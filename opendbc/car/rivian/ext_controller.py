@@ -157,6 +157,7 @@ class ExternalController:
     self.rt_limiter = TorqueRtLimiter()  # keeps requests inside the panda's real-time check
     self.torque_refused = False  # the panda refused a torque frame: it has zeroed its torque memory
     self.torque_probe_frames = 0  # a probe went out this many frames ago or less (counts down)
+    self.torque_probe_enabled = False  # set by the controller: only with MADS, which is what acts on the answer
     # releasing the torque request to clear a latched EPAS ToiFlt
     self.toi_fault_frames = 0
     self.frames_since_refusal = TOI_CLEAR_QUIET_FRAMES
@@ -356,7 +357,7 @@ class ExternalController:
       self._count_down_toi_dropout_warn()
       return
 
-    probe = self.torque_refused
+    probe = self.torque_refused and self.torque_probe_enabled
     self.torque_probe_frames = max(self.torque_probe_frames - 1, 0)
     if self.torque_refused:
       self.apply_torque_last = 0

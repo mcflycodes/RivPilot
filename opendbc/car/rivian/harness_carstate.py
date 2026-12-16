@@ -7,7 +7,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.rivian.acc_fault_recorder import AccFaultRecorder
 from opendbc.car.rivian.mads import LateralGrant
 from opendbc.car.rivian.stalk import ACC_MIN_ENGAGE_SPEED, StalkRequestFilter
-from opendbc.car.rivian.torque_rt import TORQUE_PROBE, refused_torque_parser
+from opendbc.car.rivian.torque_rt import LONG_REFUSED_CYCLES, TORQUE_PROBE, refused_torque_parser
 from opendbc.car.rivian.values import DBC, RivianFlags
 
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -52,6 +52,7 @@ class HarnessCarState:
     # the panda refused a torque frame this update (its echo comes back on bus 192)
     self.torque_tx_refused = False
     self.torque_probe_sent = False  # set by the controller: its probe after a refused torque frame went out lately
+    self.long_refused_cycles = 0    # cycles in a row in which the panda refused an acceleration request
     # EPAS taking torque (ToiActive); the controller releases the torque request when it stops without a ToiFlt
     self.toi_active = False
     # set by the controller: the EPAS has been ignoring our torque and releasing the request did not bring it back
@@ -150,7 +151,14 @@ class HarnessCarState:
     speed_mismatch = abs(vdm_speed - ret.vEgoRaw) > SPEED_MISMATCH
     # a checked message is missing or invalid. Not before the bus has been valid once: at start it is not yet
     self._bus_was_valid = self._bus_was_valid or cp.can_valid
-    return refused or torque_refused or probe_refused or speed_mismatch or (self._bus_was_valid and not cp.can_valid)
+    # It refused acceleration requests the car port would still make now (torque_rt.py, LONG_REFUSED_CYCLES).
+    # Steering may be asking for nothing it could refuse: on the torque channel, at zero torque.
+    long_refused = (any(v != 0 for v in cp_refused.vl_all["ACM_longitudinalRequest"]["ACM_AccelerationRequest"]) and
+                    ret.cruiseState.enabled and not ret.gasPressed and not ret.brakePressed)
+    self.long_refused_cycles = self.long_refused_cycles + 1 if long_refused else 0
+    long_lost = self.long_refused_cycles >= LONG_REFUSED_CYCLES
+    return (refused or torque_refused or probe_refused or long_lost or speed_mismatch or
+            (self._bus_was_valid and not cp.can_valid))
 
   def update_steering(self, ret: structs.CarState, cp) -> None:
     self.hands_on_level = int(cp.vl["EPAS_SystemStatus"]["EPAS_HandsOnLevel"])

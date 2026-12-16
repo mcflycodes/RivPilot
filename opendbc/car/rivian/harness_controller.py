@@ -90,6 +90,8 @@ class HarnessController:
     steer_max = round(float(np.interp(CS.out.vEgoRaw, HarnessControllerParams.STEER_MAX_LOOKUP[0],
                                       HarnessControllerParams.STEER_MAX_LOOKUP[1])))
 
+    # without MADS nothing acts on a refused probe: the restart after a refused torque frame is the baseline's
+    self.erc.torque_probe_enabled = bool(self.CP.flags & RivianFlags.MADS)
     if HS.torque_tx_refused:
       self.erc.notify_torque_refused()
     self.erc.update(HS, lat_active, actuators)

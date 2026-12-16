@@ -793,6 +793,220 @@ class TestMads(unittest.TestCase):
         self.assertTrue(truck.CC.erc.torque_active)
         self.assertGreater(abs(truck.sent_values("ACM_lkaHbaCmd")["ACM_lkaStrToqReq"]), 50)
 
+  def _zero_torque_with_long(self):
+    """Torque fallback with openpilot longitudinal, ACC on, and the steering torque run down to exactly zero:
+    no steering frame asks the panda for anything it could refuse."""
+    truck = self._torque_fallback_with_acc(long_kit=True, alpha_long=True)
+    truck.run(100, lat_active=True, long_active=True, torque=0.0, accel=0.3)
+    self.assertTrue(truck.CC.erc.torque_active)
+    self.assertEqual(self._steering(truck), (0, 1))
+    self.assertEqual(truck.sent_values("ACM_lkaHbaCmd")["ACM_lkaStrToqReq"], 0)
+    self.assertNotEqual(truck.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], 0)
+    return truck
+
+  def test_permissions_lost_at_zero_torque_with_openpilot_longitudinal(self):
+    # Both permissions go inside the panda. The only frame it refuses is the acceleration request. One refused
+    # cycle could be timing (the driver's foot, a keepalive fill); a second in a row with the ACM in ACC and
+    # no pedal down could not. Bound: 2 refused control cycles, then nothing more is asked of the panda while
+    # the ACM stays in ACC for 6 s. Accelerating and, separately, braking.
+    for accel in (0.5, -1.0):
+      truck = self._zero_torque_with_long()
+      controls = dict(lat_active=True, long_active=True, torque=0.0, accel=accel)
+      truck.run(20, **controls)
+      truck.safety.set_controls_allowed(False)
+      truck.safety.set_controls_allowed_lateral(False)
+      refused_cycles = 0
+      lost = 0
+      for _ in range(10):
+        truck.step(allow_refused=True, **controls)
+        if truck.refused:
+          self.assertEqual(truck.refused, [(0x160, 0)])
+        refused_cycles += bool(truck.refused)
+        lost += len(self._lost(truck))
+        if truck.CS.lateral_grant.blocked:
+          break
+      self.assertEqual(lost, 1, accel)
+      self.assertTrue(truck.CS.lateral_grant.blocked)
+      self.assertFalse(truck.refused)
+      self.assertEqual(refused_cycles, 2)
+      for _ in range(600):
+        # Truck.step raises on a refused frame
+        truck.step(**controls)
+        self.assertTrue(truck.acc)
+        self.assertFalse(self._lost(truck))
+        self.assertEqual(self._steering(truck), (0, 1))
+        torque = truck.sent_values("ACM_lkaHbaCmd")
+        self.assertEqual((torque["ACM_lkaStrToqReq"], torque["ACM_lkaActToi"]), (0, 0))
+        self.assertEqual(truck.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], 0)
+
+  def test_ordinary_longitudinal_operation_is_not_a_loss(self):
+    # Accelerating, braking, the driver's foot on either pedal, the ACM leaving ACC by itself: nothing is
+    # refused (Truck.step raises if anything is) and nothing is reported.
+    truck = self._zero_torque_with_long()
+
+    def run(frames, accel):
+      for _ in range(frames):
+        truck.step(lat_active=truck.acc, long_active=truck.acc, torque=0.0, accel=accel)
+        self.assertFalse(self._lost(truck))
+
+    for accel in (2.0, -3.5, 0.3, -0.3, 5.0, -9.0, 0.0, 1.0):
+      run(30, accel)
+      request = truck.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"]
+      self.assertTrue(-3.5 <= request <= 2.0)
+      if abs(accel) >= 1.0:
+        self.assertNotEqual(request, 0)
+    truck.gas = 20.0
+    run(50, 1.0)
+    self.assertEqual(truck.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], 0)
+    truck.gas = 0.0
+    run(50, 1.0)
+    self.assertNotEqual(truck.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], 0)
+    # the ACM leaves ACC while openpilot accelerates, and again while it brakes
+    for accel in (1.0, -2.0):
+      truck.acc = False
+      run(30, accel)
+      truck.engage_acc()
+      run(50, accel)
+      self.assertNotEqual(truck.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], 0)
+    # the driver brakes, which ends ACC
+    truck.brake = True
+    truck.acc = False
+    run(30, -1.0)
+    truck.brake = False
+    run(30, -1.0)
+    truck.engage_acc()
+    run(50, 0.5)
+    self.assertFalse(truck.CS.lateral_grant.blocked)
+    self.assertTrue(truck.CS.lateral_grant.granted)
+    self.assertEqual(truck.CS.long_refused_cycles, 0)
+
+  def test_an_acceleration_request_refused_for_timing_is_not_a_loss(self):
+    # What the panda refuses without having taken its permission back: the pedal or the ACM changed between the
+    # car port reading the bus and sending, or while pandad repeated the last frame for a stalled card. The
+    # refused frames come back, here from outside. One cycle of them, however many frames, is not a loss.
+    truck = self._zero_torque_with_long()
+    controls = dict(lat_active=True, long_active=True, torque=0.0, accel=0.5)
+    refused = truck.packers["pt"].make_can_msg("ACM_longitudinalRequest", 192, {"ACM_AccelerationRequest": 0.5, "ACM_longInterfaceEnable": 1})
+    for frames in (1, 15):
+      for _ in range(5):
+        truck.step(extra_rx=[refused] * frames, **controls)
+        self.assertEqual(truck.CS.long_refused_cycles, 1)
+        self.assertFalse(self._lost(truck))
+        truck.run(3, **controls)
+        self.assertEqual(truck.CS.long_refused_cycles, 0)
+    # a refused request of zero is none (the panda never refuses that one)
+    zero = truck.packers["pt"].make_can_msg("ACM_longitudinalRequest", 192, {"ACM_AccelerationRequest": 0.0, "ACM_longInterfaceEnable": 1})
+    truck.run(10, extra_rx=[zero], **controls)
+    self.assertEqual(truck.CS.long_refused_cycles, 0)
+    # Cycle after cycle of them while the driver's foot is on a pedal or the ACM is out of ACC: the car port
+    # asks for nothing then, these are not its requests
+    truck.gas = 20.0
+    for _ in range(20):
+      truck.step(extra_rx=[refused], **controls)
+      self.assertFalse(self._lost(truck))
+    truck.gas = 0.0
+    truck.run(5, **controls)
+    truck.acc = False
+    truck.brake = True
+    for _ in range(20):
+      truck.step(extra_rx=[refused])
+      self.assertFalse(self._lost(truck))
+    truck.brake = False
+    for _ in range(20):
+      truck.step(extra_rx=[refused])
+      self.assertFalse(self._lost(truck))
+    self.assertFalse(truck.CS.lateral_grant.blocked)
+    # two cycles in a row with the ACM in ACC and no pedal down: that is one
+    truck.engage_acc()
+    truck.run(20, **controls)
+    truck.step(extra_rx=[refused], **controls)
+    self.assertFalse(self._lost(truck))
+    truck.step(extra_rx=[refused], **controls)
+    self.assertEqual(len(self._lost(truck)), 1)
+    self.assertTrue(truck.CS.lateral_grant.blocked)
+
+  def test_without_mads_a_refused_torque_frame_restarts_as_in_the_baseline(self):
+    # the probe is a question only MADS acts on the answer to
+    restart = {}
+    for mads in (None, MADS_REMAIN_ACTIVE):
+      truck = Truck() if mads is None else Truck(mads=mads)
+      truck.epas_follows = False
+      truck.eac_status = 0
+      truck.engage_acc()
+      controls = dict(lat_active=True, torque=0.5)
+      truck.run(150, **controls)
+      self.assertGreater(truck.sent_values("ACM_lkaHbaCmd")["ACM_lkaStrToqReq"], 50)
+      truck.safety.set_desired_torque_last(0)
+      truck.safety.set_rt_torque_last(0)
+      truck.step(allow_refused=True, **controls)
+      self.assertEqual(truck.refused, [(0x120, 0)])
+      truck.step(**controls)
+      restart[mads] = truck.sent_values("ACM_lkaHbaCmd")["ACM_lkaStrToqReq"]
+      self.assertEqual(truck.CS.torque_probe_sent, mads is not None)
+      # a refused frame the size of the probe means nothing without MADS
+      echo = truck.packers["pt"].make_can_msg("ACM_lkaHbaCmd", 192, {"ACM_lkaStrToqReq": TORQUE_PROBE, "ACM_lkaActToi": 1})
+      if mads is None:
+        truck.step(extra_rx=[echo], **controls)
+        self.assertFalse(self._lost(truck))
+        self.assertFalse(truck.CS.lateral_grant.blocked)
+        truck.run(60, **controls)
+        self.assertGreater(truck.sent_values("ACM_lkaHbaCmd")["ACM_lkaStrToqReq"], 50)
+    self.assertEqual(restart, {None: CarControllerParams.STEER_DELTA_UP, MADS_REMAIN_ACTIVE: TORQUE_PROBE})
+
+  def _high_angle_torque_with_acc(self):
+    truck = Truck(mads=MADS_REMAIN_ACTIVE)
+    truck.speed = 3.0
+    truck.angle = 200.0
+    truck.epas_follows = False
+    truck.eac_status = 0
+    truck.engage_acc()
+    return truck
+
+  def test_permissions_lost_as_the_torque_request_is_released_at_a_high_angle(self):
+    # Held at a high angle on torque, the request is released for two frames about every second (so the EPAS
+    # does not latch a fault). A release that falls on the frame of the probe sends no probe; the ramp then
+    # starts again, is refused, and the probe follows. For a loss at every point around a release, bound:
+    # the panda refuses in at most 3 control cycles and the loss is seen within 6 cycles of the first of them.
+    controls = dict(lat_active=True, torque=1.0)
+    truck = self._high_angle_torque_with_acc()
+    released = []
+    for _ in range(3 * (TOI_MAX_ANGLE_FRAMES + TOI_BLIP_FRAMES)):
+      truck.step(**controls)
+      if not truck.sent_values("ACM_lkaHbaCmd")["ACM_lkaActToi"]:
+        released.append(truck.frame - 1)
+    release = [f for f in released if f - 1 not in released][-1]
+    self.assertEqual(released[-TOI_BLIP_FRAMES:], [release + i for i in range(TOI_BLIP_FRAMES)])
+
+    collided = 0
+    for offset in range(-6, 3):
+      truck = self._high_angle_torque_with_acc()
+      while truck.frame < release + offset:
+        truck.step(**controls)
+      truck.safety.set_controls_allowed(False)
+      truck.safety.set_controls_allowed_lateral(False)
+      first_refused = None
+      refused_cycles = 0
+      sent = []
+      while not truck.CS.lateral_grant.blocked:
+        truck.step(allow_refused=True, **controls)
+        torque = truck.sent_values("ACM_lkaHbaCmd")
+        sent.append((torque["ACM_lkaStrToqReq"], torque["ACM_lkaActToi"], bool(truck.refused)))
+        refused_cycles += bool(truck.refused)
+        if truck.refused and first_refused is None:
+          first_refused = len(sent)
+        self.assertLessEqual(refused_cycles, 3, (offset, sent))
+        if first_refused is not None:
+          self.assertLessEqual(len(sent) - first_refused, 6, (offset, sent))
+      # the frame after the first refusal was a release, not the probe
+      assert first_refused is not None
+      collided += sent[first_refused][1] == 0
+      self.assertEqual(len(self._lost(truck)), 1)
+      for _ in range(100):
+        truck.step(**controls)
+        torque = truck.sent_values("ACM_lkaHbaCmd")
+        self.assertEqual((torque["ACM_lkaStrToqReq"], torque["ACM_lkaActToi"]), (0, 0))
+    self.assertGreater(collided, 0)
+
   def test_a_refused_frame_the_size_of_the_probe_long_after_it_is_not_a_loss(self):
     truck = self._torque_fallback_with_acc()
     refused = truck.packers["pt"].make_can_msg("ACM_lkaHbaCmd", 192, {"ACM_lkaStrToqReq": TORQUE_PROBE, "ACM_lkaActToi": 1})

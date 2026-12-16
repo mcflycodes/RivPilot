@@ -22,6 +22,14 @@ HIST_MAX = HIST_FRAMES + 2 * REF_AGE_FRAMES
 TORQUE_PROBE = 1
 TORQUE_PROBE_FRAMES = 20     # how long after it a refused frame of that size is taken for the probe
 
+# The panda refuses an acceleration request that is not zero when it has no permission for ACC, and for nothing
+# else the car port sends: the request is clipped to the panda's limits, and it is zero whenever the ACM is out
+# of ACC or a pedal is down. A single refused cycle can still be timing: the pedal or the ACM changed between
+# reading the bus and sending, or while pandad was repeating the last frame for a stalled card
+# (rivian_keepalive.h). In the next cycle the car port has seen that change and asks for nothing. So a request
+# refused in this many cycles in a row, each with the ACM in ACC and no pedal down, is the permission gone.
+LONG_REFUSED_CYCLES = 2
+
 
 class TorqueRtLimiter:
   def __init__(self):
@@ -63,10 +71,11 @@ class TorqueRtLimiter:
 
 def refused_torque_parser(dbc_name: str) -> CANParser:
   """Frames the panda refuses to send come back on bus 192 (128 + 64). Read from it: ACM_lkaHbaCmd (the torque
-  request), and the two frames that ask for angle steering, ACM_SteeringControl and ACM_Status. These frames are
-  rare and not a continuous stream, so exempt the parser from the timeout, counter and checksum validity checks
-  that would otherwise raise canError."""
-  parser = CANParser(dbc_name, [("ACM_lkaHbaCmd", math.nan), ("ACM_SteeringControl", math.nan), ("ACM_Status", math.nan)], 192)
+  request), the two frames that ask for angle steering, ACM_SteeringControl and ACM_Status, and the acceleration
+  request, ACM_longitudinalRequest. These frames are rare and not a continuous stream, so exempt the parser from
+  the timeout, counter and checksum validity checks that would otherwise raise canError."""
+  parser = CANParser(dbc_name, [("ACM_lkaHbaCmd", math.nan), ("ACM_SteeringControl", math.nan), ("ACM_Status", math.nan),
+                                ("ACM_longitudinalRequest", math.nan)], 192)
   for state in parser.message_states.values():
     state.ignore_counter = True
     state.ignore_checksum = True
