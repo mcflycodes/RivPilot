@@ -5,6 +5,7 @@ on:
 
 jobs:
   labeler:
+    if: github.repository == 'sunnypilot/opendbc'
     name: review
     permissions:
       contents: read

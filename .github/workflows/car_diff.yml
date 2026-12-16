@@ -6,6 +6,7 @@ on:
 
 jobs:
   comment:
+    if: github.repository == 'sunnypilot/opendbc'
     name: comment
     runs-on: ubuntu-latest
     timeout-minutes: 10
