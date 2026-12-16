@@ -23,7 +23,7 @@ class MadsSteeringModeOnBrake:
 
 
 def rivian_angle(CP: structs.CarParams) -> bool:
-  return CP.brand == "rivian" and not CP.dashcamOnly and CP.flags == RivianFlags.ANGLE_HARNESS
+  return CP.brand == "rivian" and not CP.dashcamOnly and (CP.flags & (RivianFlags.ANGLE_HARNESS | RivianFlags.GEN2)) == RivianFlags.ANGLE_HARNESS
 
 
 def rivian_steering_engaged(sm) -> bool:
@@ -87,5 +87,5 @@ def set_car_specific_params(CP: structs.CarParams, CP_SP: structs.CarParamsSP, p
     params.put_bool("MadsUnifiedEngagementMode", True, block=True)
 
   # no ACC MAIN button for these brands
-  if CP.brand in MADS_NO_ACC_MAIN_BUTTON:
+  if CP.brand in MADS_NO_ACC_MAIN_BUTTON and not rivian_angle(CP):
     params.remove("MadsMainCruiseAllowed")

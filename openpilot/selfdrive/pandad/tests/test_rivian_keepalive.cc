@@ -43,6 +43,18 @@ static const KeepaliveFrame *find(const std::vector<KeepaliveFrame> &v, uint32_t
 }
 
 int main() {
+  {
+    KA ka;
+    // Regular card steps queued behind a stalled sender.
+    for (int i = 0; i < 5; ++i) {
+      uint8_t dat[8] = {0, 0x10, 0x80, static_cast<uint8_t>(50 * i)};
+      ka.on_frame(0x110, 0, dat, 8, (i == 0 ? 10 : 49 + i) * MS);
+      if (i == 4) {
+        assert((dat[3] >> 1) <= 57);
+        assert(dat[0] == KA::checksum(dat, 8, 0x41));
+      }
+    }
+  }
   // checksums match opendbc
   const uint8_t xors[] = {0x41, 0x5F, 0x12, 0x63};
   for (int i = 0; i < 4; i++) {

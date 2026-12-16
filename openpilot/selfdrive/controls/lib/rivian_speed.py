@@ -25,6 +25,7 @@ class CameraLimit:
     self.units = None
     self.last_units = self.last_sign = self.last_update = -math.inf
     self.last_can = self.last_arrival = -math.inf
+    self.clock_candidate = -math.inf
     self.counter = None
     self.limit = 0.
     self.faults = Counter()
@@ -123,6 +124,13 @@ class CameraLimit:
 
     # Compare CAN timestamps only with CAN timestamps. Local time detects a silent stream.
     newest = max((event.logMonoTime * 1e-9 for event in events), default=self.last_can)
+    # Require a second advancing sample before accepting a new CAN clock epoch.
+    if events and (not math.isfinite(self.last_can) or newest - self.last_can > now - self.last_arrival + TIMEOUT):
+      if not 0 < newest - self.clock_candidate <= TIMEOUT:
+        self.clock_candidate = newest
+        self._fault("timeout")
+        return
+    self.clock_candidate = -math.inf
     if self.reading is not None and (now - self.last_arrival > TIMEOUT or newest - min(self.last_sign, self.last_units) > TIMEOUT):
       self._fault("timeout")
     if newest > self.last_can:
