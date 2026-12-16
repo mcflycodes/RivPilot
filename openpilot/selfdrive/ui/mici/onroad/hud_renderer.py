@@ -183,6 +183,20 @@ class HudRenderer(Widget):
       self._draw_set_speed(rect)
 
     self._draw_model_source(rect)
+    if self._can_draw_top_icons and ui_state.CP is not None and ui_state.CP.brand == "rivian":
+      self._draw_camera_limit(rect)
+
+  def _draw_camera_limit(self, rect: rl.Rectangle) -> None:
+    value = ui_state.params.get("RivianCameraLimit")
+    if not value:
+      return
+    speed = round(abs(value) * (CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH) / 1000)
+    x, y = int(rect.x + rect.width - 135), int(rect.y + 18)
+    rl.draw_rectangle(x, y, 84, 88, rl.BLACK)
+    rl.draw_rectangle(x + 3, y + 3, 78, 82, rl.WHITE if value > 0 else rl.ORANGE)
+    for text, size, dy in (("LIMIT" if value > 0 else "HELD", 23, 5), (str(speed), 49, 28)):
+      width = measure_text_cached(self._font_bold, text, size).x
+      rl.draw_text_ex(self._font_bold, text, rl.Vector2(x + (84 - width) / 2, y + dy), size, 0, rl.BLACK)
 
   def render_steering_wheel(self, rect: rl.Rectangle) -> None:
     """Draw the steering wheel centered at the bottom of rect, after render() has updated state."""
