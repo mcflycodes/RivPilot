@@ -2,15 +2,50 @@
 
 Only active angle configurations install these hooks.
 """
+import hashlib
 import os
 import sys
 
+import capnp
 import openpilot.cereal.messaging as messaging
 from opendbc.car import structs
 from opendbc.car.interfaces import CarInterfaceBase
+from opendbc.car.rivian.values import RivianFlags
+from opendbc.car.vin import VIN_UNKNOWN, is_valid_vin
 from openpilot.common.hardware import PC
 from openpilot.common.params import Params
 from openpilot.common.realtime import Priority
+
+
+def vehicle_key(vin: str) -> str:
+  return hashlib.sha256(vin.encode()).hexdigest() if vin != VIN_UNKNOWN and is_valid_vin(vin) else "unknown"
+
+
+def check_angle_memory(CP, params: Params, late_marker=False) -> None:
+  if CP.brand != "rivian":
+    return
+
+  key = "RivianAngleHarnessMemory"
+  remembered = params.get(key)
+  if not remembered:
+    # Import a previous installation before card overwrites the last route.
+    raw = params.get("CarParamsPersistent")
+    if raw:
+      try:
+        with structs.CarParams.from_bytes(raw) as previous:
+          if previous.brand == "rivian" and previous.flags & RivianFlags.ANGLE_HARNESS:
+            remembered = vehicle_key(previous.carVin)
+            params.put(key, remembered, block=True)
+      except (capnp.KjException, ValueError):
+        pass
+
+  current = vehicle_key(CP.carVin)
+  if late_marker or CP.flags & RivianFlags.ANGLE_HARNESS:
+    if current != "unknown" or remembered in (None, "", "cleared"):
+      params.put(key, current, block=True)
+  elif remembered and remembered != "cleared" and (current == remembered or "unknown" in (current, remembered)):
+    CP.dashcamOnly = True
+    CP.flags |= RivianFlags.ANGLE_MISSING.value
 
 
 class RivianHarness:

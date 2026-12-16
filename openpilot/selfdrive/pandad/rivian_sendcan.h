@@ -83,36 +83,23 @@ public:
       return true;
     }
 
-    if (!keepalive.needs_rewrite()) {
-      // nothing has been filled yet: remember the control frames and pass the message through untouched
-      for (const auto &f : frames) {
-        const auto dat = f.getDat();
-        uint8_t buf[8];
-        if (dat.size() <= sizeof(buf)) {
-          memcpy(buf, dat.begin(), dat.size());
-          keepalive.on_frame(f.getAddress(), f.getSrc(), buf, dat.size(), now);
-        }
+    // A burst can require clipping even before the first counter shift.
+    MessageBuilder out_msg;
+    auto out = out_msg.initEvent().initSendcan(frames.size());
+    for (size_t i = 0; i < frames.size(); ++i) {
+      const auto dat = frames[i].getDat();
+      out[i].setAddress(frames[i].getAddress());
+      out[i].setSrc(frames[i].getSrc());
+      uint8_t buf[8];
+      if (dat.size() <= sizeof(buf)) {
+        memcpy(buf, dat.begin(), dat.size());
+        keepalive.on_frame(frames[i].getAddress(), frames[i].getSrc(), buf, dat.size(), now);
+        out[i].setDat(kj::arrayPtr(buf, dat.size()));
+      } else {
+        out[i].setDat(dat);
       }
-      panda->can_send(frames);
-    } else {
-      // a fill moved the counters on: shift the counters of the control frames to match
-      MessageBuilder out_msg;
-      auto out = out_msg.initEvent().initSendcan(frames.size());
-      for (size_t i = 0; i < frames.size(); ++i) {
-        const auto dat = frames[i].getDat();
-        out[i].setAddress(frames[i].getAddress());
-        out[i].setSrc(frames[i].getSrc());
-        uint8_t buf[8];
-        if (dat.size() <= sizeof(buf)) {
-          memcpy(buf, dat.begin(), dat.size());
-          keepalive.on_frame(frames[i].getAddress(), frames[i].getSrc(), buf, dat.size(), now);
-          out[i].setDat(kj::arrayPtr(buf, dat.size()));
-        } else {
-          out[i].setDat(dat);
-        }
-      }
-      panda->can_send(out.asReader());
     }
+    panda->can_send(out.asReader());
 
     const int filled = keepalive.on_real_message(now);
     if (!valid) keepalive.stop();

@@ -171,6 +171,25 @@ class TestRivianSpeed(OpenpilotTestCase):
     self.feed(35)
     self.assertAlmostEqual(self.camera.limit, 75 * CV.MPH_TO_MS)
 
+  def test_first_stamp_far_future(self):
+    self.clock_offset = 10000.
+    self.feed(80, 1)
+    self.clock_offset = 0.
+    self.feed(50, 26)
+    self.assertTrue(self.camera.live)
+    self.assertAlmostEqual(self.camera.limit, 50 * CV.MPH_TO_MS)
+
+  def test_one_future_stamp_recovers(self):
+    self.feed(60)
+    self.clock_offset = 10000.
+    self.feed(80, 1)
+    self.clock_offset = 0.
+    self.feed(50, 10)
+    self.assertFalse(self.camera.live)
+    self.feed(50, 16)
+    self.assertTrue(self.camera.live)
+    self.assertAlmostEqual(self.camera.limit, 50 * CV.MPH_TO_MS)
+
   def test_can_clock_offset_and_silence(self):
     self.feed(75)
     self.clock_offset = 3600.

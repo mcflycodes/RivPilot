@@ -4,6 +4,7 @@ import os
 
 from openpilot.cereal import log
 from opendbc.car.structs import car
+from opendbc.car.rivian.values import RivianFlags
 import openpilot.cereal.messaging as messaging
 from openpilot.common.constants import CV
 from openpilot.common.git import get_short_branch
@@ -210,6 +211,12 @@ def invalid_lkas_setting_alert(CP: car.CarParams, CS: car.CarState, sm: messagin
 
 
 
+def dashcam_alert(CP, CS, sm, metric, soft_disable_time, personality):
+  if CP.brand == "rivian" and CP.flags & RivianFlags.ANGLE_MISSING:
+    return NormalPermanentAlert("Dashcam Mode", "Rivian Angle Harness Missing", priority=Priority.HIGH)
+  return NormalPermanentAlert("Dashcam Mode", priority=Priority.LOWEST)
+
+
 EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
   # ********** events with no alerts **********
 
@@ -271,8 +278,7 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
   },
 
   EventName.dashcamMode: {
-    ET.PERMANENT: NormalPermanentAlert("Dashcam Mode",
-                                       priority=Priority.LOWEST),
+    ET.PERMANENT: dashcam_alert,
   },
 
   EventName.invalidLkasSetting: {

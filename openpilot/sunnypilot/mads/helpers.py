@@ -23,7 +23,7 @@ class MadsSteeringModeOnBrake:
 
 
 def rivian_angle(CP: structs.CarParams) -> bool:
-  return CP.brand == "rivian" and not CP.dashcamOnly and CP.flags == RivianFlags.ANGLE_HARNESS
+  return CP.brand == "rivian" and not CP.dashcamOnly and (CP.flags & (RivianFlags.ANGLE_HARNESS | RivianFlags.GEN2)) == RivianFlags.ANGLE_HARNESS
 
 
 def rivian_steering_engaged(sm) -> bool:
