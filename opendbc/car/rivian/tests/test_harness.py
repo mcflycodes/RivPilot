@@ -1,7 +1,10 @@
 """Synthetic harness matrix adapted from AdventurePilot dev-src e056f4d3a5 and RivPilot 7f194120ab."""
 import unittest
+from unittest.mock import patch
 
 from opendbc.car import structs
+from opendbc.car.car_helpers import get_car
+from opendbc.car.can_definitions import CanData
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.rivian.harness_carstate import BSM_TIMEOUT_NS, MAX_SET_SPEED, MIN_SET_SPEED, WHEEL_BUTTONS_TIMEOUT_NS
 from opendbc.car.rivian.carstate import CarState
@@ -71,6 +74,44 @@ class TestHarnessDetection(unittest.TestCase):
     truck.step(lat_active=True)
     self.assertFalse(truck.sent)
 
+  def test_late_angle_marker(self):
+    for kit in (False, True):
+      truck = Truck(False, kit)
+      truck.run(10)
+      truck.step(extra_rx=[(0x1310, bytes(8), 1)], lat_active=True, torque=.5)
+      for _ in range(5):
+        self.assertTrue(truck.car_state.steerFaultPermanent)
+        self.assertFalse(truck.sent)
+        truck.step(lat_active=True, torque=.5)
+
+  def test_marker_during_extended_detection_and_cached_loss(self):
+    cache = None
+    for marker in (True, False, False):
+      packets = iter([[[CanData(0x321, bytes(7), 0)]], [[CanData(0x1310, bytes(8), 1)]] if marker else []])
+      fp = (CAR.RIVIAN_R1, fingerprint(), "", [], structs.CarParams.FingerprintSource.can, True)
+      with patch("opendbc.car.car_helpers.fingerprint", return_value=fp), patch("time.monotonic", side_effect=[0., .1, .2, 3., 4., 5.]):
+        ci = get_car(lambda wait_for_one=False, packets=packets: next(packets, []), lambda msgs: None, lambda enabled: None, False, False, cache)
+      self.assertEqual(bool(ci.CP.flags & RivianFlags.ANGLE_HARNESS), marker)
+      if not marker:
+        self.assertTrue(ci.CP.dashcamOnly)
+      cache = ci.CP.as_reader()
+
+  def test_missing_stalk_recovers_without_replaying(self):
+    for angle in (False, True):
+      truck = Truck(angle, True, False)
+      truck.run(20)
+      original = truck.bus_frames
+      truck.bus_frames = lambda original=original: [m for m in original() if m[0] != 0x162]
+      for _ in range(20):
+        truck.step()
+        self.assertNotIn((0x162, 2), truck.sent_addrs())
+      truck.bus_frames = original
+      truck.run(20)
+      self.assertTrue(truck.car_state.canValid)
+      self.assertFalse(truck.CS.permission_lost)
+      if not truck.CP.dashcamOnly:
+        self.assertTrue((0x162, 2) in truck.sent_addrs())
+
   def test_gen2_kit(self):
     for alpha in (True, False):
       cp, sp = get_params(False, True, alpha, gen2=True)
@@ -95,15 +136,21 @@ class TestHarnessDetection(unittest.TestCase):
         else:
           self.assertIsNone(result)
       tracks = [(addr, bytes(8), 1) for addr in range(0x500, 0x520)]
-      for missing in (0, -1):
-        result = radar.update([(110 * DT_NS, tracks)])
+      for start, missing in ((110, 0), (180, -1)):
+        result = radar.update([(start * DT_NS, tracks)])
         self.assertFalse(any(result.errors.to_dict().values()))
         tracks[missing] = (tracks[missing][0], bytes(1), 1)
-        result = radar.update([(160 * DT_NS, tracks)])
+        result = radar.update([((start + 50) * DT_NS, tracks)])
         self.assertTrue(result.errors.radarUnavailableTemporary)
         tracks[missing] = (tracks[missing][0], bytes(8), 1)
-        result = radar.update([(165 * DT_NS, tracks)])
+        result = radar.update([((start + 55) * DT_NS, tracks)])
         self.assertFalse(any(result.errors.to_dict().values()))
+
+      for frame in range(300, 550, 5):
+        result = radar.update([(frame * DT_NS, [])])
+        self.assertTrue(result.errors.radarUnavailableTemporary)
+      result = radar.update([(550 * DT_NS, tracks)])
+      self.assertFalse(any(result.errors.to_dict().values()))
 
   def test_stalk_hold_gap(self):
     for angle in (False, True):

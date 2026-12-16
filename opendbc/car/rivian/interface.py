@@ -21,13 +21,25 @@ class CarInterface(CarInterfaceBase):
   def __init__(self, CP, CP_SP):
     apply_vin(CP)
     super().__init__(CP, CP_SP)
+    self.unexpected_angle = False
     self.tracks = TrackFreshness() if CP.flags & RivianFlags.ANGLE_HARNESS and CP.openpilotLongitudinalControl else None
 
   def update(self, can_packets):
     if self.tracks is not None:
       assert isinstance(self.CS, CarState) and self.CS.harness is not None
       self.CS.harness.radar_ready = self.tracks.update(can_packets)
-    return super().update(can_packets)
+    if not self.CP.flags & RivianFlags.ANGLE_HARNESS and not self.unexpected_angle:
+      self.unexpected_angle = any(bus == HARNESS_BUS and addr == ANGLE_HARNESS_ADDR
+                                  for _, messages in can_packets for addr, _, bus in messages)
+    cs, cs_sp = super().update(can_packets)
+    if self.unexpected_angle:
+      cs.steerFaultPermanent = True
+    return cs, cs_sp
+
+  def apply(self, c, c_sp, now_nanos=None):
+    if self.unexpected_angle:
+      return c.actuators.as_builder(), []
+    return super().apply(c, c_sp, now_nanos)
 
   @staticmethod
   def _get_params(ret: structs.CarParams, candidate, fingerprint, car_fw, alpha_long, is_release, docs) -> structs.CarParams:

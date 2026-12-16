@@ -1,4 +1,6 @@
 """Gen 1 Rivian harness identifiers and vehicle model limits."""
+import time
+
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, scale_rot_inertia_per_mass, scale_tire_stiffness_per_mass, structs
 from opendbc.car.lateral import AngleSteeringLimitsVM, ISO_LATERAL_ACCEL
 from opendbc.car.rivian.values import CAR, WMI, CarControllerParams, ModelLine, RivianFlags
@@ -8,6 +10,22 @@ ANGLE_HARNESS_ADDR = 0x1310
 LONG_HARNESS_ADDR = 0x131a
 HARNESS_BUS = 1
 RADAR_TRACK_ADDR = 0x500  # the first of the radar interface's track messages
+
+
+def finish_harness_fingerprint(fingerprint, can_recv):
+  """Give delayed harness announcements a second window before selecting torque."""
+  if ANGLE_HARNESS_ADDR in fingerprint[HARNESS_BUS]:
+    return
+  deadline = time.monotonic() + 2.
+  while time.monotonic() < deadline:
+    packets = can_recv(wait_for_one=True)
+    for packet in packets:
+      for addr, data, bus in packet:
+        if bus == HARNESS_BUS and addr in (ANGLE_HARNESS_ADDR, LONG_HARNESS_ADDR):
+          fingerprint[bus][addr] = len(data)
+    if ANGLE_HARNESS_ADDR in fingerprint[HARNESS_BUS]:
+      break
+
 
 # The R1T and R1S share one platform. The R1T is the longer of the two: 3.45 m against the R1S's 3.08 m.
 # Only the vehicle model controlsd uses changes. The panda and the angle limits stay on the platform's 3.08 m.
