@@ -6,6 +6,7 @@ on:
 
 jobs:
   cleanup-branches:
+    if: github.repository == 'sunnypilot/sunnypilot'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -45,7 +46,7 @@ jobs:
 
   scan-comments:
     runs-on: ubuntu-latest
-    if: ${{ github.event.issue.pull_request }}
+    if: ${{ github.repository == 'sunnypilot/sunnypilot' && (github.event.issue.pull_request) }}
     permissions:
       contents: write
       issues: write

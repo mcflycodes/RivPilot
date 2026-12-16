@@ -6,6 +6,7 @@ on:
 
 jobs:
   comment:
+    if: github.repository == 'sunnypilot/sunnypilot'
     name: comment
     runs-on: ubuntu-latest
     timeout-minutes: 10

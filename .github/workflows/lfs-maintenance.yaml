@@ -25,7 +25,7 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     # Skip if PR is in draft mode
-    if: (github.event_name != 'pull_request' || (github.event_name == 'pull_request' && github.event.pull_request.draft == false)) && !github.event.pull_request.head.repo.fork
+    if: github.repository == 'sunnypilot/sunnypilot' && ((github.event_name != 'pull_request' || (github.event_name == 'pull_request' && github.event.pull_request.draft == false)) && !github.event.pull_request.head.repo.fork)
     steps:
       - name: Checkout upstream
         uses: actions/checkout@v4
@@ -57,7 +57,7 @@ jobs:
   mirror-git-lfs:
     # Clients still on git-lfs (devices on an older updater) fetch from the .lfsconfig model repo, which lfs.py never uploads to
     runs-on: ubuntu-latest
-    if: github.event_name != 'pull_request'
+    if: github.repository == 'sunnypilot/sunnypilot' && (github.event_name != 'pull_request')
     steps:
       - uses: actions/checkout@v4
         with:
