@@ -86,9 +86,6 @@ class CruiseLayout(Widget):
     self._gap_items = [
       button_item_sp(rivian_gap.TITLES[key], lambda k=key: rivian_gap.label(k), description=rivian_gap.HELP[key],
                      callback=lambda k=key: rivian_gap.cycle(k), enabled=ui_state.is_offroad)
-      if key != rivian_gap.LINK else
-      simple_button_item_sp(lambda k=key: rivian_gap.TITLES[k] + " · " + rivian_gap.label(k),
-                            callback=lambda k=key: rivian_gap.cycle(k), enabled=ui_state.is_offroad, button_width=1000)
       for key in rivian_gap.TITLES
     ]
     items = [

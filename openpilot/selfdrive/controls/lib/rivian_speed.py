@@ -6,6 +6,7 @@ from collections import Counter
 import openpilot.cereal.messaging as messaging
 from openpilot.common.constants import CV
 from openpilot.common.swaglog import cloudlog
+from openpilot.selfdrive.controls.lib.rivian_gap import SPEED, profile_name, read_gap
 
 HOLD = 2.0
 TIMEOUT = 2.0
@@ -190,6 +191,7 @@ class RivianSpeed:
     self.first_update = True
     self.last_log = self.last_exception = -math.inf
     self.offset = camera_offset(params)
+    self.profile_offsets = {name: read_gap(params, key) for name, key in SPEED.items()} if self.offset is None else {}
 
   def update(self, v_ego):
     previous = self.camera.limit
@@ -219,5 +221,5 @@ class RivianSpeed:
       return cruise
     offset = self.offset
     if offset is None:
-      offset = {"aggressive": 15, "standard": 8, "relaxed": 0}.get(str(personality), 0)
+      offset = self.profile_offsets.get(profile_name(personality), 0)
     return min(cruise, self.camera.limit * (1 + offset / 100))

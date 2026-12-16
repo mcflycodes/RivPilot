@@ -103,9 +103,8 @@ class TestRivPilotMigration(OpenpilotTestCase):
     assert self.backup.stat().st_mode & 0o777 == 0o600
     saved = self.backup.read_bytes()
     assert self.params.get("SPStopDistance") == 50
-    assert self.params.get("SPFollowingTimeOffset") == -10
-    assert self.params.get_bool("SPStopDistancePersonality")
-    for key in ("RivianEnhancedMads", "RivianForceTorqueSteerReq", "LaneCenteringEnabled"):
+    assert self.params.get("RivPilotFollowStandard", return_default=True) == -5
+    for key in ("RivianEnhancedMads", "RivianForceTorqueSteerReq", "LaneCenteringEnabled", "SPFollowingTimeOffset", "SPStopDistancePersonality"):
       assert not (self.active / key).exists()
       assert key in json.loads(saved)
     assert "CarPlatformBundle" not in json.loads(saved)

@@ -84,6 +84,9 @@ class TestGapSettings(OpenpilotTestCase):
     from openpilot.selfdrive.ui.sunnypilot import rivian_gap as gap
     state = SimpleNamespace(params=Params(), CP=SimpleNamespace(brand="rivian"), is_offroad=lambda: False)
     with patch.object(camera, "ui_state", state), patch.object(gap, "ui_state", state):
+      for name, follow, speed in (("relaxed", "0% (stock)", "+0%"), ("standard", "5% closer", "+8%"), ("aggressive", "10% closer", "+15%")):
+        assert gap.label(gap.FOLLOW[name]) == follow
+        assert gap.label(gap.SPEED[name]) == speed
       for key, choices in gap.CHOICES.items():
         gap.cycle(key)
         assert state.params.get(key) is None

@@ -1,23 +1,28 @@
-from openpilot.selfdrive.controls.lib.rivian_gap import CHOICES, FOLLOW, LINK, STOP, read_gap
+from openpilot.selfdrive.controls.lib.rivian_gap import CHOICES, FOLLOW, PROFILES, SPEED, STOP, read_gap
 from openpilot.selfdrive.ui.sunnypilot.rivian_camera import is_rivian
 from openpilot.selfdrive.ui.ui_state import ui_state
 
-TITLES = {FOLLOW: "Following time", STOP: "Stop gap", LINK: "Link gap to personality"}
+TITLES = {}
+HELP = {}
 BRAKING_HELP = "A closer gap leaves less room if the car ahead brakes hard."
-HELP = {
-  FOLLOW: f"Negative values shorten the gap for all personalities. Default 0%. {BRAKING_HELP}",
-  STOP: f"Shorter gaps apply only at set speeds up to about 50 km/h (30 mph). Default 6 m. {BRAKING_HELP}",
-  LINK: "Aggressive uses the selected stop gap. Standard uses the midpoint. Relaxed uses 6 m.",
-}
+for name in PROFILES:
+  TITLES[FOLLOW[name]] = f"{name.title()} follow"
+  TITLES[SPEED[name]] = f"{name.title()} speed"
+  HELP[FOLLOW[name]] = f"Adjust following time for {name.title()}. {BRAKING_HELP}"
+  HELP[SPEED[name]] = "Speed above the camera limit in profile mode. RivPilot never raises your set speed."
+TITLES[STOP] = "Stop gap"
+HELP[STOP] = f"Shorter gaps apply only at set speeds up to about 50 km/h (30 mph). Default 6 m. {BRAKING_HELP}"
 
 
 def label(key):
   value = read_gap(ui_state.params, key)
-  if key == FOLLOW:
-    return f"{value:+d}%" if value else "0%"
+  if key in FOLLOW.values():
+    if value == 0:
+      return "0% (stock)"
+    return f"{-value}% closer" if value < 0 else f"{value}% farther"
   if key == STOP:
     return f"{value / 10:.1f} m"
-  return "on" if value else "off"
+  return f"{value:+d}%"
 
 
 def cycle(key):
