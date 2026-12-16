@@ -54,6 +54,7 @@ adapted.
 | Change | Donor repository and commit | Author | Paths | Adaptations |
 |---|---|---|---|---|
 | comma four panda recovery on SPI, kit left owner-managed (#114) | RivPilot `dev-1.0` [`caa4164f74`](https://github.com/mcflycodes/RivPilot/commit/caa4164f748fae0fb7f63c03c5dc13904c153967) (#113: `519678f875`, `f6e5187c24`, `7feec84be7`) | RivPilot | `openpilot/selfdrive/pandad/pandad.py`, `openpilot/selfdrive/pandad/tests/test_pandad_internal.py`, `openpilot/selfdrive/selfdrived/alerts_offroad.json`, `openpilot/common/params_keys.h` | Adapted to sunnypilot's pandad and panda SPI handles; sunnypilot's automatic kit updater call removed |
+| Artifact-only ARM trial build, manifest and model checks | RivPilot `dev-1.0` [`6eae8b6bd3`](https://github.com/mcflycodes/RivPilot/commit/6eae8b6bd3ddddedd4efe4bc9335000ed6f27126) (#111) | RivPilot | `.github/workflows/build-prebuilt-arm.yaml`, `tools/rivpilot/{build-trial-arm.sh,check-qcom-models.py,check-models-offroad.py,qcom_pickle_compare.py,trial_manifest.py}`, `tools/rivpilot/tests/`, `docs/RIVPILOT_1_0_TRIAL.md` | Rebuilt on sunnypilot's prebuilt build (`sunnypilot-build-prebuilt.yaml`): its AGNOS image and container environment, its a630 mock; comparison against comma's published pickles replaced by byte comparison with sunnypilot's published builds; model manager runtime checks added |
 
 ## Not covered
 

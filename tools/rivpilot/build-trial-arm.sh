@@ -31,7 +31,7 @@ if [[ ${1:-} == in-container ]]; then
   export UV_PROJECT_ENVIRONMENT=$HOME/venv UV_PYTHON_PREFERENCE=managed UV_PYTHON_INSTALL_DIR=$HOME/uv/python
   export VIRTUAL_ENV=$HOME/venv PATH="$HOME/venv/bin:$PATH" UV_LINK_MODE=copy
   mkdir -p "$HOME"
-  (cd /src && uv sync --frozen)
+  (cd /src && uv sync --frozen --extra tools)  # SConstruct imports the ncurses package from the tools extra
   uv pip install --python "$HOME/venv/bin/python" --require-hashes --no-deps --only-binary :all: -r - <<< "$TINYMESA"
   export PYTHONPATH="/data/openpilot:/data/openpilot/msgq_repo:/data/openpilot/opendbc_repo:/data/openpilot/rednose_repo:/data/openpilot/teleoprtc_repo:/data/openpilot/tinygrad_repo"
 
