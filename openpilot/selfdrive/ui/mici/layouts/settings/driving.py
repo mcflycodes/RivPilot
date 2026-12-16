@@ -1,13 +1,31 @@
 from openpilot.cereal import log
 
 from openpilot.system.ui.widgets.scroller import NavScroller
-from openpilot.selfdrive.ui.mici.widgets.button import BigParamControl, BigMultiParamToggle
+from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigParamControl, BigMultiParamToggle
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callback
+from openpilot.selfdrive.ui.sunnypilot import rivian_camera
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.mici.layouts.settings.initial_cruise_speed import InitialCruiseSpeedButton
 
 PERSONALITY_TO_INT = log.LongitudinalPersonality.schema.enumerants
+
+
+class CameraButton(BigButton):
+  def __init__(self, offset):
+    super().__init__("limit offset" if offset else "speed limits",
+                     description=rivian_camera.OFFSET_HELP if offset else rivian_camera.MODE_HELP)
+    self.offset = offset
+    self.set_visible(rivian_camera.is_rivian)
+    self.set_enabled(ui_state.is_offroad)
+    self.refresh()
+
+  def refresh(self):
+    self.set_value(rivian_camera.label(self.offset))
+
+  def _handle_mouse_release(self, mouse_pos):
+    rivian_camera.cycle(self.offset)
+    self.refresh()
 
 
 class DrivingLayoutMici(NavScroller):
@@ -30,9 +48,11 @@ class DrivingLayoutMici(NavScroller):
                                                    "Disable to use your car's stock driver assistance.")
 
 
+    self._camera_buttons = [CameraButton(False), CameraButton(True)]
     self._scroller.add_widgets([
       self._personality_toggle,
       self._initial_cruise_speed,
+      *self._camera_buttons,
       always_on_dm_toggle,
       ldw_toggle,
       enable_openpilot,
@@ -70,6 +90,8 @@ class DrivingLayoutMici(NavScroller):
   def _update_toggles(self):
     ui_state.update_params()
     self._initial_cruise_speed.refresh()
+    for button in self._camera_buttons:
+      button.refresh()
 
     if ui_state.CP is not None:
       self._personality_toggle.set_visible(ui_state.has_longitudinal_control)
