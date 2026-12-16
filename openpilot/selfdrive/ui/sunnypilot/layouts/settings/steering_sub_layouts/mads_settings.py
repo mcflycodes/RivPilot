@@ -9,7 +9,7 @@ import raylib_nb as rl
 
 from opendbc.sunnypilot.car.tesla.values import MadsScreenButtonType, TeslaFlagsSP
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.sunnypilot.mads.helpers import MadsSteeringModeOnBrake
+from openpilot.sunnypilot.mads.helpers import MadsSteeringModeOnBrake, rivian_angle
 from openpilot.system.ui.lib.multilang import tr, tr_noop
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.network import NavButton
@@ -94,7 +94,7 @@ class MadsSettingsLayout(Widget):
       brand = ui_state.CP.brand if ui_state.CP is not None else ""
 
     if brand == "rivian":
-      return True
+      return ui_state.CP is None or not rivian_angle(ui_state.CP)
     elif brand == "tesla":
       if ui_state.CP_SP is None or not ui_state.CP_SP.flags & TeslaFlagsSP.HAS_VEHICLE_BUS:
         return True
@@ -130,7 +130,10 @@ class MadsSettingsLayout(Widget):
       self._steering_mode.action_item.set_selected_button(MadsSteeringModeOnBrake.DISENGAGE)
       self._steering_mode.action_item.set_enabled_buttons({MadsSteeringModeOnBrake.DISENGAGE})
     else:
-      self._main_cruise_toggle.action_item.set_enabled(True)
+      has_main = ui_state.CP is None or not rivian_angle(ui_state.CP)
+      self._main_cruise_toggle.action_item.set_enabled(has_main)
+      if not has_main:
+        self._main_cruise_toggle.action_item.set_state(False)
       self._main_cruise_toggle.set_description(MADS_MAIN_CRUISE_BASE_DESC)
 
       self._unified_engagement_toggle.action_item.set_enabled(True)

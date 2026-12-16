@@ -24,6 +24,7 @@ from openpilot.common.hardware.usb import CHESTNUT_FW_VERSION, CHESTNUT_USB_PROD
 from openpilot.common.linux import LinuxSystemStats
 from openpilot.system.loggerd.config import get_available_percent
 from openpilot.common.swaglog import cloudlog
+from openpilot.sunnypilot.mads.helpers import rivian_steering_engaged
 from openpilot.sunnypilot.system.statsd import statlog
 from openpilot.system.hardware.power_monitoring import PowerMonitoring
 from openpilot.system.hardware.fan_controller import FanController
@@ -201,7 +202,7 @@ def hw_state_thread(end_event, hw_queue):
 def hardware_thread(end_event, hw_queue) -> None:
   system_stats = LinuxSystemStats() if sys.platform == "linux" else None
   pm = messaging.PubMaster(['deviceState'])
-  sm = messaging.SubMaster(["peripheralState", "gpsLocationExternal", "selfdriveState", "pandaStates", "chestnutState"], poll="pandaStates")
+  sm = messaging.SubMaster(["peripheralState", "gpsLocationExternal", "selfdriveState", "selfdriveStateSP", "pandaStates", "chestnutState"], poll="pandaStates")
 
   count = 0
 
@@ -397,7 +398,7 @@ def hardware_thread(end_event, hw_queue) -> None:
       engaged_prev = False
 
     if sm.updated['selfdriveState']:
-      engaged = sm['selfdriveState'].enabled
+      engaged = sm['selfdriveState'].enabled or rivian_steering_engaged(sm)
       if engaged != engaged_prev:
         params.put_bool("IsEngaged", engaged, block=True)
         engaged_prev = engaged

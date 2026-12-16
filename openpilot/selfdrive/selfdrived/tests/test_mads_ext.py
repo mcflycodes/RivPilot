@@ -1,0 +1,271 @@
+"""Trial #110 scenarios through the native sunnypilot and Rivian state machines."""
+import random
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from opendbc.car import structs
+from opendbc.car.rivian.tests.harness_sim import Truck
+from openpilot.selfdrive.car.car_events import CarEvents
+from openpilot.selfdrive.selfdrived.events import Events, ET
+from openpilot.selfdrive.selfdrived.state import StateMachine
+from openpilot.sunnypilot.mads.helpers import get_mads_limited_brands, set_alternative_experience, set_car_specific_params
+from openpilot.sunnypilot.mads.mads import ModularAssistiveDrivingSystem, EventName as E, EventNameSP as SP, State
+from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
+
+
+class Samples(dict):
+  def __init__(self):
+    super().__init__(pandaStates=[SimpleNamespace(safetyModel=structs.CarParams.SafetyModel.rivian, controlsAllowedLateral=True)])
+    self.frame = 0
+    self.updated = {"pandaStates": True}
+    self.recv_frame = {"pandaStates": 0}
+    self.recv_time = {}
+    self.valid = {"pandaStates": True}
+
+
+class Rig:
+  def __init__(self, mode=0, unified=True, angle=True, kit=False, enabled=True):
+    self.truck = Truck(angle=angle, long_kit=kit, alpha_long=kit)
+    self.CP, self.CP_SP = self.truck.CP, self.truck.CP_SP
+    self.params = Mock()
+    self.params.get.return_value = mode
+    self.params.get_bool.side_effect = {"Mads": enabled, "MadsMainCruiseAllowed": True, "MadsUnifiedEngagementMode": unified}.get
+    set_car_specific_params(self.CP, self.CP_SP, self.params)
+    set_alternative_experience(self.CP, self.CP_SP, self.params)
+    self.truck.safety.set_mads_params(enabled, mode == 2 or not angle, mode == 1 and angle)
+    self.car_events = CarEvents(self.CP)
+    self.events, self.events_sp = Events(), EventsSP()
+    self.sm = Samples()
+    self.initialized = True
+    self.enabled = False
+    self.CS_prev = structs.CarState()
+    self.state_machine = StateMachine()
+    self.mads = ModularAssistiveDrivingSystem(self)
+    self.truck.run(20)
+
+  def step(self, *events, allowed=None, fresh=True, loss=False):
+    t = self.truck
+    t.step(enabled=self.enabled, lat_active=self.mads.active, mads_available=self.mads.enabled_toggle,
+           long_active=self.enabled and self.CP.openpilotLongitudinalControl, accel=.25)
+    cs = t.car_state
+    if loss:
+      cs.buttonEvents = [structs.CarState.ButtonEvent(type="lkas", pressed=False)]
+    self.events.clear()
+    self.events_sp.clear()
+    for name in self.car_events.update(cs, self.CS_prev, structs.CarControl()).names:
+      self.events.add(name)
+    if cs.brakePressed:
+      self.events.add(E.pedalPressed)
+    for event in events:
+      self.events.add(event)
+    self.sm.frame += 1
+    self.sm.updated["pandaStates"] = fresh
+    if fresh:
+      self.sm.recv_frame["pandaStates"] = self.sm.frame
+      if self.sm["pandaStates"]:
+        actual = t.safety.get_controls_allowed() or t.safety.get_controls_allowed_lateral()
+        self.sm["pandaStates"][0].controlsAllowedLateral = actual if allowed is None else allowed
+    self.mads.check_rivian_permission(cs)
+    self.enabled, _ = self.state_machine.update(self.events)
+    self.mads.update(cs)
+    self.CS_prev = cs
+
+  def tap(self, *events):
+    self.truck.stalk = 1
+    self.step()
+    self.truck.stalk = 0
+    self.step(*events)
+
+
+class TestMads(unittest.TestCase):
+  def test_torque_defaults_and_angle_opt_out(self):
+    for kit in (False, True):
+      r = Rig(angle=False, kit=kit)
+      self.assertTrue(get_mads_limited_brands(r.CP, r.CP_SP, r.params))
+      r.params.put.assert_called_once_with("MadsSteeringMode", 2, block=True)
+      r.params.put_bool.assert_called_once_with("MadsUnifiedEngagementMode", True, block=True)
+      self.assertEqual(r.CP.alternativeExperience, 3072)
+      r = Rig(enabled=False, kit=kit)
+      r.tap()
+      self.assertFalse(r.mads.enabled or r.CS_prev.buttonEvents)
+      self.assertEqual(r.CP.alternativeExperience, 0)
+
+  def test_stalk_and_unified(self):
+    for unified in (False, True):
+      r = Rig(unified=unified)
+      r.step()
+      self.assertFalse(r.mads.enabled)
+      r.tap()
+      self.assertTrue(r.mads.active)
+      self.assertFalse(r.enabled)
+      r.tap()
+      self.assertFalse(r.mads.enabled)
+      r.truck.acc = True
+      r.step()
+      self.assertTrue(r.enabled)
+      self.assertEqual(r.mads.active, unified)
+      r.tap()
+      self.assertEqual(r.mads.active, unified)
+      r.truck.acc = False
+      r.step()
+      self.assertEqual(r.mads.active, unified)
+      self.assertEqual(r.events_sp.has(SP.manualLongitudinalRequired), unified)
+      r.step()
+      self.assertFalse(r.events_sp.has(SP.manualLongitudinalRequired))
+
+  def test_brakes(self):
+    for mode in range(3):
+      for cruise in (True, False):
+        r = Rig(mode)
+        self.assertEqual(r.CP.alternativeExperience, (1024, 5120, 3072)[mode])
+        r.truck.acc = cruise
+        if cruise:
+          r.step()
+        else:
+          r.tap()
+        r.truck.brake = True
+        r.truck.acc = False
+        for _ in range(4):
+          r.step()
+          self.assertEqual((r.mads.enabled, r.mads.active), (mode != 2, mode == 0))
+        r.truck.brake = False
+        r.step()
+        self.assertEqual(r.mads.active, mode != 2)
+
+  def test_fault_precedence_and_reentry(self):
+    for cruise in (True, False):
+      for fault in (E.accFaulted, E.controlsMismatch, E.steerUnavailable, E.canError):
+        r = Rig(1)
+        r.tap()
+        r.truck.acc = cruise
+        r.step()
+        r.truck.brake = True
+        r.step(fault)
+        self.assertFalse(r.enabled or r.mads.enabled)
+        self.assertIn(ET.IMMEDIATE_DISABLE, r.state_machine.current_alert_types)
+        r.truck.brake = False
+        r.step()
+        self.assertFalse(r.mads.enabled)
+
+  def test_blocked_entry_and_override(self):
+    r = Rig()
+    r.tap(E.accFaulted)
+    self.assertFalse(r.mads.enabled)
+    r.tap()
+    r.step(E.steerOverride)
+    self.assertEqual(r.mads.state_machine.state, State.overriding)
+    r.step()
+    self.assertEqual(r.mads.state_machine.state, State.enabled)
+    r.step(E.commIssue)
+    self.assertEqual(r.mads.state_machine.state, State.softDisabling)
+    for _ in range(300):
+      r.step(E.commIssue)
+    self.assertFalse(r.mads.enabled)
+
+  def test_loss_on_edge_and_while_paused(self):
+    for pause in (True, False):
+      r = Rig(1)
+      if pause:
+        r.tap()
+        r.truck.brake = True
+        r.step()
+        self.assertEqual(r.mads.state_machine.state, State.paused)
+      else:
+        r.truck.acc = True
+      r.step(loss=True)
+      self.assertFalse(r.enabled or r.mads.enabled)
+      r.truck.brake = False
+      r.step()
+      self.assertFalse(r.enabled or r.mads.enabled)
+
+  def test_permission_with_and_without_acc(self):
+    for cruise in (True, False):
+      for loss in ("denied", "missing", "timeout", "restart", "echo"):
+        r = Rig()
+        r.tap()
+        r.truck.acc = cruise
+        r.step()
+        if loss == "denied":
+          r.step(allowed=False)
+          for _ in range(10):
+            r.step(fresh=False)
+          r.step(allowed=True)
+          r.step(allowed=False)
+          self.assertTrue(r.mads.active)
+          r.step(allowed=False)
+        elif loss == "timeout":
+          for _ in range(26):
+            r.step(fresh=False)
+        elif loss == "echo":
+          r.step(loss=True)
+        else:
+          if loss == "missing":
+            r.sm["pandaStates"] = []
+          else:
+            r.sm["pandaStates"][0].safetyModel = structs.CarParams.SafetyModel.silent
+          r.step()
+        self.assertFalse(r.enabled or r.mads.enabled)
+        self.assertTrue(r.events.has(E.controlsMismatch))
+
+  def test_parking_and_faults(self):
+    for event in (E.doorOpen, E.seatbeltNotLatched, E.wrongGear, E.reverseGear):
+      r = Rig()
+      r.tap()
+      r.truck.speed = 0.
+      r.step(event)
+      self.assertEqual(r.mads.state_machine.state, State.paused)
+      r.step()
+      self.assertTrue(r.mads.active)
+    r = Rig()
+    r.tap()
+    r.step(E.wrongGear)
+    self.assertEqual(r.mads.state_machine.state, State.softDisabling)
+    r.step(E.parkBrake)
+    self.assertFalse(r.mads.enabled)
+
+  def test_stale_car_state_and_loss_during_soft_disable(self):
+    r = Rig()
+    r.tap()
+    r.tap()
+    r.events.clear()
+    r.events_sp.clear()
+    r.mads.update(r.CS_prev)
+    self.assertFalse(r.mads.enabled)
+    r.tap()
+    r.step(E.commIssue)
+    r.step(loss=True)
+    self.assertFalse(r.mads.enabled)
+
+  def test_acc_exclusions(self):
+    r = Rig()
+    r.step(E.buttonEnable, E.accFaulted)
+    self.assertFalse(r.mads.enabled)
+    r.tap()
+    for event in (E.buttonCancel, E.belowEngageSpeed, E.speedTooLow, E.cruiseDisabled, E.manualRestart):
+      r.step(event)
+      self.assertTrue(r.mads.active)
+
+  def test_random_agreement(self):
+    rng = random.Random(110)
+    for mode in range(3):
+      for kit in (False, True):
+        r = Rig(mode, kit=kit)
+        t = r.truck
+        for i in range(5000):
+          if rng.random() < .02:
+            t.brake = not t.brake
+          if t.brake:
+            t.acc = False
+          elif rng.random() < .02:
+            t.acc = not t.acc
+          t.stalk = 1 if rng.random() < .03 else 0
+          r.step(fresh=i % 10 == 0)
+          if i % 10 == 0:
+            t.safety.safety_heartbeat(r.enabled)
+            t.safety.safety_heartbeat_mads(r.mads.enabled)
+            t.safety.safety_heartbeat_check()
+          self.assertEqual(r.enabled, t.acc)
+          if r.mads.active:
+            self.assertTrue(r.mads.enabled)
+            self.assertTrue(t.safety.get_controls_allowed() or t.safety.get_controls_allowed_lateral())
