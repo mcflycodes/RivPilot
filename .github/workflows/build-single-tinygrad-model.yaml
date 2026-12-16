@@ -133,6 +133,7 @@ env:
 
 jobs:
   build_model:
+    if: github.repository == 'sunnypilot/sunnypilot'
     uses: ./.github/workflows/sunnypilot-build-model.yaml
     with:
       upstream_branch: ${{ inputs.upstream_branch }}
@@ -144,7 +145,7 @@ jobs:
     secrets: inherit
 
   publish_model:
-    if: ${{ !cancelled() && needs.build_model.result == 'success' }}
+    if: ${{ github.repository == 'sunnypilot/sunnypilot' && (!cancelled() && needs.build_model.result == 'success') }}
     needs: build_model
     runs-on: ubuntu-latest
     permissions:

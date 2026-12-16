@@ -1,0 +1,65 @@
+# Attribution
+
+RivPilot 1.0 (branch `sp-1.0`) is a trial under development, not a release. It is built from
+the projects below, pinned at the commits listed.
+Every file keeps its own copyright and license notices, and the git history of each project is
+preserved. A pull request that changes a pin, takes a sunnypilot sync or ports code from
+another project updates this file in the same change.
+
+RivPilot is not affiliated with, endorsed by or sponsored by Rivian Automotive, comma.ai,
+sunnypilot or AdventurePilot. All trademarks belong to their owners.
+
+This software is licensed under a custom license requiring permission for use.
+
+This project uses software from Haibin Wen and SUNNYPILOT LLC and is licensed under a custom license requiring permission for use.
+
+## Base
+
+| Project | Repository | Commit | License |
+|---|---|---|---|
+| openpilot 1.0 | [commaai/openpilot](https://github.com/commaai/openpilot) | [`5df3948e31e94c423a7402d06a19d7c3cf64383d`](https://github.com/commaai/openpilot/commit/5df3948e31e94c423a7402d06a19d7c3cf64383d) ("release: openpilot 1.0"), taken in through sunnypilot's sync | MIT, [`LICENSE`](LICENSE) |
+| sunnypilot | [sunnypilot/sunnypilot](https://github.com/sunnypilot/sunnypilot) | [`273a337e4017665a383d8dbbc1f2fd9735d769a9`](https://github.com/sunnypilot/sunnypilot/commit/273a337e4017665a383d8dbbc1f2fd9735d769a9) (master, sync #2196; sunnypilot version 2026.003.000) | sunnypilot custom license, [`LICENSE.md`](LICENSE.md); openpilot-derived parts MIT |
+
+## Submodules
+
+The gitlinks in this repository pin these commits; [`.gitmodules`](.gitmodules) names where
+they are fetched from.
+
+| Path | Source | Commit | License |
+|---|---|---|---|
+| `opendbc_repo` | [sunnypilot/opendbc](https://github.com/sunnypilot/opendbc), served from this repository's `sp-1.0-opendbc` branch | `bce48b33482ade404091adcf06f5e3d601769bb4` | MIT (`LICENSE`) and sunnypilot custom license (`LICENSE.md`) |
+| `panda` | [sunnyhaibin/panda](https://github.com/sunnyhaibin/panda) | `bb6cef0d604324b515f60f48cf1aba281b3f4e9d` | MIT (`LICENSE`) and sunnypilot custom license (`LICENSE.md`) |
+| `msgq_repo` | [sunnypilot/msgq](https://github.com/sunnypilot/msgq) | `5ae2281f6f2af3b3540eacd37c3365db88638b8d` | MIT |
+| `rednose_repo` | [commaai/rednose](https://github.com/commaai/rednose) | `b0113ffe5e0cd161275c9216351c75ded5230cdc` | MIT |
+| `teleoprtc_repo` | [commaai/teleoprtc](https://github.com/commaai/teleoprtc) | `f19ceb4553d1d9ccd46cc86f47483564814423ec` | MIT |
+| `tinygrad_repo` | [sunnypilot/tinygrad](https://github.com/sunnypilot/tinygrad) | `8ece463716190a5ccc93d6a0f3894b97f726eae2` | MIT |
+| `openpilot/sunnypilot/neural_network_data` | [sunnypilot/neural-network-data](https://github.com/sunnypilot/neural-network-data) | `03cac2d30e111e0689c0429cb8c1fe6cb5a905af` | MIT |
+
+## AdventurePilot
+
+[AdventurePilot](https://github.com/AdventurePilotDev/AdventurePilot) is a sunnypilot fork for
+Rivian vehicles and the base of RivPilot's earlier line on `main` (last at
+[`9cc2eac2fe0606121834077618ad07de7eb7af32`](https://github.com/AdventurePilotDev/AdventurePilot/commit/9cc2eac2fe0606121834077618ad07de7eb7af32)).
+RivPilot 1.0 sits next to AdventurePilot rather than on top of it and does not merge its
+history. The 1.0 migration was reviewed against AdventurePilot `dev-src`
+[`e056f4d3a5ee2a213ae84bed97ec1eac04a982ca`](https://github.com/AdventurePilotDev/AdventurePilot/commit/e056f4d3a5ee2a213ae84bed97ec1eac04a982ca),
+whose `LICENSE.md` is the same sunnypilot custom license. Rivian work that reaches 1.0 from
+AdventurePilot, directly or through RivPilot's earlier line, is credited below with its source.
+
+## Ported changes
+
+Each port records the donor repository and commit, the original author, the paths and what was
+adapted.
+
+| Change | Donor repository and commit | Author | Paths | Adaptations |
+|---|---|---|---|---|
+| comma four panda recovery on SPI, kit left owner-managed (#114) | RivPilot `dev-1.0` [`caa4164f74`](https://github.com/mcflycodes/RivPilot/commit/caa4164f748fae0fb7f63c03c5dc13904c153967) (#113: `519678f875`, `f6e5187c24`, `7feec84be7`) | RivPilot | `openpilot/selfdrive/pandad/pandad.py`, `openpilot/selfdrive/pandad/tests/test_pandad_internal.py`, `openpilot/selfdrive/selfdrived/alerts_offroad.json`, `openpilot/common/params_keys.h` | Adapted to sunnypilot's pandad and panda SPI handles; sunnypilot's automatic kit updater call removed |
+| Gen 1 harness recognition, car state and Panda safety | [RivPilot opendbc 7f194120ab](https://github.com/mcflycodes/RivPilot/commit/7f194120abbd43d100027b0bb430de8acb5cc485) | mcflycodes | `opendbc/car/rivian`, `opendbc/safety`, synthetic tests | Split harness flags across native parameters, use sunnypilot MADS and heartbeat, bind relays to the physical stalk and recover late radar tracks |
+| Harness configuration and button scenarios | [AdventurePilot e056f4d3a5](https://github.com/AdventurePilotDev/AdventurePilot/commit/e056f4d3a5ee2a213ae84bed97ec1eac04a982ca) | rawsignal and Geomglot | `car/rivian/interface.py`, `tests/test_harness_configs.py`, `sunnypilot/car/rivian/tests/test_cruise_set_speed.py` | Adapted the parameter split and synthetic harness and button tests to the RivPilot car port |
+| Angle output and transport | RivPilot [caa4164f74](https://github.com/mcflycodes/RivPilot/commit/caa4164f74), [7f194120ab](https://github.com/mcflycodes/RivPilot/commit/7f194120ab) and AdventurePilot [e056f4d3a5](https://github.com/AdventurePilotDev/AdventurePilot/commit/e056f4d3a5) | mcflycodes, rawsignal and Geomglot | `car/rivian`, `selfdrive/car`, `selfdrive/pandad` | External steering controller, transport, bounded keepalive and synthetic parity, dropout and standstill tests |
+
+## Not covered
+
+Driving and monitoring model weights, hosted model and LFS artifacts, vehicle and accessory
+firmware, and online services keep their own terms. RivPilot claims no rights to them or to any
+trademark.

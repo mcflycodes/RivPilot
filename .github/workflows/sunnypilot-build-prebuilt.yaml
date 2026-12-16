@@ -26,7 +26,7 @@ on:
 jobs:
   prepare_strategy:
     runs-on: ubuntu-24.04
-    if: (!contains(github.event_name, 'pull_request') || (github.event.action == 'labeled' && github.event.label.name == 'prebuilt'))
+    if: github.repository == 'sunnypilot/sunnypilot' && ((!contains(github.event_name, 'pull_request') || (github.event.action == 'labeled' && github.event.label.name == 'prebuilt')))
     outputs:
       environment: ${{ steps.strategy.outputs.environment }}
       new_branch: ${{ steps.strategy.outputs.new_branch }}
@@ -91,7 +91,7 @@ jobs:
   validate_tests:
     runs-on: ubuntu-24.04
     needs: [ prepare_strategy ]
-    if: ${{
+    if: ${{ github.repository == 'sunnypilot/sunnypilot' &&
       ((github.event_name == 'workflow_dispatch' && inputs.wait_for_tests) ||
       (github.event_name == 'push' && needs.prepare_strategy.outputs.is_stable_branch == 'true') ||
       contains(github.event_name, 'pull_request') && (github.event.action == 'labeled' && github.event.label.name == 'prebuilt'))
@@ -113,7 +113,7 @@ jobs:
       group: build-${{ github.head_ref || github.ref_name }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04-arm
-    if: ${{
+    if: ${{ github.repository == 'sunnypilot/sunnypilot' &&
       (always() && !cancelled() && !failure()) &&
       needs.prepare_strategy.result == 'success' &&
       (needs.validate_tests.result == 'success' || needs.validate_tests.result == 'skipped') &&
@@ -220,7 +220,7 @@ jobs:
   prepare_chestnut:
     needs: [ prepare_strategy ]
     runs-on: ubuntu-24.04
-    if: ${{ needs.prepare_strategy.outputs.include_big_model == 'true' }}
+    if: ${{ github.repository == 'sunnypilot/sunnypilot' && (needs.prepare_strategy.outputs.include_big_model == 'true') }}
     concurrency:
       group: prepare-chestnut
       cancel-in-progress: false
@@ -304,6 +304,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   prepare_small_model:
+    if: github.repository == 'sunnypilot/sunnypilot'
     needs: [ prepare_strategy ]
     runs-on: ubuntu-24.04
     concurrency:
@@ -388,6 +389,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   prepare_dm_model:
+    if: github.repository == 'sunnypilot/sunnypilot'
     needs: [ prepare_strategy ]
     runs-on: ubuntu-24.04
     concurrency:
@@ -475,7 +477,7 @@ jobs:
     concurrency:
       group: ${{ needs.prepare_strategy.outputs.publish_concurrency_group }}
       cancel-in-progress: ${{ needs.prepare_strategy.outputs.cancel_publish_in_progress == 'true' }}
-    if: ${{
+    if: ${{ github.repository == 'sunnypilot/sunnypilot' &&
       always() && !cancelled() &&
       needs.build.result == 'success' &&
       needs.prepare_strategy.result == 'success' &&
@@ -545,7 +547,7 @@ jobs:
     concurrency:
       group: ${{ needs.prepare_strategy.outputs.publish_concurrency_group }}-chestnut
       cancel-in-progress: ${{ needs.prepare_strategy.outputs.cancel_publish_in_progress == 'true' }}
-    if: ${{
+    if: ${{ github.repository == 'sunnypilot/sunnypilot' &&
       always() && !cancelled() &&
       needs.build.result == 'success' &&
       needs.prepare_strategy.result == 'success' &&
@@ -621,7 +623,7 @@ jobs:
     - prepare_small_model
     - prepare_dm_model
     runs-on: ubuntu-24.04
-    if: ${{ (always() && !cancelled() && !failure())
+    if: ${{ github.repository == 'sunnypilot/sunnypilot' && (always() && !cancelled() && !failure())
       && needs.publish.result == 'success'
       && (!contains(github.event_name, 'pull_request') || (github.event.action == 'labeled' && github.event.label.name == 'prebuilt'))
       && (fromJSON(vars.DEV_FEEDBACK_NOTIFICATION_BRANCHES_V2)[github.head_ref || github.ref_name] != null) }}
@@ -667,7 +669,7 @@ jobs:
   manage-pr-labels:
     name: Remove prebuilt label
     runs-on: ubuntu-latest
-    if: (always() && contains(github.event_name, 'pull_request') && (github.event.action == 'labeled' && github.event.label.name == 'prebuilt'))
+    if: github.repository == 'sunnypilot/sunnypilot' && ((always() && contains(github.event_name, 'pull_request') && (github.event.action == 'labeled' && github.event.label.name == 'prebuilt')))
     env:
       LABEL: prebuilt
     steps:
