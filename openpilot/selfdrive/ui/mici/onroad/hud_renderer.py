@@ -1,4 +1,5 @@
 import math
+import time
 import numpy as np
 import raylib_nb as rl
 from dataclasses import dataclass
@@ -98,6 +99,8 @@ class HudRenderer(Widget):
     self._engaged: bool = False
     self._chestnut_fade_time: float = 0
 
+    self._camera_limit = 0
+    self._camera_poll = -math.inf
     self._can_draw_top_icons = True
     self._show_wheel_critical = False
 
@@ -183,6 +186,29 @@ class HudRenderer(Widget):
       self._draw_set_speed(rect)
 
     self._draw_model_source(rect)
+    if self._can_draw_top_icons and ui_state.CP is not None and ui_state.CP.brand == "rivian":
+      self._draw_camera_limit(rect)
+
+  def _draw_camera_limit(self, rect: rl.Rectangle) -> None:
+    # The personality banner and compact navigation layout share this corner.
+    if self.is_cruise_set and self.drawing_top_icons() and (self._personality_alpha_filter.x > 1e-2 or rect.width < 400):
+      return
+    if not ui_state.started or not ui_state.received_since_started("longitudinalPlan"):
+      return
+    now = time.monotonic()
+    if self._camera_poll < ui_state.started_time or now - self._camera_poll >= 0.25:
+      self._camera_limit = ui_state.params.get("RivianCameraLimit") or 0
+      self._camera_poll = now
+    value = self._camera_limit
+    if not value:
+      return
+    speed = round(abs(value) * (CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH) / 1000)
+    x, y = int(rect.x + rect.width - 135), int(rect.y + 18)
+    rl.draw_rectangle(x, y, 84, 88, rl.BLACK)
+    rl.draw_rectangle(x + 3, y + 3, 78, 82, rl.WHITE if value > 0 else rl.ORANGE)
+    for text, size, dy in (("LIMIT" if value > 0 else "HELD", 23, 5), (str(speed), 42 if speed >= 100 else 49, 28)):
+      width = measure_text_cached(self._font_bold, text, size).x
+      rl.draw_text_ex(self._font_bold, text, rl.Vector2(x + (84 - width) / 2, y + dy), size, 0, rl.BLACK)
 
   def render_steering_wheel(self, rect: rl.Rectangle) -> None:
     """Draw the steering wheel centered at the bottom of rect, after render() has updated state."""
