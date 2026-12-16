@@ -174,7 +174,7 @@ class TestMads(unittest.TestCase):
         r.truck.brake = True
         r.step(fault)
         self.assertFalse(r.enabled or r.mads.enabled)
-        assert ET.IMMEDIATE_DISABLE in r.state_machine.current_alert_types
+        self.assertTrue(ET.IMMEDIATE_DISABLE in r.state_machine.current_alert_types)
         r.truck.brake = False
         r.step()
         self.assertFalse(r.mads.enabled)
