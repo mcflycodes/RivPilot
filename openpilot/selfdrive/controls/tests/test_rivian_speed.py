@@ -17,6 +17,7 @@ class TestRivianSpeed(OpenpilotTestCase):
   def setUp(self):
     super().setUp()
     self.now = 10.
+    self.clock_offset = 0.
     self.count = 0
     self.packer = CANPacker("rivian_primary_actuator")
     self.cp = SimpleNamespace(brand="rivian", pcmCruise=False, openpilotLongitudinalControl=True, longitudinalActuatorDelay=0.3)
@@ -34,7 +35,7 @@ class TestRivianSpeed(OpenpilotTestCase):
       self.now += .1
       event = messaging.new_message("can", 2)
       event.valid = valid
-      event.logMonoTime = round((self.now - age - .001) * 1e9)
+      event.logMonoTime = round((self.now + self.clock_offset - age - .001) * 1e9)
       values = {"ACM_tsrSpdDisClsMain": speed, "ACM_tsrCmd_Counter": self.count, "ACM_tsrStatus": status}
       self.count = (self.count + 1) % 15
       for frame, (name, signals) in zip(event.can, [("Cluster", {"Cluster_Unit": units}), ("ACM_tsrCmd", values)], strict=True):
@@ -42,7 +43,13 @@ class TestRivianSpeed(OpenpilotTestCase):
         if corrupt and name == "ACM_tsrCmd":
           data = bytes([data[0] ^ 1]) + data[1:]
         frame.address, frame.dat, frame.src = address, data, src
-      self.camera.update([event], self.now, ego)
+      events = [event]
+      if age:
+        newest = messaging.new_message("can", 0)
+        newest.valid = True
+        newest.logMonoTime = round((self.now + self.clock_offset) * 1e9)
+        events.append(newest)
+      self.camera.update(events, self.now, ego)
 
   def test_first_sign_hold_and_reset(self):
     self.feed(40, 19)
@@ -124,22 +131,65 @@ class TestRivianSpeed(OpenpilotTestCase):
     for blank in (0, 23):
       self.camera = CameraLimit()
       self.feed(75)
-      self.feed(35)
+      self.feed(35, 23 if blank else 85)
       self.assertAlmostEqual(self.camera.limit, 75 * CV.MPH_TO_MS)
       self.feed(0, blank)
       self.feed(30)
       self.assertAlmostEqual(self.camera.limit, 30 * CV.MPH_TO_MS)
 
+  def test_one_sign_read_two_ways(self):
+    for frames in (22, 42):
+      self.camera = CameraLimit()
+      self.feed(75)
+      self.feed(35, frames, ego=33.)
+      self.feed(30, 22, ego=33.)
+      self.assertAlmostEqual(self.camera.limit, 75 * CV.MPH_TO_MS)
+      # Continuing to display the same second reading is not another sign.
+      self.feed(30, 100, ego=33.)
+      self.assertAlmostEqual(self.camera.limit, 75 * CV.MPH_TO_MS)
+
   def test_direct_change_requires_stability_and_travel(self):
     self.feed(75)
-    self.feed(35, 100)
+    self.feed(35, 100, ego=0.)
     for _ in range(4):
-      self.feed(30, 18)
-      self.feed(35, 23)
+      self.feed(30, 18, ego=0.)
+      self.feed(35, 23, ego=0.)
     self.feed(30, 40, ego=0.)
     self.assertAlmostEqual(self.camera.limit, 75 * CV.MPH_TO_MS)
-    self.feed(30, 23)
-    self.assertAlmostEqual(self.camera.limit, 30 * CV.MPH_TO_MS)
+
+  def test_same_sign_long_window(self):
+    self.feed(75)
+    self.feed(35)
+    self.feed(0, 5900, ego=20.)
+    self.feed(35)
+    self.assertAlmostEqual(self.camera.limit, 35 * CV.MPH_TO_MS)
+
+  def test_same_sign_expires(self):
+    self.feed(75)
+    self.feed(35)
+    self.feed(0, 6010, ego=0.)
+    self.feed(35)
+    self.assertAlmostEqual(self.camera.limit, 75 * CV.MPH_TO_MS)
+
+  def test_can_clock_offset_and_silence(self):
+    self.feed(75)
+    self.clock_offset = 3600.
+    self.feed(60)
+    self.assertAlmostEqual(self.camera.limit, 60 * CV.MPH_TO_MS)
+    self.feed(80, age=1.)
+    self.assertAlmostEqual(self.camera.limit, 60 * CV.MPH_TO_MS)
+    self.feed(60)
+    self.assertTrue(self.camera.live)
+    for _ in range(25):
+      self.now += .1
+      self.camera.update([], self.now, 20.)
+    self.assertFalse(self.camera.live)
+    self.assertAlmostEqual(self.camera.limit, 60 * CV.MPH_TO_MS)
+    self.feed(30)
+    self.assertAlmostEqual(self.camera.limit, 60 * CV.MPH_TO_MS)
+    self.feed(0)
+    self.feed(25)
+    self.assertAlmostEqual(self.camera.limit, 25 * CV.MPH_TO_MS)
 
   def test_expired_blank(self):
     self.feed(75)
@@ -183,7 +233,7 @@ class TestRivianSpeed(OpenpilotTestCase):
     self.feed(65)
     self.feed(35)
     self.feed(0, 800, ego=40.)
-    self.feed(35)
+    self.feed(30)
     self.assertAlmostEqual(self.camera.limit, 65 * CV.MPH_TO_MS)
 
   def test_faults_never_raise(self):
@@ -273,9 +323,18 @@ class TestRivianSpeed(OpenpilotTestCase):
     sm["carState"].vEgo = 30.
     sm["modelV2"].init("leadsV3", 2)
     sm["modelV2"].action.desiredAcceleration = 1.
-    stock, bypass, limited = (LongitudinalPlanner(self.cp, custom.CarParamsSP.new_message(), init_v=30.) for _ in range(3))
+    bypass, limited = (LongitudinalPlanner(self.cp, custom.CarParamsSP.new_message(), init_v=30.) for _ in range(2))
     bypass.camera_speed = self.create()
     limited.camera_speed = self.speed
+    # Compare against sunnypilot with StopHold active and optional speed targets off.
+    params.put("SpeedLimitMode", 0, block=True)
+    for key in ("SmartCruiseControlVision", "SmartCruiseControlMap"):
+      params.put_bool(key, False, block=True)
+    reference_cp = SimpleNamespace(**vars(self.cp))
+    reference_cp.brand = "toyota"
+    stock = LongitudinalPlanner(reference_cp, custom.CarParamsSP.new_message(), init_v=30.)
+    for key in ("carStateSP", "liveMapDataSP", "gpsLocation"):
+      sm[key] = getattr(messaging.new_message(key), key)
     for i in range(100):
       sm["carState"].vCruise = rng.uniform(10., 200.)
       sm["modelV2"].action.shouldStop = i % 10 == 0
@@ -283,7 +342,10 @@ class TestRivianSpeed(OpenpilotTestCase):
       bypass.update(sm)
       self.assertIsInstance(bypass.curve_speed, CurveSpeed)
       self.assertEqual(stock.output_a_target, bypass.output_a_target)
+      self.assertEqual(stock.output_should_stop, bypass.output_should_stop)
       self.assertEqual(stock.a_cruise, bypass.a_cruise)
+      np.testing.assert_array_equal(stock.v_desired_trajectory, bypass.v_desired_trajectory)
+      np.testing.assert_array_equal(stock.j_desired_trajectory, bypass.j_desired_trajectory)
       np.testing.assert_array_equal(stock.a_desired_trajectory, bypass.a_desired_trajectory)
       self.camera.limit = rng.uniform(5.5, 36.)
       with patch.object(self.speed, "cap", wraps=self.speed.cap) as cap:

@@ -57,10 +57,7 @@ class LongitudinalPlannerSP:
 
   @output_should_stop.setter
   def output_should_stop(self, should_stop: bool) -> None:
-    if getattr(self, "rivian", False):
-      self.stop_hold.should_stop = should_stop
-    else:
-      self.stop_hold.update(should_stop)
+    self.stop_hold.update(should_stop)
 
   def update_targets(self, sm: messaging.SubMaster, v_ego: float, a_ego: float, v_cruise: float) -> tuple[float, float]:
     CS = sm['carState']
