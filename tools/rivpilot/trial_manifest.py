@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import struct
 import subprocess
@@ -14,6 +15,9 @@ import zlib
 MANIFEST = 'rivpilot-manifest.json'
 CHANNEL = 'rivpilot-1.0-trial'
 FIRMWARE = 'panda/board/obj/panda_h7.bin.signed'
+MODELS = 'openpilot/selfdrive/modeld/models'
+BIG_MODEL = f'{MODELS}/big_driving_tinygrad.pkl'
+LFS_POINTER = re.compile(rb'version https://git-lfs.github.com/spec/v1\noid sha256:([0-9a-f]{64})\nsize (\d+)\n')
 NATIVE = ('openpilot/system/camerad/camerad', 'openpilot/selfdrive/pandad/pandad',
           'openpilot/system/loggerd/loggerd', 'openpilot/system/loggerd/encoderd',
           'openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/acados_ocp_solver_pyx.so')
@@ -34,8 +38,9 @@ def entries(root):
       result[name] = {'mode': '120000', 'sha256': hashlib.sha256(os.fsencode(path.readlink())).hexdigest()}
     elif path.is_file():
       size = path.stat().st_size
-      if size > 95 * 1024 * 1024:
-        raise ValueError(f'{name} exceeds the 95 MiB release limit')
+      max_size = (800 if name == BIG_MODEL else 95) * 1024 * 1024
+      if size > max_size:
+        raise ValueError(f'{name} exceeds the trial size limit of {max_size} bytes')
       with path.open('rb') as stream:
         if stream.read(43).startswith(b'version https://git-lfs.github.com/spec/v1\n'):
           raise ValueError(f'Unresolved LFS pointer: {name}')
@@ -79,6 +84,21 @@ def git(*args):
   return subprocess.check_output(['git', *args], text=True).strip()
 
 
+
+def verify_model_inputs(root, files):
+  for name in git('ls-files', '--', MODELS).splitlines():
+    blob = subprocess.check_output(['git', 'show', f'HEAD:{name}'])
+    pointer = LFS_POINTER.fullmatch(blob)
+    if pointer:
+      expected = pointer[1].decode()
+      if (root / name).stat().st_size != int(pointer[2]):
+        raise ValueError(f'Model size differs from Git LFS pointer: {name}')
+    else:
+      expected = hashlib.sha256(blob).hexdigest()
+    if files[name]['sha256'] != expected:
+      raise ValueError(f'Model content differs from source: {name}')
+
+
 def write_json(path, data):
   path.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
 
@@ -109,6 +129,8 @@ def create(root, receipt):
   })
 
   inspect_native(root)
+  files = entries(root)
+  verify_model_inputs(root, files)
   write_json(root / MANIFEST, {
     'format': 1,
     'source_sha': sha,
@@ -117,7 +139,7 @@ def create(root, receipt):
     'agnos_system_sha256': agnos['hash_raw'],
     'channel': CHANNEL,
     'panda_firmware': inspect_firmware(root, submodules['panda']),
-    'files': entries(root),
+    'files': files,
   })
   write_json(receipt, {
     'source_sha': sha,

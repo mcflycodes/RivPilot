@@ -104,6 +104,7 @@ python3 tools/rivpilot/trial_manifest.py create "$trial_root/tree" "$trial_root/
 tar -C "$trial_root/tree" -czf "$trial_root/output/prebuilt.tar.gz" .
 (
   cd "$trial_root/output"
+  test "$(stat -c %s prebuilt.tar.gz)" -le "$((1536 * 1024 * 1024))"
   sha256sum prebuilt.tar.gz > prebuilt.tar.gz.sha256
   du -h prebuilt.tar.gz
 )

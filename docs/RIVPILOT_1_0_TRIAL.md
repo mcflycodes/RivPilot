@@ -18,7 +18,10 @@ python3 /path/to/source/tools/rivpilot/trial_manifest.py verify prebuilt-tree re
 The tarball preserves symlinks and executable bits. Its manifest binds the
 source and submodule SHAs, AGNOS system hash, signed debug Panda firmware and
 per-file SHA-256 hashes. `RIVPILOT_BUILD` identifies this trial by run and
-attempt. The GitHub artifact supplies provenance for the receipt.
+attempt. The GitHub artifact supplies provenance for the receipt. The archive
+is capped at 1.5 GiB. The optional Chestnut model exceeds the upstream Git blob
+size limit, so the trial includes it with its own limit and verifies its exact
+size and digest against the source LFS pointer before upload.
 
 The debug-signed H7 app and bootstub are rebuilt from the pinned Panda and
 opendbc gitlinks. The debug variant enables Rivian alpha longitudinal safety
@@ -39,4 +42,6 @@ Promotion needs a separate approved 1.0 channel such as
 `rivpilot-1.0-staging`, an immutable install tree with compiled models,
 exact-source CI and receipt verification, and an owner-gated publish and
 rollback procedure. Validate native dependencies, both Panda signatures and
-offroad startup on the target AGNOS before driving.
+offroad startup on the target AGNOS before driving. This build targets the
+internal SPI Panda. The existing external xnor upgrade kit needs compatible
+firmware of its own.
