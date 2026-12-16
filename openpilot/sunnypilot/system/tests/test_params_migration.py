@@ -161,6 +161,39 @@ class TestRivPilotMigration(OpenpilotTestCase):
     self.boot()
     assert self.params.get("SpeedLimitMode") == 1
 
+  def test_build11_angle_memory_after_manager_init(self):
+    from opendbc.car.rivian.tests.harness_sim import Truck
+    from openpilot.selfdrive.car.rivian_ext import check_angle_memory
+    from openpilot.system.manager import manager
+
+    self.params.remove("CarPlatformBundle")
+    self.seed(RivianEnhancedMads=1)
+    previous = Truck(angle=True, check_safety=False).CP.to_bytes()
+    self.params.put("CarParamsPersistent", previous, block=True)
+    with (patch.object(manager, "save_bootlog"), patch.object(manager, "register", return_value="test"),
+          patch.object(manager, "PC", False)):
+      manager.manager_init()
+    assert self.params.get_bool("RivPilotSettingsMigrated")
+    assert b"RivianEnhancedMads" in self.backup.read_bytes() and not (self.active / "RivianEnhancedMads").exists()
+    assert self.params.get("CarParamsPersistent") == previous
+
+    key = "RivianAngleHarnessMemory"
+    missing = Truck(angle=False, check_safety=False).CP
+    check_angle_memory(missing, self.params)
+    remembered = self.params.get(key)
+    assert missing.dashcamOnly and remembered
+    assert key.encode() not in self.params.all_keys(ParamKeyFlag.BACKUP)
+    for replacement in (missing.to_bytes(), None):
+      if replacement is None:
+        self.params.remove("CarParamsPersistent")
+      else:
+        self.params.put("CarParamsPersistent", replacement, block=True)
+      self.boot()
+      assert self.params.get(key) == remembered
+      retry = Truck(angle=False, check_safety=False).CP
+      check_angle_memory(retry, self.params)
+      assert retry.dashcamOnly
+
   def test_harnesses_and_restored_settings(self):
     from opendbc.car.rivian.tests.harness_sim import Truck
     from opendbc.safety import ALTERNATIVE_EXPERIENCE as AE
