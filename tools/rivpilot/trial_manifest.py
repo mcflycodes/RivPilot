@@ -4,9 +4,12 @@
 create: stamps the build (RIVPILOT_BUILD, build.json, git_src_commit), checks that every packaged source file is the
 committed one (git blob or Git LFS object), that the native services are AArch64, that the Panda firmware is
 debug-signed for the pinned panda commit and that the compiled models match sunnypilot's published builds, then
-writes rivpilot-manifest.json (every file's sha256 and mode, submodule pins, model hashes, OS hashes, build stamp)
-and a receipt that binds the manifest digest to the workflow run.
-verify: re-checks an unpacked tree against its receipt.
+writes rivpilot-manifest.json (the type and permission bits of every file, directory and symlink, file sha256s,
+symlink targets, submodule pins, model hashes, OS hashes, build stamp) and a receipt that binds the manifest digest
+to the workflow run.
+extract: checks every archive entry (paths, types, link targets, permission bits) before unpacking.
+verify: re-checks a freshly unpacked tree against its receipt, before its first launch: the launcher and the
+running software add files to the tree.
 """
 
 import argparse
@@ -15,15 +18,18 @@ import hashlib
 import json
 import os
 import re
+import stat
+import tarfile
 from pathlib import Path
 import struct
 import subprocess
 import urllib.request
 import zlib
 
-from tools.rivpilot.qcom_pickle_compare import HF_DEFAULTS, STAGING_BLOBS, blob_id, compare_models, compare_tree, staging_tree, tree_files
+from tools.rivpilot.qcom_pickle_compare import HF_DEFAULTS, STAGING_BLOBS, blob_id, compare_models, compare_tree, staging_tree
 
 MANIFEST = 'rivpilot-manifest.json'
+FORMAT = 3
 CHANNEL = 'rivpilot-1.0-trial'
 FIRMWARE = 'panda/board/obj/panda_h7.bin.signed'
 BOOTSTUB = 'panda/board/obj/bootstub.panda_h7.bin'
@@ -50,22 +56,113 @@ def git(*args, cwd=None):
   return subprocess.check_output(['git', *args], text=True, cwd=cwd).strip()
 
 
+FILE_MODES = (0o644, 0o755)
+DIR_MODE = 0o755
+
+
+def inside(name, target):
+  """A symlink target is relative and stays inside the tree, judged on the path alone."""
+  resolved = os.path.normpath(os.path.join(os.path.dirname(name), target))
+  return not os.path.isabs(target) and resolved != '..' and not resolved.startswith('../')
+
+
+def walk(root):
+  """Every directory, file and symlink under root, without following symlinks."""
+  found = []
+  for directory, dirs, names in os.walk(root):
+    base = Path(directory)
+    found += [base / name for name in dirs + names]
+  return sorted(found)
+
+
+def normalize_modes(root):
+  """Directories 0755, files 0755 if executable else 0644: bits that survive tar under a 022 umask."""
+  for path in walk(root):
+    if path.is_symlink():
+      continue
+    mode = path.lstat().st_mode
+    path.chmod(DIR_MODE if path.is_dir() else 0o755 if mode & 0o111 else 0o644)
+
+
 def entries(root):
+  """The type, permission bits and content of every entry of the tree, the manifest excluded."""
   result = {}
-  for path in tree_files(root):
+  for path in walk(root):
     name = path.relative_to(root).as_posix()
     if name == MANIFEST:
       continue
-    if path.is_symlink():
-      result[name] = {'mode': '120000', 'sha256': hashlib.sha256(os.fsencode(path.readlink())).hexdigest()}
-      continue
-    if path.stat().st_size > MAX_FILE:
-      raise ValueError(f'{name} exceeds the trial size limit of {MAX_FILE} bytes')
-    with path.open('rb') as stream:
-      if stream.read(43).startswith(b'version https://git-lfs.github.com/spec/v1\n'):
-        raise ValueError(f'Unresolved LFS pointer: {name}')
-    result[name] = {'mode': '100755' if path.stat().st_mode & 0o100 else '100644', 'sha256': digest(path)}
+    info = path.lstat()
+    mode = stat.S_IMODE(info.st_mode)
+    if stat.S_ISLNK(info.st_mode):
+      target = os.readlink(path)
+      if not inside(name, target):
+        raise ValueError(f'Symlink leaves the tree: {name} -> {target}')
+      result[name] = {'type': 'symlink', 'target': target}
+    elif stat.S_ISDIR(info.st_mode):
+      if mode != DIR_MODE:
+        raise ValueError(f'Unexpected directory permissions {mode:o}: {name}')
+      result[name] = {'type': 'dir', 'mode': f'{mode:o}'}
+    elif stat.S_ISREG(info.st_mode):
+      if mode not in FILE_MODES:
+        raise ValueError(f'Unexpected file permissions {mode:o}: {name}')
+      if info.st_size > MAX_FILE:
+        raise ValueError(f'{name} exceeds the trial size limit of {MAX_FILE} bytes')
+      with path.open('rb') as stream:
+        if stream.read(43).startswith(b'version https://git-lfs.github.com/spec/v1\n'):
+          raise ValueError(f'Unresolved LFS pointer: {name}')
+      result[name] = {'type': 'file', 'mode': f'{mode:o}', 'sha256': digest(path)}
+    else:
+      raise ValueError(f'Unsupported file type: {name}')
   return result
+
+
+def load_manifest(root):
+  """The manifest, only as a regular file directly inside a real root directory."""
+  if root.is_symlink() or not root.is_dir():
+    raise ValueError(f'{root} is not a directory')
+  info = (root / MANIFEST).lstat()
+  if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+    raise ValueError(f'{MANIFEST} must be a regular file inside the tree')
+  return json.loads((root / MANIFEST).read_text())
+
+
+def check_member(member, symlinks, seen):
+  """Reject archive entries that could write outside the destination or alter what verify checks."""
+  name = member.name[2:] if member.name.startswith('./') else member.name
+  if name in ('.', ''):
+    return
+  parts = name.split('/')
+  if name.startswith('/') or '..' in parts or '' in parts or '.' in parts:
+    raise ValueError(f'Unsafe archive path: {member.name}')
+  if name in seen:
+    raise ValueError(f'Duplicate archive entry: {name}')
+  if any('/'.join(parts[:i]) in symlinks for i in range(1, len(parts))):
+    raise ValueError(f'Archive entry under a symlink: {name}')
+  if member.issym():
+    if not inside(name, member.linkname):
+      raise ValueError(f'Archive symlink leaves the tree: {name} -> {member.linkname}')
+    symlinks.add(name)
+  elif member.isdir():
+    if member.mode != DIR_MODE:
+      raise ValueError(f'Unexpected directory permissions {member.mode:o}: {name}')
+  elif member.isreg():
+    if member.mode not in FILE_MODES:
+      raise ValueError(f'Unexpected file permissions {member.mode:o}: {name}')
+  else:
+    raise ValueError(f'Unsupported archive entry type: {name}')
+  seen.add(name)
+
+
+def extract(archive, dest):
+  """Unpack a trial archive into a new directory after checking every entry."""
+  with tarfile.open(archive, 'r:gz') as tar:
+    members = tar.getmembers()
+    symlinks, seen = set(), set()
+    for member in members:
+      check_member(member, symlinks, seen)
+    dest.mkdir()
+    # every entry is checked: extract with the exact recorded bits, umask aside
+    tar.extractall(dest, members=[m for m in members if m.name not in ('.', './')], filter='fully_trusted')
 
 
 def verify_sources(root, files):
@@ -84,7 +181,7 @@ def verify_sources(root, files):
       if blob_id(path) != blob:
         content = subprocess.check_output(['git', 'cat-file', 'blob', blob], cwd=repo or None)
         pointer = LFS_POINTER.fullmatch(content)
-        if not pointer or files[prefix + name]['sha256'] != pointer[1].decode() or path.stat().st_size != int(pointer[2]):
+        if not pointer or files[prefix + name].get('sha256') != pointer[1].decode() or path.stat().st_size != int(pointer[2]):
           raise ValueError(f'Packaged file differs from the source commit: {prefix + name}')
       sources += 1
   return sources
@@ -196,6 +293,7 @@ def create(root, receipt, comparison):
     },
   })
 
+  normalize_modes(root)
   inspect_native(root)
   files = entries(root)
   sources = verify_sources(root, files)
@@ -211,7 +309,7 @@ def create(root, receipt, comparison):
     raise ValueError("The compiled models differ from sunnypilot's published builds: see published-models.json")
 
   write_json(root / MANIFEST, {
-    'format': 2,
+    'format': FORMAT,
     'source_sha': sha,
     'submodules': submodules,
     'build': build,
@@ -227,6 +325,7 @@ def create(root, receipt, comparison):
     'source_files_verified': sources,
     'files': files,
   })
+  (root / MANIFEST).chmod(0o644)
   write_json(receipt, {
     'source_sha': sha,
     'manifest_sha256': digest(root / MANIFEST),
@@ -239,9 +338,17 @@ def create(root, receipt, comparison):
 
 def verify(root, receipt):
   provenance = json.loads(receipt.read_text())
-  manifest = json.loads((root / MANIFEST).read_text())
+  manifest = load_manifest(root)
   if provenance['manifest_sha256'] != digest(root / MANIFEST):
     raise ValueError('Receipt manifest digest mismatch')
+  if manifest.get('format') != FORMAT:
+    raise ValueError(f"Manifest format {manifest.get('format')} is not {FORMAT}")
+  # every entry's type, bits and content first, so the reads below cannot be redirected
+  files = entries(root)
+  if manifest['files'] != files:
+    added, missing = sorted(files.keys() - manifest['files'].keys()), sorted(manifest['files'].keys() - files.keys())
+    changed = sorted(name for name in files.keys() & manifest['files'].keys() if files[name] != manifest['files'][name])
+    raise ValueError(f'Tree differs from the manifest: added {added[:5]}, missing {missing[:5]}, changed {changed[:5]}')
   sha = manifest['source_sha']
   metadata = json.loads((root / 'build.json').read_text())
   if any(commit != sha for commit in (provenance['source_sha'], provenance['workflow_sha'],
@@ -254,9 +361,6 @@ def verify(root, receipt):
     stamp != run_stamp for stamp in (manifest['build'], (root / 'RIVPILOT_BUILD').read_text().strip())
   ) or metadata['openpilot']['version'] != f'RivPilot {run_stamp}':
     raise ValueError('Receipt run and attempt do not match the build stamp')
-  files = entries(root)
-  if manifest['files'] != files:
-    raise ValueError('Packaged file digest or mode mismatch')
   inspect_native(root)
   if manifest['agnos'] != agnos_identity(root):
     raise ValueError('AGNOS pin does not match manifest')
@@ -274,14 +378,21 @@ def verify(root, receipt):
 
 if __name__ == '__main__':
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument('operation', choices=('create', 'verify'))
-  parser.add_argument('tree', type=Path)
-  parser.add_argument('receipt', type=Path)
-  parser.add_argument('--comparison', type=Path, help='create: where to write the published-build comparison')
+  operations = parser.add_subparsers(dest='operation', required=True)
+  create_parser = operations.add_parser('create', help='stamp the built tree and write its manifest and receipt')
+  create_parser.add_argument('tree', type=Path)
+  create_parser.add_argument('receipt', type=Path)
+  create_parser.add_argument('--comparison', type=Path, required=True, help="where to write the published-build comparison")
+  extract_parser = operations.add_parser('extract', help='check every archive entry, then unpack into a new directory')
+  extract_parser.add_argument('archive', type=Path)
+  extract_parser.add_argument('tree', type=Path)
+  verify_parser = operations.add_parser('verify', help='check a freshly unpacked tree, before its first launch')
+  verify_parser.add_argument('tree', type=Path)
+  verify_parser.add_argument('receipt', type=Path)
   args = parser.parse_args()
   if args.operation == 'create':
-    if args.comparison is None:
-      parser.error('create needs --comparison')
     create(args.tree, args.receipt, args.comparison)
+  elif args.operation == 'extract':
+    extract(args.archive, args.tree)
   else:
     verify(args.tree, args.receipt)

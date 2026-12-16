@@ -23,20 +23,25 @@ expires after 14 days.
 3. Builds inside that image the way sunnypilot does: with the image's own `/usr/local/venv`, the one the device
    runs, so the native services keep their RUNPATHs into it; with the same mock flags; with `scons --minimal`. Unlike sunnypilot's prebuilt, which downloads its two compiled networks, it compiles all
    six model files itself (below), the driver-monitoring warps without benchmark runs as sunnypilot publishes them.
-   The Panda firmware is built without `RELEASE`, so the app and bootstub are
-   **debug-signed**, with the pinned panda commit in their version string.
+   The Panda firmware is built without `RELEASE`: the app is **debug-signed**, and the bootstub, a raw image
+   that is not signed itself, accepts apps signed with the debug key. Both carry the pinned panda commit in their
+   version string. As with Build 11, the debug firmware lets the Rivian safety mode allow openpilot longitudinal
+   control (`ACM_longitudinalRequest`), which release firmware refuses. The Rivian safety checks still apply: the
+   message allowlist, the relay and receive checks, and the acceleration limits.
 4. Starts both model runtimes on tinygrad's a630 mock and records the parked-acceptance fixtures
    ([check-qcom-models.py](../tools/rivpilot/check-qcom-models.py)).
 5. Strips the tree as sunnypilot does: no object files, SConscripts, ONNX sources or tinygrad tests. It checks
    that the native services resolve their libraries in the untouched image and that the tree stays under 600 MB.
-6. Writes the manifest and receipt ([trial_manifest.py](../tools/rivpilot/trial_manifest.py)), verifies them,
-   and packs `prebuilt.tar.gz`, capped at 1.5 GiB, with its sha256.
+6. Sets every directory to 0755 and every file to 0755 or 0644, writes the manifest and receipt
+   ([trial_manifest.py](../tools/rivpilot/trial_manifest.py)), verifies them, and packs `prebuilt.tar.gz`,
+   capped at 1.5 GiB, with its sha256. It then unpacks the archive twice, with the checked `extract` and with
+   plain `tar` under umask 022, and verifies both copies.
 
 ## The artifact
 
 | File | What it is |
 |---|---|
-| `prebuilt.tar.gz`, `.sha256` | The installable tree, with symlinks and executable bits |
+| `prebuilt.tar.gz`, `.sha256` | The installable tree, with its directories, symlinks and permission bits |
 | `receipt.json` | Source SHA, manifest digest, repository, run id and attempt, workflow SHA |
 | `qcom-model-verification.json` | The mock runs: CPU comparison, both runtimes, the model manager model |
 | `published-models.json` | The six compiled models against sunnypilot's two publications |
@@ -48,7 +53,8 @@ Inside the tree, `rivpilot-manifest.json` records:
 - the Panda firmware version, layout and debug signature;
 - the ONNX and compiled model hashes, and the results of the runtime and published-build checks;
 - the build stamp;
-- the sha256 and mode of every file.
+- every directory, file and symlink: its type, its full permission bits (0755 or 0644), a file's sha256 and a
+  symlink's target, which must stay inside the tree.
 
 `create` also checks every packaged file that git tracks against the commit. Committed files must match their
 git blob and LFS files must match their pointer, so everything else in the tree was built.
@@ -62,9 +68,20 @@ To check a download, compare the run's head SHA with the receipt, then:
 
 ```sh
 sha256sum -c prebuilt.tar.gz.sha256
-mkdir prebuilt-tree && tar -xzf prebuilt.tar.gz -C prebuilt-tree
+PYTHONPATH=/path/to/source python3 /path/to/source/tools/rivpilot/trial_manifest.py extract prebuilt.tar.gz prebuilt-tree
 PYTHONPATH=/path/to/source python3 /path/to/source/tools/rivpilot/trial_manifest.py verify prebuilt-tree receipt.json
 ```
+
+`extract` checks every archive entry before it writes anything: no absolute or `..` paths, no duplicates, no entry
+below a symlink, symlink targets that stay inside the tree, only directories, regular files and symlinks, and only
+the recorded permission bits. `verify` then compares the whole tree with the manifest: any added, missing or
+changed entry fails, an empty directory or a permission change included. The manifest itself must be a regular
+file inside the tree, and it is checked before anything else in the tree is read.
+
+Verification is for a **freshly unpacked tree, before its first launch**. Once it runs, the tree changes
+legitimately: the launcher adds the submodule package symlinks (`msgq`, `opendbc`, `rednose`, `teleoprtc`,
+`tinygrad`), and the software writes caches and `__pycache__` directories. Params live outside the tree, in
+`/data/params`. To recheck a tree that has run, unpack the artifact again and compare.
 
 ## Models: packaged and downloaded
 
@@ -102,6 +119,13 @@ outputs. The model manager model replays its recorded comma four check frame bit
 compared with tinygrad's CPU run of the ONNX source, and the warps with the CPU warp. A mismatch beyond
 `rtol=0.06, atol=0.08` (or one intensity level for warps) is reported as a warning, not a failure.
 
+On the trial builds, the warps, the monitoring network and the driving network's recurrent state match the CPU run
+within tolerance. The driving network's `outputs` do not: on the one random input, 62 of its 2,580 values are
+outside tolerance, with a largest absolute difference of 4.30. The cause is not isolated. FP16 arithmetic on an
+uncorrelated random input is a plausible explanation, but it has not been shown. The compiled file is byte-identical
+to sunnypilot's published one, so this is not a build difference. The gate is the parked check below, which
+replays real-scene inputs on the device's GPU against the mock's outputs and fails on any mismatch.
+
 ## Parked acceptance
 
 The mock is not the GPU. Before an onroad start, keep the vehicle parked with the manager offroad and run, in
@@ -109,15 +133,21 @@ the installed tree:
 
 ```sh
 /usr/local/venv/bin/python tools/rivpilot/check-models-offroad.py --manifest-sha256 SHA_FROM_VERIFIED_RECEIPT
-DEV=QCOM PYTHONPATH=.:tinygrad_repo /usr/local/venv/bin/python -m openpilot.sunnypilot.modeld_v2.mock_parity check \
-  /data/media/0/models/driving_ch_driving_november_05_2026_tinygrad.pkl
 ```
 
-[check-models-offroad.py](../tools/rivpilot/check-models-offroad.py) verifies the six packaged models and their
-fixtures against the manifest, requires the real KGSL interface, and compares each model's outputs on the GPU with
-the fixtures the mock recorded. It aborts if the manager leaves offroad and checks the summed p95 stage time against
-50 ms per camera. The second command replays the downloaded model's check frame on the GPU, which is sunnypilot's
-own device check. Neither command proves onroad behaviour.
+[check-models-offroad.py](../tools/rivpilot/check-models-offroad.py) requires the real KGSL interface and checks
+the manifest against the digest from the verified receipt. Before it touches the GPU, it requires the model
+manager's selected model to be the exact file the trial build tested. The selected bundle must name
+`driving_ch_driving_november_05_2026_tinygrad.pkl`, and both its listed sha256 and the downloaded file's sha256
+must equal the one recorded in the verified manifest. The device itself trusts the online catalog's hash, which
+can change, so this check does not. If the model is not selected, has not been downloaded, or differs, the check
+says so and stops.
+
+It then verifies the six packaged models and their fixtures against the manifest, and compares each model's
+outputs on the GPU with the fixtures the mock recorded. It replays the selected model's check frame on the GPU
+(sunnypilot's `mock_parity` device check, which must be bit-identical), and hashes the file again afterwards. It
+aborts if the manager leaves offroad, and checks the summed p95 stage time against 50 ms per camera. It does not
+prove onroad behaviour.
 
 ## OS and updates
 
@@ -126,7 +156,15 @@ partitions differ, and its manifest downloads from sunnypilot's Hugging Face rep
 [launch_chffrplus.sh](../launch_chffrplus.sh) flashes the pinned OS before the manager starts. An install
 procedure has to plan the OS change and its rollback together.
 
-The tree has no Git metadata. Set `DisableUpdates=1` so [updated.py](../openpilot/system/updated/updated.py) stays
-idle; software and firmware updates for a trial are manual. [version.py](../openpilot/common/version.py) reads
+The tree has no Git metadata, and software and firmware updates for a trial are manual. Install it as a fresh
+tree, not over an existing one, and before its first launch:
+- make sure the tree has no `.overlay_init` file (the artifact has none);
+- set `DisableUpdates=1`.
+
+The order matters. When `.overlay_init` exists, [launch_chffrplus.sh](../launch_chffrplus.sh) swaps in an update
+that an earlier install's updater already finalized (`/data/safe_staging/finalized`) at boot. That happens before
+[updated.py](../openpilot/system/updated/updated.py) starts, so `DisableUpdates` cannot stop it. Without
+`.overlay_init`, the launcher skips the swap, and with `DisableUpdates=1` the updater stays idle and never creates
+`.overlay_init`. [version.py](../openpilot/common/version.py) reads
 `build.json` before Git, so the manager publishes the trial's version, commit, origin and channel.
 `rivpilot-1.0-trial` is neither a release nor a tested channel.

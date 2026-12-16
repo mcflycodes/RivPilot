@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Exercise the six trial model artifacts on the internal GPU while parked."""
+"""Exercise the six trial model artifacts and the selected model manager model on the internal GPU while parked.
+
+The selected model must be the exact file the trial build tested (its sha256 in the verified manifest), not
+whatever the online catalog lists now.
+"""
 
 import sys
 
@@ -25,6 +29,8 @@ WARPS = tuple(f'{mode}_warp_{size}_tinygrad.pkl' for mode in ('driving', 'dm') f
 WARMUPS = 3
 SAMPLES = 40
 FRAME_BUDGET_MS = 50.0
+ACTIVE_BUNDLE = 'ModelManager_ActiveBundle'
+MODEL_ROOT = Path('/data/media/0/models')
 
 
 def digest(path):
@@ -42,6 +48,31 @@ def verified_file(root, files, relative_path):
   if path.is_symlink() or digest(path) != files[relative_path]['sha256']:
     raise ValueError(f'Trial digest mismatch for {relative_path}')
   return path
+
+
+def selected_model(params, model_root, manifest):
+  """The model manager's selected driving model, only if it is the file this trial build tested."""
+  tested = manifest['model_runtimes']['model_manager']
+  name, expected = tested['artifact'], tested['sha256']
+  wanted = f'{name} (sha256 {expected}, recorded in the verified trial manifest)'
+  raw = params / ACTIVE_BUNDLE
+  if not raw.is_file():
+    raise ValueError(f'No model is selected in the model manager: select and download {wanted}')
+  models = json.loads(raw.read_text()).get('models') or []
+  artifacts = [model.get('artifact') or {} for model in models]
+  if [artifact.get('fileName') for artifact in artifacts] != [name] or artifacts[0].get('chunks'):
+    selected = ', '.join(str(artifact.get('fileName')) for artifact in artifacts) or 'none'
+    raise ValueError(f'The selected model ({selected}) is not the one this trial build tested: {wanted}')
+  listed = (artifacts[0].get('downloadUri') or {}).get('sha256')
+  if listed != expected:
+    raise ValueError(f'The selected bundle lists sha256 {listed} for {name}: the catalog has changed, the build tested {wanted}')
+  path = model_root / name
+  if path.is_symlink() or not path.is_file():
+    raise ValueError(f'{path} is not a downloaded regular file: download {wanted}')
+  actual = digest(path)
+  if actual != expected:
+    raise ValueError(f'The installed {name} has sha256 {actual}, which is not the tested {wanted}: do not drive it')
+  return path, expected
 
 
 def check_arrays(actual, expected, warp, diagnostic=False):
@@ -133,6 +164,21 @@ def run_fixture(reference, specs, run, outputs, gpu, warp, timed):
   return {'arrays': arrays, 'p95_ms': float(np.quantile(samples, 0.95))}
 
 
+def check_selected(path, expected):
+  """sunnypilot's device check: the selected model replays its recorded check frame bit for bit on this GPU."""
+  from openpilot.sunnypilot.modeld_v2 import mock_parity
+
+  if mock_parity.ON_MOCK:
+    raise RuntimeError('The selected model check must run on the real GPU')
+  try:
+    mock_parity.check(str(path))
+  except mock_parity.ParityError as exc:
+    raise RuntimeError(f'Selected model check frame failed: {exc}') from exc
+  if digest(path) != expected:
+    raise ValueError(f'{path.name} changed during the check')
+  return {'artifact': path.name, 'sha256': expected, 'check_frame': 'bit-identical'}
+
+
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument('--manifest-sha256', required=True, help='Trusted manifest digest from the downloaded trial receipt')
@@ -147,6 +193,7 @@ def main():
       raise ValueError('Manifest digest does not match the verified trial receipt')
     manifest = json.loads(manifest_path.read_text())
     files = manifest['files']
+    selected, selected_sha256 = selected_model(PARAMS, MODEL_ROOT, manifest)
     artifacts = {name: (verified_file(ROOT, files, f'{MODEL_DIR}/{name}'), {
       fixture: verified_file(ROOT, files, f'qcom-reference/{name}.{fixture}.npz') for fixture in ('scene', 'random')
     }) for name in NETWORKS + WARPS}
@@ -164,9 +211,12 @@ def main():
     cases = {name: check_case(*paths, gpu, name in WARPS) for name, paths in artifacts.items()}
     budget = frame_budgets({name: case['scene']['p95_ms'] for name, case in cases.items()})
     check_offroad(PARAMS)
+    model_manager = check_selected(selected, selected_sha256)
+    check_offroad(PARAMS)
     passed = (all(not array['mismatched'] for case in cases.values() for array in case['scene']['arrays'].values())
               and all(ms <= FRAME_BUDGET_MS for ms in budget.values()))
-    print(json.dumps({'passed': passed, 'cases': cases, 'combined_p95_ms_by_camera': budget, 'frame_budget_ms': FRAME_BUDGET_MS}, indent=2))
+    print(json.dumps({'passed': passed, 'cases': cases, 'model_manager': model_manager, 'combined_p95_ms_by_camera': budget,
+                      'frame_budget_ms': FRAME_BUDGET_MS}, indent=2))
     return 0 if passed else 1
   except (OSError, ValueError, RuntimeError, KeyError, TypeError, pickle.UnpicklingError) as exc:
     print(f'Model acceptance failed: {exc}', file=sys.stderr)

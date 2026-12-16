@@ -1,4 +1,5 @@
 import hashlib
+import json
 from pathlib import Path
 import runpy
 import tempfile
@@ -50,3 +51,37 @@ class TestModelAcceptance(unittest.TestCase):
       path.write_bytes(b'changed')
       with self.assertRaises(ValueError):
         check['verified_file'](root, files, 'model.pkl')
+
+  def test_selected_model_must_be_the_tested_file(self):
+    name = 'driving_ch_driving_november_05_2026_tinygrad.pkl'
+    tested = hashlib.sha256(b'tested model').hexdigest()
+    other = hashlib.sha256(b'catalog replacement').hexdigest()
+    manifest = {'model_runtimes': {'model_manager': {'artifact': name, 'sha256': tested}}}
+
+    def select(file_name, sha256):
+      bundle = {'models': [{'type': 'chunked', 'artifact': {'fileName': file_name, 'downloadUri': {'uri': 'https://example.invalid', 'sha256': sha256}}}]}
+      (params / check['ACTIVE_BUNDLE']).write_text(json.dumps(bundle))
+
+    with tempfile.TemporaryDirectory() as directory:
+      params, models = Path(directory) / 'params', Path(directory) / 'models'
+      params.mkdir()
+      models.mkdir()
+      with self.assertRaisesRegex(ValueError, 'No model is selected'):
+        check['selected_model'](params, models, manifest)
+
+      select('another_model.pkl', tested)
+      with self.assertRaisesRegex(ValueError, 'not the one this trial build tested'):
+        check['selected_model'](params, models, manifest)
+
+      # the online catalog changed the hash: the device would trust it, the check does not
+      select(name, other)
+      (models / name).write_bytes(b'catalog replacement')
+      with self.assertRaisesRegex(ValueError, 'catalog has changed'):
+        check['selected_model'](params, models, manifest)
+
+      select(name, tested)
+      with self.assertRaisesRegex(ValueError, 'not the tested'):
+        check['selected_model'](params, models, manifest)
+
+      (models / name).write_bytes(b'tested model')
+      self.assertEqual(check['selected_model'](params, models, manifest), (models / name, tested))

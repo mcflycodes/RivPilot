@@ -1,5 +1,7 @@
+import io
 import json
 import os
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,13 +16,127 @@ class TestTrialManifest(unittest.TestCase):
       (root / 'tool').write_bytes(b'#!/bin/sh\n')
       os.chmod(root / 'tool', 0o755)
       (root / 'data').write_bytes(b'data')
+      os.chmod(root / 'data', 0o644)
       (root / 'link').symlink_to('data')
+      (root / 'dir').mkdir(mode=0o755)
+      os.chmod(root / 'dir', 0o755)
       (root / trial_manifest.MANIFEST).write_text('{}')
       files = trial_manifest.entries(root)
-      self.assertEqual({name: entry['mode'] for name, entry in files.items()}, {'data': '100644', 'link': '120000', 'tool': '100755'})
+      self.assertEqual({name: (entry['type'], entry.get('mode')) for name, entry in files.items()},
+                       {'data': ('file', '644'), 'dir': ('dir', '755'), 'link': ('symlink', None), 'tool': ('file', '755')})
+      self.assertEqual(files['link']['target'], 'data')
       (root / 'model.pkl').write_bytes(b'version https://git-lfs.github.com/spec/v1\noid sha256:' + b'0' * 64 + b'\nsize 1\n')
+      os.chmod(root / 'model.pkl', 0o644)
       with self.assertRaisesRegex(ValueError, 'LFS pointer'):
         trial_manifest.entries(root)
+
+  def _tree(self, root):
+    """A small stamped tree, its manifest and receipt: verify gets past the tree check and stops at build.json."""
+    (root / 'tree').mkdir(mode=0o755)
+    tree = root / 'tree'
+    os.chmod(tree, 0o755)
+    (tree / 'prebuilt').write_bytes(b'')
+    (tree / 'bin').mkdir()
+    (tree / 'bin' / 'tool').write_bytes(b'#!/bin/sh\n')
+    os.chmod(tree / 'bin' / 'tool', 0o750)
+    (tree / 'bin' / 'link').symlink_to('tool')
+    trial_manifest.normalize_modes(tree)
+    (tree / trial_manifest.MANIFEST).write_text(json.dumps({'format': trial_manifest.FORMAT, 'files': trial_manifest.entries(tree)}))
+    (tree / trial_manifest.MANIFEST).chmod(0o644)
+    receipt = root / 'receipt.json'
+    receipt.write_text(json.dumps({'manifest_sha256': trial_manifest.digest(tree / trial_manifest.MANIFEST)}))
+    return tree, receipt
+
+  def _verify_tree_only(self, tree, receipt):
+    """verify checks the tree before anything else: a clean tree fails only later, on the missing build.json."""
+    try:
+      trial_manifest.verify(tree, receipt)
+    except (FileNotFoundError, KeyError):
+      return
+
+  def test_verify_rejects_an_altered_tree(self):
+    with tempfile.TemporaryDirectory() as directory:
+      tree, receipt = self._tree(Path(directory))
+      self._verify_tree_only(tree, receipt)
+      self.assertEqual(trial_manifest.entries(tree)['bin/tool']['mode'], '755')
+
+      os.chmod(tree / 'prebuilt', 0o666)
+      with self.assertRaisesRegex(ValueError, 'permissions 666'):
+        trial_manifest.verify(tree, receipt)
+      os.chmod(tree / 'prebuilt', 0o755)
+      with self.assertRaisesRegex(ValueError, 'changed'):
+        trial_manifest.verify(tree, receipt)
+      os.chmod(tree / 'prebuilt', 0o644)
+
+      (tree / 'empty').mkdir(mode=0o755)
+      os.chmod(tree / 'empty', 0o755)
+      with self.assertRaisesRegex(ValueError, 'added'):
+        trial_manifest.verify(tree, receipt)
+      (tree / 'empty').rmdir()
+
+      (tree / 'bin' / 'link').unlink()
+      (tree / 'bin' / 'link').symlink_to('../../outside')
+      with self.assertRaisesRegex(ValueError, 'leaves the tree'):
+        trial_manifest.verify(tree, receipt)
+      (tree / 'bin' / 'link').unlink()
+      (tree / 'bin' / 'link').symlink_to('tool')
+      self._verify_tree_only(tree, receipt)
+
+  def test_verify_requires_the_manifest_as_a_regular_file_inside_the_tree(self):
+    with tempfile.TemporaryDirectory() as directory:
+      root = Path(directory)
+      tree, receipt = self._tree(root)
+      outside = root / 'outside.json'
+      outside.write_bytes((tree / trial_manifest.MANIFEST).read_bytes())
+      (tree / trial_manifest.MANIFEST).unlink()
+      (tree / trial_manifest.MANIFEST).symlink_to(outside)
+      with self.assertRaisesRegex(ValueError, 'regular file'):
+        trial_manifest.verify(tree, receipt)
+
+  def test_modes_survive_a_tar_round_trip_under_a_normal_umask(self):
+    with tempfile.TemporaryDirectory() as directory:
+      root = Path(directory)
+      tree, receipt = self._tree(root)
+      archive = root / 'prebuilt.tar.gz'
+      with tarfile.open(archive, 'w:gz') as tar:
+        tar.add(tree, arcname='.')
+      previous = os.umask(0o022)
+      try:
+        trial_manifest.extract(archive, root / 'extracted')
+        (root / 'plain').mkdir()
+        with tarfile.open(archive) as tar:
+          tar.extractall(root / 'plain', filter='tar')
+      finally:
+        os.umask(previous)
+      for unpacked in (root / 'extracted', root / 'plain'):
+        self.assertEqual(trial_manifest.entries(unpacked), trial_manifest.entries(tree))
+        self._verify_tree_only(unpacked, receipt)
+
+  def test_extract_rejects_unsafe_archives(self):
+    def member(name, kind=tarfile.REGTYPE, mode=0o644, linkname=''):
+      info = tarfile.TarInfo(name)
+      info.type, info.mode, info.linkname = kind, mode, linkname
+      return info
+
+    cases = {
+      'Unsafe archive path': [member('../escape')],
+      'Unsafe archive path ': [member('/abs')],
+      'symlink leaves': [member('./link', tarfile.SYMTYPE, 0o777, '../../etc')],
+      'under a symlink': [member('./link', tarfile.SYMTYPE, 0o777, 'dir'), member('./link/file')],
+      'Duplicate': [member('./a'), member('./a')],
+      'permissions 666': [member('./a', mode=0o666)],
+      'permissions 777': [member('./d', tarfile.DIRTYPE, 0o777)],
+      'Unsupported': [member('./hard', tarfile.LNKTYPE, 0o644, 'a')],
+    }
+    for message, members in cases.items():
+      with tempfile.TemporaryDirectory() as directory:
+        archive = Path(directory) / 'bad.tar.gz'
+        with tarfile.open(archive, 'w:gz') as tar:
+          for info in members:
+            tar.addfile(info, io.BytesIO(b'') if info.isreg() else None)
+        with self.assertRaisesRegex(ValueError, message.strip()):
+          trial_manifest.extract(archive, Path(directory) / 'out')
+        self.assertFalse((Path(directory) / 'out').exists())
 
   def test_agnos_identity_reads_the_pins(self):
     with tempfile.TemporaryDirectory() as directory:

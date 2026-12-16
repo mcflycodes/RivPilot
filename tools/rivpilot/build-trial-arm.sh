@@ -11,6 +11,8 @@ MANAGER_FILE=driving_ch_driving_november_05_2026_tinygrad.pkl
 MANAGER_SHA256=24fa1b3e67b64a1531d564aeca672969e4fcb8c120866325ff6eb71a31bb7f20
 TINYMESA='tinymesa==25.2.7.2 --hash=sha256:778104a1372229778eed33c271249484733837fdfe662b43c228fef2a5ce1fa3'
 HOST_CPU=CPU:LLVM:arm64,cortex-a75,fp-armv8,sha2,lse,neon,crc,aes
+# downloads and every redirect they follow stay on HTTPS
+HTTPS_ONLY=(--proto '=https' --proto-redir '=https')
 
 if [[ ${1:-} == in-container ]]; then
   set +u
@@ -75,15 +77,15 @@ df -h /
 tools/release/release_files.py | xargs -0 cp -pR --parents -t "$tree" --
 
 # The model manager model: the catalog must still list the pinned file, which is checked again after download.
-entry=$(curl -fsSL --retry 5 "$CATALOG" | jq -ec --arg name "$MANAGER_BUNDLE" '.bundles[] | select(.short_name == $name) | .models[0].artifact')
+entry=$(curl -fsSL "${HTTPS_ONLY[@]}" --retry 5 -- "$CATALOG" | jq -ec --arg name "$MANAGER_BUNDLE" '.bundles[] | select(.short_name == $name) | .models[0].artifact')
 test "$(jq -r .file_name <<< "$entry")" = "$MANAGER_FILE"
 test "$(jq -r .download_uri.sha256 <<< "$entry")" = "$MANAGER_SHA256"
-curl -fsSL --retry 5 "$(jq -r .download_uri.url <<< "$entry")" -o "$root/data/manager/$MANAGER_FILE"
+curl -fsSL "${HTTPS_ONLY[@]}" --retry 5 -o "$root/data/manager/$MANAGER_FILE" -- "$(jq -r .download_uri.url <<< "$entry")"
 printf '%s  %s\n' "$MANAGER_SHA256" "$root/data/manager/$MANAGER_FILE" | sha256sum --check
 
 # Import the AGNOS system image this commit pins, checking both hashes from the device updater's manifest.
 read -r url sparse_hash raw_hash < <(jq -er '.[] | select(.name == "system") | "\(.url) \(.hash) \(.hash_raw)"' openpilot/common/hardware/comma/agnos.json)
-curl -fsSL --retry 5 "$url" | xz -dc -T0 > "$root/system.sparse.img"
+curl -fsSL "${HTTPS_ONLY[@]}" --retry 5 -- "$url" | xz -dc -T0 > "$root/system.sparse.img"
 printf '%s  %s\n' "$sparse_hash" "$root/system.sparse.img" | sha256sum --check
 sudo apt-get -qq update
 sudo apt-get -qq install -y --no-install-recommends android-sdk-libsparse-utils
@@ -137,3 +139,9 @@ tar -C "$tree" -czf "$root/output/prebuilt.tar.gz" .
   sha256sum prebuilt.tar.gz > prebuilt.tar.gz.sha256
   du -h prebuilt.tar.gz
 )
+# Round trip: unpack the archive as a user would, with the entry checks, and verify the unpacked tree.
+PYTHONPATH="$PWD" python3 tools/rivpilot/trial_manifest.py extract "$root/output/prebuilt.tar.gz" "$root/roundtrip"
+PYTHONPATH="$PWD" python3 tools/rivpilot/trial_manifest.py verify "$root/roundtrip" "$root/output/receipt.json"
+# The recorded permission bits also survive plain tar under a normal umask.
+(umask 022 && mkdir "$root/roundtrip-tar" && tar -xzf "$root/output/prebuilt.tar.gz" -C "$root/roundtrip-tar")
+PYTHONPATH="$PWD" python3 tools/rivpilot/trial_manifest.py verify "$root/roundtrip-tar" "$root/output/receipt.json"
