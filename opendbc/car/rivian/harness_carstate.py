@@ -4,6 +4,7 @@ import math
 from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.rivian.lateral_grant import LateralGrant
 from opendbc.car.rivian.stalk import ACC_MIN_ENGAGE_SPEED, StalkRequestFilter
 from opendbc.car.rivian.values import DBC, RivianFlags
 from opendbc.car.rivian.acc_fault_recorder import AccFaultRecorder
@@ -61,6 +62,7 @@ class HarnessCarState:
 
     # the ACC stalk is also the gear selector
     self.stalk_filter = StalkRequestFilter()
+    self.grant = LateralGrant(CP)
     self.stalk_gear_operation = False
     self.filtered_stalk_request = 0
     self.acc_fault_recorder = AccFaultRecorder()
@@ -117,6 +119,9 @@ class HarnessCarState:
       self.filtered_stalk_request = int(vdm_adas_status[-1]["VDM_UserAdasRequest"]) if vdm_adas_status else 0
 
     button_events = []
+    if self.angle:
+      timestamp = cp.ts_nanos["VDM_AdasSts"]["VDM_UserAdasRequest"]
+      button_events += self.grant.update(ret, vdm_adas_status, timestamp, self.stalk_gear_operation, self.permission_lost)
     if self.long_harness:
       if self.CP.radarUnavailable:
         ret.accFaulted = True

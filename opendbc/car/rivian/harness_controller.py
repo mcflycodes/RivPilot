@@ -82,12 +82,14 @@ class HarnessController:
     # catches up, and from then on rejects every 0x110 still asking for angle. The EPAS sees those missing
     # frames as a counter jump and can latch a steering fault that needs the truck restarted. Agreeing with the
     # panda here, against this frame's CarState, keeps the 0x110 stream unbroken.
-    # Until host MADS integration, require ACC even with MADS available. A fault
-    # while ACC is high cannot clear until ACC drops and the driver re-engages.
-    self.permission_lost = HS.permission_lost or (CS.out.cruiseState.enabled and (self.permission_lost or CS.out.brakePressed))
+    if mads_available and HS.grant.enabled:
+      self.permission_lost = HS.grant.blocked
+      lateral_allowed = HS.grant.allows(CS.out)
+    else:
+      self.permission_lost = HS.permission_lost or (CS.out.cruiseState.enabled and (self.permission_lost or CS.out.brakePressed))
+      lateral_allowed = CS.out.cruiseState.enabled and not CS.out.brakePressed and not CC.cruiseControl.cancel
     panda_blocked = self.permission_lost or CC.cruiseControl.cancel
-    lat_active = (mads.lat_active and CS.out.gearShifter == GearShifter.drive and not panda_blocked and
-                  CS.out.cruiseState.enabled and not CS.out.brakePressed)
+    lat_active = mads.lat_active and CS.out.gearShifter == GearShifter.drive and not self.permission_lost and lateral_allowed
 
     steer_max = round(float(np.interp(CS.out.vEgoRaw, HarnessControllerParams.STEER_MAX_LOOKUP[0],
                                       HarnessControllerParams.STEER_MAX_LOOKUP[1])))
