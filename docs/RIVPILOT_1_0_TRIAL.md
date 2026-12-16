@@ -38,7 +38,10 @@ build adds main's A630 mock in a temporary compiler tree and restores the
 SConscript before packaging. The artifact carries the stock runtime, both
 source ONNX models, optional Chestnut pickles and the six QCOM outputs.
 `qcom-model-verification.json` records target, digests, model metadata checks
-and numerical comparisons with CPU references. A real comma four must still
+and numerical comparisons with the pinned tinygrad and ONNX Runtime CPU
+backends. The driving outputs differed from both CPU references in hosted
+testing. Investigate any `qcom_cpu_parity: false` trial before installing it.
+A real comma four must still
 validate GPU execution against the installed KGSL driver, live camera buffers,
 timing and thermals, and onroad behavior.
 

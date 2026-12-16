@@ -110,11 +110,15 @@ def verify_compiled_models(root, files):
   report = json.loads((root / QCOM_REPORT).read_text())
   if report['device'].split(',')[0] != 'a630' or report['files'].keys() != QCOM_MODELS.keys() | QCOM_WARPS:
     raise ValueError('Unexpected QCOM model target or file set')
+  cpu_parity = all(error['mismatched'] == 0 for record in report['files'].values() for error in record['tinygrad_cpu'].values())
+  if report['cpu_parity'] != cpu_parity:
+    raise ValueError('QCOM comparison status differs from the verification report')
   for name, record in report['files'].items():
     if files[f'{MODELS}/{name}']['sha256'] != record['sha256']:
       raise ValueError(f'Compiled model differs from verification report: {name}')
     if name in QCOM_MODELS and files[f'{MODELS}/{QCOM_MODELS[name]}']['sha256'] != record['onnx_sha256']:
       raise ValueError(f'Model input differs from verification report: {name}')
+  return cpu_parity
 
 
 def write_json(path, data):
@@ -149,7 +153,7 @@ def create(root, receipt):
   inspect_native(root)
   files = entries(root)
   verify_model_inputs(root, files)
-  verify_compiled_models(root, files)
+  cpu_parity = verify_compiled_models(root, files)
   write_json(root / MANIFEST, {
     'format': 1,
     'source_sha': sha,
@@ -158,6 +162,7 @@ def create(root, receipt):
     'agnos_system_sha256': agnos['hash_raw'],
     'channel': CHANNEL,
     'panda_firmware': inspect_firmware(root, submodules['panda']),
+    'qcom_cpu_parity': cpu_parity,
     'files': files,
   })
   write_json(receipt, {
@@ -187,7 +192,10 @@ def verify(root, receipt):
   if manifest['files'] != entries(root):
     raise ValueError('Packaged file digest or mode mismatch')
   inspect_native(root)
-  verify_compiled_models(root, manifest['files'])
+  if manifest['qcom_cpu_parity'] != verify_compiled_models(root, manifest['files']):
+    raise ValueError('QCOM comparison status does not match manifest')
+  if not manifest['qcom_cpu_parity']:
+    print('QCOM CPU parity failed. Investigate the report before install.')
   if manifest['panda_firmware'] != inspect_firmware(root, manifest['submodules']['panda']):
     raise ValueError('Panda firmware does not match manifest')
   print(f"Verified {len(manifest['files'])} files, AArch64 binaries and Panda firmware for {sha}")
