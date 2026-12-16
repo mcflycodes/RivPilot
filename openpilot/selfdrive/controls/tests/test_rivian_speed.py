@@ -241,6 +241,12 @@ class TestRivianSpeed(OpenpilotTestCase):
       self.assertFalse(plan.speedLimit.assist.enabled)
       self.assertEqual(plan.speedLimit.resolver.speedLimitValid, live)
       self.assertAlmostEqual(plan.speedLimit.resolver.speedLimitLast, 55 * CV.MPH_TO_MS, places=5)
+    # Losing the display subscriber cannot erase or change a held ceiling.
+    pm.send.side_effect = OSError
+    with self.assertRaises(OSError):
+      planner.publish_longitudinal_plan_sp(MagicMock(all_checks=lambda **kwargs: True), pm)
+    self.assertAlmostEqual(self.speed.cap(35., "relaxed"), 55 * CV.MPH_TO_MS)
+    pm.send.side_effect = None
     planner.camera_speed = self.create()
     planner.publish_longitudinal_plan_sp(MagicMock(all_checks=lambda **kwargs: True), pm)
     self.assertFalse(pm.send.call_args.args[1].longitudinalPlanSP.speedLimit.resolver.speedLimitLastValid)
@@ -315,7 +321,21 @@ class TestRivianSpeed(OpenpilotTestCase):
     self.assertNotIn("liveMapDataSP", sub.call_args.args[0])
     plans = {service: getattr(msg, service) for service, msg in (call.args for call in pm.return_value.send.call_args_list)}
     self.assertAlmostEqual(plans["longitudinalPlanSP"].vTarget, self.speed.cap(120 * CV.KPH_TO_MS, messages["selfdriveState"].personality), places=5)
-    self.assertIn("longitudinalPlan", plans)
+    assert "longitudinalPlan" in plans
+
+  def test_generic_assist_cannot_change_selection(self):
+    from openpilot.sunnypilot.selfdrive.car.cruise_ext import VCruiseHelperSP
+    plan = custom.LongitudinalPlanSP.new_message()
+    plan.speedLimit.assist.state = "active"
+    plan.speedLimit.resolver.speedLimitLastValid = True
+    plan.speedLimit.resolver.speedLimitFinalLast = 30.
+    for brand, expected in (("rivian", 70.), ("toyota", 108.)):
+      self.cp.brand = brand
+      helper = VCruiseHelperSP(self.cp, custom.CarParamsSP.new_message())
+      helper.v_cruise_kph = helper.v_cruise_cluster_kph = 70
+      helper.update_speed_limit_assist(True, plan)
+      helper.update_speed_limit_assist_v_cruise_non_pcm()
+      self.assertEqual(helper.v_cruise_kph, expected)
 
   def test_other_brand(self):
     self.cp.brand = "toyota"
