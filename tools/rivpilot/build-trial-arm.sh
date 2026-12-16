@@ -37,6 +37,10 @@ if [[ ${1:-} == in-container ]]; then
   # Unlike sunnypilot's prebuilt, which downloads its compiled networks, this compiles all six model files.
   sed -i "s/'DEV=QCOM /'DEV=MOCK+QCOM HCQ_RUNTIME_DEV=$HOST_CPU /" openpilot/selfdrive/modeld/SConscript
   grep -q "'DEV=MOCK+QCOM " openpilot/selfdrive/modeld/SConscript
+  # sunnypilot publishes its driver-monitoring warps compiled without benchmark runs, which leave their in-band output
+  # buffer as compiled; match it so all six files can be compared byte for byte.
+  sed -i "s/--transform-device NPY --output/--transform-device NPY --benchmark-runs 0 --output/" openpilot/selfdrive/modeld/SConscript
+  grep -q -- "--transform-device NPY --benchmark-runs 0 --output" openpilot/selfdrive/modeld/SConscript
   # msgq builds the ION vision buffers only when /dev/ion exists; the device has one, the runner does not.
   touch /dev/ion
   mkdir -p tmp
@@ -49,7 +53,7 @@ if [[ ${1:-} == in-container ]]; then
   PYTHONPATH="/data/openpilot/tinygrad_repo:$PYTHONPATH" DEV=MOCK+QCOM HCQ_RUNTIME_DEV=$HOST_CPU python3 tools/rivpilot/check-qcom-models.py "/data/manager/$MANAGER_FILE"
 
   # sunnypilot's strip, keeping the parked-acceptance fixtures and the verification report.
-  find . -type f \( -name '*.a' -o -name '*.o' -o -name '*.os' -o -name '*.pyc' -o -name 'moc_*' -o -name '*.elf' \) -delete
+  find . -type f \( -name '*.a' -o -name '*.o' -o -name '*.os' -o -name '*.pyc' -o -name 'moc_*' \) -delete
   find . -depth -type d -name __pycache__ -exec rm -rf {} +
   find . -type d -name '*.egg-info' -prune -exec rm -r -- {} +
   find . \( -name SConstruct -o -name SConscript \) -delete
