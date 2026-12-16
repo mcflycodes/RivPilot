@@ -20,7 +20,6 @@ if [[ ${1:-} == in-container ]]; then
 
   # msgq selects ION at build time by checking the device node.
   touch /dev/ion
-  # The pinned 1.0 tinygrad needs a real QCOM GPU for the model targets.
   # Pass the Panda Git directory for its embedded version without packaging Git metadata.
   export GIT_DIR=/panda-git GIT_WORK_TREE=/data/openpilot/panda
   git rev-parse --short=8 HEAD
@@ -28,6 +27,8 @@ if [[ ${1:-} == in-container ]]; then
     openpilot/common openpilot/cereal msgq_repo panda openpilot/system/loggerd \
     openpilot/system/camerad openpilot/selfdrive/pandad openpilot/selfdrive/controls/lib/longitudinal_mpc_lib \
     openpilot/selfdrive/locationd openpilot/selfdrive/ui
+
+  tools/rivpilot/build-qcom-models.sh
 
   grep -aq '/dev/ion' openpilot/system/camerad/camerad
   find . -type f \( -name '*.a' -o -name '*.o' -o -name '*.os' -o -name '*.pyc' -o -name '*.elf' \) -delete
