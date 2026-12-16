@@ -3,6 +3,7 @@ from opendbc.can import CANPacker
 from opendbc.car import Bus
 from opendbc.car.lateral import apply_driver_steer_torque_limits
 from opendbc.car.interfaces import CarControllerBase
+from opendbc.car.rivian.harness_controller import HarnessController
 from opendbc.car.rivian.riviancan import create_lka_steering, create_longitudinal, create_wheel_touch, create_adas_status
 from opendbc.car.rivian.values import CarControllerParams, RivianFlags
 
@@ -16,12 +17,18 @@ class CarController(CarControllerBase, MadsCarController):
     self.apply_torque_last = 0
     self.packer = CANPacker(dbc_names[Bus.pt])
 
+    self.harness = HarnessController(CP, self.packer) if CP.flags & RivianFlags.ANGLE_HARNESS else None
     self.cancel_frames = 0
 
   def update(self, CC, CC_SP, CS, now_nanos):
-    if self.CP.dashcamOnly or self.CP.flags & RivianFlags.ANGLE_HARNESS:
+    if self.CP.dashcamOnly:
       return CC.actuators.as_builder(), []
     MadsCarController.update_mads(self, CC, CC_SP, CS)
+    if self.harness is not None:
+      result = self.harness.update(CC, CS, self.frame, self.mads, CC_SP.mads.available)
+      self.frame += 1
+      return result
+
     actuators = CC.actuators
     can_sends = []
 

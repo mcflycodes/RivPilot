@@ -25,6 +25,12 @@ class HarnessControllerParams(CarControllerParams):
     MAX_ANGLE_RATE=2.5,  # deg/10ms frame
   )
 
+  # Feedforward that cancels the VDM's uncompensated regen/creep drag: the truck brakes a little harder and
+  # accelerates a little weaker than asked, worst at low speed. Speed (m/s) -> added accel (m/s^2). Zero at and
+  # near standstill so the brake is still held at a stop, and only applied while longitudinal is active.
+  ACCEL_FF_DRAG_BP = [0.8, 3.0, 8.0, 13.0, 20.0, 30.0]
+  ACCEL_FF_DRAG_V = [0.0, 0.17, 0.17, 0.12, 0.10, 0.08]
+
 
 def is_r1t(vin: str) -> bool:
   """Only a VIN that plainly reads as an R1T (truck WMI and line T) counts. Anything else, including an unread

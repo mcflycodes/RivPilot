@@ -6,10 +6,9 @@ from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.rivian.stalk import ACC_MIN_ENGAGE_SPEED, StalkRequestFilter
 from opendbc.car.rivian.values import DBC, RivianFlags
+from opendbc.car.rivian.acc_fault_recorder import AccFaultRecorder
+from opendbc.car.rivian.torque_rt import LONG_REFUSED_CYCLES, TORQUE_PROBE, refused_torque_parser
 from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
-
-TORQUE_PROBE = 1
-LONG_REFUSED_CYCLES = 2
 
 ButtonType = structs.CarState.ButtonEvent.Type
 
@@ -64,6 +63,7 @@ class HarnessCarState:
     self.stalk_filter = StalkRequestFilter()
     self.stalk_gear_operation = False
     self.filtered_stalk_request = 0
+    self.acc_fault_recorder = AccFaultRecorder()
     self.permission_lost = False
     self._bus_was_valid = False
 
@@ -107,6 +107,7 @@ class HarnessCarState:
     cp_cam = can_parsers[Bus.cam]
 
     if self.angle:
+      self.acc_fault_recorder.update(ret, cp, cp_cam)
       self.update_steering(ret, cp)
       self.acm_fault_supervisor_state = int(cp_cam.vl["ACM_Status"]["ACM_FaultSupervisorState"])
       self.torque_tx_refused = bool(can_parsers[Bus.main].vl_all["ACM_lkaHbaCmd"]["ACM_lkaStrToqReq"])
@@ -323,16 +324,3 @@ class HarnessCarState:
     fresh = 0 <= cp_park._last_update_nanos - last_seen <= BSM_TIMEOUT_NS
     ret.leftBlindspot = not fresh or cp_park.vl["BSM_BlindSpotIndicator_Fwd"]["BSM_BlindSpotIndicator_Left"] != 0
     ret.rightBlindspot = not fresh or cp_park.vl["BSM_BlindSpotIndicator_Fwd"]["BSM_BlindSpotIndicator_Right"] != 0
-
-
-def refused_torque_parser(dbc_name: str) -> CANParser:
-  """Frames the panda refuses to send come back on bus 192 (128 + 64). Read from it: ACM_lkaHbaCmd (the torque
-  request), the two frames that ask for angle steering, ACM_SteeringControl and ACM_Status, and the acceleration
-  request, ACM_longitudinalRequest. These frames are rare and not a continuous stream, so exempt the parser from
-  the timeout, counter and checksum validity checks that would otherwise raise canError."""
-  parser = CANParser(dbc_name, [("ACM_lkaHbaCmd", math.nan), ("ACM_SteeringControl", math.nan), ("ACM_Status", math.nan),
-                                ("ACM_longitudinalRequest", math.nan)], 192)
-  for state in parser.message_states.values():
-    state.ignore_counter = True
-    state.ignore_checksum = True
-  return parser

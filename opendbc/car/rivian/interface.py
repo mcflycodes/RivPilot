@@ -41,7 +41,7 @@ class CarInterface(CarInterfaceBase):
     harness = fingerprint.get(HARNESS_BUS, {})
     angle = ANGLE_HARNESS_ADDR in harness
     if angle:
-      # No angle output until controller and host transport are both integrated.
+      # Unknown hardware must never fall through to the stock torque controller.
       ret.dashcamOnly = True
       ret.radarUnavailable = True
       if ret.flags & RivianFlags.GEN2 or harness[ANGLE_HARNESS_ADDR] != 8:
@@ -60,6 +60,14 @@ class CarInterface(CarInterfaceBase):
 
     ret.longitudinalActuatorDelay = 0.35
     ret.stopAccel = 0
+
+    if angle:
+      ret.dashcamOnly = LONG_HARNESS_ADDR in harness and ret.radarUnavailable
+      if kit:
+        ret.longitudinalActuatorDelay = 0.3
+        ret.stopAccel = -0.2
+        ret.longitudinalTuning.kiBP = [0.]
+        ret.longitudinalTuning.kiV = [0.2]
 
     return ret
 

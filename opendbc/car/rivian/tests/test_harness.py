@@ -22,7 +22,7 @@ class TestHarnessDetection(unittest.TestCase):
             cp, sp = truck.CP, truck.CP_SP
             self.assertEqual(bool(cp.flags & RivianFlags.ANGLE_HARNESS), angle)
             self.assertEqual(bool(sp.flags & RivianFlagsSP.LONGITUDINAL_HARNESS_UPGRADE), kit)
-            self.assertEqual(cp.dashcamOnly, angle)
+            self.assertFalse(cp.dashcamOnly)
             self.assertEqual(cp.radarUnavailable, not kit)
             self.assertEqual(len(cp.safetyConfigs), 1)
             long = alpha and (not angle or kit)
@@ -31,10 +31,18 @@ class TestHarnessDetection(unittest.TestCase):
             self.assertAlmostEqual(cp.wheelbase, 3.45 if angle and vin == R1T_VIN else 3.08, places=5)
             CarInterface(cp.as_reader(), sp)
             truck.step()
-            self.assertEqual(bool(truck.sent), not angle)
+            self.assertTrue(truck.sent)
             if angle:
               truck.step(lat_active=True, long_active=True, torque=1, accel=1)
-              self.assertFalse(truck.sent)
+              self.assertIn((0x110, 0), truck.sent_addrs())
+
+  def test_malformed_markers_stay_passive(self):
+    for addr in (0x1310, 0x131a):
+      fp = fingerprint(True, True, radar=True)
+      fp[1][addr] = 1
+      cp = CarInterface.get_params(CAR.RIVIAN_R1, fp, [], True, False, False)
+      self.assertTrue(cp.dashcamOnly)
+      self.assertFalse(cp.openpilotLongitudinalControl)
 
   def test_padded_kit_marker_and_invalid_radar_dlc(self):
     fp = fingerprint(True, True)
@@ -77,6 +85,8 @@ class TestHarnessDetection(unittest.TestCase):
       self.assertTrue(truck.car_state.accFaulted)
       if angle:
         self.assertFalse(truck.CP.openpilotLongitudinalControl)
+        self.assertTrue(truck.CP.dashcamOnly)
+        self.assertFalse(truck.sent)
 
   def test_radar_fault_on_missing_trigger(self):
     for tracks in (False, True):
