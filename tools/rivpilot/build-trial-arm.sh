@@ -58,8 +58,10 @@ if ! /usr/bin/python3 -c 'import requests'; then
   sudo apt-get install -y -qq python3-requests
 fi
 /usr/bin/python3 - "$trial_root/system.img" "$trial_root/system.raw.img" <<'PYTHON'
+import runpy
 import sys
-from openpilot.common.hardware.comma.agnos import unsparsify
+
+unsparsify = runpy.run_path('openpilot/common/hardware/comma/agnos.py')['unsparsify']
 
 with open(sys.argv[1], 'rb') as sparse, open(sys.argv[2], 'wb') as raw:
   for chunk in unsparsify(sparse):
