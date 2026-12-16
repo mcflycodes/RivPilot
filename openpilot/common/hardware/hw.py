@@ -12,6 +12,10 @@ class Paths:
     return os.path.join(str(Path.home()), ".comma" + os.environ.get("OPENPILOT_PREFIX", ""))
 
   @staticmethod
+  def branding_root() -> str:
+    return str(Path(Paths.comma_home()) / "media" / "0" / "branding") if PC else "/data/media/0/branding"
+
+  @staticmethod
   def log_root() -> str:
     if os.environ.get('LOG_ROOT'):
       return os.environ['LOG_ROOT']
