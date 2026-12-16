@@ -1,8 +1,10 @@
 # Rivian Gen 1 harnesses
 
-**Intermediate integration only.** Both angle configurations set `dashcamOnly` and the controller returns an empty send list even for an active request. Controller output, host transport and host MADS integration require separate review.
+**Intermediate integration only.** The controller sends angle and status frames on supported Gen 1 angle harnesses. Steering requires an active lateral request, Drive and ACC. Steering without ACC awaits the separate host MADS integration. A combined harness missing radar tracks stays passive.
 
-The table describes the requested Rivian configuration before passive mode takes effect. The two safety parameters in each row correspond to alpha longitudinal off and on. The sunnypilot safety parameter is zero throughout.
+Owners who previously set an angle minimum speed or forced torque should expect a change. Those settings are no longer applied. Angle steering can operate at low speed and standstill. Driver override and EPAS readiness determine automatic torque fallback and recovery.
+
+The table describes the requested Rivian configuration before passive mode takes effect. The two safety parameters in each row correspond to alpha longitudinal off and on. Trial builds use debug-signed firmware. The sunnypilot safety parameter is zero throughout.
 
 | Gen 1 hardware | CP.flags | CP_SP.flags | safetyParam off / on |
 | --- | ---: | ---: | ---: |
@@ -14,6 +16,14 @@ The table describes the requested Rivian configuration before passive mode takes
 Bus 1 carries the angle marker (0x1310), the longitudinal kit marker (0x131a) and the first radar track (0x500). A kit without tracks reports a fault. In that case the angle configuration stays at 4. Gen 2 or an unexpected angle marker length leaves an angle vehicle passive. The angle vehicle model uses R1T dimensions only for a matching truck identifier. The safety model keeps the common platform wheelbase.
 
 Bit 0 of safetyParam selects longitudinal control and bit 2 selects the angle TX list. Release firmware rejects all TX for a longitudinal parameter. Unknown bits and nonzero safetyParamSP also select an empty TX list. The hardware classification belongs to the host. Panda enforces the selected limits and checks the physical stalk when relaying requests. MADS uses sunnypilot alternative experience and its existing separate heartbeat.
+
+## Output and transport
+
+Only the angle path uses the external controller. The torque path retains sunnypilot’s native controller and MADS logic. The kit is required for alpha longitudinal on angle hardware. At standstill, the port passes the planner’s acceleration request through without extra drag compensation or an additional hold policy.
+
+Pandad starts filling after 25 ms of silence. It advances counters and recomputes checksums for at most 15 fills, with a hard cutoff at 175 ms. A fill cannot extend an ACC engagement gesture. An empty end-of-stream message, offroad transition or invalid stream clears cached commands. A silent process failure is indistinguishable from a short stall until the time bound expires. The heartbeat is unchanged.
+
+The controller and host hooks derive from mcflycodes’ RivPilot trials [7f194120ab](https://github.com/mcflycodes/RivPilot/tree/7f194120ab/opendbc/car/rivian) and [caa4164f74](https://github.com/mcflycodes/RivPilot/tree/caa4164f74/openpilot/selfdrive). Synthetic tests in test_output_scenarios.py draw on AdventurePilot e056f4d3a5, specifically rawsignal’s test_torque_equivalence.py and test_harness_configs.py and Geomglot’s test_standstill_hold.py. Torque reference hashes cover all reported actuators and CAN frames from sunnypilot bce48b3348.
 
 ## Sources and test correspondence
 
