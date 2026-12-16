@@ -7,7 +7,7 @@ from unittest.mock import patch
 os.environ.setdefault("RAYLIB_BACKEND", "headless")
 os.environ.setdefault("SCALE", "1.0")
 
-from openpilot.system.ui.lib import application  # noqa: E402
+from openpilot.system.ui.lib import application
 
 SCREENS = {False: 240, True: 1080}  # comma four (536x240) and the larger layout (2160x1080)
 
@@ -28,7 +28,7 @@ class TestSpinnerLayout(unittest.TestCase):
           # sunnypilot: a TEXTURE_SIZE spinner, WRAPPED_SPACING, then the lines, the whole group centered
           base_total = sp.TEXTURE_SIZE + sp.WRAPPED_SPACING + lines * sp.LINE_HEIGHT
           base_y = (height - base_total) / 2.0 + sp.TEXTURE_SIZE + sp.WRAPPED_SPACING
-          scale, top, y = sp.layout(height, lines, progress=False)
+          scale, _, y = sp.layout(height, lines, progress=False)
           self.assertAlmostEqual(y, base_y)
           self.assertAlmostEqual(sp.HEAD_HEIGHT * scale, sp.TEXTURE_SIZE)
           self.assertLess(scale, 1.0)
