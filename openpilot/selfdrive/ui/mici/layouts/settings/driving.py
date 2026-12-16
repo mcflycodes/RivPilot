@@ -4,7 +4,7 @@ from openpilot.system.ui.widgets.scroller import NavScroller
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigParamControl, BigMultiParamToggle
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callback
-from openpilot.selfdrive.ui.sunnypilot import rivian_camera
+from openpilot.selfdrive.ui.sunnypilot import rivian_camera, rivian_gap
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.mici.layouts.settings.initial_cruise_speed import InitialCruiseSpeedButton
 
@@ -28,14 +28,30 @@ class CameraButton(BigButton):
     self.refresh()
 
 
+class GapButton(BigButton):
+  def __init__(self, key):
+    super().__init__(rivian_gap.TITLES[key].lower(), description=rivian_gap.HELP[key])
+    self.key = key
+    self.set_visible(rivian_camera.is_rivian)
+    self.set_enabled(ui_state.is_offroad)
+    self.refresh()
+
+  def refresh(self):
+    self.set_value(rivian_gap.label(self.key))
+
+  def _handle_mouse_release(self, mouse_pos):
+    rivian_gap.cycle(self.key)
+    self.refresh()
+
+
 class DrivingLayoutMici(NavScroller):
   def __init__(self):
     super().__init__()
 
     self._personality_toggle = BigMultiParamToggle("driving personality", "LongitudinalPersonality", ["aggressive", "standard", "relaxed"],
                                                    description="Standard is recommended.\n" +
-                                                               "Aggressive follows closer, with firmer gas and braking.\n" +
-                                                               "Relaxed follows at the same distance as Standard, with gentler acceleration.\n" +
+                                                               "Aggressive uses firmer gas and braking.\n" +
+                                                               "Relaxed uses gentler acceleration.\n" +
                                                                "Use the steering wheel distance button on supported cars.")
     self._initial_cruise_speed = InitialCruiseSpeedButton()
     self._initial_cruise_speed.set_visible(lambda: ui_state.CP is not None and ui_state.has_longitudinal_control and not ui_state.CP.pcmCruise)
@@ -49,10 +65,12 @@ class DrivingLayoutMici(NavScroller):
 
 
     self._camera_buttons = [CameraButton(False), CameraButton(True)]
+    self._gap_buttons = [GapButton(key) for key in rivian_gap.TITLES]
     self._scroller.add_widgets([
       self._personality_toggle,
       self._initial_cruise_speed,
       *self._camera_buttons,
+      *self._gap_buttons,
       always_on_dm_toggle,
       ldw_toggle,
       enable_openpilot,
@@ -90,7 +108,7 @@ class DrivingLayoutMici(NavScroller):
   def _update_toggles(self):
     ui_state.update_params()
     self._initial_cruise_speed.refresh()
-    for button in self._camera_buttons:
+    for button in self._camera_buttons + self._gap_buttons:
       button.refresh()
 
     if ui_state.CP is not None:

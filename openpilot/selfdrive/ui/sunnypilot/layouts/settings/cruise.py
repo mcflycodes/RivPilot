@@ -7,10 +7,10 @@ See the LICENSE.md file in the root directory for more details.
 from enum import IntEnum
 
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.cruise_sub_layouts.speed_limit_settings import SpeedLimitSettingsLayout
-from openpilot.selfdrive.ui.sunnypilot import rivian_camera
+from openpilot.selfdrive.ui.sunnypilot import rivian_camera, rivian_gap
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.multilang import tr, tr_noop
-from openpilot.system.ui.sunnypilot.widgets.list_view import toggle_item_sp, option_item_sp, simple_button_item_sp
+from openpilot.system.ui.sunnypilot.widgets.list_view import button_item_sp, toggle_item_sp, option_item_sp, simple_button_item_sp
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.scroller_tici import Scroller
 
@@ -83,7 +83,13 @@ class CruiseLayout(Widget):
       callback=lambda: self._set_current_panel(PanelType.SLA)
     )
 
+    self._gap_items = [
+      button_item_sp(rivian_gap.TITLES[key], lambda k=key: rivian_gap.label(k), description=rivian_gap.HELP[key],
+                     callback=lambda k=key: rivian_gap.cycle(k), enabled=ui_state.is_offroad)
+      for key in rivian_gap.TITLES
+    ]
     items = [
+      *self._gap_items,
       self.icbm_toggle,
       self.scc_v_toggle,
       self.scc_m_toggle,
@@ -114,6 +120,8 @@ class CruiseLayout(Widget):
   def _update_state(self):
     super()._update_state()
 
+    for item in self._gap_items:
+      item.set_visible(rivian_camera.is_rivian())
     self.scc_v_toggle.set_visible(not rivian_camera.is_rivian())
     self.scc_m_toggle.set_visible(not rivian_camera.is_rivian())
     if ui_state.CP is not None and ui_state.CP_SP is not None:

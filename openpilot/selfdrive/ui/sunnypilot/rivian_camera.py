@@ -1,14 +1,15 @@
 import raylib_nb as rl
 
 from openpilot.common.constants import CV
+from openpilot.selfdrive.controls.lib.rivian_gap import SPEED_CHOICES
 from openpilot.selfdrive.controls.lib.rivian_speed import camera_mode, camera_offset
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 
 MODES = {0: "off", 1: "information", 3: "assist"}
-OFFSETS = {None: "profile", **{n: f"{n}%" for n in (0, 5, 8, 10, 15, 20, 25, 30)}}
+OFFSETS = {None: "profile", **{n: f"{n}%" for n in SPEED_CHOICES}}
 MODE_HELP = "Show camera signs. Assist also caps openpilot cruise at the sign plus offset. Held signs may be outdated."
-OFFSET_HELP = "Profile uses Aggressive +15%, Standard +8%, Relaxed +0%. A percentage applies to all profiles."
+OFFSET_HELP = "Profile uses each driving profile’s speed setting. A percentage applies to all profiles."
 
 
 def is_rivian():

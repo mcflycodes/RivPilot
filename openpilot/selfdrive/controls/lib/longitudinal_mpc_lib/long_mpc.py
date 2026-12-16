@@ -217,6 +217,7 @@ def gen_long_ocp():
 class LongitudinalMpc:
   def __init__(self, dt=DT_MDL):
     self.dt = dt
+    self.gap = None
     self.solver = AcadosOcpSolverCython(MODEL_NAME, ACADOS_SOLVER_TYPE, N)
     self.reset()
     self.source = LongitudinalPlanSource.cruise
@@ -346,6 +347,16 @@ class LongitudinalMpc:
     self.source = MPC_SOURCES[np.argmin(x_obstacles[0])]
 
     self.yref[:,:] = 0.0
+    if self.gap is not None and (self.gap.time_delta or self.gap.active_reduction):
+      # Shift only the normalized comfort residual. The obstacle and time parameter also
+      # feed the danger constraint, so leave both untouched. Estimate stage speeds from
+      # the previous solution, using current speed on initialization or a large reset.
+      speed = np.maximum(self.v_solution, 0.)
+      if not np.isfinite(self.v_solution).all() or abs(speed[0] - self.x0[1]) > 2.:
+        speed = np.full_like(speed, self.x0[1])
+      reference = self.gap.reference(speed)
+      if np.isfinite(reference).all():
+        self.yref[:,0] = reference
     for i in range(N):
       self.solver.set(i, "yref", self.yref[i])
     self.solver.set(N, "yref", self.yref[N][:COST_E_DIM])

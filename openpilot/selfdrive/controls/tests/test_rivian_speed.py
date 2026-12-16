@@ -287,6 +287,14 @@ class TestRivianSpeed(OpenpilotTestCase):
     for profile, pct in (("aggressive", 15), ("standard", 8), ("relaxed", 0), ("unknown", 0)):
       expected = 50 * CV.MPH_TO_MS * (1 + pct / 100)
       self.assertAlmostEqual(self.speed.cap(40., profile), expected)
+    self.params.update(RivPilotSpeedRelaxed=30, RivPilotSpeedStandard=5, RivPilotSpeedAggressive=31)
+    speed = self.create()
+    speed.camera.limit = 20.
+    state = messaging.new_message("selfdriveState").selfdriveState
+    for profile, pct in (("aggressive", 15), ("standard", 5), ("relaxed", 30)):
+      state.personality = profile
+      self.assertAlmostEqual(speed.cap(40., state.personality), 20 * (1 + pct / 100))
+      self.assertEqual(speed.cap(19., profile), 19.)
     self.params.update(RivPilotPersonalitySpeedOffset=False, SpeedLimitValueOffset=12)
     speed = self.create()
     speed.camera = self.camera
@@ -343,6 +351,8 @@ class TestRivianSpeed(OpenpilotTestCase):
     from openpilot.common.params import Params
     from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
     params = Params()
+    for key in ("RivPilotFollowRelaxed", "RivPilotFollowStandard", "RivPilotFollowAggressive"):
+      params.put(key, 0, block=True)
     for key in ("SmartCruiseControlVision", "SmartCruiseControlMap"):
       params.put_bool(key, True, block=True)
     params.put("SpeedLimitMode", 3, block=True)

@@ -92,7 +92,8 @@ class TestRivPilotMigration(OpenpilotTestCase):
   def test_owner_and_second_boot(self):
     from openpilot.selfdrive.controls.lib.rivian_speed import camera_mode, camera_offset
     self.seed(SpeedLimitMode=3, SpeedLimitOffsetType=2, SpeedLimitValueOffset=12, RivPilotPersonalitySpeedOffset=0,
-              SunnylinkEnabled=1, RivianEnhancedMads=1, RivianForceTorqueSteerReq=1, Mads=0, SPStopDistance=3,
+              SunnylinkEnabled=1, RivianEnhancedMads=1, RivianForceTorqueSteerReq=1, Mads=0,
+              SPStopDistance=50, SPFollowingTimeOffset=-10, SPStopDistancePersonality=1,
               LaneCenteringEnabled=1, SmartCruiseControlMap=1, SmartCruiseControlVision=1, SpeedLimitPolicy=3)
     self.boot()
     assert camera_mode(self.params) == 3 and camera_offset(self.params) == 12
@@ -101,7 +102,9 @@ class TestRivPilotMigration(OpenpilotTestCase):
     assert self.params.get("SpeedLimitPolicy") == 0
     assert self.backup.stat().st_mode & 0o777 == 0o600
     saved = self.backup.read_bytes()
-    for key in ("RivianEnhancedMads", "RivianForceTorqueSteerReq", "SPStopDistance", "LaneCenteringEnabled"):
+    assert self.params.get("SPStopDistance") == 50
+    assert self.params.get("RivPilotFollowStandard", return_default=True) == -5
+    for key in ("RivianEnhancedMads", "RivianForceTorqueSteerReq", "LaneCenteringEnabled", "SPFollowingTimeOffset", "SPStopDistancePersonality"):
       assert not (self.active / key).exists()
       assert key in json.loads(saved)
     assert "CarPlatformBundle" not in json.loads(saved)
