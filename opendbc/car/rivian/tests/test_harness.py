@@ -39,7 +39,7 @@ class TestHarnessDetection(unittest.TestCase):
             self.assertTrue(truck.sent)
             if angle:
               truck.step(lat_active=True, long_active=True, torque=1, accel=1)
-              self.assertIn((0x110, 0), truck.sent_addrs())
+              self.assertTrue((0x110, 0) in truck.sent_addrs())
 
   def test_malformed_markers_stay_passive(self):
     for addr in (0x1310, 0x131a):
