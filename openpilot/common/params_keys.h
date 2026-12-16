@@ -288,6 +288,9 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
 
     // Speed Limit
     {"SpeedLimitMode", {PERSISTENT | BACKUP, INT, "1"}},
+    {"SPFollowingTimeOffset", {PERSISTENT | BACKUP, INT, "0"}},  // percent
+    {"SPStopDistance", {PERSISTENT | BACKUP, INT, "60"}},  // decimetres
+    {"SPStopDistancePersonality", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"RivPilotPersonalitySpeedOffset", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"SpeedLimitOffsetType", {PERSISTENT | BACKUP, INT, "0"}},
     {"SpeedLimitPolicy", {PERSISTENT | BACKUP, INT, "3"}},

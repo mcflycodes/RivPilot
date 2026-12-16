@@ -77,3 +77,20 @@ class TestRivianSettings(OpenpilotTestCase):
         rl.reset_mock()
         camera.draw_camera_limit(rect, None)
         self.assertEqual([call.args[1] for call in rl.draw_text_ex.call_args_list], expected)
+
+
+class TestGapSettings(OpenpilotTestCase):
+  def test_gap_buttons(self):
+    from openpilot.selfdrive.ui.sunnypilot import rivian_gap as gap
+    state = SimpleNamespace(params=Params(), CP=SimpleNamespace(brand="rivian"), is_offroad=lambda: False)
+    with patch.object(camera, "ui_state", state), patch.object(gap, "ui_state", state):
+      for key, choices in gap.CHOICES.items():
+        gap.cycle(key)
+        assert state.params.get(key) is None
+        state.is_offroad = lambda: True
+        seen = set()
+        for _ in choices:
+          gap.cycle(key)
+          seen.add(state.params.get(key))
+        assert seen == set(choices)
+        state.is_offroad = lambda: False
