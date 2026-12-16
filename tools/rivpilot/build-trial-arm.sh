@@ -47,7 +47,8 @@ if [[ ${1:-} == in-container ]]; then
   GIT_DIR=/panda-git GIT_WORK_TREE=/data/openpilot/panda scons -j"$(nproc)" --minimal
   grep -aq '/dev/ion' openpilot/system/camerad/camerad
 
-  DEV=MOCK+QCOM HCQ_RUNTIME_DEV=$HOST_CPU python3 tools/rivpilot/check-qcom-models.py "/data/manager/$MANAGER_FILE"
+  # tinygrad's examples package first: another submodule also has a top-level examples package
+  PYTHONPATH="/data/openpilot/tinygrad_repo:$PYTHONPATH" DEV=MOCK+QCOM HCQ_RUNTIME_DEV=$HOST_CPU python3 tools/rivpilot/check-qcom-models.py "/data/manager/$MANAGER_FILE"
 
   # sunnypilot's strip, keeping the parked-acceptance fixtures and the verification report.
   find . -type f \( -name '*.a' -o -name '*.o' -o -name '*.os' -o -name '*.pyc' -o -name 'moc_*' -o -name '*.elf' \) -delete
