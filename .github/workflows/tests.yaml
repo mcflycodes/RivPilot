@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - master
+      - sp-1.0
   pull_request:
   workflow_dispatch:
   workflow_call:

@@ -1,0 +1,108 @@
+name: rivpilot
+
+# RivPilot's own checks on the sp-1.0 line, next to sunnypilot's tests.yaml (which runs unchanged and,
+# outside commaai/openpilot, already uses GitHub's standard hosted runners). Standard hosted runners
+# only: never larger or self-hosted. tools/rivpilot/check_workflows.py keeps every inherited workflow
+# that publishes, uses upstream secrets or runs on a schedule from running in this repository.
+
+on:
+  push:
+    branches:
+      - sp-1.0
+  pull_request:
+    branches:
+      - sp-1.0
+  workflow_dispatch:
+
+concurrency:
+  group: rivpilot-${{ github.head_ref || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CI: 1
+  PYTHONPATH: ${{ github.workspace }}
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: lfs.fetchexclude
+  GIT_CONFIG_VALUE_0: openpilot/selfdrive/modeld/models/big_driving_tinygrad.pkl
+
+jobs:
+  checks:
+    name: workflows and lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v7
+    - run: ./tools/op.sh setup
+    - name: Inherited workflows cannot run here
+      run: |
+        source .venv/bin/activate
+        python tools/rivpilot/check_workflows.py
+    - name: Lint and type check RivPilot tools
+      run: |
+        source .venv/bin/activate
+        ruff check tools/rivpilot
+        ty check tools/rivpilot
+    - name: RivPilot tool tests
+      run: |
+        source .venv/bin/activate
+        python tools/test_runner.py tools/rivpilot
+
+  opendbc:
+    name: opendbc ./test.sh
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: true
+    # lint, MISRA and every opendbc unit test, the Rivian car tests among them
+    - run: ./test.sh
+      working-directory: opendbc_repo
+
+  safety:
+    name: opendbc safety
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: true
+    # every safety mode under UBSan, then again for 100% line and branch coverage
+    - run: ./opendbc/safety/tests/test.sh
+      working-directory: opendbc_repo
+
+  mutation:
+    name: opendbc safety mutation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: true
+    - name: Run mutation tests
+      working-directory: opendbc_repo
+      run: |
+        source setup.sh
+        python opendbc/safety/tests/mutation.py
+
+  rivian:
+    name: rivian
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v7
+    - run: ./tools/op.sh setup
+    - name: Build openpilot
+      run: tools/op.sh build
+    - name: Rivian car port, safety, MADS and speed limit
+      run: |
+        source .venv/bin/activate
+        python tools/test_runner.py -v \
+          opendbc_repo/opendbc/car/rivian/tests/test_rivian.py \
+          opendbc_repo/opendbc/safety/tests/test_rivian.py \
+          opendbc_repo/opendbc/sunnypilot/car/tests/test_has_bsm.py \
+          openpilot/sunnypilot/mads/tests/test_mads_steering_mode.py \
+          openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/tests/test_speed_limit_assist.py

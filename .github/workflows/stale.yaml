@@ -11,6 +11,7 @@ env:
 
 jobs:
   stale:
+    if: github.repository == 'sunnypilot/sunnypilot'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/stale@v10
@@ -32,6 +33,7 @@ jobs:
 
   # same as above, but give draft PRs more time
   stale_drafts:
+    if: github.repository == 'sunnypilot/sunnypilot'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/stale@v10
