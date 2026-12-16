@@ -119,13 +119,20 @@ def staging_tree(workdir: Path) -> dict[str, str]:
   return tree
 
 
-def compare_models(model_dir: Path, staging: dict[str, str], indexes: dict[str, dict]) -> dict:
+def staging_blob(workdir: Path, blob: str) -> bytes:
+  """One blob of the blob-less staging fetch; git fetches it from sunnypilot on demand."""
+  return subprocess.run(['git', '-C', str(workdir), 'cat-file', 'blob', blob], check=True, capture_output=True).stdout
+
+
+def compare_models(model_dir: Path, staging: dict[str, str], indexes: dict[str, dict], workdir: Path | None = None) -> dict:
   files = {}
   for name, expected in STAGING_BLOBS.items():
     if staging.get(f'{MODELS}/{name}') != expected:
       raise ValueError(f'{name}: the staging tree does not hold the pinned blob')
     record = {'sha256': sha256(model_dir / name), 'blob': blob_id(model_dir / name), 'staging_blob': expected}
     record['staging_identical'] = record['blob'] == expected
+    if not record['staging_identical'] and workdir is not None:
+      record['staging_difference'] = first_difference(staging_blob(workdir, expected), (model_dir / name).read_bytes())
     if name in HF_DEFAULTS:
       default = HF_DEFAULTS[name]
       artifact = published_bundle(indexes[name], default)['models'][0]['artifact']['download_uri']

@@ -27,3 +27,13 @@ jobs:
         if-no-files-found: error
         compression-level: 0
         retention-days: 14
+    - name: Keep the checks' reports when the build fails
+      if: failure()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: rivpilot-1.0-arm-trial-reports-${{ github.run_id }}-${{ github.run_attempt }}
+        path: |
+          ${{ runner.temp }}/rivpilot-trial/output/*.json
+          ${{ runner.temp }}/rivpilot-trial/data/openpilot/qcom-model-verification.json
+        if-no-files-found: ignore
+        retention-days: 14

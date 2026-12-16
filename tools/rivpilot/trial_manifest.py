@@ -202,7 +202,7 @@ def create(root, receipt, comparison):
 
   staging = staging_tree(comparison / 'staging-git')
   indexes = {name: json.loads(urllib.request.urlopen(default.index, timeout=60).read()) for name, default in HF_DEFAULTS.items()}
-  published = compare_models(root / MODELS, staging, indexes)
+  published = compare_models(root / MODELS, staging, indexes, comparison / 'staging-git')
   write_json(comparison / 'published-models.json', published)
   write_json(comparison / 'published-tree.json', compare_tree(root, staging))
   if not published['identical']:
