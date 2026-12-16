@@ -9,7 +9,7 @@ from openpilot.common.swaglog import cloudlog
 
 HOLD = 2.0
 TIMEOUT = 2.0
-LARGE_DROP = 15 * CV.MPH_TO_MS
+LARGE_DROP = 30 * CV.MPH_TO_MS
 CONFIRM_DISTANCE = 3000.0
 
 

@@ -1,3 +1,4 @@
+import math
 import random
 import unittest
 from types import SimpleNamespace
@@ -7,7 +8,7 @@ from opendbc.can.packer import CANPacker
 from openpilot.cereal import messaging
 from openpilot.common.constants import CV
 from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
-from openpilot.selfdrive.controls.lib.rivian_speed import CameraLimit, RivianSpeed
+from openpilot.selfdrive.controls.lib.rivian_speed import CameraLimit, LARGE_DROP, RivianSpeed
 
 
 class TestRivianSpeed(unittest.TestCase):
@@ -63,16 +64,25 @@ class TestRivianSpeed(unittest.TestCase):
         self.assertAlmostEqual(self.camera.limit, raw * (CV.MPH_TO_MS if units else CV.KPH_TO_MS))
 
   def test_large_drop(self):
-    self.feed(65)
+    self.feed(80)
     self.feed(50, 100)
     self.feed(0, 10)
     self.feed(50)
-    self.assertAlmostEqual(self.camera.limit, 65 * CV.MPH_TO_MS)
+    self.assertAlmostEqual(self.camera.limit, 80 * CV.MPH_TO_MS)
     self.feed(0)
     self.feed(50)
     self.assertAlmostEqual(self.camera.limit, 50 * CV.MPH_TO_MS)
-    self.feed(40)
-    self.assertAlmostEqual(self.camera.limit, 40 * CV.MPH_TO_MS)
+    self.feed(21)
+    self.assertAlmostEqual(self.camera.limit, 21 * CV.MPH_TO_MS)
+
+  def test_metric_drop_boundary(self):
+    threshold = math.ceil(LARGE_DROP * CV.MS_TO_KPH)
+    self.assertEqual(threshold, 49)
+    self.feed(130, units=0)
+    self.feed(130 - threshold, units=0)
+    self.assertAlmostEqual(self.camera.limit, 130 * CV.KPH_TO_MS)
+    self.feed(131 - threshold, units=0)
+    self.assertAlmostEqual(self.camera.limit, (131 - threshold) * CV.KPH_TO_MS)
 
   def test_transport_keeps_confirmation_without_separating(self):
     self.feed(65)
@@ -141,9 +151,9 @@ class TestRivianSpeed(unittest.TestCase):
 
   def test_distance(self):
     self.feed(65)
-    self.feed(45)
+    self.feed(35)
     self.feed(0, 800, ego=40.)
-    self.feed(45)
+    self.feed(35)
     self.assertAlmostEqual(self.camera.limit, 65 * CV.MPH_TO_MS)
 
   def test_faults_never_raise(self):
