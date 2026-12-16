@@ -9,8 +9,11 @@ Only the standalone word changes. A domain, URL, path or identifier (community.s
 left alone, and the text this module sees is UI copy only: params, file paths, network requests and user-entered
 text never pass through it. Text that is truthfully about sunnypilot itself, its sunnylink service, servers,
 sponsor program and terms, stays as written (KEEP, REWORD).
+
+Alerts (onroad selfdriveState texts and offroad alerts, both layouts) also call the installed product "openpilot":
+alert_text() shows that as RivPilot too, at display time only. Event data, logs and messages are unchanged.
 """
-from functools import cache
+from functools import cache, lru_cache
 import json
 import os
 import re
@@ -22,6 +25,10 @@ BUILD_METADATA = "build.json"
 COMMA_VERSION_HEADER = os.path.join("openpilot", "common", "version.h")
 
 _WORD = re.compile(r"(?<![A-Za-z0-9_./@:-])sunnypilot(?![A-Za-z0-9_]|[./][A-Za-z0-9])", re.IGNORECASE)
+_ALERT_WORD = re.compile(r"(?<![A-Za-z0-9_./@:-])(?:sunnypilot|openpilot)(?![A-Za-z0-9_]|[./][A-Za-z0-9])", re.IGNORECASE)
+# a URL is never changed, query string included
+_URL = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*://|www\.)\S+")
+_LABEL = re.compile(PRODUCT + r" [0-9]+(?:\.[0-9]+)* · (?:Build [1-9][0-9]{0,3}|trial build)")
 
 # Source strings shown exactly as written, in every language: they describe sunnypilot's own service and sponsor program.
 KEEP = frozenset({
@@ -43,20 +50,60 @@ REWORD = {
   "You must accept the Terms of Service in order to use sunnypilot.":
     "You must accept sunnypilot's Terms of Service in order to use RivPilot.",
 }
+# The same strings in the languages that translate them, keyed by the translation as written in the .po file. A
+# translation missing here (a new one from a sunnypilot merge) shows the English text above until it is added.
+REWORD_TRANSLATED = {
+  "Vous devez accepter les conditions d'utilisation pour utiliser sunnypilot. Consultez les dernières conditions sur " +  # codespell:ignore sur
+  "https://sunnypilot.ai/terms avant de continuer.":
+    "Vous devez accepter les conditions d'utilisation de sunnypilot pour utiliser RivPilot. Consultez les dernières " +
+    "conditions sur https://sunnypilot.ai/terms avant de continuer.",  # codespell:ignore sur
+  "Vous devez accepter les conditions d'utilisation pour utiliser sunnypilot.":
+    "Vous devez accepter les conditions d'utilisation de sunnypilot pour utiliser RivPilot.",
+}
+
+# Alert texts where "openpilot" or "sunnypilot" truly means that project, not the installed product: shown as written.
+ALERT_KEEP: frozenset[str] = frozenset()
 
 
 def _replace(match: re.Match) -> str:
   return PRODUCT.upper() if match.group().isupper() else PRODUCT
 
 
-def display_name(text: str, source: str | None = None) -> str:
-  """Show the product name sunnypilot as RivPilot in UI text. source is the untranslated string, if text is a translation."""
-  key = text if source is None else source
+def _rename(word: re.Pattern, text: str) -> str:
+  """Replace the product word everywhere but inside URLs."""
+  out, last = [], 0
+  for url in _URL.finditer(text):
+    out += [word.sub(_replace, text[last:url.start()]), url.group()]
+    last = url.end()
+  out.append(word.sub(_replace, text[last:]))
+  return "".join(out)
+
+
+def display_name(text, source=None):
+  """Show the product name sunnypilot as RivPilot in UI text. source is the untranslated string, if text is a translation.
+  Anything that is not a string is returned unchanged."""
+  if not isinstance(text, str):
+    return text
+  key = text if source is None or not isinstance(source, str) else source
   if key in KEEP:
     return text
   if key in REWORD:
-    return REWORD[key] if text == key else text
-  return _WORD.sub(_replace, text) if "unnypilot" in text or "UNNYPILOT" in text else text
+    return REWORD[key] if text == key else REWORD_TRANSLATED.get(text, REWORD[key])
+  return _rename(_WORD, text) if "unnypilot" in text or "UNNYPILOT" in text else text
+
+
+@lru_cache(maxsize=256)
+def _alert_text(text: str) -> str:
+  if text in ALERT_KEEP:
+    return text
+  text = display_name(text)
+  return _rename(_ALERT_WORD, text) if "pilot" in text.lower() else text
+
+
+def alert_text(text):
+  """An alert's text as shown: the installed product is RivPilot, whether the text says sunnypilot or openpilot.
+  Memoized, so the onroad screen pays for it once per distinct alert, not per frame."""
+  return _alert_text(text) if isinstance(text, str) else text
 
 
 @cache
@@ -77,9 +124,22 @@ def build_info(path: str = BASEDIR) -> dict:
   try:
     with open(os.path.join(path, BUILD_METADATA)) as f:
       info = json.load(f).get("rivpilot", {})
-  except (OSError, ValueError, AttributeError):
+  except (OSError, ValueError, AttributeError, RecursionError):
     return {}
-  return info if isinstance(info, dict) else {}
+  return info if valid_info(info) else {}
+
+
+def valid_info(info) -> bool:
+  """The block trial_manifest.py writes: a label in the exact '<openpilot version> · Build N' or trial form, matching its
+  own version and number."""
+  if not isinstance(info, dict):
+    return False
+  comma, number, label = info.get("openpilot_version"), info.get("build_number"), info.get("label")
+  if not isinstance(comma, str) or not isinstance(label, str) or not _LABEL.fullmatch(label):
+    return False
+  if number is not None and (type(number) is not int or not 1 <= number <= 9999):
+    return False
+  return label == format_label(comma, number)
 
 
 def version_label(version: str | None = None, path: str = BASEDIR) -> str:

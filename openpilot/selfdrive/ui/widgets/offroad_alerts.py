@@ -7,7 +7,7 @@ from openpilot.common.params import Params
 from openpilot.common.hardware import HARDWARE
 from openpilot.system.ui.lib.application import gui_app, FontWeight, FONT_SCALE
 from openpilot.system.ui.lib.multilang import tr
-from openpilot.system.ui.lib.rivpilot_brand import display_name
+from openpilot.system.ui.lib.rivpilot_brand import alert_text
 from openpilot.system.ui.lib.scroll_panel import GuiScrollPanel
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.lib.wrap_text import wrap_text
@@ -219,7 +219,7 @@ class OffroadAlert(AbstractAlert):
       alert_json = self.params.get(alert_data.key)
 
       if alert_json:
-        text = display_name(alert_json.get("text", "")).replace("%1", alert_json.get("extra", ""))
+        text = alert_text(alert_json.get("text", "")).replace("%1", alert_json.get("extra", ""))
 
       alert_data.text = text
       alert_data.visible = bool(text)

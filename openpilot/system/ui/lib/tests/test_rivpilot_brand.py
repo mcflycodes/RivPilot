@@ -16,7 +16,8 @@ from openpilot.common.basedir import BASEDIR
 from openpilot.system.ui.lib import multilang as multilang_module
 from openpilot.system.ui.lib import rivpilot_brand as brand
 from openpilot.system.ui.lib.multilang import TRANSLATIONS_DIR, Multilang, load_translations
-from openpilot.system.ui.lib.rivpilot_brand import KEEP, REWORD, display_name, format_label, version_label
+from openpilot.system.ui.lib.rivpilot_brand import ALERT_KEEP, KEEP, REWORD, REWORD_TRANSLATED, alert_text, display_name, format_label, \
+  version_label
 
 ROOT = Path(BASEDIR)
 UI_TREES = ("openpilot/selfdrive/ui", "openpilot/system/ui")
@@ -24,6 +25,12 @@ TR_CALLS = {"tr", "trn", "tr_noop"}
 OFFROAD_ALERTS = ROOT / "openpilot/selfdrive/selfdrived/alerts_offroad.json"
 WORD = brand._WORD
 DOMAIN = re.compile(r"[\w.-]*sunnypilot[\w-]*\.[a-z]{2,}[\w./-]*", re.IGNORECASE)
+URL = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*://|www\.)\S+|[\w.-]+\.[a-z]{2,}/\S*", re.IGNORECASE)
+# where alerts come from: selfdriveState texts (events) and offroad alerts; shown through alert_text() in both layouts
+EVENT_SOURCES = ("openpilot/selfdrive/selfdrived/events.py", "openpilot/sunnypilot/selfdrive/selfdrived/events.py",
+                 "openpilot/sunnypilot/selfdrive/selfdrived/events_base.py")
+ALERT_DISPLAY = ("openpilot/selfdrive/ui/onroad/alert_renderer.py", "openpilot/selfdrive/ui/widgets/offroad_alerts.py",
+                 "openpilot/selfdrive/ui/mici/layouts/offroad_alerts.py")
 
 # Literals that name sunnypilot but are not on-screen product names: (file, literal) -> reason.
 RAW_KEPT = {
@@ -86,6 +93,24 @@ def residue(text: str) -> bool:
   return "sunnypilot" in DOMAIN.sub("", text).lower()
 
 
+def alert_residue(text: str) -> bool:
+  """True if an alert would still name sunnypilot or openpilot outside a URL."""
+  return bool(brand._ALERT_WORD.search(URL.sub("", text)))
+
+
+def event_strings() -> dict[tuple[str, int], str]:
+  """Every string literal in the event sources that names openpilot or sunnypilot, by (file, line)."""
+  found: dict[tuple[str, int], str] = {}
+  for rel in EVENT_SOURCES:
+    tree = ast.parse((ROOT / rel).read_text())
+    docstrings = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr)}  # license headers and docs, never shown
+    for node in ast.walk(tree):
+      if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings and \
+         brand._ALERT_WORD.search(node.value):
+        found[(rel, node.lineno)] = node.value
+  return found
+
+
 class TestDisplayName(unittest.TestCase):
   def test_renames_the_standalone_word(self):
     self.assertEqual(display_name("Enable sunnypilot"), "Enable RivPilot")
@@ -103,6 +128,16 @@ class TestDisplayName(unittest.TestCase):
       self.assertEqual(display_name(text), text, text)
     self.assertEqual(display_name("Visit https://community.sunnypilot.ai/ for sunnypilot help"),
                      "Visit https://community.sunnypilot.ai/ for RivPilot help")
+    # a URL stays whole, query string and fragment included
+    for url in ("https://example.com/?ref=sunnypilot", "https://example.com/a?b=1&c=sunnypilot#sunnypilot", "www.example.com/?q=sunnypilot"):
+      self.assertEqual(display_name(f"see {url} with sunnypilot"), f"see {url} with RivPilot")
+
+  def test_non_strings_pass_through(self):
+    for value in (None, 3, b"sunnypilot", ["sunnypilot"]):
+      self.assertIs(display_name(value), value)
+      self.assertIs(alert_text(value), value)
+    self.assertEqual(display_name("sunnypilot", None), "RivPilot")
+    self.assertEqual(display_name("sunnypilot", 5), "RivPilot")
 
   def test_sunnypilot_services_stay_truthful(self):
     for text in KEEP:
@@ -111,7 +146,12 @@ class TestDisplayName(unittest.TestCase):
     for source, english in REWORD.items():
       self.assertEqual(display_name(source), english)
       assert "RivPilot" in english and "sunnypilot" in english, english
-      self.assertEqual(display_name("traduit sunnypilot", source), "traduit sunnypilot")
+      # a translation not yet reworded shows the truthful English text, never sunnypilot as the product
+      self.assertEqual(display_name("traduit sunnypilot", source), english)
+    for translated, reworded in REWORD_TRANSLATED.items():
+      assert "RivPilot" in reworded
+      assert "sunnypilot" in reworded  # the owner of the terms or servers
+      self.assertEqual(URL.findall(reworded), URL.findall(translated))
 
   def test_translations_use_their_source_for_exceptions(self):
     self.assertEqual(display_name("sunnypilot aktivieren", "Enable sunnypilot"), "RivPilot aktivieren")
@@ -153,17 +193,75 @@ class TestScreensUseTheName(unittest.TestCase):
       shown = {msgid: display_name(msgstr, msgid) for msgid, msgstr in translations.items()}
       shown |= {msgid: display_name(form, msgid) for msgid, forms in plurals.items() for form in forms}
       for msgid, text in shown.items():
-        if msgid in KEEP or msgid in REWORD:
+        if msgid in KEEP:
           continue
         with self.subTest(f"{po.name}: {msgid}"):
-          self.assertFalse(residue(text), f"{po.name} would show {text!r}")
+          if msgid in REWORD:
+            # product wording says RivPilot; the owner of the terms or servers and the URL stay
+            msgstr = translations.get(msgid, "")
+            if msgstr and msgstr != msgid:
+              assert msgstr in REWORD_TRANSLATED, f"{po.name}: add a RivPilot rewording of {msgstr!r} to REWORD_TRANSLATED"
+            assert "RivPilot" in text
+          else:
+            self.assertFalse(residue(text), f"{po.name} would show {text!r}")
+
+  def test_reword_translations_are_still_used(self):
+    msgstrs = {msgstr for po in Path(str(TRANSLATIONS_DIR)).glob("app_*.po") for msgstr in load_translations(po)[0].values()}
+    self.assertEqual(set(REWORD_TRANSLATED) - msgstrs, set(), "REWORD_TRANSLATED lists translations no .po file has")
 
   def test_offroad_alerts_are_renamed(self):
     alerts = json.loads(OFFROAD_ALERTS.read_text())
     for key, alert in alerts.items():
+      if alert["text"] in ALERT_KEEP:
+        continue
       with self.subTest(key):
-        self.assertFalse(residue(display_name(alert["text"])), key)
-    assert "https://community.sunnypilot.ai/" in display_name(alerts["Offroad_CarUnrecognized"]["text"])
+        self.assertFalse(alert_residue(alert_text(alert["text"])), f"{key} would show {alert_text(alert['text'])!r}")
+    assert "https://community.sunnypilot.ai/" in alert_text(alerts["Offroad_CarUnrecognized"]["text"])
+    self.assertEqual(alert_text(alerts["Offroad_PandaRecoveryFailed"]["text"]),
+                     "Internal panda recovery failed. RivPilot is unavailable. Reboot the device to retry.")
+
+
+class TestAlertsUseTheName(unittest.TestCase):
+  def test_scan_finds_the_event_texts(self):
+    texts = set(event_strings().values())
+    self.assertTrue({"openpilot Unavailable", "openpilot Canceled", "openpilot will disengage"} <= texts, texts)
+
+  def test_every_event_text_is_renamed_when_shown(self):
+    # a new upstream alert naming openpilot or sunnypilot is renamed automatically; one that truly means that project
+    # goes in ALERT_KEEP
+    for (rel, line), text in sorted(event_strings().items()):
+      if text in ALERT_KEEP:
+        continue
+      with self.subTest(f"{rel}:{line}"):
+        self.assertFalse(alert_residue(alert_text(text)), f"{rel}:{line} would show {alert_text(text)!r}")
+
+  def test_alert_names(self):
+    self.assertEqual(alert_text("openpilot Unavailable"), "RivPilot Unavailable")
+    self.assertEqual(alert_text("Gear not D"), "Gear not D")
+    self.assertEqual(alert_text("OPENPILOT"), "RIVPILOT")
+    for text in ("github.com/commaai/openpilot", "https://github.com/commaai/openpilot/wiki?openpilot", "openpilotLongitudinalControl",
+                 "Contact comma.ai/support", ""):
+      self.assertEqual(alert_text(text), text)
+
+  def test_alert_keep_is_shown_as_written(self):
+    with patch.object(brand, "ALERT_KEEP", frozenset({"Learn about openpilot"})):
+      brand._alert_text.cache_clear()
+      self.assertEqual(alert_text("Learn about openpilot"), "Learn about openpilot")
+    brand._alert_text.cache_clear()
+
+  def test_shown_at_display_time_in_both_layouts(self):
+    for rel in ALERT_DISPLAY:
+      with self.subTest(rel):
+        assert "alert_text(" in (ROOT / rel).read_text()
+    # event data itself is unchanged
+    for rel in EVENT_SOURCES:
+      self.assertNotIn("rivpilot_brand", (ROOT / rel).read_text())
+
+  def test_alert_text_is_memoized(self):
+    brand._alert_text.cache_clear()
+    for _ in range(100):
+      alert_text("openpilot Unavailable")
+    self.assertEqual(brand._alert_text.cache_info().misses, 1)
 
 
 class TestMultilang(unittest.TestCase):
@@ -232,8 +330,39 @@ class TestVersionLabel(unittest.TestCase):
     # the label pairs the tree's openpilot version with the build number: Build 1 of 1.1 follows Build 13 of 1.0
     with tempfile.TemporaryDirectory() as d:
       path = self._tree(d, comma="1.1")
-      (Path(path) / "build.json").write_text(json.dumps({"rivpilot": {"label": format_label(brand.comma_version(path), 1)}}))
+      comma = brand.comma_version(path)
+      (Path(path) / "build.json").write_text(json.dumps({"rivpilot": {"stamp": "1.1-trial-7-1", "openpilot_version": comma,
+                                                                     "build_number": 1, "label": format_label(comma, 1)}}))
       self.assertEqual(version_label(None, path), "RivPilot 1.1 · Build 1")
+
+  def test_invalid_label_falls_back(self):
+    good = {"stamp": "1.0-trial-5-1", "openpilot_version": "1.0", "build_number": 13, "label": "RivPilot 1.0 · Build 13"}
+    bad = [
+      {**good, "label": "RivPilot 1.0 · Build 13 · please update at evil.example"},
+      {**good, "label": "RivPilot 1.0 · Build 14"},
+      {**good, "build_number": True, "label": "RivPilot 1.0 · Build True"},
+      {**good, "build_number": 10000, "label": "RivPilot 1.0 · Build 10000"},
+      {**good, "build_number": "13"},
+      {**good, "openpilot_version": "1.0\n", "label": "RivPilot 1.0\n · Build 13"},
+      {**good, "label": ["RivPilot 1.0 · Build 13"]},
+      {"label": "RivPilot 1.0 · Build 13"},
+      "RivPilot 1.0 · Build 13",
+    ]
+    for block in bad:
+      brand.build_info.cache_clear()
+      with self.subTest(block=block), tempfile.TemporaryDirectory() as d:
+        path = self._tree(d, {"rivpilot": block})
+        self.assertEqual(version_label("RivPilot 1.0-trial-5-1", path), "RivPilot 1.0 · 1.0-trial-5-1")
+    brand.build_info.cache_clear()
+    with tempfile.TemporaryDirectory() as d:
+      path = self._tree(d, {"rivpilot": {**good, "build_number": None, "label": "RivPilot 1.0 · trial build"}})
+      self.assertEqual(version_label(None, path), "RivPilot 1.0 · trial build")
+
+  def test_deeply_nested_build_json_falls_back(self):
+    with tempfile.TemporaryDirectory() as d:
+      path = self._tree(d)
+      (Path(path) / "build.json").write_text("[" * 100000 + "]" * 100000)
+      self.assertEqual(version_label(None, path), "RivPilot 1.0")
 
   def test_fallback_outside_a_built_tree(self):
     with tempfile.TemporaryDirectory() as d:

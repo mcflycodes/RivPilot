@@ -23,7 +23,7 @@ from openpilot.system.ui.widgets.label import UnifiedLabel
 from openpilot.system.ui.widgets.scroller import NavScroller
 from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment, TextAlignmentVertical
 from openpilot.system.ui.lib.multilang import tr
-from openpilot.system.ui.lib.rivpilot_brand import display_name
+from openpilot.system.ui.lib.rivpilot_brand import alert_text
 
 REFRESH_INTERVAL = 5.0  # seconds
 
@@ -398,7 +398,7 @@ class MiciOffroadAlerts(NavScroller):
       alert_json = pending_params[alert_data.key]
 
       if alert_json:
-        text = display_name(alert_json.get("text", "")).replace("%1", alert_json.get("extra", ""))
+        text = alert_text(alert_json.get("text", "")).replace("%1", alert_json.get("extra", ""))
 
       if text and not alert_data.visible:
         # Bump newly visible alerts to the top, severity sort keeps it at the top of its category
