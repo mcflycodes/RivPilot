@@ -219,7 +219,7 @@ def _read_snapshot(path: Path) -> dict:
     return data
   except FileNotFoundError:
     return {}
-  except (OSError, TypeError, ValueError, RecursionError):
+  except (TypeError, ValueError, RecursionError):
     path.rename(path.with_suffix(path.suffix + ".corrupt"))
     return {}
 
@@ -302,15 +302,15 @@ def _validate_rivian_models(params):
   from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, _bundle_needs_reset, get_selected_bundle
 
   for source, key in ACTIVE_BUNDLE_KEYS.items():
-    if (source == "chestnut" and not chestnut_present()) or params.get(key) is None:
-      continue
-    bundle = get_selected_bundle(params, source)
     try:
+      if (source == "chestnut" and not chestnut_present()) or params.get(key) is None:
+        continue
+      bundle = get_selected_bundle(params, source)
       if (bundle is not None and bundle.runner == "tinygrad" and bundle.models and
           all(Path(m.artifact.fileName).name == m.artifact.fileName and m.artifact.fileName and
               m.artifact.downloadUri.sha256 for m in bundle.models) and
           not _bundle_needs_reset(bundle, get_cached_bundles(params, source) or None)):
         continue
-    except (OSError, ValueError):
-      pass
+    except Exception:
+      cloudlog.exception(f"Failed to validate {key}, reverting to default")
     params.remove(key)

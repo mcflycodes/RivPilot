@@ -96,6 +96,12 @@ class TestCarParams(OpenpilotTestCase):
     missing, _ = make_car(angle=False, check_safety=False)
     self.assertTrue(missing.CP.passive)
 
+  def test_corrupt_angle_memory(self):
+    for value in ("", "bogus", "A" * 64, "f" * 63, "g" * 64, "cleared "):
+      Params().put("RivianAngleHarnessMemory", value, block=True)
+      truck, _ = make_car(angle=False, check_safety=False)
+      self.assertTrue(truck.CP.passive, value)
+
   def test_owner_reset_and_reconfirmation(self):
     _, card = make_car(angle=True, check_safety=False)
     card.params.put("RivianAngleHarnessMemory", "cleared", block=True)
@@ -113,11 +119,54 @@ class TestCarParams(OpenpilotTestCase):
     card.sm = MagicMock()
     card.sm.all_alive.return_value = False
     card.controls_update(truck.car_state, structs.CarControl(), structs.CarControlSP())
+    card.controls_update(truck.car_state, structs.CarControl(), structs.CarControlSP())
     card.pm.send.assert_called_once()
     channel, data = card.pm.send.call_args.args
     self.assertEqual(channel, "sendcan")
     with log.Event.from_bytes(data) as event:
       self.assertFalse(event.valid or len(event.sendcan))
+
+  def test_stale_controls_revoke_grant(self):
+    from opendbc.safety import ALTERNATIVE_EXPERIENCE as AE
+    truck, card = make_car(angle=True, check_safety=False)
+    truck.CP.alternativeExperience = int(AE.ENABLE_MADS)
+    truck.run(10)
+    truck.engage_acc()
+    grant = truck.CI.CS.harness.grant
+    self.assertTrue(grant.granted)
+    card.initialized_prev = True
+    card.pm = Mock()
+    card.sm = MagicMock()
+    card.sm.all_alive.return_value = False
+    card.controls_update(truck.car_state, structs.CarControl(), structs.CarControlSP())
+    truck.step(lat_active=True, mads_available=True)
+    self.assertTrue(grant.blocked and not grant.granted)
+    self.assertFalse(truck.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+
+  def test_pandad_release_requires_fresh_request(self):
+    from unittest.mock import patch
+    import msgq
+    from opendbc.safety import ALTERNATIVE_EXPERIENCE as AE
+    truck, card = make_car(angle=True, check_safety=False)
+    truck.CP.alternativeExperience = int(AE.ENABLE_MADS)
+    truck.run(10)
+    truck.engage_acc()
+    grant = truck.CI.CS.harness.grant
+    self.assertTrue(grant.granted)
+    sender = msgq.pub_sock("rivianSteeringRelease")
+    assert card.rivian is not None
+    card.rivian.release.receive(non_blocking=True)  # register after the publisher connects
+    sender.send(b"\x01")
+    with patch.object(messaging, "drain_sock_raw", return_value=[]), \
+         patch("openpilot.selfdrive.car.card.can_capnp_to_list", return_value=[(truck.frame * 10000000, truck.bus_frames())]):
+      card.state_update()
+    truck.run(5, lat_active=True, mads_available=True)
+    self.assertTrue(grant.blocked and not grant.granted)
+    self.assertFalse(truck.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+    truck.acc = False
+    truck.step()
+    truck.engage_acc()
+    self.assertTrue(grant.granted and not grant.blocked)
 
   def test_extra_flags_preserve_angle_mads(self):
     from openpilot.sunnypilot.mads.helpers import rivian_angle

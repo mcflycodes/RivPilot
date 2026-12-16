@@ -4,9 +4,11 @@ Only active angle configurations install these hooks.
 """
 import hashlib
 import os
+import re
 import sys
 
 import capnp
+import msgq
 import openpilot.cereal.messaging as messaging
 from opendbc.car import structs
 from opendbc.car.interfaces import CarInterfaceBase
@@ -27,7 +29,12 @@ def check_angle_memory(CP, params: Params, late_marker=False) -> None:
 
   key = "RivianAngleHarnessMemory"
   remembered = params.get(key)
-  if not remembered:
+  # Params returns None for both absent and undecodable/empty strings.
+  if remembered is None and os.path.exists(params.get_param_path(key)):
+    remembered = "unknown"
+  if remembered is not None and not re.fullmatch(r"[0-9a-f]{64}|unknown|cleared", remembered):
+    remembered = "unknown"
+  if remembered is None:
     # Import a previous installation before card overwrites the last route.
     raw = params.get("CarParamsPersistent")
     if raw:
@@ -61,6 +68,7 @@ class RivianHarness:
     self.params = params
     # own subscription, so card's is left as it is
     self.sm = messaging.SubMaster(['vehicleParameters'])
+    self.release = msgq.sub_sock('rivianSteeringRelease', conflate=True)
     self.read_params()
 
     # The harness cuts the stock ACM's steering and status frames and openpilot's replace them, and under

@@ -185,6 +185,7 @@ class Car:
     self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
 
     self.rivian = RivianHarness.create(self.CI, self.params)
+    self.stream_stopped = False
 
     # card is driven by can recv, expected at 100Hz
     self.rk = Ratekeeper(100, print_delay_threshold=None)
@@ -196,6 +197,8 @@ class Car:
     can_list = can_capnp_to_list(can_strs)
 
     # Update carState from CAN
+    if self.rivian is not None and self.rivian.release.receive(non_blocking=True):
+      self.rivian.CS.transport_lost = True
     CS, CS_SP = self.CI.update(can_list)
     if self.CP.brand == "rivian" and not self.late_marker_seen and getattr(self.CI, "unexpected_angle", False):
       check_angle_memory(self.CP, self.params, late_marker=True)
@@ -284,6 +287,7 @@ class Car:
       self.params.put_bool("ControlsReady", True)
 
     if self.sm.all_alive(['carControl']):
+      self.stream_stopped = False
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
       if self.rivian is not None:
@@ -293,7 +297,10 @@ class Car:
 
       self.CC_prev = CC
     elif self.rivian is not None:
-      self.pm.send('sendcan', can_list_to_can_capnp([], msgtype='sendcan', valid=False))
+      self.rivian.CS.transport_lost = True
+      if not self.stream_stopped:
+        self.pm.send("sendcan", can_list_to_can_capnp([], msgtype="sendcan", valid=False))
+        self.stream_stopped = True
 
   def step(self):
     CS, CS_SP, RD = self.state_update()
@@ -331,7 +338,7 @@ class Car:
         self.rk.monitor_time()
     finally:
       e.set()
-      if self.rivian is not None:
+      if self.rivian is not None and not self.stream_stopped:
         # Explicit end of stream. A silent crash is separately bounded by pandad.
         self.pm.send('sendcan', can_list_to_can_capnp([], msgtype='sendcan', valid=False))
       t.join()

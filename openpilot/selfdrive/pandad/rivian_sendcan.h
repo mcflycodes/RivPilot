@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,7 @@ public:
       return;
     }
 
+    if (keepalive.releasing()) return;  // an inactive angle needs a current measurement
     const auto frames = keepalive.fill(now);
     if (!frames.empty()) {
       MessageBuilder msg;
@@ -58,7 +60,7 @@ public:
   // A fresh sendcan message. Returns true if it was sent here, false if pandad should send it unchanged.
   bool send(Panda *panda, const capnp::List<cereal::CanData>::Reader &frames, uint64_t sent_ns, bool valid) {
     const uint64_t now = nanos_since_boot();
-    if (now - last_sendcan_ns > NEW_DRIVE_NS) {
+    if (now - last_sendcan_ns > NEW_DRIVE_NS && !on) {
       reset();  // new drive
     }
     // CarParams is written before card starts sending: look it up in the first few seconds of each drive
@@ -66,6 +68,10 @@ public:
       last_car_check_ns = now;
       car_checks++;
       if (angle_harness()) {
+        if (!state) {
+          state = std::make_unique<SubMaster>(std::vector<const char *>{"carState"});
+          release.reset(PubSocket::create("rivianSteeringRelease"));
+        }
         on = true;
         subscriber->setTimeout(KEEPALIVE_TIMEOUT_MS);
         LOGW("rivian sendcan keepalive on");
@@ -79,8 +85,20 @@ public:
       return true;
     }
     if (now - sent_ns >= RivianKeepalive::STALE_NS) {
+      for (const auto &f : frames) {
+        keepalive.discard(f.getAddress(), f.getSrc(), f.getDat().begin(), f.getDat().size(), now);
+      }
       keepalive.stop();
+      notify_release();
       return true;
+    }
+
+    state->update(0);
+    const auto &event = (*state)["carState"];
+    const bool fresh = event.isCarState() && nanos_since_boot() - event.getLogMonoTime() < RivianKeepalive::STALE_NS;
+    if (fresh) {
+      auto cs = event.getCarState();
+      keepalive.vehicle_state(cs.getSteeringAngleDeg(), cs.getVEgoRaw(), cs.getCruiseState().getEnabled());
     }
 
     // A burst can require clipping even before the first counter shift.
@@ -98,6 +116,16 @@ public:
       } else {
         out[i].setDat(dat);
       }
+    }
+    if (keepalive.releasing()) {
+      // Never invent an inactive angle when a fresh measurement is unavailable.
+      if (!fresh) {
+        keepalive.stop();
+        notify_release();
+        return true;
+      }
+      keepalive.acknowledge(sent_ns);
+      notify_release();
     }
     panda->can_send(out.asReader());
 
@@ -127,6 +155,15 @@ private:
            (CP.getFlags() & RIVIAN_FLAG_ANGLE_HARNESS) != 0;
   }
 
+  void notify_release() {
+    if (keepalive.releasing()) {
+      char lost = 1;
+      release->send(&lost, sizeof(lost));
+    }
+  }
+
+  std::unique_ptr<SubMaster> state;
+  std::unique_ptr<PubSocket> release;
   SubSocket *subscriber;
   Params params;
   RivianKeepalive keepalive;

@@ -13,6 +13,7 @@ docs/RIVPILOT_SYNC.md.
 """
 import argparse
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -149,6 +150,15 @@ def check(directory: Path = WORKFLOWS, runs_here: set[str] = RUNS_HERE, upstream
   return problems
 
 
+def check_gitlinks() -> list[str]:
+  table = (ROOT / "ATTRIBUTION.md").read_text()
+  pins = dict(re.findall(r"^\| `([^`]+)` \| [^|]+ \| `([a-f0-9]{40})` \|", table, re.MULTILINE))
+  index = subprocess.check_output(["git", "ls-files", "--stage"], cwd=ROOT, text=True)
+  links = {path: sha for sha, path in re.findall(r"^160000 (\w+) 0\t(.+)$", index, re.MULTILINE)}
+  return [f"ATTRIBUTION.md: {path} does not match the gitlink" for path in sorted(links.keys() | pins.keys())
+          if pins.get(path) != links.get(path)]
+
+
 def main() -> int:
   parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   parser.add_argument("--opendbc", action="store_true", help="audit opendbc_repo's workflows (the sp-1.0-opendbc branch)")
@@ -158,6 +168,8 @@ def main() -> int:
   else:
     directory, runs_here, upstream = WORKFLOWS, RUNS_HERE, "sunnypilot/sunnypilot"
   problems = check(directory, runs_here, upstream)
+  if not args.opendbc:
+    problems += check_gitlinks()
   for problem in problems:
     print(problem)
   if not problems:

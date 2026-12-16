@@ -84,11 +84,12 @@ void can_send_thread(Panda *panda, bool fake_send, const std::atomic<bool> &onro
     capnp::FlatArrayMessageReader cmsg(aligned_buf.align(msg.get()));
     cereal::Event::Reader event = cmsg.getRoot<cereal::Event>();
 
+    // Account for dropped steering packets even when the sender stalled for over a second.
+    if (allow_fill && rivian.send(panda, event.getSendcan(), event.getLogMonoTime(), event.getValid())) continue;
+
     // Don't send if older than 1 second
     if ((nanos_since_boot() - event.getLogMonoTime() < 1e9) && !fake_send) {
-      if (!allow_fill || !rivian.send(panda, event.getSendcan(), event.getLogMonoTime(), event.getValid())) {
-        panda->can_send(event.getSendcan());
-      }
+      panda->can_send(event.getSendcan());
     } else {
       LOGE("sendcan too old to send: %" PRIu64 ", %" PRIu64, nanos_since_boot(), event.getLogMonoTime());
     }

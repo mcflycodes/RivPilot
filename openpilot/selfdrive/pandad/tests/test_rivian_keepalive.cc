@@ -45,6 +45,16 @@ static const KeepaliveFrame *find(const std::vector<KeepaliveFrame> &v, uint32_t
 int main() {
   {
     KA ka;
+    // The wheel continues to turn after a short burst. Clear the lag while still moving.
+    const int times[] = {10, 50, 51, 52, 53, 63, 73};
+    for (int i = 0; i < 7; ++i) {
+      uint8_t dat[8] = {0, 0x10, 0x80, static_cast<uint8_t>(32 * i)};
+      ka.on_frame(0x110, 0, dat, 8, times[i] * MS);
+      if (i == 6) assert((dat[3] >> 1) == 96);
+    }
+  }
+  {
+    KA ka;
     // Regular card steps queued behind a stalled sender.
     for (int i = 0; i < 5; ++i) {
       uint8_t dat[8] = {0, 0x10, 0x80, static_cast<uint8_t>(50 * i)};
@@ -54,6 +64,46 @@ int main() {
         assert(dat[0] == KA::checksum(dat, 8, 0x41));
       }
     }
+  }
+  for (bool stale : {false, true}) {
+    KA ka;
+    ka.vehicle_state(-2.3f, 2.f, true);
+    uint8_t start[8] = {0, 0x10, 0x80, 0};
+    ka.on_frame(0x110, 0, start, 8, 10 * MS);
+    if (stale) {
+      ka.discard(0x110, 0, start, 8, 65 * MS);
+      ka.stop();
+    }
+    // Catch-up beyond the lag threshold or a discarded active command releases to measured angle.
+    uint8_t angle[8] = {0, 0x12, 0x80, static_cast<uint8_t>(stale ? 2 : 120)};
+    ka.on_frame(0x110, 0, angle, 8, 70 * MS);
+    assert(ka.releasing() && !(angle[1] & 0x30));
+    assert(((angle[2] << 7) | (angle[3] >> 1)) == 16384 - 23);
+    assert(angle[0] == KA::checksum(angle, 8, 0x41));
+    if (stale) assert((angle[1] & 15) == 1);
+    uint8_t status[8] = {0, 2, 0x40};
+    ka.on_frame(0x100, 0, status, 8, 70 * MS);
+    assert(status[2] == 0x20 && status[0] == KA::checksum(status, 8, 0x5F));
+    uint8_t torque[8] = {0, 3, 0x81, 0x70};
+    ka.on_frame(0x120, 0, torque, 8, 80 * MS);
+    assert(torque[2] == 0x80 && torque[3] == 0 && torque[0] == KA::checksum(torque, 8, 0x63));
+    ka.acknowledge(80 * MS);
+    assert(ka.releasing());
+    ka.on_frame(0x120, 0, torque, 8, 90 * MS);
+    ka.on_frame(0x110, 0, angle, 8, 90 * MS);
+    ka.acknowledge(60 * MS);
+    assert(ka.releasing());
+    ka.acknowledge(90 * MS);
+    assert(!ka.releasing());
+  }
+  {
+    KA ka;
+    ka.vehicle_state(0.f, 30.f, false);
+    uint8_t dat[8] = {0, 0x10, 0x80, 0};
+    ka.on_frame(0x110, 0, dat, 8, 10 * MS);
+    dat[3] = 40;
+    ka.on_frame(0x110, 0, dat, 8, 50 * MS);
+    assert((dat[3] >> 1) <= 2 && (dat[1] & 0x10));
   }
   // checksums match opendbc
   const uint8_t xors[] = {0x41, 0x5F, 0x12, 0x63};
