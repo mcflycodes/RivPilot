@@ -1,6 +1,6 @@
 # Rivian Gen 1 harnesses
 
-Supported Gen 1 angle harnesses can steer independently of cruise with sunnypilot MADS enabled. A combined harness blocks longitudinal requests until radar tracks are fresh.
+Supported Gen 1 angle harnesses can steer independently of cruise with sunnypilot MADS enabled. A combined harness requires fresh radar for engagement and positive acceleration. If tracks expire during an engagement, braking remains available until disengagement.
 
 Owners who previously set an angle minimum speed or forced torque should expect a change. Those settings are no longer applied. Angle steering can operate at low speed and standstill. Driver override and EPAS readiness determine automatic torque fallback and recovery.
 
@@ -41,7 +41,11 @@ A refused command indicating lost permission, invalid checked bus or speed disag
 
 ## Startup and recovery
 
-On a Rivian without an initial angle marker the host listens for up to 80 additional CAN packets or two seconds, whichever comes first, before selecting torque. A previously cached angle or passive configuration stays passive if the marker is missing. An unexpected bus 1 angle marker during torque operation latches a steering fault and stops host transmission until a fresh identification. The controller never switches modes in motion. A first start without a cache or marker is indistinguishable from stock torque hardware using these identifiers.
+Without an initial angle marker the host listens for up to 200 additional CAN packets or three seconds on cold starts, whichever comes first. Warm starts and replay use 80 packets or two seconds. Only a valid marker during identification can select angle steering. On first installation without a marker or prior evidence, torque hardware and a silent angle harness remain indistinguishable. A marker during torque operation latches a fault, stops transmission and protects the next start. There is no mode switch in motion.
+
+RivianAngleHarnessMemory remembers angle detection across restarts. It can import the angle flag from Build 11 CarParamsPersistent. A missing marker leaves the vehicle in Dashcam Mode with a Rivian Angle Harness Missing alert. A confirmed different vehicle is exempt. Unknown identity retains the guard.
+
+After physically replacing an angle harness with torque hardware, park and go offroad. From the checkout run `python -m openpilot.common.params RivianAngleHarnessMemory cleared` and reboot before driving. This suppresses reimport of the old configuration. The next angle detection restores protection. Never clear this warning to compensate for a missing marker on an installed angle harness.
 
 A missing physical stalk message produces no relay. Only the set-speed and resume counters retain the previous request for less than 50 ms. The next fresh message is processed normally. Extended interruptions can end control and require engagement again.
 

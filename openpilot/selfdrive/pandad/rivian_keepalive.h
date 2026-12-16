@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -53,10 +54,11 @@ public:
     Slot *s = find(addr, bus);
     if (s == nullptr || len != s->len) return false;
 
+    const bool limited = addr == 0x110 && limit_angle(dat, now_ns);
     memcpy(s->last, dat, len);
     s->last_ns = now_ns;
 
-    if (s->offset == 0) return false;
+    if (!limited && s->offset == 0) return false;
     apply(*s, dat);
     return true;
   }
@@ -146,6 +148,34 @@ private:
       if (s.addr == addr && s.bus == bus) return &s;
     }
     return nullptr;
+  }
+
+  // Card can run on time while pandad stalls. Charge actual sends against
+  // the same 20 ms bucket as rivian.h. Identical fills cost no movement.
+  uint64_t angle_us = 0;
+  int credit_us = 0;
+  int last_angle = -1;
+  int last_target = -1;
+
+  bool limit_angle(uint8_t *dat, uint64_t now_ns) {
+    const uint64_t now_us = now_ns / 1000;
+    credit_us = std::min(20000, credit_us + static_cast<int>(std::min<uint64_t>(20000, now_us - angle_us)));
+    angle_us = now_us;
+    const int target = (dat[2] << 7) | (dat[3] >> 1);
+    int sent = target;
+    if ((dat[1] & 0x30) && last_angle >= 0) {
+      // Never catch up faster than card's speed-dependent slew. Allow a
+      // single count to converge when the requested angle stops moving.
+      const int step = std::min({25, credit_us / 400, std::max(1, std::abs(target - last_target))});
+      sent = std::clamp(target, last_angle - step, last_angle + step);
+      credit_us -= 400 * std::abs(sent - last_angle);
+    }
+    last_target = target;
+    last_angle = sent;
+    if (sent == target) return false;
+    dat[2] = sent >> 7;
+    dat[3] = ((sent & 0x7f) << 1) | (dat[3] & 1);
+    return true;
   }
 
   static void apply(const Slot &s, uint8_t *dat) {

@@ -20,7 +20,7 @@ from opendbc.car.car_helpers import get_car, interfaces
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
-from openpilot.selfdrive.car.rivian_ext import RivianHarness
+from openpilot.selfdrive.car.rivian_ext import RivianHarness, check_angle_memory
 from openpilot.selfdrive.car.helpers import convert_to_capnp
 
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
@@ -124,6 +124,8 @@ class Car:
       self.CI, self.CP, self.CP_SP = CI, CI.CP, CI.CP_SP
       self.RI = RI
 
+    check_angle_memory(self.CP, self.params)
+    self.late_marker_seen = False
     self.CP.alternativeExperience = 0
     # mads
     set_alternative_experience(self.CP, self.CP_SP, self.params)
@@ -195,6 +197,9 @@ class Car:
 
     # Update carState from CAN
     CS, CS_SP = self.CI.update(can_list)
+    if self.CP.brand == "rivian" and not self.late_marker_seen and getattr(self.CI, "unexpected_angle", False):
+      check_angle_memory(self.CP, self.params, late_marker=True)
+      self.late_marker_seen = True
     if self.rivian is not None:
       self.rivian.update_state(CS)
     CS_SP = convert_to_capnp(CS_SP)
@@ -287,6 +292,8 @@ class Car:
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
       self.CC_prev = CC
+    elif self.rivian is not None:
+      self.pm.send('sendcan', can_list_to_can_capnp([], msgtype='sendcan', valid=False))
 
   def step(self):
     CS, CS_SP, RD = self.state_update()

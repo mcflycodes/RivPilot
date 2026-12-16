@@ -1,5 +1,5 @@
 """RivPilot: card with a Rivian on the xnor angle harness, on a simulated truck (no drive data)."""
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 from openpilot.cereal import log
 from opendbc.car import structs
@@ -61,6 +61,71 @@ class TestCreate(OpenpilotTestCase):
 
 class TestCarParams(OpenpilotTestCase):
   """What card hands pandad and controlsd for the truck: the angle harness, and nothing the panda cannot check."""
+
+  def test_reboot_without_marker(self):
+    _, card = make_car(angle=True, check_safety=False)
+    card.params.remove("CarParamsCache")
+    card.params.remove("CarParamsPersistent")  # an intervening unidentified car must not erase the guard
+    other, _ = make_car(angle=False, check_safety=False)
+    self.assertTrue(other.CP.passive)
+    self.assertEqual(other.CP.safetyConfigs[0].safetyModel, SafetyModel.noOutput)
+
+  def test_build11_and_different_car(self):
+    from openpilot.selfdrive.selfdrived.events import EVENTS, ET, NormalPermanentAlert
+    previous = Truck(check_safety=False).CP
+    previous.flags = 2
+    Params().put("CarParamsPersistent", previous.to_bytes(), block=True)
+    missing, _ = make_car(angle=False, check_safety=False)
+    self.assertTrue(missing.CP.passive)
+    callback = EVENTS[EventName.dashcamMode][ET.PERMANENT]
+    assert callable(callback)
+    alert = callback(missing.CP, structs.CarState(), MagicMock(), False, 0, None)
+    assert isinstance(alert, NormalPermanentAlert)
+    self.assertTrue("Angle Harness" in alert.alert_text_2)
+    from opendbc.car.rivian.tests.harness_sim import R1S_VIN
+    other, _ = make_car(angle=False, vin=R1S_VIN, check_safety=False)
+    self.assertFalse(other.CP.passive)
+
+  def test_late_marker_survives_reboot(self):
+    from unittest.mock import patch
+    truck, card = make_car(angle=False, check_safety=False)
+    with patch.object(messaging, "drain_sock_raw", return_value=[]), \
+         patch("openpilot.selfdrive.car.card.can_capnp_to_list", return_value=[(10000000, truck.bus_frames() + [(0x1310, bytes(8), 1)])]):
+      card.state_update()
+    self.assertTrue(truck.CI.unexpected_angle)
+    missing, _ = make_car(angle=False, check_safety=False)
+    self.assertTrue(missing.CP.passive)
+
+  def test_owner_reset_and_reconfirmation(self):
+    _, card = make_car(angle=True, check_safety=False)
+    card.params.put("RivianAngleHarnessMemory", "cleared", block=True)
+    torque, _ = make_car(angle=False, check_safety=False)
+    self.assertFalse(torque.CP.passive)
+    confirmed, _ = make_car(angle=True, check_safety=False)
+    self.assertFalse(confirmed.CP.passive)
+    missing, _ = make_car(angle=False, check_safety=False)
+    self.assertTrue(missing.CP.passive)
+
+  def test_stale_controls_clear_stream(self):
+    truck, card = make_car(angle=True, check_safety=False)
+    card.initialized_prev = True
+    card.pm = Mock()
+    card.sm = MagicMock()
+    card.sm.all_alive.return_value = False
+    card.controls_update(truck.car_state, structs.CarControl(), structs.CarControlSP())
+    card.pm.send.assert_called_once()
+    channel, data = card.pm.send.call_args.args
+    self.assertEqual(channel, "sendcan")
+    with log.Event.from_bytes(data) as event:
+      self.assertFalse(event.valid or len(event.sendcan))
+
+  def test_extra_flags_preserve_angle_mads(self):
+    from openpilot.sunnypilot.mads.helpers import rivian_angle
+    cp = Truck(check_safety=False).CP
+    cp.flags |= 1 << 16
+    self.assertTrue(rivian_angle(cp))
+    cp.flags |= RivianFlags.GEN2.value
+    self.assertFalse(rivian_angle(cp))
 
   def test_late_angle_kit_radar_is_recoverable(self):
     truck, card = make_car(angle=True, long_kit=True, alpha_long=True, radar=False, check_safety=False)
