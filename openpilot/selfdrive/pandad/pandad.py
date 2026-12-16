@@ -111,13 +111,16 @@ def main() -> None:
     if failures >= 3:
       cloudlog.error("Internal panda recovery failed three times. Reboot to retry.")
       alerted = False
+      logged_failure = False
       while not do_exit:
         if not alerted:
           try:
             set_offroad_alert("Offroad_PandaRecoveryFailed", True)
             alerted = True
           except Exception:
-            cloudlog.exception("pandad.alert_failed")
+            if not logged_failure:
+              cloudlog.exception("pandad.alert_failed")
+              logged_failure = True
         time.sleep(1)
       return
 
@@ -137,9 +140,13 @@ def main() -> None:
           failures += 1
           raise
 
+      failures = 0
       if do_exit:
         return
-      set_offroad_alert("Offroad_PandaRecoveryFailed", False)
+      try:
+        set_offroad_alert("Offroad_PandaRecoveryFailed", False)
+      except Exception:
+        cloudlog.exception("pandad.alert_clear_failed")
 
       # run real pandad
       os.environ['MANAGER_DAEMON'] = 'pandad'
