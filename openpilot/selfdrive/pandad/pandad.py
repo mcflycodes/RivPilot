@@ -10,6 +10,7 @@ from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.common.hardware import HARDWARE
 from openpilot.common.swaglog import cloudlog
+from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 
 
 def wait_for_internal_panda(timeout: float) -> str | None:
@@ -104,23 +105,52 @@ def main() -> None:
   except Exception:
     cloudlog.exception("pandad.uncaught_exception")
 
+  failures = 0
   count = 0
   while not do_exit:
+    if failures >= 3:
+      cloudlog.error("Internal panda recovery failed three times. Reboot to retry.")
+      alerted = False
+      while not do_exit:
+        if not alerted:
+          try:
+            set_offroad_alert("Offroad_PandaRecoveryFailed", True)
+            alerted = True
+          except Exception:
+            cloudlog.exception("pandad.alert_failed")
+        time.sleep(1)
+      return
+
     try:
       cloudlog.event("pandad.flash_and_connect", count=count)
       count += 1
 
       HARDWARE.reset_internal_panda()
       if not panda_ready():
-        flash_panda()
-        assert panda_ready(), "panda not ready after flashing"
+        if do_exit:
+          return
+        try:
+          flash_panda()
+          if not panda_ready():
+            raise RuntimeError("panda not ready after flashing")
+        except Exception:
+          failures += 1
+          raise
+
+      if do_exit:
+        return
+      set_offroad_alert("Offroad_PandaRecoveryFailed", False)
 
       # run real pandad
       os.environ['MANAGER_DAEMON'] = 'pandad'
       process = subprocess.Popen(["./pandad"], cwd=os.path.join(BASEDIR, "openpilot/selfdrive/pandad"))
+      if do_exit:
+        process.send_signal(signal.SIGINT)
       process.wait()
+      process = None
     except Exception:
       cloudlog.exception("pandad.uncaught_exception")
+      time.sleep(1)
 
 
 if __name__ == "__main__":

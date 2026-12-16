@@ -118,3 +118,38 @@ class TestInternalPandaOnly(OpenpilotTestCase):
     with self.assertRaises(OSError):
       pandad.flash_panda()
     assert not FakePanda.flashed
+
+  def test_recovery_latches_until_restart(self):
+    mocker = self._fixture("mocker")
+    mocker.patch.object(pandad.HARDWARE, "reset_internal_panda")
+    mocker.patch.object(FakePanda, "spi_list", return_value=[])
+    signal = mocker.patch.object(pandad.signal, "signal")
+    launch = mocker.patch.object(pandad.subprocess, "Popen")
+    ready = mocker.patch.object(pandad, "panda_ready", return_value=False)
+    flash = mocker.patch.object(pandad, "flash_panda", side_effect=[OSError, OSError, None])
+    error = mocker.patch.object(pandad.cloudlog, "error")
+    mocker.patch.object(pandad.cloudlog, "exception")
+    params = pandad.Params()
+
+    def interrupt():
+      signal.call_args.args[1](pandad.signal.SIGINT, None)
+
+    def sleep(seconds):
+      assert seconds > 0
+      assert wait.call_count <= 6
+      if params.get("Offroad_PandaRecoveryFailed") and wait.call_count >= 5:
+        interrupt()
+
+    wait = mocker.patch.object(pandad.time, "sleep", side_effect=sleep)
+    pandad.main()
+    assert params.get("Offroad_PandaRecoveryFailed")
+    error.assert_called_once()
+    assert flash.call_count == 3
+    launch.assert_not_called()
+
+    ready.return_value = True
+    launch.return_value.wait.side_effect = lambda: interrupt() if launch.call_count == 2 else 0
+    pandad.main()
+    assert not params.get("Offroad_PandaRecoveryFailed")
+    assert flash.call_count == 3
+    assert launch.call_count == 2
