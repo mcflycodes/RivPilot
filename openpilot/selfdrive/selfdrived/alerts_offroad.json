@@ -1,4 +1,8 @@
 {
+  "Offroad_PandaRecoveryFailed": {
+    "text": "Internal panda recovery failed. openpilot is unavailable. Reboot the device to retry.",
+    "severity": 1
+  },
   "Offroad_TemperatureTooHigh": {
     "text": "Device overheated. The system is cooling down before starting. Current internal component temperature: %1.",
     "severity": 0
