@@ -15,6 +15,12 @@ Bus 1 carries the angle marker (0x1310), the longitudinal kit marker (0x131a) an
 
 Bit 0 of safetyParam selects longitudinal control and bit 2 selects the angle TX list. Release firmware rejects all TX for a longitudinal parameter. Unknown bits and nonzero safetyParamSP also select an empty TX list. The hardware classification belongs to the host. Panda enforces the selected limits and checks the physical stalk when relaying requests. MADS uses sunnypilot alternative experience and its existing separate heartbeat.
 
+## Startup and recovery
+
+On a Rivian without an initial angle marker the host listens for an additional two seconds before selecting torque. A previously cached angle or passive configuration stays passive if the marker is missing. An unexpected bus 1 angle marker during torque operation latches a steering fault and stops host transmission until a fresh identification. The controller never switches modes in motion. A first start without a cache or marker is indistinguishable from stock torque hardware using these identifiers.
+
+A missing physical stalk message produces no relay. Only the set-speed and resume counters retain the previous request for less than 50 ms. The next fresh message is processed normally. Extended interruptions can end control and require engagement again.
+
 ## Sources and test correspondence
 
 * [RivPilot opendbc 7f194120ab](https://github.com/mcflycodes/RivPilot/tree/7f194120ab/opendbc), mcflycodes. Adapted the Rivian harness, stalk, synthetic simulation and safety mode to [sunnypilot opendbc bce48b3348](https://github.com/sunnypilot/opendbc/tree/bce48b3348). The existing DBCs already provide the required harness signals.
