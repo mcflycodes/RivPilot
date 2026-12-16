@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Create or verify the artifact-only RivPilot ARM trial manifest."""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import zlib
+
+MANIFEST = 'rivpilot-manifest.json'
+CHANNEL = 'rivpilot-1.0-trial'
+FIRMWARE = 'panda/board/obj/panda_h7.bin.signed'
+NATIVE = ('openpilot/system/camerad/camerad', 'openpilot/selfdrive/pandad/pandad',
+          'openpilot/system/loggerd/loggerd', 'openpilot/system/loggerd/encoderd',
+          'openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/acados_ocp_solver_pyx.so')
+
+
+def digest(path):
+  with path.open('rb') as stream:
+    return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def entries(root):
+  result = {}
+  for path in sorted(root.rglob('*')):
+    name = path.relative_to(root).as_posix()
+    if name == MANIFEST:
+      continue
+    if path.is_symlink():
+      result[name] = {'mode': '120000', 'sha256': hashlib.sha256(os.fsencode(path.readlink())).hexdigest()}
+    elif path.is_file():
+      size = path.stat().st_size
+      if size > 95 * 1024 * 1024:
+        raise ValueError(f'{name} exceeds the 95 MiB release limit')
+      with path.open('rb') as stream:
+        if stream.read(43).startswith(b'version https://git-lfs.github.com/spec/v1\n'):
+          raise ValueError(f'Unresolved LFS pointer: {name}')
+      mode = '100755' if path.stat().st_mode & 0o100 else '100644'
+      result[name] = {'mode': mode, 'sha256': digest(path)}
+  return result
+
+
+def inspect_firmware(root, panda_sha):
+  firmware = (root / FIRMWARE).read_bytes()
+  payload, signature = firmware[:-128], firmware[-128:]
+  length, = struct.unpack('<I', payload[:4])
+  crc, marker, layout_version = struct.unpack('<I4sI', payload[-12:])
+  if length != len(payload) or marker != b'VERS' or crc != zlib.crc32(payload[:-12]):
+    raise ValueError('Panda firmware length, layout marker or CRC mismatch')
+
+  key = base64.b64decode((root / 'panda/board/crypto/certs/debug.pub').read_text().split()[1])
+  fields = []
+  for _ in range(3):
+    size, = struct.unpack('>I', key[:4])
+    fields.append(key[4:4 + size])
+    key = key[4 + size:]
+  _, exponent, modulus = fields
+  decoded = pow(int.from_bytes(signature, 'big'), int.from_bytes(exponent, 'big'), int.from_bytes(modulus, 'big')).to_bytes(128, 'big')
+  expected = b'\x00\x01' + b'\xff' * 105 + b'\x00' + hashlib.sha1(payload[4:]).digest()
+  version = (root / 'panda/board/obj/version').read_text()
+  if decoded != expected or not version.startswith(f'DEV-{panda_sha[:8]}') or not version.endswith('-DEBUG') or version.encode() + b'\0' not in payload:
+    raise ValueError('Panda firmware debug signature or version mismatch')
+  return {'version': version, 'layout_version': layout_version, 'signature': signature.hex()}
+
+
+def inspect_native(root):
+  for name in NATIVE:
+    with (root / name).open('rb') as stream:
+      header = stream.read(20)
+    if header[:6] != b'\x7fELF\x02\x01' or header[18:20] != b'\xb7\x00':
+      raise ValueError(f'{name} is not a little-endian AArch64 ELF')
+
+
+def git(*args):
+  return subprocess.check_output(['git', *args], text=True).strip()
+
+
+def write_json(path, data):
+  path.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
+
+
+def create(root, receipt):
+  sha = git('rev-parse', 'HEAD')
+  submodules = {path: git('-C', path, 'rev-parse', 'HEAD')
+                for path in ('panda', 'opendbc_repo', 'tinygrad_repo', 'msgq_repo', 'rednose_repo', 'teleoprtc_repo')}
+  for path, commit in submodules.items():
+    if git('rev-parse', f'HEAD:{path}') != commit:
+      raise ValueError(f'{path} differs from the source gitlink')
+
+  agnos = next(image for image in json.loads((root / 'openpilot/common/hardware/comma/agnos.json').read_text()) if image['name'] == 'system')
+  version = (root / 'openpilot/common/version.h').read_text().split('"')[1]
+  build = f"1.0-trial-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+  (root / 'RIVPILOT_BUILD').write_text(build + '\n')
+  (root / 'git_src_commit').write_text(sha)
+  write_json(root / 'build.json', {
+    'channel': CHANNEL,
+    'openpilot': {
+      'version': version,
+      'release_notes': (root / 'RELEASES.md').read_text().split('\n\n', 1)[0],
+      'git_commit': sha,
+      'git_commit_date': git('show', '-s', '--format=%ci', sha),
+      'git_origin': 'https://github.com/mcflycodes/RivPilot.git',
+      'build_style': 'prebuilt',
+    },
+  })
+
+  inspect_native(root)
+  write_json(root / MANIFEST, {
+    'format': 1,
+    'source_sha': sha,
+    'submodules': submodules,
+    'build': build,
+    'agnos_system_sha256': agnos['hash_raw'],
+    'channel': CHANNEL,
+    'panda_firmware': inspect_firmware(root, submodules['panda']),
+    'files': entries(root),
+  })
+  write_json(receipt, {
+    'source_sha': sha,
+    'manifest_sha256': digest(root / MANIFEST),
+    'repository': os.environ['GITHUB_REPOSITORY'],
+    'run_id': os.environ['GITHUB_RUN_ID'],
+    'run_attempt': os.environ['GITHUB_RUN_ATTEMPT'],
+    'workflow_sha': os.environ['GITHUB_WORKFLOW_SHA'],
+  })
+
+
+def verify(root, receipt):
+  provenance = json.loads(receipt.read_text())
+  manifest = json.loads((root / MANIFEST).read_text())
+  if provenance['manifest_sha256'] != digest(root / MANIFEST):
+    raise ValueError('Receipt manifest digest mismatch')
+  sha = manifest['source_sha']
+  metadata = json.loads((root / 'build.json').read_text())
+  if any(commit != sha for commit in (provenance['source_sha'], provenance['workflow_sha'],
+                                      metadata['openpilot']['git_commit'], (root / 'git_src_commit').read_text())):
+    raise ValueError('Source SHA mismatch')
+  if manifest['channel'] != CHANNEL or metadata['channel'] != CHANNEL:
+    raise ValueError('Trial channel mismatch')
+  if (root / 'RIVPILOT_BUILD').read_text().strip() != manifest['build']:
+    raise ValueError('Build stamp mismatch')
+  if manifest['files'] != entries(root):
+    raise ValueError('Packaged file digest or mode mismatch')
+  inspect_native(root)
+  if manifest['panda_firmware'] != inspect_firmware(root, manifest['submodules']['panda']):
+    raise ValueError('Panda firmware does not match manifest')
+  print(f"Verified {len(manifest['files'])} files, AArch64 binaries and Panda firmware for {sha}")
+
+
+if __name__ == '__main__':
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument('operation', choices=('create', 'verify'))
+  parser.add_argument('tree', type=Path)
+  parser.add_argument('receipt', type=Path)
+  args = parser.parse_args()
+  (create if args.operation == 'create' else verify)(args.tree, args.receipt)
