@@ -9,6 +9,7 @@ from openpilot.cereal import messaging, custom
 from opendbc.car import structs
 from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
+from openpilot.selfdrive.controls.lib.rivian_speed import RivianSpeed
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
@@ -34,10 +35,12 @@ class LongitudinalPlannerSP:
 
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP, mpc):
     self.events_sp = EventsSP()
-    self.resolver = SpeedLimitResolver()
-    self.scc = SmartCruiseControl()
-    self.resolver = SpeedLimitResolver()
-    self.sla = SpeedLimitAssist(CP, CP_SP)
+    self.rivian = CP.brand == "rivian"
+    self.camera_speed: RivianSpeed | None = None
+    if not self.rivian:
+      self.scc = SmartCruiseControl()
+      self.resolver = SpeedLimitResolver()
+      self.sla = SpeedLimitAssist(CP, CP_SP)
     self.generation = int(model_bundle.generation) if (model_bundle := get_active_bundle()) else None
     self.source = LongitudinalPlanSource.cruise
     self.e2e_alerts_helper = E2EAlertsHelper()
@@ -93,7 +96,8 @@ class LongitudinalPlannerSP:
       self.curve_speed = NoCurveSpeed() if scc_curves else CurveSpeed(self.dt)
 
   def update(self, sm: messaging.SubMaster) -> None:
-    self._update_curve_speed()
+    if not self.rivian:
+      self._update_curve_speed()
 
     self.events_sp.clear()
     self.e2e_alerts_helper.update(sm, self.events_sp)
@@ -109,6 +113,26 @@ class LongitudinalPlannerSP:
     longitudinalPlanSP.aTarget = float(self.output_a_target)
     longitudinalPlanSP.events = self.events_sp.to_msg()
 
+    if self.rivian:
+      # Display telemetry only. Leave generic Assist and all targets disabled.
+      if self.camera_speed is not None:
+        camera = self.camera_speed.camera
+        resolver = longitudinalPlanSP.speedLimit.resolver
+        resolver.speedLimitLast = camera.limit
+        resolver.speedLimitLastValid = camera.limit > 0
+        resolver.speedLimit = camera.limit if camera.live else 0.
+        resolver.speedLimitValid = camera.live
+    else:
+      self._publish_generic_targets(longitudinalPlanSP)
+
+    # E2E Alerts
+    e2eAlerts = longitudinalPlanSP.e2eAlerts
+    e2eAlerts.greenLightAlert = self.e2e_alerts_helper.green_light_alert
+    e2eAlerts.leadDepartAlert = self.e2e_alerts_helper.lead_depart_alert
+
+    pm.send('longitudinalPlanSP', plan_sp_send)
+
+  def _publish_generic_targets(self, longitudinalPlanSP):
     # Smart Cruise Control
     smartCruiseControl = longitudinalPlanSP.smartCruiseControl
     # Vision Control
@@ -146,10 +170,3 @@ class LongitudinalPlannerSP:
     assist.active = self.sla.is_active
     assist.vTarget = float(self.sla.output_v_target)
     assist.aTarget = float(self.sla.output_a_target)
-
-    # E2E Alerts
-    e2eAlerts = longitudinalPlanSP.e2eAlerts
-    e2eAlerts.greenLightAlert = self.e2e_alerts_helper.green_light_alert
-    e2eAlerts.leadDepartAlert = self.e2e_alerts_helper.lead_depart_alert
-
-    pm.send('longitudinalPlanSP', plan_sp_send)

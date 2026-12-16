@@ -38,7 +38,8 @@ def set_speed_limit_assist_availability(CP: car.CarParams, CP_SP: custom.CarPara
   if not CP.openpilotLongitudinalControl and CP_SP.pcmCruiseSpeed:
     allowed = False
 
-  if not allowed:
+  # Rivian shares this mode with its independent camera ceiling. Preserve the owner's choice.
+  if not allowed and not always_disallow:
     if params.get("SpeedLimitMode", return_default=True) == SpeedLimitMode.assist:
       params.put("SpeedLimitMode", int(SpeedLimitMode.warning), block=True)
 
