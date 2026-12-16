@@ -58,5 +58,17 @@ PYTHON
 # Both ONNX models and all four warp targets are defined by this SConscript.
 scons --minimal --cache-disable -j2 openpilot/selfdrive/modeld/models
 
+# Read-only calibration controls. These bytes never enter the prebuilt tree.
+official=4cbaf87aa42dba546c8b9cc019bf1a6a6733d2e7
+main=3f591df906f6e31812b453d65c4fd6da3e1a4ea0
+path=openpilot/selfdrive/modeld/models/driving_tinygrad.pkl
+curl --fail --silent --show-error --location --retry 5 \
+  "https://raw.githubusercontent.com/commaai/openpilot/$official/$path" -o "$work/official.pkl"
+curl --fail --silent --show-error --location --retry 5 \
+  "https://raw.githubusercontent.com/mcflycodes/RivPilot/$main/$path" -o "$work/main.pkl"
+printf '%s  %s\n' \
+  66ac18c7695d13296254c0c5ae95cd0ed6b1e89519a24c6a95f9d01b1c3607c5 "$work/official.pkl" \
+  6345693ac91e1234e938b0527ba8c65e64a24dd47bf98528b962de95437020ab "$work/main.pkl" | sha256sum --check
+
 QCOM_MOCK_COMMIT="$mock_commit" DEV="MOCK+QCOM;$cpu" HCQ_RUNTIME_DEV="$cpu" IMAGE=1 FLOAT16=1 NOLOCALS=1 JIT_BATCH_SIZE=0 OPENPILOT_HACKS=1 \
-  PYTHONPATH="$work/tinygrad:$PYTHONPATH" python3 tools/rivpilot/check-qcom-models.py
+  PYTHONPATH="$work/tinygrad:$PYTHONPATH" python3 tools/rivpilot/check-qcom-models.py "$work/official.pkl" "$work/main.pkl"

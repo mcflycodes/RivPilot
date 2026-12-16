@@ -1,10 +1,13 @@
 """Compare trial model pickles with CPU references while the build mock is active."""
 
+import base64
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import pickle
+import sys
 
 import numpy as np
 import onnxruntime as ort
@@ -16,9 +19,78 @@ from tinygrad.nn.onnx import OnnxRunner
 
 from openpilot.common.transformations.camera import _ar_ox_fisheye, _os_fisheye
 from openpilot.common.transformations.model import DM_INPUT_SIZE, MEDMODEL_INPUT_SIZE
+from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
+from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
 MODELS = Path('openpilot/selfdrive/modeld/models')
+REFERENCES = Path('qcom-reference')
+
+
+def save_reference(name, inputs, outputs):
+  arrays = {f'input__{key}': value for key, value in inputs.items()}
+  arrays.update({f'output__{key}': value for key, value in outputs.items()})
+  REFERENCES.mkdir(exist_ok=True)
+  np.savez_compressed(REFERENCES / f'{name}.npz', **arrays)
+
+
+class SliceUnpickler(pickle.Unpickler):
+  def find_class(self, module, name):
+    if (module, name) == ('builtins', 'slice'):
+      return slice
+    raise pickle.UnpicklingError(f'Unexpected output-slice type {module}.{name}')
+
+
+def physical_outputs(raw, metadata):
+  slices = SliceUnpickler(io.BytesIO(base64.b64decode(metadata['output_slices']))).load()
+  outs = Parser().parse_outputs({name: raw[:, sl].astype(np.float32) for name, sl in slices.items()})
+  times = np.asarray(ModelConstants.T_IDXS) <= 3.0
+  # Report raw model actions before longitudinal smoothing at a common 20 m/s.
+  return {
+    'lateral_path_m_through_3s': outs['plan'][0, times, Plan.POSITION][:, 1],
+    'first_lead_distance_m': float(outs['lead'][0, 0, 0, 0]),
+    'first_lead_probability': float(outs['lead_prob'][0, 0]),
+    'desired_curvature_per_m_at_20mps': float(outs['action'][0, 0]) / 20.0**2,
+    'desired_acceleration_mps2': float(outs['action'][0, 1]),
+  }
+
+
+def physical_difference(actual, expected):
+  return {name: float(np.max(np.abs(np.asarray(value) - expected[name]))) for name, value in actual.items()}
+
+
+def evaluate(model, values):
+  inputs = allocate(model['input_specs'], values)
+  buffers = allocate_inputs(model['output_specs'])
+  model['run'](output_buffers=buffers, **inputs)
+  Device.default.synchronize()
+  return {name: buffer.numpy().copy() for name, buffer in buffers.items()}
+
+
+def calibrate(paths, model, values, measured, reference, ort_reference):
+  props = model['metadata']['metadata']
+  raw_cpu = physical_outputs(reference['outputs'], props)
+  raw_ort = physical_outputs(ort_reference, props)
+  raw_trial = physical_outputs(measured['outputs'], props)
+  comparisons = {
+    'trial': {'vs_tinygrad_cpu': physical_difference(raw_trial, raw_cpu),
+              'vs_onnxruntime_cpu': physical_difference(raw_trial, raw_ort)}
+  }
+  for label, path in zip(('official_1_0', 'rivpilot_build_11_bundled'), paths, strict=True):
+    control = load_pickle(path, out_of_band=True)
+    assert control['input_specs'] == model['input_specs'] and control['output_specs'] == model['output_specs'], label
+    assert control['metadata'] == model['metadata'], label
+    raw = evaluate(control, values)['outputs']
+    values_in_units = physical_outputs(raw, props)
+    comparisons[label] = {
+      'sha256': sha256(path),
+      'tinygrad_cpu': compare_arrays(raw, reference['outputs']),
+      'onnxruntime_cpu': compare_arrays(raw, ort_reference),
+      'vs_tinygrad_cpu': physical_difference(values_in_units, raw_cpu),
+      'vs_onnxruntime_cpu': physical_difference(values_in_units, raw_ort),
+      'vs_trial': physical_difference(values_in_units, raw_trial),
+    }
+  return comparisons
 
 
 def sha256(path):
@@ -48,7 +120,7 @@ def allocate(specs, values):
   return allocate_inputs(specs, populate)
 
 
-def compare_model(onnx, compiled):
+def compare_model(onnx, compiled, calibration_paths=()):
   source, pkl = MODELS / onnx, MODELS / compiled
   model = load_pickle(pkl, out_of_band=True)
   specs, outputs = model['input_specs'], model['output_specs']
@@ -57,10 +129,7 @@ def compare_model(onnx, compiled):
   assert model['metadata'] == {'metadata': properties, 'output_shapes': shapes, 'input_shapes': {k: v[0] for k, v in specs.items()}}
 
   values = generated_input(specs)
-  buffers = allocate_inputs(outputs)
-  model['run'](output_buffers=buffers, **allocate(specs, values))
-  Device.default.synchronize()
-  measured = {name: buffer.numpy().copy() for name, buffer in buffers.items()}
+  measured = evaluate(model, values)
 
   with Context(DEV='CPU:LLVM', IMAGE=0, FLOAT16=0):
     cpu = OnnxRunner(source)({name: Tensor(value, device='CPU') for name, value in values.items()})
@@ -72,16 +141,20 @@ def compare_model(onnx, compiled):
   session = ort.InferenceSession(str(source), options, providers=['CPUExecutionProvider'])
   ort_errors = {}
   cpu_errors = {}
-  for descriptor, expected in zip(session.get_outputs(), session.run(None, values), strict=True):
-    name = descriptor.name
+  results = dict(zip((o.name for o in session.get_outputs()), session.run(None, values), strict=True))
+  for name, expected in results.items():
     assert isinstance(expected, np.ndarray)
     actual = measured[name]
     ort_errors[name] = compare_arrays(actual, expected)
     cpu_errors[name] = compare_arrays(actual, reference[name])
     print(f'{compiled} {name}: tinygrad CPU {cpu_errors[name]}, ONNX Runtime CPU {ort_errors[name]}', flush=True)
-  return {'sha256': sha256(pkl), 'onnx_sha256': sha256(source), 'input_shapes': {k: v[0] for k, v in specs.items()},
-          'output_shapes': shapes, 'onnx_metadata': properties, 'tinygrad_cpu': cpu_errors, 'onnxruntime_cpu': ort_errors,
-          'rtol': 0.06, 'atol': 0.08}
+  save_reference(compiled, values, reference)
+  record = {'sha256': sha256(pkl), 'onnx_sha256': sha256(source), 'input_shapes': {k: v[0] for k, v in specs.items()},
+            'output_shapes': shapes, 'onnx_metadata': properties, 'tinygrad_cpu': cpu_errors, 'onnxruntime_cpu': ort_errors,
+            'rtol': 0.06, 'atol': 0.08}
+  if calibration_paths:
+    record['calibration'] = calibrate(calibration_paths, model, values, measured, reference, results['outputs'])
+  return record
 
 
 def compare_arrays(actual, expected):
@@ -126,6 +199,7 @@ def compare_warp(camera, monitoring):
       expected = np.stack([warp(inputs['input_frame'][i], inputs['M_inv'][i]).numpy() for i in range(2)])
   assert actual.shape == expected.shape
   error = np.abs(actual.astype(np.int16) - expected.astype(np.int16))
+  save_reference(name, values, {'warp': expected})
   return name, {'sha256': sha256(pkl), 'input_shapes': {k: v[0] for k, v in specs.items()}, 'output_shape': actual.shape,
                 'tinygrad_cpu': {'warp': {'max_abs_error': int(np.max(error)), 'mismatched': int(np.count_nonzero(error > 1)),
                                          'elements': error.size}}, 'atol': 1}
@@ -134,8 +208,10 @@ def compare_warp(camera, monitoring):
 if __name__ == '__main__':
   device = Device['QCOM'].arch
   assert device is not None and device.split(',')[0] == 'a630'
-  files = {compiled: compare_model(onnx, compiled) for onnx, compiled in
-           (('driving_supercombo.onnx', 'driving_tinygrad.pkl'), ('dmonitoring_model.onnx', 'dmonitoring_model_tinygrad.pkl'))}
+  files = {
+    'driving_tinygrad.pkl': compare_model('driving_supercombo.onnx', 'driving_tinygrad.pkl', tuple(map(Path, sys.argv[1:]))),
+    'dmonitoring_model_tinygrad.pkl': compare_model('dmonitoring_model.onnx', 'dmonitoring_model_tinygrad.pkl'),
+  }
   files.update(compare_warp(camera, monitoring) for camera in (_ar_ox_fisheye, _os_fisheye) for monitoring in (False, True))
   cpu_parity = all(error['mismatched'] == 0 for record in files.values() for error in record['tinygrad_cpu'].values())
   if not cpu_parity:
