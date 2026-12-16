@@ -85,17 +85,15 @@ credentials or secrets in the model container. The controls stay in the
 temporary build tree. The trial artifact packages the RivPilot model
 outputs.
 
-For the first approved truck install, prefer compiling the stock targets
-on the parked device over treating the mock as a release compiler. The
-real KGSL path matches comma's release builder and avoids relying on
-unresolved emulator parity. Budget the extra time and heat for this
-one-off build and run the parked acceptance check. Fixing the mock is
-worthwhile for repeated CI releases once it can reproduce the official
-control across representative inputs. A later change to the ONNX, tinygrad,
-model loader, flags or camera geometry requires rebuilding the affected
-pickles and refreshing the reference and provenance checks. Official
-pickles are candidates for reuse only after reviewing exact input
-compatibility and pinning their hashes to an official commit.
+Use the packaged compiled models for the trial. The build verifies all six
+against comma's SHA-256-pinned pickles without loading them for the byte
+comparison. The allowed differences are the host CPU target, derived
+per-kernel keys and the initial warp output buffer. The build also requires
+exact driving outputs against the official pickle for both fixed inputs.
+The manifest records published-model checks separately from CPU parity.
+A change to the ONNX, tinygrad, model loader, flags or camera geometry
+requires rebuilding the affected pickles and reviewing the pinned
+reference and acceptance fixtures.
 
 ### Calibration on the hosted mock
 
@@ -131,64 +129,160 @@ cd /data/openpilot
 ```
 
 Use the digest from the independently verified artifact receipt. The
-script checks the six model and reference hashes before loading any
-pickle, requires the real KGSL interface, and aborts if offroad state
-changes. It compares fixed inputs against the published 1.0 driving
-model's mock output and the tinygrad CPU outputs for monitoring and
-warps. It uses `rtol=0.06` and `atol=0.08` for floats, exact integer model outputs,
-and at most one pixel level for warps. It warms each stage three times,
-takes 40 synchronized samples, and checks the sum of the stage p95s
-for each camera against the 50 ms frame budget. Exit 0 means all
-comparisons and timing checks passed. Exit 1 means a check failed. This
-does not exercise live camera IPC, thermal behavior under sustained
-load, or onroad behavior.
+script verifies the six packaged models and both fixture sets, requires
+the real KGSL interface, and lowers and compiles the loaded JIT as modeld
+does. It aborts if offroad state changes. The gating scene uses smooth
+synthetic road and cabin images, neutral chroma, cold-start recurrent
+state, and representative traffic and action inputs. The seeded random
+fixture is a separate diagnostic because uncorrelated pixels and states
+can amplify FP16 differences. Neither uses recorded drive data.
 
-If the pickles are rebuilt on the device, their hashes and the trial
-manifest no longer describe those bytes. Revalidate and produce a
-matching trusted manifest before running the check against that tree.
+For the gates, the reference is the official 1.0 model's mock output for
+the two networks and the CPU result for the deterministic warps. Float
+outputs use `rtol=0.06` and `atol=0.08`, an initial smoke-test bound
+carried over from the CPU calibration. The absolute floor covers small
+values, where relative error is unstable. The relative term scales with
+output magnitude. Integer model outputs must match exactly, and warps
+permit one intensity level for rounding. These thresholds screen for
+GPU execution and gross output changes. They do not establish onroad
+accuracy and still need confirmation on real hardware.
+
+The script reports the maximum error and mismatch count for every array.
+It warms each stage three times, takes 40 synchronized scene samples
+and checks the sum of stage p95s against 50 ms for each camera. Exit 0
+means all scene and timing checks passed. Exit 1 means a required check
+failed. Live camera IPC, sustained thermals, and onroad behavior still
+require separate validation.
 
 ## AGNOS 20.8 and rollback
 
 Build 11 pins 20.6 and this trial pins 20.8. The
 [20.8 manifest](../openpilot/common/hardware/comma/agnos.json)
-lists seven A/B partitions. Its compressed blobs on comma's
-`commadist.azureedge.net/agnosupdate/` CDN totaled 496,770,072 bytes
-(about 497 MB, 474 MiB) when checked. The system blob accounts for
-480,698,816 bytes. The flashed partition sizes total 2,195,437,144 bytes.
-The updater skips partitions that already match in the target slot, so the
-actual download can be smaller.
+lists seven A/B partitions. The compressed blobs totaled 496,770,072 bytes
+(about 497 MB) from comma's `commadist.azureedge.net/agnosupdate/` CDN.
+The updater skips partitions that already verify in the target slot.
 
-- With a normal managed Git update, [updated.py](../openpilot/system/updated/updated.py)
-  compares the running OS version with the staged tree's `launch_env.sh`.
-  On mismatch it clears overlay consistency, uses `agnos.py` to stage the OS
-  in the inactive slot, and finalizes the openpilot overlay only afterward.
-- With a manual tree swap, [launch_chffrplus.sh](../launch_chffrplus.sh)
-  compares `/VERSION` with `AGNOS_VERSION` on the new tree's first launch,
-  before starting manager. It marks the current boot slot successful and
-  calls `agnos.py --verify`. A verified inactive slot is selected and the
-  launcher reboots. If verification fails, the bundled updater UI invokes
-  [agnos.py --swap](../openpilot/common/hardware/comma/agnos.py) and reboots
-  on success. That is the first-launch path for the unpacked trial artifact.
-- `agnos.py` chooses the opposite of the current boot slot. When flashing,
-  it marks the target unbootable, verifies partition data and hashes, and
-  selects it with `abctl --set_active` after verification. The previous slot
-  remains available unless overwritten by a later flash. Selection clears
-  the stored markers on partitions that use marker-based verification.
-- [Build 11's launcher](https://github.com/mcflycodes/RivPilot/blob/3f591df906f6e31812b453d65c4fd6da3e1a4ea0/launch_chffrplus.sh)
-  uses version inequality, so restoring its tree from 20.8 triggers the same
-  path for 20.6 before manager. It switches to a verified inactive 20.6
-  slot or downloads and reflashes whatever fails verification. A previous
-  20.6 slot can be bootable with cleared markers, so keeping it does not
-  guarantee a zero-download rollback. Plan to roll back both the tree and the
-  OS. Running Build 11 userspace on 20.8 with the version check bypassed
-  remains unverified.
+### First launch and recovery
 
-The upgrade writes the inactive slot, so the slot that was running
-20.6 ordinarily still contains 20.6 after switching to 20.8. That slot
-can be reused without a download only if it has not been overwritten and
-passes Build 11's verification. A 20.6 slot previously activated by
-`agnos.py` can have cleared markers even with intact partition data.
-Build 11 then downloads the partitions whose verification fails.
+With a normal managed Git update,
+[updated.py](../openpilot/system/updated/updated.py) stages the OS before
+finalizing the new tree. For a manual install or rollback,
+[launch_chffrplus.sh](../launch_chffrplus.sh) compares `/VERSION` against
+the tree's AGNOS pin before starting manager. It marks the current slot
+successful, then runs `agnos.py --verify`. If the inactive slot verifies,
+that command activates it and the launcher reboots. Otherwise, the
+[updater UI](../openpilot/system/ui/mici_updater.py) waits for a person to
+tap **next** on **update required**, connect to a network if needed, and
+tap **download & install**. It runs `agnos.py --swap` and reboots on
+success. Manager cannot start while the updater is on screen.
+
+[agnos.py](../openpilot/common/hardware/comma/agnos.py) marks the target
+unbootable before flashing and leaves the old slot active until verified
+activation. A lost connection allows up to ten download attempts per
+partition, with a ten-second delay after a request error. Exhaustion
+leads to **update failed**, and the old OS remains bootable. After power
+loss during flashing, retry from the old OS. Completed partitions that
+still verify are skipped. An interrupted partition restarts from its
+beginning.
+
+SSH is an independent AGNOS systemd service. The
+[SSH param watcher](https://github.com/commaai/agnos-builder/blob/65b6cbf5e23514a2fed1c1ee79687364fda1e150/userspace/root/usr/lib/systemd/system/ssh-param-watcher.service)
+calls [set_ssh.sh](https://github.com/commaai/agnos-builder/blob/65b6cbf5e23514a2fed1c1ee79687364fda1e150/userspace/root/usr/comma/set_ssh.sh)
+using the persistent `SshEnabled` param. The launcher and updater do
+not stop SSH, so a previously enabled SSH service with working network
+and keys can remain available while the screen is up. The screen does
+not enable SSH for a device that previously had it disabled.
+
+### Stage over SSH before changing trees
+
+With the truck parked, the current tree offroad, and SSH already working,
+unpack the verified trial into a separate directory such as
+`/data/rivpilot-1.0-trial`. Back up the existing tree and params. Set
+`DisableUpdates=1` and restart the old app service if its updater was
+already running. Build 11 also checks that param at updater startup.
+With its managed updater disabled, run the new tree's bare AGNOS CLI:
+
+```sh
+trial=/data/rivpilot-1.0-trial
+sudo /usr/local/venv/bin/python "$trial/openpilot/common/hardware/comma/agnos.py" \
+  "$trial/openpilot/common/hardware/comma/agnos.json"
+```
+
+Omit both flags here. The bare CLI flashes the inactive slot and exits
+without selecting it or rebooting. Wait for **AGNOS ready on slot** and a
+successful exit before proceeding. Stop the app with
+`sudo systemctl stop comma.service`. Put the verified trial at the path
+the current launcher uses and set `DisableUpdates=1` in the persistent
+params. Run `sudo systemctl start comma.service`. The normal launcher
+then uses `--verify` to select the staged slot
+and reboot without the screen. Use the same sequence with the backed-up
+Build 11 script and 20.6 manifest before a planned rollback. Neither
+`--verify` nor `--swap` is a read-only pre-check. Both can select a slot
+and clear markers.
+
+### 20.6 rollback and image archive
+
+The upgrade leaves the former 20.6 slot intact, but `swap()` clears the
+system marker in the slot it activates. A normal 20.6 installation already
+cleared that marker when it activated the slot. Build 11 checks that
+marker, so its return from 20.8 will re-download and reflash the
+**480,200,820-byte compressed 20.6 system image** even though the old
+slot's data is still present. Other partitions can be skipped if they
+pass their full hash checks. A normal rollback needs network access and
+comma's CDN to continue serving 20.6. The Build 11 launcher checks
+version inequality and will attempt the 20.6 update before starting
+manager. Plan to roll back the OS and the tree together.
+[Build 11 launcher](https://github.com/mcflycodes/RivPilot/blob/3f591df906f6e31812b453d65c4fd6da3e1a4ea0/launch_chffrplus.sh)
+
+Before switching, on the running 20.6 system read its current system
+marker without writing or selecting a slot. A zeroed marker confirms
+the rollback will require a system download. The offset is the Build 11
+manifest's system size, and the expected ASCII value is its `hash_raw`.
+
+```sh
+sudo /usr/local/venv/bin/python - <<'PYTHON'
+import json
+import subprocess
+
+slot = subprocess.check_output(['abctl', '--boot_slot'], text=True).strip()
+if slot not in ('_a', '_b'):
+  raise SystemExit(f'Unexpected boot slot {slot!r}')
+with open('/data/openpilot/openpilot/common/hardware/comma/agnos.json') as manifest:
+  system = next(p for p in json.load(manifest) if p['name'] == 'system')
+with open(f'/dev/disk/by-partlabel/system{slot}', 'rb') as partition:
+  partition.seek(system['size'])
+  marker = partition.read(64)
+print('slot', slot, 'expected', system['hash_raw'], 'actual', repr(marker))
+PYTHON
+```
+
+On a workstation, archive the original
+[Build 11 20.6 manifest](https://github.com/mcflycodes/RivPilot/blob/3f591df906f6e31812b453d65c4fd6da3e1a4ea0/openpilot/common/hardware/comma/agnos.json)
+and all seven compressed files at the URLs it pins. From an empty archive
+directory containing that manifest as `agnos-20.6.json`, run:
+
+```sh
+set -euo pipefail
+jq -r '.[] | [.url, .hash] | @tsv' agnos-20.6.json > images.tsv
+while IFS=$'\t' read -r url hash; do
+  file=${url##*/}
+  curl --fail --location --retry 5 -o "$file" "$url"
+  actual=$(xz -dc -- "$file" | sha256sum)
+  test "${actual%% *}" = "$hash"
+done < images.tsv
+sha256sum agnos-20.6.json ./*.img.xz > SHA256SUMS
+```
+
+`hash` covers the decompressed representation, including the sparse
+format for system. `hash_raw` covers the bytes written to the partition
+and is checked by the flasher. Verify the archived compressed files
+with `sha256sum -c SHA256SUMS` before reuse. The CLI accepts a separate
+manifest path so no installed files need editing. A `file://` URL will
+fail because the downloader uses Requests. Serve the archived files
+from a trusted HTTP(S) endpoint reachable by the device and set only the
+`url` fields in a separate copy of the manifest to that endpoint.
+Use the copy with the bare CLI to stage the slot. The unchanged launch
+manifest can then verify and select that slot using the original hashes.
 
 Both versions call `Params.clearAll` when manager starts. That routine
 removes keys absent from the version's registry, along with keys flagged
@@ -197,6 +291,24 @@ pre-switch tree before starting 1.0. Restore the matching backup while
 manager is stopped during rollback, before launching Build 11. See the
 [1.0 manager](../openpilot/system/manager/manager.py) and
 [Build 11 clearAll implementation](https://github.com/mcflycodes/RivPilot/blob/3f591df906f6e31812b453d65c4fd6da3e1a4ea0/openpilot/common/params.cc).
+
+## Running without Git metadata
+
+Set `DisableUpdates=1` before first manager start and preserve it during the
+trial. [updated.py](../openpilot/system/updated/updated.py) exits before
+opening the overlay or invoking Git. The launcher only inspects Git for an
+existing `.overlay_init` marker, which the package omits. The `prebuilt`
+marker skips the source build. Neither marker disables the AGNOS version
+check. Software and firmware updates for this artifact are manual.
+
+[version.py](../openpilot/common/version.py) reads `build.json` before
+consulting Git. Manager uses it to set the displayed version, commit,
+origin and channel. `rivpilot-1.0-trial` is neither a release nor a
+tested channel. Alpha longitudinal remains available when detected
+CarParams report support. The startup warning and Chestnut branch alert
+logic still read the Git branch directly. They receive an empty string
+and continue, leaving the untested-branch warning's subtitle blank and
+selecting no Chestnut release-specific alerts.
 
 Promotion needs an approved 1.0 channel such as `rivpilot-1.0-staging`,
 an immutable install tree, exact-source CI and receipt verification, and
