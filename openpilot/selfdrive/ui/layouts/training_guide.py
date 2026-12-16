@@ -7,6 +7,7 @@ import raylib_nb as rl
 from openpilot.common.basedir import BASEDIR
 from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.multilang import tr, tr_noop
+from openpilot.system.ui.lib.rivpilot_brand import alert_text
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.button import Button
@@ -84,7 +85,7 @@ def _wrap(paragraph: Paragraph, font_size: int, max_width: float) -> list[list[t
   """Word wrap a paragraph of space separated styled spans into lines of (text, span) runs."""
   parts = paragraph if isinstance(paragraph, tuple) and not isinstance(paragraph, Span) else (paragraph,)
   spans = [Span(p) if isinstance(p, str) else p for p in parts]
-  words = [(word, span) for span in spans for word in tr(span.text).split()]
+  words = [(word, span) for span in spans for word in alert_text(tr(span.text), span.text).split()]
 
   def width(text: str, span: Span) -> float:
     return measure_text_cached(_font(span.bold), text, font_size).x
@@ -464,11 +465,15 @@ class TrainingGuide(Widget):
       dm_record,
       PhotoStep("max_speed", tr_noop("Adjust the Max Speed"), (
         tr_noop("Press + or - on your cruise control inputs to adjust the max speed shown in the upper left corner."),
-        tr_noop("This is only a maximum, not a set speed. openpilot may drive slower for curves, the road scene, red lights, and stop signs."),
+        (
+          tr_noop("This is only a maximum, not a set speed."),
+          tr_noop("openpilot may not stop for red lights or stop signs. Be ready to stop for them."),
+        ),
       ), tr_noop("Tap the max speed to continue"), "max_speed", TEAL, loader, MAX_SPEED_RECT, nxt),
       SectionStep(3, tr_noop("How to change lanes with openpilot"), (
         (
           tr_noop("If you are traveling above 20 mph (32 km/h), openpilot can perform a lane change."),
+          tr_noop("Depending on your settings, the signal alone can start it, but not while a blind spot monitor sees a car there."),
           tr_noop("Keep in mind that it is not capable of checking if a lane change is safe. This is your job."),
           tr_noop("Once initiated, openpilot will change lanes regardless if another vehicle is present."),
         ),

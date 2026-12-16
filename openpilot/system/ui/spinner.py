@@ -15,12 +15,18 @@ if gui_app.big_ui():
   TEXTURE_SIZE = 360
   WRAPPED_SPACING = 50
   CENTERED_SPACING = 150
+  LOGO_SIZE = (1000, 500)
+  RING_SIZE = 96
+  RING_GAP = 48
 else:
   PROGRESS_BAR_WIDTH = 268
   PROGRESS_BAR_HEIGHT = 10
   TEXTURE_SIZE = 140
   WRAPPED_SPACING = 10
   CENTERED_SPACING = 20
+  LOGO_SIZE = (340, 170)
+  RING_SIZE = 30
+  RING_GAP = 10
 DEGREES_PER_SECOND = 360.0  # one full rotation per second
 MARGIN_H = 100
 FONT_SIZE = 96
@@ -32,11 +38,34 @@ def clamp(value, min_value, max_value):
   return max(min(value, max_value), min_value)
 
 
+# RivPilot: the logo drawn large with a small loading ring under it. With status text the logo and ring shrink to the
+# height of sunnypilot's spinner (TEXTURE_SIZE), so every line of text sits exactly where it did there.
+HEAD_HEIGHT = LOGO_SIZE[1] + RING_GAP + RING_SIZE
+TEXT_SCALE = TEXTURE_SIZE / HEAD_HEIGHT
+
+
+def layout(height: float, lines: int, progress: bool) -> tuple[float, float, float]:
+  """(scale of the logo and ring, top of the logo, top of the progress bar or first text line)."""
+  scale = TEXT_SCALE if lines else 1.0
+  head = HEAD_HEIGHT * scale
+  if lines:
+    total = head + WRAPPED_SPACING + lines * LINE_HEIGHT
+  elif progress:
+    total = head + WRAPPED_SPACING + PROGRESS_BAR_HEIGHT
+  else:
+    total = head
+  top = (height - total) / 2.0
+  return scale, top, top + head + WRAPPED_SPACING
+
+
 class Spinner(Widget):
   def __init__(self):
     super().__init__()
-    self._comma_texture = gui_app.texture("../../sunnypilot/selfdrive/assets/images/spinner_sunnypilot.png", TEXTURE_SIZE, TEXTURE_SIZE)
-    self._spinner_texture = gui_app.texture("images/spinner_track.png", TEXTURE_SIZE, TEXTURE_SIZE, alpha_premultiply=True)
+    self._logo = {1.0: gui_app.texture("rivpilot/logo.png", *LOGO_SIZE),
+                  TEXT_SCALE: gui_app.texture("rivpilot/logo.png", round(LOGO_SIZE[0] * TEXT_SCALE), round(LOGO_SIZE[1] * TEXT_SCALE))}
+    self._ring = {1.0: gui_app.texture("images/spinner_track.png", RING_SIZE, RING_SIZE, alpha_premultiply=True),
+                  TEXT_SCALE: gui_app.texture("images/spinner_track.png", round(RING_SIZE * TEXT_SCALE), round(RING_SIZE * TEXT_SCALE),
+                                              alpha_premultiply=True)}
     self._rotation = 0.0
     self._progress: int | None = None
     self._wrapped_lines: list[str] = []
@@ -50,29 +79,18 @@ class Spinner(Widget):
       self._wrapped_lines = wrap_text(text, FONT_SIZE, gui_app.width - MARGIN_H)
 
   def _render(self, rect: rl.Rectangle):
-    if self._wrapped_lines:
-      # Calculate total height required for spinner and text
-      spacing = WRAPPED_SPACING
-      total_height = TEXTURE_SIZE + spacing + len(self._wrapped_lines) * LINE_HEIGHT
-      center_y = (rect.height - total_height) / 2.0 + TEXTURE_SIZE / 2.0
-    else:
-      # Center spinner vertically
-      spacing = CENTERED_SPACING
-      center_y = rect.height / 2.0
-    y_pos = center_y + TEXTURE_SIZE / 2.0 + spacing
-
-    center = rl.Vector2(rect.width / 2.0, center_y)
-    spinner_origin = rl.Vector2(TEXTURE_SIZE / 2.0, TEXTURE_SIZE / 2.0)
-    comma_position = rl.Vector2(center.x - TEXTURE_SIZE / 2.0, center.y - TEXTURE_SIZE / 2.0)
+    scale, top, y_pos = layout(rect.height, len(self._wrapped_lines), self._progress is not None)
+    logo, ring = self._logo[scale], self._ring[scale]
+    ring_size = ring.width
+    center = rl.Vector2(rect.width / 2.0, top + logo.height + RING_GAP * scale + ring_size / 2.0)
 
     delta_time = rl.get_frame_time()
     self._rotation = (self._rotation + DEGREES_PER_SECOND * delta_time) % 360.0
 
-    # Draw rotating spinner and static comma logo
-    rl.draw_texture_pro(self._spinner_texture, rl.Rectangle(0, 0, TEXTURE_SIZE, TEXTURE_SIZE),
-                        rl.Rectangle(center.x, center.y, TEXTURE_SIZE, TEXTURE_SIZE),
-                        spinner_origin, self._rotation, rl.WHITE)
-    rl.draw_texture_v(self._comma_texture, comma_position, rl.WHITE)
+    # Draw the static logo and the rotating spinner under it
+    rl.draw_texture_v(logo, rl.Vector2(round((rect.width - logo.width) / 2.0), round(top)), rl.WHITE)
+    rl.draw_texture_pro(ring, rl.Rectangle(0, 0, ring_size, ring_size), rl.Rectangle(center.x, center.y, ring_size, ring_size),
+                        rl.Vector2(ring_size / 2.0, ring_size / 2.0), self._rotation, rl.WHITE)
 
     # Display the progress bar or text based on user input
     if self._progress is not None:

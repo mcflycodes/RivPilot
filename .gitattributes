@@ -15,3 +15,7 @@ openpilot/sunnypilot/modeld_v2/models/*.pkl filter=lfs diff=lfs merge=lfs -text
 
 openpilot/selfdrive/car/tests/test_models_segs.txt filter=lfs diff=lfs merge=lfs -text
 openpilot/common/hardware/comma/updater filter=lfs diff=lfs merge=lfs -text
+
+# RivPilot's own images stay out of LFS: .lfsconfig points at sunnypilot's LFS, which RivPilot can only read from,
+# so an object added here could never be uploaded and `git lfs pull` would 404 on the build runner.
+openpilot/selfdrive/assets/rivpilot/*.png -filter -diff -merge

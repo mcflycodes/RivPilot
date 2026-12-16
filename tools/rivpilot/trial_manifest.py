@@ -26,6 +26,7 @@ import subprocess
 import urllib.request
 import zlib
 
+from openpilot.system.ui.lib.rivpilot_brand import comma_version, format_label
 from tools.rivpilot.qcom_pickle_compare import HF_DEFAULTS, STAGING_BLOBS, blob_id, compare_models, compare_tree, staging_tree
 
 MANIFEST = 'rivpilot-manifest.json'
@@ -39,6 +40,9 @@ SUBMODULES = ('msgq_repo', 'opendbc_repo', 'panda', 'rednose_repo', 'teleoprtc_r
               'openpilot/sunnypilot/neural_network_data')
 LFS_POINTER = re.compile(rb'version https://git-lfs.github.com/spec/v1\noid sha256:([0-9a-f]{64})\nsize (\d+)\n')
 STAMP = re.compile(r'1\.0-trial-[1-9][0-9]*-[1-9][0-9]*')
+# the device's short label, 'RivPilot <COMMA_VERSION> · Build <N>'; N restarts with each openpilot release, so it is
+# neither unique nor ordered: the stamp and the commit identify a build
+BUILD_NUMBER = re.compile(r'[1-9][0-9]{0,3}')
 MAX_FILE = 95 * 1024 * 1024
 RELEASE_NOTES = ' '.join(('RivPilot 1.0 trial build, not a release: sunnypilot 1.0 (master 273a337e40, version 2026.003.000,',
                           'with openpilot 1.0) plus the Rivian layer. See ATTRIBUTION.md and docs/RIVPILOT_1_0_TRIAL.md.'))
@@ -309,6 +313,29 @@ def agnos_identity(root):
   return {'version': version[1], 'manifest_sha256': digest(manifest), 'system_sha256': system['hash'], 'system_raw_sha256': system['hash_raw']}
 
 
+def build_number(value):
+  """The workflow's build_number input: empty means none (the label says 'trial build'), anything else must be 1-9999."""
+  value = (value or '').strip()
+  if not value:
+    return None
+  if not BUILD_NUMBER.fullmatch(value):
+    raise ValueError(f'build_number must be a whole number from 1 to 9999, not {value!r}')
+  return int(value)
+
+
+def rivpilot_info(root, build, number):
+  comma = comma_version(str(root))
+  return {'stamp': build, 'openpilot_version': comma, 'build_number': number, 'label': format_label(comma, number)}
+
+
+def check_rivpilot_info(root, metadata, run_stamp):
+  info = metadata.get('rivpilot')
+  number = info.get('build_number') if isinstance(info, dict) else None
+  if (number is not None and (type(number) is not int or not BUILD_NUMBER.fullmatch(str(number)))) or \
+     info != rivpilot_info(root, run_stamp, number):
+    raise ValueError('build.json label does not match the build stamp, the tree\'s openpilot version or its build number')
+
+
 def create(root, receipt, comparison):
   sha = git('rev-parse', 'HEAD')
   submodules = {path: git('-C', path, 'rev-parse', 'HEAD') for path in SUBMODULES}
@@ -317,6 +344,7 @@ def create(root, receipt, comparison):
       raise ValueError(f'{path} differs from the source gitlink')
 
   build = f"1.0-trial-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+  number = build_number(os.environ.get('RIVPILOT_BUILD_NUMBER'))
   (root / 'RIVPILOT_BUILD').write_text(build + '\n')
   (root / 'git_src_commit').write_text(sha)
   write_json(root / 'build.json', {
@@ -329,6 +357,7 @@ def create(root, receipt, comparison):
       'git_origin': 'https://github.com/mcflycodes/RivPilot.git',
       'build_style': 'prebuilt',
     },
+    'rivpilot': rivpilot_info(root, build, number),
   })
 
   normalize_modes(root)
@@ -399,6 +428,7 @@ def verify(root, receipt):
     stamp != run_stamp for stamp in (manifest['build'], (root / 'RIVPILOT_BUILD').read_text().strip())
   ) or metadata['openpilot']['version'] != f'RivPilot {run_stamp}':
     raise ValueError('Receipt run and attempt do not match the build stamp')
+  check_rivpilot_info(root, metadata, run_stamp)
   inspect_native(root)
   if manifest['agnos'] != agnos_identity(root):
     raise ValueError('AGNOS pin does not match manifest')

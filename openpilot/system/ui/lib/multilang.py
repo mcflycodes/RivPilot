@@ -5,6 +5,7 @@ import re
 from typing import TYPE_CHECKING
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.swaglog import cloudlog
+from openpilot.system.ui.lib.rivpilot_brand import display_name
 
 if TYPE_CHECKING:
   from openpilot.common.params import Params
@@ -13,6 +14,8 @@ else:
     from openpilot.common.params import Params
   except (ImportError, OSError):
     Params = None
+
+SHOWN_CACHE_MAX = 4096  # tr() also sees a few dynamic strings: stop memoizing past this
 
 SYSTEM_UI_DIR = os.path.join(BASEDIR, "openpilot/system", "ui")
 UI_DIR = files("openpilot.selfdrive.ui")
@@ -159,6 +162,7 @@ class Multilang:
     self.codes: dict[str, str] = {}
     self._translations: dict[str, str] = {}
     self._plurals: dict[str, list[str]] = {}
+    self._shown: dict[str, str] = {}
     self._plural_selector = PLURAL_SELECTORS.get('en', lambda n: 0)
     self._load_languages()
 
@@ -179,6 +183,7 @@ class Multilang:
       cloudlog.error(f"No translation file found for language: {self._language}, using default.")
       self._translations = {}
       self._plurals = {}
+    self._shown = {}
 
   def change_language(self, language_code: str) -> None:
     self._params.put("LanguageSetting", language_code, block=True)
@@ -186,15 +191,21 @@ class Multilang:
     self.setup()
 
   def tr(self, text: str) -> str:
-    return self._translations.get(text, text) or text
+    # RivPilot: memoized, so the product name costs one dict lookup per call, as the translation lookup did
+    shown = self._shown.get(text)
+    if shown is None:
+      shown = display_name(self._translations.get(text, text) or text, text)
+      if len(self._shown) < SHOWN_CACHE_MAX:
+        self._shown[text] = shown
+    return shown
 
   def trn(self, singular: str, plural: str, n: int) -> str:
     if singular in self._plurals:
       idx = self._plural_selector(n)
       forms = self._plurals[singular]
       if idx < len(forms) and forms[idx]:
-        return forms[idx]
-    return singular if n == 1 else plural
+        return display_name(forms[idx], singular)
+    return display_name(singular if n == 1 else plural)
 
   def _load_languages(self):
     with LANGUAGES_FILE.open(encoding='utf-8') as f:

@@ -3,6 +3,12 @@ name: Build Prebuilt (ARM)
 # RivPilot 1.0 comma four trial build: an artifact only, never pushed to a branch. See docs/RIVPILOT_1_0_TRIAL.md.
 on:
   workflow_dispatch:
+    inputs:
+      build_number:
+        description: "Build number for the device label 'RivPilot <openpilot version> · Build <N>'. It restarts at 1 with each openpilot release. Empty: 'trial build'."
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -19,6 +25,8 @@ jobs:
         submodules: recursive
         persist-credentials: false
     - name: Build, check and package the exact workflow commit
+      env:
+        RIVPILOT_BUILD_NUMBER: ${{ inputs.build_number }}
       run: tools/rivpilot/build-trial-arm.sh
     - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
