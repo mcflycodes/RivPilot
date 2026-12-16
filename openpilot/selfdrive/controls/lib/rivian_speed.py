@@ -11,8 +11,9 @@ HOLD = 2.0
 TIMEOUT = 2.0
 LARGE_DROP = 30 * CV.MPH_TO_MS
 CONFIRM_DISTANCE = 3000.0
-DIRECT_CHANGE_DISTANCE = 40.0
+DIRECT_CHANGE_DISTANCE = 150.0  # Two interpretations of one sign can each last two seconds at highway speed.
 CONFIRM_SECONDS = 180.0
+REPEAT_SECONDS = 600.0
 
 
 class CameraLimit:
@@ -23,6 +24,7 @@ class CameraLimit:
     self.cluster = dbc.name_to_msg["Cluster"]
     self.units = None
     self.last_units = self.last_sign = self.last_update = -math.inf
+    self.last_can = self.last_arrival = -math.inf
     self.counter = None
     self.limit = 0.
     self.faults = Counter()
@@ -30,7 +32,7 @@ class CameraLimit:
     self.pending = None
     self.separated = False
     self.reading = None
-    self.since = self.pending_stamp = self.reading_distance = 0.
+    self.since = self.pending_stamp = 0.
     self.live = False
 
   def _fault(self, reason):
@@ -44,7 +46,6 @@ class CameraLimit:
   def _sample(self, value, stamp):
     if value != self.reading:
       self.reading, self.since = value, stamp
-      self.reading_distance = self.distance
       self.live = False
     if stamp - self.since < HOLD:
       return
@@ -53,13 +54,18 @@ class CameraLimit:
       return
 
     if self.limit - value >= LARGE_DROP - 1e-6:
-      if self.pending is None or (value == self.pending and not self.separated):
+      if value == self.pending and not self.separated:
+        return  # Keep the original qualification point while the sign stays visible.
+      age = stamp - self.pending_stamp
+      if value == self.pending:
+        confirmed = age <= REPEAT_SECONDS
+      else:
+        confirmed = (self.pending is not None and age <= CONFIRM_SECONDS and self.distance <= CONFIRM_DISTANCE
+                     and (self.separated or self.distance >= DIRECT_CHANGE_DISTANCE))
+      if not confirmed:
         self.pending, self.pending_stamp = value, stamp
-        self.distance = self.reading_distance = 0.
+        self.distance = 0.
         self.separated = False
-        return
-      # Without a clean blank, require travel during the new stable reading itself.
-      if not self.separated and self.distance - self.reading_distance < DIRECT_CHANGE_DISTANCE:
         return
 
     self.limit = value
@@ -114,15 +120,19 @@ class CameraLimit:
       self._fault("planner_gap")
     if self.pending is not None:
       self.distance += abs(v_ego) * max(0., elapsed)
-      if self.distance > CONFIRM_DISTANCE or now - self.pending_stamp > CONFIRM_SECONDS:
-        self.pending, self.separated = None, False
-    if now - min(self.last_sign, self.last_units) > TIMEOUT and self.reading is not None:
+
+    # Compare CAN timestamps only with CAN timestamps. Local time detects a silent stream.
+    newest = max((event.logMonoTime * 1e-9 for event in events), default=self.last_can)
+    if self.reading is not None and (now - self.last_arrival > TIMEOUT or newest - min(self.last_sign, self.last_units) > TIMEOUT):
       self._fault("timeout")
+    if newest > self.last_can:
+      self.last_arrival = now
     for event in events:
       stamp = event.logMonoTime * 1e-9
-      if not event.valid or not 0 <= now - stamp <= 0.25:
+      if not event.valid or stamp <= self.last_can or newest - stamp > 0.25:
         self._fault("stale" if event.valid else "invalid_event")
         continue
+      self.last_can = stamp
       for frame in event.can:
         if frame.src == 1 and frame.address in (self.tsr.address, self.cluster.address):
           self._frame(frame.address, frame.dat, stamp)
