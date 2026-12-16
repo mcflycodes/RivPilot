@@ -119,6 +119,11 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"RecordAudio", {PERSISTENT, BOOL}},
     {"RecordFront", {PERSISTENT, BOOL}},
     {"RecordFrontLock", {PERSISTENT, BOOL}},  // for the internal fleet
+    {"SpeedLimitMode", {PERSISTENT, INT, "1"}},
+    {"SpeedLimitValueOffset", {PERSISTENT, INT, "15"}},
+    {"SpeedLimitOffsetType", {PERSISTENT, INT, "2"}},
+    {"RivPilotPersonalitySpeedOffset", {PERSISTENT, BOOL, "1"}},
+    {"RivianCameraLimit", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION | CLEAR_ON_OFFROAD_TRANSITION, INT}},
     {"RivianMads", {PERSISTENT, BOOL, "1"}},  // RivPilot, angle harness: steering stays on without ACC
     {"RivianMadsSteeringMode", {PERSISTENT, INT, "0"}},  // RivPilot: the brake pedal 0=leaves steering on, 1=suspends it, 2=ends it
     {"RivianResumeEnabled", {PERSISTENT, BOOL}},  // RivPilot: hold the stalk fully down to resume the last set speed
