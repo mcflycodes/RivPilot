@@ -7,7 +7,6 @@ See the LICENSE.md file in the root directory for more details.
 import json
 import os
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.car.sync_sunnylink_params import CAR_LIST_JSON_OUT
@@ -159,8 +158,11 @@ def run_migration(_params):
 
   # seed the chestnut model slot from the pre-split single slot
   _migrate_model_bundle_slots(_params)
-  if _resolve_brand(_params) == "rivian":
-    _validate_rivian_models(_params)
+  try:
+    if _resolve_brand(_params) == "rivian":
+      _validate_rivian_models(_params)
+  except Exception:
+    cloudlog.exception("Rivian model validation failed")
 
   _migrate_torque_control_tune(_params)
 
@@ -183,23 +185,65 @@ ModelManager_ActiveBundle ModelManager_ActiveBundleChestnut ModelManager_ActiveB
 """.split()
 
 
-def _original_settings(active: Path) -> dict[str, bytes]:
-  # Publish a complete snapshot before any write. Replay from it if power failed before the marker.
+def _publish(path: Path, data: dict, *, first=False):
+  tmp = path.with_suffix(".tmp")
+  tmp.unlink(missing_ok=True)
+  try:
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+      json.dump(data, file)
+      file.flush()
+      os.fsync(file.fileno())
+    if first:
+      os.link(tmp, path)
+    else:
+      os.replace(tmp, path)
+  finally:
+    tmp.unlink(missing_ok=True)
+  fd = os.open(path.parent, os.O_DIRECTORY)
+  try:
+    os.fsync(fd)
+  finally:
+    os.close(fd)
+
+
+def _read_snapshot(path: Path) -> dict:
+  try:
+    data = json.loads(path.read_bytes())
+    if not isinstance(data, dict):
+      raise ValueError
+    values = data.get("values", {}) if path.suffix == ".state" else data
+    if not isinstance(values, dict):
+      raise ValueError
+    for value in values.values():
+      bytes.fromhex(value)
+    return data
+  except FileNotFoundError:
+    return {}
+  except (OSError, TypeError, ValueError, RecursionError):
+    path.rename(path.with_suffix(path.suffix + ".corrupt"))
+    return {}
+
+
+def _snapshot(params, active: Path, state: Path, deferred: bool) -> dict[str, bytes]:
+  # The first archive is for recovery only. A rollback can remove the params marker.
   backup = active.with_suffix(".rivpilot-v1.json")
+  original = _read_snapshot(backup)
+  live = {key: path.read_bytes().hex() for key in _LEGACY_SETTINGS
+          if (path := active / key).is_file() and not path.is_symlink()}
   if not backup.exists():
-    values = {key: path.read_bytes().hex() for key in _LEGACY_SETTINGS
-              if (path := active / key).is_file() and not path.is_symlink()}
-    with NamedTemporaryFile(dir=active.parent, mode="w") as tmp:
-      json.dump(values, tmp)
-      tmp.flush()
-      os.fsync(tmp.fileno())
-      os.link(tmp.name, backup)
-    fd = os.open(active.parent, os.O_DIRECTORY)
-    try:
-      os.fsync(fd)
-    finally:
-      os.close(fd)
-  return {key: bytes.fromhex(value) for key, value in json.loads(backup.read_bytes()).items()}
+    _publish(backup, live, first=True)
+    original = live
+
+  previous = _read_snapshot(state)
+  if previous.get("status") in ("deferred", "in progress"):
+    # Only unknown keys can disappear during cleanup. Live settings (including
+    # deletions) win even if the owner edited them after an interrupted boot.
+    known = {key.decode() for key in params.all_keys()}
+    for key, value in previous.get("values", original).items():
+      if key not in known and key in _LEGACY_SETTINGS:
+        live.setdefault(key, value)
+  _publish(state, {"status": "deferred" if deferred else "in progress", "values": live})
+  return {key: bytes.fromhex(value).strip() for key, value in live.items()}
 
 
 def migrate_rivpilot(params):
@@ -207,14 +251,15 @@ def migrate_rivpilot(params):
   if params.get_bool("RivPilotSettingsMigrated"):
     return
   active = Path(params.get_param_path())
+  state = active.with_suffix(".rivpilot-v1.state")
   brand = _resolve_brand(params)
   if brand != "rivian":
     # Missing fingerprint: preserve legacy settings before cleanup, defer vehicle-specific writes.
     if not brand and any((active / key).exists() for key in ("RivPilotDefaultsVersion", "RivianEnhancedMads", "JetlinkLink")):
-      _original_settings(active)
+      _snapshot(params, active, state, deferred=True)
     return
 
-  old = _original_settings(active)
+  old = _snapshot(params, active, state, deferred=False)
 
   def number(key, valid, default):
     try:
@@ -224,11 +269,12 @@ def migrate_rivpilot(params):
     return value if value in valid and str(value).encode() == old[key] else default
 
   percentage = old.get("SpeedLimitOffsetType") == b"2"
+  # Publish percentage mode last so a partial migration cannot activate a fixed value or profile.
   settings = {
     "SpeedLimitMode": number("SpeedLimitMode", (0, 1, 3), 1),
-    "SpeedLimitOffsetType": 2,
     "SpeedLimitValueOffset": number("SpeedLimitValueOffset", range(-30, 31), 0) if percentage else 0,
     "RivPilotPersonalitySpeedOffset": percentage and old.get("RivPilotPersonalitySpeedOffset") == b"1",
+    "SpeedLimitOffsetType": 2,
     "SpeedLimitPolicy": 0,
     "SmartCruiseControlMap": False,
     "SmartCruiseControlVision": False,
@@ -236,24 +282,27 @@ def migrate_rivpilot(params):
     "LongitudinalPersonality": number("LongitudinalPersonality", range(3), 1),
   }
   for key in ("Mads", "MadsMainCruiseAllowed", "MadsUnifiedEngagementMode", "SunnylinkEnabled", "RivianResumeEnabled"):
-    if key in old and old[key] not in (b"0", b"1"):
-      settings[key] = params.get_default_value(key)
+    if key in old:
+      settings[key] = old[key] == b"1" if old[key] in (b"0", b"1") else params.get_default_value(key)
   for key, value in settings.items():
     params.put(key, value, block=True)
     if params.get(key) != value:
-      raise OSError(f"Could not persist {key}")
+      cloudlog.error(f"RivPilot migration failed to persist {key}")
+      return
+  _publish(state, {"status": "complete"})
   params.put_bool("RivPilotSettingsMigrated", True, block=True)
   if not params.get_bool("RivPilotSettingsMigrated"):
-    raise OSError("Could not persist migration marker")
+    cloudlog.error("Could not persist RivPilot migration marker")
 
 
 def _validate_rivian_models(params):
   # Manager can launch modeld before the offroad catalog refresh. Check local files first.
+  from openpilot.selfdrive.modeld.helpers import chestnut_present
   from openpilot.sunnypilot.models.fetcher import get_cached_bundles
   from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, _bundle_needs_reset, get_selected_bundle
 
   for source, key in ACTIVE_BUNDLE_KEYS.items():
-    if params.get(key) is None:
+    if (source == "chestnut" and not chestnut_present()) or params.get(key) is None:
       continue
     bundle = get_selected_bundle(params, source)
     try:

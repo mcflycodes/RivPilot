@@ -24,19 +24,24 @@ from openpilot.sunnypilot.system.params_migration import migrate_rivpilot, run_m
 
 
 def manager_init() -> None:
+  try:
+    save_bootlog()
+  except OSError:
+    cloudlog.exception("Could not save bootlog")
+
   build_metadata = get_build_metadata()
 
   params = Params()
-  migrate_rivpilot(params)
+  try:
+    migrate_rivpilot(params)
+  except Exception:
+    cloudlog.exception("RivPilot settings migration failed, will retry on next boot")
   params.clear_all(ParamKeyFlag.CLEAR_ON_MANAGER_START)
   params.clear_all(ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION)
   params.clear_all(ParamKeyFlag.CLEAR_ON_OFFROAD_TRANSITION)
   params.clear_all(ParamKeyFlag.CLEAR_ON_IGNITION_ON)
   # if build_metadata.release_channel:
   #   params.clear_all(ParamKeyFlag.DEVELOPMENT_ONLY)
-
-  # Bootlog snapshots the active directory, including any unknown keys still present.
-  save_bootlog()
 
   # device boot mode
   if params.get("DeviceBootMode") == 1:  # start in Always Offroad mode

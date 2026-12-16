@@ -42,3 +42,7 @@ model. If the selected files are missing or fail verification, the default runs 
 and download a compatible model. The first migration saves original settings locally in
 `/data/params/d.rivpilot-v1.json` (hex-encoded values, owner access only). Keep a full backup
 for rollback.
+
+**Restore the full saved params directory when rolling back to Build 11.** Without it, Build 11
+can reapply its own defaults, including turning Speed Limit Assist on. The local migration archive
+alone is insufficient for rollback.
