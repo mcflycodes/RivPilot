@@ -1,0 +1,54 @@
+# Attribution
+
+RivPilot 1.0 (branch `sp-1.0`) is built from the projects below, pinned at the commits listed.
+Every file keeps its own copyright and license notices, and the git history of each project is
+preserved. A pull request that changes a pin, takes a sunnypilot sync or ports code from
+another project updates this file in the same change.
+
+## Base
+
+| Project | Repository | Commit | License |
+|---|---|---|---|
+| openpilot 1.0 | [commaai/openpilot](https://github.com/commaai/openpilot) | [`5df3948e31e94c423a7402d06a19d7c3cf64383d`](https://github.com/commaai/openpilot/commit/5df3948e31e94c423a7402d06a19d7c3cf64383d) ("release: openpilot 1.0"), taken in through sunnypilot's sync | MIT, [`LICENSE`](LICENSE) |
+| sunnypilot | [sunnypilot/sunnypilot](https://github.com/sunnypilot/sunnypilot) | [`273a337e4017665a383d8dbbc1f2fd9735d769a9`](https://github.com/sunnypilot/sunnypilot/commit/273a337e4017665a383d8dbbc1f2fd9735d769a9) (master, sync #2196) | sunnypilot custom license, [`LICENSE.md`](LICENSE.md); openpilot-derived parts MIT |
+
+## Submodules
+
+The gitlinks in this repository pin these commits; [`.gitmodules`](.gitmodules) names where
+they are fetched from.
+
+| Path | Source | Commit | License |
+|---|---|---|---|
+| `opendbc_repo` | [sunnypilot/opendbc](https://github.com/sunnypilot/opendbc), served from this repository's `sp-1.0-opendbc` branch | `bce48b33482ade404091adcf06f5e3d601769bb4` | MIT (`LICENSE`) and sunnypilot custom license (`LICENSE.md`) |
+| `panda` | [sunnyhaibin/panda](https://github.com/sunnyhaibin/panda) | `bb6cef0d604324b515f60f48cf1aba281b3f4e9d` | MIT (`LICENSE`) and sunnypilot custom license (`LICENSE.md`) |
+| `msgq_repo` | [sunnypilot/msgq](https://github.com/sunnypilot/msgq) | `5ae2281f6f2af3b3540eacd37c3365db88638b8d` | MIT |
+| `rednose_repo` | [commaai/rednose](https://github.com/commaai/rednose) | `b0113ffe5e0cd161275c9216351c75ded5230cdc` | MIT |
+| `teleoprtc_repo` | [commaai/teleoprtc](https://github.com/commaai/teleoprtc) | `f19ceb4553d1d9ccd46cc86f47483564814423ec` | MIT |
+| `tinygrad_repo` | [sunnypilot/tinygrad](https://github.com/sunnypilot/tinygrad) | `8ece463716190a5ccc93d6a0f3894b97f726eae2` | MIT |
+| `openpilot/sunnypilot/neural_network_data` | [sunnypilot/neural-network-data](https://github.com/sunnypilot/neural-network-data) | `03cac2d30e111e0689c0429cb8c1fe6cb5a905af` | MIT |
+
+## AdventurePilot
+
+[AdventurePilot](https://github.com/AdventurePilotDev/AdventurePilot) is a sunnypilot fork for
+Rivian vehicles and the base of RivPilot's earlier line on `main` (last at
+[`9cc2eac2fe0606121834077618ad07de7eb7af32`](https://github.com/AdventurePilotDev/AdventurePilot/commit/9cc2eac2fe0606121834077618ad07de7eb7af32)).
+RivPilot 1.0 sits next to AdventurePilot rather than on top of it and does not merge its
+history. The 1.0 migration was reviewed against AdventurePilot `dev-src`
+[`e056f4d3a5ee2a213ae84bed97ec1eac04a982ca`](https://github.com/AdventurePilotDev/AdventurePilot/commit/e056f4d3a5ee2a213ae84bed97ec1eac04a982ca),
+whose `LICENSE.md` is the same sunnypilot custom license. Rivian work that reaches 1.0 from
+AdventurePilot, directly or through RivPilot's earlier line, is credited below with its source.
+
+## Ported changes
+
+Each port records the donor repository and commit, the original author, the paths and what was
+adapted.
+
+| Change | Donor repository and commit | Author | Paths | Adaptations |
+|---|---|---|---|---|
+| None yet | | | | |
+
+## Not covered
+
+Driving and monitoring model weights, hosted model and LFS artifacts, vehicle and accessory
+firmware, and online services keep their own terms. RivPilot claims no rights to them or to any
+trademark.
