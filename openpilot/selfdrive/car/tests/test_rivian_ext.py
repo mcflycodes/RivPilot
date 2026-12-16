@@ -62,10 +62,10 @@ class TestCreate(OpenpilotTestCase):
 class TestCarParams(OpenpilotTestCase):
   """What card hands pandad and controlsd for the truck: the angle harness, and nothing the panda cannot check."""
 
-  def test_missing_angle_kit_radar_is_passive(self):
+  def test_late_angle_kit_radar_is_recoverable(self):
     truck, card = make_car(angle=True, long_kit=True, alpha_long=True, radar=False, check_safety=False)
-    assert truck.CP.passive and card.rivian is None
-    assert truck.CP.safetyConfigs[0].safetyModel == SafetyModel.noOutput
+    assert not truck.CP.passive and card.rivian is not None
+    assert truck.CP.safetyConfigs[0].safetyModel == SafetyModel.rivian
 
   def test_shutdown_flushes_the_stream(self):
     _, card = make_car(angle=True, check_safety=False)
