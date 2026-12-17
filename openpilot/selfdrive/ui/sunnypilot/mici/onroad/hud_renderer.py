@@ -108,9 +108,11 @@ class HudRendererSP(HudRenderer):
       rivian_camera.draw_camera_limit(rect, self._font_bold)
 
   def _draw_e2e_chime(self, rect: rl.Rectangle, text: str) -> None:
-    size = 20
+    compact = rect.width < rivian_camera.MICI_NARROW_WIDTH
+    left_column = 80 if compact else 0  # Navigation puts the driver and cruise icons in the camera viewport.
+    size = 18 if compact else 20
     bounds = measure_text_cached(self._font_semi_bold, text, size)
-    x = rect.x + (rect.width - bounds.x) / 2
+    x = rect.x + left_column + (rect.width - left_column - bounds.x) / 2
     y = rect.y + (rect.height - bounds.y) / 2
     badge = rl.Rectangle(x - 12, y - 6, bounds.x + 24, bounds.y + 12)
     rl.draw_rectangle_rounded(badge, 0.5, 8, rl.Color(0, 0, 0, 210))
