@@ -8,7 +8,7 @@ from openpilot.system.ui.lib.text_measure import measure_text_cached
 
 MODES = {0: "off", 1: "information", 3: "assist"}
 OFFSETS = {None: "profile", **{n: f"{n}%" for n in SPEED_CHOICES}}
-MODE_HELP = ("A thought bubble means the limit is from the last sign and may be outdated. " +
+MODE_HELP = ("A thought bubble marks the last sign’s limit (may be outdated). " +
              "Assist caps cruise at the limit plus offset.")
 OFFSET_HELP = "Profile uses each driving profile’s speed setting. A percentage applies to all profiles."
 MICI_NARROW_WIDTH = 400
