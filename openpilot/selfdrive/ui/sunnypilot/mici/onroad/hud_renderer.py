@@ -94,6 +94,11 @@ class HudRendererSP(HudRenderer):
       # Move the left blind-spot graphic clear of the wheel and distance bars in the camera column.
       blind_spot_rect = rl.Rectangle(rect.x + 40, rect.y, rect.width - 40, rect.height)
     self.blind_spot_indicators.render(blind_spot_rect)
+    if self._can_draw_top_icons and ui_state.received_since_started("selfdriveState"):
+      ss = ui_state.sm["selfdriveState"]
+      if ss.alertType == "e2eChime/permanent" and ss.alertText1:
+        self._draw_e2e_chime(rect, ss.alertText1)
+
     if self._can_draw_top_icons and rivian_camera.is_rivian():
       if rivian_set_speed:
         rivian_camera.draw_camera_limit(rect, self._font_bold, mici=True)
@@ -101,3 +106,26 @@ class HudRendererSP(HudRenderer):
       if self.is_cruise_set and self.drawing_top_icons() and (self._personality_alpha_filter.x > 1e-2 or rect.width < rivian_camera.MICI_NARROW_WIDTH):
         return
       rivian_camera.draw_camera_limit(rect, self._font_bold)
+
+  def _draw_e2e_chime(self, rect: rl.Rectangle, text: str) -> None:
+    compact = rect.width < rivian_camera.MICI_NARROW_WIDTH
+    left_column = 80 if compact else 0  # Navigation puts the driver and cruise icons in the camera viewport.
+    available_width = rect.width - left_column
+    center_x = rect.x + left_column + available_width / 2
+    size = 30 if compact else 40
+    y = rect.y + (100 if compact else 114)
+    line_height = size + 6
+    pad_x, pad_y = 12, 6
+    font = self._font_semi_bold
+    lines = [text]
+    if compact and measure_text_cached(font, text, size).x + 2 * pad_x > available_width:
+      lines = text.rsplit(" ", 1)
+
+    bounds = [measure_text_cached(font, line, size) for line in lines]
+    width = max(b.x for b in bounds)
+    height = (len(lines) - 1) * line_height + max(b.y for b in bounds)
+    badge = rl.Rectangle(center_x - width / 2 - pad_x, y - pad_y, width + 2 * pad_x, height + 2 * pad_y)
+    rl.draw_rectangle_rounded(badge, 0.5, 8, rl.Color(0, 0, 0, 210))
+    for line, b in zip(lines, bounds, strict=True):
+      rl.draw_text_ex(font, line, rl.Vector2(center_x - b.x / 2, y), size, 0, rl.WHITE)
+      y += line_height
