@@ -175,6 +175,8 @@ class TestMads(unittest.TestCase):
             r.step()
             self.assertFalse(r.enabled or r.mads.enabled or r.events.has(E.controlsMismatch))
             self.assertFalse(r.events_sp.has(SP.manualSteeringRequired))
+          for _ in range(74):
+            r.step()
           r.tap()
           self.assertTrue(r.mads.active)
           self.assertFalse(r.enabled)
@@ -190,6 +192,7 @@ class TestMads(unittest.TestCase):
       for t.stalk, t.acc in ((1, True), (0, False), (0, True), (0, False)):
         r.step()
         self.assertFalse(r.enabled or r.mads.enabled)
+      self.assertTrue(t.CS.grant.wait_neutral)
       t.stalk = 3
       r.step()
       t.stalk = 0
@@ -220,6 +223,72 @@ class TestMads(unittest.TestCase):
       r.truck.stalk = 0
       r.step()
       self.assertFalse(r.mads.enabled)
+
+  def test_low_speed_down_preserves_steering_up_cancels(self):
+    for speed in (0., 1.5):
+      for up in (1, 2):
+        r = Rig()
+        r.tap()
+        r.truck.speed = speed
+        for r.truck.stalk in (0, 3, 0, 4, 0):
+          r.step()
+          self.assertTrue(r.mads.active)
+          self.assertFalse(r.enabled or r.events_sp.has(SP.manualSteeringRequired))
+        r.truck.stalk = up
+        r.step()
+        self.assertFalse(r.enabled or r.mads.enabled)
+        self.assertTrue(r.events_sp.has(SP.manualSteeringRequired))
+        self.assertFalse(r.truck.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+
+  def test_repeat_clicks_restart_neutral_time(self):
+    for up in (1, 2):
+      r = Rig()
+      r.tap()
+      r.step()
+      r.truck.stalk = up
+      r.step()
+      r.truck.stalk = 0
+      r.step()
+      for idle in (10, 73):
+        for _ in range(idle):
+          r.step()
+        r.tap()
+        self.assertFalse(r.enabled or r.mads.enabled)
+      for _ in range(74):
+        r.step()
+      r.tap()
+      self.assertTrue(r.mads.active)
+      self.assertFalse(r.enabled)
+
+  def test_gear_pause_and_first_cruise_after_park(self):
+    for steering in (True, False):
+      r = Rig()
+      t = r.truck
+      if steering:
+        r.tap()
+      t.speed = 0.
+      r.step()
+      t.gear = t.gear_request = 1
+      r.step()
+      self.assertEqual(r.mads.state_machine.state, State.paused if steering else State.disabled)
+      self.assertFalse(t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+      alerts = r.events_sp.create_alerts(r.state_machine.current_alert_types)
+      self.assertFalse(any(a.alert_text_1 or a.audible_alert for a in alerts))
+      t.gear = t.gear_request = 4
+      r.step(fresh=False)
+      self.assertFalse(r.mads.active)
+      r.step()
+      self.assertEqual(r.mads.active, steering)
+      t.speed = 15.
+      for _ in range(30):
+        r.step()
+      t.stalk = 3
+      r.step()
+      self.assertEqual(t.sent_values("VDM_AdasSts", 2)["VDM_UserAdasRequest"], 3)
+      t.stalk = 0
+      t.acc = True
+      r.step()
+      self.assertTrue(r.enabled and r.mads.active)
 
   def test_brakes(self):
     for mode in range(3):
@@ -426,7 +495,10 @@ class TestMads(unittest.TestCase):
     r.events_sp.clear()
     r.mads.update(r.CS_prev)
     self.assertFalse(r.mads.enabled)
+    for _ in range(75):
+      r.step()
     r.tap()
+    self.assertTrue(r.mads.active)
     r.step(E.commIssue)
     r.step(loss=True)
     self.assertFalse(r.mads.enabled)

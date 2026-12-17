@@ -27,7 +27,7 @@ The controller and host hooks derive from mcflycodes’ RivPilot trials [7f19412
 
 ## Steering without cruise
 
-`Mads` enables sunnypilot’s existing lateral state machine. With ACC off, tap up one detent to toggle steering. The port waits for the next physical sample to distinguish a tap from travel to the second detent. An up gesture during ACC only cancels cruise. Pulling down requests stock ACC. When `MadsUnifiedEngagementMode` is on, successful ACC engagement also enables steering. Turning unified engagement off leaves steering independent. Cancellation can leave steering active, with a chime and a three-second reminder to control speed manually. Rivian has no main cruise button, so `MadsMainCruiseAllowed` cannot start steering.
+`Mads` lets RivPilot steer independently of cruise. Pressing down requests stock ACC. When `MadsUnifiedEngagementMode` is on, successful ACC engagement also enables steering. If cruise ends while steering stays active, a chime and a three-second reminder prompt you to control speed manually. Rivian has no main cruise button, so `MadsMainCruiseAllowed` cannot start steering.
 
 | MadsSteeringMode | Brake behavior | MADS bits in alternativeExperience |
 | --- | --- | ---: |
@@ -39,9 +39,13 @@ MADS off contributes zero bits. Torque owners retain sunnypilot’s limited sett
 
 ### Turning RivPilot off with angle steering and MADS
 
-Click the stalk up once to turn off both cruise and steering, even during a lane change or brake pause. Either detent works. The display says **RivPilot Off**. Release the stalk before making another request.
+Click the stalk up once to turn off both cruise and steering, even during a lane change or brake pause. Either detent works. The display says **RivPilot Off**. This works even at a stop.
 
-With both off, tap up lightly and release within one second for steering alone. A full pull up never engages steering. In Drive, press down to engage cruise with steering (with unified engagement on). The brake setting still controls what happens when you press the pedal. Park and Reverse end steering.
+After canceling, leave the stalk centered for **0.75 seconds** before tapping up for steering alone. Another upward tap restarts the wait. Missing stalk frames interrupt the neutral interval. A down press for cruise has no such wait.
+
+With both off, tap up lightly in Drive at or above 5 mph and release in under one second for steering alone. A full pull up never engages steering. Below 5 mph, pressing down with cruise off leaves steering unchanged.
+
+Shifting out of Drive at a stop silently pauses steering-only assistance. Returning to Drive can resume it once Panda confirms permission and other engagement conditions allow. To keep steering off, click up before shifting. The brake setting still controls what happens when you press the pedal.
 
 The controller stops requesting steering on cancellation. Panda grants permission on a light upward edge without cruise, even if already permitted. It clears unused lateral permission after three disengaged heartbeat checks. A new light click starts that count over. RivPilot waits for neutral before accepting a tap so moving through the first detent cannot engage steering on a full pull.
 

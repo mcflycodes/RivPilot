@@ -53,7 +53,8 @@ class TestSteeringOnlyStatus(unittest.TestCase):
         r.tap()
       r.step()
       am = AlertManager()
-      for frame, request in enumerate((1, 2, 1, 0, 1, 0), start=1):
+      requests = (1, 2, 1, 0, 1, 0) + (0,) * 74 + (1, 0)
+      for frame, request in enumerate(requests, start=1):
         r.truck.stalk = request
         if frame == 2:
           r.truck.acc = False
@@ -67,7 +68,7 @@ class TestSteeringOnlyStatus(unittest.TestCase):
         am.process_alerts(frame, clear)
         sounds = [a for a in alerts if a.audible_alert == log.SelfdriveState.AudibleAlert.disengage]
         self.assertEqual(len(sounds), int(frame == 1))
-        self.assertEqual(am.current_alert.event_type == "rivianOff", frame < 6)
+        self.assertEqual(am.current_alert.event_type == "rivianOff", frame < len(requests))
       self.assertTrue(r.mads.active)
 
   def test_cruise_off_notice(self):
