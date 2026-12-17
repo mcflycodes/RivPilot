@@ -210,6 +210,16 @@ class TestHarnessDetection(unittest.TestCase):
     truck.step(extra_rx=[truck._msg("pt", "ACM_lkaHbaCmd", 192, {"ACM_lkaStrToqReq": 2, "ACM_lkaActToi": 1})])
     self.assertTrue(truck.CS.permission_lost)
 
+  def test_idle_torque_echo_does_not_hide_a_request(self):
+    truck = Truck()
+    truck.run(5)
+    idle = truck._msg("pt", "ACM_lkaHbaCmd", 192, {"ACM_lkaStrToqReq": 0, "ACM_lkaActToi": 0})
+    for torque, active in ((0, 0), (0, 1), (-1, 0), (1, 1)):
+      echo = truck._msg("pt", "ACM_lkaHbaCmd", 192, {"ACM_lkaStrToqReq": torque, "ACM_lkaActToi": active})
+      truck.step(extra_rx=[idle, echo, idle])
+      self.assertEqual(truck.CS.torque_tx_refused, bool(torque or active))
+      self.assertEqual(truck.CS.permission_lost, bool(torque or active))
+
   def test_refused_controls(self):
     truck = Truck(True, True, True)
     truck.engage_acc()

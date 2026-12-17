@@ -114,7 +114,9 @@ class HarnessCarState:
       self.acc_fault_recorder.update(ret, cp, cp_cam)
       self.update_steering(ret, cp)
       self.acm_fault_supervisor_state = int(cp_cam.vl["ACM_Status"]["ACM_FaultSupervisorState"])
-      self.torque_tx_refused = bool(can_parsers[Bus.main].vl_all["ACM_lkaHbaCmd"]["ACM_lkaStrToqReq"])
+      # NO_OUTPUT echoes idle frames too. Either an active bit or torque is a request.
+      refused = can_parsers[Bus.main].vl_all["ACM_lkaHbaCmd"]
+      self.torque_tx_refused = any(refused["ACM_lkaActToi"]) or any(refused["ACM_lkaStrToqReq"])
       vdm_adas_status = self.filter_stalk_requests(vdm_adas_status, ret, cp)
       self.permission_lost = self.lateral_permission_lost(ret, cp, can_parsers[Bus.main]) or self.transport_lost
       self.transport_lost = False
