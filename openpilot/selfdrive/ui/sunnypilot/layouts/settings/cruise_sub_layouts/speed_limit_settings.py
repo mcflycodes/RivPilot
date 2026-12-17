@@ -96,9 +96,11 @@ class SpeedLimitSettingsLayout(Widget):
       self._speed_limit_value_offset
     ]
     self._generic_items = items
+    self._camera_mode = simple_button_item_sp(lambda: tr("Camera limit") + " · " + rivian_camera.label(False),
+                                             callback=lambda: rivian_camera.cycle(False), enabled=ui_state.is_offroad, button_width=1000)
+    self._camera_mode.set_description(rivian_camera.MODE_HELP)
     self._camera_items = [
-      simple_button_item_sp(lambda: tr("Camera limit") + " · " + rivian_camera.label(False),
-                            callback=lambda: rivian_camera.cycle(False), enabled=ui_state.is_offroad, button_width=1000),
+      self._camera_mode,
       simple_button_item_sp(lambda: tr("Limit offset") + " · " + rivian_camera.label(True),
                             callback=lambda: rivian_camera.cycle(True), enabled=ui_state.is_offroad, button_width=1000),
     ]
@@ -189,6 +191,7 @@ class SpeedLimitSettingsLayout(Widget):
     self._current_panel = PanelType.SETTINGS
     self._scroller.show_event()
     self._speed_limit_mode.show_description(True)
+    self._camera_mode.show_description(True)
 
   def hide_event(self):
     self._current_panel = PanelType.SETTINGS
