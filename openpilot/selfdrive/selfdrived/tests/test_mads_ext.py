@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 from opendbc.car import structs
 from opendbc.car.rivian.tests.harness_sim import Truck
+from openpilot.cereal import log
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.selfdrived.events import Events, ET
 from openpilot.selfdrive.selfdrived.state import StateMachine
@@ -16,7 +17,8 @@ from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 
 class Samples(dict):
   def __init__(self):
-    super().__init__(pandaStates=[SimpleNamespace(safetyModel=structs.CarParams.SafetyModel.rivian, controlsAllowedLateral=True)])
+    panda = SimpleNamespace(safetyModel=structs.CarParams.SafetyModel.rivian, controlsAllowedLateral=True, ignitionLine=False, ignitionCan=True)
+    super().__init__(pandaStates=[panda])
     self.frame = 0
     self.updated = {"pandaStates": True}
     self.recv_frame = {"pandaStates": 0}
@@ -312,6 +314,93 @@ class TestMads(unittest.TestCase):
           r.step()
         self.assertFalse(r.enabled or r.mads.enabled)
         self.assertTrue(r.events.has(E.controlsMismatch))
+
+  def test_shutdown_idle_refusal_either_order(self):
+    for paused in (True, False):
+      for refusal_first in (True, False):
+        r = Rig(1)
+        t = r.truck
+        t.acc = not paused
+        if paused:
+          r.tap()
+          t.brake = True
+        t.speed = 0.
+        r.step()
+        self.assertTrue(r.mads.enabled)
+        self.assertEqual(r.mads.active, not paused)
+        ps = r.sm["pandaStates"][0]
+        idle = t._msg("pt", "ACM_lkaHbaCmd", 192, {"ACM_lkaActToi": 0, "ACM_lkaStrToqReq": 0})
+        if refusal_first:
+          t.echo = [idle]
+          r.step()
+          self.assertFalse(t.CS.torque_tx_refused or r.events.has(E.controlsMismatch))
+          self.assertTrue(r.mads.enabled)
+        ps.ignitionCan = False
+        if refusal_first:
+          ps.safetyModel = structs.CarParams.SafetyModel.noOutput
+          r.step(E.controlsMismatch, loss=True)
+        else:
+          r.step()
+        self.assertFalse(r.enabled or r.mads.enabled or r.events.has(E.controlsMismatch))
+        t.echo = [idle]
+        ps.safetyModel = structs.CarParams.SafetyModel.noOutput
+        r.step(E.controlsMismatch, loss=True)
+        self.assertFalse(r.enabled or r.mads.enabled or r.events.has(E.controlsMismatch))
+        self.assertFalse(r.events.create_alerts(r.state_machine.current_alert_types))
+        self.assertFalse(r.events_sp.create_alerts(r.state_machine.current_alert_types))
+
+  def test_shutdown_requires_known_fresh_ignition_off(self):
+    for fault in ("line", "can", "unknown", "invalid", "stale", "empty", "extra", "silent"):
+      r = Rig()
+      r.tap()
+      r.truck.speed = 0.
+      r.truck.gear = 1
+      ps = r.sm["pandaStates"][0]
+      ps.ignitionCan = fault == "can"
+      ps.ignitionLine = fault == "line"
+      ps.safetyModel = structs.CarParams.SafetyModel.noOutput
+      if fault == "unknown":
+        ps.ignitionCan = None
+      elif fault == "empty":
+        r.sm["pandaStates"] = []
+      elif fault == "extra":
+        r.sm["pandaStates"].append(ps)
+      elif fault == "silent":
+        ps.safetyModel = structs.CarParams.SafetyModel.silent
+      elif fault == "invalid":
+        r.sm.valid["pandaStates"] = False
+      elif fault == "stale":
+        r.sm.frame += 26
+      r.step(fresh=fault != "stale", loss=True)
+      self.assertTrue(r.events.has(E.controlsMismatch), fault)
+      self.assertTrue(ET.IMMEDIATE_DISABLE in r.state_machine.current_alert_types)
+
+  def test_moving_permission_loss_is_immediate(self):
+    for fault in ("unplug", "mode", "ignition", "torque", "active", "angle"):
+      r = Rig()
+      r.tap()
+      r.step()
+      t = r.truck
+      ps = r.sm["pandaStates"][0]
+      if fault == "unplug":
+        r.sm["pandaStates"] = []
+      elif fault == "mode":
+        ps.safetyModel = structs.CarParams.SafetyModel.noOutput
+      elif fault == "ignition":
+        ps.ignitionCan = False
+      elif fault == "angle":
+        t.echo = [t._msg("pt", "ACM_SteeringControl", 192, {"ACM_EacEnabled": 1})]
+      else:
+        t.echo = [t._msg("pt", "ACM_lkaHbaCmd", 192, {"ACM_lkaActToi": int(fault == "active"), "ACM_lkaStrToqReq": int(fault == "torque")}),
+                  t._msg("pt", "ACM_lkaHbaCmd", 192, {"ACM_lkaActToi": 0, "ACM_lkaStrToqReq": 0})]
+      r.step()
+      self.assertFalse(r.mads.enabled, fault)
+      self.assertTrue(r.events.has(E.controlsMismatch), fault)
+      alerts = r.events.create_alerts(r.state_machine.current_alert_types)
+      self.assertTrue(any(a.audible_alert == log.SelfdriveState.AudibleAlert.warningImmediateSystem for a in alerts), fault)
+      ps.ignitionCan = True
+      r.step()
+      self.assertFalse(r.mads.enabled)
 
   def test_parking_and_faults(self):
     for event in (E.doorOpen, E.seatbeltNotLatched, E.wrongGear, E.reverseGear):
