@@ -167,20 +167,40 @@ class TestRivianSettings(OpenpilotTestCase):
     resolver.speedLimitLastValid = True
     state = SimpleNamespace(sm=sm, is_metric=False, started=True, received_since_started=lambda _: True)
     with (patch.object(camera, "ui_state", state), patch.object(camera, "rl") as rl,
+          patch.object(camera, "_draw_memory_bubble") as bubble,
           patch.object(camera, "measure_text_cached", return_value=SimpleNamespace(x=42))):
       rect = SimpleNamespace(x=0, y=0, width=464)
       sm.all_checks.return_value = False
       camera.draw_camera_limit(rect, None)
       rl.draw_rectangle.assert_not_called()
+      bubble.assert_not_called()
       sm.all_checks.return_value = True
-      for mici, held in ((False, "HELD"), (True, "LAST")):
-        for live, expected in ((True, ["LIMIT", "50"]), (False, [held, "80"])):
-          resolver.speedLimitValid = live
-          state.is_metric = not live
-          rl.reset_mock()
-          camera.draw_camera_limit(rect, None, mici=mici)
-          self.assertEqual([call.args[1] for call in rl.draw_text_ex.call_args_list], expected)
-          self.assertEqual(rl.draw_rectangle.call_args.args[-1], rl.WHITE if live else rl.ORANGE)
+      resolver.speedLimitLastValid = False
+      camera.draw_camera_limit(rect, None)
+      rl.draw_rectangle.assert_not_called()
+      bubble.assert_not_called()
+      resolver.speedLimitLastValid = True
+
+      for mici, width in ((False, 2160), (True, 464), (True, 275)):
+        for metric, speed in ((False, "50"), (True, "80")):
+          with self.subTest(mici=mici, width=width, metric=metric):
+            rect.width = width
+            state.is_metric = metric
+            resolver.speedLimitValid = True
+            rl.reset_mock()
+            bubble.reset_mock()
+            camera.draw_camera_limit(rect, None, mici=mici)
+            bubble.assert_not_called()
+            sign_rectangles = rl.draw_rectangle.call_args_list.copy()
+            self.assertEqual(sign_rectangles[-1].args[-1], rl.WHITE)
+            self.assertEqual([call.args[1] for call in rl.draw_text_ex.call_args_list], ["LIMIT", speed])
+
+            resolver.speedLimitValid = False
+            rl.reset_mock()
+            camera.draw_camera_limit(rect, None, mici=mici)
+            bubble.assert_called_once()
+            self.assertEqual(rl.draw_rectangle.call_args_list, sign_rectangles)
+            self.assertEqual([call.args[1] for call in rl.draw_text_ex.call_args_list], ["LIMIT", speed])
 
 
 class TestGapSettings(OpenpilotTestCase):
