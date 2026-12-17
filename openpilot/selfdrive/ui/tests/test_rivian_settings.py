@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 os.environ.setdefault("RAYLIB_BACKEND", "headless")
 
 from openpilot.common.constants import CV
+from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.ui.sunnypilot import rivian_camera as camera
@@ -51,7 +52,8 @@ class TestRivianSettings(OpenpilotTestCase):
     hud._personality_alpha_filter = MagicMock(x=1.)
     hud.blind_spot_indicators = MagicMock()
     hud._font_bold = MagicMock()
-    with patch.object(HudRenderer, "_render"), patch.object(camera, "is_rivian", return_value=True), patch.object(camera, "draw_camera_limit") as draw:
+    with (patch.object(HudRenderer, "_render"), patch.object(camera, "is_rivian", return_value=True),
+          patch.object(hud, "_use_rivian_set_speed", return_value=False), patch.object(camera, "draw_camera_limit") as draw):
       hud._render(camera.rl.Rectangle(0, 0, 464, 240))
       hud._personality_alpha_filter.x = 0.
       hud._render(camera.rl.Rectangle(0, 0, 275, 240))
@@ -59,24 +61,104 @@ class TestRivianSettings(OpenpilotTestCase):
       hud._render(camera.rl.Rectangle(0, 0, 464, 240))
       draw.assert_called_once()
 
+  def test_persistent_max_and_profile_share_top_with_sign(self):
+    from openpilot.selfdrive.ui.sunnypilot.mici.onroad import hud_renderer as hud_module
+    hud = hud_module.HudRendererSP.__new__(hud_module.HudRendererSP)
+    hud.blind_spot_indicators = MagicMock()
+    hud._font_bold = hud._font_display = hud._font_semi_bold = MagicMock()
+    hud._torque_bar = MagicMock()
+    hud._personality = "standard"
+    hud._personality_alpha_filter = FirstOrderFilter(0., 0.1, 1 / 60)
+    hud._engaged = hud._sp_engaged = True
+    hud.set_speed = 120
+    hud.v_ego_cluster_seen = False
+    hud._set_speed_changed_time = 1.
+    hud._show_personality = False
+    car_state = SimpleNamespace(vCruiseCluster=120, vEgoCluster=25, cruiseState=SimpleNamespace(enabled=True))
+    selfdrive_state = SimpleNamespace(enabled=True, personality="standard")
+    sm = MagicMock()
+    sm.__getitem__.side_effect = {"carState": car_state, "selfdriveState": selfdrive_state}.__getitem__
+    cp = SimpleNamespace(brand="rivian", openpilotLongitudinalControl=True)
+    state = SimpleNamespace(CP=cp, sm=sm, engaged=True, is_metric=False, received_since_started=lambda _: True)
+
+    with (patch.object(hud_module, "ui_state", state), patch.object(camera, "ui_state", state),
+          patch.object(hud_module.HudRenderer, "_draw_model_source"),
+          patch("openpilot.selfdrive.ui.mici.onroad.hud_renderer.ui_state", state),
+          patch.object(hud_module.rl, "get_time", return_value=20.) as clock,
+          patch.object(hud_module, "measure_text_cached", return_value=SimpleNamespace(x=90)),
+          patch.object(hud_module, "_draw_text") as text, patch.object(camera, "draw_camera_limit") as sign):
+      for width, metric, speed in ((464, False, "75"), (275, True, "120")):
+        with self.subTest(width=width):
+          hud._can_draw_top_icons = True
+          state.is_metric = metric
+          selfdrive_state.personality = "standard"
+          hud._update_state()
+          clock.return_value += 5.
+          hud._personality_alpha_filter.x = 0.
+          text.reset_mock()
+          sign.reset_mock()
+          rect = camera.rl.Rectangle(0, 0, width, 240)
+          hud._render(rect)
+          self.assertEqual([call.args[1] for call in text.call_args_list], [speed, "MAX"])
+          sign.assert_called_once_with(rect, hud._font_bold, mici=True)
+          self.assertFalse(hud.drawing_top_icons())
+          blind_spot_rect = hud.blind_spot_indicators.render.call_args.args[0]
+          self.assertEqual(blind_spot_rect.x, 40 if width == 275 else 0)
+          self.assertEqual(blind_spot_rect.x + blind_spot_rect.width, width)
+
+          selfdrive_state.personality = "aggressive"
+          hud._update_state()
+          clock.return_value += 0.1
+          text.reset_mock()
+          hud._render(rect)
+          self.assertEqual([call.args[1] for call in text.call_args_list], [speed, "MAX", "aggressive"])
+
+      hud._can_draw_top_icons = False
+      text.reset_mock()
+      sign.reset_mock()
+      hud._render(rect)
+      text.assert_not_called()
+      sign.assert_not_called()
+      with (patch.object(hud_module.HudRenderer, "render_steering_wheel"),
+            patch.object(hud_module.rl, "draw_text_ex") as draw):
+        hud.render_steering_wheel(camera.rl.Rectangle(0, 0, 72, 240))
+        self.assertEqual(draw.call_args.args[1], "MAX 120")
+
+      hud._can_draw_top_icons = True
+      for selfdrive_enabled, acc_enabled in ((False, True), (True, False), (False, False)):
+        selfdrive_state.enabled, car_state.cruiseState.enabled = selfdrive_enabled, acc_enabled
+        hud._update_state()
+        clock.return_value += 5.
+        text.reset_mock()
+        hud._render(rect)
+        self.assertFalse(any(call.args[1] == "MAX" for call in text.call_args_list))
+
+      with patch.object(hud_module.HudRenderer, "_draw_set_speed") as base_draw:
+        for cp.brand, cp.openpilotLongitudinalControl in (("toyota", True), ("rivian", False)):
+          hud._draw_set_speed(rect)
+        self.assertEqual(base_draw.call_count, 2)
+
   def test_stale_and_units(self):
     sm = MagicMock()
     resolver = sm.__getitem__.return_value.speedLimit.resolver
     resolver.speedLimitLast = 50 * CV.MPH_TO_MS
     resolver.speedLimitLastValid = True
     state = SimpleNamespace(sm=sm, is_metric=False, started=True, received_since_started=lambda _: True)
-    with patch.object(camera, "ui_state", state), patch.object(camera, "rl") as rl, patch.object(camera, "measure_text_cached"):
+    with (patch.object(camera, "ui_state", state), patch.object(camera, "rl") as rl,
+          patch.object(camera, "measure_text_cached", return_value=SimpleNamespace(x=42))):
       rect = SimpleNamespace(x=0, y=0, width=464)
       sm.all_checks.return_value = False
       camera.draw_camera_limit(rect, None)
       rl.draw_rectangle.assert_not_called()
       sm.all_checks.return_value = True
-      for live, expected in ((True, ["LIMIT", "50"]), (False, ["HELD", "80"])):
-        resolver.speedLimitValid = live
-        state.is_metric = not live
-        rl.reset_mock()
-        camera.draw_camera_limit(rect, None)
-        self.assertEqual([call.args[1] for call in rl.draw_text_ex.call_args_list], expected)
+      for mici, held in ((False, "HELD"), (True, "LAST")):
+        for live, expected in ((True, ["LIMIT", "50"]), (False, [held, "80"])):
+          resolver.speedLimitValid = live
+          state.is_metric = not live
+          rl.reset_mock()
+          camera.draw_camera_limit(rect, None, mici=mici)
+          self.assertEqual([call.args[1] for call in rl.draw_text_ex.call_args_list], expected)
+          self.assertEqual(rl.draw_rectangle.call_args.args[-1], rl.WHITE if live else rl.ORANGE)
 
 
 class TestGapSettings(OpenpilotTestCase):
