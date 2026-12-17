@@ -1,3 +1,5 @@
+import math
+
 import raylib_nb as rl
 
 from openpilot.common.constants import CV
@@ -13,14 +15,39 @@ MODE_HELP = ("A thought bubble marks the last sign’s limit (may be outdated). 
 OFFSET_HELP = "Profile uses each driving profile’s speed setting. A percentage applies to all profiles."
 MICI_NARROW_WIDTH = 400
 
-_BUBBLE_FILL = rl.Color(243, 247, 250, 194)
-_BUBBLE_DOTS = rl.Color(21, 28, 36, 230)
-# Center followed by the cloud's closed outline, wound counterclockwise in screen space.
-_BUBBLE_CLOUD = tuple(rl.Vector2(x, y) for x, y in (
-  (0, 0), (-14, 0), (-13, 3), (-11, 5), (-8, 6), (-5, 5), (-3, 7), (0, 8), (3, 8), (6, 6),
-  (9, 6), (12, 4), (14, 1), (14, -2), (13, -4), (11, -6), (8, -7), (5, -6), (3, -9),
-  (0, -10), (-3, -9), (-6, -7), (-7, -5), (-10, -5), (-13, -3), (-14, 0),
-))
+_BUBBLE_FILL = rl.Color(240, 244, 248, 205)
+_BUBBLE_INK = rl.Color(16, 22, 28, 235)
+_BUBBLE_LOBES = ((-9.5, 2, 6.5), (-2, -4, 8), (7, -2.5, 7), (10, 3.5, 5.5), (0, 4, 7))
+
+
+def _trace_cloud():
+  points = []
+  for index in range(40):
+    angle = -math.tau * index / 40  # Counterclockwise in screen space.
+    dx, dy = math.cos(angle), math.sin(angle)
+    distance = 0.
+    for x, y, radius in _BUBBLE_LOBES:
+      # The farther intersection of this ray with the lobe's circle.
+      projection = dx * x + dy * y
+      discriminant = projection ** 2 - (x ** 2 + y ** 2 - radius ** 2)
+      if discriminant >= 0:
+        distance = max(distance, projection + math.sqrt(discriminant))
+    points.append((dx * distance, dy * distance))
+  return (*points, points[0])
+
+
+def _bubble_geometry(cloud, scale, anchor, trail, dot_spacing, dot_radius):
+  # Cache cloud vertices and circles in the same local space as the fan.
+  outline = tuple(rl.Vector2(x * scale, y * scale) for x, y in cloud)
+  fan = (rl.Vector2(0, 0), *outline)
+  circles = tuple((rl.Vector2(x - anchor[0], y - anchor[1]), radius) for x, y, radius in trail)
+  dots = tuple(rl.Vector2(x, 0.5) for x in (-dot_spacing, 0, dot_spacing))
+  return anchor, outline, fan, circles, dots, dot_radius
+
+
+_CLOUD = _trace_cloud()
+_WIDE_BUBBLE = _bubble_geometry(_CLOUD, 1.0, (24, -30), ((4, -4, 1.6), (9, -12, 2.4)), 7, 2.0)
+_NARROW_BUBBLE = _bubble_geometry(_CLOUD, 0.85, (-12, 12), ((5, -10, 1.4), (3, -2, 1.9)), 6, 1.8)
 
 
 def is_rivian():
@@ -53,17 +80,20 @@ def cycle(offset):
     params.put("SpeedLimitMode", choice, block=True)
 
 
-def _draw_memory_bubble(x: int, y: int):
-  # Fill the lobes as one shape so translucent areas never blend over each other.
+def _draw_memory_bubble(right: int, bottom: int, *, compact: bool):
+  anchor, outline, fan, trail, dots, dot_radius = _NARROW_BUBBLE if compact else _WIDE_BUBBLE
   rl.rl_push_matrix()
-  rl.rl_translatef(x, y, 0)
-  rl.draw_triangle_fan(_BUBBLE_CLOUD, len(_BUBBLE_CLOUD), _BUBBLE_FILL)
-  rl.rl_pop_matrix()
+  rl.rl_translatef(right + anchor[0], bottom + anchor[1], 0)
+  for center, radius in trail:
+    rl.draw_circle_v(center, radius, _BUBBLE_FILL)
+    rl.draw_ring(center, radius, radius + 1.2, 0, 360, 16, _BUBBLE_INK)
 
-  rl.draw_circle(x + 11, y - 12, 2.6, _BUBBLE_FILL)
-  rl.draw_circle(x + 12, y - 19, 2.0, _BUBBLE_FILL)
-  for dx in (-6, 0, 6):
-    rl.draw_circle(x + dx, y, 1.4, _BUBBLE_DOTS)
+  # Fill the lobes as one shape so their translucent areas never stack.
+  rl.draw_triangle_fan(fan, len(fan), _BUBBLE_FILL)
+  rl.draw_spline_linear(outline, len(outline), 1.5, _BUBBLE_INK)
+  for center in dots:
+    rl.draw_circle_v(center, dot_radius, _BUBBLE_INK)
+  rl.rl_pop_matrix()
 
 
 def draw_camera_limit(rect, font, *, mici: bool = False):
@@ -86,5 +116,4 @@ def draw_camera_limit(rect, font, *, mici: bool = False):
     rl.draw_text_ex(font, text, rl.Vector2(x + (width - text_width) / 2, y + dy), size, 0, rl.BLACK)
 
   if not resolver.speedLimitValid:
-    # Navigation leaves just 12 px beside the sign, so tuck the cloud below its corner.
-    _draw_memory_bubble(x + width - 7, y + height + (7 if compact else -6))
+    _draw_memory_bubble(x + width, y + height, compact=compact)

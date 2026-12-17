@@ -2,6 +2,8 @@ import os
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
+
 os.environ.setdefault("RAYLIB_BACKEND", "headless")
 
 from openpilot.common.constants import CV
@@ -201,6 +203,56 @@ class TestRivianSettings(OpenpilotTestCase):
             bubble.assert_called_once()
             self.assertEqual(rl.draw_rectangle.call_args_list, sign_rectangles)
             self.assertEqual([call.args[1] for call in rl.draw_text_ex.call_args_list], ["LIMIT", speed])
+
+
+  def test_remembered_limit_draws_inside_each_viewport(self):
+    rl = camera.rl
+    sm = MagicMock()
+    resolver = sm.__getitem__.return_value.speedLimit.resolver
+    resolver.speedLimitLast = 110 / CV.MS_TO_KPH
+    resolver.speedLimitLastValid = True
+    state = SimpleNamespace(sm=sm, is_metric=True, started=True, received_since_started=lambda _: True)
+
+    rl.init_window(2200, 270, "camera limit")
+    try:
+      font = rl.get_font_default()
+      with patch.object(camera, "ui_state", state):
+        # Each viewport has an offset so drawing outside it appears in the capture.
+        for mici, width, sign_size, corner, center in (
+          (True, 464, (84, 88), (425, 114), (449, 84)),
+          (True, 275, (68, 60), (275, 86), (263, 98)),
+          (False, 2160, (84, 88), (2121, 122), (2145, 92)),
+        ):
+          with self.subTest(mici=mici, width=width):
+            rect = rl.Rectangle(12, 16, width, 240)
+            captures = []
+            for live in (True, False):
+              resolver.speedLimitValid = live
+              with patch.object(rl, "rl_translatef", wraps=rl.rl_translatef) as translate:
+                rl.begin_drawing()
+                rl.clear_background(rl.WHITE)
+                camera.draw_camera_limit(rect, font, mici=mici)
+                rl.end_drawing()
+                if live:
+                  translate.assert_not_called()
+                else:
+                  translate.assert_called_once_with(*center, 0)
+              captures.append(rl.cpu.screen()[::-1, :, :3].copy())
+
+            live_sign, remembered_sign = captures
+            bottom_y, right_x = corner[1], corner[0]
+            sign_width, sign_height = sign_size
+            sign_area = np.s_[bottom_y - sign_height:bottom_y, right_x - sign_width:right_x]
+            np.testing.assert_array_equal(live_sign[sign_area], remembered_sign[sign_area])
+
+            ys, xs = np.where(np.any(live_sign != remembered_sign, axis=-1))
+            self.assertGreater(xs.size, 0)
+            self.assertGreaterEqual(xs.min(), rect.x)
+            self.assertGreaterEqual(ys.min(), rect.y)
+            self.assertLess(xs.max(), rect.x + rect.width)
+            self.assertLess(ys.max(), rect.y + rect.height)
+    finally:
+      rl.close_window()
 
 
 class TestGapSettings(OpenpilotTestCase):
