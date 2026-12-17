@@ -46,7 +46,9 @@ def _bubble_geometry(cloud, scale, anchor, trail, dot_spacing, dot_radius):
 
 
 _CLOUD = _trace_cloud()
-_WIDE_BUBBLE = _bubble_geometry(_CLOUD, 1.0, (24, -30), ((4, -4, 1.6), (9, -12, 2.4)), 7, 2.0)
+# Wide mici anchors at the sign's upper-left; the other layouts use its lower-right.
+_WIDE_BUBBLE = _bubble_geometry(_CLOUD, 1.0, (-34, 8), ((-7, 17, 1.6), (-13, 12, 2.4)), 7, 2.0)
+_LARGE_BUBBLE = _bubble_geometry(_CLOUD, 1.0, (24, -30), ((4, -4, 1.6), (9, -12, 2.4)), 7, 2.0)
 _NARROW_BUBBLE = _bubble_geometry(_CLOUD, 0.85, (-12, 12), ((5, -10, 1.4), (3, -2, 1.9)), 6, 1.8)
 
 
@@ -80,10 +82,10 @@ def cycle(offset):
     params.put("SpeedLimitMode", choice, block=True)
 
 
-def _draw_memory_bubble(right: int, bottom: int, *, compact: bool):
-  anchor, outline, fan, trail, dots, dot_radius = _NARROW_BUBBLE if compact else _WIDE_BUBBLE
+def _draw_memory_bubble(x: int, y: int, geometry):
+  anchor, outline, fan, trail, dots, dot_radius = geometry
   rl.rl_push_matrix()
-  rl.rl_translatef(right + anchor[0], bottom + anchor[1], 0)
+  rl.rl_translatef(x + anchor[0], y + anchor[1], 0)
   for center, radius in trail:
     rl.draw_circle_v(center, radius, _BUBBLE_FILL)
     rl.draw_ring(center, radius, radius + 1.2, 0, 360, 16, _BUBBLE_INK)
@@ -96,7 +98,7 @@ def _draw_memory_bubble(right: int, bottom: int, *, compact: bool):
   rl.rl_pop_matrix()
 
 
-def draw_camera_limit(rect, font, *, mici: bool = False):
+def draw_camera_limit(rect, font, *, mici: bool = False, rivian_hud: bool = True):
   service = "longitudinalPlanSP"
   if not ui_state.started or not ui_state.received_since_started(service) or not ui_state.sm.all_checks([service]):
     return
@@ -104,10 +106,11 @@ def draw_camera_limit(rect, font, *, mici: bool = False):
   if not resolver.speedLimitLastValid:
     return
   speed = round(resolver.speedLimitLast * (CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH))
-  compact = mici and rect.width < MICI_NARROW_WIDTH
+  narrow = mici and rect.width < MICI_NARROW_WIDTH
+  compact = narrow and rivian_hud
   width, height = (68, 60) if compact else (84, 88)
   right_margin = 12 if compact else 51
-  x, y = int(rect.x + rect.width - right_margin - width), int(rect.y + (10 if mici else 18))
+  x, y = int(rect.x + rect.width - right_margin - width), int(rect.y + (10 if mici and rivian_hud else 18))
   rl.draw_rectangle(x, y, width, height, rl.BLACK)
   rl.draw_rectangle(x + 3, y + 3, width - 6, height - 6, rl.WHITE)
   number_size = (30 if speed >= 100 else 34) if compact else (42 if speed >= 100 else 49)
@@ -116,4 +119,7 @@ def draw_camera_limit(rect, font, *, mici: bool = False):
     rl.draw_text_ex(font, text, rl.Vector2(x + (width - text_width) / 2, y + dy), size, 0, rl.BLACK)
 
   if not resolver.speedLimitValid:
-    _draw_memory_bubble(x + width, y + height, compact=compact)
+    if mici and not narrow:
+      _draw_memory_bubble(x, y, _WIDE_BUBBLE)
+    else:
+      _draw_memory_bubble(x + width, y + height, _NARROW_BUBBLE if compact else _LARGE_BUBBLE)

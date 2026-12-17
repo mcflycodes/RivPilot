@@ -280,7 +280,9 @@ class AugmentedRoadView(CameraView):
     self._alert_renderer.render(self._content_rect)
     self._hud_renderer.render(self._content_rect)
 
-    self._confidence_ball.set_hidden(show_navigation or (alert_to_render is not None and not not_animating_out))
+    # Hide immediately when the camera viewport moves beside navigation.
+    self._confidence_ball.set_hidden(show_navigation or (alert_to_render is not None and not not_animating_out),
+                                     immediate=show_navigation)
     self._confidence_ball.render(self._content_rect)
 
     # Draw fake rounded border

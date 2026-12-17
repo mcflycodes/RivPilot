@@ -71,8 +71,9 @@ class TestRivianSettings(OpenpilotTestCase):
       hud._personality_alpha_filter.x = 0.
       hud._render(camera.rl.Rectangle(0, 0, 275, 240))
       draw.assert_not_called()
-      hud._render(camera.rl.Rectangle(0, 0, 464, 240))
-      draw.assert_called_once()
+      rect = camera.rl.Rectangle(0, 0, 464, 240)
+      hud._render(rect)
+      draw.assert_called_once_with(rect, hud._font_bold, mici=True, rivian_hud=False)
 
   def test_persistent_max_and_profile_share_top_with_sign(self):
     from openpilot.selfdrive.ui.sunnypilot.mici.onroad import hud_renderer as hud_module
@@ -206,6 +207,8 @@ class TestRivianSettings(OpenpilotTestCase):
 
 
   def test_remembered_limit_draws_inside_each_viewport(self):
+    from openpilot.selfdrive.ui.mici.onroad import confidence_ball
+
     rl = camera.rl
     sm = MagicMock()
     resolver = sm.__getitem__.return_value.speedLimit.resolver
@@ -219,7 +222,7 @@ class TestRivianSettings(OpenpilotTestCase):
       with patch.object(camera, "ui_state", state):
         # Each viewport has an offset so drawing outside it appears in the capture.
         for mici, width, sign_size, corner, center in (
-          (True, 464, (84, 88), (425, 114), (449, 84)),
+          (True, 464, (84, 88), (425, 114), (307, 34)),
           (True, 275, (68, 60), (275, 86), (263, 98)),
           (False, 2160, (84, 88), (2121, 122), (2145, 92)),
         ):
@@ -247,12 +250,30 @@ class TestRivianSettings(OpenpilotTestCase):
 
             ys, xs = np.where(np.any(live_sign != remembered_sign, axis=-1))
             self.assertGreater(xs.size, 0)
-            self.assertGreaterEqual(xs.min(), rect.x)
-            self.assertGreaterEqual(ys.min(), rect.y)
-            self.assertLess(xs.max(), rect.x + rect.width)
-            self.assertLess(ys.max(), rect.y + rect.height)
+            self.assertGreaterEqual(xs.min() - rect.x, 4)
+            self.assertGreaterEqual(ys.min() - rect.y, 4)
+            self.assertGreaterEqual(rect.x + rect.width - (xs.max() + 1), 4)
+            self.assertGreaterEqual(rect.y + rect.height - (ys.max() + 1), 4)
+            if mici and width >= camera.MICI_NARROW_WIDTH:
+              inset = confidence_ball.STATUS_DOT_RADIUS + confidence_ball.STATUS_DOT_MARGIN
+              glow = confidence_ball.STATUS_DOT_RADIUS + max(confidence_ball.SHADOW_QUANTILES) * confidence_ball.SHADOW_SIGMA
+              travel = rl.Rectangle(rect.x + rect.width - inset - glow, rect.y + inset + confidence_ball.SHADOW_OFFSET - glow,
+                                    2 * glow, rect.height - 2 * inset + 2 * glow)
+              bubble_with_clearance = rl.Rectangle(xs.min() - 4, ys.min() - 4, xs.max() - xs.min() + 9, ys.max() - ys.min() + 9)
+              self.assertFalse(rl.check_collision_recs(bubble_with_clearance, travel))
     finally:
       rl.close_window()
+
+
+  def test_confidence_ball_hides_before_navigation_draw(self):
+    from openpilot.selfdrive.ui.mici.onroad import confidence_ball
+
+    ball = confidence_ball.ConfidenceBall()
+    self.assertEqual(ball._alpha_filter.x, 1.)
+    ball.set_hidden(True, immediate=True)
+    with patch.object(confidence_ball, "draw_circle_gradient") as draw:
+      ball._render(None)
+      draw.assert_not_called()
 
 
 class TestGapSettings(OpenpilotTestCase):
