@@ -292,7 +292,8 @@ class DeviceSP:
     if not awake or not _ui_state.started:
       return cur_brightness
 
-    if _ui_state.sm['selfdriveState'].alertSize != log.SelfdriveState.AlertSize.none:
+    ss = _ui_state.sm['selfdriveState']
+    if ss.alertSize != log.SelfdriveState.AlertSize.none or (ss.alertType == "e2eChime/permanent" and ss.alertText1):
       return max(auto_floor, cur_brightness)
 
     if _ui_state.onroad_brightness_timer != 0:

@@ -12,6 +12,17 @@ from openpilot.selfdrive.ui.sunnypilot import rivian_camera as camera
 
 
 class TestRivianSettings(OpenpilotTestCase):
+  def test_departure_message_is_visible_when_screen_off_timer_expires(self):
+    from openpilot.cereal import log
+    from openpilot.selfdrive.ui.sunnypilot.ui_state import DeviceSP, OnroadBrightness
+
+    ss = log.SelfdriveState.new_message(alertType="e2eChime/permanent")
+    state = SimpleNamespace(sm={"selfdriveState": ss}, started=True,
+                            onroad_brightness_timer=0, onroad_brightness=OnroadBrightness.SCREEN_OFF)
+    self.assertEqual(DeviceSP.set_onroad_brightness(state, True, 6., 10., 10.), 0.)
+    ss.alertText1 = "Green Light"
+    self.assertEqual(DeviceSP.set_onroad_brightness(state, True, 6., 10., 10.), 10.)
+
   def test_offroad_only(self):
     params = Params()
     cp = SimpleNamespace(brand="rivian")
