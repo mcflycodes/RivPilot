@@ -3,7 +3,7 @@
 On comma four, open **Settings → Driving** while offroad. On the larger display use **Cruise → Speed Limit**. Changes apply on the next drive.
 
 - **Off** ignores camera signs.
-- **Information** (default) displays the accepted sign. Speed is unaffected until you choose Assist. A white LIMIT is current. An orange HELD is the last accepted sign while the camera is blank, faulty or qualifying another sign.
+- **Information** (default) displays the accepted sign. Speed is unaffected until you choose Assist. A thought bubble means the limit is remembered from the last sign and may be outdated.
 - **Assist** also lowers the cruise maximum when openpilot controls acceleration. With stock ACC it only displays the sign.
 
 **Limit offset** uses Profile on a fresh Assist opt-in (Aggressive +15%, Standard +8%, Relaxed +0%). Choose a percentage for the same offset in every profile. The sign shows the limit before the offset. The driver’s set speed and the vehicle ceiling always apply. Autospeed can choose a lower speed. Normal cruise jerk and deceleration limits apply, so actual speed may exceed the target during a slowdown.

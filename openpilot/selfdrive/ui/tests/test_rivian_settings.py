@@ -2,6 +2,8 @@ import os
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
+
 os.environ.setdefault("RAYLIB_BACKEND", "headless")
 
 from openpilot.common.constants import CV
@@ -69,8 +71,9 @@ class TestRivianSettings(OpenpilotTestCase):
       hud._personality_alpha_filter.x = 0.
       hud._render(camera.rl.Rectangle(0, 0, 275, 240))
       draw.assert_not_called()
-      hud._render(camera.rl.Rectangle(0, 0, 464, 240))
-      draw.assert_called_once()
+      rect = camera.rl.Rectangle(0, 0, 464, 240)
+      hud._render(rect)
+      draw.assert_called_once_with(rect, hud._font_bold, mici=True, rivian_hud=False)
 
   def test_persistent_max_and_profile_share_top_with_sign(self):
     from openpilot.selfdrive.ui.sunnypilot.mici.onroad import hud_renderer as hud_module
@@ -167,20 +170,110 @@ class TestRivianSettings(OpenpilotTestCase):
     resolver.speedLimitLastValid = True
     state = SimpleNamespace(sm=sm, is_metric=False, started=True, received_since_started=lambda _: True)
     with (patch.object(camera, "ui_state", state), patch.object(camera, "rl") as rl,
+          patch.object(camera, "_draw_memory_bubble") as bubble,
           patch.object(camera, "measure_text_cached", return_value=SimpleNamespace(x=42))):
       rect = SimpleNamespace(x=0, y=0, width=464)
       sm.all_checks.return_value = False
       camera.draw_camera_limit(rect, None)
       rl.draw_rectangle.assert_not_called()
+      bubble.assert_not_called()
       sm.all_checks.return_value = True
-      for mici, held in ((False, "HELD"), (True, "LAST")):
-        for live, expected in ((True, ["LIMIT", "50"]), (False, [held, "80"])):
-          resolver.speedLimitValid = live
-          state.is_metric = not live
-          rl.reset_mock()
-          camera.draw_camera_limit(rect, None, mici=mici)
-          self.assertEqual([call.args[1] for call in rl.draw_text_ex.call_args_list], expected)
-          self.assertEqual(rl.draw_rectangle.call_args.args[-1], rl.WHITE if live else rl.ORANGE)
+      resolver.speedLimitLastValid = False
+      camera.draw_camera_limit(rect, None)
+      rl.draw_rectangle.assert_not_called()
+      bubble.assert_not_called()
+      resolver.speedLimitLastValid = True
+
+      for mici, width in ((False, 2160), (True, 464), (True, 275)):
+        for metric, speed in ((False, "50"), (True, "80")):
+          with self.subTest(mici=mici, width=width, metric=metric):
+            rect.width = width
+            state.is_metric = metric
+            resolver.speedLimitValid = True
+            rl.reset_mock()
+            bubble.reset_mock()
+            camera.draw_camera_limit(rect, None, mici=mici)
+            bubble.assert_not_called()
+            sign_rectangles = rl.draw_rectangle.call_args_list.copy()
+            self.assertEqual(sign_rectangles[-1].args[-1], rl.WHITE)
+            self.assertEqual([call.args[1] for call in rl.draw_text_ex.call_args_list], ["LIMIT", speed])
+
+            resolver.speedLimitValid = False
+            rl.reset_mock()
+            camera.draw_camera_limit(rect, None, mici=mici)
+            bubble.assert_called_once()
+            self.assertEqual(rl.draw_rectangle.call_args_list, sign_rectangles)
+            self.assertEqual([call.args[1] for call in rl.draw_text_ex.call_args_list], ["LIMIT", speed])
+
+
+  def test_remembered_limit_draws_inside_each_viewport(self):
+    from openpilot.selfdrive.ui.mici.onroad import confidence_ball
+
+    rl = camera.rl
+    sm = MagicMock()
+    resolver = sm.__getitem__.return_value.speedLimit.resolver
+    resolver.speedLimitLast = 110 / CV.MS_TO_KPH
+    resolver.speedLimitLastValid = True
+    state = SimpleNamespace(sm=sm, is_metric=True, started=True, received_since_started=lambda _: True)
+
+    rl.init_window(2200, 270, "camera limit")
+    try:
+      font = rl.get_font_default()
+      with patch.object(camera, "ui_state", state):
+        # Each viewport has an offset so drawing outside it appears in the capture.
+        for mici, width, sign_size, corner, center in (
+          (True, 464, (84, 88), (425, 114), (307, 34)),
+          (True, 275, (68, 60), (275, 86), (263, 98)),
+          (False, 2160, (84, 88), (2121, 122), (2145, 92)),
+        ):
+          with self.subTest(mici=mici, width=width):
+            rect = rl.Rectangle(12, 16, width, 240)
+            captures = []
+            for live in (True, False):
+              resolver.speedLimitValid = live
+              with patch.object(rl, "rl_translatef", wraps=rl.rl_translatef) as translate:
+                rl.begin_drawing()
+                rl.clear_background(rl.WHITE)
+                camera.draw_camera_limit(rect, font, mici=mici)
+                rl.end_drawing()
+                if live:
+                  translate.assert_not_called()
+                else:
+                  translate.assert_called_once_with(*center, 0)
+              captures.append(rl.cpu.screen()[::-1, :, :3].copy())
+
+            live_sign, remembered_sign = captures
+            bottom_y, right_x = corner[1], corner[0]
+            sign_width, sign_height = sign_size
+            sign_area = np.s_[bottom_y - sign_height:bottom_y, right_x - sign_width:right_x]
+            np.testing.assert_array_equal(live_sign[sign_area], remembered_sign[sign_area])
+
+            ys, xs = np.where(np.any(live_sign != remembered_sign, axis=-1))
+            self.assertGreater(xs.size, 0)
+            self.assertGreaterEqual(xs.min() - rect.x, 4)
+            self.assertGreaterEqual(ys.min() - rect.y, 4)
+            self.assertGreaterEqual(rect.x + rect.width - (xs.max() + 1), 4)
+            self.assertGreaterEqual(rect.y + rect.height - (ys.max() + 1), 4)
+            if mici and width >= camera.MICI_NARROW_WIDTH:
+              inset = confidence_ball.STATUS_DOT_RADIUS + confidence_ball.STATUS_DOT_MARGIN
+              glow = confidence_ball.STATUS_DOT_RADIUS + max(confidence_ball.SHADOW_QUANTILES) * confidence_ball.SHADOW_SIGMA
+              travel = rl.Rectangle(rect.x + rect.width - inset - glow, rect.y + inset + confidence_ball.SHADOW_OFFSET - glow,
+                                    2 * glow, rect.height - 2 * inset + 2 * glow)
+              bubble_with_clearance = rl.Rectangle(xs.min() - 4, ys.min() - 4, xs.max() - xs.min() + 9, ys.max() - ys.min() + 9)
+              self.assertFalse(rl.check_collision_recs(bubble_with_clearance, travel))
+    finally:
+      rl.close_window()
+
+
+  def test_confidence_ball_hides_before_navigation_draw(self):
+    from openpilot.selfdrive.ui.mici.onroad import confidence_ball
+
+    ball = confidence_ball.ConfidenceBall()
+    self.assertEqual(ball._alpha_filter.x, 1.)
+    ball.set_hidden(True, immediate=True)
+    with patch.object(confidence_ball, "draw_circle_gradient") as draw:
+      ball._render(None)
+      draw.assert_not_called()
 
 
 class TestGapSettings(OpenpilotTestCase):

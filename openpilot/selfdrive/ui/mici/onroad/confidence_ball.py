@@ -10,6 +10,9 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.selfdrive.ui.sunnypilot.mici.onroad.confidence_ball import ConfidenceBallSP
 
 
+STATUS_DOT_RADIUS = 16
+STATUS_DOT_MARGIN = 10
+
 CIRCLE_PTS = np.stack([np.cos(t := np.linspace(0, 2 * np.pi, 64, endpoint=False)), np.sin(t)], axis=1)
 # drop shadow: offset (0, 2), blur 8, black at 75%. Stacked discs at gaussian quantiles approximate the blur
 SHADOW_OFFSET, SHADOW_SIGMA, SHADOW_ALPHA = 2, 4, 0.75
@@ -39,8 +42,10 @@ class ConfidenceBall(Widget, ConfidenceBallSP):
     self._status = StatusFade(0.1)
     self._hidden = False
 
-  def set_hidden(self, hidden: bool):
+  def set_hidden(self, hidden: bool, *, immediate: bool = False):
     self._hidden = hidden
+    if immediate and hidden:
+      self._alpha_filter.x = 0.
 
   def _update_state(self):
     # rests at the bottom while disengaged
@@ -57,10 +62,9 @@ class ConfidenceBall(Widget, ConfidenceBallSP):
       return
 
     # drawn over the right edge of the camera view
-    status_dot_radius = 16
-    margin = 10
-    dot_x = self._rect.x + self._rect.width - margin - status_dot_radius
-    dot_height = (1 - self._confidence_filter.x) * (self._rect.height - 2 * (status_dot_radius + margin)) + status_dot_radius + margin
+    inset = STATUS_DOT_RADIUS + STATUS_DOT_MARGIN
+    dot_x = self._rect.x + self._rect.width - inset
+    dot_height = (1 - self._confidence_filter.x) * (self._rect.height - 2 * inset) + inset
     dot_height = self._rect.y + dot_height
 
     # confidence zones while engaged, top and bottom gradient colors
@@ -76,5 +80,5 @@ class ConfidenceBall(Widget, ConfidenceBallSP):
                                                            **self.MADS_DOT_COLORS})
                                        for e, o, d in zip(engaged, override, disengaged, strict=True))
 
-    draw_circle_gradient(dot_x, dot_height, status_dot_radius,
+    draw_circle_gradient(dot_x, dot_height, STATUS_DOT_RADIUS,
                          top_dot_color, bottom_dot_color, alpha)

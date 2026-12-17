@@ -68,14 +68,15 @@ class HudRendererSP(HudRenderer):
     alpha = self._personality_alpha_filter.update(show_profile)
     if alpha > 1e-2:
       left = x if compact else rect.x + 166
-      right = rect.x + rect.width - (12 if compact else 143)
+      right = rect.x + rect.width - (22 if compact else 143)
       text = tr(self._personality)
       font_size = 19 if compact else 35
       width = measure_text_cached(self._font_bold, text, font_size).x
       if width > right - left:
         font_size = max(1, int(font_size * (right - left) / width))
         width = measure_text_cached(self._font_bold, text, font_size).x
-      _draw_text(self._font_bold, text, rl.Vector2((left + right - width) / 2, rect.y + (75 if compact else 28)), font_size, alpha, rect)
+      # Leave room for the speed-limit thought bubble and keep the profile steady as the limit changes.
+      _draw_text(self._font_bold, text, rl.Vector2((left + right - width) / 2, rect.y + (75 if compact else 35)), font_size, alpha, rect)
 
   def render_steering_wheel(self, rect: rl.Rectangle) -> None:
     super().render_steering_wheel(rect)
@@ -105,7 +106,7 @@ class HudRendererSP(HudRenderer):
         return
       if self.is_cruise_set and self.drawing_top_icons() and (self._personality_alpha_filter.x > 1e-2 or rect.width < rivian_camera.MICI_NARROW_WIDTH):
         return
-      rivian_camera.draw_camera_limit(rect, self._font_bold)
+      rivian_camera.draw_camera_limit(rect, self._font_bold, mici=True, rivian_hud=False)
 
   def _draw_e2e_chime(self, rect: rl.Rectangle, text: str) -> None:
     compact = rect.width < rivian_camera.MICI_NARROW_WIDTH
@@ -113,7 +114,7 @@ class HudRendererSP(HudRenderer):
     available_width = rect.width - left_column
     center_x = rect.x + left_column + available_width / 2
     size = 30 if compact else 40
-    y = rect.y + (100 if compact else 114)
+    y = rect.y + (103 if compact else 114)
     line_height = size + 6
     pad_x, pad_y = 12, 6
     font = self._font_semi_bold
