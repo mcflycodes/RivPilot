@@ -94,6 +94,11 @@ class HudRendererSP(HudRenderer):
       # Move the left blind-spot graphic clear of the wheel and distance bars in the camera column.
       blind_spot_rect = rl.Rectangle(rect.x + 40, rect.y, rect.width - 40, rect.height)
     self.blind_spot_indicators.render(blind_spot_rect)
+    if self._can_draw_top_icons and ui_state.received_since_started("selfdriveState"):
+      ss = ui_state.sm["selfdriveState"]
+      if ss.alertType == "e2eChime/permanent" and ss.alertText1:
+        self._draw_e2e_chime(rect, ss.alertText1)
+
     if self._can_draw_top_icons and rivian_camera.is_rivian():
       if rivian_set_speed:
         rivian_camera.draw_camera_limit(rect, self._font_bold, mici=True)
@@ -101,3 +106,12 @@ class HudRendererSP(HudRenderer):
       if self.is_cruise_set and self.drawing_top_icons() and (self._personality_alpha_filter.x > 1e-2 or rect.width < rivian_camera.MICI_NARROW_WIDTH):
         return
       rivian_camera.draw_camera_limit(rect, self._font_bold)
+
+  def _draw_e2e_chime(self, rect: rl.Rectangle, text: str) -> None:
+    size = 20
+    bounds = measure_text_cached(self._font_semi_bold, text, size)
+    x = rect.x + (rect.width - bounds.x) / 2
+    y = rect.y + (rect.height - bounds.y) / 2
+    badge = rl.Rectangle(x - 12, y - 6, bounds.x + 24, bounds.y + 12)
+    rl.draw_rectangle_rounded(badge, 0.5, 8, rl.Color(0, 0, 0, 210))
+    rl.draw_text_ex(self._font_semi_bold, text, rl.Vector2(x, y), size, 0, rl.WHITE)

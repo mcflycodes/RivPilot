@@ -75,7 +75,7 @@ class TestRivianSettings(OpenpilotTestCase):
     hud._set_speed_changed_time = 1.
     hud._show_personality = False
     car_state = SimpleNamespace(vCruiseCluster=120, vEgoCluster=25, cruiseState=SimpleNamespace(enabled=True))
-    selfdrive_state = SimpleNamespace(enabled=True, personality="standard")
+    selfdrive_state = SimpleNamespace(enabled=True, personality="standard", alertType="")
     sm = MagicMock()
     sm.__getitem__.side_effect = {"carState": car_state, "selfdriveState": selfdrive_state}.__getitem__
     cp = SimpleNamespace(brand="rivian", openpilotLongitudinalControl=True)
@@ -112,6 +112,17 @@ class TestRivianSettings(OpenpilotTestCase):
           text.reset_mock()
           hud._render(rect)
           self.assertEqual([call.args[1] for call in text.call_args_list], [speed, "MAX", "aggressive"])
+
+      selfdrive_state.alertType = "e2eChime/permanent"
+      selfdrive_state.alertText1 = "Car Ahead Moved"
+      with patch.object(hud, "_draw_e2e_chime") as chime:
+        hud._render(rect)
+        chime.assert_called_once_with(rect, "Car Ahead Moved")
+        chime.reset_mock()
+        hud._can_draw_top_icons = False
+        hud._render(rect)
+        chime.assert_not_called()
+      selfdrive_state.alertType = ""
 
       hud._can_draw_top_icons = False
       text.reset_mock()

@@ -73,6 +73,21 @@ def speed_limit_pre_active_alert(CP: car.CarParams, CS: car.CarState, sm: messag
     Priority.LOW, VisualAlert.none, AudibleAlertSP.promptSingleLow, .1)
 
 
+def e2e_chime_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  text = ""
+  if IS_MICI:
+    e2e_alerts = sm['longitudinalPlanSP'].e2eAlerts
+    if e2e_alerts.greenLightAlert:
+      text = "Green Light"
+    elif e2e_alerts.leadDepartAlert:
+      text = "Car Ahead Moved"
+
+  # The mici HUD draws this text alongside the speed and limit. The large-screen
+  # circular alert also needs size none.
+  return Alert(text, "", AlertStatus.normal, AlertSize.none,
+               Priority.MID, VisualAlert.none, AudibleAlert.prompt, 3.)
+
+
 class EventsSP(EventsBase):
   def __init__(self):
     super().__init__()
@@ -234,11 +249,7 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   },
 
   EventNameSP.e2eChime: {
-    ET.PERMANENT: Alert(
-      "",
-      "",
-      AlertStatus.normal, AlertSize.none,
-      Priority.MID, VisualAlert.none, AudibleAlert.prompt, 3.),
+    ET.PERMANENT: e2e_chime_alert,
   },
 
   EventNameSP.laneChangeRoadEdge: {
