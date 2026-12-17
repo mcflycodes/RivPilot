@@ -3,6 +3,9 @@ from opendbc.car import structs
 from opendbc.safety import ALTERNATIVE_EXPERIENCE as Experience
 
 
+REARM_NEUTRAL_NS = 750_000_000
+
+
 class LateralGrant:
   def __init__(self, CP):
     self.CP = CP
@@ -14,6 +17,8 @@ class LateralGrant:
     self.cancel = False
     self.require_down = False
     self.session = False
+    self.wait_neutral = False
+    self.neutral_since: int | None = None
     self.press_time = 0
     self.last_time = 0
     self.counter = -1
@@ -36,8 +41,10 @@ class LateralGrant:
     # Use actual MADS feedback, including pauses. A permission can outlive a denied entry.
     # Repeat off until both the ACM and controls have caught up. The two
     # state machines may observe different carState publications.
-    cancel = (gear_operation and self.enabled) or (self.cancel and not rising and (cruise or self.session))
-    cancel |= self.pending and self.session and self.granted
+    cancel = self.cancel and not rising and (cruise or self.session)
+    if self.pending and self.session and self.granted:
+      cancel = self.wait_neutral = True
+      self.neutral_since = None
     if not eligible:
       self.pending = self.armed = False
     if messages:
@@ -48,16 +55,29 @@ class LateralGrant:
         request = int(msg["VDM_UserAdasRequest"])
         if not fresh or counter != (self.counter + 1) % 15 or counter == 15:
           self.armed = self.pending = False
+          self.neutral_since = None
         self.counter = counter
+        # Only contiguous, counter-checked neutral frames count. Never infer
+        # neutral from silence or delay a down request.
+        if self.wait_neutral:
+          if self.neutral_since is not None and timestamp - self.neutral_since >= REARM_NEUTRAL_NS:
+            self.wait_neutral = False
+          if request != 0:
+            self.neutral_since = None
+          elif self.neutral_since is None:
+            self.neutral_since = timestamp
         # Cancel on contact, even across missing frames. Only a continuous light
         # press returning to neutral can engage. Bound it below Panda heartbeat expiry.
         if request in (1, 2):
+          if not off or self.session or (gear_operation and self.granted):
+            cancel = self.wait_neutral = True
+            self.neutral_since = None
           light = request == 1 and (self.armed or self.pending)
-          cancel |= not off or (self.enabled and (not light or self.session or engage))
+          cancel |= self.enabled and not gear_operation and not self.wait_neutral and (not light or engage)
           self.require_down |= cancel
           if self.armed:
             self.press_time = timestamp
-            self.pending = eligible and not cancel
+            self.pending = eligible and not cancel and not self.wait_neutral
           self.pending &= request == 1 and not cancel
         else:
           if request in (3, 4) and not gear_operation and not cancel:

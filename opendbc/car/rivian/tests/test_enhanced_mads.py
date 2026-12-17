@@ -43,7 +43,22 @@ class TestEnhancedMads(unittest.TestCase):
     self.assertEqual(batch(1, 2, 1, 0, gap=1), ["cancel"])
     self.assertFalse(grant.granted)
     grant.session = False
+    self.assertEqual(batch(1, 0), [])
+    for _ in range(74):
+      self.assertEqual(batch(0), [])
     self.assertEqual(batch(1, 0), ["lkas"])
+
+  def test_neutral_requires_continuous_frames_and_recovers(self):
+    for gap in (1, 15, 90):
+      self.t.acc = True
+      self.stalk(0, 1)
+      self.t.acc = False
+      self.stalk(*([0] * 70))
+      self.t.frame += gap
+      self.stalk(*([0] * 10))
+      self.assertEqual(self.stalk(1, 0), [[], []])
+      self.stalk(*([0] * 74))
+      self.assertEqual(self.stalk(1, 0), [[], [True]])
 
   def test_held_light_press_cannot_outlive_permission(self):
     self.assertFalse(any(self.stalk(*([1] * 105), 0)))
@@ -93,4 +108,6 @@ class TestEnhancedMads(unittest.TestCase):
     self.assertEqual(self.stalk(1, 0), [[False], []])
     t.step(enabled=False, lat_active=True, mads_available=True)
     self.assertFalse(t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+    self.assertEqual(self.stalk(1, 0), [[], []])
+    self.stalk(*([0] * 74))
     self.assertEqual(self.stalk(1, 0), [[], [True]])

@@ -110,6 +110,8 @@ class HarnessCarState:
     cp = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
 
+    # Keep physical detents for cancellation even when the gear filter suppresses the relay.
+    physical_stalk = vdm_adas_status
     if self.angle:
       self.acc_fault_recorder.update(ret, cp, cp_cam)
       self.update_steering(ret, cp)
@@ -129,7 +131,7 @@ class HarnessCarState:
     button_events = []
     if self.angle:
       timestamp = cp.ts_nanos["VDM_AdasSts"]["VDM_UserAdasRequest"]
-      button_events += self.grant.update(ret, vdm_adas_status, timestamp, self.stalk_gear_operation, self.permission_lost)
+      button_events += self.grant.update(ret, physical_stalk, timestamp, self.stalk_gear_operation, self.permission_lost)
     if self.long_harness:
       cp_park = can_parsers[Bus.alt]
       if self.CP.openpilotLongitudinalControl:
