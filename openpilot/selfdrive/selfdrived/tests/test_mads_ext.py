@@ -46,7 +46,7 @@ class Rig:
 
   def step(self, *events, allowed=None, fresh=True, loss=False, expect_torque_brake_refusal=False):
     t = self.truck
-    t.step(enabled=self.enabled, lat_active=self.mads.active, mads_available=self.mads.enabled_toggle,
+    t.step(mads_enabled=self.mads.enabled, enabled=self.enabled, lat_active=self.mads.active, mads_available=self.mads.enabled_toggle,
            long_active=self.enabled and self.CP.openpilotLongitudinalControl, accel=.25, allow_refused=expect_torque_brake_refusal)
     if expect_torque_brake_refusal:
       # The unchanged torque controller sends the previous nonzero request on this edge.
@@ -132,18 +132,92 @@ class TestMads(unittest.TestCase):
       self.assertFalse(r.enabled)
       r.tap()
       self.assertFalse(r.mads.enabled)
+      r.truck.stalk = 3
       r.truck.acc = True
       r.step()
+      r.truck.stalk = 0
       self.assertTrue(r.enabled)
       self.assertEqual(r.mads.active, unified)
       r.tap()
-      self.assertEqual(r.mads.active, unified)
+      self.assertFalse(r.enabled or r.mads.enabled)
       r.truck.acc = False
       r.step()
-      self.assertEqual(r.mads.active, unified)
-      self.assertEqual(r.events_sp.has(SP.manualLongitudinalRequired), unified)
+      self.assertFalse(r.mads.enabled or r.events_sp.has(SP.manualLongitudinalRequired))
+
+  def test_up_ends_both_on_contact(self):
+    for mode in range(3):
+      for cruise in (True, False):
+        for detent in (1, 2):
+          r = Rig(mode, kit=True)
+          t = r.truck
+          if cruise:
+            t.stalk = 3
+            r.step()
+            t.stalk = 0
+            t.acc = True
+            r.step()
+          else:
+            r.tap()
+          r.step(E.laneChange)
+          self.assertTrue(r.mads.active)
+          t.stalk = detent
+          r.step(E.laneChange)
+          self.assertFalse(r.enabled or r.mads.enabled)
+          self.assertFalse(t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+          self.assertEqual(t.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], 0)
+          alerts = r.events_sp.create_alerts(r.state_machine.current_alert_types)
+          r.mads.update_rivian_alerts(alerts, set())
+          self.assertEqual([a.alert_text_1 for a in alerts], ["RivPilot Off"])
+          t.acc = False
+          for t.stalk in (1, 2, 2, 1, 0):
+            r.step()
+            self.assertFalse(r.enabled or r.mads.enabled or r.events.has(E.controlsMismatch))
+            self.assertFalse(r.events_sp.has(SP.manualSteeringRequired))
+          r.tap()
+          self.assertTrue(r.mads.active)
+          self.assertFalse(r.enabled)
+          r.tap()
+          self.assertFalse(r.mads.enabled)
+
+  def test_cancel_late_acm_and_reengage(self):
+    for enabled in (True, False):
+      r = Rig(enabled=enabled)
+      t = r.truck
+      t.acc = True
       r.step()
-      self.assertFalse(r.events_sp.has(SP.manualLongitudinalRequired))
+      for t.stalk, t.acc in ((1, True), (0, False), (0, True), (0, False)):
+        r.step()
+        self.assertFalse(r.enabled or r.mads.enabled)
+      t.stalk = 3
+      r.step()
+      t.stalk = 0
+      t.acc = True
+      r.step()
+      self.assertTrue(r.enabled)
+      self.assertEqual(r.mads.active, enabled)
+
+  def test_up_during_brake_and_shift(self):
+    for mode in range(3):
+      r = Rig(mode)
+      r.tap()
+      r.step()
+      r.truck.brake = True
+      r.tap()
+      r.truck.brake = False
+      r.step()
+      self.assertFalse(r.mads.enabled)
+    for gear in (1, 2):
+      r = Rig()
+      r.tap()
+      r.truck.gear = gear
+      r.truck.stalk = 1
+      r.step()
+      self.assertFalse(r.mads.enabled)
+      r.truck.gear = 4
+      r.step()
+      r.truck.stalk = 0
+      r.step()
+      self.assertFalse(r.mads.enabled)
 
   def test_brakes(self):
     for mode in range(3):
@@ -305,11 +379,15 @@ class TestMads(unittest.TestCase):
             t.acc = False
           elif rng.random() < .02:
             t.acc = not t.acc
-          t.stalk = 1 if rng.random() < .03 else 0
+          t.stalk = 1 if rng.random() < .03 else (3 if t.acc and not r.enabled else 0)
           r.step(fresh=i % 10 == 0)
           if i % 100 == 0:
             t.safety.safety_heartbeat_check()
-          self.assertEqual(r.enabled, t.acc)
+          if t.CS.grant.cancel:
+            self.assertFalse(r.enabled or r.mads.enabled)
+            t.acc = False
+          else:
+            self.assertEqual(r.enabled, t.acc)
           if r.mads.active:
             self.assertTrue(r.mads.enabled)
             self.assertTrue(t.safety.get_controls_allowed() or t.safety.get_controls_allowed_lateral(), (mode, kit, i))

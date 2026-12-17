@@ -59,7 +59,8 @@ class StateMachine:
           self.state = State.paused
         else:
           self.state = State.disabled
-        self.ss_state_machine.current_alert_types.append(ET.USER_DISABLE)
+        if not self.rivian_angle or ET.USER_DISABLE not in self.ss_state_machine.current_alert_types:
+          self.ss_state_machine.current_alert_types.append(ET.USER_DISABLE)
 
       elif self.check_contains(ET.IMMEDIATE_DISABLE):
         self.state = State.disabled

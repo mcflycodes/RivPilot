@@ -37,6 +37,14 @@ The controller and host hooks derive from mcflycodes’ RivPilot trials [7f19412
 
 MADS off contributes zero bits. Torque owners retain sunnypilot’s limited settings. The angle configuration uses neither RivianEnhancedMads nor MadsMinEngageSpeed. The gear-selector filter still rejects a new steering gesture at low speed.
 
+### Turning RivPilot off with angle steering and MADS
+
+Click the stalk up once to turn off both cruise and steering, even during a lane change or brake pause. Either detent works. The display says **RivPilot Off**. Release the stalk before making another request.
+
+With both off, tap up lightly and release within one second for steering alone. A full pull up never engages steering. In Drive, press down to engage cruise with steering (with unified engagement on). The brake setting still controls what happens when you press the pedal. Park and Reverse end steering.
+
+The controller stops requesting steering on cancellation. Panda grants permission on a light upward edge without cruise, even if already permitted. It clears unused lateral permission after three disengaged heartbeat checks. A new light click starts that count over. RivPilot waits for neutral before accepting a tap so moving through the first detent cannot engage steering on a full pull.
+
 A refused command indicating lost permission, invalid checked bus or speed disagreement interrupts steering. A missing or restarted Panda also ends engagement. Two consecutive new reports denying permission end control with ACC on or off. Pause release requires an engaged MADS heartbeat and fresh permission. Monitoring remains engaged during pauses, including when no actuation is requested.
 
 ## Startup and recovery

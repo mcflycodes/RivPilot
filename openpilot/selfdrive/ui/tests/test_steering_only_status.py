@@ -44,6 +44,32 @@ class TestSteeringOnlyStatus(unittest.TestCase):
       self.assertEqual(dm.op_engaged_prev, angle)
       self.assertFalse(dm.driver_interacting)
 
+  def test_single_off_notice(self):
+    for cruise in (True, False):
+      r = Rig()
+      if cruise:
+        r.truck.acc = True
+      else:
+        r.tap()
+      r.step()
+      am = AlertManager()
+      for frame, request in enumerate((1, 2, 1, 0, 1, 0), start=1):
+        r.truck.stalk = request
+        if frame == 2:
+          r.truck.acc = False
+        r.step()
+        clear = set()
+        types = r.state_machine.current_alert_types
+        alerts = r.events_sp.create_alerts(types)
+        r.mads.update_rivian_alerts(alerts, clear)
+        alerts += r.events.create_alerts(types)
+        am.add_many(frame, alerts)
+        am.process_alerts(frame, clear)
+        sounds = [a for a in alerts if a.audible_alert == log.SelfdriveState.AudibleAlert.disengage]
+        self.assertEqual(len(sounds), int(frame == 1))
+        self.assertEqual(am.current_alert.event_type == "rivianOff", frame < 6)
+      self.assertTrue(r.mads.active)
+
   def test_cruise_off_notice(self):
     for end in ("pause", "toggle", "resume", "loss", "expire"):
       r = Rig(1)

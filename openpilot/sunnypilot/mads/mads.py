@@ -113,9 +113,17 @@ class ModularAssistiveDrivingSystem:
   def update_rivian_alerts(self, alerts, clear_types):
     # Keep the native manual-speed warning and cancel chime together. End it immediately
     # when steering pauses, disengages, or ACC returns. EventsSP shares alert instances.
+    if self.selfdrive.enabled or self.enabled:
+      clear_types.add("rivianOff")
     if self.selfdrive.enabled or not self.active:
       clear_types.add("rivianCruiseOff")
     for i, alert in enumerate(alerts):
+      if alert.alert_type == "manualSteeringRequired/userDisable":
+        notice = copy(alert)
+        notice.event_type = "rivianOff"
+        notice.alert_text_1 = "RivPilot Off"
+        notice.alert_text_2 = "Cruise and Steering Off"
+        alerts[i] = notice
       if alert.alert_type == "manualLongitudinalRequired/warning":
         notice = copy(alert)
         notice.event_type = "rivianCruiseOff"
@@ -128,6 +136,12 @@ class ModularAssistiveDrivingSystem:
     """Run before either state machine so a loss also ends ACC on this cycle."""
     if not self.rivian_angle or self.CP.passive:
       return
+
+    if any(be.type == ButtonType.cancel for be in CS.buttonEvents):
+      self.events.remove(EventName.pcmEnable)
+      self.events.remove(EventName.buttonEnable)
+      if self.enabled or self.selfdrive.enabled:
+        self.events_sp.add(EventNameSP.manualSteeringRequired)
 
     sm = self.selfdrive.sm
     pandas = [ps for ps in sm["pandaStates"] if ps.safetyModel not in IGNORED_SAFETY_MODES]
@@ -259,13 +273,18 @@ class ModularAssistiveDrivingSystem:
     self.events.remove(EventName.wrongCruiseMode)
 
   def update(self, CS: structs.CarState):
+    if self.rivian_angle and self.events_sp.has(EventNameSP.manualSteeringRequired):
+      # Explicit off takes precedence over brake and gear pauses. Keep immediate faults.
+      self.events.remove(EventName.buttonCancel)
+      self.events.remove(EventName.pcmDisable)
+      self.events.remove(EventName.pedalPressed)
+    elif self.enabled_toggle:
+      if not self.rivian_angle:
+        self.data_sample()
+      self.update_events(CS)
+
     if not self.enabled_toggle:
       return
-
-    if not self.rivian_angle:
-      self.data_sample()
-
-    self.update_events(CS)
 
     if not self.CP.passive and self.selfdrive.initialized:
       self.enabled, self.active = self.state_machine.update()
