@@ -110,10 +110,22 @@ class HudRendererSP(HudRenderer):
   def _draw_e2e_chime(self, rect: rl.Rectangle, text: str) -> None:
     compact = rect.width < rivian_camera.MICI_NARROW_WIDTH
     left_column = 80 if compact else 0  # Navigation puts the driver and cruise icons in the camera viewport.
-    size = 18 if compact else 20
-    bounds = measure_text_cached(self._font_semi_bold, text, size)
-    x = rect.x + left_column + (rect.width - left_column - bounds.x) / 2
-    y = rect.y + (rect.height - bounds.y) / 2
-    badge = rl.Rectangle(x - 12, y - 6, bounds.x + 24, bounds.y + 12)
+    available_width = rect.width - left_column
+    center_x = rect.x + left_column + available_width / 2
+    size = 30 if compact else 40
+    y = rect.y + (100 if compact else 114)
+    line_height = size + 6
+    pad_x, pad_y = 12, 6
+    font = self._font_semi_bold
+    lines = [text]
+    if compact and measure_text_cached(font, text, size).x + 2 * pad_x > available_width:
+      lines = text.rsplit(" ", 1)
+
+    bounds = [measure_text_cached(font, line, size) for line in lines]
+    width = max(b.x for b in bounds)
+    height = (len(lines) - 1) * line_height + max(b.y for b in bounds)
+    badge = rl.Rectangle(center_x - width / 2 - pad_x, y - pad_y, width + 2 * pad_x, height + 2 * pad_y)
     rl.draw_rectangle_rounded(badge, 0.5, 8, rl.Color(0, 0, 0, 210))
-    rl.draw_text_ex(self._font_semi_bold, text, rl.Vector2(x, y), size, 0, rl.WHITE)
+    for line, b in zip(lines, bounds, strict=True):
+      rl.draw_text_ex(font, line, rl.Vector2(center_x - b.x / 2, y), size, 0, rl.WHITE)
+      y += line_height
