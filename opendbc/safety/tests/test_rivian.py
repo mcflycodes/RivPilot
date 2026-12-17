@@ -1085,6 +1085,17 @@ class TestRivianMadsSafetyBase(TestRivianAngleSafetyBase):
     self._stalk_up()
     self.assertFalse(self._lateral())
 
+  def test_up_after_host_cancel_is_a_request_not_a_toggle(self):
+    self._stalk_up()
+    for ticks in (0, 2, 3):
+      self.safety.safety_heartbeat_mads(False)
+      for _ in range(ticks):
+        self.safety.safety_heartbeat_check()
+      self.assertEqual(self._lateral(), ticks < 3)
+      self._stalk_up()
+      self.assertTrue(self._lateral())
+      self.assertFalse(self.safety.get_controls_allowed())
+
   def test_acc_engaging_grants_both(self):
     self._rx(self._pcm_status_msg(False))
     self._rx(self._pcm_status_msg(True))

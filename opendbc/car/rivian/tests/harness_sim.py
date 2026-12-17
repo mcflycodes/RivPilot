@@ -144,7 +144,7 @@ class Truck:
     return msgs
 
   def step(self, lat_active=False, long_active=False, enabled=None, curvature=0.0, torque=0.0, accel=0.0, cancel=False,
-           extra_rx=(), allow_refused=False, mads_available=False, now_ns=None):
+           extra_rx=(), allow_refused=False, mads_available=False, now_ns=None, mads_enabled=False):
     """One 100 Hz cycle: the truck talks, CarState reads it, CarController answers, the panda checks the answer."""
     now_ns = self.frame * DT_NS if now_ns is None else now_ns
     # the panda sends a frame it refused back on bus 192
@@ -166,6 +166,7 @@ class Truck:
     CC.cruiseControl.cancel = cancel
     cc_sp = structs.CarControlSP()
     cc_sp.mads.available = mads_available
+    cc_sp.mads.enabled = mads_enabled
     actuators, can_sends = self.CI.apply(CC.as_reader(), cc_sp, now_ns)
 
     self.sent = [(addr, bytes(dat), bus) for addr, dat, bus in can_sends]

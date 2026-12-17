@@ -21,8 +21,33 @@ class TestEnhancedMads(unittest.TestCase):
     return result
 
   def test_detents_and_hold(self):
-    self.assertEqual(self.stalk(1, 1, 1, 0, 1, 0), [[], [True], [], [], [], [True]])
+    self.assertEqual(self.stalk(1, 1, 1, 0, 1, 0), [[], [], [], [True], [], [True]])
     self.assertEqual(self.stalk(1, 2, 1, 0, 3, 4, 0), [[]] * 7)
+
+  def test_batched_frames_and_missing_release(self):
+    grant = self.t.CS.grant
+    cs = self.t.car_state
+
+    def batch(*requests, gap=0):
+      messages = [{"VDM_UserAdasRequest": request, "VDM_AdasStatus_Counter": (grant.counter + gap + i + 1) % 15}
+                  for i, request in enumerate(requests)]
+      return [b.type for b in grant.update(cs, messages, grant.last_time + 10_000_000, False, False)]
+
+    self.assertEqual(batch(1, 1, 2, 1, 0), ["cancel"])
+    self.assertEqual(batch(1), [])
+    self.assertEqual(batch(), [])
+    self.assertEqual(batch(0, gap=1), [])
+    self.assertFalse(grant.granted)
+    self.assertEqual(batch(1, 0), ["lkas"])
+    grant.session = True
+    self.assertEqual(batch(1, 2, 1, 0, gap=1), ["cancel"])
+    self.assertFalse(grant.granted)
+    grant.session = False
+    self.assertEqual(batch(1, 0), ["lkas"])
+
+  def test_held_light_press_cannot_outlive_permission(self):
+    self.assertFalse(any(self.stalk(*([1] * 105), 0)))
+    self.assertFalse(self.t.CS.grant.granted)
 
   def test_acc_cancel_never_toggles(self):
     for mode in (0, Experience.MADS_DISENGAGE_LATERAL_ON_BRAKE, Experience.MADS_PAUSE_LATERAL_ON_BRAKE):

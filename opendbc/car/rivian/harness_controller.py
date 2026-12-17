@@ -91,8 +91,8 @@ class HarnessController:
     else:
       self.permission_lost = HS.permission_lost or (CS.out.cruiseState.enabled and (self.permission_lost or CS.out.brakePressed))
       lateral_allowed = CS.out.cruiseState.enabled and not CS.out.brakePressed and not CC.cruiseControl.cancel
-    panda_blocked = self.permission_lost or CC.cruiseControl.cancel
-    lat_active = mads.lat_active and CS.out.gearShifter == GearShifter.drive and not self.permission_lost and lateral_allowed
+    panda_blocked = self.permission_lost or CC.cruiseControl.cancel or HS.grant.cancel
+    lat_active = mads.lat_active and CS.out.gearShifter == GearShifter.drive and not self.permission_lost and not HS.grant.cancel and lateral_allowed
 
     steer_max = round(float(np.interp(CS.out.vEgoRaw, HarnessControllerParams.STEER_MAX_LOOKUP[0],
                                       HarnessControllerParams.STEER_MAX_LOOKUP[1])))
