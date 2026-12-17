@@ -38,6 +38,7 @@ class ModularAssistiveDrivingSystem:
     self.available = False
     self.lateral_mismatch_counter = 0
     self.resume_confirmed = False
+    self.rivian_shutdown = False
     self.allow_always = False
     self.no_main_cruise = False
     self.selfdrive = selfdrive
@@ -113,9 +114,17 @@ class ModularAssistiveDrivingSystem:
   def update_rivian_alerts(self, alerts, clear_types):
     # Keep the native manual-speed warning and cancel chime together. End it immediately
     # when steering pauses, disengages, or ACC returns. EventsSP shares alert instances.
+    if self.selfdrive.enabled or self.enabled:
+      clear_types.add("rivianOff")
     if self.selfdrive.enabled or not self.active:
       clear_types.add("rivianCruiseOff")
     for i, alert in enumerate(alerts):
+      if alert.alert_type == "manualSteeringRequired/userDisable":
+        notice = copy(alert)
+        notice.event_type = "rivianOff"
+        notice.alert_text_1 = "RivPilot Off"
+        notice.alert_text_2 = "Cruise and Steering Off"
+        alerts[i] = notice
       if alert.alert_type == "manualLongitudinalRequired/warning":
         notice = copy(alert)
         notice.event_type = "rivianCruiseOff"
@@ -130,9 +139,34 @@ class ModularAssistiveDrivingSystem:
       return
 
     sm = self.selfdrive.sm
-    pandas = [ps for ps in sm["pandaStates"] if ps.safetyModel not in IGNORED_SAFETY_MODES]
-    missing = (not sm.valid["pandaStates"] or sm.frame - sm.recv_frame["pandaStates"] > 25 or
-               len(pandas) != 1 or pandas[0].safetyModel != SafetyModel.rivian)
+    states = sm["pandaStates"]
+    fresh = sm.valid["pandaStates"] and 0 <= sm.frame - sm.recv_frame["pandaStates"] <= 25
+    # pandad switches the single Rivian Panda to NO_OUTPUT at power-down.
+    # Neither a missing Panda nor an unexpected safety mode proves ignition off.
+    ignition_off = (fresh and len(states) == 1 and states[0].safetyModel in (SafetyModel.rivian, SafetyModel.noOutput)
+                    and states[0].ignitionLine is False and states[0].ignitionCan is False)
+    self.rivian_shutdown = ignition_off and CS.standstill
+    if self.rivian_shutdown:
+      # selfdrived may already have reported the NO_OUTPUT mode change.
+      while self.events.has(EventName.controlsMismatch):
+        self.events.remove(EventName.controlsMismatch)
+      self.events.remove(EventName.pcmEnable)
+      self.events.remove(EventName.buttonEnable)
+      self.selfdrive.state_machine.state = log.SelfdriveState.OpenpilotState.disabled
+      self.state_machine.state = State.disabled
+      self.enabled = self.active = self.resume_confirmed = False
+      self.selfdrive.enabled_prev = False
+      self.lateral_mismatch_counter = 0
+      return
+
+    if any(be.type == ButtonType.cancel for be in CS.buttonEvents):
+      self.events.remove(EventName.pcmEnable)
+      self.events.remove(EventName.buttonEnable)
+      if self.enabled or self.selfdrive.enabled:
+        self.events_sp.add(EventNameSP.manualSteeringRequired)
+
+    pandas = [ps for ps in states if ps.safetyModel not in IGNORED_SAFETY_MODES]
+    missing = not fresh or len(pandas) != 1 or pandas[0].safetyModel != SafetyModel.rivian
     lost = any(be.type == ButtonType.lkas and not be.pressed for be in CS.buttonEvents)
     # A pause can outlive the heartbeat that granted it. Wait for a new Panda
     # publication on release before sending any more steering requests.
@@ -143,7 +177,8 @@ class ModularAssistiveDrivingSystem:
     elif sm.updated["pandaStates"]:
       self.lateral_mismatch_counter = 0 if pandas[0].controlsAllowedLateral else self.lateral_mismatch_counter + 1
 
-    if missing or lost or self.lateral_mismatch_counter >= 2:
+    # A transient ignition drop at speed must never release active control silently.
+    if missing or lost or self.lateral_mismatch_counter >= 2 or (ignition_off and (self.active or self.selfdrive.enabled)):
       self.events.add(EventName.controlsMismatch)
 
   def data_sample(self):
@@ -259,13 +294,20 @@ class ModularAssistiveDrivingSystem:
     self.events.remove(EventName.wrongCruiseMode)
 
   def update(self, CS: structs.CarState):
+    if self.rivian_shutdown:
+      return
+    if self.rivian_angle and self.events_sp.has(EventNameSP.manualSteeringRequired):
+      # Explicit off takes precedence over brake and gear pauses. Keep immediate faults.
+      self.events.remove(EventName.buttonCancel)
+      self.events.remove(EventName.pcmDisable)
+      self.events.remove(EventName.pedalPressed)
+    elif self.enabled_toggle:
+      if not self.rivian_angle:
+        self.data_sample()
+      self.update_events(CS)
+
     if not self.enabled_toggle:
       return
-
-    if not self.rivian_angle:
-      self.data_sample()
-
-    self.update_events(CS)
 
     if not self.CP.passive and self.selfdrive.initialized:
       self.enabled, self.active = self.state_machine.update()

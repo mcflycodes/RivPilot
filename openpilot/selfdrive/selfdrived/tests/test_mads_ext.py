@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 from opendbc.car import structs
 from opendbc.car.rivian.tests.harness_sim import Truck
+from openpilot.cereal import log
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.selfdrived.events import Events, ET
 from openpilot.selfdrive.selfdrived.state import StateMachine
@@ -16,7 +17,8 @@ from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 
 class Samples(dict):
   def __init__(self):
-    super().__init__(pandaStates=[SimpleNamespace(safetyModel=structs.CarParams.SafetyModel.rivian, controlsAllowedLateral=True)])
+    panda = SimpleNamespace(safetyModel=structs.CarParams.SafetyModel.rivian, controlsAllowedLateral=True, ignitionLine=False, ignitionCan=True)
+    super().__init__(pandaStates=[panda])
     self.frame = 0
     self.updated = {"pandaStates": True}
     self.recv_frame = {"pandaStates": 0}
@@ -46,7 +48,7 @@ class Rig:
 
   def step(self, *events, allowed=None, fresh=True, loss=False, expect_torque_brake_refusal=False):
     t = self.truck
-    t.step(enabled=self.enabled, lat_active=self.mads.active, mads_available=self.mads.enabled_toggle,
+    t.step(mads_enabled=self.mads.enabled, enabled=self.enabled, lat_active=self.mads.active, mads_available=self.mads.enabled_toggle,
            long_active=self.enabled and self.CP.openpilotLongitudinalControl, accel=.25, allow_refused=expect_torque_brake_refusal)
     if expect_torque_brake_refusal:
       # The unchanged torque controller sends the previous nonzero request on this edge.
@@ -132,18 +134,161 @@ class TestMads(unittest.TestCase):
       self.assertFalse(r.enabled)
       r.tap()
       self.assertFalse(r.mads.enabled)
+      r.truck.stalk = 3
       r.truck.acc = True
       r.step()
+      r.truck.stalk = 0
       self.assertTrue(r.enabled)
       self.assertEqual(r.mads.active, unified)
       r.tap()
-      self.assertEqual(r.mads.active, unified)
+      self.assertFalse(r.enabled or r.mads.enabled)
       r.truck.acc = False
       r.step()
-      self.assertEqual(r.mads.active, unified)
-      self.assertEqual(r.events_sp.has(SP.manualLongitudinalRequired), unified)
+      self.assertFalse(r.mads.enabled or r.events_sp.has(SP.manualLongitudinalRequired))
+
+  def test_up_ends_both_on_contact(self):
+    for mode in range(3):
+      for cruise in (True, False):
+        for detent in (1, 2):
+          r = Rig(mode, kit=True)
+          t = r.truck
+          if cruise:
+            t.stalk = 3
+            r.step()
+            t.stalk = 0
+            t.acc = True
+            r.step()
+          else:
+            r.tap()
+          r.step(E.laneChange)
+          self.assertTrue(r.mads.active)
+          t.stalk = detent
+          r.step(E.laneChange)
+          self.assertFalse(r.enabled or r.mads.enabled)
+          self.assertFalse(t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+          self.assertEqual(t.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], 0)
+          alerts = r.events_sp.create_alerts(r.state_machine.current_alert_types)
+          r.mads.update_rivian_alerts(alerts, set())
+          self.assertEqual([a.alert_text_1 for a in alerts], ["RivPilot Off"])
+          t.acc = False
+          for t.stalk in (1, 2, 2, 1, 0):
+            r.step()
+            self.assertFalse(r.enabled or r.mads.enabled or r.events.has(E.controlsMismatch))
+            self.assertFalse(r.events_sp.has(SP.manualSteeringRequired))
+          for _ in range(74):
+            r.step()
+          r.tap()
+          self.assertTrue(r.mads.active)
+          self.assertFalse(r.enabled)
+          r.tap()
+          self.assertFalse(r.mads.enabled)
+
+  def test_cancel_late_acm_and_reengage(self):
+    for enabled in (True, False):
+      r = Rig(enabled=enabled)
+      t = r.truck
+      t.acc = True
       r.step()
-      self.assertFalse(r.events_sp.has(SP.manualLongitudinalRequired))
+      for t.stalk, t.acc in ((1, True), (0, False), (0, True), (0, False)):
+        r.step()
+        self.assertFalse(r.enabled or r.mads.enabled)
+      self.assertTrue(t.CS.grant.wait_neutral)
+      t.stalk = 3
+      r.step()
+      t.stalk = 0
+      t.acc = True
+      r.step()
+      self.assertTrue(r.enabled)
+      self.assertEqual(r.mads.active, enabled)
+
+  def test_up_during_brake_and_shift(self):
+    for mode in range(3):
+      r = Rig(mode)
+      r.tap()
+      r.step()
+      r.truck.brake = True
+      r.tap()
+      r.truck.brake = False
+      r.step()
+      self.assertFalse(r.mads.enabled)
+    for gear in (1, 2):
+      r = Rig()
+      r.tap()
+      r.truck.gear = gear
+      r.truck.stalk = 1
+      r.step()
+      self.assertFalse(r.mads.enabled)
+      r.truck.gear = 4
+      r.step()
+      r.truck.stalk = 0
+      r.step()
+      self.assertFalse(r.mads.enabled)
+
+  def test_low_speed_down_preserves_steering_up_cancels(self):
+    for speed in (0., 1.5):
+      for up in (1, 2):
+        r = Rig()
+        r.tap()
+        r.truck.speed = speed
+        for r.truck.stalk in (0, 3, 0, 4, 0):
+          r.step()
+          self.assertTrue(r.mads.active)
+          self.assertFalse(r.enabled or r.events_sp.has(SP.manualSteeringRequired))
+        r.truck.stalk = up
+        r.step()
+        self.assertFalse(r.enabled or r.mads.enabled)
+        self.assertTrue(r.events_sp.has(SP.manualSteeringRequired))
+        self.assertFalse(r.truck.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+
+  def test_repeat_clicks_restart_neutral_time(self):
+    for up in (1, 2):
+      r = Rig()
+      r.tap()
+      r.step()
+      r.truck.stalk = up
+      r.step()
+      r.truck.stalk = 0
+      r.step()
+      for idle in (10, 73):
+        for _ in range(idle):
+          r.step()
+        r.tap()
+        self.assertFalse(r.enabled or r.mads.enabled)
+      for _ in range(74):
+        r.step()
+      r.tap()
+      self.assertTrue(r.mads.active)
+      self.assertFalse(r.enabled)
+
+  def test_gear_pause_and_first_cruise_after_park(self):
+    for steering in (True, False):
+      r = Rig()
+      t = r.truck
+      if steering:
+        r.tap()
+      t.speed = 0.
+      r.step()
+      t.gear = t.gear_request = 1
+      r.step()
+      self.assertEqual(r.mads.state_machine.state, State.paused if steering else State.disabled)
+      self.assertFalse(t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+      alerts = r.events_sp.create_alerts(r.state_machine.current_alert_types)
+      self.assertFalse(any(a.alert_text_1 or a.audible_alert for a in alerts))
+      t.gear = t.gear_request = 4
+      r.step(fresh=False)
+      self.assertFalse(r.mads.active)
+      r.step()
+      self.assertEqual(r.mads.active, steering)
+      t.speed = 15.
+      for _ in range(30):
+        r.step()
+      t.stalk = 3
+      r.step()
+      self.assertEqual(t.sent_values("VDM_AdasSts", 2)["VDM_UserAdasRequest"], 3)
+      t.stalk = 0
+      t.acc = True
+      r.step()
+      self.assertTrue(r.enabled and r.mads.active)
 
   def test_brakes(self):
     for mode in range(3):
@@ -239,6 +384,93 @@ class TestMads(unittest.TestCase):
         self.assertFalse(r.enabled or r.mads.enabled)
         self.assertTrue(r.events.has(E.controlsMismatch))
 
+  def test_shutdown_idle_refusal_either_order(self):
+    for paused in (True, False):
+      for refusal_first in (True, False):
+        r = Rig(1)
+        t = r.truck
+        t.acc = not paused
+        if paused:
+          r.tap()
+          t.brake = True
+        t.speed = 0.
+        r.step()
+        self.assertTrue(r.mads.enabled)
+        self.assertEqual(r.mads.active, not paused)
+        ps = r.sm["pandaStates"][0]
+        idle = t._msg("pt", "ACM_lkaHbaCmd", 192, {"ACM_lkaActToi": 0, "ACM_lkaStrToqReq": 0})
+        if refusal_first:
+          t.echo = [idle]
+          r.step()
+          self.assertFalse(t.CS.torque_tx_refused or r.events.has(E.controlsMismatch))
+          self.assertTrue(r.mads.enabled)
+        ps.ignitionCan = False
+        if refusal_first:
+          ps.safetyModel = structs.CarParams.SafetyModel.noOutput
+          r.step(E.controlsMismatch, loss=True)
+        else:
+          r.step()
+        self.assertFalse(r.enabled or r.mads.enabled or r.events.has(E.controlsMismatch))
+        t.echo = [idle]
+        ps.safetyModel = structs.CarParams.SafetyModel.noOutput
+        r.step(E.controlsMismatch, loss=True)
+        self.assertFalse(r.enabled or r.mads.enabled or r.events.has(E.controlsMismatch))
+        self.assertFalse(r.events.create_alerts(r.state_machine.current_alert_types))
+        self.assertFalse(r.events_sp.create_alerts(r.state_machine.current_alert_types))
+
+  def test_shutdown_requires_known_fresh_ignition_off(self):
+    for fault in ("line", "can", "unknown", "invalid", "stale", "empty", "extra", "silent"):
+      r = Rig()
+      r.tap()
+      r.truck.speed = 0.
+      r.truck.gear = 1
+      ps = r.sm["pandaStates"][0]
+      ps.ignitionCan = fault == "can"
+      ps.ignitionLine = fault == "line"
+      ps.safetyModel = structs.CarParams.SafetyModel.noOutput
+      if fault == "unknown":
+        ps.ignitionCan = None
+      elif fault == "empty":
+        r.sm["pandaStates"] = []
+      elif fault == "extra":
+        r.sm["pandaStates"].append(ps)
+      elif fault == "silent":
+        ps.safetyModel = structs.CarParams.SafetyModel.silent
+      elif fault == "invalid":
+        r.sm.valid["pandaStates"] = False
+      elif fault == "stale":
+        r.sm.frame += 26
+      r.step(fresh=fault != "stale", loss=True)
+      self.assertTrue(r.events.has(E.controlsMismatch), fault)
+      self.assertTrue(ET.IMMEDIATE_DISABLE in r.state_machine.current_alert_types)
+
+  def test_moving_permission_loss_is_immediate(self):
+    for fault in ("unplug", "mode", "ignition", "torque", "active", "angle"):
+      r = Rig()
+      r.tap()
+      r.step()
+      t = r.truck
+      ps = r.sm["pandaStates"][0]
+      if fault == "unplug":
+        r.sm["pandaStates"] = []
+      elif fault == "mode":
+        ps.safetyModel = structs.CarParams.SafetyModel.noOutput
+      elif fault == "ignition":
+        ps.ignitionCan = False
+      elif fault == "angle":
+        t.echo = [t._msg("pt", "ACM_SteeringControl", 192, {"ACM_EacEnabled": 1})]
+      else:
+        t.echo = [t._msg("pt", "ACM_lkaHbaCmd", 192, {"ACM_lkaActToi": int(fault == "active"), "ACM_lkaStrToqReq": int(fault == "torque")}),
+                  t._msg("pt", "ACM_lkaHbaCmd", 192, {"ACM_lkaActToi": 0, "ACM_lkaStrToqReq": 0})]
+      r.step()
+      self.assertFalse(r.mads.enabled, fault)
+      self.assertTrue(r.events.has(E.controlsMismatch), fault)
+      alerts = r.events.create_alerts(r.state_machine.current_alert_types)
+      self.assertTrue(any(a.audible_alert == log.SelfdriveState.AudibleAlert.warningImmediateSystem for a in alerts), fault)
+      ps.ignitionCan = True
+      r.step()
+      self.assertFalse(r.mads.enabled)
+
   def test_parking_and_faults(self):
     for event in (E.doorOpen, E.seatbeltNotLatched, E.wrongGear, E.reverseGear):
       r = Rig()
@@ -263,7 +495,10 @@ class TestMads(unittest.TestCase):
     r.events_sp.clear()
     r.mads.update(r.CS_prev)
     self.assertFalse(r.mads.enabled)
+    for _ in range(75):
+      r.step()
     r.tap()
+    self.assertTrue(r.mads.active)
     r.step(E.commIssue)
     r.step(loss=True)
     self.assertFalse(r.mads.enabled)
@@ -305,11 +540,15 @@ class TestMads(unittest.TestCase):
             t.acc = False
           elif rng.random() < .02:
             t.acc = not t.acc
-          t.stalk = 1 if rng.random() < .03 else 0
+          t.stalk = 1 if rng.random() < .03 else (3 if t.acc and not r.enabled else 0)
           r.step(fresh=i % 10 == 0)
           if i % 100 == 0:
             t.safety.safety_heartbeat_check()
-          self.assertEqual(r.enabled, t.acc)
+          if t.CS.grant.cancel:
+            self.assertFalse(r.enabled or r.mads.enabled)
+            t.acc = False
+          else:
+            self.assertEqual(r.enabled, t.acc)
           if r.mads.active:
             self.assertTrue(r.mads.enabled)
             self.assertTrue(t.safety.get_controls_allowed() or t.safety.get_controls_allowed_lateral(), (mode, kit, i))

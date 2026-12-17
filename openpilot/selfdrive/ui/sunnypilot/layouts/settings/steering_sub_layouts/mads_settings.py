@@ -109,6 +109,9 @@ class MadsSettingsLayout(Widget):
 
   def _update_steering_mode_description(self, button_index: int):
     base_desc = tr("Choose how Automatic Lane Centering (ALC) behaves after the brake pedal is manually pressed in sunnypilot.")
+    if ui_state.CP is not None and rivian_angle(ui_state.CP):
+      base_desc = tr("Click up once to turn off RivPilot cruise and steering. Leave the stalk centered for 0.75 seconds before tapping up for steering only.")
+      base_desc += "<br>" + tr("Another tap restarts the wait. Full up never engages. Press down for cruise without waiting.")
     result = base_desc + "<br><br>"
     for opt in MADS_STEERING_MODE_OPTIONS:
       desc = "<b>" + opt[1] + "</b>" if button_index == MADS_STEERING_MODE_OPTIONS.index(opt) else opt[1]
