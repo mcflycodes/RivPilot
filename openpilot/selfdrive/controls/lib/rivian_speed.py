@@ -10,6 +10,10 @@ from openpilot.selfdrive.controls.lib.rivian_gap import SPEED, profile_name, rea
 
 HOLD = 2.0
 TIMEOUT = 2.0
+HIGHWAY_SPEED = 55 * CV.MPH_TO_MS
+HIGHWAY_GRACE = 3.5
+SLOWING_DELTA = 0.2  # m/s lost over the initial hold
+RETURN_HOLD = 0.3
 LARGE_DROP = 30 * CV.MPH_TO_MS
 CONFIRM_DISTANCE = 3000.0
 DIRECT_CHANGE_DISTANCE = 150.0  # Two interpretations of one sign can each last two seconds at highway speed.
@@ -29,6 +33,9 @@ class CameraLimit:
     self.clock_candidate = -math.inf
     self.counter = None
     self.limit = 0.
+    self.ego = self.start_ego = 0.
+    self.deferred = None
+    self.deadline = 0.
     self.faults = Counter()
     self.distance = 0.
     self.pending = None
@@ -48,6 +55,7 @@ class CameraLimit:
   def _sample(self, value, stamp):
     if value != self.reading:
       self.reading, self.since = value, stamp
+      self.start_ego = self.ego
       self.live = False
     if stamp - self.since < HOLD:
       return
@@ -55,7 +63,10 @@ class CameraLimit:
       self.separated = self.pending is not None
       return
 
-    if self.limit - value >= LARGE_DROP - 1e-6:
+    # Compare subsequent signs to the qualified limit, even during its grace period.
+    qualified = self.deferred if self.deferred is not None else self.limit
+    highway_drop = 10 * CV.MPH_TO_MS if self.units else 15 * CV.KPH_TO_MS
+    if qualified - value >= LARGE_DROP - 1e-6:
       if value == self.pending and not self.separated:
         return  # Keep the original qualification point while the sign stays visible.
       age = stamp - self.pending_stamp
@@ -69,7 +80,17 @@ class CameraLimit:
         self.distance = 0.
         self.separated = False
         return
+    elif self.deferred == value:
+      return  # Repeated CAN frames are not independent signs.
+    elif (self.deferred is None and self.limit - value >= highway_drop - 1e-6
+          and min(self.start_ego, self.ego) >= HIGHWAY_SPEED and self.start_ego - self.ego < SLOWING_DELTA - 1e-6):
+      # Decide once, before a cap could cause the very slowdown we are measuring.
+      self.deferred = value
+      self.deadline = self.last_update + HIGHWAY_GRACE
+      self.pending, self.separated = None, False
+      return
 
+    self.deferred = None
     self.limit = value
     self.live = True
     self.pending, self.separated = None, False
@@ -118,10 +139,21 @@ class CameraLimit:
     if not math.isfinite(v_ego):
       self._fault("invalid_speed")
       return
+    self.ego = v_ego
+    self._process(events, now, elapsed)
+    if self.deferred is not None and now >= self.deadline:
+      # A brief return to the held limit can veto the drop, never raise the limit.
+      # Blanks or lost transport cannot erase an already qualified lower sign.
+      if self.reading != self.limit or self.last_sign - self.since < RETURN_HOLD - 1e-6:
+        self.limit = self.deferred
+        self.live = self.reading == self.limit and self.last_sign - self.since >= HOLD
+      self.deferred = None
+
+  def _process(self, events, now, elapsed):
     if math.isfinite(elapsed) and not 0 <= elapsed <= 0.25:
       self._fault("planner_gap")
     if self.pending is not None:
-      self.distance += abs(v_ego) * max(0., elapsed)
+      self.distance += abs(self.ego) * max(0., elapsed)
 
     # Compare CAN timestamps only with CAN timestamps. Local time detects a silent stream.
     newest = max((event.logMonoTime * 1e-9 for event in events), default=self.last_can)
