@@ -73,6 +73,57 @@ class TestRivianSpeed(OpenpilotTestCase):
         self.feed(raw, units=units)
         self.assertAlmostEqual(self.camera.limit, raw * (CV.MPH_TO_MS if units else CV.KPH_TO_MS))
 
+  def test_highway_drop_retracted(self):
+    self.feed(70)
+    self.feed(55, 50, ego=30.)
+    self.assertAlmostEqual(self.camera.limit, 70 * CV.MPH_TO_MS)
+    self.assertFalse(self.camera.live)
+    self.feed(70, 10, ego=30.)
+    self.assertAlmostEqual(self.camera.limit, 70 * CV.MPH_TO_MS)
+    self.assertFalse(self.camera.live)
+    self.feed(70, 15, ego=30.)
+    self.assertTrue(self.camera.live)
+
+  def test_highway_drop_deadline(self):
+    for units, high, low, scale in [(1, 70, 60, CV.MPH_TO_MS), (0, 110, 95, CV.KPH_TO_MS)]:
+      for following in (low, 0, None):
+        self.camera = CameraLimit()
+        self.feed(high, units=units)
+        self.feed(low, 24, units=units, ego=30.)
+        self.assertAlmostEqual(self.camera.limit, high * scale)
+        if following is None:
+          self.camera.update([], self.now + 3.5, 30.)
+        else:
+          self.feed(following, 34, units=units, ego=30.)
+        self.assertAlmostEqual(self.camera.limit, low * scale)
+        self.assertEqual(self.camera.live, following == low)
+
+  def test_highway_drop_exceptions(self):
+    for low, start, end in [(61, 30., 30.), (60, 24., 24.), (45, 30., 29.8)]:
+      self.camera = CameraLimit()
+      self.feed(70)
+      self.feed(low, 1, ego=start)
+      self.feed(low, 22, ego=end)
+      self.assertAlmostEqual(self.camera.limit, low * CV.MPH_TO_MS)
+    self.feed(15, 80, ego=30.)
+    self.assertIsNotNone(self.camera.pending)
+
+  def test_highway_drop_brief_return_cannot_veto(self):
+    self.feed(70)
+    self.feed(55, 55, ego=30.)
+    self.feed(70, 2, ego=30.)
+    self.feed(0, 5, ego=30.)
+    self.assertAlmostEqual(self.camera.limit, 55 * CV.MPH_TO_MS)
+    self.assertFalse(self.camera.live)
+
+  def test_highway_drop_second_sign(self):
+    self.feed(75)
+    self.feed(60, ego=30.)
+    self.feed(45, ego=30.)
+    self.assertAlmostEqual(self.camera.limit, 45 * CV.MPH_TO_MS)
+    self.feed(45, ego=30.)
+    self.assertAlmostEqual(self.camera.limit, 45 * CV.MPH_TO_MS)
+
   def test_large_drop(self):
     self.feed(80)
     self.feed(50, 100)
@@ -448,6 +499,30 @@ class TestRivianSpeed(OpenpilotTestCase):
     self.assertIsNotNone(planner.scc)
     self.assertIsNotNone(planner.resolver)
     self.assertIsNotNone(planner.sla)
+
+  def test_cap_release_matches_normal_cruise(self):
+    sm = {k: getattr(messaging.new_message(k), k) for k in ("carState", "selfdriveState", "controlsState", "radarState",
+                                                            "modelV2", "vehicleParameters", "carControl")}
+    sm["controlsState"].longControlState = "pid"
+    sm["carState"].vEgo = 30.
+    sm["modelV2"].init("leadsV3", 2)
+    sm["selfdriveState"].personality = "relaxed"
+    normal, capped = (LongitudinalPlanner(self.cp, custom.CarParamsSP.new_message(), init_v=30.) for _ in range(2))
+    capped.camera_speed = self.speed
+    self.feed(90, units=0)
+    for i in range(100):
+      if i == 30:
+        self.feed(120, units=0)
+      sm["modelV2"].action.desiredAcceleration = 1. if i < 80 else -.2
+      sm["carState"].vCruise = 90. if i < 30 else 120.
+      normal.update(sm)
+      sm["carState"].vCruise = 120.
+      capped.update(sm)
+      self.assertEqual(normal.a_cruise, capped.a_cruise)
+      self.assertEqual(normal.output_a_target, capped.output_a_target)
+      if i == 60:
+        self.assertGreater(capped.output_a_target, 0.)
+    self.assertLess(capped.output_a_target, 0.)
 
   def test_cruise_ramp(self):
     from openpilot.selfdrive.controls.lib.longitudinal_planner import get_cruise_accel

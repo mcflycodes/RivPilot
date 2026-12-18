@@ -8,7 +8,13 @@ On comma four, open **Settings → Driving** while offroad. On the larger displa
 
 **Limit offset** uses Profile on a fresh Assist opt-in (Aggressive +15%, Standard +8%, Relaxed +0%). Choose a percentage for the same offset in every profile. The sign shows the limit before the offset. The driver’s set speed and the vehicle ceiling always apply. Autospeed can choose a lower speed. Normal cruise jerk and deceleration limits apply, so actual speed may exceed the target during a slowdown.
 
-Only the truck camera supplies limits. A reading must remain sound for two seconds, within 5.5 m/s to 85 mph or 140 km/h in the cluster units. Smaller drops than 30 mph (about 48.3 km/h) take effect on the first qualified reading.
+Only the truck camera supplies limits. A reading must remain sound for two seconds, within 5.5 m/s to 85 mph or 140 km/h in the cluster units. After a cap lifts, the normal cruise acceleration and jerk limits apply immediately. The driving model, curves or a lead vehicle can still limit acceleration.
+
+## Highway drops
+
+A drop of at least 10 mph (15 km/h in metric units) but less than 30 mph gets up to 3.5 extra seconds for the camera to correct an isolated reading. This applies only if the truck is at or above 55 mph (about 89 km/h) at both ends of the two-second check and loses less than 0.2 m/s during it. Otherwise the first qualified reading takes effect as usual.
+
+If the camera is back at the held limit for at least 0.3 seconds when the wait ends, the lower reading is discarded. A different limit that passes the usual two-second check during the wait is evaluated against the qualified lower reading. A blank or lost signal alone cannot cancel that reading. **A persistent ramp sign can still slow the truck, and a real reduction can take about 5.5 seconds to take effect.**
 
 ## Large drops
 
