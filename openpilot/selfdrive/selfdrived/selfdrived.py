@@ -17,6 +17,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.gps import get_gps_location_service
 
 from openpilot.selfdrive.car.car_events import CarEvents
+from openpilot.selfdrive.car.helpers import is_car_recognized
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.selfdrived.events import Events, ET
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
@@ -120,7 +121,7 @@ class SelfdriveD:
     self.chestnut_active = self.params.get("ChestnutActive")
     openpilot_enabled = self.params.get_bool("OpenpilotEnabledToggle")
 
-    car_recognized = self.CP.brand not in ("", "mock")
+    car_recognized = is_car_recognized(self.CP.brand)
 
     # A failed fingerprint can yield a mock car for just one start.
     if car_recognized and not self.CP.alphaLongitudinalAvailable:
