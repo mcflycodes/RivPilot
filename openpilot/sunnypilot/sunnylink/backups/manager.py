@@ -21,6 +21,7 @@ from openpilot.common.version import get_version
 from openpilot.cereal import messaging, custom
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
 from openpilot.sunnypilot.sunnylink.backups.utils import decrypt_compressed_data, encrypt_compressed_data, SnakeCaseEncoder
+from openpilot.sunnypilot.sunnylink.parked_only import check_remote_write, schema_rules
 from openpilot.sunnypilot.sunnylink.utils import get_param_as_byte, save_param_from_base64_encoded_string
 
 
@@ -192,23 +193,29 @@ class BackupManagerSP:
   def _apply_config(self, config_data: dict[str, str]) -> None:
     """Applies configuration data from a backup, but only for parameters marked as backupable."""
     backupable_params = [k.decode('utf-8') for k in self.params.all_keys(ParamKeyFlag.BACKUP)]
-    backupable_set_lower = {p.lower() for p in backupable_params}
+    backupable_by_lower = {p.lower(): p for p in backupable_params}
 
-    restored_count = 0
+    to_restore: dict[str, str] = {}
     skipped_count = 0
-
     for param, encoded_value in config_data.items():
-      if param.lower() in backupable_set_lower:
-        # Find real param name (with correct casing)
-        real_param = next(p for p in backupable_params if p.lower() == param.lower())
-        try:
-          save_param_from_base64_encoded_string(real_param, encoded_value)
-          restored_count += 1
-        except Exception as e:
-          cloudlog.error(f"Failed to restore param {param}: {str(e)}")
+      # Find real param name (with correct casing)
+      if (real_param := backupable_by_lower.get(param.lower())) is not None:
+        to_restore[real_param] = encoded_value
       else:
         skipped_count += 1
         cloudlog.info(f"Skipped restoring param {param}: not marked for backup in current version")
+
+    # This process only runs offroad, but a restore that overlaps the start of a drive must not change parked-only
+    # settings: refuse the whole restore before anything is written.
+    check_remote_write(to_restore, self.params, schema_rules(), "backup_manager.restore")
+
+    restored_count = 0
+    for real_param, encoded_value in to_restore.items():
+      try:
+        save_param_from_base64_encoded_string(real_param, encoded_value)
+        restored_count += 1
+      except Exception as e:
+        cloudlog.error(f"Failed to restore param {real_param}: {str(e)}")
 
     cloudlog.info(f"Restore complete: {restored_count} params restored, {skipped_count} params skipped")
 

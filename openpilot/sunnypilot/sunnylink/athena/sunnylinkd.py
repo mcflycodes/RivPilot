@@ -36,6 +36,7 @@ from openpilot.sunnypilot.selfdrive.car.sync_sunnylink_params import update_car_
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
 from openpilot.sunnypilot.sunnylink.utils import sunnylink_need_register, sunnylink_ready, get_param_as_byte, save_param_from_base64_encoded_string
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities, CAPABILITY_LABELS, CAR_CAPABILITY_FIELDS
+from openpilot.sunnypilot.sunnylink.parked_only import check_remote_write, schema_rules
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import generate_schema
 
 SUNNYLINK_ATHENA_HOST = os.getenv('SUNNYLINK_ATHENA_HOST', 'wss://athena.sunnylink.ai')
@@ -63,6 +64,7 @@ BLOCKED_PARAMS = {
   "GithubSshKeys",   # Direct SSH key injection
   "HasAcceptedTerms",
   "HasAcceptedTermsSP",
+  "IsOffroad",             # Device-managed drive state that the parked-only check trusts
   "OnroadCycleRequested",      # Prevent remote cycle trigger
   "ParamsVersion",         # Device-managed version counter
 }
@@ -243,23 +245,33 @@ def getParams(params_keys: list[str], compression: bool = False) -> str | dict[s
 
 @dispatcher.add_method(params_to_update=dict_of(PARAM_KEY, BASE64), compression=boolean)
 def saveParams(params_to_update: dict[str, str], compression: bool = False) -> None:
+  params = Params()
+  to_save: dict[str, str] = {}
   for key, value in params_to_update.items():
     # disallow modifications to blocked parameters
     if key in BLOCKED_PARAMS:
       cloudlog.warning(f"sunnylinkd.saveParams.blocked: Attempted to modify blocked parameter '{key}'")
       continue
+    to_save[key] = value
 
+  # The page grays parked-only settings out while driving, but a stale page or a crafted request can still send
+  # them: the device refuses the whole request itself, before anything is written.
+  check_remote_write(to_save, params, schema_rules(), "sunnylinkd.saveParams")
+
+  wrote_any = False
+  for key, value in to_save.items():
     try:
       save_param_from_base64_encoded_string(key, value, compression)
+      wrote_any = True
     except Exception as e:
       cloudlog.error(f"sunnylinkd.saveParams.exception {e}")
 
   # Increment version counter for frontend change detection
-  try:
-    current = int(params.get("ParamsVersion") or "0")
-    params.put("ParamsVersion", str(current + 1), block=True)
-  except Exception:
-    pass
+  if wrote_any:
+    try:
+      params.put("ParamsVersion", (params.get("ParamsVersion") or 0) + 1, block=True)
+    except Exception as e:
+      cloudlog.error(f"sunnylinkd.saveParams.version_bump_failed {e}")
 
 
 def startLocalProxy(global_end_event: threading.Event, remote_ws_uri: str, local_port: int) -> dict[str, int]:

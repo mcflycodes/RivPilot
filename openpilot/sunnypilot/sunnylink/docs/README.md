@@ -166,13 +166,33 @@ The tables below describe the **compiled** `settings_ui.json` schema — what th
 
 | Use this | When | Why |
 |---|---|---|
-| `offroad_only` | Param can only be safely changed when the car is parked. Most user-facing toggles. | Strictest. Frontend shows "device is driving" badge and disables the row. |
+| `offroad_only` | Param can only be safely changed when the car is parked. Most user-facing toggles. | Strictest. Frontend shows "device is driving" badge and disables the row. The device also refuses remote writes to it while driving (see [Parked-only enforcement on the device](#parked-only-enforcement-on-the-device)). |
 | `not_engaged` | Param can be changed while the car is started but only when sunnypilot/MADS is **not** actively driving. | Less strict than offroad. Matches Raylib `engaged = started AND (selfdriveState.enabled OR mads.enabled)`. Use for items the device must apply mid-drive (e.g. test maneuvers, longitudinal stock-vs-OP toggle). |
 | `param`-based | Behavior depends on another setting's value (parent toggle, mode selector, etc.). | Composes with `not`/`any`/`all` for arbitrary logic. |
 | `capability`-based | Behavior depends on the connected car or device (brand, longitudinal, hardware). | Resolved on the device from `CarParams` / hardware. See [`capabilities.py`](../capabilities.py) for the full field list. |
 | (no rule) | Param is always writable, no gating. | Rare. Prefer at least `offroad_only` unless the param is genuinely safe to flip mid-drive. |
 
 Default for new toggles: `enablement: [{$ref: "#/macros/offroad"}]`. Drop down to `not_engaged` only if you've confirmed mid-drive write is safe in the controls/UI code path.
+
+### Parked-only enforcement on the device
+
+The page grays out parked-only rows, but a stale page, a queued write or a crafted request can still reach the
+device. [`parked_only.py`](../parked_only.py) enforces the same rule on the device for `saveParams` and for backup
+restore:
+
+- A setting is parked-only when `offroad_only` appears anywhere in its enablement rules or in those of an
+  enclosing section, sub-panel or parent item (and on any of its options). The list comes from `settings_ui.json`,
+  so a new `offroad_only` setting is covered as soon as the schema is recompiled.
+- While the device is onroad, such a write is allowed only if its rules pass without `offroad_only`, evaluated
+  against current params and the capabilities `getParamsMetadata` sends. Example: the torque override values may
+  change while driving when live torque override is on. A rule the device cannot evaluate (`not_engaged`, an unknown
+  rule type, a missing param or capability) refuses the write.
+- Onroad means `IsOffroad` is not true. A missing or unreadable value counts as onroad; `IsOffroad` itself cannot be
+  written remotely. If `settings_ui.json` cannot be read, every remote write is refused while onroad.
+- A refused request writes nothing, including its other params, and returns a JSON-RPC error naming the refused
+  params. `ParamsVersion` only advances when something was written.
+
+`not_engaged` is not enforced on the device: engagement is not known to `sunnylinkd`.
 
 ### Use `details` for safety notes / extended help
 
