@@ -7,6 +7,10 @@ from opendbc.car import structs
 _FIELDS = '__dataclass_fields__'  # copy of dataclasses._FIELDS
 
 
+def is_car_recognized(brand: str) -> bool:
+  return brand not in ("", "mock")
+
+
 def is_dataclass(obj):
   """Similar to dataclasses.is_dataclass without instance type check checking"""
   return hasattr(obj, _FIELDS)

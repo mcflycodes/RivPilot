@@ -11,6 +11,7 @@ from openpilot.cereal import messaging, log, custom
 from opendbc.car.structs import car
 from opendbc.sunnypilot.car.interfaces import has_bsm
 from openpilot.common.params import Params
+from openpilot.selfdrive.car.helpers import is_car_recognized
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.display import OnroadBrightness
 from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_active_source
 from openpilot.sunnypilot.sunnylink.sunnylink_state import SunnylinkState
@@ -211,6 +212,7 @@ class UIStateSP:
   def _enforce_constraints(self) -> None:
     has_long = self.has_longitudinal_control
     CP = self.CP
+    car_recognized = CP is not None and is_car_recognized(CP.brand)
 
     if CP is not None:
       if self.params.get_bool("EnforceTorqueControl") and self.params.get_bool("NeuralNetworkLateralControl"):
@@ -228,7 +230,7 @@ class UIStateSP:
         self.params.remove("LateralJerkTorqueController")
 
       # Clear the saved preference only when a recognized car lacks support.
-      if CP.brand not in ("", "mock") and not CP.alphaLongitudinalAvailable:
+      if car_recognized and not CP.alphaLongitudinalAvailable:
         self.params.remove("AlphaLongitudinalEnabled")
 
       # BSM not available: clear BSM-dependent settings
@@ -240,12 +242,13 @@ class UIStateSP:
       self.params.remove("NeuralNetworkLateralControl")
       self.params.remove("LateralJerkTorqueController")
 
+    # Preserve cruise preferences until a recognized car reports its capabilities.
+    if not car_recognized:
+      self.has_icbm = False
+      return
+
     # ICBM: clear if not available or if full longitudinal control is active
-    if self.CP_SP is not None:
-      if not self.CP_SP.intelligentCruiseButtonManagementAvailable or has_long:
-        self.params.remove("IntelligentCruiseButtonManagement")
-        self.has_icbm = False
-    else:
+    if self.CP_SP is None or not self.CP_SP.intelligentCruiseButtonManagementAvailable or has_long:
       self.params.remove("IntelligentCruiseButtonManagement")
       self.has_icbm = False
 
