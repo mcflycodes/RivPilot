@@ -80,6 +80,23 @@ class TestIndicatorLights(unittest.TestCase):
     # the next good frame is accepted
     assert self.feed(self.frame(11, left=1)) == 1
 
+  def test_sustained_bad_checksums_time_out(self):
+    for i in range(10):
+      self.feed(self.frame(i))
+      assert self.parser.can_valid
+    # frames keep arriving, but every checksum is wrong: none updates the message, so it times out
+    valid = []
+    for i in range(10, 40):
+      addr, dat, bus = self.frame(i % 15, left=1)
+      assert self.feed((addr, bytes([dat[0] ^ 0xFF]) + dat[1:], bus)) == 0
+      valid.append(self.parser.can_valid)
+    assert valid[0] and not valid[-1]
+    # good frames bring it back
+    for i in range(40, 45):
+      self.feed(self.frame(i % 15, left=1))
+    assert self.parser.can_valid
+    assert self.parser.vl[INDICATOR_LIGHTS]["TurnLightLeft"] == 1
+
   def test_stuck_counter_invalidates(self):
     for i in range(10):
       self.feed(self.frame(i))
