@@ -227,19 +227,18 @@ class UIStateSP:
         self.params.remove("NeuralNetworkLateralControl")
         self.params.remove("LateralJerkTorqueController")
 
-      # Alpha longitudinal: clear if not available
-      if not CP.alphaLongitudinalAvailable:
+      # Clear the saved preference only when a recognized car lacks support.
+      if CP.brand not in ("", "mock") and not CP.alphaLongitudinalAvailable:
         self.params.remove("AlphaLongitudinalEnabled")
 
       # BSM not available: clear BSM-dependent settings
       if not has_bsm(CP, self.CP_SP):
         self.params.remove("AutoLaneChangeBsmDelay")
     else:
-      # No CarParams: clear all car-dependent params as safety default
+      # No CarParams: clear torque-based lateral settings as a safety default.
       self.params.remove("EnforceTorqueControl")
       self.params.remove("NeuralNetworkLateralControl")
       self.params.remove("LateralJerkTorqueController")
-      self.params.remove("AlphaLongitudinalEnabled")
 
     # ICBM: clear if not available or if full longitudinal control is active
     if self.CP_SP is not None:
