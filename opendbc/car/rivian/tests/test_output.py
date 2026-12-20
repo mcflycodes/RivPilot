@@ -382,7 +382,7 @@ class TestLongitudinal(unittest.TestCase):
     truck.speed = 0
     truck.engage_acc()
     truck.step(long_active=True, accel=0.1)
-    truck.speed = 0.5
+    truck.speed = 0.01 / 3.6  # first nonzero ESP speed (0.01 km/h)
     for request in (0.1, -1.):
       truck.step(long_active=True, accel=request)
       self.assertAlmostEqual(self._accel(), request, places=2)
