@@ -341,6 +341,52 @@ class TestLongitudinal(unittest.TestCase):
   def _accel(self):
     return self.truck.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"]
 
+  def test_standstill_release_requires_consecutive_requests(self):
+    truck = self.truck
+    truck.speed = 0
+    truck.engage_acc()
+    for request in (0.1, 0.6, 0.24, 0.25):
+      truck.run(19, long_active=True, accel=request)
+      self.assertAlmostEqual(self._accel(), -0.2, places=2)
+    truck.step(long_active=True, accel=0.25)
+    self.assertAlmostEqual(self._accel(), 0.25, places=2)
+    truck.step(long_active=True, accel=-1.)
+    self.assertAlmostEqual(self._accel(), -1., places=2)
+
+  def test_standstill_handback_resets_release(self):
+    for override in (dict(long_active=False), dict(long_active=True, cancel=True)):
+      truck = self.truck
+      truck.speed = 0
+      truck.engage_acc()
+      truck.run(19, long_active=True, accel=0.5)
+      truck.step(accel=0.5, **override)
+      self.assertEqual(self._accel(), 0.)
+      truck.step(long_active=True, accel=0.5)
+      self.assertAlmostEqual(self._accel(), -0.2, places=2)
+
+  def test_stale_radar_cannot_qualify_release(self):
+    truck = self.truck
+    truck.speed = 0
+    truck.engage_acc()
+    truck.send_tracks = False
+    truck.run(55, long_active=True, accel=-1.)
+    self.assertAlmostEqual(self._accel(), -1., places=2)
+    truck.run(25, long_active=True, accel=0.5)
+    self.assertAlmostEqual(self._accel(), -0.2, places=2)
+    truck.send_tracks = True
+    truck.run(19, long_active=True, accel=0.5)
+    self.assertAlmostEqual(self._accel(), -0.2, places=2)
+
+  def test_moving_bypasses_hold(self):
+    truck = self.truck
+    truck.speed = 0
+    truck.engage_acc()
+    truck.step(long_active=True, accel=0.1)
+    truck.speed = 0.5
+    for request in (0.1, -1.):
+      truck.step(long_active=True, accel=request)
+      self.assertAlmostEqual(self._accel(), request, places=2)
+
   def test_no_longitudinal_request_without_the_upgrade(self):
     for kwargs in (dict(alpha_long=True), dict(long_kit=True, alpha_long=False)):
       truck = Truck(**kwargs)

@@ -44,7 +44,7 @@ class TestOutputScenarios(unittest.TestCase):
       truck.gear = gear
       truck.step(lat_active=True)
       self.assertEqual(bool(truck.sent_values("ACM_SteeringControl")["ACM_EacEnabled"]), gear == 4)
-    for request in (-0.2, -1., -0.2, 0.6):
+    for request in (-0.2, -1., -0.2):
       truck.step(long_active=True, accel=request)
       self.assertAlmostEqual(truck.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], request, delta=0.01)
 
@@ -52,11 +52,10 @@ class TestOutputScenarios(unittest.TestCase):
     truck = Truck(long_kit=True, alpha_long=True)
     truck.speed = 0
     truck.engage_acc()
-    # Preserve the trial's acceleration policy at zero speed, including stronger
-    # braking. Only the planner can ask for pullaway, never drag compensation.
+    # Neither chatter nor a short burst releases the brake.
     for request in (-0.2, 0., -0.2, 0.1, -0.8, 0., 0.6):
       truck.run(10, long_active=True, accel=request)
-      self.assertAlmostEqual(truck.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], request, delta=0.01)
+      self.assertAlmostEqual(truck.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], min(request, -0.2), delta=0.01)
     truck.gas = 10
     truck.step(long_active=True, accel=0.6)
     self.assertEqual(truck.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], 0)

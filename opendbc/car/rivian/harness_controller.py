@@ -15,6 +15,26 @@ ACM_ENGAGE_TIMEOUT_FRAMES = 50  # 0.5 s
 RADAR_RECOVERY_FRAMES = 100  # one second at 100 Hz
 
 
+# Adapted from Geomglot's AdventurePilot 6fc3c71386 for the angle harness.
+RELEASE_ACCEL = 0.25  # m/s²
+RELEASE_FRAMES = 20  # 0.2 s at 100 Hz
+
+
+class StandstillHold:
+  def __init__(self, stop_accel: float):
+    self.stop_accel = stop_accel
+    self.frames = 0
+
+  def update(self, request: float, standstill: bool, allowed: bool, radar_ready: bool) -> float:
+    if not allowed or not standstill:
+      self.frames = 0
+      return request
+
+    # Count raw requests only. Stale radar cannot qualify a departure.
+    self.frames = min(self.frames + 1, RELEASE_FRAMES) if radar_ready and request >= RELEASE_ACCEL else 0
+    return request if self.frames == RELEASE_FRAMES else min(request, self.stop_accel)
+
+
 def create_angle_steering(packer, frame, angle, active):
   values = {
     "ACM_SteeringControl_Counter": frame % 15,
@@ -58,6 +78,7 @@ class HarnessController:
     # set by the host: False while openpilot has a no-entry condition and would refuse to engage
     self.openpilot_engageable = True
     self.long_session = False
+    self.standstill_hold = StandstillHold(CP.stopAccel)
     self.radar_recovery = RADAR_RECOVERY_FRAMES
     # set here when a driver ACC engage request was hidden from the ACM; the host reads and clears it
     self.engage_request_blocked = False
@@ -151,10 +172,11 @@ class HarnessController:
       long_allowed = ((HS.radar_ready or self.long_session) and CC.longActive and CS.out.cruiseState.enabled and
                       CS.out.gearShifter == GearShifter.drive and not CS.out.gasPressed and not CS.out.brakePressed and not panda_blocked)
       self.long_session = long_allowed
+      request = self.standstill_hold.update(actuators.accel, CS.out.standstill, long_allowed, HS.radar_ready)
       if long_allowed:
-        accel = min(actuators.accel, 0.)
-        if HS.radar_ready:
-          accel = actuators.accel + float(np.interp(CS.out.vEgo, HarnessControllerParams.ACCEL_FF_DRAG_BP, HarnessControllerParams.ACCEL_FF_DRAG_V))
+        accel = request if HS.radar_ready else min(request, 0.)
+        if HS.radar_ready and not CS.out.standstill:
+          accel += float(np.interp(CS.out.vEgo, HarnessControllerParams.ACCEL_FF_DRAG_BP, HarnessControllerParams.ACCEL_FF_DRAG_V))
         accel = float(np.clip(accel, HarnessControllerParams.ACCEL_MIN, HarnessControllerParams.ACCEL_MAX))
         if accel > 0:
           accel *= self.radar_recovery / RADAR_RECOVERY_FRAMES
