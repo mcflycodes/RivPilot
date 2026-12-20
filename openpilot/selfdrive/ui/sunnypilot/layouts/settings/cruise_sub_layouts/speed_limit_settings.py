@@ -8,6 +8,7 @@ from collections.abc import Callable
 from enum import IntEnum
 
 import raylib_nb as rl
+from openpilot.selfdrive.car.helpers import is_car_recognized
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.cruise_sub_layouts.speed_limit_policy import SpeedLimitPolicyLayout
 from openpilot.selfdrive.ui.sunnypilot import rivian_camera
 from openpilot.selfdrive.ui.ui_state import ui_state
@@ -142,8 +143,7 @@ class SpeedLimitSettingsLayout(Widget):
       self._current_panel = PanelType.SETTINGS
       return
 
-    speed_limit_mode_param = ui_state.params.get("SpeedLimitMode", return_default=True)
-    if ui_state.CP is not None and ui_state.CP_SP is not None:
+    if ui_state.CP is not None and ui_state.CP_SP is not None and is_car_recognized(ui_state.CP.brand):
       brand = ui_state.CP.brand
       has_long = ui_state.has_longitudinal_control
       has_icbm = ui_state.has_icbm
@@ -158,7 +158,7 @@ class SpeedLimitSettingsLayout(Widget):
       sla_always_disallow = brand == "rivian"
       sla_available = (has_long or has_icbm) and not sla_disallow_in_release and not sla_always_disallow
 
-      if not sla_available and speed_limit_mode_param == int(SpeedLimitMode.assist):
+      if not sla_available and ui_state.params.get("SpeedLimitMode", return_default=True) == int(SpeedLimitMode.assist):
         ui_state.params.put("SpeedLimitMode", int(SpeedLimitMode.warning))
 
     else:

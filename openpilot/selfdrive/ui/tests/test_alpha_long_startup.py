@@ -12,6 +12,7 @@ from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.car.card import Car
 from openpilot.selfdrive.selfdrived.selfdrived import SelfdriveD
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode as SpeedLimitMode
 
 os.environ.setdefault("RAYLIB_BACKEND", "headless")
 
@@ -47,8 +48,10 @@ class TestAlphaLongStartup(OpenpilotTestCase):
     ui._enforce_constraints()
 
   def test_unrecognized_start_preserves_preference_for_next_start(self):
+    self.params.put("SpeedLimitMode", int(SpeedLimitMode.assist), block=True)
     cp = self._start(None)
     self.assertEqual(cp.brand, "mock")
+    self.assertEqual(self.params.get("SpeedLimitMode"), SpeedLimitMode.assist)
     self.assertFalse(cp.openpilotLongitudinalControl)
     self.assertTrue(self.params.get_bool("AlphaLongitudinalEnabled"))
 
@@ -56,6 +59,7 @@ class TestAlphaLongStartup(OpenpilotTestCase):
     self.assertTrue(self.params.get_bool("AlphaLongitudinalEnabled"))
 
     cp = self._start(CAR.RIVIAN_R1, gen1=True)
+    self.assertEqual(self.params.get("SpeedLimitMode"), SpeedLimitMode.assist)
     self.assertTrue(cp.alphaLongitudinalAvailable)
     self.assertTrue(cp.openpilotLongitudinalControl)
     self._enforce_ui_constraints(cp)
@@ -177,7 +181,7 @@ class TestCruisePreferences(OpenpilotTestCase):
         params = self._seed_preferences()
         state = SimpleNamespace(CP=car.CarParams.new_message(brand=brand),
                                 CP_SP=custom.CarParamsSP.new_message(intelligentCruiseButtonManagementAvailable=icbm_available),
-                                params=params, has_icbm=icbm_available, has_longitudinal_control=False, is_offroad=lambda: True)
+                                params=params, has_icbm=icbm_available, has_longitudinal_control=False, is_offroad=lambda enabled=enabled: enabled)
         layout = cruise.CruiseLayout.__new__(cruise.CruiseLayout)
         layout._gap_items = []
         for name in ("icbm_toggle", "custom_acc_toggle", "scc_v_toggle", "scc_m_toggle",
@@ -187,4 +191,47 @@ class TestCruisePreferences(OpenpilotTestCase):
           layout._update_state()
         for toggle in (layout.icbm_toggle, layout.custom_acc_toggle, layout.scc_v_toggle, layout.scc_m_toggle):
           toggle.action_item.set_enabled.assert_called_once_with(enabled)
+        if not enabled:
+          layout.custom_acc_toggle.action_item.set_state.assert_called_once_with(saved is True)
         self._assert_preferences(params, saved)
+
+
+class TestSpeedLimitMode(OpenpilotTestCase):
+  def test_card_cleanup(self):
+    from openpilot.sunnypilot.selfdrive.car.interfaces import _cleanup_unsupported_params
+
+    params = Params()
+    cp_sp = structs.CarParamsSP(pcmCruiseSpeed=True)
+    for brand, expected in (("mock", SpeedLimitMode.assist), ("", SpeedLimitMode.assist),
+                            ("toyota", SpeedLimitMode.warning), ("rivian", SpeedLimitMode.assist)):
+      with self.subTest(brand=brand):
+        params.put("SpeedLimitMode", int(SpeedLimitMode.assist), block=True)
+        _cleanup_unsupported_params(structs.CarParams(brand=brand), cp_sp, params)
+        self.assertEqual(params.get("SpeedLimitMode"), expected)
+
+  def test_speed_limit_screen(self):
+    from openpilot.selfdrive.ui.sunnypilot.layouts.settings.cruise_sub_layouts import speed_limit_settings as settings
+
+    params = Params()
+    for brand in (None, "mock", "", "toyota", "rivian"):
+      with self.subTest(brand=brand):
+        params.put("SpeedLimitMode", int(SpeedLimitMode.assist), block=True)
+        state = SimpleNamespace(CP=car.CarParams.new_message(brand=brand) if brand is not None else None,
+                                CP_SP=custom.CarParamsSP.new_message(), has_longitudinal_control=False, has_icbm=False,
+                                is_sp_release=False, params=MagicMock(wraps=params))
+        layout = settings.SpeedLimitSettingsLayout.__new__(settings.SpeedLimitSettingsLayout)
+        layout._generic_items = []
+        layout._camera_items = []
+        layout._speed_limit_mode = MagicMock()
+        layout._speed_limit_value_offset = MagicMock()
+        with patch.object(settings, "ui_state", state), patch.object(settings.rivian_camera, "ui_state", state):
+          state.params.put.side_effect = lambda key, value: params.put(key, value, block=True)
+          layout._update_state()
+        if brand == "toyota":
+          self.assertEqual(params.get("SpeedLimitMode"), SpeedLimitMode.warning)
+        else:
+          self.assertEqual(params.get("SpeedLimitMode"), SpeedLimitMode.assist)
+          state.params.put.assert_not_called()
+        if brand != "rivian":
+          layout._speed_limit_mode.action_item.set_enabled_buttons.assert_called_once_with(
+            {int(SpeedLimitMode.off), int(SpeedLimitMode.information), int(SpeedLimitMode.warning)})

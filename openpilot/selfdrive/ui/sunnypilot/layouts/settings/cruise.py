@@ -183,7 +183,7 @@ class CruiseLayout(Widget):
       else:
         new_custom_acc_desc = tr(ACC_NOLONG_DESCRIPTION)
         show_custom_acc_desc = True
-        self.custom_acc_toggle.action_item.set_state(False)
+        self.custom_acc_toggle.action_item.set_state(ui_state.params.get_bool("CustomAccIncrementsEnabled"))
 
     if self.custom_acc_toggle.description != new_custom_acc_desc:
       self.custom_acc_toggle.set_description(new_custom_acc_desc)
