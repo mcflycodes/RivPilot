@@ -226,9 +226,10 @@ class TestSaveParamsParkedOnly(OpenpilotTestCase):
     self._drive(True)
     with self.assertRaises(RemoteWriteRefused):  # brand unknown
       sunnylinkd.saveParams(writes)
-    self.params.put("CarParamsPersistent", car.CarParams.new_message(brand="rivian").to_bytes(), block=True)
-    with self.assertRaisesRegex(RemoteWriteRefused, "SpeedLimitMode"):
-      sunnylinkd.saveParams(writes)
+    for brand in ("rivian", "mock"):
+      self.params.put("CarParamsPersistent", car.CarParams.new_message(brand=brand).to_bytes(), block=True)
+      with self.assertRaisesRegex(RemoteWriteRefused, "SpeedLimitMode"):
+        sunnylinkd.saveParams(writes)
     assert self.params.get("SpeedLimitMode") is None
     self.params.put("CarParamsPersistent", car.CarParams.new_message(brand="toyota").to_bytes(), block=True)
     sunnylinkd.saveParams(writes)

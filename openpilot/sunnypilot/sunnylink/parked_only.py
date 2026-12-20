@@ -38,15 +38,16 @@ _COMPARE = {">": operator.gt, "<": operator.lt, ">=": operator.ge, "<=": operato
 # schema does not mark parked-only (most are not on the Sunnylink page, so the page cannot change). Written in the
 # schema's rule language; `carparams_brand` is the brand in CarParamsPersistent, which is not remotely writable.
 _PARKED = [{"type": OFFROAD_ONLY}]
-_PARKED_ON_RIVIAN = [{"type": "any", "conditions": [
-  {"type": OFFROAD_ONLY}, {"type": "not", "condition": {"type": "carparams_brand", "equals": "rivian"}}]}]
+# a Rivian, or a car not recognized at start ("" or "mock", which may be a Rivian), keeps these parked-only
+_PARKED_ON_RIVIAN = [{"type": "any", "conditions": [{"type": OFFROAD_ONLY}, {"type": "all", "conditions": [
+  {"type": "not", "condition": {"type": "carparams_brand", "equals": brand}} for brand in ("rivian", "mock", "")]}]}]
 RIVPILOT_PARKED_RULES: ParkedRules = {
   # rivian_gap.py: per-profile follow distance and speed, and the stop gap. Only the Rivian planner reads them.
   **{key: [_PARKED] for key in (*FOLLOW.values(), *SPEED.values(), STOP)},
   # rivian_camera.py: camera speed offset from the driving profile. Only the Rivian planner reads it.
   "RivPilotPersonalitySpeedOffset": [_PARKED],
   # rivian_camera.py: camera speed mode and offset. The Rivian screens lock them while driving; the schema leaves
-  # them writable on other cars, so they stay writable there.
+  # them writable on other recognized cars, so they stay writable there.
   **{key: [_PARKED_ON_RIVIAN] for key in ("SpeedLimitMode", "SpeedLimitOffsetType", "SpeedLimitValueOffset")},
   # maneuver test modes swap plannerd for a maneuver process the moment they change while driving
   "LongitudinalManeuverMode": [_PARKED],

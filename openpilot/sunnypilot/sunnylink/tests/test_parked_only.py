@@ -141,6 +141,8 @@ class TestOnroadEvaluation(OpenpilotTestCase):
     assert not writable_onroad(chains, Inputs(brand="rivian"))
     assert writable_onroad(chains, Inputs(brand="toyota"))
     assert not writable_onroad(chains, Inputs())  # brand unknown
+    assert not writable_onroad(chains, Inputs(brand="mock"))  # not recognized at start: may be a Rivian
+    assert not writable_onroad(chains, Inputs(brand=""))
     assert not writable_onroad(parked_only.RIVPILOT_PARKED_RULES["RivPilotFollowStandard"], Inputs(brand="toyota"))
 
   def test_not_offroad_is_writable_onroad(self):

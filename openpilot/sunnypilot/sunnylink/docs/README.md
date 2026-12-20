@@ -186,7 +186,7 @@ restore:
 - `RIVPILOT_PARKED_RULES` adds, in the same rule language, settings that are not parked-only in the schema but
   must not change while driving: the Rivian follow distance, profile speeds, stop gap and profile speed offset
   (locked on every car; only the Rivian planner reads them), the camera speed mode and offset (`SpeedLimitMode`,
-  `SpeedLimitOffsetType`, `SpeedLimitValueOffset`, locked only when `CarParamsPersistent` names a Rivian or no car),
+  `SpeedLimitOffsetType`, `SpeedLimitValueOffset`, locked unless `CarParamsPersistent` names a recognized car that is not a Rivian),
   and the two maneuver test modes. The Sunnylink page is unchanged.
 - While the device is onroad, such a write is allowed only if its rules pass without `offroad_only`, evaluated
   against current params and the capabilities `getParamsMetadata` sends. Example: the torque override values may
