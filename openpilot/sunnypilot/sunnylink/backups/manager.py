@@ -21,7 +21,7 @@ from openpilot.common.version import get_version
 from openpilot.cereal import messaging, custom
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
 from openpilot.sunnypilot.sunnylink.backups.utils import decrypt_compressed_data, encrypt_compressed_data, SnakeCaseEncoder
-from openpilot.sunnypilot.sunnylink.parked_only import check_remote_write, schema_rules
+from openpilot.sunnypilot.sunnylink.parked_only import schema_rules, write_guarded
 from openpilot.sunnypilot.sunnylink.utils import get_param_as_byte, save_param_from_base64_encoded_string
 
 
@@ -206,18 +206,12 @@ class BackupManagerSP:
         cloudlog.info(f"Skipped restoring param {param}: not marked for backup in current version")
 
     # This process only runs offroad, but a restore that overlaps the start of a drive must not change parked-only
-    # settings: refuse the whole restore before anything is written.
-    check_remote_write(to_restore, self.params, schema_rules(), "backup_manager.restore")
+    # settings: refuse the whole restore before anything is written, and stop if a drive starts part way.
+    restored: list[str] = []
+    write_guarded(to_restore, save_param_from_base64_encoded_string, self.params, schema_rules(), "backup_manager.restore",
+                  restored)
 
-    restored_count = 0
-    for real_param, encoded_value in to_restore.items():
-      try:
-        save_param_from_base64_encoded_string(real_param, encoded_value)
-        restored_count += 1
-      except Exception as e:
-        cloudlog.error(f"Failed to restore param {real_param}: {str(e)}")
-
-    cloudlog.info(f"Restore complete: {restored_count} params restored, {skipped_count} params skipped")
+    cloudlog.info(f"Restore complete: {len(restored)} params restored, {skipped_count} params skipped")
 
   def _get_current_version(self) -> custom.BackupManagerSP.Version:
     """Gets current sunnypilot version information."""

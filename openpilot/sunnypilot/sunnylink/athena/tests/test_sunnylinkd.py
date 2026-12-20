@@ -6,7 +6,10 @@ See the LICENSE.md file in the root directory for more details.
 """
 import base64
 import json
+import threading
 from unittest import mock
+
+from opendbc.car.structs import car
 
 from openpilot.common.params import Params
 from openpilot.sunnypilot.sunnylink.athena import sunnylinkd
@@ -178,3 +181,89 @@ class TestSaveParamsParkedOnly(OpenpilotTestCase):
     assert response["error"]["code"] == rpc.SERVER_ERROR
     assert "Mads" in response["error"]["message"]
     assert self.params.get("Mads") is None
+
+  def test_drive_starting_mid_request_stops_it(self):
+    self._drive(False)
+    real_save = sunnylinkd.save_param_from_base64_encoded_string
+
+    def save_then_start_drive(key, value, compression=False):
+      real_save(key, value, compression)
+      self._drive(True)
+
+    with mock.patch.object(sunnylinkd, "save_param_from_base64_encoded_string", save_then_start_drive):
+      with self.assertRaisesRegex(RemoteWriteRefused, "saved: LongitudinalPersonality; not saved from Mads on"):
+        sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "Mads": _b64("0")})
+    assert self.params.get("LongitudinalPersonality") == 2
+    assert self.params.get("Mads") is None
+    assert self.params.get("ParamsVersion") == 1  # the partial write is still announced
+
+  def test_device_started_counts_as_onroad(self):
+    self._drive(False)  # IsOffroad not yet flipped by the manager
+    with mock.patch.object(sunnylinkd, "_device_started", True):
+      with self.assertRaises(RemoteWriteRefused):
+        sunnylinkd.saveParams({"Mads": _b64("0")})
+    assert self.params.get("Mads") is None
+    with mock.patch.object(sunnylinkd, "_device_started", False):
+      sunnylinkd.saveParams({"Mads": _b64("0")})
+    assert self.params.get("Mads") is False
+
+  def test_rivpilot_settings_parked_only(self):
+    writes = {"RivPilotFollowStandard": _b64("-10"), "RivPilotSpeedAggressive": _b64("20"), "SPStopDistance": _b64("50"),
+              "RivPilotPersonalitySpeedOffset": _b64("0")}
+    for key, value in writes.items():
+      self._drive(True)
+      with self.assertRaisesRegex(RemoteWriteRefused, key):
+        sunnylinkd.saveParams({key: value})
+      assert self.params.get(key) is None
+    self._drive(False)
+    sunnylinkd.saveParams(writes)
+    assert self.params.get("RivPilotFollowStandard") == -10
+    assert self.params.get("SPStopDistance") == 50
+    assert self.params.get("RivPilotPersonalitySpeedOffset") is False
+
+  def test_camera_speed_settings_parked_only_on_rivian(self):
+    writes = {"SpeedLimitMode": _b64("3"), "SpeedLimitOffsetType": _b64("2"), "SpeedLimitValueOffset": _b64("10")}
+    self._drive(True)
+    with self.assertRaises(RemoteWriteRefused):  # brand unknown
+      sunnylinkd.saveParams(writes)
+    self.params.put("CarParamsPersistent", car.CarParams.new_message(brand="rivian").to_bytes(), block=True)
+    with self.assertRaisesRegex(RemoteWriteRefused, "SpeedLimitMode"):
+      sunnylinkd.saveParams(writes)
+    assert self.params.get("SpeedLimitMode") is None
+    self.params.put("CarParamsPersistent", car.CarParams.new_message(brand="toyota").to_bytes(), block=True)
+    sunnylinkd.saveParams(writes)
+    assert self.params.get("SpeedLimitMode") == 3
+    assert self.params.get("SpeedLimitValueOffset") == 10
+
+  def test_maneuver_modes_refused_onroad(self):
+    for key in ("LongitudinalManeuverMode", "LateralManeuverMode"):
+      self._drive(True)
+      with self.assertRaisesRegex(RemoteWriteRefused, key):
+        sunnylinkd.saveParams({key: _b64("1")})
+      assert self.params.get(key) is None
+      self._drive(False)
+      sunnylinkd.saveParams({key: _b64("1")})
+      assert self.params.get(key) is True
+
+  def test_capability_inputs_never_written(self):
+    forged = car.CarParams.new_message(brand="toyota").to_bytes()
+    keys = ("CarParams", "CarParamsCache", "CarParamsPersistent", "CarParamsPrevRoute", "CarParamsSP", "CarParamsSPCache",
+            "CarParamsSPPersistent")
+    for onroad in (True, False):
+      self._drive(onroad)
+      sunnylinkd.saveParams({key: base64.b64encode(forged).decode() for key in keys} |
+                            {"IsReleaseSpBranch": _b64("1"), "IsDevelopmentBranch": _b64("1"), "IsReleaseBranch": _b64("1"),
+                             "ModelRunnerTypeCache": _b64("1")})
+      for key in (*keys, "IsReleaseSpBranch", "IsDevelopmentBranch", "IsReleaseBranch", "ModelRunnerTypeCache"):
+        assert self.params.get(key) is None, key
+    assert self.params.get("ParamsVersion") is None
+
+  def test_params_version_counts_concurrent_requests(self):
+    self._drive(False)
+    threads = [threading.Thread(target=sunnylinkd.saveParams, args=({"LongitudinalPersonality": _b64(str(i % 3))},))
+               for i in range(8)]
+    for t in threads:
+      t.start()
+    for t in threads:
+      t.join()
+    assert self.params.get("ParamsVersion") == 8

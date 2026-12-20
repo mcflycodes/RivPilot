@@ -183,14 +183,22 @@ restore:
 - A setting is parked-only when `offroad_only` appears anywhere in its enablement rules or in those of an
   enclosing section, sub-panel or parent item (and on any of its options). The list comes from `settings_ui.json`,
   so a new `offroad_only` setting is covered as soon as the schema is recompiled.
+- `RIVPILOT_PARKED_RULES` adds, in the same rule language, settings that are not parked-only in the schema but
+  must not change while driving: the Rivian follow distance, profile speeds, stop gap and profile speed offset
+  (locked on every car; only the Rivian planner reads them), the camera speed mode and offset (`SpeedLimitMode`,
+  `SpeedLimitOffsetType`, `SpeedLimitValueOffset`, locked only when `CarParamsPersistent` names a Rivian or no car),
+  and the two maneuver test modes. The Sunnylink page is unchanged.
 - While the device is onroad, such a write is allowed only if its rules pass without `offroad_only`, evaluated
   against current params and the capabilities `getParamsMetadata` sends. Example: the torque override values may
   change while driving when live torque override is on. A rule the device cannot evaluate (`not_engaged`, an unknown
-  rule type, a missing param or capability) refuses the write.
-- Onroad means `IsOffroad` is not true. A missing or unreadable value counts as onroad; `IsOffroad` itself cannot be
-  written remotely. If `settings_ui.json` cannot be read, every remote write is refused while onroad.
-- A refused request writes nothing, including its other params, and returns a JSON-RPC error naming the refused
-  params. `ParamsVersion` only advances when something was written.
+  rule type, a missing param, capability or car brand) refuses the write.
+- Onroad means `deviceState.started` (as sunnylinkd last saw it) or `IsOffroad` not true. A missing or unreadable
+  `IsOffroad` counts as onroad. `IsOffroad`, the `CarParams*` keys and the other device-generated capability inputs
+  cannot be written remotely. If `settings_ui.json` cannot be read, or has no panels or no parked-only settings,
+  every remote write is refused while onroad.
+- A refused request writes nothing and returns a JSON-RPC error naming the refused params. Each param is re-checked
+  immediately before it is written; if a drive starts part way, the request stops there and the error lists what was
+  already saved. `ParamsVersion` advances, under a lock, whenever something was written.
 
 `not_engaged` is not enforced on the device: engagement is not known to `sunnylinkd`.
 

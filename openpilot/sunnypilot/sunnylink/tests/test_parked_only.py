@@ -5,12 +5,17 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 import base64
+import json
 import os
 import tempfile
+from unittest import mock
+
+from opendbc.car.structs import car
 
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.sunnypilot.sunnylink import parked_only
+from openpilot.sunnypilot.sunnylink.backups import manager as backup_manager
 from openpilot.sunnypilot.sunnylink.backups.manager import BackupManagerSP
 from openpilot.sunnypilot.sunnylink.parked_only import (RemoteWriteRefused, check_remote_write, device_onroad,
                                                        parked_rules, refused_keys, schema_rules, writable_onroad)
@@ -35,9 +40,15 @@ def _item(key, enablement, **extra):
 
 
 class Inputs:
-  def __init__(self, params=None, capabilities=None):
+  def __init__(self, params=None, capabilities=None, brand=None):
     self.params = params or {}
     self.capabilities = capabilities or {}
+    self.brand = brand
+
+  def carparams_brand(self):
+    if self.brand is None:
+      raise LookupError
+    return self.brand
 
   def param(self, key):
     return self.params[key]
@@ -65,14 +76,36 @@ class TestRulesFromSchema(OpenpilotTestCase):
     assert set(parked_rules(schema)) == {"A", "C", "S", "O", "V"}
 
   def test_comes_from_the_committed_schema(self):
-    rules = schema_rules()
-    assert rules is not None
+    with open(parked_only.DEFINITION_PATH) as f:
+      rules = parked_rules(json.load(f))
     # a sample from several pages, a section-level rule (custom ACC intervals) and a vehicle (brand) setting
     for key in ("Mads", "MadsSteeringMode", "OpenpilotEnabledToggle", "CustomAccShortPressIncrement", "TeslaCoopSteering",
                 "TorqueParamsOverrideFriction"):
       assert key in rules, key
-    for key in ("LongitudinalPersonality", "SpeedLimitOffsetType", "AlphaLongitudinalEnabled"):
+    for key in ("LongitudinalPersonality", "SpeedLimitOffsetType", "AlphaLongitudinalEnabled", "LongitudinalManeuverMode"):
       assert key not in rules, key
+
+  def test_rivpilot_rules_are_added(self):
+    rules = schema_rules()
+    assert rules is not None
+    for key in ("RivPilotFollowRelaxed", "RivPilotFollowStandard", "RivPilotFollowAggressive", "RivPilotSpeedRelaxed",
+                "RivPilotSpeedStandard", "RivPilotSpeedAggressive", "SPStopDistance", "RivPilotPersonalitySpeedOffset",
+                "SpeedLimitMode", "SpeedLimitOffsetType", "SpeedLimitValueOffset", "LongitudinalManeuverMode",
+                "LateralManeuverMode", "Mads"):
+      assert key in rules, key
+    assert "LongitudinalPersonality" not in rules
+    # every RivPilot key is a real param
+    params = Params()
+    for key in parked_only.RIVPILOT_PARKED_RULES:
+      params.check_key(key)
+
+  def test_empty_or_truncated_schema_is_none(self):
+    with tempfile.TemporaryDirectory() as d:
+      for i, content in enumerate(({}, {"panels": []}, {"panels": [{"id": "p", "sections": [{"id": "s", "items": []}]}]}, [])):
+        path = os.path.join(d, f"settings_ui_{i}.json")
+        with open(path, "w") as f:
+          json.dump(content, f)
+        assert schema_rules(path) is None, content
 
   def test_unreadable_schema_is_none(self):
     with tempfile.TemporaryDirectory() as d:
@@ -102,6 +135,13 @@ class TestOnroadEvaluation(OpenpilotTestCase):
     assert not writable_onroad([[{"type": "any", "conditions": [_param("Missing"), OFFROAD]}]], Inputs())
     assert not writable_onroad([[{"type": "any", "conditions": [LONG, OFFROAD]}]], Inputs())
     assert not writable_onroad([[{"type": "any", "conditions": [{"type": "new_rule"}, OFFROAD]}]], Inputs())
+
+  def test_rivian_only_camera_lock(self):
+    chains = parked_only.RIVPILOT_PARKED_RULES["SpeedLimitMode"]
+    assert not writable_onroad(chains, Inputs(brand="rivian"))
+    assert writable_onroad(chains, Inputs(brand="toyota"))
+    assert not writable_onroad(chains, Inputs())  # brand unknown
+    assert not writable_onroad(parked_only.RIVPILOT_PARKED_RULES["RivPilotFollowStandard"], Inputs(brand="toyota"))
 
   def test_not_offroad_is_writable_onroad(self):
     assert writable_onroad([[{"type": "not", "condition": OFFROAD}]], Inputs())
@@ -134,6 +174,13 @@ class TestDeviceState(OpenpilotTestCase):
     params.put_bool("IsOffroad", False, block=True)
     assert device_onroad(params)
 
+  def test_started_counts_as_onroad(self):
+    params = Params()
+    params.put_bool("IsOffroad", True, block=True)
+    assert device_onroad(params, True)
+    assert not device_onroad(params, False)
+    assert not device_onroad(params, None)
+
   def test_unreadable_state_counts_as_onroad(self):
     class Broken:
       def get_bool(self, key):
@@ -159,6 +206,16 @@ class TestDeviceState(OpenpilotTestCase):
       check_remote_write(["TorqueParamsOverrideFriction"], params, schema_rules(), "test")
     inputs = parked_only.DeviceRuleInputs(params)
     assert inputs.capability("torque_allowed") is False
+
+
+class TestCarParamsBrand(OpenpilotTestCase):
+  def test_brand_from_car_params_persistent(self):
+    params = Params()
+    inputs = parked_only.DeviceRuleInputs(params)
+    with self.assertRaises(LookupError):
+      inputs.carparams_brand()
+    params.put("CarParamsPersistent", car.CarParams.new_message(brand="rivian").to_bytes(), block=True)
+    assert parked_only.DeviceRuleInputs(params).carparams_brand() == "rivian"
 
 
 class TestBackupRestore(OpenpilotTestCase):
@@ -197,3 +254,18 @@ class TestBackupRestore(OpenpilotTestCase):
     manager.params.put_bool("IsOffroad", False, block=True)
     manager._apply_config({"LongitudinalPersonality": _b64("2")})
     assert manager.params.get("LongitudinalPersonality") == 2
+
+  def test_restore_stops_when_a_drive_starts(self):
+    manager = self._manager()
+    manager.params.put_bool("IsOffroad", True, block=True)
+    real_save = backup_manager.save_param_from_base64_encoded_string
+
+    def save_then_start_drive(key, value):
+      real_save(key, value)
+      manager.params.put_bool("IsOffroad", False, block=True)
+
+    with mock.patch.object(backup_manager, "save_param_from_base64_encoded_string", save_then_start_drive):
+      with self.assertRaisesRegex(RemoteWriteRefused, "saved: LongitudinalPersonality; not saved from Mads on"):
+        manager._apply_config({"LongitudinalPersonality": _b64("2"), "Mads": _b64("0")})
+    assert manager.params.get("LongitudinalPersonality") == 2
+    assert manager.params.get("Mads") is None

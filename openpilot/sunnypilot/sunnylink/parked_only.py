@@ -18,10 +18,12 @@ from __future__ import annotations
 import functools
 import json
 import operator
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any, Protocol
 
+from opendbc.car.structs import car
 from openpilot.common.swaglog import cloudlog
+from openpilot.selfdrive.controls.lib.rivian_gap import FOLLOW, SPEED, STOP
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import DEFINITION_PATH
 
@@ -32,6 +34,25 @@ ParkedRules = dict[str, list[list[Any]]]
 
 _COMPARE = {">": operator.gt, "<": operator.lt, ">=": operator.ge, "<=": operator.le}
 
+# Settings the device's own screens lock while driving, or that must not change mid-drive, but that the Sunnylink
+# schema does not mark parked-only (most are not on the Sunnylink page, so the page cannot change). Written in the
+# schema's rule language; `carparams_brand` is the brand in CarParamsPersistent, which is not remotely writable.
+_PARKED = [{"type": OFFROAD_ONLY}]
+_PARKED_ON_RIVIAN = [{"type": "any", "conditions": [
+  {"type": OFFROAD_ONLY}, {"type": "not", "condition": {"type": "carparams_brand", "equals": "rivian"}}]}]
+RIVPILOT_PARKED_RULES: ParkedRules = {
+  # rivian_gap.py: per-profile follow distance and speed, and the stop gap. Only the Rivian planner reads them.
+  **{key: [_PARKED] for key in (*FOLLOW.values(), *SPEED.values(), STOP)},
+  # rivian_camera.py: camera speed offset from the driving profile. Only the Rivian planner reads it.
+  "RivPilotPersonalitySpeedOffset": [_PARKED],
+  # rivian_camera.py: camera speed mode and offset. The Rivian screens lock them while driving; the schema leaves
+  # them writable on other cars, so they stay writable there.
+  **{key: [_PARKED_ON_RIVIAN] for key in ("SpeedLimitMode", "SpeedLimitOffsetType", "SpeedLimitValueOffset")},
+  # maneuver test modes swap plannerd for a maneuver process the moment they change while driving
+  "LongitudinalManeuverMode": [_PARKED],
+  "LateralManeuverMode": [_PARKED],
+}
+
 
 class RemoteWriteRefused(Exception):
   pass
@@ -40,6 +61,7 @@ class RemoteWriteRefused(Exception):
 class RuleInputs(Protocol):
   def param(self, key: str) -> Any: ...
   def capability(self, field: str) -> Any: ...
+  def carparams_brand(self) -> str: ...
 
 
 class DeviceRuleInputs:
@@ -56,6 +78,17 @@ class DeviceRuleInputs:
 
   def capability(self, field: str) -> Any:
     return self._capabilities[field]
+
+  @functools.cached_property
+  def _carparams_brand(self) -> str:
+    cp_bytes = self.params.get("CarParamsPersistent")
+    if not cp_bytes:
+      raise LookupError("no CarParamsPersistent")
+    with car.CarParams.from_bytes(cp_bytes) as CP:
+      return str(CP.brand)
+
+  def carparams_brand(self) -> str:
+    return self._carparams_brand
 
 
 def _mentions(node: Any, rule_type: str) -> bool:
@@ -119,6 +152,11 @@ def _onroad_value(rule: Any, inputs: RuleInputs) -> bool | None:
       return bool(value == rule["equals"])
     except Exception:
       return None
+  if kind == "carparams_brand":
+    try:
+      return bool(inputs.carparams_brand() == rule["equals"])
+    except Exception:
+      return None
   if kind == "param_compare":
     try:
       return bool(_COMPARE[rule["op"]](float(inputs.param(rule["key"])), float(rule["value"])))
@@ -157,8 +195,11 @@ def refused_keys(keys: Iterable[str], onroad: bool, rules: ParkedRules | None, i
   return [k for k in keys if k in rules and not writable_onroad(rules[k], inputs)]
 
 
-def device_onroad(params) -> bool:
-  """The manager keeps IsOffroad current. Missing or unreadable counts as driving."""
+def device_onroad(params, started: bool | None = None) -> bool:
+  """Onroad if deviceState says started (when the caller sees it) or IsOffroad is not true. The manager flips IsOffroad
+  only after it sees deviceState change, so started closes that lag. Missing or unreadable IsOffroad counts as driving."""
+  if started:
+    return True
   try:
     return not params.get_bool("IsOffroad")
   except Exception:
@@ -166,22 +207,56 @@ def device_onroad(params) -> bool:
     return True
 
 
+def with_rivpilot_rules(rules: ParkedRules) -> ParkedRules:
+  merged = {key: list(chains) for key, chains in rules.items()}
+  for key, chains in RIVPILOT_PARKED_RULES.items():
+    merged.setdefault(key, []).extend(chains)
+  return merged
+
+
 @functools.cache
 def schema_rules(path: str = DEFINITION_PATH) -> ParkedRules | None:
   try:
     with open(path) as f:
-      return parked_rules(json.load(f))
+      schema = json.load(f)
+    rules = parked_rules(schema) if isinstance(schema, dict) and schema.get("panels") else {}
+    if not rules:  # every real schema has parked-only settings: an empty result means a truncated or wrong file
+      raise ValueError("settings schema has no panels or no parked-only settings")
+    return with_rivpilot_rules(rules)
   except Exception:
     cloudlog.exception("sunnylink.parked_only: settings schema unreadable, refusing every remote write while onroad")
     return None
 
 
-def check_remote_write(keys: Iterable[str], params, rules: ParkedRules | None, source: str) -> None:
+def _no_started() -> bool | None:
+  return None
+
+
+def _refused_now(keys: list[str], params, rules: ParkedRules | None, started: Callable[[], bool | None]) -> list[str]:
+  return refused_keys(keys, device_onroad(params, started()), rules, DeviceRuleInputs(params))
+
+
+def check_remote_write(keys: Iterable[str], params, rules: ParkedRules | None, source: str,
+                       started: Callable[[], bool | None] = _no_started) -> None:
   """Raise RemoteWriteRefused if any key may not be written now. Call before writing anything."""
   keys = list(keys)
-  if not keys:
-    return
-  refused = refused_keys(keys, device_onroad(params), rules, DeviceRuleInputs(params))
-  if refused:
+  if keys and (refused := _refused_now(keys, params, rules, started)):
     cloudlog.warning(f"{source}.parked_only: refused while onroad: {', '.join(refused)}")
     raise RemoteWriteRefused(f"refused while driving, nothing was saved: {', '.join(refused)} can only change while parked")
+
+
+def write_guarded(items: dict[str, str], write: Callable[[str, str], None], params, rules: ParkedRules | None, source: str,
+                  written: list[str], started: Callable[[], bool | None] = _no_started) -> None:
+  """Check the whole request, then re-check each key immediately before writing it: a drive can start between two
+  blocking writes. Keys written are appended to `written`. A drive that starts mid-request stops it there."""
+  check_remote_write(items, params, rules, source, started)
+  for key, value in items.items():
+    if _refused_now([key], params, rules, started):
+      cloudlog.warning(f"{source}.parked_only: drive started mid-request, stopped before {key}")
+      saved = ", ".join(written) or "nothing"
+      raise RemoteWriteRefused(f"refused while driving: the drive started during the request; saved: {saved}; not saved from {key} on")
+    try:
+      write(key, value)
+      written.append(key)
+    except Exception as e:
+      cloudlog.error(f"{source}.exception {key}: {e}")

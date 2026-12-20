@@ -36,7 +36,7 @@ from openpilot.sunnypilot.selfdrive.car.sync_sunnylink_params import update_car_
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
 from openpilot.sunnypilot.sunnylink.utils import sunnylink_need_register, sunnylink_ready, get_param_as_byte, save_param_from_base64_encoded_string
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities, CAPABILITY_LABELS, CAR_CAPABILITY_FIELDS
-from openpilot.sunnypilot.sunnylink.parked_only import check_remote_write, schema_rules
+from openpilot.sunnypilot.sunnylink.parked_only import schema_rules, write_guarded
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import generate_schema
 
 SUNNYLINK_ATHENA_HOST = os.getenv('SUNNYLINK_ATHENA_HOST', 'wss://athena.sunnylink.ai')
@@ -67,11 +67,32 @@ BLOCKED_PARAMS = {
   "IsOffroad",             # Device-managed drive state that the parked-only check trusts
   "OnroadCycleRequested",      # Prevent remote cycle trigger
   "ParamsVersion",         # Device-managed version counter
+  # Device-generated inputs of the capabilities and car brand the parked-only check evaluates
+  "CarParams",
+  "CarParamsCache",
+  "CarParamsPersistent",
+  "CarParamsPrevRoute",
+  "CarParamsSP",
+  "CarParamsSPCache",
+  "CarParamsSPPersistent",
+  "IsDevelopmentBranch",
+  "IsReleaseBranch",
+  "IsReleaseSpBranch",
+  "ModelRunnerTypeCache",
 }
+
+# deviceState.started as handle_long_poll last saw it, for the parked-only check; None until the first message
+_device_started: bool | None = None
+_params_version_lock = threading.Lock()
+
+
+def device_started() -> bool | None:
+  return _device_started
 
 
 def handle_long_poll(ws: WebSocket, exit_event: threading.Event | None) -> None:
   cloudlog.info("sunnylinkd.handle_long_poll started")
+  global _device_started
   sm = messaging.SubMaster(['deviceState'])
   end_event = threading.Event()
   comma_prime_cellular_end_event = threading.Event()
@@ -99,6 +120,7 @@ def handle_long_poll(ws: WebSocket, exit_event: threading.Event | None) -> None:
         break
 
       sm.update(0)
+      _device_started = bool(sm['deviceState'].started) if sm.recv_frame['deviceState'] > 0 else None
       if exit_event is not None and exit_event.is_set():
         end_event.set()
         comma_prime_cellular_end_event.set()
@@ -255,23 +277,19 @@ def saveParams(params_to_update: dict[str, str], compression: bool = False) -> N
     to_save[key] = value
 
   # The page grays parked-only settings out while driving, but a stale page or a crafted request can still send
-  # them: the device refuses the whole request itself, before anything is written.
-  check_remote_write(to_save, params, schema_rules(), "sunnylinkd.saveParams")
-
-  wrote_any = False
-  for key, value in to_save.items():
-    try:
-      save_param_from_base64_encoded_string(key, value, compression)
-      wrote_any = True
-    except Exception as e:
-      cloudlog.error(f"sunnylinkd.saveParams.exception {e}")
-
-  # Increment version counter for frontend change detection
-  if wrote_any:
-    try:
-      params.put("ParamsVersion", (params.get("ParamsVersion") or 0) + 1, block=True)
-    except Exception as e:
-      cloudlog.error(f"sunnylinkd.saveParams.version_bump_failed {e}")
+  # them: the device refuses the request itself, before anything is written, and re-checks before each write.
+  written: list[str] = []
+  try:
+    write_guarded(to_save, lambda key, value: save_param_from_base64_encoded_string(key, value, compression),
+                  params, schema_rules(), "sunnylinkd.saveParams", written, device_started)
+  finally:
+    # Increment version counter for frontend change detection, also after a request stopped part way
+    if written:
+      try:
+        with _params_version_lock:
+          params.put("ParamsVersion", (params.get("ParamsVersion") or 0) + 1, block=True)
+      except Exception as e:
+        cloudlog.error(f"sunnylinkd.saveParams.version_bump_failed {e}")
 
 
 def startLocalProxy(global_end_event: threading.Event, remote_ws_uri: str, local_port: int) -> dict[str, int]:
