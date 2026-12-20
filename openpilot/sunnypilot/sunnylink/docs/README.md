@@ -186,7 +186,8 @@ restore:
 - `RIVPILOT_PARKED_RULES` adds, in the same rule language, settings that are not parked-only in the schema but
   must not change while driving: the Rivian follow distance, profile speeds, stop gap and profile speed offset
   (locked on every car; only the Rivian planner reads them), the camera speed mode and offset (`SpeedLimitMode`,
-  `SpeedLimitOffsetType`, `SpeedLimitValueOffset`, locked unless `CarParamsPersistent` names a recognized car that is not a Rivian),
+  `SpeedLimitOffsetType`, `SpeedLimitValueOffset`, locked unless this drive's `CarParams` names a recognized car
+  that is not a Rivian; `CarParams` is cleared at drive start, so they stay locked until the car is identified),
   and the two maneuver test modes. The Sunnylink page is unchanged.
 - While the device is onroad, such a write is allowed only if its rules pass without `offroad_only`, evaluated
   against current params and the capabilities `getParamsMetadata` sends. Example: the torque override values may
@@ -196,9 +197,13 @@ restore:
   `IsOffroad` counts as onroad. `IsOffroad`, the `CarParams*` keys and the other device-generated capability inputs
   cannot be written remotely. If `settings_ui.json` cannot be read, or has no panels or no parked-only settings,
   every remote write is refused while onroad.
-- A refused request writes nothing and returns a JSON-RPC error naming the refused params. Each param is re-checked
-  immediately before it is written; if a drive starts part way, the request stops there and the error lists what was
-  already saved. `ParamsVersion` advances, under a lock, whenever something was written.
+- A refused request writes nothing and returns a JSON-RPC error naming the refused params. Every value is decoded
+  first; then each param's drive-state check is followed directly by its write. If a drive starts part way, the
+  request stops there and the error lists what was already saved. `ParamsVersion` advances, under a lock, whenever
+  something was written.
+- Remaining window: the device does not coordinate with the manager, so a drive can still start between one param's
+  check and its write (one blocking write, a few milliseconds). Such a write lands as the drive's processes start
+  and is read at their start-up, like a write made just before the drive.
 
 `not_engaged` is not enforced on the device: engagement is not known to `sunnylinkd`.
 

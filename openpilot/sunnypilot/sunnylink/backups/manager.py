@@ -22,7 +22,7 @@ from openpilot.cereal import messaging, custom
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
 from openpilot.sunnypilot.sunnylink.backups.utils import decrypt_compressed_data, encrypt_compressed_data, SnakeCaseEncoder
 from openpilot.sunnypilot.sunnylink.parked_only import schema_rules, write_guarded
-from openpilot.sunnypilot.sunnylink.utils import get_param_as_byte, save_param_from_base64_encoded_string
+from openpilot.sunnypilot.sunnylink.utils import get_param_as_byte, decode_param_from_base64_encoded_string
 
 
 class OperationType(Enum):
@@ -195,12 +195,16 @@ class BackupManagerSP:
     backupable_params = [k.decode('utf-8') for k in self.params.all_keys(ParamKeyFlag.BACKUP)]
     backupable_by_lower = {p.lower(): p for p in backupable_params}
 
-    to_restore: dict[str, str] = {}
+    to_restore: dict[str, Any] = {}
     skipped_count = 0
     for param, encoded_value in config_data.items():
       # Find real param name (with correct casing)
       if (real_param := backupable_by_lower.get(param.lower())) is not None:
-        to_restore[real_param] = encoded_value
+        # decode every value first, so that only the drive-state check sits between it and its write
+        try:
+          to_restore[real_param] = decode_param_from_base64_encoded_string(real_param, encoded_value, params=self.params)
+        except Exception as e:
+          cloudlog.error(f"Failed to restore param {param}: {str(e)}")
       else:
         skipped_count += 1
         cloudlog.info(f"Skipped restoring param {param}: not marked for backup in current version")
@@ -208,8 +212,7 @@ class BackupManagerSP:
     # This process only runs offroad, but a restore that overlaps the start of a drive must not change parked-only
     # settings: refuse the whole restore before anything is written, and stop if a drive starts part way.
     restored: list[str] = []
-    write_guarded(to_restore, save_param_from_base64_encoded_string, self.params, schema_rules(), "backup_manager.restore",
-                  restored)
+    write_guarded(to_restore, self.params, schema_rules(), "backup_manager.restore", restored)
 
     cloudlog.info(f"Restore complete: {len(restored)} params restored, {skipped_count} params skipped")
 

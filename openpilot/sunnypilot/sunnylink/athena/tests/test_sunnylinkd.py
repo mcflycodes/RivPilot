@@ -22,15 +22,17 @@ class TestSunnylinkdMethods(OpenpilotTestCase):
   def setup_method(self):
     self.saved_params = []
 
-    self.original_save = sunnylinkd.save_param_from_base64_encoded_string
+    self.original_decode = sunnylinkd.decode_param_from_base64_encoded_string
 
-    def mock_save_param(key, value, compression=False):
+    # saveParams decodes every value before writing; record what it would save
+    def mock_decode_param(key, value, compression=False, params=None):
       self.saved_params.append((key, value, compression))
+      return value
 
-    sunnylinkd.save_param_from_base64_encoded_string = mock_save_param  # ty: ignore[invalid-assignment]
+    sunnylinkd.decode_param_from_base64_encoded_string = mock_decode_param  # ty: ignore[invalid-assignment]
 
   def teardown_method(self):
-    sunnylinkd.save_param_from_base64_encoded_string = self.original_save  # ty: ignore[invalid-assignment]
+    sunnylinkd.decode_param_from_base64_encoded_string = self.original_decode  # ty: ignore[invalid-assignment]
 
   def test_saveParams_blocked(self):
     blocked_params = {
@@ -184,18 +186,34 @@ class TestSaveParamsParkedOnly(OpenpilotTestCase):
 
   def test_drive_starting_mid_request_stops_it(self):
     self._drive(False)
-    real_save = sunnylinkd.save_param_from_base64_encoded_string
+    real_put = Params.put
 
-    def save_then_start_drive(key, value, compression=False):
-      real_save(key, value, compression)
-      self._drive(True)
+    def put_then_start_drive(params, key, value, block=False):
+      real_put(params, key, value, block)
+      if key != "IsOffroad":
+        self._drive(True)
 
-    with mock.patch.object(sunnylinkd, "save_param_from_base64_encoded_string", save_then_start_drive):
+    with mock.patch.object(Params, "put", put_then_start_drive):
       with self.assertRaisesRegex(RemoteWriteRefused, "saved: LongitudinalPersonality; not saved from Mads on"):
         sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "Mads": _b64("0")})
     assert self.params.get("LongitudinalPersonality") == 2
     assert self.params.get("Mads") is None
     assert self.params.get("ParamsVersion") == 1  # the partial write is still announced
+
+  def test_drive_starting_while_values_are_decoded(self):
+    self._drive(False)
+    real_decode = sunnylinkd.decode_param_from_base64_encoded_string
+
+    def decode_then_start_drive(*args, **kwargs):
+      value = real_decode(*args, **kwargs)
+      self._drive(True)
+      return value
+
+    with mock.patch.object(sunnylinkd, "decode_param_from_base64_encoded_string", decode_then_start_drive):
+      with self.assertRaisesRegex(RemoteWriteRefused, "Mads"):
+        sunnylinkd.saveParams({"Mads": _b64("0"), "LongitudinalPersonality": _b64("2")})
+    assert self.params.get("Mads") is None
+    assert self.params.get("LongitudinalPersonality") is None
 
   def test_device_started_counts_as_onroad(self):
     self._drive(False)  # IsOffroad not yet flipped by the manager
@@ -226,12 +244,16 @@ class TestSaveParamsParkedOnly(OpenpilotTestCase):
     self._drive(True)
     with self.assertRaises(RemoteWriteRefused):  # brand unknown
       sunnylinkd.saveParams(writes)
-    for brand in ("rivian", "mock"):
-      self.params.put("CarParamsPersistent", car.CarParams.new_message(brand=brand).to_bytes(), block=True)
+    # a previous drive's CarParamsPersistent of another brand, this drive's CarParams not written yet: locked
+    self.params.put("CarParamsPersistent", car.CarParams.new_message(brand="toyota").to_bytes(), block=True)
+    with self.assertRaisesRegex(RemoteWriteRefused, "SpeedLimitMode"):
+      sunnylinkd.saveParams(writes)
+    for brand in ("rivian", "mock", ""):
+      self.params.put("CarParams", car.CarParams.new_message(brand=brand).to_bytes(), block=True)
       with self.assertRaisesRegex(RemoteWriteRefused, "SpeedLimitMode"):
         sunnylinkd.saveParams(writes)
     assert self.params.get("SpeedLimitMode") is None
-    self.params.put("CarParamsPersistent", car.CarParams.new_message(brand="toyota").to_bytes(), block=True)
+    self.params.put("CarParams", car.CarParams.new_message(brand="toyota").to_bytes(), block=True)
     sunnylinkd.saveParams(writes)
     assert self.params.get("SpeedLimitMode") == 3
     assert self.params.get("SpeedLimitValueOffset") == 10

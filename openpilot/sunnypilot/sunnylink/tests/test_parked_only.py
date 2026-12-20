@@ -45,7 +45,7 @@ class Inputs:
     self.capabilities = capabilities or {}
     self.brand = brand
 
-  def carparams_brand(self):
+  def current_brand(self):
     if self.brand is None:
       raise LookupError
     return self.brand
@@ -210,14 +210,15 @@ class TestDeviceState(OpenpilotTestCase):
     assert inputs.capability("torque_allowed") is False
 
 
-class TestCarParamsBrand(OpenpilotTestCase):
-  def test_brand_from_car_params_persistent(self):
+class TestCurrentCarBrand(OpenpilotTestCase):
+  def test_brand_from_this_drives_car_params(self):
     params = Params()
-    inputs = parked_only.DeviceRuleInputs(params)
+    # a previous drive's CarParamsPersistent does not count: CarParams is this drive's
+    params.put("CarParamsPersistent", car.CarParams.new_message(brand="toyota").to_bytes(), block=True)
     with self.assertRaises(LookupError):
-      inputs.carparams_brand()
-    params.put("CarParamsPersistent", car.CarParams.new_message(brand="rivian").to_bytes(), block=True)
-    assert parked_only.DeviceRuleInputs(params).carparams_brand() == "rivian"
+      parked_only.DeviceRuleInputs(params).current_brand()
+    params.put("CarParams", car.CarParams.new_message(brand="rivian").to_bytes(), block=True)
+    assert parked_only.DeviceRuleInputs(params).current_brand() == "rivian"
 
 
 class TestBackupRestore(OpenpilotTestCase):
@@ -260,14 +261,30 @@ class TestBackupRestore(OpenpilotTestCase):
   def test_restore_stops_when_a_drive_starts(self):
     manager = self._manager()
     manager.params.put_bool("IsOffroad", True, block=True)
-    real_save = backup_manager.save_param_from_base64_encoded_string
+    real_put = Params.put
 
-    def save_then_start_drive(key, value):
-      real_save(key, value)
-      manager.params.put_bool("IsOffroad", False, block=True)
+    def put_then_start_drive(params, key, value, block=False):
+      real_put(params, key, value, block)
+      real_put(params, "IsOffroad", False, True)
 
-    with mock.patch.object(backup_manager, "save_param_from_base64_encoded_string", save_then_start_drive):
+    with mock.patch.object(Params, "put", put_then_start_drive):
       with self.assertRaisesRegex(RemoteWriteRefused, "saved: LongitudinalPersonality; not saved from Mads on"):
         manager._apply_config({"LongitudinalPersonality": _b64("2"), "Mads": _b64("0")})
     assert manager.params.get("LongitudinalPersonality") == 2
     assert manager.params.get("Mads") is None
+
+  def test_restore_refused_when_a_drive_starts_while_decoding(self):
+    manager = self._manager()
+    manager.params.put_bool("IsOffroad", True, block=True)
+    real_decode = backup_manager.decode_param_from_base64_encoded_string
+
+    def decode_then_start_drive(*args, **kwargs):
+      value = real_decode(*args, **kwargs)
+      manager.params.put_bool("IsOffroad", False, block=True)
+      return value
+
+    with mock.patch.object(backup_manager, "decode_param_from_base64_encoded_string", decode_then_start_drive):
+      with self.assertRaises(RemoteWriteRefused):
+        manager._apply_config({"Mads": _b64("0"), "LongitudinalPersonality": _b64("2")})
+    assert manager.params.get("Mads") is None
+    assert manager.params.get("LongitudinalPersonality") is None

@@ -20,6 +20,7 @@ import threading
 import time
 
 from functools import partial
+from typing import Any
 from openpilot.system.athena.rpc import boolean, dict_of, dispatcher, list_of, regex
 from openpilot.common.params import Params, ParamKeyType
 from openpilot.common.realtime import set_core_affinity
@@ -34,7 +35,7 @@ import openpilot.cereal.messaging as messaging
 from openpilot.sunnypilot.models.model_name import DEFAULT_MODEL, DEFAULT_BIG_MODEL
 from openpilot.sunnypilot.selfdrive.car.sync_sunnylink_params import update_car_list_param
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
-from openpilot.sunnypilot.sunnylink.utils import sunnylink_need_register, sunnylink_ready, get_param_as_byte, save_param_from_base64_encoded_string
+from openpilot.sunnypilot.sunnylink.utils import sunnylink_need_register, sunnylink_ready, get_param_as_byte, decode_param_from_base64_encoded_string
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities, CAPABILITY_LABELS, CAR_CAPABILITY_FIELDS
 from openpilot.sunnypilot.sunnylink.parked_only import schema_rules, write_guarded
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import generate_schema
@@ -276,12 +277,19 @@ def saveParams(params_to_update: dict[str, str], compression: bool = False) -> N
       continue
     to_save[key] = value
 
+  # Decode every value first, so that only the drive-state check sits between it and its write
+  decoded: dict[str, Any] = {}
+  for key, value in to_save.items():
+    try:
+      decoded[key] = decode_param_from_base64_encoded_string(key, value, compression, params)
+    except Exception as e:
+      cloudlog.error(f"sunnylinkd.saveParams.exception {e}")
+
   # The page grays parked-only settings out while driving, but a stale page or a crafted request can still send
   # them: the device refuses the request itself, before anything is written, and re-checks before each write.
   written: list[str] = []
   try:
-    write_guarded(to_save, lambda key, value: save_param_from_base64_encoded_string(key, value, compression),
-                  params, schema_rules(), "sunnylinkd.saveParams", written, device_started)
+    write_guarded(decoded, params, schema_rules(), "sunnylinkd.saveParams", written, device_started)
   finally:
     # Increment version counter for frontend change detection, also after a request stopped part way
     if written:

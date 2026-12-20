@@ -23,6 +23,7 @@ from typing import Any, Protocol
 
 from opendbc.car.structs import car
 from openpilot.common.swaglog import cloudlog
+from openpilot.selfdrive.car.helpers import is_car_recognized
 from openpilot.selfdrive.controls.lib.rivian_gap import FOLLOW, SPEED, STOP
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import DEFINITION_PATH
@@ -36,11 +37,11 @@ _COMPARE = {">": operator.gt, "<": operator.lt, ">=": operator.ge, "<=": operato
 
 # Settings the device's own screens lock while driving, or that must not change mid-drive, but that the Sunnylink
 # schema does not mark parked-only (most are not on the Sunnylink page, so the page cannot change). Written in the
-# schema's rule language; `carparams_brand` is the brand in CarParamsPersistent, which is not remotely writable.
+# schema's rule language; `current_car` is the brand in CarParams, which is not remotely writable.
 _PARKED = [{"type": OFFROAD_ONLY}]
-# a Rivian, or a car not recognized at start ("" or "mock", which may be a Rivian), keeps these parked-only
-_PARKED_ON_RIVIAN = [{"type": "any", "conditions": [{"type": OFFROAD_ONLY}, {"type": "all", "conditions": [
-  {"type": "not", "condition": {"type": "carparams_brand", "equals": brand}} for brand in ("rivian", "mock", "")]}]}]
+# writable while driving only once this drive's CarParams names a recognized car other than a Rivian; the manager
+# clears CarParams at drive start, so a missing or pending CarParams (or an unrecognized car) keeps them parked-only
+_PARKED_ON_RIVIAN = [{"type": "any", "conditions": [{"type": OFFROAD_ONLY}, {"type": "current_car", "recognized_except": "rivian"}]}]
 RIVPILOT_PARKED_RULES: ParkedRules = {
   # rivian_gap.py: per-profile follow distance and speed, and the stop gap. Only the Rivian planner reads them.
   **{key: [_PARKED] for key in (*FOLLOW.values(), *SPEED.values(), STOP)},
@@ -62,7 +63,7 @@ class RemoteWriteRefused(Exception):
 class RuleInputs(Protocol):
   def param(self, key: str) -> Any: ...
   def capability(self, field: str) -> Any: ...
-  def carparams_brand(self) -> str: ...
+  def current_brand(self) -> str: ...
 
 
 class DeviceRuleInputs:
@@ -81,15 +82,15 @@ class DeviceRuleInputs:
     return self._capabilities[field]
 
   @functools.cached_property
-  def _carparams_brand(self) -> str:
-    cp_bytes = self.params.get("CarParamsPersistent")
+  def _current_brand(self) -> str:
+    cp_bytes = self.params.get("CarParams")  # this drive's, cleared at drive start; not CarParamsPersistent
     if not cp_bytes:
-      raise LookupError("no CarParamsPersistent")
+      raise LookupError("no CarParams for this drive yet")
     with car.CarParams.from_bytes(cp_bytes) as CP:
       return str(CP.brand)
 
-  def carparams_brand(self) -> str:
-    return self._carparams_brand
+  def current_brand(self) -> str:
+    return self._current_brand
 
 
 def _mentions(node: Any, rule_type: str) -> bool:
@@ -153,9 +154,10 @@ def _onroad_value(rule: Any, inputs: RuleInputs) -> bool | None:
       return bool(value == rule["equals"])
     except Exception:
       return None
-  if kind == "carparams_brand":
+  if kind == "current_car":
     try:
-      return bool(inputs.carparams_brand() == rule["equals"])
+      brand = inputs.current_brand()
+      return is_car_recognized(brand) and brand != rule["recognized_except"]
     except Exception:
       return None
   if kind == "param_compare":
@@ -246,10 +248,11 @@ def check_remote_write(keys: Iterable[str], params, rules: ParkedRules | None, s
     raise RemoteWriteRefused(f"refused while driving, nothing was saved: {', '.join(refused)} can only change while parked")
 
 
-def write_guarded(items: dict[str, str], write: Callable[[str, str], None], params, rules: ParkedRules | None, source: str,
-                  written: list[str], started: Callable[[], bool | None] = _no_started) -> None:
-  """Check the whole request, then re-check each key immediately before writing it: a drive can start between two
-  blocking writes. Keys written are appended to `written`. A drive that starts mid-request stops it there."""
+def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, source: str, written: list[str],
+                  started: Callable[[], bool | None] = _no_started) -> None:
+  """Write already decoded values. Check the whole request first, then for each key check the drive state and write
+  straight after, so nothing but that check sits between it and its write: a drive can start between two blocking
+  writes. Keys written are appended to `written`. A drive that starts mid-request stops it there."""
   check_remote_write(items, params, rules, source, started)
   for key, value in items.items():
     if _refused_now([key], params, rules, started):
@@ -257,7 +260,7 @@ def write_guarded(items: dict[str, str], write: Callable[[str, str], None], para
       saved = ", ".join(written) or "nothing"
       raise RemoteWriteRefused(f"refused while driving: the drive started during the request; saved: {saved}; not saved from {key} on")
     try:
-      write(key, value)
+      params.put(key, value, block=True)
       written.append(key)
     except Exception as e:
       cloudlog.error(f"{source}.exception {key}: {e}")
