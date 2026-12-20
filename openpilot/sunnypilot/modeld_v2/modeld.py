@@ -6,7 +6,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import partial
 import gc
 import os
@@ -268,6 +268,18 @@ class ModelState(ModelStateBase):
     return log.ModelDataV2.Action(desiredCurvature=float(desired_curvature), desiredAcceleration=float(desired_accel), shouldStop=bool(stop))
 
 
+def clear_finished_turn(turn_clear_pending: bool, turn_frames: int, desire_state: Sequence[float],
+                        model: ModelState, small_model: ModelState | None) -> bool:
+  # A re-pulse sent late in a turn outlives it and reads as another turn coming.
+  if turn_frames > 0:
+    return False
+  if turn_clear_pending and desire_state[log.Desire.turnLeft] + desire_state[log.Desire.turnRight] < 0.1:
+    for turn_model in filter(None, (model, small_model)):
+      turn_model.clear_turn_desire()
+    return False
+  return turn_clear_pending
+
+
 def main(demo=False):
   cloudlog.warning("modeld init")
 
@@ -526,14 +538,9 @@ def main(demo=False):
       r_lane_change_prob = desire_state[log.Desire.laneChangeRight]
       lane_change_prob = l_lane_change_prob + r_lane_change_prob
       left_edge, right_edge = RELC.update_and_fill(modelv2_send.modelV2, mdv2sp_send.modelDataV2SP, v_ego)
-      turn_active = DH.turn_frames > 0
+      turn_clear_pending = turn_clear_pending or DH.turn_frames > 0
       DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge)
-      # a re-pulse sent late in a turn outlives it and reads as another turn coming: drop it once the model has finished the turn
-      turn_clear_pending = (turn_clear_pending or turn_active) and DH.turn_frames == 0
-      if turn_clear_pending and desire_state[log.Desire.turnLeft] + desire_state[log.Desire.turnRight] < 0.1:
-        turn_clear_pending = False
-        for turn_model in filter(None, (model, small_model)):
-          turn_model.clear_turn_desire()
+      turn_clear_pending = clear_finished_turn(turn_clear_pending, DH.turn_frames, desire_state, model, small_model)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid
