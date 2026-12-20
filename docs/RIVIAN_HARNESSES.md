@@ -19,7 +19,9 @@ Bit 0 of safetyParam selects longitudinal control and bit 2 selects the angle TX
 
 ## Output and transport
 
-Only the angle path uses the external controller. The torque path retains sunnypilot’s native controller and MADS logic. The kit is required for alpha longitudinal on angle hardware. With angle longitudinal active at standstill, the controller keeps at least the configured stop braking and applies no drag compensation. Release requires a request of at least 0.25 m/s² for 20 consecutive control cycles (0.2 s) with fresh radar. A lower request resets the count, and stronger braking passes through immediately.
+Only the angle path uses the external controller. The torque path retains sunnypilot’s native controller and MADS logic. The kit is required for alpha longitudinal on angle hardware.
+
+The angle harness arms the brake hold only when longitudinal control requests a stop at zero ESP speed. A momentary zero reading during PID crawling does not arm it. While armed, the controller keeps at least the configured stop braking and passes stronger braking through immediately. Release requires a PID request of at least 0.25 m/s² for 20 consecutive control cycles (0.2 s) with fresh radar. A dip resets the count before release. After release, only another stop request at standstill can rearm the hold.
 
 This filters brief predictions that a stopped lead will move. The same window applies to resume and departures without a lead. A gentle request below the threshold can wait longer, until a sustained request arrives. Motion or loss of longitudinal permission clears the hold immediately. The existing radar recovery ramp still limits positive acceleration.
 
