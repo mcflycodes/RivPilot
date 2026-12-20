@@ -52,12 +52,13 @@ class TestOutputScenarios(unittest.TestCase):
     truck = Truck(long_kit=True, alpha_long=True)
     truck.speed = 0
     truck.engage_acc()
+    truck.step(long_active=True, long_state="stopping", accel=-0.2)
     # Neither chatter nor a short burst releases the brake.
     for request in (-0.2, 0., -0.2, 0.1, -0.8, 0., 0.6):
-      truck.run(10, long_active=True, accel=request)
+      truck.run(10, long_active=True, long_state="pid", accel=request)
       self.assertAlmostEqual(truck.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], min(request, -0.2), delta=0.01)
     truck.gas = 10
-    truck.step(long_active=True, accel=0.6)
+    truck.step(long_active=True, long_state="pid", accel=0.6)
     self.assertEqual(truck.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], 0)
 
   def test_cancel_and_brake_stop_both_channels(self):

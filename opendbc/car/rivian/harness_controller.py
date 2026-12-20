@@ -9,6 +9,7 @@ from opendbc.car.rivian.stalk import ACC_MIN_ENGAGE_SPEED
 from opendbc.car.rivian.values import RivianFlags
 
 GearShifter = structs.CarState.GearShifter
+LongCtrlState = structs.CarControl.Actuators.LongControlState
 
 # The stock ACM answers an ACC stalk press within ~30 ms when it takes it. If it hasn't after this long, it declined.
 ACM_ENGAGE_TIMEOUT_FRAMES = 50  # 0.5 s
@@ -23,16 +24,31 @@ RELEASE_FRAMES = 20  # 0.2 s at 100 Hz
 class StandstillHold:
   def __init__(self, stop_accel: float):
     self.stop_accel = stop_accel
+    self.armed = False
     self.frames = 0
 
-  def update(self, request: float, standstill: bool, allowed: bool, radar_ready: bool) -> float:
+  def update(self, request: float, state, standstill: bool, allowed: bool, radar_ready: bool) -> float:
     if not allowed or not standstill:
+      self.armed = False
       self.frames = 0
       return request
 
-    # Count raw requests only. Stale radar cannot qualify a departure.
-    self.frames = min(self.frames + 1, RELEASE_FRAMES) if radar_ready and request >= RELEASE_ACCEL else 0
-    return request if self.frames == RELEASE_FRAMES else min(request, self.stop_accel)
+    # Zero wheel speed alone can occur during a crawl. Only a stop request arms
+    # the hold, including after release while the ESP still reports zero.
+    if state == LongCtrlState.stopping:
+      self.armed = True
+    if not self.armed:
+      return request
+
+    if radar_ready and state == LongCtrlState.pid and request >= RELEASE_ACCEL:
+      self.frames += 1
+    else:
+      self.frames = 0
+    if self.frames >= RELEASE_FRAMES:
+      self.armed = False
+      self.frames = 0
+      return request
+    return min(request, self.stop_accel)
 
 
 def create_angle_steering(packer, frame, angle, active):
@@ -172,7 +188,7 @@ class HarnessController:
       long_allowed = ((HS.radar_ready or self.long_session) and CC.longActive and CS.out.cruiseState.enabled and
                       CS.out.gearShifter == GearShifter.drive and not CS.out.gasPressed and not CS.out.brakePressed and not panda_blocked)
       self.long_session = long_allowed
-      request = self.standstill_hold.update(actuators.accel, CS.out.standstill, long_allowed, HS.radar_ready)
+      request = self.standstill_hold.update(actuators.accel, actuators.longControlState, CS.out.standstill, long_allowed, HS.radar_ready)
       if long_allowed:
         accel = request if HS.radar_ready else min(request, 0.)
         if HS.radar_ready and not CS.out.standstill:

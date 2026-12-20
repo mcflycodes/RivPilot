@@ -345,46 +345,76 @@ class TestLongitudinal(unittest.TestCase):
     truck = self.truck
     truck.speed = 0
     truck.engage_acc()
+    truck.step(long_active=True, long_state="stopping", accel=-0.2)
     for request in (0.1, 0.6, 0.24, 0.25):
-      truck.run(19, long_active=True, accel=request)
+      truck.run(19, long_active=True, long_state="pid", accel=request)
       self.assertAlmostEqual(self._accel(), -0.2, places=2)
-    truck.step(long_active=True, accel=0.25)
+    truck.step(long_active=True, long_state="pid", accel=0.25)
     self.assertAlmostEqual(self._accel(), 0.25, places=2)
-    truck.step(long_active=True, accel=-1.)
+    truck.step(long_active=True, long_state="pid", accel=-1.)
     self.assertAlmostEqual(self._accel(), -1., places=2)
+
+  def test_release_latched_until_next_stop_request(self):
+    truck = self.truck
+    truck.speed = 0
+    truck.engage_acc()
+    truck.step(long_active=True, long_state="stopping", accel=-0.2)
+    truck.run(20, long_active=True, long_state="pid", accel=0.5)
+    self.assertAlmostEqual(self._accel(), 0.5, places=2)
+    truck.step(long_active=True, long_state="pid", accel=0.1)
+    self.assertAlmostEqual(self._accel(), 0.1, places=2)
+    truck.step(long_active=True, long_state="stopping", accel=0.)
+    self.assertAlmostEqual(self._accel(), -0.2, places=2)
+    truck.step(long_active=True, long_state="pid", accel=0.1)
+    self.assertAlmostEqual(self._accel(), -0.2, places=2)
+
+  def test_zero_speed_crawl_does_not_arm_hold(self):
+    truck = self.truck
+    truck.speed = 0
+    truck.engage_acc()
+    truck.step(long_active=True, long_state="pid", accel=0.1)
+    self.assertAlmostEqual(self._accel(), 0.1, places=2)
 
   def test_standstill_handback_resets_release(self):
     for override in (dict(long_active=False), dict(long_active=True, cancel=True)):
       truck = self.truck
       truck.speed = 0
       truck.engage_acc()
-      truck.run(19, long_active=True, accel=0.5)
+      truck.step(long_active=True, long_state="stopping", accel=-0.2)
+      truck.run(19, long_active=True, long_state="pid", accel=0.5)
       truck.step(accel=0.5, **override)
       self.assertEqual(self._accel(), 0.)
-      truck.step(long_active=True, accel=0.5)
-      self.assertAlmostEqual(self._accel(), -0.2, places=2)
+      truck.step(long_active=True, long_state="pid", accel=0.1)
+      self.assertAlmostEqual(self._accel(), 0.1, places=2)
 
   def test_stale_radar_cannot_qualify_release(self):
     truck = self.truck
     truck.speed = 0
     truck.engage_acc()
+    truck.step(long_active=True, long_state="stopping", accel=-0.2)
     truck.send_tracks = False
-    truck.run(55, long_active=True, accel=-1.)
+    truck.run(55, long_active=True, long_state="pid", accel=-1.)
     self.assertAlmostEqual(self._accel(), -1., places=2)
-    truck.run(25, long_active=True, accel=0.5)
+    truck.run(25, long_active=True, long_state="pid", accel=0.5)
     self.assertAlmostEqual(self._accel(), -0.2, places=2)
+    while truck.frame % 5:
+      truck.step(long_active=True, long_state="pid", accel=0.5)
     truck.send_tracks = True
-    truck.run(19, long_active=True, accel=0.5)
+    truck.run(19, long_active=True, long_state="pid", accel=0.5)
     self.assertAlmostEqual(self._accel(), -0.2, places=2)
+
+    truck.step(long_active=True, long_state="pid", accel=0.5)
+    self.assertAlmostEqual(self._accel(), 0.1, places=2)  # radar recovery limits output to 20%
 
   def test_moving_bypasses_hold(self):
     truck = self.truck
     truck.speed = 0
     truck.engage_acc()
-    truck.step(long_active=True, accel=0.1)
+    truck.step(long_active=True, long_state="stopping", accel=-0.2)
+    truck.step(long_active=True, long_state="pid", accel=0.1)
     truck.speed = 0.01 / 3.6  # first nonzero ESP speed (0.01 km/h)
     for request in (0.1, -1.):
-      truck.step(long_active=True, accel=request)
+      truck.step(long_active=True, long_state="pid", accel=request)
       self.assertAlmostEqual(self._accel(), request, places=2)
 
   def test_no_longitudinal_request_without_the_upgrade(self):
