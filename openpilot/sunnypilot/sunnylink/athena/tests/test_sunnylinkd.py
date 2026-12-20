@@ -4,23 +4,35 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import base64
+import json
+import threading
+from unittest import mock
+
+from opendbc.car.structs import car
+
+from openpilot.common.params import Params
 from openpilot.sunnypilot.sunnylink.athena import sunnylinkd
+from openpilot.sunnypilot.sunnylink.parked_only import DeviceRuleInputs, RemoteWriteRefused
 from openpilot.common.test import OpenpilotTestCase
+from openpilot.system.athena import rpc
 
 
 class TestSunnylinkdMethods(OpenpilotTestCase):
   def setup_method(self):
     self.saved_params = []
 
-    self.original_save = sunnylinkd.save_param_from_base64_encoded_string
+    self.original_decode = sunnylinkd.decode_param_from_base64_encoded_string
 
-    def mock_save_param(key, value, compression=False):
+    # saveParams decodes every value before writing; record what it would save
+    def mock_decode_param(key, value, compression=False, params=None):
       self.saved_params.append((key, value, compression))
+      return value
 
-    sunnylinkd.save_param_from_base64_encoded_string = mock_save_param  # ty: ignore[invalid-assignment]
+    sunnylinkd.decode_param_from_base64_encoded_string = mock_decode_param  # ty: ignore[invalid-assignment]
 
   def teardown_method(self):
-    sunnylinkd.save_param_from_base64_encoded_string = self.original_save  # ty: ignore[invalid-assignment]
+    sunnylinkd.decode_param_from_base64_encoded_string = self.original_decode  # ty: ignore[invalid-assignment]
 
   def test_saveParams_blocked(self):
     blocked_params = {
@@ -65,3 +77,216 @@ class TestSunnylinkdMethods(OpenpilotTestCase):
     session.join()
     assert sunnylinkd.DISALLOW_LOG_UPLOAD.is_set()
     sunnylinkd.DISALLOW_LOG_UPLOAD.clear()
+
+
+def _b64(value: str) -> str:
+  return base64.b64encode(value.encode()).decode()
+
+
+class TestSaveParamsParkedOnly(OpenpilotTestCase):
+  """saveParams on the real Params store and save path: parked-only settings are refused while driving."""
+
+  def setup_method(self):
+    self.params = Params()
+
+  def _drive(self, onroad: bool | None):
+    if onroad is None:
+      self.params.remove("IsOffroad")
+    else:
+      self.params.put_bool("IsOffroad", not onroad, block=True)
+
+  def test_parked_only_refused_onroad(self):
+    self._drive(True)
+    with self.assertRaisesRegex(RemoteWriteRefused, "Mads"):
+      sunnylinkd.saveParams({"Mads": _b64("0")})
+    assert self.params.get("Mads") is None
+    assert self.params.get("ParamsVersion") is None
+
+  def test_whole_request_refused_onroad(self):
+    self._drive(True)
+    with self.assertRaisesRegex(RemoteWriteRefused, "OpenpilotEnabledToggle"):
+      sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "OpenpilotEnabledToggle": _b64("0")})
+    assert self.params.get("LongitudinalPersonality") is None
+    assert self.params.get("OpenpilotEnabledToggle") is None
+
+  def test_parked_only_saved_offroad(self):
+    self._drive(False)
+    sunnylinkd.saveParams({"Mads": _b64("0"), "OpenpilotEnabledToggle": _b64("0")})
+    assert self.params.get("Mads") is False
+    assert self.params.get("OpenpilotEnabledToggle") is False
+    assert self.params.get("ParamsVersion") == 1
+
+  def test_driving_allowed_saved_onroad(self):
+    self._drive(True)
+    sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2")})
+    assert self.params.get("LongitudinalPersonality") == 2
+    sunnylinkd.saveParams({"LongitudinalPersonality": _b64("0")})
+    assert self.params.get("ParamsVersion") == 2
+
+  def test_unknown_drive_state_refuses(self):
+    self._drive(None)
+    with self.assertRaises(RemoteWriteRefused):
+      sunnylinkd.saveParams({"Mads": _b64("0")})
+    assert self.params.get("Mads") is None
+
+  def test_unreadable_drive_state_refuses(self):
+    real_get_bool = Params.get_bool
+
+    def get_bool(params, key, block=False):
+      if key == "IsOffroad":
+        raise OSError("params unreadable")
+      return real_get_bool(params, key, block)
+
+    self._drive(False)
+    with mock.patch.object(Params, "get_bool", get_bool), self.assertRaises(RemoteWriteRefused):
+      sunnylinkd.saveParams({"Mads": _b64("0")})
+    assert self.params.get("Mads") is None
+
+  def test_unreadable_schema_refuses_every_write_onroad(self):
+    self._drive(True)
+    with mock.patch.object(sunnylinkd, "schema_rules", lambda: None):
+      with self.assertRaises(RemoteWriteRefused):
+        sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2")})
+      assert self.params.get("LongitudinalPersonality") is None
+      self._drive(False)
+      sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2")})
+    assert self.params.get("LongitudinalPersonality") == 2
+
+  def test_is_offroad_cannot_be_forged(self):
+    self._drive(True)
+    with self.assertRaises(RemoteWriteRefused):
+      sunnylinkd.saveParams({"IsOffroad": _b64("1"), "Mads": _b64("0")})
+    sunnylinkd.saveParams({"IsOffroad": _b64("1")})
+    assert self.params.get_bool("IsOffroad") is False
+    assert self.params.get("Mads") is None
+
+  def test_torque_override_values_follow_live_override(self):
+    # the page allows these onroad when live override is on; this car has no CarParams, so torque_allowed is False
+    self._drive(True)
+    self.params.put_bool("CustomTorqueParams", True, block=True)
+    self.params.put_bool("TorqueParamsOverrideEnabled", True, block=True)
+    with self.assertRaises(RemoteWriteRefused):
+      sunnylinkd.saveParams({"TorqueParamsOverrideFriction": _b64("0.2")})
+    with mock.patch.object(DeviceRuleInputs, "capability", lambda self, field: field == "torque_allowed"):
+      sunnylinkd.saveParams({"TorqueParamsOverrideFriction": _b64("0.2")})
+      assert self.params.get("TorqueParamsOverrideFriction") == 0.2
+      self.params.put_bool("TorqueParamsOverrideEnabled", False, block=True)
+      with self.assertRaises(RemoteWriteRefused):
+        sunnylinkd.saveParams({"TorqueParamsOverrideFriction": _b64("0.3")})
+    assert self.params.get("TorqueParamsOverrideFriction") == 0.2
+
+  def test_refusal_reaches_the_caller(self):
+    self._drive(True)
+    call = {"jsonrpc": "2.0", "id": 7, "method": "saveParams", "params": {"params_to_update": {"Mads": _b64("0")}}}
+    response = json.loads(rpc.handle(call))
+    assert response["id"] == 7
+    assert response["error"]["code"] == rpc.SERVER_ERROR
+    assert "Mads" in response["error"]["message"]
+    assert self.params.get("Mads") is None
+
+  def test_drive_starting_mid_request_stops_it(self):
+    self._drive(False)
+    real_put = Params.put
+
+    def put_then_start_drive(params, key, value, block=False):
+      real_put(params, key, value, block)
+      if key != "IsOffroad":
+        self._drive(True)
+
+    with mock.patch.object(Params, "put", put_then_start_drive):
+      with self.assertRaisesRegex(RemoteWriteRefused, "saved: LongitudinalPersonality; not saved from Mads on"):
+        sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "Mads": _b64("0")})
+    assert self.params.get("LongitudinalPersonality") == 2
+    assert self.params.get("Mads") is None
+    assert self.params.get("ParamsVersion") == 1  # the partial write is still announced
+
+  def test_drive_starting_while_values_are_decoded(self):
+    self._drive(False)
+    real_decode = sunnylinkd.decode_param_from_base64_encoded_string
+
+    def decode_then_start_drive(*args, **kwargs):
+      value = real_decode(*args, **kwargs)
+      self._drive(True)
+      return value
+
+    with mock.patch.object(sunnylinkd, "decode_param_from_base64_encoded_string", decode_then_start_drive):
+      with self.assertRaisesRegex(RemoteWriteRefused, "Mads"):
+        sunnylinkd.saveParams({"Mads": _b64("0"), "LongitudinalPersonality": _b64("2")})
+    assert self.params.get("Mads") is None
+    assert self.params.get("LongitudinalPersonality") is None
+
+  def test_device_started_counts_as_onroad(self):
+    self._drive(False)  # IsOffroad not yet flipped by the manager
+    with mock.patch.object(sunnylinkd, "_device_started", True):
+      with self.assertRaises(RemoteWriteRefused):
+        sunnylinkd.saveParams({"Mads": _b64("0")})
+    assert self.params.get("Mads") is None
+    with mock.patch.object(sunnylinkd, "_device_started", False):
+      sunnylinkd.saveParams({"Mads": _b64("0")})
+    assert self.params.get("Mads") is False
+
+  def test_rivpilot_settings_parked_only(self):
+    writes = {"RivPilotFollowStandard": _b64("-10"), "RivPilotSpeedAggressive": _b64("20"), "SPStopDistance": _b64("50"),
+              "RivPilotPersonalitySpeedOffset": _b64("0")}
+    for key, value in writes.items():
+      self._drive(True)
+      with self.assertRaisesRegex(RemoteWriteRefused, key):
+        sunnylinkd.saveParams({key: value})
+      assert self.params.get(key) is None
+    self._drive(False)
+    sunnylinkd.saveParams(writes)
+    assert self.params.get("RivPilotFollowStandard") == -10
+    assert self.params.get("SPStopDistance") == 50
+    assert self.params.get("RivPilotPersonalitySpeedOffset") is False
+
+  def test_camera_speed_settings_parked_only_on_rivian(self):
+    writes = {"SpeedLimitMode": _b64("3"), "SpeedLimitOffsetType": _b64("2"), "SpeedLimitValueOffset": _b64("10")}
+    self._drive(True)
+    with self.assertRaises(RemoteWriteRefused):  # brand unknown
+      sunnylinkd.saveParams(writes)
+    # a previous drive's CarParamsPersistent of another brand, this drive's CarParams not written yet: locked
+    self.params.put("CarParamsPersistent", car.CarParams.new_message(brand="toyota").to_bytes(), block=True)
+    with self.assertRaisesRegex(RemoteWriteRefused, "SpeedLimitMode"):
+      sunnylinkd.saveParams(writes)
+    for brand in ("rivian", "mock", ""):
+      self.params.put("CarParams", car.CarParams.new_message(brand=brand).to_bytes(), block=True)
+      with self.assertRaisesRegex(RemoteWriteRefused, "SpeedLimitMode"):
+        sunnylinkd.saveParams(writes)
+    assert self.params.get("SpeedLimitMode") is None
+    self.params.put("CarParams", car.CarParams.new_message(brand="toyota").to_bytes(), block=True)
+    sunnylinkd.saveParams(writes)
+    assert self.params.get("SpeedLimitMode") == 3
+    assert self.params.get("SpeedLimitValueOffset") == 10
+
+  def test_maneuver_modes_refused_onroad(self):
+    for key in ("LongitudinalManeuverMode", "LateralManeuverMode"):
+      self._drive(True)
+      with self.assertRaisesRegex(RemoteWriteRefused, key):
+        sunnylinkd.saveParams({key: _b64("1")})
+      assert self.params.get(key) is None
+      self._drive(False)
+      sunnylinkd.saveParams({key: _b64("1")})
+      assert self.params.get(key) is True
+
+  def test_capability_inputs_never_written(self):
+    forged = car.CarParams.new_message(brand="toyota").to_bytes()
+    keys = ("CarParams", "CarParamsCache", "CarParamsPersistent", "CarParamsPrevRoute", "CarParamsSP", "CarParamsSPCache",
+            "CarParamsSPPersistent")
+    for onroad in (True, False):
+      self._drive(onroad)
+      sunnylinkd.saveParams({key: base64.b64encode(forged).decode() for key in keys} |
+                            {"IsReleaseSpBranch": _b64("1"), "IsDevelopmentBranch": _b64("1"), "IsReleaseBranch": _b64("1"),
+                             "ModelRunnerTypeCache": _b64("1")})
+      for key in (*keys, "IsReleaseSpBranch", "IsDevelopmentBranch", "IsReleaseBranch", "ModelRunnerTypeCache"):
+        assert self.params.get(key) is None, key
+    assert self.params.get("ParamsVersion") is None
+
+  def test_params_version_counts_concurrent_requests(self):
+    self._drive(False)
+    threads = [threading.Thread(target=sunnylinkd.saveParams, args=({"LongitudinalPersonality": _b64(str(i % 3))},))
+               for i in range(8)]
+    for t in threads:
+      t.start()
+    for t in threads:
+      t.join()
+    assert self.params.get("ParamsVersion") == 8

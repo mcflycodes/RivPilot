@@ -166,13 +166,46 @@ The tables below describe the **compiled** `settings_ui.json` schema — what th
 
 | Use this | When | Why |
 |---|---|---|
-| `offroad_only` | Param can only be safely changed when the car is parked. Most user-facing toggles. | Strictest. Frontend shows "device is driving" badge and disables the row. |
+| `offroad_only` | Param can only be safely changed when the car is parked. Most user-facing toggles. | Strictest. Frontend shows "device is driving" badge and disables the row. The device also refuses remote writes to it while driving (see [Parked-only enforcement on the device](#parked-only-enforcement-on-the-device)). |
 | `not_engaged` | Param can be changed while the car is started but only when sunnypilot/MADS is **not** actively driving. | Less strict than offroad. Matches Raylib `engaged = started AND (selfdriveState.enabled OR mads.enabled)`. Use for items the device must apply mid-drive (e.g. test maneuvers, longitudinal stock-vs-OP toggle). |
 | `param`-based | Behavior depends on another setting's value (parent toggle, mode selector, etc.). | Composes with `not`/`any`/`all` for arbitrary logic. |
 | `capability`-based | Behavior depends on the connected car or device (brand, longitudinal, hardware). | Resolved on the device from `CarParams` / hardware. See [`capabilities.py`](../capabilities.py) for the full field list. |
 | (no rule) | Param is always writable, no gating. | Rare. Prefer at least `offroad_only` unless the param is genuinely safe to flip mid-drive. |
 
 Default for new toggles: `enablement: [{$ref: "#/macros/offroad"}]`. Drop down to `not_engaged` only if you've confirmed mid-drive write is safe in the controls/UI code path.
+
+### Parked-only enforcement on the device
+
+The page grays out parked-only rows, but a stale page, a queued write or a crafted request can still reach the
+device. [`parked_only.py`](../parked_only.py) enforces the same rule on the device for `saveParams` and for backup
+restore:
+
+- A setting is parked-only when `offroad_only` appears anywhere in its enablement rules or in those of an
+  enclosing section, sub-panel or parent item (and on any of its options). The list comes from `settings_ui.json`,
+  so a new `offroad_only` setting is covered as soon as the schema is recompiled.
+- `RIVPILOT_PARKED_RULES` adds, in the same rule language, settings that are not parked-only in the schema but
+  must not change while driving: the Rivian follow distance, profile speeds, stop gap and profile speed offset
+  (locked on every car; only the Rivian planner reads them), the camera speed mode and offset (`SpeedLimitMode`,
+  `SpeedLimitOffsetType`, `SpeedLimitValueOffset`, locked unless this drive's `CarParams` names a recognized car
+  that is not a Rivian; `CarParams` is cleared at drive start, so they stay locked until the car is identified),
+  and the two maneuver test modes. The Sunnylink page is unchanged.
+- While the device is onroad, such a write is allowed only if its rules pass without `offroad_only`, evaluated
+  against current params and the capabilities `getParamsMetadata` sends. Example: the torque override values may
+  change while driving when live torque override is on. A rule the device cannot evaluate (`not_engaged`, an unknown
+  rule type, a missing param, capability or car brand) refuses the write.
+- Onroad means `deviceState.started` (as sunnylinkd last saw it) or `IsOffroad` not true. A missing or unreadable
+  `IsOffroad` counts as onroad. `IsOffroad`, the `CarParams*` keys and the other device-generated capability inputs
+  cannot be written remotely. If `settings_ui.json` cannot be read, or has no panels or no parked-only settings,
+  every remote write is refused while onroad.
+- A refused request writes nothing and returns a JSON-RPC error naming the refused params. Every value is decoded
+  first; then each param's drive-state check is followed directly by its write. If a drive starts part way, the
+  request stops there and the error lists what was already saved. `ParamsVersion` advances, under a lock, whenever
+  something was written.
+- Remaining window: the device does not coordinate with the manager, so a drive can still start between one param's
+  check and its write (one blocking write, a few milliseconds). Such a write lands as the drive's processes start
+  and is read at their start-up, like a write made just before the drive.
+
+`not_engaged` is not enforced on the device: engagement is not known to `sunnylinkd`.
 
 ### Use `details` for safety notes / extended help
 

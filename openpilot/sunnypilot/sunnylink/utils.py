@@ -87,9 +87,9 @@ def _to_bytes(param: bytes, param_type: ParamKeyType) -> bytes | None:
   return str(param).encode('utf-8')
 
 
-def save_param_from_base64_encoded_string(param_name: str, base64_encoded_data: str, is_compressed=False) -> None:
-  """Save a parameter from bytes. Overwrites the parameter if it already exists."""
-  params = Params()
+def decode_param_from_base64_encoded_string(param_name: str, base64_encoded_data: str, is_compressed=False, params=None):
+  """Decode, decompress and convert a remote value to the param's type, without writing it."""
+  params = params or Params()
   # Find real param name (with correct casing)
   param_type = params.get_type(param_name)
   value = base64.b64decode(base64_encoded_data)
@@ -98,8 +98,13 @@ def save_param_from_base64_encoded_string(param_name: str, base64_encoded_data: 
     value = gzip.decompress(value)
 
   # We convert to string anything that isn't bytes first. We later transform further.
-  param_value = _convert_param_to_type(value, param_type)
-  params.put(param_name, param_value, block=True)
+  return _convert_param_to_type(value, param_type)
+
+
+def save_param_from_base64_encoded_string(param_name: str, base64_encoded_data: str, is_compressed=False) -> None:
+  """Save a parameter from bytes. Overwrites the parameter if it already exists."""
+  params = Params()
+  params.put(param_name, decode_param_from_base64_encoded_string(param_name, base64_encoded_data, is_compressed, params), block=True)
 
 
 def _convert_param_to_type(value: bytes, param_type: ParamKeyType) -> bytes | str | int | float | bool | dict | None:
