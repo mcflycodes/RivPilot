@@ -19,7 +19,9 @@ Bit 0 of safetyParam selects longitudinal control and bit 2 selects the angle TX
 
 ## Output and transport
 
-Only the angle path uses the external controller. The torque path retains sunnypilot’s native controller and MADS logic. The kit is required for alpha longitudinal on angle hardware. At standstill, the port passes the planner’s acceleration request through without extra drag compensation or an additional hold policy.
+Only the angle path uses the external controller. The torque path retains sunnypilot’s native controller and MADS logic. The kit is required for alpha longitudinal on angle hardware. With angle longitudinal active at standstill, the controller keeps at least the configured stop braking and applies no drag compensation. Release requires a request of at least 0.25 m/s² for 20 consecutive control cycles (0.2 s) with fresh radar. A lower request resets the count, and stronger braking passes through immediately.
+
+This filters brief predictions that a stopped lead will move. The same window applies to resume and departures without a lead. A gentle request below the threshold can wait longer, until a sustained request arrives. Motion or loss of longitudinal permission clears the hold immediately. The existing radar recovery ramp still limits positive acceleration.
 
 Pandad starts filling after 25 ms of silence. It advances counters and recomputes checksums for at most 15 fills, with a hard cutoff at 175 ms. A fill cannot extend an ACC engagement gesture. An empty end-of-stream message, offroad transition or invalid stream clears cached commands. A silent process failure is indistinguishable from a short stall until the time bound expires. The heartbeat is unchanged.
 
