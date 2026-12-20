@@ -120,10 +120,10 @@ class SelfdriveD:
     self.chestnut_active = self.params.get("ChestnutActive")
     openpilot_enabled = self.params.get_bool("OpenpilotEnabledToggle")
 
-    car_recognized = self.CP.brand != 'mock'
+    car_recognized = self.CP.brand not in ("", "mock")
 
-    # cleanup old params
-    if not self.CP.alphaLongitudinalAvailable:
+    # A failed fingerprint can yield a mock car for just one start.
+    if car_recognized and not self.CP.alphaLongitudinalAvailable:
       self.params.remove("AlphaLongitudinalEnabled")
 
     self.CS_prev = car.CarState.new_message()
