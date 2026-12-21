@@ -136,11 +136,13 @@ class HarnessController:
     panda_blocked = self.permission_lost or CC.cruiseControl.cancel or HS.grant.cancel
     lat_wanted = CC.latActive and CS.out.gearShifter == GearShifter.drive and not self.permission_lost and not HS.grant.cancel and lateral_allowed
     # The high angle limit only applies with MADS (mads.lat_active). The pause holds it until the wheel has settled.
-    paused = self.turn_pause.update(CS.out, lat_wanted) if mads_available else self.turn_pause.reset()
+    paused = self.turn_pause.update(CS.out, lat_wanted, self.erc.angle_envelope(CS.out.vEgoRaw)) if mads_available else self.turn_pause.reset()
     self.turn_pause_warn = self.turn_pause.warn
-    if self.turn_pause.resumed and lat_wanted:
-      self.erc.start_reentry()
     lat_active = lat_wanted and mads.lat_active and not paused
+    # the first steering after a pause, whether it ran its course or the engagement ended in it
+    if lat_active and self.turn_pause.ramp:
+      self.turn_pause.ramp = False
+      self.erc.start_reentry()
 
     steer_max = round(float(np.interp(CS.out.vEgoRaw, HarnessControllerParams.STEER_MAX_LOOKUP[0],
                                       HarnessControllerParams.STEER_MAX_LOOKUP[1])))

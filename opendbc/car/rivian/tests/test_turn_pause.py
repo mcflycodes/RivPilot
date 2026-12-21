@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 from opendbc.car.rivian.ext_controller import PANDA_MAX_STEP, REENTRY_HOLD_FRAMES, REENTRY_RELAX_FRAMES, REENTRY_STEP
 from opendbc.car.rivian.tests.harness_sim import Truck
-from opendbc.car.rivian.turn_pause import RESUME_ANGLE_DEG, RESUME_FRAMES, RESUME_RATE_DPS, WARN_FREE_FRAMES, TurnPause
+from opendbc.car.rivian.turn_pause import ENVELOPE_MARGIN, RESUME_ANGLE_DEG, RESUME_FRAMES, RESUME_RATE_DPS, WARN_FREE_FRAMES, TurnPause
 from opendbc.safety import ALTERNATIVE_EXPERIENCE as Experience
 from opendbc.sunnypilot.car.rivian.mads import MAX_STEERING_ANGLE
 
@@ -20,9 +20,9 @@ SPRING_BACK = 1.2  # deg per frame the released wheel unwinds at
 
 class NoPause:
   """The limit as it was: no memory."""
-  paused = resumed = warn = False
+  paused = ramp = warn = False
 
-  def update(self, cs, wanted):
+  def update(self, cs, wanted, max_angle):
     return False
 
   def reset(self):
@@ -85,9 +85,10 @@ class TestTurnPauseOnTheTruck(unittest.TestCase):
 
   def test_one_pause_for_the_whole_turn(self):
     truck = mads_truck()
+    steer(truck, WARN_FREE_FRAMES, curvature=0.0)
     into_the_limit(truck)
     self.assertTrue(truck.CC.turn_pause.paused)
-    # nobody has the wheel: the driver is told at once
+    # nobody has had the wheel for a while: the driver is told at once
     self.assertTrue(truck.CC.turn_pause_warn)
 
     # the wheel springs back inside the limit, hands off
@@ -154,21 +155,134 @@ class TestTurnPauseOnTheTruck(unittest.TestCase):
     self.assertFalse(any(eac for eac, _, _ in steer(truck, RESUME_FRAMES - 5, curvature=0.0)))
     self.assertTrue(any(eac for eac, _, _ in steer(truck, 10, curvature=0.0)))
 
-  def test_driver_who_lets_go_is_told_it_is_still_off(self):
+  def test_one_warning_per_pause_after_a_second_hands_off(self):
+    # the driver turns the wheel past the limit: nothing to say
     truck = mads_truck()
-    into_the_limit(truck)
     truck.driver_torque, truck.hands_on_level = -2.5, 2
+    steer(truck, 20)
     truck.angle = -150.0
     steer(truck, 30)
+    self.assertTrue(truck.CC.turn_pause.paused)
     self.assertFalse(truck.CC.turn_pause_warn)
+    # lets go, and steering is still off: said after a second, not before
     truck.driver_torque, truck.hands_on_level = 0.0, 1
     steer(truck, WARN_FREE_FRAMES - 10)
     self.assertFalse(truck.CC.turn_pause_warn)
     steer(truck, 20)
     self.assertTrue(truck.CC.turn_pause_warn)
-    # not when steering is not wanted anyway
-    truck.step(lat_active=False, mads_available=True)
-    self.assertFalse(truck.CC.turn_pause_warn)
+    # takes the wheel again: quiet, and it stays quiet for the rest of this pause however the grip comes and goes
+    for _ in range(3):
+      truck.driver_torque, truck.hands_on_level = -2.5, 2
+      steer(truck, 20)
+      self.assertFalse(truck.CC.turn_pause_warn)
+      truck.driver_torque, truck.hands_on_level = 0.0, 1
+      steer(truck, 2 * WARN_FREE_FRAMES)
+      self.assertFalse(truck.CC.turn_pause_warn)
+    self.assertTrue(truck.CC.turn_pause.paused)
+
+  def test_ending_the_engagement_ends_the_pause(self):
+    for how in ("off", "park"):
+      truck = mads_truck()
+      steer(truck, WARN_FREE_FRAMES, curvature=0.0)
+      into_the_limit(truck)
+      self.assertTrue(truck.CC.turn_pause.paused and truck.CC.turn_pause_warn)
+      # steering is switched off, or the truck leaves Drive, in the middle of the pause
+      if how == "off":
+        truck.step(lat_active=False, mads_available=True)
+      else:
+        truck.gear = 1
+        steer(truck)
+        truck.gear = 4
+      self.assertFalse(truck.CC.turn_pause.paused or truck.CC.turn_pause_warn, how)
+      # a long time off, wheel straightened by hand meanwhile
+      truck.angle = -60.0
+      truck.run(3 * RESUME_FRAMES, mads_available=True)
+      # the new engagement owes the old pause nothing: steering starts at once, inside the limit as before,
+      truck.angle_rate = 0.0
+      out = steer(truck, REENTRY_HOLD_FRAMES, curvature=0.0)
+      self.assertTrue(all(eac for eac, _, _ in out), how)
+      self.assertFalse(truck.CC.turn_pause.paused)
+      # but it is still the first steering after a pause: from the wheel, gently
+      self.assertAlmostEqual(out[0][1], -60.0, delta=REENTRY_STEP + 0.11)
+      steps = [abs(b[1] - a[1]) for a, b in zip(out, out[1:], strict=False)]
+      self.assertLessEqual(max(steps), REENTRY_STEP + 0.11)
+      self.assertGreater(max(steps), REENTRY_STEP - 0.11)
+
+  def test_no_return_outside_what_the_panda_allows_at_speed(self):
+    truck = mads_truck()
+    into_the_limit(truck)
+    # at speed, the wheel settles inside the pause's own angle but outside what an angle request may be there
+    truck.speed = 19.0
+    truck.driver_torque, truck.hands_on_level = -2.5, 2
+    truck.angle = -42.0
+    steer(truck, 100, curvature=0.0)  # the speed estimate catches up
+    envelope = truck.CC.erc.angle_envelope(truck.car_state.vEgoRaw)
+    self.assertLess(envelope, 42.0)
+    self.assertLess(42.0, RESUME_ANGLE_DEG)
+    truck.driver_torque, truck.hands_on_level = 0.0, 1
+    # every frame goes through the panda: Truck.step raises on one it would refuse
+    out = steer(truck, 4 * RESUME_FRAMES, curvature=0.0)
+    self.assertFalse(any(eac or trq for eac, _, trq in out))
+    self.assertTrue(truck.CC.turn_pause.paused)
+    # just inside the envelope is not enough either: the margin
+    truck.angle = -(envelope * ENVELOPE_MARGIN + 0.5)
+    self.assertFalse(any(eac or trq for eac, _, trq in steer(truck, 2 * RESUME_FRAMES, curvature=0.0)))
+    # the wheel straightens: steering returns, and the panda takes every frame of it
+    truck.angle = -(envelope * ENVELOPE_MARGIN - 2.0)
+    out = steer(truck, RESUME_FRAMES + 200, curvature=0.0)
+    first = next(i for i, (eac, _, _) in enumerate(out) if eac)
+    self.assertGreaterEqual(first, RESUME_FRAMES - 1)
+    self.assertTrue(all(eac for eac, _, _ in out[first:]))
+    self.assertFalse(truck.refused)
+    self.assertLess(abs(truck.angle), 1.0)
+
+  def test_an_engagement_outside_the_envelope_starts_on_torque(self):
+    # no pause involved: the angle channel never starts from a wheel the panda would refuse a request at
+    truck = mads_truck()
+    truck.speed = 19.0
+    truck.angle = -42.0
+    truck.run(100, mads_available=True)
+    out = steer(truck, 20, curvature=0.0, torque=0.1)
+    self.assertFalse(any(eac for eac, _, _ in out))
+    self.assertTrue(truck.CC.erc.torque_active)
+    self.assertFalse(truck.refused)
+
+  def test_gentle_return_at_speed(self):
+    # at speed the jerk limit is the tighter of the two for most of the way: the return never exceeds either
+    truck = mads_truck()
+    into_the_limit(truck)
+    truck.speed = 15.0
+    truck.angle = -3.0
+    steer(truck, 100, curvature=0.0)
+    self.assertFalse(truck.CC.turn_pause.paused)
+    out = steer(truck, REENTRY_HOLD_FRAMES + REENTRY_RELAX_FRAMES + 50, curvature=0.012)
+    self.assertTrue(all(eac for eac, _, _ in out))
+    steps = [abs(b[1] - a[1]) for a, b in zip(out, out[1:], strict=False)]
+    self.assertLessEqual(max(steps[:REENTRY_HOLD_FRAMES - 1]), REENTRY_STEP + 0.11)
+    self.assertLess(abs(truck.angle), truck.CC.erc.angle_envelope(15.0) + 0.11)
+    self.assertGreater(abs(truck.angle), 20.0)
+    self.assertFalse(truck.refused)
+
+  def test_an_interrupted_return_stays_gentle(self):
+    truck = mads_truck()
+    into_the_limit(truck)
+    truck.angle = -5.0
+    steer(truck, RESUME_FRAMES - 1)
+    out = steer(truck, 30)
+    self.assertTrue(out[-1][0])
+    # steering goes off for a moment a third of a second into the return, and the wheel drifts
+    truck.run(5, mads_available=True)
+    truck.angle += 3.0
+    truck.eac_status = 1
+    out = steer(truck, REENTRY_HOLD_FRAMES - 40)
+    self.assertTrue(all(eac for eac, _, _ in out))
+    steps = [abs(b[1] - a[1]) for a, b in zip(out, out[1:], strict=False)]
+    self.assertLessEqual(max(steps), REENTRY_STEP + 0.11)
+    # and a driver's hand does not shorten it either
+    truck.driver_torque, truck.hands_on_level = 6.0, 2
+    steer(truck, 10)
+    truck.driver_torque, truck.hands_on_level = 0.0, 1
+    self.assertLess(truck.CC.erc.reentry_frames, REENTRY_HOLD_FRAMES)
 
   def test_below_the_limit_nothing_changes(self):
     # the same drive with and without the pause, driver overrides included: every frame sent is identical
@@ -223,54 +337,90 @@ class TestTurnPause(unittest.TestCase):
   def test_trips_at_the_limit_either_way(self):
     for sign in (1, -1):
       pause = TurnPause()
-      self.assertFalse(pause.update(self.cs(sign * (MAX_STEERING_ANGLE - 0.1)), True))
-      self.assertTrue(pause.update(self.cs(sign * MAX_STEERING_ANGLE), True))
-      self.assertTrue(pause.update(self.cs(sign * (MAX_STEERING_ANGLE - 5)), True))
+      self.assertFalse(pause.update(self.cs(sign * (MAX_STEERING_ANGLE - 0.1)), True, 500))
+      self.assertTrue(pause.update(self.cs(sign * MAX_STEERING_ANGLE), True, 500))
+      self.assertTrue(pause.update(self.cs(sign * (MAX_STEERING_ANGLE - 5)), True, 500))
 
   def test_never_allows_what_the_limit_refuses(self):
     pause = TurnPause()
     for angle in list(range(0, 200, 7)) + list(range(200, -200, -11)) + [0] * 200:
-      paused = pause.update(self.cs(angle), True)
+      paused = pause.update(self.cs(angle), True, 500)
       self.assertTrue(paused or abs(angle) < MAX_STEERING_ANGLE)
     self.assertFalse(pause.paused)
 
-  def test_warns_at_once_when_nobody_holds_the_wheel_at_the_limit(self):
-    # a hand that brushed the wheel a moment earlier does not delay it
+  def test_the_envelope_can_only_narrow_the_return(self):
+    for max_angle, angle, returns in ((500, 44, True), (500, 46, False), (30, 28, False), (30, 26, True), (0, 0, False)):
+      pause = TurnPause()
+      pause.update(self.cs(120), True, 500)
+      for _ in range(2 * RESUME_FRAMES):
+        pause.update(self.cs(angle), True, max_angle)
+      self.assertEqual(not pause.paused, returns, (max_angle, angle))
+
+  def test_first_warning_waits_for_a_second_of_no_driver_torque(self):
     pause = TurnPause()
-    pause.update(self.cs(80, pressed=True), True)
-    pause.update(self.cs(85), True)
-    self.assertFalse(pause.warn)
-    pause.update(self.cs(MAX_STEERING_ANGLE), True)
-    self.assertTrue(pause.warn)
-    # the driver takes it: quiet until it has been let go for a while
-    pause.update(self.cs(120, pressed=True), True)
-    self.assertFalse(pause.warn)
+    pause.update(self.cs(80, pressed=True), True, 500)
     for _ in range(WARN_FREE_FRAMES - 1):
-      pause.update(self.cs(120), True)
+      pause.update(self.cs(120), True, 500)
       self.assertFalse(pause.warn)
-    pause.update(self.cs(120), True)
+    pause.update(self.cs(120), True, 500)
     self.assertTrue(pause.warn)
+    # hands that were off all along: it is already a second
+    pause = TurnPause()
+    for _ in range(WARN_FREE_FRAMES):
+      pause.update(self.cs(10), True, 500)
+    pause.update(self.cs(MAX_STEERING_ANGLE), True, 500)
+    self.assertTrue(pause.warn)
+
+  def test_one_warning_per_pause_and_a_fresh_one_for_the_next(self):
+    pause = TurnPause()
+    for turn in range(2):
+      for _ in range(WARN_FREE_FRAMES + 1):
+        pause.update(self.cs(120), True, 500)
+      self.assertTrue(pause.warn, turn)
+      pause.update(self.cs(120, pressed=True), True, 500)
+      self.assertFalse(pause.warn)
+      for _ in range(3 * WARN_FREE_FRAMES):
+        pause.update(self.cs(120), True, 500)
+        self.assertFalse(pause.warn)
+      for _ in range(RESUME_FRAMES):
+        pause.update(self.cs(0), True, 500)
+      self.assertFalse(pause.paused)
 
   def test_driver_turning_past_the_limit_is_not_warned(self):
     pause = TurnPause()
     for angle in range(60, 200, 2):
-      pause.update(self.cs(angle, rate=200, pressed=True), True)
+      pause.update(self.cs(angle, rate=200, pressed=True), True, 500)
       self.assertFalse(pause.warn)
     self.assertTrue(pause.paused)
 
-  def test_resumes_once_and_says_so_for_one_frame(self):
+  def test_a_pause_that_ends_asks_for_a_gentle_start_however_it_ended(self):
     pause = TurnPause()
-    pause.update(self.cs(120), True)
-    seen = [(pause.update(self.cs(5), True), pause.resumed) for _ in range(RESUME_FRAMES + 5)]
-    self.assertEqual(seen[RESUME_FRAMES - 2], (True, False))
-    self.assertEqual(seen[RESUME_FRAMES - 1], (False, True))
-    self.assertEqual(seen[RESUME_FRAMES], (False, False))
+    pause.update(self.cs(120), True, 500)
+    self.assertFalse(pause.ramp)
+    seen = [pause.update(self.cs(5), True, 500) for _ in range(RESUME_FRAMES)]
+    self.assertEqual(seen, [True] * (RESUME_FRAMES - 1) + [False])
+    self.assertTrue(pause.ramp)
+
+    pause = TurnPause()
+    pause.update(self.cs(120), True, 500)
+    self.assertFalse(pause.update(self.cs(120), False, 500))
+    self.assertTrue(pause.ramp)
+    self.assertFalse(pause.paused or pause.warn or pause.warned)
+    # and with steering not wanted, the wheel going past the limit starts nothing
+    self.assertFalse(pause.update(self.cs(200), False, 500))
+    self.assertFalse(pause.update(self.cs(60), True, 500))
+
+  def test_no_ramp_without_a_pause(self):
+    pause = TurnPause()
+    for wanted in (True, False, True):
+      pause.update(self.cs(30), wanted, 500)
+    self.assertFalse(pause.ramp)
 
   def test_reset(self):
     pause = TurnPause()
-    pause.update(self.cs(120), True)
+    pause.update(self.cs(120), True, 500)
     self.assertFalse(pause.reset())
-    self.assertFalse(pause.paused or pause.warn or pause.resumed)
+    self.assertFalse(pause.paused or pause.warn or pause.ramp)
 
 
 if __name__ == "__main__":

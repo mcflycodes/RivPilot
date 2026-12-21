@@ -187,6 +187,16 @@ class ExternalController:
     relax = (self.reentry_frames - REENTRY_HOLD_FRAMES) / REENTRY_RELAX_FRAMES
     return REENTRY_STEP + (PANDA_MAX_STEP - REENTRY_STEP) * float(np.clip(relax, 0.0, 1.0))
 
+  @staticmethod
+  def _epas_max_angle(v_ego_raw: float) -> float:
+    return float(np.interp(v_ego_raw, EPAS_FW_MAX_ANGLE_BP, EPAS_FW_MAX_ANGLE_V)) * EPAS_FW_ANGLE_MARGIN
+
+  def angle_envelope(self, v_ego_raw: float) -> float:
+    """The largest wheel angle the angle channel may ask for at this speed: the tighter of the EPAS's own range and
+    the lateral acceleration limit, which binds above ~8 m/s and is what the panda enforces. An angle request
+    starts from where the wheel is, so the channel must not start with the wheel outside it."""
+    return min(self._epas_max_angle(v_ego_raw), get_max_angle_vm(max(v_ego_raw, 1.0), self.VM, CCP))
+
   def update(self, CS, lat_active: bool, actuators, now_nanos):
     self._update_hands_on(CS)
     desired_angle = math.degrees(self.VM_cmd.get_steer_from_curvature(-float(actuators.curvature), CS.out.vEgo, self.roll)) + self.angle_offset_deg
@@ -253,13 +263,12 @@ class ExternalController:
     # EPAS lost angle and won't recover, torque re-arms it
     elif self.eac_dead_frames >= EAC_RECOVER_FRAMES:
       self.torque_active = True
-    # fresh engage while EPAS is not ready yet
-    elif not self.lat_active_last and not epas_ready:
+    # fresh engage while EPAS is not ready yet, or with the wheel where an angle request could not start
+    elif not self.lat_active_last and (not epas_ready or abs(CS.out.steeringAngleDeg) >= self.angle_envelope(CS.out.vEgoRaw)):
       self.torque_active = True
     # hand back to angle once hands off and the wheel is settled near the commanded angle
     elif self.torque_active and self.torque_active_frames >= MIN_TORQUE_FRAMES and not self.hands_on and epas_ready:
-      fw_max = float(np.interp(CS.out.vEgoRaw, EPAS_FW_MAX_ANGLE_BP, EPAS_FW_MAX_ANGLE_V)) * EPAS_FW_ANGLE_MARGIN
-      in_envelope = abs(CS.out.steeringAngleDeg) < fw_max
+      in_envelope = abs(CS.out.steeringAngleDeg) < self.angle_envelope(CS.out.vEgoRaw)
       # only once the wheel motion fits the EPAS rate budget
       thr_dps = float(np.interp(CS.out.vEgoRaw, EPAS_FW_RATE_BP, EPAS_FW_RATE_V)) * 100.0
       lo, hi = self.rate_budget.bounds(thr_dps, EPAS_FW_RATE_MARGIN)
@@ -288,11 +297,11 @@ class ExternalController:
 
     if self.angle_active:
       # EPAS absolute envelope
-      fw_max = float(np.interp(CS.out.vEgoRaw, EPAS_FW_MAX_ANGLE_BP, EPAS_FW_MAX_ANGLE_V)) * EPAS_FW_ANGLE_MARGIN
+      fw_max = self._epas_max_angle(CS.out.vEgoRaw)
       # deliverable steady-state angle is the tighter of the EPAS absolute limit and the VM lateral-
-      # accel limit (the latter binds above ~8 m/s and is what the panda enforces). Commanding past it
-      # while genuinely turning means the wheel can't reach the model's line -> saturation.
-      angle_max = min(fw_max, get_max_angle_vm(max(CS.out.vEgoRaw, 1.0), self.VM, CCP))
+      # accel limit. Commanding past it while genuinely turning means the wheel can't reach the model's
+      # line -> saturation.
+      angle_max = self.angle_envelope(CS.out.vEgoRaw)
       turning = abs(desired_lat_accel) > ANGLE_SAT_MIN_LAT_ACCEL
       saturated = turning and abs(desired_angle) > angle_max
       apply_angle = float(np.clip(apply_angle, -fw_max, fw_max))
