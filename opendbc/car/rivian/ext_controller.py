@@ -31,6 +31,13 @@ HANDOFF_EXIT_DEG = 15.0      # hand back to angle when the wheel is within this 
 UNWIND_HANDOFF_RATE = 40.0  # max wheel speed in deg/s to hand back to angle
 EAC_RECOVER_FRAMES = 15     # angle frames with the EPAS EAC not active before falling back to torque (~0.15s, normal activation is under 0.05s)
 
+# Steering that comes back after a high angle pause (turn_pause.py) starts from where the wheel is and moves the
+# angle request gently: no faster than this at first, then easing up to the usual limits. It ends early once the
+# request has caught up with what is asked for.
+REENTRY_STEP = 0.4            # deg per frame, the wheel speed the torque to angle handback allows (UNWIND_HANDOFF_RATE)
+REENTRY_HOLD_FRAMES = 100     # 1 s at that rate
+REENTRY_RELAX_FRAMES = 200    # then 2 s easing up to the panda's own ceiling
+
 # blip the torque request bit at high angle so the EPAS does not latch ToiFlt
 TOI_MAX_ANGLE_DEG = 90
 TOI_MAX_ANGLE_FRAMES = 89        # frames held high before a blip (~0.9s)
@@ -146,6 +153,7 @@ class ExternalController:
     self.angle_saturated = False
     self.angle_sat_frames = 0
     self.rate_budget = _RateBudget()
+    self.reentry_frames = REENTRY_HOLD_FRAMES + REENTRY_RELAX_FRAMES  # frames steered since a high angle pause ended
     # liveParameters, pushed in from card
     self.roll = 0.0
     self.angle_offset_deg = 0.0
@@ -170,6 +178,14 @@ class ExternalController:
     self.toi_inactive_frames = 0
     self.toi_dropout_warn = False  # releases have not brought it back: carstate reports a steering fault
     self.toi_dropout_warn_hold = 0
+
+  def start_reentry(self):
+    """Steering is about to come back after a high angle pause: bring the angle request in gently."""
+    self.reentry_frames = 0
+
+  def _reentry_step(self) -> float:
+    relax = (self.reentry_frames - REENTRY_HOLD_FRAMES) / REENTRY_RELAX_FRAMES
+    return REENTRY_STEP + (PANDA_MAX_STEP - REENTRY_STEP) * float(np.clip(relax, 0.0, 1.0))
 
   def update(self, CS, lat_active: bool, actuators, now_nanos):
     self._update_hands_on(CS)
@@ -288,6 +304,15 @@ class ExternalController:
 
       # panda's per-frame limits: the vehicle model's jerk limit, and the fixed ceiling that binds at low speed
       step = min(get_max_angle_delta_vm(max(CS.out.vEgoRaw, 1.0), self.VM, CCP) * PANDA_STEP_MARGIN, PANDA_MAX_STEP)
+      if self.reentry_frames < REENTRY_HOLD_FRAMES + REENTRY_RELAX_FRAMES:
+        reentry_step = self._reentry_step()
+        caught_up = abs(apply_angle - self.apply_angle_last) <= reentry_step
+        step = min(step, reentry_step)
+        # past the hold, a request that has caught up needs no more easing
+        if caught_up and self.reentry_frames >= REENTRY_HOLD_FRAMES:
+          self.reentry_frames = REENTRY_HOLD_FRAMES + REENTRY_RELAX_FRAMES
+        else:
+          self.reentry_frames += 1
       apply_angle = float(np.clip(apply_angle, self.apply_angle_last - step, self.apply_angle_last + step))
       # Charge the actual packed displacement in tenths of a degree, as in rivian.h.
       last = math.floor((self.apply_angle_last + 1638.4) / 0.1 + 0.5) - 16384

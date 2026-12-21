@@ -6,6 +6,7 @@ from opendbc.car.rivian.ext_controller import ExternalController
 from opendbc.car.rivian.harness import HarnessControllerParams
 from opendbc.car.rivian.riviancan import create_lka_steering, create_longitudinal, create_wheel_touch, create_adas_status
 from opendbc.car.rivian.stalk import ACC_MIN_ENGAGE_SPEED
+from opendbc.car.rivian.turn_pause import TurnPause
 from opendbc.car.rivian.values import RivianFlags
 
 GearShifter = structs.CarState.GearShifter
@@ -90,6 +91,10 @@ class HarnessController:
     self.erc = ExternalController(CP)
     self.permission_lost = False
     self.cancel_frames = 0
+    # MADS only: steering stays off from the wheel passing the high angle limit until it is back and settled
+    self.turn_pause = TurnPause()
+    # read by the host: steering is wanted, the pause withholds it, and the driver is not steering either
+    self.turn_pause_warn = False
 
     # set by the host: False while openpilot has a no-entry condition and would refuse to engage
     self.openpilot_engageable = True
@@ -129,7 +134,13 @@ class HarnessController:
       self.permission_lost = HS.permission_lost or (CS.out.cruiseState.enabled and (self.permission_lost or CS.out.brakePressed))
       lateral_allowed = CS.out.cruiseState.enabled and not CS.out.brakePressed and not CC.cruiseControl.cancel
     panda_blocked = self.permission_lost or CC.cruiseControl.cancel or HS.grant.cancel
-    lat_active = mads.lat_active and CS.out.gearShifter == GearShifter.drive and not self.permission_lost and not HS.grant.cancel and lateral_allowed
+    lat_wanted = CC.latActive and CS.out.gearShifter == GearShifter.drive and not self.permission_lost and not HS.grant.cancel and lateral_allowed
+    # The high angle limit only applies with MADS (mads.lat_active). The pause holds it until the wheel has settled.
+    paused = self.turn_pause.update(CS.out, lat_wanted) if mads_available else self.turn_pause.reset()
+    self.turn_pause_warn = self.turn_pause.warn
+    if self.turn_pause.resumed and lat_wanted:
+      self.erc.start_reentry()
+    lat_active = lat_wanted and mads.lat_active and not paused
 
     steer_max = round(float(np.interp(CS.out.vEgoRaw, HarnessControllerParams.STEER_MAX_LOOKUP[0],
                                       HarnessControllerParams.STEER_MAX_LOOKUP[1])))
@@ -147,7 +158,7 @@ class HarnessController:
     # torque is 0 and the torque request low unless the torque channel is in use, and during a release blip
     # the cluster's lane symbol also shows while steering without ACC
     can_sends.append(create_lka_steering(self.packer, frame, CS.acm_lka_hba_cmd, apply_torque, CC.enabled or lat_active, self.erc.toi_act_cmd,
-                                        mads._replace(lat_active=self.erc.toi_act_cmd)))
+                                        mads._replace(lat_active=self.erc.toi_act_cmd, lka_icon_states=mads.lka_icon_states and not paused)))
 
     # 0x110 angle stream and 0x100 status, sent continuously: the harness cuts the stock ACM's copies, so ours
     # replace them. EacEnabled and the Hwp status only go high while actively steering on angle; otherwise
