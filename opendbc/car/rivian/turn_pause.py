@@ -69,7 +69,10 @@ class TurnPause:
         self._end()
 
     # Torque gets its second from the start of the pause: it takes over from the angle channel there, from nothing.
-    self.unassisted_frames = min(self.unassisted_frames + 1, WARN_FREE_FRAMES) if self.paused and not assisted else 0
+    # And only while the truck moves. Stopped, torque is held back on purpose and there is nothing to warn of;
+    # the second starts again when the truck does.
+    counting = self.paused and not assisted and not cs.standstill
+    self.unassisted_frames = min(self.unassisted_frames + 1, WARN_FREE_FRAMES) if counting else 0
 
     # A driver steering through the turn knows who is steering, and with torque behind the pause openpilot still
     # is. When neither has been true for a moment the driver is told, once: the warning ends when the driver

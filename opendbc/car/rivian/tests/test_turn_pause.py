@@ -221,14 +221,20 @@ class TestTurnPauseOnTheTruck(unittest.TestCase):
     self.assertGreater(abs(out[-1][2]), 100)
     # the truck stops with the wheel turned, hands off: no torque at all, the angle channel still resting
     truck.speed = 0.0
-    out = turn(truck, -180.0, 1.0, frames=300)
+    warned = []
+    watch = dict(on_frame=lambda t: warned.append(t.CC.turn_pause_warn))
+    out = turn(truck, -180.0, 1.0, frames=300, **watch)
     self.assertTrue(truck.car_state.standstill)
     self.assertTrue(all((eac, bit, torque) == (0, 0, 0) for eac, bit, torque in out[2:]))
     self.assertTrue(truck.CC.turn_pause.paused)
     self.assertFalse(truck.CC.erc.torque_active)
+    # and no chime for it, however long the stop
+    self.assertFalse(any(warned))
+    self.assertGreaterEqual(len(warned), 300)
     # it moves off, however slowly: torque comes back from nothing at the usual rate, still no angle
     truck.speed = 0.3
-    out = turn(truck, -180.0, 1.0, frames=150)
+    out = turn(truck, -180.0, 1.0, frames=150, **watch)
+    self.assertFalse(any(warned))
     first = next(i for i, (_, bit, _) in enumerate(out) if bit)
     self.assertLessEqual(first, 2)
     self.assertLessEqual(abs(out[first][2]), CCP.STEER_DELTA_UP)
@@ -368,6 +374,21 @@ class TestTurnPauseOnTheTruck(unittest.TestCase):
     truck.angle_rate = 0.0
     self.assertFalse(any(eac for eac, _, _ in steer(truck, RESUME_FRAMES - 5, curvature=0.0)))
     self.assertTrue(any(eac for eac, _, _ in steer(truck, 10, curvature=0.0)))
+
+  def test_moving_off_with_no_torque_behind_the_pause_warns_after_a_second(self):
+    truck = mads_truck()
+    truck.toi_active = False
+    truck.angle = -150.0
+    truck.speed = 0.0
+    warned = []
+    steer(truck, 5 * WARN_FREE_FRAMES, on_frame=lambda t: warned.append(t.CC.turn_pause_warn))
+    self.assertTrue(truck.CC.turn_pause.paused and truck.car_state.standstill)
+    self.assertFalse(any(warned))
+    truck.speed = 2.0
+    steer(truck, WARN_FREE_FRAMES - 5)
+    self.assertFalse(truck.CC.turn_pause_warn)
+    steer(truck, 15)
+    self.assertTrue(truck.CC.turn_pause_warn)
 
   def test_no_warning_while_torque_steers(self):
     truck = mads_truck()
@@ -625,8 +646,8 @@ class TestTurnPauseOnTheTruck(unittest.TestCase):
 
 class TestTurnPause(unittest.TestCase):
   @staticmethod
-  def cs(angle, rate=0.0, pressed=False):
-    return SimpleNamespace(steeringAngleDeg=angle, steeringRateDeg=rate, steeringPressed=pressed)
+  def cs(angle, rate=0.0, pressed=False, standstill=False):
+    return SimpleNamespace(steeringAngleDeg=angle, steeringRateDeg=rate, steeringPressed=pressed, standstill=standstill)
 
   def test_trips_at_the_limit_either_way(self):
     for sign in (1, -1):
@@ -666,6 +687,19 @@ class TestTurnPause(unittest.TestCase):
       pause.update(self.cs(MAX_STEERING_ANGLE), True, 500)
       self.assertFalse(pause.warn)
     pause.update(self.cs(MAX_STEERING_ANGLE), True, 500)
+    self.assertTrue(pause.warn)
+
+  def test_no_warning_while_stopped_and_a_full_second_after_moving_off(self):
+    pause = TurnPause()
+    for _ in range(WARN_FREE_FRAMES // 2):
+      pause.update(self.cs(120), True, 500)
+    for _ in range(5 * WARN_FREE_FRAMES):
+      pause.update(self.cs(120, standstill=True), True, 500)
+      self.assertFalse(pause.warn)
+    for _ in range(WARN_FREE_FRAMES - 1):
+      pause.update(self.cs(120), True, 500)
+      self.assertFalse(pause.warn)
+    pause.update(self.cs(120), True, 500)
     self.assertTrue(pause.warn)
 
   def test_one_warning_per_pause_and_a_fresh_one_for_the_next(self):
