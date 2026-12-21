@@ -84,7 +84,8 @@ class TestRivianLead(unittest.TestCase):
   def test_competing_match(self):
     scene = Scene()
     scene.confirm()
-    held = scene.step(True, distance=35.)
+    self.assertEqual(scene.step(True, distance=35.).dRel, 35.)
+    held = scene.step(distance=17.4)
     self.assertEqual(held.radarTrackId, -2)
     self.assertLess(held.dRel, 18.)
     self.assertEqual(held.modelProb, 0.)

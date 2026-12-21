@@ -254,7 +254,8 @@ class RivianLeadHold:
     # A noisy path can move across the object. Recheck every frame without renewing the timer.
     if not near_path(position, self.x, self.y):
       return lead
-    if lead['present'] and self.x >= lead['dRel'] - 1.0:
+    # Never override a live vision lead. A nearer radar-only override also takes priority.
+    if lead['present'] and (lead['modelProb'] > .5 or self.x >= lead['dRel'] - 1.0):
       return lead
 
     # Never fuse another object's model acceleration into the held radar lead.
