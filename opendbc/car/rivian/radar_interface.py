@@ -85,7 +85,8 @@ class RadarInterface(RadarInterfaceBase):
           self.pts[addr].trackId = self.track_id
           self.track_id += 1
 
-        # Rivian only: flag short-range clutter so radard excludes it from radar-only acquisition.
+        # Short-range radar picks up stationary objects like guardrails, which can cause phantom braking.
+        # Flag short-range-only returns so radard excludes them from radar-only acquisition.
         # Refresh on every update because a slot can switch beams without a new track ID.
         self.pts[addr].deprecated.measured = msg['MODE'] == 1
         azimuth = math.radians(msg['AZIMUTH'])
