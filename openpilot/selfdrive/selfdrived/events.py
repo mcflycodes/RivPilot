@@ -79,6 +79,13 @@ def below_engage_speed_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.
 
 
 def below_steer_speed_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  if CP.brand == "rivian" and CP.flags & RivianFlags.ANGLE_HARNESS:
+    # RivPilot: the car port raises this while its high angle pause withholds steering and nobody is steering
+    return Alert(
+      "Steering Paused",
+      "Sharp Turn: Steer Manually",
+      AlertStatus.userPrompt, AlertSize.mid,
+      Priority.LOW, VisualAlert.none, AudibleAlert.prompt, 0.4)
   return Alert(
     f"Steer Assist Unavailable Below {get_display_speed(CP.minSteerSpeed, metric)}",
     "",

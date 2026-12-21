@@ -299,6 +299,20 @@ class TestEngagementFeedback(OpenpilotTestCase):
       assert not CS.buttonEnable and CS.carNotReady
       assert not self._state().carNotReady
 
+  def test_turn_pause_is_reported_while_it_lasts(self):
+    assert not self._state().lowSpeedAlert
+    self.ext.CC.turn_pause_warn = True
+    assert self._state().lowSpeedAlert and self._state().lowSpeedAlert
+    assert not self._state().carNotReady
+    self.ext.CC.turn_pause_warn = False
+    assert not self._state().lowSpeedAlert
+
+  def test_turn_pause_alert_is_worded_for_the_truck(self):
+    from openpilot.selfdrive.selfdrived.events import EVENTS, ET, EventName
+    alert = EVENTS[EventName.belowSteerSpeed][ET.WARNING](self.card.CP, None, None, False, 0, None)
+    assert alert.alert_text_1 == "Steering Paused"
+    assert "Below" not in alert.alert_text_1 + alert.alert_text_2
+
   def test_gear_selection_is_not_an_engage_attempt(self):
     self.ext.CS.stalk_gear_operation = True
     self.ext.CC.engage_request_blocked = True

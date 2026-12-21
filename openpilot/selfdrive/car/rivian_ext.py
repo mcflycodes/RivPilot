@@ -88,6 +88,10 @@ class RivianHarness:
       self.CC.engage_request_refused = None
       if not self.CS.stalk_gear_operation:
         CS.carNotReady = True
+    # The car port's high angle pause is withholding steering and the driver is not steering either: the existing
+    # "steering lost to a limit of the car" indication, which selfdrived words for this truck.
+    if self.CC.turn_pause_warn:
+      CS.lowSpeedAlert = True
 
   def update_controls(self, onroad_events) -> None:
     """Before CarController runs."""
