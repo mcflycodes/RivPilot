@@ -7,7 +7,7 @@ wheel through the turn and lets it unwind quickly.
 import unittest
 from types import SimpleNamespace
 
-from opendbc.car.rivian.ext_controller import PANDA_MAX_STEP, REENTRY_HOLD_FRAMES, REENTRY_RELAX_FRAMES, REENTRY_STEP
+from opendbc.car.rivian.ext_controller import MIN_TORQUE_FRAMES, PANDA_MAX_STEP, REENTRY_HOLD_FRAMES, REENTRY_RELAX_FRAMES, REENTRY_STEP
 from opendbc.car.rivian.tests.harness_sim import Truck
 from opendbc.car.rivian.turn_pause import ENVELOPE_MARGIN, RESUME_ANGLE_DEG, RESUME_FRAMES, RESUME_RATE_DPS, WARN_FREE_FRAMES, TurnPause
 from opendbc.safety import ALTERNATIVE_EXPERIENCE as Experience
@@ -242,9 +242,76 @@ class TestTurnPauseOnTheTruck(unittest.TestCase):
     truck.speed = 19.0
     truck.angle = -42.0
     truck.run(100, mads_available=True)
-    out = steer(truck, 20, curvature=0.0, torque=0.1)
+    envelope = truck.CC.erc.angle_envelope(truck.car_state.vEgoRaw)
+    out = steer(truck, 2 * MIN_TORQUE_FRAMES, curvature=0.008, torque=0.1)
     self.assertFalse(any(eac for eac, _, _ in out))
     self.assertTrue(truck.CC.erc.torque_active)
+    # the wheel comes back inside, well past the shortest time on torque: the angle channel takes over, from the
+    # wheel, with every frame through the panda
+    truck.angle = -(envelope - 1.0)
+    out = steer(truck, 100, curvature=0.008, torque=0.1)
+    first = next(i for i, (eac, _, _) in enumerate(out) if eac)
+    self.assertLessEqual(first, 30)  # the wheel's jump in this test has to leave the EPAS rate window first
+    self.assertAlmostEqual(out[first][1], -(envelope - 1.0), delta=0.5)
+    self.assertTrue(all(eac for eac, _, _ in out[first:]))
+    self.assertTrue(all(abs(angle) < envelope for eac, angle, _ in out if eac))
+    self.assertFalse(truck.CC.erc.torque_active or truck.refused)
+
+  def test_engaging_as_the_wheel_crosses_into_the_envelope(self):
+    # The wheel is unwinding at speed and comes inside the envelope on the very frame steering starts. The request
+    # is rate limited from the angle sent the frame before, which was outside, so the angle channel must not
+    # start on this frame. Truck.step raises on a frame the panda would refuse.
+    truck = mads_truck()
+    truck.speed = 30.0
+    truck.run(150, mads_available=True)
+    envelope = truck.CC.erc.angle_envelope(truck.car_state.vEgoRaw)
+    truck.angle = -(envelope + 1.3)
+    truck.run(5, mads_available=True)
+    truck.angle = -(envelope - 0.3)
+    out = steer(truck, 1, curvature=0.003, torque=0.1)
+    self.assertFalse(out[0][0])
+    self.assertTrue(truck.CC.erc.torque_active)
+    self.assertGreater(abs(truck.CC.erc.apply_angle_last), 0.0)
+    # torque has it until the wheel and the last angle sent are both inside; then angle, accepted by the panda
+    out = steer(truck, 2 * MIN_TORQUE_FRAMES, curvature=0.003, torque=0.1)
+    first = next(i for i, (eac, _, _) in enumerate(out) if eac)
+    self.assertGreaterEqual(first, MIN_TORQUE_FRAMES - 2)
+    self.assertTrue(all(abs(angle) < envelope for eac, angle, _ in out if eac))
+    self.assertFalse(truck.refused)
+    # with the wheel inside the frame before as well, steering starts on angle at once
+    truck = mads_truck()
+    truck.speed = 30.0
+    truck.run(150, mads_available=True)
+    truck.angle = -(envelope - 0.3)
+    truck.run(2, mads_available=True)
+    self.assertTrue(steer(truck, 1, curvature=0.003)[0][0])
+
+  def test_brake_and_release_in_a_continuing_turn(self):
+    # a brake setting that takes steering away for as long as the pedal is down, in the middle of the turn
+    truck = mads_truck()
+    into_the_limit(truck)
+    self.assertTrue(truck.CC.turn_pause.paused)
+    truck.driver_torque, truck.hands_on_level = -2.5, 2
+    truck.angle = -140.0
+    truck.run(60, mads_available=True)
+    self.assertFalse(truck.CC.turn_pause.paused)
+    # released with the wheel still past the limit: nothing comes back, and the pause is there again
+    out = steer(truck, 30)
+    self.assertFalse(any(eac or trq for eac, _, trq in out))
+    self.assertTrue(truck.CC.turn_pause.paused)
+    # braked again and released inside the limit, turn still wanted, hands off: steering may return as it did
+    # before there was a pause, but from the wheel and gently, and at the limit it pauses once more
+    truck.run(60, mads_available=True)
+    truck.driver_torque, truck.hands_on_level = 0.0, 1
+    truck.angle, truck.angle_rate = -70.0, 0.0
+    truck.run(3, mads_available=True)
+    out = steer(truck, REENTRY_HOLD_FRAMES + 200)
+    self.assertTrue(out[0][0])
+    self.assertAlmostEqual(out[0][1], -70.0, delta=REENTRY_STEP + 0.11)
+    on = [angle for eac, angle, _ in out[:next(i for i, o in enumerate(out) if not o[0])]]
+    self.assertLessEqual(max(abs(b - a) for a, b in zip(on, on[1:], strict=False)), REENTRY_STEP + 0.11)
+    self.assertEqual(entries(out), 0)
+    self.assertTrue(truck.CC.turn_pause.paused)
     self.assertFalse(truck.refused)
 
   def test_gentle_return_at_speed(self):

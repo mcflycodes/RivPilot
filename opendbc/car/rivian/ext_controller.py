@@ -197,6 +197,13 @@ class ExternalController:
     starts from where the wheel is, so the channel must not start with the wheel outside it."""
     return min(self._epas_max_angle(v_ego_raw), get_max_angle_vm(max(v_ego_raw, 1.0), self.VM, CCP))
 
+  def _angle_can_start(self, CS) -> bool:
+    """The first angle request is rate limited from the last angle sent, which while off is the wheel a frame ago.
+    Both that and the wheel now have to be inside the envelope: a moving wheel that has only just come inside
+    would otherwise start the request from outside, and the panda limits the rate from that same last angle, so
+    the request cannot be started anywhere else."""
+    return max(abs(CS.out.steeringAngleDeg), abs(self.apply_angle_last)) < self.angle_envelope(CS.out.vEgoRaw)
+
   def update(self, CS, lat_active: bool, actuators, now_nanos):
     self._update_hands_on(CS)
     desired_angle = math.degrees(self.VM_cmd.get_steer_from_curvature(-float(actuators.curvature), CS.out.vEgo, self.roll)) + self.angle_offset_deg
@@ -264,11 +271,11 @@ class ExternalController:
     elif self.eac_dead_frames >= EAC_RECOVER_FRAMES:
       self.torque_active = True
     # fresh engage while EPAS is not ready yet, or with the wheel where an angle request could not start
-    elif not self.lat_active_last and (not epas_ready or abs(CS.out.steeringAngleDeg) >= self.angle_envelope(CS.out.vEgoRaw)):
+    elif not self.lat_active_last and not (epas_ready and self._angle_can_start(CS)):
       self.torque_active = True
     # hand back to angle once hands off and the wheel is settled near the commanded angle
     elif self.torque_active and self.torque_active_frames >= MIN_TORQUE_FRAMES and not self.hands_on and epas_ready:
-      in_envelope = abs(CS.out.steeringAngleDeg) < self.angle_envelope(CS.out.vEgoRaw)
+      in_envelope = self._angle_can_start(CS)
       # only once the wheel motion fits the EPAS rate budget
       thr_dps = float(np.interp(CS.out.vEgoRaw, EPAS_FW_RATE_BP, EPAS_FW_RATE_V)) * 100.0
       lo, hi = self.rate_budget.bounds(thr_dps, EPAS_FW_RATE_MARGIN)
