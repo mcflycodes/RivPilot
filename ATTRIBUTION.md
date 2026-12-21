@@ -27,7 +27,7 @@ they are fetched from.
 
 | Path | Source | Commit | License |
 |---|---|---|---|
-| `opendbc_repo` | [RivPilot `feat/sp1-creep-hold-opendbc`](https://github.com/mcflycodes/RivPilot/tree/feat/sp1-creep-hold-opendbc), built on [sunnypilot/opendbc `bce48b3348`](https://github.com/sunnypilot/opendbc/commit/bce48b33482ade404091adcf06f5e3d601769bb4) | `6671f831d62b91dd58bd496ff6bfefdc902c570d` | MIT (`LICENSE`) and sunnypilot custom license (`LICENSE.md`) |
+| `opendbc_repo` | [RivPilot `feat/sp1-stopped-lead-opendbc`](https://github.com/mcflycodes/RivPilot/tree/feat/sp1-stopped-lead-opendbc), built on [sunnypilot/opendbc `bce48b3348`](https://github.com/sunnypilot/opendbc/commit/bce48b33482ade404091adcf06f5e3d601769bb4) | `64c53ffa21d8e03e9d403c71046e846bb0144a52` | MIT (`LICENSE`) and sunnypilot custom license (`LICENSE.md`) |
 | `panda` | [sunnyhaibin/panda](https://github.com/sunnyhaibin/panda) | `bb6cef0d604324b515f60f48cf1aba281b3f4e9d` | MIT (`LICENSE`) and sunnypilot custom license (`LICENSE.md`) |
 | `msgq_repo` | [sunnypilot/msgq](https://github.com/sunnypilot/msgq) | `5ae2281f6f2af3b3540eacd37c3365db88638b8d` | MIT |
 | `rednose_repo` | [commaai/rednose](https://github.com/commaai/rednose) | `b0113ffe5e0cd161275c9216351c75ded5230cdc` | MIT |
