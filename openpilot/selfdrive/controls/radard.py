@@ -225,8 +225,15 @@ class RivianLeadHold:
       x = self.x + (self.speed - v_ego) * dt
       self.x, self.y = x + self.y * angle, self.y - x * angle
       nearby = [t for t in tracks.values() if abs(t.dRel - self.x) < 2.5 and abs(t.yRel - self.y) < 2.0]
-      candidates = (t for t in nearby if abs(t.vLead - self.speed) < 3.0)
+      candidates = [t for t in nearby if abs(t.vLead - self.speed) < 3.0]
       target = min(candidates, key=lambda t: abs(t.dRel - self.x) + abs(t.yRel - self.y), default=None)
+
+      # Two beams can report the same vehicle. Prefer the vision match only when both
+      # returns pass continuity and closely agree with each other.
+      if (target is not None and matched is not None and matched.short_range != target.short_range and matched in candidates
+          and abs(matched.dRel - target.dRel) < 1.0 and abs(matched.yRel - target.yRel) < 0.75
+          and abs(matched.vLead - target.vLead) < 1.0):
+        target = matched
 
       if nearby and target is None:
         # Conflicting velocity measurements are not a radar dropout.
@@ -234,6 +241,10 @@ class RivianLeadHold:
 
     # A different vision match must neither renew nor immediately displace a confirmed object.
     if matched is not None and (self.matches < 5 or matched is target):
+      # Out-of-path vision matches may drive the normal lead, but cannot arm or renew a hold.
+      if not near_path(position, matched.dRel, matched.yRel):
+        self.matches = 0
+        return lead
       self.matches = self.matches + 1 if matched is target else 1
       self.last_match = now
       target = matched
