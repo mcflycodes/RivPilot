@@ -91,9 +91,10 @@ class HarnessController:
     self.erc = ExternalController(CP)
     self.permission_lost = False
     self.cancel_frames = 0
-    # MADS only: steering stays off from the wheel passing the high angle limit until it is back and settled
+    # MADS only: the angle channel stays off from the wheel passing the high angle limit until it is back and
+    # settled. The torque channel steers meanwhile.
     self.turn_pause = TurnPause()
-    # read by the host: steering is wanted, the pause withholds it, and the driver is not steering either
+    # read by the host: steering is wanted, the angle channel rests, and neither the EPAS nor the driver is steering
     self.turn_pause_warn = False
 
     # set by the host: False while openpilot has a no-entry condition and would refuse to engage
@@ -135,12 +136,14 @@ class HarnessController:
       lateral_allowed = CS.out.cruiseState.enabled and not CS.out.brakePressed and not CC.cruiseControl.cancel
     panda_blocked = self.permission_lost or CC.cruiseControl.cancel or HS.grant.cancel
     lat_wanted = CC.latActive and CS.out.gearShifter == GearShifter.drive and not self.permission_lost and not HS.grant.cancel and lateral_allowed
-    # The high angle limit only applies with MADS (mads.lat_active). The pause holds it until the wheel has settled.
-    paused = self.turn_pause.update(CS.out, lat_wanted, self.erc.angle_envelope(CS.out.vEgoRaw)) if mads_available else self.turn_pause.reset()
+    # The high angle limit only applies with MADS (mads.lat_active), and on this harness to the angle channel
+    # alone: the pause holds that channel off until the wheel has settled, and torque steers meanwhile.
+    assisted = self.erc.torque_active and HS.toi_active
+    paused = self.turn_pause.update(CS.out, lat_wanted, self.erc.angle_envelope(CS.out.vEgoRaw), assisted) if mads_available else self.turn_pause.reset()
     self.turn_pause_warn = self.turn_pause.warn
-    lat_active = lat_wanted and mads.lat_active and not paused
-    # the first steering after a pause, whether it ran its course or the engagement ended in it
-    if lat_active and self.turn_pause.ramp:
+    lat_active = lat_wanted and (mads.lat_active or paused)
+    # the first angle steering after a pause, whether it ran its course or the engagement ended in it
+    if lat_active and not paused and self.turn_pause.ramp:
       self.turn_pause.ramp = False
       self.erc.start_reentry()
 
@@ -151,7 +154,7 @@ class HarnessController:
     self.erc.torque_probe_enabled = mads_available
     if HS.torque_tx_refused:
       self.erc.notify_torque_refused()
-    self.erc.update(HS, lat_active, actuators, now_nanos)
+    self.erc.update(HS, lat_active, actuators, now_nanos, paused)
     apply_torque = self.erc.torque_cmd
     # the EPAS is ignoring our torque and releasing the request has not brought it back: carstate reports it next frame
     HS.toi_dropout_warn = self.erc.toi_dropout_warn
@@ -160,7 +163,7 @@ class HarnessController:
     # torque is 0 and the torque request low unless the torque channel is in use, and during a release blip
     # the cluster's lane symbol also shows while steering without ACC
     can_sends.append(create_lka_steering(self.packer, frame, CS.acm_lka_hba_cmd, apply_torque, CC.enabled or lat_active, self.erc.toi_act_cmd,
-                                        mads._replace(lat_active=self.erc.toi_act_cmd, lka_icon_states=mads.lka_icon_states and not paused)))
+                                        mads._replace(lat_active=self.erc.toi_act_cmd, lka_icon_states=mads.lka_icon_states or (paused and lat_active))))
 
     # 0x110 angle stream and 0x100 status, sent continuously: the harness cuts the stock ACM's copies, so ours
     # replace them. EacEnabled and the Hwp status only go high while actively steering on angle; otherwise

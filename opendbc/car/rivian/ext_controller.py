@@ -204,10 +204,11 @@ class ExternalController:
     the request cannot be started anywhere else."""
     return max(abs(CS.out.steeringAngleDeg), abs(self.apply_angle_last)) < self.angle_envelope(CS.out.vEgoRaw)
 
-  def update(self, CS, lat_active: bool, actuators, now_nanos):
+  def update(self, CS, lat_active: bool, actuators, now_nanos, angle_paused: bool = False):
+    """angle_paused: the angle channel is resting (turn_pause.py), so steering, if any, is on the torque channel."""
     self._update_hands_on(CS)
     desired_angle = math.degrees(self.VM_cmd.get_steer_from_curvature(-float(actuators.curvature), CS.out.vEgo, self.roll)) + self.angle_offset_deg
-    self._update_torque_active(CS, lat_active, desired_angle, actuators)
+    self._update_torque_active(CS, lat_active, desired_angle, actuators, angle_paused)
     desired_lat_accel = float(actuators.curvature) * CS.out.vEgo ** 2
     now_us = now_nanos // 1000
     self.angle_credit_us = min(20000, self.angle_credit_us + max(0, now_us - self.angle_ts_us))
@@ -245,7 +246,7 @@ class ExternalController:
     torsion = self._update_torsion(CS.out.steeringTorque, 4.0, 9)
     self.hands_on = wheel_touch or torsion or CS.hands_on_level > 1
 
-  def _update_torque_active(self, CS, lat_active: bool, desired_angle: float, actuators):
+  def _update_torque_active(self, CS, lat_active: bool, desired_angle: float, actuators, angle_paused: bool = False):
     self.torque_active_frames = self.torque_active_frames + 1 if self.torque_active else 0
 
     # torque-only hardware: no angle channel to fall back on, torque is the only lateral channel
@@ -264,6 +265,9 @@ class ExternalController:
 
     if not lat_active:
       self.torque_active = False
+    # the angle channel is resting after the wheel passed the high angle limit: torque carries the turn
+    elif angle_paused:
+      self.torque_active = True
     # enter torque the moment the driver touches the wheel, which is when the EPAS drops angle control
     elif self.hands_on and CS.out.steeringPressed:
       self.torque_active = True
