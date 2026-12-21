@@ -20,6 +20,14 @@ def clamp(val, min_val, max_val):
   clamped_val = float(np.clip(val, min_val, max_val))
   return clamped_val, clamped_val != val
 
+def lateral_timing(brand: str, v_ego: float, delay: float, model_smoothing: float = 0.0,
+                   post_fof: bool = True) -> tuple[float, float]:
+  """Return compensated lookahead and filter time constant. Only post-FOF models filter curvature."""
+  tau = model_smoothing
+  if brand == "rivian" and post_fof:
+    tau = max(tau, float(np.interp(v_ego, [2.0, 8.0], [0.4, 0.0])))
+  return delay + tau, tau
+
 def smooth_value(val, prev_val, tau, dt=DT_MDL):
   alpha = 1 - np.exp(-dt/tau) if tau > 0 else 1
   return alpha * val + (1 - alpha) * prev_val
