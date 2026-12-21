@@ -54,6 +54,7 @@ class KalmanParams:
 
 class Track:
   def __init__(self, identifier: int, v_lead: float, kalman_params: KalmanParams):
+    self.short_range = False
     self.identifier = identifier
     self.cnt = 0
     self.aLeadTau = FirstOrderFilter(_LEAD_ACCEL_TAU, 0.45, DT_MDL)
@@ -102,7 +103,7 @@ class Track:
   def potential_low_speed_lead(self, v_ego: float):
     # stop for stuff in front of you and low speed, even without model confirmation
     # Radar points closer than 0.75, are almost always glitches on toyota radars
-    return abs(self.yRel) < 1.0 and (v_ego < V_EGO_STATIONARY) and (0.75 < self.dRel < 25)
+    return not self.short_range and abs(self.yRel) < 1.0 and (v_ego < V_EGO_STATIONARY) and (0.75 < self.dRel < 25)
 
   def __str__(self):
     ret = f"x: {self.dRel:4.1f}  y: {self.yRel:4.1f}  v: {self.vRel:4.1f}  a: {self.aLeadK:4.1f}"
@@ -191,12 +192,89 @@ def get_custom_yrel(CP: structs.CarParams, CP_SP: structs.CarParamsSP, lead_dict
   return lead_dict
 
 
+def near_path(position, d_rel: float, y_rel: float) -> bool:
+  # Project onto the model polyline in camera coordinates (right positive).
+  x, y = np.asarray(position.x), np.asarray(position.y)
+  if len(x) < 2 or len(x) != len(y) or x[-1] < max(3.0, d_rel + RADAR_TO_CAMERA):
+    return False
+  dx, dy = np.diff(x), np.diff(y)
+  rx, ry = d_rel + RADAR_TO_CAMERA - x[:-1], -y_rel - y[:-1]
+  u = np.clip((rx * dx + ry * dy) / np.maximum(dx**2 + dy**2, 1e-6), 0, 1)
+  return bool(np.min(np.hypot(rx - u * dx, ry - u * dy)) <= min(3.0, 1.2 + 0.06 * d_rel))
+
+
+class RivianLeadHold:
+  """Follow a confirmed lead across radar slot changes. Only vision matches renew the hold."""
+
+  def __init__(self):
+    self.matches = 0
+    self.x = self.y = self.speed = 0.0
+    self.last_update = self.last_match = self.last_radar = 0
+
+  def update(self, now: int, v_ego: float, yaw_rate: float, position, tracks: dict[int, Track],
+             matched: Track | None, lead: dict[str, Any]) -> dict[str, Any]:
+    dt = (now - self.last_update) * 1e-9
+    self.last_update = now
+    if not 0 < dt <= 0.5 or now - self.last_match > 3_000_000_000 or now - self.last_radar > 500_000_000:
+      self.matches = 0
+
+    target = None
+    if self.matches:
+      # First-order rotation into the new ego frame. Radar y and yaw are left positive.
+      angle = yaw_rate * dt
+      x = self.x + (self.speed - v_ego) * dt
+      self.x, self.y = x + self.y * angle, self.y - x * angle
+      nearby = [t for t in tracks.values() if abs(t.dRel - self.x) < 2.5 and abs(t.yRel - self.y) < 2.0]
+      candidates = (t for t in nearby if abs(t.vLead - self.speed) < 3.0)
+      target = min(candidates, key=lambda t: abs(t.dRel - self.x) + abs(t.yRel - self.y), default=None)
+
+      if nearby and target is None:
+        # Conflicting velocity measurements are not a radar dropout.
+        self.matches = 0
+
+    # A different vision match must neither renew nor immediately displace a confirmed object.
+    if matched is not None and (self.matches < 5 or matched is target):
+      self.matches = self.matches + 1 if matched is target else 1
+      self.last_match = now
+      target = matched
+    elif self.matches < 5:
+      self.matches = 0
+      return lead
+
+    if target is not None:
+      self.x, self.y, self.speed = target.dRel, target.yRel, target.vLead
+      self.last_radar = now
+    if matched is not None and matched is target:
+      return lead
+
+    if not (0 <= v_ego <= 20 and abs(self.speed) <= 5 and self.x >= 0.5):
+      if matched is None:
+        self.matches = 0
+      return lead
+    # A noisy path can move across the object. Recheck every frame without renewing the timer.
+    if not near_path(position, self.x, self.y):
+      return lead
+    # Never override a live vision lead. A nearer radar-only override also takes priority.
+    if lead['present'] and (lead['modelProb'] > .5 or self.x >= lead['dRel'] - 1.0):
+      return lead
+
+    # Never fuse another object's model acceleration into the held radar lead.
+    if target is not None:
+      held = target.get_RadarState()
+      held["radarTrackId"] = -2  # distinguish held leads in radarState logs
+      return held
+    # Brief radar dropout. Coast at constant speed without inheriting stale acceleration.
+    return {"dRel": self.x, "yRel": self.y, "vRel": self.speed - v_ego, "vLead": self.speed, "vLeadK": self.speed,
+            "aLeadK": 0.0, "aLeadTau": _LEAD_ACCEL_TAU, "present": True, "modelProb": 0.0, "radar": True, "radarTrackId": -2}
+
+
 class RadarD:
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParams, delay: float = 0.0):
     self.CP = CP
     self.CP_SP = CP_SP
 
     self.current_time = 0.0
+    self.hold = RivianLeadHold() if CP.brand == "rivian" else None
     self.tracks: dict[int, Track] = {}
     self.kalman_params = KalmanParams(DT_MDL)
     self.lead_prob_filters = [FirstOrderFilter(0.0, 0.2, DT_MDL) for _ in range(2)]
@@ -218,7 +296,7 @@ class RadarD:
       self.v_ego_hist.append(self.v_ego)
       self.last_v_ego_frame = sm.recv_frame['carState']
 
-    ar_pts = {pt.trackId: [pt.dRel, pt.yRel, pt.vRel] for pt in rr.points}
+    ar_pts = {pt.trackId: pt for pt in rr.points}
 
     # *** remove missing points from meta data ***
     for ids in list(self.tracks.keys()):
@@ -230,12 +308,15 @@ class RadarD:
       rpt = ar_pts[ids]
 
       # align v_ego by a fixed time to align it with the radar measurement
-      v_lead = rpt[2] + self.v_ego_hist[0]
+      v_lead = rpt.vRel + self.v_ego_hist[0]
 
       # create the track if it doesn't exist or it's a new track
       if ids not in self.tracks:
         self.tracks[ids] = Track(ids, v_lead, self.kalman_params)
-      self.tracks[ids].update(rpt[0], rpt[1], rpt[2], v_lead)
+      self.tracks[ids].update(rpt.dRel, rpt.yRel, rpt.vRel, v_lead)
+
+      if self.hold is not None:
+        self.tracks[ids].short_range = rpt.deprecated.measured
 
     # *** publish radarState ***
     self.radar_state_valid = sm.all_checks()
@@ -257,10 +338,23 @@ class RadarD:
         else:
           self.lead_prob_filters[i].update(lead_prob)
 
-      self.radar_state.leadOne = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[0], model_v_ego, self.lead_prob_filters[0].x,
-                                          self.CP, self.CP_SP, low_speed_override=True)
+      prob = self.lead_prob_filters[0].x
+      lead = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[0], model_v_ego, prob, self.CP, self.CP_SP)
+      if self.hold is not None:
+        errors = rr.errors
+        healthy = self.radar_state_valid and not (errors.canError or errors.radarFault or errors.wrongConfig or errors.radarUnavailableTemporary)
+        if healthy and self.CP.steerRatio > 0 and self.CP.wheelbase > 0 and math.isfinite(sm["carState"].steeringAngleDeg):
+          # The low-speed radar-only override has zero model probability and cannot confirm a lead.
+          matched = self.tracks[lead['radarTrackId']] if lead.get('radar') and lead['modelProb'] > .5 else None
+          yaw_rate = self.v_ego * math.tan(math.radians(sm['carState'].steeringAngleDeg) / self.CP.steerRatio) / self.CP.wheelbase
+          lead = self.hold.update(sm.logMonoTime['modelV2'], self.v_ego, yaw_rate, sm['modelV2'].position, self.tracks, matched, lead)
+        else:
+          self.hold.matches = 0
+      self.radar_state.leadOne = lead
       self.radar_state.leadTwo = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[1], model_v_ego, self.lead_prob_filters[1].x,
                                           self.CP, self.CP_SP, low_speed_override=False)
+    elif self.hold is not None:
+      self.hold.matches = 0
 
   def publish(self, pm: messaging.PubMaster):
     assert self.radar_state is not None
