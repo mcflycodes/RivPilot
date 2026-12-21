@@ -76,9 +76,8 @@ class RadarInterface(RadarInterfaceBase):
       # STATE: 1=New, 2=New_updated, 3=Updated, 4=Coasting, 7=New_coasting
       valid = msg['STATE'] in (1, 2, 3, 4, 7)
 
-      # Rivian's Short Range Radar (SSR) detects close stationary objects like guardrails, which cause phantom braking.
       # MODE: 1=SRR, 2=LRR, 3=SRR_and_LRR
-      valid = valid and msg['MODE'] in (2, 3)
+      valid = valid and msg['MODE'] in (1, 2, 3)
 
       if valid:
         if addr not in self.pts or msg['STATE'] in (1, 2, 7):
@@ -86,6 +85,9 @@ class RadarInterface(RadarInterfaceBase):
           self.pts[addr].trackId = self.track_id
           self.track_id += 1
 
+        # Rivian only: flag short-range clutter so radard excludes it from radar-only acquisition.
+        # Refresh on every update because a slot can switch beams without a new track ID.
+        self.pts[addr].deprecated.measured = msg['MODE'] == 1
         azimuth = math.radians(msg['AZIMUTH'])
         self.pts[addr].dRel = math.cos(azimuth) * msg['LONG_DIST']
         self.pts[addr].yRel = -math.sin(azimuth) * msg['LONG_DIST']
