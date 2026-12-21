@@ -308,8 +308,9 @@ class TestEngagementFeedback(OpenpilotTestCase):
     assert not self._state().lowSpeedAlert
 
   def test_turn_pause_alert_is_worded_for_the_truck(self):
-    from openpilot.selfdrive.selfdrived.events import EVENTS, ET, EventName
-    alert = EVENTS[EventName.belowSteerSpeed][ET.WARNING](self.card.CP, None, None, False, 0, None)
+    from openpilot.selfdrive.selfdrived.events import EVENTS, ET, EventName, below_steer_speed_alert
+    assert EVENTS[EventName.belowSteerSpeed] == {ET.WARNING: below_steer_speed_alert}
+    alert = below_steer_speed_alert(self.card.CP, car.CarState.new_message(), self.ext.sm, False, 0, None)
     assert alert.alert_text_1 == "Steering Paused"
     assert "Below" not in alert.alert_text_1 + alert.alert_text_2
 
