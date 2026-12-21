@@ -52,7 +52,6 @@ class TurnPause:
     angle channel may ask for at this speed. assisted: the EPAS is taking torque from openpilot. True while paused."""
     angle = abs(cs.steeringAngleDeg)
     self.free_frames = 0 if cs.steeringPressed else min(self.free_frames + 1, WARN_FREE_FRAMES)
-    self.unassisted_frames = 0 if assisted else min(self.unassisted_frames + 1, WARN_FREE_FRAMES)
 
     if not wanted:
       self._end()
@@ -68,6 +67,9 @@ class TurnPause:
       self.steady_frames = self.steady_frames + 1 if steady else 0
       if self.steady_frames >= RESUME_FRAMES:
         self._end()
+
+    # Torque gets its second from the start of the pause: it takes over from the angle channel there, from nothing.
+    self.unassisted_frames = min(self.unassisted_frames + 1, WARN_FREE_FRAMES) if self.paused and not assisted else 0
 
     # A driver steering through the turn knows who is steering, and with torque behind the pause openpilot still
     # is. When neither has been true for a moment the driver is told, once: the warning ends when the driver

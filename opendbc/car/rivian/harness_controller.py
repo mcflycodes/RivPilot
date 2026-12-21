@@ -141,7 +141,8 @@ class HarnessController:
     assisted = self.erc.torque_active and HS.toi_active
     paused = self.turn_pause.update(CS.out, lat_wanted, self.erc.angle_envelope(CS.out.vEgoRaw), assisted) if mads_available else self.turn_pause.reset()
     self.turn_pause_warn = self.turn_pause.warn
-    lat_active = lat_wanted and (mads.lat_active or paused)
+    # Stopped, nothing turns the wheel against the tyres: torque waits, and starts from nothing when the truck moves.
+    lat_active = lat_wanted and (mads.lat_active or paused) and not (paused and CS.out.standstill)
     # the first angle steering after a pause, whether it ran its course or the engagement ended in it
     if lat_active and not paused and self.turn_pause.ramp:
       self.turn_pause.ramp = False

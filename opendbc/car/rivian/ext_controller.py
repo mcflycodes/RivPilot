@@ -163,6 +163,7 @@ class ExternalController:
     self.torque_cmd = 0          # what actually goes on the wire (0 during a blip)
     # decoupled from torque_active so a blip does not flip angle or feature mode
     self.toi_angle_limit_counter = 0
+    self.toi_blip_frames = 0     # frames of the current high angle blip sent so far
     self.toi_act_cmd = False     # sent into ACM_lkaActToi, low for 2 frames during a blip
     self.rt_limiter = TorqueRtLimiter()  # keeps requests inside the panda's real-time check
     self.torque_refused = False  # the panda refused a torque frame: it has zeroed its torque memory
@@ -404,6 +405,7 @@ class ExternalController:
       self.torque_cmd = 0
       self.toi_act_cmd = False
       self.toi_angle_limit_counter = 0
+      self.toi_blip_frames = 0
       self.rt_limiter.reset()
       self.torque_refused = False
       self.torque_probe_frames = max(self.torque_probe_frames - 1, 0)
@@ -445,6 +447,14 @@ class ExternalController:
     self.toi_angle_limit_counter, toi_act = common_fault_avoidance(
       abs(CS.out.steeringAngleDeg) >= TOI_MAX_ANGLE_DEG, self.torque_active,
       self.toi_angle_limit_counter, TOI_MAX_ANGLE_FRAMES, TOI_BLIP_FRAMES)
+    # a blip that has started runs its full length, even if the wheel comes back inside the angle meanwhile
+    if not toi_act:
+      self.toi_blip_frames += 1
+    elif 0 < self.toi_blip_frames < TOI_BLIP_FRAMES:
+      self.toi_blip_frames += 1
+      toi_act = False
+    else:
+      self.toi_blip_frames = 0
     if self._toi_clear_release(CS, toi_act):
       toi_act = False
     self.toi_act_cmd = toi_act
