@@ -24,15 +24,15 @@ WRAPPER = Path(__file__).resolve().parent / "inbuild" / "isolated.py"
 RECEIPT = "isolation.json"
 NOT_CONFIRMED = 96  # isolated.py's exit status when it did not start the worker
 
-# What one replay may hold, chosen: (bytes, files). Measured on the development host from what earlier replays
-# left behind in the host's /dev/shm, which is all of what one holds at its end: about 12 MB in fewer than a
-# thousand files. /tmp holds named pipes and small logs; what a replay holds there at most is not measured.
-# Every replay prints what it held at its end to its log, beside these limits.
+# What one replay may hold, chosen: (bytes, files). Measured on the development host inside the sandbox, over
+# several hundred replays: /dev/shm under 3 MB in about 600 files at the end, and at most about 60 MB in about
+# 850 files when looked at four times a second; /tmp at most about 12 kB in under 40 files with recordings on
+# disk, about 11 MB when one is downloaded. Every replay prints both figures to its log, beside these limits.
 SHM_LIMIT = (512 << 20, 65536)
 TMP_LIMIT = (1 << 30, 65536)
 LIMITS = {"/dev/shm": SHM_LIMIT, "/tmp": TMP_LIMIT}
-# A replay is not counted when it ended with less than this share of a limit left: it may have been refused
-# memory without saying so.
+# A replay is not counted when it was seen with less than this share of a limit left, at its end or at any
+# look while it ran: it may have been refused memory without saying so.
 HEADROOM = 1 / 16
 # All replays running at once may be allowed this share of the host's memory together.
 SHARE_OF_MEMORY = 0.5
@@ -111,14 +111,14 @@ class Sandbox:
       return UNSUPPORTED + f"bwrap ended with status {code} before the sandbox was confirmed, see worker.log"
     if receipt.get("confirmed") is not True:
       return UNSUPPORTED + str(receipt.get("why", "the sandbox was not confirmed"))
-    status, used = receipt.get("worker_status"), receipt.get("used")
-    if not isinstance(status, int) or isinstance(status, bool) or not isinstance(used, dict):
+    status, used, most = receipt.get("worker_status"), receipt.get("used"), receipt.get("most")
+    if not isinstance(status, int) or isinstance(status, bool) or not isinstance(used, dict) or not isinstance(most, dict):
       return f"the isolated replay ended with status {code} before its worker's end was noted"
     for where, (size, inodes) in LIMITS.items():
-      held = used.get(where)
-      if not isinstance(held, dict) or not all(isinstance(held.get(k), int) for k in ("bytes", "inodes")):
-        return f"the isolated replay did not say what it held in {where}"
-      if held["bytes"] > size * (1 - HEADROOM) or held["inodes"] > inodes * (1 - HEADROOM):
-        return (f"the replay ran out of its own {where}, or nearly: {held['bytes']} bytes in {held['inodes']} files of "
-                + f"{size} and {inodes} allowed (worker status {status})")
+      for held in (used.get(where), most.get(where)):
+        if not isinstance(held, dict) or not all(isinstance(held.get(k), int) and not isinstance(held.get(k), bool) for k in ("bytes", "inodes")):
+          return f"the isolated replay did not say what it held in {where}"
+        if held["bytes"] > size * (1 - HEADROOM) or held["inodes"] > inodes * (1 - HEADROOM):
+          return (f"the replay ran out of its own {where}, or nearly: {held['bytes']} bytes in {held['inodes']} files of "
+                  + f"{size} and {inodes} allowed (worker status {status})")
     return None if status == 0 else f"worker exited with status {status}"

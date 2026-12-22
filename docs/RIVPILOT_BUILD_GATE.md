@@ -65,20 +65,26 @@ this very start that confirms.
 
 There is no other way to start a worker and no fallback to the host's shared memory. Where the sandbox cannot
 be made (no `bwrap`, user namespaces refused, a limit that cannot be set), no worker is started and every
-scenario is NOT RUN with `this host cannot isolate a replay, so none is run here: ...` and the reason. A replay
-that ends with less than a sixteenth of a limit left is NOT RUN as well, whatever its worker said: it may have
-been refused memory without saying so.
+scenario is NOT RUN with `this host cannot isolate a replay, so none is run here: ...` and the reason.
 
-| Limit | Chosen | Measured |
-|---|---|---|
-| `/dev/shm`, bytes | 512 MiB | about 12 MB held at the end of a replay, on the development host, from what replays left behind before they were isolated |
-| `/dev/shm`, files | 65,536 | fewer than a thousand, the same way |
-| `/tmp`, bytes | 1 GiB | not measured |
-| `/tmp`, files | 65,536 | not measured |
-| Replays at once | `--jobs`, and no more than fit in half the host's memory at these limits; one where the memory is not known | |
+The first process inside reads what the replay holds four times a second while it runs, and once more at its
+end. A replay seen with less than a sixteenth of a limit left, at its end or at any look, is NOT RUN as well,
+whatever its worker said: it may have been refused memory without saying so.
 
-The limits are ceilings, not reservations: memory is taken only for what a replay writes. Every replay prints
-what it held at its end to `worker.log`, beside the limits.
+| Limit | Chosen | Measured at the end | Measured at most |
+|---|---|---|---|
+| `/dev/shm`, bytes | 512 MiB | under 3 MB | about 60 MB (half of the replays: under 40 MB) |
+| `/dev/shm`, files | 65,536 | about 600 | about 850 |
+| `/tmp`, bytes | 1 GiB | none | about 12 kB with recordings on disk, about 11 MB when a recording is downloaded |
+| `/tmp`, files | 65,536 | none | under 40 |
+| Replays at once | `--jobs`, and no more than fit in half the host's memory at these limits; one where the memory is not known | | |
+
+Measured on the development host, inside the sandbox, over several hundred replays of two builds of this car
+and of a public recording. "At most" is the most seen at a look, four times a second: what a replay held for
+less than that between two looks is not in it. What a replay holds at its end is what it used to leave behind
+on the host; most of what it holds while it runs it frees itself. The limits are several times the most seen.
+They are ceilings, not reservations: memory is taken only for what a replay writes. Every replay prints both
+figures to `worker.log`, beside the limits.
 
 ### Fresh results
 
@@ -679,12 +685,13 @@ is private to the user, sits in the run's own directory and is removed when the 
 - **A host without the sandbox replays nothing.** Linux with `bwrap` and unprivileged user namespaces is
   needed. Some hosted runners and containers refuse user namespaces; macOS has no `bwrap`. There the gate
   reports every scenario NOT RUN and says why.
-- **What a replay holds is read at its end, not at its most.** A replay that was near a limit earlier and freed
-  it again is not noticed. The limits are many times what was measured. What a replay holds in `/tmp` has not
-  been measured yet.
+- **What a replay holds is looked at, not metered.** It is read four times a second and at its end. A replay
+  that came near a limit and freed it again between two looks is not noticed, unless the build itself failed on
+  being refused. The limits are several times the most seen on one car's recordings on one host.
 - **The sandbox is not a security boundary.** It keeps a replay's shared memory and processes to itself. The
-  worker still reads and writes the host's files as the user, apart from `/dev/shm` and `/tmp`: a build's
-  replay still leaves small directories under the home directory, for one.
+  worker still reads and writes the host's files as the user, apart from `/dev/shm` and `/tmp`. A build keeps a
+  few empty directories under the home directory while it replays and removes them at its end: a replay that is
+  killed, by the timeout or with the gate, leaves those behind.
 - **The model is not run.** Model outputs come from the recording, so a change to the model, to the code that
   feeds it or to how its outputs are post-processed is not tested. The report warns when the candidate touches
   that code. Running the model on recorded video is a later phase.
@@ -807,8 +814,9 @@ The sandbox is tested twice. On disk only: how it is asked for, what counts as a
 is started when `bwrap` is missing, fails, or isolates nothing. And with the real sandbox and the stand-in
 worker, which writes only where a sandbox gave it a place of its own: a replay sees empty places with the
 limits asked for and no process but its own, concurrent ones do not see each other, nothing reaches the host's
-`/dev/shm` or `/tmp`, and a process that left the worker's session is gone after a normal end, a crash, a
-timeout, a full place, an interrupt, a termination and a kill of the gate itself. These are skipped on a host
+`/dev/shm` or `/tmp`, a replay that filled a place or held nearly all of it for a while is NOT RUN, and a
+process that left the worker's session is gone after a normal end, a crash, a timeout, an interrupt, a
+termination and a kill of the gate itself. These are skipped on a host
 that cannot make the sandbox.
 
 One test replays a real, public recording of a stock truck with both builds set to this tree. It needs a

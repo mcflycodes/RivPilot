@@ -87,6 +87,10 @@ if iso:
       with open("/dev/shm/big", "wb") as f:
         for _ in range(4096):
           f.write(b"x" * 65536)
+    if "peak" in iso:  # nearly all of it held for a while, and nothing of it at the end
+      Path("/dev/shm/held").write_bytes(b"x" * (1000 << 10))
+      time.sleep(1.0)
+      os.unlink("/dev/shm/held")
     if "fill-files" in iso:
       for i in range(100000):
         open(f"/dev/shm/f{i}", "w").close()
@@ -6115,18 +6119,22 @@ class TestTheSandboxOnDisk(RunnerCase):
     many = {**used, "/tmp": {"bytes": 0, "inodes": isolation.TMP_LIMIT[1]}}
     self.assertIn("before the sandbox was confirmed", str(sandbox.failure(own, 1)))  # no receipt at all
     (own / "isolation.token").write_text("t")
+    ok = {"token": "t", "confirmed": True, "worker_status": 0, "used": used, "most": used}
     for receipt, expected in (
-      ({"token": "t", "confirmed": True, "worker_status": 0, "used": used}, None),
-      ({"token": "t", "confirmed": True, "worker_status": 3, "used": used}, "worker exited with status 3"),
-      ({"token": "t", "confirmed": True, "worker_status": -9, "used": used}, "worker exited with status -9"),
-      ({"token": "other", "confirmed": True, "worker_status": 0, "used": used}, "before the sandbox was confirmed"),
+      (ok, None),
+      ({**ok, "worker_status": 3}, "worker exited with status 3"),
+      ({**ok, "worker_status": -9}, "worker exited with status -9"),
+      ({**ok, "token": "other"}, "before the sandbox was confirmed"),
       ({"token": "t", "confirmed": False, "why": "/dev/shm is the host's"}, "cannot isolate a replay, so none is run here: /dev/shm is the host's"),
-      ({"token": "t", "confirmed": "yes", "worker_status": 0, "used": used}, "cannot isolate a replay"),
+      ({**ok, "confirmed": "yes"}, "cannot isolate a replay"),
       ({"token": "t", "confirmed": True}, "before its worker's end was noted"),
-      ({"token": "t", "confirmed": True, "worker_status": True, "used": used}, "before its worker's end was noted"),
-      ({"token": "t", "confirmed": True, "worker_status": 0, "used": {"/dev/shm": used["/dev/shm"]}}, "did not say what it held in /tmp"),
-      ({"token": "t", "confirmed": True, "worker_status": 0, "used": full}, "ran out of its own /dev/shm"),
-      ({"token": "t", "confirmed": True, "worker_status": 0, "used": many}, "ran out of its own /tmp"),
+      ({**ok, "worker_status": True}, "before its worker's end was noted"),
+      ({k: v for k, v in ok.items() if k != "most"}, "before its worker's end was noted"),
+      ({**ok, "used": {"/dev/shm": used["/dev/shm"]}}, "did not say what it held in /tmp"),
+      ({**ok, "most": {"/dev/shm": used["/dev/shm"]}}, "did not say what it held in /tmp"),
+      ({**ok, "used": full, "most": full}, "ran out of its own /dev/shm"),
+      ({**ok, "most": full}, "ran out of its own /dev/shm"),  # held while it ran, freed by its end
+      ({**ok, "most": many}, "ran out of its own /tmp"),
       ([], "before the sandbox was confirmed"),
     ):
       with self.subTest(receipt=receipt):
@@ -6231,7 +6239,7 @@ class TestEachReplayInItsOwnSandbox(RunnerCase):
     self.assert_nothing_left_running(4)
     log = (self.work("baseline") / "worker.log").read_text()
     size, files = isolation.SHM_LIMIT
-    self.assertRegex(log, rf"isolation: /dev/shm held \d+ bytes in \d+ files at the end, of {size} and {files} allowed")
+    self.assertRegex(log, rf"isolation: /dev/shm held \d+ bytes in \d+ files at the end and at most \d+ in \d+ when looked at, of {size} and {files} allowed")
 
   def test_a_worker_that_crashes(self):
     code, data = self.isolated_gate("mark,beat,crash", ids=("one",))
@@ -6262,6 +6270,14 @@ class TestEachReplayInItsOwnSandbox(RunnerCase):
     self.assertIn("ran out of its own /dev/shm, or nearly", data["results"][0]["error"])
     self.assertIn("refused", (self.work("baseline") / "worker.log").read_text())
     self.assertEqual(self.seen()[0]["shm_limit"], [1 << 20, 64])
+
+  def test_a_replay_that_held_nearly_all_of_it_for_a_while_is_not_run(self):
+    with self.small():
+      code, data = self.isolated_gate("peak", ids=("one",))
+    self.assertEqual((code, data["counts"]["not_run"]), (2, 1))
+    self.assertIn("ran out of its own /dev/shm, or nearly", data["results"][0]["error"])
+    # it had freed it all again by its end
+    self.assertRegex((self.work("baseline") / "worker.log").read_text(), r"/dev/shm held 0 bytes in \d+ files at the end and at most 10\d+ in")
 
   def test_a_replay_that_runs_out_of_files_is_not_run(self):
     with self.small():

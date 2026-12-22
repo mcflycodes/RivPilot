@@ -19,6 +19,7 @@ import sys
 MS_NOSUID, MS_NODEV, MS_REMOUNT = 2, 4, 32
 PR_SET_NO_NEW_PRIVS, PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL = 38, 47, 4
 NOT_CONFIRMED = 96  # exit status when the sandbox is not what was asked for: the worker was not started
+LOOK_EVERY_S = 0.25  # how often what the replay holds is read while it runs
 
 
 class NotIsolated(Exception):
@@ -132,11 +133,24 @@ def main(argv):
     return NOT_CONFIRMED
   write_receipt(spec, confirmed=True)
   # every process started from here on is of this sandbox, and ends with it
-  status = subprocess.call(argv[3:])
-  used = {where: usage(where) for where in sorted(spec["limits"])}
-  print("isolation: " + "; ".join(f"{where} held {used[where]['bytes']} bytes in {used[where]['inodes']} files at the end, of {limit[0]} and {limit[1]} allowed"
+  worker = subprocess.Popen(argv[3:])
+  most = {where: {"bytes": 0, "inodes": 0} for where in spec["limits"]}
+  while True:
+    # what it holds now, and the most seen of it: a replay frees most of what it held before it ends
+    used = {where: usage(where) for where in sorted(spec["limits"])}
+    for where, held in used.items():
+      most[where] = {k: max(most[where][k], held[k]) for k in held}
+    status = worker.poll()
+    if status is not None:
+      break
+    try:
+      worker.wait(LOOK_EVERY_S)
+    except subprocess.TimeoutExpired:
+      pass
+  print("isolation: " + "; ".join(f"{where} held {used[where]['bytes']} bytes in {used[where]['inodes']} files at the end and at most "
+                                  + f"{most[where]['bytes']} in {most[where]['inodes']} when looked at, of {limit[0]} and {limit[1]} allowed"
                                   for where, limit in sorted(spec["limits"].items())), flush=True)
-  write_receipt(spec, confirmed=True, worker_status=status, used=used)
+  write_receipt(spec, confirmed=True, worker_status=status, used=used, most=most)
   return status if 0 <= status < 256 else 128 - status
 
 
