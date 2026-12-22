@@ -50,6 +50,8 @@ TOLERANCES = {
   "plan_accel_diff_p95abs": 0.3,
   "angle_channel_mismatch_share": 0.01,
   "torque_channel_mismatch_share": 0.01,
+  "angle_channel_unwanted_mismatch_s": 0.05,   # s, as for the other durations
+  "torque_channel_unwanted_mismatch_s": 0.05,
   "accel_channel_mismatch_share": 0.01,
   "lat_active_mismatch_share": 0.01,
   "long_active_mismatch_share": 0.01,
@@ -104,7 +106,7 @@ TOLERANCES = {
   "angle_offset_average_deg_end": 0.2,
   "curvature_abs_peak": 0.002,
 }
-PAIRED = {name for name in TOLERANCES if "_diff_" in name or name.endswith("_mismatch_share")}
+PAIRED = {name for name in TOLERANCES if "_diff_" in name or name.endswith(("_mismatch_share", "_mismatch_s"))}
 # a control scenario is one where nothing should change at all
 CONTROL_SCALE = 0.25
 
@@ -146,12 +148,17 @@ NEEDS_CHANNEL = {"angle_cmd_rate_peak": "angle", "angle_cmd_reversals": "angle"}
 # other measures the replay, not the build.
 # Each comparison names what the recording has to hold for it to apply: a channel that was in force, or None for
 # one that always applies. One that applies and has no frames to rest on makes the scenario INVALID.
+# Whether something is in force at all is a comparison of its own (EITHER_SIDE). It applies as soon as the
+# recording or the replay has it: a replay that puts a request in force where the recording had none differs
+# from it there, and that is not excused by the recording having nothing to compare the request itself with.
 FIDELITY = {
   "lat_active_mismatch_share": "steering wanted",
   "lead_mismatch_share": None,
   "plan_accel_diff_p95abs": None,
-  "angle_channel_mismatch_share": "steering",
-  "torque_channel_mismatch_share": "steering",
+  "angle_channel_mismatch_share": "steering wanted",
+  "torque_channel_mismatch_share": "steering wanted",
+  "angle_channel_unwanted_mismatch_s": "time without steering wanted",
+  "torque_channel_unwanted_mismatch_s": "time without steering wanted",
   "wire_angle_diff_p95abs": "angle",
   "wire_torque_diff_p95abs": "torque",
   "wire_torque_sign_mismatch_share": "torque with a sign",
@@ -169,6 +176,9 @@ FIDELITY = {
   "accel_request_departure_diff_median": "accel after the stop",
   "accel_request_departure_diff_p95abs": "accel after the stop",
 }
+EITHER_SIDE = {"lat_active_mismatch_share", "angle_channel_mismatch_share", "torque_channel_mismatch_share", "angle_channel_unwanted_mismatch_s",
+               "torque_channel_unwanted_mismatch_s", "long_active_mismatch_share", "accel_channel_mismatch_share",
+               "long_active_departure_mismatch_share", "accel_channel_departure_mismatch_share"}
 DECLARATION_KEYS = {"scenario", "kind", "metric", "reason"}
 
 
@@ -255,7 +265,9 @@ def check_fidelity(sig: Signals, scenario: Mapping, tolerances: Mapping) -> tupl
   rows, off, unjudged = {}, [], []
   for name, needs in FIDELITY.items():
     value = values.get(name)
-    if needs is not None and not basis[needs]:
+    if name in EITHER_SIDE and not frames.get(name):
+      status = f"not applicable (neither the recording nor its replay has {needs})"
+    elif name not in EITHER_SIDE and needs is not None and not basis[needs]:
       status = f"not applicable (the recording has no {needs})"
     elif value is None or not finite(value) or not frames.get(name):
       status = "not judged"

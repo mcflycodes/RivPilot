@@ -30,6 +30,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+from typing import cast
 
 KINDS = ("red_light", "stop_sign", "stopped_lead", "sharp_turn", "crawl", "lane_keep", "green_light", "control")
 SCENARIO_KEYS = {"id", "kind", "segments", "window", "params", "recorded_commit", "fingerprint", "takeover_t", "rest_t", "stop_gap_m", "distance_at_takeover_m",
@@ -137,6 +138,14 @@ def validate(manifest: dict, base: Path) -> dict:
     for key in NUMBER_KEYS:
       if key in scenario and not number(scenario[key]):
         raise ManifestError(f"{name}: {key} must be a finite number")
+    # A moment outside the window is no moment of this scenario: it would stand for "none" and switch off what
+    # the recording itself shows. And the driver takes over braking for a stop before the truck is at rest.
+    t0, t1 = cast(list[float], window)
+    moments = {key: cast(float, scenario[key]) for key in ("takeover_t", "rest_t") if key in scenario}
+    if any(not t0 <= moment <= t1 for moment in moments.values()):
+      raise ManifestError(f"{name}: {' and '.join(moments)} must lie inside the window")
+    if len(moments) == 2 and moments["takeover_t"] > moments["rest_t"]:
+      raise ManifestError(f"{name}: takeover_t must not be after rest_t")
     if "fingerprint" in scenario and (not isinstance(scenario["fingerprint"], str) or not scenario["fingerprint"]):
       raise ManifestError(f"{name}: fingerprint must be a platform name")
     check_tolerances(name, scenario.get("tolerances", {}))

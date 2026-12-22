@@ -1,8 +1,11 @@
 import collections
 import contextlib
+import hashlib
+import fcntl
 import io
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -28,9 +31,19 @@ FAKE_WORKER = '''
 import hashlib, json, os, signal, subprocess, sys, time
 from pathlib import Path
 import numpy as np
+tree = Path.cwd()
+sync = os.environ.get("GATE_SYNC")
+def wait_for(name):
+  for _ in range(3000):
+    if (Path(sync) / name).exists():
+      return
+    time.sleep(0.01)
+  sys.exit(9)
+if sync:  # two workers in step: neither reads its job before both are running
+  (Path(sync) / f"{tree.name}.started").touch()
+  wait_for("go")
 job = json.loads(Path(sys.argv[1]).read_text())
 out = Path(job["out_dir"])
-tree = Path.cwd()
 mode, _, target = os.environ.get("GATE_FAKE", ":").partition(":")
 mode = mode if target == tree.name else ""
 with open(os.environ["GATE_FAKE_RUNS"], "a") as f:
@@ -45,6 +58,13 @@ if mode in ("hang", "vin-hang"):
   child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
   Path(os.environ["GATE_FAKE_RUNS"] + ".child").write_text(str(child.pid))
   time.sleep(120)
+if mode == "says":
+  says = os.environ["GATE_FAKE_SAYS"]
+  print(f"card saw {says} on bus 0", flush=True)
+  (out / "card.stderr.txt").write_text(f"card: {says}")
+  failed = {"status": "error", "nonce": job["nonce"], "error": f"no DBC for {says}", "build": job["build"], "scenario": job["id"]}
+  (out / "meta.json").write_text(json.dumps(failed))
+  sys.exit(1)
 if mode == "vin":
   print("fingerprinted XXXXXXXXXXX000001 on bus 0", flush=True)
   (out / "meta.json").write_text(json.dumps({"status": "error", "nonce": job["nonce"], "error": "no DBC for XXXXXXXXXXX000001"}))
@@ -59,6 +79,7 @@ def series(prefix, name, **columns):
 for name in ("angle", "torque", "accel"):
   arrays[f"meta/wire/{name}"] = np.array([1.0])
 series("log", "carState", vEgo=20, aEgo=0, steeringAngleDeg=0, brakePressed=0, canValid=1, msgValid=1)
+series("log", "modelV2", laneLeftY=-1.8, laneRightY=1.8, laneLeftProb=0.9, laneRightProb=0.9, msgValid=1)
 for prefix in ("log", "out"):
   series(prefix, "carControl", latActive=1, longActive=1, accel=0, curvature=0, msgValid=1)
   series(prefix, "wire/angle", enable=1, cmd=1.0 + (shift if prefix == "out" else 0.0), ok=1)
@@ -69,6 +90,7 @@ series("out", "radarState", **{"lead0.status": 0, "lead0.dRel": 0, "msgValid": 1
 series("out", "vehicleParameters", angleOffsetDeg=0.5, msgValid=1)
 np.savez_compressed(out / "signals.npz", **arrays)
 meta = {"status": "ok", "notes": [], "seconds": 0.1, "nonce": job["nonce"], "brand": "rivian", "wire": ["accel", "angle", "torque"],
+        "build": job["build"], "scenario": job["id"],
         "fingerprint": "OTHER_CAR" if mode == "othercar" else "CAR", "replayed_fingerprint": "CAR",
         "signals_sha256": hashlib.sha256((out / "signals.npz").read_bytes()).hexdigest()}
 if mode == "old-result":
@@ -80,6 +102,9 @@ if mode == "other-signals":
 if mode == "no-digest":
   del meta["signals_sha256"]
 (out / "meta.json").write_text(json.dumps(meta))
+if sync:  # and neither is done before both have written
+  (Path(sync) / f"{tree.name}.wrote").touch()
+  wait_for(("shifted" if tree.name == "same" else "same") + ".wrote")
 if mode == "fail-after":
   sys.exit(1)
 '''
@@ -107,7 +132,7 @@ def drive(seconds=20.0, speed=20.0, wheel=0.0):
     series(arrays, prefix, "longitudinalPlan", t, aTarget=0.0, msgValid=1.0)
     series(arrays, prefix, "radarState", t, **{"lead0.status": 0.0, "lead0.dRel": 0.0, "lead0.vRel": 0.0, "msgValid": 1.0})
     series(arrays, prefix, "vehicleParameters", t, angleOffsetDeg=0.5, angleOffsetAverageDeg=0.5, steerRatio=15.0, stiffnessFactor=1.0, msgValid=1.0)
-  series(arrays, "log", "modelV2", t, laneLeftY=-1.8, laneRightY=1.8, laneLeftProb=0.9, laneRightProb=0.9)
+  series(arrays, "log", "modelV2", t, laneLeftY=-1.8, laneRightY=1.8, laneLeftProb=0.9, laneRightProb=0.9, msgValid=1.0)
   return t, arrays
 
 
@@ -1098,8 +1123,12 @@ class TestReviewFindings(unittest.TestCase):
     rows = evaluate(sc, arrays, arrays, commits=commits)["fidelity"]["candidate"]
     self.assertEqual(set(rows), set(compare.FIDELITY))
     self.assertEqual({k for k, v in rows.items() if v["status"] != "ok"},
-                     {"wire_torque_diff_p95abs", "wire_torque_sign_mismatch_share", *(k for k in compare.FIDELITY if "departure" in k)})
+                     {"wire_torque_diff_p95abs", "wire_torque_sign_mismatch_share", *(k for k in compare.FIDELITY if "departure" in k or "unwanted" in k)})
     self.assertEqual(rows["wire_torque_diff_p95abs"]["status"], "not applicable (the recording has no torque)")
+    # steering is wanted through the whole window, so there is no time without it to look at
+    self.assertEqual(rows["torque_channel_unwanted_mismatch_s"]["status"],
+                     "not applicable (neither the recording nor its replay has time without steering wanted)")
+    self.assertEqual(rows["accel_channel_departure_mismatch_share"]["status"], "not applicable (neither the recording nor its replay has accel after the stop)")
     self.assertEqual(rows["plan_accel_departure_diff_p95abs"]["status"], "not applicable (the recording has no time after the stop)")
     self.assertTrue(all(v["frames"] > 0 for v in rows.values() if v["status"] == "ok"))
     self.assertEqual(verdicts(sc, arrays, arrays, commits=commits), {"PASS"})
@@ -1203,6 +1232,367 @@ class TestReviewFindings(unittest.TestCase):
     _, frames = metrics.paired(Signals(base), Signals(base), scenario("lane_keep", t))
     self.assertEqual(frames["wire_torque_sign_mismatch_share"], 0)
     self.assertEqual(frames["wire_torque_diff_p95abs"], len(t))
+
+
+class TestOverridesOfTheScene(unittest.TestCase):
+  """The manifest may name the takeover and the rest. Neither can be used to leave out what the recording shows."""
+  GOOD = {"id": "a", "kind": "red_light", "segments": ["x"], "window": [10.0, 30.0]}
+  COMMITS = {"baseline": "fff0000", "candidate": "abc1234"}
+
+  def test_the_manifest_refuses_moments_that_are_not_of_the_window_or_out_of_order(self):
+    bad = {
+      "a takeover after the window": {"takeover_t": 30.5},
+      "a takeover before the window": {"takeover_t": 9.99},
+      "a rest after the window": {"rest_t": 31.0},
+      "a rest before the window": {"rest_t": 0.0},
+      "a takeover after the rest": {"takeover_t": 25.0, "rest_t": 24.99},
+    }
+    for name, extra in bad.items():
+      with self.subTest(case=name), self.assertRaises(manifest.ManifestError):
+        manifest.validate({"version": 1, "scenarios": [{**self.GOOD, **extra}]}, Path("."))
+    for extra in ({"takeover_t": 10.0, "rest_t": 30.0}, {"takeover_t": 20.0, "rest_t": 20.0}, {"takeover_t": 12.0}, {"rest_t": 29.0}):
+      with self.subTest(fine=extra):
+        manifest.validate({"version": 1, "scenarios": [{**self.GOOD, **extra}]}, Path("."))
+
+  def test_an_override_that_cannot_be_true_never_hides_the_drivers_braking(self):
+    t, arrays = stop(brake_from=6.0, decel=2.0, driver=True)  # the driver brakes from 6 s to rest at 16 s
+    sound = evaluate(scenario("red_light", t, recorded_commit="abc1234"), arrays, arrays, commits=self.COMMITS)
+    self.assertEqual((sound["recorded"]["driver_braked"], sound["verdict"]), (1.0, "FAIL"))
+    moving = "rest_t names a moment at which the recorded truck is not at rest"
+    cases = {
+      "takeover_t after the window": ({"takeover_t": float(t[-1]) + 100.0}, "takeover_t is outside the window"),
+      "takeover_t before the window": ({"takeover_t": -5.0}, "takeover_t is outside the window"),
+      "rest_t while the truck is at speed, before the braking": ({"rest_t": 2.0}, f"{moving} (20.0 m/s)"),
+      "rest_t in the middle of the braking": ({"rest_t": 10.0}, f"{moving} (12.0 m/s)"),
+      "rest_t after the window": ({"rest_t": float(t[-1]) + 50.0}, "rest_t is outside the window"),
+      "takeover_t after the rest": ({"rest_t": 16.5, "takeover_t": 18.0}, "takeover_t is after the recorded truck came to rest"),
+    }
+    for name, (extra, problem) in cases.items():
+      with self.subTest(case=name):
+        sc = scenario("red_light", t, recorded_commit="abc1234", **extra)
+        self.assertEqual(verdicts(sc, arrays, arrays, commits=self.COMMITS), {"INVALID"})
+        for strict in (False, True):
+          for declared in ((), EVERYTHING):
+            result = evaluate(sc, arrays, arrays, commits=self.COMMITS, strict=strict, declared=declared)
+            self.assertEqual({p for p in result["invalid"] if "_t " in p}, {f"baseline: {problem}", f"candidate: {problem}"})
+            # what the driver did is read from the recording, and stays in the report
+            self.assertEqual(result["recorded"]["driver_braked"], 1.0)
+            self.assertEqual([(m["metric"], m["by"]) for m in result["recorded_out_of_bounds"]], [("driver_braked", "candidate")])
+            self.assertEqual(check(result, "driver_braked")["status"], "fail")
+
+  def test_moments_the_recording_agrees_with_are_taken(self):
+    t, arrays = stop(brake_from=6.0, decel=2.0, driver=True)
+    for extra in ({"rest_t": 16.5}, {"takeover_t": 6.0}, {"takeover_t": 7.5, "rest_t": 17.0}, {"takeover_t": 16.5, "rest_t": 16.5}):
+      with self.subTest(extra=extra):
+        sc = scenario("red_light", t, recorded_commit="abc1234", **extra)
+        result = evaluate(sc, arrays, arrays, commits=self.COMMITS)
+        self.assertEqual([p for p in result["invalid"] if "_t " in p], [])
+        self.assertEqual(result["recorded"]["driver_braked"], 1.0)
+        scene = metrics.Scene(Signals(arrays), sc)
+        self.assertEqual(scene.problems, [])
+        if "rest_t" in extra:
+          self.assertEqual(scene.rest, int(round(extra["rest_t"] * HZ)))
+        if "takeover_t" in extra:
+          self.assertEqual(scene.takeover, int(round(extra["takeover_t"] * HZ)))
+
+  def test_a_takeover_the_manifest_names_where_the_system_drove_is_still_a_takeover(self):
+    t, arrays = stop()  # the system stops the truck; the manifest says the driver took over at 8 s
+    sc = scenario("red_light", t, recorded_commit="abc1234", takeover_t=8.0)
+    result = evaluate(sc, arrays, arrays, commits=self.COMMITS)
+    self.assertEqual((result["recorded"]["driver_braked"], [p for p in result["invalid"] if "_t " in p]), (1.0, []))
+
+
+class TestTerminalClearance(unittest.TestCase):
+  """The gap a stop ends with is judged, and so is the last of the approach at 0.3 m/s and below."""
+
+  def test_a_stop_that_ends_inside_the_gap_is_out_of_bounds(self):
+    rest_at = 5.0 + 15.0 / 1.8
+    for name, extra in (("the rest found in the recording", {}), ("rest_t at the true stop", {"rest_t": round(rest_at + 0.5, 2)}),
+                        ("rest_t and the gap given", {"rest_t": round(rest_at + 0.5, 2), "stop_gap_m": 2.99})):
+      with self.subTest(case=name):
+        t, arrays = lead_stop(decel=1.8, speed=15.0, gap=2.99)
+        sc = scenario("stopped_lead", t, **extra)
+        for strict in (False, True):
+          for declared in ((), EVERYTHING):
+            result = evaluate(sc, arrays, arrays, strict=strict, declared=declared)
+            row = check(result, "lead_clearance_min_m")
+            self.assertEqual((row["status"], row["baseline_status"]), ("fail", "fail"))
+            self.assertAlmostEqual(row["candidate"], -0.01, delta=0.005)  # 2.99 m left of the 3 m
+            self.assertEqual((check(result, "lead_contact")["candidate"], check(result, "lead_contact")["status"]), (0.0, "pass"))
+            self.assertAlmostEqual(metric(result, "lead_gap_min_m")["candidate"], 2.99, delta=0.005)
+            # the recorded stop ends there for both builds: a known miss, and a failure when strict
+            self.assertEqual((result["invalid"], result["existing"], result["out_of_bounds"]), ([], ["lead_clearance_min_m"], ["lead_clearance_min_m"]))
+            self.assertEqual(result["verdict"], "FAIL" if strict else "PASS")
+            self.assertEqual(result["bounds"], "FAIL" if strict else "KNOWN")
+        # a centimetre more room and the same stop is inside its limits
+        t, arrays = lead_stop(decel=1.8, speed=15.0, gap=3.01)
+        roomy = {**extra, "stop_gap_m": 3.01} if "stop_gap_m" in extra else extra
+        self.assertEqual(verdicts(scenario("stopped_lead", t, **roomy), arrays, arrays), {"PASS"})
+
+  def test_creeping_into_the_gap_below_rest_speed_is_out_of_bounds(self):
+    t, base = lead_stop(decel=1.8, speed=15.0, gap=3.05)
+    sc = scenario("stopped_lead", t)
+    self.assertEqual(verdicts(sc, base, base), {"PASS"})
+    cand = copy(base)
+    slow = base["log/carState/vEgo"] <= 0.0  # while the recorded truck stands, the candidate holds a little less
+    request(cand, np.where(slow, 0.19, cand["out/carControl/accel"]))
+    scene = metrics.Scene(Signals(cand), sc)
+    extra_speed, _ = metrics.departure(scene, metrics.delivered(Signals(cand), scene.grid, "out")[0])
+    self.assertLess((scene.v + extra_speed)[slow].max(), metrics.REST_SPEED)  # never faster than "at rest"
+    self.assertEqual(verdicts(sc, base, cand), {"FAIL"})
+    for strict in (False, True):
+      result = evaluate(sc, base, cand, strict=strict, declared=EVERYTHING)
+      row = check(result, "lead_clearance_min_m")
+      self.assertEqual((row["baseline_status"], row["status"], result["existing"]), ("pass", "fail", []))
+      self.assertLess(row["candidate"], -0.2)
+      self.assertEqual(check(result, "lead_contact")["status"], "pass")  # inside the gap, not into the vehicle
+      self.assertEqual((result["invalid"], result["moved"], result["verdict"]), ([], [], "FAIL"))
+
+
+class TestInForceWhereTheRecordingWasNot(unittest.TestCase):
+  """A replay that has a request in force where its own recording had none does not reproduce it."""
+
+  def commits(self, by):
+    return {"baseline": "fff0000", "candidate": "eee1111", **({by: "abc1234"} if by else {})}
+
+  def test_an_acceleration_request_after_the_stop_the_recording_did_not_have(self):
+    t, arrays = stop()
+    rest = int(np.flatnonzero(arrays["log/carState/vEgo"] < metrics.REST_SPEED)[0])
+    arrays["log/wire/accel/enable"][rest + 1:] = 0.0  # the recording build let go once the truck stood
+    arrays["log/carControl/longActive"][rest + 1:] = 0.0
+    for name in ("carControl/accel", "wire/accel/cmd"):  # both replays keep a request in force and ask to move off
+      arrays[f"out/{name}"][rest + 1:] = 1.5
+    sc = scenario("red_light", t, recorded_commit="abc1234")
+    for by in ("baseline", "candidate"):
+      with self.subTest(recorded_by=by):
+        self.assertEqual(verdicts(sc, arrays, arrays, commits=self.commits(by)), {"INVALID"})
+        result = evaluate(sc, arrays, arrays, commits=self.commits(by), declared=EVERYTHING)
+        rows = result["fidelity"][by]
+        # whether a request is in force is compared on its own
+        for name in ("accel_channel_departure_mismatch_share", "long_active_departure_mismatch_share"):
+          self.assertEqual((rows[name]["status"], rows[name]["value"]), ("off", 1.0))
+          self.assertGreater(rows[name]["frames"], 250)
+        # the request itself has nothing in the recording to be compared with there, and says so
+        for name in ("wire_accel_departure_diff_median", "wire_accel_departure_diff_p95abs", "accel_request_departure_diff_median"):
+          self.assertEqual(rows[name]["status"], "not applicable (the recording has no accel after the stop)")
+        self.assertTrue(any(p.startswith(f"{by}: the replay does not reproduce the recording this build made: ")
+                            and "accel_channel_departure_mismatch_share 1 (limit 0.01)" in p for p in result["invalid"]), result["invalid"])
+    # between the two builds nothing differs, and a recording neither made is not what either is held against
+    self.assertEqual(verdicts(sc, arrays, arrays, commits=self.commits(None)), {"PASS"})
+
+  def test_the_same_on_the_approach_and_for_steering(self):
+    def accel_on(a):   # the recording never had an acceleration request in force
+      a["log/wire/accel/enable"][:] = 0.0
+      a["log/carControl/longActive"][:] = 0.0
+
+    def steering_on(a):  # nor steering: not wanted, nothing on the wire; the replay steers by angle
+      a["log/carControl/latActive"][:] = 0.0
+      a["log/wire/angle/enable"][:] = 0.0
+
+    def torque_on(a):  # the recording steers by angle only and the replay adds the torque channel
+      a["out/wire/torque/enable"][:] = 1.0
+    cases = {"acceleration": (accel_on, ("accel_channel_mismatch_share", "long_active_mismatch_share"), "red_light"),
+             "steering": (steering_on, ("angle_channel_mismatch_share", "lat_active_mismatch_share"), "lane_keep"),
+             "a second steering channel": (torque_on, ("torque_channel_mismatch_share",), "lane_keep")}
+    for name, (change, expected, kind) in cases.items():
+      for by in ("baseline", "candidate"):
+        with self.subTest(case=name, recorded_by=by):
+          t, arrays = stop() if kind == "red_light" else drive()
+          change(arrays)
+          sc = scenario(kind, t, recorded_commit="abc1234")
+          self.assertEqual(verdicts(sc, arrays, arrays, commits=self.commits(by)), {"INVALID"})
+          rows = evaluate(sc, arrays, arrays, commits=self.commits(by))["fidelity"][by]
+          for metric_name in expected:
+            self.assertEqual((rows[metric_name]["status"], rows[metric_name]["value"]), ("off", 1.0), metric_name)
+
+  def test_nothing_in_force_on_either_side_is_stated_as_not_applicable(self):
+    t, arrays = drive()
+    for prefix in ("log", "out"):
+      arrays[f"{prefix}/wire/accel/enable"][:] = 0.0
+      arrays[f"{prefix}/carControl/longActive"][:] = 0.0
+    sc = scenario("lane_keep", t, recorded_commit="abc1234")
+    result = evaluate(sc, arrays, arrays, commits=self.commits("candidate"))
+    for name in ("accel_channel_mismatch_share", "long_active_mismatch_share"):
+      self.assertEqual(result["fidelity"]["candidate"][name],
+                       {"value": None, "frames": 0, "status": "not applicable (neither the recording nor its replay has accel)"})
+    self.assertEqual(verdicts(sc, arrays, arrays, commits=self.commits("candidate")), {"PASS"})
+
+
+class TestWireActivityWhereNobodySteers(unittest.TestCase):
+  """A steering channel in force is on the wire whether or not anybody wanted steering there."""
+
+  def recording(self, speed=20.0):
+    """Steering by torque for the first half; then nobody steers: not the recording, not either build."""
+    t, arrays = drive(speed=speed)
+    half = len(t) // 2
+    for prefix in ("log", "out"):
+      arrays[f"{prefix}/wire/angle/enable"][:] = 0.0
+      arrays[f"{prefix}/wire/torque/enable"][:half] = 1.0
+      arrays[f"{prefix}/wire/torque/cmd"][:half] = 50.0
+      arrays[f"{prefix}/carControl/latActive"][half:] = 0.0
+    return t, arrays, half
+
+  def test_a_channel_newly_in_force_with_steering_inactive(self):
+    for channel in ("torque", "angle"):
+      for frames in (1000, 30, 6):
+        with self.subTest(channel=channel, frames=frames):
+          t, base, half = self.recording()
+          cand = copy(base)
+          cand[f"out/wire/{channel}/enable"][half:half + frames] = 1.0
+          cand[f"out/wire/{channel}/cmd"][half:half + frames] = 20.0 if channel == "torque" else 0.0
+          sc = scenario("lane_keep", t)
+          name = f"{channel}_channel_unwanted_mismatch_s"
+          plain = evaluate(sc, base, cand)
+          self.assertAlmostEqual(metric(plain, name)["delta"], frames / HZ)
+          self.assertEqual(metric(plain, name)["status"], "moved")
+          # nothing else of the torque request says so: its peak and its share of the wanted time are as before
+          self.assertEqual({metric(plain, m)["status"] for m in ("torque_cmd_peak", "torque_channel_share", "torque_channel_mismatch_share",
+                                                               "lat_active_mismatch_share", "wire_torque_diff_p95abs")}, {"same"})
+          if channel == "torque":
+            self.assertEqual(plain["moved"], [name])
+          for strict in (False, True):
+            self.assertEqual(evaluate(sc, base, cand, strict=strict)["verdict"], "FAIL")
+            declared = [{"kind": "lane_keep", "metric": "*", "reason": "r"}]
+            result = evaluate(sc, base, cand, strict=strict, declared=declared)
+            self.assertEqual((result["verdict"], name in result["declared"]), ("PASS", True))  # a declared change is listed, as any other
+            # declaring something else does not cover it
+            other = [{"kind": "lane_keep", "metric": "torque_cmd_peak", "reason": "r"}, {"kind": "crawl", "metric": name, "reason": "r"}]
+            self.assertEqual(evaluate(sc, base, cand, strict=strict, declared=other)["verdict"], "FAIL")
+
+  def test_five_frames_are_inside_the_tolerance_and_six_are_not(self):
+    t, base, half = self.recording()
+    for frames, status in ((5, "same"), (6, "moved")):
+      cand = copy(base)
+      cand["out/wire/torque/enable"][half:half + frames] = 1.0
+      self.assertEqual(metric(evaluate(scenario("lane_keep", t), base, cand), "torque_channel_unwanted_mismatch_s")["status"], status)
+
+  def test_it_counts_at_standstill_too(self):
+    t, base, _ = self.recording(speed=0.0)  # steering active in the first half, and the truck stands throughout
+    cand = copy(base)
+    cand["out/wire/angle/enable"][:300] = 1.0
+    result = evaluate(scenario("lane_keep", t), base, cand)
+    self.assertAlmostEqual(metric(result, "angle_channel_unwanted_mismatch_s")["delta"], 3.0)
+    self.assertIn("angle_channel_unwanted_mismatch_s", result["moved"])
+    self.assertEqual(metric(result, "angle_channel_mismatch_share")["status"], "skipped")  # no moving frame to take a share of
+
+  def test_a_replay_that_has_it_and_its_recording_does_not(self):
+    for channel in ("torque", "angle"):
+      for by in ("baseline", "candidate"):
+        with self.subTest(channel=channel, recorded_by=by):
+          t, arrays, half = self.recording()
+          arrays[f"out/wire/{channel}/enable"][half:] = 1.0
+          sc = scenario("lane_keep", t, recorded_commit="abc1234")
+          commits = {"baseline": "fff0000", "candidate": "eee1111", by: "abc1234"}
+          self.assertEqual(verdicts(sc, arrays, arrays, commits=commits), {"INVALID"})
+          row = evaluate(sc, arrays, arrays, commits=commits)["fidelity"][by][f"{channel}_channel_unwanted_mismatch_s"]
+          self.assertEqual((row["status"], row["frames"]), ("off", len(t) - half))
+          self.assertAlmostEqual(row["value"], (len(t) - half) / HZ)
+          self.assertEqual(verdicts(sc, arrays, arrays, commits={"baseline": "f", "candidate": "e"}), {"PASS"})
+
+
+class TestRecordedInputs(unittest.TestCase):
+  """What a limit reads from the recording has to be a measurement, whichever build made the recording."""
+  WHO = {"neither build": {"baseline": "fff0000", "candidate": "eee1111"}, "the candidate": {"baseline": "fff0000", "candidate": "abc1234"},
+         "the baseline": {"baseline": "abc1234", "candidate": "eee1111"}, "nobody known": None}
+
+  @staticmethod
+  def cut(arrays, name, keep):
+    for key in [k for k in arrays if k.startswith(f"log/{name}/")]:
+      arrays[key] = arrays[key][keep]
+
+  def radar_cases(self, t):
+    def reverse(a):
+      a["log/radarState/t"] = a["log/radarState/t"][::-1].copy()
+
+    def not_a_number(a):
+      a["log/radarState/lead0.dRel"][500:520] = np.nan
+    not_valid = "log/radarState has messages not valid"
+    return {
+      "messages not valid": (lambda a: a.__setitem__("log/radarState/msgValid", np.zeros(len(t))), f"{not_valid} (100.0% of the window)"),
+      "two messages in a hundred not valid": (lambda a: a["log/radarState/msgValid"].__setitem__(slice(0, None, 50), 0.0), f"{not_valid} (2.0% of the window)"),
+      "stops after 2 s": (lambda a: self.cut(a, "radarState", slice(0, 200)), "log/radarState does not cover the window"),
+      "starts late": (lambda a: self.cut(a, "radarState", slice(100, None)), "log/radarState does not cover the window"),
+      "a single sample": (lambda a: self.cut(a, "radarState", slice(0, 1)), "log/radarState does not cover the window"),
+      "a gap of a second": (lambda a: self.cut(a, "radarState", np.r_[0:400, 500:len(t)]), "log/radarState stops for 1.01 s inside the window"),
+      "times out of order": (reverse, "log/radarState has times that are not finite or not in order"),
+      "a range that is not a number": (not_a_number, "log/radarState/lead0.dRel is not finite"),
+      "no closing speed": (lambda a: a.pop("log/radarState/lead0.vRel"), "log/radarState has no lead0.vRel"),
+      "no validity": (lambda a: a.pop("log/radarState/msgValid"), "log/radarState has no msgValid"),
+      "missing": (lambda a: self.cut(a, "radarState", slice(0, 0)), "log/radarState is missing"),
+    }
+
+  def test_recorded_radar_that_is_not_a_measurement(self):
+    t, arrays = lead_stop()
+    self.assertEqual(verdicts(scenario("stopped_lead", t), arrays, arrays), {"PASS"})
+    for name, (change, problem) in self.radar_cases(t).items():
+      for who, commits in self.WHO.items():
+        with self.subTest(case=name, recorded_by=who):
+          bad = copy(arrays)
+          change(bad)
+          sc = scenario("stopped_lead", t, **({"recorded_commit": "abc1234"} if commits else {}))
+          self.assertEqual(verdicts(sc, bad, bad, commits=commits), {"INVALID"})
+          invalid = evaluate(sc, bad, bad, commits=commits, declared=EVERYTHING, strict=True)["invalid"]
+          for role in ("baseline", "candidate"):
+            self.assertTrue(any(p.startswith(f"{role}: {problem}") for p in invalid), invalid)
+
+  def test_the_radar_is_needed_where_a_limit_reads_it(self):
+    t, arrays = stop()
+    bad = copy(arrays)
+    bad["log/radarState/msgValid"][:] = 0.0
+    needs = {"red_light": True, "stop_sign": True, "stopped_lead": True, "green_light": False, "lane_keep": False, "crawl": False, "sharp_turn": False,
+             "control": False}
+    self.assertEqual(set(needs), set(manifest.KINDS))
+    for kind, needed in needs.items():
+      with self.subTest(kind=kind):
+        problems = [p for p in evaluate(scenario(kind, t), bad, bad)["invalid"] if "log/radarState" in p]
+        self.assertEqual(bool(problems), needed)
+        if needed:
+          self.assertEqual(verdicts(scenario(kind, t), bad, bad), {"INVALID"})
+    # a stop at a light whose gap the manifest gives does not read the radar; a stop behind a vehicle always does
+    given = scenario("red_light", t, stop_gap_m=4.0)
+    self.assertEqual([p for p in evaluate(given, bad, bad)["invalid"] if "log/radarState" in p], [])
+    self.assertEqual(verdicts(given, bad, bad), verdicts(given, arrays, arrays))
+    self.assertEqual(verdicts(scenario("stopped_lead", t, stop_gap_m=4.0), bad, bad), {"INVALID"})
+
+  def test_recorded_lane_lines_that_are_not_a_measurement(self):
+    t, arrays = drive(seconds=30.0)
+    arrays["log/modelV2/laneLeftY"][:] = -2.3  # the truck sits half a metre left of the middle, all the way
+    arrays["log/modelV2/laneRightY"][:] = 1.3
+    sc = scenario("lane_keep", t, recorded_commit="abc1234")
+    sound = evaluate(sc, arrays, arrays, commits=self.WHO["the candidate"])
+    limits = ("lane_offset_abs_median_m", "lane_offset_abs_p95_m")
+    self.assertEqual((sound["verdict"], [m["metric"] for m in sound["recorded_out_of_bounds"]]), ("FAIL", list(limits)))
+
+    def reverse(a):
+      a["log/modelV2/t"] = a["log/modelV2/t"][::-1].copy()
+    cases = {
+      "a single frozen sample": (lambda a: self.cut(a, "modelV2", slice(0, 1)), "log/modelV2 does not cover the window"),
+      "a single sample in the middle": (lambda a: self.cut(a, "modelV2", slice(1500, 1501)), "log/modelV2 does not cover the window"),
+      "stops after 2 s": (lambda a: self.cut(a, "modelV2", slice(0, 200)), "log/modelV2 does not cover the window"),
+      "frozen for 3 s inside": (lambda a: self.cut(a, "modelV2", np.r_[0:1000, 1300:len(t)]), "log/modelV2 stops for 3.01 s inside the window"),
+      "messages not valid": (lambda a: a.__setitem__("log/modelV2/msgValid", np.zeros(len(t))), "log/modelV2 has messages not valid"),
+      "a line that is not a number": (lambda a: a["log/modelV2/laneLeftY"].__setitem__(slice(700, 710), np.nan), "log/modelV2/laneLeftY is not finite"),
+      "no confidence": (lambda a: a.pop("log/modelV2/laneRightProb"), "log/modelV2 has no laneRightProb"),
+      "times out of order": (reverse, "log/modelV2 has times that are not finite or not in order"),
+      "missing": (lambda a: self.cut(a, "modelV2", slice(0, 0)), "log/modelV2 is missing"),
+    }
+    for name, (change, problem) in cases.items():
+      for who, commits in self.WHO.items():
+        with self.subTest(case=name, recorded_by=who):
+          bad = copy(arrays)
+          change(bad)
+          self.assertEqual(verdicts(sc, bad, bad, commits=commits), {"INVALID"})
+          result = evaluate(sc, bad, bad, commits=commits, declared=EVERYTHING, strict=True)
+          for role in ("baseline", "candidate"):
+            self.assertTrue(any(p.startswith(f"{role}: {problem}") for p in result["invalid"]), result["invalid"])
+          # and no position is worked out from it: nothing is reported as a miss on the road, and nothing as met
+          self.assertEqual(result["recorded_out_of_bounds"], [])
+          self.assertTrue(all(np.isnan(result["recorded"][m]) for m in ("lane_eligible_s", "lane_offset_median_m", *limits)))
+          self.assertNotIn("pass", {check(result, m)[key] for m in limits for key in ("status", "baseline_status")})
+    # a kind with no limit on the lane position does not read the lane lines
+    bad = copy(arrays)
+    self.cut(bad, "modelV2", slice(0, 1))
+    self.assertEqual([p for p in evaluate(scenario("control", t), bad, bad)["invalid"] if "modelV2" in p], [])
 
 
 class TestDeclarations(unittest.TestCase):
@@ -1589,7 +1979,7 @@ class TestFreshResults(RunnerCase):
       for _ in range(600):             # the run is interrupted while that replay is going
         with state.lock:
           seen["procs"] = list(state.running)
-        if seen["procs"] and (work / "baseline" / "one" / "worker.log").exists() and (work / "baseline" / "one" / "worker.log").read_text():
+        if seen["procs"] and any(log.read_text() for log in (work / "baseline" / "one").glob("run-*/worker.log")):
           break
         time.sleep(0.05)
       seen["state"] = state
@@ -1603,7 +1993,12 @@ class TestFreshResults(RunnerCase):
     for path in (self.root / "out").rglob("*"):
       if path.is_file():
         self.assertNotIn(b"XXXXXXXXXXX000001", path.read_bytes(), path)
+    for _ in range(400):  # the replay's own thread puts the log beside the result as it ends
+      if (self.work("baseline") / "worker.log").exists():
+        break
+      time.sleep(0.05)
     self.assertEqual((self.work("baseline") / "worker.log").read_text().strip(), "fingerprinted [VIN] on bus 0")
+    self.assertEqual(list(self.work("baseline").glob("run-*")), [])  # and nothing of the run's own directory stays
     # and nothing is started once the run has been stopped
     state = seen["state"]
     self.assertTrue(state.stopped)
@@ -1684,6 +2079,290 @@ class TestFreshResults(RunnerCase):
     for path in (self.root / "out").rglob("*"):
       if path.is_file():
         self.assertNotIn(b"XXXXXXXXXXX000001", path.read_bytes(), path)
+
+
+class TestConcurrentRuns(RunnerCase):
+  """Two runs of the gate that share a work directory and replay the same scenario each keep to their own."""
+
+  def setUp(self):
+    super().setUp()
+    self.sync = self.root / "sync"
+    self.sync.mkdir()
+    self.scenario = {"id": "one", "kind": "lane_keep", "segments": [str(self.root / "segment.bin")], "window": [0, 5]}
+    # the same role and the same scenario, so the same directory; two different builds
+    self.builds = {name: {"role": "candidate", "tree": str(self.root / name), "python": sys.executable, "label": f"label of {name}", "identity": name}
+                   for name in ("shifted", "same")}
+    self.out = self.root / "work" / "candidate" / "one"
+
+  def wait_for(self, path):
+    for _ in range(3000):
+      if path.exists():
+        return
+      time.sleep(0.01)
+    self.fail(f"{path.name} never appeared")
+
+  @staticmethod
+  def tree_of(signals: bytes) -> str:
+    with np.load(io.BytesIO(signals), allow_pickle=False) as arrays:
+      return "shifted" if float(arrays["out/wire/angle/cmd"][0]) > 1.2 else "same"
+
+  def both(self, reuse=False):
+    got = {}
+
+    def go(name):
+      got[name] = run.run_worker(self.builds[name], self.scenario, self.root / "work", reuse, 60, run.Recordings())
+    with mock.patch.dict(os.environ, {"GATE_SYNC": str(self.sync)}):
+      threads = []
+      for name in ("shifted", "same"):
+        threads.append(threading.Thread(target=go, args=(name,)))
+        threads[-1].start()
+        self.wait_for(self.sync / f"{name}.started")
+      # Both workers are running and neither has read its job. Each then writes its result before either is
+      # done. With one job file and one result between them, both would now read the second run's job.
+      (self.sync / "go").touch()
+      for thread in threads:
+        thread.join(90)
+        self.assertFalse(thread.is_alive())
+    return got
+
+  def test_each_run_gets_the_job_and_the_signals_of_its_own_build(self):
+    got = self.both()
+    self.assertEqual(sorted(self.started()), ["same/one", "shifted/one"])
+    for name in ("shifted", "same"):
+      with self.subTest(run=name):
+        meta = got[name]
+        self.assertEqual((meta["status"], meta["build"]), ("ok", f"label of {name}"))  # the worker read this run's job
+        self.assertEqual(self.tree_of(meta[run.SIGNALS]), name)                        # and these are that build's signals
+        self.assertEqual(hashlib.sha256(meta[run.SIGNALS]).hexdigest(), meta["signals_sha256"])
+    self.assertNotEqual(got["same"]["key"], got["shifted"]["key"])
+    self.assertNotEqual(got["same"]["nonce"], got["shifted"]["nonce"])
+    # What is kept for later is one run's result with that run's signals, never one's with the other's.
+    kept = json.loads((self.out / "meta.json").read_text())
+    owner = next(name for name in got if got[name]["key"] == kept["key"])
+    self.assertEqual((kept["status"], kept["build"], kept["nonce"]), ("ok", f"label of {owner}", got[owner]["nonce"]))
+    self.assertEqual(hashlib.sha256((self.out / "signals.npz").read_bytes()).hexdigest(), kept["signals_sha256"])
+    self.assertEqual(self.tree_of((self.out / "signals.npz").read_bytes()), owner)
+    for name in got:
+      earlier = run.reusable(self.out, got[name]["key"])
+      self.assertEqual(None if earlier is None else self.tree_of(earlier[run.SIGNALS]), name if name == owner else None)
+    # nothing of either run's own directory is left, and no job file
+    self.assertEqual(sorted(path.name for path in self.out.iterdir()), [".lock", "meta.json", "signals.npz", "worker.log"])
+
+  def test_a_run_that_reuses_takes_only_what_was_kept_for_its_own_build(self):
+    first = self.both()
+    for marker in self.sync.iterdir():
+      marker.unlink()
+    self.runs.unlink()
+    kept = json.loads((self.out / "meta.json").read_text())
+    owner = next(name for name in first if first[name]["key"] == kept["key"])
+    other = next(name for name in first if name != owner)
+    with mock.patch.dict(os.environ, {"GATE_SYNC": ""}):
+      again = {name: run.run_worker(self.builds[name], self.scenario, self.root / "work", True, 60, run.Recordings()) for name in (owner, other)}
+    self.assertEqual((again[owner].get("reused"), self.tree_of(again[owner][run.SIGNALS])), (True, owner))
+    # the other build finds nothing of its own and is replayed, whatever is in the directory
+    self.assertEqual((again[other].get("reused"), self.tree_of(again[other][run.SIGNALS])), (None, other))
+    self.assertEqual(self.started(), [f"{other}/one"])
+
+  def test_one_run_failing_does_not_take_the_other_with_it(self):
+    with mock.patch.dict(os.environ, {"GATE_FAKE": "kill:shifted"}):
+      got = self.both_one_dies()
+    self.assertEqual((got["shifted"]["status"], got["shifted"]["error"]), ("error", f"worker exited with status {-signal.SIGKILL}"))
+    self.assertEqual((got["same"]["status"], self.tree_of(got["same"][run.SIGNALS])), ("ok", "same"))
+    # whatever is kept afterwards is either the failure or the whole good result, never the good result's name on nothing
+    kept = json.loads((self.out / "meta.json").read_text())
+    if kept["status"] == "ok":
+      earlier = run.reusable(self.out, kept["key"])
+      self.assertEqual(None if earlier is None else self.tree_of(earlier[run.SIGNALS]), "same")
+    else:
+      self.assertIsNone(run.reusable(self.out, got["same"]["key"]))
+
+  def both_one_dies(self):
+    got = {}
+
+    def go(name):
+      got[name] = run.run_worker(self.builds[name], self.scenario, self.root / "work", False, 60, run.Recordings())
+    with mock.patch.dict(os.environ, {"GATE_SYNC": str(self.sync)}):
+      threads = [threading.Thread(target=go, args=(name,)) for name in ("shifted", "same")]
+      for thread, name in zip(threads, ("shifted", "same"), strict=True):
+        thread.start()
+        self.wait_for(self.sync / f"{name}.started")
+      (self.sync / "shifted.wrote").touch()  # the one that dies writes nothing; the other is not kept waiting for it
+      (self.sync / "go").touch()
+      for thread in threads:
+        thread.join(90)
+        self.assertFalse(thread.is_alive())
+    return got
+
+  def test_what_is_kept_is_read_and_replaced_with_the_directory_locked(self):
+    self.out.mkdir(parents=True)
+
+    def locked_by_someone() -> bool:
+      with open(self.out / ".lock", "a") as other:
+        try:
+          fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+          return True
+        fcntl.flock(other, fcntl.LOCK_UN)
+        return False
+    seen = []
+    real_write, real_read = run.write_whole, run.read_signals
+
+    def write(path, data):
+      seen.append(("write", path.name, path.parent == self.out, locked_by_someone()))
+      return real_write(path, data)
+
+    def read(path, expected):
+      seen.append(("read", path.name, path.parent == self.out, locked_by_someone()))
+      return real_read(path, expected)
+    self.assertFalse(locked_by_someone())
+    with mock.patch.object(run, "write_whole", side_effect=write), mock.patch.object(run, "read_signals", side_effect=read):
+      for reuse in (False, True):
+        meta = run.run_worker(self.builds["same"], self.scenario, self.root / "work", reuse, 60, run.Recordings())
+        self.assertEqual(meta["status"], "ok")
+    self.assertEqual(meta.get("reused"), True)
+    # the run's own signals are read from its own directory; everything kept between runs is touched under the lock
+    self.assertEqual(seen, [("read", "signals.npz", False, False), ("write", "signals.npz", True, True), ("write", "meta.json", True, True),
+                            ("read", "signals.npz", True, True)])
+    self.assertFalse(locked_by_someone())
+    with run.published(self.out):
+      self.assertTrue(locked_by_someone())
+
+
+class TestIdentificationNumbers(RunnerCase):
+  """No identification number is written, in any of the shapes one turns up in, by any part that writes."""
+  TREES = ()
+
+  def setUp(self):
+    super().setUp()
+    for name in ("same", "same2"):  # checkouts, so that their replays can be reused
+      make_checkout(self.root / name, **{".gitignore": "__pycache__/\n"})
+      self.make_tree(self.root / name)
+      git(self.root / name, "add", "-A")
+      git(self.root / name, "commit", "-q", "-m", "environment")
+  VIN = "XXXXXXXXXXX000001"
+  FORMS = {
+    "upper case": VIN,
+    "lower case": VIN.lower(),
+    "mixed case": VIN[:6].lower() + VIN[6:],
+    "between underscores": f"route_{VIN}_seg",
+    "lower case between underscores": f"route_{VIN.lower()}_seg",
+    "after an underscore": f"vin_{VIN.lower()}",
+    "between hyphens": f"a-{VIN.lower()}-b",
+    "in a file name": f"logs.{VIN.lower()}--rlog.zst",
+    "in a path": f"/data/{VIN}/{VIN.lower()}_3/rlog",
+    "twice": f"{VIN} and {VIN.lower()}",
+  }
+  # 17 characters that are no identification number, and longer runs that hold one's letters
+  NOT_ONE = ("12345678901234567", "a" + VIN.lower(), VIN + "7", "longitudinalPlanSP", "2fdc3a4a167282fd76dd8bbd360fdff69632b9bc", "3c144ef78d0799ea",
+             "IIIIIIIIIIIIIIII1", "oooooooooooo00001", "lead_clearance_min_m", "accel_channel_departure_mismatch_share")
+
+  def clean(self, text, where):
+    self.assertNotIn(self.VIN.lower(), text.lower(), where)
+
+  def test_text(self):
+    for name, form in self.FORMS.items():
+      with self.subTest(form=name):
+        out = worker.redact(f"seen: {form}.")
+        self.clean(out, name)
+        expected = form
+        for shape in (self.VIN, self.VIN.lower(), self.VIN[:6].lower() + self.VIN[6:]):
+          expected = expected.replace(shape, "[VIN]")
+        self.assertEqual(out, f"seen: {expected}.")
+    for text in self.NOT_ONE:
+      with self.subTest(left_alone=text):
+        self.assertEqual(worker.redact(f"x {text} y"), f"x {text} y")
+    # the number the recording itself gives is taken out in any case, whatever its shape
+    self.assertEqual(worker.redact("card: oddvin123, ODDVIN123, OddVin123", secrets=["ODDVIN123"]), "card: [redacted], [redacted], [redacted]")
+    self.assertEqual(worker.redact_all({"k ODDVIN123": [f"a {self.VIN.lower()}", {"n": 1.5, "t": ("oddvin123",)}], "ok": None}, ["ODDVIN123"]),
+                     {"k [redacted]": ["a [VIN]", {"n": 1.5, "t": ["[redacted]"]}], "ok": None})
+
+  def test_the_log_as_it_is_written(self):
+    for name, form in self.FORMS.items():
+      with self.subTest(form=name):
+        log = self.root / "worker.log"
+        run.copy_redacted(io.BytesIO(f"card: {form} seen\nTraceback: KeyError: '{form}'\ncut off {form}".encode()), log)
+        self.clean(log.read_text(), name)
+        self.assertEqual(log.read_text().count("[VIN]"), 3 * (2 if name in ("in a path", "twice") else 1))
+
+  def test_the_report(self):
+    for name, form in self.FORMS.items():
+      with self.subTest(form=name), tempfile.TemporaryDirectory() as d:
+        t, arrays = drive()
+        result = evaluate({**scenario("lane_keep", t), "id": f"id {form}", "note": f"note {form}"}, arrays, arrays)
+        result["replay_notes"] = {"baseline": [f"warm start {form}"], "candidate": []}
+        data = {"verdict": "NOT RUN", "builds": {role: {"label": f"{role} {form}", "commit": "1", "dirty": False} for role in ("baseline", "candidate")},
+                "manifest": {"name": f"pack {form}", "digest": "0"}, "warnings": [f"warning {form}"],
+                "declared": [{"scenario": f"id {form}", "metric": "*", "reason": form}],
+                "results": [result, {"id": f"x {form}", "kind": "crawl", "verdict": "NOT RUN", "error": f"no DBC for {form}"}],
+                "counts": {"pass": 1, "fail": 0, "invalid": 0, "not_run": 1, "known_out_of_bounds": 0},
+                "run": {"replay_seconds": {f"baseline/id {form}": 1.0}}}
+        for path in report.write(data, Path(d)):
+          self.clean(path.read_text(), f"{name}: {path.name}")
+          self.assertIn("[VIN]", path.read_text())
+
+  def test_the_result_the_worker_writes(self):
+    can = types.SimpleNamespace(which=lambda: "can", logMonoTime=0)
+    for name, form in self.FORMS.items():
+      with self.subTest(form=name), tempfile.TemporaryDirectory() as d:
+        job = {"id": f"id {form}", "build": f"label {form}", "nonce": "n1", "out_dir": d, "segments": ["x"], "window": [0, 1], "wire_profiles": {}}
+        with (mock.patch.object(worker, "load_messages", return_value=[can]),
+              mock.patch.object(worker, "car_identity", side_effect=RuntimeError(f"card said {form} and oddvin123"))):
+          self.assertFalse(worker.run(job))
+        text = (Path(d) / "meta.json").read_text()
+        self.clean(text, name)
+        meta = json.loads(text)
+        self.assertEqual((meta["nonce"], meta["status"]), ("n1", "error"))
+        self.assertIn("[VIN]", meta["build"])
+        self.assertIn("[VIN]", meta["scenario"])
+        self.assertIn("[VIN]", meta["error"])
+        self.assertIn("[VIN]", meta["traceback"])
+
+  def gate_with(self, form, fake, fresh):
+    out = self.root / "out"
+    if fresh:
+      shutil.rmtree(out, ignore_errors=True)
+    identifier = form.replace("/", ".")  # a scenario id is a plain name
+    path = self.root / "manifest.json"
+    path.write_text(json.dumps({"version": 1, "name": f"pack {form}", "scenarios": [
+      {"id": identifier, "kind": "lane_keep", "segments": [str(self.root / "segment.bin")], "window": [0, 5], "note": f"note {form}"}]}))
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed), mock.patch.dict(os.environ, {"GATE_FAKE": fake, "GATE_FAKE_SAYS": form}):
+      code = run.main(["--manifest", str(path), "--baseline", f"{self.root / 'same'}=old {form}", "--candidate", f"{self.root / 'same2'}=new {form}",
+                       "--out", str(out), "--jobs", "2", "--reuse", "--declare", f"lane_keep:{identifier.replace('[', '?')}"])
+    return code, out, printed.getvalue()
+
+  def test_a_whole_run_leaves_none_in_any_file_or_file_name(self):
+    for name, form in self.FORMS.items():
+      # a run whose worker fails and says the number, a good run, and one that reuses the good one
+      for fake, fresh, expected, reused in (("says:same2", True, 2, 0), (":", True, 0, 0), (":", False, 0, 2)):
+        with self.subTest(form=name, worker=fake, fresh=fresh):
+          code, out, printed = self.gate_with(form, fake, fresh)
+          self.assertEqual(code, expected)
+          paths = sorted(out.rglob("*"))
+          self.assertTrue({"report.json", "report.md", "meta.json", "worker.log"} <= {p.name for p in paths})
+          for path in paths:
+            self.clean(str(path.relative_to(out)), f"{name}: the name of {path}")
+            if path.is_file():
+              self.clean(path.read_bytes().decode(errors="replace"), f"{name}: {path}")
+          self.clean(printed.replace(str(self.root), ""), f"{name}: printed")
+          data = json.loads((out / "report.json").read_text())
+          self.assertEqual(data["run"]["reused"], reused)
+          self.assertIn("[VIN]", data["results"][0]["id"])
+          self.assertIn("[VIN]", data["builds"]["candidate"]["label"])
+          if fake != ":":
+            self.assertIn("no DBC for ", data["results"][0]["error"])
+            self.assertIn("[VIN]", data["results"][0]["error"])
+            log = next(p for p in paths if p.name == "worker.log" and "candidate" in p.parts)
+            self.assertIn("[VIN]", log.read_text())
+            self.assertIn("[VIN]", next(p for p in paths if p.name == "card.stderr.txt").read_text())
+
+  def test_two_scenarios_that_differ_only_in_the_number_keep_apart(self):
+    one, two = "stop_XXXXXXXXXXX000001", "stop_XXXXXXXXXXX000002"
+    names = [run.directory_name(x) for x in (one, two, one.lower())]
+    self.assertEqual(len(set(names)), 3)
+    for name in names:
+      self.assertRegex(name, r"^stop__VIN_-[0-9a-f]{8}$")
+    self.assertEqual(run.directory_name("red-light.7"), "red-light.7")  # an id without one names its directory as before
 
 
 class TestReuse(RunnerCase):

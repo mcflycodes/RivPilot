@@ -38,8 +38,10 @@ WARM_START = "warm_start"
 WARM_ENV = "RIVPILOT_GATE_WARM_START"
 CAR_PARAMS_KEYS = ("CarParams", "CarParamsSP")
 CAR_PARAMS_WAIT_S = 20.0
-# A vehicle identification number: 17 characters, no I, O or Q, at least one letter.
-VIN_RE = re.compile(r"(?<![A-Za-z0-9_])(?=[A-HJ-NPR-Z0-9]*[A-HJ-NPR-Z])[A-HJ-NPR-Z0-9]{17}(?![A-Za-z0-9_])")
+# A vehicle identification number: 17 characters, no I, O or Q, at least one letter. In either case, because a
+# label or a file name may hold one in lower case, and standing alone between anything that is not a letter or
+# a digit: an underscore sets one apart as a space does.
+VIN_RE = re.compile(r"(?<![A-Za-z0-9])(?=[A-HJ-NPR-Z0-9]*[A-HJ-NPR-Z])[A-HJ-NPR-Z0-9]{17}(?![A-Za-z0-9])", re.IGNORECASE)
 
 # Services the upstream replay configs do not wire up. Names missing from a build's service list are skipped.
 EXTRA_SERVICES = {
@@ -92,8 +94,19 @@ def redact(text, secrets=()):
   """Text that may leave the work directory: the vehicle's identification number never goes with it."""
   text = str(text)
   for secret in sorted({str(s) for s in secrets if s and len(str(s)) >= 6}, key=len, reverse=True):
-    text = text.replace(secret, "[redacted]")
+    text = re.sub(re.escape(secret), "[redacted]", text, flags=re.IGNORECASE)
   return VIN_RE.sub("[VIN]", text)
+
+
+def redact_all(value, secrets=()):
+  """Every text in a result, keys included: a label or a scenario id is written back as it came in otherwise."""
+  if isinstance(value, str):
+    return redact(value, secrets)
+  if isinstance(value, dict):
+    return {redact_all(k, secrets): redact_all(v, secrets) for k, v in value.items()}
+  if isinstance(value, list | tuple):
+    return [redact_all(v, secrets) for v in value]
+  return value
 
 
 def write_atomic(path, data):
@@ -627,10 +640,9 @@ def run(job):
     meta["traceback"] = redact(traceback.format_exc(), secrets)
     for name, captured in stderr_store.items():
       (out_dir / f"{name}.stderr.txt").write_text(redact(captured.get("err", "")[-20000:], secrets))
-  meta["notes"] = [redact(note, secrets) for note in meta["notes"]]
   meta["seconds"] = round(time.monotonic() - t_start, 1)
   # last, and in one step: a worker that dies before this line leaves no result at all
-  write_atomic(out_dir / "meta.json", json.dumps(meta, indent=1, sort_keys=True).encode())
+  write_atomic(out_dir / "meta.json", json.dumps(redact_all(meta, secrets), indent=1, sort_keys=True).encode())
   return meta["status"] == "ok"
 
 

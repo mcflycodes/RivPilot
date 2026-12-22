@@ -169,9 +169,19 @@ class Scene:
     self.logged_request, self.logged_on = delivered(sig, grid, "log")
     self.logged_lat = truthy(sig.on(grid, "log", "carControl", "latActive"))
 
-    # where the recorded truck came to rest
+    # Where the recorded truck came to rest. The manifest may name the moment, and it is taken only where the
+    # recording agrees with it: a moment outside the window, or one at which the truck is still driving, would
+    # put the end of the approach where there is none and leave out everything the driver did after it. Such a
+    # moment is a problem of the scenario (see validity), and the recording is read as if it were not given.
+    self.problems: list[str] = []
     self.rest = self._index(scenario.get("rest_t"))
-    if self.rest is None and scenario.get("rest_t") is None:
+    if scenario.get("rest_t") is not None:
+      if self.rest is None:
+        self.problems.append("rest_t is outside the window")
+      elif self.v[self.rest] >= REST_SPEED:
+        self.problems.append(f"rest_t names a moment at which the recorded truck is not at rest ({self.v[self.rest]:.1f} m/s)")
+        self.rest = None
+    if self.rest is None:
       was_moving = np.maximum.accumulate(self.v) > 2.0
       resting = np.flatnonzero((self.v < REST_SPEED) & was_moving)
       self.rest = int(resting[0]) if len(resting) else None
@@ -184,8 +194,16 @@ class Scene:
     # that follows it is still judged. Anything else is the takeover: a press longer than BLIP_MAX_S is the
     # driver braking even when the system comes back afterwards, and a request that is in force again for
     # less than RESUME_S is not the system resuming.
+    # A takeover the manifest names has to be a moment of the window, before the truck is at rest. One that
+    # is not stands for nothing, and the driver's braking is then taken from the recording, never dropped.
     self.takeover = self._index(scenario.get("takeover_t"))
-    if self.takeover is None and scenario.get("takeover_t") is None:
+    if scenario.get("takeover_t") is not None:
+      if self.takeover is None:
+        self.problems.append("takeover_t is outside the window")
+      elif self.rest is not None and self.takeover > self.rest:
+        self.problems.append("takeover_t is after the recorded truck came to rest")
+        self.takeover = None
+    if self.takeover is None:
       last = len(grid) if self.rest is None else self.rest + 1
       resume = max(int(round(RESUME_S * GRID_HZ)), 1)
       for start, stop in runs(self.brake & (self.v > 0.5)):
@@ -268,6 +286,24 @@ def series_problems(sig: Signals, prefix: str, name: str, columns: tuple[str, ..
   return out
 
 
+RADAR_COLUMNS = ("lead0.status", "lead0.dRel", "lead0.vRel", "msgValid")
+LANE_COLUMNS = ("laneLeftY", "laneRightY", "laneLeftProb", "laneRightProb", "msgValid")
+
+
+def recorded_inputs(scenario: Mapping) -> dict[tuple[str, str], tuple[str, ...]]:
+  """What a scenario's limits read from the recording beyond the vehicle's own state, whichever build made it.
+
+  The vehicle ahead: a stop behind one is measured on the recorded radar, and so is a stop at a light or a
+  sign unless the manifest gives the gap. The lane lines: where the truck sat in its lane."""
+  kind = scenario.get("kind")
+  out: dict[tuple[str, str], tuple[str, ...]] = {}
+  if kind == "stopped_lead" or (kind in ("red_light", "stop_sign") and scenario.get("stop_gap_m") is None):
+    out[("log", "radarState")] = RADAR_COLUMNS
+  if kind == "lane_keep":
+    out[("log", "modelV2")] = LANE_COLUMNS
+  return out
+
+
 def validity(sig: Signals, scenario: Mapping) -> list[str]:
   """Reasons this replay output cannot be judged. Empty when it can.
 
@@ -276,8 +312,9 @@ def validity(sig: Signals, scenario: Mapping) -> list[str]:
   a scenario with any of it is not judged."""
   t0, t1 = (float(x) for x in scenario["window"])
   out = []
-  for (prefix, name), columns in REQUIRED.items():
+  for (prefix, name), columns in {**REQUIRED, **recorded_inputs(scenario)}.items():
     out += series_problems(sig, prefix, name, columns, t0, t1)
+  out += Scene(sig, scenario).problems
   if not sig.flag("meta/wire_profile"):
     return [*out, "the car's brand has no wire profile, so what the build sends cannot be read"]
 
@@ -450,13 +487,13 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float) -> dict[str, floa
   out["brake_missing"] = float(bool(recorded) and not braking)
 
   if to_vehicle:
-    # The gap left to the vehicle ahead while this build is still rolling, at any speed and for as long as the
-    # recorded truck stands: walking pace into the gap that has to stay free is a failure like any other.
+    # The gap left to the vehicle ahead, at any speed, down to where the build stands and for as long as the
+    # recorded truck does: the last metre at walking pace and the gap it ends with count like any other.
     held = slice(0, scene.hold_end + 1)
-    rolling = np.isfinite(room[held]) & (speed[held] > REST_SPEED)
-    if rolling.any():
-      out["lead_gap_min_m"] = float(room[held][rolling].min())
-      out["lead_clearance_min_m"] = float((room - margin)[held][rolling].min())
+    known = np.isfinite(room[held])
+    if known.any():
+      out["lead_gap_min_m"] = float(room[held][known].min())
+      out["lead_clearance_min_m"] = float((room - margin)[held][known].min())
       out["lead_contact"] = float(out["lead_gap_min_m"] <= 0.0)
 
   # below walking pace the last metre decides nothing and the division runs away
@@ -563,6 +600,10 @@ def paired(base: Signals, cand: Signals, scenario: Mapping, prefixes: tuple[str,
     out[name] = share(mask, of)
     frames[name] = int(of.sum())
 
+  def seconds(name, mask, of):
+    out[name] = float((mask & of).sum() * DT)
+    frames[name] = int(of.sum())
+
   b_on, c_on = on("angle")
   b_cmd, c_cmd = both("wire/angle", "cmd")
   spread("wire_angle_diff", c_cmd - b_cmd, b_on & c_on, ("median", "mean", "p95abs"))
@@ -574,6 +615,10 @@ def paired(base: Signals, cand: Signals, scenario: Mapping, prefixes: tuple[str,
   part("lat_active_mismatch_share", b_lat != c_lat, wanted)
   part("angle_channel_mismatch_share", b_on != c_on, wanted)
   part("torque_channel_mismatch_share", b_tq != c_tq, wanted)
+  # A channel in force where nobody steers (no build has steering active there and the recording had none, or
+  # the truck stands) is on the wire all the same. The shares above do not see it; this counts it.
+  seconds("angle_channel_unwanted_mismatch_s", b_on != c_on, ~wanted)
+  seconds("torque_channel_unwanted_mismatch_s", b_tq != c_tq, ~wanted)
   # the torque request itself, sign included: a request of the same size the other way is a different request
   b_torque, c_torque = both("wire/torque", "cmd")
   spread("wire_torque_diff", c_torque - b_torque, b_tq & c_tq, ("median", "mean", "p95abs"))
@@ -644,8 +689,11 @@ def recorded_metrics(sig: Signals, scenario: Mapping) -> dict[str, float]:
   assisted = truthy(sig.on(grid, "log", "carControl", "latActive"))
   eligible = (assisted & (scene.v >= LANE_MIN_SPEED) & (np.abs(scene.wheel) < LANE_MAX_WHEEL) & (prob >= LANE_MIN_PROB) & ~blinker
               & (width > 2.8) & (width < 4.4) & ~scene.pressed)
-  out["lane_eligible_s"] = float(eligible.sum() * DT)
-  if out["lane_eligible_s"] >= 5.0:
+  # Lane lines that stop, start late or are not valid are not where the truck sat: a last value held is no
+  # measurement, and nothing is worked out from it.
+  lanes_known = not series_problems(sig, "log", "modelV2", LANE_COLUMNS, *(float(x) for x in scenario["window"]))
+  out["lane_eligible_s"] = float(eligible.sum() * DT) if lanes_known else NAN
+  if lanes_known and out["lane_eligible_s"] >= 5.0:
     # positive: the truck sits left of the middle of its lane
     offset = (left + right)[eligible] / 2.0
     out["lane_offset_median_m"] = float(np.median(offset))

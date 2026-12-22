@@ -10,13 +10,17 @@ Exit status: 0 all scenarios pass, 1 a scenario failed, 2 a scenario could not b
 See docs/RIVPILOT_BUILD_GATE.md.
 """
 import argparse
+import contextlib
 import datetime
+import fcntl
 import fnmatch
 import hashlib
 import io
 import json
 import os
+import re
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -220,18 +224,47 @@ def read_signals(path: Path, expected: str | None) -> bytes | None:
   return data if hashlib.sha256(data).hexdigest() == expected else None
 
 
+def write_whole(path: Path, data: bytes) -> None:
+  """The file appears complete or not at all, whoever else is writing beside it."""
+  tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+  try:
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+  finally:
+    tmp.unlink(missing_ok=True)
+
+
 def write_json(path: Path, data: dict) -> None:
-  tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-  tmp.write_text(json.dumps(data, indent=1, sort_keys=True))
-  os.replace(tmp, path)
+  write_whole(path, json.dumps(report_lib.clean(data), indent=1, sort_keys=True).encode())
+
+
+def directory_name(scenario_id: str) -> str:
+  """The directory a scenario's replays are kept in. An id that holds an identification number does not name
+  one: the number is taken out, and a digest keeps two such ids apart."""
+  if redact(scenario_id) == scenario_id:
+    return scenario_id
+  return re.sub(r"[^A-Za-z0-9._-]+", "_", redact(scenario_id)) + "-" + hashlib.sha256(scenario_id.encode()).hexdigest()[:8]
+
+
+@contextlib.contextmanager
+def published(out_dir: Path):
+  """Sole access to what is kept for one replay between runs: the result and its signals are read, replaced and
+  removed as a pair, also when another run of the gate uses the same work directory at the same time."""
+  with open(out_dir / ".lock", "a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+      yield
+    finally:
+      fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def reusable(out_dir: Path, key: str | None) -> dict | None:
   """An earlier result of exactly this replay: the runner's key on it, and the signals it was written with."""
-  meta = read_json(out_dir / "meta.json")
-  if key is None or meta is None or meta.get("key") != key or meta.get("status") != "ok":
-    return None
-  signals = read_signals(out_dir / "signals.npz", meta.get("signals_sha256"))
+  with published(out_dir):
+    meta = read_json(out_dir / "meta.json")
+    if key is None or meta is None or meta.get("key") != key or meta.get("status") != "ok":
+      return None
+    signals = read_signals(out_dir / "signals.npz", meta.get("signals_sha256"))
   return None if signals is None else {**meta, SIGNALS: signals}
 
 
@@ -262,9 +295,13 @@ def copy_redacted(source, log_path: Path) -> None:
 
 def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: float, recordings: Recordings) -> dict:
   """One replay. The result counts only when this invocation's worker exited cleanly and wrote it: it names
-  the nonce handed to that worker, and the signals file has the digest it reports. Whatever an earlier run
-  left in the directory is removed first and never given this run's key."""
-  out_dir = work / build["role"] / scenario["id"]
+  the nonce handed to that worker, and the signals file has the digest it reports.
+
+  The worker runs in a directory of this invocation alone, under a name nothing else knows. Its job file, its
+  result and its signals are read from there, so another run of the gate that uses the same work directory and
+  replays the same scenario cannot hand this one its job or its output. What is kept for later runs is written
+  once the result has been checked, result and signals as a pair."""
+  out_dir = work / build["role"] / directory_name(scenario["id"])
   out_dir.mkdir(parents=True, exist_ok=True)
   job = {k: scenario[k] for k in ("id", "segments", "window") if k in scenario}
   job.update({k: scenario[k] for k in ("params", "pre_roll_s", "post_roll_s", "warm_start", "car_state_from", "fingerprint") if k in scenario})
@@ -275,15 +312,44 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
     earlier = reusable(out_dir, key)
     if earlier is not None:
       return {**earlier, "reused": True}
-  for stale in (meta_path, signals_path):
-    stale.unlink(missing_ok=True)
+  # whatever an earlier run left is gone before this one starts, and is never given this run's key
+  with published(out_dir):
+    for stale in (meta_path, signals_path):
+      stale.unlink(missing_ok=True)
 
   nonce = secrets.token_hex(16)
-  job.update(out_dir=str(out_dir), nonce=nonce)
-  job_path = out_dir / "job.json"
+  own = out_dir / f"run-{nonce}"
+  own.mkdir()
+  try:
+    meta, signals, failure = replay_in(own, build, job, nonce, timeout_s, recordings)
+    if failure is not None or signals is None:
+      out = {"status": "error", "error": redact(str(failure)), "seconds": meta.get("seconds")}
+      with published(out_dir):
+        signals_path.unlink(missing_ok=True)
+        write_json(meta_path, out)
+      return out
+    meta["key"] = key
+    with published(out_dir):
+      write_whole(signals_path, signals)
+      write_json(meta_path, meta)
+    return {**meta, SIGNALS: signals}
+  finally:
+    # The log, filtered as it was written, and what the worker kept of a failure stay beside the result. The
+    # worker filters what it keeps; it is filtered here again, because nothing leaves the run's directory raw.
+    with contextlib.suppress(OSError):
+      os.replace(own / "worker.log", out_dir / "worker.log")
+    for kept in own.glob("*.stderr.txt"):
+      with contextlib.suppress(OSError):
+        write_whole(out_dir / kept.name, redact(kept.read_text(errors="replace")).encode())
+    shutil.rmtree(own, ignore_errors=True)
+
+
+def replay_in(own: Path, build: dict, job: dict, nonce: str, timeout_s: float, recordings: Recordings) -> tuple[dict, bytes | None, str | None]:
+  """Run the worker in this invocation's directory: its result, its signals and why there is none."""
+  job = {**job, "out_dir": str(own), "nonce": nonce}
+  job_path = own / "job.json"
   env = {**os.environ, "PYTHONPATH": build["tree"], "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "PYTHONHASHSEED": "0"}
   env.pop("OPENPILOT_PREFIX", None)
-  log_path = out_dir / "worker.log"
   failure = None
   try:
     job_path.touch(mode=0o600)
@@ -293,7 +359,7 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
     if proc is None:
       failure = "the run was stopped before this replay started"
     else:
-      copier = threading.Thread(target=copy_redacted, args=(proc.stdout, log_path), daemon=True)
+      copier = threading.Thread(target=copy_redacted, args=(proc.stdout, own / "worker.log"), daemon=True)
       copier.start()
       try:
         code = proc.wait(timeout=timeout_s)
@@ -314,7 +380,7 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
   finally:
     job_path.unlink(missing_ok=True)
 
-  found = read_json(meta_path)
+  found = read_json(own / "meta.json")
   meta: dict = found if found is not None and found.get("nonce") == nonce else {}
   signals = None
   if failure is None and not meta:
@@ -322,18 +388,10 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
   elif meta and meta.get("status") != "ok":
     failure = f"{meta.get('error') or 'worker reported an error'}" + (f" ({failure})" if failure else "")
   elif failure is None:
-    signals = read_signals(signals_path, meta.get("signals_sha256"))
+    signals = read_signals(own / "signals.npz", meta.get("signals_sha256"))
     if signals is None:
       failure = "the signals file is not the one this run's worker wrote"
-  if failure is not None or signals is None:
-    signals_path.unlink(missing_ok=True)
-    out = {"status": "error", "error": redact(str(failure)), "seconds": meta.get("seconds")}
-    write_json(meta_path, out)
-    return out
-  meta["key"] = key
-  write_json(meta_path, meta)
-  return {**meta, SIGNALS: signals}
-
+  return meta, signals, failure
 
 
 def replay_mismatch(base: dict, cand: dict) -> str | None:
