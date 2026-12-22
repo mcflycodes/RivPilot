@@ -26,7 +26,9 @@ card
                       already steering on it never does, so a port started mid-drive would take the torque
                       channel and stay there. Once, during the first second and not before the recorded
                       frame that shows it, when the car's own messages show the rack steering on the angle
-                      channel, the port is told before its step that steering was already on. A fault, a
+                      channel, the port is told before its step that steering was already on. The first
+                      second is the recording's: it ends at a log time the worker read from the recording,
+                      however few cycles the port has run by then, and after 100 cycles in any case. A fault, a
                       pause, hands on the wheel or an override in any cycle before that, steering or idle,
                       before or after the recorded frame, or steering switched off, ends this for good.
 controlsd
@@ -241,12 +243,21 @@ def already_steering(controller, CS):
 
 
 CLOCK_SLACK_NS = 60_000_000_000
+START_UP_NS = 1_000_000_000  # the first second, in the recording's time: what START_UP_FRAMES is in cycles of 100 Hz
 
 
 def steer_channel(value):
   """Once, from the car's own messages, before the port's step. value: at, the log time (ns) of the recorded
-  frame that shows steering on the angle channel. See the module text."""
+  frame that shows steering on the angle channel; until, the log time (ns) the first second of the replay ends
+  at. See the module text."""
   if not value:
+    return
+  try:
+    at, until = int(value["at"]), int(value["until"])
+    if isinstance(value["at"], bool | float) or isinstance(value["until"], bool | float) or not at <= until <= at + START_UP_NS:
+      raise ValueError
+  except (KeyError, TypeError, ValueError):
+    tell("steer_channel", False, "the worker did not say by when the rack has to be seen steering")
     return
   try:
     cls = importlib.import_module("opendbc.car.rivian.ext_controller").ExternalController
@@ -254,12 +265,14 @@ def steer_channel(value):
     tell("steer_channel", False, "this build has no such steering controller")
     return
   original = cls.update
-  at = int(value["at"])
   state = {"open": True, "frames": 0, "steered": False}
 
   def decide(controller, CS, lat_active, now, paused):
     state["frames"] += 1
-    if state["frames"] > START_UP_FRAMES:
+    # the first second by the recording's time, and by the port's cycles: whichever ends first. (A time that
+    # is not the recording's at all is said to be that, below, and is given nothing either.)
+    on_its_clock = isinstance(now, int) and not isinstance(now, bool) and abs(now - at) <= CLOCK_SLACK_NS
+    if state["frames"] > START_UP_FRAMES or (on_its_clock and now > until):
       return "the rack was not seen steering on the angle channel in the first second"
     try:
       # a fault, a pause, hands or an override count in every cycle up to the decision: while steering is
@@ -270,7 +283,7 @@ def steer_channel(value):
       if not lat_active:
         return "steering was switched off" if state["steered"] else WAIT
       state["steered"] = True
-      if not isinstance(now, int) or abs(now - at) > CLOCK_SLACK_NS:
+      if not on_its_clock:
         return "the port of this build does not run on the recording's time"
       if now < at:
         return WAIT  # the recording has not shown it yet

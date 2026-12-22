@@ -3513,7 +3513,7 @@ class TestPermissionAtTheStart(WarmStartCase):
     with mock.patch.object(warm_start.importlib, "import_module", side_effect=ImportError):
       warm_start.lateral_permission({"frames": self.FRAMES})
       warm_start.long_integrator({"i": 0.0, "at": 0, "until": 1, "trigger": "selfdriveState"})
-      warm_start.steer_channel({"channel": "angle", "at": 0})
+      warm_start.steer_channel({"channel": "angle", "at": 0, "until": 1})
       self.assertFalse(warm_start.after_init("missing.module", "Missing", lambda _: None))
     self.assertEqual([d["applied"] for d in self.decisions], [False, False, False])
 
@@ -3885,7 +3885,9 @@ class TestStartEvidence(unittest.TestCase):
 
   def test_steering_on_the_angle_channel_in_the_first_cycles(self):
     permission, steering, why = self.evidence(message("carControl", 1004, latActive=True), self.sent(1012))
-    self.assertEqual((permission, steering), (None, {"channel": "angle", "at": 1012 * MS}))
+    # with the end of the replay's first second, counted from its first frame in the recording's time
+    self.assertEqual((permission, steering), (None, {"channel": "angle", "at": 1012 * MS, "until": 2000 * MS}))
+    self.assertEqual(steering["until"] - 1000 * MS, warm_start.START_UP_NS)
     self.assertIn("does not say", why)
 
   def test_what_is_not_evidence_of_the_start(self):
@@ -3975,11 +3977,13 @@ class TestSteerChannelStart(WarmStartCase):
   """A port started in the middle of a drive that was steering on the angle channel."""
   AT = 5_000_000_000
 
-  def port(self, hook=True, base=FakeController):
+  UNTIL = AT + 990_000_000  # the replay began 10 ms before the recorded frame, and its first second ends here
+
+  def port(self, hook=True, base=FakeController, seed=None):
     controller = type("ExternalController", (base,), {})
     fake_module(self, "opendbc.car.rivian.ext_controller", ExternalController=controller)
     if hook:
-      warm_start.steer_channel({"channel": "angle", "at": self.AT})
+      warm_start.steer_channel({"channel": "angle", "at": self.AT, "until": self.UNTIL} if seed is None else seed)
     return controller()
 
   def run_frames(self, c, frames, now=AT):
@@ -4074,6 +4078,56 @@ class TestSteerChannelStart(WarmStartCase):
     c = self.port()
     frames = [(False, rack())] * (warm_start.START_UP_FRAMES - 1) + [(True, rack())] * 2
     self.assertEqual(self.run_frames(c, frames)[-2:], ["angle", "angle"])
+
+  def test_the_first_second_is_the_recordings_and_not_a_number_of_cycles(self):
+    # A port whose cycles come slowly, or that skips some, has run few of them when the second is over. The
+    # recorded moment is long past then: what the rack shows now is not what the recording showed at the start.
+    late = "the rack was not seen steering on the angle channel in the first second"
+    for step_ms, cycles in ((30, 80), (100, 20), (500, 4), (2400, 2)):
+      with self.subTest(step_ms=step_ms):
+        c = self.port()
+        times = [self.AT + i * step_ms * 1_000_000 for i in range(cycles)]
+        self.assertLess(cycles, warm_start.START_UP_FRAMES)
+        # steering is not wanted while the second runs out, and wanted in the last cycle, after it
+        channels = [c.update(rack(), i == cycles - 1, None, now) for i, now in enumerate(times)]
+        self.assertGreater(times[-1], self.UNTIL)
+        self.assertEqual((channels[-1], self.said("steer_channel")), ("torque", [(False, late)]))
+        self.decisions.clear()
+    # to the nanosecond: at the end of the second it is given, one past it is not
+    for now, expected in ((self.UNTIL, ("angle", [(True, "")])), (self.UNTIL + 1, ("torque", [(False, late)]))):
+      with self.subTest(now=now - self.UNTIL):
+        c = self.port()
+        self.assertEqual((c.update(rack(), True, None, now), self.said("steer_channel")), expected)
+        self.decisions.clear()
+    # slow cycles inside the second are cycles like any other
+    c = self.port()
+    self.assertEqual([c.update(rack(), i == 3, None, self.AT + i * 300_000_000) for i in range(4)][-1], "angle")
+    self.assertEqual(self.said("steer_channel"), [(True, "")])
+    self.decisions.clear()
+    # and the number of cycles still ends it where the time has not: 101 cycles at one moment
+    c = self.port()
+    frames = [(False, rack())] * warm_start.START_UP_FRAMES + [(True, rack())]
+    self.assertEqual((self.run_frames(c, frames)[-1], self.said("steer_channel")), ("torque", [(False, late)]))
+
+  def test_a_seed_that_does_not_say_by_when_is_not_used(self):
+    said = [(False, "the worker did not say by when the rack has to be seen steering")]
+    for name, seed in {"no end": {"channel": "angle", "at": self.AT}, "an end before the recorded frame": {"at": self.AT, "until": self.AT - 1},
+                       "an end more than a second after it": {"at": self.AT, "until": self.AT + warm_start.START_UP_NS + 1},
+                       "an end that is no time": {"at": self.AT, "until": "soon"},
+                       "an end that is no whole number": {"at": self.AT, "until": float(self.UNTIL)},
+                       "a moment that is no whole number": {"at": float(self.AT), "until": self.UNTIL}, "yes for an end": {"at": 0, "until": True},
+                       "nothing for an end": {"at": self.AT, "until": None}}.items():
+      with self.subTest(case=name):
+        c = self.port(seed=seed)
+        # the port is left to itself: it takes the torque channel, as it would without the hook
+        self.assertEqual(self.run_frames(c, [(True, rack())] * 2), ["torque", "torque"])
+        self.assertEqual(self.said("steer_channel"), said)
+        self.decisions.clear()
+    # the longest it may be, and the shortest
+    for seed in ({"at": self.AT, "until": self.AT + warm_start.START_UP_NS}, {"at": self.AT, "until": self.AT}):
+      c = self.port(seed=seed)
+      self.assertEqual((self.run_frames(c, [(True, rack())]), self.said("steer_channel")), (["angle"], [(True, "")]))
+      self.decisions.clear()
 
   def test_a_port_that_would_not_start_an_angle_request_there_is_left_alone(self):
     c = self.port(base=type("Outside", (FakeController,), {"_angle_can_start": lambda self, CS: False}))

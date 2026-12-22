@@ -44,6 +44,7 @@ SEED_MAX_AGE_S = 0.05
 SEED_CYCLE_MAX_AGE_S = 0.02
 # What the recording shows of the start has to be from the start: the frames of its first control cycles.
 START_EVIDENCE_MAX_AGE_S = 0.05
+STEER_START_NS = 1_000_000_000  # the first second of the replay: by then the rack has to have been seen steering (warm_start.py)
 PERMISSION_EVIDENCE_MAX_AGE_S = 0.25
 CARD_HZ = 100
 # A line the worker prints that starts with this is for the runner alone: the texts it has to keep out of
@@ -559,7 +560,7 @@ def start_evidence(msgs, t_first, wire):
   or that cannot be read is no evidence, and neither is a span the recording does not cover from its first
   cycle to its end. The times go with it because a sample says nothing about a moment before it: the port is
   given the permission only on samples that are not later than the messages it has read (warm_start.py).
-  steering: {"at": log time} when the recording was steering on the angle channel, else None, from the first
+  steering: {"at": log time, "until": log time} when the recording was steering on the angle channel, else None, from the first
   control cycle only, a valid request and a frame with the right length and checksum.
   msgs are in time order; t_first is the first replayed frame (ns)."""
   steering = None
@@ -588,7 +589,8 @@ def start_evidence(msgs, t_first, wire):
     sent, angle = frame
     # only a defined "on" in a well-formed frame counts: a reserved value or a bad checksum starts nothing
     if angle.get("enable") == 1 and angle.get("ok") == 1:
-      steering = {"channel": "angle", "at": int(max(control.logMonoTime, sent.logMonoTime))}
+      # until: the end of the replay's first second, in the recording's time (warm_start.START_UP_NS)
+      steering = {"channel": "angle", "at": int(max(control.logMonoTime, sent.logMonoTime)), "until": int(t_first) + STEER_START_NS}
   times = [t_first, *(t for t, _ in shown), t_first + PERMISSION_EVIDENCE_MAX_AGE_S * 1e9]
   at = [int(t) for t, _ in shown]
   shown = [on for _, on in shown]
