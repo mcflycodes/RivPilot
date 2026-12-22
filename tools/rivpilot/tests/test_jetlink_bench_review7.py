@@ -146,8 +146,15 @@ class TestAResultPathThatCannotBeWrittenIsRefusedBeforeAnythingIsAsked(Case):
       self.assertIsNone(private.unwritable(d / 'r.json'))
       self.assertIsNone(private.unwritable(d / 'a' / 'b' / 'r.json'))
       self.assert_in('is not a directory', str(private.unwritable(d / 'file' / 'r.json')))
-      self.assert_in('a name there may be 255', str(private.unwritable(d / ('é' * 120))))   # bytes, not characters: 240 of them, and the partial name more
-      self.assertIsNone(private.unwritable(d / ('é' * 100)))
+      # bytes, not characters, and the partial name's, whose length is the name's and the process id's
+      fits = (255 - (len(private.partial_path(d / 'n').name) - 1)) // 2
+      self.assert_in('a name there may be 255', str(private.unwritable(d / ('é' * (fits + 1)))))
+      self.assertIsNone(private.unwritable(d / ('é' * fits)))
+      for digits in (1, 5, 7, 10):   # whatever the process id, the name that fits is the one whose partial name does
+        with mock.patch.object(os, 'getpid', lambda digits=digits: 10 ** digits - 1):
+          longest = 255 - len(f"..{10 ** digits - 1}.partial")
+          self.assertIsNone(private.unwritable(d / ('n' * longest)), digits)
+          self.assert_in('a name there may be 255', str(private.unwritable(d / ('n' * (longest + 1)))), digits)
       with self.assertRaises(private.PrivateOutputError):
         private.unwritable(private.ROOT / 'r.json')
 
