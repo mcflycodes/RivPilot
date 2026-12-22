@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import secrets as secrets_lib
 from collections import Counter
 from pathlib import Path
@@ -63,7 +64,10 @@ def markdown(report) -> str:
             f"- Verdict: **{report['verdict']}** ({counts['pass']} pass, {counts['fail']} fail, {counts.get('invalid', 0)} could not be judged, "
             + f"{counts['not_run']} not run; {known})",
             f"- Recordings out of bounds for the build that made them: {counts.get('recorded_out_of_bounds', 0)} "
-            + "(counted whatever the verdict of the scenario)", ""]
+            + "(counted whatever the verdict of the scenario)",
+            f"- Replay not shown to reproduce the recording: {counts.get('fidelity_not_established', 0)} scenarios "
+            + ("(not judged: this is a release run)" if report.get("release") else "(compared build against build only; not a verdict to release on)"),
+            ""]
   for warning in report.get("warnings", []):
     lines.append(f"> Warning: {warning}")
   if report.get("warnings"):
@@ -145,10 +149,37 @@ def clean(value, secrets=()):
   return value
 
 
+NAMED = re.compile(r"`report\.json` of this run: sha256 `([0-9a-f]{64})`")
+
+
+def pair_problem(out_dir: Path) -> str | None:
+  """Why report.json and report.md in a directory are not one run's pair, or None when they are. The two are
+  read under the lock they are replaced under."""
+  json_path, md_path = out_dir / "report.json", out_dir / "report.md"
+  try:
+    with open(out_dir / ".report.lock", "a") as lock:
+      fcntl.flock(lock, fcntl.LOCK_EX)
+      try:
+        data, text = json_path.read_bytes(), md_path.read_text()
+      finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+  except OSError as e:
+    return f"the report cannot be read: {e}"
+  named = NAMED.findall(text)
+  if len(named) != 1:
+    return "report.md does not name the report.json it was written with"
+  if named[0] != hashlib.sha256(data).hexdigest():
+    return "report.md was written with another report.json than the one beside it: the two are from different runs, or a run was cut off between them"
+  return None
+
+
 def write(report, out_dir: Path, secrets=()) -> tuple[Path, Path]:
-  """Both files of one run, put in place together. Two runs that write to the same directory each leave a
-  whole pair, never one file of each: the pair is replaced under a lock, and report.md names the digest of
-  the report.json it was written with, so a pair read while another run was writing can be told apart."""
+  """Both files of one run, each put in place whole, one after the other under a lock. Two runs that write
+  to the same directory therefore do not interleave, and a reader that takes the lock sees a pair of one run.
+
+  The two replacements are still two steps. A run that is killed between them leaves the new report.json
+  beside the old report.md. Nothing can prevent that; it can be seen: report.md names the digest of the
+  report.json it was written with, and pair_problem() checks it."""
   out_dir.mkdir(parents=True, exist_ok=True)
   json_path, md_path = out_dir / "report.json", out_dir / "report.md"
   report = clean(report, secrets)

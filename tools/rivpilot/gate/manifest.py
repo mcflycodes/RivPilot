@@ -167,5 +167,12 @@ def validate(manifest: dict, base: Path) -> dict:
   return {**manifest, "scenarios": out}
 
 
+def content_digest(manifest: dict, scenarios: list) -> str:
+  """Names what a run was judged on: the scenarios run, each with its window, moments, parameters and its
+  own limits and tolerances, and the limits, recorded limits and tolerances the manifest sets for all of
+  them. Two reports with the same digest were held to the same rules on the same scenarios."""
+  return digest({"scenarios": scenarios, **{key: manifest.get(key, {}) for key in ("tolerances", "bounds", "recorded_bounds", "defaults")}})
+
+
 def digest(value) -> str:
   return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:16]

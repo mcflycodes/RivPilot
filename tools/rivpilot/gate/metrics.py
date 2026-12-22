@@ -339,29 +339,65 @@ def validity(sig: Signals, scenario: Mapping) -> list[str]:
     if recorded and not replayed:
       out.append(f"the recording has {name} frames on the wire and the replay sent none")
     for prefix, present in (("log", recorded), ("out", replayed)):
+      t, enable = sig.raw(prefix, f"wire/{name}", "enable")
       if not present:
+        # No frame in the window. The metrics hold the last frame from before it for as long as the window
+        # runs: one that is not plainly off would count as a request in force throughout, measured nowhere.
+        before = enable[t < t0] if len(enable) == len(t) else np.array([1.0] * int((t < t0).any()))
+        if len(before) and before[-1] != 0.0:
+          out.append(f"{prefix}/wire/{name} has no frame in the window and its last frame before it is not off: "
+                     + "a request held from before the window is not a measurement")
         continue
       out += series_problems(sig, prefix, f"wire/{name}", WIRE_COLUMNS, t0, t1)
-      t, enable = sig.raw(prefix, f"wire/{name}", "enable")
       if len(enable) == len(t) and np.any(~np.isin(enable[(t >= t0) & (t <= t1)], (0.0, 1.0))):
         out.append(f"{prefix}/wire/{name} has an enable value the wire profile does not define")
-      hidden = hidden_pulses(t, enable, make_grid(t0, t1)) if len(enable) == len(t) else 0
-      if hidden:
-        out.append(f"{prefix}/wire/{name} is switched on {hidden} times for less than one step of the comparison, which the comparison cannot see")
+      _, cmd = sig.raw(prefix, f"wire/{name}", "cmd")
+      if len(enable) == len(t) == len(cmd):
+        switches, excursions = hidden_changes(t, enable, cmd, make_grid(t0, t1), HIDDEN_COMMAND.get(name, 0.0))
+        if switches:
+          out.append(f"{prefix}/wire/{name} is switched {switches} times between two steps of the comparison, where no step sees it")
+        if excursions:
+          out.append(f"{prefix}/wire/{name} has {excursions} commands between two steps of the comparison that no step sees "
+                     + "and that lie outside the commands around them")
   return out
 
 
-def hidden_pulses(t: np.ndarray, enable: np.ndarray, grid: np.ndarray) -> int:
-  """How often a wire signal is switched on without the grid showing it. The grid holds the last frame at
-  each of its steps, so a frame is seen when a step falls between it and the next frame. A request that goes
-  on and off again between two steps is on the bus and in no comparison."""
+# How far a command no step sees may lie outside the commands the steps do see on either side of it before it
+# counts as hidden: what two builds may differ by at their worst frames (the p95 tolerances of the comparison).
+HIDDEN_COMMAND = {"angle": 1.5, "torque": 30.0, "accel": 0.3}
+
+
+def hidden_changes(t: np.ndarray, enable: np.ndarray, cmd: np.ndarray, grid: np.ndarray, tolerance: float) -> tuple[int, int]:
+  """What a wire signal does between two steps of the comparison without any step showing it: (how often it
+  is switched, how many commands in force leave the range of their neighbours).
+
+  The grid holds the last frame at each of its steps, so a frame is seen when a step falls between it and the
+  next frame. Frames no step sees are on the bus all the same. Between the two seen frames around them the
+  grid shows at most one switch, from the one's state to the other's: every switch beyond that is hidden,
+  whichever way it goes (on and off again, or off and on again). A command in force in an unseen frame that
+  lies outside the commands of the seen frames around it, by more than the tolerance, is a request the
+  comparison never measures.
+
+  The frames around it bracket it with the command they carry, in force or not: where a request is switched
+  on or off, the field runs on from the value it had (the first frame in force steps from the last one that
+  was not), and an unseen frame on that way lies between two values the steps do see."""
   if len(t) == 0 or len(grid) == 0:
-    return 0
-  inside = (t >= grid[0]) & (t <= grid[-1])
+    return 0, 0
   following = np.concatenate((t[1:], [np.inf]))
   seen = np.searchsorted(grid, t, side="left") < np.searchsorted(grid, following, side="left")
-  on = (enable == 1.0) & inside
-  return sum(1 for start, stop in runs(on) if not seen[start:stop].any())
+  unseen = ~seen & (t >= grid[0]) & (t <= grid[-1])
+  switches = excursions = 0
+  for start, stop in runs(unseen):
+    ends = [i for i in (start - 1, stop) if 0 <= i < len(t)]
+    states = [enable[i] for i in ([start - 1] if start > 0 else [])] + list(enable[start:stop]) + [enable[i] for i in ([stop] if stop < len(t) else [])]
+    shown = int(len(ends) == 2 and enable[ends[0]] != enable[ends[1]])
+    if int(np.count_nonzero(np.diff(states))) > shown:
+      switches += 1
+    around = [cmd[i] for i in ends if np.isfinite(cmd[i])]
+    if around:
+      inside = cmd[start:stop][enable[start:stop] == 1.0]
+      excursions += int(np.count_nonzero((inside < min(around) - tolerance) | (inside > max(around) + tolerance) | ~np.isfinite(inside)))
+  return switches, excursions
 
 
 def same_recording(base: Signals, cand: Signals, scenario: Mapping) -> list[str]:
@@ -601,9 +637,14 @@ def paired_metrics(base: Signals, cand: Signals, scenario: Mapping, prefixes: tu
   return paired(base, cand, scenario, prefixes)[0]
 
 
-def paired(base: Signals, cand: Signals, scenario: Mapping, prefixes: tuple[str, str] = ("out", "out")) -> tuple[dict[str, float], dict[str, int]]:
+def paired(base: Signals, cand: Signals, scenario: Mapping, prefixes: tuple[str, str] = ("out", "out"),
+           lost: dict[str, int] | None = None) -> tuple[dict[str, float], dict[str, int]]:
   """The paired metrics, and for each one the number of frames it rests on. A metric without frames has no
   value; the count says that this is why.
+
+  lost, when given, is filled with the frames a difference should cover and cannot: both sides have the thing
+  compared there (a lead, a request in force) and a value of it is not a number. Left out of the difference
+  without a word, such frames would pass as agreement.
 
   Longitudinal metrics come twice. The plain ones cover the approach, up to the recorded rest or the driver's
   takeover, where the stop metrics are worked out. The "departure" ones cover the rest of the window:
@@ -620,11 +661,14 @@ def paired(base: Signals, cand: Signals, scenario: Mapping, prefixes: tuple[str,
   def on(name):
     return wire_on(base, grid, pb, name), wire_on(cand, grid, pc, name)
 
-  def spread(name, diff, mask, keys=("median", "p95abs")):
+  def spread(name, diff, mask, keys=("median", "p95abs"), present=True):
     values = stats(diff, mask)
     for key in keys:
       out[f"{name}_{key}"] = values[key]
       frames[f"{name}_{key}"] = int((mask & np.isfinite(diff)).sum())
+    # present: the mask says both sides have the thing compared, so every frame of it has to have a value
+    if present and lost is not None and (mask & ~np.isfinite(diff)).any():
+      lost[name] = int((mask & ~np.isfinite(diff)).sum())
 
   def part(name, mask, of):
     out[name] = share(mask, of)
@@ -670,7 +714,7 @@ def paired(base: Signals, cand: Signals, scenario: Mapping, prefixes: tuple[str,
     spread(f"wire_accel{label}_diff", c_req - b_req, b_wire & c_wire & span)
     part(f"accel_channel{label}_mismatch_share", b_wire != c_wire, (b_wire | c_wire | scene.logged_on) & span)
     part(f"long_active{label}_mismatch_share", b_long != c_long, (b_long | c_long | scene.logged_on) & span)
-    spread(f"plan_accel{label}_diff", c_plan - b_plan, span)
+    spread(f"plan_accel{label}_diff", c_plan - b_plan, span, present=False)
 
   b_lead, c_lead = (truthy(x) for x in both("radarState", "lead0.status"))
   part("lead_mismatch_share", b_lead != c_lead, np.ones(len(grid), dtype=bool))

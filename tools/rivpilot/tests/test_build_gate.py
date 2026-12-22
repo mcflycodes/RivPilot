@@ -39,13 +39,22 @@ def wait_for(name):
       return
     time.sleep(0.01)
   sys.exit(9)
+mode, _, target = os.environ.get("GATE_FAKE", ":").partition(":")
+mode = mode if target == tree.name else ""
+if json.loads(Path(sys.argv[1]).read_text()).get("identify"):
+  # asked only whose car the recording is: no replay, no result, and not counted as a start
+  with open(os.environ["GATE_FAKE_RUNS"] + ".identify", "a") as f:
+    f.write(f"{tree.name}\\n")
+  if mode == "no-identity" or os.environ.get("GATE_FAKE_NO_IDENTITY"):
+    sys.exit(1)
+  if os.environ.get("GATE_FAKE_CAR"):
+    print("\x1egate-keep-out:" + json.dumps([os.environ["GATE_FAKE_CAR"]]), flush=True)
+  sys.exit(0)
 if sync:  # two workers in step: neither reads its job before both are running
   (Path(sync) / f"{tree.name}.started").touch()
   wait_for("go")
 job = json.loads(Path(sys.argv[1]).read_text())
 out = Path(job["out_dir"])
-mode, _, target = os.environ.get("GATE_FAKE", ":").partition(":")
-mode = mode if target == tree.name else ""
 with open(os.environ["GATE_FAKE_RUNS"], "a") as f:
   f.write(f"{tree.name}/{job['id']}\\n")
 if job["id"] == "broken":
@@ -93,8 +102,9 @@ for prefix in ("log", "out"):
   series(prefix, "wire/angle", enable=1, cmd=1.0 + (shift if prefix == "out" else 0.0), ok=1)
   series(prefix, "wire/torque", enable=0, cmd=0, ok=1)
   series(prefix, "wire/accel", enable=1, cmd=0, ok=1)
-series("out", "longitudinalPlan", aTarget=0, msgValid=1)
-series("out", "radarState", **{"lead0.status": 0, "lead0.dRel": 0, "msgValid": 1})
+for prefix in ("log", "out"):
+  series(prefix, "longitudinalPlan", aTarget=0, msgValid=1)
+  series(prefix, "radarState", **{"lead0.status": 0, "lead0.dRel": 0, "msgValid": 1})
 series("out", "vehicleParameters", angleOffsetDeg=0.5, msgValid=1)
 np.savez_compressed(out / "signals.npz", **arrays)
 meta = {"status": "ok", "notes": [], "seconds": 0.1, "nonce": job["nonce"], "brand": "rivian", "wire": ["accel", "angle", "torque"],
@@ -107,6 +117,13 @@ def read(segment):  # the bytes this worker "replayed", named by their digest as
   except OSError:
     return segment.encode()
 meta["segments_sha256"] = [hashlib.sha256(read(s)).hexdigest() for s in job["segments"]]
+if mode == "unsettled":
+  meta["unsettled"] = ["the port took it back before the car's messages were complete"]
+if os.environ.get("GATE_FAKE_CAR"):  # a worker that replays tells the runner the car's number
+  print("\x1egate-keep-out:" + json.dumps([os.environ["GATE_FAKE_CAR"]]), flush=True)
+if mode == "garbage":  # a signals file that is no archive, under the digest the result names
+  (out / "signals.npz").write_bytes(b"not an archive")
+  meta["signals_sha256"] = hashlib.sha256(b"not an archive").hexdigest()
 if mode == "old-result":
   meta["nonce"] = "0" * 32
 if mode == "no-nonce":
@@ -201,8 +218,8 @@ def scenario(kind, t, **extra):
   return {"id": f"{kind}-1", "kind": kind, "segments": ["x"], "window": [float(t[0]), float(t[-1])], **extra}
 
 
-def evaluate(sc, base, cand, declared=(), commits=None, strict=False, manifest_extra=None):
-  return compare.evaluate(sc, manifest_extra or {}, Signals(base), Signals(cand), list(declared), commits, strict)
+def evaluate(sc, base, cand, declared=(), commits=None, strict=False, manifest_extra=None, **more):
+  return compare.evaluate(sc, manifest_extra or {}, Signals(base), Signals(cand), list(declared), commits, strict, **more)
 
 
 EVERYTHING = [{"kind": "*", "metric": "*", "reason": "everything is declared"}]
@@ -1448,29 +1465,98 @@ class TestPulsesBetweenSteps(unittest.TestCase):
           cand = copy(arrays)
           self.pulse(cand, prefix, "torque", 5.0, frames=frames, cmd=2.5)
           self.assertEqual(verdicts(sc, arrays, cand), {"INVALID"})
-          said = f"candidate: {prefix}/wire/torque is switched on 1 times for less than one step of the comparison, which the comparison cannot see"
+          said = f"candidate: {prefix}/wire/torque is switched 1 times between two steps of the comparison, where no step sees it"
           self.assertIn(said, evaluate(sc, arrays, cand)["invalid"])
     cand = copy(arrays)
     for at in (5.0, 7.0, 9.0):
       self.pulse(cand, "out", "torque", at)
-    self.assertTrue(any("switched on 3 times" in p for p in evaluate(sc, arrays, cand)["invalid"]))
+    self.assertTrue(any("is switched 3 times" in p for p in evaluate(sc, arrays, cand)["invalid"]))
+
+  def insert(self, arrays, key, times, enable, cmd):
+    """Extra frames of a wire signal at their own times."""
+    old = arrays[f"{key}/t"]
+    order = np.argsort(np.concatenate((old, times)), kind="stable")
+    for column, extra in (("enable", enable), ("cmd", cmd), ("ok", [1.0] * len(times))):
+      arrays[f"{key}/{column}"] = np.concatenate((arrays[f"{key}/{column}"], extra))[order]
+    arrays[f"{key}/t"] = np.concatenate((old, times))[order]
+
+  def test_off_and_on_again_between_two_steps_is_not_passed_over(self):
+    # the request is in force at every step; between two of them it is dropped and taken up again
+    t, arrays = drive()
+    sc = scenario("lane_keep", t)
+    for prefix in ("out", "log"):
+      for name in ("angle", "accel"):
+        with self.subTest(prefix=prefix, name=name):
+          cand = copy(arrays)
+          held = float(cand[f"{prefix}/wire/{name}/cmd"][100])
+          self.insert(cand, f"{prefix}/wire/{name}", np.array([1.002, 1.008]), [0.0, 1.0], [held, held])
+          self.assertEqual(verdicts(sc, arrays, cand), {"INVALID"})
+          self.assertIn(f"candidate: {prefix}/wire/{name} is switched 1 times between two steps of the comparison, where no step sees it",
+                        evaluate(sc, arrays, cand)["invalid"])
+
+  def test_a_command_no_step_sees_is_not_passed_over(self):
+    t, arrays = drive()
+    sc = scenario("lane_keep", t)
+    for name, far, near in (("angle", 45.0, 1.0), ("accel", -3.0, 0.2), ("angle", float("nan"), None)):
+      with self.subTest(name=name, far=far):
+        held = float(arrays[f"out/wire/{name}/cmd"][100])
+        cand = copy(arrays)
+        self.insert(cand, f"out/wire/{name}", np.array([1.002, 1.008]), [1.0, 1.0], [held + far, held])
+        self.assertEqual(verdicts(sc, arrays, cand), {"INVALID"})
+        said = f"candidate: out/wire/{name} has 1 commands between two steps of the comparison that no step sees and that lie outside the commands around them"
+        self.assertIn(said, evaluate(sc, arrays, cand)["invalid"])
+        if near is not None:
+          # inside what two builds may differ by at their worst frames, it is a frame like those around it
+          cand = copy(arrays)
+          self.insert(cand, f"out/wire/{name}", np.array([1.002, 1.008]), [1.0, 1.0], [held + near, held])
+          self.assertEqual(verdicts(sc, arrays, cand), {"PASS"})
+
+  def test_the_first_frame_in_force_steps_from_the_last_that_was_not(self):
+    # switched on between two steps: the unseen frame lies between the value before and the value after
+    grid = metrics.make_grid(0.0, 2.0)
+    t = np.array([0.98, 0.99, 1.00, 1.003, 1.01, 1.02])
+    enable = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    ramp = np.array([3.8, 3.8, 3.8, 1.3, -1.2, -3.7])
+    self.assertEqual(metrics.hidden_changes(t, enable, ramp, grid, 1.5), (0, 0))
+    self.assertEqual(metrics.hidden_changes(t, enable[::-1].copy(), ramp[::-1].copy(), grid, 1.5), (0, 0))
+    # and one that leaves both is not on that way
+    for odd in (9.0, -9.0, float("nan")):
+      spike = ramp.copy()
+      spike[3] = odd
+      self.assertEqual(metrics.hidden_changes(t, enable, spike, grid, 1.5), (0, 1))
+    # an unseen frame that is not in force asks for nothing
+    off = enable.copy()
+    off[3] = 0.0
+    spike = ramp.copy()
+    spike[3] = 90.0
+    self.assertEqual(metrics.hidden_changes(t, off, spike, grid, 1.5), (0, 0))
+
+  def test_one_switch_between_two_steps_is_the_switch_the_steps_show(self):
+    grid = metrics.make_grid(0.0, 2.0)
+    t = np.array([0.99, 1.00, 1.002, 1.008, 1.01, 1.02])
+    cmd = np.zeros(len(t))
+    for enable, expected in (([1, 1, 0, 0, 0, 0], 0), ([0, 0, 1, 1, 1, 1], 0), ([1, 1, 1, 0, 0, 0], 0), ([1, 1, 0, 1, 0, 0], 1), ([1, 1, 0, 1, 1, 1], 1),
+                             ([0, 0, 1, 0, 0, 0], 1), ([0, 0, 0, 1, 1, 1], 0)):
+      with self.subTest(enable=enable):
+        self.assertEqual(metrics.hidden_changes(t, np.array(enable, dtype=float), cmd, grid, 0.0)[0], expected)
 
   def test_what_the_steps_do_see_is_no_pulse(self):
     t, arrays = drive()
     grid = metrics.make_grid(float(t[0]), float(t[-1]))
     # on from one frame to the next, at the frame rate: every frame is seen by a step
-    self.assertEqual(metrics.hidden_pulses(t, np.ones(len(t)), grid), 0)
+    def hidden(times, enable):
+      return metrics.hidden_changes(times, enable, np.zeros(len(times)), grid, 0.0)
+    self.assertEqual(hidden(t, np.ones(len(t))), (0, 0))
     alternating = (np.arange(len(t)) % 2).astype(float)
-    self.assertEqual(metrics.hidden_pulses(t, alternating, grid), 0)
+    self.assertEqual(hidden(t, alternating), (0, 0))
     # frames faster than the steps and on throughout: seen
     fast = np.arange(float(t[0]), float(t[-1]), 0.002)
-    self.assertEqual(metrics.hidden_pulses(fast, np.ones(len(fast)), grid), 0)
+    self.assertEqual(hidden(fast, np.ones(len(fast))), (0, 0))
     # one frame on among fast frames that are off: not seen, unless a step falls right after it
     one = np.zeros(len(fast))
-    hidden = int(np.searchsorted(fast, 5.0)) + 1
-    one[hidden] = 1.0
-    self.assertEqual(metrics.hidden_pulses(fast, one, grid), 1)
-    self.assertEqual(metrics.hidden_pulses(np.array([]), np.array([]), grid), 0)
+    one[int(np.searchsorted(fast, 5.0)) + 1] = 1.0
+    self.assertEqual(hidden(fast, one), (1, 0))
+    self.assertEqual(hidden(np.array([]), np.array([])), (0, 0))
     sc = scenario("lane_keep", t)
     self.assertEqual(verdicts(sc, arrays, arrays), {"PASS"})
 
@@ -2596,6 +2682,19 @@ class TestNotRunKeepsTheRoad(RunnerCase):
           self.assertEqual(data["counts"]["recorded_out_of_bounds"], 1)
           self.assertIn("out of bounds in the recording: lane_eligible_s", text)
 
+  def test_the_recorded_miss_is_kept_when_one_output_cannot_be_opened(self):
+    # the other build's output is whole, and so is what it holds of the recording
+    for failing in ("same", "same2"):
+      for extra in ((), ("--strict",)):
+        with self.subTest(failing=failing, strict=bool(extra)):
+          code, data, text = self.run_with(f"garbage:{failing}", *extra)
+          result = data["results"][0]
+          self.assertEqual((code, data["verdict"], result["verdict"]), (2, "NOT RUN", "NOT RUN"))
+          self.assertIn("the replay output could not be read", result["error"])
+          self.assertEqual([(m["metric"], m["by"]) for m in result["recorded_out_of_bounds"]], [("lane_eligible_s", "baseline")])
+          self.assertEqual(data["counts"]["recorded_out_of_bounds"], 1)
+          self.assertIn("out of bounds in the recording: lane_eligible_s", text)
+
   def test_with_no_replay_at_all_there_is_nothing_to_say(self):
     sc = {"id": "one", "kind": "lane_keep", "window": [0, 5]}
     for metas in ([], [{"status": "error"}], [{"status": "ok"}], [{"status": "ok", run.SIGNALS: b"not an archive"}]):
@@ -2939,7 +3038,8 @@ class FakeGrant:
 
 class FakeCarState:
   """The port's car state as far as the permission goes. Each update is given what the port concludes in
-  that cycle: "lost" takes the permission back, anything else leaves it."""
+  that cycle: "lost" takes the permission back and blocks it, "cancel" takes it back, "grant" gives it as the
+  port does by itself, anything else leaves it."""
   angle = True
 
   def __init__(self):
@@ -2948,6 +3048,10 @@ class FakeCarState:
   def update(self, vdm_adas_status, ret, can_parsers):
     if ret == "lost":
       self.grant.granted, self.grant.blocked = False, True
+    elif ret == "cancel":
+      self.grant.granted = False
+    elif ret == "grant" and not self.grant.blocked:
+      self.grant.granted = True
     return []
 
 
@@ -3011,56 +3115,114 @@ class WarmStartCase(unittest.TestCase):
 
 
 class TestPermissionAtTheStart(WarmStartCase):
-  """The permission is state from before the replay. What the port decides about it on a complete bus is the
-  port's decision and is never put back."""
+  """The permission is state from before the replay. It is given once, before the port's step on its first
+  complete bus. What the port decides is never put back, whenever it decides it."""
+  FRAMES = 25
+  TOOK_BACK = warm_start.UNSETTLED_START + ": the port took it back before the car's messages were complete"
 
-  def port(self, base=FakeCarState, hook=True):
+  def port(self, base=FakeCarState, hook=True, same_build=False):
     car_state = type("HarnessCarState", (base,), {})
     fake_module(self, "opendbc.car.rivian.harness_carstate", HarnessCarState=car_state)
     fake_module(self, "opendbc.car", Bus=types.SimpleNamespace(pt="pt"))
     if hook:
-      warm_start.lateral_permission(True)
+      warm_start.lateral_permission({"frames": self.FRAMES, "same_build": same_build})
     return car_state()
 
   def run_cycles(self, port, cycles):
     """cycles: (what the port concludes, whether its readers have filled). Returns granted after each."""
     return [port.update([], verdict, {"pt": types.SimpleNamespace(can_valid=complete)}) or port.grant.granted for verdict, complete in cycles]
 
-  def test_it_is_there_from_the_start_and_survives_the_readers_filling(self):
+  def unsettled(self):
+    return [bool(d.get("unsettled")) for d in self.decisions if d["hook"] == "lateral_permission"]
+
+  def test_nothing_is_given_before_the_bus_is_complete(self):
     port = self.port()
-    self.assertEqual((port.grant.granted, port.grant.blocked), (True, False))
-    # half a bus makes the port take it back; that is no decision about the drive
-    self.assertEqual(self.run_cycles(port, [("lost", False)] * 3 + [("keep", True)] * 3), [True] * 6)
-    self.assertEqual(self.said("lateral_permission"), [(True, "")])
+    self.assertEqual((port.grant.granted, port.grant.blocked), (False, False))
+    self.assertEqual(self.run_cycles(port, [("keep", False)] * 3 + [("keep", True)] * 3), [False] * 3 + [True] * 3)
+    self.assertEqual((self.said("lateral_permission"), self.unsettled()), ([(True, "")], [False]))
+
+  def test_what_the_port_took_back_while_filling_is_not_given_again(self):
+    cases = {
+      "taken back in the second frame, complete in the third": ([("keep", False), ("lost", False), ("keep", True), ("keep", True)], [False] * 4),
+      "taken back in the first frame": ([("lost", False), ("keep", True), ("keep", True)], [False] * 3),
+      "had by itself, then taken back": ([("grant", False), ("lost", False), ("keep", True), ("keep", True)], [True, False, False, False]),
+      "had by itself, then cancelled": ([("grant", False), ("cancel", False), ("keep", False), ("keep", True)], [True, False, False, False]),
+      "taken back, and complete only much later": ([("lost", False)] + [("keep", False)] * 10 + [("keep", True)] * 3, [False] * 14),
+    }
+    for name, (cycles, expected) in cases.items():
+      with self.subTest(case=name):
+        self.decisions.clear()
+        port = self.port()
+        self.assertEqual(self.run_cycles(port, cycles + [("keep", True)] * 150), expected + [False] * 150)
+        # one decision, and it says that the replay did not start as recorded
+        self.assertEqual((self.said("lateral_permission"), self.unsettled()), ([(False, self.TOOK_BACK)], [True]))
+
+  def test_the_build_that_made_the_recording_took_it_back_on_half_a_bus_only(self):
+    # the same code kept the permission on these frames with a complete bus: the recording shows it
+    port = self.port(same_build=True)
+    self.assertEqual(self.run_cycles(port, [("keep", False), ("lost", False), ("keep", True), ("keep", True)]), [False, False, True, True])
+    self.assertEqual((self.said("lateral_permission"), self.unsettled()), ([(True, "")], [False]))
+    # and what it then decides on the complete bus is its own: given before its step, taken back by its step
+    self.decisions.clear()
+    port = self.port(same_build=True)
+    self.assertEqual(self.run_cycles(port, [("lost", False), ("lost", True), ("keep", True), ("keep", True)]), [False] * 4)
+    self.assertTrue(port.grant.blocked)
 
   def test_a_revocation_on_a_complete_bus_stands(self):
     # the negative control: the port takes the permission back for a real reason, early in the replay
-    for first_complete, revoked_at in ((0, 0), (2, 2), (2, 4), (0, 50)):
-      with self.subTest(first_complete=first_complete, revoked_at=revoked_at):
-        self.decisions.clear()
-        port = self.port()
-        cycles = [("lost" if i == revoked_at else "keep", i >= first_complete) for i in range(warm_start.START_UP_FRAMES + 20)]
-        seen = self.run_cycles(port, cycles)
-        self.assertEqual(seen[:revoked_at], [True] * revoked_at)
-        # from that cycle to the end, also through the rest of the first second
-        self.assertEqual(seen[revoked_at:], [False] * (len(cycles) - revoked_at))
-        self.assertTrue(port.grant.blocked)
+    for same_build in (False, True):
+      for first_complete, revoked_at in ((0, 0), (2, 2), (2, 4), (0, 50)):
+        with self.subTest(first_complete=first_complete, revoked_at=revoked_at, same_build=same_build):
+          self.decisions.clear()
+          port = self.port(same_build=same_build)
+          cycles = [("lost" if i == revoked_at else "keep", i >= first_complete) for i in range(150)]
+          seen = self.run_cycles(port, cycles)
+          self.assertEqual(seen[:revoked_at], [False] * first_complete + [True] * (revoked_at - first_complete))
+          self.assertEqual(seen[revoked_at:], [False] * (len(cycles) - revoked_at))
+          self.assertTrue(port.grant.blocked)
+          self.assertEqual(self.said("lateral_permission"), [(True, "")])
 
   def test_nothing_is_put_back_once_the_bus_was_complete(self):
     port = self.port()
     # complete, then messages drop out again and the port takes the permission back: its decision
-    seen = self.run_cycles(port, [("lost", False), ("keep", True), ("keep", False), ("lost", False), ("keep", False), ("keep", True)])
-    self.assertEqual(seen, [True, True, True, False, False, False])
+    seen = self.run_cycles(port, [("keep", True), ("keep", False), ("lost", False), ("keep", False), ("keep", True), ("keep", True)])
+    self.assertEqual(seen, [True, True, False, False, False, False])
+    self.assertEqual(len(self.decisions), 1)
+
+  def test_a_port_that_took_it_back_and_has_it_again_is_left_alone(self):
+    # all of it was the port's own doing: there is nothing to give and nothing unsettled
+    port = self.port()
+    self.assertEqual(self.run_cycles(port, [("grant", False), ("cancel", False), ("grant", False), ("keep", True), ("keep", True)]),
+                     [True, False, True, True, True])
+    self.assertEqual((self.said("lateral_permission"), self.unsettled()), ([(False, "the port had the permission by itself")], [False]))
+
+  def test_a_port_that_has_it_is_left_alone(self):
+    port = self.port()
+    self.assertEqual(self.run_cycles(port, [("grant", False), ("keep", True), ("cancel", True), ("keep", True)]), [True, True, False, False])
+    self.assertEqual((self.said("lateral_permission"), self.unsettled()), ([(False, "the port had the permission by itself")], [False]))
 
   def test_without_it_the_port_never_has_the_permission(self):
     port = self.port(hook=False)
     self.assertEqual(self.run_cycles(port, [("lost", False), ("keep", True)]), [False, False])
 
-  def test_a_bus_that_never_completes_is_not_covered_for_longer_than_the_first_second(self):
+  def test_a_bus_that_completes_too_late_or_never(self):
+    late = warm_start.UNSETTLED_START + ": the car's messages were not complete while the recording still showed it"
+    cases = (("never", [("keep", False)] * 200), ("after the frames the recording covers", [("keep", False)] * self.FRAMES + [("keep", True)] * 50))
+    for name, cycles in cases:
+      with self.subTest(case=name):
+        self.decisions.clear()
+        port = self.port(same_build=True)
+        self.assertEqual(self.run_cycles(port, cycles), [False] * len(cycles))
+        self.assertEqual((self.said("lateral_permission"), self.unsettled()), ([(False, late)], [True]))
+    # complete in the last frame the recording covers: given
+    self.decisions.clear()
     port = self.port()
-    seen = self.run_cycles(port, [("lost", False)] * (warm_start.START_UP_FRAMES + 5))
-    self.assertEqual((seen[warm_start.START_UP_FRAMES - 2], seen[warm_start.START_UP_FRAMES - 1], seen[-1]), (True, False, False))
-    self.assertEqual(self.said("lateral_permission"), [(False, "the car's messages were not complete within the first second")])
+    self.assertEqual(self.run_cycles(port, [("keep", False)] * (self.FRAMES - 1) + [("keep", True)]), [False] * (self.FRAMES - 1) + [True])
+    # a port that has it by itself when the frames run out is not held to a bus it never got
+    self.decisions.clear()
+    port = self.port()
+    self.run_cycles(port, [("grant", False)] * (self.FRAMES + 5))
+    self.assertEqual((self.said("lateral_permission"), self.unsettled()), ([(False, "the port had the permission by itself")], [False]))
 
   def test_builds_it_does_not_fit_are_left_alone(self):
     port = self.port(base=type("Stock", (FakeCarState,), {"angle": False}))
@@ -3077,10 +3239,14 @@ class TestPermissionAtTheStart(WarmStartCase):
 
     port = self.port(base=Other)
     port.update([], "keep", {"pt": types.SimpleNamespace(can_valid=False)})
+    port.update([], "keep", {"pt": types.SimpleNamespace(can_valid=True)})
     self.assertEqual((vars(port.grant), self.said("lateral_permission")), ({"allowed": False}, [(False, "this build keeps the permission differently")]))
     self.decisions.clear()
+    warm_start.lateral_permission(True)  # a value from a gate that does not say how long the evidence holds
+    self.assertEqual(self.said("lateral_permission"), [(False, "this build keeps the permission elsewhere")])
+    self.decisions.clear()
     with mock.patch.object(warm_start.importlib, "import_module", side_effect=ImportError):
-      warm_start.lateral_permission(True)
+      warm_start.lateral_permission({"frames": self.FRAMES})
       warm_start.long_integrator({"i": 0.0, "at": 0, "until": 1, "trigger": "selfdriveState"})
       warm_start.steer_channel({"channel": "angle", "at": 0})
       self.assertFalse(warm_start.after_init("missing.module", "Missing", lambda _: None))
@@ -3097,10 +3263,14 @@ class TestWarmStart(WarmStartCase):
       lines = [json.loads(line) for line in path.read_text().splitlines()]
       self.assertEqual(lines, [{"hook": "long_integrator", "applied": True, "why": ""},
                                {"hook": "steer_channel", "applied": False, "why": "hands are on the wheel"}])
-      hooks = {"card": {"lateral_permission": True, "steer_channel": {"channel": "angle"}}, "controlsd": {"long_integrator": {}}}
-      self.assertEqual(worker.hook_notes(hooks, path), ["warm start: lateral_permission was not applied: the replay never reached the moment for it",
-                                                        "warm start: long_integrator was applied once",
-                                                        "warm start: steer_channel was not applied: hands are on the wheel"])
+      hooks = {"card": {"lateral_permission": {"frames": 25}, "steer_channel": {"channel": "angle"}}, "controlsd": {"long_integrator": {}}}
+      self.assertEqual(worker.hook_notes(hooks, path), (["warm start: lateral_permission was not applied: the replay never reached the moment for it",
+                                                         "warm start: long_integrator was applied once",
+                                                         "warm start: steer_channel was not applied: hands are on the wheel"], []))
+      # a start that is not the recorded one is said apart from the notes: it decides whether the scenario is judged
+      with mock.patch.object(warm_start, "REPORT", [str(path)]):
+        warm_start.tell("lateral_permission", False, "taken back", unsettled=True)
+      self.assertEqual(worker.hook_notes(hooks, path)[1], ["taken back"])
 
 
 MS = 1_000_000
@@ -3330,7 +3500,7 @@ class TestWhoseSeed(RunnerCase):
       self.assertEqual(worker.seed_for(other, msgs, "selfdriveState"),
                        (None, "the builds compared are not both the build that made the recording, so each keeps its own integral term"))
 
-  def jobs(self, recorded_commit, commits):
+  def jobs(self, recorded_commit, commits, modified=()):
     """The jobs the runner writes for one scenario, per role."""
     path = self.root / "manifest.json"
     sc = {"id": "one", "kind": "lane_keep", "segments": [str(self.root / "segment.bin")], "window": [0, 5]}
@@ -3338,10 +3508,11 @@ class TestWhoseSeed(RunnerCase):
     described, replayed, seen = run.describe_build, run.replay_in, {}
 
     def describe(spec, role):
-      return {**described(spec, role), "commit": commits[Path(spec.partition("=")[0]).name]}
+      name = Path(spec.partition("=")[0]).name
+      return {**described(spec, role), "commit": commits[name], "dirty": name in modified or commits[name] is None}
 
     def spy(own, build, job, *args, **kwargs):
-      seen[build["role"]] = job["own_recording"]
+      seen[build["role"]] = (job["own_recording"], job["made_recording"])
       return replayed(own, build, job, *args, **kwargs)
 
     with (contextlib.redirect_stdout(io.StringIO()), mock.patch.object(run, "describe_build", describe), mock.patch.object(run, "replay_in", spy)):
@@ -3351,20 +3522,36 @@ class TestWhoseSeed(RunnerCase):
 
   def test_the_runner_says_whose_recording_it_is(self):
     other = "def5678" + "0" * 33
+    no, both = (False, False), (True, True)
     cases = {
-      "made by the baseline": (self.MADE_BY[:10], {"same": self.MADE_BY, "same2": other}, {"baseline": False, "candidate": False}),
-      "made by the candidate": (self.MADE_BY, {"same": other, "same2": self.MADE_BY}, {"baseline": False, "candidate": False}),
-      "made by neither": ("1234567", {"same": self.MADE_BY, "same2": other}, {"baseline": False, "candidate": False}),
-      "not said": (None, {"same": self.MADE_BY, "same2": other}, {"baseline": False, "candidate": False}),
-      "one build against itself": (self.MADE_BY, {"same": self.MADE_BY, "same2": self.MADE_BY}, {"baseline": True, "candidate": True}),
-      "one build against itself, by a prefix": (self.MADE_BY[:7], {"same": self.MADE_BY, "same2": self.MADE_BY}, {"baseline": True, "candidate": True}),
-      "a prefix that fits two different builds": ("abc1234", {"same": self.MADE_BY, "same2": "abc1234" + "f" * 33}, {"baseline": True, "candidate": True}),
-      "trees git does not know": (self.MADE_BY, {"same": None, "same2": None}, {"baseline": False, "candidate": False}),
+      "made by the baseline": (self.MADE_BY[:10], {"same": self.MADE_BY, "same2": other}, {"baseline": (False, True), "candidate": no}),
+      "made by the candidate": (self.MADE_BY, {"same": other, "same2": self.MADE_BY}, {"baseline": no, "candidate": (False, True)}),
+      "made by neither": ("1234567", {"same": self.MADE_BY, "same2": other}, {"baseline": no, "candidate": no}),
+      "not said": (None, {"same": self.MADE_BY, "same2": other}, {"baseline": no, "candidate": no}),
+      "one build against itself": (self.MADE_BY, {"same": self.MADE_BY, "same2": self.MADE_BY}, {"baseline": both, "candidate": both}),
+      "one build against itself, by a prefix": (self.MADE_BY[:7], {"same": self.MADE_BY, "same2": self.MADE_BY}, {"baseline": both, "candidate": both}),
+      "a prefix that fits two different builds": ("abc1234", {"same": self.MADE_BY, "same2": "abc1234" + "f" * 33},
+                                                  {"baseline": both, "candidate": both}),
+      "trees git does not know": (self.MADE_BY, {"same": None, "same2": None}, {"baseline": no, "candidate": no}),
     }
     for name, (recorded, commits, expected) in cases.items():
       with self.subTest(case=name):
         shutil.rmtree(self.root / "out", ignore_errors=True)
         self.assertEqual(self.jobs(recorded, commits), expected)
+
+  def test_a_modified_tree_is_not_the_build_its_commit_names(self):
+    # the recording's commit with changes on top: its state is not this tree's, whatever HEAD says
+    same = {"same": self.MADE_BY, "same2": self.MADE_BY}
+    for modified, expected in ((("same",), {"baseline": (False, False), "candidate": (False, True)}),
+                               (("same2",), {"baseline": (False, True), "candidate": (False, False)}),
+                               (("same", "same2"), {"baseline": (False, False), "candidate": (False, False)})):
+      with self.subTest(modified=modified):
+        shutil.rmtree(self.root / "out", ignore_errors=True)
+        self.assertEqual(self.jobs(self.MADE_BY, same, modified), expected)
+    modified = "its tree has changes that are not committed"
+    for build, expected in (({"commit": self.MADE_BY, "dirty": False}, ""), ({"commit": self.MADE_BY, "dirty": True}, modified),
+                            ({"commit": self.MADE_BY}, modified), ({"commit": None, "dirty": False}, "its tree is not a git checkout")):
+      self.assertEqual(run.not_its_commit(build), expected)
 
 
 class FakeWire:
@@ -3389,8 +3576,9 @@ class TestStartEvidence(unittest.TestCase):
     return types.SimpleNamespace(logMonoTime=int(t * MS), valid=True, which=lambda: "sendcan", sendcan={"enable": enable, "ok": ok})
 
   def test_steering_on_the_angle_channel_in_the_first_cycles(self):
-    permission, steering = self.evidence(message("carControl", 1004, latActive=True), self.sent(1012))
+    permission, steering, why = self.evidence(message("carControl", 1004, latActive=True), self.sent(1012))
     self.assertEqual((permission, steering), (False, {"channel": "angle", "at": 1012 * MS}))
+    self.assertIn("does not say", why)
 
   def test_what_is_not_evidence_of_the_start(self):
     on = message("carControl", 1004, latActive=True)
@@ -3409,18 +3597,44 @@ class TestStartEvidence(unittest.TestCase):
     }
     for name, msgs in cases.items():
       with self.subTest(case=name):
-        self.assertEqual(self.evidence(*msgs), (False, None))
+        self.assertEqual(self.evidence(*msgs)[:2], (False, None))
     # the first frame decides: a later one that is on does not replace a first one that is not
     self.assertIsNone(self.evidence(on, self.sent(1012, ok=0.0), self.sent(1022))[1])
 
-  def test_the_permission_is_read_at_the_start_only(self):
+  def test_the_permission_is_taken_only_from_what_holds_through_the_whole_start(self):
     def mads(t, enabled, valid=True):
       return message("selfdriveStateSP", t, valid=valid, mads=types.SimpleNamespace(enabled=enabled))
-    self.assertTrue(self.evidence(mads(1100, True))[0])
-    self.assertFalse(self.evidence(mads(1100, False))[0])
-    self.assertFalse(self.evidence(mads(1100, True, valid=False))[0])
-    self.assertFalse(self.evidence(mads(1300, True))[0])  # switched on later in the drive
-    self.assertFalse(self.evidence(mads(900, True))[0])
+
+    def through(values, start=1010, step=10):
+      return [mads(start + step * i, on) for i, on in enumerate(values)]
+
+    on = through([True] * 24)  # +10 ms to +240 ms
+    self.assertEqual(self.evidence(*on)[::2], (True, None))
+    # what comes after the span is the drive, not the start
+    self.assertTrue(self.evidence(*on, mads(1300, False))[0])
+    cases = {
+      "off at +10 ms and on at +200 ms": ([mads(1010, False), mads(1200, True)], "does not say throughout"),
+      "off at first, then on for the rest": (through([False] + [True] * 23), "switched on or off"),
+      "on at +10 ms and off at +50 ms": (through([True] * 4 + [False] * 20), "switched on or off"),
+      "one frame off in the middle": (through([True] * 12 + [False] + [True] * 11), "switched on or off"),
+      "off in the last frame of the span": (through([True] * 23 + [False]), "switched on or off"),
+      "off throughout": (through([False] * 24), "off at the start"),
+      "one frame the recording marks not valid": ([*on[:5], mads(1060, True, valid=False), *on[6:]], "not valid"),
+      "on at +10 ms and at +200 ms, nothing between": ([mads(1010, True), mads(1200, True)], "does not say throughout"),
+      "on, but only from +100 ms": (through([True] * 15, start=1100), "does not say throughout"),
+      "on, but only up to +100 ms": (through([True] * 10), "does not say throughout"),
+      "switched on later in the drive": ([mads(1300, True)], "does not say throughout"),
+      "on before the first replayed frame only": ([mads(900, True), mads(990, True)], "does not say throughout"),
+      "nothing": ([], "does not say throughout"),
+    }
+    for name, (msgs, why) in cases.items():
+      with self.subTest(case=name):
+        permission, _, said = self.evidence(*msgs)
+        self.assertFalse(permission)
+        self.assertIn(why, said)
+    # a sample that cannot be read is no evidence either
+    broken = types.SimpleNamespace(logMonoTime=1060 * MS, valid=True, which=lambda: "selfdriveStateSP", selfdriveStateSP=types.SimpleNamespace())
+    self.assertIn("not valid", self.evidence(*on[:5], broken, *on[6:])[2])
 
 
 def rack(eac=2, error=0, hands=0, pressed=False, valid=True, toi_fault=False):
@@ -3571,6 +3785,38 @@ class TestSteerChannelStart(WarmStartCase):
     self.assertEqual(self.said("steer_channel"), [(False, "the car state of this build does not say what the rack is doing")])
 
 
+  def test_hands_or_an_override_in_any_cycle_before_it_end_it(self):
+    # while steering is not asked for, and before the recorded moment, as much as in the deciding cycle
+    cases = {
+      "hands while steering is not asked for": [(False, rack()), (False, rack(hands=2)), (False, rack())] + [(True, rack())] * 2,
+      "an override while steering is not asked for": [(False, rack()), (False, rack(pressed=True)), (False, rack())] + [(True, rack())] * 2,
+      "hands in the very first cycle": [(False, rack(hands=3))] + [(True, rack())] * 2,
+    }
+    for name, frames in cases.items():
+      with self.subTest(case=name):
+        self.decisions.clear()
+        c = self.port()
+        self.assertNotIn("angle", self.run_frames(c, frames))
+        self.assertEqual(self.said("steer_channel"), [(False, "hands are on the wheel")])
+    for name, early in (("hands", rack(hands=2)), ("an override", rack(pressed=True))):
+      with self.subTest(case=f"{name} before the recorded moment"):
+        self.decisions.clear()
+        c = self.port()
+        seen = self.run_frames(c, [(True, early)], now=self.AT - 1) + self.run_frames(c, [(True, rack())] * 3)
+        self.assertNotIn("angle", seen)
+        self.assertEqual(self.said("steer_channel"), [(False, "hands are on the wheel")])
+    # the port's own memory of hands counts the same way
+    self.decisions.clear()
+    c = self.port()
+    c.hands_on = True
+    self.run_frames(c, [(False, rack())])
+    c.hands_on = False
+    self.assertNotIn("angle", self.run_frames(c, [(True, rack())] * 2))
+    # a light touch the rack does not count as hands is none
+    self.decisions.clear()
+    c = self.port()
+    self.assertEqual(self.run_frames(c, [(False, rack(hands=1))] + [(True, rack())] * 2), ["off", "angle", "angle"])
+
 class MiniContainer:
   """Steps the way the replay engine's does: what a cycle published is handed out when the same process is
   next started, stamped with the time of the inputs of the cycle that made it."""
@@ -3704,6 +3950,419 @@ class TestOutputsWithTheirCycle(unittest.TestCase):
       with self.assertRaisesRegex(RuntimeError, "does not step its processes"):
         with worker.outputs_with_their_cycle(engine):
           pass
+
+
+class TestHeldRequest(unittest.TestCase):
+  """A wire signal whose last frame is from before the window. The metrics hold a signal's last frame, so a
+  request that was on there would count as in force for the whole window without one frame measured in it."""
+
+  def without_frames_in_the_window(self, arrays, prefixes, name="accel", before=9.0):
+    out = copy(arrays)
+    for prefix in prefixes:
+      keep = out[f"{prefix}/wire/{name}/t"] < before
+      for key in [k for k in out if k.startswith(f"{prefix}/wire/{name}/")]:
+        out[key] = out[key][keep]
+    return out
+
+  def test_a_request_held_from_before_the_window_is_not_a_measurement(self):
+    t, arrays = drive(seconds=30.0)
+    for kind in ("green_light", "lane_keep"):
+      sc = {**scenario(kind, t), "window": [10.0, 28.0]}
+      self.assertEqual(verdicts(sc, arrays, arrays), {"PASS"})
+      for prefixes in (("log", "out"), ("out",), ("log",)):
+        with self.subTest(kind=kind, prefixes=prefixes):
+          held = self.without_frames_in_the_window(arrays, prefixes)
+          # the recording and both replays alike: nothing differs, and nothing is measured
+          self.assertEqual(verdicts(sc, held, held), {"INVALID"})
+          for prefix in prefixes:
+            said = f"{prefix}/wire/accel has no frame in the window and its last frame before it is not off: "
+            self.assertIn(f"candidate: {said}a request held from before the window is not a measurement", evaluate(sc, held, held)["invalid"])
+          # one build only
+          self.assertEqual(verdicts(sc, arrays, held), {"INVALID"})
+          self.assertEqual(verdicts(sc, held, arrays), {"INVALID"})
+
+  def test_the_other_wire_signals_and_values_that_are_not_plainly_off(self):
+    t, arrays = drive(seconds=30.0)
+    sc = {**scenario("lane_keep", t), "window": [10.0, 28.0]}
+    held = self.without_frames_in_the_window(arrays, ("out",), name="angle")
+    self.assertTrue(any("out/wire/angle has no frame in the window" in p for p in evaluate(sc, arrays, held)["invalid"]))
+    for last in (2.0, float("nan")):  # a reserved value, a value that is no number
+      odd = self.without_frames_in_the_window(arrays, ("out",))
+      odd["out/wire/accel/enable"][:] = 0.0
+      odd["out/wire/accel/enable"][-1] = last
+      self.assertTrue(any("out/wire/accel has no frame in the window" in p for p in evaluate(sc, arrays, odd)["invalid"]))
+
+  def test_a_signal_that_was_off_before_the_window_holds_nothing(self):
+    t, arrays = drive(seconds=30.0)
+    sc = {**scenario("lane_keep", t), "window": [10.0, 28.0]}
+    off = self.without_frames_in_the_window(arrays, ("log", "out"), name="torque")  # the torque channel is off throughout
+    self.assertFalse(any("no frame in the window" in p for p in evaluate(sc, off, off)["invalid"]))
+
+
+class TestFramesWithoutAValue(unittest.TestCase):
+  """Both builds have the thing compared and one's value of it is not a number. Left out of the difference
+  without a word, those frames would pass as agreement."""
+
+  def test_a_lead_both_builds_hold_whose_range_is_not_a_number(self):
+    t, arrays = lead_stop()
+    sc = scenario("stopped_lead", t)
+    self.assertEqual(verdicts(sc, arrays, arrays), {"PASS"})
+    n = len(t)
+    for role in ("candidate", "baseline"):
+      for value in (float("nan"), float("inf")):
+        with self.subTest(role=role, value=value):
+          odd = copy(arrays)
+          odd["out/radarState/lead0.dRel"][n // 4: n // 2] = value
+          pair = (arrays, odd) if role == "candidate" else (odd, arrays)
+          self.assertEqual(verdicts(sc, *pair), {"INVALID"})
+          said = [p for p in evaluate(sc, *pair)["invalid"] if p.startswith("lead_range_diff could not be compared")]
+          self.assertEqual(len(said), 1)
+          self.assertIn("where the two builds both have it: a value is not a number", said[0])
+
+  def test_the_count_is_of_frames_both_have_only(self):
+    t, arrays = lead_stop()
+    sc = scenario("stopped_lead", t)
+    n = len(t)
+    odd = copy(arrays)
+    odd["out/radarState/lead0.dRel"][n // 4: n // 2] = float("nan")
+    lost = {}
+    metrics.paired(Signals(arrays), Signals(odd), sc, lost=lost)
+    self.assertEqual(set(lost), {"lead_range_diff"})
+    self.assertGreater(lost["lead_range_diff"], 0)
+    lost = {}
+    metrics.paired(Signals(arrays), Signals(arrays), sc, lost=lost)
+    self.assertEqual(lost, {})
+
+  def test_a_recording_and_its_own_replay(self):
+    t, arrays = drive()
+    sc = scenario("lane_keep", t, recorded_commit="abc1234")
+    commits = {"baseline": "abc1234" + "0" * 33, "candidate": "abc1234" + "0" * 33}
+    self.assertEqual(verdicts(sc, arrays, arrays, commits=commits), {"PASS"})
+    odd = copy(arrays)
+    odd["out/wire/angle/cmd"][300:400] = float("nan")
+    result = evaluate(sc, odd, odd, commits=commits)
+    self.assertEqual(result["verdict"], "INVALID")
+    self.assertTrue(any("wire_angle_diff could not be compared" in p and "the recording and its replay" in p for p in result["invalid"]))
+
+
+class TestWhoMadeTheRecording(unittest.TestCase):
+  """Whether a run can show that the replay reproduces the recording, and what a release verdict needs."""
+  MADE_BY = "abc1234" + "0" * 33
+  OTHER = "def5678" + "0" * 33
+
+  def test_what_establishes_it(self):
+    clean = {"baseline": "", "candidate": ""}
+    both = {"baseline": self.OTHER, "candidate": self.MADE_BY}
+    modified = "its tree has changes that are not committed"
+    cases = {
+      "the candidate made it": ({"recorded_commit": "abc1234"}, both, clean, (True, "")),
+      "the baseline made it": ({"recorded_commit": "abc1234"}, {"baseline": self.MADE_BY, "candidate": self.OTHER}, clean, (True, "")),
+      "not said": ({}, both, clean, (False, "the manifest does not say which build made the recording")),
+      "said empty": ({"recorded_commit": ""}, both, clean, (False, "the manifest does not say which build made the recording")),
+      "made by neither": ({"recorded_commit": "1234567"}, both, clean, (False, "neither build of this run made the recording")),
+      "no commits": ({"recorded_commit": "abc1234"}, {}, clean, (False, "neither build of this run made the recording")),
+      "its tree is modified": ({"recorded_commit": "abc1234"}, both, {"baseline": "", "candidate": modified},
+                               (False, f"the candidate is at the recording's commit but {modified}")),
+      "one of two at the commit is modified": ({"recorded_commit": "abc1234"}, {"baseline": self.MADE_BY, "candidate": self.MADE_BY},
+                                               {"baseline": modified, "candidate": ""}, (True, "")),
+    }
+    for name, (sc, commits, untrusted, expected) in cases.items():
+      with self.subTest(case=name):
+        self.assertEqual(compare.recording_provenance(sc, commits, untrusted), expected)
+
+  def test_a_release_verdict_is_given_only_where_the_replay_is_held_against_the_recording(self):
+    t, arrays = drive()
+    far = copy(arrays)
+    for key in ("out/wire/accel/cmd", "out/carControl/accel"):
+      far[key] = far[key] - 1.0  # both replays far from the recording, and alike
+    commits = {"baseline": self.OTHER, "candidate": self.MADE_BY}
+    for name, extra in (("not said", {}), ("made by neither", {"recorded_commit": "1234567"})):
+      with self.subTest(case=name):
+        sc = scenario("lane_keep", t, **extra)
+        # compared build against build, the two agree; the result says that nothing more was shown
+        result = evaluate(sc, far, far, commits=commits)
+        self.assertEqual((result["verdict"], result["fidelity_established"]), ("PASS", False))
+        self.assertTrue(result["fidelity_not_established"])
+        self.assertEqual(verdicts(sc, far, far, commits=commits, release=True), {"INVALID"})
+        self.assertTrue(any(p.startswith("for a release the replay has to be shown to reproduce the recording") for p in
+                            evaluate(sc, far, far, commits=commits, release=True)["invalid"]))
+    sc = scenario("lane_keep", t, recorded_commit="abc1234")
+    # a modified tree at the recording's commit: still held against the recording, and not a release verdict
+    untrusted = {"candidate": "its tree has changes that are not committed"}
+    self.assertEqual(verdicts(sc, arrays, arrays, commits=commits, untrusted=untrusted), {"PASS"})
+    self.assertEqual(verdicts(sc, far, far, commits=commits, untrusted=untrusted), {"INVALID"})
+    self.assertEqual(verdicts(sc, arrays, arrays, commits=commits, untrusted=untrusted, release=True), {"INVALID"})
+    # the build that made it, unmodified: judged, and a replay far from its recording is what it was before
+    self.assertEqual(verdicts(sc, arrays, arrays, commits=commits, release=True), {"PASS"})
+    self.assertEqual(verdicts(sc, far, far, commits=commits, release=True), {"INVALID"})
+    self.assertTrue(evaluate(sc, arrays, arrays, commits=commits, release=True)["fidelity_established"])
+
+  def test_a_replay_that_did_not_start_as_recorded_is_not_judged(self):
+    t, arrays = drive()
+    sc = scenario("lane_keep", t)
+    for role in ("baseline", "candidate"):
+      with self.subTest(role=role):
+        unsettled = {role: ["the port took it back before the car's messages were complete"], "other": []}
+        self.assertEqual(verdicts(sc, arrays, arrays, unsettled=unsettled), {"INVALID"})
+        self.assertIn(f"{role}: the replay did not start in the recorded state: the port took it back before the car's messages were complete",
+                      evaluate(sc, arrays, arrays, unsettled=unsettled)["invalid"])
+    self.assertEqual(verdicts(sc, arrays, arrays, unsettled={"baseline": [], "candidate": []}), {"PASS"})
+
+
+class TestReleaseRuns(RunnerCase):
+  TREES = ("same", "same2")
+  MADE_BY = "abc1234" + "0" * 33
+  OTHER = "def5678" + "0" * 33
+
+  def run_with(self, recorded_commit, *extra, modified=(), commits=None, fake=":"):
+    path = self.root / "manifest.json"
+    sc = {"id": "one", "kind": "lane_keep", "segments": [str(self.root / "segment.bin")], "window": [0, 5]}
+    path.write_text(json.dumps({"version": 1, "name": "t", "scenarios": [{**sc, **({"recorded_commit": recorded_commit} if recorded_commit else {})}]}))
+    out = self.root / "out"
+    shutil.rmtree(out, ignore_errors=True)
+    commits = commits or {"baseline": self.OTHER, "candidate": self.MADE_BY}
+    described = run.describe_build
+
+    def describe(spec, role):
+      return {**described(spec, role), "commit": commits[role], "dirty": role in modified}
+
+    with contextlib.redirect_stdout(io.StringIO()), mock.patch.dict(os.environ, {"GATE_FAKE": fake}), mock.patch.object(run, "describe_build", describe):
+      code = run.main(["--manifest", str(path), "--baseline", f"{self.root / 'same'}=old", "--candidate", f"{self.root / 'same2'}=new",
+                       "--out", str(out), "--jobs", "2", *extra])
+    return code, json.loads((out / "report.json").read_text()), (out / "report.md").read_text()
+
+  def test_an_ordinary_run_says_what_it_did_not_show(self):
+    for recorded, modified, missing in ((None, (), 1), ("1234567", (), 1), ("abc1234", ("candidate",), 1), ("abc1234", (), 0)):
+      with self.subTest(recorded=recorded, modified=modified):
+        code, data, text = self.run_with(recorded, modified=modified)
+        self.assertEqual((code, data["verdict"], data["release"], data["counts"]["fidelity_not_established"]), (0, "PASS", False, missing))
+        self.assertEqual(any("This is not a verdict to release on" in w for w in data["warnings"]), bool(missing))
+        self.assertIn(f"Replay not shown to reproduce the recording: {missing} scenarios", text)
+
+  def test_a_release_run_judges_only_what_it_can_show(self):
+    code, data, text = self.run_with("abc1234", "--release")
+    self.assertEqual((code, data["verdict"], data["release"], data["counts"]["fidelity_not_established"]), (0, "PASS", True, 0))
+    for recorded in (None, "1234567"):
+      for extra in ((), ("--strict",), ("--declare", "*:*")):
+        with self.subTest(recorded=recorded, extra=extra):
+          code, data, text = self.run_with(recorded, "--release", *extra)
+          self.assertEqual((code, data["verdict"], data["results"][0]["verdict"]), (2, "INVALID", "INVALID"))
+          self.assertIn("not judged: this is a release run", text)
+
+  def test_a_release_run_takes_no_tree_that_is_not_its_commit(self):
+    for modified, commits in ((("baseline",), None), (("candidate",), None), ((), {"baseline": None, "candidate": self.MADE_BY})):
+      with self.subTest(modified=modified, commits=commits):
+        with self.assertRaises(SystemExit) as stopped:
+          self.run_with("abc1234", "--release", modified=modified, commits=commits)
+        self.assertIn("--release", str(stopped.exception))
+        self.assertEqual(self.started(), [])  # refused before anything is replayed
+
+  def test_a_replay_that_says_it_did_not_start_as_recorded(self):
+    for failing in ("same", "same2"):
+      for extra in ((), ("--strict",), ("--declare", "*:*")):
+        with self.subTest(failing=failing, extra=extra):
+          code, data, _ = self.run_with("abc1234", *extra, fake=f"unsettled:{failing}")
+          result = data["results"][0]
+          self.assertEqual((code, data["verdict"], result["verdict"]), (2, "INVALID", "INVALID"))
+          self.assertTrue(any("the replay did not start in the recorded state" in p for p in result["invalid"]))
+
+
+class TestReusedResultsKeepTheNumberOut(TestIdentificationNumbers):
+  """A run that reuses every result starts no replay, so no replay tells it the car's number. It asks."""
+  INSIDE = f"truck{TestIdentificationNumbers.VIN}"  # run together with other letters: no shape gives it away
+  # the parent's own tests are the parent's
+  test_text = None
+  test_the_log_as_it_is_written = None
+  test_the_report = None
+  test_the_result_the_worker_writes = None
+  test_a_number_run_together_with_other_text_needs_the_worker_to_name_it = None
+  test_a_whole_run_keeps_a_number_run_together_with_other_text_out = None
+  test_the_worker_tells_only_the_runner = None
+  test_a_whole_run_leaves_none_in_any_file_or_file_name = None
+  test_two_scenarios_that_differ_only_in_the_number_keep_apart = None
+
+  def reusing(self, fake=":"):
+    """A fresh run and one that reuses it, with the number inside a word in a note and a label."""
+    seen = []
+    for fresh in (True, False):
+      before = len(self.started())
+      with mock.patch.dict(os.environ, {"GATE_FAKE_CAR": self.VIN}):
+        code, out, printed = self.gate_with(self.INSIDE, fake if not fresh else ":", fresh)
+      texts = [printed] + [p.read_text(errors="replace") for p in sorted(out.rglob("*")) if p.is_file() and p.suffix != ".npz"]
+      seen.append((code, len(self.started()) - before, texts, sorted(str(p.relative_to(out)) for p in out.rglob("*")), out))
+    return seen
+
+  def asked(self):
+    path = Path(str(self.runs) + ".identify")
+    return path.read_text().split() if path.exists() else []
+
+  def test_a_run_that_reuses_everything_still_learns_the_number(self):
+    (_, fresh_started, fresh_texts, fresh_names, _), (code, started, texts, names, out) = self.reusing()
+    self.assertEqual((fresh_started, started, code), (2, 0, 0))
+    self.assertEqual(json.loads((out / "report.json").read_text())["run"]["reused"], 2)
+    for text in fresh_texts + texts + fresh_names + names:
+      self.clean(text, "a run that reuses")
+    # asked once for the recording, not once per build, and nothing of the question is left behind
+    self.assertEqual(len(self.asked()), 1)
+    self.assertFalse([n for n in names if "identify" in n])
+
+  def test_a_run_that_cannot_ask_says_so(self):
+    with mock.patch.dict(os.environ, {"GATE_FAKE_NO_IDENTITY": "1"}):
+      _, (code, started, _, _, out) = self.reusing()
+    data = json.loads((out / "report.json").read_text())
+    self.assertEqual((code, started, data["run"]["reused"]), (0, 0, 2))
+    self.assertTrue(any("the recorded car could not be read for 1 recordings whose results were reused" in w for w in data["warnings"]))
+    self.assertEqual(len(self.asked()), 2)  # both builds were asked before it gave up
+
+  def test_one_build_that_cannot_say_is_made_up_for_by_the_other(self):
+    for failing in ("same", "same2"):
+      with self.subTest(failing=failing):
+        _, (code, started, texts, names, out) = self.reusing(fake=f"no-identity:{failing}")
+        data = json.loads((out / "report.json").read_text())
+        self.assertEqual((code, started, data["run"]["reused"]), (0, 0, 2))
+        self.assertFalse(any("could not be read" in w for w in data["warnings"]))
+        for text in texts + names:
+          self.clean(text, "a run that reuses")
+
+  def test_a_directory_is_never_named_by_a_number_run_together_with_other_text(self):
+    # named before any worker has read the car, so by shape alone: no run of 17 or more letters and digits
+    for scenario_id in (f"id{self.VIN}x", self.INSIDE, f"{self.VIN.lower()}7", f"a_{self.VIN}b_c", "2fdc3a4a167282fd76dd8bbd360fdff69632b9bc"):
+      with self.subTest(scenario_id=scenario_id):
+        name = run.directory_name(scenario_id)
+        self.clean(name, "directory name")
+        self.assertRegex(name, r"^scenario-[0-9a-f]{16}$")
+        self.assertEqual(name, run.directory_name(scenario_id))  # the same in every run, so that it can be reused
+    self.assertNotEqual(run.directory_name(f"id{self.VIN}x"), run.directory_name(f"id{self.VIN}y"))
+    for plain in ("one", "lane-keep-7-of-12", "stopped_lead.3"):
+      self.assertEqual(run.directory_name(plain), plain)
+    self.assertNotIn(self.VIN, run.directory_name(f"route_{self.VIN}_seg"))
+    # in a run: fresh, and reused
+    for _, _, _, names, _ in self.reusing():
+      for name in names:
+        self.clean(name, "a file name")
+        self.assertNotIn("truck", name)
+
+
+class TestReportPairCheck(unittest.TestCase):
+  """A run cut off between its two report files leaves a pair of two runs. That cannot be prevented; it can be seen."""
+
+  def report(self, name):
+    return TestReportPair("report").report(name)
+
+  def problem(self, out):
+    return report.pair_problem(out) or ""
+
+  def test_a_whole_pair(self):
+    with tempfile.TemporaryDirectory() as d:
+      report.write(self.report("one"), Path(d))
+      self.assertIsNone(report.pair_problem(Path(d)))
+      with contextlib.redirect_stdout(io.StringIO()) as said:
+        self.assertEqual(run.main(["--check-report", d]), 0)
+      self.assertIn("of one run", said.getvalue())
+
+  def test_a_run_cut_off_between_the_two_files(self):
+    for dies_at in (1, 2):
+      with self.subTest(dies_at=dies_at), tempfile.TemporaryDirectory() as d:
+        out = Path(d)
+        report.write(self.report("one"), out)
+        real, calls = os.replace, []
+
+        def dying(src, dst, real=real, calls=calls, dies_at=dies_at):
+          calls.append(dst)
+          if len(calls) == dies_at:
+            raise KeyboardInterrupt
+          return real(src, dst)
+
+        with mock.patch.object(report.os, "replace", dying), self.assertRaises(KeyboardInterrupt):
+          report.write(self.report("two"), out)
+        mixed = hashlib.sha256((out / "report.json").read_bytes()).hexdigest() != re.findall(r"sha256 `([0-9a-f]{64})`", (out / "report.md").read_text())[0]
+        # cut off before the first replacement the old pair is whole; between the two it is one file of each
+        self.assertEqual(mixed, dies_at == 2)
+        problem = self.problem(out)
+        self.assertEqual(bool(problem), mixed)
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+          self.assertEqual(run.main(["--check-report", d]), 2 if mixed else 0)
+        if mixed:
+          self.assertIn("a run was cut off between them", problem)
+          self.assertIn("a run was cut off between them", said.getvalue())
+          # the next whole run repairs it
+          report.write(self.report("three"), out)
+          self.assertIsNone(report.pair_problem(out))
+
+  def test_what_is_no_pair_at_all(self):
+    with tempfile.TemporaryDirectory() as d:
+      out = Path(d)
+      self.assertIn("cannot be read", self.problem(out))
+      report.write(self.report("one"), out)
+      text = (out / "report.md").read_text()
+      (out / "report.md").write_text(re.sub(r"sha256 `[0-9a-f]{64}`", "", text))
+      self.assertEqual(report.pair_problem(out), "report.md does not name the report.json it was written with")
+      (out / "report.md").write_text(text)
+      (out / "report.json").write_text((out / "report.json").read_text() + " ")
+      self.assertIn("another report.json", self.problem(out))
+      (out / "report.md").unlink()
+      self.assertIn("cannot be read", self.problem(out))
+
+  def test_a_run_needs_its_arguments_when_it_is_not_a_check(self):
+    with contextlib.redirect_stderr(io.StringIO()) as said, self.assertRaises(SystemExit):
+      run.main(["--manifest", "m.json"])
+    self.assertIn("--baseline, --candidate, --out", said.getvalue())
+
+
+class TestManifestDigest(RunnerCase):
+  """The digest in a report names everything the run was judged on."""
+  TREES = ("same", "same2")
+
+  def digest(self, top=None, in_scenario=None, ids=("one",)):
+    path = self.root / "m.json"
+    scenarios = [{"id": i, "kind": "lane_keep", "segments": [str(self.root / "segment.bin")], "window": [0, 5], **(in_scenario or {})} for i in ids]
+    path.write_text(json.dumps({"version": 1, "name": "t", "scenarios": scenarios, **(top or {})}))
+    loaded = manifest.load(path)
+    return manifest.content_digest(loaded, loaded["scenarios"]), path
+
+  def test_every_rule_and_every_parameter_is_in_it(self):
+    base, _ = self.digest()
+    self.assertEqual(base, self.digest()[0])
+    changes = {
+      "a limit for all scenarios": ({"bounds": {"lane_keep": {"wire_angle_step_max": {"max": 99.0}}}}, None),
+      "a recorded limit for all scenarios": ({"recorded_bounds": {"lane_keep": {"lane_eligible_s": {"max": 9.0}}}}, None),
+      "a tolerance for all scenarios": ({"tolerances": {"wire_angle_diff_median": 9.0}}, None),
+      "a default": ({"defaults": {"pre_roll_s": 3.0}}, None),
+      "a scenario's parameters": (None, {"params": {"SomeParam": "MQ=="}}),
+      "a scenario's own limit": (None, {"bounds": {"wire_angle_step_max": {"max": 99.0}}}),
+      "a scenario's own tolerance": (None, {"tolerances": {"wire_angle_diff_median": 9.0}}),
+      "a scenario's window": (None, {"window": [0, 4]}),
+      "who made the recording": (None, {"recorded_commit": "abc1234"}),
+    }
+    seen = {base}
+    for name, (top, in_scenario) in changes.items():
+      with self.subTest(change=name):
+        changed, _ = self.digest(top, in_scenario)
+        self.assertNotIn(changed, seen)
+        seen.add(changed)
+    # two values of one rule, and of one parameter, are two digests
+    self.assertNotEqual(self.digest({"tolerances": {"wire_angle_diff_median": 9.0}})[0], self.digest({"tolerances": {"wire_angle_diff_median": 8.0}})[0])
+    self.assertNotEqual(self.digest(None, {"params": {"SomeParam": "MQ=="}})[0], self.digest(None, {"params": {"SomeParam": "Mg=="}})[0])
+    self.assertNotEqual(base, self.digest(ids=("one", "two"))[0])
+
+  def test_the_report_carries_it(self):
+    digests = []
+    for top in (None, {"tolerances": {"wire_angle_diff_median": 9.0}}):
+      expected, path = self.digest(top)
+      out = self.root / "out"
+      with contextlib.redirect_stdout(io.StringIO()):
+        run.main(["--manifest", str(path), "--baseline", f"{self.root / 'same'}=old", "--candidate", f"{self.root / 'same2'}=new",
+                  "--out", str(out), "--jobs", "2"])
+      data = json.loads((out / "report.json").read_text())
+      self.assertEqual(data["manifest"]["digest"], expected)
+      digests.append(expected)
+    self.assertNotEqual(*digests)
+    # the parameters are in the digest by value and nowhere else in the report
+    _, path = self.digest(None, {"params": {"SomeParam": "c2VjcmV0LXZhbHVl"}})
+    with contextlib.redirect_stdout(io.StringIO()):
+      run.main(["--manifest", str(path), "--baseline", f"{self.root / 'same'}=old", "--candidate", f"{self.root / 'same2'}=new",
+                "--out", str(self.root / "out"), "--jobs", "2"])
+    self.assertNotIn("c2VjcmV0LXZhbHVl", (self.root / "out" / "report.json").read_text())
 
 
 @unittest.skipUnless(os.environ.get("RIVPILOT_GATE_PUBLIC_SEGMENT"), "set RIVPILOT_GATE_PUBLIC_SEGMENT=1 to replay a public segment (built tree and network)")

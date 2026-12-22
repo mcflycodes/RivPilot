@@ -168,6 +168,14 @@ class Recordings:
     self.running: set[subprocess.Popen] = set()
     self.stopped = False
     self.keep_out: set[str] = set()
+    # recordings whose car a worker was asked for because their results were reused: told, and not told
+    self.asking = threading.Lock()
+    self.identified: set[tuple] = set()
+    self.not_identified: set[tuple] = set()
+
+  @property
+  def unidentified(self) -> int:
+    return len(self.not_identified - self.identified)
 
   def learn(self, texts) -> None:
     """Texts a worker says must not be written anywhere: the identification number of the car it replayed.
@@ -251,10 +259,18 @@ def write_json(path: Path, data: dict, secrets=()) -> None:
 
 def directory_name(scenario_id: str) -> str:
   """The directory a scenario's replays are kept in. An id that holds an identification number does not name
-  one: the number is taken out, and a digest keeps two such ids apart."""
+  one: the number is taken out, and a digest keeps two such ids apart.
+
+  A directory is named before any worker has read the car, and has the same name in every run, so a number
+  run together with other letters or digits cannot be looked for by value here. Such a number sits in an
+  unbroken run of 17 or more letters and digits. An id with a run like that names its directory by digest
+  alone."""
+  name = hashlib.sha256(scenario_id.encode()).hexdigest()
+  if re.search(r"[A-Za-z0-9]{17,}", redact(scenario_id)):
+    return f"scenario-{name[:16]}"
   if redact(scenario_id) == scenario_id:
     return scenario_id
-  return re.sub(r"[^A-Za-z0-9._-]+", "_", redact(scenario_id)) + "-" + hashlib.sha256(scenario_id.encode()).hexdigest()[:8]
+  return re.sub(r"[^A-Za-z0-9._-]+", "_", redact(scenario_id)) + "-" + name[:8]
 
 
 @contextlib.contextmanager
@@ -313,7 +329,8 @@ def copy_redacted(source, log_path: Path, recordings: Recordings) -> None:
       pass  # the pipe went away with the worker
 
 
-def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: float, recordings: Recordings, own_recording: bool = False) -> dict:
+def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: float, recordings: Recordings, own_recording: bool = False,
+               made_recording: bool = False) -> dict:
   """One replay. The result counts only when this invocation's worker exited cleanly and wrote it: it names
   the nonce handed to that worker, and the signals file has the digest it reports.
 
@@ -326,12 +343,14 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
   job = {k: scenario[k] for k in ("id", "segments", "window") if k in scenario}
   job.update({k: scenario[k] for k in ("params", "pre_roll_s", "post_roll_s", "warm_start", "car_state_from", "fingerprint") if k in scenario})
   job.update(build=build["label"], wire_profiles=WIRE_PROFILES)
-  job.update(own_recording=bool(own_recording))
+  job.update(own_recording=bool(own_recording), made_recording=bool(made_recording))
   key = reuse_key(build, job, recordings)
   meta_path, signals_path = out_dir / "meta.json", out_dir / "signals.npz"
   if reuse:
     earlier = reusable(out_dir, key)
     if earlier is not None:
+      # no worker replays, so none tells this run the car's number: ask for that alone
+      identify(build, job, out_dir, timeout_s, recordings)
       return {**earlier, "reused": True}
   # whatever an earlier run left is gone before this one starts, and is never given this run's key
   with published(out_dir):
@@ -365,10 +384,34 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
     shutil.rmtree(own, ignore_errors=True)
 
 
+def identify(build: dict, job: dict, out_dir: Path, timeout_s: float, recordings: Recordings) -> None:
+  """Have a worker read the car of a job's recording and tell this run its identification number, once per
+  recording and run; if this build's worker cannot, the other build's is asked when its result is reused.
+  Nothing of it is kept: the number stays in memory, the worker's directory is removed."""
+  key = tuple(job["segments"])
+  # one at a time: a recording one build has told of is not asked for again, one it could not tell of is
+  with recordings.asking:
+    if key in recordings.identified:
+      return
+    own = out_dir / f"identify-{secrets.token_hex(16)}"
+    own.mkdir()
+    try:
+      asked = {"identify": True, "id": job["id"], "segments": job["segments"], "out_dir": str(own), "tell_runner": True}
+      (recordings.identified if work_in(own, build, asked, timeout_s, recordings) is None else recordings.not_identified).add(key)
+    finally:
+      shutil.rmtree(own, ignore_errors=True)
+
+
 def replay_in(own: Path, build: dict, job: dict, nonce: str, timeout_s: float, recordings: Recordings) -> tuple[dict, bytes | None, str | None]:
   """Run the worker in this invocation's directory: its result, its signals and why there is none."""
   segments = [recordings.identity(s) for s in job["segments"]]
   job = {**job, "out_dir": str(own), "nonce": nonce, "tell_runner": True}
+  failure = work_in(own, build, job, timeout_s, recordings)
+  return checked_result(own, nonce, segments, failure)
+
+
+def work_in(own: Path, build: dict, job: dict, timeout_s: float, recordings: Recordings) -> str | None:
+  """Run the worker on a job in a directory of its own, to its end. Returns why it failed, or None."""
   job_path = own / "job.json"
   env = {**os.environ, "PYTHONPATH": build["tree"], "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "PYTHONHASHSEED": "0"}
   env.pop("OPENPILOT_PREFIX", None)
@@ -401,7 +444,11 @@ def replay_in(own: Path, build: dict, job: dict, nonce: str, timeout_s: float, r
     failure = f"worker could not be started: {e}"
   finally:
     job_path.unlink(missing_ok=True)
+  return failure
 
+
+def checked_result(own: Path, nonce: str, segments: list, failure: str | None) -> tuple[dict, bytes | None, str | None]:
+  """What a worker left in its directory, taken only if it is this run's and whole."""
   found = read_json(own / "meta.json")
   meta: dict = found if found is not None and found.get("nonce") == nonce else {}
   signals = None
@@ -433,15 +480,32 @@ def replay_mismatch(base: dict, cand: dict) -> str | None:
   return None
 
 
+def not_its_commit(build: Mapping) -> str:
+  """Why a build's tree is not simply the commit it names, or "" when it is. A tree with changes that are not
+  committed, or one git does not know, is not the build that commit made."""
+  if not build.get("commit"):
+    return "its tree is not a git checkout"
+  if build.get("dirty", True):
+    return "its tree has changes that are not committed"
+  return ""
+
+
+def made_recording(scenario: Mapping, build: Mapping) -> bool:
+  """This build is verifiably the build that made the scenario's recording: at the commit the manifest names,
+  with nothing changed in its tree."""
+  return compare.same_commit(scenario.get("recorded_commit"), build.get("commit")) and not not_its_commit(build)
+
+
 def own_recording(scenario: Mapping, builds: Mapping[str, Mapping]) -> bool:
-  """Every build of this comparison is the build that made the scenario's recording. Only then is controller
-  state the recording holds (the integral term) state of the builds replayed, and only then is it given.
+  """Every build of this comparison is the build that made the scenario's recording: at the commit the
+  manifest names, with nothing changed in its tree. Only then is controller state the recording holds (the
+  integral term) state of the builds replayed, and only then is it given.
 
   Given to another build it would stand in for that build's own state. Given to one build of two it would
   start the two from different places, and the difference would be the gate's. So two different builds are
   each replayed from what their own run-in before the window produces."""
   made_by = scenario.get("recorded_commit")
-  return all(compare.same_commit(made_by, build.get("commit")) for build in builds.values())
+  return bool(made_by) and all(made_recording(scenario, build) for build in builds.values())
 
 
 def recorded_misses(scenario: dict, manifest: dict, metas: list[dict], commits: dict) -> list[dict]:
@@ -481,10 +545,11 @@ def load_declarations(args) -> list[Mapping]:
 
 def main(argv=None) -> int:
   parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-  parser.add_argument("--manifest", required=True, help="scenario manifest (JSON), kept outside the repository")
-  parser.add_argument("--baseline", required=True, help="built tree of the baseline build, optionally TREE=label")
-  parser.add_argument("--candidate", required=True, help="built tree of the candidate build, optionally TREE=label")
-  parser.add_argument("--out", required=True, help="directory for report.md and report.json")
+  parser.add_argument("--check-report", metavar="DIR", help="only check that report.json and report.md in DIR are of one run, and exit")
+  parser.add_argument("--manifest", help="scenario manifest (JSON), kept outside the repository")
+  parser.add_argument("--baseline", help="built tree of the baseline build, optionally TREE=label")
+  parser.add_argument("--candidate", help="built tree of the candidate build, optionally TREE=label")
+  parser.add_argument("--out", help="directory for report.md and report.json")
   parser.add_argument("--work", help="directory for replay outputs (default: OUT/work)")
   parser.add_argument("--jobs", type=int, default=max((os.cpu_count() or 4) // 3, 1), help="replays to run at once (each starts about five processes)")
   parser.add_argument("--only", action="append", default=[], help="only scenarios whose id or kind matches this glob (repeatable)")
@@ -493,8 +558,18 @@ def main(argv=None) -> int:
   parser.add_argument("--reuse", action="store_true",
                       help="reuse replay outputs in the work directory when build, recordings, scenario and worker are unchanged")
   parser.add_argument("--strict", action="store_true", help="also fail on bounds the baseline misses as well")
+  parser.add_argument("--release", action="store_true",
+                      help="a verdict to release on: both trees have to be unmodified checkouts, and a scenario is judged only when a "
+                      + "build of this run made its recording, so that its replay is held against the recording")
   parser.add_argument("--timeout", type=float, default=900, help="seconds allowed per replay")
   args = parser.parse_args(argv)
+  if args.check_report:
+    problem = report_lib.pair_problem(Path(args.check_report))
+    print(problem or "report.json and report.md are of one run")
+    return 2 if problem else 0
+  missing = [f"--{name}" for name in ("manifest", "baseline", "candidate", "out") if not getattr(args, name)]
+  if missing:
+    parser.error(f"the following arguments are required: {', '.join(missing)}")
 
   manifest = manifest_lib.load(args.manifest)
   scenarios = manifest["scenarios"]
@@ -503,6 +578,9 @@ def main(argv=None) -> int:
   if not scenarios:
     raise SystemExit("no scenarios selected")
   builds = {"baseline": describe_build(args.baseline, "baseline"), "candidate": describe_build(args.candidate, "candidate")}
+  untrusted = {role: not_its_commit(build) for role, build in builds.items()}
+  if args.release and any(untrusted.values()):
+    raise SystemExit("--release: " + "; ".join(f"the {role} cannot be named by a commit: {why}" for role, why in untrusted.items() if why))
   out_dir = Path(args.out).resolve()
   work = Path(args.work).resolve() if args.work else out_dir / "work"
   declared = load_declarations(args)
@@ -513,7 +591,8 @@ def main(argv=None) -> int:
   recordings = Recordings()  # of this run only
   pool = ThreadPoolExecutor(max_workers=args.jobs)
   try:
-    futures = [pool.submit(run_worker, build, scenario, work, args.reuse, args.timeout, recordings, own_recording(scenario, builds))
+    futures = [pool.submit(run_worker, build, scenario, work, args.reuse, args.timeout, recordings, own_recording(scenario, builds),
+                           made_recording(scenario, build))
                for build, scenario in tasks]
     # an interrupt, here or in any replay's thread, ends the run at once and not when the replays before it are done
     finished, _ = wait(futures, return_when=FIRST_EXCEPTION)
@@ -543,10 +622,13 @@ def main(argv=None) -> int:
       # the bytes each replay's digest was checked on, not the files again
       with (np.load(io.BytesIO(by_task[("baseline", scenario["id"])][SIGNALS]), allow_pickle=False) as b,
             np.load(io.BytesIO(by_task[("candidate", scenario["id"])][SIGNALS]), allow_pickle=False) as c):
-        result = compare.evaluate(scenario, manifest, Signals(dict(b)), Signals(dict(c)), declared, commits, args.strict)
+        result = compare.evaluate(scenario, manifest, Signals(dict(b)), Signals(dict(c)), declared, commits, args.strict, untrusted, args.release,
+                                  {role: by_task[(role, scenario["id"])].get("unsettled") or [] for role in builds})
     except (OSError, ValueError, EOFError, zipfile.BadZipFile) as e:
+      # one output that cannot be opened does not take what the other shows of the road with it
+      found = recorded_misses(scenario, manifest, [by_task[("candidate", scenario["id"])], by_task[("baseline", scenario["id"])]], commits)
       results.append({"id": scenario["id"], "kind": scenario["kind"], "verdict": "NOT RUN", "error": f"the replay output could not be read: {e}",
-                      "recorded_out_of_bounds": []})
+                      "recorded_out_of_bounds": found})
       continue
     result["replay_notes"] = {role: by_task[(role, scenario["id"])].get("notes", []) for role in builds}
     results.append(result)
@@ -558,16 +640,25 @@ def main(argv=None) -> int:
   for role, build in builds.items():
     if build["identity"] is None:
       warnings.append(f"the {role} tree has no identity ({build['identity_missing']}), so none of its replays can be reused")
+  unverified = [r for r in results if r.get("fidelity_established") is False]
+  if unverified and not args.release:
+    warnings.append(f"for {len(unverified)} of {len(results)} scenarios no unmodified build of this run made the recording, so nothing shows that "
+                    + "their replay reproduces it. They are compared build against build only. This is not a verdict to release on: see --release.")
+  if recordings.unidentified:
+    warnings.append(f"the recorded car could not be read for {recordings.unidentified} recordings whose results were reused: an identification "
+                    + "number run together with other text is not recognised in what this run wrote about them")
   report = {
     "verdict": "NOT RUN" if not_run else "INVALID" if invalid else "FAIL" if failed else "PASS",
     "builds": {role: {k: build[k] for k in ("label", "commit", "dirty", "identity")} for role, build in builds.items()},
-    "manifest": {"name": manifest.get("name", ""), "digest": manifest_lib.digest([{k: v for k, v in s.items() if k != "params"} for s in scenarios])},
+    "manifest": {"name": manifest.get("name", ""), "digest": manifest_lib.content_digest(manifest, scenarios)},
+    "release": args.release,
     "declared": declared,
     "strict": args.strict,
     "warnings": warnings,
     "counts": {"scenarios": len(results), "pass": sum(r["verdict"] == "PASS" for r in results), "fail": len(failed), "invalid": len(invalid),
                "not_run": len(not_run), "known_out_of_bounds": sum(bool(r.get("existing")) for r in results),
-               "recorded_out_of_bounds": sum(bool(r.get("recorded_out_of_bounds")) for r in results)},
+               "recorded_out_of_bounds": sum(bool(r.get("recorded_out_of_bounds")) for r in results),
+               "fidelity_not_established": len(unverified)},
     "results": results,
     # everything that may differ between two identical runs stays under "run"
     "run": {"started": started.isoformat(), "seconds": round((datetime.datetime.now(datetime.UTC) - started).total_seconds(), 1), "jobs": args.jobs,

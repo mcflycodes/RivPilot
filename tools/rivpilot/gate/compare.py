@@ -259,9 +259,10 @@ def fidelity_basis(sig: Signals, scenario: Mapping) -> dict[str, bool]:
 def check_fidelity(sig: Signals, scenario: Mapping, tolerances: Mapping) -> tuple[dict, list[str]]:
   """One build's replay against the recording it made: per comparison the value and what became of it, and the
   reasons the replay cannot stand for the build."""
-  values, frames = metrics.paired(sig, sig, scenario, prefixes=("log", "out"))
+  lost: dict[str, int] = {}
+  values, frames = metrics.paired(sig, sig, scenario, prefixes=("log", "out"), lost=lost)
   basis = fidelity_basis(sig, scenario)
-  problems = list(metrics.fidelity_problems(sig, scenario))
+  problems = list(metrics.fidelity_problems(sig, scenario)) + lost_frames(lost, "the recording and its replay")
   rows, off, unjudged = {}, [], []
   for name, needs in FIDELITY.items():
     value = values.get(name)
@@ -283,6 +284,28 @@ def check_fidelity(sig: Signals, scenario: Mapping, tolerances: Mapping) -> tupl
   if unjudged:
     problems.append(f"the replay could not be compared with the recording this build made: {', '.join(unjudged)}")
   return rows, problems
+
+
+def lost_frames(lost: Mapping[str, int], who: str) -> list[str]:
+  return [f"{name} could not be compared in {count} frames where {who} both have it: a value is not a number" for name, count in sorted(lost.items())]
+
+
+def recording_provenance(scenario: Mapping, commits: Mapping[str, str | None], untrusted: Mapping[str, str]) -> tuple[bool, str]:
+  """Whether this run can show that the replay reproduces the scenario's recording, and if not why.
+
+  That takes a build of the run that verifiably made the recording: the manifest names its commit, a build
+  is at that commit, and its tree is the commit and nothing else. Only that build's replay can be held
+  against the recording. Without one the two replays are compared with each other and with nothing real."""
+  made_by = scenario.get("recorded_commit")
+  if not made_by:
+    return False, "the manifest does not say which build made the recording"
+  roles = [role for role in ("baseline", "candidate") if same_commit(made_by, commits.get(role))]
+  if not roles:
+    return False, "neither build of this run made the recording"
+  trusted = [role for role in roles if not untrusted.get(role)]
+  if not trusted:
+    return False, "; ".join(f"the {role} is at the recording's commit but {untrusted[role]}" for role in roles)
+  return True, ""
 
 
 MIN_COMMIT = 7
@@ -324,16 +347,25 @@ def recorded_out_of_bounds(scenario: Mapping, manifest: Mapping, sig: Signals, c
 
 
 def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals, declared: list[Mapping],
-             commits: Mapping[str, str | None] | None = None, strict: bool = False) -> dict:
-  """Everything the report says about one scenario."""
+             commits: Mapping[str, str | None] | None = None, strict: bool = False,
+             untrusted: Mapping[str, str] | None = None, release: bool = False,
+             unsettled: Mapping[str, list] | None = None) -> dict:
+  """Everything the report says about one scenario.
+
+  untrusted: per role, why that build's tree is not simply its commit (empty when it is). release: the verdict
+  is for a release, so a scenario whose replay cannot be shown to reproduce its recording is not judged.
+  unsettled: per role, what the replay itself reports about not having started in the recorded state."""
   commits = commits or {}
+  untrusted = untrusted or {}
   check_declarations(declared)
   invalid = [f"baseline: {p}" for p in metrics.validity(base, scenario)] + [f"candidate: {p}" for p in metrics.validity(cand, scenario)]
   invalid += metrics.same_recording(base, cand, scenario)
   bounds = merged_bounds(BOUNDS, manifest, scenario, "bounds")
   settings = {k: bounds.pop(k) for k in SETTINGS if k in bounds}
   per_build = {"baseline": metrics.build_metrics(base, scenario, settings), "candidate": metrics.build_metrics(cand, scenario, settings)}
-  paired = metrics.paired_metrics(base, cand, scenario)
+  lost: dict[str, int] = {}
+  paired = metrics.paired(base, cand, scenario, lost=lost)[0]
+  invalid += lost_frames(lost, "the two builds")
   recorded = metrics.recorded_metrics(cand, scenario)
 
   tolerances = {**TOLERANCES, **manifest.get("tolerances", {}), **scenario.get("tolerances", {})}
@@ -393,6 +425,12 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
       fidelity[label], problems = check_fidelity(sig, scenario, tolerances)
       invalid += [f"{label}: {problem}" for problem in problems]
 
+  for role, reasons in (unsettled or {}).items():
+    invalid += [f"{role}: the replay did not start in the recorded state: {why}" for why in reasons]
+  established, why_not = recording_provenance(scenario, commits, untrusted)
+  if release and not established:
+    invalid.append(f"for a release the replay has to be shown to reproduce the recording, and it cannot be: {why_not}")
+
   # What the truck did in the recording is a finding of its own. It is kept whatever becomes of the replay: a
   # scenario that cannot be judged still says that the build that made the recording missed a limit on the road.
   recorded_out = misses(checks)
@@ -416,4 +454,5 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
     "worsened": worsened,
     "recorded_out_of_bounds": recorded_out,
     "metrics": rows, "checks": checks, "recorded": recorded, "fidelity": fidelity,
+    "fidelity_established": established, "fidelity_not_established": why_not,
   }

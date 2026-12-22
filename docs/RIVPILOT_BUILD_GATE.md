@@ -33,6 +33,8 @@ tools/rivpilot/gate/run.py \
 | `--declare KIND:METRIC` | A change this build means to make. Both parts are required. Globs allowed. Repeatable. |
 | `--declarations FILE` | JSON list of `{"kind" or "scenario", "metric", "reason"}`, every part given. |
 | `--strict` | Also fail on limits the baseline misses as well. |
+| `--release` | A verdict to release on. See [A verdict to release on](#a-verdict-to-release-on). |
+| `--check-report DIR` | Only check that `report.json` and `report.md` in `DIR` are of one run. Exit `0` or `2`. |
 | `--reuse` | Reuse replay outputs when build, scenario, recording and worker are known to be unchanged. |
 | `--timeout` | Seconds one replay may take before it is ended. |
 
@@ -83,6 +85,12 @@ top of a git checkout, a submodule that is not checked out, a recording given as
 read. The report says so. Files git ignores (build outputs, caches, the environment) are not part of the key:
 rebuild both trees from their sources before a run, and do not use `--reuse` across a rebuild whose inputs
 changed outside git.
+
+A run that reuses a result starts no replay for it, so no replay tells the run which car the recording is
+of. The run asks a worker of that build for the car's identification number alone, once per recording; it is
+kept in memory, never on disk. If that build's worker cannot read it, the other build's is asked. If neither
+can, the report opens with a warning: a number run together with other text is then not recognised in what
+the run writes about that recording.
 
 Replay outputs in the work directory hold decoded signals from the recordings. Keep that directory, the
 manifest and the recordings out of the repository.
@@ -205,24 +213,39 @@ resets, limits and refusals, has the last word in that cycle and in every later 
 is replaced. What the recording is taken to show comes from messages it marks valid and frames with a right
 length and checksum, from the first control cycles of the replay and no later moment.
 
-- **Steering assistance was switched on.** The port has the permission from its first cycle. While its
-  message readers are still filling it sees half a bus and takes the permission back; that is put right, in
-  the first second only. From the first cycle in which the port has a complete bus, nothing is put back: a
-  permission the port takes away then, for a lost signal, a cancel or the brake, stays away, in the first
-  second as much as later. A bus that is not complete within the first second leaves the port as it is, and
-  the notes say so.
+- **Steering assistance was switched on.** Taken from the recording only when it shows the permission on
+  in every sample of the first quarter second, with no gap: off and then on, on and then off, a sample
+  marked not valid and a stretch without samples are all no evidence, and the notes say which it was. A port
+  started mid-drive fills its message readers one message at a time, and what it judges meanwhile it judges
+  on half a bus. Nothing is given and nothing is put back while that lasts. In the first cycle in which the
+  port has a complete bus, before its own step:
+  - a port that has the permission by itself is left alone, whatever it did while filling;
+  - a port that does not have it, and never took it back, is given it, once;
+  - a port that took it back while it was filling is given it only when it is the build that made the
+    recording, at that commit with an unmodified tree. The same code read the same frames on a complete bus
+    then and kept the permission, as the recording shows, so the half bus is what made it take it back.
+    For any other build that cannot be shown: it might have taken the permission back on a complete bus as
+    well. Nothing is given then, and the scenario is `INVALID`: the replay did not start in the recorded
+    state.
+
+  From that cycle on nothing is touched. A permission the port takes away on a complete bus, for a lost
+  signal, a cancel or the brake, stays away. A bus that is not complete within the quarter second the
+  evidence covers is treated the same way as a permission taken back: nothing is given, and the scenario is
+  `INVALID` unless the port has the permission by itself.
 - **Steering was already on the angle channel.** The port starts an angle request only when the rack reports
   the channel free. A rack that is already steering on it never does, so a port started mid-drive would take
   the torque channel and stay there. If the recording's first control cycle asked for steering and sent a
   well-formed angle frame that is on, then once, in the first second and not before that recorded moment,
   when the car's own messages show the rack steering on that channel with no fault, no hands on the wheel,
-  no override and no pause, the port is told before its step that steering was already on. A fault or a
-  pause in any cycle before that, also one in which steering is not asked for, ends it for good; so do hands
-  on the wheel, an override, steering switched off, and the end of that second. It is never applied a second
+  no override and no pause, the port is told before its step that steering was already on. A fault, a
+  pause, hands on the wheel or an override in any cycle before that ends it for good: in a cycle in which
+  steering is not asked for and in one before the recorded moment as much as in the deciding one. So do
+  steering switched off and the end of that second. It is never applied a second
   time: steering that goes off and comes back later is the port's own fresh engagement. A port that does not
   run on the recording's time is left alone.
 - **The integral term of the longitudinal controller**, only when both builds compared are the build that
-  made the recording (`recorded_commit`). The term in a recording is the state of that build's controller,
+  made the recording: at `recorded_commit`, each with an unmodified tree. A tree with changes that are not
+  committed is not the build its commit names, and gets no state of that build. The term in a recording is the state of that build's controller,
   with its gains and its history. Another build's controller would have summed something else: the
   recording's term in its place replaces that build's state with another's, and with it real differences
   between two builds. Given to one build of two, it starts them from different places. So two different
@@ -357,8 +380,12 @@ or setting clears this, and it is the same with and without `--strict`:
   0.5 s inside the window; a value in the window is not a finite number or the times are out of order; more
   than 1 % of the messages in the window are flagged not valid, or of the car state frames flagged CAN not
   valid; more than 1 % of the frames of a wire signal have a wrong length or checksum; an on/off field holds
-  a value the profile does not define; a wire request is on for less than one step of the comparison, so
-  that no step sees it; the first sample the window starts on is more than 0.5 s older than the next one
+  a value the profile does not define; a wire signal does something between two steps of the comparison
+  that no step sees (it is switched on and off again, or off and on again, or a request in force lies
+  outside the values of the frames around it, in force or not, by more than two builds may differ at
+  their worst frames);
+  a wire signal has no frame in the window and its last frame before the window is not plainly off (a
+  request held from before the window would count as in force throughout, measured nowhere); the first sample the window starts on is more than 0.5 s older than the next one
   (a series that resumes just inside the window after a long gap); the recording has no steering frames; the recording has frames of a
   wire signal and the replay sent none; there is no wire profile.
 - The two builds read the recording differently: anything the gate reads from it, which is the truck's
@@ -371,6 +398,10 @@ or setting clears this, and it is the same with and without `--strict`:
   output: complete, in order, live, finite, valid. Nothing is worked out from lane lines that fail this, so no
   lane position is reported for them, met or missed.
 - `rest_t` or `takeover_t` contradicts the recording (see the manifest).
+- A difference cannot be taken where both sides have the thing compared: both builds hold a vehicle ahead
+  and the range of one is not a number, both have a request in force and one's value is not a number. Such
+  frames are counted and named, never left out of the difference.
+- A replay did not start in the recorded state (see [State from before the window](#state-from-before-the-window)).
 - A limit of the kind cannot be worked out for the candidate, or a limit on the recording for the build that
   made it. A red light with no stop in the window, a stopped lead with no vehicle ahead, an approach that is
   entirely below 3 m/s, or one the recorded system never controlled, tests nothing.
@@ -447,6 +478,33 @@ A file given with `--declarations`:
 Declarations clear the changed check only. They never clear a limit, a known miss made worse, or a scenario
 that could not be judged.
 
+### A verdict to release on
+
+A replay says something about the road only as far as it reproduces a recording, and that can be checked
+only for a build that made the recording. The gate holds a build's replay against the recording when the
+manifest names the recording's commit (`recorded_commit`) and that build is at it. For every other scenario
+the two replays are compared with each other and with nothing real: two builds that are wrong in the same
+way agree.
+
+Each scenario's result says which it was (`fidelity_established`, and the reason when not): the manifest does
+not say which build made the recording, neither build of the run made it, or the build at that commit has a
+modified tree. The report counts these scenarios, and an ordinary run that has any opens with a warning that
+it is not a verdict to release on.
+
+`--release` makes the difference binding:
+
+- both trees have to be git checkouts with nothing modified, or the run is refused before anything is
+  replayed: a tree with changes is not the build its commit names;
+- a scenario is judged only when an unmodified build of the run made its recording. Every other scenario is
+  `INVALID`, whatever is declared and with or without `--strict`.
+
+A build at the recording's commit with a modified tree is still held against the recording in an ordinary
+run, and its recorded limits still bind it. That is the stricter reading. It only cannot establish anything.
+
+A pack in which most recordings were made by builds other than the two compared will be mostly `INVALID`
+under `--release`. That is the pack's coverage, stated. Record the scenarios with the baseline or the
+candidate, or compare a build with itself, to raise it.
+
 ## The report
 
 `report.md` has the verdict, counts per kind (passed, failed, could not be judged, not run), the metrics that
@@ -461,8 +519,23 @@ replay can be trusted there.
 A scenario that was not replayed keeps this too, when one of its two replays read the recording: what the
 truck did on the road does not depend on the other worker.
 
-The two files are written together. `report.md` ends with the digest of the `report.json` of its run, and the
-pair is put in place under a lock (`.report.lock` in the output directory), so a pair is always one run's.
+The two files are put in place one after the other under a lock (`.report.lock` in the output directory),
+each whole, and `report.md` ends with the digest of the `report.json` of its run. Two runs that write to one
+directory therefore do not interleave. The pair is not replaced in one step, though: a run that is killed
+between the two files leaves the new `report.json` beside the old `report.md`. That cannot be prevented, and
+it can be seen:
+
+```
+tools/rivpilot/gate/run.py --check-report /path/to/report-dir
+```
+
+says whether `report.md` names the `report.json` beside it, and exits `2` when it does not. Check before
+relying on a report directory that a run may have been interrupted in. The next whole run repairs the pair.
+
+The manifest digest in the report names what the run was judged on: the scenarios that ran, each with its
+window, moments, device parameters and its own limits and tolerances, and the limits, recorded limits,
+tolerances and defaults the manifest sets for all of them. Two reports with the same digest were held to the
+same rules on the same scenarios. The parameters are in the digest by value and appear nowhere else.
 
 `report.json` holds every metric of every scenario. Everything that may differ between two identical runs
 (times, durations) is under the `run` key; the rest is the same from run to run for the same inputs.
@@ -481,7 +554,10 @@ wherever the worker itself writes, in any case. The worker also tells the runner
 its output that is never written anywhere, and from then on the runner takes it out of logs, results, errors
 and the report wherever it stands, also run together with other letters or digits, where its shape does not
 give it away. A scenario whose id holds one gets a directory named without
-it, with a short digest that keeps two such scenarios apart.
+it, with a short digest that keeps two such scenarios apart. A directory is named before any worker has read
+the car, and has to have the same name in every run, so there a number run together with other text cannot
+be looked for by value: a scenario id with an unbroken run of 17 or more letters and digits names its
+directory by a digest alone (`scenario-…`).
 
 Not filtered: what the gate prints to the terminal, and the paths you give it (`--out`, `--work`, the
 recordings). The job file a worker reads holds the label and the id as given, and the device parameters. It
@@ -531,20 +607,34 @@ is private to the user, sits in the run's own directory and is removed when the 
 - **Identification numbers are recognised by shape, and by value once a worker has read the recording.**
   Until a worker has named the car's number, only text of the standard 17 characters standing on its own is
   replaced, and any other text of that shape is replaced with it. That covers what a worker prints before
-  it has read the car, the names of directories, and a run in which every worker fails before that. A
-  number split by other characters is not recognised either way. A number of another car, run together with
-  other text, is not known to anyone and is not replaced.
-- **The permission at the start is put back while the readers fill.** In those first cycles the port cannot
-  tell a lost signal from a reader that has not seen its message yet, and neither can the gate. A real
-  revocation in exactly those cycles, before the bus was once complete, is not kept.
-- **A request shorter than one step of the comparison** on the wire makes the scenario `INVALID`: the
-  comparison runs on a fixed grid and would not see it. It is reported and not judged.
+  it has read the car, and a run in which every worker fails before that. A number split by other
+  characters is not recognised either way. A number of another car, run together with other text, is not
+  known to anyone and is not replaced. A directory name is cleared by shape only, with the rule above for
+  long runs of letters and digits; a scenario id that hides a number in a shorter or broken run is not
+  caught there.
+- **A port that takes the permission back while its readers fill cannot be judged**, unless it is the build
+  that made the recording. In those first cycles the port cannot tell a lost signal from a reader that has
+  not seen its message yet, and neither can the gate. Giving the permission back would erase a real
+  revocation; leaving it away would test a drive without steering. Such a scenario is `INVALID`. This costs
+  coverage wherever the port's readers fill in an unlucky order, and the count is in the report.
+- **For the build that made the recording, the recording stands in for the port's own judgement in those
+  first cycles.** The permission is given back to it on its first complete bus because the recording shows
+  the same code kept it on the same frames. That holds for the code and the frames. It would not hold for a
+  port whose decision depends on something other than the frames it reads.
+- **Fidelity is known only for recordings a build of the run made.** See
+  [A verdict to release on](#a-verdict-to-release-on).
+- **What a wire signal does between two steps of the comparison** makes the scenario `INVALID` when no step
+  sees it: a switch there and back, or a request outside those around it. It is reported and not judged. A
+  request between two steps that stays within what two builds may differ by at their worst frames is taken
+  as a frame like its neighbours and is not compared by itself. Where a request is switched on or off, the
+  frames around an unseen one bracket it with the value they carry, in force or not, so a request in force
+  for less than a step that lies between the value of a frame that is off and one that is on is not flagged.
 - **The rest the manifest names is one rest.** A window with two stops is judged on the one `rest_t` names.
   What the driver does after it belongs to no stop the scenario tests.
 - **Two runs that write one report.** Runs that share `--work` are kept apart. Two that share `--out` write
-  the same `report.json` and `report.md`, and the later pair stays, whole. A program that reads the two files
-  while a run writes can still get one of each run unless it takes the same lock; the digest in `report.md`
-  shows it.
+  the same `report.json` and `report.md`, and the later pair stays. A program that reads the two files
+  while a run writes can get one of each run unless it takes the same lock, and a run killed between the
+  two files leaves one of each; `--check-report` shows both.
 - **A recording behind a URL** has no digest the runner could take beforehand. The two builds still have to
   have read the same bytes.
 - **Recordings from much older builds** replay through today's processes, but the further apart the builds,
@@ -565,7 +655,9 @@ cycle gets the newest result made by then and none from after it, at even, uneve
 nothing lost or doubled; the integral seed is given once, before the build's step of the recorded cycle only,
 refused on stale, missing, invalid or unfit evidence, and followed by the build's own gain, limits and
 resets; the steering start is applied once and never after a fault, hands on the wheel, an override, a
-pause or steering switched off; the permission is never put back once the port had a complete bus. Each
+pause or steering switched off, in whichever cycle before it they happen; the permission is taken only from
+evidence that holds through the whole start, given at most once and before the port's step, and never given
+again to a port that took it back, unless that port is the build that made the recording. Each
 has negative controls in which the build decides otherwise in the very cycle the state is given (it
 revokes, resets, lowers its limit, faults or pauses), on stand-ins and on this tree's own controller, and
 the build's decision has to be what comes out.

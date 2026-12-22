@@ -45,6 +45,7 @@ SEED_CYCLE_MAX_AGE_S = 0.02
 # What the recording shows of the start has to be from the start: the frames of its first control cycles.
 START_EVIDENCE_MAX_AGE_S = 0.05
 PERMISSION_EVIDENCE_MAX_AGE_S = 0.25
+CARD_HZ = 100
 # A line the worker prints that starts with this is for the runner alone: the texts it has to keep out of
 # everything it writes. The runner never writes the line itself.
 SECRETS_LINE = "\x1egate-keep-out:"
@@ -321,6 +322,7 @@ class Replay:
     self.withheld = {}
     self.replayed_fingerprint = None
     self.notes = []
+    self.unsettled = []
     self.applied_params = 0
     self.hooks = None
     self.cycles = 0
@@ -424,9 +426,12 @@ class Replay:
     if t_first is None:
       return {}
     card, controlsd = {}, {}
-    permission, steering = start_evidence(self.msgs, t_first, wire)
+    permission, steering, why_not = start_evidence(self.msgs, t_first, wire)
     if permission:
-      card["lateral_permission"] = True
+      # the cycles the evidence covers, at the car port's rate
+      card["lateral_permission"] = {"frames": int(PERMISSION_EVIDENCE_MAX_AGE_S * CARD_HZ), "same_build": bool(self.job.get("made_recording"))}
+    else:
+      self.notes.append(f"warm start: the steering permission is not taken from the recording: {why_not}")
     if steering is not None:
       card["steer_channel"] = steering
     seed, why = seed_for(self.job, self.msgs, self.control_trigger())
@@ -471,7 +476,9 @@ class Replay:
                            + "so the processes after them may have run without them")
       self.cycles += cycles["cycles"]
       if hooks:
-        self.notes.extend(hook_notes(hooks, report))
+        notes, unsettled = hook_notes(hooks, report)
+        self.notes.extend(notes)
+        self.unsettled.extend(unsettled)
       return outputs
     finally:
       for name, module in swapped.items():
@@ -480,7 +487,8 @@ class Replay:
 
 
 def hook_notes(hooks, report):
-  """What each one-time hook did, from the lines it wrote. A hook that wrote none never came to a decision."""
+  """What each one-time hook did, from the lines it wrote, and what they say was left unsettled. A hook that
+  wrote none never came to a decision."""
   said = {}
   try:
     for line in report.read_text().splitlines():
@@ -497,18 +505,23 @@ def hook_notes(hooks, report):
       notes.append(f"warm start: {hook} was applied once")
     else:
       notes.append(f"warm start: {hook} was not applied: {decision.get('why', '')}")
-  return notes
+  return notes, [str(d.get("why", "")) for d in said.values() if isinstance(d, dict) and d.get("unsettled")]
 
 
 def start_evidence(msgs, t_first, wire):
-  """What the recording shows of the state the car port started in: (permission, steering).
+  """What the recording shows of the state the car port started in: (permission, steering, why no permission).
 
-  permission: steering assistance was switched on. steering: {"at": log time} when the recording was steering
-  on the angle channel, else None. Only the first control cycles of the replay are looked at, never a later
-  moment that would be taken for the start, and only messages the recording marks valid and frames with the
-  right length and checksum. msgs are in time order; t_first is the first replayed frame (ns)."""
-  permission, steering = False, None
+  permission: steering assistance was on, without a break, for the whole span looked at: the first control
+  cycles, in which a port started mid-drive fills its readers. It is taken only from what the recording shows
+  through that span, never from a later moment for an earlier one: off and then on is off, on and then off is
+  off, a sample the recording marks not valid or that cannot be read is no evidence, and neither is a span
+  the recording does not cover from its first cycle to its end.
+  steering: {"at": log time} when the recording was steering on the angle channel, else None, from the first
+  control cycle only, a valid request and a frame with the right length and checksum.
+  msgs are in time order; t_first is the first replayed frame (ns)."""
+  steering = None
   control = frame = None
+  shown = []
   scratch = Series("w")
   for m in msgs:
     if m.logMonoTime < t_first:
@@ -517,11 +530,11 @@ def start_evidence(msgs, t_first, wire):
       break
     which = m.which()
     early = m.logMonoTime <= t_first + START_EVIDENCE_MAX_AGE_S * 1e9
-    if which == "selfdriveStateSP" and not permission and getattr(m, "valid", False):
+    if which == "selfdriveStateSP":
       try:
-        permission = bool(m.selfdriveStateSP.mads.enabled)
+        shown.append((m.logMonoTime, bool(m.selfdriveStateSP.mads.enabled) if getattr(m, "valid", False) else None))
       except Exception:
-        pass
+        shown.append((m.logMonoTime, None))
     elif which == "carControl" and control is None and early:
       control = m
     elif which == "sendcan" and frame is None and early:
@@ -533,7 +546,19 @@ def start_evidence(msgs, t_first, wire):
     # only a defined "on" in a well-formed frame counts: a reserved value or a bad checksum starts nothing
     if angle.get("enable") == 1 and angle.get("ok") == 1:
       steering = {"channel": "angle", "at": int(max(control.logMonoTime, sent.logMonoTime))}
-  return permission, steering
+  times = [t_first, *(t for t, _ in shown), t_first + PERMISSION_EVIDENCE_MAX_AGE_S * 1e9]
+  shown = [on for _, on in shown]
+  if not shown or max(np.diff(times)) > START_EVIDENCE_MAX_AGE_S * 1e9:
+    why = "the recording does not say throughout its first cycles whether steering assistance was on"
+  elif None in shown:
+    why = "the recording's own word on steering assistance is not valid in its first cycles"
+  elif not any(shown):
+    why = "the recording shows steering assistance off at the start"
+  elif not all(shown):
+    why = "the recording shows steering assistance switched on or off in its first cycles"
+  else:
+    why = None
+  return why is None, steering, why
 
 
 def integral_seed(msgs, boundary, trigger):
@@ -790,6 +815,7 @@ def run(job):
     for name in wire.names:
       arrays[f"meta/wire/{name}"] = np.array([1.0])
     meta["notes"] = replay.notes
+    meta["unsettled"] = replay.unsettled
     meta["device_params_applied"] = replay.applied_params
     meta["cycles"] = replay.cycles
     meta["stages"] = stages
@@ -818,6 +844,21 @@ def run(job):
   return meta["status"] == "ok"
 
 
+def identify(job):
+  """Tell the runner the identification number of the recorded car and do nothing else. The runner asks for
+  this when it reuses a result: no replay runs then, and without it the runner would not know the number it
+  has to keep out of what it writes."""
+  try:
+    msgs, _ = load_messages(job["segments"], 0.0, 0.0)  # carParams is kept whatever the range
+    vin = car_identity(msgs)[4]
+  except Exception as e:
+    print(f"the recorded car could not be read: {type(e).__name__}", flush=True)
+    return False
+  if vin:
+    print(SECRETS_LINE + json.dumps([vin]), flush=True)
+  return True
+
+
 def main():
   parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
   parser.add_argument("job", help="job file written by the runner")
@@ -828,7 +869,7 @@ def main():
   os.environ["REPLAY"] = "1"
   with open(args.job) as f:
     job = json.load(f)
-  sys.exit(0 if run(job) else 1)
+  sys.exit(0 if (identify(job) if job.get("identify") else run(job)) else 1)
 
 
 if __name__ == "__main__":

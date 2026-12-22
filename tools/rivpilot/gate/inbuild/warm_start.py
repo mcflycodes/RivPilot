@@ -13,19 +13,21 @@ Hooks, by process:
 
 card
   lateral_permission  The Rivian angle harness port remembers that the driver switched steering assistance
-                      on. That happened before the window, so the port starts with it. A port started
-                      mid-drive reads the car's messages one at a time and judges the permission on the
-                      ones it has: until its message readers have all filled, in the first second at most,
-                      what it concluded from half a bus is put back. From the first cycle on a complete bus
-                      every decision is the build's own and nothing is put back, whatever it decides.
+                      on. That happened before the window. A port started mid-drive reads the car's messages
+                      one at a time, and until its readers have all filled it judges half a bus. Nothing is
+                      given or put back meanwhile. In the first cycle with a complete bus, before the port's
+                      step, a port without the permission gets it once, if the recording shows it on without
+                      a break until then. A port that took it back while filling gets it only when it is the
+                      build that made the recording; otherwise the replay is marked as not started in the
+                      recorded state and the scenario is not judged.
   steer_channel       The recording was steering on the angle channel when the replay starts. The port only
                       starts an angle request when the rack reports the channel free, and a rack that is
                       already steering on it never does, so a port started mid-drive would take the torque
                       channel and stay there. Once, during the first second and not before the recorded
                       frame that shows it, when the car's own messages show the rack steering on the angle
-                      channel, the port is told before its step that steering was already on. A fault or a
-                      pause in any cycle before that, steering or idle, hands on the wheel, an override, or
-                      steering switched off ends this for good.
+                      channel, the port is told before its step that steering was already on. A fault, a
+                      pause, hands on the wheel or an override in any cycle before that, steering or idle,
+                      before or after the recorded frame, or steering switched off, ends this for good.
 controlsd
   long_integrator     The integral term of the longitudinal PID is state from before the replay. It is given
                       once, before the build's step in the control cycle that follows the last controller
@@ -45,9 +47,10 @@ REPORT: list = [None]
 DECISIONS: list = []
 
 
-def tell(hook, applied, why=""):
-  """One line per decision, written at once: the process is killed when the replay ends."""
-  decision = {"hook": hook, "applied": bool(applied), "why": why}
+def tell(hook, applied, why="", unsettled=False):
+  """One line per decision, written at once: the process is killed when the replay ends. unsettled: the
+  replay did not start in the state the recording shows, and the gate cannot say that this is the build's doing."""
+  decision = {"hook": hook, "applied": bool(applied), "why": why, **({"unsettled": True} if unsettled else {})}
   DECISIONS.append(decision)
   if REPORT[0]:
     with open(REPORT[0], "a") as f:
@@ -72,50 +75,88 @@ def after_init(module_name, class_name, setup):
   return True
 
 
+UNSETTLED_START = ("the recording shows steering assistance on, this replay's port does not have it after its start, "
+                   + "and nothing shows that only the start caused that")
+
+
 def lateral_permission(value):
-  """Given at the start, and kept only against what the port concluded before its readers had filled."""
+  """The permission the port held before the replay. value: frames, the number of cycles from the start over
+  which the recording shows it on without a break; same_build, whether the build replayed is verifiably the
+  build that made the recording.
+
+  A port started mid-drive fills its readers message by message, and what it judges meanwhile it judges on
+  half a bus. Nothing is given or put back while that lasts. In the first cycle with a complete bus, before
+  the port's step:
+
+  - a port that has the permission is left alone, whatever it did while filling;
+  - a port that does not have it and never took it back gets it, once;
+  - a port that took it back while it was filling gets it only when it is the build that made the recording:
+    the same code read the same frames on a complete bus then and kept the permission, as the recording shows,
+    so the half bus is what made it take it back here. For any other build that cannot be shown. It might have
+    taken it back on a complete bus too. Then nothing is given, and the replay is marked: its start is not
+    the recorded one, and nothing judged on it would mean anything.
+
+  From that cycle on nothing is touched: what the port decides on a complete bus stands."""
   hook = "lateral_permission"
   if not value:
     return
-  module = "opendbc.car.rivian.harness_carstate"
   try:
-    cls = importlib.import_module(module).HarnessCarState
+    cls = importlib.import_module("opendbc.car.rivian.harness_carstate").HarnessCarState
     bus = importlib.import_module("opendbc.car").Bus.pt
-  except (ImportError, AttributeError):
+    within, same_build = int(value["frames"]), bool(value.get("same_build"))
+  except (ImportError, AttributeError, KeyError, TypeError, ValueError):
     tell(hook, False, "this build keeps the permission elsewhere")
     return
-
-  def give(grant):
-    grant.granted, grant.blocked  # noqa: B018  a build that keeps it differently is left alone
-    grant.granted, grant.blocked = True, False
-
-  after_init(module, "HarnessCarState", lambda car_state: give(car_state.grant) if getattr(car_state, "angle", True) else None)
   original = cls.update
-  state = {"open": True, "frames": 0}
+  state = {"open": True, "frames": 0, "took_back": False}
+
+  def held(port):
+    return bool(port.grant.granted), bool(port.grant.blocked)
+
+  def settle(self, can_parsers):
+    """Decide once. Returns nothing while the port is still filling."""
+    state["frames"] += 1
+    if not getattr(self, "angle", True):
+      return done(False, "this car has no angle harness")
+    try:
+      granted, blocked = held(self)
+      complete = bool(can_parsers[bus].can_valid)
+    except (AttributeError, KeyError, TypeError):
+      return done(False, "this build keeps the permission differently")
+    if not complete:
+      if state["frames"] >= within:
+        if granted and not blocked:
+          return done(False, "the port had the permission by itself")
+        return done(False, UNSETTLED_START + ": the car's messages were not complete while the recording still showed it", unsettled=True)
+      return None
+    if granted and not blocked:
+      # also a port that took it back while filling and has it again: all of that was its own doing
+      return done(False, "the port had the permission by itself")
+    if state["took_back"] and not same_build:
+      return done(False, UNSETTLED_START + ": the port took it back before the car's messages were complete", unsettled=True)
+    # before the port's step: it judges this complete bus with the permission it had, and may take it back
+    self.grant.granted, self.grant.blocked = True, False
+    return done(True)
+
+  def done(applied, why="", unsettled=False):
+    state["open"] = False
+    tell(hook, applied, why, unsettled=unsettled)
+    return applied
 
   def update(self, vdm_adas_status, ret, can_parsers, *args, **kwargs):
+    if not state["open"]:
+      return original(self, vdm_adas_status, ret, can_parsers, *args, **kwargs)
+    settle(self, can_parsers)
+    try:
+      before = held(self)
+    except AttributeError:
+      before = None
     out = original(self, vdm_adas_status, ret, can_parsers, *args, **kwargs)
-    if state["open"]:
-      state["frames"] += 1
-      if not getattr(self, "angle", True):
-        state["open"] = False
-        tell(hook, False, "this car has no angle harness")
-        return out
-      try:
-        complete = bool(can_parsers[bus].can_valid)
-        if not complete and state["frames"] < START_UP_FRAMES:
-          give(self.grant)
-          return out
-      except (AttributeError, KeyError, TypeError):
-        state["open"] = False
-        tell(hook, False, "this build keeps the permission differently")
-        return out
-      # from here on the port has judged a complete bus: what it decided stands, now and later
-      state["open"] = False
-      if complete:
-        tell(hook, True)
-      else:
-        tell(hook, False, "the car's messages were not complete within the first second")
+    if state["open"] and before is not None:
+      # the port's own step, on half a bus: nothing is changed, it is only remembered
+      after = held(self)
+      if (before[0] and not after[0]) or (after[1] and not before[1]) or bool(getattr(self, "permission_lost", False)):
+        state["took_back"] = True
     return out
 
   cls.update = update
@@ -124,12 +165,14 @@ def lateral_permission(value):
 WAIT = "wait"
 
 
-def rack_refuses(CS, paused):
+def rack_refuses(controller, CS, paused):
   """Why the rack or the port is not simply steering in this cycle, whether steering is asked for or not."""
   if CS.eac_error_code != 0 or getattr(CS, "toi_fault", False):
     return "the rack reported a fault"
   if paused:
     return "the angle channel was paused"
+  if getattr(controller, "hands_on", False) or CS.hands_on_level > 1 or CS.out.steeringPressed:
+    return "hands are on the wheel"
   return None
 
 
@@ -140,8 +183,6 @@ def already_steering(controller, CS):
     return "the steering controller of this build keeps its state differently"
   if not getattr(controller, "angle_supported", True):
     return "this car has no angle channel"
-  if getattr(controller, "hands_on", False) or CS.hands_on_level > 1 or CS.out.steeringPressed:
-    return "hands are on the wheel"
   if CS.eac_status != 2 or not getattr(CS.out, "canValid", True):
     return WAIT
   can_start = getattr(controller, "_angle_can_start", None)
@@ -172,8 +213,9 @@ def steer_channel(value):
     if state["frames"] > START_UP_FRAMES:
       return "the rack was not seen steering on the angle channel in the first second"
     try:
-      # a fault or a pause counts in every cycle up to the decision, also while steering is not asked for
-      refused = rack_refuses(CS, paused)
+      # a fault, a pause, hands or an override count in every cycle up to the decision: while steering is
+      # not asked for, and before the recorded moment, too
+      refused = rack_refuses(controller, CS, paused)
       if refused is not None:
         return refused
       if not lat_active:
