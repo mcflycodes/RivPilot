@@ -135,6 +135,15 @@ refused before the state check or any frame, and a model file that states none i
 (the CPU reference still runs it). A server's hello need not state its release or its link protocol, as before: one
 that does is held to the pin.
 
+The stand-in's size is its own as its hash and its names are: a record of the loopback stand-in, like the live
+handshake with it, gives the synthetic model's one size and no other.
+
+A frame that got no reply is saved with the time it was sent and how long the bench waited, which is what makes it
+a lost link (out for the lost-link time, 200 ms, or longer) or a shorter timeout. The bench writes both for every
+such frame. A saved file in which one lacks either is not read as if the wait had been the lost-link time: its
+timing account is refused, and its cadence, handover and hold claims are unavailable, in the report of a
+comparison that is refused as in any other.
+
 On the link, the server's own account of the model is held to the same before any frame is sent, the state check's
 included, whether a file was given or the model was asked for by hash alone, pinned or not: its layout must be
 readable as what it names (slices of the widths this tool reads, none over another or over the hidden range), and

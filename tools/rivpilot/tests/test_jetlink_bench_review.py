@@ -656,7 +656,8 @@ class TestServerDeclaration(Case):
     self.assertIsNone(self.problem({'backend': 'ort'}, self.REAL, 'ckpt', self.REAL, False))   # the pinned hello states no release; nothing to hold
     for hello in ({}, {'backend': None}, {'backend': ''}, {'backend': '  '}, {'backend': 7}, {'version': '0.11.2', 'protocol': 3}):
       self.assert_in('the hello names its backend as', self.problem(hello, self.REAL, 'ckpt', self.REAL, False) or '', hello)
-    self.assertIsNone(self.problem({'backend': 'loopback', 'version': '0.11.2'}, SYNTHETIC_SHA256, 'synthetic', SYNTHETIC_SHA256, True))
+    self.assertIsNone(self.problem({'backend': 'loopback', 'version': '0.11.2'}, SYNTHETIC_SHA256, 'synthetic', SYNTHETIC_SHA256, True,
+                                   SYNTHETIC_NBYTES, SYNTHETIC_NBYTES))
 
   def test_each_statement_that_marks_the_stand_in_must_be_matched_by_the_others(self):
     cases = [({'backend': 'coreml'}, SYNTHETIC_SHA256, 'synthetic', SYNTHETIC_SHA256, True),

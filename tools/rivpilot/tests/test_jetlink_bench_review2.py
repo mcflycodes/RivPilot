@@ -781,9 +781,11 @@ class TestASavedServerRecordIsHeldToTheHandshake(Case):
 
   def test_the_whole_stand_in_over_a_link_is_held_to_it_too(self):
     served = {**SERVER_INFO, 'backend': 'loopback', 'checkpoint': 'synthetic', 'stand_in': True, 'sha256': SYNTHETIC_SHA256,
-              'requested_sha256': SYNTHETIC_SHA256}
+              'requested_sha256': SYNTHETIC_SHA256, 'nbytes': SYNTHETIC_NBYTES}
     whole: dict[str, Any] = {'name': 'synthetic', 'model': {'synthetic': SYNTHETIC_SHA256}, 'verification': compare.STAND_IN}
     self.assertEqual(compare.provenance(self.run_with(served, **whole)), [])
+    # the size is the stand-in's own too: the 1000 bytes this fixture once carried, from a real server's, is not it
+    self.refused("the stand-in's synthetic model is 1 in size, and the server's spec says 1000", {**served, 'nbytes': 1000}, **whole)
     self.refused('the spec checkpoint say it is not', {**served, 'checkpoint': 'unit'}, **whole)
     self.refused('the hello backend say it is not', {**served, 'backend': 'coreml'}, **whole)
     self.refused('the record of the server is incomplete', {k: v for k, v in served.items() if k != 'nbytes'}, **whole)

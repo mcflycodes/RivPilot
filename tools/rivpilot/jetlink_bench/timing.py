@@ -377,6 +377,11 @@ def account_problems(recorded: Any, frames: list[Frame] | None = None) -> list[s
       problems.append(f"frame {f.index} has a time that is not a time")
     elif f.status in ANSWERED and (f.sent_s is None or f.latency_ms is None or (thresholds.rate_hz > 0 and f.slot_latency_ms is None)):
       problems.append(f"frame {f.index} was answered and has no time for it")
+    elif f.status == MISSING and (f.sent_s is None or f.waited_ms is None or f.latency_ms is not None or f.slot_latency_ms is not None):
+      # A frame with no reply is a lost link or a shorter timeout by how long it was out, and holds up what follows by
+      # when it went: the loop writes both for every such frame. Without them nothing shows which it was, and a wait
+      # that is not recorded is not taken for the lost-link time.
+      problems.append(f"frame {f.index} got no reply and does not have the time it was sent and how long was waited, and those alone")
     elif f.status == SKIPPED and (f.sent_s is not None or f.latency_ms is not None):
       problems.append(f"frame {f.index} was skipped and has a time of being sent or answered")
     elif thresholds.rate_hz > 0 and f.status in ANSWERED and (f.status == LATE) != ((f.slot_latency_ms or 0.0) > thresholds.late_ms):

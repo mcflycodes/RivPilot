@@ -740,6 +740,8 @@ class LinkBackend(Backend):
                stand_in: bool = False, frames: tuple[tuple[int, ...], int] | None = None):
     if not isinstance(sha256, str) or not SHA256.fullmatch(sha256) or isinstance(nbytes, bool) or not isinstance(nbytes, int) or nbytes <= 0:
       raise BackendError('a model is asked of a server by its sha256 (64 hex digits) and its size in bytes')
+    if stand_in and nbytes != SYNTHETIC_NBYTES:
+      raise BackendError(f"the stand-in serves only the synthetic model, which is {SYNTHETIC_NBYTES} in size: it is not asked for at {nbytes}")
     if (sha256 == SYNTHETIC_SHA256) != stand_in:
       raise BackendError("the synthetic model's hash is reserved for this tool's stand-in: it is asked for with stand_in, and nothing else is"
                          if not stand_in else 'the stand-in serves only the synthetic model')
@@ -897,6 +899,9 @@ class LinkBackend(Backend):
       return "the server is this tool's synthetic stand-in and was asked as if it were a real one: it runs no real model (see --stand-in)"
     if stand_in and not all(says.values()):
       return 'the stand-in was asked for, and the server does not say it is the stand-in'
+    if stand_in and (isinstance(spec.nbytes, bool) or not isinstance(spec.nbytes, int) or spec.nbytes != SYNTHETIC_NBYTES):
+      # its hash, its names and its size are the stand-in's own, live and in a saved record: one that gives another size is not it
+      return f"the stand-in's synthetic model is {SYNTHETIC_NBYTES} in size, and the server's spec says {spec.nbytes}"
     return None
 
   def infer(self, frame_id: int, warped: np.ndarray, packed: np.ndarray, reset: bool, hold_s: float) -> Reply:
