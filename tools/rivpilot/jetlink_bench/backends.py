@@ -7,6 +7,9 @@ zeroed as JetLink's client returns it. The server keeps the model's history, so 
 
 Only the synthetic backend is self-contained. The reference needs onnxruntime, onnx and the pinned JetLink
 checkout (its staging code is the reference the server is held to); the link needs only the checkout and numpy.
+
+Every backend that keeps model state commits a frame's new state in one step, and only after everything the frame
+produced has been checked: a frame that is rejected leaves the state exactly as it was.
 """
 import importlib
 import re
@@ -18,6 +21,8 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from tools.rivpilot.jetlink_bench import pins
 
 FRAME_SKIP = 4  # 20 Hz frames per 5 Hz model context step
 
@@ -64,14 +69,54 @@ class Backend:
     pass
 
 
-def import_jetlink(jetlink_dir: str | Path | None, name: str = 'jetlink') -> Any:
-  """Import a module of the pinned JetLink checkout. It is never vendored here: `jetlink_dir` names the checkout."""
-  if jetlink_dir is not None and str(jetlink_dir) not in sys.path:
-    sys.path.insert(0, str(jetlink_dir))
+def _loaded_jetlink() -> dict[str, Any]:
+  return {name: module for name, module in sys.modules.items() if name == 'jetlink' or name.startswith('jetlink.')}
+
+
+def import_jetlink(jetlink_dir: str | Path | None, name: str = 'jetlink', pinned: dict | None = None) -> Any:
+  """Import a module of the pinned JetLink checkout, and only of it.
+
+  JetLink is never vendored here and never taken from wherever Python happens to find one: `jetlink_dir` must name
+  a checkout, the checkout must be at the pinned commit with nothing changed under its package, and the module that
+  comes back must have been loaded from inside it. A `jetlink` already imported from anywhere else is refused.
+  """
+  if jetlink_dir is None:
+    raise BackendError('name the pinned JetLink checkout with --jetlink-dir (make one with fetch-upstream): JetLink is never imported from anywhere else')
+  pinned = pinned or pins.load()
+  root = Path(jetlink_dir).resolve()
   try:
-    return importlib.import_module(name)
+    pins.verify_checkout(root, pinned)
+  except pins.PinError as e:
+    raise BackendError(f"{jetlink_dir} is not the pinned JetLink checkout: {e}") from e
+  package = root / 'jetlink'
+
+  def held(module_name: str, module: Any) -> None:
+    origin = getattr(module, '__file__', None)
+    if origin is None or package not in Path(origin).resolve().parents:
+      raise BackendError(f"{module_name} is loaded from {origin}, not from the pinned checkout {root}")
+
+  for loaded_name, module in _loaded_jetlink().items():
+    held(loaded_name, module)
+  sys.path.insert(0, str(root))
+  try:
+    module = importlib.import_module(name)
   except ImportError as e:
-    raise BackendError(f"cannot import {name}: pass --jetlink-dir with the pinned checkout (see README.md): {e}") from e
+    raise BackendError(f"cannot import {name} from {root}: {e}") from e
+  finally:
+    sys.path.remove(str(root))
+  for loaded_name, loaded in _loaded_jetlink().items():
+    held(loaded_name, loaded)
+  version = getattr(sys.modules['jetlink'], '__version__', None)
+  if version != pinned['jetlink']['version']:
+    raise BackendError(f"the checkout's jetlink is version {version}, the pin is {pinned['jetlink']['version']}")
+  return module
+
+
+def _pinned_protocol(protocol: Any, pinned: dict | None = None) -> int:
+  expected = (pinned or pins.load())['jetlink']['protocol']
+  if protocol.VERSION != expected:
+    raise BackendError(f"the checkout speaks link protocol {protocol.VERSION}, the pin is {expected}")
+  return expected
 
 
 def _resolve_slices(slices: dict[str, slice], nelem: int) -> dict[str, tuple[int, int]]:
@@ -175,56 +220,96 @@ def _feed(session: Any, values: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
   return {i.name: np.ascontiguousarray(values[i.name], dtype=_ORT_DTYPES[i.type]).reshape(i.shape) for i in session.get_inputs()}
 
 
+def _finite_inputs(warped: np.ndarray, packed: np.ndarray, layout: Layout) -> np.ndarray:
+  """The packed floats as a flat float32 vector, refused if the frame is not the layout's or carries a NaN or an inf."""
+  packed = np.asarray(packed, np.float32).reshape(-1)
+  if np.asarray(warped).size != layout.warped_nbytes or packed.size != layout.packed_nelem:
+    raise BackendError(f"frame of {np.asarray(warped).size} bytes and {packed.size} floats is not this model's ({layout.warped_nbytes}, {layout.packed_nelem})")
+  if not np.isfinite(packed).all():
+    raise BackendError('the packed inputs carry a NaN or an inf: they would enter the model history')
+  return packed
+
+
+def _snapshot(holder: Any) -> dict[str, np.ndarray]:
+  """A copy of every array a staging object holds."""
+  return {name: value.copy() for name, value in vars(holder).items() if isinstance(value, np.ndarray)}
+
+
+def _restore(holder: Any, snapshot: dict[str, np.ndarray]) -> None:
+  for name, value in snapshot.items():
+    setattr(holder, name, value)
+
+
 class ReferenceBackend(Backend):
   """One supercombo ONNX on onnxruntime's CPU provider, staged as JetLink's server stages it.
 
   A stateful graph (new_img in, state_* fed back from next_state_*) keeps its history in the graph. A queued graph
   (img, big_img, features_buffer, desire_pulse) is staged by JetLink's own PolicyQueues, the numpy reference its
-  server is held to bit for bit. Either way the state advances only after a frame whose output is all finite.
+  server is held to bit for bit.
+
+  State moves only on a frame that is wholly good. Every tensor a stateful graph feeds back is checked, not only
+  the output vector, and all of them replace the old state together. PolicyQueues pushes a frame into its queues
+  before the model runs, so the queues are copied first and put back if the frame is rejected or the run fails.
   """
 
   def __init__(self, onnx_path: str | Path, jetlink_dir: str | Path | None, threads: int = 8, name: str | None = None):
-    spec_module = import_jetlink(jetlink_dir, 'jetlink.spec')
-    self.spec = spec_module.spec_from_onnx(str(onnx_path))
-    self.layout = layout_from_spec(self.spec, name or Path(onnx_path).stem)
-    self.session = _session(onnx_path, threads)
+    spec = import_jetlink(jetlink_dir, 'jetlink.spec').spec_from_onnx(str(onnx_path))
     ort: Any = importlib.import_module('onnxruntime')
-    self.info = {'backend': 'onnxruntime-cpu', 'runtime_version': ort.__version__, 'threads': threads, 'sha256': self.spec.sha256,
-                 'nbytes': self.spec.nbytes, 'checkpoint': self.spec.checkpoint, 'layout': 'stateful' if self.spec.stateful else 'queued'}
-    self.output_names = [o.name for o in self.session.get_outputs()]
-    if self.spec.stateful:
-      self.state = {name: np.zeros(self.spec.input_shapes[name], np.float32) for name in self.spec.state_pairs}
-      self.queues = None
-    else:
-      self.queues = import_jetlink(jetlink_dir, 'jetlink.queues').PolicyQueues(self.spec, dtype=np.float32)
+    info = {'backend': 'onnxruntime-cpu', 'runtime_version': ort.__version__, 'threads': threads, 'sha256': spec.sha256,
+            'nbytes': spec.nbytes, 'checkpoint': spec.checkpoint, 'layout': 'stateful' if spec.stateful else 'queued'}
+    queues = None if spec.stateful else import_jetlink(jetlink_dir, 'jetlink.queues').PolicyQueues(spec, dtype=np.float32)
+    self._setup(spec, _session(onnx_path, threads), queues, layout_from_spec(spec, name or Path(onnx_path).stem), info)
+
+  @classmethod
+  def from_parts(cls, spec: Any, session: Any, queues: Any, layout: Layout, info: dict | None = None) -> 'ReferenceBackend':
+    """A backend over an already made spec, session and (for a queued graph) staging object."""
+    backend = cls.__new__(cls)
+    backend._setup(spec, session, queues, layout, info or {})
+    return backend
+
+  def _setup(self, spec: Any, session: Any, queues: Any, layout: Layout, info: dict) -> None:
+    self.spec, self.session, self.queues, self.layout, self.info = spec, session, queues, layout, info
+    self.output_names = [o.name for o in session.get_outputs()]
+    self.state: dict[str, np.ndarray] = {}
+    if queues is None:
+      self.state = {name: np.zeros(spec.input_shapes[name], np.float32) for name in spec.state_pairs}
 
   def _reset(self) -> None:
     if self.queues is not None:
       self.queues.reset()
     else:
-      for value in self.state.values():
-        value[...] = 0
+      self.state = {name: np.zeros_like(value) for name, value in self.state.items()}
 
   def infer(self, frame_id: int, warped: np.ndarray, packed: np.ndarray, reset: bool, hold_s: float) -> Reply:
+    packed = _finite_inputs(warped, packed, self.layout)
     if reset:
       self._reset()
     t0 = time.perf_counter()
-    packed = np.asarray(packed, np.float32).reshape(-1)
-    if self.queues is not None:
-      values = self.queues.step(np.asarray(warped, np.uint8).reshape(self.spec.warped_shape), packed)
-    else:
-      values = {name: packed[where] for name, (where, _shape) in self.spec.packed_layout.items()}
-      values['new_img'] = warped
-      values.update(self.state)
-    results = dict(zip(self.output_names, self.session.run(None, _feed(self.session, values)), strict=True))
-    output = np.asarray(results['outputs'], np.float32).reshape(-1)
+    before = _snapshot(self.queues) if self.queues is not None else None
+    try:
+      if self.queues is not None:
+        values = self.queues.step(np.asarray(warped, np.uint8).reshape(self.spec.warped_shape), packed)
+      else:
+        values = {name: packed[where] for name, (where, _shape) in self.spec.packed_layout.items()}
+        values['new_img'] = warped
+        values.update(self.state)
+      results = dict(zip(self.output_names, self.session.run(None, _feed(self.session, values)), strict=True))
+      output = np.asarray(results['outputs'], np.float32).reshape(-1)
+      fed_back = {} if self.queues is not None else {name: np.asarray(results[source], np.float32) for name, source in self.spec.state_pairs.items()}
+      good = bool(np.isfinite(output).all()) and all(bool(np.isfinite(value).all()) for value in fed_back.values())
+      if good and self.queues is not None:
+        self.queues.after_run(results)
+    except BaseException:
+      if before is not None:
+        _restore(self.queues, before)
+      raise
     server_ms = (time.perf_counter() - t0) * 1e3
-    if not np.isfinite(output).all():
+    if not good:
+      if before is not None:
+        _restore(self.queues, before)
       return Reply(None, frame_id, not_finite=True, server_ms=server_ms)
-    if self.queues is not None:
-      self.queues.after_run(results)
-    else:
-      self.state = {name: results[fed_by] for name, fed_by in self.spec.state_pairs.items()}
+    if self.queues is None:
+      self.state = fed_back
     return Reply(zero_hidden(output, self.layout), frame_id, server_ms=server_ms)
 
 
@@ -264,10 +349,10 @@ class SplitReferenceBackend(Backend):
     self.desire_q = np.zeros((FRAME_SKIP * self.steps, self.desire_len), np.float32)
 
   def infer(self, frame_id: int, warped: np.ndarray, packed: np.ndarray, reset: bool, hold_s: float) -> Reply:
+    packed = _finite_inputs(warped, packed, self.layout)
     if reset:
       self._reset()
     t0 = time.perf_counter()
-    packed = np.asarray(packed, np.float32).reshape(-1)
     desire, traffic_convention, action_t = packed[:self.desire_len], packed[self.desire_len:self.desire_len + 2], packed[self.desire_len + 2:]
     img_q = np.concatenate([self.img_q[:, 1:], np.asarray(warped, np.uint8).reshape(2, 1, *self.img_q.shape[2:])], axis=1)
     desire_q = np.concatenate([self.desire_q[1:], desire[None]])
@@ -282,7 +367,9 @@ class SplitReferenceBackend(Backend):
     policy = np.asarray(self.policy.run(None, _feed(self.policy, values))[0], np.float32).reshape(-1)
     output = np.concatenate([vision, policy])
     server_ms = (time.perf_counter() - t0) * 1e3
-    if not np.isfinite(output).all():
+    # the three queues are this layout's whole state: built beside the old ones above, they replace them together,
+    # and only when the frame's output (which carries the features that joined the queue) is all finite
+    if not (np.isfinite(output).all() and np.isfinite(feat_q).all() and np.isfinite(desire_q).all()):
       return Reply(None, frame_id, not_finite=True, server_ms=server_ms)
     self.img_q, self.desire_q, self.feat_q = img_q, desire_q, feat_q
     return Reply(zero_hidden(output, self.layout), frame_id, server_ms=server_ms)
@@ -304,6 +391,7 @@ class LinkBackend(Backend):
                name: str = 'link', build_timeout: float = 900.0, progress: Callable[[str, float, str], None] | None = None):
     client_module = import_jetlink(jetlink_dir, 'jetlink.client')
     self.protocol = import_jetlink(jetlink_dir, 'jetlink.protocol')
+    _pinned_protocol(self.protocol)
     self.link_error = import_jetlink(jetlink_dir, 'jetlink.transport.base').LinkError
     package = import_jetlink(jetlink_dir)
     try:

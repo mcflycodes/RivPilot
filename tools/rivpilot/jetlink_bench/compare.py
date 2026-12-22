@@ -1,53 +1,125 @@
-"""Compare a run's outputs with another run's (parity between backends) or with what the car's model logged."""
+"""Compare a run's outputs with another run's (parity between backends) or with what the car's model logged.
+
+An outputs file says what it answers: the identity of the inputs it was sent (every frame id, packed float and
+camera byte), the model files, the layout, the code that ran, and each frame's status. A comparison is only made
+between files that answer the same inputs with the same model and layout, and only when every frame was answered
+validly in both. Anything else is reported as a problem, not averaged around: agreement over the one frame two
+unrelated runs happen to share is not parity.
+"""
 import json
 from pathlib import Path
 
 import numpy as np
 
+from tools.rivpilot.jetlink_bench import private
 from tools.rivpilot.jetlink_bench.backends import Layout
 from tools.rivpilot.jetlink_bench.pack import PACKED_FIELDS, Pack
 
+FORMAT = 2
 PLAN_WIDTH, PLAN_STEPS = 15, 33
 POSITION_X, VELOCITY_X, ACCELERATION_X = 0, 3, 6
 T_IDXS = np.array([10.0 * (i / 32) ** 2 for i in range(PLAN_STEPS)])
 # the gate JetLink's own parity script applies between a backend and the CPU: see parity()
 MIN_CORRELATION, MAX_RELATIVE_ERROR = 0.999, 0.1
+# statuses whose frame carries the model's output for the frame that was sent
+ANSWERED = ('ok', 'late')
+MIN_FRAMES = 10
 
 
-def save_outputs(path: str | Path, outputs: np.ndarray, frame_ids: list[int], statuses: list[str], layout: Layout, info: dict) -> None:
-  np.savez_compressed(path, outputs=outputs, frame_id=np.array(frame_ids, np.int64), status=np.array(statuses),
-                      meta=json.dumps({'name': layout.name, 'output_slices': layout.output_slices, 'hidden_range': layout.hidden_range, 'backend': info}))
+def save_outputs(path: str | Path, outputs: np.ndarray, frame_ids: list[int], statuses: list[str], layout: Layout, info: dict,
+                 inputs: dict, model: dict, runner: dict, requested: int, mode: str) -> Path:
+  """Write a run's output vectors with everything that says what they answer. Never replaces a file."""
+  if not inputs.get('sha256'):
+    raise ValueError('outputs need the identity of the inputs they answer')
+  if not (len(outputs) == len(frame_ids) == len(statuses)):
+    raise ValueError(f"{len(outputs)} outputs, {len(frame_ids)} frame ids and {len(statuses)} statuses")
+  meta = {'format': FORMAT, 'name': layout.name, 'output_nelem': layout.output_nelem, 'output_slices': layout.output_slices,
+          'hidden_range': layout.hidden_range, 'backend': info, 'inputs': inputs, 'model': model, 'runner': runner,
+          'frames_requested': requested, 'mode': mode}
+  written, _sha256 = private.write_npz(path, outputs=np.asarray(outputs, np.float32), frame_id=np.array(frame_ids, np.int64),
+                                       status=np.array(statuses), meta=private.dumps(meta, indent=None))
+  return written
 
 
 def load_outputs(path: str | Path) -> dict:
   with np.load(path) as data:
     meta = json.loads(str(data['meta']))
-    return {'outputs': data['outputs'], 'frame_id': data['frame_id'], 'status': data['status'],
-            'slices': {k: tuple(v) for k, v in meta['output_slices'].items()}, 'name': meta['name'], 'backend': meta['backend']}
+    if meta.get('format') != FORMAT:
+      why = 'Earlier files do not say which inputs they answer, so they cannot be compared: run the bench again'
+      raise ValueError(f"{path}: outputs format {meta.get('format', 1)}, this tool reads {FORMAT}. {why}")
+    return {'outputs': data['outputs'], 'frame_id': data['frame_id'], 'status': data['status'].astype(str),
+            'slices': {k: tuple(v) for k, v in meta['output_slices'].items()}, 'output_nelem': meta['output_nelem'],
+            'hidden_range': tuple(meta['hidden_range']) if meta['hidden_range'] else None, 'name': meta['name'],
+            'backend': meta['backend'], 'inputs': meta['inputs'], 'model': meta['model'], 'runner': meta['runner'],
+            'frames_requested': meta['frames_requested'], 'mode': meta['mode']}
 
 
-def parity(a: dict, b: dict, warmup: int = 0) -> dict:
-  """Slice by slice agreement of two runs over the frames both answered, matched by frame id.
+def coverage(run: dict, label: str = 'the run') -> list[str]:
+  """What stops a run's outputs from standing for its inputs: frames never recorded, frames with no valid answer."""
+  problems = []
+  outputs, status = np.asarray(run['outputs']), np.asarray(run['status']).astype(str)
+  if outputs.ndim != 2 or outputs.shape[1] != run['output_nelem']:
+    problems.append(f"{label}: outputs are {outputs.shape}, the layout says {run['output_nelem']} values a frame")
+    return problems
+  if not (len(outputs) == len(run['frame_id']) == len(status)):
+    problems.append(f"{label}: {len(outputs)} outputs, {len(run['frame_id'])} frame ids, {len(status)} statuses")
+    return problems
+  if len(outputs) == 0:
+    problems.append(f"{label}: no frames")
+  if len(outputs) != run['frames_requested'] or len(outputs) != run['inputs'].get('frames_sent', len(outputs)):
+    problems.append(f"{label}: {len(outputs)} frames recorded of {run['frames_requested']} asked for")
+  if len(set(np.asarray(run['frame_id']).tolist())) != len(run['frame_id']):
+    problems.append(f"{label}: frame ids repeat")
+  invalid = {s: int((status == s).sum()) for s in sorted(set(status.tolist())) if s not in ANSWERED}
+  if invalid:
+    problems.append(f"{label}: frames without a valid answer: {invalid}")
+  not_finite = int((~np.isfinite(outputs).all(axis=1) & np.isin(status, ANSWERED)).sum())
+  if not_finite:
+    problems.append(f"{label}: {not_finite} frames marked answered hold values that are not finite")
+  return problems
+
+
+def parity(a: dict, b: dict, warmup: int = 0, min_frames: int = MIN_FRAMES) -> dict:
+  """Slice by slice agreement of two runs of the same inputs through the same model.
+
+  Refused, with the reasons, unless both answer the same input identity with the same model files and the same
+  layout, cover the same frames in the same order, and answered every one validly.
 
   A slice passes with a correlation of at least 0.999, or, when it barely moves, a largest error within 10% of its
   largest value. This follows the rule of JetLink's scripts/verify_parity.py but pools each slice instead of testing
   every column, so it is a coarser gate than upstream's; `max_abs_error` is reported for anything stricter.
   """
-  _ids, ia, ib = np.intersect1d(a['frame_id'], b['frame_id'], return_indices=True)
-  keep = np.isfinite(a['outputs'][ia]).all(axis=1) & np.isfinite(b['outputs'][ib]).all(axis=1)
-  keep[:warmup] = False
-  x, y = a['outputs'][ia][keep], b['outputs'][ib][keep]
-  result: dict = {'frames_compared': int(keep.sum()), 'frames_in_a': len(a['frame_id']), 'frames_in_b': len(b['frame_id']), 'slices': {}}
-  for name, (start, stop) in sorted(a['slices'].items(), key=lambda item: item[1]):
-    if name in ('hidden_state', 'pad') or b['slices'].get(name) != (start, stop) or not len(x):
-      continue
-    u, v = x[:, start:stop].astype(np.float64).ravel(), y[:, start:stop].astype(np.float64).ravel()
-    error, scale = float(np.abs(u - v).max()), float(max(np.abs(u).max(), np.abs(v).max()))
-    correlation = float(np.corrcoef(u, v)[0, 1]) if u.std() > 1e-9 and v.std() > 1e-9 else None
-    passed = (correlation is not None and correlation >= MIN_CORRELATION) or error <= MAX_RELATIVE_ERROR * scale
-    result['slices'][name] = {'correlation': correlation, 'max_abs_error': error, 'largest_value': scale, 'passed': bool(passed)}
-  result['identical'] = bool(len(x)) and bool(np.array_equal(x, y))
-  result['passed'] = bool(result['slices']) and all(s['passed'] for s in result['slices'].values())
+  problems = coverage(a, 'a') + coverage(b, 'b')
+  if a['inputs'].get('sha256') != b['inputs'].get('sha256'):
+    problems.append('the two runs answer different inputs')
+  if not a['model'] or a['model'] != b['model']:
+    problems.append(f"the two runs are not known to be the same model files: {a['model']} and {b['model']}")
+  if (a['output_nelem'], a['slices'], a['hidden_range']) != (b['output_nelem'], b['slices'], b['hidden_range']):
+    problems.append('the two runs lay their outputs out differently')
+  if not problems and not np.array_equal(a['frame_id'], b['frame_id']):
+    problems.append('the two runs do not cover the same frames in the same order')
+  result: dict = {'frames_in_a': len(a['frame_id']), 'frames_in_b': len(b['frame_id']), 'warmup_frames_excluded': warmup,
+                  'frames_compared': 0, 'slices': {}, 'identical': False}
+  if not problems:
+    x, y = a['outputs'][warmup:], b['outputs'][warmup:]
+    result['frames_compared'] = len(x)
+    if len(x) < min_frames:
+      problems.append(f"only {len(x)} frames to compare, fewer than {min_frames}")
+  if not problems:
+    for name, (start, stop) in sorted(a['slices'].items(), key=lambda item: item[1]):
+      if name in ('hidden_state', 'pad'):
+        continue   # the hidden state stays on the backend and is zero in both; pad carries nothing
+      u, v = x[:, start:stop].astype(np.float64).ravel(), y[:, start:stop].astype(np.float64).ravel()
+      error, scale = float(np.abs(u - v).max()), float(max(np.abs(u).max(), np.abs(v).max()))
+      correlation = float(np.corrcoef(u, v)[0, 1]) if u.std() > 1e-9 and v.std() > 1e-9 else None
+      passed = (correlation is not None and correlation >= MIN_CORRELATION) or error <= MAX_RELATIVE_ERROR * scale
+      result['slices'][name] = {'correlation': correlation, 'max_abs_error': error, 'largest_value': scale, 'passed': bool(passed)}
+    result['identical'] = bool(np.array_equal(x, y))
+    if not result['slices']:
+      problems.append('the layout names no output slice to compare')
+    problems += [f"slice {name} disagrees" for name, s in result['slices'].items() if not s['passed']]
+  result['problems'] = problems
+  result['passed'] = not problems
   return result
 
 
@@ -83,11 +155,25 @@ def smooth(values: np.ndarray, first: float, tau: float = 0.3, dt: float = 0.05)
 
 
 def _errors(mine: np.ndarray, logged: np.ndarray) -> dict:
-  difference = np.abs(mine.astype(np.float64) - logged.astype(np.float64))
-  flat_a, flat_b = mine.astype(np.float64).ravel(), logged.astype(np.float64).ravel()
-  correlation = float(np.corrcoef(flat_a, flat_b)[0, 1]) if flat_a.std() > 1e-9 and flat_b.std() > 1e-9 else None
-  return {'mean_abs_error': float(difference.mean()), 'p95_abs_error': float(np.percentile(difference, 95)),
-          'max_abs_error': float(difference.max()), 'correlation': correlation}
+  """Error statistics over the values present on both sides, with the count of those that were not.
+
+  A logged value can be absent: a lead the car's model did not report is NaN in the pack. Those are counted and
+  left out, never averaged in, and a metric with nothing to compare has null statistics.
+  """
+  u, v = np.asarray(mine, np.float64).ravel(), np.asarray(logged, np.float64).ravel()
+  present = np.isfinite(u) & np.isfinite(v)
+  result: dict = {'values_compared': int(present.sum()), 'values_missing': int((~present).sum()),
+                  'mean_abs_error': None, 'p95_abs_error': None, 'max_abs_error': None, 'correlation': None}
+  if present.any():
+    u, v = u[present], v[present]
+    difference = np.abs(u - v)
+    result.update({'mean_abs_error': float(difference.mean()), 'p95_abs_error': float(np.percentile(difference, 95)),
+                   'max_abs_error': float(difference.max()),
+                   'correlation': float(np.corrcoef(u, v)[0, 1]) if u.std() > 1e-9 and v.std() > 1e-9 else None})
+  return result
+
+
+LOGGED_NEEDED = ('position', 'velocity', 'acceleration', 'desired_acceleration')
 
 
 def versus_logged(run: dict, pack: Pack, warmup: int = 100) -> dict:
@@ -96,28 +182,42 @@ def versus_logged(run: dict, pack: Pack, warmup: int = 100) -> dict:
   Only meaningful when the replayed model is the one that drove: then it measures the replay path (recorded video,
   rebuilt inputs, CPU arithmetic), and bounds how much of any difference between models is the path's own.
   The first `warmup` frames are left out: the replay starts with an empty history, the car did not.
+
+  Refused, with the reasons, unless the run answers exactly this pack and answered every frame of it validly.
+  Each metric says how many values it compared and how many were absent from the log.
   """
-  _ids, ir, ip = np.intersect1d(run['frame_id'], pack.frame_id, return_indices=True)
-  keep = np.isfinite(run['outputs'][ir]).all(axis=1)
-  keep[:warmup] = False
-  if not keep.any():
-    return {'frames_compared': 0}
-  # the acceleration request is smoothed frame to frame, so it is rebuilt over every matched frame before any is left out
-  matched = {'outputs': run['outputs'][ir], 'slices': run['slices']}
-  requested = smooth(requested_acceleration(matched, pack.packed[ip, PACKED_FIELDS['action_t'][0] + 1]), float(pack.logged['desired_acceleration'][ip[0]]))
-  requested_error = _errors(requested[keep], pack.logged['desired_acceleration'][ip][keep])
-  ir, ip = ir[keep], ip[keep]
-  mine = plan(run['outputs'][ir], run['slices'])
-  logged = pack.logged
-  long_t = pack.packed[ip, PACKED_FIELDS['action_t'][0] + 1]
-  result: dict = {'frames_compared': len(ir), 'warmup_frames_excluded': warmup, 'requested_acceleration': requested_error}
+  problems = coverage(run)
+  if run['inputs'].get('sha256') != pack.identity_sha256:
+    problems.append('the run does not answer this pack')
+  elif not np.array_equal(run['frame_id'], pack.frame_id):
+    problems.append('the run does not cover every frame of the pack in order')
+  absent_fields = [name for name in LOGGED_NEEDED if name not in pack.logged]
+  if absent_fields:
+    problems.append(f"the pack has no logged {', '.join(absent_fields)}")
+  if 'plan' not in run['slices']:
+    problems.append('the layout names no plan slice')
+  n = len(pack.frame_id)
+  result: dict = {'valid': not problems, 'problems': problems, 'frames_in_pack': n, 'warmup_frames_excluded': min(warmup, n),
+                  'frames_compared': 0, 'logged_fields_absent': absent_fields}
+  if problems:
+    return result
+  if n <= warmup:
+    result.update({'valid': False, 'problems': [f"the pack's {n} frames are all inside the warmup of {warmup}"]})
+    return result
+  logged, long_t = pack.logged, pack.packed[:, PACKED_FIELDS['action_t'][0] + 1]
+  # the acceleration request is smoothed frame to frame, so it is rebuilt over every frame before any is left out
+  requested = smooth(requested_acceleration(run, long_t), float(logged['desired_acceleration'][0]))
+  keep = slice(warmup, None)
+  mine = plan(run['outputs'][keep], run['slices'])
+  result['frames_compared'] = len(mine)
+  result['requested_acceleration'] = _errors(requested[keep], logged['desired_acceleration'][keep])
   for name, column in (('plan_position_x', POSITION_X), ('plan_velocity_x', VELOCITY_X), ('plan_acceleration_x', ACCELERATION_X)):
-    result[name] = _errors(mine[:, :, column], logged[name.split('_')[1]][ip])
-    result[name]['by_horizon_s'] = {f'{T_IDXS[k]:.2f}': float(np.abs(mine[:, k, column] - logged[name.split('_')[1]][ip][:, k]).mean())
-                                    for k in (0, 10, 20, 26, 32)}
-  result['plan_requested_acceleration'] = _errors(plan_acceleration(mine[:, :, VELOCITY_X], mine[:, :, ACCELERATION_X], long_t),
-                                                  plan_acceleration(logged['velocity'][ip], logged['acceleration'][ip], long_t))
-  if 'lead_prob' in run['slices']:
+    theirs = logged[name.split('_')[1]][keep]
+    result[name] = _errors(mine[:, :, column], theirs)
+    result[name]['by_horizon_s'] = {f'{T_IDXS[k]:.2f}': _errors(mine[:, k, column], theirs[:, k])['mean_abs_error'] for k in (0, 10, 20, 26, 32)}
+  result['plan_requested_acceleration'] = _errors(plan_acceleration(mine[:, :, VELOCITY_X], mine[:, :, ACCELERATION_X], long_t[keep]),
+                                                  plan_acceleration(logged['velocity'][keep], logged['acceleration'][keep], long_t[keep]))
+  if 'lead_prob' in run['slices'] and 'lead_prob' in logged:
     start, stop = run['slices']['lead_prob']
-    result['lead_probability'] = _errors(1 / (1 + np.exp(-run['outputs'][ir][:, start:stop].astype(np.float64))), logged['lead_prob'][ip])
+    result['lead_probability'] = _errors(1 / (1 + np.exp(-run['outputs'][keep][:, start:stop].astype(np.float64))), logged['lead_prob'][keep])
   return result

@@ -5,7 +5,8 @@ from an Apple silicon Mac keep up with a comma, and what would it output on reco
 
 It answers that with no truck and no comma. Nothing here is part of RivPilot's driving software: RivPilot has no
 JetLink integration, no process imports this package, and it changes no setting. It is a set of scripts you run by
-hand on a development machine or a Mac. A test (`TestIsolation`) fails if the driving software ever refers to it.
+hand on a development machine or a Mac. Tests (`TestIsolation`) fail if the driving software ever refers to it, if
+it runs anything at import, or if a weight file, recording or result turns up anywhere under `tools/rivpilot`.
 
 ## What is pinned
 
@@ -19,8 +20,11 @@ hand on a development machine or a Mac. A test (`TestIsolation`) fails if the dr
 | Baselines | the Cheddar model and GWM V9: SHA-256 and size of the reference files |
 | Timing rules | 20 Hz, 50 ms budget, 46 ms late threshold, five late in a row or more than twenty in ten seconds, 0.2 s lost link |
 
-JetLink itself is never copied into this repository. You clone it beside the checkout and the tooling refuses a
-checkout that is not at the pinned commit:
+JetLink itself is never copied into this repository, and never imported from wherever Python happens to find one.
+Every use of it, the loopback stand-in included, goes through one check: `--jetlink-dir` must name a checkout, it
+must be the top of a git checkout at the pinned commit with nothing changed, added or ignored under its `jetlink/`
+package (Python's own `__pycache__` aside), the modules must load from inside it, and its version and protocol must
+be the pinned ones. A `jetlink` already imported from anywhere else is refused.
 
 ```sh
 python -m tools.rivpilot.jetlink_bench fetch-upstream ~/jetlink-v0.11.2
@@ -28,29 +32,54 @@ python -m tools.rivpilot.jetlink_bench pins --jetlink-dir ~/jetlink-v0.11.2 --ch
 ```
 
 Every run that names `--model` hashes the model file first and stops if it is not the pinned one. `--allow-unpinned`
-runs a file the tool has no hash for, and the result says so by carrying the hash it measured.
+runs a file the tool has no hash for, and the result carries the hash it measured.
 
-Model files, recordings, input packs and results are private or large: keep them outside the repository.
+## Results are private
 
-## What it measures
+Reports, output vectors and packs come from private recordings or a private host. The tool will not write one
+inside the checkout, creates every file readable by its owner only (directories it makes are closed to others),
+and never replaces an existing file: a new run needs a new path, so earlier evidence stays as it was. JSON is
+strict: a number that is not finite is written as `null`.
 
-`bench` sends one frame per 50 ms slot, as modeld does, and scores every reply by JetLink's own rules:
+Each report and outputs file records what made it: the checkout's commit and whether it had local changes, a hash
+of this package's files, a run id and start time, the model files' hashes, and the identity of the inputs (one hash
+over every frame id, packed float and camera byte sent).
 
-- reply time: mean, p50, p90, p95, p99, p99.9, maximum, and the server's own time for the frame when it reports one;
-- missed deadlines: replies later than the 46 ms a comma waits, replies over the 50 ms budget, and slots that passed
-  while the loop was still waiting;
-- missing replies (nothing within the hold time, by default the 0.2 s lost-link time);
-- stale replies: an answer for another frame, or the previous output again for a new input;
-- not-finite outputs and link failures;
-- the handovers a comma would have made to the small model (`behind` or `lost`).
+## Two kinds of run
+
+**Cadence** (`--rate 20`, the default). One frame per 50 ms slot, as modeld sends them, scored by JetLink's rules.
+This is the only kind of run that says whether a host keeps up.
+
+- The deadline runs from the frame's slot, not from when the bench sent it: a frame sent 20 ms late that takes 30 ms
+  has missed the 46 ms a comma waits. Reported apart: send to reply (the host's time), slot to reply (what the
+  deadline is held to), and the send slip (the bench's own lateness).
+- Missed deadlines: late replies, replies over the 50 ms budget, and slots that passed while the loop was waiting.
+- Stale replies (an answer for another frame, or the previous output again for a new input), not-finite outputs and
+  link failures.
+- The handovers a comma would have made to the small model: `behind` (five held frames in a row, or more than
+  twenty in ten seconds) and `lost`.
+- **Lost link is not any timeout.** JetLink's client abandons a link when a frame has been out 0.2 s with no answer.
+  `--hold` is how long the bench waits; set shorter than 0.2 s, a wait that expires is a timeout and a held frame,
+  counted separately, not a lost link.
+
+**Throughput** (`--rate 0`). Each frame is sent as soon as the last is answered. Use it to get the model's output
+for every frame. It tests no deadline: it reports no late frames, no missed deadlines and no handovers, and a fast
+throughput run does not show that a 20 Hz cadence can be kept (a host can behave differently with pauses between
+frames). `--require-hold` is refused on a throughput run.
+
+A run is rejected, with a non-zero exit, when it is empty, ends before the frames asked for (a link failure or a
+reply for the wrong frame ends it), carries any stale reply, has no frame answered in time, or fails the state
+check. `--require-hold` adds: a comma would have handed back. "No handover" over four frames is not evidence, which
+is why the run's completeness is judged first.
+
+### State check
 
 `--state-check N` runs four passes over the same N frames before the timed run: a reset must reproduce the first
-pass, a pass without a reset must not (the server kept the model's history), and the last frame alone after a reset
-must differ from the last frame with history behind it. `--state-tolerance` allows the small differences a GPU or the
-Neural Engine shows from run to run; on a CPU it stays at zero.
-
-`--rate 0` sends each frame as soon as the last is answered. Use it to get the model's output for every frame; use
-20 Hz to see whether the host keeps up.
+pass within `--state-tolerance`; a pass without a reset must differ (the backend kept the history); and the last
+frame alone after a reset must differ from the last frame with history behind it. "Differ" means by more than three
+times the larger of the tolerance and the difference actually measured between the two reset passes. Without that
+margin a backend that keeps no state but answers with a little noise would pass on the noise. On a CPU the
+tolerance stays at zero; a GPU or the Neural Engine needs a small one.
 
 ## Backends
 
@@ -61,6 +90,11 @@ Neural Engine shows from run to run; on a CPU it stays at zero.
 | `link` | a real JetLink server over TCP, through JetLink's own client | numpy, the JetLink checkout |
 
 The reference is the yardstick for outputs, not for speed: no CPU runs a big model inside 50 ms.
+
+The reference commits a frame's new model state in one step and only when the whole frame is good. For a stateful
+graph every tensor that is fed back is checked for NaN and inf, not only the output vector. For a queued graph,
+JetLink's staging pushes the frame into its queues before the model runs, so the queues are copied first and put
+back if the frame is rejected or the runtime fails. A rejected frame leaves the run as if it had never come.
 
 ## Tests
 
@@ -75,64 +109,87 @@ server (`loopback.py`) that serves the synthetic model and can answer late, not 
 previous output, with a not-finite status, or drop the connection. The loopback proves the bench and the client agree
 on the wire and that each fault is detected. It runs no real model and says nothing about a Mac.
 
-To try it by hand:
+To try it by hand (results go outside the checkout):
 
 ```sh
 python -m tools.rivpilot.jetlink_bench loopback --jetlink-dir ~/jetlink-v0.11.2 --latency-ms 30 &
 python -m tools.rivpilot.jetlink_bench bench --backend link --jetlink-dir ~/jetlink-v0.11.2 \
-  --allow-unpinned --sha256 synthetic --nbytes 1 --n 1200 --state-check 24
+  --allow-unpinned --sha256 synthetic --nbytes 1 --n 1200 --state-check 24 --out ~/jetlink-results/loopback.json
 ```
 
 ## Standalone bench on a Mac
 
-This exercises the Mac's real backend (CoreML on the Neural Engine and GPU) with no comma and no truck. It has not
-been run by the authors of this tooling: no Mac was available when it was written. Treat the steps as untested until
-someone runs them and records the result.
+This exercises the Mac's real backend (CoreML on the Neural Engine and GPU) with no comma and no truck. **It has
+not been run**: no Mac was available when this was written, and neither route below has been tried. The steps come
+from JetLink's documentation at the pinned commit. Treat them as untested until someone runs them and records the
+result.
 
-Hardware and software:
+Hardware and software, either route:
 
 - an Apple silicon Mac on macOS 15 or later, 16 GB memory recommended, on mains power and kept awake;
 - free disk: about 3 GB per prepared 766 MB model and 7 GB for Lebowski, plus four times the model's size while it is
   prepared;
-- JetLink v0.11.2: the app from the pinned DMG, or `jetlink-server` built from the pinned commit (needs Xcode 26);
-- Python 3.10 or later with numpy, a checkout of this repository and the pinned JetLink checkout;
+- Python 3.12 with numpy, a checkout of this repository, and the pinned JetLink checkout
+  (`fetch-upstream`; the bench imports JetLink's Python client from it on either route);
 - no other heavy user of the Neural Engine or GPU while measuring.
 
-Steps:
+There are two ways to get a JetLink server listening on TCP. They are separate: use one.
 
-1. Verify the DMG against `pins.json` (`shasum -a 256 Jetlink-0.11.2-macOS.dmg`), or build the server:
+### Route A: the released app (DMG)
+
+1. Download `Jetlink-0.11.2-macOS.dmg` from JetLink's releases and hold it to the pin before opening it:
+   `shasum -a 256 Jetlink-0.11.2-macOS.dmg` must print the `release_assets` hash in `pins.json`.
+2. Drag **Jetlink** to **Applications**. If it is running, quit it.
+3. Start it listening on TCP for this launch only (the app has no setting for it):
 
    ```sh
-   python3 -m tools.rivpilot.jetlink_bench fetch-upstream ~/jetlink-v0.11.2
+   /Applications/Jetlink.app/Contents/MacOS/Jetlink -developerTransport tcp -tcpPort 5599
+   ```
+
+   In this mode the app listens on every network interface, with no authentication, and does not serve USB. Do it
+   only on a trusted network or with the Mac's firewall blocking incoming connections, and quit the app afterwards.
+   Enable **Prevent sleep while server is running** in the app.
+
+### Route B: the server built from source
+
+1. Needs Xcode 26. Build from the same pinned checkout:
+
+   ```sh
    swift build -c release --package-path ~/jetlink-v0.11.2/JetlinkKit --product jetlink-server
    ```
 
-2. Quit the JetLink app if it is open (one server at a time), then serve on loopback only:
+   Building writes only under `JetlinkKit/`, which the checkout check does not cover; nothing under `jetlink/` may
+   change.
+2. Quit the Jetlink app if it is open (one server at a time), then serve on loopback only:
 
    ```sh
    caffeinate -i ~/jetlink-v0.11.2/JetlinkKit/.build/release/jetlink-server --listen --host 127.0.0.1
    ```
 
-   Add `--device coreml` for the GPU-only path. TCP has no authentication: keep it on 127.0.0.1.
+   Add `--device coreml` for the GPU-only path.
 
-3. In a second terminal, from this repository, run the bench. The model is hashed, uploaded if the server lacks it,
-   prepared (tens of seconds the first time), state-checked and then paced for five minutes:
+### Then, either route
 
-   ```sh
-   python3 -m tools.rivpilot.jetlink_bench bench --backend link --jetlink-dir ~/jetlink-v0.11.2 \
-     --model springbok --onnx /path/to/springbok.onnx --rate 20 --n 6000 \
-     --state-check 24 --state-tolerance 0.05 --out springbok-mac.json
-   ```
+In a second terminal, from this repository. The model is hashed, uploaded if the server lacks it, prepared (tens of
+seconds the first time) and state-checked; then a cadence run of five minutes:
 
-   Repeat for `fairy-tale-v1.1` and `lebowski`. Record the Mac model, macOS version and whether it was on mains.
+```sh
+python3 -m tools.rivpilot.jetlink_bench bench --backend link --jetlink-dir ~/jetlink-v0.11.2 \
+  --model springbok --onnx /path/to/springbok.onnx --rate 20 --n 6000 --require-hold \
+  --state-check 24 --state-tolerance 0.05 --out ~/jetlink-results/springbok-mac.json
+```
 
-4. To replay a recorded stretch through the same backend, copy an input pack to the Mac and add
-   `--pack /path/to/pack --save-outputs springbok-mac.npz`. Then hold the Mac's outputs to the CPU reference's for the
-   same pack:
+Repeat for `fairy-tale-v1.1` and `lebowski`. Record the Mac model, macOS version, which route, and whether it was
+on mains. `--state-tolerance 0.05` is a starting point for the Neural Engine, not a measured value: the state check
+prints the difference it saw, and the tolerance should be set from that, not from whether the check passes.
 
-   ```sh
-   python3 -m tools.rivpilot.jetlink_bench compare springbok-mac.npz --against springbok-reference.npz
-   ```
+To replay a recorded stretch through the same backend, copy an input pack to the Mac and make a throughput run with
+`--rate 0 --pack /path/to/pack --save-outputs ~/jetlink-results/springbok-mac.npz`. Then hold the Mac's outputs to
+the CPU reference's for the same pack:
+
+```sh
+python3 -m tools.rivpilot.jetlink_bench compare ~/jetlink-results/springbok-mac.npz --against /path/to/springbok-reference.npz
+```
 
 The result file names the backend, device and runtime the server reported in its hello. That line, not the command
 used, is the evidence of what ran.
@@ -148,21 +205,41 @@ and the packed inputs for every frame the car's model ran, plus what that model 
 of one drive to get one unbroken pack, and `--skip-frames` and `--max-frames` to cut it to the stretch of interest
 with some seconds of lead-in. Run it from a checkout with the submodules present; it needs pycapnp, zstandard and av.
 
+That the segments are one drive in order is checked: segment numbers must follow on, frame ids must rise, and
+elapsed frame count must keep step with the log clock over the whole pack, which two drives spliced together do
+not. The pack records how many camera frames had no model run (frame-id gaps), how many model runs had no recorded
+frame, and how many runs reported dropped frames. A hole longer than a second stops the pack from being written,
+and `bench` refuses a pack that is not continuous.
+
 ```sh
 python -m tools.rivpilot.jetlink_bench make-pack /path/to/segment --out /private/packs/a --label a
 python -m tools.rivpilot.jetlink_bench bench --backend reference --jetlink-dir ~/jetlink-v0.11.2 \
   --model cheddar --onnx /private/models/cheddar.onnx --pack /private/packs/a --rate 0 \
-  --save-outputs /private/runs/a.cheddar.npz
+  --save-outputs /private/runs/a.cheddar.npz --out /private/runs/a.cheddar.json
 python -m tools.rivpilot.jetlink_bench compare /private/runs/a.cheddar.npz --pack /private/packs/a
 ```
 
 Replaying the model that drove and comparing with its own log measures the replay path itself. Do that first: it
 bounds how much of any difference between two models is the path's own. Then replay the big models on the same pack
-and compare their plans. A pack is the same bytes for every backend, so a Mac run and the CPU reference can be held
-to each other frame for frame.
+and compare their plans.
+
+`compare` only compares what belongs together. An outputs file says which inputs it answers; parity is refused
+unless both files answer the same inputs with the same model files and the same output layout, cover the same
+frames in the same order, and answered every frame validly (a late reply counts, a missing, stale, skipped or
+not-finite one does not). Comparison with the log is refused unless the run answers exactly that pack, all of it.
+Outputs files written before this rule cannot be compared and must be made again. Each logged metric reports how
+many values it compared and how many were absent from the log (a lead the car's model did not report, for one).
 
 GWM V9 is a split vision and policy pair: `--model gwm-v9 --vision ... --policy ...`. JetLink does not serve that
 layout, so it is a reference-only baseline.
+
+### Choosing stretches
+
+A comparison of models means little on stretches chosen after looking at how the models did on them. Stretches
+picked from an earlier study of the same models are not held out, and should not be called that. To hold a set
+out, fix it before any model is replayed on it, from criteria that do not involve a model's output, and keep the
+stretches from overlapping in time: two windows cut from the same seconds are one sample counted twice. The
+tooling cannot check this; whoever chooses the stretches has to.
 
 ## Limits
 
@@ -179,5 +256,20 @@ layout, so it is a reference-only baseline.
   tests every column. Use upstream's script to qualify a backend.
 - **Pacing.** The loop sends one frame at a time. A comma sends the next frame while a late one is outstanding; here
   the covered slots are recorded as skipped. Both count as missed deadlines.
+- **The upstream checkout check** reads git's view of the checkout. It does not inspect `__pycache__` bytecode, and
+  it trusts the local git binary.
+- **Packaging.** RivPilot's release build copies tracked files, with a short exclusion list that does not name this
+  package, so these files would be present in a release build. They are inert there: nothing starts or imports
+  them, importing them runs nothing, and they hold no weights, recordings or results (all tested). They are not
+  needed on a device, and excluding them from the release is a change to release tooling that this work did not make.
 - **Not covered at all:** USB, the comma's own JetLink code (RivPilot has none), model download and pick handling,
   heat over a long drive, and anything about how the truck would drive.
+
+## Provenance
+
+Written for RivPilot; no file here is copied from JetLink or from another project. JetLink (MIT) is used only by
+importing a verified checkout. Its timing constants, the wire format the stand-in server speaks, and the pass rule
+of its parity script are restated here from its documentation and code at the pinned commit, with the source named
+where each is used. The input rebuild restates rules of this repository's own modeld (the nearest-pixel warp, the
+desire pulse, the action times, the acceleration read from a plan and its smoothing) so that it can run without the
+driving stack; those are openpilot's (MIT), and `segment.py` and `compare.py` name the functions they follow.

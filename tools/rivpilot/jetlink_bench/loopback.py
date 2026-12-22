@@ -1,6 +1,7 @@
 """A stand-in JetLink server on a local TCP port, for exercising the bench and JetLink's own client with no host.
 
-It speaks the pinned checkout's protocol through that checkout's own framing code, serves the synthetic model of
+It speaks the pinned checkout's protocol through that checkout's own framing code (the checkout is verified
+before anything is imported from it), serves the synthetic model of
 backends.SyntheticModel, and can be scripted to answer late, not at all, for the wrong frame, with the previous
 output, with a not-finite status, or to drop the connection. It runs no real model and proves nothing about a Mac.
 """
@@ -13,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from tools.rivpilot.jetlink_bench.backends import SYNTHETIC_LAYOUT, SyntheticModel, import_jetlink
+from tools.rivpilot.jetlink_bench.backends import SYNTHETIC_LAYOUT, SyntheticModel, _pinned_protocol, import_jetlink
 
 SYNTHETIC_SHA256 = '0' * 64
 
@@ -34,6 +35,7 @@ class LoopbackServer:
   def __init__(self, jetlink_dir: str | Path | None, host: str = '127.0.0.1', port: int = 0,
                latency_ms: Callable[[int], float] = lambda index: 0.0, faults: dict[int, str] | None = None):
     self.P = import_jetlink(jetlink_dir, 'jetlink.protocol')
+    _pinned_protocol(self.P)
     self.tcp = import_jetlink(jetlink_dir, 'jetlink.transport.tcp')
     self.base = import_jetlink(jetlink_dir, 'jetlink.transport.base')
     self.version = import_jetlink(jetlink_dir).__version__

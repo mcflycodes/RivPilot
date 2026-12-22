@@ -50,7 +50,7 @@ def verify_model(key: str, paths: dict[str, str | Path], pins: dict | None = Non
 
 
 def verify_checkout(directory: str | Path, pins: dict | None = None) -> str:
-  """Hold a JetLink checkout to the pinned commit, with no local changes to its Python. Returns the commit."""
+  """Hold a JetLink checkout to the pinned commit, with nothing changed or added under its Python package. Returns the commit."""
   pin = (pins or load())['jetlink']
   directory = Path(directory)
 
@@ -60,12 +60,17 @@ def verify_checkout(directory: str | Path, pins: dict | None = None) -> str:
     except (OSError, subprocess.CalledProcessError) as e:
       raise PinError(f"{directory} is not a readable JetLink checkout: {e}") from e
 
+  top = git('rev-parse', '--show-toplevel')
+  if Path(top).resolve() != directory.resolve():
+    raise PinError(f"{directory} is not the top of a JetLink checkout (git says {top})")
   commit = git('rev-parse', 'HEAD')
   if commit != pin['commit']:
     raise PinError(f"JetLink checkout is at {commit[:12]}, the pin is {pin['commit'][:12]} ({pin['tag']})")
-  dirty = git('status', '--porcelain', '--', 'jetlink')
-  if dirty:
-    raise PinError(f"JetLink checkout has local changes under jetlink/:\n{dirty}")
+  # modified, untracked and ignored files alike: only the bytecode Python writes beside its sources is let through
+  changed = [line for line in git('status', '--porcelain', '--ignored', '--untracked-files=all', '--', 'jetlink').splitlines()
+             if '__pycache__/' not in line]
+  if changed:
+    raise PinError("JetLink checkout has files under jetlink/ that are not the pinned ones:\n" + '\n'.join(changed))
   return commit
 
 

@@ -1,9 +1,22 @@
-"""Deadline accounting for a paced run: what a comma would have made of each frame's reply time.
+"""Deadline accounting for a paced run: what a comma would have made of each frame's reply.
 
 Pure functions over per-frame records, so a run is scored the same way whether it came from a Mac, the local
 CPU reference or a scripted synthetic backend. The thresholds are JetLink's own at the pinned commit
-(pins.json `timing`): a reply later than 46 ms into the frame is not waited for, five of those in a row or more
-than twenty in ten seconds hand the drive back to the small model, and 0.2 s without an answer is a lost link.
+(pins.json `timing`).
+
+Three different clocks are kept apart:
+
+  * the deadline runs from the frame's slot, not from when the bench got round to sending it. A comma holds a frame
+    46 ms from the frame's start (JetlinkModelState._hold_left), so a frame sent 20 ms into its slot that takes 30 ms
+    of work has missed, and is scored late. `slot_latency_ms` is slot to reply; `latency_ms` is send to reply, the
+    host's own time; the send's lateness is reported separately as the send slip.
+  * a held frame is one with nothing new to publish at the deadline. Five in a row, or more than twenty in ten
+    seconds, and a comma hands back to the small model: `behind`.
+  * a lost link is JetLink's client deadline: a frame out for 0.2 s with no answer. A bench told to stop waiting
+    sooner than that has only timed out; that frame is held, not lost.
+
+An unpaced run measures throughput: how long each frame takes when the next is sent as soon as the last is answered.
+It has no slots, so no deadline, no late frame and no handover, and says nothing about keeping a 20 Hz cadence.
 """
 from collections import deque
 from dataclasses import asdict, dataclass
@@ -13,7 +26,7 @@ import numpy as np
 # per-frame status
 OK = 'ok'                  # answered, finite, for this frame, within the late threshold
 LATE = 'late'              # answered correctly, but after the late threshold: the comma would have republished
-MISSING = 'missing'        # no reply within the hold time
+MISSING = 'missing'        # no reply in the time the bench waited
 STALE = 'stale'            # a reply for another frame, or the previous output again for a new input
 NOT_FINITE = 'not_finite'  # the backend answered that its output had a NaN or an inf
 ERROR = 'error'            # the link failed
@@ -52,13 +65,15 @@ class Frame:
   latency_ms: float | None = None    # send to reply, None when there was none
   server_ms: float | None = None     # the server's own total for the frame, when it reports one
   note: str = ''
+  slot_latency_ms: float | None = None   # slot to reply: what the deadline is held to. None unpaced or with no reply
+  waited_ms: float | None = None     # with no reply: how long the bench waited before giving up
 
 
-def classify(latency_ms: float | None, answered_frame_id: int | None, frame_id: int, not_finite: bool, repeated: bool,
-             thresholds: Thresholds) -> tuple[str, str]:
+def classify(latency_ms: float | None, slot_latency_ms: float | None, answered_frame_id: int | None, frame_id: int, not_finite: bool,
+             repeated: bool, thresholds: Thresholds) -> tuple[str, str]:
   """One reply's status and a note. `repeated`: the output is the previous frame's, bit for bit, for a different input.
 
-  An unpaced run has no deadline, so none of its replies is late.
+  Lateness is judged from the slot (`slot_latency_ms`). An unpaced run has no slot, so none of its replies is late.
   """
   if not_finite:
     return NOT_FINITE, ''
@@ -68,23 +83,37 @@ def classify(latency_ms: float | None, answered_frame_id: int | None, frame_id: 
     return STALE, f'reply is for frame {answered_frame_id}'
   if repeated:
     return STALE, 'output repeats the previous frame'
-  if thresholds.rate_hz > 0 and latency_ms > thresholds.late_ms:
-    return LATE, ''
+  if thresholds.rate_hz > 0:
+    if slot_latency_ms is None:
+      raise ValueError('a paced reply needs its time from the slot')
+    if slot_latency_ms > thresholds.late_ms:
+      return LATE, ''
   return OK, ''
+
+
+def link_lost(frame: Frame, thresholds: Thresholds) -> bool:
+  """Would JetLink's client have abandoned the link on this frame? The link failed, or the frame was out for the
+  lost-link time with no answer. A wait the bench cut shorter than that is a timeout, not a lost link."""
+  lost_ms = thresholds.lost_s * 1e3
+  if frame.status == ERROR:
+    return True
+  if frame.status == MISSING:
+    return frame.waited_ms is None or frame.waited_ms >= lost_ms - 1e-6
+  return frame.latency_ms is not None and frame.latency_ms > lost_ms
 
 
 def handovers(frames: list[Frame], thresholds: Thresholds) -> list[dict]:
   """Where a comma would have handed the drive back to the small model, by JetLink's rules.
 
   Every frame that gave the comma nothing new to publish in time counts as held: late, missing, stale, not finite or
-  skipped. `behind` is five held in a row or more than twenty in ten seconds; `lost` is a reply that never came or
-  took longer than the lost-link time. After a handover the counters start again, as they do when the big model rejoins.
+  skipped. `behind` is five held in a row or more than twenty in ten seconds; `lost` is link_lost. After a handover
+  the counters start again, as they do when the big model rejoins.
   """
   events: list[dict] = []
   in_a_row = 0
   window: deque[float] = deque()
   for frame in frames:
-    lost = frame.status in (MISSING, ERROR) or (frame.latency_ms is not None and frame.latency_ms > thresholds.lost_s * 1e3)
+    lost = link_lost(frame, thresholds)
     held = frame.status != OK
     if held:
       in_a_row += 1
@@ -102,15 +131,16 @@ def handovers(frames: list[Frame], thresholds: Thresholds) -> list[dict]:
 
 
 def summarize(frames: list[Frame], thresholds: Thresholds, warmup: int = 10) -> dict:
-  """The run's numbers. The first `warmup` frames are left out of the latency statistics, not out of the counts."""
+  """The run's numbers. The first `warmup` frames are left out of the time statistics, not out of the counts."""
   counts = {status: sum(f.status == status for f in frames) for status in STATUSES}
   timed = [f for f in frames[warmup:] if f.latency_ms is not None]
   latency = np.array([f.latency_ms for f in timed], dtype=np.float64)
+  from_slot = np.array([f.slot_latency_ms for f in timed if f.slot_latency_ms is not None], dtype=np.float64)
   server = np.array([f.server_ms for f in timed if f.server_ms is not None], dtype=np.float64)
-  slips = np.array([(f.sent_s - f.slot_s) * 1e3 for f in frames if f.sent_s is not None], dtype=np.float64)
-  # unpaced, reply times say how fast the backend is, not whether a comma would have kept up
   paced = thresholds.rate_hz > 0
+  slips = np.array([(f.sent_s - f.slot_s) * 1e3 for f in frames if f.sent_s is not None], dtype=np.float64) if paced else np.array([])
   events = handovers(frames, thresholds) if paced else []
+  lost = sum(link_lost(f, thresholds) for f in frames)
 
   def stats(values: np.ndarray) -> dict | None:
     if not values.size:
@@ -121,17 +151,23 @@ def summarize(frames: list[Frame], thresholds: Thresholds, warmup: int = 10) -> 
     return out
 
   return {
+    'mode': 'cadence' if paced else 'throughput',
+    'measures': (f"whether replies meet the {thresholds.rate_hz:g} Hz frame deadline" if paced
+                 else 'time per frame with no pause between frames; no deadline is tested and nothing here shows a cadence can be kept'),
     'thresholds': asdict(thresholds),
     'frames': len(frames),
-    'warmup_frames_excluded_from_latency': min(warmup, len(frames)),
+    'warmup_frames_excluded_from_times': min(warmup, len(frames)),
     'counts': counts,
-    # a frame the comma could not have published on time, for any reason
+    # deadline numbers exist only for a paced run; a frame the comma could not have published on time, for any reason
     'missed_deadlines': len(frames) - counts[OK] if paced else None,
-    'over_budget': int((latency > thresholds.budget_ms).sum()),
-    'over_late_threshold': int((latency > thresholds.late_ms).sum()),
-    'latency_ms': stats(latency),
+    'over_budget': int((from_slot > thresholds.budget_ms).sum()) if paced else None,
+    'over_late_threshold': int((from_slot > thresholds.late_ms).sum()) if paced else None,
+    'timeouts_short_of_lost_link': counts[MISSING] - sum(f.status == MISSING and link_lost(f, thresholds) for f in frames),
+    'lost_link_frames': int(lost) if paced else None,
+    'latency_ms': stats(latency),              # send to reply
+    'slot_to_reply_ms': stats(from_slot),      # what the deadline is held to
+    'send_slip_ms': stats(slips),              # how late the bench itself sent
     'server_ms': stats(server),
-    'send_slip_ms': stats(slips),
     'handovers': events,
     'would_hold_big_model': not events if paced else None,
   }

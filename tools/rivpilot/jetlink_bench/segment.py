@@ -26,7 +26,7 @@ from typing import Any
 
 import numpy as np
 
-from tools.rivpilot.jetlink_bench.pack import PackWriter
+from tools.rivpilot.jetlink_bench.pack import PackWriter, continuity
 
 ROOT = Path(__file__).resolve().parents[3]
 MODEL_W, MODEL_H = 512, 256
@@ -128,6 +128,11 @@ def make_pack(segment_dirs: str | Path | list[str] | list[Path], out_dir: str | 
 
   Several directories must be consecutive segments of one drive, in order: the pack then runs through them without a
   break, which gives a stretch near the start of a segment the history the car's model had.
+
+  That they are one drive is checked, not assumed: the segment numbers must follow on, and over all the model runs
+  read the frame ids must rise and keep step with the log clock, which two drives spliced together do not. The pack
+  records how many camera frames had no model run and how many runs had no recorded frame; a hole longer than a
+  second, or any break in order, stops the pack from being written.
   """
   camera: Any = importlib.import_module('openpilot.common.transformations.camera')
   model_tf: Any = importlib.import_module('openpilot.common.transformations.model')
@@ -187,6 +192,9 @@ def make_pack(segment_dirs: str | Path | list[str] | list[Path], out_dir: str | 
 
   if not runs or not calibration.times:
     raise ValueError('the logs have no model runs or no calibration')
+  logged_runs = continuity(np.array([run['frame_id'] for run in runs]), np.array([run['t'] for run in runs]))
+  if not logged_runs['continuous']:
+    raise ValueError('the segments are not one continuous stretch of one drive: ' + '; '.join(logged_runs['problems']))
   cameras = camera.DEVICE_CAMERAS[(device_type or 'unknown', sensor or 'unknown')]
   def frames(path: Path):
     """index -> planes, decoding forward as asked and forgetting what is behind."""
@@ -203,7 +211,7 @@ def make_pack(segment_dirs: str | Path | list[str] | list[Path], out_dir: str | 
 
   narrow = {number: frames(directory / 'fcamera.hevc') for number, directory in videos.items()}
   wide = {number: frames(directory / 'ecamera.hevc') for number, directory in videos.items()}
-  writer = PackWriter(out_dir, (2, 6, MODEL_H // 2, MODEL_W // 2), label)
+  chosen: list[tuple[dict, np.ndarray, np.ndarray, float]] = []
   previous_desire = np.zeros(DESIRE_LEN, np.float32)
   previous_run: dict | None = None
   skipped = usable = 0
@@ -238,15 +246,27 @@ def make_pack(segment_dirs: str | Path | list[str] | list[Path], out_dir: str | 
     convention[int(bool(is_rhd.at(run['t'], False)))] = 1
     packed = np.concatenate([pulse, convention, np.array([lat_t, long_t], np.float32)])
 
+    chosen.append((run, warped, packed, speed))
+    if max_frames is not None and len(chosen) >= max_frames:
+      break
+
+  if not chosen:
+    raise ValueError('no frame was left to write: every model run was skipped or left out')
+  written = continuity(np.array([run['frame_id'] for run, *_ in chosen]), np.array([run['t'] for run, *_ in chosen]))
+  if not written['continuous']:
+    raise ValueError('the frames to write are not one continuous stretch: ' + '; '.join(written['problems']))
+  writer = PackWriter(out_dir, (2, 6, MODEL_H // 2, MODEL_W // 2), label)
+  for run, warped, packed, speed in chosen:
+    long_t = float(packed[-1])
     writer.add(run['frame_id'], warped, packed, {
       'mono_time': np.int64(run['t']), 'v_ego': np.float32(speed), 'position': run['position'], 'velocity': run['velocity'],
       'acceleration': run['acceleration'], 'desired_acceleration': np.float32(run['desired_acceleration']),
       'desired_curvature': np.float32(run['desired_curvature']), 'lead_prob': run['lead_prob'], 'lead_x': run['lead_x'],
       'plan_acceleration': np.float32(accel_from_plan(run['velocity'], run['acceleration'], long_t)) if len(run['velocity']) == 33 else np.float32(np.nan),
       'frame_drop': np.float32(run['frame_drop'])})
-    if max_frames is not None and len(writer.frame_ids) >= max_frames:
-      break
   return writer.close({'model_runs_logged': len(runs), 'runs_without_a_recorded_frame': skipped, 'segments': len(videos), 'frames_left_out': skip_frames,
+                       'continuity': written, 'continuity_of_all_logged_runs': logged_runs,
+                       'runs_reporting_dropped_frames': int(sum(run['frame_drop'] > 0 for run, *_ in chosen)),
                        'sensor': sensor, 'device_type': device_type,
                        'brand': brand, 'action_t_overridden': lat_action_t is not None or long_action_t is not None,
                        'turn_desires': 'not logged, left at zero'})
