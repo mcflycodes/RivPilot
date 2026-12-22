@@ -185,7 +185,7 @@ class TestAMeasuredDisagreementIsNotARefusal(Case):
         self.assertEqual(bool(parity['refusals']), outcome == 'refused', what)
         self.assertEqual(bool(parity['disagreements']), outcome == 'disagreed', what)
         self.assertEqual((parity['frames_compared'], bool(parity['slices'])), (40, True) if compared else (0, False), what)
-        self.assertEqual(parity['identical'], outcome == 'identical', what)
+        self.assertEqual(parity['identical'], None if outcome == 'refused' else outcome == 'identical', what)
         self.assertEqual('REJECTED:' in said, outcome == 'refused', what)
         self.assertEqual('DISAGREED: slice state disagrees' in said, outcome == 'disagreed', what)
         self.assertEqual(parity['claim'] == 'none: the runs were not compared', outcome == 'refused', what)

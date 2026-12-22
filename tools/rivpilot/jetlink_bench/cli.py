@@ -207,11 +207,15 @@ def _fresh(*paths: str | None) -> None:
     if not path:
       continue
     place = private.outside_checkout(path)
-    if place.exists():
+    try:
+      taken = place.exists()
+    except OSError as e:   # a name or a path too long to ask about
+      raise SystemExit(f"{path} cannot be written: {e}") from e
+    if taken:
       raise SystemExit(f"{path} exists: results are never overwritten, choose a new path")
-    blocked = next((parent for parent in place.parents if parent.exists() and not parent.is_dir()), None)
+    blocked = private.unwritable(path)
     if blocked is not None:
-      raise SystemExit(f"{path} cannot be written: {blocked} is not a directory")
+      raise SystemExit(f"{path} cannot be written: {blocked}")
     for other, taken in resolved:
       if place == taken:
         raise SystemExit(f"{other} and {path} are the same file ({place}): each result needs a path of its own")
@@ -362,17 +366,32 @@ def cmd_bench(args) -> int:
     _say('throughput only: no pause between frames, no deadline tested; this does not show that a 20 Hz cadence can be kept')
   for problem in verdict['problems']:
     _say(f"REJECTED: {problem}")
+  # The paths were free and writable when the run began. That can stop being so while it runs: what then was not
+  # written is said, for each file, and the run is not reported as one whose results were kept.
+  lost = []
   if args.out:
-    private.write_json(args.out, result)
+    try:
+      private.write_json(args.out, result)
+    except OSError as e:
+      lost.append(f"the report was not written to {args.out}: {e}")
   if args.save_outputs and outputs is not None:
     from tools.rivpilot.jetlink_bench.compare import save_outputs
     by_index = {f.index: f for f in frames}
     kept = sorted(by_index)
-    save_outputs(args.save_outputs, outputs[kept], [by_index[i].frame_id for i in kept], [by_index[i].status for i in kept], backend.layout,
-                 backend.info, inputs, model, identity, requested, summary['mode'], verdict, verification,
-                 frames=[by_index[i] for i in kept], thresholds=thresholds)
-    if not verdict['passed']:
-      _say(f"the outputs in {args.save_outputs} are from a rejected run and say so: compare will not accept them")
+    try:
+      save_outputs(args.save_outputs, outputs[kept], [by_index[i].frame_id for i in kept], [by_index[i].status for i in kept], backend.layout,
+                   backend.info, inputs, model, identity, requested, summary['mode'], verdict, verification,
+                   frames=[by_index[i] for i in kept], thresholds=thresholds)
+    except OSError as e:
+      lost.append(f"the outputs were not written to {args.save_outputs}: {e}")
+    else:
+      if not verdict['passed']:
+        _say(f"the outputs in {args.save_outputs} are from a rejected run and say so: compare will not accept them")
+  if lost:
+    for what in lost:
+      _say(f"NOT WRITTEN: {what}")
+    _say('the run was made and its results are above; what was to be kept of it was not all kept')
+    return 2
   return 0 if verdict['passed'] else 1
 
 
@@ -449,7 +468,7 @@ def cmd_compare(args) -> int:
                     'inputs': run['inputs'], 'runner': run['runner'], 'mode': run['mode'], 'run_verdict': run['verdict'],
                     # what the outputs file can and cannot be evidence of, and the account of its times: checked against the
                     # times kept in the file by either comparison below, and all null for a file that kept none
-                    'evidence': compare.evidence(run), 'timing': run['timing'], 'compared_by': private.runner_identity()}
+                    'evidence': compare.evidence(run), 'timing': compare.timing_account(run), 'compared_by': private.runner_identity()}
     if args.against:
       result['parity'] = compare.parity(run, compare.load_outputs(args.against), args.parity_warmup, args.min_frames)
     if args.pack:
@@ -458,7 +477,11 @@ def cmd_compare(args) -> int:
     _say(f"cannot compare: {e}")
     return 2
   if args.out:
-    private.write_json(args.out, result)
+    try:
+      private.write_json(args.out, result)
+    except OSError as e:
+      _say(f"NOT WRITTEN: the comparison was made and its report was not written to {args.out}: {e}")
+      return 2
   else:
     print(private.dumps(result))
   parity = result.get('parity', {})

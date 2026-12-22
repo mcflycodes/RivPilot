@@ -347,8 +347,9 @@ def account_problems(recorded: Any, frames: list[Frame] | None = None) -> list[s
     return []
   if any(f.status not in STATUSES for f in frames):
     return ['a frame has a status this tool does not give']
-  if [f.index for f in frames] != sorted({f.index for f in frames}) or any(f.index < 0 for f in frames):
-    return ['the frames kept with the timing account are not in the order of the run']
+  if [f.index for f in frames] != list(range(len(frames))):
+    # every slot the loop reached has a row, a skipped one too: a run's rows are its slots from the first, none left out
+    return ['the frames kept with the timing account are not in the order of the run, each slot from the first and none left out']
   problems = []
   clear_us = 0   # when the loop was last free to send: nothing is sent before what was sent before it is done with
   for f in frames:

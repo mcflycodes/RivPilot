@@ -57,7 +57,15 @@ else, and a file whose account is not what its times give is not compared. A fra
 other, as the whole microseconds the loop took them in: a frame is sent inside its slot and after the frame before
 it was done with, and its time from the slot to the reply is its time from the slot to the send and from the send
 to the reply. A time moved by a microsecond is a file that is not read; kept as floats, less than that is no
-difference. A cadence run is not written without
+difference. The rows are the run's slots from the first, a skipped slot too: a file with a slot left out is not
+read. And the account is read only under the pinned policy: every threshold but the rate the run asked for has to
+be the pin's. A file judged by any other says which threshold and what the pin is, and is refused; its times are
+not judged again under this policy. A file written under one pin is therefore not read under a later one: read it
+with the revision that wrote it.
+
+What a file says of its own cadence and handovers is passed on only when its contents bear it out. A file whose
+timing is refused has, in a comparison's report, a timing account that is all null with the reason, and no cadence
+or handover claim, whichever side of the comparison it is on. A cadence run is not written without
 them. `compare` carries the account into its own report, with an `evidence` block that says, for a program to read,
 what the file can be evidence of: its format, whether it has a timing account, whether a cadence claim or a
 handover claim can be made from it and what that claim is, and whether it names the log it was made beside. A
@@ -68,7 +76,9 @@ A parity that does not pass says which of two things happened, in `outcome`. `re
 made, `frames_compared` is 0, there are no figures, and the reasons are in `refusals`. `disagreed`: it was made,
 every slice was measured, the figures are in `slices`, and what is outside the gate is in `disagreements`. The
 command prints `REJECTED:` for the first and `DISAGREED:` with the figures for the second. Both exit 1; a pass is
-`identical` or `agreed`.
+`identical` or `agreed`. A refused parity says nothing of sameness: `identical` and `values_equal` are null. Two
+runs whose backends state different checkpoints, sizes or kinds of graph for the model are refused, pinned or not;
+a backend that states none of these contradicts nothing.
 
 **Files of the previous format (5)** kept no times and named no log. They are still read for what they do show:
 parity of their outputs. In a comparison's report their timing account is there with every field null and the
@@ -81,7 +91,11 @@ Everything a request can be refused for here is refused before a backend is made
 hashes checked, the frame count, `--warmup` and `--state-check` are held to each other, the rate and the length of
 the run are checked, and the result paths are checked, all before a link is dialed. The result paths are checked
 against each other as they resolve: `--out` and `--save-outputs` that name one file, by any spelling or through a
-link, or of which one would be a directory holding the other, are refused. Making a link backend reaches
+link, or of which one would be a directory holding the other, are refused. So is a path that can be seen not to
+be writable: under a directory closed to writing, or with a name too long for the partial name
+(`.NAME.PID.partial`) a file is first written under. That is what is true when the run begins. If a write fails
+after the run all the same, the results already printed stand, each file not written is named after `NOT WRITTEN:`,
+and the command exits 2. Making a link backend reaches
 a server, and asks it for an engine; a request that was never going to run asks a server for nothing. Only whether
 the pack's frames are the shape a real model takes waits for the backend, which alone can say; the stand-in's shape
 is this tool's own, and a pack of another shape is refused for it here.

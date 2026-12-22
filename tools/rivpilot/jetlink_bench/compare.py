@@ -6,6 +6,7 @@ between files that answer the same inputs with the same model and layout, and on
 validly in both. Anything else is reported as a problem, not averaged around: agreement over the one frame two
 unrelated runs happen to share is not parity.
 """
+import dataclasses
 import json
 import re
 import types
@@ -314,10 +315,23 @@ def _timing_problems(run: dict) -> list[str]:
   if run.get('frame_times') is not None:
     index, times = np.asarray(run.get('frame_index')), np.asarray(run['frame_times'])
     n = len(run['status']) if run.get('status') is not None else -1
+    # every length is held before anything is read by position: an array one short is a refusal, not an index past its end
+    ids, statuses = np.asarray(run.get('frame_id')), np.asarray(run.get('status'))
+    if ids.shape != (n,) or statuses.ndim != 1:
+      return [f"{ids.shape[0] if ids.ndim == 1 else 'no'} frame ids for {n} statuses: not one of each for each frame"]
     if index.dtype != np.int64 or times.dtype != np.float64 or index.shape != (n,) or times.shape != (n, len(timing.TIME_COLUMNS)):
       return ["the times kept with the outputs are not one row of this tool's columns for each frame"]
     frames = timing.from_arrays(index, run['frame_id'], run['status'], times)
   problems = timing.account_problems(account, frames)
+  if not problems:
+    # A cadence kept and a handover not made are claims under a policy. The policy is the pinned one, and a record
+    # judged by any other is not read as if it had been judged by this: its times are not judged again here either.
+    policy = dataclasses.asdict(timing.Thresholds.from_pins(pins.load()))
+    other = {key: (account['thresholds'][key], value) for key, value in policy.items() if key != 'rate_hz' and account['thresholds'][key] != value}
+    if other:
+      problems.append('the timing account was judged by a policy that is not the pinned one ('
+                      + ', '.join(f"{key} {was!r}, the pin is {pin!r}" for key, (was, pin) in other.items())
+                      + '): its cadence and handover claims are not read under another policy, and its times are not judged again')
   if not problems and (account['rate_hz'] > 0) != (mode == 'cadence'):
     problems.append(f"the record calls the run {mode} and its timing account gives a rate of {account['rate_hz']:g} Hz")
   if not problems and frames is not None and account['frames'] != len(frames):
@@ -325,10 +339,26 @@ def _timing_problems(run: dict) -> list[str]:
   return problems
 
 
+def timing_account(run: dict) -> dict:
+  """The record's account of its times if it is one that holds, else the statement that there is none and why. What
+  a record says of its own cadence and handovers is passed on only when its times bear it out."""
+  account = run.get('timing')
+  if not isinstance(account, dict):
+    return timing.unavailable('the record carries no timing account')
+  try:
+    problems = _timing_problems(run)
+  except (TypeError, ValueError, KeyError, IndexError, AttributeError) as e:
+    problems = [f"it cannot be read: {type(e).__name__}"]
+  if problems:
+    return timing.unavailable('the timing account is refused: ' + '; '.join(problems))
+  return account if account.get('available') is True else timing.unavailable(str(account.get('reason')))
+
+
 def evidence(run: dict) -> dict:
   """What a record can be evidence of, for a reader that is a program: its format, and for each kind of claim that
-  needs more than outputs, whether the record carries what the claim rests on."""
-  account: dict = run['timing'] if isinstance(run.get('timing'), dict) else timing.unavailable('the record carries no timing account')
+  needs more than outputs, whether the record carries what the claim rests on. A claim the record makes and its
+  own contents do not bear out is not available here."""
+  account = timing_account(run)
   inputs: dict = run['inputs'] if isinstance(run.get('inputs'), dict) else {}
   bound = (run.get('format', FORMAT) >= FORMAT and isinstance(inputs.get('logged'), dict) and _sha256(inputs['logged'].get('sha256'))
            and _sha256(inputs['logged'].get('arrays_sha256')))
@@ -504,8 +534,7 @@ def parity(a: dict, b: dict, warmup: int = 0, min_frames: int = MIN_FRAMES) -> d
   if not _whole(warmup) or not _whole(min_frames, 1):
     raise ValueError('warmup must not be negative and min_frames must be at least 1')
   problems = coverage(a, 'a') + coverage(b, 'b')
-  accounts = {side: run['timing'] if isinstance(run.get('timing'), dict) else timing.unavailable('the record carries no timing account')
-              for side, run in (('a', a), ('b', b))}
+  accounts = {side: timing_account(run) for side, run in (('a', a), ('b', b))}
   result: dict = {'evidence': {'a': evidence(a), 'b': evidence(b)},
                   # each side's account of its own times, whole or all null: a comparison says nothing of one side's timing from the other's
                   'timing': accounts, 'timing_available_on_both_sides': all(account.get('available') is True for account in accounts.values()),
@@ -522,6 +551,13 @@ def parity(a: dict, b: dict, warmup: int = 0, min_frames: int = MIN_FRAMES) -> d
       problems.append(f"the two runs are not the same model files: {a['model']} and {b['model']}")
     if a['name'] != b['name']:
       problems.append(f"the two runs name their model differently: {a['name']} and {b['name']}")
+    # what each backend says of the model it loaded. A pinned name is held to its pin when the run is made; a model
+    # with no pin is held to nothing but this: two runs that say different things of it are not runs of one model.
+    # A backend that does not say (the stand-in in this process says none of them) contradicts nothing.
+    for key, what in (('checkpoint', 'checkpoint'), ('nbytes', 'size'), ('layout', 'kind of graph')):
+      said = [run['backend'].get(key) for run in (a, b)]
+      if said[0] is not None and said[1] is not None and said[0] != said[1]:
+        problems.append(f"the two runs give the model's {what} differently: {said[0]!r} and {said[1]!r}")
     if (a['output_nelem'], a['slices'], a['hidden_range']) != (b['output_nelem'], b['slices'], b['hidden_range']):
       problems.append('the two runs lay their outputs out differently')
     if not problems and not np.array_equal(a['frame_id'], b['frame_id']):
@@ -560,6 +596,8 @@ def parity(a: dict, b: dict, warmup: int = 0, min_frames: int = MIN_FRAMES) -> d
   result['compared'] = not problems
   if problems:
     result['outcome'] = REFUSED
+    # nothing was compared, so nothing is said of sameness either way: not that the outputs differ, nor that they do not
+    result.update({'frames_compared': 0, 'slices': {}, 'identical': None, 'values_equal': None})
   elif disagreements:
     result['outcome'] = DISAGREED
     result['claim'] = ('disagreement measured: the runs were compared and a slice is outside the gate (correlation and largest error, '

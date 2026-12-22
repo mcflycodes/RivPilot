@@ -59,12 +59,41 @@ def create(path: str | Path):
   return os.fdopen(os.open(resolved, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb')
 
 
+def partial_path(resolved: Path) -> Path:
+  """Where a file is written before it takes its name: beside it, under a longer name."""
+  return resolved.with_name(f".{resolved.name}.{os.getpid()}.partial")
+
+
+def unwritable(path: str | Path) -> str | None:
+  """What can be seen now to stop a new file being written at this path, or None. It is what is true at the time
+  of asking: a directory can fill or close before the write, which says so itself when it fails."""
+  try:
+    resolved = outside_checkout(path)
+    parent = next(p for p in resolved.parents if p.exists())
+    if not parent.is_dir():
+      return f"{parent} is not a directory"
+    if not os.access(parent, os.W_OK | os.X_OK):
+      return f"{parent} cannot be written to"
+    # the file is written under a longer name first, and it is that name that has to fit
+    longest, name = os.pathconf(parent, 'PC_NAME_MAX'), partial_path(resolved).name
+    if len(os.fsencode(name)) > longest:
+      return (f"its name is {len(os.fsencode(resolved.name))} bytes, and it is written first as .NAME.PID.partial, {len(os.fsencode(name))} bytes: "
+              + f"a name there may be {longest}")
+    if len(os.fsencode(str(partial_path(resolved)))) >= os.pathconf(parent, 'PC_PATH_MAX'):
+      return f"its path is longer than the {os.pathconf(parent, 'PC_PATH_MAX')} bytes a path there may be"
+  except PrivateOutputError:
+    raise
+  except (OSError, ValueError, StopIteration) as e:
+    return f"the path cannot be used: {e}"
+  return None
+
+
 def write_bytes(path: str | Path, data: bytes) -> Path:
   """Write a new owner-only file in one step: it appears whole or not at all, and never replaces another."""
   resolved = outside_checkout(path)
   if resolved.exists():
     raise FileExistsError(f"{resolved} exists: results are never overwritten, choose a new path")
-  partial = resolved.with_name(f".{resolved.name}.{os.getpid()}.partial")
+  partial = partial_path(resolved)
   with create(partial) as f:
     f.write(data)
     f.flush()
