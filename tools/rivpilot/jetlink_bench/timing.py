@@ -313,6 +313,18 @@ def unavailable(reason: str) -> dict:
           'cadence_kept': None, 'comma_cadence': None, 'handovers': None, 'would_hold_big_model': None}
 
 
+def would_hold(frames: list[Frame], events: list[dict] | None) -> bool | None:
+  """Would a comma have stayed on the big model through these frames? No, if a handover was seen. Yes, if none was and
+  at least one frame got a valid reply. Otherwise nothing shows either: a run whose every slot was skipped, or whose
+  few frames all went unanswered inside the settling frames, made no handover and ran no model, and "no handover" of
+  it is true of nothing. None is that, and is also the answer where the handover rules were not applied."""
+  if events is None:
+    return None
+  if events:
+    return False
+  return True if any(f.status in ANSWERED for f in frames) else None
+
+
 def account(frames: list[Frame], thresholds: Thresholds) -> dict:
   """What a run's times say of it: how it stood against the cadence asked for, and what a comma would have done.
   Everything here follows from the frames and the thresholds, and account_problems() holds a record to that."""
@@ -323,7 +335,7 @@ def account(frames: list[Frame], thresholds: Thresholds) -> dict:
   return {'available': True, 'rate_hz': float(thresholds.rate_hz), 'thresholds': asdict(thresholds), 'frames': len(frames),
           'columns': list(TIME_COLUMNS), 'counts': {status: n for status, n in counts.items() if n},
           'cadence': kept, 'cadence_kept': kept['missed'] == 0 if paced and kept is not None else None, 'comma_cadence': comma,
-          'handovers': events, 'would_hold_big_model': (not events) if comma and frames else None}
+          'handovers': events, 'would_hold_big_model': would_hold(frames, events)}
 
 
 def account_problems(recorded: Any, frames: list[Frame] | None = None) -> list[str]:
@@ -343,6 +355,11 @@ def account_problems(recorded: Any, frames: list[Frame] | None = None) -> list[s
     return [f"the timing account's rate is no pace: {wrong}"]
   if recorded.get('rate_hz') != thresholds.rate_hz or recorded.get('columns') != list(TIME_COLUMNS):
     return ['the timing account does not agree with itself on its rate, or does not name the times kept with it']
+  # held with or without the frames: a hold is said only of a run that saw a valid reply and no handover
+  counts, events = recorded.get('counts'), recorded.get('handovers')
+  answered = isinstance(counts, dict) and any(counts.get(status) for status in ANSWERED)
+  if recorded.get('would_hold_big_model') is True and (events != [] or not answered):
+    return ['the timing account says a comma would have held, and counts no valid reply or lists a handover']
   if frames is None:
     return []
   if any(f.status not in STATUSES for f in frames):
@@ -465,6 +482,6 @@ def summarize(frames: list[Frame], thresholds: Thresholds, warmup: int = 10) -> 
     'send_slip_ms': stats(slips),              # how late the bench itself began to send
     'server_ms': stats(server),
     'handovers': events,
-    # no frames is no evidence either way: None, as for a run not paced at a comma's rate
-    'would_hold_big_model': not events if comma and frames else None,
+    # no frames, or none with a valid reply and no handover seen, is no evidence either way: None, as for a run not paced at a comma's rate
+    'would_hold_big_model': would_hold(frames, events if comma else None),
   }

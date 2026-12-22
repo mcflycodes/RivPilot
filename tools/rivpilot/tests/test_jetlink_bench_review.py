@@ -238,8 +238,14 @@ class TestWhatCompareWillNotTakeOnTrust(Case):
     gwm = {part: f['sha256'] for part, f in pinned['gwm-v9']['files'].items()}
     self.assertEqual(set(gwm), {'vision', 'policy'})
     split = {'backend': 'onnxruntime-cpu', 'layout': 'split'}
-    good: dict[str, Any] = {'name': 'gwm-v9', 'model': gwm, 'backend': split}
-    self.assertTrue(compare.parity(self.run_data(**good), self.run_data(**good))['passed'])
+    declared = backends.pinned_layout('gwm-v9')   # a record of a pinned model is laid out as its pin declares
+    assert declared is not None
+    outputs = np.random.default_rng(3).normal(size=(30, declared[2])).astype(np.float32)
+    outputs[:, slice(*declared[1])] = 0
+    good: dict[str, Any] = {'name': 'gwm-v9', 'model': gwm, 'backend': split, 'slices': dict(declared[0]), 'hidden_range': declared[1],
+                            'output_nelem': declared[2]}
+    result = compare.parity(self.helper.run_data(outputs.copy(), **good), self.helper.run_data(outputs.copy(), **good))
+    self.assertTrue(result['passed'], result['problems'])
     self.refused('the run is of gwm-v9', name='gwm-v9', model={**gwm, 'policy': 'b' * 64}, backend=split)
     self.refused('the run is of gwm-v9', name='gwm-v9', model={**gwm, 'vision': 'b' * 64}, backend=split)
     self.refused('a model is an onnx, or a vision and a policy', name='gwm-v9', model={'vision': gwm['vision']}, backend=split)

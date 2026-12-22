@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 
 from tools.rivpilot.jetlink_bench import pins, private, runner, timing
-from tools.rivpilot.jetlink_bench.backends import STAND_IN_BACKEND, STAND_IN_CHECKPOINT, SYNTHETIC_LAYOUT, SYNTHETIC_SHA256, Layout, LinkBackend
+from tools.rivpilot.jetlink_bench.backends import STAND_IN_BACKEND, STAND_IN_CHECKPOINT, SYNTHETIC_LAYOUT, SYNTHETIC_SHA256, Layout, LinkBackend, pinned_layout
 from tools.rivpilot.jetlink_bench.pack import PACKED_FIELDS, Pack, action_time_problems, packed_problems
 
 FORMAT = 6          # what this tool writes: outputs with the times of their frames and, from a pack, the identity of its log
@@ -233,6 +233,10 @@ def _model_problems(run: dict, pinned: dict | None = None) -> list[str]:
     # the hashes say which files; the checkpoint, the output's width and the kind of graph say which model answered
     problems += pins.identity_problems(name, {'checkpoint': backend.get('checkpoint'), 'output_nelem': run.get('output_nelem'),
                                               'layout': backend.get('layout'), 'nbytes': backend.get('nbytes')}, pinned, complete=True)
+    # and the layout its values are read by is the one the pin declares, in a file of either format this tool reads:
+    # a record that lays a pinned model's output out otherwise would have its plan, its action and its lead read from
+    # values that are not them, and two such records would agree with each other
+    problems += pinned_layout_problems(run)
   # and the other way round: a pinned model's files are that model, whatever the run calls itself
   for key, entry in models.items():
     if key != name and model == {part: f['sha256'] for part, f in entry['files'].items()}:
@@ -253,6 +257,23 @@ def _model_problems(run: dict, pinned: dict | None = None) -> list[str]:
     else:
       problems += _server_problems(backend, pinned['jetlink'])
   return problems
+
+
+def pinned_layout_problems(run: dict) -> list[str]:
+  """Is a record under a pinned name laid out as the pin declares: its slices, its hidden range, its output's width?"""
+  declared = pinned_layout(run.get('name'))
+  if declared is None:
+    return []
+  slices = run.get('slices', run.get('output_slices'))
+  spans = ({key: tuple(span) for key, span in slices.items()} if isinstance(slices, dict) and all(isinstance(span, (list, tuple)) for span in slices.values())
+           else None)
+  hidden = tuple(run['hidden_range']) if isinstance(run.get('hidden_range'), (list, tuple)) else run.get('hidden_range')
+  differs = [what for what, given, pin in (('output slices', spans, declared[0]), ('hidden range', hidden, declared[1]),
+                                           ('output width', run.get('output_nelem'), declared[2])) if given != pin]
+  if differs:
+    return [f"{run.get('name')} is pinned with its layout declared, and the record's {' and '.join(differs)} are not the pin's: "
+            + 'its values are not read, or compared, under another layout']
+  return []
 
 
 def _runner_problems(run: dict) -> list[str]:
@@ -372,7 +393,9 @@ def evidence(run: dict) -> dict:
           'timing': {'available': account.get('available') is True, 'reason': account.get('reason')},
           'cadence_claim': {'available': account.get('available') is True and bool(account.get('rate_hz')),
                             'cadence_kept': account.get('cadence_kept')},
-          'hold_claim': {'available': account.get('available') is True and account.get('comma_cadence') is True,
+          # a hold is claimed, or denied, only where something showed it: a valid reply with no handover, or a handover
+          'hold_claim': {'available': (account.get('available') is True and account.get('comma_cadence') is True
+                                       and isinstance(account.get('would_hold_big_model'), bool)),
                          'would_hold_big_model': account.get('would_hold_big_model')},
           'logged_binding': {'available': bool(bound), 'reason': None if bound else why_unbound,
                              'logged_sha256': inputs['logged']['sha256'] if bound else None,
@@ -439,6 +462,11 @@ def load_outputs(path: str | Path) -> dict:
       raise ValueError(f"{path}: not an outputs file this tool wrote: {'; '.join(wrong)}")
     legacy = meta['format'] < FORMAT
     if legacy:
+      # The rule is the format's: a file of a format that kept no times and now carries some, or an account of them, is
+      # not what was written. It is not read with them left out, as if it were.
+      if 'timing' in meta or 'times' in data.files or 'index' in data.files:
+        raise ValueError(f"{path}: outputs format {meta['format']} keeps no times of its frames, and this file carries times or an account of them: "
+                         + 'it is not what was written, and is not read')
       # nothing is added to an old file's account of itself but the statement of what it does not have
       account, index, times = timing.unavailable(f"outputs format {meta['format']} keeps no times of its frames"), None, None
     else:

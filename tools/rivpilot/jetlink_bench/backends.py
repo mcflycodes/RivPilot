@@ -319,6 +319,25 @@ def pinned_spans(name: str | None, part: str = 'onnx') -> dict[str, tuple[int, i
   return None if declared is None else {key: (int(start), int(stop)) for key, (start, stop) in declared.items()}
 
 
+def pinned_layout(name: str | None) -> tuple[dict[str, tuple[int, int]], tuple[int, int], int] | None:
+  """The layout a pin declares for a model, as a run of it records it: its slices, its hidden range and the width of
+  its output. A split pair's is vision's slices and then the policy's moved along by vision's width, pad left out of
+  both, as SplitReferenceBackend lays them out. None for a name with no pin or no declaration."""
+  entry = pins.load()['models'].get(name or '')
+  if entry is None or 'output_slices' not in entry:
+    return None
+  if set(entry.get('files', {})) == {'onnx'}:
+    spans = pinned_spans(name)
+    return None if spans is None else (spans, spans['hidden_state'], max(stop for _start, stop in spans.values()))
+  vision, policy = pinned_spans(name, 'vision'), pinned_spans(name, 'policy')
+  if vision is None or policy is None:
+    return None
+  width = max(stop for _start, stop in vision.values())
+  spans = {key: span for key, span in vision.items() if key != 'pad'}
+  spans.update({key: (start + width, stop + width) for key, (start, stop) in policy.items() if key != 'pad'})
+  return spans, vision['hidden_state'], width + max(stop for _start, stop in policy.values())
+
+
 def held_spans(slices: Any, nelem: int, name: str | None, part: str = 'onnx') -> dict[str, tuple[int, int]]:
   """A model's output slices as spans of its output. Where the model is pinned with its slices declared, the
   declaration is the layout, and what the file or the server gives must come to exactly it, each slice resolved as
@@ -755,9 +774,18 @@ class LinkBackend(Backend):
     except BackendError:
       self.client.close()
       raise
-    # Before a frame is sent: where a file was read here, the server's account of the model is that reading, in every
-    # part; and under a pinned name its slices are the ones the pin declares, file or no file.
+    # Before a frame is sent, whether the model was given as a file or asked for by hash alone, pinned or not: the
+    # server's layout can be read as what it names, and the frames to be sent are the ones its model takes. Where a
+    # file was read here the server's account is that reading, in every part; and under a pinned name its slices are
+    # the ones the pin declares.
     problem = self.agreement_problem(local, spec, self.layout, name, kind)
+    try:
+      layout_held(self.layout)
+    except BackendError as e:
+      problem = problem or f"the server's layout of the model cannot be read as what it names: {e}"
+    if not problem and frames is not None and (tuple(frames[0]), int(frames[1])) != (tuple(self.layout.warped_shape), self.layout.packed_nelem):
+      problem = (f"the frames to send are {tuple(frames[0])} with {frames[1]} packed inputs, and the server's model takes "
+                 + f"{tuple(self.layout.warped_shape)} with {self.layout.packed_nelem}")
     if problem:
       self.client.close()
       raise BackendError(problem)

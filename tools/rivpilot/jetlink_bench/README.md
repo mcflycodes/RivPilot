@@ -86,8 +86,16 @@ unpinned for that reason; pin it. The stand-in is this tool's own, states neithe
 parity of their outputs. In a comparison's report their timing account is there with every field null and the
 reason, the cadence and handover claims are marked unavailable, and they are not compared with a log (see
 "Replaying recorded drives"). Nothing is written into an old file and none needs to be made again for parity.
-The rule is the format's and not a field's: a format 5 file that has since been given a timing account or a log to
-name is not what was written, and is not read.
+The rule is the format's and not a field's: a format 5 file that has since been given a timing account, the times of
+its frames or a log to name is not what was written. One that carries times or an account of them is not read at
+all; one that names a log is refused by the comparison.
+
+**Records of a pinned model are held to the pin's layout.** A pin declares where in its model's output the plan, the
+action, the lead and the hidden state lie. A record under a pinned name, of either format read, must carry exactly
+those slices, that hidden range and that output width: one laid out otherwise would have its values read as things
+they are not, and two such records would agree with each other. It is refused in parity, against a log and by
+the bench's own report. Formats older than 5 are not read at all, so nothing is claimed of them here; read them with
+the revision that wrote them.
 
 Everything a request can be refused for here is refused before a backend is made: the pack is opened and its
 hashes checked, the frame count, `--warmup` and `--state-check` are held to each other, the rate and the length of
@@ -108,8 +116,15 @@ not been run on a Mac.
 
 A model file given here is read here first, whichever backend it is for: the single-graph reference, the split
 pair, or the link, where it is read before any server is reached. It must be a driving model the pinned JetLink can
-describe, and with `--pack` on the link its frames and packed inputs must be the pack's. On the link this needs
-tinygrad or the `onnx` package on the host that runs the bench.
+describe, and with `--pack` on the link its frames and packed inputs must be the pack's. Reading a model file needs
+tinygrad or the `onnx` package on the host that runs the bench, on every backend: JetLink's own metadata parser,
+which this uses, reads the file with one or the other, and numpy alone does not do it. A link run of a model the
+server already holds, asked for by `--sha256` with no file, reads no file and needs neither.
+
+On the link, the server's own account of the model is held to the same before any frame is sent, the state check's
+included, whether a file was given or the model was asked for by hash alone, pinned or not: its layout must be
+readable as what it names (slices of the widths this tool reads, none over another or over the hidden range), and
+the frames and packed inputs to be sent must be the ones it says its model takes.
 
 A model's output slices sit in its file as a pickle, and a pickle read by pickle can have anything called. No file's
 slices are unpickled here, on any path. One reader walks the bytes and understands only what a map of text names to
@@ -178,6 +193,12 @@ The handover rules are a comma's, and a comma runs its model at one rate: the pi
 other rate still has slots and reports replies against them, but it is not asked what a comma would have done: it
 reports no handovers and no verdict on holding the big model, and `--require-hold` is refused for it. Replies of
 15 ms at 100 Hz say nothing about a comma either way.
+
+Whether a comma would have held the big model is said only where the run shows it: no, if a handover was seen; yes,
+if none was and at least one frame got a valid reply. A run in which every slot was skipped, or whose few frames
+all went without a valid reply inside the frames that never hand back, saw no handover and ran no model:
+`would_hold_big_model` is null for it in the summary and the saved timing account, a comparison's `hold_claim` is
+marked unavailable, the bench says so, and `--require-hold` rejects it.
 
 - The deadline runs from the frame's slot, not from when the bench sent it: a frame sent 20 ms late that takes 30 ms
   has missed the 46 ms a comma waits. Reported apart: send to reply (the host's time), slot to reply (what the
@@ -400,8 +421,10 @@ Hardware and software, either route:
 - an Apple silicon Mac on macOS 15 or later, 16 GB memory recommended, on mains power and kept awake;
 - free disk: about 3 GB per prepared 766 MB model and 7 GB for Lebowski, plus four times the model's size while it is
   prepared;
-- Python 3.12 with numpy, a checkout of this repository, and the pinned JetLink checkout
-  (`fetch-upstream`; the bench imports JetLink's Python client from it on either route);
+- Python 3.12 with numpy and either tinygrad or the `onnx` package (the model file given with `--onnx` is read on
+  the Mac before the server is asked, and JetLink's metadata parser needs one of the two), a checkout of this
+  repository, and the pinned JetLink checkout (`fetch-upstream`; the bench imports JetLink's Python client from it
+  on either route);
 - no other heavy user of the Neural Engine or GPU while measuring.
 
 There are two ways to get a JetLink server listening on TCP. They are separate: use one.

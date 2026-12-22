@@ -923,8 +923,10 @@ class TestCompare(Case):
     entry = pins.model(key)
     width, sha256 = entry['output_nelem'], entry['files']['onnx']['sha256']
     outputs = np.random.default_rng(4).normal(size=(n, width)).astype(np.float32)
-    run = self.run_data(outputs, name=key, model={'onnx': sha256}, output_nelem=width, hidden_range=(width - 7, width),
-                        slices={'plan': (0, 990), 'lead_prob': (990, 993), 'hidden_state': (width - 7, width)},
+    declared = backends.pinned_layout(key)   # the layout the pin declares: a record of a pinned model carries no other
+    assert declared is not None
+    outputs[:, slice(*declared[1])] = 0
+    run = self.run_data(outputs, name=key, model={'onnx': sha256}, output_nelem=width, hidden_range=declared[1], slices=dict(declared[0]),
                         backend={**REFERENCE, 'sha256': sha256, 'checkpoint': entry['checkpoint'], 'layout': entry['layout'],
                                  'nbytes': entry['files']['onnx']['nbytes']})
     run.update(changes)

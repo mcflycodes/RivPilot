@@ -371,6 +371,8 @@ def cmd_bench(args) -> int:
     if summary['comma_cadence']:
       _say(f"handovers a comma would have made: {len(summary['handovers'])}; lost-link frames {summary['lost_link_frames']},",
            f"shorter timeouts {summary['timeouts_short_of_lost_link']}")
+      if summary['would_hold_big_model'] is None:
+        _say('whether a comma would have held: unavailable (no frame got a valid reply and no handover was seen)')
       if summary['handovers']:
         first = summary['handovers'][0]
         _say(f"the first at frame {first['frame_of_model']} of the model (slot {first['index']}), by the rule '{first['rule']}'")
