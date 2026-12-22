@@ -232,6 +232,11 @@ def cmd_bench(args) -> int:
   numbers = [value for value in (args.rate, args.state_tolerance, args.synthetic_latency_ms, args.hold) if value is not None]
   if not all(math.isfinite(value) for value in numbers) or args.rate < 0 or (args.n is not None and args.n <= 0) or (args.hold is not None and args.hold <= 0):
     raise SystemExit('--rate must not be negative, --n and --hold must be positive, and every number must be finite')
+  # a count of frames is one a sequence can have: past that there is nothing to make, and it is said here, not found out
+  # in making it after a backend has been asked for
+  for flag, count in (('--n', args.n), ('--warmup', args.warmup), ('--state-check', args.state_check)):
+    if count is not None and count > sys.maxsize:
+      raise SystemExit(f"{flag} {count} is more frames than can be counted here (at most {sys.maxsize})")
   # a rate can be a finite positive number and still give no frame period: 1e-309 Hz is one frame every infinity seconds
   rate_problem = thresholds.problem(args.n or 1)
   if rate_problem:

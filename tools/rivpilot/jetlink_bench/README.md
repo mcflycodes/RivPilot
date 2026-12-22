@@ -77,8 +77,10 @@ made, `frames_compared` is 0, there are no figures, and the reasons are in `refu
 every slice was measured, the figures are in `slices`, and what is outside the gate is in `disagreements`. The
 command prints `REJECTED:` for the first and `DISAGREED:` with the figures for the second. Both exit 1; a pass is
 `identical` or `agreed`. A refused parity says nothing of sameness: `identical` and `values_equal` are null. Two
-runs whose backends state different checkpoints, sizes or kinds of graph for the model are refused, pinned or not;
-a backend that states none of these contradicts nothing.
+runs whose backends state different checkpoints, sizes or kinds of graph for the model are refused, pinned or not.
+Two runs of a real model with no pin, in one file, are compared only when both state its checkpoint and its size: a
+side that states neither would agree with anything. An ONNX file that carries no checkpoint cannot be compared
+unpinned for that reason; pin it. The stand-in is this tool's own, states neither, and is compared as before.
 
 **Files of the previous format (5)** kept no times and named no log. They are still read for what they do show:
 parity of their outputs. In a comparison's report their timing account is there with every field null and the
@@ -95,7 +97,14 @@ link, or of which one would be a directory holding the other, are refused. So is
 be writable: under a directory closed to writing, or with a name too long for the partial name
 (`.NAME.PID.partial`) a file is first written under. That is what is true when the run begins. If a write fails
 after the run all the same, the results already printed stand, each file not written is named after `NOT WRITTEN:`,
-and the command exits 2. Making a link backend reaches
+and the command exits 2. Paths are compared as the file system resolves them, and no further: on a volume that
+does not tell upper case from lower (the default on a Mac), `--out Run.json --save-outputs run.json` are one file
+and are not seen to be here. Nothing is overwritten even then, since a file is never replaced: the second write
+fails and is reported as not written. Give the two results names that differ by more than case.
+
+A count of frames (`--n`, `--warmup`, `--state-check`) past what a sequence can number is refused before a backend
+is made. An unpaced run has no other bound on its length: a count that can be numbered and is far more than any
+run needs is not refused, and would be made. Making a link backend reaches
 a server, and asks it for an engine; a request that was never going to run asks a server for nothing. Only whether
 the pack's frames are the shape a real model takes waits for the backend, which alone can say; the stand-in's shape
 is this tool's own, and a pack of another shape is refused for it here.

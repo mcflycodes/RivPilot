@@ -355,7 +355,8 @@ def account_problems(recorded: Any, frames: list[Frame] | None = None) -> list[s
   for f in frames:
     # a time is a finite number that is not negative, and an answered frame has the times it was judged by
     values = [v for v in (f.slot_s, f.sent_s, f.latency_ms, f.slot_latency_ms, f.waited_ms) if v is not None]
-    if not all(math.isfinite(v) and v >= 0 for v in values):
+    # and one the loop could have taken: a whole number of microseconds. A float too large to be that many is finite and is no time
+    if not all(math.isfinite(v) and v >= 0 and math.isfinite(v * 1e6) for v in values):
       problems.append(f"frame {f.index} has a time that is not a time")
     elif f.status in ANSWERED and (f.sent_s is None or f.latency_ms is None or (thresholds.rate_hz > 0 and f.slot_latency_ms is None)):
       problems.append(f"frame {f.index} was answered and has no time for it")

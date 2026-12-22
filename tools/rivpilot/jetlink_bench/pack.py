@@ -209,6 +209,12 @@ class Pack:
       self.frame_id = arrays['frame_id']
       self.packed = arrays['packed']
       self.logged = {key[len('logged_'):]: arrays[key] for key in arrays.files if key.startswith('logged_')}
+    # each array is rows, and the ids one whole number a row, before anything is counted or read by row
+    shapes = {'frame_id': self.frame_id, 'packed': self.packed, **{f"logged_{key}": value for key, value in self.logged.items()}}
+    flat = [name for name, array in shapes.items() if np.ndim(array) < 1]
+    if flat or self.frame_id.ndim != 1 or self.frame_id.dtype.kind not in 'iu':
+      raise ValueError(f"{self.directory}: pack.npz does not hold rows: " + (f"{', '.join(flat)} have no rows at all" if flat else
+                       f"frame ids are {self.frame_id.dtype} with {self.frame_id.ndim} dimensions, not one whole number for each frame"))
     rows = {'frame_id': len(self.frame_id), 'packed': len(self.packed), **{key: len(value) for key, value in self.logged.items()}}
     if set(rows.values()) != {self.n}:
       raise ValueError(f"{self.directory}: pack.npz rows {rows} do not all number {self.n}")

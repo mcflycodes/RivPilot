@@ -71,7 +71,7 @@ def inputs_for(n: int, sha256: str = 'e' * 64, kind: str = 'pack', source_frames
           'frames_answered': n, 'answered_sha256': sha256, 'kind': kind, 'recorded': kind == 'pack'}
 
 
-REFERENCE = {'backend': 'onnxruntime-cpu', 'layout': 'stateful', 'sha256': 'a' * 64}
+REFERENCE = {'backend': 'onnxruntime-cpu', 'layout': 'stateful', 'sha256': 'a' * 64, 'checkpoint': 'unit', 'nbytes': 1000}
 # a server's record as LinkBackend writes it, for a hello that states neither its release nor its protocol
 PINNED_JETLINK = pins.load()['jetlink']
 PACKED = np.array([0] * 10 + [0.4, 0.675], np.float32)   # packed inputs with nothing in them but two action times on the plan

@@ -338,16 +338,9 @@ class TestTwoRunsThatSayDifferentThingsOfAModelAreNotCompared(Case):
         self.assert_in(f"the two runs give the model's {what} differently", ' '.join(result['refusals']), key)
         self.assert_in(repr(other), ' '.join(result['refusals']), key)
 
-  def test_agreement_and_silence_are_not(self):
+  def test_agreement_is_compared(self):
     same = compare.parity(self.run_saying(), self.run_saying())
     self.assertEqual((same['outcome'], same['identical']), ('identical', True))
-    # a backend that does not state one of them contradicts nothing: the stand-in in this process states none
-    for key in ('checkpoint', 'nbytes'):
-      for silent in (None, 'absent'):
-        quiet = self.run_saying()
-        quiet['backend'] = {k: v for k, v in quiet['backend'].items() if k != key} if silent == 'absent' else {**quiet['backend'], key: None}
-        self.assertEqual(compare.parity(self.run_saying(), quiet)['outcome'], 'identical', (key, silent))
-        self.assertEqual(compare.parity(quiet, self.run_saying())['outcome'], 'identical', (key, silent))
 
 
 class TestAComparisonThatWasNotMadeSaysNothingOfSameness(Case):

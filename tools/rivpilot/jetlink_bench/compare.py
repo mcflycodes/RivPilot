@@ -321,6 +321,10 @@ def _timing_problems(run: dict) -> list[str]:
       return [f"{ids.shape[0] if ids.ndim == 1 else 'no'} frame ids for {n} statuses: not one of each for each frame"]
     if index.dtype != np.int64 or times.dtype != np.float64 or index.shape != (n,) or times.shape != (n, len(timing.TIME_COLUMNS)):
       return ["the times kept with the outputs are not one row of this tool's columns for each frame"]
+    # every row has the time its slot began (an unpaced run's is the run's start): a row without one would be read as due at the start
+    slotless = np.flatnonzero(np.isnan(times[:, 0]))
+    if len(slotless):
+      return [f"frame {int(index[slotless[0]])} has no time for its slot"]
     frames = timing.from_arrays(index, run['frame_id'], run['status'], times)
   problems = timing.account_problems(account, frames)
   if not problems:
@@ -554,6 +558,17 @@ def parity(a: dict, b: dict, warmup: int = 0, min_frames: int = MIN_FRAMES) -> d
     # what each backend says of the model it loaded. A pinned name is held to its pin when the run is made; a model
     # with no pin is held to nothing but this: two runs that say different things of it are not runs of one model.
     # A backend that does not say (the stand-in in this process says none of them) contradicts nothing.
+    for side, run in (('a', a), ('b', b)):
+      # A real model with no pin, in one file, is known by its hash and by what the backend that loaded it says of it.
+      # Both runs have to say all of it before the two can be held to be one model: a side that says nothing would agree
+      # with anything. The stand-in is this tool's own and says none of this; a pinned name was held to its pin above.
+      real = run['model'] != {'synthetic': SYNTHETIC_SHA256} and run['backend'].get('stand_in') is not True
+      if real and run['name'] not in pins.load()['models'] and set(run['model']) == {'onnx'}:
+        checkpoint, nbytes = run['backend'].get('checkpoint'), run['backend'].get('nbytes')
+        missing = ([] if isinstance(checkpoint, str) and checkpoint.strip() else ['checkpoint']) + ([] if _whole(nbytes, 1) else ['size'])
+        if missing:
+          problems.append(f"{side}: the run is of a model with no pin and its backend does not state the model's {' or '.join(missing)}: "
+                          + 'nothing holds it to be the model the other run is of')
     for key, what in (('checkpoint', 'checkpoint'), ('nbytes', 'size'), ('layout', 'kind of graph')):
       said = [run['backend'].get(key) for run in (a, b)]
       if said[0] is not None and said[1] is not None and said[0] != said[1]:
