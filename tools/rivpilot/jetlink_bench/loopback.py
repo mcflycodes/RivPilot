@@ -30,7 +30,9 @@ def synthetic_spec() -> dict:
 
 class LoopbackServer:
   """`latency_ms(index)` delays the reply to the index-th frame; `faults` maps a frame index to `missing`, `stale`,
-  `repeat`, `not_finite` or `drop`. Frame indices count INFER_REQs over the server's life."""
+  `repeat`, `not_finite`, `nan` (a NaN in a reply sent as good) or `drop`. Frame indices count INFER_REQs over the
+  server's life. Like the synthetic backend, it moves its model on only for a frame it answers as itself: a frame it
+  drops, leaves unanswered, flags or answers wrongly changes nothing, the frame's reset included."""
 
   def __init__(self, jetlink_dir: str | Path | None, host: str = '127.0.0.1', port: int = 0,
                latency_ms: Callable[[int], float] = lambda index: 0.0, faults: dict[int, str] | None = None):
@@ -91,7 +93,7 @@ class LoopbackServer:
       if kind == P.Msg.HELLO_REQ:
         self.model.reset()
         transport.send_json(P.Msg.HELLO_RESP, seq, {'backend': STAND_IN_BACKEND, 'device': 'synthetic', 'runtime_version': 'none',
-                                                    'version': self.version, 'engine_state': 'none'})
+                                                    'version': self.version, 'protocol': P.VERSION, 'engine_state': 'none'})
       elif kind == P.Msg.ENGINE_REQ:
         request = json.loads(payload)
         if request.get('sha256') == SYNTHETIC_SHA256:
@@ -120,8 +122,6 @@ class LoopbackServer:
     if len(payload) != P.INFER_REQ_SIZE + layout.warped_nbytes + layout.packed_nelem * 4:
       transport.send(P.Msg.INFER_RESP, seq, (P.pack_infer_resp(frame_id, P.Status.BAD_SHAPE, 0, 0, 0),))
       return True
-    if flags & P.Flag.RESET_QUEUES:
-      self.model.reset()
     warped = np.frombuffer(payload, np.uint8, layout.warped_nbytes, P.INFER_REQ_SIZE)
     packed = np.frombuffer(payload, np.float32, layout.packed_nelem, P.INFER_REQ_SIZE + layout.warped_nbytes)
     if fault == 'drop':
@@ -132,9 +132,18 @@ class LoopbackServer:
     if fault == 'not_finite':
       transport.send(P.Msg.INFER_RESP, seq, (P.pack_infer_resp(frame_id, P.Status.NOT_FINITE, 0, 0, 0),))
       return True
+    reset = bool(flags & P.Flag.RESET_QUEUES)
     if fault == 'repeat' and self.last_reply is not None:
       output = self.last_reply
+    elif fault in ('stale', 'nan'):
+      beside = SyntheticModel()   # an answer that will not count is worked out beside the model
+      beside.state = np.zeros_like(self.model.state) if reset else self.model.state.copy()
+      output = beside.step(warped, packed)
+      if fault == 'nan':
+        output[0] = np.nan
     else:
+      if reset:
+        self.model.reset()
       output = self.model.step(warped, packed)
       self.last_reply = output
     if not flags & P.Flag.WANT_HIDDEN:

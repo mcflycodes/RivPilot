@@ -60,7 +60,27 @@ def statuses(frames) -> list[str]:
   return [f.status for f in frames]
 
 
-RUNNER = {'revision': 'a' * 40, 'dirty': False, 'package_sha256': 'c' * 64, 'run_id': 'unit'}
+RUNNER = {'revision': 'a' * 40, 'dirty': False, 'package_sha256': 'c' * 64, 'run_id': 'unit', 'started_utc': '2000-01-01T00:00:00+00:00'}
+
+
+def inputs_for(n: int, sha256: str = 'e' * 64, kind: str = 'pack', source_frames: int | None = None, source_sha256: str | None = None) -> dict:
+  """The inputs record of a whole run: every frame asked for was sent and answered."""
+  return {'sha256': sha256, 'source_sha256': source_sha256 or sha256, 'source_frames': n if source_frames is None else source_frames,
+          'frames_requested': n, 'frames_sent': n, 'sent_sha256': sha256, 'frames_skipped': 0, 'frames_not_reached': 0,
+          'frames_answered': n, 'answered_sha256': sha256, 'kind': kind, 'recorded': kind == 'pack'}
+
+
+REFERENCE = {'backend': 'onnxruntime-cpu', 'layout': 'stateful', 'sha256': 'a' * 64}
+SERVER_INFO = {'backend': 'coreml', 'transport': 'tcp', 'stand_in': False, 'server_verified': False, 'sha256': 'a' * 64, 'requested_sha256': 'a' * 64}
+STAND_IN_INFO = {'backend': 'synthetic', 'stand_in': True, 'sha256': SYNTHETIC_SHA256}
+
+
+def whole_run_inputs(source, n: int) -> dict:
+  """The inputs record of a run that sent the first `n` frames of `source` and had every one answered."""
+  digests = runner.frame_digests(source, n)
+  inputs = runner.input_identity(source, n, digests)
+  frames = [timing.Frame(index, source.get(index)[0], timing.OK, 0.0, 0.0, 1.0) for index in range(n)]
+  return {**inputs, **runner.coverage_identity(inputs, source.warped_shape, digests, frames)}
 
 
 def refused_by_parser(*argv: str) -> str:
@@ -383,7 +403,7 @@ class TestPacedRun(Case):
     self.assertEqual(statuses(frames)[21:25], [timing.SKIPPED] * 3 + [timing.OK])
     summary = timing.summarize(frames, THRESHOLDS)
     self.assertEqual(summary['counts'], {timing.OK: 93, timing.LATE: 0, timing.MISSING: 1, timing.STALE: 2, timing.NOT_FINITE: 1,
-                                         timing.ERROR: 0, timing.SKIPPED: 3})
+                                         timing.ERROR: 0, timing.SKIPPED: 3, timing.MALFORMED: 0})
     self.assertEqual([e['reason'] for e in summary['handovers']], ['lost'])
     # a stale reply is wrong data delivered: the run is rejected whether or not a handover is being tested
     self.assert_in('2 stale replies', ' '.join(runner.verdict(frames, 100, THRESHOLDS)['problems']))
@@ -551,7 +571,7 @@ class TestStateCheck(Case):
 
   def test_a_missing_reply_fails_loudly(self):
     backend = SyntheticBackend(faults={3: 'missing'}, sleep=lambda seconds: None)
-    with self.assertRaisesRegex(BackendError, 'no output'):
+    with self.assertRaisesRegex(BackendError, 'state check, pass A, frame 1003: missing'):
       runner.state_check(backend, self.SOURCE, n=12)
 
 
@@ -871,8 +891,8 @@ class TestCompare(Case):
   def run_data(self, outputs: np.ndarray, inputs: str = 'e' * 64, first: int = 500, **changes) -> dict:
     n = len(outputs)
     run = {'outputs': outputs, 'frame_id': np.arange(n) + first, 'status': np.array([timing.OK] * n, dtype='U16'), 'slices': dict(self.SLICES),
-           'output_nelem': 1000, 'hidden_range': (993, 1000), 'name': 'unit', 'backend': {},
-           'inputs': {'sha256': inputs, 'source_sha256': inputs, 'frames_sent': n, 'source_frames': n, 'kind': 'pack', 'recorded': True},
+           'output_nelem': 1000, 'hidden_range': (993, 1000), 'name': 'unit', 'backend': dict(REFERENCE),
+           'inputs': inputs_for(n, inputs),
            'model': dict(self.MODEL), 'verification': compare.VERIFIED_LOCALLY, 'runner': dict(RUNNER), 'frames_requested': n,
            'mode': 'throughput', 'verdict': {'passed': True, 'problems': []}}
     run.update(changes)
@@ -925,9 +945,13 @@ class TestCompare(Case):
     self.assert_in('not finite', ' '.join(compare.parity(self.run_data(self.outputs), self.run_data(holes))['problems']))
 
   def test_incomplete_coverage_fails_parity(self):
+    cut = {**inputs_for(40), 'frames_sent': 25, 'frames_not_reached': 15, 'frames_answered': 25, 'sent_sha256': 'd' * 64, 'answered_sha256': 'd' * 64}
     truncated = self.run_data(self.outputs[:25], frames_requested=40)
+    truncated['inputs'] = cut
     result = compare.parity(self.run_data(self.outputs), truncated)
-    self.assert_in('b: 25 frames recorded of 40 asked for (25 sent)', result['problems'])
+    self.assert_in('b: of 40 frames asked for, 25 were sent (0 skipped, 15 not reached) and 25 answered: the outputs do not stand for what was asked',
+                   result['problems'])
+    self.assert_in('b: 25 frames recorded of 40 asked for', result['problems'])
     both_short = compare.parity(self.run_data(self.outputs[:4]), self.run_data(self.outputs[:4].copy()))
     self.assert_in('only 4 frames to compare, fewer than 10', both_short['problems'])
     self.assert_in('only 5 frames to compare', ' '.join(compare.parity(self.run_data(self.outputs), self.run_data(self.outputs.copy()), warmup=35)['problems']))
@@ -936,7 +960,7 @@ class TestCompare(Case):
   def test_different_layouts_or_models_are_not_compared(self):
     moved = self.run_data(self.outputs.copy(), slices={'plan': (0, 990), 'lead_prob': (991, 994), 'hidden_state': (994, 1000)})
     self.assert_in('the two runs lay their outputs out differently', compare.parity(self.run_data(self.outputs), moved)['problems'])
-    other_model = self.run_data(self.outputs.copy(), model={'onnx': 'b' * 64})
+    other_model = self.run_data(self.outputs.copy(), model={'onnx': 'b' * 64}, backend={**REFERENCE, 'sha256': 'b' * 64})
     self.assert_in('are not the same model files', ' '.join(compare.parity(self.run_data(self.outputs), other_model)['problems']))
     unknown = compare.parity(self.run_data(self.outputs, model={}), self.run_data(self.outputs.copy(), model={}))
     self.assertFalse(unknown['passed'])
@@ -1016,9 +1040,9 @@ class TestCompare(Case):
     outputs = np.arange(128, dtype=np.float32).reshape(2, 64)
     with tempfile.TemporaryDirectory() as directory:
       path = Path(directory) / 'out.npz'
-      inputs = runner.input_identity(runner.SyntheticSource(SYNTHETIC_LAYOUT, 2), 2)
-      args = ([7, 8], [timing.OK, timing.LATE], SYNTHETIC_LAYOUT, {'backend': 'synthetic'}, inputs, {'synthetic': SYNTHETIC_SHA256},
-              dict(RUNNER, revision='r'), 2, 'cadence', {'passed': True, 'problems': []}, compare.STAND_IN)
+      inputs = whole_run_inputs(runner.SyntheticSource(SYNTHETIC_LAYOUT, 2), 2)
+      args = ([7, 8], [timing.OK, timing.LATE], SYNTHETIC_LAYOUT, dict(STAND_IN_INFO), inputs, {'synthetic': SYNTHETIC_SHA256},
+              dict(RUNNER, revision='b' * 40), 2, 'cadence', {'passed': True, 'problems': []}, compare.STAND_IN)
       compare.save_outputs(path, outputs, *args)
       loaded = compare.load_outputs(path)
       self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
@@ -1036,20 +1060,21 @@ class TestCompare(Case):
     np.testing.assert_array_equal(loaded['outputs'], outputs)
     self.assertEqual((list(loaded['frame_id']), loaded['slices']['hidden_state'], loaded['hidden_range']), ([7, 8], (48, 64), (48, 64)))
     self.assertEqual((loaded['inputs']['sha256'], loaded['runner']['revision'], loaded['mode'], list(loaded['status'])),
-                     (inputs['sha256'], 'r', 'cadence', ['ok', 'late']))
+                     (inputs['sha256'], 'b' * 40, 'cadence', ['ok', 'late']))
 
   def test_the_identity_of_part_of_a_source_is_not_the_whole_sources(self):
     source = runner.SyntheticSource(SYNTHETIC_LAYOUT, 30)
     whole, part = runner.input_identity(source, 30), runner.input_identity(source, 20)
-    self.assertEqual(whole['sha256'], source.identity()['sha256'])
+    self.assertEqual(whole['sha256'], whole['source_sha256'])
     self.assertNotEqual(whole['sha256'], part['sha256'])
-    self.assertEqual((part['source_sha256'], part['frames_sent']), (whole['sha256'], 20))
+    self.assertEqual((part['source_sha256'], part['frames_requested'], part['source_frames']), (whole['sha256'], 20, 30))
+    self.assertNotIn('frames_sent', part)   # what was sent is not known until the run is over
     # the identity is of the frames themselves: the first 20 of 30 are the same input as a source of exactly those 20
     self.assertEqual(part['sha256'], runner.input_identity(runner.SyntheticSource(SYNTHETIC_LAYOUT, 20), 20)['sha256'])
     self.assertEqual((whole['kind'], whole['recorded']), ('synthetic', False))
     with self.assertRaises(ValueError):
       runner.input_identity(source, 31)
-    self.assertNotEqual(source.identity()['sha256'], runner.SyntheticSource(SYNTHETIC_LAYOUT, 30, seed=1).identity()['sha256'])
+    self.assertNotEqual(whole['sha256'], runner.input_identity(runner.SyntheticSource(SYNTHETIC_LAYOUT, 30, seed=1), 30)['sha256'])
 
 
 class TestCommandLine(Case):
@@ -1109,7 +1134,7 @@ class TestCommandLine(Case):
 
   def test_a_paced_run_says_it_is_a_cadence_run(self):
     with tempfile.TemporaryDirectory() as directory:
-      code, said = self.main('bench', '--backend', 'synthetic', '--synthetic-latency-ms', '1', '--rate', '200', '--n', '20', '--require-hold',
+      code, said = self.main('bench', '--backend', 'synthetic', '--synthetic-latency-ms', '1', '--rate', '20', '--n', '20', '--require-hold',
                              '--out', str(Path(directory) / 'paced.json'))
       report = strict_json((Path(directory) / 'paced.json').read_text())
     self.assert_in('cadence run', said)
@@ -1294,7 +1319,11 @@ class TestProvenance(Case):
              ('inputs', 'frames_sent', 'no count inputs.frames_sent'), ('inputs', 'source_frames', 'no count inputs.source_frames'),
              ('inputs', 'kind', 'recorded pack or synthetic'), ('inputs', 'recorded', 'recorded pack or synthetic'),
              ('runner', 'package_sha256', 'identity of the code'), ('runner', 'run_id', 'identity of the code'),
-             ('runner', 'revision', 'identity of the code'), ('runner', 'dirty', 'identity of the code'), ('verdict', 'passed', 'no verdict'),
+             ('runner', 'revision', 'no revision of the code'), ('runner', 'dirty', 'whether the code had local changes'),
+             ('runner', 'started_utc', 'no time the run started'), ('inputs', 'frames_requested', 'no count inputs.frames_requested'),
+             ('inputs', 'frames_skipped', 'no count inputs.frames_skipped'), ('inputs', 'frames_not_reached', 'no count inputs.frames_not_reached'),
+             ('inputs', 'frames_answered', 'no count inputs.frames_answered'), ('inputs', 'sent_sha256', 'inputs.sent_sha256'),
+             ('inputs', 'answered_sha256', 'inputs.answered_sha256'), ('verdict', 'passed', 'no verdict'),
              ('verdict', 'problems', 'no verdict')]
     for section, key, said in cases:
       broken = {**full[section]}
@@ -1328,13 +1357,13 @@ class TestProvenance(Case):
       self.assert_in('the run was rejected when it was made: state check failed', ' '.join(result['problems']))
     with tempfile.TemporaryDirectory() as directory:
       pack = self.helper.logged_pack(Path(directory), self.outputs[:30])
-      inputs = {**rejected['inputs'], 'sha256': pack.identity_sha256, 'frames_sent': 30, 'source_frames': 30}
+      inputs = inputs_for(30, source_sha256=pack.identity_sha256)
       against_log = compare.versus_logged(self.run_data(self.outputs[:30], inputs=inputs, verdict=rejected['verdict']), pack, warmup=5)
     self.assertFalse(against_log['valid'])
     self.assert_in('the run was rejected when it was made', ' '.join(against_log['problems']))
 
   def test_what_the_parity_rests_on_is_reported(self):
-    server_said = self.run_data(verification=compare.REPORTED_BY_SERVER)
+    server_said = self.run_data(verification=compare.REPORTED_BY_SERVER, backend=dict(SERVER_INFO))
     result = compare.parity(self.run_data(), server_said)
     self.assertTrue(result['passed'])   # the comparison a Mac run is for: but it says whose word the weights are
     self.assertFalse(result['weights_verified_on_both_sides'])
@@ -1345,15 +1374,14 @@ class TestProvenance(Case):
   def test_synthetic_frames_are_never_compared_with_a_log(self):
     with tempfile.TemporaryDirectory() as directory:
       pack = self.helper.logged_pack(Path(directory), self.outputs[:30])
-      inputs = {'sha256': pack.identity_sha256, 'source_sha256': pack.identity_sha256, 'frames_sent': 30, 'source_frames': 30,
-                'kind': 'synthetic', 'recorded': False}
+      inputs = inputs_for(30, sha256=pack.identity_sha256, kind='synthetic')
       result = compare.versus_logged(self.run_data(self.outputs[:30], inputs=inputs), pack, warmup=5)
       recorded = compare.versus_logged(self.run_data(self.outputs[:30], inputs={**inputs, 'kind': 'pack', 'recorded': True}), pack, warmup=5)
     self.assertEqual((result['valid'], result['problems']), (False, ['the run does not answer this pack']))
     self.assertTrue(recorded['valid'], recorded['problems'])
 
   def test_nothing_is_saved_without_its_provenance(self):
-    inputs = runner.input_identity(runner.SyntheticSource(SYNTHETIC_LAYOUT, 2), 2)
+    inputs = whole_run_inputs(runner.SyntheticSource(SYNTHETIC_LAYOUT, 2), 2)
     good: dict[str, Any] = {'inputs': inputs, 'model': {'synthetic': SYNTHETIC_SHA256}, 'runner': dict(RUNNER), 'requested': 2, 'mode': 'cadence',
             'verdict': {'passed': True, 'problems': []}, 'verification': compare.STAND_IN}
     without: dict[str, Any] = {'inputs': {k: v for k, v in inputs.items() if k != 'frames_sent'}, 'model': {}, 'runner': {}, 'requested': 0,
@@ -1362,9 +1390,9 @@ class TestProvenance(Case):
       for key, value in without.items():
         path = Path(directory) / f'{key}.npz'
         with self.assertRaisesRegex(ValueError, 'not written without their full provenance'):
-          compare.save_outputs(path, np.zeros((2, 64), np.float32), [1, 2], ['ok', 'ok'], SYNTHETIC_LAYOUT, {}, **{**good, key: value})
+          compare.save_outputs(path, np.zeros((2, 64), np.float32), [1, 2], ['ok', 'ok'], SYNTHETIC_LAYOUT, dict(STAND_IN_INFO), **{**good, key: value})
         self.assertFalse(path.exists())
-      compare.save_outputs(Path(directory) / 'good.npz', np.zeros((2, 64), np.float32), [1, 2], ['ok', 'ok'], SYNTHETIC_LAYOUT, {}, **good)
+      compare.save_outputs(Path(directory) / 'good.npz', np.zeros((2, 64), np.float32), [1, 2], ['ok', 'ok'], SYNTHETIC_LAYOUT, dict(STAND_IN_INFO), **good)
       loaded = compare.load_outputs(Path(directory) / 'good.npz')
       self.assertEqual(compare.provenance(loaded), [])
       # a file whose metadata lost a field after it was written is refused when read for comparison, not trusted
@@ -1573,7 +1601,7 @@ class TestLoopback(Case):
   """JetLink's own client, unchanged, against the synthetic stand-in over a real TCP socket."""
 
   def link(self, server):
-    return backends.LinkBackend('127.0.0.1', server.port, SYNTHETIC_SHA256, SYNTHETIC_NBYTES, JETLINK_DIR)
+    return backends.LinkBackend('127.0.0.1', server.port, SYNTHETIC_SHA256, SYNTHETIC_NBYTES, JETLINK_DIR, stand_in=True)
 
   def serve(self, **kwargs):
     from tools.rivpilot.jetlink_bench.loopback import LoopbackServer
@@ -1679,7 +1707,7 @@ class TestLoopback(Case):
     with self.serve() as server:
       port = server.port
     with self.assertRaisesRegex(BackendError, 'no usable JetLink server'):
-      backends.LinkBackend('127.0.0.1', port, SYNTHETIC_SHA256, SYNTHETIC_NBYTES, JETLINK_DIR)
+      backends.LinkBackend('127.0.0.1', port, SYNTHETIC_SHA256, SYNTHETIC_NBYTES, JETLINK_DIR, stand_in=True)
 
   def test_the_stand_in_serves_only_the_synthetic_model_and_never_echoes_a_hash(self):
     springbok = pins.model('springbok')['files']['onnx']
@@ -1698,13 +1726,14 @@ class TestLoopback(Case):
     """A stand-in that did echo the hash it was asked for (as this one once did) is not believed."""
     from tools.rivpilot.jetlink_bench import loopback
     springbok = pins.model('springbok')['files']['onnx']
-    honest = loopback.SYNTHETIC_SHA256
-    loopback.SYNTHETIC_SHA256 = springbok['sha256']
+    honest = loopback.SYNTHETIC_SHA256, loopback.SYNTHETIC_NBYTES
+    loopback.SYNTHETIC_SHA256, loopback.SYNTHETIC_NBYTES = springbok['sha256'], springbok['nbytes']
     try:
-      with self.serve() as server, self.assertRaisesRegex(BackendError, "synthetic stand-in and was asked for model .* it runs no real model"):
+      refusal = "contradicts itself: the hello backend and the spec checkpoint say it is this tool's synthetic stand-in, the spec model hash say it is not"
+      with self.serve() as server, self.assertRaisesRegex(BackendError, refusal):
         backends.LinkBackend('127.0.0.1', server.port, springbok['sha256'], springbok['nbytes'], JETLINK_DIR)
     finally:
-      loopback.SYNTHETIC_SHA256 = honest
+      loopback.SYNTHETIC_SHA256, loopback.SYNTHETIC_NBYTES = honest
 
   def test_a_run_against_the_stand_in_cannot_be_reported_as_a_real_model(self):
     def main(*argv: str) -> tuple[int, str]:

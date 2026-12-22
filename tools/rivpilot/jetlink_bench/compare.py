@@ -8,22 +8,23 @@ unrelated runs happen to share is not parity.
 """
 import json
 import re
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 
-from tools.rivpilot.jetlink_bench import private
-from tools.rivpilot.jetlink_bench.backends import Layout
+from tools.rivpilot.jetlink_bench import pins, private, timing
+from tools.rivpilot.jetlink_bench.backends import SYNTHETIC_SHA256, Layout
 from tools.rivpilot.jetlink_bench.pack import PACKED_FIELDS, Pack
 
-FORMAT = 3
+FORMAT = 4
 PLAN_WIDTH, PLAN_STEPS = 15, 33
 POSITION_X, VELOCITY_X, ACCELERATION_X = 0, 3, 6
 T_IDXS = np.array([10.0 * (i / 32) ** 2 for i in range(PLAN_STEPS)])
-# the gate JetLink's own parity script applies between a backend and the CPU: see parity()
+# the two measures JetLink's own parity script applies between a backend and the CPU: see parity()
 MIN_CORRELATION, MAX_RELATIVE_ERROR = 0.999, 0.1
 # statuses whose frame carries the model's output for the frame that was sent
-ANSWERED = ('ok', 'late')
+ANSWERED = timing.ANSWERED
 INPUT_KINDS = ('pack', 'synthetic')
 # how a run knows its model files are the ones named
 VERIFIED_LOCALLY = 'files hashed by this tool before the run'
@@ -31,47 +32,135 @@ REPORTED_BY_SERVER = 'hash asked of a server and reported back by it: not verifi
 STAND_IN = 'synthetic stand-in: no real model ran'
 VERIFICATIONS = (VERIFIED_LOCALLY, REPORTED_BY_SERVER, STAND_IN)
 MIN_FRAMES = 10
+# the files that make a model, by how it is laid out: nothing else is a model's identity
+FILE_SETS = {'split': {'vision', 'policy'}, 'whole': {'onnx'}, 'stand-in': {'synthetic'}}
 
 
 def _sha256(value) -> bool:
   return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None
 
 
-def _count(value) -> bool:
-  return isinstance(value, int) and not isinstance(value, bool) and value > 0
+def _whole(value, least: int = 0) -> bool:
+  return isinstance(value, int) and not isinstance(value, bool) and value >= least
+
+
+def _part(run: dict, key: str) -> dict:
+  value = run.get(key)
+  return value if isinstance(value, dict) else {}
+
+
+def _inputs_problems(run: dict) -> list[str]:
+  """The inputs' account of themselves: what they are, what was asked for, sent and answered, and whether it adds up."""
+  inputs, problems = _part(run, 'inputs'), []
+  if not _sha256(inputs.get('sha256')):
+    problems.append('no identity of the inputs asked for (inputs.sha256)')
+  if not _sha256(inputs.get('source_sha256')):
+    problems.append('no identity of the source the inputs came from (inputs.source_sha256)')
+  for key in ('source_frames', 'frames_requested'):
+    if not _whole(inputs.get(key), 1):
+      problems.append(f"no count inputs.{key}")
+  for key in ('frames_sent', 'frames_skipped', 'frames_not_reached', 'frames_answered'):
+    if not _whole(inputs.get(key)):
+      problems.append(f"no count inputs.{key}")
+  for count, key in (('frames_sent', 'sent_sha256'), ('frames_answered', 'answered_sha256')):
+    if key not in inputs or not (_sha256(inputs[key]) if inputs.get(count) else inputs[key] is None):
+      problems.append(f"no identity of the frames counted by inputs.{count} (inputs.{key})")
+  if inputs.get('kind') not in INPUT_KINDS or not isinstance(inputs.get('recorded'), bool):
+    problems.append('the inputs do not say whether they are a recorded pack or synthetic frames')
+  elif inputs['recorded'] != (inputs['kind'] == 'pack'):
+    problems.append(f"the inputs call themselves {inputs['kind']} and recorded {inputs['recorded']}: only a pack is a recording")
+  if not problems:
+    asked, sent, skipped, unreached, answered = (inputs[key] for key in ('frames_requested', 'frames_sent', 'frames_skipped', 'frames_not_reached',
+                                                                           'frames_answered'))
+    if asked > inputs['source_frames'] or sent + skipped + unreached != asked or answered > sent:
+      problems.append(f"the frame counts do not add up: {asked} asked for of a source of {inputs['source_frames']}, {sent} sent, {skipped} skipped, "
+                      + f"{unreached} not reached, {answered} answered")
+    if asked != run.get('frames_requested'):
+      problems.append(f"the inputs say {asked} frames were asked for, the run says {run.get('frames_requested')}")
+    if asked == inputs['source_frames'] and inputs['kind'] == 'synthetic' and inputs['sha256'] != inputs['source_sha256']:
+      problems.append('all of the source was asked for, and its identity is not the identity of what was asked for')
+  return problems
+
+
+def _model_problems(run: dict, pinned: dict | None = None) -> list[str]:
+  """Does the run name every file of its model, say how it knows them, and does its backend bear that out?
+
+  A model is one ONNX, or a vision and a policy ONNX, or the synthetic stand-in: the hashes named must be that set
+  and no other. A run under a pinned model's name must carry exactly the pinned hashes of all its files. How the
+  files are known must be what the backend's own record shows: a local runtime for files hashed here, a server for
+  a hash reported back, the stand-in for the synthetic model, and the synthetic model's hash nowhere else."""
+  model, backend, verification, name = _part(run, 'model'), _part(run, 'backend'), run.get('verification'), run.get('name')
+  problems = []
+  if verification not in VERIFICATIONS:
+    return ['no statement of how the model files were verified']
+  if not model or not all(isinstance(k, str) and _sha256(v) for k, v in model.items()):
+    return ['no sha256 for every model file']
+  files = set(model)
+  if files not in FILE_SETS.values():
+    return [f"the model files named are {sorted(files)}: a model is an onnx, or a vision and a policy, or the synthetic stand-in"]
+  synthetic = SYNTHETIC_SHA256 in model.values() or files == FILE_SETS['stand-in'] or name == 'synthetic' or backend.get('stand_in') is True
+  if verification == STAND_IN or synthetic:
+    if not (verification == STAND_IN and model == {'synthetic': SYNTHETIC_SHA256} and backend.get('stand_in') is True):
+      problems.append("the synthetic stand-in is claimed in part: its verification, its one model hash and its backend's own word go together or not at all")
+    return problems
+  models = (pinned or pins.load())['models']
+  if name in models:
+    expected = {part: f['sha256'] for part, f in models[name]['files'].items()}
+    if model != expected:
+      problems.append(f"the run is of {name}, whose pinned files are {sorted(expected)}: the hashes it carries are not those, all of them")
+  split = files == FILE_SETS['split']
+  if (backend.get('layout') == 'split') != split:
+    problems.append(f"the backend's layout is {backend.get('layout')!r} and the model files are {sorted(files)}")
+  server = 'transport' in backend or 'server_verified' in backend or 'requested_sha256' in backend
+  if verification == VERIFIED_LOCALLY:
+    if server or not isinstance(backend.get('backend'), str) or not backend['backend'].startswith('onnxruntime'):
+      problems.append('files hashed by this tool, on a backend that is not the local reference')
+    elif not split and backend.get('sha256') != model['onnx']:
+      problems.append('the backend loaded a file with another hash than the model named')
+  else:
+    if not server or backend.get('server_verified') is not False or split:
+      problems.append('a hash reported by a server, on a backend that is not a server marked as unverified')
+    elif not (backend.get('sha256') == backend.get('requested_sha256') == model['onnx']):
+      problems.append('the hash asked of the server, the hash it reported and the model named are not one hash')
+  return problems
+
+
+def _runner_problems(run: dict) -> list[str]:
+  runner = _part(run, 'runner')
+  revision, started = runner.get('revision'), runner.get('started_utc')
+  problems = []
+  if not (isinstance(revision, str) and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', revision)):
+    problems.append('no revision of the code that made it (runner.revision): outputs from a copy that is no git checkout are not evidence')
+  if not isinstance(runner.get('dirty'), bool):
+    problems.append('no statement of whether the code had local changes (runner.dirty)')
+  if not _sha256(runner.get('package_sha256')) or not isinstance(runner.get('run_id'), str) or not runner['run_id']:
+    problems.append('no identity of the code that made it (runner package_sha256, run_id)')
+  try:
+    when = datetime.fromisoformat(started) if isinstance(started, str) else None
+  except ValueError:
+    when = None
+  if when is None or when.tzinfo is None:
+    problems.append('no time the run started (runner.started_utc)')
+  return problems
 
 
 def provenance(run: dict, label: str = 'the run') -> list[str]:
-  """What is missing from a run's account of itself. Outputs that do not say in full which inputs they answer,
-  which model files, which code made them and whether the run they came from was accepted are not evidence, and
-  a field that is absent is never read as a field that agrees."""
-  problems = []
-  def part(key: str) -> dict:
-    value = run.get(key)
-    return value if isinstance(value, dict) else {}
-  inputs, model, runner, verdict = part('inputs'), part('model'), part('runner'), part('verdict')
-  if not _sha256(inputs.get('sha256')):
-    problems.append('no identity of the inputs (inputs.sha256)')
-  if not _sha256(inputs.get('source_sha256')):
-    problems.append('no identity of the source the inputs came from (inputs.source_sha256)')
-  for key in ('frames_sent', 'source_frames'):
-    if not _count(inputs.get(key)):
-      problems.append(f"no count inputs.{key}")
-  if inputs.get('kind') not in INPUT_KINDS or not isinstance(inputs.get('recorded'), bool):
-    problems.append('the inputs do not say whether they are a recorded pack or synthetic frames')
-  if not model or not all(isinstance(k, str) and _sha256(v) for k, v in model.items()):
-    problems.append('no sha256 for every model file')
-  if run.get('verification') not in VERIFICATIONS:
-    problems.append('no statement of how the model files were verified')
-  described = 'revision' in runner and 'dirty' in runner and isinstance(runner['dirty'], bool | None)
-  if not _sha256(runner.get('package_sha256')) or not runner.get('run_id') or not described:
-    problems.append('no identity of the code that made it (runner revision, dirty, package_sha256, run_id)')
-  if not _count(run.get('frames_requested')):
+  """What is missing from, or does not add up in, a run's account of itself. Outputs that do not say in full which
+  inputs they answer, which model files, which code made them and whether the run they came from was accepted are
+  not evidence, and a field that is absent is never read as a field that agrees."""
+  problems = _inputs_problems(run) + _model_problems(run) + _runner_problems(run)
+  verdict = _part(run, 'verdict')
+  if not _whole(run.get('frames_requested'), 1):
     problems.append('no count of the frames asked for')
   if run.get('mode') not in ('cadence', 'throughput'):
     problems.append('no statement of cadence or throughput')
-  if not isinstance(verdict.get('passed'), bool) or not isinstance(verdict.get('problems'), list):
+  reasons = verdict.get('problems')
+  if not isinstance(verdict.get('passed'), bool) or not isinstance(reasons, list) or not all(isinstance(r, str) and r for r in reasons):
     problems.append('no verdict of the run it came from')
+  elif verdict['passed'] and reasons:
+    problems.append(f"the verdict says the run passed and lists a rejection: {'; '.join(reasons)}")
+  elif not verdict['passed'] and not reasons:
+    problems.append('the verdict says the run was rejected and gives no reason')
   return [f"{label}: {problem}" for problem in problems]
 
 
@@ -107,14 +196,19 @@ def load_outputs(path: str | Path) -> dict:
             'verdict': meta.get('verdict')}
 
 
+def load_pack(path: str | Path) -> Pack:
+  """A pack to compare with, every byte held to its recorded hash."""
+  return Pack(path, verify=True)
+
+
 def coverage(run: dict, label: str = 'the run') -> list[str]:
   """What stops a run's outputs from standing for its inputs: provenance that is incomplete, a run that was itself
-  rejected, frames never recorded, frames with no valid answer."""
+  rejected, frames asked for that were never sent or never answered, frames with no valid answer."""
   problems = provenance(run, label)
   if problems:
     return problems
   if run['verdict']['passed'] is not True:
-    problems.append(f"{label}: the run was rejected when it was made: {'; '.join(map(str, run['verdict']['problems'])) or 'no reason recorded'}")
+    problems.append(f"{label}: the run was rejected when it was made: {'; '.join(run['verdict']['problems'])}")
   outputs, status = np.asarray(run['outputs']), np.asarray(run['status']).astype(str)
   if outputs.ndim != 2 or outputs.shape[1] != run['output_nelem']:
     problems.append(f"{label}: outputs are {outputs.shape}, the layout says {run['output_nelem']} values a frame")
@@ -124,8 +218,13 @@ def coverage(run: dict, label: str = 'the run') -> list[str]:
     return problems
   if len(outputs) == 0:
     problems.append(f"{label}: no frames")
-  if len(outputs) != run['frames_requested'] or len(outputs) != run['inputs']['frames_sent']:
-    problems.append(f"{label}: {len(outputs)} frames recorded of {run['frames_requested']} asked for ({run['inputs']['frames_sent']} sent)")
+  inputs = run['inputs']
+  asked = run['frames_requested']
+  if not (inputs['frames_sent'] == inputs['frames_answered'] == asked) or not (inputs['sent_sha256'] == inputs['answered_sha256'] == inputs['sha256']):
+    problems.append(f"{label}: of {asked} frames asked for, {inputs['frames_sent']} were sent ({inputs['frames_skipped']} skipped, "
+                    + f"{inputs['frames_not_reached']} not reached) and {inputs['frames_answered']} answered: the outputs do not stand for what was asked")
+  if len(outputs) != asked:
+    problems.append(f"{label}: {len(outputs)} frames recorded of {asked} asked for")
   if len(set(np.asarray(run['frame_id']).tolist())) != len(run['frame_id']):
     problems.append(f"{label}: frame ids repeat")
   invalid = {s: int((status == s).sum()) for s in sorted(set(status.tolist())) if s not in ANSWERED}
@@ -143,19 +242,28 @@ def parity(a: dict, b: dict, warmup: int = 0, min_frames: int = MIN_FRAMES) -> d
   Refused, with the reasons, unless both answer the same input identity with the same model files and the same
   layout, cover the same frames in the same order, and answered every one validly.
 
-  A slice passes with a correlation of at least 0.999, or, when it barely moves, a largest error within 10% of its
-  largest value. This follows the rule of JetLink's scripts/verify_parity.py but pools each slice instead of testing
-  every column, so it is a coarser gate than upstream's; `max_abs_error` is reported for anything stricter.
+  `identical` is the only claim of sameness made here: every value the same, bit for bit. Short of that, a slice
+  passes when both of the measures JetLink's scripts/verify_parity.py uses hold for it: a correlation of at least
+  0.999 where the slice moves enough to have one, and a largest error within 10% of its largest value. Upstream
+  takes either; correlation alone is blind to scale (an output ten times too large correlates perfectly), so both
+  are asked here, and the fitted gain of one side on the other is reported. Each slice is pooled over its columns,
+  where upstream tests every column, so this stays a coarse gate: it can show that two backends disagree, and a
+  pass means only that it found no disagreement of that size. `max_abs_error` is reported for anything stricter.
+
+  `warmup` leaves the first frames out of the comparison by position; the count compared is reported.
   """
-  if not isinstance(warmup, int) or warmup < 0 or not isinstance(min_frames, int) or min_frames < 1:
+  if not _whole(warmup) or not _whole(min_frames, 1):
     raise ValueError('warmup must not be negative and min_frames must be at least 1')
   problems = coverage(a, 'a') + coverage(b, 'b')
   result: dict = {'frames_in_a': len(a['frame_id']), 'frames_in_b': len(b['frame_id']), 'warmup_frames_excluded': warmup,
-                  'frames_compared': 0, 'slices': {}, 'identical': False}
+                  'frames_compared': 0, 'slices': {}, 'identical': False,
+                  'claim': 'none: the runs were not compared'}
   if not problems:
-    # provenance() has held both identities to be present and well formed: equal now means the same, not both absent
-    if a['inputs']['sha256'] != b['inputs']['sha256']:
-      problems.append('the two runs answer different inputs')
+    # provenance() has held every identity to be present, well formed and coherent: equal now means the same, not both absent
+    for key, what in (('sha256', 'answer different inputs'), ('source_sha256', 'draw on different sources'),
+                      ('kind', 'are of different kinds of input'), ('recorded', 'disagree on whether the inputs are a recording')):
+      if a['inputs'][key] != b['inputs'][key]:
+        problems.append(f"the two runs {what}")
     if a['model'] != b['model']:
       problems.append(f"the two runs are not the same model files: {a['model']} and {b['model']}")
     if (a['output_nelem'], a['slices'], a['hidden_range']) != (b['output_nelem'], b['slices'], b['hidden_range']):
@@ -179,12 +287,17 @@ def parity(a: dict, b: dict, warmup: int = 0, min_frames: int = MIN_FRAMES) -> d
       u, v = x[:, start:stop].astype(np.float64).ravel(), y[:, start:stop].astype(np.float64).ravel()
       error, scale = float(np.abs(u - v).max()), float(max(np.abs(u).max(), np.abs(v).max()))
       correlation = float(np.corrcoef(u, v)[0, 1]) if u.std() > 1e-9 and v.std() > 1e-9 else None
-      passed = (correlation is not None and correlation >= MIN_CORRELATION) or error <= MAX_RELATIVE_ERROR * scale
-      result['slices'][name] = {'correlation': correlation, 'max_abs_error': error, 'largest_value': scale, 'passed': bool(passed)}
+      gain = float(u @ v / (u @ u)) if float(u @ u) > 0 else None
+      passed = (correlation is None or correlation >= MIN_CORRELATION) and error <= MAX_RELATIVE_ERROR * scale
+      result['slices'][name] = {'correlation': correlation, 'max_abs_error': error, 'largest_value': scale, 'gain_of_b_on_a': gain,
+                                'passed': bool(passed)}
     result['identical'] = bool(np.array_equal(x, y))
     if not result['slices']:
       problems.append('the layout names no output slice to compare')
     problems += [f"slice {name} disagrees" for name, s in result['slices'].items() if not s['passed']]
+  if not problems:
+    result['claim'] = ('identical: every compared value is the same, bit for bit' if result['identical'] else
+                       'no disagreement found by a coarse gate (correlation and largest error, pooled by slice): not a claim that the outputs are the same')
   result['problems'] = problems
   result['passed'] = not problems
   return result
@@ -240,7 +353,31 @@ def _errors(mine: np.ndarray, logged: np.ndarray) -> dict:
   return result
 
 
-LOGGED_NEEDED = ('position', 'velocity', 'acceleration', 'desired_acceleration')
+LOGGED_NEEDED = {'position': 2, 'velocity': 2, 'acceleration': 2, 'desired_acceleration': 1}   # field: dimensions
+REQUIRED_METRICS = ('requested_acceleration', 'plan_position_x', 'plan_velocity_x', 'plan_acceleration_x', 'plan_requested_acceleration')
+
+
+def _pack_problems(pack: Pack) -> list[str]:
+  """What stops a pack's log from being compared with: fields absent or of the wrong shape, action times no plan can be read at."""
+  n, problems = len(pack.frame_id), []
+  for name, dimensions in LOGGED_NEEDED.items():
+    if name not in pack.logged:
+      problems.append(f"the pack has no logged {name}")
+      continue
+    values = np.asarray(pack.logged[name])
+    expected = (n, PLAN_STEPS) if dimensions == 2 else (n,)
+    if values.shape != expected or values.dtype.kind != 'f':
+      problems.append(f"the pack's logged {name} is {values.dtype} {values.shape}, not floats of shape {expected}")
+  packed = np.asarray(pack.packed)
+  start, stop = PACKED_FIELDS['action_t']
+  if packed.ndim != 2 or packed.shape[0] != n or packed.shape[1] < stop:
+    problems.append(f"the pack's packed inputs are {packed.shape}, not {n} rows of at least {stop}")
+  else:
+    times = packed[:, start:stop].astype(np.float64)
+    # an action time is where on the plan the request is read: it has to be a time the plan covers
+    if not (np.isfinite(times).all() and (times > 0).all() and (times <= T_IDXS[-1]).all()):
+      problems.append(f"the pack's action times are not all finite, positive and within the plan's {T_IDXS[-1]:g} s")
+  return problems
 
 
 def versus_logged(run: dict, pack: Pack, warmup: int = 100) -> dict:
@@ -248,27 +385,35 @@ def versus_logged(run: dict, pack: Pack, warmup: int = 100) -> dict:
 
   Only meaningful when the replayed model is the one that drove: then it measures the replay path (recorded video,
   rebuilt inputs, CPU arithmetic), and bounds how much of any difference between models is the path's own.
-  The first `warmup` frames are left out: the replay starts with an empty history, the car did not.
+  The first `warmup` frames, by position, are left out: the replay starts with an empty history, the car did not.
 
-  Refused, with the reasons, unless the run answers exactly this pack and answered every frame of it validly.
-  Each metric says how many values it compared and how many were absent from the log.
+  Refused, with the reasons, unless the run answers exactly this pack and answered every frame of it validly, the
+  log has every field needed in the shape it is written in, and the action times are times on the plan.
+  Each metric says how many values it compared and how many were absent from the log. A required metric with no
+  value to compare makes the whole comparison invalid: nothing compared is not agreement.
   """
-  if not isinstance(warmup, int) or warmup < 0:
+  if not _whole(warmup):
     raise ValueError('warmup must not be negative')
   problems = coverage(run)
   if not _sha256(pack.identity_sha256):
     problems.append('the pack has no identity')
-  if not problems:
-    if run['inputs']['kind'] != 'pack' or run['inputs']['sha256'] != pack.identity_sha256:
-      problems.append('the run does not answer this pack')
-    elif not np.array_equal(run['frame_id'], pack.frame_id):
-      problems.append('the run does not cover every frame of the pack in order')
-  absent_fields = [name for name in LOGGED_NEEDED if name not in pack.logged]
-  if absent_fields:
-    problems.append(f"the pack has no logged {', '.join(absent_fields)}")
-  if 'plan' not in run.get('slices', {}):
-    problems.append('the layout names no plan slice')
   n = len(pack.frame_id)
+  if not problems:
+    inputs = run['inputs']
+    if inputs['kind'] != 'pack' or inputs['source_sha256'] != pack.identity_sha256:
+      problems.append('the run does not answer this pack')
+    elif not (inputs['frames_requested'] == inputs['source_frames'] == n) or not np.array_equal(run['frame_id'], pack.frame_id):
+      problems.append('the run does not cover every frame of the pack in order')
+  pack_problems = _pack_problems(pack)
+  problems += pack_problems
+  absent_fields = [name for name in LOGGED_NEEDED if name not in pack.logged]
+  plan_slice = run.get('slices', {}).get('plan') if isinstance(run.get('slices'), dict) else None
+  if plan_slice is None:
+    problems.append('the layout names no plan slice')
+  elif plan_slice[1] - plan_slice[0] < PLAN_STEPS * PLAN_WIDTH:
+    problems.append(f"the layout's plan slice holds {plan_slice[1] - plan_slice[0]} values, a plan is {PLAN_STEPS * PLAN_WIDTH}")
+  if not pack_problems and not np.isfinite(pack.logged['desired_acceleration'][0]):
+    problems.append('the log has no desired acceleration on the first frame, where the smoothing of the request starts')
   result: dict = {'valid': not problems, 'problems': problems, 'frames_in_pack': n, 'warmup_frames_excluded': min(warmup, n),
                   'frames_compared': 0, 'logged_fields_absent': absent_fields}
   if problems:
@@ -276,7 +421,7 @@ def versus_logged(run: dict, pack: Pack, warmup: int = 100) -> dict:
   if n <= warmup:
     result.update({'valid': False, 'problems': [f"the pack's {n} frames are all inside the warmup of {warmup}"]})
     return result
-  logged, long_t = pack.logged, pack.packed[:, PACKED_FIELDS['action_t'][0] + 1]
+  logged, long_t = pack.logged, pack.packed[:, PACKED_FIELDS['action_t'][0] + 1].astype(np.float64)
   # the acceleration request is smoothed frame to frame, so it is rebuilt over every frame before any is left out
   requested = smooth(requested_acceleration(run, long_t), float(logged['desired_acceleration'][0]))
   keep = slice(warmup, None)
@@ -292,4 +437,8 @@ def versus_logged(run: dict, pack: Pack, warmup: int = 100) -> dict:
   if 'lead_prob' in run['slices'] and 'lead_prob' in logged:
     start, stop = run['slices']['lead_prob']
     result['lead_probability'] = _errors(1 / (1 + np.exp(-run['outputs'][keep][:, start:stop].astype(np.float64))), logged['lead_prob'][keep])
+  empty = [name for name in REQUIRED_METRICS if not result[name]['values_compared']]
+  if empty:
+    result['problems'] = [f"nothing to compare for {name}: every logged value it needs is absent" for name in empty]
+    result['valid'] = False
   return result

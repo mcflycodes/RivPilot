@@ -4,6 +4,11 @@ The loop sends one frame per 50 ms slot, as modeld does, and waits for its reply
 two frames at once, so a reply that outlasts its slot costs the slots it covers: those are recorded as skipped and
 counted as missed deadlines, where a comma would have sent the next frame anyway. Run unpaced (rate 0) when the
 question is what the model outputs for every frame, paced when it is whether the host keeps up.
+
+Nothing a backend returns is taken on trust. Every reply, in a timed run and in the state checks alike, saved or not,
+is held to the layout before it counts as an answer: the model's width, all finite whether or not the backend flagged
+it, and naming the frame that was sent. Only such a reply moves anything on: the reset that was due, the output the
+next one is compared with, the outputs kept.
 """
 import hashlib
 import json
@@ -16,7 +21,7 @@ from dataclasses import asdict
 import numpy as np
 
 from tools.rivpilot.jetlink_bench import timing
-from tools.rivpilot.jetlink_bench.backends import Backend, BackendError, Layout
+from tools.rivpilot.jetlink_bench.backends import Backend, BackendError, Layout, Reply
 
 
 class SyntheticSource:
@@ -24,24 +29,18 @@ class SyntheticSource:
 
   def __init__(self, layout: Layout, n: int, seed: int = 0, first_frame_id: int = 1000):
     self.layout, self.n, self.seed, self.first_frame_id = layout, n, seed, first_frame_id
+    self.warped_shape = tuple(layout.warped_shape)
 
   def __len__(self) -> int:
     return self.n
 
-  def identity(self, n: int | None = None) -> dict:
-    """The identity of the first `n` frames (all of them by default): one hash over every frame id, packed float and
-    camera byte, as a pack's is. The recipe is recorded beside it but is not the identity: a different numpy that
-    drew different numbers from the same seed would be a different input, and the hash would say so.
-    `kind` marks these as made-up frames, which no recording stands behind."""
-    n = self.n if n is None else n
+  def identity(self) -> dict:
+    """What these frames are. `kind` marks them as made-up frames, which no recording stands behind. The recipe is
+    recorded but is not the identity: a different numpy that drew different numbers from the same seed would be a
+    different input, and the hash over the frames themselves (input_identity) would say so."""
     recipe = {'warped_shape': list(self.layout.warped_shape), 'packed_nelem': self.layout.packed_nelem,
               'frames': self.n, 'seed': self.seed, 'first_frame_id': self.first_frame_id}
-    digest = hashlib.sha256(json.dumps({'kind': 'synthetic', 'warped_shape': recipe['warped_shape'], 'packed_nelem': recipe['packed_nelem'],
-                                        'frames': n}, sort_keys=True).encode())
-    for index in range(n):
-      frame_id, warped, packed = self.get(index)
-      digest.update(np.int64(frame_id).tobytes() + np.ascontiguousarray(packed, np.float32).tobytes() + np.ascontiguousarray(warped, np.uint8).tobytes())
-    return {'kind': 'synthetic', 'recorded': False, 'recipe': recipe, 'numpy': np.__version__, 'sha256': digest.hexdigest()}
+    return {'kind': 'synthetic', 'recorded': False, 'recipe': recipe, 'numpy': np.__version__}
 
   def get(self, index: int) -> tuple[int, np.ndarray, np.ndarray]:
     rng = np.random.default_rng([self.seed, index])
@@ -52,18 +51,86 @@ class SyntheticSource:
     return self.first_frame_id + index, warped, packed
 
 
-def input_identity(source, n: int) -> dict:
-  """The identity of exactly the frames a run sends. For a pack: its own when all of it is sent, else one derived
-  from it and the count. For synthetic frames: the hash of the `n` frames themselves."""
+def frame_digests(source, n: int) -> list[bytes]:
+  """One hash for each of the first `n` frames of a source: its id, its packed floats and its camera bytes."""
   if not 0 < n <= len(source):
     raise ValueError(f"{n} frames of a source that has {len(source)}")
-  if isinstance(source, SyntheticSource):
-    whole, sent = source.identity(), source.identity(n)
-    return {**sent, 'source_sha256': whole['sha256'], 'source_frames': len(source), 'frames_sent': n}
+  digests = []
+  for index in range(n):
+    frame_id, warped, packed = source.get(index)
+    digest = hashlib.sha256(np.int64(frame_id).tobytes())
+    digest.update(np.ascontiguousarray(packed, '<f4').tobytes())
+    digest.update(np.ascontiguousarray(warped, np.uint8).tobytes())
+    digests.append(digest.digest())
+  return digests
+
+
+def set_identity(kind: str, warped_shape, digests: list[bytes], indices) -> str | None:
+  """The identity of some frames of a source, in order: one hash over each one's own. None for no frames."""
+  indices = list(indices)
+  if not indices:
+    return None
+  digest = hashlib.sha256(json.dumps({'kind': kind, 'warped_shape': list(warped_shape), 'frames': len(indices)}, sort_keys=True).encode())
+  for index in indices:
+    digest.update(digests[index])
+  return digest.hexdigest()
+
+
+def input_identity(source, n: int, digests: list[bytes] | None = None) -> dict:
+  """What a run is asked to send: the source (a pack by its own identity, synthetic frames by the hash of all of
+  them) and the identity of the first `n` frames of it. What was then sent and answered is another matter, and is
+  added by coverage_identity once the run is over."""
+  if not 0 < n <= len(source):
+    raise ValueError(f"{n} frames of a source that has {len(source)}")
   whole = source.identity()
-  sha256 = whole['sha256'] if n == len(source) else hashlib.sha256(f"{whole['sha256']}:first {n}".encode()).hexdigest()
-  return {**whole, 'kind': 'pack', 'recorded': True, 'source_sha256': whole['sha256'], 'source_frames': len(source), 'frames_sent': n,
-          'sha256': sha256}
+  kind = 'synthetic' if isinstance(source, SyntheticSource) else 'pack'
+  digests = frame_digests(source, n) if digests is None else digests
+  if kind == 'synthetic':
+    every = digests if n == len(source) else frame_digests(source, len(source))
+    source_sha256 = set_identity(kind, source.warped_shape, every, range(len(source)))
+  else:
+    source_sha256 = whole['sha256']
+  return {**whole, 'kind': kind, 'recorded': kind == 'pack', 'source_sha256': source_sha256, 'source_frames': len(source),
+          'frames_requested': n, 'sha256': set_identity(kind, source.warped_shape, digests, range(n))}
+
+
+def coverage_identity(inputs: dict, warped_shape, digests: list[bytes], frames: list[timing.Frame]) -> dict:
+  """Which of the frames asked for were sent, which were answered, and the identity of each set.
+
+  They differ whenever a run is not whole. A paced run on a slow host skips the slots a late reply covers, a link
+  that fails ends the run early, and a frame can be sent and get no valid answer. `sha256` stays the identity of
+  what was asked for; a comparison is only made when all three are the same frames."""
+  kind, n = inputs['kind'], inputs['frames_requested']
+  sent = [f.index for f in frames if f.sent_s is not None]
+  skipped = [f.index for f in frames if f.status == timing.SKIPPED]
+  answered = [f.index for f in frames if f.status in timing.ANSWERED]
+  return {'frames_sent': len(sent), 'sent_sha256': set_identity(kind, warped_shape, digests, sent),
+          'frames_skipped': len(skipped), 'frames_not_reached': n - len(frames),
+          'frames_answered': len(answered), 'answered_sha256': set_identity(kind, warped_shape, digests, answered)}
+
+
+def examine(reply: Reply, frame_id: int, layout: Layout) -> tuple[str | None, str]:
+  """What is wrong with a reply, as a status and a note; (None, '') when it is this model's finite output for the
+  frame that was sent. The backend's own word is not enough: an output it did not flag is still looked at."""
+  if reply.not_finite:
+    return timing.NOT_FINITE, 'the backend reported an output that is not finite'
+  if reply.output is None:
+    return timing.MISSING, ''
+  output = reply.output
+  if not isinstance(output, np.ndarray) or output.dtype != np.float32 or output.shape != (layout.output_nelem,):
+    shape = f"{output.dtype} {output.shape}" if isinstance(output, np.ndarray) else type(output).__name__
+    return timing.MALFORMED, f"the reply is {shape}, the model's output is float32 ({layout.output_nelem},)"
+  if not np.isfinite(output).all():
+    return timing.NOT_FINITE, 'the reply carries a NaN or an inf the backend did not flag'
+  if reply.frame_id is None:
+    return timing.STALE, 'reply names no frame'
+  if reply.frame_id != frame_id:
+    return timing.STALE, f"reply is for frame {reply.frame_id}"
+  return None, ''
+
+
+def _digest(warped: np.ndarray, packed: np.ndarray) -> int:
+  return zlib.crc32(np.ascontiguousarray(packed).tobytes(), zlib.crc32(np.ascontiguousarray(warped).tobytes()))
 
 
 def run(backend: Backend, source, thresholds: timing.Thresholds, n: int | None = None, hold_s: float = 1.0,
@@ -75,15 +142,16 @@ def run(backend: Backend, source, thresholds: timing.Thresholds, n: int | None =
   n = len(source) if n is None else n
   if n > len(source):
     raise ValueError(f"asked for {n} frames, the source has {len(source)}")
-  if not (math.isfinite(thresholds.rate_hz) and thresholds.rate_hz >= 0):
-    raise ValueError(f"a rate of {thresholds.rate_hz} Hz is neither a pace nor none")
+  problem = thresholds.problem(n)
+  if problem:
+    raise ValueError(problem)
   if not (math.isfinite(hold_s) and hold_s > 0):
     raise ValueError(f"a wait of {hold_s} s for a reply is not a wait")
   period = thresholds.period_s
-  reset_due = reset_first   # stays due until a frame is answered: a rejected frame has not reset anything
+  reset_due = reset_first   # stays due until a frame is validly answered: any other frame has reset nothing
   frames: list[timing.Frame] = []
   outputs = np.full((n, backend.layout.output_nelem), np.nan, np.float32) if keep_outputs else None
-  previous: tuple[int, np.ndarray] | None = None   # the last input's digest and the output it got
+  previous: tuple[int, np.ndarray] | None = None   # the last validly answered input's digest and the output it got
   start = clock()
   for index in range(n):
     frame_id, warped, packed = source.get(index)
@@ -95,7 +163,7 @@ def run(backend: Backend, source, thresholds: timing.Thresholds, n: int | None =
       elif now >= slot + period:
         frames.append(timing.Frame(index, frame_id, timing.SKIPPED, slot, note='the loop was still waiting when the slot passed'))
         continue
-    digest = zlib.crc32(np.ascontiguousarray(packed).tobytes(), zlib.crc32(np.ascontiguousarray(warped).tobytes()))
+    digest = _digest(warped, packed)
     sent = clock()
     try:
       reply = backend.infer(frame_id, warped, packed, reset=reset_due, hold_s=hold_s)
@@ -104,34 +172,39 @@ def run(backend: Backend, source, thresholds: timing.Thresholds, n: int | None =
       frames.append(timing.Frame(index, frame_id, status, slot, sent - start, note=f"the run ended here: {e}"))
       break
     done = clock()
-    answered = reply.output is not None or reply.not_finite
-    latency_ms = (done - sent) * 1e3 if answered else None
+    came_back = reply.output is not None or reply.not_finite
+    latency_ms = (done - sent) * 1e3 if came_back else None
     # the deadline runs from the slot: a late send eats into it
-    slot_latency_ms = (done - start - slot) * 1e3 if answered and period else None
-    waited_ms = None if answered else (done - sent) * 1e3
-    repeated = (reply.output is not None and previous is not None and previous[0] != digest
-                and np.array_equal(previous[1], reply.output))
-    status, note = timing.classify(latency_ms, slot_latency_ms, reply.frame_id, frame_id, reply.not_finite, repeated, thresholds)
+    slot_latency_ms = (done - start - slot) * 1e3 if came_back and period else None
+    waited_ms = None if came_back else (done - sent) * 1e3
+    fault, note = examine(reply, frame_id, backend.layout)
+    output = reply.output
+    if fault is None and output is not None:
+      repeated = previous is not None and previous[0] != digest and np.array_equal(previous[1], output)
+      status, note = timing.classify(latency_ms, slot_latency_ms, reply.frame_id, frame_id, False, repeated, thresholds)
+    else:
+      status = fault or timing.MISSING
     if status == timing.MISSING:
       note = f"no reply in the {waited_ms:.0f} ms the bench waited"
     frames.append(timing.Frame(index, frame_id, status, slot, sent - start, latency_ms, reply.server_ms, note, slot_latency_ms, waited_ms))
-    if reply.output is not None:
+    if status in timing.ANSWERED and output is not None:
       reset_due = False
-      previous = (digest, reply.output)
+      previous = (digest, output)
       if outputs is not None:
-        outputs[index] = reply.output
+        outputs[index] = output
   return frames, outputs
 
 
 def verdict(frames: list[timing.Frame], requested: int, thresholds: timing.Thresholds, state: dict | None = None,
             require_hold: bool = False) -> dict:
   """Is this run evidence of anything? It fails closed. A run that is empty or cut short, or in which any frame went
-  without a valid answer (a link failure, a stale reply, no reply, an output that is not finite), is rejected whatever
-  its other numbers say: with few or no frames "no handover" is true of nothing, and one frame with no answer is a
-  hole in the outputs that JetLink's handover rules, which tolerate a few, were never meant to excuse in a test.
+  without a valid answer (a link failure, a stale reply, no reply, an output that is not finite or not the model's),
+  is rejected whatever its other numbers say: with few or no frames "no handover" is true of nothing, and one frame
+  with no answer is a hole in the outputs that JetLink's handover rules, which tolerate a few, were never meant to
+  excuse in a test.
 
   Late replies and the slots a late reply covers are not rejected here: they are what a cadence run measures, and
-  --require-hold judges them by the handover rules."""
+  --require-hold judges them by the handover rules, which are a comma's and apply at a comma's rate only."""
   problems: list[str] = []
   counts = {status: sum(f.status == status for f in frames) for status in timing.STATUSES}
   if requested <= 0 or not frames:
@@ -146,60 +219,96 @@ def verdict(frames: list[timing.Frame], requested: int, thresholds: timing.Thres
     problems.append(f"{counts[timing.MISSING]} frames got no reply in the time the bench waited")
   if counts[timing.NOT_FINITE]:
     problems.append(f"{counts[timing.NOT_FINITE]} frames got an output that is not finite")
+  if counts[timing.MALFORMED]:
+    problems.append(f"{counts[timing.MALFORMED]} frames got a reply that is not the model's output vector")
   if frames and not counts[timing.OK]:
     problems.append('no frame was answered in time')
   if state is not None and not state['passed']:
     problems.append('state check failed: ' + '; '.join(state.get('problems', [])))
-  if not (math.isfinite(thresholds.rate_hz) and thresholds.rate_hz >= 0):
-    problems.append(f"a rate of {thresholds.rate_hz} Hz is neither a pace nor none")
+  rate_problem = thresholds.problem(max(requested, 1))
+  if rate_problem:
+    problems.append(rate_problem)
   elif require_hold:
     if thresholds.rate_hz <= 0:
       problems.append('--require-hold needs a paced run: an unpaced run tests no deadline')
+    elif not thresholds.comma_cadence:
+      problems.append(f"--require-hold needs the comma's own cadence of {thresholds.comma_rate_hz:g} Hz: the handover rules say nothing "
+                      + f"about a run paced at {thresholds.rate_hz:g} Hz")
     elif timing.handovers(frames, thresholds):
       problems.append('a comma would have handed back to the small model')
   return {'passed': not problems, 'problems': problems, 'frames_requested': requested, 'frames_recorded': len(frames)}
 
 
-def _pass(backend: Backend, source, indices: list[int], reset: bool) -> np.ndarray:
-  out = []
-  for position, index in enumerate(indices):
-    frame_id, warped, packed = source.get(index)
-    reply = backend.infer(frame_id, warped, packed, reset=reset and position == 0, hold_s=30.0)
-    if reply.output is None:
-      raise BackendError(f"no output for frame {frame_id} during the state check ({'not finite' if reply.not_finite else 'no reply'})")
-    if reply.frame_id != frame_id:
-      raise BackendError(f"reply for frame {reply.frame_id} to frame {frame_id} during the state check", stale_frame_id=reply.frame_id)
-    out.append(reply.output)
-  return np.array(out)
+class _Passes:
+  """The state check's frames, each reply held to the same rules as a timed run's."""
+
+  def __init__(self, backend: Backend, source):
+    self.backend, self.source = backend, source
+    self.previous: tuple[int, np.ndarray] | None = None
+
+  def run(self, name: str, indices: list[int], reset: bool) -> np.ndarray:
+    out = []
+    for position, index in enumerate(indices):
+      frame_id, warped, packed = self.source.get(index)
+      reply = self.backend.infer(frame_id, warped, packed, reset=reset and position == 0, hold_s=30.0)
+      status, note = examine(reply, frame_id, self.backend.layout)
+      digest, output = _digest(warped, packed), reply.output
+      if status is None and output is not None and self.previous is not None and self.previous[0] != digest and np.array_equal(self.previous[1], output):
+        status, note = timing.STALE, 'output repeats the previous frame'
+      if status is not None or output is None:
+        raise BackendError(f"state check, pass {name}, frame {frame_id}: {status}" + (f" ({note})" if note else ''),
+                           stale_frame_id=reply.frame_id if status == timing.STALE and reply.frame_id not in (None, frame_id) else None)
+      self.previous = (digest, output)
+      out.append(output)
+    return np.array(out)
 
 
 def state_check(backend: Backend, source, n: int = 24, tolerance: float = 0.0, margin: float = 3.0) -> dict:
   """Does the backend keep the model's history between frames, and does a reset clear it?
 
-  Four passes over the same `n` frames:
-    A  reset, then the frames
-    B  reset, then the frames again: must reproduce A within `tolerance` (0 for a CPU, looser for a GPU or NPU)
-    C  the frames again with no reset: its first output must differ from A's, since history was kept
-    D  reset, then only the last frame: must differ from A's last output, since A had history behind it
+  Seven passes over the same `n` frames:
+    A   reset, then the frames
+    B   reset, then the frames again: must reproduce A within `tolerance` (0 for a CPU, looser for a GPU or NPU)
+    C   the frames again with no reset: its first output must differ from A's, since history was kept
+    D   reset, then only the last frame: must differ from A's last output, since A had history behind it, and from
+        C's last output, the one before it, since a reset stands between them
+    E   reset, then only the first frame: must reproduce A's first output, the one known answer to a frame straight
+        after a reset. A reset that did not happen cannot give it
+    D2  reset, then only the last frame again: must reproduce D
+    E2  reset, then only the first frame again: must reproduce A's first output once more
+
+  D alone is not enough: a backend that answers D's frame with whatever it sent last, having reset nothing, gives
+  an output that differs from A's last and so looks like history at work. E has a reference of its own, made at
+  the start of pass A, and D is held to the previous output and to its own repeat.
 
   "Differ" means by more than the backend's own run-to-run noise could explain: more than `margin` times the larger
   of `tolerance` and the difference actually seen between A and B. Without that, a backend that keeps no history
   but answers with a little noise would pass C and D on the noise alone.
+  Every reply is held to the layout, to its frame and to being finite, as in a timed run.
   Unpaced, and run before or after a timed run, never during one.
   """
   n = min(n, len(source))
   if n < 2:
     raise ValueError('the state check needs at least two frames')
-  if tolerance < 0 or margin < 1:
+  if not (math.isfinite(tolerance) and math.isfinite(margin)) or tolerance < 0 or margin < 1:
     raise ValueError('tolerance must not be negative and margin must be at least 1')
   indices = list(range(n))
-  a = _pass(backend, source, indices, reset=True)
-  b = _pass(backend, source, indices, reset=True)
-  c = _pass(backend, source, indices, reset=False)
-  d = _pass(backend, source, indices[-1:], reset=True)
-  noise = float(np.abs(a - b).max())
+  passes = _Passes(backend, source)
+  a = passes.run('A', indices, reset=True)
+  b = passes.run('B', indices, reset=True)
+  c = passes.run('C', indices, reset=False)
+  d = passes.run('D', indices[-1:], reset=True)
+  e = passes.run('E', indices[:1], reset=True)
+  d2 = passes.run('D2', indices[-1:], reset=True)
+  e2 = passes.run('E2', indices[:1], reset=True)
+
+  def gap(x: np.ndarray, y: np.ndarray) -> float:
+    return float(np.abs(x - y).max())
+
+  noise = gap(a, b)
   floor = margin * max(tolerance, noise)
-  carry, history = float(np.abs(a[0] - c[0]).max()), float(np.abs(a[-1] - d[0]).max())
+  carry, history, since_last = gap(a[0], c[0]), gap(a[-1], d[0]), gap(c[-1], d[0])
+  fresh, lone = max(gap(a[0], e[0]), gap(a[0], e2[0])), gap(d[0], d2[0])
   result: dict = {
     'frames': n,
     'tolerance': tolerance,
@@ -209,8 +318,14 @@ def state_check(backend: Backend, source, n: int = 24, tolerance: float = 0.0, m
     'reset_reproduces': noise <= tolerance,
     'state_kept_without_reset': carry > floor,
     'history_feeds_output': history > floor,
+    'reset_changes_the_next_output': since_last > floor,
+    'reset_gives_the_fresh_answer': fresh <= tolerance,
+    'lone_frame_reproduces': lone <= tolerance,
     'carry_max_abs_difference': carry,
     'history_max_abs_difference': history,
+    'since_previous_output_max_abs_difference': since_last,
+    'fresh_answer_max_abs_error': fresh,
+    'lone_frame_max_abs_error': lone,
   }
   problems = []
   if not result['reset_reproduces']:
@@ -219,6 +334,14 @@ def state_check(backend: Backend, source, n: int = 24, tolerance: float = 0.0, m
     problems.append(f"running on without a reset changed the output by {carry:.3g}, not more than {floor:.3g}: no sign that state is kept")
   if not result['history_feeds_output']:
     problems.append(f"history changed the last output by {history:.3g}, not more than {floor:.3g}: no sign that it feeds the output")
+  if not result['reset_changes_the_next_output']:
+    problems.append(f"a frame sent with a reset differs from the output before it by {since_last:.3g}, not more than {floor:.3g}: "
+                    + 'the previous output again, or no reset')
+  if not result['reset_gives_the_fresh_answer']:
+    problems.append(f"the first frame after a later reset is {fresh:.3g} from its answer at the start, more than the tolerance {tolerance:.3g}: "
+                    + 'that reset did not clear the state')
+  if not result['lone_frame_reproduces']:
+    problems.append(f"the same frame after a reset, twice, differs by {lone:.3g}, more than the tolerance {tolerance:.3g}")
   result['problems'] = problems
   result['passed'] = not problems
   return result
@@ -237,6 +360,7 @@ def report(backend: Backend, frames: list[timing.Frame], thresholds: timing.Thre
               'output_nelem': layout.output_nelem},
     'inputs': inputs or {},
     'paced': thresholds.rate_hz > 0,
+    'comma_cadence': thresholds.comma_cadence,
     'verdict': verdict(frames, len(frames) if requested is None else requested, thresholds, state, require_hold),
     'summary': timing.summarize(frames, thresholds, warmup),
     'state_check': state,

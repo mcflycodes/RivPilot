@@ -41,15 +41,25 @@ runs a file the tool has no hash for, and the result carries the hash it measure
 ## Results are private
 
 Reports, output vectors and packs come from private recordings or a private host. The tool will not write one
-inside the checkout, creates every file readable by its owner only (directories it makes are closed to others),
-and never replaces an existing file: a new run needs a new path, so earlier evidence stays as it was. JSON is
+inside the checkout, creates every file readable by its owner only (directories it makes are made closed to
+others, never opened and then closed), and never replaces an existing file: a new run needs a new path, so earlier evidence stays as it was. JSON is
 strict: a number that is not finite is written as `null`.
 
 Each report and outputs file records what made it: the checkout's commit and whether it had local changes, a hash
 of this package's files, a run id and start time, the model files' hashes and how they are known, the identity of
-the inputs (one hash over every frame id, packed float and camera byte sent, for a pack and for synthetic frames
-alike, and which of the two they are), and the verdict on the run. An outputs file is not written without all of
-it.
+the inputs, and the verdict on the run. An outputs file is not written without all of it, nor from a copy of this
+tool that is not a git checkout and so cannot name its revision.
+
+The inputs are identified three times over, because a run does not always send what it was asked to:
+
+- **asked for**: one hash over every frame id, packed float and camera byte of the frames requested, for a pack and
+  for synthetic frames alike, with which of the two they are and the identity of the whole source;
+- **sent**: the same over the frames that actually went out. A paced run on a slow host skips the slots a late
+  reply covers (replies of 116 ms leave more than half the frames unsent), and a link that fails ends a run early;
+- **answered**: the same over the frames that got the model's valid output.
+
+The counts of each, of frames skipped and of frames never reached are beside them. `compare` only uses outputs
+whose three identities are one: every frame asked for was sent and answered.
 
 How the model files are known is one of three things, and a result says which:
 
@@ -60,12 +70,18 @@ How the model files are known is one of three things, and a result says which:
 - **synthetic stand-in**: no real model ran.
 
 Numbers on the command line must be finite and in range: `nan` and `inf` are refused by name, since they slip
-through ordinary range tests.
+through ordinary range tests. A number can pass those and still give nothing usable: a rate of 1e-309 Hz is finite
+and positive, and its frame period is not. What is derived from an argument is checked as well as the argument.
 
 ## Two kinds of run
 
 **Cadence** (`--rate 20`, the default). One frame per 50 ms slot, as modeld sends them, scored by JetLink's rules.
 This is the only kind of run that says whether a host keeps up.
+
+The handover rules are a comma's, and a comma runs its model at one rate: the pinned 20 Hz. A run paced at any
+other rate still has slots and reports replies against them, but it is not asked what a comma would have done: it
+reports no handovers and no verdict on holding the big model, and `--require-hold` is refused for it. Replies of
+15 ms at 100 Hz say nothing about a comma either way.
 
 - The deadline runs from the frame's slot, not from when the bench sent it: a frame sent 20 ms late that takes 30 ms
   has missed the 46 ms a comma waits. Reported apart: send to reply (the host's time), slot to reply (what the
@@ -86,23 +102,41 @@ frames). `--require-hold` is refused on a throughput run.
 
 A run is rejected, with a non-zero exit, when it is empty, ends before the frames asked for (a link failure or a
 reply for the wrong frame ends it), has even one frame with no valid answer (a stale reply, no reply in the time
-the bench waited, an output that is not finite), has no frame answered in time, or fails the state check.
+the bench waited, an output that is not finite, a reply that is not the model's output vector), has no frame
+answered in time, or fails the state check.
 `--require-hold` adds: a comma would have handed back. "No handover" over four frames is not evidence, which is why
 the run's completeness is judged first. This is stricter than JetLink's handover rules, which tolerate a few held
 frames: those rules decide when a comma falls back, not whether a test run is whole. Late replies, and the slots a
 late reply covers, are not rejected by themselves; they are what a cadence run measures.
 
+No reply is an answer on the backend's word. The bench itself holds every reply to the model's layout (a float32
+vector of the model's width), to being finite whether or not the backend flagged it, and to naming the frame that
+was sent, in a timed run whether or not outputs are saved and in the state check. JetLink's client checks a
+reply's frame and size, not its values, so a server that sent a NaN as a good reply would otherwise pass. Only a
+valid answer moves anything on: the reset that was due, the output the next reply is compared with for staleness,
+the outputs kept.
+
 The verdict is written into the report and into the outputs file. Outputs of a rejected run are still saved, for
 diagnosis, and say they were rejected; `compare` will not use them.
 
-`--warmup` leaves the first frames out of the time statistics only, never out of the counts or the verdict, and
-must leave some frames to time.
+`--warmup` counts frames by position: the first N frames of the run are left out of the time statistics, answered
+or not, and never out of the counts, the deadlines, the handovers or the verdict. It must leave some frames to
+time. The report says how many reply times that removed and how many were kept, since a frame with no reply has no
+time to leave out. `compare` has two warmups of its own, also by position: `--parity-warmup` (default 0) for
+parity, and `--warmup` (default 100) for the comparison with the log, where the replay starts with an empty history
+and the car did not.
 
 ### State check
 
-`--state-check N` runs four passes over the same N frames before the timed run: a reset must reproduce the first
+`--state-check N` runs seven passes over the same N frames before the timed run: a reset must reproduce the first
 pass within `--state-tolerance`; a pass without a reset must differ (the backend kept the history); and the last
-frame alone after a reset must differ from the last frame with history behind it. "Differ" means by more than three
+frame alone after a reset must differ from the last frame with history behind it.
+
+That last test alone can be passed by a reset that never happened: a backend that answers the lone frame with
+whatever it sent last gives an output that differs from the first pass's and looks like history at work. So the
+lone frame must also differ from the output just before it, must come out the same when the reset and the frame
+are sent again, and a reset followed by the first frame must give the first pass's first output, the one answer
+known to follow a fresh start. "Differ" means by more than three
 times the larger of the tolerance and the difference actually measured between the two reset passes. Without that
 margin a backend that keeps no state but answers with a little noise would pass on the noise. On a CPU the
 tolerance stays at zero; a GPU or the Neural Engine needs a small one.
@@ -150,6 +184,15 @@ The stand-in serves one model, the synthetic one, under that model's own hash, a
 stand-in. Asked for any other model it refuses; it never answers under a hash it does not compute with, and the
 bench refuses a stand-in that claims one. `--stand-in` asks for the synthetic model. A result made this way is
 marked as a stand-in's throughout and cannot be mistaken for a run of Springbok or any real model.
+
+`--stand-in` is the only way to ask for it. The synthetic model's name and hash are reserved: naming that hash
+with `--allow-unpinned --sha256` is refused, since the result would call a stand-in's answers a server's. The
+bench also holds a server's account of itself together. A server says what it is three times (the backend in its
+hello, the checkpoint and the model hash in its spec); each is read on its own, all three must agree on whether
+this is the stand-in, and they must agree with what was asked. Where a hello states the server's release or link
+protocol, they must be the pinned ones; a hello that states neither is recorded as such, not assumed to match.
+Like the synthetic backend, the stand-in moves its model on only for a frame it answers as itself: a frame it
+drops, flags or answers wrongly changes nothing, the frame's reset included.
 
 ## Standalone bench on a Mac
 
@@ -266,12 +309,37 @@ and compare their plans.
 `compare` only compares what belongs together. An outputs file says which inputs it answers; parity is refused
 unless both files carry their full provenance, come from runs that were accepted, answer the same inputs with the
 same model files and the same output layout, cover the same frames in the same order, and answered every frame
-validly (a late reply counts, a missing, stale, skipped or not-finite one does not). A field that is absent on both
-sides does not count as agreeing. Comparison with the log is refused unless the run answers exactly that pack, all
+validly (a late reply counts, a missing, stale, skipped, malformed or not-finite one does not). A field that is
+absent on both sides does not count as agreeing.
+
+Provenance has to add up, not only be present:
+
+- a model is named by all of its files and no others: one ONNX, or a vision and a policy (GWM V9 needs both), or
+  the synthetic stand-in. A run under a pinned model's name must carry exactly that model's pinned hashes;
+- how the files are known must be what the backend's own record shows: a local runtime that loaded the hashed
+  file, a server marked as unverified whose reported hash is the one asked for, or the stand-in, which is claimed
+  whole or not at all;
+- the code is named by its revision, whether it had local changes, and when the run started;
+- the inputs' counts must agree with each other and with the run, and only a pack is called a recording;
+- a verdict that says a run passed and lists a rejection is no verdict.
+
+Parity makes one claim of sameness: `identical`, every compared value the same bit for bit. Short of that, a slice
+passes only when both measures JetLink's own parity script uses hold for it: a correlation of at least 0.999 where
+the slice moves enough to have one, and a largest error within 10% of its largest value. Upstream accepts either.
+Correlation alone cannot see scale: an output ten times too large correlates perfectly. The fitted gain of one side
+on the other is reported for each slice. This is still a coarse gate, pooled over each slice where upstream tests
+every column: it can show two backends disagree, and a pass means it found no disagreement of that size, which the
+result says in its `claim`. It is not a statement that a Mac computes what the CPU does. Comparison with the log is refused unless the run answers exactly that pack, all
 of it; synthetic frames are never compared with a log. The result says whether the inputs were recorded or
 synthetic and how each side knew its model files. Outputs files and packs written by an earlier revision of this
-tool lack some of this and are refused: make them again, or read them with the revision that wrote them. Each logged metric reports how
-many values it compared and how many were absent from the log (a lead the car's model did not report, for one).
+tool lack some of this and are refused: make them again, or read them with the revision that wrote them.
+
+Each logged metric reports how many values it compared and how many were absent from the log (a lead the car's
+model did not report, for one). Absent values are left out, but nothing compared is not agreement: if a required
+metric (the plan's position, velocity and acceleration, and the requested acceleration) has no value at all to
+compare, the comparison is invalid. So is one against a log whose fields are not the shape they are written in,
+or a pack whose action times are not times on the plan (above zero, at most its ten seconds); `make-pack` refuses
+such an action time too.
 
 GWM V9 is a split vision and policy pair: `--model gwm-v9 --vision ... --policy ...`. JetLink does not serve that
 layout, so it is a reference-only baseline.

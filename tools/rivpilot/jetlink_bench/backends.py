@@ -182,7 +182,9 @@ class SyntheticBackend(Backend):
   """The synthetic model with scripted reply times and faults, on an injected clock: a deterministic stand-in for a host.
 
   `latency_ms(index)` is how long frame `index` takes. `faults` maps a frame index to one of `missing` (no reply),
-  `stale` (the reply names the frame before), `repeat` (the previous output again), `not_finite`, or `error`.
+  `stale` (the reply names the frame before), `repeat` (the previous output again), `not_finite` (flagged as such),
+  `nan` (a NaN in an output sent as good), or `error`. Only a frame that is answered as itself moves the model on:
+  a faulty frame leaves its state, and any reset it carried, as if it had never been sent.
   """
 
   def __init__(self, latency_ms: Callable[[int], float] = lambda index: 30.0, faults: dict[int, str] | None = None,
@@ -210,11 +212,20 @@ class SyntheticBackend(Backend):
       return Reply(None, frame_id, not_finite=True, server_ms=latency)
     if fault == 'repeat' and self.last_output is not None:
       return Reply(self.last_output.copy(), frame_id, server_ms=latency)
+    if fault in ('stale', 'nan'):
+      # an answer that will not count: worked out beside the model, which stays where it was
+      beside = SyntheticModel()
+      beside.state = np.zeros_like(self.model.state) if reset else self.model.state.copy()
+      output = zero_hidden(beside.step(warped, packed), self.layout)
+      if fault == 'nan':
+        output[0] = np.nan
+        return Reply(output, frame_id, server_ms=latency)
+      return Reply(output, frame_id - 1, server_ms=latency)
     if reset:
       self.model.reset()   # only now: a frame that got no valid answer has changed nothing, its reset included
     output = zero_hidden(self.model.step(warped, packed), self.layout)
     self.last_output = output
-    return Reply(output, frame_id - 1 if fault == 'stale' else frame_id, server_ms=latency)
+    return Reply(output, frame_id, server_ms=latency)
 
 
 def zero_hidden(output: np.ndarray, layout: Layout) -> np.ndarray:
@@ -398,6 +409,7 @@ class SplitReferenceBackend(Backend):
 # --- a JetLink server over TCP --------------------------------------------------------------------------------
 
 STAND_IN_BACKEND, STAND_IN_CHECKPOINT = 'loopback', 'synthetic'
+SHA256 = re.compile(r'[0-9a-f]{64}')
 _STALE = re.compile(r'inference response frame (\d+), expected (\d+)')
 
 
@@ -409,12 +421,25 @@ class LinkBackend(Backend):
 
   What a server says cannot be checked from here. The bench asks for a model by hash and the server answers that it
   has it; which weights it then computes with is the server's word. So the result records the hash as asked for and
-  as reported, marked as unverified, and two things are refused outright: a server whose spec names another hash,
-  and this tool's own stand-in (it says so in its hello) answering for anything but the synthetic model.
+  as reported, marked as unverified.
+
+  What can be checked is that the server's account of itself hangs together and is the one the caller expects.
+  The caller says whether it means to talk to this tool's stand-in (`stand_in`). The server says what it is three
+  times: its hello names a backend, its spec names a checkpoint, and its spec names a model hash. The three are read
+  separately and must agree, and must agree with the caller. The synthetic model's hash and the stand-in's names are
+  reserved: a server that uses one of them is the stand-in in every respect or it is refused. Where the hello states
+  the server's release or link protocol, they must be the pinned ones.
   """
 
   def __init__(self, host: str, port: int, sha256: str, nbytes: int, jetlink_dir: str | Path | None, onnx_path: str | Path | None = None,
-               name: str = 'link', build_timeout: float = 900.0, progress: Callable[[str, float, str], None] | None = None):
+               name: str = 'link', build_timeout: float = 900.0, progress: Callable[[str, float, str], None] | None = None,
+               stand_in: bool = False):
+    if not isinstance(sha256, str) or not SHA256.fullmatch(sha256) or isinstance(nbytes, bool) or not isinstance(nbytes, int) or nbytes <= 0:
+      raise BackendError('a model is asked of a server by its sha256 (64 hex digits) and its size in bytes')
+    if (sha256 == SYNTHETIC_SHA256) != stand_in:
+      raise BackendError("the synthetic model's hash is reserved for this tool's stand-in: it is asked for with stand_in, and nothing else is"
+                         if not stand_in else 'the stand-in serves only the synthetic model')
+    pinned = pins.load()['jetlink']
     client_module = import_jetlink(jetlink_dir, 'jetlink.client')
     self.protocol = import_jetlink(jetlink_dir, 'jetlink.protocol')
     _pinned_protocol(self.protocol)
@@ -426,23 +451,47 @@ class LinkBackend(Backend):
       spec = self.client.ensure_engine(sha256, nbytes, onnx_path=onnx_path, progress=progress, build_timeout=build_timeout)
     except (OSError, self.link_error) as e:
       raise BackendError(f"no usable JetLink server at {host}:{port}: {e}") from e
-    stand_in = hello.get('backend') == STAND_IN_BACKEND or spec.checkpoint == STAND_IN_CHECKPOINT or spec.sha256 == SYNTHETIC_SHA256
-    problem = None
-    if spec.sha256 != sha256:
-      problem = f"asked for model {sha256[:16]}, the server's spec names {str(spec.sha256)[:16]}"
-    elif stand_in and sha256 != SYNTHETIC_SHA256:
-      problem = f"the server is this tool's synthetic stand-in and was asked for model {sha256[:16]}: it runs no real model (see --stand-in)"
-    elif not stand_in and sha256 == SYNTHETIC_SHA256:
-      problem = 'the synthetic model was asked of a server that does not say it is the stand-in'
+    problem = self.declaration_problem(hello, spec, sha256, nbytes, stand_in, pinned)
     if problem:
       self.client.close()
       raise BackendError(problem)
     self.layout = layout_from_spec(spec, name)
     # what the server says it is: the only evidence of which backend and device ran, and it is the server's word
     self.info = {'backend': hello.get('backend'), 'device': hello.get('device'), 'runtime_version': hello.get('runtime_version'),
-                 'server_version': hello.get('version'), 'client_version': package.__version__, 'protocol': self.protocol.VERSION,
+                 'server_version': hello.get('version'), 'server_protocol': hello.get('protocol'), 'client_version': package.__version__,
+                 'protocol': self.protocol.VERSION,
+                 'handshake': {'pinned_version': pinned['version'], 'pinned_protocol': pinned['protocol'],
+                               'version_stated': 'version' in hello, 'protocol_stated': 'protocol' in hello,
+                               'note': 'a stated release or protocol was held to the pin; one the hello does not state could not be'},
                  'sha256': spec.sha256, 'requested_sha256': sha256, 'nbytes': spec.nbytes, 'checkpoint': spec.checkpoint,
                  'transport': 'tcp', 'host': host, 'stand_in': stand_in, 'server_verified': False}
+
+  @staticmethod
+  def declaration_problem(hello: Any, spec: Any, sha256: str, nbytes: int, stand_in: bool, pinned: dict) -> str | None:
+    """What is wrong with a server's account of itself, if anything. Each statement is read on its own."""
+    if not isinstance(hello, dict):
+      return 'the hello reply is not an object'
+    backend = hello.get('backend')
+    if backend is not None and (not isinstance(backend, str) or not backend.strip()):
+      return f"the hello names its backend as {backend!r}"
+    if 'version' in hello and hello['version'] != pinned['version']:
+      return f"the server says it is JetLink {hello['version']!r}, the pin is {pinned['version']}"
+    if 'protocol' in hello and hello['protocol'] != pinned['protocol']:
+      return f"the server says it speaks link protocol {hello['protocol']!r}, the pin is {pinned['protocol']}"
+    if spec.sha256 != sha256:
+      return f"asked for model {sha256[:16]}, the server's spec names {str(spec.sha256)[:16]}"
+    if int(spec.nbytes) != nbytes:
+      return f"asked for a model of {nbytes} bytes, the server's spec says {spec.nbytes}"
+    says = {'the hello backend': backend == STAND_IN_BACKEND, 'the spec checkpoint': spec.checkpoint == STAND_IN_CHECKPOINT,
+            'the spec model hash': spec.sha256 == SYNTHETIC_SHA256}
+    if len(set(says.values())) != 1:
+      yes, no = [k for k, v in says.items() if v], [k for k, v in says.items() if not v]
+      return f"the server contradicts itself: {' and '.join(yes)} say it is this tool's synthetic stand-in, {' and '.join(no)} say it is not"
+    if all(says.values()) and not stand_in:
+      return "the server is this tool's synthetic stand-in and was asked as if it were a real one: it runs no real model (see --stand-in)"
+    if stand_in and not all(says.values()):
+      return 'the stand-in was asked for, and the server does not say it is the stand-in'
+    return None
 
   def infer(self, frame_id: int, warped: np.ndarray, packed: np.ndarray, reset: bool, hold_s: float) -> Reply:
     try:

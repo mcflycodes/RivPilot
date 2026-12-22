@@ -17,7 +17,11 @@ Three different clocks are kept apart:
 
 An unpaced run measures throughput: how long each frame takes when the next is sent as soon as the last is answered.
 It has no slots, so no deadline, no late frame and no handover, and says nothing about keeping a 20 Hz cadence.
+
+The handover rules are a comma's, and a comma runs its model at one rate (pins.json `timing.rate_hz`). A run paced at
+any other rate still has slots and a deadline from each, but what a comma would have done is not asked of it.
 """
+import math
 from collections import deque
 from dataclasses import asdict, dataclass
 
@@ -31,8 +35,10 @@ STALE = 'stale'            # a reply for another frame, or the previous output a
 NOT_FINITE = 'not_finite'  # the backend answered that its output had a NaN or an inf
 ERROR = 'error'            # the link failed
 SKIPPED = 'skipped'        # the slot passed before the frame could be sent: the loop was still waiting
+MALFORMED = 'malformed'    # something came back that is not this model's output vector
 
-STATUSES = (OK, LATE, MISSING, STALE, NOT_FINITE, ERROR, SKIPPED)
+STATUSES = (OK, LATE, MISSING, STALE, NOT_FINITE, ERROR, SKIPPED, MALFORMED)
+ANSWERED = (OK, LATE)      # the frame got this model's finite output for the frame that was sent
 PERCENTILES = (50, 90, 95, 99, 99.9)
 
 
@@ -45,14 +51,36 @@ class Thresholds:
   late_allowed: int = 20
   late_window_s: float = 10.0
   lost_s: float = 0.2
+  comma_rate_hz: float = 20.0   # the one rate the handover rules were written for; `rate_hz` is the rate of this run
 
   @classmethod
   def from_pins(cls, pins: dict) -> 'Thresholds':
-    return cls(**{k: v for k, v in pins['timing'].items() if not k.startswith('_')})
+    values = {k: v for k, v in pins['timing'].items() if not k.startswith('_')}
+    return cls(**values, comma_rate_hz=values['rate_hz'])
+
+  def problem(self, frames: int = 1) -> str | None:
+    """Why this rate cannot pace a run of `frames` frames, if it cannot. The rate itself can be a finite positive
+    number and still give a period, or a last slot, that is not: 1e-309 Hz is one frame every infinity seconds."""
+    rate = self.rate_hz
+    if isinstance(rate, bool) or not isinstance(rate, int | float) or not math.isfinite(rate) or rate < 0:
+      return f"a rate of {rate} Hz is neither a pace nor none"
+    if rate > 0:
+      period = 1.0 / rate
+      if not (math.isfinite(period) and period > 0 and math.isfinite(period * max(frames, 1))):
+        return f"a rate of {rate} Hz gives no usable frame period ({period} s)"
+    return None
 
   @property
   def period_s(self) -> float:
+    problem = self.problem()
+    if problem:
+      raise ValueError(problem)
     return 1.0 / self.rate_hz if self.rate_hz > 0 else 0.0
+
+  @property
+  def comma_cadence(self) -> bool:
+    """Is this run paced at the rate a comma runs its model? Only then do the handover rules say anything."""
+    return self.rate_hz > 0 and self.rate_hz == self.comma_rate_hz
 
 
 @dataclass
@@ -79,7 +107,9 @@ def classify(latency_ms: float | None, slot_latency_ms: float | None, answered_f
     return NOT_FINITE, ''
   if latency_ms is None:
     return MISSING, ''
-  if answered_frame_id is not None and answered_frame_id != frame_id:
+  if answered_frame_id is None:
+    return STALE, 'reply names no frame'
+  if answered_frame_id != frame_id:
     return STALE, f'reply is for frame {answered_frame_id}'
   if repeated:
     return STALE, 'output repeats the previous frame'
@@ -131,15 +161,19 @@ def handovers(frames: list[Frame], thresholds: Thresholds) -> list[dict]:
 
 
 def summarize(frames: list[Frame], thresholds: Thresholds, warmup: int = 10) -> dict:
-  """The run's numbers. The first `warmup` frames are left out of the time statistics, not out of the counts."""
+  """The run's numbers. `warmup` is a count of frames, by position: the first `warmup` frames of the run are left out
+  of the time statistics whether or not they were answered, and never out of the counts, the deadlines or the
+  handovers. How many times that removed, and how many are left, is reported: frames with no reply have no time."""
   counts = {status: sum(f.status == status for f in frames) for status in STATUSES}
   timed = [f for f in frames[warmup:] if f.latency_ms is not None]
+  times_in_warmup = sum(f.latency_ms is not None for f in frames[:warmup])
   latency = np.array([f.latency_ms for f in timed], dtype=np.float64)
   from_slot = np.array([f.slot_latency_ms for f in timed if f.slot_latency_ms is not None], dtype=np.float64)
   server = np.array([f.server_ms for f in timed if f.server_ms is not None], dtype=np.float64)
   paced = thresholds.rate_hz > 0
   slips = np.array([(f.sent_s - f.slot_s) * 1e3 for f in frames if f.sent_s is not None], dtype=np.float64) if paced else np.array([])
-  events = handovers(frames, thresholds) if paced else []
+  comma = thresholds.comma_cadence
+  events = handovers(frames, thresholds) if comma else []
   lost = sum(link_lost(f, thresholds) for f in frames)
 
   def stats(values: np.ndarray) -> dict | None:
@@ -156,18 +190,22 @@ def summarize(frames: list[Frame], thresholds: Thresholds, warmup: int = 10) -> 
                  else 'time per frame with no pause between frames; no deadline is tested and nothing here shows a cadence can be kept'),
     'thresholds': asdict(thresholds),
     'frames': len(frames),
-    'warmup_frames_excluded_from_times': min(warmup, len(frames)),
+    'comma_cadence': comma,
+    'handover_rules': ('applied' if comma else f"not applied: they are a comma's at {thresholds.comma_rate_hz:g} Hz, and this run is "
+                       + (f"paced at {thresholds.rate_hz:g} Hz" if paced else 'not paced')),
+    'warmup': {'frames_asked': warmup, 'frames_by_position': min(warmup, len(frames)), 'reply_times_left_out': times_in_warmup,
+               'reply_times_kept': len(timed), 'applies_to': 'the time statistics only: counts, deadlines and handovers use every frame'},
     'counts': counts,
     # deadline numbers exist only for a paced run; a frame the comma could not have published on time, for any reason
     'missed_deadlines': len(frames) - counts[OK] if paced else None,
     'over_budget': int((from_slot > thresholds.budget_ms).sum()) if paced else None,
     'over_late_threshold': int((from_slot > thresholds.late_ms).sum()) if paced else None,
     'timeouts_short_of_lost_link': counts[MISSING] - sum(f.status == MISSING and link_lost(f, thresholds) for f in frames),
-    'lost_link_frames': int(lost) if paced else None,
+    'lost_link_frames': int(lost) if comma else None,
     'latency_ms': stats(latency),              # send to reply
     'slot_to_reply_ms': stats(from_slot),      # what the deadline is held to
     'send_slip_ms': stats(slips),              # how late the bench itself sent
     'server_ms': stats(server),
     'handovers': events,
-    'would_hold_big_model': not events if paced else None,
+    'would_hold_big_model': not events if comma else None,
   }

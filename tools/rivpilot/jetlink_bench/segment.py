@@ -35,6 +35,7 @@ DESIRE_LEN = 8
 DT_MDL = 0.05
 LONG_SMOOTH_SECONDS = 0.3
 T_IDXS = np.array([10.0 * (i / 32) ** 2 for i in range(33)])
+PLAN_HORIZON_S = float(T_IDXS[-1])
 WANTED = ('modelV2', 'extrinsicsCalibration', 'narrowRoadEncodeIdx', 'wideRoadEncodeIdx', 'carState', 'narrowRoadCameraState',
           'deviceState', 'driverMonitoringState', 'lateralDelay', 'carParams')
 
@@ -154,6 +155,10 @@ def make_pack(segment_dirs: str | Path | list[str] | list[Path], out_dir: str | 
   This shows the frames are one unbroken stretch. It does not show which drive that is: the pack takes that from
   where the caller found the directories, and records in its notes which of the checks above it could make.
   """
+  for name, value in (('lateral', lat_action_t), ('longitudinal', long_action_t)):
+    # an action time is where on the plan a request is read: a time the plan does not cover is no action time
+    if value is not None and not (np.isfinite(value) and 0 < value <= PLAN_HORIZON_S):
+      raise ValueError(f"a {name} action time of {value} s is not a time on the plan (above 0, at most {PLAN_HORIZON_S:g} s)")
   camera: Any = importlib.import_module('openpilot.common.transformations.camera')
   model_tf: Any = importlib.import_module('openpilot.common.transformations.model')
   directories = [Path(segment_dirs)] if isinstance(segment_dirs, (str, Path)) else [Path(d) for d in segment_dirs]

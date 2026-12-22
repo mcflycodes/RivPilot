@@ -35,12 +35,19 @@ def outside_checkout(path: str | Path, root: Path = ROOT) -> Path:
 
 
 def make_dir(path: str | Path, exist_ok: bool = False) -> Path:
-  """Make a directory outside the checkout, closed to group and others; parents it has to create are closed too."""
+  """Make a directory outside the checkout, closed to group and others; parents it has to create are closed too.
+  Each is made closed, one at a time: there is no moment at which a directory this makes is open to anyone else."""
   resolved = outside_checkout(path)
-  missing = [p for p in (resolved, *resolved.parents) if not p.exists()]
-  resolved.mkdir(parents=True, exist_ok=exist_ok)
-  for made in missing:
-    os.chmod(made, 0o700)
+  if resolved.exists():
+    if not exist_ok or not resolved.is_dir():
+      raise FileExistsError(f"{resolved} exists: results are never overwritten, choose a new path")
+    return resolved
+  for directory in reversed([p for p in (resolved, *resolved.parents) if not p.exists()]):
+    try:
+      os.mkdir(directory, 0o700)   # the umask can only take bits away from this
+    except FileExistsError:
+      if directory == resolved and not exist_ok:
+        raise
   return resolved
 
 
