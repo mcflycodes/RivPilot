@@ -123,6 +123,8 @@ def coverage_identity(inputs: dict, warped_shape, digests: list[bytes], frames: 
 def examine(reply: Reply, frame_id: int, layout: Layout) -> tuple[str | None, str]:
   """What is wrong with a reply, as a status and a note; (None, '') when it is this model's finite output for the
   frame that was sent. The backend's own word is not enough: an output it did not flag is still looked at."""
+  if reply.fault is not None:
+    return timing.MALFORMED, reply.fault
   if reply.not_finite:
     return timing.NOT_FINITE, 'the backend reported an output that is not finite'
   if reply.output is None:
@@ -185,7 +187,7 @@ def run(backend: Backend, source, thresholds: timing.Thresholds, n: int | None =
       frames.append(timing.Frame(index, frame_id, status, slot, sent - start, note=f"the run ended here: {e}", submission=submission))
       break
     done = clock()
-    came_back = reply.output is not None or reply.not_finite
+    came_back = reply.output is not None or reply.not_finite or reply.fault is not None
     latency_ms = (done - sent) * 1e3 if came_back else None
     # the deadline runs from the slot: a late send eats into it
     slot_latency_ms = (done - start - slot) * 1e3 if came_back and period else None
@@ -210,7 +212,7 @@ def run(backend: Backend, source, thresholds: timing.Thresholds, n: int | None =
 
 
 def verdict(frames: list[timing.Frame], requested: int, thresholds: timing.Thresholds, state: dict | None = None,
-            require_hold: bool = False) -> dict:
+            require_hold: bool = False, warmup: int | None = None) -> dict:
   """Is this run evidence of anything? It fails closed. A run that is empty or cut short, or in which any frame went
   without a valid answer (a link failure, a stale reply, no reply, an output that is not finite or not the model's),
   is rejected whatever its other numbers say: with few or no frames "no handover" is true of nothing, and one frame
@@ -237,6 +239,9 @@ def verdict(frames: list[timing.Frame], requested: int, thresholds: timing.Thres
     problems.append(f"{counts[timing.MALFORMED]} frames got a reply that is not the model's output vector")
   if frames and not counts[timing.OK]:
     problems.append('no frame was answered in time')
+  if warmup is not None and frames and not any(f.latency_ms is not None for f in frames[warmup:]):
+    # the report's times are of the frames after the warmup: with none of them timed it would be a report of nothing
+    problems.append(f"no reply was timed after the warmup of {warmup} frames: the run says nothing about timing")
   if state is not None and not state['passed']:
     problems.append('state check failed: ' + '; '.join(state.get('problems', [])))
   rate_problem = thresholds.problem(max(requested, 1))
@@ -375,7 +380,7 @@ def report(backend: Backend, frames: list[timing.Frame], thresholds: timing.Thre
     'inputs': inputs or {},
     'paced': thresholds.rate_hz > 0,
     'comma_cadence': thresholds.comma_cadence,
-    'verdict': verdict(frames, len(frames) if requested is None else requested, thresholds, state, require_hold),
+    'verdict': verdict(frames, len(frames) if requested is None else requested, thresholds, state, require_hold, warmup),
     'summary': timing.summarize(frames, thresholds, warmup),
     'state_check': state,
     'frames': [asdict(f) for f in frames],

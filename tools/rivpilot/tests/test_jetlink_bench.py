@@ -72,7 +72,10 @@ def inputs_for(n: int, sha256: str = 'e' * 64, kind: str = 'pack', source_frames
 
 
 REFERENCE = {'backend': 'onnxruntime-cpu', 'layout': 'stateful', 'sha256': 'a' * 64}
-SERVER_INFO = {'backend': 'coreml', 'transport': 'tcp', 'stand_in': False, 'server_verified': False, 'sha256': 'a' * 64, 'requested_sha256': 'a' * 64}
+# a server's record as LinkBackend writes it, for a hello that states neither its release nor its protocol
+SERVER_INFO = {'backend': 'coreml', 'transport': 'tcp', 'stand_in': False, 'server_verified': False, 'sha256': 'a' * 64, 'requested_sha256': 'a' * 64,
+               'nbytes': 1000, 'checkpoint': 'unit', 'server_version': None, 'server_protocol': None,
+               'handshake': {'version_stated': False, 'protocol_stated': False}}
 STAND_IN_INFO = {'backend': 'synthetic', 'stand_in': True, 'sha256': SYNTHETIC_SHA256}
 
 
@@ -895,11 +898,11 @@ class TestCompare(Case):
   SLICES = {'plan': (0, 990), 'lead_prob': (990, 993), 'hidden_state': (993, 1000)}
   MODEL = {'onnx': 'a' * 64}
 
-  def run_data(self, outputs: np.ndarray, inputs: str = 'e' * 64, first: int = 500, **changes) -> dict:
+  def run_data(self, outputs: np.ndarray, inputs: str | dict = 'e' * 64, first: int = 500, **changes) -> dict:
     n = len(outputs)
     run = {'outputs': outputs, 'frame_id': np.arange(n) + first, 'status': np.array([timing.OK] * n, dtype='U16'), 'slices': dict(self.SLICES),
            'output_nelem': 1000, 'hidden_range': (993, 1000), 'name': 'unit', 'backend': dict(REFERENCE),
-           'inputs': inputs_for(n, inputs),
+           'inputs': inputs if isinstance(inputs, dict) else inputs_for(n, inputs),
            'model': dict(self.MODEL), 'verification': compare.VERIFIED_LOCALLY, 'runner': dict(RUNNER), 'frames_requested': n,
            'mode': 'throughput', 'verdict': {'passed': True, 'problems': []}}
     run.update(changes)
@@ -1000,7 +1003,7 @@ class TestCompare(Case):
     outputs = np.random.default_rng(2).normal(size=(30, 1000)).astype(np.float32)
     with tempfile.TemporaryDirectory() as directory:
       pack = self.logged_pack(Path(directory), outputs)
-      run = self.run_data(outputs, inputs=pack.identity_sha256)
+      run = self.run_data(outputs, inputs=whole_run_inputs(pack, 30))
       result = compare.versus_logged(run, pack, warmup=5)
       from_action_head = compare.versus_logged({**run, 'slices': {**self.SLICES, 'action': (993, 997)}}, pack, warmup=5)
     self.assertEqual((result['valid'], result['frames_compared'], result['problems']), (True, 25, []))
@@ -1018,8 +1021,8 @@ class TestCompare(Case):
     with tempfile.TemporaryDirectory() as directory:
       one_lead = self.logged_pack(Path(directory) / 'one', outputs, leads_present=1)
       no_lead = self.logged_pack(Path(directory) / 'none', outputs, leads_present=0)
-      result = compare.versus_logged(self.run_data(outputs, inputs=one_lead.identity_sha256), one_lead, warmup=5)
-      nothing = compare.versus_logged(self.run_data(outputs, inputs=no_lead.identity_sha256), no_lead, warmup=5)
+      result = compare.versus_logged(self.run_data(outputs, inputs=whole_run_inputs(one_lead, 30)), one_lead, warmup=5)
+      nothing = compare.versus_logged(self.run_data(outputs, inputs=whole_run_inputs(no_lead, 30)), no_lead, warmup=5)
     lead = result['lead_probability']
     self.assertEqual((lead['values_compared'], lead['values_missing']), (25, 50))
     self.assertLess(lead['max_abs_error'], 1e-6)
@@ -1037,12 +1040,12 @@ class TestCompare(Case):
       self.assertEqual((other['valid'], other['frames_compared']), (False, 0))
       self.assert_in('the run does not answer this pack', other['problems'])
       self.assertNotIn('requested_acceleration', other)
-      gappy = self.run_data(outputs, inputs=pack.identity_sha256)
+      gappy = self.run_data(outputs, inputs=whole_run_inputs(pack, 30))
       gappy['status'][7] = timing.MISSING
       self.assert_in('frames without a valid answer', ' '.join(compare.versus_logged(gappy, pack, warmup=5)['problems']))
-      short = compare.versus_logged(self.run_data(outputs[:20], inputs=pack.identity_sha256, frames_requested=30), pack, warmup=5)
+      short = compare.versus_logged(self.run_data(outputs[:20], inputs=whole_run_inputs(pack, 30), frames_requested=30), pack, warmup=5)
       self.assertFalse(short['valid'])
-      all_warmup = compare.versus_logged(self.run_data(outputs, inputs=pack.identity_sha256), pack, warmup=100)
+      all_warmup = compare.versus_logged(self.run_data(outputs, inputs=whole_run_inputs(pack, 30)), pack, warmup=100)
       self.assert_in('all inside the warmup', all_warmup['problems'][0])
 
   def test_outputs_file_round_trip(self):
@@ -1374,7 +1377,7 @@ class TestProvenance(Case):
       self.assert_in('the run was rejected when it was made: state check failed', ' '.join(result['problems']))
     with tempfile.TemporaryDirectory() as directory:
       pack = self.helper.logged_pack(Path(directory), self.outputs[:30])
-      inputs = inputs_for(30, source_sha256=pack.identity_sha256)
+      inputs = whole_run_inputs(pack, 30)
       against_log = compare.versus_logged(self.run_data(self.outputs[:30], inputs=inputs, verdict=rejected['verdict']), pack, warmup=5)
     self.assertFalse(against_log['valid'])
     self.assert_in('the run was rejected when it was made', ' '.join(against_log['problems']))
@@ -1391,10 +1394,12 @@ class TestProvenance(Case):
   def test_synthetic_frames_are_never_compared_with_a_log(self):
     with tempfile.TemporaryDirectory() as directory:
       pack = self.helper.logged_pack(Path(directory), self.outputs[:30])
-      inputs = inputs_for(30, sha256=pack.identity_sha256, kind='synthetic')
+      true = whole_run_inputs(pack, 30)
+      inputs = {**true, 'kind': 'synthetic', 'recorded': False}
       result = compare.versus_logged(self.run_data(self.outputs[:30], inputs=inputs), pack, warmup=5)
-      recorded = compare.versus_logged(self.run_data(self.outputs[:30], inputs={**inputs, 'kind': 'pack', 'recorded': True}), pack, warmup=5)
-    self.assertEqual((result['valid'], result['problems']), (False, ['the run does not answer this pack']))
+      recorded = compare.versus_logged(self.run_data(self.outputs[:30], inputs=true), pack, warmup=5)
+    # refused whichever check meets it first: a synthetic run's identity is not a pack's, and its kind is not 'pack'
+    self.assertEqual((result['valid'], result['frames_compared'], len(result['problems'])), (False, 0, 1))
     self.assertTrue(recorded['valid'], recorded['problems'])
 
   def test_nothing_is_saved_without_its_provenance(self):

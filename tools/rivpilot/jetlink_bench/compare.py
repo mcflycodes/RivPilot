@@ -8,14 +8,15 @@ unrelated runs happen to share is not parity.
 """
 import json
 import re
+import types
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 
-from tools.rivpilot.jetlink_bench import pins, private, timing
-from tools.rivpilot.jetlink_bench.backends import SYNTHETIC_SHA256, Layout
-from tools.rivpilot.jetlink_bench.pack import PACKED_FIELDS, Pack
+from tools.rivpilot.jetlink_bench import pins, private, runner, timing
+from tools.rivpilot.jetlink_bench.backends import STAND_IN_BACKEND, STAND_IN_CHECKPOINT, SYNTHETIC_SHA256, Layout, LinkBackend
+from tools.rivpilot.jetlink_bench.pack import PACKED_FIELDS, Pack, packed_problems
 
 FORMAT = 5
 PLAN_WIDTH, PLAN_STEPS = 15, 33
@@ -93,6 +94,48 @@ def _inputs_problems(run: dict) -> list[str]:
   return problems
 
 
+def _layout_problems(run: dict) -> list[str]:
+  """Is the layout one that outputs can be read by? A width, and slices that are whole numbers inside it. Checked
+  before any slice is used: a slice that runs past the end reads fewer values than it says, silently."""
+  nelem = run.get('output_nelem')
+  if not _whole(nelem, 1):
+    return ['no width of the output vector (output_nelem)']
+  slices = run.get('slices', run.get('output_slices'))
+  if not isinstance(slices, dict) or not slices:
+    return ['no output slices']
+
+  def inside(span) -> bool:
+    return isinstance(span, (list, tuple)) and len(span) == 2 and _whole(span[0]) and _whole(span[1]) and span[0] < span[1] <= nelem
+
+  problems = [f"output slice {name!r} is {span!r}: not a span inside the {nelem} values of an output" for name, span in slices.items()
+              if not isinstance(name, str) or not inside(span)]
+  hidden = run.get('hidden_range')
+  if hidden is not None and not inside(hidden):
+    problems.append(f"the hidden range is {hidden!r}: not a span inside the {nelem} values of an output")
+  return problems
+
+
+def _server_problems(backend: dict, pinned: dict) -> list[str]:
+  """A saved record of a server, held to what the live handshake is held to (LinkBackend.declaration_problem): the
+  record has to say everything the handshake said, and that has to hang together now as it had to then."""
+  handshake = backend.get('handshake')
+  stated = isinstance(handshake, dict) and isinstance(handshake.get('version_stated'), bool) and isinstance(handshake.get('protocol_stated'), bool)
+  if not (stated and _sha256(backend.get('sha256')) and _sha256(backend.get('requested_sha256')) and _whole(backend.get('nbytes'), 1)
+          and isinstance(backend.get('checkpoint'), str) and isinstance(backend.get('stand_in'), bool)):
+    return ['the record of the server is incomplete: its handshake, the hash asked for and reported, the size, the checkpoint and whether it '
+            + 'is the stand-in']
+  assert isinstance(handshake, dict)
+  hello: dict = {'backend': backend.get('backend')}
+  for key, was_stated in (('version', handshake['version_stated']), ('protocol', handshake['protocol_stated'])):
+    if was_stated:
+      hello[key] = backend.get(f"server_{key}")
+    elif backend.get(f"server_{key}") is not None:
+      return [f"the record says the server did not state its {key}, and gives one"]
+  spec = types.SimpleNamespace(sha256=backend['sha256'], nbytes=backend['nbytes'], checkpoint=backend['checkpoint'])
+  problem = LinkBackend.declaration_problem(hello, spec, backend['requested_sha256'], backend['nbytes'], backend['stand_in'], pinned)
+  return [problem] if problem else []
+
+
 def _model_problems(run: dict, pinned: dict | None = None) -> list[str]:
   """Does the run name every file of its model, say how it knows them, and does its backend bear that out?
 
@@ -111,13 +154,23 @@ def _model_problems(run: dict, pinned: dict | None = None) -> list[str]:
   files = set(model)
   if files not in FILE_SETS.values():
     return [f"the model files named are {sorted(files)}: a model is an onnx, or a vision and a policy, or the synthetic stand-in"]
-  synthetic = SYNTHETIC_SHA256 in model.values() or files == FILE_SETS['stand-in'] or name == 'synthetic' or backend.get('stand_in') is True
+  server = 'transport' in backend or 'server_verified' in backend or 'requested_sha256' in backend or 'handshake' in backend
+  pinned = pinned or pins.load()
+  # every way a record can say it is this tool's stand-in: one of them is all of them, in a saved record as on the wire
+  synthetic = (SYNTHETIC_SHA256 in model.values() or files == FILE_SETS['stand-in'] or name == 'synthetic' or backend.get('stand_in') is True
+               or backend.get('backend') in (STAND_IN_BACKEND, 'synthetic') or backend.get('checkpoint') == STAND_IN_CHECKPOINT
+               or SYNTHETIC_SHA256 in (backend.get('sha256'), backend.get('requested_sha256')))
   if verification == STAND_IN or synthetic:
-    if not (verification == STAND_IN and model == {'synthetic': SYNTHETIC_SHA256} and backend.get('stand_in') is True and name == 'synthetic'):
+    if not (verification == STAND_IN and model == {'synthetic': SYNTHETIC_SHA256} and backend.get('stand_in') is True and name == 'synthetic'
+            and backend.get('sha256') == SYNTHETIC_SHA256):
       problems.append("the synthetic stand-in is claimed in part: its name, its verification, its one model hash and its backend's own word go "
                       + 'together or not at all')
+    elif server:
+      problems += _server_problems(backend, pinned['jetlink'])
+    elif backend.get('backend') != 'synthetic':
+      problems.append(f"the stand-in ran in this process or behind the loopback server, and the backend calls itself {backend.get('backend')!r}")
     return problems
-  models = (pinned or pins.load())['models']
+  models = pinned['models']
   if name in models:
     expected = {part: f['sha256'] for part, f in models[name]['files'].items()}
     if model != expected:
@@ -129,7 +182,6 @@ def _model_problems(run: dict, pinned: dict | None = None) -> list[str]:
   split = files == FILE_SETS['split']
   if (backend.get('layout') == 'split') != split:
     problems.append(f"the backend's layout is {backend.get('layout')!r} and the model files are {sorted(files)}")
-  server = 'transport' in backend or 'server_verified' in backend or 'requested_sha256' in backend
   if verification == VERIFIED_LOCALLY:
     if server or not isinstance(backend.get('backend'), str) or not backend['backend'].startswith('onnxruntime'):
       problems.append('files hashed by this tool, on a backend that is not the local reference')
@@ -140,6 +192,8 @@ def _model_problems(run: dict, pinned: dict | None = None) -> list[str]:
       problems.append('a hash reported by a server, on a backend that is not a server marked as unverified')
     elif not (backend.get('sha256') == backend.get('requested_sha256') == model['onnx']):
       problems.append('the hash asked of the server, the hash it reported and the model named are not one hash')
+    else:
+      problems += _server_problems(backend, pinned['jetlink'])
   return problems
 
 
@@ -166,7 +220,7 @@ def provenance(run: dict, label: str = 'the run') -> list[str]:
   """What is missing from, or does not add up in, a run's account of itself. Outputs that do not say in full which
   inputs they answer, which model files, which code made them and whether the run they came from was accepted are
   not evidence, and a field that is absent is never read as a field that agrees."""
-  problems = _inputs_problems(run) + _model_problems(run) + _runner_problems(run)
+  problems = _inputs_problems(run) + _model_problems(run) + _runner_problems(run) + _layout_problems(run)
   verdict = _part(run, 'verdict')
   if not _whole(run.get('frames_requested'), 1):
     problems.append('no count of the frames asked for')
@@ -206,12 +260,30 @@ def load_outputs(path: str | Path) -> dict:
     if meta.get('format') != FORMAT:
       why = 'Earlier files lack the verdict of their run or their full provenance: make the run again, or read them with the revision that wrote them'
       raise ValueError(f"{path}: outputs format {meta.get('format', 1)}, this tool reads {FORMAT}. {why}")
+    wrong = _array_problems(data['outputs'], data['frame_id'], data['status'])
+    if wrong:
+      raise ValueError(f"{path}: not an outputs file this tool wrote: {'; '.join(wrong)}")
     return {'outputs': data['outputs'], 'frame_id': data['frame_id'], 'status': data['status'].astype(str),
             'slices': {k: tuple(v) for k, v in meta['output_slices'].items()}, 'output_nelem': meta['output_nelem'],
             'hidden_range': tuple(meta['hidden_range']) if meta['hidden_range'] else None, 'name': meta['name'],
             'backend': meta['backend'], 'inputs': meta.get('inputs'), 'model': meta.get('model'), 'verification': meta.get('verification'),
             'runner': meta.get('runner'), 'frames_requested': meta.get('frames_requested'), 'mode': meta.get('mode'),
             'verdict': meta.get('verdict')}
+
+
+def _array_problems(outputs, frame_id, status) -> list[str]:
+  """Are these the arrays this tool writes: float32 outputs, a row a frame, with int64 ids and a status each?
+  Outputs of any other type are not compared as if they were: two float64 values a hair apart are different
+  numbers and the same float32, and a comparison of bytes after a cast would call them identical."""
+  outputs, frame_id, status = np.asarray(outputs), np.asarray(frame_id), np.asarray(status)
+  problems = []
+  if outputs.dtype != np.float32 or outputs.ndim != 2:
+    problems.append(f"outputs are {outputs.dtype} with {outputs.ndim} dimensions, not float32 with a row for each frame")
+  if frame_id.dtype != np.int64 or frame_id.ndim != 1:
+    problems.append(f"frame ids are {frame_id.dtype} with {frame_id.ndim} dimensions, not int64, one for each frame")
+  if status.dtype.kind != 'U' or status.ndim != 1:
+    problems.append(f"statuses are {status.dtype} with {status.ndim} dimensions, not one word for each frame")
+  return problems
 
 
 def load_pack(path: str | Path) -> Pack:
@@ -227,7 +299,10 @@ def coverage(run: dict, label: str = 'the run') -> list[str]:
     return problems
   if run['verdict']['passed'] is not True:
     problems.append(f"{label}: the run was rejected when it was made: {'; '.join(run['verdict']['problems'])}")
-  outputs, status = np.asarray(run['outputs']), np.asarray(run['status']).astype(str)
+  wrong = _array_problems(run['outputs'], run['frame_id'], run['status'])
+  if wrong:
+    return problems + [f"{label}: {problem}" for problem in wrong]
+  outputs, status = np.asarray(run['outputs']), np.asarray(run['status'])
   if outputs.ndim != 2 or outputs.shape[1] != run['output_nelem']:
     problems.append(f"{label}: outputs are {outputs.shape}, the layout says {run['output_nelem']} values a frame")
     return problems
@@ -386,7 +461,10 @@ REQUIRED_METRICS = ('requested_acceleration', 'plan_position_x', 'plan_velocity_
 
 def _pack_problems(pack: Pack) -> list[str]:
   """What stops a pack's log from being compared with: fields absent or of the wrong shape, action times no plan can be read at."""
-  n, problems = len(pack.frame_id), []
+  n = len(pack.frame_id)
+  problems = packed_problems(pack.frame_id, pack.packed, n)
+  if problems:
+    return problems   # nothing below reads packed inputs that are not what a pack's are
   for name, dimensions in LOGGED_NEEDED.items():
     if name not in pack.logged:
       problems.append(f"the pack has no logged {name}")
@@ -425,13 +503,22 @@ def versus_logged(run: dict, pack: Pack, warmup: int = 100) -> dict:
   if not _sha256(pack.identity_sha256):
     problems.append('the pack has no identity')
   n = len(pack.frame_id)
-  if not problems:
-    inputs = run['inputs']
-    if inputs['kind'] != 'pack' or inputs['source_sha256'] != pack.identity_sha256:
-      problems.append('the run does not answer this pack')
-    elif not (inputs['frames_requested'] == inputs['source_frames'] == n) or not np.array_equal(run['frame_id'], pack.frame_id):
-      problems.append('the run does not cover every frame of the pack in order')
   pack_problems = _pack_problems(pack)
+  if not problems and not pack_problems:
+    inputs = run['inputs']
+    asked = inputs['frames_requested']
+    if inputs['kind'] != 'pack' or inputs['source_sha256'] != pack.identity_sha256 or inputs['source_frames'] != n or asked > n:
+      problems.append('the run does not answer this pack')
+    # The pack's hash names the source. What the run says it was asked for is another hash, over the frames chosen,
+    # and coverage() has only held the run's hashes to each other. It is made again here from the pack itself: the
+    # first frames of it, as many as the run asked for, are the only frames a run of this pack can have been sent.
+    elif inputs['sha256'] != runner.set_identity('pack', pack.warped_shape, runner.frame_digests(pack, asked), range(asked)):
+      problems.append(f"the run does not answer this pack: the identity it gives for the {asked} frames it was asked for is not that of the "
+                      + f"pack's first {asked}")
+    elif asked != n:
+      problems.append(f"the run answers the first {asked} of the pack's {n} frames: comparison with the log needs all of them")
+    elif not np.array_equal(run['frame_id'], pack.frame_id):
+      problems.append('the run does not cover every frame of the pack in order')
   problems += pack_problems
   absent_fields = [name for name in LOGGED_NEEDED if name not in pack.logged]
   plan_slice = run.get('slices', {}).get('plan') if isinstance(run.get('slices'), dict) else None

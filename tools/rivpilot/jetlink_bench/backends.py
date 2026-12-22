@@ -65,6 +65,7 @@ class Reply:
   frame_id: int | None = None      # the frame the backend says it answered
   not_finite: bool = False
   server_ms: float | None = None
+  fault: str | None = None         # the backend's own word that what it computed is not this model's output, and why
 
 
 class Backend:
@@ -353,8 +354,10 @@ class ReferenceBackend(Backend):
     if not good:
       if before is not None:
         _restore(self.queues, before)
-      # handed back as it came, for the runner to call malformed; nothing of it was kept
-      return Reply(None, frame_id, not_finite=True, server_ms=server_ms) if whole else Reply(output, frame_id, server_ms=server_ms)
+      if whole:
+        return Reply(None, frame_id, not_finite=True, server_ms=server_ms)
+      # said outright, not left for the width of what is handed back to give away; nothing of it was kept
+      return Reply(None, frame_id, server_ms=server_ms, fault=f"the graph answered {output.size} values, the model's output is {self.layout.output_nelem}")
     if self.queues is None:
       self.state = fed_back
     return Reply(zero_hidden(output, self.layout), frame_id, server_ms=server_ms)
@@ -407,7 +410,9 @@ class SplitReferenceBackend(Backend):
     frames = img_q[:, ::FRAME_SKIP].reshape(2, 1, -1, *img_q.shape[3:])
     vision = np.asarray(self.vision.run(None, _feed(self.vision, {'img': frames[0], 'big_img': frames[1]}))[0], np.float32).reshape(-1)
     if vision.size != self.n_vision:
-      return Reply(vision, frame_id, server_ms=(time.perf_counter() - t0) * 1e3)   # not this model's: nothing is kept
+      # said outright: a vision output as wide as the whole pair's would otherwise pass for the pair's. Nothing is kept
+      return Reply(None, frame_id, server_ms=(time.perf_counter() - t0) * 1e3,
+                   fault=f"the vision graph answered {vision.size} values, its output is {self.n_vision}")
     start, stop = self.hidden
     feat_q = np.concatenate([old_feat_q[1:], vision[start:stop][None]])
     values = {'desire_pulse': desire_q.reshape(self.steps, FRAME_SKIP, -1).max(axis=1), 'traffic_convention': traffic_convention,
@@ -418,7 +423,7 @@ class SplitReferenceBackend(Backend):
     output = np.concatenate([vision, policy])
     server_ms = (time.perf_counter() - t0) * 1e3
     if policy.size != self.n_policy:
-      return Reply(output, frame_id, server_ms=server_ms)   # not this model's: nothing is kept
+      return Reply(None, frame_id, server_ms=server_ms, fault=f"the policy graph answered {policy.size} values, its output is {self.n_policy}")
     # the three queues are this layout's whole state: built beside the old ones above, they replace them together,
     # and only when the frame's output (which carries the features that joined the queue) is all finite
     if not (np.isfinite(output).all() and np.isfinite(feat_q).all() and np.isfinite(desire_q).all()):

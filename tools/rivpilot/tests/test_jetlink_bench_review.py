@@ -521,7 +521,7 @@ class TestTheLogComparedWith(Case):
   def against(self, pack=None, **changes) -> dict:
     pack = pack or self.pack
     run = self.helper.run_data(self.outputs)
-    run['inputs'] = inputs_for(30, source_sha256=self.pack.identity_sha256)
+    run['inputs'] = whole_run_inputs(pack, 30)
     run.update(changes)
     with np.errstate(all='raise'):   # a comparison that divides by zero or averages nothing is a bug, not a result
       return compare.versus_logged(run, pack, warmup=5)
@@ -543,7 +543,7 @@ class TestTheLogComparedWith(Case):
     for name, metric in (('position', 'plan_position_x'), ('velocity', 'plan_velocity_x'), ('acceleration', 'plan_acceleration_x')):
       pack = self.helper.logged_pack(Path(self.directory.name) / name, self.outputs)
       pack.logged[name][:] = np.nan
-      result = self.against(pack, inputs=inputs_for(30, source_sha256=pack.identity_sha256))
+      result = self.against(pack)
       self.assertFalse(result['valid'], name)
       self.assert_in(f"nothing to compare for {metric}: every logged value it needs is absent", result['problems'])
     # some values absent is counted, as before, and is not a refusal
@@ -578,12 +578,14 @@ class TestTheLogComparedWith(Case):
         result = self.against()
         self.pack.packed = kept
         self.assertFalse(result['valid'], (column, value))
-        self.assert_in("action times are not all finite, positive and within the plan's 10 s", ' '.join(result['problems']))
+        # a value that is no number at all is refused as a packed input, before it is read as a time
+        said = "action times are not all finite, positive and within the plan's 10 s" if np.isfinite(value) else 'packed inputs carry a NaN or an inf'
+        self.assert_in(said, ' '.join(result['problems']))
     self.pack.packed[:, 11] = 10.0   # the plan's last instant is still on the plan
     self.assertNotIn('action times', ' '.join(self.against()['problems']))
     kept = self.pack.packed
     self.pack.packed = kept[:, :11]
-    self.assert_in('packed inputs are (30, 11), not 30 rows of at least 12', ' '.join(self.against()['problems']))
+    self.assert_in('packed inputs are float32 (30, 11), not float32 (30, 12)', ' '.join(self.against()['problems']))
 
   def test_a_plan_slice_too_short_to_hold_a_plan_is_refused(self):
     result = self.against(slices={'plan': (0, 400), 'hidden_state': (993, 1000)})

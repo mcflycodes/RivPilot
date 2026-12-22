@@ -142,6 +142,8 @@ frames are numbered from 1 at each join.
 - After a handover everything starts again, as for the model that rejoins: frame 1, nothing to hold, three
   settling frames, the proving frames.
 
+A run in which no reply was timed after the warmup is rejected: its report would give no times at all.
+
 `--warmup` changes none of this: it leaves frames out of the time distributions, never out of the handover rules,
 so a held frame in the first second fails `--require-hold` whatever the warmup.
 
@@ -373,7 +375,14 @@ Provenance has to add up, not only be present:
   differently are not compared;
 - how the files are known must be what the backend's own record shows: a local runtime that loaded the hashed
   file, a server marked as unverified whose reported hash is the one asked for, or the stand-in, which is claimed
-  whole or not at all;
+  whole or not at all. A saved record of a server is held to what the live handshake was held to: it has to carry
+  the whole of what the server said (its backend, the hash and size, the checkpoint, whether it stated its release
+  and protocol), and that has to hang together. The stand-in's backend name, its checkpoint and its hash are
+  reserved in a saved record as on the wire: one of them is all of them;
+- the arrays are the ones this tool writes: float32 outputs with a row a frame, int64 frame ids, a status each.
+  Outputs of any other type are refused before anything is measured, since the test of identity is on float32
+  bytes and two float64 values a hair apart are the same float32;
+- the layout's slices are whole-number spans inside the output;
 - the code is named by its revision, whether it had local changes, and when the run started;
 - the inputs' counts must agree with each other and with the run, and only a pack is called a recording;
 - a verdict that says a run passed and lists a rejection is no verdict.
@@ -385,8 +394,13 @@ the slice moves enough to have one, and a largest error within 10% of its larges
 Correlation alone cannot see scale: an output ten times too large correlates perfectly. The fitted gain of one side
 on the other is reported for each slice. This is still a coarse gate, pooled over each slice where upstream tests
 every column: it can show two backends disagree, and a pass means it found no disagreement of that size, which the
-result says in its `claim`. It is not a statement that a Mac computes what the CPU does. Comparison with the log is refused unless the run answers exactly that pack, all
-of it; synthetic frames are never compared with a log. The result says whether the inputs were recorded or
+result says in its `claim`. It is not a statement that a Mac computes what the CPU does.
+
+Comparison with the log is refused unless the run answers exactly that pack, all of it; synthetic frames are never
+compared with a log. The pack is read and its files hashed, and the identity the run gives for the frames it was
+asked for is made again from the pack's own frames: the pack's name in the run's record is not enough. A run of
+the first frames of a pack is known for what it is, and is still not compared, since the comparison needs every
+frame. A pack's packed inputs must be finite float32, twelve a frame, or the pack cannot be opened. The result says whether the inputs were recorded or
 synthetic and how each side knew its model files. Outputs files and packs written by an earlier revision of this
 tool lack some of this and are refused: make them again, or read them with the revision that wrote them.
 

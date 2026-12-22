@@ -76,6 +76,21 @@ def identity_sha256(frame_id: np.ndarray, packed: np.ndarray, warped_shape: tupl
   return digest.hexdigest()
 
 
+def packed_problems(frame_id, packed, n: int) -> list[str]:
+  """What stops a pack's ids and packed floats from being used as a model's inputs: anything but one int64 id and one
+  row of finite float32, as wide as the packed fields, for each frame. Checked before anything reads them: a NaN
+  would enter a model's history, and floats of another width would be read as other fields."""
+  problems = []
+  ids, values, width = np.asarray(frame_id), np.asarray(packed), max(stop for _start, stop in PACKED_FIELDS.values())
+  if ids.dtype != np.int64 or ids.shape != (n,):
+    problems.append(f"the pack's frame ids are {ids.dtype} {ids.shape}, not int64 ({n},)")
+  if values.dtype != np.float32 or values.shape != (n, width):
+    problems.append(f"the pack's packed inputs are {values.dtype} {values.shape}, not float32 ({n}, {width})")
+  elif not np.isfinite(values).all():
+    problems.append("the pack's packed inputs carry a NaN or an inf")
+  return problems
+
+
 class PackWriter:
   def __init__(self, directory: str | Path, warped_shape: tuple[int, ...], label: str = ''):
     self.directory = private.make_dir(directory)
@@ -151,6 +166,9 @@ class Pack:
       raise ValueError(f"{self.directory}: pack.npz rows {rows} do not all number {self.n}")
     if len(set(self.frame_id.tolist())) != self.n:
       raise ValueError(f"{self.directory}: frame ids repeat")
+    unusable = packed_problems(self.frame_id, self.packed, self.n)
+    if unusable:
+      raise ValueError(f"{self.directory}: {'; '.join(unusable)}")
     self.identity_sha256 = identity_sha256(self.frame_id, self.packed, self.warped_shape, self.meta['frames_sha256'])
     if 'identity_sha256' not in self.meta or 'arrays_sha256' not in self.meta:
       raise ValueError(f"{self.directory}: the pack does not record its identity; it was made by an earlier revision and must be made again")

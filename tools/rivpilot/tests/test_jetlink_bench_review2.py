@@ -5,20 +5,23 @@ as the float32 that is stored). The helpers are test_jetlink_bench's."""
 import argparse
 import contextlib
 import io
+import json
 import re
 import tempfile
 import unittest
 from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
 import numpy as np
 
 from tools.rivpilot.jetlink_bench import backends, cli, compare, pins, runner, segment, timing
+from tools.rivpilot.jetlink_bench import pack as pack_module
 from tools.rivpilot.jetlink_bench.backends import SYNTHETIC_LAYOUT, SYNTHETIC_NBYTES, SYNTHETIC_SHA256, Backend, BackendError, SyntheticBackend
 from tools.rivpilot.tests import test_jetlink_bench as base
-from tools.rivpilot.tests.test_jetlink_bench import JETLINK_DIR, REFERENCE, STAND_IN_INFO, THRESHOLDS, Case, inputs_for, paced, strict_json
+from tools.rivpilot.tests.test_jetlink_bench import JETLINK_DIR, REFERENCE, SERVER_INFO, STAND_IN_INFO, THRESHOLDS
+from tools.rivpilot.tests.test_jetlink_bench import Case, inputs_for, paced, strict_json, whole_run_inputs
 
 UNPACED = timing.Thresholds(rate_hz=0.0)
 
@@ -592,7 +595,7 @@ class TestTheOptionalLead(Case):
 
   def against(self, **changes: Any) -> dict:
     run = self.helper.run_data(self.outputs)
-    run['inputs'] = inputs_for(30, source_sha256=self.pack.identity_sha256)
+    run['inputs'] = whole_run_inputs(self.pack, 30)
     run.update(changes)
     with np.errstate(all='raise'):
       return compare.versus_logged(run, self.pack, warmup=5)
@@ -685,3 +688,301 @@ class TestLoopbackSends(Case):
     frames, inputs = self.run_with(lambda link: None)
     self.assertEqual({f.submission for f in frames}, {timing.CONFIRMED})
     self.assertTrue(inputs['sha256'] == inputs['attempted_sha256'] == inputs['sent_sha256'] == inputs['answered_sha256'])
+
+class TestSavedOutputsAreFloat32(Case):
+  """The comparison of bytes is of float32. Outputs of another type were cast first, and two that differ only past
+  float32's precision came out identical with unequal values."""
+
+  def setUp(self):
+    self.helper = base.TestCompare()
+    self.helper.setUp()
+
+  def test_float64_outputs_a_hair_apart_are_not_called_identical(self):
+    a = self.helper.outputs.astype(np.float64)
+    b = a.copy()
+    b[3, 5] = np.nextafter(b[3, 5], np.inf)
+    self.assertTrue(a[3, 5] != b[3, 5] and np.float32(a[3, 5]) == np.float32(b[3, 5]))
+    for one, other in ((a, b), (a, a), (self.helper.outputs, a)):
+      result = compare.parity(self.helper.run_data(one), self.helper.run_data(other))
+      self.assertEqual((result['passed'], result['frames_compared'], result['claim']), (False, 0, 'none: the runs were not compared'))
+      self.assert_in('outputs are float64 with 2 dimensions, not float32', ' '.join(result['problems']))
+
+  def test_arrays_of_any_other_type_or_shape_are_refused_before_anything_is_measured(self):
+    good = self.helper.run_data(self.helper.outputs)
+    for key, value, said in (('outputs', self.helper.outputs.astype(np.int32), 'outputs are int32'),
+                             ('outputs', self.helper.outputs.astype(np.float16), 'outputs are float16'),
+                             ('outputs', self.helper.outputs[:, :, None], 'outputs are float32 with 3 dimensions'),
+                             ('outputs', self.helper.outputs.astype(object), 'outputs are object'),
+                             ('frame_id', good['frame_id'].astype(np.float64), 'frame ids are float64'),
+                             ('frame_id', good['frame_id'].astype(np.int32), 'frame ids are int32'),
+                             ('status', np.zeros(40, np.int64), 'statuses are int64')):
+      result = compare.parity(good, {**good, key: value})
+      self.assertEqual((result['passed'], result['frames_compared'], result['slices']), (False, 0, {}), said)
+      self.assert_in(said, ' '.join(result['problems']))
+
+  def test_a_file_whose_outputs_are_not_float32_is_refused_on_load(self):
+    run = self.helper.run_data(self.helper.outputs)
+    layout = backends.Layout('unit', (2, 6, 8, 16), 12, 1000, (993, 1000), dict(self.helper.SLICES))
+    with tempfile.TemporaryDirectory() as directory:
+      path = compare.save_outputs(Path(directory) / 'o.npz', run['outputs'], list(run['frame_id']), list(run['status']), layout, run['backend'],
+                                  run['inputs'], run['model'], run['runner'], 40, 'throughput', run['verdict'], run['verification'])
+      self.assertEqual(compare.load_outputs(path)['outputs'].dtype, np.float32)
+      with np.load(path) as saved:
+        parts = {key: saved[key] for key in saved.files}
+      for value, said in ((parts['outputs'].astype(np.float64), 'outputs are float64'), (parts['outputs'].astype(np.int32), 'outputs are int32')):
+        np.savez(Path(directory) / 'edited.npz', **{**parts, 'outputs': value})
+        with self.assertRaisesRegex(ValueError, f"not an outputs file this tool wrote: {said}"):
+          compare.load_outputs(Path(directory) / 'edited.npz')
+
+
+class TestASavedServerRecordIsHeldToTheHandshake(Case):
+  """What a server said of itself is checked when the link is made. A saved record of it was taken at its word."""
+
+  def setUp(self):
+    self.helper = base.TestCompare()
+    self.helper.setUp()
+
+  def run_with(self, backend: dict, **changes: Any) -> dict:
+    run = self.helper.run_data(self.helper.outputs, backend=backend, verification=compare.REPORTED_BY_SERVER)
+    run.update(changes)
+    return run
+
+  def refused(self, said: str, backend: dict, **changes: Any) -> None:
+    run = self.run_with(backend, **changes)
+    result = compare.parity(run, dict(run))
+    self.assertEqual((result['passed'], result['frames_compared']), (False, 0), said)
+    self.assert_in(said, ' '.join(result['problems']))
+
+  def test_a_whole_record_of_a_real_server_compares(self):
+    result = compare.parity(self.run_with(dict(SERVER_INFO)), self.run_with(dict(SERVER_INFO)))
+    self.assertTrue(result['passed'], result['problems'])
+    pinned = pins.load()['jetlink']
+    stated = {**SERVER_INFO, 'server_version': pinned['version'], 'server_protocol': pinned['protocol'],
+              'handshake': {'version_stated': True, 'protocol_stated': True}}
+    self.assertTrue(compare.parity(self.run_with(stated), self.run_with(dict(stated)))['passed'])
+
+  def test_the_stand_ins_names_with_a_real_hash_are_refused(self):
+    partly = 'the synthetic stand-in is claimed in part'
+    self.refused(partly, {**SERVER_INFO, 'backend': 'loopback', 'checkpoint': 'synthetic'}, name='loopback')
+    self.refused(partly, {**SERVER_INFO, 'backend': 'loopback', 'checkpoint': 'synthetic'})
+    self.refused(partly, {**SERVER_INFO, 'backend': 'loopback'})
+    self.refused(partly, {**SERVER_INFO, 'checkpoint': 'synthetic'})
+    self.refused(partly, {**SERVER_INFO, 'backend': 'synthetic'})
+    self.refused(partly, {**SERVER_INFO, 'requested_sha256': SYNTHETIC_SHA256})
+
+  def test_the_whole_stand_in_over_a_link_is_held_to_it_too(self):
+    served = {**SERVER_INFO, 'backend': 'loopback', 'checkpoint': 'synthetic', 'stand_in': True, 'sha256': SYNTHETIC_SHA256,
+              'requested_sha256': SYNTHETIC_SHA256}
+    whole: dict[str, Any] = {'name': 'synthetic', 'model': {'synthetic': SYNTHETIC_SHA256}, 'verification': compare.STAND_IN}
+    self.assertEqual(compare.provenance(self.run_with(served, **whole)), [])
+    self.refused('the spec checkpoint say it is not', {**served, 'checkpoint': 'unit'}, **whole)
+    self.refused('the hello backend say it is not', {**served, 'backend': 'coreml'}, **whole)
+    self.refused('the record of the server is incomplete', {k: v for k, v in served.items() if k != 'nbytes'}, **whole)
+    # in this process there is no server, and the backend says which it is
+    self.assertEqual(compare.provenance(self.run_with(dict(STAND_IN_INFO), **whole)), [])
+    self.refused("the backend calls itself 'coreml'", {**STAND_IN_INFO, 'backend': 'coreml'}, **whole)
+
+  def test_a_record_with_a_piece_missing_is_refused(self):
+    for key in ('nbytes', 'checkpoint', 'handshake', 'stand_in'):
+      self.refused('the record of the server is incomplete', {k: v for k, v in SERVER_INFO.items() if k != key})
+    self.refused('the record of the server is incomplete', {**SERVER_INFO, 'handshake': {'version_stated': 'no', 'protocol_stated': False}})
+    self.refused('the record of the server is incomplete', {**SERVER_INFO, 'nbytes': 0})
+
+  def test_a_release_or_protocol_other_than_the_pinned_is_refused(self):
+    self.refused("the server says it is JetLink '9.9.9'", {**SERVER_INFO, 'server_version': '9.9.9',
+                                                           'handshake': {'version_stated': True, 'protocol_stated': False}})
+    self.refused('the server says it speaks link protocol 99', {**SERVER_INFO, 'server_protocol': 99,
+                                                                'handshake': {'version_stated': False, 'protocol_stated': True}})
+    self.refused('did not state its version, and gives one', {**SERVER_INFO, 'server_version': '9.9.9'})
+    self.refused("the hello names its backend as ' '", {**SERVER_INFO, 'backend': ' '})
+
+  @unittest.skipUnless(JETLINK_DIR, 'set JETLINK_DIR to the pinned JetLink checkout to run the loopback server')
+  def test_what_a_live_link_records_passes_the_same_check(self):
+    from tools.rivpilot.jetlink_bench.loopback import LoopbackServer
+    with LoopbackServer(JETLINK_DIR) as server:
+      backend = backends.LinkBackend('127.0.0.1', server.port, SYNTHETIC_SHA256, SYNTHETIC_NBYTES, JETLINK_DIR, stand_in=True)
+      try:
+        self.assertEqual(compare._server_problems(backend.info, pins.load()['jetlink']), [])
+      finally:
+        backend.close()
+
+
+class TestABadIntermediateIsSaidOutright(Case):
+  """A split pair's vision output as wide as the whole pair's was handed back as it came, and passed for an answer."""
+
+  def setUp(self):
+    self.maker = base.TestAtomicReset()
+    self.source = runner.SyntheticSource(SYNTHETIC_LAYOUT, 8)
+
+  def state(self, backend) -> tuple:
+    return tuple(np.array(x) for x in (backend.img_q, backend.feat_q, backend.desire_q))
+
+  def test_no_width_of_a_bad_part_passes_for_an_answer_or_moves_the_state(self):
+    for which in ('vision', 'policy'):
+      for width in (1, 6, 9, 10, 11, 12, 16, 17, 64):
+        backend, policy = self.maker.split()
+        session = backend.vision if which == 'vision' else policy
+        if width == (backend.n_vision if which == 'vision' else backend.n_policy):
+          continue
+        self.assertEqual((backend.n_vision, backend.n_policy, backend.layout.output_nelem), (10, 6, 16))
+        backend.infer(*self.source.get(0), reset=True, hold_s=1)
+        before, real = self.state(backend), session.compute
+        session.compute = lambda feed, real=real, width=width: {'outputs': np.resize(np.asarray(real(feed)['outputs'], np.float32).reshape(-1),
+                                                                                    width)[None]}
+        for reset in (True, False):
+          reply = backend.infer(*self.source.get(1), reset=reset, hold_s=1)
+          self.assertIsNone(reply.output, (which, width))
+          self.assert_in(f"the {which} graph answered {width} values", reply.fault or '')
+          self.assertEqual(runner.examine(reply, self.source.get(1)[0], backend.layout)[0], timing.MALFORMED, (which, width))
+          for was, now in zip(before, self.state(backend), strict=True):
+            np.testing.assert_array_equal(was, now)
+
+  def test_the_frame_after_one_is_what_a_clean_run_gives(self):
+    clean, _ = self.maker.split()
+    expected = [clean.infer(*self.source.get(i), reset=i == 0, hold_s=1).output for i in range(2)]
+    backend, _policy = self.maker.split()
+    real, calls = backend.vision.compute, [0]
+
+    def once(feed):
+      calls[0] += 1
+      out = np.asarray(real(feed)['outputs'], np.float32).reshape(-1)
+      return {'outputs': np.resize(out, 16)[None]} if calls[0] == 1 else {'outputs': out[None]}
+    backend.vision.compute = once
+    bad = backend.infer(*self.source.get(0), reset=True, hold_s=1)
+    self.assertIsNotNone(bad.fault)
+    # the reset it carried is still owed: asked again with it, the model gives what a clean run gives
+    again = [backend.infer(*self.source.get(i), reset=i == 0, hold_s=1).output for i in range(2)]
+    for want, got in zip(expected, again, strict=True):
+      np.testing.assert_array_equal(want, got)
+
+  def test_the_runner_scores_it_malformed_and_rejects_the_run(self):
+    backend, _policy = self.maker.split()
+    real, calls = backend.vision.compute, [0]
+
+    def third(feed):
+      calls[0] += 1
+      out = np.asarray(real(feed)['outputs'], np.float32).reshape(-1)
+      return {'outputs': np.resize(out, 16)[None]} if calls[0] == 3 else {'outputs': out[None]}
+    backend.vision.compute = third
+    frames, _outputs = runner.run(backend, self.source, UNPACED, 8)
+    self.assertEqual([f.status for f in frames].count(timing.MALFORMED), 1)
+    self.assertFalse(runner.verdict(frames, 8, UNPACED)['passed'])
+    self.assert_in('the vision graph answered 16 values', ' '.join(f.note or '' for f in frames))
+
+
+class TestTheRunIsHeldToThePackItself(Case):
+  """The run's four identities were held to each other and to the pack's name. Four equal hashes of nothing passed."""
+  FOUR = ('sha256', 'attempted_sha256', 'sent_sha256', 'answered_sha256')
+
+  def setUp(self):
+    self.helper = base.TestCompare()
+    self.helper.setUp()
+    self.outputs = np.random.default_rng(2).normal(size=(30, 1000)).astype(np.float32)
+    self.directory = tempfile.TemporaryDirectory()
+    self.addCleanup(self.directory.cleanup)
+    self.pack = self.helper.logged_pack(Path(self.directory.name), self.outputs)
+
+  def against(self, inputs: dict, outputs: np.ndarray | None = None) -> dict:
+    return compare.versus_logged(self.helper.run_data(self.outputs if outputs is None else outputs, inputs=inputs), self.pack, warmup=5)
+
+  def test_the_true_record_compares(self):
+    result = self.against(whole_run_inputs(self.pack, 30))
+    self.assertEqual((result['valid'], result['frames_compared'], result['problems']), (True, 25, []))
+
+  def test_four_equal_hashes_that_are_not_the_packs_are_refused(self):
+    true = whole_run_inputs(self.pack, 30)
+    for other in ('e' * 64, self.pack.identity_sha256, self.pack.meta['frames_sha256']):
+      result = self.against({**true, **dict.fromkeys(self.FOUR, other)})
+      self.assertEqual((result['valid'], result['frames_compared']), (False, 0), other[:8])
+      self.assert_in("the identity it gives for the 30 frames it was asked for is not that of the pack's first 30", ' '.join(result['problems']))
+
+  def test_a_valid_prefix_is_known_for_what_it_is_and_an_invented_one_is_not(self):
+    prefix = self.against(whole_run_inputs(self.pack, 20), self.outputs[:20])
+    self.assertEqual((prefix['valid'], prefix['problems']),
+                     (False, ["the run answers the first 20 of the pack's 30 frames: comparison with the log needs all of them"]))
+    invented = {**whole_run_inputs(self.pack, 20), **dict.fromkeys(self.FOUR, 'e' * 64)}
+    self.assert_in("is not that of the pack's first 20", ' '.join(self.against(invented, self.outputs[:20])['problems']))
+
+  def test_a_pack_that_is_no_longer_what_the_run_was_sent_is_refused(self):
+    sent = whole_run_inputs(self.pack, 30)
+    frames = np.array(self.pack.frames)
+    frames[7] += 1   # one camera frame of the pack is not the frame the run was sent
+    self.pack.frames = cast(Any, frames)
+    self.assert_in("is not that of the pack's first 30", ' '.join(self.against(sent)['problems']))
+
+  def test_more_frames_than_the_pack_holds_is_refused_not_crashed_on(self):
+    result = self.against({**whole_run_inputs(self.pack, 30), 'frames_requested': 31})
+    self.assertEqual((result['valid'], result['frames_compared']), (False, 0))
+
+
+class TestLayoutsAndPackedInputsAreCheckedBeforeUse(Case):
+  def setUp(self):
+    self.helper = base.TestCompare()
+    self.helper.setUp()
+
+  def test_a_slice_that_is_not_a_span_of_the_output_is_refused(self):
+    for slices, said in (({'plan': (500, 1490), 'hidden_state': (993, 1000)}, "output slice 'plan' is (500, 1490)"),
+                         ({'plan': (0, 990), 'x': (800, 700), 'hidden_state': (993, 1000)}, "output slice 'x' is (800, 700)"),
+                         ({'plan': (0, 990), 'x': (-5, 3), 'hidden_state': (993, 1000)}, "output slice 'x' is (-5, 3)"),
+                         ({'plan': (0, 990), 'x': (5, 5), 'hidden_state': (993, 1000)}, "output slice 'x' is (5, 5)"),
+                         ({'plan': (0.0, 990.5), 'hidden_state': (993, 1000)}, "output slice 'plan' is (0.0, 990.5)"),
+                         ({'plan': (0, 990, 2), 'hidden_state': (993, 1000)}, "output slice 'plan' is (0, 990, 2)"),
+                         ({'plan': (True, 990), 'hidden_state': (993, 1000)}, "output slice 'plan' is (True, 990)"),
+                         ({'plan': '0:990', 'hidden_state': (993, 1000)}, "output slice 'plan' is '0:990'")):
+      run = self.helper.run_data(self.helper.outputs, slices=slices)
+      result = compare.parity(run, dict(run))
+      self.assertEqual((result['passed'], result['frames_compared']), (False, 0), said)
+      self.assert_in(f"{said}: not a span inside the 1000 values of an output", ' '.join(result['problems']))
+    changed: tuple[tuple[dict[str, Any], str], ...] = (
+      ({'slices': {}}, 'no output slices'), ({'output_nelem': 0}, 'no width of the output vector'),
+      ({'output_nelem': 1000.0}, 'no width of the output vector'), ({'hidden_range': (993, 1001)}, 'the hidden range is (993, 1001)'))
+    for changes, said in changed:
+      run = self.helper.run_data(self.helper.outputs)
+      run.update(changes)
+      self.assert_in(said, ' '.join(compare.parity(run, dict(run))['problems']))
+
+  def test_packed_inputs_are_one_finite_float32_row_of_twelve_a_frame(self):
+    good = np.zeros((5, 12), np.float32)
+    ids = np.arange(5, dtype=np.int64)
+    self.assertEqual(pack_module.packed_problems(ids, good, 5), [])
+    for packed, said in ((good.astype(np.float64), 'float64 (5, 12), not float32 (5, 12)'), (good.astype(np.int32), 'int32 (5, 12)'),
+                         (good[:, :11], 'float32 (5, 11)'), (np.zeros((5, 13), np.float32), 'float32 (5, 13)'), (good[:4], 'float32 (4, 12)'),
+                         (good.reshape(-1), 'float32 (60,)')):
+      self.assert_in(f"the pack's packed inputs are {said}", ' '.join(pack_module.packed_problems(ids, packed, 5)))
+    for bad in (np.nan, np.inf, -np.inf):
+      packed = good.copy()
+      packed[2, 3] = bad
+      self.assertEqual(pack_module.packed_problems(ids, packed, 5), ["the pack's packed inputs carry a NaN or an inf"])
+    self.assert_in('frame ids are int32 (5,), not int64 (5,)', ' '.join(pack_module.packed_problems(ids.astype(np.int32), good, 5)))
+
+  def test_a_pack_whose_packed_inputs_are_not_that_cannot_be_opened(self):
+    outputs = np.random.default_rng(2).normal(size=(30, 1000)).astype(np.float32)
+    for change, said in ((lambda p: p.astype(np.float64), 'float64'), (lambda p: np.concatenate([p, p[:, :1]], axis=1), r'\(30, 13\)'),
+                         (lambda p: np.where(np.arange(p.size).reshape(p.shape) == 3, np.float32(np.nan), p), 'carry a NaN')):
+      with tempfile.TemporaryDirectory() as directory:
+        made = self.helper.logged_pack(Path(directory), outputs)
+        with np.load(made.directory / pack_module.ARRAYS) as arrays:
+          parts = {key: arrays[key] for key in arrays.files}
+        parts['packed'] = change(parts['packed'])
+        np.savez(made.directory / pack_module.ARRAYS, **parts)
+        # the identity recorded for the pack is made to fit, as someone rewriting a pack by hand would make it
+        meta = json.loads((made.directory / pack_module.META).read_text())
+        meta['identity_sha256'] = pack_module.identity_sha256(parts['frame_id'], parts['packed'], made.warped_shape, meta['frames_sha256'])
+        (made.directory / pack_module.META).write_text(json.dumps(meta))
+        with self.assertRaisesRegex(ValueError, said):
+          pack_module.Pack(made.directory)
+
+
+class TestNoTimingIsClaimedFromNoTimes(Case):
+  def test_a_run_with_nothing_timed_after_the_warmup_is_rejected(self):
+    # one slow reply on the last frame of the warmup, and every slot after it passes while it is awaited
+    frames, _ = paced(lambda index: 400.0 if index == 24 else 20.0, n=30, hold_s=1.0)
+    self.assertEqual({f.status for f in frames[25:]}, {timing.SKIPPED})
+    summary = timing.summarize(frames, THRESHOLDS, warmup=25)
+    self.assertEqual((summary['latency_ms'], summary['slot_to_reply_ms'], summary['warmup']['reply_times_kept']), (None, None, 0))
+    verdict = runner.verdict(frames, 30, THRESHOLDS, warmup=25)
+    self.assertFalse(verdict['passed'])
+    self.assert_in('no reply was timed after the warmup of 25 frames: the run says nothing about timing', verdict['problems'])
+    # with times left the same run is judged as before
+    self.assertTrue(runner.verdict(frames, 30, THRESHOLDS, warmup=10)['passed'])
+    self.assertTrue(runner.verdict(frames, 30, THRESHOLDS)['passed'])
