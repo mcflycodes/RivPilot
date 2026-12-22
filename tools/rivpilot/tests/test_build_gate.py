@@ -7,6 +7,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import signal
 import subprocess
 import sys
@@ -7442,8 +7443,11 @@ class TestAStintThatStartsOnTheFirstStep(unittest.TestCase):
     }
 
   def test_every_start_is_held_against_a_wheel_that_was_measured(self):
-    _, arrays = drive(wheel=7.0)
+    _, arrays = drive(wheel=5.0)  # (inside what lane keeping is judged at: the fixture is one the lane is measured in)
     sc = self.scenario(recorded_commit="a" * 40)
+    whole = self.build(0.0, base=self.build(0.0, base=arrays, prefix="log"))
+    self.assertEqual(set(in_every_mode(sc, whole, whole).values()), {"PASS"})
+    self.assertGreater(metrics.recorded_metrics(Signals(whole), sc)["lane_eligible_s"], 9.0)
     for at, starts_at in ((5.0, "the first step"), (9.0, "a later step")):
       recorded = self.build(0.0, base=arrays, prefix="log")
       for name, (change, measured) in self.wheel_cases(at).items():
@@ -7460,11 +7464,11 @@ class TestAStintThatStartsOnTheFirstStep(unittest.TestCase):
           self.assertEqual(bool(metrics.wheel_measured(Signals(cand), metrics.make_grid(5.0, 15.0)[starts])[0]), measured)
           why = [w for w in evaluate(sc, base, cand)["invalid"] if "wheel angle" in w]
           if measured:
-            # held against the wheel as it was, 7 degrees: the request starts 10 degrees off it
+            # held against the wheel as it was, 5 degrees: the request starts 10 degrees off it
             self.assertEqual((self.start_step(cand), why), (10.0, []))
             self.assertEqual(metric(evaluate(sc, base, cand, commits={"baseline": "a" * 40, "candidate": "b" * 40}), "angle_start_step_max")["status"], "moved")
           else:
-            # not against a wheel of zero, which made it 17 degrees
+            # not against a wheel of zero, which made it 15 degrees
             self.assertTrue(math.isnan(self.start_step(cand)))
             self.assertEqual(why, [self.NO_WHEEL.format(1)])
             self.assertEqual(set(in_every_mode(sc, base, cand).values()), {"INVALID"})
@@ -7488,10 +7492,10 @@ class TestAStintThatStartsOnTheFirstStep(unittest.TestCase):
         starts, unknown = metrics.angle_starts(Signals(cand), grid, "out")
         self.assertEqual((np.round(grid[starts], 3).tolist(), len(unknown)), ([9.01], 0))
         sent, commands = metrics.start_frames(Signals(cand), grid, "out", starts)
-        self.assertEqual((np.round(sent, 3).tolist(), commands.tolist()), ([9.004], [17.0]))
+        self.assertEqual((np.round(sent, 3).tolist(), commands.tolist()), ([9.004], [15.0]))
         why = [w for w in evaluate(sc, base, cand)["invalid"] if "wheel angle" in w]
         if measured:
-          self.assertEqual((self.start_step(cand), why), (10.0, []))  # against 7 degrees, not the 12 of the later sample
+          self.assertEqual((self.start_step(cand), why), (10.0, []))  # against 5 degrees, not the 12 of the later sample
         else:
           self.assertTrue(math.isnan(self.start_step(cand)))
           self.assertEqual(why, [self.NO_WHEEL.format(1)])
@@ -7882,6 +7886,14 @@ class TestNothingKeptIsTakenFromSharedMemory(TestKeptResultsAndTheSandbox):
     self.assertEqual(os.path.realpath(through), os.path.realpath(outside / "tree"))  # where it ends up is outside
     self.assertEqual(isolation.host_shared_memory([str(outside / "tree"), str(through)], root=str(shm)), str(through))
     self.assertIsNone(isolation.host_shared_memory([str(outside / "tree")], root=str(shm)))
+    # A name that leads in and a ".." that leads out again: the way went through it all the same. The ".." is
+    # taken after the link is followed, not struck out against the link's name before anything is looked at.
+    (shm / "deep").mkdir()
+    (outside / "in").symlink_to(shm / "deep")
+    for way in (outside / "in" / ".." / ".." / "outside" / "tree", outside / "in" / "." / ".." / ".." / "outside" / "tree"):
+      self.assertEqual(os.path.realpath(way), os.path.realpath(outside / "tree"))  # it ends up outside
+      self.assertEqual(isolation.host_shared_memory([str(way)], root=str(shm)), str(way))
+    self.assertIsNone(isolation.host_shared_memory([str(outside / "tree" / ".." / "tree")], root=str(shm)))  # a ".." that never was inside
     (self.root / "plain").symlink_to(outside)              # links that never touch it are no part of this
     (outside / "up").symlink_to("../outside/tree")
     self.assertIsNone(isolation.host_shared_memory([str(self.root / "plain" / "up")], root=str(shm)))
@@ -8331,3 +8343,241 @@ class TestBrakingAfterTheStopWhereNothingIsToBrakeFor(unittest.TestCase):
     # a manifest can tighten it or take it up for another kind, as any limit
     tight = evaluate(self.sc, self.arrays, inside, manifest_extra={"bounds": {"green_light": {"wire_accel_departure_min": {"min": -0.5}}}})
     self.assertEqual([check(tight, name)["status"] for name in self.LIMITS], ["pass", "fail"])
+
+
+class TestWhatTheStepsDoNotShow(unittest.TestCase):
+  """Three things a step of the comparison does not show by itself: a vehicle the radar loses at the step the
+  truck comes to rest, a request at the window's very first and last moments, and a request switched off and
+  on again between two steps."""
+  LOST = ("the recording's radar shows no vehicle ahead at the step the truck came to rest and one within 1 s of it: "
+          + "the gap it stopped at is not known (stop_gap_m names it)")
+
+  def stopped(self, gap, lost=None, column="lead0.status", value=0.0):
+    """A stop behind a standing vehicle, with a tap on the brake the system resumed after; the radar without
+    the vehicle from lost[0] to lost[1]."""
+    t, arrays = lead_stop(decel=1.8, speed=15.0, gap=gap)
+    press = (t >= 6.0) & (t < 6.3 - 1e-9)
+    arrays["log/carState/brakePressed"] = press.astype(float)
+    for prefix in ("log", "out"):
+      arrays[f"{prefix}/carControl/longActive"] = (~press).astype(float)
+      arrays[f"{prefix}/wire/accel/enable"] = (~press).astype(float)
+      if lost is not None:
+        arrays[f"{prefix}/radarState/{column}"] = np.where((t >= lost[0] - 1e-9) & (t <= lost[1] + 1e-9), value, arrays[f"{prefix}/radarState/{column}"])
+    return t, arrays
+
+  @staticmethod
+  def releasing(arrays):
+    cand = copy(arrays)
+    t = cand["out/carControl/t"]
+    request(cand, np.where((t >= 12.7 - 1e-9) & (t <= 13.0 + 1e-9), 0.0, cand["out/carControl/accel"]))
+    return cand
+
+  def test_a_vehicle_the_radar_loses_at_rest_is_not_open_road(self):
+    for kind in ("red_light", "stopped_lead"):
+      t, whole = self.stopped(1.2)
+      sc = scenario(kind, t, recorded_commit="a" * 40)
+      rest = float(metrics.Scene(Signals(whole), sc).grid[metrics.Scene(Signals(whole), sc).rest])
+      self.assertTrue(13.10 < rest < 13.25)
+      # with the radar holding the vehicle, a build that lets go of the brake before the stop is found by the gap
+      found = evaluate(sc, whole, self.releasing(whole))
+      self.assertEqual(round(float(metrics.Scene(Signals(whole), sc).gap or 0.0), 1), 1.2)  # (the last of its speed is still to go)
+      self.assertLess(metric(found, "lead_gap_min_m")["candidate"], metric(found, "lead_gap_min_m")["baseline"])
+      self.assertIn("lead_contact", found["out_of_bounds"])
+      # the radar without it for 150 ms around the rest: the same truck, the same vehicle, the same build
+      _, lost = self.stopped(1.2, lost=(13.10, 13.25))
+      scene = metrics.Scene(Signals(lost), sc)
+      self.assertEqual((scene.problems, scene.gap), ([self.LOST], None))  # (and no gap is made up for it)
+      for base, cand in ((lost, self.releasing(lost)), (lost, lost)):
+        result = evaluate(sc, base, cand)
+        self.assertIn("baseline: " + self.LOST, result["invalid"])
+        self.assertEqual(set(in_every_mode(sc, base, cand).values()), {"INVALID"})
+    # a passing stop is one in every mode, and is not judged once the radar loses the vehicle at rest
+    t, roomy = self.stopped(6.0)
+    sc = scenario("red_light", t, recorded_commit="a" * 40)
+    self.assertEqual(set(in_every_mode(sc, roomy, roomy).values()), {"PASS"})
+    rest = float(metrics.Scene(Signals(roomy), sc).grid[metrics.Scene(Signals(roomy), sc).rest])
+    end = float(t[-1])
+    cases = {
+      "lost for 150 ms around the rest": ((13.10, 13.25), "lead0.status", 0.0, True),
+      "a distance that is no number at rest": ((13.10, 13.25), "lead0.dRel", float("nan"), True),
+      "lost at the very step": ((rest, rest), "lead0.status", 0.0, True),
+      "seen last one second before": ((round(rest - 0.99, 2), end), "lead0.status", 0.0, True),
+      "seen first one second after": ((0.0, round(rest + 0.99, 2)), "lead0.status", 0.0, True),
+      # no vehicle anywhere near the stop: nothing says one was there, and none is made up
+      "seen last more than a second before": ((round(rest - 1.0, 2), end), "lead0.status", 0.0, False),
+      "never seen": ((0.0, end), "lead0.status", 0.0, False),
+      # lost before and after, and held at rest: the gap is the radar's
+      "lost a step later": ((round(rest + 0.01, 2), round(rest + 0.3, 2)), "lead0.status", 0.0, None),
+      "lost until a step before": ((round(rest - 0.3, 2), round(rest - 0.01, 2)), "lead0.status", 0.0, None),
+    }
+    for name, (lost_from_to, column, value, uncertain) in cases.items():
+      with self.subTest(case=name):
+        _, arrays = self.stopped(6.0, lost=lost_from_to, column=column, value=value)
+        scene = metrics.Scene(Signals(arrays), sc)
+        self.assertEqual(scene.problems, [self.LOST] if uncertain else [])
+        self.assertEqual(None if scene.gap is None else round(scene.gap, 1), 6.0 if uncertain is None else None)
+        self.assertEqual("INVALID" in set(in_every_mode(sc, arrays, arrays).values()), bool(uncertain))
+    # the manifest naming the gap settles it: nothing is read from the radar at rest
+    _, lost = self.stopped(6.0, lost=(13.10, 13.25))
+    named = metrics.Scene(Signals(lost), {**sc, "stop_gap_m": 6.0})
+    self.assertEqual((named.problems, named.gap), ([], 6.0))
+
+  def window(self, w1, cmd=-0.9):
+    t, arrays = drive(seconds=10.02)
+    for prefix in ("log", "out"):
+      request(arrays, np.full(len(t), cmd), prefix)
+    return arrays, {**scenario("green_light", t, recorded_commit="a" * 40), "window": [0.0, w1]}
+
+  def sample(self, arrays, at, value, in_force=1.0, after=True):
+    """One sample more of what the build asks for, from the controller and on the wire; with the time of a
+    sample there is, before or after it."""
+    cand = copy(arrays)
+    for name, column, flag in (("carControl", "accel", "longActive"), ("wire/accel", "cmd", "enable")):
+      i = int(np.searchsorted(cand[f"out/{name}/t"], at, side="right" if after else "left"))
+      for key in [k for k in cand if k.startswith(f"out/{name}/")]:
+        cand[key] = np.insert(cand[key], i, {"t": at, column: value, flag: in_force}.get(key.rsplit("/", 1)[1], cand[key][max(i - 1, 0)]))
+    return cand
+
+  def test_a_window_without_a_stop_is_approach_from_its_first_moment_to_its_last(self):
+    names, later = ("accel_request_min", "wire_accel_min"), ("accel_request_departure_min", "wire_accel_departure_min")
+    arrays, sc = self.window(10.006)
+    scene = metrics.Scene(Signals(arrays), sc)
+    self.assertEqual((scene.rest, scene.takeover, round(float(scene.grid[-1]), 3)), (None, None, 10.0))
+    self.assertEqual(set(in_every_mode(sc, arrays, arrays).values()), {"PASS"})
+    lowest = lambda cand, which=names: [metrics.build_metrics(Signals(cand), sc, {})[name] for name in which]  # noqa: E731
+    self.assertEqual(lowest(arrays), [-0.9, -0.9])
+    table = {
+      "after the last step, before the window's end": (10.004, True, -0.95),
+      "at the window's end": (10.006, True, -0.95),
+      "after the window's end": (10.008, True, -0.9),
+      "between two steps": (5.004, True, -0.95),
+      "at the first moment, after the sample there": (0.0, True, -0.95),
+      "at the first moment, before the sample there": (0.0, False, -0.95),   # a second sample of one time: no step holds it
+      "before the first moment": (-0.004, True, -0.9),
+    }
+    for name, (at, after, expected) in table.items():
+      with self.subTest(case=name):
+        cand = self.sample(arrays, at, -0.95, after=after)
+        self.assertEqual(lowest(cand), [expected, expected])
+        # with no rest and no takeover nothing is after the approach
+        self.assertTrue(all(math.isnan(x) for x in lowest(cand, later)))
+        self.assertEqual(lowest(self.sample(arrays, at, -0.95, in_force=0.0, after=after)), [-0.9, -0.9])  # not in force: no request
+    # the duplicate at the first moment is held by no step
+    cand = self.sample(arrays, 0.0, -0.95, after=False)
+    self.assertEqual(float(Signals(cand).on(scene.grid, "out", "carControl", "accel")[0]), -0.9)
+    # where the truck did come to rest, what follows the last step of the approach is after it, as before
+    t, stopped = stop(decel=2.0, speed=20.0)
+    with_rest = scenario("red_light", t, recorded_commit="a" * 40)
+    rest = metrics.Scene(Signals(stopped), with_rest)
+    self.assertIsNotNone(rest.rest)
+    cand = copy(stopped)
+    at = float(rest.grid[rest.eval_end]) + 0.004
+    for name, column in (("carControl", "accel"), ("wire/accel", "cmd")):
+      i = int(np.searchsorted(cand[f"out/{name}/t"], at))
+      for key in [k for k in cand if k.startswith(f"out/{name}/")]:
+        cand[key] = np.insert(cand[key], i, {"t": at, column: -3.5}.get(key.rsplit("/", 1)[1], cand[key][i - 1]))
+    got = metrics.build_metrics(Signals(cand), with_rest, {})
+    self.assertEqual([got[name] for name in (*names, *later)], [-2.0, -2.0, -3.5, -3.5])
+
+  def restart(self, off_at, on_at=5.0, early=0.0, **off):
+    """(recording, a build that goes on steering, one that is switched off in one frame more at off_at and
+    asks for 10 degrees off the wheel from on_at on). Frames are sent `early` before the steps."""
+    t, arrays = drive()
+    maker = TestAStintThatStartsOnTheFirstStep()
+    maker.t, maker.arrays = t, arrays
+    recorded = maker.build(0.0, step=0.0, prefix="log")
+    going, cand = maker.build(0.0, step=0.0, base=recorded), maker.build(0.0, step=0.0, base=recorded)
+    key = "out/wire/angle"
+    cand[f"{key}/t"] = cand[f"{key}/t"] - early
+    cand[f"{key}/cmd"] = np.where(cand[f"{key}/t"] >= on_at - early - 1e-9, cand[f"{key}/cmd"] + 10.0, cand[f"{key}/cmd"])
+    if off_at is not None:
+      i = int(np.searchsorted(cand[f"{key}/t"], off_at))
+      for column in ("t", "enable", "cmd", "ok", "msgValid"):
+        new = {"t": off_at, "enable": 0.0, **off}.get(column, cand[f"{key}/{column}"][i - 1])
+        cand[f"{key}/{column}"] = np.insert(cand[f"{key}/{column}"], i, new)
+    return maker, going, cand
+
+  def test_a_request_switched_off_and_on_again_between_two_steps_starts_again(self):
+    """On at 4.98 s, off in a frame at 4.9901 s, on again at 5.000 s and 10 degrees off the wheel: the steps
+    at 4.99 s and 5.00 s both show the request in force. The frame before the one that starts it says so."""
+    switched = "is switched 1 times between two steps of the comparison, where no step sees it"
+    # (when the frame that switches it off is sent, how early frames are sent, where the window starts)
+    table = [(off_at, early, w0) for off_at, early in ((4.9901, 0.0), (4.995, 0.0), (4.9999, 0.0), (4.9921, 0.002), (4.9979, 0.002))
+             for w0 in (5.0, 4.99, 4.5)]
+    for off_at, early, w0 in table:
+      with self.subTest(off_at=off_at, early=early, w0=w0):
+        maker, going, cand = self.restart(off_at, early=early)
+        sc = maker.scenario(w0, recorded_commit="a" * 40)
+        grid = metrics.make_grid(w0, 15.0)
+        self.assertEqual(set(in_every_mode(sc, going, going).values()), {"PASS"})
+        # the steps around it show the request in force all along
+        self.assertTrue(metrics.wire_on(Signals(cand), grid, "out", "angle").all())
+        starts, unknown = metrics.angle_starts(Signals(cand), grid, "out")
+        self.assertEqual((np.round(grid[starts], 2).tolist(), len(unknown)), ([5.0], 0))
+        sent, commands = metrics.start_frames(Signals(cand), grid, "out", starts)
+        self.assertEqual((np.round(sent, 3).tolist(), commands.tolist()), ([round(5.0 - early, 3)], [10.0]))
+        self.assertEqual(maker.start_step(cand, w0), 10.0)
+        hidden = [w for w in evaluate(sc, going, cand)["invalid"] if switched in w]
+        if off_at >= w0:
+          self.assertTrue(hidden)  # inside the window the switch itself is one no step sees: not judged
+          self.assertEqual(set(in_every_mode(sc, going, cand).values()), {"INVALID"})
+        else:
+          # At the window's edge nothing else finds it: the frame is before the first step. It is a start,
+          # and it is held against the wheel.
+          self.assertEqual((hidden, maker.known(cand, w0)), ([], w0 == 5.0))
+          result = evaluate(sc, going, cand, commits={"baseline": "a" * 40, "candidate": "b" * 40})
+          self.assertEqual((metric(result, "angle_start_step_max")["candidate"], metric(result, "angle_start_step_max")["status"]), (10.0, "moved"))
+          self.assertEqual(set(in_every_mode(sc, going, cand).values()), {"FAIL", "PASS"})
+    # what the frame before the start has to be, at the edge and inside
+    for w0 in (5.0, 4.5):
+      first = w0 == 5.0
+      why = (TestAStintThatStartsOnTheFirstStep.WHY.format("out") if first else TestAStintThatStartsOnTheFirstStep.INSIDE.format("out", 1))
+      for name, off in (("not sound", {"ok": 0.0}), ("in a message not valid", {"msgValid": 0.0}), ("an enable value that is not defined", {"enable": -1.0})):
+        with self.subTest(w0=w0, frame=name):
+          maker, going, cand = self.restart(4.9901, **off)
+          sc = maker.scenario(w0, recorded_commit="a" * 40)
+          starts, unknown = metrics.angle_starts(Signals(cand), metrics.make_grid(w0, 15.0), "out")
+          self.assertEqual((len(starts), np.round(metrics.make_grid(w0, 15.0)[unknown], 2).tolist()), (0, [5.0]))
+          self.assertTrue(math.isnan(maker.start_step(cand, w0)))
+          self.assertIn("candidate: " + why, evaluate(sc, going, cand)["invalid"])
+          self.assertEqual(set(in_every_mode(sc, going, cand).values()), {"INVALID"})
+      with self.subTest(w0=w0, control="no frame switches it off"):
+        maker, going, cand = self.restart(None)
+        starts, unknown = metrics.angle_starts(Signals(cand), metrics.make_grid(w0, 15.0), "out")
+        self.assertEqual((len(starts), len(unknown), maker.start_step(cand, w0)), (0, 0, 0.0))
+      with self.subTest(w0=w0, control="a frame more with the request in force"):
+        maker, going, cand = self.restart(4.9901, enable=1.0)
+        starts, unknown = metrics.angle_starts(Signals(cand), metrics.make_grid(w0, 15.0), "out")
+        self.assertEqual((len(starts), len(unknown), maker.start_step(cand, w0)), (0, 0, 0.0))
+      with self.subTest(w0=w0, control="switched off at the step before, as a step shows it"):
+        maker, going, cand = self.restart(None)
+        maker.at(cand, 4.99, enable=0.0)
+        self.assertEqual(maker.start_step(cand, w0) if w0 != 4.5 else 10.0, 10.0)
+        self.assertEqual(np.round(metrics.make_grid(w0, 15.0)[metrics.angle_starts(Signals(cand), metrics.make_grid(w0, 15.0), "out")[0]], 2).tolist(), [5.0])
+
+
+class TestTheJobFile(unittest.TestCase):
+  def test_the_job_is_written_as_a_new_file_only_its_owner_reads(self):
+    """The job holds the device's params. Whatever has its name already is not written to: a file would keep
+    the mode it has, and a link would send the params to where it points."""
+    with tempfile.TemporaryDirectory() as d:
+      job, elsewhere = Path(d) / "job.json", Path(d) / "elsewhere"
+      mode = lambda path: stat.S_IMODE(os.lstat(path).st_mode)  # noqa: E731
+      run.private_file(job, "first")
+      self.assertEqual((job.read_text(), mode(job)), ("first", 0o600))
+      job.chmod(0o644)  # a file left there that anyone reads
+      run.private_file(job, "second")
+      self.assertEqual((job.read_text(), mode(job)), ("second", 0o600))
+      job.unlink()
+      for target in (elsewhere, Path(d) / "nowhere"):  # a link to a file there is, and one to a file there is not
+        elsewhere.write_text("not the job")
+        elsewhere.chmod(0o644)
+        job.symlink_to(target)
+        run.private_file(job, "third")
+        self.assertFalse(job.is_symlink())
+        self.assertEqual((job.read_text(), mode(job), elsewhere.read_text(), (Path(d) / "nowhere").exists()), ("third", 0o600, "not the job", False))
+        job.unlink()
+      # a directory of that name is not replaced: the job is not written, and the worker is not started
+      job.mkdir()
+      with self.assertRaises(OSError):
+        run.private_file(job, "fourth")

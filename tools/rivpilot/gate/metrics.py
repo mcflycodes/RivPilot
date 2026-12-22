@@ -37,6 +37,7 @@ EDGE_SLACK_S = 0.25       # s, a series has to start and end this close to the w
 MAX_GAP_S = 0.5           # s without a sample inside the window: the series is frozen or cut
 MIN_OK_SHARE = 0.99       # share of messages that have to be valid, and of frames that have to be well formed
 REST_SPEED = 0.3          # m/s, the recorded truck is at rest below this
+LEAD_LOST_S = 1.0         # s, a vehicle ahead the radar shows this close to the moment of rest was there at rest
 RATE_WINDOW_S = 0.2       # s, steering rates are averaged over this
 RATE_DEADBAND = 15.0      # deg/s, command rate reversals inside this are not counted
 RATE_FRAME_MAX_AGE_S = 0.05  # s, a step of a rate has to rest on a frame no older than this, not on one held longer
@@ -254,9 +255,17 @@ class Scene:
 
     gap = scenario.get("stop_gap_m")
     if gap is None and self.rest is not None:
-      lead = sig.on(grid, "log", "radarState", "lead0.dRel")[self.rest]
-      present = truthy(sig.on(grid, "log", "radarState", "lead0.status"))[self.rest]
-      gap = float(lead) if present and np.isfinite(lead) else None
+      room = sig.on(grid, "log", "radarState", "lead0.dRel")
+      seen = truthy(sig.on(grid, "log", "radarState", "lead0.status")) & np.isfinite(room)
+      gap = float(room[self.rest]) if seen[self.rest] else None
+      # The radar showing nothing at the one step the truck came to rest at does not say that nothing was
+      # ahead: a vehicle it shows shortly before or after that step was there in between. What the gap was at
+      # rest is then not known. None is made up for it, and the stop is not judged as one with open road
+      # ahead either, which would leave contact and clearance unmeasured: it is a problem of the scenario.
+      near = slice(max(self.rest - int(round(LEAD_LOST_S * GRID_HZ)), 0), self.rest + int(round(LEAD_LOST_S * GRID_HZ)) + 1)
+      if gap is None and seen[near].any():
+        self.problems.append(f"the recording's radar shows no vehicle ahead at the step the truck came to rest and one within {LEAD_LOST_S:.0f} s "
+                             + "of it: the gap it stopped at is not known (stop_gap_m names it)")
     self.gap = gap
 
   def _index(self, t) -> int | None:
@@ -474,6 +483,20 @@ def step_before(sig: Signals, grid: np.ndarray, prefix: str, name: str) -> np.nd
   k = np.clip(held, 0, len(t) - 1)
   says = (held >= 0) & (at - t[k] <= RATE_FRAME_MAX_AGE_S + 1e-9) & (sound[k] == 1.0) & (valid[k] > 0.5) & np.isin(enable[k], (0.0, 1.0))
   out[says] = enable[k][says]
+  # Frames sent after the step before say more than it does. Where the request in force at a step is of a run
+  # of frames that began after the step before, the frame before that run is what the request was before it:
+  # a request switched off and on again between two steps starts again, also where both steps show it in
+  # force, and also where the step before is the one before the window. That frame is not in force. Sound,
+  # valid and defined it says off, and the step holds a start; otherwise nothing shows what was before.
+  on = enable == 1.0
+  places = np.arange(len(t))
+  run_from = np.maximum.accumulate(np.where(on & ~np.concatenate(([False], on[:-1])), places, -1))  # where each frame's run in force began
+  now = np.searchsorted(t, grid, side="right") - 1
+  n = np.clip(now, 0, len(t) - 1)
+  restarted = (now >= 0) & on[n] & (run_from[n] > np.searchsorted(t, at, side="right"))
+  prior = np.clip(run_from[n] - 1, 0, len(t) - 1)
+  off = (sound[prior] == 1.0) & (valid[prior] > 0.5) & (enable[prior] == 0.0)
+  out[restarted] = np.where(off[restarted], 0.0, NAN)
   return out
 
 
@@ -665,18 +688,22 @@ def angle_starts(sig: Signals, grid: np.ndarray, prefix: str) -> tuple[np.ndarra
 
 
 def start_frames(sig: Signals, grid: np.ndarray, prefix: str, starts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-  """(when the frame that starts each of these stints was sent, the command it holds): the first frame with the
-  request in force after the step before the start. A step is where a start is found; the frame was sent
-  before it, and it is the frame's own moment the car was at."""
+  """(when the frame that starts each of these stints was sent, the command it holds): the first frame of the
+  run of frames in force that the step holds, after the step before the start. A step is where a start is
+  found; the frame was sent before it, and it is the frame's own moment the car was at."""
   t, enable = sig.raw(prefix, "wire/angle", "enable")
   _, cmd = sig.raw(prefix, "wire/angle", "cmd")
   times, commands = np.full(len(starts), NAN), np.full(len(starts), NAN)
   if len(t) == 0 or len(enable) != len(t) or len(cmd) != len(t):
     return times, commands
   for k, step in enumerate(np.asarray(starts, dtype=int).tolist()):
-    sent = np.flatnonzero((t > grid[step] - DT + 1e-9) & (t <= grid[step] + 1e-9) & (enable == 1.0))
-    if len(sent):
-      times[k], commands[k] = t[sent[0]], cmd[sent[0]]
+    first = None
+    for i in np.flatnonzero((t > grid[step] - DT + 1e-9) & (t <= grid[step] + 1e-9))[::-1].tolist():
+      if enable[i] != 1.0:
+        break
+      first = i
+    if first is not None:
+      times[k], commands[k] = t[first], cmd[first]
   return times, commands
 
 
@@ -774,21 +801,24 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float) -> dict[str, floa
   # steps alone are held to is not met by them. So the lowest is taken over the steps and over the build's
   # own samples and frames between the first step and the last of the part, each by its own flag.
   w0, w1 = (float(x) for x in scene.scenario["window"])
-  boundary = float(grid[end]) if len(grid) else w1
+  # With no recorded rest and no takeover the whole window is approach, what follows its last step included.
+  parted = scene.rest is not None or scene.takeover is not None
+  boundary = float(grid[end]) if len(grid) and parted else w1
 
   def lowest(steps, native):
     values = np.concatenate([steps[np.isfinite(steps)], native[np.isfinite(native)]])
     return float(values.min()) if len(values) else NAN
 
-  def own(prefix_name, flag, column, after, until):
+  def own(prefix_name, flag, column, after, until, first=False):
     t, value = sig.raw("out", prefix_name, column)
     _, in_force = sig.raw("out", prefix_name, flag)
     if len(t) == 0 or len(in_force) != len(t) or len(value) != len(t):
       return np.zeros(0)
-    return value[(t > after) & (t <= until) & (in_force == 1.0)]
+    return value[((t > after) | (first & (t == after))) & (t <= until) & (in_force == 1.0)]
 
-  out["accel_request_min"] = lowest(controller[span][active[span]], own("carControl", "longActive", "accel", w0, boundary))
-  out["wire_accel_min"] = lowest(request[span][on[span]], own("wire/accel", "enable", "cmd", w0, boundary))
+  # (the approach has the window's first moment, and every sample of it: a step holds only the last of them)
+  out["accel_request_min"] = lowest(controller[span][active[span]], own("carControl", "longActive", "accel", w0, boundary, first=True))
+  out["wire_accel_min"] = lowest(request[span][on[span]], own("wire/accel", "enable", "cmd", w0, boundary, first=True))
   out["plan_accel_min"] = float(np.nanmin(plan[span])) if np.isfinite(plan[span]).any() else NAN
   # The same after the recorded rest or takeover, over every step there at which the request is in force:
   # the strongest braking of the rest of the window. A limit on braking that holds for the whole window

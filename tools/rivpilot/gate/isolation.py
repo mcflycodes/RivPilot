@@ -67,11 +67,17 @@ def under(path: str, where: str) -> bool:
 def passes_through(path: str | os.PathLike, root: str) -> bool:
   """Whether the way to this path leads through root: the path itself, where it ends up, or any link on the
   way that is kept there or points there. A link kept in root says where the path goes, and root is anyone's
-  to write. More links than a path can have is taken as leading through it."""
-  rest = list(Path(os.path.abspath(path)).parts[1:])
+  to write. More links than a path can have is taken as leading through it.
+
+  The path is walked as it is written. A ".." is taken where the walk has come to, after the links before it
+  were followed, and never struck out against the name before it: that name may be a link into root."""
+  written = os.fspath(path)
+  rest = [part for part in (written if os.path.isabs(written) else os.path.join(os.getcwd(), written)).split("/") if part not in ("", ".")]
   at, links = "/", 0
   while rest:
     part = rest.pop(0)
+    if part in ("", "."):
+      continue
     if part == "..":
       at = os.path.dirname(at)
       continue
@@ -83,7 +89,7 @@ def passes_through(path: str | os.PathLike, root: str) -> bool:
       if links > 40:
         return True
       target = os.readlink(step)
-      rest = [*Path(target).parts[1:], *rest] if os.path.isabs(target) else [*Path(target).parts, *rest]
+      rest = [*target.split("/"), *rest]
       at = "/" if os.path.isabs(target) else at
     else:
       at = step

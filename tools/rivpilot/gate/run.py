@@ -599,6 +599,18 @@ def replay_in(own: Path, build: dict, job: dict, nonce: str, timeout_s: float, r
   return checked_result(own, nonce, segments, failure)
 
 
+def private_file(path: Path, text: str) -> None:
+  """Write a file only its owner reads, as a new file of that name. Whatever had the name before is taken
+  away first and never written to or through: a file left there keeps the mode it had, and a link would send
+  the text to where it points. A name that is taken again before the file is made is an error (OSError)."""
+  try:
+    os.unlink(path)
+  except FileNotFoundError:
+    pass
+  with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w") as f:
+    f.write(text)
+
+
 def work_in(own: Path, build: dict, job: dict, timeout_s: float, recordings: Recordings, said: dict | None = None) -> str | None:
   """Run the worker on a job in a directory of its own, to its end, in a sandbox of its own (isolation.py).
   Returns why it failed, or None."""
@@ -613,8 +625,7 @@ def work_in(own: Path, build: dict, job: dict, timeout_s: float, recordings: Rec
   heard: dict = {} if said is None else said
   drained = False
   try:
-    job_path.touch(mode=0o600)
-    job_path.write_text(json.dumps(job))  # it holds the device params
+    private_file(job_path, json.dumps(job))  # it holds the device params
     # what the replay reads: the worker and what stands beside it, the interpreter, the recordings
     command, failure = SANDBOX.command([build["python"], str(WORKER), str(job_path)], own, build["tree"], reads(build, job))
     proc = None if command is None else recordings.start(command, cwd=build["tree"], env=env, stdout=subprocess.PIPE,
