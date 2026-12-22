@@ -287,14 +287,33 @@ class TestStayingOn(TwelveVoltCase):
     self.params.put_bool("DisablePowerDown", True, block=True)
     assert self.drive(pm, 12.4, 30, off_ts=off_ts, fresh=False) is None
 
-  def test_gap_restarts_the_shutdown_timer(self):
+  def test_gap_with_recovery_restarts_the_shutdown_timer(self):
     self.enable()
     pm = self.make_pm()
     off_ts = self.clock.t
     volts = (SHUTDOWN_FLOOR_V + HARD_FLOOR_V) / 2
     assert self.drive(pm, volts, SHUTDOWN_FLOOR_S - 60, off_ts=off_ts) is None
     assert self.drive(pm, volts, 30, off_ts=off_ts, fresh=False) is None
-    assert self.drive(pm, volts, 120, off_ts=off_ts) is None  # counted again from the first sample after the gap
+    assert self.drive(pm, 12.4, DT, off_ts=off_ts) is None  # back above the floor after the gap: a new stretch
+    assert self.drive(pm, volts, 120, off_ts=off_ts) is None  # counted again from there
+
+  def test_flickering_low_stream_still_shuts_down(self):
+    """31 s of low reports, a 3 s gap, again and again: each reconnect is reliable again, but the low stretch is one."""
+    self.enable()
+    self.params.put("MaxTimeOffroad", 5, block=True)  # expired below, and the energy estimate is empty
+    pm = self.make_pm()
+    pm.car_battery_capacity_uWh = 0
+    off_ts = self.clock.t
+    assert self.drive(pm, 12.4, DELAY_SHUTDOWN_TIME_S + 100, off_ts=off_ts) is None
+    first_low = self.clock.t - off_ts
+    volts = (SHUTDOWN_FLOOR_V + HARD_FLOOR_V) / 2
+    shutdown = None
+    for _ in range(round(60 * 60 / 34)):
+      shutdown = shutdown or self.drive(pm, volts, 31, off_ts=off_ts)
+      shutdown = shutdown or self.drive(pm, volts, 3, off_ts=off_ts, fresh=False)
+      if shutdown:
+        break
+    assert shutdown is not None and shutdown - first_low <= SHUTDOWN_FLOOR_S + STALE_FALLBACK_S
 
   def test_short_gap_is_bridged(self):
     self.enable()

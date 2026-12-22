@@ -251,6 +251,7 @@ class TwelveVoltMonitor:
     self.run_start = 0.
     self.reliable = False
     self.grace_from: float | None = None
+    self.floor_carry: float | None = None  # the 10-minute floor's start, kept across a gap in a low stretch
     self.filtered_v: float | None = None
     self.floor_hold = Hold(SHUTDOWN_FLOOR_S)
     self.hard_hold = Hold(HARD_FLOOR_CONFIRM_S)
@@ -292,10 +293,16 @@ class TwelveVoltMonitor:
         self.grace_from = self.last_valid
       self.reliable = False
       self.last_valid = None
+      low = self.filtered_v is not None and self.filtered_v < SHUTDOWN_FLOOR_V
+      self.floor_carry = self.floor_hold.since if low else None
       self._restart()
     if voltage_v is not None:
       if self.last_valid is None:
         self.run_start = now
+        # still low after the gap: the low stretch goes on, so a flickering stream cannot restart the 10 minutes
+        if self.floor_carry is not None and voltage_v < SHUTDOWN_FLOOR_V:
+          self.floor_hold.since = self.floor_carry
+        self.floor_carry = None
       self.last_valid = now
       self.filtered_v = voltage_v if self.filtered_v is None else \
         voltage_v * LOW_PASS_K + self.filtered_v * (1 - LOW_PASS_K)
@@ -318,6 +325,7 @@ class TwelveVoltMonitor:
     self.last_valid = None
     self.reliable = False
     self.grace_from = None
+    self.floor_carry = None
     self._restart()
 
   # --- log and alert
