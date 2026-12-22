@@ -6428,7 +6428,7 @@ class TestTheSandboxOnDisk(RunnerCase):
     # What the replay reads of the host's /tmp is put back by its own path and to read only: not the directory
     # above it, not /tmp itself, and nothing twice. Its own directory is all it may write.
     binds = [(a, command[i + 1]) for i, a in enumerate(command) if a in ("--bind", "--ro-bind")]
-    self.assertEqual(sorted(b for b in binds if b[1].startswith("/tmp/")),
+    self.assertEqual(sorted(b for b in binds if b[0] == "--ro-bind" and b[1].startswith("/tmp/")),
                      [("--ro-bind", "/tmp/pack/a"), ("--ro-bind", "/tmp/pack/b/seg"), ("--ro-bind", "/tmp/trees/one")])
     self.assertEqual([b[1] for b in binds if b[0] == "--bind"], [str(own)] if str(own).startswith("/tmp/") else [])
     self.assertEqual(sorted(json.loads(command[command.index("--") + 3])["kept"]["/tmp"]), sorted({b[1].split("/")[2] for b in binds}))
@@ -6711,9 +6711,11 @@ class TestEachReplayInItsOwnSandbox(RunnerCase):
 
   def interrupted(self, how):
     """The gate itself, as a process of its own, ended while its replays run."""
-    driver = "import sys; from pathlib import Path; from tools.rivpilot.gate import run; run.WORKER = Path(sys.argv[1]); sys.exit(run.main(sys.argv[2:]))"
+    # as in sandbox(): the stand-in worker notes its starts beside the trees, which may lie in the host's /tmp
+    driver = ("import sys; from pathlib import Path; from tools.rivpilot.gate import isolation, run; run.WORKER = Path(sys.argv[1]); "
+              + "run.SANDBOX = isolation.Sandbox(writable=[sys.argv[2]]); sys.exit(run.main(sys.argv[3:]))")
     env = {**os.environ, "GATE_ISO": "mark,beat,hang", "GATE_FAKE": ":"}
-    gate = subprocess.Popen([sys.executable, "-c", driver, str(self.root / "fake" / "worker.py"), "--manifest", self.manifest("one", "two"),
+    gate = subprocess.Popen([sys.executable, "-c", driver, str(self.root / "fake" / "worker.py"), self.dir.name, "--manifest", self.manifest("one", "two"),
                              "--baseline", str(self.root / "same"), "--candidate", str(self.root / "same2"), "--out", str(self.root / "out"),
                              "--jobs", "4"], cwd=run.ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     try:
