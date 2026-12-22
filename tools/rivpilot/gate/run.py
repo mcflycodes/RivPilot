@@ -79,6 +79,9 @@ def file_sha256(path: Path) -> str | None:
     return None
 
 
+NOT_LOOKED_AT = "git was told not to look at"
+
+
 def repo_state(path: Path) -> tuple[str, str, bool] | str:
   """(commit, digest of everything git can see, dirty) of the repository whose top level is path, or the
   reason it has none. The digest covers the commit, every change to tracked files and the content of every
@@ -87,6 +90,15 @@ def repo_state(path: Path) -> tuple[str, str, bool] | str:
   if top is None or Path(top).resolve() != path.resolve():
     return f"{path} is not the top of a git checkout"
   commit = git(path, "rev-parse", "HEAD")
+  # A file git was told not to look at (assume-unchanged, skip-worktree, or held valid for a file monitor) is
+  # left out of every diff: what it holds is then not known to be what was committed.
+  for listing in ("-v", "-f"):
+    flags = git_bytes(path, "ls-files", listing, "-z")
+    if flags is None:
+      return f"git could not list the files of {path}"
+    unseen = sorted(os.fsdecode(entry[2:]) for entry in flags.split(b"\0") if entry[:1].islower() or entry[:1] == b"S")
+    if unseen:
+      return f"{NOT_LOOKED_AT} {len(unseen)} tracked files of {path.name} (the first: {unseen[0]}), so they cannot be held against the commit"
   diff = git_bytes(path, "diff", "HEAD", "--binary", "--no-ext-diff", "--ignore-submodules=all")
   untracked = git_bytes(path, "ls-files", "--others", "--exclude-standard", "-z")
   if not commit or diff is None or untracked is None:
@@ -147,7 +159,7 @@ def tree_state(tree: Path) -> dict:
       where = prefix + name
       sub = repo_state(repo / name)
       if isinstance(sub, str):
-        return missing(f"submodule {where} is not checked out")
+        return missing(f"submodule {where}: {sub}" if sub.startswith(NOT_LOOKED_AT) else f"submodule {where} is not checked out")
       h.update(f"\0{where}\0{sub[0]}\0{sub[1]}".encode())
       dirty = dirty or sub[2] or sub[0] != recorded.get(name)
       pending.append((repo / name, where + "/"))
@@ -218,6 +230,8 @@ class Recordings:
     self.not_identified: set[tuple] = set()
     # recordings a worker read the car of and found no number for: nothing more to ask, and nothing to look for
     self.without_number: set[tuple] = set()
+    # recordings whose bytes were found changed while the run was going: whose car they are is not known any more
+    self.changed: set[str] = set()
 
   @property
   def unidentified(self) -> int:
@@ -228,19 +242,36 @@ class Recordings:
     """A worker read the car of this recording and said what its number is (did), or ended without that."""
     if key is not None:
       with self.lock:
-        (self.identified if did else self.not_identified).add(key)
+        (self.identified if did and not self.changed.intersection(key) else self.not_identified).add(key)
 
   def has_none(self, key: tuple | None, found: bool | None = None) -> bool:
     """A worker read the car of this recording and the recording gives no number for it. found: note that."""
     with self.lock:
       if key is not None and found:
         self.without_number.add(key)
-      return key is not None and key in self.without_number
+      return key is not None and key in self.without_number and not self.changed.intersection(key)
 
   def knows(self, key: tuple | None) -> bool:
     """This run knows the number of the car of this recording, so it can be taken out wherever it stands."""
     with self.lock:
-      return key is not None and key in self.identified
+      return key is not None and key in self.identified and not self.changed.intersection(key)
+
+  def still(self, key: tuple | None) -> bool:
+    """Whether the recordings of this key hold the bytes this run first read. One that does not is another
+    recording under the same name: what the run was told of its car is not true of it, so from here on the
+    car of this key is not known, and no worker's word makes it known again."""
+    if key is None:
+      return False
+    for ref in key:
+      known = self.identity(ref)
+      if known is not None and file_sha256(Path(ref)) != known:
+        with self.lock:
+          self.changed.add(ref)
+          for told in [k for k in self.identified if ref in k]:
+            self.identified.discard(told)
+            self.not_identified.add(told)
+    with self.lock:
+      return not self.changed.intersection(key)
 
   def hide(self, text: str, key: tuple | None) -> str:
     """Text about a recording as it may be written: by value where the car's number is known, and without any
@@ -290,7 +321,9 @@ def reuse_key(build: dict, job: dict, recordings: Recordings) -> str | None:
   segments = [recordings.identity(s) for s in job["segments"]]
   if not build.get("identity") or any(s is None for s in segments):
     return None
-  return manifest_lib.digest([job, build["identity"], segments, *(file_sha256(WORKER.parent / name) for name in ("worker.py", "warm_start.py"))])
+  # and what it was replayed under: a result made in another sandbox, or in none, is not this replay's
+  return manifest_lib.digest([job, build["identity"], segments, SANDBOX.mark(),
+                              *(file_sha256(WORKER.parent / name) for name in ("worker.py", "warm_start.py"))])
 
 
 def read_json(path: Path) -> dict | None:
@@ -361,6 +394,9 @@ def reusable(out_dir: Path, key: str | None) -> dict | None:
     meta = read_json(out_dir / "meta.json")
     if key is None or meta is None or meta.get("key") != key or meta.get("status") != "ok":
       return None
+    mark = SANDBOX.mark()
+    if not mark.get("code") or meta.get("isolation") != mark:
+      return None  # it does not say it was replayed in the sandbox this run would use
     if start_report(meta) is None:
       return None  # it does not say how its replay started: replayed again, never taken as started as recorded
     signals = read_signals(out_dir / "signals.npz", meta.get("signals_sha256"))
@@ -397,7 +433,7 @@ RECORDED = "recorded_signals"
 LOG_DRAIN_S = 10.0
 
 
-def copy_redacted(source, log_path: Path, recordings: Recordings, key: tuple | None = None) -> None:
+def copy_redacted(source, log_path: Path, recordings: Recordings, key: tuple | None = None, said: dict | None = None) -> None:
   """What the worker and its processes print, line by line, with identification numbers taken out before a
   line reaches the disk. The raw output is never in a file, so a run that is interrupted leaves none behind.
 
@@ -422,6 +458,8 @@ def copy_redacted(source, log_path: Path, recordings: Recordings, key: tuple | N
             if isinstance(texts, list) and any(isinstance(text, str) and len(text) >= 6 for text in texts):
               recordings.told(key)
               known = True
+              if said is not None:
+                said["told"] = True  # this worker read the car and named its number: said, for this worker alone
             elif texts == []:
               recordings.has_none(key, True)
           continue
@@ -454,7 +492,10 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
     if earlier is not None and tree_changed(build) is None:
       # no worker replays, so none tells this run the car's number: ask for that alone
       identify(build, job, out_dir, timeout_s, recordings)
-      return {**earlier, "reused": True}
+      # A kept result is taken only when a worker of this run, in this run's sandbox, read the recording now
+      # and said whose car it is, and the recording still is the one that was read. Else it is replayed.
+      if (recordings.knows(car) or recordings.has_none(car)) and recordings.still(car):
+        return {**earlier, "reused": True}
   # whatever an earlier run left is gone before this one starts, and is never given this run's key
   with published(out_dir):
     for stale in (meta_path, signals_path):
@@ -463,20 +504,26 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
   nonce = secrets.token_hex(16)
   own = out_dir / f"run-{nonce}"
   own.mkdir()
+  said: dict = {}
   try:
-    meta, signals, failure, recorded = replay_in(own, build, job, nonce, timeout_s, recordings)
+    meta, signals, failure, recorded = replay_in(own, build, job, nonce, timeout_s, recordings, said)
     # the worker ran in the tree as it is now: a result is this build's only if the tree still is
     changed = tree_changed(build)
     if changed is not None:
       signals, failure = None, changed + (f" ({failure})" if failure else "")
     if failure is not None or signals is None:
-      out = {"status": "error", "error": recordings.hide(str(failure), car), "seconds": meta.get("seconds")}
+      # What a failed worker wrote is cleared by the number only when that very worker read the car and named
+      # it, and the recording still is the one this run read. A number another worker named is some other
+      # reading's: this worker may have read another car, and then nothing here knows what to look for.
+      said["sure"] = bool(recordings.still(car) and said.get("told") and recordings.knows(car))
+      hide = redact if said["sure"] else redact_unknown
+      out = {"status": "error", "error": hide(str(failure), recordings.secrets()), "seconds": meta.get("seconds")}
       with published(out_dir):
         signals_path.unlink(missing_ok=True)
-        write_json(meta_path, out, recordings.secrets(), unknown=not recordings.knows(car))
+        write_json(meta_path, out, recordings.secrets(), unknown=not said["sure"])
       # what the worker had read of the recording before it failed, for this run only: it is never kept
       return {**out, **recorded}
-    meta["key"] = key
+    meta["key"], meta["isolation"] = key, SANDBOX.mark()
     with published(out_dir):
       write_whole(signals_path, signals)
       write_json(meta_path, meta, recordings.secrets(), unknown=not recordings.knows(car))
@@ -486,9 +533,10 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
     # worker filters what it keeps; it is filtered here again, because nothing leaves the run's directory raw.
     with contextlib.suppress(OSError):
       os.replace(own / "worker.log", out_dir / "worker.log")
+    sure = said.get("sure", bool(said.get("told") and recordings.knows(car)))
     for kept in own.glob("*.stderr.txt"):
       with contextlib.suppress(OSError):
-        write_whole(out_dir / kept.name, recordings.hide(kept.read_text(errors="replace"), car).encode())
+        write_whole(out_dir / kept.name, (redact if sure else redact_unknown)(kept.read_text(errors="replace"), recordings.secrets()).encode())
     shutil.rmtree(own, ignore_errors=True)
 
 
@@ -507,32 +555,38 @@ def identify(build: dict, job: dict, out_dir: Path, timeout_s: float, recordings
       # the worker's line with the number is what counts: work_in notes whether it came
       work_in(own, build, {"identify": True, "id": job["id"], "segments": job["segments"], "out_dir": str(own), "tell_runner": True},
               timeout_s, recordings)
+      recordings.still(key)  # told of the recording as it was read at the run's start, or of no recording at all
     finally:
       shutil.rmtree(own, ignore_errors=True)
 
 
-def replay_in(own: Path, build: dict, job: dict, nonce: str, timeout_s: float, recordings: Recordings
+def replay_in(own: Path, build: dict, job: dict, nonce: str, timeout_s: float, recordings: Recordings, said: dict | None = None
               ) -> tuple[dict, bytes | None, str | None, dict]:
   """Run the worker in this invocation's directory: its result, its signals, why there is none, and what it
   kept of the recording alone when there is none."""
   segments = [recordings.identity(s) for s in job["segments"]]
   job = {**job, "out_dir": str(own), "nonce": nonce, "tell_runner": True}
-  failure = work_in(own, build, job, timeout_s, recordings)
+  failure = work_in(own, build, job, timeout_s, recordings, said)
   return checked_result(own, nonce, segments, failure)
 
 
-def work_in(own: Path, build: dict, job: dict, timeout_s: float, recordings: Recordings) -> str | None:
+def work_in(own: Path, build: dict, job: dict, timeout_s: float, recordings: Recordings, said: dict | None = None) -> str | None:
   """Run the worker on a job in a directory of its own, to its end, in a sandbox of its own (isolation.py).
   Returns why it failed, or None."""
   job_path = own / "job.json"
   car = tuple(job["segments"])
   env = {**os.environ, "PYTHONPATH": build["tree"], "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "PYTHONHASHSEED": "0"}
   env.pop("OPENPILOT_PREFIX", None)
+  # temporary files go to the replay's own /tmp, which is bounded and gone with it, and nowhere on the host
+  for name in ("TMPDIR", "TEMP", "TMP"):
+    env.pop(name, None)
   failure = None
   try:
     job_path.touch(mode=0o600)
     job_path.write_text(json.dumps(job))  # it holds the device params
-    needed = [WORKER, build["python"], *job["segments"], *(v for k, v in env.items() if k == "TMPDIR" and v)]
+    # what the replay reads: the worker and what stands beside it, the interpreter, the recordings
+    needed = [WORKER.parent, build["python"], Path(os.path.realpath(build["python"])).parent.parent,
+              *(s for s in job["segments"] if "://" not in s)]
     command, failure = SANDBOX.command([build["python"], str(WORKER), str(job_path)], own, build["tree"], needed)
     proc = None if command is None else recordings.start(command, cwd=build["tree"], env=env, stdout=subprocess.PIPE,
                                                          stderr=subprocess.STDOUT, start_new_session=True)
@@ -541,7 +595,7 @@ def work_in(own: Path, build: dict, job: dict, timeout_s: float, recordings: Rec
     elif proc is None:
       failure = "the run was stopped before this replay started"
     else:
-      copier = threading.Thread(target=copy_redacted, args=(proc.stdout, own / "worker.log", recordings, car), daemon=True)
+      copier = threading.Thread(target=copy_redacted, args=(proc.stdout, own / "worker.log", recordings, car, said), daemon=True)
       copier.start()
       try:
         # the worker's own status, and whether it ran isolated, are in the sandbox's receipt

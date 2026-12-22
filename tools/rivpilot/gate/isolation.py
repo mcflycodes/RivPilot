@@ -13,6 +13,7 @@ The first process inside, inbuild/isolated.py, confirms all of this before the w
 receipt beside the job. A replay without a receipt that confirms is not run and not counted. There is no other
 way to start a worker: a host where this cannot be done replays nothing.
 """
+import hashlib
 import json
 import os
 import secrets
@@ -59,16 +60,33 @@ def most_at_once(asked: int, memory: int | None = None) -> int:
   return max(1, min(asked, allowed))
 
 
+def under(path: str, where: str) -> bool:
+  return path == where or path.startswith(where + "/")
+
+
 class Sandbox:
-  def __init__(self, bwrap: str | None = None):
+  def __init__(self, bwrap: str | None = None, writable: Iterable[str | os.PathLike] = ()):
+    """writable: more of the host's /tmp a worker may write besides its own directory. The gate gives none."""
     self._bwrap = bwrap
+    self._writable = tuple(writable)
 
   def bwrap(self) -> str | None:
     return self._bwrap or shutil.which("bwrap")
 
+  def mark(self) -> dict:
+    """What a replay was made under, kept with its result: a result is reused only under the same."""
+    try:
+      wrapper = hashlib.sha256(WRAPPER.read_bytes() + Path(__file__).read_bytes()).hexdigest()
+    except OSError:
+      wrapper = None
+    return {"sandbox": "bwrap", "code": wrapper, "limits": {where: list(limit) for where, limit in LIMITS.items()}}
+
   def command(self, argv: list[str], own: Path, cwd: str, needed: Iterable[str | os.PathLike] = ()) -> tuple[list[str] | None, str | None]:
     """The command that runs argv isolated, with its receipt to be written in `own`; or why there is none.
-    `needed` are the host's files the replay reads or writes: those under a place that is replaced are put back."""
+
+    `needed` are the host's files the replay reads. Of a place that is replaced, exactly these are put back,
+    to read and not to write; the replay's own directory is the one thing there it may write. Nothing of the
+    host's shared memory is ever put back: a replay that needs a file there is not run."""
     bwrap = self.bwrap()
     if bwrap is None:
       return None, UNSUPPORTED + "bwrap (bubblewrap) is not installed"
@@ -79,13 +97,24 @@ class Sandbox:
       host = {"devices": {where: os.stat(where).st_dev for where in LIMITS},
               "pid_ns": os.readlink("/proc/self/ns/pid"), "mnt_ns": os.readlink("/proc/self/ns/mnt")}
       kept: dict[str, list[str]] = {where: [] for where in LIMITS}
-      for path in [*needed, own, cwd, WRAPPER]:
+      binds: list[tuple[str, str]] = []
+      written = [os.path.realpath(p) for p in (own, *self._writable)]
+      wanted = []
+      for path in [*written, *needed, cwd, WRAPPER.parent]:
         real = os.path.realpath(path)
-        for where in LIMITS:
-          if real.startswith(where + "/"):
-            top = real[len(where) + 1:].split("/")[0]
-            if top not in kept[where]:
-              kept[where].append(top)
+        if under(real, "/dev/shm"):
+          return None, f"a replay is given nothing of the host's shared memory, and {path} is there: it is not run"
+        if under(real, "/tmp") and real != "/tmp":  # the whole of /tmp is never put back: what is needed of it is named
+          wanted.append(real)
+      # outer before inner: a directory the replay may write stays writable inside one it may only read
+      for real in sorted(set(wanted), key=lambda path: (path.count("/"), path)):
+        how = "--bind" if real in written else "--ro-bind"
+        if any(under(real, outer) and (how == "--ro-bind" or outer_how == "--bind") for outer_how, outer in binds):
+          continue  # inside something that is put back already, with no fewer rights than it needs
+        binds.append((how, real))
+        top = real[len("/tmp") + 1:].split("/")[0]
+        if top not in kept["/tmp"]:
+          kept["/tmp"].append(top)
     except OSError as e:
       return None, UNSUPPORTED + str(e)
     spec = {"receipt": str(Path(own) / RECEIPT), "token": secrets.token_hex(16), "host": host,
@@ -94,9 +123,8 @@ class Sandbox:
     cmd = [bwrap, "--unshare-user", "--cap-add", "CAP_SYS_ADMIN", "--unshare-pid", "--die-with-parent", "--dev-bind", "/", "/", "--proc", "/proc"]
     for where, (size, _) in LIMITS.items():
       cmd += ["--size", str(size), "--tmpfs", where]
-    for where, tops in kept.items():
-      for top in tops:
-        cmd += ["--bind", f"{where}/{top}", f"{where}/{top}"]
+    for how, path in binds:
+      cmd += [how, path, path]
     return [*cmd, "--chdir", str(cwd), "--", argv[0], str(WRAPPER), json.dumps(spec), "--", *argv], None
 
   def failure(self, own: Path, code: int) -> str | None:
@@ -121,4 +149,7 @@ class Sandbox:
         if held["bytes"] > size * (1 - HEADROOM) or held["inodes"] > inodes * (1 - HEADROOM):
           return (f"the replay ran out of its own {where}, or nearly: {held['bytes']} bytes in {held['inodes']} files of "
                   + f"{size} and {inodes} allowed (worker status {status})")
+    # the sandbox ends with its worker's status: one that ended otherwise did not end the way its receipt says
+    if code != (status if 0 <= status < 256 else 128 - status):
+      return f"the sandbox ended with status {code}, which is not how its receipt says the worker ended ({status})"
     return None if status == 0 else f"worker exited with status {status}"

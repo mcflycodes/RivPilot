@@ -84,6 +84,10 @@ def check_limits(where: str, limits, settings: bool = True) -> None:
       continue
     if name not in compare.KNOWN_METRICS:
       raise ManifestError(f"{where}: {name} is neither a metric nor a setting ({', '.join(compare.SETTINGS)}) of the gate")
+    if settings and name in compare.PAIRED:
+      # bounds are held against each build's replay by itself, and this is a metric of the two together: how
+      # far the builds may be apart is a tolerance
+      raise ManifestError(f"{where}: {name} is a metric of the two builds together: it has a tolerance, and no limit of one build's replay")
     if settings and name in compare.RECORDED_METRICS:
       # bounds are held against each build's replay, and a replay has no such metric: the limit would bind nothing
       raise ManifestError(f"{where}: {name} is a metric of the recording: its limit belongs among recorded_bounds")

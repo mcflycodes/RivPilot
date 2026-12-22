@@ -72,6 +72,7 @@ if iso:
   seen = {"pid": os.getpid(), "pid_ns": os.readlink("/proc/self/ns/pid"), "shm": os.listdir("/dev/shm"), "tmp": sorted(os.listdir("/tmp")),
           "processes": len([p for p in os.listdir("/proc") if p.isdigit()]),
           "shm_limit": [os.statvfs("/dev/shm").f_blocks * os.statvfs("/dev/shm").f_frsize, os.statvfs("/dev/shm").f_files],
+          "tmpdir": os.environ.get("TMPDIR"),
           "name": "rivpilot-gate-test-" + job["nonce"]}
   with open(os.environ["GATE_FAKE_RUNS"] + ".iso", "a") as f:
     f.write(json.dumps(seen) + chr(10))
@@ -2209,6 +2210,9 @@ class Direct:
 
   def failure(self, own, code):
     return None if code == 0 else f"worker exited with status {code}"
+
+  def mark(self):
+    return {"sandbox": "none: a test of something else", "code": "test"}
 
 
 class RunnerCase(unittest.TestCase):
@@ -4500,20 +4504,30 @@ class TestReusedResultsKeepTheNumberOut(TestIdentificationNumbers):
     self.assertEqual(len(self.asked()), 1)
     self.assertFalse([n for n in names if "identify" in n])
 
-  def test_a_run_that_cannot_ask_says_so(self):
+  def test_a_run_that_cannot_ask_reuses_nothing(self):
+    # A kept result is taken only when a worker of this run read the recording and said whose car it is. Where
+    # none can, the scenario is replayed, and the replay's own worker says it.
     with mock.patch.dict(os.environ, {"GATE_FAKE_NO_IDENTITY": "1"}):
-      _, (code, started, _, _, out) = self.reusing()
+      _, (code, started, texts, names, out) = self.reusing()
     data = json.loads((out / "report.json").read_text())
-    self.assertEqual((code, started, data["run"]["reused"]), (0, 0, 2))
-    self.assertTrue(any("the recorded car could not be read for 1 recordings" in w for w in data["warnings"]))
-    self.assertEqual(len(self.asked()), 2)  # both builds were asked before it gave up
+    # the first build asked could not be told and was replayed; the other was replayed too, unless the first
+    # one's replay had named the car by then
+    self.assertEqual((code, started + data["run"]["reused"]), (0, 2))
+    self.assertGreaterEqual(started, 1)
+    self.assertFalse(any("could not be read" in w for w in data["warnings"]))
+    self.assertGreaterEqual(len(self.asked()), 1)
+    for text in texts + names:
+      self.clean(text, "a run that could not ask")
 
   def test_one_build_that_cannot_say_is_made_up_for_by_the_other(self):
     for failing in ("same", "same2"):
       with self.subTest(failing=failing):
         _, (code, started, texts, names, out) = self.reusing(fake=f"no-identity:{failing}")
         data = json.loads((out / "report.json").read_text())
-        self.assertEqual((code, started, data["run"]["reused"]), (0, 0, 2))
+        # the build that can say is reused; the other is too when the answer was there before it had to ask,
+        # and is replayed when it was asked first and could not say
+        self.assertEqual((code, started + data["run"]["reused"]), (0, 2))
+        self.assertGreaterEqual(data["run"]["reused"], 1)
         self.assertFalse(any("could not be read" in w for w in data["warnings"]))
         for text in texts + names:
           self.clean(text, "a run that reuses")
@@ -4680,6 +4694,26 @@ class TestVerifiedTree(unittest.TestCase):
   def test_a_checked_out_tree_at_its_commits_is_the_build(self):
     state, made = self.made_it(self.tree)
     self.assertEqual((state["dirty"], state["identity_missing"], run.not_its_commit(state), made), (False, None, "", True))
+
+  def test_a_file_git_was_told_not_to_look_at(self):
+    # git leaves such a file out of every diff, so a change to it would look like no change at all
+    clean = run.tree_state(self.tree)
+    for where, name in ((self.tree, "code.py"), (self.tree / "lib", "lib.py")):
+      for flag, undo in (("--assume-unchanged", "--no-assume-unchanged"), ("--skip-worktree", "--no-skip-worktree")):
+        with self.subTest(where=where.name, flag=flag):
+          git(where, "update-index", flag, name)
+          for content in (None, "x = 99\n"):  # flagged and untouched, then flagged and changed: git shows neither
+            original = (where / name).read_text()
+            if content is not None:
+              (where / name).write_text(content)
+            state, made = self.made_it(self.tree)
+            self.assertEqual((state["identity"], state["dirty"], made), (None, True, False))
+            self.assertIn("git was told not to look at 1 tracked files", state["identity_missing"])
+            self.assertIn(name, state["identity_missing"])
+            self.assertIsNotNone(run.tree_changed({"tree": str(self.tree), "seen": clean}))
+            (where / name).write_text(original)
+          git(where, "update-index", undo, name)
+          self.assertEqual(run.tree_state(self.tree), clean)
 
   def test_a_submodule_that_is_not_checked_out(self):
     clone = self.root / "clone"
@@ -5176,6 +5210,8 @@ class TestSettingsThatAreNotSettings(unittest.TestCase):
       "a tolerance on another metric of the recording": {"tolerances": {"lane_eligible_s": 1}},
       "a limit for a build on a metric of the recording": {"bounds": {"crawl": {"wheel_reversals": limit}}},
       "a limit for the recording on a metric of a build": {"recorded_bounds": {"crawl": {known: limit}}},
+      "a limit for a build on a metric of the two builds together": {"bounds": {"crawl": {"wire_angle_diff_p95abs": limit}}},
+      "the same, and optional": {"bounds": {"crawl": {"lat_active_mismatch_share": {"max": 0.1, "optional": True}}}},
       "tolerances misspelt": {"tolerancs": {known: 5}},
       "bounds misspelt": {"bound": {"crawl": {known: limit}}},
       "a default nobody knows": {"defaults": {"pre_rol_s": 5}},
@@ -5208,6 +5244,15 @@ class TestSettingsThatAreNotSettings(unittest.TestCase):
       recorded |= set(result["recorded"])
     self.assertEqual(recorded, set(compare.RECORDED_METRICS))
     self.assertEqual(per_build - compare.BUILD_METRICS, set())
+    # a metric of the two builds together has one value for the pair: it is in neither build's own, a limit
+    # of one build's replay would be held against nothing, and how far apart the builds may be is its tolerance
+    self.assertGreater(len(compare.PAIRED), 20)
+    self.assertLessEqual(compare.PAIRED, set(compare.TOLERANCES))
+    self.assertFalse(compare.PAIRED & compare.RECORDED_METRICS)
+    for name in sorted(compare.PAIRED):
+      with self.subTest(metric=name), self.assertRaises(manifest.ManifestError):
+        manifest.check_limits("a scenario", {name: {"max": 1.0}})
+      manifest.check_tolerances("a scenario", {name: 1.0})
     self.assertEqual(per_build & recorded, set())
     self.assertEqual(set(compare.TOLERANCES) - compare.BUILD_METRICS, set())
     built_in = {name for limits in compare.BOUNDS.values() for name in limits} - set(compare.SETTINGS)
@@ -6055,6 +6100,130 @@ def sandbox_works():
 
 
 @unittest.skipUnless(sys.platform == "linux", "the sandbox is made of Linux namespaces")
+class TestKeptResultsAndTheSandbox(RunnerCase):
+  """A kept result is of this replay only when it was made in the sandbox this run would use, and a worker of
+  this run read the recording now."""
+  TREES = ()
+
+  def setUp(self):
+    super().setUp()
+    for name in ("same", "same2"):
+      make_checkout(self.root / name, **{".gitignore": "__pycache__/\n"})
+      self.make_tree(self.root / name)
+      git(self.root / name, "add", "-A")
+      git(self.root / name, "commit", "-q", "-m", "environment")
+
+  def reused(self, sandbox=None, *extra):
+    before = len(self.started())
+    with mock.patch.object(run, "SANDBOX", sandbox) if sandbox is not None else contextlib.nullcontext():
+      code, data = self.gate("same2", "--reuse", *extra, ids=("one",))
+    return code, data["run"]["reused"], len(self.started()) - before, data
+
+  def test_a_result_made_in_another_sandbox_or_in_none_is_replayed(self):
+    self.assertEqual(self.reused()[:3], (0, 0, 2))
+    self.assertEqual(self.reused()[:3], (0, 2, 0))  # the same sandbox: reused
+    other = Direct()
+    other.mark = lambda: {"sandbox": "another", "code": "test"}
+    self.assertEqual(self.reused(other)[:3], (0, 0, 2))
+    self.assertEqual(self.reused(other)[:3], (0, 2, 0))
+    # a result that does not say what it was made under, as every result from before the sandbox, whatever its key
+    for role in ("baseline", "candidate"):
+      meta = json.loads((self.work(role) / "meta.json").read_text())
+      self.assertEqual(meta.pop("isolation"), other.mark())
+      (self.work(role) / "meta.json").write_text(json.dumps(meta))
+    self.assertEqual(self.reused(other)[:3], (0, 0, 2))
+    # and a sandbox that cannot say what it is vouches for nothing
+    nameless = Direct()
+    nameless.mark = lambda: {"sandbox": "bwrap", "code": None}
+    self.assertEqual(self.reused(nameless)[:3], (0, 0, 2))
+    self.assertEqual(self.reused(nameless)[:3], (0, 0, 2))
+
+  def test_the_real_sandbox_takes_nothing_made_without_it(self):
+    self.assertEqual(self.reused()[:3], (0, 0, 2))
+    for extra in ((), ("--release",), ("--strict",)):
+      with self.subTest(extra=extra), mock.patch.object(isolation.shutil, "which", return_value=None):
+        code, reused, started, data = self.reused(isolation.Sandbox(), *extra)
+        # nothing kept is taken, no worker can be started, and nothing passes
+        self.assertEqual((code, reused, started, data["counts"]["not_run"], data["counts"]["pass"]), (2, 0, 0, 1, 0))
+        self.assertIn("this host cannot isolate a replay", data["results"][0]["error"])
+
+  def test_the_key_names_the_sandbox(self):
+    build, job, recordings = {"identity": "i" * 32}, {"id": "one", "segments": [str(self.root / "segment.bin")]}, run.Recordings()
+    here = run.reuse_key(build, job, recordings)
+    other = Direct()
+    other.mark = lambda: {"sandbox": "another", "code": "test"}
+    with mock.patch.object(run, "SANDBOX", other):
+      self.assertNotEqual(run.reuse_key(build, job, recordings), here)
+    self.assertEqual(run.reuse_key(build, job, recordings), here)
+    mark = isolation.Sandbox().mark()
+    self.assertEqual((mark["sandbox"], mark["limits"], len(mark["code"])), ("bwrap", {w: list(v) for w, v in isolation.LIMITS.items()}, 64))
+    with mock.patch.dict(isolation.LIMITS, {"/dev/shm": (1 << 20, 64)}):
+      self.assertNotEqual(isolation.Sandbox().mark(), mark)
+
+  def test_a_recording_that_changed_is_nobodys_car_any_more(self):
+    recordings, segment = run.Recordings(), self.root / "segment.bin"
+    key = (str(segment),)
+    recordings.identity(str(segment))
+    recordings.learn(["ODDCAR0002"])
+    recordings.told(key)
+    self.assertTrue(recordings.still(key) and recordings.knows(key))
+    text = "card saw truckODDCAR0003x and ODDCAR0002"
+    self.assertEqual(recordings.hide(text, key), "card saw truckODDCAR0003x and [redacted]")
+    segment.write_bytes(b"another car's recording")
+    self.assertFalse(recordings.still(key))
+    self.assertFalse(recordings.knows(key))
+    self.assertEqual(recordings.unidentified, 1)
+    # nothing that could hold the other car's number is written, and the number the run does know still goes
+    self.assertNotIn("0003", recordings.hide("card saw truckODDCAR0000000000003x and ODDCAR0002", key))
+    self.assertNotIn("ODDCAR0002", recordings.hide(text, key))
+    recordings.told(key)  # no worker's word makes it known again, and none makes it a car without a number
+    recordings.has_none(key, True)
+    segment.write_bytes(b"recording")
+    self.assertFalse(recordings.knows(key) or recordings.has_none(key) or recordings.still(key))
+    self.assertFalse(recordings.still(None))
+
+  def test_a_recording_that_changed_is_replayed_and_not_reused(self):
+    self.assertEqual(self.reused()[:3], (0, 0, 2))
+    real = run.identify
+
+    def changing(build, job, out_dir, timeout_s, recordings):
+      recordings.identity(job["segments"][0])  # read at the run's start
+      (self.root / "segment.bin").write_bytes(b"another recording under the same name")
+      real(build, job, out_dir, timeout_s, recordings)
+    with mock.patch.object(run, "identify", changing):
+      code, reused, started, data = self.reused()
+    self.assertEqual((reused, started), (0, 2))  # nothing kept is taken for it
+    self.assertEqual((code, data["counts"]["pass"]), (2, 0))  # and what was replayed is not the recording this run first read
+    self.assertIn("changed while the gate ran", data["results"][0]["error"])
+
+  def test_what_a_failed_worker_wrote_is_cleared_without_another_workers_word(self):
+    # One worker reads the recording and names the car's number. Another, on the same recording, names none,
+    # prints a number inside a word and fails. It may have read another car: the number the run knows is not
+    # known to be this worker's, so nothing that could hold one is written.
+    other = "truckPLACEHOLDERNUMBER0003x"
+    for failing, first in (("same2", "the worker that named the car ran first"), ("same", "the failing worker ran first")):
+      for mode in ("says", "vin"):
+        with self.subTest(order=first, mode=mode):
+          out = self.root / f"out-{failing}-{mode}"
+          with contextlib.redirect_stdout(io.StringIO()), mock.patch.dict(os.environ, {"GATE_FAKE": f"{mode}:{failing}", "GATE_FAKE_SAYS": other}):
+            code = run.main(["--manifest", self.manifest("one"), "--baseline", str(self.root / "same"), "--candidate", str(self.root / "same2"),
+                             "--out", str(out), "--jobs", "1"])
+          self.assertEqual(code, 2)
+          written = {str(p.relative_to(out)): p.read_text(errors="replace") for p in out.rglob("*") if p.is_file() and p.suffix != ".npz"}
+          self.assertGreater(len(written), 4)
+          for name, text in written.items():
+            self.assertNotIn("PLACEHOLDERNUMBER0003", name + text)
+            self.assertNotIn("XXXXXXXXXXX000001", name + text)
+          self.assertIn("[withheld]" if mode == "says" else "[VIN]", written["report.json"])
+
+  def test_a_failed_worker_that_named_the_car_is_cleared_by_the_number(self):
+    # the worker that fails named its car first: the number goes by value, and the rest of its text is kept
+    with mock.patch.dict(os.environ, {"GATE_FAKE_SAYS": "truckXXXXXXXXXXX000001x and a note"}):
+      code, data = self.gate("same2", ids=("one",), fake="tells:same2")
+    self.assertEqual(code, 2)
+    self.assertIn("no DBC for truck[redacted]x and a note", data["results"][0]["error"])
+
+
 class TestTheSandboxOnDisk(RunnerCase):
   """What needs no sandbox to test: how one is asked for, what counts as one, and that a worker is never
   started without one."""
@@ -6085,8 +6254,8 @@ class TestTheSandboxOnDisk(RunnerCase):
   def test_the_command_asks_for_everything(self):
     own = self.root / "own"
     own.mkdir()
-    needed = ["/tmp/pack/a/seg", "/tmp/pack/b/seg", "/tmp"]
-    command, why = isolation.Sandbox("/x/bwrap").command(["/tree/python", "worker.py", "job.json"], own, "/tree", needed)
+    needed = ["/tmp/pack/a/seg", "/tmp/pack/b/seg", "/tmp/pack/a", "/tmp"]
+    command, why = isolation.Sandbox("/x/bwrap").command(["/tree/python", "worker.py", "job.json"], own, "/tmp/trees/one", needed)
     self.assertIsNone(why)
     assert command is not None
     for flag in ("--unshare-pid", "--unshare-user", "--die-with-parent"):
@@ -6094,14 +6263,60 @@ class TestTheSandboxOnDisk(RunnerCase):
     said = " ".join(command)
     for where, (size, _) in isolation.LIMITS.items():
       self.assertIn(f"--size {size} --tmpfs {where}", said)
-    # what the replay needs of the host's /tmp is put back, once, and nothing else of it
-    self.assertEqual(said.count("--bind /tmp/pack /tmp/pack"), 1)
+    # What the replay reads of the host's /tmp is put back by its own path and to read only: not the directory
+    # above it, not /tmp itself, and nothing twice. Its own directory is all it may write.
+    binds = [(a, command[i + 1]) for i, a in enumerate(command) if a in ("--bind", "--ro-bind")]
+    self.assertEqual(sorted(b for b in binds if b[1].startswith("/tmp/")),
+                     [("--ro-bind", "/tmp/pack/a"), ("--ro-bind", "/tmp/pack/b/seg"), ("--ro-bind", "/tmp/trees/one")])
+    self.assertEqual([b[1] for b in binds if b[0] == "--bind"], [str(own)] if str(own).startswith("/tmp/") else [])
+    self.assertEqual(sorted(json.loads(command[command.index("--") + 3])["kept"]["/tmp"]), sorted({b[1].split("/")[2] for b in binds}))
     end = command[command.index("--") + 1:]
     self.assertEqual((end[0], end[1], end[3:]), ("/tree/python", str(isolation.WRAPPER), ["--", "/tree/python", "worker.py", "job.json"]))
     spec = json.loads(end[2])
     self.assertEqual(spec["limits"], {where: list(limit) for where, limit in isolation.LIMITS.items()})
     self.assertEqual(spec["host"]["pid_ns"], os.readlink("/proc/self/ns/pid"))
     self.assertEqual(spec["token"], (own / "isolation.token").read_text())
+
+  def test_nothing_of_the_hosts_shared_memory_is_put_back(self):
+    own = self.root / "own"
+    own.mkdir()
+    sandbox = isolation.Sandbox("/x/bwrap")
+    for name, args in (("a recording", (own, "/tree", ["/dev/shm/pack/seg"])), ("the tree", (own, "/dev/shm/tree", [])),
+                       ("the work directory", (Path("/dev/shm/out/run-1"), "/tree", [])), ("the place itself", (own, "/tree", ["/dev/shm"]))):
+      with self.subTest(case=name), mock.patch.object(Path, "write_text") as written:
+        command, why = sandbox.command(["python", "worker.py"], *args)
+        self.assertIsNone(command)
+        self.assertIn("a replay is given nothing of the host's shared memory", str(why))
+        written.assert_not_called()
+    # and a writable place the caller asks for is refused the same way
+    command, why = isolation.Sandbox("/x/bwrap", writable=["/dev/shm/x"]).command(["python"], own, "/tree")
+    self.assertIsNone(command)
+
+  def test_the_replays_own_directory_stays_writable_inside_a_tree_it_may_only_read(self):
+    own = Path("/tmp/trees/one/out/work/run-1")
+    with mock.patch.object(Path, "write_text"):
+      command, _ = isolation.Sandbox("/x/bwrap").command(["python"], own, "/tmp/trees/one", [own / "job"])
+    assert command is not None
+    binds = [(a, command[i + 1]) for i, a in enumerate(command) if a in ("--bind", "--ro-bind")]
+    # outer first, and to read; then the inner one, to write; what lies inside that needs no bind of its own
+    self.assertEqual([b for b in binds if b[1].startswith("/tmp/")], [("--ro-bind", "/tmp/trees/one"), ("--bind", "/tmp/trees/one/out/work/run-1")])
+
+  def test_the_worker_is_given_no_temporary_directory_of_the_hosts(self):
+    seen, noted = {}, str(self.root / "env.json")
+
+    class Noting(Direct):
+      def command(self, argv, own, cwd, needed=()):
+        seen["needed"] = [str(n) for n in needed]
+        return [sys.executable, "-c", "import json, os, sys; json.dump({k: os.environ.get(k) for k in ('TMPDIR', 'TEMP', 'TMP')}, open(sys.argv[1], 'w'))",
+                noted], None
+    noting = Noting()
+    with mock.patch.object(run, "SANDBOX", noting), mock.patch.dict(os.environ, {"TMPDIR": str(self.root), "TEMP": "/tmp/t", "TMP": "/dev/shm/t"}):
+      self.gate("same2", ids=("one",))
+    self.assertEqual(json.loads((self.root / "env.json").read_text()), {"TMPDIR": None, "TEMP": None, "TMP": None})
+    # what it is given to read: the worker's directory, the interpreter, the recording; no temporary directory
+    self.assertIn(str(self.root / "segment.bin"), seen["needed"])
+    self.assertIn(str(self.root / "fake"), seen["needed"])
+    self.assertFalse([n for n in seen["needed"] if n in (str(self.root), "/tmp/t", "/dev/shm/t")])
 
   def test_without_bwrap_there_is_no_command(self):
     with mock.patch.object(isolation.shutil, "which", return_value=None):
@@ -6124,6 +6339,12 @@ class TestTheSandboxOnDisk(RunnerCase):
       (ok, None),
       ({**ok, "worker_status": 3}, "worker exited with status 3"),
       ({**ok, "worker_status": -9}, "worker exited with status -9"),
+      # the sandbox itself ended another way than its receipt says the worker did: 1, 137, or not confirmed
+      ({**ok, "outer": 1}, "the sandbox ended with status 1, which is not how its receipt says the worker ended (0)"),
+      ({**ok, "outer": 137}, "which is not how its receipt says the worker ended (0)"),
+      ({**ok, "outer": isolation.NOT_CONFIRMED}, "which is not how its receipt says the worker ended (0)"),
+      ({**ok, "worker_status": 3, "outer": 0}, "the sandbox ended with status 0, which is not how its receipt says the worker ended (3)"),
+      ({**ok, "worker_status": -9, "outer": 9}, "which is not how its receipt says the worker ended (-9)"),
       ({**ok, "token": "other"}, "before the sandbox was confirmed"),
       ({"token": "t", "confirmed": False, "why": "/dev/shm is the host's"}, "cannot isolate a replay, so none is run here: /dev/shm is the host's"),
       ({**ok, "confirmed": "yes"}, "cannot isolate a replay"),
@@ -6138,8 +6359,11 @@ class TestTheSandboxOnDisk(RunnerCase):
       ([], "before the sandbox was confirmed"),
     ):
       with self.subTest(receipt=receipt):
+        status = receipt.get("worker_status", 0) if isinstance(receipt, dict) else 0
+        ends = status if isinstance(status, int) and 0 <= status < 256 else 128 - status if isinstance(status, int) else 0
+        outer = receipt.pop("outer", ends) if isinstance(receipt, dict) else 0
         (own / isolation.RECEIPT).write_text(json.dumps(receipt))
-        got = sandbox.failure(own, 0)
+        got = sandbox.failure(own, int(outer))
         self.assertEqual(got, expected) if expected is None or expected.startswith("worker") else self.assertIn(expected, str(got))
     (own / isolation.RECEIPT).write_text("{")
     self.assertIn("before the sandbox was confirmed", str(sandbox.failure(own, 0)))
@@ -6186,7 +6410,8 @@ class TestEachReplayInItsOwnSandbox(RunnerCase):
   writes only where the sandbox gave it a place of its own, and refuses anywhere else."""
 
   def sandbox(self):
-    return isolation.Sandbox()
+    # the stand-in worker notes its starts beside the trees, which a real worker has no business writing
+    return isolation.Sandbox(writable=[self.dir.name])
 
   def setUp(self):
     super().setUp()
@@ -6234,6 +6459,7 @@ class TestEachReplayInItsOwnSandbox(RunnerCase):
       self.assertEqual(record["shm"], [])  # empty for every worker, also with others writing the same name at once
       self.assertLess(record["processes"], 8)  # its own and no other
       self.assertEqual(record["shm_limit"], list(isolation.SHM_LIMIT))
+      self.assertIsNone(record["tmpdir"])  # temporary files go to its own /tmp
       self.assertNotIn(record["name"], record["tmp"])
     self.assert_nothing_on_the_host()
     self.assert_nothing_left_running(4)
