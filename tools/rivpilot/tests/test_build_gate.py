@@ -6009,6 +6009,9 @@ class TestPublicSegment(unittest.TestCase):
   """A real replay of a public recording of this car: a stock truck steered through the torque overlay, with
   the car's own cruise control. The recording carries a platform name from before the platform was renamed."""
   SEGMENT = "https://commadataci.blob.core.windows.net/openpilotci/regen5FCAC896BBE/2025-04-08--23-13-35/0/rlog.zst"
+  # The first segment of a public drive of this car, as its device recorded it: it holds the mark of the drive's
+  # start. The replay of it begins before that mark (the pre-roll reaches back past the first message).
+  FROM_START = "https://commadataci.blob.core.windows.net/openpilotci/bc095dc92e101734/000000db--ee9fe46e57/0/rlog.zst"
 
   @classmethod
   def setUpClass(cls):
@@ -6017,7 +6020,9 @@ class TestPublicSegment(unittest.TestCase):
     d = Path(cls.dir.name)
     scenario = {"kind": "control", "segments": [cls.SEGMENT], "window": [16895, 16935]}
     (d / "manifest.json").write_text(json.dumps({"version": 1, "name": "public", "defaults": {"pre_roll_s": 10, "post_roll_s": 1}, "scenarios": [
-      {**scenario, "id": "public-rivian", "fingerprint": "RIVIAN_R1"}, {**scenario, "id": "public-rivian-wrong-car", "fingerprint": "NOT_THIS_CAR"}]}))
+      {**scenario, "id": "public-rivian", "fingerprint": "RIVIAN_R1"}, {**scenario, "id": "public-rivian-wrong-car", "fingerprint": "NOT_THIS_CAR"},
+      {"kind": "control", "id": "public-rivian-from-start", "fingerprint": "RIVIAN_R1", "segments": [cls.FROM_START], "window": [16850, 16878],
+       "pre_roll_s": 32.5}]}))
     with contextlib.redirect_stdout(io.StringIO()):
       cls.code = run.main(["--manifest", str(d / "manifest.json"), "--baseline", str(run.ROOT), "--candidate", str(run.ROOT),
                            "--out", str(d / "out"), "--jobs", "2"])
@@ -6027,7 +6032,12 @@ class TestPublicSegment(unittest.TestCase):
 
   def test_a_build_against_itself_passes_and_compares_what_went_on_the_wire(self):
     result = self.results["public-rivian"]
-    self.assertEqual((result["verdict"], result["validity"], result["moved"]), ("PASS", "PASS", []))
+    # The segment begins mid-drive, and this build's planner makes a camera reader: what that reader held when
+    # the replay begins is not known, so the scenario is not judged. Nothing else is held against it, and
+    # everything is still compared.
+    self.assertEqual((result["verdict"], result["moved"]), ("INVALID", []))
+    history = worker.NO_HISTORY + "the replay does not begin where the drive began, so what the camera reader held when it begins is not known"
+    self.assertEqual(result["invalid"], [f"{role}: the replay did not start in the recorded state: {history}" for role in ("baseline", "candidate")])
     # the replay produced the planner, the radar and the learner
     compared = {m["metric"] for m in result["metrics"] if m["status"] == "same"}
     self.assertLessEqual({"plan_accel_min", "lead_present_share", "angle_offset_deg_end", "curvature_abs_peak"}, compared)
@@ -6068,7 +6078,23 @@ class TestPublicSegment(unittest.TestCase):
     for role in ("baseline", "candidate"):
       self.assertIn(f"{role}: RuntimeError: this build identifies the car as RIVIAN_R1, the manifest expects NOT_THIS_CAR", result["error"])
       self.assertFalse((self.work / role / "public-rivian-wrong-car" / "signals.npz").exists())
-    self.assertEqual((self.code, self.data["verdict"], self.data["counts"]["pass"], self.data["counts"]["not_run"]), (2, "NOT RUN", 1, 1))
+    self.assertEqual((self.code, self.data["verdict"], self.data["counts"]["pass"], self.data["counts"]["invalid"], self.data["counts"]["not_run"]),
+                     (2, "NOT RUN", 1, 1, 1))
+
+  def test_a_drive_replayed_from_its_start_is_judged(self):
+    """The same build against itself on a recording that begins where its drive began: the planner makes its
+    camera reader, the reader is fed the recorded CAN on the replay's clock, the history is whole, and the
+    scenario passes. In both builds, by what each replay wrote down itself."""
+    result = self.results["public-rivian-from-start"]
+    self.assertEqual((result["verdict"], result["validity"], result["moved"], result["invalid"]), ("PASS", "PASS", [], []))
+    for role in ("baseline", "candidate"):
+      with self.subTest(role=role):
+        meta = json.loads((self.work / role / "public-rivian-from-start" / "meta.json").read_text())
+        self.assertEqual((meta["status"], meta["unsettled"]), ("ok", []))
+        feed = [n for n in meta["notes"] if n.startswith("camera feed: the planner's reader drained the recorded CAN in ")]
+        self.assertEqual(len(feed), 1)
+        self.assertGreater(int(feed[0].split(" in ")[1].split(" cycles")[0]), 1000)
+        self.assertIn("camera history: the replay begins where the drive began and holds it whole up to its end, the car's messages included", meta["notes"])
 
 
 class FakeSignal:
@@ -9028,3 +9054,413 @@ class TestPathsAsTheyWereGiven(unittest.TestCase):
     (self.outside / "manifest.json").write_text(json.dumps(listed))
     with self.assertRaisesRegex(manifest.ManifestError, "host's shared memory"):
       manifest.load(str(self.outside / "manifest.json"))
+
+
+class TestTheCarsMessagesToThePlanner(unittest.TestCase):
+  """The Rivian planner reads the car's CAN by itself. A replay gives it the recorded messages as recorded,
+  and the log's time for its clock. Nothing it decides is given, and what cannot be shown is not judged."""
+  MODELS = (1000, 1050, 1100, 1150)  # ms: a model message starts each planner cycle
+  PLANNED = tuple(t * MS for t in MODELS)
+  FED = ["camera feed: the planner's reader drained the recorded CAN in 4 cycles, the first unread, on the replay's clock"]
+
+  def can(self, t_ms, valid=True, body=b"frame"):
+    data = b"%d|%d|%s" % (t_ms, valid, body)
+    m = message("can", t_ms, valid=valid)
+    m.as_builder = lambda: types.SimpleNamespace(to_bytes=lambda: data)
+    return m
+
+  @staticmethod
+  def parsed(m):
+    return types.SimpleNamespace(as_builder=lambda: types.SimpleNamespace(to_bytes=lambda: b"read:" + m.as_builder().to_bytes()))
+
+  def log(self, can=None):
+    can = [self.can(t) for t in range(990, 1150, 10)] if can is None else can
+    return sorted([*can, *(message("modelV2", t) for t in self.MODELS)], key=lambda m: m.logMonoTime)
+
+  def expected(self, msgs):
+    return worker.expected_drains(msgs, read=lambda data: b"read:" + data)
+
+  def planner(self, msgs, report, drains=1, clock="monotonic", reader=True, stale=()):
+    """A planner with a reader as the build has it, hooked, run over the log the way the engine feeds it.
+    stale: model messages (ms) the planner's subscriber does not show as new."""
+    queue = []
+    real = types.SimpleNamespace(
+      SubMaster=type("SubMaster", (), {"update": lambda self: None}), sub_sock=lambda name: name,
+      drain_sock_raw=lambda sock: [m.as_builder().to_bytes() for m in queue], drain_sock=lambda sock: [self.parsed(m) for m in queue])
+    cpu = types.SimpleNamespace(monotonic=lambda: 123.0, time=lambda: 5.0)
+    seen = []
+
+    class RivianSpeed:
+      @staticmethod
+      def create(cp, params):
+        return RivianSpeed() if reader else None
+
+      def __init__(self):
+        self.first = True
+
+      def update(self):
+        module = sys.modules[warm_start.CAMERA_READER]
+        if self.first:
+          module.messaging.drain_sock_raw("can")
+          self.first = False
+          return
+        module.messaging.drain_sock("can")
+        seen.append(getattr(module.time, clock)())
+
+    fake_module(self, warm_start.CAMERA_READER, RivianSpeed=RivianSpeed, time=cpu, messaging=real)
+    warm_start.camera_can({"report": str(report)})
+    sm = real.SubMaster()
+    sm.updated, sm.logMonoTime = {"modelV2": False}, {"modelV2": 0}
+    made = sys.modules[warm_start.CAMERA_READER].RivianSpeed.create("cp", "params")
+    for m in msgs:
+      if m.which() == "can":
+        queue.append(m)
+        continue
+      sm.updated["modelV2"] = m.logMonoTime // MS not in stale
+      if sm.updated["modelV2"]:
+        sm.logMonoTime["modelV2"] = m.logMonoTime
+      sm.update()
+      for _ in range(drains if made is not None else 0):
+        made.update()
+      queue.clear()
+    return seen
+
+  def notes(self, report, msgs=None, planned=PLANNED):
+    return worker.camera_feed_notes(report, self.expected(self.log() if msgs is None else msgs), planned)
+
+  def test_the_reader_gets_each_cycle_as_recorded_on_the_logs_clock(self):
+    msgs = self.log()
+    with tempfile.TemporaryDirectory() as d:
+      report = Path(d) / "camera_can.jsonl"
+      seen = self.planner(msgs, report)
+      # the clock is the model message's log time, in seconds: 50 ms a cycle, whatever the replay takes
+      self.assertEqual(seen, [t * MS * 1e-9 for t in self.MODELS[1:]])
+      expected = self.expected(msgs)
+      self.assertEqual([(e[0] // MS, e[1], e[2]) for e in expected], [(1000, "raw", 2), (1050, "events", 5), (1100, "events", 5), (1150, "events", 4)])
+      lines = [json.loads(line) for line in report.read_text().splitlines()]
+      # the hook says it is in place, the planner's decision is said, and every time given is written as it was given
+      self.assertEqual(lines[:2], [{"hook": True}, {"reader": True}])
+      self.assertEqual([line["clock"] for line in lines if isinstance(line, dict) and "clock" in line], [t * MS for t in self.MODELS[1:]])
+      self.assertEqual(self.notes(report), (self.FED, [], True))
+
+  def test_a_last_drain_is_missing_only_for_a_cycle_that_was_abandoned(self):
+    drained = lambda n, plans: [worker.NO_FEED + f"the reader drained {n} times in a replay of 4 planner cycles that published {plans} plans"]  # noqa: E731
+    not_given = [worker.NO_FEED + "in planner cycle 3 the reader was not given the time of its model message, once it had drained and not before"]
+    order = [worker.NO_FEED + "the plans published are not one for each planner cycle in the cycles' order (one twice, an old one, or one for no cycle)"]
+    with tempfile.TemporaryDirectory() as d:
+      report = Path(d) / "camera_can.jsonl"
+      self.planner(self.log(), report)
+      lines = report.read_text().splitlines()
+      without = lambda n: report.write_text("\n".join(lines[:len(lines) - n]) + "\n")  # noqa: E731
+      # The last cycle published a plan: its drain and the time it was given are both there, or it is not settled
+      without(1)
+      self.assertEqual(self.notes(report), ([], not_given, False))
+      without(2)
+      self.assertEqual(self.notes(report), ([], drained(3, 4), False))
+      # It published none: the process was stopped in a cycle nothing came of, before the time or before the drain
+      for n in (1, 2):
+        without(n)
+        self.assertEqual(self.notes(report, planned=self.PLANNED[:-1])[1:], ([], True))
+      # two cycles without a plan, or without a drain, is not that
+      self.assertEqual(self.notes(report, planned=self.PLANNED[:-2])[1], [worker.NO_FEED + "2 planner cycles published no plan"])
+      without(4)
+      self.assertEqual(self.notes(report, planned=self.PLANNED[:-1])[1], drained(2, 3))
+      # Plans that do not stand for the cycles one by one hide a cycle that was not drained for:
+      without(2)  # (three drains)
+      for name, planned in (("one twice", (*self.PLANNED[:3], self.PLANNED[2])), ("an old one again", (*self.PLANNED[:3], self.PLANNED[0])),
+                            ("one out of order", (self.PLANNED[1], self.PLANNED[0], self.PLANNED[2])), ("one for no cycle", (*self.PLANNED[:3], 1125 * MS)),
+                            ("one left out in the middle", (self.PLANNED[0], self.PLANNED[2], self.PLANNED[3])),
+                            ("one more than there are cycles", (*self.PLANNED, 1200 * MS))):
+        with self.subTest(plans=name):
+          self.assertEqual(self.notes(report, planned=planned), ([], order, False))
+      # a drain more than there are cycles
+      report.write_text("\n".join([*lines, json.dumps([1200 * MS, "events", 0, worker.batch_digest([])]), json.dumps({"clock": 1200 * MS})]) + "\n")
+      self.assertEqual(self.notes(report)[1], drained(5, 4))
+      # two model messages of one time: a plan could be of either
+      twice = [*self.expected(self.log())[:3], self.expected(self.log())[2]]
+      self.assertEqual(worker.camera_feed_notes(report, twice, self.PLANNED[:3])[1],
+                       [worker.NO_FEED + "two planner cycles of the recording have one time, so a plan cannot be told to be of the one or the other"])
+
+  def test_one_digest_for_both_sides(self):
+    events = [b"a", b"bc", b""]
+    self.assertEqual(worker.batch_digest(events), warm_start.batch_digest(events))
+    self.assertNotEqual(worker.batch_digest(events), worker.batch_digest(events[::-1]))
+    self.assertNotEqual(worker.batch_digest([b"a", b"bc"]), worker.batch_digest([b"ab", b"c"]))
+
+  def test_what_was_drained_is_held_to_the_recording(self):
+    msgs = self.log()
+    with tempfile.TemporaryDirectory() as d:
+      report = Path(d) / "camera_can.jsonl"
+      self.planner(msgs, report)
+      differs = lambda cycle, what: [worker.NO_FEED + f"planner cycle {cycle} differs in {what}"]  # noqa: E731
+      times = range(990, 1150, 10)
+      cases = {
+        "the same messages, listed in another order": (self.log([self.can(t) for t in times][::-1]), None),
+        "a message that was not valid": (self.log([self.can(t, valid=t != 1070) for t in times]), differs(2, "the messages")),
+        "a message with other bytes": (self.log([self.can(t, body=b"other" if t == 1020 else b"frame") for t in times]), differs(1, "the messages")),
+        "a message 1 ms later, in the same cycle": (self.log([self.can(t + (t == 1020)) for t in times]), differs(1, "the messages")),
+        "a message that crossed into the next cycle": (self.log([self.can(1051 if t == 1050 else t) for t in times]), differs(1, "the number of messages")),
+        "a message less": (self.log([self.can(t) for t in times if t != 1120]), differs(3, "the number of messages")),
+        "a message less before the first drain": (self.log([self.can(t) for t in range(1000, 1150, 10)]), differs(0, "the number of messages")),
+      }
+      for name, (recording, unsettled) in cases.items():
+        with self.subTest(case=name):
+          got = self.notes(report, recording)
+          if unsettled is None:  # sorting by time puts the same messages in the same cycles: the recording is the same
+            self.assertEqual(got[1:], ([], True))
+          else:
+            self.assertEqual(got, ([], unsettled, False))
+      # the model message's time is part of it, and so is which drain is thrown away
+      expected = self.expected(msgs)
+      shifted = [[e[0] + (i == 2), *e[1:]] for i, e in enumerate(expected)]
+      self.assertEqual(worker.camera_feed_notes(report, shifted, [e[0] for e in shifted])[1], differs(2, "the time of its model message"))
+      self.assertEqual(worker.camera_feed_notes(report, [[e[0], "events", *e[2:]] for e in expected], self.PLANNED)[1], differs(0, "the kind of drain"))
+
+  def test_messages_with_one_time_keep_the_logs_order(self):
+    """The log's order decides, also between messages with the same time: a CAN message listed before the
+    model message of its time is of that cycle, one listed after it is of the next, and two CAN messages of
+    one time are drained in the order they are listed."""
+    model = lambda t: message("modelV2", t)  # noqa: E731
+    first, second = self.can(1050, body=b"first"), self.can(1050, body=b"second")
+    before = [self.can(990), model(1000), self.can(1010), first, second, model(1050), self.can(1060), model(1100), model(1150)]
+    after = [self.can(990), model(1000), self.can(1010), model(1050), first, second, self.can(1060), model(1100), model(1150)]
+    swapped = [self.can(990), model(1000), self.can(1010), second, first, model(1050), self.can(1060), model(1100), model(1150)]
+    for msgs in (before, after, swapped):
+      self.assertEqual(msgs, sorted(msgs, key=lambda m: m.logMonoTime))  # each is a log in time order: sorting keeps it as listed
+    self.assertEqual([e[2] for e in self.expected(before)], [1, 3, 1, 0])
+    self.assertEqual([e[2] for e in self.expected(after)], [1, 1, 3, 0])
+    with tempfile.TemporaryDirectory() as d:
+      report = Path(d) / "camera_can.jsonl"
+      self.planner(before, report)
+      self.assertEqual(self.notes(report, before)[1:], ([], True))
+      self.assertEqual(self.notes(report, after)[1], [worker.NO_FEED + "planner cycle 1 differs in the number of messages"])
+      self.assertEqual(self.notes(report, swapped)[1], [worker.NO_FEED + "planner cycle 1 differs in the messages"])
+
+  def test_the_time_the_reader_was_given_is_its_cycles(self):
+    msgs = self.log()
+    stale = worker.NO_FEED + "the camera reader drained without a new model message: its clock would be an old one"
+    with tempfile.TemporaryDirectory() as d:
+      report = Path(d) / "camera_can.jsonl"
+      # two drains in a cycle: the second has no model message of its own
+      self.planner(msgs, report, drains=2)
+      self.assertEqual(self.notes(report), ([], [stale] * 4, False))
+      # a model message the planner's subscriber does not show as new: the drain would be timed by the one before
+      report.unlink()
+      self.planner(msgs, report, stale=(1100,))
+      self.assertEqual(self.notes(report), ([], [stale], False))
+      # What the reader was given is held to the recording as it was given, not as it should have been:
+      report.unlink()
+      self.planner(msgs, report)
+      lines = report.read_text().splitlines()
+      at = lines.index(json.dumps({"clock": 1100 * MS}))
+      not_given = lambda cycle: [worker.NO_FEED + f"in planner cycle {cycle} the reader was not given the time of its model message, "  # noqa: E731
+                                 + "once it had drained and not before"]
+      for name, changed, why in (("the time of the cycle before", [*lines[:at], json.dumps({"clock": 1050 * MS}), *lines[at + 1:]], not_given(2)),
+                                 ("a nanosecond off", [*lines[:at], json.dumps({"clock": 1100 * MS + 1}), *lines[at + 1:]], not_given(2)),
+                                 ("no time at all in a cycle that drained", [*lines[:at], *lines[at + 1:]], not_given(2)),
+                                 ("a second, other time in one cycle", [*lines[:at + 1], json.dumps({"clock": 1150 * MS}), *lines[at + 1:]], not_given(2)),
+                                 ("a time before the first drain", [*lines[:2], json.dumps({"clock": 1000 * MS}), *lines[2:]],
+                                  [worker.NO_FEED + "the reader was given a time before its first drain"]),
+                                 ("a time after the drain that is thrown away", [*lines[:3], json.dumps({"clock": 1000 * MS}), *lines[3:]], not_given(0)),
+                                 ("no time in the last cycle, which published a plan", lines[:-1], not_given(3)),
+                                 ("a time that is not a number of nanoseconds", [*lines[:at], json.dumps({"clock": 1.1}), *lines[at + 1:]],
+                                  [worker.NO_FEED + "a line of the hook's report cannot be read"])):
+        with self.subTest(case=name):
+          report.write_text("\n".join(changed) + "\n")
+          self.assertEqual(self.notes(report), ([], why, False))
+      # the same time twice in its own cycle is the reader asking twice (it does after an exception): nothing differs
+      report.write_text("\n".join([*lines[:at + 1], lines[at], *lines[at + 1:]]) + "\n")
+      self.assertEqual(self.notes(report), (self.FED, [], True))
+      # a clock the replay cannot say: reported by the hook, and it stops the reader
+      report.unlink()
+      with self.assertRaises(AttributeError):
+        self.planner(msgs, report, clock="time")
+      self.assertEqual(self.notes(report), ([], [worker.NO_FEED + "the camera reader asks its clock for time, which the replay cannot say"], False))
+      # the time, asked before any model message started a cycle
+      report.unlink()
+      self.planner([], report)
+      with self.assertRaises(RuntimeError):
+        sys.modules[warm_start.CAMERA_READER].time.monotonic()
+      self.assertEqual(self.notes(report)[1], [worker.NO_FEED + "the camera reader asked for the time before a model message had started a planner cycle"])
+
+  def test_a_report_with_nothing_in_it_says_nothing(self):
+    """No reader is a decision of the build, and it is said. A report that is missing, empty, or without the
+    hook's own line is a hook that was not there: never a planner without a reader."""
+    none = ["camera feed: this replay's planner decided on no camera reader, and nothing took the recorded CAN"]
+    with tempfile.TemporaryDirectory() as d:
+      report = Path(d) / "camera_can.jsonl"
+      # a planner that decides on no reader (another brand, or the limit switched off): said, and nothing is held against it
+      self.planner(self.log(), report, reader=False)
+      self.assertEqual(report.read_text().splitlines(), ['{"hook": true}', '{"reader": false}'])
+      self.assertEqual(self.notes(report), (none, [], False))
+      unreadable = ([], [worker.NO_FEED + "the hook in the planner left no report that can be read"], False)
+      report.unlink()
+      self.assertEqual(self.notes(report), unreadable)  # no report at all
+      report.write_text('{"hook": true}\n{"reader": true}\n[1000000000, "raw", 2')
+      self.assertEqual(self.notes(report), unreadable)
+      no_hook = "the report does not say that the hook was in place before the planner started"
+      for text, why in (("", no_hook), ('{"reader": false}\n', no_hook), ('{"reader": false}\n{"hook": true}\n', no_hook),
+                        ('{"hook": true}\n{"hook": true}\n{"reader": false}\n', no_hook),
+                        ('{"hook": true}\n', "the planner never said whether it made a camera reader"),
+                        ('{"hook": true}\n[1000000000, "raw", 0, "x"]\n', "the planner never said whether it made a camera reader"),
+                        ('{"hook": true}\n{"reader": true}\n{"reader": true}\n', "the planner decided on a reader more than once"),
+                        ('{"hook": true}\n{"reader": false}\n[1000000000, "raw", 0, "x"]\n',
+                         "something drained them or asked for the time in a planner that made no reader"),
+                        ('{"hook": true}\n{"reader": true}\n', "the reader drained 0 times in a replay of 4 planner cycles that published 4 plans"),
+                        ('{"hook": true}\n[1000000000, "raw", 0, "x"]\n{"reader": true}\n',
+                         "something drained them or asked for the time before the planner decided on a reader"),
+                        ('{"hook": true}\n{"reader": true}\n[1000000000, "raw", 0]\n', "a line of the hook's report cannot be read"),
+                        ('{"hook": true}\n{"reader": true}\n[1000000000, "raw", 0, "x", 1]\n', "a line of the hook's report cannot be read"),
+                        ('{"hook": true}\n{"reader": true}\n[1000000000.0, "raw", 0, "x"]\n', "a line of the hook's report cannot be read"),
+                        ('{"hook": true}\n{"reader": true}\n[1000000000, "other", 0, "x"]\n', "a line of the hook's report cannot be read"),
+                        ('{"hook": true}\n{"reader": true}\n"what"\n', "a line of the hook's report cannot be read"),
+                        ('{"hook": true}\n{"reader": 1}\n', "a line of the hook's report cannot be read"),
+                        ('{"hook": true}\n{"reader": null}\n', "a line of the hook's report cannot be read"),
+                        # the marker is true and nothing like it, alone in its line
+                        ('{"hook": 1}\n{"reader": false}\n', "a line of the hook's report cannot be read"),
+                        ('{"hook": 1.0}\n{"reader": false}\n', "a line of the hook's report cannot be read"),
+                        ('{"hook": "true"}\n{"reader": false}\n', "a line of the hook's report cannot be read"),
+                        ('{"hook": true, "reader": false}\n{"reader": false}\n', "a line of the hook's report cannot be read"),
+                        ('{"hook": true}\n{"reader": 0}\n', "a line of the hook's report cannot be read"),
+                        ('{"hook": true}\n{"reader": false, "problem": "x"}\n', "a line of the hook's report cannot be read"),
+                        ('{"hook": true}\n{"reader": false}\n{"problem": 3}\n', "a line of the hook's report cannot be read"),
+                        # a key twice in one line: the last would be taken, and the first gone
+                        ('{"hook": false, "hook": true}\n{"reader": false}\n', "the hook in the planner left no report that can be read"),
+                        ('{"hook": true}\n{"reader": true, "reader": false}\n', "the hook in the planner left no report that can be read"),
+                        ('{"hook": true}\n{"reader": true}\n{"clock": 1, "clock": 2}\n', "the hook in the planner left no report that can be read"),
+                        ('{"hook": true}\n{"reader": false}\n{"problem": "a", "problem": "b"}\n', "the hook in the planner left no report that can be read"),
+                        ('{"hook": true}\n{"reader": false}\n{"clock": NaN}\n', "the hook in the planner left no report that can be read")):
+        with self.subTest(report=text):
+          report.write_text(text)
+          self.assertEqual(self.notes(report), ([], [worker.NO_FEED + why], False))
+
+  def test_a_build_without_such_a_reader_is_left_alone(self):
+    with tempfile.TemporaryDirectory() as d:
+      report = Path(d) / "camera_can.jsonl"
+      with mock.patch.dict(sys.modules, {warm_start.CAMERA_READER: None}):
+        self.assertFalse(worker.planner_reads_can(["can", "modelV2"]))
+        warm_start.camera_can({"report": str(report)})
+      self.assertEqual(self.notes(report)[1], [worker.NO_FEED + "this build's camera reader is not one the replay can feed: ModuleNotFoundError"])
+      # a reader the hook cannot stand in front of (no create to hear its decision from): said, and not fed in silence
+      report.unlink()
+      fake_module(self, warm_start.CAMERA_READER, RivianSpeed=object, time=time, messaging=types.SimpleNamespace(SubMaster=object))
+      warm_start.camera_can({"report": str(report)})
+      self.assertEqual(self.notes(report)[1], [worker.NO_FEED + "this build's camera reader is not one the replay can feed: AttributeError"])
+    self.assertTrue(worker.planner_reads_can(["can", "modelV2"]))
+    self.assertFalse(worker.planner_reads_can(["modelV2"]))  # a build whose services have no CAN
+
+  def test_a_reader_that_could_not_be_looked_at_is_not_a_build_without_one(self):
+    name = warm_start.CAMERA_READER
+    self.assertEqual(worker.camera_reader(["can"]), (True, ""))
+    self.assertEqual(worker.camera_reader(["modelV2"]), (False, ""))
+
+    def probe(error):
+      with mock.patch.object(worker.importlib, "import_module", side_effect=error):
+        return worker.camera_reader(["can"])
+    # the build has no such module: it is the module that is not found, or a package it lies in
+    for missing in (name, name.rsplit(".", 1)[0], "openpilot"):
+      self.assertEqual(probe(ModuleNotFoundError(f"No module named {missing!r}", name=missing)), (False, ""))
+    # The module is there and something it needs is not, or it breaks while loading: not known
+    there = "the module of the reader is there and could not be loaded "
+    for missing in ("cereal", name + "_helper", name + ".part", "openpilot.selfdrive.controls.lib.other", None):
+      needs = f"(a module it needs, {missing}, is not found)" if missing else "(a module it needs is not found)"
+      self.assertEqual(probe(ModuleNotFoundError("No module named that", name=missing)), (None, there + needs))
+    for error in (ImportError("cannot import name"), SyntaxError("bad"), RuntimeError("at import"), AttributeError("x")):
+      self.assertEqual(probe(error), (None, there + f"({type(error).__name__} while it loaded)"))
+    # and the replay says that, in words of its own: nothing is fed, and the scenario is not judged. It does not
+    # say that a reader was fed something else than the recording, which nobody looked at
+    with mock.patch.object(worker.importlib, "import_module", side_effect=ModuleNotFoundError("No module named that", name="cereal")):
+      feed, unsettled = worker.camera_reader_state(["can"])
+    self.assertEqual((feed, unsettled), (False, [worker.NO_READER + there + "(a module it needs, cereal, is not found). Nothing was fed to it, "
+                                                 + "and the scenario is not judged"]))
+    self.assertIn("inconclusive", worker.NO_READER)
+    self.assertNotIn(worker.NO_FEED, unsettled[0])
+    self.assertEqual(worker.camera_reader_state(["can"]), (True, []))
+    self.assertEqual(worker.camera_reader_state(["modelV2"]), (False, []))
+    with mock.patch.object(worker.importlib, "import_module", side_effect=ModuleNotFoundError("No module named that", name=name)):
+      self.assertEqual(worker.camera_reader_state(["can"]), (False, []))  # no such reader: nothing is unsettled by that
+    fake_module(self, name)  # the module without the reader
+    without = "the module of the reader loads without the reader the replay knows (RivianSpeed)"
+    self.assertEqual(worker.camera_reader(["can"]), (None, without))
+    self.assertFalse(worker.planner_reads_can(["can"]))
+    self.assertEqual(worker.camera_reader_state(["can"]), (False, [worker.NO_READER + without + ". Nothing was fed to it, and the scenario is not judged"]))
+    self.assertIn("self.camera_feed, unknown = camera_reader_state(self.services)", Path(worker.__file__).read_text())
+
+  def drive(self, start="startOfRoute", start_ms=100, models=range(1000, 3000, 50), can=range(50, 3000, 10), more=()):
+    msgs = [message("modelV2", t) for t in models] + [c if hasattr(c, "which") else self.bus(c) for c in can] + list(more)
+    if start is not None:
+      msgs.extend(message("sentinel", t, type=start) for t in ([start_ms] if isinstance(start_ms, int) else start_ms))
+    return sorted(msgs, key=lambda m: m.logMonoTime)
+
+  @staticmethod
+  def bus(t_ms, valid=True, frames=1):
+    """A message of the car's bus as the log has it: a list of frames."""
+    return types.SimpleNamespace(logMonoTime=int(t_ms * MS), valid=valid, which=lambda: "can", can=[object()] * frames)
+
+  def test_history_is_the_whole_drive_or_it_is_not_known(self):
+    """What the reader held when the replay begins is known only when the replay begins where the drive did
+    and has all of it. Nothing a planner published stands in for that, for any build."""
+    whole = (["camera history: the replay begins where the drive began and holds it whole up to its end, the car's messages included"], [])
+    no = lambda why: ([], [worker.NO_HISTORY + why])  # noqa: E731
+    not_from_start = no("the replay does not begin where the drive began, so what the camera reader held when it begins is not known")
+    no_can = no("the car's messages do not begin where the drive began")
+    can_holes = lambda n: no(f"the car's valid messages that carry frames have {n} holes of more than 0.1 s up to the last model message")  # noqa: E731
+    self.assertIn("inconclusive", worker.NO_HISTORY)
+    self.assertEqual((worker.CAMERA_START_NS, worker.CAMERA_GAP_NS, worker.CAMERA_CAN_GAP_NS), (20_000 * MS, 1000 * MS, 100 * MS))
+    plan = lambda t, v: message("longitudinalPlanSP", t, vTarget=v)  # noqa: E731
+    late = lambda first: self.drive(models=range(first, first + 2000, 50), can=range(50, first + 2000, 10))  # noqa: E731
+    cases = {
+      "from the drive's start, whole": (self.drive(), whole),
+      "a replay that begins mid-drive": (self.drive(start=None), not_from_start),
+      "the start of a segment is not the start of the drive": (self.drive(start="startOfSegment"), not_from_start),
+      "the drive's start after the first model message replayed": (self.drive(start_ms=1001), not_from_start),
+      "the drive's start at the first model message": (self.drive(start_ms=1000), whole),
+      "two drives in one": (self.drive(start_ms=(100, 2000)), no("the recording marks the start of a drive 2 times, so it is not one drive")),
+      # the mark is there and the drive's first minutes are not
+      "the first model message two minutes after the start": (late(120_100), no(
+        "the first model message replayed comes 120 s after the drive began, so the drive's first part is missing")),
+      "the first model message 20 s after the start": (late(20_100), whole),
+      "and a millisecond more": (late(20_101), no("the first model message replayed comes 20 s after the drive began, so the drive's first part is missing")),
+      "a hole of more than a second": (self.drive(models=[*range(1000, 2000, 50), *range(2951, 4000, 50)], can=range(50, 4000, 10)), no(
+        "the model messages replayed have 1 holes of more than a second, so the reader did not read the whole drive")),
+      "exactly a second without a model message": (self.drive(models=[*range(1000, 2000, 50), *range(2950, 4000, 50)], can=range(50, 4000, 10)), whole),
+      "no model message": (self.drive(models=[]), no("no model message is replayed")),
+      # The car's messages, asked of the recording by itself: what is not in it was drained by nobody
+      "no message of the car": (self.drive(can=()), no_can),
+      "the car's messages begin 100 ms after the start": (self.drive(can=range(200, 3000, 10)), whole),
+      "the car's messages begin 101 ms after the start": (self.drive(can=range(201, 3000, 10)), no_can),
+      "100 ms without one": (self.drive(can=[*range(50, 1500, 10), *range(1590, 3000, 10)]), whole),
+      "101 ms without one": (self.drive(can=[*range(50, 1500, 10), *range(1591, 3000, 10)]), can_holes(1)),
+      "two such stretches": (self.drive(can=[*range(50, 1500, 10), *range(1591, 2000, 10), *range(2200, 3000, 10)]), can_holes(2)),
+      "101 ms of messages that are not valid": (self.drive(can=[self.bus(t, valid=not 1490 < t < 1591) for t in range(50, 3000, 10)]), can_holes(1)),
+      "one that is not valid among valid ones": (self.drive(can=[self.bus(t, valid=t != 1500) for t in range(50, 3000, 10)]), whole),
+      # a message that carries no frame covers nothing, valid or not
+      "101 ms of messages without a frame": (self.drive(can=[self.bus(t, frames=0 if 1490 < t < 1591 else 2) for t in range(50, 3000, 10)]), can_holes(1)),
+      "one without a frame among others": (self.drive(can=[self.bus(t, frames=int(t != 1500)) for t in range(50, 3000, 10)]), whole),
+      "none of them carries a frame": (self.drive(can=[self.bus(t, frames=0) for t in range(50, 3000, 10)]), no_can),
+      "the first frames come 101 ms after the start": (self.drive(can=[self.bus(t, frames=int(t >= 201)) for t in range(50, 3000, 10)]), no_can),
+      "messages whose frames cannot be counted": (self.drive(can=[message("can", t) for t in range(50, 3000, 10)]), no_can),
+      "they stop 101 ms before the last model message": (self.drive(can=range(50, 2850, 10)), can_holes(1)),
+      "they stop 100 ms before it": (self.drive(can=range(50, 2851, 10)), whole),
+      "only messages after the last model message": (self.drive(can=range(2960, 3200, 10)), no_can),
+      # Planners that agree are no evidence. The recorded one holds 20 and then, 930 ms on, a ceiling of 24.5;
+      # a replay that shares the 20 and then holds 29 has no such ceiling. And one that shares every value may
+      # hold a limit that is not binding yet.
+      "one speed in common before the planners part ways": (self.drive(start=None, more=[plan(1020, 20.0), plan(1950, 24.5)]), not_from_start),
+      "every speed in common": (self.drive(start=None, more=[plan(t, 29.0) for t in range(1000, 3000, 50)]), not_from_start),
+      "and they add nothing to a whole drive": (self.drive(more=[plan(1020, 20.0), plan(1950, 24.5)]), whole),
+    }
+    for name, (msgs, expected) in cases.items():
+      with self.subTest(case=name):
+        self.assertEqual(worker.camera_history(msgs), expected)
+    # one rule, the same for a build that made the recording and for one that did not: it is given the recording alone
+    self.assertEqual(worker.camera_history.__code__.co_varnames[:worker.camera_history.__code__.co_argcount], ("msgs",))
+
+  def test_only_the_planner_is_given_the_cars_messages(self):
+    made = lambda name: types.SimpleNamespace(pubs=["modelV2"], subs=[], config_callback=None, init_callback=None, timeout=1)  # noqa: E731
+    for feed, services, expected in ((True, ["can"], ["modelV2", "can"]), (False, ["can"], ["modelV2"])):
+      replay = worker.Replay.__new__(worker.Replay)
+      for name, value in {"pr": types.SimpleNamespace(get_process_config=made), "services": services, "job": {}, "camera_feed": feed}.items():
+        setattr(replay, name, value)
+      self.assertEqual(replay.config("plannerd").pubs, expected)
+      self.assertEqual(replay.config("controlsd").pubs, ["modelV2"])

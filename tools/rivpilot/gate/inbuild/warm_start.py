@@ -37,7 +37,23 @@ controlsd
                       state recorded before the window, and only if the replayed controller was regulating
                       before that cycle and the term is one its own limits allow. The build's step then
                       integrates, limits and resets it as it would any term of its own.
+plannerd
+  camera_can          Not state from before the replay, and not a one-time hook: an input and a clock. The
+                      Rivian planner reads the car's CAN by itself, on a socket of its own, for the speed
+                      limit its camera shows, and it measures how long a sign has been shown with the
+                      clock of the computer it runs on. The worker publishes the recorded CAN messages to
+                      the planner as they were recorded: in their order, with their time and validity, up
+                      to the model message that starts each planner cycle. The reader's own first drain,
+                      which it throws away, is its own. This hook gives the reader the log time of that
+                      model message as its clock, in place of the time the replay happens to take, and it
+                      writes down what each drain held and each time it gave, so that the worker can
+                      check them against the recording. It says that it is in place, and whether the
+                      planner made a reader, so that a report with nothing in it is never read as either.
+                      Nothing the reader decides is touched or given: no sign, no limit, no qualification.
+                      A reader that asks the clock for anything the replay cannot say
+                      fails, and that is reported.
 """
+import hashlib
 import importlib
 import json
 import os
@@ -404,9 +420,98 @@ def long_integrator(value):
   cls.update = update
 
 
+CAMERA_READER = "openpilot.selfdrive.controls.lib.rivian_speed"
+
+
+def batch_digest(events):
+  """One digest for the messages of a drain, in their order: of the bytes of each."""
+  return hashlib.sha256(b"".join(hashlib.sha256(bytes(e)).digest() for e in events)).hexdigest()
+
+
+def camera_can(value):
+  """value: {"report": path}. Lines written there, one at a time:
+  {"hook": true} when the hook is in place, before the planner starts;
+  {"reader": true or false} when the planner decides whether to make its camera reader;
+  [log time of the cycle's model message, "raw" or "events", count, digest] for each drain;
+  {"clock": ns} for each time the reader was given, as it was given;
+  {"problem": text} for anything that leaves the reader without the recorded input or the replay's clock."""
+  def say(line):
+    with open(value["report"], "a") as f:
+      f.write(json.dumps(line) + "\n")
+
+  try:
+    module = importlib.import_module(CAMERA_READER)
+    real_time, real = module.time, module.messaging
+    sub_master, create = real.SubMaster, module.RivianSpeed.create
+    drain, drain_raw, sm_update = real.drain_sock, real.drain_sock_raw, sub_master.update
+    real_time.monotonic  # noqa: B018
+  except (ImportError, AttributeError) as e:
+    return say({"problem": f"this build's camera reader is not one the replay can feed: {type(e).__name__}"})
+  now = [None]
+  fresh = [False]  # a model message has started a cycle that no drain has taken yet
+
+  def update(self, *args, **kwargs):
+    out = sm_update(self, *args, **kwargs)
+    try:
+      if self.updated["modelV2"]:
+        now[0], fresh[0] = int(self.logMonoTime["modelV2"]), True
+    except (KeyError, TypeError, AttributeError, ValueError):
+      pass
+    return out
+
+  def taken(kind, got, data):
+    # one drain for each model message: a second one in a cycle, or one with no new model message, would be
+    # timed by a model message that is not its own
+    if not fresh[0]:
+      say({"problem": "the camera reader drained without a new model message: its clock would be an old one"})
+    fresh[0] = False
+    say([now[0], kind, len(got), batch_digest(data)])
+    return got
+
+  class Clock:
+    @staticmethod
+    def monotonic():
+      if now[0] is None:
+        say({"problem": "the camera reader asked for the time before a model message had started a planner cycle"})
+        raise RuntimeError("the replay has no time yet")
+      say({"clock": now[0]})
+      return now[0] * 1e-9
+
+    def __getattr__(self, name):
+      say({"problem": f"the camera reader asks its clock for {name}, which the replay cannot say"})
+      raise AttributeError(name)
+
+  class Feed:
+    """The messaging module as the reader sees it. Everything is the build's own; the two drains also say what they held."""
+    @staticmethod
+    def drain_sock_raw(*args, **kwargs):
+      got = drain_raw(*args, **kwargs)
+      return taken("raw", got, got)
+
+    @staticmethod
+    def drain_sock(*args, **kwargs):
+      got = drain(*args, **kwargs)
+      return taken("events", got, [e.as_builder().to_bytes() for e in got])
+
+    def __getattr__(self, name):
+      return getattr(real, name)
+
+  def made(*args, **kwargs):
+    reader = create(*args, **kwargs)
+    say({"reader": reader is not None})  # said either way: no reader is a decision of the build, and no line is not
+    return reader
+
+  module.RivianSpeed.create = staticmethod(made)  # ty: ignore[invalid-assignment]
+  sub_master.update = update
+  module.time = Clock()  # ty: ignore[invalid-assignment]
+  module.messaging = Feed()  # ty: ignore[invalid-assignment]
+  say({"hook": True})
+
+
 HOOKS = {
   "card": {"lateral_permission": lateral_permission, "steer_channel": steer_channel},
   "controlsd": {"long_integrator": long_integrator},
+  "plannerd": {"camera_can": camera_can},
 }
 
 

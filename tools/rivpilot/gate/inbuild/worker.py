@@ -22,6 +22,7 @@ import base64
 import contextlib
 import hashlib
 import importlib
+import itertools
 import json
 import os
 import re
@@ -44,6 +45,16 @@ SEED_MAX_AGE_S = 0.05
 SEED_CYCLE_MAX_AGE_S = 0.02
 # What the recording shows of the start has to be from the start: the frames of its first control cycles.
 START_EVIDENCE_MAX_AGE_S = 0.05
+# The Rivian planner's own reader of the car's CAN, for the speed limit the camera shows (warm_start.camera_can),
+# and the longest the model messages of a replay may lie apart for the drive to be whole up to the window.
+CAMERA_READER = "openpilot.selfdrive.controls.lib.rivian_speed"
+CAMERA_GAP_NS = 1_000_000_000
+# What a drive's start looks like in a recording, with room: in the recordings looked at (this car's, public
+# and not) the first model message comes within seconds of the mark of the drive's start, and never more
+# than a third of this after it; the car's messages begin before that mark, and no two of them lie more than
+# about a third of this apart.
+CAMERA_START_NS = 20_000_000_000
+CAMERA_CAN_GAP_NS = 100_000_000
 STEER_START_NS = 1_000_000_000  # the first second of the replay: by then the rack has to have been seen steering (warm_start.py)
 PERMISSION_EVIDENCE_MAX_AGE_S = 0.25
 # s, a steering frame is of the request before it when it follows within two control cycles. Requests and
@@ -95,6 +106,7 @@ FIELDS = {
   },
   "controlsState": {"desiredCurvature": "desiredCurvature", "curvature": "curvature", "uiAccelCmd": "uiAccelCmd"},
   "longitudinalPlan": {"aTarget": "aTarget", "shouldStop": "shouldStop", "hasLead": "hasLead", "allowThrottle": "allowThrottle", "fcw": "fcw"},
+  "longitudinalPlanSP": {"vTarget": "vTarget"},  # the speed the planner holds the car to, the camera's ceiling included
   "radarState": {
     **{f"lead{i}.{k}": f"{name}.{v}" for i, name in enumerate(("leadOne", "leadTwo"))
        for k, v in {"status": "present|status", "dRel": "dRel", "vRel": "vRel", "vLead": "vLead", "aLeadK": "aLeadK", "modelProb": "modelProb",
@@ -382,6 +394,8 @@ class Replay:
     self.applied_params = 0
     self.hooks = None
     self.cycles = 0
+    self.camera_feed, unknown = camera_reader_state(self.services)
+    self.unsettled.extend(unknown)
 
   def __deepcopy__(self, memo):
     # the engine deep-copies each config, callbacks included; they must keep pointing at this one replay
@@ -392,6 +406,10 @@ class Replay:
     extra = EXTRA_SERVICES.get(name, {})
     cfg.pubs = list(cfg.pubs) + [s for s in extra.get("pubs", []) if s in self.services and s not in cfg.pubs]
     cfg.subs = list(cfg.subs) + [s for s in extra.get("subs", []) if s in self.services and s not in cfg.subs]
+    if name == "plannerd" and self.camera_feed and "can" not in cfg.pubs:
+      # The recorded CAN, to the planner's own socket. The engine publishes what it has queued for a process
+      # when the message that starts its cycle comes: each message as it is in the log, in the log's order.
+      cfg.pubs.append("can")
     if name == "card" and self.job.get("car_state_from", "log") == "log":
       # Open loop: the measured car state is an input. Leaving card's copy unwired keeps the logged one
       # flowing to the other processes, including what card derives from earlier in the drive (set speed).
@@ -518,7 +536,13 @@ class Replay:
     if "card" not in names and "CarParams" not in self.car_params:
       raise RuntimeError(f"stage {names} needs the CarParams of the replayed card: replay card in an earlier stage")
     cfgs = [self.config(n) for n in names]
-    hooks = {k: v for k, v in self.warm_start(wire).items() if k in names and v}
+    warm = {k: v for k, v in self.warm_start(wire).items() if k in names and v}
+    hooks = {k: dict(v) for k, v in warm.items()}
+    feed = Path(self.job["out_dir"]) / "camera_can.jsonl" if self.camera_feed and "plannerd" in names else None
+    if feed is not None:
+      # not a warm start: the planner's input and clock, whatever the job says of state from before the replay
+      feed.unlink(missing_ok=True)
+      hooks.setdefault("plannerd", {})["camera_can"] = {"report": str(feed)}
     swapped = {}
     try:
       for name in hooks:
@@ -526,8 +550,8 @@ class Replay:
         swapped[name] = process.module  # ty: ignore[missing-union-attribute]
         process.module = WARM_START  # ty: ignore[invalid-assignment]
       report = Path(self.job["out_dir"]) / f"warm_start.{'-'.join(names)}.jsonl"
+      report.unlink(missing_ok=True)
       if hooks:
-        report.unlink(missing_ok=True)
         os.environ[WARM_ENV] = json.dumps({"hooks": hooks, "modules": swapped, "report": str(report)})
       with outputs_with_their_cycle(self.pr) as cycles:
         outputs = self.pr.replay_process(cfgs, self.msgs, custom_params=dict(self.custom), captured_output_store=stderr_store,
@@ -536,10 +560,20 @@ class Replay:
         raise RuntimeError(f"{cycles['late']} messages of {names} were not there when the cycle that made them ended, "
                            + "so the processes after them may have run without them")
       self.cycles += cycles["cycles"]
-      if hooks:
-        notes, unsettled = hook_notes(hooks, report)
+      if warm:
+        notes, unsettled = hook_notes(warm, report)
         self.notes.extend(notes)
         self.unsettled.extend(unsettled)
+      if feed is not None:
+        planned = [int(m.longitudinalPlan.modelMonoTime) for m in outputs if m.which() == "longitudinalPlan"]
+        notes, unsettled, read = camera_feed_notes(feed, expected_drains(self.msgs), planned)
+        if read and not unsettled:
+          more = camera_history(self.msgs)
+          notes, unsettled = notes + more[0], unsettled + more[1]
+        self.notes.extend(notes)
+        self.unsettled.extend(unsettled)
+      elif "plannerd" in names:
+        self.notes.append("camera feed: this build has no camera reader of its own in its planner, and none was fed")
       return outputs
     finally:
       for name, module in swapped.items():
@@ -548,7 +582,243 @@ class Replay:
 
 
 NO_DECISION = "nothing shows what state it started in: "
+NO_FEED = "the planner's camera reader did not get the car's messages as they were recorded: "
+NO_HISTORY = "whether the camera reader had read enough of the drive is not known (inconclusive): "
+NO_READER = "whether this build's planner has a camera reader of its own is not known (inconclusive): "
 
+
+def camera_reader(services):
+  """(whether this build's planner has a reader of its own for the car's CAN, why that is not known).
+
+  True: the build has the module and the reader in it. False: the build has no such module at all (it is the
+  module itself that is not found, or a package it lies in), or no CAN service for a reader to read. None:
+  it cannot be said. The module is there and does not load (something it needs is missing or broken), or it
+  loads without the reader the replay knows. A build whose reader could not be looked at is not a build
+  without one."""
+  if "can" not in services:
+    return False, ""
+  try:
+    module = importlib.import_module(CAMERA_READER)
+  except ModuleNotFoundError as e:
+    missing = e.name or ""
+    if missing == CAMERA_READER or CAMERA_READER.startswith(missing + "."):
+      return False, ""
+    needs = f"a module it needs, {missing}, is not found" if missing else "a module it needs is not found"
+    return None, f"the module of the reader is there and could not be loaded ({needs})"
+  except Exception as e:
+    return None, f"the module of the reader is there and could not be loaded ({type(e).__name__} while it loaded)"
+  if not hasattr(module, "RivianSpeed"):
+    return None, "the module of the reader loads without the reader the replay knows (RivianSpeed)"
+  return True, ""
+
+
+def camera_reader_state(services):
+  """(whether the replay feeds a reader, what that leaves unsettled). A build whose reader could not be looked
+  at is fed nothing, and says so in words of its own: that nothing is known of its reader, which is not that a
+  reader was fed something else than the recording. Nothing it plans is judged."""
+  reader, why = camera_reader(services)
+  return reader is True, ([NO_READER + why + ". Nothing was fed to it, and the scenario is not judged"] if reader is None else [])
+
+
+def planner_reads_can(services):
+  """Whether this build's planner is known to have a reader of its own for the car's CAN (camera_reader)."""
+  return camera_reader(services)[0] is True
+
+def batch_digest(events):
+  """As warm_start.batch_digest: one digest for the messages of a drain, in their order."""
+  return hashlib.sha256(b"".join(hashlib.sha256(bytes(e)).digest() for e in events)).hexdigest()
+
+
+def sent_bytes(m):
+  """The bytes the engine publishes for a message of the log."""
+  return m.as_builder().to_bytes()
+
+
+def read_back(data):
+  """The bytes of a message as a reader holds it that parsed what was published."""
+  from openpilot.cereal import messaging
+  return messaging.log_from_bytes(data).as_builder().to_bytes()
+
+
+def expected_drains(msgs, sent=sent_bytes, read=read_back):
+  """What the planner's camera reader has to have drained, per planner cycle: [log time of the model message
+  that started it, "raw" or "events", count, digest]. A cycle holds the CAN messages of the log after the
+  model message before it, up to its own, in the log's order. The reader throws its first drain away unread."""
+  out, batch = [], []
+  for m in msgs:
+    which = m.which()
+    if which == "can":
+      batch.append(m)
+    elif which == "modelV2":
+      data = [sent(e) for e in batch]
+      out.append([int(m.logMonoTime), "events", len(data), batch_digest(read(d) for d in data)] if out else
+                 [int(m.logMonoTime), "raw", len(data), batch_digest(data)])
+      batch = []
+  return out
+
+
+def camera_feed_notes(report, expected, planned=()):
+  """(notes, unsettled, whether a reader took the feed), from what the hook in the planner wrote.
+
+  expected: expected_drains. planned: the model message each plan this replay published was made for, in the
+  order they were published.
+
+  Nothing is read from what is missing, and the report is read in its order. Its first line is the hook
+  saying that it is in place, its second the planner's decision on a reader, and neither comes again: a
+  report without them, or with them elsewhere, is not a planner without a reader. A planner that decided on
+  none (the camera's limit switched off) took nothing, and nothing is held against it. One that made a reader
+  has, after those two lines, one drain for each planner cycle and nothing else but the times it was given:
+
+  - the plans published are one for each cycle, in the cycles' order: none twice, none for an older cycle,
+    none for a model message that started no cycle. Only the last cycle may be without one (the process is
+    stopped when the replay ends);
+  - every cycle that published a plan has its drain, and no cycle but the last may be without one;
+  - each drain is exactly what the recording holds for its cycle: the same messages, bytes and order, at the
+    model message's time, the first drain unread;
+  - the first drain is thrown away and no time is asked for it; after every other drain of a cycle that
+    published a plan, the last included, the reader was given a time, and every time it was given is that
+    cycle's model message's.
+
+  Anything else leaves the replay unsettled and the scenario is not judged."""
+  def no(why):
+    return [], [NO_FEED + why], False
+  def once(pairs):
+    # a key twice in one line is two things said of one: the reader takes the last, and the first is gone
+    if len({key for key, _ in pairs}) != len(pairs):
+      raise ValueError("a key twice")
+    return dict(pairs)
+
+  def refuse(token):
+    raise ValueError(token)
+  try:
+    lines = [json.loads(line, object_pairs_hook=once, parse_constant=refuse) for line in report.read_text().splitlines()]
+  except (OSError, ValueError):
+    return no("the hook in the planner left no report that can be read")
+  problems = [line["problem"] for line in lines if isinstance(line, dict) and set(line) == {"problem"} and isinstance(line["problem"], str)]
+
+  def is_drain(line):
+    return (isinstance(line, list) and len(line) == 4 and isinstance(line[0], int) and not isinstance(line[0], bool) and line[1] in ("raw", "events")
+            and isinstance(line[2], int) and not isinstance(line[2], bool) and isinstance(line[3], str))
+
+  def is_clock(line):
+    return isinstance(line, dict) and set(line) == {"clock"} and isinstance(line["clock"], int) and not isinstance(line["clock"], bool)
+
+  def is_reader(line):
+    return isinstance(line, dict) and set(line) == {"reader"} and isinstance(line["reader"], bool)
+
+  def is_hook(line):
+    # the marker and nothing like it: 1 and 1.0 are equal to true and are not it
+    return isinstance(line, dict) and set(line) == {"hook"} and line["hook"] is True
+
+  def is_problem(line):
+    return isinstance(line, dict) and set(line) == {"problem"} and isinstance(line["problem"], str)
+  if not all(is_hook(line) or is_reader(line) or is_drain(line) or is_clock(line) or is_problem(line) for line in lines):
+    problems.append("a line of the hook's report cannot be read")
+  if problems:
+    return [], [NO_FEED + problem for problem in problems], False
+  if not lines or not is_hook(lines[0]) or sum(1 for line in lines if is_hook(line)) != 1:
+    return no("the report does not say that the hook was in place before the planner started")
+  decided = [line for line in lines if is_reader(line)]
+  if not decided:
+    return no("the planner never said whether it made a camera reader")
+  if len(decided) != 1:
+    return no("the planner decided on a reader more than once")
+  if not is_reader(lines[1]):
+    return no("something drained them or asked for the time before the planner decided on a reader")
+  if not lines[1]["reader"]:
+    if len(lines) != 2:
+      return no("something drained them or asked for the time in a planner that made no reader")
+    return ["camera feed: this replay's planner decided on no camera reader, and nothing took the recorded CAN"], [], False
+  cycles = []  # [drain, the times given after it]
+  for line in lines[2:]:
+    if is_drain(line):
+      cycles.append([line, []])
+    elif not cycles:
+      return no("the reader was given a time before its first drain")
+    else:
+      cycles[-1][1].append(line["clock"])
+  times, planned = [e[0] for e in expected], [int(t) for t in planned]
+  if len(set(times)) != len(times):
+    return no("two planner cycles of the recording have one time, so a plan cannot be told to be of the one or the other")
+  if planned != times[:len(planned)]:
+    return no("the plans published are not one for each planner cycle in the cycles' order (one twice, an old one, or one for no cycle)")
+  if len(planned) < len(expected) - 1:
+    return no(f"{len(expected) - len(planned)} planner cycles published no plan")
+  if not len(planned) <= len(cycles) <= len(expected) or len(cycles) < len(expected) - 1:
+    return no(f"the reader drained {len(cycles)} times in a replay of {len(expected)} planner cycles that published {len(planned)} plans")
+  for cycle, ((got, given), wanted) in enumerate(zip(cycles, expected, strict=False)):
+    if got != wanted:
+      what = next(name for name, a, b in zip(("the time of its model message", "the kind of drain", "the number of messages", "the messages"),
+                                             got, wanted, strict=True) if a != b)
+      return no(f"planner cycle {cycle} differs in {what}")
+    if any(t != wanted[0] for t in given) or (wanted[1] == "raw" and given) or (wanted[1] == "events" and not given and cycle < len(planned)):
+      return no(f"in planner cycle {cycle} the reader was not given the time of its model message, once it had drained and not before")
+  return [f"camera feed: the planner's reader drained the recorded CAN in {len(cycles)} cycles, the first unread, on the replay's clock"], [], True
+
+
+def camera_history(msgs):
+  """(notes, unsettled). Whether this replay holds everything the planner's camera reader ever read.
+
+  The reader keeps a limit for as long as nothing replaces it, also long after the sign is gone, and whether a
+  later sign replaces it depends on what it held. A replay starts with none of that, and nothing is given to
+  it. What a build's reader would hold at the window is known for one kind of replay only: one that starts
+  where the drive did and has all of it, so that the reader has read all the reader on the road read. That is
+  said by the recording alone, the same for every build, and each build's own replay is held to it:
+
+  - the recording marks the start of its drive once, at or before the first model message replayed, and that
+    message comes no later after it than a drive's first does (CAMERA_START_NS): a recording whose first
+    minutes are missing has the mark and not the drive;
+  - no two model messages replayed lie more than CAMERA_GAP_NS apart;
+  - the car's messages are there from the start to the last model message: valid ones, beginning no later
+    than CAMERA_CAN_GAP_NS after the mark, no two more than that apart, the last no longer before the last
+    model message. This is asked of the recording by itself. That the reader drained what the recording
+    holds (camera_feed_notes) says nothing of what the recording does not hold.
+
+  Nothing a planner published is looked at for this. A speed the replayed planner shares with the recorded
+  one says nothing of a limit that is held and not yet binding, two planners that agree for a moment may hold
+  different limits, and for a build that did not make the recording there is nothing to agree with. Where any
+  of it is not shown the history is not known, for any build: the replay is unsettled, and the scenario is
+  not judged."""
+  def no(why):
+    return [], [NO_HISTORY + why]
+  models = [int(m.logMonoTime) for m in msgs if m.which() == "modelV2"]
+  if not models:
+    return no("no model message is replayed")
+
+  def starts_drive(m):
+    try:
+      return m.which() == "sentinel" and str(m.sentinel.type) == "startOfRoute"
+    except (AttributeError, TypeError, ValueError):
+      return False
+  starts = [int(m.logMonoTime) for m in msgs if starts_drive(m)]
+  if len(starts) > 1:
+    return no(f"the recording marks the start of a drive {len(starts)} times, so it is not one drive")
+  if not starts or starts[0] > models[0]:
+    return no("the replay does not begin where the drive began, so what the camera reader held when it begins is not known")
+  if models[0] - starts[0] > CAMERA_START_NS:
+    return no(f"the first model message replayed comes {(models[0] - starts[0]) / 1e9:.0f} s after the drive began, so the drive's first part is missing")
+  holes = sum(1 for a, b in itertools.pairwise(models) if b - a > CAMERA_GAP_NS)
+  if holes:
+    return no(f"the model messages replayed have {holes} holes of more than a second, so the reader did not read the whole drive")
+
+  def valid(m):
+    try:
+      return m.valid is True
+    except AttributeError:
+      return False
+  def frames(m):
+    # a message of the car's bus that carries no frame covers nothing: the reader reads frames
+    try:
+      return len(m.can) > 0
+    except (AttributeError, TypeError, ValueError):
+      return False
+  can = [int(m.logMonoTime) for m in msgs if m.which() == "can" and valid(m) and frames(m) and m.logMonoTime <= models[-1]]
+  if not can or can[0] - starts[0] > CAMERA_CAN_GAP_NS:
+    return no("the car's messages do not begin where the drive began")
+  holes = sum(1 for a, b in itertools.pairwise([*can, models[-1]]) if b - a > CAMERA_CAN_GAP_NS)
+  if holes:
+    return no(f"the car's valid messages that carry frames have {holes} holes of more than {CAMERA_CAN_GAP_NS / 1e9:.1f} s up to the last model message")
+  return ["camera history: the replay begins where the drive began and holds it whole up to its end, the car's messages included"], []
 
 def hook_notes(hooks, report):
   """What each one-time hook did, from the lines it wrote, and what was left unsettled.

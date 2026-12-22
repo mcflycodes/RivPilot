@@ -389,6 +389,47 @@ length and checksum, from the first control cycles of the replay and no later mo
   steering switched off and the end of that second. It is never applied a second
   time: steering that goes off and comes back later is the port's own fresh engagement. A port that does not
   run on the recording's time is left alone.
+- **The car's messages to the planner.** This is an input, not state, and it is given whether or not a warm
+  start is asked for. The Rivian planner reads the car's CAN by itself, on a socket of its own, for the speed
+  limit the camera shows, and holds the car to it. The upstream replay gives the planner no CAN, so a
+  replayed planner never had a limit and the recorded one did. The worker publishes the recorded CAN to the
+  planner too: each message as it is in the log, in the log's order, up to the model message that starts
+  each planner cycle. The reader's first drain, which it throws away unread, stays its own. The reader also
+  times signs with the clock of the computer it runs on; in a replay it is given the log time of the cycle's
+  model message instead, and nothing else of its clock. No sign, limit or qualification is given or changed.
+  The report the hook writes is read in its order: first that the hook is in place, then the planner's
+  decision on a reader, said either way and once, then one drain for each planner cycle and the times the
+  reader was given. A report without the first two, or with them elsewhere, is never read as a planner
+  without a reader. The first line is the marker itself, `true` and alone in its line (a `1` is not it), and a
+  line that says a thing twice (one key two times) is a report that cannot be read. The worker holds it against the recording and against the plans the replay published:
+  the plans are one for each cycle in the cycles' order (none twice, none for an older cycle, none for a
+  model message that started no cycle; only the last cycle, in which the process is stopped, may be without
+  one); every cycle that published a plan has its drain; each drain is the recording's for that cycle (the
+  model message's time, which drain is thrown away, the number of messages, a digest of their bytes, with
+  messages of one time in the log's order); and after every drain but the first of a cycle that published a
+  plan, the last included, the reader was given a time, each one that cycle's model message's. Anything
+  else, a reader that asks its clock for something the replay cannot say, or a report that cannot be read
+  leaves the replay unsettled, and the scenario is `INVALID`. A planner that decides on no reader (the
+  camera's limit switched off) takes nothing. A build with no such module has no reader; a build whose
+  module is there and does not load, or loads without the reader, is not known to have none: nothing is
+  fed, and the scenario is `INVALID`, **inconclusive**, with a reason of its own that names what did not load
+  (it is not reported as a reader that was fed something else than the recording).
+  **Enough of the drive.** The reader keeps a limit long after its sign is gone, and whether a later sign
+  replaces it depends on what it held. A replay starts with none of that and is given none. What a build's
+  reader would hold at the window is known for one kind of replay only: one that begins where the drive
+  began and has all of it. The recording says so by itself, the same for every build: it marks the start of
+  its drive once, at or before the first model message replayed, which comes no more than 20 s after the
+  mark (a recording with the mark and without the drive's first minutes is not the drive); no two model
+  messages replayed lie more than a second apart; and the car's valid messages that carry frames begin within 0.1 s of the
+  mark and have no hole of more than 0.1 s up to the last model message (a message of the bus with no frame in
+  it covers nothing). The bounds are several times what
+  recordings of this car show. Nothing a planner published is taken as evidence: a speed shared with the
+  recorded planner says nothing of a limit that is held and not yet binding, and two planners may agree for
+  a moment and hold different limits. A replay that begins mid-drive, as every window with a pre-roll of
+  seconds does, is **inconclusive** for a planner that made a reader: the replay is unsettled and the
+  scenario is `INVALID`, with a warm start or without. Such a scenario is judged only when its replay is
+  given the drive from its start (its segments from the first on, and a pre-roll that reaches back past the
+  first message).
 - **The integral term of the longitudinal controller**, only when both builds compared are the build that
   made the recording: at `recorded_commit`, each with a verified, unmodified tree. A tree with changes that are not
   committed is not the build its commit names, and gets no state of that build. The term in a recording is the state of that build's controller,
