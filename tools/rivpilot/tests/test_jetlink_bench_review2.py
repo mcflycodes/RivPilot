@@ -169,7 +169,8 @@ def scored(statuses: list[str], thresholds: timing.Thresholds = THRESHOLDS) -> l
   for i, status in enumerate(statuses):
     covered = next((k for k, later in enumerate(statuses[i + 1:]) if later != timing.SKIPPED), len(statuses) - i - 1)
     # a wait of 200 ms or more is a lost link: a reply that is only late covers two whole slots at most
-    took = {timing.OK: 20.0, timing.LATE: 48.0 if not covered else 50.0 * (min(covered, 2) + 1) + 40.0}.get(status)
+    # an answer for another frame comes back as any reply does, here in 20 ms: the loop records when
+    took = {timing.OK: 20.0, timing.STALE: 20.0, timing.LATE: 48.0 if not covered else 50.0 * (min(covered, 2) + 1) + 40.0}.get(status)
     sent = None if status == timing.SKIPPED else i * thresholds.period_s
     frames.append(timing.Frame(i, 1000 + i, status, i * thresholds.period_s, sent, took, slot_latency_ms=took,
                                waited_ms=46.0 if status == timing.MISSING else None))

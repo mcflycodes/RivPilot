@@ -144,6 +144,11 @@ such frame. A saved file in which one lacks either is not read as if the wait ha
 timing account is refused, and its cadence, handover and hold claims are unavailable, in the report of a
 comparison that is refused as in any other.
 
+An answer for another frame is held the same way. Whether the link's client refuses it or hands it back, the bench
+keeps when it came back, and a frame so answered at the lost-link time or later is a lost link, as a frame with no
+reply is: a comma's client had given the link up by then. A saved stale frame without its send time and that time
+has its timing account refused. A reply that is the frame's own is judged as before.
+
 On the link, the server's own account of the model is held to the same before any frame is sent, the state check's
 included, whether a file was given or the model was asked for by hash alone, pinned or not: its layout must be
 readable as what it names (slices of the widths this tool reads, none over another or over the hidden range), and

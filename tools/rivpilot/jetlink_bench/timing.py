@@ -158,6 +158,10 @@ def link_lost(frame: Frame, thresholds: Thresholds) -> bool:
     return True
   if frame.status == MISSING:
     return frame.waited_ms is None or frame.waited_ms >= lost_ms - 1e-6
+  if frame.status == STALE:
+    # an answer for another frame is no answer for this one: the frame was out, unanswered, until that came back, and
+    # is held to the lost-link time as a frame with no reply is. One with no time measured is not taken to have been in time.
+    return frame.latency_ms is None or frame.latency_ms >= lost_ms - 1e-6
   return frame.latency_ms is not None and frame.latency_ms > lost_ms
 
 
@@ -382,6 +386,10 @@ def account_problems(recorded: Any, frames: list[Frame] | None = None) -> list[s
       # when it went: the loop writes both for every such frame. Without them nothing shows which it was, and a wait
       # that is not recorded is not taken for the lost-link time.
       problems.append(f"frame {f.index} got no reply and does not have the time it was sent and how long was waited, and those alone")
+    elif f.status == STALE and (f.sent_s is None or f.latency_ms is None or f.waited_ms is not None):
+      # as for a frame with no reply: the loop writes when it was sent and when the wrong answer came back, and without
+      # them nothing shows whether the link was lost on it
+      problems.append(f"frame {f.index} got an answer that was not its own and does not have the time it was sent and the time that answer took")
     elif f.status == SKIPPED and (f.sent_s is not None or f.latency_ms is not None):
       problems.append(f"frame {f.index} was skipped and has a time of being sent or answered")
     elif thresholds.rate_hz > 0 and f.status in ANSWERED and (f.status == LATE) != ((f.slot_latency_ms or 0.0) > thresholds.late_ms):

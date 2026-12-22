@@ -197,7 +197,12 @@ def run(backend: Backend, source, thresholds: timing.Thresholds, n: int | None =
       status = timing.STALE if e.stale_frame_id is not None else timing.ERROR
       # a failure that cannot say where it happened is not assumed to have happened after the frame went out
       submission = {BEFORE_SEND: timing.NOT_SENT, IN_RECEIVE: timing.CONFIRMED}.get(e.stage or '', timing.UNKNOWN)
-      frames.append(timing.Frame(index, frame_id, status, slot, sent_us / 1e6, note=f"the run ended here: {e}", submission=submission))
+      # A reply for another frame did come back, and when it did is kept as any reply's is: a comma's client gives up on
+      # a frame at the lost-link time whatever arrives after it, so a wrong answer that late is a lost link too.
+      back_us = elapsed_us() if status == timing.STALE else None
+      frames.append(timing.Frame(index, frame_id, status, slot, sent_us / 1e6, None if back_us is None else (back_us - sent_us) / 1e3,
+                                 note=f"the run ended here: {e}", submission=submission,
+                                 slot_latency_ms=(back_us - slot_us) / 1e3 if back_us is not None and period else None))
       break
     done_us = elapsed_us()
     came_back = reply.output is not None or reply.not_finite or reply.fault is not None

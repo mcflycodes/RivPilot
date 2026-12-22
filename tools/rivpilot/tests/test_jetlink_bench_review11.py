@@ -28,9 +28,10 @@ UNPINNED = ('--allow-unpinned', '--sha256', 'c' * 64, '--nbytes', '1000')
 
 
 def frames(statuses: list[str]) -> list[timing.Frame]:
-  """Frames of a run at the comma's rate, each sent at its slot; an answered one is back 10 ms later."""
+  """Frames of a run at the comma's rate, each sent at its slot; a reply, its own or another frame's, is back 10 ms later."""
+  back = (*timing.ANSWERED, timing.STALE)
   return [timing.Frame(i, 100 + i, status, i * 0.05, None if status == timing.SKIPPED else i * 0.05,
-                       10.0 if status in timing.ANSWERED else None, slot_latency_ms=10.0 if status in timing.ANSWERED else None)
+                       10.0 if status in back else None, slot_latency_ms=10.0 if status in back else None)
           for i, status in enumerate(statuses)]
 
 
