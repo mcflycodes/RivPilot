@@ -6,16 +6,21 @@ without its recorded-drive replay.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import itertools
+import math
 import unittest
 from types import SimpleNamespace
 
 import numpy as np
 
 from openpilot.common.parameterized import parameterized
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import (CENTER_ERROR_DEADBAND, DEFAULT_GAIN, LaneCenteringController,
+from openpilot.common.realtime import DT_CTRL
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import (CENTER_ERROR_DEADBAND, CURVE_MAX_LAT_ACCEL, DEFAULT_E2E_AUTHORITY,
+                                                                          DEFAULT_GAIN, DEFAULT_OFFSET, LaneCenteringController,
                                                                           MAX_CENTER_ERROR_DEADBAND, MAX_GAIN, MAX_RAW_CORRECTION,
-                                                                          PARAM_KEYS, SINGLE_LINE_DEFAULT_DISTANCE, SINGLE_LINE_MAX_DISTANCE,
-                                                                          SINGLE_LINE_MIN_DISTANCE, SINGLE_LINE_NEAR_X, STEER_HOLD_OFF)
+                                                                          PARAM_KEYS, RELEASE_TAU, SINGLE_LINE_DEFAULT_DISTANCE,
+                                                                          SINGLE_LINE_MAX_DISTANCE, SINGLE_LINE_MIN_DISTANCE, SINGLE_LINE_NEAR_X,
+                                                                          SMOOTH_TAU, STEER_HOLD_OFF)
 
 
 class approx:
@@ -34,7 +39,9 @@ class approx:
 V_EGO = 20.0
 
 
-XS = np.linspace(0.0, 50.0, 52)
+# Lines and path reach 150 m at the spacing these cases were written with, so they cover the stretch the bend of
+# the lane is measured over at every speed used here. The model's own grid reaches further still.
+XS = np.linspace(0.0, 150.0, 154)
 
 
 class FakeParams:
@@ -149,6 +156,68 @@ def _single(frames=300, speed=V_EGO, model=None, **params):
 
 
 SIDES = parameterized.expand([1, 2])
+
+HOLD = round(STEER_HOLD_OFF / DT_CTRL)
+SETTLED = 4000  # frames, a hundred times the smoothing time: what is left of the approach is below any tolerance here
+NON_FINITE = (float("nan"), float("inf"), float("-inf"))
+# The float settings: the attribute each is read into, and the default a value that is not a finite number falls to
+FLOAT_SETTINGS = {
+  "LaneCenteringOffset": ("offset", DEFAULT_OFFSET),
+  "LaneCenteringE2EAuthority": ("e2e_authority", DEFAULT_E2E_AUTHORITY),
+  "LaneCenteringGain": ("gain", DEFAULT_GAIN),
+  "LaneCenteringDeadband": ("deadband", CENTER_ERROR_DEADBAND),
+  "LaneCenteringSingleLineEdgeDist": ("edge_line_distance", SINGLE_LINE_DEFAULT_DISTANCE),
+  "LaneCenteringSingleLineLaneDist": ("lane_line_distance", SINGLE_LINE_DEFAULT_DISTANCE),
+}
+
+# A path well off the middle of a straight lane, with a model unsure enough of it to keep none of the departure:
+# the correction it builds is larger than the curve cap at V_EGO.
+BIG = {"model_y": 0.6, "path_std": 0.9}
+# The ordinary off-center lane most cases above use: its correction is inside the curve cap.
+OFF_CENTER = {"left": -1.5, "right": 2.1}
+
+# Everything besides the driver steering that holds centering off, as the arguments of one frame.
+# "lane_change" swaps in the same lane with a lane change under way.
+INHIBITS = [
+  ("turn_signal", {"blinker": True}),
+  ("lane_change", {"lane_change": True}),
+  ("low_speed", {"speed": 3.0}),
+  ("non_finite_speed", {"speed": float("nan")}),
+  ("invalid_model", {"valid": False}),
+  ("lateral_off", {"active": False}),
+]
+# Everything that makes centering fade out what it was adding
+FADES = [
+  ("turn_signal", {"blinker": True}),
+  ("lane_change", {"lane_change": True}),
+  ("driver_steering", {"steering": True}),
+  ("untrusted_lines", {"lane_prob": 0.2}),
+  ("implausible_width", {"left": -3.0, "right": 3.0}),
+  ("disabled", {"disabled": True}),
+]
+
+
+def _cap(speed=V_EGO):
+  return CURVE_MAX_LAT_ACCEL / speed ** 2
+
+
+def _frame(controller, geometry, case, **kwargs):
+  """One frame of `geometry` (the arguments of _model) under one of the INHIBITS or FADES cases."""
+  case = dict(case)
+  if case.pop("disabled", False):
+    controller.enabled = False
+  lane_change = 1 if case.pop("lane_change", False) else 0
+  model_args = {k: case.pop(k) for k in ("lane_prob", "left", "right") if k in case}
+  return _update(controller, _model(**{**geometry, **model_args}, lane_change=lane_change), **{**case, **kwargs})
+
+
+def _short(model, reach):
+  """The same model with both lane lines ending `reach` m ahead."""
+  keep = XS <= reach
+  for i in (1, 2):
+    line = model.laneLines[i]
+    model.laneLines[i] = SimpleNamespace(x=line.x[keep], y=line.y[keep], yStd=line.yStd[keep])
+  return model
 
 
 class TestLaneCentering(unittest.TestCase):
@@ -624,3 +693,278 @@ class TestLaneCentering(unittest.TestCase):
 
   def test_param_keys_are_the_settings_read(self):
     assert set(PARAM_KEYS) == set(FakeParams().values)
+
+  # --- review follow-ups: the hold-off under every other reason to stand aside, the curve cap on the correction
+  # --- that is actually applied, and values that are not finite numbers
+
+  @parameterized.expand(INHIBITS)
+  def test_steering_under_another_reason_to_stand_aside_still_starts_the_wait(self, _name, inhibit):
+    # The driver steers while something else already holds centering off, and both end on the same frame.
+    # The wait after the driver lets go still runs in full: centering does not push back the moment the other ends.
+    controller, _ = _converge(_model(**OFF_CENTER))
+    for _ in range(50):
+      _frame(controller, OFF_CENTER, inhibit, steering=True)
+    prev = abs(controller.correction)
+    for _ in range(HOLD - 1):
+      out = _update(controller, _model(**OFF_CENTER))
+      assert not controller.active
+      assert abs(out) <= prev, "only ever releases during the wait"
+      prev = abs(out)
+    _update(controller, _model(**OFF_CENTER))
+    assert controller.active
+
+  @parameterized.expand(INHIBITS)
+  def test_one_pressed_frame_under_another_reason_starts_the_wait(self, _name, inhibit):
+    # The shortest press there is, on the last frame of the other reason
+    controller, _ = _converge(_model(**OFF_CENTER))
+    for _ in range(50):
+      _frame(controller, OFF_CENTER, inhibit)
+    _frame(controller, OFF_CENTER, inhibit, steering=True)
+    for _ in range(HOLD - 1):
+      _update(controller, _model(**OFF_CENTER))
+      assert not controller.active
+    _update(controller, _model(**OFF_CENTER))
+    assert controller.active
+
+  @parameterized.expand(INHIBITS)
+  def test_wait_runs_down_under_another_reason_to_stand_aside(self, _name, inhibit):
+    # The wait is a second from the moment the driver lets go, not a second of otherwise clear road: frames
+    # spent standing aside for another reason count toward it.
+    elapsed = 30
+    controller, _ = _converge(_model(**OFF_CENTER))
+    _update(controller, _model(**OFF_CENTER), steering=True)
+    for _ in range(elapsed):
+      _frame(controller, OFF_CENTER, inhibit)
+    for _ in range(HOLD - 1 - elapsed):
+      _update(controller, _model(**OFF_CENTER))
+      assert not controller.active
+    _update(controller, _model(**OFF_CENTER))
+    assert controller.active
+
+  @parameterized.expand(INHIBITS)
+  def test_wait_is_over_when_the_other_reason_outlasts_it(self, _name, inhibit):
+    controller, _ = _converge(_model(**OFF_CENTER))
+    _update(controller, _model(**OFF_CENTER), steering=True)
+    for _ in range(HOLD + 5):
+      _frame(controller, OFF_CENTER, inhibit)
+    assert controller.steer_hold_frames == 0
+    _update(controller, _model(**OFF_CENTER))
+    assert controller.active
+
+  def test_reset_clears_the_wait(self):
+    controller = _controller()
+    _update(controller, _model(**OFF_CENTER), steering=True)
+    assert controller.steer_hold_frames == HOLD - 1
+    controller.reset()
+    assert controller.steer_hold_frames == 0 and controller.correction == 0.0
+
+  def test_curve_cap_holds_from_the_first_frame_of_a_curve(self):
+    # A correction built up on a straight is larger than a curve allows. Entering the curve, it is inside the
+    # cap on the first frame, not after the smoothing has brought it down.
+    controller, built = _converge(_model(**BIG), frames=SETTLED)
+    assert abs(built) > _cap() and not controller.curved and controller.straight
+    out = built
+    for _ in range(300):
+      out = _update(controller, _bent(_model(**BIG), 1 / 300))
+      assert controller.curved and not controller.straight
+      assert abs(out) <= _cap()
+    assert out == approx(-_cap(), rel=1e-9)
+    assert controller.clipped
+    # and back on the straight it builds up again at the usual pace
+    first = _update(controller, _model(**BIG))
+    assert _cap() < abs(first) < abs(built)
+    assert first == approx(-_cap() + (built + _cap()) * (1.0 - math.exp(-DT_CTRL / SMOOTH_TAU)), rel=1e-6)
+
+  def test_curve_cap_follows_the_speed(self):
+    # The cap is a lateral acceleration, so it tightens as the car speeds up. The applied correction follows it down.
+    controller = _controller()
+    curve = {**BIG, "model_y": 0.9}
+    for _ in range(SETTLED):
+      slow = _update(controller, _bent(_model(**curve), 1 / 300), speed=15.0)
+    assert slow == approx(-_cap(15.0), rel=1e-9)
+    for speed in (16.0, 20.0, 25.0, 33.0):
+      for _ in range(3):
+        out = _update(controller, _bent(_model(**curve), 1 / 300), speed=speed)
+        assert abs(out) <= _cap(speed)
+      assert out == approx(-_cap(speed), rel=1e-9)
+
+  @parameterized.expand(FADES)
+  def test_fade_is_held_to_the_curve_cap(self, _name, fade):
+    # The bend is not measured while fading out, so a correction built on a straight is inside the cap from the
+    # first frame of the fade, and fades from there: it never grows, never changes sign, and ends at nothing.
+    controller, built = _converge(_model(**BIG))
+    assert built < -_cap()
+    out = _frame(controller, BIG, fade)
+    assert not controller.active
+    assert out == approx(-_cap() * math.exp(-DT_CTRL / RELEASE_TAU), rel=1e-9)
+    prev = out
+    for _ in range(300):
+      out = _frame(controller, BIG, fade)
+      assert prev <= out <= 0.0
+      prev = out
+    assert abs(out) < 1e-6
+
+  @parameterized.expand(FADES)
+  def test_fade_inside_the_cap_is_the_plain_fade(self, _name, fade):
+    # A correction that is already inside the cap fades exactly as it did before the cap was applied to fades
+    controller, settled = _converge(_model(**OFF_CENTER))
+    assert 0.0 < settled < _cap()
+    expected = settled
+    for _ in range(50):
+      expected *= math.exp(-DT_CTRL / RELEASE_TAU)
+      assert _frame(controller, OFF_CENTER, fade) == approx(expected, rel=1e-9)
+
+  def test_fade_through_the_wait_is_held_to_the_curve_cap(self):
+    controller, built = _converge(_model(**BIG))
+    assert abs(built) > _cap()
+    _update(controller, _model(**BIG), steering=True)
+    for _ in range(HOLD - 1):
+      out = _update(controller, _model(**BIG))
+      assert not controller.active and abs(out) <= _cap()
+
+  def test_fade_does_not_divide_by_a_standstill(self):
+    # Below the minimum speed the cap is taken at the minimum speed, where it is looser than the correction can be
+    for speed in (0.0, -1.0, 1e-9, 4.9):
+      controller, built = _converge(_model(**BIG))
+      out = _update(controller, _model(**BIG), speed=speed)
+      assert out == approx(built * math.exp(-DT_CTRL / RELEASE_TAU), rel=1e-9)
+
+  def test_lines_too_short_to_measure_the_bend_are_held_to_the_curve_cap(self):
+    # Both lines trusted and reaching the lookahead, but not across the stretch the bend is measured over:
+    # the lane is not known to be straight, so the cap stays on
+    controller = _controller()
+    for _ in range(SETTLED):
+      out = _update(controller, _short(_model(**BIG), 40.0))
+      assert controller.active and not controller.straight
+      assert abs(out) <= _cap()
+    assert out == approx(-_cap(), rel=1e-9) and controller.clipped
+    # the same lane with lines that reach is measured straight, and is not capped
+    assert abs(_converge(_model(**BIG))[1]) > _cap()
+
+  @SIDES
+  def test_single_line_is_held_to_the_curve_cap(self, side):
+    # One-Line Mode does not measure the bend of the lane, so its push never exceeds what a curve would allow
+    model = _one_line(side, near=0.5, far=3.5)
+    controller = LaneCenteringController(FakeParams(single_line=True))
+    controller.get_params()
+    for _ in range(SETTLED):
+      out = _update(controller, model)
+      assert controller.active and controller.single_line and not controller.straight
+      assert abs(out) <= _cap()
+    assert out == approx(_away(side) * _cap(), rel=1e-9)
+    assert controller.clipped
+    # a small push is left alone
+    controller, small = _single(model=_one_line(side, near=1.4), frames=600)
+    assert small == approx(_away(side) * 2.0 * (0.1 - CENTER_ERROR_DEADBAND) / V_EGO ** 2 * DEFAULT_GAIN, rel=1e-6)
+    assert abs(small) < _cap() and not controller.clipped
+
+  @SIDES
+  def test_losing_a_line_on_a_straight_brings_the_correction_inside_the_cap(self, side):
+    # Two-line centering on a straight, pushing harder than the curve cap, when one line stops being trusted and
+    # One-Line Mode takes over: inside the cap on the first frame
+    controller = LaneCenteringController(FakeParams(single_line=True))
+    controller.get_params()
+    for _ in range(300):
+      built = _update(controller, _model(model_y=-_away(side) * 0.6, path_std=0.9))
+    assert built * _away(side) > _cap() and not controller.single_line
+    for _ in range(300):
+      out = _update(controller, _one_line(side, near=0.5, far=3.5))
+      assert controller.single_line
+      assert abs(out) <= _cap()
+    assert out == approx(_away(side) * _cap(), rel=1e-9)
+
+  @SIDES
+  def test_single_line_side_switch_stays_inside_the_cap(self, side):
+    # The trusted line changes sides, so the push has to reverse. It crosses over smoothly: inside the cap on
+    # every frame, no faster than the smoothing allows, always toward the new push, and settles there.
+    other = 3 - side
+    controller, settled = _single(model=_one_line(side, near=0.5, far=3.5), frames=SETTLED)
+    assert settled == approx(_away(side) * _cap(), rel=1e-9)
+    largest_step = 2.0 * _cap() * (1.0 - math.exp(-DT_CTRL / SMOOTH_TAU))
+    prev = settled
+    for _ in range(SETTLED):
+      out = _update(controller, _one_line(other, near=0.5, far=3.5))
+      assert controller.active and controller.line_side == -_away(other)
+      assert math.isfinite(out) and abs(out) <= _cap()
+      assert -1e-15 <= (out - prev) * _away(other) <= largest_step + 1e-15
+      prev = out
+    assert out == approx(_away(other) * _cap(), rel=1e-9)
+
+  @parameterized.expand(itertools.product(FLOAT_SETTINGS, NON_FINITE))
+  def test_non_finite_setting_reads_as_its_default(self, key, value):
+    attribute, default = FLOAT_SETTINGS[key]
+    params = FakeParams(single_line=True)
+    params.values[key] = value
+    controller = LaneCenteringController(params)
+    controller.get_params()
+    assert getattr(controller, attribute) == default
+    # and it steers exactly as it does on the defaults, in both modes
+    for model in (_model(**OFF_CENTER), _model(model_y=0.4), _one_line(1, near=1.0), _one_line(2, near=1.0)):
+      reference = LaneCenteringController(FakeParams(single_line=True))
+      reference.get_params()
+      for _ in range(50):
+        out = _update(controller, model)
+        assert math.isfinite(out) and out == _update(reference, model)
+      controller.reset()
+
+  @parameterized.expand(itertools.product(FLOAT_SETTINGS, [None, "junk", b"", [1.0]]))
+  def test_unreadable_setting_reads_as_its_default(self, key, value):
+    attribute, default = FLOAT_SETTINGS[key]
+    params = FakeParams()
+    params.values[key] = value
+    controller = LaneCenteringController(params)
+    controller.get_params()
+    assert getattr(controller, attribute) == default
+
+  def test_float_settings_are_all_covered(self):
+    assert set(FLOAT_SETTINGS) == {key for key, value in FakeParams().values.items() if isinstance(value, float)}
+
+  @parameterized.expand(itertools.product([*(attribute for attribute, _ in FLOAT_SETTINGS.values()), "correction"], NON_FINITE))
+  def test_non_finite_state_never_reaches_the_command(self, attribute, value):
+    # Whatever gets into the controller's own numbers, by whatever route, what it adds to the command is finite
+    for model in (_model(**OFF_CENTER), _bent(_model(**BIG), 1 / 300), _one_line(1, near=1.0), _one_line(2, near=1.0)):
+      for kwargs in ({}, {"blinker": True}, {"steering": True}, {"speed": 3.0}):
+        controller = LaneCenteringController(FakeParams(single_line=True))
+        controller.get_params()
+        for _ in range(20):
+          _update(controller, model)
+        setattr(controller, attribute, value)
+        for _ in range(20):
+          out = _update(controller, model, **kwargs)
+          assert math.isfinite(out) and math.isfinite(controller.correction)
+          assert abs(out) <= MAX_RAW_CORRECTION
+
+  @parameterized.expand(NON_FINITE)
+  def test_non_finite_command_is_passed_on_with_nothing_added(self, value):
+    controller, settled = _converge(_model(**OFF_CENTER))
+    assert settled > 0.0
+    out = controller.update(value, _model(**OFF_CENTER), V_EGO, False, True, True, False)
+    assert out == value or (math.isnan(out) and math.isnan(value))
+    assert controller.correction == 0.0 and not controller.active
+    # a finite command on the next frame is corrected again, from nothing
+    out = controller.update(0.001, _model(**OFF_CENTER), V_EGO, False, True, True, False)
+    assert math.isfinite(out) and 0.001 < out < 0.001 + settled
+
+  @parameterized.expand(itertools.product(["left", "right", "path", "path_std", "prob", "std"], NON_FINITE))
+  def test_non_finite_model_values_add_nothing(self, field, value):
+    for build in (lambda: _model(**OFF_CENTER), lambda: _one_line(1, near=1.0), lambda: _one_line(2, near=1.0)):
+      model = build()
+      if field == "left":
+        model.laneLines[1].y[10] = value
+      elif field == "right":
+        model.laneLines[2].y[10] = value
+      elif field == "path":
+        model.position.y[10] = value
+      elif field == "path_std":
+        model.position.yStd[:] = value
+      elif field == "prob":
+        model.laneLineProbs = [0.0, value, value, 0.0]
+      else:
+        model.laneLineStds = [0.0, value, value, 0.0]
+      controller = LaneCenteringController(FakeParams(single_line=True))
+      controller.get_params()
+      for _ in range(20):
+        out = _update(controller, model)
+        assert math.isfinite(out)
+        if field != "path_std":  # an unusable path std only costs the model its say; the lines are still good
+          assert out == 0.0 and not controller.active

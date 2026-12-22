@@ -3,7 +3,11 @@ Lane centering: nudge the model's desired curvature so the car tracks the middle
 painted lane instead of wherever the model's own path happens to fall.
 
 Ported from AdventurePilot (Geomglot), which ported it from StarPilot (firestar5683/StarPilot, commits
-9f1066ce8, 3aa1436ff, eac56eea2). The control law is AdventurePilot's, unchanged: see ATTRIBUTION.md.
+9f1066ce8, 3aa1436ff, eac56eea2). The control law is AdventurePilot's: see ATTRIBUTION.md. Three things are
+stricter here than there. The hold-off after the driver steers is armed and counted on every frame, whatever
+else is holding centering off. The curve cap bounds the correction that is applied, not only the target it is
+heading for, and is lifted only while two trusted lines measure the lane as straight. And a setting that is not
+a finite number is read as its default.
 
 The correction is a signed curvature added to the selected lateral command before the curvature limits, so
 the jerk, lateral acceleration and curvature limits in controlsd, the car port's own limits and the panda
@@ -33,6 +37,7 @@ MAX_LANE_WIDTH = 4.8           # m
 MAX_OFFSET = 0.3               # m, largest deliberate offset from center the driver can ask for
 MIN_CENTER_TO_LINE = 1.1       # m, never aim closer than this to either line
 MAX_RAW_CORRECTION = 0.004     # 1/m, before the gain
+DEFAULT_OFFSET = 0.0           # m, default for the offset param: aim at the middle
 DEFAULT_GAIN = 0.60            # fraction of the geometric demand actually applied, settled by road testing
 MAX_GAIN = 1.0                 # hard ceiling on that fraction, so the nudge can never exceed MAX_RAW_CORRECTION
 MAX_CENTER_ERROR_DEADBAND = 0.15  # m, ceiling on the deadband below
@@ -46,6 +51,7 @@ STEER_HOLD_OFF = 1.0           # s, how long centering stays out of it after the
 
 # How much authority a confident model keeps over a large, deliberate departure from lane center.
 # 1.0 defers to it fully, 0.0 always centers. Driver adjustable.
+DEFAULT_E2E_AUTHORITY = 1.0
 E2E_MAX_PATH_STD = 0.35        # m, above this the model is not confident enough to be deferred to
 E2E_BREAK_IN_START = 0.15      # m of error where the model starts getting its way
 E2E_BREAK_IN_FULL = 0.50       # m of error where it gets all of it
@@ -56,7 +62,8 @@ E2E_BREAK_IN_FULL = 0.50       # m of error where it gets all of it
 # deliberate move in a bend is only ever resisted gently. The bend is measured as in Gerrylum's Lane Guard.
 CURVE_MIN_CURVATURE = 1 / 1000.  # 1/m, a lane bending tighter than a 1000 m radius is a curve
 CURVE_MEASURE_TIME = 2.5         # s of travel over which the bend of the lane is measured
-CURVE_MAX_LAT_ACCEL = 0.4        # m/s^2, the most the centering may push in a curve
+CURVE_MAX_LAT_ACCEL = 0.4        # m/s^2, the most the centering may push in a curve, and wherever the bend of
+                                 # the lane is not measured: One-Line Mode, and a correction being faded out
 
 # Single-line mode: when only one line is trusted (a ramp with a faded edge line, a town street with a
 # center line and a bare curb), keep the car from sitting too close to that line. It only ever pushes
@@ -89,8 +96,8 @@ class LaneCenteringController:
     # Where it is not available (a car it has not been validated on) the setting is never read as on
     self.available = available
     self.enabled = self.available and self.params.get_bool("LaneCenteringEnabled")
-    self.offset = 0.0
-    self.e2e_authority = 1.0
+    self.offset = DEFAULT_OFFSET
+    self.e2e_authority = DEFAULT_E2E_AUTHORITY
     self.gain = DEFAULT_GAIN
     self.deadband = CENTER_ERROR_DEADBAND
     self.single_line_enabled = False
@@ -98,6 +105,7 @@ class LaneCenteringController:
     self.lane_line_distance = SINGLE_LINE_DEFAULT_DISTANCE
     self.correction = 0.0
     self.curved = False  # both lines trusted and the lane bends tighter than CURVE_MIN_CURVATURE
+    self.straight = False  # both lines trusted and the lane measured as not a curve: the only time the curve cap lifts
     self.steer_hold_frames = 0  # frames left before centering may act again after the driver steered
     # State of the last update, for tests and offline replay. Nothing here feeds back into the control path.
     self.active = False
@@ -107,28 +115,39 @@ class LaneCenteringController:
     self.single_line = False
     self.line_side = 0  # side of the car the One-Line Mode line is on, signed like the correction
 
+  def _float_param(self, key: str, default: float, low: float, high: float) -> float:
+    """A tuning value from the store, held to its range. One that is missing or not a finite number is read as
+    the default: clipping passes a NaN straight through, and turns an infinity into the far end of the range."""
+    try:
+      value = float(self.params.get(key, return_default=True))
+    except (TypeError, ValueError):
+      return default
+    if not math.isfinite(value):
+      return default
+    return float(np.clip(value, low, high))
+
   def get_params(self) -> None:
     self.enabled = self.available and self.params.get_bool("LaneCenteringEnabled")
-    offset = self.params.get("LaneCenteringOffset", return_default=True)
-    self.offset = float(np.clip(offset, -MAX_OFFSET, MAX_OFFSET))
-    authority = self.params.get("LaneCenteringE2EAuthority", return_default=True)
-    self.e2e_authority = float(np.clip(authority, 0.0, 1.0))
+    self.offset = self._float_param("LaneCenteringOffset", DEFAULT_OFFSET, -MAX_OFFSET, MAX_OFFSET)
+    self.e2e_authority = self._float_param("LaneCenteringE2EAuthority", DEFAULT_E2E_AUTHORITY, 0.0, 1.0)
     # Driver adjustable, and kept that way, for the same reason as the deadband below.
-    gain = self.params.get("LaneCenteringGain", return_default=True)
-    self.gain = float(np.clip(gain, 0.0, MAX_GAIN))
+    self.gain = self._float_param("LaneCenteringGain", DEFAULT_GAIN, 0.0, MAX_GAIN)
     # Driver adjustable, and kept that way: the tolerance that suits a road turns out to depend on
     # the road, and comparing values needs them changeable between legs of a single drive.
-    deadband = self.params.get("LaneCenteringDeadband", return_default=True)
-    self.deadband = float(np.clip(deadband, 0.0, MAX_CENTER_ERROR_DEADBAND))
+    self.deadband = self._float_param("LaneCenteringDeadband", CENTER_ERROR_DEADBAND, 0.0, MAX_CENTER_ERROR_DEADBAND)
     self.single_line_enabled = self.params.get_bool("LaneCenteringSingleLine")
-    edge = self.params.get("LaneCenteringSingleLineEdgeDist", return_default=True)
-    self.edge_line_distance = float(np.clip(edge, SINGLE_LINE_MIN_DISTANCE, SINGLE_LINE_MAX_DISTANCE))
-    lane = self.params.get("LaneCenteringSingleLineLaneDist", return_default=True)
-    self.lane_line_distance = float(np.clip(lane, SINGLE_LINE_MIN_DISTANCE, SINGLE_LINE_MAX_DISTANCE))
+    self.edge_line_distance = self._float_param("LaneCenteringSingleLineEdgeDist", SINGLE_LINE_DEFAULT_DISTANCE,
+                                                SINGLE_LINE_MIN_DISTANCE, SINGLE_LINE_MAX_DISTANCE)
+    self.lane_line_distance = self._float_param("LaneCenteringSingleLineLaneDist", SINGLE_LINE_DEFAULT_DISTANCE,
+                                                SINGLE_LINE_MIN_DISTANCE, SINGLE_LINE_MAX_DISTANCE)
 
   def reset(self) -> None:
-    self.correction = 0.0
     self.steer_hold_frames = 0
+    self._drop()
+
+  def _drop(self) -> None:
+    """Drop the correction in one frame. The driver-steering hold-off is left running."""
+    self.correction = 0.0
     self._clear_telemetry()
 
   def _clear_telemetry(self) -> None:
@@ -139,49 +158,78 @@ class LaneCenteringController:
     self.single_line = False
     self.line_side = 0
 
-  def _release(self) -> float:
-    """Fade whatever correction is applied back to zero instead of dropping it in one frame."""
-    self.correction = float(smooth_value(0.0, self.correction, RELEASE_TAU, dt=DT_CTRL))
+  @staticmethod
+  def _curve_cap(v_ego: float) -> float:
+    """The largest correction CURVE_MAX_LAT_ACCEL allows at this speed, in 1/m. Below MIN_V_EGO, where the
+    correction is only ever being faded out, it is taken at MIN_V_EGO, which is looser than MAX_RAW_CORRECTION."""
+    return CURVE_MAX_LAT_ACCEL / max(v_ego, MIN_V_EGO) ** 2
+
+  def _smooth(self, target: float, tau: float, cap: float | None) -> float:
+    """Move the applied correction toward target. With a cap, what is carried over from the last frame is brought
+    inside it first, so the result is inside it too: the cap holds on the correction itself from the first frame
+    of a curve or of a fade, however large a correction was built up before. A step this makes goes into the
+    command before the curvature limits, like the rest of the correction, so the jerk limit still shapes it."""
+    carried = self.correction if math.isfinite(self.correction) else 0.0
+    if cap is not None:
+      target = float(np.clip(target, -cap, cap))
+      carried = float(np.clip(carried, -cap, cap))
+    correction = float(smooth_value(target, carried, tau, dt=DT_CTRL))
+    if cap is not None:
+      correction = float(np.clip(correction, -cap, cap))  # the blend of two capped values can round a hair outside
+    # Never hand a NaN or an infinity to the steering command, whatever got into the state
+    self.correction = correction if math.isfinite(correction) else 0.0
     return self.correction
+
+  def _release(self, v_ego: float) -> float:
+    """Fade whatever correction is applied back to zero instead of dropping it in one frame. The bend of the lane
+    is not measured on the way out, so the fade is held to the curve cap."""
+    return self._smooth(0.0, RELEASE_TAU, self._curve_cap(v_ego))
 
   def update(self, desired_curvature: float, model_v2, v_ego: float, blinker_on: bool,
              lat_active: bool, model_valid: bool, steering_pressed: bool = False) -> float:
-    # Nothing is being applied when lateral is off or the model is bad, so there is nothing to fade
-    if not lat_active or not model_valid or not math.isfinite(v_ego):
-      self.reset()
+    # Stay out of the way of the driver steering: wherever they are putting the car is where it goes.
+    # On a road test it pushed back at its full bend limit for 4 s while the driver held the car over.
+    # The hold-off is armed and counted down here, on every frame and before anything below can return, so it
+    # always runs for STEER_HOLD_OFF from the moment the driver lets go. A press that falls inside a turn signal,
+    # a lane change, a slow stretch, a bad model frame or a lateral disengage is not forgotten when that ends.
+    if steering_pressed:
+      self.steer_hold_frames = round(STEER_HOLD_OFF / DT_CTRL)
+    steer_hold = self.steer_hold_frames > 0
+    if steer_hold:
+      self.steer_hold_frames -= 1
+
+    # Nothing is being applied when lateral is off or the model is bad, so there is nothing to fade.
+    # A command that is not a finite number is passed on as it came, with nothing of ours in it
+    if not lat_active or not model_valid or not math.isfinite(v_ego) or not math.isfinite(desired_curvature):
+      self._drop()
       return desired_curvature
 
     self._clear_telemetry()
 
     if not self.enabled or v_ego < MIN_V_EGO:
-      return desired_curvature + self._release()
+      return desired_curvature + self._release(v_ego)
 
     # Stay out of the way of a lane change, and of the driver signaling one
     if blinker_on or model_v2.meta.laneChangeState != LaneChangeState.off:
-      return desired_curvature + self._release()
+      return desired_curvature + self._release(v_ego)
 
-    # Stay out of the way of the driver steering: wherever they are putting the car is where it goes.
-    # On a road test it pushed back at its full bend limit for 4 s while the driver held the car over
-    if steering_pressed:
-      self.steer_hold_frames = round(STEER_HOLD_OFF / DT_CTRL)
-    if self.steer_hold_frames > 0:
-      self.steer_hold_frames -= 1
-      return desired_curvature + self._release()
+    if steer_hold:
+      return desired_curvature + self._release(v_ego)
 
     valid, raw_correction = self._raw_correction(model_v2, v_ego)
-    if not valid:
+    target = float(np.clip(raw_correction, -MAX_RAW_CORRECTION, MAX_RAW_CORRECTION)) * self.gain
+    if not valid or not math.isfinite(target):
       self._clear_telemetry()
-      return desired_curvature + self._release()
+      return desired_curvature + self._release(v_ego)
 
     self.active = True
     self.clipped = abs(raw_correction) >= MAX_RAW_CORRECTION
-    target = float(np.clip(raw_correction, -MAX_RAW_CORRECTION, MAX_RAW_CORRECTION)) * self.gain
-    if self.curved:
-      curve_cap = CURVE_MAX_LAT_ACCEL / v_ego ** 2
-      self.clipped = self.clipped or abs(target) > curve_cap
-      target = float(np.clip(target, -curve_cap, curve_cap))
-    self.correction = float(smooth_value(target, self.correction, SMOOTH_TAU, dt=DT_CTRL))
-    return desired_curvature + self.correction
+    # The curve cap is lifted only while two trusted lines measure the lane as straight. One-Line Mode has one
+    # line to go on and does not measure the bend, so it is always held to the cap
+    cap = None if self.straight else self._curve_cap(v_ego)
+    if cap is not None:
+      self.clipped = self.clipped or abs(target) > cap
+    return desired_curvature + self._smooth(target, SMOOTH_TAU, cap)
 
   @staticmethod
   def _valid_path(x, y) -> bool:
@@ -194,6 +242,7 @@ class LaneCenteringController:
   def _raw_correction(self, model_v2, v_ego: float) -> tuple[bool, float]:
     """The curvature that would close the gap to lane center over the lookahead distance."""
     self.curved = False
+    self.straight = False
     try:
       lane_lines = model_v2.laneLines
       probs = np.asarray(model_v2.laneLineProbs, dtype=float)
@@ -226,7 +275,13 @@ class LaneCenteringController:
       width = right - left
       if not MIN_LANE_WIDTH <= width <= MAX_LANE_WIDTH:
         return False, 0.0
-      self.curved = abs(self._lane_curvature(left_x, left_y, right_x, right_y, v_ego)) > CURVE_MIN_CURVATURE
+      bend = self._lane_curvature(left_x, left_y, right_x, right_y, v_ego)
+      self.curved = abs(bend) > CURVE_MIN_CURVATURE
+      # Straight is a measurement, not the absence of one: both lines have to reach across the stretch the bend
+      # is measured over, and the fit has to come out a number. Anything else is held to the curve cap
+      stretch = self._curve_stretch(v_ego)
+      self.straight = bool(not self.curved and math.isfinite(bend) and
+                           all(self._covers(x, d) for x in (left_x, right_x) for d in stretch))
 
       # Never let the requested offset aim us closer to a line than MIN_CENTER_TO_LINE
       max_safe_offset = min(MAX_OFFSET, max(0.0, width * 0.5 - MIN_CENTER_TO_LINE))
@@ -261,12 +316,17 @@ class LaneCenteringController:
       return False, 0.0
 
   @staticmethod
-  def _lane_curvature(left_x, left_y, right_x, right_y, v_ego: float) -> float:
-    """How tightly the middle of the lane bends over the next CURVE_MEASURE_TIME, in 1/m."""
-    xs = np.linspace(5.0, max(30.0, CURVE_MEASURE_TIME * v_ego), 10)
+  def _curve_stretch(v_ego: float) -> tuple[float, float]:
+    """The stretch of road ahead, in m, over which the bend of the lane is measured."""
+    return 5.0, max(30.0, CURVE_MEASURE_TIME * v_ego)
+
+  @classmethod
+  def _lane_curvature(cls, left_x, left_y, right_x, right_y, v_ego: float) -> float:
+    """How tightly the middle of the lane bends over the next CURVE_MEASURE_TIME, in 1/m. nan when the fit fails."""
+    xs = np.linspace(*cls._curve_stretch(v_ego), 10)
     middle = 0.5 * (np.interp(xs, left_x, left_y) + np.interp(xs, right_x, right_y))
     curvature = 2.0 * float(np.polyfit(xs, middle, 2)[0])
-    return curvature if math.isfinite(curvature) else 0.0
+    return curvature if math.isfinite(curvature) else math.nan
 
   @staticmethod
   def _trusted(prob: float, std: float) -> bool:

@@ -5,6 +5,7 @@ real controlsd step with real messages and check where the correction enters and
 """
 import dataclasses
 import itertools
+import math
 from typing import cast
 from collections import defaultdict
 
@@ -22,7 +23,8 @@ from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.car.helpers import convert_to_capnp
 from openpilot.selfdrive.controls.controlsd import Controls
 from openpilot.selfdrive.controls.lib.drive_helpers import MAX_LATERAL_ACCEL_NO_ROLL, MAX_LATERAL_JERK, clip_curvature
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import DEFAULT_GAIN, MAX_RAW_CORRECTION, PARAM_KEYS, STEER_HOLD_OFF
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import (CURVE_MAX_LAT_ACCEL, DEFAULT_GAIN, MAX_RAW_CORRECTION, PARAM_KEYS,
+                                                                          STEER_HOLD_OFF)
 
 SERVICES = ('lateralDelay', 'vehicleParameters', 'lateralTorqueParameters', 'modelV2', 'selfdriveState', 'extrinsicsCalibration',
             'deviceMotion', 'longitudinalPlan', 'lateralManeuverPlan', 'carState', 'carOutput', 'driverMonitoringState',
@@ -53,18 +55,20 @@ class FakeSubMaster:
     pass
 
 
-def set_model(sm, path_y=0.0, left=-1.8, right=1.8, prob=0.95, command=0.0, lane_change=log.LaneChangeState.off):
-  """A straight lane with its lines at `left` and `right` and the model's path at `path_y`. Openpilot frame: y is
-  positive to the right, so a negative path_y is a path left of the lane's middle."""
+def set_model(sm, path_y=0.0, left=-1.8, right=1.8, prob=0.95, command=0.0, lane_change=log.LaneChangeState.off, curvature=0.0):
+  """A lane with its lines at `left` and `right` and the model's path at `path_y`, straight unless given a
+  `curvature` to bend with. Openpilot frame: y is positive to the right, so a negative path_y is a path left of
+  the lane's middle."""
+  bend = [curvature / 2 * x ** 2 for x in X_IDXS]
   model = sm['modelV2']
   lines = model.init('laneLines', 4)
   for line, y in zip(lines, (left - 3.6, left, right, right + 3.6), strict=True):
     line.x = X_IDXS
-    line.y = [y] * len(X_IDXS)
+    line.y = [y + b for b in bend]
   model.laneLineProbs = [0.1, prob, prob, 0.1]
   model.laneLineStds = [0.5, 0.1, 0.1, 0.5]
   model.position.x = X_IDXS
-  model.position.y = [path_y] * len(X_IDXS)
+  model.position.y = [path_y + b for b in bend]
   model.position.yStd = [0.9] * len(X_IDXS)  # an unsure path, so the model keeps none of its departure
   model.meta.laneChangeState = lane_change
   model.action.desiredCurvature = command
@@ -225,6 +229,127 @@ class TestControlsdLaneCentering(OpenpilotTestCase):
     waiting = run(controls, hold - 1)
     assert all(b <= a for a, b in itertools.pairwise(waiting))
     assert run(controls, SETTLE)[-1] > 0.9 * settled
+
+  def test_driver_steering_under_another_reason_to_stand_aside_still_waits(self):
+    # The driver steers while a turn signal, a lane change, a slow stretch, a failed model check or a lateral
+    # disengage already holds centering off, and both end together. The hold-off still runs in full from there.
+    def blinker(sm, on):
+      sm['carState'].rightBlinker = on
+
+    def lane_change(sm, on):
+      set_model(sm, path_y=-0.3, lane_change=log.LaneChangeState.laneChangeStarting if on else log.LaneChangeState.off)
+
+    def slow(sm, on):
+      sm['carState'].vEgo = 3.0 if on else V_EGO
+
+    def invalid(sm, on):
+      sm.checks = not on
+
+    def disengaged(sm, on):
+      sm['selfdriveState'].active = not on
+
+    hold = round(STEER_HOLD_OFF / DT_CTRL)
+    for case in (blinker, lane_change, slow, invalid, disengaged):
+      with self.subTest(case=case.__name__):
+        controls, sm = make_controls(LaneCenteringEnabled=True)
+        set_model(sm, path_y=-0.3)
+        settled = run(controls)[-1]
+        assert controls.lane_centering.active
+        case(sm, True)
+        sm['carState'].steeringPressed = True
+        run(controls, 50)
+        assert not controls.lane_centering.active
+        case(sm, False)
+        sm['carState'].steeringPressed = False
+        largest = abs(controls.lane_centering.correction)
+        for _ in range(hold - 1):
+          run(controls, 1)
+          assert not controls.lane_centering.active
+          assert abs(controls.lane_centering.correction) <= largest, "only ever releases during the hold-off"
+          largest = abs(controls.lane_centering.correction)
+        run(controls, 1)
+        assert controls.lane_centering.active
+        assert run(controls, SETTLE)[-1] > 0.9 * settled
+
+  def test_hold_off_runs_down_while_not_engaged(self):
+    # A press just before a disengage that lasts longer than the hold-off: nothing is left of it on re-engaging
+    controls, sm = make_controls(LaneCenteringEnabled=True)
+    set_model(sm, path_y=-0.3)
+    run(controls)
+    sm['carState'].steeringPressed = True
+    run(controls, 1)
+    sm['carState'].steeringPressed = False
+    sm['selfdriveState'].active = False
+    run(controls, round(STEER_HOLD_OFF / DT_CTRL))
+    sm['selfdriveState'].active = True
+    run(controls, 1)
+    assert controls.lane_centering.active
+
+  def test_curve_cap_bounds_the_applied_correction(self):
+    # A correction built up on a straight, then a curve, then a turn signal. From the first frame of the curve the
+    # correction that is applied is inside the curve cap, through the fade as well. The step that makes goes in
+    # before the curvature limits: run() checks on every frame that the target is the limits applied to the sum
+    # and never moves faster than the jerk limit.
+    cap = CURVE_MAX_LAT_ACCEL / V_EGO ** 2
+    for sign in (1.0, -1.0):
+      with self.subTest(sign=sign):
+        controls, sm = make_controls(LaneCenteringEnabled=True)
+        lane = {'path_y': -sign * 1.0, 'left': -2.2, 'right': 2.2}
+        set_model(sm, **lane)
+        built = run(controls)[-1]
+        assert built * sign > 2.0 * cap and built == controls.lane_centering.correction
+        set_model(sm, **lane, curvature=sign / 300)
+        for i in range(SETTLE):
+          prev = controls.desired_curvature
+          out = run(controls, 1)[0]
+          assert controls.lane_centering.active and controls.lane_centering.curved
+          assert abs(controls.lane_centering.correction) <= cap
+          if i == 0:
+            # the correction stepped down to the cap in one frame; the steering target follows at the jerk limit
+            assert controls.lane_centering.correction == sign * cap
+            assert math.isclose(abs(out - prev), MAX_LATERAL_JERK / V_EGO ** 2 * DT_CTRL, rel_tol=1e-9)
+        assert out == sign * cap
+        sm['carState'].leftBlinker = True
+        fading = [abs(c) for c in run(controls, 200)]
+        assert not controls.lane_centering.active
+        assert all(cap >= a >= b for a, b in itertools.pairwise([cap, *fading]))
+        assert fading[-1] < 1e-3 * cap
+
+  def test_fade_on_a_straight_is_held_to_the_curve_cap(self):
+    # The bend is not measured while fading out, so the fade starts from inside the cap wherever it happens
+    cap = CURVE_MAX_LAT_ACCEL / V_EGO ** 2
+    controls, sm = make_controls(LaneCenteringEnabled=True)
+    set_model(sm, path_y=-1.0, left=-2.2, right=2.2)
+    assert run(controls)[-1] > 2.0 * cap
+    sm['carState'].steeringPressed = True
+    for _ in range(200):
+      run(controls, 1)
+      assert 0.0 <= controls.lane_centering.correction <= cap
+
+  def test_settings_that_are_not_finite_numbers_read_as_the_defaults(self):
+    # The store keeps a NaN or an infinity as written. The controller reads each as the setting's default, and
+    # steers exactly as it does on the defaults.
+    floats = [key for key in PARAM_KEYS if isinstance(Params().get_default_value(key), float)]
+    assert len(floats) == 6
+    reference, sm = make_controls(LaneCenteringEnabled=True)
+    set_model(sm, path_y=-0.3, command=0.0002)
+    expected = run(reference)
+    assert expected[-1] > 0.0002
+    for value in (math.nan, math.inf, -math.inf):
+      with self.subTest(value=value):
+        controls, sm = make_controls(LaneCenteringEnabled=True, **dict.fromkeys(floats, value))
+        for key in floats:
+          stored = Params().get(key)
+          assert stored == value or (math.isnan(stored) and math.isnan(value)), "the store really holds it"
+        lc = controls.lane_centering
+        assert (lc.offset, lc.e2e_authority, lc.gain, lc.deadband, lc.edge_line_distance, lc.lane_line_distance) == \
+               tuple(Params().get_default_value(key) for key in ("LaneCenteringOffset", "LaneCenteringE2EAuthority", "LaneCenteringGain",
+                                                                 "LaneCenteringDeadband", "LaneCenteringSingleLineEdgeDist",
+                                                                 "LaneCenteringSingleLineLaneDist"))
+        set_model(sm, path_y=-0.3, command=0.0002)
+        out = run(controls)
+        assert all(math.isfinite(c) for c in out)
+        assert out == expected
 
   def test_lateral_maneuver_is_not_corrected(self):
     controls, sm = make_controls(LaneCenteringEnabled=True)
