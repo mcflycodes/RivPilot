@@ -11,6 +11,7 @@ import re
 import types
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -133,7 +134,15 @@ def _server_problems(backend: dict, pinned: dict) -> list[str]:
       return [f"the record says the server did not state its {key}, and gives one"]
   spec = types.SimpleNamespace(sha256=backend['sha256'], nbytes=backend['nbytes'], checkpoint=backend['checkpoint'])
   problem = LinkBackend.declaration_problem(hello, spec, backend['requested_sha256'], backend['nbytes'], backend['stand_in'], pinned)
-  return [problem] if problem else []
+  problems = [problem] if problem else []
+  # the link is only ever made with the pinned client, and its record says so: one that says otherwise was not made by it
+  if (backend.get('client_version'), backend.get('protocol')) != (pinned['version'], pinned['protocol']):
+    problems.append(f"the record's client is JetLink {backend.get('client_version')!r} speaking protocol {backend.get('protocol')!r}: the link is "
+                    + f"made with the pinned {pinned['version']}, protocol {pinned['protocol']}, and no other")
+  if (handshake.get('pinned_version'), handshake.get('pinned_protocol')) != (pinned['version'], pinned['protocol']):
+    problems.append(f"the record's handshake was held to JetLink {handshake.get('pinned_version')!r}, protocol {handshake.get('pinned_protocol')!r}: "
+                    + 'not the pin')
+  return problems
 
 
 def _model_problems(run: dict, pinned: dict | None = None) -> list[str]:
@@ -175,6 +184,9 @@ def _model_problems(run: dict, pinned: dict | None = None) -> list[str]:
     expected = {part: f['sha256'] for part, f in models[name]['files'].items()}
     if model != expected:
       problems.append(f"the run is of {name}, whose pinned files are {sorted(expected)}: the hashes it carries are not those, all of them")
+    # the hashes say which files; the checkpoint, the output's width and the kind of graph say which model answered
+    problems += pins.identity_problems(name, {'checkpoint': backend.get('checkpoint'), 'output_nelem': run.get('output_nelem'),
+                                              'layout': backend.get('layout')}, pinned, complete=True)
   # and the other way round: a pinned model's files are that model, whatever the run calls itself
   for key, entry in models.items():
     if key != name and model == {part: f['sha256'] for part, f in entry['files'].items()}:
@@ -417,14 +429,51 @@ def parity(a: dict, b: dict, warmup: int = 0, min_frames: int = MIN_FRAMES) -> d
   return result
 
 
+# What this module reads out of a named slice, and so the least the slice has to hold: the plan's means, and the
+# action head's curvature and acceleration (the acceleration is its second value). A slice of any other name is
+# compared whole and read for nothing.
+READS = {'plan': (PLAN_STEPS * PLAN_WIDTH, 'a plan'), 'action': (2, 'an action')}
+
+
+def reading_problems(slices: Any, width: Any = None) -> list[str]:
+  """Can everything this module reads from these slices be read inside them? Checked before any value is taken:
+  a slice too narrow would be read past its end, into whatever the output holds next, or past the output's."""
+  if not isinstance(slices, dict):
+    return ['no output slices']
+  problems = []
+  for name, (needs, what) in READS.items():
+    span = slices.get(name)
+    if span is None:
+      continue
+    if not (isinstance(span, (list, tuple)) and len(span) == 2 and _whole(span[0]) and _whole(span[1]) and span[0] < span[1]):
+      problems.append(f"the layout's {name} slice is {span!r}: not a span of the output")
+    elif span[1] - span[0] < needs:
+      problems.append(f"the layout's {name} slice holds {span[1] - span[0]} values, {what} is {needs}")
+    elif width is not None and span[1] > width:
+      problems.append(f"the layout's {name} slice ends at {span[1]}, past the {width} values of an output")
+  return problems
+
+
+def _readable(outputs: np.ndarray, slices: dict, name: str) -> tuple[int, int]:
+  """The span of a slice this module is about to read, or a refusal: the readers below take nothing on trust."""
+  problems = reading_problems({name: slices[name]}, np.shape(outputs)[-1]) if name in slices else [f"the layout names no {name} slice"]
+  if problems:
+    raise ValueError('; '.join(problems))
+  return slices[name]
+
+
 def plan(outputs: np.ndarray, slices: dict[str, tuple[int, int]]) -> np.ndarray:
   """The plan's means, (frames, 33, 15), from output vectors."""
-  start, _stop = slices['plan']
+  start, _stop = _readable(outputs, slices, 'plan')
   return outputs[:, start:start + PLAN_STEPS * PLAN_WIDTH].reshape(-1, PLAN_STEPS, PLAN_WIDTH)
 
 
 def plan_acceleration(velocity: np.ndarray, acceleration: np.ndarray, action_t: np.ndarray) -> np.ndarray:
-  """The acceleration each plan asks for at its action time (get_accel_from_plan, before smoothing and limits)."""
+  """The acceleration each plan asks for at its action time (get_accel_from_plan, before smoothing and limits).
+  An action time is a time on the plan: past its end the interpolation would hold the last value and say nothing."""
+  times = np.asarray(action_t, np.float64)
+  if not (np.isfinite(times).all() and (times > 0).all() and (times <= T_IDXS[-1]).all()):
+    raise ValueError(f"action times are not all finite, positive and within the plan's {T_IDXS[-1]:g} s")
   at = np.array([np.interp(t, T_IDXS, v) for t, v in zip(action_t, velocity, strict=True)])
   return 2 * (at - velocity[:, 0]) / action_t - acceleration[:, 0]
 
@@ -433,7 +482,7 @@ def requested_acceleration(run: dict, long_action_t: np.ndarray) -> np.ndarray:
   """What each output asks the car to do, before smoothing, as modeld's get_action_from_model reads it: the action
   head's acceleration where the model has one, else the plan's."""
   if 'action' in run['slices']:
-    return run['outputs'][:, run['slices']['action'][0] + 1].astype(np.float64)
+    return run['outputs'][:, _readable(run['outputs'], run['slices'], 'action')[0] + 1].astype(np.float64)
   plans = plan(run['outputs'], run['slices'])
   return plan_acceleration(plans[:, :, VELOCITY_X], plans[:, :, ACCELERATION_X], long_action_t)
 
@@ -533,11 +582,9 @@ def versus_logged(run: dict, pack: Pack, warmup: int = 100) -> dict:
       problems.append('the run does not cover every frame of the pack in order')
   problems += pack_problems
   absent_fields = [name for name in LOGGED_NEEDED if name not in pack.logged]
-  plan_slice = run.get('slices', {}).get('plan') if isinstance(run.get('slices'), dict) else None
-  if plan_slice is None:
+  if not isinstance(run.get('slices'), dict) or run['slices'].get('plan') is None:
     problems.append('the layout names no plan slice')
-  elif plan_slice[1] - plan_slice[0] < PLAN_STEPS * PLAN_WIDTH:
-    problems.append(f"the layout's plan slice holds {plan_slice[1] - plan_slice[0]} values, a plan is {PLAN_STEPS * PLAN_WIDTH}")
+  problems += reading_problems(run.get('slices'), run.get('output_nelem'))
   lead_slice = run.get('slices', {}).get('lead_prob') if isinstance(run.get('slices'), dict) else None
   if lead_slice is not None and 'lead_prob' in pack.logged:
     # the lead is optional, on both sides; where both have it, it is compared, and so has to be what the model's is

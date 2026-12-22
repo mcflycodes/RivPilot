@@ -63,24 +63,40 @@ def _model_files(args) -> dict[str, str | Path]:
   return files
 
 
+# Which of the options that say what model runs each way of running uses. One that is given and would not be used is
+# refused: it would be read back from the command, or hashed into the result, as part of what ran.
+MODEL_OPTIONS = ('model', 'allow_unpinned', 'onnx', 'vision', 'policy', 'sha256', 'nbytes')
+USES = {
+  'synthetic': (),                                                     # this tool's own model, in this process
+  'stand-in': (),                                                      # the same, behind the loopback server
+  'reference': ('model', 'allow_unpinned', 'onnx', 'vision', 'policy'),
+  'link': ('model', 'allow_unpinned', 'onnx', 'sha256', 'nbytes'),
+}
+STAND_IN_ONLY = "--stand-in is for --backend link against this tool's loopback server, and names the model itself"
+
+
 def _file_arguments_problem(args) -> str | None:
-  """Do the model files named make one model that this backend runs? Every file named is hashed into the result, so
-  a file that is named and not run would be reported as part of what ran."""
-  named = [part for part in ('onnx', 'vision', 'policy') if getattr(args, part)]
-  by_hash = [name for name in ('sha256', 'nbytes') if getattr(args, name) is not None]
-  if args.stand_in:
-    return None   # refused or accepted with everything else --stand-in excludes
-  if args.backend == 'synthetic':
-    return None if not (named or by_hash) else 'the synthetic model has no files: ' + ', '.join(f"--{n}" for n in named + by_hash) + ' would not be used'
-  if 'onnx' in named and len(named) > 1:
-    others = ' and '.join(f"--{n}" for n in named[1:])
-    return f"a model is one --onnx, or a --vision and a --policy: --onnx with {others} names files that would not all run"
-  if named in (['vision'], ['policy']):
-    return f"a split model is a --vision and a --policy: only --{named[0]} was given"
-  if args.backend == 'link' and named and named != ['onnx']:
-    return 'a server is asked for one model by the hash of one --onnx: --vision and --policy are for the reference'
-  if by_hash and (args.backend != 'link' or named or args.model):
-    return '--sha256 and --nbytes name a model a server already has, for the link, unpinned and with no file: here they would not be used'
+  """Do the options given name one model, that this backend runs, with nothing left over?"""
+  given = [name for name in MODEL_OPTIONS if getattr(args, name) not in (None, False, '')]
+  flags = lambda names: ', '.join('--' + name.replace('_', '-') for name in names)   # noqa: E731
+  if args.stand_in and args.backend != 'link':
+    return STAND_IN_ONLY
+  way = 'stand-in' if args.stand_in else args.backend
+  unused = [name for name in given if name not in USES[way]]
+  if unused:
+    reason = {'synthetic': 'the synthetic model has no files and no other name', 'stand-in': STAND_IN_ONLY,
+              'reference': 'the reference runs files named here', 'link': 'a server is asked for one model by the hash of one --onnx'}[way]
+    return f"{reason}: {flags(unused)} would not be used"
+  if 'model' in given and 'allow_unpinned' in given:
+    return '--allow-unpinned is for a model this tool has no pin for: with --model it would not be used'
+  files = [name for name in given if name in ('onnx', 'vision', 'policy')]
+  if 'onnx' in files and len(files) > 1:
+    return f"a model is one --onnx, or a --vision and a --policy: --onnx with {flags(files[1:]).replace(', ', ' and ')} names files that would not all run"
+  if files in (['vision'], ['policy']):
+    return f"a split model is a --vision and a --policy: only --{files[0]} was given"
+  by_hash = [name for name in given if name in ('sha256', 'nbytes')]
+  if by_hash and (files or 'model' in given):
+    return '--sha256 and --nbytes name a model a server already has, unpinned and with no file: here they would not be used'
   if by_hash and len(by_hash) != 2:
     return '--sha256 and --nbytes go together'
   return None

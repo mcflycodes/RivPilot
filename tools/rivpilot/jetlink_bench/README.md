@@ -385,6 +385,13 @@ Provenance has to add up, not only be present:
   the whole of what the server said (its backend, the hash and size, the checkpoint, whether it stated its release
   and protocol), and that has to hang together. The stand-in's backend name, its checkpoint and its hash are
   reserved in a saved record as on the wire: one of them is all of them;
+- a run under a pinned model's name is held to more than the hashes: the checkpoint the backend read or the server
+  reported, the width of the output and the kind of graph must be the pinned model's. A server can report a pinned
+  hash and describe another model; that is refused when the link is made, before a report is written, and in a
+  saved record, by the one check (`pins.identity_problems`). A model that is not pinned has nothing to be held to;
+- a saved record of a server names the client that made it, which is only ever the pinned one;
+- what is read out of a named slice is inside it: a plan slice holds at least a plan, an action slice at least the
+  two values of an action, and neither runs past the output. This is checked before any value is taken;
 - the arrays are the ones this tool writes: float32 outputs with a row a frame, int64 frame ids, a status each.
   Outputs of any other type are refused before anything is measured, since the test of identity is on float32
   bytes and two float64 values a hair apart are the same float32;
@@ -441,6 +448,10 @@ tooling cannot check this; whoever chooses the stretches has to.
   pulse on the first kept frame after, later than the car's model had it, and one that both starts and leaves the
   starting state inside frames left out has no pulse at all. Action times follow this tree's rules, which older
   builds did not share; `--lat-action-t` and `--long-action-t` override them.
+- **Times in whole microseconds.** The loop takes every time as whole microseconds since the run began and
+  compares those, so a reply of exactly 46 ms is on time and one ending exactly on a slot leaves that slot to be
+  sent, whatever the clock read when the run started. A real clock does not land on a threshold to the microsecond;
+  this is so that tests on a scripted clock, and the rule itself, do not depend on the low bits of a float.
 - **Number types.** Outputs, packed inputs and frame ids are held in memory and on disk as float32, float32 and
   int64 in the byte order of the machine that wrote them, and arrays of any other type are refused, not converted.
   Identities are hashes over little-endian bytes, so they are the same on any machine. Logged values in a pack keep

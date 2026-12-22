@@ -73,9 +73,12 @@ def inputs_for(n: int, sha256: str = 'e' * 64, kind: str = 'pack', source_frames
 
 REFERENCE = {'backend': 'onnxruntime-cpu', 'layout': 'stateful', 'sha256': 'a' * 64}
 # a server's record as LinkBackend writes it, for a hello that states neither its release nor its protocol
-SERVER_INFO = {'backend': 'coreml', 'transport': 'tcp', 'stand_in': False, 'server_verified': False, 'sha256': 'a' * 64, 'requested_sha256': 'a' * 64,
-               'nbytes': 1000, 'checkpoint': 'unit', 'server_version': None, 'server_protocol': None,
-               'handshake': {'version_stated': False, 'protocol_stated': False}}
+PINNED_JETLINK = pins.load()['jetlink']
+HANDSHAKE: dict[str, Any] = {'version_stated': False, 'protocol_stated': False, 'pinned_version': PINNED_JETLINK['version'],
+                             'pinned_protocol': PINNED_JETLINK['protocol']}
+SERVER_INFO: dict[str, Any] = {'backend': 'coreml', 'transport': 'tcp', 'stand_in': False, 'server_verified': False, 'sha256': 'a' * 64,
+                               'requested_sha256': 'a' * 64, 'nbytes': 1000, 'checkpoint': 'unit', 'server_version': None, 'server_protocol': None,
+                               'client_version': PINNED_JETLINK['version'], 'protocol': PINNED_JETLINK['protocol'], 'handshake': dict(HANDSHAKE)}
 STAND_IN_INFO = {'backend': 'synthetic', 'stand_in': True, 'sha256': SYNTHETIC_SHA256}
 
 
@@ -905,6 +908,17 @@ class TestCompare(Case):
            'inputs': inputs if isinstance(inputs, dict) else inputs_for(n, inputs),
            'model': dict(self.MODEL), 'verification': compare.VERIFIED_LOCALLY, 'runner': dict(RUNNER), 'frames_requested': n,
            'mode': 'throughput', 'verdict': {'passed': True, 'problems': []}}
+    run.update(changes)
+    return run
+
+  def pinned_run(self, key: str = 'cheddar', n: int = 40, **changes) -> dict:
+    """A run of a pinned single-graph model as the local reference records it: its hash, checkpoint, kind and width."""
+    entry = pins.model(key)
+    width, sha256 = entry['output_nelem'], entry['files']['onnx']['sha256']
+    outputs = np.random.default_rng(4).normal(size=(n, width)).astype(np.float32)
+    run = self.run_data(outputs, name=key, model={'onnx': sha256}, output_nelem=width, hidden_range=(width - 7, width),
+                        slices={'plan': (0, 990), 'lead_prob': (990, 993), 'hidden_state': (width - 7, width)},
+                        backend={**REFERENCE, 'sha256': sha256, 'checkpoint': entry['checkpoint'], 'layout': entry['layout']})
     run.update(changes)
     return run
 

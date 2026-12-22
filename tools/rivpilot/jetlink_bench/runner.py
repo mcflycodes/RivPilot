@@ -166,32 +166,40 @@ def run(backend: Backend, source, thresholds: timing.Thresholds, n: int | None =
   outputs = np.full((n, backend.layout.output_nelem), np.nan, np.float32) if keep_outputs else None
   previous: tuple[int, np.ndarray] | None = None   # the last validly answered input's digest and the output it got
   start = clock()
+
+  def elapsed_us() -> int:
+    # Every time is taken as whole microseconds since the run began, and every comparison is of those. A clock's
+    # own origin is in the low bits of a difference of floats: a reply of exactly 46 ms, or one that ends exactly
+    # on a slot, would otherwise fall either side of its threshold by where the clock happened to start.
+    return round((clock() - start) * 1e6)
+  period_us = round(period * 1e6)
   for index in range(n):
     frame_id, warped, packed = source.get(index)
-    slot = index * period
+    slot_us = index * period_us
+    slot = slot_us / 1e6
     if period:
-      now = clock() - start
-      if now < slot:
-        sleep(slot - now)
-      elif now >= slot + period:
+      now_us = elapsed_us()
+      if now_us < slot_us:
+        sleep((slot_us - now_us) / 1e6)
+      elif now_us >= slot_us + period_us:
         frames.append(timing.Frame(index, frame_id, timing.SKIPPED, slot, note='the loop was still waiting when the slot passed'))
         continue
     digest = _digest(warped, packed)
-    sent = clock()
+    sent_us = elapsed_us()
     try:
       reply = backend.infer(frame_id, warped, packed, reset=reset_due, hold_s=hold_s)
     except BackendError as e:
       status = timing.STALE if e.stale_frame_id is not None else timing.ERROR
       # a failure that cannot say where it happened is not assumed to have happened after the frame went out
       submission = {BEFORE_SEND: timing.NOT_SENT, IN_RECEIVE: timing.CONFIRMED}.get(e.stage or '', timing.UNKNOWN)
-      frames.append(timing.Frame(index, frame_id, status, slot, sent - start, note=f"the run ended here: {e}", submission=submission))
+      frames.append(timing.Frame(index, frame_id, status, slot, sent_us / 1e6, note=f"the run ended here: {e}", submission=submission))
       break
-    done = clock()
+    done_us = elapsed_us()
     came_back = reply.output is not None or reply.not_finite or reply.fault is not None
-    latency_ms = (done - sent) * 1e3 if came_back else None
+    latency_ms = (done_us - sent_us) / 1e3 if came_back else None
     # the deadline runs from the slot: a late send eats into it
-    slot_latency_ms = (done - start - slot) * 1e3 if came_back and period else None
-    waited_ms = None if came_back else (done - sent) * 1e3
+    slot_latency_ms = (done_us - slot_us) / 1e3 if came_back and period else None
+    waited_ms = None if came_back else (done_us - sent_us) / 1e3
     fault, note = examine(reply, frame_id, backend.layout)
     output = reply.output
     if fault is None and output is not None:
@@ -201,7 +209,7 @@ def run(backend: Backend, source, thresholds: timing.Thresholds, n: int | None =
       status = fault or timing.MISSING
     if status == timing.MISSING:
       note = f"no reply in the {waited_ms:.0f} ms the bench waited"
-    frames.append(timing.Frame(index, frame_id, status, slot, sent - start, latency_ms, reply.server_ms, note, slot_latency_ms, waited_ms,
+    frames.append(timing.Frame(index, frame_id, status, slot, sent_us / 1e6, latency_ms, reply.server_ms, note, slot_latency_ms, waited_ms,
                                timing.CONFIRMED))
     if status in timing.ANSWERED and output is not None:
       reset_due = False

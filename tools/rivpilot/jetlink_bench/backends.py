@@ -156,6 +156,14 @@ def layout_from_spec(spec: Any, name: str) -> Layout:
                 output_slices=_resolve_slices(spec.output_slices, int(spec.output_nelem)))
 
 
+def _held_to_pin(name: str | None, checkpoint: Any, output_nelem: int | None, kind: str | None) -> None:
+  """Refuse a model run under a pinned model's name that is not, by its checkpoint, its output's width or its kind
+  of graph, that model. Nothing is held to a name that is not pinned."""
+  problems = pins.identity_problems(name or '', {'checkpoint': checkpoint, 'output_nelem': output_nelem, 'layout': kind})
+  if problems:
+    raise BackendError('; '.join(problems))
+
+
 # --- synthetic ------------------------------------------------------------------------------------------------
 
 SYNTHETIC_LAYOUT = Layout(name='synthetic', warped_shape=(2, 6, 8, 16), packed_nelem=12, output_nelem=64, hidden_range=(48, 64),
@@ -304,6 +312,7 @@ class ReferenceBackend(Backend):
     ort: Any = importlib.import_module('onnxruntime')
     info = {'backend': 'onnxruntime-cpu', 'runtime_version': ort.__version__, 'threads': threads, 'sha256': spec.sha256,
             'nbytes': spec.nbytes, 'checkpoint': spec.checkpoint, 'layout': 'stateful' if spec.stateful else 'queued'}
+    _held_to_pin(name, info['checkpoint'], int(spec.output_nelem), info['layout'])
     queues = None if spec.stateful else import_jetlink(jetlink_dir, 'jetlink.queues').PolicyQueues(spec, dtype=np.float32)
     self._setup(spec, _session(onnx_path, threads), queues, layout_from_spec(spec, name or Path(onnx_path).stem), info)
 
@@ -391,6 +400,7 @@ class SplitReferenceBackend(Backend):
     ort: Any = importlib.import_module('onnxruntime')
     self.info = {'backend': 'onnxruntime-cpu', 'runtime_version': ort.__version__, 'threads': threads, 'layout': 'split',
                  'checkpoint': [vision_meta.model_checkpoint, policy_meta.model_checkpoint]}
+    _held_to_pin(name, None, None, 'split')
     self.img_q, self.feat_q, self.desire_q = self._empty()
 
   def _empty(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -481,6 +491,13 @@ class LinkBackend(Backend):
     if problem:
       self.client.close()
       raise BackendError(problem)
+    kind = None if getattr(spec, 'stateful', None) is None else 'stateful' if spec.stateful else 'queued'
+    try:
+      # the hash is the one asked for; the rest of what the server says of the model has to be that model's too
+      _held_to_pin(name, spec.checkpoint, int(spec.output_nelem), kind)
+    except BackendError:
+      self.client.close()
+      raise
     self.layout = layout_from_spec(spec, name)
     # what the server says it is: the only evidence of which backend and device ran, and it is the server's word
     self.info = {'backend': hello.get('backend'), 'device': hello.get('device'), 'runtime_version': hello.get('runtime_version'),
@@ -490,7 +507,7 @@ class LinkBackend(Backend):
                                'version_stated': 'version' in hello, 'protocol_stated': 'protocol' in hello,
                                'note': 'a stated release or protocol was held to the pin; one the hello does not state could not be'},
                  'sha256': spec.sha256, 'requested_sha256': sha256, 'nbytes': spec.nbytes, 'checkpoint': spec.checkpoint,
-                 'transport': 'tcp', 'host': host, 'stand_in': stand_in, 'server_verified': False}
+                 'layout': kind, 'transport': 'tcp', 'host': host, 'stand_in': stand_in, 'server_verified': False}
 
   @staticmethod
   def declaration_problem(hello: Any, spec: Any, sha256: str, nbytes: int, stand_in: bool, pinned: dict) -> str | None:

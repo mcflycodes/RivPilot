@@ -21,7 +21,7 @@ from tools.rivpilot.jetlink_bench import backends, cli, compare, pins, runner, s
 from tools.rivpilot.jetlink_bench import pack as pack_module
 from tools.rivpilot.jetlink_bench.backends import SYNTHETIC_LAYOUT, SYNTHETIC_NBYTES, SYNTHETIC_SHA256, Backend, BackendError, SyntheticBackend
 from tools.rivpilot.tests import test_jetlink_bench as base
-from tools.rivpilot.tests.test_jetlink_bench import JETLINK_DIR, REFERENCE, SERVER_INFO, STAND_IN_INFO, THRESHOLDS
+from tools.rivpilot.tests.test_jetlink_bench import HANDSHAKE, JETLINK_DIR, REFERENCE, SERVER_INFO, STAND_IN_INFO, THRESHOLDS
 from tools.rivpilot.tests.test_jetlink_bench import Case, FakeClock, inputs_for, paced, strict_json, whole_run_inputs
 
 UNPACED = timing.Thresholds(rate_hz=0.0)
@@ -463,7 +463,7 @@ class TestANameIsHeldToItsFiles(Case):
 
   def test_pinned_files_are_that_model_whatever_the_run_calls_itself(self):
     files: dict[str, Any] = {'model': {'onnx': self.cheddar}, 'backend': {**REFERENCE, 'sha256': self.cheddar}}
-    self.assertEqual(compare.provenance(self.helper.run_data(self.helper.outputs, name='cheddar', **files)), [])
+    self.assertEqual(compare.provenance(self.helper.pinned_run('cheddar')), [])
     for name in ('unpinned', 'springbok-like', 'unit'):
       self.assert_in(f"the run calls itself {name} and carries the pinned files of cheddar",
                      ' '.join(compare.provenance(self.helper.run_data(self.helper.outputs, name=name, **files))))
@@ -760,7 +760,7 @@ class TestASavedServerRecordIsHeldToTheHandshake(Case):
     self.assertTrue(result['passed'], result['problems'])
     pinned = pins.load()['jetlink']
     stated = {**SERVER_INFO, 'server_version': pinned['version'], 'server_protocol': pinned['protocol'],
-              'handshake': {'version_stated': True, 'protocol_stated': True}}
+              'handshake': {**HANDSHAKE, 'version_stated': True, 'protocol_stated': True}}
     self.assertTrue(compare.parity(self.run_with(stated), self.run_with(dict(stated)))['passed'])
 
   def test_the_stand_ins_names_with_a_real_hash_are_refused(self):
@@ -787,14 +787,15 @@ class TestASavedServerRecordIsHeldToTheHandshake(Case):
   def test_a_record_with_a_piece_missing_is_refused(self):
     for key in ('nbytes', 'checkpoint', 'handshake', 'stand_in'):
       self.refused('the record of the server is incomplete', {k: v for k, v in SERVER_INFO.items() if k != key})
-    self.refused('the record of the server is incomplete', {**SERVER_INFO, 'handshake': {'version_stated': 'no', 'protocol_stated': False}})
+    self.refused('the record of the server is incomplete',
+                 {**SERVER_INFO, 'handshake': {**HANDSHAKE, 'version_stated': 'no', 'protocol_stated': False}})
     self.refused('the record of the server is incomplete', {**SERVER_INFO, 'nbytes': 0})
 
   def test_a_release_or_protocol_other_than_the_pinned_is_refused(self):
     self.refused("the server says it is JetLink '9.9.9'", {**SERVER_INFO, 'server_version': '9.9.9',
-                                                           'handshake': {'version_stated': True, 'protocol_stated': False}})
+                                                           'handshake': {**HANDSHAKE, 'version_stated': True, 'protocol_stated': False}})
     self.refused('the server says it speaks link protocol 99', {**SERVER_INFO, 'server_protocol': 99,
-                                                                'handshake': {'version_stated': False, 'protocol_stated': True}})
+                                                                'handshake': {**HANDSHAKE, 'version_stated': False, 'protocol_stated': True}})
     self.refused('did not state its version, and gives one', {**SERVER_INFO, 'server_version': '9.9.9'})
     self.refused("the hello names its backend as ' '", {**SERVER_INFO, 'backend': ' '})
 
@@ -1126,10 +1127,11 @@ class TestModelFilesNamedAreTheFilesRun(Case):
       self.assertEqual((built, out.exists()), ([], False), argv)   # before any backend is made or anything is written
 
   def test_a_single_graph_named_beside_a_pair_is_refused(self):
-    for backend in ('reference', 'link'):
-      for unpinned in (['--allow-unpinned'], ['--model', 'gwm-v9'], ['--model', 'cheddar']):
-        self.refused('--onnx with --vision and --policy names files that would not all run', '--backend', backend, *unpinned,
-                     '--onnx', '@onnx', '--vision', '@vision', '--policy', '@policy')
+    for unpinned in (['--allow-unpinned'], ['--model', 'gwm-v9'], ['--model', 'cheddar']):
+      self.refused('--onnx with --vision and --policy names files that would not all run', '--backend', 'reference', *unpinned,
+                   '--onnx', '@onnx', '--vision', '@vision', '--policy', '@policy')
+      self.refused('a server is asked for one model by the hash of one --onnx: --vision, --policy would not be used', '--backend', 'link', *unpinned,
+                   '--onnx', '@onnx', '--vision', '@vision', '--policy', '@policy')
     self.refused('--onnx with --policy names files that would not all run', '--backend', 'reference', '--allow-unpinned', '--onnx', '@onnx',
                  '--policy', '@policy')
     self.refused('--onnx with --vision names files that would not all run', '--backend', 'reference', '--allow-unpinned', '--onnx', '@onnx',
@@ -1142,15 +1144,15 @@ class TestModelFilesNamedAreTheFilesRun(Case):
   def test_files_or_a_hash_that_the_backend_would_not_use_are_refused(self):
     self.refused('a server is asked for one model by the hash of one --onnx', '--backend', 'link', '--allow-unpinned', '--vision', '@vision',
                  '--policy', '@policy')
-    self.refused('the synthetic model has no files: --onnx would not be used', '--backend', 'synthetic', '--onnx', '@onnx')
-    self.refused('--sha256 and --nbytes name a model a server already has', '--backend', 'reference', '--allow-unpinned', '--onnx', '@onnx',
-                 '--sha256', '5' * 64, '--nbytes', '10')
+    self.refused('the synthetic model has no files and no other name: --onnx would not be used', '--backend', 'synthetic', '--onnx', '@onnx')
+    self.refused('the reference runs files named here: --sha256, --nbytes would not be used', '--backend', 'reference', '--allow-unpinned',
+                 '--onnx', '@onnx', '--sha256', '5' * 64, '--nbytes', '10')
     self.refused('--sha256 and --nbytes name a model a server already has', '--backend', 'link', '--allow-unpinned', '--onnx', '@onnx',
                  '--sha256', '5' * 64, '--nbytes', '10')
     self.refused('--sha256 and --nbytes go together', '--backend', 'link', '--allow-unpinned', '--sha256', '5' * 64)
 
   def test_the_combinations_that_are_one_model_are_not_refused_here(self):
-    nothing = {'stand_in': False, 'model': None, 'onnx': None, 'vision': None, 'policy': None, 'sha256': None, 'nbytes': None}
+    nothing = {'stand_in': False, 'allow_unpinned': False, 'model': None, 'onnx': None, 'vision': None, 'policy': None, 'sha256': None, 'nbytes': None}
     for named in ({'backend': 'reference', 'onnx': 'a'}, {'backend': 'reference', 'vision': 'b', 'policy': 'c'}, {'backend': 'link', 'onnx': 'a'},
                   {'backend': 'link', 'sha256': '5' * 64, 'nbytes': 10}, {'backend': 'link', 'model': 'cheddar'}, {'backend': 'synthetic'},
                   {'backend': 'link', 'stand_in': True}, {'backend': 'reference', 'model': 'gwm-v9', 'vision': 'b', 'policy': 'c'}):
@@ -1218,3 +1220,386 @@ class TestWhatRanIsCheckedBeforeAnythingIsReported(Case):
         self.assertEqual((code, files), (0, ['outputs.npz', 'report.json'] if save else ['report.json']), said)
         if save:
           self.assertEqual(compare.provenance(compare.load_outputs(Path(directory) / 'outputs.npz')), [])
+
+class TestAPinnedNameIsHeldToThePinnedModel(Case):
+  """A server reported Springbok's pinned hash and size, with Fairy Tale's checkpoint or an output 64 wide, and the
+  run was accepted as Springbok live, in the JSON report and in saved outputs. One function says what a pin holds
+  a model to (pins.identity_problems), and the link, the reference and `compare` all ask it."""
+  MODELS = pins.load()['models']
+  # (what is seen, the fact it is wrong in or None): the same table for the function, a saved record and a live link
+  CASES = (({}, None), ({'checkpoint': 'fairy-tale-v1.1'}, 'checkpoint'), ({'checkpoint': 'not-a-checkpoint'}, 'checkpoint'),
+           ({'output_nelem': 64}, 'output_nelem'), ({'output_nelem': 2580}, 'output_nelem'), ({'output_nelem': 18453}, 'output_nelem'),
+           ({'layout': 'queued'}, 'layout'), ({'layout': 'split'}, 'layout'), ({'checkpoint': 'fairy-tale-v1.1', 'output_nelem': 64}, 'checkpoint'))
+
+  def seen(self, key: str, change: dict) -> dict:
+    entry = self.MODELS[key]
+    seen = {fact: entry[fact] for fact in pins.IDENTITY_FACTS}
+    seen.update({fact: self.MODELS[value]['checkpoint'] if value in self.MODELS else value for fact, value in change.items()})
+    return seen
+
+  def test_each_fact_a_pin_has_is_held_to_what_ran(self):
+    for key in ('springbok', 'fairy-tale-v1.1', 'lebowski', 'cheddar'):
+      for change, wrong in self.CASES:
+        seen = self.seen(key, change)
+        # for some models a value in the table is the model's own: what is wrong is worked out, not read from the table
+        differs = [fact for fact in pins.IDENTITY_FACTS if seen[fact] != self.MODELS[key][fact]]
+        problems = pins.identity_problems(key, seen)
+        self.assertEqual(len(problems), len(differs), (key, change, problems))
+        for fact, problem in zip(differs, problems, strict=True):
+          self.assert_in(f"{key} is pinned with {fact} ", problem)
+          self.assert_in('it is not that model', problem)
+        self.assertTrue(wrong is None or key == 'fairy-tale-v1.1' or wrong in differs or seen[wrong] == self.MODELS[key][wrong], (key, change))
+
+  def test_what_a_pin_does_not_say_and_a_name_that_is_not_pinned_hold_nothing(self):
+    self.assertEqual(pins.identity_problems('unpinned', {'checkpoint': 'x', 'output_nelem': 64, 'layout': 'queued'}), [])
+    self.assertEqual(pins.identity_problems('gwm-v9', {'checkpoint': ['a', 'b'], 'output_nelem': 1234, 'layout': 'split'}), [])
+    self.assert_in('gwm-v9 is pinned with layout', ' '.join(pins.identity_problems('gwm-v9', {'layout': 'stateful'})))
+    # a fact not seen is no disagreement where the caller has no more to go on, and is one in a record meant to be whole
+    self.assertEqual(pins.identity_problems('springbok', {'checkpoint': self.MODELS['springbok']['checkpoint']}), [])
+    silent = pins.identity_problems('springbok', {'checkpoint': self.MODELS['springbok']['checkpoint']}, complete=True)
+    self.assertEqual(len(silent), 2)
+    self.assert_in('the record of what ran gives none', silent[0])
+    self.assert_in('springbok is pinned with output_nelem', ' '.join(pins.identity_problems('springbok', {'output_nelem': True})))
+
+  def test_a_saved_record_of_the_reference_is_held_to_it(self):
+    helper = base.TestCompare()
+    helper.setUp()
+    for key in ('cheddar', 'springbok', 'lebowski'):
+      good = helper.pinned_run(key, n=3)
+      self.assertEqual(compare.provenance(good), [], key)
+      self.assertEqual(compare.model_account_problems({**good, 'output_slices': good['slices']}), [], key)
+      for change, wrong in self.CASES:
+        seen = self.seen(key, change)
+        differs = [fact for fact in pins.IDENTITY_FACTS if seen[fact] != self.MODELS[key][fact]]
+        run = helper.pinned_run(key, n=3)
+        run['backend'] = {**run['backend'], 'checkpoint': seen['checkpoint'], 'layout': seen['layout']}
+        run['output_nelem'] = seen['output_nelem']
+        for check in (compare.provenance(run), compare.model_account_problems({**run, 'output_slices': run['slices']})):
+          for fact in differs:
+            self.assert_in(f"{key} is pinned with {fact} ", ' '.join(check), (key, change))
+          self.assertEqual('is pinned with' in ' '.join(check), bool(differs), (key, change, wrong))
+      silent = helper.pinned_run(key, n=3)
+      silent['backend'] = {k: v for k, v in silent['backend'].items() if k != 'checkpoint'}
+      self.assert_in(f"{key} is pinned with checkpoint", ' '.join(compare.provenance(silent)))
+
+  def test_a_saved_record_of_a_server_is_held_to_it(self):
+    helper = base.TestCompare()
+    helper.setUp()
+    entry = self.MODELS['springbok']
+    onnx = entry['files']['onnx']
+
+    def record(**changes) -> dict:
+      backend = {**SERVER_INFO, 'sha256': onnx['sha256'], 'requested_sha256': onnx['sha256'], 'nbytes': onnx['nbytes'],
+                 'checkpoint': entry['checkpoint'], 'layout': 'stateful'}
+      backend.update({k: v for k, v in changes.items() if k != 'output_nelem'})
+      return helper.pinned_run('springbok', n=3, backend=backend, verification=compare.REPORTED_BY_SERVER,
+                               output_nelem=changes.get('output_nelem', entry['output_nelem']))
+    self.assertEqual(compare.provenance(record()), [])
+    self.assert_in('springbok is pinned with checkpoint', ' '.join(compare.provenance(record(checkpoint=self.MODELS['fairy-tale-v1.1']['checkpoint']))))
+    self.assert_in('springbok is pinned with output_nelem 18452, and what ran has output_nelem 64', ' '.join(compare.provenance(record(output_nelem=64))))
+    self.assert_in('springbok is pinned with layout', ' '.join(compare.provenance(record(layout='queued'))))
+    # a record that is silent on a fact the pin has is not read as agreeing
+    silent = record()
+    del silent['backend']['layout']
+    self.assert_in("springbok is pinned with layout 'stateful', and the record of what ran gives none", ' '.join(compare.provenance(silent)))
+
+  def serve(self, stack: contextlib.ExitStack, checkpoint: str, sha256: str, nbytes: int):
+    from tools.rivpilot.jetlink_bench import loopback
+    for name, value in (('STAND_IN_BACKEND', 'coreml'), ('STAND_IN_CHECKPOINT', checkpoint), ('SYNTHETIC_SHA256', sha256), ('SYNTHETIC_NBYTES', nbytes)):
+      stack.enter_context(mock.patch.object(loopback, name, value))
+    return stack.enter_context(loopback.LoopbackServer(JETLINK_DIR))
+
+  def bench(self, server, directory: Path, save: bool, *model: str) -> tuple[int, str, list[str]]:
+    argv = ['bench', '--backend', 'link', '--jetlink-dir', str(JETLINK_DIR), '--port', str(server.port), *model, '--n', '20', '--warmup', '2',
+            '--out', str(directory / 'report.json')]
+    said = io.StringIO()
+    with contextlib.redirect_stderr(said), contextlib.redirect_stdout(io.StringIO()):
+      code = cli.main(argv + (['--save-outputs', str(directory / 'outputs.npz')] if save else []))
+    return code, said.getvalue(), sorted(p.name for p in directory.iterdir())
+
+  @unittest.skipUnless(JETLINK_DIR, 'set JETLINK_DIR to the pinned JetLink checkout to run the loopback server')
+  def test_a_live_server_with_a_pinned_hash_and_another_models_account_is_refused_json_only_and_saved(self):
+    entry = self.MODELS['springbok']
+    onnx = entry['files']['onnx']
+    for checkpoint, said in ((self.MODELS['fairy-tale-v1.1']['checkpoint'], 'springbok is pinned with checkpoint'),
+                             (entry['checkpoint'], 'springbok is pinned with output_nelem 18452, and what ran has output_nelem 64')):
+      for save in (False, True):
+        with contextlib.ExitStack() as stack, tempfile.TemporaryDirectory() as directory:
+          code, text, files = self.bench(self.serve(stack, checkpoint, onnx['sha256'], onnx['nbytes']), Path(directory), save, '--model', 'springbok')
+        self.assertEqual((code, files), (2, []), text)
+        self.assert_in(f"cannot start: {said}", text)
+
+  @unittest.skipUnless(JETLINK_DIR, 'set JETLINK_DIR to the pinned JetLink checkout to run the loopback server')
+  def test_were_the_link_to_let_it_through_the_report_is_still_refused(self):
+    entry = self.MODELS['springbok']
+    onnx = entry['files']['onnx']
+    for save in (False, True):
+      with contextlib.ExitStack() as stack, tempfile.TemporaryDirectory() as directory:
+        stack.enter_context(mock.patch.object(backends, '_held_to_pin', lambda *args: None))
+        code, text, files = self.bench(self.serve(stack, entry['checkpoint'], onnx['sha256'], onnx['nbytes']), Path(directory), save, '--model', 'springbok')
+      self.assertEqual((code, files), (2, []), text)
+      self.assert_in('nothing is reported: the run does not say consistently what ran', text)
+      self.assert_in('springbok is pinned with output_nelem 18452', text)
+
+  @unittest.skipUnless(JETLINK_DIR, 'set JETLINK_DIR to the pinned JetLink checkout to run the loopback server')
+  def test_the_same_server_under_no_pinned_name_is_held_to_no_pin(self):
+    with contextlib.ExitStack() as stack, tempfile.TemporaryDirectory() as directory:
+      code, text, files = self.bench(self.serve(stack, 'unit', '5' * 64, 12345), Path(directory), True, '--allow-unpinned', '--sha256', '5' * 64,
+                                     '--nbytes', '12345')
+      self.assertEqual((code, files), (0, ['outputs.npz', 'report.json']), text)
+      self.assertEqual(compare.provenance(compare.load_outputs(Path(directory) / 'outputs.npz')), [])
+
+  def test_the_reference_is_held_to_it_as_the_link_is(self):
+    entry = self.MODELS['cheddar']
+    backends._held_to_pin('cheddar', entry['checkpoint'], entry['output_nelem'], entry['layout'])
+    backends._held_to_pin('unpinned', 'anything', 7, 'queued')
+    backends._held_to_pin(None, 'anything', 7, 'queued')
+    for checkpoint, width, kind, said in ((self.MODELS['lebowski']['checkpoint'], entry['output_nelem'], entry['layout'], 'pinned with checkpoint'),
+                                          (entry['checkpoint'], 64, entry['layout'], 'pinned with output_nelem 2580'),
+                                          (entry['checkpoint'], entry['output_nelem'], 'queued', 'pinned with layout')):
+      with self.assertRaisesRegex(BackendError, said):
+        backends._held_to_pin('cheddar', checkpoint, width, kind)
+
+
+class TestOptionsThatWouldNotBeUsedAreRefused(Case):
+  """One table of which model options each way of running uses; everything given beside them is refused before a
+  backend is made. `--stand-in` ignored `--vision` and `--policy`, and the synthetic backend ignored `--model`."""
+  VALUES = {'model': ['--model', 'cheddar'], 'allow_unpinned': ['--allow-unpinned'], 'onnx': ['--onnx', '@'], 'vision': ['--vision', '@'],
+            'policy': ['--policy', '@'], 'sha256': ['--sha256', '5' * 64], 'nbytes': ['--nbytes', '10']}
+  WAYS = {'synthetic': ['--backend', 'synthetic'], 'stand-in': ['--backend', 'link', '--stand-in'], 'reference': ['--backend', 'reference'],
+          'link': ['--backend', 'link']}
+
+  def attempt(self, *argv: str) -> tuple[str | None, list[str]]:
+    """The refusal, if any, and which backends were made."""
+    built: list[str] = []
+
+    def make(kind):
+      def made(*args, **kwargs):
+        built.append(kind)
+        raise BackendError('made, which is as far as this test goes')
+      return made
+    with tempfile.TemporaryDirectory() as directory, mock.patch.object(cli, 'SplitReferenceBackend', make('split')), \
+         mock.patch.object(cli, 'ReferenceBackend', make('one')), mock.patch.object(cli, 'LinkBackend', make('link')), \
+         mock.patch.object(cli, 'SyntheticBackend', make('synthetic')), mock.patch.object(cli.pins, 'verify_checkout', lambda *a, **k: 'c' * 40), \
+         mock.patch.object(cli.pins, 'verify_model', lambda key, files, pinned: dict.fromkeys(files, ('0' * 64, 1))), \
+         mock.patch.object(cli.pins, 'sha256_file', lambda path: ('1' * 64, 1)), contextlib.redirect_stderr(io.StringIO()):
+      file = Path(directory) / 'file.onnx'
+      file.write_bytes(b'not a model')
+      try:
+        cli.main(['bench', '--jetlink-dir', directory, '--n', '6', '--warmup', '1', '--rate', '0', *(str(file) if a == '@' else a for a in argv)])
+      except SystemExit as e:
+        return str(e), built
+    return None, built
+
+  def test_every_option_a_way_of_running_does_not_use_is_refused_alone(self):
+    for way, base_argv in self.WAYS.items():
+      for option, argv in self.VALUES.items():
+        refusal, built = self.attempt(*base_argv, *argv)
+        if option in cli.USES[way]:
+          continue   # used: whether the rest of the command is complete is another test's
+        self.assertEqual(built, [], (way, option))
+        self.assertIsNotNone(refusal, (way, option))
+        assert refusal is not None
+        self.assert_in(f"--{option.replace('_', '-')}", refusal, (way, option))
+        self.assertTrue('would not be used' in refusal or 'go together' in refusal, refusal)
+
+  def test_the_cases_as_they_were_put(self):
+    for argv, said in ((['--backend', 'link', '--stand-in', '--vision', '@'], 'names the model itself: --vision would not be used'),
+                       (['--backend', 'link', '--stand-in', '--policy', '@'], 'names the model itself: --policy would not be used'),
+                       (['--backend', 'link', '--stand-in', '--vision', '@', '--policy', '@'], 'names the model itself: --vision, --policy would not be used'),
+                       (['--backend', 'link', '--stand-in', '--onnx', '@'], 'names the model itself: --onnx would not be used'),
+                       (['--backend', 'synthetic', '--model', 'cheddar'], 'the synthetic model has no files and no other name: --model would not be used'),
+                       (['--backend', 'synthetic', '--model', 'synthetic'], '--model would not be used'),
+                       (['--backend', 'synthetic', '--allow-unpinned'], '--allow-unpinned would not be used'),
+                       (['--backend', 'synthetic', '--stand-in'], '--stand-in is for --backend link'),
+                       (['--backend', 'reference', '--stand-in', '--onnx', '@'], '--stand-in is for --backend link'),
+                       (['--backend', 'reference', '--model', 'cheddar', '--allow-unpinned', '--onnx', '@'],
+                        '--allow-unpinned is for a model this tool has no pin'),
+                       (['--backend', 'link', '--model', 'springbok', '--sha256', '5' * 64, '--nbytes', '10'], 'here they would not be used'),
+                       (['--backend', 'link', '--allow-unpinned', '--nbytes', '10'], '--sha256 and --nbytes go together')):
+      refusal, built = self.attempt(*argv)
+      self.assertEqual(built, [], argv)
+      self.assert_in(said, refusal or '', argv)
+
+  def test_what_each_way_uses_reaches_its_backend(self):
+    for argv, kind in ((['--backend', 'synthetic'], 'synthetic'), (['--backend', 'link', '--stand-in'], 'link'),
+                       (['--backend', 'reference', '--model', 'cheddar', '--onnx', '@'], 'one'),
+                       (['--backend', 'reference', '--allow-unpinned', '--onnx', '@'], 'one'),
+                       (['--backend', 'reference', '--model', 'gwm-v9', '--vision', '@', '--policy', '@'], 'split'),
+                       (['--backend', 'reference', '--allow-unpinned', '--vision', '@', '--policy', '@'], 'split'),
+                       (['--backend', 'link', '--model', 'springbok'], 'link'), (['--backend', 'link', '--model', 'springbok', '--onnx', '@'], 'link'),
+                       (['--backend', 'link', '--allow-unpinned', '--onnx', '@'], 'link'),
+                       (['--backend', 'link', '--allow-unpinned', '--sha256', '5' * 64, '--nbytes', '10'], 'link')):
+      refusal, built = self.attempt(*argv)
+      self.assertEqual((refusal, built), (None, [kind]), argv)
+
+
+class TestWhatIsReadFromASliceIsInsideIt(Case):
+  """The request was read from the second value of the action slice whatever the slice held: (990, 991) read output
+  991, outside it, and (999, 1000) read past the output. One table says what is read from which slice."""
+
+  def setUp(self):
+    self.helper = base.TestCompare()
+    self.helper.setUp()
+    self.outputs = np.random.default_rng(2).normal(size=(30, 1000)).astype(np.float32)
+    self.directory = tempfile.TemporaryDirectory()
+    self.addCleanup(self.directory.cleanup)
+    self.pack = self.helper.logged_pack(Path(self.directory.name), self.outputs)
+
+  # (slices, what is said or None for readable)
+  CASES: tuple[tuple[dict, str | None], ...] = (
+    ({'plan': (0, 990), 'hidden_state': (993, 1000)}, None),
+    ({'plan': (0, 495)}, None),
+    ({'plan': (505, 1000)}, None),
+    ({'plan': (0, 990), 'action': (990, 992)}, None),
+    ({'plan': (0, 990), 'action': (998, 1000)}, None),
+    ({'plan': (0, 990), 'action': (990, 993)}, None),
+    ({'plan': (0, 990), 'action': (990, 991)}, "the layout's action slice holds 1 values, an action is 2"),
+    ({'plan': (0, 990), 'action': (999, 1000)}, "the layout's action slice holds 1 values, an action is 2"),
+    ({'plan': (0, 494)}, "the layout's plan slice holds 494 values, a plan is 495"),
+    ({'plan': (0, 400), 'hidden_state': (993, 1000)}, "the layout's plan slice holds 400 values, a plan is 495"),
+    ({'plan': (600, 1000)}, "the layout's plan slice holds 400 values, a plan is 495"),
+    ({'plan': (600, 1100)}, 'past the 1000 values of an output'),
+    ({'plan': (0, 990), 'action': (999, 1001)}, 'past the 1000 values of an output'),
+    ({'plan': (0, 990), 'action': (992, 990)}, "the layout's action slice is (992, 990): not a span of the output"),
+    ({'plan': (0, 990), 'action': 'last two'}, "the layout's action slice is 'last two': not a span of the output"),
+  )
+
+  def test_the_table_for_the_check_itself(self):
+    for slices, said in self.CASES:
+      problems = compare.reading_problems(slices, 1000)
+      self.assertEqual(bool(problems), said is not None, (slices, problems))
+      if said:
+        self.assert_in(said, ' '.join(problems))
+    self.assertEqual(compare.reading_problems(None), ['no output slices'])
+    self.assertEqual(compare.reading_problems({'anything': (0, 1), 'lead_prob': (0, 1)}, 1000), [])   # read for nothing here
+
+  def test_the_comparison_with_the_log_reads_nothing_it_has_not_checked(self):
+    for slices, said in self.CASES:
+      run = self.helper.run_data(self.outputs, inputs=whole_run_inputs(self.pack, 30), slices=slices)
+      with np.errstate(all='raise'):
+        result = compare.versus_logged(run, self.pack, warmup=5)
+      self.assertEqual(result['valid'], said is None, (slices, result['problems']))
+      if said:
+        self.assertEqual(result['frames_compared'], 0)
+        self.assertNotIn('requested_acceleration', result)
+
+  def test_the_readers_refuse_by_themselves(self):
+    for slices, _said in self.CASES:
+      plan_bad = bool(compare.reading_problems({'plan': slices['plan']}, 1000))
+      action_bad = bool(compare.reading_problems({'action': slices['action']}, 1000)) if 'action' in slices else plan_bad
+      for bad, reader in ((plan_bad, lambda s: compare.plan(self.outputs, s)),
+                          (action_bad, lambda s: compare.requested_acceleration({'outputs': self.outputs, 'slices': s}, np.full(30, 0.675)))):
+        if bad:
+          with self.assertRaises(ValueError):
+            reader(slices)
+        else:
+          reader(slices)
+    with self.assertRaisesRegex(ValueError, 'the layout names no plan slice'):
+      compare.plan(self.outputs, {'action': (990, 992)})
+
+  def test_the_action_read_is_the_slices_second_value(self):
+    for start in (0, 500, 990, 998):
+      run = {'outputs': self.outputs, 'slices': {'plan': (0, 495), 'action': (start, start + 2)}}
+      np.testing.assert_array_equal(compare.requested_acceleration(run, np.full(30, 0.675)), self.outputs[:, start + 1].astype(np.float64))
+
+
+class TestTimesDoNotDependOnWhereTheClockStarts(Case):
+  """A reply of exactly 46 ms was late or on time, and one ending exactly on a slot sent the next frame or skipped it,
+  by the low bits of where the clock began. Times are whole microseconds since the run began."""
+  ORIGINS = (0.0, 100.0, 12345.678, 1e6, 3.7e7)
+
+  def run_at(self, origin: float, latency, n: int = 60) -> list[timing.Frame]:
+    clock = FakeClock()
+    clock.now = origin
+    backend = SyntheticBackend(latency, sleep=clock.sleep)
+    frames, _ = runner.run(backend, runner.SyntheticSource(SYNTHETIC_LAYOUT, n), THRESHOLDS, hold_s=THRESHOLDS.lost_s, clock=clock, sleep=clock.sleep)
+    return frames
+
+  # (every reply's ms, the statuses of the first slots)
+  EXACT: tuple[tuple[float, list[str]], ...] = (
+    (45.999, [timing.OK] * 6), (46.0, [timing.OK] * 6), (46.001, [timing.LATE] * 6), (50.0, [timing.LATE] * 6),
+    (100.0, [timing.LATE, timing.SKIPPED, timing.LATE, timing.SKIPPED, timing.LATE, timing.SKIPPED]),
+    (99.999, [timing.LATE, timing.LATE, timing.SKIPPED, timing.LATE, timing.SKIPPED, timing.LATE]),
+    (150.0, [timing.LATE, timing.SKIPPED, timing.SKIPPED, timing.LATE, timing.SKIPPED, timing.SKIPPED]),
+  )
+
+  def test_a_reply_exactly_on_a_threshold_is_scored_the_same_from_any_origin(self):
+    for ms, first in self.EXACT:
+      runs = [self.run_at(origin, lambda index, ms=ms: ms) for origin in self.ORIGINS]
+      for origin, frames in zip(self.ORIGINS, runs, strict=True):
+        self.assertEqual([f.status for f in frames[:6]], first, (ms, origin))
+        self.assertEqual([(f.status, f.latency_ms, f.slot_latency_ms, f.sent_s) for f in frames],
+                         [(f.status, f.latency_ms, f.slot_latency_ms, f.sent_s) for f in runs[0]], (ms, origin))
+        self.assertEqual(timing.handovers(frames, THRESHOLDS), timing.handovers(runs[0], THRESHOLDS), (ms, origin))
+
+  def test_the_times_recorded_are_the_times_asked_for(self):
+    for origin in self.ORIGINS:
+      frames = self.run_at(origin, lambda index: 46.0, n=10)
+      self.assertEqual({(f.latency_ms, f.slot_latency_ms) for f in frames}, {(46.0, 46.0)}, origin)
+      self.assertEqual([round(f.slot_s * 1e6) for f in frames], [index * 50_000 for index in range(10)])
+
+  def test_exactly_the_clients_deadline_is_a_lost_link_from_any_origin(self):
+    for origin in self.ORIGINS:
+      frames = self.run_at(origin, lambda index: 10.0 if index else 200.0, n=10)
+      first = timing.handovers(frames, THRESHOLDS)
+      # a reply that takes exactly 0.2 s is not over the deadline; one microsecond more is
+      self.assertEqual([(e['index'], e['rule']) for e in first][:1], [], origin)
+      over = timing.handovers(self.run_at(origin, lambda index: 10.0 if index else 200.001, n=10), THRESHOLDS)
+      self.assertEqual([(e['index'], e['rule']) for e in over][:1], [(0, 'lost')], origin)
+
+  def test_the_190_ms_first_reply_is_the_same_from_any_origin(self):
+    for origin in self.ORIGINS:
+      frames = self.run_at(origin, lambda index: 190.0 if index == 0 else 10.0, n=30)
+      self.assertEqual([f.status for f in frames[:5]], [timing.LATE, timing.SKIPPED, timing.SKIPPED, timing.LATE, timing.OK], origin)
+
+
+class TestActionTimesOffThePlanAreRefusedWhereverTheyAreRead(Case):
+  def test_the_plan_is_not_read_past_its_end_or_before_its_start(self):
+    velocity, acceleration = np.tile(np.linspace(10, 20, 33), (2, 1)), np.ones((2, 33))
+    for t in (0.075, 0.675, 10.0):
+      self.assertTrue(np.isfinite(compare.plan_acceleration(velocity, acceleration, np.array([t, t]))).all())
+      self.assertTrue(np.isfinite(segment.accel_from_plan(velocity[0], acceleration[0], t)))
+    for t in (0.0, -1.0, 10.001, 12.0, float('nan'), float('inf'), 1e-50):
+      if t != 1e-50:   # above zero as a float64: it is the float32 a pack stores that is zero
+        with self.assertRaisesRegex(ValueError, "action times are not all finite, positive and within the plan's 10 s"):
+          compare.plan_acceleration(velocity, acceleration, np.array([0.675, t]))
+      with self.assertRaisesRegex(ValueError, 'is not a time on the plan'):
+        segment.accel_from_plan(velocity[0], acceleration[0], t)
+      self.assertTrue(segment.off_the_plan(t), t)
+    self.assertFalse(segment.off_the_plan(None) or segment.off_the_plan(10.0) or segment.off_the_plan(0.075))
+
+
+class TestASavedServerRecordNamesThePinnedClient(Case):
+  def setUp(self):
+    self.helper = base.TestCompare()
+    self.helper.setUp()
+
+  def problems(self, **changes: Any) -> str:
+    backend = {k: v for k, v in {**SERVER_INFO, **changes}.items() if v is not None}
+    return ' '.join(compare.provenance(self.helper.run_data(self.helper.outputs, backend=backend, verification=compare.REPORTED_BY_SERVER)))
+
+  def test_the_table(self):
+    handshake = HANDSHAKE
+    for changes, said in (({}, None), ({'client_version': '9.9.9'}, "the record's client is JetLink '9.9.9'"),
+                          ({'protocol': 99}, 'speaking protocol 99'), ({'client_version': None}, "the record's client is JetLink None"),
+                          ({'protocol': None}, 'speaking protocol None'),
+                          ({'handshake': {**handshake, 'pinned_version': '9.9.9'}}, "the record's handshake was held to JetLink '9.9.9'"),
+                          ({'handshake': {**handshake, 'pinned_protocol': 2}}, 'protocol 2: not the pin'),
+                          ({'handshake': {k: v for k, v in handshake.items() if not k.startswith('pinned')}}, 'held to JetLink None')):
+      found = self.problems(**changes)
+      if said is None:
+        self.assertEqual(found, '')
+      else:
+        self.assert_in(said, found)
+
+  @unittest.skipUnless(JETLINK_DIR, 'set JETLINK_DIR to the pinned JetLink checkout to run the loopback server')
+  def test_what_a_live_link_records_still_passes(self):
+    from tools.rivpilot.jetlink_bench.loopback import LoopbackServer
+    with LoopbackServer(JETLINK_DIR) as server:
+      backend = backends.LinkBackend('127.0.0.1', server.port, SYNTHETIC_SHA256, SYNTHETIC_NBYTES, JETLINK_DIR, stand_in=True)
+      try:
+        self.assertEqual(compare._server_problems(backend.info, pins.load()['jetlink']), [])
+        self.assertEqual(backend.info['layout'], 'stateful')
+      finally:
+        backend.close()

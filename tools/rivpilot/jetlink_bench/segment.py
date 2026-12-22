@@ -100,8 +100,20 @@ def lateral_timing(brand: str, v_ego: float, delay: float) -> float:
   return delay + tau
 
 
+def off_the_plan(value: float | None) -> bool:
+  """Is this not a time a plan can be read at, as the float32 a pack stores? 1e-50 is above zero as given and zero
+  once stored; a time past the plan's end would be read as its last instant."""
+  if value is None:
+    return False
+  with np.errstate(over='ignore'):
+    stored = np.float32(value)
+  return not bool(np.isfinite(stored) and 0 < stored <= np.float32(PLAN_HORIZON_S))
+
+
 def accel_from_plan(velocity: np.ndarray, acceleration: np.ndarray, action_t: float) -> float:
   """The acceleration a plan asks for at `action_t` (drive_helpers.get_accel_from_plan, before smoothing and limits)."""
+  if off_the_plan(action_t):
+    raise ValueError(f"an action time of {action_t} s is not a time on the plan (above 0, at most {PLAN_HORIZON_S:g} s)")
   return float(2 * (np.interp(action_t, T_IDXS, velocity) - velocity[0]) / action_t - acceleration[0])
 
 
@@ -157,11 +169,10 @@ def make_pack(segment_dirs: str | Path | list[str] | list[Path], out_dir: str | 
   """
   for name, value in (('lateral', lat_action_t), ('longitudinal', long_action_t)):
     # an action time is where on the plan a request is read: a time the plan does not cover is no action time
-    # and it is held to that as the float32 the pack stores: 1e-50 is above zero as given and is zero once stored
-    with np.errstate(over='ignore'):
-      stored = None if value is None else np.float32(value)
-    if stored is not None and not (np.isfinite(stored) and 0 < stored <= np.float32(PLAN_HORIZON_S)):
-      raise ValueError(f"a {name} action time of {value} s (stored as {float(stored):g}) is not a time on the plan (above 0, at most {PLAN_HORIZON_S:g} s)")
+    if off_the_plan(value):
+      with np.errstate(over='ignore'):
+        stored = float(np.float32(value))
+      raise ValueError(f"a {name} action time of {value} s (stored as {stored:g}) is not a time on the plan (above 0, at most {PLAN_HORIZON_S:g} s)")
   camera: Any = importlib.import_module('openpilot.common.transformations.camera')
   model_tf: Any = importlib.import_module('openpilot.common.transformations.model')
   directories = [Path(segment_dirs)] if isinstance(segment_dirs, (str, Path)) else [Path(d) for d in segment_dirs]
@@ -273,6 +284,11 @@ def make_pack(segment_dirs: str | Path | list[str] | list[Path], out_dir: str | 
     speed = max(float(v_ego.at(run['t'], 0.0)), 0.0)
     lat_t = lat_action_t if lat_action_t is not None else lateral_timing(brand or '', speed, float(lateral_delay.at(run['t'], 0.0))) + 1.5 * DT_MDL
     long_t = long_action_t if long_action_t is not None else (long_delay or 0.0) + LONG_SMOOTH_SECONDS + 1.5 * DT_MDL
+    for name, value in (('lateral', lat_t), ('longitudinal', long_t)):
+      # the times worked out from the car's own delays are held to the plan as the ones given on the command line are
+      if off_the_plan(value):
+        raise ValueError(f"frame {run['frame_id']}: the {name} action time worked out from the log is {value} s, not a time on the plan "
+                         + f"(above 0, at most {PLAN_HORIZON_S:g} s): give --{'lat' if name == 'lateral' else 'long'}-action-t")
     convention = np.zeros(2, np.float32)
     convention[int(bool(is_rhd.at(run['t'], False)))] = 1
     packed = np.concatenate([pulse, convention, np.array([lat_t, long_t], np.float32)])

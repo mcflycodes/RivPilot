@@ -247,8 +247,8 @@ class TestWhatCompareWillNotTakeOnTrust(Case):
     self.refused('a model is an onnx, or a vision and a policy', name='gwm-v9', model={'vision': gwm['vision']}, backend=split)
     cheddar = pinned['cheddar']['files']['onnx']['sha256']
     self.refused('the run is of cheddar', name='cheddar')
-    ok: dict[str, Any] = {'name': 'cheddar', 'model': {'onnx': cheddar}, 'backend': {**REFERENCE, 'sha256': cheddar}}
-    self.assertTrue(compare.parity(self.run_data(**ok), self.run_data(**ok))['passed'])
+    self.assertEqual(self.helper.pinned_run('cheddar')['model'], {'onnx': cheddar})
+    self.assertTrue(compare.parity(self.helper.pinned_run('cheddar'), self.helper.pinned_run('cheddar'))['passed'])
 
   def test_how_the_files_are_known_must_be_what_the_backend_shows(self):
     self.refused('on a backend that is not the local reference', backend=dict(SERVER_INFO))

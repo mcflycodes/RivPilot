@@ -32,6 +32,31 @@ def model(key: str, pins: dict | None = None) -> dict:
   return models[key]
 
 
+IDENTITY_FACTS = ('checkpoint', 'output_nelem', 'layout')   # what a pin says of a model beside its files' hashes
+
+
+def identity_problems(key: str, seen: dict, pins: dict | None = None, complete: bool = False) -> list[str]:
+  """Is what a backend or a record says of a model what the pin says of the model it is named as?
+
+  A hash says which file was asked for. The checkpoint, the width of the output and the kind of graph say which
+  model answered: a server can report a pinned hash and describe another model. Each fact the pin has is held to
+  what was seen; a model that is not pinned has nothing to be held to. With `complete`, a fact the pin has and the
+  record lacks is a problem too: a saved record is not read as agreeing where it is silent."""
+  entry = (pins or load())['models'].get(key)
+  if entry is None:
+    return []
+  problems = []
+  for fact in IDENTITY_FACTS:
+    if fact not in entry:
+      continue
+    if seen.get(fact) is None:
+      if complete:
+        problems.append(f"{key} is pinned with {fact} {entry[fact]!r}, and the record of what ran gives none")
+    elif seen[fact] != entry[fact] or isinstance(seen[fact], bool):
+      problems.append(f"{key} is pinned with {fact} {entry[fact]!r}, and what ran has {fact} {seen[fact]!r}: it is not that model")
+  return problems
+
+
 def verify_file(path: str | Path, expected: dict) -> tuple[str, int]:
   """Hash `path` and hold it to an entry with sha256 and nbytes. Returns what was measured."""
   sha256, nbytes = sha256_file(path)
