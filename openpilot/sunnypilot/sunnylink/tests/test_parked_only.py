@@ -99,6 +99,21 @@ class TestRulesFromSchema(OpenpilotTestCase):
     for key in parked_only.RIVPILOT_PARKED_RULES:
       params.check_key(key)
 
+  def test_lane_centering_is_parked_only(self):
+    from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEYS
+    with open(parked_only.DEFINITION_PATH) as f:
+      from_schema = parked_rules(json.load(f))
+    rules = schema_rules()
+    assert rules is not None
+    for key in PARAM_KEYS:
+      # parked-only on the Sunnylink page and, separately, in the RivPilot list
+      assert key in from_schema and key in parked_only.RIVPILOT_PARKED_RULES, key
+      for brand in ("rivian", "toyota", "mock", None):
+        inputs = Inputs({"LaneCenteringEnabled": True, "LaneCenteringSingleLine": True}, {"brand": brand}, brand=brand)
+        assert not writable_onroad(rules[key], inputs), (key, brand)
+      assert refused_keys([key], True, rules, Inputs()) == [key]
+      assert refused_keys([key], False, rules, Inputs()) == []
+
   def test_empty_or_truncated_schema_is_none(self):
     with tempfile.TemporaryDirectory() as d:
       for i, content in enumerate(({}, {"panels": []}, {"panels": [{"id": "p", "sections": [{"id": "s", "items": []}]}]}, [])):

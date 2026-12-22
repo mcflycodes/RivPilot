@@ -239,6 +239,26 @@ class TestSaveParamsParkedOnly(OpenpilotTestCase):
     assert self.params.get("SPStopDistance") == 50
     assert self.params.get("RivPilotPersonalitySpeedOffset") is False
 
+  def test_lane_centering_settings_parked_only(self):
+    writes = {"LaneCenteringEnabled": _b64("0"), "LaneCenteringGain": _b64("1.0"), "LaneCenteringDeadband": _b64("0.1"),
+              "LaneCenteringE2EAuthority": _b64("0.0"), "LaneCenteringOffset": _b64("0.3"), "LaneCenteringSingleLine": _b64("1"),
+              "LaneCenteringSingleLineEdgeDist": _b64("1.8"), "LaneCenteringSingleLineLaneDist": _b64("1.8")}
+    self.params.put("CarParams", car.CarParams.new_message(brand="rivian").to_bytes(), block=True)
+    for key, value in writes.items():
+      self._drive(True)
+      with self.assertRaisesRegex(RemoteWriteRefused, key):
+        sunnylinkd.saveParams({key: value})
+      assert self.params.get(key) is None
+    self._drive(None)  # drive state unknown: treated as driving
+    with self.assertRaises(RemoteWriteRefused):
+      sunnylinkd.saveParams(writes)
+    assert self.params.get("LaneCenteringEnabled") is None
+    self._drive(False)
+    sunnylinkd.saveParams(writes)
+    assert self.params.get("LaneCenteringEnabled") is False
+    assert self.params.get("LaneCenteringGain") == 1.0
+    assert self.params.get("LaneCenteringSingleLine") is True
+
   def test_camera_speed_settings_parked_only_on_rivian(self):
     writes = {"SpeedLimitMode": _b64("3"), "SpeedLimitOffsetType": _b64("2"), "SpeedLimitValueOffset": _b64("10")}
     self._drive(True)

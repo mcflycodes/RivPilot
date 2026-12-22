@@ -25,6 +25,7 @@ from opendbc.car.structs import car
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.car.helpers import is_car_recognized
 from openpilot.selfdrive.controls.lib.rivian_gap import FOLLOW, SPEED, STOP
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEYS as LANE_CENTERING_KEYS
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import DEFINITION_PATH
 
@@ -50,6 +51,9 @@ RIVPILOT_PARKED_RULES: ParkedRules = {
   # rivian_camera.py: camera speed mode and offset. The Rivian screens lock them while driving; the schema leaves
   # them writable on other recognized cars, so they stay writable there.
   **{key: [_PARKED_ON_RIVIAN] for key in ("SpeedLimitMode", "SpeedLimitOffsetType", "SpeedLimitValueOffset")},
+  # lane_centering.py: a steering correction controlsd re-reads while driving. The schema marks these parked-only
+  # too; listed here so they stay parked-only whatever the page says.
+  **{key: [_PARKED] for key in LANE_CENTERING_KEYS},
   # maneuver test modes swap plannerd for a maneuver process the moment they change while driving
   "LongitudinalManeuverMode": [_PARKED],
   "LateralManeuverMode": [_PARKED],

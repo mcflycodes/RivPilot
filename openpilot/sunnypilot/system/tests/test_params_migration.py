@@ -104,9 +104,12 @@ class TestRivPilotMigration(OpenpilotTestCase):
     saved = self.backup.read_bytes()
     assert self.params.get("SPStopDistance") == 50
     assert self.params.get("RivPilotFollowStandard", return_default=True) == -5
-    for key in ("RivianEnhancedMads", "RivianForceTorqueSteerReq", "LaneCenteringEnabled", "SPFollowingTimeOffset", "SPStopDistancePersonality"):
+    for key in ("RivianEnhancedMads", "RivianForceTorqueSteerReq", "SPFollowingTimeOffset", "SPStopDistancePersonality"):
       assert not (self.active / key).exists()
       assert key in json.loads(saved)
+    # lane centering is a setting here again: an earlier build's choice is archived and carried over
+    assert "LaneCenteringEnabled" in json.loads(saved)
+    assert self.params.get_bool("LaneCenteringEnabled")
     assert "CarPlatformBundle" not in json.loads(saved)
     self.seed(SpeedLimitMode=0)
     state = {f.name: f.read_bytes() for f in self.active.iterdir()}

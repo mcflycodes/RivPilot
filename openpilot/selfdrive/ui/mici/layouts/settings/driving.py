@@ -64,6 +64,13 @@ class DrivingLayoutMici(NavScroller):
                                                    "Disable to use your car's stock driver assistance.")
 
 
+    lane_centering_toggle = BigParamControl("lane centering", "LaneCenteringEnabled",
+                                            description="Keep the car in the middle of the painted lane.\n" +
+                                                        "Steps aside for lane changes, turn signals and your steering.\n" +
+                                                        "Can only be changed while parked.")
+    lane_centering_toggle.set_visible(rivian_camera.is_rivian)
+    lane_centering_toggle.set_enabled(ui_state.is_offroad)
+
     self._camera_buttons = [CameraButton(False), CameraButton(True)]
     self._gap_buttons = [GapButton(key) for key in rivian_gap.TITLES]
     self._scroller.add_widgets([
@@ -71,6 +78,7 @@ class DrivingLayoutMici(NavScroller):
       self._initial_cruise_speed,
       *self._camera_buttons,
       *self._gap_buttons,
+      lane_centering_toggle,
       always_on_dm_toggle,
       ldw_toggle,
       enable_openpilot,
@@ -80,6 +88,7 @@ class DrivingLayoutMici(NavScroller):
     self._refresh_toggles = (
       ("IsLdwEnabled", ldw_toggle),
       ("AlwaysOnDM", always_on_dm_toggle),
+      ("LaneCenteringEnabled", lane_centering_toggle),
       ("OpenpilotEnabledToggle", enable_openpilot),
     )
 

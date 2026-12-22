@@ -15,7 +15,10 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
+from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import BlinkerPauseLateral
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import LaneCenteringController
+from openpilot.sunnypilot.selfdrive.controls.lib.lateral_target import shaped_target
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_v0 import LatControlTorque as LatControlTorqueV0
 
 
@@ -26,6 +29,8 @@ class ControlsExt(ModelStateBase):
     self.params = params
     self._param_update_time: float = 0.0
     self.blinker_pause_lateral = BlinkerPauseLateral()
+    # Validated on the Rivian only, so on any other car the setting is never read as on
+    self.lane_centering = LaneCenteringController(params, available=CP.brand == 'rivian')
     self.lat_active = False
     self._lead_frame = -1
     self._leads: tuple[dict, dict] = ({}, {})
@@ -45,11 +50,20 @@ class ControlsExt(ModelStateBase):
   def get_params_sp(self, sm: messaging.SubMaster) -> None:
     if time.monotonic() - self._param_update_time > PARAMS_UPDATE_PERIOD:
       self.blinker_pause_lateral.get_params()
+      self.lane_centering.get_params()
 
       if self.CP.lateralTuning.which() == 'torque':
         self.lat_delay = get_lat_delay(self.params, sm["lateralDelay"].lateralDelay)
 
       self._param_update_time = time.monotonic()
+
+  def lateral_target(self, command: float, model_v2, CS, lat_active: bool, model_valid: bool,
+                     prev_curvature: float, roll: float) -> tuple[float, bool]:
+    """Everything controlsd applies between selecting the command and steering to it: lane centering, then
+    the curvature limits. The correction goes in before clip_curvature, so the jerk, lateral acceleration and
+    curvature limits bound the sum, and everything downstream (the car port and the panda) sees one command."""
+    target = shaped_target(command, self.lane_centering, model_v2, CS, lat_active, model_valid)
+    return clip_curvature(CS.vEgo, prev_curvature, target, roll)
 
   def get_lat_active(self, sm: messaging.SubMaster) -> bool:
     self.lat_active = self._get_lat_active(sm)

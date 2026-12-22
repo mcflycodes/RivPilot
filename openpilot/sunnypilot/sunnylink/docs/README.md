@@ -188,7 +188,8 @@ restore:
   (locked on every car; only the Rivian planner reads them), the camera speed mode and offset (`SpeedLimitMode`,
   `SpeedLimitOffsetType`, `SpeedLimitValueOffset`, locked unless this drive's `CarParams` names a recognized car
   that is not a Rivian; `CarParams` is cleared at drive start, so they stay locked until the car is identified),
-  and the two maneuver test modes. The Sunnylink page is unchanged.
+  the two maneuver test modes, and every lane centering setting (locked on every car, so the lock does not
+  depend on the car being identified). The Sunnylink page is unchanged.
 - While the device is onroad, such a write is allowed only if its rules pass without `offroad_only`, evaluated
   against current params and the capabilities `getParamsMetadata` sends. Example: the torque override values may
   change while driving when live torque override is on. A rule the device cannot evaluate (`not_engaged`, an unknown

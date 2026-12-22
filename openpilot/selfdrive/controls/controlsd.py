@@ -12,7 +12,7 @@ from openpilot.common.swaglog import cloudlog
 
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.vehicle_model import VehicleModel
-from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, lateral_timing
+from openpilot.selfdrive.controls.lib.drive_helpers import lateral_timing
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, STEER_ANGLE_SATURATION_THRESHOLD
@@ -143,7 +143,11 @@ class Controls(ControlsExt):
       new_desired_curvature = self.sm['lateralManeuverPlan'].desiredCurvature if CC.latActive else self.curvature
     else:
       new_desired_curvature = model_v2.action.desiredCurvature if CC.latActive else self.curvature
-    self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
+    # Lane centering goes in here, before the curvature limits. A lateral maneuver commands its own curvature,
+    # so it is treated like an invalid model: centering resets and passes the command through.
+    centering_valid = bool(self.sm.all_checks(['modelV2'])) and not self.sm.valid['lateralManeuverPlan']
+    self.desired_curvature, curvature_limited = self.lateral_target(new_desired_curvature, model_v2, CS, CC.latActive,
+                                                                    centering_valid, self.desired_curvature, lp.roll)
     lat_delay, _ = lateral_timing(self.CP.brand, CS.vEgo, self.sm["lateralDelay"].lateralDelay)
 
     actuators.curvature = self.desired_curvature
