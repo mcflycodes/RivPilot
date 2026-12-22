@@ -346,14 +346,14 @@ class TestTheSlicesThisToolReadsAreWideEnoughInAnyRecord(Case):
   # (slices, what is said of them: nothing where they can be read)
   CASES: tuple[tuple[dict[str, tuple[int, int]], list[str]], ...] = (
     ({'plan': (0, 990), 'lead_prob': (990, 993), 'hidden_state': (993, 1000)}, []),
-    ({'plan': (0, 495)}, []), ({'plan': (505, 1000), 'action': (0, 2)}, []), ({'plan': (0, 990), 'action': (998, 1000)}, []),
+    ({'plan': (0, 495)}, []), ({'plan': (498, 993), 'action': (0, 2)}, []), ({'plan': (0, 990), 'action': (991, 993)}, []),
     ({'anything': (0, 1), 'lead_prob': (1, 2)}, []),                 # names this tool reads nothing from
     ({'plan': (0, 494), 'action': (495, 496)}, ["the layout's plan slice holds 494 values, a plan is 495",
                                                 "the layout's action slice holds 1 values, an action is 2"]),   # the case as it was put
     ({'plan': (0, 494)}, ["the layout's plan slice holds 494 values, a plan is 495"]),
-    ({'plan': (600, 1000)}, ["the layout's plan slice holds 400 values, a plan is 495"]),
+    ({'plan': (593, 993)}, ["the layout's plan slice holds 400 values, a plan is 495"]),
     ({'plan': (0, 990), 'action': (990, 991)}, ["the layout's action slice holds 1 values, an action is 2"]),
-    ({'plan': (0, 990), 'action': (999, 1000)}, ["the layout's action slice holds 1 values, an action is 2"]),
+    ({'plan': (0, 990), 'action': (992, 993)}, ["the layout's action slice holds 1 values, an action is 2"]),
     ({'action': (5, 6)}, ["the layout's action slice holds 1 values, an action is 2"]),
   )
 

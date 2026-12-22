@@ -268,7 +268,11 @@ def verdict(frames: list[timing.Frame], requested: int, thresholds: timing.Thres
                       + f"about a run paced at {thresholds.rate_hz:g} Hz")
     elif timing.handovers(frames, thresholds):
       problems.append('a comma would have handed back to the small model')
-  return {'passed': not problems, 'problems': problems, 'frames_requested': requested, 'frames_recorded': len(frames)}
+  kept = timing.cadence(frames, thresholds)
+  # said beside the verdict and no part of it: whether every frame was answered within its own slot of the cadence asked
+  # for. A cadence run that missed slots is a measurement, and is rejected only by the rules above
+  return {'passed': not problems, 'problems': problems, 'frames_requested': requested, 'frames_recorded': len(frames),
+          'cadence_kept': None if kept is None or rate_problem else kept['missed'] == 0}
 
 
 class _Passes:

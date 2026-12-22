@@ -16,7 +16,7 @@ from typing import Any
 import numpy as np
 
 from tools.rivpilot.jetlink_bench import pins, private, runner, timing
-from tools.rivpilot.jetlink_bench.backends import STAND_IN_BACKEND, STAND_IN_CHECKPOINT, SYNTHETIC_SHA256, Layout, LinkBackend
+from tools.rivpilot.jetlink_bench.backends import STAND_IN_BACKEND, STAND_IN_CHECKPOINT, SYNTHETIC_LAYOUT, SYNTHETIC_SHA256, Layout, LinkBackend
 from tools.rivpilot.jetlink_bench.pack import PACKED_FIELDS, Pack, action_time_problems, packed_problems
 
 FORMAT = 5
@@ -95,6 +95,9 @@ def _inputs_problems(run: dict) -> list[str]:
   return problems
 
 
+CONSUMED = ('plan', 'action', 'lead_prob')   # the slices whose values this tool reads by name: READS, and the lead held to the log
+
+
 def _layout_problems(run: dict) -> list[str]:
   """Is the layout one that outputs can be read by? A width, and slices that are whole numbers inside it. Checked
   before any slice is used: a slice that runs past the end reads fewer values than it says, silently."""
@@ -115,7 +118,39 @@ def _layout_problems(run: dict) -> list[str]:
     problems.append(f"the hidden range is {hidden!r}: not a span inside the {nelem} values of an output")
   # a slice of a name this tool reads from holds at least what is read: a plan slice too narrow for a plan is no plan,
   # in two runs that agree on it as much as in one
-  return problems + reading_problems({name: span for name, span in slices.items() if isinstance(name, str) and inside(span)})
+  spans = {name: (span[0], span[1]) for name, span in slices.items() if isinstance(name, str) and inside(span)}
+  problems += reading_problems(spans)
+  # every backend returns the hidden range as zeros: a slice laid over it would be read, or compared, as nothing
+  zeros = (hidden[0], hidden[1]) if hidden is not None and inside(hidden) else None
+  zeroed = {name for name, span in spans.items() if name not in UNREAD and zeros is not None and _overlap(span, zeros)}
+  problems += [f"output slice {name!r} {spans[name]} lies over the hidden range {zeros}, which is zero in every output: nothing can be read there"
+               for name in spans if name in zeroed]
+  # and a field this tool reads values from shares them with no other slice (each pair said once, and a slice already
+  # said to lie over the hidden range is not said again to lie over the slice that names it)
+  for name in CONSUMED:
+    problems += [f"output slices {name!r} {spans[name]} and {other!r} {span} overlap: the same values would be read as two things"
+                 for other, span in spans.items() if name in spans and other != name and _overlap(spans[name], span)
+                 and not (other in CONSUMED and CONSUMED.index(other) < CONSUMED.index(name)) and not (other in UNREAD and name in zeroed)]
+  return problems
+
+
+UNREAD = ('hidden_state', 'pad')   # slices that are never read or compared: the state stays on the backend, pad carries nothing
+
+
+def _overlap(a, b) -> bool:
+  return a[0] < b[1] and b[0] < a[1]
+
+
+def synthetic_layout_problems(run: dict) -> list[str]:
+  """Is a record that says it is the stand-in's laid out as the stand-in's outputs are? Its width, slices and hidden
+  range are fixed: a record under its name with another layout is not of it."""
+  slices, hidden = run.get('slices', run.get('output_slices')), run.get('hidden_range')
+  seen = (run.get('output_nelem'), {k: tuple(v) for k, v in slices.items() if isinstance(v, (list, tuple))} if isinstance(slices, dict) else None,
+          tuple(hidden) if isinstance(hidden, (list, tuple)) else hidden)
+  own = (SYNTHETIC_LAYOUT.output_nelem, SYNTHETIC_LAYOUT.output_slices, SYNTHETIC_LAYOUT.hidden_range)
+  if seen != own:
+    return [f"the stand-in's outputs are {own[0]} wide, with slices {own[1]} and hidden range {own[2]}: the record lays them out otherwise"]
+  return []
 
 
 def _server_problems(backend: dict, pinned: dict) -> list[str]:
@@ -137,6 +172,9 @@ def _server_problems(backend: dict, pinned: dict) -> list[str]:
   spec = types.SimpleNamespace(sha256=backend['sha256'], nbytes=backend['nbytes'], checkpoint=backend['checkpoint'])
   problem = LinkBackend.declaration_problem(hello, spec, backend['requested_sha256'], backend['nbytes'], backend['stand_in'], pinned)
   problems = [problem] if problem else []
+  if backend.get('server_verified') is not False:
+    # what a server runs is its own word, the stand-in's included: no record made here says otherwise
+    problems.append("the record does not say that the server's account of itself is unverified (server_verified false)")
   # the link is only ever made with the pinned client, and its record says so: one that says otherwise was not made by it
   if (backend.get('client_version'), backend.get('protocol')) != (pinned['version'], pinned['protocol']):
     problems.append(f"the record's client is JetLink {backend.get('client_version')!r} speaking protocol {backend.get('protocol')!r}: the link is "
@@ -174,13 +212,13 @@ def _model_problems(run: dict, pinned: dict | None = None) -> list[str]:
   if verification == STAND_IN or synthetic:
     if not (verification == STAND_IN and model == {'synthetic': SYNTHETIC_SHA256} and backend.get('stand_in') is True and name == 'synthetic'
             and backend.get('sha256') == SYNTHETIC_SHA256):
-      problems.append("the synthetic stand-in is claimed in part: its name, its verification, its one model hash and its backend's own word go "
-                      + 'together or not at all')
-    elif server:
+      return ["the synthetic stand-in is claimed in part: its name, its verification, its one model hash and its backend's own word go "
+              + 'together or not at all']
+    if server:
       problems += _server_problems(backend, pinned['jetlink'])
     elif backend.get('backend') != 'synthetic':
       problems.append(f"the stand-in ran in this process or behind the loopback server, and the backend calls itself {backend.get('backend')!r}")
-    return problems
+    return problems + synthetic_layout_problems(run)
   models = pinned['models']
   if name in models:
     expected = {part: f['sha256'] for part, f in models[name]['files'].items()}
@@ -587,6 +625,10 @@ def versus_logged(run: dict, pack: Pack, warmup: int = 100) -> dict:
   # the run's own account has been held to this already where it could be; said once
   problems += [p for p in reading_problems(run.get('slices'), run.get('output_nelem')) if not any(q.endswith(p) for q in problems)]
   lead_slice = run.get('slices', {}).get('lead_prob') if isinstance(run.get('slices'), dict) else None
+  width = run.get('output_nelem')
+  if not (isinstance(lead_slice, (list, tuple)) and len(lead_slice) == 2 and _whole(lead_slice[0]) and _whole(lead_slice[1])
+          and lead_slice[0] < lead_slice[1] and _whole(width) and lead_slice[1] <= width):
+    lead_slice = None   # no lead, or a slice that is no span of the output: the run's own account has said so above, and nothing is read by it
   if lead_slice is not None and 'lead_prob' in pack.logged:
     # the lead is optional, on both sides; where both have it, it is compared, and so has to be what the model's is
     lead = np.asarray(pack.logged['lead_prob'])

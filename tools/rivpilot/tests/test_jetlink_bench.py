@@ -909,6 +909,10 @@ class TestCompare(Case):
            'inputs': inputs if isinstance(inputs, dict) else inputs_for(n, inputs),
            'model': dict(self.MODEL), 'verification': compare.VERIFIED_LOCALLY, 'runner': dict(RUNNER), 'frames_requested': n,
            'mode': 'throughput', 'verdict': {'passed': True, 'problems': []}}
+    if changes.get('name') == 'synthetic' and not {'slices', 'output_nelem', 'hidden_range'} & set(changes):
+      # a record under the stand-in's name is laid out as the stand-in's outputs are
+      run.update(outputs=np.ascontiguousarray(outputs[:, :SYNTHETIC_LAYOUT.output_nelem]), output_nelem=SYNTHETIC_LAYOUT.output_nelem,
+                 hidden_range=SYNTHETIC_LAYOUT.hidden_range, slices=dict(SYNTHETIC_LAYOUT.output_slices))
     run.update(changes)
     return run
 
@@ -986,7 +990,7 @@ class TestCompare(Case):
     self.assertFalse(compare.parity(self.run_data(self.outputs[:0]), self.run_data(self.outputs[:0]))['passed'])
 
   def test_different_layouts_or_models_are_not_compared(self):
-    moved = self.run_data(self.outputs.copy(), slices={'plan': (0, 990), 'lead_prob': (991, 994), 'hidden_state': (994, 1000)})
+    moved = self.run_data(self.outputs.copy(), slices={'plan': (0, 990), 'lead_prob': (990, 992), 'hidden_state': (993, 1000)})
     self.assert_in('the two runs lay their outputs out differently', compare.parity(self.run_data(self.outputs), moved)['problems'])
     other_model = self.run_data(self.outputs.copy(), model={'onnx': 'b' * 64}, backend={**REFERENCE, 'sha256': 'b' * 64})
     self.assert_in('are not the same model files', ' '.join(compare.parity(self.run_data(self.outputs), other_model)['problems']))
@@ -1021,7 +1025,9 @@ class TestCompare(Case):
       pack = self.logged_pack(Path(directory), outputs)
       run = self.run_data(outputs, inputs=whole_run_inputs(pack, 30))
       result = compare.versus_logged(run, pack, warmup=5)
-      from_action_head = compare.versus_logged({**run, 'slices': {**self.SLICES, 'action': (993, 997)}}, pack, warmup=5)
+      # an action head beside the plan (and no lead, whose three values it takes here): outside the hidden range, which is zero
+      with_action = {'plan': (0, 990), 'action': (990, 993), 'hidden_state': (993, 1000)}
+      from_action_head = compare.versus_logged({**run, 'slices': with_action}, pack, warmup=5)
     self.assertEqual((result['valid'], result['frames_compared'], result['problems']), (True, 25, []))
     for name in ('plan_position_x', 'plan_velocity_x', 'plan_acceleration_x', 'plan_requested_acceleration'):
       self.assertEqual(result[name]['max_abs_error'], 0.0)
@@ -1751,7 +1757,7 @@ class TestLoopback(Case):
   def test_the_stand_in_serves_only_the_synthetic_model_and_never_echoes_a_hash(self):
     springbok = pins.model('springbok')['files']['onnx']
     with self.serve() as server:
-      with self.assertRaisesRegex(BackendError, 'this is the synthetic stand-in: it serves only the synthetic model'):
+      with self.assertRaisesRegex(BackendError, "the server is this tool's synthetic stand-in and was asked as if it were a real one"):
         backends.LinkBackend('127.0.0.1', server.port, springbok['sha256'], springbok['nbytes'], JETLINK_DIR)
       link = self.link(server)
       try:
@@ -1768,7 +1774,8 @@ class TestLoopback(Case):
     honest = loopback.SYNTHETIC_SHA256, loopback.SYNTHETIC_NBYTES
     loopback.SYNTHETIC_SHA256, loopback.SYNTHETIC_NBYTES = springbok['sha256'], springbok['nbytes']
     try:
-      refusal = "contradicts itself: the hello backend and the spec checkpoint say it is this tool's synthetic stand-in, the spec model hash say it is not"
+      # its hello says what it is, and that is enough: it is refused before the model is asked for
+      refusal = "the server is this tool's synthetic stand-in and was asked as if it were a real one"
       with self.serve() as server, self.assertRaisesRegex(BackendError, refusal):
         backends.LinkBackend('127.0.0.1', server.port, springbok['sha256'], springbok['nbytes'], JETLINK_DIR)
     finally:
@@ -1785,7 +1792,7 @@ class TestLoopback(Case):
       link = ('bench', '--backend', 'link', '--jetlink-dir', JETLINK_DIR, '--port', str(server.port), '--rate', '0', '--n', '30')
       code, said = main(*link, '--model', 'springbok', '--out', str(d / 'claimed.json'), '--save-outputs', str(d / 'claimed.npz'))
       self.assertEqual(code, 2)
-      self.assert_in('this is the synthetic stand-in', said)
+      self.assert_in("the server is this tool's synthetic stand-in and was asked as if it were a real one", said)
       self.assertEqual(sorted(p.name for p in d.iterdir()), [])
       code, said = main(*link, '--stand-in', '--state-check', '12', '--out', str(d / 'run.json'), '--save-outputs', str(d / 'run.npz'))
       self.assertEqual(code, 0, said)

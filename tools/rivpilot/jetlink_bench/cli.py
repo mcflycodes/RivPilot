@@ -302,7 +302,12 @@ def cmd_bench(args) -> int:
     if from_slot:
       _say('slot to reply ms: ' + '  '.join(f"{key} {from_slot[key]:.2f}" for key in ('mean', 'p50', 'p90', 'p95', 'p99', 'p99.9', 'max')),
            f"(send slip p50 {slip['p50']:.2f}, max {slip['max']:.2f})" if slip else '')
-    _say(f"missed deadlines: {summary['missed_deadlines']} of {summary['frames']} (over {thresholds.budget_ms:g} ms from the slot: {summary['over_budget']})")
+    kept = summary['cadence']
+    _say(f"the {kept['rate_hz']:g} Hz cadence asked for ({kept['slot_ms']:g} ms slots): {kept['missed']} of {kept['frames']} frames missed",
+         f"({kept['replies_after_their_slot']} answered after their slot, {kept['slots_not_sent']} slots not sent,",
+         f"{kept['frames_without_a_valid_reply']} without a valid reply)")
+    _say(f"the pinned policy (a comma's at {thresholds.comma_rate_hz:g} Hz): {summary['missed_deadlines']} of {summary['frames']} frames not answered within",
+         f"{thresholds.late_ms:g} ms of the slot (over the {thresholds.budget_ms:g} ms budget: {summary['over_budget']})")
     if summary['comma_cadence']:
       _say(f"handovers a comma would have made: {len(summary['handovers'])}; lost-link frames {summary['lost_link_frames']},",
            f"shorter timeouts {summary['timeouts_short_of_lost_link']}")

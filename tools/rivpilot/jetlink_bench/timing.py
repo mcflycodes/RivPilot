@@ -178,7 +178,17 @@ def handovers(frames: list[Frame], thresholds: Thresholds) -> list[dict]:
 
   Once there is an output, every slot is a frame: a comma sends one each slot or, with the host still busy, holds
   without sending. A slot the bench skipped is scored as such a held frame, and so is any reply the bench itself
-  found unusable (stale, malformed, or no reply in a wait shorter than the client's deadline).
+  found unusable (stale, malformed, or no reply in a wait shorter than the client's deadline). That is so whatever
+  made the bench skip it: a slot lost to the bench's own scheduler is a slot the model was not shown to keep, and
+  upstream, which counts frames modeld runs, has nothing to say of one modeld did not run.
+
+  Which skipped slots came before there was an output is a matter of time, not of order. The first output exists
+  from the moment its reply came back (sent plus latency). A skipped slot that had wholly passed by then was a
+  camera frame dropped during the wait; one that ended after it is a frame, held. A first reply in 10 ms followed
+  by a scheduler gap of four slots is four held frames; a first reply that takes 190 ms covers the two slots that
+  pass inside it and no more. Records with no times (built by hand) cannot say when the reply came: there a first
+  reply in time (`ok`) covers no later slot, since it was back before its own slot ended, and a late one is taken
+  to cover the skipped slots that follow it.
 
   The ten seconds are counted in slots, as whole numbers, from each frame's position in the run: 200 slots at 20 Hz.
   Slot times as floats would put the same pattern of held frames inside the window or outside it depending on where
@@ -194,13 +204,17 @@ def handovers(frames: list[Frame], thresholds: Thresholds) -> list[dict]:
     raise ValueError(f"{thresholds.settling_frames} settling frames among {thresholds.proving_frames} proving frames")
   events: list[dict] = []
   number, in_a_row, has_output = 0, 0, False
-  waited_for = True   # was the last frame sent one a comma waits for, having nothing to publish in its place?
+  output_us: int | None = None   # when the session's first output came back, where the record says
+  covers = False                 # with no time recorded: is that reply taken to cover the skipped slots after it?
   window: deque[int] = deque()
   for frame in frames:
-    if frame.status == SKIPPED and waited_for:
-      continue   # the comma is still waiting for the session's first reply: a camera frame dropped, not a frame run
-    if frame.status != SKIPPED:
-      waited_for = not has_output
+    if frame.status == SKIPPED:
+      # a camera frame dropped while the comma waited for the session's first reply is not a frame run; a slot that
+      # ended after that reply was back is one, whatever kept the bench from sending it
+      if not has_output or covers or (output_us is not None and output_us >= thresholds.slot_us(frame.index + 1)):
+        continue
+    else:
+      covers = False
     number += 1
     held = frame.status != OK and (has_output or frame.status != LATE)
     if held:
@@ -222,14 +236,40 @@ def handovers(frames: list[Frame], thresholds: Thresholds) -> list[dict]:
         rule = 'in_a_row'
       elif len(window) > thresholds.late_allowed:
         rule = 'window'
-    if frame.status in ANSWERED:
+    if frame.status in ANSWERED and not has_output:
       has_output = True
+      if frame.sent_s is not None and frame.latency_ms is not None:
+        output_us = round(frame.sent_s * 1e6 + frame.latency_ms * 1e3)
+      else:
+        covers = frame.status != OK
     if rule:
       events.append({'index': frame.index, 'frame_id': frame.frame_id, 'reason': rule if rule in ('lost', 'bad_output') else 'behind',
                      'rule': rule, 'frame_of_model': number})
-      number, in_a_row, has_output, waited_for = 0, 0, False, True
+      number, in_a_row, has_output, output_us, covers = 0, 0, False, None, False
       window.clear()
   return events
+
+
+UNANSWERED = (MISSING, STALE, NOT_FINITE, ERROR, MALFORMED)   # sent, or tried, and no valid output came of it
+
+
+def cadence(frames: list[Frame], thresholds: Thresholds) -> dict | None:
+  """How a paced run stood against the cadence it was asked to keep, which is its own: a frame is kept when its
+  valid reply is back by the time its slot ends, so that the next frame can go out in the next slot. That is a
+  different question from the pinned policy's (`late_ms`, `budget_ms`: a comma's at 20 Hz), and is answered apart
+  from it: at 100 Hz a reply 15 ms from its slot is far inside the policy's 46 ms and has missed its 10 ms slot.
+  A reply back at the very instant the next slot begins is in time, as the loop sends that slot on time."""
+  if thresholds.rate_hz <= 0:
+    return None
+  after = sum(f.status in ANSWERED and f.slot_latency_ms is not None
+              and round(f.slot_latency_ms * 1e3) > thresholds.slot_us(f.index + 1) - thresholds.slot_us(f.index) for f in frames)
+  skipped, unanswered = sum(f.status == SKIPPED for f in frames), sum(f.status in UNANSWERED for f in frames)
+  missed = after + skipped + unanswered
+  return {'rate_hz': thresholds.rate_hz, 'slot_ms': 1e3 / thresholds.rate_hz, 'frames': len(frames), 'kept': len(frames) - missed, 'missed': missed,
+          'replies_after_their_slot': after, 'slots_not_sent': skipped, 'frames_without_a_valid_reply': unanswered,
+          'is_the_pinned_policy': False,
+          'note': "the requested cadence's own slots; `late`, missed_deadlines, over_budget and over_late_threshold are the pinned policy's "
+                  + f"({thresholds.late_ms:g} ms late, {thresholds.budget_ms:g} ms budget, a comma's at {thresholds.comma_rate_hz:g} Hz) whatever the rate"}
 
 
 def summarize(frames: list[Frame], thresholds: Thresholds, warmup: int = 10) -> dict:
@@ -262,7 +302,9 @@ def summarize(frames: list[Frame], thresholds: Thresholds, warmup: int = 10) -> 
 
   return {
     'mode': 'cadence' if paced else 'throughput',
-    'measures': (f"whether replies meet the {thresholds.rate_hz:g} Hz frame deadline" if paced
+    'measures': (f"whether replies come back within the slots of the {thresholds.rate_hz:g} Hz cadence asked for (`cadence`), and how they "
+                 + f"stand against the pinned policy's thresholds, a comma's at {thresholds.comma_rate_hz:g} Hz (the statuses and deadline counts)"
+                 if paced
                  else 'time per frame with no pause between frames; no deadline is tested and nothing here shows a cadence can be kept'),
     'thresholds': asdict(thresholds),
     'frames': len(frames),
@@ -274,7 +316,9 @@ def summarize(frames: list[Frame], thresholds: Thresholds, warmup: int = 10) -> 
                'applies_to': 'the distributions of times only (send to reply, slot to reply, send slip, server): every count, '
                              + 'deadline and handover uses every frame'},
     'counts': counts,
-    # deadline numbers exist only for a paced run; a frame the comma could not have published on time, for any reason
+    'cadence': cadence(frames, thresholds),
+    # deadline numbers exist only for a paced run; a frame the comma could not have published on time, for any reason:
+    # by the pinned policy's thresholds, at any rate. The requested cadence's own misses are in `cadence`
     'missed_deadlines': len(frames) - counts[OK] if paced else None,
     'over_budget': int((every_from_slot > thresholds.budget_ms).sum()) if paced else None,
     'over_late_threshold': int((every_from_slot > thresholds.late_ms).sum()) if paced else None,

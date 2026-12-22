@@ -161,10 +161,15 @@ def held(indices, n: int, thresholds: timing.Thresholds = THRESHOLDS) -> list[ti
 
 
 def scored(statuses: list[str], thresholds: timing.Thresholds = THRESHOLDS) -> list[timing.Frame]:
-  """Frames at their slots with these statuses: 20 ms for a reply in time, 48 ms for a late one, none for the rest."""
+  """Frames at their slots with these statuses, and the times a paced loop would have recorded with them: 20 ms for
+  a reply in time, 48 ms for a late one, and for a late one followed by skipped slots long enough to cover them and
+  end in the slot after (two skipped: 190 ms; and no more than two, the client's deadline being 200 ms). A reply in
+  time followed by skipped slots was back before them: those slots were lost to the loop itself."""
   frames = []
   for i, status in enumerate(statuses):
-    took = {timing.OK: 20.0, timing.LATE: 48.0}.get(status)
+    covered = next((k for k, later in enumerate(statuses[i + 1:]) if later != timing.SKIPPED), len(statuses) - i - 1)
+    # a wait of 200 ms or more is a lost link: a reply that is only late covers two whole slots at most
+    took = {timing.OK: 20.0, timing.LATE: 48.0 if not covered else 50.0 * (min(covered, 2) + 1) + 40.0}.get(status)
     sent = None if status == timing.SKIPPED else i * thresholds.period_s
     frames.append(timing.Frame(i, 1000 + i, status, i * thresholds.period_s, sent, took, slot_latency_ms=took,
                                waited_ms=46.0 if status == timing.MISSING else None))
@@ -207,12 +212,15 @@ def pinned(statuses: list[str], rate: int = 20) -> list[tuple[int, str]]:
   is no output to publish again (_can_hold), else to the hold time, and then notes whether it was held. An output
   that is not finite, or a failed link, raises out of end() before any of that, into a demotion. After a hand-back
   the next join starts a new state and a new session, whose last output is none."""
-  state, last_output, waiting, events = PinnedHolds(), False, True, []
+  state, last_output, waiting, events = PinnedHolds(), False, 10 ** 9, []   # waiting: camera frames end() can still drop
   for slot, status in enumerate(statuses):
     if status == timing.SKIPPED and waiting:
+      waiting -= 1
       continue   # modeld is inside end(), waiting: this camera frame is dropped
     if status != timing.SKIPPED:
-      waiting = not last_output
+      # a first reply that was late is still being waited for while the slots after it pass, two of them at most short
+      # of the client's deadline; one in time was back before any. With no output and nothing sent, nothing is held
+      waiting = 0 if last_output or status == timing.OK else 2 if status == timing.LATE else 10 ** 9
     state._frame_id += 1
     if status == timing.ERROR:
       rule: str | None = 'lost'
@@ -225,7 +233,7 @@ def pinned(statuses: list[str], rate: int = 20) -> list[tuple[int, str]]:
       last_output = True
     if rule:
       events.append((slot, rule))
-      state, last_output, waiting = PinnedHolds(), False, True
+      state, last_output, waiting = PinnedHolds(), False, 10 ** 9
   return events
 
 
@@ -745,9 +753,8 @@ class TestASavedServerRecordIsHeldToTheHandshake(Case):
     self.helper.setUp()
 
   def run_with(self, backend: dict, **changes: Any) -> dict:
-    run = self.helper.run_data(self.helper.outputs, backend=backend, verification=compare.REPORTED_BY_SERVER)
-    run.update(changes)
-    return run
+    settings: dict[str, Any] = {'backend': backend, 'verification': compare.REPORTED_BY_SERVER, **changes}
+    return self.helper.run_data(self.helper.outputs, **settings)
 
   def refused(self, said: str, backend: dict, **changes: Any) -> None:
     run = self.run_with(backend, **changes)
@@ -1207,6 +1214,7 @@ class TestWhatRanIsCheckedBeforeAnythingIsReported(Case):
     for save in (False, True):
       with contextlib.ExitStack() as stack, tempfile.TemporaryDirectory() as directory:
         stack.enter_context(mock.patch.object(backends.LinkBackend, 'declaration_problem', staticmethod(lambda *args: None)))
+        stack.enter_context(mock.patch.object(backends.LinkBackend, 'hello_problem', staticmethod(lambda *args: None)))
         code, said, files = self.bench(self.served(stack, 'synthetic'), Path(directory), save)
       self.assertEqual((code, files), (2, []), said)
       self.assert_in('nothing is reported: the run does not say consistently what ran', said)
@@ -1453,12 +1461,12 @@ class TestWhatIsReadFromASliceIsInsideIt(Case):
   CASES: tuple[tuple[dict, str | None], ...] = (
     ({'plan': (0, 990), 'hidden_state': (993, 1000)}, None),
     ({'plan': (0, 495)}, None),
-    ({'plan': (505, 1000)}, None),
+    ({'plan': (498, 993)}, None),
     ({'plan': (0, 990), 'action': (990, 992)}, None),
-    ({'plan': (0, 990), 'action': (998, 1000)}, None),
+    ({'plan': (0, 990), 'action': (991, 993)}, None),
     ({'plan': (0, 990), 'action': (990, 993)}, None),
     ({'plan': (0, 990), 'action': (990, 991)}, "the layout's action slice holds 1 values, an action is 2"),
-    ({'plan': (0, 990), 'action': (999, 1000)}, "the layout's action slice holds 1 values, an action is 2"),
+    ({'plan': (0, 990), 'action': (992, 993)}, "the layout's action slice holds 1 values, an action is 2"),
     ({'plan': (0, 494)}, "the layout's plan slice holds 494 values, a plan is 495"),
     ({'plan': (0, 400), 'hidden_state': (993, 1000)}, "the layout's plan slice holds 400 values, a plan is 495"),
     ({'plan': (600, 1000)}, "the layout's plan slice holds 400 values, a plan is 495"),

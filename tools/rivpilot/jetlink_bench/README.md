@@ -134,6 +134,10 @@ frames are numbered from 1 at each join.
   as the model's second frame. The paced loop does the same: a slot that has wholly passed during the wait is
   skipped and is not a frame of the model; the slot under way when the reply comes is sent late and is. After a
   first reply of 190 ms, slots 1 and 2 are dropped, slot 3 is frame 2, and frames 4 to 20 are slots 5 to 21.
+  Which skipped slots belong to that wait is a matter of time: a slot is dropped only when it had wholly passed
+  by the instant the first reply was back. A skipped slot that ended after that instant is a frame, held, whatever
+  made the bench skip it. A first reply in 10 ms followed by a gap in the bench's own scheduler of four slots is
+  four held frames, the third of them the model's fourth frame, which hands back.
 - **Frames 1 to 3** never hand back, held or not. Their holds still count toward the rules for later frames.
 - **Frames 4 to 20**: any held frame hands back at once (`behind`, rule `proving`). This is the second in which
   the fork keeps engagement off, and a host has to get through it without holding once.
@@ -146,6 +150,25 @@ frames are numbered from 1 at each join.
   settling frames, the proving frames.
 
 A run in which no reply was timed after the warmup is rejected: its report would give no times at all.
+
+### The cadence asked for and the pinned policy
+
+A cadence run answers two questions, and reports them apart.
+
+- **The pinned policy.** The statuses (`ok`, `late`), `missed_deadlines`, `over_budget` and `over_late_threshold`
+  hold every reply to the pinned thresholds, 46 ms late and a 50 ms budget from the slot. Those are a comma's at
+  20 Hz and are applied as they are at any `--rate`; the handover rules and `--require-hold` are asked only at
+  20 Hz.
+- **The cadence asked for.** `cadence` in the summary counts the run against its own slots: a frame is kept when
+  its valid reply is back by the time its slot ends (a reply back at the very instant the next slot begins is in
+  time, and that slot is sent on time). It gives the replies that came after their own slot, the slots not sent
+  and the frames with no valid reply, and their sum as the frames missed. `cadence_kept` beside the verdict says
+  whether none were.
+
+At 20 Hz the two differ by the 4 ms between the late threshold and the slot. At other rates they are different
+things: at 100 Hz a reply 15 ms from its slot is `ok` by the policy and has missed its 10 ms slot, so a run can
+show no late frame and keep none of its cadence. Missing the cadence asked for does not reject a run, any more
+than late replies do: it is what the run measured.
 
 `--warmup` changes none of this: it leaves frames out of the time distributions, never out of the handover rules,
 so a held frame in the first second fails `--require-hold` whatever the warmup.
@@ -162,6 +185,11 @@ What the bench cannot reproduce of a comma on a real link, and how it scores ins
   it comes. The bench waits for each reply, and scores every slot that passes meanwhile as a held frame. It cannot
   say whether a host would have answered those frames in time, so a single slow reply costs more held frames here
   than it might on a comma.
+- **A slot the bench's own scheduler lost** (its sleep to a slot ran past the whole of it) is scored as a held
+  frame once the model has an output. Upstream counts the frames modeld runs, and has nothing to say of a slot in
+  which modeld itself did not run; the bench cannot show that the host would have kept a frame it never sent, so
+  the run does not get the benefit. A run that hands back this way says so in each skipped frame's note ("the
+  sleep to this slot ran past the whole of it"), which tells a busy bench host from a slow model.
 - **Replies the bench itself finds unusable** (stale, malformed, no reply in a `--hold` shorter than 0.2 s) are
   scored as held frames. A comma's client fails the link on a reply for the wrong frame or of the wrong size, and
   cannot see an old output repeated for a new input. Any of these rejects the run in any case.
@@ -258,6 +286,12 @@ bench also holds a server's account of itself together. A server says what it is
 hello, the checkpoint and the model hash in its spec); each is read on its own, all three must agree on whether
 this is the stand-in, and they must agree with what was asked. Where a hello states the server's release or link
 protocol, they must be the pinned ones; a hello that states neither is recorded as such, not assumed to match.
+The hello is read first: what it alone shows to be wrong (no backend named, a release or protocol other than the
+pinned ones, the stand-in where a real server was asked for or the other way round) is refused before the model is
+asked for, since asking can upload the file and build an engine on a server that is not the one meant. A server
+that says it is the stand-in must also lay its outputs out as the stand-in does; a saved record under the
+stand-in's name is held to the same width, slices and hidden range, and no record of a server, the stand-in's
+included, may call the server's account of itself verified.
 Like the synthetic backend, the stand-in moves its model on only for a frame it answers as itself: a frame it
 drops, flags or answers wrongly changes nothing, the frame's reset included.
 
@@ -399,6 +433,10 @@ Provenance has to add up, not only be present:
 - a saved record of a server names the client that made it, which is only ever the pinned one, and the backend the
   server said it runs on, as the pinned server's hello always does; a pinned single-file model's size is part of
   what its name is held to, live and saved;
+- no slice that is read or compared lies over the hidden range, which every backend returns as zeros (only
+  `hidden_state` and `pad`, which are never read, may), and the slices read by name (`plan`, `action`,
+  `lead_prob`) share their values with no other slice: an action laid inside the hidden range would be read as a
+  request of zero, and one laid inside the plan would be the plan's numbers read twice;
 - what is read out of a named slice is inside it: a plan slice holds at least a plan, an action slice at least the
   two values of an action, and neither runs past the output. This is part of what any record says of its layout,
   so two runs that agree on a slice too narrow are not compared, and such outputs are not written;

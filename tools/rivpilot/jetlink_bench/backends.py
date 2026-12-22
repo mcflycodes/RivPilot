@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -484,8 +484,18 @@ class LinkBackend(Backend):
     try:
       self.client = client_module.JetlinkClient.open_tcp(host, port, name='rivpilot-jetlink-bench')
       hello = self.client.hello()
+    except (OSError, self.link_error) as e:
+      raise BackendError(f"no usable JetLink server at {host}:{port}: {e}") from e
+    # what the hello alone shows to be wrong is refused before the model is asked for: asking can upload the file and
+    # build an engine on a server that is not the one meant
+    problem = self.hello_problem(hello, stand_in, pinned)
+    if problem:
+      self.client.close()
+      raise BackendError(problem)
+    try:
       spec = self.client.ensure_engine(sha256, nbytes, onnx_path=onnx_path, progress=progress, build_timeout=build_timeout)
     except (OSError, self.link_error) as e:
+      self.client.close()
       raise BackendError(f"no usable JetLink server at {host}:{port}: {e}") from e
     problem = self.declaration_problem(hello, spec, sha256, nbytes, stand_in, pinned)
     if problem:
@@ -499,6 +509,10 @@ class LinkBackend(Backend):
       self.client.close()
       raise
     self.layout = layout_from_spec(spec, name)
+    if stand_in and replace(self.layout, name=SYNTHETIC_LAYOUT.name) != SYNTHETIC_LAYOUT:
+      # the stand-in's layout is fixed, and its record is held to it: a server that lays the outputs out otherwise is not it
+      self.client.close()
+      raise BackendError(f"the stand-in's frames and outputs are laid out as {SYNTHETIC_LAYOUT}: the server's spec gives {self.layout}")
     # what the server says it is: the only evidence of which backend and device ran, and it is the server's word
     self.info = {'backend': hello.get('backend'), 'device': hello.get('device'), 'runtime_version': hello.get('runtime_version'),
                  'server_version': hello.get('version'), 'server_protocol': hello.get('protocol'), 'client_version': package.__version__,
@@ -510,8 +524,20 @@ class LinkBackend(Backend):
                  'layout': kind, 'transport': 'tcp', 'host': host, 'stand_in': stand_in, 'server_verified': False}
 
   @staticmethod
-  def declaration_problem(hello: Any, spec: Any, sha256: str, nbytes: int, stand_in: bool, pinned: dict) -> str | None:
-    """What is wrong with a server's account of itself, if anything. Each statement is read on its own."""
+  def hello_problem(hello: Any, stand_in: bool, pinned: dict) -> str | None:
+    """What the hello alone shows to be wrong, before any model is asked for: what it says of itself, and whether it is
+    the kind of server, the stand-in or a real one, that was asked for."""
+    problem = LinkBackend._hello_statement_problem(hello, pinned)
+    if problem:
+      return problem
+    if hello['backend'] == STAND_IN_BACKEND and not stand_in:
+      return "the server is this tool's synthetic stand-in and was asked as if it were a real one: it runs no real model (see --stand-in)"
+    if stand_in and hello['backend'] != STAND_IN_BACKEND:
+      return 'the stand-in was asked for, and the server does not say it is the stand-in'
+    return None
+
+  @staticmethod
+  def _hello_statement_problem(hello: Any, pinned: dict) -> str | None:
     if not isinstance(hello, dict):
       return 'the hello reply is not an object'
     backend = hello.get('backend')
@@ -525,6 +551,15 @@ class LinkBackend(Backend):
       return f"the server says it is JetLink {hello['version']!r}, the pin is {pinned['version']}"
     if 'protocol' in hello and hello['protocol'] != pinned['protocol']:
       return f"the server says it speaks link protocol {hello['protocol']!r}, the pin is {pinned['protocol']}"
+    return None
+
+  @staticmethod
+  def declaration_problem(hello: Any, spec: Any, sha256: str, nbytes: int, stand_in: bool, pinned: dict) -> str | None:
+    """What is wrong with a server's account of itself, if anything. Each statement is read on its own."""
+    problem = LinkBackend._hello_statement_problem(hello, pinned)
+    if problem:
+      return problem
+    backend = hello['backend']
     if spec.sha256 != sha256:
       return f"asked for model {sha256[:16]}, the server's spec names {str(spec.sha256)[:16]}"
     if int(spec.nbytes) != nbytes:

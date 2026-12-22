@@ -212,9 +212,7 @@ class TestWhatCompareWillNotTakeOnTrust(Case):
     self.helper.setUp()
 
   def run_data(self, **changes: Any) -> dict:
-    run = self.helper.run_data(self.helper.outputs.copy())
-    run.update(changes)
-    return run
+    return self.helper.run_data(self.helper.outputs.copy(), **changes)
 
   def refused(self, said: str, **changes: Any) -> None:
     for both in (True, False):
@@ -791,7 +789,7 @@ class TestLoopbackReview(Case):
   def test_a_server_whose_hello_and_spec_disagree_is_refused(self):
     from tools.rivpilot.jetlink_bench import loopback
     # the hello now claims a real backend; the spec is still the synthetic model's
-    refusal = 'the server contradicts itself: the spec checkpoint and the spec model hash say'
+    refusal = 'the stand-in was asked for, and the server does not say it is the stand-in'   # from the hello, before the spec is asked for
     with mock.patch.object(loopback, 'STAND_IN_BACKEND', 'coreml'), self.serve() as server, self.assertRaisesRegex(BackendError, refusal):
       self.link(server)
 
