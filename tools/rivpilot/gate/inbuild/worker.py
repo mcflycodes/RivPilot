@@ -203,11 +203,15 @@ class Series:
     self.rows.setdefault(name, []).append((t, *values))
 
   def arrays(self, columns):
+    """The rows of each source as they were added. They are not put in order here: a source whose own rows go
+    back in time did not say what it said in that order, and sorting them would make a series of it that no
+    process ever published. That is refused (the recording's side is looked at before it is merged, see
+    load_messages; a replay's outputs here)."""
     out = {}
     for name, rows in self.rows.items():
       data = np.array(rows, dtype=np.float64)
-      order = np.argsort(data[:, 0], kind="stable")
-      data = data[order]
+      if np.any(np.diff(data[:, 0]) < 0):
+        raise RuntimeError(f"{self.prefix}/{name} goes back in time: its own messages are not in the order of their times")
       out[f"{self.prefix}/{name}/t"] = data[:, 0]
       for i, column in enumerate(columns[name], 1):
         out[f"{self.prefix}/{name}/{column}"] = data[:, i]
@@ -335,7 +339,26 @@ def ns_of(seconds):
   return int(round(float(seconds) * 1e9))
 
 
-def load_messages(segments, t0, t1, cut=None):
+OUT_OF_ORDER = "the recording's {which} messages go back in time ({count} times): a source's own messages are in the order of their times"
+
+
+def source_order(msgs):
+  """Refuse messages in which one source goes back in time. A recording holds its sources interleaved, each
+  message where the logger got it, so a message of one source after a later one of another is how recordings
+  are; they are merged by time for the replay. One source's own messages are in the order it sent them, and a
+  recording in which they are not is not what the car said: merged by time it would read as if it were."""
+  last, back = {}, {}
+  for m in msgs:
+    which, t = m.which(), int(m.logMonoTime)
+    if t < last.get(which, t):
+      back[which] = back.get(which, 0) + 1
+    last[which] = max(t, last.get(which, t))
+  if back:
+    which = sorted(back)[0]
+    raise RuntimeError(OUT_OF_ORDER.format(which=which, count=back[which]))
+
+
+def load_messages(segments, t0, t1, cut=None, extent=None):
   """All messages of the listed segments, cut to [t0, t1] in log seconds, and the digest of each segment's
   bytes as read. carParams and initData are always kept: the engine reads the car from the first carParams,
   wherever it is.
@@ -357,7 +380,11 @@ def load_messages(segments, t0, t1, cut=None):
       msgs.extend(LogReader.from_bytes(data))
     if said and cut is not None:
       cut.append(place)
+  source_order(msgs)  # as they were read, before they are merged by time
   msgs.sort(key=lambda m: m.logMonoTime)
+  if extent is not None and msgs:
+    # what the recording given holds, whatever part of it the replay takes: [its first message, its last], ns
+    extent[:] = [int(msgs[0].logMonoTime), int(msgs[-1].logMonoTime)]
   # (whole nanoseconds, as the log has them: 1.001 s is 1001000000 ns, which 1.001 * 1e9 is not)
   lo = -np.inf if t0 is None else ns_of(t0)
   hi = np.inf if t1 is None else ns_of(t1)
@@ -1211,7 +1238,11 @@ def run(job):
     t0 = None if window[0] is None else window[0] - pre
     t1 = None if window[1] is None else window[1] + post
     cut: list = []
-    msgs, meta["segments_sha256"] = load_messages(job["segments"], t0, t1, cut)
+    extent: list = []
+    msgs, meta["segments_sha256"] = load_messages(job["segments"], t0, t1, cut, extent)
+    # for the runner, which holds the window against it: a window that runs past what was recorded is not
+    # judged on values held from before the recording ended
+    meta["recorded_ns"] = extent
     # every number the recording holds is kept out of what is written from here on, before anything is refused
     numbers = car_numbers(msgs)[0]
     secrets.extend(numbers)

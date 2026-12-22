@@ -403,6 +403,8 @@ def reusable(out_dir: Path, key: str | None) -> dict | None:
       return None  # it does not say it was replayed in the sandbox this run would use
     if start_report(meta) is None:
       return None  # it does not say how its replay started: replayed again, never taken as started as recorded
+    if recorded_extent(meta) is None:
+      return None  # it does not say what its recording holds: replayed again, never taken as covering its window
     signals = read_signals(out_dir / "signals.npz", meta.get("signals_sha256"))
   return None if signals is None else {**meta, SIGNALS: signals}
 
@@ -420,6 +422,37 @@ def start_report(meta: Mapping) -> list[str] | None:
 def unsettled(meta: Mapping) -> list[str]:
   said = start_report(meta)
   return [NO_START_REPORT] if said is None else said
+
+
+NO_EXTENT = "the replay's result does not say what its recording holds, so the window is not known to be recorded"
+
+
+def recorded_extent(meta: Mapping) -> list[int] | None:
+  """[first, last] message of the recording a replay was given, in ns, as its result says it. None when it does not."""
+  said = meta.get("recorded_ns")
+  if isinstance(said, list) and len(said) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in said) and said[0] <= said[1]:
+    return said
+  return None
+
+
+def recording_covers(meta: Mapping, scenario: Mapping) -> list[str]:
+  """Why a replay's recording is not known to hold the scenario's whole window: nothing when it does.
+
+  A worker says what the recording it was given holds, from its first message to its last (recorded_ns). The
+  window has to lie inside that. A window that runs past the end of the recording by less than a series may
+  end before a window's end would otherwise be judged on the last values there were, held: the truck standing
+  where it last stood, a request in force that was never made. A result that does not say what its recording
+  holds, a kept one of an earlier gate included, is not known to cover anything."""
+  said = recorded_extent(meta)
+  if said is None:
+    return [NO_EXTENT]
+  first, last = (int(round(float(x) * 1e9)) for x in scenario["window"])
+  out = []
+  if said[0] > first:
+    out.append(f"the recording begins {(said[0] - first) / 1e9:.3f} s after the window does")
+  if said[1] < last:
+    out.append(f"the recording ends {(last - said[1]) / 1e9:.3f} s before the window does: nothing of the window after that was recorded")
+  return out
 
 
 def kill_group(proc: subprocess.Popen) -> None:
@@ -896,7 +929,8 @@ def main(argv=None) -> int:
       with (np.load(io.BytesIO(by_task[("baseline", scenario["id"])][SIGNALS]), allow_pickle=False) as b,
             np.load(io.BytesIO(by_task[("candidate", scenario["id"])][SIGNALS]), allow_pickle=False) as c):
         result = compare.evaluate(scenario, manifest, Signals(dict(b)), Signals(dict(c)), declared, commits, args.strict, untrusted, args.release,
-                                  {role: unsettled(by_task[(role, scenario["id"])]) for role in builds})
+                                  {role: unsettled(by_task[(role, scenario["id"])]) for role in builds},
+                                  {role: recording_covers(by_task[(role, scenario["id"])], scenario) for role in builds})
     except (OSError, ValueError, EOFError, zipfile.BadZipFile) as e:
       # one output that cannot be opened does not take what the other shows of the road with it
       found = recorded_misses(scenario, manifest, [by_task[("candidate", scenario["id"])], by_task[("baseline", scenario["id"])]], commits)

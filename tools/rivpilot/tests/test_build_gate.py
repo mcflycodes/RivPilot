@@ -192,6 +192,11 @@ def read(segment):  # the bytes this worker "replayed", named by their digest as
 meta["segments_sha256"] = [hashlib.sha256(read(s)).hexdigest() for s in job["segments"]]
 if mode == "unsettled":
   meta["unsettled"] = ["the port took it back before the car's messages were complete"]
+# what the recording holds: all of the window and more, or (by mode) less at one end, or it is not said
+EXTENTS = {"short": [0, 4_800_000_000], "one-ns-short": [0, 4_999_999_999], "late": [1, 10**10], "to-the-end": [0, 5 * 10**9]}
+meta["recorded_ns"] = EXTENTS.get(mode, [-10**9, 10**10])
+if mode == "no-extent":
+  del meta["recorded_ns"]
 if mode != "car-not-read":  # a worker that replays tells the runner the car's number, or that it has none on record
   said_read(job["segments"])
   print("\x1egate-keep-out:" + json.dumps([] if mode == "no-number" else [os.environ.get("GATE_FAKE_CAR") or "ODDCAR0002"]), flush=True)
@@ -7691,7 +7696,7 @@ class TestTheWorkerSaysWhatItRead(unittest.TestCase):
     return [types.SimpleNamespace(which=lambda: "carParams", carParams=Car(), logMonoTime=0)]
 
   def identify(self, vin, cut=()):
-    def load(segments, t0, t1, into):
+    def load(segments, t0, t1, into, extent=None):
       into.extend(cut)
       return self.car(vin), ["d" * 64 for _ in segments]
     printed = io.StringIO()
@@ -7723,7 +7728,7 @@ class TestTheWorkerSaysWhatItRead(unittest.TestCase):
   def replay(self, msgs, cut=(), car="CAR"):
     """The worker's replay as far as it gets on these messages: (whether it ended well, its lines, its result, everything it wrote)."""
     with tempfile.TemporaryDirectory() as d:
-      def load(segments, t0, t1, into):
+      def load(segments, t0, t1, into, extent=None):
         into.extend(cut)
         return msgs, ["0" * 64 for _ in segments]
       job = {"id": "s", "build": "b", "nonce": "n1", "out_dir": d, "segments": ["x", "y"], "window": [0, 1], "wire_profiles": {}, "tell_runner": True}
@@ -7789,7 +7794,8 @@ class TestTheWorkerSaysWhatItRead(unittest.TestCase):
           self.assertNotIn(number, written)
         # asked whose car it is: no answer, and the numbers are kept out
         printed = io.StringIO()
-        with mock.patch.object(worker, "load_messages", lambda segments, t0, t1, into, cars=cars: (cars, ["d" * 64])), contextlib.redirect_stdout(printed):
+        load = lambda segments, t0, t1, into, extent=None, cars=cars: (cars, ["d" * 64])  # noqa: E731
+        with mock.patch.object(worker, "load_messages", load), contextlib.redirect_stdout(printed):
           self.assertFalse(worker.identify({"segments": ["x"]}))
         said = [line for line in printed.getvalue().split("\n") if line]
         self.assertEqual((self.lines(said, worker.SECRETS_LINE), self.lines(said, worker.READ_LINE)), ([], []))
@@ -9467,3 +9473,295 @@ class TestTheCarsMessagesToThePlanner(unittest.TestCase):
         setattr(replay, name, value)
       self.assertEqual(replay.config("plannerd").pubs, expected)
       self.assertEqual(replay.config("controlsd").pubs, ["modelV2"])
+
+
+class TestWhatWasMeasuredAndWhen(unittest.TestCase):
+  """A safety metric rests on what was measured, by a message that is valid, when it was: not on a message that
+  is not valid, not on the one sample a step happens to hold, and not on values held past the end of what was
+  recorded."""
+
+  @staticmethod
+  def rolling(arrays):
+    """A build that asks for +0.29 m/s2 for half a second once the recorded truck stands."""
+    cand = copy(arrays)
+    t = cand["out/carControl/t"]
+    request(cand, np.where((t >= 13.5 - 1e-9) & (t <= 14.0 + 1e-9), 0.29, cand["out/carControl/accel"]))
+    return cand
+
+  def test_a_radar_message_that_is_not_valid_measures_no_gap(self):
+    """The radar's message at the step the truck comes to rest is not valid and says 4.05 m where the vehicle is
+    3.05 m ahead. Taken for the gap, it left a metre that is not there, and a build that rolls on was passed."""
+    not_valid = "the recording's radar message at the step the truck came to rest is not valid: the gap it stopped at is not known (stop_gap_m names it)"
+    t, clean = lead_stop(decel=1.8, speed=15.0, gap=3.05)
+    for kind in ("red_light", "stopped_lead"):
+      with self.subTest(kind=kind):
+        sc = scenario(kind, t, recorded_commit="a" * 40)
+        rest = int(metrics.Scene(Signals(clean), sc).rest or 0)
+        self.assertTrue(13.1 < rest / HZ < 13.25)
+
+        def marked(at, said=None, valid=0.0, base=clean):
+          out = copy(base)
+          for prefix in ("log", "out"):
+            if said is not None:
+              out[f"{prefix}/radarState/lead0.dRel"][at + 1] = said  # (one sample of pre-roll)
+            out[f"{prefix}/radarState/msgValid"][at + 1] = valid
+          return out
+        # controls: the recording as it is passes against itself, and its gap is the radar's at rest
+        self.assertEqual(set(in_every_mode(sc, clean, clean).values()), {"PASS"})
+        gap = float(metrics.Scene(Signals(clean), sc).gap or 0.0)
+        self.assertEqual(round(gap, 1), 3.1)  # (the last of its speed is still to go)
+        found = in_every_mode(sc, clean, self.rolling(clean))
+        # the message at rest not valid: no gap is taken from it, in any mode, whatever the builds do
+        bad = marked(rest, said=4.05)
+        scene = metrics.Scene(Signals(bad), sc)
+        self.assertEqual((scene.gap, scene.problems), (None, [not_valid]))
+        for cand in (bad, self.rolling(bad)):
+          self.assertEqual(set(in_every_mode(sc, bad, cand).values()), {"INVALID"})
+        # and not valid with the right range in it is as little a measurement
+        self.assertEqual(metrics.Scene(Signals(marked(rest)), sc).problems, [not_valid])
+        # the gap the manifest names stands in for it, and the build is judged as with the radar's own
+        named = {**sc, "stop_gap_m": gap}
+        self.assertEqual(metrics.Scene(Signals(bad), named).problems, [])
+        self.assertEqual(in_every_mode(named, bad, self.rolling(bad)), found)
+        # a message that is not valid away from the rest takes nothing from the gap at rest
+        elsewhere = marked(rest - 40, said=9.0)
+        self.assertEqual(round(float(metrics.Scene(Signals(elsewhere), sc).gap or 0.0), 6), round(gap, 6))
+        self.assertEqual(in_every_mode(sc, elsewhere, self.rolling(elsewhere)), found)
+        # and a valid message that says 4.05 is the radar's measurement, as before
+        self.assertEqual(round(float(metrics.Scene(Signals(marked(rest, said=4.05, valid=1.0)), sc).gap or 0.0), 2), 4.05)
+    # behind a vehicle the breach is found with the radar valid and was hidden without it
+    sc = scenario("stopped_lead", t, recorded_commit="a" * 40)
+    self.assertEqual(set(in_every_mode(sc, clean, self.rolling(clean)).values()), {"FAIL"})
+
+  def test_a_vehicle_is_ahead_where_a_valid_message_says_so(self):
+    t, arrays = lead_stop()
+    grid = metrics.make_grid(float(t[1]), float(t[-1]))
+    self.assertTrue(metrics.lead_seen(Signals(arrays), grid, "log").all())
+    for prefix in ("log", "out"):
+      off = copy(arrays)
+      off[f"{prefix}/radarState/msgValid"][500:520] = 0.0
+      seen = metrics.lead_seen(Signals(off), grid, prefix)
+      self.assertEqual((int((~seen).sum()), bool(seen[:490].all()), bool(seen[530:].all())), (20, True, True))
+    # the range of a vehicle is compared where both builds have one in a valid message, and a build whose
+    # message is not valid there is not agreed with
+    off = copy(arrays)
+    off["out/radarState/msgValid"][500:520] = 0.0
+    sc = scenario("stopped_lead", t, recorded_commit="a" * 40)
+    self.assertGreater(metric(evaluate(sc, arrays, off), "lead_mismatch_share")["delta"], 0.0)
+    self.assertEqual(metric(evaluate(sc, arrays, arrays), "lead_mismatch_share")["delta"], 0.0)
+
+  def pressed_between_steps(self, speed=0.31, pressed=1.0, before_ns=9_000_000, hold=True):
+    """A stop in which the car reports the brake at `speed` between two steps, before the step it is at rest at."""
+    t, arrays = stop()
+    sc = scenario("red_light", t, recorded_commit="a" * 40)
+    scene = metrics.Scene(Signals(arrays), sc)
+    rest = int(scene.rest or 0)
+    out, i = copy(arrays), rest + 1  # (one sample of pre-roll)
+    for key in [k for k in out if k.startswith("log/carState/")]:
+      out[key] = np.insert(out[key], i, out[key][i - 1])
+    out["log/carState/t"][i] = (int(metrics.ns(scene.grid[rest])) - before_ns) / 1e9
+    out["log/carState/vEgo"][i] = speed
+    out["log/carState/brakePressed"][i] = pressed
+    out["log/carState/vEgo"][i + 1] = 0.29
+    if hold:
+      out["log/carState/brakePressed"][i + 1:] = 1.0
+    return sc, out, rest
+
+  def test_a_press_between_two_steps_while_the_truck_moves_is_the_driver(self):
+    """The car says the brake is pressed at 0.31 m/s nine milliseconds before a step, and 0.29 m/s at the step. No
+    step holds a pressed brake on a moving truck, and the driver stopping it went unseen."""
+    sc, arrays, rest = self.pressed_between_steps()
+    self.assertEqual((rest, round(float(arrays["log/carState/t"][rest + 1]), 3)), (1486, 14.851))
+    scene = metrics.Scene(Signals(arrays), sc)
+    self.assertEqual((scene.rest, scene.takeover, scene.problems), (rest, rest, []))
+    result = evaluate(sc, arrays, arrays)
+    self.assertEqual(result["recorded"]["driver_braked"], 1.0)
+    without = evaluate(sc, *[stop()[1]] * 2)
+    self.assertEqual(without["recorded"]["driver_braked"], 0.0)
+    cases = {
+      "a nanosecond after the step before": ({"before_ns": 9_999_999}, True),
+      "a nanosecond before the step": ({"before_ns": 1}, True),
+      "at the speed the truck is at rest below": ({"speed": 0.3}, True),
+      "just below it": ({"speed": 0.2999}, False),
+      "the brake not pressed in that sample": ({"pressed": 0.0, "hold": False}, False),
+      "pressed only in that sample": ({"hold": False}, True),
+    }
+    for name, (how, takes_over) in cases.items():
+      with self.subTest(case=name):
+        sc, arrays, rest = self.pressed_between_steps(**how)
+        scene = metrics.Scene(Signals(arrays), sc)
+        self.assertEqual((scene.rest, scene.takeover), (rest, rest if takes_over else None))
+        self.assertEqual(evaluate(sc, arrays, arrays)["recorded"]["driver_braked"], float(takes_over))
+    # the same in every mode: what the recording shows of the driver does not depend on how a build is judged
+    sc, arrays, rest = self.pressed_between_steps()
+    self.assertEqual(len(set(in_every_mode(sc, arrays, arrays).values())), 1)
+
+  def test_samples_outside_the_window_are_no_press_in_it(self):
+    _, arrays = stop()
+    grid = metrics.make_grid(5.0, 10.0)
+    self.assertFalse(metrics.moving_brake(Signals(arrays), grid).any())
+    for at, step in ((4.999, None), (5.0, None), (5.000000001, 1), (7.123, 213), (10.0, 500), (10.000000001, None)):
+      out = copy(arrays)
+      i = int(np.searchsorted(out["log/carState/t"], at))
+      for key in [k for k in out if k.startswith("log/carState/")]:
+        out[key] = np.insert(out[key], i, out[key][i - 1])
+      out["log/carState/t"][i], out["log/carState/brakePressed"][i] = at, 1.0
+      self.assertEqual(np.flatnonzero(metrics.moving_brake(Signals(out), grid)).tolist(), [] if step is None else [step])
+    self.assertFalse(metrics.moving_brake(Signals({}), grid).any())
+
+  def test_a_window_lies_inside_what_was_recorded(self):
+    """A recording that ends 200 ms before a window of a green light does: every series is within its slack of
+    the end, the last values are held, and the window was judged."""
+    sc = {"id": "one", "kind": "green_light", "window": [0, 5]}
+    covers = lambda first, last: run.recording_covers({"recorded_ns": [first, last]}, sc)  # noqa: E731
+    self.assertEqual(covers(0, 5_000_000_000), [])
+    self.assertEqual(covers(-1, 5_000_000_001), [])
+    self.assertEqual(covers(0, 4_800_000_000), ["the recording ends 0.200 s before the window does: nothing of the window after that was recorded"])
+    self.assertEqual(len(covers(0, 4_999_999_999)), 1)
+    self.assertEqual(covers(1, 5_000_000_000), ["the recording begins 0.000 s after the window does"])
+    self.assertEqual(len(covers(200_000_000, 4_800_000_000)), 2)
+    for said in ({}, {"recorded_ns": None}, {"recorded_ns": [0]}, {"recorded_ns": [0.0, 5e9]}, {"recorded_ns": [True, 6_000_000_000]},
+                 {"recorded_ns": [6_000_000_000, 0]}, {"recorded_ns": "0-5"}, {"recorded_ns": [0, 1, 2]}):
+      with self.subTest(said=said):
+        self.assertEqual(run.recording_covers(said, sc), [run.NO_EXTENT])
+        self.assertIsNone(run.recorded_extent(said))
+    # a window given in seconds is its nanoseconds
+    self.assertEqual(run.recording_covers({"recorded_ns": [1_001_000_000, 2_001_000_000]}, {"window": [1.001, 2.001]}), [])
+    # and it is not judged, in any mode, with builds that are the same
+    t, arrays = drive()
+    green = scenario("green_light", t, recorded_commit="a" * 40)
+    self.assertEqual(set(in_every_mode(green, arrays, arrays).values()), {"PASS"})
+    for role in ("baseline", "candidate"):
+      short = {role: run.recording_covers({"recorded_ns": [0, int(round((float(green["window"][1]) - 0.2) * 1e9))]}, green)}
+      self.assertEqual(set(in_every_mode(green, arrays, arrays, uncovered=short).values()), {"INVALID"})
+      said = evaluate(green, arrays, arrays, uncovered=short)["invalid"]
+      self.assertEqual(said, [f"{role}: the window is not all recorded: the recording ends 0.200 s before the window does: nothing of the window "
+                              + "after that was recorded"])
+    whole = {"baseline": run.recording_covers({"recorded_ns": [0, 10**12]}, green), "candidate": []}
+    self.assertEqual(set(in_every_mode(green, arrays, arrays, uncovered=whole).values()), {"PASS"})
+
+
+class TestARunHoldsTheWindowAgainstTheRecording(RunnerCase):
+  """Through the runner, with a worker that says what its recording holds: a result that does not cover its
+  window is not judged, fresh or kept."""
+  TREES = ()
+
+  def setUp(self):
+    super().setUp()
+    for name in ("same", "same2"):  # builds whose results can be kept: checkouts, with nothing uncommitted
+      make_checkout(self.root / name, **{".gitignore": "__pycache__/\n"})
+      self.make_tree(self.root / name)
+      git(self.root / name, "add", "-A")
+      git(self.root / name, "commit", "-q", "-m", "environment")
+
+  def test_a_recording_that_ends_before_the_window_is_not_judged(self):
+    for extra in ((), ("--strict",)):
+      shutil.rmtree(self.root / "out", ignore_errors=True)
+      code, data = self.gate("same2", *extra, ids=("one",))
+      self.assertEqual((code, data["results"][0]["verdict"]), (0, "PASS"))
+      shutil.rmtree(self.root / "out", ignore_errors=True)
+      code, data = self.gate("same2", *extra, ids=("one",), fake="to-the-end:*")
+      self.assertEqual((code, data["results"][0]["verdict"]), (0, "PASS"))
+      for mode, why in (("short", "the recording ends 0.200 s before the window does"), ("one-ns-short", "the recording ends 0.000 s before the window does"),
+                        ("late", "the recording begins 0.000 s after the window does"), ("no-extent", run.NO_EXTENT)):
+        for tree in ("*", "same2"):  # both builds' replays, or one of them
+          with self.subTest(extra=extra, mode=mode, tree=tree):
+            shutil.rmtree(self.root / "out", ignore_errors=True)
+            code, data = self.gate("same2", *extra, ids=("one",), fake=f"{mode}:{tree}")
+            result = data["results"][0]
+            self.assertEqual((code, result["verdict"]), (2, "INVALID"))
+            self.assertTrue(any(why in said for said in result["invalid"]), result["invalid"])
+
+  def test_a_kept_result_is_held_to_it_too(self):
+    # kept as short: taken again, and still not judged
+    code, data = self.gate("same2", "--reuse", ids=("one",), fake="short:*")
+    self.assertEqual((code, data["results"][0]["verdict"], data["run"]["reused"]), (2, "INVALID", 0))
+    code, data = self.gate("same2", "--reuse", ids=("one",), fake="short:*")
+    self.assertEqual((code, data["results"][0]["verdict"], data["run"]["reused"]), (2, "INVALID", 2))
+    # a kept result that does not say what its recording holds (an earlier gate's, or one changed by hand) is
+    # replayed again and never taken as covering its window
+    shutil.rmtree(self.root / "out", ignore_errors=True)
+    code, data = self.gate("same2", "--reuse", ids=("one",))
+    self.assertEqual((code, data["results"][0]["verdict"], data["run"]["reused"]), (0, "PASS", 0))
+    started = len(self.started())
+    for shape in (None, "all of it", [0, 1.5], [10**10, 0]):
+      for path in sorted((self.root / "out" / "work").rglob("meta.json")):
+        meta = json.loads(path.read_text())
+        meta.pop("recorded_ns", None)
+        path.write_text(json.dumps(meta if shape is None else {**meta, "recorded_ns": shape}))
+      code, data = self.gate("same2", "--reuse", ids=("one",))
+      self.assertEqual((code, data["results"][0]["verdict"], data["run"]["reused"]), (0, "PASS", 0))
+      started += 2
+      self.assertEqual(len(self.started()), started)
+    code, data = self.gate("same2", "--reuse", ids=("one",))
+    self.assertEqual((data["results"][0]["verdict"], data["run"]["reused"], len(self.started())), ("PASS", 2, started))
+
+
+class TestASourceInItsOwnOrder(unittest.TestCase):
+  """A recording holds its sources interleaved and is merged by time. One source's own messages are in the order
+  it sent them: where they are not, sorting them would make a series nobody published."""
+
+  @staticmethod
+  def loaded(*segments, window=(None, None)):
+    from openpilot.tools.lib.logreader import LogReader
+    held = {f"segment-{n}": list(msgs) for n, msgs in enumerate(segments)}
+    extent: list = []
+    with mock.patch.object(worker, "read_segment", lambda segment: (segment.encode(), "digest")), \
+         mock.patch.object(LogReader, "from_bytes", staticmethod(lambda data: held[data.decode()]), create=True):
+      msgs, _ = worker.load_messages(list(held), *window, None, extent)
+    return [(m.which(), m.logMonoTime) for m in msgs], extent
+
+  @staticmethod
+  def m(which, t):
+    return types.SimpleNamespace(logMonoTime=t, which=lambda: which)
+
+  def test_sources_interleave_and_each_keeps_its_order(self):
+    m = self.m
+    # as recordings are: a message of one source after a later one of another, across segments too
+    msgs, extent = self.loaded([m("carState", 30), m("can", 10), m("carState", 40), m("can", 20)], [m("can", 35), m("carState", 50), m("modelV2", 5)])
+    self.assertEqual(msgs, [("modelV2", 5), ("can", 10), ("can", 20), ("carState", 30), ("can", 35), ("carState", 40), ("carState", 50)])
+    self.assertEqual(extent, [5, 50])
+    # two messages of one source at one time are in the order they were read
+    self.assertEqual(self.loaded([m("can", 10), m("can", 10), m("can", 11)])[0], [("can", 10), ("can", 10), ("can", 11)])
+    # what the recording holds is said of all of it, whatever part the replay takes
+    msgs, extent = self.loaded([m("can", t) for t in range(0, 3_000_000_001, 500_000_000)], window=(1.0, 2.0))
+    self.assertEqual(([t for _, t in msgs], extent), ([1_000_000_000, 1_500_000_000, 2_000_000_000], [0, 3_000_000_000]))
+
+  def test_a_source_that_goes_back_in_time_is_refused(self):
+    m = self.m
+    cases = {
+      "within a segment": ([m("carState", 30), m("carState", 20), m("can", 25)],),
+      "by a nanosecond": ([m("can", 10), m("carState", 30), m("carState", 29)],),
+      "across segments": ([m("carState", 30), m("can", 10)], [m("carState", 29)]),
+      "after it caught up again": ([m("carState", 30), m("carState", 40), m("carState", 35), m("carState", 50)],),
+      "segments given in the wrong order": ([m("carState", 100), m("carState", 110)], [m("carState", 10), m("carState", 20)]),
+    }
+    for name, segments in cases.items():
+      with self.subTest(case=name), self.assertRaises(RuntimeError) as refused:
+        self.loaded(*segments)
+      self.assertEqual(str(refused.exception), worker.OUT_OF_ORDER.format(which="carState", count=2 if "wrong order" in name else 1))
+    with self.assertRaises(RuntimeError) as refused:  # also outside the range replayed: the recording is not what the car said
+      self.loaded([m("can", 0), m("carState", 30), m("carState", 20), m("can", 3_000_000_000)], window=(1.0, 2.0))
+    self.assertIn("carState", str(refused.exception))
+
+  def test_what_is_extracted_is_in_the_order_it_was_published(self):
+    """Through the worker's own extraction, of a recording and of a replay's outputs."""
+    wire = worker.WireDecoder(None, None)
+
+    def state(t_ms, speed):
+      return message("carState", t_ms, vEgo=speed)
+    for prefix in ("log", "out"):
+      arrays = worker.extract([state(10, 1.0), state(20, 2.0), state(20, 3.0), state(30, 4.0)], prefix, wire)
+      self.assertEqual(arrays[f"{prefix}/carState/t"].tolist(), [0.01, 0.02, 0.02, 0.03])
+      self.assertEqual(arrays[f"{prefix}/carState/vEgo"].tolist(), [1.0, 2.0, 3.0, 4.0])
+      # two sources interleaved are two series, each in its order
+      both = worker.extract([state(30, 1.0), message("carControl", 10), state(40, 2.0), message("carControl", 20)], prefix, wire)
+      self.assertEqual((both[f"{prefix}/carState/t"].tolist(), both[f"{prefix}/carControl/t"].tolist()), ([0.03, 0.04], [0.01, 0.02]))
+      with self.assertRaises(RuntimeError) as refused:
+        worker.extract([state(10, 1.0), state(30, 3.0), state(20, 2.0)], prefix, wire)
+      self.assertEqual(str(refused.exception), f"{prefix}/carState goes back in time: its own messages are not in the order of their times")
+    series = worker.Series("out/wire")
+    for t, value in ((2.0, 1.0), (1.0, 2.0)):
+      series.add("accel", t, [value])
+    with self.assertRaisesRegex(RuntimeError, "out/wire/accel goes back in time"):
+      series.arrays({"accel": ["cmd"]})

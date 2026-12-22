@@ -112,6 +112,31 @@ class Signals:
     return out
 
 
+def lead_seen(sig: Signals, grid: np.ndarray, prefix: str) -> np.ndarray:
+  """The steps at which the radar says a vehicle is ahead, in a message that is valid. What a message that is
+  not valid says of a vehicle, or of how far it is, is not a measurement: a gap, a clearance or a contact is
+  never taken from it, and it is not a step without a vehicle either (see Scene, the gap at rest)."""
+  return truthy(sig.on(grid, prefix, "radarState", "lead0.status")) & truthy(sig.on(grid, prefix, "radarState", "msgValid"))
+
+
+def moving_brake(sig: Signals, grid: np.ndarray) -> np.ndarray:
+  """The steps in which the driver braked while the recorded truck moved, by the car's own samples and not by
+  the last of them a step holds: a sample between two steps with the brake pressed at a speed the truck is not
+  at rest at is the driver braking a moving truck, whatever the step after it holds. Each such sample counts
+  for the first step at or after it, which is the first that knows of it."""
+  t, pressed = sig.raw("log", "carState", "brakePressed")
+  _, speed = sig.raw("log", "carState", "vEgo")
+  out = np.zeros(len(grid), dtype=bool)
+  if len(t) == 0 or len(grid) == 0 or not len(t) == len(pressed) == len(speed):
+    return out
+  steps, sent = ns(grid), ns(t)
+  # (a sample at or before the first step is what that step holds, and is there by the steps themselves; one
+  # after the last step is after the window)
+  hit = truthy(pressed) & (speed >= REST_SPEED) & (sent > steps[0]) & (sent <= steps[-1])
+  out[np.searchsorted(steps, sent[hit], side="left")] = True
+  return out
+
+
 def make_grid(t0: float, t1: float) -> np.ndarray:
   """The steps of the comparison: from the window's start, every DT, none after its end. A window that is
   not a whole number of steps long ends up to one step after the last of them; nothing is read from after it."""
@@ -280,7 +305,8 @@ class Scene:
       resume = max(int(round(RESUME_S * GRID_HZ)), 1)
       # (down to the speed the truck is at rest below: a press in its last metre is the driver stopping it, and
       # a press while it stands is not)
-      for start, stop in runs(self.brake & (self.v >= REST_SPEED)):
+      # (by every sample of the car and not only the one a step holds: moving_brake)
+      for start, stop in runs((self.brake & (self.v >= REST_SPEED)) | moving_brake(sig, grid)):
         if self.rest is not None and start > self.rest:
           break
         resumed = any(b - a >= resume for a, b in runs(self.logged_on[min(stop, last):last]))
@@ -308,14 +334,19 @@ class Scene:
     gap = scenario.get("stop_gap_m")
     if gap is None and self.rest is not None:
       room = sig.on(grid, "log", "radarState", "lead0.dRel")
-      seen = truthy(sig.on(grid, "log", "radarState", "lead0.status")) & np.isfinite(room)
+      seen = lead_seen(sig, grid, "log") & np.isfinite(room)
+      said = truthy(sig.on(grid, "log", "radarState", "lead0.status")) & np.isfinite(room)
       gap = float(room[self.rest]) if seen[self.rest] else None
       # The radar showing nothing at the one step the truck came to rest at does not say that nothing was
       # ahead: a vehicle it shows shortly before or after that step was there in between. What the gap was at
       # rest is then not known. None is made up for it, and the stop is not judged as one with open road
       # ahead either, which would leave contact and clearance unmeasured: it is a problem of the scenario.
       near = slice(max(self.rest - int(round(LEAD_LOST_S * GRID_HZ)), 0), self.rest + int(round(LEAD_LOST_S * GRID_HZ)) + 1)
-      if gap is None and seen[near].any():
+      if gap is None and said[self.rest]:
+        # (and a vehicle it shows at that step in a message that is not valid is not a gap that was measured)
+        self.problems.append("the recording's radar message at the step the truck came to rest is not valid: the gap it stopped at is not "
+                             + "known (stop_gap_m names it)")
+      elif gap is None and seen[near].any():
         self.problems.append(f"the recording's radar shows no vehicle ahead at the step the truck came to rest and one within {LEAD_LOST_S:.0f} s "
                              + "of it: the gap it stopped at is not known (stop_gap_m names it)")
     self.gap = gap
@@ -922,7 +953,7 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float) -> dict[str, floa
     closing = scene.v.copy()
     to_vehicle = scene.gap is not None
   elif scene.scenario.get("kind") == "stopped_lead":
-    lead = truthy(sig.on(grid, "log", "radarState", "lead0.status"))
+    lead = lead_seen(sig, grid, "log")
     lead_room = sig.on(grid, "log", "radarState", "lead0.dRel")
     lead_closing = -sig.on(grid, "log", "radarState", "lead0.vRel")
     use = lead & np.isfinite(lead_room) & np.isfinite(lead_closing)
@@ -994,7 +1025,7 @@ def lead_metrics(sig: Signals, scene: Scene) -> dict[str, float]:
   if not sig.has("out", "radarState"):
     return {}
   span = slice(0, scene.eval_end + 1)
-  present = truthy(sig.on(grid, "out", "radarState", "lead0.status"))[span]
+  present = lead_seen(sig, grid, "out")[span]
   d_rel = sig.on(grid, "out", "radarState", "lead0.dRel")[span]
   out = {"lead_present_share": float(present.mean()) if len(present) else NAN}
   first = np.flatnonzero(present)
@@ -1113,7 +1144,7 @@ def paired(base: Signals, cand: Signals, scenario: Mapping, prefixes: tuple[str,
     part(f"long_active{label}_mismatch_share", b_long != c_long, (b_long | c_long | scene.logged_on) & span)
     spread(f"plan_accel{label}_diff", c_plan - b_plan, span, present=False)
 
-  b_lead, c_lead = (truthy(x) for x in both("radarState", "lead0.status"))
+  b_lead, c_lead = lead_seen(base, grid, pb), lead_seen(cand, grid, pc)
   part("lead_mismatch_share", b_lead != c_lead, np.ones(len(grid), dtype=bool))
   b_range, c_range = both("radarState", "lead0.dRel")
   spread("lead_range_diff", c_range - b_range, b_lead & c_lead, ("p95abs",))

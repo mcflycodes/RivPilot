@@ -407,12 +407,13 @@ def recorded_out_of_bounds(scenario: Mapping, manifest: Mapping, sig: Signals, c
 def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals, declared: list[Mapping],
              commits: Mapping[str, str | None] | None = None, strict: bool = False,
              untrusted: Mapping[str, str] | None = None, release: bool = False,
-             unsettled: Mapping[str, list] | None = None) -> dict:
+             unsettled: Mapping[str, list] | None = None, uncovered: Mapping[str, list] | None = None) -> dict:
   """Everything the report says about one scenario.
 
   untrusted: per role, why that build's tree is not simply its commit (empty when it is). release: the verdict
   is for a release, so a scenario whose replay cannot be shown to reproduce its recording is not judged.
-  unsettled: per role, what the replay itself reports about not having started in the recorded state."""
+  unsettled: per role, what the replay itself reports about not having started in the recorded state.
+  uncovered: per role, why the recording the replay was given is not known to hold the whole window."""
   commits = commits or {}
   untrusted = untrusted or {}
   check_declarations(declared)
@@ -501,6 +502,8 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
 
   for role, reasons in (unsettled or {}).items():
     invalid += [f"{role}: the replay did not start in the recorded state: {why}" for why in reasons]
+  for role, reasons in (uncovered or {}).items():
+    invalid += [f"{role}: the window is not all recorded: {why}" for why in reasons]
   established, why_not = recording_provenance(scenario, commits, untrusted, release)
   if release and not established:
     invalid.append(f"for a release the replay has to be shown to reproduce the recording, and it cannot be: {why_not}")

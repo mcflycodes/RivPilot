@@ -281,6 +281,11 @@ written the same way, with a value that is not a number as `null`.
 
 ## What is replayed
 
+A recording holds its sources interleaved, each message where the logger got it, and the worker merges them by
+time. Before it does, each source's own messages have to be in the order of their times: a recording in which
+one source goes back in time is refused (the scenario is NOT RUN), and so is a replay whose outputs do. Sorting
+them would make a series that nobody published.
+
 For every scenario and each build the gate runs, on the recorded inputs:
 
 1. the car port (`card`, with the car's own `CarController`), `radard`, `plannerd` and `controlsd` together,
@@ -458,6 +463,11 @@ scenario `INVALID`. Nothing is assumed about a start nobody reported.
 
 ## What is measured
 
+A vehicle ahead is one the radar shows in a message that is valid. A range in a message that is not valid is
+not a measurement: no gap, clearance or contact is taken from it, and where it is the message at the step the
+truck came to rest, the gap it stopped at is not known and the scenario is `INVALID` unless the manifest names
+the gap (`stop_gap_m`).
+
 Times are whole nanoseconds, as a recording has them, and are counted as such by the worker that cuts the
 window out of the recording and by the comparison alike: a sample exactly at the edge of a window, or at the
 step between the approach and what follows it, is on the side its nanosecond is on, however the time was
@@ -543,7 +553,7 @@ controller's messages:
   are one braking. The onset is the start of the braking that holds into the stop. A short braking the build
   lets go of long before the stop is not the onset, and the time after it is judged like any other time
   without braking.
-- **Takeover** is the driver braking for the stop, at any speed down to the one the truck is at rest below: a press in the last metre is the driver stopping the truck, and a press while it stands is not. A press is a takeover unless it is a blip: at most one
+- **Takeover** is the driver braking for the stop, at any speed down to the one the truck is at rest below: a press in the last metre is the driver stopping the truck, and a press while it stands is not. The press is looked for in every sample of the car's state and not only in the one a step holds: a sample between two steps with the brake pressed while the truck moves counts for the step after it. A press is a takeover unless it is a blip: at most one
   second long, with the recorded system's request in force again afterwards for at least half a second before
   the vehicle comes to rest (the step it comes to rest at is not part of the half second). After a blip the approach is judged through to the stop. A longer press is the
   driver's braking even when the system comes back for the last metres. A `takeover_t` at a moment the recorded
@@ -845,7 +855,12 @@ is private to the user, sits in the run's own directory and is removed when the 
   acceleration frames from the system, so a stop scenario on it cannot be judged and is `INVALID`. Such a
   recording can still be a `control` or steering scenario.
 - **The rest of a truncated recording is not guessed.** A window that runs past the end of its recording is
-  `INVALID`. Fix the window in the manifest.
+  `INVALID`, by however little: each worker says what the recording it was given holds, from its first message
+  to its last, and the runner holds the window against that, to the nanosecond, for a fresh result and a kept
+  one alike. A series may still end up to 0.25 s before a window does, which is about how often a source
+  speaks; it is not a licence to judge a window the recording does not reach on values held from before it
+  ended. A kept result that does not say what its recording holds is replayed again. Fix the window in the
+  manifest.
 - **Build outputs are not part of a build's identity.** See [Reuse](#reuse).
 - **A replay does not always reproduce its recording.** Where it does not, the scenario is `INVALID` and says
   which comparison is off. Causes found in separate diagnostics and not fixed here: speed history from the
