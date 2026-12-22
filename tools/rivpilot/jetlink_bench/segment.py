@@ -27,7 +27,7 @@ from typing import Any
 
 import numpy as np
 
-from tools.rivpilot.jetlink_bench.pack import PackWriter, continuity
+from tools.rivpilot.jetlink_bench.pack import PLAN_HORIZON_S, PackWriter, continuity, off_the_plan
 
 ROOT = Path(__file__).resolve().parents[3]
 MODEL_W, MODEL_H = 512, 256
@@ -35,7 +35,7 @@ DESIRE_LEN = 8
 DT_MDL = 0.05
 LONG_SMOOTH_SECONDS = 0.3
 T_IDXS = np.array([10.0 * (i / 32) ** 2 for i in range(33)])
-PLAN_HORIZON_S = float(T_IDXS[-1])
+assert PLAN_HORIZON_S == float(T_IDXS[-1])
 WANTED = ('modelV2', 'extrinsicsCalibration', 'narrowRoadEncodeIdx', 'wideRoadEncodeIdx', 'carState', 'narrowRoadCameraState',
           'deviceState', 'driverMonitoringState', 'lateralDelay', 'carParams')
 
@@ -98,16 +98,6 @@ def lateral_timing(brand: str, v_ego: float, delay: float) -> float:
   """The lateral lookahead this tree's modeld uses (drive_helpers.lateral_timing): Rivian adds a low-speed filter time."""
   tau = float(np.interp(v_ego, [2.0, 8.0], [0.4, 0.0])) if brand == 'rivian' else 0.0
   return delay + tau
-
-
-def off_the_plan(value: float | None) -> bool:
-  """Is this not a time a plan can be read at, as the float32 a pack stores? 1e-50 is above zero as given and zero
-  once stored; a time past the plan's end would be read as its last instant."""
-  if value is None:
-    return False
-  with np.errstate(over='ignore'):
-    stored = np.float32(value)
-  return not bool(np.isfinite(stored) and 0 < stored <= np.float32(PLAN_HORIZON_S))
 
 
 def accel_from_plan(velocity: np.ndarray, acceleration: np.ndarray, action_t: float) -> float:

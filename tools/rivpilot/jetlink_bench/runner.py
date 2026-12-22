@@ -172,20 +172,25 @@ def run(backend: Backend, source, thresholds: timing.Thresholds, n: int | None =
     # own origin is in the low bits of a difference of floats: a reply of exactly 46 ms, or one that ends exactly
     # on a slot, would otherwise fall either side of its threshold by where the clock happened to start.
     return round((clock() - start) * 1e6)
-  period_us = round(period * 1e6)
   for index in range(n):
     frame_id, warped, packed = source.get(index)
-    slot_us = index * period_us
+    slot_us, next_us = thresholds.slot_us(index), thresholds.slot_us(index + 1)
     slot = slot_us / 1e6
-    if period:
-      now_us = elapsed_us()
-      if now_us < slot_us:
-        sleep((slot_us - now_us) / 1e6)
-      elif now_us >= slot_us + period_us:
-        frames.append(timing.Frame(index, frame_id, timing.SKIPPED, slot, note='the loop was still waiting when the slot passed'))
-        continue
+    # the frame is hashed before the clock is asked whether its slot still stands, not between that and the send:
+    # the reading that decides is the time the frame is recorded as sent at, and nothing is done in between
     digest = _digest(warped, packed)
-    sent_us = elapsed_us()
+    now_us = elapsed_us()
+    if period:
+      waited = now_us < slot_us
+      if waited:
+        sleep((slot_us - now_us) / 1e6)
+        # a sleep can overrun, by a little or by whole slots: where the clock stands now decides, not where it was asked to stop
+        now_us = elapsed_us()
+      if now_us >= next_us:
+        note = 'the sleep to this slot ran past the whole of it' if waited else 'the loop was still waiting when the slot passed'
+        frames.append(timing.Frame(index, frame_id, timing.SKIPPED, slot, note=note))
+        continue
+    sent_us = now_us
     try:
       reply = backend.infer(frame_id, warped, packed, reset=reset_due, hold_s=hold_s)
     except BackendError as e:

@@ -32,28 +32,36 @@ def model(key: str, pins: dict | None = None) -> dict:
   return models[key]
 
 
-IDENTITY_FACTS = ('checkpoint', 'output_nelem', 'layout')   # what a pin says of a model beside its files' hashes
+IDENTITY_FACTS = ('checkpoint', 'output_nelem', 'layout', 'nbytes')   # what a pin says of a model beside its files' hashes
+
+
+def pinned_facts(entry: dict) -> dict:
+  """What a pin says of a model beside its hashes, by fact. The size is that of the one file a single-graph model
+  is; a split model's two sizes are no one fact of a backend, and are held where its files are hashed."""
+  facts = {fact: entry[fact] for fact in IDENTITY_FACTS if fact in entry}
+  files = entry.get('files', {})
+  if set(files) == {'onnx'} and 'nbytes' in files['onnx']:
+    facts['nbytes'] = files['onnx']['nbytes']
+  return facts
 
 
 def identity_problems(key: str, seen: dict, pins: dict | None = None, complete: bool = False) -> list[str]:
   """Is what a backend or a record says of a model what the pin says of the model it is named as?
 
-  A hash says which file was asked for. The checkpoint, the width of the output and the kind of graph say which
-  model answered: a server can report a pinned hash and describe another model. Each fact the pin has is held to
+  A hash says which file was asked for. The checkpoint, the width of the output, the kind of graph and the size of
+  the file say which model answered: a server can report a pinned hash and describe another model. Each fact the pin has is held to
   what was seen; a model that is not pinned has nothing to be held to. With `complete`, a fact the pin has and the
   record lacks is a problem too: a saved record is not read as agreeing where it is silent."""
   entry = (pins or load())['models'].get(key)
   if entry is None:
     return []
   problems = []
-  for fact in IDENTITY_FACTS:
-    if fact not in entry:
-      continue
+  for fact, pinned in pinned_facts(entry).items():
     if seen.get(fact) is None:
       if complete:
-        problems.append(f"{key} is pinned with {fact} {entry[fact]!r}, and the record of what ran gives none")
-    elif seen[fact] != entry[fact] or isinstance(seen[fact], bool):
-      problems.append(f"{key} is pinned with {fact} {entry[fact]!r}, and what ran has {fact} {seen[fact]!r}: it is not that model")
+        problems.append(f"{key} is pinned with {fact} {pinned!r}, and the record of what ran gives none")
+    elif seen[fact] != pinned or isinstance(seen[fact], bool):
+      problems.append(f"{key} is pinned with {fact} {pinned!r}, and what ran has {fact} {seen[fact]!r}: it is not that model")
   return problems
 
 

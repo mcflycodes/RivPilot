@@ -77,7 +77,16 @@ class Thresholds:
       period = 1.0 / rate
       if not (math.isfinite(period) and period > 0 and math.isfinite(period * max(frames, 1))):
         return f"a rate of {rate} Hz gives no usable frame period ({period} s)"
+      if rate > 1e6:
+        # the loop counts in whole microseconds: slots closer than one would share an instant, and none could be kept
+        return f"a rate of {rate} Hz gives a frame period under a microsecond, finer than the loop's clock"
     return None
+
+  def slot_us(self, index: int) -> int:
+    """When slot `index` of a paced run begins, in whole microseconds from the run's start. Each slot is placed on
+    its own, so a period that is not a whole number of microseconds (30 Hz) does not drift: no slot is more than
+    half a microsecond from where the rate puts it."""
+    return round(index * 1e6 / self.rate_hz) if self.rate_hz > 0 else 0
 
   @property
   def period_s(self) -> float:

@@ -26,6 +26,36 @@ FRAMES, ARRAYS, META = 'frames.u8', 'pack.npz', 'pack.json'
 PACKED_FIELDS = {'desire': (0, 8), 'traffic_convention': (8, 10), 'action_t': (10, 12)}
 
 
+PLAN_HORIZON_S = 10.0   # the last instant of a plan: an action time is a time on the plan, above 0 and no later than this
+
+
+def off_the_plan(value: float | None) -> bool:
+  """Is this not a time a plan can be read at, as the float32 a pack stores? 1e-50 is above zero as given and zero
+  once stored; a time past the plan's end would be read as its last instant."""
+  if value is None:
+    return False
+  with np.errstate(over='ignore'):
+    stored = np.float32(value)
+  return not bool(np.isfinite(stored) and 0 < stored <= np.float32(PLAN_HORIZON_S))
+
+
+def action_time_problems(packed) -> list[str]:
+  """Which of the two action times (lateral, longitudinal) in rows of packed inputs are not times on the plan. The one
+  rule for a pack being written, a pack being opened and a pack being compared with."""
+  start, stop = PACKED_FIELDS['action_t']
+  values = np.atleast_2d(np.asarray(packed))
+  problems = []
+  for name, column in zip(('lateral', 'longitudinal'), range(start, stop), strict=True):
+    times = values[:, column]
+    with np.errstate(invalid='ignore'):
+      bad = ~(np.isfinite(times) & (times > 0) & (times <= np.float32(PLAN_HORIZON_S)))
+    if bad.any():
+      first = int(np.flatnonzero(bad)[0])
+      problems.append(f"the pack's {name} action times are not all on the plan (above 0, at most {PLAN_HORIZON_S:g} s): {int(bad.sum())} of "
+                      + f"{len(times)}, the first {float(times[first]):g} s at row {first}")
+  return problems
+
+
 MAX_GAP_FRAMES = 20   # a second at 20 Hz: a longer hole in a pack is not one stretch of driving
 MAX_CLOCK_MISMATCH_S = 0.5   # ten frames: far more than a late model run, far less than a splice between drives
 
@@ -88,6 +118,9 @@ def packed_problems(frame_id, packed, n: int) -> list[str]:
     problems.append(f"the pack's packed inputs are {values.dtype} {values.shape}, not float32 ({n}, {width})")
   elif not np.isfinite(values).all():
     problems.append("the pack's packed inputs carry a NaN or an inf")
+  else:
+    # a model takes the action times as inputs, and a comparison reads the plan at them: held to the plan before either
+    problems += action_time_problems(values)
   return problems
 
 
@@ -108,6 +141,8 @@ class PackWriter:
     values = np.asarray(packed, np.float32).reshape(-1)
     if not np.isfinite(values).all():
       raise ValueError(f"frame {frame_id}: the packed inputs carry a NaN or an inf")
+    if values.shape == (max(stop for _start, stop in PACKED_FIELDS.values()),) and action_time_problems(values):
+      raise ValueError(f"frame {frame_id}: {action_time_problems(values)[0]}")
     raw = data.tobytes()
     self.frames.write(raw)
     self.digest.update(raw)

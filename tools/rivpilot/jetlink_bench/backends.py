@@ -156,10 +156,10 @@ def layout_from_spec(spec: Any, name: str) -> Layout:
                 output_slices=_resolve_slices(spec.output_slices, int(spec.output_nelem)))
 
 
-def _held_to_pin(name: str | None, checkpoint: Any, output_nelem: int | None, kind: str | None) -> None:
-  """Refuse a model run under a pinned model's name that is not, by its checkpoint, its output's width or its kind
-  of graph, that model. Nothing is held to a name that is not pinned."""
-  problems = pins.identity_problems(name or '', {'checkpoint': checkpoint, 'output_nelem': output_nelem, 'layout': kind})
+def _held_to_pin(name: str | None, checkpoint: Any, output_nelem: int | None, kind: str | None, nbytes: Any = None) -> None:
+  """Refuse a model run under a pinned model's name that is not, by its checkpoint, its output's width, its kind of
+  graph or its file's size, that model. Nothing is held to a name that is not pinned."""
+  problems = pins.identity_problems(name or '', {'checkpoint': checkpoint, 'output_nelem': output_nelem, 'layout': kind, 'nbytes': nbytes})
   if problems:
     raise BackendError('; '.join(problems))
 
@@ -312,7 +312,7 @@ class ReferenceBackend(Backend):
     ort: Any = importlib.import_module('onnxruntime')
     info = {'backend': 'onnxruntime-cpu', 'runtime_version': ort.__version__, 'threads': threads, 'sha256': spec.sha256,
             'nbytes': spec.nbytes, 'checkpoint': spec.checkpoint, 'layout': 'stateful' if spec.stateful else 'queued'}
-    _held_to_pin(name, info['checkpoint'], int(spec.output_nelem), info['layout'])
+    _held_to_pin(name, info['checkpoint'], int(spec.output_nelem), info['layout'], info['nbytes'])
     queues = None if spec.stateful else import_jetlink(jetlink_dir, 'jetlink.queues').PolicyQueues(spec, dtype=np.float32)
     self._setup(spec, _session(onnx_path, threads), queues, layout_from_spec(spec, name or Path(onnx_path).stem), info)
 
@@ -494,7 +494,7 @@ class LinkBackend(Backend):
     kind = None if getattr(spec, 'stateful', None) is None else 'stateful' if spec.stateful else 'queued'
     try:
       # the hash is the one asked for; the rest of what the server says of the model has to be that model's too
-      _held_to_pin(name, spec.checkpoint, int(spec.output_nelem), kind)
+      _held_to_pin(name, spec.checkpoint, int(spec.output_nelem), kind, spec.nbytes)
     except BackendError:
       self.client.close()
       raise
@@ -515,8 +515,9 @@ class LinkBackend(Backend):
     if not isinstance(hello, dict):
       return 'the hello reply is not an object'
     backend = hello.get('backend')
-    if backend is not None and (not isinstance(backend, str) or not backend.strip()):
-      return f"the hello names its backend as {backend!r}"
+    if not isinstance(backend, str) or not backend.strip():
+      # the pinned server's hello always names its backend: one that does not has not said what it is
+      return f"the hello names its backend as {backend!r}: a server says what it runs on"
     if backend == 'synthetic':
       # the name the stand-in goes by inside this process, where there is no server: reserved here as in a saved record
       return "the hello names its backend 'synthetic', the name of this tool's stand-in when it runs in this process: no server is that"

@@ -74,6 +74,7 @@ def inputs_for(n: int, sha256: str = 'e' * 64, kind: str = 'pack', source_frames
 REFERENCE = {'backend': 'onnxruntime-cpu', 'layout': 'stateful', 'sha256': 'a' * 64}
 # a server's record as LinkBackend writes it, for a hello that states neither its release nor its protocol
 PINNED_JETLINK = pins.load()['jetlink']
+PACKED = np.array([0] * 10 + [0.4, 0.675], np.float32)   # packed inputs with nothing in them but two action times on the plan
 HANDSHAKE: dict[str, Any] = {'version_stated': False, 'protocol_stated': False, 'pinned_version': PINNED_JETLINK['version'],
                              'pinned_protocol': PINNED_JETLINK['protocol']}
 SERVER_INFO: dict[str, Any] = {'backend': 'coreml', 'transport': 'tcp', 'stand_in': False, 'server_verified': False, 'sha256': 'a' * 64,
@@ -891,7 +892,7 @@ class TestContinuity(Case):
     with tempfile.TemporaryDirectory() as directory:
       writer = PackWriter(Path(directory) / 'pack', SYNTHETIC_LAYOUT.warped_shape)
       for frame_id in (7, 8, 10, 11):
-        writer.add(frame_id, np.zeros(SYNTHETIC_LAYOUT.warped_shape, np.uint8), np.zeros(12, np.float32), {'mono_time': np.int64(frame_id * 50_000_000)})
+        writer.add(frame_id, np.zeros(SYNTHETIC_LAYOUT.warped_shape, np.uint8), PACKED, {'mono_time': np.int64(frame_id * 50_000_000)})
       writer.close()
       described = Pack(Path(directory) / 'pack').describe()
     self.assertEqual((described['continuity']['frames_without_a_model_run'], described['continuity']['clock_checked']), (1, True))
@@ -918,7 +919,8 @@ class TestCompare(Case):
     outputs = np.random.default_rng(4).normal(size=(n, width)).astype(np.float32)
     run = self.run_data(outputs, name=key, model={'onnx': sha256}, output_nelem=width, hidden_range=(width - 7, width),
                         slices={'plan': (0, 990), 'lead_prob': (990, 993), 'hidden_state': (width - 7, width)},
-                        backend={**REFERENCE, 'sha256': sha256, 'checkpoint': entry['checkpoint'], 'layout': entry['layout']})
+                        backend={**REFERENCE, 'sha256': sha256, 'checkpoint': entry['checkpoint'], 'layout': entry['layout'],
+                                 'nbytes': entry['files']['onnx']['nbytes']})
     run.update(changes)
     return run
 

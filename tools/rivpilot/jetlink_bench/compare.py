@@ -17,7 +17,7 @@ import numpy as np
 
 from tools.rivpilot.jetlink_bench import pins, private, runner, timing
 from tools.rivpilot.jetlink_bench.backends import STAND_IN_BACKEND, STAND_IN_CHECKPOINT, SYNTHETIC_SHA256, Layout, LinkBackend
-from tools.rivpilot.jetlink_bench.pack import PACKED_FIELDS, Pack, packed_problems
+from tools.rivpilot.jetlink_bench.pack import PACKED_FIELDS, Pack, action_time_problems, packed_problems
 
 FORMAT = 5
 PLAN_WIDTH, PLAN_STEPS = 15, 33
@@ -113,7 +113,9 @@ def _layout_problems(run: dict) -> list[str]:
   hidden = run.get('hidden_range')
   if hidden is not None and not inside(hidden):
     problems.append(f"the hidden range is {hidden!r}: not a span inside the {nelem} values of an output")
-  return problems
+  # a slice of a name this tool reads from holds at least what is read: a plan slice too narrow for a plan is no plan,
+  # in two runs that agree on it as much as in one
+  return problems + reading_problems({name: span for name, span in slices.items() if isinstance(name, str) and inside(span)})
 
 
 def _server_problems(backend: dict, pinned: dict) -> list[str]:
@@ -186,7 +188,7 @@ def _model_problems(run: dict, pinned: dict | None = None) -> list[str]:
       problems.append(f"the run is of {name}, whose pinned files are {sorted(expected)}: the hashes it carries are not those, all of them")
     # the hashes say which files; the checkpoint, the output's width and the kind of graph say which model answered
     problems += pins.identity_problems(name, {'checkpoint': backend.get('checkpoint'), 'output_nelem': run.get('output_nelem'),
-                                              'layout': backend.get('layout')}, pinned, complete=True)
+                                              'layout': backend.get('layout'), 'nbytes': backend.get('nbytes')}, pinned, complete=True)
   # and the other way round: a pinned model's files are that model, whatever the run calls itself
   for key, entry in models.items():
     if key != name and model == {part: f['sha256'] for part, f in entry['files'].items()}:
@@ -535,14 +537,12 @@ def _pack_problems(pack: Pack) -> list[str]:
     if values.shape != expected or values.dtype.kind != 'f':
       problems.append(f"the pack's logged {name} is {values.dtype} {values.shape}, not floats of shape {expected}")
   packed = np.asarray(pack.packed)
-  start, stop = PACKED_FIELDS['action_t']
+  _start, stop = PACKED_FIELDS['action_t']
   if packed.ndim != 2 or packed.shape[0] != n or packed.shape[1] < stop:
     problems.append(f"the pack's packed inputs are {packed.shape}, not {n} rows of at least {stop}")
   else:
-    times = packed[:, start:stop].astype(np.float64)
     # an action time is where on the plan the request is read: it has to be a time the plan covers
-    if not (np.isfinite(times).all() and (times > 0).all() and (times <= T_IDXS[-1]).all()):
-      problems.append(f"the pack's action times are not all finite, positive and within the plan's {T_IDXS[-1]:g} s")
+    problems += action_time_problems(packed)
   return problems
 
 
@@ -584,7 +584,8 @@ def versus_logged(run: dict, pack: Pack, warmup: int = 100) -> dict:
   absent_fields = [name for name in LOGGED_NEEDED if name not in pack.logged]
   if not isinstance(run.get('slices'), dict) or run['slices'].get('plan') is None:
     problems.append('the layout names no plan slice')
-  problems += reading_problems(run.get('slices'), run.get('output_nelem'))
+  # the run's own account has been held to this already where it could be; said once
+  problems += [p for p in reading_problems(run.get('slices'), run.get('output_nelem')) if not any(q.endswith(p) for q in problems)]
   lead_slice = run.get('slices', {}).get('lead_prob') if isinstance(run.get('slices'), dict) else None
   if lead_slice is not None and 'lead_prob' in pack.logged:
     # the lead is optional, on both sides; where both have it, it is compared, and so has to be what the model's is

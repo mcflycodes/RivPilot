@@ -21,7 +21,7 @@ from tools.rivpilot.jetlink_bench import backends, cli, compare, pins, runner, s
 from tools.rivpilot.jetlink_bench import pack as pack_module
 from tools.rivpilot.jetlink_bench.backends import SYNTHETIC_LAYOUT, SYNTHETIC_NBYTES, SYNTHETIC_SHA256, Backend, BackendError, SyntheticBackend
 from tools.rivpilot.tests import test_jetlink_bench as base
-from tools.rivpilot.tests.test_jetlink_bench import HANDSHAKE, JETLINK_DIR, REFERENCE, SERVER_INFO, STAND_IN_INFO, THRESHOLDS
+from tools.rivpilot.tests.test_jetlink_bench import HANDSHAKE, JETLINK_DIR, PACKED, REFERENCE, SERVER_INFO, STAND_IN_INFO, THRESHOLDS
 from tools.rivpilot.tests.test_jetlink_bench import Case, FakeClock, inputs_for, paced, strict_json, whole_run_inputs
 
 UNPACED = timing.Thresholds(rate_hz=0.0)
@@ -945,11 +945,12 @@ class TestLayoutsAndPackedInputsAreCheckedBeforeUse(Case):
       self.assert_in(said, ' '.join(compare.parity(run, dict(run))['problems']))
 
   def test_packed_inputs_are_one_finite_float32_row_of_twelve_a_frame(self):
-    good = np.zeros((5, 12), np.float32)
+    good = np.tile(PACKED, (5, 1))
     ids = np.arange(5, dtype=np.int64)
     self.assertEqual(pack_module.packed_problems(ids, good, 5), [])
     for packed, said in ((good.astype(np.float64), 'float64 (5, 12), not float32 (5, 12)'), (good.astype(np.int32), 'int32 (5, 12)'),
-                         (good[:, :11], 'float32 (5, 11)'), (np.zeros((5, 13), np.float32), 'float32 (5, 13)'), (good[:4], 'float32 (4, 12)'),
+                         (good[:, :11], 'float32 (5, 11)'), (np.tile(np.append(PACKED, np.float32(0)), (5, 1)), 'float32 (5, 13)'),
+                         (good[:4], 'float32 (4, 12)'),
                          (good.reshape(-1), 'float32 (60,)')):
       self.assert_in(f"the pack's packed inputs are {said}", ' '.join(pack_module.packed_problems(ids, packed, 5)))
     for bad in (np.nan, np.inf, -np.inf):
@@ -1229,11 +1230,12 @@ class TestAPinnedNameIsHeldToThePinnedModel(Case):
   # (what is seen, the fact it is wrong in or None): the same table for the function, a saved record and a live link
   CASES = (({}, None), ({'checkpoint': 'fairy-tale-v1.1'}, 'checkpoint'), ({'checkpoint': 'not-a-checkpoint'}, 'checkpoint'),
            ({'output_nelem': 64}, 'output_nelem'), ({'output_nelem': 2580}, 'output_nelem'), ({'output_nelem': 18453}, 'output_nelem'),
-           ({'layout': 'queued'}, 'layout'), ({'layout': 'split'}, 'layout'), ({'checkpoint': 'fairy-tale-v1.1', 'output_nelem': 64}, 'checkpoint'))
+           ({'layout': 'queued'}, 'layout'), ({'layout': 'split'}, 'layout'), ({'checkpoint': 'fairy-tale-v1.1', 'output_nelem': 64}, 'checkpoint'),
+           ({'nbytes': 1}, 'nbytes'), ({'nbytes': 766137037}, 'nbytes'), ({'nbytes': 82558205.0, 'layout': 'split'}, 'layout'))
 
   def seen(self, key: str, change: dict) -> dict:
     entry = self.MODELS[key]
-    seen = {fact: entry[fact] for fact in pins.IDENTITY_FACTS}
+    seen = pins.pinned_facts(entry)
     seen.update({fact: self.MODELS[value]['checkpoint'] if value in self.MODELS else value for fact, value in change.items()})
     return seen
 
@@ -1242,13 +1244,14 @@ class TestAPinnedNameIsHeldToThePinnedModel(Case):
       for change, wrong in self.CASES:
         seen = self.seen(key, change)
         # for some models a value in the table is the model's own: what is wrong is worked out, not read from the table
-        differs = [fact for fact in pins.IDENTITY_FACTS if seen[fact] != self.MODELS[key][fact]]
+        differs = [fact for fact in pins.IDENTITY_FACTS if seen[fact] != pins.pinned_facts(self.MODELS[key])[fact]]
         problems = pins.identity_problems(key, seen)
         self.assertEqual(len(problems), len(differs), (key, change, problems))
         for fact, problem in zip(differs, problems, strict=True):
           self.assert_in(f"{key} is pinned with {fact} ", problem)
           self.assert_in('it is not that model', problem)
-        self.assertTrue(wrong is None or key == 'fairy-tale-v1.1' or wrong in differs or seen[wrong] == self.MODELS[key][wrong], (key, change))
+        own = pins.pinned_facts(self.MODELS[key])
+        self.assertTrue(wrong is None or key == 'fairy-tale-v1.1' or wrong in differs or seen[wrong] == own[wrong], (key, change))
 
   def test_what_a_pin_does_not_say_and_a_name_that_is_not_pinned_hold_nothing(self):
     self.assertEqual(pins.identity_problems('unpinned', {'checkpoint': 'x', 'output_nelem': 64, 'layout': 'queued'}), [])
@@ -1257,7 +1260,7 @@ class TestAPinnedNameIsHeldToThePinnedModel(Case):
     # a fact not seen is no disagreement where the caller has no more to go on, and is one in a record meant to be whole
     self.assertEqual(pins.identity_problems('springbok', {'checkpoint': self.MODELS['springbok']['checkpoint']}), [])
     silent = pins.identity_problems('springbok', {'checkpoint': self.MODELS['springbok']['checkpoint']}, complete=True)
-    self.assertEqual(len(silent), 2)
+    self.assertEqual(len(silent), 3)   # the width, the kind of graph and the size
     self.assert_in('the record of what ran gives none', silent[0])
     self.assert_in('springbok is pinned with output_nelem', ' '.join(pins.identity_problems('springbok', {'output_nelem': True})))
 
@@ -1270,9 +1273,9 @@ class TestAPinnedNameIsHeldToThePinnedModel(Case):
       self.assertEqual(compare.model_account_problems({**good, 'output_slices': good['slices']}), [], key)
       for change, wrong in self.CASES:
         seen = self.seen(key, change)
-        differs = [fact for fact in pins.IDENTITY_FACTS if seen[fact] != self.MODELS[key][fact]]
+        differs = [fact for fact in pins.IDENTITY_FACTS if seen[fact] != pins.pinned_facts(self.MODELS[key])[fact]]
         run = helper.pinned_run(key, n=3)
-        run['backend'] = {**run['backend'], 'checkpoint': seen['checkpoint'], 'layout': seen['layout']}
+        run['backend'] = {**run['backend'], 'checkpoint': seen['checkpoint'], 'layout': seen['layout'], 'nbytes': seen['nbytes']}
         run['output_nelem'] = seen['output_nelem']
         for check in (compare.provenance(run), compare.model_account_problems({**run, 'output_slices': run['slices']})):
           for fact in differs:

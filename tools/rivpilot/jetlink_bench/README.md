@@ -219,6 +219,13 @@ graph every tensor that is fed back is checked for NaN and inf, not only the out
 JetLink's staging pushes the frame into its queues before the model runs, so the queues are copied first and put
 back if the frame is rejected or the runtime fails. A rejected frame leaves the run as if it had never come.
 
+An option given where it would not be used is refused before anything runs, so that a command can be read back as
+what ran. That holds for the options that name a model, and for the settings that have a default: `--seed` is for
+a run without `--pack`, `--threads` for the reference, `--host` and `--port` for the link, `--synthetic-latency-ms`
+for the synthetic backend, `--state-tolerance` for `--state-check`, and in `compare`, `--warmup` for `--pack`,
+`--parity-warmup` and `--min-frames` for `--against`. An empty path or name is refused on every command: it is not
+read as the option left out.
+
 ## Tests
 
 ```sh
@@ -389,9 +396,14 @@ Provenance has to add up, not only be present:
   reported, the width of the output and the kind of graph must be the pinned model's. A server can report a pinned
   hash and describe another model; that is refused when the link is made, before a report is written, and in a
   saved record, by the one check (`pins.identity_problems`). A model that is not pinned has nothing to be held to;
-- a saved record of a server names the client that made it, which is only ever the pinned one;
+- a saved record of a server names the client that made it, which is only ever the pinned one, and the backend the
+  server said it runs on, as the pinned server's hello always does; a pinned single-file model's size is part of
+  what its name is held to, live and saved;
 - what is read out of a named slice is inside it: a plan slice holds at least a plan, an action slice at least the
-  two values of an action, and neither runs past the output. This is checked before any value is taken;
+  two values of an action, and neither runs past the output. This is part of what any record says of its layout,
+  so two runs that agree on a slice too narrow are not compared, and such outputs are not written;
+- a pack's two action times (lateral, longitudinal) are times on the plan, above 0 and at most 10 s, in every row:
+  a pack is not written with others, and one that holds them is refused when it is opened, before any frame is sent;
 - the arrays are the ones this tool writes: float32 outputs with a row a frame, int64 frame ids, a status each.
   Outputs of any other type are refused before anything is measured, since the test of identity is on float32
   bytes and two float64 values a hair apart are the same float32;
@@ -450,8 +462,12 @@ tooling cannot check this; whoever chooses the stretches has to.
   builds did not share; `--lat-action-t` and `--long-action-t` override them.
 - **Times in whole microseconds.** The loop takes every time as whole microseconds since the run began and
   compares those, so a reply of exactly 46 ms is on time and one ending exactly on a slot leaves that slot to be
-  sent, whatever the clock read when the run started. A real clock does not land on a threshold to the microsecond;
-  this is so that tests on a scripted clock, and the rule itself, do not depend on the low bits of a float.
+  sent, whatever the clock read when the run started. Each slot is placed on its own (slot *i* at the nearest
+  microsecond to *i* / rate), so a period that is not a whole number of microseconds, as at 30 Hz, does not drift.
+  A rate above a million hertz has slots closer than the clock counts and is refused.
+- **A sleep that overruns.** The loop sleeps until a slot and reads the clock again on waking. Woken inside the
+  slot, it sends the frame, late from the slot. Woken after the whole slot has passed, it skips that slot and
+  sends the one under way: a comma would run its model on the newest camera frame, not on one already replaced.
 - **Number types.** Outputs, packed inputs and frame ids are held in memory and on disk as float32, float32 and
   int64 in the byte order of the machine that wrote them, and arrays of any other type are refused, not converted.
   Identities are hashes over little-endian bytes, so they are the same on any machine. Logged values in a pack keep

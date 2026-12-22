@@ -6,8 +6,10 @@ import re
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from tools.rivpilot.jetlink_bench import pins, private, runner, timing
 from tools.rivpilot.jetlink_bench.backends import SYNTHETIC_NBYTES, SYNTHETIC_SHA256, Backend, BackendError, LinkBackend, ReferenceBackend
@@ -52,6 +54,40 @@ def _sha256(text: str) -> str:
   return text
 
 
+def _named(text: str) -> str:
+  """An argparse type for a path or a name: anything but nothing. An empty path is not 'no path': `--pack ''` would
+  run on made-up frames, and `--pack ''` beside `--against` would leave the log out of a comparison, without a word."""
+  if not text.strip():
+    raise argparse.ArgumentTypeError('an empty value names nothing: give the path or name, or leave the option out')
+  return text
+
+
+# Options that have a default, and when each is used. Given where it would not be used, one is refused like a model
+# option is; left out, it takes its default. (option: (default, is it used, where it is used))
+BENCH_SETTINGS: dict[str, tuple[Any, Callable[[Any], bool], str]] = {
+  'seed': (0, lambda args: not args.pack, 'the made-up frames of a run without --pack'),
+  'threads': (8, lambda args: args.backend == 'reference', '--backend reference'),
+  'host': ('127.0.0.1', lambda args: args.backend == 'link', '--backend link'),
+  'port': (5599, lambda args: args.backend == 'link', '--backend link'),
+  'state_tolerance': (0.0, lambda args: bool(args.state_check), '--state-check'),
+  'synthetic_latency_ms': (30.0, lambda args: args.backend == 'synthetic', '--backend synthetic'),
+}
+COMPARE_SETTINGS: dict[str, tuple[Any, Callable[[Any], bool], str]] = {
+  'warmup': (100, lambda args: bool(args.pack), '--pack'),
+  'parity_warmup': (0, lambda args: bool(args.against), '--against'),
+  'min_frames': (10, lambda args: bool(args.against), '--against'),
+}
+
+
+def _settle(args, settings: dict[str, tuple[Any, Callable[[Any], bool], str]]) -> None:
+  """Refuse a setting given where it would not be used, then give each one left out its default."""
+  for name, (default, used, where) in settings.items():
+    if getattr(args, name, None) is None:
+      setattr(args, name, default)
+    elif not used(args):
+      raise SystemExit(f"--{name.replace('_', '-')} is for {where}: here it would not be used")
+
+
 def _say(*parts) -> None:
   print(*parts, file=sys.stderr, flush=True)
 
@@ -77,7 +113,7 @@ STAND_IN_ONLY = "--stand-in is for --backend link against this tool's loopback s
 
 def _file_arguments_problem(args) -> str | None:
   """Do the options given name one model, that this backend runs, with nothing left over?"""
-  given = [name for name in MODEL_OPTIONS if getattr(args, name) not in (None, False, '')]
+  given = [name for name in MODEL_OPTIONS if getattr(args, name) not in (None, False)]
   flags = lambda names: ', '.join('--' + name.replace('_', '-') for name in names)   # noqa: E731
   if args.stand_in and args.backend != 'link':
     return STAND_IN_ONLY
@@ -170,7 +206,7 @@ def cmd_bench(args) -> int:
   pinned = pins.load()
   thresholds = dataclasses.replace(timing.Thresholds.from_pins(pinned), rate_hz=args.rate)
   # the argument types have refused NaN, inf and out-of-range values; this is the same again for a caller who built args by hand
-  numbers = [args.rate, args.state_tolerance, args.synthetic_latency_ms] + ([args.hold] if args.hold is not None else [])
+  numbers = [value for value in (args.rate, args.state_tolerance, args.synthetic_latency_ms, args.hold) if value is not None]
   if not all(math.isfinite(value) for value in numbers) or args.rate < 0 or (args.n is not None and args.n <= 0) or (args.hold is not None and args.hold <= 0):
     raise SystemExit('--rate must not be negative, --n and --hold must be positive, and every number must be finite')
   # a rate can be a finite positive number and still give no frame period: 1e-309 Hz is one frame every infinity seconds
@@ -185,6 +221,7 @@ def cmd_bench(args) -> int:
   files_problem = _file_arguments_problem(args)
   if files_problem:
     raise SystemExit(files_problem)
+  _settle(args, BENCH_SETTINGS)
   _fresh(args.out, args.save_outputs)
   identity = private.runner_identity()
   identity.update({'run_id': uuid.uuid4().hex, 'started_utc': datetime.now(UTC).isoformat(timespec='seconds')})
@@ -356,6 +393,7 @@ def cmd_compare(args) -> int:
   from tools.rivpilot.jetlink_bench import compare
   if not args.against and not args.pack:
     raise SystemExit('nothing to compare with: give --against, --pack or both')
+  _settle(args, COMPARE_SETTINGS)
   _fresh(args.out)
   try:
     run = compare.load_outputs(args.outputs)
@@ -384,37 +422,37 @@ def main(argv: list[str] | None = None) -> int:
   commands = parser.add_subparsers(dest='command', required=True)
 
   p = commands.add_parser('pins', help='print the pinned JetLink release and models; verify a checkout or model files')
-  p.add_argument('--jetlink-dir')
+  p.add_argument('--jetlink-dir', type=_named)
   p.add_argument('--check', action='append', metavar='KEY=[PART:]PATH', help='hold a model file to its pin; PART is onnx, vision or policy')
   p.set_defaults(run=cmd_pins)
 
   p = commands.add_parser('fetch-upstream', help='clone JetLink at the pinned tag and verify the commit')
-  p.add_argument('directory')
+  p.add_argument('directory', type=_named)
   p.set_defaults(run=cmd_fetch)
 
   p = commands.add_parser('loopback', help='serve the synthetic model over TCP, standing in for a JetLink server')
-  p.add_argument('--jetlink-dir', required=True)
-  p.add_argument('--host', default='127.0.0.1')
+  p.add_argument('--jetlink-dir', required=True, type=_named)
+  p.add_argument('--host', default='127.0.0.1', type=_named)
   p.add_argument('--port', type=_whole(0, 65535), default=5599)
   p.add_argument('--latency-ms', type=_number(low=0), default=0.0)
   p.set_defaults(run=cmd_loopback)
 
   p = commands.add_parser('bench', help='send frames to a backend at a pace, score every reply, optionally check state handling')
   p.add_argument('--backend', choices=('synthetic', 'reference', 'link'), required=True)
-  p.add_argument('--jetlink-dir', help='the pinned JetLink checkout (reference and link)')
-  p.add_argument('--model', help='a pinned model key: its files are hashed and held to pins.json')
+  p.add_argument('--jetlink-dir', type=_named, help='the pinned JetLink checkout (reference and link)')
+  p.add_argument('--model', type=_named, help='a pinned model key: its files are hashed and held to pins.json')
   p.add_argument('--allow-unpinned', action='store_true')
-  p.add_argument('--onnx', help='the model file: run by the reference, uploaded by the link if the server lacks it')
-  p.add_argument('--vision')
-  p.add_argument('--policy')
+  p.add_argument('--onnx', type=_named, help='the model file: run by the reference, uploaded by the link if the server lacks it')
+  p.add_argument('--vision', type=_named)
+  p.add_argument('--policy', type=_named)
   p.add_argument('--sha256', type=_sha256, help='link, unpinned, no file: a model the server already has')
   p.add_argument('--nbytes', type=_whole(1))
   p.add_argument('--stand-in', action='store_true', help="link only: the server is this tool's loopback stand-in; ask it for its synthetic model")
-  p.add_argument('--host', default='127.0.0.1')
-  p.add_argument('--port', type=_whole(1, 65535), default=5599)
-  p.add_argument('--threads', type=_whole(1), default=8)
-  p.add_argument('--pack', help='an input pack directory; without it, deterministic random frames')
-  p.add_argument('--seed', type=_whole(0), default=0)
+  p.add_argument('--host', type=_named, help='link only (default: 127.0.0.1)')
+  p.add_argument('--port', type=_whole(1, 65535), help='link only (default: 5599)')
+  p.add_argument('--threads', type=_whole(1), help='reference only (default: 8)')
+  p.add_argument('--pack', type=_named, help='an input pack directory; without it, deterministic random frames')
+  p.add_argument('--seed', type=_whole(0), help='of the random frames of a run without --pack (default: 0)')
   p.add_argument('--n', type=_whole(1), help='frames to send (default: the whole pack, or 1200 random frames)')
   p.add_argument('--rate', type=_number(low=0), default=20.0, help='Hz, a cadence run; 0 is a throughput run: no pause between frames, no deadline tested')
   p.add_argument('--hold', type=_number(above=0),
@@ -422,20 +460,21 @@ def main(argv: list[str] | None = None) -> int:
   p.add_argument('--warmup', type=_whole(0), default=10,
                  help='the first frames, by position, left out of the time statistics only (never out of the counts, the deadlines or the verdict)')
   p.add_argument('--state-check', type=_whole(0), default=0, metavar='FRAMES', help='check reset and state feedback over this many frames first')
-  p.add_argument('--state-tolerance', type=_number(low=0), default=0.0, help='largest output difference two runs after a reset may show')
-  p.add_argument('--synthetic-latency-ms', type=_number(low=0), default=30.0)
+  p.add_argument('--state-tolerance', type=_number(low=0),
+                 help='with --state-check: largest output difference two runs after a reset may show (default: 0)')
+  p.add_argument('--synthetic-latency-ms', type=_number(low=0), help='synthetic only (default: 30)')
   p.add_argument('--require-hold', action='store_true',
                  help="runs at the comma's own cadence only (the pinned rate): fail if a comma would have handed back to the small model")
-  p.add_argument('--out', help='write the full result as JSON: a new path outside the checkout')
-  p.add_argument('--save-outputs', help='write every output vector as .npz, for `compare`: a new path outside the checkout')
+  p.add_argument('--out', type=_named, help='write the full result as JSON: a new path outside the checkout')
+  p.add_argument('--save-outputs', type=_named, help='write every output vector as .npz, for `compare`: a new path outside the checkout')
   p.set_defaults(run=cmd_bench)
 
   p = commands.add_parser('make-pack', help='turn recorded segment directories into one input pack')
-  p.add_argument('segment', nargs='+', help='a segment directory, or consecutive ones of one drive in order')
-  p.add_argument('--out', required=True, help='the pack directory to make: a new path outside the checkout')
+  p.add_argument('segment', nargs='+', type=_named, help='a segment directory, or consecutive ones of one drive in order')
+  p.add_argument('--out', required=True, type=_named, help='the pack directory to make: a new path outside the checkout')
   p.add_argument('--label', default='')
-  p.add_argument('--schema-dir')
-  p.add_argument('--car-schema-dir')
+  p.add_argument('--schema-dir', type=_named)
+  p.add_argument('--car-schema-dir', type=_named)
   p.add_argument('--lat-action-t', type=_number(above=0))
   p.add_argument('--long-action-t', type=_number(above=0))
   p.add_argument('--skip-frames', type=_whole(0), default=0, help='leave out this many frames from the start')
@@ -443,13 +482,14 @@ def main(argv: list[str] | None = None) -> int:
   p.set_defaults(run=cmd_make_pack)
 
   p = commands.add_parser('compare', help="hold a run's outputs to another run's, or to what the car logged")
-  p.add_argument('outputs')
-  p.add_argument('--against', help='another run of the same frames: parity between backends')
-  p.add_argument('--pack', help="the pack the run replayed: compare with the car's logged model output")
-  p.add_argument('--warmup', type=_whole(0), default=100, help='with --pack: the first frames, by position, left out of the comparison with the log')
-  p.add_argument('--parity-warmup', type=_whole(0), default=0, help='with --against: the first frames, by position, left out of the parity')
-  p.add_argument('--min-frames', type=_whole(1), default=10, help='fewest frames a parity verdict may rest on')
-  p.add_argument('--out')
+  p.add_argument('outputs', type=_named)
+  p.add_argument('--against', type=_named, help='another run of the same frames: parity between backends')
+  p.add_argument('--pack', type=_named, help="the pack the run replayed: compare with the car's logged model output")
+  p.add_argument('--warmup', type=_whole(0),
+                 help='with --pack: the first frames, by position, left out of the comparison with the log (default: 100)')
+  p.add_argument('--parity-warmup', type=_whole(0), help='with --against: the first frames, by position, left out of the parity (default: 0)')
+  p.add_argument('--min-frames', type=_whole(1), help='with --against: fewest frames a parity verdict may rest on (default: 10)')
+  p.add_argument('--out', type=_named)
   p.set_defaults(run=cmd_compare)
 
   args = parser.parse_args(argv)

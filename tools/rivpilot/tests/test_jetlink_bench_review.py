@@ -579,7 +579,7 @@ class TestTheLogComparedWith(Case):
         self.pack.packed = kept
         self.assertFalse(result['valid'], (column, value))
         # a value that is no number at all is refused as a packed input, before it is read as a time
-        said = "action times are not all finite, positive and within the plan's 10 s" if np.isfinite(value) else 'packed inputs carry a NaN or an inf'
+        said = 'action times are not all on the plan (above 0, at most 10 s)' if np.isfinite(value) else 'packed inputs carry a NaN or an inf'
         self.assert_in(said, ' '.join(result['problems']))
     self.pack.packed[:, 11] = 10.0   # the plan's last instant is still on the plan
     self.assertNotIn('action times', ' '.join(self.against()['problems']))
@@ -589,7 +589,7 @@ class TestTheLogComparedWith(Case):
 
   def test_a_plan_slice_too_short_to_hold_a_plan_is_refused(self):
     result = self.against(slices={'plan': (0, 400), 'hidden_state': (993, 1000)})
-    self.assert_in("the layout's plan slice holds 400 values, a plan is 495", result['problems'])
+    self.assertEqual(result['problems'], ["the run: the layout's plan slice holds 400 values, a plan is 495"])   # said once
 
   def test_make_pack_refuses_an_action_time_off_the_plan_before_reading_anything(self):
     from tools.rivpilot.jetlink_bench import segment
@@ -647,7 +647,9 @@ class TestServerDeclaration(Case):
 
   def test_a_consistent_server_is_accepted_for_what_it_says_it_is(self):
     self.assertIsNone(self.problem({'backend': 'coreml', 'version': '0.11.2', 'protocol': 3}, self.REAL, 'ckpt', self.REAL, False))
-    self.assertIsNone(self.problem({}, self.REAL, 'ckpt', self.REAL, False))   # an older server states neither; nothing to hold
+    self.assertIsNone(self.problem({'backend': 'ort'}, self.REAL, 'ckpt', self.REAL, False))   # the pinned hello states no release; nothing to hold
+    for hello in ({}, {'backend': None}, {'backend': ''}, {'backend': '  '}, {'backend': 7}, {'version': '0.11.2', 'protocol': 3}):
+      self.assert_in('the hello names its backend as', self.problem(hello, self.REAL, 'ckpt', self.REAL, False) or '', hello)
     self.assertIsNone(self.problem({'backend': 'loopback', 'version': '0.11.2'}, SYNTHETIC_SHA256, 'synthetic', SYNTHETIC_SHA256, True))
 
   def test_each_statement_that_marks_the_stand_in_must_be_matched_by_the_others(self):
@@ -656,7 +658,7 @@ class TestServerDeclaration(Case):
              ({'backend': 'loopback'}, self.REAL, 'ckpt', self.REAL, False),
              ({'backend': 'coreml'}, self.REAL, 'synthetic', self.REAL, False),
              ({'backend': 'loopback'}, self.REAL, 'synthetic', self.REAL, False),
-             ({}, SYNTHETIC_SHA256, 'synthetic', SYNTHETIC_SHA256, True)]
+             ({'backend': 'ort'}, SYNTHETIC_SHA256, 'synthetic', SYNTHETIC_SHA256, True)]
     for case in cases:
       self.assert_in('the server contradicts itself', self.problem(*case) or '', case)
     self.assert_in('the spec model hash say it is not', self.problem(*cases[4]) or '')
@@ -667,14 +669,15 @@ class TestServerDeclaration(Case):
     self.assert_in('does not say it is the stand-in', self.problem({'backend': 'coreml'}, self.REAL, 'ckpt', self.REAL, True) or '')
 
   def test_a_stated_release_or_protocol_is_held_to_the_pin(self):
-    self.assert_in("says it is JetLink '9.9.9', the pin is 0.11.2", self.problem({'version': '9.9.9'}, self.REAL, 'c', self.REAL, False) or '')
-    self.assert_in("says it is JetLink None", self.problem({'version': None}, self.REAL, 'c', self.REAL, False) or '')
-    self.assert_in("says it speaks link protocol 2, the pin is 3", self.problem({'protocol': 2}, self.REAL, 'c', self.REAL, False) or '')
-    self.assert_in("says it speaks link protocol '3'", self.problem({'protocol': '3'}, self.REAL, 'c', self.REAL, False) or '')
+    self.assert_in("says it is JetLink '9.9.9', the pin is 0.11.2",
+                   self.problem({'backend': 'ort', 'version': '9.9.9'}, self.REAL, 'c', self.REAL, False) or '')
+    self.assert_in("says it is JetLink None", self.problem({'backend': 'ort', 'version': None}, self.REAL, 'c', self.REAL, False) or '')
+    self.assert_in("says it speaks link protocol 2, the pin is 3", self.problem({'backend': 'ort', 'protocol': 2}, self.REAL, 'c', self.REAL, False) or '')
+    self.assert_in("says it speaks link protocol '3'", self.problem({'backend': 'ort', 'protocol': '3'}, self.REAL, 'c', self.REAL, False) or '')
 
   def test_the_spec_must_be_of_the_model_asked_for(self):
-    self.assert_in("the server's spec names bbbb", self.problem({}, 'b' * 64, 'c', self.REAL, False) or '')
-    self.assert_in("asked for a model of 5 bytes, the server's spec says 6", self.problem({}, self.REAL, 'c', self.REAL, False, nbytes=6) or '')
+    self.assert_in("the server's spec names bbbb", self.problem({'backend': 'ort'}, 'b' * 64, 'c', self.REAL, False) or '')
+    self.assert_in("asked for a model of 5 bytes, the server's spec says 6", self.problem({'backend': 'ort'}, self.REAL, 'c', self.REAL, False, nbytes=6) or '')
     for hello in (None, [], 'hello'):
       self.assertEqual(self.problem(hello, self.REAL, 'c', self.REAL, False), 'the hello reply is not an object')
     for backend in ('', '  ', 7, ['coreml']):
