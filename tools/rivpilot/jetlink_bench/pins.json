@@ -44,7 +44,8 @@
       "files": {"onnx": {"sha256": "a501760a9d1d5fef0eab2b8c5d122d06124fc26dc8e0782e0aa94b82a208f0ff", "nbytes": 1757355221}},
       "layout": "queued",
       "checkpoint": "6f5c8d09-b057-bd3c-f8e8-46daddea14f8/ecc73f48-623f-4207-ad2b-d42e8619f08b",
-      "output_nelem": 2580
+      "output_nelem": 2580,
+      "output_slices": {"lane_lines": [0, 528], "lane_lines_prob": [528, 536], "road_edges": [536, 800], "meta": [800, 855], "desire_pred": [855, 887], "pose": [887, 899], "wide_from_device_euler": [899, 905], "road_transform": [905, 917], "plan": [917, 1907], "lead": [1907, 2051], "lead_prob": [2051, 2054], "desire_state": [2054, 2062], "action": [2062, 2066], "hidden_state": [2066, 2578], "pad": [2578, 2580]}
     },
     "fairy-tale-v1.1": {
       "name": "Fairy Tale Model v1.1 (November 20, 2026)",
@@ -53,7 +54,8 @@
       "files": {"onnx": {"sha256": "be6030a8b0c6a5a0d8b77675c6f1bd652ccfc32c818fbb914b2bc4a8799345b7", "nbytes": 766137036}},
       "layout": "stateful",
       "checkpoint": "f22e06e5-3b3f-48d2-a6b9-2f32dc20e707/56320/3f1a78e6-9a79-4d85-b796-1cd573bd5a3a/32768",
-      "output_nelem": 18452
+      "output_nelem": 18452,
+      "output_slices": {"lane_lines": [0, 528], "lane_lines_prob": [528, 536], "road_edges": [536, 800], "meta": [800, 855], "desire_pred": [855, 887], "pose": [887, 899], "wide_from_device_euler": [899, 905], "road_transform": [905, 917], "plan": [917, 1907], "lead": [1907, 2051], "lead_prob": [2051, 2054], "desire_state": [2054, 2062], "action": [2062, 2066], "hidden_state": [2066, 18450], "pad": [18450, 18452]}
     },
     "springbok": {
       "name": "Springbock Model (December 08, 2026)",
@@ -62,7 +64,8 @@
       "files": {"onnx": {"sha256": "833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432", "nbytes": 766137036}},
       "layout": "stateful",
       "checkpoint": "f22e06e5-3b3f-48d2-a6b9-2f32dc20e707/56320/96459b27-133d-440c-9c50-3eb0f95bcb58/32768",
-      "output_nelem": 18452
+      "output_nelem": 18452,
+      "output_slices": {"lane_lines": [0, 528], "lane_lines_prob": [528, 536], "road_edges": [536, 800], "meta": [800, 855], "desire_pred": [855, 887], "pose": [887, 899], "wide_from_device_euler": [899, 905], "road_transform": [905, 917], "plan": [917, 1907], "lead": [1907, 2051], "lead_prob": [2051, 2054], "desire_state": [2054, 2062], "action": [2062, 2066], "hidden_state": [2066, 18450], "pad": [18450, 18452]}
     },
     "cheddar": {
       "name": "Cheddar Model (November 05, 2026)",
@@ -71,7 +74,8 @@
       "files": {"onnx": {"sha256": "5520d198bbbe2736b7fbbc432c2d7a97e306db74214aa1677fed70521b9b9eb4", "nbytes": 82558205}},
       "layout": "stateful",
       "checkpoint": "c8198a2a-674c-4c0b-af1d-e7c4bb28cbf8/40960/913db007-d376-46a7-8d6a-855911417e8e/16384",
-      "output_nelem": 2580
+      "output_nelem": 2580,
+      "output_slices": {"lane_lines": [0, 528], "lane_lines_prob": [528, 536], "road_edges": [536, 800], "meta": [800, 855], "desire_pred": [855, 887], "pose": [887, 899], "wide_from_device_euler": [899, 905], "road_transform": [905, 917], "plan": [917, 1907], "lead": [1907, 2051], "lead_prob": [2051, 2054], "desire_state": [2054, 2062], "action": [2062, 2066], "hidden_state": [2066, 2578], "pad": [2578, 2580]}
     },
     "gwm-v9": {
       "name": "GWM V9 (October 21, 2025)",
@@ -81,7 +85,11 @@
         "vision": {"sha256": "8f16d548ea4eb5d01518a9e90d4527cd97c31a84bcaf6f695dead8f0015fecc4", "nbytes": 46271942},
         "policy": {"sha256": "a5ca2c97f0e6c1feaa39d8452c4467d9e3f7d79b111aa6924f8eac5475dfbe67", "nbytes": 13926324}
       },
-      "layout": "split"
+      "layout": "split",
+      "output_slices": {
+        "vision": {"meta": [0, 55], "desire_pred": [55, 87], "pose": [87, 99], "wide_from_device_euler": [99, 105], "road_transform": [105, 117], "lane_lines": [117, 645], "lane_lines_prob": [645, 653], "road_edges": [653, 917], "lead": [917, 1061], "lead_prob": [1061, 1064], "hidden_state": [1064, 1576], "pad": [0, 1576]},
+        "policy": {"plan": [0, 990], "desire_state": [990, 998], "pad": [998, 1000]}
+      }
     }
   }
 }

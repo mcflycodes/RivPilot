@@ -121,6 +121,8 @@ def unwritable(path: str | Path) -> str | None:
               + f"a name there may be {longest}")
     if len(os.fsencode(str(partial_path(resolved)))) >= os.pathconf(parent, 'PC_PATH_MAX'):
       return f"its path is longer than the {os.pathconf(parent, 'PC_PATH_MAX')} bytes a path there may be"
+    if os.path.lexists(partial_path(resolved)):   # whatever it is, a link that leads nowhere included: it is not replaced
+      return f"it is written first as {partial_path(resolved).name}, and that name is taken there"
   except PrivateOutputError:
     raise
   except (OSError, ValueError, StopIteration) as e:

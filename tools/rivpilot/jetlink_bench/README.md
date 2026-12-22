@@ -106,12 +106,32 @@ stand in the same existing directory and differ only in the case of the names be
 This has been tested against a simulated volume only (the file system's answers stood in for, on Linux); it has
 not been run on a Mac.
 
-A model file given to the link (`--onnx`) is read here before any server is reached: it must be a driving model
-the pinned JetLink can describe, and with `--pack` its frames and packed inputs must be the pack's. Its output
-slices are read without running anything the file names. A file that fails is refused with no hello and no upload.
-This needs tinygrad or the `onnx` package on the host that runs the bench. A model asked for by hash alone
-(`--sha256 --nbytes`, or a pinned name with no file) has no file to read, and the server's spec is still the first
-word on it.
+A model file given here is read here first, whichever backend it is for: the single-graph reference, the split
+pair, or the link, where it is read before any server is reached. It must be a driving model the pinned JetLink can
+describe, and with `--pack` on the link its frames and packed inputs must be the pack's. On the link this needs
+tinygrad or the `onnx` package on the host that runs the bench.
+
+A model's output slices sit in its file as a pickle, and a pickle read by pickle can have anything called. No file's
+slices are unpickled here, on any path. One reader walks the bytes and understands only what a map of text names to
+slices of whole numbers is written with (pickle protocols 2 to 5); it looks nothing up and calls nothing, its input
+is bounded, and any other form is refused. A file whose slices are written otherwise cannot be run here at all.
+
+Each pinned model's slices are declared in `pins.json`, and under a pinned name the declaration is the layout: what
+the file gives, or what a server gives, must come to exactly it. A pinned model may write a bound from the end of
+the output (`pad` in two of them does), and the declaration says where that is; a model with no pin has only what it
+gives, and a bound from the end is refused there as before. Every pinned file on hand was read this way and equals
+its declaration. No real server's account of a pinned model has been seen: if one states its slices in a way that
+does not come to the declaration, the run is refused.
+
+Before a layout is used it is held to what its names mean, as a saved record is: a plan or an action of a width this
+tool reads, no slice it reads laid over another or over the hidden range, every span inside the output. On the link,
+when a file was given, the server's account of the model (frames, packed inputs, output width, hidden range, slices,
+checkpoint, kind of graph) must be the file's as read here before a frame is sent. A model asked for by hash alone
+(`--sha256 --nbytes`) has no file to read, and the server's spec is the only word on it; under a pinned name with no
+file the server's slices are still held to the pin's. A split pair's driving output is asked of each graph by name.
+
+A result is written first beside its name as `.NAME.PID.partial`. If something already has that name the result is
+refused before anything is asked.
 
 A count of frames (`--n`, `--warmup`, `--state-check`) past what a sequence can number is refused before a backend
 is made. An unpaced run has no other bound on its length: a count that can be numbered and is far more than any

@@ -1347,6 +1347,7 @@ class TestAPinnedNameIsHeldToThePinnedModel(Case):
     for save in (False, True):
       with contextlib.ExitStack() as stack, tempfile.TemporaryDirectory() as directory:
         stack.enter_context(mock.patch.object(backends, '_held_to_pin', lambda *args: None))
+        stack.enter_context(mock.patch.object(backends, 'pinned_spans', lambda *args: None))   # and the pin's declared slices
         code, text, files = self.bench(self.serve(stack, entry['checkpoint'], onnx['sha256'], onnx['nbytes']), Path(directory), save, '--model', 'springbok')
       self.assertEqual((code, files), (2, []), text)
       self.assert_in('nothing is reported: the run does not say consistently what ran', text)

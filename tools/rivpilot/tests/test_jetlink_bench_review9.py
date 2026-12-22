@@ -5,8 +5,8 @@ before any server is reached.
 The volume that does not tell upper case from lower is SIMULATED here (insensitive_volume): the answers of os.stat,
 os.lstat, os.access and os.pathconf are stood in for on a volume that does tell case apart. Nothing is mounted. It
 shows what this code decides when a file system answers so; it is not a run on a Mac, and none has been made."""
-import codecs
 import contextlib
+import base64
 import importlib.util
 import os
 import pickle
@@ -222,40 +222,9 @@ class TestResultsThatDifferOnlyInCaseAreRefusedBeforeAnythingIsAsked(Case):
       self.assertEqual(everything(d), before)
 
 
-class Named:
-  """What a hostile file's slices could name: something to call. It counts the times it was."""
-  called = 0
-
-  def __reduce__(self):
-    return (called_by_a_file, ())
-
-
-def called_by_a_file():
-  Named.called += 1
-  return slice(0, 1)
-
-
-class TestAModelsSlicesAreReadWithNothingRun(Case):
-  def raw(self, value) -> str:
-    return codecs.encode(pickle.dumps(value), 'base64').decode()
-
-  def test_slices_are_read_and_anything_else_named_is_refused_not_called(self):
-    slices = {'plan': slice(0, 24), 'lead': slice(24, None), 'hidden_state': slice(-16, None, 1)}
-    for protocol in (2, 4, 5):
-      self.assertEqual(backends.read_slices(codecs.encode(pickle.dumps(slices, protocol=protocol), 'base64').decode()), slices)
-    Named.called = 0
-    for value in ({'plan': Named()}, Named(), {'plan': np.int64(3)}, {'plan': Path('x')}, [os.system]):
-      with self.assertRaisesRegex(pickle.UnpicklingError, 'only a slice may be named there', msg=value):
-        backends.read_slices(self.raw(value))
-    self.assertEqual(Named.called, 0)
-    self.assertEqual(pickle.loads(pickle.dumps(Named())), slice(0, 1))   # the same bytes read the usual way do call it
-    self.assertEqual(Named.called, 1)
-    for value, said in ((None, 'no output slices'), (7, 'no output slices'), (self.raw([slice(0, 1)]), 'not a map'), (self.raw('plan'), 'not a map')):
-      with self.assertRaisesRegex(ValueError, said, msg=value):
-        backends.read_slices(value)
-    for raw in ('not base64 at all!', self.raw({'a': slice(0, 1)})[:10]):
-      with self.assertRaises((ValueError, EOFError, pickle.UnpicklingError), msg=raw):
-        backends.read_slices(raw)
+def written(slices: object, protocol: int = 5) -> str:
+  """Slices as openpilot writes them into a model file's metadata. Only ever plain data: nothing here is read back by pickle."""
+  return base64.encodebytes(pickle.dumps(slices, protocol=protocol)).decode()
 
 
 def small_model(path: Path, frame: tuple[int, ...] = SYNTHETIC_LAYOUT.warped_shape, slices: object = None, desire: int = 8,
@@ -268,9 +237,10 @@ def small_model(path: Path, frame: tuple[int, ...] = SYNTHETIC_LAYOUT.warped_sha
   graph = helper.make_graph([helper.make_node('ConstantOfShape', ['shape'], ['outputs'])], 'small', inputs,
                             [helper.make_tensor_value_info('outputs', proto.FLOAT, (1, 64))],
                             initializer=[onnx.numpy_helper.from_array(np.array([1, 64], np.int64), 'shape')])
-  model = helper.make_model(graph)
-  slices = {'plan': slice(0, 24), 'hidden_state': slice(48, 64)} if slices is None else slices
-  given = {'output_slices': codecs.encode(pickle.dumps(slices), 'base64').decode(), 'model_checkpoint': 'small/1'} if props is None else props
+  model = helper.make_model(graph, opset_imports=[helper.make_opsetid('', 17)])
+  model.ir_version = 8
+  slices = {'state': slice(0, 24), 'hidden_state': slice(48, 64)} if slices is None else slices
+  given = {'output_slices': written(slices), 'model_checkpoint': 'small/1'} if props is None else props
   for key, value in given.items():
     model.metadata_props.add(key=key, value=value)
   onnx.save(model, str(path))
@@ -322,15 +292,12 @@ class TestAModelFileGivenToTheLinkIsReadHereBeforeAnyServerIsReached(Case):
     d, nothing = self.d, {'open': 0, 'hello': 0, 'ensure_engine': 0, 'offered': None}
     (d / 'text.onnx').write_bytes(b'not a model at all\n' * 40)
     (d / 'empty.onnx').write_bytes(b'')
-    Named.called = 0
     # (the file, with the pack or without, what is said)
-    cases = [(d / 'text.onnx', both, 'is not a model a server can be asked for') for both in (True, False)]
+    cases = [(d / 'text.onnx', both, 'is not a model that can be run or asked for') for both in (True, False)]
     cases += [(d / 'empty.onnx', True, 'a model is asked of a server by its sha256 (64 hex digits) and its size in bytes')]   # as before: no size
     cases += [(small_model(d / 'no-slices.onnx', props={'model_checkpoint': 'small/1'}), both, 'it carries no output slices') for both in (True, False)]
-    cases += [(small_model(d / 'names-code.onnx', slices={'plan': Named(), 'hidden_state': slice(48, 64)}), both, 'only a slice may be named there')
-              for both in (True, False)]
-    cases += [(small_model(d / 'list.onnx', slices=[slice(0, 24)]), True, 'not a map of names to slices'),
-              (small_model(d / 'past.onnx', slices={'plan': slice(0, 65)}), False, 'not a span inside the 64 values'),
+    cases += [(small_model(d / 'list.onnx', slices=[slice(0, 24)]), True, 'not written as a plain map of names to slices'),
+              (small_model(d / 'past.onnx', slices={'state': slice(0, 65)}), False, 'not a span inside the 64 values'),
               (small_model(d / 'other-frames.onnx', frame=(2, 6, 4, 4)), True,
                   'the frames to send are (2, 6, 8, 16) with 12 packed inputs, and other-frames.onnx takes (2, 6, 4, 4) with 12'),
               (small_model(d / 'other-inputs.onnx', desire=9), True, 'with 12 packed inputs, and other-inputs.onnx takes (2, 6, 8, 16) with 13')]
@@ -338,7 +305,6 @@ class TestAModelFileGivenToTheLinkIsReadHereBeforeAnyServerIsReached(Case):
       code, heard, calls = self.attempt('--allow-unpinned', '--onnx', str(file), *(('--pack', str(self.pack.directory)) if with_pack else ('--n', '20')))
       self.assertEqual((code, calls), (2, nothing), (file.name, heard))
       self.assert_in(said, heard, file.name)
-    self.assertEqual(Named.called, 0)
     # a file that is no model under a pinned name is refused by its hash, as it was
     code, heard, calls = self.attempt('--model', 'cheddar', '--onnx', str(d / 'text.onnx'), '--pack', str(self.pack.directory))
     self.assertEqual(calls, nothing)
@@ -356,14 +322,14 @@ class TestAModelFileGivenToTheLinkIsReadHereBeforeAnyServerIsReached(Case):
         code, heard, calls = self.attempt(*way, *rest)
         self.assertEqual(calls, {'open': 1, 'hello': 1, 'ensure_engine': 1, 'offered': None}, (way, heard))
 
-  def test_what_is_read_here_is_what_the_pinned_reader_reads(self):
+  def test_what_is_read_here_of_a_file(self):
     assert JETLINK_DIR is not None
     fits = small_model(self.d / 'fits.onnx')
-    theirs = backends.import_jetlink(JETLINK_DIR, 'jetlink.spec').spec_from_onnx(str(fits))
-    ours = backends.local_spec(fits, JETLINK_DIR, theirs.sha256, theirs.nbytes)
-    self.assertEqual(ours, theirs)
-    self.assertEqual((tuple(ours.warped_shape), ours.packed_nelem, ours.output_nelem, ours.checkpoint), (SYNTHETIC_LAYOUT.warped_shape, 12, 64, 'small/1'))
-    with self.assertRaisesRegex(BackendError, 'missing.onnx is not a model a server can be asked for'):
+    ours = backends.local_spec(fits, JETLINK_DIR, 'c' * 64, 1000)
+    self.assertEqual((tuple(ours.warped_shape), ours.packed_nelem, ours.output_nelem, ours.checkpoint, ours.hidden_range, ours.stateful),
+                     (SYNTHETIC_LAYOUT.warped_shape, 12, 64, 'small/1', (48, 64), True))
+    self.assertEqual(ours.output_slices, {'state': slice(0, 24), 'hidden_state': slice(48, 64)})
+    with self.assertRaisesRegex(BackendError, 'missing.onnx is not a model that can be run or asked for'):
       backends.local_spec(self.d / 'missing.onnx', JETLINK_DIR, 'c' * 64, 1)
 
   def test_the_stand_in_names_no_file_and_runs_as_before(self):

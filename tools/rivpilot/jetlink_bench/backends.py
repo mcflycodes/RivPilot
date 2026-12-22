@@ -11,12 +11,10 @@ checkout (its staging code is the reference the server is held to); the link nee
 Every backend that keeps model state commits a frame's new state in one step, and only after everything the frame
 produced has been checked: a frame that is rejected leaves the state exactly as it was.
 """
-import codecs
+import base64
 import dataclasses
 import hashlib
 import importlib
-import io
-import pickle
 import re
 import sys
 import tempfile
@@ -171,47 +169,207 @@ def layout_from_spec(spec: Any, name: str) -> Layout:
   """A Layout from JetLink's ModelSpec, whether derived locally from the ONNX or sent by a server."""
   return Layout(name=name, warped_shape=tuple(spec.warped_shape), packed_nelem=int(spec.packed_nelem),
                 output_nelem=int(spec.output_nelem), hidden_range=spec.hidden_range,
-                output_slices=_resolve_slices(spec.output_slices, int(spec.output_nelem)))
+                output_slices=held_spans(spec.output_slices, int(spec.output_nelem), name))
 
 
-class _SlicesOnly(pickle.Unpickler):
-  """An unpickler that makes slices and nothing else. A model file carries its output slices as a pickle, and a pickle
-  can name anything to be called: this one may name the slice, and whatever else it names is refused, not run."""
+# --- a model file's output slices ---------------------------------------------------------------------------------
+#
+# openpilot writes a model's output slices into the file's metadata as a pickle of a dict of names to slices. A pickle
+# is a program: read by pickle it can name anything importable and have it called. Nothing here reads one that way.
+# read_slices walks the bytes itself and understands the few instructions that a dict of text names to slices of
+# whole numbers is written with, in pickle protocols 2 to 5. It imports nothing, looks nothing up and calls nothing
+# the bytes name; every value it holds is text, a whole number, None or a slice it made from three of those. Any
+# other instruction, and any of these used otherwise, is a refusal. Its input and its results are bounded.
 
-  def find_class(self, module: str, name: str) -> Any:
-    if (module, name) in (('builtins', 'slice'), ('__builtin__', 'slice')):   # the second is the name an older pickle gives it
-      return slice
-    raise pickle.UnpicklingError(f"its output slices name {module}.{name}, and only a slice may be named there")
+MAX_SLICES_BYTES, MAX_SLICES, MAX_SLICE_NAME = 16384, 256, 64   # a pinned model's are a few hundred bytes, some fifteen names
+_SLICE, _MARK = object(), object()   # stand-ins on the reader's stack for "the slice type" and the start of a run of items
 
 
-def read_slices(raw: Any) -> dict:
-  """A model file's output slices from its metadata, as openpilot writes them (a base64 pickle), with nothing run."""
+class _Args(tuple):
+  """Three values to make a slice of: distinct from anything else the reader holds."""
+
+
+def read_slices(raw: Any) -> dict[str, slice]:
+  """A model file's output slices from its metadata (a base64 pickle), with nothing unpickled and nothing run."""
   if not isinstance(raw, str):
     raise ValueError('it carries no output slices')
-  slices = _SlicesOnly(io.BytesIO(codecs.decode(raw.encode(), 'base64'))).load()
-  if not isinstance(slices, dict):
-    raise ValueError('its output slices are not a map of names to slices')
-  return slices
+
+  def refuse(what: str):
+    return ValueError(f"its output slices are not written as a plain map of names to slices ({what}): nothing else is read")
+  if len(raw) > 2 * MAX_SLICES_BYTES:
+    raise refuse(f"{len(raw)} characters")
+  try:
+    data = base64.b64decode(''.join(raw.split()), validate=True)
+  except ValueError as e:
+    raise refuse('not base64') from e
+  if len(data) > MAX_SLICES_BYTES:
+    raise refuse(f"{len(data)} bytes")
+  stack: list[Any] = []
+  memo: dict[int, Any] = {}
+  at = 0
+
+  def take(count: int) -> bytes:
+    nonlocal at
+    if count < 0 or at + count > len(data):
+      raise refuse('cut short')
+    at += count
+    return data[at - count:at]
+
+  def pop() -> Any:
+    if not stack:
+      raise refuse('nothing to take')
+    return stack.pop()
+
+  def put(key: Any, value: Any, into: Any) -> None:
+    if not isinstance(into, dict) or not isinstance(key, str) or not isinstance(value, slice):
+      raise refuse('an entry that is not a name and its slice')
+    if not 0 < len(key) <= MAX_SLICE_NAME or key in into or len(into) >= MAX_SLICES:
+      raise refuse('a name that is empty, too long or given twice, or too many names')
+    into[key] = value
+
+  def text(count: int) -> str:
+    try:
+      return take(count).decode('utf-8')
+    except UnicodeDecodeError as e:
+      raise refuse('text that is not UTF-8') from e
+
+  def line() -> str:
+    end = data.find(b'\n', at)
+    if end < 0:
+      raise refuse('cut short')
+    return text(end + 1 - at)[:-1]
+
+  def number(count: int, signed: bool = False) -> int:
+    return int.from_bytes(take(count), 'little', signed=signed)
+  while True:   # each turn takes at least one byte, so there are no more turns than bytes
+    op = take(1)
+    if op == b'\x80':     # PROTO
+      if not 2 <= number(1) <= 5 or at != 2:
+        raise refuse('a protocol this tool does not read')
+    elif op == b'\x95':   # FRAME: the length of what follows
+      if number(8) > len(data) - at:
+        raise refuse('cut short')
+    elif op == b'}':      # EMPTY_DICT
+      if stack:
+        raise refuse('more than the one map')
+      stack.append({})
+    elif op in (b'\x94', b'q', b'r'):   # MEMOIZE, BINPUT, LONG_BINPUT: remember what is on top
+      if not stack:
+        raise refuse('nothing to remember')
+      memo[len(memo) if op == b'\x94' else number(1 if op == b'q' else 4)] = stack[-1]
+    elif op in (b'h', b'j'):   # BINGET, LONG_BINGET: what was remembered, if it is text or the slice type
+      value = memo.get(number(1 if op == b'h' else 4), _MARK)
+      if value is not _SLICE and not isinstance(value, str):
+        raise refuse('a reference to something other than text or the slice type')
+      stack.append(value)
+    elif op == b'(':      # MARK
+      stack.append(_MARK)
+    elif op in (b'\x8c', b'X'):   # SHORT_BINUNICODE, BINUNICODE
+      stack.append(text(number(1 if op == b'\x8c' else 4)))
+    elif op in (b'c', b'\x93'):   # GLOBAL, STACK_GLOBAL: a name, which is the slice type's or is refused. Nothing is looked up
+      if op == b'c':
+        named = (line(), line())
+      else:
+        name, module = pop(), pop()
+        named = (module, name)
+      if named not in (('builtins', 'slice'), ('__builtin__', 'slice')):   # the second is the name an older protocol gives it
+        raise refuse('it names something other than the slice type')
+      stack.append(_SLICE)
+    elif op == b'N':      # NONE
+      stack.append(None)
+    elif op in (b'K', b'M', b'J'):   # BININT1, BININT2, BININT
+      stack.append(number({b'K': 1, b'M': 2, b'J': 4}[op], signed=op == b'J'))
+    elif op == b'\x87':   # TUPLE3
+      items = (pop(), pop(), pop())[::-1]
+      if not all(item is None or type(item) is int for item in items):
+        raise refuse('a slice bound that is not a whole number or None')
+      stack.append(_Args(items))
+    elif op == b'R':      # REDUCE: here only ever "the slice type, of these three"
+      args, made = pop(), pop()
+      if made is not _SLICE or not isinstance(args, _Args):
+        raise refuse('it asks for something other than a slice to be made')
+      stack.append(slice(*args))   # made here, of three values checked above: nothing the bytes name is called
+    elif op == b's':      # SETITEM
+      value, key = pop(), pop()
+      put(key, value, stack[-1] if stack else None)
+    elif op == b'u':      # SETITEMS: every pair since the mark
+      if _MARK not in stack:
+        raise refuse('no start to its entries')
+      start = len(stack) - 1 - stack[::-1].index(_MARK)
+      items = stack[start + 1:]
+      del stack[start:]
+      if len(items) % 2:
+        raise refuse('an entry that is not a name and its slice')
+      for key, value in zip(items[::2], items[1::2], strict=True):
+        put(key, value, stack[-1] if stack else None)
+    elif op == b'.':      # STOP
+      if at != len(data) or len(stack) != 1 or not isinstance(stack[0], dict):
+        raise refuse('it does not end as one map')
+      return stack[0]
+    else:
+      raise refuse(f"instruction 0x{op[0]:02x}")
 
 
-def local_spec(onnx_path: str | Path, jetlink_dir: str | Path | None, sha256: str, nbytes: int) -> Any:
-  """What a model file says of itself, read here as JetLink's server would derive it and before the file is offered
-  to one: its inputs, its outputs and its slices. The pinned checkout's own reader walks the graph's description;
-  the slices are read by read_slices, since the file may be one nobody has a hash for. A file that cannot be read
-  so is not a model a server could be asked for, and is refused for that."""
+def pinned_spans(name: str | None, part: str = 'onnx') -> dict[str, tuple[int, int]] | None:
+  """The output slices a pin declares for a model (for a split model, for one of its two parts), or None."""
+  entry = pins.load()['models'].get(name or '')
+  declared = None if entry is None else entry.get('output_slices')
+  if declared is not None and set(entry.get('files', {})) != {'onnx'}:
+    declared = declared.get(part)
+  return None if declared is None else {key: (int(start), int(stop)) for key, (start, stop) in declared.items()}
+
+
+def held_spans(slices: Any, nelem: int, name: str | None, part: str = 'onnx') -> dict[str, tuple[int, int]]:
+  """A model's output slices as spans of its output. Where the model is pinned with its slices declared, the
+  declaration is the layout, and what the file or the server gives must come to exactly it, each slice resolved as
+  Python resolves one (a pinned model may write a bound from the end, and the declaration says where that is). A model
+  with no declaration has only what it gives, and that is held to be spans as given (_resolve_slices)."""
+  declared = pinned_spans(name, part)
+  if declared is None:
+    return _resolve_slices(slices, nelem)
+  plain = isinstance(slices, dict) and set(slices) == set(declared) and all(
+    isinstance(given, slice) and given.step in (None, 1) and all(bound is None or type(bound) is int for bound in (given.start, given.stop))
+    for given in slices.values())
+  if not plain or any(slices[key].indices(nelem)[:2] != span for key, span in declared.items()):
+    raise BackendError(f"{name} is pinned with its output slices declared, and the ones given are not those: it is not that model")
+  return declared
+
+
+def file_spans(raw: Any, nelem: int, name: str | None, part: str = 'onnx') -> dict[str, tuple[int, int]]:
+  """A model file's output slices as spans of its output: read by read_slices, never unpickled, and held as held_spans holds them."""
+  return held_spans(read_slices(raw), nelem, name, part)
+
+
+def layout_held(layout: 'Layout') -> None:
+  """Refuse a layout whose slices cannot be read as what they are named: a plan or an action of a width this tool
+  does not know, a slice it reads laid over another or over the hidden range, a span outside the output. The check
+  is the one a saved record is held to, made here before the layout is used."""
+  from tools.rivpilot.jetlink_bench import compare   # compare imports this module
+  problems = compare._layout_problems({'output_nelem': layout.output_nelem, 'slices': dict(layout.output_slices), 'hidden_range': layout.hidden_range})
+  if problems:
+    raise BackendError('; '.join(problems))
+
+
+def local_spec(onnx_path: str | Path, jetlink_dir: str | Path | None, sha256: str, nbytes: int, name: str | None = None) -> Any:
+  """What a model file says of itself, read here as JetLink's server would derive it: its inputs, its outputs and its
+  slices. The pinned checkout's own reader walks the graph's description; the slices are read by read_slices and
+  never unpickled. Under a pinned name the slices are the pin's (held_spans). A file that cannot be read so, or whose layout
+  cannot be read as what it names (layout_held), is refused: for the reference before it is run, for the link
+  before any server is reached."""
   try:
     meta = import_jetlink(jetlink_dir, 'jetlink.onnx_meta').parse_file(str(onnx_path))
     module = import_jetlink(jetlink_dir, 'jetlink.spec')
+    slices = read_slices(meta.props.get('output_slices'))
     spec = module.ModelSpec(sha256=sha256, nbytes=nbytes, frame_skip=module.DEFAULT_FRAME_SKIP, input_shapes=dict(meta.inputs),
-                            output_shapes=dict(meta.outputs), output_slices=read_slices(meta.props.get('output_slices')), checkpoint=meta.model_checkpoint)
+                            output_shapes=dict(meta.outputs), output_slices=slices, checkpoint=meta.props.get('model_checkpoint'))
     spec = dataclasses.replace(spec, extra_inputs=spec.extra_input_names)
-    layout_from_spec(spec, Path(onnx_path).stem)   # its frames, inputs and outputs can all be laid out, or it is refused here
+    layout_held(layout_from_spec(spec, name or Path(onnx_path).stem))   # its frames, inputs and outputs can all be laid out, or it is refused here
     return spec
   except BackendError as e:
-    raise BackendError(f"{Path(onnx_path).name} is not a model a server can be asked for: {e}") from e
+    raise BackendError(f"{Path(onnx_path).name} is not a model that can be run or asked for: {e}") from e
   except Exception as e:   # whatever a file that is not a driving model makes its readers raise
     said = str(e).strip().splitlines()[0] if str(e).strip() else ''
-    raise BackendError(f"{Path(onnx_path).name} is not a model a server can be asked for: {type(e).__name__}: {said}") from e
+    raise BackendError(f"{Path(onnx_path).name} is not a model that can be run or asked for: {type(e).__name__}: {said}") from e
 
 
 def _held_to_pin(name: str | None, checkpoint: Any, output_nelem: int | None, kind: str | None, nbytes: Any = None) -> None:
@@ -366,7 +524,7 @@ class ReferenceBackend(Backend):
   """
 
   def __init__(self, onnx_path: str | Path, jetlink_dir: str | Path | None, threads: int = 8, name: str | None = None):
-    spec = import_jetlink(jetlink_dir, 'jetlink.spec').spec_from_onnx(str(onnx_path))
+    spec = local_spec(onnx_path, jetlink_dir, *pins.sha256_file(onnx_path), name)   # read here: the file's slices are never unpickled
     ort: Any = importlib.import_module('onnxruntime')
     info = {'backend': 'onnxruntime-cpu', 'runtime_version': ort.__version__, 'threads': threads, 'sha256': spec.sha256,
             'nbytes': spec.nbytes, 'checkpoint': spec.checkpoint, 'layout': 'stateful' if spec.stateful else 'queued'}
@@ -430,6 +588,9 @@ class ReferenceBackend(Backend):
     return Reply(zero_hidden(output, self.layout), frame_id, server_ms=server_ms)
 
 
+SPLIT_OUTPUT = 'outputs'   # the name of the driving output in each graph of a split pair
+
+
 class SplitReferenceBackend(Backend):
   """An older small model shipped as a vision and a policy ONNX (GWM V9), on onnxruntime's CPU provider.
 
@@ -441,20 +602,31 @@ class SplitReferenceBackend(Backend):
   def __init__(self, vision_path: str | Path, policy_path: str | Path, jetlink_dir: str | Path | None, threads: int = 8,
                name: str = 'split'):
     meta = import_jetlink(jetlink_dir, 'jetlink.onnx_meta')
-    vision_meta, policy_meta = meta.parse_file(str(vision_path)), meta.parse_file(str(policy_path))
+    try:
+      # each file's slices are read by read_slices and never unpickled; under a pinned name they are the pin's
+      vision_meta, policy_meta = meta.parse_file(str(vision_path)), meta.parse_file(str(policy_path))
+      n_vision, n_policy = int(np.prod(vision_meta.outputs[SPLIT_OUTPUT])), int(np.prod(policy_meta.outputs[SPLIT_OUTPUT]))
+      slices = {k: v for k, v in file_spans(vision_meta.props.get('output_slices'), n_vision, name, 'vision').items() if k != 'pad'}
+      slices.update({k: (a + n_vision, b + n_vision) for k, (a, b) in file_spans(policy_meta.props.get('output_slices'), n_policy, name, 'policy').items()
+                     if k != 'pad'})
+      self.hidden = slices['hidden_state']
+      self.n_vision, self.n_policy = n_vision, n_policy
+      height, width = vision_meta.inputs['img'][-2:]
+      self.steps = policy_meta.inputs['features_buffer'][1]
+      self.feat_dim = policy_meta.inputs['features_buffer'][2]
+      self.desire_len = policy_meta.inputs['desire_pulse'][2]
+      self.takes_action_t = 'action_t' in policy_meta.inputs
+      self.layout = Layout(name=name, warped_shape=(2, 6, height, width), packed_nelem=self.desire_len + 4,
+                           output_nelem=n_vision + n_policy, hidden_range=self.hidden, output_slices=slices)
+      layout_held(self.layout)
+      if self.hidden[1] - self.hidden[0] != self.feat_dim or self.hidden[1] > n_vision:
+        raise BackendError(f"vision's hidden state is {self.hidden[1] - self.hidden[0]} values and the policy takes {self.feat_dim} a step")
+    except BackendError as e:
+      raise BackendError(f"{Path(vision_path).name} and {Path(policy_path).name} are not a split model that can be run: {e}") from e
+    except Exception as e:   # whatever files that are not a vision and a policy graph make their readers raise
+      said = str(e).strip().splitlines()[0] if str(e).strip() else ''
+      raise BackendError(f"{Path(vision_path).name} and {Path(policy_path).name} are not a split model that can be run: {type(e).__name__}: {said}") from e
     self.vision, self.policy = _session(vision_path, threads), _session(policy_path, threads)
-    n_vision, n_policy = int(np.prod(vision_meta.outputs['outputs'])), int(np.prod(policy_meta.outputs['outputs']))
-    slices = {k: v for k, v in _resolve_slices(vision_meta.output_slices, n_vision).items() if k != 'pad'}
-    slices.update({k: (a + n_vision, b + n_vision) for k, (a, b) in _resolve_slices(policy_meta.output_slices, n_policy).items() if k != 'pad'})
-    self.hidden = slices['hidden_state']
-    self.n_vision, self.n_policy = n_vision, n_policy
-    height, width = vision_meta.inputs['img'][-2:]
-    self.steps = policy_meta.inputs['features_buffer'][1]
-    self.feat_dim = policy_meta.inputs['features_buffer'][2]
-    self.desire_len = policy_meta.inputs['desire_pulse'][2]
-    self.takes_action_t = 'action_t' in policy_meta.inputs
-    self.layout = Layout(name=name, warped_shape=(2, 6, height, width), packed_nelem=self.desire_len + 4,
-                         output_nelem=n_vision + n_policy, hidden_range=self.hidden, output_slices=slices)
     ort: Any = importlib.import_module('onnxruntime')
     self.info = {'backend': 'onnxruntime-cpu', 'runtime_version': ort.__version__, 'threads': threads, 'layout': 'split',
                  'checkpoint': [vision_meta.model_checkpoint, policy_meta.model_checkpoint]}
@@ -476,7 +648,8 @@ class SplitReferenceBackend(Backend):
     img_q = np.concatenate([old_img_q[:, 1:], np.asarray(warped, np.uint8).reshape(2, 1, *old_img_q.shape[2:])], axis=1)
     desire_q = np.concatenate([old_desire_q[1:], desire[None]])
     frames = img_q[:, ::FRAME_SKIP].reshape(2, 1, -1, *img_q.shape[3:])
-    vision = np.asarray(self.vision.run(None, _feed(self.vision, {'img': frames[0], 'big_img': frames[1]}))[0], np.float32).reshape(-1)
+    # each graph is asked for its driving output by name: whichever of its outputs comes first is not taken for it
+    vision = np.asarray(self.vision.run([SPLIT_OUTPUT], _feed(self.vision, {'img': frames[0], 'big_img': frames[1]}))[0], np.float32).reshape(-1)
     if vision.size != self.n_vision:
       # said outright: a vision output as wide as the whole pair's would otherwise pass for the pair's. Nothing is kept
       return Reply(None, frame_id, server_ms=(time.perf_counter() - t0) * 1e3,
@@ -487,7 +660,7 @@ class SplitReferenceBackend(Backend):
               'features_buffer': feat_q[::FRAME_SKIP]}
     if self.takes_action_t:
       values['action_t'] = action_t
-    policy = np.asarray(self.policy.run(None, _feed(self.policy, values))[0], np.float32).reshape(-1)
+    policy = np.asarray(self.policy.run([SPLIT_OUTPUT], _feed(self.policy, values))[0], np.float32).reshape(-1)
     output = np.concatenate([vision, policy])
     server_ms = (time.perf_counter() - t0) * 1e3
     if policy.size != self.n_policy:
@@ -539,16 +712,17 @@ class LinkBackend(Backend):
     _pinned_protocol(self.protocol)
     self.link_error = import_jetlink(jetlink_dir, 'jetlink.transport.base').LinkError
     package = import_jetlink(jetlink_dir)
+    local = None
     if onnx_path is not None:
       # A file given here is what a server that lacks the model is sent. What can be told of it here is told before
       # any server is reached: that it is a model at all, that it is the pinned one's kind if it runs under a pinned
       # name, and that the frames to be sent (`frames`: their shape and the width of the packed inputs) are its own.
       # With no file the model is known by its hash alone, and the server's spec is the first word on it.
-      spec = local_spec(onnx_path, jetlink_dir, sha256, nbytes)
-      _held_to_pin(name, spec.checkpoint, int(spec.output_nelem), 'stateful' if spec.stateful else 'queued', nbytes)
-      if frames is not None and (tuple(frames[0]), int(frames[1])) != (tuple(spec.warped_shape), int(spec.packed_nelem)):
+      local = local_spec(onnx_path, jetlink_dir, sha256, nbytes, name)
+      _held_to_pin(name, local.checkpoint, int(local.output_nelem), 'stateful' if local.stateful else 'queued', nbytes)
+      if frames is not None and (tuple(frames[0]), int(frames[1])) != (tuple(local.warped_shape), int(local.packed_nelem)):
         raise BackendError(f"the frames to send are {tuple(frames[0])} with {frames[1]} packed inputs, and {Path(onnx_path).name} takes "
-                           + f"{tuple(spec.warped_shape)} with {int(spec.packed_nelem)}")
+                           + f"{tuple(local.warped_shape)} with {int(local.packed_nelem)}")
     try:
       self.client = client_module.JetlinkClient.open_tcp(host, port, name='rivpilot-jetlink-bench')
       hello = self.client.hello()
@@ -576,7 +750,17 @@ class LinkBackend(Backend):
     except BackendError:
       self.client.close()
       raise
-    self.layout = layout_from_spec(spec, name)
+    try:
+      self.layout = layout_from_spec(spec, name)
+    except BackendError:
+      self.client.close()
+      raise
+    # Before a frame is sent: where a file was read here, the server's account of the model is that reading, in every
+    # part; and under a pinned name its slices are the ones the pin declares, file or no file.
+    problem = self.agreement_problem(local, spec, self.layout, name, kind)
+    if problem:
+      self.client.close()
+      raise BackendError(problem)
     if stand_in and replace(self.layout, name=SYNTHETIC_LAYOUT.name) != SYNTHETIC_LAYOUT:
       # the stand-in's layout is fixed, and its record is held to it: a server that lays the outputs out otherwise is not it
       self.client.close()
@@ -590,6 +774,23 @@ class LinkBackend(Backend):
                                'note': 'a stated release or protocol was held to the pin; one the hello does not state could not be'},
                  'sha256': spec.sha256, 'requested_sha256': sha256, 'nbytes': spec.nbytes, 'checkpoint': spec.checkpoint,
                  'layout': kind, 'transport': 'tcp', 'host': host, 'stand_in': stand_in, 'server_verified': False}
+
+  @staticmethod
+  def agreement_problem(local: Any, spec: Any, layout: Layout, name: str, kind: str | None) -> str | None:
+    """Does what the server says of the model agree with what is known of it here? `local` is the reading of the file
+    given here (local_spec), or None when the model was asked for by hash alone."""
+    if local is None:   # asked for by hash alone: under a pinned name the server's slices were held to the pin's as its layout was made
+      return None
+    ours = layout_from_spec(local, name)
+    differs = [what for what, here, there in (('frames', ours.warped_shape, layout.warped_shape), ('packed inputs', ours.packed_nelem, layout.packed_nelem),
+                                              ('output width', ours.output_nelem, layout.output_nelem), ('hidden range', ours.hidden_range,
+                                                  layout.hidden_range),
+                                              ('output slices', ours.output_slices, layout.output_slices), ('checkpoint', local.checkpoint, spec.checkpoint),
+                                              ('kind of graph', 'stateful' if local.stateful else 'queued', kind)) if here != there]
+    if differs:
+      return (f"the server's account of the model differs from the file read here in its {', '.join(differs)}: "
+              + 'no frame is sent to a model that is not, by its own description, the one given')
+    return None
 
   @staticmethod
   def hello_problem(hello: Any, stand_in: bool, pinned: dict) -> str | None:
