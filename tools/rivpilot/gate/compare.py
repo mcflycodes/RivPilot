@@ -109,6 +109,22 @@ TOLERANCES = {
 PAIRED = {name for name in TOLERANCES if "_diff_" in name or name.endswith(("_mismatch_share", "_mismatch_s"))}
 # a control scenario is one where nothing should change at all
 CONTROL_SCALE = 0.25
+# The tolerance a command no step sees is held to, per wire signal: what two builds may differ by at their
+# worst frames, as this scenario has it.
+HIDDEN_FROM = {"angle": "wire_angle_diff_p95abs", "torque": "wire_torque_diff_p95abs", "accel": "wire_accel_diff_p95abs"}
+
+
+def effective_tolerances(manifest: Mapping, scenario: Mapping) -> dict[str, float]:
+  """The tolerances this scenario is held to: the built-in ones, replaced by the manifest's and then the
+  scenario's own, and a quarter of that in a control scenario. Everything that is held to a tolerance takes
+  it from here: a metric between the two builds, a replay against its recording, a command no step sees."""
+  scale = CONTROL_SCALE if scenario["kind"] == "control" else 1.0
+  merged = {**TOLERANCES, **manifest.get("tolerances", {}), **scenario.get("tolerances", {})}
+  return {name: value * scale for name, value in merged.items()}
+
+
+def hidden_tolerances(tolerances: Mapping[str, float]) -> dict[str, float]:
+  return {signal: tolerances[name] for signal, name in HIDDEN_FROM.items()}
 
 # Not steering, or not holding a request, where the recording did is as much a gap as a channel that is off.
 EVERY_KIND = {"assist_off_below_limit_longest_s": {"max": 0.1}, "lat_active_lost_longest_s": {"max": 0.1}, "long_active_lost_longest_s": {"max": 0.1}}
@@ -386,7 +402,9 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
   commits = commits or {}
   untrusted = untrusted or {}
   check_declarations(declared)
-  invalid = [f"baseline: {p}" for p in metrics.validity(base, scenario)] + [f"candidate: {p}" for p in metrics.validity(cand, scenario)]
+  tolerances = effective_tolerances(manifest, scenario)
+  hidden = hidden_tolerances(tolerances)
+  invalid = [f"baseline: {p}" for p in metrics.validity(base, scenario, hidden)] + [f"candidate: {p}" for p in metrics.validity(cand, scenario, hidden)]
   invalid += metrics.same_recording(base, cand, scenario)
   bounds = merged_bounds(BOUNDS, manifest, scenario, "bounds")
   settings = {k: bounds.pop(k) for k in SETTINGS if k in bounds}
@@ -396,8 +414,6 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
   invalid += lost_frames(lost, "the two builds")
   recorded = metrics.recorded_metrics(cand, scenario)
 
-  tolerances = {**TOLERANCES, **manifest.get("tolerances", {}), **scenario.get("tolerances", {})}
-  scale = CONTROL_SCALE if scenario["kind"] == "control" else 1.0
   rows = []
   # a metric only one build has is compared too: it is there for one and missing for the other
   for name in sorted(set(per_build["baseline"]) | set(per_build["candidate"]) | set(paired)):
@@ -414,13 +430,13 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
       status = "info"
     elif delta is None or (isinstance(delta, float) and math.isnan(delta)):
       status = "skipped"
-    elif abs(delta) <= tolerance * scale:
+    elif abs(delta) <= tolerance:
       status = "same"
     else:
       reason = is_declared(declared, scenario, name)
       status = "declared" if reason else "moved"
     rows.append({"metric": name, "baseline": b, "candidate": c, "delta": None if delta is None or not math.isfinite(delta) else delta,
-                 "appeared": delta is not None and math.isinf(delta), "tolerance": None if tolerance is None else tolerance * scale, "status": status})
+                 "appeared": delta is not None and math.isinf(delta), "tolerance": tolerance, "status": status})
 
   used = {role: metrics.channels_used(sig, scenario) for role, sig in (("baseline", base), ("candidate", cand))}
   checks = []
@@ -434,7 +450,7 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
       check["baseline_status"] = check["status"] = f"not applicable (no {channel} channel in the recording or either replay)"
     if check["status"] == "fail" and check["baseline_status"] == "fail":
       # known, unless the candidate is further out than the baseline by more than the metric may move
-      check["worsened"] = beyond(c, limit) - beyond(b, limit) > tolerances.get(name, 0.0) * scale
+      check["worsened"] = beyond(c, limit) - beyond(b, limit) > tolerances.get(name, 0.0)
     checks.append(check)
   recorded_by = scenario.get("recorded_commit")
   checks += recorded_checks(scenario, manifest, recorded, commits)

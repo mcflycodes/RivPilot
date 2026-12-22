@@ -168,8 +168,13 @@ kept in memory, never on disk. If that build's worker cannot read it, the other 
 result is taken only when a worker of this run has read the recording and said whose car it is (or that the
 recording names none) and the recording still holds the bytes this run first read. What a worker said counts
 for that only once it has ended well, in a sandbox whose receipt was verified, with everything it wrote read
-to the end: a line from a worker that then fails, is killed, or ran with no sandbox confirmed settles nothing. Otherwise the scenario is
-replayed, and the replay's own worker says it.
+to the end: a line from a worker that then fails, is killed, or ran with no sandbox confirmed settles nothing.
+And it counts only for the bytes it was said of: the worker names the digest of every segment as it read
+them, each read to its end, and they have to be the digests this run first read. A worker that read other
+bytes, read a recording only as far as its log reader could decode it, or cannot read the car's number has
+told the run nothing; a number that cannot be read is not a car without one. Last of all the build's tree is
+read once more: a kept result is taken only while the tree is still what the gate named the build by.
+Otherwise the scenario is replayed, and the replay's own worker says it.
 
 A recording whose bytes change while the gate runs is another recording under the same name. From then on the
 run does not know whose car it is, whatever it was told before and whatever a worker says after: what is
@@ -247,6 +252,11 @@ value of its own to hold to a limit, and how far apart the builds may be is its 
 Kinds: `red_light`, `stop_sign`, `stopped_lead`, `sharp_turn`, `crawl`, `lane_keep`, `green_light`,
 `control`. A `control` scenario is a window where nothing is expected to change; its tolerances are a
 quarter of the usual ones.
+
+A scenario has one set of tolerances: the built-in ones, replaced by the manifest's and then by its own, and
+a quarter of that in a `control` scenario. Everything held to a tolerance is held to that set: a metric
+between the two builds, the replay of the recording's build against the recording, and a wire command no
+step of the comparison sees.
 
 Every number in a manifest has to be a finite number: a window, a tolerance or a limit that is not one is
 refused when the manifest is read. A limit is `{"max": x}`, `{"min": x}` or both, with the min not above the
@@ -391,7 +401,7 @@ Per build, over the window:
 | `assist_off_past_limit_share` | The same with the wheel past the limit. |
 | `angle_channel_share`, `torque_channel_share` | Share of the wanted time each channel is requested. |
 | `angle_cmd_rate_peak`, `angle_cmd_reversals` | Angle request rate, averaged over 0.2 s, and how often it swings from one direction to the other. A rate is taken wherever the angle channel steers through one whole 0.2 s, however short the window. Where it never does there is no rate, which is not a rate of zero: the metric has no value, and a kind with a limit on it is `INVALID`. Reversals take two rates in a row, so 0.2 s and one step more. A rate rests on the frames the build sent, by their own times, and not on a frame held from step to step: every step of an interval has to have a frame no older than 50 ms behind it. A request that is in force at a step only because an older frame is still held there leaves the metric without a value for the whole window. The recording's own angle request is held to its frames the same way wherever one of these two has a limit: both builds are replayed against it, so a recorded request held on an older frame makes the scenario `INVALID`. |
-| `angle_start_step_max` | Largest gap between the first angle request of a stint and the wheel. |
+| `angle_start_step_max` | Largest gap between the first angle request of a stint and the wheel. A stint starts where the channel is on at a step and was not one step before; for the first step of the window that is the step before the window. A stint that was already going on then is no start. Where the channel is on at the first step and has no frame a step before, whether it starts there is not known: the metric has no value, which is not a start step of zero. |
 | `torque_cmd_peak` | Largest torque request. |
 
 A channel a build never uses in the window has no request to measure, so its metrics have no value. No value
@@ -499,7 +509,7 @@ or setting clears this, and it is the same with and without `--strict`:
   a value the profile does not define; a wire signal does something between two steps of the comparison
   that no step sees (it is switched on and off again, or off and on again, or a request in force lies
   outside the values of the frames in force around it by more than two builds may differ at their worst
-  frames, or has no frame in force that a step sees on either side; a frame before the window that the first
+  frames in this scenario (its own p95 tolerance for that signal, a quarter of it in a `control`), or has no frame in force that a step sees on either side; a frame before the window that the first
   step does not hold is not such a frame); a request is in force in a `sendcan` message its sender marked not
   valid (frames that are off in such messages count as messages not valid, like any series);
   a wire signal has no frame in the window and its last frame before the window is not plainly off (a
@@ -529,8 +539,8 @@ or setting clears this, and it is the same with and without `--strict`:
   made it. A red light with no stop in the window, a stopped lead with no vehicle ahead, an approach that is
   entirely below 3 m/s, or one the recorded system never controlled, tests nothing.
 - The replay of the build that made the recording does not reproduce the recording. Its activity, channels,
-  wire requests, plan and lead are compared with the recorded ones, with the tolerances between builds as the
-  limits. A replay that is further from its own recording than two builds may be from each other measures
+  wire requests, plan and lead are compared with the recorded ones, with the scenario's tolerances between
+  builds as the limits (a quarter of the usual ones in a `control`). A replay that is further from its own recording than two builds may be from each other measures
   the replay and not the build.
 
 Whether a limit applies is stated, never inferred from a missing value:

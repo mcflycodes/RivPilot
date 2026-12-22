@@ -50,6 +50,9 @@ CARD_HZ = 100
 # A line the worker prints that starts with this is for the runner alone: the texts it has to keep out of
 # everything it writes. The runner never writes the line itself.
 SECRETS_LINE = "\x1egate-keep-out:"
+# and with it, on a line of its own before it: the digest of every segment's bytes as this worker read them, and
+# whether each was read to its end. What the worker says of the car is said of those bytes and no others.
+READ_LINE = "\x1egate-read:"
 # A vehicle identification number: 17 characters, no I, O or Q, at least one letter. In either case, because a
 # label or a file name may hold one in lower case, and standing alone between anything that is not a letter or
 # a digit: an underscore sets one apart as a space does.
@@ -306,18 +309,28 @@ def read_segment(segment):
   return bytes(data), hashlib.sha256(data).hexdigest()
 
 
-def load_messages(segments, t0, t1):
+def load_messages(segments, t0, t1, cut=None):
   """All messages of the listed segments, cut to [t0, t1] in log seconds, and the digest of each segment's
   bytes as read. carParams and initData are always kept: the engine reads the car from the first carParams,
-  wherever it is."""
+  wherever it is.
+
+  cut: a list that is given the place of every segment that was not read to its end. A log reader that meets
+  events it cannot decode stops there and says so in a warning only: what it gives is then the start of the
+  bytes named by the digest and not all of them. Such a recording is replayed as far as it was read, as ever;
+  what is said of the car it holds is not said of the whole of it."""
+  import warnings
   from openpilot.tools.lib.logreader import LogReader
   if not callable(getattr(LogReader, "from_bytes", None)):
     raise RuntimeError("this build's log reader cannot read a recording from bytes, so what it read could not be named")
   msgs, digests = [], []
-  for segment in segments:
+  for place, segment in enumerate(segments):
     data, digest_ = read_segment(segment)
     digests.append(digest_)
-    msgs.extend(LogReader.from_bytes(data))
+    with warnings.catch_warnings(record=True) as said:
+      warnings.simplefilter("always")
+      msgs.extend(LogReader.from_bytes(data))
+    if said and cut is not None:
+      cut.append(place)
   msgs.sort(key=lambda m: m.logMonoTime)
   lo = -np.inf if t0 is None else t0 * 1e9
   hi = np.inf if t1 is None else t1 * 1e9
@@ -815,11 +828,21 @@ def car_identity(msgs):
     dbc_name = PLATFORMS[fingerprint].config.dbc_dict[Bus.pt]
   except Exception:
     dbc_name = None
+  # A number that cannot be read is not a car without one: None, where a recording that names none gives "".
   try:
-    vin = str(cp.carVin)
+    vin = cp.carVin
+    vin = None if vin is None else str(vin)
   except Exception:
-    vin = ""
+    vin = None
   return str(cp.brand), fingerprint, recorded, dbc_name, vin
+
+
+def tell_runner(vin, digests, cut):
+  """Say whose car the recording is, and of which bytes that is said. A number that could not be read is not
+  said to be none: nothing is said of the car then, and the runner knows as little as before."""
+  print(READ_LINE + json.dumps({"segments_sha256": list(digests), "whole": not cut}), flush=True)
+  if vin is not None:
+    print(SECRETS_LINE + json.dumps([vin] if vin else []), flush=True)
 
 
 def merge_stage(arrays, new, names):
@@ -849,16 +872,17 @@ def run(job):
       raise RuntimeError("pre_roll_s and post_roll_s have to be finite and not negative: the replay runs from before the window to after it")
     t0 = None if window[0] is None else window[0] - pre
     t1 = None if window[1] is None else window[1] + post
-    msgs, meta["segments_sha256"] = load_messages(job["segments"], t0, t1)
+    cut: list = []
+    msgs, meta["segments_sha256"] = load_messages(job["segments"], t0, t1, cut)
     if not any(m.which() == "can" for m in msgs):
       raise RuntimeError("no CAN in the replay range")
     brand, fingerprint, recorded, dbc_name, vin = car_identity(msgs)
-    secrets.append(vin)
     if vin:
+      secrets.append(vin)
       hide = redact  # the car is read and its number is known: it is looked for by value from here on
     if job.get("tell_runner"):
       # for the runner, which filters what this worker and its processes print and has only this to go by
-      print(SECRETS_LINE + json.dumps([vin] if vin else []), flush=True)
+      tell_runner(vin, meta["segments_sha256"], cut)
     profile = (job.get("wire_profiles") or {}).get(brand)
     if profile and not dbc_name:
       raise RuntimeError(f"this build names no DBC for the recorded car ({fingerprint}), so the frames it sends cannot be read")
@@ -930,12 +954,21 @@ def identify(job):
   this when it reuses a result: no replay runs then, and without it the runner would not know the number it
   has to keep out of what it writes."""
   try:
-    msgs, _ = load_messages(job["segments"], 0.0, 0.0)  # carParams is kept whatever the range
+    cut: list = []
+    msgs, digests = load_messages(job["segments"], 0.0, 0.0, cut)  # carParams is kept whatever the range
     vin = car_identity(msgs)[4]
   except Exception as e:
     print(f"the recorded car could not be read: {type(e).__name__}", flush=True)
     return False
-  print(SECRETS_LINE + json.dumps([vin] if vin else []), flush=True)
+  # Nothing replays here, so this is all the run has of the recording: it has to be all of it, and say
+  # whose car it is. Part of a recording, or a car whose number cannot be read, is no answer.
+  if cut:
+    print("the recording could not be read to its end, so whose car it holds is not known", flush=True)
+    return False
+  if vin is None:
+    print("the number of the recorded car could not be read", flush=True)
+    return False
+  tell_runner(vin, digests, cut)
   return True
 
 

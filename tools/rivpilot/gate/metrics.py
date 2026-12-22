@@ -335,13 +335,17 @@ def recorded_inputs(scenario: Mapping) -> dict[tuple[str, str], tuple[str, ...]]
   return out
 
 
-def validity(sig: Signals, scenario: Mapping) -> list[str]:
+def validity(sig: Signals, scenario: Mapping, hidden: Mapping[str, float] | None = None) -> list[str]:
   """Reasons this replay output cannot be judged. Empty when it can.
+
+  hidden: per wire signal, how far a command no step sees may lie outside the commands around it; the
+  comparison gives what its own tolerances for this scenario come to (HIDDEN_COMMAND when nothing is given).
 
   Every metric below holds the last value of a series, so a series that stopped, started late or holds
   something that is not a number would be compared as if it were steady. None of that is a measurement, and
   a scenario with any of it is not judged."""
   t0, t1 = (float(x) for x in scenario["window"])
+  hidden = HIDDEN_COMMAND if hidden is None else hidden
   out = []
   needed = {key: tuple(columns) for key, columns in REQUIRED.items()}
   for key, columns in recorded_inputs(scenario).items():
@@ -385,7 +389,7 @@ def validity(sig: Signals, scenario: Mapping) -> list[str]:
           out.append(f"{prefix}/wire/{name} has a request in force in a message its sender marked not valid")
       _, cmd = sig.raw(prefix, f"wire/{name}", "cmd")
       if len(enable) == len(t) == len(cmd):
-        switches, excursions = hidden_changes(t, enable, cmd, make_grid(t0, t1), HIDDEN_COMMAND.get(name, 0.0), t1)
+        switches, excursions = hidden_changes(t, enable, cmd, make_grid(t0, t1), float(hidden.get(name, 0.0)), t1)
         if switches:
           out.append(f"{prefix}/wire/{name} is switched {switches} times between two steps of the comparison, where no step sees it")
         if excursions:
@@ -394,8 +398,23 @@ def validity(sig: Signals, scenario: Mapping) -> list[str]:
   return out
 
 
+def first_step_start(sig: Signals, grid: np.ndarray, prefix: str, name: str) -> bool | None:
+  """Whether a wire signal's request starts on the first step of the window: it is in force there and was not
+  one step before. False when it is not in force there, or was in force the step before as well. None when it
+  is in force there and nothing is known of the step before, because the signal has no frame that early:
+  that is neither a request that goes on nor one that starts."""
+  if len(grid) == 0 or not wire_on(sig, grid[:1], prefix, name)[0]:
+    return False
+  before = sig.on(np.array([grid[0] - DT]), prefix, f"wire/{name}", "enable")[0]
+  if not np.isfinite(before):
+    return None
+  return bool(before != 1.0)
+
+
 # How far a command no step sees may lie outside the commands the steps do see on either side of it before it
 # counts as hidden: what two builds may differ by at their worst frames (the p95 tolerances of the comparison).
+# These are the built-in ones. The comparison passes its own for each scenario, which follow the manifest's
+# and the scenario's tolerances and the scale of a control scenario (compare.hidden_tolerances).
 HIDDEN_COMMAND = {"angle": 1.5, "torque": 30.0, "accel": 0.3}
 
 
@@ -526,8 +545,17 @@ def steering_metrics(sig: Signals, scene: Scene, limit_deg: float) -> dict[str, 
       out["angle_cmd_rate_peak"] = float(np.abs(rate).max())
       if max(stop - start for start, stop in runs(steady)) > 1:
         out["angle_cmd_reversals"] = float(reversals(rate, RATE_DEADBAND))
+  # A stint starts where the channel is on at a step and was not the step before. For the first step of the
+  # window the step before lies outside it, and is looked at all the same: a stint that starts exactly there
+  # is measured like any other, one that was going on is no start, and one of which nothing earlier is known
+  # has no value, which is not a start step of zero.
   starts = np.flatnonzero(angle_on[1:] & ~angle_on[:-1]) + 1
-  if len(starts):
+  first = first_step_start(sig, grid, "out", "angle")
+  if first:
+    starts = np.concatenate(([0], starts))
+  if first is None:
+    out["angle_start_step_max"] = NAN
+  elif len(starts):
     out["angle_start_step_max"] = float(np.nanmax(np.abs(cmd[starts] - scene.wheel[starts])))
   return out
 

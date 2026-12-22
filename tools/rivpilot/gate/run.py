@@ -37,7 +37,7 @@ if str(ROOT) not in sys.path:
   sys.path.insert(0, str(ROOT))
 
 from tools.rivpilot.gate import compare, isolation, manifest as manifest_lib, report as report_lib
-from tools.rivpilot.gate.inbuild.worker import RECEIPT, SECRETS_LINE, redact, redact_unknown
+from tools.rivpilot.gate.inbuild.worker import READ_LINE, RECEIPT, SECRETS_LINE, redact, redact_unknown
 from tools.rivpilot.gate.metrics import Signals
 from tools.rivpilot.gate.wire import WIRE_PROFILES
 
@@ -454,6 +454,13 @@ def copy_redacted(source, log_path: Path, recordings: Recordings, key: tuple | N
     try:
       for raw in iter(source.readline, b""):
         line = raw.decode(errors="replace")
+        if line.startswith(READ_LINE):
+          # of which bytes the worker says what it says of the car: noted, never written
+          with contextlib.suppress(ValueError):
+            read = json.loads(line[len(READ_LINE):])
+            if said is not None and isinstance(read, dict):
+              said["read"], said["whole"] = read.get("segments_sha256"), read.get("whole") is True
+          continue
         if line.startswith(SECRETS_LINE):
           with contextlib.suppress(ValueError):
             texts = json.loads(line[len(SECRETS_LINE):])
@@ -498,7 +505,9 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
       identify(build, job, out_dir, timeout_s, recordings)
       # A kept result is taken only when a worker of this run, in this run's sandbox, read the recording now
       # and said whose car it is, and the recording still is the one that was read. Else it is replayed.
-      if (recordings.knows(car) or recordings.has_none(car)) and recordings.still(car):
+      # And the tree is read once more, last of all: the worker that was asked ran in it, and what is kept is
+      # this build's only while the tree still is what the gate named the build by.
+      if (recordings.knows(car) or recordings.has_none(car)) and recordings.still(car) and tree_changed(build) is None:
         return {**earlier, "reused": True}
   # whatever an earlier run left is gone before this one starts, and is never given this run's key
   with published(out_dir):
@@ -624,7 +633,7 @@ def work_in(own: Path, build: dict, job: dict, timeout_s: float, recordings: Rec
     # Whose car the recording is counts for the run only from a worker that ended well in a sandbox whose
     # receipt was verified, and whose every line has been read: not from a line that came before the worker
     # failed, was killed, or turned out to have run with no sandbox confirmed.
-    heard = heard if failure is None and drained else {}
+    heard = heard if failure is None and drained and read_as_known(heard, job["segments"], recordings) else {}
     if heard.get("told"):
       recordings.told(car)
     elif heard.get("none"):
@@ -632,6 +641,19 @@ def work_in(own: Path, build: dict, job: dict, timeout_s: float, recordings: Rec
     if not recordings.knows(car):
       recordings.told(car, False)
   return failure
+
+
+def read_as_known(heard: dict, segments: list, recordings: Recordings) -> bool:
+  """Whether what a worker said of a recording's car was said of the recording this run knows: it named the
+  digest of every segment as it read them, each read to its end, and they are the digests this run first
+  read. A worker that does not say what it read, read part of it, or read other bytes has told the run
+  nothing of the car. (A recording that is fetched has no digest here; nothing kept of one is ever reused.)"""
+  read = heard.get("read")
+  if heard.get("whole") is not True or not isinstance(read, list) or len(read) != len(segments):
+    return False
+  if not all(isinstance(d, str) and len(d) == 64 for d in read):
+    return False
+  return all(known is None or known == got for known, got in zip((recordings.identity(s) for s in segments), read, strict=True))
 
 
 def checked_result(own: Path, nonce: str, segments: list, failure: str | None) -> tuple[dict, bytes | None, str | None, dict]:
