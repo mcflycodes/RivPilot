@@ -483,6 +483,17 @@ the first frame in force after the press to the first that is not, or to the mom
 inside the window counts. And two builds read one recording when they have its messages sample for sample,
 at the same times, each valid or not in both, not only the same values at the steps.
 
+These events are established on the samples first and only then put on the steps. A rest after the last step
+and inside the window is a rest of the window. Each press of the brake is one press, as long as it was: two
+that a step cannot tell apart are two. A braking a build asked for holds from the first frame at or below the
+braking threshold to the first that is not, so 249 ms of it are not a quarter of a second, and two brakings
+are one when the frames between them are less than a second apart. A moment the manifest names (`rest_t`,
+`takeover_t`) is held against what the car said last at that moment, not against the nearest step. The radar
+message in force at rest has to be valid whether or not it shows a vehicle: one that is not valid does not
+show the road open. And an event rests on messages that are vouched for: where the car's message the truck
+came to rest by, or one a judged press begins or ends by, is not valid, or a request is in force in a frame
+with a wrong length or checksum, the scenario is `INVALID`.
+
 Times are whole nanoseconds, as a recording has them, and are counted as such by the worker that cuts the
 window out of the recording and by the comparison alike: a sample exactly at the edge of a window, or at the
 step between the approach and what follows it, is on the side its nanosecond is on, however the time was
