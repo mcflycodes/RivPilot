@@ -263,7 +263,7 @@ REQUIRED = {
   ("out", "radarState"): ("lead0.status", "msgValid"),
   ("out", "vehicleParameters"): ("angleOffsetDeg", "msgValid"),
 }
-WIRE_COLUMNS = ("enable", "cmd", "ok")
+WIRE_COLUMNS = ("enable", "cmd", "ok", "msgValid")
 STEERING = ("angle", "torque")
 
 
@@ -376,6 +376,13 @@ def validity(sig: Signals, scenario: Mapping) -> list[str]:
       out += series_problems(sig, prefix, f"wire/{name}", WIRE_COLUMNS, t0, t1)
       if len(enable) == len(t) and np.any(~np.isin(enable[in_force(t, t0, t1)], (0.0, 1.0))):
         out.append(f"{prefix}/wire/{name} has an enable value the wire profile does not define")
+      # A message its sender marked not valid is no evidence of a request: a frame in force in one is not
+      # counted as steering or braking that was asked for, and not passed over either.
+      _, sent_valid = sig.raw(prefix, f"wire/{name}", "msgValid")
+      if len(enable) == len(t) == len(sent_valid):
+        held = in_force(t, t0, t1)
+        if np.any((enable[held] == 1.0) & ~(sent_valid[held] > 0.5)):
+          out.append(f"{prefix}/wire/{name} has a request in force in a message its sender marked not valid")
       _, cmd = sig.raw(prefix, f"wire/{name}", "cmd")
       if len(enable) == len(t) == len(cmd):
         switches, excursions = hidden_changes(t, enable, cmd, make_grid(t0, t1), HIDDEN_COMMAND.get(name, 0.0), t1)
@@ -413,6 +420,9 @@ def hidden_changes(t: np.ndarray, enable: np.ndarray, cmd: np.ndarray, grid: np.
   are of the window and no step sees them; no step follows them either, so the frame before them is all there
   is to hold them against, and any switch among them is hidden. Nothing after the end is looked at.
 
+  Every frame a run is held against is one a step sees. A frame before the window that the first step does
+  not hold (another frame follows it before or at that step) is no reference, whatever it carries.
+
   A signal's first frame ever has nothing before it: until then nothing was on the bus, which is no request.
   So a signal that appears in force in frames no step sees is a switch nobody saw, also when it is one frame."""
   if len(t) == 0 or len(grid) == 0:
@@ -424,9 +434,12 @@ def hidden_changes(t: np.ndarray, enable: np.ndarray, cmd: np.ndarray, grid: np.
   switches = excursions = 0
   for start, stop in runs(unseen):
     # What the run starts from: the frame before it, or nothing on the bus at all, which is no request. What
-    # it ends on brackets it only when a step sees that frame: one from after the window does not.
-    before = [start - 1] if start > 0 else []
-    after = [stop] if stop < len(t) and t[stop] <= end else []
+    # it ends on brackets it only when a step sees that frame: one from after the window does not. Neither
+    # does one from before the window that no step holds: with two frames before the first step, the first
+    # step shows the later one, and the earlier is as unseen as the run itself. A run that starts from such
+    # a frame starts from nothing the comparison has.
+    before = [start - 1] if start > 0 and seen[start - 1] else []
+    after = [stop] if stop < len(t) and t[stop] <= end and seen[stop] else []
     first = enable[start - 1] if before else 0.0
     states = [first, *enable[start:stop], *(enable[i] for i in after)]
     shown = int(bool(after) and first != enable[after[0]])

@@ -62,7 +62,10 @@ def git(tree: Path, *args: str) -> str | None:
 
 def git_bytes(tree: Path, *args: str) -> bytes | None:
   try:
-    done = subprocess.run(["git", "-C", str(tree), *args], capture_output=True, timeout=120)
+    # Objects as they are stored: a replacement (git replace, refs/replace) or a graft would have every
+    # command below answer for another object than the commit names, here and in every git it starts.
+    done = subprocess.run(["git", "--no-replace-objects", "-C", str(tree), *args], capture_output=True, timeout=120,
+                          env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull})
   except (OSError, subprocess.TimeoutExpired):
     return None
   return done.stdout if done.returncode == 0 else None
@@ -439,7 +442,9 @@ def copy_redacted(source, log_path: Path, recordings: Recordings, key: tuple | N
 
   A number is recognised by its shape, which a number run together with other letters or digits does not
   have. The worker knows the car's own number and says so on a line of its own; that line is not written, and
-  from then on the number is taken out wherever it stands. Until that line comes the number is not known and
+  from then on the number is taken out wherever it stands in what this worker writes. That the run knows the car
+  (and may reuse a kept result of its recording) is not settled here, by a line on a pipe: work_in settles it
+  when the worker has ended well in a sandbox that was confirmed. said notes what this worker said. Until that line comes the number is not known and
   cannot be looked for: a line written before it, or by a worker that never read the car, is written without
   any run of letters and digits that could hold the number. The same goes for a car the recording gives no
   number for. key names the recording, so the run knows whose
@@ -456,12 +461,11 @@ def copy_redacted(source, log_path: Path, recordings: Recordings, key: tuple | N
             # a car without a number on record is not a car whose number is known: nothing can be looked for
             # by value then, and what is written about it stays as careful as before the line came
             if isinstance(texts, list) and any(isinstance(text, str) and len(text) >= 6 for text in texts):
-              recordings.told(key)
               known = True
               if said is not None:
                 said["told"] = True  # this worker read the car and named its number: said, for this worker alone
-            elif texts == []:
-              recordings.has_none(key, True)
+            elif texts == [] and said is not None:
+              said["none"] = True
           continue
         log.write(redact(line, recordings.secrets()) if known else redact_unknown(line, recordings.secrets()))
         log.flush()
@@ -515,7 +519,7 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
       # What a failed worker wrote is cleared by the number only when that very worker read the car and named
       # it, and the recording still is the one this run read. A number another worker named is some other
       # reading's: this worker may have read another car, and then nothing here knows what to look for.
-      said["sure"] = bool(recordings.still(car) and said.get("told") and recordings.knows(car))
+      said["sure"] = bool(recordings.still(car) and said.get("told"))
       hide = redact if said["sure"] else redact_unknown
       out = {"status": "error", "error": hide(str(failure), recordings.secrets()), "seconds": meta.get("seconds")}
       with published(out_dir):
@@ -533,7 +537,7 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
     # worker filters what it keeps; it is filtered here again, because nothing leaves the run's directory raw.
     with contextlib.suppress(OSError):
       os.replace(own / "worker.log", out_dir / "worker.log")
-    sure = said.get("sure", bool(said.get("told") and recordings.knows(car)))
+    sure = said.get("sure", bool(said.get("told")))
     for kept in own.glob("*.stderr.txt"):
       with contextlib.suppress(OSError):
         write_whole(out_dir / kept.name, (redact if sure else redact_unknown)(kept.read_text(errors="replace"), recordings.secrets()).encode())
@@ -581,6 +585,8 @@ def work_in(own: Path, build: dict, job: dict, timeout_s: float, recordings: Rec
   for name in ("TMPDIR", "TEMP", "TMP"):
     env.pop(name, None)
   failure = None
+  heard: dict = {} if said is None else said
+  drained = False
   try:
     job_path.touch(mode=0o600)
     job_path.write_text(json.dumps(job))  # it holds the device params
@@ -595,7 +601,7 @@ def work_in(own: Path, build: dict, job: dict, timeout_s: float, recordings: Rec
     elif proc is None:
       failure = "the run was stopped before this replay started"
     else:
-      copier = threading.Thread(target=copy_redacted, args=(proc.stdout, own / "worker.log", recordings, car, said), daemon=True)
+      copier = threading.Thread(target=copy_redacted, args=(proc.stdout, own / "worker.log", recordings, car, heard), daemon=True)
       copier.start()
       try:
         # the worker's own status, and whether it ran isolated, are in the sandbox's receipt
@@ -608,12 +614,21 @@ def work_in(own: Path, build: dict, job: dict, timeout_s: float, recordings: Rec
         recordings.done(proc)
         # every process that held the pipe is gone with the group; one that left the group cannot hold the run up
         copier.join(LOG_DRAIN_S)
-        if proc.stdout is not None and not copier.is_alive():
+        drained = not copier.is_alive()
+        if proc.stdout is not None and drained:
           proc.stdout.close()
   except OSError as e:
     failure = f"worker could not be started: {e}"
   finally:
     job_path.unlink(missing_ok=True)
+    # Whose car the recording is counts for the run only from a worker that ended well in a sandbox whose
+    # receipt was verified, and whose every line has been read: not from a line that came before the worker
+    # failed, was killed, or turned out to have run with no sandbox confirmed.
+    heard = heard if failure is None and drained else {}
+    if heard.get("told"):
+      recordings.told(car)
+    elif heard.get("none"):
+      recordings.has_none(car, True)
     if not recordings.knows(car):
       recordings.told(car, False)
   return failure

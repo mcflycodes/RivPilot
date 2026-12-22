@@ -152,6 +152,10 @@ held valid for a file monitor) is left out of every diff, so a change to it woul
 or a submodule with such a file has no identity: it is not taken for its commit, nothing replayed from it is
 reused, and `--release` refuses it. Clear the flag to use the tree.
 
+Objects are read as they are stored. An object git was told to take for another (`git replace`, a graft) is
+not: every git command the gate starts, and every git that one starts in a submodule, runs with replacement
+off, so a committed file replaced by a changed one is a change like any other.
+
 When any of these is unknown the replay is never reused and its output gets no key: a tree that is not the
 top of a git checkout, a submodule that is not checked out, a recording given as a URL or one that cannot be
 read. The report says so. Files git ignores (build outputs, caches, the environment) are not part of the key:
@@ -162,7 +166,9 @@ A run that reuses a result starts no replay for it, so no replay tells the run w
 of. The run asks a worker of that build for the car's identification number alone, once per recording; it is
 kept in memory, never on disk. If that build's worker cannot read it, the other build's is asked. A kept
 result is taken only when a worker of this run has read the recording and said whose car it is (or that the
-recording names none) and the recording still holds the bytes this run first read. Otherwise the scenario is
+recording names none) and the recording still holds the bytes this run first read. What a worker said counts
+for that only once it has ended well, in a sandbox whose receipt was verified, with everything it wrote read
+to the end: a line from a worker that then fails, is killed, or ran with no sandbox confirmed settles nothing. Otherwise the scenario is
 replayed, and the replay's own worker says it.
 
 A recording whose bytes change while the gate runs is another recording under the same name. From then on the
@@ -338,7 +344,7 @@ length and checksum, from the first control cycles of the replay and no later mo
 - **Steering was already on the angle channel.** The port starts an angle request only when the rack reports
   the channel free. A rack that is already steering on it never does, so a port started mid-drive would take
   the torque channel and stay there. If the recording's first control cycle asked for steering and sent a
-  well-formed angle frame that is on, then once, in the first second and not before that recorded moment,
+  well-formed angle frame that is on, in a `sendcan` message that is itself marked valid, then once, in the first second and not before that recorded moment,
   (the first second of the replay in the recording's time, which the worker reads from the recording, and no
   more than 100 cycles of the port: a port that runs few cycles in that second is given nothing after it)
   when the car's own messages show the rack steering on that channel with no fault, no hands on the wheel,
@@ -493,7 +499,9 @@ or setting clears this, and it is the same with and without `--strict`:
   a value the profile does not define; a wire signal does something between two steps of the comparison
   that no step sees (it is switched on and off again, or off and on again, or a request in force lies
   outside the values of the frames in force around it by more than two builds may differ at their worst
-  frames, or has no frame in force that a step sees on either side);
+  frames, or has no frame in force that a step sees on either side; a frame before the window that the first
+  step does not hold is not such a frame); a request is in force in a `sendcan` message its sender marked not
+  valid (frames that are off in such messages count as messages not valid, like any series);
   a wire signal has no frame in the window and its last frame before the window is not plainly off (a
   request held from before the window would count as in force throughout, measured nowhere); the first sample the window starts on is more than 0.5 s older than the next one
   (a series that resumes just inside the window after a long gap); the recording has no steering frames; the recording has frames of a

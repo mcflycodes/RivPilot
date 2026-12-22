@@ -50,7 +50,8 @@ if json.loads(Path(sys.argv[1]).read_text()).get("identify"):
     sys.exit(1)
   # the car is read: its number, or that it has none on record
   print("\x1egate-keep-out:" + json.dumps([] if mode == "no-number" else [os.environ.get("GATE_FAKE_CAR") or "ODDCAR0002"]), flush=True)
-  sys.exit(0)
+  # (or it says so and then fails all the same)
+  sys.exit(int(os.environ.get("GATE_FAKE_IDENTITY_ENDS", "0")))
 if sync:  # two workers in step: neither reads its job before both are running
   (Path(sync) / f"{tree.name}.started").touch()
   wait_for("go")
@@ -141,9 +142,9 @@ series("log", "carState", vEgo=20, aEgo=0, steeringAngleDeg=0, brakePressed=0, c
 series("log", "modelV2", laneLeftY=-1.8, laneRightY=1.8, laneLeftProb=0.9, laneRightProb=0.9, msgValid=1)
 for prefix in ("log", "out"):
   series(prefix, "carControl", latActive=1, longActive=1, accel=0, curvature=0, msgValid=1)
-  series(prefix, "wire/angle", enable=1, cmd=1.0 + (shift if prefix == "out" else 0.0), ok=1)
-  series(prefix, "wire/torque", enable=0, cmd=0, ok=1)
-  series(prefix, "wire/accel", enable=1, cmd=0, ok=1)
+  series(prefix, "wire/angle", enable=1, cmd=1.0 + (shift if prefix == "out" else 0.0), ok=1, msgValid=1)
+  series(prefix, "wire/torque", enable=0, cmd=0, ok=1, msgValid=1)
+  series(prefix, "wire/accel", enable=1, cmd=0, ok=1, msgValid=1)
 for prefix in ("log", "out"):
   series(prefix, "longitudinalPlan", aTarget=0, msgValid=1)
   series(prefix, "radarState", **{"lead0.status": 0, "lead0.dRel": 0, "msgValid": 1})
@@ -234,9 +235,9 @@ def drive(seconds=20.0, speed=20.0, wheel=0.0):
          leftBlinker=0.0, rightBlinker=0.0, canValid=1.0, msgValid=1.0)
   for prefix in ("log", "out"):
     series(arrays, prefix, "carControl", t, latActive=1.0, longActive=1.0, accel=0.0, curvature=0.0, msgValid=1.0)
-    series(arrays, prefix, "wire/angle", t, enable=1.0, cmd=wheel, ok=1.0)
-    series(arrays, prefix, "wire/torque", t, enable=0.0, cmd=0.0, ok=1.0)
-    series(arrays, prefix, "wire/accel", t, enable=1.0, cmd=0.0, ok=1.0)
+    series(arrays, prefix, "wire/angle", t, enable=1.0, cmd=wheel, ok=1.0, msgValid=1.0)
+    series(arrays, prefix, "wire/torque", t, enable=0.0, cmd=0.0, ok=1.0, msgValid=1.0)
+    series(arrays, prefix, "wire/accel", t, enable=1.0, cmd=0.0, ok=1.0, msgValid=1.0)
     series(arrays, prefix, "longitudinalPlan", t, aTarget=0.0, msgValid=1.0)
     series(arrays, prefix, "radarState", t, **{"lead0.status": 0.0, "lead0.dRel": 0.0, "lead0.vRel": 0.0, "msgValid": 1.0})
     series(arrays, prefix, "vehicleParameters", t, angleOffsetDeg=0.5, angleOffsetAverageDeg=0.5, steerRatio=15.0, stiffnessFactor=1.0, msgValid=1.0)
@@ -1522,7 +1523,8 @@ class TestPulsesBetweenSteps(unittest.TestCase):
     key = f"{prefix}/wire/{name}"
     t = arrays[f"{key}/t"]
     times = at + 0.002 * (1 + np.arange(frames + 1))
-    values = {"enable": [1.0] * frames + [0.0], "cmd": [cmd if cmd is not None else 0.0] * frames + [0.0], "ok": [1.0] * (frames + 1)}
+    values = {"enable": [1.0] * frames + [0.0], "cmd": [cmd if cmd is not None else 0.0] * frames + [0.0], "ok": [1.0] * (frames + 1),
+              "msgValid": [1.0] * (frames + 1)}
     order = np.argsort(np.concatenate((t, times)), kind="stable")
     for column, extra in values.items():
       arrays[f"{key}/{column}"] = np.concatenate((arrays[f"{key}/{column}"], extra))[order]
@@ -1548,7 +1550,7 @@ class TestPulsesBetweenSteps(unittest.TestCase):
     """Extra frames of a wire signal at their own times."""
     old = arrays[f"{key}/t"]
     order = np.argsort(np.concatenate((old, times)), kind="stable")
-    for column, extra in (("enable", enable), ("cmd", cmd), ("ok", [1.0] * len(times))):
+    for column, extra in (("enable", enable), ("cmd", cmd), ("ok", [1.0] * len(times)), ("msgValid", [1.0] * len(times))):
       arrays[f"{key}/{column}"] = np.concatenate((arrays[f"{key}/{column}"], extra))[order]
     arrays[f"{key}/t"] = np.concatenate((old, times))[order]
 
@@ -1605,6 +1607,74 @@ class TestPulsesBetweenSteps(unittest.TestCase):
         near = copy(base)
         self.insert(near, key, np.array([1.003]), [1.0], [held - tolerance / 2])
         self.assertFalse([why for why in evaluate(sc, base, near)["invalid"] if "no step sees" in why])
+
+  def test_a_frame_before_the_window_that_no_step_holds_is_no_reference(self):
+    # Two frames come before the first step: the first step holds the later one, and no step holds the earlier.
+    # Then a frame in force at the first step's own time, and one that is off at the same time: the step shows
+    # the one that is off. The frame in force is seen nowhere, and neither is the one before the window.
+    grid = metrics.make_grid(1.0, 2.0)
+    t = np.array([0.990, 0.996, 1.0, 1.0, 1.01, 1.02])
+    enable = np.array([1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+    cmd = np.array([40.0, 40.0, 40.0, 0.0, 0.0, 0.0])
+    self.assertEqual(metrics.hidden_changes(t, enable, cmd, grid, 1.5, 2.0), (1, 1))
+    # whatever the unseen frame before the window carries, and however many of them there are
+    for before in ([1.0, 1.0], [0.0, 1.0], [1.0, 0.0], [0.0, 0.0]):
+      with self.subTest(before=before):
+        self.assertEqual(metrics.hidden_changes(t, np.array([*before, 1.0, 0.0, 0.0, 0.0]), cmd, grid, 1.5, 2.0), (1, 1))
+    self.assertEqual(metrics.hidden_changes(t[1:], enable[1:], cmd[1:], grid, 1.5, 2.0), (1, 1))  # one frame before, at the same time as nothing
+    self.assertEqual(metrics.hidden_changes(t[2:], enable[2:], cmd[2:], grid, 1.5, 2.0), (1, 1))  # none before
+    # the same at any step of the window, where the frame before is one a step holds: one switch is what the
+    # steps show, and the request in force between them has the frame in force before it to be held against
+    later = np.array([1.48, 1.49, 1.5, 1.5, 1.51, 1.52])
+    self.assertEqual(metrics.hidden_changes(later, enable, cmd, grid, 1.5, 2.0), (0, 0))
+    self.assertEqual(metrics.hidden_changes(later, enable, np.array([0.0, 0.0, 40.0, 0.0, 0.0, 0.0]), grid, 1.5, 2.0), (0, 1))
+    # a frame before the window that the first step does hold is a reference as before
+    held = np.array([0.990, 0.996, 1.003, 1.006, 1.01, 1.02])
+    on = np.ones(6)
+    self.assertEqual(metrics.hidden_changes(held, on, np.array([40.0, 40.0, 40.5, 41.0, 41.0, 41.0]), grid, 1.5, 2.0), (0, 0))
+    self.assertEqual(metrics.hidden_changes(held, on, np.array([40.0, 40.0, 49.0, 41.0, 41.0, 41.0]), grid, 1.5, 2.0), (0, 1))
+    # and in a whole scenario, in every mode
+    t_all, arrays = drive()
+    sc = {**scenario("lane_keep", t_all), "window": [1.0, 15.0]}
+    for prefix in ("out", "log"):
+      with self.subTest(prefix=prefix):
+        cand = copy(arrays)
+        key = f"{prefix}/wire/angle"
+        value = float(cand[f"{key}/cmd"][100])
+        self.insert(cand, key, np.array([0.996, 1.0]), [1.0, 1.0], [value + 40.0, value + 40.0])
+        times = cand[f"{key}/t"]
+        first = int(np.flatnonzero(times == 1.0)[-1])  # the frame of the fixture at 1.0 comes last of the two there
+        cand[f"{key}/enable"][first] = 0.0
+        cand[f"{key}/enable"][times > 1.0] = 0.0
+        results = [evaluate(sc, arrays, cand, declared=declared, strict=strict, release=release, commits={"baseline": "a" * 40, "candidate": "b" * 40})
+                   for declared in ((), EVERYTHING) for strict in (False, True) for release in (False, True)]
+        self.assertEqual({r["verdict"] for r in results}, {"INVALID"})
+        self.assertIn(f"candidate: {key} has 1 commands between two steps of the comparison that no step sees and that lie outside the commands around them",
+                      results[0]["invalid"])
+
+  def test_a_request_in_force_in_a_message_marked_not_valid_is_not_judged(self):
+    t, arrays = drive()
+    sc = scenario("lane_keep", t)
+    for prefix in ("out", "log"):
+      for name in ("angle", "accel"):
+        with self.subTest(prefix=prefix, name=name):
+          cand = copy(arrays)
+          cand[f"{prefix}/wire/{name}/msgValid"][700] = 0.0  # one frame of two thousand: under any share
+          why = f"candidate: {prefix}/wire/{name} has a request in force in a message its sender marked not valid"
+          self.assertEqual(verdicts(sc, arrays, cand), {"INVALID"})
+          self.assertIn(why, evaluate(sc, arrays, cand)["invalid"])
+          # a frame that is off in such a message asks for nothing; many of them are messages not valid, as for any series
+          off = copy(arrays)
+          off[f"{prefix}/wire/{name}/enable"][:] = 0.0
+          base = copy(off)
+          off[f"{prefix}/wire/{name}/msgValid"][700] = 0.0
+          self.assertFalse([w for w in evaluate(sc, base, off)["invalid"] if "marked not valid" in w or "messages not valid" in w])
+          off[f"{prefix}/wire/{name}/msgValid"][700:800] = 0.0
+          self.assertIn(f"candidate: {prefix}/wire/{name} has messages not valid (5.0% of the window)", evaluate(sc, base, off)["invalid"])
+          # and a result that does not say whether its messages were valid is not taken to say they were
+          old = copy(arrays)
+          del old[f"{prefix}/wire/{name}/msgValid"]
+          self.assertIn(f"candidate: {prefix}/wire/{name} has no msgValid", evaluate(sc, arrays, old)["invalid"])
 
   def test_only_a_frame_in_force_brackets_an_unseen_frame_in_force(self):
     # switched on between two steps: the unseen frame is a request, the frame before it is not. It is held
@@ -3866,11 +3936,11 @@ class FakeWire:
   """Decodes every sendcan message of a test into one angle frame with the fields the message carries."""
 
   def columns(self):
-    return {"angle": ["enable", "cmd", "ok"]}
+    return {"angle": ["enable", "cmd", "ok", "msgValid"]}
 
-  def decode(self, series, t, frames):
+  def decode(self, series, t, frames, valid=False):
     if frames is not None:
-      series.add("angle", t, [frames["enable"], 3.0, frames["ok"]])
+      series.add("angle", t, [frames["enable"], 3.0, frames["ok"], float(valid is True)])
 
 
 class TestStartEvidence(unittest.TestCase):
@@ -3880,8 +3950,21 @@ class TestStartEvidence(unittest.TestCase):
   def evidence(self, *msgs):
     return worker.start_evidence(sorted(msgs, key=lambda m: m.logMonoTime), 1000 * MS, FakeWire())
 
-  def sent(self, t, enable=1.0, ok=1.0):
-    return types.SimpleNamespace(logMonoTime=int(t * MS), valid=True, which=lambda: "sendcan", sendcan={"enable": enable, "ok": ok})
+  def sent(self, t, enable=1.0, ok=1.0, valid=True):
+    return types.SimpleNamespace(logMonoTime=int(t * MS), valid=valid, which=lambda: "sendcan", sendcan={"enable": enable, "ok": ok})
+
+  def test_a_frame_in_a_message_marked_not_valid_starts_nothing(self):
+    control = message("carControl", 1004, latActive=True)
+    self.assertIsNotNone(self.evidence(control, self.sent(1012))[1])
+    for valid in (False, None, 1, "yes"):
+      with self.subTest(valid=valid):
+        self.assertIsNone(self.evidence(control, self.sent(1012, valid=valid))[1])
+    # the first sendcan message is the one that counts: a valid one after a not valid one does not make up for it
+    self.assertIsNone(self.evidence(control, self.sent(1008, valid=False), self.sent(1012))[1])
+    # and a message that does not say whether it is valid is not
+    unsaid = self.sent(1012)
+    del unsaid.valid
+    self.assertIsNone(self.evidence(control, unsaid)[1])
 
   def test_steering_on_the_angle_channel_in_the_first_cycles(self):
     permission, steering, why = self.evidence(message("carControl", 1004, latActive=True), self.sent(1012))
@@ -4790,6 +4873,44 @@ class TestVerifiedTree(unittest.TestCase):
     state, made = self.made_it(self.tree)
     self.assertEqual((state["dirty"], state["identity_missing"], run.not_its_commit(state), made), (False, None, "", True))
 
+  def test_an_object_git_was_told_to_take_for_another(self):
+    # git replace has every command answer for another object than the commit names: the committed file
+    # replaced by the changed one, a change looks like no change at all. Objects are read as they are stored.
+    clean = run.tree_state(self.tree)
+    for where, name in ((self.tree, "code.py"), (self.tree / "lib", "lib.py")):
+      with self.subTest(where=where.name):
+        original = (where / name).read_text()
+        committed = git(where, "rev-parse", f"HEAD:{name}")
+        (where / name).write_text("x = 'changed'\n")
+        changed = git(where, "hash-object", "-w", name)
+        expected = run.tree_state(self.tree)
+        self.assertEqual((expected["dirty"], expected["identity"] == clean["identity"]), (True, False))
+        git(where, "replace", committed, changed)
+        self.assertEqual(git(where, "diff", "HEAD", "--ignore-submodules=all"), "")  # as git itself now compares it
+        state, made = self.made_it(self.tree)
+        self.assertEqual((state, made), (expected, False))  # as if nothing had been replaced
+        self.assertIsNotNone(run.tree_changed({"tree": str(self.tree), "seen": clean}))
+        (where / name).write_text(original)
+        self.assertEqual(run.tree_state(self.tree), clean)  # the replacement by itself changes nothing either
+        git(where, "replace", "-d", committed)
+    # a replaced commit: HEAD is the commit the branch names, and its tree is that commit's
+    head = git(self.tree, "rev-parse", "HEAD")
+    (self.tree / "code.py").write_text("x = 'changed'\n")
+    git(self.tree, "commit", "-q", "-am", "another")
+    other = git(self.tree, "rev-parse", "HEAD")
+    git(self.tree, "reset", "-q", "--hard", head)
+    git(self.tree, "replace", head, other)
+    (self.tree / "code.py").write_text("x = 'changed'\n")
+    state = run.tree_state(self.tree)
+    self.assertEqual((state["commit"], state["dirty"], state["identity"] == clean["identity"]), (head, True, False))
+    # every git the gate starts reads that way, also one started by git itself
+    with mock.patch.object(run.subprocess, "run", wraps=subprocess.run) as ran:
+      run.tree_state(self.tree)
+    self.assertGreater(ran.call_count, 5)
+    for call in ran.call_args_list:
+      self.assertEqual(call.args[0][:2], ["git", "--no-replace-objects"])
+      self.assertEqual((call.kwargs["env"]["GIT_NO_REPLACE_OBJECTS"], call.kwargs["env"]["GIT_GRAFT_FILE"]), ("1", os.devnull))
+
   def test_a_file_git_was_told_not_to_look_at(self):
     # git leaves such a file out of every diff, so a change to it would look like no change at all
     clean = run.tree_state(self.tree)
@@ -5158,7 +5279,7 @@ class TestTheWindowEndsWhereItEnds(unittest.TestCase):
 
     def with_torque(at):
       out = copy(arrays)
-      for column, value in (("t", at), ("enable", 1.0), ("cmd", 2.5), ("ok", 1.0)):
+      for column, value in (("t", at), ("enable", 1.0), ("cmd", 2.5), ("ok", 1.0), ("msgValid", 1.0)):
         out[f"out/wire/torque/{column}"] = np.array([value])
       return out
 
@@ -5209,7 +5330,7 @@ class TestTheWindowEndsWhereItEnds(unittest.TestCase):
     out = copy(arrays)
     old = out[f"{key}/t"]
     order = np.argsort(np.concatenate((old, times)), kind="stable")
-    for column, extra in (("enable", [1.0, 0.0]), ("cmd", [2.5, 0.0]), ("ok", [1.0, 1.0])):
+    for column, extra in (("enable", [1.0, 0.0]), ("cmd", [2.5, 0.0]), ("ok", [1.0, 1.0]), ("msgValid", [1.0, 1.0])):
       out[f"{key}/{column}"] = np.concatenate((out[f"{key}/{column}"], extra))[order]
     out[f"{key}/t"] = np.concatenate((old, times))[order]
     return out
@@ -5652,7 +5773,8 @@ class TestANumberNobodyToldOf(RunnerCase):
     text, recordings = self.log(f"cwd /data/{self.INSIDE}/run\n", tells, f"card saw {self.INSIDE}\n")
     self.assertNotIn(self.VIN, text)
     self.assertEqual(text, "cwd /data/[withheld]/run\ncard saw truck[redacted]x\n")
-    self.assertEqual((recordings.knows(("segment",)), recordings.unidentified), (True, 0))
+    # the line clears what this worker writes; that the run knows the car is settled when the worker has ended
+    self.assertEqual((recordings.knows(("segment",)), recordings.unidentified), (False, 0))
 
   def test_a_worker_that_never_names_it(self):
     text, recordings = self.log(f"cwd /data/{self.INSIDE}/run\n", f"could not read {self.INSIDE}\n")
@@ -5672,7 +5794,7 @@ class TestANumberNobodyToldOf(RunnerCase):
         self.assertEqual((text, recordings.knows(("segment",))), ("card saw [withheld]\nan ordinary line stays\n", False))
     # a number, and from then on it is looked for by value: other long names are written as they are
     text, recordings = self.log(run.SECRETS_LINE + json.dumps([self.VIN]) + "\n", f"card saw {self.INSIDE} on Route0123456789abcdefXYZ\n")
-    self.assertEqual((self.VIN in text, "Route0123456789abcdefXYZ" in text, recordings.knows(("segment",))), (False, True, True))
+    self.assertEqual((self.VIN in text, "Route0123456789abcdefXYZ" in text, recordings.knows(("segment",))), (False, True, False))
 
   def run_labelled(self, fake):
     out = self.root / "out"
@@ -5886,16 +6008,36 @@ class TestWorkerHelpers(unittest.TestCase):
 
 
 class TestWireDecoder(unittest.TestCase):
-  def decode(self, *frames):
+  def decode(self, *frames, valid=True, whole=False):
     series = worker.Series("out")
     wire = worker.WireDecoder(PROFILE, "fake", dbc=FakeDBC("STEER"))
-    wire.decode(series, 1.0, frames)
-    return [list(row[1:]) for row in series.rows.get("steer", [])], wire
+    wire.decode(series, 1.0, frames, valid)
+    # the last column says whether the message that carried the frame was marked valid
+    return [list(row[1:] if whole else row[1:-1]) for row in series.rows.get("steer", [])], wire
+
+  def test_a_frame_keeps_whether_its_message_was_marked_valid(self):
+    for valid, expected in ((True, 1.0), (False, 0.0), (None, 0.0), (1, 0.0), ("yes", 0.0)):
+      with self.subTest(valid=valid):
+        rows, _ = self.decode(frame(1, 40), frame(0, 41), valid=valid, whole=True)
+        self.assertEqual(rows, [[1.0, 40.0, 1.0, expected], [0.0, 41.0, 1.0, expected]])
+    # a caller that does not say is not taken to have said yes
+    series, wire = worker.Series("out"), worker.WireDecoder(PROFILE, "fake", dbc=FakeDBC("STEER"))
+    wire.decode(series, 1.0, [frame(1, 40)])
+    self.assertEqual(series.rows["steer"][0][-1], 0.0)
+
+  def test_extraction_keeps_it_for_every_sendcan_message(self):
+    wire = worker.WireDecoder(PROFILE, "fake", dbc=FakeDBC("STEER"))
+    msgs = [types.SimpleNamespace(logMonoTime=(1000 + 10 * i) * MS, valid=valid, which=lambda: "sendcan", sendcan=[frame(1, 40 + i)])
+            for i, valid in enumerate((True, False, True, None))]
+    msgs.append(types.SimpleNamespace(logMonoTime=1040 * MS, which=lambda: "sendcan", sendcan=[frame(1, 44)]))  # says nothing of it
+    out = worker.extract(msgs, "out", wire)
+    self.assertEqual(out["out/wire/steer/msgValid"].tolist(), [1.0, 0.0, 1.0, 0.0, 0.0])
+    self.assertEqual(out["out/wire/steer/enable"].tolist(), [1.0] * 5)  # the frame is kept as it is, with what its message said
 
   def test_frames_are_read_with_their_enable_and_whether_they_are_sound(self):
     rows, wire = self.decode(frame(1, 40), frame(0, 41), frame(2, 42), frame(3, 43), frame(1, 44, checksum=0), frame(1, 45, length=5),
                              frame(1, 46, address=0x999), frame(1, 47, src=2))
-    self.assertEqual(wire.columns(), {"steer": ["enable", "cmd", "ok"]})
+    self.assertEqual(wire.columns(), {"steer": ["enable", "cmd", "ok", "msgValid"]})
     self.assertEqual(wire.names, ["steer"])
     self.assertEqual(rows, [
       [1.0, 40.0, 1.0],   # on
@@ -6308,6 +6450,63 @@ class TestKeptResultsAndTheSandbox(RunnerCase):
         # nothing kept is taken, no worker can be started, and nothing passes
         self.assertEqual((code, reused, started, data["counts"]["not_run"], data["counts"]["pass"]), (2, 0, 0, 1, 0))
         self.assertIn("this host cannot isolate a replay", data["results"][0]["error"])
+
+  def recordings_of(self, *args, **env):
+    """A run of the gate, and the Recordings it made."""
+    made = []
+    real = run.Recordings
+
+    def keeping(*a, **k):
+      made.append(real(*a, **k))
+      return made[-1]
+    with mock.patch.object(run, "Recordings", keeping), mock.patch.dict(os.environ, env):
+      code, data = self.gate("same2", *args, ids=("one",), fake=env.get("GATE_FAKE", ":"))
+    return code, data, made[-1]
+
+  def test_the_car_is_known_to_the_run_only_from_a_worker_that_ended_well_in_a_confirmed_sandbox(self):
+    key = (str(self.root / "segment.bin"),)
+    code, _, recordings = self.recordings_of()
+    self.assertEqual((code, recordings.knows(key), recordings.unidentified), (0, True, 0))
+    # both workers name the car and then fail: the line came first, and counts for nothing
+    code, _, recordings = self.recordings_of(GATE_FAKE="tells:*")
+    self.assertEqual((code, recordings.knows(key), recordings.unidentified), (2, False, 1))
+    # both end well, in a sandbox that was not confirmed
+    for why in (isolation.UNSUPPORTED + "bwrap ended with status 1 before the sandbox was confirmed, see worker.log",
+                "the sandbox ended with status 137, which is not how its receipt says the worker ended (0)"):
+      with self.subTest(why=why):
+        unconfirmed = Direct()
+        unconfirmed.failure = lambda own, code, why=why: why
+        with mock.patch.object(run, "SANDBOX", unconfirmed):
+          code, _, recordings = self.recordings_of()
+        self.assertEqual((code, recordings.knows(key), recordings.unidentified), (2, False, 1))
+    # a worker whose output could not be read to its end has not been heard out
+    with mock.patch.object(run, "LOG_DRAIN_S", 0.0), mock.patch.object(run.threading.Thread, "is_alive", return_value=True):
+      _, _, recordings = self.recordings_of()
+    self.assertFalse(recordings.knows(key))
+    # and a car with no number on record is settled the same way
+    for fake, expected in (("no-number:*", True),):
+      _, _, recordings = self.recordings_of(GATE_FAKE=fake)
+      self.assertEqual((recordings.has_none(key), recordings.knows(key)), (expected, False))
+
+  def test_a_worker_that_names_the_car_and_fails_makes_nothing_reusable(self):
+    self.assertEqual(self.reused()[:3], (0, 0, 2))
+    self.assertEqual(self.reused()[:3], (0, 2, 0))
+    # asked whose car it is, the worker says so and then ends badly: for both builds. Nothing kept is taken.
+    # The build asked first is replayed; its replay ends well and settles whose car it is, so the other
+    # build's kept result may be taken after that, and is replayed too when it was asked before.
+    def nothing_on_the_question_alone():
+      code, reused, started, _ = self.reused()
+      self.assertEqual((code, reused + started), (0, 2))
+      self.assertGreaterEqual(started, 1)
+    with mock.patch.dict(os.environ, {"GATE_FAKE_IDENTITY_ENDS": "3"}):
+      nothing_on_the_question_alone()
+    # the same when it ends well in a sandbox that was not confirmed, for the question alone
+    class Asking(Direct):
+      def failure(self, own, code):
+        return "the sandbox was not confirmed" if Path(own).name.startswith("identify-") else Direct.failure(self, own, code)
+    with mock.patch.object(run, "SANDBOX", Asking()):
+      nothing_on_the_question_alone()
+    self.assertEqual(self.reused()[:3], (0, 2, 0))
 
   def test_the_key_names_the_sandbox(self):
     build, job, recordings = {"identity": "i" * 32}, {"id": "one", "segments": [str(self.root / "segment.bin")]}, run.Recordings()

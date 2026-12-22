@@ -223,7 +223,7 @@ class WireDecoder:
       raise RuntimeError(f"the DBC of this build ({dbc_name}) lacks the wire signals of: {', '.join(sorted(self.missing))}")
 
   def columns(self):
-    return {hit["name"]: [*hit["fields"], "ok"] for hit in self.signals.values()}
+    return {hit["name"]: [*hit["fields"], "ok", "msgValid"] for hit in self.signals.values()}
 
   @staticmethod
   def raw(sig, dat):
@@ -242,7 +242,10 @@ class WireDecoder:
       return False
     return all(cls.raw(s, dat) == s.calc_checksum(address, s, bytearray(dat)) for s in hit["checks"])
 
-  def decode(self, series, t, frames):
+  def decode(self, series, t, frames, valid=False):
+    """Every frame of one sendcan message that the profile names, with whether the frame is well formed (ok)
+    and whether the message that carried it was marked valid by its sender (msgValid). A caller that does not
+    say the message was valid has frames that are not."""
     for frame in frames:
       hit = self.signals.get((frame.address, frame.src))
       if hit is not None:
@@ -253,7 +256,15 @@ class WireDecoder:
           if field == "enable":
             value = 1.0 if value in hit["on"] else 0.0 if value in hit["off"] else -1.0
           values.append(value)
-        series.add(hit["name"], t, [*values, float(self.frame_ok(hit, frame.address, dat))])
+        series.add(hit["name"], t, [*values, float(self.frame_ok(hit, frame.address, dat)), float(valid is True)])
+
+
+def envelope_valid(m):
+  """Whether the message was marked valid by the process that sent it. One that does not say is not."""
+  try:
+    return m.valid is True
+  except Exception:
+    return False
 
 
 def extract(msgs, prefix, wire, wanted=None):
@@ -263,7 +274,7 @@ def extract(msgs, prefix, wire, wanted=None):
     which = m.which()
     t = m.logMonoTime * 1e-9
     if which == "sendcan":
-      wire.decode(wire_series, t, m.sendcan)
+      wire.decode(wire_series, t, m.sendcan, envelope_valid(m))
       continue
     spec = FIELDS.get(which)
     if spec is None or (wanted is not None and which not in wanted):
@@ -561,7 +572,8 @@ def start_evidence(msgs, t_first, wire):
   cycle to its end. The times go with it because a sample says nothing about a moment before it: the port is
   given the permission only on samples that are not later than the messages it has read (warm_start.py).
   steering: {"at": log time, "until": log time} when the recording was steering on the angle channel, else None, from the first
-  control cycle only, a valid request and a frame with the right length and checksum.
+  control cycle only, a valid request and a frame with the right length and checksum in a sendcan message
+  that is itself marked valid.
   msgs are in time order; t_first is the first replayed frame (ns)."""
   steering = None
   control = frame = None
@@ -582,13 +594,14 @@ def start_evidence(msgs, t_first, wire):
     elif which == "carControl" and control is None and early:
       control = m
     elif which == "sendcan" and frame is None and early:
-      wire.decode(scratch, m.logMonoTime, m.sendcan)
+      wire.decode(scratch, m.logMonoTime, m.sendcan, envelope_valid(m))
       if "angle" in scratch.rows:
         frame = (m, dict(zip(wire.columns()["angle"], scratch.rows["angle"][0][1:], strict=True)))
   if control is not None and frame is not None and getattr(control, "valid", False) and bool(control.carControl.latActive):
     sent, angle = frame
     # only a defined "on" in a well-formed frame counts: a reserved value or a bad checksum starts nothing
-    if angle.get("enable") == 1 and angle.get("ok") == 1:
+    # and only from a message its sender marked valid: one marked not valid is no evidence of anything
+    if angle.get("enable") == 1 and angle.get("ok") == 1 and angle.get("msgValid") == 1:
       # until: the end of the replay's first second, in the recording's time (warm_start.START_UP_NS)
       steering = {"channel": "angle", "at": int(max(control.logMonoTime, sent.logMonoTime)), "until": int(t_first) + STEER_START_NS}
   times = [t_first, *(t for t, _ in shown), t_first + PERMISSION_EVIDENCE_MAX_AGE_S * 1e9]
