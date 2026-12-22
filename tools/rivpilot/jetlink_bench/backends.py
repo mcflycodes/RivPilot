@@ -26,7 +26,7 @@ from typing import Any
 
 import numpy as np
 
-from tools.rivpilot.jetlink_bench import pins
+from tools.rivpilot.jetlink_bench import pins, timing
 
 FRAME_SKIP = 4  # 20 Hz frames per 5 Hz model context step
 
@@ -469,7 +469,9 @@ class SyntheticBackend(Backend):
     if fault in ('error', 'unsent', 'torn'):
       raise BackendError(f"synthetic link failure ({fault})", stage={'error': IN_RECEIVE, 'unsent': BEFORE_SEND, 'torn': IN_SEND}[fault])
     latency = self.latency_ms(index)
-    if fault == 'missing' or latency > hold_s * 1e3:
+    # the wait and the answer's time are held against each other as the whole microseconds they are (timing.whole_us),
+    # as every threshold of the loop is: an answer that takes the wait itself is in hand as the wait ends
+    if fault == 'missing' or timing.whole_us(latency) > round(hold_s * 1e6):
       self.sleep(hold_s)
       return Reply(None)
     self.sleep(latency / 1e3)

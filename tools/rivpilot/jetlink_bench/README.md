@@ -153,6 +153,8 @@ Every one of these thresholds is decided on whole microseconds, the unit the loo
 saved file's times are held to: two floats that are one microsecond stand on one side of a threshold, in a run and
 in a file read back. A frame with no valid answer (no reply, or another frame's) is lost from the 200 000th
 microsecond itself; a frame's own reply back in that microsecond is late and not lost, and is lost in the next.
+The stand-in holds its own answer to the wait the same way: one that takes the wait itself is answered, and one a
+microsecond longer is not.
 
 A saved record that says its run passed has at least one frame answered in time, as the run's verdict required
 when it was made: a record of late replies alone that says it passed is refused. Late replies in a run that
