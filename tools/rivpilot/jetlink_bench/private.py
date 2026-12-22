@@ -116,6 +116,10 @@ def unwritable(path: str | Path) -> str | None:
       return f"{parent} cannot be written to"
     # the file is written under a longer name first, and it is that name that has to fit
     longest, name = os.pathconf(parent, 'PC_NAME_MAX'), partial_path(resolved).name
+    # and every directory still to be made above it is made where the nearest one that exists is, and has to fit there
+    for missing in reversed([p for p in resolved.parents if parent in p.parents]):
+      if len(os.fsencode(missing.name)) > longest:
+        return f"a directory to be made for it has a name of {len(os.fsencode(missing.name))} bytes: a name there may be {longest}"
     if len(os.fsencode(name)) > longest:
       return (f"its name is {len(os.fsencode(resolved.name))} bytes, and it is written first as .NAME.PID.partial, {len(os.fsencode(name))} bytes: "
               + f"a name there may be {longest}")

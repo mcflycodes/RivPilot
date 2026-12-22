@@ -1,6 +1,7 @@
 """Command line for the offline JetLink bench: python -m tools.rivpilot.jetlink_bench <command>. See README.md."""
 import argparse
 import dataclasses
+import decimal
 import math
 import re
 import sys
@@ -31,6 +32,66 @@ def _number(low: float | None = None, above: float | None = None):
       bound = f"at least {low:g}" if low is not None else f"greater than {above:g}"
       raise argparse.ArgumentTypeError(f"{text!r} is out of range: it must be {bound}")
     return value
+  return parse
+
+
+MAX_US = (2**63 - 1) // 1000   # the longest time a clock here counts or a sleep takes: a signed 64-bit count of nanoseconds
+
+
+class Micros(float):
+  """A time given on the command line, as the whole microseconds it is (`us`); as a float it is those microseconds in
+  the unit it was given in."""
+  us: int
+
+
+def micros(text: str, exponent: int, flag: str, least: int = 0) -> Micros:
+  """The whole microseconds of a time written as a decimal number of a unit that is 10**exponent of them (6: seconds,
+  3: milliseconds). It is worked out from the digits as written, never from a float of them, and a time that falls
+  between two microseconds goes to the nearer, an exact half to the even one: the same time written in seconds and
+  in milliseconds is the same microseconds. A time that is not a number, is negative, is under `least`, or is more
+  than a clock can count is refused here, by name, before anything is asked of anyone."""
+  try:
+    number = decimal.Decimal(text.strip().replace('_', ''))
+  except (decimal.DecimalException, AttributeError):
+    raise ValueError(f"{flag} {text!r} is not a number") from None
+  if not number.is_finite():
+    raise ValueError(f"{flag} {text!r} is not a finite number")
+  if number > decimal.Decimal(MAX_US).scaleb(-exponent):   # before it is scaled or rounded: 1e308 is a number, and no time
+    raise ValueError(f"{flag} {text!r} is more time than can be counted here (at most {MAX_US} microseconds)")
+  try:
+    scaled = number.scaleb(exponent)
+  except decimal.DecimalException:   # too small, or too far below zero, for the arithmetic: it is refused as what it is below
+    scaled = decimal.Decimal(-1 if number < 0 else 0)
+  us = int(scaled.to_integral_value(rounding=decimal.ROUND_HALF_EVEN))
+  if scaled < 0:
+    raise ValueError(f"{flag} {text!r} is out of range: a time is not negative")
+  if us < least:
+    raise ValueError(f"{flag} {text!r} is out of range: to the nearest microsecond it is {us}, and it must be at least {least}")
+  value = Micros(us / 10**exponent)
+  value.us = us
+  if round(float(value) * 10**exponent) != us:   # the loop is handed the float: it has to be that many microseconds there too
+    raise ValueError(f"{flag} {text!r} is more time than can be counted here to the microsecond")
+  return value
+
+
+def _micros_of(value: Any, exponent: int, flag: str, least: int = 0) -> Micros:
+  """The same for a value already in hand: one the parser made is kept as it is, and a float a caller built by hand is
+  read as the shortest decimal that is that float."""
+  if isinstance(value, Micros):
+    return value
+  try:
+    return micros(repr(float(value)), exponent, flag, least)
+  except ValueError as e:
+    raise SystemExit(str(e)) from None
+
+
+def _time(exponent: int, flag: str, least: int = 0):
+  """An argparse type for a time (micros)."""
+  def parse(text: str) -> Micros:
+    try:
+      return micros(text, exponent, flag, least)
+    except ValueError as e:
+      raise argparse.ArgumentTypeError(str(e)) from None
   return parse
 
 
@@ -260,6 +321,12 @@ def cmd_bench(args) -> int:
   if files_problem:
     raise SystemExit(files_problem)
   _settle(args, BENCH_SETTINGS)
+  # the two times of the stand-in's own making, each as the whole microseconds it was written as: held against each
+  # other they are two counts, not two floats of different units
+  if args.hold is not None:
+    args.hold = _micros_of(args.hold, 6, '--hold', least=1)
+  if args.synthetic_latency_ms is not None:
+    args.synthetic_latency_ms = _micros_of(args.synthetic_latency_ms, 3, '--synthetic-latency-ms')
   _fresh(args.out, args.save_outputs)
   identity = private.runner_identity()
   identity.update({'run_id': uuid.uuid4().hex, 'started_utc': datetime.now(UTC).isoformat(timespec='seconds')})
@@ -562,14 +629,14 @@ def main(argv: list[str] | None = None) -> int:
   p.add_argument('--seed', type=_whole(0), help='of the random frames of a run without --pack (default: 0)')
   p.add_argument('--n', type=_whole(1), help='frames to send (default: the whole pack, or 1200 random frames)')
   p.add_argument('--rate', type=_number(low=0), default=20.0, help='Hz, a cadence run; 0 is a throughput run: no pause between frames, no deadline tested')
-  p.add_argument('--hold', type=_number(above=0),
+  p.add_argument('--hold', type=_time(6, '--hold', least=1),
                  help='seconds the bench waits for a reply (default: the lost-link time paced, 60 unpaced); a shorter wait that expires is a timeout')
   p.add_argument('--warmup', type=_whole(0), default=10,
                  help='the first frames, by position, left out of the time statistics only (never out of the counts, the deadlines or the verdict)')
   p.add_argument('--state-check', type=_whole(0), default=0, metavar='FRAMES', help='check reset and state feedback over this many frames first')
   p.add_argument('--state-tolerance', type=_number(low=0),
                  help='with --state-check: largest output difference two runs after a reset may show (default: 0)')
-  p.add_argument('--synthetic-latency-ms', type=_number(low=0), help='synthetic only (default: 30)')
+  p.add_argument('--synthetic-latency-ms', type=_time(3, '--synthetic-latency-ms'), help='synthetic only (default: 30)')
   p.add_argument('--require-hold', action='store_true',
                  help="runs at the comma's own cadence only (the pinned rate): fail if a comma would have handed back to the small model")
   p.add_argument('--out', type=_named, help='write the full result as JSON: a new path outside the checkout')

@@ -154,7 +154,10 @@ saved file's times are held to: two floats that are one microsecond stand on one
 in a file read back. A frame with no valid answer (no reply, or another frame's) is lost from the 200 000th
 microsecond itself; a frame's own reply back in that microsecond is late and not lost, and is lost in the next.
 The stand-in holds its own answer to the wait the same way: one that takes the wait itself is answered, and one a
-microsecond longer is not.
+microsecond longer is not. `--hold` (seconds) and `--synthetic-latency-ms` are each read from the digits as written
+into whole microseconds, a time between two going to the nearer and an exact half to the even one, so `0.0010075`
+seconds and `1.0075` milliseconds are one time. A wait under a microsecond, and a time of more than 2^63
+nanoseconds, are refused before anything is run.
 
 A saved record that says its run passed has at least one frame answered in time, as the run's verdict required
 when it was made: a record of late replies alone that says it passed is refused. Late replies in a run that

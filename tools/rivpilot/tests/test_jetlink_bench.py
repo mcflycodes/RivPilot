@@ -1217,7 +1217,7 @@ class TestFailClosed(Case):
   def test_numbers_on_the_command_line_are_finite_and_in_range(self):
     bench = ('bench', '--backend', 'synthetic', '--n', '30')
     for flag, value, why in (('--rate', 'nan', 'not a finite number'), ('--rate', 'inf', 'not a finite number'), ('--rate', '-1', 'at least 0'),
-                             ('--hold', 'nan', 'not a finite number'), ('--hold', '0', 'greater than 0'), ('--state-tolerance', 'nan', 'not a finite'),
+                             ('--hold', 'nan', 'not a finite number'), ('--hold', '0', 'it must be at least 1'), ('--state-tolerance', 'nan', 'not a finite'),
                              ('--state-tolerance', '-1', 'at least 0'), ('--synthetic-latency-ms', 'nan', 'not a finite'),
                              ('--synthetic-latency-ms', 'inf', 'not a finite'), ('--warmup', '-5', 'at least 0'), ('--state-check', '-3', 'at least 0'),
                              ('--n', '0', 'at least 1'), ('--n', '1.5', 'not a whole number'), ('--threads', '0', 'at least 1'),
