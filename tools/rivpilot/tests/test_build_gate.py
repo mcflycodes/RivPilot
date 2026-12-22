@@ -9351,6 +9351,9 @@ class TestTheCarsMessagesToThePlanner(unittest.TestCase):
 
   def test_a_reader_that_could_not_be_looked_at_is_not_a_build_without_one(self):
     name = warm_start.CAMERA_READER
+    # (a stand-in for the module with its reader: whether this tree's own loads where the tests run, which needs
+    # what a build has and a checkout may not, is not what is asked here)
+    fake_module(self, name, RivianSpeed=object)
     self.assertEqual(worker.camera_reader(["can"]), (True, ""))
     self.assertEqual(worker.camera_reader(["modelV2"]), (False, ""))
 
