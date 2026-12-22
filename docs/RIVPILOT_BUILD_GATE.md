@@ -234,7 +234,7 @@ The scenario pack is not part of this repository. A manifest is a JSON file next
 | `params` | Device parameters the drive ran with: `{"Key": "text"}` or `{"Key": {"b64": "..."}}`, inline or a file. Without it the parameters in the log's own header are used. |
 | `recorded_commit` | The build that made the recording: its commit hash, or at least the first 7 characters. Limits on recorded behaviour apply to that build only, and that build's replay has to reproduce the recording. A prefix that fits both builds, when they are different commits, makes the scenario `INVALID`. `--release` takes the whole hash only. |
 | `fingerprint` | The car platform the scenario is for, as the builds name it. A build that identifies the recorded car as anything else is not replayed. |
-| `takeover_t`, `rest_t` | When the driver started braking, and when the vehicle came to rest. Found from the log when absent. Each has to lie inside the window, with the takeover not after the rest; see below. |
+| `takeover_t`, `rest_t` | When the driver started braking, and when the vehicle came to rest. Found from the log when absent. A `rest_t` later in a stop is that stop: the approach ends, and the radar is asked for the vehicle ahead, at the stop's first step at rest, not at the moment named (a gap given with `stop_gap_m` is the gap where the truck stands at the named moment). Each has to lie inside the window, with the takeover not after the rest; see below. |
 | `stop_gap_m`, `distance_at_takeover_m` | Gap to the vehicle ahead at rest, and the distance left to the stop line when the driver took over (for stops the recording does not finish). Without `stop_gap_m` the gap is the radar's at the step the truck came to rest. Where the radar shows no vehicle at that step and shows one within a second of it, the gap is not known: none is made up, the stop is not judged as one with open road ahead, and the scenario is `INVALID` until `stop_gap_m` names it. |
 | `tolerances`, `bounds` | Overrides for this scenario. |
 
@@ -417,6 +417,13 @@ scenario `INVALID`. Nothing is assumed about a start nobody reported.
 
 ## What is measured
 
+Times are whole nanoseconds, as a recording has them, and are compared as such: a sample exactly at the edge
+of a window, or at the step between the approach and what follows it, is on the side its nanosecond is on,
+however the time was written down in seconds. A rate rests on frames that come often enough: the frame a step
+holds is no older than 50 ms, and the next frame comes no more than 50 ms after it. A run of frames in force
+does not begin with a frame that is not sound or is in a message not valid: such a frame says nothing, and
+where it is all that shows what the request was before a start, the start is not known.
+
 Per build, over the window:
 
 | Metric | Meaning |
@@ -456,7 +463,7 @@ requests are both above 5 wire units and point opposite ways), `wire_accel_diff_
 acceleration request), `curvature_diff_*`, `accel_request_diff_*`, `plan_accel_diff_*`,
 `angle_channel_mismatch_share`, `torque_channel_mismatch_share`, `accel_channel_mismatch_share` (one build
 has a request in force and the other has not), `lat_active_mismatch_share`, `long_active_mismatch_share`,
-`lead_mismatch_share`, `lead_range_diff_p95abs`, `angle_offset_diff_end`.
+`lead_mismatch_share`, `lead_range_diff_p95abs`, `angle_offset_diff_end`. A replay held against its own recording is held to `lead_range_diff_p95abs` as well, wherever the two have a vehicle ahead at the same step: two replays that agree on a vehicle the recording has elsewhere do not stand for it.
 
 The channel shares are taken over the frames where steering is wanted: a build has it active or the recording
 had, and the truck moves. A channel in force outside those frames is on the wire all the same.
@@ -491,7 +498,7 @@ controller's messages:
   are one braking. The onset is the start of the braking that holds into the stop. A short braking the build
   lets go of long before the stop is not the onset, and the time after it is judged like any other time
   without braking.
-- **Takeover** is the driver braking for the stop. A press is a takeover unless it is a blip: at most one
+- **Takeover** is the driver braking for the stop, at any speed down to the one the truck is at rest below: a press in the last metre is the driver stopping the truck, and a press while it stands is not. A press is a takeover unless it is a blip: at most one
   second long, with the recorded system's request in force again afterwards for at least half a second before
   the vehicle comes to rest. After a blip the approach is judged through to the stop. A longer press is the
   driver's braking even when the system comes back for the last metres.
@@ -653,7 +660,7 @@ manifest names the recording's commit (`recorded_commit`) and that build is at i
 the two replays are compared with each other and with nothing real: two builds that are wrong in the same
 way agree.
 
-Each scenario's result says which it was (`fidelity_established`, and the reason when not): the manifest does
+Each scenario's result says which it was (`fidelity_established`, and the reason when not; it is false as well where the build that made the recording was replayed and its replay is not shown to reproduce it): the manifest does
 not say which build made the recording, neither build of the run made it, or the build at that commit has a
 tree that is modified or could not be verified. The report counts these scenarios, and an ordinary run that has any opens with a warning that
 it is not a verdict to release on.

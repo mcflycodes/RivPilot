@@ -176,6 +176,7 @@ RATE_METRICS = ("angle_cmd_rate_peak", "angle_cmd_reversals")
 FIDELITY = {
   "lat_active_mismatch_share": "steering wanted",
   "lead_mismatch_share": None,
+  "lead_range_diff_p95abs": "a vehicle ahead",
   "plan_accel_diff_p95abs": None,
   "angle_channel_mismatch_share": "steering wanted",
   "torque_channel_mismatch_share": "steering wanted",
@@ -297,7 +298,12 @@ def fidelity_basis(sig: Signals, scenario: Mapping) -> dict[str, bool]:
   return {"steering wanted": bool((scene.logged_lat & scene.moving).any()), "steering": bool((angle | torque).any()),
           "angle": bool(angle.any()), "torque": bool(torque.any()), "torque with a sign": bool(strong.any()),
           "accel": bool(scene.logged_on[approach].any()), "accel after the stop": bool(scene.logged_on[after].any()),
-          "time after the stop": bool(len(scene.grid[after]))}
+          "time after the stop": bool(len(scene.grid[after])), "a vehicle ahead": True}
+
+
+# A comparison of two values that both sides have to hold: it applies where the recording and its replay both
+# have it, at one step or more, and rests on those steps.
+BOTH_SIDES = {"lead_range_diff_p95abs"}
 
 
 def check_fidelity(sig: Signals, scenario: Mapping, tolerances: Mapping) -> tuple[dict, list[str]]:
@@ -312,6 +318,9 @@ def check_fidelity(sig: Signals, scenario: Mapping, tolerances: Mapping) -> tupl
     value = values.get(name)
     if name in EITHER_SIDE and not frames.get(name):
       status = f"not applicable (neither the recording nor its replay has {needs})"
+    elif name in BOTH_SIDES and not frames.get(name):
+      # (whether the two have it at the same steps is a comparison of its own: lead_mismatch_share)
+      status = f"not applicable (the recording and its replay have {needs} at no step together)"
     elif name not in EITHER_SIDE and needs is not None and not basis[needs]:
       status = f"not applicable (the recording has no {needs})"
     elif value is None or not finite(value) or not frames.get(name):
@@ -483,16 +492,22 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
               for c in checks if c["on"] == "recording" and c["baseline_status"] == "not judged" and c["status"] != "not judged"]
 
   fidelity = {}
+  differs: list[str] = []  # the builds that made the recording and whose replay is not shown to reproduce it
   for label, sig in (("baseline", base), ("candidate", cand)):
     if same_commit(recorded_by, commits.get(label)):
       fidelity[label], problems = check_fidelity(sig, scenario, tolerances)
       invalid += [f"{label}: {problem}" for problem in problems]
+      differs += [label] if problems else []
 
   for role, reasons in (unsettled or {}).items():
     invalid += [f"{role}: the replay did not start in the recorded state: {why}" for why in reasons]
   established, why_not = recording_provenance(scenario, commits, untrusted, release)
   if release and not established:
     invalid.append(f"for a release the replay has to be shown to reproduce the recording, and it cannot be: {why_not}")
+  if established and differs:
+    # A build of the run made the recording, and its replay was held against it and does not stand for it:
+    # that is not a replay shown to reproduce the recording (the scenario is INVALID for it, see above).
+    established, why_not = False, f"the replay of the build that made the recording ({' and '.join(differs)}) is not shown to reproduce it"
 
   # What the truck did in the recording is a finding of its own. It is kept whatever becomes of the replay: a
   # scenario that cannot be judged still says that the build that made the recording missed a limit on the road.

@@ -46,11 +46,27 @@ LANE_MIN_SPEED = 10.0
 LANE_MAX_WHEEL = 6.0
 
 
+def exact(t):
+  """A time, or an array of them, as the number that stands for its whole nanosecond. A recording's times are
+  whole nanoseconds, and a window's edge and a step of the comparison are too. In seconds the same moment has
+  more than one spelling (10004000000 ns times 1e-9 is not the number 10.004), and a sample at the edge of a
+  window was inside it or not by which one it came in. Every time the comparison reads goes through here, so
+  that two times are equal, or the one before the other, exactly when their nanoseconds are."""
+  return np.rint(np.asarray(t, dtype=float) * 1e9) / 1e9
+
+
+def window_of(scenario: Mapping) -> tuple[float, float]:
+  """The window's two edges (exact)."""
+  t0, t1 = (float(exact(float(x))) for x in scenario["window"])
+  return t0, t1
+
+
 class Signals:
   """Read access to one worker output (signals.npz or any mapping of name -> array)."""
 
   def __init__(self, arrays: Mapping[str, np.ndarray]):
     self.arrays = arrays
+    self.times: dict[str, np.ndarray] = {}
 
   def flag(self, name: str) -> bool:
     values = np.asarray(self.arrays.get(name, ()), dtype=float)
@@ -67,7 +83,9 @@ class Signals:
     t_key, v_key = f"{prefix}/{name}/t", f"{prefix}/{name}/{column}"
     if t_key not in self.arrays or v_key not in self.arrays:
       return np.zeros(0), np.zeros(0)
-    return np.asarray(self.arrays[t_key], dtype=float), np.asarray(self.arrays[v_key], dtype=float)
+    if t_key not in self.times:
+      self.times[t_key] = exact(self.arrays[t_key])
+    return self.times[t_key], np.asarray(self.arrays[v_key], dtype=float)
 
   def on(self, grid: np.ndarray, prefix: str, name: str, column: str) -> np.ndarray:
     """The series on the grid, last value held. NaN before the first sample or when the series is missing."""
@@ -84,8 +102,9 @@ class Signals:
 def make_grid(t0: float, t1: float) -> np.ndarray:
   """The steps of the comparison: from the window's start, every DT, none after its end. A window that is
   not a whole number of steps long ends up to one step after the last of them; nothing is read from after it."""
+  t0, t1 = float(exact(t0)), float(exact(t1))
   steps = int(math.floor((t1 - t0) * GRID_HZ + 1e-6))
-  return t0 + np.arange(max(steps, 0) + 1) * DT
+  return exact(t0 + np.arange(max(steps, 0) + 1) * DT)
 
 
 def truthy(values: np.ndarray) -> np.ndarray:
@@ -163,7 +182,7 @@ class Scene:
   """The logged side of a scenario on the grid: what the truck, the driver and the recording build did."""
 
   def __init__(self, sig: Signals, scenario: Mapping):
-    t0, t1 = (float(x) for x in scenario["window"])
+    t0, t1 = window_of(scenario)
     self.scenario = scenario
     self.grid = grid = make_grid(t0, t1)
     self.v = np.nan_to_num(sig.on(grid, "log", "carState", "vEgo"))
@@ -181,6 +200,7 @@ class Scene:
     # put the end of the approach where there is none and leave out everything the driver did after it. Such a
     # moment is a problem of the scenario (see validity), and the recording is read as if it were not given.
     self.problems: list[str] = []
+    named_rest = None
     self.rest = self._index(scenario.get("rest_t"))
     if scenario.get("rest_t") is not None:
       if self.rest is None:
@@ -188,6 +208,15 @@ class Scene:
       elif self.v[self.rest] >= REST_SPEED:
         self.problems.append(f"rest_t names a moment at which the recorded truck is not at rest ({self.v[self.rest]:.1f} m/s)")
         self.rest = None
+      else:
+        # The truck came to rest when it did, not when the manifest looks at it standing: a moment later in
+        # the same stop is that stop, and it is its first step that the approach ends at and the radar is
+        # asked for the vehicle ahead at. Named later, everything between the two would count as approach, and
+        # the radar would be read at a moment of the manifest's choosing. (Where the truck finally stands is
+        # still the named moment's: a gap the manifest gives is the gap there, see below.)
+        named_rest = self.rest
+        while self.rest > 0 and self.v[self.rest - 1] < REST_SPEED:
+          self.rest -= 1
     if self.rest is None:
       was_moving = np.maximum.accumulate(self.v) > 2.0
       resting = np.flatnonzero((self.v < REST_SPEED) & was_moving)
@@ -230,7 +259,9 @@ class Scene:
     if self.takeover is None:
       last = len(grid) if self.rest is None else self.rest + 1
       resume = max(int(round(RESUME_S * GRID_HZ)), 1)
-      for start, stop in runs(self.brake & (self.v > 0.5)):
+      # (down to the speed the truck is at rest below: a press in its last metre is the driver stopping it, and
+      # a press while it stands is not)
+      for start, stop in runs(self.brake & (self.v >= REST_SPEED)):
         if self.rest is not None and start > self.rest:
           break
         resumed = any(b - a >= resume for a, b in runs(self.logged_on[min(stop, last):last]))
@@ -242,7 +273,9 @@ class Scene:
     travelled = np.concatenate(([0.0], np.cumsum(self.v[:-1] * DT)))
     total = None
     if self.rest is not None:
-      total = travelled[self.rest]
+      # to where the truck stood at the moment the manifest names, when it also gives the gap there; else to
+      # the first step at rest, which is where the radar's gap is read
+      total = travelled[named_rest if named_rest is not None and scenario.get("stop_gap_m") is not None else self.rest]
     elif self.takeover is not None and scenario.get("distance_at_takeover_m") is not None:
       total = travelled[self.takeover] + float(scenario["distance_at_takeover_m"])
     self.travelled = travelled
@@ -291,6 +324,7 @@ STEERING = ("angle", "torque")
 def in_force(t: np.ndarray, t0: float, t1: float) -> np.ndarray:
   """The samples whose value holds at some moment of the window: those inside it, and the last one before it
   when the window does not start on a sample of its own."""
+  t, t0, t1 = exact(t), float(exact(t0)), float(exact(t1))
   inside = (t >= t0) & (t <= t1)
   before = np.flatnonzero(t < t0)
   if len(before) and not (t == t0).any():
@@ -365,7 +399,7 @@ def validity(sig: Signals, scenario: Mapping, hidden: Mapping[str, float] | None
   Every metric below holds the last value of a series, so a series that stopped, started late or holds
   something that is not a number would be compared as if it were steady. None of that is a measurement, and
   a scenario with any of it is not judged."""
-  t0, t1 = (float(x) for x in scenario["window"])
+  t0, t1 = window_of(scenario)
   hidden = HIDDEN_COMMAND if hidden is None else hidden
   out = []
   needed = {key: tuple(columns) for key, columns in REQUIRED.items()}
@@ -478,7 +512,7 @@ def step_before(sig: Signals, grid: np.ndarray, prefix: str, name: str) -> np.nd
   sound, valid = sig.raw(prefix, f"wire/{name}", "ok")[1], sig.raw(prefix, f"wire/{name}", "msgValid")[1]
   if len(grid) == 0 or len(t) == 0 or not len(t) == len(enable) == len(sound) == len(valid):
     return out
-  at = np.concatenate(([float(grid[0]) - DT], grid[:-1]))
+  at = np.concatenate(([float(exact(float(grid[0]) - DT))], grid[:-1]))
   held = np.searchsorted(t, at, side="right") - 1
   k = np.clip(held, 0, len(t) - 1)
   says = (held >= 0) & (at - t[k] <= RATE_FRAME_MAX_AGE_S + 1e-9) & (sound[k] == 1.0) & (valid[k] > 0.5) & np.isin(enable[k], (0.0, 1.0))
@@ -488,7 +522,9 @@ def step_before(sig: Signals, grid: np.ndarray, prefix: str, name: str) -> np.nd
   # a request switched off and on again between two steps starts again, also where both steps show it in
   # force, and also where the step before is the one before the window. That frame is not in force. Sound,
   # valid and defined it says off, and the step holds a start; otherwise nothing shows what was before.
-  on = enable == 1.0
+  # (a frame that is not sound, or in a message not valid, is no part of a run in force: it says nothing, and
+  # a run does not begin with it)
+  on = (enable == 1.0) & (sound == 1.0) & (valid > 0.5)
   places = np.arange(len(t))
   run_from = np.maximum.accumulate(np.where(on & ~np.concatenate(([False], on[:-1])), places, -1))  # where each frame's run in force began
   now = np.searchsorted(t, grid, side="right") - 1
@@ -550,7 +586,8 @@ def hidden_changes(t: np.ndarray, enable: np.ndarray, cmd: np.ndarray, grid: np.
   So a signal that appears in force in frames no step sees is a switch nobody saw, also when it is one frame."""
   if len(t) == 0 or len(grid) == 0:
     return 0, 0
-  end = float(grid[-1]) if end is None else max(float(end), float(grid[-1]))
+  t, grid = exact(t), exact(grid)
+  end = float(grid[-1]) if end is None else max(float(exact(end)), float(grid[-1]))
   following = np.concatenate((t[1:], [np.inf]))
   seen = np.searchsorted(grid, t, side="left") < np.searchsorted(grid, following, side="left")
   unseen = ~seen & (t >= grid[0]) & (t <= end)
@@ -583,7 +620,7 @@ def hidden_changes(t: np.ndarray, enable: np.ndarray, cmd: np.ndarray, grid: np.
 def same_recording(base: Signals, cand: Signals, scenario: Mapping) -> list[str]:
   """Both builds have to have read the same recording the same way: the same vehicle state, and the same
   values from the frames the recording build sent (each build decodes those with its own DBC)."""
-  grid = make_grid(*(float(x) for x in scenario["window"]))
+  grid = make_grid(*window_of(scenario))
   out = []
   # everything a limit or a scene reads from the recording: the truck, the driver, the engagement, the vehicle
   # ahead, the lane lines
@@ -642,7 +679,7 @@ def steering_metrics(sig: Signals, scene: Scene, limit_deg: float) -> dict[str, 
   # request that is in force at some step only because an older frame is still held there was not seen being
   # made: no rate can be taken through it, and none is claimed around it, so there is no value at all.
   out["angle_cmd_rate_peak"] = out["angle_cmd_reversals"] = NAN
-  fresh = frame_age(sig.raw("out", "wire/angle", "t")[0], grid) <= RATE_FRAME_MAX_AGE_S + 1e-9
+  fresh = frames_fresh(sig.raw("out", "wire/angle", "t")[0], grid)
   if len(grid) > n and not (angle_on & ~fresh).any():
     steady = np.convolve(angle_on.astype(float), np.ones(n + 1), mode="valid") > n + 0.5  # channel on through the interval
     rate = (cmd[n:] - cmd[:-n]) / RATE_WINDOW_S
@@ -693,13 +730,14 @@ def start_frames(sig: Signals, grid: np.ndarray, prefix: str, starts: np.ndarray
   found; the frame was sent before it, and it is the frame's own moment the car was at."""
   t, enable = sig.raw(prefix, "wire/angle", "enable")
   _, cmd = sig.raw(prefix, "wire/angle", "cmd")
+  sound, valid = sig.raw(prefix, "wire/angle", "ok")[1], sig.raw(prefix, "wire/angle", "msgValid")[1]
   times, commands = np.full(len(starts), NAN), np.full(len(starts), NAN)
-  if len(t) == 0 or len(enable) != len(t) or len(cmd) != len(t):
+  if len(t) == 0 or not len(t) == len(enable) == len(cmd) == len(sound) == len(valid):
     return times, commands
   for k, step in enumerate(np.asarray(starts, dtype=int).tolist()):
     first = None
     for i in np.flatnonzero((t > grid[step] - DT + 1e-9) & (t <= grid[step] + 1e-9))[::-1].tolist():
-      if enable[i] != 1.0:
+      if not (enable[i] == 1.0 and sound[i] == 1.0 and valid[i] > 0.5):
         break
       first = i
     if first is not None:
@@ -734,9 +772,25 @@ def recorded_request_held(sig: Signals, scenario: Mapping) -> bool:
   """Whether the recording's angle request is in force, at some step of the window, only because a frame older
   than RATE_FRAME_MAX_AGE_S is still held there. A build's own request is held to its frames this way before
   a rate is taken from it (steering_metrics); this is the same of the request both builds are replayed against."""
-  grid = make_grid(*(float(x) for x in scenario["window"]))
-  fresh = frame_age(sig.raw("log", "wire/angle", "t")[0], grid) <= RATE_FRAME_MAX_AGE_S + 1e-9
+  grid = make_grid(*window_of(scenario))
+  fresh = frames_fresh(sig.raw("log", "wire/angle", "t")[0], grid)
   return bool((wire_on(sig, grid, "log", "angle") & ~fresh).any())
+
+
+def frames_fresh(t: np.ndarray, grid: np.ndarray) -> np.ndarray:
+  """Whether each step of the comparison rests on frames that come often enough for a rate: the frame it holds
+  is no older than RATE_FRAME_MAX_AGE_S, and the next frame, where there is one, comes no later than that
+  after it. The second is the first without the accident of where the steps fall: between two frames further
+  apart than that, some moment has a frame older than that behind it, whether a step lands on it or not."""
+  t, grid = exact(t), exact(grid)
+  fresh = frame_age(t, grid) <= RATE_FRAME_MAX_AGE_S + 1e-9
+  if len(t) < 2 or not np.isfinite(t).all() or np.any(np.diff(t) < 0):
+    return fresh
+  index = np.searchsorted(t, grid, side="right") - 1
+  to_next = np.concatenate((np.diff(t), [0.0]))
+  ok = index >= 0
+  fresh[ok] &= to_next[index[ok]] <= RATE_FRAME_MAX_AGE_S + 1e-9
+  return fresh
 
 
 def frame_age(t: np.ndarray, grid: np.ndarray) -> np.ndarray:
@@ -800,7 +854,7 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float) -> dict[str, floa
   # of those a step holds: a request between two steps is as much a request, and a limit on braking that the
   # steps alone are held to is not met by them. So the lowest is taken over the steps and over the build's
   # own samples and frames between the first step and the last of the part, each by its own flag.
-  w0, w1 = (float(x) for x in scene.scenario["window"])
+  w0, w1 = window_of(scene.scenario)
   # With no recorded rest and no takeover the whole window is approach, what follows its last step included.
   parted = scene.rest is not None or scene.takeover is not None
   boundary = float(grid[end]) if len(grid) and parted else w1
@@ -1045,14 +1099,14 @@ def paired(base: Signals, cand: Signals, scenario: Mapping, prefixes: tuple[str,
 RECORDED_FOR_FIDELITY = {
   ("log", "carControl"): ("accel", "curvature"),
   ("log", "longitudinalPlan"): ("aTarget",),
-  ("log", "radarState"): ("lead0.status",),
+  ("log", "radarState"): ("lead0.status", "lead0.dRel"),
 }
 
 
 def fidelity_problems(sig: Signals, scenario: Mapping) -> list[str]:
   """Why a replay cannot be held against its own recording: the recording lacks what it would be compared with.
   A series that is missing would otherwise be compared as if it held nothing."""
-  t0, t1 = (float(x) for x in scenario["window"])
+  t0, t1 = window_of(scenario)
   out = []
   for (prefix, name), columns in RECORDED_FOR_FIDELITY.items():
     out += series_problems(sig, prefix, name, columns, t0, t1)
@@ -1061,7 +1115,7 @@ def fidelity_problems(sig: Signals, scenario: Mapping) -> list[str]:
 
 def channels_used(sig: Signals, scenario: Mapping) -> dict[str, bool]:
   """Which requests were in force at any time in the window, in the recording or in this build's replay."""
-  grid = make_grid(*(float(x) for x in scenario["window"]))
+  grid = make_grid(*window_of(scenario))
   return {name: bool(wire_on(sig, grid, "log", name).any() or wire_on(sig, grid, "out", name).any()) for name in ("angle", "torque", "accel")}
 
 

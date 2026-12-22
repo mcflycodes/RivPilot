@@ -283,7 +283,7 @@ def extract(msgs, prefix, wire, wanted=None):
   columns = {}
   for m in msgs:
     which = m.which()
-    t = m.logMonoTime * 1e-9
+    t = m.logMonoTime / 1e9  # (divided: the number of seconds nearest to the nanoseconds, which times 1e-9 is not)
     if which == "sendcan":
       wire.decode(wire_series, t, m.sendcan, envelope_valid(m))
       continue

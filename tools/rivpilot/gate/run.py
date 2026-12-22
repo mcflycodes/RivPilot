@@ -917,8 +917,9 @@ def main(argv=None) -> int:
       warnings.append(f"the {role} tree has no identity ({build['identity_missing']}), so none of its replays can be reused")
   unverified = [r for r in results if r.get("fidelity_established") is False]
   if unverified and not args.release:
-    warnings.append(f"for {len(unverified)} of {len(results)} scenarios no unmodified build of this run made the recording, so nothing shows that "
-                    + "their replay reproduces it. They are compared build against build only. This is not a verdict to release on: see --release.")
+    warnings.append(f"for {len(unverified)} of {len(results)} scenarios no unmodified build of this run made the recording, or the replay of the "
+                    + "one that did is not shown to reproduce it. Where none made it they are compared build against build only. This is not "
+                    + "a verdict to release on: see --release.")
   unknown = recordings.unidentified
   if unknown:
     warnings.append(f"the recorded car could not be read for {unknown} recordings, so an identification number run together with other "
