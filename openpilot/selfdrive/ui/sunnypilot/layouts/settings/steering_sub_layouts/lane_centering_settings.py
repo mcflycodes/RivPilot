@@ -91,7 +91,8 @@ class LaneCenteringSettingsLayout(Widget):
                              "At 0% the car is centered regardless. This only applies to large departures; small ones are always " +
                              "corrected. It has no effect in a curve: there the model is given no say whatever this is set to, " +
                              "because sitting well off the middle in a bend is usually cutting the corner, and the push back " +
-                             "toward the middle is kept gentle instead."),
+                             "toward the middle is kept gentle instead. It has no effect in One-Line Mode either, which has " +
+                             "no lane middle to measure a departure from."),
       use_float_scaling=True,
       label_callback=e2e_authority_label,
     )
@@ -131,9 +132,12 @@ class LaneCenteringSettingsLayout(Widget):
       title=lambda: tr("One-Line Mode"),
       description=lambda: tr("When only one lane line is clearly visible, such as on an on-ramp with a faded edge line or a town " +
                              "street with a center line and a bare curb, keep the car from sitting too close to that line. It only " +
-                             "ever moves the car away from the visible line, never past the middle of the lane, and not at all " +
-                             "when it cannot see anything on the other side. Position in Lane and Let the Model Sit Off Center " +
-                             "do not apply in this mode. Experimental."),
+                             "ever moves the car away from the visible line, never past the middle of the lane, never close to " +
+                             "a road edge it is sure of on the other side, and not at all when it cannot see anything there. " +
+                             "Unlike the rest of lane centering, what it adds is not eased out: it is taken away at once when " +
+                             "the mode stops acting, and when the other line comes back only as much is kept as centering " +
+                             "between the two lines asks for. The steering limits still keep the wheel moving smoothly. " +
+                             "Position in Lane and Let the Model Sit Off Center do not apply in this mode. Experimental."),
     )
     self._edge_distance = option_item_sp(
       param="LaneCenteringSingleLineEdgeDist",

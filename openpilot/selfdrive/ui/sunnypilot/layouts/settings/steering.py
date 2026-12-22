@@ -60,8 +60,9 @@ class SteeringLayout(Widget):
       param="LaneCenteringEnabled",
       title=lambda: tr("Lane Centering"),
       description=lambda: tr("Keep the car in the middle of the painted lane instead of wherever the driving model chooses to sit. " +
-                             "Only acts when both lane lines are clearly visible, and steps aside for lane changes, turn signals " +
-                             "and your own steering. Corrections are small and gentle. Can only be changed while parked."),
+                             "Only acts when both lane lines are clearly visible, unless One-Line Mode is on, and steps aside " +
+                             "for lane changes, turn signals and your own steering. Corrections are small and gentle. Can only " +
+                             "be changed while parked."),
     )
     self._lane_centering_settings_button = simple_button_item_sp(
       button_text=lambda: tr("Customize Lane Centering"),

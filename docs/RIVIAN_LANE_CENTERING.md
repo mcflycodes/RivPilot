@@ -54,9 +54,9 @@ through Sunnylink.
 | Lane Centering | On | The whole feature. Off returns steering to the model's request alone. |
 | Centering Strength | 0.60 | Share of the computed correction that is applied. |
 | Close Enough To Center | 2 cm | Distance from the middle inside which nothing is added. |
-| Let the Model Sit Off Center | 1.0 | How far a confident model may override centering on a straight road. 0 never gives way. Has no effect in a curve. |
+| Let the Model Sit Off Center | 1.0 | How far a confident model may override centering on a straight road. 0 never gives way. Has no effect in a curve or in One-Line Mode. |
 | Position in Lane | 0 cm | Aim point relative to the middle. Positive is right. |
-| One-Line Mode | Off | Where only one line is visible, keep a set distance from it instead. It only ever steers away from that line, and only as far as the other side of the road leaves room. |
+| One-Line Mode | Off | Where only one line is visible, keep a set distance from it instead. It only ever steers away from that line, and only as far as the other side of the road leaves room. What it adds is taken away at once, not faded, when it stops acting. |
 | One-Line Mode distances | 1.5 m | How far One-Line Mode stays from an edge line, and from a center or lane line. |
 
 The defaults match what RivPilot's earlier builds ran. A stored value that is not a finite number
@@ -91,8 +91,10 @@ What carries over from an earlier build depends on which build the truck ran las
   the far side, the old push carried on toward it for longer. Here the push is cut to what the
   frame permits at once: nothing toward the line, no more than the far side leaves room for, and
   nothing on a frame the mode is not acting, whether its line is still there or not. What One-Line
-  Mode adds is never faded out, and only building up is smoothed. The steering limits still shape
-  how the wheel moves.
+  Mode adds is never faded out, and only building up is smoothed. When the other line comes back
+  and centering between two lines takes over, it keeps no more of that push than it asks for
+  itself on that frame, and none of it the other way; from the next frame on it is ordinary
+  two-line centering. The steering limits still shape how the wheel moves.
 - A frame where the model's path uncertainty cannot be read is not acted on, in One-Line Mode as
   well, which does not otherwise use it. In AdventurePilot two-line centering treated it as a
   model with no confidence, which gave centering its full strength, and One-Line Mode did not

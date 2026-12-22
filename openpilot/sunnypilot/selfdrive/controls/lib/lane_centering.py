@@ -10,9 +10,10 @@ correction that is applied, not only the target it is heading for, and is lifted
 measure the lane as straight. With One-Line Mode on and one line trusted, the applied correction is never more
 than the mode asks for on that frame: never toward the line, never past what the far side leaves room for, and
 nothing on a frame it asks for nothing, whatever was built up before. What the mode adds is never faded out: it
-is gone on the first frame the mode is not acting, its line still trusted or not. A setting that is not a
-finite number is read as its default. And a frame whose path uncertainty is not usable is not acted on, in
-either mode, rather than read as a model with no confidence.
+is gone on the first frame the mode is not acting, its line still trusted or not. And two-line centering taking
+over from it keeps no more of it than two-line centering itself asks for on that frame, and none of it the
+other way. A setting that is not a finite number is read as its default. And a frame whose path uncertainty is
+not usable is not acted on, in either mode, rather than read as a model with no confidence.
 
 The correction is a signed curvature added to the selected lateral command before the curvature limits, so
 the jerk, lateral acceleration and curvature limits in controlsd, the car port's own limits and the panda
@@ -172,19 +173,23 @@ class LaneCenteringController:
     correction is only ever being faded out, it is taken at MIN_V_EGO, which is looser than MAX_RAW_CORRECTION."""
     return CURVE_MAX_LAT_ACCEL / max(v_ego, MIN_V_EGO) ** 2
 
-  def _smooth(self, target: float, tau: float, cap: float | None, away: float = 0.0) -> float:
+  def _smooth(self, target: float, tau: float, cap: float | None, away: float = 0.0, handed_over: bool = False) -> float:
     """Move the applied correction toward target. With a cap, what is carried over from the last frame is brought
     inside it first, so the result is inside it too: the cap holds on the correction itself from the first frame
     of a curve or of a fade, however large a correction was built up before. With `away`, the direction away from
     the one line One-Line Mode trusts, the target is what the mode permits on this frame, and what is carried over
     is brought inside it first: nothing toward the line, and no more away from it than the target. Smoothing then
     only slows the correction building up. It never holds on to a push the far side no longer leaves room for, or
-    one the mode has stopped asking for. A step any of this makes goes into the command before the curvature
-    limits, like the rest of the correction, so the jerk limit still shapes it."""
+    one the mode has stopped asking for. `handed_over` is the first frame of two-line centering after One-Line
+    Mode, and what is carried over is brought inside the target in the same way: One-Line Mode's push was allowed
+    by what it knew of one line, and two trusted lines now say what is wanted, so no more of it is kept than that,
+    and none of it against that. A step any of this makes goes into the command before the curvature limits, like
+    the rest of the correction, so the jerk limit still shapes it."""
     carried = self.correction if math.isfinite(self.correction) else 0.0
     if away:
       target = away * max(0.0, away * target)
-      carried = away * float(np.clip(away * carried, 0.0, away * target))
+    if away or handed_over:
+      carried = float(np.clip(carried, min(0.0, target), max(0.0, target)))
     if cap is not None:
       target = float(np.clip(target, -cap, cap))
       carried = float(np.clip(carried, -cap, cap))
@@ -280,9 +285,11 @@ class LaneCenteringController:
     cap = None if self.straight else self._curve_cap(v_ego)
     if cap is not None:
       self.clipped = self.clipped or abs(target) > cap
-    # Two-line centering taking over from One-Line Mode keeps what was applied, which is inside the curve cap
+    # Two-line centering taking over from One-Line Mode: what One-Line Mode was adding is held to what two-line
+    # centering asks for on this frame. From the next frame on the correction is two-line centering's own
+    handed_over = self.one_line_push and not self.single_line
     self.one_line_push = self.single_line
-    return desired_curvature + self._smooth(target, SMOOTH_TAU, cap, away)
+    return desired_curvature + self._smooth(target, SMOOTH_TAU, cap, away, handed_over)
 
   @staticmethod
   def _valid_path(x, y) -> bool:

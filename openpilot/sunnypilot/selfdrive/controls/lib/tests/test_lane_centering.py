@@ -267,6 +267,41 @@ def _break_path_std(model, kind):
   return model
 
 
+# Two-line centering taking over from One-Line Mode: (what it wants compared with the push One-Line Mode had
+# built, how far the line One-Line Mode trusted is from the path, how far the newly trusted far line is)
+HANDOVERS = [
+  ("wants_more_the_same_way", 0.8, 2.0),
+  ("wants_less_the_same_way", 1.2, 1.3),
+  ("wants_nothing", 1.2, 1.2),
+  ("wants_the_other_way", 1.5, 1.0),
+]
+
+
+def _unsure(model):
+  """The same frame with a model unsure of its path, so two-line centering gives it none of its departure."""
+  model.position.yStd[:] = 0.9
+  return model
+
+
+def _one_line_before(side):
+  """One line trusted 1.2 m from the path, the far line 2 m away and not trusted, the road edge beyond it well clear."""
+  return _unsure(_one_line(side, near=1.2, far=2.0, far_edge=3.0))
+
+
+def _two_lines_after(side, near, far):
+  """Both lines trusted, with a road edge the model is sure of 1.8 m from the path on the far side."""
+  return _unsure(_one_line(side, near=near, far=far, far_prob=0.9, far_edge=FAR_EDGE_MIN_DISTANCE))
+
+
+def _hand_over(side, near, far):
+  """A controller with One-Line Mode's push settled, that push, and what two-line centering settles on afterwards."""
+  controller, settled = _single(model=_one_line_before(side), frames=SETTLED)
+  assert controller.single_line and controller.one_line_push and settled * _away(side) > 0.0
+  reference, demand = _single(model=_two_lines_after(side, near, far), frames=SETTLED)
+  assert reference.active and not reference.single_line
+  return controller, settled, demand
+
+
 def _cap(speed=V_EGO):
   return CURVE_MAX_LAT_ACCEL / speed ** 2
 
@@ -1056,22 +1091,78 @@ class TestLaneCentering(unittest.TestCase):
       assert _update(controller, model, **kwargs) == 0.0
       assert not controller.active and not controller.one_line_push
 
-  @SIDES
-  def test_single_line_push_is_handed_to_two_line_centering_inside_the_cap(self, side):
-    # The far line becoming trusted hands over to two-line centering. What One-Line Mode was adding is inside the
-    # curve cap and stays applied, and two-line centering smooths on from it at its usual pace, whichever way its
-    # own aim is. From then on it is two-line centering's, and fades like the rest of it.
+  @parameterized.expand([(side, *case) for side in (1, 2) for case in HANDOVERS])
+  def test_two_line_centering_taking_over_keeps_no_more_than_it_asks_for(self, side, kind, near, far):
+    # One-Line Mode pushing away from its line when the far line becomes trusted, with a road edge the model is
+    # sure of 1.8 m from the path on that side, where One-Line Mode itself would allow nothing. Two-line centering
+    # takes over. What One-Line Mode was adding was allowed by what it knew of one line; now two trusted lines say
+    # what is wanted. On the first frame no more of the old push is kept than two-line centering asks for, and
+    # none of it the other way: all of it when two-line centering wants more the same way, cut to the demand when
+    # it wants less, nothing when it wants nothing or the opposite. From the next frame on it is ordinary two-line
+    # centering, frame for frame what a controller without One-Line Mode does from the same correction.
+    controller, settled, demand = _hand_over(side, near, far)
+    assert settled == approx(_away(side) * 2.0 * (0.3 - CENTER_ERROR_DEADBAND) / V_EGO ** 2 * DEFAULT_GAIN, rel=1e-6)
     alpha = 1.0 - math.exp(-DT_CTRL / SMOOTH_TAU)
-    for aim in (1.0, -1.0):
-      controller, settled = _single(model=_one_line(side, near=0.5, far=3.5), frames=SETTLED)
-      two_lines = _model(left=-2.4, right=2.4, model_y=-aim * _away(side) * 0.6, path_std=0.9)
-      target = _converge(two_lines, frames=SETTLED)[1]
-      assert target * aim * _away(side) > _cap()
-      out = _update(controller, two_lines)
-      assert controller.active and not controller.single_line and not controller.one_line_push
-      assert out == approx(settled + (target - settled) * alpha, rel=1e-9)
-      faded = _update(controller, two_lines, blinker=True)
-      assert faded == approx(float(np.clip(out, -_cap(), _cap())) * math.exp(-DT_CTRL / RELEASE_TAU), rel=1e-9)
+    out = _update(controller, _two_lines_after(side, near, far))
+    assert controller.active and not controller.single_line and not controller.one_line_push
+    if kind == "wants_more_the_same_way":
+      assert demand * _away(side) > abs(settled)
+      assert out == approx(settled + (demand - settled) * alpha, rel=1e-9)
+    elif kind == "wants_less_the_same_way":
+      assert 0.0 < demand * _away(side) < 0.5 * abs(settled)
+      assert out == approx(demand, rel=1e-9)
+    elif kind == "wants_nothing":
+      assert demand == 0.0 and out == 0.0 and controller.holding
+    else:
+      assert demand * _away(side) < -0.5 * abs(settled)
+      assert out == approx(demand * alpha, rel=1e-9), "built from nothing, toward the middle of the lane"
+    plain = _controller()
+    plain.correction = out
+    for _ in range(400):
+      following = _update(controller, _two_lines_after(side, near, far))
+      assert following == _update(plain, _two_lines_after(side, near, far))
+      assert min(0.0, demand) - 1e-15 <= following <= max(0.0, demand) + 1e-15
+    assert following == approx(demand, rel=1e-3, abs=1e-12)
+
+  @parameterized.expand([(side, *case, frames) for side in (1, 2) for case in HANDOVERS for frames in (1, 2, 5, 20)])
+  def test_one_line_push_does_not_outlive_a_spell_of_two_line_centering(self, side, kind, near, far, frames):
+    # The far line trusted for a frame or a few, then no line trusted at all. What is faded out after the loss is
+    # what two-line centering was asking for and had applied, never more of One-Line Mode's push than that: with
+    # two-line centering wanting nothing, or the other way, none of the old push is left to fade toward the far side.
+    controller, _, demand = _hand_over(side, near, far)
+    for _ in range(frames):
+      kept = _update(controller, _two_lines_after(side, near, far))
+      assert min(0.0, demand) - 1e-15 <= kept <= max(0.0, demand) + 1e-15
+    prev = kept
+    for _ in range(200):
+      lost = _two_lines_after(side, near, far)
+      lost.laneLineProbs = [0.0, 0.3, 0.3, 0.0]
+      out = _update(controller, lost)
+      assert not controller.active
+      assert out == approx(float(np.clip(prev, -_cap(), _cap())) * math.exp(-DT_CTRL / RELEASE_TAU), rel=1e-9, abs=1e-18)
+      assert out * _away(side) <= max(0.0, demand * _away(side)) + 1e-15, "nothing of the old push beyond the demand"
+      prev = out
+    if kind == "wants_nothing":
+      assert kept == 0.0 and prev == 0.0
+
+  @parameterized.expand([(side, *case, period) for side in (1, 2) for case in HANDOVERS for period in (1, 2, 3, 7, 30)])
+  def test_alternating_between_one_line_and_two_keeps_each_frames_limit(self, side, kind, near, far, period):
+    # The far line's trust flickering, at every pace from each frame to three times a second. On a frame with one
+    # line trusted the correction is within what One-Line Mode asks for, and on a frame with two it is within what
+    # two-line centering asks for: neither carries the other's push past its own demand, or against it.
+    controller, settled, demand = _hand_over(side, near, far)
+    added = 0
+    for i in range(3000):
+      if (i // period) % 2 == 0:
+        out = _update(controller, _two_lines_after(side, near, far))
+        assert controller.active and not controller.single_line
+        assert min(0.0, demand) - 1e-15 <= out <= max(0.0, demand) + 1e-15
+      else:
+        out = _update(controller, _one_line_before(side))
+        assert controller.active and controller.single_line
+        assert 0.0 <= out * _away(side) <= abs(settled) * (1.0 + 1e-9)
+      added += out != 0.0
+    assert added > 0, "it still acts between the switches"
 
   @parameterized.expand([(side, *case) for side in (1, 2) for case in ONE_LINE_FAR_SIDE])
   def test_single_line_gives_way_to_the_far_side_at_once(self, side, _name, closed_in, shift):
@@ -1122,6 +1213,7 @@ class TestLaneCentering(unittest.TestCase):
     #  - with One-Line Mode on and one line trusted, the correction is no more than a controller with no history
     #    would ask for on that frame, and nothing toward the line
     #  - a frame not acted on straight after a frame One-Line Mode acted on adds nothing
+    #  - the first frame of two-line centering after One-Line Mode keeps no more than two-line centering asks for
     #  - with One-Line Mode off, one trusted line is never acted on
     rng = np.random.default_rng(seed)
     controller = LaneCenteringController(FakeParams(single_line=single_line, gain=1.0, authority=0.0, deadband=0.0))
@@ -1174,6 +1266,13 @@ class TestLaneCentering(unittest.TestCase):
         assert c == 0.0
       if was_one_line and not controller.active:
         assert c == 0.0, "what One-Line Mode added is never faded"
+      if was_one_line and controller.active and not controller.single_line:
+        valid, raw = oracle._raw_correction(model, speed)
+        wanted_now = float(np.clip(raw, -MAX_RAW_CORRECTION, MAX_RAW_CORRECTION))
+        if not oracle.straight:
+          wanted_now = float(np.clip(wanted_now, -cap, cap))
+        assert valid and min(0.0, wanted_now) - 1e-15 <= c <= max(0.0, wanted_now) + 1e-15, "two-line centering keeps no more than it asks for"
+        seen.add(("handed_over", wanted_now != 0.0))
       was_one_line = controller.single_line
 
       probs, stds = model.laneLineProbs, model.laneLineStds
@@ -1194,7 +1293,7 @@ class TestLaneCentering(unittest.TestCase):
     # the walk really went everywhere
     wanted: set[tuple] = {("two", True), ("curve", True), ("none", False), ("unreadable", False), ("bad_std", False)}
     if single_line:
-      wanted |= {("one", True), ("one", True, True), ("one", False, False)}
+      wanted |= {("one", True), ("one", True, True), ("one", False, False), ("handed_over", True)}
     else:
       wanted |= {("one", False, True), ("one", False, False)}
     assert wanted <= seen, wanted - seen

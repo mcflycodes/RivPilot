@@ -100,3 +100,38 @@ class TestLaneCenteringSettings(OpenpilotTestCase):
     found = list(items(schema))
     assert len(found) == 1
     assert "no effect in a curve" in found[0]["description"] and "straight road" in found[0]["description"]
+    # nor in One-Line Mode, which ignores it: said on the setting itself, not only on the mode
+    assert "no effect in One-Line Mode" in device and "no effect in One-Line Mode" in found[0]["description"]
+
+  def test_one_line_mode_says_how_it_differs_from_the_rest(self):
+    # One-Line Mode keeps clear of a road edge on the far side, drops what it adds instead of easing it out, and
+    # hands over only what two-line centering asks for. The main switch says the two-line rule has that exception.
+    import json
+    from pathlib import Path
+    from openpilot.selfdrive.ui.sunnypilot.layouts.settings import steering
+    from openpilot.selfdrive.ui.sunnypilot.layouts.settings.steering_sub_layouts import lane_centering_settings as sub
+    from openpilot.sunnypilot.sunnylink import parked_only
+
+    layout = sub.LaneCenteringSettingsLayout(lambda: None)
+    assert param_key(layout._single_line) == "LaneCenteringSingleLine"
+    wanted = ("road edge", "not eased out", "taken away at once", "only as much is kept as centering between the two lines asks for",
+              "Position in Lane and Let the Model Sit Off Center do not apply")
+    device = layout._single_line.description
+    assert all(text in device for text in wanted)
+    assert "unless One-Line Mode is on" in steering.SteeringLayout()._lane_centering_toggle.description
+
+    def texts(node, key):
+      if isinstance(node, dict):
+        if node.get("key") == key and "description" in node:
+          yield " ".join((node["description"] + " " + node.get("details", "")).split())
+        for value in node.values():
+          yield from texts(value, key)
+      elif isinstance(node, list):
+        for value in node:
+          yield from texts(value, key)
+
+    schema = json.loads((Path(parked_only.__file__).parent / "settings_ui.json").read_text())
+    mode = list(texts(schema, "LaneCenteringSingleLine"))
+    assert len(mode) == 1 and all(text in mode[0] for text in wanted)
+    main = list(texts(schema, "LaneCenteringEnabled"))
+    assert len(main) == 1 and "unless One-Line Mode is on" in main[0] and "One-Line Mode is the exception" in main[0]

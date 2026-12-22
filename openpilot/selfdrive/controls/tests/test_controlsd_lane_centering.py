@@ -76,14 +76,15 @@ def set_model(sm, path_y=0.0, left=-1.8, right=1.8, prob=0.95, command=0.0, lane
   model.action.desiredCurvature = command
 
 
-def one_line(sm, side, near=0.5, far=3.5, far_edge=None, **kwargs):
+def one_line(sm, side, near=0.5, far=3.5, far_edge=None, far_prob=0.3, **kwargs):
   """Only one line believed: on the car's left for side 1, on its right for side 2, `near` m from the path. The
   other line is `far` m away and not believed. Closer than One-Line Mode keeps, so it pushes away from the line.
-  `far_edge` puts a road edge the model is sure of that many m from the path on the side away from the line."""
+  `far_edge` puts a road edge the model is sure of that many m from the path on the side away from the line.
+  A `far_prob` of 0.95 makes the other line believed too: the same scene with two lines."""
   if side == 1:
-    set_model(sm, left=-near, right=far, left_prob=0.95, right_prob=0.3, **kwargs)
+    set_model(sm, left=-near, right=far, left_prob=0.95, right_prob=far_prob, **kwargs)
   else:
-    set_model(sm, left=-far, right=near, left_prob=0.3, right_prob=0.95, **kwargs)
+    set_model(sm, left=-far, right=near, left_prob=far_prob, right_prob=0.95, **kwargs)
   model = sm['modelV2']
   edges = model.init('roadEdges', 2)
   for edge, y in zip(edges, (-6.0, 6.0), strict=True):
@@ -459,6 +460,48 @@ class TestControlsdLaneCentering(OpenpilotTestCase):
           assert math.isclose(steps[0], jerk_step, rel_tol=1e-9) and max(steps) <= jerk_step * (1.0 + 1e-9)
           assert out[-1] == 0.0
 
+  def test_two_line_centering_taking_over_from_one_line_mode_keeps_no_more_than_it_asks_for(self):
+    # One-Line Mode pushing away from its line, 1.2 m from the path, when the far line becomes believed with a
+    # sure road edge 1.8 m from the path on that side. Two-line centering takes over and keeps no more of the old
+    # push than it asks for itself on that frame: nothing with the path on the middle of the lane, the demand when
+    # it wants less the same way, all of it when it wants more, and nothing of it when it wants the other way.
+    # Taking it away is a step in the correction: run() checks on every frame that it went in before the
+    # curvature limits, and the steering target comes back at the jerk limit.
+    jerk_step = MAX_LATERAL_JERK / V_EGO ** 2 * DT_CTRL
+    alpha = 1.0 - math.exp(-DT_CTRL / SMOOTH_TAU)
+    for side in (1, 2):
+      for kind, near, far in (("nothing", 1.2, 1.2), ("less", 1.2, 1.3), ("more", 0.8, 2.0), ("other_way", 1.5, 1.0)):
+        with self.subTest(side=side, kind=kind):
+          controls, sm = make_controls(LaneCenteringEnabled=True, LaneCenteringSingleLine=True)
+          lc = controls.lane_centering
+          one_line(sm, side, near=1.2, far=2.0)
+          settled = run(controls)[-1]
+          assert lc.single_line and settled * away(side) > 2e-4
+          reference, ref_sm = make_controls(LaneCenteringEnabled=True, LaneCenteringSingleLine=True)
+          one_line(ref_sm, side, near=near, far=far, far_prob=0.95, far_edge=1.8)
+          demand = run(reference, 10 * SETTLE)[-1]
+          assert reference.lane_centering.active and not reference.lane_centering.single_line
+          one_line(sm, side, near=near, far=far, far_prob=0.95, far_edge=1.8)
+          prev = controls.desired_curvature
+          out = run(controls, 1)[0]
+          assert lc.active and not lc.single_line
+          if kind == "nothing":
+            assert demand == 0.0 and lc.correction == 0.0
+          elif kind == "less":
+            assert 0.0 < demand * away(side) < 0.5 * abs(settled)
+            assert math.isclose(lc.correction, demand, rel_tol=1e-3)
+          elif kind == "more":
+            assert demand * away(side) > abs(settled)
+            assert abs(lc.correction) > abs(settled) * (1.0 - 1e-3), "all of it is kept, and it builds on from there"
+          else:
+            assert demand * away(side) < 0.0
+            assert math.isclose(lc.correction, demand * alpha, rel_tol=1e-3), "built from nothing, the other way"
+          if kind != "more":
+            assert math.isclose(abs(out - prev), jerk_step, rel_tol=1e-9), "the steering target follows at the jerk limit"
+          for _ in range(SETTLE):
+            run(controls, 1)
+            assert min(0.0, demand) * (1.0 + 1e-3) <= lc.correction <= max(0.0, demand) * (1.0 + 1e-3)
+
   def test_hold_off_is_every_released_frame_of_a_second(self):
     # After the last frame with the wheel pressed, exactly 100 released frames at 100 Hz stay inhibited
     for pressed in (1, 50):
@@ -727,3 +770,59 @@ class TestThroughThePanda(OpenpilotTestCase):
           cap = min(MAX_RAW_CORRECTION, CURVE_MAX_LAT_ACCEL / speed ** 2)
           assert largest > 0.9 * cap, "the correction was really at its cap"
           assert dropped > 0.9 * cap, "and a correction that large was taken away in one frame"
+
+  def test_one_line_and_two_line_alternating_is_accepted(self):
+    # One-Line Mode at its strongest with the far line's trust coming and going, slowly and then every few
+    # frames. With two lines the path is on the middle of the lane, so two-line centering asks for nothing, or
+    # the lane's middle is on the other side, so it asks for the opposite. The push One-Line Mode built is taken
+    # away in one frame at every handover and rebuilt after it. Through both steering paths and the panda: no frame
+    # is refused, the steering target never moves faster than the jerk limit, and on a two-line frame nothing of
+    # One-Line Mode's push is left.
+    for angle in (True, False):
+      for speed in (6.0, 15.0, 33.0):
+        with self.subTest(angle=angle, speed=speed):
+          controls, sm = make_controls(angle=angle, LaneCenteringEnabled=True, LaneCenteringSingleLine=True, LaneCenteringGain=1.0,
+                                       LaneCenteringDeadband=0.0)
+          truck = Truck(angle=angle)
+          assert bool(truck.CC) == angle, "the angle harness controller, or the stock torque path"
+          truck.speed = speed
+          truck.run(5)
+          truck.engage_acc()
+          lc = controls.lane_centering
+          largest = dropped = torque = 0.0
+          for i in range(2400):
+            period = 300 if i < 1200 else 7
+            two_lines = (i // period) % 2 == 1
+            opposite = (i // period) % 4 == 3
+            side = 1 if i < 600 or i >= 1800 else 2
+            if not two_lines:
+              one_line(sm, side)
+            elif opposite:
+              one_line(sm, side, near=1.5, far=1.0, far_prob=0.95, far_edge=1.8)
+            else:
+              one_line(sm, side, near=1.2, far=1.2, far_prob=0.95, far_edge=1.8)
+            sm['carState'].vEgo = truck.car_state.vEgo
+            sm['carState'].steeringAngleDeg = truck.car_state.steeringAngleDeg
+            before = lc.correction
+            prev = controls.desired_curvature
+            CC, _ = controls.state_control()
+            assert CC.latActive and lc.active and lc.single_line != two_lines
+            if two_lines:
+              assert lc.correction * away(side) <= 0.0, "nothing of One-Line Mode's push"
+              assert opposite or lc.correction == 0.0
+              dropped = max(dropped, before * away(side))
+            else:
+              assert lc.correction * away(side) >= 0.0
+            assert abs(controls.desired_curvature - prev) <= MAX_LATERAL_JERK / max(truck.car_state.vEgo, 1.0) ** 2 * DT_CTRL + 1e-12
+            largest = max(largest, abs(lc.correction))
+            truck.step(lat_active=True, curvature=CC.actuators.curvature, torque=CC.actuators.torque, mads_available=True)
+            assert not truck.refused
+            if angle:
+              assert truck.sent_values("ACM_SteeringControl")["ACM_EacEnabled"] == 1
+            else:
+              assert truck.sent_values("ACM_lkaHbaCmd")["ACM_lkaActToi"] == 1
+              torque = max(torque, abs(truck.sent_values("ACM_lkaHbaCmd")["ACM_lkaStrToqReq"]))
+          assert angle or torque > 0.0, "the torque path really steered"
+          cap = min(MAX_RAW_CORRECTION, CURVE_MAX_LAT_ACCEL / speed ** 2)
+          assert largest > 0.9 * cap, "the correction was really at its cap"
+          assert dropped > 0.9 * cap, "and a push that large was taken away in one frame at a handover"
