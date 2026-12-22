@@ -9600,12 +9600,12 @@ class TestWhatWasMeasuredAndWhen(unittest.TestCase):
   def test_samples_outside_the_window_are_no_press_in_it(self):
     t, arrays = stop()
     sc = {**scenario("red_light", t), "window": [5.0, 10.0]}
-    presses = lambda out: metrics.Scene(Signals(out), sc)._presses(Signals(out), moving=True)  # noqa: E731
+    presses = lambda out: metrics.Scene(Signals(out), sc).presses_ns  # noqa: E731
     self.assertEqual(presses(arrays), [])
     for at, press in ((4.999, []), (5.000000001, [(5_000_000_001, 5_010_000_000)]), (7.123, [(7_123_000_000, 7_130_000_000)]),
                       (9.999999999, [(9_999_999_999, 10_000_000_000)]), (10.000000001, [])):
       self.assertEqual(presses(with_sample(arrays, "log/carState", at, brakePressed=1.0)), press)
-    self.assertEqual(metrics.Scene(Signals({}), sc)._presses(Signals({}), moving=True), [])
+    self.assertEqual(metrics.Scene(Signals({}), sc).presses_ns, [])
 
   def test_a_window_lies_inside_what_was_recorded(self):
     """A recording that ends 200 ms before a window of a green light does: every series is within its slack of
@@ -10103,7 +10103,7 @@ class TestEventsBeforeSteps(unittest.TestCase):
     them, and it counted as a braking that held a quarter of a second."""
     sc, arrays = self.approach()
     braked = self.asks(arrays, (1.0, 1.25))
-    self.assertEqual(metrics.brakings(Signals(braked), "out", metrics.make_grid(*sc["window"]), 500), [(100, 125)])
+    self.assertEqual(metrics.brakings(Signals(braked), "out", metrics.make_grid(*sc["window"]), 500, metrics.ns_of(sc["window"][1])), [(100, 125)])
     cases = {
       "1.000 to 1.250": (braked, 1.0),
       "1.000 to 1.249": (self.asks(arrays, (1.0, 1.25), between=[(1.249, 0.0)]), None),
@@ -10186,3 +10186,243 @@ class TestEventsBeforeSteps(unittest.TestCase):
         self.assertEqual(len(scene.problems), 0 if taken is not None else 1)
         if taken is None:
           self.assertIn("takeover_t names a moment at which the driver is not braking", scene.problems[0])
+
+
+def with_second_sample(arrays, source, at, **values):
+  """The arrays with one more sample of a source after its last one at or before `at`: a second sample of one time
+  when it has one there, as that one but for `values`."""
+  out = copy(arrays)
+  i = int(np.searchsorted(out[f"{source}/t"], at, side="right"))
+  for key in [k for k in out if k.startswith(source + "/")]:
+    out[key] = np.insert(out[key], i, out[key][i - 1])
+  out[f"{source}/t"][i] = at
+  for name, value in values.items():
+    out[f"{source}/{name}"][i] = value
+  return out
+
+
+def by_declaration(verdicts):
+  """(the verdicts with nothing declared, the verdicts with everything declared), each over plain, strict and release."""
+  return {v for (declared, _, _), v in verdicts.items() if not declared}, {v for (declared, _, _), v in verdicts.items() if declared}
+
+
+class TestIntervalsAndTheSampleAnEventRestsOn(unittest.TestCase):
+  """An interval ends where what is judged ends, and an event rests on the very sample that says it: not on a
+  step past the window, not on a message that is not valid, not on another sample of the same time."""
+  A = "a" * 40
+  NEAR = ("the recording's radar shows no vehicle ahead at the step the truck came to rest and one within 1 s of it: "
+          + "the gap it stopped at is not known (stop_gap_m names it)")
+  NO_PRESS = "a message of the car that a press of the brake begins or ends by is not valid: how long the driver braked is not known"
+  NO_REST = "the car's message the recorded truck came to rest by is not valid: when it came to rest is not known"
+
+  def approach(self, seconds=6.0):
+    t, arrays = drive(seconds, 10.0)
+    for prefix in ("log", "out"):
+      arrays[f"{prefix}/radarState/lead0.status"] = np.ones(len(t))
+      arrays[f"{prefix}/radarState/lead0.dRel"] = 110.0 - 10.0 * t
+      arrays[f"{prefix}/radarState/lead0.vRel"] = np.full(len(t), -10.0)
+    return scenario("stopped_lead", t, recorded_commit=self.A), arrays
+
+  @staticmethod
+  def brakes(arrays, start, until=None, first=None):
+    """A build that asks for -0.5 m/s2 in its 10 ms frames from `start` (to `until`). first: an earlier frame of its own that begins it."""
+    out = copy(arrays)
+    at = out["out/carControl/t"]
+    request(out, np.where((at >= start - 1e-9) & ((at < until - 1e-9) if until is not None else True), -0.5, 0.0))
+    if first is not None:
+      out = with_sample(with_sample(out, "out/wire/accel", first, cmd=-0.5), "out/carControl", first, accel=-0.5)
+    return out
+
+  def test_a_braking_is_not_credited_with_a_step_after_the_window(self):
+    """The window ends at 5.99 s. A build that brakes from 5.75 s on has braked for 240 ms when it ends; counted
+    through the step after the last, it had a quarter of a second like the one that began at 5.74 s."""
+    for seconds in (6.0, 7.0):  # (with nothing after the window, and with a second of the same braking after it)
+      sc, arrays = self.approach(seconds)
+      windows = (
+        (5.99, {"from 5.74": ((5.74, None), True), "from 5.75": ((5.75, None), False), "from a nanosecond after 5.74": ((5.75, 5.740000001), False),
+                "from 5.739": ((5.74, 5.739), True), "from 5.74 to 5.98": ((5.74, None, 5.98), False)}),
+        (5.995, {"from 5.745": ((5.75, 5.745), True), "from a nanosecond after 5.745": ((5.75, 5.745000001), False), "from 5.74": ((5.74, None), True)}),
+        (5.989999999, {"from 5.74": ((5.74, None), False), "from 5.739999999": ((5.74, 5.739999999), True)}),
+      )
+      for end, cases in windows:
+        sc = {**sc, "window": [0.0, end]}
+        baseline = self.brakes(arrays, 5.73)  # (a braking that holds in each of the windows)
+        for name, ((start, first, *until), held) in cases.items():
+          with self.subTest(recording=seconds, end=end, case=name):
+            cand = self.brakes(arrays, start, until[0] if until else None, first)
+            self.assertEqual(metric(evaluate(sc, baseline, cand), "no_brake_onset")["candidate"], float(not held))
+            self.assertEqual(by_declaration(in_every_mode(sc, baseline, cand)), ({"PASS"} if held else {"FAIL"}, {"PASS"}))
+            # what a build sends after the window changes nothing of it
+            later = copy(cand)
+            for key in ("out/carControl/accel", "out/wire/accel/cmd"):
+              later[key][later[key.rsplit("/", 1)[0] + "/t"] > end + 1e-9] = 0.0
+            self.assertEqual(metric(evaluate(sc, baseline, later), "no_brake_onset")["candidate"], float(not held))
+
+  def test_a_braking_ends_with_the_approach(self):
+    """At the moment of rest or of the takeover, as at the window's end: nothing after it is counted in."""
+    t, clean = lead_stop(decel=1.8, speed=15.0, gap=3.05)
+    sc = scenario("stopped_lead", t, recorded_commit=self.A)
+    pressed = TestEventsBeforeSteps().taps(clean, (9.0, 30.0))
+    for name, recording, end, moment in (("rest", clean, 1317, 13_170_000_000), ("takeover", pressed, 900, 9_000_000_000),
+                                         ("rest between two steps", with_sample(clean, "log/carState", 13.167, vEgo=0.29), 1317, 13_167_000_000),
+                                         ("takeover between two steps", with_sample(pressed, "log/carState", 8.997, brakePressed=1.0), 900, 8_997_000_000)):
+      scene = metrics.Scene(Signals(recording), sc)
+      self.assertEqual((scene.eval_end, scene.eval_ns), (end, moment))
+      for before, held in ((250_000_000, True), (249_999_999, False), (240_000_000, False), (260_000_000, True)):
+        with self.subTest(part=name, before=before):
+          begins = (moment - before) / 1e9
+          build = with_sample(recording, "out/wire/accel", begins, cmd=-0.5)
+          at = build["out/wire/accel/t"]
+          build["out/wire/accel/cmd"] = np.where(at >= begins, -0.5, 0.0)
+          found = metrics.brakings(Signals(build), "out", scene.grid, scene.eval_end, scene.eval_ns)
+          self.assertEqual(found, [(metrics.step_of(scene.grid, moment - before), end + 1)] if held else [])
+
+  def test_a_message_that_is_not_valid_does_not_say_the_truck_moved_off(self):
+    """The truck stands from 13.17 s. A message of the car that is not valid says 0.31 m/s at 13.18 s: taken as the
+    truck moving off, it ended what is followed while it stands, and a build that rolls on at 13.5 s passed."""
+    t, clean = lead_stop(decel=1.8, speed=15.0, gap=3.05)
+    sc = scenario("stopped_lead", t, recorded_commit=self.A)
+    rolling = TestWhatWasMeasuredAndWhen.rolling
+    still = int(metrics.Scene(Signals(clean), sc).depart or 0)
+
+    def says(at, speed=0.31, between=False, **flags):
+      if between:
+        return with_sample(clean, "log/carState", at, vEgo=speed, **flags)
+      out = copy(clean)
+      i = int(np.flatnonzero(np.isclose(out["log/carState/t"], at))[0])
+      for column, value in {"vEgo": speed, **flags}.items():
+        out[f"log/carState/{column}"][i] = value
+      return out
+    cases = {
+      "no such message": (clean, still),
+      "0.31 m/s at 13.18 in a message that is not valid": (says(13.18, msgValid=0.0), still),
+      "the same with the CAN not valid": (says(13.18, canValid=0.0), still),
+      "the same between two steps": (says(13.175, between=True, msgValid=0.0), still),
+      "in a valid message: it moved off": (says(13.18), 1318),
+      "at the speed it is at rest below, valid": (says(13.18, speed=0.3), still),
+      "not valid at 13.18 and valid at 13.40": (says(13.4, msgValid=1.0) | {"log/carState/msgValid": says(13.18, msgValid=0.0)["log/carState/msgValid"]}, 1340),
+    }
+    for name, (arrays, depart) in cases.items():
+      with self.subTest(case=name):
+        scene = metrics.Scene(Signals(arrays), sc)
+        self.assertEqual((scene.rest, scene.depart, scene.problems), (1317, depart, []))
+        self.assertEqual(set(in_every_mode(sc, arrays, arrays).values()), {"PASS"})
+        # the build that rolls on at 13.5 s is found for as long as the recorded truck is known to stand
+        self.assertEqual(set(in_every_mode(sc, arrays, rolling(arrays)).values()), {"FAIL"} if depart > 1350 else {"PASS"})
+
+  def test_a_vehicle_the_radar_shows_between_two_steps_was_there(self):
+    """A stop at a light. The radar shows a vehicle 1.2 m ahead 5 ms before the truck is at rest and none at rest:
+    no step holds that message, and the stop was judged as one with open road ahead."""
+    t, clean = stop()
+    sc = scenario("red_light", t, recorded_commit=self.A)
+    rest_ns = int(metrics.Scene(Signals(clean), sc).rest_ns or 0)
+    self.assertEqual(rest_ns, 14_860_000_000)
+
+    def shown(offset, **more):
+      out = clean
+      for prefix in ("log", "out"):
+        out = with_sample(out, f"{prefix}/radarState", (rest_ns + offset) / 1e9, **{"lead0.status": 1.0, "lead0.dRel": 1.2, **more})
+      return out
+    s = 1_000_000_000
+    cases = {
+      "5 ms before rest": (shown(-5_000_000), sc, True),
+      "5 ms after rest": (shown(5_000_000), sc, True),
+      "a second before, to the nanosecond": (shown(-s + 1), sc, True),
+      "a nanosecond more than a second before": (shown(-s - 1), sc, False),
+      "a nanosecond less than a second after": (shown(s - 1), sc, True),
+      "a nanosecond more than a second after": (shown(s + 1), sc, False),
+      "in a message that is not valid": (shown(-5_000_000, msgValid=0.0), sc, False),
+      "with no range": (shown(-5_000_000, **{"lead0.dRel": float("nan")}), sc, None),
+      "the gap is given": (shown(-5_000_000), {**sc, "stop_gap_m": 1.2}, False),
+      "before a window that begins 990 ms before rest, on a message of its own": (shown(-999_000_000), {**sc, "window": [13.87, float(t[-1])]}, False),
+      "inside that window": (shown(-985_000_000), {**sc, "window": [13.87, float(t[-1])]}, True),
+      "the last message before a window that begins between two": (shown(-999_000_000), {**sc, "window": [13.865, float(t[-1])]}, True),
+      "none shown": (clean, sc, False),
+    }
+    for name, (arrays, scn, unknown) in cases.items():
+      with self.subTest(case=name):
+        if unknown is None:  # (a range that is not a number is refused as that)
+          self.assertEqual(set(in_every_mode(scn, arrays, arrays).values()), {"INVALID"})
+          continue
+        scene = metrics.Scene(Signals(arrays), scn)
+        self.assertEqual((scene.rest_ns, scene.problems), (rest_ns, [self.NEAR] if unknown else []))
+        # (judged as the same recording without that message is, in a window cut short too)
+        self.assertEqual(set(in_every_mode(scn, arrays, arrays).values()), {"INVALID"} if unknown else set(in_every_mode(scn, clean, clean).values()))
+    self.assertEqual(set(in_every_mode(sc, clean, clean).values()), {"PASS"})
+
+  def test_an_event_rests_on_the_sample_that_says_it(self):
+    """Two samples of the car at 6.000 s: the first valid with the brake not pressed, the second not valid with it
+    pressed. The press begins by the second; looked up by its time, the first vouched for it."""
+    t, clean = lead_stop(decel=1.8, speed=15.0, gap=3.05)
+    sc = scenario("stopped_lead", t, recorded_commit=self.A)
+    pressed = TestEventsBeforeSteps().taps(clean, (6.01, 6.5))
+    second, before = with_second_sample, with_sample
+    cases = {
+      "a press, every message valid": (pressed, None),
+      "begins by a second sample of 6.000 that is not valid": (second(pressed, "log/carState", 6.0, brakePressed=1.0, msgValid=0.0), self.NO_PRESS),
+      "the same with the CAN not valid": (second(pressed, "log/carState", 6.0, brakePressed=1.0, canValid=0.0), self.NO_PRESS),
+      "begins by a second sample of 6.000 that is valid": (second(pressed, "log/carState", 6.0, brakePressed=1.0), None),
+      "a first sample of 6.010 that is not valid and not pressed": (before(pressed, "log/carState", 6.01, brakePressed=0.0, msgValid=0.0), None),
+      "a first sample of 6.010 that is not valid and pressed": (before(pressed, "log/carState", 6.01, brakePressed=1.0, msgValid=0.0), self.NO_PRESS),
+      "ends by a first sample of 6.500 that is not valid": (before(pressed, "log/carState", 6.5, brakePressed=0.0, msgValid=0.0), self.NO_PRESS),
+      "a second sample of 6.500 that is not valid, after the one it ends by": (second(pressed, "log/carState", 6.5, brakePressed=0.0, msgValid=0.0), None),
+      "a second sample of 6.490 that is not valid and still pressed": (second(pressed, "log/carState", 6.49, brakePressed=1.0, msgValid=0.0), None),
+      "at rest by a second sample of 13.160 that is not valid": (second(clean, "log/carState", 13.16, vEgo=0.29, msgValid=0.0), self.NO_REST),
+      "at rest by a second sample of 13.160 that is valid": (second(clean, "log/carState", 13.16, vEgo=0.29), None),
+      "a first sample of 13.170 that is not valid and still moving": (before(clean, "log/carState", 13.17, vEgo=0.31, msgValid=0.0), None),
+      "a second sample of 13.170 that is not valid, the truck at rest by the first": (second(clean, "log/carState", 13.17, msgValid=0.0), None),
+    }
+    for name, (arrays, problem) in cases.items():
+      with self.subTest(case=name):
+        self.assertEqual(metrics.Scene(Signals(arrays), sc).problems, [problem] if problem else [])
+        self.assertEqual(set(in_every_mode(sc, arrays, arrays).values()), {"INVALID"} if problem else {"PASS"})
+
+  def test_a_named_takeover_is_before_the_rest_by_the_moments_themselves(self):
+    t, clean = lead_stop(decel=1.8, speed=15.0, gap=3.05)
+    sc = scenario("stopped_lead", t, recorded_commit=self.A)
+    held = with_sample(TestEventsBeforeSteps().taps(clean, (12.0, 30.0)), "log/carState", 13.167, vEgo=0.29)  # (at rest 3 ms before a step)
+    self.assertEqual(metrics.Scene(Signals(held), sc).rest_ns, 13_167_000_000)
+    at_rest = "takeover_t names a moment at which the recorded truck is at rest: a press of the brake while it stands is no takeover"
+    after = "takeover_t is after the recorded truck came to rest"
+    for named, taken, problem in ((13.0, 1300, None), (13.166999999, 1317, None), (13.167, None, at_rest), (13.167000001, None, after), (13.17, None, after)):
+      with self.subTest(takeover_t=named):
+        scene = metrics.Scene(Signals(held), {**sc, "takeover_t": named})
+        self.assertEqual(scene.problems, [problem] if problem else [])
+        self.assertEqual((scene.takeover, scene.takeover_ns), (taken, metrics.ns_of(named)) if taken is not None else (1200, 12_000_000_000))
+
+  def test_a_request_ends_by_a_frame_that_is_sound(self):
+    sc, arrays = self.approach()
+
+    def off(prefix, name, flag, first=300, last=400, marked=None):
+      out = copy(arrays)
+      out[f"{prefix}/wire/{name}/enable"][first:last] = 0.0
+      if marked is not None:
+        out[f"{prefix}/wire/{name}/{flag}"][marked] = 0.0
+      return out
+    for prefix in ("log", "out"):
+      for name in ("accel", "angle"):
+        problem = f"{prefix}/wire/{name} has a request that ends by a frame that is not valid or has a wrong length or checksum"
+        for flag in ("ok", "msgValid"):
+          for case, marked, found in (("the frame it ends by", 300, True), ("the frame after that", 301, False), ("no frame", None, False),
+                                      ("the last frame of the pause", 399, False)):
+            with self.subTest(prefix=prefix, name=name, flag=flag, case=case):
+              self.assertEqual(problem in metrics.validity(Signals(off(prefix, name, flag, marked=marked)), sc), found)
+    out = off("out", "accel", "ok", marked=300)
+    self.assertEqual(set(in_every_mode(sc, out, out).values()), {"INVALID"})
+
+  def test_a_message_with_no_checksum_to_verify_is_not_vouched_for(self):
+    def dbc(checksum):
+      made = FakeDBC("STEER")
+      made.name_to_msg["STEER"].sigs = {**made.name_to_msg["STEER"].sigs, "CHECKSUM": FakeSignal(0, checksum=checksum)}
+      return made
+    self.assertEqual(worker.WireDecoder(PROFILE, "fake", dbc=dbc(True)).names, ["steer"])
+    with self.assertRaisesRegex(RuntimeError, "gives no checksum to verify for the wire signals of: steer"):
+      worker.WireDecoder(PROFILE, "fake", dbc=dbc(False))
+    # a profile that says its message carries none is read, and ok is then the length alone
+    plain = {"signals": {"steer": {**PROFILE["signals"]["steer"], "checksum": False}}}
+    series, wire = worker.Series("out"), worker.WireDecoder(plain, "fake", dbc=dbc(False))
+    wire.decode(series, 0.0, [frame(1, 42, checksum=0), frame(1, 43, length=3)], valid=True)
+    self.assertEqual(series.arrays(wire.columns())["out/steer/ok"].tolist(), [1.0, 0.0])
+    # (and the profiles of this gate do not say so of any signal)
+    from tools.rivpilot.gate.wire import WIRE_PROFILES
+    self.assertFalse([name for profile in WIRE_PROFILES.values() for name, spec in profile["signals"].items() if not spec.get("checksum", True)])

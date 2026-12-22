@@ -248,6 +248,13 @@ class WireDecoder:
       self.signals[(msg.address, spec["bus"])] = hit
     if self.missing:
       raise RuntimeError(f"the DBC of this build ({dbc_name}) lacks the wire signals of: {', '.join(sorted(self.missing))}")
+    # "ok" says a frame has its length and a right checksum. For a message the DBC gives no checksum that can be
+    # worked out, it would say so of frames nobody checked: such a signal is not read, unless the profile says
+    # that its message carries none ("checksum": false) and ok is then its length alone.
+    unchecked = sorted(hit["name"] for hit in self.signals.values() if not hit["checks"] and profile["signals"][hit["name"]].get("checksum", True))
+    if unchecked:
+      raise RuntimeError(f"the DBC of this build ({dbc_name}) gives no checksum to verify for the wire signals of: {', '.join(unchecked)}: "
+                         + "that their frames are sound cannot be vouched for")
 
   def columns(self):
     return {hit["name"]: [*hit["fields"], "ok", "msgValid"] for hit in self.signals.values()}

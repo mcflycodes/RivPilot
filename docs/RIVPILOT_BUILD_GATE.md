@@ -494,6 +494,15 @@ show the road open. And an event rests on messages that are vouched for: where t
 came to rest by, or one a judged press begins or ends by, is not valid, or a request is in force in a frame
 with a wrong length or checksum, the scenario is `INVALID`.
 
+An interval ends where what is judged ends: a braking held at the last step is counted to the window's end, the
+moment of rest or the takeover, and not through the step after it, whatever a build sends there. An event
+rests on the very sample that says it, by its place and not by its time, since two samples may carry one
+time. A message of the car that is not valid does not say the truck moved off again. A vehicle the radar
+shows within a second of the moment of rest counts by the radar's own messages, one between two steps
+included. A request also has to end by a frame that is sound in a message that is valid. And a wire signal
+whose message the DBC gives no checksum to verify is not read at all, unless its profile says the message
+carries none (`"checksum": false`); no profile of this gate does.
+
 Times are whole nanoseconds, as a recording has them, and are counted as such by the worker that cuts the
 window out of the recording and by the comparison alike: a sample exactly at the edge of a window, or at the
 step between the approach and what follows it, is on the side its nanosecond is on, however the time was
