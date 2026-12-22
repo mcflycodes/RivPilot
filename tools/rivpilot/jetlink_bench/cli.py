@@ -79,6 +79,11 @@ def _identity(args, pinned: dict) -> tuple[str | None, int | None, dict[str, str
     raise SystemExit('give --model with a pinned model key, or --allow-unpinned to run a file this tool has no hash for')
   measured = {part: pins.sha256_file(path) for part, path in files.items()}
   hashes = {part: sha for part, (sha, _n) in measured.items()}
+  named = hashes or ({'onnx': args.sha256} if args.sha256 else {})
+  for key, entry in pinned['models'].items():
+    # a pinned model's files are that model: a result that carried them under another name would not say what ran
+    if named == {part: f['sha256'] for part, f in entry['files'].items()}:
+      raise SystemExit(f"these are the pinned files of {key}: run them as --model {key}, not as an unpinned model")
   if 'onnx' in measured:
     return (*measured['onnx'], hashes)
   return args.sha256, args.nbytes, hashes or ({'onnx': args.sha256} if args.sha256 else {})
@@ -199,6 +204,9 @@ def cmd_bench(args) -> int:
   _say(f"{summary['mode']} run, {summary['frames']} of {requested} frames at {args.rate:g} Hz: {counts}")
   _say(f"frames: {requested} asked for, {inputs['frames_sent']} sent, {inputs['frames_skipped']} skipped, {inputs['frames_not_reached']} not reached,",
        f"{inputs['frames_answered']} answered")
+  if inputs['frames_attempted'] != inputs['frames_sent']:
+    _say(f"of {inputs['frames_attempted']} frames the bench tried to send, {inputs['frames_not_sent']} failed before anything was written and",
+         f"{inputs['frames_send_unknown']} failed in the send: how much of those reached the host is not known")
   if latency:
     _say('send to reply ms: ' + '  '.join(f"{key} {latency[key]:.2f}" for key in ('mean', 'p50', 'p90', 'p95', 'p99', 'p99.9', 'max')))
   if summary['mode'] == 'cadence':

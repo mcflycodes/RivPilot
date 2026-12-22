@@ -66,7 +66,8 @@ RUNNER = {'revision': 'a' * 40, 'dirty': False, 'package_sha256': 'c' * 64, 'run
 def inputs_for(n: int, sha256: str = 'e' * 64, kind: str = 'pack', source_frames: int | None = None, source_sha256: str | None = None) -> dict:
   """The inputs record of a whole run: every frame asked for was sent and answered."""
   return {'sha256': sha256, 'source_sha256': source_sha256 or sha256, 'source_frames': n if source_frames is None else source_frames,
-          'frames_requested': n, 'frames_sent': n, 'sent_sha256': sha256, 'frames_skipped': 0, 'frames_not_reached': 0,
+          'frames_requested': n, 'frames_attempted': n, 'attempted_sha256': sha256, 'frames_sent': n, 'sent_sha256': sha256,
+          'frames_send_unknown': 0, 'frames_not_sent': 0, 'frames_receive_failed': 0, 'frames_skipped': 0, 'frames_not_reached': 0,
           'frames_answered': n, 'answered_sha256': sha256, 'kind': kind, 'recorded': kind == 'pack'}
 
 
@@ -79,7 +80,7 @@ def whole_run_inputs(source, n: int) -> dict:
   """The inputs record of a run that sent the first `n` frames of `source` and had every one answered."""
   digests = runner.frame_digests(source, n)
   inputs = runner.input_identity(source, n, digests)
-  frames = [timing.Frame(index, source.get(index)[0], timing.OK, 0.0, 0.0, 1.0) for index in range(n)]
+  frames = [timing.Frame(index, source.get(index)[0], timing.OK, 0.0, 0.0, 1.0, submission=timing.CONFIRMED) for index in range(n)]
   return {**inputs, **runner.coverage_identity(inputs, source.warped_shape, digests, frames)}
 
 
@@ -945,11 +946,13 @@ class TestCompare(Case):
     self.assert_in('not finite', ' '.join(compare.parity(self.run_data(self.outputs), self.run_data(holes))['problems']))
 
   def test_incomplete_coverage_fails_parity(self):
-    cut = {**inputs_for(40), 'frames_sent': 25, 'frames_not_reached': 15, 'frames_answered': 25, 'sent_sha256': 'd' * 64, 'answered_sha256': 'd' * 64}
+    cut = {**inputs_for(40), 'frames_attempted': 25, 'frames_sent': 25, 'frames_not_reached': 15, 'frames_answered': 25,
+           'attempted_sha256': 'd' * 64, 'sent_sha256': 'd' * 64, 'answered_sha256': 'd' * 64}
     truncated = self.run_data(self.outputs[:25], frames_requested=40)
     truncated['inputs'] = cut
     result = compare.parity(self.run_data(self.outputs), truncated)
-    self.assert_in('b: of 40 frames asked for, 25 were sent (0 skipped, 15 not reached) and 25 answered: the outputs do not stand for what was asked',
+    self.assert_in('b: of 40 frames asked for, 25 were sent (0 may have been, 0 were not, 0 skipped, 15 not reached) and 25 answered: '
+                   + 'the outputs do not stand for what was asked',
                    result['problems'])
     self.assert_in('b: 25 frames recorded of 40 asked for', result['problems'])
     both_short = compare.parity(self.run_data(self.outputs[:4]), self.run_data(self.outputs[:4].copy()))
@@ -1256,6 +1259,7 @@ class TestAtomicReset(Case):
     backend = backends.SplitReferenceBackend.__new__(backends.SplitReferenceBackend)
     backend.vision, backend.policy, backend.layout, backend.info = vision, policy, layout, {}
     backend.hidden, backend.steps, backend.feat_dim, backend.desire_len, backend.takes_action_t = (2, 6), 3, 4, 8, False
+    backend.n_vision, backend.n_policy = 10, 6
     backend.img_q, backend.feat_q, backend.desire_q = backend._empty()
     return backend, policy
 
@@ -1323,6 +1327,9 @@ class TestProvenance(Case):
              ('runner', 'started_utc', 'no time the run started'), ('inputs', 'frames_requested', 'no count inputs.frames_requested'),
              ('inputs', 'frames_skipped', 'no count inputs.frames_skipped'), ('inputs', 'frames_not_reached', 'no count inputs.frames_not_reached'),
              ('inputs', 'frames_answered', 'no count inputs.frames_answered'), ('inputs', 'sent_sha256', 'inputs.sent_sha256'),
+             ('inputs', 'frames_attempted', 'no count inputs.frames_attempted'), ('inputs', 'attempted_sha256', 'inputs.attempted_sha256'),
+             ('inputs', 'frames_send_unknown', 'no count inputs.frames_send_unknown'), ('inputs', 'frames_not_sent', 'no count inputs.frames_not_sent'),
+             ('inputs', 'frames_receive_failed', 'no count inputs.frames_receive_failed'),
              ('inputs', 'answered_sha256', 'inputs.answered_sha256'), ('verdict', 'passed', 'no verdict'),
              ('verdict', 'problems', 'no verdict')]
     for section, key, said in cases:

@@ -293,13 +293,19 @@ class TestWhatCompareWillNotTakeOnTrust(Case):
     self.refused('the frame counts do not add up', inputs={**base, 'source_frames': 3})
     self.refused('the frame counts do not add up', inputs={**base, 'frames_answered': 41})
     self.refused('the frame counts do not add up', inputs={**base, 'frames_skipped': 1})
-    self.refused('the inputs say 39 frames were asked for, the run says 40', inputs={**base, 'frames_requested': 39, 'frames_sent': 39, 'frames_answered': 39})
+    fewer = {'frames_attempted': 39, 'frames_sent': 39, 'frames_answered': 39}
+    self.refused('the inputs say 39 frames were asked for, the run says 40', inputs={**base, 'frames_requested': 39, **fewer})
     self.refused('no count inputs.frames_not_reached', inputs={**base, 'frames_not_reached': -1})
     self.refused('inputs.sent_sha256', inputs={**base, 'sent_sha256': None})
     self.refused('inputs.answered_sha256', inputs={**base, 'frames_answered': 0})
-    self.refused('do not stand for what was asked', inputs={**base, 'frames_answered': 39})
-    self.refused('do not stand for what was asked', inputs={**base, 'answered_sha256': 'd' * 64})
-    self.refused('do not stand for what was asked', inputs={**base, 'frames_sent': 39, 'frames_skipped': 1, 'frames_answered': 39})
+    self.refused('do not stand for what was asked', inputs={**base, 'frames_answered': 39, 'answered_sha256': 'd' * 64})
+    others = {'attempted_sha256': 'd' * 64, 'sent_sha256': 'd' * 64, 'answered_sha256': 'd' * 64}
+    self.refused('do not stand for what was asked', inputs={**base, **fewer, **others, 'frames_skipped': 1})
+    # fewer frames cannot have the identity of more, nor the same frames two identities
+    self.refused('inputs.frames_sent and inputs.frames_answered are 40 and 39 frames, and their identities are the same',
+                 inputs={**base, 'frames_answered': 39})
+    self.refused('inputs.frames_sent and inputs.frames_answered are 40 and 40 frames, and their identities are not',
+                 inputs={**base, 'answered_sha256': 'd' * 64})
     self.refused('all of the source was asked for', inputs=inputs_for(40, kind='synthetic', source_sha256='d' * 64))
     # the same hash under two kinds is not the same input
     result = compare.parity(self.run_data(), self.run_data(inputs=inputs_for(40, kind='synthetic')))
@@ -335,7 +341,7 @@ class TestWhatCompareWillNotTakeOnTrust(Case):
       old = Path(directory) / 'old.npz'
       np.savez_compressed(old, outputs=np.zeros((2, 64), np.float32), frame_id=np.array([1, 2]), status=np.array(['ok', 'ok']),
                           meta=json.dumps({'format': 3, 'name': 'x', 'output_slices': {}, 'hidden_range': None, 'backend': {}}))
-      with self.assertRaisesRegex(ValueError, 'outputs format 3, this tool reads 4'):
+      with self.assertRaisesRegex(ValueError, 'outputs format 3, this tool reads 5'):
         compare.load_outputs(old)
 
 
@@ -495,7 +501,10 @@ class TestWhichFramesAndWhichCadence(Case):
     self.assertLess(in_warmup, 10)   # unanswered and skipped frames have no time to leave out
     self.assertEqual(summary['warmup'], {'frames_asked': 10, 'frames_by_position': 10, 'reply_times_left_out': in_warmup,
                                          'reply_times_kept': summary['latency_ms']['n'],
-                                         'applies_to': 'the time statistics only: counts, deadlines and handovers use every frame'})
+                                         'send_slips_left_out': sum(f.sent_s is not None for f in frames[:10]),
+                                         'send_slips_kept': summary['send_slip_ms']['n'],
+                                         'applies_to': 'the distributions of times only (send to reply, slot to reply, send slip, server): '
+                                                       + 'every count, deadline and handover uses every frame'})
     self.assertEqual(sum(summary['counts'].values()), 60)
     self.assertEqual(timing.summarize(frames[:4], THRESHOLDS, warmup=10)['warmup']['frames_by_position'], 4)
 

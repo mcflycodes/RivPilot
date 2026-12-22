@@ -21,7 +21,7 @@ from dataclasses import asdict
 import numpy as np
 
 from tools.rivpilot.jetlink_bench import timing
-from tools.rivpilot.jetlink_bench.backends import Backend, BackendError, Layout, Reply
+from tools.rivpilot.jetlink_bench.backends import BEFORE_SEND, IN_RECEIVE, Backend, BackendError, Layout, Reply
 
 
 class SyntheticSource:
@@ -99,12 +99,23 @@ def coverage_identity(inputs: dict, warped_shape, digests: list[bytes], frames: 
 
   They differ whenever a run is not whole. A paced run on a slow host skips the slots a late reply covers, a link
   that fails ends the run early, and a frame can be sent and get no valid answer. `sha256` stays the identity of
-  what was asked for; a comparison is only made when all three are the same frames."""
+  what was asked for; a comparison is only made when all of them are the same frames.
+
+  Trying to send a frame is not sending it. `attempted` is every frame the bench handed to the backend; `sent` only
+  those the backend took whole. An attempt that failed before anything was written is counted as not sent, one that
+  failed while writing as unknown: part of it may be on the wire. A frame that went out and whose answer could not
+  be read is sent, and counted as a receive failure. The counts add up: attempted is sent, unknown and not sent
+  together, and asked for is attempted, skipped and not reached together."""
   kind, n = inputs['kind'], inputs['frames_requested']
-  sent = [f.index for f in frames if f.sent_s is not None]
+  attempted = [f.index for f in frames if f.submission is not None]
+  sent = [f.index for f in frames if f.submission == timing.CONFIRMED]
   skipped = [f.index for f in frames if f.status == timing.SKIPPED]
-  answered = [f.index for f in frames if f.status in timing.ANSWERED]
-  return {'frames_sent': len(sent), 'sent_sha256': set_identity(kind, warped_shape, digests, sent),
+  answered = [f.index for f in frames if f.status in timing.ANSWERED and f.submission == timing.CONFIRMED]
+  return {'frames_attempted': len(attempted), 'attempted_sha256': set_identity(kind, warped_shape, digests, attempted),
+          'frames_sent': len(sent), 'sent_sha256': set_identity(kind, warped_shape, digests, sent),
+          'frames_send_unknown': sum(f.submission == timing.UNKNOWN for f in frames),
+          'frames_not_sent': sum(f.submission == timing.NOT_SENT for f in frames),
+          'frames_receive_failed': sum(f.submission == timing.CONFIRMED and f.status == timing.ERROR for f in frames),
           'frames_skipped': len(skipped), 'frames_not_reached': n - len(frames),
           'frames_answered': len(answered), 'answered_sha256': set_identity(kind, warped_shape, digests, answered)}
 
@@ -169,7 +180,9 @@ def run(backend: Backend, source, thresholds: timing.Thresholds, n: int | None =
       reply = backend.infer(frame_id, warped, packed, reset=reset_due, hold_s=hold_s)
     except BackendError as e:
       status = timing.STALE if e.stale_frame_id is not None else timing.ERROR
-      frames.append(timing.Frame(index, frame_id, status, slot, sent - start, note=f"the run ended here: {e}"))
+      # a failure that cannot say where it happened is not assumed to have happened after the frame went out
+      submission = {BEFORE_SEND: timing.NOT_SENT, IN_RECEIVE: timing.CONFIRMED}.get(e.stage or '', timing.UNKNOWN)
+      frames.append(timing.Frame(index, frame_id, status, slot, sent - start, note=f"the run ended here: {e}", submission=submission))
       break
     done = clock()
     came_back = reply.output is not None or reply.not_finite
@@ -186,7 +199,8 @@ def run(backend: Backend, source, thresholds: timing.Thresholds, n: int | None =
       status = fault or timing.MISSING
     if status == timing.MISSING:
       note = f"no reply in the {waited_ms:.0f} ms the bench waited"
-    frames.append(timing.Frame(index, frame_id, status, slot, sent - start, latency_ms, reply.server_ms, note, slot_latency_ms, waited_ms))
+    frames.append(timing.Frame(index, frame_id, status, slot, sent - start, latency_ms, reply.server_ms, note, slot_latency_ms, waited_ms,
+                               timing.CONFIRMED))
     if status in timing.ANSWERED and output is not None:
       reset_due = False
       previous = (digest, output)

@@ -32,9 +32,16 @@ FRAME_SKIP = 4  # 20 Hz frames per 5 Hz model context step
 class BackendError(RuntimeError):
   """The backend cannot go on: the link failed or answered something unusable."""
 
-  def __init__(self, message: str, stale_frame_id: int | None = None):
+  def __init__(self, message: str, stale_frame_id: int | None = None, stage: str | None = None):
     super().__init__(message)
     self.stale_frame_id = stale_frame_id
+    self.stage = stage   # where in the frame's exchange it failed, when the backend can say
+
+
+# where a frame's exchange failed. Only the first means the host got nothing, and only the last that it got it all
+BEFORE_SEND = 'before_send'   # refused before a byte was written
+IN_SEND = 'send'              # while writing: part of the frame may have gone
+IN_RECEIVE = 'receive'        # the frame went out whole; the failure was in reading its answer
 
 
 @dataclass(frozen=True)
@@ -183,8 +190,9 @@ class SyntheticBackend(Backend):
 
   `latency_ms(index)` is how long frame `index` takes. `faults` maps a frame index to one of `missing` (no reply),
   `stale` (the reply names the frame before), `repeat` (the previous output again), `not_finite` (flagged as such),
-  `nan` (a NaN in an output sent as good), or `error`. Only a frame that is answered as itself moves the model on:
-  a faulty frame leaves its state, and any reset it carried, as if it had never been sent.
+  `nan` (a NaN in an output sent as good), `error` (the link fails reading the answer), `unsent` (it fails before
+  anything is written) or `torn` (it fails while writing). Only a frame that is answered as itself moves the model
+  on: a faulty frame leaves its state, and any reset it carried, as if it had never been sent.
   """
 
   def __init__(self, latency_ms: Callable[[int], float] = lambda index: 30.0, faults: dict[int, str] | None = None,
@@ -201,8 +209,8 @@ class SyntheticBackend(Backend):
   def infer(self, frame_id: int, warped: np.ndarray, packed: np.ndarray, reset: bool, hold_s: float) -> Reply:
     index, fault = self.index, self.faults.get(self.index)
     self.index += 1
-    if fault == 'error':
-      raise BackendError('synthetic link failure')
+    if fault in ('error', 'unsent', 'torn'):
+      raise BackendError(f"synthetic link failure ({fault})", stage={'error': IN_RECEIVE, 'unsent': BEFORE_SEND, 'torn': IN_SEND}[fault])
     latency = self.latency_ms(index)
     if fault == 'missing' or latency > hold_s * 1e3:
       self.sleep(hold_s)
@@ -259,9 +267,10 @@ def _finite_inputs(warped: np.ndarray, packed: np.ndarray, layout: Layout) -> np
   """The packed floats as a flat float32 vector, refused if the frame is not the layout's or carries a NaN or an inf."""
   packed = np.asarray(packed, np.float32).reshape(-1)
   if np.asarray(warped).size != layout.warped_nbytes or packed.size != layout.packed_nelem:
-    raise BackendError(f"frame of {np.asarray(warped).size} bytes and {packed.size} floats is not this model's ({layout.warped_nbytes}, {layout.packed_nelem})")
+    raise BackendError(f"frame of {np.asarray(warped).size} bytes and {packed.size} floats is not this model's ({layout.warped_nbytes}, {layout.packed_nelem})",
+                       stage=BEFORE_SEND)
   if not np.isfinite(packed).all():
-    raise BackendError('the packed inputs carry a NaN or an inf: they would enter the model history')
+    raise BackendError('the packed inputs carry a NaN or an inf: they would enter the model history', stage=BEFORE_SEND)
   return packed
 
 
@@ -282,8 +291,9 @@ class ReferenceBackend(Backend):
   (img, big_img, features_buffer, desire_pulse) is staged by JetLink's own PolicyQueues, the numpy reference its
   server is held to bit for bit.
 
-  State moves only on a frame that is wholly good. Every tensor a stateful graph feeds back is checked, not only
-  the output vector, and all of them replace the old state together. PolicyQueues pushes a frame into its queues
+  State moves only on a frame that is wholly good: the output vector is the layout's width, every tensor a stateful
+  graph feeds back has the shape of the state it replaces, and all of them are finite. They are checked before
+  anything is kept, and all replace the old state together. PolicyQueues pushes a frame into its queues
   before the model runs, so the queues are copied first and put back if the frame is rejected or the run fails.
   A reset is part of its frame: on a rejected frame the state from before the reset is what remains.
   """
@@ -327,7 +337,12 @@ class ReferenceBackend(Backend):
       results = dict(zip(self.output_names, self.session.run(None, _feed(self.session, values)), strict=True))
       output = np.asarray(results['outputs'], np.float32).reshape(-1)
       fed_back = {} if self.queues is not None else {name: np.asarray(results[source], np.float32) for name, source in self.spec.state_pairs.items()}
-      good = bool(np.isfinite(output).all()) and all(bool(np.isfinite(value).all()) for value in fed_back.values())
+      misshapen = [f"{name} {value.shape} for {self.state[name].shape}" for name, value in fed_back.items() if value.shape != self.state[name].shape]
+      if misshapen:
+        raise BackendError('the graph fed back state of another shape than it takes: ' + ', '.join(misshapen), stage=IN_RECEIVE)
+      # width before anything is kept: a vector of another width is not this model's output, whatever its values
+      whole = output.size == self.layout.output_nelem
+      good = whole and bool(np.isfinite(output).all()) and all(bool(np.isfinite(value).all()) for value in fed_back.values())
       if good and self.queues is not None:
         self.queues.after_run(results)
     except BaseException:
@@ -338,7 +353,8 @@ class ReferenceBackend(Backend):
     if not good:
       if before is not None:
         _restore(self.queues, before)
-      return Reply(None, frame_id, not_finite=True, server_ms=server_ms)
+      # handed back as it came, for the runner to call malformed; nothing of it was kept
+      return Reply(None, frame_id, not_finite=True, server_ms=server_ms) if whole else Reply(output, frame_id, server_ms=server_ms)
     if self.queues is None:
       self.state = fed_back
     return Reply(zero_hidden(output, self.layout), frame_id, server_ms=server_ms)
@@ -361,6 +377,7 @@ class SplitReferenceBackend(Backend):
     slices = {k: v for k, v in _resolve_slices(vision_meta.output_slices, n_vision).items() if k != 'pad'}
     slices.update({k: (a + n_vision, b + n_vision) for k, (a, b) in _resolve_slices(policy_meta.output_slices, n_policy).items() if k != 'pad'})
     self.hidden = slices['hidden_state']
+    self.n_vision, self.n_policy = n_vision, n_policy
     height, width = vision_meta.inputs['img'][-2:]
     self.steps = policy_meta.inputs['features_buffer'][1]
     self.feat_dim = policy_meta.inputs['features_buffer'][2]
@@ -389,6 +406,8 @@ class SplitReferenceBackend(Backend):
     desire_q = np.concatenate([old_desire_q[1:], desire[None]])
     frames = img_q[:, ::FRAME_SKIP].reshape(2, 1, -1, *img_q.shape[3:])
     vision = np.asarray(self.vision.run(None, _feed(self.vision, {'img': frames[0], 'big_img': frames[1]}))[0], np.float32).reshape(-1)
+    if vision.size != self.n_vision:
+      return Reply(vision, frame_id, server_ms=(time.perf_counter() - t0) * 1e3)   # not this model's: nothing is kept
     start, stop = self.hidden
     feat_q = np.concatenate([old_feat_q[1:], vision[start:stop][None]])
     values = {'desire_pulse': desire_q.reshape(self.steps, FRAME_SKIP, -1).max(axis=1), 'traffic_convention': traffic_convention,
@@ -398,6 +417,8 @@ class SplitReferenceBackend(Backend):
     policy = np.asarray(self.policy.run(None, _feed(self.policy, values))[0], np.float32).reshape(-1)
     output = np.concatenate([vision, policy])
     server_ms = (time.perf_counter() - t0) * 1e3
+    if policy.size != self.n_policy:
+      return Reply(output, frame_id, server_ms=server_ms)   # not this model's: nothing is kept
     # the three queues are this layout's whole state: built beside the old ones above, they replace them together,
     # and only when the frame's output (which carries the features that joined the queue) is all finite
     if not (np.isfinite(output).all() and np.isfinite(feat_q).all() and np.isfinite(desire_q).all()):
@@ -494,14 +515,22 @@ class LinkBackend(Backend):
     return None
 
   def infer(self, frame_id: int, warped: np.ndarray, packed: np.ndarray, reset: bool, hold_s: float) -> Reply:
+    # The client's send and its read are two calls, and a failure says something different in each. A link already
+    # known to be dead is refused before the transport is touched: nothing went. Any other failure of the send
+    # leaves it unknown how much of the frame went. Only once the send has returned is the frame known to be out.
+    if self.client.dead:
+      raise BackendError('the link has already failed: nothing of this frame was sent', stage=BEFORE_SEND)
     try:
       seq = self.client.infer_begin(np.ascontiguousarray(warped, np.uint8), np.ascontiguousarray(packed, np.float32), frame_id=frame_id, reset=reset)
+    except self.link_error as e:
+      raise BackendError(f"the send failed: {e}", stage=IN_SEND) from e
+    try:
       output = self.client.infer_end(seq, hold=hold_s)
     except self.protocol.NotFinite:
       return Reply(None, frame_id, not_finite=True, server_ms=self.client.last_timings[2] / 1e3)
     except self.link_error as e:
       stale = _STALE.search(str(e))
-      raise BackendError(str(e), stale_frame_id=int(stale.group(1)) if stale else None) from e
+      raise BackendError(str(e), stale_frame_id=int(stale.group(1)) if stale else None, stage=IN_RECEIVE) from e
     if output is None:
       return Reply(None)
     return Reply(np.array(output, np.float32), frame_id, server_ms=self.client.last_timings[2] / 1e3)

@@ -157,8 +157,11 @@ def make_pack(segment_dirs: str | Path | list[str] | list[Path], out_dir: str | 
   """
   for name, value in (('lateral', lat_action_t), ('longitudinal', long_action_t)):
     # an action time is where on the plan a request is read: a time the plan does not cover is no action time
-    if value is not None and not (np.isfinite(value) and 0 < value <= PLAN_HORIZON_S):
-      raise ValueError(f"a {name} action time of {value} s is not a time on the plan (above 0, at most {PLAN_HORIZON_S:g} s)")
+    # and it is held to that as the float32 the pack stores: 1e-50 is above zero as given and is zero once stored
+    with np.errstate(over='ignore'):
+      stored = None if value is None else np.float32(value)
+    if stored is not None and not (np.isfinite(stored) and 0 < stored <= np.float32(PLAN_HORIZON_S)):
+      raise ValueError(f"a {name} action time of {value} s (stored as {float(stored):g}) is not a time on the plan (above 0, at most {PLAN_HORIZON_S:g} s)")
   camera: Any = importlib.import_module('openpilot.common.transformations.camera')
   model_tf: Any = importlib.import_module('openpilot.common.transformations.model')
   directories = [Path(segment_dirs)] if isinstance(segment_dirs, (str, Path)) else [Path(d) for d in segment_dirs]

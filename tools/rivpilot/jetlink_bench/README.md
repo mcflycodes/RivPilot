@@ -54,12 +54,18 @@ The inputs are identified three times over, because a run does not always send w
 
 - **asked for**: one hash over every frame id, packed float and camera byte of the frames requested, for a pack and
   for synthetic frames alike, with which of the two they are and the identity of the whole source;
-- **sent**: the same over the frames that actually went out. A paced run on a slow host skips the slots a late
-  reply covers (replies of 116 ms leave more than half the frames unsent), and a link that fails ends a run early;
+- **attempted**: the same over the frames the bench handed to the backend. A paced run on a slow host skips the
+  slots a late reply covers (replies of 116 ms leave more than half the frames unsent), and a link that fails ends a
+  run early;
+- **sent**: the same over the frames the backend took whole. Trying to send a frame is not sending it. A send that
+  failed before anything was written is counted as not sent, and one that failed while writing, or cannot say where
+  it failed, as unknown: part of that frame may have reached the host, and nothing here can tell. A frame that went
+  out and whose answer could not be read is sent, and counted as a receive failure;
 - **answered**: the same over the frames that got the model's valid output.
 
-The counts of each, of frames skipped and of frames never reached are beside them. `compare` only uses outputs
-whose three identities are one: every frame asked for was sent and answered.
+The counts are beside them and add up: attempted is sent, unknown and not sent together; asked for is attempted,
+skipped and never reached together. `compare` only uses outputs whose identities are all one: every frame asked for
+was attempted, sent and answered.
 
 How the model files are known is one of three things, and a result says which:
 
@@ -90,7 +96,9 @@ reports no handovers and no verdict on holding the big model, and `--require-hol
 - Stale replies (an answer for another frame, or the previous output again for a new input), not-finite outputs and
   link failures.
 - The handovers a comma would have made to the small model: `behind` (five held frames in a row, or more than
-  twenty in ten seconds) and `lost`.
+  twenty in ten seconds) and `lost`. The ten seconds are counted in whole slots, 200 at 20 Hz, so the same pattern
+  of held frames gives the same handovers wherever in a run it begins. The window ends where JetLink's ends: a held
+  frame exactly ten seconds back still counts, one slot further back does not.
 - **Lost link is not any timeout.** JetLink's client abandons a link when a frame has been out 0.2 s with no answer.
   `--hold` is how long the bench waits; set shorter than 0.2 s, a wait that expires is a timeout and a held frame,
   counted separately, not a lost link.
@@ -119,9 +127,11 @@ the outputs kept.
 The verdict is written into the report and into the outputs file. Outputs of a rejected run are still saved, for
 diagnosis, and say they were rejected; `compare` will not use them.
 
-`--warmup` counts frames by position: the first N frames of the run are left out of the time statistics, answered
-or not, and never out of the counts, the deadlines, the handovers or the verdict. It must leave some frames to
-time. The report says how many reply times that removed and how many were kept, since a frame with no reply has no
+`--warmup` counts frames by position: the first N frames of the run are left out of every distribution of times
+(send to reply, slot to reply, the send slip and the server's own time), answered or not. They are never left out
+of a count: statuses, missed deadlines, replies over the budget or the late threshold, handovers and the verdict
+are over every frame, so a late reply inside the warmup is late in each of them. It must leave some frames to
+time. The report says how many times that removed and how many were kept, since a frame with no reply has no
 time to leave out. `compare` has two warmups of its own, also by position: `--parity-warmup` (default 0) for
 parity, and `--warmup` (default 100) for the comparison with the log, where the replay starts with an empty history
 and the car did not.
@@ -315,7 +325,10 @@ absent on both sides does not count as agreeing.
 Provenance has to add up, not only be present:
 
 - a model is named by all of its files and no others: one ONNX, or a vision and a policy (GWM V9 needs both), or
-  the synthetic stand-in. A run under a pinned model's name must carry exactly that model's pinned hashes;
+  the synthetic stand-in. A run under a pinned model's name must carry exactly that model's pinned hashes, and
+  the other way round: a pinned model's files are that model, whatever the run calls itself, and `bench` will not
+  run them as an unpinned model. The stand-in's name goes with its hash. Two runs that name their model
+  differently are not compared;
 - how the files are known must be what the backend's own record shows: a local runtime that loaded the hashed
   file, a server marked as unverified whose reported hash is the one asked for, or the stand-in, which is claimed
   whole or not at all;
@@ -323,7 +336,8 @@ Provenance has to add up, not only be present:
 - the inputs' counts must agree with each other and with the run, and only a pack is called a recording;
 - a verdict that says a run passed and lists a rejection is no verdict.
 
-Parity makes one claim of sameness: `identical`, every compared value the same bit for bit. Short of that, a slice
+Parity makes one claim of sameness: `identical`, every compared value the same bit for bit, which is tested on
+the bytes: a zero of the other sign is equal in value (`values_equal`) and is not identical. Short of that, a slice
 passes only when both measures JetLink's own parity script uses hold for it: a correlation of at least 0.999 where
 the slice moves enough to have one, and a largest error within 10% of its largest value. Upstream accepts either.
 Correlation alone cannot see scale: an output ten times too large correlates perfectly. The fitted gain of one side
@@ -339,7 +353,8 @@ model did not report, for one). Absent values are left out, but nothing compared
 metric (the plan's position, velocity and acceleration, and the requested acceleration) has no value at all to
 compare, the comparison is invalid. So is one against a log whose fields are not the shape they are written in,
 or a pack whose action times are not times on the plan (above zero, at most its ten seconds); `make-pack` refuses
-such an action time too.
+such an action time too, judged as the float32 it would store (1e-50 is above zero and is stored as zero). The
+lead is optional on both sides; where the model and the log both have one, the log's must be the model's shape.
 
 GWM V9 is a split vision and policy pair: `--model gwm-v9 --vision ... --policy ...`. JetLink does not serve that
 layout, so it is a reference-only baseline.
@@ -360,6 +375,9 @@ tooling cannot check this; whoever chooses the stretches has to.
 - **Rebuilt inputs.** Turn desires are not logged and stay zero, which matters most in turns. Lane-change desires are
   rebuilt from the logged lane-change state. Action times follow this tree's rules, which older builds did not share;
   `--lat-action-t` and `--long-action-t` override them.
+- **Handover rules for a run already under way.** JetLink is stricter with the first frames after a model joins
+  (the first three never hand back; any held frame among the next seventeen does). The bench applies the rules of
+  a run under way to every frame, and so can pass a start that a comma would have handed back on.
 - **Empty history at the start.** A replay begins with no history; comparisons leave out the first 100 frames.
 - **CPU arithmetic.** The reference computes in onnxruntime on a CPU. A Mac's CoreML engine computes parts in fp16
   and will differ slightly; `compare --against` reports by how much.

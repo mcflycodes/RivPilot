@@ -17,7 +17,7 @@ from tools.rivpilot.jetlink_bench import pins, private, timing
 from tools.rivpilot.jetlink_bench.backends import SYNTHETIC_SHA256, Layout
 from tools.rivpilot.jetlink_bench.pack import PACKED_FIELDS, Pack
 
-FORMAT = 4
+FORMAT = 5
 PLAN_WIDTH, PLAN_STEPS = 15, 33
 POSITION_X, VELOCITY_X, ACCELERATION_X = 0, 3, 6
 T_IDXS = np.array([10.0 * (i / 32) ** 2 for i in range(PLAN_STEPS)])
@@ -59,10 +59,11 @@ def _inputs_problems(run: dict) -> list[str]:
   for key in ('source_frames', 'frames_requested'):
     if not _whole(inputs.get(key), 1):
       problems.append(f"no count inputs.{key}")
-  for key in ('frames_sent', 'frames_skipped', 'frames_not_reached', 'frames_answered'):
+  for key in ('frames_attempted', 'frames_sent', 'frames_send_unknown', 'frames_not_sent', 'frames_receive_failed', 'frames_skipped',
+              'frames_not_reached', 'frames_answered'):
     if not _whole(inputs.get(key)):
       problems.append(f"no count inputs.{key}")
-  for count, key in (('frames_sent', 'sent_sha256'), ('frames_answered', 'answered_sha256')):
+  for count, key in (('frames_attempted', 'attempted_sha256'), ('frames_sent', 'sent_sha256'), ('frames_answered', 'answered_sha256')):
     if key not in inputs or not (_sha256(inputs[key]) if inputs.get(count) else inputs[key] is None):
       problems.append(f"no identity of the frames counted by inputs.{count} (inputs.{key})")
   if inputs.get('kind') not in INPUT_KINDS or not isinstance(inputs.get('recorded'), bool):
@@ -70,11 +71,21 @@ def _inputs_problems(run: dict) -> list[str]:
   elif inputs['recorded'] != (inputs['kind'] == 'pack'):
     problems.append(f"the inputs call themselves {inputs['kind']} and recorded {inputs['recorded']}: only a pack is a recording")
   if not problems:
-    asked, sent, skipped, unreached, answered = (inputs[key] for key in ('frames_requested', 'frames_sent', 'frames_skipped', 'frames_not_reached',
-                                                                           'frames_answered'))
-    if asked > inputs['source_frames'] or sent + skipped + unreached != asked or answered > sent:
-      problems.append(f"the frame counts do not add up: {asked} asked for of a source of {inputs['source_frames']}, {sent} sent, {skipped} skipped, "
-                      + f"{unreached} not reached, {answered} answered")
+    asked, attempted, sent, unknown, unsent, unread, skipped, unreached, answered = (inputs[key] for key in (
+      'frames_requested', 'frames_attempted', 'frames_sent', 'frames_send_unknown', 'frames_not_sent', 'frames_receive_failed', 'frames_skipped',
+      'frames_not_reached', 'frames_answered'))
+    # an attempt is a frame sent, one that may have been, or one that was not; what was asked for was attempted, skipped or never reached
+    adds_up = sent + unknown + unsent == attempted and attempted + skipped + unreached == asked and answered + unread <= sent
+    if asked > inputs['source_frames'] or not adds_up:
+      problems.append(f"the frame counts do not add up: {asked} asked for of a source of {inputs['source_frames']}, {attempted} attempted "
+                      + f"({sent} sent, {unknown} unknown, {unsent} not sent), {skipped} skipped, {unreached} not reached, {answered} answered, "
+                      + f"{unread} sent and not read back")
+    for a, b, equal in (('frames_attempted', 'frames_sent', inputs['attempted_sha256'] == inputs['sent_sha256']),
+                        ('frames_sent', 'frames_answered', inputs['sent_sha256'] == inputs['answered_sha256']),
+                        ('frames_requested', 'frames_attempted', inputs['sha256'] == inputs['attempted_sha256'])):
+      # each set holds the next, in order: equal counts are the same frames, and the same frames have one identity
+      if (inputs[a] == inputs[b]) != equal:
+        problems.append(f"inputs.{a} and inputs.{b} are {inputs[a]} and {inputs[b]} frames, and their identities are {'the same' if equal else 'not'}")
     if asked != run.get('frames_requested'):
       problems.append(f"the inputs say {asked} frames were asked for, the run says {run.get('frames_requested')}")
     if asked == inputs['source_frames'] and inputs['kind'] == 'synthetic' and inputs['sha256'] != inputs['source_sha256']:
@@ -91,6 +102,8 @@ def _model_problems(run: dict, pinned: dict | None = None) -> list[str]:
   a hash reported back, the stand-in for the synthetic model, and the synthetic model's hash nowhere else."""
   model, backend, verification, name = _part(run, 'model'), _part(run, 'backend'), run.get('verification'), run.get('name')
   problems = []
+  if not isinstance(name, str) or not name.strip():
+    return ['no name of the model that ran']
   if verification not in VERIFICATIONS:
     return ['no statement of how the model files were verified']
   if not model or not all(isinstance(k, str) and _sha256(v) for k, v in model.items()):
@@ -100,14 +113,19 @@ def _model_problems(run: dict, pinned: dict | None = None) -> list[str]:
     return [f"the model files named are {sorted(files)}: a model is an onnx, or a vision and a policy, or the synthetic stand-in"]
   synthetic = SYNTHETIC_SHA256 in model.values() or files == FILE_SETS['stand-in'] or name == 'synthetic' or backend.get('stand_in') is True
   if verification == STAND_IN or synthetic:
-    if not (verification == STAND_IN and model == {'synthetic': SYNTHETIC_SHA256} and backend.get('stand_in') is True):
-      problems.append("the synthetic stand-in is claimed in part: its verification, its one model hash and its backend's own word go together or not at all")
+    if not (verification == STAND_IN and model == {'synthetic': SYNTHETIC_SHA256} and backend.get('stand_in') is True and name == 'synthetic'):
+      problems.append("the synthetic stand-in is claimed in part: its name, its verification, its one model hash and its backend's own word go "
+                      + 'together or not at all')
     return problems
   models = (pinned or pins.load())['models']
   if name in models:
     expected = {part: f['sha256'] for part, f in models[name]['files'].items()}
     if model != expected:
       problems.append(f"the run is of {name}, whose pinned files are {sorted(expected)}: the hashes it carries are not those, all of them")
+  # and the other way round: a pinned model's files are that model, whatever the run calls itself
+  for key, entry in models.items():
+    if key != name and model == {part: f['sha256'] for part, f in entry['files'].items()}:
+      problems.append(f"the run calls itself {name} and carries the pinned files of {key}")
   split = files == FILE_SETS['split']
   if (backend.get('layout') == 'split') != split:
     problems.append(f"the backend's layout is {backend.get('layout')!r} and the model files are {sorted(files)}")
@@ -220,9 +238,12 @@ def coverage(run: dict, label: str = 'the run') -> list[str]:
     problems.append(f"{label}: no frames")
   inputs = run['inputs']
   asked = run['frames_requested']
-  if not (inputs['frames_sent'] == inputs['frames_answered'] == asked) or not (inputs['sent_sha256'] == inputs['answered_sha256'] == inputs['sha256']):
-    problems.append(f"{label}: of {asked} frames asked for, {inputs['frames_sent']} were sent ({inputs['frames_skipped']} skipped, "
-                    + f"{inputs['frames_not_reached']} not reached) and {inputs['frames_answered']} answered: the outputs do not stand for what was asked")
+  counts = [inputs[key] for key in ('frames_attempted', 'frames_sent', 'frames_answered')]
+  identities = [inputs[key] for key in ('attempted_sha256', 'sent_sha256', 'answered_sha256')]
+  if counts != [asked] * 3 or identities != [inputs['sha256']] * 3:
+    problems.append(f"{label}: of {asked} frames asked for, {inputs['frames_sent']} were sent ({inputs['frames_send_unknown']} may have been, "
+                    + f"{inputs['frames_not_sent']} were not, {inputs['frames_skipped']} skipped, {inputs['frames_not_reached']} not reached) "
+                    + f"and {inputs['frames_answered']} answered: the outputs do not stand for what was asked")
   if len(outputs) != asked:
     problems.append(f"{label}: {len(outputs)} frames recorded of {asked} asked for")
   if len(set(np.asarray(run['frame_id']).tolist())) != len(run['frame_id']):
@@ -242,7 +263,9 @@ def parity(a: dict, b: dict, warmup: int = 0, min_frames: int = MIN_FRAMES) -> d
   Refused, with the reasons, unless both answer the same input identity with the same model files and the same
   layout, cover the same frames in the same order, and answered every one validly.
 
-  `identical` is the only claim of sameness made here: every value the same, bit for bit. Short of that, a slice
+  `identical` is the only claim of sameness made here: every value the same, bit for bit, the bytes of the two
+  sets of outputs compared as bytes. A zero of the other sign is equal in value and is not identical; `values_equal`
+  says the first. Short of that, a slice
   passes when both of the measures JetLink's scripts/verify_parity.py uses hold for it: a correlation of at least
   0.999 where the slice moves enough to have one, and a largest error within 10% of its largest value. Upstream
   takes either; correlation alone is blind to scale (an output ten times too large correlates perfectly), so both
@@ -256,7 +279,7 @@ def parity(a: dict, b: dict, warmup: int = 0, min_frames: int = MIN_FRAMES) -> d
     raise ValueError('warmup must not be negative and min_frames must be at least 1')
   problems = coverage(a, 'a') + coverage(b, 'b')
   result: dict = {'frames_in_a': len(a['frame_id']), 'frames_in_b': len(b['frame_id']), 'warmup_frames_excluded': warmup,
-                  'frames_compared': 0, 'slices': {}, 'identical': False,
+                  'frames_compared': 0, 'slices': {}, 'identical': False, 'values_equal': False,
                   'claim': 'none: the runs were not compared'}
   if not problems:
     # provenance() has held every identity to be present, well formed and coherent: equal now means the same, not both absent
@@ -266,6 +289,8 @@ def parity(a: dict, b: dict, warmup: int = 0, min_frames: int = MIN_FRAMES) -> d
         problems.append(f"the two runs {what}")
     if a['model'] != b['model']:
       problems.append(f"the two runs are not the same model files: {a['model']} and {b['model']}")
+    if a['name'] != b['name']:
+      problems.append(f"the two runs name their model differently: {a['name']} and {b['name']}")
     if (a['output_nelem'], a['slices'], a['hidden_range']) != (b['output_nelem'], b['slices'], b['hidden_range']):
       problems.append('the two runs lay their outputs out differently')
     if not problems and not np.array_equal(a['frame_id'], b['frame_id']):
@@ -291,7 +316,9 @@ def parity(a: dict, b: dict, warmup: int = 0, min_frames: int = MIN_FRAMES) -> d
       passed = (correlation is None or correlation >= MIN_CORRELATION) and error <= MAX_RELATIVE_ERROR * scale
       result['slices'][name] = {'correlation': correlation, 'max_abs_error': error, 'largest_value': scale, 'gain_of_b_on_a': gain,
                                 'passed': bool(passed)}
-    result['identical'] = bool(np.array_equal(x, y))
+    result['values_equal'] = bool(np.array_equal(x, y))
+    # bytes, not values: 0.0 == -0.0, and the claim below is of every bit
+    result['identical'] = np.ascontiguousarray(x, '<f4').tobytes() == np.ascontiguousarray(y, '<f4').tobytes()
     if not result['slices']:
       problems.append('the layout names no output slice to compare')
     problems += [f"slice {name} disagrees" for name, s in result['slices'].items() if not s['passed']]
@@ -412,6 +439,12 @@ def versus_logged(run: dict, pack: Pack, warmup: int = 100) -> dict:
     problems.append('the layout names no plan slice')
   elif plan_slice[1] - plan_slice[0] < PLAN_STEPS * PLAN_WIDTH:
     problems.append(f"the layout's plan slice holds {plan_slice[1] - plan_slice[0]} values, a plan is {PLAN_STEPS * PLAN_WIDTH}")
+  lead_slice = run.get('slices', {}).get('lead_prob') if isinstance(run.get('slices'), dict) else None
+  if lead_slice is not None and 'lead_prob' in pack.logged:
+    # the lead is optional, on both sides; where both have it, it is compared, and so has to be what the model's is
+    lead = np.asarray(pack.logged['lead_prob'])
+    if lead.shape != (n, lead_slice[1] - lead_slice[0]) or lead.dtype.kind != 'f':
+      problems.append(f"the pack's logged lead_prob is {lead.dtype} {lead.shape}, not floats of shape {(n, lead_slice[1] - lead_slice[0])}")
   if not pack_problems and not np.isfinite(pack.logged['desired_acceleration'][0]):
     problems.append('the log has no desired acceleration on the first frame, where the smoothing of the request starts')
   result: dict = {'valid': not problems, 'problems': problems, 'frames_in_pack': n, 'warmup_frames_excluded': min(warmup, n),

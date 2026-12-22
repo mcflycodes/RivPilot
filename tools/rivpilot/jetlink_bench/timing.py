@@ -39,6 +39,12 @@ MALFORMED = 'malformed'    # something came back that is not this model's output
 
 STATUSES = (OK, LATE, MISSING, STALE, NOT_FINITE, ERROR, SKIPPED, MALFORMED)
 ANSWERED = (OK, LATE)      # the frame got this model's finite output for the frame that was sent
+
+# what became of an attempt to send a frame. A frame the bench tried to send is not thereby a frame the host got
+CONFIRMED = 'confirmed'    # the backend took the whole frame
+NOT_SENT = 'not_sent'      # the attempt failed before anything was written
+UNKNOWN = 'unknown'        # the attempt failed while writing, or nobody can say where: some, all or none of it went
+SUBMISSIONS = (CONFIRMED, NOT_SENT, UNKNOWN)
 PERCENTILES = (50, 90, 95, 99, 99.9)
 
 
@@ -89,12 +95,13 @@ class Frame:
   frame_id: int              # the id sent with the frame
   status: str
   slot_s: float              # when the frame was due, seconds from the start of the run
-  sent_s: float | None = None        # when it actually went out
+  sent_s: float | None = None        # when the bench began to send it; None for a frame it never tried to send
   latency_ms: float | None = None    # send to reply, None when there was none
   server_ms: float | None = None     # the server's own total for the frame, when it reports one
   note: str = ''
   slot_latency_ms: float | None = None   # slot to reply: what the deadline is held to. None unpaced or with no reply
   waited_ms: float | None = None     # with no reply: how long the bench waited before giving up
+  submission: str | None = None      # what became of the attempt to send (SUBMISSIONS); None when none was made
 
 
 def classify(latency_ms: float | None, slot_latency_ms: float | None, answered_frame_id: int | None, frame_id: int, not_finite: bool,
@@ -138,19 +145,29 @@ def handovers(frames: list[Frame], thresholds: Thresholds) -> list[dict]:
   Every frame that gave the comma nothing new to publish in time counts as held: late, missing, stale, not finite or
   skipped. `behind` is five held in a row or more than twenty in ten seconds; `lost` is link_lost. After a handover
   the counters start again, as they do when the big model rejoins.
+
+  The ten seconds are counted in slots, as whole numbers, from each frame's position in the run: 200 slots at 20 Hz.
+  Slot times as floats would put the same pattern of held frames inside the window or outside it depending on where
+  in the run it began (202 * 0.05 - 2 * 0.05 is a hair over 10). The end of the window is JetLink's: its
+  _note_hold drops a held frame only once it is more than the window old, so one exactly ten seconds, 200 slots,
+  back still counts.
   """
+  slots = thresholds.late_window_s * thresholds.rate_hz
+  window_slots = round(slots) if math.isfinite(slots) else 0
+  if thresholds.rate_hz <= 0 or window_slots < 1 or abs(slots - window_slots) > 1e-9:
+    raise ValueError(f"a window of {thresholds.late_window_s:g} s at {thresholds.rate_hz:g} Hz is not a whole number of slots: no handover rule applies")
   events: list[dict] = []
   in_a_row = 0
-  window: deque[float] = deque()
+  window: deque[int] = deque()
   for frame in frames:
     lost = link_lost(frame, thresholds)
     held = frame.status != OK
     if held:
       in_a_row += 1
-      window.append(frame.slot_s)
+      window.append(frame.index)
     else:
       in_a_row = 0
-    while window and frame.slot_s - window[0] > thresholds.late_window_s:
+    while window and frame.index - window[0] > window_slots:
       window.popleft()
     reason = 'lost' if lost else 'behind' if in_a_row >= thresholds.late_in_a_row or len(window) > thresholds.late_allowed else None
     if reason:
@@ -162,16 +179,20 @@ def handovers(frames: list[Frame], thresholds: Thresholds) -> list[dict]:
 
 def summarize(frames: list[Frame], thresholds: Thresholds, warmup: int = 10) -> dict:
   """The run's numbers. `warmup` is a count of frames, by position: the first `warmup` frames of the run are left out
-  of the time statistics whether or not they were answered, and never out of the counts, the deadlines or the
-  handovers. How many times that removed, and how many are left, is reported: frames with no reply have no time."""
+  of every distribution of times (send to reply, slot to reply, send slip, the server's own), whether or not they
+  were answered. They are never left out of a count: statuses, missed deadlines, replies over the budget or the
+  late threshold, and handovers are over every frame, so the counts agree with each other. How many times the
+  warmup removed, and how many are left, is reported: frames with no reply have no time."""
   counts = {status: sum(f.status == status for f in frames) for status in STATUSES}
   timed = [f for f in frames[warmup:] if f.latency_ms is not None]
   times_in_warmup = sum(f.latency_ms is not None for f in frames[:warmup])
   latency = np.array([f.latency_ms for f in timed], dtype=np.float64)
   from_slot = np.array([f.slot_latency_ms for f in timed if f.slot_latency_ms is not None], dtype=np.float64)
+  every_from_slot = np.array([f.slot_latency_ms for f in frames if f.slot_latency_ms is not None], dtype=np.float64)
   server = np.array([f.server_ms for f in timed if f.server_ms is not None], dtype=np.float64)
   paced = thresholds.rate_hz > 0
-  slips = np.array([(f.sent_s - f.slot_s) * 1e3 for f in frames if f.sent_s is not None], dtype=np.float64) if paced else np.array([])
+  slips = np.array([(f.sent_s - f.slot_s) * 1e3 for f in frames[warmup:] if f.sent_s is not None], dtype=np.float64) if paced else np.array([])
+  slips_in_warmup = sum(f.sent_s is not None for f in frames[:warmup]) if paced else 0
   comma = thresholds.comma_cadence
   events = handovers(frames, thresholds) if comma else []
   lost = sum(link_lost(f, thresholds) for f in frames)
@@ -194,17 +215,19 @@ def summarize(frames: list[Frame], thresholds: Thresholds, warmup: int = 10) -> 
     'handover_rules': ('applied' if comma else f"not applied: they are a comma's at {thresholds.comma_rate_hz:g} Hz, and this run is "
                        + (f"paced at {thresholds.rate_hz:g} Hz" if paced else 'not paced')),
     'warmup': {'frames_asked': warmup, 'frames_by_position': min(warmup, len(frames)), 'reply_times_left_out': times_in_warmup,
-               'reply_times_kept': len(timed), 'applies_to': 'the time statistics only: counts, deadlines and handovers use every frame'},
+               'reply_times_kept': len(timed), 'send_slips_left_out': slips_in_warmup, 'send_slips_kept': int(slips.size),
+               'applies_to': 'the distributions of times only (send to reply, slot to reply, send slip, server): every count, '
+                             + 'deadline and handover uses every frame'},
     'counts': counts,
     # deadline numbers exist only for a paced run; a frame the comma could not have published on time, for any reason
     'missed_deadlines': len(frames) - counts[OK] if paced else None,
-    'over_budget': int((from_slot > thresholds.budget_ms).sum()) if paced else None,
-    'over_late_threshold': int((from_slot > thresholds.late_ms).sum()) if paced else None,
+    'over_budget': int((every_from_slot > thresholds.budget_ms).sum()) if paced else None,
+    'over_late_threshold': int((every_from_slot > thresholds.late_ms).sum()) if paced else None,
     'timeouts_short_of_lost_link': counts[MISSING] - sum(f.status == MISSING and link_lost(f, thresholds) for f in frames),
     'lost_link_frames': int(lost) if comma else None,
     'latency_ms': stats(latency),              # send to reply
     'slot_to_reply_ms': stats(from_slot),      # what the deadline is held to
-    'send_slip_ms': stats(slips),              # how late the bench itself sent
+    'send_slip_ms': stats(slips),              # how late the bench itself began to send
     'server_ms': stats(server),
     'handovers': events,
     'would_hold_big_model': not events if comma else None,
