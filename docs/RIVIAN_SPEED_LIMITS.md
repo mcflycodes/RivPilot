@@ -41,8 +41,10 @@ control. Map limits, Smart Cruise curves, combined speed and recovery settings n
 MADS keeps your on/off choice. Angle trucks keep brake and unified engagement choices.
 Rivian has no separate cruise main button. Torque trucks use unified engagement and disengage
 steering on brake. Harness detection replaces angle and force-torque switches. Custom following,
-stop distance, aggressive and offtrack tuning, Jetlink and Opview are retired. Lane centering
-carries over with your settings; see [Rivian lane centering](RIVIAN_LANE_CENTERING.md).
+stop distance, aggressive and offtrack tuning, Jetlink and Opview are retired. Lane centering is
+back. Its settings carry over only when updating straight from a build that had it: an earlier
+RivPilot 1.0 build removed them, and after one it starts from its defaults, which is on. See
+[Rivian lane centering](RIVIAN_LANE_CENTERING.md).
 
 Sunnylink starts off for new installs and keeps an existing choice. Check Models for the active
 model. If the selected files are missing or fail verification, the default runs until you select

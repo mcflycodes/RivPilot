@@ -7,10 +7,12 @@ Ported from AdventurePilot (Geomglot), which ported it from StarPilot (firestar5
 stricter here than there. The hold-off after the driver steers is armed on every frame, whatever else is
 holding centering off, and lasts the whole of STEER_HOLD_OFF after the driver lets go. The curve cap bounds the
 correction that is applied, not only the target it is heading for, and is lifted only while two trusted lines
-measure the lane as straight. With One-Line Mode on, the applied correction never points toward the one trusted
-line, whatever was built up before that line became the only one. A setting that is not a finite number is
-read as its default. And a frame whose path uncertainty is not usable is not acted on, rather than read as a
-model with no confidence.
+measure the lane as straight. With One-Line Mode on and one line trusted, the applied correction is never more
+than the mode asks for on that frame: never toward the line, never past what the far side leaves room for, and
+nothing on a frame it asks for nothing, whatever was built up before. What the mode adds is never faded out: it
+is gone on the first frame the mode is not acting, its line still trusted or not. A setting that is not a
+finite number is read as its default. And a frame whose path uncertainty is not usable is not acted on, in
+either mode, rather than read as a model with no confidence.
 
 The correction is a signed curvature added to the selected lateral command before the curvature limits, so
 the jerk, lateral acceleration and curvature limits in controlsd, the car port's own limits and the panda
@@ -111,6 +113,7 @@ class LaneCenteringController:
     self.curved = False  # both lines trusted and the lane bends tighter than CURVE_MIN_CURVATURE
     self.straight = False  # both lines trusted and the lane measured as not a curve: the only time the curve cap lifts
     self.steer_hold_frames = 0  # released frames left before centering may act again after the driver steered
+    self.one_line_push = False  # the correction carried into the next frame was set by One-Line Mode
     # State of the last update, for tests and offline replay. Nothing here feeds back into the control path.
     self.active = False
     self.holding = False
@@ -152,6 +155,7 @@ class LaneCenteringController:
   def _drop(self) -> None:
     """Drop the correction in one frame. The driver-steering hold-off is left running."""
     self.correction = 0.0
+    self.one_line_push = False
     self._clear_telemetry()
 
   def _clear_telemetry(self) -> None:
@@ -172,14 +176,15 @@ class LaneCenteringController:
     """Move the applied correction toward target. With a cap, what is carried over from the last frame is brought
     inside it first, so the result is inside it too: the cap holds on the correction itself from the first frame
     of a curve or of a fade, however large a correction was built up before. With `away`, the direction away from
-    the one line One-Line Mode trusts, anything carried over that points toward that line is dropped first, and so
-    is a target that does: the applied correction is away from the line or nothing, from the first frame that
-    line is the only one. A step either makes goes into the command before the curvature limits, like the rest
-    of the correction, so the jerk limit still shapes it."""
+    the one line One-Line Mode trusts, the target is what the mode permits on this frame, and what is carried over
+    is brought inside it first: nothing toward the line, and no more away from it than the target. Smoothing then
+    only slows the correction building up. It never holds on to a push the far side no longer leaves room for, or
+    one the mode has stopped asking for. A step any of this makes goes into the command before the curvature
+    limits, like the rest of the correction, so the jerk limit still shapes it."""
     carried = self.correction if math.isfinite(self.correction) else 0.0
     if away:
       target = away * max(0.0, away * target)
-      carried = away * max(0.0, away * carried)
+      carried = away * float(np.clip(away * carried, 0.0, away * target))
     if cap is not None:
       target = float(np.clip(target, -cap, cap))
       carried = float(np.clip(carried, -cap, cap))
@@ -194,8 +199,15 @@ class LaneCenteringController:
 
   def _release(self, v_ego: float, away: float = 0.0) -> float:
     """Fade whatever correction is applied back to zero instead of dropping it in one frame. The bend of the lane
-    is not measured on the way out, so the fade is held to the curve cap."""
-    return self._smooth(0.0, RELEASE_TAU, self._curve_cap(v_ego), away)
+    is not measured on the way out, so the fade is held to the curve cap. One-Line Mode is the exception, and has
+    no fade. It permits nothing on a frame it is not acting, so with `away`, its line the only one trusted, what
+    is applied is dropped whoever built it. And what the mode itself built is dropped when its line is lost as
+    well: with that line gone, nothing is known of the room the push was allowed for."""
+    if away or self.one_line_push:
+      self.correction = 0.0
+      self.one_line_push = False
+      return 0.0
+    return self._smooth(0.0, RELEASE_TAU, self._curve_cap(v_ego))
 
   def _one_line_away(self, model_v2) -> float:
     """With One-Line Mode on and exactly one of the two lane lines trusted: the direction away from that line,
@@ -239,10 +251,10 @@ class LaneCenteringController:
 
     self._clear_telemetry()
 
-    # One-Line Mode only ever pushes away from the line it trusts. That has to hold for what is applied, not only
-    # for what it asks for: a push built up against the other line, or by two-line centering, would otherwise be
-    # carried toward the trusted line while it smooths away. It is checked on every frame the model is read,
-    # fades included
+    # One-Line Mode only ever pushes away from the line it trusts, and only as far as the far side leaves room.
+    # That has to hold for what is applied, not only for what it asks for: a push built up against the other line,
+    # by two-line centering, or before the far side closed in would otherwise be carried on while it smooths away.
+    # It is checked on every frame the model is read, and a frame the mode is not acting on permits nothing
     away = self._one_line_away(model_v2)
 
     if not self.enabled or v_ego < MIN_V_EGO:
@@ -268,6 +280,8 @@ class LaneCenteringController:
     cap = None if self.straight else self._curve_cap(v_ego)
     if cap is not None:
       self.clipped = self.clipped or abs(target) > cap
+    # Two-line centering taking over from One-Line Mode keeps what was applied, which is inside the curve cap
+    self.one_line_push = self.single_line
     return desired_curvature + self._smooth(target, SMOOTH_TAU, cap, away)
 
   @staticmethod
@@ -291,33 +305,33 @@ class LaneCenteringController:
       trusted = [self._trusted(probs[i], stds[i]) for i in (1, 2)]
       if not any(trusted):
         return False, 0.0
+      if not all(trusted) and not self.single_line_enabled:
+        return False, 0.0
+
+      # The model's path and how sure it is of it, checked whole before either mode reads a value from them. An
+      # uncertainty that is missing, the wrong length, not a finite number or negative at any point says nothing
+      # either way, so the frame is not acted on: reading it as a model with no confidence would hand two-line
+      # centering its full authority on the strength of a broken value, and One-Line Mode never looked at it
+      pos_x = np.asarray(model_v2.position.x, dtype=float)
+      pos_y = np.asarray(model_v2.position.y, dtype=float)
+      pos_y_std = np.asarray(model_v2.position.yStd, dtype=float)
+      if not (self._valid_path(pos_x, pos_y) and self._valid_path(pos_x, pos_y_std) and np.all(pos_y_std >= 0.0)):
+        return False, 0.0
+
       if not all(trusted):
-        if not self.single_line_enabled:
-          return False, 0.0
         return self._single_line_correction(model_v2, v_ego, 1 if trusted[0] else 2)
 
       left_x = np.asarray(lane_lines[1].x, dtype=float)
       left_y = np.asarray(lane_lines[1].y, dtype=float)
       right_x = np.asarray(lane_lines[2].x, dtype=float)
       right_y = np.asarray(lane_lines[2].y, dtype=float)
-      pos_x = np.asarray(model_v2.position.x, dtype=float)
-      pos_y = np.asarray(model_v2.position.y, dtype=float)
-      if not (self._valid_path(left_x, left_y) and self._valid_path(right_x, right_y) and self._valid_path(pos_x, pos_y)):
+      if not (self._valid_path(left_x, left_y) and self._valid_path(right_x, right_y)):
         return False, 0.0
 
       lookahead = float(np.clip(v_ego, LOOKAHEAD_MIN, LOOKAHEAD_MAX))
       if not all(self._covers(x, lookahead) for x in (left_x, right_x, pos_x)):
         return False, 0.0
-
-      # How sure the model is of its path decides how much say it keeps below. An uncertainty that is missing, not
-      # a finite number or negative says nothing either way, so the frame is not acted on: reading it as a model
-      # with no confidence would hand centering its full authority on the strength of a broken value
-      pos_y_std = np.asarray(model_v2.position.yStd, dtype=float)
-      if not self._valid_path(pos_x, pos_y_std):
-        return False, 0.0
       path_std = float(np.interp(lookahead, pos_x, pos_y_std))
-      if not path_std >= 0.0:
-        return False, 0.0
 
       left = float(np.interp(lookahead, left_x, left_y))
       right = float(np.interp(lookahead, right_x, right_y))

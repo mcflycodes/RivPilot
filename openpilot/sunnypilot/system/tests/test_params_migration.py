@@ -131,6 +131,26 @@ class TestRivPilotMigration(OpenpilotTestCase):
       assert self.params.get_bool("LaneCenteringSingleLine")
     assert json.loads(self.backup.read_bytes())["LaneCenteringEnabled"] == b"0".hex()
 
+  def test_lane_centering_erased_by_an_earlier_build_is_not_brought_back(self):
+    # A truck that already ran a 1.0 build without lane centering: that build archived the settings, migrated,
+    # and its cleanup of unknown keys deleted the live values. The archive still has them. Nothing puts them
+    # back, with the migration marker in place or removed by a rollback: the default, on, is what runs.
+    archive = {"LaneCenteringEnabled": b"0".hex(), "LaneCenteringGain": b"0.4".hex(), "SpeedLimitMode": b"1".hex()}
+    for marker in (True, False):
+      self.backup.write_text(json.dumps(archive))
+      self.seed(SpeedLimitMode=1)
+      if marker:
+        self.params.put_bool("RivPilotSettingsMigrated", True, block=True)
+      else:
+        self.params.remove("RivPilotSettingsMigrated")
+      for _ in range(2):
+        self.boot()
+        assert not (self.active / "LaneCenteringEnabled").exists()
+        assert self.params.get("LaneCenteringEnabled") is None
+        assert self.params.get("LaneCenteringEnabled", return_default=True) is True
+        assert self.params.get("LaneCenteringGain", return_default=True) == 0.6
+      assert json.loads(self.backup.read_bytes()) == archive
+
   def test_lane_centering_without_a_choice_is_the_default(self):
     self.seed(SpeedLimitMode=1)
     self.boot()

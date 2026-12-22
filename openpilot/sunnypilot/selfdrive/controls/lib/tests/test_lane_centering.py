@@ -15,10 +15,12 @@ import numpy as np
 
 from openpilot.common.parameterized import parameterized
 from openpilot.common.realtime import DT_CTRL
+from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import (CENTER_ERROR_DEADBAND, CURVE_MAX_LAT_ACCEL, DEFAULT_E2E_AUTHORITY,
-                                                                          DEFAULT_GAIN, DEFAULT_OFFSET, LaneCenteringController,
-                                                                          MAX_CENTER_ERROR_DEADBAND, MAX_GAIN, MAX_RAW_CORRECTION,
-                                                                          PARAM_KEYS, RELEASE_TAU, SINGLE_LINE_DEFAULT_DISTANCE,
+                                                                          DEFAULT_GAIN, DEFAULT_OFFSET, FAR_EDGE_MIN_DISTANCE,
+                                                                          LaneCenteringController, MAX_CENTER_ERROR_DEADBAND, MAX_GAIN,
+                                                                          MAX_LANE_STD, MAX_RAW_CORRECTION, MIN_CENTER_TO_LINE, MIN_LANE_PROB,
+                                                                          MIN_V_EGO, PARAM_KEYS, RELEASE_TAU, SINGLE_LINE_DEFAULT_DISTANCE,
                                                                           SINGLE_LINE_MAX_DISTANCE, SINGLE_LINE_MIN_DISTANCE, SINGLE_LINE_NEAR_X,
                                                                           SMOOTH_TAU, STEER_HOLD_OFF)
 
@@ -195,6 +197,74 @@ FADES = [
   ("implausible_width", {"left": -3.0, "right": 3.0}),
   ("disabled", {"disabled": True}),
 ]
+
+
+# Why One-Line Mode adds nothing on a frame, with its line still the only one trusted
+ONE_LINE_STANDS_ASIDE = ["turn_signal", "lane_change", "driver_steering", "waiting_after_the_driver", "low_speed", "disabled",
+                         "line_peeling_away", "lane_too_narrow", "far_side_unknown", "path_on_the_line", "bad_path_uncertainty"]
+# The far side open, by how close the trusted line is: the push each of the cases below starts from
+ONE_LINE_OPEN = {0.5: {"near": 0.5, "far": 3.5}, 1.3: {"near": 1.3, "far": 3.5}}
+# The far side closing in on a settled push: (name, the scene, how far the path may still move toward it in m)
+ONE_LINE_FAR_SIDE = [
+  ("road_edge_leaves_nothing", {"near": 0.5, "far": 3.5, "far_edge": 1.8}, 0.0),
+  ("road_edge_inside_its_margin", {"near": 0.5, "far": 3.5, "far_edge": 1.2}, 0.0),
+  ("road_edge_leaves_a_little", {"near": 0.5, "far": 3.5, "far_edge": 1.9}, 0.1),
+  ("middle_of_the_lane_leaves_a_little", {"near": 1.3, "far": 1.5}, 0.1),
+  ("middle_of_the_lane_leaves_nothing", {"near": 1.3, "far": 1.3}, 0.0),
+]
+
+
+def _stood_aside(controller, side, reason):
+  """One frame with only the line on `side` trusted and One-Line Mode not acting, for one of ONE_LINE_STANDS_ASIDE."""
+  kwargs, model = {}, _one_line(side, near=0.5, far=3.5, lane_change=1 if reason == "lane_change" else 0)
+  if reason == "turn_signal":
+    kwargs = {"blinker": True}
+  elif reason == "driver_steering":
+    kwargs = {"steering": True}
+  elif reason == "waiting_after_the_driver":
+    controller.steer_hold_frames = HOLD
+  elif reason == "low_speed":
+    kwargs = {"speed": 3.0}
+  elif reason == "disabled":
+    controller.enabled = False
+  elif reason == "line_peeling_away":
+    model = _one_line(side, near=0.5, far=3.5, near_at_4m=1.2)
+  elif reason == "lane_too_narrow":
+    model = _one_line(side, near=0.5, far=1.4)
+  elif reason == "far_side_unknown":
+    model.laneLines[3 - side].y = np.full_like(XS, np.nan)
+  elif reason == "path_on_the_line":
+    model = _one_line(side, near=0.0, far=3.5)
+  elif reason == "bad_path_uncertainty":
+    model.position.yStd[5] = np.nan
+  return _update(controller, model, **kwargs)
+
+
+# Every way the model's path uncertainty can be unusable. The single samples sit far from the lookahead point
+BAD_PATH_STD = ["nan", "inf", "-inf", "negative", "one_nan", "one_inf", "one_negative", "missing", "none", "wrong_length", "empty"]
+
+
+def _break_path_std(model, kind):
+  std = model.position.yStd
+  if kind in ("nan", "inf", "-inf"):
+    std[:] = float(kind)
+  elif kind == "negative":
+    std[:] = -0.1
+  elif kind == "one_nan":
+    std[100] = np.nan
+  elif kind == "one_inf":
+    std[-1] = np.inf
+  elif kind == "one_negative":
+    std[100] = -1e-6
+  elif kind == "missing":
+    del model.position.yStd
+  elif kind == "none":
+    model.position.yStd = None
+  elif kind == "wrong_length":
+    model.position.yStd = std[:-1]
+  else:
+    model.position.yStd = np.array([])
+  return model
 
 
 def _cap(speed=V_EGO):
@@ -947,38 +1017,187 @@ class TestLaneCentering(unittest.TestCase):
     assert built * _away(side) > _cap()
     assert _update(controller, _one_line(side, near=0.5, far=3.5)) == approx(_away(side) * _cap(), rel=1e-9)
 
-  @parameterized.expand(itertools.product([1, 2], ["turn_signal", "lane_change", "driver_steering", "low_speed", "line_peeling_away",
-                                                  "lane_too_narrow", "far_side_unknown"]))
-  def test_single_line_fade_never_points_toward_the_trusted_line(self, side, reason):
-    # The trusted line changes sides while One-Line Mode is standing aside for another reason, or cannot work
-    # out a push of its own. What it was adding is not faded out toward the new line: it is dropped.
-    other = 3 - side
+  @parameterized.expand(itertools.product([1, 2], ONE_LINE_STANDS_ASIDE, ["same_side", "other_side"]))
+  def test_single_line_adds_nothing_on_a_frame_it_is_not_acting(self, side, reason, where):
+    # One-Line Mode standing aside for another reason, or unable to work out a push of its own, with its line
+    # still the only one trusted: on the side it was or on the other. What it permits on such a frame is nothing,
+    # so what it was adding is not faded out, toward the line or toward the far side. It is dropped.
+    now = side if where == "same_side" else 3 - side
     controller, settled = _single(model=_one_line(side, near=0.5, far=3.5), frames=SETTLED)
     assert settled == approx(_away(side) * _cap(), rel=1e-9)
-    kwargs, model = {}, _one_line(other, near=0.5, far=3.5)
-    if reason == "turn_signal":
-      kwargs = {"blinker": True}
-    elif reason == "lane_change":
-      model = _one_line(other, near=0.5, far=3.5, lane_change=1)
-    elif reason == "driver_steering":
-      kwargs = {"steering": True}
-    elif reason == "low_speed":
-      kwargs = {"speed": 3.0}
-    elif reason == "line_peeling_away":
-      model = _one_line(other, near=0.5, far=3.5, near_at_4m=1.2)
-    elif reason == "lane_too_narrow":
-      model = _one_line(other, near=0.5, far=1.4)
-    else:
-      model.laneLines[3 - other].y = np.full_like(XS, np.nan)
     for _ in range(50):
-      assert _update(controller, model, **kwargs) == 0.0
+      assert _stood_aside(controller, now, reason) == 0.0
       assert not controller.active
-    # on the same side the same reasons fade it out as usual
+
+  @parameterized.expand(itertools.product([1, 2], ["no_line_trusted", "lines_unreadable", "both_trusted_turn_signal",
+                                                  "both_trusted_lane_too_wide", "one_line_mode_frame_then_nothing"],
+                                          [NO_EDGE, 1.8]))
+  def test_single_line_push_is_dropped_when_its_line_is_lost(self, side, lost, far_edge):
+    # One-Line Mode pushing away from its line when that line stops being the only trusted one and nothing takes
+    # over: no line trusted, lines that cannot be read, or both trusted on a frame two-line centering stands
+    # aside. With the line gone nothing is known of the room the push was allowed for, a road edge on the far side
+    # or not, so it is not faded toward that side. It is dropped on the first frame.
     controller, settled = _single(model=_one_line(side, near=0.5, far=3.5), frames=SETTLED)
-    same = _one_line(side, near=0.5, far=3.5, lane_change=1 if reason == "lane_change" else 0)
-    if reason in ("turn_signal", "lane_change", "driver_steering", "low_speed"):
-      out = _update(controller, same, **kwargs)
-      assert out == approx(settled * math.exp(-DT_CTRL / RELEASE_TAU), rel=1e-9)
+    assert settled == approx(_away(side) * _cap(), rel=1e-9) and controller.one_line_push
+    for i in range(50):
+      model, kwargs = _one_line(side, near=0.5, far=3.5, far_edge=far_edge), {}
+      if lost == "no_line_trusted":
+        model.laneLineProbs = [0.0, 0.3, 0.3, 0.0]
+      elif lost == "lines_unreadable":
+        model.laneLineProbs = [0.9]
+      elif lost == "both_trusted_turn_signal":
+        model.laneLineProbs, kwargs = [0.0, 0.9, 0.9, 0.0], {"blinker": True}
+      elif lost == "both_trusted_lane_too_wide":
+        model = _model(left=-3.0, right=3.0)
+      elif i == 0:
+        model = _one_line(side, near=0.5, far=3.5, near_at_4m=1.2, far_edge=far_edge)  # one frame the mode cannot act on, then no line
+      else:
+        model.laneLineProbs = [0.0, 0.3, 0.3, 0.0]
+      assert _update(controller, model, **kwargs) == 0.0
+      assert not controller.active and not controller.one_line_push
+
+  @SIDES
+  def test_single_line_push_is_handed_to_two_line_centering_inside_the_cap(self, side):
+    # The far line becoming trusted hands over to two-line centering. What One-Line Mode was adding is inside the
+    # curve cap and stays applied, and two-line centering smooths on from it at its usual pace, whichever way its
+    # own aim is. From then on it is two-line centering's, and fades like the rest of it.
+    alpha = 1.0 - math.exp(-DT_CTRL / SMOOTH_TAU)
+    for aim in (1.0, -1.0):
+      controller, settled = _single(model=_one_line(side, near=0.5, far=3.5), frames=SETTLED)
+      two_lines = _model(left=-2.4, right=2.4, model_y=-aim * _away(side) * 0.6, path_std=0.9)
+      target = _converge(two_lines, frames=SETTLED)[1]
+      assert target * aim * _away(side) > _cap()
+      out = _update(controller, two_lines)
+      assert controller.active and not controller.single_line and not controller.one_line_push
+      assert out == approx(settled + (target - settled) * alpha, rel=1e-9)
+      faded = _update(controller, two_lines, blinker=True)
+      assert faded == approx(float(np.clip(out, -_cap(), _cap())) * math.exp(-DT_CTRL / RELEASE_TAU), rel=1e-9)
+
+  @parameterized.expand([(side, *case) for side in (1, 2) for case in ONE_LINE_FAR_SIDE])
+  def test_single_line_gives_way_to_the_far_side_at_once(self, side, _name, closed_in, shift):
+    # One-Line Mode pushing away from its line as hard as the cap allows when the far side closes in: a road edge
+    # the model is sure of, or the far line moving the middle of the lane. `shift` is how far the far side still
+    # lets the path move, in m. The correction is what that permits on the very first frame, partial or nothing,
+    # with none of the old push carried toward the far side, and stays there.
+    controller, settled = _single(model=_one_line(side, **ONE_LINE_OPEN[closed_in["near"]]), frames=SETTLED)
+    assert settled * _away(side) > 0.5 * _cap()
+    permitted = _away(side) * 2.0 * max(0.0, shift - CENTER_ERROR_DEADBAND) / V_EGO ** 2 * DEFAULT_GAIN
+    assert abs(permitted) < 0.5 * abs(settled), "the far side really takes most of the push away"
+    for _ in range(300):
+      out = _update(controller, _one_line(side, **closed_in))
+      assert controller.active and controller.single_line
+      assert out == approx(permitted, abs=1e-12)
+      assert controller.holding == (permitted == 0.0)
+    # and when the far side opens up again it builds back at the usual pace, from what it had
+    alpha = 1.0 - math.exp(-DT_CTRL / SMOOTH_TAU)
+    target = settled
+    out = _update(controller, _one_line(side, **ONE_LINE_OPEN[closed_in["near"]]))
+    assert out == approx(permitted + (target - permitted) * alpha, rel=1e-9, abs=1e-15)
+
+  @SIDES
+  def test_single_line_follows_the_far_side_closing_in_gradually(self, side):
+    # A far road edge coming closer a little each frame: the correction is never above what that frame permits
+    controller, settled = _single(model=_one_line(side, near=0.5, far=3.5, far_edge=3.0), frames=SETTLED)
+    assert settled == approx(_away(side) * _cap(), rel=1e-9)
+    for far_edge in np.linspace(3.0, 1.7, 400):
+      out = _update(controller, _one_line(side, near=0.5, far=3.5, far_edge=float(far_edge)))
+      shift = max(0.0, float(far_edge) - FAR_EDGE_MIN_DISTANCE - CENTER_ERROR_DEADBAND)
+      permitted = min(_cap(), 2.0 * shift / V_EGO ** 2 * DEFAULT_GAIN)
+      assert 0.0 <= out * _away(side) <= permitted + 1e-15
+      # falling, it is exactly what is permitted: nothing is smoothed on the way down
+      assert out * _away(side) == approx(permitted, abs=1e-12)
+    assert out == 0.0
+
+  @parameterized.expand(itertools.product([False, True], range(8)))
+  def test_every_branch_in_any_order_keeps_its_limits(self, single_line, seed):
+    # Every kind of frame in a random order that is the same on every run: two lines on a straight and in a curve,
+    # one line on either side with the far side open, closing, closed or unknown, no line, lines that cannot be
+    # read, a path uncertainty that cannot be read, a turn signal, a lane change, the driver steering, a slow
+    # stretch, a bad model frame, lateral off, centering switched off and on, and the speed changing. Whatever
+    # came before, on every frame:
+    #  - the correction is a finite number inside the hard ceiling, and inside the curve cap unless two trusted
+    #    lines measure the lane as straight on that frame
+    #  - a frame centering does not act on never makes the correction larger
+    #  - nothing is active on a pressed frame or in the hundred released frames after it
+    #  - with One-Line Mode on and one line trusted, the correction is no more than a controller with no history
+    #    would ask for on that frame, and nothing toward the line
+    #  - a frame not acted on straight after a frame One-Line Mode acted on adds nothing
+    #  - with One-Line Mode off, one trusted line is never acted on
+    rng = np.random.default_rng(seed)
+    controller = LaneCenteringController(FakeParams(single_line=single_line, gain=1.0, authority=0.0, deadband=0.0))
+    controller.get_params()
+    oracle = LaneCenteringController(FakeParams(single_line=single_line, gain=1.0, authority=0.0, deadband=0.0))
+    oracle.get_params()
+    scene, flags, speed, released, prev, was_one_line = None, {}, V_EGO, HOLD, 0.0, False
+    seen: set[tuple] = set()
+    for i in range(6000):
+      if i % int(rng.integers(1, 40)) == 0 or scene is None:
+        kind = str(rng.choice(["two", "two", "curve", "one", "one", "one", "one", "none", "unreadable", "bad_std"]))
+        side = int(rng.integers(1, 3))
+        near, far = float(rng.uniform(0.2, 1.6)), float(rng.uniform(1.2, 3.6))
+        far_edge = None if rng.random() < 0.4 else float(rng.uniform(1.5, 3.0))
+        path = float(rng.uniform(-0.7, 0.7))
+        scene = (kind, side, near, far, far_edge, path, bool(rng.random() < 0.2), bool(rng.random() < 0.15))
+        flags = {"blinker": bool(rng.random() < 0.1), "steering": bool(rng.random() < 0.05), "active": bool(rng.random() > 0.03),
+                 "valid": bool(rng.random() > 0.03)}
+        speed = float(rng.choice([3.0, 6.0, 12.0, 20.0, 33.0]))
+        controller.enabled = bool(rng.random() > 0.05)
+      kind, side, near, far, far_edge, path, far_unknown, lane_change = scene
+      if kind == "one" or kind == "bad_std":
+        model = _one_line(side, near=near, far=far, far_edge=far_edge, lane_change=int(lane_change))
+        if far_unknown:
+          model.laneLines[3 - side].y = np.full_like(XS, np.nan)
+        if kind == "bad_std":
+          model.position.yStd[int(rng.integers(0, XS.size))] = float(rng.choice([np.nan, np.inf, -0.1]))
+      else:
+        model = _model(model_y=path, path_std=0.9, lane_prob=0.2 if kind == "none" else 0.9, lane_change=int(lane_change))
+        if kind == "curve":
+          model = _bent(model, 1 / 300)
+        if kind == "unreadable":
+          model.laneLineProbs = [0.9]
+      out = _update(controller, model, speed=speed, **flags)
+      c = controller.correction
+      cap = _cap(max(speed, MIN_V_EGO))
+      released = 0 if flags["steering"] else released + 1
+      acting = controller.enabled and flags["active"] and flags["valid"] and speed >= MIN_V_EGO and not flags["blinker"] \
+               and not lane_change and released > HOLD
+
+      assert math.isfinite(out) and out == c, "nothing but the correction is added to a zero command"
+      assert abs(c) <= MAX_RAW_CORRECTION * MAX_GAIN
+      if not (controller.active and controller.straight):
+        assert abs(c) <= cap * (1.0 + 1e-12)
+      if not controller.active:
+        assert abs(c) <= abs(prev) * (1.0 + 1e-12)
+      if not acting:
+        assert not controller.active
+      if not (flags["active"] and flags["valid"]):
+        assert c == 0.0
+      if was_one_line and not controller.active:
+        assert c == 0.0, "what One-Line Mode added is never faded"
+      was_one_line = controller.single_line
+
+      probs, stds = model.laneLineProbs, model.laneLineStds
+      one = len(probs) == 4 and (probs[1] >= MIN_LANE_PROB) != (probs[2] >= MIN_LANE_PROB) and max(stds) <= MAX_LANE_STD
+      if one and single_line and flags["active"] and flags["valid"]:
+        trusted = 1 if probs[1] >= MIN_LANE_PROB else 2
+        valid, raw = oracle._raw_correction(model, speed) if acting else (False, 0.0)
+        permitted = float(np.clip(raw, -MAX_RAW_CORRECTION, MAX_RAW_CORRECTION)) if valid else 0.0
+        permitted = float(np.clip(permitted, -cap, cap))
+        assert permitted * _away(trusted) >= 0.0
+        assert 0.0 <= c * _away(trusted) <= permitted * _away(trusted) + 1e-15
+        seen.add(("one", permitted != 0.0, c != 0.0))
+      if one and not single_line:
+        assert not controller.active
+        seen.add(("one", False, c != 0.0))
+      seen.add((kind, controller.active))
+      prev = c
+    # the walk really went everywhere
+    wanted: set[tuple] = {("two", True), ("curve", True), ("none", False), ("unreadable", False), ("bad_std", False)}
+    if single_line:
+      wanted |= {("one", True), ("one", True, True), ("one", False, False)}
+    else:
+      wanted |= {("one", False, True), ("one", False, False)}
+    assert wanted <= seen, wanted - seen
 
   @SIDES
   def test_losing_one_line_with_one_line_mode_off_fades_as_before(self, side):
@@ -1105,33 +1324,18 @@ class TestLaneCentering(unittest.TestCase):
       for _ in range(20):
         out = _update(controller, model)
         assert math.isfinite(out)
-        if field != "path_std" or not controller.single_line:  # One-Line Mode does not read the path's uncertainty
-          assert out == 0.0 and not controller.active
+        assert out == 0.0 and not controller.active
 
-  @parameterized.expand(itertools.product(["nan", "inf", "-inf", "negative", "one_nan", "missing", "wrong_length", "empty"],
-                                          [0.0, 1 / 300], [0.0, 0.5, 1.0]))
+  @parameterized.expand(itertools.product(BAD_PATH_STD, [0.0, 1 / 300], [0.0, 0.5, 1.0]))
   def test_unusable_path_uncertainty_is_not_acted_on(self, kind, curvature, authority):
     # The path's uncertainty decides how much say the model keeps. One that cannot be read must not be taken for
     # "the model is unsure", which gives centering all of it: the frame is not acted on at all, on a straight and
-    # in a curve, whatever the authority setting.
+    # in a curve, whatever the authority setting. Every sample counts, not only the ones around the lookahead.
     def model(std=0.1):
       return _bent(_model(model_y=0.4, path_std=std), curvature)
 
     def broken():
-      m = model()
-      if kind in ("nan", "inf", "-inf"):
-        m.position.yStd[:] = float(kind)
-      elif kind == "negative":
-        m.position.yStd[:] = -0.1
-      elif kind == "one_nan":
-        m.position.yStd[20] = np.nan
-      elif kind == "missing":
-        del m.position.yStd
-      elif kind == "wrong_length":
-        m.position.yStd = m.position.yStd[:-1]
-      else:
-        m.position.yStd = np.array([])
-      return m
+      return _break_path_std(model(), kind)
 
     fresh = _controller(authority=authority)
     for _ in range(50):
@@ -1148,3 +1352,69 @@ class TestLaneCentering(unittest.TestCase):
       assert out <= prev
       prev = out
     assert prev < 1e-6 or settled == 0.0
+
+  @parameterized.expand(itertools.product([1, 2], BAD_PATH_STD))
+  def test_unusable_path_uncertainty_is_not_acted_on_in_one_line_mode(self, side, kind):
+    # One-Line Mode does not use the path's uncertainty, but a frame whose uncertainty cannot be read is a frame
+    # the model did not fill in properly, and it is checked before either mode reads anything from the path.
+    # Nothing is started on such a frame, and a push already applied is dropped on the first of them.
+    def broken():
+      return _break_path_std(_one_line(side, near=0.5, far=3.5), kind)
+
+    fresh = LaneCenteringController(FakeParams(single_line=True))
+    fresh.get_params()
+    for _ in range(50):
+      assert _update(fresh, broken()) == 0.0
+      assert not fresh.active and not fresh.single_line
+    controller, settled = _single(model=_one_line(side, near=0.5, far=3.5), frames=SETTLED)
+    assert settled == approx(_away(side) * _cap(), rel=1e-9)
+    for _ in range(50):
+      assert _update(controller, broken()) == 0.0
+      assert not controller.active
+    # a good frame afterwards starts again from nothing
+    alpha = 1.0 - math.exp(-DT_CTRL / SMOOTH_TAU)
+    assert _update(controller, _one_line(side, near=0.5, far=3.5)) == approx(_away(side) * _cap() * alpha, rel=1e-9)
+
+  @parameterized.expand(itertools.product([1, 2], [0.0, 0.3, 0.9, MIN_CENTER_TO_LINE, 1.5], [6.0, 12.0, 20.0, 33.0]))
+  def test_default_fade_toward_a_close_line_only_shrinks(self, side, distance, speed):
+    # One-Line Mode off, the default. Two-line centering is pushing toward the line on `side` as hard as it can
+    # when the other line stops being trusted, with the line that is left `distance` m from the path: on it,
+    # well inside the 1.1 m centering never aims closer than, or clear of it. There is no rule about the line
+    # that is left in this mode, so what was being added fades out toward it. What bounds that fade: it is inside
+    # the curve cap on its first frame, never larger than the frame before, decays at the release rate whatever
+    # the distance, and is under a tenth of the cap in half a second.
+    controller = LaneCenteringController(FakeParams(gain=1.0, authority=0.0, deadband=0.0))
+    controller.get_params()
+    for _ in range(SETTLED):
+      built = _update(controller, _model(left=-2.4, right=2.4, model_y=_away(side) * 1.0, path_std=0.9), speed=speed)
+    cap = _cap(speed)
+    assert built * _away(side) < -0.0018, "pushing toward the line on that side, as hard as a meter off center asks for"
+    start = min(abs(built), cap)  # at town speeds the hard ceiling is under the curve cap, above them the cap is lower
+
+    def lost():
+      model = _model(left=-distance if side == 1 else -3.0, right=3.0 if side == 1 else distance, path_std=0.9)
+      model.laneLineProbs = [0.0, 0.9, 0.3, 0.0] if side == 1 else [0.0, 0.3, 0.9, 0.0]
+      return model
+
+    fade = []
+    for _ in range(200):
+      fade.append(_update(controller, lost(), speed=speed))
+      assert not controller.active and not controller.single_line
+    decay = math.exp(-DT_CTRL / RELEASE_TAU)
+    assert fade[0] == approx(-_away(side) * start * decay, rel=1e-9)
+    for before, after in itertools.pairwise(fade):
+      assert after == approx(before * decay, rel=1e-9, abs=1e-18)
+    assert abs(fade[49]) < 0.1 * cap and abs(fade[99]) < 0.01 * cap
+
+    # How far that moves the car: the fade and a drop to nothing in one frame, each through the curvature limits
+    # with nothing else steering. Over the first second the fade ends less than 5 cm further toward the line.
+    def shift(corrections):
+      curvature, y, v_y = built, 0.0, 0.0
+      for correction in corrections:
+        curvature, _ = clip_curvature(speed, curvature, correction, 0.0)
+        v_y += curvature * speed ** 2 * DT_CTRL
+        y += v_y * DT_CTRL
+      return y
+
+    extra = (shift(fade[:100]) - shift([0.0] * 100)) * -_away(side)
+    assert 0.0 <= extra < 0.05

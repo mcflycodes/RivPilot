@@ -23,8 +23,9 @@ from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.car.helpers import convert_to_capnp
 from openpilot.selfdrive.controls.controlsd import Controls
 from openpilot.selfdrive.controls.lib.drive_helpers import MAX_LATERAL_ACCEL_NO_ROLL, MAX_LATERAL_JERK, clip_curvature
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import (CURVE_MAX_LAT_ACCEL, DEFAULT_GAIN, MAX_RAW_CORRECTION, PARAM_KEYS,
-                                                                          SMOOTH_TAU, STEER_HOLD_OFF)
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import (CENTER_ERROR_DEADBAND, CURVE_MAX_LAT_ACCEL, DEFAULT_GAIN,
+                                                                          LOOKAHEAD_MAX, MAX_RAW_CORRECTION, PARAM_KEYS, SMOOTH_TAU,
+                                                                          STEER_HOLD_OFF)
 
 SERVICES = ('lateralDelay', 'vehicleParameters', 'lateralTorqueParameters', 'modelV2', 'selfdriveState', 'extrinsicsCalibration',
             'deviceMotion', 'longitudinalPlan', 'lateralManeuverPlan', 'carState', 'carOutput', 'driverMonitoringState',
@@ -75,13 +76,25 @@ def set_model(sm, path_y=0.0, left=-1.8, right=1.8, prob=0.95, command=0.0, lane
   model.action.desiredCurvature = command
 
 
-def one_line(sm, side, near=0.5, far=3.5, **kwargs):
+def one_line(sm, side, near=0.5, far=3.5, far_edge=None, **kwargs):
   """Only one line believed: on the car's left for side 1, on its right for side 2, `near` m from the path. The
-  other line is `far` m away and not believed. Closer than One-Line Mode keeps, so it pushes away from the line."""
+  other line is `far` m away and not believed. Closer than One-Line Mode keeps, so it pushes away from the line.
+  `far_edge` puts a road edge the model is sure of that many m from the path on the side away from the line."""
   if side == 1:
     set_model(sm, left=-near, right=far, left_prob=0.95, right_prob=0.3, **kwargs)
   else:
     set_model(sm, left=-far, right=near, left_prob=0.3, right_prob=0.95, **kwargs)
+  model = sm['modelV2']
+  edges = model.init('roadEdges', 2)
+  for edge, y in zip(edges, (-6.0, 6.0), strict=True):
+    edge.x = X_IDXS
+    edge.y = [y] * len(X_IDXS)
+  model.roadEdgeStds = [5.0, 5.0]  # not sure of either: One-Line Mode does not use them
+  if far_edge is not None:
+    edges[2 - side].y = [away(side) * far_edge] * len(X_IDXS)
+    stds = [5.0, 5.0]
+    stds[2 - side] = 0.3
+    model.roadEdgeStds = stds
 
 
 def away(side):
@@ -379,6 +392,73 @@ class TestControlsdLaneCentering(OpenpilotTestCase):
         assert -cap < fading[0] < -0.9 * cap, "still pointing the way it was, and inside the cap"
         assert all(a <= b <= 0.0 for a, b in itertools.pairwise(fading))
 
+  def test_one_line_mode_gives_way_to_the_far_side_at_once(self):
+    # One-Line Mode pushing away from its line at the cap when a road edge the model is sure of turns up on the
+    # far side, leaving no room or a little. What is added to the command is what that frame permits from the
+    # first frame, with none of the old push carried toward the edge. That is a step in the correction: run()
+    # checks on every frame that it went in before the curvature limits, and the steering target comes back at
+    # the jerk limit, not faster.
+    cap = CURVE_MAX_LAT_ACCEL / V_EGO ** 2
+    jerk_step = MAX_LATERAL_JERK / V_EGO ** 2 * DT_CTRL
+    for side in (1, 2):
+      for far_edge, room in ((1.8, 0.0), (1.2, 0.0), (1.9, 0.1)):
+        with self.subTest(side=side, far_edge=far_edge):
+          controls, sm = make_controls(LaneCenteringEnabled=True, LaneCenteringSingleLine=True)
+          lc = controls.lane_centering
+          one_line(sm, side)
+          settled = run(controls)[-1]
+          assert lc.single_line and math.isclose(settled, away(side) * cap, rel_tol=1e-3)
+          permitted = away(side) * 2.0 * max(0.0, room - CENTER_ERROR_DEADBAND) / min(V_EGO, LOOKAHEAD_MAX) ** 2 * DEFAULT_GAIN
+          assert abs(permitted) < 0.3 * cap
+          one_line(sm, side, far_edge=far_edge)
+          prev = controls.desired_curvature
+          out = run(controls, 1)[0]
+          assert lc.active and lc.single_line
+          assert math.isclose(lc.correction, permitted, rel_tol=1e-4, abs_tol=1e-12), "what the far side permits, on the first frame"
+          assert math.isclose(abs(out - prev), jerk_step, rel_tol=1e-9), "the steering target follows at the jerk limit"
+          for _ in range(SETTLE):
+            run(controls, 1)
+            assert math.isclose(lc.correction, permitted, rel_tol=1e-4, abs_tol=1e-12)
+          assert math.isclose(controls.desired_curvature, permitted, rel_tol=1e-4, abs_tol=1e-12)
+
+  def test_one_line_mode_adds_nothing_on_a_frame_it_is_not_acting(self):
+    # A turn signal, a lane change, the driver steering, the far side unknown, or a path uncertainty that cannot
+    # be read, with One-Line Mode's line still the only one trusted: nothing is added from the first such frame.
+    # The steering target comes back to the model's own command at the jerk limit.
+    cap = CURVE_MAX_LAT_ACCEL / V_EGO ** 2
+    jerk_step = MAX_LATERAL_JERK / V_EGO ** 2 * DT_CTRL
+
+    def blinker(sm, side):
+      sm['carState'].leftBlinker = True
+
+    def lane_change(sm, side):
+      one_line(sm, side, lane_change=log.LaneChangeState.laneChangeStarting)
+
+    def driver(sm, side):
+      sm['carState'].steeringPressed = True
+
+    def far_side_unknown(sm, side):
+      one_line(sm, side)
+      sm['modelV2'].laneLines[3 - side].y = [math.nan] * len(X_IDXS)
+
+    def bad_path_uncertainty(sm, side):
+      one_line(sm, side, path_std=math.nan)
+
+    for side in (1, 2):
+      for case in (blinker, lane_change, driver, far_side_unknown, bad_path_uncertainty):
+        with self.subTest(side=side, case=case.__name__):
+          controls, sm = make_controls(LaneCenteringEnabled=True, LaneCenteringSingleLine=True)
+          lc = controls.lane_centering
+          one_line(sm, side)
+          settled = run(controls)[-1]
+          assert lc.single_line and math.isclose(settled, away(side) * cap, rel_tol=1e-3)
+          case(sm, side)
+          out = run(controls, 20)
+          assert lc.correction == 0.0 and not lc.active
+          steps = [abs(b - a) for a, b in itertools.pairwise([settled, *out])]
+          assert math.isclose(steps[0], jerk_step, rel_tol=1e-9) and max(steps) <= jerk_step * (1.0 + 1e-9)
+          assert out[-1] == 0.0
+
   def test_hold_off_is_every_released_frame_of_a_second(self):
     # After the last frame with the wheel pressed, exactly 100 released frames at 100 Hz stay inhibited
     for pressed in (1, 50):
@@ -406,6 +486,12 @@ class TestControlsdLaneCentering(OpenpilotTestCase):
         set_model(sm, path_y=-0.4, command=0.0002, path_std=value)
         assert run(controls) == stock(sm)
         assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.active
+        # One-Line Mode does not use the uncertainty, and still does not act on a frame where it cannot be read
+        for side in (1, 2):
+          controls, sm = make_controls(LaneCenteringEnabled=True, LaneCenteringSingleLine=True)
+          one_line(sm, side, command=0.0002, path_std=value)
+          assert run(controls) == stock(sm)
+          assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.active
     # one that can be read: a sure model keeps part of a large departure, an unsure one none of it
     ends = []
     for path_std in (0.1, 0.9):
@@ -595,3 +681,49 @@ class TestThroughThePanda(OpenpilotTestCase):
           cap = min(MAX_RAW_CORRECTION, CURVE_MAX_LAT_ACCEL / speed ** 2)
           assert largest > 0.9 * cap, "the correction was really at its cap"
           assert dropped > 0.9 * cap, "and a correction that large was dropped in one frame"
+
+  def test_one_line_far_side_closing_in_is_accepted(self):
+    # One-Line Mode at its strongest with a sure road edge on the far side coming and going, slowly and then
+    # every few frames, so a push at the cap is taken away in one frame and rebuilt over and over. Through both
+    # steering paths and the panda, as above: no frame is refused, the steering target never moves faster than
+    # the jerk limit, and with the edge there nothing is added at all.
+    for angle in (True, False):
+      for speed in (6.0, 15.0, 33.0):
+        with self.subTest(angle=angle, speed=speed):
+          controls, sm = make_controls(angle=angle, LaneCenteringEnabled=True, LaneCenteringSingleLine=True, LaneCenteringGain=1.0,
+                                       LaneCenteringDeadband=0.0)
+          truck = Truck(angle=angle)
+          assert bool(truck.CC) == angle, "the angle harness controller, or the stock torque path"
+          truck.speed = speed
+          truck.run(5)
+          truck.engage_acc()
+          lc = controls.lane_centering
+          largest = dropped = torque = 0.0
+          for i in range(1800):
+            period = 300 if i < 1200 else 7
+            closed = (i // period) % 2 == 1
+            side = 1 if i < 600 or i >= 1500 else 2
+            one_line(sm, side, far_edge=1.8 if closed else None)
+            sm['carState'].vEgo = truck.car_state.vEgo
+            sm['carState'].steeringAngleDeg = truck.car_state.steeringAngleDeg
+            before = lc.correction
+            prev = controls.desired_curvature
+            CC, _ = controls.state_control()
+            assert CC.latActive and lc.single_line
+            assert lc.correction * away(side) >= 0.0
+            if closed:
+              assert lc.correction == 0.0 and lc.holding
+              dropped = max(dropped, abs(before))
+            assert abs(controls.desired_curvature - prev) <= MAX_LATERAL_JERK / max(truck.car_state.vEgo, 1.0) ** 2 * DT_CTRL + 1e-12
+            largest = max(largest, abs(lc.correction))
+            truck.step(lat_active=True, curvature=CC.actuators.curvature, torque=CC.actuators.torque, mads_available=True)
+            assert not truck.refused
+            if angle:
+              assert truck.sent_values("ACM_SteeringControl")["ACM_EacEnabled"] == 1
+            else:
+              assert truck.sent_values("ACM_lkaHbaCmd")["ACM_lkaActToi"] == 1
+              torque = max(torque, abs(truck.sent_values("ACM_lkaHbaCmd")["ACM_lkaStrToqReq"]))
+          assert angle or torque > 0.0, "the torque path really steered"
+          cap = min(MAX_RAW_CORRECTION, CURVE_MAX_LAT_ACCEL / speed ** 2)
+          assert largest > 0.9 * cap, "the correction was really at its cap"
+          assert dropped > 0.9 * cap, "and a correction that large was taken away in one frame"
