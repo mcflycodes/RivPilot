@@ -28,7 +28,7 @@ tools/rivpilot/gate/run.py \
 | `--baseline`, `--candidate` | Built tree, optionally `TREE=label` for the report. |
 | `--out` | Directory for `report.md` and `report.json`. |
 | `--work` | Directory for replay outputs. Default `OUT/work`. |
-| `--jobs` | Replays run at once. Each one starts about five processes. |
+| `--jobs` | Replays run at once. Each one starts about five processes. Fewer are run where their memory limits need it, and the gate says so. |
 | `--only GLOB` | Only scenarios whose id or kind matches. Repeatable. |
 | `--declare KIND:METRIC` | A change this build means to make. Both parts are required. Globs allowed. Repeatable. |
 | `--declarations FILE` | JSON list of `{"kind" or "scenario", "metric", "reason"}`, every part given. |
@@ -40,6 +40,45 @@ tools/rivpilot/gate/run.py \
 
 Exit status: `0` every scenario passed, `1` a scenario failed, `2` a scenario was not replayed or could not
 be judged. Only a scenario that was replayed, measured and judged counts as a pass.
+
+### Each replay in a sandbox of its own
+
+A replay shares memory through `/dev/shm` and names pipes in `/tmp` by process number. The builds replayed
+are historical: what they leave behind there, and the processes they leave running when a replay ends badly,
+cannot be fixed in them. Left alone, each replay left files in the host's shared memory until it was full and
+replays stalled. So every worker, also the one that only reads whose car a recording is, is started by
+[bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`, as installed on the host; nothing is installed
+and no privilege is needed beyond user namespaces):
+
+- `/dev/shm` and `/tmp` are new, empty file systems in memory of that worker alone, each held to a number of
+  bytes and of files, and gone with the worker. What the replay needs of the host's `/tmp` (a tree, the work
+  directory, a recording, `TMPDIR`) is put back by its top directory.
+- The worker has process numbers of its own. When it ends, by itself, by a crash, by the timeout, by an
+  interrupt, or because the gate was killed outright, every process started in it is killed with it, also one
+  that left the worker's group or session.
+
+The first process inside (`inbuild/isolated.py`, run by the build's interpreter) checks that it is apart from
+the host before it changes anything, sets the limits, gives up the one privilege it was started with, and
+confirms that each place is a new, empty file system in memory with exactly those limits. Only then is the
+worker started. It writes a receipt beside the job, on disk; the runner counts a replay only with a receipt of
+this very start that confirms.
+
+There is no other way to start a worker and no fallback to the host's shared memory. Where the sandbox cannot
+be made (no `bwrap`, user namespaces refused, a limit that cannot be set), no worker is started and every
+scenario is NOT RUN with `this host cannot isolate a replay, so none is run here: ...` and the reason. A replay
+that ends with less than a sixteenth of a limit left is NOT RUN as well, whatever its worker said: it may have
+been refused memory without saying so.
+
+| Limit | Chosen | Measured |
+|---|---|---|
+| `/dev/shm`, bytes | 512 MiB | about 12 MB held at the end of a replay, on the development host, from what replays left behind before they were isolated |
+| `/dev/shm`, files | 65,536 | fewer than a thousand, the same way |
+| `/tmp`, bytes | 1 GiB | not measured |
+| `/tmp`, files | 65,536 | not measured |
+| Replays at once | `--jobs`, and no more than fit in half the host's memory at these limits; one where the memory is not known | |
+
+The limits are ceilings, not reservations: memory is taken only for what a replay writes. Every replay prints
+what it held at its end to `worker.log`, beside the limits.
 
 ### Fresh results
 
@@ -637,6 +676,15 @@ is private to the user, sits in the run's own directory and is removed when the 
 
 ## Limits
 
+- **A host without the sandbox replays nothing.** Linux with `bwrap` and unprivileged user namespaces is
+  needed. Some hosted runners and containers refuse user namespaces; macOS has no `bwrap`. There the gate
+  reports every scenario NOT RUN and says why.
+- **What a replay holds is read at its end, not at its most.** A replay that was near a limit earlier and freed
+  it again is not noticed. The limits are many times what was measured. What a replay holds in `/tmp` has not
+  been measured yet.
+- **The sandbox is not a security boundary.** It keeps a replay's shared memory and processes to itself. The
+  worker still reads and writes the host's files as the user, apart from `/dev/shm` and `/tmp`: a build's
+  replay still leaves small directories under the home directory, for one.
 - **The model is not run.** Model outputs come from the recording, so a change to the model, to the code that
   feeds it or to how its outputs are post-processed is not tested. The report warns when the candidate touches
   that code. Running the model on recorded video is a later phase.
@@ -754,6 +802,14 @@ that made the recording and the recording shows the permission at that moment. E
 has negative controls in which the build decides otherwise in the very cycle the state is given (it
 revokes, resets, lowers its limit, faults or pauses), on stand-ins and on this tree's own controller, and
 the build's decision has to be what comes out.
+
+The sandbox is tested twice. On disk only: how it is asked for, what counts as a receipt, and that no worker
+is started when `bwrap` is missing, fails, or isolates nothing. And with the real sandbox and the stand-in
+worker, which writes only where a sandbox gave it a place of its own: a replay sees empty places with the
+limits asked for and no process but its own, concurrent ones do not see each other, nothing reaches the host's
+`/dev/shm` or `/tmp`, and a process that left the worker's session is gone after a normal end, a crash, a
+timeout, a full place, an interrupt, a termination and a kill of the gate itself. These are skipped on a host
+that cannot make the sandbox.
 
 One test replays a real, public recording of a stock truck with both builds set to this tree. It needs a
 built tree and the network, so it runs only when asked for:

@@ -36,12 +36,14 @@ ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
   sys.path.insert(0, str(ROOT))
 
-from tools.rivpilot.gate import compare, manifest as manifest_lib, report as report_lib
+from tools.rivpilot.gate import compare, isolation, manifest as manifest_lib, report as report_lib
 from tools.rivpilot.gate.inbuild.worker import RECEIPT, SECRETS_LINE, redact, redact_unknown
 from tools.rivpilot.gate.metrics import Signals
 from tools.rivpilot.gate.wire import WIRE_PROFILES
 
 WORKER = Path(__file__).resolve().parent / "inbuild" / "worker.py"
+# how every worker is started: there is no other way
+SANDBOX = isolation.Sandbox()
 # Phase 1 takes these from the recording instead of running them. A change under them is not tested here.
 NOT_REPLAYED = {
   "the driving model and its wrapper (model outputs come from the recording)": (
@@ -381,7 +383,7 @@ def unsettled(meta: Mapping) -> list[str]:
 
 
 def kill_group(proc: subprocess.Popen) -> None:
-  """The worker and every process it started."""
+  """The worker's sandbox, and with it every process started in it: also one that left the worker's group."""
   try:
     os.killpg(proc.pid, signal.SIGKILL)
   except (ProcessLookupError, PermissionError):
@@ -520,7 +522,8 @@ def replay_in(own: Path, build: dict, job: dict, nonce: str, timeout_s: float, r
 
 
 def work_in(own: Path, build: dict, job: dict, timeout_s: float, recordings: Recordings) -> str | None:
-  """Run the worker on a job in a directory of its own, to its end. Returns why it failed, or None."""
+  """Run the worker on a job in a directory of its own, to its end, in a sandbox of its own (isolation.py).
+  Returns why it failed, or None."""
   job_path = own / "job.json"
   car = tuple(job["segments"])
   env = {**os.environ, "PYTHONPATH": build["tree"], "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "PYTHONHASHSEED": "0"}
@@ -529,17 +532,20 @@ def work_in(own: Path, build: dict, job: dict, timeout_s: float, recordings: Rec
   try:
     job_path.touch(mode=0o600)
     job_path.write_text(json.dumps(job))  # it holds the device params
-    proc = recordings.start([build["python"], str(WORKER), str(job_path)], cwd=build["tree"], env=env, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, start_new_session=True)
-    if proc is None:
+    needed = [WORKER, build["python"], *job["segments"], *(v for k, v in env.items() if k == "TMPDIR" and v)]
+    command, failure = SANDBOX.command([build["python"], str(WORKER), str(job_path)], own, build["tree"], needed)
+    proc = None if command is None else recordings.start(command, cwd=build["tree"], env=env, stdout=subprocess.PIPE,
+                                                         stderr=subprocess.STDOUT, start_new_session=True)
+    if command is None:
+      pass  # no sandbox, no worker
+    elif proc is None:
       failure = "the run was stopped before this replay started"
     else:
       copier = threading.Thread(target=copy_redacted, args=(proc.stdout, own / "worker.log", recordings, car), daemon=True)
       copier.start()
       try:
-        code = proc.wait(timeout=timeout_s)
-        if code != 0:
-          failure = f"worker exited with status {code}"
+        # the worker's own status, and whether it ran isolated, are in the sandbox's receipt
+        failure = SANDBOX.failure(own, proc.wait(timeout=timeout_s))
       except subprocess.TimeoutExpired:
         failure = f"worker timed out after {timeout_s:g} s"
       finally:
@@ -691,7 +697,7 @@ def main(argv=None) -> int:
   parser.add_argument("--candidate", help="built tree of the candidate build, optionally TREE=label")
   parser.add_argument("--out", help="directory for report.md and report.json")
   parser.add_argument("--work", help="directory for replay outputs (default: OUT/work)")
-  parser.add_argument("--jobs", type=int, default=max((os.cpu_count() or 4) // 3, 1), help="replays to run at once (each starts about five processes)")
+  parser.add_argument("--jobs", type=int, default=max((os.cpu_count() or 4) // 3, 1), help="replays to run at once; fewer where their memory limits need it")
   parser.add_argument("--only", action="append", default=[], help="only scenarios whose id or kind matches this glob (repeatable)")
   parser.add_argument("--declare", action="append", default=[], metavar="KIND:METRIC", help="a change this build means to make; globs allowed (repeatable)")
   parser.add_argument("--declarations", help="JSON list of {kind|scenario, metric, reason}")
@@ -727,6 +733,9 @@ def main(argv=None) -> int:
   started = datetime.datetime.now(datetime.UTC)
 
   tasks = [(build, scenario) for scenario in scenarios for build in builds.values()]
+  asked, args.jobs = args.jobs, isolation.most_at_once(max(args.jobs, 1))
+  if args.jobs != asked:
+    print(f"{args.jobs} replays at once and not {asked}: each may hold its own shared memory up to a limit", flush=True)
   print(f"{len(scenarios)} scenarios x 2 builds, {args.jobs} at once", flush=True)
   recordings = Recordings()  # of this run only
   pool = ThreadPoolExecutor(max_workers=args.jobs)

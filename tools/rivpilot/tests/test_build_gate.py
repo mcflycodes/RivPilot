@@ -20,8 +20,8 @@ from unittest import mock
 
 import numpy as np
 
-from tools.rivpilot.gate import compare, manifest, metrics, report, run
-from tools.rivpilot.gate.inbuild import warm_start, worker
+from tools.rivpilot.gate import compare, isolation, manifest, metrics, report, run
+from tools.rivpilot.gate.inbuild import isolated, warm_start, worker
 from tools.rivpilot.gate.metrics import Signals
 
 HZ = 100
@@ -60,6 +60,42 @@ with open(os.environ["GATE_FAKE_RUNS"], "a") as f:
   f.write(f"{tree.name}/{job['id']}\\n")
 if job["id"] == "broken":
   sys.exit(3)
+# GATE_ISO=what,...: what a worker does to the places a sandbox gives it. It refuses on the host's own: nothing
+# here may write to the host's shared memory.
+iso = [a for a in os.environ.get("GATE_ISO", "").split(",") if a]
+if iso:
+  host = json.loads(os.environ["GATE_ISO_HOST"])
+  on_host = os.readlink("/proc/self/ns/pid") == host["pid_ns"], os.stat("/dev/shm").st_dev == host["shm_dev"], os.stat("/tmp").st_dev == host["tmp_dev"]
+  if any(on_host):
+    print("gate-test: not in a sandbox, nothing is written", flush=True)
+    sys.exit(77)
+  seen = {"pid": os.getpid(), "pid_ns": os.readlink("/proc/self/ns/pid"), "shm": os.listdir("/dev/shm"), "tmp": sorted(os.listdir("/tmp")),
+          "processes": len([p for p in os.listdir("/proc") if p.isdigit()]),
+          "shm_limit": [os.statvfs("/dev/shm").f_blocks * os.statvfs("/dev/shm").f_frsize, os.statvfs("/dev/shm").f_files],
+          "name": "rivpilot-gate-test-" + job["nonce"]}
+  with open(os.environ["GATE_FAKE_RUNS"] + ".iso", "a") as f:
+    f.write(json.dumps(seen) + chr(10))
+  if "mark" in iso:
+    for where in ("/dev/shm", "/tmp"):
+      Path(where, seen["name"]).write_bytes(b"x" * 4096)
+  if "beat" in iso:  # a process that leaves the worker's session and group, and writes to disk for as long as it lives
+    beat = "import sys, time" + chr(10) + "while True:" + chr(10) + "  open(sys.argv[1], 'a').write('.')" + chr(10) + "  time.sleep(0.02)"
+    subprocess.Popen([sys.executable, "-c", beat, os.environ["GATE_FAKE_RUNS"] + ".beat." + tree.name + "." + job["id"]], start_new_session=True)
+    time.sleep(0.3)
+  try:
+    if "fill-bytes" in iso:
+      with open("/dev/shm/big", "wb") as f:
+        for _ in range(4096):
+          f.write(b"x" * 65536)
+    if "fill-files" in iso:
+      for i in range(100000):
+        open(f"/dev/shm/f{i}", "w").close()
+  except OSError as e:
+    print(f"gate-test: refused: {e}", flush=True)  # and it goes on as if nothing had happened
+  if "crash" in iso:
+    os.kill(os.getpid(), signal.SIGSEGV)
+  if "hang" in iso:
+    time.sleep(120)
 if mode == "kill":
   os.kill(os.getpid(), signal.SIGKILL)
 if mode in ("hang", "vin-hang"):
@@ -2161,6 +2197,16 @@ def make_checkout(tree, **files):
   return tree
 
 
+class Direct:
+  """In place of the sandbox, for the tests of everything else: the worker is started as it is and touches
+  only the disk. The sandbox has its own tests."""
+  def command(self, argv, own, cwd, needed=()):
+    return list(argv), None
+
+  def failure(self, own, code):
+    return None if code == 0 else f"worker exited with status {code}"
+
+
 class RunnerCase(unittest.TestCase):
   TREES = ("same", "same2", "shifted")
 
@@ -2176,10 +2222,13 @@ class RunnerCase(unittest.TestCase):
     (root / "segment.bin").write_bytes(b"recording")
     self.root = root
     self.runs = root / "runs.txt"
-    for patcher in (mock.patch.object(run, "WORKER", root / "fake" / "worker.py"),
+    for patcher in (mock.patch.object(run, "WORKER", root / "fake" / "worker.py"), mock.patch.object(run, "SANDBOX", self.sandbox()),
                     mock.patch.dict(os.environ, {"GATE_FAKE_RUNS": str(self.runs), "GATE_FAKE": ":"})):
       patcher.start()
       self.addCleanup(patcher.stop)
+
+  def sandbox(self):
+    return Direct()
 
   def make_tree(self, tree):
     (tree / ".venv" / "bin").mkdir(parents=True)
@@ -5981,3 +6030,273 @@ class TestWorkerRun(unittest.TestCase):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+def host_places():
+  return {"pid_ns": os.readlink("/proc/self/ns/pid"), "shm_dev": os.stat("/dev/shm").st_dev, "tmp_dev": os.stat("/tmp").st_dev}
+
+
+def sandbox_works():
+  """Whether this host can make the sandbox at all: where it cannot, the gate replays nothing, and the tests
+  that need a real one are skipped."""
+  with tempfile.TemporaryDirectory() as own:
+    command, _ = isolation.Sandbox().command([sys.executable, "-c", "pass"], Path(own), own)
+    if command is None:
+      return False
+    try:
+      done = subprocess.run(command, capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+      return False
+    return isolation.Sandbox().failure(Path(own), done.returncode) is None
+
+
+@unittest.skipUnless(sys.platform == "linux", "the sandbox is made of Linux namespaces")
+class TestTheSandboxOnDisk(RunnerCase):
+  """What needs no sandbox to test: how one is asked for, what counts as one, and that a worker is never
+  started without one."""
+
+  def fake_bwrap(self, body):
+    path = self.root / "bwrap"
+    path.write_text("#!/bin/sh\n" + body + "\n")
+    path.chmod(0o755)
+    return isolation.Sandbox(str(path))
+
+  def test_no_more_replays_at_once_than_their_limits_allow(self):
+    each = sum(size for size, _ in isolation.LIMITS.values())
+    self.assertEqual(isolation.most_at_once(9, 64 * each), 9)
+    self.assertEqual(isolation.most_at_once(9, 8 * each), 4)  # half the memory, at most
+    self.assertEqual(isolation.most_at_once(9, each), 1)  # one always may
+    with mock.patch.object(isolation, "memory_bytes", return_value=None):
+      self.assertEqual(isolation.most_at_once(9), 1)  # the memory is not known
+
+  def test_the_gate_runs_fewer_at_once_and_says_so(self):
+    out = io.StringIO()
+    with mock.patch.object(isolation, "memory_bytes", return_value=1 << 30), contextlib.redirect_stdout(out):
+      code = run.main(["--manifest", self.manifest("one"), "--baseline", str(self.root / "same"), "--candidate", str(self.root / "same2"),
+                       "--out", str(self.root / "out"), "--jobs", "6"])
+    self.assertEqual(code, 0)
+    self.assertIn("1 replays at once and not 6", out.getvalue())
+    self.assertEqual(json.loads((self.root / "out" / "report.json").read_text())["run"]["jobs"], 1)
+
+  def test_the_command_asks_for_everything(self):
+    own = self.root / "own"
+    own.mkdir()
+    needed = ["/tmp/pack/a/seg", "/tmp/pack/b/seg", "/tmp"]
+    command, why = isolation.Sandbox("/x/bwrap").command(["/tree/python", "worker.py", "job.json"], own, "/tree", needed)
+    self.assertIsNone(why)
+    assert command is not None
+    for flag in ("--unshare-pid", "--unshare-user", "--die-with-parent"):
+      self.assertIn(flag, command)
+    said = " ".join(command)
+    for where, (size, _) in isolation.LIMITS.items():
+      self.assertIn(f"--size {size} --tmpfs {where}", said)
+    # what the replay needs of the host's /tmp is put back, once, and nothing else of it
+    self.assertEqual(said.count("--bind /tmp/pack /tmp/pack"), 1)
+    end = command[command.index("--") + 1:]
+    self.assertEqual((end[0], end[1], end[3:]), ("/tree/python", str(isolation.WRAPPER), ["--", "/tree/python", "worker.py", "job.json"]))
+    spec = json.loads(end[2])
+    self.assertEqual(spec["limits"], {where: list(limit) for where, limit in isolation.LIMITS.items()})
+    self.assertEqual(spec["host"]["pid_ns"], os.readlink("/proc/self/ns/pid"))
+    self.assertEqual(spec["token"], (own / "isolation.token").read_text())
+
+  def test_without_bwrap_there_is_no_command(self):
+    with mock.patch.object(isolation.shutil, "which", return_value=None):
+      command, why = isolation.Sandbox().command(["python"], self.root, str(self.root))
+    self.assertIsNone(command)
+    self.assertIn("cannot isolate a replay", str(why))
+    self.assertIn("not installed", str(why))
+
+  def test_what_counts_as_an_isolated_replay(self):
+    own = self.root / "own"
+    own.mkdir()
+    sandbox = isolation.Sandbox()
+    used = {where: {"bytes": 4096, "inodes": 3} for where in isolation.LIMITS}
+    full = {**used, "/dev/shm": {"bytes": isolation.SHM_LIMIT[0], "inodes": 3}}
+    many = {**used, "/tmp": {"bytes": 0, "inodes": isolation.TMP_LIMIT[1]}}
+    self.assertIn("before the sandbox was confirmed", str(sandbox.failure(own, 1)))  # no receipt at all
+    (own / "isolation.token").write_text("t")
+    for receipt, expected in (
+      ({"token": "t", "confirmed": True, "worker_status": 0, "used": used}, None),
+      ({"token": "t", "confirmed": True, "worker_status": 3, "used": used}, "worker exited with status 3"),
+      ({"token": "t", "confirmed": True, "worker_status": -9, "used": used}, "worker exited with status -9"),
+      ({"token": "other", "confirmed": True, "worker_status": 0, "used": used}, "before the sandbox was confirmed"),
+      ({"token": "t", "confirmed": False, "why": "/dev/shm is the host's"}, "cannot isolate a replay, so none is run here: /dev/shm is the host's"),
+      ({"token": "t", "confirmed": "yes", "worker_status": 0, "used": used}, "cannot isolate a replay"),
+      ({"token": "t", "confirmed": True}, "before its worker's end was noted"),
+      ({"token": "t", "confirmed": True, "worker_status": True, "used": used}, "before its worker's end was noted"),
+      ({"token": "t", "confirmed": True, "worker_status": 0, "used": {"/dev/shm": used["/dev/shm"]}}, "did not say what it held in /tmp"),
+      ({"token": "t", "confirmed": True, "worker_status": 0, "used": full}, "ran out of its own /dev/shm"),
+      ({"token": "t", "confirmed": True, "worker_status": 0, "used": many}, "ran out of its own /tmp"),
+      ([], "before the sandbox was confirmed"),
+    ):
+      with self.subTest(receipt=receipt):
+        (own / isolation.RECEIPT).write_text(json.dumps(receipt))
+        got = sandbox.failure(own, 0)
+        self.assertEqual(got, expected) if expected is None or expected.startswith("worker") else self.assertIn(expected, str(got))
+    (own / isolation.RECEIPT).write_text("{")
+    self.assertIn("before the sandbox was confirmed", str(sandbox.failure(own, 0)))
+
+  def test_the_last_mount_at_a_place_is_the_one_in_use(self):
+    lines = "\n".join(("25 1 0:25 / /dev/shm rw,nosuid shared:3 - tmpfs tmpfs rw,inode64",
+                       "99 1 0:61 / /dev/shm rw,nosuid - tmpfs tmpfs rw,size=1024k,nr_inodes=64",
+                       "98 1 8:1 / /dev/shmx rw - ext4 /dev/sda rw", ""))
+    with mock.patch("builtins.open", mock.mock_open(read_data=lines)):
+      self.assertEqual(isolated.mounted_at("/dev/shm"), {"type": "tmpfs", "options": ["rw", "size=1024k", "nr_inodes=64"]})
+      self.assertIsNone(isolated.mounted_at("/dev"))
+
+  def not_run(self, sandbox, *expected):
+    with mock.patch.object(run, "SANDBOX", sandbox):
+      code, data = self.gate("same2", ids=("one",))
+    self.assertEqual((code, data["counts"]["not_run"], self.started()), (2, 1, []))  # and no worker was started
+    for text in expected:
+      self.assertIn(text, data["results"][0]["error"])
+    self.assertFalse(list(self.root.glob("out/work/*/*/meta.json")) and
+                     any(json.loads(p.read_text()).get("status") == "ok" for p in self.root.glob("out/work/*/*/meta.json")))
+    return data
+
+  def test_a_host_without_bwrap_replays_nothing(self):
+    with mock.patch.object(isolation.shutil, "which", return_value=None):
+      self.not_run(isolation.Sandbox(), "this host cannot isolate a replay, so none is run here: bwrap (bubblewrap) is not installed")
+
+  def test_a_host_where_bwrap_fails_replays_nothing(self):
+    self.not_run(self.fake_bwrap("echo 'bwrap: setting up uid map: Permission denied' >&2; exit 1"),
+                 "this host cannot isolate a replay", "bwrap ended with status 1 before the sandbox was confirmed")
+    self.assertIn("setting up uid map", (self.work("baseline") / "worker.log").read_text())
+
+  def test_a_bwrap_that_isolates_nothing_starts_no_worker(self):
+    # it runs what it is given, on the host as it is: the first process inside sees that and stops before anything is changed
+    self.not_run(self.fake_bwrap('while [ "$1" != "--" ]; do shift; done; shift; exec "$@"'),
+                 "this host cannot isolate a replay, so none is run here: processes are numbered with the host's")
+
+  def test_a_bwrap_that_cannot_be_started_replays_nothing(self):
+    self.not_run(isolation.Sandbox(str(self.root / "missing" / "bwrap")), "worker could not be started")
+
+
+@unittest.skipUnless(sandbox_works(), "this host cannot make the sandbox (bubblewrap with user namespaces)")
+class TestEachReplayInItsOwnSandbox(RunnerCase):
+  """With the real sandbox and a stand-in worker. Nothing here writes to the host's shared memory: the worker
+  writes only where the sandbox gave it a place of its own, and refuses anywhere else."""
+
+  def sandbox(self):
+    return isolation.Sandbox()
+
+  def setUp(self):
+    super().setUp()
+    self.host = host_places()
+    patcher = mock.patch.dict(os.environ, {"GATE_ISO_HOST": json.dumps(self.host)})
+    patcher.start()
+    self.addCleanup(patcher.stop)
+
+  def isolated_gate(self, what, *extra, candidate="same2", ids=("one", "two")):
+    with mock.patch.dict(os.environ, {"GATE_ISO": what}):
+      return self.gate(candidate, *extra, ids=ids)
+
+  def seen(self):
+    path = Path(str(self.runs) + ".iso")
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+  def beats(self):
+    return sorted(self.root.glob("runs.txt.beat.*"))
+
+  def assert_nothing_left_running(self, expected):
+    """Every process that left its worker's session was started, and is gone."""
+    beats = self.beats()
+    self.assertEqual(len(beats), expected)
+    for _ in range(100):
+      sizes = [b.stat().st_size for b in beats]
+      time.sleep(0.2)
+      if sizes == [b.stat().st_size for b in beats]:
+        break
+    else:
+      self.fail("a process started in a replay is still running")
+    self.assertTrue(all(sizes))
+
+  def assert_nothing_on_the_host(self):
+    for record in self.seen():
+      for where in ("/dev/shm", "/tmp"):
+        self.assertFalse(Path(where, record["name"]).exists())
+
+  def test_a_replay_has_places_and_processes_of_its_own_and_leaves_nothing(self):
+    code, data = self.isolated_gate("mark,beat")
+    self.assertEqual((code, data["counts"]["pass"]), (0, 2))
+    seen = self.seen()
+    self.assertEqual(len(seen), 4)
+    for record in seen:
+      self.assertNotEqual(record["pid_ns"], self.host["pid_ns"])
+      self.assertEqual(record["shm"], [])  # empty for every worker, also with others writing the same name at once
+      self.assertLess(record["processes"], 8)  # its own and no other
+      self.assertEqual(record["shm_limit"], list(isolation.SHM_LIMIT))
+      self.assertNotIn(record["name"], record["tmp"])
+    self.assert_nothing_on_the_host()
+    self.assert_nothing_left_running(4)
+    log = (self.work("baseline") / "worker.log").read_text()
+    size, files = isolation.SHM_LIMIT
+    self.assertRegex(log, rf"isolation: /dev/shm held \d+ bytes in \d+ files at the end, of {size} and {files} allowed")
+
+  def test_a_worker_that_crashes(self):
+    code, data = self.isolated_gate("mark,beat,crash", ids=("one",))
+    self.assertEqual((code, data["counts"]["not_run"]), (2, 1))
+    self.assertIn(f"worker exited with status {-signal.SIGSEGV}", data["results"][0]["error"])
+    self.assert_nothing_on_the_host()
+    self.assert_nothing_left_running(2)
+
+  def test_a_worker_that_fails_keeps_its_status(self):
+    code, data = self.gate("same2", ids=("broken",))
+    self.assertEqual(code, 2)
+    self.assertIn("worker exited with status 3", data["results"][0]["error"])
+
+  def test_a_worker_that_times_out(self):
+    code, data = self.isolated_gate("mark,beat,hang", "--timeout", "3", ids=("one",))
+    self.assertEqual((code, data["counts"]["not_run"]), (2, 1))
+    self.assertIn("worker timed out after 3 s", data["results"][0]["error"])
+    self.assert_nothing_on_the_host()
+    self.assert_nothing_left_running(2)
+
+  def small(self):
+    return mock.patch.dict(isolation.LIMITS, {"/dev/shm": (1 << 20, 64), "/tmp": (1 << 20, 64)})
+
+  def test_a_replay_that_runs_out_of_bytes_is_not_run(self):
+    with self.small():
+      code, data = self.isolated_gate("fill-bytes", ids=("one",))
+    self.assertEqual((code, data["counts"]["not_run"]), (2, 1))
+    self.assertIn("ran out of its own /dev/shm, or nearly", data["results"][0]["error"])
+    self.assertIn("refused", (self.work("baseline") / "worker.log").read_text())
+    self.assertEqual(self.seen()[0]["shm_limit"], [1 << 20, 64])
+
+  def test_a_replay_that_runs_out_of_files_is_not_run(self):
+    with self.small():
+      code, data = self.isolated_gate("fill-files", ids=("one",))
+    self.assertEqual((code, data["counts"]["not_run"]), (2, 1))
+    self.assertIn("ran out of its own /dev/shm, or nearly", data["results"][0]["error"])
+
+  def interrupted(self, how):
+    """The gate itself, as a process of its own, ended while its replays run."""
+    driver = "import sys; from pathlib import Path; from tools.rivpilot.gate import run; run.WORKER = Path(sys.argv[1]); sys.exit(run.main(sys.argv[2:]))"
+    env = {**os.environ, "GATE_ISO": "mark,beat,hang", "GATE_FAKE": ":"}
+    gate = subprocess.Popen([sys.executable, "-c", driver, str(self.root / "fake" / "worker.py"), "--manifest", self.manifest("one", "two"),
+                             "--baseline", str(self.root / "same"), "--candidate", str(self.root / "same2"), "--out", str(self.root / "out"),
+                             "--jobs", "4"], cwd=run.ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+      for _ in range(300):
+        if len(self.beats()) == 4 and all(b.stat().st_size for b in self.beats()):
+          break
+        time.sleep(0.05)
+      else:
+        self.fail("the replays did not start")
+      os.kill(gate.pid, how)  # the gate alone, not its group
+      gate.wait(30)
+    finally:
+      with contextlib.suppress(ProcessLookupError):
+        os.killpg(gate.pid, signal.SIGKILL)
+    self.assert_nothing_left_running(4)
+    self.assert_nothing_on_the_host()
+
+  def test_the_gate_killed_outright_leaves_nothing_running(self):
+    self.interrupted(signal.SIGKILL)
+
+  def test_the_gate_interrupted_leaves_nothing_running(self):
+    self.interrupted(signal.SIGINT)
+
+  def test_the_gate_terminated_leaves_nothing_running(self):
+    self.interrupted(signal.SIGTERM)
+
