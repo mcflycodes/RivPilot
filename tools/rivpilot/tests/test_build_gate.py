@@ -39,7 +39,9 @@ if job["id"] == "broken":
   sys.exit(3)
 if mode == "kill":
   os.kill(os.getpid(), signal.SIGKILL)
-if mode == "hang":
+if mode in ("hang", "vin-hang"):
+  if mode == "vin-hang":
+    print("fingerprinted XXXXXXXXXXX000001 on bus 0", flush=True)
   child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
   Path(os.environ["GATE_FAKE_RUNS"] + ".child").write_text(str(child.pid))
   time.sleep(120)
@@ -230,6 +232,103 @@ class TestManifest(unittest.TestCase):
         manifest.load(path)
 
 
+class TestStrictInput(unittest.TestCase):
+  GOOD = {"id": "a", "kind": "crawl", "segments": ["x"], "window": [0, 1]}
+
+  def test_limits_are_checked_wherever_the_manifest_can_set_them(self):
+    good = self.GOOD
+    bad = {
+      "recorded limit that is not a number": {"recorded_bounds": {"crawl": {"wheel_rate_peak": {"max": float("nan")}}}},
+      "recorded limit that is infinite": {"recorded_bounds": {"crawl": {"wheel_rate_peak": {"max": float("inf")}}}},
+      "recorded limits for an unknown kind": {"recorded_bounds": {"parking": {"wheel_rate_peak": {"max": 1}}}},
+      "recorded limits that are not an object": {"recorded_bounds": [1]},
+      "a recorded limit without min or max": {"recorded_bounds": {"crawl": {"wheel_rate_peak": {}}}},
+      "a recorded limit with an unknown key": {"recorded_bounds": {"crawl": {"wheel_rate_peak": {"max": 1, "about": 2}}}},
+      "a bare number where a recorded limit goes": {"recorded_bounds": {"crawl": {"wheel_rate_peak": 180}}},  # only bounds have settings
+      "a recorded limit with min above max": {"recorded_bounds": {"crawl": {"wheel_rate_peak": {"min": 2, "max": 1}}}},
+      "a limit with min above max": {"bounds": {"crawl": {"angle_cmd_rate_peak": {"min": 2, "max": 1}}}},
+      "a limit with a text max": {"bounds": {"crawl": {"angle_cmd_rate_peak": {"max": "180"}}}},
+      "a limit with a boolean max": {"bounds": {"crawl": {"angle_cmd_rate_peak": {"max": True}}}},
+      "optional that is not a boolean": {"bounds": {"crawl": {"angle_cmd_rate_peak": {"max": 1, "optional": "yes"}}}},
+      "defaults that are not an object": {"defaults": 3},
+      "a version that is true": {"version": True},
+    }
+    for name, extra in bad.items():
+      with self.subTest(case=name), self.assertRaises(manifest.ManifestError):
+        manifest.validate({"version": 1, "scenarios": [good], **extra}, Path("."))
+    scenario_level = {
+      "min above max": {"bounds": {"x": {"min": 2, "max": 1}}},
+      "a boolean setting": {"bounds": {"min_stop_gap_m": True}},
+      "a negative tolerance": {"tolerances": {"x": -0.1}},
+    }
+    for name, extra in scenario_level.items():
+      with self.subTest(case=name), self.assertRaises(manifest.ManifestError):
+        manifest.validate({"version": 1, "scenarios": [{**good, **extra}]}, Path("."))
+    for whole in ([], "x", None, {"version": 1, "scenarios": ["a"]}):
+      with self.subTest(whole=whole), self.assertRaises(manifest.ManifestError):
+        manifest.validate(whole, Path("."))  # ty: ignore[invalid-argument-type]
+    fine = {"version": 1, "scenarios": [{**good, "bounds": {"x": {"min": 1, "max": 1}, "min_stop_gap_m": 2}}],
+            "recorded_bounds": {"crawl": {"wheel_rate_peak": {"max": 150.0}, "wheel_reversals": {"min": 0, "max": 2, "optional": True}}}}
+    self.assertEqual(manifest.validate(fine, Path("."))["recorded_bounds"]["crawl"]["wheel_rate_peak"], {"max": 150.0})
+
+  def test_a_recorded_limit_from_the_manifest_is_the_one_applied(self):
+    t, arrays = drive(speed=2.0)
+    arrays["log/carState/steeringRateDeg"][:] = 160.0
+    sc = scenario("crawl", t, recorded_commit="abc1234")
+    commits = {"baseline": "fff0000", "candidate": "abc1234"}
+    self.assertEqual(evaluate(sc, arrays, arrays, commits=commits)["recorded_out_of_bounds"], [])
+    tighter = evaluate(sc, arrays, arrays, commits=commits, manifest_extra={"recorded_bounds": {"crawl": {"wheel_rate_peak": {"max": 150.0}}}})
+    self.assertEqual([m["metric"] for m in tighter["recorded_out_of_bounds"]], ["wheel_rate_peak"])
+    self.assertEqual(tighter["verdict"], "FAIL")
+
+  def test_only_json_is_read(self):
+    with tempfile.TemporaryDirectory() as d:
+      path = Path(d) / "manifest.json"
+      for token in ("NaN", "Infinity", "-Infinity"):
+        for place in ('"note": %s', '"window": [0, %s]', '"tolerances": {"x": %s}'):
+          with self.subTest(token=token, place=place):
+            path.write_text('{"version": 1, "scenarios": [{"id": "a", "kind": "crawl", "segments": ["x"], "window": [0, 1], ' + place % token + "}]}")
+            with self.assertRaisesRegex(manifest.ManifestError, "not valid JSON"):
+              manifest.load(path)
+      path.write_text('{"version": 1, "scenarios": [{"id": "a", "kind": "crawl", "segments": ["x"], "window": [0, 1], "params": "p.json"}]}')
+      (Path(d) / "p.json").write_text('{"Key": NaN}')
+      with self.assertRaisesRegex(manifest.ManifestError, "the params file cannot be read"):
+        manifest.load(path)
+      (Path(d) / "p.json").write_text('{"Key": "1"}')
+      self.assertEqual(manifest.load(path)["scenarios"][0]["params"], {"Key": "1"})
+      # a result a worker wrote with such a token is no result
+      meta = Path(d) / "meta.json"
+      meta.write_text('{"status": "ok", "seconds": NaN}')
+      self.assertIsNone(run.read_json(meta))
+      meta.write_text('{"status": "ok", "seconds": 1.5}')
+      self.assertEqual(run.read_json(meta), {"status": "ok", "seconds": 1.5})
+    self.assertEqual(manifest.loads('{"a": [1, 2.5, -1e3, null, true]}'), {"a": [1, 2.5, -1000.0, None, True]})
+
+  def test_the_report_is_json_and_carries_no_identification_number(self):
+    vin = "XXXXXXXXXXX000001"
+    t, arrays = drive()
+    result = evaluate({**scenario("red_light", t), "note": f"the truck with {vin}"}, arrays, arrays)  # holds metrics that are not numbers
+    self.assertTrue(any(isinstance(m["candidate"], float) and np.isnan(m["candidate"]) for m in result["metrics"]))
+    result["replay_notes"] = {"baseline": [f"warm start for {vin}"], "candidate": []}
+    data = {"verdict": "INVALID", "builds": {role: {"label": f"{role} of {vin}", "commit": "1", "dirty": False} for role in ("baseline", "candidate")},
+            "manifest": {"name": f"pack of {vin}", "digest": "0"}, "warnings": [f"about {vin}"], "declared": [{"kind": "*", "metric": "*", "reason": vin}],
+            "results": [result, {"id": "x", "kind": "crawl", "verdict": "NOT RUN", "error": f"no DBC for {vin}", "value": float("inf")}],
+            "counts": {"pass": 0, "fail": 0, "invalid": 1, "not_run": 1, "known_out_of_bounds": 0}}
+    with tempfile.TemporaryDirectory() as d:
+      json_path, md_path = report.write(data, Path(d))
+      for path in (json_path, md_path):
+        self.assertNotIn(vin, path.read_text(), path.name)
+      saved = manifest.loads(json_path.read_text())  # refuses NaN and Infinity
+      self.assertIn("- Baseline: `baseline of [VIN]`", md_path.read_text())
+      self.assertIn("the truck with [VIN]", md_path.read_text())
+    self.assertEqual(saved["manifest"]["name"], "pack of [VIN]")
+    self.assertEqual(saved["results"][0]["replay_notes"]["baseline"], ["warm start for [VIN]"])
+    self.assertEqual((saved["results"][1]["error"], saved["results"][1]["value"]), ("no DBC for [VIN]", None))
+    self.assertEqual(saved["declared"][0]["reason"], "[VIN]")
+    self.assertTrue(any(m["candidate"] is None for m in saved["results"][0]["metrics"]))
+    self.assertIn(vin, data["manifest"]["name"])  # what was handed in is left as it was
+
+
 class TestMetricHelpers(unittest.TestCase):
   def test_runs_and_onsets(self):
     mask = np.array([0, 1, 1, 0, 1, 1, 1, 0], dtype=bool)
@@ -364,7 +463,7 @@ class TestSteering(unittest.TestCase):
     result = evaluate(sc, base, cand, declared)
     self.assertEqual((result["verdict"], result["moved"]), ("PASS", []))
     self.assertEqual(set(result["declared"]), {"wire_angle_diff_median", "wire_angle_diff_mean"})
-    other = [{"kind": "crawl", "metric": "*"}, {"scenario": "lane_keep-1", "metric": "curvature_*"}]
+    other = [{"kind": "crawl", "metric": "*", "reason": "r"}, {"scenario": "lane_keep-1", "metric": "curvature_*", "reason": "r"}]
     self.assertEqual(evaluate(sc, base, cand, other)["verdict"], "FAIL")
 
   def test_control_scenarios_are_stricter(self):
@@ -816,6 +915,434 @@ class TestKnownAndFidelity(unittest.TestCase):
     self.assertIn("lead_gap_min_m", result["moved"])
 
 
+class TestReviewFindings(unittest.TestCase):
+  """Ways a scenario still passed without being tested, each built here and checked in every mode."""
+
+  def test_the_gap_that_has_to_stay_free_is_kept_down_to_rest(self):
+    t, base = lead_stop(decel=1.8, speed=15.0, gap=3.1)
+    sc = scenario("stopped_lead", t)
+    self.assertEqual(verdicts(sc, base, base), {"PASS"})
+    cand = copy(base)
+    v = base["log/carState/vEgo"]
+    request(cand, np.where((v < 2.0) & (v > 0.0), 0.0, base["out/carControl/accel"]))  # lets go of the brake below 2 m/s
+    result = evaluate(sc, base, cand, declared=EVERYTHING)
+    clearance = check(result, "lead_clearance_min_m")
+    self.assertGreater(clearance["baseline"], 0.0)
+    self.assertLess(clearance["candidate"], 0.0)                              # inside the 3 m that have to stay free
+    self.assertEqual((clearance["baseline_status"], clearance["status"]), ("pass", "fail"))
+    self.assertEqual(check(result, "required_decel_peak")["status"], "pass")  # nothing above walking pace shows it
+    self.assertEqual(verdicts(sc, base, cand), {"FAIL"})
+
+    # braking a little less below 2 m/s: no contact, and still inside the gap that has to stay free
+    softer = copy(base)
+    request(softer, np.where((v < 2.0) & (v > 0.0), -1.2, base["out/carControl/accel"]))
+    result = evaluate(sc, base, softer, declared=EVERYTHING)
+    self.assertGreater(metric(result, "lead_gap_min_m")["candidate"], 0.0)
+    self.assertLess(check(result, "lead_clearance_min_m")["candidate"], 0.0)
+    self.assertEqual((check(result, "lead_contact")["status"], check(result, "lead_clearance_min_m")["status"]), ("pass", "fail"))
+    self.assertEqual(verdicts(sc, base, softer), {"FAIL"})
+    # the build is still rolling when the recorded truck stands, and it is followed there: the least room is
+    # reached after the recorded rest
+    rest = float(t[np.flatnonzero(v > metrics.REST_SPEED)[-1]])
+    until_rest = evaluate({**sc, "window": [0.0, rest]}, base, softer, declared=EVERYTHING)
+    self.assertLess(check(result, "lead_clearance_min_m")["candidate"], check(until_rest, "lead_clearance_min_m")["candidate"] - 0.5)
+
+  def test_a_scenario_gap_setting_moves_the_clearance_with_it(self):
+    t, base = lead_stop(decel=2.0, speed=15.0, gap=3.1)
+    tight = scenario("stopped_lead", t, bounds={"min_stop_gap_m": 4.0})
+    result = evaluate(tight, base, base)
+    self.assertAlmostEqual(check(result, "lead_clearance_min_m")["candidate"], -0.9, delta=0.05)
+    self.assertEqual((result["bounds"], result["verdict"]), ("KNOWN", "PASS"))
+    self.assertEqual(evaluate(tight, base, base, strict=True)["verdict"], "FAIL")
+
+  def stop_and_go(self):
+    """A stop, two seconds standing, and moving off again at 1.5 m/s2."""
+    t, first = stop(brake_from=5.0, decel=2.0)
+    extra = int(8 * HZ)
+    t2 = np.arange(len(t) + extra) / HZ
+    arrays = {}
+    for key, values in first.items():
+      arrays[key] = values if key.startswith("meta/") else t2 if key.endswith("/t") else np.concatenate((values, np.full(extra, values[-1])))
+    go = t2 >= t[-1] + 2.0
+    v = np.where(go, np.minimum(1.5 * (t2 - t[-1] - 2.0), 10.0), arrays["log/carState/vEgo"])
+    arrays["log/carState/vEgo"] = v
+    for prefix in ("log", "out"):
+      accel = np.where(go & (v < 10.0), 1.5, arrays[f"{prefix}/carControl/accel"])
+      arrays[f"{prefix}/carControl/accel"] = accel.copy()
+      arrays[f"{prefix}/wire/accel/cmd"] = accel.copy()
+    return t2, arrays, go
+
+  def test_what_a_build_does_after_the_stop_is_compared(self):
+    t, base, go = self.stop_and_go()
+    sc = scenario("red_light", t)
+    self.assertEqual(verdicts(sc, base, base), {"PASS"})
+
+    def harder(c):
+      request(c, np.where(go, c["out/carControl/accel"] * 2.0, c["out/carControl/accel"]))
+
+    def port_only(c):
+      c["out/wire/accel/cmd"] = np.where(go, c["out/wire/accel/cmd"] * 2.0, c["out/wire/accel/cmd"])
+
+    def not_in_force(c):
+      c["out/wire/accel/enable"][go] = 0.0
+
+    def inactive(c):
+      c["out/carControl/longActive"][go] = 0.0
+
+    def plan(c):
+      c["out/longitudinalPlan/aTarget"][go] = 1.0
+    cases = {
+      "moves off twice as hard": (harder, {"accel_request_departure_diff_median", "wire_accel_departure_diff_median"}, None),
+      "the port doubles the request": (port_only, {"wire_accel_departure_diff_median", "wire_accel_departure_diff_p95abs"}, None),
+      "the request is not in force": (not_in_force, {"accel_channel_departure_mismatch_share"}, "long_active_lost_longest_s"),
+      "long control is not active": (inactive, {"long_active_departure_mismatch_share"}, None),
+      "another plan": (plan, {"plan_accel_departure_diff_median", "plan_accel_departure_diff_p95abs"}, None),
+    }
+    for name, (change, moved, bound) in cases.items():
+      with self.subTest(case=name):
+        cand = copy(base)
+        change(cand)
+        result = evaluate(sc, base, cand)
+        self.assertLessEqual(moved, set(result["moved"]))
+        # the stop itself is the same, and its metrics say so: the two are kept apart
+        for same in ("required_decel_peak", "brake_onset_s", "wire_accel_min", "wire_accel_diff_p95abs", "accel_channel_mismatch_share"):
+          self.assertEqual(metric(result, same)["status"], "same", same)
+        self.assertEqual(result["verdict"], "FAIL")
+        self.assertEqual(evaluate(sc, base, cand, strict=True)["verdict"], "FAIL")
+        declared = {evaluate(sc, base, cand, declared=EVERYTHING, strict=strict)["verdict"] for strict in (False, True)}
+        if bound:  # a request the recording had in force and the build has not is a limit, which nothing declares away
+          self.assertEqual(check(evaluate(sc, base, cand, declared=EVERYTHING), bound)["status"], "fail")
+          self.assertEqual(declared, {"FAIL"})
+        else:
+          self.assertEqual(declared, {"PASS"})  # a change after the stop is a change: declared, it is listed
+
+  def test_a_replay_is_held_against_its_recording_after_the_stop_too(self):
+    t, arrays, go = self.stop_and_go()
+    arrays["out/wire/accel/cmd"] = np.where(go, arrays["out/wire/accel/cmd"] * 2.0, arrays["out/wire/accel/cmd"])
+    sc = scenario("red_light", t, recorded_commit="abc1234")
+    commits = {"baseline": "fff0000", "candidate": "abc1234"}
+    result = evaluate(sc, arrays, arrays, commits=commits, declared=EVERYTHING)
+    self.assertEqual(result["fidelity"]["candidate"]["wire_accel_departure_diff_p95abs"]["status"], "off")
+    self.assertEqual(result["fidelity"]["candidate"]["wire_accel_diff_p95abs"]["status"], "ok")
+    self.assertEqual(verdicts(sc, arrays, arrays, commits=commits), {"INVALID"})
+
+  def torque_only(self, speed=2.0):
+    t, arrays = drive(speed=speed)
+    for prefix in ("log", "out"):
+      for key in [k for k in arrays if k.startswith(f"{prefix}/wire/angle/")]:
+        del arrays[key]
+      arrays[f"{prefix}/wire/torque/enable"][:] = 1.0
+      arrays[f"{prefix}/wire/torque/cmd"][:] = 40.0
+    return t, arrays
+
+  def test_a_limit_on_a_channel_nobody_uses_is_stated_as_not_applicable(self):
+    t, arrays = self.torque_only()
+    sc = scenario("crawl", t)
+    result = evaluate(sc, arrays, arrays)
+    for name in ("angle_cmd_rate_peak", "angle_cmd_reversals"):
+      self.assertIsNone(metric(result, name)["candidate"] if np.isfinite(metric(result, name)["candidate"]) else None)  # no value, not a zero
+      self.assertEqual(metric(result, name)["status"], "skipped")
+      self.assertEqual(check(result, name)["status"], "not applicable (no angle channel in the recording or either replay)")
+      self.assertEqual(check(result, name)["baseline_status"], check(result, name)["status"])
+    self.assertEqual(verdicts(sc, arrays, arrays), {"PASS"})
+    self.assertGreater(metric(result, "torque_cmd_peak")["candidate"], 0.0)
+
+  def test_a_limit_on_a_channel_the_recording_used_has_to_be_judged(self):
+    # the recording steered by angle; a build that no longer does has no angle request to hold to the limit
+    t, base = drive(speed=2.0)
+    cand = copy(base)
+    cand["out/wire/angle/enable"][:] = 0.0
+    cand["out/wire/torque/enable"][:] = 1.0
+    sc = scenario("crawl", t)
+    result = evaluate(sc, base, cand, declared=EVERYTHING)
+    self.assertEqual((check(result, "angle_cmd_rate_peak")["baseline_status"], check(result, "angle_cmd_rate_peak")["status"]), ("pass", "not judged"))
+    self.assertTrue(metric(result, "angle_cmd_rate_peak")["appeared"])
+    self.assertEqual(verdicts(sc, base, cand), {"INVALID"})
+
+  def test_a_recorded_wheel_rate_that_is_missing_is_not_a_still_wheel(self):
+    t, arrays = drive(speed=2.0)
+    arrays["log/carState/steeringRateDeg"][:] = 400.0
+    sc = scenario("crawl", t, recorded_commit="abc1234")
+    commits = {"baseline": "fff0000", "candidate": "abc1234"}
+    self.assertEqual(evaluate(sc, arrays, arrays, commits=commits, strict=True)["verdict"], "FAIL")  # the rate is judged when it is there
+    for name, change in (("no such column", lambda a: a.pop("log/carState/steeringRateDeg")),
+                         ("not a number for a moment", lambda a: a["log/carState/steeringRateDeg"].__setitem__(slice(500, 510), np.nan))):
+      for by in ("baseline", "candidate"):
+        with self.subTest(case=name, recorded_by=by):
+          missing = copy(arrays)
+          change(missing)
+          commits = {"baseline": "fff0000", "candidate": "eee1111", by: "abc1234"}
+          result = evaluate(sc, missing, missing, commits=commits, declared=EVERYTHING)
+          recorded = next(c for c in result["checks"] if c["metric"] == "wheel_rate_peak" and c["on"] == "recording")
+          self.assertIsNone(recorded["recorded"] if np.isfinite(recorded["recorded"]) else None)
+          self.assertIn("not judged", (recorded["baseline_status"], recorded["status"]))
+          self.assertEqual(verdicts(sc, missing, missing, commits=commits), {"INVALID"})
+
+  def test_a_limit_on_the_recording_binds_the_baseline_that_made_it(self):
+    t, arrays = drive()
+    arrays["log/modelV2/laneLeftProb"][:] = 0.1  # no confident lane lines: the lane offset cannot be worked out
+    sc = scenario("lane_keep", t, recorded_commit="abc1234")
+    for by in ("baseline", "candidate"):
+      with self.subTest(recorded_by=by):
+        commits = {"baseline": "fff0000", "candidate": "eee1111", by: "abc1234"}
+        result = evaluate(sc, arrays, arrays, commits=commits)
+        self.assertTrue(any("lane_offset_abs_median_m could not be judged (the recording" in p for p in result["invalid"]), result["invalid"])
+        self.assertEqual(verdicts(sc, arrays, arrays, commits=commits), {"INVALID"})
+    # made by neither build, the recording's limits bind neither
+    self.assertEqual(verdicts(sc, arrays, arrays, commits={"baseline": "fff0000", "candidate": "eee1111"}), {"PASS"})
+
+  def test_a_replay_is_compared_with_its_recording_or_the_reason_is_given(self):
+    t, arrays = drive()
+    sc = scenario("lane_keep", t, recorded_commit="abc1234")
+    commits = {"baseline": "fff0000", "candidate": "abc1234"}
+    rows = evaluate(sc, arrays, arrays, commits=commits)["fidelity"]["candidate"]
+    self.assertEqual(set(rows), set(compare.FIDELITY))
+    self.assertEqual({k for k, v in rows.items() if v["status"] != "ok"},
+                     {"wire_torque_diff_p95abs", "wire_torque_sign_mismatch_share", *(k for k in compare.FIDELITY if "departure" in k)})
+    self.assertEqual(rows["wire_torque_diff_p95abs"]["status"], "not applicable (the recording has no torque)")
+    self.assertEqual(rows["plan_accel_departure_diff_p95abs"]["status"], "not applicable (the recording has no time after the stop)")
+    self.assertTrue(all(v["frames"] > 0 for v in rows.values() if v["status"] == "ok"))
+    self.assertEqual(verdicts(sc, arrays, arrays, commits=commits), {"PASS"})
+
+    def drop(*prefixes):
+      def change(a):
+        for key in [k for k in a if k.startswith(prefixes)]:
+          del a[key]
+      return change
+
+    def no_overlap(a):  # the recording steers by angle, the replay never does at the same time
+      a["out/wire/angle/enable"][:] = 0.0
+    cases = {
+      "the recording has no plan": (drop("log/longitudinalPlan/"), "log/longitudinalPlan is missing"),
+      "the recorded plan has no target": (drop("log/longitudinalPlan/aTarget"), "log/longitudinalPlan has no aTarget"),
+      "the recording has no radar state": (drop("log/radarState/"), "log/radarState is missing"),
+      "the recorded request is missing": (drop("log/carControl/accel"), "log/carControl has no accel"),
+      "nothing to compare the angle with": (no_overlap, "could not be compared with the recording this build made: wire_angle_diff_p95abs"),
+    }
+    for name, (change, expected) in cases.items():
+      with self.subTest(case=name):
+        bad = copy(arrays)
+        change(bad)
+        result = evaluate(sc, bad, bad, commits=commits, declared=EVERYTHING)
+        self.assertTrue(any(p.startswith("candidate: ") and expected in p for p in result["invalid"]), result["invalid"])
+        self.assertEqual(verdicts(sc, bad, bad, commits=commits), {"INVALID"})
+        # a recording neither build made is not what either replay is held against
+        self.assertFalse(any(expected in p for p in evaluate(sc, bad, bad, commits={"baseline": "f", "candidate": "e"})["invalid"]))
+
+  def test_a_replay_output_without_a_plan_target_cannot_be_judged(self):
+    t, arrays = drive()
+    del arrays["out/longitudinalPlan/aTarget"]
+    self.assertEqual(verdicts(scenario("lane_keep", t), arrays, arrays), {"INVALID"})
+
+  def test_a_long_brake_press_is_a_takeover_even_when_the_system_comes_back(self):
+    t, arrays = stop(brake_from=6.0, decel=4.0, driver=True)
+    late = (arrays["log/carState/vEgo"] < 3.0) & (t > 6.0)
+    arrays["log/carState/brakePressed"][late] = 0.0
+    for prefix in ("log", "out"):
+      arrays[f"{prefix}/wire/accel/enable"][late] = 1.0
+      arrays[f"{prefix}/carControl/longActive"][late] = 1.0
+      rolling = late & (arrays["log/carState/vEgo"] > 0)
+      arrays[f"{prefix}/wire/accel/cmd"][rolling] = -4.0
+      arrays[f"{prefix}/carControl/accel"][rolling] = -4.0
+    sc = scenario("red_light", t)
+    result = evaluate(sc, arrays, arrays)
+    self.assertEqual(result["recorded"]["driver_braked"], 1.0)
+    self.assertEqual(metric(result, "no_brake_onset")["candidate"], 1.0)  # the build had not braked when the driver did
+    self.assertGreater(check(result, "required_decel_at_onset")["candidate"], 3.0)
+    self.assertEqual((result["bounds"], result["verdict"]), ("KNOWN", "PASS"))
+    self.assertEqual(evaluate(sc, arrays, arrays, strict=True)["verdict"], "FAIL")
+    by = {"baseline": "fff0000", "candidate": "abc1234"}
+    recorded = evaluate(scenario("red_light", t, recorded_commit="abc1234"), arrays, arrays, commits=by)
+    self.assertIn("driver_braked", recorded["out_of_bounds"])
+
+  def test_a_request_in_force_for_a_moment_is_not_the_system_resuming(self):
+    t, arrays = stop(brake_from=6.0, decel=4.0)
+    v = arrays["log/carState/vEgo"]
+    tap = (t >= 6.0) & (t < 6.4)                      # a short press, with the system off for it
+    off = (t >= 6.0) & ~((t >= 7.0) & (t < 7.1))      # and in force again for a tenth of a second, no more
+    arrays["log/carState/brakePressed"] = tap.astype(float)
+    for prefix in ("log", "out"):
+      arrays[f"{prefix}/wire/accel/enable"] = (~off).astype(float)
+      arrays[f"{prefix}/carControl/longActive"] = (~off).astype(float)
+    self.assertTrue(v[int(7.05 * HZ)] > 3.0)
+    result = evaluate(scenario("red_light", t), arrays, arrays)
+    self.assertEqual(result["recorded"]["driver_braked"], 1.0)
+    # with the request in force again for good, the same press is a blip
+    for prefix in ("log", "out"):
+      arrays[f"{prefix}/wire/accel/enable"] = (~tap).astype(float)
+      arrays[f"{prefix}/carControl/longActive"] = (~tap).astype(float)
+    self.assertEqual(evaluate(scenario("red_light", t), arrays, arrays)["recorded"]["driver_braked"], 0.0)
+
+  def test_a_few_frames_of_torque_the_other_way_round_are_compared(self):
+    t, base = drive()
+    for prefix in ("log", "out"):
+      base[f"{prefix}/wire/angle/enable"][:] = 0.0
+      base[f"{prefix}/wire/torque/enable"][:] = 1.0
+    for frames in (1, 15):  # fewer than the twenty a comparison used to need
+      with self.subTest(frames=frames):
+        burst = slice(500, 500 + frames)
+        both = copy(base)
+        for prefix in ("log", "out"):
+          both[f"{prefix}/wire/torque/cmd"][burst] = 200.0
+        cand = copy(both)
+        cand["out/wire/torque/cmd"][burst] = -200.0
+        sc = scenario("lane_keep", t)
+        self.assertEqual(verdicts(sc, both, both), {"PASS"})
+        result = evaluate(sc, both, cand)
+        row = metric(result, "wire_torque_sign_mismatch_share")
+        self.assertEqual((row["delta"], row["status"]), (1.0, "moved"))
+        self.assertEqual(evaluate(sc, both, cand, strict=True)["verdict"], "FAIL")
+        self.assertEqual(evaluate(sc, both, cand, declared=EVERYTHING)["verdict"], "PASS")
+        # the same burst as a replay of its own recording
+        commits = {"baseline": "fff0000", "candidate": "abc1234"}
+        own = scenario("lane_keep", t, recorded_commit="abc1234")
+        self.assertEqual(verdicts(own, both, cand, commits=commits), {"INVALID"})
+    # no frame with a sign in both: there is nothing to compare, and it says so
+    quiet = evaluate(scenario("lane_keep", t), base, base)
+    self.assertEqual(metric(quiet, "wire_torque_sign_mismatch_share")["status"], "skipped")
+    _, frames = metrics.paired(Signals(base), Signals(base), scenario("lane_keep", t))
+    self.assertEqual(frames["wire_torque_sign_mismatch_share"], 0)
+    self.assertEqual(frames["wire_torque_diff_p95abs"], len(t))
+
+
+class TestDeclarations(unittest.TestCase):
+  def moved(self):
+    t, base = drive()
+    cand = copy(base)
+    cand["out/wire/angle/cmd"] = base["out/wire/angle/cmd"] + 0.5
+    return t, base, cand
+
+  def test_a_declaration_that_leaves_a_part_out_is_refused(self):
+    t, base, cand = self.moved()
+    bad = [
+      {},                                                                  # used to declare everything
+      {"metric": "*", "reason": "r"},                                      # no scope
+      {"kind": "lane_keep", "reason": "r"},                                # no metric: used to mean every metric
+      {"kind": "lane_keep", "metric": "*"},                                # no reason
+      {"kind": "lane_keep", "scenario": "lane_keep-1", "metric": "*", "reason": "r"},
+      {"kind": "", "metric": "*", "reason": "r"},
+      {"kind": "lane_keep", "metric": " ", "reason": "r"},
+      {"kind": "lane_keep", "metric": "*", "reason": ""},
+      {"kind": None, "metric": "*", "reason": "r"},
+      {"kind": ["lane_keep"], "metric": "*", "reason": "r"},
+      {"kind": "lane_keep", "metric": "*", "reason": "r", "scope": "all"},
+      "lane_keep:*",
+      None,
+    ]
+    for entry in bad:
+      with self.subTest(entry=entry):
+        with self.assertRaises(compare.DeclarationError):
+          compare.check_declarations([entry])
+        for strict in (False, True):
+          with self.assertRaises(compare.DeclarationError):
+            evaluate(scenario("lane_keep", t), base, cand, declared=[entry], strict=strict)
+    for whole in ({}, "x", None, {"kind": "*", "metric": "*", "reason": "r"}):
+      with self.assertRaises(compare.DeclarationError):
+        compare.check_declarations(whole)
+    self.assertEqual(compare.check_declarations([]), [])
+
+  def test_a_scenario_is_not_a_kind(self):
+    t, base, cand = self.moved()
+    named_like_a_kind = {**scenario("lane_keep", t), "id": "crawl"}
+    plain = scenario("lane_keep", t)  # id lane_keep-1
+    like_its_kind = {**scenario("lane_keep", t), "id": "lane_keep"}
+
+    def verdict(sc, **entry):
+      declared = [{**entry, "metric": "wire_angle_diff_*", "reason": "r"}]
+      return {evaluate(sc, base, cand, declared=declared, strict=strict)["verdict"] for strict in (False, True)}
+    self.assertEqual(verdict(named_like_a_kind, kind="crawl"), {"FAIL"})        # a kind pattern never matches an id
+    self.assertEqual(verdict(plain, scenario="lane_keep"), {"FAIL"})            # a scenario pattern never matches a kind
+    self.assertEqual(verdict(plain, kind="lane_keep-1"), {"FAIL"})
+    self.assertEqual(verdict(plain, scenario="LANE_KEEP-1"), {"FAIL"})          # and neither ignores case
+    self.assertEqual(verdict(named_like_a_kind, scenario="crawl"), {"PASS"})
+    self.assertEqual(verdict(plain, kind="lane_keep"), {"PASS"})
+    self.assertEqual(verdict(plain, scenario="lane_keep-*"), {"PASS"})
+    self.assertEqual(verdict(like_its_kind, scenario="lane_keep"), {"PASS"})
+    self.assertEqual(verdict(plain, kind="*"), {"PASS"})                        # everything, when it is written out
+    self.assertEqual(evaluate(plain, base, cand)["verdict"], "FAIL")
+
+  def test_the_command_line_declares_nothing_by_omission(self):
+    def load(*declare, file=None):
+      return run.load_declarations(types.SimpleNamespace(declare=list(declare), declarations=file))
+    self.assertEqual(load("lane_keep:wire_*", "*:*"), [{"kind": "lane_keep", "metric": "wire_*", "reason": "declared on the command line"},
+                                                      {"kind": "*", "metric": "*", "reason": "declared on the command line"}])
+    for item in ("", ":", "lane_keep", "lane_keep:", ":wire_*", " : "):
+      with self.subTest(item=item), self.assertRaisesRegex(SystemExit, "declarations: --declare"):
+        load(item)
+    with tempfile.TemporaryDirectory() as d:
+      path = Path(d) / "declared.json"
+      for text in ("[{}]", "{}", '[{"kind": "*", "metric": "*", "reason": NaN}]', "[", '[{"kind": "crawl"}]'):
+        with self.subTest(text=text):
+          path.write_text(text)
+          with self.assertRaisesRegex(SystemExit, "declarations: "):
+            load(file=str(path))
+      with self.assertRaisesRegex(SystemExit, "cannot be read"):
+        load(file=str(Path(d) / "missing.json"))
+      path.write_text('[{"scenario": "one", "metric": "wire_*", "reason": "meant"}]')
+      self.assertEqual(load("crawl:x", file=str(path))[0], {"scenario": "one", "metric": "wire_*", "reason": "meant"})
+
+
+class TestRecordedMissesAreKept(unittest.TestCase):
+  """A limit the truck missed on the road is reported whatever becomes of the replay of that recording."""
+
+  def results(self, by, strict=False, declared=()):
+    t, arrays = stop(brake_from=6.0, decel=4.0, driver=True)  # the driver had to brake, hard
+    sound = copy(arrays)
+    for name in sorted({k.rsplit("/", 1)[0] for k in arrays if k.startswith("out/")}):  # and the replay is cut short
+      keep = arrays[f"{name}/t"] < 8.0
+      for key in [k for k in arrays if k.rsplit("/", 1)[0] == name]:
+        arrays[key] = arrays[key][keep]
+    sc = scenario("red_light", t, recorded_commit="abc1234")
+    commits = {"baseline": "fff0000", "candidate": "eee1111", by: "abc1234"}
+    return (evaluate(sc, arrays, arrays, commits=commits, strict=strict, declared=declared),
+            evaluate(sc, sound, sound, commits=commits, strict=strict, declared=declared))
+
+  def test_a_recorded_miss_survives_a_replay_that_cannot_be_judged(self):
+    for by in ("baseline", "candidate"):
+      for strict in (False, True):
+        for declared in ((), EVERYTHING):
+          with self.subTest(recorded_by=by, strict=strict, declared=bool(declared)):
+            invalid, sound = self.results(by, strict, declared)
+            self.assertEqual(invalid["verdict"], "INVALID")
+            for result in (invalid, sound):
+              missed = {m["metric"]: m for m in result["recorded_out_of_bounds"]}
+              self.assertEqual(set(missed), {"driver_braked"})
+              self.assertEqual({m["by"] for m in missed.values()}, {by})
+              self.assertEqual(missed["driver_braked"]["value"], 1.0)
+              recorded = {c["metric"]: c for c in result["checks"] if c["on"] == "recording"}
+              self.assertEqual(recorded["driver_braked"]["baseline_status" if by == "baseline" else "status"], "fail")
+            # the same finding with and without a sound replay
+            self.assertEqual(invalid["recorded_out_of_bounds"], sound["recorded_out_of_bounds"])
+
+  def test_a_recording_neither_build_made_binds_neither(self):
+    t, arrays = stop(brake_from=6.0, decel=4.0, driver=True)
+    result = evaluate(scenario("red_light", t, recorded_commit="abc1234"), arrays, arrays, commits={"baseline": "fff0000", "candidate": "eee1111"})
+    self.assertEqual(result["recorded_out_of_bounds"], [])
+
+  def test_the_report_shows_it_beside_the_reason_the_replay_was_not_judged(self):
+    for by in ("baseline", "candidate"):
+      with self.subTest(recorded_by=by), tempfile.TemporaryDirectory() as d:
+        invalid, sound = self.results(by)
+        results = [{**invalid, "id": "cut-short"}, {**sound, "id": "sound"}]
+        builds = {role: {"label": role, "commit": "1", "dirty": False} for role in ("baseline", "candidate")}
+        counts = {"pass": sum(r["verdict"] == "PASS" for r in results), "fail": sum(r["verdict"] == "FAIL" for r in results), "invalid": 1, "not_run": 0,
+                  "known_out_of_bounds": 0, "recorded_out_of_bounds": sum(bool(r["recorded_out_of_bounds"]) for r in results)}
+        json_path, md_path = report.write({"verdict": "INVALID", "builds": builds, "manifest": {"name": "p", "digest": "0"}, "results": results,
+                                           "counts": counts}, Path(d))
+        text = md_path.read_text()
+        line = next(row for row in text.splitlines() if row.startswith("| cut-short |"))
+        self.assertIn("| INVALID |", line)
+        self.assertIn("cannot be judged: ", line)
+        self.assertIn(f"out of bounds in the recording: driver_braked 1 (made by the {by})", line)
+        self.assertIn("- Recordings out of bounds for the build that made them: 2 ", text)
+        detail = text[text.index("### cut-short"):text.index("### sound")]
+        self.assertIn("| driver_braked | recording | max 0 |", detail)
+        self.assertIn("Cannot be judged:", detail)
+        self.assertIn("### sound (red_light)", text)  # in detail even where the verdict is a pass
+        saved = {r["id"]: r for r in json.loads(json_path.read_text())["results"]}
+        self.assertEqual([(m["metric"], m["by"]) for m in saved["cut-short"]["recorded_out_of_bounds"]], [("driver_braked", by)])
+
+
 class TestReport(unittest.TestCase):
   def test_markdown_and_json(self):
     t, base = stop(decel=2.4)
@@ -870,7 +1397,7 @@ class RunnerCase(unittest.TestCase):
     (root / "segment.bin").write_bytes(b"recording")
     self.root = root
     self.runs = root / "runs.txt"
-    for patcher in (mock.patch.object(run, "WORKER", root / "fake" / "worker.py"), mock.patch.dict(run._segment_ids, clear=True),
+    for patcher in (mock.patch.object(run, "WORKER", root / "fake" / "worker.py"),
                     mock.patch.dict(os.environ, {"GATE_FAKE_RUNS": str(self.runs), "GATE_FAKE": ":"})):
       patcher.start()
       self.addCleanup(patcher.stop)
@@ -889,7 +1416,6 @@ class RunnerCase(unittest.TestCase):
 
   def gate(self, candidate, *extra, ids=("one", "two"), fake=":"):
     out = self.root / "out"
-    run._segment_ids.clear()
     with contextlib.redirect_stdout(io.StringIO()), mock.patch.dict(os.environ, {"GATE_FAKE": fake}):
       code = run.main(["--manifest", self.manifest(*ids), "--baseline", f"{self.root / 'same'}=old", "--candidate", f"{self.root / candidate}=new",
                        "--out", str(out), "--jobs", "2", *extra])
@@ -1016,12 +1542,106 @@ class TestFreshResults(RunnerCase):
         self.assertFalse(self.work("candidate").joinpath("signals.npz").exists())
         self.assertEqual(json.loads(self.work("candidate").joinpath("meta.json").read_text())["status"], "error")
 
-  def test_a_timeout_ends_the_worker_and_everything_it_started(self):
-    code, data = self.gate("same2", "--timeout", "2", ids=("one",), fake="hang:same2")
+  def fake_process(self, wait, output=b""):
+    """A worker process as the runner sees it, with what its waits do scripted: no clock is involved."""
+    proc = mock.Mock(pid=4242, stdout=io.BytesIO(output))
+    proc.wait.side_effect = wait
+    return proc
+
+  def run_one(self, proc, timeout=7.5):
+    build = {"role": "candidate", "label": "new", "tree": str(self.root / "same2"), "python": sys.executable, "identity": None}
+    sc = {"id": "one", "kind": "lane_keep", "segments": [str(self.root / "segment.bin")], "window": [0, 5]}
+    self.state = run.Recordings()
+    with mock.patch.object(run.subprocess, "Popen", return_value=proc) as popen, mock.patch.object(run.os, "killpg") as killpg:
+      meta = run.run_worker(build, sc, self.root / "out" / "work", False, timeout, self.state)
+    return meta, popen, killpg
+
+  def test_a_timeout_ends_the_whole_process_group(self):
+    expired = subprocess.TimeoutExpired("worker", 7.5)
+    proc = self.fake_process([expired, -signal.SIGKILL], output=b"started for XXXXXXXXXXX000001\n")
+    meta, popen, killpg = self.run_one(proc)
+    self.assertEqual(meta, {"status": "error", "error": "worker timed out after 7.5 s", "seconds": None})
+    self.assertEqual(proc.wait.call_args_list, [mock.call(timeout=7.5), mock.call()])
+    killpg.assert_called_once_with(4242, signal.SIGKILL)          # the group, not the one process
+    self.assertTrue(popen.call_args.kwargs["start_new_session"])  # which is the worker's own
+    self.assertEqual(self.state.running, set())
+    work = self.work("candidate")
+    self.assertEqual(json.loads((work / "meta.json").read_text())["status"], "error")
+    self.assertEqual((work / "worker.log").read_text(), "started for [VIN]\n")
+    self.assertFalse((work / "job.json").exists())
+    self.assertFalse((work / "signals.npz").exists())
+
+  def test_the_group_is_ended_after_a_clean_exit_too(self):
+    # whatever a finished worker left running is not left running
+    for code, error in ((0, "worker wrote no result for this run, see worker.log"), (3, "worker exited with status 3")):
+      with self.subTest(code=code):
+        meta, _, killpg = self.run_one(self.fake_process([code, code]))
+        killpg.assert_called_once_with(4242, signal.SIGKILL)
+        self.assertEqual((meta["status"], meta["error"]), ("error", error))
+
+  def test_an_interrupted_run_leaves_no_replay_running_and_no_raw_output(self):
+    real = run.run_worker
+    seen = {}
+
+    def interrupted(build, sc, work, reuse, timeout_s, state):
+      if build["role"] == "baseline":  # this replay prints an identification number and then hangs
+        return real(build, sc, work, reuse, timeout_s, state)
+      for _ in range(600):             # the run is interrupted while that replay is going
+        with state.lock:
+          seen["procs"] = list(state.running)
+        if seen["procs"] and (work / "baseline" / "one" / "worker.log").exists() and (work / "baseline" / "one" / "worker.log").read_text():
+          break
+        time.sleep(0.05)
+      seen["state"] = state
+      raise KeyboardInterrupt
+    with (mock.patch.object(run, "run_worker", side_effect=interrupted), mock.patch.dict(os.environ, {"GATE_FAKE": "vin-hang:same"}),
+          contextlib.redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt)):
+      run.main(["--manifest", self.manifest("one"), "--baseline", str(self.root / "same"), "--candidate", str(self.root / "same2"),
+                "--out", str(self.root / "out"), "--jobs", "2", "--timeout", "600"])
+    self.assertEqual(len(seen["procs"]), 1)
+    self.assertEqual(seen["procs"][0].wait(30), -signal.SIGKILL)  # the hanging replay was ended, not left behind
+    for path in (self.root / "out").rglob("*"):
+      if path.is_file():
+        self.assertNotIn(b"XXXXXXXXXXX000001", path.read_bytes(), path)
+    self.assertEqual((self.work("baseline") / "worker.log").read_text().strip(), "fingerprinted [VIN] on bus 0")
+    # and nothing is started once the run has been stopped
+    state = seen["state"]
+    self.assertTrue(state.stopped)
+    with mock.patch.object(run.subprocess, "Popen") as popen:
+      build = {"role": "candidate", "label": "new", "tree": str(self.root / "same2"), "python": sys.executable, "identity": None}
+      sc = {"id": "two", "kind": "lane_keep", "segments": [str(self.root / "segment.bin")], "window": [0, 5]}
+      meta = run.run_worker(build, sc, self.root / "out" / "work", False, 600, state)
+    popen.assert_not_called()
+    self.assertEqual((meta["status"], meta["error"]), ("error", "the run was stopped before this replay started"))
+
+  def test_output_is_redacted_before_it_reaches_the_disk(self):
+    # the log is read while the "worker" is still writing: at no time does it hold a raw line
+    read_end, write_end = os.pipe()
+    log = self.root / "worker.log"
+    with os.fdopen(read_end, "rb") as source:
+      sink = os.fdopen(write_end, "wb", buffering=0)
+      copier = threading.Thread(target=run.copy_redacted, args=(source, log))
+      copier.start()
+      for number in ("XXXXXXXXXXX000001", "XXXXXXXXXXX000002"):
+        sink.write(f"card: VIN {number} seen\n".encode())
+        for _ in range(400):
+          if log.exists() and log.read_text().count("\n") >= int(number[-1]):
+            break
+          time.sleep(0.01)
+        self.assertNotIn("XXXXXXXXXXX", log.read_text())
+        self.assertTrue(log.read_text().endswith("card: VIN [VIN] seen\n"))
+      sink.write(b"cut off mid-line XXXXXXXXXXX000003")  # the worker dies here
+      sink.close()
+      copier.join(10)
+      self.assertFalse(copier.is_alive())
+    self.assertEqual(log.read_text().splitlines()[-1], "cut off mid-line [VIN]")
+
+  def test_a_timeout_ends_a_real_worker_and_everything_it_started(self):
+    code, data = self.gate("same2", "--timeout", "4", ids=("one",), fake="hang:same2")
     self.assertEqual((code, data["verdict"]), (2, "NOT RUN"))
-    self.assertIn("candidate: worker timed out after 2 s", data["results"][0]["error"])
+    self.assertIn("candidate: worker timed out after 4 s", data["results"][0]["error"])
     child = int(Path(str(self.runs) + ".child").read_text())
-    for _ in range(100):
+    for _ in range(200):
       try:
         os.kill(child, 0)
       except ProcessLookupError:
@@ -1029,6 +1649,32 @@ class TestFreshResults(RunnerCase):
       time.sleep(0.05)
     else:
       self.fail("a process the worker started outlived the timeout")
+
+  def test_signals_are_compared_from_the_bytes_that_were_checked(self):
+    # between a replay's digest check and the comparison, another file takes the place of its signals
+    real = run.run_worker
+
+    def substitute(build, sc, work, *args):
+      meta = real(build, sc, work, *args)
+      path = work / build["role"] / sc["id"] / "signals.npz"
+      with np.load(path) as arrays:
+        other = {k: v + (5.0 if k == "out/wire/angle/cmd" and build["role"] == "candidate" else 0.0) for k, v in arrays.items()}
+      np.savez_compressed(path, **other)
+      return meta
+    with mock.patch.object(run, "run_worker", side_effect=substitute):
+      code, data = self.gate("same2", ids=("one",))
+    self.assertEqual((code, data["verdict"], data["results"][0]["moved"]), (0, "PASS", []))
+    meta = json.loads((self.work("candidate") / "meta.json").read_text())
+    self.assertIsNone(run.read_signals(self.work("candidate") / "signals.npz", meta["signals_sha256"]))
+    # and a later run does not reuse what is on the disk now
+    self.assertIsNone(run.reusable(self.work("candidate"), meta.get("key") or "k"))
+
+  def test_a_signals_file_that_does_not_load_is_not_run(self):
+    real = run.read_signals
+    with mock.patch.object(run, "read_signals", side_effect=lambda path, expected: real(path, expected) and b"not an archive"):
+      code, data = self.gate("same2", ids=("one",))
+    self.assertEqual((code, data["verdict"]), (2, "NOT RUN"))
+    self.assertIn("the replay output could not be read", data["results"][0]["error"])
 
   def test_identification_numbers_do_not_reach_the_log_or_the_report(self):
     code, data = self.gate("same2", ids=("one",), fake="vin:same2")
@@ -1077,9 +1723,28 @@ class TestReuse(RunnerCase):
     (self.root / "segment.bin").write_bytes(b"another recording, same path")
     self.assertEqual(self.reused(), (0, 0, 4))
     self.assertEqual(self.reused(), (0, 4, 0))
-    self.assertIsNone(run.segment_identity("https://example.org/rlog.zst"))  # what a URL serves is not known here
-    self.assertIsNone(run.segment_identity(str(self.root / "missing.bin")))
-    self.assertIsNone(run.reuse_key({"identity": "abc"}, {"segments": ["https://example.org/rlog.zst"]}))
+    recordings = run.Recordings()
+    self.assertIsNone(recordings.identity("https://example.org/rlog.zst"))  # what a URL serves is not known here
+    self.assertIsNone(recordings.identity(str(self.root / "missing.bin")))
+    self.assertIsNone(run.reuse_key({"identity": "abc"}, {"segments": ["https://example.org/rlog.zst"]}, recordings))
+    self.assertIsNotNone(run.reuse_key({"identity": "abc"}, {"segments": [str(self.root / "segment.bin")]}, recordings))
+    self.assertIsNone(run.reuse_key({"identity": None}, {"segments": [str(self.root / "segment.bin")]}, recordings))
+
+  def test_a_recording_is_read_again_by_every_run_in_one_interpreter(self):
+    # nothing clears anything between these runs: the gate is called twice, as a program that imports it would
+    segment = self.root / "segment.bin"
+    first, second = run.Recordings(), run.Recordings()
+    before = first.identity(str(segment))
+    segment.write_bytes(b"another recording, same path and same length"[:9])
+    self.assertEqual(len(segment.read_bytes()), 9)
+    self.assertEqual(first.identity(str(segment)), before)       # one run sees one recording throughout
+    self.assertNotEqual(second.identity(str(segment)), before)   # the next run reads it again
+    segment.write_bytes(b"recording")
+    self.assertEqual(self.reused(), (0, 0, 4))
+    self.assertEqual(self.reused(), (0, 4, 0))
+    segment.write_bytes(b"gnidrocer")
+    self.assertEqual(self.reused(), (0, 0, 4))
+    self.assertFalse(hasattr(run, "_segment_ids"))
 
   def test_signals_that_are_not_the_ones_written_are_not_reused(self):
     self.assertEqual(self.reused(), (0, 0, 4))
@@ -1287,6 +1952,9 @@ class TestPublicSegment(unittest.TestCase):
         self.assertEqual(set(meta["car_params_given"]), {"radard", "plannerd", "controlsd", "paramsd"})
         self.assertTrue(all(given == meta["car_params"] for given in meta["car_params_given"].values()))
         self.assertEqual(set(meta["car_params"]), {"CarParams", "CarParamsSP"})
+        # the engine's own step ran for each of them, and its CarParams was kept out of their params
+        self.assertEqual(set(meta["car_params_withheld"]), set(meta["car_params_given"]))
+        self.assertTrue(all(keys == ["CarParams", "CarParamsSP"] for keys in meta["car_params_withheld"].values()))
         with np.load(self.work / role / "public-rivian" / "signals.npz", allow_pickle=False) as signals:
           for prefix in ("log", "out"):
             frames = signals[f"{prefix}/wire/torque/ok"]
@@ -1418,13 +2086,64 @@ class TestWireDecoder(unittest.TestCase):
     self.assertEqual((wire.names, wire.columns()), ([], {}))
 
 
+class EngineParams:
+  """The Params the replay engine's own code makes: it writes into the params of the process being started."""
+  directory: Path
+
+  def put(self, key, value, block=False):
+    (self.directory / key).write_bytes(value)
+
+  def put_bool(self, key, value, block=False):
+    self.put(key, b"1" if value else b"0")
+
+  def get(self, key):
+    path = self.directory / key
+    return path.read_bytes() if path.exists() else None
+
+
 def new_replay(directory, car_params=None):
   replay = object.__new__(worker.Replay)
-  replay.Params = lambda: FakeParams(directory)
+  engine = type("Params", (EngineParams,), {"directory": Path(directory)})
+  replay.pr = types.SimpleNamespace(Params=engine)  # ty: ignore[invalid-assignment]
+  replay.Params = lambda: FakeParams(directory)  # ty: ignore[invalid-assignment]
   replay.car_params = dict(car_params or {})
   replay.given = {}
+  replay.withheld = {}
   replay.replayed_fingerprint = None
   return replay
+
+
+def start_process(replay, root, name, callback, running=None):
+  """Start one process the way the engine does: its own params, the process itself, then its init step."""
+  directory = Path(root) / name
+  directory.mkdir()
+  if hasattr(replay.pr, "Params"):
+    replay.pr.Params.directory = directory
+  replay.Params = lambda: FakeParams(directory)
+  process = running(directory) if running else None
+  replay.car_params_init(name, callback)(None, None, None, None)
+  return process
+
+
+class WaitingReader(threading.Thread):
+  """A process that is already running and takes the first CarParams it finds, as the real ones do."""
+
+  def __init__(self, directory):
+    super().__init__(daemon=True)
+    self.directory, self.got, self.stop = Path(directory), None, threading.Event()
+    self.start()
+
+  def run(self):
+    while self.got is None and not self.stop.is_set():
+      try:
+        self.got = (self.directory / "CarParams").read_bytes() or None
+      except OSError:
+        pass
+
+  def result(self):
+    self.join(5)
+    self.stop.set()
+    return self.got
 
 
 class TestCarParams(unittest.TestCase):
@@ -1458,37 +2177,84 @@ class TestCarParams(unittest.TestCase):
     replay.card_init(mock.Mock())(None, None, None, None)
     self.assertEqual(replay.car_params, {"CarParams": b"cp"})
 
-  def test_the_other_processes_get_cards_copy_and_never_the_engines(self):
+  def engine_step(self, replay, log):
+    """The engine's own step for a process, written the way the engine writes it: Params of its module."""
+    def get_car_params_callback(rc, pm, msgs, fingerprint):
+      params = replay.pr.Params()
+      params.put("CarParams", b"cp of the engine", block=True)
+      params.put("CarParamsSP", b"sp of the engine", block=True)
+      params.put_bool("Unrelated", True)
+      log.append("ran")
+    return get_car_params_callback
+
+  def test_a_waiting_process_never_sees_the_engines_copy_whatever_the_step_is_called(self):
+    card = {"CarParams": b"cp of card", "CarParamsSP": b"sp of card"}
+    expected = {"CarParams": worker.digest(b"cp of card"), "CarParamsSP": worker.digest(b"sp of card")}
+    replay = new_replay(self.dir, card)
+    log = []
+    plain = self.engine_step(replay, log)
+
+    def renamed_wrapper(*args):  # the same step under another name, as a build that wraps it would have it
+      return plain(*args)
+    partial = __import__("functools").partial(plain)  # and one that has no name at all
+    for name, callback in (("controlsd", plain), ("plannerd", renamed_wrapper), ("radard", partial)):
+      with self.subTest(process=name):
+        directory = self.dir / name
+        reader = start_process(replay, self.dir, name, callback, running=WaitingReader)  # running before its init step
+        self.assertEqual(reader.result(), b"cp of card")
+        self.assertEqual((directory / "CarParamsSP").read_bytes(), b"sp of card")
+        self.assertEqual((directory / "Unrelated").read_bytes(), b"1")  # the rest of the step is left alone
+        self.assertEqual(replay.given[name], expected)
+        self.assertEqual(replay.withheld[name], ["CarParams", "CarParamsSP"])
+    self.assertEqual(log, ["ran"] * 3)
+    self.assertTrue(isinstance(replay.pr.Params(), EngineParams))  # the engine has its own Params back
+
+  def test_card_params_go_in_whole_and_carparams_last(self):
     replay = new_replay(self.dir, {"CarParams": b"cp of card", "CarParamsSP": b"sp of card"})
     written = []
     real = worker.write_atomic
-
-    def engine_copy(rc, pm, msgs, fingerprint):
-      (self.dir / "CarParams").write_bytes(b"cp of the engine")
-    engine_copy.__name__ = worker.ENGINE_CAR_PARAMS_CALLBACK
-    other = mock.Mock(__name__="another_callback")
     with mock.patch.object(worker, "write_atomic", side_effect=lambda path, data: (written.append(Path(path).name), real(path, data))):
-      replay.car_params_init("controlsd", engine_copy)(None, None, None, None)
-      replay.car_params_init("plannerd", other)(None, None, None, None)
-      replay.car_params_init("radard", None)(None, None, None, None)
-    self.assertEqual((self.dir / "CarParams").read_bytes(), b"cp of card")
-    self.assertEqual((self.dir / "CarParamsSP").read_bytes(), b"sp of card")
-    self.assertEqual(written[:2], ["CarParamsSP", "CarParams"])  # CarParams last: the processes wait for that one
-    other.assert_called_once()
-    expected = {"CarParams": worker.digest(b"cp of card"), "CarParamsSP": worker.digest(b"sp of card")}
-    self.assertEqual(replay.given, {"controlsd": expected, "plannerd": expected, "radard": expected})
+      start_process(replay, self.dir, "radard", None)
+    self.assertEqual(written, ["CarParamsSP", "CarParams"])  # the processes wait for CarParams first
 
-  def test_the_engine_names_its_callback_as_expected(self):
+  def test_a_copy_that_got_past_is_an_error_not_a_race(self):
+    card = {"CarParams": b"cp of card", "CarParamsSP": b"sp of card"}
+
+    def around_the_engine(rc, pm, msgs, fingerprint):  # a step that writes the file itself, past any Params
+      (self.dir / "plannerd" / "CarParams").write_bytes(b"cp of the engine")
+    replay = new_replay(self.dir, card)
+    with self.assertRaisesRegex(RuntimeError, "plannerd had a CarParams before the replayed card's was given to it"):
+      start_process(replay, self.dir, "plannerd", around_the_engine)
+    self.assertNotIn("plannerd", replay.given)
+
+    # an engine whose module has no Params to withhold from cannot be replayed safely
+    replay = new_replay(self.dir, card)
+    del replay.pr.Params
+    with self.assertRaisesRegex(RuntimeError, "no Params of its own to withhold CarParams from"):
+      start_process(replay, self.dir, "controlsd", mock.Mock())
+    self.assertFalse((self.dir / "controlsd" / "CarParams").exists())
+
+    # and what is in the params afterwards has to be card's, read back
+    replay = new_replay(self.dir, card)
+    with mock.patch.object(worker, "write_atomic"), self.assertRaisesRegex(RuntimeError, "radard did not get the CarParams of the replayed card"):
+      start_process(replay, self.dir, "radard", None)
+    self.assertNotIn("radard", replay.given)
+
+  def test_the_engine_reaches_params_through_its_module(self):
     try:
       from openpilot.selfdrive.test.process_replay import process_replay
     except Exception as e:
       self.skipTest(f"the replay engine does not import here: {e}")
-    self.assertTrue(callable(getattr(process_replay, worker.ENGINE_CAR_PARAMS_CALLBACK, None)))
+    with worker.withheld(process_replay, worker.CAR_PARAMS_KEYS) as refused:
+      self.assertEqual(process_replay.Params.__name__, "Withholding")
+    self.assertEqual((refused, process_replay.Params.__name__), ([], "Params"))
 
   def test_no_process_starts_without_cards_copy(self):
     replay = new_replay(self.dir)
+    engine = mock.Mock()
     with self.assertRaisesRegex(RuntimeError, "controlsd would start without the CarParams of the replayed card"):
-      replay.car_params_init("controlsd", None)(None, None, None, None)
+      replay.car_params_init("controlsd", engine)(None, None, None, None)
+    engine.assert_not_called()
     self.assertFalse((self.dir / "CarParams").exists())
     with self.assertRaisesRegex(RuntimeError, "card has to be the first process of its stage"):
       replay.run(["radard", "card"], {}, None)

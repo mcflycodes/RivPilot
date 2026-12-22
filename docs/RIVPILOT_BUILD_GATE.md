@@ -30,8 +30,8 @@ tools/rivpilot/gate/run.py \
 | `--work` | Directory for replay outputs. Default `OUT/work`. |
 | `--jobs` | Replays run at once. Each one starts about five processes. |
 | `--only GLOB` | Only scenarios whose id or kind matches. Repeatable. |
-| `--declare KIND:METRIC` | A change this build means to make. Globs allowed. Repeatable. |
-| `--declarations FILE` | JSON list of `{"kind" or "scenario", "metric", "reason"}`. |
+| `--declare KIND:METRIC` | A change this build means to make. Both parts are required. Globs allowed. Repeatable. |
+| `--declarations FILE` | JSON list of `{"kind" or "scenario", "metric", "reason"}`, every part given. |
 | `--strict` | Also fail on limits the baseline misses as well. |
 | `--reuse` | Reuse replay outputs when build, scenario, recording and worker are known to be unchanged. |
 | `--timeout` | Seconds one replay may take before it is ended. |
@@ -45,8 +45,12 @@ Every replay is a new worker process, and its result counts only when all of thi
 with status 0, the result it wrote names the one-time value the runner gave this replay, it says the replay
 succeeded, and the signals file has the digest the result names. Outputs of an earlier run are removed before
 a replay starts. A worker that is killed, times out or fails leaves no signals behind and an error in place
-of a result, so nothing of an earlier run can be compared or reused later. A worker that times out is ended
-together with every process it started.
+of a result, so nothing of an earlier run can be compared or reused later. A worker is ended together with
+every process it started, when it times out and when it finishes. When the run itself is interrupted, every
+replay still going is ended and none is started afterwards.
+
+The signals of a replay are read from the disk once. The bytes whose digest was checked are the bytes that are
+compared: the file is not opened again in between, so nothing can take its place.
 
 ### Reuse
 
@@ -55,7 +59,8 @@ signals file still has the digest recorded with it. The key covers:
 
 - the build: its commit, every change to tracked files, the content of every file git does not track and
   does not ignore, and the same for each submodule, at any depth;
-- the scenario as the manifest gives it, and the content of each recording it names;
+- the scenario as the manifest gives it, and the content of each recording it names, read again by every run
+  of the gate (nothing is kept from one run to the next, also not within one interpreter);
 - the gate's own worker files.
 
 When any of these is unknown the replay is never reused and its output gets no key: a tree that is not the
@@ -105,12 +110,18 @@ The scenario pack is not part of this repository. A manifest is a JSON file next
 | `stop_gap_m`, `distance_at_takeover_m` | Gap to the vehicle ahead at rest, and the distance left to the stop line when the driver took over (for stops the recording does not finish). |
 | `tolerances`, `bounds` | Overrides for this scenario. |
 
+At the top level, `tolerances`, `bounds` and `recorded_bounds` (limits on the recording, per kind) replace the
+built-in values.
+
 Kinds: `red_light`, `stop_sign`, `stopped_lead`, `sharp_turn`, `crawl`, `lane_keep`, `green_light`,
 `control`. A `control` scenario is a window where nothing is expected to change; its tolerances are a
 quarter of the usual ones.
 
 Every number in a manifest has to be a finite number: a window, a tolerance or a limit that is not one is
-refused when the manifest is read. A limit is `{"max": x}`, `{"min": x}` or both.
+refused when the manifest is read. A limit is `{"max": x}`, `{"min": x}` or both, with the min not above the
+max. The same checks apply to `bounds` and `recorded_bounds`, at every level. Manifests, parameter files,
+declaration files and replay results are read as JSON proper: `NaN` and `Infinity` are errors. The report is
+written the same way, with a value that is not a number as `null`.
 
 ## What is replayed
 
@@ -134,10 +145,14 @@ names one. The two builds have to agree on brand, platform and wire signals. Oth
 run.
 
 **CarParams.** Each replayed process starts with the `CarParams` and `CarParamsSP` the replayed car port
-published, and with no other copy. The gate waits until the car port has written both, gives exactly those
-bytes to every other process, and checks afterwards that every process got the same. The car port is the
-first process of its stage, and a stage without it needs one that ran earlier. A series comes from one stage
-only.
+published, and with no other copy. The gate waits until the car port has written both. The replay engine has
+a step of its own that writes a `CarParams` for each process, which is already running and takes the first
+one it finds. That step runs, whatever it is called and however a build wraps it, with a `Params` that takes
+no `CarParams` from it. Then the car port's bytes go in, each file in one step. This is checked and not
+assumed: the files must not exist before, they are read back afterwards, and every process of every stage
+has to be accounted for. A copy that got in another way, or an engine this cannot be done with, is an error
+and the scenario is not run. The car port is the first process of its stage, and a stage without it needs
+one that ran earlier. A series comes from one stage only.
 
 Recorded and taken as input: camera model outputs, pose and calibration, vehicle state (`carState`),
 engagement state, driver monitoring, and the device parameters of the drive.
@@ -169,16 +184,23 @@ Per build, over the window:
 | `angle_cmd_rate_peak`, `angle_cmd_reversals` | Angle request rate, averaged over 0.2 s, and how often it swings from one direction to the other. |
 | `angle_start_step_max` | Largest gap between the first angle request of a stint and the wheel. |
 | `torque_cmd_peak` | Largest torque request. |
+
+A channel a build never uses in the window has no request to measure, so its metrics have no value. No value
+is not zero: it is never taken as meeting a limit.
+
+| Metric | Meaning |
+|---|---|
 | `lat_active_lost_longest_s` | Longest time the recording was steering, the vehicle moving, and the build was not. |
 | `curvature_abs_peak` | Largest desired curvature. |
 | `accel_request_min`, `plan_accel_min` | Strongest braking the controller asked for and the planner planned, up to the driver's takeover. |
 | `wire_accel_min` | Strongest braking delivered on the wire. |
-| `long_active_lost_longest_s` | Longest time the recording had an acceleration request in force and the build had none. |
+| `long_active_lost_longest_s` | Longest time the recording had an acceleration request in force and the build had none, over the whole window. |
 | `brake_onset_s`, `no_brake_onset` | When the braking that leads to the stop begins. |
 | `brake_missing` | 1 when the recording braked for the stop and the build never did. |
 | `required_decel_at_onset`, `required_decel_peak` | The constant deceleration needed to stop in the room left: the worst value before the build begins to brake, and the worst over the approach. |
 | `onset_ttc_s` | Lowest time to collision before the build begins to brake. |
-| `lead_gap_min_m`, `lead_contact` | Smallest room left to the vehicle ahead over the approach, down to rest, beyond the smallest gap allowed (`min_stop_gap_m`), and 1 when none is left. |
+| `lead_gap_min_m`, `lead_contact` | Smallest gap to the vehicle ahead while the build is still rolling, and 1 when it reaches zero. |
+| `lead_clearance_min_m` | The same gap less the gap that has to stay free (`min_stop_gap_m`). Below zero, the build is inside it. |
 | `lead_select_s`, `lead_select_range_m`, `lead_present_share`, `lead_missing_after_select_s` | When and how far away the radar first reports a vehicle ahead, and how well it keeps it. |
 | `angle_offset_deg_end`, `angle_offset_average_deg_end`, `steer_ratio_end`, `stiffness_factor_end` | The parameter learner's result at the end of the window. |
 
@@ -191,7 +213,15 @@ acceleration request), `curvature_diff_*`, `accel_request_diff_*`, `plan_accel_d
 has a request in force and the other has not), `lat_active_mismatch_share`, `long_active_mismatch_share`,
 `lead_mismatch_share`, `lead_range_diff_p95abs`, `angle_offset_diff_end`.
 
-A metric either build has is compared. One that exists for one build only counts as moved.
+A metric either build has is compared. One that exists for one build only counts as moved. A comparison rests
+on however many frames there are: a burst of a few frames is compared like a long stretch, and only a
+comparison with no frame at all has no value.
+
+**After the stop.** The stop metrics end at the recorded rest or the driver's takeover, and so do the
+longitudinal comparisons above. What the builds do in the rest of the window (standing, and moving off again)
+is compared separately under names with `departure` in them: `accel_request_departure_diff_*`,
+`wire_accel_departure_diff_*`, `plan_accel_departure_diff_*`, `accel_channel_departure_mismatch_share` and
+`long_active_departure_mismatch_share`, with the same tolerances.
 
 ### What counts as delivered
 
@@ -211,9 +241,10 @@ controller's messages:
   are one braking. The onset is the start of the braking that holds into the stop. A short braking the build
   lets go of long before the stop is not the onset, and the time after it is judged like any other time
   without braking.
-- **Takeover** is the first brake press by the driver after which the recorded system never had a request in
-  force again before the vehicle came to rest. A press the system resumed after is not a takeover, and the
-  approach is judged through to the stop.
+- **Takeover** is the driver braking for the stop. A press is a takeover unless it is a blip: at most one
+  second long, with the recorded system's request in force again afterwards for at least half a second before
+  the vehicle comes to rest. After a blip the approach is judged through to the stop. A longer press is the
+  driver's braking even when the system comes back for the last metres.
 
 From the recording itself (what the vehicle did, driver included): lane position from the model's lane lines
 where they are confident and the road is straight, steering wheel rate and reversals, whether the driver
@@ -231,8 +262,9 @@ own delivered request, read from the recorded frames, and exists only while that
 force. A build that has no request in force delivers zero there.
 
 The required deceleration is not judged below 3 m/s: the formula has no meaning at walking pace. The gap to
-the vehicle ahead is followed all the way to rest, so a build that rolls into it below that speed is caught
-by `lead_contact`.
+the vehicle ahead is followed for as long as the build is still rolling, through the time the recorded truck
+stands, until it moves off again. A build that lets go of the brake at walking pace is still rolling when the
+recorded truck is at rest, and is held to `lead_clearance_min_m` and `lead_contact` there.
 
 The evaluation stops when the driver takes over. If the build had not begun to brake by then, the value at
 takeover is the result.
@@ -260,8 +292,19 @@ or setting clears this, and it is the same with and without `--strict`:
   limits. A replay that is further from its own recording than two builds may be from each other measures
   the replay and not the build.
 
-A limit marked optional applies only when its metric exists: contact with a vehicle ahead at a light or a
-sign, where there may be none. It is shown as not applicable.
+Whether a limit applies is stated, never inferred from a missing value:
+
+- A limit marked optional applies only when its metric exists: contact with a vehicle ahead at a light or a
+  sign, where there may be none.
+- A limit on the angle request applies when the recording or either build used the angle channel in the
+  window. On a truck steered through the torque overlay only, it is shown as not applicable with that reason.
+  When the recording steered by angle and the candidate has no angle request, it is not judged.
+- A limit on the recording binds the build that made it, baseline or candidate. One that cannot be worked out
+  (no recorded wheel rate, no confident lane lines) makes the scenario `INVALID` for either.
+- Each comparison of a replay with its own recording names what the recording has to hold for it to apply (a
+  channel that was in force, time after the stop). It is then `ok`, `off`, `not applicable` with the reason,
+  or `not judged`. Not judged, and a recording that lacks the series to compare with, make the scenario
+  `INVALID`.
 
 **Changed.** A metric moved from the baseline by more than its tolerance. The built-in tolerances are in
 `tools/rivpilot/gate/compare.py`. A move in either direction counts: an improvement nobody intended is still
@@ -274,7 +317,7 @@ moved.
 |---|---|
 | every kind | neither steering channel off for more than 0.1 s while wanted, inside the angle limit; not steering, or no acceleration request in force, for at most 0.1 s where the recording had it |
 | `red_light`, `stop_sign` | braking begins while 2.5 m/s² still stops the vehicle; never more than 3 m/s² needed; the build brakes where the recording did; no contact with a vehicle ahead, when there is one |
-| `stopped_lead` | braking begins with at least 4 s to collision; never more than 3 m/s² needed to keep a 3 m gap; the build brakes where the recording did; the gap never falls below the smallest allowed |
+| `stopped_lead` | braking begins with at least 4 s to collision; never more than 3 m/s² needed to keep a 3 m gap; the build brakes where the recording did; no contact; the 3 m gap stays free down to rest |
 | `sharp_turn` | neither channel off for more than 0.2 s |
 | `crawl` | angle request rate at most 180 deg/s, at most 3 reversals |
 | `green_light` | no braking beyond 1 m/s², requested or delivered |
@@ -299,7 +342,12 @@ A build that means to change behaviour says so, and the gate then lists the chan
 --declare sharp_turn:assist_off_*  --declare '*:lead_range_diff_p95abs'
 ```
 
-or a file given with `--declarations`:
+A declaration names its scenarios and its metrics in so many words. `--declare` needs both parts, and an
+entry in a file needs `kind` or `scenario` (one of them), `metric` and `reason`. A `kind` pattern is matched
+against the kind only and a `scenario` pattern against the id only. Nothing is declared by leaving a part out:
+such an entry is refused. To declare everything, write `*`.
+
+A file given with `--declarations`:
 
 ```json
 [{"kind": "sharp_turn", "metric": "torque_channel_*", "reason": "torque keeps steering past the angle limit"}]
@@ -312,7 +360,9 @@ that could not be judged.
 
 `report.md` has the verdict, counts per kind (passed, failed, could not be judged, not run), the metrics that
 moved and in how many scenarios, one line per scenario with the reason, and the numbers behind every scenario
-that did not pass. The overall verdict is `NOT RUN` when a scenario was not replayed, else `INVALID` when one
+that did not pass. A limit the truck missed in the recording, for the build that made it, is listed and
+counted on its own and stays in the report whatever becomes of the replay, including when the scenario could
+not be judged. The overall verdict is `NOT RUN` when a scenario was not replayed, else `INVALID` when one
 could not be judged, else `FAIL` when one failed. For a scenario recorded by one of the two builds it
 also shows how closely that build's replay reproduces its own recording, which is the measure of how far the
 replay can be trusted there.
@@ -323,8 +373,11 @@ replay can be trusted there.
 The report opens with a warning when the candidate changes code the gate does not replay, when the two trees
 cannot be compared for that (a tree that is not a git checkout), and when a build has no identity for reuse.
 
-Worker logs, error messages and the report never carry the vehicle identification number: the one in the
-recording and anything shaped like one are replaced before text is written.
+Worker logs, error messages and the report never carry the vehicle identification number. What a worker and
+its processes print is filtered line by line before it reaches the disk, so no raw output exists at any
+time, also when a run is interrupted. Every text in the report is filtered as well: labels, notes, the
+manifest name, reasons, errors. Anything shaped like an identification number is replaced, and so is the
+number in the recording wherever the worker itself writes.
 
 ## Limits
 
@@ -349,6 +402,17 @@ recording and anything shaped like one are replaced before text is written.
 - **The rest of a truncated recording is not guessed.** A window that runs past the end of its recording is
   `INVALID`. Fix the window in the manifest.
 - **Build outputs are not part of a build's identity.** See [Reuse](#reuse).
+- **A replay does not always reproduce its recording.** Where it does not, the scenario is `INVALID` and says
+  which comparison is off. Causes found so far in separate diagnostics, none of them fixed here: the order in which radar tracks reach their
+  consumer, the torque controller's integral at the start of the window, speed history from the camera
+  before the window, the steering torque duration and torsion logic, and the order in which a driver override
+  clears. Each needs state from before the window or the timing of the live system. The limits are not widened
+  for them.
+- **Standing still is open loop too.** A build that asks for less braking than the recording while the
+  recorded truck stands is modelled as rolling, for up to four seconds. That is the safe reading, and it can
+  fail a build whose only change is a weaker hold at standstill.
+- **Identification numbers are recognised by shape.** Outside the worker, where the number in the recording is
+  not known, only text of the standard 17 characters is replaced.
 - **Recordings from much older builds** replay through today's processes, but the further apart the builds,
   the less a difference says about either. Prefer recordings made by the baseline or a recent build.
 

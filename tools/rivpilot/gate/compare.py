@@ -18,12 +18,19 @@ Three checks per scenario:
 
 A limit whose metric cannot be worked out (no stop in the window, no vehicle ahead, nothing fast enough to
 judge) is "not judged", and the scenario is INVALID: it does not test what its kind says. Only a limit marked
-optional may be "not applicable" instead. A metric without a limit that cannot be worked out for either
-build is skipped and shown as such. Skipped is not passed.
+optional may be "not applicable" instead, or one on a steering channel that neither the recording nor either
+build used in the window. A metric without a limit that cannot be worked out for either build is skipped and
+shown as such. Skipped is not passed.
+
+The same holds where a replay is held against its own recording: each comparison either has frames to rest on,
+or is stated as not applicable for a reason the recording gives (the recording never used that channel), or
+the scenario is INVALID.
 """
 import fnmatch
 import math
 from collections.abc import Mapping
+
+import numpy as np
 
 from tools.rivpilot.gate import metrics
 from tools.rivpilot.gate.metrics import Signals
@@ -52,6 +59,15 @@ TOLERANCES = {
   "wire_torque_sign_mismatch_share": 0.01,
   "wire_accel_diff_median": 0.1,           # m/s^2, as for the controller's request
   "wire_accel_diff_p95abs": 0.3,
+  # the same after the recorded rest or takeover: standing, and moving off again
+  "accel_request_departure_diff_median": 0.1,
+  "accel_request_departure_diff_p95abs": 0.3,
+  "plan_accel_departure_diff_median": 0.1,
+  "plan_accel_departure_diff_p95abs": 0.3,
+  "wire_accel_departure_diff_median": 0.1,
+  "wire_accel_departure_diff_p95abs": 0.3,
+  "accel_channel_departure_mismatch_share": 0.01,
+  "long_active_departure_mismatch_share": 0.01,
   "lead_mismatch_share": 0.02,
   "lead_range_diff_p95abs": 2.0,           # m
   "angle_offset_diff_end": 0.2,            # deg
@@ -73,6 +89,7 @@ TOLERANCES = {
   "long_active_lost_longest_s": 0.05,
   "brake_missing": 0.5,
   "lead_gap_min_m": 0.5,                   # m
+  "lead_clearance_min_m": 0.5,
   "lead_contact": 0.5,
   "brake_onset_s": 0.3,
   "no_brake_onset": 0.5,
@@ -101,8 +118,9 @@ BOUNDS = {
                 "lead_contact": {"max": 0.0, "optional": True}},
   "stop_sign": {"required_decel_at_onset": {"max": 2.5}, "required_decel_peak": {"max": 3.0}, "brake_missing": {"max": 0.0},
                 "lead_contact": {"max": 0.0, "optional": True}},
+  # lead_clearance_min_m is what is left of the gap beyond min_stop_gap_m, down to rest
   "stopped_lead": {"onset_ttc_s": {"min": 4.0}, "required_decel_peak": {"max": 3.0}, "brake_missing": {"max": 0.0}, "lead_contact": {"max": 0.0},
-                   "min_stop_gap_m": 3.0},
+                   "lead_clearance_min_m": {"min": 0.0}, "min_stop_gap_m": 3.0},
   "sharp_turn": {"assist_off_longest_s": {"max": 0.2}},
   "crawl": {"angle_cmd_rate_peak": {"max": 180.0}, "angle_cmd_reversals": {"max": 3.0}},
   "green_light": {"accel_request_min": {"min": -1.0}, "wire_accel_min": {"min": -1.0}},
@@ -119,13 +137,43 @@ RECORDED_BOUNDS = {
   "stopped_lead": {"driver_braked": {"max": 0.0}, "measured_decel_peak": {"max": 3.0}},
 }
 SETTINGS = ("min_stop_gap_m", "steer_limit_deg")
+# Limits on a steering channel. One applies when the recording or either build used that channel in the window.
+# On a truck that steers through the torque overlay only there is no angle request to limit, and the limit is
+# reported as not applicable for that reason; it is never met by a zero.
+NEEDS_CHANNEL = {"angle_cmd_rate_peak": "angle", "angle_cmd_reversals": "angle"}
 # How closely a build's replay has to reproduce its own recording before a verdict rests on it. The limits are
 # the tolerances between builds: a replay that is further from its recording than two builds may be from each
 # other measures the replay, not the build.
-FIDELITY = ("lat_active_mismatch_share", "long_active_mismatch_share", "angle_channel_mismatch_share", "torque_channel_mismatch_share",
-            "accel_channel_mismatch_share", "wire_angle_diff_p95abs", "wire_torque_diff_p95abs", "wire_torque_sign_mismatch_share",
-            "wire_accel_diff_median", "wire_accel_diff_p95abs", "accel_request_diff_median", "accel_request_diff_p95abs", "plan_accel_diff_p95abs",
-            "lead_mismatch_share")
+# Each comparison names what the recording has to hold for it to apply: a channel that was in force, or None for
+# one that always applies. One that applies and has no frames to rest on makes the scenario INVALID.
+FIDELITY = {
+  "lat_active_mismatch_share": "steering wanted",
+  "lead_mismatch_share": None,
+  "plan_accel_diff_p95abs": None,
+  "angle_channel_mismatch_share": "steering",
+  "torque_channel_mismatch_share": "steering",
+  "wire_angle_diff_p95abs": "angle",
+  "wire_torque_diff_p95abs": "torque",
+  "wire_torque_sign_mismatch_share": "torque with a sign",
+  "long_active_mismatch_share": "accel",
+  "accel_channel_mismatch_share": "accel",
+  "wire_accel_diff_median": "accel",
+  "wire_accel_diff_p95abs": "accel",
+  "accel_request_diff_median": "accel",
+  "accel_request_diff_p95abs": "accel",
+  "plan_accel_departure_diff_p95abs": "time after the stop",
+  "long_active_departure_mismatch_share": "accel after the stop",
+  "accel_channel_departure_mismatch_share": "accel after the stop",
+  "wire_accel_departure_diff_median": "accel after the stop",
+  "wire_accel_departure_diff_p95abs": "accel after the stop",
+  "accel_request_departure_diff_median": "accel after the stop",
+  "accel_request_departure_diff_p95abs": "accel after the stop",
+}
+DECLARATION_KEYS = {"scenario", "kind", "metric", "reason"}
+
+
+class DeclarationError(ValueError):
+  pass
 
 
 def finite(x) -> bool:
@@ -156,12 +204,73 @@ def beyond(value, limit: Mapping) -> float:
   return max(value - limit["max"] if "max" in limit else 0.0, limit["min"] - value if "min" in limit else 0.0, 0.0)
 
 
-def is_declared(declared: list[Mapping], scenario: Mapping, metric: str) -> str | None:
+def check_declarations(declared) -> list[Mapping]:
+  """A declaration says which scenarios and which metrics, both in so many words: {"scenario": id glob} or
+  {"kind": kind glob}, never both and never neither, with "metric" and a "reason". Nothing is implied: an entry
+  that leaves a part out is refused, because it would otherwise read as "everything"."""
+  if not isinstance(declared, list):
+    raise DeclarationError("declarations must be a list")
   for entry in declared:
-    scope = entry.get("scenario") or entry.get("kind") or "*"
-    if (fnmatch.fnmatch(scenario["id"], scope) or fnmatch.fnmatch(scenario["kind"], scope)) and fnmatch.fnmatch(metric, entry.get("metric", "*")):
-      return entry.get("reason", "declared")
+    if not isinstance(entry, Mapping):
+      raise DeclarationError(f"a declaration must be an object, not {entry!r}")
+    unknown = set(entry) - DECLARATION_KEYS
+    if unknown:
+      raise DeclarationError(f"declaration {dict(entry)!r}: unknown keys {sorted(unknown)}")
+    if ("scenario" in entry) == ("kind" in entry):
+      raise DeclarationError(f"declaration {dict(entry)!r}: name either a scenario or a kind")
+    for key in ("scenario" if "scenario" in entry else "kind", "metric", "reason"):
+      if not isinstance(entry.get(key), str) or not entry[key].strip():
+        raise DeclarationError(f"declaration {dict(entry)!r}: {key} must be given, as text")
+  return declared
+
+
+def is_declared(declared: list[Mapping], scenario: Mapping, metric: str) -> str | None:
+  """A scenario pattern is matched against the id only and a kind pattern against the kind only."""
+  for entry in declared:
+    scope, value = (entry["scenario"], scenario["id"]) if "scenario" in entry else (entry["kind"], scenario["kind"])
+    if fnmatch.fnmatchcase(value, scope) and fnmatch.fnmatchcase(metric, entry["metric"]):
+      return entry["reason"]
   return None
+
+
+def fidelity_basis(sig: Signals, scenario: Mapping) -> dict[str, bool]:
+  """What the recording holds that a replay of it can be compared with."""
+  scene = metrics.Scene(sig, scenario)
+  approach = slice(0, scene.eval_end + 1)
+  after = slice(scene.eval_end + 1, None)
+  angle, torque = (metrics.wire_on(sig, scene.grid, "log", name) for name in ("angle", "torque"))
+  strong = torque & (np.abs(sig.on(scene.grid, "log", "wire/torque", "cmd")) >= metrics.TORQUE_SIGN_FLOOR)
+  return {"steering wanted": bool((scene.logged_lat & scene.moving).any()), "steering": bool((angle | torque).any()),
+          "angle": bool(angle.any()), "torque": bool(torque.any()), "torque with a sign": bool(strong.any()),
+          "accel": bool(scene.logged_on[approach].any()), "accel after the stop": bool(scene.logged_on[after].any()),
+          "time after the stop": bool(len(scene.grid[after]))}
+
+
+def check_fidelity(sig: Signals, scenario: Mapping, tolerances: Mapping) -> tuple[dict, list[str]]:
+  """One build's replay against the recording it made: per comparison the value and what became of it, and the
+  reasons the replay cannot stand for the build."""
+  values, frames = metrics.paired(sig, sig, scenario, prefixes=("log", "out"))
+  basis = fidelity_basis(sig, scenario)
+  problems = list(metrics.fidelity_problems(sig, scenario))
+  rows, off, unjudged = {}, [], []
+  for name, needs in FIDELITY.items():
+    value = values.get(name)
+    if needs is not None and not basis[needs]:
+      status = f"not applicable (the recording has no {needs})"
+    elif value is None or not finite(value) or not frames.get(name):
+      status = "not judged"
+      unjudged.append(name)
+    elif abs(value) > tolerances[name]:
+      status = "off"
+      off.append(f"{name} {value:.3g} (limit {tolerances[name]:.3g})")
+    else:
+      status = "ok"
+    rows[name] = {"value": value if finite(value) else None, "frames": frames.get(name, 0), "status": status}
+  if off:
+    problems.append(f"the replay does not reproduce the recording this build made: {', '.join(off)}")
+  if unjudged:
+    problems.append(f"the replay could not be compared with the recording this build made: {', '.join(unjudged)}")
+  return rows, problems
 
 
 def same_commit(a: str | None, b: str | None) -> bool:
@@ -172,6 +281,7 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
              commits: Mapping[str, str | None] | None = None, strict: bool = False) -> dict:
   """Everything the report says about one scenario."""
   commits = commits or {}
+  check_declarations(declared)
   invalid = [f"baseline: {p}" for p in metrics.validity(base, scenario)] + [f"candidate: {p}" for p in metrics.validity(cand, scenario)]
   invalid += metrics.same_recording(base, cand, scenario)
   bounds = merged_bounds(BOUNDS, manifest, scenario, "bounds")
@@ -206,11 +316,16 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
     rows.append({"metric": name, "baseline": b, "candidate": c, "delta": None if delta is None or not math.isfinite(delta) else delta,
                  "appeared": delta is not None and math.isinf(delta), "tolerance": None if tolerance is None else tolerance * scale, "status": status})
 
+  used = {role: metrics.channels_used(sig, scenario) for role, sig in (("baseline", base), ("candidate", cand))}
   checks = []
   for name, limit in bounds.items():
     b, c = per_build["baseline"].get(name), per_build["candidate"].get(name)
     check = {"metric": name, "limit": dict(limit), "baseline": b, "candidate": c, "on": "replay",
              "baseline_status": check_bound(b, limit), "status": check_bound(c, limit), "worsened": False}
+    channel = NEEDS_CHANNEL.get(name)
+    if channel is not None and not any(used[role][channel] for role in used):
+      # stated, with its reason: there is no request on this channel to hold to a limit
+      check["baseline_status"] = check["status"] = f"not applicable (no {channel} channel in the recording or either replay)"
     if check["status"] == "fail" and check["baseline_status"] == "fail":
       # known, unless the candidate is further out than the baseline by more than the metric may move
       check["worsened"] = beyond(c, limit) - beyond(b, limit) > tolerances.get(name, 0.0) * scale
@@ -226,16 +341,21 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
                    "status": result if by_candidate else "not this build", "worsened": False})
   invalid += [f"{c['metric']} could not be judged ({'the recording' if c['on'] == 'recording' else 'the candidate'})"
               for c in checks if c["status"] == "not judged"]
+  # a limit on the recording that cannot be worked out is as unjudged for the baseline that made it as for the candidate
+  invalid += [f"{c['metric']} could not be judged (the recording, made by the baseline)"
+              for c in checks if c["on"] == "recording" and c["baseline_status"] == "not judged" and c["status"] != "not judged"]
 
   fidelity = {}
   for label, sig in (("baseline", base), ("candidate", cand)):
     if same_commit(recorded_by, commits.get(label)):
-      own = metrics.paired_metrics(sig, sig, scenario, prefixes=("log", "out"))
-      fidelity[label] = {k: own[k] for k in FIDELITY}
-      off = [f"{k} {own[k]:.3g} (limit {tolerances[k]:.3g})" for k in FIDELITY if finite(own[k]) and abs(own[k]) > tolerances[k]]
-      if off:
-        invalid.append(f"{label}: the replay does not reproduce the recording this build made: {', '.join(off)}")
+      fidelity[label], problems = check_fidelity(sig, scenario, tolerances)
+      invalid += [f"{label}: {problem}" for problem in problems]
 
+  # What the truck did in the recording is a finding of its own. It is kept whatever becomes of the replay: a
+  # scenario that cannot be judged still says that the build that made the recording missed a limit on the road.
+  recorded_out = [{"metric": c["metric"], "by": role, "value": c["recorded"], "limit": c["limit"]}
+                  for c in checks if c["on"] == "recording"
+                  for role, status in (("baseline", c["baseline_status"]), ("candidate", c["status"])) if status == "fail"]
   moved = [r["metric"] for r in rows if r["status"] == "moved"]
   out_of_bounds = [c["metric"] for c in checks if c["status"] == "fail"]
   worsened = [c["metric"] for c in checks if c["worsened"]]
@@ -254,5 +374,6 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
     "out_of_bounds": out_of_bounds,
     "existing": existing,
     "worsened": worsened,
+    "recorded_out_of_bounds": recorded_out,
     "metrics": rows, "checks": checks, "recorded": recorded, "fidelity": fidelity,
   }

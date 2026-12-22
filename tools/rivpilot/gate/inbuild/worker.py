@@ -19,7 +19,9 @@ carries the nonce of the job that asked for it, so the runner can tell it from a
 """
 import argparse
 import base64
+import contextlib
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -27,6 +29,7 @@ import sys
 import time
 import traceback
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -35,7 +38,6 @@ WARM_START = "warm_start"
 WARM_ENV = "RIVPILOT_GATE_WARM_START"
 CAR_PARAMS_KEYS = ("CarParams", "CarParamsSP")
 CAR_PARAMS_WAIT_S = 20.0
-ENGINE_CAR_PARAMS_CALLBACK = "get_car_params_callback"
 # A vehicle identification number: 17 characters, no I, O or Q, at least one letter.
 VIN_RE = re.compile(r"(?<![A-Za-z0-9_])(?=[A-HJ-NPR-Z0-9]*[A-HJ-NPR-Z])[A-HJ-NPR-Z0-9]{17}(?![A-Za-z0-9_])")
 
@@ -156,7 +158,7 @@ class WireDecoder:
   the DBC gives it and its checksum is right."""
 
   def __init__(self, profile, dbc_name, dbc=None):
-    self.signals = {}
+    self.signals: dict[tuple[int, int], dict[str, Any]] = {}
     self.missing = []
     self.names = sorted(profile["signals"]) if profile else []
     if not profile:
@@ -172,9 +174,10 @@ class WireDecoder:
         self.missing.append(name)
         continue
       checks = [s for s in msg.sigs.values() if getattr(s, "calc_checksum", None) is not None]
-      self.signals[(msg.address, spec["bus"])] = {
+      hit: dict[str, Any] = {
         "name": name, "fields": list(spec["fields"]), "sigs": [msg.sigs[s] for s in spec["fields"].values()], "size": msg.size, "checks": checks,
         "on": {float(v) for v in spec.get("enable_on", [1])}, "off": {float(v) for v in spec.get("enable_off", [0])}}
+      self.signals[(msg.address, spec["bus"])] = hit
     if self.missing:
       raise RuntimeError(f"the DBC of this build ({dbc_name}) lacks the wire signals of: {', '.join(sorted(self.missing))}")
 
@@ -274,6 +277,7 @@ class Replay:
     self.custom = pr.get_custom_params_from_lr(msgs, "first")
     self.car_params = {}
     self.given = {}
+    self.withheld = {}
     self.replayed_fingerprint = None
     self.notes = []
     self.applied_params = 0
@@ -322,19 +326,34 @@ class Replay:
 
   def car_params_init(self, name, original):
     """The engine builds CarParams for these processes itself and leaves out what card adds before it
-    publishes. The process is already running and waits for CarParams, so the engine's copy is never
-    written: the process could read it before card's replaced it. Card's own copy from this replay goes
-    in instead, each file in one step, CarParams last because the processes wait for that one first."""
+    publishes. The process is already running and waits for CarParams, so no copy but card's may ever be in
+    its params: it could read another one before card's replaced it.
+
+    Whatever the engine's own step is called and however it is wrapped, it runs with a Params that takes no
+    CarParams from it. Then, with the process still waiting, card's copy from this replay goes in, each file
+    in one step, CarParams last because the processes wait for that one first. That the process had nothing
+    else to read is checked, not assumed: the files must not exist before, and must hold card's bytes after.
+    An engine this cannot be done with is not replayed."""
     def init(rc, pm, msgs, fingerprint):
       if "CarParams" not in self.car_params:
         raise RuntimeError(f"{name} would start without the CarParams of the replayed card: replay card in this stage or an earlier one")
-      if original is not None and getattr(original, "__name__", "") != ENGINE_CAR_PARAMS_CALLBACK:
-        original(rc, pm, msgs, fingerprint)
+      if original is not None:
+        with withheld(self.pr, CAR_PARAMS_KEYS) as refused:
+          original(rc, pm, msgs, fingerprint)
+        if refused:
+          self.withheld.setdefault(name, sorted(set(refused)))
       params = self.Params()
+      for key in CAR_PARAMS_KEYS:
+        if present(params.get_param_path(key)):
+          raise RuntimeError(f"{name} had a {key} before the replayed card's was given to it, and may have started with that one")
       for key in reversed(CAR_PARAMS_KEYS):
         if key in self.car_params:
           write_atomic(params.get_param_path(key), self.car_params[key])
-      self.given.setdefault(name, {k: digest(v) for k, v in self.car_params.items()})
+      # what is in the process's params now, read back from them
+      received = {key: digest(read_file(params.get_param_path(key))) for key in CAR_PARAMS_KEYS if key in self.car_params}
+      if received != {k: digest(v) for k, v in self.car_params.items()}:
+        raise RuntimeError(f"{name} did not get the CarParams of the replayed card")
+      self.given.setdefault(name, received)
     return init
 
   def check_identity(self, fingerprint, expected):
@@ -435,6 +454,52 @@ def digest(data):
   return hashlib.sha256(data).hexdigest()[:16]
 
 
+def read_file(path):
+  try:
+    with open(path, "rb") as f:
+      return f.read()
+  except OSError:
+    return b""
+
+
+def present(path):
+  return bool(read_file(path))
+
+
+@contextlib.contextmanager
+def withheld(engine, keys):
+  """While this is open, the Params the engine's own code makes takes no value for these keys. Yields the keys
+  it refused. The engine reaches Params through its module, so that is where it is swapped; an engine that
+  does not is not one this can be done with, and that is an error rather than a guess."""
+  real = getattr(engine, "Params", None)
+  if real is None:
+    raise RuntimeError("this build's replay engine has no Params of its own to withhold CarParams from: it cannot be replayed safely")
+  refused: list[str] = []
+
+  class Withholding:
+    def __init__(self, *args, **kwargs):
+      self._params = real(*args, **kwargs)
+
+    def __getattr__(self, attr):
+      value = getattr(self._params, attr)
+      if not callable(value) or not attr.startswith(("put", "remove")):
+        return value
+
+      def guarded(key, *args, **kwargs):
+        text = key.decode() if isinstance(key, bytes) else str(key)
+        if text in keys:
+          refused.append(text)
+          return None
+        return value(key, *args, **kwargs)
+      return guarded
+
+  engine.Params = Withholding
+  try:
+    yield refused
+  finally:
+    engine.Params = real
+
+
 def read_params(params, keys, wait_s):
   """The bytes of each param, waiting for the ones that are not written yet."""
   out = {}
@@ -460,7 +525,7 @@ def car_params_fingerprint(data):
   try:
     from opendbc.car.structs import car
   except ImportError:
-    from cereal import car
+    car = importlib.import_module("cereal").car  # trees from before the structs moved
   with car.CarParams.from_bytes(data) as cp:
     return str(cp.carFingerprint)
 
@@ -546,6 +611,10 @@ def run(job):
     meta["replayed_fingerprint"] = replay.replayed_fingerprint
     meta["car_params"] = {k: digest(v) for k, v in replay.car_params.items()}
     meta["car_params_given"] = replay.given
+    meta["car_params_withheld"] = replay.withheld
+    expected = sorted(name for names in stages for name in names if name != "card")
+    if sorted(replay.given) != expected:
+      raise RuntimeError(f"not every replayed process was given the CarParams of the replayed card: {sorted(replay.given)} of {expected}")
     if any(given != meta["car_params"] for given in replay.given.values()):
       raise RuntimeError("the processes of this replay did not all start with the same CarParams")
     tmp = out_dir / f".signals.{os.getpid()}.npz"

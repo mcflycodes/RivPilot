@@ -4,6 +4,8 @@ import math
 from collections import Counter
 from pathlib import Path
 
+from tools.rivpilot.gate.inbuild.worker import redact
+
 
 def number(x, digits=3) -> str:
   if x is None or (isinstance(x, float) and math.isnan(x)):
@@ -31,6 +33,9 @@ def reason(result) -> str:
     parts.append("out of bounds: " + ", ".join(new))
   if worsened:
     parts.append("out of bounds on the baseline too, and worse: " + ", ".join(worsened))
+  on_the_road = result.get("recorded_out_of_bounds", [])
+  if on_the_road:
+    parts.append("out of bounds in the recording: " + ", ".join(f"{m['metric']} {number(m['value'])} (made by the {m['by']})" for m in on_the_road))
   known = [m for m in result["existing"] if m not in worsened]
   if known:
     parts.append("out of bounds on the baseline too: " + ", ".join(known))
@@ -49,7 +54,9 @@ def markdown(report) -> str:
             f"- Candidate: `{cand['label']}` {cand.get('commit') or ''}{' (modified tree)' if cand.get('dirty') else ''}",
             f"- Scenarios: {len(results)} from `{report['manifest']['name']}` ({report['manifest']['digest']})",
             f"- Verdict: **{report['verdict']}** ({counts['pass']} pass, {counts['fail']} fail, {counts.get('invalid', 0)} could not be judged, "
-            + f"{counts['not_run']} not run; {known})", ""]
+            + f"{counts['not_run']} not run; {known})",
+            f"- Recordings out of bounds for the build that made them: {counts.get('recorded_out_of_bounds', 0)} "
+            + "(counted whatever the verdict of the scenario)", ""]
   for warning in report.get("warnings", []):
     lines.append(f"> Warning: {warning}")
   if report.get("warnings"):
@@ -86,7 +93,7 @@ def markdown(report) -> str:
       lines.append(f"| {r['id']} | {r['kind']} | {r['verdict']} | {r['difference']} | {r['bounds']} | {reason(r)} |")
   lines.append("")
 
-  failing = [r for r in results if not r.get("error") and (r["verdict"] != "PASS" or r["out_of_bounds"])]
+  failing = [r for r in results if not r.get("error") and (r["verdict"] != "PASS" or r["out_of_bounds"] or r.get("recorded_out_of_bounds"))]
   if failing:
     lines += ["## Failing scenarios, scenarios that could not be judged and known bound failures in detail", ""]
   for r in failing:
@@ -111,13 +118,29 @@ def markdown(report) -> str:
         lines.append("| " + " | ".join(cells) + " |")
       lines.append("")
     for label, values in r["fidelity"].items():
-      lines += [f"Replay against its own recording ({label}): " + ", ".join(f"{k} {number(v)}" for k, v in values.items()), ""]
+      shown = ", ".join(f"{k} {number(v['value']) if v['status'] in ('ok', 'off') else v['status']}" for k, v in values.items())
+      lines += [f"Replay against its own recording ({label}): {shown}", ""]
   return "\n".join(lines) + "\n"
+
+
+def clean(value):
+  """What may be written: every text without a vehicle identification number, whoever put it there (a label,
+  a note, a manifest name, an error), and every number one JSON has. A value that is not a number becomes null."""
+  if isinstance(value, str):
+    return redact(value)
+  if isinstance(value, float):
+    return value if math.isfinite(value) else None
+  if isinstance(value, dict):
+    return {clean(k) if isinstance(k, str) else k: clean(v) for k, v in value.items()}
+  if isinstance(value, list | tuple):
+    return [clean(v) for v in value]
+  return value
 
 
 def write(report, out_dir: Path) -> tuple[Path, Path]:
   out_dir.mkdir(parents=True, exist_ok=True)
   json_path, md_path = out_dir / "report.json", out_dir / "report.md"
-  json_path.write_text(json.dumps(report, indent=1, sort_keys=True, allow_nan=True))
+  report = clean(report)
+  json_path.write_text(json.dumps(report, indent=1, sort_keys=True, allow_nan=False))
   md_path.write_text(markdown(report))
   return json_path, md_path

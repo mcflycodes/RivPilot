@@ -9,6 +9,7 @@ test of. Paths in it are relative to the manifest's own directory unless absolut
   "defaults": {"pre_roll_s": 15, "post_roll_s": 2},
   "tolerances": {"<metric>": <number>},                      optional, replaces the built-in tolerance
   "bounds": {"<kind>": {"<metric>": {"max": 2.5}}},          optional, replaces the built-in bound of a kind
+  "recorded_bounds": {"<kind>": {"<metric>": {"max": 2.5}}}, optional, the same for limits on the recording
   "scenarios": [
     {
       "id": "unique-name",
@@ -54,16 +55,35 @@ def check_tolerances(where: str, tolerances) -> None:
     raise ManifestError(f"{where}: tolerances must map metric names to finite numbers, zero or more")
 
 
-def check_limits(where: str, limits) -> None:
-  """{"<metric>": {"min": x, "max": y, "optional": bool}} or {"<setting>": number}"""
+def check_limits(where: str, limits, settings: bool = True) -> None:
+  """{"<metric>": {"min": x, "max": y, "optional": bool}} or, among bounds, {"<setting>": number}"""
   if not isinstance(limits, dict):
     raise ManifestError(f"{where}: bounds must be an object")
   for name, limit in limits.items():
-    if number(limit):
+    if settings and number(limit):
       continue
     if (not isinstance(limit, dict) or not set(limit) <= LIMIT_KEYS or not {"min", "max"} & set(limit)
         or not all(number(limit[k]) for k in ("min", "max") if k in limit) or not isinstance(limit.get("optional", False), bool)):
-      raise ManifestError(f"{where}: the bound on {name} must be a finite number or an object with a finite min or max")
+      raise ManifestError(f"{where}: the bound on {name} must be {'a finite number or ' if settings else ''}an object with a finite min or max")
+    if "min" in limit and "max" in limit and limit["min"] > limit["max"]:
+      raise ManifestError(f"{where}: the bound on {name} has its min above its max, which nothing meets")
+
+
+def check_kinds(manifest: dict, key: str, settings: bool) -> None:
+  kinds = manifest.get(key, {})
+  if not isinstance(kinds, dict) or not set(kinds) <= set(KINDS):
+    raise ManifestError(f"manifest: {key} must be keyed by kind, one of {KINDS}")
+  for kind, limits in kinds.items():
+    check_limits(f"manifest {key} of {kind}", limits, settings)
+
+
+def refuse_constant(token: str):
+  raise ValueError(f"{token} is not JSON")
+
+
+def loads(text: str):
+  """JSON as the standard has it. Python's reader also takes NaN, Infinity and -Infinity; here they are an error."""
+  return json.loads(text, parse_constant=refuse_constant)
 
 
 def resolve(base: Path, ref: str) -> str:
@@ -75,28 +95,29 @@ def resolve(base: Path, ref: str) -> str:
 def load(path: str | Path) -> dict:
   path = Path(path)
   try:
-    manifest = json.loads(path.read_text())
-  except json.JSONDecodeError as e:
+    manifest = loads(path.read_text())
+  except ValueError as e:
     raise ManifestError(f"{path}: not valid JSON: {e}") from e
   return validate(manifest, path.parent)
 
 
 def validate(manifest: dict, base: Path) -> dict:
-  if manifest.get("version") != 1:
-    raise ManifestError("manifest version must be 1")
+  if not isinstance(manifest, dict) or manifest.get("version") != 1 or isinstance(manifest.get("version"), bool):
+    raise ManifestError("manifest must be an object with version 1")
   scenarios = manifest.get("scenarios")
   if not isinstance(scenarios, list) or not scenarios:
     raise ManifestError("manifest has no scenarios")
   defaults = manifest.get("defaults", {})
+  if not isinstance(defaults, dict):
+    raise ManifestError("manifest: defaults must be an object")
   check_tolerances("manifest", manifest.get("tolerances", {}))
-  kinds = manifest.get("bounds", {})
-  if not isinstance(kinds, dict) or not set(kinds) <= set(KINDS):
-    raise ManifestError(f"manifest: bounds must be keyed by kind, one of {KINDS}")
-  for kind, limits in kinds.items():
-    check_limits(f"manifest bounds of {kind}", limits)
+  check_kinds(manifest, "bounds", settings=True)
+  check_kinds(manifest, "recorded_bounds", settings=False)
   seen = set()
   out = []
   for raw in scenarios:
+    if not isinstance(raw, dict):
+      raise ManifestError(f"a scenario must be an object, not {raw!r}")
     scenario = {**defaults, **raw}
     name = scenario.get("id")
     if not name or not isinstance(name, str) or name in seen or "/" in name:
@@ -123,7 +144,10 @@ def validate(manifest: dict, base: Path) -> dict:
     scenario["segments"] = [resolve(base, s) for s in segments]
     params = scenario.get("params")
     if isinstance(params, str):
-      scenario["params"] = json.loads(Path(resolve(base, params)).read_text())
+      try:
+        scenario["params"] = loads(Path(resolve(base, params)).read_text())
+      except (OSError, ValueError) as e:
+        raise ManifestError(f"{name}: the params file cannot be read: {e}") from e
     out.append(scenario)
   return {**manifest, "scenarios": out}
 
