@@ -218,6 +218,9 @@ def cmd_bench(args) -> int:
     if summary['comma_cadence']:
       _say(f"handovers a comma would have made: {len(summary['handovers'])}; lost-link frames {summary['lost_link_frames']},",
            f"shorter timeouts {summary['timeouts_short_of_lost_link']}")
+      if summary['handovers']:
+        first = summary['handovers'][0]
+        _say(f"the first at frame {first['frame_of_model']} of the model (slot {first['index']}), by the rule '{first['rule']}'")
     else:
       _say(f"handover rules {summary['handover_rules']}")
   else:

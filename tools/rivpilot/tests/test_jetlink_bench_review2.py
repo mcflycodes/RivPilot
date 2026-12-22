@@ -1,10 +1,11 @@
 """Regressions from the fifth review of the offline JetLink bench: counts that use every frame, what was really sent,
-a handover window counted in slots, a model's name held to its files, and a few bounded checks beside them (the
+a handover window counted in slots, the stricter rules for a model's first frames, a model's name held to its files, and a few bounded checks beside them (the
 width of a reference output before its state is kept, identity as bytes, the optional lead's shape, an action time
 as the float32 that is stored). The helpers are test_jetlink_bench's."""
 import argparse
 import contextlib
 import io
+import re
 import tempfile
 import unittest
 from fractions import Fraction
@@ -152,52 +153,109 @@ class TestWhatWasSent(Case):
 
 def held(indices, n: int, thresholds: timing.Thresholds = THRESHOLDS) -> list[timing.Frame]:
   """A run of `n` frames at their slots, late at `indices` and on time everywhere else."""
-  return [timing.Frame(i, 1000 + i, timing.LATE if i in indices else timing.OK, i * thresholds.period_s, i * thresholds.period_s,
-                       48.0 if i in indices else 20.0, slot_latency_ms=48.0 if i in indices else 20.0) for i in range(n)]
+  return scored([timing.LATE if i in indices else timing.OK for i in range(n)], thresholds)
 
 
-def upstream_rule(held_slots: list[int], rate: int = 20) -> list[int]:
-  """JetLink's _note_hold on exact slot times: the frames after which it would say `behind`, with the counters
-  starting again after each, as they do when the big model rejoins. Past the proving frames, which a bench has none of."""
-  behind, in_a_row, holds, last = [], 0, [], None
-  for slot in held_slots:
-    in_a_row = in_a_row + 1 if last is not None and slot == last + 1 else 1
-    last = slot
-    now = Fraction(slot, rate)
-    holds.append(now)
-    while now - holds[0] > 10:
-      holds.pop(0)
-    if in_a_row >= 5 or len(holds) > 20:
-      behind.append(slot)
-      in_a_row, holds, last = 0, [], None
-  return behind
+def scored(statuses: list[str], thresholds: timing.Thresholds = THRESHOLDS) -> list[timing.Frame]:
+  """Frames at their slots with these statuses: 20 ms for a reply in time, 48 ms for a late one, none for the rest."""
+  frames = []
+  for i, status in enumerate(statuses):
+    took = {timing.OK: 20.0, timing.LATE: 48.0}.get(status)
+    sent = None if status == timing.SKIPPED else i * thresholds.period_s
+    frames.append(timing.Frame(i, 1000 + i, status, i * thresholds.period_s, sent, took, slot_latency_ms=took,
+                               waited_ms=46.0 if status == timing.MISSING else None))
+  return frames
+
+
+class PinnedHolds:
+  """JetlinkModelState's bookkeeping of held frames at the pinned commit, statement for statement (_note_hold), on
+  exact times: a second way to the same answer, to hold timing.handovers to."""
+  HOLDS_IN_A_ROW, HOLDS_ALLOWED, HOLD_WINDOW, PROVING_FRAMES, SETTLING_FRAMES = 5, 20, 10, 20, 3
+
+  def __init__(self):
+    self._frame_id = 0
+    self._holds: list[Fraction] = []
+    self._holds_in_a_row = 0
+
+  def note_hold(self, held: bool, now: Fraction) -> str | None:
+    if not held:
+      self._holds_in_a_row = 0
+      return None
+    self._holds.append(now)
+    while now - self._holds[0] > self.HOLD_WINDOW:
+      self._holds.pop(0)
+    self._holds_in_a_row += 1
+    if self._frame_id <= self.SETTLING_FRAMES:
+      return None
+    if self._frame_id <= self.PROVING_FRAMES:
+      return 'proving'
+    if self._holds_in_a_row >= self.HOLDS_IN_A_ROW:
+      return 'in_a_row'
+    if len(self._holds) > self.HOLDS_ALLOWED:
+      return 'window'
+    return None
+
+
+def pinned(statuses: list[str], rate: int = 20) -> list[tuple[int, str]]:
+  """What a comma running the pinned JetLink would make of one status a slot: (slot, rule) for each hand-back.
+
+  send() numbers a frame and sends it; end() waits for it, without limit short of the client's deadline while there
+  is no output to publish again (_can_hold), else to the hold time, and then notes whether it was held. An output
+  that is not finite, or a failed link, raises out of end() before any of that, into a demotion. After a hand-back
+  the next join starts a new state and a new session, whose last output is none."""
+  state, last_output, waiting, events = PinnedHolds(), False, True, []
+  for slot, status in enumerate(statuses):
+    if status == timing.SKIPPED and waiting:
+      continue   # modeld is inside end(), waiting: this camera frame is dropped
+    if status != timing.SKIPPED:
+      waiting = not last_output
+    state._frame_id += 1
+    if status == timing.ERROR:
+      rule: str | None = 'lost'
+    elif status == timing.NOT_FINITE:
+      rule = 'bad_output'
+    else:
+      waited_out = status == timing.LATE and not last_output   # published late, having been waited for: not held
+      rule = state.note_hold(status != timing.OK and not waited_out, Fraction(slot, rate))
+    if status in (timing.OK, timing.LATE):
+      last_output = True
+    if rule:
+      events.append((slot, rule))
+      state, last_output, waiting = PinnedHolds(), False, True
+  return events
+
+
+def rules(frames: list[timing.Frame], thresholds: timing.Thresholds = THRESHOLDS) -> list[tuple[int, str]]:
+  return [(e['index'], e['rule']) for e in timing.handovers(frames, thresholds)]
 
 
 class TestHandoverWindowInSlots(Case):
+  """The rules for a model under way, past its first twenty frames."""
+
   def test_twenty_one_held_frames_in_ten_seconds_hand_back_wherever_the_run_they_begin(self):
-    for first in range(40):
+    for first in range(20, 60):
       late = set(range(first, first + 201, 10))   # 21 of them, the first and the last exactly ten seconds apart
-      events = timing.handovers(held(late, 280), THRESHOLDS)
-      self.assertEqual([(e['index'], e['reason']) for e in events], [(first + 200, 'behind')], first)
+      self.assertEqual(rules(held(late, 300)), [(first + 200, 'window')], first)
 
   def test_the_window_ends_where_the_pinned_rule_ends_it(self):
-    for first in range(40):
+    for first in range(20, 60):
       # the 21st held frame one slot later: the first is now more than ten seconds old and no longer counts
       late = set(range(first, first + 191, 10)) | {first + 201}
-      self.assertEqual(timing.handovers(held(late, 280), THRESHOLDS), [], first)
+      self.assertEqual(timing.handovers(held(late, 300), THRESHOLDS), [], first)
       # and one slot sooner: well inside
       sooner = set(range(first, first + 191, 10)) | {first + 199}
-      self.assertEqual([e['index'] for e in timing.handovers(held(sooner, 280), THRESHOLDS)], [first + 199], first)
+      self.assertEqual(rules(held(sooner, 300)), [(first + 199, 'window')], first)
 
   def test_any_pattern_gives_the_same_handovers_shifted_and_they_are_the_pinned_rules(self):
     rng = np.random.default_rng(5)
     for _ in range(40):
-      pattern = sorted(int(i) for i in np.flatnonzero(rng.random(900) < rng.choice([0.05, 0.09, 0.12, 0.3])))
-      expected = upstream_rule(pattern)
+      pattern = sorted(int(i) + 20 for i in np.flatnonzero(rng.random(900) < rng.choice([0.01, 0.05, 0.09, 0.12])))
+      expected = pinned([timing.LATE if i in set(pattern) else timing.OK for i in range(920)])
       for shift in (0, 1, 2, 7, 13):
-        events = timing.handovers(held({i + shift for i in pattern}, 900 + shift), THRESHOLDS)
-        self.assertEqual([e['index'] - shift for e in events], expected, shift)
-        self.assertEqual({e['reason'] for e in events} - {'behind'}, set())
+        events = rules(held({i + shift for i in pattern}, 920 + shift))
+        # shifted with on-time frames in front, the first model's proving frames are over just the same
+        if all(rule != 'proving' for _slot, rule in expected[:1]):
+          self.assertEqual([(index - shift, rule) for index, rule in events[:1]], expected[:1], shift)
 
   def test_a_window_that_is_not_a_whole_number_of_slots_has_no_rule(self):
     for thresholds in (timing.Thresholds(late_window_s=10.02), timing.Thresholds(rate_hz=0.0), timing.Thresholds(late_window_s=0.01)):
@@ -205,8 +263,169 @@ class TestHandoverWindowInSlots(Case):
         timing.handovers(held({1}, 10), thresholds)
 
   def test_the_pinned_window_is_two_hundred_slots(self):
-    pinned = timing.Thresholds.from_pins(pins.load())
-    self.assertEqual((pinned.late_window_s * pinned.rate_hz, pinned.late_allowed, pinned.late_in_a_row), (200, 20, 5))
+    pinned_thresholds = timing.Thresholds.from_pins(pins.load())
+    self.assertEqual((pinned_thresholds.late_window_s * pinned_thresholds.rate_hz, pinned_thresholds.late_allowed, pinned_thresholds.late_in_a_row),
+                     (200, 20, 5))
+
+
+class TestTheFirstFramesAfterAJoin(Case):
+  """JetLink is stricter with a model that has just joined: frames 1 to 3 never hand back, any held frame among
+  frames 4 to 20 does. The bench used to apply the rules of a model under way to every frame."""
+  OK, LATE, SKIPPED, MISSING, NOT_FINITE, STALE, ERROR = (timing.OK, timing.LATE, timing.SKIPPED, timing.MISSING, timing.NOT_FINITE, timing.STALE,
+                                                         timing.ERROR)
+
+  def one(self, frame: int, status: str, n: int = 60) -> list[dict]:
+    """A run on time but for the model's frame number `frame` (the first is 1)."""
+    return timing.handovers(scored([status if i == frame - 1 else self.OK for i in range(n)]), THRESHOLDS)
+
+  def test_one_held_frame_hands_back_from_the_fourth_frame_to_the_twentieth_and_nowhere_else(self):
+    for frame in range(1, 41):
+      events = self.one(frame, self.LATE)
+      if 4 <= frame <= 20:
+        self.assertEqual(events, [{'index': frame - 1, 'frame_id': 1000 + frame - 1, 'reason': 'behind', 'rule': 'proving', 'frame_of_model': frame}])
+      else:
+        self.assertEqual(events, [], frame)
+
+  def test_every_kind_of_held_frame_is_held_to_it(self):
+    for status in (self.LATE, self.MISSING, self.STALE, self.SKIPPED, timing.MALFORMED):
+      self.assertEqual([[e['rule'] for e in self.one(frame, status)] for frame in (3, 4, 20, 21)], [[], ['proving'], ['proving'], []], status)
+
+  def test_the_first_three_frames_never_hand_back_however_many_are_held(self):
+    self.assertEqual(rules(scored([self.OK, self.LATE, self.LATE] + [self.OK] * 40)), [])
+    # but the fourth does, and it is the proving rule that says so, not a count in a row
+    self.assertEqual(rules(scored([self.OK, self.LATE, self.LATE, self.LATE] + [self.OK] * 40)), [(3, 'proving')])
+
+  def test_holds_among_the_first_three_frames_still_count_toward_the_window(self):
+    # nineteen held frames from the model's 21st on, ten slots apart: tolerated by themselves
+    later = set(range(21, 21 + 19 * 10, 10))
+    self.assertEqual(rules(held(later, 260)), [])
+    # with the second and third frames held as well that is twenty-one inside ten seconds of the first of them
+    self.assertEqual(later | {1, 2}, {i for i in later | {1, 2} if i - 1 <= 200})
+    self.assertEqual(rules(held(later | {1, 2}, 260)), [(max(later), 'window')])
+    # one slot later the second frame's hold has left the window, and twenty remain
+    shifted = {i + 1 for i in later}
+    self.assertEqual(max(shifted) - 1, 201)
+    self.assertEqual(rules(held(shifted | {1, 2}, 260)), [])
+
+  def test_holds_in_a_row_run_across_the_end_of_the_proving_frames_only_from_frame_21(self):
+    self.assertEqual(rules(held({20, 21, 22, 23}, 60)), [])
+    self.assertEqual(rules(held({20, 21, 22, 23, 24}, 60)), [(24, 'in_a_row')])
+    # one slot sooner the first of the five is the twentieth frame, and hands back there. The model that rejoins is
+    # waited for on its first frame, forgiven its second and third, and held to its fourth
+    self.assertEqual(rules(held({19, 20, 21, 22, 23}, 60)), [(19, 'proving'), (23, 'proving')])
+    self.assertEqual(rules(held({19, 20, 21, 22}, 60)), [(19, 'proving')])
+
+  def test_a_first_frame_that_is_slow_is_waited_for_not_held(self):
+    """Until the session's first reply there is nothing to publish in a frame's place: a comma waits for it."""
+    self.assertEqual(rules(scored([self.LATE] + [self.OK] * 40)), [])
+    # 190 ms: three camera frames pass while it waits. They are dropped, not run, so the next slot is the model's frame 2
+    waited = [self.LATE] + [self.SKIPPED] * 3
+    self.assertEqual(rules(scored(waited + [self.LATE, self.LATE] + [self.OK] * 40)), [])                 # frames 2 and 3 held: settling
+    self.assertEqual(rules(scored(waited + [self.OK, self.OK, self.LATE] + [self.OK] * 40)), [(6, 'proving')])   # frame 4
+    events = timing.handovers(scored(waited + [self.OK] * 16 + [self.LATE] + [self.OK] * 20), THRESHOLDS)
+    self.assertEqual([(e['index'], e['frame_of_model']) for e in events], [(20, 18)])   # slot 20 is the model's 18th frame
+    self.assertEqual(rules(scored(waited + [self.OK] * 19 + [self.LATE] + [self.OK] * 20)), [])   # slot 23 is its 21st
+    # past the client's deadline the link is lost, first frame or not
+    gone = scored([self.LATE] + [self.OK] * 10)
+    gone[0].latency_ms = 250.0
+    self.assertEqual(rules(gone), [(0, 'lost')])
+
+  def test_once_there_is_an_output_a_skipped_slot_is_a_held_frame(self):
+    """With an output to publish again a comma stops waiting at the hold time and runs a frame every slot."""
+    # a 116 ms reply at the model's 31st frame: late, and the two slots it covers
+    slow = [self.OK] * 30 + [self.LATE, self.SKIPPED, self.SKIPPED] + [self.OK] * 30
+    self.assertEqual(rules(scored(slow)), [])
+    twice = [self.OK] * 30 + [self.LATE, self.SKIPPED, self.SKIPPED] * 2 + [self.OK] * 30
+    self.assertEqual(rules(scored(twice)), [(34, 'in_a_row')])
+    # among the proving frames the late reply itself hands back; the slots it covers belong to the wait of a model that has gone
+    early = [self.OK] * 9 + [self.LATE, self.SKIPPED, self.SKIPPED] + [self.OK] * 30
+    self.assertEqual(rules(scored(early)), [(9, 'proving')])
+
+  def test_an_output_that_is_not_finite_hands_back_on_any_frame(self):
+    for frame in (1, 2, 3, 4, 20, 21, 50):
+      events = self.one(frame, self.NOT_FINITE)
+      self.assertEqual([(e['reason'], e['rule'], e['frame_of_model']) for e in events], [('bad_output', 'bad_output', frame)], frame)
+
+  def test_a_lost_link_hands_back_on_any_frame(self):
+    for frame in (1, 3, 4, 21):
+      self.assertEqual([(e['reason'], e['frame_of_model']) for e in self.one(frame, self.ERROR)], [('lost', frame)], frame)
+
+  def test_a_short_timeout_is_a_held_frame_and_a_full_one_a_lost_link(self):
+    short = scored([self.OK] * 9 + [self.MISSING] + [self.OK] * 20)
+    self.assertEqual(rules(short), [(9, 'proving')])
+    short[9].waited_ms = 200.0
+    self.assertEqual(rules(short), [(9, 'lost')])
+    settling = scored([self.OK, self.MISSING] + [self.OK] * 20)
+    self.assertEqual(rules(settling), [])
+
+  def test_after_a_handover_the_model_that_rejoins_proves_itself_again(self):
+    # five in a row at frames 31 to 35; the model that rejoins is held at its sixth frame, slot 40
+    late = {30, 31, 32, 33, 34, 40}
+    events = timing.handovers(held(late, 100), THRESHOLDS)
+    self.assertEqual([(e['index'], e['rule'], e['frame_of_model']) for e in events], [(34, 'in_a_row', 35), (40, 'proving', 6)])
+    # its first three frames are settling frames again, and its first is waited for
+    self.assertEqual(rules(held({30, 31, 32, 33, 34, 35, 36, 37}, 100)), [(34, 'in_a_row')])
+    self.assertEqual(rules(held({30, 31, 32, 33, 34, 35, 36, 37, 38}, 100)), [(34, 'in_a_row'), (38, 'proving')])
+
+  def test_a_handover_empties_the_window(self):
+    # sixteen held frames, then five in a row hand back
+    run = set(range(24, 152, 8)) | {190, 191, 192, 193, 194}
+    self.assertEqual(rules(held(run, 420)), [(194, 'in_a_row')])
+    # nineteen more, from the next model's 26th frame, all within ten seconds of the five: with those five they would
+    # be more than twenty, and they are not counted with them
+    more = set(range(220, 220 + 19 * 8, 8))
+    self.assertTrue(max(more) - 190 <= 200)
+    self.assertEqual(rules(held(run | more, 420)), [(194, 'in_a_row')])
+    self.assertEqual(rules(held(run | more | {max(more) + 8, max(more) + 16}, 420)), [(194, 'in_a_row'), (max(more) + 16, 'window')])
+
+  def test_any_run_of_statuses_is_scored_as_the_pinned_rules_score_it(self):
+    rng = np.random.default_rng(11)
+    kinds = [self.OK, self.LATE, self.SKIPPED, self.NOT_FINITE, self.ERROR]
+    for trial in range(300):
+      rate = rng.choice([0.01, 0.03, 0.08, 0.2, 0.5])
+      weights = np.array([1 - rate, rate * 0.6, rate * 0.3, rate * 0.05, rate * 0.05])
+      statuses = [str(s) for s in rng.choice(kinds, size=int(rng.integers(5, 700)), p=weights / weights.sum())]
+      self.assertEqual(rules(scored(statuses)), pinned(statuses), trial)
+
+  def test_the_warmup_hides_nothing_from_the_handover_rules(self):
+    frames, _ = paced(lambda index: 48.0 if index == 5 else 20.0, n=100)
+    for warmup in (0, 10, 25, 99):
+      summary = timing.summarize(frames, THRESHOLDS, warmup)
+      self.assertEqual(([(e['index'], e['rule']) for e in summary['handovers']], summary['would_hold_big_model']), ([(5, 'proving')], False), warmup)
+
+  def test_a_run_with_one_held_frame_in_its_first_second_no_longer_passes_require_hold(self):
+    real = cli.SyntheticBackend
+    for sixth_ms, code in ((48.0, 1), (20.0, 0)):
+      backend = lambda latency_ms, ms=sixth_ms: real(lambda index: ms if index == 5 else 20.0)   # noqa: E731
+      with mock.patch.object(cli, 'SyntheticBackend', backend), contextlib.redirect_stderr(io.StringIO()) as said:
+        self.assertEqual(cli.main(['bench', '--backend', 'synthetic', '--rate', '20', '--n', '40', '--warmup', '25', '--require-hold']), code, said.getvalue())
+      self.assert_in(f"handovers a comma would have made: {code}", said.getvalue())
+      self.assertEqual('REJECTED: a comma would have handed back to the small model' in said.getvalue(), bool(code))
+
+  def test_the_frame_counts_are_the_pinned_ones(self):
+    thresholds = timing.Thresholds.from_pins(pins.load())
+    self.assertEqual((thresholds.settling_frames, thresholds.proving_frames), (3, 20))
+    self.assertEqual((timing.Thresholds().settling_frames, timing.Thresholds().proving_frames), (3, 20))
+    with self.assertRaisesRegex(ValueError, '21 settling frames among 20 proving frames'):
+      timing.handovers(held({1}, 10), timing.Thresholds(settling_frames=21))
+
+  @unittest.skipUnless(JETLINK_DIR, 'set JETLINK_DIR to the pinned JetLink checkout to read its constants')
+  def test_the_pins_and_the_reference_here_are_the_checkouts_own_numbers(self):
+    assert JETLINK_DIR is not None
+    source = (Path(JETLINK_DIR) / 'jetlink' / 'openpilot' / 'model_state.py').read_text()
+    numbers = {name: float(value) for name, value in re.findall(r'^([A-Z_]+) = ([0-9.]+)$', source, re.MULTILINE)}
+    thresholds = timing.Thresholds.from_pins(pins.load())
+    self.assertEqual((numbers['SETTLING_FRAMES'], numbers['PROVING_FRAMES'], numbers['HOLDS_IN_A_ROW'], numbers['HOLDS_ALLOWED'], numbers['HOLD_WINDOW'],
+                      numbers['HOLD_FRAME'] * 1e3),
+                     (thresholds.settling_frames, thresholds.proving_frames, thresholds.late_in_a_row, thresholds.late_allowed,
+                      thresholds.late_window_s, thresholds.late_ms))
+    self.assertEqual((PinnedHolds.SETTLING_FRAMES, PinnedHolds.PROVING_FRAMES, PinnedHolds.HOLDS_IN_A_ROW, PinnedHolds.HOLDS_ALLOWED,
+                      PinnedHolds.HOLD_WINDOW), tuple(numbers[name] for name in ('SETTLING_FRAMES', 'PROVING_FRAMES', 'HOLDS_IN_A_ROW', 'HOLDS_ALLOWED',
+                                                                                 'HOLD_WINDOW')))
+    # and the rule itself is still the text this was written from
+    for line in ('if self._frame_id <= SETTLING_FRAMES:', 'if self._frame_id <= PROVING_FRAMES:', 'while now - self._holds[0] > HOLD_WINDOW:',
+                 'return bool(HOLD_FRAME) and self.client.last_output is not None'):
+      self.assert_in(line, source)
 
 
 class TestANameIsHeldToItsFiles(Case):

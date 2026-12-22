@@ -11,7 +11,8 @@ Three different clocks are kept apart:
     of work has missed, and is scored late. `slot_latency_ms` is slot to reply; `latency_ms` is send to reply, the
     host's own time; the send's lateness is reported separately as the send slip.
   * a held frame is one with nothing new to publish at the deadline. Five in a row, or more than twenty in ten
-    seconds, and a comma hands back to the small model: `behind`.
+    seconds, and a comma hands back to the small model: `behind`. A model that has just joined is held to more:
+    after its first three frames, any held frame among its first twenty hands back (handovers()).
   * a lost link is JetLink's client deadline: a frame out for 0.2 s with no answer. A bench told to stop waiting
     sooner than that has only timed out; that frame is held, not lost.
 
@@ -57,6 +58,8 @@ class Thresholds:
   late_allowed: int = 20
   late_window_s: float = 10.0
   lost_s: float = 0.2
+  settling_frames: int = 3    # a model's first frames after a join, which never hand back
+  proving_frames: int = 20    # and the frames up to this one, among which any held frame does
   comma_rate_hz: float = 20.0   # the one rate the handover rules were written for; `rate_hz` is the rate of this run
 
   @classmethod
@@ -140,11 +143,31 @@ def link_lost(frame: Frame, thresholds: Thresholds) -> bool:
 
 
 def handovers(frames: list[Frame], thresholds: Thresholds) -> list[dict]:
-  """Where a comma would have handed the drive back to the small model, by JetLink's rules.
+  """Where a comma would have handed the drive back to the small model, by JetLink's rules at the pinned commit
+  (jetlink/openpilot/model_state.py, JetlinkModelState.end and _note_hold; joining.py for what follows).
 
-  Every frame that gave the comma nothing new to publish in time counts as held: late, missing, stale, not finite or
-  skipped. `behind` is five held in a row or more than twenty in ten seconds; `lost` is link_lost. After a handover
-  the counters start again, as they do when the big model rejoins.
+  A model's frames are numbered from 1 at each join, and the rules depend on the number:
+
+    * a frame is held when its reply is not back by the late threshold and there is an output to publish again in
+      its place. Until the first reply of the session there is none: a comma waits for that frame, however long up
+      to the client's deadline, and the camera frames that pass meanwhile are dropped, not run. So here a late reply
+      before any output is not a held frame, and a slot skipped while such a frame was out is not a frame of the
+      model at all;
+    * frames 1 to `settling_frames` (3) never hand back, held or not. Their holds are still counted toward the
+      rules below, as upstream counts them;
+    * any held frame from there to frame `proving_frames` (20) hands back at once: `behind`, rule `proving`;
+    * after that, `late_in_a_row` (5) held frames running (`in_a_row`), or more than `late_allowed` (20) within
+      `late_window_s` (`window`);
+    * an output that is not finite hands back on any frame (`bad_output`), and so does a lost link (`lost`,
+      link_lost): neither is a held frame upstream, both end the model's turn.
+
+  After a handover everything starts again, as it does when the big model rejoins: a new session with no output to
+  hold and frame 1 next. The bench goes straight on where a comma would first drive on the small model for a
+  second or more, so handovers after the first say what a model rejoining at once would have met.
+
+  Once there is an output, every slot is a frame: a comma sends one each slot or, with the host still busy, holds
+  without sending. A slot the bench skipped is scored as such a held frame, and so is any reply the bench itself
+  found unusable (stale, malformed, or no reply in a wait shorter than the client's deadline).
 
   The ten seconds are counted in slots, as whole numbers, from each frame's position in the run: 200 slots at 20 Hz.
   Slot times as floats would put the same pattern of held frames inside the window or outside it depending on where
@@ -156,12 +179,19 @@ def handovers(frames: list[Frame], thresholds: Thresholds) -> list[dict]:
   window_slots = round(slots) if math.isfinite(slots) else 0
   if thresholds.rate_hz <= 0 or window_slots < 1 or abs(slots - window_slots) > 1e-9:
     raise ValueError(f"a window of {thresholds.late_window_s:g} s at {thresholds.rate_hz:g} Hz is not a whole number of slots: no handover rule applies")
+  if not 0 <= thresholds.settling_frames <= thresholds.proving_frames:
+    raise ValueError(f"{thresholds.settling_frames} settling frames among {thresholds.proving_frames} proving frames")
   events: list[dict] = []
-  in_a_row = 0
+  number, in_a_row, has_output = 0, 0, False
+  waited_for = True   # was the last frame sent one a comma waits for, having nothing to publish in its place?
   window: deque[int] = deque()
   for frame in frames:
-    lost = link_lost(frame, thresholds)
-    held = frame.status != OK
+    if frame.status == SKIPPED and waited_for:
+      continue   # the comma is still waiting for the session's first reply: a camera frame dropped, not a frame run
+    if frame.status != SKIPPED:
+      waited_for = not has_output
+    number += 1
+    held = frame.status != OK and (has_output or frame.status != LATE)
     if held:
       in_a_row += 1
       window.append(frame.index)
@@ -169,10 +199,24 @@ def handovers(frames: list[Frame], thresholds: Thresholds) -> list[dict]:
       in_a_row = 0
     while window and frame.index - window[0] > window_slots:
       window.popleft()
-    reason = 'lost' if lost else 'behind' if in_a_row >= thresholds.late_in_a_row or len(window) > thresholds.late_allowed else None
-    if reason:
-      events.append({'index': frame.index, 'frame_id': frame.frame_id, 'reason': reason})
-      in_a_row = 0
+    rule = None
+    if link_lost(frame, thresholds):
+      rule = 'lost'
+    elif frame.status == NOT_FINITE:
+      rule = 'bad_output'
+    elif held and number > thresholds.settling_frames:
+      if number <= thresholds.proving_frames:
+        rule = 'proving'
+      elif in_a_row >= thresholds.late_in_a_row:
+        rule = 'in_a_row'
+      elif len(window) > thresholds.late_allowed:
+        rule = 'window'
+    if frame.status in ANSWERED:
+      has_output = True
+    if rule:
+      events.append({'index': frame.index, 'frame_id': frame.frame_id, 'reason': rule if rule in ('lost', 'bad_output') else 'behind',
+                     'rule': rule, 'frame_of_model': number})
+      number, in_a_row, has_output, waited_for = 0, 0, False, True
       window.clear()
   return events
 

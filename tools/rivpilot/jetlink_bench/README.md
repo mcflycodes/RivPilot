@@ -18,7 +18,7 @@ it runs anything at import, or if a weight file, recording or result turns up an
 | JetLink release files | SHA-256 of the macOS DMG and the Linux x86_64 server tarball |
 | Big models | Lebowski, Fairy Tale v1.1, Springbok: comma commit, ONNX SHA-256 and size, as JetLink's model index lists them |
 | Baselines | the Cheddar model and GWM V9: SHA-256 and size of the reference files |
-| Timing rules | 20 Hz, 50 ms budget, 46 ms late threshold, five late in a row or more than twenty in ten seconds, 0.2 s lost link |
+| Timing rules | 20 Hz, 50 ms budget, 46 ms late threshold, three settling and twenty proving frames after a join, five late in a row or more than twenty in ten seconds, 0.2 s lost link |
 
 JetLink itself is never copied into this repository, and never imported from wherever Python happens to find one.
 Every use of it, the loopback stand-in included, goes through one check: `--jetlink-dir` must name a checkout, it
@@ -95,10 +95,8 @@ reports no handovers and no verdict on holding the big model, and `--require-hol
 - Missed deadlines: late replies, replies over the 50 ms budget, and slots that passed while the loop was waiting.
 - Stale replies (an answer for another frame, or the previous output again for a new input), not-finite outputs and
   link failures.
-- The handovers a comma would have made to the small model: `behind` (five held frames in a row, or more than
-  twenty in ten seconds) and `lost`. The ten seconds are counted in whole slots, 200 at 20 Hz, so the same pattern
-  of held frames gives the same handovers wherever in a run it begins. The window ends where JetLink's ends: a held
-  frame exactly ten seconds back still counts, one slot further back does not.
+- The handovers a comma would have made to the small model, by JetLink's rules at the pinned commit (see "Handover
+  rules" below): `behind`, `lost` and `bad_output`, each with the rule that fired and the model's frame number.
 - **Lost link is not any timeout.** JetLink's client abandons a link when a frame has been out 0.2 s with no answer.
   `--hold` is how long the bench waits; set shorter than 0.2 s, a wait that expires is a timeout and a held frame,
   counted separately, not a lost link.
@@ -123,6 +121,50 @@ was sent, in a timed run whether or not outputs are saved and in the state check
 reply's frame and size, not its values, so a server that sent a NaN as a good reply would otherwise pass. Only a
 valid answer moves anything on: the reset that was due, the output the next reply is compared with for staleness,
 the outputs kept.
+
+### Handover rules
+
+These are `JetlinkModelState`'s at the pinned commit, and they depend on how long the model has been driving. Its
+frames are numbered from 1 at each join.
+
+- A frame is **held** when its reply is not back 46 ms into the frame and there is an output to publish again in
+  its place. Until the first reply after a join there is none, so a comma waits for that frame, up to the client's
+  0.2 s, and the camera frames that pass meanwhile are dropped, not run. A slow first frame is therefore not a held
+  frame, and the slots it covers are not frames of the model.
+- **Frames 1 to 3** never hand back, held or not. Their holds still count toward the rules for later frames.
+- **Frames 4 to 20**: any held frame hands back at once (`behind`, rule `proving`). This is the second in which
+  the fork keeps engagement off, and a host has to get through it without holding once.
+- **From frame 21**: five held frames in a row (`in_a_row`), or more than twenty within ten seconds (`window`).
+  The ten seconds are counted in whole slots, 200 at 20 Hz, so the same pattern of held frames gives the same
+  handovers wherever in a run it begins. The window ends where JetLink's ends: a held frame exactly ten seconds
+  back still counts, one slot further back does not.
+- An output that is not finite hands back on any frame (`bad_output`), and so does a lost link (`lost`).
+- After a handover everything starts again, as for the model that rejoins: frame 1, nothing to hold, three
+  settling frames, the proving frames.
+
+`--warmup` changes none of this: it leaves frames out of the time distributions, never out of the handover rules,
+so a held frame in the first second fails `--require-hold` whatever the warmup.
+
+What the bench cannot reproduce of a comma on a real link, and how it scores instead:
+
+- **One frame a slot, on the bench's clock.** A comma times a frame from the start of its warp and runs when a
+  camera frame arrives; the bench times from the slot.
+- **The bench never has two frames out.** Once a comma holds a frame it goes on to the next slot, sends that frame
+  while the last is still unanswered (or, with the host busy, holds without sending) and reads the late reply when
+  it comes. The bench waits for each reply, and scores every slot that passes meanwhile as a held frame. It cannot
+  say whether a host would have answered those frames in time, so a single slow reply costs more held frames here
+  than it might on a comma.
+- **Replies the bench itself finds unusable** (stale, malformed, no reply in a `--hold` shorter than 0.2 s) are
+  scored as held frames. A comma's client fails the link on a reply for the wrong frame or of the wrong size, and
+  cannot see an old output repeated for a new input. Any of these rejects the run in any case.
+- **After a handover a comma drives on its small model** for a second or more before the big model rejoins, with a
+  new hello and a history reset. The bench goes straight on and sends no reset, so handovers after the first say
+  what a model rejoining at once would have met; the first is the one to read.
+- **The frame before the run.** With `--state-check` the host has already run frames when the timed run starts, so
+  its first frame is not a cold host's. A first frame that carries a real warm-up (a Mac's first CoreML frame) is
+  waited for, as above.
+- **Not reproduced at all:** modeld's own hand-back when it has dropped too many camera frames behind the big model,
+  the USB transports, frames sent as datagrams, and the image sent ahead of its request.
 
 The verdict is written into the report and into the outputs file. Outputs of a rejected run are still saved, for
 diagnosis, and say they were rejected; `compare` will not use them.
@@ -375,9 +417,8 @@ tooling cannot check this; whoever chooses the stretches has to.
 - **Rebuilt inputs.** Turn desires are not logged and stay zero, which matters most in turns. Lane-change desires are
   rebuilt from the logged lane-change state. Action times follow this tree's rules, which older builds did not share;
   `--lat-action-t` and `--long-action-t` override them.
-- **Handover rules for a run already under way.** JetLink is stricter with the first frames after a model joins
-  (the first three never hand back; any held frame among the next seventeen does). The bench applies the rules of
-  a run under way to every frame, and so can pass a start that a comma would have handed back on.
+- **Handover rules on an idealised link.** The rules are JetLink's, first frames included, but the bench is not a
+  comma on a cable: see "Handover rules" for what it scores differently.
 - **Empty history at the start.** A replay begins with no history; comparisons leave out the first 100 frames.
 - **CPU arithmetic.** The reference computes in onnxruntime on a CPU. A Mac's CoreML engine computes parts in fp16
   and will differ slightly; `compare --against` reports by how much.

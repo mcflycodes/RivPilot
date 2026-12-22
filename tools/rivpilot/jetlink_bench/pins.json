@@ -32,6 +32,8 @@
     "late_in_a_row": 5,
     "late_allowed": 20,
     "late_window_s": 10.0,
+    "settling_frames": 3,
+    "proving_frames": 20,
     "lost_s": 0.2
   },
   "models": {

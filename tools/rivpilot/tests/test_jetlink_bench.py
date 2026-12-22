@@ -276,15 +276,18 @@ class TestTiming(Case):
                          slot_latency_ms=48.0 if i in held else 30.0) for i in range(n)]
 
   def test_handover_rules(self):
-    self.assertEqual(timing.handovers(self.frames({10, 11, 12, 13}, 100), THRESHOLDS), [])
-    self.assertEqual(timing.handovers(self.frames({10, 11, 12, 13, 14}, 100), THRESHOLDS), [{'index': 14, 'frame_id': 14, 'reason': 'behind'}])
+    # these are the rules for a model under way: all of it past the model's first twenty frames, which have their own
+    self.assertEqual(timing.handovers(self.frames({30, 31, 32, 33}, 100), THRESHOLDS), [])
+    self.assertEqual(timing.handovers(self.frames({30, 31, 32, 33, 34}, 100), THRESHOLDS),
+                     [{'index': 34, 'frame_id': 34, 'reason': 'behind', 'rule': 'in_a_row', 'frame_of_model': 35}])
     # twenty held frames inside ten seconds, never five in a row, are tolerated; the twenty-first is not
-    spread = set(range(0, 160, 8))
+    spread = set(range(24, 184, 8))
     self.assertEqual(len(spread), 20)
-    self.assertEqual(timing.handovers(self.frames(spread, 200), THRESHOLDS), [])
-    self.assertEqual(timing.handovers(self.frames(spread | {164}, 200), THRESHOLDS), [{'index': 164, 'frame_id': 164, 'reason': 'behind'}])
+    self.assertEqual(timing.handovers(self.frames(spread, 220), THRESHOLDS), [])
+    self.assertEqual(timing.handovers(self.frames(spread | {188}, 220), THRESHOLDS),
+                     [{'index': 188, 'frame_id': 188, 'reason': 'behind', 'rule': 'window', 'frame_of_model': 189}])
     # the same twenty-one spread over more than ten seconds are tolerated
-    self.assertEqual(timing.handovers(self.frames(set(range(0, 21 * 12, 12)), 300), THRESHOLDS), [])
+    self.assertEqual(timing.handovers(self.frames(set(range(24, 24 + 21 * 12, 12)), 300), THRESHOLDS), [])
 
   def missing(self, waited_ms: float | None) -> list[timing.Frame]:
     frames = self.frames({50}, 100, timing.MISSING)
@@ -293,7 +296,7 @@ class TestTiming(Case):
     return frames
 
   def test_a_lost_link_is_the_client_deadline_not_any_timeout(self):
-    lost = [{'index': 50, 'frame_id': 50, 'reason': 'lost'}]
+    lost = [{'index': 50, 'frame_id': 50, 'reason': 'lost', 'rule': 'lost', 'frame_of_model': 51}]
     self.assertEqual(timing.handovers(self.missing(200.0), THRESHOLDS), lost)
     self.assertEqual(timing.handovers(self.missing(None), THRESHOLDS), lost)     # how long is unknown: not assumed short
     # a bench that stopped waiting after 100 ms has timed out; the frame is held, the link is not lost
@@ -303,8 +306,8 @@ class TestTiming(Case):
     self.assertEqual((summary['timeouts_short_of_lost_link'], summary['lost_link_frames'], summary['missed_deadlines']), (1, 0, 1))
     self.assertEqual(timing.summarize(self.missing(200.0), THRESHOLDS)['lost_link_frames'], 1)
     # five short timeouts in a row are still a host that is behind
-    behind = self.frames({10, 11, 12, 13, 14}, 40, timing.MISSING)
-    for frame in behind[10:15]:
+    behind = self.frames({30, 31, 32, 33, 34}, 60, timing.MISSING)
+    for frame in behind[30:35]:
       frame.latency_ms, frame.slot_latency_ms, frame.waited_ms = None, None, 46.0
     self.assertEqual([e['reason'] for e in timing.handovers(behind, THRESHOLDS)], ['behind'])
     # a reply that did come, but after the lost-link time, is a lost link; a failed link always is
@@ -405,7 +408,9 @@ class TestPacedRun(Case):
     summary = timing.summarize(frames, THRESHOLDS)
     self.assertEqual(summary['counts'], {timing.OK: 93, timing.LATE: 0, timing.MISSING: 1, timing.STALE: 2, timing.NOT_FINITE: 1,
                                          timing.ERROR: 0, timing.SKIPPED: 3, timing.MALFORMED: 0})
-    self.assertEqual([e['reason'] for e in summary['handovers']], ['lost'])
+    # the link is lost at the missing reply. The model that rejoins is in its first twenty frames at each stale reply,
+    # where one held frame hands back, and an output that is not finite hands back wherever it comes
+    self.assertEqual([(e['index'], e['rule']) for e in summary['handovers']], [(20, 'lost'), (40, 'proving'), (60, 'proving'), (80, 'bad_output')])
     # a stale reply is wrong data delivered: the run is rejected whether or not a handover is being tested
     self.assert_in('2 stale replies', ' '.join(runner.verdict(frames, 100, THRESHOLDS)['problems']))
 
@@ -458,7 +463,8 @@ class TestRunVerdict(Case):
                            clock=clock, sleep=clock.sleep)
     self.assertEqual((len(frames), frames[-1].status), (4, timing.STALE))
     self.assert_in('the run ended here', frames[-1].note)
-    self.assertEqual(timing.handovers(frames, THRESHOLDS), [])   # four frames, one held: no handover, and no evidence either
+    # the fourth frame of a model is the first that hands back if held; the run is rejected for being cut short either way
+    self.assertEqual([(e['index'], e['rule']) for e in timing.handovers(frames, THRESHOLDS)], [(3, 'proving')])
     for require_hold in (False, True):
       verdict = runner.verdict(frames, 1200, THRESHOLDS, require_hold=require_hold)
       self.assertFalse(verdict['passed'])
@@ -1160,9 +1166,13 @@ class TestFailClosed(Case):
         self.assert_in(said, ' '.join(verdict['problems']))
 
   def test_late_replies_alone_are_left_to_the_handover_rules(self):
-    frames, _ = paced(lambda index: 48.0 if index in (5, 20) else 30.0, n=30)
+    frames, _ = paced(lambda index: 48.0 if index in (21, 27) else 30.0, n=30)
     self.assertEqual(statuses(frames).count(timing.LATE), 2)
     self.assertTrue(runner.verdict(frames, 30, THRESHOLDS, require_hold=True)['passed'])
+    # and those rules are stricter with a model's first twenty frames: one late reply among them hands back
+    early, _ = paced(lambda index: 48.0 if index == 5 else 30.0, n=30)
+    self.assertTrue(runner.verdict(early, 30, THRESHOLDS)['passed'])
+    self.assert_in('a comma would have handed back', ' '.join(runner.verdict(early, 30, THRESHOLDS, require_hold=True)['problems']))
 
   def test_a_rate_that_is_not_a_number_is_never_a_passing_run(self):
     frames, _ = paced(n=30)
@@ -1659,7 +1669,8 @@ class TestLoopback(Case):
     self.assertGreaterEqual(len(by_status[timing.SKIPPED]), 3)
     self.assertEqual(by_status[timing.ERROR] + by_status[timing.STALE], [])
     self.assertEqual(frames[-1].status, timing.OK)
-    self.assertEqual([e['reason'] for e in timing.summarize(frames, THRESHOLDS)['handovers']], ['lost'])
+    # the late reply is the model's eleventh frame, the missing one a lost link, the last an output that is not finite
+    self.assertEqual([e['rule'] for e in timing.summarize(frames, THRESHOLDS)['handovers']], ['proving', 'lost', 'bad_output'])
 
   def test_a_reply_for_the_wrong_frame_is_stale_and_ends_the_link(self):
     with self.serve(faults={7: 'stale'}) as server:
