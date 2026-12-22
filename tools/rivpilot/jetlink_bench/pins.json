@@ -1,0 +1,85 @@
+{
+  "_comment": "Identities this tooling was written and checked against. Public facts only: upstream commits, release hashes and comma model hashes.",
+  "jetlink": {
+    "repo": "https://github.com/zoompilot/jetlink.git",
+    "tag": "v0.11.2",
+    "commit": "c4261f1b319141aee654194625a6d95c15c33667",
+    "version": "0.11.2",
+    "protocol": 3,
+    "license": "MIT",
+    "server_onnxruntime": "1.29.0",
+    "release_assets": {
+      "Jetlink-0.11.2-macOS.dmg": {
+        "sha256": "d507894324d7ebef04d819942a4f431bcb63c3b9af1c3306dda381f6f6400358",
+        "nbytes": 15008668
+      },
+      "jetlink-server-0.11.2-linux-x86_64.tar.gz": {
+        "sha256": "092a698823195376d44a26e729ab838aa1ba7b228c259df91047a02bdc2a93d3",
+        "nbytes": 26233594
+      }
+    }
+  },
+  "model_index": {
+    "repo": "https://github.com/zoompilot/jetlink-model-index.git",
+    "commit": "e2b427f49175a761c314f457e9b1f076d36ed61a",
+    "file": "index/v1.json"
+  },
+  "timing": {
+    "_source": "jetlink docs/link-protocol.md and jetlink/openpilot/model_state.py at the pinned commit",
+    "rate_hz": 20,
+    "budget_ms": 50.0,
+    "late_ms": 46.0,
+    "late_in_a_row": 5,
+    "late_allowed": 20,
+    "late_window_s": 10.0,
+    "lost_s": 0.2
+  },
+  "models": {
+    "lebowski": {
+      "name": "Lebowski Model (July 01, 2026)",
+      "role": "big",
+      "ref": "fa0c6876d3cf070e91e25e5353ceadc68a5b3285",
+      "files": {"onnx": {"sha256": "a501760a9d1d5fef0eab2b8c5d122d06124fc26dc8e0782e0aa94b82a208f0ff", "nbytes": 1757355221}},
+      "layout": "queued",
+      "checkpoint": "6f5c8d09-b057-bd3c-f8e8-46daddea14f8/ecc73f48-623f-4207-ad2b-d42e8619f08b",
+      "output_nelem": 2580
+    },
+    "fairy-tale-v1.1": {
+      "name": "Fairy Tale Model v1.1 (November 20, 2026)",
+      "role": "big",
+      "ref": "be5faaedf153f7f1d1303d2b74f20b1b784605aa",
+      "files": {"onnx": {"sha256": "be6030a8b0c6a5a0d8b77675c6f1bd652ccfc32c818fbb914b2bc4a8799345b7", "nbytes": 766137036}},
+      "layout": "stateful",
+      "checkpoint": "f22e06e5-3b3f-48d2-a6b9-2f32dc20e707/56320/3f1a78e6-9a79-4d85-b796-1cd573bd5a3a/32768",
+      "output_nelem": 18452
+    },
+    "springbok": {
+      "name": "Springbock Model (December 08, 2026)",
+      "role": "big",
+      "ref": "2acfece9d7154f096c6ea80fb6a12a2923c0fa50",
+      "files": {"onnx": {"sha256": "833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432", "nbytes": 766137036}},
+      "layout": "stateful",
+      "checkpoint": "f22e06e5-3b3f-48d2-a6b9-2f32dc20e707/56320/96459b27-133d-440c-9c50-3eb0f95bcb58/32768",
+      "output_nelem": 18452
+    },
+    "cheddar": {
+      "name": "Cheddar Model (November 05, 2026)",
+      "role": "baseline",
+      "_note": "Small model, never served over JetLink. Hash of the local reference copy; its upstream commit was not re-derived here.",
+      "files": {"onnx": {"sha256": "5520d198bbbe2736b7fbbc432c2d7a97e306db74214aa1677fed70521b9b9eb4", "nbytes": 82558205}},
+      "layout": "stateful",
+      "checkpoint": "c8198a2a-674c-4c0b-af1d-e7c4bb28cbf8/40960/913db007-d376-46a7-8d6a-855911417e8e/16384",
+      "output_nelem": 2580
+    },
+    "gwm-v9": {
+      "name": "GWM V9 (October 21, 2025)",
+      "role": "baseline",
+      "_note": "Small split vision and policy pair, never served over JetLink. Hashes of the local reference copies; their upstream commit was not re-derived here.",
+      "files": {
+        "vision": {"sha256": "8f16d548ea4eb5d01518a9e90d4527cd97c31a84bcaf6f695dead8f0015fecc4", "nbytes": 46271942},
+        "policy": {"sha256": "a5ca2c97f0e6c1feaa39d8452c4467d9e3f7d79b111aa6924f8eac5475dfbe67", "nbytes": 13926324}
+      },
+      "layout": "split"
+    }
+  }
+}

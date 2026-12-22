@@ -1,0 +1,338 @@
+"""The three things a run can be pointed at, behind one interface: a scripted synthetic model, the local CPU
+reference (onnxruntime) and a real JetLink server over TCP.
+
+Each takes one frame as the comma sends it over the link (the warped camera pair as uint8 and the packed floats:
+desire pulse, traffic convention, action times) and answers with the model's output vector, its hidden state
+zeroed as JetLink's client returns it. The server keeps the model's history, so does each backend here.
+
+Only the synthetic backend is self-contained. The reference needs onnxruntime, onnx and the pinned JetLink
+checkout (its staging code is the reference the server is held to); the link needs only the checkout and numpy.
+"""
+import importlib
+import re
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+FRAME_SKIP = 4  # 20 Hz frames per 5 Hz model context step
+
+
+class BackendError(RuntimeError):
+  """The backend cannot go on: the link failed or answered something unusable."""
+
+  def __init__(self, message: str, stale_frame_id: int | None = None):
+    super().__init__(message)
+    self.stale_frame_id = stale_frame_id
+
+
+@dataclass(frozen=True)
+class Layout:
+  """What a frame and its answer look like for one model."""
+  name: str
+  warped_shape: tuple[int, ...]
+  packed_nelem: int
+  output_nelem: int
+  hidden_range: tuple[int, int] | None = None
+  output_slices: dict[str, tuple[int, int]] = field(default_factory=dict)
+
+  @property
+  def warped_nbytes(self) -> int:
+    return int(np.prod(self.warped_shape))
+
+
+@dataclass
+class Reply:
+  output: np.ndarray | None        # None: nothing came back within the hold time
+  frame_id: int | None = None      # the frame the backend says it answered
+  not_finite: bool = False
+  server_ms: float | None = None
+
+
+class Backend:
+  layout: Layout
+  info: dict
+
+  def infer(self, frame_id: int, warped: np.ndarray, packed: np.ndarray, reset: bool, hold_s: float) -> Reply:
+    raise NotImplementedError
+
+  def close(self) -> None:
+    pass
+
+
+def import_jetlink(jetlink_dir: str | Path | None, name: str = 'jetlink') -> Any:
+  """Import a module of the pinned JetLink checkout. It is never vendored here: `jetlink_dir` names the checkout."""
+  if jetlink_dir is not None and str(jetlink_dir) not in sys.path:
+    sys.path.insert(0, str(jetlink_dir))
+  try:
+    return importlib.import_module(name)
+  except ImportError as e:
+    raise BackendError(f"cannot import {name}: pass --jetlink-dir with the pinned checkout (see README.md): {e}") from e
+
+
+def _resolve_slices(slices: dict[str, slice], nelem: int) -> dict[str, tuple[int, int]]:
+  return {name: s.indices(nelem)[:2] for name, s in slices.items()}
+
+
+def layout_from_spec(spec: Any, name: str) -> Layout:
+  """A Layout from JetLink's ModelSpec, whether derived locally from the ONNX or sent by a server."""
+  return Layout(name=name, warped_shape=tuple(spec.warped_shape), packed_nelem=int(spec.packed_nelem),
+                output_nelem=int(spec.output_nelem), hidden_range=spec.hidden_range,
+                output_slices=_resolve_slices(spec.output_slices, int(spec.output_nelem)))
+
+
+# --- synthetic ------------------------------------------------------------------------------------------------
+
+SYNTHETIC_LAYOUT = Layout(name='synthetic', warped_shape=(2, 6, 8, 16), packed_nelem=12, output_nelem=64, hidden_range=(48, 64),
+                          output_slices={'state': (0, 24), 'input': (24, 48), 'hidden_state': (48, 64)})
+
+
+class SyntheticModel:
+  """A small deterministic recurrent model: enough to tell kept state from lost state. Shared with the loopback server."""
+  layout = SYNTHETIC_LAYOUT
+
+  def __init__(self):
+    self.state = np.zeros(24, np.float32)
+
+  def reset(self) -> None:
+    self.state[:] = 0
+
+  def step(self, warped: np.ndarray, packed: np.ndarray) -> np.ndarray:
+    """The whole output vector for one frame, hidden state included."""
+    image = np.asarray(warped, np.uint8).reshape(12, -1).astype(np.float32).mean(axis=1) / np.float32(255)
+    x = np.concatenate([image, np.asarray(packed, np.float32).reshape(-1)[:12]]).astype(np.float32)
+    self.state = (np.float32(0.9) * self.state + np.float32(0.1) * x).astype(np.float32)
+    return np.concatenate([self.state, x, self.state[:16]]).astype(np.float32)
+
+
+class SyntheticBackend(Backend):
+  """The synthetic model with scripted reply times and faults, on an injected clock: a deterministic stand-in for a host.
+
+  `latency_ms(index)` is how long frame `index` takes. `faults` maps a frame index to one of `missing` (no reply),
+  `stale` (the reply names the frame before), `repeat` (the previous output again), `not_finite`, or `error`.
+  """
+
+  def __init__(self, latency_ms: Callable[[int], float] = lambda index: 30.0, faults: dict[int, str] | None = None,
+               sleep: Callable[[float], None] = time.sleep):
+    self.layout = SYNTHETIC_LAYOUT
+    self.info = {'backend': 'synthetic', 'device': 'in-process'}
+    self.model = SyntheticModel()
+    self.latency_ms = latency_ms
+    self.faults = faults or {}
+    self.sleep = sleep
+    self.index = 0
+    self.last_output: np.ndarray | None = None
+
+  def infer(self, frame_id: int, warped: np.ndarray, packed: np.ndarray, reset: bool, hold_s: float) -> Reply:
+    index, fault = self.index, self.faults.get(self.index)
+    self.index += 1
+    if reset:
+      self.model.reset()
+    if fault == 'error':
+      raise BackendError('synthetic link failure')
+    latency = self.latency_ms(index)
+    if fault == 'missing' or latency > hold_s * 1e3:
+      self.sleep(hold_s)
+      return Reply(None)
+    self.sleep(latency / 1e3)
+    if fault == 'not_finite':
+      return Reply(None, frame_id, not_finite=True, server_ms=latency)
+    if fault == 'repeat' and self.last_output is not None:
+      return Reply(self.last_output.copy(), frame_id, server_ms=latency)
+    output = zero_hidden(self.model.step(warped, packed), self.layout)
+    self.last_output = output
+    return Reply(output, frame_id - 1 if fault == 'stale' else frame_id, server_ms=latency)
+
+
+def zero_hidden(output: np.ndarray, layout: Layout) -> np.ndarray:
+  """The output as JetLink's client hands it over: full length, hidden state zeroed since it stays on the server."""
+  out = np.array(output, np.float32).reshape(-1)
+  if layout.hidden_range is not None:
+    out[layout.hidden_range[0]:layout.hidden_range[1]] = 0
+  return out
+
+
+# --- local CPU reference --------------------------------------------------------------------------------------
+
+_ORT_DTYPES = {'tensor(uint8)': np.uint8, 'tensor(float)': np.float32, 'tensor(float16)': np.float16}
+
+
+def _session(path: str | Path, threads: int) -> Any:
+  ort: Any = importlib.import_module('onnxruntime')
+  options = ort.SessionOptions()
+  options.intra_op_num_threads = threads
+  options.inter_op_num_threads = 1
+  options.log_severity_level = 3
+  return ort.InferenceSession(str(path), options, providers=['CPUExecutionProvider'])
+
+
+def _feed(session: Any, values: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+  """Cast and shape each value as the graph declares its input."""
+  return {i.name: np.ascontiguousarray(values[i.name], dtype=_ORT_DTYPES[i.type]).reshape(i.shape) for i in session.get_inputs()}
+
+
+class ReferenceBackend(Backend):
+  """One supercombo ONNX on onnxruntime's CPU provider, staged as JetLink's server stages it.
+
+  A stateful graph (new_img in, state_* fed back from next_state_*) keeps its history in the graph. A queued graph
+  (img, big_img, features_buffer, desire_pulse) is staged by JetLink's own PolicyQueues, the numpy reference its
+  server is held to bit for bit. Either way the state advances only after a frame whose output is all finite.
+  """
+
+  def __init__(self, onnx_path: str | Path, jetlink_dir: str | Path | None, threads: int = 8, name: str | None = None):
+    spec_module = import_jetlink(jetlink_dir, 'jetlink.spec')
+    self.spec = spec_module.spec_from_onnx(str(onnx_path))
+    self.layout = layout_from_spec(self.spec, name or Path(onnx_path).stem)
+    self.session = _session(onnx_path, threads)
+    ort: Any = importlib.import_module('onnxruntime')
+    self.info = {'backend': 'onnxruntime-cpu', 'runtime_version': ort.__version__, 'threads': threads, 'sha256': self.spec.sha256,
+                 'nbytes': self.spec.nbytes, 'checkpoint': self.spec.checkpoint, 'layout': 'stateful' if self.spec.stateful else 'queued'}
+    self.output_names = [o.name for o in self.session.get_outputs()]
+    if self.spec.stateful:
+      self.state = {name: np.zeros(self.spec.input_shapes[name], np.float32) for name in self.spec.state_pairs}
+      self.queues = None
+    else:
+      self.queues = import_jetlink(jetlink_dir, 'jetlink.queues').PolicyQueues(self.spec, dtype=np.float32)
+
+  def _reset(self) -> None:
+    if self.queues is not None:
+      self.queues.reset()
+    else:
+      for value in self.state.values():
+        value[...] = 0
+
+  def infer(self, frame_id: int, warped: np.ndarray, packed: np.ndarray, reset: bool, hold_s: float) -> Reply:
+    if reset:
+      self._reset()
+    t0 = time.perf_counter()
+    packed = np.asarray(packed, np.float32).reshape(-1)
+    if self.queues is not None:
+      values = self.queues.step(np.asarray(warped, np.uint8).reshape(self.spec.warped_shape), packed)
+    else:
+      values = {name: packed[where] for name, (where, _shape) in self.spec.packed_layout.items()}
+      values['new_img'] = warped
+      values.update(self.state)
+    results = dict(zip(self.output_names, self.session.run(None, _feed(self.session, values)), strict=True))
+    output = np.asarray(results['outputs'], np.float32).reshape(-1)
+    server_ms = (time.perf_counter() - t0) * 1e3
+    if not np.isfinite(output).all():
+      return Reply(None, frame_id, not_finite=True, server_ms=server_ms)
+    if self.queues is not None:
+      self.queues.after_run(results)
+    else:
+      self.state = {name: results[fed_by] for name, fed_by in self.spec.state_pairs.items()}
+    return Reply(zero_hidden(output, self.layout), frame_id, server_ms=server_ms)
+
+
+class SplitReferenceBackend(Backend):
+  """An older small model shipped as a vision and a policy ONNX (GWM V9), on onnxruntime's CPU provider.
+
+  JetLink never serves this layout: it is here as a baseline only. Two frames 200 ms apart go to vision; its hidden
+  state joins a 5 Hz features history that goes to the policy with the desire history. The output is vision's
+  vector followed by the policy's, hidden state zeroed; the policy's slices are offset by the vision length.
+  """
+
+  def __init__(self, vision_path: str | Path, policy_path: str | Path, jetlink_dir: str | Path | None, threads: int = 8,
+               name: str = 'split'):
+    meta = import_jetlink(jetlink_dir, 'jetlink.onnx_meta')
+    vision_meta, policy_meta = meta.parse_file(str(vision_path)), meta.parse_file(str(policy_path))
+    self.vision, self.policy = _session(vision_path, threads), _session(policy_path, threads)
+    n_vision, n_policy = int(np.prod(vision_meta.outputs['outputs'])), int(np.prod(policy_meta.outputs['outputs']))
+    slices = {k: v for k, v in _resolve_slices(vision_meta.output_slices, n_vision).items() if k != 'pad'}
+    slices.update({k: (a + n_vision, b + n_vision) for k, (a, b) in _resolve_slices(policy_meta.output_slices, n_policy).items() if k != 'pad'})
+    self.hidden = slices['hidden_state']
+    height, width = vision_meta.inputs['img'][-2:]
+    self.steps = policy_meta.inputs['features_buffer'][1]
+    self.feat_dim = policy_meta.inputs['features_buffer'][2]
+    self.desire_len = policy_meta.inputs['desire_pulse'][2]
+    self.takes_action_t = 'action_t' in policy_meta.inputs
+    self.layout = Layout(name=name, warped_shape=(2, 6, height, width), packed_nelem=self.desire_len + 4,
+                         output_nelem=n_vision + n_policy, hidden_range=self.hidden, output_slices=slices)
+    ort: Any = importlib.import_module('onnxruntime')
+    self.info = {'backend': 'onnxruntime-cpu', 'runtime_version': ort.__version__, 'threads': threads, 'layout': 'split',
+                 'checkpoint': [vision_meta.model_checkpoint, policy_meta.model_checkpoint]}
+    self._reset()
+
+  def _reset(self) -> None:
+    _, _, height, width = self.layout.warped_shape
+    self.img_q = np.zeros((2, FRAME_SKIP + 1, 6, height, width), np.uint8)
+    self.feat_q = np.zeros((FRAME_SKIP * (self.steps - 1) + 1, self.feat_dim), np.float32)
+    self.desire_q = np.zeros((FRAME_SKIP * self.steps, self.desire_len), np.float32)
+
+  def infer(self, frame_id: int, warped: np.ndarray, packed: np.ndarray, reset: bool, hold_s: float) -> Reply:
+    if reset:
+      self._reset()
+    t0 = time.perf_counter()
+    packed = np.asarray(packed, np.float32).reshape(-1)
+    desire, traffic_convention, action_t = packed[:self.desire_len], packed[self.desire_len:self.desire_len + 2], packed[self.desire_len + 2:]
+    img_q = np.concatenate([self.img_q[:, 1:], np.asarray(warped, np.uint8).reshape(2, 1, *self.img_q.shape[2:])], axis=1)
+    desire_q = np.concatenate([self.desire_q[1:], desire[None]])
+    frames = img_q[:, ::FRAME_SKIP].reshape(2, 1, -1, *img_q.shape[3:])
+    vision = np.asarray(self.vision.run(None, _feed(self.vision, {'img': frames[0], 'big_img': frames[1]}))[0], np.float32).reshape(-1)
+    start, stop = self.hidden
+    feat_q = np.concatenate([self.feat_q[1:], vision[start:stop][None]])
+    values = {'desire_pulse': desire_q.reshape(self.steps, FRAME_SKIP, -1).max(axis=1), 'traffic_convention': traffic_convention,
+              'features_buffer': feat_q[::FRAME_SKIP]}
+    if self.takes_action_t:
+      values['action_t'] = action_t
+    policy = np.asarray(self.policy.run(None, _feed(self.policy, values))[0], np.float32).reshape(-1)
+    output = np.concatenate([vision, policy])
+    server_ms = (time.perf_counter() - t0) * 1e3
+    if not np.isfinite(output).all():
+      return Reply(None, frame_id, not_finite=True, server_ms=server_ms)
+    self.img_q, self.desire_q, self.feat_q = img_q, desire_q, feat_q
+    return Reply(zero_hidden(output, self.layout), frame_id, server_ms=server_ms)
+
+
+# --- a JetLink server over TCP --------------------------------------------------------------------------------
+
+_STALE = re.compile(r'inference response frame (\d+), expected (\d+)')
+
+
+class LinkBackend(Backend):
+  """A JetLink server reached as a comma reaches it, through the pinned checkout's own client, over TCP.
+
+  This is the path to a Mac's real backend without a comma: `jetlink-server --listen` on the Mac, this on the same
+  Mac (loopback) or a wired peer. It is not the USB link: the cable, the gadget and the comma's send path are not in it.
+  """
+
+  def __init__(self, host: str, port: int, sha256: str, nbytes: int, jetlink_dir: str | Path | None, onnx_path: str | Path | None = None,
+               name: str = 'link', build_timeout: float = 900.0, progress: Callable[[str, float, str], None] | None = None):
+    client_module = import_jetlink(jetlink_dir, 'jetlink.client')
+    self.protocol = import_jetlink(jetlink_dir, 'jetlink.protocol')
+    self.link_error = import_jetlink(jetlink_dir, 'jetlink.transport.base').LinkError
+    package = import_jetlink(jetlink_dir)
+    try:
+      self.client = client_module.JetlinkClient.open_tcp(host, port, name='rivpilot-jetlink-bench')
+      hello = self.client.hello()
+      spec = self.client.ensure_engine(sha256, nbytes, onnx_path=onnx_path, progress=progress, build_timeout=build_timeout)
+    except (OSError, self.link_error) as e:
+      raise BackendError(f"no usable JetLink server at {host}:{port}: {e}") from e
+    self.layout = layout_from_spec(spec, name)
+    # what the server says it is: the only evidence of which backend and device actually ran
+    self.info = {'backend': hello.get('backend'), 'device': hello.get('device'), 'runtime_version': hello.get('runtime_version'),
+                 'server_version': hello.get('version'), 'client_version': package.__version__, 'protocol': self.protocol.VERSION,
+                 'sha256': spec.sha256, 'nbytes': spec.nbytes, 'checkpoint': spec.checkpoint, 'transport': 'tcp', 'host': host}
+
+  def infer(self, frame_id: int, warped: np.ndarray, packed: np.ndarray, reset: bool, hold_s: float) -> Reply:
+    try:
+      seq = self.client.infer_begin(np.ascontiguousarray(warped, np.uint8), np.ascontiguousarray(packed, np.float32), frame_id=frame_id, reset=reset)
+      output = self.client.infer_end(seq, hold=hold_s)
+    except self.protocol.NotFinite:
+      return Reply(None, frame_id, not_finite=True, server_ms=self.client.last_timings[2] / 1e3)
+    except self.link_error as e:
+      stale = _STALE.search(str(e))
+      raise BackendError(str(e), stale_frame_id=int(stale.group(1)) if stale else None) from e
+    if output is None:
+      return Reply(None)
+    return Reply(np.array(output, np.float32), frame_id, server_ms=self.client.last_timings[2] / 1e3)
+
+  def close(self) -> None:
+    try:
+      self.client.leave(self.protocol.LEAVE_STOPPED)
+    finally:
+      self.client.close()
