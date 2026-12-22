@@ -295,6 +295,13 @@ def _runner_problems(run: dict) -> list[str]:
   return problems
 
 
+def _statuses(run: dict) -> set[str] | None:
+  """The statuses a record's frames have, where it keeps them as this tool writes them (one text each); None where it
+  does not, which the checks of its arrays refuse on their own account."""
+  status = np.asarray(run['status']) if run.get('status') is not None else None
+  return {str(value) for value in status.tolist()} if status is not None and status.ndim == 1 and status.dtype.kind == 'U' else None
+
+
 def provenance(run: dict, label: str = 'the run') -> list[str]:
   """What is missing from, or does not add up in, a run's account of itself. Outputs that do not say in full which
   inputs they answer, which model files, which code made them and whether the run they came from was accepted are
@@ -317,6 +324,10 @@ def provenance(run: dict, label: str = 'the run') -> list[str]:
     problems.append(f"the verdict says the run passed and lists a rejection: {'; '.join(reasons)}")
   elif not verdict['passed'] and not reasons:
     problems.append('the verdict says the run was rejected and gives no reason')
+  elif verdict['passed'] and timing.OK not in (_statuses(run) or {timing.OK}):
+    # what the run's own verdict is held to when it is made (runner.verdict): a run in which no frame was answered in
+    # time does not pass. Late replies in a run that has one on time are kept and compared as they were
+    problems.append('the verdict says the run passed and no frame of it was answered in time: a run is rejected for that when it is made')
   return [f"{label}: {problem}" for problem in problems]
 
 

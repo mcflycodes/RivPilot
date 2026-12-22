@@ -13,10 +13,10 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from tools.rivpilot.jetlink_bench import backends, cli, compare, pins, timing
+from tools.rivpilot.jetlink_bench import backends, cli, compare, pins, runner, timing
 from tools.rivpilot.jetlink_bench.backends import SYNTHETIC_NBYTES, SYNTHETIC_SHA256, BackendError, LinkBackend
 from tools.rivpilot.tests import test_jetlink_bench as base
-from tools.rivpilot.tests.test_jetlink_bench import Case
+from tools.rivpilot.tests.test_jetlink_bench import Case, FakeClock
 from tools.rivpilot.tests.test_jetlink_bench_review3 import quiet_main
 from tools.rivpilot.tests.test_jetlink_bench_review5 import rewritten
 
@@ -170,9 +170,15 @@ class TestTheWriterAndTheReaderOfAMissingReply(Case):
     self.d = Path(self.directory.name)
 
   def written(self, hold: str, name: str | None = None) -> Path:
-    """An outputs file of a paced stand-in run whose thirteenth frame got no reply in `hold` seconds: what the loop writes."""
-    real, path = cli.SyntheticBackend, self.d / (name or f"hold-{hold}.npz")
-    with mock.patch.object(cli, 'SyntheticBackend', lambda latency_ms: real(lambda i: 1.0, {12: 'missing'})):
+    """An outputs file of a paced stand-in run whose thirteenth frame got no reply in `hold` seconds: what the loop
+    writes. The run is on a clock that moves only when something sleeps, so the wait is the hold to the microsecond
+    whatever else the machine is doing."""
+    real, real_run, clock, path = cli.SyntheticBackend, runner.run, FakeClock(), self.d / (name or f"hold-{hold}.npz")
+
+    def run(*args: Any, **kwargs: Any) -> Any:
+      return real_run(*args, clock=clock, sleep=clock.sleep, **kwargs)
+    with mock.patch.object(cli, 'SyntheticBackend', lambda latency_ms: real(lambda i: 1.0, {12: 'missing'}, sleep=clock.sleep)), \
+         mock.patch.object(runner, 'run', run):
       code, said = quiet_main('bench', '--backend', 'synthetic', '--rate', '20', '--n', '30', '--warmup', '5', '--hold', hold, '--save-outputs', str(path))
     self.assertEqual(code, 1, said)   # rejected for the frame with no reply, and written all the same
     return path
@@ -189,14 +195,13 @@ class TestTheWriterAndTheReaderOfAMissingReply(Case):
     return rewritten(source, self.d / name, change)
 
   def test_the_loop_writes_the_send_and_the_wait_and_they_decide_the_rule(self):
-    for hold, rule in (('0.05', 'proving'), ('0.199', 'proving'), ('0.2', 'lost'), ('0.201', 'lost')):
+    for hold, rule in (('0.05', 'proving'), ('0.199', 'proving'), ('0.199999', 'proving'), ('0.2', 'lost'), ('0.200001', 'lost'), ('0.201', 'lost')):
       run = compare.load_outputs(self.written(hold))
       row = run['frame_times'][12]
       self.assertEqual(run['status'][12], timing.MISSING)
       self.assertFalse(row[SENT] != row[SENT] or row[WAITED] != row[WAITED], (hold, row))   # neither is absent
       self.assertTrue(row[LATENCY] != row[LATENCY] and row[FROM_SLOT] != row[FROM_SLOT], (hold, row))
-      self.assertAlmostEqual(row[WAITED], float(hold) * 1e3, delta=30.0)
-      self.assertGreaterEqual(row[WAITED], float(hold) * 1e3 - 1e-6)
+      self.assertEqual(timing.whole_us(row[WAITED]), round(float(hold) * 1e6))
       account = compare.timing_account(run)
       self.assertIs(account['available'], True, (hold, account.get('reason')))
       self.assertEqual([(e['index'], e['rule']) for e in account['handovers']], [(12, rule)], hold)

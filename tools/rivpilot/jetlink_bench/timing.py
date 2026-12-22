@@ -126,6 +126,13 @@ class Frame:
   submission: str | None = None      # what became of the attempt to send (SUBMISSIONS); None when none was made
 
 
+def whole_us(ms: float) -> int:
+  """A time in milliseconds as the whole microseconds it is. The loop takes every time as whole microseconds and keeps
+  it as float milliseconds; every threshold is decided on the microseconds, live and from a saved file alike, so two
+  floats of one microsecond are one time, on one side of a threshold."""
+  return round(ms * 1e3)
+
+
 def classify(latency_ms: float | None, slot_latency_ms: float | None, answered_frame_id: int | None, frame_id: int, not_finite: bool,
              repeated: bool, thresholds: Thresholds) -> tuple[str, str]:
   """One reply's status and a note. `repeated`: the output is the previous frame's, bit for bit, for a different input.
@@ -145,7 +152,7 @@ def classify(latency_ms: float | None, slot_latency_ms: float | None, answered_f
   if thresholds.rate_hz > 0:
     if slot_latency_ms is None:
       raise ValueError('a paced reply needs its time from the slot')
-    if slot_latency_ms > thresholds.late_ms:
+    if whole_us(slot_latency_ms) > whole_us(thresholds.late_ms):
       return LATE, ''
   return OK, ''
 
@@ -153,16 +160,18 @@ def classify(latency_ms: float | None, slot_latency_ms: float | None, answered_f
 def link_lost(frame: Frame, thresholds: Thresholds) -> bool:
   """Would JetLink's client have abandoned the link on this frame? The link failed, or the frame was out for the
   lost-link time with no answer. A wait the bench cut shorter than that is a timeout, not a lost link."""
-  lost_ms = thresholds.lost_s * 1e3
+  lost_us = round(thresholds.lost_s * 1e6)
   if frame.status == ERROR:
     return True
+  # Decided on whole microseconds (whole_us). A frame with no valid answer is lost from the lost-link time itself; a
+  # frame's own reply back at that very microsecond was still in hand, and is lost only after it.
   if frame.status == MISSING:
-    return frame.waited_ms is None or frame.waited_ms >= lost_ms - 1e-6
+    return frame.waited_ms is None or whole_us(frame.waited_ms) >= lost_us
   if frame.status == STALE:
     # an answer for another frame is no answer for this one: the frame was out, unanswered, until that came back, and
     # is held to the lost-link time as a frame with no reply is. One with no time measured is not taken to have been in time.
-    return frame.latency_ms is None or frame.latency_ms >= lost_ms - 1e-6
-  return frame.latency_ms is not None and frame.latency_ms > lost_ms
+    return frame.latency_ms is None or whole_us(frame.latency_ms) >= lost_us
+  return frame.latency_ms is not None and whole_us(frame.latency_ms) > lost_us
 
 
 def handovers(frames: list[Frame], thresholds: Thresholds) -> list[dict]:
@@ -392,7 +401,7 @@ def account_problems(recorded: Any, frames: list[Frame] | None = None) -> list[s
       problems.append(f"frame {f.index} got an answer that was not its own and does not have the time it was sent and the time that answer took")
     elif f.status == SKIPPED and (f.sent_s is not None or f.latency_ms is not None):
       problems.append(f"frame {f.index} was skipped and has a time of being sent or answered")
-    elif thresholds.rate_hz > 0 and f.status in ANSWERED and (f.status == LATE) != ((f.slot_latency_ms or 0.0) > thresholds.late_ms):
+    elif thresholds.rate_hz > 0 and f.status in ANSWERED and (f.status == LATE) != (whole_us(f.slot_latency_ms or 0.0) > whole_us(thresholds.late_ms)):
       problems.append(f"frame {f.index} is {f.status} and was answered {f.slot_latency_ms} ms from its slot")
     elif thresholds.rate_hz > 0 and round(f.slot_s * 1e6) != thresholds.slot_us(f.index):
       problems.append(f"frame {f.index} was not due when its slot at {thresholds.rate_hz:g} Hz is")
@@ -486,8 +495,8 @@ def summarize(frames: list[Frame], thresholds: Thresholds, warmup: int = 10) -> 
     # deadline numbers exist only for a paced run; a frame the comma could not have published on time, for any reason:
     # by the pinned policy's thresholds, at any rate. The requested cadence's own misses are in `cadence`
     'missed_deadlines': len(frames) - counts[OK] if paced else None,
-    'over_budget': int((every_from_slot > thresholds.budget_ms).sum()) if paced else None,
-    'over_late_threshold': int((every_from_slot > thresholds.late_ms).sum()) if paced else None,
+    'over_budget': sum(whole_us(v) > whole_us(thresholds.budget_ms) for v in every_from_slot.tolist()) if paced else None,
+    'over_late_threshold': sum(whole_us(v) > whole_us(thresholds.late_ms) for v in every_from_slot.tolist()) if paced else None,
     'timeouts_short_of_lost_link': counts[MISSING] - sum(f.status == MISSING and link_lost(f, thresholds) for f in frames),
     'lost_link_frames': int(lost) if comma else None,
     'latency_ms': stats(latency),              # send to reply

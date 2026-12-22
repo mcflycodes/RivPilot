@@ -149,6 +149,15 @@ keeps when it came back, and a frame so answered at the lost-link time or later 
 reply is: a comma's client had given the link up by then. A saved stale frame without its send time and that time
 has its timing account refused. A reply that is the frame's own is judged as before.
 
+Every one of these thresholds is decided on whole microseconds, the unit the loop takes its times in and the unit a
+saved file's times are held to: two floats that are one microsecond stand on one side of a threshold, in a run and
+in a file read back. A frame with no valid answer (no reply, or another frame's) is lost from the 200 000th
+microsecond itself; a frame's own reply back in that microsecond is late and not lost, and is lost in the next.
+
+A saved record that says its run passed has at least one frame answered in time, as the run's verdict required
+when it was made: a record of late replies alone that says it passed is refused. Late replies in a run that
+passed are outputs like any other, and are kept and compared.
+
 On the link, the server's own account of the model is held to the same before any frame is sent, the state check's
 included, whether a file was given or the model was asked for by hash alone, pinned or not: its layout must be
 readable as what it names (slices of the widths this tool reads, none over another or over the hidden range), and
