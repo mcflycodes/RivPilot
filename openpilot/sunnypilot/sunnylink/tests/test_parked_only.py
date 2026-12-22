@@ -91,7 +91,7 @@ class TestRulesFromSchema(OpenpilotTestCase):
     for key in ("RivPilotFollowRelaxed", "RivPilotFollowStandard", "RivPilotFollowAggressive", "RivPilotSpeedRelaxed",
                 "RivPilotSpeedStandard", "RivPilotSpeedAggressive", "SPStopDistance", "RivPilotPersonalitySpeedOffset",
                 "SpeedLimitMode", "SpeedLimitOffsetType", "SpeedLimitValueOffset", "LongitudinalManeuverMode",
-                "LateralManeuverMode", "Mads"):
+                "LateralManeuverMode", "RivPilot12VMonitor", "Mads"):
       assert key in rules, key
     assert "LongitudinalPersonality" not in rules
     # every RivPilot key is a real param
@@ -144,6 +144,7 @@ class TestOnroadEvaluation(OpenpilotTestCase):
     assert not writable_onroad(chains, Inputs(brand="mock"))  # not recognized at start: may be a Rivian
     assert not writable_onroad(chains, Inputs(brand=""))
     assert not writable_onroad(parked_only.RIVPILOT_PARKED_RULES["RivPilotFollowStandard"], Inputs(brand="toyota"))
+    assert not writable_onroad(parked_only.RIVPILOT_PARKED_RULES["RivPilot12VMonitor"], Inputs(brand="toyota"))
 
   def test_not_offroad_is_writable_onroad(self):
     assert writable_onroad([[{"type": "not", "condition": OFFROAD}]], Inputs())

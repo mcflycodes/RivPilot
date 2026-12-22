@@ -227,7 +227,7 @@ class TestSaveParamsParkedOnly(OpenpilotTestCase):
 
   def test_rivpilot_settings_parked_only(self):
     writes = {"RivPilotFollowStandard": _b64("-10"), "RivPilotSpeedAggressive": _b64("20"), "SPStopDistance": _b64("50"),
-              "RivPilotPersonalitySpeedOffset": _b64("0")}
+              "RivPilotPersonalitySpeedOffset": _b64("0"), "RivPilot12VMonitor": _b64("1")}
     for key, value in writes.items():
       self._drive(True)
       with self.assertRaisesRegex(RemoteWriteRefused, key):
@@ -238,6 +238,7 @@ class TestSaveParamsParkedOnly(OpenpilotTestCase):
     assert self.params.get("RivPilotFollowStandard") == -10
     assert self.params.get("SPStopDistance") == 50
     assert self.params.get("RivPilotPersonalitySpeedOffset") is False
+    assert self.params.get("RivPilot12VMonitor") is True
 
   def test_camera_speed_settings_parked_only_on_rivian(self):
     writes = {"SpeedLimitMode": _b64("3"), "SpeedLimitOffsetType": _b64("2"), "SpeedLimitValueOffset": _b64("10")}

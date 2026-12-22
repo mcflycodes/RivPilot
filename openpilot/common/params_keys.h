@@ -100,6 +100,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"Offroad_ConnectivityNeeded", {CLEAR_ON_MANAGER_START, JSON}},
     {"Offroad_ConnectivityNeededPrompt", {CLEAR_ON_MANAGER_START, JSON}},
     {"Offroad_ExcessiveActuation", {PERSISTENT, JSON}},
+    {"Offroad_RivPilot12VLow", {PERSISTENT, JSON}},  // kept until cleared on the device, so it is seen after the next drive
     {"Offroad_PandaRecoveryFailed", {CLEAR_ON_MANAGER_START, JSON}},
     {"Offroad_Recalibration", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION, JSON}},
     {"Offroad_TemperatureTooHigh", {CLEAR_ON_MANAGER_START, JSON}},
@@ -296,6 +297,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"RivPilotSpeedAggressive", {PERSISTENT | BACKUP, INT, "15"}},  // percent
     {"SPStopDistance", {PERSISTENT | BACKUP, INT, "60"}},  // decimetres
     {"RivPilotPersonalitySpeedOffset", {PERSISTENT | BACKUP, BOOL, "1"}},
+    {"RivPilot12VMonitor", {PERSISTENT | BACKUP, BOOL, "0"}},  // parked 12 V monitor, system/hardware/twelve_volt.py
     {"SpeedLimitOffsetType", {PERSISTENT | BACKUP, INT, "0"}},
     {"SpeedLimitPolicy", {PERSISTENT | BACKUP, INT, "3"}},
     {"SpeedLimitValueOffset", {PERSISTENT | BACKUP, INT, "0"}},

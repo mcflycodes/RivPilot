@@ -101,6 +101,11 @@ class AbstractAlert(Widget, ABC):
       if self.dismiss_callback:
         self.dismiss_callback()
 
+    def twelve_volt_callback():
+      self.params.remove("Offroad_RivPilot12VLow")
+      if self.dismiss_callback:
+        self.dismiss_callback()
+
     self.dismiss_btn = ActionButton(lambda: tr("Close"))
 
     self.snooze_btn = ActionButton(lambda: tr("Snooze Update"), style=ButtonStyle.DARK)
@@ -108,6 +113,10 @@ class AbstractAlert(Widget, ABC):
 
     self.excessive_actuation_btn = ActionButton(lambda: tr("Acknowledge Excessive Actuation"), style=ButtonStyle.DARK, min_width=800)
     self.excessive_actuation_btn.set_click_callback(excessive_actuation_callback)
+
+    self.twelve_volt_btn = ActionButton(lambda: tr("Clear 12 V Alert"), style=ButtonStyle.DARK, min_width=600)
+    self.twelve_volt_btn.set_click_callback(twelve_volt_callback)
+    self.twelve_volt_btn.set_visible(False)
 
     self.reboot_btn = ActionButton(lambda: tr("Reboot and Update"), min_width=600)
     self.reboot_btn.set_click_callback(lambda: HARDWARE.reboot())
@@ -195,6 +204,11 @@ class AbstractAlert(Widget, ABC):
       self.excessive_actuation_btn.set_position(actuation_x, footer_y)
       self.excessive_actuation_btn.render()
 
+    elif self.twelve_volt_btn.is_visible:
+      twelve_volt_x = rect.x + rect.width - AlertConstants.MARGIN - self.twelve_volt_btn.rect.width
+      self.twelve_volt_btn.set_position(twelve_volt_x, footer_y)
+      self.twelve_volt_btn.render()
+
     elif self.snooze_btn.is_visible:
       snooze_x = rect.x + rect.width - AlertConstants.MARGIN - self.snooze_btn.rect.width
       self.snooze_btn.set_position(snooze_x, footer_y)
@@ -213,6 +227,7 @@ class OffroadAlert(AbstractAlert):
     active_count = 0
     connectivity_needed = False
     excessive_actuation = False
+    twelve_volt = False
 
     for alert_data in self.sorted_alerts:
       text = ""
@@ -233,8 +248,13 @@ class OffroadAlert(AbstractAlert):
       if alert_data.key == "Offroad_ExcessiveActuation" and alert_data.visible:
         excessive_actuation = True
 
+      if alert_data.key == "Offroad_RivPilot12VLow" and alert_data.visible:
+        twelve_volt = True
+
     self.excessive_actuation_btn.set_visible(excessive_actuation)
     self.snooze_btn.set_visible(connectivity_needed and not excessive_actuation)
+    # the footer has one slot on the right: the stock buttons keep it, the 12 V clear button takes it when free
+    self.twelve_volt_btn.set_visible(twelve_volt and not excessive_actuation and not connectivity_needed)
     return active_count
 
   def get_content_height(self) -> float:

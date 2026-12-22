@@ -53,6 +53,9 @@ RIVPILOT_PARKED_RULES: ParkedRules = {
   # maneuver test modes swap plannerd for a maneuver process the moment they change while driving
   "LongitudinalManeuverMode": [_PARKED],
   "LateralManeuverMode": [_PARKED],
+  # twelve_volt.py: the parked 12 V monitor changes when the device powers down. The device screens lock it while
+  # driving, on every car.
+  "RivPilot12VMonitor": [_PARKED],
 }
 
 

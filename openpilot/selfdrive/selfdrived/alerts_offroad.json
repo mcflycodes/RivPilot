@@ -77,6 +77,11 @@
     "severity": 1,
     "_comment": "Set extra field to lateral or longitudinal."
   },
+  "Offroad_RivPilot12VLow": {
+    "text": "12 V battery ran low while parked: %1. Check the 12 V battery, and have it tested if this repeats.",
+    "severity": 1,
+    "_comment": "RivPilot parked 12 V monitor. Set extra field to the time and what happened."
+  },
   "Offroad_TiciSupport": {
     "text": "<b>Unsupported branch detected</b> - The current version of <b><u>%1</u></b> branch is no longer supported on the comma three. Please go to <b>[Device > Software]</b> and install a supported branch with <b><u>-tici</u></b> in the branch name for the comma three.",
     "severity": 1,

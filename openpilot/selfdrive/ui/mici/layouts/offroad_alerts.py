@@ -351,6 +351,8 @@ class MiciOffroadAlerts(NavScroller):
       alert_item = AlertItem(alert_data)
       if key == "Offroad_ExcessiveActuation":
         alert_item.set_click_callback(self._confirm_uninstall)
+      elif key == "Offroad_RivPilot12VLow":  # tap to clear the parked 12 V alert
+        alert_item.set_click_callback(lambda k=key: self.params.remove(k))
       self.alert_items.append(alert_item)
       self._scroller.add_widget(alert_item)
 

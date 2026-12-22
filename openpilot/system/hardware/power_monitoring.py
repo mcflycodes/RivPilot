@@ -5,6 +5,7 @@ from openpilot.common.params import Params
 from openpilot.common.hardware import HARDWARE
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.system.statsd import statlog
+from openpilot.system.hardware import twelve_volt
 
 CAR_VOLTAGE_LOW_PASS_K = 0.011 # LPF gain for 45s tau (dt/tau / (dt/tau + 1))
 
@@ -33,6 +34,8 @@ class PowerMonitoring:
 
     # Reset capacity if it's low
     self.car_battery_capacity_uWh = max((CAR_BATTERY_CAPACITY_uWh / 10), car_battery_capacity_uWh)
+
+    self.twelve_volt = twelve_volt.TwelveVoltMonitor()
 
   # Calculation tick
   def calculate(self, voltage: float | None, ignition: bool):
@@ -111,10 +114,47 @@ class PowerMonitoring:
       return 0 < param * 60 <= offroad_time
     return offroad_time > MAX_TIME_OFFROAD_S
 
+  # RivPilot parked 12 V monitor: log the car's 12 V while it is off. Does nothing with the setting off.
+  def monitor_12v(self, voltage: float | None, ignition: bool) -> None:
+    try:
+      if self.params.get_bool(twelve_volt.PARAM):
+        self.twelve_volt.update(voltage, self.car_voltage_mV, ignition, time.monotonic(), twelve_volt.wall_time())
+      elif self.twelve_volt.active:
+        self.twelve_volt.stop(twelve_volt.wall_time())
+    except Exception:
+      cloudlog.exception("12 V monitor update failed")
+
+  # With the 12 V monitor on: stay on while parked, with no offroad time limit and no energy estimate, until the
+  # filtered 12 V stays below its floor (or drops below the hard floor). Every other gate is the stock one.
+  def _should_shutdown_12v(self, ignition: bool, in_car: bool, offroad_timestamp: float, started_seen: bool) -> bool:
+    now = time.monotonic()
+    offroad_time = (now - offroad_timestamp)
+    reason = self.twelve_volt.low_voltage_reason(self.car_voltage_mV)
+    low_voltage_shutdown = reason is not None and offroad_time > VOLTAGE_SHUTDOWN_MIN_OFFROAD_TIME_S
+    low_voltage_shutdown &= not ignition
+    low_voltage_shutdown &= (not self.params.get_bool("DisablePowerDown"))
+    low_voltage_shutdown &= in_car
+    low_voltage_shutdown &= offroad_time > DELAY_SHUTDOWN_TIME_S
+    low_voltage_shutdown &= started_seen or (now > MIN_ON_TIME_S)
+    should_shutdown = low_voltage_shutdown or self.params.get_bool("ForcePowerDown")
+    should_shutdown &= started_seen or (now > MIN_ON_TIME_S)
+    if low_voltage_shutdown and reason is not None:
+      try:
+        self.twelve_volt.record_shutdown(twelve_volt.wall_time(), self.car_voltage_mV, reason)
+      except Exception:
+        cloudlog.exception("12 V monitor could not record the shutdown")
+    return should_shutdown
+
   # See if we need to shutdown
   def should_shutdown(self, ignition: bool, in_car: bool, offroad_timestamp: float | None, started_seen: bool):
     if offroad_timestamp is None:
       return False
+
+    if self.params.get_bool(twelve_volt.PARAM):
+      try:
+        return self._should_shutdown_12v(ignition, in_car, offroad_timestamp, started_seen)
+      except Exception:
+        cloudlog.exception("12 V monitor shutdown check failed, using the stock rules")
 
     now = time.monotonic()
     should_shutdown = False
