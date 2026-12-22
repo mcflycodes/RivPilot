@@ -123,14 +123,16 @@ def redact_unknown(text, secrets=()):
   return LONG_RUN_RE.sub(lambda m: m.group(0) if NOT_A_NUMBER_RE.fullmatch(m.group(0)) else "[withheld]", redact(text, secrets))
 
 
-def redact_all(value, secrets=()):
-  """Every text in a result, keys included: a label or a scenario id is written back as it came in otherwise."""
+def redact_all(value, secrets=(), hide=None):
+  """Every text in a result, keys included: a label or a scenario id is written back as it came in otherwise.
+  hide: how a text is cleared, redact unless the car's number is not known (redact_unknown)."""
+  hide = hide or redact
   if isinstance(value, str):
-    return redact(value, secrets)
+    return hide(value, secrets)
   if isinstance(value, dict):
-    return {redact_all(k, secrets): redact_all(v, secrets) for k, v in value.items()}
+    return {redact_all(k, secrets, hide): redact_all(v, secrets, hide) for k, v in value.items()}
   if isinstance(value, list | tuple):
-    return [redact_all(v, secrets) for v in value]
+    return [redact_all(v, secrets, hide) for v in value]
   return value
 
 
@@ -447,6 +449,7 @@ class Replay:
       # the samples that show it, for the port to hold against the time of its own messages, and the cycles
       # they cover at the car port's rate
       card["lateral_permission"] = {"shown": permission, "max_age": int(START_EVIDENCE_MAX_AGE_S * 1e9),
+                                    "until": int(t_first + PERMISSION_EVIDENCE_MAX_AGE_S * 1e9),
                                     "frames": int(PERMISSION_EVIDENCE_MAX_AGE_S * CARD_HZ), "same_build": bool(self.job.get("made_recording"))}
     else:
       self.notes.append(f"warm start: the steering permission is not taken from the recording: {why_not}")
@@ -817,12 +820,13 @@ def run(job):
   out_dir = Path(job["out_dir"])
   out_dir.mkdir(parents=True, exist_ok=True)
   # nothing of an earlier run may be taken for this one's result
-  for stale in ("signals.npz", "recording.npz", "meta.json"):
+  for stale in ("signals.npz", "recording.npz", RECEIPT, "meta.json"):
     (out_dir / stale).unlink(missing_ok=True)
   meta = {"scenario": job["id"], "build": job["build"], "nonce": job.get("nonce"), "status": "error", "notes": []}
   stderr_store = {}
   secrets = []
-  hide = redact_unknown  # until the car is read, its number cannot be looked for by value
+  # until the car is read its number cannot be looked for by value, and neither can it when the car has none on record
+  hide = redact_unknown
   try:
     window = job.get("window") or [None, None]
     pre, post = float(job.get("pre_roll_s", 0.0)), float(job.get("post_roll_s", 0.0))
@@ -835,7 +839,8 @@ def run(job):
       raise RuntimeError("no CAN in the replay range")
     brand, fingerprint, recorded, dbc_name, vin = car_identity(msgs)
     secrets.append(vin)
-    hide = redact  # the car is read: its number is known, or it has none
+    if vin:
+      hide = redact  # the car is read and its number is known: it is looked for by value from here on
     if job.get("tell_runner"):
       # for the runner, which filters what this worker and its processes print and has only this to go by
       print(SECRETS_LINE + json.dumps([vin] if vin else []), flush=True)
@@ -855,6 +860,10 @@ def run(job):
     # The recording's side is whole before any process is replayed. It is kept by itself, so that a replay
     # that fails after this still says what the truck did on the road.
     meta["recording_sha256"] = save_arrays(out_dir, "recording.npz", arrays)
+    # And it is vouched for at once, in one step: this worker's result is written last, and a worker that is
+    # killed while it replays writes none. The receipt holds digests and the run's nonce, nothing else.
+    receipt = {key: meta[key] for key in ("nonce", "recording_sha256", "segments_sha256")}
+    write_atomic(out_dir / RECEIPT, json.dumps(receipt, sort_keys=True).encode())
     replay = Replay(job, msgs)
     stages = job.get("stages") or [["card", "radard", "plannerd", "controlsd"], ["paramsd"]]
     for names in stages:
@@ -885,8 +894,11 @@ def run(job):
       (out_dir / f"{name}.stderr.txt").write_text(hide(captured.get("err", "")[-20000:], secrets))
   meta["seconds"] = round(time.monotonic() - t_start, 1)
   # last, and in one step: a worker that dies before this line leaves no result at all
-  write_atomic(out_dir / "meta.json", json.dumps(redact_all(meta, secrets), indent=1, sort_keys=True).encode())
+  write_atomic(out_dir / "meta.json", json.dumps(redact_all(meta, secrets, hide), indent=1, sort_keys=True).encode())
   return meta["status"] == "ok"
+
+
+RECEIPT = "recording.json"
 
 
 def save_arrays(out_dir, name, arrays):

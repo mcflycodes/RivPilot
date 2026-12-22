@@ -37,7 +37,7 @@ if str(ROOT) not in sys.path:
   sys.path.insert(0, str(ROOT))
 
 from tools.rivpilot.gate import compare, manifest as manifest_lib, report as report_lib
-from tools.rivpilot.gate.inbuild.worker import SECRETS_LINE, redact, redact_unknown
+from tools.rivpilot.gate.inbuild.worker import RECEIPT, SECRETS_LINE, redact, redact_unknown
 from tools.rivpilot.gate.metrics import Signals
 from tools.rivpilot.gate.wire import WIRE_PROFILES
 
@@ -197,6 +197,8 @@ class Recordings:
     self.asking = threading.Lock()
     self.identified: set[tuple] = set()
     self.not_identified: set[tuple] = set()
+    # recordings a worker read the car of and found no number for: nothing more to ask, and nothing to look for
+    self.without_number: set[tuple] = set()
 
   @property
   def unidentified(self) -> int:
@@ -208,6 +210,13 @@ class Recordings:
     if key is not None:
       with self.lock:
         (self.identified if did else self.not_identified).add(key)
+
+  def has_none(self, key: tuple | None, found: bool | None = None) -> bool:
+    """A worker read the car of this recording and the recording gives no number for it. found: note that."""
+    with self.lock:
+      if key is not None and found:
+        self.without_number.add(key)
+      return key is not None and key in self.without_number
 
   def knows(self, key: tuple | None) -> bool:
     """This run knows the number of the car of this recording, so it can be taken out wherever it stands."""
@@ -333,8 +342,25 @@ def reusable(out_dir: Path, key: str | None) -> dict | None:
     meta = read_json(out_dir / "meta.json")
     if key is None or meta is None or meta.get("key") != key or meta.get("status") != "ok":
       return None
+    if start_report(meta) is None:
+      return None  # it does not say how its replay started: replayed again, never taken as started as recorded
     signals = read_signals(out_dir / "signals.npz", meta.get("signals_sha256"))
   return None if signals is None else {**meta, SIGNALS: signals}
+
+
+NO_START_REPORT = "the replay's result does not say whether it started in the recorded state"
+
+
+def start_report(meta: Mapping) -> list[str] | None:
+  """What a replay's result says about not having started in the recorded state: a list, empty when it did.
+  None when the result does not say. A result without it is not one of a replay that started as recorded."""
+  said = meta.get("unsettled")
+  return list(said) if isinstance(said, list) and all(isinstance(why, str) for why in said) else None
+
+
+def unsettled(meta: Mapping) -> list[str]:
+  said = start_report(meta)
+  return [NO_START_REPORT] if said is None else said
 
 
 def kill_group(proc: subprocess.Popen) -> None:
@@ -360,7 +386,8 @@ def copy_redacted(source, log_path: Path, recordings: Recordings, key: tuple | N
   have. The worker knows the car's own number and says so on a line of its own; that line is not written, and
   from then on the number is taken out wherever it stands. Until that line comes the number is not known and
   cannot be looked for: a line written before it, or by a worker that never read the car, is written without
-  any run of letters and digits that could hold the number. key names the recording, so the run knows whose
+  any run of letters and digits that could hold the number. The same goes for a car the recording gives no
+  number for. key names the recording, so the run knows whose
   car it was told of."""
   known = False
   with open(log_path, "w") as log:
@@ -369,9 +396,15 @@ def copy_redacted(source, log_path: Path, recordings: Recordings, key: tuple | N
         line = raw.decode(errors="replace")
         if line.startswith(SECRETS_LINE):
           with contextlib.suppress(ValueError):
-            recordings.learn(json.loads(line[len(SECRETS_LINE):]))
-            recordings.told(key)
-            known = True
+            texts = json.loads(line[len(SECRETS_LINE):])
+            recordings.learn(texts if isinstance(texts, list) else [])
+            # a car without a number on record is not a car whose number is known: nothing can be looked for
+            # by value then, and what is written about it stays as careful as before the line came
+            if isinstance(texts, list) and any(isinstance(text, str) and len(text) >= 6 for text in texts):
+              recordings.told(key)
+              known = True
+            elif texts == []:
+              recordings.has_none(key, True)
           continue
         log.write(redact(line, recordings.secrets()) if known else redact_unknown(line, recordings.secrets()))
         log.flush()
@@ -419,7 +452,7 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
         signals_path.unlink(missing_ok=True)
         write_json(meta_path, out, recordings.secrets(), unknown=not recordings.knows(car))
       # what the worker had read of the recording before it failed, for this run only: it is never kept
-      return {**out, **({RECORDED: recorded, "segments_sha256": meta.get("segments_sha256")} if recorded is not None else {})}
+      return {**out, **recorded}
     meta["key"] = key
     with published(out_dir):
       write_whole(signals_path, signals)
@@ -443,7 +476,7 @@ def identify(build: dict, job: dict, out_dir: Path, timeout_s: float, recordings
   key = tuple(job["segments"])
   # one at a time: a recording one build has told of is not asked for again, one it could not tell of is
   with recordings.asking:
-    if recordings.knows(key):
+    if recordings.knows(key) or recordings.has_none(key):
       return
     own = out_dir / f"identify-{secrets.token_hex(16)}"
     own.mkdir()
@@ -456,7 +489,7 @@ def identify(build: dict, job: dict, out_dir: Path, timeout_s: float, recordings
 
 
 def replay_in(own: Path, build: dict, job: dict, nonce: str, timeout_s: float, recordings: Recordings
-              ) -> tuple[dict, bytes | None, str | None, bytes | None]:
+              ) -> tuple[dict, bytes | None, str | None, dict]:
   """Run the worker in this invocation's directory: its result, its signals, why there is none, and what it
   kept of the recording alone when there is none."""
   segments = [recordings.identity(s) for s in job["segments"]]
@@ -505,18 +538,23 @@ def work_in(own: Path, build: dict, job: dict, timeout_s: float, recordings: Rec
   return failure
 
 
-def checked_result(own: Path, nonce: str, segments: list, failure: str | None) -> tuple[dict, bytes | None, str | None, bytes | None]:
+def checked_result(own: Path, nonce: str, segments: list, failure: str | None) -> tuple[dict, bytes | None, str | None, dict]:
   """What a worker left in its directory, taken only if it is this run's and whole: its result, its signals,
   why there are none, and then the recording's side by itself if the worker got that far.
 
-  The recording's side is taken under the same conditions as a result: the worker's own result names this
-  run's nonce, the digest of the file and the recording bytes it read, and those are the bytes this run knows."""
+  The recording's side is taken under the same conditions as a result: something the worker wrote names this
+  run's nonce, the digest of the file and the recording bytes it read, and those are the bytes this run knows.
+  That is its result, or, from a worker that died before it wrote one, the receipt it left when it had read
+  the recording."""
+  def segments_of(source: dict) -> tuple[bool, bool]:
+    read = source.get("segments_sha256")
+    named = isinstance(read, list) and len(read) == len(segments) and all(isinstance(d, str) and len(d) == 64 for d in read)
+    return named, named and any(known is not None and known != got for known, got in zip(segments, read, strict=True))
+
   found = read_json(own / "meta.json")
   meta: dict = found if found is not None and found.get("nonce") == nonce else {}
   signals = None
-  read = meta.get("segments_sha256")
-  named = isinstance(read, list) and len(read) == len(segments) and all(isinstance(d, str) and len(d) == 64 for d in read)
-  changed = named and any(known is not None and known != got for known, got in zip(segments, read, strict=True))
+  named, changed = segments_of(meta)
   if failure is None and not meta:
     failure = "worker wrote no result for this run, see worker.log"
   elif meta and meta.get("status") != "ok":
@@ -530,9 +568,18 @@ def checked_result(own: Path, nonce: str, segments: list, failure: str | None) -
     elif changed:
       # the digest this run took of the recording is the one its replays are kept and compared under
       signals, failure = None, "the recording is not the one this run first read: it changed while the gate ran"
-  recorded = None
-  if signals is None and meta and named and not changed:
-    recorded = read_signals(own / "recording.npz", meta.get("recording_sha256"))
+  recorded: dict = {}
+  if signals is None:
+    # A result of this run speaks for the worker, whatever it says. The receipt speaks only for a worker that
+    # left no result: it is never a second chance for what a result does not vouch for.
+    source = meta
+    if not meta:
+      receipt = read_json(own / RECEIPT)
+      source = receipt if receipt is not None and receipt.get("nonce") == nonce else {}
+    named, changed = segments_of(source)
+    data = read_signals(own / "recording.npz", source.get("recording_sha256")) if named and not changed else None
+    if data is not None:
+      recorded = {RECORDED: data, "segments_sha256": source["segments_sha256"]}
   return meta, signals, failure, recorded
 
 
@@ -695,7 +742,7 @@ def main(argv=None) -> int:
       with (np.load(io.BytesIO(by_task[("baseline", scenario["id"])][SIGNALS]), allow_pickle=False) as b,
             np.load(io.BytesIO(by_task[("candidate", scenario["id"])][SIGNALS]), allow_pickle=False) as c):
         result = compare.evaluate(scenario, manifest, Signals(dict(b)), Signals(dict(c)), declared, commits, args.strict, untrusted, args.release,
-                                  {role: by_task[(role, scenario["id"])].get("unsettled") or [] for role in builds})
+                                  {role: unsettled(by_task[(role, scenario["id"])]) for role in builds})
     except (OSError, ValueError, EOFError, zipfile.BadZipFile) as e:
       # one output that cannot be opened does not take what the other shows of the road with it
       found = recorded_misses(scenario, manifest, [by_task[("candidate", scenario["id"])], by_task[("baseline", scenario["id"])]], commits)

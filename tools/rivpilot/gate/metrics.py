@@ -408,7 +408,10 @@ def hidden_changes(t: np.ndarray, enable: np.ndarray, cmd: np.ndarray, grid: np.
 
   end: where the window ends, when that is after the last step. The frames between the last step and the end
   are of the window and no step sees them; no step follows them either, so the frame before them is all there
-  is to hold them against, and any switch among them is hidden. Nothing after the end is looked at."""
+  is to hold them against, and any switch among them is hidden. Nothing after the end is looked at.
+
+  A signal's first frame ever has nothing before it: until then nothing was on the bus, which is no request.
+  So a signal that appears in force in frames no step sees is a switch nobody saw, also when it is one frame."""
   if len(t) == 0 or len(grid) == 0:
     return 0, 0
   end = float(grid[-1]) if end is None else max(float(end), float(grid[-1]))
@@ -417,16 +420,22 @@ def hidden_changes(t: np.ndarray, enable: np.ndarray, cmd: np.ndarray, grid: np.
   unseen = ~seen & (t >= grid[0]) & (t <= end)
   switches = excursions = 0
   for start, stop in runs(unseen):
-    # the frame after the run brackets it only when a step sees that frame: one from after the window does not
-    ends = [i for i in (start - 1, stop) if 0 <= i < len(t) and t[i] <= end]
-    states = [enable[i] for i in ends[:1] if i < start] + list(enable[start:stop]) + [enable[i] for i in ends[-1:] if i >= stop]
-    shown = int(len(ends) == 2 and enable[ends[0]] != enable[ends[1]])
+    # What the run starts from: the frame before it, or nothing on the bus at all, which is no request. What
+    # it ends on brackets it only when a step sees that frame: one from after the window does not.
+    before = [start - 1] if start > 0 else []
+    after = [stop] if stop < len(t) and t[stop] <= end else []
+    first = enable[start - 1] if before else 0.0
+    states = [first, *enable[start:stop], *(enable[i] for i in after)]
+    shown = int(bool(after) and first != enable[after[0]])
     if int(np.count_nonzero(np.diff(states))) > shown:
       switches += 1
-    around = [cmd[i] for i in ends if np.isfinite(cmd[i])]
+    inside = cmd[start:stop][enable[start:stop] == 1.0]
+    around = [cmd[i] for i in (*before, *after) if np.isfinite(cmd[i])]
     if around:
-      inside = cmd[start:stop][enable[start:stop] == 1.0]
       excursions += int(np.count_nonzero((inside < min(around) - tolerance) | (inside > max(around) + tolerance) | ~np.isfinite(inside)))
+    else:
+      # a request in force with no frame a step sees on either side: nothing measures it
+      excursions += len(inside)
   return switches, excursions
 
 
@@ -480,13 +489,20 @@ def steering_metrics(sig: Signals, scene: Scene, limit_deg: float) -> dict[str, 
   if not angle_on.any():
     out["angle_cmd_rate_peak"] = out["angle_cmd_reversals"] = out["angle_start_step_max"] = NAN
     return out
-  out["angle_cmd_rate_peak"] = out["angle_cmd_reversals"] = out["angle_start_step_max"] = 0.0
-  if len(grid) > 2 * n:
-    steady = np.convolve(angle_on.astype(float), np.ones(n + 1), mode="valid") > n + 0.5  # channel on through the window
+  out["angle_start_step_max"] = 0.0
+  # A rate is taken wherever the channel steers through one whole interval of RATE_WINDOW_S, however short
+  # the window is otherwise. Where it never does, there is a request and no rate to hold to a limit: that is
+  # no value, and not a rate of zero. A reversal is a rate one way and then the other: it takes two rates in a
+  # row, so one interval and a step more. With exactly one interval the peak is known and the reversals are not.
+  out["angle_cmd_rate_peak"] = out["angle_cmd_reversals"] = NAN
+  if len(grid) > n:
+    steady = np.convolve(angle_on.astype(float), np.ones(n + 1), mode="valid") > n + 0.5  # channel on through the interval
     rate = (cmd[n:] - cmd[:-n]) / RATE_WINDOW_S
-    rate = np.where(steady & np.isfinite(rate), rate, 0.0)
-    out["angle_cmd_rate_peak"] = float(np.abs(rate).max())
-    out["angle_cmd_reversals"] = float(reversals(rate, RATE_DEADBAND))
+    if steady.any() and bool(np.isfinite(rate[steady]).all()):
+      rate = np.where(steady, rate, 0.0)
+      out["angle_cmd_rate_peak"] = float(np.abs(rate).max())
+      if max(stop - start for start, stop in runs(steady)) > 1:
+        out["angle_cmd_reversals"] = float(reversals(rate, RATE_DEADBAND))
   starts = np.flatnonzero(angle_on[1:] & ~angle_on[:-1]) + 1
   if len(starts):
     out["angle_start_step_max"] = float(np.nanmax(np.abs(cmd[starts] - scene.wheel[starts])))

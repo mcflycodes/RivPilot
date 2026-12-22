@@ -182,6 +182,20 @@ EITHER_SIDE = {"lat_active_mismatch_share", "angle_channel_mismatch_share", "tor
 DECLARATION_KEYS = {"scenario", "kind", "metric", "reason"}
 
 
+# Every metric a manifest may put a limit or a tolerance on: those with a tolerance or a limit here, and the
+# rest of what metrics.py works out per build and from the recording. A name that is none of them is a typo,
+# and a limit on a typo binds nothing.
+KNOWN_METRICS = frozenset(TOLERANCES) | frozenset(FIDELITY) | frozenset(EVERY_KIND) | frozenset(
+  name for table in (BOUNDS, RECORDED_BOUNDS) for limits in table.values() for name in limits if name not in SETTINGS) | frozenset((
+    "accel_request_min", "angle_channel_share", "angle_cmd_rate_peak", "angle_cmd_reversals", "angle_offset_diff_end", "angle_start_step_max",
+    "assist_off_below_limit_longest_s", "assist_off_longest_s", "assist_off_past_limit_share", "assist_off_share", "brake_missing", "brake_onset_s",
+    "curvature_abs_peak", "driver_braked", "lane_eligible_s", "lane_offset_abs_median_m", "lane_offset_abs_p95_m", "lane_offset_median_m",
+    "lat_active_lost_longest_s", "lead_clearance_min_m", "lead_contact", "lead_gap_min_m", "lead_missing_after_select_s", "lead_select_range_m",
+    "lead_select_s", "measured_decel_peak", "no_brake_onset", "onset_ttc_s", "plan_accel_min", "required_decel_at_onset", "required_decel_peak",
+    "torque_channel_share", "torque_cmd_peak", "wheel_rate_peak", "wheel_reversals", "wire_accel_min",
+    "angle_offset_deg_end", "angle_offset_average_deg_end", "steer_ratio_end", "stiffness_factor_end"))
+
+
 class DeclarationError(ValueError):
   pass
 

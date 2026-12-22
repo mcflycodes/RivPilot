@@ -48,8 +48,8 @@ if json.loads(Path(sys.argv[1]).read_text()).get("identify"):
     f.write(f"{tree.name}\\n")
   if mode == "no-identity" or os.environ.get("GATE_FAKE_NO_IDENTITY"):
     sys.exit(1)
-  # the car is read: its number, or that it has none
-  print("\x1egate-keep-out:" + json.dumps([os.environ["GATE_FAKE_CAR"]] if os.environ.get("GATE_FAKE_CAR") else []), flush=True)
+  # the car is read: its number, or that it has none on record
+  print("\x1egate-keep-out:" + json.dumps([] if mode == "no-number" else [os.environ.get("GATE_FAKE_CAR") or "ODDCAR0002"]), flush=True)
   sys.exit(0)
 if sync:  # two workers in step: neither reads its job before both are running
   (Path(sync) / f"{tree.name}.started").touch()
@@ -110,7 +110,7 @@ series("out", "vehicleParameters", angleOffsetDeg=0.5, msgValid=1)
 np.savez_compressed(out / "signals.npz", **arrays)
 # the recording's side by itself, as the real worker keeps it before it replays anything
 np.savez_compressed(out / "recording.npz", **{k: v for k, v in arrays.items() if not k.startswith("out/")})
-meta = {"status": "ok", "recording_sha256": hashlib.sha256((out / "recording.npz").read_bytes()).hexdigest(),
+meta = {"status": "ok", "recording_sha256": hashlib.sha256((out / "recording.npz").read_bytes()).hexdigest(), "unsettled": [],
         "notes": [], "seconds": 0.1, "nonce": job["nonce"], "brand": "rivian", "wire": ["accel", "angle", "torque"],
         "build": job["build"], "scenario": job["id"],
         "fingerprint": "OTHER_CAR" if mode == "othercar" else "CAR", "replayed_fingerprint": "CAR",
@@ -123,8 +123,20 @@ def read(segment):  # the bytes this worker "replayed", named by their digest as
 meta["segments_sha256"] = [hashlib.sha256(read(s)).hexdigest() for s in job["segments"]]
 if mode == "unsettled":
   meta["unsettled"] = ["the port took it back before the car's messages were complete"]
-if mode != "car-not-read":  # a worker that replays tells the runner the car's number, or that it has none
-  print("\x1egate-keep-out:" + json.dumps([os.environ["GATE_FAKE_CAR"]] if os.environ.get("GATE_FAKE_CAR") else []), flush=True)
+if mode != "car-not-read":  # a worker that replays tells the runner the car's number, or that it has none on record
+  print("\x1egate-keep-out:" + json.dumps([] if mode == "no-number" else [os.environ.get("GATE_FAKE_CAR") or "ODDCAR0002"]), flush=True)
+if mode == "no-start-report":  # a result from before results said how the replay started
+  del meta["unsettled"]
+receipt = {"nonce": job["nonce"], "recording_sha256": meta["recording_sha256"], "segments_sha256": meta["segments_sha256"]}
+if mode != "no-receipt":
+  (out / "recording.json").write_text(json.dumps(receipt))
+if mode in ("die-after", "die-after-other", "die-after-old", "no-receipt"):
+  # killed while it replays: no result, only what it kept of the recording and vouched for when it had read it
+  if mode == "die-after-other":
+    np.savez_compressed(out / "recording.npz", **{**arrays, "extra": np.zeros(1)})
+  if mode == "die-after-old":
+    (out / "recording.json").write_text(json.dumps({**receipt, "nonce": "0" * 32}))
+  os.kill(os.getpid(), signal.SIGKILL)
 if mode == "garbage":  # a signals file that is no archive, under the digest the result names
   (out / "signals.npz").write_bytes(b"not an archive")
   meta["signals_sha256"] = hashlib.sha256(b"not an archive").hexdigest()
@@ -293,14 +305,15 @@ class TestManifest(unittest.TestCase):
       {"version": 1, "scenarios": [{**good, "fingerprint": 7}]},
       {"version": 1, "scenarios": [good], "bounds": {"parking": {}}},
       {"version": 1, "scenarios": [good], "bounds": {"crawl": {"angle_cmd_rate_peak": {"max": float("inf")}}}},
-      {"version": 1, "scenarios": [good], "tolerances": {"x": "1"}},
+      {"version": 1, "scenarios": [good], "tolerances": {"angle_cmd_rate_peak": "1"}},
     ]
     for data in bad:
       with self.assertRaises(manifest.ManifestError):
         manifest.validate(data, Path("."))
     fine = {**good, "bounds": {"angle_cmd_rate_peak": {"max": 90.0}, "lead_contact": {"max": 0, "optional": True}, "steer_limit_deg": 80},
-            "tolerances": {"x": 0}, "fingerprint": "CAR", "rest_t": 1.5}
-    manifest.validate({"version": 1, "scenarios": [fine], "bounds": {"crawl": {"x": {"min": 1}}}, "tolerances": {"x": 0.5}}, Path("."))
+            "tolerances": {"angle_cmd_rate_peak": 0}, "fingerprint": "CAR", "rest_t": 1.5}
+    manifest.validate({"version": 1, "scenarios": [fine], "bounds": {"crawl": {"wheel_rate_peak": {"min": 1}}},
+                       "tolerances": {"wire_angle_diff_p95abs": 0.5}}, Path("."))
     with tempfile.TemporaryDirectory() as d:
       path = Path(d) / "manifest.json"
       path.write_text("{not json")
@@ -343,7 +356,7 @@ class TestStrictInput(unittest.TestCase):
     for whole in ([], "x", None, {"version": 1, "scenarios": ["a"]}):
       with self.subTest(whole=whole), self.assertRaises(manifest.ManifestError):
         manifest.validate(whole, Path("."))  # ty: ignore[invalid-argument-type]
-    fine = {"version": 1, "scenarios": [{**good, "bounds": {"x": {"min": 1, "max": 1}, "min_stop_gap_m": 2}}],
+    fine = {"version": 1, "scenarios": [{**good, "bounds": {"torque_cmd_peak": {"min": 1, "max": 1}, "min_stop_gap_m": 2}}],
             "recorded_bounds": {"crawl": {"wheel_rate_peak": {"max": 150.0}, "wheel_reversals": {"min": 0, "max": 2, "optional": True}}}}
     self.assertEqual(manifest.validate(fine, Path("."))["recorded_bounds"]["crawl"]["wheel_rate_peak"], {"max": 150.0})
 
@@ -3140,12 +3153,14 @@ class TestPermissionAtTheStart(WarmStartCase):
     """Log times of recorded samples that show the permission on: from first ms after the start, every step ms."""
     return [self.START + (first + step * i) * MS for i in range(count)]
 
-  def port(self, base=FakeCarState, hook=True, same_build=False, shown=None):
+  def port(self, base=FakeCarState, hook=True, same_build=False, shown=None, until=None):
     car_state = type("HarnessCarState", (base,), {})
     fake_module(self, "opendbc.car.rivian.harness_carstate", HarnessCarState=car_state)
     fake_module(self, "opendbc.car", Bus=types.SimpleNamespace(pt="pt"))
     if hook:
+      # the worker looked at the recording for the port's first FRAMES cycles, and no further
       warm_start.lateral_permission({"frames": self.FRAMES, "same_build": same_build, "max_age": 50 * MS,
+                                     "until": self.START + self.FRAMES * 10 * MS if until is None else until,
                                      "shown": self.samples() if shown is None else shown})
     return car_state()
 
@@ -3180,7 +3195,7 @@ class TestPermissionAtTheStart(WarmStartCase):
     for complete_at, given in ((1, True), (0, False)):
       with self.subTest(complete_at=complete_at):
         self.decisions.clear()
-        port = self.port(shown=self.samples(first=10))
+        port = self.port(shown=self.samples(first=10, count=self.FRAMES))
         seen = self.run_cycles(port, [("keep", i >= complete_at) for i in range(6)])
         self.assertEqual(seen, [False] * complete_at + [given] * (6 - complete_at))
         self.assertEqual(self.unsettled(), [not given])
@@ -3198,6 +3213,62 @@ class TestPermissionAtTheStart(WarmStartCase):
         port.update([], "keep", {"pt": parser})
         self.assertFalse(port.grant.granted)
         self.assertEqual((self.said("lateral_permission"), self.unsettled()), ([(False, no_time)], [True]))
+
+  def test_the_recording_is_read_to_a_time_and_cycles_that_come_late_do_not_stretch_it(self):
+    # The recording shows the permission on through 250 ms, which is as far as the worker read it, and off at
+    # 260 ms. The port's cycles come late or are dropped: by its count of cycles it is still early, by the time
+    # of the messages it has read it is past what the recording was read for.
+    late = warm_start.UNSETTLED_START + ": the car's messages were not complete while the recording still showed it"
+
+    def cycles_at(times_ms, complete_from, verdicts=None):
+      out = []
+      for i, ms in enumerate(times_ms):
+        reader = {"pt": types.SimpleNamespace(can_valid=i >= complete_from, ts_nanos={"speed": {"v": self.START + ms * MS}})}
+        out.append(port.update([], (verdicts or {}).get(i, "keep"), reader) or port.grant.granted)
+      return out
+
+    delayed = [min(i * 10, 230) for i in range(23)] + [270, 280, 290]  # the 24th update carries messages from 270 ms
+    for same_build in (False, True):
+      with self.subTest(case="complete in update 24, at 270 ms", same_build=same_build):
+        self.decisions.clear()
+        port = self.port(same_build=same_build)
+        self.assertEqual(cycles_at(delayed, 23, {1: "lost"} if same_build else None), [False] * len(delayed))
+        self.assertEqual((self.said("lateral_permission"), self.unsettled()), ([(False, late)], [True]))
+      with self.subTest(case="cycles dropped: complete in the fourth update, which is from 260 ms", same_build=same_build):
+        self.decisions.clear()
+        port = self.port(same_build=same_build)
+        self.assertEqual(cycles_at([0, 10, 20, 260, 270], 3), [False] * 5)
+        self.assertEqual((self.said("lateral_permission"), self.unsettled()), ([(False, late)], [True]))
+      with self.subTest(case="never complete, and the messages run past the span after a few cycles", same_build=same_build):
+        self.decisions.clear()
+        port = self.port(same_build=same_build)
+        self.assertEqual(cycles_at([0, 10, 251, 400], 99), [False] * 4)
+        self.assertEqual((self.said("lateral_permission"), self.unsettled()), ([(False, late)], [True]))
+    # the last moment the recording was read for counts, the nanosecond after it does not
+    for at, given in ((250 * MS, True), (250 * MS + 1, False)):
+      with self.subTest(at=at):
+        self.decisions.clear()
+        port = self.port()
+        reader = {"pt": types.SimpleNamespace(can_valid=True, ts_nanos={"speed": {"v": self.START + at}})}
+        port.update([], "keep", reader)
+        self.assertEqual((port.grant.granted, self.unsettled()), (given, [not given]))
+    # late by its messages and holding the permission by itself: its own doing, and left alone
+    self.decisions.clear()
+    port = self.port()
+    self.assertEqual(cycles_at([0, 10, 270], 99, {0: "grant", 1: "grant", 2: "grant"}), [True] * 3)
+    self.assertEqual((self.said("lateral_permission"), self.unsettled()), ([(False, "the port had the permission by itself")], [False]))
+    # a hook that was not told how far the recording was read, or was told of samples from after that, gives nothing
+    for value in ({"until": None}, {"until": "soon"}, {"until": self.START + 100 * MS}):
+      with self.subTest(value=value):
+        self.decisions.clear()
+        fake_module(self, "opendbc.car.rivian.harness_carstate", HarnessCarState=type("HarnessCarState", (FakeCarState,), {}))
+        fake_module(self, "opendbc.car", Bus=types.SimpleNamespace(pt="pt"))
+        warm_start.lateral_permission({"frames": self.FRAMES, "same_build": True, "max_age": 50 * MS, "shown": self.samples(), **value})
+        self.assertEqual(self.unsettled(), [True])
+    self.decisions.clear()
+    fake_module(self, "opendbc.car.rivian.harness_carstate", HarnessCarState=type("HarnessCarState", (FakeCarState,), {}))
+    warm_start.lateral_permission({"frames": self.FRAMES, "same_build": True, "max_age": 50 * MS, "shown": self.samples()})
+    self.assertEqual(self.unsettled(), [True])
 
   def test_nothing_is_restored_after_a_loss_without_the_recording_showing_it_then(self):
     # the build that made the recording took the permission back while filling. It gets it again only on a
@@ -4276,6 +4347,17 @@ class TestReleaseRuns(RunnerCase):
                        "--out", str(out), "--jobs", "2", *extra])
     return code, json.loads((out / "report.json").read_text()), (out / "report.md").read_text()
 
+  def test_a_result_that_does_not_say_how_its_replay_started_is_not_released_on(self):
+    for extra in (("--release",), ("--release", "--strict")):
+      for fake in ("no-start-report:*", "no-start-report:same", "no-start-report:same2"):
+        with self.subTest(extra=extra, fake=fake):
+          code, data, _ = self.run_with(self.MADE_BY, *extra, fake=fake)
+          result = data["results"][0]
+          self.assertEqual((code, result["verdict"]), (2, "INVALID"))
+          self.assertTrue(any(run.NO_START_REPORT in why for why in result["invalid"]), result["invalid"])
+      code, data, _ = self.run_with(self.MADE_BY, *extra)
+      self.assertEqual((code, data["results"][0]["verdict"]), (0, "PASS"))
+
   def test_an_ordinary_run_says_what_it_did_not_show(self):
     for recorded, modified, missing in ((None, (), 1), ("1234567", (), 1), ("abc1234", ("candidate",), 1), ("abc1234", (), 0)):
       with self.subTest(recorded=recorded, modified=modified):
@@ -4479,12 +4561,12 @@ class TestManifestDigest(RunnerCase):
     base, _ = self.digest()
     self.assertEqual(base, self.digest()[0])
     changes = {
-      "a limit for all scenarios": ({"bounds": {"lane_keep": {"wire_angle_step_max": {"max": 99.0}}}}, None),
+      "a limit for all scenarios": ({"bounds": {"lane_keep": {"angle_start_step_max": {"max": 99.0}}}}, None),
       "a recorded limit for all scenarios": ({"recorded_bounds": {"lane_keep": {"lane_eligible_s": {"max": 9.0}}}}, None),
       "a tolerance for all scenarios": ({"tolerances": {"wire_angle_diff_median": 9.0}}, None),
       "a default": ({"defaults": {"pre_roll_s": 3.0}}, None),
       "a scenario's parameters": (None, {"params": {"SomeParam": "MQ=="}}),
-      "a scenario's own limit": (None, {"bounds": {"wire_angle_step_max": {"max": 99.0}}}),
+      "a scenario's own limit": (None, {"bounds": {"angle_start_step_max": {"max": 99.0}}}),
       "a scenario's own tolerance": (None, {"tolerances": {"wire_angle_diff_median": 9.0}}),
       "a scenario's window": (None, {"window": [0, 4]}),
       "who made the recording": (None, {"recorded_commit": "abc1234"}),
@@ -4589,6 +4671,78 @@ class TestVerifiedTree(unittest.TestCase):
     self.assertNotEqual(state["identity"], clean)
 
 
+class TestTheRateInAShortWindow(unittest.TestCase):
+  """The command rate is taken over RATE_WINDOW_S. A window not much longer than that still has a rate, and a
+  window shorter than that has none: neither is a rate of zero."""
+  MADE = "abc1234" + "0" * 33
+  COMMITS = {"baseline": MADE, "candidate": "def5678" + "0" * 33}
+
+  def build(self, per_s=100.0, swing=False):
+    """A crawl whose replay ramps the angle command from 1.0 s on at per_s deg/s, to 70 deg at most. swing:
+    the command flips by 20 deg every step from 1.2 s on instead."""
+    t, arrays = drive(seconds=2.0, speed=2.0)
+    recorded = np.clip((t - 1.0) * 100.0, 0.0, 70.0)
+    arrays["log/carState/steeringAngleDeg"] = recorded
+    arrays["log/wire/angle/cmd"] = recorded.copy()
+    arrays["out/wire/angle/cmd"] = np.clip((t - 1.0) * per_s, 0.0, 70.0)
+    if swing:
+      step = np.arange(len(t)) - 120
+      arrays["out/wire/angle/cmd"] = np.where(step >= 0, 10.0 * (-1.0) ** step, 0.0) + 20.0
+    return t, arrays
+
+  def across_modes(self, length, cand):
+    t, base = self.build()
+    sc = {**scenario("crawl", t), "window": [1.0, round(1.0 + length, 3)], "recorded_commit": self.MADE}
+    results = [evaluate(sc, base, cand, commits=self.COMMITS, release=release, strict=strict, declared=declared)
+               for release in (False, True) for strict in (False, True) for declared in ((), EVERYTHING)]
+    return {r["verdict"] for r in results}, results[0]
+
+  def test_a_ramp_past_the_limit_is_past_it_in_a_window_of_a_third_of_a_second(self):
+    fast = self.build(per_s=70.0 / 0.30)[1]  # 70 deg in 0.30 s: 233 deg/s, and the limit of a crawl is 180
+    for length in (0.21, 0.30, 0.35, 0.39, 0.40, 0.41, 0.60):
+      with self.subTest(length=length):
+        seen, result = self.across_modes(length, fast)
+        self.assertEqual(seen, {"FAIL"})  # in a release, strictly, and with everything declared: a limit is a limit
+        self.assertAlmostEqual(metric(result, "angle_cmd_rate_peak")["candidate"], 70.0 / 0.30, places=6)
+        self.assertEqual(check(result, "angle_cmd_rate_peak")["status"], "fail")
+        # and the same window with a ramp inside the limit passes: it is the ramp that fails, not the length
+        self.assertEqual(self.across_modes(length, self.build()[1])[0], {"PASS"})
+
+  def test_reversals_are_counted_in_a_short_window_too(self):
+    seen, result = self.across_modes(0.35, self.build(swing=True)[1])
+    self.assertEqual(seen, {"FAIL"})
+    self.assertGreater(metric(result, "angle_cmd_reversals")["candidate"], 3.0)
+    self.assertEqual(check(result, "angle_cmd_reversals")["status"], "fail")
+
+  def test_a_window_with_one_interval_has_a_peak_and_no_reversals_to_count(self):
+    # exactly one interval: the rate over it is known and held to its limit, and there is no second rate for
+    # the first to reverse against. What cannot be counted is not zero, so the scenario cannot be judged.
+    for cand in (self.build()[1], self.build(per_s=70.0 / 0.30)[1]):
+      seen, result = self.across_modes(0.20, cand)
+      self.assertEqual(seen, {"INVALID"})
+      self.assertTrue(math.isfinite(metric(result, "angle_cmd_rate_peak")["candidate"]))
+      self.assertTrue(math.isnan(metric(result, "angle_cmd_reversals")["candidate"]))
+      self.assertEqual([why for why in result["invalid"] if "angle_cmd" in why], ["angle_cmd_reversals could not be judged (the candidate)"])
+
+  def test_a_window_shorter_than_one_interval_has_no_rate_at_all(self):
+    for length in (0.19, 0.10, 0.01):
+      with self.subTest(length=length):
+        seen, result = self.across_modes(length, self.build(per_s=70.0 / 0.30)[1])
+        self.assertEqual(seen, {"INVALID"})
+        self.assertTrue(math.isnan(metric(result, "angle_cmd_rate_peak")["candidate"]))
+        self.assertIn("angle_cmd_rate_peak could not be judged (the candidate)", result["invalid"])
+
+  def test_the_channel_has_to_steer_through_the_whole_interval(self):
+    # the angle channel steers for 0.15 s of a long window: a request, and never one whole interval of it
+    t, base = self.build()
+    cand = self.build(per_s=70.0 / 0.30)[1]
+    for arrays in (base, cand):
+      arrays["out/wire/angle/enable"] = ((t >= 1.0) & (t < 1.15)).astype(float)
+    result = evaluate({**scenario("crawl", t), "window": [0.5, 1.9]}, base, cand)
+    self.assertTrue(math.isnan(metric(result, "angle_cmd_rate_peak")["candidate"]))
+    self.assertNotEqual(result["verdict"], "PASS")
+
+
 class TestTheWindowEndsWhereItEnds(unittest.TestCase):
   """A window that is not a whole number of steps long: what is in it is judged, what is after it is not read."""
 
@@ -4608,6 +4762,59 @@ class TestTheWindowEndsWhereItEnds(unittest.TestCase):
     enable = np.concatenate((np.zeros(100), extra_enable))
     cmd = np.concatenate((np.zeros(100), np.zeros(len(extra_t)) if extra_cmd is None else extra_cmd))
     return t, enable, cmd
+
+  def test_a_signal_that_first_appears_in_force_where_no_step_sees_it(self):
+    # One frame, on, and nothing of the signal before or after it: there is no frame to hold it against, and
+    # until it came nothing was on the bus. That is a switch nobody saw and a command nothing measures.
+    one = (np.array([0.203]), np.array([1.0]), np.array([2.5]))
+    for end, at, hidden in ((0.205, 0.203, (1, 1)), (0.205, 0.205, (1, 1)), (0.205, 0.2051, (0, 0)), (0.20, 0.203, (0, 0)),
+                            (0.209, 0.201, (1, 1)), (0.2099, 0.2099, (1, 1)), (0.21, 0.203, (0, 0)), (0.205, 0.195, (0, 0))):
+      with self.subTest(end=end, at=at):
+        t, enable, cmd = np.array([at]), one[1], one[2]
+        self.assertEqual(metrics.hidden_changes(t, enable, cmd, metrics.make_grid(0.0, end), 0.5, end), hidden)
+    # the same frame, not in force, is nothing
+    self.assertEqual(metrics.hidden_changes(one[0], np.array([0.0]), one[2], metrics.make_grid(0.0, 0.205), 0.5, 0.205), (0, 0))
+    # two frames between two steps in the middle of a window, the signal's first: the step after them sees it
+    # on, so the comparison has it. Off again before that step, it has nothing of it.
+    grid = metrics.make_grid(0.0, 0.5)
+    self.assertEqual(metrics.hidden_changes(np.array([0.101, 0.104]), np.ones(2), np.full(2, 2.5), grid, 0.5, 0.5), (0, 0))
+    self.assertEqual(metrics.hidden_changes(np.array([0.101, 0.104]), np.array([1.0, 0.0]), np.full(2, 2.5), grid, 0.5, 0.5), (1, 0))
+    # a frame from after the window is not what brackets a run inside it
+    t, enable, cmd = np.array([0.19, 0.201, 0.203, 0.207]), np.array([0.0, 0.0, 1.0, 1.0]), np.zeros(4)
+    self.assertEqual(metrics.hidden_changes(t, enable, cmd, metrics.make_grid(0.0, 0.205), 0.5, 0.205), (1, 0))
+    self.assertEqual(metrics.hidden_changes(t, enable, cmd, metrics.make_grid(0.0, 0.21), 0.5, 0.21), (0, 0))  # there a step sees it
+
+  def test_a_build_that_alone_sends_torque_in_the_last_stretch_is_not_judged_as_if_it_had_not(self):
+    made = "abc1234" + "0" * 33
+    commits = {"baseline": made, "candidate": "def5678" + "0" * 33}
+    t, arrays = drive(seconds=1.0)
+    for key in [k for k in arrays if k.startswith(("out/wire/torque/", "log/wire/torque/"))]:
+      arrays[key] = arrays[key][:0]  # neither the recording nor the baseline has a torque frame
+
+    def with_torque(at):
+      out = copy(arrays)
+      for column, value in (("t", at), ("enable", 1.0), ("cmd", 2.5), ("ok", 1.0)):
+        out[f"out/wire/torque/{column}"] = np.array([value])
+      return out
+
+    def across_modes(end, cand, declarations=((), EVERYTHING)):
+      sc = {**scenario("control", t), "window": [0.0, end], "recorded_commit": made}
+      return {evaluate(sc, arrays, cand, commits=commits, release=release, strict=strict, declared=declared)["verdict"]
+              for release in (False, True) for strict in (False, True) for declared in declarations}
+
+    # inside the window and after its last step: not a PASS, in any mode and whatever is declared
+    for end, at in ((0.205, 0.203), (0.205, 0.205), (0.209, 0.201), (0.2099, 0.2099), (0.204, 0.2001)):
+      with self.subTest(end=end, at=at):
+        self.assertEqual(across_modes(end, with_torque(at)), {"INVALID"})
+        sc = {**scenario("control", t), "window": [0.0, end]}
+        self.assertTrue(any("out/wire/torque" in why and why.startswith("candidate") for why in evaluate(sc, arrays, with_torque(at))["invalid"]))
+    # after the window: not read, the scenario is what it is without the frame
+    for end, at in ((0.205, 0.2051), (0.20, 0.203), (0.209, 0.2091)):
+      with self.subTest(end=end, at=at):
+        self.assertEqual(across_modes(end, with_torque(at)), across_modes(end, copy(arrays)))
+        self.assertEqual(across_modes(end, with_torque(at)), {"PASS"})
+    # where a step sees the frame the builds differ in plain sight: a change, and one that has to be declared
+    self.assertEqual(across_modes(0.21, with_torque(0.203), declarations=((),)), {"FAIL"})
 
   def test_a_switch_between_the_last_step_and_the_end_is_seen(self):
     # on at 1.002 and off at 1.003, in a window that ends at 1.004: after the last step, inside the window
@@ -4765,6 +4972,56 @@ class TestSettingsThatAreNotSettings(unittest.TestCase):
     with self.assertRaises(manifest.ManifestError):
       self.load({"defaults": {"pre_roll_s": -5}})
 
+  def test_a_limit_is_a_limit_and_a_name_is_a_name_the_gate_has(self):
+    limit, known = {"max": 180.0}, "angle_cmd_rate_peak"
+    # what is fine: limits and tolerances on metrics the gate has, settings as numbers among bounds
+    self.load({"bounds": {"crawl": {known: limit, "steer_limit_deg": 90}}, "recorded_bounds": {"crawl": {"wheel_rate_peak": limit}},
+               "tolerances": {"wire_angle_diff_p95abs": 0.5}, "note": "x"},
+              bounds={known: limit, "min_stop_gap_m": 2.0, "lane_offset_abs_p95_m": {"max": 0.5, "optional": True}}, tolerances={known: 5})
+    cases = {
+      "a number where a limit belongs": {"bounds": {known: 180}},
+      "a number where a limit belongs, at zero": {"bounds": {known: 0}},
+      "a setting nobody knows": {"bounds": {"steer_limit_degs": 90}},
+      "a setting given as a limit": {"bounds": {"steer_limit_deg": {"max": 90}}},
+      "a setting that is a text": {"bounds": {"steer_limit_deg": "90"}},
+      "a limit on a metric nobody knows": {"bounds": {"angle_cmd_rate_peek": limit}},
+      "a tolerance on a metric nobody knows": {"tolerances": {"wire_angle_dif_p95abs": 0.5}},
+      "a tolerance on a setting": {"tolerances": {"steer_limit_deg": 90}},
+      "a scenario key nobody knows": {"tolerance": {known: 5}},
+    }
+    for name, extra in cases.items():
+      with self.subTest(case=name, where="the scenario"), self.assertRaises(manifest.ManifestError):
+        self.load(**extra)
+    tops = {
+      "a number where a limit belongs": {"bounds": {"crawl": {known: 180}}},
+      "a setting nobody knows": {"bounds": {"crawl": {"steer_limit_degs": 90}}},
+      "a limit on a metric nobody knows": {"bounds": {"crawl": {"angle_cmd_rate_peek": limit}}},
+      "a recorded limit that is a number": {"recorded_bounds": {"crawl": {"wheel_rate_peak": 180}}},
+      "a recorded limit on a metric nobody knows": {"recorded_bounds": {"crawl": {"wheel_rate_peek": limit}}},
+      "a setting among recorded limits": {"recorded_bounds": {"crawl": {"steer_limit_deg": 90}}},
+      "a tolerance on a metric nobody knows": {"tolerances": {"wire_angle_dif_p95abs": 0.5}},
+      "tolerances misspelt": {"tolerancs": {known: 5}},
+      "bounds misspelt": {"bound": {"crawl": {known: limit}}},
+      "a default nobody knows": {"defaults": {"pre_rol_s": 5}},
+    }
+    for name, top in tops.items():
+      with self.subTest(case=name, where="the manifest"), self.assertRaises(manifest.ManifestError):
+        self.load(top)
+
+  def test_every_metric_the_gate_works_out_can_be_named(self):
+    names = set()
+    for kind, maker, extra in (("lane_keep", drive, {}), ("red_light", stop, {"stop_gap_m": 5.0}), ("stopped_lead", lead_stop, {}),
+                               ("crawl", drive, {}), ("green_light", stop, {}), ("control", drive, {}), ("sharp_turn", drive, {}),
+                               ("stop_sign", stop, {"stop_gap_m": 5.0})):
+      t, arrays = maker()
+      result = evaluate(scenario(kind, t, **extra), arrays, arrays)
+      names |= {m["metric"] for m in result["metrics"]} | {c["metric"] for c in result["checks"]} | set(result["recorded"])
+    self.assertGreater(len(names), 60)
+    self.assertEqual(sorted(names - compare.KNOWN_METRICS - set(compare.SETTINGS)), [])
+    # and every built-in tolerance and limit is on a name a manifest could use as well
+    built_in = set(compare.TOLERANCES) | {name for table in (compare.BOUNDS, compare.RECORDED_BOUNDS) for limits in table.values() for name in limits}
+    self.assertEqual(sorted(built_in - compare.KNOWN_METRICS - set(compare.SETTINGS)), [])
+
 
 class TestFailedReplaysKeepTheRoad(TestNotRunKeepsTheRoad):
   """Both replays of a scenario failed, after their workers had read the recording. What the truck did on the
@@ -4786,6 +5043,29 @@ class TestFailedReplaysKeepTheRoad(TestNotRunKeepsTheRoad):
           kept = sorted(p.name for p in (self.root / "out" / "work").rglob("*.npz"))
           self.assertEqual(kept, [])
 
+  def test_a_worker_that_died_while_it_replayed_left_a_receipt_for_what_it_had_read(self):
+    # killed outright: no result at all. What it kept of the recording is vouched for by the receipt it wrote
+    # when it had read it, of this run and naming these bytes.
+    for extra in ((), ("--strict",), ("--release",), ("--release", "--strict")):
+      with self.subTest(extra=extra):
+        code, data, text = self.run_with("die-after:*", *extra)
+        result = data["results"][0]
+        self.assertEqual((code, result["verdict"]), (2, "NOT RUN"))
+        self.assertIn("status -9", result["error"])
+        self.assertEqual([(m["metric"], m["by"]) for m in result["recorded_out_of_bounds"]], [("lane_eligible_s", "baseline")])
+        self.assertIn("out of bounds in the recording: lane_eligible_s", text)
+        self.assertEqual(sorted(p.name for p in (self.root / "out" / "work").rglob("*.npz")), [])
+    # one of the two died, the other failed and said so: either's word on the recording does
+    code, data, _ = self.run_with("die-after:same")
+    self.assertEqual([m["metric"] for m in data["results"][0]["recorded_out_of_bounds"]], ["lane_eligible_s"])
+
+  def test_a_receipt_vouches_only_for_the_bytes_it_names_in_the_run_it_is_of(self):
+    for fake in ("die-after-other:*", "die-after-old:*", "no-receipt:*"):
+      with self.subTest(fake=fake):
+        code, data, _ = self.run_with(fake)
+        result = data["results"][0]
+        self.assertEqual((code, result["verdict"], result["recorded_out_of_bounds"]), (2, "NOT RUN", []))
+
   def test_what_a_failed_worker_kept_is_taken_only_if_it_is_whole_and_of_this_recording(self):
     for fake in ("error-after-other:*", "error-after-changed:*", "kill:*"):
       with self.subTest(fake=fake):
@@ -4801,6 +5081,63 @@ class TestFailedReplaysKeepTheRoad(TestNotRunKeepsTheRoad):
     self.assertEqual(data["results"][0]["recording_sha256"], [digest_])
     _, data, _ = self.run_with("kill:*")  # no worker read it: nothing is named
     self.assertIsNone(data["results"][0]["recording_sha256"])
+
+
+class TestAResultThatDoesNotSayHowItStarted(RunnerCase):
+  """A replay's result says whether it started in the recorded state. One that does not say is not one that did."""
+  TREES = ()
+
+  def setUp(self):
+    super().setUp()
+    for name in ("same", "same2"):  # builds whose results can be kept: checkouts, with nothing uncommitted
+      make_checkout(self.root / name, **{".gitignore": "__pycache__/\n"})
+      self.make_tree(self.root / name)
+      git(self.root / name, "add", "-A")
+      git(self.root / name, "commit", "-q", "-m", "environment")
+
+  def test_a_fresh_result_without_it_is_not_judged(self):
+    for extra in ((), ("--strict",)):
+      with self.subTest(extra=extra):
+        shutil.rmtree(self.root / "out", ignore_errors=True)
+        code, data = self.gate("same2", *extra, ids=("one",), fake="no-start-report:*")
+        result = data["results"][0]
+        self.assertEqual((code, result["verdict"]), (2, "INVALID"))
+        self.assertTrue(any(run.NO_START_REPORT in why for why in result["invalid"]), result["invalid"])
+    # one build's result says it and the other's does not: still not judged
+    shutil.rmtree(self.root / "out", ignore_errors=True)
+    code, data = self.gate("same2", ids=("one",), fake="no-start-report:same2")
+    self.assertEqual((code, data["results"][0]["verdict"]), (2, "INVALID"))
+
+  def test_a_kept_result_without_it_is_replayed_again_and_never_clears_the_rejection(self):
+    code, data = self.gate("same2", "--reuse", ids=("one",), fake="unsettled:*")
+    self.assertEqual((code, data["results"][0]["verdict"]), (2, "INVALID"))
+    started = len(self.started())
+    kept = sorted((self.root / "out" / "work").rglob("meta.json"))
+    self.assertEqual(len(kept), 2)
+    for path in kept:  # the entry is gone from what was kept: by an older gate, or by hand
+      meta = json.loads(path.read_text())
+      del meta["unsettled"]
+      path.write_text(json.dumps(meta))
+    # the workers still start their replays unsettled: the kept results are not taken, and the verdict stands
+    code, data = self.gate("same2", "--reuse", ids=("one",), fake="unsettled:*")
+    self.assertEqual((code, data["results"][0]["verdict"], data["run"]["reused"]), (2, "INVALID", 0))
+    self.assertEqual(len(self.started()), started + 2)
+    # and a kept result that says it in another shape is no better
+    for path in sorted((self.root / "out" / "work").rglob("meta.json")):
+      meta = json.loads(path.read_text())
+      path.write_text(json.dumps({**meta, "unsettled": "no"}))
+    code, data = self.gate("same2", "--reuse", ids=("one",), fake="unsettled:*")
+    self.assertEqual((data["results"][0]["verdict"], data["run"]["reused"]), ("INVALID", 0))
+    # what says it is taken as before
+    code, data = self.gate("same2", "--reuse", ids=("one",), fake="unsettled:*")
+    self.assertEqual((data["results"][0]["verdict"], data["run"]["reused"]), ("INVALID", 2))
+
+  def test_what_a_result_says_about_its_start(self):
+    self.assertEqual(run.unsettled({"unsettled": []}), [])
+    self.assertEqual(run.unsettled({"unsettled": ["why"]}), ["why"])
+    for said in ({}, {"unsettled": None}, {"unsettled": "no"}, {"unsettled": False}, {"unsettled": [1]}, {"unsettled": {}}):
+      with self.subTest(said=said):
+        self.assertEqual(run.unsettled(said), [run.NO_START_REPORT])
 
 
 class TestANumberNobodyToldOf(RunnerCase):
@@ -4842,9 +5179,16 @@ class TestANumberNobodyToldOf(RunnerCase):
     self.assertNotIn(self.VIN, text)
     self.assertFalse(recordings.knows(("segment",)))
 
-  def test_a_car_without_a_number_is_a_car_that_was_read(self):
-    text, recordings = self.log(run.SECRETS_LINE + "[]\n", "card saw Route0123456789abcdefXYZ\n")
-    self.assertEqual((text, recordings.knows(("segment",))), ("card saw Route0123456789abcdefXYZ\n", True))
+  def test_a_car_without_a_number_is_not_a_car_whose_number_is_known(self):
+    # The recording gives no number for the car. That is not a number to look for: what is written stays as
+    # careful as before the worker said so, and the car does not count as one whose number the run knows.
+    for said in ("[]", '[""]', '["abc"]', "[null]", '"XXXXXXXXXXX000001"', "{}"):
+      with self.subTest(said=said):
+        text, recordings = self.log(run.SECRETS_LINE + said + "\n", f"card saw {self.INSIDE}\n", "an ordinary line stays\n")
+        self.assertEqual((text, recordings.knows(("segment",))), ("card saw [withheld]\nan ordinary line stays\n", False))
+    # a number, and from then on it is looked for by value: other long names are written as they are
+    text, recordings = self.log(run.SECRETS_LINE + json.dumps([self.VIN]) + "\n", f"card saw {self.INSIDE} on Route0123456789abcdefXYZ\n")
+    self.assertEqual((self.VIN in text, "Route0123456789abcdefXYZ" in text, recordings.knows(("segment",))), (False, True, True))
 
   def run_labelled(self, fake):
     out = self.root / "out"
@@ -5362,8 +5706,45 @@ class TestWorkerRun(unittest.TestCase):
     # one of an earlier run is never left to be taken for this one's
     ok, out, meta = self.run_job(load_messages={"side_effect": OSError("no log")})
     (out / "recording.npz").write_bytes(b"of an earlier run")
+    (out / worker.RECEIPT).write_text("{}")
     worker.run({"id": "s", "build": "candidate", "nonce": "n2", "out_dir": str(out), "segments": ["x"], "window": [0, 1], "pre_roll_s": -1})
     self.assertFalse((out / "recording.npz").exists())
+    self.assertFalse((out / worker.RECEIPT).exists())
+
+  def test_the_receipt_for_the_recording_is_there_before_the_replay_starts(self):
+    can = types.SimpleNamespace(which=lambda: "can", logMonoTime=0)
+    arrays = {"log/carState/t": np.arange(3.0), "log/carState/vEgo": np.ones(3)}
+    seen = {}
+
+    d = tempfile.TemporaryDirectory()
+    self.addCleanup(d.cleanup)
+    own = Path(d.name)
+
+    def replay(*args, **kwargs):
+      # what a worker killed right here would leave behind: no result, the recording and its receipt, both whole
+      seen["files"] = sorted(p.name for p in own.iterdir())
+      seen["receipt"] = json.loads((own / worker.RECEIPT).read_text())
+      seen["kept"] = (own / "recording.npz").read_bytes()
+      raise RuntimeError("card stopped")
+
+    ok, _, _ = self.run_job(job={"out_dir": str(own)}, load_messages={"return_value": ([can], ["0" * 64])},
+                            car_identity={"return_value": ("brand", "CAR", "CAR", "dbc", "ODDVIN123")},
+                            WireDecoder={"return_value": types.SimpleNamespace(names=["angle"])}, extract={"return_value": dict(arrays)},
+                            Replay={"side_effect": replay})
+    self.assertFalse(ok)
+    self.assertEqual(seen["files"], ["recording.json", "recording.npz"])
+    self.assertEqual(seen["receipt"], {"nonce": "n1", "recording_sha256": hashlib.sha256(seen["kept"]).hexdigest(), "segments_sha256": ["0" * 64]})
+    self.assertEqual(json.loads((own / "meta.json").read_text())["recording_sha256"], seen["receipt"]["recording_sha256"])
+
+  def test_a_car_the_recording_gives_no_number_for_is_written_about_with_care(self):
+    can = types.SimpleNamespace(which=lambda: "can", logMonoTime=0)
+    inside = "truckXXXXXXXXXXX000001x"
+    for number, written in (("", "[withheld]"), ("ODDVIN123", inside)):
+      with self.subTest(number=number):
+        ok, _, meta = self.run_job(load_messages={"return_value": ([can], ["0" * 64])},
+                                   car_identity={"return_value": ("brand", "CAR", "CAR", "dbc", number)},
+                                   WireDecoder={"side_effect": RuntimeError(f"no profile in /data/{inside}/dbc")})
+        self.assertEqual((ok, meta["error"]), (False, f"RuntimeError: no profile in /data/{written}/dbc"))
 
   def test_the_identification_number_of_the_recording_is_kept_out_of_what_is_written(self):
     can = types.SimpleNamespace(which=lambda: "can", logMonoTime=0)

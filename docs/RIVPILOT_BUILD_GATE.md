@@ -71,8 +71,10 @@ reads it.
 
 ### Reuse
 
-`--reuse` skips a replay only when its output carries a key made from everything it depends on, and the
-signals file still has the digest recorded with it. The key covers:
+`--reuse` skips a replay only when its output carries a key made from everything it depends on, the
+signals file still has the digest recorded with it, and the result says whether the replay started in the
+recorded state. A kept result that does not say is replayed again; a result of this run that does not say
+makes the scenario `INVALID`. Neither is ever read as a replay that started as recorded. The key covers:
 
 - the build: its commit, every change to tracked files, the content of every file git does not track and
   does not ignore, and the same for each submodule, at any depth. Each submodule is held against the commit
@@ -144,6 +146,13 @@ braking is still read from the recording and reported.
 
 At the top level, `tolerances`, `bounds` and `recorded_bounds` (limits on the recording, per kind) replace the
 built-in values.
+
+Names are checked when the manifest is read, at every level. A limit or a tolerance has to be on a metric the
+gate has; a key the gate does not know, at the top level, among the defaults or in a scenario, is refused. A
+misspelt name would otherwise be left out without a word and the built-in value applied. Two names among
+`bounds` are settings and take a plain number: `steer_limit_deg` and `min_stop_gap_m`. Everything else among
+`bounds` and `recorded_bounds` is a limit, and a plain number is refused there: it says neither `min` nor
+`max`.
 
 Kinds: `red_light`, `stop_sign`, `stopped_lead`, `sharp_turn`, `crawl`, `lane_keep`, `green_light`,
 `control`. A `control` scenario is a window where nothing is expected to change; its tolerances are a
@@ -226,6 +235,11 @@ length and checksum, from the first control cycles of the replay and no later mo
     its last sample at or before the newest message the port has read shows the permission on, and is no
     older than 50 ms. A sample from after that moment is no evidence for it, however soon it follows. A bus
     that is complete before the recording's first sample gets nothing;
+  - the recording is read for this over its first 0.25 s, and that is a span of log time, not a number of
+    the port's cycles. A port whose newest message is from after that span is past what the recording was
+    read for, however few cycles it has run: cycles that come late or are dropped do not stretch the span.
+    It is given nothing and nothing is put back, also when it is the build that made the recording. The
+    recording may show the permission off by then;
   - a port that took it back while it was filling is given it only when, besides that, it is the build that
     made the recording, at that commit with a verified, unmodified tree. The same code read the same frames
     on a complete bus then and held the permission at that very moment, as the recording shows, so the half
@@ -284,7 +298,7 @@ Per build, over the window:
 | `assist_off_below_limit_longest_s` | The same with the wheel inside the angle limit (90 degrees unless set). |
 | `assist_off_past_limit_share` | The same with the wheel past the limit. |
 | `angle_channel_share`, `torque_channel_share` | Share of the wanted time each channel is requested. |
-| `angle_cmd_rate_peak`, `angle_cmd_reversals` | Angle request rate, averaged over 0.2 s, and how often it swings from one direction to the other. |
+| `angle_cmd_rate_peak`, `angle_cmd_reversals` | Angle request rate, averaged over 0.2 s, and how often it swings from one direction to the other. A rate is taken wherever the angle channel steers through one whole 0.2 s, however short the window. Where it never does there is no rate, which is not a rate of zero: the metric has no value, and a kind with a limit on it is `INVALID`. Reversals take two rates in a row, so 0.2 s and one step more. |
 | `angle_start_step_max` | Largest gap between the first angle request of a stint and the wheel. |
 | `torque_cmd_peak` | Largest torque request. |
 
@@ -540,9 +554,12 @@ replay can be trusted there.
 
 A scenario that was not replayed keeps this too, when a worker read the recording: what the truck did on
 the road does not depend on the replay. A worker keeps the recording's side by itself before it replays
-anything, so this also holds when both replays fail after that. What a failed worker kept is taken on the
-same terms as a result (it is this run's, whole, and of the recording bytes the run knows) and is never kept
-for a later run.
+anything, so this also holds when both replays fail after that. With it the worker leaves a receipt, written
+in one step, that names the run, the kept file and the recording bytes: a worker that is killed while it
+replays writes no result, and the receipt is what vouches for what it kept. What a failed worker kept is
+taken on the same terms as a result (it is this run's, whole, and of the recording bytes the run knows) and
+is never kept for a later run. A receipt counts only when the worker left no result at all: it is not a
+second word where a result does not vouch for the file.
 
 Each scenario's result names the recording bytes that were replayed (`recording_sha256`, one digest per
 segment, as the workers read them).
@@ -587,7 +604,9 @@ its output that is never written anywhere, and from then on the runner takes it 
 and the report wherever it stands, also run together with other letters or digits, where its shape does not
 give it away.
 
-Until a worker has said that, the number is not known and cannot be looked for by value. What is written
+Until a worker has said that, the number is not known and cannot be looked for by value. The same holds
+when a worker has read the car and the recording gives no number for it: there is nothing to look for, so
+what is written stays as careful as before, in the worker's own result too. What is written
 about a recording meanwhile is written without any unbroken run of 17 or more letters and digits that has a
 digit in it, whatever it is: `[withheld]`. That covers the lines a worker prints before it has read the
 car, everything a worker keeps or reports when it fails before that, and, when no worker of the run could
@@ -669,7 +688,13 @@ is private to the user, sits in the run's own directory and is removed when the 
 - **The end of a window that is not a whole number of steps long.** Up to 10 ms of the window lie after the
   last step of the comparison. Wire frames there are held against the last frame a step saw: a switch among
   them, or a request outside that frame's by more than two builds may differ by, makes the scenario
-  `INVALID`. Whatever else changes in that last stretch (speed, the plan) is measured at no step.
+  `INVALID`. A signal whose first frame ever lies there has no frame before it: until it came nothing was on
+  the bus, so a frame in force there is a switch no step saw, and the scenario is `INVALID` as well. Whatever
+  else changes in that last stretch (speed, the plan) is measured at no step.
+- **A window shorter than 0.2 s has no steering rate**, and one of exactly 0.2 s has a rate and no reversals
+  to count. A `crawl` scenario that short is `INVALID`.
+- **The recording is read for the permission over its first 0.25 s only.** A port that needs longer than that
+  of log time to get a complete bus cannot be judged, whatever the recording shows later.
 - **Fidelity is known only for recordings a build of the run made.** See
   [A verdict to release on](#a-verdict-to-release-on).
 - **What a wire signal does between two steps of the comparison** makes the scenario `INVALID` when no step

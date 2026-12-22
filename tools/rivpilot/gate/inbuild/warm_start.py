@@ -108,8 +108,10 @@ def recorded_on(shown, now, max_age):
 def lateral_permission(value):
   """The permission the port held before the replay. value: shown, the log times (ns) of the recording's
   samples that show it on, an unbroken run from the first cycle; max_age, how old the last of them may be
-  when it is used (ns); frames, the number of cycles from the start that run covers; same_build, whether the
-  build replayed is verifiably the build that made the recording.
+  when it is used (ns); until, the log time (ns) up to which the worker looked at the recording, and so the
+  latest moment those samples say anything about; frames, the number of cycles from the start that span
+  covers at the port's rate; same_build, whether the build replayed is verifiably the build that made the
+  recording.
 
   A port started mid-drive fills its readers message by message, and what it judges meanwhile it judges on
   half a bus. Nothing is given or put back while that lasts. In the first cycle with a complete bus, before
@@ -123,6 +125,11 @@ def lateral_permission(value):
     made the recording: the same code read the same frames on a complete bus then and held the permission at
     this very moment, as the recording shows, so the half bus is what made it take it back here. For any
     other build that cannot be shown. It might have taken it back on a complete bus too.
+
+  The span ends by the log time of the port's messages, not by a count of its cycles: cycles that come late
+  or are dropped do not stretch it. A port whose newest message is from after the span is past what the
+  recording was read for, whatever the count says, and whoever made the recording. The recording may show
+  the permission off by then.
 
   Whenever the permission is not given to a port that lacks it, the replay is marked: its start is not the
   recorded one, and nothing judged on it would mean anything. From that cycle on nothing is touched: what the
@@ -138,8 +145,8 @@ def lateral_permission(value):
     return
   try:
     within, same_build = int(value["frames"]), bool(value.get("same_build"))
-    shown, max_age = sorted(int(t) for t in value["shown"]), int(value["max_age"])
-    if within <= 0 or max_age <= 0 or not shown:
+    shown, max_age, until = sorted(int(t) for t in value["shown"]), int(value["max_age"]), int(value["until"])
+    if within <= 0 or max_age <= 0 or not shown or until < shown[-1]:
       raise ValueError
   except (KeyError, TypeError, ValueError):
     tell(hook, False, UNSETTLED_START + ": the gate did not say what the recording shows, and when", unsettled=True)
@@ -160,19 +167,20 @@ def lateral_permission(value):
       complete = bool(can_parsers[bus].can_valid)
     except (AttributeError, KeyError, TypeError):
       return done(False, "this build keeps the permission differently")
-    if not complete:
-      if state["frames"] >= within:
-        if granted and not blocked:
-          return done(False, "the port had the permission by itself")
-        return done(False, UNSETTLED_START + ": the car's messages were not complete while the recording still showed it", unsettled=True)
-      return None
-    if granted and not blocked:
+    now = last_message_time(can_parsers[bus])
+    # past the span the recording was read for, by the time of the port's own messages or by its cycles
+    late = (now is not None and now > until) or (not complete and state["frames"] >= within)
+    if granted and not blocked and (complete or late):
       # also a port that took it back while filling and has it again: all of that was its own doing
       return done(False, "the port had the permission by itself")
+    if late:
+      return done(False, UNSETTLED_START + ": the car's messages were not complete while the recording still showed it", unsettled=True)
+    if not complete:
+      return None
     if state["took_back"] and not same_build:
       return done(False, UNSETTLED_START + ": the port took it back before the car's messages were complete", unsettled=True)
     # what the recording has said by now, and not what it says later
-    not_shown = recorded_on(shown, last_message_time(can_parsers[bus]), max_age)
+    not_shown = recorded_on(shown, now, max_age)
     if not_shown is not None:
       return done(False, UNSETTLED_START + ": " + not_shown, unsettled=True)
     # before the port's step: it judges this complete bus with the permission it had, and may take it back

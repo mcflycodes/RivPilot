@@ -33,7 +33,10 @@ import re
 from pathlib import Path
 from typing import cast
 
+from tools.rivpilot.gate import compare
+
 KINDS = ("red_light", "stop_sign", "stopped_lead", "sharp_turn", "crawl", "lane_keep", "green_light", "control")
+MANIFEST_KEYS = {"version", "name", "note", "defaults", "tolerances", "bounds", "recorded_bounds", "scenarios"}
 SCENARIO_KEYS = {"id", "kind", "segments", "window", "params", "recorded_commit", "fingerprint", "takeover_t", "rest_t", "stop_gap_m", "distance_at_takeover_m",
                  "tolerances", "bounds", "note", "pre_roll_s", "post_roll_s", "warm_start", "car_state_from"}
 
@@ -58,6 +61,10 @@ def number(x) -> bool:
 def check_tolerances(where: str, tolerances) -> None:
   if not isinstance(tolerances, dict) or not all(number(v) and v >= 0 for v in tolerances.values()):
     raise ManifestError(f"{where}: tolerances must map metric names to finite numbers, zero or more")
+  unknown = sorted(set(tolerances) - compare.KNOWN_METRICS)
+  if unknown:
+    # a tolerance on a name nothing has loosens nothing, and the metric it was meant for keeps its default unseen
+    raise ManifestError(f"{where}: tolerances name metrics the gate does not have: {unknown}")
 
 
 def check_limits(where: str, limits, settings: bool = True) -> None:
@@ -65,11 +72,17 @@ def check_limits(where: str, limits, settings: bool = True) -> None:
   if not isinstance(limits, dict):
     raise ManifestError(f"{where}: bounds must be an object")
   for name, limit in limits.items():
-    if settings and number(limit):
+    if name in compare.SETTINGS:
+      # a setting is a number, and only a setting is: a number where a metric's limit belongs says neither
+      # min nor max, and would bind nothing
+      if not settings or not number(limit):
+        raise ManifestError(f"{where}: {name} is a setting: a finite number, among bounds only")
       continue
+    if name not in compare.KNOWN_METRICS:
+      raise ManifestError(f"{where}: {name} is neither a metric nor a setting ({', '.join(compare.SETTINGS)}) of the gate")
     if (not isinstance(limit, dict) or not set(limit) <= LIMIT_KEYS or not {"min", "max"} & set(limit)
         or not all(number(limit[k]) for k in ("min", "max") if k in limit) or not isinstance(limit.get("optional", False), bool)):
-      raise ManifestError(f"{where}: the bound on {name} must be {'a finite number or ' if settings else ''}an object with a finite min or max")
+      raise ManifestError(f"{where}: the bound on {name} must be an object with a finite min or max")
     if "min" in limit and "max" in limit and limit["min"] > limit["max"]:
       raise ManifestError(f"{where}: the bound on {name} has its min above its max, which nothing meets")
 
@@ -109,6 +122,10 @@ def load(path: str | Path) -> dict:
 def validate(manifest: dict, base: Path) -> dict:
   if not isinstance(manifest, dict) or manifest.get("version") != 1 or isinstance(manifest.get("version"), bool):
     raise ManifestError("manifest must be an object with version 1")
+  unknown = set(manifest) - MANIFEST_KEYS
+  if unknown:
+    # a misspelt "tolerances" or "bounds" would be left out without a word, and the built-in ones applied
+    raise ManifestError(f"manifest: unknown keys {sorted(unknown)}")
   scenarios = manifest.get("scenarios")
   if not isinstance(scenarios, list) or not scenarios:
     raise ManifestError("manifest has no scenarios")
