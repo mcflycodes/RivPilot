@@ -15,6 +15,8 @@ opposite sign or leaves the enable low is measured as doing exactly that: it nev
 """
 from collections.abc import Mapping
 
+import math
+
 import numpy as np
 
 GRID_HZ = 100.0
@@ -78,7 +80,10 @@ class Signals:
 
 
 def make_grid(t0: float, t1: float) -> np.ndarray:
-  return t0 + np.arange(max(int(round((t1 - t0) * GRID_HZ)), 0) + 1) * DT
+  """The steps of the comparison: from the window's start, every DT, none after its end. A window that is
+  not a whole number of steps long ends up to one step after the last of them; nothing is read from after it."""
+  steps = int(math.floor((t1 - t0) * GRID_HZ + 1e-6))
+  return t0 + np.arange(max(steps, 0) + 1) * DT
 
 
 def truthy(values: np.ndarray) -> np.ndarray:
@@ -261,6 +266,16 @@ WIRE_COLUMNS = ("enable", "cmd", "ok")
 STEERING = ("angle", "torque")
 
 
+def in_force(t: np.ndarray, t0: float, t1: float) -> np.ndarray:
+  """The samples whose value holds at some moment of the window: those inside it, and the last one before it
+  when the window does not start on a sample of its own."""
+  inside = (t >= t0) & (t <= t1)
+  before = np.flatnonzero(t < t0)
+  if len(before) and not (t == t0).any():
+    inside[before[-1]] = True
+  return inside
+
+
 def series_problems(sig: Signals, prefix: str, name: str, columns: tuple[str, ...], t0: float, t1: float) -> list[str]:
   """Why one series cannot be judged over the window: missing, cut short, frozen, not finite, not valid."""
   what = f"{prefix}/{name}"
@@ -282,6 +297,8 @@ def series_problems(sig: Signals, prefix: str, name: str, columns: tuple[str, ..
   before = t[t < t0]
   if len(before) and times[0] > t0 and times[0] - before[-1] > MAX_GAP_S:
     out.append(f"{what} starts the window on a sample that is {t0 - before[-1]:.2f} s old")
+  # and it is held into the window like any sample of it: what it holds has to be a value too
+  inside = in_force(t, t0, t1)
   for column in columns:
     _, values = sig.raw(prefix, name, column)
     if len(values) != len(t):
@@ -297,6 +314,7 @@ def series_problems(sig: Signals, prefix: str, name: str, columns: tuple[str, ..
 
 RADAR_COLUMNS = ("lead0.status", "lead0.dRel", "lead0.vRel", "msgValid")
 LANE_COLUMNS = ("laneLeftY", "laneRightY", "laneLeftProb", "laneRightProb", "msgValid")
+LANE_DRIVER_COLUMNS = ("leftBlinker", "rightBlinker", "steeringPressed")
 
 
 def recorded_inputs(scenario: Mapping) -> dict[tuple[str, str], tuple[str, ...]]:
@@ -310,6 +328,9 @@ def recorded_inputs(scenario: Mapping) -> dict[tuple[str, str], tuple[str, ...]]
     out[("log", "radarState")] = RADAR_COLUMNS
   if kind == "lane_keep":
     out[("log", "modelV2")] = LANE_COLUMNS
+    # where the truck is held to its lane depends on what the driver did: a blinker or a hand on the wheel
+    # that the recording does not have is not one that was off
+    out[("log", "carState")] = LANE_DRIVER_COLUMNS
   return out
 
 
@@ -321,7 +342,10 @@ def validity(sig: Signals, scenario: Mapping) -> list[str]:
   a scenario with any of it is not judged."""
   t0, t1 = (float(x) for x in scenario["window"])
   out = []
-  for (prefix, name), columns in {**REQUIRED, **recorded_inputs(scenario)}.items():
+  needed = {key: tuple(columns) for key, columns in REQUIRED.items()}
+  for key, columns in recorded_inputs(scenario).items():
+    needed[key] = (*needed.get(key, ()), *(c for c in columns if c not in needed.get(key, ())))
+  for (prefix, name), columns in needed.items():
     out += series_problems(sig, prefix, name, columns, t0, t1)
   out += Scene(sig, scenario).problems
   if not sig.flag("meta/wire_profile"):
@@ -349,11 +373,11 @@ def validity(sig: Signals, scenario: Mapping) -> list[str]:
                      + "a request held from before the window is not a measurement")
         continue
       out += series_problems(sig, prefix, f"wire/{name}", WIRE_COLUMNS, t0, t1)
-      if len(enable) == len(t) and np.any(~np.isin(enable[(t >= t0) & (t <= t1)], (0.0, 1.0))):
+      if len(enable) == len(t) and np.any(~np.isin(enable[in_force(t, t0, t1)], (0.0, 1.0))):
         out.append(f"{prefix}/wire/{name} has an enable value the wire profile does not define")
       _, cmd = sig.raw(prefix, f"wire/{name}", "cmd")
       if len(enable) == len(t) == len(cmd):
-        switches, excursions = hidden_changes(t, enable, cmd, make_grid(t0, t1), HIDDEN_COMMAND.get(name, 0.0))
+        switches, excursions = hidden_changes(t, enable, cmd, make_grid(t0, t1), HIDDEN_COMMAND.get(name, 0.0), t1)
         if switches:
           out.append(f"{prefix}/wire/{name} is switched {switches} times between two steps of the comparison, where no step sees it")
         if excursions:
@@ -367,7 +391,7 @@ def validity(sig: Signals, scenario: Mapping) -> list[str]:
 HIDDEN_COMMAND = {"angle": 1.5, "torque": 30.0, "accel": 0.3}
 
 
-def hidden_changes(t: np.ndarray, enable: np.ndarray, cmd: np.ndarray, grid: np.ndarray, tolerance: float) -> tuple[int, int]:
+def hidden_changes(t: np.ndarray, enable: np.ndarray, cmd: np.ndarray, grid: np.ndarray, tolerance: float, end: float | None = None) -> tuple[int, int]:
   """What a wire signal does between two steps of the comparison without any step showing it: (how often it
   is switched, how many commands in force leave the range of their neighbours).
 
@@ -380,16 +404,22 @@ def hidden_changes(t: np.ndarray, enable: np.ndarray, cmd: np.ndarray, grid: np.
 
   The frames around it bracket it with the command they carry, in force or not: where a request is switched
   on or off, the field runs on from the value it had (the first frame in force steps from the last one that
-  was not), and an unseen frame on that way lies between two values the steps do see."""
+  was not), and an unseen frame on that way lies between two values the steps do see.
+
+  end: where the window ends, when that is after the last step. The frames between the last step and the end
+  are of the window and no step sees them; no step follows them either, so the frame before them is all there
+  is to hold them against, and any switch among them is hidden. Nothing after the end is looked at."""
   if len(t) == 0 or len(grid) == 0:
     return 0, 0
+  end = float(grid[-1]) if end is None else max(float(end), float(grid[-1]))
   following = np.concatenate((t[1:], [np.inf]))
   seen = np.searchsorted(grid, t, side="left") < np.searchsorted(grid, following, side="left")
-  unseen = ~seen & (t >= grid[0]) & (t <= grid[-1])
+  unseen = ~seen & (t >= grid[0]) & (t <= end)
   switches = excursions = 0
   for start, stop in runs(unseen):
-    ends = [i for i in (start - 1, stop) if 0 <= i < len(t)]
-    states = [enable[i] for i in ([start - 1] if start > 0 else [])] + list(enable[start:stop]) + [enable[i] for i in ([stop] if stop < len(t) else [])]
+    # the frame after the run brackets it only when a step sees that frame: one from after the window does not
+    ends = [i for i in (start - 1, stop) if 0 <= i < len(t) and t[i] <= end]
+    states = [enable[i] for i in ends[:1] if i < start] + list(enable[start:stop]) + [enable[i] for i in ends[-1:] if i >= stop]
     shown = int(len(ends) == 2 and enable[ends[0]] != enable[ends[1]])
     if int(np.count_nonzero(np.diff(states))) > shown:
       switches += 1
@@ -407,7 +437,7 @@ def same_recording(base: Signals, cand: Signals, scenario: Mapping) -> list[str]
   out = []
   # everything a limit or a scene reads from the recording: the truck, the driver, the engagement, the vehicle
   # ahead, the lane lines
-  pairs = [("carState", column, 1e-6) for column in ("vEgo", "aEgo", "steeringAngleDeg", "steeringRateDeg", "brakePressed", "steeringPressed")]
+  pairs = [("carState", column, 1e-6) for column in ("vEgo", "aEgo", "steeringAngleDeg", "steeringRateDeg", "brakePressed", *LANE_DRIVER_COLUMNS)]
   pairs += [("carControl", "latActive", 0.0), ("carControl", "longActive", 0.0)]
   pairs += [("radarState", column, 1e-6) for column in RADAR_COLUMNS if column != "msgValid"]
   pairs += [("modelV2", column, 1e-6) for column in LANE_COLUMNS if column != "msgValid"]
@@ -759,13 +789,18 @@ def recorded_metrics(sig: Signals, scenario: Mapping) -> dict[str, float]:
   right = sig.on(grid, "log", "modelV2", "laneRightY")
   prob = np.minimum(np.nan_to_num(sig.on(grid, "log", "modelV2", "laneLeftProb")), np.nan_to_num(sig.on(grid, "log", "modelV2", "laneRightProb")))
   width = right - left
-  blinker = truthy(sig.on(grid, "log", "carState", "leftBlinker")) | truthy(sig.on(grid, "log", "carState", "rightBlinker"))
+  driver = [sig.on(grid, "log", "carState", column) for column in LANE_DRIVER_COLUMNS]
+  blinker = truthy(driver[0]) | truthy(driver[1])
   assisted = truthy(sig.on(grid, "log", "carControl", "latActive"))
   eligible = (assisted & (scene.v >= LANE_MIN_SPEED) & (np.abs(scene.wheel) < LANE_MAX_WHEEL) & (prob >= LANE_MIN_PROB) & ~blinker
               & (width > 2.8) & (width < 4.4) & ~scene.pressed)
   # Lane lines that stop, start late or are not valid are not where the truck sat: a last value held is no
-  # measurement, and nothing is worked out from it.
-  lanes_known = not series_problems(sig, "log", "modelV2", LANE_COLUMNS, *(float(x) for x in scenario["window"]))
+  # measurement, and nothing is worked out from it. The same goes for the blinkers and the driver's hands: a
+  # frame without their value is not a frame in which they were off.
+  window = [float(x) for x in scenario["window"]]
+  lanes_known = (not series_problems(sig, "log", "modelV2", LANE_COLUMNS, *window)
+                 and not series_problems(sig, "log", "carState", LANE_DRIVER_COLUMNS, *window)
+                 and all(bool(np.isfinite(values).all()) for values in driver))
   out["lane_eligible_s"] = float(eligible.sum() * DT) if lanes_known else NAN
   if lanes_known and out["lane_eligible_s"] >= 5.0:
     # positive: the truck sits left of the middle of its lane

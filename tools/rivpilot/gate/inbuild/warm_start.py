@@ -16,10 +16,11 @@ card
                       on. That happened before the window. A port started mid-drive reads the car's messages
                       one at a time, and until its readers have all filled it judges half a bus. Nothing is
                       given or put back meanwhile. In the first cycle with a complete bus, before the port's
-                      step, a port without the permission gets it once, if the recording shows it on without
-                      a break until then. A port that took it back while filling gets it only when it is the
-                      build that made the recording; otherwise the replay is marked as not started in the
-                      recorded state and the scenario is not judged.
+                      step, a port without the permission gets it once, if the recording has said by then,
+                      in a sample no older than a few cycles at that moment, that it is on. A sample from
+                      after that moment says nothing about it. A port that took it back while filling gets
+                      it only when it is also the build that made the recording. In every other case the
+                      replay is marked as not started in the recorded state and the scenario is not judged.
   steer_channel       The recording was steering on the angle channel when the replay starts. The port only
                       starts an angle request when the rack reports the channel free, and a rack that is
                       already steering on it never does, so a port started mid-drive would take the torque
@@ -79,33 +80,69 @@ UNSETTLED_START = ("the recording shows steering assistance on, this replay's po
                    + "and nothing shows that only the start caused that")
 
 
+def last_message_time(parser):
+  """Log time (ns) of the newest message the port's reader has taken in, or None when it does not say."""
+  try:
+    newest = max((max(times.values()) for times in parser.ts_nanos.values() if times), default=0)
+    if isinstance(newest, str | bytes | bool):
+      return None
+    newest = int(newest)
+  except (AttributeError, TypeError, ValueError):
+    return None
+  return newest if newest > 0 else None
+
+
+def recorded_on(shown, now, max_age):
+  """Why the recording does not say, at the log time now, that the permission is on, or None when it does:
+  its last sample at or before now is one of the unbroken run of "on" samples the worker found, and recent."""
+  if now is None:
+    return "the port of this build does not say what time its messages are from"
+  seen = [t for t in shown if t <= now]
+  if not seen:
+    return "the recording had not said that steering assistance was on when the car's messages were complete"
+  if now - seen[-1] > max_age:
+    return "the recording's last word on steering assistance was not recent when the car's messages were complete"
+  return None
+
+
 def lateral_permission(value):
-  """The permission the port held before the replay. value: frames, the number of cycles from the start over
-  which the recording shows it on without a break; same_build, whether the build replayed is verifiably the
-  build that made the recording.
+  """The permission the port held before the replay. value: shown, the log times (ns) of the recording's
+  samples that show it on, an unbroken run from the first cycle; max_age, how old the last of them may be
+  when it is used (ns); frames, the number of cycles from the start that run covers; same_build, whether the
+  build replayed is verifiably the build that made the recording.
 
   A port started mid-drive fills its readers message by message, and what it judges meanwhile it judges on
   half a bus. Nothing is given or put back while that lasts. In the first cycle with a complete bus, before
   the port's step:
 
   - a port that has the permission is left alone, whatever it did while filling;
-  - a port that does not have it and never took it back gets it, once;
-  - a port that took it back while it was filling gets it only when it is the build that made the recording:
-    the same code read the same frames on a complete bus then and kept the permission, as the recording shows,
-    so the half bus is what made it take it back here. For any other build that cannot be shown. It might have
-    taken it back on a complete bus too. Then nothing is given, and the replay is marked: its start is not
-    the recorded one, and nothing judged on it would mean anything.
+  - a port that does not have it gets it once, and only on what the recording has said by that moment: its
+    last sample at or before the newest message the port has read shows the permission on and is recent. A
+    sample from later is not evidence for now, however soon it follows;
+  - a port that took it back while it was filling gets it only when, besides that, it is the build that
+    made the recording: the same code read the same frames on a complete bus then and held the permission at
+    this very moment, as the recording shows, so the half bus is what made it take it back here. For any
+    other build that cannot be shown. It might have taken it back on a complete bus too.
 
-  From that cycle on nothing is touched: what the port decides on a complete bus stands."""
+  Whenever the permission is not given to a port that lacks it, the replay is marked: its start is not the
+  recorded one, and nothing judged on it would mean anything. From that cycle on nothing is touched: what the
+  port decides on a complete bus stands."""
   hook = "lateral_permission"
   if not value:
     return
   try:
     cls = importlib.import_module("opendbc.car.rivian.harness_carstate").HarnessCarState
     bus = importlib.import_module("opendbc.car").Bus.pt
-    within, same_build = int(value["frames"]), bool(value.get("same_build"))
-  except (ImportError, AttributeError, KeyError, TypeError, ValueError):
+  except (ImportError, AttributeError):
     tell(hook, False, "this build keeps the permission elsewhere")
+    return
+  try:
+    within, same_build = int(value["frames"]), bool(value.get("same_build"))
+    shown, max_age = sorted(int(t) for t in value["shown"]), int(value["max_age"])
+    if within <= 0 or max_age <= 0 or not shown:
+      raise ValueError
+  except (KeyError, TypeError, ValueError):
+    tell(hook, False, UNSETTLED_START + ": the gate did not say what the recording shows, and when", unsettled=True)
     return
   original = cls.update
   state = {"open": True, "frames": 0, "took_back": False}
@@ -134,6 +171,10 @@ def lateral_permission(value):
       return done(False, "the port had the permission by itself")
     if state["took_back"] and not same_build:
       return done(False, UNSETTLED_START + ": the port took it back before the car's messages were complete", unsettled=True)
+    # what the recording has said by now, and not what it says later
+    not_shown = recorded_on(shown, last_message_time(can_parsers[bus]), max_age)
+    if not_shown is not None:
+      return done(False, UNSETTLED_START + ": " + not_shown, unsettled=True)
     # before the port's step: it judges this complete bus with the permission it had, and may take it back
     self.grant.granted, self.grant.blocked = True, False
     return done(True)

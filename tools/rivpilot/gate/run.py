@@ -37,7 +37,7 @@ if str(ROOT) not in sys.path:
   sys.path.insert(0, str(ROOT))
 
 from tools.rivpilot.gate import compare, manifest as manifest_lib, report as report_lib
-from tools.rivpilot.gate.inbuild.worker import SECRETS_LINE, redact
+from tools.rivpilot.gate.inbuild.worker import SECRETS_LINE, redact, redact_unknown
 from tools.rivpilot.gate.metrics import Signals
 from tools.rivpilot.gate.wire import WIRE_PROFILES
 
@@ -99,31 +99,56 @@ def repo_state(path: Path) -> tuple[str, str, bool] | str:
   return commit, h.hexdigest(), bool(diff) or bool(names)
 
 
+def gitlinks(path: Path, *args: str) -> dict[str, str] | None:
+  """The submodule commits a tree of the repository records, by path: of HEAD (ls-tree -r HEAD) or of the
+  index (ls-files -s). None when git cannot say."""
+  listing = git_bytes(path, *args, "-z")
+  if listing is None:
+    return None
+  out = {}
+  for entry in listing.split(b"\0"):
+    head, tab, name = entry.partition(b"\t")
+    fields = head.split()
+    if tab and len(fields) >= 2 and fields[0] == b"160000":
+      # ls-tree: mode, type, commit; ls-files -s: mode, commit, stage
+      out[os.fsdecode(name)] = (fields[2] if fields[1] == b"commit" else fields[1]).decode()
+  return out
+
+
 def tree_state(tree: Path) -> dict:
-  """Identity of a built tree for reusing replay outputs: the tree and every submodule, recursively. Without
-  one (not a git checkout, a submodule that is not checked out, a file that cannot be read) the identity is
-  None and nothing replayed from the tree is ever reused."""
+  """Identity of a built tree: the tree and every submodule, recursively, each held against the commit above it.
+
+  A tree is its commit and nothing else (dirty False) only when all of this was verified: nothing git can see
+  differs from HEAD, every submodule HEAD records is checked out at exactly the commit HEAD records, the
+  index records the same submodules at the same commits, and the same holds inside every submodule. A
+  submodule that is not checked out, or anything git cannot read, leaves the tree without an identity: then
+  nothing shows what was built, nothing replayed from it is reused, and it does not count as its commit."""
   top = repo_state(tree)
   if isinstance(top, str):
     return {"commit": git(tree, "rev-parse", "HEAD") if git(tree, "rev-parse", "--show-toplevel") == str(tree) else None,
             "dirty": True, "identity": None, "identity_missing": top}
   commit, digest, dirty = top
-  listing = git_bytes(tree, "submodule", "status", "--recursive")
-  if listing is None:
-    return {"commit": commit, "dirty": dirty, "identity": None, "identity_missing": "git could not list the submodules"}
   h = hashlib.sha256(digest.encode())
-  # one line per submodule: a state character (space: as recorded, -: not checked out, +: another commit), commit, path
-  for line in listing.decode(errors="replace").splitlines():
-    if not line.strip():
-      continue
-    name = line[1:].split()[1]
-    if line[0] == "-":
-      return {"commit": commit, "dirty": dirty, "identity": None, "identity_missing": f"submodule {name} is not checked out"}
-    sub = repo_state(tree / name)
-    if isinstance(sub, str):
-      return {"commit": commit, "dirty": dirty, "identity": None, "identity_missing": sub}
-    h.update(f"\0{name}\0{sub[0]}\0{sub[1]}".encode())
-    dirty = dirty or sub[2] or line[0] != " "
+
+  def missing(why: str) -> dict:
+    return {"commit": commit, "dirty": True, "identity": None, "identity_missing": why}
+
+  pending = [(tree, "")]
+  while pending:
+    repo, prefix = pending.pop(0)
+    recorded, staged = gitlinks(repo, "ls-tree", "-r", "HEAD"), gitlinks(repo, "ls-files", "-s")
+    if recorded is None or staged is None:
+      return missing(f"git could not list the submodules of {repo}")
+    # a submodule commit that is staged and not committed is a change to the tree like any other
+    dirty = dirty or staged != recorded
+    for name in sorted(set(recorded) | set(staged)):
+      where = prefix + name
+      sub = repo_state(repo / name)
+      if isinstance(sub, str):
+        return missing(f"submodule {where} is not checked out")
+      h.update(f"\0{where}\0{sub[0]}\0{sub[1]}".encode())
+      dirty = dirty or sub[2] or sub[0] != recorded.get(name)
+      pending.append((repo / name, where + "/"))
   return {"commit": commit, "dirty": dirty, "identity": h.hexdigest()[:32], "identity_missing": None}
 
 
@@ -168,14 +193,31 @@ class Recordings:
     self.running: set[subprocess.Popen] = set()
     self.stopped = False
     self.keep_out: set[str] = set()
-    # recordings whose car a worker was asked for because their results were reused: told, and not told
+    # recordings whose car a worker of this run read and told of, and those a worker ended without telling of
     self.asking = threading.Lock()
     self.identified: set[tuple] = set()
     self.not_identified: set[tuple] = set()
 
   @property
   def unidentified(self) -> int:
-    return len(self.not_identified - self.identified)
+    with self.lock:
+      return len(self.not_identified - self.identified)
+
+  def told(self, key: tuple | None, did: bool = True) -> None:
+    """A worker read the car of this recording and said what its number is (did), or ended without that."""
+    if key is not None:
+      with self.lock:
+        (self.identified if did else self.not_identified).add(key)
+
+  def knows(self, key: tuple | None) -> bool:
+    """This run knows the number of the car of this recording, so it can be taken out wherever it stands."""
+    with self.lock:
+      return key is not None and key in self.identified
+
+  def hide(self, text: str, key: tuple | None) -> str:
+    """Text about a recording as it may be written: by value where the car's number is known, and without any
+    run of letters and digits that could hold it where it is not."""
+    return redact(text, self.secrets()) if self.knows(key) else redact_unknown(text, self.secrets())
 
   def learn(self, texts) -> None:
     """Texts a worker says must not be written anywhere: the identification number of the car it replayed.
@@ -253,8 +295,8 @@ def write_whole(path: Path, data: bytes) -> None:
     tmp.unlink(missing_ok=True)
 
 
-def write_json(path: Path, data: dict, secrets=()) -> None:
-  write_whole(path, json.dumps(report_lib.clean(data, secrets), indent=1, sort_keys=True).encode())
+def write_json(path: Path, data: dict, secrets=(), unknown: bool = False) -> None:
+  write_whole(path, json.dumps(report_lib.clean(data, secrets, unknown), indent=1, sort_keys=True).encode())
 
 
 def directory_name(scenario_id: str) -> str:
@@ -303,18 +345,24 @@ def kill_group(proc: subprocess.Popen) -> None:
     pass
 
 
-# the signals of a result, kept in memory beside its meta and never written with it
+# the signals of a result, kept in memory beside its meta and never written with it; and, for a worker that
+# failed, what it had kept of the recording alone
 SIGNALS = "signals"
+RECORDED = "recorded_signals"
 LOG_DRAIN_S = 10.0
 
 
-def copy_redacted(source, log_path: Path, recordings: Recordings) -> None:
+def copy_redacted(source, log_path: Path, recordings: Recordings, key: tuple | None = None) -> None:
   """What the worker and its processes print, line by line, with identification numbers taken out before a
   line reaches the disk. The raw output is never in a file, so a run that is interrupted leaves none behind.
 
   A number is recognised by its shape, which a number run together with other letters or digits does not
   have. The worker knows the car's own number and says so on a line of its own; that line is not written, and
-  from then on the number is taken out wherever it stands."""
+  from then on the number is taken out wherever it stands. Until that line comes the number is not known and
+  cannot be looked for: a line written before it, or by a worker that never read the car, is written without
+  any run of letters and digits that could hold the number. key names the recording, so the run knows whose
+  car it was told of."""
+  known = False
   with open(log_path, "w") as log:
     try:
       for raw in iter(source.readline, b""):
@@ -322,8 +370,10 @@ def copy_redacted(source, log_path: Path, recordings: Recordings) -> None:
         if line.startswith(SECRETS_LINE):
           with contextlib.suppress(ValueError):
             recordings.learn(json.loads(line[len(SECRETS_LINE):]))
+            recordings.told(key)
+            known = True
           continue
-        log.write(redact(line, recordings.secrets()))
+        log.write(redact(line, recordings.secrets()) if known else redact_unknown(line, recordings.secrets()))
         log.flush()
     except (OSError, ValueError):
       pass  # the pipe went away with the worker
@@ -345,6 +395,7 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
   job.update(build=build["label"], wire_profiles=WIRE_PROFILES)
   job.update(own_recording=bool(own_recording), made_recording=bool(made_recording))
   key = reuse_key(build, job, recordings)
+  car = tuple(job["segments"])
   meta_path, signals_path = out_dir / "meta.json", out_dir / "signals.npz"
   if reuse:
     earlier = reusable(out_dir, key)
@@ -361,17 +412,18 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
   own = out_dir / f"run-{nonce}"
   own.mkdir()
   try:
-    meta, signals, failure = replay_in(own, build, job, nonce, timeout_s, recordings)
+    meta, signals, failure, recorded = replay_in(own, build, job, nonce, timeout_s, recordings)
     if failure is not None or signals is None:
-      out = {"status": "error", "error": redact(str(failure), recordings.secrets()), "seconds": meta.get("seconds")}
+      out = {"status": "error", "error": recordings.hide(str(failure), car), "seconds": meta.get("seconds")}
       with published(out_dir):
         signals_path.unlink(missing_ok=True)
-        write_json(meta_path, out, recordings.secrets())
-      return out
+        write_json(meta_path, out, recordings.secrets(), unknown=not recordings.knows(car))
+      # what the worker had read of the recording before it failed, for this run only: it is never kept
+      return {**out, **({RECORDED: recorded, "segments_sha256": meta.get("segments_sha256")} if recorded is not None else {})}
     meta["key"] = key
     with published(out_dir):
       write_whole(signals_path, signals)
-      write_json(meta_path, meta, recordings.secrets())
+      write_json(meta_path, meta, recordings.secrets(), unknown=not recordings.knows(car))
     return {**meta, SIGNALS: signals}
   finally:
     # The log, filtered as it was written, and what the worker kept of a failure stay beside the result. The
@@ -380,7 +432,7 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
       os.replace(own / "worker.log", out_dir / "worker.log")
     for kept in own.glob("*.stderr.txt"):
       with contextlib.suppress(OSError):
-        write_whole(out_dir / kept.name, redact(kept.read_text(errors="replace"), recordings.secrets()).encode())
+        write_whole(out_dir / kept.name, recordings.hide(kept.read_text(errors="replace"), car).encode())
     shutil.rmtree(own, ignore_errors=True)
 
 
@@ -391,19 +443,22 @@ def identify(build: dict, job: dict, out_dir: Path, timeout_s: float, recordings
   key = tuple(job["segments"])
   # one at a time: a recording one build has told of is not asked for again, one it could not tell of is
   with recordings.asking:
-    if key in recordings.identified:
+    if recordings.knows(key):
       return
     own = out_dir / f"identify-{secrets.token_hex(16)}"
     own.mkdir()
     try:
-      asked = {"identify": True, "id": job["id"], "segments": job["segments"], "out_dir": str(own), "tell_runner": True}
-      (recordings.identified if work_in(own, build, asked, timeout_s, recordings) is None else recordings.not_identified).add(key)
+      # the worker's line with the number is what counts: work_in notes whether it came
+      work_in(own, build, {"identify": True, "id": job["id"], "segments": job["segments"], "out_dir": str(own), "tell_runner": True},
+              timeout_s, recordings)
     finally:
       shutil.rmtree(own, ignore_errors=True)
 
 
-def replay_in(own: Path, build: dict, job: dict, nonce: str, timeout_s: float, recordings: Recordings) -> tuple[dict, bytes | None, str | None]:
-  """Run the worker in this invocation's directory: its result, its signals and why there is none."""
+def replay_in(own: Path, build: dict, job: dict, nonce: str, timeout_s: float, recordings: Recordings
+              ) -> tuple[dict, bytes | None, str | None, bytes | None]:
+  """Run the worker in this invocation's directory: its result, its signals, why there is none, and what it
+  kept of the recording alone when there is none."""
   segments = [recordings.identity(s) for s in job["segments"]]
   job = {**job, "out_dir": str(own), "nonce": nonce, "tell_runner": True}
   failure = work_in(own, build, job, timeout_s, recordings)
@@ -413,6 +468,7 @@ def replay_in(own: Path, build: dict, job: dict, nonce: str, timeout_s: float, r
 def work_in(own: Path, build: dict, job: dict, timeout_s: float, recordings: Recordings) -> str | None:
   """Run the worker on a job in a directory of its own, to its end. Returns why it failed, or None."""
   job_path = own / "job.json"
+  car = tuple(job["segments"])
   env = {**os.environ, "PYTHONPATH": build["tree"], "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "PYTHONHASHSEED": "0"}
   env.pop("OPENPILOT_PREFIX", None)
   failure = None
@@ -424,7 +480,7 @@ def work_in(own: Path, build: dict, job: dict, timeout_s: float, recordings: Rec
     if proc is None:
       failure = "the run was stopped before this replay started"
     else:
-      copier = threading.Thread(target=copy_redacted, args=(proc.stdout, own / "worker.log", recordings), daemon=True)
+      copier = threading.Thread(target=copy_redacted, args=(proc.stdout, own / "worker.log", recordings, car), daemon=True)
       copier.start()
       try:
         code = proc.wait(timeout=timeout_s)
@@ -444,29 +500,40 @@ def work_in(own: Path, build: dict, job: dict, timeout_s: float, recordings: Rec
     failure = f"worker could not be started: {e}"
   finally:
     job_path.unlink(missing_ok=True)
+    if not recordings.knows(car):
+      recordings.told(car, False)
   return failure
 
 
-def checked_result(own: Path, nonce: str, segments: list, failure: str | None) -> tuple[dict, bytes | None, str | None]:
-  """What a worker left in its directory, taken only if it is this run's and whole."""
+def checked_result(own: Path, nonce: str, segments: list, failure: str | None) -> tuple[dict, bytes | None, str | None, bytes | None]:
+  """What a worker left in its directory, taken only if it is this run's and whole: its result, its signals,
+  why there are none, and then the recording's side by itself if the worker got that far.
+
+  The recording's side is taken under the same conditions as a result: the worker's own result names this
+  run's nonce, the digest of the file and the recording bytes it read, and those are the bytes this run knows."""
   found = read_json(own / "meta.json")
   meta: dict = found if found is not None and found.get("nonce") == nonce else {}
   signals = None
+  read = meta.get("segments_sha256")
+  named = isinstance(read, list) and len(read) == len(segments) and all(isinstance(d, str) and len(d) == 64 for d in read)
+  changed = named and any(known is not None and known != got for known, got in zip(segments, read, strict=True))
   if failure is None and not meta:
     failure = "worker wrote no result for this run, see worker.log"
   elif meta and meta.get("status") != "ok":
     failure = f"{meta.get('error') or 'worker reported an error'}" + (f" ({failure})" if failure else "")
   elif failure is None:
     signals = read_signals(own / "signals.npz", meta.get("signals_sha256"))
-    read = meta.get("segments_sha256")
     if signals is None:
       failure = "the signals file is not the one this run's worker wrote"
-    elif not isinstance(read, list) or len(read) != len(segments) or not all(isinstance(d, str) and len(d) == 64 for d in read):
+    elif not named:
       signals, failure = None, "the worker did not name the recording bytes it read"
-    elif any(known is not None and known != got for known, got in zip(segments, read, strict=True)):
+    elif changed:
       # the digest this run took of the recording is the one its replays are kept and compared under
       signals, failure = None, "the recording is not the one this run first read: it changed while the gate ran"
-  return meta, signals, failure
+  recorded = None
+  if signals is None and meta and named and not changed:
+    recorded = read_signals(own / "recording.npz", meta.get("recording_sha256"))
+  return meta, signals, failure, recorded
 
 
 def replay_mismatch(base: dict, cand: dict) -> str | None:
@@ -485,8 +552,10 @@ def not_its_commit(build: Mapping) -> str:
   committed, or one git does not know, is not the build that commit made."""
   if not build.get("commit"):
     return "its tree is not a git checkout"
+  if not build.get("identity"):
+    return f"its tree could not be verified against its commit ({build.get('identity_missing') or 'it has no identity'})"
   if build.get("dirty", True):
-    return "its tree has changes that are not committed"
+    return "its tree has changes that are not committed, or a submodule that is not at the commit it records"
   return ""
 
 
@@ -510,12 +579,15 @@ def own_recording(scenario: Mapping, builds: Mapping[str, Mapping]) -> bool:
 
 def recorded_misses(scenario: dict, manifest: dict, metas: list[dict], commits: dict) -> list[dict]:
   """Limits the truck missed in the recording, from whichever replay of the scenario there is. They are a
-  finding about the road, and one replay that read the recording is enough to make it."""
+  finding about the road, and one worker that read the recording is enough to make it, also one whose replay
+  failed after that."""
   for meta in metas:
-    if meta.get("status") != "ok" or not meta.get(SIGNALS):
+    # a whole result, or what a worker that failed later had kept of the recording by itself
+    data = meta.get(SIGNALS) if meta.get("status") == "ok" else meta.get(RECORDED)
+    if not data:
       continue
     try:
-      with np.load(io.BytesIO(meta[SIGNALS]), allow_pickle=False) as arrays:
+      with np.load(io.BytesIO(data), allow_pickle=False) as arrays:
         return compare.recorded_out_of_bounds(scenario, manifest, Signals(dict(arrays)), commits)
     except (OSError, ValueError, EOFError, zipfile.BadZipFile):
       continue
@@ -632,6 +704,10 @@ def main(argv=None) -> int:
       continue
     result["replay_notes"] = {role: by_task[(role, scenario["id"])].get("notes", []) for role in builds}
     results.append(result)
+  for scenario, result in zip(scenarios, results, strict=True):
+    # the bytes of the recording that were replayed, as the workers read them: what the verdict is about
+    read = [by_task[(role, scenario["id"])].get("segments_sha256") for role in builds]
+    result["recording_sha256"] = next((r for r in read if isinstance(r, list) and all(isinstance(d, str) for d in r)), None)
 
   not_run = [r for r in results if r["verdict"] == "NOT RUN"]
   invalid = [r for r in results if r["verdict"] == "INVALID"]
@@ -644,9 +720,11 @@ def main(argv=None) -> int:
   if unverified and not args.release:
     warnings.append(f"for {len(unverified)} of {len(results)} scenarios no unmodified build of this run made the recording, so nothing shows that "
                     + "their replay reproduces it. They are compared build against build only. This is not a verdict to release on: see --release.")
-  if recordings.unidentified:
-    warnings.append(f"the recorded car could not be read for {recordings.unidentified} recordings whose results were reused: an identification "
-                    + "number run together with other text is not recognised in what this run wrote about them")
+  unknown = recordings.unidentified
+  if unknown:
+    warnings.append(f"the recorded car could not be read for {unknown} recordings, so an identification number run together with other "
+                    + "text cannot be looked for in what this run wrote: every run of 17 or more letters and digits is withheld from "
+                    + "this report and from what is kept of those replays, except the commits and digests the gate writes itself")
   report = {
     "verdict": "NOT RUN" if not_run else "INVALID" if invalid else "FAIL" if failed else "PASS",
     "builds": {role: {k: build[k] for k in ("label", "commit", "dirty", "identity")} for role, build in builds.items()},
@@ -665,7 +743,7 @@ def main(argv=None) -> int:
             "replay_seconds": {f"{role}/{sid}": meta.get("seconds") for (role, sid), meta in by_task.items()},
             "reused": sum(bool(meta.get("reused")) for meta in metas)},
   }
-  json_path, md_path = report_lib.write(report, out_dir, recordings.secrets())
+  json_path, md_path = report_lib.write(report, out_dir, recordings.secrets(), unknown=bool(unknown))
   counts = report["counts"]
   known = f"{counts['known_out_of_bounds']} with a known bound failure"
   print(f"{report['verdict']}: {counts['pass']} pass ({known}), {counts['fail']} fail, {counts['invalid']} could not be judged, "

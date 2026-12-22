@@ -290,7 +290,7 @@ def lost_frames(lost: Mapping[str, int], who: str) -> list[str]:
   return [f"{name} could not be compared in {count} frames where {who} both have it: a value is not a number" for name, count in sorted(lost.items())]
 
 
-def recording_provenance(scenario: Mapping, commits: Mapping[str, str | None], untrusted: Mapping[str, str]) -> tuple[bool, str]:
+def recording_provenance(scenario: Mapping, commits: Mapping[str, str | None], untrusted: Mapping[str, str], release: bool = False) -> tuple[bool, str]:
   """Whether this run can show that the replay reproduces the scenario's recording, and if not why.
 
   That takes a build of the run that verifiably made the recording: the manifest names its commit, a build
@@ -302,6 +302,11 @@ def recording_provenance(scenario: Mapping, commits: Mapping[str, str | None], u
   roles = [role for role in ("baseline", "candidate") if same_commit(made_by, commits.get(role))]
   if not roles:
     return False, "neither build of this run made the recording"
+  if len({str(commits.get(role)).lower() for role in roles}) > 1:
+    return False, "recorded_commit names both builds, and they are not the same commit"
+  if release and not any(str(made_by).lower() == str(commits.get(role)).lower() for role in roles):
+    # part of a hash names whatever commit starts with it; what a release rests on is named in full
+    return False, "the manifest names the recording's build by part of its commit hash, and a release takes all of it"
   trusted = [role for role in roles if not untrusted.get(role)]
   if not trusted:
     return False, "; ".join(f"the {role} is at the recording's commit but {untrusted[role]}" for role in roles)
@@ -427,7 +432,7 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
 
   for role, reasons in (unsettled or {}).items():
     invalid += [f"{role}: the replay did not start in the recorded state: {why}" for why in reasons]
-  established, why_not = recording_provenance(scenario, commits, untrusted)
+  established, why_not = recording_provenance(scenario, commits, untrusted, release)
   if release and not established:
     invalid.append(f"for a release the replay has to be shown to reproduce the recording, and it cannot be: {why_not}")
 

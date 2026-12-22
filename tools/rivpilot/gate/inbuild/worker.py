@@ -109,6 +109,20 @@ def redact(text, secrets=()):
   return VIN_RE.sub("[VIN]", text)
 
 
+LONG_RUN_RE = re.compile(r"[A-Za-z0-9]{17,}")
+NOT_A_NUMBER_RE = re.compile(r"[0-9a-f]+|[A-Za-z]+")
+
+
+def redact_unknown(text, secrets=()):
+  """Text that may leave the work directory when the car's number is not known. A number that stands by
+  itself is recognised by its shape. One run together with other letters or digits is not, and can only be
+  found by value, so without the value every unbroken run of 17 or more letters and digits goes. Two kinds of
+  run are left, because no identification number is written that way: a word, which has no digit (a number
+  ends in its serial digits), and a run of nothing but digits and the lower-case letters a to f, which is how
+  the gate itself writes commits and digests."""
+  return LONG_RUN_RE.sub(lambda m: m.group(0) if NOT_A_NUMBER_RE.fullmatch(m.group(0)) else "[withheld]", redact(text, secrets))
+
+
 def redact_all(value, secrets=()):
   """Every text in a result, keys included: a label or a scenario id is written back as it came in otherwise."""
   if isinstance(value, str):
@@ -344,6 +358,8 @@ class Replay:
     original = cfg.init_callback
     cfg.init_callback = self.card_init(original) if name == "card" else self.car_params_init(name, original)
     cfg.timeout = int(self.job.get("timeout_s", 120))
+    if cfg.timeout <= 0:
+      raise RuntimeError("timeout_s has to be a positive number of seconds")
     return cfg
 
   def write_device_params(self, params, cfg, lr):
@@ -428,8 +444,10 @@ class Replay:
     card, controlsd = {}, {}
     permission, steering, why_not = start_evidence(self.msgs, t_first, wire)
     if permission:
-      # the cycles the evidence covers, at the car port's rate
-      card["lateral_permission"] = {"frames": int(PERMISSION_EVIDENCE_MAX_AGE_S * CARD_HZ), "same_build": bool(self.job.get("made_recording"))}
+      # the samples that show it, for the port to hold against the time of its own messages, and the cycles
+      # they cover at the car port's rate
+      card["lateral_permission"] = {"shown": permission, "max_age": int(START_EVIDENCE_MAX_AGE_S * 1e9),
+                                    "frames": int(PERMISSION_EVIDENCE_MAX_AGE_S * CARD_HZ), "same_build": bool(self.job.get("made_recording"))}
     else:
       self.notes.append(f"warm start: the steering permission is not taken from the recording: {why_not}")
     if steering is not None:
@@ -486,36 +504,58 @@ class Replay:
       os.environ.pop(WARM_ENV, None)
 
 
+NO_DECISION = "nothing shows what state it started in: "
+
+
 def hook_notes(hooks, report):
-  """What each one-time hook did, from the lines it wrote, and what they say was left unsettled. A hook that
-  wrote none never came to a decision."""
-  said = {}
+  """What each one-time hook did, from the lines it wrote, and what was left unsettled.
+
+  Every hook that was installed has to have said how it ended, once: a hook gives state or leaves it, and
+  which of the two decides what the replay started from. A report that is missing or cut off, a line that
+  cannot be read, a hook with no decision or with two: none of them says what state the replay had, so each
+  is reported as unsettled, and the scenario is not judged."""
+  expected = sorted(h for group in hooks.values() for h in group)
+  said, unsettled = {}, []
   try:
-    for line in report.read_text().splitlines():
+    lines = report.read_text().splitlines()
+  except (OSError, ValueError):
+    lines = None
+    unsettled.append(NO_DECISION + "the start hooks left no report")
+  for line in lines or []:
+    try:
       decision = json.loads(line)
-      said.setdefault(decision["hook"], decision)
-  except (OSError, ValueError, KeyError):
-    pass
+      ok = isinstance(decision, dict) and decision.get("hook") in expected and isinstance(decision.get("applied"), bool)
+    except ValueError:
+      ok = False
+    if not ok:
+      unsettled.append(NO_DECISION + "a line of the start hooks' report cannot be read")
+    elif decision["hook"] in said:
+      unsettled.append(NO_DECISION + f"{decision['hook']} reported more than one decision")
+    else:
+      said[decision["hook"]] = decision
   notes = []
-  for hook in sorted(h for group in hooks.values() for h in group):
+  for hook in expected:
     decision = said.get(hook)
     if decision is None:
-      notes.append(f"warm start: {hook} was not applied: the replay never reached the moment for it")
+      notes.append(f"warm start: {hook} was not applied: it never reported a decision")
+      if lines is not None:
+        unsettled.append(NO_DECISION + f"{hook} never reported whether it gave its state")
     elif decision["applied"]:
       notes.append(f"warm start: {hook} was applied once")
     else:
       notes.append(f"warm start: {hook} was not applied: {decision.get('why', '')}")
-  return notes, [str(d.get("why", "")) for d in said.values() if isinstance(d, dict) and d.get("unsettled")]
+  return notes, unsettled + [str(d.get("why", "")) for d in said.values() if d.get("unsettled")]
 
 
 def start_evidence(msgs, t_first, wire):
   """What the recording shows of the state the car port started in: (permission, steering, why no permission).
 
-  permission: steering assistance was on, without a break, for the whole span looked at: the first control
-  cycles, in which a port started mid-drive fills its readers. It is taken only from what the recording shows
-  through that span, never from a later moment for an earlier one: off and then on is off, on and then off is
-  off, a sample the recording marks not valid or that cannot be read is no evidence, and neither is a span
-  the recording does not cover from its first cycle to its end.
+  permission: the log times (ns) of the samples that show steering assistance on, when it was on without a
+  break for the whole span looked at: the first control cycles, in which a port started mid-drive fills its
+  readers. Else None. Off and then on is off, on and then off is off, a sample the recording marks not valid
+  or that cannot be read is no evidence, and neither is a span the recording does not cover from its first
+  cycle to its end. The times go with it because a sample says nothing about a moment before it: the port is
+  given the permission only on samples that are not later than the messages it has read (warm_start.py).
   steering: {"at": log time} when the recording was steering on the angle channel, else None, from the first
   control cycle only, a valid request and a frame with the right length and checksum.
   msgs are in time order; t_first is the first replayed frame (ns)."""
@@ -547,6 +587,7 @@ def start_evidence(msgs, t_first, wire):
     if angle.get("enable") == 1 and angle.get("ok") == 1:
       steering = {"channel": "angle", "at": int(max(control.logMonoTime, sent.logMonoTime))}
   times = [t_first, *(t for t, _ in shown), t_first + PERMISSION_EVIDENCE_MAX_AGE_S * 1e9]
+  at = [int(t) for t, _ in shown]
   shown = [on for _, on in shown]
   if not shown or max(np.diff(times)) > START_EVIDENCE_MAX_AGE_S * 1e9:
     why = "the recording does not say throughout its first cycles whether steering assistance was on"
@@ -558,7 +599,7 @@ def start_evidence(msgs, t_first, wire):
     why = "the recording shows steering assistance switched on or off in its first cycles"
   else:
     why = None
-  return why is None, steering, why
+  return (at if why is None else None), steering, why
 
 
 def integral_seed(msgs, boundary, trigger):
@@ -776,14 +817,17 @@ def run(job):
   out_dir = Path(job["out_dir"])
   out_dir.mkdir(parents=True, exist_ok=True)
   # nothing of an earlier run may be taken for this one's result
-  for stale in ("signals.npz", "meta.json"):
+  for stale in ("signals.npz", "recording.npz", "meta.json"):
     (out_dir / stale).unlink(missing_ok=True)
   meta = {"scenario": job["id"], "build": job["build"], "nonce": job.get("nonce"), "status": "error", "notes": []}
   stderr_store = {}
   secrets = []
+  hide = redact_unknown  # until the car is read, its number cannot be looked for by value
   try:
     window = job.get("window") or [None, None]
     pre, post = float(job.get("pre_roll_s", 0.0)), float(job.get("post_roll_s", 0.0))
+    if not (np.isfinite(pre) and np.isfinite(post) and pre >= 0.0 and post >= 0.0):
+      raise RuntimeError("pre_roll_s and post_roll_s have to be finite and not negative: the replay runs from before the window to after it")
     t0 = None if window[0] is None else window[0] - pre
     t1 = None if window[1] is None else window[1] + post
     msgs, meta["segments_sha256"] = load_messages(job["segments"], t0, t1)
@@ -791,9 +835,10 @@ def run(job):
       raise RuntimeError("no CAN in the replay range")
     brand, fingerprint, recorded, dbc_name, vin = car_identity(msgs)
     secrets.append(vin)
-    if vin and job.get("tell_runner"):
+    hide = redact  # the car is read: its number is known, or it has none
+    if job.get("tell_runner"):
       # for the runner, which filters what this worker and its processes print and has only this to go by
-      print(SECRETS_LINE + json.dumps([vin]), flush=True)
+      print(SECRETS_LINE + json.dumps([vin] if vin else []), flush=True)
     profile = (job.get("wire_profiles") or {}).get(brand)
     if profile and not dbc_name:
       raise RuntimeError(f"this build names no DBC for the recorded car ({fingerprint}), so the frames it sends cannot be read")
@@ -802,6 +847,14 @@ def run(job):
                 t_first=msgs[0].logMonoTime * 1e-9, t_last=msgs[-1].logMonoTime * 1e-9)
 
     arrays = extract(msgs, "log", wire)
+    # what the comparison needs to know about the replay itself: 1 when the brand has a wire profile, then
+    # one entry per signal of it
+    arrays["meta/wire_profile"] = np.array([float(bool(profile))])
+    for name in wire.names:
+      arrays[f"meta/wire/{name}"] = np.array([1.0])
+    # The recording's side is whole before any process is replayed. It is kept by itself, so that a replay
+    # that fails after this still says what the truck did on the road.
+    meta["recording_sha256"] = save_arrays(out_dir, "recording.npz", arrays)
     replay = Replay(job, msgs)
     stages = job.get("stages") or [["card", "radard", "plannerd", "controlsd"], ["paramsd"]]
     for names in stages:
@@ -809,11 +862,6 @@ def run(job):
       if "card" in names:
         replay.check_identity(fingerprint, job.get("fingerprint"))
       merge_stage(arrays, extract(outputs, "out", wire), names)
-    # what the comparison needs to know about the replay itself: 1 when the brand has a wire profile, then
-    # one entry per signal of it
-    arrays["meta/wire_profile"] = np.array([float(bool(profile))])
-    for name in wire.names:
-      arrays[f"meta/wire/{name}"] = np.array([1.0])
     meta["notes"] = replay.notes
     meta["unsettled"] = replay.unsettled
     meta["device_params_applied"] = replay.applied_params
@@ -828,20 +876,26 @@ def run(job):
       raise RuntimeError(f"not every replayed process was given the CarParams of the replayed card: {sorted(replay.given)} of {expected}")
     if any(given != meta["car_params"] for given in replay.given.values()):
       raise RuntimeError("the processes of this replay did not all start with the same CarParams")
-    tmp = out_dir / f".signals.{os.getpid()}.npz"
-    np.savez_compressed(tmp, **arrays)
-    meta["signals_sha256"] = hashlib.sha256(tmp.read_bytes()).hexdigest()
-    os.replace(tmp, out_dir / "signals.npz")
+    meta["signals_sha256"] = save_arrays(out_dir, "signals.npz", arrays)
     meta["status"] = "ok"
   except BaseException as e:
-    meta["error"] = redact(f"{type(e).__name__}: {e}", secrets)
-    meta["traceback"] = redact(traceback.format_exc(), secrets)
+    meta["error"] = hide(f"{type(e).__name__}: {e}", secrets)
+    meta["traceback"] = hide(traceback.format_exc(), secrets)
     for name, captured in stderr_store.items():
-      (out_dir / f"{name}.stderr.txt").write_text(redact(captured.get("err", "")[-20000:], secrets))
+      (out_dir / f"{name}.stderr.txt").write_text(hide(captured.get("err", "")[-20000:], secrets))
   meta["seconds"] = round(time.monotonic() - t_start, 1)
   # last, and in one step: a worker that dies before this line leaves no result at all
   write_atomic(out_dir / "meta.json", json.dumps(redact_all(meta, secrets), indent=1, sort_keys=True).encode())
   return meta["status"] == "ok"
+
+
+def save_arrays(out_dir, name, arrays):
+  """Write the arrays under name, whole or not at all, and return the digest of the file."""
+  tmp = out_dir / f".{name}.{os.getpid()}.tmp.npz"
+  np.savez_compressed(tmp, **arrays)
+  digest_ = hashlib.sha256(tmp.read_bytes()).hexdigest()
+  os.replace(tmp, out_dir / name)
+  return digest_
 
 
 def identify(job):
@@ -854,8 +908,7 @@ def identify(job):
   except Exception as e:
     print(f"the recorded car could not be read: {type(e).__name__}", flush=True)
     return False
-  if vin:
-    print(SECRETS_LINE + json.dumps([vin]), flush=True)
+  print(SECRETS_LINE + json.dumps([vin] if vin else []), flush=True)
   return True
 
 

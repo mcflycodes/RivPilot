@@ -75,7 +75,9 @@ reads it.
 signals file still has the digest recorded with it. The key covers:
 
 - the build: its commit, every change to tracked files, the content of every file git does not track and
-  does not ignore, and the same for each submodule, at any depth;
+  does not ignore, and the same for each submodule, at any depth. Each submodule is held against the commit
+  the tree above it records: one checked out at another commit, or one whose commit is staged and not
+  committed, is a change to the tree like any other;
 - the scenario as the manifest gives it, and the content of each recording it names, read again by every run
   of the gate (nothing is kept from one run to the next, also not within one interpreter);
 - the gate's own worker files.
@@ -89,8 +91,8 @@ changed outside git.
 A run that reuses a result starts no replay for it, so no replay tells the run which car the recording is
 of. The run asks a worker of that build for the car's identification number alone, once per recording; it is
 kept in memory, never on disk. If that build's worker cannot read it, the other build's is asked. If neither
-can, the report opens with a warning: a number run together with other text is then not recognised in what
-the run writes about that recording.
+can, the number is not known to the run, and it writes as it does for any car it was not told of: see
+[The report](#the-report).
 
 Replay outputs in the work directory hold decoded signals from the recordings. Keep that directory, the
 manifest and the recordings out of the repository.
@@ -123,11 +125,11 @@ The scenario pack is not part of this repository. A manifest is a JSON file next
 | Key | Meaning |
 |---|---|
 | `segments` | Log files or URLs in drive order. Relative paths are relative to the manifest. |
-| `window` | Start and end in log monotonic seconds. Metrics are worked out over this window. |
-| `pre_roll_s`, `post_roll_s` | Extra recording replayed before and after the window so the processes settle. |
+| `window` | Start and end in log monotonic seconds, not negative. Metrics are worked out over this window, on steps of 10 ms from its start. No step lies after its end, and nothing after its end is read. A window need not be a whole number of steps long: wire frames between the last step and the end are still checked (see [Limits](#limits)). |
+| `pre_roll_s`, `post_roll_s` | Extra recording replayed before and after the window so the processes settle. Not negative. |
 | `kind` | What the scenario tests. Selects the limits. See below. |
 | `params` | Device parameters the drive ran with: `{"Key": "text"}` or `{"Key": {"b64": "..."}}`, inline or a file. Without it the parameters in the log's own header are used. |
-| `recorded_commit` | The build that made the recording: its commit hash, or at least the first 7 characters. Limits on recorded behaviour apply to that build only, and that build's replay has to reproduce the recording. A prefix that fits both builds, when they are different commits, makes the scenario `INVALID`. |
+| `recorded_commit` | The build that made the recording: its commit hash, or at least the first 7 characters. Limits on recorded behaviour apply to that build only, and that build's replay has to reproduce the recording. A prefix that fits both builds, when they are different commits, makes the scenario `INVALID`. `--release` takes the whole hash only. |
 | `fingerprint` | The car platform the scenario is for, as the builds name it. A build that identifies the recorded car as anything else is not replayed. |
 | `takeover_t`, `rest_t` | When the driver started braking, and when the vehicle came to rest. Found from the log when absent. Each has to lie inside the window, with the takeover not after the rest; see below. |
 | `stop_gap_m`, `distance_at_takeover_m` | Gap to the vehicle ahead at rest, and the distance left to the stop line when the driver took over (for stops the recording does not finish). |
@@ -220,17 +222,20 @@ length and checksum, from the first control cycles of the replay and no later mo
   on half a bus. Nothing is given and nothing is put back while that lasts. In the first cycle in which the
   port has a complete bus, before its own step:
   - a port that has the permission by itself is left alone, whatever it did while filling;
-  - a port that does not have it, and never took it back, is given it, once;
-  - a port that took it back while it was filling is given it only when it is the build that made the
-    recording, at that commit with an unmodified tree. The same code read the same frames on a complete bus
-    then and kept the permission, as the recording shows, so the half bus is what made it take it back.
-    For any other build that cannot be shown: it might have taken the permission back on a complete bus as
-    well. Nothing is given then, and the scenario is `INVALID`: the replay did not start in the recorded
-    state.
+  - a port that does not have it is given it, once, and only on what the recording has said by that moment:
+    its last sample at or before the newest message the port has read shows the permission on, and is no
+    older than 50 ms. A sample from after that moment is no evidence for it, however soon it follows. A bus
+    that is complete before the recording's first sample gets nothing;
+  - a port that took it back while it was filling is given it only when, besides that, it is the build that
+    made the recording, at that commit with a verified, unmodified tree. The same code read the same frames
+    on a complete bus then and held the permission at that very moment, as the recording shows, so the half
+    bus is what made it take it back. For any other build that cannot be shown: it might have taken the
+    permission back on a complete bus as well.
 
-  From that cycle on nothing is touched. A permission the port takes away on a complete bus, for a lost
-  signal, a cancel or the brake, stays away. A bus that is not complete within the quarter second the
-  evidence covers is treated the same way as a permission taken back: nothing is given, and the scenario is
+  Whenever a port that lacks the permission is not given it, the scenario is `INVALID`: the replay did not
+  start in the recorded state. From that cycle on nothing is touched. A permission the port takes away on a
+  complete bus, for a lost signal, a cancel or the brake, stays away. A bus that is not complete within the
+  quarter second the evidence covers is treated the same way: nothing is given, and the scenario is
   `INVALID` unless the port has the permission by itself.
 - **Steering was already on the angle channel.** The port starts an angle request only when the rack reports
   the channel free. A rack that is already steering on it never does, so a port started mid-drive would take
@@ -244,7 +249,7 @@ length and checksum, from the first control cycles of the replay and no later mo
   time: steering that goes off and comes back later is the port's own fresh engagement. A port that does not
   run on the recording's time is left alone.
 - **The integral term of the longitudinal controller**, only when both builds compared are the build that
-  made the recording: at `recorded_commit`, each with an unmodified tree. A tree with changes that are not
+  made the recording: at `recorded_commit`, each with a verified, unmodified tree. A tree with changes that are not
   committed is not the build its commit names, and gets no state of that build. The term in a recording is the state of that build's controller,
   with its gains and its history. Another build's controller would have summed something else: the
   recording's term in its place replaces that build's state with another's, and with it real differences
@@ -263,6 +268,11 @@ length and checksum, from the first control cycles of the replay and no later mo
 
 A build that lacks one of these places is replayed without it, and the notes say so. Whether a replay that
 went without still reproduces its recording is checked like any other: see [Verdicts](#verdicts).
+
+Each of these reports how it ended, once, and the replay's result is taken only with all of those reports: a
+piece of state was given or it was not, and which of the two decides what the replay started from. A report
+that is missing or cut off, a line that cannot be read, a piece with no decision or with two all make the
+scenario `INVALID`. Nothing is assumed about a start nobody reported.
 
 ## What is measured
 
@@ -389,14 +399,19 @@ or setting clears this, and it is the same with and without `--strict`:
   (a series that resumes just inside the window after a long gap); the recording has no steering frames; the recording has frames of a
   wire signal and the replay sent none; there is no wire profile.
 - The two builds read the recording differently: anything the gate reads from it, which is the truck's
-  speed, acceleration, wheel angle and rate, the driver's brake and hands, whether steering and
+  speed, acceleration, wheel angle and rate, the driver's brake, hands and blinkers, whether steering and
   acceleration were engaged, the vehicle ahead, the lane lines, and the recorded wire frames (a DBC that
   scales them another way).
 - What a limit reads from the recording is not a measurement, whichever build made the recording: the
   recorded radar for a stop behind a vehicle, and for a stop at a light or a sign unless the manifest gives
-  the gap (`stop_gap_m`); the recorded lane lines for `lane_keep`. They are held to the same rules as a replay
-  output: complete, in order, live, finite, valid. Nothing is worked out from lane lines that fail this, so no
-  lane position is reported for them, met or missed.
+  the gap (`stop_gap_m`); the recorded lane lines for `lane_keep`, and with them the blinkers and the
+  driver's hands on the wheel, which decide where the truck is held to its lane. They are held to the same
+  rules as a replay output: complete, in order, live, finite, valid. A blinker or a hand the recording does
+  not have is not one that was off. Nothing is worked out from lane lines, blinkers or hands that fail this,
+  so no lane position is reported for them, met or missed.
+- A series starts the window on a value that is none: the first steps of a window hold the last sample from
+  before it, and that sample is held to the same rules as those inside (a number, and for a wire frame an
+  on/off value the profile defines).
 - `rest_t` or `takeover_t` contradicts the recording (see the manifest).
 - A difference cannot be taken where both sides have the thing compared: both builds hold a vehicle ahead
   and the range of one is not a number, both have a request in force and one's value is not a number. Such
@@ -488,15 +503,22 @@ way agree.
 
 Each scenario's result says which it was (`fidelity_established`, and the reason when not): the manifest does
 not say which build made the recording, neither build of the run made it, or the build at that commit has a
-modified tree. The report counts these scenarios, and an ordinary run that has any opens with a warning that
+tree that is modified or could not be verified. The report counts these scenarios, and an ordinary run that has any opens with a warning that
 it is not a verdict to release on.
 
 `--release` makes the difference binding:
 
-- both trees have to be git checkouts with nothing modified, or the run is refused before anything is
-  replayed: a tree with changes is not the build its commit names;
-- a scenario is judged only when an unmodified build of the run made its recording. Every other scenario is
-  `INVALID`, whatever is declared and with or without `--strict`.
+- both trees have to be git checkouts that were verified against their commit, with nothing modified, or
+  the run is refused before anything is replayed. Verified means all the way down: nothing git can see
+  differs from the commit, every submodule the commit records is checked out at exactly the commit recorded
+  for it, the index records the same, and the same holds inside each submodule. A submodule that is not
+  checked out leaves nothing to verify, and such a tree is not taken for its commit;
+- a scenario is judged only when a verified, unmodified build of the run made its recording, and the manifest
+  names that build by its whole commit hash. Part of a hash names whatever commit starts with it. Every
+  other scenario is `INVALID`, whatever is declared and with or without `--strict`.
+
+The same verification decides who counts as the build that made a recording everywhere else: for the
+permission above, for the integral term, and for holding a replay against its recording.
 
 A build at the recording's commit with a modified tree is still held against the recording in an ordinary
 run, and its recorded limits still bind it. That is the stricter reading. It only cannot establish anything.
@@ -516,8 +538,14 @@ could not be judged, else `FAIL` when one failed. For a scenario recorded by one
 also shows how closely that build's replay reproduces its own recording, which is the measure of how far the
 replay can be trusted there.
 
-A scenario that was not replayed keeps this too, when one of its two replays read the recording: what the
-truck did on the road does not depend on the other worker.
+A scenario that was not replayed keeps this too, when a worker read the recording: what the truck did on
+the road does not depend on the replay. A worker keeps the recording's side by itself before it replays
+anything, so this also holds when both replays fail after that. What a failed worker kept is taken on the
+same terms as a result (it is this run's, whole, and of the recording bytes the run knows) and is never kept
+for a later run.
+
+Each scenario's result names the recording bytes that were replayed (`recording_sha256`, one digest per
+segment, as the workers read them).
 
 The two files are put in place one after the other under a lock (`.report.lock` in the output directory),
 each whole, and `report.md` ends with the digest of the `report.json` of its run. Two runs that write to one
@@ -529,8 +557,12 @@ it can be seen:
 tools/rivpilot/gate/run.py --check-report /path/to/report-dir
 ```
 
-says whether `report.md` names the `report.json` beside it, and exits `2` when it does not. Check before
-relying on a report directory that a run may have been interrupted in. The next whole run repairs the pair.
+says whether `report.md` names the `report.json` beside it and is the text that file is written out as, and
+exits `2` when not. `report.md` is produced from the bytes of `report.json` and nothing else, so the check
+writes it again and compares: a text edited after the run, or cut short, is found. What the check does not
+show is that `report.json` itself is what a run wrote. Nothing signs it, and someone who changes it and
+writes the matching text gets a pair that passes. Check before relying on a report directory that a run may
+have been interrupted in. The next whole run repairs the pair.
 
 The manifest digest in the report names what the run was judged on: the scenarios that ran, each with its
 window, moments, device parameters and its own limits and tolerances, and the limits, recorded limits,
@@ -553,7 +585,15 @@ letter or a digit (a space, an underscore, a hyphen, a slash). The number in the
 wherever the worker itself writes, in any case. The worker also tells the runner that number, on a line of
 its output that is never written anywhere, and from then on the runner takes it out of logs, results, errors
 and the report wherever it stands, also run together with other letters or digits, where its shape does not
-give it away. A scenario whose id holds one gets a directory named without
+give it away.
+
+Until a worker has said that, the number is not known and cannot be looked for by value. What is written
+about a recording meanwhile is written without any unbroken run of 17 or more letters and digits that has a
+digit in it, whatever it is: `[withheld]`. That covers the lines a worker prints before it has read the
+car, everything a worker keeps or reports when it fails before that, and, when no worker of the run could
+read the car of some recording, the whole report and what is kept of those replays; the report then opens
+with a warning. Two kinds of run stay: a word without a digit, and a run of nothing but digits and the
+lower-case letters a to f, which is how the gate writes commits and digests. A scenario whose id holds one gets a directory named without
 it, with a short digest that keeps two such scenarios apart. A directory is named before any worker has read
 the car, and has to have the same name in every run, so there a number run together with other text cannot
 be looked for by value: a scenario id with an unbroken run of 17 or more letters and digits names its
@@ -605,13 +645,14 @@ is private to the user, sits in the run's own directory and is removed when the 
   recorded truck stands is modelled as rolling, for up to four seconds. That is the safe reading, and it can
   fail a build whose only change is a weaker hold at standstill.
 - **Identification numbers are recognised by shape, and by value once a worker has read the recording.**
-  Until a worker has named the car's number, only text of the standard 17 characters standing on its own is
-  replaced, and any other text of that shape is replaced with it. That covers what a worker prints before
-  it has read the car, and a run in which every worker fails before that. A number split by other
-  characters is not recognised either way. A number of another car, run together with other text, is not
-  known to anyone and is not replaced. A directory name is cleared by shape only, with the rule above for
-  long runs of letters and digits; a scenario id that hides a number in a shorter or broken run is not
-  caught there.
+  Until a worker has named the car's number, text of the standard 17 characters standing on its own is
+  replaced, and so is every longer run of letters and digits that could hold one. That costs other long
+  names in a failed worker's log. A number split by other characters is not recognised either way. A number
+  written in lower case with no letter after f, run together with other such text, would pass for a digest.
+  Once the run knows the car's number, a number of another car run together with other text is not known
+  to anyone and is not replaced. A directory name is cleared by shape only, with the rule above for long
+  runs of letters and digits; a scenario id that hides a number in a shorter or broken run is not caught
+  there.
 - **A port that takes the permission back while its readers fill cannot be judged**, unless it is the build
   that made the recording. In those first cycles the port cannot tell a lost signal from a reader that has
   not seen its message yet, and neither can the gate. Giving the permission back would erase a real
@@ -619,8 +660,16 @@ is private to the user, sits in the run's own directory and is removed when the 
   coverage wherever the port's readers fill in an unlucky order, and the count is in the report.
 - **For the build that made the recording, the recording stands in for the port's own judgement in those
   first cycles.** The permission is given back to it on its first complete bus because the recording shows
-  the same code kept it on the same frames. That holds for the code and the frames. It would not hold for a
-  port whose decision depends on something other than the frames it reads.
+  the same code held it at that moment on the same frames. That holds for the code and the frames. It would
+  not hold for a port whose decision depends on something other than the frames it reads.
+- **The permission is given on a sample up to 50 ms old.** The recording says whether it is on at its own
+  rate, not in every cycle of the port. A permission switched off and on again between two samples is not
+  in the recording at all. A port whose bus is complete before the recording's first sample cannot be
+  judged: the scenario is `INVALID`.
+- **The end of a window that is not a whole number of steps long.** Up to 10 ms of the window lie after the
+  last step of the comparison. Wire frames there are held against the last frame a step saw: a switch among
+  them, or a request outside that frame's by more than two builds may differ by, makes the scenario
+  `INVALID`. Whatever else changes in that last stretch (speed, the plan) is measured at no step.
 - **Fidelity is known only for recordings a build of the run made.** See
   [A verdict to release on](#a-verdict-to-release-on).
 - **What a wire signal does between two steps of the comparison** makes the scenario `INVALID` when no step
@@ -656,8 +705,9 @@ nothing lost or doubled; the integral seed is given once, before the build's ste
 refused on stale, missing, invalid or unfit evidence, and followed by the build's own gain, limits and
 resets; the steering start is applied once and never after a fault, hands on the wheel, an override, a
 pause or steering switched off, in whichever cycle before it they happen; the permission is taken only from
-evidence that holds through the whole start, given at most once and before the port's step, and never given
-again to a port that took it back, unless that port is the build that made the recording. Each
+evidence that holds through the whole start, given at most once, before the port's step and only on a sample
+the recording has by then, and never given again to a port that took it back, unless that port is the build
+that made the recording and the recording shows the permission at that moment. Each
 has negative controls in which the build decides otherwise in the very cycle the state is given (it
 revokes, resets, lowers its limit, faults or pauses), on stand-ins and on this tree's own controller, and
 the build's decision has to be what comes out.

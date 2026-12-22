@@ -39,6 +39,9 @@ SCENARIO_KEYS = {"id", "kind", "segments", "window", "params", "recorded_commit"
 
 
 NUMBER_KEYS = ("takeover_t", "rest_t", "stop_gap_m", "distance_at_takeover_m", "pre_roll_s", "post_roll_s")
+NOT_NEGATIVE = ("stop_gap_m", "distance_at_takeover_m", "pre_roll_s", "post_roll_s")
+# settings that switch something: a value that only looks like one of these would be read as its opposite
+CHOICES = {"warm_start": (True, False), "car_state_from": ("log", "card")}
 LIMIT_KEYS = {"min", "max", "optional"}
 
 
@@ -134,11 +137,19 @@ def validate(manifest: dict, base: Path) -> dict:
     if not isinstance(segments, list) or not segments or not all(isinstance(s, str) for s in segments):
       raise ManifestError(f"{name}: segments must be a list of paths or URLs")
     window = scenario.get("window")
-    if not isinstance(window, list) or len(window) != 2 or not all(number(t) for t in window) or window[1] <= window[0]:
-      raise ManifestError(f"{name}: window must be [t0, t1], finite, with t1 after t0")
+    if not isinstance(window, list) or len(window) != 2 or not all(number(t) for t in window) or window[1] <= window[0] or cast(float, window[0]) < 0:
+      raise ManifestError(f"{name}: window must be [t0, t1] in log seconds, finite and not negative, with t1 after t0")
     for key in NUMBER_KEYS:
       if key in scenario and not number(scenario[key]):
         raise ManifestError(f"{name}: {key} must be a finite number")
+      # a run-in or a distance below zero is not less of one: it would cut into the window, or count backwards
+      if key in NOT_NEGATIVE and cast(float, scenario.get(key, 0.0)) < 0:
+        raise ManifestError(f"{name}: {key} must not be negative")
+    for key, allowed in CHOICES.items():
+      if key in scenario and not any(scenario[key] is choice or (isinstance(choice, str) and scenario[key] == choice) for choice in allowed):
+        raise ManifestError(f"{name}: {key} must be one of {list(allowed)}")
+    if "params" in scenario and not isinstance(scenario["params"], str | dict):
+      raise ManifestError(f"{name}: params must be an object or the path of a JSON file")
     # A moment outside the window is no moment of this scenario: it would stand for "none" and switch off what
     # the recording itself shows. And the driver takes over braking for a stop before the truck is at rest.
     t0, t1 = cast(list[float], window)

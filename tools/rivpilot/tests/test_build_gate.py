@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -40,15 +41,15 @@ def wait_for(name):
     time.sleep(0.01)
   sys.exit(9)
 mode, _, target = os.environ.get("GATE_FAKE", ":").partition(":")
-mode = mode if target == tree.name else ""
+mode = mode if target in (tree.name, "*") else ""
 if json.loads(Path(sys.argv[1]).read_text()).get("identify"):
   # asked only whose car the recording is: no replay, no result, and not counted as a start
   with open(os.environ["GATE_FAKE_RUNS"] + ".identify", "a") as f:
     f.write(f"{tree.name}\\n")
   if mode == "no-identity" or os.environ.get("GATE_FAKE_NO_IDENTITY"):
     sys.exit(1)
-  if os.environ.get("GATE_FAKE_CAR"):
-    print("\x1egate-keep-out:" + json.dumps([os.environ["GATE_FAKE_CAR"]]), flush=True)
+  # the car is read: its number, or that it has none
+  print("\x1egate-keep-out:" + json.dumps([os.environ["GATE_FAKE_CAR"]] if os.environ.get("GATE_FAKE_CAR") else []), flush=True)
   sys.exit(0)
 if sync:  # two workers in step: neither reads its job before both are running
   (Path(sync) / f"{tree.name}.started").touch()
@@ -95,7 +96,7 @@ def series(prefix, name, **columns):
     arrays[f"{prefix}/{name}/{column}"] = np.full(len(t), float(value))
 for name in ("angle", "torque", "accel"):
   arrays[f"meta/wire/{name}"] = np.array([1.0])
-series("log", "carState", vEgo=20, aEgo=0, steeringAngleDeg=0, brakePressed=0, canValid=1, msgValid=1)
+series("log", "carState", vEgo=20, aEgo=0, steeringAngleDeg=0, brakePressed=0, canValid=1, msgValid=1, leftBlinker=0, rightBlinker=0, steeringPressed=0)
 series("log", "modelV2", laneLeftY=-1.8, laneRightY=1.8, laneLeftProb=0.9, laneRightProb=0.9, msgValid=1)
 for prefix in ("log", "out"):
   series(prefix, "carControl", latActive=1, longActive=1, accel=0, curvature=0, msgValid=1)
@@ -107,7 +108,10 @@ for prefix in ("log", "out"):
   series(prefix, "radarState", **{"lead0.status": 0, "lead0.dRel": 0, "msgValid": 1})
 series("out", "vehicleParameters", angleOffsetDeg=0.5, msgValid=1)
 np.savez_compressed(out / "signals.npz", **arrays)
-meta = {"status": "ok", "notes": [], "seconds": 0.1, "nonce": job["nonce"], "brand": "rivian", "wire": ["accel", "angle", "torque"],
+# the recording's side by itself, as the real worker keeps it before it replays anything
+np.savez_compressed(out / "recording.npz", **{k: v for k, v in arrays.items() if not k.startswith("out/")})
+meta = {"status": "ok", "recording_sha256": hashlib.sha256((out / "recording.npz").read_bytes()).hexdigest(),
+        "notes": [], "seconds": 0.1, "nonce": job["nonce"], "brand": "rivian", "wire": ["accel", "angle", "torque"],
         "build": job["build"], "scenario": job["id"],
         "fingerprint": "OTHER_CAR" if mode == "othercar" else "CAR", "replayed_fingerprint": "CAR",
         "signals_sha256": hashlib.sha256((out / "signals.npz").read_bytes()).hexdigest()}
@@ -119,8 +123,8 @@ def read(segment):  # the bytes this worker "replayed", named by their digest as
 meta["segments_sha256"] = [hashlib.sha256(read(s)).hexdigest() for s in job["segments"]]
 if mode == "unsettled":
   meta["unsettled"] = ["the port took it back before the car's messages were complete"]
-if os.environ.get("GATE_FAKE_CAR"):  # a worker that replays tells the runner the car's number
-  print("\x1egate-keep-out:" + json.dumps([os.environ["GATE_FAKE_CAR"]]), flush=True)
+if mode != "car-not-read":  # a worker that replays tells the runner the car's number, or that it has none
+  print("\x1egate-keep-out:" + json.dumps([os.environ["GATE_FAKE_CAR"]] if os.environ.get("GATE_FAKE_CAR") else []), flush=True)
 if mode == "garbage":  # a signals file that is no archive, under the digest the result names
   (out / "signals.npz").write_bytes(b"not an archive")
   meta["signals_sha256"] = hashlib.sha256(b"not an archive").hexdigest()
@@ -144,6 +148,16 @@ if sync:  # and neither is done before both have written
   wait_for(("shifted" if tree.name == "same" else "same") + ".wrote")
 if mode == "fail-after":
   sys.exit(1)
+if mode in ("error-after", "error-after-other", "error-after-changed"):
+  # the replay failed after the recording was read: no signals, a result that says so and names what was kept
+  (out / "signals.npz").unlink()
+  failed = {k: meta[k] for k in ("nonce", "build", "scenario", "segments_sha256", "recording_sha256")}
+  if mode == "error-after-other":  # what lies there is not what the result names
+    np.savez_compressed(out / "recording.npz", **{**arrays, "extra": np.zeros(1)})
+  if mode == "error-after-changed":  # of another recording than the one this run read
+    failed["segments_sha256"] = ["0" * 64]
+  (out / "meta.json").write_text(json.dumps({**failed, "status": "error", "error": "card stopped"}))
+  sys.exit(0)
 '''
 WIRE = ("angle", "torque", "accel")
 
@@ -2662,7 +2676,7 @@ class TestNotRunKeepsTheRoad(RunnerCase):
     described = run.describe_build
 
     def describe(spec, role):
-      return {**described(spec, role), "commit": commits[role]}
+      return {**described(spec, role), "commit": commits[role], "dirty": False, "identity": f"tree of the {role}"}
 
     with contextlib.redirect_stdout(io.StringIO()), mock.patch.dict(os.environ, {"GATE_FAKE": fake}), mock.patch.object(run, "describe_build", describe):
       code = run.main(["--manifest", str(path), "--baseline", f"{self.root / 'same'}=old", "--candidate", f"{self.root / 'same2'}=new",
@@ -3120,17 +3134,98 @@ class TestPermissionAtTheStart(WarmStartCase):
   FRAMES = 25
   TOOK_BACK = warm_start.UNSETTLED_START + ": the port took it back before the car's messages were complete"
 
-  def port(self, base=FakeCarState, hook=True, same_build=False):
+  START = 1_000_000_000  # the first replayed frame (ns); the port runs a cycle every 10 ms from there
+
+  def samples(self, first=0, step=10, count=FRAMES + 1):
+    """Log times of recorded samples that show the permission on: from first ms after the start, every step ms."""
+    return [self.START + (first + step * i) * MS for i in range(count)]
+
+  def port(self, base=FakeCarState, hook=True, same_build=False, shown=None):
     car_state = type("HarnessCarState", (base,), {})
     fake_module(self, "opendbc.car.rivian.harness_carstate", HarnessCarState=car_state)
     fake_module(self, "opendbc.car", Bus=types.SimpleNamespace(pt="pt"))
     if hook:
-      warm_start.lateral_permission({"frames": self.FRAMES, "same_build": same_build})
+      warm_start.lateral_permission({"frames": self.FRAMES, "same_build": same_build, "max_age": 50 * MS,
+                                     "shown": self.samples() if shown is None else shown})
     return car_state()
 
+  def reader(self, cycle, complete):
+    """The port's reader in a cycle: whether it has filled, and the time of the newest message it took in."""
+    return {"pt": types.SimpleNamespace(can_valid=complete, ts_nanos={"speed": {"v": self.START + cycle * 10 * MS}, "unseen": {"x": 0}, 1: {}})}
+
   def run_cycles(self, port, cycles):
-    """cycles: (what the port concludes, whether its readers have filled). Returns granted after each."""
-    return [port.update([], verdict, {"pt": types.SimpleNamespace(can_valid=complete)}) or port.grant.granted for verdict, complete in cycles]
+    """cycles: (what the port concludes, whether its readers have filled). Returns granted after each. The
+    first cycle reads the first replayed frame, the next one the frame 10 ms later, and so on."""
+    return [port.update([], verdict, self.reader(i, complete)) or port.grant.granted for i, (verdict, complete) in enumerate(cycles)]
+
+  def test_the_permission_is_given_only_on_what_the_recording_has_said_by_then(self):
+    not_yet = warm_start.UNSETTLED_START + ": the recording had not said that steering assistance was on when the car's messages were complete"
+    stale = warm_start.UNSETTLED_START + ": the recording's last word on steering assistance was not recent when the car's messages were complete"
+    no_time = warm_start.UNSETTLED_START + ": the port of this build does not say what time its messages are from"
+    late = self.samples(first=45, count=21)  # the recording's first sample is 45 ms in, and it is on from there to 250 ms
+    cycles = [("keep", False)] * 2 + [("keep", True)] * 40  # the bus is complete 20 ms in
+    for same_build in (False, True):
+      with self.subTest(case="complete before the recording's first sample", same_build=same_build):
+        self.decisions.clear()
+        port = self.port(shown=late, same_build=same_build)
+        # not at 20 ms on a sample from 45 ms, and not afterwards either, when the sample has come
+        self.assertEqual(self.run_cycles(port, cycles), [False] * len(cycles))
+        self.assertEqual((self.said("lateral_permission"), self.unsettled()), ([(False, not_yet)], [True]))
+    # the same recording, and a bus that is complete after the sample: given, on that sample
+    self.decisions.clear()
+    port = self.port(shown=late)
+    self.assertEqual(self.run_cycles(port, [("keep", False)] * 5 + [("keep", True)] * 3), [False] * 5 + [True] * 3)
+    self.assertEqual((self.said("lateral_permission"), self.unsettled()), ([(True, "")], [False]))
+    # exactly at the sample's time counts, one cycle before it does not
+    for complete_at, given in ((1, True), (0, False)):
+      with self.subTest(complete_at=complete_at):
+        self.decisions.clear()
+        port = self.port(shown=self.samples(first=10))
+        seen = self.run_cycles(port, [("keep", i >= complete_at) for i in range(6)])
+        self.assertEqual(seen, [False] * complete_at + [given] * (6 - complete_at))
+        self.assertEqual(self.unsettled(), [not given])
+    # a last word that is old by then is none: the samples stop 20 ms in and the bus is complete at 80 ms
+    self.decisions.clear()
+    port = self.port(shown=self.samples(first=0, count=3))
+    self.assertEqual(self.run_cycles(port, [("keep", False)] * 8 + [("keep", True)] * 3), [False] * 11)
+    self.assertEqual((self.said("lateral_permission"), self.unsettled()), ([(False, stale)], [True]))
+    # a port whose reader does not say what time it is at cannot be held against the recording's times
+    for times in (None, {}, {"speed": {"v": 0}}, {"speed": {"v": "now"}}, {"speed": {}}):
+      parser = types.SimpleNamespace(can_valid=True, **({} if times is None else {"ts_nanos": times}))
+      with self.subTest(parser=parser):
+        self.decisions.clear()
+        port = self.port()
+        port.update([], "keep", {"pt": parser})
+        self.assertFalse(port.grant.granted)
+        self.assertEqual((self.said("lateral_permission"), self.unsettled()), ([(False, no_time)], [True]))
+
+  def test_nothing_is_restored_after_a_loss_without_the_recording_showing_it_then(self):
+    # the build that made the recording took the permission back while filling. It gets it again only on a
+    # sample of that moment; without one the replay is not started as recorded, whoever made the recording.
+    took_back = [("keep", False), ("lost", False), ("keep", True), ("keep", True), ("keep", True)]
+    port = self.port(same_build=True, shown=self.samples(first=45))
+    self.assertEqual(self.run_cycles(port, took_back + [("keep", True)] * 30), [False] * 35)
+    self.assertEqual(self.unsettled(), [True])
+    self.assertTrue(port.grant.blocked)  # what the port did is left as it did it
+    self.decisions.clear()
+    port = self.port(same_build=True, shown=self.samples(first=0, count=1))  # one sample at the start, none near the decision
+    self.assertEqual(self.run_cycles(port, [("lost", False)] + [("keep", False)] * 7 + [("keep", True)] * 3), [False] * 11)
+    self.assertEqual(self.unsettled(), [True])
+
+  def test_a_hook_that_was_not_told_what_the_recording_shows_gives_nothing(self):
+    untold = warm_start.UNSETTLED_START + ": the gate did not say what the recording shows, and when"
+    for value in (True, {"frames": self.FRAMES}, {"frames": self.FRAMES, "shown": [], "max_age": 50 * MS}, {"frames": self.FRAMES, "shown": self.samples()},
+                  {"frames": self.FRAMES, "shown": self.samples(), "max_age": 0}, {"frames": 0, "shown": self.samples(), "max_age": 50 * MS},
+                  {"frames": self.FRAMES, "shown": ["soon"], "max_age": 50 * MS}):
+      with self.subTest(value=value):
+        self.decisions.clear()
+        car_state = type("HarnessCarState", (FakeCarState,), {})
+        fake_module(self, "opendbc.car.rivian.harness_carstate", HarnessCarState=car_state)
+        fake_module(self, "opendbc.car", Bus=types.SimpleNamespace(pt="pt"))
+        warm_start.lateral_permission(value)
+        port = car_state()
+        self.assertEqual(self.run_cycles(port, [("keep", True)] * 3), [False] * 3)
+        self.assertEqual((self.said("lateral_permission"), self.unsettled()), ([(False, untold)], [True]))
 
   def unsettled(self):
     return [bool(d.get("unsettled")) for d in self.decisions if d["hook"] == "lateral_permission"]
@@ -3242,9 +3337,6 @@ class TestPermissionAtTheStart(WarmStartCase):
     port.update([], "keep", {"pt": types.SimpleNamespace(can_valid=True)})
     self.assertEqual((vars(port.grant), self.said("lateral_permission")), ({"allowed": False}, [(False, "this build keeps the permission differently")]))
     self.decisions.clear()
-    warm_start.lateral_permission(True)  # a value from a gate that does not say how long the evidence holds
-    self.assertEqual(self.said("lateral_permission"), [(False, "this build keeps the permission elsewhere")])
-    self.decisions.clear()
     with mock.patch.object(warm_start.importlib, "import_module", side_effect=ImportError):
       warm_start.lateral_permission({"frames": self.FRAMES})
       warm_start.long_integrator({"i": 0.0, "at": 0, "until": 1, "trigger": "selfdriveState"})
@@ -3263,14 +3355,51 @@ class TestWarmStart(WarmStartCase):
       lines = [json.loads(line) for line in path.read_text().splitlines()]
       self.assertEqual(lines, [{"hook": "long_integrator", "applied": True, "why": ""},
                                {"hook": "steer_channel", "applied": False, "why": "hands are on the wheel"}])
-      hooks = {"card": {"lateral_permission": {"frames": 25}, "steer_channel": {"channel": "angle"}}, "controlsd": {"long_integrator": {}}}
-      self.assertEqual(worker.hook_notes(hooks, path), (["warm start: lateral_permission was not applied: the replay never reached the moment for it",
-                                                         "warm start: long_integrator was applied once",
+      card: dict = {"steer_channel": {"channel": "angle"}}
+      hooks = {"card": card, "controlsd": {"long_integrator": {}}}
+      self.assertEqual(worker.hook_notes(hooks, path), (["warm start: long_integrator was applied once",
                                                          "warm start: steer_channel was not applied: hands are on the wheel"], []))
       # a start that is not the recorded one is said apart from the notes: it decides whether the scenario is judged
+      card["lateral_permission"] = {"frames": 25}
       with mock.patch.object(warm_start, "REPORT", [str(path)]):
         warm_start.tell("lateral_permission", False, "taken back", unsettled=True)
       self.assertEqual(worker.hook_notes(hooks, path)[1], ["taken back"])
+
+  def test_every_hook_has_to_have_said_how_it_ended(self):
+    hooks = {"card": {"lateral_permission": {"frames": 25}, "steer_channel": {"channel": "angle"}}, "controlsd": {"long_integrator": {}}}
+    said = {name: json.dumps({"hook": name, "applied": True, "why": ""}) + "\n" for name in ("lateral_permission", "steer_channel", "long_integrator")}
+    whole = "".join(said.values())
+    unknown = worker.NO_DECISION
+    cases = {
+      "every hook decided": (whole, []),
+      "no report": (None, [unknown + "the start hooks left no report"]),
+      "an empty report": ("", [unknown + f"{name} never reported whether it gave its state" for name in sorted(said)]),
+      "the permission never decided": (said["steer_channel"] + said["long_integrator"],
+                                       [unknown + "lateral_permission never reported whether it gave its state"]),
+      "the integral term never decided": (said["lateral_permission"] + said["steer_channel"],
+                                          [unknown + "long_integrator never reported whether it gave its state"]),
+      "cut off in the middle of a line": (said["steer_channel"] + said["long_integrator"] + said["lateral_permission"][:25],
+                                          [unknown + "a line of the start hooks' report cannot be read",
+                                           unknown + "lateral_permission never reported whether it gave its state"]),
+      "a line that is no decision": (whole + '{"hook": "lateral_permission"}\n', [unknown + "a line of the start hooks' report cannot be read"]),
+      "a line of another hook": (whole + '{"hook": "other", "applied": true}\n', [unknown + "a line of the start hooks' report cannot be read"]),
+      "applied that is not yes or no": (said["steer_channel"] + said["long_integrator"] + '{"hook": "lateral_permission", "applied": 1}\n',
+                                        [unknown + "a line of the start hooks' report cannot be read",
+                                         unknown + "lateral_permission never reported whether it gave its state"]),
+      "two decisions of one hook": (whole + said["lateral_permission"], [unknown + "lateral_permission reported more than one decision"]),
+    }
+    with tempfile.TemporaryDirectory() as d:
+      path = Path(d) / "said.jsonl"
+      for name, (text, expected) in cases.items():
+        with self.subTest(case=name):
+          path.unlink(missing_ok=True)
+          if text is not None:
+            path.write_text(text)
+          self.assertEqual(worker.hook_notes(hooks, path)[1], expected)
+    # and the scenario of such a replay is not judged
+    t, arrays = drive()
+    sc = scenario("lane_keep", t)
+    self.assertEqual(verdicts(sc, arrays, arrays, unsettled={"baseline": [unknown + "the start hooks left no report"], "candidate": []}), {"INVALID"})
 
 
 MS = 1_000_000
@@ -3500,7 +3629,7 @@ class TestWhoseSeed(RunnerCase):
       self.assertEqual(worker.seed_for(other, msgs, "selfdriveState"),
                        (None, "the builds compared are not both the build that made the recording, so each keeps its own integral term"))
 
-  def jobs(self, recorded_commit, commits, modified=()):
+  def jobs(self, recorded_commit, commits, modified=(), unverified=()):
     """The jobs the runner writes for one scenario, per role."""
     path = self.root / "manifest.json"
     sc = {"id": "one", "kind": "lane_keep", "segments": [str(self.root / "segment.bin")], "window": [0, 5]}
@@ -3509,7 +3638,8 @@ class TestWhoseSeed(RunnerCase):
 
     def describe(spec, role):
       name = Path(spec.partition("=")[0]).name
-      return {**described(spec, role), "commit": commits[name], "dirty": name in modified or commits[name] is None}
+      return {**described(spec, role), "commit": commits[name], "dirty": name in modified or commits[name] is None,
+              "identity": None if name in unverified else f"tree {name}"}
 
     def spy(own, build, job, *args, **kwargs):
       seen[build["role"]] = (job["own_recording"], job["made_recording"])
@@ -3548,9 +3678,14 @@ class TestWhoseSeed(RunnerCase):
       with self.subTest(modified=modified):
         shutil.rmtree(self.root / "out", ignore_errors=True)
         self.assertEqual(self.jobs(self.MADE_BY, same, modified), expected)
-    modified = "its tree has changes that are not committed"
-    for build, expected in (({"commit": self.MADE_BY, "dirty": False}, ""), ({"commit": self.MADE_BY, "dirty": True}, modified),
-                            ({"commit": self.MADE_BY}, modified), ({"commit": None, "dirty": False}, "its tree is not a git checkout")):
+    modified = "its tree has changes that are not committed, or a submodule that is not at the commit it records"
+    unverified = "its tree could not be verified against its commit (submodule dep is not checked out)"
+    for build, expected in (({"commit": self.MADE_BY, "dirty": False, "identity": "abc"}, ""),
+                            ({"commit": self.MADE_BY, "dirty": True, "identity": "abc"}, modified),
+                            ({"commit": self.MADE_BY, "identity": "abc"}, modified), ({"commit": None, "dirty": False}, "its tree is not a git checkout"),
+                            # a tree nobody could hold against its commit is not that commit, whatever else is said of it
+                            ({"commit": self.MADE_BY, "dirty": False, "identity": None, "identity_missing": "submodule dep is not checked out"}, unverified),
+                            ({"commit": self.MADE_BY, "dirty": False}, "its tree could not be verified against its commit (it has no identity)")):
       self.assertEqual(run.not_its_commit(build), expected)
 
 
@@ -3577,7 +3712,7 @@ class TestStartEvidence(unittest.TestCase):
 
   def test_steering_on_the_angle_channel_in_the_first_cycles(self):
     permission, steering, why = self.evidence(message("carControl", 1004, latActive=True), self.sent(1012))
-    self.assertEqual((permission, steering), (False, {"channel": "angle", "at": 1012 * MS}))
+    self.assertEqual((permission, steering), (None, {"channel": "angle", "at": 1012 * MS}))
     self.assertIn("does not say", why)
 
   def test_what_is_not_evidence_of_the_start(self):
@@ -3597,7 +3732,7 @@ class TestStartEvidence(unittest.TestCase):
     }
     for name, msgs in cases.items():
       with self.subTest(case=name):
-        self.assertEqual(self.evidence(*msgs)[:2], (False, None))
+        self.assertEqual(self.evidence(*msgs)[:2], (None, None))
     # the first frame decides: a later one that is on does not replace a first one that is not
     self.assertIsNone(self.evidence(on, self.sent(1012, ok=0.0), self.sent(1022))[1])
 
@@ -3609,7 +3744,8 @@ class TestStartEvidence(unittest.TestCase):
       return [mads(start + step * i, on) for i, on in enumerate(values)]
 
     on = through([True] * 24)  # +10 ms to +240 ms
-    self.assertEqual(self.evidence(*on)[::2], (True, None))
+    # the samples that show it, each with its time: the port is given the permission only on those it has reached
+    self.assertEqual(self.evidence(*on)[::2], ([(1010 + 10 * i) * MS for i in range(24)], None))
     # what comes after the span is the drive, not the start
     self.assertTrue(self.evidence(*on, mads(1300, False))[0])
     cases = {
@@ -3630,7 +3766,7 @@ class TestStartEvidence(unittest.TestCase):
     for name, (msgs, why) in cases.items():
       with self.subTest(case=name):
         permission, _, said = self.evidence(*msgs)
-        self.assertFalse(permission)
+        self.assertIsNone(permission)
         self.assertIn(why, said)
     # a sample that cannot be read is no evidence either
     broken = types.SimpleNamespace(logMonoTime=1060 * MS, valid=True, which=lambda: "selfdriveStateSP", selfdriveStateSP=types.SimpleNamespace())
@@ -4053,7 +4189,7 @@ class TestWhoMadeTheRecording(unittest.TestCase):
   def test_what_establishes_it(self):
     clean = {"baseline": "", "candidate": ""}
     both = {"baseline": self.OTHER, "candidate": self.MADE_BY}
-    modified = "its tree has changes that are not committed"
+    modified = "its tree has changes that are not committed, or a submodule that is not at the commit it records"
     cases = {
       "the candidate made it": ({"recorded_commit": "abc1234"}, both, clean, (True, "")),
       "the baseline made it": ({"recorded_commit": "abc1234"}, {"baseline": self.MADE_BY, "candidate": self.OTHER}, clean, (True, "")),
@@ -4065,6 +4201,8 @@ class TestWhoMadeTheRecording(unittest.TestCase):
                                (False, f"the candidate is at the recording's commit but {modified}")),
       "one of two at the commit is modified": ({"recorded_commit": "abc1234"}, {"baseline": self.MADE_BY, "candidate": self.MADE_BY},
                                                {"baseline": modified, "candidate": ""}, (True, "")),
+      "part of a hash that fits two different builds": ({"recorded_commit": "abc1234"}, {"baseline": self.MADE_BY, "candidate": "abc1234" + "f" * 33}, clean,
+                                                        (False, "recorded_commit names both builds, and they are not the same commit")),
     }
     for name, (sc, commits, untrusted, expected) in cases.items():
       with self.subTest(case=name):
@@ -4093,9 +4231,15 @@ class TestWhoMadeTheRecording(unittest.TestCase):
     self.assertEqual(verdicts(sc, far, far, commits=commits, untrusted=untrusted), {"INVALID"})
     self.assertEqual(verdicts(sc, arrays, arrays, commits=commits, untrusted=untrusted, release=True), {"INVALID"})
     # the build that made it, unmodified: judged, and a replay far from its recording is what it was before
-    self.assertEqual(verdicts(sc, arrays, arrays, commits=commits, release=True), {"PASS"})
-    self.assertEqual(verdicts(sc, far, far, commits=commits, release=True), {"INVALID"})
-    self.assertTrue(evaluate(sc, arrays, arrays, commits=commits, release=True)["fidelity_established"])
+    full = scenario("lane_keep", t, recorded_commit=self.MADE_BY)
+    self.assertEqual(verdicts(full, arrays, arrays, commits=commits, release=True), {"PASS"})
+    self.assertEqual(verdicts(full, far, far, commits=commits, release=True), {"INVALID"})
+    self.assertTrue(evaluate(full, arrays, arrays, commits=commits, release=True)["fidelity_established"])
+    # named by part of its hash: held against the recording in an ordinary run, not what a release rests on
+    self.assertTrue(evaluate(sc, arrays, arrays, commits=commits)["fidelity_established"])
+    part = evaluate(sc, arrays, arrays, commits=commits, release=True)
+    self.assertEqual((part["verdict"], part["fidelity_established"]), ("INVALID", False))
+    self.assertIn("part of its commit hash", part["fidelity_not_established"])
 
   def test_a_replay_that_did_not_start_as_recorded_is_not_judged(self):
     t, arrays = drive()
@@ -4114,7 +4258,7 @@ class TestReleaseRuns(RunnerCase):
   MADE_BY = "abc1234" + "0" * 33
   OTHER = "def5678" + "0" * 33
 
-  def run_with(self, recorded_commit, *extra, modified=(), commits=None, fake=":"):
+  def run_with(self, recorded_commit, *extra, modified=(), commits=None, fake=":", unverified=()):
     path = self.root / "manifest.json"
     sc = {"id": "one", "kind": "lane_keep", "segments": [str(self.root / "segment.bin")], "window": [0, 5]}
     path.write_text(json.dumps({"version": 1, "name": "t", "scenarios": [{**sc, **({"recorded_commit": recorded_commit} if recorded_commit else {})}]}))
@@ -4124,7 +4268,8 @@ class TestReleaseRuns(RunnerCase):
     described = run.describe_build
 
     def describe(spec, role):
-      return {**described(spec, role), "commit": commits[role], "dirty": role in modified}
+      return {**described(spec, role), "commit": commits[role], "dirty": role in modified,
+              "identity": None if role in unverified else f"tree of the {role}", "identity_missing": "submodule dep is not checked out"}
 
     with contextlib.redirect_stdout(io.StringIO()), mock.patch.dict(os.environ, {"GATE_FAKE": fake}), mock.patch.object(run, "describe_build", describe):
       code = run.main(["--manifest", str(path), "--baseline", f"{self.root / 'same'}=old", "--candidate", f"{self.root / 'same2'}=new",
@@ -4140,9 +4285,10 @@ class TestReleaseRuns(RunnerCase):
         self.assertIn(f"Replay not shown to reproduce the recording: {missing} scenarios", text)
 
   def test_a_release_run_judges_only_what_it_can_show(self):
-    code, data, text = self.run_with("abc1234", "--release")
+    code, data, text = self.run_with(self.MADE_BY, "--release")
     self.assertEqual((code, data["verdict"], data["release"], data["counts"]["fidelity_not_established"]), (0, "PASS", True, 0))
-    for recorded in (None, "1234567"):
+    # part of a hash names whatever commit starts with it: an ordinary run takes it, a release does not
+    for recorded in (None, "1234567", "abc1234", self.MADE_BY[:39]):
       for extra in ((), ("--strict",), ("--declare", "*:*")):
         with self.subTest(recorded=recorded, extra=extra):
           code, data, text = self.run_with(recorded, "--release", *extra)
@@ -4150,12 +4296,21 @@ class TestReleaseRuns(RunnerCase):
           self.assertIn("not judged: this is a release run", text)
 
   def test_a_release_run_takes_no_tree_that_is_not_its_commit(self):
-    for modified, commits in ((("baseline",), None), (("candidate",), None), ((), {"baseline": None, "candidate": self.MADE_BY})):
-      with self.subTest(modified=modified, commits=commits):
+    cases = ((("baseline",), None, ()), (("candidate",), None, ()), ((), {"baseline": None, "candidate": self.MADE_BY}, ()),
+             # not modified as far as anyone could tell, and not verified either: a submodule is not checked out
+             ((), None, ("baseline",)), ((), None, ("candidate",)))
+    for modified, commits, unverified in cases:
+      with self.subTest(modified=modified, commits=commits, unverified=unverified):
         with self.assertRaises(SystemExit) as stopped:
-          self.run_with("abc1234", "--release", modified=modified, commits=commits)
+          self.run_with(self.MADE_BY, "--release", modified=modified, commits=commits, unverified=unverified)
         self.assertIn("--release", str(stopped.exception))
         self.assertEqual(self.started(), [])  # refused before anything is replayed
+
+  def test_an_unverified_tree_is_not_the_build_that_made_the_recording(self):
+    # an ordinary run goes on, and says that nothing shows its replay reproduces the recording
+    code, data, _ = self.run_with(self.MADE_BY, unverified=("candidate",))
+    self.assertEqual((code, data["counts"]["fidelity_not_established"]), (0, 1))
+    self.assertIn("could not be verified against its commit", data["results"][0]["fidelity_not_established"])
 
   def test_a_replay_that_says_it_did_not_start_as_recorded(self):
     for failing in ("same", "same2"):
@@ -4211,7 +4366,7 @@ class TestReusedResultsKeepTheNumberOut(TestIdentificationNumbers):
       _, (code, started, _, _, out) = self.reusing()
     data = json.loads((out / "report.json").read_text())
     self.assertEqual((code, started, data["run"]["reused"]), (0, 0, 2))
-    self.assertTrue(any("the recorded car could not be read for 1 recordings whose results were reused" in w for w in data["warnings"]))
+    self.assertTrue(any("the recorded car could not be read for 1 recordings" in w for w in data["warnings"]))
     self.assertEqual(len(self.asked()), 2)  # both builds were asked before it gave up
 
   def test_one_build_that_cannot_say_is_made_up_for_by_the_other(self):
@@ -4363,6 +4518,399 @@ class TestManifestDigest(RunnerCase):
       run.main(["--manifest", str(path), "--baseline", f"{self.root / 'same'}=old", "--candidate", f"{self.root / 'same2'}=new",
                 "--out", str(self.root / "out"), "--jobs", "2"])
     self.assertNotIn("c2VjcmV0LXZhbHVl", (self.root / "out" / "report.json").read_text())
+
+
+class TestVerifiedTree(unittest.TestCase):
+  """A tree is the build its commit names only when it was held against that commit all the way down."""
+
+  def setUp(self):
+    self.dir = tempfile.TemporaryDirectory()
+    self.addCleanup(self.dir.cleanup)
+    self.root = Path(self.dir.name).resolve()
+    self.library = make_checkout(self.root / "library", **{"lib.py": "a = 1\n"})
+    (self.library / "lib.py").write_text("a = 2\n")
+    git(self.library, "commit", "-q", "-am", "second")
+    self.tree = make_checkout(self.root / "tree")
+    git(self.tree, "submodule", "add", "-q", str(self.library), "lib")
+    git(self.tree, "commit", "-q", "-m", "submodule")
+
+  def made_it(self, tree):
+    state = run.tree_state(tree)
+    return state, run.made_recording({"recorded_commit": state["commit"]}, state)
+
+  def test_a_checked_out_tree_at_its_commits_is_the_build(self):
+    state, made = self.made_it(self.tree)
+    self.assertEqual((state["dirty"], state["identity_missing"], run.not_its_commit(state), made), (False, None, "", True))
+
+  def test_a_submodule_that_is_not_checked_out(self):
+    clone = self.root / "clone"
+    git(self.root, "clone", "-q", str(self.tree), str(clone))
+    state, made = self.made_it(clone)
+    # nothing in it differs from its commit as far as git can tell, and nothing shows what was built
+    self.assertEqual((state["identity"], state["dirty"], made), (None, True, False))
+    self.assertEqual(run.not_its_commit(state), "its tree could not be verified against its commit (submodule lib is not checked out)")
+    self.assertFalse(run.own_recording({"recorded_commit": state["commit"]}, {"baseline": state, "candidate": state}))
+
+  def test_a_staged_submodule_commit_that_is_not_the_one_committed(self):
+    # the submodule is moved to another commit and that is staged: its checkout and the index agree, HEAD does not
+    git(self.tree / "lib", "checkout", "-q", "HEAD~1")
+    for staged in (False, True):
+      with self.subTest(staged=staged):
+        if staged:
+          git(self.tree, "add", "lib")
+        state, made = self.made_it(self.tree)
+        self.assertIsNotNone(state["identity"])
+        self.assertEqual((state["dirty"], made), (True, False))
+        self.assertIn("not at the commit it records", run.not_its_commit(state))
+
+  def test_a_staged_submodule_commit_with_the_recorded_one_checked_out(self):
+    # staged for the next commit, then the checkout put back: the files are the commit's, the index is not
+    recorded = git(self.tree / "lib", "rev-parse", "HEAD")
+    git(self.tree / "lib", "checkout", "-q", "HEAD~1")
+    git(self.tree, "add", "lib")
+    git(self.tree / "lib", "checkout", "-q", recorded)
+    state, made = self.made_it(self.tree)
+    self.assertEqual((state["dirty"], made), (True, False))
+
+  def test_a_submodule_inside_a_submodule(self):
+    outer = make_checkout(self.root / "outer")
+    git(outer, "submodule", "add", "-q", str(self.tree), "inner")
+    git(outer, "commit", "-q", "-m", "nested")
+    # the inner tree's own submodule was never checked out
+    state, made = self.made_it(outer)
+    self.assertEqual((state["identity"], made, state["identity_missing"]), (None, False, "submodule inner/lib is not checked out"))
+    git(outer, "submodule", "update", "-q", "--init", "--recursive")
+    state, made = self.made_it(outer)
+    self.assertEqual((state["dirty"], made), (False, True))
+    clean = state["identity"]
+    git(outer / "inner" / "lib", "checkout", "-q", "HEAD~1")
+    state, made = self.made_it(outer)
+    self.assertEqual((state["dirty"], made), (True, False))
+    self.assertNotEqual(state["identity"], clean)
+
+
+class TestTheWindowEndsWhereItEnds(unittest.TestCase):
+  """A window that is not a whole number of steps long: what is in it is judged, what is after it is not read."""
+
+  def test_no_step_of_the_comparison_lies_after_the_window(self):
+    for t0, t1 in ((0.0, 1.004), (0.0, 1.006), (0.0, 1.0), (0.0, 19.99), (758.7, 772.3), (100.05, 131.336), (3.3, 3.3049)):
+      with self.subTest(window=(t0, t1)):
+        grid = metrics.make_grid(t0, t1)
+        self.assertEqual(grid[0], t0)
+        self.assertLessEqual(grid[-1], t1 + 1e-6)
+        self.assertGreater(grid[-1] + metrics.DT, t1 - 1e-6)  # and none is left out
+    # a window of whole steps is what it was: its last step is its end
+    self.assertEqual(len(metrics.make_grid(0.0, 19.99)), 2000)
+    self.assertEqual(len(metrics.make_grid(0.0, 1.006)), 101)
+
+  def frames(self, extra_t, extra_enable, extra_cmd=None):
+    t = np.concatenate((np.arange(0.0, 0.995, 0.01), extra_t))
+    enable = np.concatenate((np.zeros(100), extra_enable))
+    cmd = np.concatenate((np.zeros(100), np.zeros(len(extra_t)) if extra_cmd is None else extra_cmd))
+    return t, enable, cmd
+
+  def test_a_switch_between_the_last_step_and_the_end_is_seen(self):
+    # on at 1.002 and off at 1.003, in a window that ends at 1.004: after the last step, inside the window
+    t, enable, cmd = self.frames([1.002, 1.003], [1.0, 0.0])
+    self.assertEqual(metrics.hidden_changes(t, enable, cmd, metrics.make_grid(0.0, 1.004), 0.0, 1.004), (1, 0))
+    # switched on there and left on: no step shows that either
+    t, enable, cmd = self.frames([1.002, 1.003], [1.0, 1.0])
+    self.assertEqual(metrics.hidden_changes(t, enable, cmd, metrics.make_grid(0.0, 1.004), 0.0, 1.004), (1, 0))
+    # a command in force there that leaves what the last step saw
+    t, enable, cmd = self.frames([1.002], [0.0], [9.0])
+    enable[:] = 1.0
+    self.assertEqual(metrics.hidden_changes(t, enable, cmd, metrics.make_grid(0.0, 1.004), 0.5, 1.004), (0, 1))
+    # frames that go on as before are nothing
+    t, enable, cmd = self.frames([1.002, 1.003], [0.0, 0.0])
+    self.assertEqual(metrics.hidden_changes(t, enable, cmd, metrics.make_grid(0.0, 1.004), 0.0, 1.004), (0, 0))
+
+  def test_nothing_after_the_end_is_looked_at(self):
+    # the same pulse just after a window that ends at 1.006: it is not of this window
+    t, enable, cmd = self.frames([1.007, 1.008], [1.0, 0.0])
+    self.assertEqual(metrics.hidden_changes(t, enable, cmd, metrics.make_grid(0.0, 1.006), 0.0, 1.006), (0, 0))
+    # and a frame from after the end does not vouch for a switch before it
+    t, enable, cmd = self.frames([1.002, 1.007], [1.0, 1.0])
+    self.assertEqual(metrics.hidden_changes(t, enable, cmd, metrics.make_grid(0.0, 1.004), 0.0, 1.004), (1, 0))
+
+  def pulse(self, arrays, times, key="out/wire/torque"):
+    out = copy(arrays)
+    old = out[f"{key}/t"]
+    order = np.argsort(np.concatenate((old, times)), kind="stable")
+    for column, extra in (("enable", [1.0, 0.0]), ("cmd", [2.5, 0.0]), ("ok", [1.0, 1.0])):
+      out[f"{key}/{column}"] = np.concatenate((out[f"{key}/{column}"], extra))[order]
+    out[f"{key}/t"] = np.concatenate((old, times))[order]
+    return out
+
+  def test_a_scenario_whose_window_ends_between_two_steps(self):
+    t, arrays = drive()
+    inside = {**scenario("lane_keep", t), "window": [0.0, 10.004]}
+    self.assertEqual(verdicts(inside, arrays, arrays), {"PASS"})
+    for role, (base, cand) in (("candidate", (arrays, self.pulse(arrays, [10.002, 10.003]))), ("baseline", (self.pulse(arrays, [10.002, 10.003]), arrays))):
+      with self.subTest(role=role):
+        self.assertEqual(verdicts(inside, base, cand), {"INVALID"})
+        self.assertIn(f"{role}: out/wire/torque is switched 1 times between two steps of the comparison, where no step sees it",
+                      evaluate(inside, base, cand)["invalid"])
+    # the recording's own frames are held to the same
+    self.assertEqual(verdicts(inside, self.pulse(arrays, [10.002, 10.003], "log/wire/torque"), self.pulse(arrays, [10.002, 10.003], "log/wire/torque")),
+                     {"INVALID"})
+    # a pulse after the window is not this scenario's, also where rounding used to reach it
+    after = {**scenario("lane_keep", t), "window": [0.0, 10.006]}
+    self.assertEqual(verdicts(after, arrays, self.pulse(arrays, [10.007, 10.008])), {"PASS"})
+
+
+class TestWhatTheDriverDidInTheLane(unittest.TestCase):
+  """Where the truck is held to its lane depends on blinkers and hands. A recording without them does not say
+  that they were off."""
+  COLUMNS = ("leftBlinker", "rightBlinker", "steeringPressed")
+
+  def test_they_are_inputs_of_a_lane_scenario_only(self):
+    self.assertEqual(metrics.recorded_inputs({"kind": "lane_keep"})[("log", "carState")], self.COLUMNS)
+    self.assertNotIn(("log", "carState"), metrics.recorded_inputs({"kind": "sharp_turn"}))
+
+  def test_a_recording_without_them_is_not_judged(self):
+    t, arrays = drive()
+    sc = scenario("lane_keep", t)
+    self.assertEqual(verdicts(sc, arrays, arrays), {"PASS"})
+    self.assertEqual(metrics.recorded_metrics(Signals(arrays), sc)["lane_eligible_s"], 20.0)
+    for column in self.COLUMNS:
+      key = f"log/carState/{column}"
+      gone = {k: v for k, v in arrays.items() if k != key}
+      nan, partly = copy(arrays), copy(arrays)
+      nan[key][:] = np.nan
+      partly[key][500] = np.nan
+      for name, broken in (("missing", gone), ("not a number", nan), ("not a number in one frame", partly)):
+        with self.subTest(column=column, case=name):
+          self.assertEqual(verdicts(sc, broken, broken), {"INVALID"})
+          result = evaluate(sc, broken, broken)
+          self.assertTrue(any(column in p for p in result["invalid"]), result["invalid"])
+          # and no time in the lane is worked out from it
+          self.assertTrue(math.isnan(metrics.recorded_metrics(Signals(broken), sc)["lane_eligible_s"]))
+    # another kind of scenario does not read them
+    t, stopping = stop()
+    sc = scenario("red_light", t, stop_gap_m=5.0)
+    before = evaluate(sc, stopping, stopping)["verdict"]
+    without = {k: v for k, v in stopping.items() if not k.endswith(("Blinker", "steeringPressed"))}
+    self.assertEqual(evaluate(sc, without, without)["verdict"], before)
+
+  def test_the_two_builds_have_to_have_read_them_alike(self):
+    t, arrays = drive()
+    sc = scenario("lane_keep", t)
+    for column in self.COLUMNS:
+      with self.subTest(column=column):
+        other = copy(arrays)
+        other[f"log/carState/{column}"][:] = 1.0
+        for base, cand in ((arrays, other), (other, arrays)):
+          self.assertEqual(verdicts(sc, base, cand), {"INVALID"})
+          self.assertIn(f"the two builds read log/carState/{column} of the recording differently", evaluate(sc, base, cand)["invalid"])
+
+
+class TestTheValueTheWindowStartsOn(unittest.TestCase):
+  """The first steps of a window hold the last sample from before it. What that sample holds has to be a value."""
+
+  def scene(self):
+    t, arrays = drive(seconds=30.0)
+    return {**scenario("lane_keep", t), "window": [10.005, 28.0]}, arrays  # the window starts between two samples
+
+  def test_a_held_value_that_is_none(self):
+    sc, arrays = self.scene()
+    self.assertEqual(verdicts(sc, arrays, arrays), {"PASS"})
+    held = int(np.searchsorted(arrays["out/wire/angle/t"], 10.005)) - 1
+    cases = {
+      "an enable value the profile does not define": ("out/wire/angle/enable", 2.0, "an enable value the wire profile does not define"),
+      "an enable value that is not a number": ("out/wire/angle/enable", np.nan, "out/wire/angle/enable is not finite"),
+      "a command that is not a number": ("out/wire/angle/cmd", np.nan, "out/wire/angle/cmd is not finite"),
+      "a recorded speed that is not a number": ("log/carState/vEgo", np.nan, "log/carState/vEgo is not finite"),
+      "a request that is not a number": ("out/carControl/accel", np.nan, "out/carControl/accel is not finite"),
+    }
+    for name, (key, value, problem) in cases.items():
+      with self.subTest(case=name):
+        odd = copy(arrays)
+        odd[key][held] = value
+        self.assertEqual(verdicts(sc, odd, odd), {"INVALID"})
+        self.assertTrue(any(problem in p for p in evaluate(sc, odd, odd)["invalid"]), evaluate(sc, odd, odd)["invalid"])
+        # one sample earlier it is in force at no moment of the window
+        earlier = copy(arrays)
+        earlier[key][held - 1] = value
+        self.assertEqual(verdicts(sc, earlier, earlier), {"PASS"})
+
+  def test_a_window_that_starts_on_a_sample_of_its_own(self):
+    t, arrays = drive(seconds=30.0)
+    sc = {**scenario("lane_keep", t), "window": [10.0, 28.0]}
+    odd = copy(arrays)
+    odd["out/wire/angle/enable"][int(np.searchsorted(arrays["out/wire/angle/t"], 10.0)) - 1] = 2.0
+    self.assertEqual(verdicts(sc, odd, odd), {"PASS"})
+
+
+class TestSettingsThatAreNotSettings(unittest.TestCase):
+  def load(self, top=None, **extra):
+    sc = {"id": "one", "kind": "lane_keep", "segments": ["/r/x"], "window": [0, 5], **extra}
+    with tempfile.TemporaryDirectory() as d:
+      path = Path(d) / "m.json"
+      path.write_text(json.dumps({"version": 1, "name": "t", "scenarios": [sc], **(top or {})}))
+      return manifest.load(path)
+
+  def test_the_manifest_refuses_them(self):
+    self.load(pre_roll_s=15, post_roll_s=0, stop_gap_m=0.0, distance_at_takeover_m=12.5, warm_start=False, car_state_from="card", params={})
+    cases = {
+      "a run-in below zero": {"pre_roll_s": -5}, "a run-out below zero": {"post_roll_s": -0.5}, "a gap below zero": {"stop_gap_m": -3},
+      "a distance below zero": {"distance_at_takeover_m": -1}, "a run-in that is a text": {"pre_roll_s": "15"},
+      "a run-in that is yes": {"pre_roll_s": True}, "a window from before the recording": {"window": [-5, 5]},
+      "a switch that is a number": {"warm_start": 0}, "a switch that is a text": {"warm_start": "false"}, "a switch that is nothing": {"warm_start": None},
+      "a source nobody knows": {"car_state_from": "replay"}, "a source that is a switch": {"car_state_from": False},
+      "params that are a list": {"params": ["a"]}, "params that are a number": {"params": 3},
+    }
+    for name, extra in cases.items():
+      with self.subTest(case=name), self.assertRaises(manifest.ManifestError):
+        self.load(**extra)
+    with self.assertRaises(manifest.ManifestError):
+      self.load({"defaults": {"pre_roll_s": -5}})
+
+
+class TestFailedReplaysKeepTheRoad(TestNotRunKeepsTheRoad):
+  """Both replays of a scenario failed, after their workers had read the recording. What the truck did on the
+  road is still reported, from what a worker kept of the recording before it failed, and only if that is whole."""
+  test_the_recorded_miss_is_kept_whichever_worker_failed = None
+  test_the_recorded_miss_is_kept_when_one_output_cannot_be_opened = None
+
+  def test_both_workers_failed_after_they_read_the_recording(self):
+    for fake in ("fail-after:*", "error-after:*"):
+      for extra in ((), ("--strict",)):
+        with self.subTest(fake=fake, strict=bool(extra)):
+          code, data, text = self.run_with(fake, *extra)
+          result = data["results"][0]
+          self.assertEqual((code, data["verdict"], result["verdict"]), (2, "NOT RUN", "NOT RUN"))
+          self.assertEqual([(m["metric"], m["by"]) for m in result["recorded_out_of_bounds"]], [("lane_eligible_s", "baseline")])
+          self.assertEqual(data["counts"]["recorded_out_of_bounds"], 1)
+          self.assertIn("out of bounds in the recording: lane_eligible_s", text)
+          # nothing of a failed replay is kept for a later run to reuse
+          kept = sorted(p.name for p in (self.root / "out" / "work").rglob("*.npz"))
+          self.assertEqual(kept, [])
+
+  def test_what_a_failed_worker_kept_is_taken_only_if_it_is_whole_and_of_this_recording(self):
+    for fake in ("error-after-other:*", "error-after-changed:*", "kill:*"):
+      with self.subTest(fake=fake):
+        code, data, _ = self.run_with(fake)
+        result = data["results"][0]
+        self.assertEqual((code, result["verdict"], result["recorded_out_of_bounds"]), (2, "NOT RUN", []))
+
+  def test_the_report_names_the_recording_bytes_that_were_replayed(self):
+    digest_ = hashlib.sha256((self.root / "segment.bin").read_bytes()).hexdigest()
+    _, data, _ = self.run_with(":")
+    self.assertEqual(data["results"][0]["recording_sha256"], [digest_])
+    _, data, _ = self.run_with("fail-after:same")
+    self.assertEqual(data["results"][0]["recording_sha256"], [digest_])
+    _, data, _ = self.run_with("kill:*")  # no worker read it: nothing is named
+    self.assertIsNone(data["results"][0]["recording_sha256"])
+
+
+class TestANumberNobodyToldOf(RunnerCase):
+  """The car's number run together with other letters has no shape to know it by. It is taken out by value,
+  and where the value is not known, every run of letters and digits long enough to hold it is withheld."""
+  VIN = "XXXXXXXXXXX000001"
+  INSIDE = f"truck{VIN}x"
+
+  def test_text_about_a_car_whose_number_is_not_known(self):
+    commit, digest_ = "abc1234" + "0" * 33, hashlib.sha256(b"x").hexdigest()
+    text = worker.redact_unknown(f"cwd /data/{self.INSIDE}/run at {commit} ({digest_}) for {self.VIN} and Route0123456789abcdefXYZ")
+    self.assertNotIn(self.VIN, text)
+    self.assertEqual(text, f"cwd /data/[withheld]/run at {commit} ({digest_}) for [VIN] and [withheld]")
+    # short names and words stay, however long a word is: a number has digits
+    plain = "card saw lane-keep-7-of-12 on bus 0: ModuleNotFoundError in SomeVeryLongClassNameOfTheBuild"
+    self.assertEqual(worker.redact_unknown(plain), plain)
+    self.assertEqual(report.clean({self.INSIDE: [self.INSIDE, 1.5]}, (), unknown=True), {"[withheld]": ["[withheld]", 1.5]})
+    self.assertEqual(report.clean({"note": self.INSIDE}, ()), {"note": self.INSIDE})  # by shape alone it is not found: hence the above
+
+  def log(self, *lines, key=("segment",)):
+    recordings = run.Recordings()
+    path = self.root / "worker.log"
+    run.copy_redacted(io.BytesIO("".join(lines).encode()), path, recordings, key)
+    return path.read_text(), recordings
+
+  def test_what_a_worker_prints_before_it_names_the_number(self):
+    tells = run.SECRETS_LINE + json.dumps([self.VIN]) + "\n"
+    text, recordings = self.log(f"cwd /data/{self.INSIDE}/run\n", tells, f"card saw {self.INSIDE}\n")
+    self.assertNotIn(self.VIN, text)
+    self.assertEqual(text, "cwd /data/[withheld]/run\ncard saw truck[redacted]x\n")
+    self.assertEqual((recordings.knows(("segment",)), recordings.unidentified), (True, 0))
+
+  def test_a_worker_that_never_names_it(self):
+    text, recordings = self.log(f"cwd /data/{self.INSIDE}/run\n", f"could not read {self.INSIDE}\n")
+    self.assertNotIn(self.VIN, text)
+    self.assertFalse(recordings.knows(("segment",)))
+    # a line that only looks like the worker's is not one
+    text, recordings = self.log(run.SECRETS_LINE + "not json\n", f"card saw {self.INSIDE}\n")
+    self.assertNotIn(self.VIN, text)
+    self.assertFalse(recordings.knows(("segment",)))
+
+  def test_a_car_without_a_number_is_a_car_that_was_read(self):
+    text, recordings = self.log(run.SECRETS_LINE + "[]\n", "card saw Route0123456789abcdefXYZ\n")
+    self.assertEqual((text, recordings.knows(("segment",))), ("card saw Route0123456789abcdefXYZ\n", True))
+
+  def run_labelled(self, fake):
+    out = self.root / "out"
+    with contextlib.redirect_stdout(io.StringIO()), mock.patch.dict(os.environ, {"GATE_FAKE": fake, "GATE_FAKE_SAYS": self.INSIDE}):
+      code = run.main(["--manifest", self.manifest("one"), "--baseline", f"{self.root / 'same'}=old-{self.INSIDE}",
+                       "--candidate", f"{self.root / 'same2'}=new", "--out", str(out), "--jobs", "2"])
+    written = [p.read_text(errors="replace") for p in out.rglob("*") if p.is_file()] + [str(p) for p in out.rglob("*")]
+    return code, json.loads((out / "report.json").read_text()), written
+
+  def test_a_run_no_worker_told_the_number(self):
+    # both workers fail before they read the car, with its number in what they print, keep and report
+    code, data, written = self.run_labelled("says:*")
+    self.assertEqual(code, 2)
+    for text in written:
+      self.assertNotIn(self.VIN, text)
+    self.assertTrue(any("the recorded car could not be read for 1 recordings" in w for w in data["warnings"]))
+    self.assertEqual(data["builds"]["baseline"]["label"], "old-[withheld]")
+    self.assertIsNone(report.pair_problem(self.root / "out"))
+
+  def test_a_run_whose_workers_never_say_whether_they_read_the_car(self):
+    code, data, written = self.run_labelled("car-not-read:*")
+    self.assertEqual((code, data["verdict"]), (0, "PASS"))
+    for text in written:
+      self.assertNotIn(self.VIN, text)
+    self.assertTrue(any("the recorded car could not be read for 1 recordings" in w for w in data["warnings"]))
+
+  def test_a_run_that_was_told_keeps_what_it_can(self):
+    with mock.patch.dict(os.environ, {"GATE_FAKE_CAR": self.VIN}):
+      code, data, written = self.run_labelled(":")
+    self.assertEqual(code, 0)
+    self.assertFalse([w for w in data["warnings"] if "could not be read" in w])
+    for text in written:
+      self.assertNotIn(self.VIN, text)
+    self.assertEqual(data["builds"]["baseline"]["label"], "old-truck[redacted]x")
+
+
+class TestTheTextSaysWhatTheReportHolds(unittest.TestCase):
+  def report(self, name):
+    return TestReportPair("report").report(name)
+
+  def test_a_text_that_was_changed_after_the_run(self):
+    with tempfile.TemporaryDirectory() as d:
+      out = Path(d)
+      report.write(self.report("one"), out)
+      self.assertIsNone(report.pair_problem(out))
+      whole = (out / "report.md").read_text()
+      changed = {"a verdict": whole.replace("PASS", "FAIL", 1) if "PASS" in whole else whole.replace("FAIL", "PASS", 1),
+                 "a line added": whole.replace("\n", "\nall good\n", 1), "a line dropped": "\n".join(whole.split("\n")[1:])}
+      for name, text in changed.items():
+        with self.subTest(case=name):
+          self.assertNotEqual(text, whole)
+          (out / "report.md").write_text(text)
+          self.assertIn("is not the text this report.json is written out as", report.pair_problem(out) or "")
+          with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run.main(["--check-report", d]), 2)
+      (out / "report.md").write_text(whole)
+      self.assertIsNone(report.pair_problem(out))
+      # a report.json changed to fit a text would have another digest than the text names
+      data = json.loads((out / "report.json").read_text())
+      data["verdict"] = "PASS" if data["verdict"] != "PASS" else "FAIL"
+      (out / "report.json").write_text(json.dumps(data, indent=1, sort_keys=True))
+      self.assertIn("another report.json", report.pair_problem(out) or "")
+      # and one that is no report at all is said to be none
+      (out / "report.json").write_text("[]")
+      (out / "report.md").write_text(whole.split("`report.json` of this run")[0] + f"`report.json` of this run: sha256 `{hashlib.sha256(b'[]').hexdigest()}`\n")
+      self.assertIn("cannot be read as a report", report.pair_problem(out) or "")
 
 
 @unittest.skipUnless(os.environ.get("RIVPILOT_GATE_PUBLIC_SEGMENT"), "set RIVPILOT_GATE_PUBLIC_SEGMENT=1 to replay a public segment (built tree and network)")
@@ -4754,6 +5302,7 @@ class TestWorkerRun(unittest.TestCase):
     (out / "signals.npz").write_bytes(b"signals of an earlier run")
     (out / "meta.json").write_text(json.dumps({"status": "ok", "nonce": "earlier"}))
     job = {"id": "s", "build": "candidate", "nonce": "n1", "out_dir": str(out), "segments": ["x"], "window": [0, 1], "wire_profiles": {"brand": PROFILE}}
+    job.update(patches.pop("job", {}))
     with contextlib.ExitStack() as stack:
       for name, value in patches.items():
         stack.enter_context(mock.patch.object(worker, name, **value))
@@ -4777,6 +5326,44 @@ class TestWorkerRun(unittest.TestCase):
         self.assertFalse((out / "signals.npz").exists())
         self.assertNotIn("XXXXXXXXXXX000001", json.dumps(meta))
         self.assertNotIn("signals_sha256", meta)
+
+  def test_a_run_in_that_is_no_length_is_refused_before_anything_is_read(self):
+    read = mock.Mock(side_effect=AssertionError("the recording was read"))
+    for extra in ({"pre_roll_s": -5}, {"post_roll_s": -0.5}, {"pre_roll_s": float("nan")}, {"post_roll_s": float("inf")}):
+      with self.subTest(job=extra):
+        ok, _, meta = self.run_job(job=extra, load_messages={"new": read})
+        self.assertEqual((ok, meta["status"]), (False, "error"))
+        self.assertIn("pre_roll_s and post_roll_s have to be finite and not negative", meta["error"])
+    read.assert_not_called()
+
+  def test_before_the_car_is_read_its_number_cannot_be_looked_for(self):
+    inside = "truckXXXXXXXXXXX000001x"  # run together with other letters, in a path the reader names
+    ok, _, meta = self.run_job(load_messages={"side_effect": OSError(f"no log in /data/{inside}/rlog")})
+    self.assertEqual((ok, meta["error"]), (False, "OSError: no log in /data/[withheld]/rlog"))
+    self.assertNotIn("XXXXXXXXXXX000001", json.dumps(meta))
+
+  def test_the_recordings_side_is_kept_before_anything_is_replayed(self):
+    can = types.SimpleNamespace(which=lambda: "can", logMonoTime=0)
+    wire = types.SimpleNamespace(names=["angle"])
+    arrays = {"log/carState/t": np.arange(3.0), "log/carState/vEgo": np.ones(3)}
+    ok, out, meta = self.run_job(load_messages={"return_value": ([can], ["0" * 64])},
+                                 car_identity={"return_value": ("brand", "CAR", "CAR", "dbc", "ODDVIN123")},
+                                 WireDecoder={"return_value": wire}, extract={"return_value": dict(arrays)},
+                                 Replay={"side_effect": RuntimeError("card stopped")})
+    self.assertEqual((ok, meta["status"], meta["error"]), (False, "error", "RuntimeError: card stopped"))
+    # no result of a replay, and the recording as it was read, under the digest the result names
+    self.assertFalse((out / "signals.npz").exists())
+    self.assertNotIn("signals_sha256", meta)
+    kept = (out / "recording.npz").read_bytes()
+    self.assertEqual(meta["recording_sha256"], hashlib.sha256(kept).hexdigest())
+    self.assertEqual(meta["segments_sha256"], ["0" * 64])
+    with np.load(io.BytesIO(kept)) as held:
+      self.assertEqual(sorted(held), ["log/carState/t", "log/carState/vEgo", "meta/wire/angle", "meta/wire_profile"])
+    # one of an earlier run is never left to be taken for this one's
+    ok, out, meta = self.run_job(load_messages={"side_effect": OSError("no log")})
+    (out / "recording.npz").write_bytes(b"of an earlier run")
+    worker.run({"id": "s", "build": "candidate", "nonce": "n2", "out_dir": str(out), "segments": ["x"], "window": [0, 1], "pre_roll_s": -1})
+    self.assertFalse((out / "recording.npz").exists())
 
   def test_the_identification_number_of_the_recording_is_kept_out_of_what_is_written(self):
     can = types.SimpleNamespace(which=lambda: "can", logMonoTime=0)

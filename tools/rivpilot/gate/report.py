@@ -9,7 +9,7 @@ import secrets as secrets_lib
 from collections import Counter
 from pathlib import Path
 
-from tools.rivpilot.gate.inbuild.worker import redact
+from tools.rivpilot.gate.inbuild.worker import redact, redact_unknown
 
 
 def number(x, digits=3) -> str:
@@ -134,18 +134,20 @@ def markdown(report) -> str:
   return "\n".join(lines) + "\n"
 
 
-def clean(value, secrets=()):
+def clean(value, secrets=(), unknown=False):
   """What may be written: every text without a vehicle identification number, whoever put it there (a label,
   a note, a manifest name, an error), and every number one JSON has. A value that is not a number becomes null.
-  secrets are numbers this run knows of, taken out wherever they stand, also run together with other text."""
+  secrets are numbers this run knows of, taken out wherever they stand, also run together with other text.
+  unknown: the run does not know the number of every car it wrote about, so a number run together with other
+  text cannot be looked for by value, and every long run of letters and digits that could hold one goes."""
   if isinstance(value, str):
-    return redact(value, secrets)
+    return redact_unknown(value, secrets) if unknown else redact(value, secrets)
   if isinstance(value, float):
     return value if math.isfinite(value) else None
   if isinstance(value, dict):
-    return {clean(k, secrets) if isinstance(k, str) else k: clean(v, secrets) for k, v in value.items()}
+    return {clean(k, secrets, unknown) if isinstance(k, str) else k: clean(v, secrets, unknown) for k, v in value.items()}
   if isinstance(value, list | tuple):
-    return [clean(v, secrets) for v in value]
+    return [clean(v, secrets, unknown) for v in value]
   return value
 
 
@@ -170,21 +172,33 @@ def pair_problem(out_dir: Path) -> str | None:
     return "report.md does not name the report.json it was written with"
   if named[0] != hashlib.sha256(data).hexdigest():
     return "report.md was written with another report.json than the one beside it: the two are from different runs, or a run was cut off between them"
+  # and it says what that report.json holds: the text is written from the file, so it can be written again
+  try:
+    expected = text_for(data)
+  except (ValueError, KeyError, TypeError, AttributeError) as e:
+    return f"report.json cannot be read as a report: {type(e).__name__}"
+  if text != expected:
+    return "report.md is not the text this report.json is written out as: it was changed after the run, or written by another version of the gate"
   return None
 
 
-def write(report, out_dir: Path, secrets=()) -> tuple[Path, Path]:
+def text_for(data: bytes) -> str:
+  """report.md for the bytes of a report.json: the text of what those bytes hold, and their digest."""
+  return markdown(json.loads(data)) + f"\n`report.json` of this run: sha256 `{hashlib.sha256(data).hexdigest()}`\n"
+
+
+def write(report, out_dir: Path, secrets=(), unknown=False) -> tuple[Path, Path]:
   """Both files of one run, each put in place whole, one after the other under a lock. Two runs that write
   to the same directory therefore do not interleave, and a reader that takes the lock sees a pair of one run.
 
   The two replacements are still two steps. A run that is killed between them leaves the new report.json
   beside the old report.md. Nothing can prevent that; it can be seen: report.md names the digest of the
-  report.json it was written with, and pair_problem() checks it."""
+  report.json it was written with, and pair_problem() checks it. report.md is written from the bytes of
+  report.json and from nothing else, so pair_problem() can also check that it still says what they hold."""
   out_dir.mkdir(parents=True, exist_ok=True)
   json_path, md_path = out_dir / "report.json", out_dir / "report.md"
-  report = clean(report, secrets)
-  data = json.dumps(report, indent=1, sort_keys=True, allow_nan=False).encode()
-  text = markdown(report) + f"\n`report.json` of this run: sha256 `{hashlib.sha256(data).hexdigest()}`\n"
+  data = json.dumps(clean(report, secrets, unknown), indent=1, sort_keys=True, allow_nan=False).encode()
+  text = text_for(data)
   own = secrets_lib.token_hex(8)
   staged = [(out_dir / f".{path.name}.{own}.tmp", path, content) for path, content in ((json_path, data), (md_path, text.encode()))]
   try:
