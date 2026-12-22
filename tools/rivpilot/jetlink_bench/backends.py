@@ -382,6 +382,9 @@ def local_spec(onnx_path: str | Path, jetlink_dir: str | Path | None, sha256: st
     spec = module.ModelSpec(sha256=sha256, nbytes=nbytes, frame_skip=module.DEFAULT_FRAME_SKIP, input_shapes=dict(meta.inputs),
                             output_shapes=dict(meta.outputs), output_slices=slices, checkpoint=meta.props.get('model_checkpoint'))
     spec = dataclasses.replace(spec, extra_inputs=spec.extra_input_names)
+    if spec.checkpoint == STAND_IN_CHECKPOINT:
+      # the name is this tool's stand-in's and no real model's: a record that carried it would be read as the stand-in's
+      raise BackendError(f"its checkpoint is {STAND_IN_CHECKPOINT!r}, the name reserved for this tool's stand-in: no model file is run or asked for under it")
     layout_held(layout_from_spec(spec, name or Path(onnx_path).stem))   # its frames, inputs and outputs can all be laid out, or it is refused here
     return spec
   except BackendError as e:
@@ -393,8 +396,10 @@ def local_spec(onnx_path: str | Path, jetlink_dir: str | Path | None, sha256: st
 
 def _held_to_pin(name: str | None, checkpoint: Any, output_nelem: int | None, kind: str | None, nbytes: Any = None) -> None:
   """Refuse a model run under a pinned model's name that is not, by its checkpoint, its output's width, its kind of
-  graph or its file's size, that model. Nothing is held to a name that is not pinned."""
-  problems = pins.identity_problems(name or '', {'checkpoint': checkpoint, 'output_nelem': output_nelem, 'layout': kind, 'nbytes': nbytes})
+  graph or its file's size, that model. A fact the pin has and the file or the server does not state is refused as
+  one stated otherwise is: the saved record would be refused for it, and nothing is run to make such a record.
+  Nothing is held to a name that is not pinned."""
+  problems = pins.identity_problems(name or '', {'checkpoint': checkpoint, 'output_nelem': output_nelem, 'layout': kind, 'nbytes': nbytes}, complete=True)
   if problems:
     raise BackendError('; '.join(problems))
 

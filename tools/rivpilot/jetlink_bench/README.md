@@ -121,6 +121,12 @@ tinygrad or the `onnx` package on the host that runs the bench, on every backend
 which this uses, reads the file with one or the other, and numpy alone does not do it. A link run of a model the
 server already holds, asked for by `--sha256` with no file, reads no file and needs neither.
 
+What identifies a model is held where it is first known. A model file whose checkpoint is `synthetic`, the name
+reserved for this tool's stand-in, is refused when it is read: on the link that is before any server is reached, so
+nothing is asked for or sent. Under a pinned name, the file's or the server's checkpoint, output width, kind of graph
+and size must each be stated and be the pin's: a server asked for a pinned model by hash alone that leaves one
+unstated is refused as one that states it otherwise is, before the state check or any frame.
+
 On the link, the server's own account of the model is held to the same before any frame is sent, the state check's
 included, whether a file was given or the model was asked for by hash alone, pinned or not: its layout must be
 readable as what it names (slices of the widths this tool reads, none over another or over the hidden range), and

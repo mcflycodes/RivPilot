@@ -1363,7 +1363,7 @@ class TestAPinnedNameIsHeldToThePinnedModel(Case):
 
   def test_the_reference_is_held_to_it_as_the_link_is(self):
     entry = self.MODELS['cheddar']
-    backends._held_to_pin('cheddar', entry['checkpoint'], entry['output_nelem'], entry['layout'])
+    backends._held_to_pin('cheddar', entry['checkpoint'], entry['output_nelem'], entry['layout'], entry['files']['onnx']['nbytes'])
     backends._held_to_pin('unpinned', 'anything', 7, 'queued')
     backends._held_to_pin(None, 'anything', 7, 'queued')
     for checkpoint, width, kind, said in ((self.MODELS['lebowski']['checkpoint'], entry['output_nelem'], entry['layout'], 'pinned with checkpoint'),
