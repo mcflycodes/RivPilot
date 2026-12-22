@@ -482,8 +482,10 @@ def copy_redacted(source, log_path: Path, recordings: Recordings, key: tuple | N
           continue
         log.write(redact(line, recordings.secrets()) if known else redact_unknown(line, recordings.secrets()))
         log.flush()
+      if said is not None:
+        said["end"] = True  # every line the worker wrote was read: the pipe ended, and nothing stopped this before it did
     except (OSError, ValueError):
-      pass  # the pipe went away with the worker
+      pass  # the pipe went away with the worker, or a line could not be written: what was said is not all of it
 
 
 def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: float, recordings: Recordings, own_recording: bool = False,
@@ -645,7 +647,7 @@ def work_in(own: Path, build: dict, job: dict, timeout_s: float, recordings: Rec
     # Whose car the recording is counts for the run only from a worker that ended well in a sandbox whose
     # receipt was verified, and whose every line has been read: not from a line that came before the worker
     # failed, was killed, or turned out to have run with no sandbox confirmed.
-    heard = heard if failure is None and drained and read_as_known(heard, job["segments"], recordings) else {}
+    heard = heard if failure is None and drained and heard.get("end") is True and read_as_known(heard, job["segments"], recordings) else {}
     if heard.get("told"):
       recordings.told(car)
     elif heard.get("none"):

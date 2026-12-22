@@ -57,7 +57,8 @@ and no privilege is needed beyond user namespaces):
   tree, the gate's worker files, the interpreter, a recording. The one place there it may write is its own
   directory under the work directory. The directory above a path is not put back, and `/tmp` itself never is.
 - Nothing of the host's `/dev/shm` is ever put back. A tree, a recording or a work directory that lies there
-  is refused, and the scenario is NOT RUN: `a replay is given nothing of the host's shared memory`. A result
+  is refused, and the scenario is NOT RUN: `a replay is given nothing of the host's shared memory`. So is one
+  that is only reached through it: a link kept there says where the path goes, wherever that is. A result
   kept from an earlier run is not taken for such a replay either: one list names every place a replay is
   given (its output, the worker, the build's interpreter and the installation it resolves to, the
   recordings, the tree, the wrapper), and it is looked at before a replay is started and before anything
@@ -239,8 +240,9 @@ The scenario pack is not part of this repository. A manifest is a JSON file next
 
 `takeover_t` and `rest_t` say where to look, never what happened. A manifest with either outside its window, or
 with the takeover after the rest, is refused. A `rest_t` at which the recorded truck is still moving (0.3 m/s
-or more), a `takeover_t` after the truck came to rest, or a `takeover_t` at which the driver is not braking in
-the recording, makes the scenario `INVALID`: such a moment would end
+or more), a `takeover_t` after the truck came to rest, a `takeover_t` at which the driver is not braking in
+the recording, or one that names a press of the brake of a second or less after which the system resumed for
+half a second or more (a tap, which a takeover read from the recording is never taken from either), makes the scenario `INVALID`: such a moment would end
 the approach where it does not end and leave out what happened after it, the gap to a vehicle ahead included. In that case the driver's
 braking is still read from the recording and reported.
 
@@ -358,7 +360,8 @@ length and checksum, from the first control cycles of the replay and no later mo
     on a complete bus then and held the permission at that very moment, as the recording shows, so the half
     bus is what made it take it back. For any other build that cannot be shown: it might have taken the
     permission back on a complete bus as well;
-  - a port that held a cancel, or a wait one left, at any cycle while it was filling and let go of it before
+  - a port that held a cancel, or a wait one left, at any cycle while it was filling (also one it came with
+    and let go of in its first step) and let go of it before
     its bus was complete is given nothing, whichever build it is. It read a request and acted on it, and
     that the recording's build is the one replayed does not show the same request would have left it with
     the permission. What stands is the port giving the permission itself afterwards;
@@ -423,7 +426,7 @@ Per build, over the window:
 | `assist_off_past_limit_share` | The same with the wheel past the limit. |
 | `angle_channel_share`, `torque_channel_share` | Share of the wanted time each channel is requested. |
 | `angle_cmd_rate_peak`, `angle_cmd_reversals` | Angle request rate, averaged over 0.2 s, and how often it swings from one direction to the other. A rate is taken wherever the angle channel steers through one whole 0.2 s, however short the window. Where it never does there is no rate, which is not a rate of zero: the metric has no value, and a kind with a limit on it is `INVALID`. Reversals take two rates in a row, so 0.2 s and one step more. A rate rests on the frames the build sent, by their own times, and not on a frame held from step to step: every step of an interval has to have a frame no older than 50 ms behind it. A request that is in force at a step only because an older frame is still held there leaves the metric without a value for the whole window. The recording's own angle request is held to its frames the same way wherever one of these two has a limit: both builds are replayed against it, so a recorded request held on an older frame makes the scenario `INVALID`. |
-| `angle_start_step_max` | Largest gap between the first angle request of a stint and the wheel. A stint starts where the channel is on at a step and a frame shows it off one step before; for the first step of the window that is the step before the window, and the same rule holds at every step inside it. A stint that was already going on then is no start. What the step before shows is the last frame at or before it, and it counts only when it is no older than 50 ms, sound (length and checksum), in a message its sender marked valid, and has an enable value the profile defines. Where the channel is on at the first step and the step before shows no such frame, whether it starts there is not known, for the replay or for the recording: the scenario is INVALID for that build in every mode, whatever is declared. Inside the window that is a step that holds a new frame with the request in force after frames stopped for more than 50 ms or said nothing (a step that holds no new frame starts nothing). Later starts in the window are still measured; with none, the metric has no value, which is not a start step of zero. Every start is held against the wheel as the recording measured it at that step: its last car state sample at or before the step (never a later one), no older than 50 ms, a number, with the message and CAN valid. A start with no such measurement is not held against a wheel of zero: the scenario is INVALID in every mode. |
+| `angle_start_step_max` | Largest gap between the first angle request of a stint and the wheel. A stint starts where the channel is on at a step and a frame shows it off one step before; for the first step of the window that is the step before the window, and the same rule holds at every step inside it. A stint that was already going on then is no start. What the step before shows is the last frame at or before it, and it counts only when it is no older than 50 ms, sound (length and checksum), in a message its sender marked valid, and has an enable value the profile defines. Each start is held against the wheel the recording measured when the starting frame was sent: its last car state at or before that moment, not the one the following step holds, which may be later than the frame. Where the channel is on at the first step and the step before shows no such frame, whether it starts there is not known, for the replay or for the recording: the scenario is INVALID for that build in every mode, whatever is declared. Inside the window that is a step that holds a new frame with the request in force after frames stopped for more than 50 ms or said nothing (a step that holds no new frame starts nothing). Later starts in the window are still measured; with none, the metric has no value, which is not a start step of zero. Every start is held against the wheel as the recording measured it at that step: its last car state sample at or before the step (never a later one), no older than 50 ms, a number, with the message and CAN valid. A start with no such measurement is not held against a wheel of zero: the scenario is INVALID in every mode. |
 | `torque_cmd_peak` | Largest torque request. |
 
 A channel a build never uses in the window has no request to measure, so its metrics have no value. No value
@@ -433,9 +436,9 @@ is not zero: it is never taken as meeting a limit.
 |---|---|
 | `lat_active_lost_longest_s` | Longest time the recording was steering, the vehicle moving, and the build was not. |
 | `curvature_abs_peak` | Largest desired curvature. |
-| `accel_request_min`, `plan_accel_min` | Strongest braking the controller asked for and the planner planned, up to the driver's takeover. |
-| `wire_accel_min` | Strongest braking delivered on the wire. |
-| `accel_request_departure_min`, `wire_accel_departure_min` | The same after the recorded rest or takeover: the strongest braking asked for and delivered at any step there that has the request in force. No value when the window has nothing after it. Limits only, with no tolerance between builds: what differs after the stop is compared by the departure differences. |
+| `accel_request_min`, `plan_accel_min` | Strongest braking the controller asked for and the planner planned, up to the driver's takeover. The controller's is the lowest of every request it made with the request in force, the ones between two steps of the comparison included: a limit on braking holds each of them. |
+| `wire_accel_min` | Strongest braking delivered on the wire: the lowest of every frame sent with the request in force, between two steps as well. |
+| `accel_request_departure_min`, `wire_accel_departure_min` | The same after the recorded rest or takeover: the strongest braking asked for and delivered there with the request in force, at any step, between two steps, and after the window's last step up to its end. No value when the window has nothing after it. Limits only, with no tolerance between builds: what differs after the stop is compared by the departure differences. |
 | `long_active_lost_longest_s` | Longest time the recording had an acceleration request in force and the build had none, over the whole window. |
 | `brake_onset_s`, `no_brake_onset` | When the braking that leads to the stop begins. |
 | `brake_missing` | 1 when the recording braked for the stop and the build never did. |

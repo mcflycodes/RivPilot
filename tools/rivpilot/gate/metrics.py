@@ -214,6 +214,18 @@ class Scene:
         # leave the rest of it, clearance included, unjudged
         self.problems.append("takeover_t names a moment at which the driver is not braking in the recording")
         self.takeover = None
+      else:
+        # And it is held to what a takeover read from the recording is held to: the press it names is longer
+        # than BLIP_MAX_S, or the system does not resume after it. A short press the system resumed after is
+        # a blip, and naming it would end the approach there and leave what the system did afterwards,
+        # clearance included, unjudged.
+        start, stop = next((a, b) for a, b in runs(self.brake) if a <= self.takeover < b)
+        last = len(grid) if self.rest is None else self.rest + 1
+        resume = max(int(round(RESUME_S * GRID_HZ)), 1)
+        if (stop - start) * DT <= BLIP_MAX_S and any(b - a >= resume for a, b in runs(self.logged_on[min(stop, last):last])):
+          self.problems.append(f"takeover_t names a press of the brake of {(stop - start) * DT:.2f} s after which the system resumed: "
+                               + "that is not the driver taking over")
+          self.takeover = None
     if self.takeover is None:
       last = len(grid) if self.rest is None else self.rest + 1
       resume = max(int(round(RESUME_S * GRID_HZ)), 1)
@@ -410,12 +422,13 @@ def validity(sig: Signals, scenario: Mapping, hidden: Mapping[str, float] | None
         if later:
           out.append(f"{prefix}/wire/{name} is in force at {later} steps inside the window where the step before shows nothing to tell a start "
                      + f"from a request that goes on {nothing}")
-  # Every start of the replay's angle request is held against the wheel as the recording measured it at that
-  # step. A start the recording has no fresh, valid measurement for (its first carState comes later, the last
-  # one is old, or it is marked not valid) would be held against a wheel of zero.
+  # Every start of the replay's angle request is held against the wheel as the recording measured it when the
+  # starting frame was sent. A start the recording has no fresh, valid measurement for at that moment (its
+  # first carState comes later, even within the same step, the last one is old, or it is marked not valid)
+  # would be held against a wheel of zero, or against where the wheel went afterwards.
   if "angle" in names and frames("out", "angle"):
     starts, _ = angle_starts(sig, scene.grid, "out")  # (the starts that are known to be starts)
-    unmeasured = int(np.count_nonzero(~wheel_measured(sig, scene.grid[starts]))) if len(starts) else 0
+    unmeasured = int(np.count_nonzero(~wheel_measured(sig, start_frames(sig, scene.grid, "out", starts)[0]))) if len(starts) else 0
     if unmeasured:
       out.append(f"out/wire/angle starts {unmeasured} times at a step the recording has no fresh, valid wheel angle for: "
                  + "a start is not held against a wheel that was not measured")
@@ -620,12 +633,14 @@ def steering_metrics(sig: Signals, scene: Scene, limit_deg: float) -> dict[str, 
   # is measured like any other, one that was going on is no start, and one of which nothing earlier is known
   # has no value, which is not a start step of zero.
   starts, unknown = angle_starts(sig, grid, "out")
-  # Each start is held against the wheel as measured at that step, and against nothing else: a start with no
-  # measurement of the wheel is not one that began at a wheel of zero (and the scenario is not judged: validity).
-  measured = starts[wheel_measured(sig, grid[starts])] if len(starts) else starts
-  if len(measured):
+  # Each start is held against the wheel as measured when its frame was sent, and against nothing else: not
+  # against the wheel at the step that follows, which may be a later sample, and a start with no measurement
+  # of the wheel is not one that began at a wheel of zero (and the scenario is not judged: validity).
+  sent, commands = start_frames(sig, grid, "out", starts)
+  steps = np.abs(commands - wheel_at(sig, sent))
+  if np.isfinite(steps).any():
     # the later starts of a window are measured whatever is known of its first step
-    out["angle_start_step_max"] = float(np.nanmax(np.abs(cmd[measured] - sig.on(grid[measured], "log", "carState", "steeringAngleDeg"))))
+    out["angle_start_step_max"] = float(np.nanmax(steps))
   elif len(starts) or len(unknown):
     out["angle_start_step_max"] = NAN
   return out
@@ -649,19 +664,43 @@ def angle_starts(sig: Signals, grid: np.ndarray, prefix: str) -> tuple[np.ndarra
   return np.flatnonzero(angle_on & (before == 0.0)), np.flatnonzero(angle_on & np.isnan(before) & newer)
 
 
-def wheel_measured(sig: Signals, times: np.ndarray) -> np.ndarray:
-  """Whether the recording has a measurement of the wheel angle for each of these moments: its last carState
-  sample at or before the moment (never a later one: what the wheel did afterwards is no measurement of
-  where it was), no older than RATE_FRAME_MAX_AGE_S, a number, in a message marked valid with CAN valid."""
+def start_frames(sig: Signals, grid: np.ndarray, prefix: str, starts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+  """(when the frame that starts each of these stints was sent, the command it holds): the first frame with the
+  request in force after the step before the start. A step is where a start is found; the frame was sent
+  before it, and it is the frame's own moment the car was at."""
+  t, enable = sig.raw(prefix, "wire/angle", "enable")
+  _, cmd = sig.raw(prefix, "wire/angle", "cmd")
+  times, commands = np.full(len(starts), NAN), np.full(len(starts), NAN)
+  if len(t) == 0 or len(enable) != len(t) or len(cmd) != len(t):
+    return times, commands
+  for k, step in enumerate(np.asarray(starts, dtype=int).tolist()):
+    sent = np.flatnonzero((t > grid[step] - DT + 1e-9) & (t <= grid[step] + 1e-9) & (enable == 1.0))
+    if len(sent):
+      times[k], commands[k] = t[sent[0]], cmd[sent[0]]
+  return times, commands
+
+
+def wheel_at(sig: Signals, times: np.ndarray) -> np.ndarray:
+  """The wheel angle the recording measured for each of these moments, NaN where it has none: its last
+  carState sample at or before the moment (never a later one: what the wheel did afterwards is no measurement
+  of where it was), no older than RATE_FRAME_MAX_AGE_S, a number, in a message marked valid with CAN valid."""
   t, wheel = sig.raw("log", "carState", "steeringAngleDeg")
   columns = [sig.raw("log", "carState", column)[1] for column in ("canValid", "msgValid")]
+  out = np.full(len(times), NAN)
   if len(t) == 0 or any(len(column) != len(t) for column in (wheel, *columns)):
-    return np.zeros(len(times), dtype=bool)
-  held = np.searchsorted(t, times, side="right") - 1
-  there = held >= 0
+    return out
+  known = np.isfinite(times)
+  moments = np.where(known, times, 0.0)
+  held = np.searchsorted(t, moments, side="right") - 1
   at = np.clip(held, 0, len(t) - 1)
-  fresh = there & (times - t[at] <= RATE_FRAME_MAX_AGE_S + 1e-9)
-  return fresh & np.isfinite(wheel[at]) & (columns[0][at] > 0.5) & (columns[1][at] > 0.5)
+  ok = known & (held >= 0) & (moments - t[at] <= RATE_FRAME_MAX_AGE_S + 1e-9) & np.isfinite(wheel[at]) & (columns[0][at] > 0.5) & (columns[1][at] > 0.5)
+  out[ok] = wheel[at][ok]
+  return out
+
+
+def wheel_measured(sig: Signals, times: np.ndarray) -> np.ndarray:
+  """Whether the recording has a measurement of the wheel angle for each of these moments (wheel_at)."""
+  return np.isfinite(wheel_at(sig, times))
 
 
 def recorded_request_held(sig: Signals, scenario: Mapping) -> bool:
@@ -730,17 +769,34 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float) -> dict[str, floa
   request, on = delivered(sig, grid, "out")
   end = scene.eval_end
   span = slice(0, end + 1)
-  requested = controller[span][active[span]]
-  out["accel_request_min"] = float(np.nanmin(requested)) if np.isfinite(requested).any() else NAN
-  out["wire_accel_min"] = float(request[span][on[span]].min()) if on[span].any() else NAN
+  # The strongest braking asked for is the lowest request in force, of every one the build made and not only
+  # of those a step holds: a request between two steps is as much a request, and a limit on braking that the
+  # steps alone are held to is not met by them. So the lowest is taken over the steps and over the build's
+  # own samples and frames between the first step and the last of the part, each by its own flag.
+  w0, w1 = (float(x) for x in scene.scenario["window"])
+  boundary = float(grid[end]) if len(grid) else w1
+
+  def lowest(steps, native):
+    values = np.concatenate([steps[np.isfinite(steps)], native[np.isfinite(native)]])
+    return float(values.min()) if len(values) else NAN
+
+  def own(prefix_name, flag, column, after, until):
+    t, value = sig.raw("out", prefix_name, column)
+    _, in_force = sig.raw("out", prefix_name, flag)
+    if len(t) == 0 or len(in_force) != len(t) or len(value) != len(t):
+      return np.zeros(0)
+    return value[(t > after) & (t <= until) & (in_force == 1.0)]
+
+  out["accel_request_min"] = lowest(controller[span][active[span]], own("carControl", "longActive", "accel", w0, boundary))
+  out["wire_accel_min"] = lowest(request[span][on[span]], own("wire/accel", "enable", "cmd", w0, boundary))
   out["plan_accel_min"] = float(np.nanmin(plan[span])) if np.isfinite(plan[span]).any() else NAN
   # The same after the recorded rest or takeover, over every step there at which the request is in force:
   # the strongest braking of the rest of the window. A limit on braking that holds for the whole window
   # (nothing to brake for) is not met by the approach alone, and a short hard request there is in no p95.
   later = slice(end + 1, len(grid))
-  requested_later = controller[later][active[later]]
-  out["accel_request_departure_min"] = float(np.nanmin(requested_later)) if np.isfinite(requested_later).any() else NAN
-  out["wire_accel_departure_min"] = float(request[later][on[later]].min()) if on[later].any() else NAN
+  # (and to the window's end: what follows its last step is part of it)
+  out["accel_request_departure_min"] = lowest(controller[later][active[later]], own("carControl", "longActive", "accel", boundary, w1))
+  out["wire_accel_departure_min"] = lowest(request[later][on[later]], own("wire/accel", "enable", "cmd", boundary, w1))
 
   # room left and closing speed in the recording: to the vehicle ahead where the radar has one, else to the
   # point where the recorded truck came to rest

@@ -1468,6 +1468,52 @@ class TestOverridesOfTheScene(unittest.TestCase):
           self.assertEqual(check(result, "lead_clearance_min_m")["status"], "fail")
 
 
+  def test_a_named_takeover_has_to_be_one(self):
+    """A tap on the brake after which the system resumed is not the driver taking over. Named as the takeover
+    it would end the approach there, and the gap the truck then stops inside would go unjudged."""
+    def tapped(seconds, resumes=True, gap=2.99):
+      t, arrays = lead_stop(decel=2.0, speed=15.0, gap=gap)
+      press = (t >= 6.0) & (t < 6.0 + seconds - 1e-9)
+      arrays["log/carState/brakePressed"] = press.astype(float)
+      off = press if resumes else (t >= 6.0)
+      for prefix in ("log", "out"):
+        arrays[f"{prefix}/carControl/longActive"] = (~off).astype(float)
+        arrays[f"{prefix}/wire/accel/enable"] = (~off).astype(float)
+      return t, arrays
+    blip = "takeover_t names a press of the brake of 0.30 s after which the system resumed: that is not the driver taking over"
+    t, arrays = tapped(0.3)
+    plain, named = scenario("stopped_lead", t, recorded_commit="a" * 40), scenario("stopped_lead", t, recorded_commit="a" * 40, takeover_t=6.0)
+    found = evaluate(plain, arrays, arrays)
+    self.assertIn("lead_clearance_min_m", found["out_of_bounds"])
+    self.assertEqual(metrics.Scene(Signals(arrays), named).problems, [blip])
+    self.assertIsNone(metrics.Scene(Signals(arrays), named).takeover)
+    for (release, strict, declared), verdict in in_every_mode(named, arrays, arrays).items():
+      with self.subTest(release=release, strict=strict, declared=declared):
+        self.assertEqual(verdict, "INVALID")
+    result = evaluate(named, arrays, arrays)
+    self.assertIn("baseline: " + blip, result["invalid"])
+    # the gap is measured to the end of the approach, as without the named moment, and it is still missed
+    self.assertEqual(metric(result, "lead_clearance_min_m"), metric(found, "lead_clearance_min_m"))
+    self.assertEqual(check(result, "lead_clearance_min_m")["status"], "fail")
+    # anywhere in the tap, and with room to spare as well: the moment is wrong whatever it hides
+    self.assertEqual(metrics.Scene(Signals(arrays), {**named, "takeover_t": 6.29}).problems, [blip])
+    t, roomy = tapped(0.3, gap=6.0)
+    self.assertEqual(set(in_every_mode(scenario("stopped_lead", t, recorded_commit="a" * 40, takeover_t=6.0), roomy, roomy).values()), {"INVALID"})
+    self.assertEqual(set(in_every_mode(scenario("stopped_lead", t, recorded_commit="a" * 40), roomy, roomy).values()), {"PASS"})
+    # Takeovers that are: a press longer than a blip, whatever follows; one as long as a blip at most after which
+    # the system does not come back; and the press that lasts to the stop. Each ends the approach where it is named.
+    for name, (seconds, resumes) in {"a long press, and the system resumes": (1.2, True), "a tap, and the system stays off": (0.3, False),
+                                    "a second, and the system stays off": (1.0, False), "the driver brakes to the stop": (7.5, False)}.items():
+      with self.subTest(case=name):
+        t, taken = tapped(seconds, resumes)
+        scene = metrics.Scene(Signals(taken), scenario("stopped_lead", t, takeover_t=6.0))
+        self.assertEqual((scene.problems, scene.takeover), ([], 600))
+        self.assertEqual(scene.takeover, metrics.Scene(Signals(taken), scenario("stopped_lead", t)).takeover)  # as read from the recording
+    # exactly as long as a blip may be, with the system back: still a blip
+    t, edge = tapped(1.0)
+    self.assertEqual(len(metrics.Scene(Signals(edge), scenario("stopped_lead", t, takeover_t=6.0)).problems), 1)
+
+
 class TestLeadingEdge(unittest.TestCase):
   """The first frames of a window hold the last sample from before it. One from long before is no state of
   the window."""
@@ -7424,6 +7470,32 @@ class TestAStintThatStartsOnTheFirstStep(unittest.TestCase):
             self.assertEqual(set(in_every_mode(sc, base, cand).values()), {"INVALID"})
             # a build that goes on steering there starts nothing, and is held to no wheel
             self.assertEqual([w for w in evaluate(sc, base, base)["invalid"] if "wheel angle" in w], [])
+    # The wheel is the one measured when the starting frame was sent, not at the step that sees the frame:
+    # a frame sent at 9.004 s is seen by the step at 9.010 s, and a car state from 9.010 s came after it.
+    recorded = self.build(0.0, base=arrays, prefix="log")
+    state = lambda log, at: int(np.searchsorted(log["log/carState/t"], at + 0.001)) - 1  # noqa: E731
+    for name, invalid_at, measured in (("the one before it is not valid, the one after it is", 9.0, False),
+                                       ("the one before it is valid, the one after it is not", 9.01, True), ("both are valid", None, True)):
+      with self.subTest(case=name):
+        log = copy(recorded)
+        log["log/carState/steeringAngleDeg"][state(log, 9.01)] = 12.0  # where the wheel went afterwards
+        if invalid_at is not None:
+          log["log/carState/canValid"][state(log, invalid_at)] = 0.0
+        base, cand = self.build(0.0, base=log), self.build(9.0, base=log)
+        cand["out/wire/angle/enable"][:] = np.where((cand["out/wire/angle/t"] >= 8.0) & (cand["out/wire/angle/t"] < 9.0), 0.0, 1.0)
+        cand["out/wire/angle/t"] = cand["out/wire/angle/t"] + 0.004
+        grid = metrics.make_grid(5.0, 15.0)
+        starts, unknown = metrics.angle_starts(Signals(cand), grid, "out")
+        self.assertEqual((np.round(grid[starts], 3).tolist(), len(unknown)), ([9.01], 0))
+        sent, commands = metrics.start_frames(Signals(cand), grid, "out", starts)
+        self.assertEqual((np.round(sent, 3).tolist(), commands.tolist()), ([9.004], [17.0]))
+        why = [w for w in evaluate(sc, base, cand)["invalid"] if "wheel angle" in w]
+        if measured:
+          self.assertEqual((self.start_step(cand), why), (10.0, []))  # against 7 degrees, not the 12 of the later sample
+        else:
+          self.assertTrue(math.isnan(self.start_step(cand)))
+          self.assertEqual(why, [self.NO_WHEEL.format(1)])
+          self.assertEqual(set(in_every_mode(sc, base, cand).values()), {"INVALID"})
     # two starts, one of them measured: that one counts, and the scenario is not judged for the other
     recorded = self.build(0.0, base=arrays, prefix="log")
     self.wheel_cases(9.0)["CAN not valid in that sample"][0](recorded)
@@ -7553,7 +7625,18 @@ class TestTheCarIsToldOfTheBytesRead(TestKeptResultsAndTheSandbox):
     said: dict = {}
     lines = [worker.READ_LINE + json.dumps({"segments_sha256": [known], "whole": True}), worker.SECRETS_LINE + json.dumps(["XXXXXXXXXXX000001"]), "a line"]
     run.copy_redacted(io.BytesIO(("\n".join(lines) + "\n").encode()), log, recordings, tuple(segments), said)
-    self.assertEqual((said, log.read_text()), ({"read": [known], "whole": True, "told": True}, "a line\n"))
+    self.assertEqual((said, log.read_text()), ({"read": [known], "whole": True, "told": True, "end": True}, "a line\n"))
+    # A copier that stops before the worker's output ends has not heard all of it: what it noted until then is
+    # not said to be all, and the runner takes nothing of the car from it (work_in asks for the end).
+    class Breaks(io.BytesIO):
+      def readline(self, *args):
+        line = super().readline(*args)
+        if line.startswith(b"a line"):
+          raise OSError("the pipe broke")
+        return line
+    said = {}
+    run.copy_redacted(Breaks(("\n".join(lines) + "\nmore\n").encode()), log, recordings, tuple(segments), said)
+    self.assertEqual(said, {"read": [known], "whole": True, "told": True})
     for line in ("not json", "[]", '"text"', json.dumps({"whole": True}), json.dumps({"segments_sha256": [known]})):
       said = {}
       run.copy_redacted(io.BytesIO((worker.READ_LINE + line + "\n").encode()), log, recordings, tuple(segments), said)
@@ -7772,7 +7855,7 @@ class TestARecordingOfTwoCarsInARun(TestKeptResultsAndTheSandbox):
     said: dict = {}
     lines = [worker.KEEP_OUT_LINE + json.dumps([self.ONE, self.OTHER]), f"card saw x{self.ONE}y and {self.OTHER} and Route0123456789abcdefXYZ"]
     run.copy_redacted(io.BytesIO(("\n".join(lines) + "\n").encode()), log, recordings, ("segment",), said)
-    self.assertEqual((said, recordings.knows(("segment",))), ({}, False))
+    self.assertEqual((said, recordings.knows(("segment",))), ({"end": True}, False))
     self.assertEqual(log.read_text(), "card saw x[redacted]y and [redacted] and [withheld]\n")
     self.assertEqual(sorted(recordings.secrets()), [self.ONE, self.OTHER])
     for line in ("not json", "{}", '"text"'):
@@ -7788,6 +7871,22 @@ class TestNothingKeptIsTakenFromSharedMemory(TestKeptResultsAndTheSandbox):
     self.assertIsNone(isolation.host_shared_memory([str(self.root), "https://example.invalid/dev/shm/rlog.zst", "/tmp/dev/shm/x", "/dev/shmx/y"]))
     self.assertEqual(isolation.host_shared_memory([str(self.root), "/dev/shm/tree"]), "/dev/shm/tree")
     self.assertEqual(isolation.host_shared_memory(["/dev/shm"]), "/dev/shm")
+    # A way that leads through it and ends outside it: a link kept there says where the path goes. With a
+    # directory of this test standing in for the host's shared memory (nothing is written to the real one).
+    shm, outside = self.root / "stand-in-shm", self.root / "outside"
+    (shm / "kept").mkdir(parents=True)
+    (outside / "tree").mkdir(parents=True)
+    (shm / "kept" / "back").symlink_to(outside)           # a link in shared memory that points out of it
+    (self.root / "via").symlink_to(shm / "kept" / "back")  # and a path that goes through that link
+    through = self.root / "via" / "tree"
+    self.assertEqual(os.path.realpath(through), os.path.realpath(outside / "tree"))  # where it ends up is outside
+    self.assertEqual(isolation.host_shared_memory([str(outside / "tree"), str(through)], root=str(shm)), str(through))
+    self.assertIsNone(isolation.host_shared_memory([str(outside / "tree")], root=str(shm)))
+    (self.root / "plain").symlink_to(outside)              # links that never touch it are no part of this
+    (outside / "up").symlink_to("../outside/tree")
+    self.assertIsNone(isolation.host_shared_memory([str(self.root / "plain" / "up")], root=str(shm)))
+    (outside / "round").symlink_to("round")                # a link to itself goes nowhere: taken as leading through
+    self.assertEqual(isolation.host_shared_memory([str(outside / "round" / "x")], root=str(shm)), str(outside / "round" / "x"))
     link = self.root / "link"
     link.symlink_to("/dev/shm")  # a name that leads there, wherever it stands: nothing is written through it
     self.assertEqual(isolation.host_shared_memory([str(link / "tree")]), str(link / "tree"))
@@ -7842,6 +7941,19 @@ class TestNothingKeptIsTakenFromSharedMemory(TestKeptResultsAndTheSandbox):
       command, why = isolation.Sandbox().command([build["python"], "worker.py"], own, build["tree"], reads)
       if why is None or not why.startswith(isolation.UNSUPPORTED):  # (a host with no bwrap says that first)
         self.assertEqual((command, why), (None, f"a replay is given nothing of the host's shared memory, and {build['python']} is there: it is not run"))
+
+  def test_nothing_of_the_car_is_taken_from_a_copier_that_stopped_early(self):
+    real = run.copy_redacted
+
+    def early(source, log_path, recordings, key=None, said=None):
+      real(source, log_path, recordings, key, said)
+      if said is not None:
+        said.pop("end", None)  # it stopped before the worker's output ended
+    self.assertEqual(self.reused()[1:3], (0, 2))
+    with mock.patch.object(run, "copy_redacted", early):
+      # the worker that was asked whose car it is was not heard to its end: nothing kept is taken on its word
+      self.assertEqual(self.reused()[1], 0)
+    self.assertEqual(self.reused()[1], 2)
 
   def test_a_fresh_result_from_a_worker_that_read_part_of_its_recording_is_not_taken(self):
     for extra in ((), ("--strict",), ("--release",), ("--declare", "*:*")):
@@ -7922,6 +8034,14 @@ class TestAPortThatRefusesThePermission(WarmStartCase):
             else:
               # on the complete bus it is decided before the port's step: the port had not given it by then
               self.assertEqual((said, unsettled), ([(False, self.CANCELLED)], [True]))
+      # a cancel the port came with and let go of in its very first step: seen before that step, and the same
+      for name in ("cancel", "require_down", "wait_neutral"):
+        with self.subTest(same_build=same_build, came_with=name):
+          self.decisions.clear()
+          port = self.port(base=self.Port, same_build=same_build)
+          setattr(port.grant, name, True)
+          cycles = [("release", False), ("keep", False), ("keep", True), ("keep", True)]
+          self.assertEqual((self.run_cycles(port, cycles), self.said("lateral_permission"), self.unsettled()), ([False] * 4, [(False, self.CANCELLED)], [True]))
     # negative controls: the permission lost to messages that were missing is still the half bus's doing for the
     # build that made the recording, and a port that only fills is given it
     lost = [("lost", False), ("keep", False), ("keep", True)]
@@ -7958,7 +8078,9 @@ class TestUnseenAccelerationIsHeldToItsPart(unittest.TestCase):
 
   def setUp(self):
     self.t, self.arrays = stop()
-    self.sc = scenario("red_light", self.t)
+    self.sc = scenario("red_light", self.t, recorded_commit="a" * 40)
+    # judged in every mode as it stands: what a test below finds INVALID is so for what the test changes, and for nothing else
+    self.assertEqual(set(in_every_mode(self.sc, self.arrays, self.arrays).values()), {"PASS"})
     scene = metrics.Scene(Signals(self.arrays), self.sc)
     self.assertTrue(100 < scene.eval_end < len(scene.grid) - 100)  # a stop with time before it and time after it
     self.grid, self.end = scene.grid, scene.eval_end
@@ -8136,6 +8258,56 @@ class TestBrakingAfterTheStopWhereNothingIsToBrakeFor(unittest.TestCase):
           self.assertEqual(set(in_every_mode(self.sc, self.arrays, cand).values()), {"FAIL"})
     # one step of it is enough
     self.assertEqual(set(in_every_mode(self.sc, self.arrays, self.pulse(18.0, -2.5, seconds=0.01)).values()), {"FAIL"})
+
+  def between(self, at, controller=None, wire=None, in_force=1.0):
+    """One sample more of what the build asks for, between two steps: the controller's, the frame's, or both."""
+    cand = copy(self.arrays)
+    for name, column, flag, value in (("carControl", "accel", "longActive", controller), ("wire/accel", "cmd", "enable", wire)):
+      if value is None:
+        continue
+      i = int(np.searchsorted(cand[f"out/{name}/t"], at))
+      for key in [k for k in cand if k.startswith(f"out/{name}/")]:
+        new = {"t": at, column: value, flag: in_force}.get(key.rsplit("/", 1)[1], cand[key][i - 1])
+        cand[key] = np.insert(cand[key], i, new)
+    return cand
+
+  def test_a_request_between_two_steps_is_held_to_the_limits(self):
+    """A limit on braking holds every request in force, also one no step of the comparison holds: before the
+    recorded rest, after it, and after the window's last step."""
+    last = float(self.t[-1])
+    tail = {**self.sc, "window": [0.0, round(last + 0.006, 6)]}
+    before, after = ("accel_request_min", "wire_accel_min"), self.LIMITS
+    unseen = "has 1 commands between two steps of the comparison that no step sees"
+    places = (("before the stop", 7.001, self.sc, before), ("after it", 11.801, self.sc, after), ("after the last step", last + 0.004, tail, after))
+    for where, at, sc, names in places:
+      scene = metrics.Scene(Signals(self.arrays), sc)
+      self.assertEqual(at > float(scene.grid[scene.eval_end]), names is after)
+      self.assertEqual(set(in_every_mode(sc, self.arrays, self.arrays).values()), {"PASS"})
+      for what, sample, failed in (("the controller", {"controller": -2.5}, names[:1]), ("the wire", {"wire": -1.05}, names[1:]),
+                                   ("both", {"controller": -2.5, "wire": -1.05}, names)):
+        with self.subTest(where=where, what=what):
+          cand = self.between(at, **sample)
+          # no step holds it: the request and the frame at the steps around it are what they were
+          grid = scene.grid
+          for series_name, column in (("carControl", "accel"), ("wire/accel", "cmd")):
+            held = [Signals(arrays).on(grid, "out", series_name, column).tolist() for arrays in (cand, self.arrays)]
+            self.assertEqual(held[0], held[1])
+          result = evaluate(sc, self.arrays, cand)
+          self.assertEqual([name for name in (*before, *after) if check(result, name)["status"] == "fail"], list(failed))
+          for name in failed:
+            asked = sample["controller" if "request" in name else "wire"]
+            self.assertEqual((check(result, name)["candidate"], check(result, name)["baseline_status"]), (asked, "pass"))
+          if where != "after the last step":
+            # 0.25 off its neighbours at -0.8: inside the 0.3 a command no step sees may differ by, so nothing else finds it
+            self.assertFalse([w for w in result["invalid"] if unseen in w])
+            self.assertEqual(set(in_every_mode(sc, self.arrays, cand).values()), {"FAIL"})
+          else:
+            self.assertNotIn("PASS", set(in_every_mode(sc, self.arrays, cand).values()))
+      # inside the limit, and a value in a request that is not in force: neither is held against it
+      for sample in ({"controller": -0.95, "wire": -0.95}, {"controller": -2.5, "wire": -2.5, "in_force": 0.0}):
+        with self.subTest(where=where, control=sample):
+          result = evaluate(sc, self.arrays, self.between(at, **sample))
+          self.assertEqual([check(result, name)["status"] for name in (*before, *after)], ["pass"] * 4)
 
   def test_what_the_limit_does_not_hold(self):
     # braking inside the limit

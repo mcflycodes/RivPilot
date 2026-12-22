@@ -64,13 +64,39 @@ def under(path: str, where: str) -> bool:
   return path == where or path.startswith(where + "/")
 
 
-def host_shared_memory(paths: Iterable[str | os.PathLike]) -> str | None:
-  """The first of these places that is in the host's shared memory, or None. A replay is given nothing of it
-  (Sandbox.command), so nothing kept is taken for a replay that would need it either."""
+def passes_through(path: str | os.PathLike, root: str) -> bool:
+  """Whether the way to this path leads through root: the path itself, where it ends up, or any link on the
+  way that is kept there or points there. A link kept in root says where the path goes, and root is anyone's
+  to write. More links than a path can have is taken as leading through it."""
+  rest = list(Path(os.path.abspath(path)).parts[1:])
+  at, links = "/", 0
+  while rest:
+    part = rest.pop(0)
+    if part == "..":
+      at = os.path.dirname(at)
+      continue
+    step = os.path.join(at, part)
+    if under(step, root):
+      return True
+    if os.path.islink(step):
+      links += 1
+      if links > 40:
+        return True
+      target = os.readlink(step)
+      rest = [*Path(target).parts[1:], *rest] if os.path.isabs(target) else [*Path(target).parts, *rest]
+      at = "/" if os.path.isabs(target) else at
+    else:
+      at = step
+  return False
+
+
+def host_shared_memory(paths: Iterable[str | os.PathLike], root: str = "/dev/shm") -> str | None:
+  """The first of these places that is in the host's shared memory, or that is reached through it, or None. A
+  replay is given nothing of it (Sandbox.command), so nothing kept is taken for a replay that would need it either."""
   for path in paths:
     if "://" in str(path):
       continue
-    if under(os.path.realpath(path), "/dev/shm"):
+    if under(os.path.realpath(path), root) or passes_through(path, root):
       return str(path)
   return None
 

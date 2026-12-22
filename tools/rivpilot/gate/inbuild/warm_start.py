@@ -186,6 +186,9 @@ def lateral_permission(value):
       return done(False, "this build keeps the permission differently")
     if state["frames"] == 1:
       state["blocked_at_first"] = blocked and not granted
+    if holds_cancel:
+      # also one the port came with and lets go of in this very step: it is seen here, before the step
+      state["cancelled"] = True
     now = last_message_time(can_parsers[bus])
     # past the span the recording was read for, by the time of the port's own messages or by its cycles
     late = (now is not None and now > until) or (not complete and state["frames"] >= within)
