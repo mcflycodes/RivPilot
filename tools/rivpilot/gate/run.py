@@ -513,10 +513,11 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
       # and said whose car it is, and the recording still is the one that was read. Else it is replayed.
       # And the tree is read once more, last of all: the worker that was asked ran in it, and what is kept is
       # this build's only while the tree still is what the gate named the build by. Nothing is taken either
-      # for a replay the sandbox would refuse to run: one whose tree, recording or output is in the host's
-      # shared memory. The worker that was asked may have been the other build's.
+      # for a replay the sandbox would refuse to run: one with anything it is given in the host's
+      # shared memory. The worker that was asked may have been the other build's. The places are the ones
+      # a replay of this build is given, all of them: its interpreter and the installation that resolves to.
       told = (recordings.knows(car) or recordings.has_none(car)) and recordings.still(car)
-      if told and tree_changed(build) is None and isolation.host_shared_memory([build["tree"], out_dir, *job["segments"]]) is None:
+      if told and tree_changed(build) is None and isolation.host_shared_memory(isolation.replay_places([out_dir], reads(build, job), build["tree"])) is None:
         return {**earlier, "reused": True}
   # whatever an earlier run left is gone before this one starts, and is never given this run's key
   with published(out_dir):
@@ -529,6 +530,10 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
   said: dict = {}
   try:
     meta, signals, failure, recorded = replay_in(own, build, job, nonce, timeout_s, recordings, said)
+    # A worker that says it did not read its recording to the end has replayed part of it. The worker refuses
+    # that itself; a result that comes with such a line all the same is not taken here either.
+    if failure is None and "whole" in said and said["whole"] is not True:
+      signals, failure = None, "the worker did not read the recording to its end: a replay of part of a recording is not taken"
     # the worker ran in the tree as it is now: a result is this build's only if the tree still is
     changed = tree_changed(build)
     if changed is not None:
@@ -609,9 +614,7 @@ def work_in(own: Path, build: dict, job: dict, timeout_s: float, recordings: Rec
     job_path.touch(mode=0o600)
     job_path.write_text(json.dumps(job))  # it holds the device params
     # what the replay reads: the worker and what stands beside it, the interpreter, the recordings
-    needed = [WORKER.parent, build["python"], Path(os.path.realpath(build["python"])).parent.parent,
-              *(s for s in job["segments"] if "://" not in s)]
-    command, failure = SANDBOX.command([build["python"], str(WORKER), str(job_path)], own, build["tree"], needed)
+    command, failure = SANDBOX.command([build["python"], str(WORKER), str(job_path)], own, build["tree"], reads(build, job))
     proc = None if command is None else recordings.start(command, cwd=build["tree"], env=env, stdout=subprocess.PIPE,
                                                          stderr=subprocess.STDOUT, start_new_session=True)
     if command is None:
@@ -650,6 +653,12 @@ def work_in(own: Path, build: dict, job: dict, timeout_s: float, recordings: Rec
     if not recordings.knows(car):
       recordings.told(car, False)
   return failure
+
+
+def reads(build: dict, job: dict) -> list:
+  """What a replay of this build reads of the host: the worker and what stands beside it, the build's
+  interpreter and the installation it resolves to, the recordings that are files here."""
+  return [WORKER.parent, build["python"], Path(os.path.realpath(build["python"])).parent.parent, *(s for s in job["segments"] if "://" not in s)]
 
 
 def read_as_known(heard: dict, segments: list, recordings: Recordings) -> bool:

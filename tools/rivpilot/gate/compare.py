@@ -143,7 +143,10 @@ BOUNDS = {
                    "lead_clearance_min_m": {"min": 0.0}, "min_stop_gap_m": 3.0},
   "sharp_turn": {"assist_off_longest_s": {"max": 0.2}},
   "crawl": {"angle_cmd_rate_peak": {"max": 180.0}, "angle_cmd_reversals": {"max": 3.0}},
-  "green_light": {"accel_request_min": {"min": -1.0}, "wire_accel_min": {"min": -1.0}},
+  # No braking beyond the limit anywhere in the window. The first two are measured up to the recorded rest or
+  # takeover; where the window goes on after one, the other two hold every step after it that has a request.
+  "green_light": {"accel_request_min": {"min": -1.0}, "wire_accel_min": {"min": -1.0},
+                  "accel_request_departure_min": {"min": -1.0, "optional": True}, "wire_accel_departure_min": {"min": -1.0, "optional": True}},
   "lane_keep": {},
   "control": {},
 }

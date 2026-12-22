@@ -75,6 +75,12 @@ def host_shared_memory(paths: Iterable[str | os.PathLike]) -> str | None:
   return None
 
 
+def replay_places(written: Iterable[str | os.PathLike], needed: Iterable[str | os.PathLike], cwd: str | os.PathLike) -> list:
+  """Every place of the host a replay is given: what it writes, what it reads, where it runs, and the wrapper
+  that starts it. One list, for the replay that is started and for the kept result that is taken in its place."""
+  return [*written, *needed, cwd, WRAPPER.parent]
+
+
 class Sandbox:
   def __init__(self, bwrap: str | None = None, writable: Iterable[str | os.PathLike] = ()):
     """writable: more of the host's /tmp a worker may write besides its own directory. The gate gives none."""
@@ -111,10 +117,11 @@ class Sandbox:
       binds: list[tuple[str, str]] = []
       written = [os.path.realpath(p) for p in (own, *self._writable)]
       wanted = []
-      for path in [*written, *needed, cwd, WRAPPER.parent]:
+      there = host_shared_memory(replay_places(written, needed, cwd))
+      if there is not None:
+        return None, f"a replay is given nothing of the host's shared memory, and {there} is there: it is not run"
+      for path in replay_places(written, needed, cwd):
         real = os.path.realpath(path)
-        if under(real, "/dev/shm"):
-          return None, f"a replay is given nothing of the host's shared memory, and {path} is there: it is not run"
         if under(real, "/tmp") and real != "/tmp":  # the whole of /tmp is never put back: what is needed of it is named
           wanted.append(real)
       # outer before inner: a directory the replay may write stays writable inside one it may only read

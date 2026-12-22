@@ -399,9 +399,26 @@ def validity(sig: Signals, scenario: Mapping, hidden: Mapping[str, float] | None
       # A request in force at the first step either goes on from before the window or starts there, and the
       # step before the window is what says which. Where that step shows nothing to go by, neither is known:
       # a start that may be there is held against nothing, whatever is declared and whoever is compared.
-      if name == "angle" and first_step_start(sig, scene.grid, prefix, name) is None:
-        out.append(f"{prefix}/wire/{name} is in force at the first step of the window, and the step before shows nothing to tell a start "
-                   + "from a request that goes on (no frame, an old one, one not valid or not sound, or an enable value that is not defined)")
+      if name == "angle":
+        _, unknown = angle_starts(sig, scene.grid, prefix)
+        nothing = "(no frame, an old one, one not valid or not sound, or an enable value that is not defined)"
+        if 0 in unknown:
+          out.append(f"{prefix}/wire/{name} is in force at the first step of the window, and the step before shows nothing to tell a start "
+                     + f"from a request that goes on {nothing}")
+        # The same inside the window: frames that stop, or say nothing, and then show the request in force.
+        later = int(np.count_nonzero(unknown > 0))
+        if later:
+          out.append(f"{prefix}/wire/{name} is in force at {later} steps inside the window where the step before shows nothing to tell a start "
+                     + f"from a request that goes on {nothing}")
+  # Every start of the replay's angle request is held against the wheel as the recording measured it at that
+  # step. A start the recording has no fresh, valid measurement for (its first carState comes later, the last
+  # one is old, or it is marked not valid) would be held against a wheel of zero.
+  if "angle" in names and frames("out", "angle"):
+    starts, _ = angle_starts(sig, scene.grid, "out")  # (the starts that are known to be starts)
+    unmeasured = int(np.count_nonzero(~wheel_measured(sig, scene.grid[starts]))) if len(starts) else 0
+    if unmeasured:
+      out.append(f"out/wire/angle starts {unmeasured} times at a step the recording has no fresh, valid wheel angle for: "
+                 + "a start is not held against a wheel that was not measured")
   return out
 
 
@@ -410,36 +427,52 @@ def hidden_tolerance(hidden: Mapping[str, float], name: str, t: np.ndarray, scen
   acceleration one per frame. Acceleration is compared in two parts, the approach up to the recorded rest or
   takeover and the departure after it, each with a tolerance of its own. A frame is of the part of the step
   that holds it or, unseen, of the steps on either side of it: between the last step of the approach and the
-  first of the departure it is held to the smaller of the two."""
+  first of the departure it is held to the smaller of the two, and so is what follows the last step of the
+  window when the approach ends on it."""
   whole = float(hidden.get(name, 0.0))
   after = hidden.get(f"{name}_departure")
-  if after is None or len(scene.grid) == 0 or scene.eval_end >= len(scene.grid) - 1:
+  # with no recorded rest and no takeover the whole window is approach, its last part of a step included
+  if after is None or len(scene.grid) == 0 or (scene.rest is None and scene.takeover is None):
     return whole
-  last_of_approach, first_of_departure = float(scene.grid[scene.eval_end]), float(scene.grid[scene.eval_end + 1])
+  last_of_approach = float(scene.grid[scene.eval_end])
+  # A window that is not a whole number of steps long goes on after its last step. When the approach ends on
+  # that step, what comes after it is after the rest or takeover and before no step of the departure: it is
+  # held to the smaller of the two, as between any last step of the one and first step of the other.
+  first_of_departure = float(scene.grid[scene.eval_end + 1]) if scene.eval_end + 1 < len(scene.grid) else math.inf
   return np.where(t <= last_of_approach, whole, np.where(t < first_of_departure, min(whole, float(after)), float(after)))
+
+
+def step_before(sig: Signals, grid: np.ndarray, prefix: str, name: str) -> np.ndarray:
+  """What a wire signal's request was one step before each step of the grid: 1.0 in force, 0.0 off, NaN when
+  nothing shows it. For the first step that is one step before the window, for every other the step before it.
+
+  What shows it is the last frame at or before that moment, and it counts only as a frame that says something
+  of that moment: no older than RATE_FRAME_MAX_AGE_S, sound (length and checksum), in a message its sender
+  marked valid, and with an enable value the profile defines. A frame held from long before, a broken one, or
+  one in a message not valid says nothing of whether a request was in force then. One rule for every step: a
+  start at the window's edge and one inside it are told from a request that goes on by the same evidence."""
+  out = np.full(len(grid), NAN)
+  t, enable = sig.raw(prefix, f"wire/{name}", "enable")
+  sound, valid = sig.raw(prefix, f"wire/{name}", "ok")[1], sig.raw(prefix, f"wire/{name}", "msgValid")[1]
+  if len(grid) == 0 or len(t) == 0 or not len(t) == len(enable) == len(sound) == len(valid):
+    return out
+  at = np.concatenate(([float(grid[0]) - DT], grid[:-1]))
+  held = np.searchsorted(t, at, side="right") - 1
+  k = np.clip(held, 0, len(t) - 1)
+  says = (held >= 0) & (at - t[k] <= RATE_FRAME_MAX_AGE_S + 1e-9) & (sound[k] == 1.0) & (valid[k] > 0.5) & np.isin(enable[k], (0.0, 1.0))
+  out[says] = enable[k][says]
+  return out
 
 
 def first_step_start(sig: Signals, grid: np.ndarray, prefix: str, name: str) -> bool | None:
   """Whether a wire signal's request starts on the first step of the window: it is in force there and was not
-  one step before. False when it is not in force there, or was in force the step before as well. None when it
-  is in force there and the step before shows nothing to go by: that is neither a request that goes on nor
-  one that starts.
-
-  What the step before shows is the last frame at or before it, and it counts only as a frame that says
-  something of that moment: no older than RATE_FRAME_MAX_AGE_S, sound (length and checksum), in a message its
-  sender marked valid, and with an enable value the profile defines. A frame held from long before, a broken
-  one, or one in a message not valid says nothing of whether a request was in force one step before."""
+  one step before (step_before). False when it is not in force there, or was in force the step before as
+  well. None when it is in force there and the step before shows nothing to go by: that is neither a request
+  that goes on nor one that starts."""
   if len(grid) == 0 or not wire_on(sig, grid[:1], prefix, name)[0]:
     return False
-  t, enable = sig.raw(prefix, f"wire/{name}", "enable")
-  sound, valid = sig.raw(prefix, f"wire/{name}", "ok")[1], sig.raw(prefix, f"wire/{name}", "msgValid")[1]
-  at = float(grid[0]) - DT
-  held = int(np.searchsorted(t, at, side="right")) - 1
-  if held < 0 or not len(t) == len(enable) == len(sound) == len(valid):
-    return None
-  if at - float(t[held]) > RATE_FRAME_MAX_AGE_S + 1e-9 or sound[held] != 1.0 or not valid[held] > 0.5 or enable[held] not in (0.0, 1.0):
-    return None
-  return bool(enable[held] != 1.0)
+  before = step_before(sig, grid[:1], prefix, name)[0]
+  return None if np.isnan(before) else bool(before == 0.0)
 
 
 # How far a command no step sees may lie outside the commands the steps do see on either side of it before it
@@ -586,16 +619,49 @@ def steering_metrics(sig: Signals, scene: Scene, limit_deg: float) -> dict[str, 
   # window the step before lies outside it, and is looked at all the same: a stint that starts exactly there
   # is measured like any other, one that was going on is no start, and one of which nothing earlier is known
   # has no value, which is not a start step of zero.
-  starts = np.flatnonzero(angle_on[1:] & ~angle_on[:-1]) + 1
-  first = first_step_start(sig, grid, "out", "angle")
-  if first:
-    starts = np.concatenate(([0], starts))
-  if len(starts):
+  starts, unknown = angle_starts(sig, grid, "out")
+  # Each start is held against the wheel as measured at that step, and against nothing else: a start with no
+  # measurement of the wheel is not one that began at a wheel of zero (and the scenario is not judged: validity).
+  measured = starts[wheel_measured(sig, grid[starts])] if len(starts) else starts
+  if len(measured):
     # the later starts of a window are measured whatever is known of its first step
-    out["angle_start_step_max"] = float(np.nanmax(np.abs(cmd[starts] - scene.wheel[starts])))
-  elif first is None:
-    out["angle_start_step_max"] = NAN  # (and the scenario is not judged: validity)
+    out["angle_start_step_max"] = float(np.nanmax(np.abs(cmd[measured] - sig.on(grid[measured], "log", "carState", "steeringAngleDeg"))))
+  elif len(starts) or len(unknown):
+    out["angle_start_step_max"] = NAN
   return out
+
+
+def angle_starts(sig: Signals, grid: np.ndarray, prefix: str) -> tuple[np.ndarray, np.ndarray]:
+  """(the steps at which a stint of the angle request starts, the steps at which it may).
+
+  It starts where the channel is on at a step and a frame shows it off one step before (step_before). Where
+  it is on and nothing shows what it was one step before, it either starts there or goes on, and which is
+  not known: at the first step of the window, and at any later step that holds a frame newer than the step
+  before it did. (A step that holds the same frame as the step before it holds nothing new: no request
+  starts at a step at which nothing was sent.)"""
+  if len(grid) == 0:
+    return np.zeros(0, dtype=int), np.zeros(0, dtype=int)
+  angle_on = wire_on(sig, grid, prefix, "angle")
+  before = step_before(sig, grid, prefix, "angle")
+  t, _ = sig.raw(prefix, "wire/angle", "enable")
+  held = np.searchsorted(t, grid, side="right") - 1
+  newer = np.concatenate(([True], held[1:] > held[:-1]))
+  return np.flatnonzero(angle_on & (before == 0.0)), np.flatnonzero(angle_on & np.isnan(before) & newer)
+
+
+def wheel_measured(sig: Signals, times: np.ndarray) -> np.ndarray:
+  """Whether the recording has a measurement of the wheel angle for each of these moments: its last carState
+  sample at or before the moment (never a later one: what the wheel did afterwards is no measurement of
+  where it was), no older than RATE_FRAME_MAX_AGE_S, a number, in a message marked valid with CAN valid."""
+  t, wheel = sig.raw("log", "carState", "steeringAngleDeg")
+  columns = [sig.raw("log", "carState", column)[1] for column in ("canValid", "msgValid")]
+  if len(t) == 0 or any(len(column) != len(t) for column in (wheel, *columns)):
+    return np.zeros(len(times), dtype=bool)
+  held = np.searchsorted(t, times, side="right") - 1
+  there = held >= 0
+  at = np.clip(held, 0, len(t) - 1)
+  fresh = there & (times - t[at] <= RATE_FRAME_MAX_AGE_S + 1e-9)
+  return fresh & np.isfinite(wheel[at]) & (columns[0][at] > 0.5) & (columns[1][at] > 0.5)
 
 
 def recorded_request_held(sig: Signals, scenario: Mapping) -> bool:
@@ -668,6 +734,13 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float) -> dict[str, floa
   out["accel_request_min"] = float(np.nanmin(requested)) if np.isfinite(requested).any() else NAN
   out["wire_accel_min"] = float(request[span][on[span]].min()) if on[span].any() else NAN
   out["plan_accel_min"] = float(np.nanmin(plan[span])) if np.isfinite(plan[span]).any() else NAN
+  # The same after the recorded rest or takeover, over every step there at which the request is in force:
+  # the strongest braking of the rest of the window. A limit on braking that holds for the whole window
+  # (nothing to brake for) is not met by the approach alone, and a short hard request there is in no p95.
+  later = slice(end + 1, len(grid))
+  requested_later = controller[later][active[later]]
+  out["accel_request_departure_min"] = float(np.nanmin(requested_later)) if np.isfinite(requested_later).any() else NAN
+  out["wire_accel_departure_min"] = float(request[later][on[later]].min()) if on[later].any() else NAN
 
   # room left and closing speed in the recording: to the vehicle ahead where the radar has one, else to the
   # point where the recorded truck came to rest

@@ -46,6 +46,11 @@ SEED_CYCLE_MAX_AGE_S = 0.02
 START_EVIDENCE_MAX_AGE_S = 0.05
 STEER_START_NS = 1_000_000_000  # the first second of the replay: by then the rack has to have been seen steering (warm_start.py)
 PERMISSION_EVIDENCE_MAX_AGE_S = 0.25
+# s, a steering frame is of the request before it when it follows within two control cycles. Requests and
+# sendcan messages both come at 100 Hz, and a frame follows the request it carries out within the same cycle
+# (a few ms). One cycle more is left for a request the log does not have; beyond that the frame is of some
+# later moment than the request, and START_EVIDENCE_MAX_AGE_S alone would pair them up to five cycles apart.
+STEER_SEED_CYCLE_S = 0.02
 CARD_HZ = 100
 # A line the worker prints that starts with this is for the runner alone: the texts it has to keep out of
 # everything it writes. The runner never writes the line itself.
@@ -589,10 +594,14 @@ def start_evidence(msgs, t_first, wire):
   given the permission only on samples that are not later than the messages it has read (warm_start.py).
   steering: {"at": log time, "until": log time} when the recording was steering on the angle channel, else None, from the first
   control cycle only, a valid request and a frame with the right length and checksum in a sendcan message
-  that is itself marked valid.
+  that is itself marked valid. The request and the frame have to be of one cycle: the frame is the first
+  angle frame, every carControl up to it is valid and asks for steering, and the last of them is no more than
+  STEER_SEED_CYCLE_S before it. A request that was withdrawn before the frame, or a frame that comes cycles
+  after the request, shows two moments and not one state.
   msgs are in time order; t_first is the first replayed frame (ns)."""
   steering = None
-  control = frame = None
+  frame = None
+  controls: list = []
   shown = []
   scratch = Series("w")
   for m in msgs:
@@ -607,13 +616,16 @@ def start_evidence(msgs, t_first, wire):
         shown.append((m.logMonoTime, bool(m.selfdriveStateSP.mads.enabled) if getattr(m, "valid", False) else None))
       except Exception:
         shown.append((m.logMonoTime, None))
-    elif which == "carControl" and control is None and early:
-      control = m
+    elif which == "carControl" and frame is None and early:
+      controls.append(m)
     elif which == "sendcan" and frame is None and early:
       wire.decode(scratch, m.logMonoTime, m.sendcan, envelope_valid(m))
       if "angle" in scratch.rows:
         frame = (m, dict(zip(wire.columns()["angle"], scratch.rows["angle"][0][1:], strict=True)))
-  if control is not None and frame is not None and getattr(control, "valid", False) and bool(control.carControl.latActive):
+  # every request up to the frame, and none of them withdrawn: one that is not valid or not active ends it
+  asked = bool(controls) and frame is not None and all(getattr(c, "valid", False) and bool(c.carControl.latActive) for c in controls)
+  if asked and 0 <= frame[0].logMonoTime - controls[-1].logMonoTime <= STEER_SEED_CYCLE_S * 1e9:
+    control = controls[-1]
     sent, angle = frame
     # only a defined "on" in a well-formed frame counts: a reserved value or a bad checksum starts nothing
     # and only from a message its sender marked valid: one marked not valid is no evidence of anything

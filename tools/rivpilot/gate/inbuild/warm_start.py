@@ -132,8 +132,11 @@ def lateral_permission(value):
   before it had read anything of the car (blocked from its first cycle) was not made to by half a bus: nothing
   it read made it. And a port that holds a cancel when its bus is complete (a cancel, a wait for the stalk to
   go down or back to neutral) would take the permission back in its very next step: given over that, it
-  would be a start the port itself does not stand by. A cancel it saw while filling and holds no longer
-  counts as taking the permission back, for a port that never had it too.
+  would be a start the port itself does not stand by. A third: a port that held a cancel or such a wait at
+  any cycle while it was filling, and let go of it before its bus was complete. It read a request and acted
+  on it; whether the same request on a complete bus would have left it with the permission is not shown by
+  the recording's build being the one replayed, so that build is given nothing either. What stands is the
+  port giving the permission itself afterwards.
 
   The span ends by the log time of the port's messages, not by a count of its cycles: cycles that come late
   or are dropped do not stretch it. A port whose newest message is from after the span is past what the
@@ -161,7 +164,7 @@ def lateral_permission(value):
     tell(hook, False, UNSETTLED_START + ": the gate did not say what the recording shows, and when", unsettled=True)
     return
   original = cls.update
-  state = {"open": True, "frames": 0, "took_back": False, "blocked_at_first": False}
+  state = {"open": True, "frames": 0, "took_back": False, "blocked_at_first": False, "cancelled": False}
 
   def held(port):
     return bool(port.grant.granted), bool(port.grant.blocked)
@@ -197,6 +200,9 @@ def lateral_permission(value):
       return done(False, UNSETTLED_START + ": the port was refusing it before it had read anything of the car", unsettled=True)
     if holds_cancel:
       return done(False, UNSETTLED_START + ": the port holds a cancel from before the car's messages were complete", unsettled=True)
+    if state["cancelled"]:
+      return done(False, UNSETTLED_START + ": the port cancelled before the car's messages were complete, and has not given the permission itself since",
+                  unsettled=True)
     if state["took_back"] and not same_build:
       return done(False, UNSETTLED_START + ": the port took it back before the car's messages were complete", unsettled=True)
     # what the recording has said by now, and not what it says later
@@ -227,9 +233,13 @@ def lateral_permission(value):
       if (before[0] and not after[0]) or (after[1] and not before[1]) or bool(getattr(self, "permission_lost", False)):
         state["took_back"] = True
       try:
-        # a cancel on half a bus is the port taking the permission back, also from a port that did not have it yet
+        # A cancel on half a bus, or a wait one left behind, also in a port that did not have the permission
+        # yet and also when it lets go of it before the bus is complete. That is not the permission lost to
+        # messages that were missing: it is what the port made of a request it read, and no build is given
+        # the permission over it, the build that made the recording included. Only the port's own grant
+        # afterwards stands (above: the port had the permission by itself).
         if cancelling(self):
-          state["took_back"] = True
+          state["cancelled"] = True
       except AttributeError:
         pass
     return out
