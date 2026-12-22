@@ -1,6 +1,10 @@
 """Build gate report: one JSON file with everything, and a markdown file a person reads first."""
+import fcntl
+import hashlib
 import json
 import math
+import os
+import secrets as secrets_lib
 from collections import Counter
 from pathlib import Path
 
@@ -22,7 +26,10 @@ def limit_text(limit) -> str:
 def reason(result) -> str:
   parts = []
   if result.get("error"):
-    return result["error"]
+    # what the truck did on the road is said even when nothing could be replayed
+    on_the_road = result.get("recorded_out_of_bounds", [])
+    road = "; out of bounds in the recording: " + ", ".join(f"{m['metric']} {number(m['value'])} (made by the {m['by']})" for m in on_the_road)
+    return result["error"] + (road if on_the_road else "")
   if result.get("invalid"):
     parts.append("cannot be judged: " + "; ".join(result["invalid"][:2]) + (f" (and {len(result['invalid']) - 2} more)" if len(result["invalid"]) > 2 else ""))
   if result["moved"]:
@@ -88,7 +95,7 @@ def markdown(report) -> str:
   lines += ["## Scenarios", "", "| scenario | kind | verdict | changed | bounds | why |", "|---|---|---|---|---|---|"]
   for r in results:
     if r.get("error"):
-      lines.append(f"| {r['id']} | {r['kind']} | NOT RUN | - | - | {r['error']} |")
+      lines.append(f"| {r['id']} | {r['kind']} | NOT RUN | - | - | {reason(r)} |")
     else:
       lines.append(f"| {r['id']} | {r['kind']} | {r['verdict']} | {r['difference']} | {r['bounds']} | {reason(r)} |")
   lines.append("")
@@ -123,24 +130,43 @@ def markdown(report) -> str:
   return "\n".join(lines) + "\n"
 
 
-def clean(value):
+def clean(value, secrets=()):
   """What may be written: every text without a vehicle identification number, whoever put it there (a label,
-  a note, a manifest name, an error), and every number one JSON has. A value that is not a number becomes null."""
+  a note, a manifest name, an error), and every number one JSON has. A value that is not a number becomes null.
+  secrets are numbers this run knows of, taken out wherever they stand, also run together with other text."""
   if isinstance(value, str):
-    return redact(value)
+    return redact(value, secrets)
   if isinstance(value, float):
     return value if math.isfinite(value) else None
   if isinstance(value, dict):
-    return {clean(k) if isinstance(k, str) else k: clean(v) for k, v in value.items()}
+    return {clean(k, secrets) if isinstance(k, str) else k: clean(v, secrets) for k, v in value.items()}
   if isinstance(value, list | tuple):
-    return [clean(v) for v in value]
+    return [clean(v, secrets) for v in value]
   return value
 
 
-def write(report, out_dir: Path) -> tuple[Path, Path]:
+def write(report, out_dir: Path, secrets=()) -> tuple[Path, Path]:
+  """Both files of one run, put in place together. Two runs that write to the same directory each leave a
+  whole pair, never one file of each: the pair is replaced under a lock, and report.md names the digest of
+  the report.json it was written with, so a pair read while another run was writing can be told apart."""
   out_dir.mkdir(parents=True, exist_ok=True)
   json_path, md_path = out_dir / "report.json", out_dir / "report.md"
-  report = clean(report)
-  json_path.write_text(json.dumps(report, indent=1, sort_keys=True, allow_nan=False))
-  md_path.write_text(markdown(report))
+  report = clean(report, secrets)
+  data = json.dumps(report, indent=1, sort_keys=True, allow_nan=False).encode()
+  text = markdown(report) + f"\n`report.json` of this run: sha256 `{hashlib.sha256(data).hexdigest()}`\n"
+  own = secrets_lib.token_hex(8)
+  staged = [(out_dir / f".{path.name}.{own}.tmp", path, content) for path, content in ((json_path, data), (md_path, text.encode()))]
+  try:
+    for tmp, _, content in staged:
+      tmp.write_bytes(content)
+    with open(out_dir / ".report.lock", "a") as lock:
+      fcntl.flock(lock, fcntl.LOCK_EX)
+      try:
+        for tmp, path, _ in staged:
+          os.replace(tmp, path)
+      finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+  finally:
+    for tmp, _, _ in staged:
+      tmp.unlink(missing_ok=True)
   return json_path, md_path

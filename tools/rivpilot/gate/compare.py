@@ -285,8 +285,42 @@ def check_fidelity(sig: Signals, scenario: Mapping, tolerances: Mapping) -> tupl
   return rows, problems
 
 
+MIN_COMMIT = 7
+
+
 def same_commit(a: str | None, b: str | None) -> bool:
-  return bool(a) and bool(b) and (str(a).startswith(str(b)) or str(b).startswith(str(a)))
+  """One names the other: the same hash, or its first characters, at least as many as name one commit."""
+  if not a or not b:
+    return False
+  a, b = str(a).lower(), str(b).lower()
+  return min(len(a), len(b)) >= MIN_COMMIT and (a.startswith(b) or b.startswith(a))
+
+
+def recorded_checks(scenario: Mapping, manifest: Mapping, recorded: Mapping, commits: Mapping[str, str | None]) -> list[dict]:
+  """The limits on what the truck did in the recording, for the build that made it."""
+  recorded_by = scenario.get("recorded_commit")
+  by_candidate = same_commit(recorded_by, commits.get("candidate"))
+  by_baseline = same_commit(recorded_by, commits.get("baseline"))
+  checks = []
+  for name, limit in merged_bounds(RECORDED_BOUNDS, manifest, scenario, "recorded_bounds").items():
+    value = recorded.get(name)
+    result = check_bound(value, limit)
+    checks.append({"metric": name, "limit": dict(limit), "baseline": value if by_baseline else None, "candidate": value if by_candidate else None,
+                   "recorded": value, "on": "recording", "baseline_status": result if by_baseline else "not this build",
+                   "status": result if by_candidate else "not this build", "worsened": False})
+  return checks
+
+
+def misses(checks: list[dict]) -> list[dict]:
+  return [{"metric": c["metric"], "by": role, "value": c["recorded"], "limit": c["limit"]}
+          for c in checks if c["on"] == "recording"
+          for role, status in (("baseline", c["baseline_status"]), ("candidate", c["status"])) if status == "fail"]
+
+
+def recorded_out_of_bounds(scenario: Mapping, manifest: Mapping, sig: Signals, commits: Mapping[str, str | None] | None = None) -> list[dict]:
+  """The limits the truck missed in the recording, from one replay output alone: its recorded side is all
+  this reads. For a scenario whose replays cannot be compared."""
+  return misses(recorded_checks(scenario, manifest, metrics.recorded_metrics(sig, scenario), commits or {}))
 
 
 def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals, declared: list[Mapping],
@@ -343,14 +377,10 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
       check["worsened"] = beyond(c, limit) - beyond(b, limit) > tolerances.get(name, 0.0) * scale
     checks.append(check)
   recorded_by = scenario.get("recorded_commit")
-  for name, limit in merged_bounds(RECORDED_BOUNDS, manifest, scenario, "recorded_bounds").items():
-    value = recorded.get(name)
-    result = check_bound(value, limit)
-    by_candidate = same_commit(recorded_by, commits.get("candidate"))
-    by_baseline = same_commit(recorded_by, commits.get("baseline"))
-    checks.append({"metric": name, "limit": dict(limit), "baseline": value if by_baseline else None, "candidate": value if by_candidate else None,
-                   "recorded": value, "on": "recording", "baseline_status": result if by_baseline else "not this build",
-                   "status": result if by_candidate else "not this build", "worsened": False})
+  checks += recorded_checks(scenario, manifest, recorded, commits)
+  if same_commit(recorded_by, commits.get("baseline")) and same_commit(recorded_by, commits.get("candidate")) \
+     and str(commits.get("baseline")).lower() != str(commits.get("candidate")).lower():
+    invalid.append("recorded_commit names both builds, and they are not the same commit: give more of the hash")
   invalid += [f"{c['metric']} could not be judged ({'the recording' if c['on'] == 'recording' else 'the candidate'})"
               for c in checks if c["status"] == "not judged"]
   # a limit on the recording that cannot be worked out is as unjudged for the baseline that made it as for the candidate
@@ -365,9 +395,7 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
 
   # What the truck did in the recording is a finding of its own. It is kept whatever becomes of the replay: a
   # scenario that cannot be judged still says that the build that made the recording missed a limit on the road.
-  recorded_out = [{"metric": c["metric"], "by": role, "value": c["recorded"], "limit": c["limit"]}
-                  for c in checks if c["on"] == "recording"
-                  for role, status in (("baseline", c["baseline_status"]), ("candidate", c["status"])) if status == "fail"]
+  recorded_out = misses(checks)
   moved = [r["metric"] for r in rows if r["status"] == "moved"]
   out_of_bounds = [c["metric"] for c in checks if c["status"] == "fail"]
   worsened = [c["metric"] for c in checks if c["worsened"]]

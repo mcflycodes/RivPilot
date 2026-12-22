@@ -203,6 +203,11 @@ class Scene:
       elif self.rest is not None and self.takeover > self.rest:
         self.problems.append("takeover_t is after the recorded truck came to rest")
         self.takeover = None
+      elif not self.brake[self.takeover]:
+        # a takeover is the driver braking; a moment at which nobody brakes would end the approach early and
+        # leave the rest of it, clearance included, unjudged
+        self.problems.append("takeover_t names a moment at which the driver is not braking in the recording")
+        self.takeover = None
     if self.takeover is None:
       last = len(grid) if self.rest is None else self.rest + 1
       resume = max(int(round(RESUME_S * GRID_HZ)), 1)
@@ -273,6 +278,10 @@ def series_problems(sig: Signals, prefix: str, name: str, columns: tuple[str, ..
     out.append(f"{what} does not cover the window (it runs from {times[0] - t0:.2f} s after the start to {t1 - times[-1]:.2f} s before the end)")
   if len(times) > 1 and np.diff(times).max() > MAX_GAP_S:
     out.append(f"{what} stops for {np.diff(times).max():.2f} s inside the window")
+  # the first frames of the window hold the last sample from before it, which has to be a recent one
+  before = t[t < t0]
+  if len(before) and times[0] > t0 and times[0] - before[-1] > MAX_GAP_S:
+    out.append(f"{what} starts the window on a sample that is {t0 - before[-1]:.2f} s old")
   for column in columns:
     _, values = sig.raw(prefix, name, column)
     if len(values) != len(t):
@@ -336,7 +345,23 @@ def validity(sig: Signals, scenario: Mapping) -> list[str]:
       t, enable = sig.raw(prefix, f"wire/{name}", "enable")
       if len(enable) == len(t) and np.any(~np.isin(enable[(t >= t0) & (t <= t1)], (0.0, 1.0))):
         out.append(f"{prefix}/wire/{name} has an enable value the wire profile does not define")
+      hidden = hidden_pulses(t, enable, make_grid(t0, t1)) if len(enable) == len(t) else 0
+      if hidden:
+        out.append(f"{prefix}/wire/{name} is switched on {hidden} times for less than one step of the comparison, which the comparison cannot see")
   return out
+
+
+def hidden_pulses(t: np.ndarray, enable: np.ndarray, grid: np.ndarray) -> int:
+  """How often a wire signal is switched on without the grid showing it. The grid holds the last frame at
+  each of its steps, so a frame is seen when a step falls between it and the next frame. A request that goes
+  on and off again between two steps is on the bus and in no comparison."""
+  if len(t) == 0 or len(grid) == 0:
+    return 0
+  inside = (t >= grid[0]) & (t <= grid[-1])
+  following = np.concatenate((t[1:], [np.inf]))
+  seen = np.searchsorted(grid, t, side="left") < np.searchsorted(grid, following, side="left")
+  on = (enable == 1.0) & inside
+  return sum(1 for start, stop in runs(on) if not seen[start:stop].any())
 
 
 def same_recording(base: Signals, cand: Signals, scenario: Mapping) -> list[str]:
@@ -344,7 +369,12 @@ def same_recording(base: Signals, cand: Signals, scenario: Mapping) -> list[str]
   values from the frames the recording build sent (each build decodes those with its own DBC)."""
   grid = make_grid(*(float(x) for x in scenario["window"]))
   out = []
-  pairs = [("carState", "vEgo", 1e-6), ("carState", "steeringAngleDeg", 1e-6), ("carControl", "latActive", 0.0)]
+  # everything a limit or a scene reads from the recording: the truck, the driver, the engagement, the vehicle
+  # ahead, the lane lines
+  pairs = [("carState", column, 1e-6) for column in ("vEgo", "aEgo", "steeringAngleDeg", "steeringRateDeg", "brakePressed", "steeringPressed")]
+  pairs += [("carControl", "latActive", 0.0), ("carControl", "longActive", 0.0)]
+  pairs += [("radarState", column, 1e-6) for column in RADAR_COLUMNS if column != "msgValid"]
+  pairs += [("modelV2", column, 1e-6) for column in LANE_COLUMNS if column != "msgValid"]
   pairs += [(f"wire/{name}", column, 1e-6) for name in sorted(set(base.wire_names()) | set(cand.wire_names())) for column in ("enable", "cmd")]
   for name, column, tolerance in pairs:
     b, c = base.on(grid, "log", name, column), cand.on(grid, "log", name, column)

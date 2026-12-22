@@ -42,6 +42,12 @@ CAR_PARAMS_WAIT_S = 20.0
 # belong to a control cycle: older than this it is stale and nothing is seeded.
 SEED_MAX_AGE_S = 0.05
 SEED_CYCLE_MAX_AGE_S = 0.02
+# What the recording shows of the start has to be from the start: the frames of its first control cycles.
+START_EVIDENCE_MAX_AGE_S = 0.05
+PERMISSION_EVIDENCE_MAX_AGE_S = 0.25
+# A line the worker prints that starts with this is for the runner alone: the texts it has to keep out of
+# everything it writes. The runner never writes the line itself.
+SECRETS_LINE = "\x1egate-keep-out:"
 # A vehicle identification number: 17 characters, no I, O or Q, at least one letter. In either case, because a
 # label or a file name may hold one in lower case, and standing alone between anything that is not a letter or
 # a digit: an underscore sets one apart as a space does.
@@ -258,17 +264,35 @@ def extract(msgs, prefix, wire, wanted=None):
   return out
 
 
+def read_segment(segment):
+  """The bytes of one recording, read once, and their digest. What is replayed is parsed from these bytes and
+  no others, so the digest names what this replay read whatever happens to the file meanwhile."""
+  if "://" in segment:
+    from openpilot.tools.lib.filereader import FileReader
+    with FileReader(segment) as f:
+      data = f.read()
+  else:
+    with open(segment, "rb") as f:
+      data = f.read()
+  return bytes(data), hashlib.sha256(data).hexdigest()
+
+
 def load_messages(segments, t0, t1):
-  """All messages of the listed segments, cut to [t0, t1] in log seconds. carParams and initData are always
-  kept: the engine reads the car from the first carParams, wherever it is."""
+  """All messages of the listed segments, cut to [t0, t1] in log seconds, and the digest of each segment's
+  bytes as read. carParams and initData are always kept: the engine reads the car from the first carParams,
+  wherever it is."""
   from openpilot.tools.lib.logreader import LogReader
-  msgs = []
+  if not callable(getattr(LogReader, "from_bytes", None)):
+    raise RuntimeError("this build's log reader cannot read a recording from bytes, so what it read could not be named")
+  msgs, digests = [], []
   for segment in segments:
-    msgs.extend(LogReader(segment))
+    data, digest_ = read_segment(segment)
+    digests.append(digest_)
+    msgs.extend(LogReader.from_bytes(data))
   msgs.sort(key=lambda m: m.logMonoTime)
   lo = -np.inf if t0 is None else t0 * 1e9
   hi = np.inf if t1 is None else t1 * 1e9
-  return [m for m in msgs if lo <= m.logMonoTime <= hi or m.which() in ("carParams", "initData")]
+  return [m for m in msgs if lo <= m.logMonoTime <= hi or m.which() in ("carParams", "initData")], digests
 
 
 def device_params(job, msgs):
@@ -399,38 +423,18 @@ class Replay:
     t_first = next((m.logMonoTime for m in self.msgs if m.which() == "can"), None)
     if t_first is None:
       return {}
-    first: dict = {}
-    scratch = Series("w")
-    for m in self.msgs:
-      which = m.which()
-      if m.logMonoTime < t_first or which in first:
-        continue
-      if which in ("selfdriveStateSP", "carControl"):
-        first[which] = getattr(m, which)
-      elif which == "sendcan":
-        wire.decode(scratch, 0.0, m.sendcan)
-        if all(k in scratch.rows for k in ("angle", "torque")):
-          first[which] = True
-      if len(first) == 3 or m.logMonoTime > t_first + 2e9:
-        break
     card, controlsd = {}, {}
-    try:
-      card["lateral_permission"] = bool(first["selfdriveStateSP"].mads.enabled)
-    except Exception:
-      pass
-    lat_active = "carControl" in first and bool(first["carControl"].latActive)
-    if lat_active and "sendcan" in first:
-      angle = dict(zip(wire.columns()["angle"], scratch.rows["angle"][0][1:], strict=True))
-      # only a defined "on" counts: a reserved value in the enable field starts nothing
-      if angle["enable"] == 1:
-        card["steer_channel"] = {"channel": "angle"}
-    window = self.job.get("window") or [None, None]
-    seed, why = integral_seed(self.msgs, None if window[0] is None else int(float(window[0]) * 1e9), self.control_trigger())
+    permission, steering = start_evidence(self.msgs, t_first, wire)
+    if permission:
+      card["lateral_permission"] = True
+    if steering is not None:
+      card["steer_channel"] = steering
+    seed, why = seed_for(self.job, self.msgs, self.control_trigger())
     if seed is not None:
       controlsd["long_integrator"] = seed
     else:
       self.notes.append(f"warm start: no integral term is taken from the recording: {why}")
-    hooks = {"card": {k: v for k, v in card.items() if v}, "controlsd": controlsd}
+    hooks = {"card": card, "controlsd": controlsd}
     shown = {"card": sorted(hooks["card"]), "controlsd": sorted(controlsd)}
     self.notes.append(f"warm start from the log: {json.dumps(shown, sort_keys=True)}")
     return hooks
@@ -485,7 +489,7 @@ def hook_notes(hooks, report):
   except (OSError, ValueError, KeyError):
     pass
   notes = []
-  for hook in sorted(h for group in hooks.values() for h in group if h != "lateral_permission"):
+  for hook in sorted(h for group in hooks.values() for h in group):
     decision = said.get(hook)
     if decision is None:
       notes.append(f"warm start: {hook} was not applied: the replay never reached the moment for it")
@@ -496,32 +500,76 @@ def hook_notes(hooks, report):
   return notes
 
 
+def start_evidence(msgs, t_first, wire):
+  """What the recording shows of the state the car port started in: (permission, steering).
+
+  permission: steering assistance was switched on. steering: {"at": log time} when the recording was steering
+  on the angle channel, else None. Only the first control cycles of the replay are looked at, never a later
+  moment that would be taken for the start, and only messages the recording marks valid and frames with the
+  right length and checksum. msgs are in time order; t_first is the first replayed frame (ns)."""
+  permission, steering = False, None
+  control = frame = None
+  scratch = Series("w")
+  for m in msgs:
+    if m.logMonoTime < t_first:
+      continue
+    if m.logMonoTime > t_first + PERMISSION_EVIDENCE_MAX_AGE_S * 1e9:
+      break
+    which = m.which()
+    early = m.logMonoTime <= t_first + START_EVIDENCE_MAX_AGE_S * 1e9
+    if which == "selfdriveStateSP" and not permission and getattr(m, "valid", False):
+      try:
+        permission = bool(m.selfdriveStateSP.mads.enabled)
+      except Exception:
+        pass
+    elif which == "carControl" and control is None and early:
+      control = m
+    elif which == "sendcan" and frame is None and early:
+      wire.decode(scratch, m.logMonoTime, m.sendcan)
+      if "angle" in scratch.rows:
+        frame = (m, dict(zip(wire.columns()["angle"], scratch.rows["angle"][0][1:], strict=True)))
+  if control is not None and frame is not None and getattr(control, "valid", False) and bool(control.carControl.latActive):
+    sent, angle = frame
+    # only a defined "on" in a well-formed frame counts: a reserved value or a bad checksum starts nothing
+    if angle.get("enable") == 1 and angle.get("ok") == 1:
+      steering = {"channel": "angle", "at": int(max(control.logMonoTime, sent.logMonoTime))}
+  return permission, steering
+
+
 def integral_seed(msgs, boundary, trigger):
   """(seed, None), or (None, why not). The seed is the integral term of the last controller state the
-  recording has strictly before the boundary (log time, ns), where what is judged begins, together with the
-  span in which the control cycle that state came from was started. Evidence that is missing, stale or not
-  from a regulating controller is not used: the replay then starts that term as the build itself does.
+  recording has before the last control cycle that starts strictly before the boundary (log time, ns), where
+  what is judged begins. It names that cycle: the build gets the term before its own step of it. Evidence
+  that is missing, stale, marked not valid by the recording or not from a regulating controller is not used:
+  the replay then starts that term as the build itself does.
 
   msgs are in time order. trigger is the message that starts a control cycle."""
   if boundary is None:
     return None, "the replay has no run-in before what is judged"
   if not trigger:
     return None, "this build's replay engine does not say what starts a control cycle"
-  state = started = last_trigger = None
+  state = given = None
+  seen = False
   for m in msgs:
     if m.logMonoTime >= boundary:
       break
     which = m.which()
     if which == trigger:
-      last_trigger = m.logMonoTime
+      # the state a cycle starts from is the last one recorded before it
+      given = (state, m.logMonoTime)
     elif which == "controlsState":
-      state, started = m, last_trigger
+      state, seen = m, True
+  state, at = given if given is not None else (None, 0)
   if state is None:
+    if seen:
+      return None, "the last recorded controller state before the window belongs to no control cycle"
     return None, "the recording has no controller state before the window"
-  if boundary - state.logMonoTime > SEED_MAX_AGE_S * 1e9:
+  if boundary - at > SEED_MAX_AGE_S * 1e9:
     return None, "the last recorded controller state before the window is stale"
-  if started is None or state.logMonoTime - started > SEED_CYCLE_MAX_AGE_S * 1e9:
+  if at - state.logMonoTime > SEED_CYCLE_MAX_AGE_S * 1e9:
     return None, "the last recorded controller state before the window belongs to no control cycle"
+  if not getattr(state, "valid", False):
+    return None, "the recording marks its last controller state before the window as not valid"
   try:
     regulating = str(state.controlsState.longControlState) == "pid"
     term = float(state.controlsState.uiAccelCmd)
@@ -531,7 +579,20 @@ def integral_seed(msgs, boundary, trigger):
     return None, "the recorded controller was not regulating before the window, so its integral term was at rest"
   if not np.isfinite(term):
     return None, "the recorded integral term is not a number"
-  return {"i": term, "at": int(started), "until": int(state.logMonoTime), "trigger": trigger}, None
+  until = min(at + int(SEED_CYCLE_MAX_AGE_S * 1e9), boundary - 1)
+  return {"i": term, "at": int(at), "until": int(until), "trigger": trigger}, None
+
+
+def seed_for(job, msgs, trigger):
+  """The integral seed for this build's replay of the job, or why there is none. The term in a recording is
+  the state of the controller that made the recording, with its gains and its history. It is prior state of
+  that build and of no other: another build's controller would have summed something else, and giving it
+  this one would put the recording build's state in place of its own. The runner says whether every build
+  it compares made the recording; when not, each keeps the term its own run-in produces."""
+  if not job.get("own_recording"):
+    return None, "the builds compared are not both the build that made the recording, so each keeps its own integral term"
+  window = job.get("window") or [None, None]
+  return integral_seed(msgs, None if window[0] is None else int(float(window[0]) * 1e9), trigger)
 
 
 @contextlib.contextmanager
@@ -700,11 +761,14 @@ def run(job):
     pre, post = float(job.get("pre_roll_s", 0.0)), float(job.get("post_roll_s", 0.0))
     t0 = None if window[0] is None else window[0] - pre
     t1 = None if window[1] is None else window[1] + post
-    msgs = load_messages(job["segments"], t0, t1)
+    msgs, meta["segments_sha256"] = load_messages(job["segments"], t0, t1)
     if not any(m.which() == "can" for m in msgs):
       raise RuntimeError("no CAN in the replay range")
     brand, fingerprint, recorded, dbc_name, vin = car_identity(msgs)
     secrets.append(vin)
+    if vin and job.get("tell_runner"):
+      # for the runner, which filters what this worker and its processes print and has only this to go by
+      print(SECRETS_LINE + json.dumps([vin]), flush=True)
     profile = (job.get("wire_profiles") or {}).get(brand)
     if profile and not dbc_name:
       raise RuntimeError(f"this build names no DBC for the recorded car ({fingerprint}), so the frames it sends cannot be read")

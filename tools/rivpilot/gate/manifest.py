@@ -29,6 +29,7 @@ test of. Paths in it are relative to the manifest's own directory unless absolut
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 from typing import cast
 
@@ -146,6 +147,11 @@ def validate(manifest: dict, base: Path) -> dict:
       raise ManifestError(f"{name}: {' and '.join(moments)} must lie inside the window")
     if len(moments) == 2 and moments["takeover_t"] > moments["rest_t"]:
       raise ManifestError(f"{name}: takeover_t must not be after rest_t")
+    # A commit is named by enough of its hash to mean one commit. A shorter text would match whatever build
+    # starts with it, and the scenario would be judged as that build's own recording.
+    commit = scenario.get("recorded_commit")
+    if commit is not None and (not isinstance(commit, str) or not re.fullmatch(r"[0-9a-fA-F]{7,64}", commit)):
+      raise ManifestError(f"{name}: recorded_commit must be a commit hash, at least its first 7 characters")
     if "fingerprint" in scenario and (not isinstance(scenario["fingerprint"], str) or not scenario["fingerprint"]):
       raise ManifestError(f"{name}: fingerprint must be a platform name")
     check_tolerances(name, scenario.get("tolerances", {}))

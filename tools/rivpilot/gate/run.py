@@ -37,7 +37,7 @@ if str(ROOT) not in sys.path:
   sys.path.insert(0, str(ROOT))
 
 from tools.rivpilot.gate import compare, manifest as manifest_lib, report as report_lib
-from tools.rivpilot.gate.inbuild.worker import redact
+from tools.rivpilot.gate.inbuild.worker import SECRETS_LINE, redact
 from tools.rivpilot.gate.metrics import Signals
 from tools.rivpilot.gate.wire import WIRE_PROFILES
 
@@ -167,6 +167,17 @@ class Recordings:
     self.lock = threading.Lock()
     self.running: set[subprocess.Popen] = set()
     self.stopped = False
+    self.keep_out: set[str] = set()
+
+  def learn(self, texts) -> None:
+    """Texts a worker says must not be written anywhere: the identification number of the car it replayed.
+    They are kept in memory for this run and never written."""
+    with self.lock:
+      self.keep_out.update(str(t) for t in texts if isinstance(t, str) and len(t) >= 6)
+
+  def secrets(self) -> tuple[str, ...]:
+    with self.lock:
+      return tuple(self.keep_out)
 
   def identity(self, ref: str) -> str | None:
     with self.lock:
@@ -234,8 +245,8 @@ def write_whole(path: Path, data: bytes) -> None:
     tmp.unlink(missing_ok=True)
 
 
-def write_json(path: Path, data: dict) -> None:
-  write_whole(path, json.dumps(report_lib.clean(data), indent=1, sort_keys=True).encode())
+def write_json(path: Path, data: dict, secrets=()) -> None:
+  write_whole(path, json.dumps(report_lib.clean(data, secrets), indent=1, sort_keys=True).encode())
 
 
 def directory_name(scenario_id: str) -> str:
@@ -281,19 +292,28 @@ SIGNALS = "signals"
 LOG_DRAIN_S = 10.0
 
 
-def copy_redacted(source, log_path: Path) -> None:
+def copy_redacted(source, log_path: Path, recordings: Recordings) -> None:
   """What the worker and its processes print, line by line, with identification numbers taken out before a
-  line reaches the disk. The raw output is never in a file, so a run that is interrupted leaves none behind."""
+  line reaches the disk. The raw output is never in a file, so a run that is interrupted leaves none behind.
+
+  A number is recognised by its shape, which a number run together with other letters or digits does not
+  have. The worker knows the car's own number and says so on a line of its own; that line is not written, and
+  from then on the number is taken out wherever it stands."""
   with open(log_path, "w") as log:
     try:
-      for line in iter(source.readline, b""):
-        log.write(redact(line.decode(errors="replace")))
+      for raw in iter(source.readline, b""):
+        line = raw.decode(errors="replace")
+        if line.startswith(SECRETS_LINE):
+          with contextlib.suppress(ValueError):
+            recordings.learn(json.loads(line[len(SECRETS_LINE):]))
+          continue
+        log.write(redact(line, recordings.secrets()))
         log.flush()
     except (OSError, ValueError):
       pass  # the pipe went away with the worker
 
 
-def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: float, recordings: Recordings) -> dict:
+def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: float, recordings: Recordings, own_recording: bool = False) -> dict:
   """One replay. The result counts only when this invocation's worker exited cleanly and wrote it: it names
   the nonce handed to that worker, and the signals file has the digest it reports.
 
@@ -306,6 +326,7 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
   job = {k: scenario[k] for k in ("id", "segments", "window") if k in scenario}
   job.update({k: scenario[k] for k in ("params", "pre_roll_s", "post_roll_s", "warm_start", "car_state_from", "fingerprint") if k in scenario})
   job.update(build=build["label"], wire_profiles=WIRE_PROFILES)
+  job.update(own_recording=bool(own_recording))
   key = reuse_key(build, job, recordings)
   meta_path, signals_path = out_dir / "meta.json", out_dir / "signals.npz"
   if reuse:
@@ -323,15 +344,15 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
   try:
     meta, signals, failure = replay_in(own, build, job, nonce, timeout_s, recordings)
     if failure is not None or signals is None:
-      out = {"status": "error", "error": redact(str(failure)), "seconds": meta.get("seconds")}
+      out = {"status": "error", "error": redact(str(failure), recordings.secrets()), "seconds": meta.get("seconds")}
       with published(out_dir):
         signals_path.unlink(missing_ok=True)
-        write_json(meta_path, out)
+        write_json(meta_path, out, recordings.secrets())
       return out
     meta["key"] = key
     with published(out_dir):
       write_whole(signals_path, signals)
-      write_json(meta_path, meta)
+      write_json(meta_path, meta, recordings.secrets())
     return {**meta, SIGNALS: signals}
   finally:
     # The log, filtered as it was written, and what the worker kept of a failure stay beside the result. The
@@ -340,13 +361,14 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
       os.replace(own / "worker.log", out_dir / "worker.log")
     for kept in own.glob("*.stderr.txt"):
       with contextlib.suppress(OSError):
-        write_whole(out_dir / kept.name, redact(kept.read_text(errors="replace")).encode())
+        write_whole(out_dir / kept.name, redact(kept.read_text(errors="replace"), recordings.secrets()).encode())
     shutil.rmtree(own, ignore_errors=True)
 
 
 def replay_in(own: Path, build: dict, job: dict, nonce: str, timeout_s: float, recordings: Recordings) -> tuple[dict, bytes | None, str | None]:
   """Run the worker in this invocation's directory: its result, its signals and why there is none."""
-  job = {**job, "out_dir": str(own), "nonce": nonce}
+  segments = [recordings.identity(s) for s in job["segments"]]
+  job = {**job, "out_dir": str(own), "nonce": nonce, "tell_runner": True}
   job_path = own / "job.json"
   env = {**os.environ, "PYTHONPATH": build["tree"], "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "PYTHONHASHSEED": "0"}
   env.pop("OPENPILOT_PREFIX", None)
@@ -359,7 +381,7 @@ def replay_in(own: Path, build: dict, job: dict, nonce: str, timeout_s: float, r
     if proc is None:
       failure = "the run was stopped before this replay started"
     else:
-      copier = threading.Thread(target=copy_redacted, args=(proc.stdout, own / "worker.log"), daemon=True)
+      copier = threading.Thread(target=copy_redacted, args=(proc.stdout, own / "worker.log", recordings), daemon=True)
       copier.start()
       try:
         code = proc.wait(timeout=timeout_s)
@@ -389,18 +411,51 @@ def replay_in(own: Path, build: dict, job: dict, nonce: str, timeout_s: float, r
     failure = f"{meta.get('error') or 'worker reported an error'}" + (f" ({failure})" if failure else "")
   elif failure is None:
     signals = read_signals(own / "signals.npz", meta.get("signals_sha256"))
+    read = meta.get("segments_sha256")
     if signals is None:
       failure = "the signals file is not the one this run's worker wrote"
+    elif not isinstance(read, list) or len(read) != len(segments) or not all(isinstance(d, str) and len(d) == 64 for d in read):
+      signals, failure = None, "the worker did not name the recording bytes it read"
+    elif any(known is not None and known != got for known, got in zip(segments, read, strict=True)):
+      # the digest this run took of the recording is the one its replays are kept and compared under
+      signals, failure = None, "the recording is not the one this run first read: it changed while the gate ran"
   return meta, signals, failure
 
 
 def replay_mismatch(base: dict, cand: dict) -> str | None:
   """The two replays have to be of the same car, read the same way."""
+  if base.get("segments_sha256") != cand.get("segments_sha256") or not base.get("segments_sha256"):
+    return "the two builds did not read the same recording bytes"
   for field, what in (("brand", "brand"), ("fingerprint", "recorded car"), ("replayed_fingerprint", "car each build settled on"),
                       ("wire", "wire signals")):
     if base.get(field) != cand.get(field):
       return f"the two builds disagree on the {what}: baseline {base.get(field)}, candidate {cand.get(field)}"
   return None
+
+
+def own_recording(scenario: Mapping, builds: Mapping[str, Mapping]) -> bool:
+  """Every build of this comparison is the build that made the scenario's recording. Only then is controller
+  state the recording holds (the integral term) state of the builds replayed, and only then is it given.
+
+  Given to another build it would stand in for that build's own state. Given to one build of two it would
+  start the two from different places, and the difference would be the gate's. So two different builds are
+  each replayed from what their own run-in before the window produces."""
+  made_by = scenario.get("recorded_commit")
+  return all(compare.same_commit(made_by, build.get("commit")) for build in builds.values())
+
+
+def recorded_misses(scenario: dict, manifest: dict, metas: list[dict], commits: dict) -> list[dict]:
+  """Limits the truck missed in the recording, from whichever replay of the scenario there is. They are a
+  finding about the road, and one replay that read the recording is enough to make it."""
+  for meta in metas:
+    if meta.get("status") != "ok" or not meta.get(SIGNALS):
+      continue
+    try:
+      with np.load(io.BytesIO(meta[SIGNALS]), allow_pickle=False) as arrays:
+        return compare.recorded_out_of_bounds(scenario, manifest, Signals(dict(arrays)), commits)
+    except (OSError, ValueError, EOFError, zipfile.BadZipFile):
+      continue
+  return []
 
 
 def load_declarations(args) -> list[Mapping]:
@@ -458,7 +513,8 @@ def main(argv=None) -> int:
   recordings = Recordings()  # of this run only
   pool = ThreadPoolExecutor(max_workers=args.jobs)
   try:
-    futures = [pool.submit(run_worker, build, scenario, work, args.reuse, args.timeout, recordings) for build, scenario in tasks]
+    futures = [pool.submit(run_worker, build, scenario, work, args.reuse, args.timeout, recordings, own_recording(scenario, builds))
+               for build, scenario in tasks]
     # an interrupt, here or in any replay's thread, ends the run at once and not when the replays before it are done
     finished, _ = wait(futures, return_when=FIRST_EXCEPTION)
     for future in finished:
@@ -480,7 +536,8 @@ def main(argv=None) -> int:
       mismatch = replay_mismatch(by_task[("baseline", scenario["id"])], by_task[("candidate", scenario["id"])])
       errors = [mismatch] if mismatch else []
     if errors:
-      results.append({"id": scenario["id"], "kind": scenario["kind"], "verdict": "NOT RUN", "error": "; ".join(errors)})
+      found = recorded_misses(scenario, manifest, [by_task[("candidate", scenario["id"])], by_task[("baseline", scenario["id"])]], commits)
+      results.append({"id": scenario["id"], "kind": scenario["kind"], "verdict": "NOT RUN", "error": "; ".join(errors), "recorded_out_of_bounds": found})
       continue
     try:
       # the bytes each replay's digest was checked on, not the files again
@@ -488,7 +545,8 @@ def main(argv=None) -> int:
             np.load(io.BytesIO(by_task[("candidate", scenario["id"])][SIGNALS]), allow_pickle=False) as c):
         result = compare.evaluate(scenario, manifest, Signals(dict(b)), Signals(dict(c)), declared, commits, args.strict)
     except (OSError, ValueError, EOFError, zipfile.BadZipFile) as e:
-      results.append({"id": scenario["id"], "kind": scenario["kind"], "verdict": "NOT RUN", "error": f"the replay output could not be read: {e}"})
+      results.append({"id": scenario["id"], "kind": scenario["kind"], "verdict": "NOT RUN", "error": f"the replay output could not be read: {e}",
+                      "recorded_out_of_bounds": []})
       continue
     result["replay_notes"] = {role: by_task[(role, scenario["id"])].get("notes", []) for role in builds}
     results.append(result)
@@ -516,7 +574,7 @@ def main(argv=None) -> int:
             "replay_seconds": {f"{role}/{sid}": meta.get("seconds") for (role, sid), meta in by_task.items()},
             "reused": sum(bool(meta.get("reused")) for meta in metas)},
   }
-  json_path, md_path = report_lib.write(report, out_dir)
+  json_path, md_path = report_lib.write(report, out_dir, recordings.secrets())
   counts = report["counts"]
   known = f"{counts['known_out_of_bounds']} with a known bound failure"
   print(f"{report['verdict']}: {counts['pass']} pass ({known}), {counts['fail']} fail, {counts['invalid']} could not be judged, "

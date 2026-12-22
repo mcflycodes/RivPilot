@@ -52,6 +52,12 @@ replay still going is ended and none is started afterwards.
 The signals of a replay are read from the disk once. The bytes whose digest was checked are the bytes that are
 compared: the file is not opened again in between, so nothing can take its place.
 
+**The recording a replay read.** A worker reads each recording once, parses those bytes and no others, and
+names their digest in its result. The runner takes the digest of a local recording once per run. A result
+that does not name what it read, or names other bytes than the run first saw, is no result, and two builds
+that read different bytes are not compared. So a recording replaced while the gate runs, between the two
+builds or between the digest and the read, ends in `NOT RUN` and never in a comparison of two recordings.
+
 **Two runs at once.** Each replay runs in a directory of its own, made for that one invocation under a name
 nothing else knows: its job file, its log, its result and its signals. Two runs of the gate that share a work
 directory and replay the same scenario therefore never read each other's job or output, whatever builds they
@@ -113,7 +119,7 @@ The scenario pack is not part of this repository. A manifest is a JSON file next
 | `pre_roll_s`, `post_roll_s` | Extra recording replayed before and after the window so the processes settle. |
 | `kind` | What the scenario tests. Selects the limits. See below. |
 | `params` | Device parameters the drive ran with: `{"Key": "text"}` or `{"Key": {"b64": "..."}}`, inline or a file. Without it the parameters in the log's own header are used. |
-| `recorded_commit` | The build that made the recording. Limits on recorded behaviour apply to that build only, and that build's replay has to reproduce the recording. |
+| `recorded_commit` | The build that made the recording: its commit hash, or at least the first 7 characters. Limits on recorded behaviour apply to that build only, and that build's replay has to reproduce the recording. A prefix that fits both builds, when they are different commits, makes the scenario `INVALID`. |
 | `fingerprint` | The car platform the scenario is for, as the builds name it. A build that identifies the recorded car as anything else is not replayed. |
 | `takeover_t`, `rest_t` | When the driver started braking, and when the vehicle came to rest. Found from the log when absent. Each has to lie inside the window, with the takeover not after the rest; see below. |
 | `stop_gap_m`, `distance_at_takeover_m` | Gap to the vehicle ahead at rest, and the distance left to the stop line when the driver took over (for stops the recording does not finish). |
@@ -121,8 +127,9 @@ The scenario pack is not part of this repository. A manifest is a JSON file next
 
 `takeover_t` and `rest_t` say where to look, never what happened. A manifest with either outside its window, or
 with the takeover after the rest, is refused. A `rest_t` at which the recorded truck is still moving (0.3 m/s
-or more), or a `takeover_t` after the truck came to rest, makes the scenario `INVALID`: such a moment would end
-the approach where it does not end and leave out what the driver did after it. In that case the driver's
+or more), a `takeover_t` after the truck came to rest, or a `takeover_t` at which the driver is not braking in
+the recording, makes the scenario `INVALID`: such a moment would end
+the approach where it does not end and leave out what happened after it, the gap to a vehicle ahead included. In that case the driver's
 braking is still read from the recording and reported.
 
 At the top level, `tolerances`, `bounds` and `recorded_bounds` (limits on the recording, per kind) replace the
@@ -190,25 +197,46 @@ its processes this way is not replayed.
 
 A window starts mid-drive, and some state cannot be rebuilt from the window. The gate takes it from the
 recording, once, before what is judged, and its notes say for each piece whether it was applied and if not
-why. No output of the build is replaced, and after that one moment every process runs its own code on its
-replayed inputs.
+why.
 
-- **Steering assistance was switched on.** Held for the first second while the car port's message readers
-  fill.
+One rule holds for all of it: **the replay may give a build valid state from before, and never overrides
+what the build decides.** State is written before the build's own step of a cycle, so that step, with its
+resets, limits and refusals, has the last word in that cycle and in every later one. No output of the build
+is replaced. What the recording is taken to show comes from messages it marks valid and frames with a right
+length and checksum, from the first control cycles of the replay and no later moment.
+
+- **Steering assistance was switched on.** The port has the permission from its first cycle. While its
+  message readers are still filling it sees half a bus and takes the permission back; that is put right, in
+  the first second only. From the first cycle in which the port has a complete bus, nothing is put back: a
+  permission the port takes away then, for a lost signal, a cancel or the brake, stays away, in the first
+  second as much as later. A bus that is not complete within the first second leaves the port as it is, and
+  the notes say so.
 - **Steering was already on the angle channel.** The port starts an angle request only when the rack reports
   the channel free. A rack that is already steering on it never does, so a port started mid-drive would take
-  the torque channel and stay there. If the recording was steering on the angle channel when the replay
-  starts, then once, in the first second, when the car's own messages show the rack steering on that channel
-  with no fault, no hands on the wheel, no override and no pause, the port is told that steering was already
-  on. A fault, hands on the wheel, an override, a pause, or steering switched off before that ends it for
-  good, and so does the end of that second. It is never applied a second time: steering that goes off and
-  comes back later is the port's own fresh engagement.
-- **The integral term of the longitudinal controller.** One seed: the term of the last controller state
-  recorded strictly before the window, given to the build in the control cycle that state came from. The
-  recorded state has to be recent, belong to a control cycle, and come from a controller that was regulating;
-  the replayed controller has to be regulating in that cycle too. Otherwise nothing is seeded and the build
-  starts the term as it does by itself. From the seed on the build integrates with its own gains, limits and
-  resets, so a changed integral gain changes what the replay asks for.
+  the torque channel and stay there. If the recording's first control cycle asked for steering and sent a
+  well-formed angle frame that is on, then once, in the first second and not before that recorded moment,
+  when the car's own messages show the rack steering on that channel with no fault, no hands on the wheel,
+  no override and no pause, the port is told before its step that steering was already on. A fault or a
+  pause in any cycle before that, also one in which steering is not asked for, ends it for good; so do hands
+  on the wheel, an override, steering switched off, and the end of that second. It is never applied a second
+  time: steering that goes off and comes back later is the port's own fresh engagement. A port that does not
+  run on the recording's time is left alone.
+- **The integral term of the longitudinal controller**, only when both builds compared are the build that
+  made the recording (`recorded_commit`). The term in a recording is the state of that build's controller,
+  with its gains and its history. Another build's controller would have summed something else: the
+  recording's term in its place replaces that build's state with another's, and with it real differences
+  between two builds. Given to one build of two, it starts them from different places. So two different
+  builds are each replayed from the term their own run-in before the window produces, from the same start
+  and the same inputs, and overlapping windows replayed from one start give each build the same samples.
+  One seed, when it is given: the term of the controller state the
+  recording has before the last control cycle that starts strictly before the window, given to the build
+  before its own step of that cycle. The recorded state has to be marked valid, recent, belong to a control
+  cycle, and come from a controller that was regulating; the replayed controller has to have been regulating
+  in the cycle before, and the term has to lie inside the limits the build's controller has. Otherwise
+  nothing is seeded and the build starts the term as it does by itself. Because the seed comes before the
+  step, a build that switches off, stops or lowers its limit in that very cycle resets or holds the term as
+  it would on the road, and from there it integrates with its own gains, limits and resets, so a changed
+  integral gain changes what the replay asks for.
 
 A build that lacks one of these places is replayed without it, and the notes say so. Whether a replay that
 went without still reproduces its recording is checked like any other: see [Verdicts](#verdicts).
@@ -329,9 +357,14 @@ or setting clears this, and it is the same with and without `--strict`:
   0.5 s inside the window; a value in the window is not a finite number or the times are out of order; more
   than 1 % of the messages in the window are flagged not valid, or of the car state frames flagged CAN not
   valid; more than 1 % of the frames of a wire signal have a wrong length or checksum; an on/off field holds
-  a value the profile does not define; the recording has no steering frames; the recording has frames of a
+  a value the profile does not define; a wire request is on for less than one step of the comparison, so
+  that no step sees it; the first sample the window starts on is more than 0.5 s older than the next one
+  (a series that resumes just inside the window after a long gap); the recording has no steering frames; the recording has frames of a
   wire signal and the replay sent none; there is no wire profile.
-- The two builds read the recording differently (a DBC that scales the recorded frames another way).
+- The two builds read the recording differently: anything the gate reads from it, which is the truck's
+  speed, acceleration, wheel angle and rate, the driver's brake and hands, whether steering and
+  acceleration were engaged, the vehicle ahead, the lane lines, and the recorded wire frames (a DBC that
+  scales them another way).
 - What a limit reads from the recording is not a measurement, whichever build made the recording: the
   recorded radar for a stop behind a vehicle, and for a stop at a light or a sign unless the manifest gives
   the gap (`stop_gap_m`); the recorded lane lines for `lane_keep`. They are held to the same rules as a replay
@@ -425,6 +458,12 @@ could not be judged, else `FAIL` when one failed. For a scenario recorded by one
 also shows how closely that build's replay reproduces its own recording, which is the measure of how far the
 replay can be trusted there.
 
+A scenario that was not replayed keeps this too, when one of its two replays read the recording: what the
+truck did on the road does not depend on the other worker.
+
+The two files are written together. `report.md` ends with the digest of the `report.json` of its run, and the
+pair is put in place under a lock (`.report.lock` in the output directory), so a pair is always one run's.
+
 `report.json` holds every metric of every scenario. Everything that may differ between two identical runs
 (times, durations) is under the `run` key; the rest is the same from run to run for the same inputs.
 
@@ -438,7 +477,10 @@ manifest name, scenario ids, reasons, errors. So is every text in a replay's res
 keeps of a failure. Anything shaped like an identification number is replaced: 17 letters and digits without
 I, O and Q and with at least one letter, in upper or lower case, standing between anything that is not a
 letter or a digit (a space, an underscore, a hyphen, a slash). The number in the recording is replaced
-wherever the worker itself writes, in any case. A scenario whose id holds one gets a directory named without
+wherever the worker itself writes, in any case. The worker also tells the runner that number, on a line of
+its output that is never written anywhere, and from then on the runner takes it out of logs, results, errors
+and the report wherever it stands, also run together with other letters or digits, where its shape does not
+give it away. A scenario whose id holds one gets a directory named without
 it, with a short digest that keeps two such scenarios apart.
 
 Not filtered: what the gate prints to the terminal, and the paths you give it (`--out`, `--work`, the
@@ -473,6 +515,10 @@ is private to the user, sits in the run's own directory and is removed when the 
   camera before the window, the steering torque duration and torsion logic, and the order in which a driver
   override clears. Each needs state from before the window or the timing of the live system. The limits are
   not widened for them.
+- **Two different builds start from the integral term of their own run-in**, which is open loop and is not
+  the term either had on the road. The replay of the build that made the recording can therefore miss its
+  own recording in the longitudinal request; such a scenario is `INVALID` and says so. The recorded term is
+  used only when a build is compared with itself, which measures the replay and no change.
 - **The integral seed is an initial condition, not a correction.** After it the replayed integrator sums the
   error between its own plan and the recorded acceleration, which the replayed request never changes. A
   build whose plan differs from the recording for long will show a growing integral term that the road would
@@ -482,13 +528,25 @@ is private to the user, sits in the run's own directory and is removed when the 
 - **Standing still is open loop too.** A build that asks for less braking than the recording while the
   recorded truck stands is modelled as rolling, for up to four seconds. That is the safe reading, and it can
   fail a build whose only change is a weaker hold at standstill.
-- **Identification numbers are recognised by shape.** Outside the worker, where the number in the recording is
-  not known, only text of the standard 17 characters is replaced, and any other text of that shape is
-  replaced with it. One written with other characters in it, or split, is not recognised.
+- **Identification numbers are recognised by shape, and by value once a worker has read the recording.**
+  Until a worker has named the car's number, only text of the standard 17 characters standing on its own is
+  replaced, and any other text of that shape is replaced with it. That covers what a worker prints before
+  it has read the car, the names of directories, and a run in which every worker fails before that. A
+  number split by other characters is not recognised either way. A number of another car, run together with
+  other text, is not known to anyone and is not replaced.
+- **The permission at the start is put back while the readers fill.** In those first cycles the port cannot
+  tell a lost signal from a reader that has not seen its message yet, and neither can the gate. A real
+  revocation in exactly those cycles, before the bus was once complete, is not kept.
+- **A request shorter than one step of the comparison** on the wire makes the scenario `INVALID`: the
+  comparison runs on a fixed grid and would not see it. It is reported and not judged.
 - **The rest the manifest names is one rest.** A window with two stops is judged on the one `rest_t` names.
   What the driver does after it belongs to no stop the scenario tests.
 - **Two runs that write one report.** Runs that share `--work` are kept apart. Two that share `--out` write
-  the same `report.json` and `report.md`, and the later one stays.
+  the same `report.json` and `report.md`, and the later pair stays, whole. A program that reads the two files
+  while a run writes can still get one of each run unless it takes the same lock; the digest in `report.md`
+  shows it.
+- **A recording behind a URL** has no digest the runner could take beforehand. The two builds still have to
+  have read the same bytes.
 - **Recordings from much older builds** replay through today's processes, but the further apart the builds,
   the less a difference says about either. Prefer recordings made by the baseline or a recent build.
 
@@ -504,10 +562,13 @@ strict, and each with everything declared.
 
 The replay harness has tests of its own, on stand-ins that step the way the engine and the build do: each
 cycle gets the newest result made by then and none from after it, at even, uneven and equal times, with
-nothing lost or doubled; the integral seed is given once, in the recorded cycle only, refused on stale,
-missing or unfit evidence, and followed by the build's own gain and resets (also on this tree's own
-controller); the steering start is applied once and never after a fault, hands on the wheel, an override, a
-pause or steering switched off.
+nothing lost or doubled; the integral seed is given once, before the build's step of the recorded cycle only,
+refused on stale, missing, invalid or unfit evidence, and followed by the build's own gain, limits and
+resets; the steering start is applied once and never after a fault, hands on the wheel, an override, a
+pause or steering switched off; the permission is never put back once the port had a complete bus. Each
+has negative controls in which the build decides otherwise in the very cycle the state is given (it
+revokes, resets, lowers its limit, faults or pauses), on stand-ins and on this tree's own controller, and
+the build's decision has to be what comes out.
 
 One test replays a real, public recording of a stock truck with both builds set to this tree. It needs a
 built tree and the network, so it runs only when asked for:
