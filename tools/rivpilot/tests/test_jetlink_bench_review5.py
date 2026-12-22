@@ -218,8 +218,8 @@ class TestARunsTimesAreKeptWithItsOutputs(Case):
     ('the rate in the account is another', lambda arrays, meta: meta['timing'].update(rate_hz=20.0), 'does not agree with itself on its rate'),
     ('the thresholds give another rate', lambda arrays, meta: (meta['timing']['thresholds'].update(rate_hz=50.0), meta['timing'].update(rate_hz=50.0)),
      'was not due when its slot at 50 Hz is'),
-    ('a reply is made to have come in time for its slot', lambda arrays, meta: arrays['times'].__setitem__((slice(None), 3), 9.0),
-     'the timing account is not what its frames give'),
+    ('every reply is made to have come in time for its slot', lambda arrays, meta: arrays['times'].__setitem__((slice(None), 3), 9.0),
+     'was answered at one time from its slot and at another from its send'),
     ('a reply is made late and still called ok', lambda arrays, meta: arrays['times'].__setitem__((7, 3), 47.0),
      'frame 7 is ok and was answered 47.0 ms from its slot'),
     ('a time is not a number', lambda arrays, meta: arrays['times'].__setitem__((7, 1), np.inf), 'frame 7 has a time that is not a time'),
@@ -440,8 +440,8 @@ class TestALogIsBoundToTheRunMadeBesideIt(Case):
       code, said, _ = bench(lambda i: 5.0, {}, '--rate', '0', '--pack', str(pack.directory), '--warmup', '5', '--out', str(d / 'run.json'),
                             '--save-outputs', str(d / 'run.npz'))
       self.assertEqual(code, 0, said)
-      self.assert_in(f"pack: frames and inputs sent {pack.identity_sha256[:16]}; the log beside them {pack.logged_sha256[:16]} "
-                     + f"(arrays {pack.meta['arrays_sha256'][:16]})", said)
+      self.assert_in(f"pack: source {pack.identity_sha256[:16]} (30 frames); asked for ", said)
+      self.assert_in(f"the log beside the source: {pack.logged_sha256[:16]} (arrays {pack.meta['arrays_sha256'][:16]})", said)
       report, run = json.loads((d / 'run.json').read_text()), compare.load_outputs(d / 'run.npz')
       for inputs in (report['inputs'], run['inputs']):
         self.assertEqual(inputs['logged'], {'sha256': pack.logged_sha256, 'arrays_sha256': pack.meta['arrays_sha256'], 'fields': sorted(pack.logged),

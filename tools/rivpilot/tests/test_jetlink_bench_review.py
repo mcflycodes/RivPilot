@@ -359,7 +359,9 @@ class TestScaleIsNotParity(Case):
       if factor > 0:
         self.assertGreater(plan['correlation'], 0.9999)   # the measure that alone once passed it
       self.assert_in('slice plan disagrees', result['problems'])
-      self.assertEqual(result['claim'], 'none: the runs were not compared')
+      # it was compared, and found apart: that is a measurement, and is not said to be no comparison
+      self.assertEqual((result['outcome'], result['compared'], result['refusals']), ('disagreed', True, []))
+      self.assert_in('disagreement measured', result['claim'])
 
   def test_a_pass_short_of_identical_claims_only_what_the_gate_can_show(self):
     same = compare.parity(self.helper.run_data(self.outputs), self.helper.run_data(self.outputs.copy()))

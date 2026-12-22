@@ -145,8 +145,22 @@ def _pinned_protocol(protocol: Any, pinned: dict | None = None) -> int:
   return expected
 
 
-def _resolve_slices(slices: dict[str, slice], nelem: int) -> dict[str, tuple[int, int]]:
-  return {name: s.indices(nelem)[:2] for name, s in slices.items()}
+def _resolve_slices(slices: Any, nelem: int) -> dict[str, tuple[int, int]]:
+  """A spec's output slices as spans of the output, held to be spans of it as they were given. slice.indices() would
+  make a span of anything: an end past the output is brought back to it, a negative bound counted from the end, a
+  step dropped. What comes out of that is inside the output whatever went in, so nothing later could tell. A bound
+  left open (None) is the output's own start or end, as upstream writes it, and is not a guess."""
+  if not isinstance(slices, dict) or not slices:
+    raise BackendError('the model names no output slices')
+  spans: dict[str, tuple[int, int]] = {}
+  for name, given in slices.items():
+    bounds = (given.start, given.stop) if isinstance(given, slice) else None
+    whole = bounds is not None and all(b is None or (isinstance(b, int) and not isinstance(b, bool)) for b in bounds)
+    start, stop = (0 if bounds[0] is None else bounds[0], nelem if bounds[1] is None else bounds[1]) if bounds is not None and whole else (0, 0)
+    if not isinstance(name, str) or not whole or (isinstance(given, slice) and given.step not in (None, 1)) or not 0 <= start < stop <= nelem:
+      raise BackendError(f"the model's output slice {name!r} is {given!r}: not a span inside the {nelem} values of its output")
+    spans[name] = (start, stop)
+  return spans
 
 
 def layout_from_spec(spec: Any, name: str) -> Layout:

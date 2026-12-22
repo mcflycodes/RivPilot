@@ -96,6 +96,10 @@ def _inputs_problems(run: dict) -> list[str]:
   return problems
 
 
+# what became of a parity comparison (its `outcome`): made and bit for bit the same, made and inside the gate, made and
+# outside it, or not made
+IDENTICAL, AGREED, DISAGREED, REFUSED = 'identical', 'agreed', 'disagreed', 'refused'
+
 CONSUMED = ('plan', 'action', 'lead_prob')   # the slices whose values this tool reads by name: READS, and the lead held to the log
 
 
@@ -280,6 +284,10 @@ def provenance(run: dict, label: str = 'the run') -> list[str]:
   if run.get('mode') not in ('cadence', 'throughput'):
     problems.append('no statement of cadence or throughput')
   problems += _timing_problems(run)
+  inputs = run.get('inputs')
+  if run.get('format', FORMAT) < FORMAT and isinstance(inputs, dict) and 'logged' in inputs:
+    # as with the times: the format is what the file was written as, and a field added to it since was not written then
+    problems.append('a log named in a format that names none')
   reasons = verdict.get('problems')
   if not isinstance(verdict.get('passed'), bool) or not isinstance(reasons, list) or not all(isinstance(r, str) and r for r in reasons):
     problems.append('no verdict of the run it came from')
@@ -322,7 +330,8 @@ def evidence(run: dict) -> dict:
   needs more than outputs, whether the record carries what the claim rests on."""
   account: dict = run['timing'] if isinstance(run.get('timing'), dict) else timing.unavailable('the record carries no timing account')
   inputs: dict = run['inputs'] if isinstance(run.get('inputs'), dict) else {}
-  bound = isinstance(inputs.get('logged'), dict) and _sha256(inputs['logged'].get('sha256')) and _sha256(inputs['logged'].get('arrays_sha256'))
+  bound = (run.get('format', FORMAT) >= FORMAT and isinstance(inputs.get('logged'), dict) and _sha256(inputs['logged'].get('sha256'))
+           and _sha256(inputs['logged'].get('arrays_sha256')))
   why_unbound = ('the run was not made from a pack' if inputs.get('kind') != 'pack' else
                  "the record does not name the log its pack held when the run was made: outputs written before format 6 do not")
   return {'outputs_format': run.get('format', FORMAT), 'current_format': FORMAT,
@@ -495,7 +504,11 @@ def parity(a: dict, b: dict, warmup: int = 0, min_frames: int = MIN_FRAMES) -> d
   if not _whole(warmup) or not _whole(min_frames, 1):
     raise ValueError('warmup must not be negative and min_frames must be at least 1')
   problems = coverage(a, 'a') + coverage(b, 'b')
+  accounts = {side: run['timing'] if isinstance(run.get('timing'), dict) else timing.unavailable('the record carries no timing account')
+              for side, run in (('a', a), ('b', b))}
   result: dict = {'evidence': {'a': evidence(a), 'b': evidence(b)},
+                  # each side's account of its own times, whole or all null: a comparison says nothing of one side's timing from the other's
+                  'timing': accounts, 'timing_available_on_both_sides': all(account.get('available') is True for account in accounts.values()),
                   'frames_in_a': len(a['frame_id']), 'frames_in_b': len(b['frame_id']), 'warmup_frames_excluded': warmup,
                   'frames_compared': 0, 'slices': {}, 'identical': False, 'values_equal': False,
                   'claim': 'none: the runs were not compared'}
@@ -520,10 +533,11 @@ def parity(a: dict, b: dict, warmup: int = 0, min_frames: int = MIN_FRAMES) -> d
     result['runners'] = {'a': a['runner'], 'b': b['runner']}
   if not problems:
     x, y = a['outputs'][warmup:], b['outputs'][warmup:]
-    result['frames_compared'] = len(x)
     if len(x) < min_frames:
       problems.append(f"only {len(x)} frames to compare, fewer than {min_frames}")
+  disagreements: list[str] = []
   if not problems:
+    result['frames_compared'] = len(x)
     for name, (start, stop) in sorted(a['slices'].items(), key=lambda item: item[1]):
       if name in ('hidden_state', 'pad'):
         continue   # the hidden state stays on the backend and is zero in both; pad carries nothing
@@ -539,12 +553,24 @@ def parity(a: dict, b: dict, warmup: int = 0, min_frames: int = MIN_FRAMES) -> d
     result['identical'] = np.ascontiguousarray(x, '<f4').tobytes() == np.ascontiguousarray(y, '<f4').tobytes()
     if not result['slices']:
       problems.append('the layout names no output slice to compare')
-    problems += [f"slice {name} disagrees" for name, s in result['slices'].items() if not s['passed']]
-  if not problems:
+      result['frames_compared'] = 0
+    disagreements = [f"slice {name} disagrees" for name, s in result['slices'].items() if not s['passed']]
+  # Two ways of not passing, and they are not one: a comparison that was refused measured nothing and says nothing of
+  # the outputs; one that was made and found the outputs apart is a finding, with its figures in `slices`.
+  result['compared'] = not problems
+  if problems:
+    result['outcome'] = REFUSED
+  elif disagreements:
+    result['outcome'] = DISAGREED
+    result['claim'] = ('disagreement measured: the runs were compared and a slice is outside the gate (correlation and largest error, '
+                       + 'pooled by slice); the figures are in slices')
+  else:
+    result['outcome'] = IDENTICAL if result['identical'] else AGREED
     result['claim'] = ('identical: every compared value is the same, bit for bit' if result['identical'] else
                        'no disagreement found by a coarse gate (correlation and largest error, pooled by slice): not a claim that the outputs are the same')
-  result['problems'] = problems
-  result['passed'] = not problems
+  result['refusals'], result['disagreements'] = problems, disagreements
+  result['problems'] = problems + disagreements
+  result['passed'] = not result['problems']
   return result
 
 
@@ -681,7 +707,8 @@ def logged_binding(run: dict, pack: Pack) -> dict:
   recorded = inputs.get('logged')
   here = {'pack_logged_sha256': pack.logged_sha256, 'pack_arrays_sha256': pack.meta.get('arrays_sha256'),
           'pack_recorded_at_build': pack.logged_recorded}
-  if not (isinstance(recorded, dict) and _sha256(recorded.get('sha256')) and _sha256(recorded.get('arrays_sha256'))):
+  # the binding is the format's: a file of an older format never recorded one, whatever it has been given to say since
+  if run.get('format', FORMAT) < FORMAT or not (isinstance(recorded, dict) and _sha256(recorded.get('sha256')) and _sha256(recorded.get('arrays_sha256'))):
     return {'bound': False, 'run_logged_sha256': None, 'run_arrays_sha256': None, **here,
             'problem': 'the run does not record which log its pack held when it was made (outputs written before format 6 do not): '
                        + 'compared with a log it is not bound to, it is not evidence'}

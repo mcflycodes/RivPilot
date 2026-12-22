@@ -53,21 +53,38 @@ tool that is not a git checkout and so cannot name its revision.
 An outputs file also keeps the times of its frames (when each was due, sent and answered, relative to the start
 of the run) and the account those times give: the rate, the thresholds, the cadence kept and, at a comma's rate,
 the handovers. The account is worked out again from the times whenever the file is read, by `compare` as by anything
-else, and a file whose account is not what its times give is not compared. A cadence run is not written without
+else, and a file whose account is not what its times give is not compared. A frame's times are also held to each
+other, as the whole microseconds the loop took them in: a frame is sent inside its slot and after the frame before
+it was done with, and its time from the slot to the reply is its time from the slot to the send and from the send
+to the reply. A time moved by a microsecond is a file that is not read; kept as floats, less than that is no
+difference. A cadence run is not written without
 them. `compare` carries the account into its own report, with an `evidence` block that says, for a program to read,
 what the file can be evidence of: its format, whether it has a timing account, whether a cadence claim or a
-handover claim can be made from it and what that claim is, and whether it names the log it was made beside.
+handover claim can be made from it and what that claim is, and whether it names the log it was made beside. A
+parity carries both files' accounts (`parity.timing.a` and `.b`) and says whether both have one: the cadence one
+side kept is not the comparison's.
+
+A parity that does not pass says which of two things happened, in `outcome`. `refused`: the comparison was not
+made, `frames_compared` is 0, there are no figures, and the reasons are in `refusals`. `disagreed`: it was made,
+every slice was measured, the figures are in `slices`, and what is outside the gate is in `disagreements`. The
+command prints `REJECTED:` for the first and `DISAGREED:` with the figures for the second. Both exit 1; a pass is
+`identical` or `agreed`.
 
 **Files of the previous format (5)** kept no times and named no log. They are still read for what they do show:
 parity of their outputs. In a comparison's report their timing account is there with every field null and the
 reason, the cadence and handover claims are marked unavailable, and they are not compared with a log (see
 "Replaying recorded drives"). Nothing is written into an old file and none needs to be made again for parity.
+The rule is the format's and not a field's: a format 5 file that has since been given a timing account or a log to
+name is not what was written, and is not read.
 
 Everything a request can be refused for here is refused before a backend is made: the pack is opened and its
 hashes checked, the frame count, `--warmup` and `--state-check` are held to each other, the rate and the length of
-the run are checked, and the result paths are checked, all before a link is dialed. Making a link backend reaches
+the run are checked, and the result paths are checked, all before a link is dialed. The result paths are checked
+against each other as they resolve: `--out` and `--save-outputs` that name one file, by any spelling or through a
+link, or of which one would be a directory holding the other, are refused. Making a link backend reaches
 a server, and asks it for an engine; a request that was never going to run asks a server for nothing. Only whether
-the pack's frames are the shape the model takes waits for the backend, which alone can say.
+the pack's frames are the shape a real model takes waits for the backend, which alone can say; the stand-in's shape
+is this tool's own, and a pack of another shape is refused for it here.
 
 The inputs are identified three times over, because a run does not always send what it was asked to:
 
@@ -459,6 +476,8 @@ Provenance has to add up, not only be present:
   `hidden_state` and `pad`, which are never read, may), and the slices read by name (`plan`, `action`,
   `lead_prob`) share their values with no other slice: an action laid inside the hidden range would be read as a
   request of zero, and one laid inside the plan would be the plan's numbers read twice;
+- a model's slices are spans of its output as the model gives them: a bound past the output, a negative bound or
+  a step is refused, and is not first brought inside the output and then found to be inside it;
 - a slice that is read has a width a known layout gives it: a plan is 495 values, or 990 with its deviations, an
   action 2, or 4 with its. The values are read from the front of the slice; a slice of any other width does not
   say which of its values those are, and is refused;
@@ -487,7 +506,9 @@ result says in its `claim`. It is not a statement that a Mac computes what the C
 A pack has two identities. One is of what a backend is sent: the frame ids, the packed inputs and the camera
 frames. The other is of what the car logged for those frames (`logged_sha256` in `pack.json`: every logged field
 by name, type, shape and bytes). Two packs can share the first and differ in the second, so a run made from a pack
-records both when it is made, and `bench` prints them. A comparison with a log is made only with the pack whose
+records both when it is made, and `bench` prints them, each called what it is: the `source` (the whole pack), what
+was `asked for` (the frames of it requested, as a set) and what was `sent` (the frames a backend took), then the
+log beside the source. The three input hashes are the same frames only in a whole run of a whole pack. A comparison with a log is made only with the pack whose
 log the run recorded, and reports the hashes on both sides (`logged_binding`); against any other log no figure is
 given. A run whose record names no log, as every outputs file of format 5 is, is bound to none and is not compared
 with one: the comparison would rest on the pack still holding what it held then. A pack made before the log had

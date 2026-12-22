@@ -350,6 +350,7 @@ def account_problems(recorded: Any, frames: list[Frame] | None = None) -> list[s
   if [f.index for f in frames] != sorted({f.index for f in frames}) or any(f.index < 0 for f in frames):
     return ['the frames kept with the timing account are not in the order of the run']
   problems = []
+  clear_us = 0   # when the loop was last free to send: nothing is sent before what was sent before it is done with
   for f in frames:
     # a time is a finite number that is not negative, and an answered frame has the times it was judged by
     values = [v for v in (f.slot_s, f.sent_s, f.latency_ms, f.slot_latency_ms, f.waited_ms) if v is not None]
@@ -363,6 +364,10 @@ def account_problems(recorded: Any, frames: list[Frame] | None = None) -> list[s
       problems.append(f"frame {f.index} is {f.status} and was answered {f.slot_latency_ms} ms from its slot")
     elif thresholds.rate_hz > 0 and round(f.slot_s * 1e6) != thresholds.slot_us(f.index):
       problems.append(f"frame {f.index} was not due when its slot at {thresholds.rate_hz:g} Hz is")
+    else:
+      wrong, clear_us = _times_problem(f, thresholds, clear_us)
+      if wrong:
+        problems.append(f"frame {f.index} {wrong}")
     if len(problems) == 3:
       break
   if problems:
@@ -372,6 +377,33 @@ def account_problems(recorded: Any, frames: list[Frame] | None = None) -> list[s
   if differing:
     return [f"the timing account is not what its frames give: {', '.join(differing)} differ"]
   return []
+
+
+def _times_problem(f: Frame, thresholds: Thresholds, clear_us: int) -> tuple[str | None, int]:
+  """Do one frame's times agree with each other, with its slot and with the frames before it? The loop takes every
+  time as a whole number of microseconds from the run's start and keeps the differences, so they add up exactly;
+  kept as float seconds and milliseconds, each is held to the microsecond it rounds to, and to no finer than that.
+  Returns what is wrong, and when the loop was next free to send."""
+  if f.sent_s is None:
+    return None, clear_us
+  sent_us, slot_us = round(f.sent_s * 1e6), thresholds.slot_us(f.index)
+  took_us = None if f.latency_ms is None else round(f.latency_ms * 1e3)
+  waited_us = None if f.waited_ms is None else round(f.waited_ms * 1e3)
+  if took_us is not None and waited_us is not None:
+    return 'has a time to its reply and a time waited for none', clear_us
+  if sent_us < clear_us:
+    return 'was sent before the frame before it was done with', clear_us
+  if thresholds.rate_hz > 0:
+    # the loop sends once its clock reads the slot and not before; the one microsecond is the rounding of that reading
+    if not slot_us - 1 <= sent_us < thresholds.slot_us(f.index + 1):
+      return f"was sent {sent_us - slot_us} us from the start of its slot, outside it", clear_us
+    if (took_us is None) != (f.slot_latency_ms is None):
+      return 'has one of its two times to a reply and not the other', clear_us
+    if took_us is not None and f.slot_latency_ms is not None and round(f.slot_latency_ms * 1e3) != sent_us - slot_us + took_us:
+      return 'was answered at one time from its slot and at another from its send', clear_us
+  elif f.slot_latency_ms is not None:
+    return 'has a time from a slot in a run that had none', clear_us
+  return None, sent_us + (took_us or 0) + (waited_us or 0)
 
 
 def summarize(frames: list[Frame], thresholds: Thresholds, warmup: int = 10) -> dict:

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from tools.rivpilot.jetlink_bench import pins, private, runner, timing
-from tools.rivpilot.jetlink_bench.backends import SYNTHETIC_NBYTES, SYNTHETIC_SHA256, Backend, BackendError, LinkBackend, ReferenceBackend
+from tools.rivpilot.jetlink_bench.backends import SYNTHETIC_LAYOUT, SYNTHETIC_NBYTES, SYNTHETIC_SHA256, Backend, BackendError, LinkBackend, ReferenceBackend
 from tools.rivpilot.jetlink_bench.backends import SplitReferenceBackend, SyntheticBackend
 from tools.rivpilot.jetlink_bench.compare import REPORTED_BY_SERVER, STAND_IN, VERIFIED_LOCALLY
 
@@ -199,10 +199,26 @@ def _backend(args, pinned: dict) -> tuple[Backend, dict[str, str], str]:
 
 
 def _fresh(*paths: str | None) -> None:
-  """Refuse now, before any work, a result path that is inside the checkout or already taken."""
+  """Refuse now, before any work, a result path that is inside the checkout, already taken, under something that is
+  not a directory, or in the way of another result of the same run. The paths are compared as they resolve: two
+  spellings of one file, or of it through a link, are one file, and it would be written once and then refused."""
+  resolved: list[tuple[str, Path]] = []
   for path in paths:
-    if path and private.outside_checkout(path).exists():
+    if not path:
+      continue
+    place = private.outside_checkout(path)
+    if place.exists():
       raise SystemExit(f"{path} exists: results are never overwritten, choose a new path")
+    blocked = next((parent for parent in place.parents if parent.exists() and not parent.is_dir()), None)
+    if blocked is not None:
+      raise SystemExit(f"{path} cannot be written: {blocked} is not a directory")
+    for other, taken in resolved:
+      if place == taken:
+        raise SystemExit(f"{other} and {path} are the same file ({place}): each result needs a path of its own")
+      if place in taken.parents or taken in place.parents:
+        inner, outer = (other, path) if place in taken.parents else (path, other)
+        raise SystemExit(f"{inner} lies under {outer}: one result cannot be a file and the directory that holds another")
+    resolved.append((path, place))
 
 
 def cmd_bench(args) -> int:
@@ -246,6 +262,10 @@ def cmd_bench(args) -> int:
     inputs = source.describe()
     if not inputs['continuity']['continuous']:
       raise SystemExit('the pack is not one continuous stretch: ' + '; '.join(inputs['continuity']['problems']))
+    # the stand-in's frames are this tool's own, whichever side of a link it runs on: no server has to be asked their shape
+    stand_in = args.backend == 'synthetic' or (args.backend == 'link' and args.stand_in)
+    if stand_in and source.warped_shape != tuple(SYNTHETIC_LAYOUT.warped_shape):
+      raise SystemExit(f"the pack holds {source.warped_shape} frames, the model takes {tuple(SYNTHETIC_LAYOUT.warped_shape)}")
   else:
     inputs = {'source': 'synthetic random frames'}
   available = len(source) if source is not None else args.n or 1200
@@ -266,7 +286,7 @@ def cmd_bench(args) -> int:
     return 2
   try:
     if source is not None:
-      if source.warped_shape != backend.layout.warped_shape:   # the one thing only the backend can say
+      if source.warped_shape != backend.layout.warped_shape:   # for a real model, the one thing only the backend can say
         raise SystemExit(f"the pack holds {source.warped_shape} frames, the model takes {backend.layout.warped_shape}")
     else:
       source = runner.SyntheticSource(backend.layout, available, args.seed)
@@ -306,7 +326,10 @@ def cmd_bench(args) -> int:
   _say(f"model files: {verification}")
   logged: Any = inputs.get('logged')
   if logged:
-    _say(f"pack: frames and inputs sent {inputs['source_sha256'][:16]}; the log beside them {logged['sha256'][:16]} (arrays {logged['arrays_sha256'][:16]})")
+    # three hashes of inputs, each called what it is: the whole pack, the frames of it asked for, the frames a backend took
+    _say(f"pack: source {inputs['source_sha256'][:16]} ({inputs['source_frames']} frames); asked for {inputs['sha256'][:16]} ({requested} frames);",
+         f"sent {(inputs['sent_sha256'] or 'nothing')[:16]} ({inputs['frames_sent']} frames)")
+    _say(f"the log beside the source: {logged['sha256'][:16]} (arrays {logged['arrays_sha256'][:16]})")
   counts = ', '.join(f"{k} {v}" for k, v in summary['counts'].items() if v)
   _say(f"{summary['mode']} run, {summary['frames']} of {requested} frames at {args.rate:g} Hz: {counts}")
   _say(f"frames: {requested} asked for, {inputs['frames_sent']} sent, {inputs['frames_skipped']} skipped, {inputs['frames_not_reached']} not reached,",
@@ -438,16 +461,28 @@ def cmd_compare(args) -> int:
     private.write_json(args.out, result)
   else:
     print(private.dumps(result))
-  problems = result.get('parity', {}).get('problems', []) + result.get('versus_logged', {}).get('problems', [])
+  parity = result.get('parity', {})
   for what, claim in (('timing', result['evidence']['timing']), ('logged binding', result['evidence']['logged_binding'])):
     if not claim['available']:
       _say(f"note: {what} unavailable: {claim['reason']}")
+  if parity:
+    other = parity['evidence']['b']['timing']
+    if not other['available']:
+      _say(f"note: timing of the outputs compared against unavailable: {other['reason']}")
+    if parity['outcome'] == compare.DISAGREED:
+      # measured, and found apart: the figures are in the report. Not the same thing as a comparison that was not made
+      _say(f"parity measured over {parity['frames_compared']} frames:", '; '.join(
+        f"{name} max abs error {s['max_abs_error']:.3g} of {s['largest_value']:.3g}"
+        + ('' if s['correlation'] is None else f", correlation {s['correlation']:.4f}") for name, s in parity['slices'].items() if not s['passed']))
   bound = result.get('versus_logged', {}).get('logged_binding')
   if bound and bound['bound']:
     _say(f"the log compared with: {bound['pack_logged_sha256'][:16]} (arrays {bound['pack_arrays_sha256'][:16]}), the one the run was made beside")
+  for problem in parity.get('disagreements', []):
+    _say(f"DISAGREED: {problem}")
+  problems = parity.get('refusals', []) + result.get('versus_logged', {}).get('problems', [])
   for problem in problems:
     _say(f"REJECTED: {problem}")
-  return 1 if problems else 0
+  return 1 if problems or parity.get('disagreements') else 0
 
 
 def main(argv: list[str] | None = None) -> int:
