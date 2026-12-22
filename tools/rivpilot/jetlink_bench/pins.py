@@ -66,12 +66,44 @@ def verify_checkout(directory: str | Path, pins: dict | None = None) -> str:
   commit = git('rev-parse', 'HEAD')
   if commit != pin['commit']:
     raise PinError(f"JetLink checkout is at {commit[:12]}, the pin is {pin['commit'][:12]} ({pin['tag']})")
-  # modified, untracked and ignored files alike: only the bytecode Python writes beside its sources is let through
-  changed = [line for line in git('status', '--porcelain', '--ignored', '--untracked-files=all', '--', 'jetlink').splitlines()
-             if '__pycache__/' not in line]
-  if changed:
-    raise PinError("JetLink checkout has files under jetlink/ that are not the pinned ones:\n" + '\n'.join(changed))
+  # Every file under jetlink/ is held to the blob the pinned commit names, by its own bytes. `git status` is not
+  # asked: it believes the index, and an index entry flagged assume-unchanged or skip-worktree hides an edit.
+  tracked: dict[str, str] = {}
+  for entry in git('ls-tree', '-r', '-z', commit, '--', 'jetlink').split('\0'):
+    if entry.strip():
+      described, _, name = entry.partition('\t')
+      mode, _kind, blob = described.split()
+      tracked[name] = '' if mode == '120000' else blob
+  package = directory / 'jetlink'
+  if not tracked or package.is_symlink() or not package.is_dir():
+    raise PinError(f"{directory} has no jetlink/ package of the pinned commit")
+  problems, present = [], set()
+  for path in sorted(package.rglob('*')):
+    relative = path.relative_to(directory)
+    if '__pycache__' in relative.parts:
+      continue   # bytecode caches are never read: import_jetlink points Python's cache somewhere empty
+    name = relative.as_posix()
+    if path.is_symlink():
+      problems.append(f"{name}: a symlink")
+    elif path.is_file():
+      present.add(name)
+      if name not in tracked:
+        problems.append(f"{name}: not in the pinned commit")
+      elif git_blob(path.read_bytes(), len(tracked[name])) != tracked[name]:
+        problems.append(f"{name}: not the pinned content")
+    elif not path.is_dir():
+      problems.append(f"{name}: not a regular file")
+  problems += [f"{name}: missing" for name in sorted(set(tracked) - present)]
+  if problems:
+    raise PinError("JetLink checkout has files under jetlink/ that are not the pinned ones:\n" + '\n'.join(problems))
   return commit
+
+
+def git_blob(data: bytes, hex_length: int = 40) -> str:
+  """The id git gives a file's content, computed here."""
+  digest = hashlib.sha1(usedforsecurity=False) if hex_length == 40 else hashlib.sha256()
+  digest.update(b'blob %d\0' % len(data) + data)
+  return digest.hexdigest()
 
 
 def fetch_checkout(directory: str | Path, pins: dict | None = None) -> str:

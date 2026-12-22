@@ -11,12 +11,13 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 from tools.rivpilot.jetlink_bench import backends, cli, compare, pins, private, runner, timing
 from tools.rivpilot.jetlink_bench.backends import SYNTHETIC_LAYOUT, Backend, BackendError, ReferenceBackend, Reply, SyntheticBackend
-from tools.rivpilot.jetlink_bench.backends import SyntheticModel, zero_hidden
+from tools.rivpilot.jetlink_bench.backends import SYNTHETIC_NBYTES, SYNTHETIC_SHA256, SyntheticModel, zero_hidden
 from tools.rivpilot.jetlink_bench.pack import Pack, PackWriter, continuity
 from tools.rivpilot.jetlink_bench.segment import accel_from_plan, lateral_timing, warp_frame, warp_plane
 
@@ -57,6 +58,22 @@ class Case(unittest.TestCase):
 
 def statuses(frames) -> list[str]:
   return [f.status for f in frames]
+
+
+RUNNER = {'revision': 'a' * 40, 'dirty': False, 'package_sha256': 'c' * 64, 'run_id': 'unit'}
+
+
+def refused_by_parser(*argv: str) -> str:
+  """The reason argparse gave for refusing these arguments (it exits with status 2 and says why on stderr)."""
+  stderr = io.StringIO()
+  with contextlib.redirect_stderr(stderr):
+    try:
+      cli.main(list(argv))
+    except SystemExit as e:
+      if e.code == 2:
+        return stderr.getvalue().strip().splitlines()[-1].split('error: ', 1)[-1]
+      raise
+  raise AssertionError(f"{argv} was accepted")
 
 
 def strict_json(text: str):
@@ -450,8 +467,8 @@ class TestRunVerdict(Case):
     self.assert_in('needs a paced run', runner.verdict(frames, 20, unpaced, require_hold=True)['problems'][0])
     with self.assertRaisesRegex(SystemExit, 'needs a paced run'):
       cli.main(['bench', '--backend', 'synthetic', '--rate', '0', '--require-hold'])
-    with self.assertRaisesRegex(SystemExit, 'must be positive'):
-      cli.main(['bench', '--backend', 'synthetic', '--n', '0', '--require-hold'])
+    refusal = refused_by_parser('bench', '--backend', 'synthetic', '--n', '0', '--require-hold')
+    self.assertEqual(refusal, "argument --n: '0' is out of range: it must be at least 1")
 
 
 class ForgetfulBackend(SyntheticBackend):
@@ -851,11 +868,13 @@ class TestCompare(Case):
   SLICES = {'plan': (0, 990), 'lead_prob': (990, 993), 'hidden_state': (993, 1000)}
   MODEL = {'onnx': 'a' * 64}
 
-  def run_data(self, outputs: np.ndarray, inputs: str = 'i' * 64, first: int = 500, **changes) -> dict:
+  def run_data(self, outputs: np.ndarray, inputs: str = 'e' * 64, first: int = 500, **changes) -> dict:
     n = len(outputs)
     run = {'outputs': outputs, 'frame_id': np.arange(n) + first, 'status': np.array([timing.OK] * n, dtype='U16'), 'slices': dict(self.SLICES),
-           'output_nelem': 1000, 'hidden_range': (993, 1000), 'name': 'unit', 'backend': {}, 'inputs': {'sha256': inputs, 'frames_sent': n},
-           'model': dict(self.MODEL), 'runner': {}, 'frames_requested': n, 'mode': 'throughput'}
+           'output_nelem': 1000, 'hidden_range': (993, 1000), 'name': 'unit', 'backend': {},
+           'inputs': {'sha256': inputs, 'source_sha256': inputs, 'frames_sent': n, 'source_frames': n, 'kind': 'pack', 'recorded': True},
+           'model': dict(self.MODEL), 'verification': compare.VERIFIED_LOCALLY, 'runner': dict(RUNNER), 'frames_requested': n,
+           'mode': 'throughput', 'verdict': {'passed': True, 'problems': []}}
     run.update(changes)
     return run
 
@@ -880,7 +899,7 @@ class TestCompare(Case):
     # two unrelated runs that happen to share one frame id, on which they even agree
     other = self.rng.normal(size=(40, 1000)).astype(np.float32)
     other[0] = self.outputs[39]
-    result = compare.parity(self.run_data(self.outputs), self.run_data(other, inputs='j' * 64, first=539))
+    result = compare.parity(self.run_data(self.outputs), self.run_data(other, inputs='f' * 64, first=539))
     self.assertFalse(result['passed'])
     self.assertEqual((result['frames_compared'], result['slices']), (0, {}))
     self.assert_in('the two runs answer different inputs', result['problems'])
@@ -908,7 +927,7 @@ class TestCompare(Case):
   def test_incomplete_coverage_fails_parity(self):
     truncated = self.run_data(self.outputs[:25], frames_requested=40)
     result = compare.parity(self.run_data(self.outputs), truncated)
-    self.assert_in('b: 25 frames recorded of 40 asked for', result['problems'])
+    self.assert_in('b: 25 frames recorded of 40 asked for (25 sent)', result['problems'])
     both_short = compare.parity(self.run_data(self.outputs[:4]), self.run_data(self.outputs[:4].copy()))
     self.assert_in('only 4 frames to compare, fewer than 10', both_short['problems'])
     self.assert_in('only 5 frames to compare', ' '.join(compare.parity(self.run_data(self.outputs), self.run_data(self.outputs.copy()), warmup=35)['problems']))
@@ -918,7 +937,7 @@ class TestCompare(Case):
     moved = self.run_data(self.outputs.copy(), slices={'plan': (0, 990), 'lead_prob': (991, 994), 'hidden_state': (994, 1000)})
     self.assert_in('the two runs lay their outputs out differently', compare.parity(self.run_data(self.outputs), moved)['problems'])
     other_model = self.run_data(self.outputs.copy(), model={'onnx': 'b' * 64})
-    self.assert_in('not known to be the same model files', ' '.join(compare.parity(self.run_data(self.outputs), other_model)['problems']))
+    self.assert_in('are not the same model files', ' '.join(compare.parity(self.run_data(self.outputs), other_model)['problems']))
     unknown = compare.parity(self.run_data(self.outputs, model={}), self.run_data(self.outputs.copy(), model={}))
     self.assertFalse(unknown['passed'])
     wrong_width = self.run_data(self.outputs[:, :900].copy())
@@ -998,20 +1017,21 @@ class TestCompare(Case):
     with tempfile.TemporaryDirectory() as directory:
       path = Path(directory) / 'out.npz'
       inputs = runner.input_identity(runner.SyntheticSource(SYNTHETIC_LAYOUT, 2), 2)
-      args = ([7, 8], [timing.OK, timing.LATE], SYNTHETIC_LAYOUT, {'backend': 'synthetic'}, inputs, {'synthetic': 'synthetic'},
-              {'revision': 'r', 'dirty': False}, 2, 'cadence')
+      args = ([7, 8], [timing.OK, timing.LATE], SYNTHETIC_LAYOUT, {'backend': 'synthetic'}, inputs, {'synthetic': SYNTHETIC_SHA256},
+              dict(RUNNER, revision='r'), 2, 'cadence', {'passed': True, 'problems': []}, compare.STAND_IN)
       compare.save_outputs(path, outputs, *args)
       loaded = compare.load_outputs(path)
       self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
       with self.assertRaises(FileExistsError):
         compare.save_outputs(path, outputs, *args)
-      with self.assertRaisesRegex(ValueError, 'identity of the inputs'):
+      with self.assertRaisesRegex(ValueError, 'no identity of the inputs'):
         compare.save_outputs(Path(directory) / 'anonymous.npz', outputs, *args[:4], {}, *args[5:])
+      self.assertFalse((Path(directory) / 'anonymous.npz').exists())
       # a file from before outputs said what they answer cannot be compared
       old = Path(directory) / 'old.npz'
       np.savez_compressed(old, outputs=outputs, frame_id=np.array([7, 8]), status=np.array(['ok', 'late']),
                           meta=json.dumps({'name': 'x', 'output_slices': {}, 'hidden_range': None, 'backend': {}}))
-      with self.assertRaisesRegex(ValueError, 'do not say which inputs'):
+      with self.assertRaisesRegex(ValueError, 'lack the verdict of their run'):
         compare.load_outputs(old)
     np.testing.assert_array_equal(loaded['outputs'], outputs)
     self.assertEqual((list(loaded['frame_id']), loaded['slices']['hidden_state'], loaded['hidden_range']), ([7, 8], (48, 64), (48, 64)))
@@ -1024,6 +1044,11 @@ class TestCompare(Case):
     self.assertEqual(whole['sha256'], source.identity()['sha256'])
     self.assertNotEqual(whole['sha256'], part['sha256'])
     self.assertEqual((part['source_sha256'], part['frames_sent']), (whole['sha256'], 20))
+    # the identity is of the frames themselves: the first 20 of 30 are the same input as a source of exactly those 20
+    self.assertEqual(part['sha256'], runner.input_identity(runner.SyntheticSource(SYNTHETIC_LAYOUT, 20), 20)['sha256'])
+    self.assertEqual((whole['kind'], whole['recorded']), ('synthetic', False))
+    with self.assertRaises(ValueError):
+      runner.input_identity(source, 31)
     self.assertNotEqual(source.identity()['sha256'], runner.SyntheticSource(SYNTHETIC_LAYOUT, 30, seed=1).identity()['sha256'])
 
 
@@ -1051,7 +1076,8 @@ class TestCommandLine(Case):
       self.assertRegex(report['runner']['package_sha256'], r'^[0-9a-f]{64}$')
       self.assertRegex(report['runner']['run_id'], r'^[0-9a-f]{32}$')
       self.assert_in('dirty', report['runner'])
-      self.assertEqual((report['inputs']['frames_sent'], report['model']['files']), (30, {'synthetic': 'synthetic'}))
+      self.assertEqual((report['inputs']['frames_sent'], report['model']['files']), (30, {'synthetic': SYNTHETIC_SHA256}))
+      self.assertEqual((report['model']['verification'], report['inputs']['kind'], report['inputs']['recorded']), (compare.STAND_IN, 'synthetic', False))
       self.assertRegex(report['inputs']['sha256'], r'^[0-9a-f]{64}$')
       for name in ('a.json', 'a.npz'):
         self.assertEqual(stat.S_IMODE((d / name).stat().st_mode), 0o600)
@@ -1090,6 +1116,380 @@ class TestCommandLine(Case):
     self.assertEqual(report['summary']['mode'], 'cadence')
     self.assertEqual(code, 0 if report['verdict']['passed'] else 1)
     self.assertIsNotNone(report['summary']['slot_to_reply_ms'])
+
+
+class TestFailClosed(Case):
+  """One frame with no valid answer is a hole in the evidence: the run is rejected, with or without --require-hold."""
+
+  def test_one_missing_or_not_finite_reply_among_thirty_rejects_the_run(self):
+    for fault, hold, said in (('missing', 0.1, '1 frames got no reply'), ('missing', 0.2, '1 frames got no reply'),
+                              ('not_finite', 0.2, '1 frames got an output that is not finite')):
+      frames, _ = paced(faults={10: fault}, n=30, hold_s=hold)
+      self.assertEqual(sum(f.status in (timing.MISSING, timing.NOT_FINITE) for f in frames), 1)
+      for require_hold in (False, True):
+        verdict = runner.verdict(frames, 30, THRESHOLDS, require_hold=require_hold)
+        self.assertFalse(verdict['passed'], (fault, hold, require_hold))
+        self.assert_in(said, ' '.join(verdict['problems']))
+
+  def test_late_replies_alone_are_left_to_the_handover_rules(self):
+    frames, _ = paced(lambda index: 48.0 if index in (5, 20) else 30.0, n=30)
+    self.assertEqual(statuses(frames).count(timing.LATE), 2)
+    self.assertTrue(runner.verdict(frames, 30, THRESHOLDS, require_hold=True)['passed'])
+
+  def test_a_rate_that_is_not_a_number_is_never_a_passing_run(self):
+    frames, _ = paced(n=30)
+    for rate in (float('nan'), float('inf'), -1.0):
+      thresholds = timing.Thresholds(rate_hz=rate)
+      for require_hold in (False, True):
+        self.assertFalse(runner.verdict(frames, 30, thresholds, require_hold=require_hold)['passed'], rate)
+      with self.assertRaisesRegex(ValueError, 'neither a pace nor none'):
+        runner.run(SyntheticBackend(sleep=lambda s: None), runner.SyntheticSource(SYNTHETIC_LAYOUT, 5), thresholds)
+    with self.assertRaisesRegex(ValueError, 'is not a wait'):
+      runner.run(SyntheticBackend(sleep=lambda s: None), runner.SyntheticSource(SYNTHETIC_LAYOUT, 5), THRESHOLDS, hold_s=float('nan'))
+
+  def test_numbers_on_the_command_line_are_finite_and_in_range(self):
+    bench = ('bench', '--backend', 'synthetic', '--n', '30')
+    for flag, value, why in (('--rate', 'nan', 'not a finite number'), ('--rate', 'inf', 'not a finite number'), ('--rate', '-1', 'at least 0'),
+                             ('--hold', 'nan', 'not a finite number'), ('--hold', '0', 'greater than 0'), ('--state-tolerance', 'nan', 'not a finite'),
+                             ('--state-tolerance', '-1', 'at least 0'), ('--synthetic-latency-ms', 'nan', 'not a finite'),
+                             ('--synthetic-latency-ms', 'inf', 'not a finite'), ('--warmup', '-5', 'at least 0'), ('--state-check', '-3', 'at least 0'),
+                             ('--n', '0', 'at least 1'), ('--n', '1.5', 'not a whole number'), ('--threads', '0', 'at least 1'),
+                             ('--port', '70000', 'at most 65535'), ('--seed', '-1', 'at least 0'), ('--nbytes', '0', 'at least 1')):
+      for extra in ((), ('--require-hold',)):
+        self.assert_in(why, refused_by_parser(*bench, flag, value, *extra), (flag, value))
+    for flag, value in (('--warmup', '-1'), ('--parity-warmup', '-1'), ('--min-frames', '0')):
+      self.assert_in('out of range', refused_by_parser('compare', 'x.npz', '--against', 'y.npz', flag, value))
+    for flag, value in (('--skip-frames', '-1'), ('--max-frames', '0'), ('--lat-action-t', 'nan'), ('--long-action-t', '0')):
+      self.assertTrue(refused_by_parser('make-pack', 'seg', '--out', 'x', flag, value))
+    self.assert_in('not a finite', refused_by_parser('loopback', '--jetlink-dir', 'x', '--latency-ms', 'nan'))
+    # counts that only make sense against the run's length
+    with self.assertRaisesRegex(SystemExit, 'leaves none of the 30 frames to time'):
+      cli.main([*bench, '--rate', '0', '--warmup', '30'])
+    with self.assertRaisesRegex(SystemExit, '--state-check 31'):
+      cli.main([*bench, '--rate', '0', '--state-check', '31'])
+    with self.assertRaisesRegex(SystemExit, '--state-check 1'):
+      cli.main([*bench, '--rate', '0', '--state-check', '1'])
+    # the same refusals for a caller that builds its arguments by hand and never meets the parser
+    for name, value in (('rate', float('nan')), ('hold', float('nan')), ('state_tolerance', float('inf'))):
+      args = types.SimpleNamespace(rate=20.0, n=30, hold=None, state_tolerance=0.0, synthetic_latency_ms=0.0, require_hold=True)
+      setattr(args, name, value)
+      with self.assertRaisesRegex(SystemExit, 'every number must be finite'):
+        cli.cmd_bench(args)
+
+
+class TestAtomicReset(Case):
+  """A reset is part of its frame. If the frame is rejected, the reset did not happen."""
+  SOURCE = runner.SyntheticSource(SYNTHETIC_LAYOUT, 8)
+
+  def rejected_reset_leaves_no_trace(self, make, spoil, state_of):
+    clean = make()
+    spoiled = make()
+    expected = [clean[0].infer(*self.SOURCE.get(i), reset=i == 0, hold_s=1).output for i in range(4)]
+    got = [spoiled[0].infer(*self.SOURCE.get(i), reset=i == 0, hold_s=1).output for i in range(2)]
+    before = state_of(spoiled)
+    self.assertTrue(any(value.any() for value in before.values()))
+    spoil(spoiled, True)
+    self.assertTrue(spoiled[0].infer(*self.SOURCE.get(6), reset=True, hold_s=1).not_finite)
+    after = state_of(spoiled)
+    for name, value in before.items():
+      np.testing.assert_array_equal(after[name], value, err_msg=name)
+    spoil(spoiled, False)
+    got += [spoiled[0].infer(*self.SOURCE.get(i), reset=False, hold_s=1).output for i in (2, 3)]
+    for a, b in zip(expected, got, strict=True):
+      np.testing.assert_array_equal(a, b)
+    # and a reset on a frame that is accepted does reset
+    fresh = make()
+    np.testing.assert_array_equal(spoiled[0].infer(*self.SOURCE.get(0), reset=True, hold_s=1).output,
+                                  fresh[0].infer(*self.SOURCE.get(0), reset=True, hold_s=1).output)
+
+  def test_stateful(self):
+    helper = TestRecurrentState()
+    self.rejected_reset_leaves_no_trace(helper.stateful, lambda made, on: setattr(made[1], 'spoil', 'next_state_b' if on else None),
+                                        lambda made: {name: value.copy() for name, value in made[0].state.items()})
+
+  def test_queued(self):
+    helper = TestRecurrentState()
+    self.rejected_reset_leaves_no_trace(helper.queued, lambda made, on: setattr(made[1], 'spoil', 'outputs' if on else None),
+                                        lambda made: {'img_q': made[2].img_q.copy(), 'prev_feat': made[2].prev_feat.copy()})
+
+  def split(self):
+    layout = backends.Layout(name='split', warped_shape=SYNTHETIC_LAYOUT.warped_shape, packed_nelem=12, output_nelem=16, hidden_range=(2, 6),
+                             output_slices={'hidden_state': (2, 6), 'plan': (10, 16)})
+    height, width = layout.warped_shape[-2:]
+
+    def see(feed):
+      mean = feed['img'].astype(np.float32).mean() / 255 + feed['big_img'].astype(np.float32).mean() / 255
+      return {'outputs': np.full((1, 10), mean, np.float32) + np.arange(10, dtype=np.float32)}
+
+    def decide(feed):
+      return {'outputs': np.full((1, 6), feed['features_buffer'].sum() + feed['desire_pulse'].sum(), np.float32)}
+
+    images = [FakeTensor(name, 'tensor(uint8)', (1, 12, height, width)) for name in ('img', 'big_img')]
+    vision = FakeSession(images, ['outputs'], see)
+    policy = FakeSession([FakeTensor('desire_pulse', 'tensor(float)', (1, 3, 8)), FakeTensor('traffic_convention', 'tensor(float)', (1, 2)),
+                          FakeTensor('features_buffer', 'tensor(float)', (1, 3, 4))], ['outputs'], decide)
+    backend = backends.SplitReferenceBackend.__new__(backends.SplitReferenceBackend)
+    backend.vision, backend.policy, backend.layout, backend.info = vision, policy, layout, {}
+    backend.hidden, backend.steps, backend.feat_dim, backend.desire_len, backend.takes_action_t = (2, 6), 3, 4, 8, False
+    backend.img_q, backend.feat_q, backend.desire_q = backend._empty()
+    return backend, policy
+
+  def test_split(self):
+    self.rejected_reset_leaves_no_trace(self.split, lambda made, on: setattr(made[1], 'spoil', 'outputs' if on else None),
+                                        lambda made: {'img_q': made[0].img_q.copy(), 'feat_q': made[0].feat_q.copy(), 'desire_q': made[0].desire_q.copy()})
+
+  def test_synthetic(self):
+    for fault in ('not_finite', 'missing'):
+      backend = SyntheticBackend(faults={2: fault}, sleep=lambda s: None)
+      for i in range(2):
+        backend.infer(*self.SOURCE.get(i), reset=i == 0, hold_s=1)
+      before = backend.model.state.copy()
+      self.assertIsNone(backend.infer(*self.SOURCE.get(6), reset=True, hold_s=1).output)
+      np.testing.assert_array_equal(backend.model.state, before)
+
+  def test_the_run_keeps_asking_for_its_reset_until_a_frame_is_accepted(self):
+    seen: list[bool] = []
+
+    class Watching(SyntheticBackend):
+      def infer(self, frame_id, warped, packed, reset, hold_s):
+        seen.append(reset)
+        return super().infer(frame_id, warped, packed, reset, hold_s)
+
+    stale = Watching(faults={0: 'not_finite', 1: 'not_finite'}, sleep=lambda s: None)
+    for i in range(3):
+      SyntheticBackend.infer(stale, *self.SOURCE.get(i + 3), reset=False, hold_s=1)   # history from before the run
+    stale.index = 0
+    frames, outputs = runner.run(stale, self.SOURCE, timing.Thresholds(rate_hz=0.0), keep_outputs=True)
+    self.assertEqual(seen[:4], [True, True, True, False])
+    clean = runner.run(SyntheticBackend(sleep=lambda s: None), self.SOURCE, timing.Thresholds(rate_hz=0.0), keep_outputs=True)[1]
+    assert outputs is not None and clean is not None
+    # frame 2 was the first accepted: it was answered from a reset state, not from the history before the run
+    fresh = SyntheticBackend(sleep=lambda s: None).infer(*self.SOURCE.get(2), reset=True, hold_s=1).output
+    np.testing.assert_array_equal(outputs[2], fresh)
+    self.assertFalse(runner.verdict(frames, 8, timing.Thresholds(rate_hz=0.0))['passed'])
+
+
+class TestProvenance(Case):
+  """Outputs are compared only when each side says in full what it is; a field that is absent never agrees with one that is absent."""
+
+  def setUp(self):
+    self.helper = TestCompare()
+    self.helper.setUp()
+    self.outputs = self.helper.outputs
+
+  def run_data(self, outputs: np.ndarray | None = None, **changes: Any) -> dict:
+    run = self.helper.run_data(self.outputs.copy() if outputs is None else outputs)
+    run.update(changes)
+    return run
+
+  def test_a_complete_pair_is_compared(self):
+    result = compare.parity(self.run_data(), self.run_data())
+    self.assertTrue(result['passed'], result['problems'])
+    self.assertEqual((result['inputs'], result['weights_verified_on_both_sides']), ({'kind': 'pack', 'recorded': True}, True))
+    self.assertEqual(result['runners']['a']['package_sha256'], RUNNER['package_sha256'])
+
+  def test_each_missing_piece_is_refused_even_when_missing_on_both_sides(self):
+    full = self.run_data()
+    cases = [('inputs', 'sha256', 'no identity of the inputs'), ('inputs', 'source_sha256', 'no identity of the source'),
+             ('inputs', 'frames_sent', 'no count inputs.frames_sent'), ('inputs', 'source_frames', 'no count inputs.source_frames'),
+             ('inputs', 'kind', 'recorded pack or synthetic'), ('inputs', 'recorded', 'recorded pack or synthetic'),
+             ('runner', 'package_sha256', 'identity of the code'), ('runner', 'run_id', 'identity of the code'),
+             ('runner', 'revision', 'identity of the code'), ('runner', 'dirty', 'identity of the code'), ('verdict', 'passed', 'no verdict'),
+             ('verdict', 'problems', 'no verdict')]
+    for section, key, said in cases:
+      broken = {**full[section]}
+      del broken[key]
+      for both in (False, True):
+        changed: dict[str, Any] = {section: dict(broken)}
+        result = compare.parity(self.run_data(**changed) if both else self.run_data(), self.run_data(**changed))
+        self.assertFalse(result['passed'], (section, key, both))
+        self.assertEqual((result['frames_compared'], result['slices']), (0, {}))
+        self.assert_in(said, ' '.join(result['problems']), (section, key))
+    for key, value, said in (('model', {}, 'no sha256 for every model file'), ('model', {'onnx': 'synthetic'}, 'no sha256 for every model file'),
+                             ('verification', None, 'how the model files were verified'), ('verification', 'trust me', 'how the model files were verified'),
+                             ('mode', None, 'cadence or throughput'), ('frames_requested', None, 'frames asked for'),
+                             ('inputs', None, 'no identity of the inputs'),
+                             ('runner', None, 'identity of the code'), ('verdict', None, 'no verdict')):
+      replaced: dict[str, Any] = {key: value}
+      result = compare.parity(self.run_data(**replaced), self.run_data(**replaced))
+      self.assertFalse(result['passed'], key)
+      self.assert_in(said, ' '.join(result['problems']), key)
+    for bad in ('', 'x', 'E' * 64, 'e' * 63, 0, None, True):
+      inputs = {**full['inputs'], 'sha256': bad}
+      self.assertFalse(compare.parity(self.run_data(inputs=inputs), self.run_data(inputs=dict(inputs)))['passed'], bad)
+      counts = {**full['inputs'], 'frames_sent': bad}
+      self.assertFalse(compare.parity(self.run_data(inputs=counts), self.run_data(inputs=dict(counts)))['passed'], bad)
+
+  def test_the_outputs_of_a_rejected_run_are_not_compared(self):
+    rejected = self.run_data(verdict={'passed': False, 'problems': ['state check failed: no sign that state is kept']})
+    for a, b in ((self.run_data(), rejected), (rejected, self.run_data())):
+      result = compare.parity(a, b)
+      self.assertFalse(result['passed'])
+      self.assert_in('the run was rejected when it was made: state check failed', ' '.join(result['problems']))
+    with tempfile.TemporaryDirectory() as directory:
+      pack = self.helper.logged_pack(Path(directory), self.outputs[:30])
+      inputs = {**rejected['inputs'], 'sha256': pack.identity_sha256, 'frames_sent': 30, 'source_frames': 30}
+      against_log = compare.versus_logged(self.run_data(self.outputs[:30], inputs=inputs, verdict=rejected['verdict']), pack, warmup=5)
+    self.assertFalse(against_log['valid'])
+    self.assert_in('the run was rejected when it was made', ' '.join(against_log['problems']))
+
+  def test_what_the_parity_rests_on_is_reported(self):
+    server_said = self.run_data(verification=compare.REPORTED_BY_SERVER)
+    result = compare.parity(self.run_data(), server_said)
+    self.assertTrue(result['passed'])   # the comparison a Mac run is for: but it says whose word the weights are
+    self.assertFalse(result['weights_verified_on_both_sides'])
+    self.assertEqual(result['model_verification'], {'a': compare.VERIFIED_LOCALLY, 'b': compare.REPORTED_BY_SERVER})
+    made_up = {**self.run_data()['inputs'], 'kind': 'synthetic', 'recorded': False}
+    self.assertEqual(compare.parity(self.run_data(inputs=made_up), self.run_data(inputs=dict(made_up)))['inputs'], {'kind': 'synthetic', 'recorded': False})
+
+  def test_synthetic_frames_are_never_compared_with_a_log(self):
+    with tempfile.TemporaryDirectory() as directory:
+      pack = self.helper.logged_pack(Path(directory), self.outputs[:30])
+      inputs = {'sha256': pack.identity_sha256, 'source_sha256': pack.identity_sha256, 'frames_sent': 30, 'source_frames': 30,
+                'kind': 'synthetic', 'recorded': False}
+      result = compare.versus_logged(self.run_data(self.outputs[:30], inputs=inputs), pack, warmup=5)
+      recorded = compare.versus_logged(self.run_data(self.outputs[:30], inputs={**inputs, 'kind': 'pack', 'recorded': True}), pack, warmup=5)
+    self.assertEqual((result['valid'], result['problems']), (False, ['the run does not answer this pack']))
+    self.assertTrue(recorded['valid'], recorded['problems'])
+
+  def test_nothing_is_saved_without_its_provenance(self):
+    inputs = runner.input_identity(runner.SyntheticSource(SYNTHETIC_LAYOUT, 2), 2)
+    good: dict[str, Any] = {'inputs': inputs, 'model': {'synthetic': SYNTHETIC_SHA256}, 'runner': dict(RUNNER), 'requested': 2, 'mode': 'cadence',
+            'verdict': {'passed': True, 'problems': []}, 'verification': compare.STAND_IN}
+    without: dict[str, Any] = {'inputs': {k: v for k, v in inputs.items() if k != 'frames_sent'}, 'model': {}, 'runner': {}, 'requested': 0,
+                               'mode': 'fast', 'verdict': {}, 'verification': 'unsaid'}
+    with tempfile.TemporaryDirectory() as directory:
+      for key, value in without.items():
+        path = Path(directory) / f'{key}.npz'
+        with self.assertRaisesRegex(ValueError, 'not written without their full provenance'):
+          compare.save_outputs(path, np.zeros((2, 64), np.float32), [1, 2], ['ok', 'ok'], SYNTHETIC_LAYOUT, {}, **{**good, key: value})
+        self.assertFalse(path.exists())
+      compare.save_outputs(Path(directory) / 'good.npz', np.zeros((2, 64), np.float32), [1, 2], ['ok', 'ok'], SYNTHETIC_LAYOUT, {}, **good)
+      loaded = compare.load_outputs(Path(directory) / 'good.npz')
+      self.assertEqual(compare.provenance(loaded), [])
+      # a file whose metadata lost a field after it was written is refused when read for comparison, not trusted
+      with np.load(Path(directory) / 'good.npz') as data:
+        arrays = {key: data[key] for key in data.files}
+      meta = json.loads(str(arrays['meta']))
+      del meta['inputs']['sha256'], meta['verdict']
+      arrays['meta'] = np.array(json.dumps(meta))
+      np.savez_compressed(Path(directory) / 'edited.npz', **arrays)
+      edited = compare.load_outputs(Path(directory) / 'edited.npz')
+      result = compare.parity(edited, compare.load_outputs(Path(directory) / 'edited.npz'), min_frames=1)
+    self.assertFalse(result['passed'])
+    self.assert_in('no identity of the inputs', ' '.join(result['problems']))
+
+  def test_a_pack_must_record_its_identity(self):
+    with tempfile.TemporaryDirectory() as directory:
+      path = TestPack().write(Path(directory))
+      meta = json.loads((path / 'pack.json').read_text())
+      del meta['identity_sha256']
+      (path / 'pack.json').unlink()
+      (path / 'pack.json').write_text(json.dumps(meta))
+      with self.assertRaisesRegex(ValueError, 'does not record its identity'):
+        Pack(path)
+
+  def test_a_failed_state_check_marks_the_outputs_it_came_with(self):
+    """The reviewer's case: 30 synthetic frames, a state check over 24 with a tolerance of 100 that hides all history."""
+    def main(*argv: str) -> tuple[int, str]:
+      stderr = io.StringIO()
+      with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+        return cli.main(list(argv)), stderr.getvalue()
+    with tempfile.TemporaryDirectory() as directory:
+      d = Path(directory)
+      base = ('bench', '--backend', 'synthetic', '--synthetic-latency-ms', '0', '--rate', '0', '--n', '30')
+      code, said = main(*base, '--state-check', '24', '--state-tolerance', '100', '--out', str(d / 'bad.json'), '--save-outputs', str(d / 'bad.npz'))
+      self.assertEqual(code, 1)
+      self.assert_in('from a rejected run and say so', said)
+      self.assertEqual(main(*base, '--out', str(d / 'good.json'), '--save-outputs', str(d / 'good.npz'))[0], 0)
+      stored = compare.load_outputs(d / 'bad.npz')['verdict']
+      self.assertFalse(stored['passed'])
+      self.assert_in('state check failed', stored['problems'][0])
+      self.assertEqual(strict_json((d / 'bad.json').read_text())['verdict']['passed'], False)
+      for first, second in (('good', 'bad'), ('bad', 'good')):
+        code, said = main('compare', str(d / f'{first}.npz'), '--against', str(d / f'{second}.npz'), '--out', str(d / f'{first}-{second}.json'))
+        self.assertEqual(code, 1)
+        self.assert_in('the run was rejected when it was made: state check failed', said)
+        self.assertEqual(strict_json((d / f'{first}-{second}.json').read_text())['parity']['frames_compared'], 0)
+
+
+class TestCheckoutContent(Case):
+  """The checkout is held by the bytes of its files, and nothing but its verified sources is executed."""
+
+  def checkout(self, directory: Path) -> tuple[Path, dict]:
+    return TestUpstreamCheckout().checkout(directory)
+
+  def test_an_edit_hidden_from_git_status_is_caught(self):
+    for flag in ('--assume-unchanged', '--skip-worktree'):
+      with tempfile.TemporaryDirectory() as directory, no_jetlink_loaded():
+        root, pinned = self.checkout(Path(directory))
+        git(root, 'update-index', flag, 'jetlink/protocol.py')
+        (root / 'jetlink' / 'protocol.py').write_text('VERSION = 4\n')
+        self.assertEqual(git(root, 'status', '--porcelain', '--', 'jetlink'), '')   # git itself reports a clean tree
+        with self.assertRaisesRegex(pins.PinError, 'jetlink/protocol.py: not the pinned content'):
+          pins.verify_checkout(root, pinned)
+        with self.assertRaisesRegex(BackendError, 'not the pinned content'):
+          backends.import_jetlink(root, 'jetlink.protocol', pinned)
+
+  def test_links_and_missing_files_are_caught(self):
+    with tempfile.TemporaryDirectory() as directory:
+      root, pinned = self.checkout(Path(directory))
+      self.assertEqual(pins.verify_checkout(root, pinned), pinned['jetlink']['commit'])
+      elsewhere = Path(directory) / 'protocol.py'
+      elsewhere.write_text('VERSION = 3\n')
+      (root / 'jetlink' / 'protocol.py').unlink()
+      with self.assertRaisesRegex(pins.PinError, 'jetlink/protocol.py: missing'):
+        pins.verify_checkout(root, pinned)
+      (root / 'jetlink' / 'protocol.py').symlink_to(elsewhere)   # the same bytes, reached through a link
+      with self.assertRaisesRegex(pins.PinError, 'jetlink/protocol.py: a symlink'):
+        pins.verify_checkout(root, pinned)
+    self.assertEqual(pins.git_blob(b''), 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391')   # git's id of an empty file
+
+  def test_planted_bytecode_is_not_run_and_none_is_written(self):
+    import importlib.util
+    import py_compile
+    with tempfile.TemporaryDirectory() as directory, no_jetlink_loaded():
+      root, pinned = self.checkout(Path(directory))
+      source = root / 'jetlink' / 'protocol.py'
+      # bytecode that says VERSION is 9, stamped with the real source's time and size so that Python would trust it
+      forged = Path(directory) / 'protocol.py'
+      forged.write_text('VERSION = 9\n')
+      self.assertEqual(forged.stat().st_size, source.stat().st_size)
+      stamp = source.stat()
+      os.utime(forged, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+      cached = Path(importlib.util.cache_from_source(str(source)))
+      py_compile.compile(str(forged), cfile=str(cached), dfile=str(source), doraise=True)
+      prefix, writes = sys.pycache_prefix, sys.dont_write_bytecode
+      module = backends.import_jetlink(root, 'jetlink.protocol', pinned)
+      self.assertEqual(module.VERSION, 3)
+      self.assertEqual((sys.pycache_prefix, sys.dont_write_bytecode), (prefix, writes))
+      self.assertEqual(sorted(p.name for p in (root / 'jetlink' / '__pycache__').iterdir()), [cached.name])   # nothing was added beside it
+      self.assertEqual(list(Path(backends._empty_cache()).rglob('*')), [])
+    # the forgery is real: imported the ordinary way, Python does run it
+    with tempfile.TemporaryDirectory() as directory, no_jetlink_loaded():
+      root, _pinned = self.checkout(Path(directory))
+      source = root / 'jetlink' / 'protocol.py'
+      forged = Path(directory) / 'protocol.py'
+      forged.write_text('VERSION = 9\n')
+      stamp = source.stat()
+      os.utime(forged, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+      py_compile.compile(str(forged), cfile=importlib.util.cache_from_source(str(source)), dfile=str(source), doraise=True)
+      sys.path.insert(0, str(root))
+      try:
+        self.assertEqual(importlib.import_module('jetlink.protocol').VERSION, 9)
+      finally:
+        sys.path.remove(str(root))
+
+
+class TestDriveIdentity(Case):
+  def test_directory_names_must_agree_with_each_other_and_the_logs(self):
+    from tools.rivpilot.jetlink_bench.segment import named_as_one_route
+    self.assertTrue(named_as_one_route([Path('/x/route-a--4'), Path('/x/route-a--5')], [4, 5]))
+    self.assertFalse(named_as_one_route([Path('/x/first'), Path('/x/second')], [4, 5]))   # no convention: the names say nothing
+    with self.assertRaisesRegex(ValueError, 'name different drives'):
+      named_as_one_route([Path('/x/route-a--4'), Path('/x/route-b--5')], [4, 5])
+    with self.assertRaisesRegex(ValueError, r'named as segments \[4, 5\], their logs hold segments \[7, 8\]'):
+      named_as_one_route([Path('/x/route-a--4'), Path('/x/route-a--5')], [7, 8])
 
 
 class TestSegmentMaths(Case):
@@ -1171,7 +1571,7 @@ class TestLoopback(Case):
   """JetLink's own client, unchanged, against the synthetic stand-in over a real TCP socket."""
 
   def link(self, server):
-    return backends.LinkBackend('127.0.0.1', server.port, '0' * 64, 1, JETLINK_DIR)
+    return backends.LinkBackend('127.0.0.1', server.port, SYNTHETIC_SHA256, SYNTHETIC_NBYTES, JETLINK_DIR)
 
   def serve(self, **kwargs):
     from tools.rivpilot.jetlink_bench.loopback import LoopbackServer
@@ -1277,4 +1677,68 @@ class TestLoopback(Case):
     with self.serve() as server:
       port = server.port
     with self.assertRaisesRegex(BackendError, 'no usable JetLink server'):
-      backends.LinkBackend('127.0.0.1', port, '0' * 64, 1, JETLINK_DIR)
+      backends.LinkBackend('127.0.0.1', port, SYNTHETIC_SHA256, SYNTHETIC_NBYTES, JETLINK_DIR)
+
+  def test_the_stand_in_serves_only_the_synthetic_model_and_never_echoes_a_hash(self):
+    springbok = pins.model('springbok')['files']['onnx']
+    with self.serve() as server:
+      with self.assertRaisesRegex(BackendError, 'this is the synthetic stand-in: it serves only the synthetic model'):
+        backends.LinkBackend('127.0.0.1', server.port, springbok['sha256'], springbok['nbytes'], JETLINK_DIR)
+      link = self.link(server)
+      try:
+        self.assertEqual((link.info['sha256'], link.info['requested_sha256'], link.info['stand_in'], link.info['server_verified']),
+                         (SYNTHETIC_SHA256, SYNTHETIC_SHA256, True, False))
+        self.assertNotEqual(link.info['sha256'], springbok['sha256'])
+      finally:
+        link.close()
+
+  def test_a_stand_in_that_claims_a_real_model_is_refused_by_the_bench(self):
+    """A stand-in that did echo the hash it was asked for (as this one once did) is not believed."""
+    from tools.rivpilot.jetlink_bench import loopback
+    springbok = pins.model('springbok')['files']['onnx']
+    honest = loopback.SYNTHETIC_SHA256
+    loopback.SYNTHETIC_SHA256 = springbok['sha256']
+    try:
+      with self.serve() as server, self.assertRaisesRegex(BackendError, "synthetic stand-in and was asked for model .* it runs no real model"):
+        backends.LinkBackend('127.0.0.1', server.port, springbok['sha256'], springbok['nbytes'], JETLINK_DIR)
+    finally:
+      loopback.SYNTHETIC_SHA256 = honest
+
+  def test_a_run_against_the_stand_in_cannot_be_reported_as_a_real_model(self):
+    def main(*argv: str) -> tuple[int, str]:
+      stderr = io.StringIO()
+      with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+        return cli.main(list(argv)), stderr.getvalue()
+    assert JETLINK_DIR is not None
+    with tempfile.TemporaryDirectory() as directory, self.serve() as server:
+      d = Path(directory)
+      link = ('bench', '--backend', 'link', '--jetlink-dir', JETLINK_DIR, '--port', str(server.port), '--rate', '0', '--n', '30')
+      code, said = main(*link, '--model', 'springbok', '--out', str(d / 'claimed.json'), '--save-outputs', str(d / 'claimed.npz'))
+      self.assertEqual(code, 2)
+      self.assert_in('this is the synthetic stand-in', said)
+      self.assertEqual(sorted(p.name for p in d.iterdir()), [])
+      code, said = main(*link, '--stand-in', '--state-check', '12', '--out', str(d / 'run.json'), '--save-outputs', str(d / 'run.npz'))
+      self.assertEqual(code, 0, said)
+      report = strict_json((d / 'run.json').read_text())
+      self.assertEqual((report['model']['files'], report['model']['verification'], report['backend']['stand_in'], report['backend']['server_verified']),
+                       ({'synthetic': SYNTHETIC_SHA256}, compare.STAND_IN, True, False))
+      self.assertNotIn(pins.model('springbok')['files']['onnx']['sha256'], (d / 'run.json').read_text())
+      self.assertEqual(main('bench', '--backend', 'synthetic', '--synthetic-latency-ms', '0', '--rate', '0', '--n', '30',
+                            '--save-outputs', str(d / 'in-process.npz'))[0], 0)
+      code, said = main('compare', str(d / 'run.npz'), '--against', str(d / 'in-process.npz'), '--out', str(d / 'parity.json'))
+      parity = strict_json((d / 'parity.json').read_text())['parity']
+      self.assertEqual((code, parity['identical'], parity['weights_verified_on_both_sides'], parity['inputs']['recorded']), (0, True, False, False))
+    with self.assertRaisesRegex(SystemExit, '--stand-in is for --backend link'):
+      main('bench', '--backend', 'link', '--jetlink-dir', JETLINK_DIR, '--stand-in', '--model', 'springbok')
+
+  def test_one_missing_or_not_finite_reply_over_the_wire_rejects_the_run(self):
+    for fault in ('missing', 'not_finite'):
+      with self.serve(latency_ms=lambda index: 1.0, faults={12: fault}) as server:
+        link = self.link(server)
+        try:
+          frames, _ = runner.run(link, runner.SyntheticSource(SYNTHETIC_LAYOUT, 30), THRESHOLDS, hold_s=0.1)
+        finally:
+          link.close()
+      self.assertEqual(len(frames), 30)
+      for require_hold in (False, True):
+        self.assertFalse(runner.verdict(frames, 30, THRESHOLDS, require_hold=require_hold)['passed'], fault)

@@ -7,6 +7,7 @@ validly in both. Anything else is reported as a problem, not averaged around: ag
 unrelated runs happen to share is not parity.
 """
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -15,7 +16,7 @@ from tools.rivpilot.jetlink_bench import private
 from tools.rivpilot.jetlink_bench.backends import Layout
 from tools.rivpilot.jetlink_bench.pack import PACKED_FIELDS, Pack
 
-FORMAT = 2
+FORMAT = 3
 PLAN_WIDTH, PLAN_STEPS = 15, 33
 POSITION_X, VELOCITY_X, ACCELERATION_X = 0, 3, 6
 T_IDXS = np.array([10.0 * (i / 32) ** 2 for i in range(PLAN_STEPS)])
@@ -23,19 +24,70 @@ T_IDXS = np.array([10.0 * (i / 32) ** 2 for i in range(PLAN_STEPS)])
 MIN_CORRELATION, MAX_RELATIVE_ERROR = 0.999, 0.1
 # statuses whose frame carries the model's output for the frame that was sent
 ANSWERED = ('ok', 'late')
+INPUT_KINDS = ('pack', 'synthetic')
+# how a run knows its model files are the ones named
+VERIFIED_LOCALLY = 'files hashed by this tool before the run'
+REPORTED_BY_SERVER = 'hash asked of a server and reported back by it: not verified by this tool'
+STAND_IN = 'synthetic stand-in: no real model ran'
+VERIFICATIONS = (VERIFIED_LOCALLY, REPORTED_BY_SERVER, STAND_IN)
 MIN_FRAMES = 10
 
 
+def _sha256(value) -> bool:
+  return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None
+
+
+def _count(value) -> bool:
+  return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def provenance(run: dict, label: str = 'the run') -> list[str]:
+  """What is missing from a run's account of itself. Outputs that do not say in full which inputs they answer,
+  which model files, which code made them and whether the run they came from was accepted are not evidence, and
+  a field that is absent is never read as a field that agrees."""
+  problems = []
+  def part(key: str) -> dict:
+    value = run.get(key)
+    return value if isinstance(value, dict) else {}
+  inputs, model, runner, verdict = part('inputs'), part('model'), part('runner'), part('verdict')
+  if not _sha256(inputs.get('sha256')):
+    problems.append('no identity of the inputs (inputs.sha256)')
+  if not _sha256(inputs.get('source_sha256')):
+    problems.append('no identity of the source the inputs came from (inputs.source_sha256)')
+  for key in ('frames_sent', 'source_frames'):
+    if not _count(inputs.get(key)):
+      problems.append(f"no count inputs.{key}")
+  if inputs.get('kind') not in INPUT_KINDS or not isinstance(inputs.get('recorded'), bool):
+    problems.append('the inputs do not say whether they are a recorded pack or synthetic frames')
+  if not model or not all(isinstance(k, str) and _sha256(v) for k, v in model.items()):
+    problems.append('no sha256 for every model file')
+  if run.get('verification') not in VERIFICATIONS:
+    problems.append('no statement of how the model files were verified')
+  described = 'revision' in runner and 'dirty' in runner and isinstance(runner['dirty'], bool | None)
+  if not _sha256(runner.get('package_sha256')) or not runner.get('run_id') or not described:
+    problems.append('no identity of the code that made it (runner revision, dirty, package_sha256, run_id)')
+  if not _count(run.get('frames_requested')):
+    problems.append('no count of the frames asked for')
+  if run.get('mode') not in ('cadence', 'throughput'):
+    problems.append('no statement of cadence or throughput')
+  if not isinstance(verdict.get('passed'), bool) or not isinstance(verdict.get('problems'), list):
+    problems.append('no verdict of the run it came from')
+  return [f"{label}: {problem}" for problem in problems]
+
+
 def save_outputs(path: str | Path, outputs: np.ndarray, frame_ids: list[int], statuses: list[str], layout: Layout, info: dict,
-                 inputs: dict, model: dict, runner: dict, requested: int, mode: str) -> Path:
-  """Write a run's output vectors with everything that says what they answer. Never replaces a file."""
-  if not inputs.get('sha256'):
-    raise ValueError('outputs need the identity of the inputs they answer')
+                 inputs: dict, model: dict, runner: dict, requested: int, mode: str, verdict: dict, verification: str) -> Path:
+  """Write a run's output vectors with everything that says what they answer, including the verdict on the run:
+  the outputs of a rejected run are kept for diagnosis, and say they were rejected. Never replaces a file."""
   if not (len(outputs) == len(frame_ids) == len(statuses)):
     raise ValueError(f"{len(outputs)} outputs, {len(frame_ids)} frame ids and {len(statuses)} statuses")
   meta = {'format': FORMAT, 'name': layout.name, 'output_nelem': layout.output_nelem, 'output_slices': layout.output_slices,
-          'hidden_range': layout.hidden_range, 'backend': info, 'inputs': inputs, 'model': model, 'runner': runner,
-          'frames_requested': requested, 'mode': mode}
+          'hidden_range': layout.hidden_range, 'backend': info, 'inputs': inputs, 'model': model, 'verification': verification,
+          'runner': runner, 'frames_requested': requested, 'mode': mode,
+          'verdict': {'passed': verdict.get('passed'), 'problems': verdict.get('problems')}}
+  incomplete = provenance(meta, 'outputs')
+  if incomplete:
+    raise ValueError('outputs are not written without their full provenance: ' + '; '.join(incomplete))
   written, _sha256 = private.write_npz(path, outputs=np.asarray(outputs, np.float32), frame_id=np.array(frame_ids, np.int64),
                                        status=np.array(statuses), meta=private.dumps(meta, indent=None))
   return written
@@ -45,18 +97,24 @@ def load_outputs(path: str | Path) -> dict:
   with np.load(path) as data:
     meta = json.loads(str(data['meta']))
     if meta.get('format') != FORMAT:
-      why = 'Earlier files do not say which inputs they answer, so they cannot be compared: run the bench again'
+      why = 'Earlier files lack the verdict of their run or their full provenance: make the run again, or read them with the revision that wrote them'
       raise ValueError(f"{path}: outputs format {meta.get('format', 1)}, this tool reads {FORMAT}. {why}")
     return {'outputs': data['outputs'], 'frame_id': data['frame_id'], 'status': data['status'].astype(str),
             'slices': {k: tuple(v) for k, v in meta['output_slices'].items()}, 'output_nelem': meta['output_nelem'],
             'hidden_range': tuple(meta['hidden_range']) if meta['hidden_range'] else None, 'name': meta['name'],
-            'backend': meta['backend'], 'inputs': meta['inputs'], 'model': meta['model'], 'runner': meta['runner'],
-            'frames_requested': meta['frames_requested'], 'mode': meta['mode']}
+            'backend': meta['backend'], 'inputs': meta.get('inputs'), 'model': meta.get('model'), 'verification': meta.get('verification'),
+            'runner': meta.get('runner'), 'frames_requested': meta.get('frames_requested'), 'mode': meta.get('mode'),
+            'verdict': meta.get('verdict')}
 
 
 def coverage(run: dict, label: str = 'the run') -> list[str]:
-  """What stops a run's outputs from standing for its inputs: frames never recorded, frames with no valid answer."""
-  problems = []
+  """What stops a run's outputs from standing for its inputs: provenance that is incomplete, a run that was itself
+  rejected, frames never recorded, frames with no valid answer."""
+  problems = provenance(run, label)
+  if problems:
+    return problems
+  if run['verdict']['passed'] is not True:
+    problems.append(f"{label}: the run was rejected when it was made: {'; '.join(map(str, run['verdict']['problems'])) or 'no reason recorded'}")
   outputs, status = np.asarray(run['outputs']), np.asarray(run['status']).astype(str)
   if outputs.ndim != 2 or outputs.shape[1] != run['output_nelem']:
     problems.append(f"{label}: outputs are {outputs.shape}, the layout says {run['output_nelem']} values a frame")
@@ -66,8 +124,8 @@ def coverage(run: dict, label: str = 'the run') -> list[str]:
     return problems
   if len(outputs) == 0:
     problems.append(f"{label}: no frames")
-  if len(outputs) != run['frames_requested'] or len(outputs) != run['inputs'].get('frames_sent', len(outputs)):
-    problems.append(f"{label}: {len(outputs)} frames recorded of {run['frames_requested']} asked for")
+  if len(outputs) != run['frames_requested'] or len(outputs) != run['inputs']['frames_sent']:
+    problems.append(f"{label}: {len(outputs)} frames recorded of {run['frames_requested']} asked for ({run['inputs']['frames_sent']} sent)")
   if len(set(np.asarray(run['frame_id']).tolist())) != len(run['frame_id']):
     problems.append(f"{label}: frame ids repeat")
   invalid = {s: int((status == s).sum()) for s in sorted(set(status.tolist())) if s not in ANSWERED}
@@ -89,17 +147,26 @@ def parity(a: dict, b: dict, warmup: int = 0, min_frames: int = MIN_FRAMES) -> d
   largest value. This follows the rule of JetLink's scripts/verify_parity.py but pools each slice instead of testing
   every column, so it is a coarser gate than upstream's; `max_abs_error` is reported for anything stricter.
   """
+  if not isinstance(warmup, int) or warmup < 0 or not isinstance(min_frames, int) or min_frames < 1:
+    raise ValueError('warmup must not be negative and min_frames must be at least 1')
   problems = coverage(a, 'a') + coverage(b, 'b')
-  if a['inputs'].get('sha256') != b['inputs'].get('sha256'):
-    problems.append('the two runs answer different inputs')
-  if not a['model'] or a['model'] != b['model']:
-    problems.append(f"the two runs are not known to be the same model files: {a['model']} and {b['model']}")
-  if (a['output_nelem'], a['slices'], a['hidden_range']) != (b['output_nelem'], b['slices'], b['hidden_range']):
-    problems.append('the two runs lay their outputs out differently')
-  if not problems and not np.array_equal(a['frame_id'], b['frame_id']):
-    problems.append('the two runs do not cover the same frames in the same order')
   result: dict = {'frames_in_a': len(a['frame_id']), 'frames_in_b': len(b['frame_id']), 'warmup_frames_excluded': warmup,
                   'frames_compared': 0, 'slices': {}, 'identical': False}
+  if not problems:
+    # provenance() has held both identities to be present and well formed: equal now means the same, not both absent
+    if a['inputs']['sha256'] != b['inputs']['sha256']:
+      problems.append('the two runs answer different inputs')
+    if a['model'] != b['model']:
+      problems.append(f"the two runs are not the same model files: {a['model']} and {b['model']}")
+    if (a['output_nelem'], a['slices'], a['hidden_range']) != (b['output_nelem'], b['slices'], b['hidden_range']):
+      problems.append('the two runs lay their outputs out differently')
+    if not problems and not np.array_equal(a['frame_id'], b['frame_id']):
+      problems.append('the two runs do not cover the same frames in the same order')
+    # what the comparison rests on, so that a parity of made-up frames or of unverified weights is not read as more
+    result['inputs'] = {'kind': a['inputs']['kind'], 'recorded': a['inputs']['recorded'] and b['inputs']['recorded']}
+    result['model_verification'] = {'a': a['verification'], 'b': b['verification']}
+    result['weights_verified_on_both_sides'] = a['verification'] == b['verification'] == VERIFIED_LOCALLY
+    result['runners'] = {'a': a['runner'], 'b': b['runner']}
   if not problems:
     x, y = a['outputs'][warmup:], b['outputs'][warmup:]
     result['frames_compared'] = len(x)
@@ -186,15 +253,20 @@ def versus_logged(run: dict, pack: Pack, warmup: int = 100) -> dict:
   Refused, with the reasons, unless the run answers exactly this pack and answered every frame of it validly.
   Each metric says how many values it compared and how many were absent from the log.
   """
+  if not isinstance(warmup, int) or warmup < 0:
+    raise ValueError('warmup must not be negative')
   problems = coverage(run)
-  if run['inputs'].get('sha256') != pack.identity_sha256:
-    problems.append('the run does not answer this pack')
-  elif not np.array_equal(run['frame_id'], pack.frame_id):
-    problems.append('the run does not cover every frame of the pack in order')
+  if not _sha256(pack.identity_sha256):
+    problems.append('the pack has no identity')
+  if not problems:
+    if run['inputs']['kind'] != 'pack' or run['inputs']['sha256'] != pack.identity_sha256:
+      problems.append('the run does not answer this pack')
+    elif not np.array_equal(run['frame_id'], pack.frame_id):
+      problems.append('the run does not cover every frame of the pack in order')
   absent_fields = [name for name in LOGGED_NEEDED if name not in pack.logged]
   if absent_fields:
     problems.append(f"the pack has no logged {', '.join(absent_fields)}")
-  if 'plan' not in run['slices']:
+  if 'plan' not in run.get('slices', {}):
     problems.append('the layout names no plan slice')
   n = len(pack.frame_id)
   result: dict = {'valid': not problems, 'problems': problems, 'frames_in_pack': n, 'warmup_frames_excluded': min(warmup, n),

@@ -11,9 +11,11 @@ checkout (its staging code is the reference the server is held to); the link nee
 Every backend that keeps model state commits a frame's new state in one step, and only after everything the frame
 produced has been checked: a frame that is rejected leaves the state exactly as it was.
 """
+import hashlib
 import importlib
 import re
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -97,6 +99,11 @@ def import_jetlink(jetlink_dir: str | Path | None, name: str = 'jetlink', pinned
 
   for loaded_name, module in _loaded_jetlink().items():
     held(loaded_name, module)
+  # The sources were just held to the pin; bytecode beside them was not, and Python would run a cache file that
+  # claims to match its source. So for this import the cache lives in an empty private directory: nothing is read
+  # from the checkout but the verified sources, and nothing is written into it.
+  cache, writes = sys.pycache_prefix, sys.dont_write_bytecode
+  sys.pycache_prefix, sys.dont_write_bytecode = _empty_cache(), True
   sys.path.insert(0, str(root))
   try:
     module = importlib.import_module(name)
@@ -104,12 +111,23 @@ def import_jetlink(jetlink_dir: str | Path | None, name: str = 'jetlink', pinned
     raise BackendError(f"cannot import {name} from {root}: {e}") from e
   finally:
     sys.path.remove(str(root))
+    sys.pycache_prefix, sys.dont_write_bytecode = cache, writes
   for loaded_name, loaded in _loaded_jetlink().items():
     held(loaded_name, loaded)
   version = getattr(sys.modules['jetlink'], '__version__', None)
   if version != pinned['jetlink']['version']:
     raise BackendError(f"the checkout's jetlink is version {version}, the pin is {pinned['jetlink']['version']}")
   return module
+
+
+_CACHE: list[str] = []
+
+
+def _empty_cache() -> str:
+  """A private directory, made once a process, that stays empty: where Python looks for bytecode during a JetLink import."""
+  if not _CACHE:
+    _CACHE.append(tempfile.mkdtemp(prefix='jetlink-bench-no-bytecode-'))
+  return _CACHE[0]
 
 
 def _pinned_protocol(protocol: Any, pinned: dict | None = None) -> int:
@@ -134,6 +152,12 @@ def layout_from_spec(spec: Any, name: str) -> Layout:
 
 SYNTHETIC_LAYOUT = Layout(name='synthetic', warped_shape=(2, 6, 8, 16), packed_nelem=12, output_nelem=64, hidden_range=(48, 64),
                           output_slices={'state': (0, 24), 'input': (24, 48), 'hidden_state': (48, 64)})
+
+
+# The synthetic model's own identity. It is no ONNX and no real model's hash: a result that carries it was computed
+# by the stand-in, and the stand-in answers to no other.
+SYNTHETIC_SHA256 = hashlib.sha256(b'rivpilot jetlink bench synthetic model, version 1').hexdigest()
+SYNTHETIC_NBYTES = 1
 
 
 class SyntheticModel:
@@ -164,7 +188,7 @@ class SyntheticBackend(Backend):
   def __init__(self, latency_ms: Callable[[int], float] = lambda index: 30.0, faults: dict[int, str] | None = None,
                sleep: Callable[[float], None] = time.sleep):
     self.layout = SYNTHETIC_LAYOUT
-    self.info = {'backend': 'synthetic', 'device': 'in-process'}
+    self.info = {'backend': 'synthetic', 'device': 'in-process', 'sha256': SYNTHETIC_SHA256, 'stand_in': True}
     self.model = SyntheticModel()
     self.latency_ms = latency_ms
     self.faults = faults or {}
@@ -175,8 +199,6 @@ class SyntheticBackend(Backend):
   def infer(self, frame_id: int, warped: np.ndarray, packed: np.ndarray, reset: bool, hold_s: float) -> Reply:
     index, fault = self.index, self.faults.get(self.index)
     self.index += 1
-    if reset:
-      self.model.reset()
     if fault == 'error':
       raise BackendError('synthetic link failure')
     latency = self.latency_ms(index)
@@ -188,6 +210,8 @@ class SyntheticBackend(Backend):
       return Reply(None, frame_id, not_finite=True, server_ms=latency)
     if fault == 'repeat' and self.last_output is not None:
       return Reply(self.last_output.copy(), frame_id, server_ms=latency)
+    if reset:
+      self.model.reset()   # only now: a frame that got no valid answer has changed nothing, its reset included
     output = zero_hidden(self.model.step(warped, packed), self.layout)
     self.last_output = output
     return Reply(output, frame_id - 1 if fault == 'stale' else frame_id, server_ms=latency)
@@ -250,6 +274,7 @@ class ReferenceBackend(Backend):
   State moves only on a frame that is wholly good. Every tensor a stateful graph feeds back is checked, not only
   the output vector, and all of them replace the old state together. PolicyQueues pushes a frame into its queues
   before the model runs, so the queues are copied first and put back if the frame is rejected or the run fails.
+  A reset is part of its frame: on a rejected frame the state from before the reset is what remains.
   """
 
   def __init__(self, onnx_path: str | Path, jetlink_dir: str | Path | None, threads: int = 8, name: str | None = None):
@@ -274,25 +299,20 @@ class ReferenceBackend(Backend):
     if queues is None:
       self.state = {name: np.zeros(spec.input_shapes[name], np.float32) for name in spec.state_pairs}
 
-  def _reset(self) -> None:
-    if self.queues is not None:
-      self.queues.reset()
-    else:
-      self.state = {name: np.zeros_like(value) for name, value in self.state.items()}
-
   def infer(self, frame_id: int, warped: np.ndarray, packed: np.ndarray, reset: bool, hold_s: float) -> Reply:
     packed = _finite_inputs(warped, packed, self.layout)
-    if reset:
-      self._reset()
     t0 = time.perf_counter()
     before = _snapshot(self.queues) if self.queues is not None else None
     try:
       if self.queues is not None:
+        if reset:
+          self.queues.reset()   # undone with the rest if this frame is rejected
         values = self.queues.step(np.asarray(warped, np.uint8).reshape(self.spec.warped_shape), packed)
       else:
         values = {name: packed[where] for name, (where, _shape) in self.spec.packed_layout.items()}
         values['new_img'] = warped
-        values.update(self.state)
+        # a reset feeds zeros for this frame; self.state itself changes only at the commit below
+        values.update({name: np.zeros_like(value) for name, value in self.state.items()} if reset else self.state)
       results = dict(zip(self.output_names, self.session.run(None, _feed(self.session, values)), strict=True))
       output = np.asarray(results['outputs'], np.float32).reshape(-1)
       fed_back = {} if self.queues is not None else {name: np.asarray(results[source], np.float32) for name, source in self.spec.state_pairs.items()}
@@ -340,26 +360,26 @@ class SplitReferenceBackend(Backend):
     ort: Any = importlib.import_module('onnxruntime')
     self.info = {'backend': 'onnxruntime-cpu', 'runtime_version': ort.__version__, 'threads': threads, 'layout': 'split',
                  'checkpoint': [vision_meta.model_checkpoint, policy_meta.model_checkpoint]}
-    self._reset()
+    self.img_q, self.feat_q, self.desire_q = self._empty()
 
-  def _reset(self) -> None:
+  def _empty(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     _, _, height, width = self.layout.warped_shape
-    self.img_q = np.zeros((2, FRAME_SKIP + 1, 6, height, width), np.uint8)
-    self.feat_q = np.zeros((FRAME_SKIP * (self.steps - 1) + 1, self.feat_dim), np.float32)
-    self.desire_q = np.zeros((FRAME_SKIP * self.steps, self.desire_len), np.float32)
+    return (np.zeros((2, FRAME_SKIP + 1, 6, height, width), np.uint8),
+            np.zeros((FRAME_SKIP * (self.steps - 1) + 1, self.feat_dim), np.float32),
+            np.zeros((FRAME_SKIP * self.steps, self.desire_len), np.float32))
 
   def infer(self, frame_id: int, warped: np.ndarray, packed: np.ndarray, reset: bool, hold_s: float) -> Reply:
     packed = _finite_inputs(warped, packed, self.layout)
-    if reset:
-      self._reset()
     t0 = time.perf_counter()
     desire, traffic_convention, action_t = packed[:self.desire_len], packed[self.desire_len:self.desire_len + 2], packed[self.desire_len + 2:]
-    img_q = np.concatenate([self.img_q[:, 1:], np.asarray(warped, np.uint8).reshape(2, 1, *self.img_q.shape[2:])], axis=1)
-    desire_q = np.concatenate([self.desire_q[1:], desire[None]])
+    # a reset starts this frame from empty queues; the backend's own are replaced only at the commit below
+    old_img_q, old_feat_q, old_desire_q = self._empty() if reset else (self.img_q, self.feat_q, self.desire_q)
+    img_q = np.concatenate([old_img_q[:, 1:], np.asarray(warped, np.uint8).reshape(2, 1, *old_img_q.shape[2:])], axis=1)
+    desire_q = np.concatenate([old_desire_q[1:], desire[None]])
     frames = img_q[:, ::FRAME_SKIP].reshape(2, 1, -1, *img_q.shape[3:])
     vision = np.asarray(self.vision.run(None, _feed(self.vision, {'img': frames[0], 'big_img': frames[1]}))[0], np.float32).reshape(-1)
     start, stop = self.hidden
-    feat_q = np.concatenate([self.feat_q[1:], vision[start:stop][None]])
+    feat_q = np.concatenate([old_feat_q[1:], vision[start:stop][None]])
     values = {'desire_pulse': desire_q.reshape(self.steps, FRAME_SKIP, -1).max(axis=1), 'traffic_convention': traffic_convention,
               'features_buffer': feat_q[::FRAME_SKIP]}
     if self.takes_action_t:
@@ -377,6 +397,7 @@ class SplitReferenceBackend(Backend):
 
 # --- a JetLink server over TCP --------------------------------------------------------------------------------
 
+STAND_IN_BACKEND, STAND_IN_CHECKPOINT = 'loopback', 'synthetic'
 _STALE = re.compile(r'inference response frame (\d+), expected (\d+)')
 
 
@@ -385,6 +406,11 @@ class LinkBackend(Backend):
 
   This is the path to a Mac's real backend without a comma: `jetlink-server --listen` on the Mac, this on the same
   Mac (loopback) or a wired peer. It is not the USB link: the cable, the gadget and the comma's send path are not in it.
+
+  What a server says cannot be checked from here. The bench asks for a model by hash and the server answers that it
+  has it; which weights it then computes with is the server's word. So the result records the hash as asked for and
+  as reported, marked as unverified, and two things are refused outright: a server whose spec names another hash,
+  and this tool's own stand-in (it says so in its hello) answering for anything but the synthetic model.
   """
 
   def __init__(self, host: str, port: int, sha256: str, nbytes: int, jetlink_dir: str | Path | None, onnx_path: str | Path | None = None,
@@ -400,11 +426,23 @@ class LinkBackend(Backend):
       spec = self.client.ensure_engine(sha256, nbytes, onnx_path=onnx_path, progress=progress, build_timeout=build_timeout)
     except (OSError, self.link_error) as e:
       raise BackendError(f"no usable JetLink server at {host}:{port}: {e}") from e
+    stand_in = hello.get('backend') == STAND_IN_BACKEND or spec.checkpoint == STAND_IN_CHECKPOINT or spec.sha256 == SYNTHETIC_SHA256
+    problem = None
+    if spec.sha256 != sha256:
+      problem = f"asked for model {sha256[:16]}, the server's spec names {str(spec.sha256)[:16]}"
+    elif stand_in and sha256 != SYNTHETIC_SHA256:
+      problem = f"the server is this tool's synthetic stand-in and was asked for model {sha256[:16]}: it runs no real model (see --stand-in)"
+    elif not stand_in and sha256 == SYNTHETIC_SHA256:
+      problem = 'the synthetic model was asked of a server that does not say it is the stand-in'
+    if problem:
+      self.client.close()
+      raise BackendError(problem)
     self.layout = layout_from_spec(spec, name)
-    # what the server says it is: the only evidence of which backend and device actually ran
+    # what the server says it is: the only evidence of which backend and device ran, and it is the server's word
     self.info = {'backend': hello.get('backend'), 'device': hello.get('device'), 'runtime_version': hello.get('runtime_version'),
                  'server_version': hello.get('version'), 'client_version': package.__version__, 'protocol': self.protocol.VERSION,
-                 'sha256': spec.sha256, 'nbytes': spec.nbytes, 'checkpoint': spec.checkpoint, 'transport': 'tcp', 'host': host}
+                 'sha256': spec.sha256, 'requested_sha256': sha256, 'nbytes': spec.nbytes, 'checkpoint': spec.checkpoint,
+                 'transport': 'tcp', 'host': host, 'stand_in': stand_in, 'server_verified': False}
 
   def infer(self, frame_id: int, warped: np.ndarray, packed: np.ndarray, reset: bool, hold_s: float) -> Reply:
     try:

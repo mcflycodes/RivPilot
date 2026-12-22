@@ -152,7 +152,9 @@ class Pack:
     if len(set(self.frame_id.tolist())) != self.n:
       raise ValueError(f"{self.directory}: frame ids repeat")
     self.identity_sha256 = identity_sha256(self.frame_id, self.packed, self.warped_shape, self.meta['frames_sha256'])
-    if self.meta.get('identity_sha256', self.identity_sha256) != self.identity_sha256:
+    if 'identity_sha256' not in self.meta or 'arrays_sha256' not in self.meta:
+      raise ValueError(f"{self.directory}: the pack does not record its identity; it was made by an earlier revision and must be made again")
+    if self.meta['identity_sha256'] != self.identity_sha256:
       raise ValueError(f"{self.directory}: frame ids or packed inputs do not match the identity recorded in pack.json")
     if verify:
       self.verify()
@@ -160,8 +162,6 @@ class Pack:
   def verify(self) -> None:
     """Hash the files and hold them to pack.json. The identity then covers every byte a backend is sent."""
     for name, key in ((FRAMES, 'frames_sha256'), (ARRAYS, 'arrays_sha256')):
-      if key not in self.meta:
-        continue   # a pack from before the arrays were hashed: its identity above still covers what is sent
       digest = hashlib.sha256()
       with open(self.directory / name, 'rb') as f:
         while chunk := f.read(1 << 20):

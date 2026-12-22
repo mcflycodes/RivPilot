@@ -14,15 +14,15 @@ from pathlib import Path
 
 import numpy as np
 
-from tools.rivpilot.jetlink_bench.backends import SYNTHETIC_LAYOUT, SyntheticModel, _pinned_protocol, import_jetlink
+from tools.rivpilot.jetlink_bench.backends import SYNTHETIC_LAYOUT, SYNTHETIC_NBYTES, SYNTHETIC_SHA256, STAND_IN_BACKEND, STAND_IN_CHECKPOINT
+from tools.rivpilot.jetlink_bench.backends import SyntheticModel, _pinned_protocol, import_jetlink
 
-SYNTHETIC_SHA256 = '0' * 64
 
-
-def synthetic_spec(sha256: str, nbytes: int) -> dict:
-  """The synthetic model as a JetLink spec: a stateful graph that takes the frame, the three packed inputs and nothing else."""
+def synthetic_spec() -> dict:
+  """The synthetic model as a JetLink spec: a stateful graph that takes the frame, the three packed inputs and nothing else.
+  It carries the synthetic model's own hash, never one it was asked for."""
   layout = SYNTHETIC_LAYOUT
-  return {'sha256': sha256, 'nbytes': nbytes, 'frame_skip': 4, 'checkpoint': 'synthetic',
+  return {'sha256': SYNTHETIC_SHA256, 'nbytes': SYNTHETIC_NBYTES, 'frame_skip': 4, 'checkpoint': STAND_IN_CHECKPOINT,
           'input_shapes': {'new_img': list(layout.warped_shape), 'desire': [8], 'traffic_convention': [1, 2], 'action_t': [1, 2]},
           'output_shapes': {'outputs': [1, layout.output_nelem]},
           'output_slices': {name: list(span) for name, span in layout.output_slices.items()}, 'extra_inputs': []}
@@ -90,12 +90,16 @@ class LoopbackServer:
       kind, seq, payload = message.msg_type, message.seq, bytes(message.payload)
       if kind == P.Msg.HELLO_REQ:
         self.model.reset()
-        transport.send_json(P.Msg.HELLO_RESP, seq, {'backend': 'loopback', 'device': 'synthetic', 'runtime_version': 'none',
+        transport.send_json(P.Msg.HELLO_RESP, seq, {'backend': STAND_IN_BACKEND, 'device': 'synthetic', 'runtime_version': 'none',
                                                     'version': self.version, 'engine_state': 'none'})
       elif kind == P.Msg.ENGINE_REQ:
         request = json.loads(payload)
-        transport.send_json(P.Msg.ENGINE_RESP, seq, {'state': 'ready', 'sha256': request['sha256'],
-                                                     'spec': synthetic_spec(request['sha256'], request['nbytes'])})
+        if request.get('sha256') == SYNTHETIC_SHA256:
+          transport.send_json(P.Msg.ENGINE_RESP, seq, {'state': 'ready', 'sha256': SYNTHETIC_SHA256, 'spec': synthetic_spec()})
+        else:
+          # the stand-in has one model. Asked for any other it says so; it never echoes a hash it does not compute with
+          transport.send_json(P.Msg.ENGINE_RESP, seq, {'state': 'failed', 'sha256': str(request.get('sha256')),
+                                                       'detail': 'this is the synthetic stand-in: it serves only the synthetic model'})
       elif kind == P.Msg.INFER_REQ:
         if not self._infer(transport, seq, payload):
           return

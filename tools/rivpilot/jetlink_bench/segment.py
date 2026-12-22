@@ -21,6 +21,7 @@ Needs pycapnp, zstandard, av and numpy, and runs from a checkout (the schema and
 import bisect
 import importlib
 import io
+import re
 from pathlib import Path
 from typing import Any
 
@@ -121,6 +122,21 @@ class _Latest:
     return self.values[max(bisect.bisect_right(self.times, t) - 1, 0)]
 
 
+def named_as_one_route(directories: list[Path], logged_segments: list[int]) -> bool:
+  """Directory names, where every one follows the route convention `<route>--<number>`, must agree with each other and
+  with the segment numbers their logs hold. False when the names follow no convention and so say nothing."""
+  named = [re.fullmatch(r'(.+)--(\d+)', directory.name) for directory in directories]
+  if not all(named):
+    return False
+  routes = {match.group(1) for match in named if match}
+  numbers = [int(match.group(2)) for match in named if match]
+  if len(routes) != 1:
+    raise ValueError('the segment directories name different drives')
+  if numbers != list(logged_segments):
+    raise ValueError(f"the directories are named as segments {numbers}, their logs hold segments {list(logged_segments)}")
+  return True
+
+
 def make_pack(segment_dirs: str | Path | list[str] | list[Path], out_dir: str | Path, label: str = '', schema_dir: Path | None = None,
               car_schema_dir: Path | None = None, lat_action_t: float | None = None, long_action_t: float | None = None,
               max_frames: int | None = None, skip_frames: int = 0) -> dict:
@@ -129,10 +145,14 @@ def make_pack(segment_dirs: str | Path | list[str] | list[Path], out_dir: str | 
   Several directories must be consecutive segments of one drive, in order: the pack then runs through them without a
   break, which gives a stretch near the start of a segment the history the car's model had.
 
-  That they are one drive is checked, not assumed: the segment numbers must follow on, and over all the model runs
-  read the frame ids must rise and keep step with the log clock, which two drives spliced together do not. The pack
-  records how many camera frames had no model run and how many runs had no recorded frame; a hole longer than a
-  second, or any break in order, stops the pack from being written.
+  That they are one drive is checked as far as the logs allow, not assumed: the segment numbers must follow on, and
+  over all the model runs read the frame ids must rise and keep step with the log clock, which two drives spliced
+  together do not. Where the directories are named as a route's are (`<route>--<number>`), every one must name the
+  same route and the segment its log holds. The pack records how many camera frames had no model run and how many
+  runs had no recorded frame; a hole longer than a second, or any break in order, stops the pack from being written.
+
+  This shows the frames are one unbroken stretch. It does not show which drive that is: the pack takes that from
+  where the caller found the directories, and records in its notes which of the checks above it could make.
   """
   camera: Any = importlib.import_module('openpilot.common.transformations.camera')
   model_tf: Any = importlib.import_module('openpilot.common.transformations.model')
@@ -192,6 +212,9 @@ def make_pack(segment_dirs: str | Path | list[str] | list[Path], out_dir: str | 
 
   if not runs or not calibration.times:
     raise ValueError('the logs have no model runs or no calibration')
+  identity_checks = ['segment numbers in the logs follow on', 'frame ids rise', 'frame count keeps step with the log clock']
+  if named_as_one_route(directories, sorted(videos)):
+    identity_checks.append('directory names agree on one route and on the segment numbers in the logs')
   logged_runs = continuity(np.array([run['frame_id'] for run in runs]), np.array([run['t'] for run in runs]))
   if not logged_runs['continuous']:
     raise ValueError('the segments are not one continuous stretch of one drive: ' + '; '.join(logged_runs['problems']))
@@ -266,6 +289,7 @@ def make_pack(segment_dirs: str | Path | list[str] | list[Path], out_dir: str | 
       'frame_drop': np.float32(run['frame_drop'])})
   return writer.close({'model_runs_logged': len(runs), 'runs_without_a_recorded_frame': skipped, 'segments': len(videos), 'frames_left_out': skip_frames,
                        'continuity': written, 'continuity_of_all_logged_runs': logged_runs,
+                       'drive_identity': {'checked': identity_checks, 'not_checked': 'which drive this is: no identifier inside the logs is read'},
                        'runs_reporting_dropped_frames': int(sum(run['frame_drop'] > 0 for run, *_ in chosen)),
                        'sensor': sensor, 'device_type': device_type,
                        'brand': brand, 'action_t_overridden': lat_action_t is not None or long_action_t is not None,

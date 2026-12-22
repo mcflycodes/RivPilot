@@ -22,9 +22,13 @@ it runs anything at import, or if a weight file, recording or result turns up an
 
 JetLink itself is never copied into this repository, and never imported from wherever Python happens to find one.
 Every use of it, the loopback stand-in included, goes through one check: `--jetlink-dir` must name a checkout, it
-must be the top of a git checkout at the pinned commit with nothing changed, added or ignored under its `jetlink/`
-package (Python's own `__pycache__` aside), the modules must load from inside it, and its version and protocol must
-be the pinned ones. A `jetlink` already imported from anywhere else is refused.
+must be the top of a git checkout at the pinned commit, and every file under its `jetlink/` package must be, byte
+for byte, the file that commit names: nothing changed, added, missing or reached through a link. The files are
+hashed by this tool; `git status` is not asked, because an index flag can hide an edit from it. The modules must
+then load from inside the checkout, and the version and protocol must be the pinned ones. A `jetlink` already
+imported from anywhere else is refused. Bytecode caches are not checked and are not used: for the import, Python's
+cache is pointed at an empty private directory, so only the verified sources run and nothing is written into the
+checkout.
 
 ```sh
 python -m tools.rivpilot.jetlink_bench fetch-upstream ~/jetlink-v0.11.2
@@ -42,8 +46,21 @@ and never replaces an existing file: a new run needs a new path, so earlier evid
 strict: a number that is not finite is written as `null`.
 
 Each report and outputs file records what made it: the checkout's commit and whether it had local changes, a hash
-of this package's files, a run id and start time, the model files' hashes, and the identity of the inputs (one hash
-over every frame id, packed float and camera byte sent).
+of this package's files, a run id and start time, the model files' hashes and how they are known, the identity of
+the inputs (one hash over every frame id, packed float and camera byte sent, for a pack and for synthetic frames
+alike, and which of the two they are), and the verdict on the run. An outputs file is not written without all of
+it.
+
+How the model files are known is one of three things, and a result says which:
+
+- **files hashed by this tool before the run**: the CPU reference, which loads the file it hashed;
+- **hash asked of a server and reported back by it**: the link. The bench names a model by hash and the server
+  says it has it. Which weights the server then computes with is the server's word, whether or not the file was
+  uploaded from here. Nothing in this tool verifies a server;
+- **synthetic stand-in**: no real model ran.
+
+Numbers on the command line must be finite and in range: `nan` and `inf` are refused by name, since they slip
+through ordinary range tests.
 
 ## Two kinds of run
 
@@ -68,9 +85,18 @@ throughput run does not show that a 20 Hz cadence can be kept (a host can behave
 frames). `--require-hold` is refused on a throughput run.
 
 A run is rejected, with a non-zero exit, when it is empty, ends before the frames asked for (a link failure or a
-reply for the wrong frame ends it), carries any stale reply, has no frame answered in time, or fails the state
-check. `--require-hold` adds: a comma would have handed back. "No handover" over four frames is not evidence, which
-is why the run's completeness is judged first.
+reply for the wrong frame ends it), has even one frame with no valid answer (a stale reply, no reply in the time
+the bench waited, an output that is not finite), has no frame answered in time, or fails the state check.
+`--require-hold` adds: a comma would have handed back. "No handover" over four frames is not evidence, which is why
+the run's completeness is judged first. This is stricter than JetLink's handover rules, which tolerate a few held
+frames: those rules decide when a comma falls back, not whether a test run is whole. Late replies, and the slots a
+late reply covers, are not rejected by themselves; they are what a cadence run measures.
+
+The verdict is written into the report and into the outputs file. Outputs of a rejected run are still saved, for
+diagnosis, and say they were rejected; `compare` will not use them.
+
+`--warmup` leaves the first frames out of the time statistics only, never out of the counts or the verdict, and
+must leave some frames to time.
 
 ### State check
 
@@ -80,6 +106,9 @@ frame alone after a reset must differ from the last frame with history behind it
 times the larger of the tolerance and the difference actually measured between the two reset passes. Without that
 margin a backend that keeps no state but answers with a little noise would pass on the noise. On a CPU the
 tolerance stays at zero; a GPU or the Neural Engine needs a small one.
+
+A reset belongs to its frame. If the frame is rejected the reset has not happened, and the run keeps asking for it
+until a frame is accepted.
 
 ## Backends
 
@@ -114,8 +143,13 @@ To try it by hand (results go outside the checkout):
 ```sh
 python -m tools.rivpilot.jetlink_bench loopback --jetlink-dir ~/jetlink-v0.11.2 --latency-ms 30 &
 python -m tools.rivpilot.jetlink_bench bench --backend link --jetlink-dir ~/jetlink-v0.11.2 \
-  --allow-unpinned --sha256 synthetic --nbytes 1 --n 1200 --state-check 24 --out ~/jetlink-results/loopback.json
+  --stand-in --n 1200 --state-check 24 --out ~/jetlink-results/loopback.json
 ```
+
+The stand-in serves one model, the synthetic one, under that model's own hash, and says in its hello that it is a
+stand-in. Asked for any other model it refuses; it never answers under a hash it does not compute with, and the
+bench refuses a stand-in that claims one. `--stand-in` asks for the synthetic model. A result made this way is
+marked as a stand-in's throughout and cannot be mistaken for a run of Springbok or any real model.
 
 ## Standalone bench on a Mac
 
@@ -192,7 +226,10 @@ python3 -m tools.rivpilot.jetlink_bench compare ~/jetlink-results/springbok-mac.
 ```
 
 The result file names the backend, device and runtime the server reported in its hello. That line, not the command
-used, is the evidence of what ran.
+used, is the only evidence of what ran, and it is the server's own statement: the result marks the server as
+unverified and the model hash as reported by it. Agreement with the CPU reference on the same pack is what gives
+the claim weight, since a server computing with other weights would not agree. `compare` reports whether the
+weights were verified by this tool on both sides; for a Mac run against the reference they are not.
 
 What a Mac loopback run does not cover: the USB link, the cable, the comma's send path and its camera loop. JetLink's
 published loopback numbers put TCP loopback about 1.4 ms above the server's own time; over USB 3 the comma saw several
@@ -205,9 +242,12 @@ and the packed inputs for every frame the car's model ran, plus what that model 
 of one drive to get one unbroken pack, and `--skip-frames` and `--max-frames` to cut it to the stretch of interest
 with some seconds of lead-in. Run it from a checkout with the submodules present; it needs pycapnp, zstandard and av.
 
-That the segments are one drive in order is checked: segment numbers must follow on, frame ids must rise, and
-elapsed frame count must keep step with the log clock over the whole pack, which two drives spliced together do
-not. The pack records how many camera frames had no model run (frame-id gaps), how many model runs had no recorded
+That the segments are one drive in order is checked as far as the logs allow: segment numbers must follow on,
+frame ids must rise, and elapsed frame count must keep step with the log clock over the whole pack, which two
+drives spliced together do not. Where the directories are named `<route>--<number>`, they must all name one route
+and the segment numbers their logs hold. This shows one unbroken stretch. It does not show which drive it is: no
+identifier inside the logs is read, so that rests on where the directories came from, and the pack's notes list
+the checks that were made. The pack records how many camera frames had no model run (frame-id gaps), how many model runs had no recorded
 frame, and how many runs reported dropped frames. A hole longer than a second stops the pack from being written,
 and `bench` refuses a pack that is not continuous.
 
@@ -224,10 +264,13 @@ bounds how much of any difference between two models is the path's own. Then rep
 and compare their plans.
 
 `compare` only compares what belongs together. An outputs file says which inputs it answers; parity is refused
-unless both files answer the same inputs with the same model files and the same output layout, cover the same
-frames in the same order, and answered every frame validly (a late reply counts, a missing, stale, skipped or
-not-finite one does not). Comparison with the log is refused unless the run answers exactly that pack, all of it.
-Outputs files written before this rule cannot be compared and must be made again. Each logged metric reports how
+unless both files carry their full provenance, come from runs that were accepted, answer the same inputs with the
+same model files and the same output layout, cover the same frames in the same order, and answered every frame
+validly (a late reply counts, a missing, stale, skipped or not-finite one does not). A field that is absent on both
+sides does not count as agreeing. Comparison with the log is refused unless the run answers exactly that pack, all
+of it; synthetic frames are never compared with a log. The result says whether the inputs were recorded or
+synthetic and how each side knew its model files. Outputs files and packs written by an earlier revision of this
+tool lack some of this and are refused: make them again, or read them with the revision that wrote them. Each logged metric reports how
 many values it compared and how many were absent from the log (a lead the car's model did not report, for one).
 
 GWM V9 is a split vision and policy pair: `--model gwm-v9 --vision ... --policy ...`. JetLink does not serve that
@@ -256,8 +299,10 @@ tooling cannot check this; whoever chooses the stretches has to.
   tests every column. Use upstream's script to qualify a backend.
 - **Pacing.** The loop sends one frame at a time. A comma sends the next frame while a late one is outstanding; here
   the covered slots are recorded as skipped. Both count as missed deadlines.
-- **The upstream checkout check** reads git's view of the checkout. It does not inspect `__pycache__` bytecode, and
-  it trusts the local git binary.
+- **The upstream checkout check** trusts the local git binary and the checkout's object store to say what the
+  pinned commit contains, and covers the `jetlink/` package only, not the rest of the checkout.
+- **A server is taken at its word.** See "Results are private" above: nothing here can show which weights a server
+  computes with, or that it is the software it says it is.
 - **Packaging.** RivPilot's release build copies tracked files, with a short exclusion list that does not name this
   package, so these files would be present in a release build. They are inert there: nothing starts or imports
   them, importing them runs nothing, and they hold no weights, recordings or results (all tested). They are not

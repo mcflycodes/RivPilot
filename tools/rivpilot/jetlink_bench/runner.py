@@ -7,6 +7,7 @@ question is what the model outputs for every frame, paced when it is whether the
 """
 import hashlib
 import json
+import math
 import time
 import zlib
 from collections.abc import Callable
@@ -27,11 +28,20 @@ class SyntheticSource:
   def __len__(self) -> int:
     return self.n
 
-  def identity(self) -> dict:
-    """What fixes every byte this source sends."""
-    recipe = {'kind': 'synthetic', 'warped_shape': list(self.layout.warped_shape), 'packed_nelem': self.layout.packed_nelem,
+  def identity(self, n: int | None = None) -> dict:
+    """The identity of the first `n` frames (all of them by default): one hash over every frame id, packed float and
+    camera byte, as a pack's is. The recipe is recorded beside it but is not the identity: a different numpy that
+    drew different numbers from the same seed would be a different input, and the hash would say so.
+    `kind` marks these as made-up frames, which no recording stands behind."""
+    n = self.n if n is None else n
+    recipe = {'warped_shape': list(self.layout.warped_shape), 'packed_nelem': self.layout.packed_nelem,
               'frames': self.n, 'seed': self.seed, 'first_frame_id': self.first_frame_id}
-    return {**recipe, 'sha256': hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()}
+    digest = hashlib.sha256(json.dumps({'kind': 'synthetic', 'warped_shape': recipe['warped_shape'], 'packed_nelem': recipe['packed_nelem'],
+                                        'frames': n}, sort_keys=True).encode())
+    for index in range(n):
+      frame_id, warped, packed = self.get(index)
+      digest.update(np.int64(frame_id).tobytes() + np.ascontiguousarray(packed, np.float32).tobytes() + np.ascontiguousarray(warped, np.uint8).tobytes())
+    return {'kind': 'synthetic', 'recorded': False, 'recipe': recipe, 'numpy': np.__version__, 'sha256': digest.hexdigest()}
 
   def get(self, index: int) -> tuple[int, np.ndarray, np.ndarray]:
     rng = np.random.default_rng([self.seed, index])
@@ -43,10 +53,17 @@ class SyntheticSource:
 
 
 def input_identity(source, n: int) -> dict:
-  """The identity of exactly the frames a run sends: the source's own when all of it is sent, else that of its first `n`."""
+  """The identity of exactly the frames a run sends. For a pack: its own when all of it is sent, else one derived
+  from it and the count. For synthetic frames: the hash of the `n` frames themselves."""
+  if not 0 < n <= len(source):
+    raise ValueError(f"{n} frames of a source that has {len(source)}")
+  if isinstance(source, SyntheticSource):
+    whole, sent = source.identity(), source.identity(n)
+    return {**sent, 'source_sha256': whole['sha256'], 'source_frames': len(source), 'frames_sent': n}
   whole = source.identity()
   sha256 = whole['sha256'] if n == len(source) else hashlib.sha256(f"{whole['sha256']}:first {n}".encode()).hexdigest()
-  return {**whole, 'source_sha256': whole['sha256'], 'source_frames': len(source), 'frames_sent': n, 'sha256': sha256}
+  return {**whole, 'kind': 'pack', 'recorded': True, 'source_sha256': whole['sha256'], 'source_frames': len(source), 'frames_sent': n,
+          'sha256': sha256}
 
 
 def run(backend: Backend, source, thresholds: timing.Thresholds, n: int | None = None, hold_s: float = 1.0,
@@ -58,7 +75,12 @@ def run(backend: Backend, source, thresholds: timing.Thresholds, n: int | None =
   n = len(source) if n is None else n
   if n > len(source):
     raise ValueError(f"asked for {n} frames, the source has {len(source)}")
+  if not (math.isfinite(thresholds.rate_hz) and thresholds.rate_hz >= 0):
+    raise ValueError(f"a rate of {thresholds.rate_hz} Hz is neither a pace nor none")
+  if not (math.isfinite(hold_s) and hold_s > 0):
+    raise ValueError(f"a wait of {hold_s} s for a reply is not a wait")
   period = thresholds.period_s
+  reset_due = reset_first   # stays due until a frame is answered: a rejected frame has not reset anything
   frames: list[timing.Frame] = []
   outputs = np.full((n, backend.layout.output_nelem), np.nan, np.float32) if keep_outputs else None
   previous: tuple[int, np.ndarray] | None = None   # the last input's digest and the output it got
@@ -76,7 +98,7 @@ def run(backend: Backend, source, thresholds: timing.Thresholds, n: int | None =
     digest = zlib.crc32(np.ascontiguousarray(packed).tobytes(), zlib.crc32(np.ascontiguousarray(warped).tobytes()))
     sent = clock()
     try:
-      reply = backend.infer(frame_id, warped, packed, reset=reset_first and index == 0, hold_s=hold_s)
+      reply = backend.infer(frame_id, warped, packed, reset=reset_due, hold_s=hold_s)
     except BackendError as e:
       status = timing.STALE if e.stale_frame_id is not None else timing.ERROR
       frames.append(timing.Frame(index, frame_id, status, slot, sent - start, note=f"the run ended here: {e}"))
@@ -94,6 +116,7 @@ def run(backend: Backend, source, thresholds: timing.Thresholds, n: int | None =
       note = f"no reply in the {waited_ms:.0f} ms the bench waited"
     frames.append(timing.Frame(index, frame_id, status, slot, sent - start, latency_ms, reply.server_ms, note, slot_latency_ms, waited_ms))
     if reply.output is not None:
+      reset_due = False
       previous = (digest, reply.output)
       if outputs is not None:
         outputs[index] = reply.output
@@ -102,8 +125,13 @@ def run(backend: Backend, source, thresholds: timing.Thresholds, n: int | None =
 
 def verdict(frames: list[timing.Frame], requested: int, thresholds: timing.Thresholds, state: dict | None = None,
             require_hold: bool = False) -> dict:
-  """Is this run evidence of anything? A run that is empty, cut short, or carries a link failure or a stale reply
-  is rejected whatever its other numbers say: with few or no frames, "no handover" is true of nothing."""
+  """Is this run evidence of anything? It fails closed. A run that is empty or cut short, or in which any frame went
+  without a valid answer (a link failure, a stale reply, no reply, an output that is not finite), is rejected whatever
+  its other numbers say: with few or no frames "no handover" is true of nothing, and one frame with no answer is a
+  hole in the outputs that JetLink's handover rules, which tolerate a few, were never meant to excuse in a test.
+
+  Late replies and the slots a late reply covers are not rejected here: they are what a cadence run measures, and
+  --require-hold judges them by the handover rules."""
   problems: list[str] = []
   counts = {status: sum(f.status == status for f in frames) for status in timing.STATUSES}
   if requested <= 0 or not frames:
@@ -114,11 +142,17 @@ def verdict(frames: list[timing.Frame], requested: int, thresholds: timing.Thres
     problems.append(f"{counts[timing.ERROR]} link failure")
   if counts[timing.STALE]:
     problems.append(f"{counts[timing.STALE]} stale replies: an answer for another frame, or an old output for a new input")
+  if counts[timing.MISSING]:
+    problems.append(f"{counts[timing.MISSING]} frames got no reply in the time the bench waited")
+  if counts[timing.NOT_FINITE]:
+    problems.append(f"{counts[timing.NOT_FINITE]} frames got an output that is not finite")
   if frames and not counts[timing.OK]:
     problems.append('no frame was answered in time')
   if state is not None and not state['passed']:
     problems.append('state check failed: ' + '; '.join(state.get('problems', [])))
-  if require_hold:
+  if not (math.isfinite(thresholds.rate_hz) and thresholds.rate_hz >= 0):
+    problems.append(f"a rate of {thresholds.rate_hz} Hz is neither a pace nor none")
+  elif require_hold:
     if thresholds.rate_hz <= 0:
       problems.append('--require-hold needs a paced run: an unpaced run tests no deadline')
     elif timing.handovers(frames, thresholds):
@@ -192,14 +226,15 @@ def state_check(backend: Backend, source, n: int = 24, tolerance: float = 0.0, m
 
 def report(backend: Backend, frames: list[timing.Frame], thresholds: timing.Thresholds, warmup: int = 10, state: dict | None = None,
            inputs: dict | None = None, requested: int | None = None, require_hold: bool = False, model: dict | None = None,
-           runner: dict | None = None) -> dict:
+           runner: dict | None = None, verification: str | None = None) -> dict:
   """Everything a run is judged on, as one JSON-ready object."""
   layout = backend.layout
   return {
     'tool': 'rivpilot-jetlink-bench',
     'runner': runner or {},
     'backend': backend.info,
-    'model': {'name': layout.name, 'files': (model or {}), 'warped_shape': list(layout.warped_shape), 'output_nelem': layout.output_nelem},
+    'model': {'name': layout.name, 'files': (model or {}), 'verification': verification, 'warped_shape': list(layout.warped_shape),
+              'output_nelem': layout.output_nelem},
     'inputs': inputs or {},
     'paced': thresholds.rate_hz > 0,
     'verdict': verdict(frames, len(frames) if requested is None else requested, thresholds, state, require_hold),
