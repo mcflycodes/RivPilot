@@ -1,17 +1,25 @@
-"""Build gate verdicts: what counts as a change between two builds, and what is out of bounds on its own.
+"""Build gate verdicts: what counts as a change between two builds, what is out of bounds on its own, and
+when a scenario cannot be judged at all.
 
-Two independent checks per scenario:
+Three checks per scenario:
 
+  validity    The scenario can be judged: both replay outputs are complete, live, finite and readable, every
+              limit of the scenario's kind could be worked out for the candidate, and a build replayed on its
+              own recording reproduces it. A scenario that fails this is INVALID. Nothing clears that: not a
+              declaration, not the baseline sharing it, and it does not depend on strict mode.
   difference  A metric that moved from the baseline by more than its tolerance. A move is a failure unless the
               change under test declared it (declared metrics are listed, not failed). Moves in either
               direction count: an improvement nobody intended is still an unexplained change.
   bounds      Limits a build has to meet whatever the baseline did. They are checked on the candidate. A limit
               the baseline misses as well is reported as known and does not fail the scenario, so the gate
-              stays usable while a known fault is open; strict mode fails those too.
+              stays usable while a known fault is open; strict mode fails those too. A known miss the
+              candidate makes worse is a failure in every mode, declared or not.
               Bounds on recorded behaviour only apply to the build that made the recording.
 
-A metric that cannot be worked out for a scenario (no stop in the window, no lead, signal missing) is skipped
-and shown as such. Skipped is not passed.
+A limit whose metric cannot be worked out (no stop in the window, no vehicle ahead, nothing fast enough to
+judge) is "not judged", and the scenario is INVALID: it does not test what its kind says. Only a limit marked
+optional may be "not applicable" instead. A metric without a limit that cannot be worked out for either
+build is skipped and shown as such. Skipped is not passed.
 """
 import fnmatch
 import math
@@ -35,6 +43,15 @@ TOLERANCES = {
   "plan_accel_diff_p95abs": 0.3,
   "angle_channel_mismatch_share": 0.01,
   "torque_channel_mismatch_share": 0.01,
+  "accel_channel_mismatch_share": 0.01,
+  "lat_active_mismatch_share": 0.01,
+  "long_active_mismatch_share": 0.01,
+  "wire_torque_diff_median": 10.0,         # wire units, a third of the peak tolerance as for acceleration
+  "wire_torque_diff_mean": 10.0,
+  "wire_torque_diff_p95abs": 30.0,
+  "wire_torque_sign_mismatch_share": 0.01,
+  "wire_accel_diff_median": 0.1,           # m/s^2, as for the controller's request
+  "wire_accel_diff_p95abs": 0.3,
   "lead_mismatch_share": 0.02,
   "lead_range_diff_p95abs": 2.0,           # m
   "angle_offset_diff_end": 0.2,            # deg
@@ -50,7 +67,13 @@ TOLERANCES = {
   "angle_start_step_max": 2.0,             # deg
   "torque_cmd_peak": 30.0,
   "accel_request_min": 0.3,
+  "wire_accel_min": 0.3,
   "plan_accel_min": 0.3,
+  "lat_active_lost_longest_s": 0.05,
+  "long_active_lost_longest_s": 0.05,
+  "brake_missing": 0.5,
+  "lead_gap_min_m": 0.5,                   # m
+  "lead_contact": 0.5,
   "brake_onset_s": 0.3,
   "no_brake_onset": 0.5,
   "required_decel_at_onset": 0.3,
@@ -68,15 +91,21 @@ PAIRED = {name for name in TOLERANCES if "_diff_" in name or name.endswith("_mis
 # a control scenario is one where nothing should change at all
 CONTROL_SCALE = 0.25
 
-EVERY_KIND = {"assist_off_below_limit_longest_s": {"max": 0.1}}
-# Absolute limits per scenario kind, checked on what the build asked for on the logged inputs.
+# Not steering, or not holding a request, where the recording did is as much a gap as a channel that is off.
+EVERY_KIND = {"assist_off_below_limit_longest_s": {"max": 0.1}, "lat_active_lost_longest_s": {"max": 0.1}, "long_active_lost_longest_s": {"max": 0.1}}
+# Absolute limits per scenario kind, checked on what the build put on the wire on the logged inputs. Every
+# limit here has to be judged for the scenario to count, except one marked optional, which only applies when
+# its metric exists (contact needs a vehicle ahead, and a light or a sign may have none).
 BOUNDS = {
-  "red_light": {"required_decel_at_onset": {"max": 2.5}, "required_decel_peak": {"max": 3.0}},
-  "stop_sign": {"required_decel_at_onset": {"max": 2.5}, "required_decel_peak": {"max": 3.0}},
-  "stopped_lead": {"onset_ttc_s": {"min": 4.0}, "required_decel_peak": {"max": 3.0}, "min_stop_gap_m": 3.0},
+  "red_light": {"required_decel_at_onset": {"max": 2.5}, "required_decel_peak": {"max": 3.0}, "brake_missing": {"max": 0.0},
+                "lead_contact": {"max": 0.0, "optional": True}},
+  "stop_sign": {"required_decel_at_onset": {"max": 2.5}, "required_decel_peak": {"max": 3.0}, "brake_missing": {"max": 0.0},
+                "lead_contact": {"max": 0.0, "optional": True}},
+  "stopped_lead": {"onset_ttc_s": {"min": 4.0}, "required_decel_peak": {"max": 3.0}, "brake_missing": {"max": 0.0}, "lead_contact": {"max": 0.0},
+                   "min_stop_gap_m": 3.0},
   "sharp_turn": {"assist_off_longest_s": {"max": 0.2}},
   "crawl": {"angle_cmd_rate_peak": {"max": 180.0}, "angle_cmd_reversals": {"max": 3.0}},
-  "green_light": {"accel_request_min": {"min": -1.0}},
+  "green_light": {"accel_request_min": {"min": -1.0}, "wire_accel_min": {"min": -1.0}},
   "lane_keep": {},
   "control": {},
 }
@@ -90,6 +119,13 @@ RECORDED_BOUNDS = {
   "stopped_lead": {"driver_braked": {"max": 0.0}, "measured_decel_peak": {"max": 3.0}},
 }
 SETTINGS = ("min_stop_gap_m", "steer_limit_deg")
+# How closely a build's replay has to reproduce its own recording before a verdict rests on it. The limits are
+# the tolerances between builds: a replay that is further from its recording than two builds may be from each
+# other measures the replay, not the build.
+FIDELITY = ("lat_active_mismatch_share", "long_active_mismatch_share", "angle_channel_mismatch_share", "torque_channel_mismatch_share",
+            "accel_channel_mismatch_share", "wire_angle_diff_p95abs", "wire_torque_diff_p95abs", "wire_torque_sign_mismatch_share",
+            "wire_accel_diff_median", "wire_accel_diff_p95abs", "accel_request_diff_median", "accel_request_diff_p95abs", "plan_accel_diff_p95abs",
+            "lead_mismatch_share")
 
 
 def finite(x) -> bool:
@@ -107,12 +143,17 @@ def merged_bounds(table: Mapping, manifest: Mapping, scenario: Mapping, key: str
 
 def check_bound(value, limit: Mapping) -> str:
   if not finite(value):
-    return "skipped"
+    return "not applicable" if limit.get("optional") else "not judged"
   if "max" in limit and value > limit["max"]:
     return "fail"
   if "min" in limit and value < limit["min"]:
     return "fail"
   return "pass"
+
+
+def beyond(value, limit: Mapping) -> float:
+  """How far past its limit a value is. Zero inside it."""
+  return max(value - limit["max"] if "max" in limit else 0.0, limit["min"] - value if "min" in limit else 0.0, 0.0)
 
 
 def is_declared(declared: list[Mapping], scenario: Mapping, metric: str) -> str | None:
@@ -131,6 +172,8 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
              commits: Mapping[str, str | None] | None = None, strict: bool = False) -> dict:
   """Everything the report says about one scenario."""
   commits = commits or {}
+  invalid = [f"baseline: {p}" for p in metrics.validity(base, scenario)] + [f"candidate: {p}" for p in metrics.validity(cand, scenario)]
+  invalid += metrics.same_recording(base, cand, scenario)
   bounds = merged_bounds(BOUNDS, manifest, scenario, "bounds")
   settings = {k: bounds.pop(k) for k in SETTINGS if k in bounds}
   per_build = {"baseline": metrics.build_metrics(base, scenario, settings), "candidate": metrics.build_metrics(cand, scenario, settings)}
@@ -140,7 +183,8 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
   tolerances = {**TOLERANCES, **manifest.get("tolerances", {}), **scenario.get("tolerances", {})}
   scale = CONTROL_SCALE if scenario["kind"] == "control" else 1.0
   rows = []
-  for name in sorted(set(per_build["candidate"]) | set(paired)):
+  # a metric only one build has is compared too: it is there for one and missing for the other
+  for name in sorted(set(per_build["baseline"]) | set(per_build["candidate"]) | set(paired)):
     if name in paired:
       b, c, delta = None, None, paired[name]
     else:
@@ -165,8 +209,12 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
   checks = []
   for name, limit in bounds.items():
     b, c = per_build["baseline"].get(name), per_build["candidate"].get(name)
-    checks.append({"metric": name, "limit": dict(limit), "baseline": b, "candidate": c, "on": "replay",
-                   "baseline_status": check_bound(b, limit), "status": check_bound(c, limit)})
+    check = {"metric": name, "limit": dict(limit), "baseline": b, "candidate": c, "on": "replay",
+             "baseline_status": check_bound(b, limit), "status": check_bound(c, limit), "worsened": False}
+    if check["status"] == "fail" and check["baseline_status"] == "fail":
+      # known, unless the candidate is further out than the baseline by more than the metric may move
+      check["worsened"] = beyond(c, limit) - beyond(b, limit) > tolerances.get(name, 0.0) * scale
+    checks.append(check)
   recorded_by = scenario.get("recorded_commit")
   for name, limit in merged_bounds(RECORDED_BOUNDS, manifest, scenario, "recorded_bounds").items():
     value = recorded.get(name)
@@ -175,28 +223,36 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
     by_baseline = same_commit(recorded_by, commits.get("baseline"))
     checks.append({"metric": name, "limit": dict(limit), "baseline": value if by_baseline else None, "candidate": value if by_candidate else None,
                    "recorded": value, "on": "recording", "baseline_status": result if by_baseline else "not this build",
-                   "status": result if by_candidate else "not this build"})
+                   "status": result if by_candidate else "not this build", "worsened": False})
+  invalid += [f"{c['metric']} could not be judged ({'the recording' if c['on'] == 'recording' else 'the candidate'})"
+              for c in checks if c["status"] == "not judged"]
 
   fidelity = {}
   for label, sig in (("baseline", base), ("candidate", cand)):
     if same_commit(recorded_by, commits.get(label)):
       own = metrics.paired_metrics(sig, sig, scenario, prefixes=("log", "out"))
-      fidelity[label] = {k: own[k] for k in ("angle_channel_mismatch_share", "torque_channel_mismatch_share", "wire_angle_diff_p95abs",
-                                             "accel_request_diff_median", "accel_request_diff_p95abs", "plan_accel_diff_p95abs", "lead_mismatch_share")}
+      fidelity[label] = {k: own[k] for k in FIDELITY}
+      off = [f"{k} {own[k]:.3g} (limit {tolerances[k]:.3g})" for k in FIDELITY if finite(own[k]) and abs(own[k]) > tolerances[k]]
+      if off:
+        invalid.append(f"{label}: the replay does not reproduce the recording this build made: {', '.join(off)}")
 
   moved = [r["metric"] for r in rows if r["status"] == "moved"]
   out_of_bounds = [c["metric"] for c in checks if c["status"] == "fail"]
+  worsened = [c["metric"] for c in checks if c["worsened"]]
   existing = [c["metric"] for c in checks if c["status"] == "fail" and c["baseline_status"] == "fail"]
   new = [m for m in out_of_bounds if m not in existing]
-  bounds_failed = bool(out_of_bounds) if strict else bool(new)
+  bounds_failed = bool(out_of_bounds) if strict else bool(new) or bool(worsened)
   return {
     "id": scenario["id"], "kind": scenario["kind"], "note": scenario.get("note", ""),
+    "validity": "FAIL" if invalid else "PASS",
     "difference": "FAIL" if moved else "PASS",
     "bounds": "FAIL" if bounds_failed else "KNOWN" if out_of_bounds else "PASS",
-    "verdict": "FAIL" if moved or bounds_failed else "PASS",
+    "verdict": "INVALID" if invalid else "FAIL" if moved or bounds_failed else "PASS",
+    "invalid": invalid,
     "moved": moved,
     "declared": [r["metric"] for r in rows if r["status"] == "declared"],
     "out_of_bounds": out_of_bounds,
     "existing": existing,
+    "worsened": worsened,
     "metrics": rows, "checks": checks, "recorded": recorded, "fidelity": fidelity,
   }

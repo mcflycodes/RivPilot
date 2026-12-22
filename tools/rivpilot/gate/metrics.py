@@ -3,10 +3,15 @@
 Nothing here imports openpilot. Signals are (time, value) series per build; everything is resampled onto one
 100 Hz grid over the scenario window with the last value held, so two builds are compared frame for frame.
 
-Three groups:
+Four groups:
+  validity          whether a replay output can be judged at all (complete, live, finite, readable)
   build_metrics     what one build asked for on the logged inputs (wire steering, accel request, lead, learner)
   paired_metrics    candidate minus baseline, frame by frame
   recorded_metrics  what the truck did in the recording itself; only meaningful for the build that recorded it
+
+What a build asked the car for is what it put on the bus. A request counts as in force only while the enable
+field of its frame holds the value the wire profile defines as on. A build that stops sending, sends the
+opposite sign or leaves the enable low is measured as doing exactly that: it never inherits the recording.
 """
 from collections.abc import Mapping
 
@@ -22,6 +27,12 @@ HORIZON_S = 4.0           # s, how long a difference in the acceleration request
 TTC_CAP = 30.0            # s, time to collision is reported up to here
 REQUEST_FLOOR = 0.1       # m/s^2, request differences below this are replay noise
 CREEP_SPEED = 3.0         # m/s, required deceleration is not judged below this
+BRAKE_GAP_S = 1.0         # s, braking that lets go for less than this is still one braking
+RESUME_S = 0.5            # s after a brake press ends before a request in force again means the system resumed
+TORQUE_SIGN_FLOOR = 5.0   # wire units, torque requests smaller than this have no sign worth comparing
+EDGE_SLACK_S = 0.25       # s, a series has to start and end this close to the window's edges
+MAX_GAP_S = 0.5           # s without a sample inside the window: the series is frozen or cut
+MIN_OK_SHARE = 0.99       # share of messages that have to be valid, and of frames that have to be well formed
 REST_SPEED = 0.3          # m/s, the recorded truck is at rest below this
 RATE_WINDOW_S = 0.2       # s, steering rates are averaged over this
 RATE_DEADBAND = 15.0      # deg/s, command rate reversals inside this are not counted
@@ -35,6 +46,14 @@ class Signals:
 
   def __init__(self, arrays: Mapping[str, np.ndarray]):
     self.arrays = arrays
+
+  def flag(self, name: str) -> bool:
+    values = np.asarray(self.arrays.get(name, ()), dtype=float)
+    return bool(len(values)) and bool(values[0] > 0.5)
+
+  def wire_names(self) -> list[str]:
+    """The signals of the brand's wire profile."""
+    return sorted(k.split("/", 2)[2] for k in self.arrays if k.startswith("meta/wire/"))
 
   def has(self, prefix: str, name: str) -> bool:
     return f"{prefix}/{name}/t" in self.arrays
@@ -96,8 +115,43 @@ def stats(diff: np.ndarray, mask: np.ndarray) -> dict[str, float]:
   return {"median": float(np.median(values)), "mean": float(np.mean(values)), "p95abs": float(np.percentile(np.abs(values), 95))}
 
 
+def wire_on(sig: Signals, grid: np.ndarray, prefix: str, name: str) -> np.ndarray:
+  """The request of a wire signal is in force: its enable field holds the value defined as on. Off, a value
+  the profile does not define, and no frame at all are all not on."""
+  return sig.on(grid, prefix, f"wire/{name}", "enable") == 1.0
+
+
+def delivered(sig: Signals, grid: np.ndarray, prefix: str) -> tuple[np.ndarray, np.ndarray]:
+  """The acceleration the car was asked for on the wire, and whether that request was in force. It is what is
+  left of the controller's request after the car port has shaped it, and zero while nothing is in force."""
+  on = wire_on(sig, grid, prefix, "accel")
+  return np.where(on, np.nan_to_num(sig.on(grid, prefix, "wire/accel", "cmd")), 0.0), on
+
+
+def runs(mask: np.ndarray) -> list[tuple[int, int]]:
+  """(first index, index past the last) of every run of True."""
+  padded = np.concatenate(([False], mask, [False])).astype(int)
+  edges = np.flatnonzero(np.diff(padded))
+  return list(zip(edges[::2].tolist(), edges[1::2].tolist(), strict=True))
+
+
+def episodes(mask: np.ndarray, hold_s: float, gap_s: float) -> list[tuple[int, int]]:
+  """Runs of True that last hold_s, with runs closer together than gap_s joined into one."""
+  need = max(int(round(hold_s * GRID_HZ)), 1)
+  gap = int(round(gap_s * GRID_HZ))
+  out: list[tuple[int, int]] = []
+  for start, stop in runs(mask):
+    if stop - start < need:
+      continue
+    if out and start - out[-1][1] < gap:
+      out[-1] = (out[-1][0], stop)
+    else:
+      out.append((start, stop))
+  return out
+
+
 class Scene:
-  """The logged side of a scenario on the grid: what the truck and the driver did."""
+  """The logged side of a scenario on the grid: what the truck, the driver and the recording build did."""
 
   def __init__(self, sig: Signals, scenario: Mapping):
     t0, t1 = (float(x) for x in scenario["window"])
@@ -109,17 +163,29 @@ class Scene:
     self.brake = truthy(sig.on(grid, "log", "carState", "brakePressed"))
     self.pressed = truthy(sig.on(grid, "log", "carState", "steeringPressed"))
     self.moving = self.v > 0.1
+    # what the recording build had on the wire, and the engagement it ran with
+    self.logged_request, self.logged_on = delivered(sig, grid, "log")
+    self.logged_lat = truthy(sig.on(grid, "log", "carControl", "latActive"))
 
-    # where the driver took over braking, and where the recorded truck came to rest
-    self.takeover = self._index(scenario.get("takeover_t"))
-    if self.takeover is None and scenario.get("takeover_t") is None:
-      pressed = np.flatnonzero(self.brake & (self.v > 0.5))
-      self.takeover = int(pressed[0]) if len(pressed) else None
+    # where the recorded truck came to rest
     self.rest = self._index(scenario.get("rest_t"))
     if self.rest is None and scenario.get("rest_t") is None:
       was_moving = np.maximum.accumulate(self.v) > 2.0
       resting = np.flatnonzero((self.v < REST_SPEED) & was_moving)
       self.rest = int(resting[0]) if len(resting) else None
+    # Where the driver took over braking: the first press after which the system never had a request in
+    # force again before the stop. A press the system resumed after is not the takeover, and the approach
+    # that follows it is still judged.
+    self.takeover = self._index(scenario.get("takeover_t"))
+    if self.takeover is None and scenario.get("takeover_t") is None:
+      last = len(grid) if self.rest is None else self.rest + 1
+      resume = int(round(RESUME_S * GRID_HZ))
+      for start, stop in runs(self.brake & (self.v > 0.5)):
+        if self.rest is not None and start > self.rest:
+          break
+        if not self.logged_on[min(stop + resume, last):last].any():
+          self.takeover = start
+          break
 
     # travel left to the recorded rest point, from every grid point
     travelled = np.concatenate(([0.0], np.cumsum(self.v[:-1] * DT)))
@@ -147,14 +213,110 @@ class Scene:
     return i if 0 <= i < len(self.grid) else None
 
 
+# series and columns every replay output has to hold through the whole window, finite
+REQUIRED = {
+  ("log", "carState"): ("vEgo", "aEgo", "steeringAngleDeg", "brakePressed", "canValid", "msgValid"),
+  ("log", "carControl"): ("latActive", "longActive", "msgValid"),
+  ("out", "carControl"): ("latActive", "longActive", "accel", "curvature", "msgValid"),
+  ("out", "longitudinalPlan"): ("aTarget", "msgValid"),
+  ("out", "radarState"): ("lead0.status", "msgValid"),
+  ("out", "vehicleParameters"): ("angleOffsetDeg", "msgValid"),
+}
+WIRE_COLUMNS = ("enable", "cmd", "ok")
+STEERING = ("angle", "torque")
+
+
+def series_problems(sig: Signals, prefix: str, name: str, columns: tuple[str, ...], t0: float, t1: float) -> list[str]:
+  """Why one series cannot be judged over the window: missing, cut short, frozen, not finite, not valid."""
+  what = f"{prefix}/{name}"
+  t, _ = sig.raw(prefix, name, "t")
+  if len(t) == 0:
+    return [f"{what} is missing"]
+  if not np.isfinite(t).all() or np.any(np.diff(t) < 0):
+    return [f"{what} has times that are not finite or not in order"]
+  inside = (t >= t0) & (t <= t1)
+  times = t[inside]
+  if len(times) == 0:
+    return [f"{what} has no sample in the window"]
+  out = []
+  if times[0] - t0 > EDGE_SLACK_S or t1 - times[-1] > EDGE_SLACK_S:
+    out.append(f"{what} does not cover the window (it runs from {times[0] - t0:.2f} s after the start to {t1 - times[-1]:.2f} s before the end)")
+  if len(times) > 1 and np.diff(times).max() > MAX_GAP_S:
+    out.append(f"{what} stops for {np.diff(times).max():.2f} s inside the window")
+  for column in columns:
+    _, values = sig.raw(prefix, name, column)
+    if len(values) != len(t):
+      out.append(f"{what} has no {column}")
+    elif not np.isfinite(values[inside]).all():
+      out.append(f"{what}/{column} is not finite")
+  for column, meaning in (("msgValid", "messages not valid"), ("canValid", "CAN not valid"), ("ok", "frames with a wrong length or checksum")):
+    _, values = sig.raw(prefix, name, column)
+    if len(values) == len(t) and np.isfinite(values[inside]).all() and float((values[inside] > 0.5).mean()) < MIN_OK_SHARE:
+      out.append(f"{what} has {meaning} ({float((values[inside] <= 0.5).mean()):.1%} of the window)")
+  return out
+
+
+def validity(sig: Signals, scenario: Mapping) -> list[str]:
+  """Reasons this replay output cannot be judged. Empty when it can.
+
+  Every metric below holds the last value of a series, so a series that stopped, started late or holds
+  something that is not a number would be compared as if it were steady. None of that is a measurement, and
+  a scenario with any of it is not judged."""
+  t0, t1 = (float(x) for x in scenario["window"])
+  out = []
+  for (prefix, name), columns in REQUIRED.items():
+    out += series_problems(sig, prefix, name, columns, t0, t1)
+  if not sig.flag("meta/wire_profile"):
+    return [*out, "the car's brand has no wire profile, so what the build sends cannot be read"]
+
+  def frames(prefix, name):
+    t, _ = sig.raw(prefix, f"wire/{name}", "t")
+    return bool(((t >= t0) & (t <= t1)).any())
+
+  names = sig.wire_names()
+  if not any(frames("log", name) for name in STEERING if name in names):
+    out.append("the recording has no steering frames on the wire")
+  for name in names:
+    recorded, replayed = frames("log", name), frames("out", name)
+    if recorded and not replayed:
+      out.append(f"the recording has {name} frames on the wire and the replay sent none")
+    for prefix, present in (("log", recorded), ("out", replayed)):
+      if not present:
+        continue
+      out += series_problems(sig, prefix, f"wire/{name}", WIRE_COLUMNS, t0, t1)
+      t, enable = sig.raw(prefix, f"wire/{name}", "enable")
+      if len(enable) == len(t) and np.any(~np.isin(enable[(t >= t0) & (t <= t1)], (0.0, 1.0))):
+        out.append(f"{prefix}/wire/{name} has an enable value the wire profile does not define")
+  return out
+
+
+def same_recording(base: Signals, cand: Signals, scenario: Mapping) -> list[str]:
+  """Both builds have to have read the same recording the same way: the same vehicle state, and the same
+  values from the frames the recording build sent (each build decodes those with its own DBC)."""
+  grid = make_grid(*(float(x) for x in scenario["window"]))
+  out = []
+  pairs = [("carState", "vEgo", 1e-6), ("carState", "steeringAngleDeg", 1e-6), ("carControl", "latActive", 0.0)]
+  pairs += [(f"wire/{name}", column, 1e-6) for name in sorted(set(base.wire_names()) | set(cand.wire_names())) for column in ("enable", "cmd")]
+  for name, column, tolerance in pairs:
+    b, c = base.on(grid, "log", name, column), cand.on(grid, "log", name, column)
+    if not np.array_equal(np.isfinite(b), np.isfinite(c)) or np.nanmax(np.abs(np.nan_to_num(b) - np.nan_to_num(c)), initial=0.0) > tolerance:
+      out.append(f"the two builds read log/{name}/{column} of the recording differently")
+  return out
+
+
 def steering_metrics(sig: Signals, scene: Scene, limit_deg: float) -> dict[str, float]:
   grid = scene.grid
   out: dict[str, float] = {}
+  lat = truthy(sig.on(grid, "out", "carControl", "latActive"))
+  # steering the recording had and this build, on the same inputs, does not
+  out["lat_active_lost_longest_s"] = longest_run(scene.logged_lat & ~lat & scene.moving)
   if not sig.has("out", "wire/angle") and not sig.has("out", "wire/torque"):
     return out
-  wanted = truthy(sig.on(grid, "out", "carControl", "latActive")) & scene.moving
-  angle_on = truthy(sig.on(grid, "out", "wire/angle", "enable"))
-  torque_on = truthy(sig.on(grid, "out", "wire/torque", "enable"))
+  # Steering is wanted where the build wants it and where the recording had it: a build that drops out of
+  # steering is steering nothing there, not excused from it.
+  wanted = (lat | scene.logged_lat) & scene.moving
+  angle_on = wire_on(sig, grid, "out", "angle")
+  torque_on = wire_on(sig, grid, "out", "torque")
   both_off = wanted & ~angle_on & ~torque_on
   below = np.abs(scene.wheel) < limit_deg
   out["assist_off_longest_s"] = longest_run(both_off)
@@ -196,16 +358,20 @@ def carried(values: np.ndarray, horizon_s: float) -> np.ndarray:
   return total[index + 1] - total[np.maximum(index + 1 - n, 0)]
 
 
-def departure(scene: Scene, request: np.ndarray, active: np.ndarray, logged_request: np.ndarray, logged_active: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def departure(scene: Scene, request: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
   """How much faster and further along this build would be than the recorded truck, at every grid point.
 
-  The recorded stop is the starting point: a build that asks for what the recording asked for gets the recorded
-  stop back exactly, grade and brake response included. A request that differs moves the speed, but only for
-  HORIZON_S seconds. Past that the build would have been reacting to a different situation than the recorded
-  one, and what it asked for on the recorded inputs says nothing more. Where the build is not controlling, or
-  the recording was not, there is no difference to carry."""
-  usable = active & logged_active & np.isfinite(request) & np.isfinite(logged_request)
-  extra_accel = np.where(usable, np.nan_to_num(request) - np.nan_to_num(logged_request), 0.0)
+  Both sides are the acceleration on the wire, zero while no request is in force. The recorded stop is the
+  starting point: a build that puts on the wire what the recording build did gets the recorded stop back
+  exactly, grade and brake response included. A request that differs moves the speed, but only for HORIZON_S
+  seconds. Past that the build would have been reacting to a different situation than the recorded one, and
+  what it asked for on the recorded inputs says nothing more.
+
+  The difference is carried wherever the recording build had a request in force, whatever this build does
+  there: a build that is not controlling, or sends nothing, asks for zero and is measured against the
+  recorded request like any other. Where the recording build had none (the driver was driving), the recorded
+  motion is the driver's and there is nothing of the build's to compare."""
+  extra_accel = np.where(scene.logged_on, request - scene.logged_request, 0.0)
   # a replay reproduces its own recording to within REQUEST_FLOOR; less than that is not a difference
   extra_accel = np.sign(extra_accel) * np.maximum(np.abs(extra_accel) - REQUEST_FLOOR, 0.0)
   extra_speed = carried(extra_accel, HORIZON_S)
@@ -213,28 +379,34 @@ def departure(scene: Scene, request: np.ndarray, active: np.ndarray, logged_requ
 
 
 def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float) -> dict[str, float]:
-  """Braking for something that is standing still or slower: a line, or the vehicle ahead."""
+  """Braking for something that is standing still or slower: a line, or the vehicle ahead. Judged on the
+  acceleration the build put on the wire."""
   grid = scene.grid
   out: dict[str, float] = {}
   active = truthy(sig.on(grid, "out", "carControl", "longActive"))
-  request = sig.on(grid, "out", "carControl", "accel")
+  controller = sig.on(grid, "out", "carControl", "accel")
   plan = sig.on(grid, "out", "longitudinalPlan", "aTarget")
+  request, on = delivered(sig, grid, "out")
   end = scene.eval_end
   span = slice(0, end + 1)
-  controlled = active[span]
-  requested = request[span][controlled]
+  requested = controller[span][active[span]]
   out["accel_request_min"] = float(np.nanmin(requested)) if np.isfinite(requested).any() else NAN
+  out["wire_accel_min"] = float(request[span][on[span]].min()) if on[span].any() else NAN
   out["plan_accel_min"] = float(np.nanmin(plan[span])) if np.isfinite(plan[span]).any() else NAN
+  # a request the recording build had in force and this build, on the same inputs, does not
+  out["long_active_lost_longest_s"] = longest_run((scene.logged_on & ~on)[span])
 
   # room left and closing speed in the recording: to the vehicle ahead where the radar has one, else to the
   # point where the recorded truck came to rest
   room = np.full(len(grid), np.nan)      # to the obstacle
   margin = np.zeros(len(grid))           # part of the room that has to stay free at the end
   closing = np.full(len(grid), np.nan)
+  to_vehicle = False
   if scene.total is not None:
     room = scene.total - scene.travelled + (max(scene.gap, 0.0) if scene.gap is not None else 0.0)
     margin = np.full(len(grid), min_gap_m if scene.gap is not None else 0.0)
     closing = scene.v.copy()
+    to_vehicle = scene.gap is not None
   elif scene.scenario.get("kind") == "stopped_lead":
     lead = truthy(sig.on(grid, "log", "radarState", "lead0.status"))
     lead_room = sig.on(grid, "log", "radarState", "lead0.dRel")
@@ -243,28 +415,53 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float) -> dict[str, floa
     room = np.where(use, lead_room, np.nan)
     margin = np.full(len(grid), min_gap_m)
     closing = np.where(use, lead_closing, np.nan)
-  if not np.isfinite(room[span]).any():
+    to_vehicle = True
+  # No stop and no vehicle ahead in the window: there is nothing to brake for. And where the recording build
+  # never had a request in force, the approach was not the system's and says nothing about a build.
+  if not np.isfinite(room[span]).any() or not scene.logged_on[span].any():
     return out
 
-  extra_speed, extra_travel = departure(scene, request, active, sig.on(grid, "log", "carControl", "accel"),
-                                        truthy(sig.on(grid, "log", "carControl", "longActive")))
+  extra_speed, extra_travel = departure(scene, request)
   room = room - extra_travel
   closing = closing + extra_speed
-  # below walking pace the last metre decides nothing and the division runs away
-  judged = np.isfinite(room) & (closing >= CREEP_SPEED) & (scene.v + extra_speed >= CREEP_SPEED)
-  stopping_room = np.maximum(room - margin, 0.1)
-  required = np.where(judged, closing ** 2 / (2.0 * stopping_room), 0.0)
-  ttc = np.where(judged, np.maximum(room, 0.0) / np.maximum(closing, 0.1), np.inf)
+  speed = scene.v + extra_speed
 
-  onset = first_sustained(active[span] & (request[span] <= ONSET_ACCEL), ONSET_HOLD_S)
-  at = end if onset is None else onset
-  before = slice(0, at + 1)
-  out["brake_onset_s"] = NAN if onset is None else float(onset * DT)
-  out["no_brake_onset"] = float(onset is None)
-  # the worst it got before the build began to brake (or before the driver did, if the build never began)
+  # Braking is a request in force at or below ONSET_ACCEL that holds. Letting go for less than BRAKE_GAP_S
+  # does not end it; letting go for longer does, and what follows is a new braking.
+  braking = episodes((on & (request <= ONSET_ACCEL))[span], ONSET_HOLD_S, BRAKE_GAP_S)
+  recorded = episodes((scene.logged_on & (scene.logged_request <= ONSET_ACCEL))[span], ONSET_HOLD_S, BRAKE_GAP_S)
+  out["brake_onset_s"] = float(braking[-1][0] * DT) if braking else NAN
+  out["no_brake_onset"] = float(not braking)
+  # the recording build braked on this approach and this build never does
+  out["brake_missing"] = float(bool(recorded) and not braking)
+
+  if to_vehicle:
+    # the gap left to the vehicle ahead while still rolling, at any speed: walking pace into it is still contact
+    rolling = room[span][np.isfinite(room[span]) & (speed[span] > REST_SPEED)]
+    if len(rolling):
+      out["lead_gap_min_m"] = float(rolling.min())
+      out["lead_contact"] = float(rolling.min() <= 0.0)
+
+  # below walking pace the last metre decides nothing and the division runs away
+  judged = (np.isfinite(room) & (closing >= CREEP_SPEED) & (speed >= CREEP_SPEED))[span]
+  if not judged.any():
+    return out
+  stopping_room = np.maximum(room - margin, 0.1)[span]
+  required = closing[span] ** 2 / (2.0 * stopping_room)
+  ttc = np.maximum(room[span], 0.0) / np.maximum(closing[span], 0.1)
+  # Every moment the build is not braking counts as "before it brakes": the approach up to the braking that
+  # carries the stop, and equally the time after an earlier braking it let go of. The first frame of a
+  # braking counts too. If it is braking at every judged moment, the first of them stands in.
+  held = np.zeros(end + 1, dtype=bool)
+  for start, stop in braking:
+    held[start + 1:stop] = True
+  before = judged & ~held
+  if not before.any():
+    before = np.zeros(end + 1, dtype=bool)
+    before[np.flatnonzero(judged)[0]] = True
   out["required_decel_at_onset"] = float(required[before].max())
   out["onset_ttc_s"] = float(min(ttc[before].min(), TTC_CAP))
-  out["required_decel_peak"] = float(required[span].max())
+  out["required_decel_peak"] = float(required[judged].max())
   return out
 
 
@@ -316,18 +513,29 @@ def paired_metrics(base: Signals, cand: Signals, scenario: Mapping, prefixes: tu
   def both(name, column):
     return base.on(grid, pb, name, column), cand.on(grid, pc, name, column)
 
+  def on(name):
+    return wire_on(base, grid, pb, name), wire_on(cand, grid, pc, name)
+
   out: dict[str, float] = {}
-  b_on, c_on = (truthy(x) for x in both("wire/angle", "enable"))
+  b_on, c_on = on("angle")
   b_cmd, c_cmd = both("wire/angle", "cmd")
   for key, value in stats(c_cmd - b_cmd, b_on & c_on).items():
     out[f"wire_angle_diff_{key}"] = value
   fast_straight = b_on & c_on & (scene.v >= 25.0) & (np.abs(scene.wheel) < LANE_MAX_WHEEL)
   out["wire_angle_diff_highway_median"] = stats(c_cmd - b_cmd, fast_straight)["median"]
-  b_tq, c_tq = (truthy(x) for x in both("wire/torque", "enable"))
+  b_tq, c_tq = on("torque")
   b_lat, c_lat = (truthy(x) for x in both("carControl", "latActive"))
-  wanted = (b_lat | c_lat) & scene.moving
+  # where either build wants steering, or the recording had it
+  wanted = (b_lat | c_lat | scene.logged_lat) & scene.moving
+  out["lat_active_mismatch_share"] = share(b_lat != c_lat, wanted)
   out["angle_channel_mismatch_share"] = share(b_on != c_on, wanted)
   out["torque_channel_mismatch_share"] = share(b_tq != c_tq, wanted)
+  # the torque request itself, sign included: a request of the same size the other way is a different request
+  b_torque, c_torque = both("wire/torque", "cmd")
+  for key, value in stats(c_torque - b_torque, b_tq & c_tq).items():
+    out[f"wire_torque_diff_{key}"] = value
+  signed = b_tq & c_tq & (np.abs(b_torque) >= TORQUE_SIGN_FLOOR) & (np.abs(c_torque) >= TORQUE_SIGN_FLOOR)
+  out["wire_torque_sign_mismatch_share"] = share(np.sign(b_torque) != np.sign(c_torque), signed) if signed.sum() >= 20 else NAN
   b_curv, c_curv = both("carControl", "curvature")
   curvature = stats(c_curv - b_curv, b_lat & c_lat)
   out["curvature_diff_median"], out["curvature_diff_p95abs"] = curvature["median"], curvature["p95abs"]
@@ -337,6 +545,13 @@ def paired_metrics(base: Signals, cand: Signals, scenario: Mapping, prefixes: tu
   b_acc, c_acc = both("carControl", "accel")
   accel = stats(c_acc - b_acc, b_long & c_long & span)
   out["accel_request_diff_median"], out["accel_request_diff_p95abs"] = accel["median"], accel["p95abs"]
+  # the acceleration on the wire and whether it is in force
+  b_wire, c_wire = on("accel")
+  b_req, c_req = both("wire/accel", "cmd")
+  wire_accel = stats(c_req - b_req, b_wire & c_wire & span)
+  out["wire_accel_diff_median"], out["wire_accel_diff_p95abs"] = wire_accel["median"], wire_accel["p95abs"]
+  out["accel_channel_mismatch_share"] = share(b_wire != c_wire, (b_wire | c_wire | scene.logged_on) & span)
+  out["long_active_mismatch_share"] = share(b_long != c_long, (b_long | c_long | scene.logged_on) & span)
   b_plan, c_plan = both("longitudinalPlan", "aTarget")
   plan = stats(c_plan - b_plan, span)
   out["plan_accel_diff_median"], out["plan_accel_diff_p95abs"] = plan["median"], plan["p95abs"]

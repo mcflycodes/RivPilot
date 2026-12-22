@@ -11,11 +11,18 @@ out for this fork: the sunnypilot companion services between the processes, the 
 CarParams card really publishes, and a warm start for state the car port keeps from earlier in the drive.
 
 Output is neutral: plain float arrays keyed by name, so the comparison never needs either build's schema.
+
+A replay that cannot be trusted is an error, never a quieter result: no DBC for a brand that has a wire
+profile, a profile signal the DBC lacks, a build that identifies the car differently from the recording, a
+process started without the CarParams card published. The result is written last and in one step, and it
+carries the nonce of the job that asked for it, so the runner can tell it from anything left by an earlier run.
 """
 import argparse
 import base64
+import hashlib
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -26,6 +33,11 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 WARM_START = "warm_start"
 WARM_ENV = "RIVPILOT_GATE_WARM_START"
+CAR_PARAMS_KEYS = ("CarParams", "CarParamsSP")
+CAR_PARAMS_WAIT_S = 20.0
+ENGINE_CAR_PARAMS_CALLBACK = "get_car_params_callback"
+# A vehicle identification number: 17 characters, no I, O or Q, at least one letter.
+VIN_RE = re.compile(r"(?<![A-Za-z0-9_])(?=[A-HJ-NPR-Z0-9]*[A-HJ-NPR-Z])[A-HJ-NPR-Z0-9]{17}(?![A-Za-z0-9_])")
 
 # Services the upstream replay configs do not wire up. Names missing from a build's service list are skipped.
 EXTRA_SERVICES = {
@@ -74,6 +86,25 @@ FIELDS = {
 }
 
 
+def redact(text, secrets=()):
+  """Text that may leave the work directory: the vehicle's identification number never goes with it."""
+  text = str(text)
+  for secret in sorted({str(s) for s in secrets if s and len(str(s)) >= 6}, key=len, reverse=True):
+    text = text.replace(secret, "[redacted]")
+  return VIN_RE.sub("[VIN]", text)
+
+
+def write_atomic(path, data):
+  """The file appears complete or not at all."""
+  path = Path(path)
+  tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+  with open(tmp, "wb") as f:
+    f.write(data)
+    f.flush()
+    os.fsync(f.fileno())
+  os.replace(tmp, path)
+
+
 def step(obj, part):
   """One path part: a field name, optionally indexed (name[2])."""
   name, _, index = part.partition("[")
@@ -118,39 +149,67 @@ class Series:
 
 
 class WireDecoder:
-  """Decodes the configured signals from the frames a build asked to send."""
+  """Decodes the configured signals from the frames a build asked to send.
 
-  def __init__(self, profile, dbc_name):
-    from opendbc.can.dbc import DBC
+  Columns per signal: the profile's fields, with "enable" turned into 1 (on), 0 (off) or -1 (a value the
+  profile does not define, which the car would read as something else), and "ok": the frame has the length
+  the DBC gives it and its checksum is right."""
+
+  def __init__(self, profile, dbc_name, dbc=None):
     self.signals = {}
     self.missing = []
-    if not profile or not dbc_name:
+    self.names = sorted(profile["signals"]) if profile else []
+    if not profile:
       return
-    dbc = DBC(dbc_name)
+    if dbc is None:
+      if not dbc_name:
+        raise RuntimeError("this build names no DBC for the recorded car, so the frames it sends cannot be read")
+      from opendbc.can.dbc import DBC
+      dbc = DBC(dbc_name)
     for name, spec in profile["signals"].items():
       msg = dbc.name_to_msg.get(spec["message"])
       if msg is None or any(s not in msg.sigs for s in spec["fields"].values()):
         self.missing.append(name)
         continue
-      self.signals[(msg.address, spec["bus"])] = (name, list(spec["fields"]), [msg.sigs[s] for s in spec["fields"].values()])
+      checks = [s for s in msg.sigs.values() if getattr(s, "calc_checksum", None) is not None]
+      self.signals[(msg.address, spec["bus"])] = {
+        "name": name, "fields": list(spec["fields"]), "sigs": [msg.sigs[s] for s in spec["fields"].values()], "size": msg.size, "checks": checks,
+        "on": {float(v) for v in spec.get("enable_on", [1])}, "off": {float(v) for v in spec.get("enable_off", [0])}}
+    if self.missing:
+      raise RuntimeError(f"the DBC of this build ({dbc_name}) lacks the wire signals of: {', '.join(sorted(self.missing))}")
 
   def columns(self):
-    return {name: fields for name, fields, _ in self.signals.values()}
+    return {hit["name"]: [*hit["fields"], "ok"] for hit in self.signals.values()}
 
   @staticmethod
-  def value(sig, dat):
+  def raw(sig, dat):
     raw = sig.get_raw_value(dat)
     if sig.is_signed and raw >= 1 << (sig.size - 1):
       raw -= 1 << sig.size
-    return raw * sig.factor + sig.offset
+    return raw
+
+  @classmethod
+  def value(cls, sig, dat):
+    return cls.raw(sig, dat) * sig.factor + sig.offset
+
+  @classmethod
+  def frame_ok(cls, hit, address, dat):
+    if len(dat) != hit["size"]:
+      return False
+    return all(cls.raw(s, dat) == s.calc_checksum(address, s, bytearray(dat)) for s in hit["checks"])
 
   def decode(self, series, t, frames):
     for frame in frames:
       hit = self.signals.get((frame.address, frame.src))
       if hit is not None:
-        name, _, sigs = hit
         dat = bytes(frame.dat)
-        series.add(name, t, [self.value(s, dat) for s in sigs])
+        values = []
+        for field, sig in zip(hit["fields"], hit["sigs"], strict=True):
+          value = self.value(sig, dat)
+          if field == "enable":
+            value = 1.0 if value in hit["on"] else 0.0 if value in hit["off"] else -1.0
+          values.append(value)
+        series.add(hit["name"], t, [*values, float(self.frame_ok(hit, frame.address, dat))])
 
 
 def extract(msgs, prefix, wire, wanted=None):
@@ -214,6 +273,8 @@ class Replay:
     self.raw_params = device_params(job, msgs)
     self.custom = pr.get_custom_params_from_lr(msgs, "first")
     self.car_params = {}
+    self.given = {}
+    self.replayed_fingerprint = None
     self.notes = []
     self.applied_params = 0
     self.hooks = None
@@ -233,7 +294,7 @@ class Replay:
       cfg.subs = [s for s in cfg.subs if s not in ("carState", "carStateSP")]
     cfg.config_callback = self.write_device_params
     original = cfg.init_callback
-    cfg.init_callback = self.card_init(original) if name == "card" else self.car_params_init(original)
+    cfg.init_callback = self.card_init(original) if name == "card" else self.car_params_init(name, original)
     cfg.timeout = int(self.job.get("timeout_s", 120))
     return cfg
 
@@ -250,27 +311,40 @@ class Replay:
     self.applied_params = count
 
   def card_init(self, original):
+    """Keep what card published. The engine returns as soon as CarParams is there, and card writes
+    CarParamsSP a moment later, so each one this build knows is waited for."""
     def init(rc, pm, msgs, fingerprint):
       original(rc, pm, msgs, fingerprint)
       params = self.Params()
-      for key in ("CarParams", "CarParamsSP"):
-        path = params.get_param_path(key)
-        if os.path.exists(path):
-          with open(path, "rb") as f:
-            self.car_params[key] = f.read()
+      known = {k.decode() if isinstance(k, bytes) else k for k in params.all_keys()}
+      self.car_params = read_params(params, [k for k in CAR_PARAMS_KEYS if k in known], CAR_PARAMS_WAIT_S)
     return init
 
-  def car_params_init(self, original):
+  def car_params_init(self, name, original):
     """The engine builds CarParams for these processes itself and leaves out what card adds before it
-    publishes. Hand them card's own copy from this replay instead."""
+    publishes. The process is already running and waits for CarParams, so the engine's copy is never
+    written: the process could read it before card's replaced it. Card's own copy from this replay goes
+    in instead, each file in one step, CarParams last because the processes wait for that one first."""
     def init(rc, pm, msgs, fingerprint):
-      if original is not None:
+      if "CarParams" not in self.car_params:
+        raise RuntimeError(f"{name} would start without the CarParams of the replayed card: replay card in this stage or an earlier one")
+      if original is not None and getattr(original, "__name__", "") != ENGINE_CAR_PARAMS_CALLBACK:
         original(rc, pm, msgs, fingerprint)
       params = self.Params()
-      for key, value in self.car_params.items():
-        with open(params.get_param_path(key), "wb") as f:
-          f.write(value)
+      for key in reversed(CAR_PARAMS_KEYS):
+        if key in self.car_params:
+          write_atomic(params.get_param_path(key), self.car_params[key])
+      self.given.setdefault(name, {k: digest(v) for k, v in self.car_params.items()})
     return init
+
+  def check_identity(self, fingerprint, expected):
+    """The car the replayed card settled on has to be the recorded one, and the one the manifest names."""
+    replayed = car_params_fingerprint(self.car_params["CarParams"])
+    self.replayed_fingerprint = replayed
+    if replayed != fingerprint:
+      raise RuntimeError(f"this build identifies the car as {replayed}, the recording as {fingerprint}")
+    if expected is not None and replayed != expected:
+      raise RuntimeError(f"this build identifies the car as {replayed}, the manifest expects {expected}")
 
   def settle_time(self, t_first):
     """Log time by which start-up transients are taken to be over: the window start, at most 20 s in."""
@@ -313,8 +387,9 @@ class Replay:
       columns = wire.columns()
       angle = dict(zip(columns["angle"], angle[1:], strict=True))
       torque = dict(zip(columns["torque"], torque[1:], strict=True))
-      if angle["enable"] or torque["enable"]:
-        card["steer_channel"] = {"torque": not angle["enable"], "angle": angle["cmd"]}
+      # only a defined "on" counts: a reserved value in the enable field starts nothing
+      if angle["enable"] == 1 or torque["enable"] == 1:
+        card["steer_channel"] = {"torque": angle["enable"] != 1, "angle": angle["cmd"]}
     # the integral term the recording ran with, one value per control frame from the first replayed frame
     times, values = [], []
     for m in self.msgs:
@@ -334,6 +409,10 @@ class Replay:
     return hooks
 
   def run(self, names, stderr_store, wire):
+    if "card" in names and names[0] != "card":
+      raise RuntimeError("card has to be the first process of its stage: the others start with the CarParams it publishes")
+    if "card" not in names and "CarParams" not in self.car_params:
+      raise RuntimeError(f"stage {names} needs the CarParams of the replayed card: replay card in an earlier stage")
     cfgs = [self.config(n) for n in names]
     hooks = {k: v for k, v in self.warm_start(wire).items() if k in names and v}
     swapped = {}
@@ -352,25 +431,85 @@ class Replay:
       os.environ.pop(WARM_ENV, None)
 
 
+def digest(data):
+  return hashlib.sha256(data).hexdigest()[:16]
+
+
+def read_params(params, keys, wait_s):
+  """The bytes of each param, waiting for the ones that are not written yet."""
+  out = {}
+  deadline = time.monotonic() + wait_s
+  for key in keys:
+    path = params.get_param_path(key)
+    while True:
+      try:
+        with open(path, "rb") as f:
+          value = f.read()
+      except OSError:
+        value = b""
+      if value:
+        out[key] = value
+        break
+      if time.monotonic() > deadline:
+        raise RuntimeError(f"card did not write {key} within {wait_s:.0f} s")
+      time.sleep(0.01)
+  return out
+
+
+def car_params_fingerprint(data):
+  try:
+    from opendbc.car.structs import car
+  except ImportError:
+    from cereal import car
+  with car.CarParams.from_bytes(data) as cp:
+    return str(cp.carFingerprint)
+
+
 def car_identity(msgs):
+  """Brand, platform, DBC name and identification number of the recorded car, and the platform name the
+  recording itself carries. A recording may carry a name the platform had when it was made; this build's own
+  table of old names gives the one it uses now, as the replay engine does. The DBC name is None when this
+  build has none for the platform."""
   cp = next((m.carParams for m in msgs if m.which() == "carParams"), None)
   if cp is None:
-    return None, None, None
+    raise RuntimeError("the recording has no carParams")
+  recorded = str(cp.carFingerprint)
+  try:
+    from opendbc.car.fingerprints import MIGRATION
+    fingerprint = str(MIGRATION.get(recorded, recorded))
+  except ImportError:
+    fingerprint = recorded
   try:
     from opendbc.car import Bus
     from opendbc.car.values import PLATFORMS
-    dbc_name = PLATFORMS[cp.carFingerprint].config.dbc_dict[Bus.pt]
+    dbc_name = PLATFORMS[fingerprint].config.dbc_dict[Bus.pt]
   except Exception:
     dbc_name = None
-  return cp.brand, cp.carFingerprint, dbc_name
+  try:
+    vin = str(cp.carVin)
+  except Exception:
+    vin = ""
+  return str(cp.brand), fingerprint, recorded, dbc_name, vin
+
+
+def merge_stage(arrays, new, names):
+  """A series comes from one stage only. Two stages producing the same one would leave whichever ran last."""
+  twice = sorted(set(arrays) & set(new))
+  if twice:
+    raise RuntimeError(f"stage {names} produced series an earlier stage already produced: {', '.join(twice[:4])}")
+  arrays.update(new)
 
 
 def run(job):
   t_start = time.monotonic()
   out_dir = Path(job["out_dir"])
   out_dir.mkdir(parents=True, exist_ok=True)
-  meta = {"scenario": job["id"], "build": job["build"], "status": "error", "notes": []}
+  # nothing of an earlier run may be taken for this one's result
+  for stale in ("signals.npz", "meta.json"):
+    (out_dir / stale).unlink(missing_ok=True)
+  meta = {"scenario": job["id"], "build": job["build"], "nonce": job.get("nonce"), "status": "error", "notes": []}
   stderr_store = {}
+  secrets = []
   try:
     window = job.get("window") or [None, None]
     pre, post = float(job.get("pre_roll_s", 0.0)), float(job.get("post_roll_s", 0.0))
@@ -379,10 +518,13 @@ def run(job):
     msgs = load_messages(job["segments"], t0, t1)
     if not any(m.which() == "can" for m in msgs):
       raise RuntimeError("no CAN in the replay range")
-    brand, fingerprint, dbc_name = car_identity(msgs)
+    brand, fingerprint, recorded, dbc_name, vin = car_identity(msgs)
+    secrets.append(vin)
     profile = (job.get("wire_profiles") or {}).get(brand)
+    if profile and not dbc_name:
+      raise RuntimeError(f"this build names no DBC for the recorded car ({fingerprint}), so the frames it sends cannot be read")
     wire = WireDecoder(profile, dbc_name)
-    meta.update(brand=brand, fingerprint=fingerprint, wire_missing=wire.missing,
+    meta.update(brand=brand, fingerprint=fingerprint, recorded_fingerprint=recorded, dbc=dbc_name if profile else None, wire=wire.names,
                 t_first=msgs[0].logMonoTime * 1e-9, t_last=msgs[-1].logMonoTime * 1e-9)
 
     arrays = extract(msgs, "log", wire)
@@ -390,19 +532,36 @@ def run(job):
     stages = job.get("stages") or [["card", "radard", "plannerd", "controlsd"], ["paramsd"]]
     for names in stages:
       outputs = replay.run(names, stderr_store, wire)
-      arrays.update(extract(outputs, "out", wire))
+      if "card" in names:
+        replay.check_identity(fingerprint, job.get("fingerprint"))
+      merge_stage(arrays, extract(outputs, "out", wire), names)
+    # what the comparison needs to know about the replay itself: 1 when the brand has a wire profile, then
+    # one entry per signal of it
+    arrays["meta/wire_profile"] = np.array([float(bool(profile))])
+    for name in wire.names:
+      arrays[f"meta/wire/{name}"] = np.array([1.0])
     meta["notes"] = replay.notes
     meta["device_params_applied"] = replay.applied_params
     meta["stages"] = stages
-    np.savez_compressed(out_dir / "signals.npz", **arrays)
+    meta["replayed_fingerprint"] = replay.replayed_fingerprint
+    meta["car_params"] = {k: digest(v) for k, v in replay.car_params.items()}
+    meta["car_params_given"] = replay.given
+    if any(given != meta["car_params"] for given in replay.given.values()):
+      raise RuntimeError("the processes of this replay did not all start with the same CarParams")
+    tmp = out_dir / f".signals.{os.getpid()}.npz"
+    np.savez_compressed(tmp, **arrays)
+    meta["signals_sha256"] = hashlib.sha256(tmp.read_bytes()).hexdigest()
+    os.replace(tmp, out_dir / "signals.npz")
     meta["status"] = "ok"
   except BaseException as e:
-    meta["error"] = f"{type(e).__name__}: {e}"
-    meta["traceback"] = traceback.format_exc()
+    meta["error"] = redact(f"{type(e).__name__}: {e}", secrets)
+    meta["traceback"] = redact(traceback.format_exc(), secrets)
     for name, captured in stderr_store.items():
-      (out_dir / f"{name}.stderr.txt").write_text(captured.get("err", "")[-20000:])
+      (out_dir / f"{name}.stderr.txt").write_text(redact(captured.get("err", "")[-20000:], secrets))
+  meta["notes"] = [redact(note, secrets) for note in meta["notes"]]
   meta["seconds"] = round(time.monotonic() - t_start, 1)
-  (out_dir / "meta.json").write_text(json.dumps(meta, indent=1, sort_keys=True))
+  # last, and in one step: a worker that dies before this line leaves no result at all
+  write_atomic(out_dir / "meta.json", json.dumps(meta, indent=1, sort_keys=True).encode())
   return meta["status"] == "ok"
 
 

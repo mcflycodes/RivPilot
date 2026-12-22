@@ -14,20 +14,26 @@ def number(x, digits=3) -> str:
 
 
 def limit_text(limit) -> str:
-  return ", ".join(f"{k} {number(v)}" for k, v in limit.items())
+  return ", ".join(f"{k} {number(v)}" for k, v in limit.items() if k in ("min", "max")) + (" (optional)" if limit.get("optional") else "")
 
 
 def reason(result) -> str:
   parts = []
   if result.get("error"):
     return result["error"]
+  if result.get("invalid"):
+    parts.append("cannot be judged: " + "; ".join(result["invalid"][:2]) + (f" (and {len(result['invalid']) - 2} more)" if len(result["invalid"]) > 2 else ""))
   if result["moved"]:
     parts.append("moved: " + ", ".join(result["moved"][:6]) + (" ..." if len(result["moved"]) > 6 else ""))
   new = [m for m in result["out_of_bounds"] if m not in result["existing"]]
+  worsened = result.get("worsened", [])
   if new:
     parts.append("out of bounds: " + ", ".join(new))
-  if result["existing"]:
-    parts.append("out of bounds on the baseline too: " + ", ".join(result["existing"]))
+  if worsened:
+    parts.append("out of bounds on the baseline too, and worse: " + ", ".join(worsened))
+  known = [m for m in result["existing"] if m not in worsened]
+  if known:
+    parts.append("out of bounds on the baseline too: " + ", ".join(known))
   if result["declared"]:
     parts.append("declared: " + ", ".join(result["declared"][:4]) + (" ..." if len(result["declared"]) > 4 else ""))
   return "; ".join(parts)
@@ -42,19 +48,22 @@ def markdown(report) -> str:
   lines += [f"- Baseline: `{base['label']}` {base.get('commit') or ''}{' (modified tree)' if base.get('dirty') else ''}",
             f"- Candidate: `{cand['label']}` {cand.get('commit') or ''}{' (modified tree)' if cand.get('dirty') else ''}",
             f"- Scenarios: {len(results)} from `{report['manifest']['name']}` ({report['manifest']['digest']})",
-            f"- Verdict: **{report['verdict']}** ({counts['pass']} pass, {counts['fail']} fail, {counts['not_run']} not run; {known})", ""]
+            f"- Verdict: **{report['verdict']}** ({counts['pass']} pass, {counts['fail']} fail, {counts.get('invalid', 0)} could not be judged, "
+            + f"{counts['not_run']} not run; {known})", ""]
   for warning in report.get("warnings", []):
     lines.append(f"> Warning: {warning}")
   if report.get("warnings"):
     lines.append("")
 
-  lines += ["## By kind", "", "| kind | scenarios | pass | fail: changed | fail: out of bounds | known: out of bounds on the baseline too | not run |",
-            "|---|---:|---:|---:|---:|---:|---:|"]
+  lines += ["## By kind", "",
+            "| kind | scenarios | pass | fail: changed | fail: out of bounds | known: out of bounds on the baseline too | could not be judged | not run |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|"]
   for kind in sorted({r["kind"] for r in results}):
     rows = [r for r in results if r["kind"] == kind]
     ran = [r for r in rows if not r.get("error")]
     cells = [kind, len(rows), sum(r["verdict"] == "PASS" for r in ran), sum(r["difference"] == "FAIL" for r in ran),
-             sum(r["bounds"] == "FAIL" for r in ran), sum(bool(r["existing"]) for r in ran), len(rows) - len(ran)]
+             sum(r["bounds"] == "FAIL" for r in ran), sum(bool(r["existing"]) for r in ran), sum(r["verdict"] == "INVALID" for r in ran),
+             len(rows) - len(ran)]
     lines.append("| " + " | ".join(str(c) for c in cells) + " |")
   lines.append("")
 
@@ -77,13 +86,15 @@ def markdown(report) -> str:
       lines.append(f"| {r['id']} | {r['kind']} | {r['verdict']} | {r['difference']} | {r['bounds']} | {reason(r)} |")
   lines.append("")
 
-  failing = [r for r in results if not r.get("error") and (r["verdict"] == "FAIL" or r["out_of_bounds"])]
+  failing = [r for r in results if not r.get("error") and (r["verdict"] != "PASS" or r["out_of_bounds"])]
   if failing:
-    lines += ["## Failing scenarios and known bound failures in detail", ""]
+    lines += ["## Failing scenarios, scenarios that could not be judged and known bound failures in detail", ""]
   for r in failing:
     lines += [f"### {r['id']} ({r['kind']})", ""]
     if r["note"]:
       lines += [r["note"], ""]
+    if r.get("invalid"):
+      lines += ["Cannot be judged:", "", *(f"- {problem}" for problem in r["invalid"]), ""]
     shown = [m for m in r["metrics"] if m["status"] in ("moved", "declared")]
     if shown:
       lines += ["| metric | baseline | candidate | change | tolerance | status |", "|---|---:|---:|---:|---:|---|"]
@@ -95,7 +106,8 @@ def markdown(report) -> str:
     if checks:
       lines += ["| bound | on | limit | baseline | candidate | baseline result | candidate result |", "|---|---|---|---:|---:|---|---|"]
       for c in checks:
-        cells = [c["metric"], c["on"], limit_text(c["limit"]), number(c["baseline"]), number(c["candidate"]), c["baseline_status"], c["status"]]
+        status = c["status"] + (" (worse than the baseline)" if c.get("worsened") else "")
+        cells = [c["metric"], c["on"], limit_text(c["limit"]), number(c["baseline"]), number(c["candidate"]), c["baseline_status"], status]
         lines.append("| " + " | ".join(cells) + " |")
       lines.append("")
     for label, values in r["fidelity"].items():
