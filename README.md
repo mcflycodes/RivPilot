@@ -22,6 +22,7 @@ sunnypilot or AdventurePilot. All trademarks belong to their owners.
 
 - [ATTRIBUTION.md](ATTRIBUTION.md): what RivPilot is built from, at which commits, under which licenses.
 - [docs/RIVPILOT_SYNC.md](docs/RIVPILOT_SYNC.md): how RivPilot takes a new sunnypilot master.
+- [docs/RIVPILOT_BUILD_GATE.md](docs/RIVPILOT_BUILD_GATE.md): the build gate, which replays two builds on recorded drives and compares what each asks of the car.
 
 For a custom parked screen saver, copy a PNG to `/data/media/0/branding/logo.png`.
 White or gray pictures work best because the screen saver tints them.

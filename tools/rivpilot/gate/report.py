@@ -1,0 +1,111 @@
+"""Build gate report: one JSON file with everything, and a markdown file a person reads first."""
+import json
+import math
+from collections import Counter
+from pathlib import Path
+
+
+def number(x, digits=3) -> str:
+  if x is None or (isinstance(x, float) and math.isnan(x)):
+    return "-"
+  if isinstance(x, float):
+    return f"{x:.{digits}f}".rstrip("0").rstrip(".") if abs(x) < 1e6 else f"{x:.3g}"
+  return str(x)
+
+
+def limit_text(limit) -> str:
+  return ", ".join(f"{k} {number(v)}" for k, v in limit.items())
+
+
+def reason(result) -> str:
+  parts = []
+  if result.get("error"):
+    return result["error"]
+  if result["moved"]:
+    parts.append("moved: " + ", ".join(result["moved"][:6]) + (" ..." if len(result["moved"]) > 6 else ""))
+  new = [m for m in result["out_of_bounds"] if m not in result["existing"]]
+  if new:
+    parts.append("out of bounds: " + ", ".join(new))
+  if result["existing"]:
+    parts.append("out of bounds on the baseline too: " + ", ".join(result["existing"]))
+  if result["declared"]:
+    parts.append("declared: " + ", ".join(result["declared"][:4]) + (" ..." if len(result["declared"]) > 4 else ""))
+  return "; ".join(parts)
+
+
+def markdown(report) -> str:
+  results = report["results"]
+  lines = ["# Build gate report", ""]
+  base, cand = report["builds"]["baseline"], report["builds"]["candidate"]
+  counts = report["counts"]
+  known = f"{counts['known_out_of_bounds']} with a bound failure the baseline shares" + (", which fail in strict mode" if report.get("strict") else "")
+  lines += [f"- Baseline: `{base['label']}` {base.get('commit') or ''}{' (modified tree)' if base.get('dirty') else ''}",
+            f"- Candidate: `{cand['label']}` {cand.get('commit') or ''}{' (modified tree)' if cand.get('dirty') else ''}",
+            f"- Scenarios: {len(results)} from `{report['manifest']['name']}` ({report['manifest']['digest']})",
+            f"- Verdict: **{report['verdict']}** ({counts['pass']} pass, {counts['fail']} fail, {counts['not_run']} not run; {known})", ""]
+  for warning in report.get("warnings", []):
+    lines.append(f"> Warning: {warning}")
+  if report.get("warnings"):
+    lines.append("")
+
+  lines += ["## By kind", "", "| kind | scenarios | pass | fail: changed | fail: out of bounds | known: out of bounds on the baseline too | not run |",
+            "|---|---:|---:|---:|---:|---:|---:|"]
+  for kind in sorted({r["kind"] for r in results}):
+    rows = [r for r in results if r["kind"] == kind]
+    ran = [r for r in rows if not r.get("error")]
+    cells = [kind, len(rows), sum(r["verdict"] == "PASS" for r in ran), sum(r["difference"] == "FAIL" for r in ran),
+             sum(r["bounds"] == "FAIL" for r in ran), sum(bool(r["existing"]) for r in ran), len(rows) - len(ran)]
+    lines.append("| " + " | ".join(str(c) for c in cells) + " |")
+  lines.append("")
+
+  moved = Counter(m for r in results if not r.get("error") for m in r["moved"])
+  if moved:
+    lines += ["## Metrics that moved without being declared", "", "| metric | scenarios |", "|---|---:|"]
+    lines += [f"| {name} | {count} |" for name, count in moved.most_common()]
+    lines.append("")
+  declared = Counter(m for r in results if not r.get("error") for m in r["declared"])
+  if declared:
+    lines += ["## Declared changes seen", "", "| metric | scenarios |", "|---|---:|"]
+    lines += [f"| {name} | {count} |" for name, count in declared.most_common()]
+    lines.append("")
+
+  lines += ["## Scenarios", "", "| scenario | kind | verdict | changed | bounds | why |", "|---|---|---|---|---|---|"]
+  for r in results:
+    if r.get("error"):
+      lines.append(f"| {r['id']} | {r['kind']} | NOT RUN | - | - | {r['error']} |")
+    else:
+      lines.append(f"| {r['id']} | {r['kind']} | {r['verdict']} | {r['difference']} | {r['bounds']} | {reason(r)} |")
+  lines.append("")
+
+  failing = [r for r in results if not r.get("error") and (r["verdict"] == "FAIL" or r["out_of_bounds"])]
+  if failing:
+    lines += ["## Failing scenarios and known bound failures in detail", ""]
+  for r in failing:
+    lines += [f"### {r['id']} ({r['kind']})", ""]
+    if r["note"]:
+      lines += [r["note"], ""]
+    shown = [m for m in r["metrics"] if m["status"] in ("moved", "declared")]
+    if shown:
+      lines += ["| metric | baseline | candidate | change | tolerance | status |", "|---|---:|---:|---:|---:|---|"]
+      for m in shown:
+        change = "appeared or vanished" if m["appeared"] else number(m["delta"])
+        lines.append(f"| {m['metric']} | {number(m['baseline'])} | {number(m['candidate'])} | {change} | {number(m['tolerance'])} | {m['status']} |")
+      lines.append("")
+    checks = [c for c in r["checks"] if c["status"] != "not this build" or c["baseline_status"] != "not this build"]
+    if checks:
+      lines += ["| bound | on | limit | baseline | candidate | baseline result | candidate result |", "|---|---|---|---:|---:|---|---|"]
+      for c in checks:
+        cells = [c["metric"], c["on"], limit_text(c["limit"]), number(c["baseline"]), number(c["candidate"]), c["baseline_status"], c["status"]]
+        lines.append("| " + " | ".join(cells) + " |")
+      lines.append("")
+    for label, values in r["fidelity"].items():
+      lines += [f"Replay against its own recording ({label}): " + ", ".join(f"{k} {number(v)}" for k, v in values.items()), ""]
+  return "\n".join(lines) + "\n"
+
+
+def write(report, out_dir: Path) -> tuple[Path, Path]:
+  out_dir.mkdir(parents=True, exist_ok=True)
+  json_path, md_path = out_dir / "report.json", out_dir / "report.md"
+  json_path.write_text(json.dumps(report, indent=1, sort_keys=True, allow_nan=True))
+  md_path.write_text(markdown(report))
+  return json_path, md_path
