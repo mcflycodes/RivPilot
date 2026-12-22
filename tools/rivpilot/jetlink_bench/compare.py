@@ -236,16 +236,28 @@ def provenance(run: dict, label: str = 'the run') -> list[str]:
   return [f"{label}: {problem}" for problem in problems]
 
 
+def record(layout: Layout, info: dict, inputs: dict, model: dict, runner: dict, requested: int, mode: str, verdict: dict, verification: str) -> dict:
+  """What an outputs file says of the run it came from. Made in one place so that a run can be held to the checks
+  its saved outputs will meet before anything of it is reported, whether or not outputs are kept."""
+  return {'format': FORMAT, 'name': layout.name, 'output_nelem': layout.output_nelem, 'output_slices': layout.output_slices,
+          'hidden_range': layout.hidden_range, 'backend': info, 'inputs': inputs, 'model': model, 'verification': verification,
+          'runner': runner, 'frames_requested': requested, 'mode': mode,
+          'verdict': {'passed': verdict.get('passed'), 'problems': verdict.get('problems')}}
+
+
+def model_account_problems(meta: dict) -> list[str]:
+  """The part of provenance() that says which model ran, on what, and in what layout: what a report claims with or
+  without saved outputs."""
+  return _model_problems(meta) + _layout_problems(meta)
+
+
 def save_outputs(path: str | Path, outputs: np.ndarray, frame_ids: list[int], statuses: list[str], layout: Layout, info: dict,
                  inputs: dict, model: dict, runner: dict, requested: int, mode: str, verdict: dict, verification: str) -> Path:
   """Write a run's output vectors with everything that says what they answer, including the verdict on the run:
   the outputs of a rejected run are kept for diagnosis, and say they were rejected. Never replaces a file."""
   if not (len(outputs) == len(frame_ids) == len(statuses)):
     raise ValueError(f"{len(outputs)} outputs, {len(frame_ids)} frame ids and {len(statuses)} statuses")
-  meta = {'format': FORMAT, 'name': layout.name, 'output_nelem': layout.output_nelem, 'output_slices': layout.output_slices,
-          'hidden_range': layout.hidden_range, 'backend': info, 'inputs': inputs, 'model': model, 'verification': verification,
-          'runner': runner, 'frames_requested': requested, 'mode': mode,
-          'verdict': {'passed': verdict.get('passed'), 'problems': verdict.get('problems')}}
+  meta = record(layout, info, inputs, model, runner, requested, mode, verdict, verification)
   incomplete = provenance(meta, 'outputs')
   if incomplete:
     raise ValueError('outputs are not written without their full provenance: ' + '; '.join(incomplete))

@@ -500,6 +500,9 @@ class LinkBackend(Backend):
     backend = hello.get('backend')
     if backend is not None and (not isinstance(backend, str) or not backend.strip()):
       return f"the hello names its backend as {backend!r}"
+    if backend == 'synthetic':
+      # the name the stand-in goes by inside this process, where there is no server: reserved here as in a saved record
+      return "the hello names its backend 'synthetic', the name of this tool's stand-in when it runs in this process: no server is that"
     if 'version' in hello and hello['version'] != pinned['version']:
       return f"the server says it is JetLink {hello['version']!r}, the pin is {pinned['version']}"
     if 'protocol' in hello and hello['protocol'] != pinned['protocol']:

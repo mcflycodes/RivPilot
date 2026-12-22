@@ -453,7 +453,7 @@ class TestRunVerdict(Case):
     frames, _ = runner.run(SyntheticBackend(sleep=lambda s: None), runner.SyntheticSource(SYNTHETIC_LAYOUT, 50), THRESHOLDS, n=0, hold_s=0.2,
                            clock=FakeClock(), sleep=lambda s: None)
     self.assertEqual(frames, [])
-    self.assertTrue(timing.summarize(frames, THRESHOLDS)['would_hold_big_model'])   # vacuously, which is why the verdict exists
+    self.assertIsNone(timing.summarize(frames, THRESHOLDS)['would_hold_big_model'])   # no frames say nothing either way
     for require_hold in (False, True):
       verdict = runner.verdict(frames, 0, THRESHOLDS, require_hold=require_hold)
       self.assertFalse(verdict['passed'])

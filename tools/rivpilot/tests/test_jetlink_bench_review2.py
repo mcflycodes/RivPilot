@@ -4,6 +4,7 @@ width of a reference output before its state is kept, identity as bytes, the opt
 as the float32 that is stored). The helpers are test_jetlink_bench's."""
 import argparse
 import contextlib
+import functools
 import io
 import json
 import re
@@ -21,7 +22,7 @@ from tools.rivpilot.jetlink_bench import pack as pack_module
 from tools.rivpilot.jetlink_bench.backends import SYNTHETIC_LAYOUT, SYNTHETIC_NBYTES, SYNTHETIC_SHA256, Backend, BackendError, SyntheticBackend
 from tools.rivpilot.tests import test_jetlink_bench as base
 from tools.rivpilot.tests.test_jetlink_bench import JETLINK_DIR, REFERENCE, SERVER_INFO, STAND_IN_INFO, THRESHOLDS
-from tools.rivpilot.tests.test_jetlink_bench import Case, inputs_for, paced, strict_json, whole_run_inputs
+from tools.rivpilot.tests.test_jetlink_bench import Case, FakeClock, inputs_for, paced, strict_json, whole_run_inputs
 
 UNPACED = timing.Thresholds(rate_hz=0.0)
 
@@ -321,13 +322,14 @@ class TestTheFirstFramesAfterAJoin(Case):
   def test_a_first_frame_that_is_slow_is_waited_for_not_held(self):
     """Until the session's first reply there is nothing to publish in a frame's place: a comma waits for it."""
     self.assertEqual(rules(scored([self.LATE] + [self.OK] * 40)), [])
-    # 190 ms: three camera frames pass while it waits. They are dropped, not run, so the next slot is the model's frame 2
-    waited = [self.LATE] + [self.SKIPPED] * 3
+    # 190 ms, as the paced loop records it (TestASlowFirstReplyThroughTheLoop has the loop itself): slots 1 and 2
+    # pass and are dropped, slot 3 is under way when the reply comes and is sent late, as the model's frame 2
+    waited = [self.LATE, self.SKIPPED, self.SKIPPED]
     self.assertEqual(rules(scored(waited + [self.LATE, self.LATE] + [self.OK] * 40)), [])                 # frames 2 and 3 held: settling
-    self.assertEqual(rules(scored(waited + [self.OK, self.OK, self.LATE] + [self.OK] * 40)), [(6, 'proving')])   # frame 4
-    events = timing.handovers(scored(waited + [self.OK] * 16 + [self.LATE] + [self.OK] * 20), THRESHOLDS)
-    self.assertEqual([(e['index'], e['frame_of_model']) for e in events], [(20, 18)])   # slot 20 is the model's 18th frame
-    self.assertEqual(rules(scored(waited + [self.OK] * 19 + [self.LATE] + [self.OK] * 20)), [])   # slot 23 is its 21st
+    self.assertEqual(rules(scored(waited + [self.LATE, self.OK, self.LATE] + [self.OK] * 40)), [(5, 'proving')])   # frame 4
+    events = timing.handovers(scored(waited + [self.LATE] + [self.OK] * 16 + [self.LATE] + [self.OK] * 20), THRESHOLDS)
+    self.assertEqual([(e['index'], e['frame_of_model']) for e in events], [(20, 19)])   # slot 20 is the model's 19th frame
+    self.assertEqual(rules(scored(waited + [self.LATE] + [self.OK] * 18 + [self.LATE] + [self.OK] * 20)), [])   # slot 22 is its 21st
     # past the client's deadline the link is lost, first frame or not
     gone = scored([self.LATE] + [self.OK] * 10)
     gone[0].latency_ms = 250.0
@@ -986,3 +988,233 @@ class TestNoTimingIsClaimedFromNoTimes(Case):
     # with times left the same run is judged as before
     self.assertTrue(runner.verdict(frames, 30, THRESHOLDS, warmup=10)['passed'])
     self.assertTrue(runner.verdict(frames, 30, THRESHOLDS)['passed'])
+
+def paced_by_slot(first_ms: float, by_slot: dict[int, float], n: int = 60, rest_ms: float = 10.0) -> list[timing.Frame]:
+  """The paced loop itself, on the clock that only moves when something sleeps: the model's first reply takes
+  `first_ms`, a frame sent in a slot named in `by_slot` takes that long, every other `rest_ms`. The backend is asked
+  for a latency by the order frames are sent in, so the slot each send falls in is read off a first pass."""
+  order = list(range(n))
+  for _ in range(8):
+    frames, _ = paced(lambda index, order=order: first_ms if index == 0 else by_slot.get(order[index], rest_ms) if index < len(order) else rest_ms, n=n)
+    sent = [f.index for f in frames if f.status != timing.SKIPPED]
+    if sent == order:
+      return frames
+    order = sent   # a slow reply moved the sends after it to other slots: ask again with the slots they now fall in
+  raise AssertionError('the sends did not settle into slots')
+
+
+def bench_on_the_fake_clock(latency, *argv: str) -> tuple[int, str]:
+  """The real command line with the synthetic backend's latencies scripted and its loop on the fake clock."""
+  clock, real_backend, real_run = FakeClock(), cli.SyntheticBackend, runner.run
+  said = io.StringIO()
+  with mock.patch.object(cli, 'SyntheticBackend', lambda latency_ms: real_backend(latency, sleep=clock.sleep)), \
+       mock.patch.object(runner, 'run', functools.partial(real_run, clock=clock, sleep=clock.sleep)), contextlib.redirect_stderr(said), \
+       contextlib.redirect_stdout(io.StringIO()):
+    code = cli.main(['bench', '--backend', 'synthetic', '--rate', '20', *argv])
+  return code, said.getvalue()
+
+
+class TestASlowFirstReplyThroughTheLoop(Case):
+  """What the loop does with a model's slow first reply, and what the handover rules make of it: nothing here is a
+  status built by hand. modeld's camera client keeps only the newest frame, so when the wait for a first reply ends
+  the newest camera frame is run; the loop skips the slots that have wholly passed and sends the one under way."""
+
+  def test_the_slots_wholly_passed_are_dropped_and_the_one_under_way_is_the_models_second_frame(self):
+    frames = paced_by_slot(190.0, {})
+    self.assertEqual([f.status for f in frames[:6]], [timing.LATE, timing.SKIPPED, timing.SKIPPED, timing.LATE, timing.OK, timing.OK])
+    third = frames[3]
+    assert third.sent_s is not None and third.slot_latency_ms is not None
+    # sent 40 ms into its slot and answered in 10: late by the bench's clock, which runs from the slot
+    self.assertEqual((round((third.sent_s - third.slot_s) * 1e3), round(third.slot_latency_ms), round(third.latency_ms or 0)), (40, 50, 10))
+    self.assertEqual(timing.handovers(frames, THRESHOLDS), [])   # a held frame, and the model's second: a settling frame
+
+  def test_the_proving_frames_are_slots_5_to_21_after_a_first_reply_of_190_ms(self):
+    for slot in range(4, 26):
+      events = timing.handovers(paced_by_slot(190.0, {slot: 47.0}), THRESHOLDS)
+      found = [(e['index'], e['rule'], e['frame_of_model']) for e in events]
+      # slot 3 is frame 2, so slot s is frame s - 1: frames 4 to 20 are slots 5 to 21
+      self.assertEqual(found, [(slot, 'proving', slot - 1)] if 5 <= slot <= 21 else [], slot)
+
+  def test_the_case_as_it_was_put_47_ms_at_slot_22_is_the_models_21st_frame(self):
+    frames = paced_by_slot(190.0, {22: 47.0})
+    self.assertEqual((frames[22].status, timing.handovers(frames, THRESHOLDS)), (timing.LATE, []))
+    self.assertEqual(rules(frames), pinned([f.status for f in frames]))
+    # one slot sooner it is the 20th, and one held frame there hands back
+    self.assertEqual(rules(paced_by_slot(190.0, {21: 47.0})), [(21, 'proving')])
+
+  def test_how_many_slots_are_dropped_follows_the_first_reply(self):
+    for first_ms, dropped, second_frame_slot in ((30.0, 0, 1), (60.0, 0, 1), (90.0, 0, 1), (110.0, 1, 2), (140.0, 1, 2), (160.0, 2, 3), (199.0, 2, 3)):
+      frames = paced_by_slot(first_ms, {})
+      sent = [f.index for f in frames if f.status != timing.SKIPPED]
+      self.assertEqual((sum(f.status == timing.SKIPPED for f in frames[:6]), sent[1]), (dropped, second_frame_slot), first_ms)
+      # the model's fourth frame is two slots after its second: held there it hands back, one slot sooner it does not
+      self.assertEqual(rules(paced_by_slot(first_ms, {second_frame_slot + 2: 47.0})), [(second_frame_slot + 2, 'proving')], first_ms)
+      self.assertEqual(rules(paced_by_slot(first_ms, {second_frame_slot + 1: 47.0})), [], first_ms)
+      self.assertEqual(rules(paced_by_slot(first_ms, {second_frame_slot + 18: 47.0})), [(second_frame_slot + 18, 'proving')], first_ms)
+      self.assertEqual(rules(paced_by_slot(first_ms, {second_frame_slot + 19: 47.0})), [], first_ms)
+
+  def test_a_first_reply_past_the_clients_deadline_is_a_lost_link_not_a_wait(self):
+    frames = paced_by_slot(250.0, {})
+    first = timing.handovers(frames, THRESHOLDS)[0]
+    self.assertEqual((first['index'], first['rule'], first['frame_of_model']), (0, 'lost', 1))
+
+  def test_the_model_that_rejoins_is_waited_for_in_the_same_way(self):
+    """Five held in a row hand back at slot 34. The bench's next frame is the first of the model that rejoins."""
+    held = dict.fromkeys(range(30, 35), 47.0)
+    self.assertEqual(rules(paced_by_slot(10.0, held)), [(34, 'in_a_row')])
+    # its first reply takes 190 ms: slots 36 and 37 are dropped, slot 38 is its second frame, slot 40 its fourth
+    slow = {**held, 35: 190.0}
+    frames = paced_by_slot(10.0, slow)
+    self.assertEqual([f.status for f in frames[35:40]], [timing.LATE, timing.SKIPPED, timing.SKIPPED, timing.LATE, timing.OK])
+    self.assertEqual(rules(frames), [(34, 'in_a_row')])
+    for slot, expected in ((39, []), (40, [(40, 'proving', 4)]), (56, [(56, 'proving', 20)]), (57, [])):
+      events = timing.handovers(paced_by_slot(10.0, {**slow, slot: 47.0}), THRESHOLDS)
+      self.assertEqual([(e['index'], e['rule'], e['frame_of_model']) for e in events][1:], expected, slot)
+    # and after a hand-back among the proving frames, the same again
+    again = paced_by_slot(10.0, {8: 47.0, 9: 190.0, 14: 47.0})
+    self.assertEqual([(e['index'], e['rule'], e['frame_of_model']) for e in timing.handovers(again, THRESHOLDS)],
+                     [(8, 'proving', 9), (14, 'proving', 4)])
+
+  def test_the_loop_and_the_reference_agree_on_any_such_start(self):
+    rng = np.random.default_rng(3)
+    for trial in range(60):
+      first_ms = float(rng.choice([20.0, 70.0, 120.0, 170.0, 190.0]))
+      slots = {int(s): float(rng.choice([47.0, 60.0, 120.0])) for s in rng.choice(np.arange(4, 55), size=int(rng.integers(0, 5)), replace=False)}
+      frames, _ = paced(lambda index, first_ms=first_ms, slots=slots: first_ms if index == 0 else slots.get(index, 10.0), n=60)
+      self.assertEqual(rules(frames), pinned([f.status for f in frames]), trial)
+
+  def test_the_command_line_says_the_same(self):
+    for slot, code in ((22, 0), (21, 1), (5, 1), (4, 0)):
+      order = [f.index for f in paced_by_slot(190.0, {}, n=40) if f.status != timing.SKIPPED]
+      latency = lambda index, slot=slot, order=order: 190.0 if index == 0 else 47.0 if order[index] == slot else 10.0   # noqa: E731
+      with tempfile.TemporaryDirectory() as directory:
+        out = Path(directory) / 'report.json'
+        got, said = bench_on_the_fake_clock(latency, '--n', '40', '--require-hold', '--out', str(out))
+        report = json.loads(out.read_text())
+      self.assertEqual(got, code, (slot, said))
+      self.assertEqual([f['status'] for f in report['frames'][:4]], [timing.LATE, timing.SKIPPED, timing.SKIPPED, timing.LATE])
+      self.assertEqual([(e['index'], e['frame_of_model']) for e in report['summary']['handovers']], [(slot, slot - 1)] if code else [])
+      self.assertEqual(report['summary']['would_hold_big_model'], not code)
+
+
+class TestNoFramesSayNothingOfHolding(Case):
+  def test_an_empty_summary_does_not_say_the_model_would_be_held(self):
+    empty = timing.summarize([], THRESHOLDS, 0)
+    self.assertEqual((empty['would_hold_big_model'], empty['handovers'], empty['frames']), (None, [], 0))
+    one, _ = paced(n=1)
+    self.assertIs(timing.summarize(one, THRESHOLDS, 0)['would_hold_big_model'], True)
+    self.assertIsNone(timing.summarize(one, timing.Thresholds(rate_hz=0.0), 0)['would_hold_big_model'])
+
+
+class TestModelFilesNamedAreTheFilesRun(Case):
+  """Every model file named is hashed into the result. `--onnx A --vision B --policy C` hashed all three and ran the pair."""
+
+  def refused(self, said: str, *argv: str) -> None:
+    built = []
+    with tempfile.TemporaryDirectory() as directory, mock.patch.object(cli, 'SplitReferenceBackend', lambda *a, **k: built.append('split')), \
+         mock.patch.object(cli, 'ReferenceBackend', lambda *a, **k: built.append('one')), \
+         mock.patch.object(cli, 'LinkBackend', lambda *a, **k: built.append('link')):
+      paths = {}
+      for part in ('onnx', 'vision', 'policy'):
+        paths[part] = Path(directory) / f"{part}.onnx"
+        paths[part].write_bytes(f"not a model: {part}".encode())
+      out = Path(directory) / 'report.json'
+      named = [str(paths[a[1:]]) if a.startswith('@') else a for a in argv]
+      with self.assertRaises(SystemExit) as refusal, contextlib.redirect_stderr(io.StringIO()):
+        cli.main(['bench', '--jetlink-dir', directory, '--n', '6', '--warmup', '1', '--out', str(out), *named])
+      self.assert_in(said, str(refusal.exception))
+      self.assertEqual((built, out.exists()), ([], False), argv)   # before any backend is made or anything is written
+
+  def test_a_single_graph_named_beside_a_pair_is_refused(self):
+    for backend in ('reference', 'link'):
+      for unpinned in (['--allow-unpinned'], ['--model', 'gwm-v9'], ['--model', 'cheddar']):
+        self.refused('--onnx with --vision and --policy names files that would not all run', '--backend', backend, *unpinned,
+                     '--onnx', '@onnx', '--vision', '@vision', '--policy', '@policy')
+    self.refused('--onnx with --policy names files that would not all run', '--backend', 'reference', '--allow-unpinned', '--onnx', '@onnx',
+                 '--policy', '@policy')
+    self.refused('--onnx with --vision names files that would not all run', '--backend', 'reference', '--allow-unpinned', '--onnx', '@onnx',
+                 '--vision', '@vision')
+
+  def test_half_a_pair_is_refused(self):
+    self.refused('a split model is a --vision and a --policy: only --vision was given', '--backend', 'reference', '--allow-unpinned', '--vision', '@vision')
+    self.refused('a split model is a --vision and a --policy: only --policy was given', '--backend', 'reference', '--allow-unpinned', '--policy', '@policy')
+
+  def test_files_or_a_hash_that_the_backend_would_not_use_are_refused(self):
+    self.refused('a server is asked for one model by the hash of one --onnx', '--backend', 'link', '--allow-unpinned', '--vision', '@vision',
+                 '--policy', '@policy')
+    self.refused('the synthetic model has no files: --onnx would not be used', '--backend', 'synthetic', '--onnx', '@onnx')
+    self.refused('--sha256 and --nbytes name a model a server already has', '--backend', 'reference', '--allow-unpinned', '--onnx', '@onnx',
+                 '--sha256', '5' * 64, '--nbytes', '10')
+    self.refused('--sha256 and --nbytes name a model a server already has', '--backend', 'link', '--allow-unpinned', '--onnx', '@onnx',
+                 '--sha256', '5' * 64, '--nbytes', '10')
+    self.refused('--sha256 and --nbytes go together', '--backend', 'link', '--allow-unpinned', '--sha256', '5' * 64)
+
+  def test_the_combinations_that_are_one_model_are_not_refused_here(self):
+    nothing = {'stand_in': False, 'model': None, 'onnx': None, 'vision': None, 'policy': None, 'sha256': None, 'nbytes': None}
+    for named in ({'backend': 'reference', 'onnx': 'a'}, {'backend': 'reference', 'vision': 'b', 'policy': 'c'}, {'backend': 'link', 'onnx': 'a'},
+                  {'backend': 'link', 'sha256': '5' * 64, 'nbytes': 10}, {'backend': 'link', 'model': 'cheddar'}, {'backend': 'synthetic'},
+                  {'backend': 'link', 'stand_in': True}, {'backend': 'reference', 'model': 'gwm-v9', 'vision': 'b', 'policy': 'c'}):
+      self.assertIsNone(cli._file_arguments_problem(argparse.Namespace(**{**nothing, **named})), named)
+
+
+class TestWhatRanIsCheckedBeforeAnythingIsReported(Case):
+  """A hello that named its backend 'synthetic' beside a real hash, size and checkpoint was accepted on the wire and
+  reported; the same record in saved outputs was refused. The two are one check now, made before any report."""
+  REAL, NBYTES = '5' * 64, 12345
+
+  def test_the_handshake_reserves_the_name_of_the_stand_in_in_this_process(self):
+    pinned_jetlink = pins.load()['jetlink']
+    spec = argparse.Namespace(sha256=self.REAL, nbytes=self.NBYTES, checkpoint='unit')
+    said = backends.LinkBackend.declaration_problem({'backend': 'synthetic'}, spec, self.REAL, self.NBYTES, False, pinned_jetlink)
+    self.assert_in("the hello names its backend 'synthetic'", said or '')
+    self.assertIsNone(backends.LinkBackend.declaration_problem({'backend': 'coreml'}, spec, self.REAL, self.NBYTES, False, pinned_jetlink))
+    # and what the handshake refuses, a saved record of it is refused for
+    record = {**SERVER_INFO, 'backend': 'synthetic', 'sha256': self.REAL, 'requested_sha256': self.REAL, 'nbytes': self.NBYTES}
+    helper = base.TestCompare()
+    helper.setUp()
+    run = helper.run_data(helper.outputs, backend=record, verification=compare.REPORTED_BY_SERVER, model={'onnx': self.REAL})
+    self.assertNotEqual(compare.model_account_problems({**run, 'output_slices': run['slices']}), [])
+
+  def served(self, stack: contextlib.ExitStack, backend_name: str):
+    from tools.rivpilot.jetlink_bench import loopback
+    for name, value in (('STAND_IN_BACKEND', backend_name), ('STAND_IN_CHECKPOINT', 'unit'), ('SYNTHETIC_SHA256', self.REAL),
+                        ('SYNTHETIC_NBYTES', self.NBYTES)):
+      stack.enter_context(mock.patch.object(loopback, name, value))
+    return stack.enter_context(loopback.LoopbackServer(JETLINK_DIR))
+
+  def bench(self, server, directory: Path, save: bool) -> tuple[int, str, list[str]]:
+    argv = ['bench', '--backend', 'link', '--jetlink-dir', str(JETLINK_DIR), '--port', str(server.port), '--allow-unpinned', '--sha256', self.REAL,
+            '--nbytes', str(self.NBYTES), '--n', '20', '--warmup', '2', '--out', str(directory / 'report.json')]
+    said = io.StringIO()
+    with contextlib.redirect_stderr(said), contextlib.redirect_stdout(io.StringIO()):
+      code = cli.main(argv + (['--save-outputs', str(directory / 'outputs.npz')] if save else []))
+    return code, said.getvalue(), sorted(p.name for p in directory.iterdir())
+
+  @unittest.skipUnless(JETLINK_DIR, 'set JETLINK_DIR to the pinned JetLink checkout to run the loopback server')
+  def test_a_server_that_calls_itself_synthetic_is_refused_with_or_without_saved_outputs(self):
+    for save in (False, True):
+      with contextlib.ExitStack() as stack, tempfile.TemporaryDirectory() as directory:
+        code, said, files = self.bench(self.served(stack, 'synthetic'), Path(directory), save)
+      self.assertEqual((code, files), (2, []), said)
+      self.assert_in("cannot start: the hello names its backend 'synthetic'", said)
+
+  @unittest.skipUnless(JETLINK_DIR, 'set JETLINK_DIR to the pinned JetLink checkout to run the loopback server')
+  def test_a_record_the_handshake_let_through_is_still_not_reported(self):
+    """The second line: were the handshake to miss it, as it did, the report is held to what `compare` will hold it to."""
+    for save in (False, True):
+      with contextlib.ExitStack() as stack, tempfile.TemporaryDirectory() as directory:
+        stack.enter_context(mock.patch.object(backends.LinkBackend, 'declaration_problem', staticmethod(lambda *args: None)))
+        code, said, files = self.bench(self.served(stack, 'synthetic'), Path(directory), save)
+      self.assertEqual((code, files), (2, []), said)
+      self.assert_in('nothing is reported: the run does not say consistently what ran', said)
+      self.assert_in('the synthetic stand-in is claimed in part', said)
+      self.assertNotIn('Traceback', said)
+
+  @unittest.skipUnless(JETLINK_DIR, 'set JETLINK_DIR to the pinned JetLink checkout to run the loopback server')
+  def test_a_server_with_a_name_of_its_own_is_reported_both_ways_and_its_outputs_compare(self):
+    for save in (False, True):
+      with contextlib.ExitStack() as stack, tempfile.TemporaryDirectory() as directory:
+        code, said, files = self.bench(self.served(stack, 'coreml'), Path(directory), save)
+        self.assertEqual((code, files), (0, ['outputs.npz', 'report.json'] if save else ['report.json']), said)
+        if save:
+          self.assertEqual(compare.provenance(compare.load_outputs(Path(directory) / 'outputs.npz')), [])

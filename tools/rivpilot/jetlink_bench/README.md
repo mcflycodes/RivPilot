@@ -129,8 +129,11 @@ frames are numbered from 1 at each join.
 
 - A frame is **held** when its reply is not back 46 ms into the frame and there is an output to publish again in
   its place. Until the first reply after a join there is none, so a comma waits for that frame, up to the client's
-  0.2 s, and the camera frames that pass meanwhile are dropped, not run. A slow first frame is therefore not a held
-  frame, and the slots it covers are not frames of the model.
+  0.2 s. A slow first frame is therefore not a held frame. modeld's camera client keeps only the newest frame, so
+  of the camera frames that arrive during the wait the older are dropped and the newest is run when the wait ends,
+  as the model's second frame. The paced loop does the same: a slot that has wholly passed during the wait is
+  skipped and is not a frame of the model; the slot under way when the reply comes is sent late and is. After a
+  first reply of 190 ms, slots 1 and 2 are dropped, slot 3 is frame 2, and frames 4 to 20 are slots 5 to 21.
 - **Frames 1 to 3** never hand back, held or not. Their holds still count toward the rules for later frames.
 - **Frames 4 to 20**: any held frame hands back at once (`behind`, rule `proving`). This is the second in which
   the fork keeps engagement off, and a host has to get through it without holding once.
@@ -150,7 +153,10 @@ so a held frame in the first second fails `--require-hold` whatever the warmup.
 What the bench cannot reproduce of a comma on a real link, and how it scores instead:
 
 - **One frame a slot, on the bench's clock.** A comma times a frame from the start of its warp and runs when a
-  camera frame arrives; the bench times from the slot.
+  camera frame arrives; the bench times from the slot. A frame sent late in its slot, as the one after a slow
+  first reply is, has less than its 46 ms left and is usually scored as held, where a comma would give it the
+  whole of its time. That frame is a settling frame, so it never hands back by itself, but its hold counts toward
+  the later rules.
 - **The bench never has two frames out.** Once a comma holds a frame it goes on to the next slot, sends that frame
   while the last is still unanswered (or, with the host busy, holds without sending) and reads the late reply when
   it comes. The bench waits for each reply, and scores every slot that passes meanwhile as a held frame. It cannot
@@ -429,8 +435,16 @@ tooling cannot check this; whoever chooses the stretches has to.
   car would then have done, or what the model would have seen next.
 - **Recorded video, not sensor frames.** The model saw the camera frame; the replay sees the lossy recording of it.
 - **Rebuilt inputs.** Turn desires are not logged and stay zero, which matters most in turns. Lane-change desires are
-  rebuilt from the logged lane-change state. Action times follow this tree's rules, which older builds did not share;
-  `--lat-action-t` and `--long-action-t` override them.
+  rebuilt from the logged lane-change state: the model is sent a pulse on the first frame of a lane change, and the
+  pack sends it on the first frame it keeps that the log shows in the starting state. A lane change that starts in
+  frames left out of the pack (`--skip-frames`, or model runs with no recorded camera frame) therefore has its
+  pulse on the first kept frame after, later than the car's model had it, and one that both starts and leaves the
+  starting state inside frames left out has no pulse at all. Action times follow this tree's rules, which older
+  builds did not share; `--lat-action-t` and `--long-action-t` override them.
+- **Number types.** Outputs, packed inputs and frame ids are held in memory and on disk as float32, float32 and
+  int64 in the byte order of the machine that wrote them, and arrays of any other type are refused, not converted.
+  Identities are hashes over little-endian bytes, so they are the same on any machine. Logged values in a pack keep
+  the float type the log gave them and are compared as float64.
 - **Handover rules on an idealised link.** The rules are JetLink's, first frames included, but the bench is not a
   comma on a cable: see "Handover rules" for what it scores differently.
 - **Empty history at the start.** A replay begins with no history; comparisons leave out the first 100 frames.

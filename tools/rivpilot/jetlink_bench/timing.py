@@ -150,9 +150,11 @@ def handovers(frames: list[Frame], thresholds: Thresholds) -> list[dict]:
 
     * a frame is held when its reply is not back by the late threshold and there is an output to publish again in
       its place. Until the first reply of the session there is none: a comma waits for that frame, however long up
-      to the client's deadline, and the camera frames that pass meanwhile are dropped, not run. So here a late reply
-      before any output is not a held frame, and a slot skipped while such a frame was out is not a frame of the
-      model at all;
+      to the client's deadline. modeld's camera client keeps only the newest frame, so of the camera frames that
+      arrive meanwhile the older are dropped and the newest is run when the wait ends. The paced loop does the
+      same: a slot that has wholly passed is skipped, the slot under way when the reply comes is sent late. So here
+      a late reply before any output is not a held frame, a slot skipped while such a frame was out is not a frame
+      of the model at all, and the slot sent late after it is the model's next frame;
     * frames 1 to `settling_frames` (3) never hand back, held or not. Their holds are still counted toward the
       rules below, as upstream counts them;
     * any held frame from there to frame `proving_frames` (20) hands back at once: `behind`, rule `proving`;
@@ -274,5 +276,6 @@ def summarize(frames: list[Frame], thresholds: Thresholds, warmup: int = 10) -> 
     'send_slip_ms': stats(slips),              # how late the bench itself began to send
     'server_ms': stats(server),
     'handovers': events,
-    'would_hold_big_model': not events if comma else None,
+    # no frames is no evidence either way: None, as for a run not paced at a comma's rate
+    'would_hold_big_model': not events if comma and frames else None,
   }

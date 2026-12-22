@@ -63,6 +63,29 @@ def _model_files(args) -> dict[str, str | Path]:
   return files
 
 
+def _file_arguments_problem(args) -> str | None:
+  """Do the model files named make one model that this backend runs? Every file named is hashed into the result, so
+  a file that is named and not run would be reported as part of what ran."""
+  named = [part for part in ('onnx', 'vision', 'policy') if getattr(args, part)]
+  by_hash = [name for name in ('sha256', 'nbytes') if getattr(args, name) is not None]
+  if args.stand_in:
+    return None   # refused or accepted with everything else --stand-in excludes
+  if args.backend == 'synthetic':
+    return None if not (named or by_hash) else 'the synthetic model has no files: ' + ', '.join(f"--{n}" for n in named + by_hash) + ' would not be used'
+  if 'onnx' in named and len(named) > 1:
+    others = ' and '.join(f"--{n}" for n in named[1:])
+    return f"a model is one --onnx, or a --vision and a --policy: --onnx with {others} names files that would not all run"
+  if named in (['vision'], ['policy']):
+    return f"a split model is a --vision and a --policy: only --{named[0]} was given"
+  if args.backend == 'link' and named and named != ['onnx']:
+    return 'a server is asked for one model by the hash of one --onnx: --vision and --policy are for the reference'
+  if by_hash and (args.backend != 'link' or named or args.model):
+    return '--sha256 and --nbytes name a model a server already has, for the link, unpinned and with no file: here they would not be used'
+  if by_hash and len(by_hash) != 2:
+    return '--sha256 and --nbytes go together'
+  return None
+
+
 def _identity(args, pinned: dict) -> tuple[str | None, int | None, dict[str, str]]:
   """Hold the named model files to the pin, or say plainly that the run is unpinned.
   Returns the ONNX's sha256 and size (what a server is asked for) and the sha256 of every file that makes the model."""
@@ -143,6 +166,9 @@ def cmd_bench(args) -> int:
   if args.require_hold and not thresholds.comma_cadence:
     raise SystemExit(f"--require-hold asks what a comma would do, and a comma runs its model at {thresholds.comma_rate_hz:g} Hz: "
                      + f"the handover rules say nothing about a run paced at {args.rate:g} Hz")
+  files_problem = _file_arguments_problem(args)
+  if files_problem:
+    raise SystemExit(files_problem)
   _fresh(args.out, args.save_outputs)
   identity = private.runner_identity()
   identity.update({'run_id': uuid.uuid4().hex, 'started_utc': datetime.now(UTC).isoformat(timespec='seconds')})
@@ -197,6 +223,15 @@ def cmd_bench(args) -> int:
   finally:
     backend.close()
   summary, verdict = result['summary'], result['verdict']
+  # The run's account of itself is held to the checks `compare` makes of saved outputs before anything of it is
+  # reported: the part that says what ran in every case, all of it when outputs are to be kept. A run that would be
+  # refused there is not printed, written or saved here.
+  from tools.rivpilot.jetlink_bench import compare
+  account = compare.record(backend.layout, backend.info, inputs, model, identity, requested, summary['mode'], verdict, verification)
+  refusals = compare.provenance(account, 'the run') if args.save_outputs else compare.model_account_problems(account)
+  if refusals:
+    _say('nothing is reported: the run does not say consistently what ran: ' + '; '.join(refusals))
+    return 2
   latency = summary['latency_ms']
   _say(f"backend: {private.dumps(backend.info, indent=None)}")
   _say(f"model files: {verification}")
