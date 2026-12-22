@@ -40,7 +40,7 @@ class TestAModelFilesCheckpointIsHeldWhenItIsRead(Case):
   # what the file says its checkpoint is, and whether it is a model that can be run or asked for
   FILES = (
     ('small/1', True),
-    (None, True),                    # a file with no checkpoint is run; its record is not compared unpinned (see compare)
+    (None, True),                    # a file with no checkpoint is read, and run on the CPU; over a link it could not be reported
     ('Synthetic', True),             # another name
     (STAND_IN_CHECKPOINT, False),
   )
@@ -68,7 +68,10 @@ class TestAModelFilesCheckpointIsHeldWhenItIsRead(Case):
           # the object agrees with whatever the file says, so nothing but the file's own word can refuse it
           code, said, seen = asked(spoken(checkpoint=checkpoint, sha256=pins.sha256_file(path)[0], nbytes=pins.sha256_file(path)[1]),
                                    '--allow-unpinned', '--onnx', str(path), *extra)
-        if good:
+        if checkpoint is None:
+          self.assertEqual((code, seen), (2, NONE), (checkpoint, extra, said))
+          self.assert_in('cannot start: model.onnx states no checkpoint', said)
+        elif good:
           self.assertEqual(seen['engines'], 1, (checkpoint, said))
           self.assertNotIn('cannot start', said)
         else:
@@ -96,7 +99,7 @@ class TestAServerStatesEveryFactOfAPinnedModel(Case):
     return (
       ('every pinned fact', good, RAN, None),
       ('no checkpoint', dataclasses.replace(good, checkpoint=None), SOME,
-          f"{key} is pinned with checkpoint {entry['checkpoint']!r}, and the record of what ran gives none"),
+          "the server's spec states no checkpoint for the model"),
       ('an empty checkpoint', dataclasses.replace(good, checkpoint=''), SOME, "what ran has checkpoint '': it is not that model"),
       ("another pinned model's checkpoint", dataclasses.replace(good, checkpoint=other), SOME, f"what ran has checkpoint {other!r}: it is not that model"),
       ('the reserved checkpoint', dataclasses.replace(good, checkpoint=STAND_IN_CHECKPOINT), SOME, 'the server contradicts itself'),
@@ -140,9 +143,8 @@ class TestAServerStatesEveryFactOfAPinnedModel(Case):
     backends._held_to_pin(None, None, None, None)
 
   def test_a_model_with_no_pin_asked_for_by_hash_is_held_to_no_pin(self):
-    for checkpoint in ('small/1', None):
-      code, said, seen = asked(spoken(checkpoint=checkpoint), '--allow-unpinned', '--sha256', 'c' * 64, '--nbytes', '1000')
-      self.assertEqual(seen, RAN, said)
+    code, said, seen = asked(spoken(checkpoint='small/1'), '--allow-unpinned', '--sha256', 'c' * 64, '--nbytes', '1000')
+    self.assertEqual(seen, RAN, said)
     code, said, seen = asked(spoken(checkpoint=STAND_IN_CHECKPOINT), '--allow-unpinned', '--sha256', 'c' * 64, '--nbytes', '1000')
     self.assertEqual((code, seen), (2, SOME), said)
     self.assert_in('the server contradicts itself', said)

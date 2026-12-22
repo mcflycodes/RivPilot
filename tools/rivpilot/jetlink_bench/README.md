@@ -127,6 +127,14 @@ nothing is asked for or sent. Under a pinned name, the file's or the server's ch
 and size must each be stated and be the pin's: a server asked for a pinned model by hash alone that leaves one
 unstated is refused as one that states it otherwise is, before the state check or any frame.
 
+The reserved name is one rule wherever a checkpoint is given: in a single model file, in either file of a split
+pair (refused before a graph is loaded), in a server's spec, and in a saved record, where a split pair's two
+checkpoints are a list and the name is looked for in it. And a server states its model's checkpoint as a text,
+pinned or not: a saved record of a server without one is refused as incomplete, so a server that states none is
+refused before the state check or any frame, and a model file that states none is not asked of a server at all
+(the CPU reference still runs it). A server's hello need not state its release or its link protocol, as before: one
+that does is held to the pin.
+
 On the link, the server's own account of the model is held to the same before any frame is sent, the state check's
 included, whether a file was given or the model was asked for by hash alone, pinned or not: its layout must be
 readable as what it names (slices of the widths this tool reads, none over another or over the hidden range), and

@@ -382,7 +382,7 @@ def local_spec(onnx_path: str | Path, jetlink_dir: str | Path | None, sha256: st
     spec = module.ModelSpec(sha256=sha256, nbytes=nbytes, frame_skip=module.DEFAULT_FRAME_SKIP, input_shapes=dict(meta.inputs),
                             output_shapes=dict(meta.outputs), output_slices=slices, checkpoint=meta.props.get('model_checkpoint'))
     spec = dataclasses.replace(spec, extra_inputs=spec.extra_input_names)
-    if spec.checkpoint == STAND_IN_CHECKPOINT:
+    if reserved_checkpoint(spec.checkpoint):
       # the name is this tool's stand-in's and no real model's: a record that carried it would be read as the stand-in's
       raise BackendError(f"its checkpoint is {STAND_IN_CHECKPOINT!r}, the name reserved for this tool's stand-in: no model file is run or asked for under it")
     layout_held(layout_from_spec(spec, name or Path(onnx_path).stem))   # its frames, inputs and outputs can all be laid out, or it is refused here
@@ -392,6 +392,14 @@ def local_spec(onnx_path: str | Path, jetlink_dir: str | Path | None, sha256: st
   except Exception as e:   # whatever a file that is not a driving model makes its readers raise
     said = str(e).strip().splitlines()[0] if str(e).strip() else ''
     raise BackendError(f"{Path(onnx_path).name} is not a model that can be run or asked for: {type(e).__name__}: {said}") from e
+
+
+def reserved_checkpoint(checkpoint: Any) -> bool:
+  """Is this the checkpoint reserved for this tool's stand-in, or, for a split pair, a list of its two files'
+  checkpoints with the reserved one among them? One rule for a file being read, a server's spec and a saved record."""
+  if isinstance(checkpoint, list | tuple):
+    return any(reserved_checkpoint(part) for part in checkpoint)
+  return isinstance(checkpoint, str) and checkpoint == STAND_IN_CHECKPOINT
 
 
 def _held_to_pin(name: str | None, checkpoint: Any, output_nelem: int | None, kind: str | None, nbytes: Any = None) -> None:
@@ -629,6 +637,11 @@ class SplitReferenceBackend(Backend):
     try:
       # each file's slices are read by read_slices and never unpickled; under a pinned name they are the pin's
       vision_meta, policy_meta = meta.parse_file(str(vision_path)), meta.parse_file(str(policy_path))
+      for part, said in (('vision', vision_meta.model_checkpoint), ('policy', policy_meta.model_checkpoint)):
+        if reserved_checkpoint(said):
+          # as for a single file (local_spec): the name is the stand-in's, and neither graph is loaded under it
+          raise BackendError(f"the {part} file's checkpoint is {STAND_IN_CHECKPOINT!r}, the name reserved for this tool's stand-in: "
+                             + 'no model file is run under it')
       n_vision, n_policy = int(np.prod(vision_meta.outputs[SPLIT_OUTPUT])), int(np.prod(policy_meta.outputs[SPLIT_OUTPUT]))
       slices = {k: v for k, v in file_spans(vision_meta.props.get('output_slices'), n_vision, name, 'vision').items() if k != 'pad'}
       slices.update({k: (a + n_vision, b + n_vision) for k, (a, b) in file_spans(policy_meta.props.get('output_slices'), n_policy, name, 'policy').items()
@@ -744,6 +757,11 @@ class LinkBackend(Backend):
       # With no file the model is known by its hash alone, and the server's spec is the first word on it.
       local = local_spec(onnx_path, jetlink_dir, sha256, nbytes, name)
       _held_to_pin(name, local.checkpoint, int(local.output_nelem), 'stateful' if local.stateful else 'queued', nbytes)
+      if not isinstance(local.checkpoint, str):
+        # a server's record states its model's checkpoint or is refused as incomplete (compare._server_problems), and
+        # a server that agrees with this file would state none: no run of it over a link could be reported
+        raise BackendError(f"{Path(onnx_path).name} states no checkpoint: a server's record of a model gives its checkpoint, "
+                           + 'so a link run of this file could not be reported, and nothing is asked of a server for it')
       if frames is not None and (tuple(frames[0]), int(frames[1])) != (tuple(local.warped_shape), int(local.packed_nelem)):
         raise BackendError(f"the frames to send are {tuple(frames[0])} with {frames[1]} packed inputs, and {Path(onnx_path).name} takes "
                            + f"{tuple(local.warped_shape)} with {int(local.packed_nelem)}")
@@ -866,6 +884,10 @@ class LinkBackend(Backend):
       return f"asked for model {sha256[:16]}, the server's spec names {str(spec.sha256)[:16]}"
     if int(spec.nbytes) != nbytes:
       return f"asked for a model of {nbytes} bytes, the server's spec says {spec.nbytes}"
+    if not isinstance(spec.checkpoint, str):
+      # the saved record of a server is held to this too, and is refused without it: no frame is sent to make one
+      return ("the server's spec states no checkpoint for the model (a text is expected): its record would be incomplete, "
+              + 'and no frame is sent to make one')
     says = {'the hello backend': backend == STAND_IN_BACKEND, 'the spec checkpoint': spec.checkpoint == STAND_IN_CHECKPOINT,
             'the spec model hash': spec.sha256 == SYNTHETIC_SHA256}
     if len(set(says.values())) != 1:

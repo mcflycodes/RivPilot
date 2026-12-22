@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 
 from tools.rivpilot.jetlink_bench import pins, private, runner, timing
-from tools.rivpilot.jetlink_bench.backends import STAND_IN_BACKEND, STAND_IN_CHECKPOINT, SYNTHETIC_LAYOUT, SYNTHETIC_SHA256, Layout, LinkBackend, pinned_layout
+from tools.rivpilot.jetlink_bench.backends import STAND_IN_BACKEND, SYNTHETIC_LAYOUT, SYNTHETIC_SHA256, Layout, LinkBackend, pinned_layout, reserved_checkpoint
 from tools.rivpilot.jetlink_bench.pack import PACKED_FIELDS, Pack, action_time_problems, packed_problems
 
 FORMAT = 6          # what this tool writes: outputs with the times of their frames and, from a pack, the identity of its log
@@ -213,7 +213,7 @@ def _model_problems(run: dict, pinned: dict | None = None) -> list[str]:
   pinned = pinned or pins.load()
   # every way a record can say it is this tool's stand-in: one of them is all of them, in a saved record as on the wire
   synthetic = (SYNTHETIC_SHA256 in model.values() or files == FILE_SETS['stand-in'] or name == 'synthetic' or backend.get('stand_in') is True
-               or backend.get('backend') in (STAND_IN_BACKEND, 'synthetic') or backend.get('checkpoint') == STAND_IN_CHECKPOINT
+               or backend.get('backend') in (STAND_IN_BACKEND, 'synthetic') or reserved_checkpoint(backend.get('checkpoint'))
                or SYNTHETIC_SHA256 in (backend.get('sha256'), backend.get('requested_sha256')))
   if verification == STAND_IN or synthetic:
     if not (verification == STAND_IN and model == {'synthetic': SYNTHETIC_SHA256} and backend.get('stand_in') is True and name == 'synthetic'
