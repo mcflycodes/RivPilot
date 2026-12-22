@@ -194,10 +194,10 @@ class TestNoSliceIsReadWhereNothingIs(Case):
       ({**plan, 'action': (3, 5), **state}, [both('plan', (0, 990), 'action', (3, 5))]),
       ({**plan, 'action': (989, 991), **state}, [both('plan', (0, 990), 'action', (989, 991))]),
       ({**plan, 'lead_prob': (988, 991), **state}, [both('plan', (0, 990), 'lead_prob', (988, 991))]),
-      ({'plan': (0, 987), 'action': (987, 989), 'lead_prob': (988, 991), **state}, [both('action', (987, 989), 'lead_prob', (988, 991))]),
+      ({'plan': (0, 495), 'action': (987, 989), 'lead_prob': (988, 991), **state}, [both('action', (987, 989), 'lead_prob', (988, 991))]),
       ({**plan, 'action': (990, 992), 'other': (991, 993), **state}, [both('action', (990, 992), 'other', (991, 993))]),
       ({**plan, 'action': (990, 992), 'pad': (991, 993), **state}, [both('action', (990, 992), 'pad', (991, 993))]),
-      ({**plan, 'action': (988, 995), **state}, [hidden('action', (988, 995)), both('plan', (0, 990), 'action', (988, 995))]),
+      ({'plan': (3, 993), 'action': (991, 995), **state}, [hidden('action', (991, 995)), both('plan', (3, 993), 'action', (991, 995))]),
     ]
 
   def test_every_check_of_a_record_says_the_same(self):

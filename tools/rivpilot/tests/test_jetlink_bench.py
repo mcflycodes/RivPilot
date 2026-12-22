@@ -88,7 +88,9 @@ def whole_run_inputs(source, n: int) -> dict:
   digests = runner.frame_digests(source, n)
   inputs = runner.input_identity(source, n, digests)
   frames = [timing.Frame(index, source.get(index)[0], timing.OK, 0.0, 0.0, 1.0, submission=timing.CONFIRMED) for index in range(n)]
-  return {**inputs, **runner.coverage_identity(inputs, source.warped_shape, digests, frames)}
+  # as the bench does: a pack's own account first, the log beside its frames included
+  described = {'logged': source.logged_identity()} if hasattr(source, 'logged_identity') else {}
+  return {**described, **inputs, **runner.coverage_identity(inputs, source.warped_shape, digests, frames)}
 
 
 def refused_by_parser(*argv: str) -> str:
@@ -1025,8 +1027,8 @@ class TestCompare(Case):
       pack = self.logged_pack(Path(directory), outputs)
       run = self.run_data(outputs, inputs=whole_run_inputs(pack, 30))
       result = compare.versus_logged(run, pack, warmup=5)
-      # an action head beside the plan (and no lead, whose three values it takes here): outside the hidden range, which is zero
-      with_action = {'plan': (0, 990), 'action': (990, 993), 'hidden_state': (993, 1000)}
+      # an action head beside the plan (and no lead, whose place it takes here): outside the hidden range, which is zero
+      with_action = {'plan': (0, 990), 'action': (990, 992), 'hidden_state': (993, 1000)}
       from_action_head = compare.versus_logged({**run, 'slices': with_action}, pack, warmup=5)
     self.assertEqual((result['valid'], result['frames_compared'], result['problems']), (True, 25, []))
     for name in ('plan_position_x', 'plan_velocity_x', 'plan_acceleration_x', 'plan_requested_acceleration'):
@@ -1076,7 +1078,7 @@ class TestCompare(Case):
       path = Path(directory) / 'out.npz'
       inputs = whole_run_inputs(runner.SyntheticSource(SYNTHETIC_LAYOUT, 2), 2)
       args = ([7, 8], [timing.OK, timing.LATE], SYNTHETIC_LAYOUT, dict(STAND_IN_INFO), inputs, {'synthetic': SYNTHETIC_SHA256},
-              dict(RUNNER, revision='b' * 40), 2, 'cadence', {'passed': True, 'problems': []}, compare.STAND_IN)
+              dict(RUNNER, revision='b' * 40), 2, 'throughput', {'passed': True, 'problems': []}, compare.STAND_IN)
       compare.save_outputs(path, outputs, *args)
       loaded = compare.load_outputs(path)
       self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
@@ -1094,7 +1096,7 @@ class TestCompare(Case):
     np.testing.assert_array_equal(loaded['outputs'], outputs)
     self.assertEqual((list(loaded['frame_id']), loaded['slices']['hidden_state'], loaded['hidden_range']), ([7, 8], (48, 64), (48, 64)))
     self.assertEqual((loaded['inputs']['sha256'], loaded['runner']['revision'], loaded['mode'], list(loaded['status'])),
-                     (inputs['sha256'], 'b' * 40, 'cadence', ['ok', 'late']))
+                     (inputs['sha256'], 'b' * 40, 'throughput', ['ok', 'late']))
 
   def test_the_identity_of_part_of_a_source_is_not_the_whole_sources(self):
     source = runner.SyntheticSource(SYNTHETIC_LAYOUT, 30)
@@ -1426,7 +1428,7 @@ class TestProvenance(Case):
 
   def test_nothing_is_saved_without_its_provenance(self):
     inputs = whole_run_inputs(runner.SyntheticSource(SYNTHETIC_LAYOUT, 2), 2)
-    good: dict[str, Any] = {'inputs': inputs, 'model': {'synthetic': SYNTHETIC_SHA256}, 'runner': dict(RUNNER), 'requested': 2, 'mode': 'cadence',
+    good: dict[str, Any] = {'inputs': inputs, 'model': {'synthetic': SYNTHETIC_SHA256}, 'runner': dict(RUNNER), 'requested': 2, 'mode': 'throughput',
             'verdict': {'passed': True, 'problems': []}, 'verification': compare.STAND_IN}
     without: dict[str, Any] = {'inputs': {k: v for k, v in inputs.items() if k != 'frames_sent'}, 'model': {}, 'runner': {}, 'requested': 0,
                                'mode': 'fast', 'verdict': {}, 'verification': 'unsaid'}

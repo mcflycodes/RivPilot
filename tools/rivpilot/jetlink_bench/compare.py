@@ -19,7 +19,8 @@ from tools.rivpilot.jetlink_bench import pins, private, runner, timing
 from tools.rivpilot.jetlink_bench.backends import STAND_IN_BACKEND, STAND_IN_CHECKPOINT, SYNTHETIC_LAYOUT, SYNTHETIC_SHA256, Layout, LinkBackend
 from tools.rivpilot.jetlink_bench.pack import PACKED_FIELDS, Pack, action_time_problems, packed_problems
 
-FORMAT = 5
+FORMAT = 6          # what this tool writes: outputs with the times of their frames and, from a pack, the identity of its log
+READABLE = (5, 6)   # what it reads. Format 5 has neither: it is compared for parity, and makes no claim that needs them
 PLAN_WIDTH, PLAN_STEPS = 15, 33
 POSITION_X, VELOCITY_X, ACCELERATION_X = 0, 3, 6
 T_IDXS = np.array([10.0 * (i / 32) ** 2 for i in range(PLAN_STEPS)])
@@ -278,6 +279,7 @@ def provenance(run: dict, label: str = 'the run') -> list[str]:
     problems.append('no count of the frames asked for')
   if run.get('mode') not in ('cadence', 'throughput'):
     problems.append('no statement of cadence or throughput')
+  problems += _timing_problems(run)
   reasons = verdict.get('problems')
   if not isinstance(verdict.get('passed'), bool) or not isinstance(reasons, list) or not all(isinstance(r, str) and r for r in reasons):
     problems.append('no verdict of the run it came from')
@@ -288,13 +290,62 @@ def provenance(run: dict, label: str = 'the run') -> list[str]:
   return [f"{label}: {problem}" for problem in problems]
 
 
-def record(layout: Layout, info: dict, inputs: dict, model: dict, runner: dict, requested: int, mode: str, verdict: dict, verification: str) -> dict:
+def _timing_problems(run: dict) -> list[str]:
+  """Does the record carry the account of its run's times that its claims need, and is it the account its frames give?
+  A cadence run is a claim about times; in the current format it is not written, or read, without them. A format 5
+  file has none and is not refused for that: it says so (timing.unavailable), and nothing is claimed from it."""
+  account, mode = run.get('timing'), run.get('mode')
+  legacy = run.get('format', FORMAT) < FORMAT
+  if not isinstance(account, dict) or account.get('available') is not True:
+    if isinstance(account, dict) and account.get('available') is not False:
+      return ['the record of its times is neither an account nor a statement that there is none']
+    return [] if legacy or mode != 'cadence' else ['a cadence run without the account of its times: nothing shows the cadence it kept']
+  if legacy:
+    return ['a timing account in a format that has none']
+  frames = None
+  if run.get('frame_times') is not None:
+    index, times = np.asarray(run.get('frame_index')), np.asarray(run['frame_times'])
+    n = len(run['status']) if run.get('status') is not None else -1
+    if index.dtype != np.int64 or times.dtype != np.float64 or index.shape != (n,) or times.shape != (n, len(timing.TIME_COLUMNS)):
+      return ["the times kept with the outputs are not one row of this tool's columns for each frame"]
+    frames = timing.from_arrays(index, run['frame_id'], run['status'], times)
+  problems = timing.account_problems(account, frames)
+  if not problems and (account['rate_hz'] > 0) != (mode == 'cadence'):
+    problems.append(f"the record calls the run {mode} and its timing account gives a rate of {account['rate_hz']:g} Hz")
+  if not problems and frames is not None and account['frames'] != len(frames):
+    problems.append('the timing account counts other frames than the record holds')
+  return problems
+
+
+def evidence(run: dict) -> dict:
+  """What a record can be evidence of, for a reader that is a program: its format, and for each kind of claim that
+  needs more than outputs, whether the record carries what the claim rests on."""
+  account: dict = run['timing'] if isinstance(run.get('timing'), dict) else timing.unavailable('the record carries no timing account')
+  inputs: dict = run['inputs'] if isinstance(run.get('inputs'), dict) else {}
+  bound = isinstance(inputs.get('logged'), dict) and _sha256(inputs['logged'].get('sha256')) and _sha256(inputs['logged'].get('arrays_sha256'))
+  why_unbound = ('the run was not made from a pack' if inputs.get('kind') != 'pack' else
+                 "the record does not name the log its pack held when the run was made: outputs written before format 6 do not")
+  return {'outputs_format': run.get('format', FORMAT), 'current_format': FORMAT,
+          'timing': {'available': account.get('available') is True, 'reason': account.get('reason')},
+          'cadence_claim': {'available': account.get('available') is True and bool(account.get('rate_hz')),
+                            'cadence_kept': account.get('cadence_kept')},
+          'hold_claim': {'available': account.get('available') is True and account.get('comma_cadence') is True,
+                         'would_hold_big_model': account.get('would_hold_big_model')},
+          'logged_binding': {'available': bool(bound), 'reason': None if bound else why_unbound,
+                             'logged_sha256': inputs['logged']['sha256'] if bound else None,
+                             'arrays_sha256': inputs['logged']['arrays_sha256'] if bound else None}}
+
+
+def record(layout: Layout, info: dict, inputs: dict, model: dict, runner: dict, requested: int, mode: str, verdict: dict, verification: str,
+           account: dict | None = None) -> dict:
   """What an outputs file says of the run it came from. Made in one place so that a run can be held to the checks
-  its saved outputs will meet before anything of it is reported, whether or not outputs are kept."""
+  its saved outputs will meet before anything of it is reported, whether or not outputs are kept. `account` is the
+  run's timing account (timing.account); a cadence run's record is not complete without it."""
   return {'format': FORMAT, 'name': layout.name, 'output_nelem': layout.output_nelem, 'output_slices': layout.output_slices,
           'hidden_range': layout.hidden_range, 'backend': info, 'inputs': inputs, 'model': model, 'verification': verification,
           'runner': runner, 'frames_requested': requested, 'mode': mode,
-          'verdict': {'passed': verdict.get('passed'), 'problems': verdict.get('problems')}}
+          'verdict': {'passed': verdict.get('passed'), 'problems': verdict.get('problems')},
+          'timing': account if account is not None else timing.unavailable('the record was written without the times of its frames')}
 
 
 def model_account_problems(meta: dict) -> list[str]:
@@ -304,30 +355,57 @@ def model_account_problems(meta: dict) -> list[str]:
 
 
 def save_outputs(path: str | Path, outputs: np.ndarray, frame_ids: list[int], statuses: list[str], layout: Layout, info: dict,
-                 inputs: dict, model: dict, runner: dict, requested: int, mode: str, verdict: dict, verification: str) -> Path:
+                 inputs: dict, model: dict, runner: dict, requested: int, mode: str, verdict: dict, verification: str,
+                 *, frames: list[timing.Frame] | None = None, thresholds: timing.Thresholds | None = None) -> Path:
   """Write a run's output vectors with everything that says what they answer, including the verdict on the run:
-  the outputs of a rejected run are kept for diagnosis, and say they were rejected. Never replaces a file."""
+  the outputs of a rejected run are kept for diagnosis, and say they were rejected. Never replaces a file.
+
+  `frames` and `thresholds` are the run's own: with them the file keeps each frame's times and the account they give
+  (the cadence kept, the handovers), which is checked against those times whenever the file is read. Without them a
+  throughput run is written with no timing account and says so; a cadence run is not written."""
   if not (len(outputs) == len(frame_ids) == len(statuses)):
     raise ValueError(f"{len(outputs)} outputs, {len(frame_ids)} frame ids and {len(statuses)} statuses")
-  meta = record(layout, info, inputs, model, runner, requested, mode, verdict, verification)
-  incomplete = provenance(meta, 'outputs')
+  if (frames is None) != (thresholds is None):
+    raise ValueError("a run's times are written with the thresholds they were judged by, or not at all")
+  arrays: dict[str, Any] = {}
+  account = None
+  if frames is not None and thresholds is not None:
+    if [f.frame_id for f in frames] != [int(i) for i in frame_ids] or [f.status for f in frames] != [str(s) for s in statuses]:
+      raise ValueError('the frames whose times are to be written are not the frames whose outputs are')
+    account = timing.account(frames, thresholds)
+    arrays['index'], arrays['times'] = timing.to_arrays(frames)
+  meta = record(layout, info, inputs, model, runner, requested, mode, verdict, verification, account)
+  held = {**meta, 'status': np.array(statuses), 'frame_id': np.array(frame_ids, np.int64), 'frame_index': arrays.get('index'),
+          'frame_times': arrays.get('times')}
+  incomplete = provenance(held, 'outputs')
   if incomplete:
     raise ValueError('outputs are not written without their full provenance: ' + '; '.join(incomplete))
   written, _sha256 = private.write_npz(path, outputs=np.asarray(outputs, np.float32), frame_id=np.array(frame_ids, np.int64),
-                                       status=np.array(statuses), meta=private.dumps(meta, indent=None))
+                                       status=np.array(statuses), meta=private.dumps(meta, indent=None), **arrays)
   return written
 
 
 def load_outputs(path: str | Path) -> dict:
   with np.load(path) as data:
     meta = json.loads(str(data['meta']))
-    if meta.get('format') != FORMAT:
+    if meta.get('format') not in READABLE:
       why = 'Earlier files lack the verdict of their run or their full provenance: make the run again, or read them with the revision that wrote them'
-      raise ValueError(f"{path}: outputs format {meta.get('format', 1)}, this tool reads {FORMAT}. {why}")
+      raise ValueError(f"{path}: outputs format {meta.get('format', 1)}, this tool reads {' and '.join(map(str, READABLE))}. {why}")
     wrong = _array_problems(data['outputs'], data['frame_id'], data['status'])
     if wrong:
       raise ValueError(f"{path}: not an outputs file this tool wrote: {'; '.join(wrong)}")
-    return {'outputs': data['outputs'], 'frame_id': data['frame_id'], 'status': data['status'].astype(str),
+    legacy = meta['format'] < FORMAT
+    if legacy:
+      # nothing is added to an old file's account of itself but the statement of what it does not have
+      account, index, times = timing.unavailable(f"outputs format {meta['format']} keeps no times of its frames"), None, None
+    else:
+      account = meta.get('timing')
+      timed = isinstance(account, dict) and account.get('available') is True
+      if timed != ('times' in data.files and 'index' in data.files):
+        raise ValueError(f"{path}: not an outputs file this tool wrote: a timing account and the times of the frames go together")
+      index, times = (data['index'], data['times']) if timed else (None, None)
+    return {'format': meta['format'], 'timing': account, 'frame_index': index, 'frame_times': times,
+            'outputs': data['outputs'], 'frame_id': data['frame_id'], 'status': data['status'].astype(str),
             'slices': {k: tuple(v) for k, v in meta['output_slices'].items()}, 'output_nelem': meta['output_nelem'],
             'hidden_range': tuple(meta['hidden_range']) if meta['hidden_range'] else None, 'name': meta['name'],
             'backend': meta['backend'], 'inputs': meta.get('inputs'), 'model': meta.get('model'), 'verification': meta.get('verification'),
@@ -417,7 +495,8 @@ def parity(a: dict, b: dict, warmup: int = 0, min_frames: int = MIN_FRAMES) -> d
   if not _whole(warmup) or not _whole(min_frames, 1):
     raise ValueError('warmup must not be negative and min_frames must be at least 1')
   problems = coverage(a, 'a') + coverage(b, 'b')
-  result: dict = {'frames_in_a': len(a['frame_id']), 'frames_in_b': len(b['frame_id']), 'warmup_frames_excluded': warmup,
+  result: dict = {'evidence': {'a': evidence(a), 'b': evidence(b)},
+                  'frames_in_a': len(a['frame_id']), 'frames_in_b': len(b['frame_id']), 'warmup_frames_excluded': warmup,
                   'frames_compared': 0, 'slices': {}, 'identical': False, 'values_equal': False,
                   'claim': 'none: the runs were not compared'}
   if not problems:
@@ -473,6 +552,11 @@ def parity(a: dict, b: dict, warmup: int = 0, min_frames: int = MIN_FRAMES) -> d
 # action head's curvature and acceleration (the acceleration is its second value). A slice of any other name is
 # compared whole and read for nothing.
 READS = {'plan': (PLAN_STEPS * PLAN_WIDTH, 'a plan'), 'action': (2, 'an action')}
+# The widths such a slice has in the layouts this tool knows: the values alone, or the values and then as many
+# standard deviations (a pinned model's plan is 990 wide, its action 4). The values are read from the front. A slice
+# of any other width is wide enough to read from and does not say what it holds: read from the front, it would be
+# taken for a layout it is not.
+WIDTHS = {name: (needs, 2 * needs) for name, (needs, _what) in READS.items()}
 
 
 def reading_problems(slices: Any, width: Any = None) -> list[str]:
@@ -489,6 +573,9 @@ def reading_problems(slices: Any, width: Any = None) -> list[str]:
       problems.append(f"the layout's {name} slice is {span!r}: not a span of the output")
     elif span[1] - span[0] < needs:
       problems.append(f"the layout's {name} slice holds {span[1] - span[0]} values, {what} is {needs}")
+    elif span[1] - span[0] not in WIDTHS[name]:
+      problems.append(f"the layout's {name} slice holds {span[1] - span[0]} values: {what} is {needs}, or {2 * needs} with its deviations, "
+                      + 'and a slice of another width does not say which of its values are read')
     elif width is not None and span[1] > width:
       problems.append(f"the layout's {name} slice ends at {span[1]}, past the {width} values of an output")
   return problems
@@ -584,6 +671,26 @@ def _pack_problems(pack: Pack) -> list[str]:
   return problems
 
 
+def logged_binding(run: dict, pack: Pack) -> dict:
+  """Is the log in this pack the log the run was made beside? A pack's identity is what a backend is sent; what the
+  car logged for the same frames is another thing, and two packs can share the first and differ in the second. A
+  run made from a pack records the identity of its log at the time, and is compared with no other. A record that
+  names no log (one written before format 6) is bound to none: a comparison of it with a log would rest on the
+  pack still holding what it held then, which nothing shows."""
+  inputs: dict = run['inputs'] if isinstance(run.get('inputs'), dict) else {}
+  recorded = inputs.get('logged')
+  here = {'pack_logged_sha256': pack.logged_sha256, 'pack_arrays_sha256': pack.meta.get('arrays_sha256'),
+          'pack_recorded_at_build': pack.logged_recorded}
+  if not (isinstance(recorded, dict) and _sha256(recorded.get('sha256')) and _sha256(recorded.get('arrays_sha256'))):
+    return {'bound': False, 'run_logged_sha256': None, 'run_arrays_sha256': None, **here,
+            'problem': 'the run does not record which log its pack held when it was made (outputs written before format 6 do not): '
+                       + 'compared with a log it is not bound to, it is not evidence'}
+  same = recorded['sha256'] == pack.logged_sha256 and recorded['arrays_sha256'] == pack.meta.get('arrays_sha256')
+  return {'bound': same, 'run_logged_sha256': recorded['sha256'], 'run_arrays_sha256': recorded['arrays_sha256'], **here,
+          'problem': None if same else f"the pack's log is not the one the run was made beside: its logged values are {pack.logged_sha256[:16]}, "
+                                       + f"the run recorded {recorded['sha256'][:16]}"}
+
+
 def versus_logged(run: dict, pack: Pack, warmup: int = 100) -> dict:
   """How far a replay is from what the car's own model logged for the same frames.
 
@@ -619,6 +726,9 @@ def versus_logged(run: dict, pack: Pack, warmup: int = 100) -> dict:
     elif not np.array_equal(run['frame_id'], pack.frame_id):
       problems.append('the run does not cover every frame of the pack in order')
   problems += pack_problems
+  binding = logged_binding(run, pack)
+  if binding['problem']:
+    problems.append(binding['problem'])
   absent_fields = [name for name in LOGGED_NEEDED if name not in pack.logged]
   if not isinstance(run.get('slices'), dict) or run['slices'].get('plan') is None:
     problems.append('the layout names no plan slice')
@@ -636,7 +746,8 @@ def versus_logged(run: dict, pack: Pack, warmup: int = 100) -> dict:
       problems.append(f"the pack's logged lead_prob is {lead.dtype} {lead.shape}, not floats of shape {(n, lead_slice[1] - lead_slice[0])}")
   if not pack_problems and not np.isfinite(pack.logged['desired_acceleration'][0]):
     problems.append('the log has no desired acceleration on the first frame, where the smoothing of the request starts')
-  result: dict = {'valid': not problems, 'problems': problems, 'frames_in_pack': n, 'warmup_frames_excluded': min(warmup, n),
+  result: dict = {'valid': not problems, 'problems': problems, 'evidence': evidence(run), 'logged_binding': binding,
+                  'frames_in_pack': n, 'warmup_frames_excluded': min(warmup, n),
                   'frames_compared': 0, 'logged_fields_absent': absent_fields}
   if problems:
     return result

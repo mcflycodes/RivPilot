@@ -71,6 +71,9 @@ BENCH_SETTINGS: dict[str, tuple[Any, Callable[[Any], bool], str]] = {
   'port': (5599, lambda args: args.backend == 'link', '--backend link'),
   'state_tolerance': (0.0, lambda args: bool(args.state_check), '--state-check'),
   'synthetic_latency_ms': (30.0, lambda args: args.backend == 'synthetic', '--backend synthetic'),
+  # the reference computes in this process and returns when it has: there is no wait to cut short. The default is
+  # worked out from the rate once that is known
+  'hold': (None, lambda args: args.backend != 'reference', 'a backend that can be waited on (link, synthetic): the reference answers when it has computed'),
 }
 COMPARE_SETTINGS: dict[str, tuple[Any, Callable[[Any], bool], str]] = {
   'warmup': (100, lambda args: bool(args.pack), '--pack'),
@@ -213,6 +216,8 @@ def cmd_bench(args) -> int:
   rate_problem = thresholds.problem(args.n or 1)
   if rate_problem:
     raise SystemExit(f"--rate: {rate_problem}")
+  if args.hold is not None and not math.isfinite(args.hold * 1e6):
+    raise SystemExit('--hold is not a time the loop can count')
   if args.require_hold and not args.rate > 0:
     raise SystemExit('--require-hold needs a paced run: --rate 0 measures throughput and tests no deadline')
   if args.require_hold and not thresholds.comma_cadence:
@@ -229,33 +234,42 @@ def cmd_bench(args) -> int:
     _say('note: the checkout has local changes (or is not a git checkout); the result records that')
   if args.save_outputs and identity['revision'] is None:
     raise SystemExit('--save-outputs needs this tool to run from a git checkout: outputs that cannot name the revision that made them are not written')
+  # Everything that can be decided here is decided before a backend is made: making one can reach a server, ask it
+  # for an engine and send it the model file, and a request that was never going to run should cost a server nothing.
+  source: Any = None
+  if args.pack:
+    from tools.rivpilot.jetlink_bench.pack import Pack
+    try:
+      source = Pack(args.pack, verify=True)
+    except (ValueError, OSError, KeyError) as e:
+      raise SystemExit(f"cannot use the pack: {e}") from e
+    inputs = source.describe()
+    if not inputs['continuity']['continuous']:
+      raise SystemExit('the pack is not one continuous stretch: ' + '; '.join(inputs['continuity']['problems']))
+  else:
+    inputs = {'source': 'synthetic random frames'}
+  available = len(source) if source is not None else args.n or 1200
+  requested = available if args.n is None else args.n
+  if requested > available:
+    raise SystemExit(f"--n {requested} is more than the {available} frames there are")
+  if args.warmup >= requested:
+    raise SystemExit(f"--warmup {args.warmup} leaves none of the {requested} frames to time")
+  if args.state_check and not 2 <= args.state_check <= available:
+    raise SystemExit(f"--state-check {args.state_check}: it needs at least 2 frames and the source has {available}")
+  rate_problem = thresholds.problem(requested)   # again, now that the length of the run is known
+  if rate_problem:
+    raise SystemExit(f"--rate: {rate_problem}")
   try:
     backend, model, verification = _backend(args, pinned)
   except (BackendError, pins.PinError) as e:
     _say(f"cannot start: {e}")
     return 2
   try:
-    if args.pack:
-      from tools.rivpilot.jetlink_bench.pack import Pack
-      try:
-        source = Pack(args.pack, verify=True)
-      except (ValueError, OSError) as e:
-        raise SystemExit(f"cannot use the pack: {e}") from e
-      if source.warped_shape != backend.layout.warped_shape:
+    if source is not None:
+      if source.warped_shape != backend.layout.warped_shape:   # the one thing only the backend can say
         raise SystemExit(f"the pack holds {source.warped_shape} frames, the model takes {backend.layout.warped_shape}")
-      inputs = source.describe()
-      if not inputs['continuity']['continuous']:
-        raise SystemExit('the pack is not one continuous stretch: ' + '; '.join(inputs['continuity']['problems']))
     else:
-      source = runner.SyntheticSource(backend.layout, args.n or 1200, args.seed)
-      inputs = {'source': 'synthetic random frames'}
-    requested = len(source) if args.n is None else args.n
-    if requested > len(source):
-      raise SystemExit(f"--n {requested} is more than the {len(source)} frames there are")
-    if args.warmup >= requested:
-      raise SystemExit(f"--warmup {args.warmup} leaves none of the {requested} frames to time")
-    if args.state_check and not 2 <= args.state_check <= len(source):
-      raise SystemExit(f"--state-check {args.state_check}: it needs at least 2 frames and the source has {len(source)}")
+      source = runner.SyntheticSource(backend.layout, available, args.seed)
     digests = runner.frame_digests(source, requested)
     inputs.update(runner.input_identity(source, requested, digests))
     hold = args.hold if args.hold is not None else (thresholds.lost_s if args.rate > 0 else 60.0)
@@ -280,7 +294,9 @@ def cmd_bench(args) -> int:
   # reported: the part that says what ran in every case, all of it when outputs are to be kept. A run that would be
   # refused there is not printed, written or saved here.
   from tools.rivpilot.jetlink_bench import compare
-  account = compare.record(backend.layout, backend.info, inputs, model, identity, requested, summary['mode'], verdict, verification)
+  account = compare.record(backend.layout, backend.info, inputs, model, identity, requested, summary['mode'], verdict, verification,
+                           timing.account(frames, thresholds))
+  result['timing_account'] = account['timing']
   refusals = compare.provenance(account, 'the run') if args.save_outputs else compare.model_account_problems(account)
   if refusals:
     _say('nothing is reported: the run does not say consistently what ran: ' + '; '.join(refusals))
@@ -288,6 +304,9 @@ def cmd_bench(args) -> int:
   latency = summary['latency_ms']
   _say(f"backend: {private.dumps(backend.info, indent=None)}")
   _say(f"model files: {verification}")
+  logged: Any = inputs.get('logged')
+  if logged:
+    _say(f"pack: frames and inputs sent {inputs['source_sha256'][:16]}; the log beside them {logged['sha256'][:16]} (arrays {logged['arrays_sha256'][:16]})")
   counts = ', '.join(f"{k} {v}" for k, v in summary['counts'].items() if v)
   _say(f"{summary['mode']} run, {summary['frames']} of {requested} frames at {args.rate:g} Hz: {counts}")
   _say(f"frames: {requested} asked for, {inputs['frames_sent']} sent, {inputs['frames_skipped']} skipped, {inputs['frames_not_reached']} not reached,",
@@ -327,7 +346,8 @@ def cmd_bench(args) -> int:
     by_index = {f.index: f for f in frames}
     kept = sorted(by_index)
     save_outputs(args.save_outputs, outputs[kept], [by_index[i].frame_id for i in kept], [by_index[i].status for i in kept], backend.layout,
-                 backend.info, inputs, model, identity, requested, summary['mode'], verdict, verification)
+                 backend.info, inputs, model, identity, requested, summary['mode'], verdict, verification,
+                 frames=[by_index[i] for i in kept], thresholds=thresholds)
     if not verdict['passed']:
       _say(f"the outputs in {args.save_outputs} are from a rejected run and say so: compare will not accept them")
   return 0 if verdict['passed'] else 1
@@ -404,7 +424,9 @@ def cmd_compare(args) -> int:
     run = compare.load_outputs(args.outputs)
     result: dict = {'outputs': run['name'], 'backend': run['backend'], 'model': run['model'], 'model_verification': run['verification'],
                     'inputs': run['inputs'], 'runner': run['runner'], 'mode': run['mode'], 'run_verdict': run['verdict'],
-                    'compared_by': private.runner_identity()}
+                    # what the outputs file can and cannot be evidence of, and the account of its times: checked against the
+                    # times kept in the file by either comparison below, and all null for a file that kept none
+                    'evidence': compare.evidence(run), 'timing': run['timing'], 'compared_by': private.runner_identity()}
     if args.against:
       result['parity'] = compare.parity(run, compare.load_outputs(args.against), args.parity_warmup, args.min_frames)
     if args.pack:
@@ -417,6 +439,12 @@ def cmd_compare(args) -> int:
   else:
     print(private.dumps(result))
   problems = result.get('parity', {}).get('problems', []) + result.get('versus_logged', {}).get('problems', [])
+  for what, claim in (('timing', result['evidence']['timing']), ('logged binding', result['evidence']['logged_binding'])):
+    if not claim['available']:
+      _say(f"note: {what} unavailable: {claim['reason']}")
+  bound = result.get('versus_logged', {}).get('logged_binding')
+  if bound and bound['bound']:
+    _say(f"the log compared with: {bound['pack_logged_sha256'][:16]} (arrays {bound['pack_arrays_sha256'][:16]}), the one the run was made beside")
   for problem in problems:
     _say(f"REJECTED: {problem}")
   return 1 if problems else 0

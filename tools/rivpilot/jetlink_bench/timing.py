@@ -22,9 +22,12 @@ It has no slots, so no deadline, no late frame and no handover, and says nothing
 The handover rules are a comma's, and a comma runs its model at one rate (pins.json `timing.rate_hz`). A run paced at
 any other rate still has slots and a deadline from each, but what a comma would have done is not asked of it.
 """
+import dataclasses
+import json
 import math
 from collections import deque
 from dataclasses import asdict, dataclass
+from typing import Any
 
 import numpy as np
 
@@ -47,6 +50,9 @@ NOT_SENT = 'not_sent'      # the attempt failed before anything was written
 UNKNOWN = 'unknown'        # the attempt failed while writing, or nobody can say where: some, all or none of it went
 SUBMISSIONS = (CONFIRMED, NOT_SENT, UNKNOWN)
 PERCENTILES = (50, 90, 95, 99, 99.9)
+
+
+MAX_RUN_S = 86400.0   # the longest a paced run may be asked to take: a bound on a mistake, not a figure any result is held to
 
 
 @dataclass(frozen=True)
@@ -80,6 +86,10 @@ class Thresholds:
       if rate > 1e6:
         # the loop counts in whole microseconds: slots closer than one would share an instant, and none could be kept
         return f"a rate of {rate} Hz gives a frame period under a microsecond, finer than the loop's clock"
+      if period * max(frames, 1) > MAX_RUN_S:
+        # a pace that is a valid number and a run nobody would wait for: one frame every thirty years is asked for by a slip of the hand
+        return (f"at {rate} Hz the {max(frames, 1)} frames would take {period * max(frames, 1):.6g} s, more than the {MAX_RUN_S:g} s "
+                + 'the longest paced run may take')
     return None
 
   def slot_us(self, index: int) -> int:
@@ -270,6 +280,98 @@ def cadence(frames: list[Frame], thresholds: Thresholds) -> dict | None:
           'is_the_pinned_policy': False,
           'note': "the requested cadence's own slots; `late`, missed_deadlines, over_budget and over_late_threshold are the pinned policy's "
                   + f"({thresholds.late_ms:g} ms late, {thresholds.budget_ms:g} ms budget, a comma's at {thresholds.comma_rate_hz:g} Hz) whatever the rate"}
+
+
+# --- a run's times, kept with its outputs -----------------------------------------------------------------------
+#
+# The statuses alone do not say whether a cadence was kept or a comma would have handed back: both are worked out
+# from when each frame was due, sent and answered. Those times are written beside a run's outputs, relative to the
+# run's start and as the floats they were, so that the account written with them can be worked out again from them.
+
+TIME_COLUMNS = ('slot_s', 'sent_s', 'latency_ms', 'slot_latency_ms', 'waited_ms')
+
+
+def to_arrays(frames: list[Frame]) -> tuple[np.ndarray, np.ndarray]:
+  """Each frame's place in the run, and its times as a row of TIME_COLUMNS with NaN where there is none."""
+  index = np.array([f.index for f in frames], np.int64)
+  times = np.array([[np.nan if getattr(f, column) is None else float(getattr(f, column)) for column in TIME_COLUMNS] for f in frames], np.float64)
+  return index, times.reshape(len(frames), len(TIME_COLUMNS))
+
+
+def from_arrays(index: np.ndarray, frame_id: np.ndarray, status: np.ndarray, times: np.ndarray) -> list[Frame]:
+  frames = []
+  for i, row in enumerate(np.asarray(times, np.float64)):
+    slot_s, sent_s, latency_ms, slot_latency_ms, waited_ms = (None if np.isnan(value) else float(value) for value in np.atleast_1d(row).tolist())
+    frames.append(Frame(int(index[i]), int(frame_id[i]), str(status[i]), 0.0 if slot_s is None else slot_s, sent_s, latency_ms,
+                        slot_latency_ms=slot_latency_ms, waited_ms=waited_ms))
+  return frames
+
+
+def unavailable(reason: str) -> dict:
+  """The timing account of a record that has none: every claim it could have carried is there, and is null."""
+  return {'available': False, 'reason': reason, 'rate_hz': None, 'thresholds': None, 'frames': None, 'counts': None, 'cadence': None,
+          'cadence_kept': None, 'comma_cadence': None, 'handovers': None, 'would_hold_big_model': None}
+
+
+def account(frames: list[Frame], thresholds: Thresholds) -> dict:
+  """What a run's times say of it: how it stood against the cadence asked for, and what a comma would have done.
+  Everything here follows from the frames and the thresholds, and account_problems() holds a record to that."""
+  paced, comma = thresholds.rate_hz > 0, thresholds.comma_cadence
+  kept = cadence(frames, thresholds)
+  events = handovers(frames, thresholds) if comma else None
+  counts = {status: sum(f.status == status for f in frames) for status in STATUSES}
+  return {'available': True, 'rate_hz': float(thresholds.rate_hz), 'thresholds': asdict(thresholds), 'frames': len(frames),
+          'columns': list(TIME_COLUMNS), 'counts': {status: n for status, n in counts.items() if n},
+          'cadence': kept, 'cadence_kept': kept['missed'] == 0 if paced and kept is not None else None, 'comma_cadence': comma,
+          'handovers': events, 'would_hold_big_model': (not events) if comma and frames else None}
+
+
+def account_problems(recorded: Any, frames: list[Frame] | None = None) -> list[str]:
+  """Is this a timing account, and, with the frames it was written with, is it the account those frames give?"""
+  if not isinstance(recorded, dict) or recorded.get('available') is not True:
+    return ['no timing account']
+  fields = {f.name for f in dataclasses.fields(Thresholds)}
+  given = recorded.get('thresholds')
+  if not isinstance(given, dict) or set(given) != fields or any(isinstance(v, bool) or not isinstance(v, int | float) for v in given.values()):
+    return ['the timing account does not give the thresholds it was judged by']
+  try:
+    thresholds = Thresholds(**given)
+    wrong = thresholds.problem(recorded['frames'] if isinstance(recorded.get('frames'), int) else 1)
+  except (TypeError, ValueError, OverflowError) as e:
+    wrong = str(e)
+  if wrong:
+    return [f"the timing account's rate is no pace: {wrong}"]
+  if recorded.get('rate_hz') != thresholds.rate_hz or recorded.get('columns') != list(TIME_COLUMNS):
+    return ['the timing account does not agree with itself on its rate, or does not name the times kept with it']
+  if frames is None:
+    return []
+  if any(f.status not in STATUSES for f in frames):
+    return ['a frame has a status this tool does not give']
+  if [f.index for f in frames] != sorted({f.index for f in frames}) or any(f.index < 0 for f in frames):
+    return ['the frames kept with the timing account are not in the order of the run']
+  problems = []
+  for f in frames:
+    # a time is a finite number that is not negative, and an answered frame has the times it was judged by
+    values = [v for v in (f.slot_s, f.sent_s, f.latency_ms, f.slot_latency_ms, f.waited_ms) if v is not None]
+    if not all(math.isfinite(v) and v >= 0 for v in values):
+      problems.append(f"frame {f.index} has a time that is not a time")
+    elif f.status in ANSWERED and (f.sent_s is None or f.latency_ms is None or (thresholds.rate_hz > 0 and f.slot_latency_ms is None)):
+      problems.append(f"frame {f.index} was answered and has no time for it")
+    elif f.status == SKIPPED and (f.sent_s is not None or f.latency_ms is not None):
+      problems.append(f"frame {f.index} was skipped and has a time of being sent or answered")
+    elif thresholds.rate_hz > 0 and f.status in ANSWERED and (f.status == LATE) != ((f.slot_latency_ms or 0.0) > thresholds.late_ms):
+      problems.append(f"frame {f.index} is {f.status} and was answered {f.slot_latency_ms} ms from its slot")
+    elif thresholds.rate_hz > 0 and round(f.slot_s * 1e6) != thresholds.slot_us(f.index):
+      problems.append(f"frame {f.index} was not due when its slot at {thresholds.rate_hz:g} Hz is")
+    if len(problems) == 3:
+      break
+  if problems:
+    return problems
+  again = json.loads(json.dumps(account(frames, thresholds)))
+  differing = sorted(key for key in again if again[key] != recorded.get(key))
+  if differing:
+    return [f"the timing account is not what its frames give: {', '.join(differing)} differ"]
+  return []
 
 
 def summarize(frames: list[Frame], thresholds: Thresholds, warmup: int = 10) -> dict:

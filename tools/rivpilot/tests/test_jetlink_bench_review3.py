@@ -489,6 +489,7 @@ class TestASettingGivenWhereItWouldNotBeUsedIsRefused(Case):
                                                                                  ('--backend', 'synthetic', '--state-check', '0'))),
     ('synthetic_latency_ms', '5', ('--backend', 'synthetic'), (('--backend', 'link', '--stand-in'),
                                                                ('--backend', 'reference', '--allow-unpinned', '--onnx', '@file'))),
+    ('hold', '0.5', ('--backend', 'synthetic'), (('--backend', 'reference', '--allow-unpinned', '--onnx', '@file'),)),
   )
 
   def attempt(self, *argv: str) -> tuple[Any, list[str]]:
@@ -525,7 +526,7 @@ class TestASettingGivenWhereItWouldNotBeUsedIsRefused(Case):
     args = argparse.Namespace(backend='synthetic', pack=None, state_check=0, **dict.fromkeys(cli.BENCH_SETTINGS))
     cli._settle(args, cli.BENCH_SETTINGS)
     self.assertEqual({name: getattr(args, name) for name in cli.BENCH_SETTINGS},
-                     {'seed': 0, 'threads': 8, 'host': '127.0.0.1', 'port': 5599, 'state_tolerance': 0.0, 'synthetic_latency_ms': 30.0})
+                     {'seed': 0, 'threads': 8, 'host': '127.0.0.1', 'port': 5599, 'state_tolerance': 0.0, 'synthetic_latency_ms': 30.0, 'hold': None})
     args = argparse.Namespace(pack=None, against='other.npz', **dict.fromkeys(cli.COMPARE_SETTINGS))
     cli._settle(args, cli.COMPARE_SETTINGS)
     self.assertEqual({name: getattr(args, name) for name in cli.COMPARE_SETTINGS}, {'warmup': 100, 'parity_warmup': 0, 'min_frames': 10})
@@ -540,9 +541,10 @@ class TestASettingGivenWhereItWouldNotBeUsedIsRefused(Case):
         self.assertEqual(built, [], (setting, argv))
         self.assert_in(f"{option} is for ", str(code), (setting, argv))
         self.assert_in('here it would not be used', str(code), (setting, argv))
-        # and the same value as the default is as much a setting given
-        code, built = self.attempt(*argv, option, str(cli.BENCH_SETTINGS[setting][0]))
-        self.assert_in('here it would not be used', str(code), (setting, argv))
+        # and the same value as the default is as much a setting given (where the default is a value that can be given)
+        if cli.BENCH_SETTINGS[setting][0] is not None:
+          code, built = self.attempt(*argv, option, str(cli.BENCH_SETTINGS[setting][0]))
+          self.assert_in('here it would not be used', str(code), (setting, argv))
 
   def test_each_compare_setting_is_used_or_refused(self):
     loaded: list[str] = []

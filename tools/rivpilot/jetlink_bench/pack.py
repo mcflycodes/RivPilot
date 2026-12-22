@@ -124,6 +124,18 @@ def packed_problems(frame_id, packed, n: int) -> list[str]:
   return problems
 
 
+def logged_sha256(logged: dict[str, Any]) -> str:
+  """The identity of what the car's own model logged for a pack's frames: every logged field by name, type, shape
+  and bytes. It is apart from the pack's identity, which is what a backend is sent: two packs can hold the same
+  frames and inputs and different logs, and a comparison with a log has to say which log it was."""
+  digest = hashlib.sha256()
+  for key in sorted(logged):
+    values = np.ascontiguousarray(np.asarray(logged[key]))
+    digest.update(json.dumps({'field': key, 'dtype': values.dtype.str, 'shape': list(values.shape)}, sort_keys=True).encode())
+    digest.update(values.tobytes())
+  return digest.hexdigest()
+
+
 class PackWriter:
   def __init__(self, directory: str | Path, warped_shape: tuple[int, ...], label: str = ''):
     self.directory = private.make_dir(directory)
@@ -169,6 +181,7 @@ class PackWriter:
     meta = {'format': FORMAT, 'label': self.label, 'frames': n, 'warped_shape': list(self.warped_shape),
             'packed_fields': {k: list(v) for k, v in PACKED_FIELDS.items()}, 'frames_sha256': self.digest.hexdigest(),
             'arrays_sha256': arrays_sha256, 'identity_sha256': identity_sha256(frame_id, packed, self.warped_shape, self.digest.hexdigest()),
+            'logged_sha256': logged_sha256({key: arrays[f'logged_{key}'] for key in self.logged}),
             'logged_fields': sorted(self.logged), 'logged_values_absent': {k: v for k, v in sorted(absent.items()) if v},
             'notes': notes or {}}
     private.write_json(self.directory / META, meta)
@@ -209,6 +222,12 @@ class Pack:
       raise ValueError(f"{self.directory}: the pack does not record its identity; it was made by an earlier revision and must be made again")
     if self.meta['identity_sha256'] != self.identity_sha256:
       raise ValueError(f"{self.directory}: frame ids or packed inputs do not match the identity recorded in pack.json")
+    # what was logged has an identity of its own. A pack made before that was recorded has it worked out here, from
+    # arrays that pack.json's arrays hash still covers, and says that it was not recorded when the pack was built
+    self.logged_sha256 = logged_sha256(self.logged)
+    self.logged_recorded = 'logged_sha256' in self.meta
+    if self.logged_recorded and self.meta['logged_sha256'] != self.logged_sha256:
+      raise ValueError(f"{self.directory}: the logged values do not match the identity recorded for them in pack.json")
     if verify:
       self.verify()
 
@@ -228,8 +247,15 @@ class Pack:
   def identity(self) -> dict:
     return {'kind': 'pack', 'sha256': self.identity_sha256, 'frames': self.n, 'frames_sha256': self.meta['frames_sha256']}
 
+  def logged_identity(self) -> dict:
+    """Which log this pack holds: bound into a run's record when the run is made, and held to the pack again when
+    the run is compared with the log."""
+    return {'sha256': self.logged_sha256, 'arrays_sha256': self.meta['arrays_sha256'], 'fields': sorted(self.logged),
+            'recorded_at_build': self.logged_recorded}
+
   def describe(self) -> dict:
-    return {'source': 'pack', 'label': self.meta.get('label', ''), **self.identity(), 'continuity': self.continuity(),
+    return {'source': 'pack', 'label': self.meta.get('label', ''), **self.identity(), 'logged': self.logged_identity(),
+            'continuity': self.continuity(),
             'logged_values_absent': self.meta.get('logged_values_absent'), 'notes': self.meta.get('notes', {})}
 
   def __len__(self) -> int:

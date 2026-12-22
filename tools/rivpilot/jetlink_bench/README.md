@@ -50,6 +50,25 @@ of this package's files, a run id and start time, the model files' hashes and ho
 the inputs, and the verdict on the run. An outputs file is not written without all of it, nor from a copy of this
 tool that is not a git checkout and so cannot name its revision.
 
+An outputs file also keeps the times of its frames (when each was due, sent and answered, relative to the start
+of the run) and the account those times give: the rate, the thresholds, the cadence kept and, at a comma's rate,
+the handovers. The account is worked out again from the times whenever the file is read, by `compare` as by anything
+else, and a file whose account is not what its times give is not compared. A cadence run is not written without
+them. `compare` carries the account into its own report, with an `evidence` block that says, for a program to read,
+what the file can be evidence of: its format, whether it has a timing account, whether a cadence claim or a
+handover claim can be made from it and what that claim is, and whether it names the log it was made beside.
+
+**Files of the previous format (5)** kept no times and named no log. They are still read for what they do show:
+parity of their outputs. In a comparison's report their timing account is there with every field null and the
+reason, the cadence and handover claims are marked unavailable, and they are not compared with a log (see
+"Replaying recorded drives"). Nothing is written into an old file and none needs to be made again for parity.
+
+Everything a request can be refused for here is refused before a backend is made: the pack is opened and its
+hashes checked, the frame count, `--warmup` and `--state-check` are held to each other, the rate and the length of
+the run are checked, and the result paths are checked, all before a link is dialed. Making a link backend reaches
+a server, and asks it for an engine; a request that was never going to run asks a server for nothing. Only whether
+the pack's frames are the shape the model takes waits for the backend, which alone can say.
+
 The inputs are identified three times over, because a run does not always send what it was asked to:
 
 - **asked for**: one hash over every frame id, packed float and camera byte of the frames requested, for a pack and
@@ -99,7 +118,10 @@ reports no handovers and no verdict on holding the big model, and `--require-hol
   rules" below): `behind`, `lost` and `bad_output`, each with the rule that fired and the model's frame number.
 - **Lost link is not any timeout.** JetLink's client abandons a link when a frame has been out 0.2 s with no answer.
   `--hold` is how long the bench waits; set shorter than 0.2 s, a wait that expires is a timeout and a held frame,
-  counted separately, not a lost link.
+  counted separately, not a lost link. It is for a backend that can be waited on, the link and the synthetic one:
+  the reference computes in this process and answers when it has, so `--hold` with it is refused, not ignored.
+- A paced run has to end. A rate at which the frames asked for would take more than a day (86400 s) is refused:
+  it is a bound on a slip of the hand (`--rate 1e-9`), and no result is held to it.
 
 **Throughput** (`--rate 0`). Each frame is sent as soon as the last is answered. Use it to get the model's output
 for every frame. It tests no deadline: it reports no late frames, no missed deadlines and no handovers, and a fast
@@ -437,6 +459,9 @@ Provenance has to add up, not only be present:
   `hidden_state` and `pad`, which are never read, may), and the slices read by name (`plan`, `action`,
   `lead_prob`) share their values with no other slice: an action laid inside the hidden range would be read as a
   request of zero, and one laid inside the plan would be the plan's numbers read twice;
+- a slice that is read has a width a known layout gives it: a plan is 495 values, or 990 with its deviations, an
+  action 2, or 4 with its. The values are read from the front of the slice; a slice of any other width does not
+  say which of its values those are, and is refused;
 - what is read out of a named slice is inside it: a plan slice holds at least a plan, an action slice at least the
   two values of an action, and neither runs past the output. This is part of what any record says of its layout,
   so two runs that agree on a slice too narrow are not compared, and such outputs are not written;
@@ -459,13 +484,23 @@ on the other is reported for each slice. This is still a coarse gate, pooled ove
 every column: it can show two backends disagree, and a pass means it found no disagreement of that size, which the
 result says in its `claim`. It is not a statement that a Mac computes what the CPU does.
 
+A pack has two identities. One is of what a backend is sent: the frame ids, the packed inputs and the camera
+frames. The other is of what the car logged for those frames (`logged_sha256` in `pack.json`: every logged field
+by name, type, shape and bytes). Two packs can share the first and differ in the second, so a run made from a pack
+records both when it is made, and `bench` prints them. A comparison with a log is made only with the pack whose
+log the run recorded, and reports the hashes on both sides (`logged_binding`); against any other log no figure is
+given. A run whose record names no log, as every outputs file of format 5 is, is bound to none and is not compared
+with one: the comparison would rest on the pack still holding what it held then. A pack made before the log had
+its own identity is still opened; its log is identified from arrays the pack's own hash covers, and the report
+says the identity was not recorded when the pack was built.
+
 Comparison with the log is refused unless the run answers exactly that pack, all of it; synthetic frames are never
 compared with a log. The pack is read and its files hashed, and the identity the run gives for the frames it was
 asked for is made again from the pack's own frames: the pack's name in the run's record is not enough. A run of
 the first frames of a pack is known for what it is, and is still not compared, since the comparison needs every
 frame. A pack's packed inputs must be finite float32, twelve a frame, or the pack cannot be opened. The result says whether the inputs were recorded or
-synthetic and how each side knew its model files. Outputs files and packs written by an earlier revision of this
-tool lack some of this and are refused: make them again, or read them with the revision that wrote them.
+synthetic and how each side knew its model files. Outputs files older than format 5, and packs that do not record
+their identity, lack some of this and are refused: make them again, or read them with the revision that wrote them.
 
 Each logged metric reports how many values it compared and how many were absent from the log (a lead the car's
 model did not report, for one). Absent values are left out, but nothing compared is not agreement: if a required
