@@ -87,8 +87,11 @@ class LaneCenteringSettingsLayout(Widget):
       max_value=100,
       value_change_step=10,
       description=lambda: tr("How much freedom the driving model keeps to sit well off the middle of the lane when it is sure of " +
-                             "itself, which usually means it is avoiding something. At 100% it always gets its way. At 0% the car " +
-                             "is centered regardless. This only applies to large departures; small ones are always corrected."),
+                             "itself, which usually means it is avoiding something. At 100% it gets its way on a straight road. " +
+                             "At 0% the car is centered regardless. This only applies to large departures; small ones are always " +
+                             "corrected. It has no effect in a curve: there the model is given no say whatever this is set to, " +
+                             "because sitting well off the middle in a bend is usually cutting the corner, and the push back " +
+                             "toward the middle is kept gentle instead."),
       use_float_scaling=True,
       label_callback=e2e_authority_label,
     )

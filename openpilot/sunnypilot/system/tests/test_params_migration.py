@@ -117,6 +117,26 @@ class TestRivPilotMigration(OpenpilotTestCase):
     assert state == {f.name: f.read_bytes() for f in self.active.iterdir()}
     assert self.backup.read_bytes() == saved
 
+  def test_lane_centering_choice_is_kept(self):
+    # The default is on. An earlier build's "off" is the owner's choice: it is archived, survives the migration
+    # and the cleanup of unknown keys, and survives a second boot. So do the tuning values next to it.
+    assert self.params.get_default_value("LaneCenteringEnabled") is True
+    self.seed(LaneCenteringEnabled=0, LaneCenteringGain=0.4, LaneCenteringSingleLine=1, SpeedLimitMode=1)
+    for _ in range(2):
+      self.boot()
+      assert (self.active / "LaneCenteringEnabled").read_bytes() == b"0"
+      assert self.params.get("LaneCenteringEnabled") is False
+      assert not self.params.get_bool("LaneCenteringEnabled")
+      assert self.params.get("LaneCenteringGain") == 0.4
+      assert self.params.get_bool("LaneCenteringSingleLine")
+    assert json.loads(self.backup.read_bytes())["LaneCenteringEnabled"] == b"0".hex()
+
+  def test_lane_centering_without_a_choice_is_the_default(self):
+    self.seed(SpeedLimitMode=1)
+    self.boot()
+    assert self.params.get("LaneCenteringEnabled") is None
+    assert self.params.get("LaneCenteringEnabled", return_default=True) is True
+
   def test_defaults(self):
     self.boot()
     assert self.params.get("SpeedLimitMode") == 1

@@ -72,3 +72,31 @@ class TestLaneCenteringSettings(OpenpilotTestCase):
              patch.object(ui_state, "CP", cp(brand) if brand else None), patch.object(ui_state, "started", not offroad):
           assert toggle.is_visible == shown
           assert toggle.enabled == offroad
+
+  def test_model_authority_setting_says_it_has_no_effect_in_a_curve(self):
+    # In a curve the model gets no say whatever this is set to. The setting's own text has to say so, on the
+    # device and in the Sunnylink schema.
+    import json
+    from pathlib import Path
+    from openpilot.selfdrive.ui.sunnypilot.layouts.settings.steering_sub_layouts import lane_centering_settings as sub
+    from openpilot.sunnypilot.sunnylink import parked_only
+
+    layout = sub.LaneCenteringSettingsLayout(lambda: None)
+    assert param_key(layout._e2e_authority) == "LaneCenteringE2EAuthority"
+    device = layout._e2e_authority.description
+    assert "no effect in a curve" in device and "straight road" in device
+
+    def items(node):
+      if isinstance(node, dict):
+        if node.get("key") == "LaneCenteringE2EAuthority" and "description" in node:
+          yield node
+        for value in node.values():
+          yield from items(value)
+      elif isinstance(node, list):
+        for value in node:
+          yield from items(value)
+
+    schema = json.loads((Path(parked_only.__file__).parent / "settings_ui.json").read_text())
+    found = list(items(schema))
+    assert len(found) == 1
+    assert "no effect in a curve" in found[0]["description"] and "straight road" in found[0]["description"]

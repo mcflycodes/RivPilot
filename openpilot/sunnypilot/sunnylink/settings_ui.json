@@ -357,7 +357,7 @@
                   "key": "LaneCenteringE2EAuthority",
                   "widget": "option",
                   "title": "Let the Model Sit Off Center",
-                  "description": "How much freedom the driving model keeps to sit well off the middle of the lane when it is sure of itself, which usually means it is avoiding something. 1.0 always lets it have its way, 0 centers the car regardless. This only applies to large departures; small ones are always corrected.",
+                  "description": "How much freedom the driving model keeps to sit well off the middle of the lane when it is sure of itself, which usually means it is avoiding something. 1.0 lets it have its way on a straight road, 0 centers the car regardless. This only applies to large departures; small ones are always corrected. It has no effect in a curve: there the model is given no say whatever this is set to, because sitting well off the middle in a bend is usually cutting the corner, and the push back toward the middle is kept gentle instead.",
                   "min": 0.0,
                   "max": 1.0,
                   "step": 0.1,

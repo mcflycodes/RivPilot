@@ -404,14 +404,17 @@ class TestLaneCentering(unittest.TestCase):
     controller, _ = _converge(model)
     for _ in range(300):
       _update(controller, model, steering=True)
-    hold = round(STEER_HOLD_OFF / 0.01)
-    for _ in range(hold - 1):
+    for _ in range(HOLD - 1):
       assert abs(_update(controller, model)) < 1e-6
-    # a flicker of the steering-pressed signal partway through restarts the wait
+      assert not controller.active
+    # a flicker of the steering-pressed signal partway through restarts the wait, and the wait is every frame of
+    # STEER_HOLD_OFF with the wheel released
     _update(controller, model, steering=True)
-    for _ in range(hold - 1):
+    for _ in range(HOLD):
       assert abs(_update(controller, model)) < 1e-6
+      assert not controller.active
     assert abs(_update(controller, model)) > 0.0
+    assert controller.active
 
   def test_disabling_mid_drive_fades_rather_than_snaps(self):
     model = _model(left=-1.5, right=2.1)
@@ -705,7 +708,7 @@ class TestLaneCentering(unittest.TestCase):
     for _ in range(50):
       _frame(controller, OFF_CENTER, inhibit, steering=True)
     prev = abs(controller.correction)
-    for _ in range(HOLD - 1):
+    for _ in range(HOLD):
       out = _update(controller, _model(**OFF_CENTER))
       assert not controller.active
       assert abs(out) <= prev, "only ever releases during the wait"
@@ -720,7 +723,7 @@ class TestLaneCentering(unittest.TestCase):
     for _ in range(50):
       _frame(controller, OFF_CENTER, inhibit)
     _frame(controller, OFF_CENTER, inhibit, steering=True)
-    for _ in range(HOLD - 1):
+    for _ in range(HOLD):
       _update(controller, _model(**OFF_CENTER))
       assert not controller.active
     _update(controller, _model(**OFF_CENTER))
@@ -735,7 +738,7 @@ class TestLaneCentering(unittest.TestCase):
     _update(controller, _model(**OFF_CENTER), steering=True)
     for _ in range(elapsed):
       _frame(controller, OFF_CENTER, inhibit)
-    for _ in range(HOLD - 1 - elapsed):
+    for _ in range(HOLD - elapsed):
       _update(controller, _model(**OFF_CENTER))
       assert not controller.active
     _update(controller, _model(**OFF_CENTER))
@@ -745,7 +748,7 @@ class TestLaneCentering(unittest.TestCase):
   def test_wait_is_over_when_the_other_reason_outlasts_it(self, _name, inhibit):
     controller, _ = _converge(_model(**OFF_CENTER))
     _update(controller, _model(**OFF_CENTER), steering=True)
-    for _ in range(HOLD + 5):
+    for _ in range(HOLD):
       _frame(controller, OFF_CENTER, inhibit)
     assert controller.steer_hold_frames == 0
     _update(controller, _model(**OFF_CENTER))
@@ -754,7 +757,7 @@ class TestLaneCentering(unittest.TestCase):
   def test_reset_clears_the_wait(self):
     controller = _controller()
     _update(controller, _model(**OFF_CENTER), steering=True)
-    assert controller.steer_hold_frames == HOLD - 1
+    assert controller.steer_hold_frames == HOLD
     controller.reset()
     assert controller.steer_hold_frames == 0 and controller.correction == 0.0
 
@@ -818,7 +821,7 @@ class TestLaneCentering(unittest.TestCase):
     controller, built = _converge(_model(**BIG))
     assert abs(built) > _cap()
     _update(controller, _model(**BIG), steering=True)
-    for _ in range(HOLD - 1):
+    for _ in range(HOLD):
       out = _update(controller, _model(**BIG))
       assert not controller.active and abs(out) <= _cap()
 
@@ -874,21 +877,157 @@ class TestLaneCentering(unittest.TestCase):
     assert out == approx(_away(side) * _cap(), rel=1e-9)
 
   @SIDES
-  def test_single_line_side_switch_stays_inside_the_cap(self, side):
-    # The trusted line changes sides, so the push has to reverse. It crosses over smoothly: inside the cap on
-    # every frame, no faster than the smoothing allows, always toward the new push, and settles there.
+  def test_single_line_side_switch_never_pushes_toward_the_trusted_line(self, side):
+    # The trusted line changes sides, so the push has to reverse. What was built against the old line points at
+    # the new one, so none of it is carried: the correction is away from the trusted line or nothing on every
+    # frame, starts again from nothing, and builds at the usual pace to the same push the other way.
     other = 3 - side
     controller, settled = _single(model=_one_line(side, near=0.5, far=3.5), frames=SETTLED)
     assert settled == approx(_away(side) * _cap(), rel=1e-9)
-    largest_step = 2.0 * _cap() * (1.0 - math.exp(-DT_CTRL / SMOOTH_TAU))
-    prev = settled
-    for _ in range(SETTLED):
+    alpha = 1.0 - math.exp(-DT_CTRL / SMOOTH_TAU)
+    prev = 0.0
+    for i in range(SETTLED):
       out = _update(controller, _one_line(other, near=0.5, far=3.5))
       assert controller.active and controller.line_side == -_away(other)
-      assert math.isfinite(out) and abs(out) <= _cap()
-      assert -1e-15 <= (out - prev) * _away(other) <= largest_step + 1e-15
+      assert out * _away(other) >= 0.0, "never toward the line it trusts"
+      assert abs(out) <= _cap()
+      if i == 0:
+        assert out == approx(_away(other) * _cap() * alpha, rel=1e-9), "built from nothing, not from the old push"
+      assert 0.0 <= (out - prev) * _away(other) <= _cap() * alpha + 1e-15
       prev = out
     assert out == approx(_away(other) * _cap(), rel=1e-9)
+
+  @parameterized.expand(itertools.product([1, 2], [1, 2, 3, 7, 10, 28, 30, 100]))
+  def test_single_line_repeated_side_switches_never_push_toward_the_trusted_line(self, first, period):
+    # The trusted line flickering from side to side, at every pace from each frame to once a second
+    controller = LaneCenteringController(FakeParams(single_line=True))
+    controller.get_params()
+    pushed = 0
+    for i in range(3000):
+      side = first if (i // period) % 2 == 0 else 3 - first
+      out = _update(controller, _one_line(side, near=0.5, far=3.5))
+      assert controller.single_line and controller.line_side == -_away(side)
+      assert out * _away(side) >= 0.0
+      assert abs(out) <= _cap()
+      pushed += out != 0.0
+    assert pushed > 0, "it still pushes away from the line between switches"
+
+  @SIDES
+  def test_two_line_correction_toward_a_line_is_dropped_when_that_line_is_the_only_one(self, side):
+    # Two-line centering pushing toward one line when the other stops being trusted: One-Line Mode takes over
+    # with the line being pushed toward as its trusted line. None of that push is carried.
+    controller = LaneCenteringController(FakeParams(single_line=True))
+    controller.get_params()
+    for _ in range(SETTLED):
+      built = _update(controller, _model(model_y=_away(side) * 0.6, path_std=0.9))
+    assert built * _away(side) < -_cap() and not controller.single_line, "pushing toward the line on that side"
+    alpha = 1.0 - math.exp(-DT_CTRL / SMOOTH_TAU)
+    for i in range(300):
+      out = _update(controller, _one_line(side, near=0.5, far=3.5))
+      assert controller.single_line
+      assert out * _away(side) >= 0.0 and abs(out) <= _cap()
+      if i == 0:
+        assert out == approx(_away(side) * _cap() * alpha, rel=1e-9)
+    # and with the car already far enough from that line there is nothing to push with: it drops to nothing
+    controller = LaneCenteringController(FakeParams(single_line=True))
+    controller.get_params()
+    for _ in range(SETTLED):
+      _update(controller, _model(model_y=_away(side) * 0.6, path_std=0.9))
+    for _ in range(50):
+      assert _update(controller, _one_line(side, near=1.6)) == 0.0
+      assert controller.holding
+
+  @SIDES
+  def test_two_line_correction_away_from_a_line_is_kept_when_that_line_is_the_only_one(self, side):
+    # The other way round nothing is wrong with what is carried, so it is only brought inside the cap
+    controller = LaneCenteringController(FakeParams(single_line=True))
+    controller.get_params()
+    for _ in range(SETTLED):
+      built = _update(controller, _model(model_y=-_away(side) * 0.6, path_std=0.9))
+    assert built * _away(side) > _cap()
+    assert _update(controller, _one_line(side, near=0.5, far=3.5)) == approx(_away(side) * _cap(), rel=1e-9)
+
+  @parameterized.expand(itertools.product([1, 2], ["turn_signal", "lane_change", "driver_steering", "low_speed", "line_peeling_away",
+                                                  "lane_too_narrow", "far_side_unknown"]))
+  def test_single_line_fade_never_points_toward_the_trusted_line(self, side, reason):
+    # The trusted line changes sides while One-Line Mode is standing aside for another reason, or cannot work
+    # out a push of its own. What it was adding is not faded out toward the new line: it is dropped.
+    other = 3 - side
+    controller, settled = _single(model=_one_line(side, near=0.5, far=3.5), frames=SETTLED)
+    assert settled == approx(_away(side) * _cap(), rel=1e-9)
+    kwargs, model = {}, _one_line(other, near=0.5, far=3.5)
+    if reason == "turn_signal":
+      kwargs = {"blinker": True}
+    elif reason == "lane_change":
+      model = _one_line(other, near=0.5, far=3.5, lane_change=1)
+    elif reason == "driver_steering":
+      kwargs = {"steering": True}
+    elif reason == "low_speed":
+      kwargs = {"speed": 3.0}
+    elif reason == "line_peeling_away":
+      model = _one_line(other, near=0.5, far=3.5, near_at_4m=1.2)
+    elif reason == "lane_too_narrow":
+      model = _one_line(other, near=0.5, far=1.4)
+    else:
+      model.laneLines[3 - other].y = np.full_like(XS, np.nan)
+    for _ in range(50):
+      assert _update(controller, model, **kwargs) == 0.0
+      assert not controller.active
+    # on the same side the same reasons fade it out as usual
+    controller, settled = _single(model=_one_line(side, near=0.5, far=3.5), frames=SETTLED)
+    same = _one_line(side, near=0.5, far=3.5, lane_change=1 if reason == "lane_change" else 0)
+    if reason in ("turn_signal", "lane_change", "driver_steering", "low_speed"):
+      out = _update(controller, same, **kwargs)
+      assert out == approx(settled * math.exp(-DT_CTRL / RELEASE_TAU), rel=1e-9)
+
+  @SIDES
+  def test_losing_one_line_with_one_line_mode_off_fades_as_before(self, side):
+    # One-Line Mode is off by default. Without it there is no trusted line to keep clear of, only two-line
+    # centering with nothing to go on, and it fades what it was adding whichever way that points.
+    lost = {"laneLineProbs": [0.0, 0.9, 0.3, 0.0] if side == 1 else [0.0, 0.3, 0.9, 0.0]}
+    for toward in (1.0, -1.0):
+      controller, settled = _converge(_model(model_y=toward * _away(side) * 0.2), frames=SETTLED)
+      assert settled * toward * _away(side) < 0.0 and abs(settled) < _cap()
+      expected = settled
+      for _ in range(50):
+        model = _model(model_y=toward * _away(side) * 0.2)
+        model.laneLineProbs = lost["laneLineProbs"]
+        expected *= math.exp(-DT_CTRL / RELEASE_TAU)
+        assert _update(controller, model) == approx(expected, rel=1e-9)
+        assert not controller.active
+
+  def test_hold_off_is_every_released_frame_of_a_second(self):
+    # 100 Hz and a one second hold-off: after the last pressed frame, exactly 100 frames with the wheel released
+    # stay inhibited, and centering acts again on the 101st. However long or short the press was.
+    assert DT_CTRL == 0.01 and STEER_HOLD_OFF == 1.0 and HOLD == 100
+    for pressed in (1, 2, 50, 300):
+      controller, _ = _converge(_model(**OFF_CENTER))
+      for _ in range(pressed):
+        _update(controller, _model(**OFF_CENTER), steering=True)
+        assert not controller.active and controller.steer_hold_frames == HOLD, "a pressed frame spends none of it"
+      released = 0
+      while True:
+        _update(controller, _model(**OFF_CENTER))
+        if controller.active:
+          break
+        released += 1
+      assert released == 100
+
+  @parameterized.expand(INHIBITS)
+  def test_hold_off_is_every_released_frame_of_a_second_under_another_reason(self, _name, inhibit):
+    # The same count when the release happens under another reason to stand aside: that reason's frames are
+    # released frames too, so together with the clear ones after it they make exactly 100
+    for overlap in (0, 1, 37, 99, 100):
+      controller, _ = _converge(_model(**OFF_CENTER))
+      _frame(controller, OFF_CENTER, inhibit, steering=True)
+      for _ in range(overlap):
+        _frame(controller, OFF_CENTER, inhibit)
+        assert not controller.active
+      for _ in range(HOLD - overlap):
+        _update(controller, _model(**OFF_CENTER))
+        assert not controller.active
+      _update(controller, _model(**OFF_CENTER))
+      assert controller.active
 
   @parameterized.expand(itertools.product(FLOAT_SETTINGS, NON_FINITE))
   def test_non_finite_setting_reads_as_its_default(self, key, value):
@@ -966,5 +1105,46 @@ class TestLaneCentering(unittest.TestCase):
       for _ in range(20):
         out = _update(controller, model)
         assert math.isfinite(out)
-        if field != "path_std":  # an unusable path std only costs the model its say; the lines are still good
+        if field != "path_std" or not controller.single_line:  # One-Line Mode does not read the path's uncertainty
           assert out == 0.0 and not controller.active
+
+  @parameterized.expand(itertools.product(["nan", "inf", "-inf", "negative", "one_nan", "missing", "wrong_length", "empty"],
+                                          [0.0, 1 / 300], [0.0, 0.5, 1.0]))
+  def test_unusable_path_uncertainty_is_not_acted_on(self, kind, curvature, authority):
+    # The path's uncertainty decides how much say the model keeps. One that cannot be read must not be taken for
+    # "the model is unsure", which gives centering all of it: the frame is not acted on at all, on a straight and
+    # in a curve, whatever the authority setting.
+    def model(std=0.1):
+      return _bent(_model(model_y=0.4, path_std=std), curvature)
+
+    def broken():
+      m = model()
+      if kind in ("nan", "inf", "-inf"):
+        m.position.yStd[:] = float(kind)
+      elif kind == "negative":
+        m.position.yStd[:] = -0.1
+      elif kind == "one_nan":
+        m.position.yStd[20] = np.nan
+      elif kind == "missing":
+        del m.position.yStd
+      elif kind == "wrong_length":
+        m.position.yStd = m.position.yStd[:-1]
+      else:
+        m.position.yStd = np.array([])
+      return m
+
+    fresh = _controller(authority=authority)
+    for _ in range(50):
+      assert _update(fresh, broken()) == 0.0
+      assert not fresh.active
+    # and a correction already being applied is released, never increased
+    controller, settled = _converge(model(), authority=authority, frames=SETTLED)
+    unsure = _converge(model(std=0.9), authority=authority, frames=SETTLED)[1]
+    assert abs(unsure) >= abs(settled)
+    prev = abs(settled)
+    for _ in range(300):
+      out = abs(_update(controller, broken()))
+      assert not controller.active
+      assert out <= prev
+      prev = out
+    assert prev < 1e-6 or settled == 0.0
