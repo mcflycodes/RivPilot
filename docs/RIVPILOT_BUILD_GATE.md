@@ -515,6 +515,16 @@ radar showed the vehicle ahead counts by its own valid messages, one between two
 builds have read one recording only when they also have its plan, its controller request, the car's CAN
 validity and the soundness of each recorded frame alike.
 
+What a step holds of the car is likewise the last sample the car vouches for, so a message that is not valid
+cannot split an outage or a stretch by saying the truck stood. A build's speed is followed step by step and
+is never below zero: speed that braking would have taken off beyond a standstill is gone, wherever the build
+comes to stand, so a build that stops earlier stands further back and a creep that follows is counted in full
+from there. The last step stands for what is left of the window after it: a braking let go there is not held
+through it, and a radar message there counts. A valid radar message that shows the vehicle near is not taken
+back by a later one that shows none or is not valid; the messages read are the ones two builds are held to
+have read alike. A request held from before the window has to end by a sound frame like any other. The
+strongest deceleration measured under the system is taken from every sample the car vouches for.
+
 Times are whole nanoseconds, as a recording has them, and are counted as such by the worker that cuts the
 window out of the recording and by the comparison alike: a sample exactly at the edge of a window, or at the
 step between the approach and what follows it, is on the side its nanosecond is on, however the time was

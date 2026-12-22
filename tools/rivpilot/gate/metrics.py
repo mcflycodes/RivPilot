@@ -119,19 +119,49 @@ def lead_seen(sig: Signals, grid: np.ndarray, prefix: str) -> np.ndarray:
   return truthy(sig.on(grid, prefix, "radarState", "lead0.status")) & truthy(sig.on(grid, prefix, "radarState", "msgValid"))
 
 
-def nearest(sig: Signals, grid: np.ndarray, prefix: str) -> np.ndarray:
-  """The shortest range to the vehicle ahead that the radar gave in a valid message since the step before, at
-  every step; NaN where it gave none."""
+def car_vouched(sig: Signals) -> np.ndarray:
+  """Which of the car's recorded samples the car vouches for: the message valid, and its CAN valid."""
+  t, _ = sig.raw("log", "carState", "t")
+  sound = np.ones(len(t), dtype=bool)
+  for column in ("msgValid", "canValid"):
+    _, flag = sig.raw("log", "carState", column)
+    if len(flag) == len(t):
+      sound &= truthy(flag)
+  return sound
+
+
+def car_held(sig: Signals, grid: np.ndarray, column: str) -> np.ndarray:
+  """A column of the car's recorded state at every step: the last sample the car vouches for, held. NaN before
+  the first of them or where the column is missing."""
+  t, values = sig.raw("log", "carState", column)
+  out = np.full(len(grid), NAN)
+  if len(t) == 0 or len(values) != len(t):
+    return out
+  sound = car_vouched(sig)
+  t, values = t[sound], values[sound]
+  index = np.searchsorted(t, grid, side="right") - 1
+  out[index >= 0] = values[index[index >= 0]]
+  return out
+
+
+def nearest(sig: Signals, grid: np.ndarray, prefix: str, t0: float, t1: float) -> tuple[np.ndarray, np.ndarray]:
+  """(the shortest range to the vehicle ahead that the radar gave in a valid message since the step before, the
+  closing speed that message gave), at every step; NaN where it gave none. The messages are those in force in
+  the window [t0, t1], the same that two builds are held to have read alike (same_recording): the last before
+  the window counts for its first step, one after the last step for that step, which is all that is left."""
   t, room = sig.raw(prefix, "radarState", "lead0.dRel")
   _, status = sig.raw(prefix, "radarState", "lead0.status")
   _, valid = sig.raw(prefix, "radarState", "msgValid")
-  out = np.full(len(grid), NAN)
-  if len(t) == 0 or len(grid) == 0 or not len(t) == len(room) == len(status) == len(valid):
-    return out
+  _, closing = sig.raw(prefix, "radarState", "lead0.vRel")
+  out, speed = np.full(len(grid), NAN), np.full(len(grid), NAN)
+  if len(t) == 0 or len(grid) == 0 or not len(t) == len(room) == len(status) == len(valid) == len(closing):
+    return out, speed
   steps, sent = ns(grid), ns(t)
-  hit = truthy(status) & truthy(valid) & np.isfinite(room) & (sent > steps[0] - STEP_NS) & (sent <= steps[-1])
-  np.fmin.at(out, np.searchsorted(steps, sent[hit], side="left"), room[hit])
-  return out
+  hit = np.flatnonzero(truthy(status) & truthy(valid) & np.isfinite(room) & in_force(t, t0, t1))
+  for i in hit[np.argsort(-room[hit], kind="stable")]:  # (the nearest last, so it is the one that stays)
+    step = min(int(np.searchsorted(steps, sent[i], side="left")), len(grid) - 1)
+    out[step], speed[step] = room[i], -closing[i]
+  return out, speed
 
 
 def native_runs(t: np.ndarray, mask: np.ndarray) -> list[tuple[int, int | None]]:
@@ -257,7 +287,9 @@ def brakings(sig: Signals, prefix: str, grid: np.ndarray, end: int, until: int) 
     else:
       out.append((a, b, held))
   # (a braking still held at the moment the part ends is held at its last step, which is the one that knows of it)
-  to_step = lambda at: int(min(np.searchsorted(steps, at, side="left"), end + 1))  # noqa: E731
+  # (and one let go at any moment up to there is not: the last step stands for what is left of the part, the
+  # moment after it that the window ends at included, and it is a step the build is not braking through)
+  to_step = lambda at: int(min(np.searchsorted(steps, at, side="left"), end))  # noqa: E731
   return [(to_step(a), end + 1 if held else to_step(b)) for a, b, held in out]
 
 
@@ -268,11 +300,14 @@ class Scene:
     t0, t1 = window_of(scenario)
     self.scenario = scenario
     self.grid = grid = make_grid(t0, t1)
-    self.v = np.nan_to_num(sig.on(grid, "log", "carState", "vEgo"))
-    self.a = np.nan_to_num(sig.on(grid, "log", "carState", "aEgo"))
-    self.wheel = np.nan_to_num(sig.on(grid, "log", "carState", "steeringAngleDeg"))
-    self.brake = truthy(sig.on(grid, "log", "carState", "brakePressed"))
-    self.pressed = truthy(sig.on(grid, "log", "carState", "steeringPressed"))
+    # What a step holds of the car is the last of its samples the car vouches for: one that is not valid is no
+    # measurement of its speed, its wheel or its pedals, at a step as little as at an event (see below).
+    held = lambda column: car_held(sig, grid, column)  # noqa: E731
+    self.v = np.nan_to_num(held("vEgo"))
+    self.a = np.nan_to_num(held("aEgo"))
+    self.wheel = np.nan_to_num(held("steeringAngleDeg"))
+    self.brake = truthy(held("brakePressed"))
+    self.pressed = truthy(held("steeringPressed"))
     self.moving = self.v > 0.1
     # what the recording build had on the wire, and the engagement it ran with
     self.logged_request, self.logged_on = delivered(sig, grid, "log")
@@ -442,8 +477,6 @@ class Scene:
 
     gap = scenario.get("stop_gap_m")
     if gap is None and self.rest is not None:
-      room = sig.on(grid, "log", "radarState", "lead0.dRel")
-      said = truthy(sig.on(grid, "log", "radarState", "lead0.status")) & np.isfinite(room)
       # The radar's message in force at the moment the car came to rest (rest_ns), not the one a step holds: a
       # later message that reaches the step first says where the vehicle was after the truck had stopped, and
       # where the one in force at the stop is not valid it is that one the gap is not known from.
@@ -463,7 +496,7 @@ class Scene:
       radar_ns = ns(t_radar) if whole else np.zeros(0, dtype=np.int64)
       around = (np.abs(radar_ns - int(self.rest_ns or 0)) <= ns_of(LEAD_LOST_S)) & in_force(t_radar, t0, t1) if whole else np.zeros(0, dtype=bool)
       near_seen = bool(whole and np.any(around & truthy(status_radar) & truthy(valid_radar) & np.isfinite(range_radar)))
-      if gap is None and (shown or said[self.rest]):
+      if gap is None and shown:
         # (and a vehicle it shows at that step in a message that is not valid is not a gap that was measured)
         self.problems.append("the recording's radar message at the step the truck came to rest is not valid: the gap it stopped at is not "
                              + "known (stop_gap_m names it)")
@@ -667,8 +700,9 @@ def validity(sig: Signals, scenario: Mapping, hidden: Mapping[str, float] | None
       # And the frame a request ends by is one the car would have taken, in a message that is valid: one that
       # is not says nothing of when the request ended, and how long it held is then not known.
       if len(enable) == len(t) == len(formed) == len(sent_valid):
-        held = np.flatnonzero(in_force(t, t0, t1))
-        ends = [held[b] for _, b in runs(enable[held] == 1.0) if b < len(held)]
+        # (every frame of the window that follows a frame in force, the one before the window's first included:
+        # a request held from before the window ends by the window's first frame like any other)
+        ends = [i for i in np.flatnonzero((t >= t0) & (t <= t1)) if i > 0 and enable[i - 1] == 1.0 and enable[i] != 1.0]
         if any(not (formed[i] > 0.5 and sent_valid[i] > 0.5) for i in ends):
           out.append(f"{prefix}/wire/{name} has a request that ends by a frame that is not valid or has a wrong length or checksum")
       _, cmd = sig.raw(prefix, f"wire/{name}", "cmd")
@@ -1096,20 +1130,30 @@ def departure(scene: Scene, request: np.ndarray) -> tuple[np.ndarray, np.ndarray
   # a replay reproduces its own recording to within REQUEST_FLOOR; less than that is not a difference
   extra_accel = np.sign(extra_accel) * np.maximum(np.abs(extra_accel) - REQUEST_FLOOR, 0.0)
   # A truck does not drive backwards by braking. A request below the recorded one takes speed off only down to
-  # a standstill: what it asks for beyond that moves nothing, and it is not carried as travel backwards that a
-  # request above the recorded one would then have to make up before the truck is taken to creep forward.
+  # a standstill, and what it took off beyond that is gone: it is not carried on as speed or travel backwards
+  # that a later request above the recorded one would have to make up before the truck creeps forward. That
+  # holds wherever the truck comes to stand, also when the braking that stopped it early came before the
+  # recorded truck's own stop. So the speed is followed step by step and never falls below zero: where it
+  # would, as much of the braking still carried is struck off as the standstill took.
   n = int(round(HORIZON_S * GRID_HZ))
-  applied = np.zeros(len(extra_accel))
-  total = np.concatenate(([0.0], np.zeros(len(extra_accel))))
-  for k in range(len(extra_accel)):
-    before = total[k] - total[max(k - n + 1, 0)]  # what the horizon still carries of the steps before this one
-    step = extra_accel[k] * DT
-    if step < 0.0:
-      step = min(max(step, -(scene.v[k] + before)), 0.0)
-    applied[k] = step
-    total[k + 1] = total[k] + step
-  index = np.arange(len(extra_accel))
-  extra_speed = np.maximum(total[index + 1] - total[np.maximum(index + 1 - n, 0)], -scene.v)
+  applied = extra_accel * DT
+  extra_speed = np.zeros(len(applied))
+  recorded = np.maximum(scene.v, 0.0)
+  carried_speed = 0.0
+  for k in range(len(applied)):
+    if k - n >= 0:
+      carried_speed -= applied[k - n]  # past the horizon
+    carried_speed += applied[k]
+    below = -(recorded[k] + carried_speed)
+    j = k
+    while below > 0.0 and j > k - n and j >= 0:
+      if applied[j] < 0.0:
+        struck = min(-applied[j], below)
+        applied[j] += struck
+        carried_speed += struck
+        below -= struck
+      j -= 1
+    extra_speed[k] = max(carried_speed, -recorded[k])
   return extra_speed, carried(extra_speed, HORIZON_S)
 
 
@@ -1174,9 +1218,13 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float) -> dict[str, floa
     use = lead & np.isfinite(lead_room) & np.isfinite(lead_closing)
     # (the nearest the radar showed the vehicle in each step, by its own valid messages: one between two steps
     # is as near as it says)
-    room = np.fmin(np.where(use, lead_room, np.nan), np.where(use, nearest(sig, grid, "log"), np.nan))
+    # (... whatever the step itself goes on to hold: a later message that shows no vehicle, or is not valid,
+    # does not take back how near an earlier valid one showed it. It counts with its own closing speed.)
+    dip, dip_closing = nearest(sig, grid, "log", w0, w1)
+    nearer = np.isfinite(dip) & ~(np.where(use, lead_room, np.inf) <= dip)
+    room = np.where(nearer, dip, np.where(use, lead_room, np.nan))
     margin = np.full(len(grid), min_gap_m)
-    closing = np.where(use, lead_closing, np.nan)
+    closing = np.where(nearer, dip_closing, np.where(use, lead_closing, np.nan))
     to_vehicle = True
   # No stop and no vehicle ahead in the window: there is nothing to brake for. And where the recording build
   # never had a request in force, the approach was not the system's and says nothing about a build.
@@ -1436,6 +1484,16 @@ def recorded_metrics(sig: Signals, scenario: Mapping) -> dict[str, float]:
   out["wheel_rate_peak"] = float(np.abs(rate).max()) if known else NAN
   out["wheel_reversals"] = float(reversals(rate, RATE_DEADBAND)) if known else NAN
   out["driver_braked"] = float(scene.takeover is not None)
+  # (the strongest the car measured under the system, by every sample it vouches for and not only those a
+  # step holds: a peak between two steps is as much one)
+  t0, t1 = window_of(scenario)
+  car_t, car_a = sig.raw("log", "carState", "aEgo")
+  control_t, active = sig.raw("log", "carControl", "longActive")
   decel = -scene.a[truthy(sig.on(grid, "log", "carControl", "longActive"))]
+  if len(car_t) and len(car_a) == len(car_t) and len(control_t) and len(active) == len(control_t):
+    kept = in_force(car_t, t0, t1) & car_vouched(sig) & np.isfinite(car_a)
+    at = np.searchsorted(control_t, car_t[kept], side="right") - 1
+    under = (at >= 0) & truthy(active[np.maximum(at, 0)])
+    decel = np.concatenate((decel, -car_a[kept][under]))
   out["measured_decel_peak"] = float(decel.max()) if len(decel) else NAN
   return out
