@@ -317,6 +317,12 @@ def read_segment(segment):
   return bytes(data), hashlib.sha256(data).hexdigest()
 
 
+def ns_of(seconds):
+  """Seconds as whole nanoseconds, rounded: the log's times are whole nanoseconds, and a bound or an edge given
+  in seconds is compared with them as one."""
+  return int(round(float(seconds) * 1e9))
+
+
 def load_messages(segments, t0, t1, cut=None):
   """All messages of the listed segments, cut to [t0, t1] in log seconds, and the digest of each segment's
   bytes as read. carParams and initData are always kept: the engine reads the car from the first carParams,
@@ -340,8 +346,9 @@ def load_messages(segments, t0, t1, cut=None):
     if said and cut is not None:
       cut.append(place)
   msgs.sort(key=lambda m: m.logMonoTime)
-  lo = -np.inf if t0 is None else t0 * 1e9
-  hi = np.inf if t1 is None else t1 * 1e9
+  # (whole nanoseconds, as the log has them: 1.001 s is 1001000000 ns, which 1.001 * 1e9 is not)
+  lo = -np.inf if t0 is None else ns_of(t0)
+  hi = np.inf if t1 is None else ns_of(t1)
   return [m for m in msgs if lo <= m.logMonoTime <= hi or m.which() in ("carParams", "initData")], digests
 
 
@@ -481,8 +488,8 @@ class Replay:
     if permission:
       # the samples that show it, for the port to hold against the time of its own messages, and the cycles
       # they cover at the car port's rate
-      card["lateral_permission"] = {"shown": permission, "max_age": int(START_EVIDENCE_MAX_AGE_S * 1e9),
-                                    "until": int(t_first + PERMISSION_EVIDENCE_MAX_AGE_S * 1e9),
+      card["lateral_permission"] = {"shown": permission, "max_age": ns_of(START_EVIDENCE_MAX_AGE_S),
+                                    "until": int(t_first + ns_of(PERMISSION_EVIDENCE_MAX_AGE_S)),
                                     "frames": int(PERMISSION_EVIDENCE_MAX_AGE_S * CARD_HZ), "same_build": bool(self.job.get("made_recording"))}
     else:
       self.notes.append(f"warm start: the steering permission is not taken from the recording: {why_not}")
@@ -607,10 +614,10 @@ def start_evidence(msgs, t_first, wire):
   for m in msgs:
     if m.logMonoTime < t_first:
       continue
-    if m.logMonoTime > t_first + PERMISSION_EVIDENCE_MAX_AGE_S * 1e9:
+    if m.logMonoTime > t_first + ns_of(PERMISSION_EVIDENCE_MAX_AGE_S):
       break
     which = m.which()
-    early = m.logMonoTime <= t_first + START_EVIDENCE_MAX_AGE_S * 1e9
+    early = m.logMonoTime <= t_first + ns_of(START_EVIDENCE_MAX_AGE_S)
     if which == "selfdriveStateSP":
       try:
         shown.append((m.logMonoTime, bool(m.selfdriveStateSP.mads.enabled) if getattr(m, "valid", False) else None))
@@ -624,7 +631,7 @@ def start_evidence(msgs, t_first, wire):
         frame = (m, dict(zip(wire.columns()["angle"], scratch.rows["angle"][0][1:], strict=True)))
   # every request up to the frame, and none of them withdrawn: one that is not valid or not active ends it
   asked = bool(controls) and frame is not None and all(getattr(c, "valid", False) and bool(c.carControl.latActive) for c in controls)
-  if asked and 0 <= frame[0].logMonoTime - controls[-1].logMonoTime <= STEER_SEED_CYCLE_S * 1e9:
+  if asked and 0 <= frame[0].logMonoTime - controls[-1].logMonoTime <= ns_of(STEER_SEED_CYCLE_S):
     control = controls[-1]
     sent, angle = frame
     # only a defined "on" in a well-formed frame counts: a reserved value or a bad checksum starts nothing
@@ -632,10 +639,10 @@ def start_evidence(msgs, t_first, wire):
     if angle.get("enable") == 1 and angle.get("ok") == 1 and angle.get("msgValid") == 1:
       # until: the end of the replay's first second, in the recording's time (warm_start.START_UP_NS)
       steering = {"channel": "angle", "at": int(max(control.logMonoTime, sent.logMonoTime)), "until": int(t_first) + STEER_START_NS}
-  times = [t_first, *(t for t, _ in shown), t_first + PERMISSION_EVIDENCE_MAX_AGE_S * 1e9]
+  times = [t_first, *(t for t, _ in shown), t_first + ns_of(PERMISSION_EVIDENCE_MAX_AGE_S)]
   at = [int(t) for t, _ in shown]
   shown = [on for _, on in shown]
-  if not shown or max(np.diff(times)) > START_EVIDENCE_MAX_AGE_S * 1e9:
+  if not shown or max(np.diff(times)) > ns_of(START_EVIDENCE_MAX_AGE_S):
     why = "the recording does not say throughout its first cycles whether steering assistance was on"
   elif None in shown:
     why = "the recording's own word on steering assistance is not valid in its first cycles"
@@ -676,9 +683,9 @@ def integral_seed(msgs, boundary, trigger):
     if seen:
       return None, "the last recorded controller state before the window belongs to no control cycle"
     return None, "the recording has no controller state before the window"
-  if boundary - at > SEED_MAX_AGE_S * 1e9:
+  if boundary - at > ns_of(SEED_MAX_AGE_S):
     return None, "the last recorded controller state before the window is stale"
-  if at - state.logMonoTime > SEED_CYCLE_MAX_AGE_S * 1e9:
+  if at - state.logMonoTime > ns_of(SEED_CYCLE_MAX_AGE_S):
     return None, "the last recorded controller state before the window belongs to no control cycle"
   if not getattr(state, "valid", False):
     return None, "the recording marks its last controller state before the window as not valid"
@@ -691,7 +698,7 @@ def integral_seed(msgs, boundary, trigger):
     return None, "the recorded controller was not regulating before the window, so its integral term was at rest"
   if not np.isfinite(term):
     return None, "the recorded integral term is not a number"
-  until = min(at + int(SEED_CYCLE_MAX_AGE_S * 1e9), boundary - 1)
+  until = min(at + ns_of(SEED_CYCLE_MAX_AGE_S), boundary - 1)
   return {"i": term, "at": int(at), "until": int(until), "trigger": trigger}, None
 
 
@@ -704,7 +711,7 @@ def seed_for(job, msgs, trigger):
   if not job.get("own_recording"):
     return None, "the builds compared are not both the build that made the recording, so each keeps its own integral term"
   window = job.get("window") or [None, None]
-  return integral_seed(msgs, None if window[0] is None else int(float(window[0]) * 1e9), trigger)
+  return integral_seed(msgs, None if window[0] is None else ns_of(window[0]), trigger)
 
 
 @contextlib.contextmanager

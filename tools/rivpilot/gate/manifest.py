@@ -29,11 +29,12 @@ test of. Paths in it are relative to the manifest's own directory unless absolut
 import hashlib
 import json
 import math
+import os
 import re
 from pathlib import Path
 from typing import cast
 
-from tools.rivpilot.gate import compare
+from tools.rivpilot.gate import compare, isolation
 
 KINDS = ("red_light", "stop_sign", "stopped_lead", "sharp_turn", "crawl", "lane_keep", "green_light", "control")
 MANIFEST_KEYS = {"version", "name", "note", "defaults", "tolerances", "bounds", "recorded_bounds", "scenarios"}
@@ -120,6 +121,12 @@ def loads(text: str):
 def resolve(base: Path, ref: str) -> str:
   if "://" in ref or Path(ref).is_absolute():
     return ref
+  written = os.path.join(os.fspath(base) if os.path.isabs(base) else os.path.join(os.getcwd(), os.fspath(base)), ref)
+  if isolation.in_shared_memory(written):
+    # A reference that leads through the host's shared memory is handed on as it was written. Made real, the
+    # link it went through would be gone from it, and the replay that is refused such a place (the scenario
+    # is NOT RUN) would be given it.
+    return written
   return str((base / ref).resolve())
 
 
@@ -201,6 +208,8 @@ def validate(manifest: dict, base: Path) -> dict:
     params = scenario.get("params")
     if isinstance(params, str):
       try:
+        if "://" not in params and isolation.in_shared_memory(params if Path(params).is_absolute() else resolve(base, params)):
+          raise ManifestError(f"{name}: params lies in the host's shared memory or is reached through it")
         scenario["params"] = loads(Path(resolve(base, params)).read_text())
       except (OSError, ValueError) as e:
         raise ManifestError(f"{name}: the params file cannot be read: {e}") from e

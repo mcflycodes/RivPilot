@@ -171,6 +171,7 @@ def tree_state(tree: Path) -> dict:
 
 def describe_build(spec: str, role: str) -> dict:
   path, _, label = spec.partition("=")
+  isolation.given_paths([path])  # as it was given: made real, the links it went through are gone from it
   tree = Path(path).resolve()
   python = tree / ".venv" / "bin" / "python"
   if not python.exists():
@@ -839,6 +840,7 @@ def main(argv=None) -> int:
   if missing:
     parser.error(f"the following arguments are required: {', '.join(missing)}")
 
+  isolation.given_paths([args.manifest, args.out, args.work])  # (each tree: describe_build)
   manifest = manifest_lib.load(args.manifest)
   scenarios = manifest["scenarios"]
   if args.only:

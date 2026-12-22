@@ -55,6 +55,19 @@ def exact(t):
   return np.rint(np.asarray(t, dtype=float) * 1e9) / 1e9
 
 
+def ns(t):
+  """A time, or an array of them, as whole nanoseconds. Everything that is counted in time (a step, an age, a
+  gap) is counted in these, so that a limit of 50 ms is 50 000 000 ns and one more is over it."""
+  return np.rint(np.asarray(t, dtype=float) * 1e9).astype(np.int64)
+
+
+def ns_of(seconds: float) -> int:
+  return int(round(float(seconds) * 1e9))
+
+
+STEP_NS = 10_000_000  # one step of the comparison (DT)
+
+
 def window_of(scenario: Mapping) -> tuple[float, float]:
   """The window's two edges (exact)."""
   t0, t1 = (float(exact(float(x))) for x in scenario["window"])
@@ -102,9 +115,9 @@ class Signals:
 def make_grid(t0: float, t1: float) -> np.ndarray:
   """The steps of the comparison: from the window's start, every DT, none after its end. A window that is
   not a whole number of steps long ends up to one step after the last of them; nothing is read from after it."""
-  t0, t1 = float(exact(t0)), float(exact(t1))
-  steps = int(math.floor((t1 - t0) * GRID_HZ + 1e-6))
-  return exact(t0 + np.arange(max(steps, 0) + 1) * DT)
+  first, last = ns_of(t0), ns_of(t1)
+  steps = max((last - first) // STEP_NS, 0)  # whole steps that fit: a window that ends a nanosecond before a step does not have it
+  return (first + np.arange(steps + 1, dtype=np.int64) * STEP_NS) / 1e9
 
 
 def truthy(values: np.ndarray) -> np.ndarray:
@@ -239,6 +252,12 @@ class Scene:
       elif self.rest is not None and self.takeover > self.rest:
         self.problems.append("takeover_t is after the recorded truck came to rest")
         self.takeover = None
+      elif self.v[self.takeover] < REST_SPEED:
+        # A press while the truck stands is the driver holding it, not stopping it. Named as the takeover it
+        # would end what is judged at that step, and the gap to the vehicle ahead would not be followed for
+        # as long as the recorded truck stands.
+        self.problems.append("takeover_t names a moment at which the recorded truck is at rest: a press of the brake while it stands is no takeover")
+        self.takeover = None
       elif not self.brake[self.takeover]:
         # a takeover is the driver braking; a moment at which nobody brakes would end the approach early and
         # leave the rest of it, clearance included, unjudged
@@ -250,14 +269,14 @@ class Scene:
         # a blip, and naming it would end the approach there and leave what the system did afterwards,
         # clearance included, unjudged.
         start, stop = next((a, b) for a, b in runs(self.brake) if a <= self.takeover < b)
-        last = len(grid) if self.rest is None else self.rest + 1
+        last = len(grid) if self.rest is None else self.rest  # (before the truck is at rest: the step it rests at is not the system resuming)
         resume = max(int(round(RESUME_S * GRID_HZ)), 1)
         if (stop - start) * DT <= BLIP_MAX_S and any(b - a >= resume for a, b in runs(self.logged_on[min(stop, last):last])):
           self.problems.append(f"takeover_t names a press of the brake of {(stop - start) * DT:.2f} s after which the system resumed: "
                                + "that is not the driver taking over")
           self.takeover = None
     if self.takeover is None:
-      last = len(grid) if self.rest is None else self.rest + 1
+      last = len(grid) if self.rest is None else self.rest  # (before the truck is at rest: the step it rests at is not the system resuming)
       resume = max(int(round(RESUME_S * GRID_HZ)), 1)
       # (down to the speed the truck is at rest below: a press in its last metre is the driver stopping it, and
       # a press while it stands is not)
@@ -304,7 +323,7 @@ class Scene:
   def _index(self, t) -> int | None:
     if t is None:
       return None
-    i = int(round((float(t) - self.grid[0]) * GRID_HZ))
+    i = int(round((ns_of(t) - ns_of(self.grid[0])) / STEP_NS))
     return i if 0 <= i < len(self.grid) else None
 
 
@@ -334,6 +353,7 @@ def in_force(t: np.ndarray, t0: float, t1: float) -> np.ndarray:
 
 def series_problems(sig: Signals, prefix: str, name: str, columns: tuple[str, ...], t0: float, t1: float) -> list[str]:
   """Why one series cannot be judged over the window: missing, cut short, frozen, not finite, not valid."""
+  t0, t1 = float(exact(t0)), float(exact(t1))
   what = f"{prefix}/{name}"
   t, _ = sig.raw(prefix, name, "t")
   if len(t) == 0:
@@ -345,13 +365,13 @@ def series_problems(sig: Signals, prefix: str, name: str, columns: tuple[str, ..
   if len(times) == 0:
     return [f"{what} has no sample in the window"]
   out = []
-  if times[0] - t0 > EDGE_SLACK_S or t1 - times[-1] > EDGE_SLACK_S:
+  if ns(times[0]) - ns_of(t0) > ns_of(EDGE_SLACK_S) or ns_of(t1) - ns(times[-1]) > ns_of(EDGE_SLACK_S):
     out.append(f"{what} does not cover the window (it runs from {times[0] - t0:.2f} s after the start to {t1 - times[-1]:.2f} s before the end)")
-  if len(times) > 1 and np.diff(times).max() > MAX_GAP_S:
+  if len(times) > 1 and np.diff(ns(times)).max() > ns_of(MAX_GAP_S):
     out.append(f"{what} stops for {np.diff(times).max():.2f} s inside the window")
   # the first frames of the window hold the last sample from before it, which has to be a recent one
   before = t[t < t0]
-  if len(before) and times[0] > t0 and times[0] - before[-1] > MAX_GAP_S:
+  if len(before) and times[0] > t0 and ns(times[0]) - ns(before[-1]) > ns_of(MAX_GAP_S):
     out.append(f"{what} starts the window on a sample that is {t0 - before[-1]:.2f} s old")
   # and it is held into the window like any sample of it: what it holds has to be a value too
   inside = in_force(t, t0, t1)
@@ -515,7 +535,7 @@ def step_before(sig: Signals, grid: np.ndarray, prefix: str, name: str) -> np.nd
   at = np.concatenate(([float(exact(float(grid[0]) - DT))], grid[:-1]))
   held = np.searchsorted(t, at, side="right") - 1
   k = np.clip(held, 0, len(t) - 1)
-  says = (held >= 0) & (at - t[k] <= RATE_FRAME_MAX_AGE_S + 1e-9) & (sound[k] == 1.0) & (valid[k] > 0.5) & np.isin(enable[k], (0.0, 1.0))
+  says = (held >= 0) & (ns(at) - ns(t[k]) <= ns_of(RATE_FRAME_MAX_AGE_S)) & (sound[k] == 1.0) & (valid[k] > 0.5) & np.isin(enable[k], (0.0, 1.0))
   out[says] = enable[k][says]
   # Frames sent after the step before say more than it does. Where the request in force at a step is of a run
   # of frames that began after the step before, the frame before that run is what the request was before it:
@@ -734,9 +754,11 @@ def start_frames(sig: Signals, grid: np.ndarray, prefix: str, starts: np.ndarray
   times, commands = np.full(len(starts), NAN), np.full(len(starts), NAN)
   if len(t) == 0 or not len(t) == len(enable) == len(cmd) == len(sound) == len(valid):
     return times, commands
+  sent_ns = ns(t)
   for k, step in enumerate(np.asarray(starts, dtype=int).tolist()):
     first = None
-    for i in np.flatnonzero((t > grid[step] - DT + 1e-9) & (t <= grid[step] + 1e-9))[::-1].tolist():
+    # (every frame after the step before, from its first nanosecond on, up to the step)
+    for i in np.flatnonzero((sent_ns > int(ns(grid[step])) - STEP_NS) & (sent_ns <= int(ns(grid[step]))))[::-1].tolist():
       if not (enable[i] == 1.0 and sound[i] == 1.0 and valid[i] > 0.5):
         break
       first = i
@@ -758,7 +780,7 @@ def wheel_at(sig: Signals, times: np.ndarray) -> np.ndarray:
   moments = np.where(known, times, 0.0)
   held = np.searchsorted(t, moments, side="right") - 1
   at = np.clip(held, 0, len(t) - 1)
-  ok = known & (held >= 0) & (moments - t[at] <= RATE_FRAME_MAX_AGE_S + 1e-9) & np.isfinite(wheel[at]) & (columns[0][at] > 0.5) & (columns[1][at] > 0.5)
+  ok = known & (held >= 0) & (ns(moments) - ns(t[at]) <= ns_of(RATE_FRAME_MAX_AGE_S)) & np.isfinite(wheel[at]) & (columns[0][at] > 0.5) & (columns[1][at] > 0.5)
   out[ok] = wheel[at][ok]
   return out
 
@@ -779,17 +801,23 @@ def recorded_request_held(sig: Signals, scenario: Mapping) -> bool:
 
 def frames_fresh(t: np.ndarray, grid: np.ndarray) -> np.ndarray:
   """Whether each step of the comparison rests on frames that come often enough for a rate: the frame it holds
-  is no older than RATE_FRAME_MAX_AGE_S, and the next frame, where there is one, comes no later than that
-  after it. The second is the first without the accident of where the steps fall: between two frames further
-  apart than that, some moment has a frame older than that behind it, whether a step lands on it or not."""
+  is no older than RATE_FRAME_MAX_AGE_S, and the next frame, where the steps reach it, comes no later than
+  that after it. The second is the first without the accident of where the steps fall: between two frames
+  further apart than that, some moment has a frame older than that behind it, whether a step lands on it or
+  not. Counted in nanoseconds: 50 ms is fresh, and a nanosecond more is not. A frame after the last step is
+  not looked at: what comes after the window does not change what is said of it."""
   t, grid = exact(t), exact(grid)
-  fresh = frame_age(t, grid) <= RATE_FRAME_MAX_AGE_S + 1e-9
-  if len(t) < 2 or not np.isfinite(t).all() or np.any(np.diff(t) < 0):
+  fresh = np.zeros(len(grid), dtype=bool)
+  if len(t) == 0 or len(grid) == 0 or not np.isfinite(t).all() or np.any(np.diff(t) < 0):
     return fresh
-  index = np.searchsorted(t, grid, side="right") - 1
-  to_next = np.concatenate((np.diff(t), [0.0]))
+  limit, sent, steps = ns_of(RATE_FRAME_MAX_AGE_S), ns(t), ns(grid)
+  index = np.searchsorted(sent, steps, side="right") - 1
   ok = index >= 0
-  fresh[ok] &= to_next[index[ok]] <= RATE_FRAME_MAX_AGE_S + 1e-9
+  fresh[ok] = steps[ok] - sent[index[ok]] <= limit
+  following = np.concatenate((sent[1:], [np.iinfo(np.int64).max]))
+  reached = following <= steps[-1]
+  late = reached & (following - sent > limit)
+  fresh[ok] &= ~late[index[ok]]
   return fresh
 
 

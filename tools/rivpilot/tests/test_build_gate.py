@@ -8783,3 +8783,248 @@ class TestMomentsAndEdges(unittest.TestCase):
       for col in ("t", "enable", "cmd", "ok", "msgValid"):
         cand[f"out/wire/angle/{col}"] = np.insert(cand[f"out/wire/angle/{col}"], i, {"t": 4.994, "cmd": 4.0}.get(col, 1.0))
       self.assertEqual(maker.start_step(cand, w0), 4.0)
+
+
+class TestWholeNanoseconds(unittest.TestCase):
+  """Steps, edges, ages and gaps are counted in whole nanoseconds, a nanosecond either side of each limit; and
+  nothing after the window changes what is said of it."""
+  steps = TestWhatTheStepsDoNotShow()
+
+  def test_a_takeover_named_at_rest_is_none(self):
+    """The driver holds the brake once the truck stands. Named as the takeover, that moment ended what is
+    judged, and a build that had let go of the brake and rolled on into the vehicle ahead was not found."""
+    hold = "takeover_t names a moment at which the recorded truck is at rest: a press of the brake while it stands is no takeover"
+    for kind in ("red_light", "stopped_lead"):
+      t, arrays = self.steps.stopped(1.2)
+      plain = scenario(kind, t, recorded_commit="a" * 40)
+      rest = int(metrics.Scene(Signals(arrays), plain).rest or 0)
+      self.assertGreater(rest, 0)
+      arrays["log/carState/brakePressed"] = np.where(np.arange(len(t)) - 1 >= rest, 1.0, arrays["log/carState/brakePressed"])  # (one sample of pre-roll)
+      # the fixture's vehicle stands 1.2 m ahead of where the truck comes to rest, not of where its speed ends
+      over = float(arrays["log/radarState/lead0.dRel"][rest + 1]) - 1.2
+      for prefix in ("log", "out"):
+        arrays[f"{prefix}/radarState/lead0.dRel"] = arrays[f"{prefix}/radarState/lead0.dRel"] - over
+      self.assertEqual(round(float(metrics.Scene(Signals(arrays), plain).gap or 0.0), 9), 1.2)
+      at_rest = float(metrics.Scene(Signals(arrays), plain).grid[rest])
+      cand = self.steps.releasing(arrays)
+      found = evaluate(plain, arrays, cand)
+      self.assertIn("lead_contact", found["out_of_bounds"])
+      for when in (at_rest, at_rest + 0.5):
+        named = {**plain, "takeover_t": round(when, 2)}
+        scene = metrics.Scene(Signals(arrays), named)
+        self.assertEqual((scene.takeover, scene.rest), (None, rest))
+        self.assertEqual(len(scene.problems), 1)
+        self.assertIn(scene.problems[0], (hold, "takeover_t is after the recorded truck came to rest"))
+        result = evaluate(named, arrays, cand)
+        self.assertEqual(set(in_every_mode(named, arrays, cand).values()), {"INVALID"})
+        # what the build did to the gap is measured as without the name, to where the recorded truck stands
+        for name in ("lead_gap_min_m", "lead_clearance_min_m", "lead_contact"):
+          self.assertEqual(metric(result, name), metric(found, name))
+        self.assertIn("lead_contact", result["out_of_bounds"])
+      self.assertEqual(metrics.Scene(Signals(arrays), {**plain, "takeover_t": round(at_rest, 2)}).problems, [hold])
+    # a takeover while the truck still moves is one, down to its last step before rest
+    t, arrays = TestMomentsAndEdges().pressed(14.8)
+    sc = scenario("red_light", t, recorded_commit="a" * 40, takeover_t=14.8)
+    scene = metrics.Scene(Signals(arrays), sc)
+    self.assertEqual((scene.problems, scene.takeover), ([], 1480))
+
+  def test_the_system_resumes_before_the_truck_is_at_rest_or_not_at_all(self):
+    """A tap is a blip when the request is in force again for half a second before the truck is at rest. The
+    step it comes to rest at is not part of that."""
+    t, arrays = lead_stop(decel=1.8, speed=15.0, gap=6.0)
+    sc = scenario("stopped_lead", t, recorded_commit="a" * 40)
+    rest = int(metrics.Scene(Signals(arrays), sc).rest or 0)
+    self.assertGreater(rest, 100)
+    index = np.arange(len(t)) - 1  # (one sample of pre-roll)
+    for resumed_steps, blip in ((51, True), (50, True), (49, False), (1, False)):
+      with self.subTest(ms=resumed_steps * 10):
+        tapped = copy(arrays)
+        press = (index >= rest - resumed_steps - 30) & (index < rest - resumed_steps)
+        tapped["log/carState/brakePressed"] = press.astype(float)
+        for prefix in ("log", "out"):
+          tapped[f"{prefix}/carControl/longActive"] = (~press).astype(float)
+          tapped[f"{prefix}/wire/accel/enable"] = (~press).astype(float)
+        scene = metrics.Scene(Signals(tapped), sc)
+        self.assertEqual(scene.rest, rest)
+        self.assertEqual(int(scene.logged_on[rest - resumed_steps:rest].sum()), resumed_steps)
+        self.assertEqual(scene.takeover, None if blip else rest - resumed_steps - 30)
+        # and named: the same rule
+        named = metrics.Scene(Signals(tapped), {**sc, "takeover_t": round(float(scene.grid[rest - resumed_steps - 30]), 2)})
+        self.assertEqual((bool(named.problems), named.takeover), (blip, None if blip else rest - resumed_steps - 30))
+
+  def test_the_first_frame_of_a_start_is_the_one_sent_first(self):
+    """Off at a step, in force and 10 degrees off the wheel a nanosecond later, at the wheel again at the next
+    step: the start is the frame a nanosecond after the step, and it is that command the wheel is held against."""
+    maker = TestAStintThatStartsOnTheFirstStep()
+    maker.t, maker.arrays = drive()
+    recorded = maker.build(0.0, step=0.0, prefix="log")
+    going = maker.build(0.0, step=0.0, base=recorded)
+    for after_ns in (1, 2, 5_000_000, 9_999_999):
+      with self.subTest(after_ns=after_ns):
+        cand = copy(going)
+        key = "out/wire/angle"
+        cand[f"{key}/enable"] = np.where(cand[f"{key}/t"] >= 6.005, 1.0, 0.0)
+        at = (6_000_000_000 + after_ns) / 1e9
+        i = int(np.searchsorted(cand[f"{key}/t"], at))
+        for column in ("t", "enable", "cmd", "ok", "msgValid"):
+          cand[f"{key}/{column}"] = np.insert(cand[f"{key}/{column}"], i, {"t": at, "cmd": 10.0}.get(column, 1.0))
+        grid = metrics.make_grid(5.0, 15.0)
+        starts, unknown = metrics.angle_starts(Signals(cand), grid, "out")
+        self.assertEqual((np.round(grid[starts], 2).tolist(), len(unknown)), ([6.01], 0))
+        sent, commands = metrics.start_frames(Signals(cand), grid, "out", starts)
+        self.assertEqual((int(metrics.ns(sent)[0]), commands.tolist()), (6_000_000_000 + after_ns, [10.0]))
+        self.assertEqual(maker.start_step(cand), 10.0)
+    # a frame at the step before itself is of that step, and no part of what starts after it
+    cand = copy(going)
+    cand["out/wire/angle/enable"] = np.where(cand["out/wire/angle/t"] >= 6.005, 1.0, 0.0)
+    self.assertEqual(maker.start_step(cand), 0.0)
+
+  def test_a_step_is_ten_million_nanoseconds(self):
+    for end, steps in ((0.209999999, 21), (0.21, 22), (0.210000001, 22), (0.2, 21), (0.199999999, 20), (0.0, 1)):
+      for start in (0.0, 16895.0, 23454.944867793):
+        with self.subTest(end=end, start=start):
+          first = int(round(start * 1e9))
+          last = first + int(round(end * 1e9))
+          grid = metrics.make_grid(first / 1e9, last / 1e9)
+          self.assertEqual(len(grid), steps)
+          self.assertEqual(metrics.ns(grid).tolist(), [first + k * 10_000_000 for k in range(steps)])
+          self.assertLessEqual(int(metrics.ns(grid)[-1]), last)
+    # a moment the manifest names is the step nearest to it
+    t, arrays = stop()
+    scene = metrics.Scene(Signals(arrays), scenario("red_light", t))
+    self.assertEqual([scene._index(x) for x in (0.0, 0.004999999, 0.005000001, 1.001, 14.999999999)], [0, 0, 1, 100, 1500])
+
+  def test_the_worker_reads_a_window_to_its_nanosecond(self):
+    self.assertNotEqual(1.001 * 1e9, 1001000000)
+    self.assertEqual((worker.ns_of(1.001), worker.ns_of(0.209999999), worker.ns_of(16895)), (1001000000, 209999999, 16895 * 10**9))
+    msgs = [types.SimpleNamespace(logMonoTime=ns, which=lambda: "can") for ns in (999_999_999, 1_000_000_000, 1_000_999_999, 1_001_000_000, 1_001_000_001)]
+    from openpilot.tools.lib.logreader import LogReader
+    with mock.patch.object(worker, "read_segment", lambda segment: (b"", "digest")), \
+         mock.patch.object(LogReader, "from_bytes", staticmethod(lambda data: list(msgs)), create=True):
+      for (t0, t1), kept in (((1.0, 1.001), [1_000_000_000, 1_000_999_999, 1_001_000_000]), ((1.000000001, 1.000999999), [1_000_999_999]),
+                             ((0.999999999, 1.001000001), [m.logMonoTime for m in msgs])):
+        got, _ = worker.load_messages(["x"], t0, t1)
+        self.assertEqual([m.logMonoTime for m in got], kept)
+
+  def test_fifty_milliseconds_is_fresh_and_a_nanosecond_more_is_not(self):
+    limit = 50_000_000
+    # the frame a step holds
+    for over, fresh in ((-1, True), (0, True), (1, False)):
+      with self.subTest(what="the age of the frame a step holds", over=over):
+        frames = np.array([5_000_000_000 - limit - over, 5_000_000_000 + 5_000_000]) / 1e9
+        self.assertEqual(bool(metrics.frames_fresh(frames, metrics.make_grid(5.0, 5.0))[0]), fresh)
+      with self.subTest(what="the frame after it", over=over):
+        frames = np.array([5_000_000_000, 5_000_000_000 + limit + over]) / 1e9
+        self.assertEqual(metrics.frames_fresh(frames, metrics.make_grid(5.0, 5.1))[:5].tolist(), [fresh] * 5)
+      with self.subTest(what="the wheel when a start was sent", over=over):
+        _, arrays = drive()
+        state = arrays["log/carState/t"]
+        keep = (state <= 8.0) | (state > 9.5)
+        log = {k: (v[keep] if k.startswith("log/carState/") else v) for k, v in arrays.items()}
+        moment = np.array([(8_000_000_000 + limit + over) / 1e9])
+        self.assertEqual(bool(metrics.wheel_measured(Signals(log), moment)[0]), fresh)
+      with self.subTest(what="the frame one step before a start", over=over):
+        t = np.array([4_990_000_000 - limit - over, 5_000_000_000]) / 1e9
+        sig = Signals({"out/wire/angle/t": t, "out/wire/angle/enable": np.array([0.0, 1.0]), "out/wire/angle/cmd": np.zeros(2),
+                       "out/wire/angle/ok": np.ones(2), "out/wire/angle/msgValid": np.ones(2)})
+        before = metrics.step_before(sig, metrics.make_grid(5.0, 5.0), "out", "angle")[0]
+        self.assertEqual(before == 0.0 if fresh else math.isnan(before), True)
+
+  def test_what_comes_after_the_window_changes_nothing(self):
+    # frames every 10 ms up to the last step, and after it: none, one 60 ms later, or one a second later
+    for following in ((), (5.06,), (6.0,), (5.000000001,)):
+      frames = np.array([*np.arange(4.9, 5.0001, 0.01), *following])
+      self.assertTrue(metrics.frames_fresh(frames, metrics.make_grid(4.95, 5.0)).all())
+    # and a whole scenario: the same recording and builds, with the frames after the window as they are or thinned out
+    maker = TestAStintThatStartsOnTheFirstStep()
+    maker.t, maker.arrays = drive()
+    recorded = maker.build(0.0, step=0.0, prefix="log")
+    going = maker.build(0.0, step=0.0, base=recorded)
+    sc = {**maker.scenario(recorded_commit="a" * 40), "window": [5.0, 10.0]}
+    as_it_is = in_every_mode(sc, going, going)
+    self.assertEqual(set(as_it_is.values()), {"PASS"})
+    for prefixes in (("out",), ("log",), ("log", "out")):
+      thinned = copy(going)
+      for prefix in prefixes:
+        maker.without(thinned, 10.01, 10.06, prefix=prefix)
+      self.assertEqual(in_every_mode(sc, thinned, thinned), as_it_is)
+      self.assertEqual(in_every_mode(sc, going, thinned), as_it_is)
+    # the same hole inside the window is found
+    holed = maker.without(copy(going), 9.01, 9.06)
+    self.assertEqual(set(in_every_mode(sc, going, holed).values()), {"INVALID"})
+
+
+class TestPathsAsTheyWereGiven(unittest.TestCase):
+  """A place of the run is looked at as it was given, before anything makes it real: made real, the links it
+  went through are gone from it. With a directory of the test standing in for the host's shared memory."""
+
+  def setUp(self):
+    self.dir = tempfile.TemporaryDirectory()
+    self.addCleanup(self.dir.cleanup)
+    self.root = Path(os.path.realpath(self.dir.name))
+    self.shm, self.outside = self.root / "stand-in-shm", self.root / "outside"
+    (self.shm / "deep").mkdir(parents=True)
+    for name in ("tree", "out", "work", "recordings"):
+      (self.outside / name).mkdir(parents=True)
+    (self.outside / "in").symlink_to(self.shm / "deep")   # a way in ...
+    self.through = self.outside / "in" / ".." / ".." / "outside"  # ... and out again: it ends up where `outside` is
+    patch = mock.patch.object(isolation, "HOST_SHM", str(self.shm))
+    patch.start()
+    self.addCleanup(patch.stop)
+
+  def test_the_stand_in_is_what_is_asked(self):
+    self.assertEqual(os.path.realpath(self.through / "tree"), str(self.outside / "tree"))
+    self.assertEqual(isolation.host_shared_memory([str(self.through / "tree")]), str(self.through / "tree"))
+    self.assertIsNone(isolation.host_shared_memory([str(self.outside / "tree")]))
+    self.assertIsNone(isolation.host_shared_memory(["/dev/shm/x"]))  # (the real one is not what this test asks about)
+    isolation.given_paths([str(self.outside / "tree"), None, ""])
+
+  def test_a_tree_given_through_it_is_refused_before_it_is_made_real(self):
+    (self.outside / "tree" / ".venv" / "bin").mkdir(parents=True)
+    (self.outside / "tree" / ".venv" / "bin" / "python").write_text("")
+    for spec in (str(self.through / "tree"), str(self.through / "tree") + "=label", str(self.shm / "deep")):
+      with self.assertRaises(SystemExit) as refused:
+        run.describe_build(spec, "baseline")
+      self.assertIn("lies in the host's shared memory or is reached through it", str(refused.exception))
+    # the same tree by its own path gets as far as being looked at (it is no repository: that is another refusal, or none)
+    with mock.patch.object(run, "tree_state", lambda tree: {"commit": None, "dirty": True, "identity": None, "identity_missing": "no repository"}):
+      self.assertEqual(run.describe_build(str(self.outside / "tree"), "baseline")["tree"], str(self.outside / "tree"))
+
+  def test_a_run_given_such_a_place_does_not_start(self):
+    manifest = self.outside / "manifest.json"
+    manifest.write_text(json.dumps({"version": 1, "name": "x", "scenarios": []}))
+    tree, out = str(self.outside / "tree"), str(self.outside / "out")
+    cases = {
+      "the manifest": ["--manifest", str(self.through / "manifest.json"), "--baseline", tree, "--candidate", tree, "--out", out],
+      "where the report goes": ["--manifest", str(manifest), "--baseline", tree, "--candidate", tree, "--out", str(self.through / "out")],
+      "where the replays work": ["--manifest", str(manifest), "--baseline", tree, "--candidate", tree, "--out", out, "--work", str(self.through / "work")],
+      "a place that lies in it": ["--manifest", str(manifest), "--baseline", tree, "--candidate", tree, "--out", str(self.shm / "out")],
+    }
+    for name, argv in cases.items():
+      with self.subTest(given=name), self.assertRaises(SystemExit) as refused:
+        run.main(argv)
+      self.assertIn("lies in the host's shared memory or is reached through it", str(refused.exception))
+      self.assertEqual(sorted(p.name for p in self.shm.rglob("*")), ["deep"])  # nothing was written there
+      self.assertEqual(list((self.outside / "out").iterdir()), [])
+
+  def test_a_recording_the_manifest_reaches_through_it_is_handed_on_as_written(self):
+    base = self.outside
+    plain = manifest.resolve(base, "recordings/rlog.zst")
+    self.assertEqual(plain, str(self.outside / "recordings" / "rlog.zst"))
+    written = manifest.resolve(base, "in/../../outside/recordings/rlog.zst")
+    # not made real: the replay that is refused such a place is given the path that says where it went
+    self.assertEqual(written, str(base) + "/in/../../outside/recordings/rlog.zst")
+    self.assertEqual(os.path.realpath(written), plain)
+    self.assertEqual(isolation.host_shared_memory(isolation.replay_places([str(self.outside / "out")], [written], str(self.outside / "tree"))), written)
+    self.assertIsNone(isolation.host_shared_memory(isolation.replay_places([str(self.outside / "out")], [plain], str(self.outside / "tree"))))
+    self.assertEqual(manifest.resolve(base, "https://example.invalid/rlog.zst"), "https://example.invalid/rlog.zst")
+    # and a file of settings the manifest names through it is not read
+    (self.outside / "params.json").write_text("{}")
+    listed = {"version": 1, "name": "x", "scenarios": [{"id": "one", "kind": "lane_keep", "segments": ["recordings/rlog.zst"], "window": [0, 5],
+                                                         "params": "params.json"}]}
+    (self.outside / "manifest.json").write_text(json.dumps(listed))
+    self.assertEqual(manifest.load(str(self.outside / "manifest.json"))["scenarios"][0]["params"], {})
+    listed["scenarios"][0]["params"] = "in/../../outside/params.json"
+    (self.outside / "manifest.json").write_text(json.dumps(listed))
+    with self.assertRaisesRegex(manifest.ManifestError, "host's shared memory"):
+      manifest.load(str(self.outside / "manifest.json"))

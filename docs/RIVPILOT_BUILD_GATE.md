@@ -58,7 +58,7 @@ and no privilege is needed beyond user namespaces):
   directory under the work directory. The directory above a path is not put back, and `/tmp` itself never is.
 - Nothing of the host's `/dev/shm` is ever put back. A tree, a recording or a work directory that lies there
   is refused, and the scenario is NOT RUN: `a replay is given nothing of the host's shared memory`. So is one
-  that is only reached through it: a link kept there says where the path goes, wherever that is. The path is walked as written: a `..` is taken where the links before it lead, so a way in and out again counts. A result
+  that is only reached through it: a link kept there says where the path goes, wherever that is. The path is walked as written: a `..` is taken where the links before it lead, so a way in and out again counts. The runner asks this of each tree, of `--manifest`, `--out` and `--work` as they were given, before it makes any of them real, and a run given such a place does not start; a recording the manifest names through such a place is handed to the replay as written, which is then refused, and a `params` file named so is not read. A result
   kept from an earlier run is not taken for such a replay either: one list names every place a replay is
   given (its output, the worker, the build's interpreter and the installation it resolves to, the
   recordings, the tree, the wrapper), and it is looked at before a replay is started and before anything
@@ -417,10 +417,14 @@ scenario `INVALID`. Nothing is assumed about a start nobody reported.
 
 ## What is measured
 
-Times are whole nanoseconds, as a recording has them, and are compared as such: a sample exactly at the edge
-of a window, or at the step between the approach and what follows it, is on the side its nanosecond is on,
-however the time was written down in seconds. A rate rests on frames that come often enough: the frame a step
-holds is no older than 50 ms, and the next frame comes no more than 50 ms after it. A run of frames in force
+Times are whole nanoseconds, as a recording has them, and are counted as such by the worker that cuts the
+window out of the recording and by the comparison alike: a sample exactly at the edge of a window, or at the
+step between the approach and what follows it, is on the side its nanosecond is on, however the time was
+written down in seconds. A step is 10 000 000 ns, and a window has the whole steps that fit: one that ends a
+nanosecond before a step does not have that step. A frame sent a nanosecond after a step belongs to the next
+one. A rate rests on frames that come often enough: the frame a step holds is no older than 50 ms (50 000 000
+ns is fresh, one more is not), and the next frame, where the steps reach it, comes no more than 50 ms after
+it. A frame after the last step is not looked at: nothing after the window changes what is said of it. A run of frames in force
 does not begin with a frame that is not sound or is in a message not valid: such a frame says nothing, and
 where it is all that shows what the request was before a start, the start is not known.
 
@@ -500,8 +504,10 @@ controller's messages:
   without braking.
 - **Takeover** is the driver braking for the stop, at any speed down to the one the truck is at rest below: a press in the last metre is the driver stopping the truck, and a press while it stands is not. A press is a takeover unless it is a blip: at most one
   second long, with the recorded system's request in force again afterwards for at least half a second before
-  the vehicle comes to rest. After a blip the approach is judged through to the stop. A longer press is the
-  driver's braking even when the system comes back for the last metres.
+  the vehicle comes to rest (the step it comes to rest at is not part of the half second). After a blip the approach is judged through to the stop. A longer press is the
+  driver's braking even when the system comes back for the last metres. A `takeover_t` at a moment the recorded
+  truck is at rest names no takeover, and the scenario is `INVALID`: the approach would end there, and the gap
+  would not be followed for as long as the truck stands.
 
 From the recording itself (what the vehicle did, driver included): lane position from the model's lane lines
 where they are confident and the road is straight, steering wheel rate and reversals, whether the driver

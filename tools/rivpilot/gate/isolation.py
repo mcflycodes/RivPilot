@@ -96,15 +96,35 @@ def passes_through(path: str | os.PathLike, root: str) -> bool:
   return False
 
 
-def host_shared_memory(paths: Iterable[str | os.PathLike], root: str = "/dev/shm") -> str | None:
+HOST_SHM = "/dev/shm"
+
+
+def host_shared_memory(paths: Iterable[str | os.PathLike], root: str | None = None) -> str | None:
   """The first of these places that is in the host's shared memory, or that is reached through it, or None. A
-  replay is given nothing of it (Sandbox.command), so nothing kept is taken for a replay that would need it either."""
+  replay is given nothing of it (Sandbox.command), so nothing kept is taken for a replay that would need it either.
+
+  A place is looked at as it was written. Once a path has been made real or tidied, the links it went through
+  and the ".." that came after them are gone from it: so whoever is given a path asks this before doing that
+  (given_paths), and hands the path on as it was."""
   for path in paths:
-    if "://" in str(path):
-      continue
-    if under(os.path.realpath(path), root) or passes_through(path, root):
+    if "://" not in str(path) and in_shared_memory(path, root):
       return str(path)
   return None
+
+
+def in_shared_memory(path: str | os.PathLike, root: str | None = None) -> bool:
+  """Whether one place, as it is written, lies in the host's shared memory or is reached through it."""
+  root = HOST_SHM if root is None else root
+  return under(os.path.realpath(path), root) or passes_through(path, root)
+
+
+def given_paths(paths: Iterable[str | os.PathLike | None]) -> None:
+  """Refuse a run that was given a place in the host's shared memory, or one reached through it, for anything it
+  reads or writes itself (a tree, where it writes, its manifest). Asked of the paths as they were given, before
+  anything makes them real."""
+  there = next((str(p) for p in paths if p and "://" not in str(p) and in_shared_memory(p)), None)
+  if there is not None:
+    raise SystemExit(f"{there} lies in the host's shared memory or is reached through it: a run is given nothing of it")
 
 
 def replay_places(written: Iterable[str | os.PathLike], needed: Iterable[str | os.PathLike], cwd: str | os.PathLike) -> list:
