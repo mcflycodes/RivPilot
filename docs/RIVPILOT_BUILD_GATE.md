@@ -172,19 +172,46 @@ one that ran earlier. A series comes from one stage only.
 Recorded and taken as input: camera model outputs, pose and calibration, vehicle state (`carState`),
 engagement state, driver monitoring, and the device parameters of the drive.
 
+### When a process gets another's results
+
+The replay engine hands a process's results on when that process is next started. For one that runs once per
+camera frame, the planner or the radar tracker, that is a whole frame later than on the road, and everything
+after it then works with results one cycle older than the recording did: a stop is handed to the controller
+late, and the request it holds at standstill is a different one.
+
+The gate collects what a process published as soon as its cycle ends. Each result keeps the time the engine
+gives it, the cycle's last input plus the process's processing time, and goes into the engine's own
+time-ordered queue. A process therefore gets the newest result made by the time its cycle starts, never one
+from after it, and nothing is handed out twice or left behind at the end. A result that still only turns up
+at the next start is counted, and a replay with any is an error, not a result. An engine that does not step
+its processes this way is not replayed.
+
 ### State from before the window
 
-A window starts mid-drive, and some state cannot be rebuilt from the window. The gate sets it from the
-recording at the first replayed frame, and reports what it set:
+A window starts mid-drive, and some state cannot be rebuilt from the window. The gate takes it from the
+recording, once, before what is judged, and its notes say for each piece whether it was applied and if not
+why. No output of the build is replaced, and after that one moment every process runs its own code on its
+replayed inputs.
 
-- that the driver had switched steering assistance on, held for the first second while the car port's message
-  readers fill;
-- which steering channel was in use and the last angle sent;
-- the integral term of the longitudinal controller, which follows the recorded one throughout. In open loop an
-  integrator sums an error that the replayed request never corrects, so it cannot be replayed. A change to the
-  integral gain is therefore not tested.
+- **Steering assistance was switched on.** Held for the first second while the car port's message readers
+  fill.
+- **Steering was already on the angle channel.** The port starts an angle request only when the rack reports
+  the channel free. A rack that is already steering on it never does, so a port started mid-drive would take
+  the torque channel and stay there. If the recording was steering on the angle channel when the replay
+  starts, then once, in the first second, when the car's own messages show the rack steering on that channel
+  with no fault, no hands on the wheel, no override and no pause, the port is told that steering was already
+  on. A fault, hands on the wheel, an override, a pause, or steering switched off before that ends it for
+  good, and so does the end of that second. It is never applied a second time: steering that goes off and
+  comes back later is the port's own fresh engagement.
+- **The integral term of the longitudinal controller.** One seed: the term of the last controller state
+  recorded strictly before the window, given to the build in the control cycle that state came from. The
+  recorded state has to be recent, belong to a control cycle, and come from a controller that was regulating;
+  the replayed controller has to be regulating in that cycle too. Otherwise nothing is seeded and the build
+  starts the term as it does by itself. From the seed on the build integrates with its own gains, limits and
+  resets, so a changed integral gain changes what the replay asks for.
 
-A build that lacks one of these places is replayed without it.
+A build that lacks one of these places is replayed without it, and the notes say so. Whether a replay that
+went without still reproduces its recording is checked like any other: see [Verdicts](#verdicts).
 
 ## What is measured
 
@@ -442,11 +469,16 @@ is private to the user, sits in the run's own directory and is removed when the 
   `INVALID`. Fix the window in the manifest.
 - **Build outputs are not part of a build's identity.** See [Reuse](#reuse).
 - **A replay does not always reproduce its recording.** Where it does not, the scenario is `INVALID` and says
-  which comparison is off. Causes found so far in separate diagnostics, none of them fixed here: the order
-  in which radar tracks reach their consumer, the torque controller's integral at the start of the window, speed history from the camera
-  before the window, the steering torque duration and torsion logic, and the order in which a driver override
-  clears. Each needs state from before the window or the timing of the live system. The limits are not widened
-  for them.
+  which comparison is off. Causes found in separate diagnostics and not fixed here: speed history from the
+  camera before the window, the steering torque duration and torsion logic, and the order in which a driver
+  override clears. Each needs state from before the window or the timing of the live system. The limits are
+  not widened for them.
+- **The integral seed is an initial condition, not a correction.** After it the replayed integrator sums the
+  error between its own plan and the recorded acceleration, which the replayed request never changes. A
+  build whose plan differs from the recording for long will show a growing integral term that the road would
+  have corrected. That is a difference the gate reports, and it is the open loop, not the build.
+- **Results are timed by the engine, not measured.** A result is stamped with the processing time the engine
+  assumes for its process, a few milliseconds. The real time a process took on the road is not replayed.
 - **Standing still is open loop too.** A build that asks for less braking than the recording while the
   recorded truck stands is modelled as rolling, for up to four seconds. That is the safe reading, and it can
   fail a build whose only change is a weaker hold at standstill.
@@ -470,6 +502,13 @@ The tests use synthetic signals and a stand-in replay worker. No recording is ne
 used to pass without being tested has a test that builds it and checks the verdict in every mode: plain,
 strict, and each with everything declared.
 
+The replay harness has tests of its own, on stand-ins that step the way the engine and the build do: each
+cycle gets the newest result made by then and none from after it, at even, uneven and equal times, with
+nothing lost or doubled; the integral seed is given once, in the recorded cycle only, refused on stale,
+missing or unfit evidence, and followed by the build's own gain and resets (also on this tree's own
+controller); the steering start is applied once and never after a fault, hands on the wheel, an override, a
+pause or steering switched off.
+
 One test replays a real, public recording of a stock truck with both builds set to this tree. It needs a
 built tree and the network, so it runs only when asked for:
 
@@ -479,4 +518,5 @@ RIVPILOT_GATE_PUBLIC_SEGMENT=1 python -m unittest tools.rivpilot.tests.test_buil
 
 It checks that frames were sent, read with the DBC and compared (the recording steers through the torque
 overlay only and has no acceleration frames), that every process started with the replayed car port's
-`CarParams`, and that the same recording is not run when the manifest names another car.
+`CarParams`, that results were collected with their cycles, and that the same recording is not run when the
+manifest names another car.

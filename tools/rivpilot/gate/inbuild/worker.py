@@ -38,6 +38,10 @@ WARM_START = "warm_start"
 WARM_ENV = "RIVPILOT_GATE_WARM_START"
 CAR_PARAMS_KEYS = ("CarParams", "CarParamsSP")
 CAR_PARAMS_WAIT_S = 20.0
+# The recorded controller state a seed is taken from has to be the last one before what is judged, and has to
+# belong to a control cycle: older than this it is stale and nothing is seeded.
+SEED_MAX_AGE_S = 0.05
+SEED_CYCLE_MAX_AGE_S = 0.02
 # A vehicle identification number: 17 characters, no I, O or Q, at least one letter. In either case, because a
 # label or a file name may hold one in lower case, and standing alone between anything that is not a letter or
 # a digit: an underscore sets one apart as a space does.
@@ -295,6 +299,7 @@ class Replay:
     self.notes = []
     self.applied_params = 0
     self.hooks = None
+    self.cycles = 0
 
   def __deepcopy__(self, memo):
     # the engine deep-copies each config, callbacks included; they must keep pointing at this one replay
@@ -400,13 +405,13 @@ class Replay:
       which = m.which()
       if m.logMonoTime < t_first or which in first:
         continue
-      if which in ("selfdriveStateSP", "carControl", "controlsState"):
+      if which in ("selfdriveStateSP", "carControl"):
         first[which] = getattr(m, which)
       elif which == "sendcan":
         wire.decode(scratch, 0.0, m.sendcan)
         if all(k in scratch.rows for k in ("angle", "torque")):
           first[which] = True
-      if len(first) == 4 or m.logMonoTime > t_first + 2e9:
+      if len(first) == 3 or m.logMonoTime > t_first + 2e9:
         break
     card, controlsd = {}, {}
     try:
@@ -415,30 +420,27 @@ class Replay:
       pass
     lat_active = "carControl" in first and bool(first["carControl"].latActive)
     if lat_active and "sendcan" in first:
-      angle, torque = scratch.rows["angle"][0], scratch.rows["torque"][0]
-      columns = wire.columns()
-      angle = dict(zip(columns["angle"], angle[1:], strict=True))
-      torque = dict(zip(columns["torque"], torque[1:], strict=True))
+      angle = dict(zip(wire.columns()["angle"], scratch.rows["angle"][0][1:], strict=True))
       # only a defined "on" counts: a reserved value in the enable field starts nothing
-      if angle["enable"] == 1 or torque["enable"] == 1:
-        card["steer_channel"] = {"torque": angle["enable"] != 1, "angle": angle["cmd"]}
-    # the integral term the recording ran with, one value per control frame from the first replayed frame
-    times, values = [], []
-    for m in self.msgs:
-      if m.which() == "controlsState" and m.logMonoTime >= t_first:
-        try:
-          values.append(float(m.controlsState.uiAccelCmd))
-          times.append((m.logMonoTime - t_first) * 1e-9)
-        except Exception:
-          break
-    if values:
-      frames = np.arange(int(times[-1] * 100) + 1) / 100.0
-      index = np.clip(np.searchsorted(times, frames, side="right") - 1, 0, len(values) - 1)
-      controlsd["long_integrator"] = {"i": [round(values[i], 4) for i in index]}
+      if angle["enable"] == 1:
+        card["steer_channel"] = {"channel": "angle"}
+    window = self.job.get("window") or [None, None]
+    seed, why = integral_seed(self.msgs, None if window[0] is None else int(float(window[0]) * 1e9), self.control_trigger())
+    if seed is not None:
+      controlsd["long_integrator"] = seed
+    else:
+      self.notes.append(f"warm start: no integral term is taken from the recording: {why}")
     hooks = {"card": {k: v for k, v in card.items() if v}, "controlsd": controlsd}
-    shown = {"card": hooks["card"], "controlsd": sorted(controlsd)}
+    shown = {"card": sorted(hooks["card"]), "controlsd": sorted(controlsd)}
     self.notes.append(f"warm start from the log: {json.dumps(shown, sort_keys=True)}")
     return hooks
+
+  def control_trigger(self):
+    """The message that starts a control cycle in this build's engine, or None when it does not say."""
+    try:
+      return getattr(self.pr.get_process_config("controlsd").should_recv_callback, "trigger_msg_type", None)
+    except Exception:
+      return None
 
   def run(self, names, stderr_store, wire):
     if "card" in names and names[0] != "card":
@@ -453,14 +455,119 @@ class Replay:
         process = self.pr.managed_processes[name]
         swapped[name] = process.module  # ty: ignore[missing-union-attribute]
         process.module = WARM_START  # ty: ignore[invalid-assignment]
+      report = Path(self.job["out_dir"]) / f"warm_start.{'-'.join(names)}.jsonl"
       if hooks:
-        os.environ[WARM_ENV] = json.dumps({"hooks": hooks, "modules": swapped})
-      return self.pr.replay_process(cfgs, self.msgs, custom_params=dict(self.custom), captured_output_store=stderr_store,
-                                    disable_progress=True)
+        report.unlink(missing_ok=True)
+        os.environ[WARM_ENV] = json.dumps({"hooks": hooks, "modules": swapped, "report": str(report)})
+      with outputs_with_their_cycle(self.pr) as cycles:
+        outputs = self.pr.replay_process(cfgs, self.msgs, custom_params=dict(self.custom), captured_output_store=stderr_store,
+                                         disable_progress=True)
+      if cycles["late"]:
+        raise RuntimeError(f"{cycles['late']} messages of {names} were not there when the cycle that made them ended, "
+                           + "so the processes after them may have run without them")
+      self.cycles += cycles["cycles"]
+      if hooks:
+        self.notes.extend(hook_notes(hooks, report))
+      return outputs
     finally:
       for name, module in swapped.items():
         self.pr.managed_processes[name].module = module  # ty: ignore[invalid-assignment]
       os.environ.pop(WARM_ENV, None)
+
+
+def hook_notes(hooks, report):
+  """What each one-time hook did, from the lines it wrote. A hook that wrote none never came to a decision."""
+  said = {}
+  try:
+    for line in report.read_text().splitlines():
+      decision = json.loads(line)
+      said.setdefault(decision["hook"], decision)
+  except (OSError, ValueError, KeyError):
+    pass
+  notes = []
+  for hook in sorted(h for group in hooks.values() for h in group if h != "lateral_permission"):
+    decision = said.get(hook)
+    if decision is None:
+      notes.append(f"warm start: {hook} was not applied: the replay never reached the moment for it")
+    elif decision["applied"]:
+      notes.append(f"warm start: {hook} was applied once")
+    else:
+      notes.append(f"warm start: {hook} was not applied: {decision.get('why', '')}")
+  return notes
+
+
+def integral_seed(msgs, boundary, trigger):
+  """(seed, None), or (None, why not). The seed is the integral term of the last controller state the
+  recording has strictly before the boundary (log time, ns), where what is judged begins, together with the
+  span in which the control cycle that state came from was started. Evidence that is missing, stale or not
+  from a regulating controller is not used: the replay then starts that term as the build itself does.
+
+  msgs are in time order. trigger is the message that starts a control cycle."""
+  if boundary is None:
+    return None, "the replay has no run-in before what is judged"
+  if not trigger:
+    return None, "this build's replay engine does not say what starts a control cycle"
+  state = started = last_trigger = None
+  for m in msgs:
+    if m.logMonoTime >= boundary:
+      break
+    which = m.which()
+    if which == trigger:
+      last_trigger = m.logMonoTime
+    elif which == "controlsState":
+      state, started = m, last_trigger
+  if state is None:
+    return None, "the recording has no controller state before the window"
+  if boundary - state.logMonoTime > SEED_MAX_AGE_S * 1e9:
+    return None, "the last recorded controller state before the window is stale"
+  if started is None or state.logMonoTime - started > SEED_CYCLE_MAX_AGE_S * 1e9:
+    return None, "the last recorded controller state before the window belongs to no control cycle"
+  try:
+    regulating = str(state.controlsState.longControlState) == "pid"
+    term = float(state.controlsState.uiAccelCmd)
+  except Exception:
+    return None, "the recorded controller state does not carry the integral term"
+  if not regulating:
+    return None, "the recorded controller was not regulating before the window, so its integral term was at rest"
+  if not np.isfinite(term):
+    return None, "the recorded integral term is not a number"
+  return {"i": term, "at": int(started), "until": int(state.logMonoTime), "trigger": trigger}, None
+
+
+@contextlib.contextmanager
+def outputs_with_their_cycle(engine):
+  """While this is open, what a process publishes in a cycle is collected when that cycle ends.
+
+  The engine collects it when the same process is next started, which for a process that runs once per
+  camera frame is a whole frame later: everything downstream then works with results one cycle older than
+  on the road. Collected at once, each result keeps the time the engine gives it (the cycle's last input plus
+  the process's processing time) and takes its place in the engine's own time-ordered queue, so a process
+  never gets a result from after the message that starts its cycle, and nothing is handed out twice.
+
+  Yields the counts: cycles, and late, the messages that still only turned up at the next start. An engine
+  that does not step this way is not replayed."""
+  container = getattr(engine, "ProcessContainer", None)
+  if container is None or not all(callable(getattr(container, name, None)) for name in ("run_step", "get_output_msgs")):
+    raise RuntimeError("this build's replay engine does not step its processes in a way the gate can collect their results from")
+  original = container.run_step
+  counts = {"cycles": 0, "late": 0}
+
+  def run_step(self, msg, frs=None):
+    before = self.cnt
+    late = original(self, msg, frs)
+    if self.cnt == before:
+      return late
+    counts["cycles"] += 1
+    # what a process published while it started, before its first cycle, is not late
+    if before > 0:
+      counts["late"] += len(late)
+    return [*late, *self.get_output_msgs(self.last_input_log_mono_time)]
+
+  container.run_step = run_step
+  try:
+    yield counts
+  finally:
+    container.run_step = original
 
 
 def digest(data):
@@ -620,6 +727,7 @@ def run(job):
       arrays[f"meta/wire/{name}"] = np.array([1.0])
     meta["notes"] = replay.notes
     meta["device_params_applied"] = replay.applied_params
+    meta["cycles"] = replay.cycles
     meta["stages"] = stages
     meta["replayed_fingerprint"] = replay.replayed_fingerprint
     meta["car_params"] = {k: digest(v) for k, v in replay.car_params.items()}

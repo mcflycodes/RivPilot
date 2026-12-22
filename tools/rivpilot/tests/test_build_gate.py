@@ -1,4 +1,3 @@
-import collections
 import contextlib
 import hashlib
 import fcntl
@@ -2510,17 +2509,39 @@ class FakeGrant:
 
 
 class FakePid:
-  def __init__(self):
+  """The build's PID as far as the integral term goes: it integrates the error with its own gain."""
+
+  def __init__(self, k_i):
+    self.k_i, self.i, self.f = k_i, 0.0, 0.0
+
+  def reset(self):
     self.i, self.f = 0.0, 0.0
+
+  def update(self, error, feedforward):
+    self.f = feedforward
+    self.i += self.k_i * error
+    return self.i + self.f
 
 
 class FakeLongControl:
-  def __init__(self):
-    self.pid = FakePid()
-    self.running = True
+  """The build's controller: off and stopping reset the PID, regulating runs it."""
+  K_I = 1.0
 
-  def update(self):
-    self.pid.i = self.pid.i + 1.0 if self.running else 0.0
+  def __init__(self):
+    self.pid = FakePid(self.K_I)
+    self.long_control_state = "off"
+
+  def update(self, active=True, should_stop=False, error=1.0):
+    self.long_control_state = "off" if not active else "stopping" if should_stop else "pid"
+    if self.long_control_state != "pid":
+      self.pid.reset()
+      return 0.0
+    return self.pid.update(error, 0.0)
+
+
+class FakeControls:
+  def __init__(self):
+    self.sm = types.SimpleNamespace(logMonoTime={"selfdriveState": 0})
 
 
 def fake_module(test, name, **attrs):
@@ -2532,7 +2553,18 @@ def fake_module(test, name, **attrs):
   test.addCleanup(patcher.stop)
 
 
-class TestWarmStart(unittest.TestCase):
+class WarmStartCase(unittest.TestCase):
+  def setUp(self):
+    self.decisions = []
+    patcher = mock.patch.object(warm_start, "DECISIONS", self.decisions)
+    patcher.start()
+    self.addCleanup(patcher.stop)
+
+  def said(self, hook):
+    return [(d["applied"], d["why"]) for d in self.decisions if d["hook"] == hook]
+
+
+class TestWarmStart(WarmStartCase):
 
   def test_permission_is_held_through_start_up_only(self):
     grant = type("LateralGrant", (FakeGrant,), {})
@@ -2545,47 +2577,443 @@ class TestWarmStart(unittest.TestCase):
     g.update()
     self.assertEqual((g.granted, g.blocked), (False, True))
 
-  def test_integrator_follows_the_log_and_keeps_resets(self):
-    control = type("LongControl", (FakeLongControl,), {})
-    fake_module(self, "openpilot.selfdrive.controls.lib.longcontrol", LongControl=control)
-    warm_start.long_integrator({"i": [0.1, 0.2, 0.3]})
-    c = control()
-    seen = []
-    for running in (True, True, False, True, True):
-      c.running = running
-      c.update()
-      seen.append(c.pid.i)
-    self.assertEqual(seen, [0.1, 0.2, 0.0, 1.0, 2.0])
-
   def test_hooks_do_nothing_for_a_build_without_the_target(self):
     with mock.patch.object(warm_start.importlib, "import_module", side_effect=ImportError):
       warm_start.lateral_permission(True)
-      warm_start.long_integrator({"i": [0.0]})
+      warm_start.long_integrator({"i": 0.0, "at": 0, "until": 1, "trigger": "selfdriveState"})
+      warm_start.steer_channel({"channel": "angle"})
       self.assertFalse(warm_start.after_init("missing.module", "Missing", lambda _: None))
+    self.assertEqual([d["applied"] for d in self.decisions], [False, False])
+
+  def test_decisions_are_written_as_they_are_made(self):
+    with tempfile.TemporaryDirectory() as d:
+      path = Path(d) / "said.jsonl"
+      with mock.patch.object(warm_start, "REPORT", [str(path)]):
+        warm_start.tell("long_integrator", True)
+        warm_start.tell("steer_channel", False, "hands are on the wheel")
+      lines = [json.loads(line) for line in path.read_text().splitlines()]
+      self.assertEqual(lines, [{"hook": "long_integrator", "applied": True, "why": ""},
+                               {"hook": "steer_channel", "applied": False, "why": "hands are on the wheel"}])
+      hooks = {"card": {"lateral_permission": True, "steer_channel": {"channel": "angle"}}, "controlsd": {"long_integrator": {}}}
+      self.assertEqual(worker.hook_notes(hooks, path), ["warm start: long_integrator was applied once",
+                                                        "warm start: steer_channel was not applied: hands are on the wheel"])
+      # a hook that never reached its moment is said to be so, not taken as applied
+      self.assertEqual(worker.hook_notes(hooks, Path(d) / "nothing.jsonl"),
+                       ["warm start: long_integrator was not applied: the replay never reached the moment for it",
+                        "warm start: steer_channel was not applied: the replay never reached the moment for it"])
 
 
-class FakeBudget:
-  def __init__(self):
-    self.history = collections.deque(maxlen=4)
+MS = 1_000_000
 
-  def push(self, angle):
-    self.history.append(angle)
+
+class TestIntegralSeed(WarmStartCase):
+  """The integral term is taken from the recording once, in one control cycle before what is judged. After
+  that the build's own controller has it."""
+  SEED = {"i": 5.0, "at": 30 * MS, "until": 36 * MS, "trigger": "selfdriveState"}
+
+  def controller(self, k_i=1.0, seed=None, controls=True):
+    control = type("LongControl", (FakeLongControl,), {"K_I": k_i})
+    fake_module(self, "openpilot.selfdrive.controls.lib.longcontrol", LongControl=control,
+                LongCtrlState=types.SimpleNamespace(off="off", pid="pid", stopping="stopping"))
+    fake_module(self, "openpilot.selfdrive.controls.controlsd", **({"Controls": type("Controls", (FakeControls,), {})} if controls else {}))
+    warm_start.long_integrator(seed or self.SEED)
+    clock = sys.modules["openpilot.selfdrive.controls.controlsd"].Controls() if controls else None
+    return control(), clock
+
+  def drive(self, c, clock, cycles):
+    """cycles: (trigger time in ms, keyword arguments of the step). Returns the term after each."""
+    seen = []
+    for t, kwargs in cycles:
+      clock.sm.logMonoTime["selfdriveState"] = t * MS
+      c.update(**kwargs)
+      seen.append(c.pid.i)
+    return seen
+
+  def test_one_seed_in_the_recorded_cycle_then_the_build_integrates_by_itself(self):
+    c, clock = self.controller()
+    seen = self.drive(c, clock, [(t, {}) for t in (10, 20, 30, 40, 50)])
+    # its own term before, the recorded one in the cycle it was recorded in, its own steps from there
+    self.assertEqual(seen, [1.0, 2.0, 5.0, 6.0, 7.0])
+    self.assertEqual(self.said("long_integrator"), [(True, "")])
+
+  def test_a_changed_gain_changes_what_follows_the_seed(self):
+    outputs = {}
+    for k_i in (1.0, 3.0):
+      c, clock = self.controller(k_i=k_i)
+      self.drive(c, clock, [(t, {}) for t in (10, 20, 30)])
+      outputs[k_i] = [c.update(error=0.5) for _ in range(3)]
+    # the same seed, then each build's own gain: the recording does not stand in for the candidate's term
+    self.assertEqual(outputs[1.0], [5.5, 6.0, 6.5])
+    self.assertEqual(outputs[3.0], [6.5, 8.0, 9.5])
+
+  def test_resets_stay_resets_and_the_seed_is_never_given_again(self):
+    c, clock = self.controller()
+    seen = self.drive(c, clock, [(10, {}), (30, {}), (40, {"active": False}), (50, {}), (60, {"should_stop": True}), (70, {}), (30, {}), (35, {})])
+    # switched off and stopping zero the term; regulating again starts from zero, also when the clock shows
+    # the seed's own moment again
+    self.assertEqual(seen, [1.0, 5.0, 0.0, 1.0, 0.0, 1.0, 2.0, 3.0])
+    self.assertEqual(self.said("long_integrator"), [(True, "")])
+
+  def test_a_controller_that_is_not_regulating_at_that_moment_gets_no_seed_then_or_later(self):
+    for kwargs in ({"active": False}, {"should_stop": True}):
+      with self.subTest(**kwargs):
+        self.decisions.clear()
+        c, clock = self.controller()
+        seen = self.drive(c, clock, [(10, {}), (30, kwargs), (32, {}), (34, {}), (40, {})])
+        self.assertEqual(seen, [1.0, 0.0, 1.0, 2.0, 3.0])
+        self.assertEqual(self.said("long_integrator"), [(False, "the replayed controller was not regulating at the recorded moment")])
+
+  def test_no_cycle_at_the_recorded_moment_means_no_seed(self):
+    # triggers at uneven times: none falls in the span the recorded state came from
+    c, clock = self.controller()
+    seen = self.drive(c, clock, [(10, {}), (29, {}), (37, {}), (38, {}), (50, {})])
+    self.assertEqual(seen, [1.0, 2.0, 3.0, 4.0, 5.0])
+    self.assertEqual(self.said("long_integrator"), [(False, "no control cycle was replayed at the recorded moment")])
+
+  def test_the_first_cycle_in_the_span_takes_it_also_when_two_start_there(self):
+    c, clock = self.controller()
+    seen = self.drive(c, clock, [(10, {}), (30, {}), (30, {}), (36, {})])
+    self.assertEqual(seen, [1.0, 5.0, 6.0, 7.0])
+    c, clock = self.controller()
+    self.assertEqual(self.drive(c, clock, [(36, {}), (36, {})]), [5.0, 6.0])
+
+  def test_a_build_whose_cycle_time_cannot_be_read_gets_no_seed(self):
+    c, _ = self.controller(controls=False)
+    self.assertEqual([c.update() and c.pid.i for _ in range(3)], [1.0, 2.0, 3.0])
+    self.assertEqual(self.said("long_integrator"), [(False, "this build does not say when a control cycle started")])
+    # the time is there but not for this trigger: nothing is decided, nothing is set
+    self.decisions.clear()
+    c, clock = self.controller(seed={**self.SEED, "trigger": "another"})
+    self.assertEqual(self.drive(c, clock, [(30, {}), (40, {})]), [1.0, 2.0])
+    self.assertEqual(self.said("long_integrator"), [])
+
+  def test_on_the_controller_of_this_tree(self):
+    try:
+      from openpilot.selfdrive.controls.lib import longcontrol
+    except ImportError:
+      self.skipTest("this tree's controller cannot be imported here")
+    car = types.SimpleNamespace(brakePressed=False, cruiseState=types.SimpleNamespace(standstill=False), aEgo=0.0, vEgo=10.0)
+    outputs = {}
+    for k_i in (0.5, 2.0):
+      # one process, one seed: each build is its own replay
+      fake_module(self, "openpilot.selfdrive.controls.controlsd", Controls=type("Controls", (FakeControls,), {}))
+      with mock.patch.object(longcontrol.LongControl, "update", longcontrol.LongControl.update):
+        warm_start.long_integrator({**self.SEED, "i": 0.25})
+        clock = sys.modules["openpilot.selfdrive.controls.controlsd"].Controls()
+        tuning = types.SimpleNamespace(kiBP=[0.0], kiV=[k_i])
+        c = longcontrol.LongControl(types.SimpleNamespace(longitudinalTuning=tuning, stopAccel=-0.5), types.SimpleNamespace(enableGasInterceptor=False))
+        out = []
+        for t, active in ((10, True), (30, True), (40, True), (50, True), (60, False), (70, True)):
+          clock.sm.logMonoTime["selfdriveState"] = t * MS
+          out.append((round(float(c.update(active, car, 0.2, False, (-3.0, 2.0))), 5), round(float(c.pid.i), 5)))
+      outputs[k_i] = out
+      self.assertEqual(out[1][1], 0.25)
+      # switched off, it is zero, and regulating again it starts from zero: one of its own steps
+      self.assertEqual((out[4], out[5][1]), ((0.0, 0.0), round(k_i * 0.01 * 0.2, 5)))
+    # the term each build adds after the seed is its own
+    self.assertEqual([round(i - 0.25, 5) for _, i in outputs[0.5][2:4]], [0.001, 0.002])
+    self.assertEqual([round(i - 0.25, 5) for _, i in outputs[2.0][2:4]], [0.004, 0.008])
+    self.assertNotEqual(outputs[0.5][3][0], outputs[2.0][3][0])
+    self.assertEqual(self.said("long_integrator"), [(True, ""), (True, "")])
+
+
+def message(which, t_ms, **body):
+  return types.SimpleNamespace(logMonoTime=int(t_ms * MS), which=lambda: which, **{which: types.SimpleNamespace(**body)})
+
+
+class TestSeedEvidence(unittest.TestCase):
+  """What the worker takes from the recording for the seed, and what it refuses."""
+  BOUNDARY = 1000 * MS
+
+  def recording(self, states, triggers=(970, 980, 990, 1000, 1010)):
+    msgs = [message("selfdriveState", t) for t in triggers]
+    msgs += [message("controlsState", t, **{"uiAccelCmd": 0.1, "longControlState": "pid", **body}) for t, body in states]
+    return sorted(msgs, key=lambda m: m.logMonoTime)
+
+  def seed(self, msgs, boundary=BOUNDARY, trigger="selfdriveState"):
+    return worker.integral_seed(msgs, boundary, trigger)
+
+  def test_the_last_state_strictly_before_the_boundary_and_its_cycle(self):
+    terms = {973: 0.3, 983: 0.4, 994: 0.5, 1000: 0.6, 1004: 0.7}
+    msgs = self.recording([(t, {"uiAccelCmd": term}) for t, term in terms.items()])
+    seed, why = self.seed(msgs)
+    self.assertEqual((seed, why), ({"i": 0.5, "at": 990 * MS, "until": 994 * MS, "trigger": "selfdriveState"}, None))
+
+  def test_evidence_that_is_missing_stale_or_unfit_is_refused(self):
+    cases = {
+      "the recording has no controller state before the window": self.recording([(1004, {})]),
+      "the last recorded controller state before the window is stale": self.recording([(949, {})], triggers=(940, 990)),
+      "the last recorded controller state before the window belongs to no control cycle": self.recording([(994, {})], triggers=(960, 1000)),
+      "the recorded controller state does not carry the integral term": self.recording([(994, {"uiAccelCmd": "none"})]),
+      "the recorded controller was not regulating before the window, so its integral term was at rest":
+        self.recording([(994, {"longControlState": "stopping"})]),
+      "the recorded integral term is not a number": self.recording([(994, {"uiAccelCmd": float("nan")})]),
+    }
+    for why, msgs in cases.items():
+      with self.subTest(why=why):
+        self.assertEqual(self.seed(msgs), (None, why))
+    msgs = self.recording([(994, {})])
+    self.assertEqual(self.seed(msgs, boundary=None), (None, "the replay has no run-in before what is judged"))
+    self.assertEqual(self.seed(msgs, trigger=None), (None, "this build's replay engine does not say what starts a control cycle"))
+    # a state with no trigger before it at all
+    self.assertEqual(self.seed(self.recording([(994, {})], triggers=(996,)))[1],
+                     "the last recorded controller state before the window belongs to no control cycle")
+    # an earlier usable state does not stand in for a later one that is not
+    self.assertIsNone(self.seed(self.recording([(983, {}), (994, {"longControlState": "off"})]))[0])
+
+
+def rack(eac=2, error=0, hands=0, pressed=False, valid=True, toi_fault=False):
+  out = types.SimpleNamespace(steeringPressed=pressed, canValid=valid)
+  return types.SimpleNamespace(eac_status=eac, eac_error_code=error, hands_on_level=hands, toi_fault=toi_fault, out=out)
 
 
 class FakeController:
+  """The port's own rule for the channel, as far as starting goes: a fresh engagement takes the angle channel
+  only when the rack reports it free (1). A rack already steering on it (2) is not free."""
+  angle_supported = True
+
   def __init__(self):
-    self.lat_active_last, self.torque_active, self.angle_active, self.apply_angle_last = False, False, False, 0.0
-    self.rate_budget = FakeBudget()
+    self.lat_active_last, self.torque_active, self.hands_on = False, False, False
+
+  def update(self, CS, lat_active, actuators=None, now_nanos=0, angle_paused=False):
+    ready = CS.eac_status == 1 and CS.eac_error_code == 0
+    if not lat_active:
+      self.torque_active = False
+    elif angle_paused or (self.hands_on and CS.out.steeringPressed):
+      self.torque_active = True
+    elif not self.lat_active_last and not ready:
+      self.torque_active = True
+    self.lat_active_last = lat_active
+    return "torque" if self.torque_active else "angle" if lat_active else "off"
 
 
-class TestSteerChannelStart(unittest.TestCase):
-  def test_channel_and_last_angle_come_from_the_log(self):
-    controller = type("ExternalController", (FakeController,), {})
+class TestSteerChannelStart(WarmStartCase):
+  """A port started in the middle of a drive that was steering on the angle channel."""
+
+  def port(self, hook=True, base=FakeController):
+    controller = type("ExternalController", (base,), {})
     fake_module(self, "opendbc.car.rivian.ext_controller", ExternalController=controller)
-    warm_start.steer_channel({"torque": False, "angle": 12.5})
-    c = controller()
-    self.assertEqual((c.lat_active_last, c.torque_active, c.angle_active, c.apply_angle_last), (True, False, True, 12.5))
-    self.assertEqual(list(c.rate_budget.history), [12.5] * 4)
+    if hook:
+      warm_start.steer_channel({"channel": "angle"})
+    return controller()
+
+  def run_frames(self, c, frames):
+    """frames: (steering wanted, car state[, paused]). Returns the channel after each."""
+    return [c.update(frame[1], frame[0], None, 0, *frame[2:]) for frame in frames]
+
+  def test_without_it_the_port_takes_torque_and_stays_there(self):
+    c = self.port(hook=False)
+    self.assertEqual(self.run_frames(c, [(False, rack())] + [(True, rack())] * 3), ["off", "torque", "torque", "torque"])
+
+  def test_once_the_rack_is_seen_steering_on_angle_the_port_goes_on_with_it(self):
+    c = self.port()
+    self.assertEqual(self.run_frames(c, [(False, rack(eac=0))] * 2 + [(True, rack())] * 3), ["off", "off", "angle", "angle", "angle"])
+    self.assertEqual(self.said("steer_channel"), [(True, "")])
+
+  def test_it_waits_while_the_cars_messages_are_not_read_yet(self):
+    c = self.port()
+    frames = [(False, rack(eac=0))] + [(True, rack(eac=0))] * 2 + [(True, rack(valid=False))] + [(True, rack())] * 2
+    # the port's own choice until the rack's state is there, then the channel the rack is on
+    self.assertEqual(self.run_frames(c, frames), ["off", "torque", "torque", "torque", "angle", "angle"])
+    self.assertEqual(self.said("steer_channel"), [(True, "")])
+
+  def test_faults_hands_override_and_pause_end_it_for_good(self):
+    cases = {
+      "the rack reports a fault": [(True, rack(error=12))],
+      "the rack reports a fault ": [(True, rack(toi_fault=True))],
+      "hands are on the wheel": [(True, rack(hands=2))],
+      "hands are on the wheel ": [(True, rack(pressed=True))],
+      "the angle channel is paused": [(True, rack(), True)],
+    }
+    for why, first in cases.items():
+      with self.subTest(why=why):
+        self.decisions.clear()
+        c = self.port()
+        # a clean state right after changes nothing: the port keeps what its own rule chose
+        self.assertEqual(self.run_frames(c, [(False, rack())] + first + [(True, rack())] * 3)[-3:], ["torque"] * 3)
+        self.assertEqual(self.said("steer_channel"), [(False, why.strip())])
+    self.decisions.clear()
+    c = self.port()
+    c.hands_on = True
+    self.assertEqual(self.run_frames(c, [(True, rack())] * 2), ["torque", "torque"])
+    self.assertEqual(self.said("steer_channel"), [(False, "hands are on the wheel")])
+
+  def test_steering_switched_off_while_waiting_ends_it(self):
+    c = self.port()
+    frames = [(True, rack(eac=0)), (False, rack(eac=0)), (True, rack()), (True, rack())]
+    self.assertEqual(self.run_frames(c, frames), ["torque", "off", "torque", "torque"])
+    self.assertEqual(self.said("steer_channel"), [(False, "steering was switched off")])
+
+  def test_it_is_never_applied_a_second_time(self):
+    c = self.port()
+    frames = [(True, rack()), (True, rack()), (False, rack()), (True, rack()), (True, rack())]
+    # after it, switching off and on again is the port's own fresh engagement
+    self.assertEqual(self.run_frames(c, frames), ["angle", "angle", "off", "torque", "torque"])
+    self.assertEqual(self.said("steer_channel"), [(True, "")])
+
+  def test_only_in_the_first_second(self):
+    c = self.port()
+    frames = [(False, rack())] * warm_start.START_UP_FRAMES + [(True, rack())] * 2
+    self.assertEqual(self.run_frames(c, frames)[-2:], ["torque", "torque"])
+    self.assertEqual(self.said("steer_channel"), [(False, "the rack was not seen steering on the angle channel in the first second")])
+    # the last frame of that second still counts
+    self.decisions.clear()
+    c = self.port()
+    frames = [(False, rack())] * (warm_start.START_UP_FRAMES - 1) + [(True, rack())] * 2
+    self.assertEqual(self.run_frames(c, frames)[-2:], ["angle", "angle"])
+
+  def test_a_port_that_would_not_start_an_angle_request_there_is_left_alone(self):
+    c = self.port(base=type("Outside", (FakeController,), {"_angle_can_start": lambda self, CS: False}))
+    self.assertEqual(self.run_frames(c, [(True, rack())] * 2), ["torque", "torque"])
+    self.assertEqual(self.said("steer_channel"), [(False, "the wheel is where an angle request cannot start")])
+
+  def test_a_build_that_keeps_this_state_differently_is_left_alone(self):
+    class Other:
+      def update(self, CS, lat_active, *args):
+        return "its own"
+
+    c = self.port(base=Other)
+    self.assertEqual(self.run_frames(c, [(True, rack())] * 2), ["its own", "its own"])
+    self.assertEqual(self.said("steer_channel"), [(False, "the steering controller of this build keeps its state differently")])
+    self.decisions.clear()
+    c = self.port(base=type("Blind", (FakeController,), {"update": Other.update}))
+    self.assertEqual(self.run_frames(c, [(True, types.SimpleNamespace())] * 2), ["its own", "its own"])
+    self.assertEqual(self.said("steer_channel"), [(False, "the car state of this build does not say what the rack is doing")])
+
+
+class MiniContainer:
+  """Steps the way the replay engine's does: what a cycle published is handed out when the same process is
+  next started, stamped with the time of the inputs of the cycle that made it."""
+  work: dict = {}
+
+  def __init__(self, name, pubs, trigger, processing_ms):
+    self.name, self.pubs, self.trigger, self.processing = name, pubs, trigger, int(processing_ms * MS)
+    self.msg_queue, self.published = [], []
+    self.last_input_log_mono_time, self.cnt = -1, 0
+
+  def get_output_msgs(self, start_time):
+    out = [types.SimpleNamespace(logMonoTime=start_time + self.processing, which=lambda w=which: w, body=body) for which, body in self.published]
+    self.published = []
+    return out
+
+  def run_step(self, msg, frs):
+    self.msg_queue.append(msg)
+    if msg.which() != self.trigger:
+      return []
+    out = self.get_output_msgs(self.last_input_log_mono_time)
+    self.last_input_log_mono_time = max([self.last_input_log_mono_time] + [m.logMonoTime for m in self.msg_queue])
+    self.published.extend(self.work[self.name](self.msg_queue))
+    self.msg_queue = []
+    self.cnt += 1
+    return out
+
+
+def mini_replay(containers, external):
+  """The engine's loop: recorded messages and the processes' own, each handed on in time order."""
+  import heapq
+  external = sorted(external, key=lambda m: m.logMonoTime)
+  internal, heap, log = [], [], []
+  pubs = {pub for c in containers for pub in c.pubs}
+  while external or (heap and not all(len(c.msg_queue) == 0 for c in containers)):
+    if not heap or (external and external[0].logMonoTime < heap[0][0]):
+      msg = external.pop(0)
+    else:
+      msg = internal[heapq.heappop(heap)[1]]
+    for c in containers:
+      if msg.which() in c.pubs:
+        out = c.run_step(msg, None)
+        for m in out:
+          if m.which() in pubs:
+            internal.append(m)
+            heapq.heappush(heap, (m.logMonoTime, len(internal) - 1))
+        log.extend(out)
+  for c in containers:
+    log.extend(c.get_output_msgs(c.last_input_log_mono_time))
+  return log
+
+
+class TestOutputsWithTheirCycle(unittest.TestCase):
+  """A producer that runs once per camera frame and a consumer that runs more often and uses its results."""
+
+  def replay(self, frames, ticks, collected=True, processing_ms=1):
+    used = []
+
+    def plan(queue):
+      return [("plan", {"of": queue[-1].logMonoTime})]
+
+    def control(queue):
+      plans = [m for m in queue if m.which() == "plan"]
+      if plans:
+        self.latest = plans[-1]
+      used.append((queue[-1].logMonoTime, getattr(self, "latest", None)))
+      return [("control", {"at": queue[-1].logMonoTime})]
+
+    self.latest = None
+    container = type("ProcessContainer", (MiniContainer,), {"work": {"planner": plan, "controls": control}})
+    engine = types.SimpleNamespace(ProcessContainer=container)
+    containers = [container("planner", ["frame"], "frame", processing_ms), container("controls", ["tick", "plan"], "tick", 1)]
+    external = [types.SimpleNamespace(logMonoTime=int(t * MS), which=lambda w=w: w) for w, times in (("frame", frames), ("tick", ticks)) for t in times]
+    if not collected:
+      return mini_replay(containers, external), used, None
+    with worker.outputs_with_their_cycle(engine) as counts:
+      log = mini_replay(containers, external)
+    self.assertIs(container.run_step, MiniContainer.run_step)
+    return log, used, counts
+
+  def check(self, frames, ticks, processing_ms=1):
+    log, used, counts = self.replay(frames, ticks, processing_ms=processing_ms)
+    stamps = sorted(int(f * MS) + int(processing_ms * MS) for f in frames)
+    for at, plan in used:
+      eligible = [s for s in stamps if s <= at]
+      with self.subTest(at=at):
+        # the newest result made by then, never one from after the message that started the cycle
+        self.assertEqual(plan.logMonoTime if plan else None, eligible[-1] if eligible else None)
+    # every result once: none lost, the last cycle's included, none twice
+    plans = [m.body["of"] for m in log if m.which() == "plan"]
+    self.assertEqual(sorted(plans), sorted(int(f * MS) for f in frames))
+    controls = [m.body["at"] for m in log if m.which() == "control"]
+    self.assertEqual(sorted(controls), sorted(int(t * MS) for t in ticks))
+    self.assertEqual((counts["cycles"], counts["late"]), (len(frames) + len(ticks), 0))
+    return log, used
+
+  def test_the_engines_own_way_hands_results_on_a_cycle_late(self):
+    _, used, _ = self.replay([0, 50, 100, 150], [10, 20, 60, 70, 110, 160], collected=False)
+    self.assertEqual([plan.body["of"] // MS if plan else None for _, plan in used], [None, None, 0, 0, 50, 100])
+
+  def test_each_cycle_gets_the_newest_result_made_by_then(self):
+    _, used = self.check([0, 50, 100, 150], [10, 20, 60, 70, 110, 160])
+    self.assertEqual([plan.body["of"] // MS for _, plan in used], [0, 0, 50, 50, 100, 150])
+
+  def test_uneven_and_equal_times(self):
+    # a result stamped exactly when a cycle starts is there for it; one stamped after is not
+    self.check([0, 50, 100], [1, 51, 51, 100, 100.5, 101], processing_ms=1)
+    self.check([0, 7, 8, 90, 91, 300], [0, 3, 8, 9, 9, 88, 92, 250, 301, 302], processing_ms=1)
+    self.check([0, 50], [0, 20, 49, 50, 69, 70, 71], processing_ms=20)
+    # two frames at the same time, and a consumer that never runs after the last result
+    self.check([0, 50, 50, 100], [10, 60, 90])
+    self.check([10, 20], [])
+
+  def test_what_only_turns_up_at_the_next_start_is_counted(self):
+    class Slow(MiniContainer):
+      """Publishes after its cycle has ended, as a process with a thread of its own could."""
+
+      def get_output_msgs(self, start_time):
+        if self.cnt and not getattr(self, "asked", False):
+          self.asked = True
+          return []
+        self.asked = False
+        return super().get_output_msgs(start_time)
+
+    container = type("ProcessContainer", (Slow,), {"work": {"planner": lambda queue: [("plan", {})]}})
+    with worker.outputs_with_their_cycle(types.SimpleNamespace(ProcessContainer=container)) as counts:
+      mini_replay([container("planner", ["frame"], "frame", 1)], [types.SimpleNamespace(logMonoTime=t * MS, which=lambda: "frame") for t in (0, 50, 100)])
+    self.assertEqual((counts["cycles"], counts["late"]), (3, 2))
+
+  def test_an_engine_that_steps_differently_is_not_replayed(self):
+    for engine in (types.SimpleNamespace(), types.SimpleNamespace(ProcessContainer=type("ProcessContainer", (), {"run_step": lambda self, msg, frs: []}))):
+      with self.assertRaisesRegex(RuntimeError, "does not step its processes"):
+        with worker.outputs_with_their_cycle(engine):
+          pass
 
 
 @unittest.skipUnless(os.environ.get("RIVPILOT_GATE_PUBLIC_SEGMENT"), "set RIVPILOT_GATE_PUBLIC_SEGMENT=1 to replay a public segment (built tree and network)")
@@ -2631,6 +3059,8 @@ class TestPublicSegment(unittest.TestCase):
         self.assertEqual(set(meta["car_params_given"]), {"radard", "plannerd", "controlsd", "paramsd"})
         self.assertTrue(all(given == meta["car_params"] for given in meta["car_params_given"].values()))
         self.assertEqual(set(meta["car_params"]), {"CarParams", "CarParamsSP"})
+        # the processes' results were collected as their cycles ended, and none turned up late
+        self.assertGreater(meta["cycles"], 10000)
         # the engine's own step ran for each of them, and its CarParams was kept out of their params
         self.assertEqual(set(meta["car_params_withheld"]), set(meta["car_params_given"]))
         self.assertTrue(all(keys == ["CarParams", "CarParamsSP"] for keys in meta["car_params_withheld"].values()))
