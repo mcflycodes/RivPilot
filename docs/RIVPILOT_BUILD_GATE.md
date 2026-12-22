@@ -284,7 +284,8 @@ written the same way, with a value that is not a number as `null`.
 A recording holds its sources interleaved, each message where the logger got it, and the worker merges them by
 time. Before it does, each source's own messages have to be in the order of their times: a recording in which
 one source goes back in time is refused (the scenario is NOT RUN), and so is a replay whose outputs do. Sorting
-them would make a series that nobody published.
+them would make a series that nobody published. The frames a build sends are looked at as one source, message by
+message, before they are taken apart into one series for each signal.
 
 For every scenario and each build the gate runs, on the recorded inputs:
 
@@ -427,7 +428,12 @@ length and checksum, from the first control cycles of the replay and no later mo
   mark (a recording with the mark and without the drive's first minutes is not the drive); no two model
   messages replayed lie more than a second apart; and the car's valid messages that carry frames begin within 0.1 s of the
   mark and have no hole of more than 0.1 s up to the last model message (a message of the bus with no frame in
-  it covers nothing). The bounds are several times what
+  it covers nothing). This shows that the logger had the car's buses throughout. It is not asked of the two
+  frames the reader reads, or of their bus alone: both frames come at a steady rate on one bus (they are
+  periodic, not sent on an event), and in recordings of this car, public ones included, that bus is silent
+  for a while near the start of a drive while the other buses go on, so a bound for it has to be set from more recordings
+  than were looked at. A recording that lost that one bus for a while mid-drive and kept the others would not
+  be found. The bounds are several times what
   recordings of this car show. Nothing a planner published is taken as evidence: a speed shared with the
   recorded planner says nothing of a limit that is held and not yet binding, and two planners may agree for
   a moment and hold different limits. A replay that begins mid-drive, as every window with a pre-roll of
@@ -467,6 +473,15 @@ A vehicle ahead is one the radar shows in a message that is valid. A range in a 
 not a measurement: no gap, clearance or contact is taken from it, and where it is the message at the step the
 truck came to rest, the gap it stopped at is not known and the scenario is `INVALID` unless the manifest names
 the gap (`stop_gap_m`).
+
+A step of the comparison holds the last sample before it, and what happened when is said by the sources' own
+samples at their own times. The truck came to rest at the car's first sample below the rest speed, and the
+gap is the radar's in the message in force at that moment, not in a later one the step holds. A press of the
+brake lasts from the car's first sample with it pressed to its first without, and the request is back from
+the first frame in force after the press to the first that is not, or to the moment of rest: a press from
+6.001 s to 7.005 s covers a hundred steps and is longer than a second. A press after the last step and
+inside the window counts. And two builds read one recording when they have its messages sample for sample,
+at the same times, each valid or not in both, not only the same values at the steps.
 
 Times are whole nanoseconds, as a recording has them, and are counted as such by the worker that cuts the
 window out of the recording and by the comparison alike: a sample exactly at the edge of a window, or at the

@@ -295,6 +295,10 @@ def envelope_valid(m):
 
 
 def extract(msgs, prefix, wire, wanted=None):
+  # Each source in its own order, before anything is taken apart: a message of frames to send is split into one
+  # series for each signal it carries, and a frame message that went back in time would leave signals that each
+  # look in order, or one that is found out of order with no word of which message it came in.
+  source_order(msgs, "the recording's" if prefix == "log" else "the replay's")
   series, wire_series = Series(prefix), Series(prefix + "/wire")
   columns = {}
   for m in msgs:
@@ -339,10 +343,10 @@ def ns_of(seconds):
   return int(round(float(seconds) * 1e9))
 
 
-OUT_OF_ORDER = "the recording's {which} messages go back in time ({count} times): a source's own messages are in the order of their times"
+OUT_OF_ORDER = "{whose} {which} messages go back in time ({count} times): a source's own messages are in the order of their times"
 
 
-def source_order(msgs):
+def source_order(msgs, whose="the recording's"):
   """Refuse messages in which one source goes back in time. A recording holds its sources interleaved, each
   message where the logger got it, so a message of one source after a later one of another is how recordings
   are; they are merged by time for the replay. One source's own messages are in the order it sent them, and a
@@ -355,7 +359,7 @@ def source_order(msgs):
     last[which] = max(t, last.get(which, t))
   if back:
     which = sorted(back)[0]
-    raise RuntimeError(OUT_OF_ORDER.format(which=which, count=back[which]))
+    raise RuntimeError(OUT_OF_ORDER.format(whose=whose, which=which, count=back[which]))
 
 
 def load_messages(segments, t0, t1, cut=None, extent=None):

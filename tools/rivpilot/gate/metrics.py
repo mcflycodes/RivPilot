@@ -119,21 +119,47 @@ def lead_seen(sig: Signals, grid: np.ndarray, prefix: str) -> np.ndarray:
   return truthy(sig.on(grid, prefix, "radarState", "lead0.status")) & truthy(sig.on(grid, prefix, "radarState", "msgValid"))
 
 
-def moving_brake(sig: Signals, grid: np.ndarray) -> np.ndarray:
+def native_runs(t: np.ndarray, mask: np.ndarray) -> list[tuple[int, int | None]]:
+  """The stretches over which a source's own samples say a thing: (the time of the first sample that says it, the
+  time of the first sample after it that does not), in ns; None for a stretch the source never ends. A stretch
+  is as long as the source says, from the sample that begins it to the sample that ends it, wherever the steps
+  of the comparison fall."""
+  sent = ns(t)
+  return [(int(sent[a]), int(sent[b]) if b < len(sent) else None) for a, b in runs(np.asarray(mask, dtype=bool))]
+
+
+def spanning(stretches: list[tuple[int, int | None]], lo: int, hi: int) -> tuple[int, int | None] | None:
+  """The stretches that have a part in [lo, hi], taken as one: from the first's beginning to the last's end."""
+  hit = [(a, b) for a, b in stretches if a <= hi and (b is None or b > lo)]
+  if not hit:
+    return None
+  return hit[0][0], hit[-1][1]
+
+
+def moving_pressed(sig: Signals) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+  """(times, brake pressed, brake pressed while the truck moves), of the car's own samples."""
+  t, pressed = sig.raw("log", "carState", "brakePressed")
+  _, speed = sig.raw("log", "carState", "vEgo")
+  if len(t) == 0 or not len(t) == len(pressed) == len(speed):
+    return np.zeros(0), np.zeros(0, dtype=bool), np.zeros(0, dtype=bool)
+  return t, truthy(pressed), truthy(pressed) & (speed >= REST_SPEED)
+
+
+def moving_brake(sig: Signals, grid: np.ndarray, until: float | None = None) -> np.ndarray:
   """The steps in which the driver braked while the recorded truck moved, by the car's own samples and not by
   the last of them a step holds: a sample between two steps with the brake pressed at a speed the truck is not
   at rest at is the driver braking a moving truck, whatever the step after it holds. Each such sample counts
-  for the first step at or after it, which is the first that knows of it."""
-  t, pressed = sig.raw("log", "carState", "brakePressed")
-  _, speed = sig.raw("log", "carState", "vEgo")
+  for the first step at or after it, which is the first that knows of it; one after the last step and inside
+  the window (until: the window's end) counts for the last step, which is all of the window that is left."""
+  t, _, hit = moving_pressed(sig)
   out = np.zeros(len(grid), dtype=bool)
-  if len(t) == 0 or len(grid) == 0 or not len(t) == len(pressed) == len(speed):
+  if len(t) == 0 or len(grid) == 0:
     return out
   steps, sent = ns(grid), ns(t)
-  # (a sample at or before the first step is what that step holds, and is there by the steps themselves; one
-  # after the last step is after the window)
-  hit = truthy(pressed) & (speed >= REST_SPEED) & (sent > steps[0]) & (sent <= steps[-1])
-  out[np.searchsorted(steps, sent[hit], side="left")] = True
+  end = int(steps[-1]) if until is None else max(ns_of(until), int(steps[-1]))
+  # (a sample at or before the first step is what that step holds, and is there by the steps themselves)
+  hit = hit & (sent > steps[0]) & (sent <= end)
+  out[np.minimum(np.searchsorted(steps, sent[hit], side="left"), len(grid) - 1)] = True
   return out
 
 
@@ -264,6 +290,21 @@ class Scene:
     if self.rest is not None:
       moving_again = np.flatnonzero(self.v[self.rest:] > REST_SPEED)
       self.depart = self.rest + int(moving_again[0]) if len(moving_again) else len(grid)
+    # The moment the car itself says it came to rest: the first of its samples below the rest speed in the
+    # step the truck is first at rest at. A step holds the last sample before it, and between that sample and
+    # the step other sources go on speaking: what was in force when the truck came to rest is what was in
+    # force at this moment, not what a step two milliseconds later holds.
+    self.rest_ns: int | None = None
+    if self.rest is not None:
+      t_car, v_car = sig.raw("log", "carState", "vEgo")
+      held = int(np.searchsorted(ns(t_car), ns(grid[self.rest]), side="right")) - 1 if len(t_car) else -1
+      if held >= 0:
+        after = int(ns(grid[self.rest - 1])) if self.rest > 0 else None
+        while after is not None and held > 0 and int(ns(t_car[held - 1])) > after and np.nan_to_num(v_car[held - 1]) < REST_SPEED:
+          held -= 1
+        self.rest_ns = int(ns(t_car[held]))
+      else:
+        self.rest_ns = int(ns(grid[self.rest]))
     # Where the driver took over braking. A short press the system resumed after is a blip, and the approach
     # that follows it is still judged. Anything else is the takeover: a press longer than BLIP_MAX_S is the
     # driver braking even when the system comes back afterwards, and a request that is in force again for
@@ -294,23 +335,21 @@ class Scene:
         # a blip, and naming it would end the approach there and leave what the system did afterwards,
         # clearance included, unjudged.
         start, stop = next((a, b) for a, b in runs(self.brake) if a <= self.takeover < b)
-        last = len(grid) if self.rest is None else self.rest  # (before the truck is at rest: the step it rests at is not the system resuming)
-        resume = max(int(round(RESUME_S * GRID_HZ)), 1)
-        if (stop - start) * DT <= BLIP_MAX_S and any(b - a >= resume for a, b in runs(self.logged_on[min(stop, last):last])):
-          self.problems.append(f"takeover_t names a press of the brake of {(stop - start) * DT:.2f} s after which the system resumed: "
+        long, resumed, lasted = self._press(sig, start, stop, moving=False)
+        if not long and resumed:
+          self.problems.append(f"takeover_t names a press of the brake of {lasted:.2f} s after which the system resumed: "
                                + "that is not the driver taking over")
           self.takeover = None
     if self.takeover is None:
-      last = len(grid) if self.rest is None else self.rest  # (before the truck is at rest: the step it rests at is not the system resuming)
-      resume = max(int(round(RESUME_S * GRID_HZ)), 1)
       # (down to the speed the truck is at rest below: a press in its last metre is the driver stopping it, and
       # a press while it stands is not)
       # (by every sample of the car and not only the one a step holds: moving_brake)
-      for start, stop in runs((self.brake & (self.v >= REST_SPEED)) | moving_brake(sig, grid)):
+      # (and to the window's end: a press after its last step is in the window)
+      for start, stop in runs((self.brake & (self.v >= REST_SPEED)) | moving_brake(sig, grid, t1)):
         if self.rest is not None and start > self.rest:
           break
-        resumed = any(b - a >= resume for a, b in runs(self.logged_on[min(stop, last):last]))
-        if (stop - start) * DT > BLIP_MAX_S or not resumed:
+        long, resumed, _ = self._press(sig, start, stop, moving=True)
+        if long or not resumed:
           self.takeover = start
           break
 
@@ -336,13 +375,23 @@ class Scene:
       room = sig.on(grid, "log", "radarState", "lead0.dRel")
       seen = lead_seen(sig, grid, "log") & np.isfinite(room)
       said = truthy(sig.on(grid, "log", "radarState", "lead0.status")) & np.isfinite(room)
-      gap = float(room[self.rest]) if seen[self.rest] else None
+      # The radar's message in force at the moment the car came to rest (rest_ns), not the one a step holds: a
+      # later message that reaches the step first says where the vehicle was after the truck had stopped, and
+      # where the one in force at the stop is not valid it is that one the gap is not known from.
+      t_radar, range_radar = sig.raw("log", "radarState", "lead0.dRel")
+      _, status_radar = sig.raw("log", "radarState", "lead0.status")
+      _, valid_radar = sig.raw("log", "radarState", "msgValid")
+      at = int(np.searchsorted(ns(t_radar), self.rest_ns, side="right")) - 1 if len(t_radar) and self.rest_ns is not None else -1
+      whole = at >= 0 and len(status_radar) == len(valid_radar) == len(t_radar)
+      shown = bool(whole and truthy(status_radar[at:at + 1])[0] and np.isfinite(range_radar[at]))
+      measured = bool(shown and truthy(valid_radar[at:at + 1])[0])
+      gap = float(range_radar[at]) if measured else None
       # The radar showing nothing at the one step the truck came to rest at does not say that nothing was
       # ahead: a vehicle it shows shortly before or after that step was there in between. What the gap was at
       # rest is then not known. None is made up for it, and the stop is not judged as one with open road
       # ahead either, which would leave contact and clearance unmeasured: it is a problem of the scenario.
       near = slice(max(self.rest - int(round(LEAD_LOST_S * GRID_HZ)), 0), self.rest + int(round(LEAD_LOST_S * GRID_HZ)) + 1)
-      if gap is None and said[self.rest]:
+      if gap is None and (shown or said[self.rest]):
         # (and a vehicle it shows at that step in a message that is not valid is not a gap that was measured)
         self.problems.append("the recording's radar message at the step the truck came to rest is not valid: the gap it stopped at is not "
                              + "known (stop_gap_m names it)")
@@ -350,6 +399,37 @@ class Scene:
         self.problems.append(f"the recording's radar shows no vehicle ahead at the step the truck came to rest and one within {LEAD_LOST_S:.0f} s "
                              + "of it: the gap it stopped at is not known (stop_gap_m names it)")
     self.gap = gap
+
+  def _press(self, sig: Signals, start: int, stop: int, moving: bool) -> tuple[bool, bool, float]:
+    """(whether the press that covers steps [start, stop) lasted longer than BLIP_MAX_S, whether the recorded
+    system resumed after it for RESUME_S before the truck came to rest, how long it lasted in s).
+
+    Both by the sources' own samples. A press lasts from the car's first sample with the brake pressed to its
+    first without, and the request is in force again from the first frame that says so to the first that does
+    not, or to the moment the car came to rest (the window's end where it does not). The steps round both: a
+    press from 6.001 s to 7.005 s covers a hundred steps and is longer than a second. moving: the press is
+    the driver braking while the truck moves (a press that goes on once it stands ends where it stands)."""
+    grid = self.grid
+    w1 = ns_of(window_of(self.scenario)[1])
+    lo = int(ns(grid[start])) - STEP_NS + 1
+    hi = max(int(ns(grid[stop - 1])), w1) if stop == len(grid) else int(ns(grid[stop - 1]))
+    t, pressed, pressed_moving = moving_pressed(sig)
+    press = spanning(native_runs(t, pressed_moving if moving else pressed), lo, hi)
+    if press is None:
+      # no sample of the car says it: by the steps, as far as they go
+      press = (int(ns(grid[start])), int(ns(grid[stop])) if stop < len(grid) else None)
+    began, ended = press
+    limit = self.rest_ns if self.rest_ns is not None else w1  # the step it rests at is not the system resuming
+    lasted = (ended if ended is not None else w1) - began
+    t_wire, enable = sig.raw("log", "wire/accel", "enable")
+    resumed = False
+    if ended is not None and len(t_wire):
+      for a, b in native_runs(t_wire, enable == 1.0):
+        first, last = max(a, ended), min(limit if b is None else b, limit)
+        if last - first >= ns_of(RESUME_S):
+          resumed = True
+          break
+    return lasted > ns_of(BLIP_MAX_S), resumed, lasted / 1e9
 
   def _index(self, t) -> int | None:
     if t is None:
@@ -684,6 +764,28 @@ def same_recording(base: Signals, cand: Signals, scenario: Mapping) -> list[str]
     b, c = base.on(grid, "log", name, column), cand.on(grid, "log", name, column)
     if not np.array_equal(np.isfinite(b), np.isfinite(c)) or np.nanmax(np.abs(np.nan_to_num(b) - np.nan_to_num(c)), initial=0.0) > tolerance:
       out.append(f"the two builds read log/{name}/{column} of the recording differently")
+  # And sample for sample, not only what a step holds: the same messages at the same times, each valid or not
+  # in both. A press of the brake between two steps, a message that is not valid, a sample a nanosecond
+  # elsewhere are part of what a limit or a scene reads (the moment of rest, the driver's braking, the gap),
+  # and two builds that do not have them alike did not read one recording.
+  w0, w1 = window_of(scenario)
+  for name in dict.fromkeys(name for name, _, _ in pairs):
+    columns = [(column, tolerance) for other, column, tolerance in pairs if other == name] + [("msgValid", 0.0)]
+    (tb, _), (tc, _) = base.raw("log", name, "t"), cand.raw("log", name, "t")
+    kb, kc = in_force(tb, w0, w1) if len(tb) else np.zeros(0, dtype=bool), in_force(tc, w0, w1) if len(tc) else np.zeros(0, dtype=bool)
+    if not np.array_equal(ns(tb[kb]) if len(tb) else np.zeros(0), ns(tc[kc]) if len(tc) else np.zeros(0)):
+      out.append(f"the two builds have the messages of log/{name} of the recording at different times, or not the same ones")
+      continue
+    for column, tolerance in columns:
+      (_, b), (_, c) = base.raw("log", name, column), cand.raw("log", name, column)
+      if len(b) != len(tb) or len(c) != len(tc):
+        if len(b) != len(c):
+          out.append(f"the two builds read log/{name}/{column} of the recording differently")
+        continue
+      b, c = b[kb], c[kc]
+      differs = not np.array_equal(np.isfinite(b), np.isfinite(c)) or np.nanmax(np.abs(np.nan_to_num(b) - np.nan_to_num(c)), initial=0.0) > tolerance
+      if differs and f"the two builds read log/{name}/{column} of the recording differently" not in out:
+        out.append(f"the two builds read log/{name}/{column} of the recording differently")
   return out
 
 
