@@ -11,8 +11,12 @@ checkout (its staging code is the reference the server is held to); the link nee
 Every backend that keeps model state commits a frame's new state in one step, and only after everything the frame
 produced has been checked: a frame that is rejected leaves the state exactly as it was.
 """
+import codecs
+import dataclasses
 import hashlib
 import importlib
+import io
+import pickle
 import re
 import sys
 import tempfile
@@ -168,6 +172,46 @@ def layout_from_spec(spec: Any, name: str) -> Layout:
   return Layout(name=name, warped_shape=tuple(spec.warped_shape), packed_nelem=int(spec.packed_nelem),
                 output_nelem=int(spec.output_nelem), hidden_range=spec.hidden_range,
                 output_slices=_resolve_slices(spec.output_slices, int(spec.output_nelem)))
+
+
+class _SlicesOnly(pickle.Unpickler):
+  """An unpickler that makes slices and nothing else. A model file carries its output slices as a pickle, and a pickle
+  can name anything to be called: this one may name the slice, and whatever else it names is refused, not run."""
+
+  def find_class(self, module: str, name: str) -> Any:
+    if (module, name) in (('builtins', 'slice'), ('__builtin__', 'slice')):   # the second is the name an older pickle gives it
+      return slice
+    raise pickle.UnpicklingError(f"its output slices name {module}.{name}, and only a slice may be named there")
+
+
+def read_slices(raw: Any) -> dict:
+  """A model file's output slices from its metadata, as openpilot writes them (a base64 pickle), with nothing run."""
+  if not isinstance(raw, str):
+    raise ValueError('it carries no output slices')
+  slices = _SlicesOnly(io.BytesIO(codecs.decode(raw.encode(), 'base64'))).load()
+  if not isinstance(slices, dict):
+    raise ValueError('its output slices are not a map of names to slices')
+  return slices
+
+
+def local_spec(onnx_path: str | Path, jetlink_dir: str | Path | None, sha256: str, nbytes: int) -> Any:
+  """What a model file says of itself, read here as JetLink's server would derive it and before the file is offered
+  to one: its inputs, its outputs and its slices. The pinned checkout's own reader walks the graph's description;
+  the slices are read by read_slices, since the file may be one nobody has a hash for. A file that cannot be read
+  so is not a model a server could be asked for, and is refused for that."""
+  try:
+    meta = import_jetlink(jetlink_dir, 'jetlink.onnx_meta').parse_file(str(onnx_path))
+    module = import_jetlink(jetlink_dir, 'jetlink.spec')
+    spec = module.ModelSpec(sha256=sha256, nbytes=nbytes, frame_skip=module.DEFAULT_FRAME_SKIP, input_shapes=dict(meta.inputs),
+                            output_shapes=dict(meta.outputs), output_slices=read_slices(meta.props.get('output_slices')), checkpoint=meta.model_checkpoint)
+    spec = dataclasses.replace(spec, extra_inputs=spec.extra_input_names)
+    layout_from_spec(spec, Path(onnx_path).stem)   # its frames, inputs and outputs can all be laid out, or it is refused here
+    return spec
+  except BackendError as e:
+    raise BackendError(f"{Path(onnx_path).name} is not a model a server can be asked for: {e}") from e
+  except Exception as e:   # whatever a file that is not a driving model makes its readers raise
+    said = str(e).strip().splitlines()[0] if str(e).strip() else ''
+    raise BackendError(f"{Path(onnx_path).name} is not a model a server can be asked for: {type(e).__name__}: {said}") from e
 
 
 def _held_to_pin(name: str | None, checkpoint: Any, output_nelem: int | None, kind: str | None, nbytes: Any = None) -> None:
@@ -483,7 +527,7 @@ class LinkBackend(Backend):
 
   def __init__(self, host: str, port: int, sha256: str, nbytes: int, jetlink_dir: str | Path | None, onnx_path: str | Path | None = None,
                name: str = 'link', build_timeout: float = 900.0, progress: Callable[[str, float, str], None] | None = None,
-               stand_in: bool = False):
+               stand_in: bool = False, frames: tuple[tuple[int, ...], int] | None = None):
     if not isinstance(sha256, str) or not SHA256.fullmatch(sha256) or isinstance(nbytes, bool) or not isinstance(nbytes, int) or nbytes <= 0:
       raise BackendError('a model is asked of a server by its sha256 (64 hex digits) and its size in bytes')
     if (sha256 == SYNTHETIC_SHA256) != stand_in:
@@ -495,6 +539,16 @@ class LinkBackend(Backend):
     _pinned_protocol(self.protocol)
     self.link_error = import_jetlink(jetlink_dir, 'jetlink.transport.base').LinkError
     package = import_jetlink(jetlink_dir)
+    if onnx_path is not None:
+      # A file given here is what a server that lacks the model is sent. What can be told of it here is told before
+      # any server is reached: that it is a model at all, that it is the pinned one's kind if it runs under a pinned
+      # name, and that the frames to be sent (`frames`: their shape and the width of the packed inputs) are its own.
+      # With no file the model is known by its hash alone, and the server's spec is the first word on it.
+      spec = local_spec(onnx_path, jetlink_dir, sha256, nbytes)
+      _held_to_pin(name, spec.checkpoint, int(spec.output_nelem), 'stateful' if spec.stateful else 'queued', nbytes)
+      if frames is not None and (tuple(frames[0]), int(frames[1])) != (tuple(spec.warped_shape), int(spec.packed_nelem)):
+        raise BackendError(f"the frames to send are {tuple(frames[0])} with {frames[1]} packed inputs, and {Path(onnx_path).name} takes "
+                           + f"{tuple(spec.warped_shape)} with {int(spec.packed_nelem)}")
     try:
       self.client = client_module.JetlinkClient.open_tcp(host, port, name='rivpilot-jetlink-bench')
       hello = self.client.hello()

@@ -167,7 +167,7 @@ def _identity(args, pinned: dict) -> tuple[str | None, int | None, dict[str, str
   return args.sha256, args.nbytes, hashes or ({'onnx': args.sha256} if args.sha256 else {})
 
 
-def _backend(args, pinned: dict) -> tuple[Backend, dict[str, str], str]:
+def _backend(args, pinned: dict, frames: tuple[tuple[int, ...], int] | None = None) -> tuple[Backend, dict[str, str], str]:
   """The backend, the sha256 of each model file, and how those hashes are known to be the model that ran."""
   synthetic = {'synthetic': SYNTHETIC_SHA256}
   if args.stand_in and (args.backend != 'link' or args.model or args.onnx or args.sha256 or args.nbytes or args.allow_unpinned):
@@ -195,14 +195,17 @@ def _backend(args, pinned: dict) -> tuple[Backend, dict[str, str], str]:
     raise SystemExit("the synthetic model's hash is reserved for this tool's stand-in: ask for it with --stand-in")
   # Hashing a local file shows the file is the pinned one. It does not show what the server computes with: that
   # the server holds this hash is the server's word, whether or not the file was uploaded from here.
-  return LinkBackend(args.host, args.port, sha256, nbytes, args.jetlink_dir, args.onnx, name, progress=progress), hashes, REPORTED_BY_SERVER
+  link = LinkBackend(args.host, args.port, sha256, nbytes, args.jetlink_dir, args.onnx, name, progress=progress, frames=frames)
+  return link, hashes, REPORTED_BY_SERVER
 
 
 def _fresh(*paths: str | None) -> None:
   """Refuse now, before any work, a result path that is inside the checkout, already taken, under something that is
   not a directory, or in the way of another result of the same run. The paths are compared as they resolve: two
-  spellings of one file, or of it through a link, are one file, and it would be written once and then refused."""
-  resolved: list[tuple[str, Path]] = []
+  spellings of one file, or of it through a link, are one file, and it would be written once and then refused.
+  They are compared too by where they stand (private.footing): names that differ only in case are one file on a
+  volume that does not tell case apart, and are refused on every volume."""
+  resolved: list[tuple[str, Path, tuple]] = []
   for path in paths:
     if not path:
       continue
@@ -216,13 +219,18 @@ def _fresh(*paths: str | None) -> None:
     blocked = private.unwritable(path)
     if blocked is not None:
       raise SystemExit(f"{path} cannot be written: {blocked}")
-    for other, taken in resolved:
+    anchor, names = private.footing(place)
+    for other, taken, (their_anchor, their_names) in resolved:
       if place == taken:
         raise SystemExit(f"{other} and {path} are the same file ({place}): each result needs a path of its own")
       if place in taken.parents or taken in place.parents:
         inner, outer = (other, path) if place in taken.parents else (path, other)
         raise SystemExit(f"{inner} lies under {outer}: one result cannot be a file and the directory that holds another")
-    resolved.append((path, place))
+      if anchor == their_anchor and names[:len(their_names)] == their_names[:len(names)]:
+        # one stands where the other does, or beneath it, once case is left out of their names
+        raise SystemExit(f"{other} and {path} differ only in the case of their names, and are one file, or one inside the other, on a volume that "
+                         + 'does not tell case apart: give each result a name that differs by more than case')
+    resolved.append((path, place, (anchor, names)))
 
 
 def cmd_bench(args) -> int:
@@ -289,7 +297,8 @@ def cmd_bench(args) -> int:
   if rate_problem:
     raise SystemExit(f"--rate: {rate_problem}")
   try:
-    backend, model, verification = _backend(args, pinned)
+    # what the pack's frames are, for a backend that can hold a model file to them before it asks anyone anything
+    backend, model, verification = _backend(args, pinned, None if source is None else (tuple(source.warped_shape), int(source.packed.shape[1])))
   except (BackendError, pins.PinError) as e:
     _say(f"cannot start: {e}")
     return 2

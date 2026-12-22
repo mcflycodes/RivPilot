@@ -13,6 +13,7 @@ import json
 import math
 import os
 import subprocess
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -26,12 +27,51 @@ class PrivateOutputError(ValueError):
   """A result was about to go somewhere it must not."""
 
 
-def outside_checkout(path: str | Path, root: Path = ROOT) -> Path:
-  """The resolved path, refused if it lies inside the checkout."""
+def outside_checkout(path: str | Path, root: Path | None = None) -> Path:
+  """The resolved path, refused if it lies inside the checkout.
+
+  Inside is told by what the path's directories are, and not only by how they are spelled: on a volume that does not
+  tell upper case from lower the checkout answers to its name in any case, and a path spelled otherwise is still in
+  it. So each thing above the path that exists is asked what it is, and none of them may be the checkout."""
+  root = ROOT if root is None else root
   resolved = Path(path).expanduser().resolve()
-  if resolved == root or root in resolved.parents:
+  inside = resolved == root or root in resolved.parents
+  if not inside:
+    try:
+      checkout = os.stat(root)
+    except OSError:
+      checkout = None
+    for above in (resolved, *resolved.parents):
+      try:
+        inside = checkout is not None and os.path.samestat(os.stat(above), checkout)
+      except OSError:   # not there yet, or not to be asked: what holds it is asked next
+        continue
+      if inside:
+        break
+  if inside:
     raise PrivateOutputError(f"{resolved} is inside the checkout: results are private, write them somewhere outside it")
   return resolved
+
+
+def fold(name: str) -> str:
+  """A name as a volume that does not tell case, or the forms of an accented letter, apart would hold it."""
+  return unicodedata.normalize('NFD', unicodedata.normalize('NFD', name).casefold())
+
+
+def footing(resolved: Path) -> tuple[tuple[int, int] | None, tuple[str, ...]]:
+  """Where a path that may not exist yet stands: the nearest thing above it that exists, by what it is (its device
+  and number, whatever it was called to reach it), and the names still to be made beneath it, folded. Two paths with
+  one footing are one file on a volume that does not tell case apart, and are held to be one everywhere: which kind
+  of volume a directory is on cannot be asked, and a result is not risked on a guess."""
+  names: list[str] = []
+  for above in (resolved, *resolved.parents):
+    try:
+      found = os.stat(above)
+    except OSError:
+      names.append(fold(above.name))
+      continue
+    return (found.st_dev, found.st_ino), tuple(reversed(names))
+  return None, tuple(reversed(names))
 
 
 def make_dir(path: str | Path, exist_ok: bool = False) -> Path:

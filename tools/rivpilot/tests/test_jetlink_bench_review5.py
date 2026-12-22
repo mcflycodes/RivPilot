@@ -148,7 +148,9 @@ class TestNothingIsAskedOfAServerForARequestThatCannotRun(Case):
             argv = [places.get(a, a) for a in (*way, *rate, *request)]
             code, heard = quiet_main('bench', '--jetlink-dir', JETLINK_DIR, '--port', str(server.port), *argv)
           if said is None:
-            self.assertEqual(calls, {'hello': 1, 'ensure_engine': 1}, way)   # the request that can run does reach the server
+            # the request that can run does reach the server; one that offers a file that is no model is refused here first
+            reached = 0 if '@file' in way else 1
+            self.assertEqual(calls, {'hello': reached, 'ensure_engine': reached}, way)
           else:
             self.assertEqual(calls, {'hello': 0, 'ensure_engine': 0}, (way, request))
             self.assert_in(said, str(code) + heard, (way, request))

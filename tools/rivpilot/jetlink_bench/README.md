@@ -97,10 +97,21 @@ link, or of which one would be a directory holding the other, are refused. So is
 be writable: under a directory closed to writing, or with a name too long for the partial name
 (`.NAME.PID.partial`) a file is first written under. That is what is true when the run begins. If a write fails
 after the run all the same, the results already printed stand, each file not written is named after `NOT WRITTEN:`,
-and the command exits 2. Paths are compared as the file system resolves them, and no further: on a volume that
-does not tell upper case from lower (the default on a Mac), `--out Run.json --save-outputs run.json` are one file
-and are not seen to be here. Nothing is overwritten even then, since a file is never replaced: the second write
-fails and is reported as not written. Give the two results names that differ by more than case.
+and the command exits 2. Paths are compared as the file system resolves them, and then by what they are. The
+checkout is known by its directory's identity, not its spelling: a result path that reaches the checkout under a
+name in another case, as a volume that does not tell upper case from lower allows (the default on a Mac), is inside
+it and is refused, before anything is asked and before anything is written. Two results of one run whose paths
+stand in the same existing directory and differ only in the case of the names beneath it (`--out Run.json
+--save-outputs run.json`) are refused on every volume, since which kind of volume a directory is on is not asked.
+This has been tested against a simulated volume only (the file system's answers stood in for, on Linux); it has
+not been run on a Mac.
+
+A model file given to the link (`--onnx`) is read here before any server is reached: it must be a driving model
+the pinned JetLink can describe, and with `--pack` its frames and packed inputs must be the pack's. Its output
+slices are read without running anything the file names. A file that fails is refused with no hello and no upload.
+This needs tinygrad or the `onnx` package on the host that runs the bench. A model asked for by hash alone
+(`--sha256 --nbytes`, or a pinned name with no file) has no file to read, and the server's spec is still the first
+word on it.
 
 A count of frames (`--n`, `--warmup`, `--state-check`) past what a sequence can number is refused before a backend
 is made. An unpaced run has no other bound on its length: a count that can be numbered and is far more than any
