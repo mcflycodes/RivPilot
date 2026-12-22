@@ -56,7 +56,10 @@ class Frame:
 
 def classify(latency_ms: float | None, answered_frame_id: int | None, frame_id: int, not_finite: bool, repeated: bool,
              thresholds: Thresholds) -> tuple[str, str]:
-  """One reply's status and a note. `repeated`: the output is the previous frame's, bit for bit, for a different input."""
+  """One reply's status and a note. `repeated`: the output is the previous frame's, bit for bit, for a different input.
+
+  An unpaced run has no deadline, so none of its replies is late.
+  """
   if not_finite:
     return NOT_FINITE, ''
   if latency_ms is None:
@@ -65,7 +68,7 @@ def classify(latency_ms: float | None, answered_frame_id: int | None, frame_id: 
     return STALE, f'reply is for frame {answered_frame_id}'
   if repeated:
     return STALE, 'output repeats the previous frame'
-  if latency_ms > thresholds.late_ms:
+  if thresholds.rate_hz > 0 and latency_ms > thresholds.late_ms:
     return LATE, ''
   return OK, ''
 

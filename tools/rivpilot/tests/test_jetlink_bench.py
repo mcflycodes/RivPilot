@@ -91,6 +91,7 @@ class TestTiming(unittest.TestCase):
     self.assertEqual(timing.classify(30.0, 7, 7, False, False, THRESHOLDS)[0], timing.OK)
     self.assertEqual(timing.classify(46.0, 7, 7, False, False, THRESHOLDS)[0], timing.OK)
     self.assertEqual(timing.classify(46.1, 7, 7, False, False, THRESHOLDS)[0], timing.LATE)
+    self.assertEqual(timing.classify(400.0, 7, 7, False, False, timing.Thresholds(rate_hz=0.0))[0], timing.OK)   # unpaced: no deadline
     self.assertEqual(timing.classify(None, None, 7, False, False, THRESHOLDS)[0], timing.MISSING)
     self.assertEqual(timing.classify(30.0, 6, 7, False, False, THRESHOLDS), (timing.STALE, 'reply is for frame 6'))
     self.assertEqual(timing.classify(30.0, 7, 7, False, True, THRESHOLDS)[0], timing.STALE)
