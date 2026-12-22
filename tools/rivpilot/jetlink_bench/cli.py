@@ -131,7 +131,10 @@ def cmd_bench(args) -> int:
   try:
     if args.pack:
       from tools.rivpilot.jetlink_bench.pack import Pack
-      source = Pack(args.pack, verify=True)
+      try:
+        source = Pack(args.pack, verify=True)
+      except (ValueError, OSError) as e:
+        raise SystemExit(f"cannot use the pack: {e}") from e
       if source.warped_shape != backend.layout.warped_shape:
         raise SystemExit(f"the pack holds {source.warped_shape} frames, the model takes {backend.layout.warped_shape}")
       inputs = source.describe()

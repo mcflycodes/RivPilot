@@ -1388,6 +1388,8 @@ class TestProvenance(Case):
       (path / 'pack.json').write_text(json.dumps(meta))
       with self.assertRaisesRegex(ValueError, 'does not record its identity'):
         Pack(path)
+      with self.assertRaisesRegex(SystemExit, 'cannot use the pack: .* does not record its identity'):
+        cli.main(['bench', '--backend', 'synthetic', '--rate', '0', '--pack', str(path)])
 
   def test_a_failed_state_check_marks_the_outputs_it_came_with(self):
     """The reviewer's case: 30 synthetic frames, a state check over 24 with a tolerance of 100 that hides all history."""
