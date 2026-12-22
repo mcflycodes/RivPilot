@@ -403,9 +403,11 @@ def hidden_changes(t: np.ndarray, enable: np.ndarray, cmd: np.ndarray, grid: np.
   lies outside the commands of the seen frames around it, by more than the tolerance, is a request the
   comparison never measures.
 
-  The frames around it bracket it with the command they carry, in force or not: where a request is switched
-  on or off, the field runs on from the value it had (the first frame in force steps from the last one that
-  was not), and an unseen frame on that way lies between two values the steps do see.
+  Only a frame in force brackets it. The field of a frame that is not in force is no request: whatever it
+  holds, nothing was asked for there, and no step of the comparison measures it as a command. So where a
+  request is switched on, an unseen frame in force is held against the seen frame in force after it alone,
+  and where it is switched off, against the one before. With no frame in force on either side that a step
+  sees, nothing measures it.
 
   end: where the window ends, when that is after the last step. The frames between the last step and the end
   are of the window and no step sees them; no step follows them either, so the frame before them is all there
@@ -431,7 +433,7 @@ def hidden_changes(t: np.ndarray, enable: np.ndarray, cmd: np.ndarray, grid: np.
     if int(np.count_nonzero(np.diff(states))) > shown:
       switches += 1
     inside = cmd[start:stop][enable[start:stop] == 1.0]
-    around = [cmd[i] for i in (*before, *after) if np.isfinite(cmd[i])]
+    around = [cmd[i] for i in (*before, *after) if enable[i] == 1.0 and np.isfinite(cmd[i])]
     if around:
       excursions += int(np.count_nonzero((inside < min(around) - tolerance) | (inside > max(around) + tolerance) | ~np.isfinite(inside)))
     else:

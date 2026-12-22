@@ -1583,14 +1583,54 @@ class TestPulsesBetweenSteps(unittest.TestCase):
           self.insert(cand, f"out/wire/{name}", np.array([1.002, 1.008]), [1.0, 1.0], [held + near, held])
           self.assertEqual(verdicts(sc, arrays, cand), {"PASS"})
 
-  def test_the_first_frame_in_force_steps_from_the_last_that_was_not(self):
-    # switched on between two steps: the unseen frame lies between the value before and the value after
+  def test_a_frame_that_is_off_does_not_vouch_for_a_request_no_step_sees(self):
+    # A whole scenario: the candidate's request is off, with -3 in its field, up to 1.00; in force at -3 in a
+    # frame at 1.003 no step sees; in force at the value the steps see from 1.01 on.
+    t, arrays = drive()
+    sc = scenario("lane_keep", t)
+    for name, tolerance in (("angle", 1.5), ("accel", 0.3)):
+      with self.subTest(name=name):
+        cand = copy(arrays)
+        key = f"out/wire/{name}"
+        held = float(cand[f"{key}/cmd"][101])
+        early = cand[f"{key}/t"] <= 1.005
+        cand[f"{key}/enable"] = np.where(early, 0.0, cand[f"{key}/enable"])
+        cand[f"{key}/cmd"] = np.where(early, held - 2 * tolerance, cand[f"{key}/cmd"])
+        base = copy(cand)  # the baseline switches on at the same step, without the unseen frame
+        self.insert(cand, key, np.array([1.003]), [1.0], [held - 2 * tolerance])
+        self.assertEqual(verdicts(sc, base, cand), {"INVALID"})
+        self.assertIn(f"candidate: {key} has 1 commands between two steps of the comparison that no step sees and that lie outside the commands around them",
+                      evaluate(sc, base, cand)["invalid"])
+        # the same frame within what two builds may differ by of the first frame in force a step sees: a frame like it
+        near = copy(base)
+        self.insert(near, key, np.array([1.003]), [1.0], [held - tolerance / 2])
+        self.assertFalse([why for why in evaluate(sc, base, near)["invalid"] if "no step sees" in why])
+
+  def test_only_a_frame_in_force_brackets_an_unseen_frame_in_force(self):
+    # switched on between two steps: the unseen frame is a request, the frame before it is not. It is held
+    # against the first frame in force a step sees, and the field of the frame that was off says nothing.
     grid = metrics.make_grid(0.0, 2.0)
     t = np.array([0.98, 0.99, 1.00, 1.003, 1.01, 1.02])
     enable = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
-    ramp = np.array([3.8, 3.8, 3.8, 1.3, -1.2, -3.7])
-    self.assertEqual(metrics.hidden_changes(t, enable, ramp, grid, 1.5), (0, 0))
-    self.assertEqual(metrics.hidden_changes(t, enable[::-1].copy(), ramp[::-1].copy(), grid, 1.5), (0, 0))
+    ramp = np.array([3.8, 3.8, 3.8, 0.2, -1.2, -3.7])
+    self.assertEqual(metrics.hidden_changes(t, enable, ramp, grid, 1.5), (0, 0))  # within the tolerance of the frame in force after it
+    # the last frame that was off held -3; the unseen frame in force asks for -3; the first seen one asks for 0.
+    # The field of the frame that was off does not make that a request the steps measure.
+    masked = np.array([-3.0, -3.0, -3.0, -3.0, 0.0, 0.0])
+    self.assertEqual(metrics.hidden_changes(t, enable, masked, grid, 1.5), (0, 1))
+    # whatever the frame that was off holds: the field at zero, at the same value, or at the value after it
+    for off_field in (0.0, -3.0, 9.0, float("nan")):
+      with self.subTest(off_field=off_field):
+        self.assertEqual(metrics.hidden_changes(t, enable, np.array([off_field] * 3 + [-3.0, 0.0, 0.0]), grid, 1.5), (0, 1))
+        self.assertEqual(metrics.hidden_changes(t, enable, np.array([off_field] * 3 + [-1.5, 0.0, 0.0]), grid, 1.5), (0, 0))
+    # switched off between two steps: held against the frame in force before it, the same way
+    t_off = np.array([0.98, 0.99, 1.00, 1.003, 1.006, 1.01, 1.02])
+    off_after = np.array([1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+    self.assertEqual(metrics.hidden_changes(t_off, off_after, np.array([0.0, 0.0, 0.0, -3.0, -3.0, -3.0, -3.0]), grid, 1.5), (0, 1))
+    self.assertEqual(metrics.hidden_changes(t_off, off_after, np.array([0.0, 0.0, 0.0, -1.5, -3.0, -3.0, -3.0]), grid, 1.5), (0, 0))
+    # between two frames in force it lies between the two, as before
+    on = np.ones(6)
+    self.assertEqual(metrics.hidden_changes(t, on, np.array([3.8, 3.8, 3.8, 1.3, -1.2, -3.7]), grid, 1.5), (0, 0))
     # and one that leaves both is not on that way
     for odd in (9.0, -9.0, float("nan")):
       spike = ramp.copy()
@@ -1627,7 +1667,8 @@ class TestPulsesBetweenSteps(unittest.TestCase):
     # one frame on among fast frames that are off: not seen, unless a step falls right after it
     one = np.zeros(len(fast))
     one[int(np.searchsorted(fast, 5.0)) + 1] = 1.0
-    self.assertEqual(hidden(fast, one), (1, 0))
+    # a switch nobody saw, and a request with no frame in force a step sees on either side of it
+    self.assertEqual(hidden(fast, one), (1, 1))
     self.assertEqual(hidden(np.array([]), np.array([])), (0, 0))
     sc = scenario("lane_keep", t)
     self.assertEqual(verdicts(sc, arrays, arrays), {"PASS"})
@@ -5048,10 +5089,10 @@ class TestTheWindowEndsWhereItEnds(unittest.TestCase):
     # on, so the comparison has it. Off again before that step, it has nothing of it.
     grid = metrics.make_grid(0.0, 0.5)
     self.assertEqual(metrics.hidden_changes(np.array([0.101, 0.104]), np.ones(2), np.full(2, 2.5), grid, 0.5, 0.5), (0, 0))
-    self.assertEqual(metrics.hidden_changes(np.array([0.101, 0.104]), np.array([1.0, 0.0]), np.full(2, 2.5), grid, 0.5, 0.5), (1, 0))
+    self.assertEqual(metrics.hidden_changes(np.array([0.101, 0.104]), np.array([1.0, 0.0]), np.full(2, 2.5), grid, 0.5, 0.5), (1, 1))
     # a frame from after the window is not what brackets a run inside it
     t, enable, cmd = np.array([0.19, 0.201, 0.203, 0.207]), np.array([0.0, 0.0, 1.0, 1.0]), np.zeros(4)
-    self.assertEqual(metrics.hidden_changes(t, enable, cmd, metrics.make_grid(0.0, 0.205), 0.5, 0.205), (1, 0))
+    self.assertEqual(metrics.hidden_changes(t, enable, cmd, metrics.make_grid(0.0, 0.205), 0.5, 0.205), (1, 1))
     self.assertEqual(metrics.hidden_changes(t, enable, cmd, metrics.make_grid(0.0, 0.21), 0.5, 0.21), (0, 0))  # there a step sees it
 
   def test_a_build_that_alone_sends_torque_in_the_last_stretch_is_not_judged_as_if_it_had_not(self):
@@ -5088,11 +5129,12 @@ class TestTheWindowEndsWhereItEnds(unittest.TestCase):
 
   def test_a_switch_between_the_last_step_and_the_end_is_seen(self):
     # on at 1.002 and off at 1.003, in a window that ends at 1.004: after the last step, inside the window
+    # (a switch no step shows, and requests no frame in force that a step sees stands beside)
     t, enable, cmd = self.frames([1.002, 1.003], [1.0, 0.0])
-    self.assertEqual(metrics.hidden_changes(t, enable, cmd, metrics.make_grid(0.0, 1.004), 0.0, 1.004), (1, 0))
+    self.assertEqual(metrics.hidden_changes(t, enable, cmd, metrics.make_grid(0.0, 1.004), 0.0, 1.004), (1, 1))
     # switched on there and left on: no step shows that either
     t, enable, cmd = self.frames([1.002, 1.003], [1.0, 1.0])
-    self.assertEqual(metrics.hidden_changes(t, enable, cmd, metrics.make_grid(0.0, 1.004), 0.0, 1.004), (1, 0))
+    self.assertEqual(metrics.hidden_changes(t, enable, cmd, metrics.make_grid(0.0, 1.004), 0.0, 1.004), (1, 2))
     # a command in force there that leaves what the last step saw
     t, enable, cmd = self.frames([1.002], [0.0], [9.0])
     enable[:] = 1.0
@@ -5107,7 +5149,7 @@ class TestTheWindowEndsWhereItEnds(unittest.TestCase):
     self.assertEqual(metrics.hidden_changes(t, enable, cmd, metrics.make_grid(0.0, 1.006), 0.0, 1.006), (0, 0))
     # and a frame from after the end does not vouch for a switch before it
     t, enable, cmd = self.frames([1.002, 1.007], [1.0, 1.0])
-    self.assertEqual(metrics.hidden_changes(t, enable, cmd, metrics.make_grid(0.0, 1.004), 0.0, 1.004), (1, 0))
+    self.assertEqual(metrics.hidden_changes(t, enable, cmd, metrics.make_grid(0.0, 1.004), 0.0, 1.004), (1, 1))
 
   def pulse(self, arrays, times, key="out/wire/torque"):
     out = copy(arrays)
