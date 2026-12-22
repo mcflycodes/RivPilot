@@ -517,6 +517,15 @@ def steering_metrics(sig: Signals, scene: Scene, limit_deg: float) -> dict[str, 
   return out
 
 
+def recorded_request_held(sig: Signals, scenario: Mapping) -> bool:
+  """Whether the recording's angle request is in force, at some step of the window, only because a frame older
+  than RATE_FRAME_MAX_AGE_S is still held there. A build's own request is held to its frames this way before
+  a rate is taken from it (steering_metrics); this is the same of the request both builds are replayed against."""
+  grid = make_grid(*(float(x) for x in scenario["window"]))
+  fresh = frame_age(sig.raw("log", "wire/angle", "t")[0], grid) <= RATE_FRAME_MAX_AGE_S + 1e-9
+  return bool((wire_on(sig, grid, "log", "angle") & ~fresh).any())
+
+
 def frame_age(t: np.ndarray, grid: np.ndarray) -> np.ndarray:
   """How old the frame is that each step of the comparison holds (s), by the frames' own times. Infinite where
   no frame has come yet, or where the times cannot be read."""

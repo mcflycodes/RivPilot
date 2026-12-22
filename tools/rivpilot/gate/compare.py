@@ -143,6 +143,7 @@ SETTINGS = ("min_stop_gap_m", "steer_limit_deg")
 # On a truck that steers through the torque overlay only there is no angle request to limit, and the limit is
 # reported as not applicable for that reason; it is never met by a zero.
 NEEDS_CHANNEL = {"angle_cmd_rate_peak": "angle", "angle_cmd_reversals": "angle"}
+RATE_METRICS = ("angle_cmd_rate_peak", "angle_cmd_reversals")
 # How closely a build's replay has to reproduce its own recording before a verdict rests on it. The limits are
 # the tolerances between builds: a replay that is further from its recording than two builds may be from each
 # other measures the replay, not the build.
@@ -442,6 +443,20 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
     invalid.append("recorded_commit names both builds, and they are not the same commit: give more of the hash")
   invalid += [f"{c['metric']} could not be judged ({'the recording' if c['on'] == 'recording' else 'the candidate'})"
               for c in checks if c["status"] == "not judged"]
+  # A limit on a build's replay is a limit on both replays. Where the baseline has no value there is nothing
+  # the candidate's value differs from and nothing that says the limit was held before: for a release that is
+  # a scenario that tests nothing, whatever was declared. (Without a release it stays a difference, to declare
+  # or not.)
+  if release:
+    invalid += [f"{c['metric']} could not be judged (the baseline): for a release no declaration stands in for it"
+                for c in checks if c["on"] == "replay" and c["baseline_status"] == "not judged" and c["status"] != "not judged"]
+  # A rate is taken from frames, not from a frame held on (metrics.steering_metrics). The recording's request is
+  # what both builds were replayed against and what a replay is held to: where a rate is held to a limit, it has
+  # to rest on its frames the same way.
+  rated = [name for name in RATE_METRICS if name in bounds and not bounds[name].get("optional")]
+  if rated and any(metrics.recorded_request_held(sig, scenario) for sig in (base, cand)):
+    invalid.append(f"the recording's angle request is in force on a frame held longer than {metrics.RATE_FRAME_MAX_AGE_S} s: "
+                   + f"{' and '.join(rated)} would be judged against a request that was not seen being made")
   # a limit on the recording that cannot be worked out is as unjudged for the baseline that made it as for the candidate
   invalid += [f"{c['metric']} could not be judged (the recording, made by the baseline)"
               for c in checks if c["on"] == "recording" and c["baseline_status"] == "not judged" and c["status"] != "not judged"]

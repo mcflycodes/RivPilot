@@ -4861,6 +4861,72 @@ class TestTheRateInAShortWindow(unittest.TestCase):
         self.assertIn("angle_cmd_rate_peak could not be judged (the candidate)", result["invalid"])
         self.assertIn("angle_cmd_reversals could not be judged (the candidate)", result["invalid"])
 
+  def across(self, base, cand, length=0.22, kind="crawl", t=None):
+    sc = {**scenario(kind, t), "window": [1.0, round(1.0 + length, 3)], "recorded_commit": self.MADE}
+    return {(release, strict, bool(declared)): evaluate(sc, base, cand, commits=self.COMMITS, release=release, strict=strict, declared=declared)
+            for release in (False, True) for strict in (False, True) for declared in ((), EVERYTHING)}
+
+  def test_the_baseline_is_held_to_its_frames_as_the_candidate_is(self):
+    # The other way round: the baseline's replay sends one angle frame, or a few, and the candidate sends them
+    # all. The baseline has no rate, so the candidate's has nothing to differ from and the limit nothing to
+    # have been held by before. A declaration made that a PASS, in a release too.
+    for name, keep in {"one frame, at the start": lambda t: np.isclose(t, 1.0), "frames up to the start": lambda t: t < 1.005,
+                       "a frame at the start and one at the end": lambda t: np.isclose(t, 1.0) | np.isclose(t, 1.22)}.items():
+      for per_s in (0.0, 70.0 / 0.30):
+        with self.subTest(case=name, per_s=per_s):
+          t, complete, sparse = self.frames_kept(keep)
+          cand = copy(complete)
+          cand["out/wire/angle/cmd"] = 5.0 + np.clip((t - 1.0) * per_s, 0.0, 70.0)
+          results = self.across(sparse, cand, t=t)
+          for (release, strict, declared), result in results.items():
+            self.assertTrue(math.isnan(metric(result, "angle_cmd_rate_peak")["baseline"]))
+            self.assertNotEqual(result["verdict"], "PASS" if release or not declared or per_s else None, (release, strict, declared))
+            if release:
+              self.assertEqual(result["verdict"], "INVALID")
+              self.assertIn("angle_cmd_rate_peak could not be judged (the baseline): for a release no declaration stands in for it", result["invalid"])
+              self.assertIn("angle_cmd_reversals could not be judged (the baseline): for a release no declaration stands in for it", result["invalid"])
+            elif per_s:
+              self.assertEqual(result["verdict"], "FAIL")  # the candidate's own rate is past the limit, declared or not
+            else:
+              # without a release it is a difference like any other: it fails, or it is declared
+              self.assertEqual(result["verdict"], "PASS" if declared else "FAIL")
+    # a baseline with its frames is no part of this
+    t, complete, _ = self.frames_kept(lambda t: t < 99)
+    self.assertEqual({r["verdict"] for r in self.across(complete, copy(complete), t=t).values()}, {"PASS"})
+
+  def test_the_recordings_request_is_held_to_its_frames_too(self):
+    # Both replays send every frame. The recording has one angle frame, or frames with a gap: at the steps
+    # after it the builds are compared with, and were replayed against, a request nobody saw being made.
+    def recorded(keep, kind="crawl", length=0.22):
+      t, base = drive(seconds=3.0, speed=2.0, wheel=5.0)
+      for key in [k for k in base if k.startswith("log/wire/angle/")]:
+        base[key] = base[key][keep(t)]
+      results = self.across(base, copy(base), length=length, kind=kind, t=t)
+      return {r["verdict"] for r in results.values()}, results[(True, True, True)]
+
+    def every(n):
+      return lambda t: (np.round(t * 100).astype(int) % n) == 0
+    why = "the recording's angle request is in force on a frame held longer than 0.05 s"
+    for name, keep in {"one frame, at the start of the window": lambda t: np.isclose(t, 1.0), "frames up to the start": lambda t: t < 1.005,
+                       "a frame at the start and one at the end": lambda t: np.isclose(t, 1.0) | np.isclose(t, 1.22),
+                       "five frames in a row missing": lambda t: ~((t > 1.095) & (t < 1.145)), "every seventh frame (70 ms apart)": every(7)}.items():
+      with self.subTest(case=name):
+        seen, result = recorded(keep)
+        self.assertEqual(seen, {"INVALID"})
+        self.assertTrue(any(why in reason for reason in result["invalid"]), result["invalid"])
+    # the same bound as for a build's own frames, and no tighter: these are held to it and pass
+    for name, keep in {"every frame": lambda t: t < 99, "every second frame (50 Hz)": every(2), "every fifth frame (20 Hz)": every(5),
+                       "four frames in a row missing": lambda t: ~np.isin(np.round(t * 100).astype(int), [110, 111, 112, 113])}.items():
+      with self.subTest(case=name):
+        seen, result = recorded(keep, length=0.6)
+        self.assertFalse(any(why in reason for reason in result["invalid"]), result["invalid"])
+        self.assertEqual(seen, {"PASS"})
+    # only where a rate is held to a limit: a kind without that limit says nothing of it
+    _, result = recorded(lambda t: np.isclose(t, 1.0), kind="control", length=1.5)
+    self.assertFalse(any(why in reason for reason in result["invalid"]), result["invalid"])
+    # a gap outside the window is not of the window
+    self.assertEqual(recorded(lambda t: ~((t > 1.5) & (t < 2.5)))[0], {"PASS"})
+
   def test_every_frame_sent_is_a_rate_and_it_is_held_to_the_limit(self):
     for length in (0.22, 0.6):
       with self.subTest(length=length):
@@ -6363,7 +6429,8 @@ class TestTheSandboxOnDisk(RunnerCase):
         ends = status if isinstance(status, int) and 0 <= status < 256 else 128 - status if isinstance(status, int) else 0
         outer = receipt.pop("outer", ends) if isinstance(receipt, dict) else 0
         (own / isolation.RECEIPT).write_text(json.dumps(receipt))
-        got = sandbox.failure(own, int(outer))
+        assert isinstance(outer, int)
+        got = sandbox.failure(own, outer)
         self.assertEqual(got, expected) if expected is None or expected.startswith("worker") else self.assertIn(expected, str(got))
     (own / isolation.RECEIPT).write_text("{")
     self.assertIn("before the sandbox was confirmed", str(sandbox.failure(own, 0)))
