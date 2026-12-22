@@ -51,8 +51,13 @@ replays stalled. So every worker, also the one that only reads whose car a recor
 and no privilege is needed beyond user namespaces):
 
 - `/dev/shm` and `/tmp` are new, empty file systems in memory of that worker alone, each held to a number of
-  bytes and of files, and gone with the worker. What the replay needs of the host's `/tmp` (a tree, the work
-  directory, a recording, `TMPDIR`) is put back by its top directory.
+  bytes and of files, and gone with the worker. Temporary files go there too: the worker is given no `TMPDIR`
+  of the host's.
+- Of the host's `/tmp`, only what the replay reads is put back, each by its own path and to read only: the
+  tree, the gate's worker files, the interpreter, a recording. The one place there it may write is its own
+  directory under the work directory. The directory above a path is not put back, and `/tmp` itself never is.
+- Nothing of the host's `/dev/shm` is ever put back. A tree, a recording or a work directory that lies there
+  is refused, and the scenario is NOT RUN: `a replay is given nothing of the host's shared memory`.
 - The worker has process numbers of its own. When it ends, by itself, by a crash, by the timeout, by an
   interrupt, or because the gate was killed outright, every process started in it is killed with it, also one
   that left the worker's group or session.
@@ -61,7 +66,9 @@ The first process inside (`inbuild/isolated.py`, run by the build's interpreter)
 the host before it changes anything, sets the limits, gives up the one privilege it was started with, and
 confirms that each place is a new, empty file system in memory with exactly those limits. Only then is the
 worker started. It writes a receipt beside the job, on disk; the runner counts a replay only with a receipt of
-this very start that confirms.
+this very start that confirms, and only when the sandbox itself ended the way the receipt says its worker did.
+A receipt that says the worker ended well from a sandbox that was killed, or that ended with an error of its
+own, counts for nothing.
 
 There is no other way to start a worker and no fallback to the host's shared memory. Where the sandbox cannot
 be made (no `bwrap`, user namespaces refused, a limit that cannot be set), no worker is started and every
@@ -134,7 +141,16 @@ makes the scenario `INVALID`. Neither is ever read as a replay that started as r
   committed, is a change to the tree like any other;
 - the scenario as the manifest gives it, and the content of each recording it names, read again by every run
   of the gate (nothing is kept from one run to the next, also not within one interpreter);
-- the gate's own worker files.
+- the gate's own worker files;
+- the sandbox the replay ran in: the files that make it and its limits. The kept result says so itself, too.
+  One that does not, as every result from before there was a sandbox, or one made in another sandbox, is
+  replayed again. So is every kept result on a host where the sandbox cannot be made: there nothing is
+  reused, no worker is started, and the scenarios are NOT RUN.
+
+A tracked file git was told not to look at (`git update-index --assume-unchanged` or `--skip-worktree`, or one
+held valid for a file monitor) is left out of every diff, so a change to it would look like no change. A tree
+or a submodule with such a file has no identity: it is not taken for its commit, nothing replayed from it is
+reused, and `--release` refuses it. Clear the flag to use the tree.
 
 When any of these is unknown the replay is never reused and its output gets no key: a tree that is not the
 top of a git checkout, a submodule that is not checked out, a recording given as a URL or one that cannot be
@@ -144,9 +160,17 @@ changed outside git.
 
 A run that reuses a result starts no replay for it, so no replay tells the run which car the recording is
 of. The run asks a worker of that build for the car's identification number alone, once per recording; it is
-kept in memory, never on disk. If that build's worker cannot read it, the other build's is asked. If neither
-can, the number is not known to the run, and it writes as it does for any car it was not told of: see
-[The report](#the-report).
+kept in memory, never on disk. If that build's worker cannot read it, the other build's is asked. A kept
+result is taken only when a worker of this run has read the recording and said whose car it is (or that the
+recording names none) and the recording still holds the bytes this run first read. Otherwise the scenario is
+replayed, and the replay's own worker says it.
+
+A recording whose bytes change while the gate runs is another recording under the same name. From then on the
+run does not know whose car it is, whatever it was told before and whatever a worker says after: what is
+written about it is written as for any car the run was not told of (see [The report](#the-report)), and its
+replays are not counted. What a failed worker wrote is cleared by the car's number only when that very worker
+read the car and named it. A number another worker named for the same recording is not known to be this
+worker's car, so everything that could hold a number run together with other text is withheld.
 
 Replay outputs in the work directory hold decoded signals from the recordings. Keep that directory, the
 manifest and the recordings out of the repository.
@@ -210,7 +234,9 @@ A name also has to be one the entry can apply to. Some metrics are worked out fr
 (the recorded wheel rate and reversals, the lane metrics, the measured deceleration, whether the driver
 braked). No two builds differ in them, so a tolerance on one is refused, and so is a limit on one among
 `bounds`, which are held against each build's replay: it belongs among `recorded_bounds`. The other way
-round, a metric of a build's replay is refused among `recorded_bounds`.
+round, a metric of a build's replay is refused among `recorded_bounds`. A metric of the two builds together
+(the `*_diff_*` and `*_mismatch_*` metrics, one value for the pair) is refused among both: neither build has a
+value of its own to hold to a limit, and how far apart the builds may be is its tolerance.
 
 Kinds: `red_light`, `stop_sign`, `stopped_lead`, `sharp_turn`, `crawl`, `lane_keep`, `green_light`,
 `control`. A `control` scenario is a window where nothing is expected to change; its tolerances are a
@@ -313,6 +339,8 @@ length and checksum, from the first control cycles of the replay and no later mo
   the channel free. A rack that is already steering on it never does, so a port started mid-drive would take
   the torque channel and stay there. If the recording's first control cycle asked for steering and sent a
   well-formed angle frame that is on, then once, in the first second and not before that recorded moment,
+  (the first second of the replay in the recording's time, which the worker reads from the recording, and no
+  more than 100 cycles of the port: a port that runs few cycles in that second is given nothing after it)
   when the car's own messages show the rack steering on that channel with no fault, no hands on the wheel,
   no override and no pause, the port is told before its step that steering was already on. A fault, a
   pause, hands on the wheel or an override in any cycle before that ends it for good: in a cycle in which
@@ -356,7 +384,7 @@ Per build, over the window:
 | `assist_off_below_limit_longest_s` | The same with the wheel inside the angle limit (90 degrees unless set). |
 | `assist_off_past_limit_share` | The same with the wheel past the limit. |
 | `angle_channel_share`, `torque_channel_share` | Share of the wanted time each channel is requested. |
-| `angle_cmd_rate_peak`, `angle_cmd_reversals` | Angle request rate, averaged over 0.2 s, and how often it swings from one direction to the other. A rate is taken wherever the angle channel steers through one whole 0.2 s, however short the window. Where it never does there is no rate, which is not a rate of zero: the metric has no value, and a kind with a limit on it is `INVALID`. Reversals take two rates in a row, so 0.2 s and one step more. A rate rests on the frames the build sent, by their own times, and not on a frame held from step to step: every step of an interval has to have a frame no older than 50 ms behind it. A request that is in force at a step only because an older frame is still held there leaves the metric without a value for the whole window. |
+| `angle_cmd_rate_peak`, `angle_cmd_reversals` | Angle request rate, averaged over 0.2 s, and how often it swings from one direction to the other. A rate is taken wherever the angle channel steers through one whole 0.2 s, however short the window. Where it never does there is no rate, which is not a rate of zero: the metric has no value, and a kind with a limit on it is `INVALID`. Reversals take two rates in a row, so 0.2 s and one step more. A rate rests on the frames the build sent, by their own times, and not on a frame held from step to step: every step of an interval has to have a frame no older than 50 ms behind it. A request that is in force at a step only because an older frame is still held there leaves the metric without a value for the whole window. The recording's own angle request is held to its frames the same way wherever one of these two has a limit: both builds are replayed against it, so a recorded request held on an older frame makes the scenario `INVALID`. |
 | `angle_start_step_max` | Largest gap between the first angle request of a stint and the wheel. |
 | `torque_cmd_peak` | Largest torque request. |
 
@@ -464,8 +492,8 @@ or setting clears this, and it is the same with and without `--strict`:
   valid; more than 1 % of the frames of a wire signal have a wrong length or checksum; an on/off field holds
   a value the profile does not define; a wire signal does something between two steps of the comparison
   that no step sees (it is switched on and off again, or off and on again, or a request in force lies
-  outside the values of the frames around it, in force or not, by more than two builds may differ at
-  their worst frames);
+  outside the values of the frames in force around it by more than two builds may differ at their worst
+  frames, or has no frame in force that a step sees on either side);
   a wire signal has no frame in the window and its last frame before the window is not plainly off (a
   request held from before the window would count as in force throughout, measured nowhere); the first sample the window starts on is more than 0.5 s older than the next one
   (a series that resumes just inside the window after a long gap); the recording has no steering frames; the recording has frames of a
@@ -564,6 +592,11 @@ A file given with `--declarations`:
 
 Declarations clear the changed check only. They never clear a limit, a known miss made worse, or a scenario
 that could not be judged.
+
+A metric with a limit that has a value for the candidate and none for the baseline is a difference without a
+baseline. In an ordinary run it is a change like any other, to declare or not. Under `--release` the scenario
+is `INVALID`, declared or not: nothing shows the limit was held before, and a declaration does not stand in
+for a baseline that was not measured.
 
 ### A verdict to release on
 
@@ -773,9 +806,11 @@ is private to the user, sits in the run's own directory and is removed when the 
 - **What a wire signal does between two steps of the comparison** makes the scenario `INVALID` when no step
   sees it: a switch there and back, or a request outside those around it. It is reported and not judged. A
   request between two steps that stays within what two builds may differ by at their worst frames is taken
-  as a frame like its neighbours and is not compared by itself. Where a request is switched on or off, the
-  frames around an unseen one bracket it with the value they carry, in force or not, so a request in force
-  for less than a step that lies between the value of a frame that is off and one that is on is not flagged.
+  as a frame like its neighbours and is not compared by itself. Only frames in force count as neighbours: the
+  field of a frame that is off is no request. So where a request is switched on between two steps and its
+  first frame is further from the first frame a step sees than that, the scenario is not judged. A port that
+  ramps its request quickly as it starts, in a recording whose frames do not fall evenly on the steps, loses
+  scenarios to this.
 - **The rest the manifest names is one rest.** A window with two stops is judged on the one `rest_t` names.
   What the driver does after it belongs to no stop the scenario tests.
 - **Two runs that write one report.** Runs that share `--work` are kept apart. Two that share `--out` write

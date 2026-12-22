@@ -6630,6 +6630,41 @@ class TestEachReplayInItsOwnSandbox(RunnerCase):
     size, files = isolation.SHM_LIMIT
     self.assertRegex(log, rf"isolation: /dev/shm held \d+ bytes in \d+ files at the end and at most \d+ in \d+ when looked at, of {size} and {files} allowed")
 
+  def test_of_the_hosts_tmp_a_replay_reads_what_it_is_given_and_writes_only_its_own_directory(self):
+    inside = (
+      "import json, os, sys, tempfile" + chr(10) + "top, own, out = sys.argv[1], sys.argv[2], {}" + chr(10)
+      + "def writes(path):" + chr(10) + "  try:" + chr(10) + "    open(path, 'a').write('x')" + chr(10) + "    return True" + chr(10)
+      + "  except OSError:" + chr(10) + "    return False" + chr(10)
+      + "out['read'] = open(top + '/pack/seg').read()" + chr(10) + "out['writes the recording'] = writes(top + '/pack/seg')" + chr(10)
+      + "out['pack'] = sorted(os.listdir(top + '/pack'))" + chr(10) + "out['top'] = sorted(os.listdir(top))" + chr(10)
+      + "out['writes beside the recording'] = writes(top + '/pack/new')" + chr(10) + "out['temporary files'] = tempfile.gettempdir()" + chr(10)
+      + "out['shm'] = os.listdir('/dev/shm')" + chr(10) + "json.dump(out, open(own + '/seen.json', 'w'))" + chr(10))
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="gate-test-") as made:
+      top = Path(made)
+      (top / "pack").mkdir()
+      (top / "pack" / "seg").write_text("recording")
+      (top / "pack" / "other").write_text("another recording")
+      (top / "beside").write_text("not given")
+      own = top / "work" / "run-1"
+      own.mkdir(parents=True)
+      sandbox = isolation.Sandbox()
+      command, why = sandbox.command([sys.executable, "-c", inside, str(top), str(own)], own, str(self.root), [top / "pack" / "seg"])
+      self.assertIsNone(why)
+      assert command is not None
+      done = subprocess.run(command, capture_output=True, timeout=60, env={k: v for k, v in os.environ.items() if k not in ("TMPDIR", "TEMP", "TMP")})
+      self.assertIsNone(sandbox.failure(own, done.returncode), done.stderr)
+      seen = json.loads((own / "seen.json").read_text())  # its own directory is the host's, and written
+      # it reads the recording it was given and cannot change it; it sees nothing else that lies beside it
+      self.assertEqual((seen["read"], seen["writes the recording"], seen["pack"], seen["top"]), ("recording", False, ["seg"], ["pack", "work"]))
+      self.assertEqual((seen["temporary files"], seen["shm"]), ("/tmp", []))
+      # what it wrote beside the recording went to its own /tmp and is gone: the host has none of it
+      self.assertTrue(seen["writes beside the recording"])
+      self.assertEqual(sorted(p.name for p in (top / "pack").iterdir()), ["other", "seg"])
+      self.assertEqual(((top / "pack" / "seg").read_text(), (top / "beside").read_text()), ("recording", "not given"))
+      # and with the recording in the host's shared memory there is no sandbox to start at all
+      command, why = sandbox.command([sys.executable, "-c", "pass"], own, str(self.root), ["/dev/shm/pack/seg"])
+      self.assertEqual((command, str(why)[:58]), (None, "a replay is given nothing of the host's shared memory, and"))
+
   def test_a_worker_that_crashes(self):
     code, data = self.isolated_gate("mark,beat,crash", ids=("one",))
     self.assertEqual((code, data["counts"]["not_run"]), (2, 1))
