@@ -114,7 +114,7 @@ class AbstractAlert(Widget, ABC):
     self.excessive_actuation_btn = ActionButton(lambda: tr("Acknowledge Excessive Actuation"), style=ButtonStyle.DARK, min_width=800)
     self.excessive_actuation_btn.set_click_callback(excessive_actuation_callback)
 
-    self.twelve_volt_btn = ActionButton(lambda: tr("Clear 12 V Alert"), style=ButtonStyle.DARK, min_width=600)
+    self.twelve_volt_btn = ActionButton(lambda: tr("Clear 12 V"), style=ButtonStyle.DARK, min_width=300)
     self.twelve_volt_btn.set_click_callback(twelve_volt_callback)
     self.twelve_volt_btn.set_visible(False)
 
@@ -204,15 +204,21 @@ class AbstractAlert(Widget, ABC):
       self.excessive_actuation_btn.set_position(actuation_x, footer_y)
       self.excessive_actuation_btn.render()
 
-    elif self.twelve_volt_btn.is_visible:
-      twelve_volt_x = rect.x + rect.width - AlertConstants.MARGIN - self.twelve_volt_btn.rect.width
-      self.twelve_volt_btn.set_position(twelve_volt_x, footer_y)
-      self.twelve_volt_btn.render()
-
     elif self.snooze_btn.is_visible:
       snooze_x = rect.x + rect.width - AlertConstants.MARGIN - self.snooze_btn.rect.width
       self.snooze_btn.set_position(snooze_x, footer_y)
       self.snooze_btn.render()
+
+    # the 12 V clear button sits left of the stock right-hand button, or on the right when there is none
+    if self.twelve_volt_btn.is_visible and not self.has_reboot_btn:
+      right = rect.x + rect.width - AlertConstants.MARGIN
+      for btn in (self.excessive_actuation_btn, self.snooze_btn):
+        if btn.is_visible:
+          right = btn.rect.x - AlertConstants.SPACING
+          break
+      left = self.dismiss_btn.rect.x + self.dismiss_btn.rect.width + AlertConstants.SPACING
+      self.twelve_volt_btn.set_position(max(left, right - self.twelve_volt_btn.rect.width), footer_y)
+      self.twelve_volt_btn.render()
 
 
 class OffroadAlert(AbstractAlert):
@@ -253,8 +259,7 @@ class OffroadAlert(AbstractAlert):
 
     self.excessive_actuation_btn.set_visible(excessive_actuation)
     self.snooze_btn.set_visible(connectivity_needed and not excessive_actuation)
-    # the footer has one slot on the right: the stock buttons keep it, the 12 V clear button takes it when free
-    self.twelve_volt_btn.set_visible(twelve_volt and not excessive_actuation and not connectivity_needed)
+    self.twelve_volt_btn.set_visible(twelve_volt)
     return active_count
 
   def get_content_height(self) -> float:

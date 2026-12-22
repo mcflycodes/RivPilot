@@ -3,13 +3,16 @@ import csv
 import os
 import time
 import tempfile
+from types import SimpleNamespace
 from unittest import mock
 
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
-from openpilot.system.hardware.power_monitoring import PowerMonitoring, DELAY_SHUTDOWN_TIME_S
-from openpilot.system.hardware.twelve_volt import (ALERT, HARD_FLOOR_V, LOW_EVENT_S, LOW_EVENT_V, PARAM, SHUTDOWN_FLOOR_S,
-                                                   SHUTDOWN_FLOOR_V, RotatingCsv, TwelveVoltMonitor)
+from openpilot.system.hardware import power_monitoring
+from openpilot.system.hardware.power_monitoring import DELAY_SHUTDOWN_TIME_S
+from openpilot.system.hardware.twelve_volt import (ALERT, FRESH_S, HARD_FLOOR_CONFIRM_S, HARD_FLOOR_V, LOW_EVENT_S, LOW_EVENT_V, PARAM,
+                                                   SHUTDOWN_FLOOR_S, SHUTDOWN_FLOOR_V, STALE_FALLBACK_S, RotatingCsv, TwelveVoltMonitor,
+                                                   fresh_voltage)
 
 DT = 0.5  # hardwared's tick
 WALL0 = 1_800_000_000.  # wall clock at monotonic 0
@@ -44,11 +47,21 @@ class TwelveVoltCase(OpenpilotTestCase):
       patcher.start()
       self.addCleanup(patcher.stop)
 
+    self.pms: list[power_monitoring.PowerMonitoring] = []
+
   def enable(self, on=True):
     self.params.put_bool(PARAM, on, block=True)
 
-  def drive(self, pms, volts, seconds, ignition=False, off_ts=None, dt=DT, monitor=True, in_car=True):
-    """Run hardwared's power calls; return each PowerMonitoring's first shutdown time after off_ts (or None)."""
+  def make_pm(self):
+    pm = power_monitoring.PowerMonitoring()
+    self.pms.append(pm)
+    return pm
+
+  def drive(self, pms, volts, seconds, ignition=False, off_ts=None, dt=DT, monitor=True, in_car=True, fresh=True):
+    """Run hardwared's power calls; return each PowerMonitoring's first shutdown time after off_ts (or None).
+
+    With fresh=False the panda has stopped reporting: the stock filter still sees the cached voltage, the monitor
+    gets None, as twelve_volt.fresh_voltage gives it."""
     pms = pms if isinstance(pms, list) else [pms]
     first: list[float | None] = [None] * len(pms)
     for _ in range(round(seconds / dt)):
@@ -56,12 +69,14 @@ class TwelveVoltCase(OpenpilotTestCase):
       for i, pm in enumerate(pms):
         pm.calculate(volts * 1e3, ignition)
         if monitor:
-          pm.monitor_12v(volts * 1e3, ignition)
+          pm.monitor_12v(volts * 1e3 if fresh else None, ignition)
         if pm.should_shutdown(ignition, in_car, off_ts, True) and first[i] is None:
           first[i] = self.clock.t - (off_ts or 0)
     return first if len(first) > 1 else first[0]
 
   def rows(self):
+    for pm in self.pms:
+      assert pm.twelve_volt.csv.drain(5.)
     out = []
     for name in sorted(os.listdir(self.log_dir)):
       with open(os.path.join(self.log_dir, name)) as f:
@@ -75,7 +90,7 @@ class TwelveVoltCase(OpenpilotTestCase):
 class TestSettingOff(TwelveVoltCase):
   def test_off_is_the_stock_behaviour(self):
     """With the setting off, the monitor call changes nothing: same filter, same decisions, nothing written."""
-    stock, monitored = PowerMonitoring(), PowerMonitoring()
+    stock, monitored = self.make_pm(), self.make_pm()
     off_ts = self.clock.t
     self.params.put("MaxTimeOffroad", 30, block=True)
     for volts, seconds, ignition in ((12.6, 120, True), (12.4, 200, False), (11.6, 400, False), (12.4, 100, False), (12.3, 1900, False)):
@@ -90,14 +105,14 @@ class TestSettingOff(TwelveVoltCase):
     assert self.params.get(ALERT) is None
 
   def test_off_keeps_the_stock_cutoffs(self):
-    pm = PowerMonitoring()
+    pm = self.make_pm()
     off_ts = self.clock.t
     # stock: 11.6 V filtered is below the stock 11.8 V cutoff, so it shuts down as soon as the 300 s gate opens
     assert self.drive(pm, 11.6, DELAY_SHUTDOWN_TIME_S + 10, off_ts=off_ts) == DELAY_SHUTDOWN_TIME_S + DT
 
   def test_turning_it_off_stops_the_log(self):
     self.enable()
-    pm = PowerMonitoring()
+    pm = self.make_pm()
     self.drive(pm, 12.4, 90, off_ts=self.clock.t)
     self.enable(False)
     self.drive(pm, 12.4, 90, off_ts=self.clock.t)
@@ -110,19 +125,19 @@ class TestStayingOn(TwelveVoltCase):
   def test_offroad_time_limit_is_bypassed(self):
     self.params.put("MaxTimeOffroad", 5, block=True)  # minutes
     off_ts = self.clock.t
-    stock = PowerMonitoring()
+    stock = self.make_pm()
     assert self.drive(stock, 12.4, 3600, off_ts=off_ts, dt=60) is not None
 
     self.enable()
     self.clock.t = off_ts = 10_000.
-    pm = PowerMonitoring()
+    pm = self.make_pm()
     pm.car_battery_capacity_uWh = 0  # the energy estimate is not used either
     assert self.drive(pm, 12.4, 31 * 3600, off_ts=off_ts, dt=120) is None  # past the 30 h default too
 
   def test_filtered_cutoff_waits_for_ten_minutes(self):
     self.enable()
     off_ts = self.clock.t
-    pm = PowerMonitoring()
+    pm = self.make_pm()
     volts = (SHUTDOWN_FLOOR_V + HARD_FLOOR_V) / 2
     shutdown = self.drive(pm, volts, 30 * 60, off_ts=off_ts)
     assert shutdown is not None
@@ -132,7 +147,7 @@ class TestStayingOn(TwelveVoltCase):
   def test_recovery_restarts_the_timer(self):
     self.enable()
     off_ts = self.clock.t
-    pm = PowerMonitoring()
+    pm = self.make_pm()
     volts = (SHUTDOWN_FLOOR_V + HARD_FLOOR_V) / 2
     assert self.drive(pm, volts, SHUTDOWN_FLOOR_S - 60, off_ts=off_ts) is None
     assert self.drive(pm, 14.0, 180, off_ts=off_ts) is None  # a top-up lifts it back above the floor
@@ -142,20 +157,20 @@ class TestStayingOn(TwelveVoltCase):
   def test_between_floor_and_stock_cutoff_stays_on(self):
     self.enable()
     off_ts = self.clock.t
-    pm = PowerMonitoring()
+    pm = self.make_pm()
     assert self.drive(pm, (SHUTDOWN_FLOOR_V + LOW_EVENT_V) / 2, 3600, off_ts=off_ts, dt=2) is None
 
   def test_hard_floor_shuts_down_at_once(self):
     self.enable()
     off_ts = self.clock.t
-    pm = PowerMonitoring()
+    pm = self.make_pm()
     shutdown = self.drive(pm, HARD_FLOOR_V - 1, 15 * 60, off_ts=off_ts)
     assert shutdown is not None and shutdown < SHUTDOWN_FLOOR_S
     assert shutdown == DELAY_SHUTDOWN_TIME_S + DT  # only the stock offroad delay holds it
 
   def test_stock_gates_still_apply(self):
     self.enable()
-    pm = PowerMonitoring()
+    pm = self.make_pm()
     off_ts = self.clock.t
     assert self.drive(pm, HARD_FLOOR_V - 1, 15 * 60, off_ts=off_ts, in_car=False) is None
     assert self.drive(pm, HARD_FLOOR_V - 1, 60, ignition=True, off_ts=off_ts) is None
@@ -168,7 +183,7 @@ class TestStayingOn(TwelveVoltCase):
 
   def test_low_voltage_shutdown_is_logged_and_alerted_once(self):
     self.enable()
-    pm = PowerMonitoring()
+    pm = self.make_pm()
     off_ts = self.clock.t
     self.drive(pm, HARD_FLOOR_V - 1, 10 * 60, off_ts=off_ts)
     shutdowns = self.events("low_voltage_shutdown")
@@ -177,18 +192,125 @@ class TestStayingOn(TwelveVoltCase):
     alert = self.params.get(ALERT)
     assert alert is not None and "shut down" in alert["extra"] and "UTC" in alert["extra"]
 
-  def test_monitor_failure_falls_back_to_stock(self):
+  def test_protection_failure_uses_the_stock_rules(self):
     self.enable()
-    pm = PowerMonitoring()
+    self.params.put("MaxTimeOffroad", 5, block=True)  # minutes
+    pm = self.make_pm()
     off_ts = self.clock.t
-    with mock.patch.object(pm.twelve_volt, "low_voltage_reason", side_effect=RuntimeError):
-      assert self.drive(pm, 11.6, DELAY_SHUTDOWN_TIME_S + 10, off_ts=off_ts) == DELAY_SHUTDOWN_TIME_S + DT
+    with mock.patch.object(pm.twelve_volt, "_protect", side_effect=RuntimeError):
+      assert self.drive(pm, 12.4, DELAY_SHUTDOWN_TIME_S + 10, off_ts=off_ts) == DELAY_SHUTDOWN_TIME_S + DT
+
+  def test_no_protection_update_this_tick_uses_the_stock_rules(self):
+    self.enable()
+    self.params.put("MaxTimeOffroad", 5, block=True)
+    pm = self.make_pm()
+    off_ts = self.clock.t
+    assert self.drive(pm, 12.4, DELAY_SHUTDOWN_TIME_S + 10, off_ts=off_ts) is None
+    self.clock.t += DT
+    pm.calculate(12.4e3, False)
+    assert pm.should_shutdown(False, True, off_ts, True)  # monitor_12v did not run: nothing to bypass with
+
+  def test_log_failure_keeps_the_protection(self):
+    self.enable()
+    self.params.put("MaxTimeOffroad", 5, block=True)
+    pm = self.make_pm()
+    off_ts = self.clock.t
+    with mock.patch.object(pm.twelve_volt, "_record", side_effect=RuntimeError):
+      assert self.drive(pm, 12.4, 20 * 60, off_ts=off_ts) is None
+      assert self.drive(pm, HARD_FLOOR_V - 1, 30, off_ts=off_ts) is not None
+
+  def test_late_voltage_collapse(self):
+    self.enable()
+    pm = self.make_pm()
+    off_ts = self.clock.t
+    assert self.drive(pm, 14.0, DELAY_SHUTDOWN_TIME_S + 100, off_ts=off_ts) is None
+    collapse = self.clock.t - off_ts
+    shutdown = self.drive(pm, HARD_FLOOR_V - 0.1, 30, off_ts=off_ts)
+    assert shutdown is not None and shutdown - collapse <= HARD_FLOOR_CONFIRM_S + 1
+
+  def test_zero_blip_is_ignored(self):
+    self.enable()
+    pm = self.make_pm()
+    off_ts = self.clock.t
+    volts = HARD_FLOOR_V + 0.05
+    assert self.drive(pm, volts, DELAY_SHUTDOWN_TIME_S + 100, off_ts=off_ts) is None
+    assert self.drive(pm, 0., DT, off_ts=off_ts) is None
+    assert self.drive(pm, volts, 60, off_ts=off_ts) is None
+    assert self.events("low_voltage_shutdown") == [] and self.params.get(ALERT) is None
+
+  def test_brief_dip_below_the_hard_floor_is_not_confirmed(self):
+    self.enable()
+    pm = self.make_pm()
+    off_ts = self.clock.t
+    self.drive(pm, 12.4, DELAY_SHUTDOWN_TIME_S + 10, off_ts=off_ts)
+    for _ in range(5):
+      assert self.drive(pm, HARD_FLOOR_V - 0.5, HARD_FLOOR_CONFIRM_S - 1, off_ts=off_ts) is None
+      assert self.drive(pm, 12.4, 2, off_ts=off_ts) is None
+
+  def test_implausible_values_are_ignored(self):
+    self.enable()
+    self.params.put("MaxTimeOffroad", 5, block=True)
+    pm = self.make_pm()
+    off_ts = self.clock.t
+    for _ in range(40):
+      for volts in (12.4, 0., 25., 3.):
+        assert self.drive(pm, volts, DT, off_ts=off_ts) is None
+    self.drive(pm, 12.4, 2 * 60, off_ts=off_ts)
+    minutes = [r for r in self.rows() if r["kind"] == "minute"]
+    assert minutes and all(r["v_min"] == r["v_max"] == "12.400" for r in minutes)
+    # only bad readings from here: after the stale period the stock rules (Max Time Offroad) take over
+    stale_from = self.clock.t - off_ts
+    shutdown = self.drive(pm, 0., STALE_FALLBACK_S + 10, off_ts=off_ts)
+    assert shutdown is not None and STALE_FALLBACK_S < shutdown - stale_from <= STALE_FALLBACK_S + 1
+
+  def test_lost_panda_falls_back_to_stock(self):
+    self.enable()
+    self.params.put("MaxTimeOffroad", 5, block=True)
+    pm = self.make_pm()
+    off_ts = self.clock.t
+    assert self.drive(pm, 12.4, 10 * 60, off_ts=off_ts) is None
+    stale_from = self.clock.t - off_ts
+    assert self.drive(pm, 12.4, STALE_FALLBACK_S - 10, off_ts=off_ts, fresh=False) is None  # a hiccup: still on
+    shutdown = self.drive(pm, 12.4, 30, off_ts=off_ts, fresh=False)
+    assert shutdown is not None and STALE_FALLBACK_S < shutdown - stale_from <= STALE_FALLBACK_S + 1
+    # DisablePowerDown and ignition still hold the stock rules back
+    self.params.put_bool("DisablePowerDown", True, block=True)
+    assert self.drive(pm, 12.4, 30, off_ts=off_ts, fresh=False) is None
+
+  def test_gap_restarts_the_shutdown_timer(self):
+    self.enable()
+    pm = self.make_pm()
+    off_ts = self.clock.t
+    volts = (SHUTDOWN_FLOOR_V + HARD_FLOOR_V) / 2
+    assert self.drive(pm, volts, SHUTDOWN_FLOOR_S - 60, off_ts=off_ts) is None
+    assert self.drive(pm, volts, 30, off_ts=off_ts, fresh=False) is None
+    assert self.drive(pm, volts, 120, off_ts=off_ts) is None  # counted again from the first sample after the gap
+
+  def test_short_gap_is_bridged(self):
+    self.enable()
+    pm = self.make_pm()
+    off_ts = self.clock.t
+    volts = (SHUTDOWN_FLOOR_V + HARD_FLOOR_V) / 2
+    assert self.drive(pm, volts, SHUTDOWN_FLOOR_S - 60, off_ts=off_ts) is None
+    assert self.drive(pm, volts, 1, off_ts=off_ts, fresh=False) is None
+    assert self.drive(pm, volts, 120, off_ts=off_ts) is not None
+
+  def test_fresh_voltage(self):
+    sm = SimpleNamespace(valid={"peripheralState": True}, recv_time={"peripheralState": 100., "pandaStates": 100.})
+    assert fresh_voltage(sm, 12000, 100. + FRESH_S) == 12000
+    assert fresh_voltage(sm, None, 100.) is None
+    assert fresh_voltage(sm, 12000, 100. + FRESH_S + 0.1) is None  # stale peripheralState
+    sm.recv_time["peripheralState"] = 105.
+    assert fresh_voltage(sm, 12000, 105.) is None  # pandaStates stopped
+    sm.recv_time["pandaStates"] = 105.
+    sm.valid["peripheralState"] = False
+    assert fresh_voltage(sm, 12000, 105.) is None
 
 
 class TestEvents(TwelveVoltCase):
   def test_minute_aggregates_and_ignition(self):
     self.enable()
-    pm = PowerMonitoring()
+    pm = self.make_pm()
     off_ts = self.clock.t
     for volts in (12.0, 12.2, 12.4):
       self.drive(pm, volts, 20, off_ts=off_ts)
@@ -204,14 +326,14 @@ class TestEvents(TwelveVoltCase):
 
   def test_nothing_runs_with_ignition_on(self):
     self.enable()
-    pm = PowerMonitoring()
+    pm = self.make_pm()
     self.drive(pm, 10.0, 15 * 60, ignition=True, off_ts=self.clock.t)
     assert not os.path.exists(self.log_dir)
     assert self.params.get(ALERT) is None
 
   def test_topup_cycle(self):
     self.enable()
-    pm = PowerMonitoring()
+    pm = self.make_pm()
     off_ts = self.clock.t
     self.drive(pm, 12.2, 5 * 60, off_ts=off_ts)
     rise = self.clock.wall()
@@ -228,7 +350,7 @@ class TestEvents(TwelveVoltCase):
 
   def test_short_spike_is_not_a_topup(self):
     self.enable()
-    pm = PowerMonitoring()
+    pm = self.make_pm()
     off_ts = self.clock.t
     self.drive(pm, 12.2, 10 * 60, off_ts=off_ts, dt=2)
     self.drive(pm, 14.0, 60, off_ts=off_ts)
@@ -237,7 +359,7 @@ class TestEvents(TwelveVoltCase):
 
   def test_low_voltage_event_alerts_once_until_a_topup(self):
     self.enable()
-    pm = PowerMonitoring()
+    pm = self.make_pm()
     off_ts = self.clock.t
     low = (LOW_EVENT_V + SHUTDOWN_FLOOR_V) / 2
     assert self.drive(pm, low, LOW_EVENT_S + 5 * 60, off_ts=off_ts, dt=2) is None
@@ -250,9 +372,30 @@ class TestEvents(TwelveVoltCase):
     self.drive(pm, low, 2 * LOW_EVENT_S, off_ts=off_ts, dt=2)
     assert len(self.events("low_voltage")) == 2
 
+  def test_gap_resets_the_low_event(self):
+    self.enable()
+    pm = self.make_pm()
+    off_ts = self.clock.t
+    low = (LOW_EVENT_V + SHUTDOWN_FLOOR_V) / 2
+    self.drive(pm, low, LOW_EVENT_S - 60, off_ts=off_ts, dt=2)
+    self.drive(pm, low, LOW_EVENT_S, off_ts=off_ts, dt=2, fresh=False)  # ten minutes with no samples
+    self.drive(pm, low, 120, off_ts=off_ts)
+    assert self.events("low_voltage") == [] and self.params.get(ALERT) is None
+
+  def test_ignition_flush_does_not_wait_for_the_disk(self):
+    self.enable()
+    pm = self.make_pm()
+    off_ts = self.clock.t
+    self.drive(pm, 12.4, 90, off_ts=off_ts)
+    with mock.patch.object(RotatingCsv, "write", side_effect=lambda row: time.sleep(0.5)):
+      start = time.perf_counter()
+      pm.monitor_12v(13.9e3, True)
+      assert time.perf_counter() - start < 0.2
+      assert pm.twelve_volt.csv.drain(5.)
+
   def test_brief_dip_is_not_a_low_event(self):
     self.enable()
-    pm = PowerMonitoring()
+    pm = self.make_pm()
     off_ts = self.clock.t
     for _ in range(4):
       self.drive(pm, LOW_EVENT_V - 0.3, LOW_EVENT_S / 2, off_ts=off_ts, dt=2)
@@ -264,7 +407,8 @@ class TestEvents(TwelveVoltCase):
       f.write("not a directory")
     monitor = TwelveVoltMonitor(os.path.join(self.tmp.name, "file", "12v"))
     for i in range(300):
-      monitor.update(12.0e3, 12.0e3, False, 100. + i, WALL0 + i)
+      assert monitor.update(12.0e3, False, 100. + i, WALL0 + i) is not None
+    assert monitor.csv.drain(5.)
 
 
 class TestRotation(OpenpilotTestCase):

@@ -27,6 +27,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.mads.helpers import rivian_steering_engaged
 from openpilot.sunnypilot.system.statsd import statlog
 from openpilot.system.hardware.power_monitoring import PowerMonitoring
+from openpilot.system.hardware import twelve_volt
 from openpilot.system.hardware.fan_controller import FanController
 from openpilot.system.hardware.chestnut.monitoring import chestnut_state_thread
 from openpilot.system.hardware.chestnut.status import ChestnutStatus
@@ -438,7 +439,7 @@ def hardware_thread(end_event, hw_queue) -> None:
     voltage = None if peripheralState.pandaType == log.PandaState.PandaType.unknown else peripheralState.voltage
 
     power_monitor.calculate(voltage, onroad_conditions["ignition"])
-    power_monitor.monitor_12v(voltage, onroad_conditions["ignition"])
+    power_monitor.monitor_12v(twelve_volt.fresh_voltage(sm, voltage, time.monotonic()), onroad_conditions["ignition"])
     msg.deviceState.offroadPowerUsageUwh = power_monitor.get_power_used()
     msg.deviceState.carBatteryCapacityUwh = max(0, power_monitor.get_car_battery_capacity())
     current_power_draw = HARDWARE.get_current_power_draw()

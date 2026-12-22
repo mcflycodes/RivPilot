@@ -36,6 +36,7 @@ class PowerMonitoring:
     self.car_battery_capacity_uWh = max((CAR_BATTERY_CAPACITY_uWh / 10), car_battery_capacity_uWh)
 
     self.twelve_volt = twelve_volt.TwelveVoltMonitor()
+    self.twelve_volt_protection: twelve_volt.Protection | None = None  # this tick's, consumed by should_shutdown
 
   # Calculation tick
   def calculate(self, voltage: float | None, ignition: bool):
@@ -115,21 +116,23 @@ class PowerMonitoring:
     return offroad_time > MAX_TIME_OFFROAD_S
 
   # RivPilot parked 12 V monitor: log the car's 12 V while it is off. Does nothing with the setting off.
+  # `voltage` must be this tick's fresh harness voltage (twelve_volt.fresh_voltage), not a cached one.
   def monitor_12v(self, voltage: float | None, ignition: bool) -> None:
+    self.twelve_volt_protection = None
     try:
       if self.params.get_bool(twelve_volt.PARAM):
-        self.twelve_volt.update(voltage, self.car_voltage_mV, ignition, time.monotonic(), twelve_volt.wall_time())
+        self.twelve_volt_protection = self.twelve_volt.update(voltage, ignition, time.monotonic(), twelve_volt.wall_time())
       elif self.twelve_volt.active:
         self.twelve_volt.stop(twelve_volt.wall_time())
     except Exception:
       cloudlog.exception("12 V monitor update failed")
 
   # With the 12 V monitor on: stay on while parked, with no offroad time limit and no energy estimate, until the
-  # filtered 12 V stays below its floor (or drops below the hard floor). Every other gate is the stock one.
-  def _should_shutdown_12v(self, ignition: bool, in_car: bool, offroad_timestamp: float, started_seen: bool) -> bool:
+  # 12 V stays below its floor (or holds below the hard floor). Every other gate is the stock one.
+  def _should_shutdown_12v(self, ignition: bool, in_car: bool, offroad_timestamp: float, started_seen: bool,
+                           reason: str | None) -> bool:
     now = time.monotonic()
     offroad_time = (now - offroad_timestamp)
-    reason = self.twelve_volt.low_voltage_reason(self.car_voltage_mV)
     low_voltage_shutdown = reason is not None and offroad_time > VOLTAGE_SHUTDOWN_MIN_OFFROAD_TIME_S
     low_voltage_shutdown &= not ignition
     low_voltage_shutdown &= (not self.params.get_bool("DisablePowerDown"))
@@ -140,7 +143,7 @@ class PowerMonitoring:
     should_shutdown &= started_seen or (now > MIN_ON_TIME_S)
     if low_voltage_shutdown and reason is not None:
       try:
-        self.twelve_volt.record_shutdown(twelve_volt.wall_time(), self.car_voltage_mV, reason)
+        self.twelve_volt.record_shutdown(twelve_volt.wall_time(), reason)
       except Exception:
         cloudlog.exception("12 V monitor could not record the shutdown")
     return should_shutdown
@@ -150,9 +153,11 @@ class PowerMonitoring:
     if offroad_timestamp is None:
       return False
 
-    if self.params.get_bool(twelve_volt.PARAM):
+    # the 12 V rules replace the stock ones only on a tick whose protection update succeeded with recent valid data
+    protection, self.twelve_volt_protection = self.twelve_volt_protection, None
+    if self.params.get_bool(twelve_volt.PARAM) and protection is not None and protection.stale_s <= twelve_volt.STALE_FALLBACK_S:
       try:
-        return self._should_shutdown_12v(ignition, in_car, offroad_timestamp, started_seen)
+        return self._should_shutdown_12v(ignition, in_car, offroad_timestamp, started_seen, protection.reason)
       except Exception:
         cloudlog.exception("12 V monitor shutdown check failed, using the stock rules")
 

@@ -5,8 +5,12 @@ It keeps a small rotating CSV of one-minute aggregates and events, so the car's 
 12 V battery can be read back later, and it raises an offroad alert when the 12 V ran low while parked.
 
 With the setting on, PowerMonitoring replaces the offroad time limit and the instant low-voltage cutoff with a
-filtered one: the device shuts down only after the filtered voltage stays below SHUTDOWN_FLOOR_V for
-SHUTDOWN_FLOOR_S, or at once below HARD_FLOOR_V. With the setting off nothing here runs.
+filtered one: the device shuts down after the filtered voltage stays below SHUTDOWN_FLOOR_V for SHUTDOWN_FLOOR_S,
+or within seconds once the raw voltage holds below HARD_FLOOR_V. With the setting off nothing here runs.
+
+Protection only counts fresh, plausible samples, and it is kept apart from the log and the alert so that a failure
+there cannot weaken it. The stock shutdown rules apply again on any tick whose protection update failed, and once
+no valid sample has arrived for STALE_FALLBACK_S.
 
 Monitor and alert only: it reads a value pandad already publishes, transmits nothing on CAN and adds no messages.
 All voltages are as read by the device at the harness, which can sit a little below the battery terminal.
@@ -15,8 +19,11 @@ import csv
 import datetime
 import io
 import os
+import queue
 import re
+import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from openpilot.common.hardware import PC
@@ -35,12 +42,20 @@ AGGREGATE_S = 60.
 
 SHUTDOWN_FLOOR_V = 11.4  # shut down after the filtered voltage stays below this for SHUTDOWN_FLOOR_S
 SHUTDOWN_FLOOR_S = 10 * 60.
-HARD_FLOOR_V = 11.0      # shut down at once below this, whatever the timer
+HARD_FLOOR_V = 11.0      # shut down within seconds once the raw voltage holds below this, whatever the timer
+HARD_FLOOR_CONFIRM_S = 5.  # how long, and over how many consecutive valid samples, the raw voltage must hold there
+HARD_FLOOR_CONFIRM_N = 5
 LOW_EVENT_V = 11.8       # log a low-voltage event and alert after LOW_EVENT_S below this
 LOW_EVENT_S = 10 * 60.
 TOPUP_START_V = 13.0     # a top-up: the filtered voltage holds at charging level for TOPUP_SUSTAIN_S
 TOPUP_END_V = 12.7       # and ends when it holds below this for TOPUP_SUSTAIN_S
 TOPUP_SUSTAIN_S = 2 * 60.
+
+LOW_PASS_K = 0.011        # as PowerMonitoring's CAR_VOLTAGE_LOW_PASS_K: about 45 s at hardwared's 2 Hz
+PLAUSIBLE_V = (6., 18.)  # a harness reading outside this is a bad sample (0 V from a lost reading, say), not the 12 V
+FRESH_S = 1.5            # a peripheralState older than this (or with pandaStates older than this) is not a sample
+GAP_RESET_S = 2.         # with no valid sample for longer than this, the filter and every hold start again
+STALE_FALLBACK_S = 120.  # with no valid sample for longer than this, the stock shutdown rules apply again
 
 HEADER = ("time_utc", "kind", "v_min", "v_mean", "v_max", "v_filtered", "ignition", "detail")
 FILE_RE = re.compile(r"^12v-(\d{6})\.csv$")
@@ -50,6 +65,25 @@ ERROR_LOG_INTERVAL_S = 600.
 def wall_time() -> float:
   """Wall-clock seconds, only to timestamp log rows and alerts; every timer here runs on time.monotonic."""
   return datetime.datetime.now(datetime.UTC).timestamp()
+
+
+def fresh_voltage(sm, voltage: float | None, now: float) -> float | None:
+  """hardwared's harness voltage (mV) if this tick has a fresh, valid peripheralState and pandaStates, else None.
+
+  SubMaster keeps the last message, so a panda that stopped talking would otherwise read as a steady voltage."""
+  if voltage is None or not sm.valid["peripheralState"]:
+    return None
+  if now - sm.recv_time["peripheralState"] > FRESH_S or now - sm.recv_time["pandaStates"] > FRESH_S:
+    return None
+  return voltage
+
+
+def plausible(voltage_mV: float | None) -> float | None:
+  """The voltage in V if it is a believable 12 V reading, else None."""
+  if voltage_mV is None:
+    return None
+  v = voltage_mV / 1e3
+  return v if PLAUSIBLE_V[0] <= v <= PLAUSIBLE_V[1] else None
 
 
 def utc(wall: float) -> str:
@@ -132,12 +166,70 @@ class RotatingCsv:
     self.current_size += size
 
 
+class AsyncCsv:
+  """Writes rows on a background thread, so file I/O never holds up hardwared's loop. Bounded: rows are dropped,
+  not queued without limit, if the disk stalls."""
+  def __init__(self, log: RotatingCsv, maxsize: int = 1000):
+    self.log = log
+    self.queue: queue.Queue = queue.Queue(maxsize)
+    self.thread: threading.Thread | None = None
+    self.dropped = 0
+    self.last_error_log = -ERROR_LOG_INTERVAL_S
+
+  def write(self, row) -> None:
+    if self.thread is None:
+      self.thread = threading.Thread(target=self._run, name="twelve_volt_csv", daemon=True)
+      self.thread.start()
+    try:
+      self.queue.put_nowait(row)
+    except queue.Full:
+      self.dropped += 1
+
+  def drain(self, timeout: float) -> bool:
+    """Wait up to `timeout` s for every row written so far to reach the disk."""
+    if self.thread is None:
+      return True
+    done = threading.Event()
+    try:
+      self.queue.put(done, timeout=timeout)
+    except queue.Full:
+      return False
+    return done.wait(timeout)
+
+  def _run(self) -> None:
+    while True:
+      item = self.queue.get()
+      if isinstance(item, threading.Event):
+        item.set()
+        continue
+      try:
+        self.log.write(item)
+      except Exception:
+        now = time.monotonic()
+        if now - self.last_error_log >= ERROR_LOG_INTERVAL_S:
+          self.last_error_log = now
+          cloudlog.exception("12 V monitor: log write failed")
+
+
+@dataclass
+class Protection:
+  """This tick's protection result: why the 12 V is too low to stay on (or None), and seconds since a valid sample."""
+  reason: str | None
+  stale_s: float
+
+
 class TwelveVoltMonitor:
   def __init__(self, log_dir: str | None = None):
-    self.csv = RotatingCsv(log_dir or LOG_DIR)
-    self.active = False
+    self.csv = AsyncCsv(RotatingCsv(log_dir or LOG_DIR))
+    # protection: pure arithmetic on validated samples
+    self.last_valid: float | None = None
+    self.filtered_v: float | None = None
     self.floor_hold = Hold(SHUTDOWN_FLOOR_S)
-    self.floor_held = False
+    self.hard_hold = Hold(HARD_FLOOR_CONFIRM_S)
+    self.hard_count = 0
+    self.reason: str | None = None
+    # log and alert
+    self.active = False
     self.low_hold = Hold(LOW_EVENT_S)
     self.low_armed = True
     self.topup_on = Hold(TOPUP_SUSTAIN_S)
@@ -146,8 +238,51 @@ class TwelveVoltMonitor:
     self.topup_start_wall = 0.
     self.session_start_mono = 0.
     self.shutdown_recorded = False
-    self.last_error_log = -ERROR_LOG_INTERVAL_S
+    self.last_record_error = -ERROR_LOG_INTERVAL_S
     self._reset_bucket()
+
+  # --- protection
+
+  def _restart(self) -> None:
+    """Forget the filter and every hold: after a gap in valid samples nothing counts as continuous."""
+    self.filtered_v = None
+    self.floor_hold.reset()
+    self.hard_hold.reset()
+    self.hard_count = 0
+    self.low_hold.reset()
+    self.topup_on.reset()
+    self.topup_off.reset()
+
+  def _protect(self, voltage_v: float | None, ignition: bool, now: float) -> Protection | None:
+    if ignition:
+      self.last_valid = None
+      self._restart()
+      self.reason = None
+      return None  # the stock rules never shut down with ignition on
+    gap = self.last_valid is None or now - self.last_valid > GAP_RESET_S
+    if voltage_v is None:
+      if gap:
+        self._restart()
+      self.reason = None
+      return Protection(None, float("inf") if self.last_valid is None else now - self.last_valid)
+    if gap:
+      self._restart()
+    self.last_valid = now
+    self.filtered_v = voltage_v if self.filtered_v is None else \
+      voltage_v * LOW_PASS_K + self.filtered_v * (1 - LOW_PASS_K)
+
+    self.hard_count = self.hard_count + 1 if voltage_v < HARD_FLOOR_V else 0
+    hard = self.hard_hold.update(voltage_v < HARD_FLOOR_V, now) and self.hard_count >= HARD_FLOOR_CONFIRM_N
+    floor = self.floor_hold.update(self.filtered_v < SHUTDOWN_FLOOR_V, now)
+    if hard:
+      self.reason = f"below {HARD_FLOOR_V:.1f} V"
+    elif floor:
+      self.reason = f"below {SHUTDOWN_FLOOR_V:.1f} V for {SHUTDOWN_FLOOR_S / 60:.0f} min"
+    else:
+      self.reason = None
+    return Protection(self.reason, 0.)
+
+  # --- log and alert
 
   def _reset_bucket(self) -> None:
     self.bucket_start_mono: float | None = None
@@ -158,65 +293,43 @@ class TwelveVoltMonitor:
     self.bucket_max = float("-inf")
     self.bucket_ignition = False
 
-  def _write(self, row) -> None:
-    try:
-      self.csv.write(row)
-    except Exception:
-      now = time.monotonic()
-      if now - self.last_error_log >= ERROR_LOG_INTERVAL_S:
-        self.last_error_log = now
-        cloudlog.exception("12 V monitor: log write failed")
-
   def _event(self, wall: float, kind: str, filtered_v: float | None, detail: str = "") -> None:
-    self._write((utc(wall), kind, "", "", "", volts(filtered_v), "", detail))
+    self.csv.write((utc(wall), kind, "", "", "", volts(filtered_v), "", detail))
     cloudlog.event("rivpilot_12v", kind=kind, filtered_v=filtered_v, detail=detail)
 
   def _flush_bucket(self) -> None:
     if self.bucket_n:
-      self._write((utc(self.bucket_start_wall), "minute", volts(self.bucket_min), volts(self.bucket_sum / self.bucket_n),
-                   volts(self.bucket_max), "", int(self.bucket_ignition), ""))
+      self.csv.write((utc(self.bucket_start_wall), "minute", volts(self.bucket_min), volts(self.bucket_sum / self.bucket_n),
+                      volts(self.bucket_max), "", int(self.bucket_ignition), ""))
     self._reset_bucket()
 
-  def _end_session(self, wall: float, filtered_v: float | None, reason: str) -> None:
+  def _end_session(self, wall: float, reason: str) -> None:
     if not self.active:
       return
     self._flush_bucket()
-    self._event(wall, "stop", filtered_v, reason)
+    self._event(wall, "stop", self.filtered_v, reason)
     self.active = False
-    self.floor_hold.reset()
-    self.floor_held = False
-    self.low_hold.reset()
     self.low_armed = True
-    self.topup_on.reset()
-    self.topup_off.reset()
     self.topup = False
     self.shutdown_recorded = False
 
   def _alert(self, wall: float, what: str) -> None:
     set_offroad_alert(ALERT, True, extra_text=f"{time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(wall))}, {what}")
 
-  def stop(self, wall: float, reason: str = "setting turned off") -> None:
-    self._end_session(wall, None, reason)
-
-  def update(self, voltage_mV: float | None, filtered_mV: float, ignition: bool, now: float, wall: float) -> None:
-    """One hardwared tick: raw and low-passed harness voltage in mV, monotonic and wall time in seconds."""
-    filtered_v = filtered_mV / 1e3
+  def _record(self, voltage_v: float | None, ignition: bool, now: float, wall: float) -> None:
     if ignition:
       if self.active:
         self.bucket_ignition = True
-        self._end_session(wall, filtered_v, "ignition on")
+        self._end_session(wall, "ignition on")
       return
-    if voltage_mV is None:  # no panda: nothing to measure, and nothing to time a shutdown on
-      self.floor_hold.reset()
-      self.floor_held = False
+    if voltage_v is None:
       return
 
     if not self.active:
       self.active = True
       self.session_start_mono = now
-      self._event(wall, "start", filtered_v, "car off")
+      self._event(wall, "start", self.filtered_v, "car off")
 
-    voltage_v = voltage_mV / 1e3
     if self.bucket_start_mono is not None and now - self.bucket_start_mono >= AGGREGATE_S:
       self._flush_bucket()
     if self.bucket_start_mono is None:
@@ -227,8 +340,8 @@ class TwelveVoltMonitor:
     self.bucket_min = min(self.bucket_min, voltage_v)
     self.bucket_max = max(self.bucket_max, voltage_v)
 
-    self.floor_held = self.floor_hold.update(filtered_v < SHUTDOWN_FLOOR_V, now)
-
+    filtered_v = self.filtered_v
+    assert filtered_v is not None
     if self.low_hold.update(filtered_v < LOW_EVENT_V, now) and self.low_armed:
       self.low_armed = False
       self._event(wall, "low_voltage", filtered_v, f"below {LOW_EVENT_V:.1f} V for {LOW_EVENT_S / 60:.0f} min")
@@ -250,19 +363,34 @@ class TwelveVoltMonitor:
       end_wall = wall - (now - self.topup_off.since)
       self._event(end_wall, "topup_end", filtered_v, f"lasted {(end_wall - self.topup_start_wall) / 60:.0f} min")
 
-  def low_voltage_reason(self, filtered_mV: float) -> str | None:
-    """Why the 12 V is too low to stay on, or None. Only meaningful while update() runs (setting on, car off)."""
-    if filtered_mV < HARD_FLOOR_V * 1e3:
-      return f"below {HARD_FLOOR_V:.1f} V"
-    if self.floor_held:
-      return f"below {SHUTDOWN_FLOOR_V:.1f} V for {SHUTDOWN_FLOOR_S / 60:.0f} min"
-    return None
+  # --- interface for PowerMonitoring
 
-  def record_shutdown(self, wall: float, filtered_mV: float, reason: str) -> None:
+  def update(self, voltage_mV: float | None, ignition: bool, now: float, wall: float) -> Protection | None:
+    """One hardwared tick with a fresh harness voltage in mV (None if there was none), monotonic and wall time in s.
+
+    Returns this tick's protection, or None with ignition on. An exception here means no protection this tick; a
+    failure in the log or alert is caught on its own and leaves the protection result standing."""
+    voltage_v = plausible(voltage_mV)
+    protection = self._protect(voltage_v, ignition, now)
+    try:
+      self._record(voltage_v, ignition, now, wall)
+    except Exception:
+      if now - self.last_record_error >= ERROR_LOG_INTERVAL_S:
+        self.last_record_error = now
+        cloudlog.exception("12 V monitor: log or alert failed")
+    return protection
+
+  def stop(self, wall: float, reason: str = "setting turned off") -> None:
+    self._end_session(wall, reason)
+    self.last_valid = None
+    self._restart()
+
+  def record_shutdown(self, wall: float, reason: str) -> None:
     """Called once when the device decides to shut down for low voltage: log it and leave an alert for next time."""
     if self.shutdown_recorded:
       return
     self.shutdown_recorded = True
-    self._flush_bucket()
-    self._event(wall, "low_voltage_shutdown", filtered_mV / 1e3, reason)
     self._alert(wall, f"{reason}: the device shut down to protect it")
+    self._flush_bucket()
+    self._event(wall, "low_voltage_shutdown", self.filtered_v, reason)
+    self.csv.drain(1.)  # best effort, bounded: the device is about to power off

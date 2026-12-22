@@ -6,8 +6,10 @@ The parked 12 V monitor is off by default. To turn it on, open **Settings → De
 
 With the monitor on, the device stays on while the car is off. **Max Time Offroad** is ignored, and so is the stock estimate of the car battery's energy. The stock rule shuts down as soon as the filtered voltage drops below 11.8 V. The monitor replaces it with a filtered floor:
 
-- It shuts down if the filtered voltage stays below **11.4 V for 10 continuous minutes**. Any filtered reading back above 11.4 V restarts the 10 minutes.
-- It shuts down at once if the filtered voltage falls below **11.0 V**.
+- It shuts down if the filtered voltage (about a 45-second average) stays below **11.4 V for 10 continuous minutes**. Any filtered reading back above 11.4 V restarts the 10 minutes.
+- It shuts down within seconds if the voltage collapses: **every reading below 11.0 V for 5 seconds**, over at least 5 readings in a row.
+
+Only fresh, plausible readings count. A reading from a panda that has stopped reporting, or one outside 6–18 V (a 0 V blip, say), is ignored. A gap of more than 2 seconds without valid readings restarts the filter and every timer. If no valid reading arrives for 2 minutes, or the monitor's check fails, the stock shutdown rules apply again, including Max Time Offroad.
 
 All other stock gates still apply. It never shuts down with ignition on, without a harness, during the first 5 minutes offroad, in the first hour after a boot that saw no drive, or with DisablePowerDown set. ForcePowerDown still works. With the monitor off, power management is exactly the stock behaviour.
 
@@ -29,4 +31,4 @@ While the car is off, the monitor writes CSV files to `/data/media/0/rivpilot/12
 
 ## Alert
 
-A `low_voltage` or `low_voltage_shutdown` event raises the offroad alert **"12 V battery ran low while parked"**, with the time and what happened. The alert stays through reboots and the next drive, so you see it when the car is next offroad. To clear it, tap it on comma four, or press **Clear 12 V Alert** on the larger display. Repeated alerts usually mean a weak 12 V battery or a car that is not topping it up. Have the battery tested.
+A `low_voltage` or `low_voltage_shutdown` event raises the offroad alert **"12 V battery ran low while parked"**, with the time and what happened. The alert stays through reboots and the next drive, so you see it when the car is next offroad. To clear it, tap it on comma four, or press **Clear 12 V** on the larger display. Repeated alerts usually mean a weak 12 V battery or a car that is not topping it up. Have the battery tested.
