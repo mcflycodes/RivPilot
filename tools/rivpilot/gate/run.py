@@ -158,7 +158,24 @@ def describe_build(spec: str, role: str) -> dict:
   python = tree / ".venv" / "bin" / "python"
   if not python.exists():
     raise SystemExit(f"{role}: {tree} has no .venv/bin/python. Build the tree first (uv sync, scons).")
-  return {"role": role, "tree": str(tree), "python": str(python), "label": label or role, **tree_state(tree)}
+  state = tree_state(tree)
+  return {"role": role, "tree": str(tree), "python": str(python), "label": label or role, **state, "seen": state}
+
+
+TREE_CHANGED = "its tree is not what it was when the gate started: what was replayed is not known to be this build"
+
+
+def tree_changed(build: dict) -> str | None:
+  """Why a result cannot be taken as this build's: the tree is read again, and is not what the gate named the
+  build by when it started. Everything a result is kept and compared under comes from that first reading, so
+  a result is taken, and kept for later runs, only while a second reading gives the same.
+
+  What this cannot see is what git cannot: a file git ignores, and a change that was made and undone while
+  the worker ran."""
+  seen = build.get("seen")
+  if seen is None:
+    return None
+  return None if tree_state(Path(build["tree"])) == seen else TREE_CHANGED
 
 
 def not_replayed_warnings(base: dict, cand: dict) -> list[str]:
@@ -432,7 +449,7 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
   meta_path, signals_path = out_dir / "meta.json", out_dir / "signals.npz"
   if reuse:
     earlier = reusable(out_dir, key)
-    if earlier is not None:
+    if earlier is not None and tree_changed(build) is None:
       # no worker replays, so none tells this run the car's number: ask for that alone
       identify(build, job, out_dir, timeout_s, recordings)
       return {**earlier, "reused": True}
@@ -446,6 +463,10 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
   own.mkdir()
   try:
     meta, signals, failure, recorded = replay_in(own, build, job, nonce, timeout_s, recordings)
+    # the worker ran in the tree as it is now: a result is this build's only if the tree still is
+    changed = tree_changed(build)
+    if changed is not None:
+      signals, failure = None, changed + (f" ({failure})" if failure else "")
     if failure is not None or signals is None:
       out = {"status": "error", "error": recordings.hide(str(failure), car), "seconds": meta.get("seconds")}
       with published(out_dir):

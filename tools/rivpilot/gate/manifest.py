@@ -65,6 +65,10 @@ def check_tolerances(where: str, tolerances) -> None:
   if unknown:
     # a tolerance on a name nothing has loosens nothing, and the metric it was meant for keeps its default unseen
     raise ManifestError(f"{where}: tolerances name metrics the gate does not have: {unknown}")
+  recorded = sorted(set(tolerances) & compare.RECORDED_METRICS)
+  if recorded:
+    # a tolerance is how far a metric may move between two builds, and these are of the recording: one value
+    raise ManifestError(f"{where}: tolerances name metrics of the recording, which no two builds differ in: {recorded}")
 
 
 def check_limits(where: str, limits, settings: bool = True) -> None:
@@ -80,6 +84,11 @@ def check_limits(where: str, limits, settings: bool = True) -> None:
       continue
     if name not in compare.KNOWN_METRICS:
       raise ManifestError(f"{where}: {name} is neither a metric nor a setting ({', '.join(compare.SETTINGS)}) of the gate")
+    if settings and name in compare.RECORDED_METRICS:
+      # bounds are held against each build's replay, and a replay has no such metric: the limit would bind nothing
+      raise ManifestError(f"{where}: {name} is a metric of the recording: its limit belongs among recorded_bounds")
+    if not settings and name not in compare.RECORDED_METRICS:
+      raise ManifestError(f"{where}: {name} is a metric of a build's replay: its limit belongs among bounds")
     if (not isinstance(limit, dict) or not set(limit) <= LIMIT_KEYS or not {"min", "max"} & set(limit)
         or not all(number(limit[k]) for k in ("min", "max") if k in limit) or not isinstance(limit.get("optional", False), bool)):
       raise ManifestError(f"{where}: the bound on {name} must be an object with a finite min or max")

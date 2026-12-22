@@ -196,6 +196,14 @@ KNOWN_METRICS = frozenset(TOLERANCES) | frozenset(FIDELITY) | frozenset(EVERY_KI
     "angle_offset_deg_end", "angle_offset_average_deg_end", "steer_ratio_end", "stiffness_factor_end"))
 
 
+# What is worked out from the recording alone, once, and never for a build: a tolerance between builds or a
+# limit on a build's replay has nothing to apply to there, and a limit on the recording has nothing to apply to
+# anywhere else.
+RECORDED_METRICS = frozenset(("driver_braked", "lane_eligible_s", "lane_offset_abs_median_m", "lane_offset_abs_p95_m", "lane_offset_median_m",
+                              "measured_decel_peak", "wheel_rate_peak", "wheel_reversals"))
+BUILD_METRICS = KNOWN_METRICS - RECORDED_METRICS
+
+
 class DeclarationError(ValueError):
   pass
 

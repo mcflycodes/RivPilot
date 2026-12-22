@@ -71,6 +71,13 @@ reads it.
 
 ### Reuse
 
+A build is named by what its tree was when the gate started. After every replay the tree is read again, and
+the result is taken as that build's, and kept for later runs, only if it is still the same: its commit, every
+change git can see, and the same in every submodule. If it is not, the scenario is `NOT RUN` and nothing of
+that replay is kept. A kept result is checked the same way before it is reused. What this cannot see is what
+git cannot: a file git ignores (build outputs, the environment), and a change that was made and undone while
+the worker ran.
+
 `--reuse` skips a replay only when its output carries a key made from everything it depends on, the
 signals file still has the digest recorded with it, and the result says whether the replay started in the
 recorded state. A kept result that does not say is replayed again; a result of this run that does not say
@@ -153,6 +160,12 @@ misspelt name would otherwise be left out without a word and the built-in value 
 `bounds` are settings and take a plain number: `steer_limit_deg` and `min_stop_gap_m`. Everything else among
 `bounds` and `recorded_bounds` is a limit, and a plain number is refused there: it says neither `min` nor
 `max`.
+
+A name also has to be one the entry can apply to. Some metrics are worked out from the recording alone, once
+(the recorded wheel rate and reversals, the lane metrics, the measured deceleration, whether the driver
+braked). No two builds differ in them, so a tolerance on one is refused, and so is a limit on one among
+`bounds`, which are held against each build's replay: it belongs among `recorded_bounds`. The other way
+round, a metric of a build's replay is refused among `recorded_bounds`.
 
 Kinds: `red_light`, `stop_sign`, `stopped_lead`, `sharp_turn`, `crawl`, `lane_keep`, `green_light`,
 `control`. A `control` scenario is a window where nothing is expected to change; its tolerances are a
@@ -298,7 +311,7 @@ Per build, over the window:
 | `assist_off_below_limit_longest_s` | The same with the wheel inside the angle limit (90 degrees unless set). |
 | `assist_off_past_limit_share` | The same with the wheel past the limit. |
 | `angle_channel_share`, `torque_channel_share` | Share of the wanted time each channel is requested. |
-| `angle_cmd_rate_peak`, `angle_cmd_reversals` | Angle request rate, averaged over 0.2 s, and how often it swings from one direction to the other. A rate is taken wherever the angle channel steers through one whole 0.2 s, however short the window. Where it never does there is no rate, which is not a rate of zero: the metric has no value, and a kind with a limit on it is `INVALID`. Reversals take two rates in a row, so 0.2 s and one step more. |
+| `angle_cmd_rate_peak`, `angle_cmd_reversals` | Angle request rate, averaged over 0.2 s, and how often it swings from one direction to the other. A rate is taken wherever the angle channel steers through one whole 0.2 s, however short the window. Where it never does there is no rate, which is not a rate of zero: the metric has no value, and a kind with a limit on it is `INVALID`. Reversals take two rates in a row, so 0.2 s and one step more. A rate rests on the frames the build sent, by their own times, and not on a frame held from step to step: every step of an interval has to have a frame no older than 50 ms behind it. A request that is in force at a step only because an older frame is still held there leaves the metric without a value for the whole window. |
 | `angle_start_step_max` | Largest gap between the first angle request of a stint and the wheel. |
 | `torque_cmd_peak` | Largest torque request. |
 
@@ -691,6 +704,11 @@ is private to the user, sits in the run's own directory and is removed when the 
   `INVALID`. A signal whose first frame ever lies there has no frame before it: until it came nothing was on
   the bus, so a frame in force there is a switch no step saw, and the scenario is `INVALID` as well. Whatever
   else changes in that last stretch (speed, the plan) is measured at no step.
+- **A request rate needs the frames.** Frames at 20 Hz or more, and up to four frames in a row missing at
+  100 Hz, carry a rate. A longer gap while the angle request is in force leaves the window without a rate
+  and without reversals, wherever in the window the gap is: `INVALID` for a `crawl`, and not compared in the
+  other kinds. This is checked for the angle request rate only. Other metrics still read a frame that is
+  held, within what a series may miss at the edges of a window (0.25 s) and inside it (0.5 s).
 - **A window shorter than 0.2 s has no steering rate**, and one of exactly 0.2 s has a rate and no reversals
   to count. A `crawl` scenario that short is `INVALID`.
 - **The recording is read for the permission over its first 0.25 s only.** A port that needs longer than that

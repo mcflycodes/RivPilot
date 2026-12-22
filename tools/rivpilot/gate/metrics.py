@@ -39,6 +39,7 @@ MIN_OK_SHARE = 0.99       # share of messages that have to be valid, and of fram
 REST_SPEED = 0.3          # m/s, the recorded truck is at rest below this
 RATE_WINDOW_S = 0.2       # s, steering rates are averaged over this
 RATE_DEADBAND = 15.0      # deg/s, command rate reversals inside this are not counted
+RATE_FRAME_MAX_AGE_S = 0.05  # s, a step of a rate has to rest on a frame no older than this, not on one held longer
 LANE_MIN_PROB = 0.7
 LANE_MIN_SPEED = 10.0
 LANE_MAX_WHEEL = 6.0
@@ -494,8 +495,15 @@ def steering_metrics(sig: Signals, scene: Scene, limit_deg: float) -> dict[str, 
   # the window is otherwise. Where it never does, there is a request and no rate to hold to a limit: that is
   # no value, and not a rate of zero. A reversal is a rate one way and then the other: it takes two rates in a
   # row, so one interval and a step more. With exactly one interval the peak is known and the reversals are not.
+  #
+  # A step holds the last frame sent, and a rate between held values is the rate of nothing: one frame held
+  # through a window is a command that never moves. So a rate rests on the frames themselves, by their own
+  # times. Every step of its interval has to have a frame no older than RATE_FRAME_MAX_AGE_S behind it. And a
+  # request that is in force at some step only because an older frame is still held there was not seen being
+  # made: no rate can be taken through it, and none is claimed around it, so there is no value at all.
   out["angle_cmd_rate_peak"] = out["angle_cmd_reversals"] = NAN
-  if len(grid) > n:
+  fresh = frame_age(sig.raw("out", "wire/angle", "t")[0], grid) <= RATE_FRAME_MAX_AGE_S + 1e-9
+  if len(grid) > n and not (angle_on & ~fresh).any():
     steady = np.convolve(angle_on.astype(float), np.ones(n + 1), mode="valid") > n + 0.5  # channel on through the interval
     rate = (cmd[n:] - cmd[:-n]) / RATE_WINDOW_S
     if steady.any() and bool(np.isfinite(rate[steady]).all()):
@@ -507,6 +515,18 @@ def steering_metrics(sig: Signals, scene: Scene, limit_deg: float) -> dict[str, 
   if len(starts):
     out["angle_start_step_max"] = float(np.nanmax(np.abs(cmd[starts] - scene.wheel[starts])))
   return out
+
+
+def frame_age(t: np.ndarray, grid: np.ndarray) -> np.ndarray:
+  """How old the frame is that each step of the comparison holds (s), by the frames' own times. Infinite where
+  no frame has come yet, or where the times cannot be read."""
+  age = np.full(len(grid), np.inf)
+  if len(t) == 0 or not np.isfinite(t).all() or np.any(np.diff(t) < 0):
+    return age
+  index = np.searchsorted(t, grid, side="right") - 1
+  ok = index >= 0
+  age[ok] = grid[ok] - t[index[ok]]
+  return age
 
 
 def reversals(rate: np.ndarray, deadband: float) -> int:

@@ -137,6 +137,10 @@ if mode in ("die-after", "die-after-other", "die-after-old", "no-receipt"):
   if mode == "die-after-old":
     (out / "recording.json").write_text(json.dumps({**receipt, "nonce": "0" * 32}))
   os.kill(os.getpid(), signal.SIGKILL)
+if mode == "edit-tree":  # somebody changes the build while its replay runs
+  (tree / "code.py").write_text("x = 99")
+if mode == "new-file":
+  (tree / "added.py").write_text("y = 1")
 if mode == "garbage":  # a signals file that is no archive, under the digest the result names
   (out / "signals.npz").write_bytes(b"not an archive")
   meta["signals_sha256"] = hashlib.sha256(b"not an archive").hexdigest()
@@ -312,7 +316,7 @@ class TestManifest(unittest.TestCase):
         manifest.validate(data, Path("."))
     fine = {**good, "bounds": {"angle_cmd_rate_peak": {"max": 90.0}, "lead_contact": {"max": 0, "optional": True}, "steer_limit_deg": 80},
             "tolerances": {"angle_cmd_rate_peak": 0}, "fingerprint": "CAR", "rest_t": 1.5}
-    manifest.validate({"version": 1, "scenarios": [fine], "bounds": {"crawl": {"wheel_rate_peak": {"min": 1}}},
+    manifest.validate({"version": 1, "scenarios": [fine], "bounds": {"crawl": {"torque_cmd_peak": {"min": 1}}},
                        "tolerances": {"wire_angle_diff_p95abs": 0.5}}, Path("."))
     with tempfile.TemporaryDirectory() as d:
       path = Path(d) / "manifest.json"
@@ -4732,6 +4736,119 @@ class TestTheRateInAShortWindow(unittest.TestCase):
         self.assertTrue(math.isnan(metric(result, "angle_cmd_rate_peak")["candidate"]))
         self.assertIn("angle_cmd_rate_peak could not be judged (the candidate)", result["invalid"])
 
+  def frames_kept(self, keep, per_s=0.0, wheel=5.0, speed=2.0):
+    """A crawl that steers by angle in every frame of the recording and of the baseline, at one value. The
+    candidate's replay sends the same, and only the frames keep(t) picks."""
+    t, base = drive(seconds=3.0, speed=speed, wheel=wheel)
+    cand = copy(base)
+    cand["out/wire/angle/cmd"] = wheel + np.clip((t - 1.0) * per_s, 0.0, 70.0)
+    for key in [k for k in cand if k.startswith("out/wire/angle/")]:
+      cand[key] = cand[key][keep(t)]
+    return t, base, cand
+
+  def held(self, length, keep, kind="crawl", **more):
+    t, base, cand = self.frames_kept(keep, **more)
+    sc = {**scenario(kind, t), "window": [1.0, round(1.0 + length, 3)], "recorded_commit": self.MADE}
+    results = {(release, strict, bool(declared)): evaluate(sc, base, cand, commits=self.COMMITS, release=release, strict=strict, declared=declared)
+               for release in (False, True) for strict in (False, True) for declared in ((), EVERYTHING)}
+    return {r["verdict"] for r in results.values()}, results[(True, True, False)]
+
+  def test_one_frame_held_through_the_window_is_not_a_command_that_never_moved(self):
+    # 0.22 s. The candidate sends one angle frame, at the start, the same as the recording's. Every step holds
+    # it: on the steps the builds agree, the command is constant, and its rate would be zero. The series is
+    # within what a window allows at its end, so nothing else stops it. There is no rate to hold to the limit.
+    cases = {
+      "one frame, at the start of the window": lambda t: np.isclose(t, 1.0),
+      "frames up to the start and none in the window after it": lambda t: t < 1.005,
+      "frames for the first 0.1 s": lambda t: t < 1.105,
+      "frames for all but the last 0.07 s": lambda t: t < 1.155,
+      "a frame at the start and one at the end": lambda t: np.isclose(t, 1.0) | np.isclose(t, 1.22),
+    }
+    for name, keep in cases.items():
+      with self.subTest(case=name):
+        seen, result = self.held(0.22, keep)
+        self.assertEqual(seen, {"INVALID"})  # not a PASS in a release, strictly, or with everything declared
+        self.assertTrue(math.isnan(metric(result, "angle_cmd_rate_peak")["candidate"]))
+        self.assertTrue(math.isnan(metric(result, "angle_cmd_reversals")["candidate"]))
+        self.assertEqual(metric(result, "angle_cmd_rate_peak")["baseline"], 0.0)  # the baseline sent its frames, and has its rate
+        self.assertIn("angle_cmd_rate_peak could not be judged (the candidate)", result["invalid"])
+        self.assertIn("angle_cmd_reversals could not be judged (the candidate)", result["invalid"])
+
+  def test_every_frame_sent_is_a_rate_and_it_is_held_to_the_limit(self):
+    for length in (0.22, 0.6):
+      with self.subTest(length=length):
+        seen, result = self.held(length, lambda t: t < 99)
+        self.assertEqual(seen, {"PASS"})
+        self.assertEqual(metric(result, "angle_cmd_rate_peak")["candidate"], 0.0)
+        # and with every frame there the limit is what decides: a ramp past it fails
+        seen, result = self.held(length, lambda t: t < 99, per_s=70.0 / 0.30)
+        self.assertEqual(seen, {"FAIL"})
+
+  def test_frames_that_come_less_often_or_with_a_frame_missing_still_carry_a_rate(self):
+    def every(n):
+      return lambda t: (np.round(t * 100).astype(int) % n) == 0
+
+    def without(*missing):
+      return lambda t: ~np.isin(np.round(t * 100).astype(int), [int(round(m * 100)) for m in missing])
+
+    held_to = {
+      "every second frame (50 Hz)": every(2),
+      "every fifth frame (20 Hz): each is 50 ms old at most when the next comes": every(5),
+      "one frame missing": without(1.10),
+      "four frames in a row missing": without(1.10, 1.11, 1.12, 1.13),
+      "a frame missing here and there": without(1.03, 1.09, 1.10, 1.17, 1.31, 1.32, 1.33),
+    }
+    for name, keep in held_to.items():
+      with self.subTest(case=name):
+        seen, result = self.held(0.6, keep)
+        self.assertEqual(seen, {"PASS"})
+        self.assertEqual(metric(result, "angle_cmd_rate_peak")["candidate"], 0.0)
+        # sparse is not blind: the ramp past the limit is still found on these frames
+        self.assertEqual(self.held(0.6, keep, per_s=70.0 / 0.30)[0], {"FAIL"})
+
+  def test_a_gap_in_the_frames_of_a_request_in_force_leaves_no_rate(self):
+    def every(n):
+      return lambda t: (np.round(t * 100).astype(int) % n) == 0
+
+    cases = {
+      "five frames in a row missing": lambda t: ~((t > 1.095) & (t < 1.145)),
+      "a gap of 0.2 s in the middle": lambda t: ~((t > 1.2) & (t < 1.4)),
+      "every sixth frame (60 ms apart)": every(6),
+      "every tenth frame (10 Hz)": every(10),
+      "nothing for the last 0.2 s of the window": lambda t: t < 1.405,
+    }
+    for name, keep in cases.items():
+      with self.subTest(case=name):
+        for per_s in (0.0, 70.0 / 0.30):  # whatever the command did meanwhile: it was not seen
+          seen, result = self.held(0.6, keep, per_s=per_s)
+          self.assertEqual(seen, {"INVALID"})
+          self.assertTrue(math.isnan(metric(result, "angle_cmd_rate_peak")["candidate"]))
+          self.assertIn("angle_cmd_rate_peak could not be judged (the candidate)", result["invalid"])
+
+  def test_a_gap_while_the_request_is_not_in_force_is_no_gap_in_a_rate(self):
+    # the channel is off, then no frame for 0.2 s, then frames again and on: what was held meanwhile is "off"
+    t, base = drive(seconds=3.0, speed=2.0, wheel=5.0)
+    for arrays_prefix in ("log", "out"):
+      base[f"{arrays_prefix}/wire/angle/enable"] = (t >= 1.5).astype(float)
+      base[f"{arrays_prefix}/wire/torque/enable"] = (t < 1.5).astype(float)
+    cand = copy(base)
+    gone = (t > 1.2) & (t < 1.4)
+    for key in [k for k in cand if k.startswith("out/wire/angle/")]:
+      cand[key] = cand[key][~gone]
+    sc = {**scenario("crawl", t), "window": [1.0, 2.5], "recorded_commit": self.MADE}
+    result = evaluate(sc, base, cand, commits=self.COMMITS, release=True, strict=True)
+    self.assertEqual(metric(result, "angle_cmd_rate_peak")["candidate"], 0.0)
+    self.assertNotIn("angle_cmd_rate_peak could not be judged (the candidate)", result["invalid"])
+
+  def test_how_old_the_frame_behind_a_step_is(self):
+    grid = metrics.make_grid(1.0, 1.1)
+    age = metrics.frame_age(np.array([0.99, 1.0, 1.04]), grid)
+    np.testing.assert_allclose(age, [0.0, 0.01, 0.02, 0.03, 0.0, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06], atol=1e-9)
+    self.assertTrue(np.isinf(metrics.frame_age(np.array([]), grid)).all())
+    self.assertTrue(np.isinf(metrics.frame_age(np.array([1.05]), grid)[:5]).all())  # no frame has come yet
+    for unreadable in (np.array([1.0, np.nan]), np.array([1.05, 1.0])):
+      self.assertTrue(np.isinf(metrics.frame_age(unreadable, grid)).all())
+
   def test_the_channel_has_to_steer_through_the_whole_interval(self):
     # the angle channel steers for 0.15 s of a long window: a request, and never one whole interval of it
     t, base = self.build()
@@ -4977,7 +5094,7 @@ class TestSettingsThatAreNotSettings(unittest.TestCase):
     # what is fine: limits and tolerances on metrics the gate has, settings as numbers among bounds
     self.load({"bounds": {"crawl": {known: limit, "steer_limit_deg": 90}}, "recorded_bounds": {"crawl": {"wheel_rate_peak": limit}},
                "tolerances": {"wire_angle_diff_p95abs": 0.5}, "note": "x"},
-              bounds={known: limit, "min_stop_gap_m": 2.0, "lane_offset_abs_p95_m": {"max": 0.5, "optional": True}}, tolerances={known: 5})
+              bounds={known: limit, "min_stop_gap_m": 2.0, "lead_contact": {"max": 0, "optional": True}}, tolerances={known: 5})
     cases = {
       "a number where a limit belongs": {"bounds": {known: 180}},
       "a number where a limit belongs, at zero": {"bounds": {known: 0}},
@@ -4988,6 +5105,8 @@ class TestSettingsThatAreNotSettings(unittest.TestCase):
       "a tolerance on a metric nobody knows": {"tolerances": {"wire_angle_dif_p95abs": 0.5}},
       "a tolerance on a setting": {"tolerances": {"steer_limit_deg": 90}},
       "a scenario key nobody knows": {"tolerance": {known: 5}},
+      "a tolerance on a metric of the recording": {"tolerances": {"wheel_rate_peak": 5}},
+      "a limit for a build on a metric of the recording": {"bounds": {"wheel_rate_peak": limit}},
     }
     for name, extra in cases.items():
       with self.subTest(case=name, where="the scenario"), self.assertRaises(manifest.ManifestError):
@@ -5000,6 +5119,10 @@ class TestSettingsThatAreNotSettings(unittest.TestCase):
       "a recorded limit on a metric nobody knows": {"recorded_bounds": {"crawl": {"wheel_rate_peek": limit}}},
       "a setting among recorded limits": {"recorded_bounds": {"crawl": {"steer_limit_deg": 90}}},
       "a tolerance on a metric nobody knows": {"tolerances": {"wire_angle_dif_p95abs": 0.5}},
+      "a tolerance on a metric of the recording": {"tolerances": {"wheel_rate_peak": 5}},
+      "a tolerance on another metric of the recording": {"tolerances": {"lane_eligible_s": 1}},
+      "a limit for a build on a metric of the recording": {"bounds": {"crawl": {"wheel_reversals": limit}}},
+      "a limit for the recording on a metric of a build": {"recorded_bounds": {"crawl": {known: limit}}},
       "tolerances misspelt": {"tolerancs": {known: 5}},
       "bounds misspelt": {"bound": {"crawl": {known: limit}}},
       "a default nobody knows": {"defaults": {"pre_rol_s": 5}},
@@ -5018,6 +5141,32 @@ class TestSettingsThatAreNotSettings(unittest.TestCase):
       names |= {m["metric"] for m in result["metrics"]} | {c["metric"] for c in result["checks"]} | set(result["recorded"])
     self.assertGreater(len(names), 60)
     self.assertEqual(sorted(names - compare.KNOWN_METRICS - set(compare.SETTINGS)), [])
+
+  def test_what_is_of_the_recording_and_what_is_of_a_build(self):
+    # a tolerance or a limit is accepted only where the comparison would use it: the two lists are what the
+    # comparison works out, per build and from the recording, and no name is in both
+    per_build, recorded = set(), set()
+    for kind, maker, extra in (("lane_keep", drive, {}), ("red_light", stop, {"stop_gap_m": 5.0}), ("stopped_lead", lead_stop, {}),
+                               ("crawl", drive, {}), ("green_light", stop, {}), ("control", drive, {}), ("sharp_turn", drive, {}),
+                               ("stop_sign", stop, {"stop_gap_m": 5.0})):
+      t, arrays = maker()
+      result = evaluate(scenario(kind, t, **extra), arrays, arrays)
+      per_build |= {m["metric"] for m in result["metrics"]}
+      recorded |= set(result["recorded"])
+    self.assertEqual(recorded, set(compare.RECORDED_METRICS))
+    self.assertEqual(per_build - compare.BUILD_METRICS, set())
+    self.assertEqual(per_build & recorded, set())
+    self.assertEqual(set(compare.TOLERANCES) - compare.BUILD_METRICS, set())
+    built_in = {name for limits in compare.BOUNDS.values() for name in limits} - set(compare.SETTINGS)
+    self.assertEqual(built_in - compare.BUILD_METRICS, set())
+    self.assertEqual({name for limits in compare.RECORDED_BOUNDS.values() for name in limits} - compare.RECORDED_METRICS, set())
+    # a tolerance on a metric of a build that has no built-in one is taken, and then it is compared
+    t, arrays = drive()
+    moved = copy(arrays)
+    moved["out/vehicleParameters/steerRatio"] = arrays["out/vehicleParameters/steerRatio"] + 1.0
+    sc = scenario("lane_keep", t)
+    self.assertEqual(metric(evaluate(sc, arrays, moved), "steer_ratio_end")["status"], "info")
+    self.assertEqual(metric(evaluate({**sc, "tolerances": {"steer_ratio_end": 0.5}}, arrays, moved), "steer_ratio_end")["status"], "moved")
     # and every built-in tolerance and limit is on a name a manifest could use as well
     built_in = set(compare.TOLERANCES) | {name for table in (compare.BOUNDS, compare.RECORDED_BOUNDS) for limits in table.values() for name in limits}
     self.assertEqual(sorted(built_in - compare.KNOWN_METRICS - set(compare.SETTINGS)), [])
@@ -5081,6 +5230,81 @@ class TestFailedReplaysKeepTheRoad(TestNotRunKeepsTheRoad):
     self.assertEqual(data["results"][0]["recording_sha256"], [digest_])
     _, data, _ = self.run_with("kill:*")  # no worker read it: nothing is named
     self.assertIsNone(data["results"][0]["recording_sha256"])
+
+
+class TestTheTreeIsStillTheBuild(RunnerCase):
+  """A build is named by what its tree was when the gate started. A result is taken as that build's, and kept
+  for later runs, only if the tree is read again after the replay and is still that."""
+  TREES = ()
+
+  def setUp(self):
+    super().setUp()
+    for name in ("same", "same2"):
+      make_checkout(self.root / name, **{".gitignore": "__pycache__/\n"})
+      self.make_tree(self.root / name)
+      git(self.root / name, "add", "-A")
+      git(self.root / name, "commit", "-q", "-m", "environment")
+
+  def kept(self):
+    return sorted(p.parent.parent.name for p in (self.root / "out" / "work").rglob("signals.npz"))
+
+  def test_a_tree_that_changes_while_its_replay_runs(self):
+    for fake in ("edit-tree:same2", "new-file:same2"):
+      for extra in ((), ("--strict",), ("--release",), ("--release", "--strict")):
+        with self.subTest(fake=fake, extra=extra):
+          shutil.rmtree(self.root / "out", ignore_errors=True)
+          git(self.root / "same2", "checkout", "-q", "--", ".")
+          git(self.root / "same2", "clean", "-qfd")
+          code, data = self.gate("same2", "--reuse", *extra, ids=("one",), fake=fake)
+          result = data["results"][0]
+          self.assertEqual((code, result["verdict"]), (2, "NOT RUN"))
+          self.assertIn("candidate: " + run.TREE_CHANGED, result["error"])
+          # the baseline's replay is its own and is kept; nothing of the candidate's is
+          self.assertEqual(self.kept(), ["baseline"])
+          self.assertFalse(data["builds"]["candidate"]["dirty"])  # the report names the build the gate was started on
+
+  def test_a_tree_that_did_not_change_is_taken_and_kept(self):
+    code, data = self.gate("same2", "--reuse", ids=("one",))
+    self.assertEqual((code, data["results"][0]["verdict"], self.kept()), (0, "PASS", ["baseline", "candidate"]))
+
+  def test_a_kept_result_is_not_taken_for_a_tree_that_changed_after_the_gate_started(self):
+    code, data = self.gate("same2", "--reuse", ids=("one",))
+    self.assertEqual((code, data["run"]["reused"]), (0, 0))
+    described = run.describe_build
+
+    def describe(spec, role):
+      build = described(spec, role)
+      if role == "candidate":  # changed right after the gate read the tree, before any result is looked up
+        (self.root / "same2" / "code.py").write_text("x = 99\n")
+      return build
+
+    with mock.patch.object(run, "describe_build", describe):
+      code, data = self.gate("same2", "--reuse", ids=("one",))
+    result = data["results"][0]
+    self.assertEqual((code, result["verdict"], data["run"]["reused"]), (2, "NOT RUN", 1))
+    self.assertIn(run.TREE_CHANGED, result["error"])
+
+  def test_reading_the_tree_again(self):
+    tree = self.root / "same"
+    build = run.describe_build(f"{tree}=old", "baseline")
+    self.assertIsNone(run.tree_changed(build))
+    (tree / "__pycache__").mkdir()
+    (tree / "__pycache__" / "x.pyc").write_bytes(b"what git ignores is not seen")
+    self.assertIsNone(run.tree_changed(build))
+    changes = {
+      "a tracked file edited": lambda: (tree / "code.py").write_text("x = 3\n"),
+      "a file added": lambda: (tree / "new.py").write_text("z = 1\n"),
+      "a commit made": lambda: git(tree, "commit", "-q", "--allow-empty", "-m", "another"),
+    }
+    for name, change in changes.items():
+      with self.subTest(case=name):
+        change()
+        self.assertEqual(run.tree_changed(build), run.TREE_CHANGED)
+        git(tree, "reset", "-q", "--hard", build["commit"])
+        git(tree, "clean", "-qfd")
+        self.assertIsNone(run.tree_changed(build))
+    # a build described by something else than this gate has nothing to be held against
+    self.assertIsNone(run.tree_changed({"role": "baseline", "tree": str(tree)}))
 
 
 class TestAResultThatDoesNotSayHowItStarted(RunnerCase):
