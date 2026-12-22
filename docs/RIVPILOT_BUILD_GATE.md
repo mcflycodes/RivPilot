@@ -57,7 +57,9 @@ and no privilege is needed beyond user namespaces):
   tree, the gate's worker files, the interpreter, a recording. The one place there it may write is its own
   directory under the work directory. The directory above a path is not put back, and `/tmp` itself never is.
 - Nothing of the host's `/dev/shm` is ever put back. A tree, a recording or a work directory that lies there
-  is refused, and the scenario is NOT RUN: `a replay is given nothing of the host's shared memory`.
+  is refused, and the scenario is NOT RUN: `a replay is given nothing of the host's shared memory`. A result
+  kept from an earlier run is not taken for such a replay either: the same places are looked at before
+  anything kept is accepted, and the replay is then started and refused as any other.
 - The worker has process numbers of its own. When it ends, by itself, by a crash, by the timeout, by an
   interrupt, or because the gate was killed outright, every process started in it is killed with it, also one
   that left the worker's group or session.
@@ -172,7 +174,16 @@ to the end: a line from a worker that then fails, is killed, or ran with no sand
 And it counts only for the bytes it was said of: the worker names the digest of every segment as it read
 them, each read to its end, and they have to be the digests this run first read. A worker that read other
 bytes, read a recording only as far as its log reader could decode it, or cannot read the car's number has
-told the run nothing; a number that cannot be read is not a car without one. Last of all the build's tree is
+told the run nothing; a number that cannot be read is not a car without one.
+
+A recording the log reader could not decode to its end is not replayed at all, however little is missing:
+the reader says so in a warning only and gives the part it could read, and a replay of part of a recording
+is not a replay of the recording the manifest names. The scenario is NOT RUN (`the recording could not be
+read to its end`), so it is never a PASS, and nothing of it is kept or reused. A recording whose segments
+are not all of one car (two identification numbers, a number in one place and none in another, another
+platform or brand) is refused the same way before anything is replayed (`the segments of the recording are
+not all of one car`), and tells the run of no car. Every number such a recording holds is still kept out of
+everything written, by value, also where it runs into other text. Last of all the build's tree is
 read once more: a kept result is taken only while the tree is still what the gate named the build by.
 Otherwise the scenario is replayed, and the replay's own worker says it.
 
@@ -344,7 +355,13 @@ length and checksum, from the first control cycles of the replay and no later mo
     made the recording, at that commit with a verified, unmodified tree. The same code read the same frames
     on a complete bus then and held the permission at that very moment, as the recording shows, so the half
     bus is what made it take it back. For any other build that cannot be shown: it might have taken the
-    permission back on a complete bus as well.
+    permission back on a complete bus as well. A cancel the port raised while filling and holds no longer
+    counts as taking it back, also for a port that never had the permission;
+  - a port that holds a cancel when its bus is complete (a cancel in force, or a wait for the stalk to go
+    down or back to neutral that a cancel left) is given nothing, whichever build it is: it would take the
+    permission back in its next step, so the start would not be one the port stands by;
+  - a port that was refusing the permission before it had read anything of the car is given nothing either,
+    whichever build it is: no half bus made it refuse. In both cases the scenario is INVALID for that build.
 
   Whenever a port that lacks the permission is not given it, the scenario is `INVALID`: the replay did not
   start in the recorded state. From that cycle on nothing is touched. A permission the port takes away on a
@@ -401,7 +418,7 @@ Per build, over the window:
 | `assist_off_past_limit_share` | The same with the wheel past the limit. |
 | `angle_channel_share`, `torque_channel_share` | Share of the wanted time each channel is requested. |
 | `angle_cmd_rate_peak`, `angle_cmd_reversals` | Angle request rate, averaged over 0.2 s, and how often it swings from one direction to the other. A rate is taken wherever the angle channel steers through one whole 0.2 s, however short the window. Where it never does there is no rate, which is not a rate of zero: the metric has no value, and a kind with a limit on it is `INVALID`. Reversals take two rates in a row, so 0.2 s and one step more. A rate rests on the frames the build sent, by their own times, and not on a frame held from step to step: every step of an interval has to have a frame no older than 50 ms behind it. A request that is in force at a step only because an older frame is still held there leaves the metric without a value for the whole window. The recording's own angle request is held to its frames the same way wherever one of these two has a limit: both builds are replayed against it, so a recorded request held on an older frame makes the scenario `INVALID`. |
-| `angle_start_step_max` | Largest gap between the first angle request of a stint and the wheel. A stint starts where the channel is on at a step and was not one step before; for the first step of the window that is the step before the window. A stint that was already going on then is no start. Where the channel is on at the first step and has no frame a step before, whether it starts there is not known: the metric has no value, which is not a start step of zero. |
+| `angle_start_step_max` | Largest gap between the first angle request of a stint and the wheel. A stint starts where the channel is on at a step and was not one step before; for the first step of the window that is the step before the window. A stint that was already going on then is no start. What the step before shows is the last frame at or before it, and it counts only when it is no older than 50 ms, sound (length and checksum), in a message its sender marked valid, and has an enable value the profile defines. Where the channel is on at the first step and the step before shows no such frame, whether it starts there is not known, for the replay or for the recording: the scenario is INVALID for that build in every mode, whatever is declared. Later starts in the window are still measured; with none, the metric has no value, which is not a start step of zero. |
 | `torque_cmd_peak` | Largest torque request. |
 
 A channel a build never uses in the window has no request to measure, so its metrics have no value. No value
@@ -509,9 +526,11 @@ or setting clears this, and it is the same with and without `--strict`:
   a value the profile does not define; a wire signal does something between two steps of the comparison
   that no step sees (it is switched on and off again, or off and on again, or a request in force lies
   outside the values of the frames in force around it by more than two builds may differ at their worst
-  frames in this scenario (its own p95 tolerance for that signal, a quarter of it in a `control`), or has no frame in force that a step sees on either side; a frame before the window that the first
+  frames in this scenario (its own p95 tolerance for that signal, a quarter of it in a `control`; for acceleration the tolerance of the part of the window the frame is in, the approach up to the recorded rest or takeover or the departure after it, and the smaller of the two between the last step of one and the first of the other), or has no frame in force that a step sees on either side; a frame before the window that the first
   step does not hold is not such a frame); a request is in force in a `sendcan` message its sender marked not
   valid (frames that are off in such messages count as messages not valid, like any series);
+  the angle request is in force at the first step of the window and the step before shows nothing to tell a
+  start from a request that goes on (see `angle_start_step_max`);
   a wire signal has no frame in the window and its last frame before the window is not plainly off (a
   request held from before the window would count as in force throughout, measured nowhere); the first sample the window starts on is more than 0.5 s older than the next one
   (a series that resumes just inside the window after a long gap); the recording has no steering frames; the recording has frames of a

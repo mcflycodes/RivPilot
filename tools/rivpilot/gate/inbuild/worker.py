@@ -50,6 +50,9 @@ CARD_HZ = 100
 # A line the worker prints that starts with this is for the runner alone: the texts it has to keep out of
 # everything it writes. The runner never writes the line itself.
 SECRETS_LINE = "\x1egate-keep-out:"
+# Numbers to keep out of what is written that say nothing of whose car the recording is: those of a recording
+# that is refused because its segments are of more than one car, or of which one number cannot be read.
+KEEP_OUT_LINE = "\x1egate-keep-out-only:"
 # and with it, on a line of its own before it: the digest of every segment's bytes as this worker read them, and
 # whether each was read to its end. What the worker says of the car is said of those bytes and no others.
 READ_LINE = "\x1egate-read:"
@@ -316,8 +319,8 @@ def load_messages(segments, t0, t1, cut=None):
 
   cut: a list that is given the place of every segment that was not read to its end. A log reader that meets
   events it cannot decode stops there and says so in a warning only: what it gives is then the start of the
-  bytes named by the digest and not all of them. Such a recording is replayed as far as it was read, as ever;
-  what is said of the car it holds is not said of the whole of it."""
+  bytes named by the digest and not all of them, however little is missing. Nothing is replayed from such a
+  recording and nothing is said of its car (whole_or_refused)."""
   import warnings
   from openpilot.tools.lib.logreader import LogReader
   if not callable(getattr(LogReader, "from_bytes", None)):
@@ -837,12 +840,58 @@ def car_identity(msgs):
   return str(cp.brand), fingerprint, recorded, dbc_name, vin
 
 
-def tell_runner(vin, digests, cut):
+CUT_SHORT = "the recording could not be read to its end"
+NOT_ONE_CAR = "the segments of the recording are not all of one car"
+
+
+def whole_or_refused(cut):
+  """A recording that was not read to its end is not replayed: what the log reader gave is the part it could
+  decode, and a replay of part of a recording, cut by a tenth of a second or by half, is not a replay of the
+  recording the manifest names. Nothing is kept of it and nothing is said of its car."""
+  if cut:
+    raise RuntimeError(f"{CUT_SHORT} (segment {', '.join(str(place + 1) for place in cut)} of it): nothing is replayed from part of a recording")
+
+
+def car_numbers(msgs):
+  """Every identification number the recording gives for its car, over all its segments and every time it
+  says so: (the numbers that can be read, whether one could not be read, whether one of them is empty)."""
+  numbers, unread, empty = [], False, False
+  for m in msgs:
+    if m.which() != "carParams":
+      continue
+    try:
+      vin = m.carParams.carVin
+    except Exception:
+      vin = None
+    if vin is None:
+      unread = True
+    elif not str(vin):
+      empty = True
+    elif str(vin) not in numbers:
+      numbers.append(str(vin))
+  return numbers, unread, empty
+
+
+def one_car(msgs):
+  """The identification number of the one car the recording is of ("" when it names none, None when it cannot
+  be read), and every number found in it. Raises when its segments are of more than one car: a recording put
+  together from two cars is not a drive, and what is told of the first is not true of the rest."""
+  numbers, unread, empty = car_numbers(msgs)
+  cars = {(str(m.carParams.brand), str(m.carParams.carFingerprint)) for m in msgs if m.which() == "carParams"}
+  if len(numbers) > 1 or (numbers and empty) or len(cars) > 1:
+    raise RuntimeError(NOT_ONE_CAR)
+  return (None if unread else numbers[0] if numbers else ""), numbers
+
+
+def tell_runner(vin, digests, cut, numbers=()):
   """Say whose car the recording is, and of which bytes that is said. A number that could not be read is not
-  said to be none: nothing is said of the car then, and the runner knows as little as before."""
+  said to be none: nothing is said of the car then, and the runner knows as little as before. numbers: every
+  number found in the recording, to be kept out of what is written whatever else becomes of it."""
   print(READ_LINE + json.dumps({"segments_sha256": list(digests), "whole": not cut}), flush=True)
   if vin is not None:
     print(SECRETS_LINE + json.dumps([vin] if vin else []), flush=True)
+  elif numbers:
+    print(KEEP_OUT_LINE + json.dumps(list(numbers)), flush=True)
 
 
 def merge_stage(arrays, new, names):
@@ -874,9 +923,17 @@ def run(job):
     t1 = None if window[1] is None else window[1] + post
     cut: list = []
     msgs, meta["segments_sha256"] = load_messages(job["segments"], t0, t1, cut)
+    # every number the recording holds is kept out of what is written from here on, before anything is refused
+    numbers = car_numbers(msgs)[0]
+    secrets.extend(numbers)
+    if numbers and job.get("tell_runner"):
+      print(KEEP_OUT_LINE + json.dumps(numbers), flush=True)
+    whole_or_refused(cut)
     if not any(m.which() == "can" for m in msgs):
       raise RuntimeError("no CAN in the replay range")
     brand, fingerprint, recorded, dbc_name, vin = car_identity(msgs)
+    if one_car(msgs)[0] is None:  # (which refuses a recording of more than one car)
+      vin = None  # one of the times the recording names its car, the number cannot be read: it is not known
     if vin:
       secrets.append(vin)
       hide = redact  # the car is read and its number is known: it is looked for by value from here on
@@ -956,14 +1013,23 @@ def identify(job):
   try:
     cut: list = []
     msgs, digests = load_messages(job["segments"], 0.0, 0.0, cut)  # carParams is kept whatever the range
-    vin = car_identity(msgs)[4]
+    numbers = car_numbers(msgs)[0]
+    if numbers:
+      print(KEEP_OUT_LINE + json.dumps(numbers), flush=True)  # kept out of what is written, whatever follows
+    if not any(m.which() == "carParams" for m in msgs):
+      raise RuntimeError("the recording has no carParams")
+    try:
+      vin, _ = one_car(msgs)
+    except RuntimeError:
+      print(f"{NOT_ONE_CAR}, so whose car it holds is not known", flush=True)
+      return False
   except Exception as e:
     print(f"the recorded car could not be read: {type(e).__name__}", flush=True)
     return False
   # Nothing replays here, so this is all the run has of the recording: it has to be all of it, and say
   # whose car it is. Part of a recording, or a car whose number cannot be read, is no answer.
   if cut:
-    print("the recording could not be read to its end, so whose car it holds is not known", flush=True)
+    print(f"{CUT_SHORT}, so whose car it holds is not known", flush=True)
     return False
   if vin is None:
     print("the number of the recorded car could not be read", flush=True)

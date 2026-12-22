@@ -37,7 +37,7 @@ if str(ROOT) not in sys.path:
   sys.path.insert(0, str(ROOT))
 
 from tools.rivpilot.gate import compare, isolation, manifest as manifest_lib, report as report_lib
-from tools.rivpilot.gate.inbuild.worker import READ_LINE, RECEIPT, SECRETS_LINE, redact, redact_unknown
+from tools.rivpilot.gate.inbuild.worker import KEEP_OUT_LINE, READ_LINE, RECEIPT, SECRETS_LINE, redact, redact_unknown
 from tools.rivpilot.gate.metrics import Signals
 from tools.rivpilot.gate.wire import WIRE_PROFILES
 
@@ -461,6 +461,12 @@ def copy_redacted(source, log_path: Path, recordings: Recordings, key: tuple | N
             if said is not None and isinstance(read, dict):
               said["read"], said["whole"] = read.get("segments_sha256"), read.get("whole") is True
           continue
+        if line.startswith(KEEP_OUT_LINE):
+          # numbers to keep out, and nothing more: they do not say whose car the recording is
+          with contextlib.suppress(ValueError):
+            texts = json.loads(line[len(KEEP_OUT_LINE):])
+            recordings.learn(texts if isinstance(texts, list) else [])
+          continue
         if line.startswith(SECRETS_LINE):
           with contextlib.suppress(ValueError):
             texts = json.loads(line[len(SECRETS_LINE):])
@@ -506,8 +512,11 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
       # A kept result is taken only when a worker of this run, in this run's sandbox, read the recording now
       # and said whose car it is, and the recording still is the one that was read. Else it is replayed.
       # And the tree is read once more, last of all: the worker that was asked ran in it, and what is kept is
-      # this build's only while the tree still is what the gate named the build by.
-      if (recordings.knows(car) or recordings.has_none(car)) and recordings.still(car) and tree_changed(build) is None:
+      # this build's only while the tree still is what the gate named the build by. Nothing is taken either
+      # for a replay the sandbox would refuse to run: one whose tree, recording or output is in the host's
+      # shared memory. The worker that was asked may have been the other build's.
+      told = (recordings.knows(car) or recordings.has_none(car)) and recordings.still(car)
+      if told and tree_changed(build) is None and isolation.host_shared_memory([build["tree"], out_dir, *job["segments"]]) is None:
         return {**earlier, "reused": True}
   # whatever an earlier run left is gone before this one starts, and is never given this run's key
   with published(out_dir):

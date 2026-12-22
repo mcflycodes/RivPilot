@@ -59,6 +59,11 @@ if json.loads(Path(sys.argv[1]).read_text()).get("identify"):
     f.write(f"{tree.name}\\n")
   if mode == "no-identity" or os.environ.get("GATE_FAKE_NO_IDENTITY"):
     sys.exit(1)
+  if os.environ.get("GATE_FAKE_TWO_CARS"):  # its segments are of two cars: both numbers are kept out, and no car is told
+    two = os.environ["GATE_FAKE_TWO_CARS"].split(",")
+    print("\x1egate-keep-out-only:" + json.dumps(two), flush=True)
+    print(f"card saw x{two[0]}y and {two[1]}", flush=True)
+    sys.exit(1)
   # the car is read: its number, or that it has none on record
   said_read(json.loads(Path(sys.argv[1]).read_text())["segments"])
   print("\x1egate-keep-out:" + json.dumps([] if mode == "no-number" else [os.environ.get("GATE_FAKE_CAR") or "ODDCAR0002"]), flush=True)
@@ -73,6 +78,13 @@ with open(os.environ["GATE_FAKE_RUNS"], "a") as f:
   f.write(f"{tree.name}/{job['id']}\\n")
 if job["id"] == "broken":
   sys.exit(3)
+if os.environ.get("GATE_FAKE_TWO_CARS"):
+  two = os.environ["GATE_FAKE_TWO_CARS"].split(",")
+  print("\x1egate-keep-out-only:" + json.dumps(two), flush=True)
+  print(f"card saw x{two[0]}y and {two[1]}", flush=True)
+  (out / "card.stderr.txt").write_text(f"card: x{two[1]}y")
+  (out / "meta.json").write_text(json.dumps({"status": "error", "nonce": job["nonce"], "error": f"not one car: {two[0]} and x{two[1]}y"}))
+  sys.exit(1)
 # GATE_ISO=what,...: what a worker does to the places a sandbox gives it. It refuses on the host's own: nothing
 # here may write to the host's shared memory.
 iso = [a for a in os.environ.get("GATE_ISO", "").split(",") if a]
@@ -143,6 +155,7 @@ if mode == "vin":
   (out / "meta.json").write_text(json.dumps({"status": "error", "nonce": job["nonce"], "error": "no DBC for XXXXXXXXXXX000001"}))
   sys.exit(1)
 t = np.arange(job["window"][0], job["window"][1] + 0.005, 0.01)
+t = np.concatenate(([t[0] - 0.01], t))  # one sample of pre-roll: what was in force a step before the window is known
 shift = 0.5 if "shifted" in tree.name else 0.0
 arrays = {"meta/wire_profile": np.array([1.0])}
 def series(prefix, name, **columns):
@@ -242,8 +255,10 @@ def series(arrays, prefix, name, t, **columns):
 
 def drive(seconds=20.0, speed=20.0, wheel=0.0):
   """A recording of steady driving with the angle channel steering, replayed to the same thing: every series
-  a real replay output has, complete and valid."""
-  t = np.arange(0.0, seconds, 1.0 / HZ)
+  a real replay output has, complete and valid. Every series has one sample from before the drive, one step
+  before 0.0, as a replay has its pre-roll: a window that starts at 0.0 does not start on the first frame there
+  is, and what was in force one step before it is known."""
+  t = np.concatenate(([-1.0 / HZ], np.arange(0.0, seconds, 1.0 / HZ)))
   arrays = {"meta/wire_profile": np.array([1.0]), **{f"meta/wire/{name}": np.array([1.0]) for name in WIRE}}
   series(arrays, "log", "carState", t, vEgo=speed, aEgo=0.0, steeringAngleDeg=wheel, steeringRateDeg=0.0, brakePressed=0.0, steeringPressed=0.0,
          leftBlinker=0.0, rightBlinker=0.0, canValid=1.0, msgValid=1.0)
@@ -301,7 +316,8 @@ def request(arrays, values, prefix="out"):
 
 
 def scenario(kind, t, **extra):
-  return {"id": f"{kind}-1", "kind": kind, "segments": ["x"], "window": [float(t[0]), float(t[-1])], **extra}
+  """A scenario over the whole drive: from 0.0 on, which leaves the fixture's one sample of pre-roll before it."""
+  return {"id": f"{kind}-1", "kind": kind, "segments": ["x"], "window": [float(t[t >= 0.0][0]), float(t[-1])], **extra}
 
 
 def evaluate(sc, base, cand, declared=(), commits=None, strict=False, manifest_extra=None, **more):
@@ -1108,7 +1124,7 @@ class TestReviewFindings(unittest.TestCase):
     """A stop, two seconds standing, and moving off again at 1.5 m/s2."""
     t, first = stop(brake_from=5.0, decel=2.0)
     extra = int(8 * HZ)
-    t2 = np.arange(len(t) + extra) / HZ
+    t2 = (np.arange(len(t) + extra) - 1) / HZ  # (the fixture's first sample is one step before 0.0)
     arrays = {}
     for key, values in first.items():
       arrays[key] = values if key.startswith("meta/") else t2 if key.endswith("/t") else np.concatenate((values, np.full(extra, values[-1])))
@@ -1355,7 +1371,7 @@ class TestReviewFindings(unittest.TestCase):
     self.assertEqual(metric(quiet, "wire_torque_sign_mismatch_share")["status"], "skipped")
     _, frames = metrics.paired(Signals(base), Signals(base), scenario("lane_keep", t))
     self.assertEqual(frames["wire_torque_sign_mismatch_share"], 0)
-    self.assertEqual(frames["wire_torque_diff_p95abs"], len(t))
+    self.assertEqual(frames["wire_torque_diff_p95abs"], len(t) - 1)  # every step of the window: the fixture's first sample is from before it
 
 
 class TestOverridesOfTheScene(unittest.TestCase):
@@ -1738,7 +1754,7 @@ class TestPulsesBetweenSteps(unittest.TestCase):
 
   def test_what_the_steps_do_see_is_no_pulse(self):
     t, arrays = drive()
-    grid = metrics.make_grid(float(t[0]), float(t[-1]))
+    grid = metrics.make_grid(0.0, float(t[-1]))
     # on from one frame to the next, at the frame rate: every frame is seen by a step
     def hidden(times, enable):
       return metrics.hidden_changes(times, enable, np.zeros(len(times)), grid, 0.0)
@@ -1893,7 +1909,7 @@ class TestTerminalClearance(unittest.TestCase):
     request(cand, np.where(slow, 0.19, cand["out/carControl/accel"]))
     scene = metrics.Scene(Signals(cand), sc)
     extra_speed, _ = metrics.departure(scene, metrics.delivered(Signals(cand), scene.grid, "out")[0])
-    self.assertLess((scene.v + extra_speed)[slow].max(), metrics.REST_SPEED)  # never faster than "at rest"
+    self.assertLess((scene.v + extra_speed)[slow[t >= 0.0]].max(), metrics.REST_SPEED)  # never faster than "at rest"
     self.assertEqual(verdicts(sc, base, cand), {"FAIL"})
     for strict in (False, True):
       result = evaluate(sc, base, cand, strict=strict, declared=EVERYTHING)
@@ -2024,7 +2040,7 @@ class TestWireActivityWhereNobodySteers(unittest.TestCase):
   def test_it_counts_at_standstill_too(self):
     t, base, _ = self.recording(speed=0.0)  # steering active in the first half, and the truck stands throughout
     cand = copy(base)
-    cand["out/wire/angle/enable"][:300] = 1.0
+    cand["out/wire/angle/enable"][t < 3.0] = 1.0
     result = evaluate(scenario("lane_keep", t), base, cand)
     self.assertAlmostEqual(metric(result, "angle_channel_unwanted_mismatch_s")["delta"], 3.0)
     self.assertIn("angle_channel_unwanted_mismatch_s", result["moved"])
@@ -2067,7 +2083,7 @@ class TestRecordedInputs(unittest.TestCase):
       "two messages in a hundred not valid": (lambda a: a["log/radarState/msgValid"].__setitem__(slice(0, None, 50), 0.0), f"{not_valid} (2.0% of the window)"),
       "stops after 2 s": (lambda a: self.cut(a, "radarState", slice(0, 200)), "log/radarState does not cover the window"),
       "starts late": (lambda a: self.cut(a, "radarState", slice(100, None)), "log/radarState does not cover the window"),
-      "a single sample": (lambda a: self.cut(a, "radarState", slice(0, 1)), "log/radarState does not cover the window"),
+      "a single sample": (lambda a: self.cut(a, "radarState", slice(1, 2)), "log/radarState does not cover the window"),
       "a gap of a second": (lambda a: self.cut(a, "radarState", np.r_[0:400, 500:len(t)]), "log/radarState stops for 1.01 s inside the window"),
       "times out of order": (reverse, "log/radarState has times that are not finite or not in order"),
       "a range that is not a number": (not_a_number, "log/radarState/lead0.dRel is not finite"),
@@ -2121,7 +2137,7 @@ class TestRecordedInputs(unittest.TestCase):
     def reverse(a):
       a["log/modelV2/t"] = a["log/modelV2/t"][::-1].copy()
     cases = {
-      "a single frozen sample": (lambda a: self.cut(a, "modelV2", slice(0, 1)), "log/modelV2 does not cover the window"),
+      "a single frozen sample": (lambda a: self.cut(a, "modelV2", slice(1, 2)), "log/modelV2 does not cover the window"),
       "a single sample in the middle": (lambda a: self.cut(a, "modelV2", slice(1500, 1501)), "log/modelV2 does not cover the window"),
       "stops after 2 s": (lambda a: self.cut(a, "modelV2", slice(0, 200)), "log/modelV2 does not cover the window"),
       "frozen for 3 s inside": (lambda a: self.cut(a, "modelV2", np.r_[0:1000, 1300:len(t)]), "log/modelV2 stops for 3.01 s inside the window"),
@@ -5100,8 +5116,10 @@ class TestTheRateInAShortWindow(unittest.TestCase):
     # The other way round: the baseline's replay sends one angle frame, or a few, and the candidate sends them
     # all. The baseline has no rate, so the candidate's has nothing to differ from and the limit nothing to
     # have been held by before. A declaration made that a PASS, in a release too.
-    for name, keep in {"one frame, at the start": lambda t: np.isclose(t, 1.0), "frames up to the start": lambda t: t < 1.005,
-                       "a frame at the start and one at the end": lambda t: np.isclose(t, 1.0) | np.isclose(t, 1.22)}.items():
+    # (the frame one step before the window is there in each: without it the scenario is not judged at all)
+    before = lambda t: np.isclose(t, 0.99)  # noqa: E731
+    for name, keep in {"one frame, at the start": lambda t: before(t) | np.isclose(t, 1.0), "frames up to the start": lambda t: t < 1.005,
+                       "a frame at the start and one at the end": lambda t: before(t) | np.isclose(t, 1.0) | np.isclose(t, 1.22)}.items():
       for per_s in (0.0, 70.0 / 0.30):
         with self.subTest(case=name, per_s=per_s):
           t, complete, sparse = self.frames_kept(keep)
@@ -5436,17 +5454,29 @@ class TestTheValueTheWindowStartsOn(unittest.TestCase):
         odd[key][held] = value
         self.assertEqual(verdicts(sc, odd, odd), {"INVALID"})
         self.assertTrue(any(problem in p for p in evaluate(sc, odd, odd)["invalid"]), evaluate(sc, odd, odd)["invalid"])
-        # one sample earlier it is in force at no moment of the window
+        # two samples earlier it is in force at no moment the gate looks at
         earlier = copy(arrays)
-        earlier[key][held - 1] = value
+        earlier[key][held - 2] = value
         self.assertEqual(verdicts(sc, earlier, earlier), {"PASS"})
+        # one sample earlier it is in force at no moment of the window. But an enable value there is what says
+        # whether the request in force at the first step starts there, and one that says nothing leaves that open
+        before = copy(arrays)
+        before[key][held - 1] = value
+        first_step = [p for p in evaluate(sc, before, before)["invalid"] if "first step of the window" in p]
+        self.assertEqual((verdicts(sc, before, before), len(first_step)), ({"INVALID"}, 2) if key.endswith("/enable") else ({"PASS"}, 0))
 
   def test_a_window_that_starts_on_a_sample_of_its_own(self):
     t, arrays = drive(seconds=30.0)
     sc = {**scenario("lane_keep", t), "window": [10.0, 28.0]}
     odd = copy(arrays)
-    odd["out/wire/angle/enable"][int(np.searchsorted(arrays["out/wire/angle/t"], 10.0)) - 1] = 2.0
+    odd["out/wire/angle/enable"][int(np.searchsorted(arrays["out/wire/angle/t"], 10.0)) - 2] = 2.0
     self.assertEqual(verdicts(sc, odd, odd), {"PASS"})
+    # the sample one step before the window is held by no step of it, and it is what says whether the request in
+    # force at the first step starts there: an enable value that is not defined says nothing of that
+    odd = copy(arrays)
+    odd["out/wire/angle/enable"][int(np.searchsorted(arrays["out/wire/angle/t"], 10.0)) - 1] = 2.0
+    self.assertEqual(verdicts(sc, odd, odd), {"INVALID"})
+    self.assertEqual(len([p for p in evaluate(sc, odd, odd)["invalid"] if "first step of the window" in p]), 2)
 
 
 class TestSettingsThatAreNotSettings(unittest.TestCase):
@@ -7001,7 +7031,7 @@ class TestOneSetOfTolerances(unittest.TestCase):
     self.assertEqual(compare.hidden_tolerances(compare.effective_tolerances({}, self.scenario("lane_keep"))), metrics.HIDDEN_COMMAND)
     quarter = compare.effective_tolerances({}, self.scenario("control"))
     self.assertEqual({name: value / compare.CONTROL_SCALE for name, value in quarter.items()}, compare.TOLERANCES)
-    self.assertEqual(compare.hidden_tolerances(quarter), {"angle": 0.375, "torque": 7.5, "accel": 0.075})
+    self.assertEqual(compare.hidden_tolerances(quarter), {"angle": 0.375, "torque": 7.5, "accel": 0.075, "accel_departure": 0.075})
     # the scenario's own replaces the manifest's, which replaces the built-in one, and the scale applies to what is left
     name = "wire_angle_diff_p95abs"
     for kind, scale in (("lane_keep", 1.0), ("control", 0.25)):
@@ -7069,75 +7099,147 @@ class TestOneSetOfTolerances(unittest.TestCase):
 
 class TestAStintThatStartsOnTheFirstStep(unittest.TestCase):
   """The first request of a stint is held against the wheel wherever the stint starts, also on the first step
-  of the window: what the channel did one step before says whether it starts there."""
+  of the window: what the channel did one step before says whether it starts there. Where that step shows
+  nothing to go by, the scenario is not judged."""
+  WHY = ("{}/wire/angle is in force at the first step of the window, and the step before shows nothing to tell a start "
+         + "from a request that goes on (no frame, an old one, one not valid or not sound, or an enable value that is not defined)")
 
   def setUp(self):
     self.t, self.arrays = drive()
 
-  def build(self, on_from, step=10.0, frames_from=0.0, base=None):
+  def build(self, on_from, step=10.0, frames_from=None, base=None, prefix="out"):
     """The angle channel on from a time on, asking for 10 degrees off the wheel from 5.0 s on."""
     out = copy(self.arrays if base is None else base)
-    t = out["out/wire/angle/t"]
-    out["out/wire/angle/cmd"] = np.where(t >= 5.0, out["out/wire/angle/cmd"] + step, out["out/wire/angle/cmd"])
-    out["out/wire/angle/enable"] = np.where(t >= on_from, 1.0, 0.0)
-    keep = t >= frames_from
-    for column in ("t", "enable", "cmd", "ok", "msgValid"):
-      out[f"out/wire/angle/{column}"] = out[f"out/wire/angle/{column}"][keep]
+    key = f"{prefix}/wire/angle"
+    t = out[f"{key}/t"]
+    out[f"{key}/cmd"] = np.where(t >= 5.0, out[f"{key}/cmd"] + step, out[f"{key}/cmd"])
+    out[f"{key}/enable"] = np.where(t >= on_from, 1.0, 0.0)
+    if frames_from is not None:
+      self.drop(out, t < frames_from, prefix)
     return out
 
+  def drop(self, arrays, which, prefix="out"):
+    key = f"{prefix}/wire/angle"
+    for column in ("t", "enable", "cmd", "ok", "msgValid"):
+      arrays[f"{key}/{column}"] = arrays[f"{key}/{column}"][~which]
+    return arrays
+
+  def before(self, arrays, prefix="out", **columns):
+    """Change the frame one step before 5.0 s."""
+    held = int(np.flatnonzero(arrays[f"{prefix}/wire/angle/t"] < 5.0)[-1])
+    for column, value in columns.items():
+      arrays[f"{prefix}/wire/angle/{column}"][held] = value
+    return arrays
+
+  def gap(self, arrays, seconds, prefix="out"):
+    """No frame for this long before 5.0 s."""
+    t = arrays[f"{prefix}/wire/angle/t"]
+    return self.drop(arrays, (t > 5.0 - seconds - 0.005) & (t < 4.995), prefix)
+
+  def scenario(self, w0=5.0, **extra):
+    return {**scenario("lane_keep", self.t), "window": [w0, 15.0], **extra}
+
   def start_step(self, arrays, w0=5.0):
-    return metrics.build_metrics(Signals(arrays), {**scenario("lane_keep", self.t), "window": [w0, 15.0]}, {})["angle_start_step_max"]
+    return metrics.build_metrics(Signals(arrays), self.scenario(w0), {})["angle_start_step_max"]
+
+  def known(self, arrays, w0=5.0, prefix="out"):
+    return metrics.first_step_start(Signals(arrays), metrics.make_grid(w0, 15.0), prefix, "angle")
 
   def test_the_step_before_the_window_says_what_the_first_step_is(self):
-    self.assertEqual(self.start_step(self.build(5.0)), 10.0)             # off the step before: a start, measured
-    self.assertEqual(self.start_step(self.build(5.0), w0=4.99), 10.0)    # as it is one step into a window
-    self.assertEqual(self.start_step(self.build(0.0)), 0.0)              # on the step before: no start
-    self.assertEqual(self.start_step(self.build(4.99)), 0.0)             # started one step before the window: not of this window
-    self.assertTrue(math.isnan(self.start_step(self.build(5.0, frames_from=5.0))))  # nothing before: not known, which is not zero
-    self.assertTrue(math.isnan(self.start_step(self.build(0.0, frames_from=4.995))))  # a frame before, none a step before
-    self.assertEqual(self.start_step(self.build(0.0, frames_from=4.99)), 0.0)
-    # an enable value the profile does not define is not on: steering starts after it
-    undefined = self.build(5.0)
-    undefined["out/wire/angle/enable"][undefined["out/wire/angle/t"] < 5.0] = -1.0
-    self.assertEqual(self.start_step(undefined), 10.0)
-    # a later start of the same window is the larger of the two, and a start not known leaves the whole unknown
+    self.assertEqual((self.known(self.build(5.0)), self.start_step(self.build(5.0))), (True, 10.0))  # off the step before: a start, measured
+    self.assertEqual(self.start_step(self.build(5.0), w0=4.99), 10.0)                                # as it is one step into a window
+    self.assertEqual((self.known(self.build(0.0)), self.start_step(self.build(0.0))), (False, 0.0))  # on the step before: no start
+    self.assertEqual((self.known(self.build(4.99)), self.start_step(self.build(4.99))), (False, 0.0))  # started a step before: not of this window
+    self.assertEqual(self.known(self.build(6.0)), False)                                             # not in force at the first step
+    # nothing before, or nothing a step before: not known, which is not a start step of zero
+    for arrays in (self.build(5.0, frames_from=5.0), self.build(0.0, frames_from=5.0), self.build(0.0, frames_from=4.995)):
+      self.assertIsNone(self.known(arrays))
+      self.assertTrue(math.isnan(self.start_step(arrays)))
+    self.assertEqual((self.known(self.build(0.0, frames_from=4.99)), self.start_step(self.build(0.0, frames_from=4.99))), (False, 0.0))
+
+  def test_the_frame_a_step_before_has_to_say_something_of_that_moment(self):
+    for on_from, what in ((5.0, True), (0.0, False)):
+      # a frame that is no older than 50 ms, sound, in a valid message, with a defined enable: it says what it says
+      self.assertEqual(self.known(self.gap(self.build(on_from), 0.04)), what)
+      cases = {"old": self.gap(self.build(on_from), 0.08), "long gone": self.gap(self.build(on_from), 2.0),
+               "wrong checksum or length": self.before(self.build(on_from), ok=0.0), "message not valid": self.before(self.build(on_from), msgValid=0.0),
+               "enable not defined": self.before(self.build(on_from), enable=-1.0), "enable not a number": self.before(self.build(on_from), enable=np.nan),
+               "enable something else": self.before(self.build(on_from), enable=2.0)}
+      for name, arrays in cases.items():
+        with self.subTest(on_from=on_from, case=name):
+          self.assertIsNone(self.known(arrays))
+          self.assertTrue(math.isnan(self.start_step(arrays)))
+          self.assertIn("candidate: " + self.WHY.format("out"), evaluate(self.scenario(), self.build(0.0), arrays)["invalid"])
+    # one column shorter than the others says nothing either
+    short = self.build(5.0)
+    short["out/wire/angle/ok"] = short["out/wire/angle/ok"][:-1]
+    self.assertIsNone(self.known(short))
+
+  def test_the_later_starts_of_a_window_are_measured_all_the_same(self):
     twice = self.build(5.0)
     t = twice["out/wire/angle/t"]
     twice["out/wire/angle/enable"][(t >= 8.0) & (t < 9.0)] = 0.0
     twice["out/wire/angle/cmd"][t >= 9.0] += 5.0
-    self.assertEqual(self.start_step(twice), 15.0)
-    unknown = {k: (v[t >= 5.0] if k.startswith("out/wire/angle/") else v) for k, v in twice.items()}
-    self.assertTrue(math.isnan(self.start_step(unknown)))
-    # and whether it starts there is told apart for the three
-    grid = metrics.make_grid(5.0, 15.0)
-    said = [metrics.first_step_start(Signals(a), grid, "out", "angle") for a in (self.build(5.0), self.build(0.0), self.build(5.0, frames_from=5.0),
-                                                                                  self.build(6.0))]
-    self.assertEqual(said, [True, False, None, False])
+    self.assertEqual(self.start_step(twice), 15.0)                       # the larger of the two
+    going = copy(twice)
+    going["out/wire/angle/enable"][t < 5.0] = 1.0
+    self.assertEqual((self.known(going), self.start_step(going)), (False, 15.0))  # and of the one, when the first step is no start
+    unknown = self.drop(copy(twice), t < 5.0)
+    self.assertIsNone(self.known(unknown))
+    self.assertEqual(self.start_step(unknown), 15.0)                     # the start at 9.0 s is measured whatever the first step is
+    self.assertIn("candidate: " + self.WHY.format("out"), evaluate(self.scenario(), twice, unknown)["invalid"])  # and the scenario is not judged
 
   def test_a_start_on_the_first_step_is_compared_in_every_mode(self):
     # the recording and the baseline steer all along, 10 degrees off the wheel from 5.0 s on; the candidate starts there
-    recorded = copy(self.arrays)
-    t = recorded["log/wire/angle/t"]
-    recorded["log/wire/angle/cmd"] = np.where(t >= 5.0, recorded["log/wire/angle/cmd"] + 10.0, recorded["log/wire/angle/cmd"])
+    recorded = self.build(0.0, prefix="log")
     base, cand = self.build(0.0, base=recorded), self.build(5.0, base=recorded)
-    sc = {**scenario("lane_keep", self.t), "window": [5.0, 15.0], "recorded_commit": "a" * 40}
+    sc = self.scenario(recorded_commit="a" * 40)
+    by_declaration = {(declared, strict, release): "PASS" if declared else "FAIL" for declared in (False, True) for strict in (False, True)
+                      for release in (False, True)}
     result = evaluate(sc, base, cand, commits={"baseline": "a" * 40, "candidate": "b" * 40})
     row = metric(result, "angle_start_step_max")
     self.assertEqual((row["baseline"], row["candidate"], row["status"]), (0.0, 10.0, "moved"))
     self.assertEqual([m["metric"] for m in result["metrics"] if m["status"] == "moved"], ["angle_start_step_max"])
-    self.assertEqual(in_every_mode(sc, base, cand), {(declared, strict, release): "PASS" if declared else "FAIL"
-                                                     for declared in (False, True) for strict in (False, True) for release in (False, True)})
-    # two builds that both start there by the same step are the same
+    self.assertEqual(in_every_mode(sc, base, cand), by_declaration)
+    # two builds that both start there by the same step are the same, and so are two that both go on
     self.assertEqual(set(in_every_mode(sc, cand, cand).values()), {"PASS"})
-    # a start nothing is known of is no value: against a build that has one it is a metric only one of them has
-    unknown = self.build(5.0, frames_from=5.0, base=recorded)
-    row = metric(evaluate(sc, base, unknown, commits={"baseline": "a" * 40, "candidate": "b" * 40}), "angle_start_step_max")
-    self.assertEqual((row["baseline"], math.isnan(row["candidate"]), row["appeared"], row["status"]), (0.0, True, True, "moved"))
-    self.assertEqual(in_every_mode(sc, base, unknown), {(declared, strict, release): "PASS" if declared else "FAIL"
-                                                        for declared in (False, True) for strict in (False, True) for release in (False, True)})
-    # and between two builds of which neither says, nothing is compared, which the report shows as skipped and not as the same
-    row = metric(evaluate(sc, unknown, unknown, commits={"baseline": "a" * 40, "candidate": "b" * 40}), "angle_start_step_max")
-    self.assertEqual((math.isnan(row["baseline"]), math.isnan(row["candidate"]), row["status"]), (True, True, "skipped"))
+    self.assertEqual(set(in_every_mode(sc, base, base).values()), {"PASS"})
+    # a frame a step before that is fresh and says off, 40 ms old: still a start, compared the same way
+    self.assertEqual(in_every_mode(sc, base, self.gap(copy(cand), 0.04)), by_declaration)
+
+  def test_a_first_step_nothing_is_known_of_is_not_judged_in_any_mode(self):
+    recorded = self.build(0.0, prefix="log")
+    base = self.build(0.0, base=recorded)
+    sc = self.scenario(recorded_commit="a" * 40)
+    self.assertEqual(set(in_every_mode(sc, base, base).values()), {"PASS"})
+    for on_from in (5.0, 0.0):  # whether it would have been a start or not
+      cases = {"no frame before": self.build(on_from, frames_from=5.0, base=recorded), "old": self.gap(self.build(on_from, base=recorded), 0.08),
+               "not sound": self.before(self.build(on_from, base=recorded), ok=0.0), "not valid": self.before(self.build(on_from, base=recorded), msgValid=0.0),
+               "not defined": self.before(self.build(on_from, base=recorded), enable=-1.0)}
+      for name, unknown in cases.items():
+        with self.subTest(on_from=on_from, case=name):
+          why = self.WHY.format("out")
+          # as the candidate, as the baseline, and as both: whatever is declared, strict or not, for a release or not
+          for b, c, said in ((base, unknown, ["candidate: " + why]), (unknown, base, ["baseline: " + why]),
+                             (unknown, unknown, ["baseline: " + why, "candidate: " + why])):
+            self.assertEqual(set(in_every_mode(sc, b, c).values()), {"INVALID"})
+            invalid = evaluate(sc, b, c, declared=EVERYTHING, commits={"baseline": "a" * 40, "candidate": "b" * 40})["invalid"]
+            self.assertEqual([w for w in invalid if "first step of the window" in w], said)
+    # the recording's own request is held to the same: both builds are replayed against it
+    cut = self.drop(copy(base), base["log/wire/angle/t"] < 5.0, "log")
+    self.assertEqual(set(in_every_mode(sc, cut, cut).values()), {"INVALID"})
+    self.assertIn("candidate: " + self.WHY.format("log"), evaluate(sc, cut, cut)["invalid"])
+    # a window whose first step has the channel off needs nothing from before it: its start is inside the window
+    late = self.build(6.0, frames_from=5.0, base=recorded)
+    self.assertFalse([w for w in evaluate(sc, base, late)["invalid"] if "first step of the window" in w])
+    self.assertEqual(self.start_step(late), 10.0)
+    # torque and acceleration in force at the first step are not what this is about
+    others = copy(base)
+    for name in ("torque", "accel"):
+      t = others[f"out/wire/{name}/t"]
+      for column in ("t", "enable", "cmd", "ok", "msgValid"):
+        others[f"out/wire/{name}/{column}"] = others[f"out/wire/{name}/{column}"][t >= 5.0]
+    self.assertFalse([w for w in evaluate(sc, base, others)["invalid"] if "first step of the window" in w])
 
 
 class TestTheCarIsToldOfTheBytesRead(TestKeptResultsAndTheSandbox):
@@ -7257,7 +7359,8 @@ class TestTheWorkerSaysWhatItRead(unittest.TestCase):
 
   def test_asked_whose_car_it_is(self):
     read = worker.READ_LINE + json.dumps({"segments_sha256": ["d" * 64, "d" * 64], "whole": True})
-    self.assertEqual(self.identify("XXXXXXXXXXX000001"), (True, [read, worker.SECRETS_LINE + json.dumps(["XXXXXXXXXXX000001"])]))
+    kept_out = worker.KEEP_OUT_LINE + json.dumps(["XXXXXXXXXXX000001"])  # said first, whatever follows
+    self.assertEqual(self.identify("XXXXXXXXXXX000001"), (True, [kept_out, read, worker.SECRETS_LINE + json.dumps(["XXXXXXXXXXX000001"])]))
     self.assertEqual(self.identify(""), (True, [read, worker.SECRETS_LINE + "[]"]))  # a car the recording names no number for
     # a number that cannot be read is not a car without one, and part of a recording is not the recording
     for vin, cut in ((RuntimeError("no such field"), ()), (None, ()), ("XXXXXXXXXXX000001", (1,)), ("", (0,))):
@@ -7275,23 +7378,98 @@ class TestTheWorkerSaysWhatItRead(unittest.TestCase):
     self.assertIsNone(worker.car_identity(self.car(RuntimeError("no such field")))[4])
     self.assertIsNone(worker.car_identity(self.car(None))[4])
 
+  def replay(self, msgs, cut=(), car="CAR"):
+    """The worker's replay as far as it gets on these messages: (whether it ended well, its lines, its result, everything it wrote)."""
+    with tempfile.TemporaryDirectory() as d:
+      def load(segments, t0, t1, into):
+        into.extend(cut)
+        return msgs, ["0" * 64 for _ in segments]
+      job = {"id": "s", "build": "b", "nonce": "n1", "out_dir": d, "segments": ["x", "y"], "window": [0, 1], "wire_profiles": {}, "tell_runner": True}
+      printed = io.StringIO()
+      with mock.patch.object(worker, "load_messages", load), contextlib.redirect_stdout(printed):
+        ok = worker.run(job)
+      written = "\n".join(path.read_text(errors="replace") for path in Path(d).rglob("*") if path.is_file())
+      meta = json.loads((Path(d) / "meta.json").read_text())
+      return ok, [line for line in printed.getvalue().split("\n") if line], meta, written + "\n".join(str(path) for path in Path(d).rglob("*"))
+
+  def lines(self, lines, marker):
+    return [json.loads(line[len(marker):]) for line in lines if line.startswith(marker)]
+
   def test_a_replay_says_what_it_read_and_nothing_of_a_car_it_could_not_read(self):
     can = types.SimpleNamespace(which=lambda: "can", logMonoTime=0)
     number = "XXXXXXXXXXX000001"
-    for vin, cut, numbers in ((number, (), [[number]]), ("", (), [[]]), (None, (), []), (number, (0,), [[number]])):
-      with self.subTest(vin=vin, cut=cut), tempfile.TemporaryDirectory() as d:
-        def load(segments, t0, t1, into, cut=cut):
-          into.extend(cut)
-          return [can], ["0" * 64]
-        job = {"id": "s", "build": "b", "nonce": "n1", "out_dir": d, "segments": ["x"], "window": [0, 1], "wire_profiles": {}, "tell_runner": True}
+    for vin, numbers in ((number, [[number]]), ("", [[]]), (RuntimeError("no such field"), [])):
+      with self.subTest(vin=vin):
+        _, lines, _, _ = self.replay([can, *self.car(vin)])
+        self.assertEqual(self.lines(lines, worker.READ_LINE), [{"segments_sha256": ["0" * 64, "0" * 64], "whole": True}])
+        self.assertEqual(self.lines(lines, worker.SECRETS_LINE), numbers)
+
+  def test_a_recording_that_was_not_read_to_its_end_is_not_replayed(self):
+    can = types.SimpleNamespace(which=lambda: "can", logMonoTime=0)
+    number = "XXXXXXXXXXX000001"
+    for cut, named in (((0,), "segment 1"), ((1,), "segment 2"), ((0, 1), "segment 1, 2")):
+      with self.subTest(cut=cut):
+        ok, lines, meta, written = self.replay([can, *self.car(number)], cut)
+        self.assertFalse(ok)
+        self.assertEqual((meta["status"], "signals_sha256" in meta), ("error", False))
+        self.assertIn(f"RuntimeError: {worker.CUT_SHORT} ({named} of it): nothing is replayed from part of a recording", meta["error"])
+        # nothing is said of the car or of what was read, and the number it holds is kept out all the same
+        self.assertEqual((self.lines(lines, worker.READ_LINE), self.lines(lines, worker.SECRETS_LINE)), ([], []))
+        self.assertEqual(self.lines(lines, worker.KEEP_OUT_LINE), [[number]])
+        self.assertNotIn(number, written)
+        self.assertNotIn("signals.npz", written)
+    # read to its end, the same recording replays as far as this test lets it: it is not refused for that
+    _, lines, meta, _ = self.replay([can, *self.car(number)])
+    self.assertNotIn(worker.CUT_SHORT, meta.get("error", ""))
+    self.assertEqual(len(self.lines(lines, worker.READ_LINE)), 1)
+
+  def test_a_recording_of_more_than_one_car_is_not_replayed_and_tells_of_none(self):
+    can = types.SimpleNamespace(which=lambda: "can", logMonoTime=0)
+    one, other = "XXXXXXXXXXX000001", "XXXXXXXXXXX000002"
+
+    def of(vin, fingerprint="CAR", brand="brand"):
+      msg = self.car(vin)[0]
+      msg.carParams.carFingerprint, msg.carParams.brand = fingerprint, brand
+      return msg
+    refused = {"two numbers": ([of(one), of(other)], [one, other]), "a number and none": ([of(one), of("")], [one]),
+               "none and a number": ([of(""), of(one)], [one]),
+               "three, two alike": ([of(one), of(one), of(other)], [one, other]), "another platform": ([of(one), of(one, fingerprint="OTHER")], [one]),
+               "another brand": ([of(one), of(one, brand="other")], [one]), "no number, another platform": ([of(""), of("", fingerprint="OTHER")], [])}
+    for name, (cars, numbers) in refused.items():
+      with self.subTest(case=name):
+        self.assertRaisesRegex(RuntimeError, worker.NOT_ONE_CAR, worker.one_car, cars)
+        ok, lines, meta, written = self.replay([can, *cars])
+        self.assertFalse(ok)
+        self.assertIn(f"RuntimeError: {worker.NOT_ONE_CAR}", meta["error"])
+        self.assertEqual((self.lines(lines, worker.SECRETS_LINE), self.lines(lines, worker.READ_LINE)), ([], []))
+        self.assertEqual(self.lines(lines, worker.KEEP_OUT_LINE), [numbers] if numbers else [])
+        for number in numbers:
+          self.assertNotIn(number, written)
+        # asked whose car it is: no answer, and the numbers are kept out
         printed = io.StringIO()
-        with (mock.patch.object(worker, "load_messages", load), contextlib.redirect_stdout(printed),
-              mock.patch.object(worker, "car_identity", return_value=("brand", "CAR", "CAR", None, vin))):
-          worker.run(job)
-        lines = printed.getvalue().split("\n")
-        self.assertEqual([json.loads(line[len(worker.READ_LINE):]) for line in lines if line.startswith(worker.READ_LINE)],
-                         [{"segments_sha256": ["0" * 64], "whole": not cut}])
-        self.assertEqual([json.loads(line[len(worker.SECRETS_LINE):]) for line in lines if line.startswith(worker.SECRETS_LINE)], numbers)
+        with mock.patch.object(worker, "load_messages", lambda segments, t0, t1, into, cars=cars: (cars, ["d" * 64])), contextlib.redirect_stdout(printed):
+          self.assertFalse(worker.identify({"segments": ["x"]}))
+        said = [line for line in printed.getvalue().split("\n") if line]
+        self.assertEqual((self.lines(said, worker.SECRETS_LINE), self.lines(said, worker.READ_LINE)), ([], []))
+        self.assertEqual(self.lines(said, worker.KEEP_OUT_LINE), [numbers] if numbers else [])
+    # one car, named every time alike, however often: replayed and told
+    for name, cars, told in (("twice", [of(one), of(one)], one), ("once", [of(one)], one), ("no number twice", [of(""), of("")], "")):
+      with self.subTest(case=name):
+        self.assertEqual(worker.one_car(cars)[0], told)
+        _, lines, meta, _ = self.replay([can, *cars])
+        self.assertNotIn(worker.NOT_ONE_CAR, meta.get("error", ""))
+        self.assertEqual(self.lines(lines, worker.SECRETS_LINE), [[told] if told else []])
+    # one of the times the number cannot be read: one car as far as anything says, and its number is not known
+    cars = [of(one), of(RuntimeError("no such field"))]
+    self.assertEqual(worker.one_car(cars), (None, [one]))
+    _, lines, _, written = self.replay([can, *cars])
+    self.assertEqual((self.lines(lines, worker.SECRETS_LINE), self.lines(lines, worker.KEEP_OUT_LINE)), ([], [[one]]))
+    self.assertNotIn(one, written)
+    # and what a failed replay writes of a number run together with other text is cleared of every one of them
+    with mock.patch.object(worker, "car_identity", side_effect=RuntimeError(f"card said x{one}y and z{other}")):
+      ok, lines, meta, written = self.replay([can, of(one), of(other)])
+    self.assertEqual((ok, one in written or other in written), (False, False))
+    self.assertIn("card said x[redacted]y and z[redacted]", meta["error"])
 
   def test_a_recording_the_reader_gives_up_on_is_not_read_to_its_end(self):
     import warnings as warnings_
@@ -7342,3 +7520,226 @@ class TestTheTreeIsReadLastOfAll(TestKeptResultsAndTheSandbox):
         result = data["results"][0]
         self.assertEqual((code, result["verdict"], reused), (2, "NOT RUN", 1))
         self.assertIn("tree is not what it was when the gate started", json.dumps(result))
+
+
+class TestARecordingOfTwoCarsInARun(TestKeptResultsAndTheSandbox):
+  """The runner keeps every number such a recording holds out of what it writes, and takes nothing kept for it."""
+  ONE, OTHER = "XXXXXXXXXXX000001", "XXXXXXXXXXX000002"
+
+  def test_nothing_is_reused_and_no_number_is_written(self):
+    for extra in ((), ("--strict",), ("--release",), ("--release", "--strict", "--declare", "*:*")):
+      with self.subTest(extra=extra):
+        self.reused(None, *extra)
+        self.assertEqual(self.reused(None, *extra)[1:3], (2, 0))
+        with mock.patch.dict(os.environ, {"GATE_FAKE_TWO_CARS": f"{self.ONE},{self.OTHER}"}):
+          code, reused, started, data = self.reused(None, *extra)
+        self.assertEqual((code, reused, started, data["verdict"]), (2, 0, 2, "NOT RUN"))
+        out = self.root / "out"
+        for path in out.rglob("*"):
+          text = (path.read_bytes().decode(errors="replace") if path.is_file() else "") + str(path)
+          self.assertNotIn(self.ONE, text, path.name)
+          self.assertNotIn(self.OTHER, text, path.name)
+        self.assertIn("[redacted]", (self.work("baseline") / "worker.log").read_text())
+
+  def test_the_line_keeps_numbers_out_and_tells_of_no_car(self):
+    recordings = run.Recordings()
+    log = self.root / "worker.log"
+    said: dict = {}
+    lines = [worker.KEEP_OUT_LINE + json.dumps([self.ONE, self.OTHER]), f"card saw x{self.ONE}y and {self.OTHER} and Route0123456789abcdefXYZ"]
+    run.copy_redacted(io.BytesIO(("\n".join(lines) + "\n").encode()), log, recordings, ("segment",), said)
+    self.assertEqual((said, recordings.knows(("segment",))), ({}, False))
+    self.assertEqual(log.read_text(), "card saw x[redacted]y and [redacted] and [withheld]\n")
+    self.assertEqual(sorted(recordings.secrets()), [self.ONE, self.OTHER])
+    for line in ("not json", "{}", '"text"'):
+      run.copy_redacted(io.BytesIO((worker.KEEP_OUT_LINE + line + "\n").encode()), log, run.Recordings(), ("segment",), {})
+      self.assertEqual(log.read_text(), "")
+
+
+class TestNothingKeptIsTakenFromSharedMemory(TestKeptResultsAndTheSandbox):
+  """A replay whose tree, recording or output is in the host's shared memory is not run, and nothing kept is
+  taken for one either."""
+
+  def test_the_places_are_looked_at(self):
+    self.assertIsNone(isolation.host_shared_memory([str(self.root), "https://example.invalid/dev/shm/rlog.zst", "/tmp/dev/shm/x", "/dev/shmx/y"]))
+    self.assertEqual(isolation.host_shared_memory([str(self.root), "/dev/shm/tree"]), "/dev/shm/tree")
+    self.assertEqual(isolation.host_shared_memory(["/dev/shm"]), "/dev/shm")
+    link = self.root / "link"
+    link.symlink_to("/dev/shm")  # a name that leads there, wherever it stands: nothing is written through it
+    self.assertEqual(isolation.host_shared_memory([str(link / "tree")]), str(link / "tree"))
+
+  def test_a_kept_result_is_not_taken_for_such_a_replay(self):
+    self.reused()
+    self.assertEqual(self.reused()[1:3], (2, 0))
+    for where in ("tree", "output", "recording"):
+      for extra in ((), ("--strict",), ("--release",), ("--declare", "*:*")):
+        with self.subTest(where=where, extra=extra):
+          def there(paths, where=where):
+            tree, out_dir, *segments = (str(path) for path in paths)
+            self.assertEqual((Path(out_dir).parent.name in ("baseline", "candidate"), segments), (True, [str(self.root / "segment.bin")]))
+            mine = {"tree": tree, "output": out_dir, "recording": segments[0]}[where]
+            return mine if Path(tree).name == "same2" else None
+          with mock.patch.object(isolation, "host_shared_memory", there):
+            self.assertEqual(self.reused(None, *extra)[1:3], (1, 1))  # the other build's is taken, this one's is replayed
+    self.assertEqual(self.reused()[1:3], (2, 0))
+
+
+class TestAPortThatRefusesThePermission(WarmStartCase):
+  """No build is given the permission over a port that holds a cancel when its bus is complete, or that was
+  refusing it before it read anything."""
+  FRAMES, START = TestPermissionAtTheStart.FRAMES, TestPermissionAtTheStart.START
+  samples, port, reader, run_cycles, unsettled = (getattr(TestPermissionAtTheStart, name) for name in ("samples", "port", "reader", "run_cycles", "unsettled"))
+  TOOK_BACK = TestPermissionAtTheStart.TOOK_BACK
+  HOLDS = warm_start.UNSETTLED_START + ": the port holds a cancel from before the car's messages were complete"
+  REFUSING = warm_start.UNSETTLED_START + ": the port was refusing it before it had read anything of the car"
+
+  class Port(FakeCarState):
+    """A port that keeps its cancels as the real one does: "cancel-held" cancels and holds it, "wait-down" and
+    "wait-neutral" hold what a cancel leaves behind, "release" lets go of all three."""
+    HOLDS = {"cancel-held": "cancel", "wait-down": "require_down", "wait-neutral": "wait_neutral"}
+
+    def update(self, vdm_adas_status, ret, can_parsers):
+      if ret in self.HOLDS:
+        setattr(self.grant, self.HOLDS[ret], True)
+        if ret == "cancel-held":
+          self.grant.granted = False
+      elif ret == "release":
+        for name in self.HOLDS.values():
+          setattr(self.grant, name, False)
+      else:
+        return super().update(vdm_adas_status, ret, can_parsers)
+      return []
+
+  def outcome(self, cycles, same_build, blocked=False):
+    self.decisions.clear()
+    port = self.port(base=self.Port, same_build=same_build)
+    port.grant.blocked = blocked
+    return self.run_cycles(port, cycles), self.said("lateral_permission"), self.unsettled()
+
+  def test_a_cancel_from_before_the_first_grant_that_is_still_held(self):
+    for same_build in (False, True):
+      for held in ("cancel-held", "wait-down", "wait-neutral"):
+        for cycles in ([(held, False), ("keep", False), ("keep", True), ("keep", True)],   # on half a bus, kept until it is complete
+                       [(held, False), ("keep", True), ("grant", True)],
+                       [("keep", False), (held, False), ("keep", True)]):
+          with self.subTest(same_build=same_build, held=held, cycles=cycles):
+            granted, said, unsettled = self.outcome(cycles, same_build)
+            self.assertEqual((said, unsettled), ([(False, self.HOLDS)], [True]))
+            # nothing is given; what the port decides by itself later is its own
+            self.assertFalse(any(given for given, (concluded, _) in zip(granted, cycles, strict=True) if concluded != "grant"))
+
+  def test_a_cancel_it_let_go_of_before_the_bus_was_complete(self):
+    cycles = [("cancel-held", False), ("release", False), ("keep", True), ("keep", True)]
+    # for the build that made the recording the half bus is what made it cancel; for another that cannot be shown
+    self.assertEqual(self.outcome(cycles, True), ([False, False, True, True], [(True, "")], [False]))
+    self.assertEqual(self.outcome(cycles, False), ([False] * 4, [(False, self.TOOK_BACK)], [True]))
+    for left in ("wait-down", "wait-neutral"):
+      cycles = [(left, False), ("release", False), ("keep", True)]
+      self.assertEqual(self.outcome(cycles, True), ([False, False, True], [(True, "")], [False]))
+      self.assertEqual(self.outcome(cycles, False), ([False] * 3, [(False, self.TOOK_BACK)], [True]))
+
+  def test_a_port_that_was_blocked_before_it_read_anything(self):
+    for same_build in (False, True):
+      for cycles in ([("keep", True)] * 3, [("keep", False)] * 2 + [("keep", True)] * 2, [("grant", False), ("keep", True)]):
+        with self.subTest(same_build=same_build, cycles=cycles):
+          granted, said, unsettled = self.outcome(cycles, same_build, blocked=True)
+          self.assertEqual((granted, said, unsettled), ([False] * len(cycles), [(False, self.REFUSING)], [True]))
+
+  def test_what_is_given_as_before(self):
+    # a port that only fills: given, to any build
+    for same_build in (False, True):
+      self.assertEqual(self.outcome([("keep", False)] * 2 + [("keep", True)] * 2, same_build), ([False, False, True, True], [(True, "")], [False]))
+      self.assertEqual(self.outcome([("keep", True)] * 2, same_build), ([True, True], [(True, "")], [False]))
+    # one that loses it and is blocked while filling: to the build that made the recording, and to no other
+    lost = [("lost", False), ("keep", False), ("keep", True), ("keep", True)]
+    self.assertEqual(self.outcome(lost, True), ([False, False, True, True], [(True, "")], [False]))
+    self.assertEqual(self.outcome(lost, False), ([False] * 4, [(False, self.TOOK_BACK)], [True]))
+    # and a cancel on the complete bus, after it was given, is the port's own: nothing is put back
+    for same_build in (False, True):
+      granted, said, unsettled = self.outcome([("keep", True), ("cancel-held", True), ("keep", True)], same_build)
+      self.assertEqual((granted, said, unsettled), ([True, False, False], [(True, "")], [False]))
+
+
+class TestUnseenAccelerationIsHeldToItsPart(unittest.TestCase):
+  """Acceleration is compared in two parts, each with its tolerance: a command no step sees is held to the one
+  of the part it is in, and to the smaller of the two between them."""
+  WHY = "out/wire/accel has 1 commands between two steps of the comparison that no step sees and that lie outside the commands around them"
+
+  def setUp(self):
+    self.t, self.arrays = stop()
+    self.sc = scenario("red_light", self.t)
+    scene = metrics.Scene(Signals(self.arrays), self.sc)
+    self.assertTrue(100 < scene.eval_end < len(scene.grid) - 100)  # a stop with time before it and time after it
+    self.grid, self.end = scene.grid, scene.eval_end
+    self.approach, self.departure = 7.0, float(scene.grid[scene.eval_end + 50])
+
+  def pulse(self, at, by):
+    """One frame between two steps that no step sees, this far outside the commands around it."""
+    out = copy(self.arrays)
+    key = "out/wire/accel"
+    t = out[f"{key}/t"]
+    around = float(out[f"{key}/cmd"][int(np.searchsorted(t, at + 0.001, side="right")) - 1])
+    times = np.array([at + 0.002, at + 0.004])
+    order = np.argsort(np.concatenate((t, times)), kind="stable")
+    for column, extra in (("enable", [1.0, 1.0]), ("cmd", [around + by, around]), ("ok", [1.0, 1.0]), ("msgValid", [1.0, 1.0])):
+      out[f"{key}/{column}"] = np.concatenate((out[f"{key}/{column}"], extra))[order]
+    out[f"{key}/t"] = np.concatenate((t, times))[order]
+    return out
+
+  def hidden(self, arrays, tolerances, sc=None):
+    return [w for w in metrics.validity(Signals(arrays), sc or self.sc, tolerances) if "no step sees" in w]
+
+  def test_each_part_has_its_own(self):
+    for before, after in ((0.3, 0.3), (0.1, 0.3), (0.3, 0.1), (0.6, 0.3), (0.3, 0.6), (0.6, 0.1), (0.1, 0.6)):
+      tolerances = {"angle": 1.5, "torque": 30.0, "accel": before, "accel_departure": after}
+      for by in (0.2, 0.5, -0.2, -0.5):
+        with self.subTest(before=before, after=after, by=by):
+          self.assertEqual(self.hidden(self.pulse(self.approach, by), tolerances), [self.WHY] if abs(by) > before else [])
+          self.assertEqual(self.hidden(self.pulse(self.departure, by), tolerances), [self.WHY] if abs(by) > after else [])
+    # one that gives no tolerance for the departure is held to the one it gives, throughout
+    self.assertEqual(self.hidden(self.pulse(self.departure, 0.2), {"accel": 0.1}), [self.WHY])
+    self.assertEqual(self.hidden(self.pulse(self.departure, 0.2), {"accel": 0.3}), [])
+
+  def test_where_one_part_ends_and_the_other_starts(self):
+    scene = metrics.Scene(Signals(self.arrays), self.sc)
+    last, first = float(self.grid[self.end]), float(self.grid[self.end + 1])
+    times = np.array([float(self.grid[self.end - 1]), last, last + 0.002, (last + first) / 2, first - 0.002, first, float(self.grid[self.end + 5])])
+    for before, after in ((0.3, 0.1), (0.1, 0.3), (0.2, 0.2)):
+      small = min(before, after)
+      got = metrics.hidden_tolerance({"accel": before, "accel_departure": after}, "accel", times, scene)
+      self.assertEqual(np.asarray(got).tolist(), [before, before, small, small, small, after, after])
+    # the other signals have one, whatever the scenario
+    self.assertEqual(metrics.hidden_tolerance({"angle": 1.5, "accel": 0.3, "accel_departure": 0.1}, "angle", times, scene), 1.5)
+    # a driver's takeover ends the approach as the rest does
+    t, arrays = stop(driver=True)
+    taken = metrics.Scene(Signals(arrays), scenario("red_light", t, takeover_t=8.0))
+    self.assertAlmostEqual(float(taken.grid[taken.eval_end]), 8.0, places=6)
+    at = np.array([7.5, float(taken.grid[taken.eval_end]), float(taken.grid[taken.eval_end]) + 0.005, float(taken.grid[taken.eval_end + 1]), 9.0])
+    self.assertEqual(np.asarray(metrics.hidden_tolerance({"accel": 0.3, "accel_departure": 0.1}, "accel", at, taken)).tolist(), [0.3, 0.3, 0.1, 0.1, 0.1])
+    # and a window with no stop in it has no second part
+    t, arrays = drive()
+    whole = metrics.Scene(Signals(arrays), scenario("lane_keep", t))
+    self.assertEqual(metrics.hidden_tolerance({"accel": 0.3, "accel_departure": 0.1}, "accel", np.array([1.0, 19.0]), whole), 0.3)
+
+  def test_the_tolerances_of_the_scenario_are_what_each_part_is_held_to(self):
+    before, after = "wire_accel_diff_p95abs", "wire_accel_departure_diff_p95abs"
+    why = "candidate: " + self.WHY
+    cases = (({}, 0.2, False, False), ({}, 0.4, True, True),
+             ({after: 0.1}, 0.2, False, True), ({before: 0.1}, 0.2, True, False),      # one tighter: the other is not held to it
+             ({after: 0.6}, 0.5, True, False), ({before: 0.6}, 0.5, False, True),      # one looser: the other is not let off by it
+             ({before: 0.1, after: 0.6}, 0.2, True, False), ({before: 0.6, after: 0.1}, 0.2, False, True))
+    for tolerances, by, in_approach, in_departure in cases:
+      for where, expected in ((self.approach, in_approach), (self.departure, in_departure)):
+        with self.subTest(tolerances=tolerances, by=by, where=where):
+          cand = self.pulse(where, by)
+          for sc, more in ((self.sc, {"manifest_extra": {"tolerances": tolerances}}), ({**self.sc, "tolerances": tolerances}, {})):
+            self.assertEqual(why in evaluate(sc, self.arrays, cand, **more)["invalid"], expected)
+            if expected:
+              self.assertEqual(set(in_every_mode(sc, self.arrays, cand, **more).values()), {"INVALID"})
+    # in a control scenario both are a quarter, of the built-in ones and of what replaces them
+    quarter = compare.hidden_tolerances(compare.effective_tolerances({}, {"kind": "control"}))
+    self.assertEqual((quarter["accel"], quarter["accel_departure"]), (0.075, 0.075))
+    replaced = compare.hidden_tolerances(compare.effective_tolerances({"tolerances": {after: 0.8}}, {"kind": "control", "tolerances": {before: 0.4}}))
+    self.assertEqual((replaced["accel"], replaced["accel_departure"]), (0.1, 0.2))
+    for tolerances, by, in_approach, in_departure in ((quarter, 0.05, False, False), (quarter, 0.1, True, True), (replaced, 0.15, True, False)):
+      self.assertEqual(bool(self.hidden(self.pulse(self.approach, by), tolerances)), in_approach)
+      self.assertEqual(bool(self.hidden(self.pulse(self.departure, by), tolerances)), in_departure)

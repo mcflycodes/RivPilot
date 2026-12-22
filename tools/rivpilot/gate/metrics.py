@@ -352,7 +352,8 @@ def validity(sig: Signals, scenario: Mapping, hidden: Mapping[str, float] | None
     needed[key] = (*needed.get(key, ()), *(c for c in columns if c not in needed.get(key, ())))
   for (prefix, name), columns in needed.items():
     out += series_problems(sig, prefix, name, columns, t0, t1)
-  out += Scene(sig, scenario).problems
+  scene = Scene(sig, scenario)
+  out += scene.problems
   if not sig.flag("meta/wire_profile"):
     return [*out, "the car's brand has no wire profile, so what the build sends cannot be read"]
 
@@ -389,36 +390,68 @@ def validity(sig: Signals, scenario: Mapping, hidden: Mapping[str, float] | None
           out.append(f"{prefix}/wire/{name} has a request in force in a message its sender marked not valid")
       _, cmd = sig.raw(prefix, f"wire/{name}", "cmd")
       if len(enable) == len(t) == len(cmd):
-        switches, excursions = hidden_changes(t, enable, cmd, make_grid(t0, t1), float(hidden.get(name, 0.0)), t1)
+        switches, excursions = hidden_changes(t, enable, cmd, scene.grid, hidden_tolerance(hidden, name, t, scene), t1)
         if switches:
           out.append(f"{prefix}/wire/{name} is switched {switches} times between two steps of the comparison, where no step sees it")
         if excursions:
           out.append(f"{prefix}/wire/{name} has {excursions} commands between two steps of the comparison that no step sees "
                      + "and that lie outside the commands around them")
+      # A request in force at the first step either goes on from before the window or starts there, and the
+      # step before the window is what says which. Where that step shows nothing to go by, neither is known:
+      # a start that may be there is held against nothing, whatever is declared and whoever is compared.
+      if name == "angle" and first_step_start(sig, scene.grid, prefix, name) is None:
+        out.append(f"{prefix}/wire/{name} is in force at the first step of the window, and the step before shows nothing to tell a start "
+                   + "from a request that goes on (no frame, an old one, one not valid or not sound, or an enable value that is not defined)")
   return out
+
+
+def hidden_tolerance(hidden: Mapping[str, float], name: str, t: np.ndarray, scene: "Scene") -> float | np.ndarray:
+  """How far a command no step sees may lie outside the commands around it: one number for a signal, and for
+  acceleration one per frame. Acceleration is compared in two parts, the approach up to the recorded rest or
+  takeover and the departure after it, each with a tolerance of its own. A frame is of the part of the step
+  that holds it or, unseen, of the steps on either side of it: between the last step of the approach and the
+  first of the departure it is held to the smaller of the two."""
+  whole = float(hidden.get(name, 0.0))
+  after = hidden.get(f"{name}_departure")
+  if after is None or len(scene.grid) == 0 or scene.eval_end >= len(scene.grid) - 1:
+    return whole
+  last_of_approach, first_of_departure = float(scene.grid[scene.eval_end]), float(scene.grid[scene.eval_end + 1])
+  return np.where(t <= last_of_approach, whole, np.where(t < first_of_departure, min(whole, float(after)), float(after)))
 
 
 def first_step_start(sig: Signals, grid: np.ndarray, prefix: str, name: str) -> bool | None:
   """Whether a wire signal's request starts on the first step of the window: it is in force there and was not
   one step before. False when it is not in force there, or was in force the step before as well. None when it
-  is in force there and nothing is known of the step before, because the signal has no frame that early:
-  that is neither a request that goes on nor one that starts."""
+  is in force there and the step before shows nothing to go by: that is neither a request that goes on nor
+  one that starts.
+
+  What the step before shows is the last frame at or before it, and it counts only as a frame that says
+  something of that moment: no older than RATE_FRAME_MAX_AGE_S, sound (length and checksum), in a message its
+  sender marked valid, and with an enable value the profile defines. A frame held from long before, a broken
+  one, or one in a message not valid says nothing of whether a request was in force one step before."""
   if len(grid) == 0 or not wire_on(sig, grid[:1], prefix, name)[0]:
     return False
-  before = sig.on(np.array([grid[0] - DT]), prefix, f"wire/{name}", "enable")[0]
-  if not np.isfinite(before):
+  t, enable = sig.raw(prefix, f"wire/{name}", "enable")
+  sound, valid = sig.raw(prefix, f"wire/{name}", "ok")[1], sig.raw(prefix, f"wire/{name}", "msgValid")[1]
+  at = float(grid[0]) - DT
+  held = int(np.searchsorted(t, at, side="right")) - 1
+  if held < 0 or not len(t) == len(enable) == len(sound) == len(valid):
     return None
-  return bool(before != 1.0)
+  if at - float(t[held]) > RATE_FRAME_MAX_AGE_S + 1e-9 or sound[held] != 1.0 or not valid[held] > 0.5 or enable[held] not in (0.0, 1.0):
+    return None
+  return bool(enable[held] != 1.0)
 
 
 # How far a command no step sees may lie outside the commands the steps do see on either side of it before it
 # counts as hidden: what two builds may differ by at their worst frames (the p95 tolerances of the comparison).
 # These are the built-in ones. The comparison passes its own for each scenario, which follow the manifest's
 # and the scenario's tolerances and the scale of a control scenario (compare.hidden_tolerances).
-HIDDEN_COMMAND = {"angle": 1.5, "torque": 30.0, "accel": 0.3}
+# Acceleration has two: up to the recorded rest or takeover, and after it (hidden_tolerance).
+HIDDEN_COMMAND = {"angle": 1.5, "torque": 30.0, "accel": 0.3, "accel_departure": 0.3}
 
 
-def hidden_changes(t: np.ndarray, enable: np.ndarray, cmd: np.ndarray, grid: np.ndarray, tolerance: float, end: float | None = None) -> tuple[int, int]:
+def hidden_changes(t: np.ndarray, enable: np.ndarray, cmd: np.ndarray, grid: np.ndarray, tolerance: float | np.ndarray,
+                   end: float | None = None) -> tuple[int, int]:
   """What a wire signal does between two steps of the comparison without any step showing it: (how often it
   is switched, how many commands in force leave the range of their neighbours).
 
@@ -439,6 +472,8 @@ def hidden_changes(t: np.ndarray, enable: np.ndarray, cmd: np.ndarray, grid: np.
   are of the window and no step sees them; no step follows them either, so the frame before them is all there
   is to hold them against, and any switch among them is hidden. Nothing after the end is looked at.
 
+  tolerance: one number, or one per frame, where the frames of a signal are held to different ones.
+
   Every frame a run is held against is one a step sees. A frame before the window that the first step does
   not hold (another frame follows it before or at that step) is no reference, whatever it carries.
 
@@ -450,6 +485,7 @@ def hidden_changes(t: np.ndarray, enable: np.ndarray, cmd: np.ndarray, grid: np.
   following = np.concatenate((t[1:], [np.inf]))
   seen = np.searchsorted(grid, t, side="left") < np.searchsorted(grid, following, side="left")
   unseen = ~seen & (t >= grid[0]) & (t <= end)
+  allowed = np.broadcast_to(np.asarray(tolerance, dtype=float), t.shape)
   switches = excursions = 0
   for start, stop in runs(unseen):
     # What the run starts from: the frame before it, or nothing on the bus at all, which is no request. What
@@ -464,10 +500,11 @@ def hidden_changes(t: np.ndarray, enable: np.ndarray, cmd: np.ndarray, grid: np.
     shown = int(bool(after) and first != enable[after[0]])
     if int(np.count_nonzero(np.diff(states))) > shown:
       switches += 1
-    inside = cmd[start:stop][enable[start:stop] == 1.0]
+    in_force_here = enable[start:stop] == 1.0
+    inside, slack = cmd[start:stop][in_force_here], allowed[start:stop][in_force_here]
     around = [cmd[i] for i in (*before, *after) if enable[i] == 1.0 and np.isfinite(cmd[i])]
     if around:
-      excursions += int(np.count_nonzero((inside < min(around) - tolerance) | (inside > max(around) + tolerance) | ~np.isfinite(inside)))
+      excursions += int(np.count_nonzero((inside < min(around) - slack) | (inside > max(around) + slack) | ~np.isfinite(inside)))
     else:
       # a request in force with no frame a step sees on either side: nothing measures it
       excursions += len(inside)
@@ -553,10 +590,11 @@ def steering_metrics(sig: Signals, scene: Scene, limit_deg: float) -> dict[str, 
   first = first_step_start(sig, grid, "out", "angle")
   if first:
     starts = np.concatenate(([0], starts))
-  if first is None:
-    out["angle_start_step_max"] = NAN
-  elif len(starts):
+  if len(starts):
+    # the later starts of a window are measured whatever is known of its first step
     out["angle_start_step_max"] = float(np.nanmax(np.abs(cmd[starts] - scene.wheel[starts])))
+  elif first is None:
+    out["angle_start_step_max"] = NAN  # (and the scenario is not judged: validity)
   return out
 
 

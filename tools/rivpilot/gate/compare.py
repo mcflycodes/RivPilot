@@ -110,8 +110,10 @@ PAIRED = {name for name in TOLERANCES if "_diff_" in name or name.endswith(("_mi
 # a control scenario is one where nothing should change at all
 CONTROL_SCALE = 0.25
 # The tolerance a command no step sees is held to, per wire signal: what two builds may differ by at their
-# worst frames, as this scenario has it.
-HIDDEN_FROM = {"angle": "wire_angle_diff_p95abs", "torque": "wire_torque_diff_p95abs", "accel": "wire_accel_diff_p95abs"}
+# worst frames, as this scenario has it. Acceleration is compared in two parts with a tolerance each, up to the
+# recorded rest or takeover and after it, and an unseen acceleration command is held to the one of its part.
+HIDDEN_FROM = {"angle": "wire_angle_diff_p95abs", "torque": "wire_torque_diff_p95abs", "accel": "wire_accel_diff_p95abs",
+               "accel_departure": "wire_accel_departure_diff_p95abs"}
 
 
 def effective_tolerances(manifest: Mapping, scenario: Mapping) -> dict[str, float]:

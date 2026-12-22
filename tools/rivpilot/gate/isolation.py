@@ -64,6 +64,17 @@ def under(path: str, where: str) -> bool:
   return path == where or path.startswith(where + "/")
 
 
+def host_shared_memory(paths: Iterable[str | os.PathLike]) -> str | None:
+  """The first of these places that is in the host's shared memory, or None. A replay is given nothing of it
+  (Sandbox.command), so nothing kept is taken for a replay that would need it either."""
+  for path in paths:
+    if "://" in str(path):
+      continue
+    if under(os.path.realpath(path), "/dev/shm"):
+      return str(path)
+  return None
+
+
 class Sandbox:
   def __init__(self, bwrap: str | None = None, writable: Iterable[str | os.PathLike] = ()):
     """writable: more of the host's /tmp a worker may write besides its own directory. The gate gives none."""
