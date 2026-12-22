@@ -503,6 +503,18 @@ included. A request also has to end by a frame that is sound in a message that i
 whose message the DBC gives no checksum to verify is not read at all, unless its profile says the message
 carries none (`"checksum": false`); no profile of this gate does.
 
+The same rules hold everywhere they apply. An event is read from the samples the car vouches for, and from
+those alone: a message that is not valid neither begins a stop, a press or a departure nor breaks one, and
+where one that lies between the two valid samples an event falls between says the event had happened
+already, when it happened is not known and the scenario is `INVALID`. A braking let go by a frame at the very
+moment the judged part ends is let go there. An approach is the system's when the recording build had a
+request in force before the moment it ends at, by its own frames, not when a step that also holds the rest
+has one. A truck does not reverse by braking: a request below the recorded one takes speed off down to a
+standstill and no further, so braking at a standstill makes no room for a creep that follows. The nearest the
+radar showed the vehicle ahead counts by its own valid messages, one between two steps included. And two
+builds have read one recording only when they also have its plan, its controller request, the car's CAN
+validity and the soundness of each recorded frame alike.
+
 Times are whole nanoseconds, as a recording has them, and are counted as such by the worker that cuts the
 window out of the recording and by the comparison alike: a sample exactly at the edge of a window, or at the
 step between the approach and what follows it, is on the side its nanosecond is on, however the time was
