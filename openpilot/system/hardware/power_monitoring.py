@@ -116,12 +116,12 @@ class PowerMonitoring:
     return offroad_time > MAX_TIME_OFFROAD_S
 
   # RivPilot parked 12 V monitor: log the car's 12 V while it is off. Does nothing with the setting off.
-  # `voltage` must be this tick's fresh harness voltage (twelve_volt.fresh_voltage), not a cached one.
-  def monitor_12v(self, voltage: float | None, ignition: bool) -> None:
+  # `sample` is twelve_volt.fresh_voltage()'s (mV, report time) for this tick, or None: never a cached voltage.
+  def monitor_12v(self, sample: tuple[float, int] | None, ignition: bool) -> None:
     self.twelve_volt_protection = None
     try:
       if self.params.get_bool(twelve_volt.PARAM):
-        self.twelve_volt_protection = self.twelve_volt.update(voltage, ignition, time.monotonic(), twelve_volt.wall_time())
+        self.twelve_volt_protection = self.twelve_volt.update(sample, ignition, time.monotonic(), twelve_volt.wall_time())
       elif self.twelve_volt.active:
         self.twelve_volt.stop(twelve_volt.wall_time())
     except Exception:
@@ -153,9 +153,9 @@ class PowerMonitoring:
     if offroad_timestamp is None:
       return False
 
-    # the 12 V rules replace the stock ones only on a tick whose protection update succeeded with recent valid data
+    # the 12 V rules replace the stock ones only on a tick whose protection update succeeded on a reliable stream
     protection, self.twelve_volt_protection = self.twelve_volt_protection, None
-    if self.params.get_bool(twelve_volt.PARAM) and protection is not None and protection.stale_s <= twelve_volt.STALE_FALLBACK_S:
+    if self.params.get_bool(twelve_volt.PARAM) and protection is not None and protection.bypass:
       try:
         return self._should_shutdown_12v(ignition, in_car, offroad_timestamp, started_seen, protection.reason)
       except Exception:

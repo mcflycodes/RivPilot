@@ -9,7 +9,9 @@ With the monitor on, the device stays on while the car is off. **Max Time Offroa
 - It shuts down if the filtered voltage (about a 45-second average) stays below **11.4 V for 10 continuous minutes**. Any filtered reading back above 11.4 V restarts the 10 minutes.
 - It shuts down within seconds if the voltage collapses: **every reading below 11.0 V for 5 seconds**, over at least 5 readings in a row.
 
-Only fresh, plausible readings count. A reading from a panda that has stopped reporting, or one outside 6–18 V (a 0 V blip, say), is ignored. A gap of more than 2 seconds without valid readings restarts the filter and every timer. If no valid reading arrives for 2 minutes, or the monitor's check fails, the stock shutdown rules apply again, including Max Time Offroad.
+Only fresh, plausible readings count, and each panda report counts once. A reading from a panda that has stopped reporting, or one outside 6–18 V (a 0 V blip, say), is ignored. A gap of more than 2 seconds without a valid reading restarts the filter and every timer.
+
+The stock shutdown rules, including Max Time Offroad, stay in charge until readings have arrived without a gap for 30 seconds. If the readings then stop, the stock rules take over again 2 minutes after the last good one. Odd readings in between do not extend that. The stock rules also apply on any tick where the monitor's check fails.
 
 All other stock gates still apply. It never shuts down with ignition on, without a harness, during the first 5 minutes offroad, in the first hour after a boot that saw no drive, or with DisablePowerDown set. ForcePowerDown still works. With the monitor off, power management is exactly the stock behaviour.
 

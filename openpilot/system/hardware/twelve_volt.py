@@ -8,9 +8,11 @@ With the setting on, PowerMonitoring replaces the offroad time limit and the ins
 filtered one: the device shuts down after the filtered voltage stays below SHUTDOWN_FLOOR_V for SHUTDOWN_FLOOR_S,
 or within seconds once the raw voltage holds below HARD_FLOOR_V. With the setting off nothing here runs.
 
-Protection only counts fresh, plausible samples, and it is kept apart from the log and the alert so that a failure
-there cannot weaken it. The stock shutdown rules apply again on any tick whose protection update failed, and once
-no valid sample has arrived for STALE_FALLBACK_S.
+Protection only counts fresh, distinct, plausible peripheralState reports, and it is kept apart from the log and the
+alert so that a failure there cannot weaken it. The stock rules stay in charge until the reports have run without a
+gap for RELIABLE_S; after a gap they take over again once STALE_FALLBACK_S has passed, and isolated reports during
+that time do not extend it. Any tick whose protection update failed also uses the stock rules. Every file and param
+write (log rows, alerts) happens on a background thread, never on the shutdown decision path.
 
 Monitor and alert only: it reads a value pandad already publishes, transmits nothing on CAN and adds no messages.
 All voltages are as read by the device at the harness, which can sit a little below the battery terminal.
@@ -54,8 +56,9 @@ TOPUP_SUSTAIN_S = 2 * 60.
 LOW_PASS_K = 0.011        # as PowerMonitoring's CAR_VOLTAGE_LOW_PASS_K: about 45 s at hardwared's 2 Hz
 PLAUSIBLE_V = (6., 18.)  # a harness reading outside this is a bad sample (0 V from a lost reading, say), not the 12 V
 FRESH_S = 1.5            # a peripheralState older than this (or with pandaStates older than this) is not a sample
-GAP_RESET_S = 2.         # with no valid sample for longer than this, the filter and every hold start again
-STALE_FALLBACK_S = 120.  # with no valid sample for longer than this, the stock shutdown rules apply again
+GAP_RESET_S = 2.         # with no valid report for longer than this, the stream is broken: filter and holds restart
+RELIABLE_S = 30.         # the 12 V rules take over only after this long of reports without a gap
+STALE_FALLBACK_S = 120.  # after a reliable stream breaks, the stock rules take over again this long after its last report
 
 HEADER = ("time_utc", "kind", "v_min", "v_mean", "v_max", "v_filtered", "ignition", "detail")
 FILE_RE = re.compile(r"^12v-(\d{6})\.csv$")
@@ -67,15 +70,16 @@ def wall_time() -> float:
   return datetime.datetime.now(datetime.UTC).timestamp()
 
 
-def fresh_voltage(sm, voltage: float | None, now: float) -> float | None:
-  """hardwared's harness voltage (mV) if this tick has a fresh, valid peripheralState and pandaStates, else None.
+def fresh_voltage(sm, voltage: float | None, now: float) -> tuple[float, int] | None:
+  """(harness voltage in mV, the report's logMonoTime) if this tick has a fresh, valid peripheralState and
+  pandaStates, else None. The report time lets the monitor count each report once.
 
   SubMaster keeps the last message, so a panda that stopped talking would otherwise read as a steady voltage."""
-  if voltage is None or not sm.valid["peripheralState"]:
+  if voltage is None or not sm.valid["peripheralState"] or not sm.valid["pandaStates"]:
     return None
   if now - sm.recv_time["peripheralState"] > FRESH_S or now - sm.recv_time["pandaStates"] > FRESH_S:
     return None
-  return voltage
+  return voltage, sm.logMonoTime["peripheralState"]
 
 
 def plausible(voltage_mV: float | None) -> float | None:
@@ -166,9 +170,9 @@ class RotatingCsv:
     self.current_size += size
 
 
-class AsyncCsv:
-  """Writes rows on a background thread, so file I/O never holds up hardwared's loop. Bounded: rows are dropped,
-  not queued without limit, if the disk stalls."""
+class Writer:
+  """Runs log rows and alert writes on a background thread, so no file or param I/O happens in hardwared's loop or
+  on the shutdown decision path. Bounded: jobs are dropped, not queued without limit, if the disk stalls."""
   def __init__(self, log: RotatingCsv, maxsize: int = 1000):
     self.log = log
     self.queue: queue.Queue = queue.Queue(maxsize)
@@ -176,53 +180,77 @@ class AsyncCsv:
     self.dropped = 0
     self.last_error_log = -ERROR_LOG_INTERVAL_S
 
-  def write(self, row) -> None:
+  def _put(self, job) -> None:
     if self.thread is None:
-      self.thread = threading.Thread(target=self._run, name="twelve_volt_csv", daemon=True)
+      self.thread = threading.Thread(target=self._run, name="twelve_volt_writer", daemon=True)
       self.thread.start()
     try:
-      self.queue.put_nowait(row)
+      self.queue.put_nowait(job)
     except queue.Full:
       self.dropped += 1
 
+  def write(self, row) -> None:
+    self._put(row)
+
+  def call(self, fn) -> None:
+    self._put(fn)
+
   def drain(self, timeout: float) -> bool:
-    """Wait up to `timeout` s for every row written so far to reach the disk."""
+    """Wait until every job queued so far is done, with one deadline of `timeout` s overall. For tests and tools."""
     if self.thread is None:
       return True
+    deadline = time.perf_counter() + timeout
     done = threading.Event()
     try:
       self.queue.put(done, timeout=timeout)
     except queue.Full:
       return False
-    return done.wait(timeout)
+    return done.wait(max(0., deadline - time.perf_counter()))
+
+  def close(self, timeout: float = 5.) -> None:
+    """Finish the queued jobs and stop the thread, waiting at most `timeout` s. For tests and tools."""
+    if self.thread is not None:
+      try:
+        self.queue.put(None, timeout=timeout)
+      except queue.Full:
+        return
+      self.thread.join(timeout)
+      self.thread = None
 
   def _run(self) -> None:
     while True:
-      item = self.queue.get()
-      if isinstance(item, threading.Event):
-        item.set()
+      job = self.queue.get()
+      if job is None:
+        return
+      if isinstance(job, threading.Event):
+        job.set()
         continue
       try:
-        self.log.write(item)
+        job() if callable(job) else self.log.write(job)
       except Exception:
-        now = time.monotonic()
+        now = time.perf_counter()
         if now - self.last_error_log >= ERROR_LOG_INTERVAL_S:
           self.last_error_log = now
-          cloudlog.exception("12 V monitor: log write failed")
+          cloudlog.exception("12 V monitor: log or alert write failed")
 
 
 @dataclass
 class Protection:
-  """This tick's protection result: why the 12 V is too low to stay on (or None), and seconds since a valid sample."""
+  """This tick's protection result: whether the 12 V rules may replace the stock ones, and why the 12 V is too low
+  to stay on (or None)."""
+  bypass: bool
   reason: str | None
-  stale_s: float
 
 
 class TwelveVoltMonitor:
   def __init__(self, log_dir: str | None = None):
-    self.csv = AsyncCsv(RotatingCsv(log_dir or LOG_DIR))
+    self.csv = Writer(RotatingCsv(log_dir or LOG_DIR))
     # protection: pure arithmetic on validated samples
+    self.last_report: int | None = None
     self.last_valid: float | None = None
+    self.run_start = 0.
+    self.reliable = False
+    self.grace_from: float | None = None
     self.filtered_v: float | None = None
     self.floor_hold = Hold(SHUTDOWN_FLOOR_S)
     self.hard_hold = Hold(HARD_FLOOR_CONFIRM_S)
@@ -252,35 +280,45 @@ class TwelveVoltMonitor:
     self.low_hold.reset()
     self.topup_on.reset()
     self.topup_off.reset()
+    self.reason = None
 
   def _protect(self, voltage_v: float | None, ignition: bool, now: float) -> Protection | None:
     if ignition:
+      self._forget()
+      return None  # the stock rules never shut down with ignition on
+    if self.last_valid is not None and now - self.last_valid > GAP_RESET_S:
+      # the stream broke: the grace runs from its last report and is not renewed until the stream is reliable again
+      if self.reliable:
+        self.grace_from = self.last_valid
+      self.reliable = False
       self.last_valid = None
       self._restart()
-      self.reason = None
-      return None  # the stock rules never shut down with ignition on
-    gap = self.last_valid is None or now - self.last_valid > GAP_RESET_S
-    if voltage_v is None:
-      if gap:
-        self._restart()
-      self.reason = None
-      return Protection(None, float("inf") if self.last_valid is None else now - self.last_valid)
-    if gap:
-      self._restart()
-    self.last_valid = now
-    self.filtered_v = voltage_v if self.filtered_v is None else \
-      voltage_v * LOW_PASS_K + self.filtered_v * (1 - LOW_PASS_K)
+    if voltage_v is not None:
+      if self.last_valid is None:
+        self.run_start = now
+      self.last_valid = now
+      self.filtered_v = voltage_v if self.filtered_v is None else \
+        voltage_v * LOW_PASS_K + self.filtered_v * (1 - LOW_PASS_K)
+      self.hard_count = self.hard_count + 1 if voltage_v < HARD_FLOOR_V else 0
+      hard = self.hard_hold.update(voltage_v < HARD_FLOOR_V, now) and self.hard_count >= HARD_FLOOR_CONFIRM_N
+      floor = self.floor_hold.update(self.filtered_v < SHUTDOWN_FLOOR_V, now)
+      if hard:
+        self.reason = f"below {HARD_FLOOR_V:.1f} V"
+      elif floor:
+        self.reason = f"below {SHUTDOWN_FLOOR_V:.1f} V for {SHUTDOWN_FLOOR_S / 60:.0f} min"
+      else:
+        self.reason = None
+      if not self.reliable and now - self.run_start >= RELIABLE_S:
+        self.reliable = True
+        self.grace_from = None
+    bypass = self.reliable or (self.grace_from is not None and now - self.grace_from <= STALE_FALLBACK_S)
+    return Protection(bypass, self.reason if bypass else None)
 
-    self.hard_count = self.hard_count + 1 if voltage_v < HARD_FLOOR_V else 0
-    hard = self.hard_hold.update(voltage_v < HARD_FLOOR_V, now) and self.hard_count >= HARD_FLOOR_CONFIRM_N
-    floor = self.floor_hold.update(self.filtered_v < SHUTDOWN_FLOOR_V, now)
-    if hard:
-      self.reason = f"below {HARD_FLOOR_V:.1f} V"
-    elif floor:
-      self.reason = f"below {SHUTDOWN_FLOOR_V:.1f} V for {SHUTDOWN_FLOOR_S / 60:.0f} min"
-    else:
-      self.reason = None
-    return Protection(self.reason, 0.)
+  def _forget(self) -> None:
+    self.last_valid = None
+    self.reliable = False
+    self.grace_from = None
+    self._restart()
 
   # --- log and alert
 
@@ -295,7 +333,7 @@ class TwelveVoltMonitor:
 
   def _event(self, wall: float, kind: str, filtered_v: float | None, detail: str = "") -> None:
     self.csv.write((utc(wall), kind, "", "", "", volts(filtered_v), "", detail))
-    cloudlog.event("rivpilot_12v", kind=kind, filtered_v=filtered_v, detail=detail)
+    self.csv.call(lambda: cloudlog.event("rivpilot_12v", kind=kind, filtered_v=filtered_v, detail=detail))
 
   def _flush_bucket(self) -> None:
     if self.bucket_n:
@@ -314,7 +352,8 @@ class TwelveVoltMonitor:
     self.shutdown_recorded = False
 
   def _alert(self, wall: float, what: str) -> None:
-    set_offroad_alert(ALERT, True, extra_text=f"{time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(wall))}, {what}")
+    text = f"{time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(wall))}, {what}"
+    self.csv.call(lambda: set_offroad_alert(ALERT, True, extra_text=text))
 
   def _record(self, voltage_v: float | None, ignition: bool, now: float, wall: float) -> None:
     if ignition:
@@ -365,12 +404,15 @@ class TwelveVoltMonitor:
 
   # --- interface for PowerMonitoring
 
-  def update(self, voltage_mV: float | None, ignition: bool, now: float, wall: float) -> Protection | None:
-    """One hardwared tick with a fresh harness voltage in mV (None if there was none), monotonic and wall time in s.
+  def update(self, sample: tuple[float, int] | None, ignition: bool, now: float, wall: float) -> Protection | None:
+    """One hardwared tick: fresh_voltage()'s (mV, report time) or None, monotonic and wall time in s.
 
     Returns this tick's protection, or None with ignition on. An exception here means no protection this tick; a
     failure in the log or alert is caught on its own and leaves the protection result standing."""
-    voltage_v = plausible(voltage_mV)
+    voltage_v = None
+    if sample is not None and sample[1] != self.last_report:  # each report counts once, however many ticks see it
+      self.last_report = sample[1]
+      voltage_v = plausible(sample[0])
     protection = self._protect(voltage_v, ignition, now)
     try:
       self._record(voltage_v, ignition, now, wall)
@@ -382,15 +424,14 @@ class TwelveVoltMonitor:
 
   def stop(self, wall: float, reason: str = "setting turned off") -> None:
     self._end_session(wall, reason)
-    self.last_valid = None
-    self._restart()
+    self._forget()
 
   def record_shutdown(self, wall: float, reason: str) -> None:
-    """Called once when the device decides to shut down for low voltage: log it and leave an alert for next time."""
+    """Called once when the device decides to shut down for low voltage: queue the alert for next time and the log
+    rows. Nothing here waits: the writer thread has until the device powers off."""
     if self.shutdown_recorded:
       return
     self.shutdown_recorded = True
     self._alert(wall, f"{reason}: the device shut down to protect it")
     self._flush_bucket()
     self._event(wall, "low_voltage_shutdown", self.filtered_v, reason)
-    self.csv.drain(1.)  # best effort, bounded: the device is about to power off
