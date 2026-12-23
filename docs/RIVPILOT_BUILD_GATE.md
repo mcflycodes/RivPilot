@@ -588,6 +588,16 @@ braking needed are each taken over all of them.
   the gap at the moment counts beside it. A build that is further along than the recording is nearer by
   that, by the rule of every step and observation (what it had by then, and the worst of the steps around
   it).
+- It is the same where the driver took over before a rest of the window and the room is reckoned back from
+  that rest (the gap `stop_gap_m` names there; for a stop at a light or a sign also the radar's at the rest).
+  The rest stays what the room is reckoned from, and what is judged ends at the takeover: the gap it ends with
+  is the gap at the rest and what the recorded truck travelled from the moment of the takeover to the rest,
+  those stretches summed by themselves. With the takeover at 12.595 s and 2.896 m named where the truck
+  stands at 13.0 s, the truck travels 0.1050625 m between the two and the gap at the takeover is 3.0010625 m:
+  three metres kept. The step of 12.60 s that stands for the takeover has 2.9985 m, which is no gap of the
+  approach: by it both builds missed three metres, the miss was a known one, and a build with 2.7760625 m
+  once what it let go of is put back passed a release it is now withheld from. The braking is judged at the
+  steps, as it was.
 - None of this is for a stop the system finished: with no takeover before the rest, the room is reckoned back
   from the rest as below, and the radar's messages count at their own moments.
 - Where the system stopped the truck itself, the room is reckoned back from the rest and the radar's gap
@@ -1581,7 +1591,19 @@ distance named at 12.54 s has 3.9997375 s and fails as it did; 0.225 m let go le
 2.975 m put back in every timing, with a release at exactly 3.0 m put back and none at the last digit less;
 builds that ask for more or less from 11 s have the gap of a reference worked out in the test, on every
 side of the three metres; and the braking figures are those of before, the takeover after the window's last
-step apart. Agreement on a vehicle ahead is tested with the message that is not valid on either
+step apart. A takeover before a rest the manifest names the gap at is tested the same way, the radar 5 m
+further off, over seven places of the takeover in and around a step (on it, 1 ms, 5 ms, 9 ms and 9.9 ms
+after it, on the next and 5 ms after that) and windows that end at the rest, 5 ms after it and later, and
+with steps half a step off: the gap is the gap named and what the truck still travels to the rest, by a
+sum worked out in the test; with 3.0010625 m at the takeover the recording's build passes in all eight
+modes and a build with 2.7760625 m put back is `INVALID` for release in every one of those timings, where
+the step after the takeover had both builds at a known miss; with 2.9990625 m at the takeover it is a known
+miss as before; a nanometre over three metres is kept and a nanometre under is not, and a micrometre either
+side of three metres put back clears a release or withholds it; builds that ask for more or less from 11 s
+have the gap of a reference worked out in the test; a takeover and a rest that both lie after the window's
+last step leave that step a step before the takeover; a stop at a light or a sign with the gap named, or
+read from the radar at the rest, has the gap at the takeover as well; and the time to the vehicle and the
+braking needed are, to the last digit, what the code before gave in all 56 cases. Agreement on a vehicle ahead is tested with the message that is not valid on either
 side and on both: a vehicle shown for four valid messages and one that is not, against none, is 25 steps of
 1001 apart and not 20, which is over the one in fifty a replay may be apart from its recording, so that
 replay is `INVALID` in all eight modes; four valid messages alone are 20 steps and pass, as before. And a

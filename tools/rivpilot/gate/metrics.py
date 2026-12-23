@@ -668,13 +668,16 @@ class Scene:
     # truck travels from each step to the moment of the takeover, and that distance)
     self.to_takeover: np.ndarray | None = None
     self.beyond_takeover: float | None = None
+    # (and, where the room is reckoned back from a rest: the moment of it that is reckoned from)
+    self.anchor_ns: int | None = None
     if self.rest is not None and self.rest_ns is not None:
       # To where the truck stood at the moment the manifest names, when it also gives the gap there; else to
       # where it was at the moment it came to rest, which is the moment the radar's gap is read at. A moment
       # and not the step that follows it: what the truck still travels from the one to the other is travel
       # towards what it stopped behind, and is taken off the room like any other.
       named = named_rest is not None and scenario.get("stop_gap_m") is not None
-      total = self.travelled_at(max(ns_of(float(scenario["rest_t"])), first_ns) if named else self.rest_ns)
+      self.anchor_ns = int(max(ns_of(float(scenario["rest_t"])), first_ns) if named else self.rest_ns)
+      total = self.travelled_at(self.anchor_ns)
     elif self.takeover is not None and scenario.get("distance_at_takeover_m") is not None:
       # The distance is named for the moment of the takeover, and it is reckoned from that moment: not from the
       # step that stands for it, which lies after the moment where the takeover is between two steps and
@@ -809,6 +812,22 @@ class Scene:
       # (and back to the moment from the mark after it, and from every mark after that)
       out[at + 1:] = -np.cumsum(np.concatenate(([said[at] * (int(marks[at + 1]) - moment) / 1e9], stretch[at + 1:])))
     return out[self._steps]
+
+  def from_to(self, since: int, upto: int) -> float:
+    """What the recorded truck travels from one moment of the window to a later one (ns), by the car's own vouched
+    samples: each stretch at the speed the car said last. Nothing where the second is not after the first.
+
+    The stretches between the two moments, summed by themselves (and exactly rounded), not the difference of two
+    sums since the window began (covered): see travel_to."""
+    marks, _, said = self._along
+    since, upto = (min(max(int(m), int(marks[0])), self._window_end) for m in (since, upto))
+    if upto <= since:
+      return 0.0
+    first, last = (int(np.searchsorted(marks, m, side="right")) - 1 for m in (since, upto))
+    if first == last:
+      return float(said[first]) * (upto - since) / 1e9
+    whole = said[first + 1:last] * (np.diff(marks[first + 1:last + 1]) / 1e9)  # (from each mark between them to the next)
+    return math.fsum([float(said[first]) * (int(marks[first + 1]) - since) / 1e9, *whole.tolist(), float(said[last]) * (upto - int(marks[last])) / 1e9])
 
   def speed_at(self, moments) -> np.ndarray:
     """How fast the recorded truck was at each of these moments (ns): what the car said last at that moment, by its
@@ -1889,6 +1908,22 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
         # to the step after.
         at_moment = (np.array([end]), np.array([named]), np.array([take < int(ns(grid)[end])]))
         step_is_no_gap = take < int(ns(grid)[end])
+    elif (scene.gap is not None and scene.anchor_ns is not None and scene.takeover_ns is not None and scene.rest_ns is not None
+          and int(scene.takeover_ns) < int(scene.rest_ns) and len(grid)):
+      # The same where the driver took over before a rest of the window and the room is reckoned back from that
+      # rest: the gap there (stop_gap_m, or the radar's at the rest where the stop is not one behind a vehicle),
+      # and what the recorded truck travelled up to it. The rest is where the room is reckoned from, as it was,
+      # and what is judged ends at the takeover. The gap it ends with is the gap at that moment: the gap at the
+      # rest and what the truck travelled from the moment of the takeover to the rest, those stretches summed by
+      # themselves (Scene.from_to). It is not the room at the step that stands for the takeover, which lies up
+      # to a step after the moment: the truck is nearer there by what it travelled under the driver's foot,
+      # more or less with where in the step he pressed, and a gap of three metres at the takeover reads as one
+      # short of them. The braking is judged by the room at the steps, as it was.
+      take = int(scene.takeover_ns)
+      at_moment = (np.array([end]), np.array([scene.from_to(take, scene.anchor_ns) + max(scene.gap, 0.0)]), np.array([take < int(ns(grid)[end])]))
+      # (the step at or after the moment is not that gap; the window's last step before a later takeover is one of
+      # its own, as every step before the takeover is)
+      step_is_no_gap = take <= int(ns(grid)[end])
     if behind_vehicle:
       # Room reckoned back from where the truck came to rest is the room there was if the vehicle stood where
       # it was found at the end. What the radar showed of it on the way is a measurement all the same, and a

@@ -16641,20 +16641,11 @@ class TestWhatTheRadarShowedUpToATakeoverIsOneBodyOfEvidence(unittest.TestCase):
         self.assertAlmostEqual(metric(result, "lead_gap_min_m")["candidate"], stopped, delta=1e-4)
 
 
-class TestTheRoomAManifestNamesAtATakeoverIsReckonedAtTheTakeover(unittest.TestCase):
-  """Where the manifest names how far the truck still was from a point when the driver took over
-  (distance_at_takeover_m), and the gap beyond that point (stop_gap_m), the room at the moment of the takeover
-  is those two and nothing else: not that sum put on what the truck had travelled and taken off again, and not
-  the room at a step before or after the moment. So it is the same wherever in a step the driver took over and
-  wherever the window ends. The radar is 5 m further off here than the manifest has the vehicle, so that what
-  the manifest names decides the gap."""
+class StopsTheDriverTookOver:
+  """(the fixture of the classes below: a stop behind a vehicle that the driver took over, and what is read of it)"""
   A = "a" * 40
   COMMITS = {"baseline": A, "candidate": "b" * 40}
   LATER = ((5.5, 6.0, 0.30), (7.75, 8.25, -0.30))  # (0.225 m gained while the build brakes, which the four seconds let go of)
-  # (where the takeover lies and where the window begins and ends)
-  TIMINGS = {"on a step": {}, "between two steps": {"take": 12.595}, "just after a step": {"take": 12.5501},
-             "after the window's last step": {"take": 12.549, "end": 12.5495}, "the same, the window to the next step": {"take": 12.549, "end": 12.55},
-             "the same, the window on": {"take": 12.549, "end": 12.65}, "at the window's end": {"end": 12.6}, "the steps half a step off": {"start": 0.005}}
 
   def taken_over(self, distance, gap=None, take=12.6, end=None, start=0.0, far=5.0):
     """A stop from 10 m/s at 1.25 m/s2 from 5.0 s on (the car's samples at 100 Hz: 10 m/s to 5.0 s, then 0.0125 m/s
@@ -16671,7 +16662,8 @@ class TestTheRoomAManifestNamesAtATakeoverIsReckonedAtTheTakeover(unittest.TestC
       for key in [k for k in arrays if k.startswith(f"{prefix}/radarState/")]:
         arrays[key] = arrays[key][keep]
       arrays[f"{prefix}/radarState/lead0.dRel"] = arrays[f"{prefix}/radarState/lead0.dRel"] + far
-    if not np.isclose(t, take).any():
+    # (to the nanosecond: a takeover 0.1 ms after a step is not at that step)
+    if not np.isclose(t, take, rtol=0.0, atol=1e-9).any():
       i = int(np.searchsorted(arrays["log/carState/t"], take))
       for key in [k for k in arrays if k.startswith("log/carState/")]:
         arrays[key] = np.insert(arrays[key], i, arrays[key][i - 1])
@@ -16708,6 +16700,19 @@ class TestTheRoomAManifestNamesAtATakeoverIsReckonedAtTheTakeover(unittest.TestC
         break
       total += float(v[i]) * max(b - a, 0.0)
     return total
+
+
+class TestTheRoomAManifestNamesAtATakeoverIsReckonedAtTheTakeover(StopsTheDriverTookOver, unittest.TestCase):
+  """Where the manifest names how far the truck still was from a point when the driver took over
+  (distance_at_takeover_m), and the gap beyond that point (stop_gap_m), the room at the moment of the takeover
+  is those two and nothing else: not that sum put on what the truck had travelled and taken off again, and not
+  the room at a step before or after the moment. So it is the same wherever in a step the driver took over and
+  wherever the window ends. The radar is 5 m further off here than the manifest has the vehicle, so that what
+  the manifest names decides the gap."""
+  # (where the takeover lies and where the window begins and ends)
+  TIMINGS = {"on a step": {}, "between two steps": {"take": 12.595}, "just after a step": {"take": 12.5501},
+             "after the window's last step": {"take": 12.549, "end": 12.5495}, "the same, the window to the next step": {"take": 12.549, "end": 12.55},
+             "the same, the window on": {"take": 12.549, "end": 12.65}, "at the window's end": {"end": 12.6}, "the steps half a step off": {"start": 0.005}}
 
   def reference(self, sc, cand):
     """(the gap by the figure, the gap with what was let go put back) by what the manifest names, worked out here:
@@ -16850,7 +16855,7 @@ class TestTheRoomAManifestNamesAtATakeoverIsReckonedAtTheTakeover(unittest.TestC
     included: there the recorded truck is nearer the point by what it travelled since the takeover, as it was.
     The figures are those of the code before this change, the one case apart where the distance was reckoned
     from the wrong moment (the takeover after the window's last step)."""
-    was = {"on a step": (4.29475, 1.2811387900), "between two steps": (4.29449375, 1.2820741110), "just after a step": (4.292625, 1.2889366273),
+    was = {"on a step": (4.29475, 1.2811387900), "between two steps": (4.29449375, 1.2820741110), "just after a step": (4.292068125, 1.2909958419),
            "the same, the window to the next step": (4.292005, 1.2912296811), "the same, the window on": (4.292005, 1.2912296811),
            "at the window's end": (4.29475, 1.2811387900), "the steps half a step off": (4.28975, 1.2866333095)}
     for timing, (ttc, decel) in was.items():
@@ -16882,3 +16887,277 @@ class TestTheRoomAManifestNamesAtATakeoverIsReckonedAtTheTakeover(unittest.TestC
           expected = self.travelled(base, t, moment) if t <= moment else -self.travelled(base, moment, t)
           self.assertAlmostEqual(float(to_it[i]), expected, places=9)
           self.assertAlmostEqual(float(to_it[i]), scene.travelled_at(metrics.ns_of(moment)) - float(scene.travelled[i]), places=9)
+
+
+# (the time to the vehicle and the braking needed, by the code before the gap was taken at the takeover: see the test)
+BRAKING_AT_A_TAKEOVER_BEFORE_A_REST = {
+  (12.59, "to 13.1 s", "recorded"): (4.294343749999998, 1.2826222499331983), (12.59, "to 13.1 s", "later"): (4.294343749999998, 1.3357327050442478),
+  (12.591, "to 13.1 s", "recorded"): (4.294394999999997, 1.2824349164279982), (12.591, "to 13.1 s", "later"): (4.294394999999997, 1.3355295374616112),
+  (12.595, "to 13.1 s", "recorded"): (4.294599999999997, 1.2816861293078963), (12.595, "to 13.1 s", "later"): (4.294599999999997, 1.3347174847990582),
+  (12.599, "to 13.1 s", "recorded"): (4.294804999999997, 1.2809382160800509), (12.599, "to 13.1 s", "later"): (4.294804999999997, 1.3339064190541192),
+  (12.5999, "to 13.1 s", "recorded"): (4.2948511249999966, 1.280770055880716), (12.5999, "to 13.1 s", "later"): (4.2948511249999966, 1.3337240650872237),
+  (12.6, "to 13.1 s", "recorded"): (4.294856249999998, 1.280751374139497), (12.6, "to 13.1 s", "later"): (4.294856249999998, 1.3337038066129498),
+  (12.605, "to 13.1 s", "recorded"): (4.295106249999998, 1.2798407309312634), (12.605, "to 13.1 s", "later"): (4.295106249999998, 1.3327163350300804),
+  (12.59, "to the rest", "recorded"): (4.294343749999998, 1.2826222499331983), (12.59, "to the rest", "later"): (4.294343749999998, 1.3357327050442478),
+  (12.591, "to the rest", "recorded"): (4.294394999999997, 1.2824349164279982), (12.591, "to the rest", "later"): (4.294394999999997, 1.3355295374616112),
+  (12.595, "to the rest", "recorded"): (4.294599999999997, 1.2816861293078963), (12.595, "to the rest", "later"): (4.294599999999997, 1.3347174847990582),
+  (12.599, "to the rest", "recorded"): (4.294804999999997, 1.2809382160800509), (12.599, "to the rest", "later"): (4.294804999999997, 1.3339064190541192),
+  (12.5999, "to the rest", "recorded"): (4.2948511249999966, 1.280770055880716), (12.5999, "to the rest", "later"): (4.2948511249999966, 1.3337240650872237),
+  (12.6, "to the rest", "recorded"): (4.294856249999998, 1.280751374139497), (12.6, "to the rest", "later"): (4.294856249999998, 1.3337038066129498),
+  (12.605, "to the rest", "recorded"): (4.295106249999998, 1.2798407309312634), (12.605, "to the rest", "later"): (4.295106249999998, 1.3327163350300804),
+  (12.59, "to 13.005 s", "recorded"): (4.294343749999998, 1.2826222499331983), (12.59, "to 13.005 s", "later"): (4.294343749999998, 1.3357327050442478),
+  (12.591, "to 13.005 s", "recorded"): (4.294394999999997, 1.2824349164279982), (12.591, "to 13.005 s", "later"): (4.294394999999997, 1.3355295374616112),
+  (12.595, "to 13.005 s", "recorded"): (4.294599999999997, 1.2816861293078963), (12.595, "to 13.005 s", "later"): (4.294599999999997, 1.3347174847990582),
+  (12.599, "to 13.005 s", "recorded"): (4.294804999999997, 1.2809382160800509), (12.599, "to 13.005 s", "later"): (4.294804999999997, 1.3339064190541192),
+  (12.5999, "to 13.005 s", "recorded"): (4.2948511249999966, 1.280770055880716), (12.5999, "to 13.005 s", "later"): (4.2948511249999966, 1.3337240650872237),
+  (12.6, "to 13.005 s", "recorded"): (4.294856249999998, 1.280751374139497), (12.6, "to 13.005 s", "later"): (4.294856249999998, 1.3337038066129498),
+  (12.605, "to 13.005 s", "recorded"): (4.295106249999998, 1.2798407309312634), (12.605, "to 13.005 s", "later"): (4.295106249999998, 1.3327163350300804),
+  (12.59, "half a step on", "recorded"): (4.2893437500000005, 1.2881295285803704), (12.59, "half a step on", "later"): (4.2893437500000005, 1.341706576225701),
+  (12.591, "half a step on", "recorded"): (4.289395000000001, 1.2879405830077673), (12.591, "half a step on", "later"): (4.289395000000001, 1.3415015874435416),
+  (12.595, "half a step on", "recorded"): (4.289600000000001, 1.287185354691072), (12.595, "half a step on", "later"): (4.289600000000001, 1.340682258304778),
+  (12.599, "half a step on", "recorded"): (4.289805, 1.2864310115635817), (12.599, "half a step on", "later"): (4.289805, 1.3398639293742796),
+  (12.5999, "half a step on", "recorded"): (4.289851125, 1.2862614061909872), (12.5999, "half a step on", "later"): (4.289851125, 1.3396799430189428),
+  (12.6, "half a step on", "recorded"): (4.2898562500000015, 1.286242563910174), (12.6, "half a step on", "later"): (4.2898562500000015, 1.3396595032095973),
+  (12.605, "half a step on", "recorded"): (4.290106250000001, 1.2853240980416625), (12.605, "half a step on", "later"): (4.290106250000001, 1.3386631960583768),
+}
+
+
+class TestTheGapATakeoverBeforeARestEndsWithIsTheGapAtTheTakeover(StopsTheDriverTookOver, unittest.TestCase):
+  """The driver takes over before the truck comes to rest, the rest is in the window, and the manifest names the gap
+  the truck stood at (stop_gap_m at rest_t). The room is reckoned back from that rest, as it was, and what is
+  judged ends at the takeover: the gap it ends with is the gap at the rest and what the truck travelled from
+  the moment of the takeover to the rest. It is not the room at the step that stands for the takeover, which
+  lies up to a step after the moment, where the truck is nearer by what it travelled under the driver's foot.
+  The radar is 5 m further off than the manifest has the vehicle, so that what the manifest names decides."""
+  TAKES = (12.59, 12.591, 12.595, 12.599, 12.5999, 12.6, 12.605)
+  WINDOWS = {"to 13.1 s": {"end": 13.1}, "to the rest": {"end": 13.0}, "to 13.005 s": {"end": 13.005}, "half a step on": {"end": 13.1, "start": 0.005}}
+
+  def stopped_later(self, gap, take=12.595, end=13.1, start=0.0, far=5.0, distance=None, rest_t=13.0):
+    """The stop of taken_over with the window on to `end`, past where the truck stands (at 13.0 s; it is slower than
+    0.3 m/s from 12.77 s), the gap named there."""
+    sc, arrays = self.taken_over(distance, gap, take=take, end=end, start=start, far=far)
+    if distance is None:
+      del sc["distance_at_takeover_m"]
+    return (dict(sc, rest_t=rest_t) if rest_t is not None else sc), arrays
+
+  @staticmethod
+  def to_the_rest(take, rest=13.0):
+    """What the truck of the fixture travels from a moment to `rest`, worked out here from what the fixture is: 10 m/s
+    to 5.0 s, then every 10 ms a sample 0.0125 m/s slower, each speed held to the next sample."""
+    def speed(sample):
+      return 10.0 - 0.0125 * max(sample - 500, 0)
+    first = math.floor(take * 100 + 1e-6)  # (the sample in force at the moment)
+    return math.fsum([speed(first) * ((first + 1) / 100 - take)] + [speed(k) * 0.01 for k in range(first + 1, round(rest * 100))])
+
+  def later(self):
+    return {(d, s, r): ("FAIL" if not d else "INVALID" if r else "PASS") for d in (False, True) for s in (False, True) for r in (False, True)}
+
+  def test_three_metres_at_the_takeover_are_not_a_miss_by_the_step_after_it(self):
+    """The driver takes over at 12.595 s, the truck stands at 13.0 s with 2.896 m to the vehicle. From 12.595 s to
+    13.0 s it travels 0.1050625 m: 3.0010625 m at the takeover, three metres kept. At the step of 12.60 s it
+    has 2.9985 m left, which is no gap of the approach: by that, both builds missed three metres, the miss was
+    a known one, and a build with 2.7760625 m once what it let go of is put back was released. With the
+    distance at the takeover named as well (the same 0.1050625 m) it is the same."""
+    self.assertAlmostEqual(self.to_the_rest(12.595), 0.1050625, places=12)
+    self.assertAlmostEqual(self.to_the_rest(12.6), 0.1025, places=12)
+    for distance in (None, 0.1050625):
+      with self.subTest(distance=distance):
+        sc, base = self.stopped_later(2.896, distance=distance)
+        scene = metrics.Scene(Signals(base), sc)
+        self.assertEqual(scene.problems, [])
+        self.assertEqual((scene.takeover_ns, float(scene.grid[scene.takeover]), scene.anchor_ns), (metrics.ns_of(12.595), 12.6, metrics.ns_of(13.0)))
+        self.assertAlmostEqual(self.travelled(base, 12.595, 13.0), 0.1050625, places=9)
+        by_figure, with_it, results = self.figures(sc, base, copy(base))
+        self.assertAlmostEqual(by_figure, 3.0010625, places=9)
+        self.assertAlmostEqual(with_it, 3.0010625, places=9)
+        self.assertEqual({r["verdict"] for r in results.values()}, {"PASS"})
+        self.assertEqual(results[(True, True, True)]["out_of_bounds"], [])
+        by_figure, with_it, results = self.figures(sc, base, self.asked(base, *self.LATER))
+        self.assertAlmostEqual(by_figure, 3.0010625, places=9)
+        self.assertAlmostEqual(with_it, 2.7760625, places=9)
+        self.assertEqual({mode: r["verdict"] for mode, r in results.items()}, self.later())
+        for mode, result in results.items():
+          self.assertEqual(result["out_of_bounds"], [], mode)
+          self.assertEqual(bool(result.get("inconclusive")), mode[2], mode)
+
+  def test_the_gap_is_the_same_wherever_in_a_step_the_driver_took_over(self):
+    """With the gap named so that 3.0010625 m are left at the takeover, they are left wherever in a step the takeover
+    lies and wherever the window begins and ends: kept by the recording's build, and no release for a build with
+    2.7760625 m once what it let go of is put back. With 2.9990625 m at the takeover both builds miss three
+    metres: a known miss, as it was (a strict comparison fails it)."""
+    for window, where in self.WINDOWS.items():
+      for take in self.TAKES:
+        with self.subTest(window=window, take=take):
+          sc, base = self.stopped_later(3.0010625 - self.to_the_rest(take), take=take, **where)
+          scene = metrics.Scene(Signals(base), sc)
+          self.assertEqual((scene.problems, scene.takeover_ns), ([], metrics.ns_of(take)))
+          by_figure, with_it, results = self.figures(sc, base, copy(base))
+          self.assertAlmostEqual(by_figure, 3.0010625, places=12)
+          self.assertEqual({r["verdict"] for r in results.values()}, {"PASS"})
+          by_figure, with_it, results = self.figures(sc, base, self.asked(base, *self.LATER))
+          self.assertAlmostEqual(by_figure, 3.0010625, places=9)
+          self.assertAlmostEqual(with_it, 2.7760625, places=9)
+          self.assertEqual({mode: r["verdict"] for mode, r in results.items()}, self.later())
+          sc, base = self.stopped_later(2.9990625 - self.to_the_rest(take), take=take, **where)
+          by_figure, with_it, results = self.figures(sc, base, self.asked(base, *self.LATER))
+          self.assertAlmostEqual(by_figure, 2.9990625, places=9)
+          self.assertEqual({mode: r["verdict"] for mode, r in results.items()},
+                           {(d, s, r): ("PASS" if d and not s else "FAIL") for d in (False, True) for s in (False, True) for r in (False, True)})
+          self.assertEqual(results[(True, True, True)]["out_of_bounds"], ["lead_clearance_min_m"])
+
+  def test_the_gap_named_at_the_rest_is_further_off_by_what_the_truck_still_travels(self):
+    """One gap named at the rest, and the takeover at one moment after another: the gap at each is that gap and what
+    the truck travels from there to the rest, less with every later takeover, by a sum worked out here."""
+    gaps = []
+    for take in self.TAKES:
+      with self.subTest(take=take):
+        sc, base = self.stopped_later(2.896, take=take)
+        by_figure, _, _ = self.figures(sc, base, copy(base))
+        self.assertAlmostEqual(by_figure, 2.896 + self.to_the_rest(take), places=12)
+        self.assertAlmostEqual(by_figure, 2.896 + self.travelled(base, take, 13.0), places=9)
+        gaps.append(by_figure)
+    self.assertEqual(gaps, sorted(gaps, reverse=True))
+    self.assertEqual(len(set(gaps)), len(gaps))
+
+  def test_three_metres_are_kept_and_a_nanometre_less_is_not(self):
+    """Either side of three metres at the takeover, and either side of three metres once what was let go is put
+    back, in every place of the takeover in its step."""
+    for take in self.TAKES:
+      with self.subTest(take=take):
+        for by, kept in ((1e-9, True), (-1e-9, False)):
+          sc, base = self.stopped_later(3.0 + by - self.to_the_rest(take), take=take)
+          by_figure, _, results = self.figures(sc, base, copy(base))
+          self.assertAlmostEqual(by_figure, 3.0 + by, places=12)
+          self.assertEqual(by_figure >= 3.0, kept)
+          self.assertEqual("lead_clearance_min_m" in results[(True, True, True)]["out_of_bounds"], not kept)
+          self.assertEqual({mode: r["verdict"] for mode, r in results.items()},
+                           {(d, strict, r): "PASS" if kept or not strict else "FAIL" for d in (False, True) for strict in (False, True) for r in (False, True)})
+        for by, cleared in ((1e-6, True), (-1e-6, False)):
+          sc, base = self.stopped_later(3.225 + by - self.to_the_rest(take), take=take)
+          by_figure, with_it, results = self.figures(sc, base, self.asked(base, *self.LATER))
+          self.assertAlmostEqual(by_figure, 3.225 + by, places=9)
+          self.assertEqual(with_it >= 3.0, cleared)
+          self.assertEqual(results[(True, True, True)]["verdict"], "PASS" if cleared else "INVALID")
+          self.assertEqual(results[(True, False, True)]["verdict"], "PASS" if cleared else "INVALID")
+          self.assertEqual(results[(True, True, False)]["verdict"], "PASS")
+
+  def reference(self, sc, cand):
+    """(the gap by the figure, the gap with what was let go put back), worked out here: at the moment of the takeover
+    the gap named at the rest and what the truck travels to the rest, less what the build had travelled beyond the
+    recording by then; and at each step before that moment the same with what the recorded truck still travels
+    to the moment. How far the build is beyond the recording at each step is the gate's own projection of it,
+    and what is counted, and for when, is not."""
+    sig = Signals(cand)
+    scene = metrics.Scene(sig, sc)
+    grid_ns = metrics.ns(scene.grid)
+    take = int(scene.takeover_ns or 0)
+    named = sc["stop_gap_m"] + self.to_the_rest(take / 1e9)
+    request, _ = metrics.delivered(sig, scene.grid, "out")
+    _, travel, _, gone = metrics.projected(scene, request)
+    out = []
+    for values in (travel, np.array([float(a) + float(b) for a, b in zip(travel, gone, strict=True)])):
+      def worst(i, steps_back, values=values):
+        return max(float(values[j]) for j in range(max(i - steps_back, 0), i + 1))
+      last = min(int(np.searchsorted(grid_ns, take, side="left")), len(grid_ns) - 1)
+      gaps = [named - worst(last, 2 if take < grid_ns[last] else 1)]
+      for i in [int(i) for i in np.flatnonzero(grid_ns < take)][-100:]:
+        gaps.append(named + self.travelled(cand, float(scene.grid[i]), take / 1e9) - worst(i, 1))
+      out.append(min(gaps))
+    return out
+
+  def test_a_build_that_is_further_along_is_nearer_by_that(self):
+    """Builds that ask for more or less on the way to the takeover: the gap is the gap at the takeover less what the
+    build had travelled beyond the recording by then (and no step before the moment has less), by a reference
+    worked out here; and a gap under three metres by the figure fails in every mode."""
+    builds = {"0.3 more from 11 s": ((11.0, 12.7, 0.30),), "gained, let go, and 0.3 more": (*self.LATER, (11.0, 12.7, 0.30)),
+              "0.36 less from 11 s": ((11.0, 12.7, -0.36),), "0.36 more from 11 s": ((11.0, 12.7, 0.36),)}
+    sides = {"missed": 0, "not cleared": 0, "kept": 0}
+    for take in self.TAKES:
+      for build, spans in builds.items():
+        for at_takeover in (3.2, 3.45):
+          with self.subTest(take=take, build=build, at_takeover=at_takeover):
+            sc, base = self.stopped_later(at_takeover - self.to_the_rest(take), take=take)
+            cand = self.asked(base, *spans)
+            by_figure, with_it, results = self.figures(sc, base, cand)
+            expected, put_back = self.reference(sc, cand)
+            self.assertAlmostEqual(by_figure, expected, places=9)
+            self.assertAlmostEqual(with_it, put_back, places=9)
+            result = results[(True, True, True)]
+            self.assertEqual("lead_clearance_min_m" in result["out_of_bounds"], expected < 3.0)
+            if expected < 3.0:
+              self.assertEqual({r["verdict"] for r in results.values()}, {"FAIL"})
+            else:
+              self.assertEqual(result["verdict"], "INVALID" if put_back < 3.0 else "PASS")
+            sides["missed" if expected < 3.0 else "not cleared" if put_back < 3.0 else "kept"] += 1
+    self.assertGreater(min(sides.values()), 4, sides)
+
+  def test_the_braking_is_judged_as_it_was(self):
+    """What the braking is judged by is the room at each step, the step that stands for the takeover included, as it
+    was: the figures are those of the code before this change, to the last digit it gave."""
+    for (take, window, build), (ttc, decel) in BRAKING_AT_A_TAKEOVER_BEFORE_A_REST.items():
+      with self.subTest(take=take, window=window, build=build):
+        sc, base = self.stopped_later(3.0010625 - self.to_the_rest(take), take=take, **self.WINDOWS[window])
+        cand = self.asked(base, *self.LATER) if build == "later" else copy(base)
+        result = evaluate(sc, base, cand, declared=EVERYTHING, strict=True, release=True, commits=self.COMMITS)
+        self.assertEqual((metric(result, "onset_ttc_s")["candidate"], metric(result, "required_decel_peak")["candidate"]), (ttc, decel))
+    self.assertEqual(len(BRAKING_AT_A_TAKEOVER_BEFORE_A_REST), 2 * len(self.TAKES) * len(self.WINDOWS))
+
+  def test_a_stop_at_a_light_or_a_sign_with_the_gap_named_is_the_same(self):
+    """The gap a manifest names for a stop at a light or a sign is a gap at the rest too, and the gap at the takeover
+    is further off by what the truck still travelled."""
+    for kind in ("red_light", "stop_sign"):
+      for take in (12.595, 12.6):
+        with self.subTest(kind=kind, take=take):
+          sc, base = self.stopped_later(3.0010625 - self.to_the_rest(take), take=take)
+          sc = dict(sc, kind=kind, id=f"{kind}-1")
+          by_figure, with_it, _ = self.figures(sc, base, self.asked(base, *self.LATER))
+          self.assertAlmostEqual(by_figure, 3.0010625, places=9)
+          self.assertAlmostEqual(with_it, 2.7760625, places=9)
+          # (and with no gap named, where the gap is the radar's at the moment the truck came to rest: that range,
+          # and what the truck travelled from the takeover to that moment)
+          del sc["stop_gap_m"], sc["rest_t"]
+          scene = metrics.Scene(Signals(base), sc)
+          self.assertEqual((scene.problems, scene.rest_ns), ([], metrics.ns_of(12.77)))
+          sent = base["log/radarState/t"]
+          in_force = float(base["log/radarState/lead0.dRel"][int(np.searchsorted(sent, 12.77 + 1e-9)) - 1])
+          by_figure, _, _ = self.figures(sc, base, copy(base))
+          self.assertAlmostEqual(by_figure, in_force + self.to_the_rest(take, rest=12.77), places=9)
+
+  def test_the_windows_last_step_before_the_takeover_is_a_step_before_it(self):
+    """The driver takes over at 12.765 s and the truck is at rest at 12.768 s, both after the window's last step
+    (12.76 s; the window ends at 12.769 s), the gap named at the rest. The truck is at 0.3 m/s: 0.9 mm from the
+    takeover to the rest, and 2.4 mm from the last step, which is a step before the takeover like any other.
+    The gap what is judged ends with is the gap at the takeover, and not the larger one of that step."""
+    sc, base = self.stopped_later(3.0, take=12.765, end=12.769, rest_t=None)
+    i = int(np.searchsorted(base["log/carState/t"], 12.768))
+    for key in [k for k in base if k.startswith("log/carState/")]:
+      base[key] = np.insert(base[key], i, base[key][i - 1])
+    base["log/carState/t"][i], base["log/carState/vEgo"][i] = 12.768, 0.29
+    scene = metrics.Scene(Signals(base), sc)
+    self.assertEqual(scene.problems, [])
+    self.assertEqual((scene.takeover_ns, scene.rest_ns, float(scene.grid[-1])), (metrics.ns_of(12.765), metrics.ns_of(12.768), 12.76))
+    by_figure, _, results = self.figures(sc, base, copy(base))
+    self.assertAlmostEqual(by_figure, 3.0 + 0.3 * 0.003, places=12)
+    self.assertEqual({r["verdict"] for r in results.values()}, {"PASS"})
+    sc = dict(sc, stop_gap_m=2.9985)  # (2.9994 m at the takeover; 3.0009 m at the last step)
+    by_figure, _, results = self.figures(sc, base, copy(base))
+    self.assertAlmostEqual(by_figure, 2.9985 + 0.3 * 0.003, places=12)
+    self.assertEqual(results[(True, True, True)]["out_of_bounds"], ["lead_clearance_min_m"])
+
+  def test_what_the_truck_travels_between_two_moments_is_summed_by_itself(self):
+    """Scene.from_to: the stretches between two moments, each at the speed the car said last; nothing where the
+    second moment is not after the first; and the parts of a way add up to the way."""
+    sc, base = self.stopped_later(2.896)
+    scene = metrics.Scene(Signals(base), sc)
+    at = metrics.ns_of
+    for since, upto in ((12.595, 13.0), (12.6, 13.0), (12.591, 12.599), (12.5999, 12.6), (0.0, 13.0), (5.0, 12.549), (12.99, 13.1), (13.0, 13.1)):
+      with self.subTest(since=since, upto=upto):
+        self.assertAlmostEqual(scene.from_to(at(since), at(upto)), self.travelled(base, since, upto), places=9)
+        self.assertAlmostEqual(scene.from_to(at(since), at(upto)), scene.covered(at(since), at(upto)), places=9)
+        self.assertEqual(scene.from_to(at(upto), at(since)), 0.0)
+        self.assertEqual(scene.from_to(at(since), at(since)), 0.0)
+        half = (at(since) + at(upto)) // 2
+        self.assertAlmostEqual(scene.from_to(at(since), half) + scene.from_to(half, at(upto)), scene.from_to(at(since), at(upto)), places=12)
+    self.assertAlmostEqual(scene.from_to(at(12.595), at(13.0)), 0.1050625, places=15)
+    self.assertAlmostEqual(scene.from_to(at(12.591), at(12.599)), 0.5125 * 0.008, places=15)
+    self.assertEqual(scene.from_to(at(13.0), at(13.1)), 0.0)
