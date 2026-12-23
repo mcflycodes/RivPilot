@@ -17721,3 +17721,367 @@ class TestATakeoverIsWhereAFixtureIsAskedToPutIt(unittest.TestCase):
         with self.subTest(cls=cls.__name__, timing=timing):
           sc, arrays = case.taken_over(0.1, 2.9, **where)
           self.assertEqual(metrics.Scene(Signals(arrays), sc).takeover_ns, metrics.ns_of(where.get("take", 12.6)))
+
+
+# (the time to the vehicle and the braking needed in the fixtures of the class below, by the code before the gap where
+# a hold ends was separated from the radar's messages: frozen at 71682e99, to the last digit)
+BRAKING_WHERE_A_HOLD_ENDS = {
+  "radar at the rest; the window ends 3 ms after the rest, after its last step; recorded": (4.314315000000013, 1.2455425147254224),
+  "nearer before the rest; the window ends 3 ms after the rest, after its last step; recorded": (4.314715000000012, 1.245418416998463),
+  "gap named; the window ends 3 ms after the rest, after its last step; recorded": (4.364115000000012, 1.2302801470922906),
+  "radar at the rest; the window ends 3 ms after the rest, after its last step; later": (4.314315000000013, 1.2940583576685751),
+  "nearer before the rest; the window ends 3 ms after the rest, after its last step; later": (4.314715000000012, 1.2937566252376387),
+  "gap named; the window ends 3 ms after the rest, after its last step; later": (4.364115000000012, 1.2575441404903116),
+  "radar at the rest; the window ends 3 ms after the rest, after its last step; kept": (4.314315000000013, 1.354031507211447),
+  "nearer before the rest; the window ends 3 ms after the rest, after its last step; kept": (4.314715000000012, 1.3532994810655241),
+  "gap named; the window ends 3 ms after the rest, after its last step; kept": (4.364115000000012, 1.2685984024710864),
+  "radar at the rest; the window ends 3 ms after the rest, after its last step; more": (4.314315000000013, 1.2455425147254224),
+  "nearer before the rest; the window ends 3 ms after the rest, after its last step; more": (4.314715000000012, 1.245418416998463),
+  "gap named; the window ends 3 ms after the rest, after its last step; more": (4.364115000000012, 1.2302801470922906),
+  "radar at the rest; the truck moves off there, the window ends 0.5 ms later; recorded": (4.314315000000013, 1.2455425147254224),
+  "nearer before the rest; the truck moves off there, the window ends 0.5 ms later; recorded": (4.314715000000012, 1.245418416998463),
+  "gap named; the truck moves off there, the window ends 0.5 ms later; recorded": (4.364115000000012, 1.2302801470922906),
+  "radar at the rest; the truck moves off there, the window ends 0.5 ms later; later": (4.314315000000013, 1.2940583576685751),
+  "nearer before the rest; the truck moves off there, the window ends 0.5 ms later; later": (4.314715000000012, 1.2937566252376387),
+  "gap named; the truck moves off there, the window ends 0.5 ms later; later": (4.364115000000012, 1.2575441404903116),
+  "radar at the rest; the truck moves off there, the window ends 0.5 ms later; kept": (4.314315000000013, 1.354031507211447),
+  "nearer before the rest; the truck moves off there, the window ends 0.5 ms later; kept": (4.314715000000012, 1.3532994810655241),
+  "gap named; the truck moves off there, the window ends 0.5 ms later; kept": (4.364115000000012, 1.2685984024710864),
+  "radar at the rest; the truck moves off there, the window ends 0.5 ms later; more": (4.314315000000013, 1.2455425147254224),
+  "nearer before the rest; the truck moves off there, the window ends 0.5 ms later; more": (4.314715000000012, 1.245418416998463),
+  "gap named; the truck moves off there, the window ends 0.5 ms later; more": (4.364115000000012, 1.2302801470922906),
+  "radar at the rest; the truck moves off there, the window goes on; recorded": (4.314315000000013, 1.2455425147254224),
+  "nearer before the rest; the truck moves off there, the window goes on; recorded": (4.314715000000012, 1.245418416998463),
+  "gap named; the truck moves off there, the window goes on; recorded": (4.364115000000012, 1.2302801470922906),
+  "radar at the rest; the truck moves off there, the window goes on; later": (4.314315000000013, 1.2940583576685751),
+  "nearer before the rest; the truck moves off there, the window goes on; later": (4.314715000000012, 1.2937566252376387),
+  "gap named; the truck moves off there, the window goes on; later": (4.364115000000012, 1.2575441404903116),
+  "radar at the rest; the truck moves off there, the window goes on; kept": (4.314315000000013, 1.354031507211447),
+  "nearer before the rest; the truck moves off there, the window goes on; kept": (4.314715000000012, 1.3532994810655241),
+  "gap named; the truck moves off there, the window goes on; kept": (4.364115000000012, 1.2685984024710864),
+  "radar at the rest; the truck moves off there, the window goes on; more": (4.314315000000013, 1.2455425147254224),
+  "nearer before the rest; the truck moves off there, the window goes on; more": (4.314715000000012, 1.245418416998463),
+  "gap named; the truck moves off there, the window goes on; more": (4.364115000000012, 1.2302801470922906),
+  "radar at the rest; the window ends 4.5 ms after the rest; recorded": (4.314358500000012, 1.24552901789912),
+  "nearer before the rest; the window ends 4.5 ms after the rest; recorded": (4.314715000000012, 1.245418416998463),
+  "gap named; the window ends 4.5 ms after the rest; recorded": (4.364115000000012, 1.2302801470922906),
+  "radar at the rest; the window ends 4.5 ms after the rest; later": (4.314358500000012, 1.2940255374463212),
+  "nearer before the rest; the window ends 4.5 ms after the rest; later": (4.314715000000012, 1.2937566252376387),
+  "gap named; the window ends 4.5 ms after the rest; later": (4.364115000000012, 1.2575441404903116),
+  "radar at the rest; the window ends 4.5 ms after the rest; kept": (4.314358500000012, 1.353951860991828),
+  "nearer before the rest; the window ends 4.5 ms after the rest; kept": (4.314715000000012, 1.3532994810655241),
+  "gap named; the window ends 4.5 ms after the rest; kept": (4.364115000000012, 1.2685984024710864),
+  "radar at the rest; the window ends 4.5 ms after the rest; more": (4.314358500000012, 1.24552901789912),
+  "nearer before the rest; the window ends 4.5 ms after the rest; more": (4.314715000000012, 1.245418416998463),
+  "gap named; the window ends 4.5 ms after the rest; more": (4.364115000000012, 1.2302801470922906),
+  "radar at the rest; the window ends a step after the rest; recorded": (4.314518000000012, 1.2454795320384626),
+  "nearer before the rest; the window ends a step after the rest; recorded": (4.314715000000012, 1.245418416998463),
+  "gap named; the window ends a step after the rest; recorded": (4.364115000000012, 1.2302801470922906),
+  "radar at the rest; the window ends a step after the rest; later": (4.314518000000012, 1.293905210873259),
+  "nearer before the rest; the window ends a step after the rest; later": (4.314715000000012, 1.2937566252376387),
+  "gap named; the window ends a step after the rest; later": (4.364115000000012, 1.2575441404903116),
+  "radar at the rest; the window ends a step after the rest; kept": (4.314518000000012, 1.3536599050000122),
+  "nearer before the rest; the window ends a step after the rest; kept": (4.314715000000012, 1.3532994810655241),
+  "gap named; the window ends a step after the rest; kept": (4.364115000000012, 1.2685984024710864),
+  "radar at the rest; the window ends a step after the rest; more": (4.314518000000012, 1.2454795320384626),
+  "nearer before the rest; the window ends a step after the rest; more": (4.314715000000012, 1.245418416998463),
+  "gap named; the window ends a step after the rest; more": (4.364115000000012, 1.2302801470922906),
+  "radar at the rest; the steps half a step off, the window ends 3 ms after the rest; recorded": (4.30931499999996, 1.2470958255961555),
+  "nearer before the rest; the steps half a step off, the window ends 3 ms after the rest; recorded": (4.30971499999996, 1.2469714181681368),
+  "gap named; the steps half a step off, the window ends 3 ms after the rest; recorded": (4.359114999999959, 1.2317956007652038),
+  "radar at the rest; the steps half a step off, the window ends 3 ms after the rest; later": (4.30931499999996, 1.296538829286293),
+  "nearer before the rest; the steps half a step off, the window ends 3 ms after the rest; later": (4.30971499999996, 1.2962359391510758),
+  "gap named; the steps half a step off, the window ends 3 ms after the rest; later": (4.359114999999959, 1.2598864782807877),
+  "radar at the rest; the steps half a step off, the window ends 3 ms after the rest; kept": (4.30931499999996, 1.3580488244852935),
+  "nearer before the rest; the steps half a step off, the window ends 3 ms after the rest; kept": (4.30971499999996, 1.3573124493354423),
+  "gap named; the steps half a step off, the window ends 3 ms after the rest; kept": (4.359114999999959, 1.2721241046178169),
+  "radar at the rest; the steps half a step off, the window ends 3 ms after the rest; more": (4.30931499999996, 1.2470958255961555),
+  "nearer before the rest; the steps half a step off, the window ends 3 ms after the rest; more": (4.30971499999996, 1.2469714181681368),
+  "gap named; the steps half a step off, the window ends 3 ms after the rest; more": (4.359114999999959, 1.2317956007652038),
+  "radar at the rest; rest 1 ms after a step, off 3 ms later; recorded": (4.314191000000013, 1.2455809900425725),
+  "nearer before the rest; rest 1 ms after a step, off 3 ms later; recorded": (4.3145910000000125, 1.2454568846490175),
+  "gap named; rest 1 ms after a step, off 3 ms later; recorded": (4.363991000000013, 1.2303176852507756),
+  "radar at the rest; rest 1 ms after a step, off 3 ms later; later": (4.314191000000013, 1.2941519233017416),
+  "nearer before the rest; rest 1 ms after a step, off 3 ms later; later": (4.3145910000000125, 1.2938501472413741),
+  "gap named; rest 1 ms after a step, off 3 ms later; later": (4.363991000000013, 1.257632500189107),
+  "radar at the rest; rest 1 ms after a step, off 3 ms later; kept": (4.314191000000013, 1.3542585961459526),
+  "nearer before the rest; rest 1 ms after a step, off 3 ms later; kept": (4.3145910000000125, 1.353526324504964),
+  "gap named; rest 1 ms after a step, off 3 ms later; kept": (4.363991000000013, 1.2687977368269099),
+  "radar at the rest; rest 1 ms after a step, off 3 ms later; more": (4.314191000000013, 1.2455809900425725),
+  "nearer before the rest; rest 1 ms after a step, off 3 ms later; more": (4.3145910000000125, 1.2454568846490175),
+  "gap named; rest 1 ms after a step, off 3 ms later; more": (4.363991000000013, 1.2303176852507756),
+  "radar at the rest; rest 1 ms after a step, off 8 ms later; recorded": (4.314336000000013, 1.2455359989796528),
+  "nearer before the rest; rest 1 ms after a step, off 8 ms later; recorded": (4.3145910000000125, 1.2454568846490175),
+  "gap named; rest 1 ms after a step, off 8 ms later; recorded": (4.363991000000013, 1.2303176852507756),
+  "radar at the rest; rest 1 ms after a step, off 8 ms later; later": (4.314336000000013, 1.2940425132154947),
+  "nearer before the rest; rest 1 ms after a step, off 8 ms later; later": (4.3145910000000125, 1.2938501472413741),
+  "gap named; rest 1 ms after a step, off 8 ms later; later": (4.363991000000013, 1.257632500189107),
+  "radar at the rest; rest 1 ms after a step, off 8 ms later; kept": (4.314336000000013, 1.3539930561424482),
+  "nearer before the rest; rest 1 ms after a step, off 8 ms later; kept": (4.3145910000000125, 1.353526324504964),
+  "gap named; rest 1 ms after a step, off 8 ms later; kept": (4.363991000000013, 1.2687977368269099),
+  "radar at the rest; rest 1 ms after a step, off 8 ms later; more": (4.314336000000013, 1.2455359989796528),
+  "nearer before the rest; rest 1 ms after a step, off 8 ms later; more": (4.3145910000000125, 1.2454568846490175),
+  "gap named; rest 1 ms after a step, off 8 ms later; more": (4.363991000000013, 1.2303176852507756),
+  "radar at the rest; rest on a step, off 3 ms later; recorded": (4.3141600000000135, 1.2455906092432747),
+  "nearer before the rest; rest on a step, off 3 ms later; recorded": (4.314560000000013, 1.24546650193296),
+  "gap named; rest on a step, off 3 ms later; recorded": (4.363960000000013, 1.2303270701483242),
+  "radar at the rest; rest on a step, off 3 ms later; later": (4.3141600000000135, 1.2941753168241876),
+  "nearer before the rest; rest on a step, off 3 ms later; later": (4.314560000000013, 1.2938735298549842),
+  "gap named; rest on a step, off 3 ms later; later": (4.363960000000013, 1.2576545920539899),
+  "radar at the rest; rest on a step, off 3 ms later; kept": (4.3141600000000135, 1.354315380281893),
+  "nearer before the rest; rest on a step, off 3 ms later; kept": (4.314560000000013, 1.353583047247842),
+  "gap named; rest on a step, off 3 ms later; kept": (4.363960000000013, 1.268847580204165),
+  "radar at the rest; rest on a step, off 3 ms later; more": (4.3141600000000135, 1.2455906092432747),
+  "nearer before the rest; rest on a step, off 3 ms later; more": (4.314560000000013, 1.24546650193296),
+  "gap named; rest on a step, off 3 ms later; more": (4.363960000000013, 1.2303270701483242),
+  "radar at the rest; rest on a step, off 13 ms later, the window ends 1 ms after that; recorded": (4.314450000000013, 1.2455006289778137),
+  "nearer before the rest; rest on a step, off 13 ms later, the window ends 1 ms after that; recorded": (4.314560000000013, 1.24546650193296),
+  "gap named; rest on a step, off 13 ms later, the window ends 1 ms after that; recorded": (4.363960000000013, 1.2303270701483242),
+  "radar at the rest; rest on a step, off 13 ms later, the window ends 1 ms after that; later": (4.314450000000013, 1.2939565072399406),
+  "nearer before the rest; rest on a step, off 13 ms later, the window ends 1 ms after that; later": (4.314560000000013, 1.2938735298549842),
+  "gap named; rest on a step, off 13 ms later, the window ends 1 ms after that; later": (4.363960000000013, 1.2576545920539899),
+  "radar at the rest; rest on a step, off 13 ms later, the window ends 1 ms after that; kept": (4.314450000000013, 1.3537843598675543),
+  "nearer before the rest; rest on a step, off 13 ms later, the window ends 1 ms after that; kept": (4.314560000000013, 1.353583047247842),
+  "gap named; rest on a step, off 13 ms later, the window ends 1 ms after that; kept": (4.363960000000013, 1.268847580204165),
+  "radar at the rest; rest on a step, off 13 ms later, the window ends 1 ms after that; more": (4.314450000000013, 1.2455006289778137),
+  "nearer before the rest; rest on a step, off 13 ms later, the window ends 1 ms after that; more": (4.314560000000013, 1.24546650193296),
+  "gap named; rest on a step, off 13 ms later, the window ends 1 ms after that; more": (4.363960000000013, 1.2303270701483242),
+}
+
+
+class TestWhereAHoldEndsTheGapIsOfThatMomentAndARadarMessageOfItsOwn(unittest.TestCase):
+  """A stop the system finished, followed to the moment the hold ends: the recorded truck moves off, or the window
+  ends. Three things are measured there, each at its own moment.
+
+  - The gap reckoned from the rest: the gap at the rest less what the recorded truck crept since.
+  - A message of the radar: the range it gave when it was sent, as it is. What the recorded truck creeps from the
+    hold's last step to the moment the hold ends is taken off the room at that step, and off no message that
+    is counted at that step.
+  - Where the build is: what it has travelled beyond the recording, and what was let go of, at the moment the
+    hold ends, also where that moment lies before the step that stands for the rest.
+
+  The figures are closed forms worked out here: from the speeds and ranges the fixture has, and for a build
+  from what it asks for above the recorded request, less the 0.1 m/s2 that is no difference, at each step."""
+  A = "a" * 40
+  COMMITS = {"baseline": A, "candidate": "b" * 40}
+  LATER = ((5.5, 6.0, 0.30), (7.75, 8.25, -0.30))  # (0.225 m gained while the build brakes, which the four seconds let go of)
+  STOP = TestTheGapAStopEndsWithIsReckonedFromTheRestToWhereTheHoldEnds
+  # (where the hold ends and where the window does: the kwargs of brief, and for how long the truck is at rest)
+  ENDS: dict[str, tuple[dict, float]] = {
+    "the window ends 3 ms after the rest, after its last step": ({"off": None, "end": 13.178}, 0.003),
+    "the truck moves off there, the window ends 0.5 ms later": ({"end": 13.1785}, 0.003),
+    "the truck moves off there, the window goes on": ({}, 0.003),
+    "the window ends 4.5 ms after the rest": ({"off": None, "end": 13.1795}, 0.0045),
+    "the window ends a step after the rest": ({"off": None, "end": 13.185}, 0.010),
+    "the steps half a step off, the window ends 3 ms after the rest": ({"off": None, "end": 13.178, "start": 0.005}, 0.003),
+    "rest 1 ms after a step, off 3 ms later": ({"rest": 13.171, "off": 13.174}, 0.003),
+    "rest 1 ms after a step, off 8 ms later": ({"rest": 13.171, "off": 13.179}, 0.008),
+    "rest on a step, off 3 ms later": ({"rest": 13.17, "off": 13.173}, 0.003),
+    "rest on a step, off 13 ms later, the window ends 1 ms after that": ({"rest": 13.17, "off": 13.183, "end": 13.184}, 0.013)}
+
+  @staticmethod
+  def shown(arrays, at, metres):
+    """A valid message of the radar at a time (to the nanosecond: one that is there is used), in the recording and in
+    both outputs, that shows the vehicle at a range."""
+    for prefix in ("log", "out"):
+      sent = arrays[f"{prefix}/radarState/t"]
+      i = int(np.searchsorted(sent, at - 1e-9))
+      if not (i < len(sent) and abs(float(sent[i]) - at) < 1e-9):
+        for key in [k for k in arrays if k.startswith(f"{prefix}/radarState/")]:
+          arrays[key] = np.insert(arrays[key], i, arrays[key][i - 1])
+        arrays[f"{prefix}/radarState/t"][i] = at
+      for name, value in {"lead0.dRel": metres, "lead0.status": 1.0, "msgValid": 1.0, "lead0.vRel": 0.0}.items():
+        arrays[f"{prefix}/radarState/{name}"][i] = value
+
+  def brief(self, gap=None, rest=13.175, off=13.178, end=13.3, start=0.0, shown=()):
+    """The truck slows to 0.31 m/s and keeps that, but for one stretch from `rest` to `off` (None: to the end) at
+    0.29 m/s, which is a rest. The radar is 5 m further off than the fixture has the vehicle, but for the
+    messages `shown`: (when, the range). The gap is named at the rest, or left to the radar's message there."""
+    arrays = self.STOP.stop_behind()
+    arrays["log/carState/vEgo"][:] = np.maximum(arrays["log/carState/vEgo"], 0.31)
+    self.STOP.put(arrays, rest, vEgo=0.29)
+    if off is not None:
+      self.STOP.put(arrays, off, vEgo=0.31)
+    sent = arrays["log/carState/t"]
+    arrays["log/carState/vEgo"][(sent > rest - 1e-9) & (sent < (off if off is not None else 1e9) - 1e-9)] = 0.29
+    for at, metres in shown:
+      self.shown(arrays, at, metres)
+      self.assertEqual(int(np.isclose(arrays["log/radarState/t"], at, rtol=0.0, atol=1e-9).sum()), 1)
+    sc = {"id": "stopped_lead-1", "kind": "stopped_lead", "segments": ["x"], "window": [start, end], "recorded_commit": self.A}
+    if gap is not None:
+      sc["stop_gap_m"] = gap
+    # (the fixture is what it says: the rest and the end of the hold are at the moments asked for)
+    scene = metrics.Scene(Signals(arrays), sc)
+    self.assertEqual((scene.problems, scene.takeover_ns, scene.rest_ns, scene.anchor_ns), ([], None, metrics.ns_of(rest), metrics.ns_of(rest)))
+    self.assertEqual(scene.hold_ns, metrics.ns_of(off if off is not None else end))
+    return sc, arrays
+
+  def figures(self, sc, base, cand):
+    """(the gap by the figure, the gap with what was let go put back, the result in every mode)"""
+    results = {(bool(d), s, r): evaluate(sc, base, cand, declared=d, strict=s, release=r, commits=self.COMMITS) for d, s, r in EVERY_MODE}
+    return (metric(results[(True, True, True)], "lead_gap_min_m")["candidate"],
+            metrics.with_what_was_let_go(Signals(cand), sc, {"min_stop_gap_m": 3.0})["lead_gap_min_m"], results)
+
+  @staticmethod
+  def further(sc, spans, at):
+    """How much further along than the recording a build is at a moment (s), had it kept all it was made faster by:
+    each step it asks for more than the recorded request by `by`, it is faster by that less the 0.1 m/s2 that
+    is no difference, for a step, from that step on. (The steps are the window's: a request sent between two
+    of them is taken up at the next.)"""
+    start = float(sc["window"][0])
+    total = 0.0
+    for since, until, by in spans:
+      steps = [start + 0.01 * i for i in range(2000) if since - 1e-9 <= start + 0.01 * i < min(until, at) - 1e-9]
+      total += sum((by - 0.1) * 0.01 * (at - g) for g in steps)
+    return total
+
+  def test_the_gap_a_message_at_the_rest_gives_is_followed_to_where_the_hold_ends(self):
+    """No gap is named, and the radar's message in force at the rest shows the vehicle: sent at the rest, or 3 ms
+    before it. Where the hold ends the gap is that range less what the truck crept at 0.29 m/s since the
+    rest, wherever the hold ends: 3.00113 m here each time, kept by the recording's build, and no release for
+    a build with 2.77613 m once what it let go of is put back. (Counted at the hold's last step, the message
+    had the truck's creep from that step to the end of the hold taken off it as well, the 5 ms before it
+    was sent included: 2.99958 m with the window ending 3 ms after the rest, a miss of both builds.)"""
+    for where, (kwargs, standing) in self.ENDS.items():
+      for before in (0.0, 0.003):
+        with self.subTest(where=where, sent_before_the_rest=before):
+          at_rest = 3.00113 + 0.29 * standing
+          sc, base = self.brief(shown=((kwargs.get("rest", 13.175) - before, at_rest),), **kwargs)
+          by_figure, with_it, results = self.figures(sc, base, copy(base))
+          self.assertAlmostEqual(by_figure, 3.00113, places=12)
+          self.assertEqual(with_it, by_figure)
+          self.assertEqual({mode: r["verdict"] for mode, r in results.items()}, self.STOP.own(True))
+          by_figure, with_it, results = self.figures(sc, base, self.STOP.asked(base, *self.LATER))
+          self.assertAlmostEqual(by_figure, 3.00113, places=9)
+          self.assertAlmostEqual(with_it, 2.77613, places=9)
+          self.assertEqual({mode: r["verdict"] for mode, r in results.items()}, self.STOP.held_back())
+          # (and with two millimetres less at the rest three metres are missed by both builds, as they were)
+          sc, base = self.brief(shown=((kwargs.get("rest", 13.175) - before, at_rest - 0.002),), **kwargs)
+          by_figure, _, results = self.figures(sc, base, copy(base))
+          self.assertAlmostEqual(by_figure, 2.99913, places=12)
+          self.assertEqual({mode: r["verdict"] for mode, r in results.items()}, self.STOP.own(False))
+
+  def test_a_nearer_message_of_the_radar_is_the_gap_as_it_was_sent(self):
+    """The radar shows the vehicle at 3.0005 m in one message before the rest and at 3.006 m at the rest, which is
+    more than 3.002 m where the hold ends too. The nearest the vehicle was is 3.0005 m: a range at the
+    moment it was sent, and nothing the truck crept before or after is taken off it. With 2.9995 m in that
+    message three metres are missed, by that message and by 0.5 mm."""
+    for where, (kwargs, standing) in self.ENDS.items():
+      rest = kwargs.get("rest", 13.175)
+      for sent in (rest - 0.003, rest - 0.0005, 13.15):
+        with self.subTest(where=where, sent=sent):
+          self.assertGreater(3.006 - 0.29 * standing, 3.002)
+          sc, base = self.brief(shown=((sent, 3.0005), (rest, 3.006)), **kwargs)
+          by_figure, with_it, results = self.figures(sc, base, copy(base))
+          self.assertAlmostEqual(by_figure, 3.0005, places=12)
+          self.assertEqual({mode: r["verdict"] for mode, r in results.items()}, self.STOP.own(True))
+          by_figure, with_it, results = self.figures(sc, base, self.STOP.asked(base, *self.LATER))
+          self.assertAlmostEqual(by_figure, 3.0005, places=9)
+          self.assertAlmostEqual(with_it, 2.7755, places=9)
+          self.assertEqual({mode: r["verdict"] for mode, r in results.items()}, self.STOP.held_back())
+          sc, base = self.brief(shown=((sent, 2.9995), (rest, 3.006)), **kwargs)
+          by_figure, _, results = self.figures(sc, base, copy(base))
+          self.assertAlmostEqual(by_figure, 2.9995, places=12)
+          self.assertEqual({mode: r["verdict"] for mode, r in results.items()}, self.STOP.own(False))
+
+  def test_a_message_at_the_rest_counts_beside_a_gap_the_manifest_names(self):
+    """The manifest names 3.5 m at the rest and the radar's message at the rest shows the vehicle at 3.0005 m: the
+    message is an observation of the vehicle as it is, 3.0005 m, wherever the hold ends."""
+    for where, (kwargs, _) in self.ENDS.items():
+      with self.subTest(where=where):
+        sc, base = self.brief(gap=3.5, shown=((kwargs.get("rest", 13.175), 3.0005),), **kwargs)
+        by_figure, _, results = self.figures(sc, base, copy(base))
+        self.assertAlmostEqual(by_figure, 3.0005, places=12)
+        self.assertEqual({r["verdict"] for r in results.values()}, {"PASS"})
+
+  def test_what_a_build_kept_of_its_speed_is_reckoned_to_the_moment_the_hold_ends(self):
+    """A build asks for 0.30 m/s2 more for half a second while it brakes and never takes it back: it is 0.10 m/s
+    faster from then on, which the four seconds let go of. At the moment the hold ends it is further along
+    by all of that, to that moment: 0.7433 m at 13.178 s for a request from 5.5 s to 6.0 s. With the gap named
+    so that 3.0001 m are left there once that is put back, the build is cleared for release, and with 0.2 mm
+    less it is not: wherever the rest and the moving off lie, and wherever the window ends. (With the truck
+    moving off 2 ms before the step that stands for the rest, the build was reckoned to that step: 0.2 mm
+    further, 2.9999 m, and no release, where the same stop in a window that ends before that step had
+    3.0001 m.)"""
+    self.assertAlmostEqual(self.further({"window": [0.0, 13.3]}, ((5.5, 6.0, 0.30),), 13.178), 0.7433, places=12)
+    windows: dict[str, dict] = {"to 13.3 s": {}, "to 0.5 ms after the moving off": {"end": 13.1785}, "to 14.0 s": {"end": 14.0},
+                                "to the step after": {"end": 13.18}, "to a step and a half after": {"end": 13.195},
+                                "the steps half a step off": {"start": 0.005}, "the steps half a step off, to 0.5 ms after": {"start": 0.005, "end": 13.1785}}
+    builds = {"0.30 more from 5.5 s to 6.0 s": ((5.5, 6.0, 0.30),), "0.50 more from 7.0 s to 7.3 s": ((7.0, 7.3, 0.50),),
+              "both": ((5.5, 6.0, 0.30), (7.0, 7.3, 0.50))}
+    layouts = ((13.175, 13.178), (13.171, 13.174), (13.171, 13.179), (13.176, 13.179), (13.175, 13.18), (13.17, 13.173), (13.172, 13.1795))
+    release = 0
+    for window, where in windows.items():
+      for build, spans in builds.items():
+        for rest, off in layouts:
+          if off >= where.get("end", 13.3) or (window != "to 13.3 s" and build != "0.30 more from 5.5 s to 6.0 s" and (rest, off) != layouts[0]):
+            continue
+          with self.subTest(window=window, build=build, rest=rest, off=off):
+            sc, base = self.brief(gap=1.0, rest=rest, off=off, **where)
+            kept = self.further(sc, spans, off)
+            for left in (3.0001, 2.9999):
+              sc["stop_gap_m"] = left + 0.29 * (off - rest) + kept
+              by_figure, with_it, results = self.figures(sc, base, self.STOP.asked(base, *spans))
+              self.assertAlmostEqual(with_it, left, places=9)
+              self.assertGreater(by_figure, with_it + 0.3)  # (by the figure the build has only what the four seconds leave it)
+              for (declared, strict, for_release), result in results.items():
+                self.assertNotIn("lead_clearance_min_m", result["out_of_bounds"])
+                self.assertEqual(bool(result.get("inconclusive")), for_release and left < 3.0)
+                if declared:
+                  self.assertEqual(result["verdict"], "INVALID" if for_release and left < 3.0 else "PASS", (strict, for_release))
+            release += 1
+    self.assertGreater(release, 25)
+
+  def test_the_gap_is_the_same_wherever_the_window_ends(self):
+    """One stop: the truck at rest from 13.175 s, moving off at 13.178 s. The gap by the figure and the gap with what
+    was let go put back are the same whether the window ends 0.5 ms after the moving off, at the step after,
+    or later, for builds that kept speed, gained and let go, are still gaining, or brake harder: with the gap
+    named, and with the radar's message at the rest. And a build that asks for 0.30 m/s2 more from 13.0 s
+    on is, at 13.178 s, further along by what it gained to that moment and not to the step after.
+
+    (With the radar's message at the rest, the window that ends before the step after the rest is left out. A
+    message sent after the window's last step is counted at that step, with the worst of what the build had
+    by the two steps before it: one step further back than where the step after is a step of the window. That
+    is how every message is counted, the braking judged by it included, and it errs towards less room.)"""
+    builds = {"the recording's": (), "kept 0.10 m/s": ((5.5, 6.0, 0.30),), "gained and let go": self.LATER, "gaining from 13.0 s": ((13.0, 16.0, 0.30),),
+              "0.36 more from 11.0 s": ((11.0, 12.6, 0.36),), "0.36 less from 11.0 s": ((11.0, 12.6, -0.36),)}
+    ends = (13.1785, 13.18, 13.185, 13.195, 13.3, 14.0)
+    for name, spans in builds.items():
+      for named in (True, False):
+        with self.subTest(build=name, gap_named=named):
+          seen = []
+          for end in ends if named else ends[1:]:
+            sc, base = self.brief(gap=3.5, end=end) if named else self.brief(shown=((13.175, 3.5),), end=end)
+            by_figure, with_it, _ = self.figures(sc, base, self.STOP.asked(base, *spans))
+            seen.append((by_figure, with_it))
+          for by_figure, with_it in seen[1:]:
+            self.assertAlmostEqual(by_figure, seen[0][0], places=12)
+            self.assertAlmostEqual(with_it, seen[0][1], places=12)
+          if name == "gaining from 13.0 s" and named:
+            sc, _ = self.brief(gap=3.5)
+            self.assertAlmostEqual(seen[0][0], 3.5 - 0.29 * 0.003 - self.further(sc, spans, 13.178), places=12)
+          if name == "the recording's":
+            self.assertAlmostEqual(seen[0][0], 3.5 - 0.29 * 0.003, places=12)
+
+  def test_the_braking_is_as_it_was(self):
+    """The time to the vehicle and the braking needed are judged at the steps and by the radar's messages at their own
+    moments, as they were: to the last digit the code before gave, for stops of every kind above."""
+    cases = self.braking_cases()
+    self.assertEqual(sorted(cases), sorted(BRAKING_WHERE_A_HOLD_ENDS))
+    for name, (kwargs, spans) in cases.items():
+      with self.subTest(case=name):
+        sc, base = self.brief(**kwargs)
+        result = evaluate(sc, base, self.STOP.asked(base, *spans), declared=EVERYTHING, strict=True, release=True, commits=self.COMMITS)
+        self.assertEqual((metric(result, "onset_ttc_s")["candidate"], metric(result, "required_decel_peak")["candidate"]), BRAKING_WHERE_A_HOLD_ENDS[name])
+
+  @classmethod
+  def braking_cases(cls) -> dict[str, tuple[dict, tuple]]:
+    cases: dict[str, tuple[dict, tuple]] = {}
+    builds = {"recorded": (), "later": cls.LATER, "kept": ((5.5, 6.0, 0.30),), "more": ((11.0, 12.6, 0.36),)}
+    for where, (kwargs, standing) in cls.ENDS.items():
+      rest = kwargs.get("rest", 13.175)
+      for build, spans in builds.items():
+        cases[f"radar at the rest; {where}; {build}"] = ({"shown": ((rest, 3.00113 + 0.29 * standing),), **kwargs}, spans)
+        cases[f"nearer before the rest; {where}; {build}"] = ({"shown": ((rest - 0.003, 3.0005), (rest, 3.006)), **kwargs}, spans)
+        cases[f"gap named; {where}; {build}"] = ({"gap": 3.5, **kwargs}, spans)
+    return cases

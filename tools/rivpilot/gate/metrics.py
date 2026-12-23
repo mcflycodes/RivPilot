@@ -2091,8 +2091,17 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
   # step it stands at counts as far as that moment (the recorded truck moving off, or the window's end), which
   # may lie anywhere in the step that follows it.
   travel = extra_travel.copy()
+  # Two things are of the hold's last step alone, and of no observation the radar made that is counted there.
+  # One is what the recorded truck itself creeps from that step to the moment the hold ends at (crept): the room
+  # at the step is room at the step's own time, and less by that creep at the moment. A message of the radar
+  # is a range at the moment it was sent, with the creep up to then in it already, and what the truck crept
+  # before or after it is not taken off it: where the gap went after the rest is reckoned from the rest, at
+  # the steps. The other is where a build is at a hold that ends before that step (at_end, below).
+  crept = 0.0
+  at_end: tuple[float, float] | None = None
+  hold_last: int | None = None
   if scene.hold_ns is not None and len(grid):
-    last = scene.hold_end
+    last = hold_last = scene.hold_end
     left = min(max((scene.hold_ns - int(ns(grid)[last])) / 1e9, 0.0), DT)
     travel[last] = extra_travel[last] - extra_speed[last] * (DT - left)
     if from_rest is not None and scene.anchor_ns is not None and scene.gap is not None:
@@ -2108,18 +2117,35 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
         # what the build had by the steps around it, as the rest itself is).
         from_rest = from_rest.copy()
         from_rest[last] = at_hold
+        if last >= 1:
+          # And where the build is at that moment is where it is at that moment: what it has travelled beyond the
+          # recording by the end of the step before, less what it travels in the part of that step that comes
+          # after the moment. The same of what was let go. Not what it has by this step, or by the end of the
+          # one before, which are both of 13.18 s where the hold ended at 13.178 s: a build that is 0.10 m/s
+          # faster than it is said to be would be 0.2 mm further along than it was, and the same stop in a
+          # window that ends before this step (where the moment lies after the hold's last step, and is
+          # reckoned to as above) would have another gap. That is what the gap the hold ends with is taken
+          # with, and what the step before and this one have at the most: nothing the build does after the
+          # hold has ended is counted at either (see below).
+          back = (int(ns(grid)[last]) - int(scene.hold_ns)) / 1e9
+          at_end = (float(extra_travel[last - 1]) - float(extra_speed[last - 1]) * back, float(gone[last - 1]) - float(faster_by[last - 1]) * back)
       else:
         # (what the truck creeps from the last step of the hold to the moment it ends at counts at that step, as
         # it did: the two gaps are reckoned the same way, and their difference is that creep)
-        travel[last] += float(from_rest[last]) - at_hold
+        crept = float(from_rest[last]) - at_hold
     elif scene.total is not None and not scene.by_radar:
       # (and what the recorded truck itself still travels from that step to the moment, where the room is
       # reckoned from its travel: a truck that creeps below the speed it is at rest under is not standing)
       # (by the car's own valid samples, as its speed changes between them: see Scene.covered)
-      travel[last] += scene.covered(int(ns(grid)[last]), int(ns(grid)[last]) + int(round(left * 1e9)))
+      crept = scene.covered(int(ns(grid)[last]), int(ns(grid)[last]) + int(round(left * 1e9)))
     # (and of what was let go, the same: the speed no longer carried counts in that step as far as the moment)
     gone = gone.copy()
     gone[last] = float(gone[last]) - float(faster_by[last]) * (DT - left)
+    if at_end is not None:
+      # (the hold ended in the step before its last: what a build has by the end of that step, and by this one,
+      # is what it has when the hold ends)
+      travel[last - 1] = travel[last] = at_end[0]
+      gone[last - 1] = gone[last] = at_end[1]
   # What a build asks for changes how fast and how far along it is from then on, and nothing before. extra_speed
   # and extra_travel at a step are what the build has by the end of it, the step's own request included. The step
   # itself is judged at its own time, when that request has only just come into force: the build has what its
@@ -2151,7 +2177,20 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
   if from_rest is not None:
     rooms_then = rooms.copy()
     rooms_then[:len(grid)] = from_rest
-  gaps = rooms_then - by_then(travel)
+  def by_the_hold(values, value_at_end):
+    """by_then, with what is of the hold's last step alone: at the steps the recorded truck's creep to the moment
+    the hold ends at counts with what the build has travelled, and at a hold that ends before its last step
+    that step has what the build has at that moment. An observation of the radar has neither."""
+    out = by_then(values)
+    if hold_last is not None:
+      own = values.copy()
+      own[hold_last] += crept
+      out[:len(grid)] = by_then(own)[:len(grid)]
+      if value_at_end is not None:
+        out[hold_last] = value_at_end
+    return out
+
+  gaps = rooms_then - by_the_hold(travel, at_end[0] if at_end is not None else None)
   rooms = rooms - by_then(extra_travel)
   closings = closings + by_then(extra_speed)
   speeds = own_speeds + by_then(extra_speed)
@@ -2186,7 +2225,8 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
         # this is not a number, it is no number: nothing is said by leaving those out. (Reckoned value by value:
         # what was let go is a sum over the whole window, and where it has run out of numbers that is the answer
         # and not an error of the arithmetic.)
-        put_back = by_then(np.array([float(a) + float(b) for a, b in zip(travel, gone, strict=True)]))
+        with_gone = np.array([float(a) + float(b) for a, b in zip(travel, gone, strict=True)])
+        put_back = by_the_hold(with_gone, at_end[0] + at_end[1] if at_end is not None else None)
         gaps_with_it = [float(rooms_then[i]) - float(put_back[i]) for i in np.flatnonzero(known)]
         with_it = [gap - float(margins[i]) for gap, i in zip(gaps_with_it, np.flatnonzero(known), strict=True)]
         reckoned = all(math.isfinite(x) for x in gaps_with_it + with_it)

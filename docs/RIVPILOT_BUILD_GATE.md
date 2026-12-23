@@ -631,6 +631,29 @@ braking needed are each taken over all of them.
     less the travel to the step, two sums of some ninety metres, the first came back as 3.000000000000057 m
     or as 2.9999999999986 m with where the steps lay, and the second as three metres kept. No tolerance is
     put on the three metres for this; the sums are rounded once and compared as they are.
+  - A message of the radar is the range it gave when it was sent, as it is. What the recorded truck creeps
+    from the hold's last step to the moment the hold ends is taken off the room at that step, and off no
+    message that is counted at that step: the creep up to the message is in its range already, and where the
+    gap went after the rest is reckoned from the rest. With no gap named, the truck at rest from 13.175 s
+    behind a vehicle the radar shows at 3.002 m then, and the window ending at 13.178 s after its last step
+    of 13.17 s, the gap the hold ends with is 3.00113 m. The message had the creep from 13.17 s on taken off
+    it as well, the 5 ms before it was sent included: 2.99958 m, a miss of both builds, and a known one
+    that a build with 2.77613 m put back passed a release by.
+  - Where a build is when the hold ends is where it is at that moment, wherever the moment lies. A build
+    that asks for 0.30 m/s2 more from 5.5 s to 6.0 s and never takes it back is 0.10 m/s faster from then on
+    (the 0.1 m/s2 that is no difference is not counted), and at 13.178 s it is 0.7433 m further along once
+    what the four seconds let go of is put back. With the truck moving off at 13.178 s, 2 ms before the step
+    that stands for the rest, the build was taken with what it has by that step: 0.2 mm more, so that
+    3.74427 m at the rest left 2.9999 m and no release, where the same stop in a window that ends before
+    that step left 3.0001 m. It is reckoned to the moment now, and nothing a build does after the hold has
+    ended counts at that step or the one before it. The gap by the figure and the gap with what was let go
+    put back are then the same wherever the window ends.
+
+  One thing is left as it was. A message of the radar sent after the window's last step is counted at that
+  step, with the worst of what the build had by the two steps before it. Where the step after is a step of
+  the window, the same message is counted there, and what the build had is looked for one step less far
+  back. The two differ by a step of the build's travel, towards less room in the shorter window. The braking
+  is judged by the same counting, and it is not changed.
 
   The time to the vehicle and the braking needed are judged by the room at the steps as before, and are the
   same to the last digit. So is the room at a takeover the manifest names a distance for.
@@ -1663,7 +1686,18 @@ three metres once what it let go of is put back is cleared for release and with 
 not; a build further along is nearer by what the gate projects for it around the hold's last step, and
 fails in every mode inside the three metres; the time to the vehicle and the braking needed are, to the
 last digit, what the code before gave in all 32 cases; and a stop the truck stands still after has the gap
-it had. The fixtures that put a takeover between two steps check the takeover the gate finds against the
+it had. Where the hold ends is tested over ten layouts of the rest, the moving off and the window's end:
+the radar's message in force at the rest, sent at the rest or 3 ms before it, leaves 3.00113 m each time,
+kept by the recording's build in all eight modes and `INVALID` for release for a build with 2.77613 m put
+back, and 2 mm less at the rest is a known miss; a nearer message before the rest is the gap as it was
+sent, 3.0005 m kept and 2.9995 m missed, and so is one at the rest beside a gap the manifest names; a
+build that kept 0.10 m/s, 0.12 m/s or both has, put back, the gap of a closed form worked out in the test
+at the moment the truck moves off, cleared for release with 3.0001 m and not with 2.9999 m, over seven
+windows and seven layouts; the two gaps are the same to the twelfth place whether the window ends 0.5 ms
+after the moving off, at the step after or later, for six builds with the gap named, and from the step
+after on with the radar's message at the rest (the shorter window is the thing left as it was, above); and
+the time to the vehicle and the braking needed are, to the last digit, what the
+code before gave in all 120 cases. The fixtures that put a takeover between two steps check the takeover the gate finds against the
 moment asked for, to the nanosecond, 0.1 ms after a step and before one included: one of them looked for
 its sample with a relative tolerance and tested a takeover at 12.56 s under the name of one at 12.5501 s.
 
