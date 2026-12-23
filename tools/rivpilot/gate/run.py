@@ -350,17 +350,34 @@ def read_signals(path: Path, expected: str | None) -> bytes | None:
   return data if hashlib.sha256(data).hexdigest() == expected else None
 
 
-def opens(data: bytes | None) -> bool:
-  """Whether signals are an archive of arrays that opens, every array of it to its end. That the bytes have the
-  digest their result names says they are the bytes the worker wrote, not that they can be read."""
+def arrays_of(data: bytes | None) -> dict | None:
+  """The arrays of signals, or None where the bytes are not an archive of arrays of numbers that opens, every
+  array of it to its end. That the bytes have the digest their result names says they are the bytes the worker
+  wrote, not that they can be read.
+
+  This is the one place signals are opened, and whatever goes wrong here is the same finding: no signals. One
+  array by itself is no archive, though it loads; an archive may hold what is not an array, or one of text or of
+  dates; a member may be cut short, or packed in a way nothing here unpacks. None of it is an error of the run."""
   if not data:
-    return False
+    return None
   try:
-    with np.load(io.BytesIO(data), allow_pickle=False) as arrays:
-      dict(arrays)
-  except (OSError, ValueError, EOFError, zipfile.BadZipFile):
-    return False
-  return True
+    loaded = np.load(io.BytesIO(data), allow_pickle=False)
+    if not hasattr(loaded, "files") or not hasattr(loaded, "close"):
+      return None  # (one array: it has no names, and nothing reads it)
+    try:
+      arrays = {name: loaded[name] for name in loaded.files}
+    finally:
+      loaded.close()
+  except Exception:  # (bytes nobody vouches for: any way they fail to open is that they do not open)
+    return None
+  if not all(isinstance(a, np.ndarray) and (np.issubdtype(a.dtype, np.number) or a.dtype == np.bool_) for a in arrays.values()):
+    return None
+  return arrays
+
+
+def opens(data: bytes | None) -> bool:
+  """Whether signals open (see arrays_of)."""
+  return arrays_of(data) is not None
 
 
 def write_whole(path: Path, data: bytes) -> None:
@@ -485,6 +502,8 @@ RECORDED = "recorded_signals"
 NOT_WHOLE = "the worker did not read the recording to its end: a replay of part of a recording is not taken"
 NOT_SAID_WHOLE = "the worker did not say that it read the recording to its end: a result without that word is not taken"
 UNREADABLE = "the replay output could not be read: it does not open as an archive of arrays"
+NOT_KEPT = "the replay's result could not be written where results are kept, so the replay is not taken"
+NOT_WRITTEN = "the gate could not write where this replay works, so there is no replay"
 LOG_DRAIN_S = 10.0
 
 
@@ -540,8 +559,24 @@ def copy_redacted(source, log_path: Path, recordings: Recordings, key: tuple | N
       pass  # the pipe went away with the worker, or a line could not be written: what was said is not all of it
 
 
+def why(error: OSError) -> str:
+  """What went wrong with a file, without its name: the name is a place of the run, and may hold what a report does not."""
+  return os.strerror(error.errno) if error.errno else type(error).__name__
+
+
 def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: float, recordings: Recordings, own_recording: bool = False,
                made_recording: bool = False) -> dict:
+  """One replay (replay_once), and never an error of the run for a file that could not be written: a disk that is
+  full, or a directory that cannot be written to, leaves this replay without a result, and the scenario NOT RUN.
+  What the other replays found, and what any worker read of the road, is still reported."""
+  try:
+    return replay_once(build, scenario, work, reuse, timeout_s, recordings, own_recording, made_recording)
+  except OSError as e:
+    return {"status": "error", "error": f"{NOT_WRITTEN}: {why(e)}", "seconds": None}
+
+
+def replay_once(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: float, recordings: Recordings, own_recording: bool = False,
+                made_recording: bool = False) -> dict:
   """One replay. The result counts only when this invocation's worker exited cleanly and wrote it: it names
   the nonce handed to that worker, and the signals file has the digest it reports.
 
@@ -549,7 +584,9 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
   result and its signals are read from there, so another run of the gate that uses the same work directory and
   replays the same scenario cannot hand this one its job or its output. What is kept for later runs is written
   once the result has been checked, result and signals as a pair."""
-  out_dir = work / build["role"] / directory_name(scenario["id"])
+  out_dir = replay_dir(work, build, scenario)
+  # (asked again where it is used: the place was looked at before the run wrote anything, and is the same question now)
+  isolation.given_paths([out_dir])
   private.make_dirs(out_dir)  # (each one this makes is its owner's alone; one that is there is left as it is)
   job = {k: scenario[k] for k in ("id", "segments", "window") if k in scenario}
   job.update({k: scenario[k] for k in ("params", "pre_roll_s", "post_roll_s", "warm_start", "car_state_from", "fingerprint") if k in scenario})
@@ -610,15 +647,25 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
       said["sure"] = bool(recordings.still(car) and said.get("told"))
       hide = redact if said["sure"] else redact_unknown
       out = {"status": "error", "error": hide(str(failure), recordings.secrets()), "seconds": meta.get("seconds")}
-      with published(out_dir):
+      # (a failure that cannot be written down is a failure all the same: nothing was kept of this replay, see above)
+      with contextlib.suppress(OSError), published(out_dir):
         signals_path.unlink(missing_ok=True)
         write_json(meta_path, out, recordings.secrets(), unknown=not said["sure"])
       # what the worker had read of the recording before it failed, for this run only: it is never kept
       return {**out, **recorded}
     meta["key"], meta["isolation"] = key, SANDBOX.mark()
-    with published(out_dir):
-      write_whole(signals_path, signals)
-      write_json(meta_path, meta, recordings.secrets(), unknown=not recordings.knows(car))
+    try:
+      with published(out_dir):
+        write_whole(signals_path, signals)
+        write_json(meta_path, meta, recordings.secrets(), unknown=not recordings.knows(car))
+    except OSError as e:
+      # A result and its signals are kept as a pair or not at all, and a replay whose result could not be kept is
+      # not taken: half of a pair is nothing a later run may find. What its worker read of the road is this
+      # run's all the same, and is reported.
+      with contextlib.suppress(OSError), published(out_dir):
+        for half in (meta_path, signals_path):
+          half.unlink(missing_ok=True)
+      return {"status": "error", "error": f"{NOT_KEPT}: {why(e)}", "seconds": meta.get("seconds"), **recorded}
     # (with the recording's side as the worker kept it by itself, for this run only: where the signals turn out
     # not to open, it is what this build read of the road. It is never kept.)
     return {**meta, SIGNALS: signals, **{k: v for k, v in recorded.items() if k == RECORDED}}
@@ -632,6 +679,11 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
       with contextlib.suppress(OSError):
         write_whole(out_dir / kept.name, (redact if sure else redact_unknown)(kept.read_text(errors="replace"), recordings.secrets()).encode())
     shutil.rmtree(own, ignore_errors=True)
+
+
+def replay_dir(work: Path, build: Mapping, scenario: Mapping) -> Path:
+  """Where one replay works and its result is kept."""
+  return work / build["role"] / directory_name(scenario["id"])
 
 
 def identify(build: dict, job: dict, out_dir: Path, timeout_s: float, recordings: Recordings) -> None:
@@ -858,13 +910,13 @@ def recorded_misses(scenario: dict, manifest: dict, metas: Mapping[str, dict | N
     # for the first where that cannot be opened or worked on: the build's own read of the road is not lost with
     # its replay, and the other build's read does not take its place.
     for data in ((meta.get(SIGNALS) if meta.get("status") == "ok" else None), meta.get(RECORDED)):
-      if not data:
+      arrays = arrays_of(data)
+      if arrays is None:
         continue
       try:
-        with np.load(io.BytesIO(data), allow_pickle=False) as arrays:
-          sig = Signals(dict(arrays))
+        sig = Signals(arrays)
         compare.recorded_out_of_bounds(scenario, manifest, {role: sig}, commits)  # (an output that cannot be worked on is none)
-      except (OSError, ValueError, EOFError, zipfile.BadZipFile):
+      except (ValueError, TypeError, KeyError, IndexError):
         continue
       reads[role] = sig
       break
@@ -933,6 +985,11 @@ def main(argv=None) -> int:
     raise SystemExit("--release: " + "; ".join(f"the {role} cannot be named by a commit: {why}" for role, why in untrusted.items() if why))
   out_dir = Path(args.out).resolve()
   work = Path(args.work).resolve() if args.work else out_dir / "work"
+  # Every place this run writes is asked about before it writes anything, the ones it works out for itself
+  # included: where the replays work when that was not given, and below it the directory of each build and of
+  # each replay. Any of them may be there already, as a link to somewhere else.
+  isolation.given_paths([out_dir, work, *(work / build["role"] for build in builds.values()),
+                         *(replay_dir(work, build, scenario) for scenario in scenarios for build in builds.values())])
   declared = load_declarations(args)
   for place in dict.fromkeys((out_dir, work)):
     # The gate makes what it writes for its owner alone and changes the mode of nothing it finds (private.py):
@@ -980,11 +1037,14 @@ def main(argv=None) -> int:
       continue
     try:
       # the bytes each replay's digest was checked on, not the files again
-      with (np.load(io.BytesIO(by_task[("baseline", scenario["id"])][SIGNALS]), allow_pickle=False) as b,
-            np.load(io.BytesIO(by_task[("candidate", scenario["id"])][SIGNALS]), allow_pickle=False) as c):
-        result = compare.evaluate(scenario, manifest, Signals(dict(b)), Signals(dict(c)), declared, commits, args.strict, untrusted, args.release,
-                                  {role: unsettled(by_task[(role, scenario["id"])]) for role in builds},
-                                  {role: recording_covers(by_task[(role, scenario["id"])], scenario) for role in builds})
+      opened = {role: arrays_of(by_task[(role, scenario["id"])][SIGNALS]) for role in builds}
+      closed = [role for role, arrays in opened.items() if arrays is None]
+      if closed:
+        raise ValueError("; ".join(f"{role}: {UNREADABLE}" for role in closed))
+      sides = {role: Signals(arrays) for role, arrays in opened.items() if arrays is not None}
+      result = compare.evaluate(scenario, manifest, sides["baseline"], sides["candidate"], declared, commits, args.strict, untrusted, args.release,
+                                {role: unsettled(by_task[(role, scenario["id"])]) for role in builds},
+                                {role: recording_covers(by_task[(role, scenario["id"])], scenario) for role in builds})
     except (OSError, ValueError, EOFError, zipfile.BadZipFile) as e:
       # one output that cannot be opened does not take what the other shows of the road with it
       found = recorded_misses(scenario, manifest, {role: by_task[(role, scenario["id"])] for role in builds}, commits)

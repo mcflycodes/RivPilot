@@ -58,7 +58,7 @@ and no privilege is needed beyond user namespaces):
   directory under the work directory. The directory above a path is not put back, and `/tmp` itself never is.
 - Nothing of the host's `/dev/shm` is ever put back. A tree, a recording or a work directory that lies there
   is refused, and the scenario is NOT RUN: `a replay is given nothing of the host's shared memory`. So is one
-  that is only reached through it: a link kept there says where the path goes, wherever that is. The path is walked as written: a `..` is taken where the links before it lead, so a way in and out again counts. The runner asks this of each tree, of `--manifest`, `--out` and `--work` as they were given, before it makes any of them real, and a run given such a place does not start; a recording the manifest names through such a place is handed to the replay as written, which is then refused, and a `params` file named so is not read. A result
+  that is only reached through it: a link kept there says where the path goes, wherever that is. The path is walked as written: a `..` is taken where the links before it lead, so a way in and out again counts. The runner asks this of each tree, of `--manifest`, `--out` and `--work` as they were given, before it makes any of them real, and a run given such a place does not start. It asks the same of every place it works out for itself, before it writes anything anywhere: `OUT/work` when `--work` is not given, and below the work directory the directory of each build and of each replay, any of which may be there already as a link. Each replay asks once more of its own directory before it makes it; a recording the manifest names through such a place is handed to the replay as written, which is then refused, and a `params` file named so is not read. A result
   kept from an earlier run is not taken for such a replay either: one list names every place a replay is
   given (its output, the worker, the build's interpreter and the installation it resolves to, the
   recordings, the tree, the wrapper), and it is looked at before a replay is started and before anything
@@ -616,7 +616,10 @@ message shows with a range that is not a number was not measured, and an output 
 where one build alone shows it. The gap behind a vehicle is followed to the moment the recorded truck moves
 off, or the window ends, wherever in a step that moment lies. And two builds have read one recording only
 when they have alike everything a window reads of it: where the sample in force when the window begins is not
-valid, the last valid one before it is read, and is compared; so is the recorded curvature.
+valid, the last valid one before it is read, and is compared; so is the recorded curvature. That sample is
+read like any other. In every series a window reads, what it says has to be a number, and it has to have been
+measured within half a second of the window's start, which is the longest a series may go without a sample
+inside the window. A first step that holds something else is `INVALID`.
 
 What is judged of an approach ends at a moment, and nothing a source sent after it is evidence of it: where the
 driver took over between two steps, the radar's message in force at that moment is what the step that follows
@@ -763,6 +766,21 @@ to a different situation from the recorded one, and its request on the recorded 
 Differences under 0.1 m/s² are treated as replay noise. The difference is taken against the recording build's
 own delivered request, read from the recorded frames, and exists only while that build had a request in
 force. A build that has no request in force delivers zero there.
+
+What a build asks for changes its speed and position from then on, and nothing before. A step is judged with
+what the build's requests up to the step before had given it. A message of the radar, and a takeover that falls
+between two steps, are judged at their own moment, with what the requests up to two steps before had given it:
+the request after that had been in force for part of a step, and that part is not reckoned. Where the requests
+since would make the build faster or further along, that counts instead. So nothing a build asks for after the
+radar saw a vehicle, or after the driver took over, makes the approach to that moment better, and a later
+request can still make it worse.
+
+A build's position never goes backwards. What it gained on the recorded truck is dropped after four seconds
+with the request that gained it, but only as far as the build still moves forward in that step. And once the
+recorded truck has come to rest, ground a build covered before it last stood still is not dropped at all: a
+build that creeps, stands, and creeps again starts the second creep where the first ended, however long after.
+Behind a standstill, what set a build creeping and the braking that ended the creep are dropped together, so a
+creep that is over does not slow a later one or set the build moving again.
 
 The required deceleration is not judged below 3 m/s: the formula has no meaning at walking pace. The gap to
 the vehicle ahead is followed at any speed, through the time the recorded truck stands, until it moves off
@@ -960,7 +978,13 @@ its build read of the road. The miss it shows is kept, the other build's read do
 where the two builds read the recording differently both reads are shown, as in a run that was judged. An
 output that does not open as an archive of arrays is refused as soon as the worker is done (`the replay output
 could not be read`), so it is never kept; and a kept one that does not open is not taken again with `--reuse`,
-where no worker would read the road for it: its build is replayed. The
+where no worker would read the road for it: its build is replayed. That goes for whatever the bytes are: one
+array by itself, an archive that holds text or anything else that is not an array of numbers, one cut short.
+None of them is an error of the run. Nor is a result that cannot be written where results are kept, on a full
+disk for one: the replay is not taken (`the replay's result could not be written where results are kept`),
+neither half of the pair stays, the scenario is NOT RUN, and what the worker read of the road is reported. A
+replay whose directory cannot be made at all has no worker and no read of the road; the scenario is NOT RUN on
+what the other build read. The
 recording's side is taken only from a worker that said it read the recording to its end. With it the worker
 leaves a receipt, written in one step, that names the run, the kept file and the recording bytes: a worker that
 is killed while it replays writes no result, and the receipt is what vouches for what it kept. What a failed
@@ -1084,7 +1108,16 @@ is private to the user, sits in the run's own directory and is removed when the 
   assumes for its process, a few milliseconds. The real time a process took on the road is not replayed.
 - **Standing still is open loop too.** A build that asks for less braking than the recording while the
   recorded truck stands is modelled as rolling, for up to four seconds. That is the safe reading, and it can
-  fail a build whose only change is a weaker hold at standstill.
+  fail a build whose only change is a weaker hold at standstill. A build that keeps rolling is ahead by what it
+  rolled in the last four seconds, and no more; one that has stood still since is where it stood.
+- **Under way, a difference is dropped half by half.** A build that was faster for a while and then slower by
+  as much is back at the recorded speed. Four seconds on, the first half is dropped before the second, and
+  between the two the build is taken to be slower and further back than the recorded truck (faster and further
+  along, where it braked first). Its request does not differ at that time. The gate does not correct this
+  while the truck moves; it does once the recorded truck stands (see [Required deceleration](#required-deceleration)).
+- **Part of a step is not reckoned.** A request that had been in force for less than a step when the radar saw
+  a vehicle, or the driver took over, is counted as not yet in force where it would help the build, and as in
+  force for the whole step where it would not.
 - **Identification numbers are recognised by shape, and by value once a worker has read the recording.**
   Until a worker has named the car's number, text of the standard 17 characters standing on its own is
   replaced, and so is every longer run of letters and digits that could hold one. That costs other long

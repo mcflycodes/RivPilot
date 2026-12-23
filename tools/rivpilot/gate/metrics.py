@@ -26,6 +26,7 @@ NAN = float("nan")
 
 ONSET_ACCEL = -0.5        # m/s^2, a braking request counts from here
 ONSET_HOLD_S = 0.25       # s it has to stay there
+STANDING = 1e-9           # m/s, a projected truck no faster than this stands (sums of requests do not come to exactly zero)
 HORIZON_S = 4.0           # s, how long a difference in the acceleration request is carried in a recorded stop
 TTC_CAP = 30.0            # s, time to collision is reported up to here
 REQUEST_FLOOR = 0.1       # m/s^2, request differences below this are replay noise
@@ -798,11 +799,21 @@ def series_problems(sig: Signals, prefix: str, name: str, columns: tuple[str, ..
     out.append(f"{what} starts the window on a sample that is {t0 - before[-1]:.2f} s old")
   # and it is held into the window like any sample of it: what it holds has to be a value too
   inside = in_force(t, t0, t1)
+  # Every sample the window reads, and not only those in force in it. Where the one in force when the window
+  # begins is not a measurement, the first steps hold the last before it that is (see held, consumed): that one
+  # is read like any other, so what it says has to be a value, and it has to be a recent one.
+  read = consumed(sig, prefix, name, t0, t1)
+  sound = vouched(sig, prefix, name)
+  first = np.flatnonzero(t <= t0)[-1:]  # (the one in force when the window begins: the last of its time)
+  if len(first) and not sound[first[0]]:
+    earlier = np.flatnonzero((t <= t0) & sound)
+    if len(earlier) and ns_of(t0) - ns(t[earlier[-1]]) > ns_of(MAX_GAP_S):
+      out.append(f"{what} starts the window on a measurement that is {t0 - t[earlier[-1]]:.2f} s old: the messages since are not valid")
   for column in columns:
     _, values = sig.raw(prefix, name, column)
     if len(values) != len(t):
       out.append(f"{what} has no {column}")
-    elif not np.isfinite(values[inside]).all():
+    elif not np.isfinite(values[read]).all():
       out.append(f"{what}/{column} is not finite")
   for column, meaning in (("msgValid", "messages not valid"), ("canValid", "CAN not valid"), ("ok", "frames with a wrong length or checksum")):
     _, values = sig.raw(prefix, name, column)
@@ -1348,6 +1359,11 @@ def departure(scene: Scene, request: np.ndarray) -> tuple[np.ndarray, np.ndarray
   seconds. Past that the build would have been reacting to a different situation than the recorded one, and
   what it asked for on the recorded inputs says nothing more.
 
+  How far along it is follows from the speed: what it is faster or slower by, step by step, carried for the
+  same HORIZON_S seconds (ahead). One thing is not undone when those seconds are over, and that is ground the
+  build has covered: a truck is never further back than it was, and one that has stood still stands where it
+  came to stand.
+
   The difference is carried wherever the recording build had a request in force, whatever this build does
   there: a build that is not controlling, or sends nothing, asks for zero and is measured against the
   recorded request like any other. Where the recording build had none (the driver was driving), the recorded
@@ -1368,14 +1384,31 @@ def departure(scene: Scene, request: np.ndarray) -> tuple[np.ndarray, np.ndarray
   # travelled nothing in that half, and a build that brakes harder cannot have travelled less than nothing
   # there. Taken off the speed the step holds, for the whole step, the build would be projected backwards over
   # the half the truck stood in, and that distance would then be room for a creep that came later.
+  #
+  # Once the recorded truck has come to rest, a build is faster than it only by creeping, and whatever braking is
+  # still carried there is braking that slowed a creep or ended it. When what set the build creeping is past the
+  # horizon, the braking that undid it goes with it: the oldest still carried, as much of it as there was of the
+  # other. Dropped by itself, a creep that ended more than four seconds ago would do two things nothing asked
+  # for. It would take its speed off a creep that is going on now. And the braking that ended it, dropped in
+  # its turn a moment later, would set the build moving again, for as long as a later creep is still carried.
   n = int(round(HORIZON_S * GRID_HZ))
   applied = extra_accel * DT
   extra_speed = np.zeros(len(applied))
   recorded = scene.slowest
+  resting_from = len(applied) if scene.rest is None else int(scene.rest)
   carried_speed = 0.0
   for k in range(len(applied)):
     if k - n >= 0:
       carried_speed -= applied[k - n]  # past the horizon
+      undone = applied[k - n] if k >= resting_from else 0.0
+      j = k - n + 1
+      while undone > 0.0 and j < k:
+        if applied[j] < 0.0:
+          struck = min(-applied[j], undone)
+          applied[j] += struck
+          carried_speed += struck
+          undone -= struck
+        j += 1
     carried_speed += applied[k]
     below = -(recorded[k] + carried_speed)
     j = k
@@ -1387,7 +1420,57 @@ def departure(scene: Scene, request: np.ndarray) -> tuple[np.ndarray, np.ndarray
         below -= struck
       j -= 1
     extra_speed[k] = max(carried_speed, -recorded[k])
-  return extra_speed, carried(extra_speed, HORIZON_S)
+  return extra_speed, ahead(scene, extra_speed)
+
+
+def ahead(scene: Scene, extra_speed: np.ndarray) -> np.ndarray:
+  """How much further along than the recorded truck a build is at the end of every step, from how much faster it
+  is at each: what it gained in the last HORIZON_S seconds (carried), except that it never goes backwards.
+
+  What a build gained HORIZON_S seconds ago is dropped, as what it asked for then is. Dropped as it stands, that
+  takes the build back over ground it has covered: a build that crept forward behind a standing vehicle and has
+  stood since would be back where the recorded truck stands four seconds later, and a second creep would start
+  from there, with the room of the first to use again. So two things hold whatever is dropped.
+
+  - The build is never further back than it was. What is dropped in a step is dropped only as far as the build
+    still moves forward in that step: it goes forward by less, down to not at all. While the truck is under way
+    that is all of it and nothing changes. A build that keeps rolling behind a standstill, for as long as its
+    request differs, is ahead by what it rolled in the last HORIZON_S seconds, as before.
+  - Once the recorded truck has come to rest, ground a build covered before it last stood still is not dropped
+    at all. It stood there. What it rolls afterwards begins where it stood, however soon or late.
+
+  What a build stayed behind by is dropped as before: that puts it forward again, which is the safe reading.
+  With the recorded truck's own travel this is where the build is: see position."""
+  n = int(round(HORIZON_S * GRID_HZ))
+  step = recorded_steps(scene)
+  resting_from = len(extra_speed) if scene.rest is None else int(scene.rest)
+  out = np.zeros(len(extra_speed))
+  so_far, stood = 0.0, -1
+  for k in range(len(extra_speed)):
+    gained = extra_speed[k] * DT
+    dropped = extra_speed[k - n] * DT if k >= n else 0.0
+    if dropped > 0.0:
+      dropped = 0.0 if k >= resting_from and stood > k - n else min(dropped, max(step[k] + gained, 0.0))
+    so_far += gained - dropped
+    out[k] = so_far
+    if scene.slowest[k] + extra_speed[k] <= STANDING:
+      stood = k
+  return out
+
+
+def recorded_steps(scene: Scene) -> np.ndarray:
+  """What the recorded truck travels from each step to the next (from the last, in the step after it), by the
+  car's own samples (Scene.travelled)."""
+  if len(scene.grid) == 0:
+    return np.zeros(0)
+  last = int(ns(scene.grid)[-1])
+  return np.diff(np.concatenate((scene.travelled, [scene.travelled[-1] + scene.covered(last, last + STEP_NS)])))
+
+
+def position(scene: Scene, extra_travel: np.ndarray) -> np.ndarray:
+  """Where a build is at the end of every step, in metres from where the recorded truck was at the window's first
+  step: the recorded travel and what the build is ahead of it by. It never decreases."""
+  return scene.travelled + recorded_steps(scene) + extra_travel
 
 
 def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float) -> dict[str, float]:
@@ -1532,10 +1615,30 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float) -> dict[str, floa
       # reckoned from its travel: a truck that creeps below the speed it is at rest under is not standing)
       # (by the car's own valid samples, as its speed changes between them: see Scene.covered)
       travel[last] += scene.covered(int(ns(grid)[last]), int(ns(grid)[last]) + int(round(left * 1e9)))
-  gaps = rooms - travel[at]
-  rooms = rooms - extra_travel[at]
-  closings = closings + extra_speed[at]
-  speeds = own_speeds + extra_speed[at]
+  # What a build asks for changes how fast and how far along it is from then on, and nothing before. extra_speed
+  # and extra_travel at a step are what the build has by the end of it, the step's own request included. The step
+  # itself is judged at its own time, when that request has only just come into force: the build has what its
+  # requests up to the step before gave it. A message of the radar is judged at the moment it was sent, up to
+  # a step before the step it counts for: the request of the step before that one had been in force for a part
+  # of a step by then, and what that part comes to is not reckoned, so the build has what its requests up to two
+  # steps before gave it. The same goes for the last step of what is judged, where that ends at a moment before
+  # the step (the driver took over: the step is given what was in force at that moment). Of these, and of what
+  # the steps since would make of it, the worst counts: the fastest, and the furthest along. So nothing a build
+  # asks for after a moment makes the approach to that moment better, and nothing is judged more leniently than
+  # with the step's own figure.
+  between = np.arange(len(at)) >= len(grid)  # (the radar's own messages follow the steps: see observed)
+  if len(grid) and int(scene.eval_ns) < int(ns(grid)[end]):
+    between[end] = True
+
+  def by_then(values):
+    def worst(steps_back):
+      return np.max([np.concatenate((np.zeros(back), values))[:len(values)] for back in range(steps_back + 1)], axis=0)
+    return np.where(between, worst(2)[at], worst(1)[at])
+
+  gaps = rooms - by_then(travel)
+  rooms = rooms - by_then(extra_travel)
+  closings = closings + by_then(extra_speed)
+  speeds = own_speeds + by_then(extra_speed)
 
   # Braking is a request in force at or below ONSET_ACCEL that holds. Letting go for less than BRAKE_GAP_S
   # does not end it; letting go for longer does, and what follows is a new braking.
