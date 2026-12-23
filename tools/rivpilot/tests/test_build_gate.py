@@ -15462,46 +15462,123 @@ class TestAReleaseIsNotClearedOnGroundThatWasLetGo(unittest.TestCase):
           self.assertEqual(self.verdicts(results, self.ORDINARY), ["PASS"] * 4)
           self.assertEqual(self.verdicts(results, self.RELEASE), ["INVALID"] * 4)
 
-  def test_a_miss_the_baseline_has_as_well_is_known_only_as_far_as_it_is_shown_to_be(self):
-    """The stop as recorded leaves 2.897 m: 103 mm into the three metres, for the recording build and for any
-    build that changes nothing. That is a known miss: it does not fail the scenario unless strict, with a
-    release or without, and stays so here. A known miss is known while the candidate is no further past the
-    limit than the baseline, within the tolerance (0.5 m). The build that gained 225 mm and had them let go is
-    328 mm in with them put back: within it, known, cleared as before. The build that is 0.10 m/s faster for good
-    is 1.2 m in with what was let go: not the known miss, on anything shown. INVALID for a release where it
-    passed as known, a pass as known without one, and strict fails it either way with this said beside it."""
+  def test_three_metres_let_go_are_asked_for_whatever_the_scenario_makes_of_the_figure(self):
+    """Whether the three metres were there does not depend on how the scenario classes the figure. On stops whose
+    gap is the fixture's (constructed), for the recording build and for the candidate alike, with the candidate
+    having gained 0.225 m that the figure let go, or having changed nothing; under the limit as it is, under two
+    that ask for more (a quarter of a metre over, or 3.25 m to stay free), and under two that ask for less. A
+    scenario that asks for more than the gap makes the figure a miss, and a miss both builds have a known one:
+    3.125 m, 2.9 m with the gain put back, passed a release that way, not strict, where the limit as it is
+    refused it. What is expected here is reckoned from the gaps alone:
+
+    - without a release: a pass where the figure meets what the scenario asks, and a known miss where it does
+      not (which strict fails). Nothing else, whatever was let go;
+    - for a release, the same, and INVALID where that would be a pass and the gain took a gap of three metres or
+      more under three metres, or took a figure that meets the scenario's limit under that limit, or (where the
+      scenario asks for less) further under three metres than the figure is.
+
+    Exactly three metres with the gain put back is three metres. Declared or not is the same throughout."""
+    asks = {"as it is": ({}, 3.0), "a quarter of a metre over": ({"lead_clearance_min_m": {"min": 0.25}}, 3.25),
+            "3.25 m to stay free": ({"min_stop_gap_m": 3.25}, 3.25), "a limit of -1 m": ({"lead_clearance_min_m": {"min": -1.0}}, 2.0),
+            "2 m to stay free": ({"min_stop_gap_m": 2.0}, 2.0)}
+    # (the gap by construction, and what it is with the 0.225 m put back: given, not taken from the comparison)
+    stops = ((3.125, 2.9), (3.225, 3.0), (3.225 - 1e-9, 3.0 - 1e-9), (3.3, 3.075), (3.5, 3.275), (2.9, 2.675), (2.5, 2.275), (2.2, 1.975))
+    seen = set()
+    for gap, with_gain in stops:
+      sc, base = self.constructed(gap)
+      for gained in (False, True):
+        cand = self.asked(base, *self.GAIN) if gained else copy(base)
+        restored = with_gain if gained else gap
+        figures = metrics.with_what_was_let_go(Signals(cand), sc, {"min_stop_gap_m": 3.0})
+        self.assertAlmostEqual(figures["lead_gap_min_m"], restored, delta=1e-12)
+        self.assertEqual(figures["lead_gap_min_m"] >= 3.0, restored >= 3.0)
+        for name, (bounds, asked_for) in asks.items():
+          with self.subTest(gap=gap, gained=gained, asks=name):
+            meets = gap >= asked_for
+            unsaid = gained and ((gap >= 3.0 and restored < 3.0) or (meets and (restored < 3.0 or restored < asked_for)))
+            results = self.judged_under(sc, base, cand, bounds, "scenario")
+            for (declared, strict, release), result in results.items():
+              fails = strict and not meets
+              self.assertEqual(result["verdict"], "FAIL" if fails else "INVALID" if release and unsaid else "PASS", (declared, strict, release))
+              self.assertEqual(metric(result, "lead_gap_min_m")["candidate"], gap)
+              self.assertEqual((result["invalid"], result["moved"], result["worsened"]), ([], [], []))
+              self.assertEqual(result["out_of_bounds"], [] if meets else ["lead_clearance_min_m"])
+              self.assertEqual(result["bounds"], "PASS" if meets else "FAIL" if strict else "KNOWN")
+              self.assertEqual(len(result["inconclusive"]), int(release and unsaid))
+              if release and unsaid:
+                self.assertIn("holds, only" if meets else "is a miss the baseline has as well, only", result["inconclusive"][0])
+            seen.add((meets, gap >= 3.0, restored >= 3.0, gained, unsaid))
+    # (the cases that have to be among them: the known miss over three metres that the gain takes under, and that it
+    # does not; the one under three metres already; each with nothing let go; and each of those where the figure holds)
+    for needed in ((False, True, False, True, True), (False, True, True, True, False), (False, False, False, True, False),
+                   (False, True, True, False, False), (False, False, False, False, False), (True, True, False, True, True),
+                   (True, True, True, True, False), (True, True, True, True, True), (True, False, False, True, True), (True, False, False, False, False)):
+      self.assertIn(needed, seen)
+    # The reviewed stop by name. 3.125 m for both builds, 2.9 m with the gain put back: INVALID for a release as the
+    # limit is, and no less so under a limit that asks for a quarter of a metre more (not strict: a known miss, which
+    # passed; strict fails it as it did, with the three metres said beside it).
+    sc, base = self.constructed(3.125)
+    cand = self.asked(base, *self.GAIN)
+    for name in ("as it is", "a quarter of a metre over", "3.25 m to stay free"):
+      with self.subTest(reviewed=name):
+        results = self.judged_under(sc, base, cand, asks[name][0], "scenario")
+        # (not strict, without and for a release; strict, without and for a release)
+        verdicts = ["PASS", "INVALID", "PASS", "INVALID"] if name == "as it is" else ["PASS", "INVALID", "FAIL", "FAIL"]
+        for declared in (False, True):
+          self.assertEqual([results[(declared, strict, release)]["verdict"] for strict in (False, True) for release in (False, True)], verdicts)
+          self.assertEqual([len(results[(declared, strict, release)]["inconclusive"]) for strict in (False, True) for release in (False, True)],
+                           [0, 1, 0, 1])
+        self.assertIn("with it put back the gap is 2.9 m, under the 3 m a release needs whatever limit or setting the scenario has",
+                      results[(False, False, True)]["inconclusive"][0])
+
+  def test_a_miss_of_the_figure_itself_is_judged_as_in_any_run(self):
+    """What the three metres do not reach, pinned as it is. A gap under three metres by the figure, missed by the
+    recording build and the candidate alike, is a known miss: it does not fail the scenario unless strict, with a
+    release or without. Known means the candidate is no further past the limit than the baseline within the
+    tolerance (0.5 m), by the figures, and what was let go is not put back into that: the build that is 0.10 m/s
+    faster for good stands 1.2 m into the three metres with it, by nothing the figures show, and is a known miss
+    for a release as the build that changed nothing is. (A limit of the model and of the rule: stated in the
+    document, and not decided otherwise.)
+
+    A miss the candidate alone has fails in every mode, and so does a known one it makes worse on the figure.
+    Where its gap was three metres or more by the figure and is under with what was let go, that is said beside
+    the failure for a release, and the verdict is the failure."""
     sc, base = self.approach(gap=2.9)
-    for name, spans, short_by, release in (("same", (), -0.102875, "PASS"), ("gain", self.GAIN, -0.327875, "PASS"),
-                                           ("for good", (self.GIVEN_BACK,), -1.227375, "INVALID")):
+    for name, spans, short_by in (("same", (), -0.102875), ("gain", self.GAIN, -0.327875), ("for good", (self.GIVEN_BACK,), -1.227375)):
       with self.subTest(name=name):
         cand = self.asked(base, *spans)
         results = self.judged(sc, base, cand)
         self.assertAlmostEqual(self.with_it(sc, cand), short_by, places=9)
         for declared in (False, True):
-          self.assertEqual([results[(declared, strict, rel)]["verdict"] for strict in (False, True) for rel in (False, True)],
-                           ["PASS", release, "FAIL", "FAIL"])
+          self.assertEqual([results[(declared, strict, rel)]["verdict"] for strict in (False, True) for rel in (False, True)], ["PASS", "PASS", "FAIL", "FAIL"])
         for mode, result in results.items():
           self.assertAlmostEqual(self.clearance(result), -0.102875, places=9)
           self.assertAlmostEqual(metric(result, "lead_gap_min_m")["candidate"], 2.897125, places=9)
-          self.assertEqual((result["out_of_bounds"], result["existing"], result["worsened"], result["invalid"]),
-                           (["lead_clearance_min_m"], ["lead_clearance_min_m"], [], []))
+          self.assertEqual((result["out_of_bounds"], result["existing"], result["worsened"], result["invalid"], result["inconclusive"]),
+                           (["lead_clearance_min_m"], ["lead_clearance_min_m"], [], [], []))
           self.assertEqual(result["bounds"], "FAIL" if mode[1] else "KNOWN")
-          self.assertEqual(len(result["inconclusive"]), int(mode[2] and release == "INVALID"))
-    said = self.judged(sc, base, self.asked(base, self.GIVEN_BACK))[(False, False, True)]["inconclusive"][0]
-    self.assertIn("lead_clearance_min_m (-0.102875 m: what is over of the gap beyond the 3 m that has to stay free) is a miss the baseline has as well", said)
-    self.assertIn("with it put back the gap is 1.772625 m and -1.227375 m is over of it, further past the limit than the baseline (-0.102875 m)", said)
-    # (by the tolerance itself, with the figure handed in: half a metre further in than the baseline is known, more is not)
-    cand = self.asked(base, self.GIVEN_BACK)
-    nominal = self.clearance(evaluate(sc, base, cand, commits=self.COMMITS))
-    for further, release in ((0.25, "PASS"), (0.5, "PASS"), (0.5 + 1e-9, "INVALID"), (math.nan, "INVALID")):
-      figures = {"lead_gap_min_m": 3.0 + nominal - further, "lead_clearance_min_m": nominal - further}
-      with self.subTest(further=further), mock.patch.object(metrics, "with_what_was_let_go", return_value=figures):
-        results = self.judged(sc, base, cand)
-        self.assertEqual([results[(False, strict, rel)]["verdict"] for strict in (False, True) for rel in (False, True)], ["PASS", release, "FAIL", "FAIL"])
+    # (the figures with what was let go are not asked for there at all)
+    with mock.patch.object(metrics, "with_what_was_let_go", side_effect=AssertionError("not asked")):
+      self.assertEqual(self.verdicts(self.judged(sc, base, self.asked(base, self.GIVEN_BACK)), self.RELEASE), ["PASS", "FAIL", "PASS", "FAIL"])
     # (a miss the candidate makes worse on the figure itself fails in every mode, as it did, and is not made inconclusive)
     results = self.judged(sc, base, self.asked(base, (self.roll[0], self.roll[0] + 6.0, 0.60)))
     self.assertEqual(self.verdicts(results, self.ORDINARY + self.RELEASE), ["FAIL"] * 8)
     self.assertEqual({(tuple(result["worsened"]), tuple(result["inconclusive"])) for result in results.values()}, {(("lead_clearance_min_m",), ())})
+    # A miss the candidate alone has, under a limit that asks for a quarter of a metre over three: 3.29 m as recorded
+    # meets it, and the candidate that gained 0.225 m and rolls 75 mm after the stop stands at 3.215 m by the figure,
+    # which misses it, and at 2.990 m with the gain put back. FAIL in all eight, and for a release the three metres
+    # are said beside it.
+    sc, base = self.constructed(3.29)
+    cand = self.asked(base, *self.GAIN, self.roll)
+    results = self.judged_under(sc, base, cand, {"lead_clearance_min_m": {"min": 0.25}}, "scenario")
+    self.assertEqual(self.verdicts(results, self.ORDINARY + self.RELEASE), ["FAIL"] * 8)
+    for mode, result in results.items():
+      self.assertAlmostEqual(metric(result, "lead_gap_min_m")["candidate"], 3.21525, places=9)
+      self.assertEqual((result["out_of_bounds"], result["existing"], result["bounds"]), (["lead_clearance_min_m"], [], "FAIL"))
+      self.assertEqual(len(result["inconclusive"]), int(mode[2]))
+    said = results[(False, False, True)]["inconclusive"][0]
+    self.assertIn("is missed, only as far as", said)
+    self.assertIn("with it put back the gap is 2.99025 m, under the 3 m a release needs", said)
 
   def test_speed_that_is_no_longer_carried_counts_to_the_moment_wherever_the_steps_fall(self):
     """A build 0.10 m/s faster from 6.5 s on, for good: the figure forgets it four seconds later, and what was

@@ -1053,17 +1053,21 @@ the build may be further along by than the figures have it:
 The figures stay what they are. They are compared with the baseline's, held to their limits and reported in
 every run, with `--release` and without, and nothing else that is measured changes. But a gap that holds only
 because that way forward was let go is not room shown to have been there, and a release is not cleared on it.
-Under `--release`, where the candidate's clearance meets its limit, the gap is worked out once more with what
-was let go put back, and two things are asked of it:
+Under `--release` the candidate's gap is worked out once more with what was let go put back, and two things
+are asked of it, each by itself:
 
-- **Three metres of gap, whatever the scenario says.** With what was let go put back, the gap itself has to be
-  3 m or more. This is a gap in metres and it is fixed: no `min_stop_gap_m`, no limit on
-  `lead_clearance_min_m` (lower, without a least value, or optional) and nothing else a manifest or a scenario
-  holds moves it. A scenario that asks for less than three metres is judged on the figure by what it asks, in
-  any run; a release is held to three metres with what was let go put back all the same.
-- **The scenario's own limit, where it asks for more.** The clearance with what was let go put back has to
-  meet the limit the scenario has. One that keeps 3.25 m free, or asks for a quarter of a metre over, is held
-  to that.
+- **Three metres of gap, whatever the scenario makes of the figure.** A gap that is 3 m or more by the figure
+  has to be 3 m or more with what was let go put back. This is a gap in metres and it is fixed: no
+  `min_stop_gap_m`, no limit on `lead_clearance_min_m` (lower, higher, without a least value, or optional) and
+  nothing else a manifest or a scenario holds moves it. Nor does how the scenario classes the figure: a
+  clearance that meets its limit, one that misses it, and one that misses it as the baseline does (a known
+  miss) are asked the same. A scenario that keeps 3.25 m free makes a gap of 3.125 m a miss, and a known one
+  where the baseline stands there too; the three metres with what was let go put back are asked for all the
+  same.
+- **The scenario's own limit, where the clearance meets it on the figure.** The clearance with what was let go
+  put back has to meet that limit too: a scenario that keeps 3.25 m free, or asks for a quarter of a metre
+  over, is held to that. And the gap has to be 3 m or more with it, also where the scenario asks for less
+  than three metres and the figure is under them already.
 
 Where either is missed, the scenario is inconclusive and its verdict is `INVALID`. The report says so, with the
 gap and the clearance each by its name and the gap that has to stay free (`inconclusive` in `report.json`;
@@ -1078,18 +1082,22 @@ gap and the clearance each by its name and the gap that has to stay free (`incon
   figure itself. A build is never further forward, by a truck that keeps every difference for good and only
   never drives backwards, than this has it.
 - Where nothing was let go at the smallest gap, there is nothing to put back: the figures are the metrics, and
-  the scenario's limit has judged them. Beside a known miss (below), that is the one case in which a release
-  passes on less than three metres of gap: a scenario that asks for less, and a build that let nothing go. It
-  is the scenario's doing and shows in its bounds.
-- **A known miss is known only as far as it is shown to be.** A clearance the baseline misses as well does not
-  fail the scenario while the candidate is no further past the limit than the baseline, within the metric's
-  tolerance. Under `--release` the same is asked with what was let go put back: where the candidate is
-  further past the limit than that, the scenario is inconclusive. (`--strict` fails a known miss in any case.)
+  the scenario's limit has judged them. So a scenario that asks for less than three metres, with a build that
+  let nothing go, passes a release on less than three metres of gap. It is the scenario's doing and shows in
+  its bounds.
+- **A gap that is under three metres by the figure itself is judged as in any run.** Where its clearance is
+  missed, that is out of bounds, and nothing more is asked here. Where the baseline misses it as well and the
+  candidate is no further past the limit, within the metric's tolerance, it is a known miss, which does not
+  fail the scenario unless `--strict` (see [Verdicts](#verdicts)), with a release as
+  without. What was let go is not put back into that comparison. So a build that the figures have as far in
+  as the baseline, and that is further in by more than the tolerance only with what was let go put back,
+  passes a release that is not strict, as a known miss. This is a limit of the rule, kept as it was; a
+  release that must not rest on known misses is run with `--strict`.
 - What fails by itself fails. A clearance that is missed on the figure and is not known, or is made worse on
-  the figure, is out of bounds as in any run, and is not made inconclusive: that the build stayed behind
-  earlier is not credited, there as here. A scenario with a change that was not declared, or a limit that is
-  missed and fails it, stays `FAIL`; the inconclusive gap is listed beside that. Inconclusive is what an
-  otherwise passing scenario is.
+  the figure, is out of bounds as in any run: that the build stayed behind earlier is not credited, there as
+  here. A scenario with a change that was not declared, or a limit that is missed and fails it, stays `FAIL`;
+  an inconclusive gap is listed beside that. `INVALID` for this reason is what an otherwise passing scenario
+  is, and a known miss that does not fail the scenario is one of those.
 - Without `--release` nothing is inconclusive. Such a run compares two builds and says what the figures say.
 
 This can leave a release inconclusive on a build that had the room: one that was slower for a while, more than
@@ -1290,7 +1298,10 @@ is private to the user, sits in the run's own directory and is removed when the 
   are left as they are for that. A release does not rest on them where it matters: a gap behind a vehicle that
   is three metres, or what the scenario asks for beyond that, only without the way forward that was let go is
   inconclusive under `--release` (see
-  [Room that was only let go](#room-that-was-only-let-go)).
+  [Room that was only let go](#room-that-was-only-let-go)). One thing that leaves open: a gap that is under
+  three metres by the figure already, missed by the baseline as well, is a known miss on the figures alone, and
+  what was let go is not put back to ask whether the candidate is further in than the baseline. Only
+  `--strict` refuses that.
 - **Part of a step is not reckoned.** A request that had been in force for less than a step when the radar saw
   a vehicle, or the driver took over, is counted as not yet in force where it would help the build, and as in
   force for the whole step where it would not.
@@ -1423,14 +1434,23 @@ it.
 The three metres have tests of their own. Seven limits and settings a manifest may hold that ask for less (a
 limit of -1 m, one with no least value, an optional one, 2.9 m, 2 m or nothing to stay free, and less to stay
 free with a limit below that), set by the scenario and by the manifest: each passes without a release and none
-clears one. A scenario that asks for less and a build that let nothing go pass on the figure, as stated above. On a stop whose gap is the
-fixture's by construction, to the bit, with a gain whose ground is known in closed form: exactly three metres
-with it put back is cleared, one nanometre less is not, under each of those seven as well. The comparison with
-the two figures handed to it: three metres and the largest number below, a limit that asks for more at exactly
-what it asks for, and figures that are no numbers. A scenario that asks for more than three metres is held to
-that. A known miss within the tolerance with what was let go stays known, one beyond it is inconclusive, and one
-made worse on the figure fails. And speed no longer carried is counted to the moment the hold ends at, with
-the window's steps on the car's samples and between them.
+clears one. A scenario that asks for less and a build that let nothing go pass on the figure, as stated above.
+On a stop whose gap is the fixture's by construction, to the bit, with a gain whose ground is known in closed
+form: exactly three metres with it put back is cleared, one nanometre less is not, under each of those seven as
+well. The comparison with the two figures handed to it: three metres and the largest number below, a limit that
+asks for more at exactly what it asks for, and figures that are no numbers. A scenario that asks for more than
+three metres is held to that.
+
+That the three metres do not depend on how the figure is classed has a test over eight such stops (both builds
+at the same gap, from 2.2 m to 3.5 m, three metres with the gain put back and a nanometre under among them),
+the candidate with the gain or without, five limits and settings (as it is, two that ask for more, two for
+less) and all eight modes, with the verdicts reckoned from the gaps alone: a known miss whose gap is three
+metres or more and under them with the gain put back is inconclusive for a release as a pass would be, one
+that stays at three metres is not, one with nothing let go is not, and strict fails each of them. A gap under
+three metres by the figure that both builds miss stays a known miss with whatever was let go, which is the
+limit stated above, and a miss the candidate alone has, or makes worse, fails in every mode. And speed no
+longer carried is counted to the moment the hold ends at, with the window's steps on the car's samples and
+between them.
 
 One test replays a real, public recording of a stock truck with both builds set to this tree. It needs a
 built tree and the network, so it runs only when asked for:
