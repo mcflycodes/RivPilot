@@ -557,7 +557,9 @@ def clearance_unsaid(checks: list[dict], figures: Mapping, cand: Signals, scenar
 
 
 READ_BY = {"by the times": "with each message of the radar, the rest and each step of the hold taken at its own time",
-           "to the moving off": "in the window that ends where the recorded truck moves off"}
+           "to the moving off": "in the window that ends where the recorded truck moves off",
+           "at the moments": "with what the build has at the very moment of each step, each message of the radar, the rest and the end of the hold"}
+CONTACT = "lead_contact"
 
 
 def clearance_read_otherwise(checks: list[dict], base: Signals, cand: Signals, scenario: Mapping, settings: Mapping, tolerances: Mapping,
@@ -580,7 +582,8 @@ def clearance_read_otherwise(checks: list[dict], base: Signals, cand: Signals, s
   window's own figures refuse, and nothing they fail is made anything else: this is asked only of what would
   pass. The readings are the same for every window that holds the stop to the moment the recorded truck moves
   off, so the answer is."""
-  held_to = [check for check in checks if check["on"] == "replay" and check["metric"] in (CLEARANCE, GAP) and check["status"] in ("pass", "fail")]
+  # (what a gap decides: the gap, the clearance it leaves, and whether the build is at the vehicle)
+  held_to = [check for check in checks if check["on"] == "replay" and check["metric"] in (CLEARANCE, GAP, CONTACT) and check["status"] in ("pass", "fail")]
   if not held_to:
     return []
   theirs = {"baseline": metrics.clearance_readings(base, scenario, settings), "candidate": metrics.clearance_readings(cand, scenario, settings)}
@@ -604,7 +607,10 @@ def clearance_read_otherwise(checks: list[dict], base: Signals, cand: Signals, s
         why.append(f"{name} cannot be worked out")
       elif missed == "fail" and (strict or not known):
         how_missed = "as the baseline does, which strict mode fails" if known else "further out than the baseline" if worsened else "and the baseline does not"
-        why.append(f"{name} is {metres(c, limit.get('min'))} m and misses its limit ({bound_text(limit)}), {how_missed}")
+        if name == CONTACT:
+          why.append(f"the build is at the vehicle or past it ({name}), {how_missed}")
+        else:
+          why.append(f"{name} is {metres(c, limit.get('min'))} m and misses its limit ({bound_text(limit)}), {how_missed}")
     why += [text.removesuffix(". A release is not cleared on that, whatever is declared")
             for text in clearance_unsaid(again, read["candidate"], cand, scenario, settings, with_it=read["candidate"].get("with", {}))]
     if why:

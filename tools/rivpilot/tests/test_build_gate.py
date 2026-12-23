@@ -18780,8 +18780,11 @@ class TestAStopIsClearedForAReleaseTheSameWhereverItsWindowEnds(unittest.TestCas
         self.assertAlmostEqual(gap, 2.79 + self.behind(13.16 if short else 13.17), places=9)
         self.assertAlmostEqual(with_it, gap - 0.225, places=9)
         read = self.readings(sc, base, build)
-        self.assertEqual(sorted(read), ["as measured", "by the times", "to the moving off"] if short else ["as measured", "to the moving off"])
+        self.assertEqual(sorted(read), ["as measured", "at the moments", *(["by the times"] if short else []), "to the moving off"])
         self.assertEqual(read["as measured"], (gap, with_it))
+        # (at the moment of the message the build is 0.21315 m behind, and at the moving off the gap is the same)
+        self.assertAlmostEqual(read["at the moments"][0], 2.79 + self.behind(13.175), places=9)
+        self.assertAlmostEqual(read["at the moments"][1], 2.79 + self.behind(13.175) - 0.225, places=9)
         other = read["by the times" if short else "to the moving off"]
         self.assertAlmostEqual(other[0], 2.79 + self.behind(13.17 if short else 13.16), places=9)
         self.assertAlmostEqual(other[1], other[0] - 0.225, places=9)
@@ -18791,22 +18794,26 @@ class TestAStopIsClearedForAReleaseTheSameWhereverItsWindowEnds(unittest.TestCas
         self.assertEqual(letters, "FFFFPIFF" if short else "FFFFPIPI")
         result = results[(True, False, True)]
         self.assertEqual((result["verdict"], result["invalid"], result["moved"], result["bounds"]), ("INVALID", [], [], "KNOWN" if short else "PASS"))
-        self.assertEqual(len(result["inconclusive"]), 1)
+        # (the longer window's own figures refuse it; the shorter one is refused by the times and at its moments)
+        self.assertEqual(len(result["inconclusive"]), 2 if short else 1)
         self.assertEqual("with each message of the radar, the rest and each step of the hold taken at its own time" in result["inconclusive"][0], short)
+        self.assertEqual("with what the build has at the very moment" in result["inconclusive"][-1], short)
         self.assertIn("whatever is declared", result["inconclusive"][0])
         # (and without a release the figures say what they said)
         self.assertEqual([results[(True, False, False)][key] for key in ("verdict", "inconclusive")], ["PASS", []])
 
   def test_three_metres_by_either_reading(self):
-    """The same stop by what the radar's message shows. By the times the gap is three metres from 2.7883 m on,
-    and as the window that ends at the moving off measures it from 2.7912 m on. Under both, it is a miss the
-    baseline has as well in every reading and every window: known, and a release that is not strict passes
-    as it did. From the first on there is none in any window, and in strict mode there is none at all."""
+    """The same stop by what the radar's message shows. At the moment of the message the gap is three metres from
+    2.78685 m on, by the times from 2.7883 m on, and as the window that ends at the moving off measures it
+    from 2.7912 m on. Under all three, it is a miss the baseline has as well in every reading and every
+    window: known, and a release that is not strict passes as it did. From the first on there is none in any
+    window, and in strict mode there is none at all."""
     build = (*self.LATER, *self.SLOWER)
+    self.assertAlmostEqual(3.0 - self.behind(13.175), 2.78685, places=12)
     self.assertAlmostEqual(3.0 - self.behind(13.17), 2.7883, places=12)
     self.assertAlmostEqual(3.0 - self.behind(13.16), 2.7912, places=12)
-    expected = {2.7869: ("FFFFPPFF", "FFFFPPFF"), 2.788299: ("FFFFPPFF", "FFFFPPFF"), 2.788301: ("FFFFPIFF", "FFFFPIPI"),
-                2.791199: ("FFFFPIFF", "FFFFPIPI"), 2.791201: ("FFFFPIPI", "FFFFPIPI")}
+    expected = {2.786849: ("FFFFPPFF", "FFFFPPFF"), 2.786851: ("FFFFPIFF", "FFFFPIFF"), 2.788299: ("FFFFPIFF", "FFFFPIFF"),
+                2.788301: ("FFFFPIFF", "FFFFPIPI"), 2.791199: ("FFFFPIFF", "FFFFPIPI"), 2.791201: ("FFFFPIPI", "FFFFPIPI")}
     for shows, (in_short, in_long) in expected.items():
       for window, where in self.WINDOWS.items():
         with self.subTest(shows=shows, window=window):
@@ -18864,12 +18871,13 @@ class TestAStopIsClearedForAReleaseTheSameWhereverItsWindowEnds(unittest.TestCas
         read = self.readings(sc, base, build)
         if end < 13.18:
           self.assertAlmostEqual(gap, 2.79 + self.behind(13.171), places=9)
-          self.assertEqual(sorted(read), ["as measured"])
+          self.assertEqual(sorted(read), ["as measured", "at the moments"])
         else:
           self.assertAlmostEqual(gap, 2.79 - 0.29 * 0.009 + self.behind(13.17), places=9)
-          self.assertEqual(sorted(read), ["as measured", "by the times"])
+          self.assertEqual(sorted(read), ["as measured", "at the moments", "by the times"])
           self.assertAlmostEqual(read["by the times"][0], 2.79 + self.behind(13.171), places=9)
           self.assertAlmostEqual(read["by the times"][1], 2.79 + self.behind(13.171) - 0.225, places=9)
+        self.assertAlmostEqual(read["at the moments"][0], 2.79 + self.behind(13.171), places=9)
         self.assertAlmostEqual(with_it, gap - 0.225, places=9)
         self.assertEqual(self.judged(sc, base, build)[0], "FFFFPIPI" if end < 13.18 else "FFFFPIFF")
         sc, base = self.stop(gap=2.7869, rest=13.171, off=None, end=end)
@@ -18906,7 +18914,8 @@ class TestAStopIsClearedForAReleaseTheSameWhereverItsWindowEnds(unittest.TestCas
     under where the gap is three metres. In every window that holds the stop to the moving off:
 
     - read by the times, and read to the moving off, the gap is the same number, by the figure and with what
-      was let go put back (where a window has no other reading of a kind, what it measures is that reading);
+      was let go put back (where a window has no other reading of a kind, what it measures is that reading),
+      and at its moments it is the same to the last digit;
     - a release that is not strict is cleared in all of them or in none, and so is a strict one;
     - and by the times the gap is the one a reference has that follows what the build asked for to the moments
       around the message and to the moving off (the class above), where the rest and the moving off lie in
@@ -18930,12 +18939,13 @@ class TestAStopIsClearedForAReleaseTheSameWhereverItsWindowEnds(unittest.TestCas
         for over in (0.0005, -0.0005, 0.004, -0.004):
           shows = round(3.0 + nearer + over, 6)
           with self.subTest(build=name, start=start, rest=rest, off=off, shows=shows):
-            by_times, to_the_moving_off, letters = [], [], []
+            by_times, to_the_moving_off, at_the_moments, letters = [], [], [], []
             for end in ends:
               sc, base = self.stop(shown=((rest, shows),), rest=rest, off=off, start=start, end=end)
               read = self.readings(sc, base, build)
               by_times.append(read.get("by the times", read["as measured"]))
               to_the_moving_off.append(read.get("to the moving off", read["as measured"]))
+              at_the_moments.append(read["at the moments"])
               letters.append(self.release(sc, base, build) + self.release(sc, base, build, strict=True))
               if start == 0.0 and (rest, off) == (13.175, 13.178) and "gains at the end" not in name:
                 # (the message lies between 13.17 s and the moving off; the gap the hold ends with is the other gap there is)
@@ -18943,12 +18953,17 @@ class TestAStopIsClearedForAReleaseTheSameWhereverItsWindowEnds(unittest.TestCas
                 for which in (0, 1):
                   self.assertAlmostEqual(by_times[-1][which], min(shows - max(along[13.17][which], along[13.178][which]),
                                                                   shows - 0.29 * 0.003 - along[13.178][which]), places=9)
+                # (at its moments: the message at the rest with what the build has then, and the gap the hold ends with)
+                then = self.EARLIER.reference(sc, build, 13.175, self.EARLIER.ends(sc, 13.175))
+                for which in (0, 1):
+                  self.assertAlmostEqual(at_the_moments[-1][which], min(shows - then[which], shows - 0.29 * 0.003 - along[13.178][which]), places=9)
             for other in by_times[1:]:
               self.assertAlmostEqual(other[0], by_times[0][0], places=12)
               self.assertAlmostEqual(other[1], by_times[0][1], places=12)
             for other in to_the_moving_off[1:]:
               self.assertAlmostEqual(other[0], to_the_moving_off[0][0], places=12)
               self.assertAlmostEqual(other[1], to_the_moving_off[0][1], places=12)
+            self.assertEqual(len(set(at_the_moments)), 1, at_the_moments)  # (to the last digit)
             self.assertEqual(len({pair[0] for pair in letters}), 1, letters)
             self.assertEqual(len({pair[1] == "P" for pair in letters}), 1, letters)
             refused += letters[0][0] != "P"
@@ -18972,14 +18987,106 @@ class TestAStopIsClearedForAReleaseTheSameWhereverItsWindowEnds(unittest.TestCas
         self.assertEqual(letters, "FFFFPIFF" if short else "FFFFPIPI")
         self.assertIn("misses the scenario's limit", results[(True, False, True)]["inconclusive"][0])
 
+  SWING = (((11.72, 12.22, 0.30), (12.22, 13.17, -0.30)),)  # (faster for half a second and then slower: further along, and falling back)
+
+  @staticmethod
+  def ahead(at):
+    """How far ahead of the recording SWING is: 0.002 m/s faster from each of 50 steps, then slower from each of 95."""
+    return 0.002 * (sum(max(at - (11.72 + 0.01 * i), 0.0) for i in range(50)) - sum(max(at - (12.22 + 0.01 * i), 0.0) for i in range(95)))
+
+  def test_whether_the_build_is_at_the_vehicle_is_asked_of_every_reading(self):
+    """3.5 m named at the rest, and the radar's message at the rest shows the vehicle 0.030 m off. A build that
+    was faster and is falling back is 0.0302 m ahead at 13.16 s, 0.0293 m at 13.17 s and 0.02885 m at the
+    moment of the message. The window that ends 0.5 ms after the moving off counts the message with what the
+    build had at 13.16 s: 0.2 mm past the vehicle, and it fails in every mode. Where the window goes on the
+    figure is 0.7 mm short of it: no contact, a clearance the baseline misses as well, and the release
+    passed. Read to the moving off the longer window has the contact too, which the baseline has not: no
+    release. With the message showing 0.035 m no reading has a contact, and the release passes in every
+    window as it did; so does the recording's build."""
+    for at, ahead in ((13.16, 0.0302), (13.17, 0.0293), (13.175, 0.02885)):
+      self.assertAlmostEqual(self.ahead(at), ahead, places=12)
+    for window, where in self.WINDOWS.items():
+      with self.subTest(window=window):
+        short = where.get("end", 13.3) < 13.18
+        sc, base = self.stop(gap=3.5, shown=((13.175, 0.030),), **where)
+        self.assertAlmostEqual(self.figures(sc, base, self.SWING)[0], 0.030 - self.ahead(13.16 if short else 13.17), places=9)
+        read = metrics.clearance_readings(Signals(self.build(base, self.SWING)), sc, self.SETTINGS)
+        self.assertEqual({name: of["lead_contact"] for name, of in read.items()},
+                         {"as measured": float(short), "at the moments": 0.0, "to the moving off": 1.0, **({"by the times": 0.0} if short else {})})
+        self.assertAlmostEqual(read["at the moments"]["lead_gap_min_m"], 0.030 - self.ahead(13.175), places=9)
+        letters, results = self.judged(sc, base, self.SWING)
+        self.assertEqual(letters, "FFFFFFFF" if short else "FFFFPIFF")
+        if short:
+          self.assertIn("lead_contact", results[(True, False, True)]["out_of_bounds"])
+        else:
+          result = results[(True, False, True)]
+          self.assertEqual((result["verdict"], result["moved"], len(result["inconclusive"])), ("INVALID", [], 1))
+          self.assertIn("the build is at the vehicle or past it (lead_contact), and the baseline does not", result["inconclusive"][0])
+          self.assertIn("in the window that ends where the recorded truck moves off", result["inconclusive"][0])
+          self.assertEqual(results[(True, False, False)]["verdict"], "PASS")
+        self.assertEqual(self.judged(sc, base, ())[0], "PPFFPPFF")
+        sc, base = self.stop(gap=3.5, shown=((13.175, 0.035),), **where)
+        self.assertEqual(self.judged(sc, base, self.SWING)[0], "FFFFPPFF")
+
+  def test_a_message_of_the_radar_is_read_at_its_own_moment(self):
+    """The build that gains 0.225 m, lets it go and is then slower, with the radar's one near message on a step or
+    between two. The figure counts a message with what the build had as far back as a step before it, where
+    it was less far behind: with 2.79 m shown at 13.17 s that is 2.9988 m in every window, a miss the baseline
+    has as well, and the release passed. At 13.17 s the build was 0.2117 m behind: 3.0017 m, and 2.7767 m with
+    what was let go put back. No release. The same with 2.788299 m shown at 13.175 s, where the build is
+    0.21315 m behind: 3.001449 m and 2.776449 m. A message whose gap is under three metres at its own
+    moment too (2.79 m at 13.16 s, 2.7895 m at 13.165 s) is a known miss in every reading, as it was."""
+    build = (*self.LATER, *self.SLOWER)
+    for sent, shows, cleared in ((13.17, 2.79, False), (13.175, 2.788299, False), (13.16, 2.79, True), (13.165, 2.7895, True),
+                                 (13.17, 2.788299, True), (13.17, 2.788301, False), (13.165, 2.789749, True), (13.165, 2.789751, False)):
+      for window, where in self.WINDOWS.items():
+        with self.subTest(sent=sent, shows=shows, window=window):
+          sc, base = self.stop(shown=((sent, shows),), **where)
+          read = self.readings(sc, base, build)
+          self.assertAlmostEqual(read["at the moments"][0], shows + self.behind(sent), places=9)
+          self.assertAlmostEqual(read["at the moments"][1], shows + self.behind(sent) - 0.225, places=9)
+          self.assertLess(read["as measured"][0], 3.0)
+          self.assertEqual(self.judged(sc, base, build)[0], "FFFFPPFF" if cleared else "FFFFPIFF")
+
+  def test_the_gap_a_hold_ends_with_is_one_number_in_every_window(self):
+    """A gap named that is no round number, 0.019999999999999997 m, with the radar far off. The gap the hold ends
+    with is the room at that moment less what the build has there. The figure of the window that ends 0.5 ms
+    after the moving off takes the truck's creep off both first, and comes out one last digit under the
+    figure of a window that goes on. With that longer figure as the gap that has to stay free, the shorter
+    window had a miss the baseline has as well, and passed a release that the longer one refuses: the gap
+    is met there, and not with what was let go put back. At its moments the gap is the longer window's
+    figure in every window, to the last digit, and there is no release in any. One last digit more to stay
+    free and it is missed in every reading, as the baseline misses it: known. One less and it is met in
+    every reading, and not with what was let go put back."""
+    build = (*self.LATER, *self.SLOWER)
+    named = 0.019999999999999997
+    figures, moments = {}, {}
+    for window, where in self.WINDOWS.items():
+      sc, base = self.stop(gap=named, **where)
+      figures[window] = self.figures(sc, base, build)[0]
+      moments[window] = self.readings(sc, base, build)["at the moments"]
+    shorter, longer = figures["ends 0.5 ms after the moving off"], figures["to 13.3 s"]
+    self.assertEqual(figures["ends at the step after"], longer)
+    self.assertEqual(math.nextafter(shorter, math.inf), longer)
+    self.assertEqual(set(moments.values()), {(longer, moments["to 13.3 s"][1])})
+    self.assertAlmostEqual(longer, named - 0.29 * 0.003 + self.behind(13.178), places=12)
+    expected = {longer: ("FFFFPIFF", "FFFFPIPI"), math.nextafter(longer, math.inf): ("FFFFPPFF", "FFFFPPFF"), shorter: ("FFFFPIPI", "FFFFPIPI")}
+    for free, (in_short, in_long) in expected.items():
+      for window, where in self.WINDOWS.items():
+        with self.subTest(free=repr(free), window=window):
+          sc, base = self.stop(gap=named, **where)
+          more = {"bounds": {"stopped_lead": {"min_stop_gap_m": free}}}
+          self.assertEqual(self.judged(sc, base, build, manifest_extra=more)[0], in_short if where.get("end", 13.3) < 13.18 else in_long)
+
   def test_where_there_is_one_reading_nothing_is_asked_twice(self):
-    """A rest on a step with no moving off, and a message of the radar on a step: what the window measures is the
-    only reading. And what was let go is asked for as it was, by the two names it has."""
+    """A rest on a step with no moving off, and a message of the radar on a step: beside what the window measures
+    there is the stop at its moments and no other reading. And what was let go is asked for as it was, by the
+    two names it has."""
     build = (*self.LATER, *self.SLOWER)
     sc, base = self.stop(gap=2.7869, rest=13.17, off=None, end=13.19)
-    self.assertEqual(sorted(self.readings(sc, base, build)), ["as measured"])
+    self.assertEqual(sorted(self.readings(sc, base, build)), ["as measured", "at the moments"])
     sc, base = self.stop(shown=((13.17, 2.79),), rest=13.17, off=None, end=13.19)
-    self.assertEqual(sorted(self.readings(sc, base, build)), ["as measured"])
+    self.assertEqual(sorted(self.readings(sc, base, build)), ["as measured", "at the moments"])
     self.assertEqual(sorted(metrics.with_what_was_let_go(Signals(self.build(base, build)), sc, self.SETTINGS)), ["lead_clearance_min_m", "lead_gap_min_m"])
     sc, base = self.stop(shown=((13.175, 2.79),), end=13.1785)
     self.assertEqual(sorted(metrics.with_what_was_let_go(Signals(self.build(base, build)), sc, self.SETTINGS)), ["lead_clearance_min_m", "lead_gap_min_m"])
@@ -19008,7 +19115,14 @@ class TestAStopIsClearedForAReleaseTheSameWhereverItsWindowEnds(unittest.TestCas
     "radar 2.79; ends 13.1785; LATER+SLOWER", "radar 2.7884; ends 13.1785; LATER+SLOWER", "radar 2.79; ends 13.18; SLOWER", "radar 2.79; to 13.3; SLOWER",
     "radar 2.79; ends 13.1785; LATER+SLOWER+PAIR", "radar 2.79 at 13.173; ends 13.1785; LATER+SLOWER", "named 2.79, radar 2.79; ends 13.1785; LATER+SLOWER",
     "named 2.79, rest 13.171, no moving off; ends 13.18; LATER+SLOWER", "named 2.79, rest 13.171, no moving off; to 13.3; LATER+SLOWER",
-    "named 2.7869, rest 13.175, no moving off; ends 13.18; LATER+SLOWER+PAIR", "radar 3.04, 0.25 m more asked; ends 13.1785; LATER+SLOWER"))
+    "named 2.7869, rest 13.175, no moving off; ends 13.18; LATER+SLOWER+PAIR", "radar 3.04, 0.25 m more asked; ends 13.1785; LATER+SLOWER",
+    # (and by the stop at its moments)
+    "radar 2.7869; ends 13.1785; LATER+SLOWER",
+    "radar 2.79 at 13.17; ends 13.1785; LATER+SLOWER",
+    "radar 2.7869; ends 13.18; LATER+SLOWER",
+    "radar 2.79 at 13.17; ends 13.18; LATER+SLOWER",
+    "radar 2.7869; to 13.3; LATER+SLOWER",
+    "radar 2.79 at 13.17; to 13.3; LATER+SLOWER"))
 
   @classmethod
   def cases(cls) -> dict[str, tuple[dict, tuple, dict | None]]:

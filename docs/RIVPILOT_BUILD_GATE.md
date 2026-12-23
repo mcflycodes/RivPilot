@@ -1325,14 +1325,24 @@ they were.
   step with what the build has there. This is another reading only where a window has one of the two.
 - **To the moving off.** The gap as the window measures it that ends at the moment the recorded truck moves
   off, where this window goes on after that.
+- **At the moments.** Every step, every message of the radar, the rest and the moment the hold ends at, each
+  with what the build has at that very moment and nothing of a step before or after it. The two readings
+  above, like the figures, take the worst of what the build had around a moment; that is the careful side
+  of the moment and no measurement of it. A build that is falling behind has a smaller gap by them than it
+  had, and the smaller gap can be the known miss that passes where the gap it had is three metres that do
+  not hold with what was let go put back. The gap the hold ends with is the room at that moment less what
+  the build has there, worked out in that order wherever the window ends: the figures take the truck's
+  creep off both in one window and not in another, which comes out a last digit apart.
 
-Each reading is the same number in every window that holds the stop to the moving off, to the twelfth place.
-Each is asked what the window's own figures are asked, by the same rules and the same limits, for both builds:
-a miss the baseline does not have, one further out than the baseline's by more than the tolerance, any miss
-under `--strict`, and the three metres and the scenario's limits with what was let go put back. Refused in one
-reading, the scenario is inconclusive and its verdict is `INVALID`, whatever is declared and with or without
-`--strict`. The report gives the gap as the window measures it, the gap by the other reading and what was
-missed there, under `inconclusive`.
+Each reading is the same number in every window that holds the stop to the moving off: the first two to the
+twelfth place, the stop at its moments to the last digit. Each is asked what the window's own figures are
+asked of a gap, by the same rules and the same limits, for both builds: whether the build is at the vehicle
+(`lead_contact`), the clearance and a limit on the gap, as a miss the baseline does not have, one further out
+than the baseline's by more than the tolerance, or any miss under `--strict`; and the three metres and the
+scenario's limits with what was let go put back. Refused in one reading, the scenario is inconclusive and its
+verdict is `INVALID`, whatever is declared and with or without `--strict`. The report gives the gap as the
+window measures it, the gap by the other reading and what was missed there, under `inconclusive`, once for
+each reading that refuses it.
 
 With the radar's message at the rest showing 2.79 m, the build that gains 0.225 m, lets it go and is then
 slower has 2.9988 m where the window ends 0.5 ms after the moving off, a miss the baseline has as well, and
@@ -1340,6 +1350,13 @@ slower has 2.9988 m where the window ends 0.5 ms after the moving off, a miss th
 the 3.0017 m too: a release is withheld in both. The same build with nothing let go has 2.9988 m and 3.0017 m
 as well; a release that is not strict passes in both windows, and under `--strict` the shorter one fails the
 known miss and the longer one, which read to the moving off has that miss, is withheld.
+
+The same build with the radar's one near message on a step, 2.79 m at 13.17 s, has 2.9988 m by the figure in
+every window: the message is counted with what the build had a step before. At 13.17 s it was 0.2117 m behind
+the recorded truck, the gap was 3.0017 m, and 2.7767 m with what was let go put back: a release is withheld in
+every window. A build that was faster and is falling back, with the radar's message at the rest showing the
+vehicle 0.030 m off, is 0.2 mm past the vehicle by the figure of the shorter window and fails; the longer
+window's figure is 0.7 mm short of the vehicle, and read to the moving off it has the contact too: no release.
 
 What this does and does not do:
 
@@ -1356,6 +1373,13 @@ What this does and does not do:
 - **The other figures are not read again.** The time to the vehicle and the braking needed are judged at the
   steps, in a release as in any run, and so are all comparisons without `--release`: an ordinary run says
   what the window's figures say.
+- **Readings that disagree are all kept.** The stop at its moments does not replace the careful ones: a
+  contact, a miss or a crossing that any reading has withholds the release, also where the moment itself
+  shows room.
+- **One projection more for a message between two steps.** What a build has at such a moment is worked out
+  for the messages that can be the nearest, and for no other: within a step a build gains on the recorded
+  truck or falls behind it and does not do both, so a message that is not the nearest with the better of
+  what the build has at the two ends of its step is not the nearest.
 - **A stop the driver took over** has its gap at the takeover, which is in the window by itself, and is read
   one way.
 
@@ -1811,9 +1835,15 @@ every reading, and a build that let nothing go under `--strict`; over seven buil
 slower by turns, four layouts of the rest and the moving off (one with the steps half a step off) and gaps
 just over and under three metres, each reading is the same number in three windows to the twelfth place,
 the reading by the times is that of a reference worked out in the test, and both kinds of release are
-cleared in all three windows or in none; and 77 stops, with the earlier ones, have every figure to the
-last digit as the code before had it, and every verdict in all eight modes the same or a release that
-passed and is `INVALID`, eleven of them; and
+cleared in all three windows or in none, and at its moments the stop is one number to the last digit and
+that of the reference; a build 0.2 mm past the vehicle in the shorter window and 0.7 mm short of it in
+the longer ones fails in the first and is `INVALID` for release in the others, and with 5 mm more it
+passes in all; the radar's message on a step and between two is tested at 3.0017 m and 3.001449 m with
+the figure at 2.9988 m and 2.999999 m, and a micrometre either side of three metres at its own moment; a
+gap named as 0.019999999999999997 m has figures one last digit apart in two windows and one number at
+its moments, with that number, the next above and the next below as the gap to stay free; and 77 stops,
+with the earlier ones, have every figure to the last digit as the code before had it, and every verdict
+in all eight modes the same or a release that passed and is `INVALID`, seventeen of them; and
 the time to the vehicle and the braking needed are, to the last digit, what the
 code before gave in all 120 cases. That nothing after a hold has ended is in the gap it ends with is tested
 against a reference worked out in the test from what a build asked for: the two stops above in five windows

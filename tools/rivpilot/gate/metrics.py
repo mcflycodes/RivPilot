@@ -2173,6 +2173,7 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
   crept = 0.0
   at_end: tuple[float, float] | None = None
   hold_last: int | None = None
+  hold_room: float | None = None  # (the room at the moment the hold ends at, reckoned from the rest: see the readings below)
   if scene.hold_ns is not None and len(grid):
     last = hold_last = scene.hold_end
     left = min(max((scene.hold_ns - int(ns(grid)[last])) / 1e9, 0.0), DT)
@@ -2182,7 +2183,7 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
       # The hold ends at a moment: the recorded truck moves off, or the window ends. The gap there is the gap at
       # the rest less what the truck has crept from the rest to that moment (a truck that creeps below the speed
       # it is at rest under is not standing), by the same reckoning from the rest as at the steps.
-      at_hold = max(scene.gap, 0.0) + scene.room_from(int(scene.hold_ns), scene.anchor_ns)
+      at_hold = hold_room = max(scene.gap, 0.0) + scene.room_from(int(scene.hold_ns), scene.anchor_ns)
       if int(scene.hold_ns) < int(ns(grid)[last]):
         # The truck came to rest and moved off again between two steps. The step after is the first that knows of
         # the rest and the last the hold is counted at, and it lies after the hold has ended: where the truck is
@@ -2350,6 +2351,84 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
           beside["by_time.lead_clearance_min_m"] = min(a - m for a, _, m in read) if said else NAN
           beside["by_time.with.lead_gap_min_m"] = min(b for _, b, _ in read) if said else NAN
           beside["by_time.with.lead_clearance_min_m"] = min(b - m for _, b, m in read) if said else NAN
+        # And the same two gaps at the moments themselves (clearance_readings): every step, every message of the
+        # radar, the rest and the moment the hold ends at, each with what the build has at that very moment and
+        # nothing of a step before or after it.
+        #
+        # The figures, and the reading above, take the worst of what the build had around a moment. That is the
+        # careful side of the moment and no measurement of it: a build that is falling behind has a smaller
+        # gap by it than it had, and a smaller gap is not always the one a release is refused on (a miss
+        # the baseline has as well is known and passes; three metres that are less with what was let go
+        # put back are not cleared). So what the build has at the moment is worked out too.
+        #
+        # - At a step, it is what the build has by the end of the step before.
+        # - At a message of the radar between two steps, at the rest and at the moment the hold ends at, it is
+        #   what the build has when the step the moment lies in is followed as far as the moment (projected,
+        #   with an Ending). That is one projection a moment, so it is done for the messages that can be the
+        #   nearest and for no other: within a step a build gains on the recorded truck or falls behind it
+        #   and does not do both, so what it has at a moment lies between what it has at the step and at the
+        #   step's end, and a message that is not the nearest with the better of those two is not the nearest.
+        # - The gap the hold ends with is the room at that moment less what the build has there, in that order
+        #   wherever the window ends. (The figure takes the truck's creep off the step's room and off the
+        #   build's travel in one window and not in another, which comes to the same but for the last digit.)
+        if scene.hold_ns is not None and len(grid) and hold_last is not None:
+          stamps = ns(grid)
+          at_step = np.concatenate(([0.0], travel[:-1])), np.concatenate(([0.0], with_gone[:-1]))  # (at each step's own time)
+
+          def at_the_moment(sent: int) -> tuple[float, float]:
+            """(how much further along the build is, the same with what was let go put back) at a moment after a step"""
+            k = int(np.searchsorted(stamps, sent, side="right")) - 1
+            begins = int(stamps[k])
+            moment = Ending(k, (sent - begins) / 1e9, scene.slowest_in(begins, sent), scene.covered(begins, sent), False)
+            _, travel_to, _, gone_to = projected(scene, request, moment)
+            return float(travel_to[k]), float(travel_to[k]) + float(gone_to[k])
+
+          exact: list[tuple[float, float, float]] = []                       # (the gap, with what was let go put back, the gap to stay free)
+          open_: list[tuple[float, int, tuple[float, float], tuple[float, float], float]] = []  # (the range, sent, the two sides plain, with, free)
+          said = True
+          for i in (int(x) for x in np.flatnonzero(known)):
+            room, free = float(rooms_then[i]), float(margins[i])
+            if i < len(grid) and i == hold_last:
+              ends_in_it = int(scene.hold_ns) >= int(stamps[i])
+              if ends_in_it:  # (the step at its own time, and the moment the hold ends at after it)
+                exact.append((room - float(at_step[0][i]), room - float(at_step[1][i]), free))
+              final = ended if ends_in_it else at_end
+              if hold_room is not None and final is not None:
+                exact.append((hold_room - final[0], hold_room - (final[0] + final[1]), free))
+              else:  # (no rest to reckon the room from: as the figure has it)
+                exact.append((float(gaps[i]), float(rooms_then[i]) - float(put_back[i]), free))
+            elif i < len(grid):
+              exact.append((room - float(at_step[0][i]), room - float(at_step[1][i]), free))
+            elif i < len(grid) + len(seen[3]):
+              sent = int(seen[3][i - len(grid)])
+              k = int(np.searchsorted(stamps, sent, side="right")) - 1
+              if k < 0:
+                exact.append((room, room, free))
+              elif sent == int(stamps[k]):
+                exact.append((room - float(at_step[0][k]), room - float(at_step[1][k]), free))
+              else:
+                sides = [(float(at_step[which][k]), float((travel, with_gone)[which][k])) for which in (0, 1)]
+                open_.append((room, sent, (min(sides[0]), max(sides[0])), (min(sides[1]), max(sides[1])), free))
+            else:
+              said = False  # (no stop the system finished has another kind of observation)
+          if at_rest is not None:
+            exact.append((at_rest[0] - at_rest[1], at_rest[0] - (at_rest[1] + at_rest[2]), min_gap_m))
+          # (the nearest a message between two steps can be is with the most the build has around it, the least near
+          # with the least; one whose nearest is not nearer than what is nearest for certain is not followed)
+          nearest: set[int] = set()
+          for which in (0, 1):
+            for less_free in (False, True):
+              sure = [e[which] - (e[2] if less_free else 0.0) for e in exact] + [o[0] - o[2 + which][0] - (o[4] if less_free else 0.0) for o in open_]
+              nearest |= {n for n, o in enumerate(open_) if o[0] - o[2 + which][1] - (o[4] if less_free else 0.0) <= min(sure)}
+          for n in sorted(nearest):
+            room, sent, _, _, free = open_[n]
+            plain, with_it_there = at_the_moment(sent)
+            exact.append((room - plain, room - with_it_there, free))
+          said = said and bool(exact) and all(math.isfinite(x) for entry in exact for x in entry)
+          beside["at_moments.lead_gap_min_m"] = min(a for a, _, _ in exact) if said else NAN
+          beside["at_moments.lead_clearance_min_m"] = min(a - m for a, _, m in exact) if said else NAN
+          beside["at_moments.with.lead_gap_min_m"] = min(b for _, b, _ in exact) if said else NAN
+          beside["at_moments.with.lead_clearance_min_m"] = min(b - m for _, b, m in exact) if said else NAN
 
   # below walking pace the last metre decides nothing and the division runs away
   judging = np.isfinite(rooms) & (closings >= CREEP_SPEED) & (speeds >= CREEP_SPEED) & (at <= end) & ~gap_only
@@ -2400,7 +2479,7 @@ def with_what_was_let_go(sig: Signals, scenario: Mapping, bounds: Mapping) -> di
   Empty where the build has no gap to a vehicle; not numbers where what was let go cannot be reckoned."""
   beside: dict[str, float] = {}
   stop_metrics(sig, Scene(sig, scenario), float(bounds.get("min_stop_gap_m", 0.0)), beside)
-  return {name: value for name, value in beside.items() if not name.startswith("by_time.")}
+  return {name: value for name, value in beside.items() if not name.startswith(("by_time.", "at_moments."))}
 
 
 def clearance_readings(sig: Signals, scenario: Mapping, bounds: Mapping) -> dict[str, dict]:
@@ -2415,6 +2494,11 @@ def clearance_readings(sig: Signals, scenario: Mapping, bounds: Mapping) -> dict
   - "to the moving off": as measured in the window that ends at the moment the recorded truck moves off after
     its rest, where this window goes on after that. What is recorded after that moment is of no stop, and the
     stop is the same one in both windows: what the shorter one measures of it is a measurement of it.
+  - "at the moments": every step, every message of the radar, the rest and the moment the hold ends at, each
+    with what the build has at that very moment (see stop_metrics). The other readings are on the careful
+    side of a moment; this one is the moment. For a stop the system finished.
+
+  Each also has lead_contact, which is what its gap says: at the vehicle, or past it, or not.
 
   A step is 10 ms and a moment lies where it lies. The metrics count a moment at a step with the worst of what a
   build had by the steps around it, which is a figure to compare two builds by and to hold to a limit: it is on
@@ -2434,17 +2518,23 @@ def clearance_readings(sig: Signals, scenario: Mapping, bounds: Mapping) -> dict
     return stop_metrics(sig, Scene(sig, of), float(bounds.get("min_stop_gap_m", 0.0)), beside), beside
 
   names = ("lead_gap_min_m", "lead_clearance_min_m")
+
+  def reading(plain: Mapping, with_it: Mapping) -> dict:
+    gap = plain.get("lead_gap_min_m", NAN)
+    return {**{name: plain.get(name, NAN) for name in names}, "lead_contact": float(gap <= 0.0) if math.isfinite(gap) else NAN,
+            "with": {name: with_it.get(name, NAN) for name in names}}
+
   measured, beside = read(scenario)
   if not all(name in measured for name in names):
     return {}
-  out = {"as measured": {**{name: measured[name] for name in names}, "with": {name: beside.get(name, NAN) for name in names}}}
-  if any(name.startswith("by_time.") for name in beside):
-    out["by the times"] = {**{name: beside[f"by_time.{name}"] for name in names}, "with": {name: beside[f"by_time.with.{name}"] for name in names}}
+  out = {"as measured": reading(measured, beside)}
+  for prefix, name in (("by_time.", "by the times"), ("at_moments.", "at the moments")):
+    if any(key.startswith(prefix) for key in beside):
+      out[name] = reading({key: beside[f"{prefix}{key}"] for key in names}, {key: beside[f"{prefix}with.{key}"] for key in names})
   moved_off = Scene(sig, scenario).moved_off_ns
   w0, w1 = window_of(scenario)
   if moved_off is not None and ns_of(w0) < moved_off < ns_of(w1):
-    shorter, beside = read({**scenario, "window": [w0, moved_off / 1e9]})
-    out["to the moving off"] = {**{name: shorter.get(name, NAN) for name in names}, "with": {name: beside.get(name, NAN) for name in names}}
+    out["to the moving off"] = reading(*read({**scenario, "window": [w0, moved_off / 1e9]}))
   return out
 
 
