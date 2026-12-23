@@ -46,6 +46,8 @@ def reason(result) -> str:
     return result["error"] + (road if on_the_road else "")
   if result.get("invalid"):
     parts.append("cannot be judged: " + "; ".join(result["invalid"][:2]) + (f" (and {len(result['invalid']) - 2} more)" if len(result["invalid"]) > 2 else ""))
+  if result.get("inconclusive"):
+    parts.append("inconclusive for a release: " + "; ".join(result["inconclusive"]))
   if result["moved"]:
     parts.append("moved: " + ", ".join(result["moved"][:6]) + (" ..." if len(result["moved"]) > 6 else ""))
   new = [m for m in result["out_of_bounds"] if m not in result["existing"]]
@@ -126,6 +128,8 @@ def markdown(report) -> str:
       lines += [r["note"], ""]
     if r.get("invalid"):
       lines += ["Cannot be judged:", "", *(f"- {problem}" for problem in r["invalid"]), ""]
+    if r.get("inconclusive"):
+      lines += ["Inconclusive for a release:", "", *(f"- {problem}" for problem in r["inconclusive"]), ""]
     shown = [m for m in r["metrics"] if m["status"] in ("moved", "declared")]
     if shown:
       lines += ["| metric | baseline | candidate | change | tolerance | status |", "|---|---:|---:|---:|---:|---|"]

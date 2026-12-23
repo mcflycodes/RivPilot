@@ -864,6 +864,8 @@ takeover is the result.
 ## Verdicts
 
 A scenario is `PASS`, `FAIL`, `INVALID` or `NOT RUN`. Validity is settled first, then two independent checks.
+Under `--release` a scenario that would pass can still be **inconclusive**, which is `INVALID` as well: see
+[Room that was only let go](#room-that-was-only-let-go).
 
 **Valid.** A scenario is `INVALID` when it does not measure what its kind says. No declaration, known fault
 or setting clears this, and it is the same with and without `--strict`:
@@ -1027,6 +1029,44 @@ A pack in which most recordings were made by builds other than the two compared 
 under `--release`. That is the pack's coverage, stated. Record the scenarios with the baseline or the
 candidate, or compare a build with itself, to raise it.
 
+### Room that was only let go
+
+The gap a build leaves behind a vehicle (`lead_clearance_min_m`) is what its requests of the last four seconds
+make of the recorded stop (see [Required deceleration](#required-deceleration) and the limit "Four seconds is
+as far as a difference is followed" under [Limits](#limits)). Two things are let go when their four seconds
+are over, and both are ground the build may be further along by than the figure has it:
+
+- ground it had gained on the recorded truck while both were under way, which is taken off again;
+- speed it was made faster by and never took back, which is no longer carried: the build is taken to be as
+  fast as the recorded truck from there, where a truck that really is that much faster goes on gaining ground,
+  step after step, until a request below the recorded one takes the speed back.
+
+The figure stays what it is. It is compared with the baseline's, held to its limit and reported in every run,
+with `--release` and without, and nothing else that is measured changes. But a gap that holds only because
+that way forward was let go is not room shown to have been there, and a release is not cleared on it:
+
+- Under `--release`, where the candidate's `lead_clearance_min_m` meets its limit and would not with what was
+  let go put back, the scenario is inconclusive and its verdict is `INVALID`. The report says so, with both
+  figures (`inconclusive` in `report.json`; "Inconclusive for a release" in `report.md`).
+- That is so whatever is declared, and with or without `--strict`. A declaration explains a change; it does
+  not show room.
+- Only the way forward is put back. What a build stayed behind by is let go after four seconds as well, and no
+  more is credited for it here than the figure credits: the figure with what was let go is never larger than
+  the figure itself. A build is never further forward, by a truck that keeps every difference for good and
+  only never drives backwards, than this has it.
+- The limit is the one the scenario has, and it is met by exactly that: a gap of exactly `min_stop_gap_m`
+  (3 m) with what was let go put back holds. Where what was let go cannot be reckoned, the answer is not yes,
+  and the scenario is inconclusive.
+- What fails by itself fails. A clearance that is missed on the figure is out of bounds as in any run, and is
+  not made inconclusive: that the build stayed behind earlier is not credited, there as here. A scenario with
+  a change that was not declared, or a limit that is missed and fails it, stays `FAIL`; the inconclusive
+  clearance is listed beside that. Inconclusive is what an otherwise passing scenario is.
+- Without `--release` nothing is inconclusive. Such a run compares two builds and says what the figures say.
+
+This can leave a release inconclusive on a build that had the room: one that was slower for a while, more than
+four seconds before it was faster again by as much, is behind where the recorded truck was, and only the
+second half counts here. That is the reading that leaves less room. It withholds a release; it fails nothing.
+
 ## The report
 
 `report.md` has the verdict, counts per kind (passed, failed, could not be judged, not run), the metrics that
@@ -1038,8 +1078,9 @@ recording differently, a miss that either read shows is kept and labelled: the l
 and what each build reads, and in `report.json` the entry has `conflict`, both values under `read`, and under
 `read_by` the build whose read shows the miss. The other build's read does not take the miss away, whichever of
 the two is the newer, and neither does the scenario being `INVALID` or `NOT RUN`. The overall verdict is
-`NOT RUN` when a scenario was not replayed, else `INVALID` when one could not be judged, else `FAIL` when one
-failed. For a scenario recorded by one of the two builds it also shows how closely that build's replay
+`NOT RUN` when a scenario was not replayed, else `INVALID` when one could not be judged or is inconclusive for
+a release, else `FAIL` when one failed. A scenario that is inconclusive for a release says why under
+`inconclusive`, also where it fails for another reason and its verdict is `FAIL`. For a scenario recorded by one of the two builds it also shows how closely that build's replay
 reproduces its own recording, which is the measure of how far the replay can be trusted there.
 
 A scenario that was not replayed keeps this too, when a worker read the recording: what the truck did on the
@@ -1212,7 +1253,10 @@ is private to the user, sits in the run's own directory and is removed when the 
   nothing of the kind is left: a request below the recorded one first takes back what the build had gained,
   dropped or not (see [Required deceleration](#required-deceleration)). What is not taken back that way is the
   ground: a build that was faster for a while, more than four seconds before the stop, is taken level with the
-  recorded truck though a truck that kept every difference would be further on by all it gained.
+  recorded truck though a truck that kept every difference would be further on by all it gained. The figures
+  are left as they are for that. A release does not rest on them where it matters: a gap behind a vehicle that
+  holds only without the way forward that was let go is inconclusive under `--release` (see
+  [Room that was only let go](#room-that-was-only-let-go)).
 - **Part of a step is not reckoned.** A request that had been in force for less than a step when the radar saw
   a vehicle, or the driver took over, is counted as not yet in force where it would help the build, and as in
   force for the whole step where it would not.
@@ -1330,6 +1374,18 @@ limits asked for and no process but its own, concurrent ones do not see each oth
 process that left the worker's session is gone after a normal end, a crash, a timeout, an interrupt, a
 termination and a kill of the gate itself. These are skipped on a host
 that cannot make the sandbox.
+
+What a release makes of room that was only let go has tests on one stop behind a standing vehicle, in all eight
+modes (plain or strict, a release or not, nothing or everything declared): a build that gained ground more
+than four seconds before the stop and passes on the figure is inconclusive for a release and passes without
+one; a build faster for good that the figure has forgotten likewise; the stop as recorded, a build that only
+braked harder, and one with room to spare for what was let go pass for a release; a clearance missed on the
+figure fails in all eight and is not made inconclusive, as does the chain of slower, given back, harder and a
+roll; a scenario that fails for another reason stays a failure with the clearance said beside it; exactly the
+gap that has to stay free holds, on the figure and with what was let go, and the next number above it does
+not; a sum of what was let go that is not a number is no room. Every metric, limit and list of each scenario
+is the same with a release as without. And over forty mixes of differences, a build with what was let go put
+back is never slower than a truck that keeps every difference for good, and never behind it.
 
 One test replays a real, public recording of a stock truck with both builds set to this tree. It needs a
 built tree and the network, so it runs only when asked for:

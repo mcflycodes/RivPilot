@@ -25,6 +25,16 @@ shown as such. Skipped is not passed.
 The same holds where a replay is held against its own recording: each comparison either has frames to rest on,
 or is stated as not applicable for a reason the recording gives (the recording never used that channel), or
 the scenario is INVALID.
+
+For a release one more thing is asked, of the gap a build leaves behind a vehicle (lead_clearance_min_m). The
+figure is what the build's requests of the last metrics.HORIZON_S seconds make of the recorded stop, and it
+stays that: it is compared, held to its limit and reported as in any run. But the way forward a build made
+before those seconds is let go to say it, and a gap that holds only because of that is not room shown to have
+been there. Where the limit holds on the figure and would not with that way put back
+(metrics.clearance_with_what_was_let_go), a release has nothing to rest on either way: the scenario is
+inconclusive, which is INVALID and not a pass. No declaration and no mode changes that. It takes nothing back
+either: what fails by itself fails, and a scenario with a change that is not declared or a limit that is missed
+stays FAIL, with this said beside it.
 """
 import fnmatch
 import math
@@ -452,6 +462,30 @@ def read_differently(checks: list[dict]) -> list[str]:
           and (c["baseline_status"], c["status"]) != ("not this build", "not this build")]  # (a limit some build of the run is held to)
 
 
+CLEARANCE = "lead_clearance_min_m"
+
+
+def clearance_unsaid(checks: list[dict], cand: Signals, scenario: Mapping, settings: Mapping) -> list[str]:
+  """Why a clearance that holds is not one a release can rest on: it holds on the figure, and would not with
+  the way forward put back that the figure lets go of (metrics.clearance_with_what_was_let_go).
+
+  Asked of the candidate, which is what is released, wherever the limit is set and holds: by the limit as the
+  scenario has it, so a figure that meets it exactly with that way put back is one that holds. Where what was
+  let go cannot be reckoned the answer is not yes."""
+  out = []
+  for check in checks:
+    if check["metric"] != CLEARANCE or check["on"] != "replay" or check["status"] != "pass":
+      continue
+    limit = {k: v for k, v in check["limit"].items() if k != "optional"}
+    with_it = metrics.clearance_with_what_was_let_go(cand, scenario, settings)
+    if check_bound(with_it, limit) == "pass":
+      continue
+    left = f"with it {said(with_it)} m is left, and the limit is missed" if finite(with_it) else "with it what is left cannot be reckoned"
+    out.append(f"{CLEARANCE} holds at {said(check['candidate'])} m only as far as the build's way forward is followed for "
+               + f"{metrics.HORIZON_S:g} s and then let go: {left}. A release is not cleared on that, whatever is declared")
+  return out
+
+
 def said(value) -> str:
   return f"{value:.6g}" if finite(value) else "nothing"
 
@@ -589,13 +623,19 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
   existing = [c["metric"] for c in checks if c["status"] == "fail" and c["baseline_status"] == "fail"]
   new = [m for m in out_of_bounds if m not in existing]
   bounds_failed = bool(out_of_bounds) if strict else bool(new) or bool(worsened)
+  # A release is not cleared on a gap that holds only because the way forward a build made is let go after
+  # HORIZON_S (see the module's text). That is asked whatever was declared and in strict mode or not, and of a
+  # release only: without one the figures are a comparison of two builds and say what they said.
+  inconclusive = clearance_unsaid(checks, cand, scenario, settings) if release else []
   return {
     "id": scenario["id"], "kind": scenario["kind"], "note": scenario.get("note", ""),
     "validity": "FAIL" if invalid else "PASS",
     "difference": "FAIL" if moved else "PASS",
     "bounds": "FAIL" if bounds_failed else "KNOWN" if out_of_bounds else "PASS",
-    "verdict": "INVALID" if invalid else "FAIL" if moved or bounds_failed else "PASS",
+    # (what fails by itself fails: inconclusive is what an otherwise passing scenario is, and nothing less)
+    "verdict": "INVALID" if invalid else "FAIL" if moved or bounds_failed else "INVALID" if inconclusive else "PASS",
     "invalid": invalid,
+    "inconclusive": inconclusive,
     "moved": moved,
     "declared": [r["metric"] for r in rows if r["status"] == "declared"],
     "out_of_bounds": out_of_bounds,
