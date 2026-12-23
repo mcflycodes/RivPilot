@@ -15,6 +15,7 @@ opposite sign or leaves the enable low is measured as doing exactly that: it nev
 """
 from collections.abc import Mapping
 
+import collections
 import itertools
 import math
 
@@ -1524,41 +1525,55 @@ def departure(scene: Scene, request: np.ndarray) -> tuple[np.ndarray, np.ndarray
   # there. Taken off the speed the step holds, for the whole step, the build would be projected backwards over
   # the half the truck stood in, and that distance would then be room for a creep that came later.
   #
-  # Once the recorded truck has come to rest, a build is faster than it only by creeping, and whatever braking is
-  # still carried there is braking that slowed a creep or ended it. When what set the build creeping is past the
-  # horizon, the braking that undid it goes with it: the oldest still carried, as much of it as there was of the
-  # other. Dropped by itself, a creep that ended more than four seconds ago would do two things nothing asked
-  # for. It would take its speed off a creep that is going on now. And the braking that ended it, dropped in
-  # its turn a moment later, would set the build moving again, for as long as a later creep is still carried.
+  # What is carried is what the build is faster or slower by, and that is one number. A request above the recorded
+  # one, followed by one below it by as much, leaves the build as fast as the recorded truck, in either order:
+  # there is nothing left of the two to carry. So a difference first undoes what is still carried the other way,
+  # and only what is left of it is carried, for HORIZON_S from when it was asked for. Carried as two differences,
+  # each dropped by itself when its own time is up, the first to go would leave the second standing alone: a
+  # build that braked a little harder and then eased off by as much, half a second before the recorded stop,
+  # would be set rolling four seconds later, while it stands, by nothing it asked for; in the other order it
+  # would be slowed by nothing. So what is carried is of one sign at any time, and dropping it only ever brings
+  # the build back to the recorded speed: it is never made faster or slower except by a request that differs at
+  # that very step.
+  #
+  # A difference undoes the oldest of what is still carried the other way. So each part of a difference is undone
+  # by what is asked for the other way within HORIZON_S of it, and by nothing later: two that cancel do so
+  # whenever the second begins within HORIZON_S of the first, however long either lasts. Past that the first is
+  # no longer carried, by the rule above, and the second is a difference of its own. Of a difference undone in
+  # part, what stays is its newest part, which is carried the longest.
   n = int(round(HORIZON_S * GRID_HZ))
   applied = extra_accel * DT
   extra_speed = np.zeros(len(applied))
   recorded = scene.slowest
-  resting_from = len(applied) if scene.rest is None else int(scene.rest)
-  carried_speed = 0.0
+  carried: collections.deque = collections.deque()  # [the step it was asked for at, what is left of it], oldest first, all of one sign
+  speed = 0.0
   for k in range(len(applied)):
-    if k - n >= 0:
-      carried_speed -= applied[k - n]  # past the horizon
-      undone = applied[k - n] if k >= resting_from else 0.0
-      j = k - n + 1
-      while undone > 0.0 and j < k:
-        if applied[j] < 0.0:
-          struck = min(-applied[j], undone)
-          applied[j] += struck
-          carried_speed += struck
-          undone -= struck
-        j += 1
-    carried_speed += applied[k]
-    below = -(recorded[k] + carried_speed)
-    j = k
-    while below > 0.0 and j > k - n and j >= 0:
-      if applied[j] < 0.0:
-        struck = min(-applied[j], below)
-        applied[j] += struck
-        carried_speed += struck
-        below -= struck
-      j -= 1
-    extra_speed[k] = max(carried_speed, -recorded[k])
+    while carried and carried[0][0] <= k - n:  # past the horizon
+      speed -= carried.popleft()[1]
+    more = float(applied[k])
+    while more != 0.0 and carried and (carried[0][1] > 0.0) != (more > 0.0):
+      undone = math.copysign(min(abs(carried[0][1]), abs(more)), more)
+      carried[0][1] += undone
+      speed += undone
+      more -= undone
+      if carried[0][1] == 0.0:
+        carried.popleft()
+    if more != 0.0:
+      carried.append([k, more])
+      speed += more
+    # (and never below a standstill: as much of the braking still carried is struck off as the standstill took,
+    # the newest first)
+    below = -(recorded[k] + speed)
+    while below > 0.0 and carried and carried[-1][1] < 0.0:
+      struck = min(-carried[-1][1], below)
+      carried[-1][1] += struck
+      speed += struck
+      below -= struck
+      if carried[-1][1] >= 0.0:
+        carried.pop()
+    if not carried:
+      speed = 0.0  # (nothing is carried: exactly, whatever the sums on the way came to)
+    extra_speed[k] = max(speed, -recorded[k])
   return extra_speed, ahead(scene, extra_speed)
 
 

@@ -807,8 +807,18 @@ A build's position never goes backwards. What it gained on the recorded truck is
 with the request that gained it, but only as far as the build still moves forward in that step. And once the
 recorded truck has come to rest, ground a build covered before it last stood still is not dropped at all: a
 build that creeps, stands, and creeps again starts the second creep where the first ended, however long after.
-Behind a standstill, what set a build creeping and the braking that ended the creep are dropped together, so a
-creep that is over does not slow a later one or set the build moving again.
+What a build is faster or slower by is one number. A request above the recorded one and one below it by as
+much leave the build as fast as the recorded truck, in either order, from the moment the second has undone the
+first: nothing is left of the two to drop four seconds later. So a build is faster than the recorded truck
+only by a request above the recorded one in the last four seconds, and slower only by one below it; it gets
+faster only in a step it asks for more in, and slower only in one it asks for less in; and when a difference is
+four seconds old, dropping it only ever brings the build back towards the recorded speed. A build that brakes a
+little harder and then eases off by as much just before a stop stands where the recorded truck stands, and is
+not set rolling four seconds later by nothing it asked for; a creep that is over does not slow a later one.
+A difference undoes the oldest of what is still carried the other way, so two differences cancel whenever the
+second begins within four seconds of the first. What a truck that stands braked harder by is not kept: asking
+for more afterwards sets it rolling. And ground covered stays covered: a build that eased off and then braked
+by as much is as slow as the recorded truck again, further on by what it gained.
 
 The required deceleration is not judged below 3 m/s: the formula has no meaning at walking pace. How fast the
 truck was is what the car said last at the moment judged (the step, or the moment the radar sent its
@@ -1146,11 +1156,15 @@ is private to the user, sits in the run's own directory and is removed when the 
   recorded truck stands is modelled as rolling, for up to four seconds. That is the safe reading, and it can
   fail a build whose only change is a weaker hold at standstill. A build that keeps rolling is ahead by what it
   rolled in the last four seconds, and no more; one that has stood still since is where it stood.
-- **Under way, a difference is dropped half by half.** A build that was faster for a while and then slower by
-  as much is back at the recorded speed. Four seconds on, the first half is dropped before the second, and
-  between the two the build is taken to be slower and further back than the recorded truck (faster and further
-  along, where it braked first). Its request does not differ at that time. The gate does not correct this
-  while the truck moves; it does once the recorded truck stands (see [Required deceleration](#required-deceleration)).
+- **Four seconds is as far as a difference is followed.** That holds for speed and for ground gained while
+  the truck moves. A build that was faster and then slower by as much is as fast as the recorded truck and
+  ahead of it by what it gained; four seconds after it gained it, under way, it is taken level with the
+  recorded truck again, as a build that stayed faster would be. Only ground gained in the four seconds before
+  the recorded stop, or while the truck stands, is kept for as long as the truck stands. What a build stayed
+  behind by is dropped after four seconds as well: that takes it level with the recorded truck, never ahead of
+  it, and is the safe reading. And a difference is undone only by one the other way that begins within four
+  seconds of it: one that begins later finds the first dropped, in part or in whole, and counts by itself for
+  what is left, for four seconds (see [Required deceleration](#required-deceleration)).
 - **Part of a step is not reckoned.** A request that had been in force for less than a step when the radar saw
   a vehicle, or the driver took over, is counted as not yet in force where it would help the build, and as in
   force for the whole step where it would not.
