@@ -1790,9 +1790,28 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
   # (what the radar had in force at the moment the driver took over, where it is counted beside the steps: the
   # range, the closing speed, the truck's own speed)
   ended_with = (np.zeros(0), np.zeros(0), np.zeros(0))
-  # (and the range the radar had in force at each step before that, where the room at a step is to a point on the
-  # road: the step, the range. These are gaps to the vehicle and no more: the braking is not judged by them.)
-  held_to = (np.zeros(0, dtype=int), np.zeros(0))
+  # (and the ranges of the radar that are gaps to the vehicle and no more, the braking not being judged by them:
+  # the step, the range, and whether it is of a moment before the step it is counted at)
+  held_to = (np.zeros(0, dtype=int), np.zeros(0), np.zeros(0, dtype=bool))
+  # What is judged of a stop behind a vehicle ends at the driver's takeover where he took over before the truck
+  # came to rest, or there is no rest in the window. How near the build came to the vehicle is then measured by
+  # the same evidence of the radar, whatever the manifest names besides (stop_gap_m, distance_at_takeover_m)
+  # and whatever the braking is judged by:
+  #   every valid message at its own moment (observed),
+  #   the range each step before the moment of the takeover holds, in a valid message in force at the step,
+  #   and the range in force at the moment of the takeover itself,
+  # each with what the build has travelled beyond the recording by then. A step before the takeover and the
+  # takeover are two moments: where the takeover lies after the window's last step, that step keeps the range
+  # it holds, and the range in force at the takeover counts beside it, not in its place.
+  ends_at_takeover = bool(behind_vehicle and len(grid) and scene.takeover_ns is not None
+                          and (scene.rest_ns is None or scene.takeover_ns < scene.rest_ns))
+
+  def held_before(moment):
+    """(the steps before a moment (ns) at which the radar's message in force is valid and shows a vehicle with a
+    range that is a number, those ranges)"""
+    ranges = sig.on(grid, "log", "radarState", "lead0.dRel")
+    shows = lead_seen(sig, grid, "log") & np.isfinite(ranges) & (ns(grid) < moment)
+    return np.flatnonzero(shows), ranges[shows]
 
   def in_force_at(moment):
     """(the range, the closing speed) of the radar's message in force at a moment (ns), where it is valid and shows
@@ -1818,29 +1837,36 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
       # approach ends is an observation of its own here too (see observed), with the gap that has to stay free.
       seen = observed(sig, grid, "log", w0, w1, scene.eval_ns)
       to_vehicle = to_vehicle or bool(len(seen[0]))
-      if scene.gap is None and scene.takeover_ns is not None and scene.eval_ns == scene.takeover_ns and len(grid):
-        # The room here is to a point on the road (distance_at_takeover_m), and no step of it is a gap to the
-        # vehicle. What is judged ends at the moment the driver took over, and the gap it ends with is the
-        # radar's range in force at that moment, as it is where the manifest names no distance: the last
-        # message before the moment, with all the build has travelled beyond the recording by the moment
-        # and not only what it had when that message was sent. The message is an observation at its own
-        # time already. Its range held to the takeover is one more, at the step what is judged ends at,
-        # with the gap that has to stay free.
-        held_room, held_closing = in_force_at(int(scene.takeover_ns))
-        if math.isfinite(held_room):
-          ended_with = (np.array([held_room]), np.array([held_closing]), np.atleast_1d(scene.speed_at(int(scene.takeover_ns))))
-          to_vehicle = True
-        # And so is the range in force at every step before it: what the vehicle clearance is measured by is the
-        # same evidence with the distance named as without it, where each step holds the radar's range in a
-        # valid message (see below) with what the build has travelled by that step. A range the radar gave
-        # 90 ms before a step is still the nearest the vehicle is known to be at that step, and a build that is
-        # faster than the recording has come nearer to it in those 90 ms: left to the messages' own moments,
-        # the gap is what it was when each was sent, and a nearer one between two of them is not seen. The
-        # braking is judged as it was, by the distance to the point and by the radar's messages at their own
-        # moments: these ranges are gaps to the vehicle and nothing else is taken from them.
-        shows = lead_seen(sig, grid, "log") & np.isfinite(sig.on(grid, "log", "radarState", "lead0.dRel")) & (np.arange(len(grid)) < end)
-        held_to = (np.flatnonzero(shows), sig.on(grid, "log", "radarState", "lead0.dRel")[shows])
-        to_vehicle = to_vehicle or bool(len(held_to[0]))
+      if ends_at_takeover:
+        # The room here is reckoned by what the manifest names: to a point on the road (distance_at_takeover_m),
+        # where no step of it is a gap to the vehicle, or to the vehicle by the gap it names (stop_gap_m), which
+        # is the manifest's word for where the vehicle stood. Neither is what the radar showed on the way to the
+        # takeover, and what is judged ends there. The gap it ends with is the radar's range in force at that
+        # moment, as it is where the manifest names nothing: the last message before the moment, with all the
+        # build has travelled beyond the recording by the moment and not only what it had when that message
+        # was sent. The message is an observation at its own time already. Its range held to the takeover is
+        # one more, at the step what is judged ends at, with the gap that has to stay free.
+        take = int(scene.takeover_ns or 0)
+        held_room, held_closing = in_force_at(take)
+        # And so is the range in force at every step before it: each step holds the radar's range in a valid
+        # message with what the build has travelled by that step. A range the radar gave 90 ms before a step is
+        # still the nearest the vehicle is known to be at that step, and a build that is faster than the
+        # recording has come nearer to it in those 90 ms: left to the messages' own moments, the gap is what it
+        # was when each was sent, and a nearer one between two of them is not seen. The braking is judged as
+        # it was, by the room the manifest reckons and by the radar's messages at their own moments: these
+        # ranges are gaps to the vehicle and nothing else is taken from them.
+        steps, ranges = held_before(take)
+        late = np.zeros(len(steps), dtype=bool)
+        if math.isfinite(held_room) and scene.gap is None:
+          # (to a point on the road, the range in force at the takeover counts as an observation does)
+          ended_with = (np.array([held_room]), np.array([held_closing]), np.atleast_1d(scene.speed_at(take)))
+        elif math.isfinite(held_room):
+          # (where the manifest names the gap, the braking is judged by the room it reckons, as it was: the range
+          # in force at the takeover is a gap to the vehicle like those the steps hold)
+          steps, ranges = np.append(steps, end), np.append(ranges, held_room)
+          late = np.append(late, take < int(ns(grid)[end]))
+        held_to = (steps, ranges, late)
+        to_vehicle = to_vehicle or bool(len(steps)) or math.isfinite(held_room)
   elif behind_vehicle:
     lead = lead_seen(sig, grid, "log")
     lead_room = sig.on(grid, "log", "radarState", "lead0.dRel")
@@ -1854,6 +1880,11 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
     # was in force at the moment, and no observation after the moment counts.
     cut = scene.takeover_ns if scene.takeover is not None else None
     if cut is not None and len(grid):
+      if int(ns(grid)[end]) < int(cut) and use[end]:
+        # The moment of the takeover lies after the window's last step, which is then a step before it like the
+        # others: the range it holds is a gap to the vehicle at that step, and is kept beside the range in
+        # force at the takeover, which takes the step's place for what else is judged there, as it did.
+        held_to = (np.array([end]), np.array([float(lead_room[end])]), np.zeros(1, dtype=bool))
       # (a range is a range without a closing speed: it counts for the gap, as an observation does)
       room[end], closing[end] = in_force_at(int(cut))
       # (and so is the truck's own speed there: what the car said last at that moment. A sample it sent between
@@ -1867,7 +1898,7 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
     to_vehicle = steps_to_vehicle = True
   # (the range at each step and of each observation, one list: the step it counts for, the room, the closing speed)
   # (and, where there is one, what the radar had in force at the takeover, at the step what is judged ends at)
-  # (and, last, the ranges held at the steps before it, which count for the gap to the vehicle alone)
+  # (and, last, the ranges that count for the gap to the vehicle alone)
   n_ended, n_held = len(ended_with[0]), len(held_to[0])
   at = np.concatenate((np.arange(len(grid)), seen[0], np.full(n_ended, end, dtype=int), held_to[0])).astype(int)
   rooms = np.concatenate((room, seen[1], ended_with[0], held_to[1]))
@@ -1918,8 +1949,9 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
   elif n_ended:
     # (what the radar had in force at a takeover that is a step's own moment is judged as that step is)
     between[len(at) - n_held - n_ended:len(at) - n_held] = False
-  # (and a range held at a step is judged as that step is, at its own time)
-  between[gap_only] = False
+  # (a range held at a step is judged as that step is, at its own time; one of the moment of a takeover before the
+  # step it is counted at, as that moment is)
+  between[gap_only] = held_to[2]
 
   def by_then(values):
     def worst(steps_back):

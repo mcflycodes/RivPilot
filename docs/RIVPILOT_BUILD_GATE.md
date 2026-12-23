@@ -556,6 +556,20 @@ braking needed are each taken over all of them.
   the distance to the point and the radar's messages at their own moments, and nothing about the gap: the
   ranges the steps hold count for the gap, the clearance and a contact, by the figure and with what was let
   go put back, and the braking needed and the time to the vehicle are not taken from them.
+- And it is the same body of evidence whatever else the manifest names. `stop_gap_m` on a stop the driver took
+  over is the manifest's word for where the vehicle stood, and the room it reckons is still what the braking
+  is judged by and still a gap of its own. It does not stand in for what the radar showed up to the
+  takeover: the messages at their own moments, the range each step before the takeover holds and the range
+  in force at the takeover count beside it, with `stop_gap_m` alone, with `distance_at_takeover_m` too, and
+  whether or not the truck comes to rest later in the window. (Where the gap is named, the range in force at
+  the takeover is a gap to the vehicle and the braking is not judged by it, as it was not.)
+- A step before the takeover and the takeover are two moments. Where the driver takes over after the
+  window's last step (the takeover at 12.549 s, the window to 12.5495 s, its last step at 12.54 s), that
+  step is a step before the takeover like the others: it keeps the range it holds, and the range in force at
+  the takeover counts beside it, not in its place. With 3.465 m at 12.45 s and 3.600 m at 12.548 s, the gap
+  at the step of 12.54 s is reckoned from the 3.465 m it holds.
+- None of this is for a stop the system finished: with no takeover before the rest, the room is reckoned back
+  from the rest as below, and the radar's messages count at their own moments.
 - Where the system stopped the truck itself, the room is reckoned back from the rest and the radar's gap
   there, as before. The radar's valid messages on the way count beside it: one that showed the vehicle nearer
   than that reckoning has it is not taken back by where the vehicle stood at the end.
@@ -1528,7 +1542,15 @@ step of 12.54 s is cleared for no release with the distance named or without, th
 ranges 0.225 m less fails on the clearance in all eight modes with either, and over ranges that dip and
 come back, messages at four parts of a period, takeovers on a step and between two and five builds, the two
 gaps and what a gap decides are the same with the distance named and without; the braking needed and the
-time to the vehicle with the distance named are what they were. Agreement on a vehicle ahead is tested with the message that is not valid on either
+time to the vehicle with the distance named are what they were. What the manifest names besides is tested
+against a reference the tests work out from the radar's own messages (every valid message at its own
+moment, the range each step before the takeover holds, the range in force at the takeover, each less what
+the build had travelled by then): with `stop_gap_m`, `distance_at_takeover_m`, both or neither, a rest later
+in the window or none, takeovers on a step, between two and after the window's last step, and ranges that
+dip and come back, the gap by the figure and the gap with what was let go put back are the reference's in
+over a hundred combinations, on every side of the three metres; a range that leaves exactly three metres
+clears a release and a nanometre less does not, by the figure and with what was let go; the braking figures
+of all eight combinations and the gap of a stop the system finished are what they were. Agreement on a vehicle ahead is tested with the message that is not valid on either
 side and on both: a vehicle shown for four valid messages and one that is not, against none, is 25 steps of
 1001 apart and not 20, which is over the one in fifty a replay may be apart from its recording, so that
 replay is `INVALID` in all eight modes; four valid messages alone are 20 steps and pass, as before. And a
