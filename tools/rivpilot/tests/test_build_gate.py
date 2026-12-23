@@ -19214,6 +19214,58 @@ class TestAStopIsClearedForAReleaseTheSameWhereverItsWindowEnds(unittest.TestCas
       read(sent, 2.1885, "FFFFPPFF", off, start=0.002)
     read(13.174, shows, "FFFFPPFF", {**off, "ends at the step after": {"end": 13.185}}, start=0.005)
 
+  def test_a_moment_the_cars_samples_leave_open_is_read_as_at_rest_as_well(self):
+    """The car says in samples whether the truck moves. From its last sample before the rest (13.17 s) to the
+    rest (13.175 s) nothing says when the truck came to rest, and once it has, ground a build covered before it
+    last stood still is not taken off it again. A moment in that stretch is read as under way, and as at rest
+    as well, in every window; a release rests on both.
+
+    The baseline and the candidate both brake harder from 11 s until they stand. The candidate was also faster
+    for one step at 9.17 s, faster and slower again by a second later, and is faster from 13.17 s. A message of
+    the radar shows 2.5 m: under three metres for both builds, a miss a release passes while the candidate is
+    no more than 0.5 m further in. Under way, the step of 9.17 s is four seconds old as the moment comes, what
+    it gave is taken off, and the candidate is 0.499964 m further in 1 ms before the rest. At rest it is not
+    taken off: 0.500020 m, and no release. Before, only the window that ends 0.5 ms after the moving off read
+    it so, by the step it took for the rest; then no window did.
+
+    Either side of half a metre by how much faster the one step was, at both moments; without that step
+    nothing differs and there is one reading; a message at the car's last sample before the rest, and the
+    first millimetres after it, stay within half a metre both ways."""
+    both = (((11.0, 13.17, -0.25),),)
+    standing = "at the moments, standing"
+    cases = ((13.174, 1.50, "FFFFPIFF"), (13.175, 1.50, "FFFFPIFF"), (13.174, 1.20, "FFFFPPFF"), (13.175, 1.20, "FFFFPIFF"),
+             (13.175, 1.00, "FFFFPPFF"), (13.174, None, "FFFFPPFF"), (13.17, 1.50, "FFFFPPFF"), (13.171, 1.50, "FFFFPPFF"))
+    for sent, by, letters in cases:
+      more = (*(self.EARLIER.pair(9.17, by) if by else ()), ((9.20, 9.70, 1.08),), ((10.22, 10.72, -1.08),), ((13.17, 13.20, 2.10),))
+      further = set()
+      for window, where in self.WINDOWS.items():
+        with self.subTest(sent=sent, by=by, window=window):
+          sc, recorded = self.stop(gap=3.5, shown=((sent, 2.5),), **where)
+          base, cand = self.build(recorded, both), self.build(recorded, (*both, *more))
+          results = {(bool(d), s, r): evaluate(sc, base, cand, declared=d, strict=s, release=r, commits=self.COMMITS) for d, s, r in EVERY_MODE}
+          self.assertEqual("".join(results[mode]["verdict"][0] for mode in self.ORDER), letters)
+          theirs = {who: metrics.clearance_readings(Signals(arrays), sc, self.SETTINGS) for who, arrays in (("baseline", base), ("candidate", cand))}
+          self.assertNotIn(standing, theirs["baseline"])  # (the baseline gained nothing before it stood: read one way)
+          at_it = theirs["baseline"]["at the moments"]["lead_gap_min_m"]
+          under_way = theirs["candidate"]["at the moments"]
+          self.assertLess(at_it, 3.0)
+          self.assertLess(at_it - under_way["lead_gap_min_m"], 0.5)
+          if by is None:
+            self.assertNotIn(standing, theirs["candidate"])
+            continue
+          at_rest = theirs["candidate"][standing]
+          self.assertEqual(at_it - at_rest["lead_gap_min_m"] > 0.5, letters[self.RELEASE] == "I")
+          self.assertLessEqual(at_rest["lead_gap_min_m"], under_way["lead_gap_min_m"])
+          self.assertAlmostEqual(at_rest["with"]["lead_gap_min_m"], under_way["with"]["lead_gap_min_m"], places=12)
+          if letters[self.RELEASE] == "I":
+            said = results[(True, False, True)]["inconclusive"][0]
+            self.assertIn("with the recorded truck taken as standing from the car's last sample before its rest", said)
+          further.add(round(at_it - at_rest["lead_gap_min_m"], 9))
+      if by is not None:
+        self.assertEqual(len(further), 1, further)  # (one number in every window)
+      if (sent, by) == (13.174, 1.50):
+        self.assertEqual(further, {0.50002})
+
   def test_where_there_is_one_reading_nothing_is_asked_twice(self):
     """A rest on a step with no moving off, and a message of the radar on a step: beside what the window measures
     there is the stop at its moments and no other reading. And what was let go is asked for as it was, by the

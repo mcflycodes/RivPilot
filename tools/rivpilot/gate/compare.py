@@ -558,7 +558,10 @@ def clearance_unsaid(checks: list[dict], figures: Mapping, cand: Signals, scenar
 
 READ_BY = {"by the times": "with each message of the radar, the rest and each step of the hold taken at its own time",
            "to the moving off": "in the window that ends where the recorded truck moves off",
-           "at the moments": "with what the build has at the very moment of each step, each message of the radar, the rest and the end of the hold"}
+           "at the moments": "with what the build has at the very moment of each step, each message of the radar, the rest and the end of the hold",
+           "at the moments, standing": "at the very moment of each, with the recorded truck taken as standing from the car's last sample before its rest"}
+# (a build that does not have a reading is read as the reading it differs from, and else as measured)
+READ_AS = {"at the moments, standing": "at the moments"}
 CONTACT = "lead_contact"
 
 
@@ -593,7 +596,7 @@ def clearance_read_otherwise(checks: list[dict], base: Signals, cand: Signals, s
     if not any(reading in of for of in theirs.values()):
       continue
     # (a build the reading is no other one for has what was measured)
-    read = {role: of.get(reading, of.get("as measured", {})) for role, of in theirs.items()}
+    read = {role: of.get(reading, of.get(READ_AS.get(reading, "as measured"), of.get("as measured", {}))) for role, of in theirs.items()}
     again, why = [], []
     for check in held_to:
       name = check["metric"]

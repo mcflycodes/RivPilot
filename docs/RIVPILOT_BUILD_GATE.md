@@ -1386,6 +1386,13 @@ What this does and does not do:
   first one at the rest or after it, and where the window ends before that step it is the last step there
   is, which begins before the rest. A moment in that step and before the rest is under way, as it is in a
   window that goes on; a moment after the rest, and the moment the hold ends at, are at rest.
+- **A moment the car's samples leave open is read both ways.** The car says in samples whether the truck
+  moves. From its last sample before the rest to the rest nothing says when the truck came to rest. A step, a
+  message of the radar or the rest in that stretch is read as under way, as above, and as at rest as well,
+  which leaves less room where a build has ground from before it last stood still. Where the two differ, the
+  second is a reading of its own (`at the moments, standing`), asked like the others, for both builds: one
+  that does not differ is read as at its moments. A miss the baseline has as well is still passed by each
+  reading for itself, within the tolerance, as everywhere.
 - **A stop the driver took over** has its gap at the takeover, which is in the window by itself, and is read
   one way.
 
@@ -1856,7 +1863,10 @@ rest with the moving off in its step has a contact of 0.01 mm that the gap at th
 none with 0.02 mm more named; a message of the radar 1 ms before the rest has 3.000020 m and 2.999980 m
 put back in every window, with the gap named or not, swept from the step before to the rest against the
 rates the build falls behind at, a micrometre either side of three metres, and with the steps 2 ms and
-half a step off; and 77 stops,
+half a step off; a candidate further in than a baseline that stands, by 0.499964 m under way and
+0.500020 m at rest 1 ms before the rest, is `INVALID` for release in every window, with either side of
+half a metre at both moments, and passes with nothing gained before it stood or at the car's last sample
+before the rest; and 77 stops,
 with the earlier ones, have every figure to the last digit as the code before had it, and every verdict
 in all eight modes the same or a release that passed and is `INVALID`, seventeen of them; and
 the time to the vehicle and the braking needed are, to the last digit, what the
