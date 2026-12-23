@@ -766,7 +766,13 @@ class Scene:
                              + "vehicle ended with is not known (stop_gap_m names it)")
     self.gap = gap
     at_rest = self.rest is not None and self.rest_ns is not None and not self.by_radar
-    if scenario.get("kind") == "stopped_lead" and scenario.get("stop_gap_m") is None and not at_rest:
+    # A gap the manifest names (stop_gap_m) is a gap at a place: where the truck stood at a rest of the window, or
+    # beyond the point it was still short of at the takeover (distance_at_takeover_m). The room is reckoned from
+    # one of the two (total, above). Where the window has neither, the gap it names is a gap nowhere: no room is
+    # reckoned from it, it is used for nothing, and it does not stand in for the radar. The stop is then held to
+    # the radar's range where what is judged ends, as one with no gap named is.
+    named_nowhere = scenario.get("stop_gap_m") is not None and self.total is None
+    if scenario.get("kind") == "stopped_lead" and ((scenario.get("stop_gap_m") is None and not at_rest) or named_nowhere):
       # The same where what is judged does not end at a rest of the window: at the moment the driver took over, or
       # at the window's end (see stop_metrics). The gap it ends with is the radar's range in force at that moment,
       # in a message that is valid. Without one, how near the build would have come to the vehicle by then is not
@@ -782,7 +788,9 @@ class Scene:
       if not measured:
         self.problems.append("the recording's radar gives no valid range to a vehicle ahead at the moment "
                              + ("the driver took over" if self.takeover_ns is not None else "the window ends")
-                             + ": the gap what is judged of a stop behind a vehicle ends with is not known")
+                             + ": the gap what is judged of a stop behind a vehicle ends with is not known"
+                             + (" (stop_gap_m names a gap where the truck came to rest, or with distance_at_takeover_m at the takeover: "
+                                + "the window has neither, and the gap it names is not used)" if named_nowhere else ""))
 
   def travelled_at(self, moment: int) -> float:
     """What the recorded truck had travelled since the window began at a moment of it (ns), by the car's own

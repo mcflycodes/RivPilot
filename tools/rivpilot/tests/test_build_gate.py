@@ -17161,3 +17161,137 @@ class TestTheGapATakeoverBeforeARestEndsWithIsTheGapAtTheTakeover(StopsTheDriver
     self.assertAlmostEqual(scene.from_to(at(12.595), at(13.0)), 0.1050625, places=15)
     self.assertAlmostEqual(scene.from_to(at(12.591), at(12.599)), 0.5125 * 0.008, places=15)
     self.assertEqual(scene.from_to(at(13.0), at(13.1)), 0.0)
+
+
+class TestAGapNamedWhereNoRoomIsReckonedFromItDoesNotStandInForTheRadar(StopsTheDriverTookOver, unittest.TestCase):
+  """A stop behind a vehicle is judged by the gap it ended with, and where the radar has no valid range to the vehicle
+  at the moment what is judged ends, that gap is not known. A gap the manifest names (stop_gap_m) stands in
+  where it is a gap at a place the room is reckoned from: where the truck stood at a rest of the window, or
+  beyond the point distance_at_takeover_m names at the takeover. In a window with neither it is used for
+  nothing, and it does not stand in: the stop is INVALID as it is with no gap named. The takeover is at
+  12.60 s here and the radar is as the fixture has it (3.32375 m in force at the takeover)."""
+  MORE = ((11.0, 12.6, 0.36),)  # (a build 0.33904 m further along at the takeover)
+
+  def stop_of(self, gap=None, lost=None, distance=None, rest_t=None, end=None, press=True):
+    """lost: the radar shows no vehicle from this time on. press=False: nobody takes over, the system brakes on."""
+    sc, arrays = self.taken_over(distance, gap, end=end, far=0.0)
+    if distance is None:
+      del sc["distance_at_takeover_m"]
+    if rest_t is not None:
+      sc["rest_t"] = rest_t
+    for prefix in ("log", "out"):
+      if lost is not None:
+        arrays[f"{prefix}/radarState/lead0.status"][arrays[f"{prefix}/radarState/t"] >= lost - 1e-9] = 0.0
+      if not press:
+        arrays[f"{prefix}/carControl/longActive"][:] = 1.0
+        arrays[f"{prefix}/wire/accel/enable"][:] = 1.0
+    if not press:
+      arrays["log/carState/brakePressed"][:] = 0.0
+    return sc, arrays
+
+  def judged(self, sc, base, cand):
+    return {(bool(d), s, r): evaluate(sc, base, cand, declared=d, strict=s, release=r, commits=self.COMMITS) for d, s, r in EVERY_MODE}
+
+  @staticmethod
+  def read(results):
+    """(what a result says, the scenario it was given apart)"""
+    return {mode: (r["verdict"], r["out_of_bounds"], r["invalid"], [(m["metric"], m["baseline"], m["candidate"]) for m in r["metrics"]])
+            for mode, r in results.items()}
+
+  def test_a_gap_named_with_no_rest_and_no_distance_does_not_stand_in(self):
+    """The radar loses the vehicle 1.6 s, or 0.1 s, before the driver takes over; the window has no rest, and the
+    manifest names no distance at the takeover. With stop_gap_m named this passed for the recording's build
+    and, declared, for a build 0.34 m further along, on what the radar had shown before: the gap named was
+    used for nothing but to lift the INVALID. It is INVALID in every mode, as without the gap. The same where
+    the window ends while the system is still braking."""
+    ends = {"the driver took over": {}, "the window ends": {"press": False, "end": 12.6}}
+    for ended, where in ends.items():
+      for lost in (11.0, 12.5):
+        for gap in (None, 3.2, 3.6):
+          with self.subTest(ended=ended, lost=lost, gap=gap):
+            sc, base = self.stop_of(gap, lost=lost, **where)
+            problems = metrics.Scene(Signals(base), sc).problems
+            said = [p for p in problems if f"gives no valid range to a vehicle ahead at the moment {ended}" in p]
+            self.assertEqual(len(said), 1, problems)
+            self.assertEqual("stop_gap_m names a gap where the truck came to rest" in said[0], gap is not None)
+            for build in (copy(base), self.asked(base, *self.MORE)):
+              results = self.judged(sc, base, build)
+              self.assertEqual({r["verdict"] for r in results.values()}, {"INVALID"})
+              self.assertTrue(all(any("gives no valid range" in why for why in r["invalid"]) for r in results.values()))
+
+  def test_with_a_valid_range_where_what_is_judged_ends_the_radar_judges_as_it_did(self):
+    """The radar has the vehicle to the end. The stop is judged by the radar, and a gap named where no room is
+    reckoned from it changes nothing of that: every figure and every verdict is the same with it and
+    without, for the recording's build and for one that comes inside the three metres."""
+    for ended, where, nearest in (("the driver took over", {}, 2.98471), ("the window ends", {"press": False, "end": 12.6}, 2.98887)):
+      for build, spans in (("the recording's", ()), ("further along", self.MORE)):
+        with self.subTest(ended=ended, build=build):
+          outcomes = []
+          for gap in (None, 3.2, 2.0):
+            sc, base = self.stop_of(gap, **where)
+            self.assertEqual(metrics.Scene(Signals(base), sc).problems, [])
+            outcomes.append(self.judged(sc, base, self.asked(base, *spans)))
+          self.assertEqual(self.read(outcomes[1]), self.read(outcomes[0]))
+          self.assertEqual(self.read(outcomes[2]), self.read(outcomes[0]))
+          result = outcomes[1][(True, True, True)]
+          self.assertAlmostEqual(metric(result, "lead_gap_min_m")["candidate"], nearest if spans else 3.32375, places=9)
+          self.assertEqual({r["verdict"] for r in outcomes[1].values()}, {"FAIL" if spans else "PASS"})
+          self.assertEqual(result["out_of_bounds"], ["lead_clearance_min_m"] if spans else [])
+
+  def test_a_gap_at_a_rest_or_beyond_a_named_distance_stands_in_as_it_did(self):
+    """The radar loses the vehicle 1.6 s before the takeover, and the gap is named where room is reckoned from it:
+    with the distance at the takeover (0.1 m to the point and 3.2 m beyond it), at a rest the manifest names
+    (3.2 m at 13.0 s, and 0.1025 m travelled from the takeover), or at the rest the recording has (3.2 m where
+    the truck is first slower than 0.3 m/s, at 12.77 s, and 0.068 m travelled). The stop is judged by that gap,
+    as it was, and a build 0.33904 m further along fails on it."""
+    cases = {"the distance at the takeover": ({"distance": 0.1}, 3.2 + 0.1), "a rest the manifest names": ({"rest_t": 13.0, "end": 13.1}, 3.2 + 0.1025),
+             "the rest of the recording": ({"end": 13.1}, 3.2 + 0.068)}
+    for case, (where, at_takeover) in cases.items():
+      with self.subTest(case=case):
+        sc, base = self.stop_of(3.2, lost=11.0, **where)
+        self.assertEqual(metrics.Scene(Signals(base), sc).problems, [])
+        results = self.judged(sc, base, copy(base))
+        self.assertAlmostEqual(metric(results[(True, True, True)], "lead_gap_min_m")["candidate"], at_takeover, places=9)
+        self.assertEqual({r["verdict"] for r in results.values()}, {"PASS"})
+        results = self.judged(sc, base, self.asked(base, *self.MORE))
+        self.assertAlmostEqual(metric(results[(True, True, True)], "lead_gap_min_m")["candidate"], at_takeover - 0.33904, places=9)
+        self.assertEqual({r["verdict"] for r in results.values()}, {"FAIL"})
+        self.assertEqual(results[(True, True, True)]["out_of_bounds"], ["lead_clearance_min_m"])
+        # (and with no gap named there is no gap there: the radar's at the takeover is asked for, and it has none)
+        del sc["stop_gap_m"]
+        self.assertEqual({r["verdict"] for r in self.judged(sc, base, copy(base)).values()}, {"INVALID"})
+
+  def test_a_stop_the_system_finished_is_as_it_was(self):
+    """Nobody takes over and the truck stands in the window. A gap named is the gap at the rest (3.2 m where the truck
+    is first slower than 0.3 m/s, and 0.0345 m it still creeps: 3.1655 m), whatever the radar shows; with none
+    named it is the radar's at the rest, and INVALID where the radar has lost the vehicle."""
+    for gap, lost, gap_left in ((3.2, 11.0, 3.1655), (3.2, None, 3.1655), (None, None, 3.203), (None, 11.0, None)):
+      with self.subTest(gap=gap, lost=lost):
+        sc, base = self.stop_of(gap, lost=lost, press=False, end=14.0)
+        results = self.judged(sc, base, copy(base))
+        if gap_left is None:
+          self.assertEqual({r["verdict"] for r in results.values()}, {"INVALID"})
+          self.assertTrue(any("shows no vehicle ahead at the moment the truck came to rest" in p for p in metrics.Scene(Signals(base), sc).problems))
+        else:
+          self.assertEqual(metrics.Scene(Signals(base), sc).problems, [])
+          self.assertEqual({r["verdict"] for r in results.values()}, {"PASS"})
+          self.assertAlmostEqual(metric(results[(True, True, True)], "lead_gap_min_m")["candidate"], gap_left, places=9)
+
+  def test_what_the_radar_showed_before_it_lost_the_vehicle_is_still_listed(self):
+    """The radar loses the vehicle 0.1 s before the takeover, and a build is 0.6 m/s2 faster from 11 s: 2.781125 m at
+    the radar's last message, inside the three metres. Where the gap the stop ended with is not known that
+    is listed beside the INVALID, with a gap named nowhere as with none; and where the gap is named beyond a
+    distance at the takeover the stop is judged, and fails."""
+    faster = ((11.0, 12.6, 0.6),)
+    for gap in (None, 3.2):
+      with self.subTest(gap=gap):
+        sc, base = self.stop_of(gap, lost=12.5)
+        results = self.judged(sc, base, self.asked(base, *faster))
+        self.assertEqual({r["verdict"] for r in results.values()}, {"INVALID"})
+        for result in results.values():
+          self.assertEqual(result["out_of_bounds"], ["lead_clearance_min_m"])
+          self.assertAlmostEqual(metric(result, "lead_gap_min_m")["candidate"], 2.781125, places=9)
+    sc, base = self.stop_of(3.2, lost=12.5, distance=0.1)
+    results = self.judged(sc, base, self.asked(base, *faster))
+    self.assertEqual({r["verdict"] for r in results.values()}, {"FAIL"})
+    self.assertEqual(results[(True, True, True)]["out_of_bounds"], ["lead_clearance_min_m"])
