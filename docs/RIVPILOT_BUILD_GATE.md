@@ -833,7 +833,10 @@ or setting clears this, and it is the same with and without `--strict`:
 - `rest_t` or `takeover_t` contradicts the recording (see the manifest).
 - A difference cannot be taken where both sides have the thing compared: both builds hold a vehicle ahead
   and the range of one is not a number, both have a request in force and one's value is not a number. Such
-  frames are counted and named, never left out of the difference.
+  frames are counted and named, never left out of the difference. An infinite value is no number here, like
+  NaN: nothing is subtracted from it, two of them do not agree, and a speed made of one is not squared (the
+  braking it would need is reported as infinite, which is no value). What the recording shows beyond a limit
+  beside such a sample is still listed.
 - A replay did not start in the recorded state (see [State from before the window](#state-from-before-the-window)).
 - A limit of the kind cannot be worked out for the candidate, or a limit on the recording for the build that
   made it. A red light with no stop in the window, a stopped lead with no vehicle ahead, an approach that is

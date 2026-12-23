@@ -328,6 +328,39 @@ def truthy(values: np.ndarray) -> np.ndarray:
   return np.nan_to_num(values, nan=0.0) > 0.5
 
 
+def difference(c, b) -> np.ndarray:
+  """c - b where both are numbers, and NaN where either is not. Nothing is subtracted from a value that is not a
+  number: what is no measurement has no difference to anything, and that is what the frames lost count."""
+  c, b = np.asarray(c, dtype=float), np.asarray(b, dtype=float)
+  out = np.full(np.broadcast_shapes(c.shape, b.shape), NAN)
+  np.subtract(c, b, out=out, where=np.isfinite(c) & np.isfinite(b))
+  return out
+
+
+# No speed is this large. A value beyond it is what a measurement that was no number has come to on the way here
+# (an infinite sample, taken as the largest number there is), and nothing is worked out from it.
+NO_SPEED = 1e150
+
+
+def braking_for(closings: np.ndarray, rooms: np.ndarray) -> np.ndarray:
+  """The braking that stops within the room there is, v^2 / 2d, with the room no smaller than 0.1 m. For a closing
+  speed that is no speed the answer is said outright: more braking than any number, which is infinite. Squared,
+  such a value is beyond what a number holds; it is not squared."""
+  beyond = np.abs(closings) > NO_SPEED
+  return np.where(beyond, np.inf, np.where(beyond, 0.0, closings) ** 2 / 2.0 / np.maximum(rooms, 0.1))
+
+
+def read_differently(b: np.ndarray, c: np.ndarray, tolerance: float) -> bool:
+  """Whether two reads of one thing differ: a number in one where the other has none, values that are not numbers
+  of different kinds (NaN, infinity one way or the other), or numbers further apart than the tolerance. The
+  numbers are compared with each other, and what is not a number with what is not a number, as it stands."""
+  b, c = np.asarray(b, dtype=float), np.asarray(c, dtype=float)
+  is_b, is_c = np.isfinite(b), np.isfinite(c)
+  if not np.array_equal(is_b, is_c) or not np.array_equal(b[~is_b], c[~is_c], equal_nan=True):
+    return True
+  return bool(np.abs(b[is_b] - c[is_c]).max(initial=0.0) > tolerance)
+
+
 def moving(speed: np.ndarray) -> np.ndarray:
   """Where the truck moves, by the speed the car said: everywhere but where it said it stands (at or under
   0.1 m/s). A speed that is not a number does not say that it stands. Steering that is away while the truck
@@ -1119,7 +1152,7 @@ def same_recording(base: Signals, cand: Signals, scenario: Mapping) -> list[str]
   pairs += [(f"wire/{name}", "ok", 0.0) for name in sorted(set(base.wire_names()) | set(cand.wire_names()))]
   for name, column, tolerance in pairs:
     b, c = base.on(grid, "log", name, column), cand.on(grid, "log", name, column)
-    if not np.array_equal(np.isfinite(b), np.isfinite(c)) or np.nanmax(np.abs(np.nan_to_num(b) - np.nan_to_num(c)), initial=0.0) > tolerance:
+    if read_differently(b, c, tolerance):
       out.append(f"the two builds read log/{name}/{column} of the recording differently")
   # And sample for sample, not only what a step holds: the same messages at the same times, each valid or not
   # in both. A press of the brake between two steps, a message that is not valid, a sample a nanosecond
@@ -1144,7 +1177,7 @@ def same_recording(base: Signals, cand: Signals, scenario: Mapping) -> list[str]
           out.append(f"the two builds read log/{name}/{column} of the recording differently")
         continue
       b, c = b[kb], c[kc]
-      differs = not np.array_equal(np.isfinite(b), np.isfinite(c)) or np.nanmax(np.abs(np.nan_to_num(b) - np.nan_to_num(c)), initial=0.0) > tolerance
+      differs = read_differently(b, c, tolerance)
       if differs and f"the two builds read log/{name}/{column} of the recording differently" not in out:
         out.append(f"the two builds read log/{name}/{column} of the recording differently")
   return out
@@ -1666,7 +1699,7 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float) -> dict[str, floa
   # The braking needed and the time left to reach the vehicle are worked out for every observation and the
   # extreme of each is taken by itself: the strongest braking, the shortest time. The nearest observation of
   # a step is not the one with the shortest time when another closes faster.
-  required_of = closings ** 2 / (2.0 * np.maximum(rooms - margins, 0.1))
+  required_of = braking_for(closings, rooms - margins)
   ttc_of = np.maximum(rooms, 0.0) / np.maximum(closings, 0.1)
   judged = np.zeros(end + 1, dtype=bool)
   judged[at[judging]] = True
@@ -1788,8 +1821,8 @@ def paired(base: Signals, cand: Signals, scenario: Mapping, prefixes: tuple[str,
 
   b_on, c_on = on("angle")
   b_cmd, c_cmd = both("wire/angle", "cmd")
-  spread("wire_angle_diff", c_cmd - b_cmd, b_on & c_on, ("median", "mean", "p95abs"))
-  spread("wire_angle_diff_highway", c_cmd - b_cmd, b_on & c_on & (scene.v >= 25.0) & (np.abs(scene.wheel) < LANE_MAX_WHEEL), ("median",))
+  spread("wire_angle_diff", difference(c_cmd, b_cmd), b_on & c_on, ("median", "mean", "p95abs"))
+  spread("wire_angle_diff_highway", difference(c_cmd, b_cmd), b_on & c_on & (scene.v >= 25.0) & (np.abs(scene.wheel) < LANE_MAX_WHEEL), ("median",))
   b_tq, c_tq = on("torque")
   b_lat, c_lat = (truthy(x) for x in both("carControl", "latActive"))
   # where either build wants steering, or the recording had it
@@ -1803,12 +1836,12 @@ def paired(base: Signals, cand: Signals, scenario: Mapping, prefixes: tuple[str,
   seconds("torque_channel_unwanted_mismatch_s", b_tq != c_tq, ~wanted)
   # the torque request itself, sign included: a request of the same size the other way is a different request
   b_torque, c_torque = both("wire/torque", "cmd")
-  spread("wire_torque_diff", c_torque - b_torque, b_tq & c_tq, ("median", "mean", "p95abs"))
+  spread("wire_torque_diff", difference(c_torque, b_torque), b_tq & c_tq, ("median", "mean", "p95abs"))
   # a sign is compared wherever both requests are large enough to have one, however few frames that is
   signed = b_tq & c_tq & (np.abs(b_torque) >= TORQUE_SIGN_FLOOR) & (np.abs(c_torque) >= TORQUE_SIGN_FLOOR)
   part("wire_torque_sign_mismatch_share", np.sign(b_torque) != np.sign(c_torque), signed)
   b_curv, c_curv = both("carControl", "curvature")
-  spread("curvature_diff", c_curv - b_curv, b_lat & c_lat)
+  spread("curvature_diff", difference(c_curv, b_curv), b_lat & c_lat)
 
   approach = np.arange(len(grid)) <= scene.eval_end
   b_long, c_long = (truthy(x) for x in both("carControl", "longActive"))
@@ -1818,16 +1851,16 @@ def paired(base: Signals, cand: Signals, scenario: Mapping, prefixes: tuple[str,
   b_req, c_req = both("wire/accel", "cmd")
   b_plan, c_plan = both("longitudinalPlan", "aTarget")
   for label, span in (("", approach), ("_departure", ~approach)):
-    spread(f"accel_request{label}_diff", c_acc - b_acc, b_long & c_long & span)
-    spread(f"wire_accel{label}_diff", c_req - b_req, b_wire & c_wire & span)
+    spread(f"accel_request{label}_diff", difference(c_acc, b_acc), b_long & c_long & span)
+    spread(f"wire_accel{label}_diff", difference(c_req, b_req), b_wire & c_wire & span)
     part(f"accel_channel{label}_mismatch_share", b_wire != c_wire, (b_wire | c_wire | scene.logged_on) & span)
     part(f"long_active{label}_mismatch_share", b_long != c_long, (b_long | c_long | scene.logged_on) & span)
-    spread(f"plan_accel{label}_diff", c_plan - b_plan, span, present=False)
+    spread(f"plan_accel{label}_diff", difference(c_plan, b_plan), span, present=False)
 
   b_lead, c_lead = lead_seen(base, grid, pb), lead_seen(cand, grid, pc)
   part("lead_mismatch_share", b_lead != c_lead, np.ones(len(grid), dtype=bool))
   b_range, c_range = both("radarState", "lead0.dRel")
-  spread("lead_range_diff", c_range - b_range, b_lead & c_lead, ("p95abs",))
+  spread("lead_range_diff", difference(c_range, b_range), b_lead & c_lead, ("p95abs",))
   w1 = window_of(scenario)[1]
   b_off, c_off = last_said(base, pb, "vehicleParameters", "angleOffsetDeg", w1), last_said(cand, pc, "vehicleParameters", "angleOffsetDeg", w1)
   out["angle_offset_diff_end"] = float(c_off - b_off) if len(grid) else NAN

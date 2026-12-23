@@ -16,6 +16,7 @@ import threading
 import time
 import types
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -12660,6 +12661,163 @@ class TestEverySampleAWindowReadsIsAValue(unittest.TestCase):
             self.assertIn(f"{2.0 - since:.2f} s old", stale[0])
           else:
             self.assertEqual(result["invalid"], [])
+
+
+class TestNothingIsWorkedOutFromWhatIsNoNumber(unittest.TestCase):
+  """A sample that is infinite is no measurement. A window that reads one is INVALID, and what the recording shows
+  beside it stays shown; nothing is subtracted from such a value or squared on the way there. Every evaluation here
+  is made with warnings as errors, whatever runs the tests: arithmetic on what is no number is how one comes about."""
+  A = "a" * 40
+  COMMITS = {"baseline": A, "candidate": "b" * 40}
+  NOT_NUMBERS = (np.inf, -np.inf, np.nan)
+
+  @staticmethod
+  def strictly(sc, base, cand, **more):
+    with warnings.catch_warnings():
+      warnings.simplefilter("error")
+      return evaluate(sc, base, cand, **more)
+
+  @staticmethod
+  def series(arrays):
+    return [key for key in sorted(arrays) if not key.endswith("/t") and len(arrays.get(f"{key.rsplit('/', 1)[0]}/t", ())) == len(arrays[key])]
+
+  @staticmethod
+  def marked(arrays, key, bad, window):
+    out = copy(arrays)
+    inside = np.flatnonzero(out[f"{key.rsplit('/', 1)[0]}/t"] >= window[0])
+    out[key][inside[len(inside) // 2]] = bad
+    return out
+
+  def said(self, result):
+    return {key: result[key] for key in ("verdict", "invalid", "out_of_bounds", "moved", "recorded_out_of_bounds")} | {"metrics": repr(result["metrics"])}
+
+  def test_the_fixtures(self):
+    t, arrays = lead_stop()
+    self.assertEqual(len(self.series(arrays)), 71)
+    self.assertEqual(self.strictly(scenario("stopped_lead", t, recorded_commit=self.A), arrays, arrays, commits=self.COMMITS)["verdict"], "PASS")
+
+  def test_an_infinite_value_in_any_series_of_a_stop_behind_a_vehicle(self):
+    """Every series of the output and of the recording, one after the other, with one sample in the middle of the
+    window that is infinite: in both builds' outputs, and in the candidate's alone. The differences of the two
+    builds' requests, of their curvature and of the range of the lead were taken with it, and the braking needed
+    was the square of a speed made of it. The result is INVALID, or the column is one this window does not read
+    and the result is the one without it."""
+    t, clean = lead_stop()
+    sc = scenario("stopped_lead", t, recorded_commit=self.A)
+    untouched = self.said(self.strictly(sc, clean, clean, commits=self.COMMITS, strict=True))
+    invalid = 0
+    for key in self.series(clean):
+      for bad in (np.inf, -np.inf):
+        arrays = self.marked(clean, key, bad, sc["window"])
+        for base in (arrays, clean):
+          with self.subTest(series=key, bad=bad, both=base is arrays):
+            result = self.strictly(sc, base, arrays, commits=self.COMMITS, strict=True)
+            if result["verdict"] != "INVALID":
+              self.assertEqual(self.said(result), untouched)
+            invalid += result["verdict"] == "INVALID"
+    self.assertGreater(invalid, 200)
+
+  def test_the_requests_and_the_curvature_of_every_kind(self):
+    """The columns whose differences are taken frame by frame, in each kind of scenario, with each value that is
+    not a number: INVALID in every mode, and nothing reported out of bounds because of it."""
+    columns = ("out/carControl/curvature", "out/carControl/accel", "out/wire/angle/cmd", "out/wire/torque/cmd", "out/wire/accel/cmd",
+               "out/longitudinalPlan/aTarget")
+    t, driving = drive(12.0)
+    t_stop, stopping = stop()
+    for kind, sc, clean in (("lane_keep", {**scenario("lane_keep", t, recorded_commit=self.A), "window": [0.0, 10.0]}, driving),
+                            ("sharp_turn", {**scenario("sharp_turn", t, recorded_commit=self.A), "window": [0.0, 10.0]}, driving),
+                            ("red_light", scenario("red_light", t_stop, recorded_commit=self.A), stopping),
+                            ("green_light", scenario("green_light", t_stop, recorded_commit=self.A), stopping)):
+      before = self.strictly(sc, clean, clean, commits=self.COMMITS)
+      for key in columns:
+        for bad in self.NOT_NUMBERS:
+          with self.subTest(kind=kind, series=key, bad=bad):
+            arrays = self.marked(clean, key, bad, sc["window"])
+            result = self.strictly(sc, arrays, arrays, commits=self.COMMITS)
+            self.assertEqual(result["verdict"], "INVALID")
+            self.assertIn(f"baseline: {key} is not finite", result["invalid"])
+            self.assertEqual((result["out_of_bounds"], result["recorded_out_of_bounds"]), (before["out_of_bounds"], before["recorded_out_of_bounds"]))
+            with warnings.catch_warnings():
+              warnings.simplefilter("error")
+              self.assertEqual(set(in_every_mode(sc, arrays, arrays).values()), {"INVALID"})
+
+  def test_what_the_recording_shows_beside_it_stays_shown(self):
+    """The recorded deceleration is infinite at one sample of a stop. The window is INVALID, and the braking the
+    recording shows beyond its limit is still listed: by both builds where both read it, and with both reads where
+    only one build read it so."""
+    t, clean = stop()
+    for kind in ("red_light", "stop_sign"):
+      sc = scenario(kind, t, recorded_commit=self.A)
+      arrays = self.marked(clean, "log/carState/aEgo", -np.inf, sc["window"])
+      with self.subTest(kind=kind, read="both"):
+        result = self.strictly(sc, arrays, arrays, commits=self.COMMITS)
+        self.assertEqual(result["verdict"], "INVALID")
+        self.assertEqual([(miss["metric"], miss["by"], miss.get("conflict", False)) for miss in result["recorded_out_of_bounds"]],
+                         [("measured_decel_peak", "baseline", False)])
+      with self.subTest(kind=kind, read="the candidate alone"):
+        result = self.strictly(sc, clean, arrays, commits=self.COMMITS)
+        self.assertEqual(result["verdict"], "INVALID")
+        self.assertIn("the two builds read log/carState/aEgo of the recording differently", result["invalid"])
+        (miss,) = result["recorded_out_of_bounds"]
+        self.assertEqual((miss["metric"], miss["conflict"], miss["read"]["baseline"], miss["read_by"]), ("measured_decel_peak", True, 2.0, "candidate"))
+        self.assertGreater(miss["read"]["candidate"], 1e300)
+
+  def test_the_frames_a_difference_cannot_cover_are_counted(self):
+    """Both builds have the thing compared in a frame and the value of one is infinite: the frame is left out of the
+    difference and counted as lost, as one whose value is NaN is. Infinite in both, it is lost too: the two are not
+    taken to agree."""
+    t, clean = lead_stop()
+    sc = scenario("stopped_lead", t, recorded_commit=self.A)
+    names = {"out/carControl/curvature": "curvature_diff", "out/carControl/accel": "accel_request_diff", "out/wire/accel/cmd": "wire_accel_diff",
+             "out/radarState/lead0.dRel": "lead_range_diff"}
+    whole = metrics.paired(Signals(clean), Signals(clean), sc)[1]
+    for bad in self.NOT_NUMBERS:
+      marked = copy(clean)
+      for key in names:
+        marked[key][len(t) // 2] = bad
+      for base in (clean, marked):
+        with self.subTest(bad=bad, both=base is marked):
+          lost = {}
+          with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            values, frames = metrics.paired(Signals(base), Signals(marked), sc, lost=lost)
+          self.assertEqual(lost, dict.fromkeys(names.values(), 1))
+          self.assertEqual(frames["curvature_diff_median"], whole["curvature_diff_median"] - 1)
+          self.assertEqual(values["curvature_diff_median"], 0.0)
+
+  def test_a_difference_is_taken_of_numbers_only(self):
+    inf, nan = np.inf, np.nan
+    with warnings.catch_warnings():
+      warnings.simplefilter("error")
+      out = metrics.difference(np.array([3.0, inf, inf, -inf, nan, 1.0, inf]), np.array([1.0, inf, -inf, 2.0, 1.0, nan, 5.0]))
+    self.assertEqual(out[0], 2.0)
+    self.assertTrue(np.isnan(out[1:]).all())
+    self.assertEqual(float(metrics.difference(2.5, 1.0)), 1.5)
+    self.assertTrue(np.isnan(float(metrics.difference(inf, inf))))
+    self.assertEqual(len(metrics.difference(np.array([]), np.array([]))), 0)
+
+  def test_the_braking_for_a_speed_that_is_none(self):
+    most = np.finfo(float).max
+    with warnings.catch_warnings():
+      warnings.simplefilter("error")
+      out = metrics.braking_for(np.array([10.0, 10.0, 3.0, most, -most, 1e160]), np.array([25.0, 0.01, -4.0, 20.0, 20.0, most]))
+    np.testing.assert_allclose(out[:3], [2.0, 500.0, 45.0])  # (the room is no smaller than 0.1 m)
+    self.assertTrue(np.isposinf(out[3:]).all())
+    self.assertEqual(float(metrics.braking_for(np.array([1e100]), np.array([1.0]))[0]), 5e199)
+
+  def test_two_reads_of_what_is_no_number(self):
+    inf, nan = np.inf, np.nan
+    same = np.array([1.0, inf, -inf, nan])
+    with warnings.catch_warnings():
+      warnings.simplefilter("error")
+      self.assertFalse(metrics.read_differently(same, same.copy(), 1e-6))
+      self.assertFalse(metrics.read_differently(np.array([1.0, 2.0]), np.array([1.0, 2.0 + 5e-7]), 1e-6))
+      self.assertTrue(metrics.read_differently(np.array([1.0, 2.0]), np.array([1.0, 2.0 + 2e-6]), 1e-6))
+      for b, c in ((inf, -inf), (inf, nan), (nan, 1.0), (1.0, inf), (-inf, nan)):
+        with self.subTest(b=b, c=c):
+          self.assertTrue(metrics.read_differently(np.array([0.0, b]), np.array([0.0, c]), 1e-6))
+          self.assertTrue(metrics.read_differently(np.array([0.0, c]), np.array([0.0, b]), 1e-6))
+      self.assertFalse(metrics.read_differently(np.array([]), np.array([]), 0.0))
 
 
 class TestEveryPlaceARunWritesIsAskedAboutFirst(RunnerCase):
