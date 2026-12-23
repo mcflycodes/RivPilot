@@ -176,24 +176,30 @@ def pair_problem(out_dir: Path) -> str | None:
 
   A check writes nothing. The lock is the file a run made there (write), opened to read: where there is none,
   no run of this gate is replacing the pair, and the two are read as they stand; nothing is made in its place.
-  A link under the lock's name is not followed."""
+  A link under the lock's name is not followed, and neither is one under the name of either file, with a lock
+  there or without: the pair that is checked is the two files in this directory, and a link to a pair that is
+  whole somewhere else is no pair here (private.read_bytes)."""
   json_path, md_path = out_dir / "report.json", out_dir / "report.md"
   try:
     try:
       lock = os.open(out_dir / LOCK, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
-      data, text = json_path.read_bytes(), md_path.read_text()
+      data, written = private.read_bytes(json_path), private.read_bytes(md_path)
     else:
       try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-          data, text = json_path.read_bytes(), md_path.read_text()
+          data, written = private.read_bytes(json_path), private.read_bytes(md_path)
         finally:
           fcntl.flock(lock, fcntl.LOCK_UN)
       finally:
         os.close(lock)
   except OSError as e:
     return f"the report cannot be read: {e}"
+  try:
+    text = written.decode()
+  except UnicodeDecodeError:
+    return "report.md is not the text a run writes"
   named = NAMED.findall(text)
   if len(named) != 1:
     return "report.md does not name the report.json it was written with"

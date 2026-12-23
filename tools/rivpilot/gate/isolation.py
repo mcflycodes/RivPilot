@@ -21,6 +21,8 @@ import shutil
 from collections.abc import Iterable
 from pathlib import Path
 
+from tools.rivpilot.gate import private
+
 WRAPPER = Path(__file__).resolve().parent / "inbuild" / "isolated.py"
 RECEIPT = "isolation.json"
 NOT_CONFIRMED = 96  # isolated.py's exit status when it did not start the worker
@@ -208,8 +210,9 @@ class Sandbox:
     """Why a replay that ended with this status does not count, or None: it was confirmed isolated, its worker
     ended with status 0, and it was not near a limit."""
     try:
-      receipt = json.loads((Path(own) / RECEIPT).read_text())
-      token = (Path(own) / "isolation.token").read_text()
+      # (each under its own name in the replay's directory: a link there is not followed, and confirms nothing)
+      receipt = json.loads(private.read_bytes(Path(own) / RECEIPT).decode())
+      token = private.read_bytes(Path(own) / "isolation.token").decode()
     except (OSError, ValueError):
       receipt, token = None, None
     if not isinstance(receipt, dict) or not token or receipt.get("token") != token:

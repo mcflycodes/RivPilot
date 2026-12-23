@@ -217,8 +217,13 @@ in memory, gone with it.
 
 And only under the names the gate gives its files. A link that stands where one of them belongs is never
 followed: the gate opens, makes and locks nothing through it, wherever it points and whether or not anything is
-there. A replay whose lock is such a link has no result (the scenario is NOT RUN); a run whose report lock is
-one ends with `NOT RUN: the report could not be written` and `2`. A scenario's id names the directory its
+there, and it reads nothing through it either. A replay whose lock is such a link has no result (the scenario
+is NOT RUN); a run whose report lock is one ends with `NOT RUN: the report could not be written` and `2`. A
+kept `meta.json` or `signals.npz` that is a link is no kept result, and the replay is made again; a report
+pair of which either file is a link is one that cannot be read (`--check-report` exits `2`), whether a pair
+that is whole stands where the link leads or not. The same holds in a worker's own directory, which the
+worker can write in: a link it leaves under the name of its result, its signals, the sandbox's receipt, its
+log or what it kept of a failure is not followed, and nothing it points at is read or kept. A scenario's id names the directory its
 replays are kept in, so `.` and `..` are no ids (the manifest is refused), and an id that begins with a dot is
 kept under a name made from its digest, as an id that holds an identification number is.
 
@@ -1078,7 +1083,8 @@ tools/rivpilot/gate/run.py --check-report /path/to/report-dir
 
 says whether `report.md` names the `report.json` beside it and is the text that file is written out as, and
 exits `2` when not. The check writes nothing: it takes the lock a run left there to read under, makes none
-where there is none, and follows no link under the lock's name. `report.md` is produced from the bytes of `report.json` and nothing else, so the check
+where there is none, and follows no link under the lock's name or under the name of either file: the pair is
+the two files in that directory. `report.md` is produced from the bytes of `report.json` and nothing else, so the check
 writes it again and compares: a text edited after the run, or cut short, is found. What the check does not
 show is that `report.json` itself is what a run wrote. Nothing signs it, and someone who changes it and
 writes the matching text gets a pair that passes. Check before relying on a report directory that a run may

@@ -13,8 +13,9 @@ replaces (a report, a kept result) is a new file, made as above. open_to_others(
 was given is open to others, so a run can say so and leave the decision with the user.
 
 And only under the names the gate gives its files. A link that stands where one of them belongs is not followed:
-the gate writes and locks nothing through it (owner_only).
+the gate writes and locks nothing through it (owner_only), and reads nothing through it (read_bytes).
 """
+import errno
 import os
 import stat
 from pathlib import Path
@@ -50,6 +51,26 @@ def make_dirs(path) -> None:
   except FileExistsError:
     if not path.is_dir():  # (made by another run in the meantime: theirs, and as private as ours would be)
       raise
+
+
+def read_bytes(path) -> bytes:
+  """What one of the gate's own files holds, read under its name and under nothing else.
+
+  The name is the file. Where a link stands under it, nothing is read where it points (OSError), whether the file
+  there is one the gate wrote or any other the user can read; nor is anything read that is no file at all (a
+  directory, a pipe, a device, which would be waited on). A report pair, a kept result and its signals, and what
+  a worker left in its own directory are all read this way: what the gate says of a run is what stands in the
+  directories of that run."""
+  try:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+  except OSError as e:
+    if e.errno == errno.ELOOP:
+      raise OSError(errno.ELOOP, "a link stands under this name, and is not followed", str(path)) from None
+    raise
+  with os.fdopen(fd, "rb") as f:
+    if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+      raise OSError(errno.EINVAL, "no file stands under this name", str(path))
+    return f.read()
 
 
 def write_bytes(path, data: bytes) -> None:

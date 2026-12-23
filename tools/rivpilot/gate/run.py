@@ -22,6 +22,7 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -330,8 +331,10 @@ def reuse_key(build: dict, job: dict, recordings: Recordings) -> str | None:
 
 
 def read_json(path: Path) -> dict | None:
+  """What one of the gate's own files says (a kept result, what a worker left in its directory), or None. A
+  link under its name is not followed (private.read_bytes): the file says nothing then."""
   try:
-    data = manifest_lib.loads(path.read_text())
+    data = manifest_lib.loads(private.read_bytes(path).decode())
   except (OSError, ValueError):
     return None
   return data if isinstance(data, dict) else None
@@ -339,11 +342,12 @@ def read_json(path: Path) -> dict | None:
 
 def read_signals(path: Path, expected: str | None) -> bytes | None:
   """The signals file, read once. The bytes that are checked against the digest are the bytes that are
-  compared later: the file is not opened a second time, so nothing can take its place in between."""
+  compared later: the file is not opened a second time, so nothing can take its place in between. A link under
+  its name is not followed (private.read_bytes): there are no signals then."""
   if not expected:
     return None
   try:
-    data = path.read_bytes()
+    data = private.read_bytes(path)
   except OSError:
     return None
   return data if hashlib.sha256(data).hexdigest() == expected else None
@@ -716,12 +720,17 @@ def replay_once(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s:
   finally:
     # The log, filtered as it was written, and what the worker kept of a failure stay beside the result. The
     # worker filters what it keeps; it is filtered here again, because nothing leaves the run's directory raw.
+    # Each is the file under its name in the worker's directory, which the worker could write in: a link it left
+    # under one of them is not followed and not kept. The gate would read through it outside the sandbox, and keep
+    # under its own name whatever of the user's the link points at.
     with contextlib.suppress(OSError):
-      os.replace(own / "worker.log", out_dir / "worker.log")
+      if stat.S_ISREG(os.lstat(own / "worker.log").st_mode):
+        os.replace(own / "worker.log", out_dir / "worker.log")
     sure = said.get("sure", bool(said.get("told")))
     for kept in own.glob("*.stderr.txt"):
       with contextlib.suppress(OSError):
-        write_whole(out_dir / kept.name, (redact if sure else redact_unknown)(kept.read_text(errors="replace"), recordings.secrets()).encode())
+        left = io.TextIOWrapper(io.BytesIO(private.read_bytes(kept)), errors="replace").read()
+        write_whole(out_dir / kept.name, (redact if sure else redact_unknown)(left, recordings.secrets()).encode())
     shutil.rmtree(own, ignore_errors=True)
 
 

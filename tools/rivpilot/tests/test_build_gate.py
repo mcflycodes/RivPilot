@@ -14563,3 +14563,163 @@ class TestTheFilesARunKeepsAreAskedAboutByName(TestEveryPlaceARunWritesIsAskedAb
     kept = sorted(p.name for p in (self.out / "work" / "baseline").iterdir())
     self.assertEqual(kept, sorted(["one", run.directory_name(".lock")]))
     self.assertTrue(all(p.is_dir() for p in (self.out / "work" / "baseline").iterdir()))
+
+
+class TestNoLinkUnderAGateFileIsReadThrough(RunnerCase):
+  """The gate reads its own files under their names and under nothing else. A link that stands under one of them
+  is not followed to read, as it is not to write or to lock: not under either file of a report pair, with a lock
+  there or without; not under a kept result or its signals; and not under what a worker left in its directory,
+  where the worker itself could have put one."""
+
+  def pair(self, where):
+    where.mkdir()
+    report.write(TestReportPair("report").report("one"), where)
+    self.assertIsNone(report.pair_problem(where))
+    return where
+
+  def test_a_report_pair_is_the_two_files_in_its_directory(self):
+    """A pair that is whole, somewhere else. A directory whose report.json, report.md or both are links to it is
+    no pair: the check says the report cannot be read, and exits 2. (It read through the links and said the pair
+    was of one run, without a lock and under one.)"""
+    whole = self.pair(self.root / "elsewhere")
+    for lock in (False, True):
+      for linked in (("report.json",), ("report.md",), ("report.json", "report.md")):
+        with self.subTest(lock=lock, linked=linked):
+          here = self.root / f"here-{int(lock)}-{'-'.join(linked)}"
+          here.mkdir()
+          for name in ("report.json", "report.md"):
+            if name in linked:
+              (here / name).symlink_to(whole / name)
+            else:
+              (here / name).write_bytes((whole / name).read_bytes())
+          if lock:
+            (here / report.LOCK).write_bytes(b"")
+          found = report.pair_problem(here) or ""
+          self.assertIn("the report cannot be read", found)
+          self.assertIn("a link stands under this name, and is not followed", found)
+          self.assertIn(linked[0], found)
+          with contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(run.main(["--check-report", str(here)]), 2)
+          self.assertIn("a link stands under this name", said.getvalue())
+          self.assertEqual(sorted(p.name for p in here.iterdir()), sorted(["report.json", "report.md", *([report.LOCK] if lock else [])]))
+    # (the files themselves, copied: a pair)
+    copied = self.root / "copied"
+    copied.mkdir()
+    for name in ("report.json", "report.md"):
+      (copied / name).write_bytes((whole / name).read_bytes())
+    self.assertIsNone(report.pair_problem(copied))
+
+  def test_what_is_no_file_is_not_read_and_not_waited_on(self):
+    """A directory, a link to nothing, and a pipe nobody writes to, under report.json: each is a report that
+    cannot be read, said at once."""
+    whole = self.pair(self.root / "elsewhere")
+    for what in ("directory", "dangling", "pipe"):
+      with self.subTest(what=what):
+        here = self.root / what
+        here.mkdir()
+        (here / "report.md").write_bytes((whole / "report.md").read_bytes())
+        if what == "directory":
+          (here / "report.json").mkdir()
+        elif what == "dangling":
+          (here / "report.json").symlink_to(self.root / "nowhere")
+        else:
+          os.mkfifo(here / "report.json")
+        self.assertIn("the report cannot be read", report.pair_problem(here) or "")
+    self.assertEqual(run.private.read_bytes(whole / "report.json"), (whole / "report.json").read_bytes())
+
+  def test_a_report_with_other_line_ends_is_not_the_text_a_run_wrote(self):
+    whole = self.pair(self.root / "elsewhere")
+    (whole / "report.md").write_bytes((whole / "report.md").read_bytes().replace(b"\n", b"\r\n"))
+    self.assertIn("is not the text this report.json is written out as", report.pair_problem(whole) or "")
+    (whole / "report.md").write_bytes(b"\xff\xfe")
+    self.assertEqual(report.pair_problem(whole), "report.md is not the text a run writes")
+
+  def test_a_link_a_worker_left_in_its_directory_is_not_read_and_not_kept(self):
+    """A worker fails, and leaves a link to a file of the user's under the name of what it kept of the failure
+    (card.stderr.txt), and another in place of its log. The gate reads a worker's directory outside the sandbox:
+    it does not follow either, and nothing of that file is kept under the replay's names."""
+    mine = self.root / "mine.txt"
+    mine.write_text("what the user keeps elsewhere")
+    planted = FAKE_WORKER.replace('''  (out / "card.stderr.txt").write_text(f"card: {says}")
+  failed = {"status": "error", "nonce": job["nonce"], "error": f"no DBC for {says}", "build": job["build"], "scenario": job["id"]}
+  (out / "meta.json").write_text(json.dumps(failed))
+  sys.exit(1)
+if mode == "tells":''', '''  (out / "card.stderr.txt").symlink_to(os.environ["GATE_FAKE_LINK"])
+  (out / "kept.stderr.txt").write_text(f"card: {says}")
+  os.unlink(out / "worker.log")
+  (out / "worker.log").symlink_to(os.environ["GATE_FAKE_LINK"])
+  failed = {"status": "error", "nonce": job["nonce"], "error": f"no DBC for {says}", "build": job["build"], "scenario": job["id"]}
+  (out / "meta.json").write_text(json.dumps(failed))
+  sys.exit(1)
+if mode == "tells":''')
+    self.assertNotEqual(planted, FAKE_WORKER)
+    (self.root / "fake" / "worker.py").write_text(planted)
+    with mock.patch.dict(os.environ, {"GATE_FAKE_SAYS": "a card", "GATE_FAKE_LINK": str(mine)}):
+      code, data = self.gate("same2", ids=("one",), fake="says:*")
+    self.assertEqual((code, data["results"][0]["verdict"]), (2, "NOT RUN"))
+    for role in ("baseline", "candidate"):
+      kept = {p.name: p for p in self.work(role).iterdir()}
+      self.assertEqual(kept["kept.stderr.txt"].read_text(), "card: a card")  # (what it did leave as a file is kept, as before)
+      self.assertNotIn("card.stderr.txt", kept)
+      self.assertNotIn("worker.log", kept)
+      self.assertFalse(any(p.is_symlink() for p in kept.values()))
+      self.assertFalse(any("what the user keeps elsewhere" in p.read_text(errors="replace") for p in kept.values() if p.is_file()))
+    self.assertEqual(mine.read_text(), "what the user keeps elsewhere")
+
+  def test_a_link_under_the_sandbox_s_receipt_confirms_nothing(self):
+    own = self.root / "own"
+    own.mkdir()
+    real = self.root / "receipt.json"
+    real.write_text(json.dumps({"token": "t"}))
+    (own / "isolation.token").write_text("t")
+    (own / isolation.RECEIPT).symlink_to(real)
+    self.assertIn("before the sandbox was confirmed", isolation.Sandbox().failure(own, 0) or "")
+
+
+class TestAKeptResultIsTheFilesInItsReplaysDirectory(RunnerCase):
+  """What a later run takes again is the result and the signals that stand in the replay's directory. A link under
+  either name is not followed: there is no kept result then, and the replay is made again."""
+  TREES = ()
+
+  def reused(self):
+    before = len(self.started())
+    code, data = self.gate("same2", "--reuse")
+    return code, data["run"]["reused"], len(self.started()) - before
+
+  def setUp(self):  # (two checkouts git knows, as a result is kept for: TestReuse's)
+    super().setUp()
+    for name in ("same", "same2"):
+      make_checkout(self.root / name, **{".gitignore": "__pycache__/\n"})
+      self.make_tree(self.root / name)
+      git(self.root / name, "add", "-A")
+      git(self.root / name, "commit", "-q", "-m", "environment")
+
+  def test_a_link_under_a_kept_file_is_no_kept_result(self):
+    """A first run keeps four replays, and a second takes all four again. Then the baseline's meta.json, its
+    signals.npz, or both are moved elsewhere and links put under their names: the next run replays that one and
+    takes the other three. (It read through the links and took all four.) What it keeps is a file of its own
+    again, and nothing is written where the link led."""
+    self.assertEqual(self.reused(), (0, 0, 4))
+    self.assertEqual(self.reused(), (0, 4, 0))
+    kept = self.work("baseline")
+    for linked in (("meta.json",), ("signals.npz",), ("meta.json", "signals.npz")):
+      with self.subTest(linked=linked):
+        away = self.root / f"away-{'-'.join(linked)}"
+        away.mkdir()
+        was = {}
+        for name in linked:
+          os.replace(kept / name, away / name)
+          (kept / name).symlink_to(away / name)
+          was[name] = (away / name).read_bytes()
+        if "meta.json" in linked:
+          self.assertIsNone(run.read_json(kept / "meta.json"))
+          self.assertIsNotNone(run.read_json(away / "meta.json"))
+        if "signals.npz" in linked:
+          digest = hashlib.sha256(was["signals.npz"]).hexdigest()
+          self.assertIsNone(run.read_signals(kept / "signals.npz", digest))
+          self.assertEqual(run.read_signals(away / "signals.npz", digest), was["signals.npz"])
+        self.assertEqual(self.reused(), (0, 3, 1))
+        for name in linked:
+          self.assertFalse((kept / name).is_symlink())
+          self.assertEqual((away / name).read_bytes(), was[name])
+        self.assertEqual(self.reused(), (0, 4, 0))
