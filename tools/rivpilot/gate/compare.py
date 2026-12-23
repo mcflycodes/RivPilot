@@ -26,15 +26,21 @@ The same holds where a replay is held against its own recording: each comparison
 or is stated as not applicable for a reason the recording gives (the recording never used that channel), or
 the scenario is INVALID.
 
-For a release one more thing is asked, of the gap a build leaves behind a vehicle (lead_clearance_min_m). The
-figure is what the build's requests of the last metrics.HORIZON_S seconds make of the recorded stop, and it
-stays that: it is compared, held to its limit and reported as in any run. But the way forward a build made
-before those seconds is let go to say it, and a gap that holds only because of that is not room shown to have
-been there. Where the limit holds on the figure and would not with that way put back
-(metrics.clearance_with_what_was_let_go), a release has nothing to rest on either way: the scenario is
-inconclusive, which is INVALID and not a pass. No declaration and no mode changes that. It takes nothing back
-either: what fails by itself fails, and a scenario with a change that is not declared or a limit that is missed
-stays FAIL, with this said beside it.
+For a release one more thing is asked, of the gap a build leaves behind a vehicle. Two figures say it:
+lead_gap_min_m is the gap itself, in metres to the vehicle, and lead_clearance_min_m is what is over of that gap
+beyond the gap that has to stay free (the setting min_stop_gap_m). Both are what the build's requests of the last
+metrics.HORIZON_S seconds make of the recorded stop, and they stay that: compared, held to their limits and
+reported as in any run. But the way forward a build made before those seconds is let go to say them, and a gap
+that holds only because of that is not room shown to have been there. Where the clearance holds on the figure,
+and with that way put back (metrics.with_what_was_let_go) the gap itself is below RELEASE_GAP_M or the clearance
+misses the limit the scenario has, a release has nothing to rest on either way: the scenario is inconclusive,
+which is INVALID and not a pass. RELEASE_GAP_M is a gap in metres and is fixed here. No limit or setting of a
+manifest or a scenario moves it: one that asks for less than it leaves a release held to it, and one that asks
+for more is held as well. No declaration and no mode changes any of this. The same is asked of a clearance that
+is missed and known (the baseline misses it too, and the candidate is no further past the limit within the
+tolerance): where it is further past than that with the way put back, the miss is not shown to be the known
+one. It takes nothing back either: what fails by itself fails, and a scenario with a change that is not
+declared or a limit that is missed and fails it stays FAIL, with this said beside it.
 """
 import fnmatch
 import math
@@ -462,28 +468,77 @@ def read_differently(checks: list[dict]) -> list[str]:
           and (c["baseline_status"], c["status"]) != ("not this build", "not this build")]  # (a limit some build of the run is held to)
 
 
-CLEARANCE = "lead_clearance_min_m"
+GAP, CLEARANCE = "lead_gap_min_m", "lead_clearance_min_m"
+# m. The gap to a vehicle ahead that a release is not cleared under once the way forward a build was let off is
+# put back. It is a gap and not a clearance, it is not a default, and nothing a manifest or a scenario sets moves
+# it: not min_stop_gap_m, not a limit on lead_clearance_min_m, not optional.
+RELEASE_GAP_M = 3.0
 
 
-def clearance_unsaid(checks: list[dict], cand: Signals, scenario: Mapping, settings: Mapping) -> list[str]:
-  """Why a clearance that holds is not one a release can rest on: it holds on the figure, and would not with
-  the way forward put back that the figure lets go of (metrics.clearance_with_what_was_let_go).
+def clearance_unsaid(checks: list[dict], figures: Mapping, cand: Signals, scenario: Mapping, settings: Mapping,
+                     tolerances: Mapping) -> list[str]:
+  """Why the gap behind a vehicle is not one a release can rest on: what the figures say of it holds only
+  without the way forward that they let go of (metrics.with_what_was_let_go).
 
-  Asked of the candidate, which is what is released, wherever the limit is set and holds: by the limit as the
-  scenario has it, so a figure that meets it exactly with that way put back is one that holds. Where what was
-  let go cannot be reckoned the answer is not yes."""
+  Asked of the candidate, which is what is released, wherever lead_clearance_min_m is held to a limit. figures:
+  the candidate's metrics.
+
+  - The clearance holds. With the way put back the gap itself has to be RELEASE_GAP_M or more, whatever the
+    scenario's limit and setting are, and the clearance has to meet the limit the scenario has, which may ask
+    for more. Exactly RELEASE_GAP_M holds, and exactly the limit. Where nothing was let go at the smallest gap
+    the two figures are the metrics themselves, and the scenario's own limit has judged them.
+  - The clearance is missed and known: the baseline misses it too and the candidate is no further past the limit
+    than the baseline, within the tolerance. With the way put back it must not be further past than that either.
+
+  Where what was let go cannot be reckoned the answer is not yes. A clearance that is missed and not known fails
+  by itself, and nothing is asked of it here."""
   out = []
   for check in checks:
-    if check["metric"] != CLEARANCE or check["on"] != "replay" or check["status"] != "pass":
+    if check["metric"] != CLEARANCE or check["on"] != "replay" or check["status"] not in ("pass", "fail"):
       continue
+    gap, clearance = figures.get(GAP), check["candidate"]
+    with_it = metrics.with_what_was_let_go(cand, scenario, settings)
+    gap_with, clearance_with = with_it.get(GAP, math.nan), with_it.get(CLEARANCE, math.nan)
+    reckoned = finite(gap_with) and finite(clearance_with)
+    if reckoned and gap_with == gap and clearance_with == clearance:
+      continue  # (nothing was let go where the gap is smallest: the figures are these, and are judged as they are)
     limit = {k: v for k, v in check["limit"].items() if k != "optional"}
-    with_it = metrics.clearance_with_what_was_let_go(cand, scenario, settings)
-    if check_bound(with_it, limit) == "pass":
+    stays_free = settings.get("min_stop_gap_m", 0.0)
+    put_back = f"with it put back the gap is {metres(gap_with, RELEASE_GAP_M)} m" if reckoned else "what the gap is with it put back cannot be reckoned"
+    if check["status"] == "pass":
+      if not reckoned:
+        why = put_back
+      elif gap_with < RELEASE_GAP_M:
+        why = f"{put_back}, under the {RELEASE_GAP_M:g} m a release needs whatever limit or setting the scenario has"
+      elif check_bound(clearance_with, limit) != "pass":
+        why = f"{put_back} and {metres(clearance_with, limit.get('min'))} m is over of it, which misses the scenario's limit"
+      else:
+        continue
+      holds = "holds"
+    elif check["baseline_status"] == "fail" and not check["worsened"]:
+      if not reckoned:
+        why = put_back
+      elif beyond(clearance_with, limit) - beyond(check["baseline"], limit) > tolerances.get(CLEARANCE, 0.0):
+        why = (f"{put_back} and {metres(clearance_with)} m is over of it, further past the limit than the baseline "
+               + f"({metres(check['baseline'])} m) by more than a known miss may be")
+      else:
+        continue
+      holds = "is a miss the baseline has as well"
+    else:
       continue
-    left = f"with it {said(with_it)} m is left, and the limit is missed" if finite(with_it) else "with it what is left cannot be reckoned"
-    out.append(f"{CLEARANCE} holds at {said(check['candidate'])} m only as far as the build's way forward is followed for "
-               + f"{metrics.HORIZON_S:g} s and then let go: {left}. A release is not cleared on that, whatever is declared")
+    out.append(f"the gap to the vehicle ahead is {metres(gap)} m by {GAP}, and {CLEARANCE} ({metres(clearance)} m: what is over of the gap "
+               + f"beyond the {metres(stays_free)} m that has to stay free) {holds}, only as far as the build's way forward is followed for "
+               + f"{metrics.HORIZON_S:g} s and then let go: {why}. A release is not cleared on that, whatever is declared")
   return out
+
+
+def metres(value, against=None) -> str:
+  """A distance as the report says it, to the millimetre and finer where it has to be: one that reads like
+  the number it is held against, and is not that number, is written out in full."""
+  if not finite(value):
+    return "no number of"
+  text = f"{value:.9g}"
+  return repr(float(value)) if finite(against) and value != against and text == f"{against:.9g}" else text
 
 
 def said(value) -> str:
@@ -626,7 +681,7 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
   # A release is not cleared on a gap that holds only because the way forward a build made is let go after
   # HORIZON_S (see the module's text). That is asked whatever was declared and in strict mode or not, and of a
   # release only: without one the figures are a comparison of two builds and say what they said.
-  inconclusive = clearance_unsaid(checks, cand, scenario, settings) if release else []
+  inconclusive = clearance_unsaid(checks, per_build["candidate"], cand, scenario, settings, tolerances) if release else []
   return {
     "id": scenario["id"], "kind": scenario["kind"], "note": scenario.get("note", ""),
     "validity": "FAIL" if invalid else "PASS",

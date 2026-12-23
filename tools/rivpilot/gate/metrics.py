@@ -1625,7 +1625,7 @@ def let_go(dropped: np.ndarray, faster_by: np.ndarray) -> np.ndarray:
 
   Where a build is said to be is not changed by any of this, and nothing that is measured is: the four seconds
   stand. This is what they leave unsaid, for a verdict that has to rest on what is known (see
-  clearance_with_what_was_let_go).
+  with_what_was_let_go).
 
   (Summed one step at a time, as the ground itself is: a sum that runs out of numbers is not a number here, and
   is not one silently.)"""
@@ -1702,7 +1702,7 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
   acceleration the build put on the wire.
 
   beside: where given, it is handed what is worked out next to the metrics and is none of them (see
-  clearance_with_what_was_let_go)."""
+  with_what_was_let_go)."""
   grid = scene.grid
   out: dict[str, float] = {}
   active = truthy(held(sig, grid, "out", "carControl", "longActive"))
@@ -1901,8 +1901,12 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
         # what was let go is a sum over the whole window, and where it has run out of numbers that is the answer
         # and not an error of the arithmetic.)
         put_back = by_then(np.array([float(a) + float(b) for a, b in zip(travel, gone, strict=True)]))
-        with_it = [float(rooms_then[i]) - float(put_back[i]) - float(margins[i]) for i in np.flatnonzero(known)]
-        beside["lead_clearance_min_m"] = min(with_it) if all(math.isfinite(x) for x in with_it) else NAN
+        gaps_with_it = [float(rooms_then[i]) - float(put_back[i]) for i in np.flatnonzero(known)]
+        with_it = [gap - float(margins[i]) for gap, i in zip(gaps_with_it, np.flatnonzero(known), strict=True)]
+        reckoned = all(math.isfinite(x) for x in gaps_with_it + with_it)
+        # (the gap itself, in metres to the vehicle, and what is over of it beyond the gap that has to stay free)
+        beside["lead_gap_min_m"] = min(gaps_with_it) if reckoned else NAN
+        beside["lead_clearance_min_m"] = min(with_it) if reckoned else NAN
 
   # below walking pace the last metre decides nothing and the division runs away
   judging = np.isfinite(rooms) & (closings >= CREEP_SPEED) & (speeds >= CREEP_SPEED) & (at <= end)
@@ -1934,24 +1938,31 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
   return out
 
 
-def clearance_with_what_was_let_go(sig: Signals, scenario: Mapping, bounds: Mapping) -> float | None:
-  """lead_clearance_min_m of this build with the way forward put back that HORIZON_S let go of (let_go).
+def with_what_was_let_go(sig: Signals, scenario: Mapping, bounds: Mapping) -> dict[str, float]:
+  """The gap this build leaves behind a vehicle with the way forward put back that HORIZON_S let go of (let_go):
+  lead_gap_min_m, the gap itself in metres to the vehicle, and lead_clearance_min_m, what is over of that gap
+  beyond the gap that has to stay free (the setting min_stop_gap_m, as given here).
 
-  lead_clearance_min_m is what the build's requests of the last HORIZON_S seconds make of the recorded stop. That
-  is as far as a request on recorded inputs is followed, and it is what a build is compared and held to a limit
-  on. It is no statement that the room was there: a build that gained ground on the recorded truck more than
-  HORIZON_S before it stood has that ground taken off again, and one that was made faster and never took it back
-  is taken to be as fast as the recorded truck from then on. With either put back the build stands further
-  forward, never further back, so this is never more than lead_clearance_min_m: it is the least room the build
-  can be said to have kept if nothing of its way forward is let go, and nothing more is credited for where it
-  stayed behind than HORIZON_S credits.
+  The two metrics of those names are what the build's requests of the last HORIZON_S seconds make of the
+  recorded stop. That is as far as a request on recorded inputs is followed, and it is what a build is compared
+  and held to a limit on. It is no statement that the room was there: a build that gained ground on the recorded
+  truck more than HORIZON_S before it stood has that ground taken off again, and one that was made faster and
+  never took it back is taken to be as fast as the recorded truck from then on. With either put back the build
+  stands further forward, never further back, so neither figure here is ever more than the metric: they are
+  the least room the build can be said to have kept if nothing of its way forward is let go, and nothing more
+  is credited for where it stayed behind than HORIZON_S credits.
 
-  It is not a metric: it is not compared between builds, no tolerance or declaration applies to it and no
-  manifest names it. A release asks it one thing (compare.evaluate): whether a clearance that holds would still
-  hold. None where the build has no lead_clearance_min_m; not a number where what was let go cannot be reckoned."""
+  These are not metrics: they are not compared between builds, no tolerance or declaration applies to them and
+  no manifest names them. A release asks them whether a gap that holds would still hold (compare.evaluate).
+  Empty where the build has no gap to a vehicle; not numbers where what was let go cannot be reckoned."""
   beside: dict[str, float] = {}
   stop_metrics(sig, Scene(sig, scenario), float(bounds.get("min_stop_gap_m", 0.0)), beside)
-  return beside.get("lead_clearance_min_m")
+  return beside
+
+
+def clearance_with_what_was_let_go(sig: Signals, scenario: Mapping, bounds: Mapping) -> float | None:
+  """lead_clearance_min_m with what was let go put back (with_what_was_let_go); None where there is none."""
+  return with_what_was_let_go(sig, scenario, bounds).get("lead_clearance_min_m")
 
 
 def long_metrics(sig: Signals, scene: Scene) -> dict[str, float]:

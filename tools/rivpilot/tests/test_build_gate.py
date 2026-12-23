@@ -15082,9 +15082,11 @@ class TestAReleaseIsNotClearedOnGroundThatWasLetGo(unittest.TestCase):
             self.assertEqual((result["invalid"], result["moved"], result["out_of_bounds"]), ([], [], []))
             self.assertEqual(len(result["inconclusive"]), 1 if mode[2] else 0)
         said = results[(False, False, True)]["inconclusive"][0]
-        self.assertIn("lead_clearance_min_m holds at", said)
+        # (the gap in metres to the vehicle, and what is over of it: the two are named and not run together)
+        self.assertIn(f"the gap to the vehicle ahead is {3.0 + figure:.9g} m by lead_gap_min_m", said)
+        self.assertIn(f"lead_clearance_min_m ({figure:.9g} m: what is over of the gap beyond the 3 m that has to stay free) holds", said)
         self.assertIn("for 4 s and then let go", said)
-        self.assertIn("the limit is missed", said)
+        self.assertIn(f"with it put back the gap is {3.0 + short_by:.9g} m, under the 3 m a release needs", said)
 
   def test_a_build_that_changed_nothing_and_one_with_room_for_what_was_let_go_are_cleared(self):
     """The rule is not a refusal of every stop: with nothing let go the two figures are one figure, to the bit, and
@@ -15180,71 +15182,6 @@ class TestAReleaseIsNotClearedOnGroundThatWasLetGo(unittest.TestCase):
         np.testing.assert_array_equal(metrics.ahead(scene, extra_speed), extra_travel)
         self.assertTrue((np.diff(gone) >= 0.0).all() and gone[0] >= 0.0 and (faster_by >= 0.0).all())
 
-  def test_exactly_the_limit_holds(self):
-    """The gap that has to stay free is met by a gap of exactly that, on the figure and with what was let go.
-    The stop as recorded, held to the gap it left to the bit: nothing to spare and nothing missing, PASS in all
-    eight. The build with the gain, held to the gap it leaves with the gain put back: PASS in all eight; and held
-    to the next number above that, the smallest there is: INVALID for a release."""
-    sc, base = self.approach()
-    left = metric(self.judged(sc, base, copy(base))[(False, False, True)], "lead_gap_min_m")["candidate"]
-    exact = dict(sc, bounds={"min_stop_gap_m": left})
-    results = self.judged(exact, base, copy(base))
-    self.assertEqual({self.clearance(result) for result in results.values()}, {0.0})
-    self.assertEqual(self.verdicts(results, self.ORDINARY + self.RELEASE), ["PASS"] * 8)
-    cand = self.asked(base, *self.GAIN, self.HARDER, self.roll)
-    # (the gap it leaves with the gain put back: three metres and what is over, found to the last bit)
-    gap = 3.0 + self.with_it(sc, cand)
-    near = [gap]
-    for _ in range(16):
-      near = [math.nextafter(near[0], -math.inf), *near, math.nextafter(near[-1], math.inf)]
-    met = [g for g in near if self.with_it(sc, cand, g) == 0.0]
-    self.assertEqual(len(met), 1)
-    results = self.judged(dict(sc, bounds={"min_stop_gap_m": met[0]}), base, cand)
-    self.assertEqual(self.verdicts(results, self.ORDINARY + self.RELEASE), ["PASS"] * 8)
-    self.assertEqual([results[mode]["inconclusive"] for mode in self.RELEASE], [[]] * 4)
-    above = math.nextafter(met[0], math.inf)
-    self.assertLess(self.with_it(sc, cand, above), 0.0)
-    self.assertGreater(self.with_it(sc, cand, above), -1e-15)
-    results = self.judged(dict(sc, bounds={"min_stop_gap_m": above}), base, cand)
-    self.assertEqual(self.verdicts(results, self.ORDINARY), ["PASS"] * 4)
-    self.assertEqual(self.verdicts(results, self.RELEASE), ["INVALID"] * 4)
-    # (and by the limit as the scenario has it: one set at what is left with the gain put back is met by it)
-    short_by = self.with_it(sc, cand)
-    for limit, verdict in ((short_by, "PASS"), (math.nextafter(short_by, math.inf), "INVALID"), (-1.0, "PASS")):
-      with self.subTest(limit=limit):
-        results = self.judged(dict(sc, bounds={"lead_clearance_min_m": {"min": limit}}), base, cand)
-        self.assertEqual(self.verdicts(results, self.ORDINARY), ["PASS"] * 4)
-        self.assertEqual(self.verdicts(results, self.RELEASE), [verdict] * 4)
-
-  def test_what_cannot_be_reckoned_is_not_room(self):
-    """The answer a release needs is yes. Where what was let go has run out of numbers, or there is no figure
-    with it at all, it is not: INVALID for a release, in each mode. Nothing to spare is still enough, and the
-    smallest shortfall there is, is not."""
-    sc, base = self.approach()
-    cand = self.asked(base, self.HARDER, self.roll)
-    for with_it, verdict in ((math.nan, "INVALID"), (math.inf, "INVALID"), (-math.inf, "INVALID"), (None, "INVALID"), (-1e308, "INVALID"),
-                             (-5e-324, "INVALID"), (-0.0, "PASS"), (0.0, "PASS"), (5e-324, "PASS")):
-      with self.subTest(with_it=with_it), mock.patch.object(metrics, "clearance_with_what_was_let_go", return_value=with_it) as asked_for:
-        results = self.judged(sc, base, cand)
-        self.assertEqual(self.verdicts(results, self.ORDINARY), ["PASS"] * 4)
-        self.assertEqual(self.verdicts(results, self.RELEASE), [verdict] * 4)
-        self.assertEqual(asked_for.call_count, 4)  # (of a release only)
-        if with_it is None or not math.isfinite(with_it):
-          self.assertIn("cannot be reckoned", results[(False, False, True)]["inconclusive"][0])
-    # (the sum itself: one step at a time, and past the largest number it is no number and says so without a warning)
-    with warnings.catch_warnings():
-      warnings.simplefilter("error")
-      gone = metrics.let_go(np.array([1e308, 1e308, -1.0, 1e308]), np.array([0.0, 0.0, 1e308, -1.0]))
-      self.assertEqual((gone[0], gone[1], gone[3]), (1e308, math.inf, math.inf))
-      self.assertTrue(math.isnan(metrics.let_go(np.array([math.nan, 1.0]), np.zeros(2))[1]))
-      # (and a stop whose ground let go is not a number has no figure with it, where it has one without)
-      sig = Signals(cand)
-      for bad in (math.inf, math.nan):
-        with self.subTest(bad=bad), mock.patch.object(metrics, "let_go", return_value=np.full(len(metrics.Scene(sig, sc).grid), bad)):
-          self.assertTrue(math.isnan(self.with_it(sc, cand)))
-          self.assertAlmostEqual(self.clearance(evaluate(sc, base, cand, commits=self.COMMITS)), 0.138875, places=9)
-          self.assertEqual(self.verdicts(self.judged(sc, base, cand), self.RELEASE), ["INVALID"] * 4)
-
   def test_what_was_let_go_is_never_less_than_a_truck_that_keeps_everything_is_ahead_by(self):
     """The guard against a miss the four seconds hide. Against the truck every difference is kept for, with no
     horizon, that only never drives backwards: with what was let go put back, a build is never slower than that
@@ -15303,12 +15240,296 @@ class TestAReleaseIsNotClearedOnGroundThatWasLetGo(unittest.TestCase):
       with self.subTest(mode=mode):
         result = results[mode]
         self.assertEqual(result["verdict"], verdict)
-        self.assertIn("inconclusive for a release: lead_clearance_min_m holds at", report.reason(result))
+        self.assertIn("inconclusive for a release: the gap to the vehicle ahead is 3.14075 m by lead_gap_min_m", report.reason(result))
         text = report.markdown({"verdict": verdict, "builds": {role: {"label": role, "commit": commit, "dirty": False, "identity": commit}
                                                                for role, commit in self.COMMITS.items()},
                                 "manifest": {"name": "", "digest": ""}, "release": True, "declared": [], "strict": mode[1], "warnings": [],
                                 "counts": {"scenarios": 1, "pass": 0, "fail": int(verdict == "FAIL"), "invalid": int(verdict == "INVALID"), "not_run": 0,
                                            "known_out_of_bounds": 1, "recorded_out_of_bounds": 0, "fidelity_not_established": 0},
                                 "results": [result], "run": {"started": "", "seconds": 0.0, "jobs": 1, "replay_seconds": {}, "reused": 0}})
-        self.assertIn("Inconclusive for a release:\n\n- lead_clearance_min_m holds at", text)
+        self.assertIn("Inconclusive for a release:\n\n- the gap to the vehicle ahead is 3.14075 m by lead_gap_min_m, and lead_clearance_min_m "
+                      + "(0.14075 m: what is over of the gap beyond the 3 m that has to stay free) holds", text)
+        self.assertIn("with it put back the gap is 2.91575 m, under the 3 m a release needs", text)
     self.assertNotIn("inconclusive", report.reason(results[(False, False, False)]))
+
+  # What a manifest or a scenario may set that asks for less than three metres behind a vehicle: each is content
+  # the manifest's own check takes.
+  LESS = {"a limit below nothing to spare": {"lead_clearance_min_m": {"min": -1.0}},
+          "a limit with no least value": {"lead_clearance_min_m": {"max": 100.0}},
+          "an optional limit": {"lead_clearance_min_m": {"min": -1.0, "optional": True}},
+          "less to stay free": {"min_stop_gap_m": 2.9},
+          "two metres to stay free": {"min_stop_gap_m": 2.0},
+          "nothing to stay free": {"min_stop_gap_m": 0.0},
+          "less to stay free and a limit below it": {"min_stop_gap_m": 1.0, "lead_clearance_min_m": {"min": -5.0}}}
+  MORE = {"more to stay free": {"min_stop_gap_m": 3.25}, "a limit above nothing to spare": {"lead_clearance_min_m": {"min": 0.25}}}
+
+  def judged_under(self, sc, base, cand, bounds, by):
+    """As judged, with these bounds set by the scenario itself or by the manifest for the kind."""
+    manifest.check_limits("the scenario", bounds)
+    if by == "scenario":
+      return self.judged(dict(sc, bounds=bounds), base, cand)
+    return {(bool(declared), strict, release): evaluate(sc, base, cand, declared=declared, strict=strict, release=release, commits=self.COMMITS,
+                                                        manifest_extra={"bounds": {"stopped_lead": bounds}})
+            for declared, strict, release in EVERY_MODE}
+
+  def constructed(self, gap):
+    """The gentle stop with nothing left to reckon at its end: the car says 0.3 m/s or more, and then that it
+    stands, at `gap` m by the radar. The truck covers no ground after the moment of rest and the radar measures
+    `gap` from then on, so the gap the stop ends with is `gap`, by construction and to the bit."""
+    sc, arrays = self.approach(gap=gap)
+    v = arrays["log/carState/vEgo"].copy()
+    v[v < 0.3] = 0.0
+    arrays["log/carState/vEgo"] = v
+    for prefix in ("log", "out"):
+      arrays[f"{prefix}/radarState/lead0.dRel"] = gap + np.concatenate((np.cumsum(v[::-1])[::-1][1:], [0.0])) / HZ
+      arrays[f"{prefix}/radarState/lead0.vRel"] = -v
+    return sc, arrays
+
+  def test_no_limit_or_setting_takes_a_release_under_three_metres(self):
+    """The gap is 3.139 m by the figure and 2.914 m with the 225 mm put back that the build gained and the figure
+    let go. A scenario or a manifest may ask for less than three metres: a limit of -1 m on the clearance, one
+    with no least value, an optional one, less or nothing to stay free. Each is valid content, each changes what
+    the clearance figure is or is held to, and a run without a release passes on it as it did. A release is held
+    to three metres of gap with what was let go put back whatever they say: INVALID in each of its four modes
+    (each of them passed, in all eight). The gap figure is the same under all of them; the clearance is what is
+    over of it beyond what the setting says has to stay free."""
+    sc, base = self.approach()
+    cand = self.asked(base, *self.GAIN, self.HARDER, self.roll)
+    for name, bounds in self.LESS.items():
+      for by in ("scenario", "manifest"):
+        with self.subTest(name=name, by=by):
+          results = self.judged_under(sc, base, cand, bounds, by)
+          self.assertEqual(self.verdicts(results, self.ORDINARY), ["PASS"] * 4)
+          self.assertEqual(self.verdicts(results, self.RELEASE), ["INVALID"] * 4)
+          setting = bounds.get("min_stop_gap_m")
+          stays_free = setting if isinstance(setting, float) else 3.0
+          for mode, result in results.items():
+            self.assertAlmostEqual(metric(result, "lead_gap_min_m")["candidate"], 3.138875, places=9)
+            self.assertAlmostEqual(self.clearance(result), 3.138875 - stays_free, places=9)
+            self.assertEqual((result["invalid"], result["moved"], result["out_of_bounds"], result["bounds"]), ([], [], [], "PASS"))
+            self.assertEqual(len(result["inconclusive"]), 1 if mode[2] else 0)
+          said = results[(False, False, True)]["inconclusive"][0]
+          self.assertIn("with it put back the gap is 2.913875 m, under the 3 m a release needs whatever limit or setting the scenario has", said)
+          self.assertIn(f"beyond the {stays_free:.9g} m that has to stay free", said)
+    # (and with room for what was let go, three metres and more of gap with it put back, each of them is cleared)
+    sc, base = self.approach(gap=3.2)
+    cand = self.asked(base, *self.GAIN, self.HARDER, self.roll)
+    self.assertAlmostEqual(metrics.with_what_was_let_go(Signals(cand), sc, {"min_stop_gap_m": 3.0})["lead_gap_min_m"], 3.093875, places=9)
+    for name, bounds in self.LESS.items():
+      with self.subTest(name=name, room=True):
+        results = self.judged_under(sc, base, cand, bounds, "scenario")
+        self.assertEqual(self.verdicts(results, self.ORDINARY + self.RELEASE), ["PASS"] * 8)
+    # What this does not do, pinned: a scenario that keeps two metres free and a build that let nothing go. The stop
+    # ends 2.5 m behind the vehicle, by the figure and with nothing to put back, and the scenario's own limit has
+    # judged that figure: a pass for a release, as it was. With the 225 mm gain let go the same stop is 2.275 m with
+    # them put back, which the two metres would take and a release does not.
+    sc, base = self.constructed(2.5)
+    two = {"min_stop_gap_m": 2.0}
+    self.assertEqual(self.verdicts(self.judged_under(sc, base, copy(base), two, "scenario"), self.ORDINARY + self.RELEASE), ["PASS"] * 8)
+    results = self.judged_under(sc, base, self.asked(base, *self.GAIN), two, "scenario")
+    self.assertEqual(self.verdicts(results, self.ORDINARY), ["PASS"] * 4)
+    self.assertEqual(self.verdicts(results, self.RELEASE), ["INVALID"] * 4)
+    self.assertIn("with it put back the gap is 2.275 m, under the 3 m a release needs", results[(False, False, True)]["inconclusive"][0])
+
+  def test_a_scenario_that_asks_for_more_than_three_metres_is_held_to_that(self):
+    """3.419 m by the figure, 3.194 m with what was let go put back: more than three metres, and cleared. A
+    scenario that keeps 3.25 m free, or asks for 0.25 m over three, is not met by 3.194 m: INVALID for a release
+    and a pass without, where the figure meets it. Held to exactly what is left with what was let go, it holds;
+    to the next number above that, it does not."""
+    sc, base = self.approach(gap=3.3)
+    cand = self.asked(base, *self.GAIN, self.HARDER, self.roll)
+    left = metrics.with_what_was_let_go(Signals(cand), sc, {"min_stop_gap_m": 3.0})["lead_gap_min_m"]
+    self.assertAlmostEqual(left, 3.193875, places=9)
+    self.assertEqual(self.verdicts(self.judged(sc, base, cand), self.ORDINARY + self.RELEASE), ["PASS"] * 8)
+    for name, bounds in self.MORE.items():
+      for by in ("scenario", "manifest"):
+        with self.subTest(name=name, by=by):
+          results = self.judged_under(sc, base, cand, bounds, by)
+          self.assertEqual(self.verdicts(results, self.ORDINARY), ["PASS"] * 4)
+          self.assertEqual(self.verdicts(results, self.RELEASE), ["INVALID"] * 4)
+          self.assertIn("with it put back the gap is 3.193875 m and", results[(False, False, True)]["inconclusive"][0])
+          self.assertIn("which misses the scenario's limit", results[(False, False, True)]["inconclusive"][0])
+    for stays_free, verdict in ((left, "PASS"), (math.nextafter(left, math.inf), "INVALID")):
+      with self.subTest(stays_free=stays_free):
+        results = self.judged_under(sc, base, cand, {"min_stop_gap_m": stays_free}, "scenario")
+        self.assertEqual(self.verdicts(results, self.ORDINARY), ["PASS"] * 4)
+        self.assertEqual(self.verdicts(results, self.RELEASE), [verdict] * 4)
+
+  def test_exactly_three_metres_holds_and_a_nanometre_less_does_not(self):
+    """On a stop whose gap is what the fixture says it is (constructed), with nothing taken from the comparison
+    to set it up. The stop as recorded, three metres: nothing to spare and nothing missing, PASS in all eight;
+    the largest number below three metres is a miss of the figure itself, as in any run.
+
+    Then the build that was 0.10 m/s faster for a while and as fast again: the speed rises over half a second,
+    stays for 1.75 s and falls over half a second, which is 0.025 + 0.175 + 0.025 = 0.225 m gained, whichever
+    end of a step a speed counts at. Behind a vehicle 3.225 m off, it stands at 3.225 m by the figure and at
+    three metres with the gain put back: cleared, in all eight. One nanometre nearer, 2.999999999 m: INVALID for
+    a release, a pass without. And so it is under every limit and setting that asks for less."""
+    for gap in (3.0, 3.25, 4.0, 3.0 + 2.0 ** -40):
+      with self.subTest(gap=gap):
+        sc, base = self.constructed(gap)
+        results = self.judged(sc, base, copy(base))
+        self.assertEqual({metric(result, "lead_gap_min_m")["candidate"] for result in results.values()}, {gap})
+        self.assertEqual(self.verdicts(results, self.ORDINARY + self.RELEASE), ["PASS"] * 8)
+    sc, base = self.constructed(3.0)
+    self.assertEqual({self.clearance(result) for result in self.judged(sc, base, copy(base)).values()}, {0.0})
+    under = math.nextafter(3.0, 0.0)
+    sc, base = self.constructed(under)
+    results = self.judged(sc, base, copy(base))
+    self.assertEqual({metric(result, "lead_gap_min_m")["candidate"] for result in results.values()}, {under})
+    self.assertEqual([results[(False, strict, release)]["verdict"] for strict in (False, True) for release in (False, True)],
+                     ["PASS", "PASS", "FAIL", "FAIL"])  # (a miss the recording build has as well: known, and strict fails it)
+    self.assertEqual({(result["bounds"], tuple(result["out_of_bounds"])) for mode, result in results.items() if not mode[1]},
+                     {("KNOWN", ("lead_clearance_min_m",))})
+    gained = 0.025 + 0.175 + 0.025
+    for nearer, cleared in ((-1e-9, True), (0.0, True), (1e-9, False), (1e-6, False), (0.1, False)):
+      with self.subTest(nearer=nearer):
+        gap = 3.0 + gained - nearer
+        sc, base = self.constructed(gap)
+        cand = self.asked(base, *self.GAIN)
+        with_it = metrics.with_what_was_let_go(Signals(cand), sc, {"min_stop_gap_m": 3.0})
+        self.assertAlmostEqual(with_it["lead_gap_min_m"], 3.0 - nearer, delta=1e-12)
+        self.assertEqual(with_it["lead_gap_min_m"] >= 3.0, cleared)
+        if nearer == 0.0:
+          self.assertEqual((with_it["lead_gap_min_m"], with_it["lead_clearance_min_m"]), (3.0, 0.0))
+        results = self.judged(sc, base, cand)
+        self.assertEqual({metric(result, "lead_gap_min_m")["candidate"] for result in results.values()}, {gap})
+        self.assertEqual(self.verdicts(results, self.ORDINARY), ["PASS"] * 4)
+        self.assertEqual(self.verdicts(results, self.RELEASE), ["PASS" if cleared else "INVALID"] * 4)
+        for name, bounds in self.LESS.items():
+          with self.subTest(name=name):
+            results = self.judged_under(sc, base, cand, bounds, "scenario")
+            self.assertEqual(self.verdicts(results, self.ORDINARY), ["PASS"] * 4)
+            self.assertEqual(self.verdicts(results, self.RELEASE), ["PASS" if cleared else "INVALID"] * 4)
+    sc, base = self.constructed(3.0 + gained - 1e-9)
+    said = self.judged(sc, base, self.asked(base, *self.GAIN))[(False, False, True)]["inconclusive"][0]
+    self.assertIn("with it put back the gap is 2.999999999 m, under the 3 m a release needs", said)
+
+  def test_the_three_metres_are_met_by_three_metres_and_by_nothing_less(self):
+    """The comparison itself, with the two figures handed to it: three metres of gap with what was let go put
+    back holds and the largest number below does not, whatever the limit and the setting are; a limit that asks
+    for more holds at exactly what it asks for. What cannot be reckoned (no number, or no figure at all) is not
+    room. Nothing is asked without a release."""
+    sc, base = self.approach(gap=3.5)
+    cand = self.asked(base, *self.GAIN, self.HARDER, self.roll)
+    under = math.nextafter(3.0, 0.0)
+    cases = [  # (bounds, the gap with what was let go, what is over of it, the verdict of a release)
+      ({}, 3.0, 0.0, "PASS"), ({}, under, under - 3.0, "INVALID"), ({}, 3.0, -0.0, "PASS"), ({}, math.nextafter(3.0, 4.0), 1e-16, "PASS"),
+      ({"lead_clearance_min_m": {"min": -1.0}}, 3.0, 0.0, "PASS"), ({"lead_clearance_min_m": {"min": -1.0}}, under, under - 3.0, "INVALID"),
+      ({"lead_clearance_min_m": {"max": 100.0}}, under, under - 3.0, "INVALID"), ({"lead_clearance_min_m": {"max": 100.0}}, 3.0, 0.0, "PASS"),
+      ({"min_stop_gap_m": 2.0}, 3.0, 1.0, "PASS"), ({"min_stop_gap_m": 2.0}, under, under - 2.0, "INVALID"),
+      ({"min_stop_gap_m": 0.0}, under, under, "INVALID"), ({"min_stop_gap_m": 0.0}, 3.0, 3.0, "PASS"),
+      ({"min_stop_gap_m": 3.25}, 3.25, 0.0, "PASS"), ({"min_stop_gap_m": 3.25}, 3.2, -0.05, "INVALID"),
+      ({"min_stop_gap_m": 3.25}, 3.0, -0.25, "INVALID"), ({"lead_clearance_min_m": {"min": 0.25}}, 3.25, 0.25, "PASS"),
+      ({"lead_clearance_min_m": {"min": 0.25}}, 3.25, math.nextafter(0.25, 0.0), "INVALID"),
+      ({}, math.nan, 0.0, "INVALID"), ({}, 3.0, math.nan, "INVALID"), ({}, math.inf, math.inf, "INVALID"), ({}, -math.inf, -math.inf, "INVALID"),
+      ({}, -1e308, -1e308, "INVALID"), ({"lead_clearance_min_m": {"min": -1.0}}, math.nan, math.nan, "INVALID"),
+    ]
+    for bounds, gap, over, verdict in cases:
+      figures = {"lead_gap_min_m": gap, "lead_clearance_min_m": over}
+      with self.subTest(bounds=bounds, gap=gap, over=over), mock.patch.object(metrics, "with_what_was_let_go", return_value=figures) as asked_for:
+        results = self.judged_under(sc, base, cand, bounds, "scenario")
+        self.assertEqual(self.verdicts(results, self.ORDINARY), ["PASS"] * 4)
+        self.assertEqual(self.verdicts(results, self.RELEASE), [verdict] * 4)
+        self.assertEqual(asked_for.call_count, 4)  # (of a release only)
+        if not (math.isfinite(gap) and math.isfinite(over)):
+          self.assertIn("cannot be reckoned", results[(False, False, True)]["inconclusive"][0])
+    with mock.patch.object(metrics, "with_what_was_let_go", return_value={}):  # (no figure at all, where the build has one)
+      self.assertEqual(self.verdicts(self.judged(sc, base, cand), self.RELEASE), ["INVALID"] * 4)
+    # (a number that reads like three metres and is not is written out)
+    with mock.patch.object(metrics, "with_what_was_let_go", return_value={"lead_gap_min_m": under, "lead_clearance_min_m": under - 3.0}):
+      self.assertIn("the gap is 2.9999999999999996 m, under the 3 m", self.judged(sc, base, cand)[(False, False, True)]["inconclusive"][0])
+
+  def test_what_cannot_be_reckoned_is_not_room(self):
+    """The sum of what was let go, one step at a time: past the largest number it is no number, and says so
+    without a warning. A stop whose ground let go is not a number has no figures with it, where it has them
+    without: INVALID for a release, in each mode."""
+    sc, base = self.approach()
+    cand = self.asked(base, self.HARDER, self.roll)
+    with warnings.catch_warnings():
+      warnings.simplefilter("error")
+      gone = metrics.let_go(np.array([1e308, 1e308, -1.0, 1e308]), np.array([0.0, 0.0, 1e308, -1.0]))
+      self.assertEqual((gone[0], gone[1], gone[3]), (1e308, math.inf, math.inf))
+      self.assertTrue(math.isnan(metrics.let_go(np.array([math.nan, 1.0]), np.zeros(2))[1]))
+      sig = Signals(cand)
+      for bad in (math.inf, math.nan):
+        with self.subTest(bad=bad), mock.patch.object(metrics, "let_go", return_value=np.full(len(metrics.Scene(sig, sc).grid), bad)):
+          with_it = metrics.with_what_was_let_go(sig, sc, {"min_stop_gap_m": 3.0})
+          self.assertTrue(math.isnan(with_it["lead_gap_min_m"]) and math.isnan(with_it["lead_clearance_min_m"]))
+          self.assertTrue(math.isnan(self.with_it(sc, cand)))
+          self.assertAlmostEqual(self.clearance(evaluate(sc, base, cand, commits=self.COMMITS)), 0.138875, places=9)
+          results = self.judged(sc, base, cand)
+          self.assertEqual(self.verdicts(results, self.ORDINARY), ["PASS"] * 4)
+          self.assertEqual(self.verdicts(results, self.RELEASE), ["INVALID"] * 4)
+
+  def test_a_miss_the_baseline_has_as_well_is_known_only_as_far_as_it_is_shown_to_be(self):
+    """The stop as recorded leaves 2.897 m: 103 mm into the three metres, for the recording build and for any
+    build that changes nothing. That is a known miss: it does not fail the scenario unless strict, with a
+    release or without, and stays so here. A known miss is known while the candidate is no further past the
+    limit than the baseline, within the tolerance (0.5 m). The build that gained 225 mm and had them let go is
+    328 mm in with them put back: within it, known, cleared as before. The build that is 0.10 m/s faster for good
+    is 1.2 m in with what was let go: not the known miss, on anything shown. INVALID for a release where it
+    passed as known, a pass as known without one, and strict fails it either way with this said beside it."""
+    sc, base = self.approach(gap=2.9)
+    for name, spans, short_by, release in (("same", (), -0.102875, "PASS"), ("gain", self.GAIN, -0.327875, "PASS"),
+                                           ("for good", (self.GIVEN_BACK,), -1.227375, "INVALID")):
+      with self.subTest(name=name):
+        cand = self.asked(base, *spans)
+        results = self.judged(sc, base, cand)
+        self.assertAlmostEqual(self.with_it(sc, cand), short_by, places=9)
+        for declared in (False, True):
+          self.assertEqual([results[(declared, strict, rel)]["verdict"] for strict in (False, True) for rel in (False, True)],
+                           ["PASS", release, "FAIL", "FAIL"])
+        for mode, result in results.items():
+          self.assertAlmostEqual(self.clearance(result), -0.102875, places=9)
+          self.assertAlmostEqual(metric(result, "lead_gap_min_m")["candidate"], 2.897125, places=9)
+          self.assertEqual((result["out_of_bounds"], result["existing"], result["worsened"], result["invalid"]),
+                           (["lead_clearance_min_m"], ["lead_clearance_min_m"], [], []))
+          self.assertEqual(result["bounds"], "FAIL" if mode[1] else "KNOWN")
+          self.assertEqual(len(result["inconclusive"]), int(mode[2] and release == "INVALID"))
+    said = self.judged(sc, base, self.asked(base, self.GIVEN_BACK))[(False, False, True)]["inconclusive"][0]
+    self.assertIn("lead_clearance_min_m (-0.102875 m: what is over of the gap beyond the 3 m that has to stay free) is a miss the baseline has as well", said)
+    self.assertIn("with it put back the gap is 1.772625 m and -1.227375 m is over of it, further past the limit than the baseline (-0.102875 m)", said)
+    # (by the tolerance itself, with the figure handed in: half a metre further in than the baseline is known, more is not)
+    cand = self.asked(base, self.GIVEN_BACK)
+    nominal = self.clearance(evaluate(sc, base, cand, commits=self.COMMITS))
+    for further, release in ((0.25, "PASS"), (0.5, "PASS"), (0.5 + 1e-9, "INVALID"), (math.nan, "INVALID")):
+      figures = {"lead_gap_min_m": 3.0 + nominal - further, "lead_clearance_min_m": nominal - further}
+      with self.subTest(further=further), mock.patch.object(metrics, "with_what_was_let_go", return_value=figures):
+        results = self.judged(sc, base, cand)
+        self.assertEqual([results[(False, strict, rel)]["verdict"] for strict in (False, True) for rel in (False, True)], ["PASS", release, "FAIL", "FAIL"])
+    # (a miss the candidate makes worse on the figure itself fails in every mode, as it did, and is not made inconclusive)
+    results = self.judged(sc, base, self.asked(base, (self.roll[0], self.roll[0] + 6.0, 0.60)))
+    self.assertEqual(self.verdicts(results, self.ORDINARY + self.RELEASE), ["FAIL"] * 8)
+    self.assertEqual({(tuple(result["worsened"]), tuple(result["inconclusive"])) for result in results.values()}, {(("lead_clearance_min_m",), ())})
+
+  def test_speed_that_is_no_longer_carried_counts_to_the_moment_wherever_the_steps_fall(self):
+    """A build 0.10 m/s faster from 6.5 s on, for good: the figure forgets it four seconds later, and what was
+    let go is the ground of those four seconds and 0.10 m/s for every moment after them, to the moment the hold
+    ends at. With the steps on the car's samples and the window's end on a step that is 0.0255 m of rising speed
+    and 0.10 m/s for 10.99 s: 1.1245 m. A window that begins 3 or 7.5 ms later has its steps between the samples,
+    and sees the request that much later; one that ends 4 or 7.5 ms earlier ends between two steps. Each
+    millisecond is 0.1 mm less, to the nanometre, and no step is counted whole that the window ends in.
+
+    The gain that was given back within four seconds is 0.225 m wherever the steps fall. And at every phase the
+    build with what was let go put back is not behind the truck that keeps every difference."""
+    for begins_later in (0.0, 0.003, 0.0075):
+      for ends_earlier in (0.0, 0.004, 0.0075):
+        with self.subTest(begins_later=begins_later, ends_earlier=ends_earlier):
+          sc, base = self.approach()
+          sc = dict(sc, window=[sc["window"][0] + begins_later, sc["window"][1] - ends_earlier])
+          for spans, gone_in_all in (((self.GIVEN_BACK,), 0.0255 + 0.10 * (10.99 - begins_later - ends_earlier)), (self.GAIN, 0.225)):
+            cand = self.asked(base, *spans)
+            results = self.judged(sc, base, cand)
+            figure = metric(results[(False, False, True)], "lead_gap_min_m")["candidate"]
+            self.assertAlmostEqual(figure, 3.017125, places=9)
+            with_it = metrics.with_what_was_let_go(Signals(cand), sc, {"min_stop_gap_m": 3.0})["lead_gap_min_m"]
+            self.assertAlmostEqual(figure - with_it, gone_in_all, places=9)
+            self.assertEqual(self.verdicts(results, self.ORDINARY), ["PASS"] * 4)
+            self.assertEqual(self.verdicts(results, self.RELEASE), ["INVALID"] * 4)
+            sig = Signals(cand)
+            scene = metrics.Scene(sig, sc)
+            extra_speed, extra_travel, faster_by, gone = metrics.projected(scene, metrics.delivered(sig, scene.grid, "out")[0])
+            keeps = self.SLOWER.kept_for_good(scene, self.differences(scene, cand))
+            self.assertLessEqual(float((keeps - (extra_speed + faster_by)).max()), 1e-9)
+            self.assertLessEqual(float((np.cumsum(keeps) / HZ - (extra_travel + gone)).max()), 1e-9)
