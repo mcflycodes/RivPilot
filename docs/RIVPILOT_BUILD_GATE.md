@@ -621,6 +621,24 @@ read like any other. In every series a window reads, what it says has to be a nu
 measured within half a second of the window's start, which is the longest a series may go without a sample
 inside the window. A first step that holds something else is `INVALID`.
 
+A step holds the last message of a series that is valid, and it holds it no longer than a series may stop
+for. Messages that are sent and are not valid leave a step holding an old measurement exactly as messages that
+are not sent do, so they are held to the same half second: from one valid message to the next, from the last
+one before the window to the first in it, and from the last to the window's end. Fifty messages in a row that
+are not valid are under 1 % of a minute at 100 Hz, and they are half a second in which nothing was measured:
+the scenario is `INVALID`. A validity flag that is not a number does not say its message is valid. It is counted
+with the messages that are not, and is itself a value the window reads that is none.
+
+What is asked of a moment is asked of that moment, wherever it lies. The radar's message a window begins on
+was sent before the window, and the truck was as fast then as the car said last at that moment, not as fast
+as the window's first step holds: a truck doing 3.01 m/s when the radar saw a vehicle 4 m ahead is judged on
+it, also where the first step, five milliseconds later, holds 2.99 m/s. That sample of the car is one the
+window reads, so the two builds have to have read it alike. A speed the car has not said is not a speed of
+zero. Where the car gives no valid speed for the window's first step of a stop, or for the moment of a radar
+message a stop behind a vehicle reads (it had said nothing yet, nothing that is a number, or nothing within
+half a second), the truck is not known to have been below walking pace there, and the scenario is `INVALID`
+and not judged as if it had been.
+
 What is judged of an approach ends at a moment, and nothing a source sent after it is evidence of it: where the
 driver took over between two steps, the radar's message in force at that moment is what the step that follows
 is given, and no later one counts. A hold counts what the recorded truck itself still travels up to the moment
@@ -782,7 +800,10 @@ build that creeps, stands, and creeps again starts the second creep where the fi
 Behind a standstill, what set a build creeping and the braking that ended the creep are dropped together, so a
 creep that is over does not slow a later one or set the build moving again.
 
-The required deceleration is not judged below 3 m/s: the formula has no meaning at walking pace. The gap to
+The required deceleration is not judged below 3 m/s: the formula has no meaning at walking pace. How fast the
+truck was is what the car said last at the moment judged (the step, or the moment the radar sent its
+message, one sent before the window included), and a moment the car gives no valid speed for makes the
+scenario `INVALID`: it is not left out as if the truck had stood. The gap to
 the vehicle ahead is followed at any speed, through the time the recorded truck stands, until it moves off
 again. The gap a stop ends with counts: a recorded stop that ends inside the gap that has to stay free is out
 of bounds for both builds, and so known unless strict. A build that lets go of the brake at walking pace, or
@@ -800,7 +821,9 @@ or setting clears this, and it is the same with and without `--strict`:
 
 - Replay output or recording that is not sound, for either build: a series the comparison needs is missing or
   empty; it starts more than 0.25 s after the window does or ends that much before it; it stops for more than
-  0.5 s inside the window; a value in the window is not a finite number or the times are out of order; more
+  0.5 s inside the window, or has no valid message for more than 0.5 s of it (from one valid message to the
+  next, or from the last to the window's end); a value in the window is not a finite number, a validity flag
+  included, or the times are out of order; more
   than 1 % of the messages in the window are flagged not valid, or of the car state frames flagged CAN not
   valid; more than 1 % of the frames of a wire signal have a wrong length or checksum; an on/off field holds
   a value the profile does not define; a wire signal does something between two steps of the comparison

@@ -153,9 +153,12 @@ def held(sig: Signals, grid: np.ndarray, prefix: str, name: str, column: str) ->
   return out
 
 
-def consumed(sig: Signals, prefix: str, name: str, t0: float, t1: float, *, lead_in: bool = False) -> np.ndarray:
+def consumed(sig: Signals, prefix: str, name: str, t0: float, t1: float, *, lead_in: bool = False, also_at=()) -> np.ndarray:
   """The samples of a series a window reads: those in force in it (see in_force) and, where the one in force
   when it begins is not a measurement, the last before it that is, which is what its first steps then hold.
+
+  also_at: moments (ns) at which the series is asked what it said last, wherever they lie: the measurement in
+  force at each is read as well (how fast the truck was when the radar sent a message the window begins on).
 
   lead_in: also what a start at the window's first step is told by, which lies before the window: the frames
   that show what a request was one step before it, and the wheel as it was measured when a starting frame was
@@ -166,9 +169,14 @@ def consumed(sig: Signals, prefix: str, name: str, t0: float, t1: float, *, lead
   mask = in_force(t, t0, t1)
   if lead_in:
     mask |= (ns(t) >= ns_of(t0) - STEP_NS - ns_of(RATE_FRAME_MAX_AGE_S)) & (ns(t) <= ns_of(t1))
-  before = np.flatnonzero((t <= t0) & vouched(sig, prefix, name))
+  sound = vouched(sig, prefix, name)
+  before = np.flatnonzero((t <= t0) & sound)
   if len(before):
     mask[before[-1]] = True
+  measured = np.flatnonzero(sound)
+  if len(measured) and len(also_at):
+    at = np.searchsorted(ns(t[measured]), np.asarray(also_at, dtype=np.int64), side="right") - 1
+    mask[measured[at[at >= 0]]] = True
   return mask
 
 
@@ -516,6 +524,11 @@ class Scene:
     car_ns, car_v, car_pressed = car_ns[vouched], car_v[vouched], car_pressed[vouched]
     self._car = (car_ns, vouched, len(sound))
     self._window_end = ns_of(t1)
+    # How fast the car said the truck was, by every sample it vouches for up to the window's end, those from before
+    # the window included: a moment before the window is asked of them like any other (speed_at).
+    all_t, all_v = sig.raw("log", "carState", "vEgo")
+    said_by = car_vouched(sig) & (ns(all_t) <= ns_of(t1)) if len(all_v) == len(all_t) and len(all_t) else np.zeros(len(all_t), dtype=bool)
+    self._spoken = (ns(all_t[said_by]), all_v[said_by]) if said_by.any() else (np.zeros(0, dtype=np.int64), np.zeros(0))
     # The presses of the brake while the truck moves, as the car's own samples of the window say them: (the first
     # sample with it pressed, the first after it without), as places among those samples. A place and not a
     # time: two samples may carry one time, and it is the sample itself an event rests on.
@@ -729,10 +742,21 @@ class Scene:
 
   def speed_at(self, moments) -> np.ndarray:
     """How fast the recorded truck was at each of these moments (ns): what the car said last at that moment, by its
-    own vouched samples, and not what a step at or after the moment holds, which may be a later sample. (As
-    everywhere a speed is travelled at: never below zero, and zero where the car has said none.)"""
-    marks, _, said = self._along
-    return said[np.clip(np.searchsorted(marks, np.asarray(moments, dtype=np.int64), side="right") - 1, 0, len(marks) - 1)]
+    own vouched samples, and not what a step at or after the moment holds, which may be a later sample. A moment
+    is asked as it is, one before the window too: it is not moved to the window's first step, where the truck
+    may be slower. (As everywhere a speed is travelled at: never below zero.)
+
+    NaN where it is not known: the car had said nothing yet, what it said is no number, or it said it more than
+    MAX_GAP_S before the moment. A speed that is not known is not a speed of zero: nothing is judged as if the
+    truck had stood there, and nothing is left out as if it had (see validity)."""
+    sent, said = self._spoken
+    moments = np.asarray(moments, dtype=np.int64)
+    if len(sent) == 0:
+      return np.full(moments.shape, NAN)
+    at = np.searchsorted(sent, moments, side="right") - 1
+    k = np.clip(at, 0, len(sent) - 1)
+    known = (at >= 0) & (moments - sent[k] <= ns_of(MAX_GAP_S)) & np.isfinite(said[k])
+    return np.where(known, np.maximum(np.where(known, said[k], 0.0), 0.0), NAN)
 
   def covered(self, since: int, upto: int) -> float:
     """What the recorded truck travelled between two moments (ns), by the car's own vouched samples: each
@@ -808,8 +832,13 @@ def in_force(t: np.ndarray, t0: float, t1: float) -> np.ndarray:
   return inside
 
 
-def series_problems(sig: Signals, prefix: str, name: str, columns: tuple[str, ...], t0: float, t1: float) -> list[str]:
-  """Why one series cannot be judged over the window: missing, cut short, frozen, not finite, not valid."""
+def series_problems(sig: Signals, prefix: str, name: str, columns: tuple[str, ...], t0: float, t1: float, *, held: bool = True) -> list[str]:
+  """Why one series cannot be judged over the window: missing, cut short, frozen, not finite, not valid.
+
+  held: what is read of the series is what its steps hold, the last valid message at each (see held()). That is
+  so for everything but where the truck sat in its lane, which is read message by message and counts no moment
+  whose message is not valid (recorded_metrics): nothing is held there, and a flag that says nothing is a moment
+  not counted."""
   t0, t1 = float(exact(t0)), float(exact(t1))
   what = f"{prefix}/{name}"
   t, _ = sig.raw(prefix, name, "t")
@@ -842,6 +871,15 @@ def series_problems(sig: Signals, prefix: str, name: str, columns: tuple[str, ..
     earlier = np.flatnonzero((t <= t0) & sound)
     if len(earlier) and ns_of(t0) - ns(t[earlier[-1]]) > ns_of(MAX_GAP_S):
       out.append(f"{what} starts the window on a measurement that is {t0 - t[earlier[-1]]:.2f} s old: the messages since are not valid")
+  # A step holds the last measurement, and for no longer than a series may stop for. Messages that are sent and
+  # are not valid leave it held exactly as messages that are not sent do: from one measurement to the next, and
+  # from the last to the window's end, is held to the same MAX_GAP_S, whatever share of the window that is.
+  if held and not out:
+    measured = ns(t[read & sound])
+    if len(measured):
+      waits = np.diff(np.concatenate((measured, [max(ns_of(t1), int(measured[-1]))])))
+      if waits.max() > ns_of(MAX_GAP_S):
+        out.append(f"{what} has no valid message for {waits.max() / 1e9:.2f} s of the window: what its steps hold there is no measurement of then")
   for column in columns:
     _, values = sig.raw(prefix, name, column)
     if len(values) != len(t):
@@ -850,8 +888,17 @@ def series_problems(sig: Signals, prefix: str, name: str, columns: tuple[str, ..
       out.append(f"{what}/{column} is not finite")
   for column, meaning in (("msgValid", "messages not valid"), ("canValid", "CAN not valid"), ("ok", "frames with a wrong length or checksum")):
     _, values = sig.raw(prefix, name, column)
-    if len(values) == len(t) and np.isfinite(values[inside]).all() and float((values[inside] > 0.5).mean()) < MIN_OK_SHARE:
-      out.append(f"{what} has {meaning} ({float((values[inside] <= 0.5).mean()):.1%} of the window)")
+    if len(values) != len(t):
+      continue
+    # A flag that is no number says nothing, and so not that its message is valid: it is counted with those that
+    # are not, and is a value the window reads that is no value, whether or not the column is asked for by name.
+    if not held and not np.isfinite(values[inside]).all():
+      continue
+    if not np.isfinite(values[read]).all() and f"{what}/{column} is not finite" not in out:
+      out.append(f"{what}/{column} is not finite")
+    good = np.isfinite(values[inside]) & (values[inside] > 0.5)
+    if float(good.mean()) < MIN_OK_SHARE:
+      out.append(f"{what} has {meaning} ({float((~good).mean()):.1%} of the window)")
   return out
 
 
@@ -896,6 +943,7 @@ def validity(sig: Signals, scenario: Mapping, hidden: Mapping[str, float] | None
     out += series_problems(sig, prefix, name, columns, t0, t1)
   scene = Scene(sig, scenario)
   out += scene.problems
+  out += speed_problems(sig, scene)
   if not sig.flag("meta/wire_profile"):
     return [*out, "the car's brand has no wire profile, so what the build sends cannot be read"]
 
@@ -988,6 +1036,32 @@ def validity(sig: Signals, scenario: Mapping, hidden: Mapping[str, float] | None
       odd = int(np.count_nonzero(truthy(status) & vouched(sig, prefix, "radarState") & ~np.isfinite(room) & consumed(sig, prefix, "radarState", t0, t1)))
       if odd:
         out.append(f"{prefix}/radarState shows a vehicle ahead in {odd} valid messages with a range that is not a number")
+  return out
+
+
+def speed_problems(sig: Signals, scene: "Scene") -> list[str]:
+  """Why how fast the truck was is not known where a stop is judged by it.
+
+  A stop is judged from walking pace up (CREEP_SPEED), at every step and at every message of the radar, each
+  with the speed the car said last at its own moment. Where the car has said none by then, none that is a
+  number, or none within MAX_GAP_S, the truck is not known to have been below walking pace: left out as if it
+  had been, an approach to a vehicle a few metres ahead would not be judged at all. So that is a scenario that
+  cannot be judged: for the window's first step, and for every message of the radar the window reads, the one
+  it begins on (sent before it) included."""
+  t0, t1 = window_of(scene.scenario)
+  grid = scene.grid
+  out = []
+  stop = scene.scenario.get("kind") == "stopped_lead" or scene.rest is not None or scene.takeover is not None
+  if not stop or len(grid) == 0:
+    return out
+  if not np.isfinite(scene.speed_at(ns(grid[:1]))[0]):
+    out.append("log/carState has no valid speed of the truck for the window's first step: how fast it was there is not known")
+  if scene.scenario.get("kind") == "stopped_lead":
+    sent = observed(sig, grid, "log", t0, t1, scene.eval_ns)[3]
+    unknown = int(np.count_nonzero(~np.isfinite(scene.speed_at(sent))))
+    if unknown:
+      out.append(f"log/radarState gives the range to a vehicle ahead in {unknown} messages at moments the car gives no valid speed of the "
+                 + "truck for: whether the approach is judged there is not known")
   return out
 
 
@@ -1166,7 +1240,11 @@ def same_recording(base: Signals, cand: Signals, scenario: Mapping) -> list[str]
     # before it is what its first steps hold, and it is read as much as any)
     # (and, of the frames on the wire and the car's state, what a start at the first step is told by)
     early = name == "carState" or name.startswith("wire/")
-    kb, kc = consumed(base, "log", name, w0, w1, lead_in=early), consumed(cand, "log", name, w0, w1, lead_in=early)
+    # (and, of the car's state, what it said last when the radar sent a message the window reads: the speed an
+    # observation of the vehicle ahead is judged with, see Scene.speed_at)
+    asked = [radar_moments(side, w0, w1) for side in (base, cand)] if name == "carState" else [(), ()]
+    kb = consumed(base, "log", name, w0, w1, lead_in=early, also_at=asked[0])
+    kc = consumed(cand, "log", name, w0, w1, lead_in=early, also_at=asked[1])
     if not np.array_equal(ns(tb[kb]) if len(tb) else np.zeros(0), ns(tc[kc]) if len(tc) else np.zeros(0)):
       out.append(f"the two builds have the messages of log/{name} of the recording at different times, or not the same ones")
       continue
@@ -1181,6 +1259,12 @@ def same_recording(base: Signals, cand: Signals, scenario: Mapping) -> list[str]
       if differs and f"the two builds read log/{name}/{column} of the recording differently" not in out:
         out.append(f"the two builds read log/{name}/{column} of the recording differently")
   return out
+
+
+def radar_moments(sig: Signals, t0: float, t1: float) -> np.ndarray:
+  """When the recorded radar sent each message a window reads (ns)."""
+  t, _ = sig.raw("log", "radarState", "t")
+  return ns(t[consumed(sig, "log", "radarState", t0, t1)]) if len(t) else np.zeros(0, dtype=np.int64)
 
 
 def steering_metrics(sig: Signals, scene: Scene, limit_deg: float) -> dict[str, float]:
@@ -1961,8 +2045,8 @@ def recorded_metrics(sig: Signals, scenario: Mapping) -> dict[str, float]:
   # measurement, and nothing is worked out from it. The same goes for the blinkers and the driver's hands: a
   # frame without their value is not a frame in which they were off.
   window = [float(x) for x in scenario["window"]]
-  lanes_known = (not series_problems(sig, "log", "modelV2", LANE_COLUMNS, *window)
-                 and not series_problems(sig, "log", "carState", LANE_DRIVER_COLUMNS, *window)
+  lanes_known = (not series_problems(sig, "log", "modelV2", LANE_COLUMNS, *window, held=False)
+                 and not series_problems(sig, "log", "carState", LANE_DRIVER_COLUMNS, *window, held=False)
                  and all(bool(np.isfinite(values).all()) for values in driver))
   out["lane_eligible_s"] = line.longest(sat_at, cuts=said_no(line)) if lanes_known else NAN
   if lanes_known and out["lane_eligible_s"] >= LANE_MIN_S and eligible.any():

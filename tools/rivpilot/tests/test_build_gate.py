@@ -13498,3 +13498,249 @@ class TestWhatTheGateWritesIsItsOwnersAlone(RunnerCase):
     # the token a sandboxed replay is recognised by, written when its command is put together (nothing is run)
     command, why = isolation.Sandbox("/x/bwrap").command([sys.executable, "-c", "pass"], top, str(top))
     self.assertEqual((command is not None, why, self.mode(top / "isolation.token"), len((top / "isolation.token").read_text())), (True, None, 0o600, 32))
+
+
+class TestAStepHoldsAMeasurementNoLongerThanASeriesMayStop(unittest.TestCase):
+  """A step holds the last message of a series that is valid. Messages that are sent and are not valid leave it
+  held exactly as messages that are not sent do, and it is held to the same longest time (MAX_GAP_S) either way,
+  whatever share of a long window the stretch is."""
+  A = "a" * 40
+  SOURCES = ("log/carState", "log/modelV2", "log/carControl", "out/carControl", "log/radarState", "out/radarState", "out/longitudinalPlan",
+             "out/vehicleParameters")
+  COMMITS = {"baseline": "a" * 40, "candidate": "b" * 40}
+
+  def a_minute(self, kind="lane_keep"):
+    t, arrays = drive(60.5)
+    return {**scenario(kind, t, recorded_commit=self.A), "window": [0.0, 60.0]}, arrays
+
+  @staticmethod
+  def not_valid(arrays, source, first_at, count):
+    out = copy(arrays)
+    first = int(np.flatnonzero(np.abs(out[f"{source}/t"] - first_at) < 1e-9)[0])
+    out[f"{source}/msgValid"][first:first + count] = 0.0
+    return out
+
+  @staticmethod
+  def missing(arrays, source, first_at, count):
+    out = copy(arrays)
+    first = int(np.flatnonzero(np.abs(out[f"{source}/t"] - first_at) < 1e-9)[0])
+    for key in [k for k in out if k.startswith(source + "/")]:
+      out[key] = np.delete(out[key], np.arange(first, first + count))
+    return out
+
+  def test_the_fixture_and_the_limits(self):
+    sc, arrays = self.a_minute()
+    self.assertEqual(set(in_every_mode(sc, arrays, arrays).values()), {"PASS"})
+    self.assertEqual((metrics.MAX_GAP_S, metrics.MIN_OK_SHARE, metrics.EDGE_SLACK_S), (0.5, 0.99, 0.25))
+
+  def test_messages_that_are_not_valid_are_held_to_what_missing_messages_are(self):
+    """49 messages in a row leave 0.50 s between two measurements, which is the longest a series may stop for; 50
+    leave 0.51 s. Fifty of the six thousand messages of a minute are under one in a hundred of them."""
+    sc, arrays = self.a_minute()
+    for source in self.SOURCES:
+      for count, verdict in ((49, "PASS"), (50, "INVALID"), (51, "INVALID"), (60, "INVALID")):
+        with self.subTest(source=source, count=count):
+          flagged, gone = self.not_valid(arrays, source, 30.0, count), self.missing(arrays, source, 30.0, count)
+          self.assertLess(count / 6001, 1 - metrics.MIN_OK_SHARE)
+          self.assertEqual(set(in_every_mode(sc, flagged, flagged).values()), {verdict})
+          self.assertEqual(set(in_every_mode(sc, gone, gone).values()), {verdict})
+          if verdict == "INVALID":
+            said = evaluate(sc, flagged, flagged, commits=self.COMMITS)["invalid"]
+            self.assertTrue(any(f"{source} has no valid message for {(count + 1) / HZ:.2f} s of the window" in why for why in said), said)
+    # (frames on the wire in messages that are not valid are held to more than this: a request in force in one is
+    # no request. Half a second of them is not judged either way.)
+    for source in ("out/wire/angle", "out/wire/accel", "out/wire/torque"):
+      with self.subTest(source=source):
+        flagged = self.not_valid(arrays, source, 30.0, 50)
+        self.assertEqual(set(in_every_mode(sc, flagged, flagged).values()), {"INVALID"})
+        t0, t1 = metrics.window_of(sc)
+        prefix, name = source.split("/", 1)
+        self.assertIn(f"{source} has no valid message for 0.51 s of the window: what its steps hold there is no measurement of then",
+                      metrics.series_problems(Signals(flagged), prefix, name, metrics.WIRE_COLUMNS, t0, t1))
+
+  def test_whichever_build_has_them(self):
+    sc, arrays = self.a_minute()
+    flagged = self.not_valid(arrays, "out/carControl", 30.0, 51)
+    for base, cand in ((arrays, flagged), (flagged, arrays)):
+      self.assertEqual(set(in_every_mode(sc, base, cand).values()), {"INVALID"})
+
+  def test_what_the_stretch_would_have_hidden(self):
+    """The lane lines say the truck is 1.6 m off the middle of its lane in 51 messages that are not valid. The steps
+    there hold the line before them: half a second in which where the truck sat is not measured."""
+    sc, arrays = self.a_minute()
+    hidden = self.not_valid(arrays, "log/modelV2", 30.0, 51)
+    inside = (hidden["log/modelV2/t"] >= 30.0 - 1e-9) & (hidden["log/modelV2/t"] < 30.51 - 1e-9)
+    hidden["log/modelV2/laneLeftY"][inside], hidden["log/modelV2/laneRightY"][inside] = -0.2, 3.4
+    self.assertEqual(set(in_every_mode(sc, hidden, hidden).values()), {"INVALID"})
+
+  def test_to_the_windows_end_and_from_before_its_start(self):
+    sc, arrays = self.a_minute()
+    for source in ("log/carState", "out/carControl", "log/modelV2"):
+      # (the last measurement 0.50 s and 0.51 s before the window ends)
+      for first_at, count, verdict in ((59.51, 99, "PASS"), (59.50, 100, "INVALID")):
+        with self.subTest(source=source, first_at=first_at):
+          flagged = self.not_valid(arrays, source, first_at, count)
+          self.assertEqual(set(in_every_mode(sc, flagged, flagged).values()), {verdict})
+      # (the window begins 0.31 s after the last measurement before it, and the first one in it comes 0.26 s later:
+      # 0.57 s from the one to the other, of which neither side of the window's start has more than half a second)
+      late = {**sc, "window": [0.3, 60.0]}
+      flagged = self.not_valid(arrays, source, 0.0, 56)
+      with self.subTest(source=source, held="from before the window"):
+        self.assertEqual(set(in_every_mode(late, arrays, arrays).values()), {"PASS"})
+        self.assertEqual(set(in_every_mode(late, flagged, flagged).values()), {"INVALID"})
+        self.assertTrue(any(f"{source} has no valid message for 0.57 s" in why for why in evaluate(late, flagged, flagged, commits=self.COMMITS)["invalid"]))
+        self.assertEqual(set(in_every_mode(late, self.not_valid(arrays, source, 0.0, 30), self.not_valid(arrays, source, 0.0, 30)).values()), {"PASS"})
+
+  def test_a_flag_that_is_no_number_does_not_say_a_message_is_valid(self):
+    """Counted with the messages that are not valid, and a value the window reads that is none: also for a flag of
+    a series no limit asks for by name."""
+    sc, arrays = self.a_minute()
+    for source in ("log/radarState", "out/radarState", "log/carState", "out/wire/angle"):
+      for bad in (float("nan"), float("inf"), float("-inf")):
+        with self.subTest(source=source, bad=bad):
+          odd = copy(arrays)
+          odd[f"{source}/msgValid"][3000] = bad
+          t0, t1 = metrics.window_of(sc)
+          prefix, name = source.split("/", 1)
+          columns = ("lead0.status",) if "radar" in name else ()
+          self.assertIn(f"{source}/msgValid is not finite", metrics.series_problems(Signals(odd), prefix, name, columns, t0, t1))
+          self.assertEqual(set(in_every_mode(sc, odd, odd).values()), {"INVALID"})
+          # and it does not switch off the count of the messages around it that are not valid
+          odd[f"{source}/msgValid"][100:6001:3] = 0.0
+          odd[f"{source}/msgValid"][3000] = bad
+          said = metrics.series_problems(Signals(odd), prefix, name, (), t0, t1)
+          self.assertTrue(any("messages not valid (" in why for why in said), said)
+
+
+class TestTheTruckWasAsFastAsTheCarSaidAtAMomentBeforeTheWindowToo(unittest.TestCase):
+  """The radar's message a window begins on was sent before it. How fast the truck was then is what the car said
+  last at that moment, and not what it says at the window's first step; and where the car had said nothing by
+  then, the speed is not known, which is not a speed of zero."""
+  A = "a" * 40
+
+  def held(self, speed_before=3.01, speed_from_start=2.99, start=3.005, takeover_at=3.006, car_from=None, later=False):
+    """The radar's one message with a vehicle (4 m ahead, closing at 3.01 m/s) is sent at 3.000 s and the window
+    starts at `start`. The car said `speed_before` when it was sent and says `speed_from_start` from the window's
+    start. The driver takes over. later: the truck is at 3.01 m/s again from 3.010 s, and at 3.100 s the radar
+    shows the vehicle 30 m ahead."""
+    t, out = drive(9.0, speed_before)
+    for moment in (start, takeover_at):
+      if abs(moment * HZ - round(moment * HZ)) > 1e-6:
+        out = with_sample(out, "log/carState", moment)
+    out = copy(out)
+    sent = out["log/carState/t"]
+    out["log/carState/vEgo"][sent >= start - 1e-9] = speed_from_start
+    if later:
+      out["log/carState/vEgo"][sent >= 3.010 - 1e-9] = 3.01
+    out["log/carState/brakePressed"][sent >= takeover_at - 1e-9] = 1.0
+    if car_from is not None:  # (the car's series begins here: nothing of it before)
+      for key in [k for k in out if k.startswith("log/carState/")]:
+        out[key] = out[key][sent >= car_from - 1e-9]
+    for prefix in ("log", "out"):
+      for at, room in ((3.0, 4.0), *(((3.1, 30.0),) if later else ())):
+        i = np.abs(out[f"{prefix}/radarState/t"] - at) < 1e-9
+        out[f"{prefix}/radarState/lead0.status"][i], out[f"{prefix}/radarState/lead0.dRel"][i], out[f"{prefix}/radarState/lead0.vRel"][i] = 1.0, room, -3.01
+    return {**scenario("stopped_lead", t, recorded_commit=self.A), "window": [start, 8.0]}, out
+
+  def test_the_speed_of_a_moment_before_the_window(self):
+    sc, arrays = self.held()
+    scene = metrics.Scene(Signals(arrays), sc)
+    asked = np.array([2_990_000_000, 3_000_000_000, 3_004_999_999, 3_005_000_000, 3_005_500_000])
+    self.assertEqual(scene.speed_at(asked).tolist(), [3.01, 3.01, 3.01, 2.99, 2.99])
+    # (and no speed where the car has said none, where what it said is no number, or where it said it too long ago)
+    sc, arrays = self.held(speed_from_start=3.01, car_from=3.010, takeover_at=3.012)
+    scene = metrics.Scene(Signals(arrays), sc)
+    self.assertTrue(np.isnan(scene.speed_at(np.array([3_000_000_000, 3_005_000_000, 3_009_999_999]))).all())
+    self.assertEqual(scene.speed_at(np.array([3_010_000_000])).tolist(), [3.01])
+    sc, arrays = self.held()
+    arrays["log/carState/vEgo"][np.abs(arrays["log/carState/t"] - 3.0) < 1e-9] = np.nan
+    self.assertTrue(np.isnan(metrics.Scene(Signals(arrays), sc).speed_at(np.array([3_000_000_000]))).all())
+    t, sparse = drive(9.0, 3.01)
+    for key in [k for k in sparse if k.startswith("log/carState/")]:
+      sparse[key] = sparse[key][(t < 2.0) | (t > 2.6)]
+    scene = metrics.Scene(Signals(sparse), {**scenario("stopped_lead", t), "window": [1.0, 8.0]})
+    known = scene.speed_at(np.array([2_490_000_000, 2_491_000_000, 2_600_000_000, 2_610_000_000]))
+    self.assertEqual((known[0], bool(np.isnan(known[1])), bool(np.isnan(known[2])), known[3]), (3.01, True, True, 3.01))
+
+  def test_a_truck_slower_at_the_windows_first_step_was_as_fast_as_it_was_when_the_radar_sent(self):
+    """Judged number for number as a truck that stays at 3.01 m/s is: the message is not left out because the
+    window's first step, five milliseconds after it, holds 2.99 m/s."""
+    sc, steady = self.held(speed_from_start=3.01)
+    reference = evaluate(sc, steady, steady, strict=True)
+    self.assertAlmostEqual(metric(reference, "onset_ttc_s")["candidate"], 4.0 / 3.01, places=9)
+    self.assertEqual((reference["verdict"], reference["invalid"]), ("FAIL", []))
+    for start, takeover_at in ((3.005, 3.006), (3.0015, 3.003), (3.009, 3.0095)):
+      with self.subTest(start=start):
+        sc, arrays = self.held(start=start, takeover_at=takeover_at)
+        strict = evaluate(sc, arrays, arrays, strict=True)
+        self.assertEqual((strict["verdict"], strict["invalid"]), ("FAIL", []))
+        self.assertLessEqual({"onset_ttc_s", "required_decel_peak"}, set(strict["out_of_bounds"]))
+        for name in ("onset_ttc_s", "required_decel_at_onset", "required_decel_peak"):
+          self.assertEqual(metric(strict, name)["candidate"], metric(reference, name)["candidate"])
+        self.assertEqual({v for (_, is_strict, release), v in in_every_mode(sc, arrays, arrays).items() if is_strict and not release}, {"FAIL"})
+
+  def test_a_later_message_that_is_harmless_does_not_make_up_for_it(self):
+    """With a second message at a speed that is judged, the first one used to drop out without a word: the stop
+    then passed in every mode on the harmless one alone."""
+    sc, arrays = self.held(takeover_at=3.2, later=True)
+    strict = evaluate(sc, arrays, arrays, strict=True)
+    self.assertAlmostEqual(metric(strict, "onset_ttc_s")["candidate"], 4.0 / 3.01, places=9)
+    self.assertAlmostEqual(metric(strict, "required_decel_peak")["candidate"], 3.01 ** 2 / (2.0 * (4.0 - 3.0)), places=9)
+    self.assertEqual((strict["verdict"], strict["invalid"]), ("FAIL", []))
+    self.assertEqual({v for (_, is_strict, release), v in in_every_mode(sc, arrays, arrays).items() if is_strict and not release}, {"FAIL"})
+
+  def test_a_truck_that_was_slower_when_the_radar_sent_is_still_not_judged(self):
+    """The speed below which nothing is judged is what it was: 2.99 m/s when the message was sent, and at the one
+    step that holds it, is below it."""
+    sc, arrays = self.held(speed_before=2.99, speed_from_start=2.99, takeover_at=3.2, later=True)
+    strict = evaluate(sc, arrays, arrays, strict=True)
+    self.assertEqual(metrics.CREEP_SPEED, 3.0)
+    self.assertAlmostEqual(metric(strict, "onset_ttc_s")["candidate"], 30.0 / 3.01, places=9)
+    self.assertEqual((strict["verdict"], strict["invalid"]), ("PASS", []))
+
+  def test_a_speed_the_car_has_not_said_is_not_a_speed_of_zero(self):
+    """The car's series begins five milliseconds into the window. How fast the truck was when the radar sent its
+    message is not known: the stop cannot be judged, with or without a later message that can."""
+    for later in (False, True):
+      with self.subTest(later=later):
+        sc, arrays = self.held(speed_from_start=3.01, car_from=3.010, takeover_at=3.2, later=later)
+        self.assertEqual(set(in_every_mode(sc, arrays, arrays).values()), {"INVALID"})
+        said = evaluate(sc, arrays, arrays)["invalid"]
+        no_speed = "log/radarState gives the range to a vehicle ahead in 1 messages at moments the car gives no valid speed"
+        self.assertTrue(any(no_speed in why for why in said), said)
+        self.assertTrue(any("log/carState has no valid speed of the truck for the window's first step" in why for why in said), said)
+
+  def test_a_stop_at_a_line_whose_first_steps_have_no_speed(self):
+    t, arrays = stop()
+    sc = {**scenario("red_light", t, stop_gap_m=4.0, recorded_commit=self.A), "window": [1.0, float(t[-1])]}
+    self.assertEqual(set(in_every_mode(sc, arrays, arrays).values()), {"PASS"})
+    late = copy(arrays)
+    for key in [k for k in late if k.startswith("log/carState/")]:
+      late[key] = late[key][arrays["log/carState/t"] >= 1.2 - 1e-9]
+    self.assertEqual(set(in_every_mode(sc, late, late).values()), {"INVALID"})
+    self.assertTrue(any("no valid speed of the truck for the window's first step" in why for why in evaluate(sc, late, late)["invalid"]))
+
+  def test_two_builds_that_read_that_speed_differently_did_not_read_one_recording(self):
+    """The car's sample in force when the radar sent the message the window begins on is read, so it is one of
+    those the two builds have to have read alike: here it lies 0.2 s before the window, the radar's message 0.1 s."""
+    t, arrays = drive(9.0, 3.01)
+    sc = {**scenario("stopped_lead", t, recorded_commit=self.A), "window": [3.105, 8.0]}
+    arrays = copy(arrays)
+    for key in [k for k in arrays if k.startswith("log/carState/")]:  # (the car says nothing between 2.90 s and 3.10 s)
+      arrays[key] = arrays[key][(t <= 2.9 + 1e-9) | (t >= 3.1 - 1e-9)]
+    for prefix in ("log", "out"):  # (and the radar sends nothing between 3.00 s and 3.20 s)
+      keep = (t <= 3.0 + 1e-9) | (t >= 3.2 - 1e-9)
+      for key in [k for k in arrays if k.startswith(f"{prefix}/radarState/")]:
+        arrays[key] = arrays[key][keep]
+      at = np.abs(arrays[f"{prefix}/radarState/t"] - 3.0) < 1e-9
+      for column, value in (("lead0.status", 1.0), ("lead0.dRel", 40.0), ("lead0.vRel", -3.01)):
+        arrays[f"{prefix}/radarState/{column}"][at] = value
+    self.assertEqual(metrics.same_recording(Signals(arrays), Signals(arrays), sc), [])
+    other = copy(arrays)
+    other["log/carState/vEgo"][np.abs(other["log/carState/t"] - 2.9) < 1e-9] = 2.99
+    self.assertIn("the two builds read log/carState/vEgo of the recording differently", metrics.same_recording(Signals(arrays), Signals(other), sc))
+    self.assertEqual(set(in_every_mode(sc, arrays, other).values()), {"INVALID"})
+    # (a sample before that one is not read, and may differ)
+    other = copy(arrays)
+    other["log/carState/vEgo"][np.abs(other["log/carState/t"] - 2.89) < 1e-9] = 2.99
+    self.assertEqual(metrics.same_recording(Signals(arrays), Signals(other), sc), [])
