@@ -531,7 +531,10 @@ braking needed are each taken over all of them.
   before the truck stood was lost, and the gap the stop ended with is as unknown as for one it lost half a
   second before. Nothing stands in for the gap, and in particular not the point where the truck itself came
   to stand: the room to that point is what a build has to brake within, and it is no gap, no clearance and
-  no contact. (Taken as one, every such stop would end at a gap of nothing, whatever the gap was.) What the
+  no contact. (Taken as one, every such stop would end at a gap of nothing, whatever the gap was.) Nor does
+  `distance_at_takeover_m` stand in for it: that names how far the truck still was from where it stood when
+  the driver took over, a distance to a point on the road by which the braking is judged. A stop behind a
+  vehicle that names it and whose radar shows no vehicle at the takeover is `INVALID` like one that does not. What the
   radar did show on the way is still measured and still listed: a range inside the gap that has to stay
   free is out of bounds beside the `INVALID`.
 - Where the system stopped the truck itself, the room is reckoned back from the rest and the radar's gap
@@ -609,7 +612,13 @@ carries none (`"checksum": false`); no profile of this gate does.
 The same rules hold everywhere they apply. An event is read from the samples the car vouches for, and from
 those alone: a message that is not valid neither begins a stop, a press or a departure nor breaks one, and
 where one that lies between the two valid samples an event falls between says the event had happened
-already, when it happened is not known and the scenario is `INVALID`. A braking let go by a frame at the very
+already, when it happened is not known and the scenario is `INVALID`. The samples are those the window reads:
+where the one in force when the window begins is not valid, the last valid one before it is read, as it is
+for what the first step holds. A press of the brake that sample says is on, is on when the window begins,
+though the sample at the window's start is not valid and the next valid one says the brake is let go: it is
+the driver's takeover unless the system resumes after it, like the same press with a valid sample at the
+start. (How long a press had been on before the window is not read, with either: a press is as long as the
+samples the window reads show it.) A braking let go by a frame at the very
 moment the judged part ends is let go there. An approach is the system's when the recording build had a
 request in force before the moment it ends at, by its own frames, not when a step that also holds the rest
 has one. A truck does not reverse by braking: a request below the recorded one takes speed off down to a
@@ -650,7 +659,15 @@ measured within half a second of the window's start, which is the longest a seri
 inside the window. A first step that holds something else is `INVALID`.
 
 A step holds the last message of a series that is valid, and it holds it no longer than a series may stop
-for. Messages that are sent and are not valid leave a step holding an old measurement exactly as messages that
+for. That is so for one build's output and for two that are compared step by step, a replay and its own
+recording included: of the planner's target and of the radar's range as of the controller's request, each side
+has at a step what its last valid message said. A message that is not valid does not end a difference the
+last valid one before it shows: the difference stands until a valid message says otherwise, and the range is
+compared wherever both sides hold a vehicle by their last valid message. Whether the two agree that a vehicle
+is ahead (`lead_mismatch_share`) is asked of the message in force at each step, as before: a build whose
+message there is not valid is not agreed with. (The frames on the wire are compared as they were sent. And
+what a stop ends with is not read this way: the radar's message in force at the moment of rest or of the
+takeover has to be valid, see above.) Messages that are sent and are not valid leave a step holding an old measurement exactly as messages that
 are not sent do, so they are held to the same half second: from one valid message to the next, from the last
 one before the window to the first in it, from the window's start to the first where there is none before it
 (a series that begins with messages that are not valid, as a recording may), and from the last to the window's
@@ -1064,10 +1081,12 @@ are asked of it, each by itself:
   miss) are asked the same. A scenario that keeps 3.25 m free makes a gap of 3.125 m a miss, and a known one
   where the baseline stands there too; the three metres with what was let go put back are asked for all the
   same.
-- **The scenario's own limit, where the clearance meets it on the figure.** The clearance with what was let go
-  put back has to meet that limit too: a scenario that keeps 3.25 m free, or asks for a quarter of a metre
-  over, is held to that. And the gap has to be 3 m or more with it, also where the scenario asks for less
-  than three metres and the figure is under them already.
+- **The scenario's own limits, each where the figure meets it.** The clearance with what was let go put back
+  has to meet the limit on the clearance too, and the gap with it put back a limit the scenario sets on
+  `lead_gap_min_m` itself. A scenario may say that it wants more than three metres by keeping 3.25 m free, by
+  asking for a clearance of a quarter of a metre, or by a limit of 3.25 m on the gap: each is held to. And
+  the gap has to be 3 m or more with what was let go put back, also where the scenario asks for less than
+  three metres and the figure is under them already.
 
 Where either is missed, the scenario is inconclusive and its verdict is `INVALID`. The report says so, with the
 gap and the clearance each by its name and the gap that has to stay free (`inconclusive` in `report.json`;
@@ -1104,8 +1123,8 @@ This can leave a release inconclusive on a build that had the room: one that was
 four seconds before it was faster again by as much, is behind where the recorded truck was, and only the
 second half counts here. That is the reading that leaves less room. It withholds a release; it fails nothing.
 
-The rule is about the gap behind a vehicle in a scenario held to a clearance (`stopped_lead`, or a kind a
-manifest gives that limit). A `red_light` or `stop_sign` scenario with a vehicle ahead is held to no contact
+The rule is about the gap behind a vehicle in a scenario held to a clearance or to a gap (`stopped_lead`, or a
+kind a manifest gives a limit on `lead_clearance_min_m` or `lead_gap_min_m`). A `red_light` or `stop_sign` scenario with a vehicle ahead is held to no contact
 and to no clearance, with a release as without.
 
 ## The report
@@ -1451,6 +1470,23 @@ three metres by the figure that both builds miss stays a known miss with whateve
 limit stated above, and a miss the candidate alone has, or makes worse, fails in every mode. And speed no
 longer carried is counted to the moment the hold ends at, with the window's steps on the car's samples and
 between them.
+
+A limit on the gap itself has a test beside those on the clearance: 3.300 m by the figure and 3.075 m with the
+gain put back is inconclusive for a release under 3.25 m to stay free, a clearance of a quarter of a metre and
+3.25 m of gap alike, and passes without one; exactly the limit with the gain put back clears and a nanometre
+under does not; a limit on the gap under three metres does not take a release under them.
+
+A stop behind a vehicle that the driver took over has tests with the distance to where the truck stood named
+and not: where the radar has lost the vehicle before the takeover it is `INVALID` in all eight modes with
+either, for the recording build and for one half a metre further on, and where the radar holds the vehicle
+that build fails on the clearance by the radar's range at the takeover. What a step holds in the comparison of
+two outputs, and of a replay with its recording, is tested on the planner and on the radar at 20 Hz: a
+difference over ten messages that a message not valid follows stands for 55 steps of 1001 and not 50, the
+95th percentile is the difference itself, the replay does not reproduce its recording and a second build is a
+changed one; the radar's message in force at the moment of rest still has to be valid. And a press of the
+brake that is on by the valid sample before the window, with the sample at the window's start not valid, is the
+takeover it is with that sample valid or missing; where the sample that is not valid says the press had ended,
+when it ended is not known; a sample that is not valid begins no press.
 
 One test replays a real, public recording of a stock truck with both builds set to this tree. It needs a
 built tree and the network, so it runs only when asked for:

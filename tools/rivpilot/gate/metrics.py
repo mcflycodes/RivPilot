@@ -506,8 +506,13 @@ class Scene:
     # What happened when is said by the car's own samples at their own times, and only then put on the steps:
     # those of the window, and the one in force when it begins. A step holds the last sample before it, so the
     # steps alone miss what lies between two of them and what follows the last one inside the window.
+    # (the samples a window reads: see consumed. Where the one in force when the window begins is not valid, the
+    # last valid one before it is read as well. It is what the first step holds, of the brake as of the speed, and
+    # an event is told by it like by any other: a press it says is on is on when the window begins, though the
+    # sample at the window's start is not valid and the next valid one says the brake is let go. What the sample
+    # that is not valid says in between is kept beside it, as everywhere: see _between.)
     car_t, car_v = sig.raw("log", "carState", "vEgo")
-    kept = in_force(car_t, t0, t1) if len(car_t) else np.zeros(0, dtype=bool)
+    kept = consumed(sig, "log", "carState", t0, t1) if len(car_t) else np.zeros(0, dtype=bool)
     car_ns, car_v = ns(car_t[kept]), np.nan_to_num(car_v[kept])
     _, car_pressed = sig.raw("log", "carState", "brakePressed")
     car_pressed = truthy(car_pressed[kept]) if len(car_pressed) == len(kept) else np.zeros(len(car_ns), dtype=bool)
@@ -740,10 +745,14 @@ class Scene:
         self.problems.append("the recording's radar shows no vehicle ahead at the moment the truck came to rest: the gap a stop behind a "
                              + "vehicle ended with is not known (stop_gap_m names it)")
     self.gap = gap
-    if scenario.get("kind") == "stopped_lead" and scenario.get("stop_gap_m") is None and (total is None or self.by_radar):
-      # The same where the stop is judged by the radar alone, to the moment the driver took over or to the window's
-      # end (see stop_metrics): the gap what is judged ends with is the radar's range in force at that moment, in
-      # a message that is valid. Without one, how near the build would have come by then is not measured.
+    at_rest = self.rest is not None and self.rest_ns is not None and not self.by_radar
+    if scenario.get("kind") == "stopped_lead" and scenario.get("stop_gap_m") is None and not at_rest:
+      # The same where what is judged does not end at a rest of the window: at the moment the driver took over, or
+      # at the window's end (see stop_metrics). The gap it ends with is the radar's range in force at that moment,
+      # in a message that is valid. Without one, how near the build would have come to the vehicle by then is not
+      # measured. That is so whether or not the manifest says how far the truck still was from where it stood
+      # (distance_at_takeover_m): that is a distance to a point on the road, by which the braking is judged. It
+      # is not a gap to the vehicle, and a stop behind one is judged by that gap.
       ends_at = self.takeover_ns if self.takeover_ns is not None else ns_of(t1)
       t_radar, range_radar = sig.raw("log", "radarState", "lead0.dRel")
       _, status_radar = sig.raw("log", "radarState", "lead0.status")
@@ -2037,8 +2046,11 @@ def paired(base: Signals, cand: Signals, scenario: Mapping, prefixes: tuple[str,
   frames: dict[str, int] = {}
 
   def both(name, column):
-    # (a controller's message that is not valid switches nothing and asks for nothing: see held)
-    if name in ("carControl", "vehicleParameters"):
+    # What a step holds of a series of messages is its last one that is valid (see held), on either side: a
+    # controller's message that is not valid switches nothing and asks for nothing, and a planner's or a radar's
+    # says nothing either. It does not end a difference that the last valid message before it shows: that holds
+    # until a valid message says otherwise. (The frames on the wire are read as they were sent: see wire_on.)
+    if not name.startswith("wire/"):
       return held(base, grid, pb, name, column), held(cand, grid, pc, name, column)
     return base.on(grid, pb, name, column), cand.on(grid, pc, name, column)
 
@@ -2100,10 +2112,18 @@ def paired(base: Signals, cand: Signals, scenario: Mapping, prefixes: tuple[str,
     part(f"long_active{label}_mismatch_share", b_long != c_long, (b_long | c_long | scene.logged_on) & span)
     spread(f"plan_accel{label}_diff", difference(c_plan, b_plan), span, present=False)
 
+  # Whether the two agree on a vehicle ahead is asked of the message in force at each step: a build whose message
+  # there is not valid is not agreed with, whatever its last valid one said (lead_seen, as before).
   b_lead, c_lead = lead_seen(base, grid, pb), lead_seen(cand, grid, pc)
   part("lead_mismatch_share", b_lead != c_lead, np.ones(len(grid), dtype=bool))
+  # How far the vehicle is, is compared wherever both hold one by their last valid message, with the range that
+  # message gave: a message that is not valid does not take the steps it is in force at out of the comparison,
+  # which would end a difference there that the valid message before it shows. (This is the comparison of two
+  # outputs step by step. What a stop is judged by is not read this way: the gap at the moment of rest or
+  # takeover is the radar's message in force at that moment, which has to be valid: see Scene.)
+  b_held, c_held = (truthy(x) for x in both("radarState", "lead0.status"))
   b_range, c_range = both("radarState", "lead0.dRel")
-  spread("lead_range_diff", difference(c_range, b_range), b_lead & c_lead, ("p95abs",))
+  spread("lead_range_diff", difference(c_range, b_range), b_held & c_held, ("p95abs",))
   w1 = window_of(scenario)[1]
   b_off, c_off = last_said(base, pb, "vehicleParameters", "angleOffsetDeg", w1), last_said(cand, pc, "vehicleParameters", "angleOffsetDeg", w1)
   out["angle_offset_diff_end"] = float(c_off - b_off) if len(grid) else NAN
