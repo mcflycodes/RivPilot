@@ -1541,16 +1541,34 @@ def departure(scene: Scene, request: np.ndarray) -> tuple[np.ndarray, np.ndarray
   # whenever the second begins within HORIZON_S of the first, however long either lasts. Past that the first is
   # no longer carried, by the rule above, and the second is a difference of its own. Of a difference undone in
   # part, what stays is its newest part, which is carried the longest.
+  #
+  # One thing is kept of what is dropped, and it only ever counts against the build. What it was made faster by
+  # and has not taken back is remembered when its four seconds are over (forgiven). The build is taken to be as
+  # fast as the recorded truck again from there, which is the model's limit and is lenient enough. A request
+  # below the recorded one that comes later first takes that back, the oldest of all, and only what is left of it
+  # undoes anything or makes the build slower. So a build is never slower than the recorded truck by giving back
+  # speed it gained: not when the giving back begins within HORIZON_S of the gain and runs past it (half of it
+  # would undo parts that are dropped a step later anyway, and the other half would stand alone as a slowdown
+  # the build never had), and not when it begins later. Nothing of the kind is kept the other way: a build that
+  # was slower, and then asks for more, is faster by all it asks for once the first is dropped. That is the
+  # reading that leaves less room, and the one that is kept.
   n = int(round(HORIZON_S * GRID_HZ))
   applied = extra_accel * DT
   extra_speed = np.zeros(len(applied))
   recorded = scene.slowest
   carried: collections.deque = collections.deque()  # [the step it was asked for at, what is left of it], oldest first, all of one sign
   speed = 0.0
+  forgiven = 0.0  # what the build was made faster by, dropped at the horizon, and has not taken back since
   for k in range(len(applied)):
     while carried and carried[0][0] <= k - n:  # past the horizon
-      speed -= carried.popleft()[1]
+      gone = carried.popleft()[1]
+      speed -= gone
+      forgiven += max(gone, 0.0)
     more = float(applied[k])
+    if more < 0.0 and forgiven > 0.0:
+      taken_back = min(forgiven, -more)
+      forgiven -= taken_back
+      more += taken_back
     while more != 0.0 and carried and (carried[0][1] > 0.0) != (more > 0.0):
       undone = math.copysign(min(abs(carried[0][1]), abs(more)), more)
       carried[0][1] += undone

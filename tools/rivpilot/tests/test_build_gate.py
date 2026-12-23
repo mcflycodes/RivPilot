@@ -14120,17 +14120,166 @@ class TestWhatABuildIsFasterByIsOneNumber(unittest.TestCase):
         self.assertLess(float(np.abs(extra_travel[scene.grid >= rest - 1.0]).max()), 1e-9)
         self.assertAlmostEqual(self.clearance(sc, base, cand)[0], spare, places=9)
         self.assertEqual(set(in_every_mode(sc, base, cand).values()), {"PASS"})
-    # A difference is undone by one the other way that begins within four seconds of it. One that begins later
-    # finds the first no longer carried, in part or in whole, and counts for what is left of it by itself: after
-    # six seconds for all of it, for four seconds, as any difference does.
+    # A difference is undone by one the other way that begins within four seconds of it. A request above the
+    # recorded one that begins later finds the harder braking before it no longer carried, in part or in whole,
+    # and counts for what is left of it by itself: after six seconds for all of it, for four seconds, as any
+    # difference does. That is the reading that leaves less room. The other way round nothing is left to count:
+    # a request below the recorded one takes back what the build was made faster by before, dropped or not, and
+    # makes it slower only by what is over (TestABuildIsNotSlowerByTakingBackWhatItGained).
     sc, base, _ = self.long_stop(brake_from=13.0)
     for first in (0.29, -0.29):
       for apart, left in ((3.99, 0.0), (4.0, 0.0019), (4.2, 0.0019 * 21), (4.5, 0.095), (6.0, 0.095)):
         with self.subTest(first=first, apart=apart):
           scene, extra_speed, _, _ = self.projected(sc, self.pair(base, 1.0, first, apart))
           after = (scene.grid >= 1.5 + apart + 0.01) & (scene.grid < 5.0 + apart - 0.01)
-          np.testing.assert_allclose(extra_speed[after], -math.copysign(left, first), rtol=0, atol=1e-12)
+          np.testing.assert_allclose(extra_speed[after], left if first < 0.0 else 0.0, rtol=0, atol=1e-12)
           self.assertLess(float(np.abs(extra_speed[scene.grid >= 5.5 + apart]).max()), 1e-12)
+
+
+class TestABuildIsNotSlowerByTakingBackWhatItGained(unittest.TestCase):
+  """A build that was faster than the recorded truck and then asks for less gives back speed it gained. It is as
+  fast as the recorded truck when it has given back all of it, and not before; it is never slower than the recorded
+  truck for it, and never behind it. That holds whatever the two requests look like (short and strong, long and
+  weak), and whenever the second begins: within the four seconds the first is carried for (HORIZON_S), across
+  their end, or long after. Judged against the truck every difference is kept for, with no horizon: where that
+  one is never slower, the build is not slower and not behind."""
+  STOPS = TestWhereABuildCreptToItStands()
+  ONE = TestWhatABuildIsFasterByIsOneNumber
+  long_stop, projected = STOPS.long_stop, staticmethod(STOPS.projected)
+  asked, differences = staticmethod(ONE.asked), staticmethod(ONE.differences)
+
+  @staticmethod
+  def kept_for_good(scene, more):
+    """How much faster a build is that keeps every difference for good, and only never drives backwards."""
+    out, speed = np.zeros(len(more)), 0.0
+    for k in range(len(more)):
+      speed = max(speed + float(more[k]), -float(scene.slowest[k]))
+      out[k] = speed
+    return out
+
+  def test_faster_for_half_a_second_and_then_less_for_a_whole_one(self):
+    """Under way at 10 m/s on the 100 Hz raster. 0.20 m/s2 above the recorded request (after the 0.1 a replay may
+    differ by) for 0.50 s from 1 s: 0.10 m/s faster. Then 0.10 m/s2 below it for 1 s: 0.10 m/s given back. Begun
+    at 4.99 s, one step before the first is four seconds old, half of the second undid parts of the first that
+    were dropped a step later anyway, and the other half stood alone: the build was taken to be 0.05 m/s slower
+    than the recorded truck for four seconds and 19 cm behind it, having never been slower. Begun at 5.5 s or
+    later all of it stood alone: 0.10 m/s slower, 37 cm behind."""
+    for shift in (0.0, 0.003, 0.0075):
+      for begins in (2.0, 4.5, 4.98, 4.99, 5.0, 5.01, 5.25, 5.49, 5.5, 6.0, 9.0, 20.0):
+        with self.subTest(shift=shift, begins=begins):
+          sc, base, _ = self.long_stop(brake_from=30.0, hold=1.0)
+          cand = self.asked(base, (1.0 + shift, 1.5 + shift, 0.30), (begins + shift, begins + 1.0 + shift, -0.20))
+          scene, extra_speed, extra_travel, position = self.projected(sc, cand)
+          reference = self.kept_for_good(scene, self.differences(scene, cand))
+          self.assertGreaterEqual(float(reference.min()), -1e-12)  # (the fixture: that truck is never slower)
+          self.assertGreaterEqual(float(extra_speed.min()), -1e-12)
+          self.assertGreaterEqual(float(extra_travel.min()), -1e-9)
+          self.assertLessEqual(float((extra_speed - reference).max()), 1e-12)  # (nor faster than it for this)
+          self.assertAlmostEqual(float(extra_speed.max()), 0.10, places=9)
+          self.assertLess(float(np.abs(extra_speed[scene.grid >= begins + 1.0 + shift]).max()), 1e-12)
+          self.assertGreaterEqual(float(np.diff(position).min()), 0.0)
+
+  def test_whatever_the_two_look_like(self):
+    """Long and weak first and short and strong second, both of one length, the second the larger: the build is
+    slower only by what the second asks for beyond the first, for four seconds."""
+    shapes = ((0.30, 1.0, -0.40, 0.5, 0.0), (0.30, 0.5, -0.30, 0.5, 0.0), (0.30, 0.5, -0.50, 0.5, 0.10), (1.10, 0.25, -0.15, 5.0, 0.0))
+    for first, each, second, other, over in shapes:
+      for begins in (1.5, 3.0, 4.99, 5.0, 5.2, 5.5, 7.0, 15.0):
+        if begins < 1.0 + each:
+          continue
+        with self.subTest(first=first, each=each, second=second, other=other, begins=begins):
+          sc, base, _ = self.long_stop(brake_from=30.0, hold=1.0)
+          cand = self.asked(base, (1.0, 1.0 + each, first), (begins, begins + other, second))
+          scene, extra_speed, extra_travel, _ = self.projected(sc, cand)
+          reference = self.kept_for_good(scene, self.differences(scene, cand))
+          self.assertGreaterEqual(float((extra_speed - np.minimum(reference, 0.0)).min()), -1e-12)
+          self.assertAlmostEqual(float(-extra_speed.min()), over, places=9)
+          if over == 0.0:
+            self.assertGreaterEqual(float(extra_travel.min()), -1e-9)
+
+  def test_any_mix_of_more_and_less(self):
+    """Any requests, on the way to a stop and while the truck stands. At every step the build is no slower than
+    the recorded truck unless the one every difference is kept for is, and then no slower than that one; and up
+    to the first moment that one is slower, the build is not behind."""
+    for seed in range(24):
+      with self.subTest(seed=seed):
+        rng = np.random.default_rng(seed)
+        sc, base, rest = self.long_stop(brake_from=float(rng.choice([5.0, 5.003, 12.0])), hold=float(rng.choice([6.0, 14.0])))
+        spans = []
+        for _ in range(int(rng.integers(1, 9))):
+          start = float(rng.uniform(0.2, rest + 5.0))
+          spans.append((start, start + float(rng.choice([0.05, 0.25, 0.5, 1.0, 2.0, 5.0])), float(rng.choice([-1.0, -0.5, -0.3, -0.2, 0.2, 0.3, 0.5, 1.0]))))
+        cand = self.asked(base, *spans)
+        scene, extra_speed, extra_travel, position = self.projected(sc, cand)
+        reference = self.kept_for_good(scene, self.differences(scene, cand))
+        self.assertGreaterEqual(float((extra_speed - np.minimum(reference, 0.0)).min()), -1e-9)
+        never_slower = np.minimum.accumulate(reference) >= -1e-12
+        if never_slower.any():
+          self.assertGreaterEqual(float(extra_speed[never_slower].min()), -1e-9)
+          self.assertGreaterEqual(float(extra_travel[never_slower].min()), -1e-9)
+        self.assertGreaterEqual(float(np.diff(position).min()), -1e-12)
+
+  def short_stop(self, gap=3.02, hold=2.0):
+    """A stop from 10 m/s at 2.5 m/s2 from 5.5 s, at rest at 9.5 s `gap` m behind a standing vehicle; the window
+    ends `hold` s later. 17 mm to spare at 3.02 m."""
+    t, arrays = drive(9.5 + hold, 10.0)
+    v = np.clip(10.0 - 2.5 * (t - 5.5), 0.0, 10.0)
+    accel = np.where((t >= 5.5) & (v > 0.0), -2.5, 0.0)
+    arrays["log/carState/vEgo"], arrays["log/carState/aEgo"] = v, accel
+    left = np.concatenate((np.cumsum(v[::-1])[::-1][1:], [0.0])) / HZ
+    for prefix in ("log", "out"):
+      arrays[f"{prefix}/carControl/accel"] = accel.copy()
+      arrays[f"{prefix}/wire/accel/cmd"] = accel.copy()
+      arrays[f"{prefix}/radarState/lead0.status"] = np.ones(len(t))
+      arrays[f"{prefix}/radarState/lead0.dRel"] = left + gap
+      arrays[f"{prefix}/radarState/lead0.vRel"] = -v
+    return scenario("stopped_lead", t, recorded_commit=self.STOPS.A), arrays, 9.5
+
+  def test_giving_back_speed_does_not_pay_for_a_roll_behind_a_vehicle(self):
+    """17 mm to spare. A build that rolls on for half a second a quarter of a second after the stop is 75 mm
+    further on when the window ends: lead_clearance_min_m, FAIL. The same build that was 0.10 m/s faster early on
+    and gave it back just before braking rolls as far and fails as it does. (Taken to be 0.05 m/s slower for the
+    four seconds the stop falls in, it stood 19 cm short of where it stood, the roll fitted in, and it passed.)
+    A build that did brake harder, with nothing to give back, is behind by that, as before."""
+    sc, base, rest = self.short_stop()
+    roll = (rest + 0.25, rest + 0.75, 0.20)
+    # (not strict: its rule for the baseline fails this stop as recorded)
+    judged = {mode: verdict for mode, verdict in in_every_mode(sc, base, base).items() if not mode[1]}
+    self.assertEqual(set(judged.values()), {"PASS"})
+
+    def found(*spans):
+      cand = self.asked(base, *spans)
+      result = evaluate(sc, base, cand)
+      self.assertEqual(result["invalid"], [])
+      modes = {verdict for mode, verdict in in_every_mode(sc, base, cand).items() if not mode[1]}
+      return metric(result, "lead_clearance_min_m")["candidate"], "lead_clearance_min_m" in result["out_of_bounds"], modes
+
+    alone = found(roll)
+    self.assertAlmostEqual(alone[0], 0.017 - 0.0747, places=3)
+    self.assertEqual(alone[1:], (True, {"FAIL"}))
+    for begins in (4.99, 4.5, 5.25, 6.5):
+      with self.subTest(begins=begins):
+        self.assertAlmostEqual(found((1.0, 1.5, 0.30), (begins, begins + 1.0, -0.20))[0], 0.017, places=6)  # (and by itself it is where the recorded truck is)
+        both = found((1.0, 1.5, 0.30), (begins, begins + 1.0, -0.20), roll)
+        self.assertAlmostEqual(both[0], alone[0], places=6)
+        self.assertEqual(both[1:], (True, {"FAIL"}))
+    # (a build that only brakes harder is slower and further back for it, and its roll fits in: nothing is given back)
+    harder = found((6.5, 7.5, -0.20), roll)
+    self.assertGreater(harder[0], 0.1)
+    self.assertEqual(harder[1:], (False, {"PASS"}))
+
+  def test_the_other_way_round_nothing_is_kept(self):
+    """A build that braked harder and asks for more once that is dropped is faster by all it asks for: what it was
+    slower by is not kept to be set against it. It is the reading that leaves less room. (So is the limit that
+    stays with it: the same two a step inside the four seconds, the second running past them, leave the build
+    faster by what of the second came after the first was dropped, though it never was.)"""
+    sc, base, _ = self.long_stop(brake_from=30.0, hold=1.0)
+    for begins, left in ((5.5, 0.10), (9.0, 0.10), (4.99, 0.05)):
+      with self.subTest(begins=begins):
+        cand = self.asked(base, (1.0, 1.5, -0.30), (begins, begins + 1.0, 0.20))
+        scene, extra_speed, _, _ = self.projected(sc, cand)
+        self.assertAlmostEqual(float(extra_speed[scene.grid >= begins + 1.0].max()), left, places=9)
+        self.assertGreaterEqual(float((extra_speed - self.kept_for_good(scene, self.differences(scene, cand))).min()), -1e-12)
 
 
 class TestAnOutputIsSeriesOfNumbers(RoadRuns):
