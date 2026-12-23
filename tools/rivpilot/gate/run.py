@@ -25,7 +25,6 @@ import signal
 import subprocess
 import sys
 import threading
-import zipfile
 from collections.abc import Mapping
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from pathlib import Path
@@ -350,14 +349,48 @@ def read_signals(path: Path, expected: str | None) -> bytes | None:
   return data if hashlib.sha256(data).hexdigest() == expected else None
 
 
+def series_of_numbers(arrays: Mapping) -> bool:
+  """Whether arrays are what a worker writes: series of numbers, each column as long as the times of its series.
+
+  - There is at least one array, and one that holds a value: an archive with nothing in it is no output.
+  - Every array is a row of real numbers or of flags. Not one number by itself, not a table, not complex.
+  - A column of a series (`.../name/t` holds its times) has one value for each of those times.
+  - An array that belongs to no series is a word about the output (which signals the car's profile has), and
+    holds at least one value.
+
+  What the numbers are is not asked here. A series with no message in it, a column that is missing, a value
+  that is no number: those are findings about the replay, and the comparison makes them (INVALID). This is
+  only what has to hold for the comparison to read the arrays at all."""
+  if not arrays:
+    return False
+  for name, array in arrays.items():
+    if not isinstance(array, np.ndarray) or array.ndim != 1:
+      return False
+    if not (array.dtype == np.bool_ or np.issubdtype(array.dtype, np.integer) or np.issubdtype(array.dtype, np.floating)):
+      return False
+    times = arrays.get(name.rpartition("/")[0] + "/t")
+    if times is None:
+      if len(array) == 0:
+        return False
+    elif not isinstance(times, np.ndarray) or times.ndim != 1 or len(array) != len(times):
+      return False
+  return any(len(array) for array in arrays.values())
+
+
 def arrays_of(data: bytes | None) -> dict | None:
-  """The arrays of signals, or None where the bytes are not an archive of arrays of numbers that opens, every
+  """The arrays of signals, or None where the bytes are not an archive of series of numbers that opens, every
   array of it to its end. That the bytes have the digest their result names says they are the bytes the worker
   wrote, not that they can be read.
 
   This is the one place signals are opened, and whatever goes wrong here is the same finding: no signals. One
   array by itself is no archive, though it loads; an archive may hold what is not an array, or one of text or of
-  dates; a member may be cut short, or packed in a way nothing here unpacks. None of it is an error of the run."""
+  dates; a member may be cut short, or packed in a way nothing here unpacks; and what opens may still not be
+  series of numbers (series_of_numbers): nothing at all, a number where a row of them belongs, a table, a column
+  shorter than its times. None of it is an error of the run.
+
+  It is asked wherever an output is taken: when a worker is done, before its result is kept; when a kept result
+  is found by a later run; when the two outputs are compared; and of what a worker kept of the recording by
+  itself. So an output is refused the same way at each, and one that is refused is never worked on."""
   if not data:
     return None
   try:
@@ -370,9 +403,7 @@ def arrays_of(data: bytes | None) -> dict | None:
       loaded.close()
   except Exception:  # (bytes nobody vouches for: any way they fail to open is that they do not open)
     return None
-  if not all(isinstance(a, np.ndarray) and (np.issubdtype(a.dtype, np.number) or a.dtype == np.bool_) for a in arrays.values()):
-    return None
-  return arrays
+  return arrays if series_of_numbers(arrays) else None
 
 
 def opens(data: bytes | None) -> bool:
@@ -916,7 +947,7 @@ def recorded_misses(scenario: dict, manifest: dict, metas: Mapping[str, dict | N
       try:
         sig = Signals(arrays)
         compare.recorded_out_of_bounds(scenario, manifest, {role: sig}, commits)  # (an output that cannot be worked on is none)
-      except (ValueError, TypeError, KeyError, IndexError):
+      except Exception:  # (whatever it is that cannot be done with it: the next read of this build is asked, see above)
         continue
       reads[role] = sig
       break
@@ -1045,10 +1076,15 @@ def main(argv=None) -> int:
       result = compare.evaluate(scenario, manifest, sides["baseline"], sides["candidate"], declared, commits, args.strict, untrusted, args.release,
                                 {role: unsettled(by_task[(role, scenario["id"])]) for role in builds},
                                 {role: recording_covers(by_task[(role, scenario["id"])], scenario) for role in builds})
-    except (OSError, ValueError, EOFError, zipfile.BadZipFile) as e:
-      # one output that cannot be opened does not take what the other shows of the road with it
+    except Exception as e:
+      # One output that cannot be opened does not take what the other shows of the road with it. Nor does one that
+      # opens and cannot be worked on, whatever the comparison meets in it: the scenario is not judged, the run
+      # goes on to its report, and what each worker read of the road is in it. (An error the comparison is not
+      # known to make of an output is named by its kind, so that it is not taken for an ordinary one.)
       found = recorded_misses(scenario, manifest, {role: by_task[(role, scenario["id"])] for role in builds}, commits)
-      results.append({"id": scenario["id"], "kind": scenario["kind"], "verdict": "NOT RUN", "error": f"the replay output could not be read: {e}",
+      known = isinstance(e, OSError | ValueError | EOFError)
+      results.append({"id": scenario["id"], "kind": scenario["kind"], "verdict": "NOT RUN",
+                      "error": "the replay output could not be read: " + (str(e) if known else f"the comparison failed on it ({type(e).__name__}: {e})"),
                       "recorded_out_of_bounds": found})
       continue
     result["replay_notes"] = {role: by_task[(role, scenario["id"])].get("notes", []) for role in builds}

@@ -1026,6 +1026,15 @@ output that does not open as an archive of arrays is refused as soon as the work
 could not be read`), so it is never kept; and a kept one that does not open is not taken again with `--reuse`,
 where no worker would read the road for it: its build is replayed. That goes for whatever the bytes are: one
 array by itself, an archive that holds text or anything else that is not an array of numbers, one cut short.
+It goes as well for an archive that opens and is not what a worker writes, which is series of numbers: one
+with no arrays in it or none that holds a value, a number by itself or a table where a row of numbers belongs,
+a column that is not as long as the times of its series, a word about the output (which signals the car's
+profile has) with no value. What the numbers are is not asked there: a series with no message, a missing
+column, a value that is no number are findings of the comparison (`INVALID`). The one check is made wherever an
+output is taken: when the worker is done, before its result is kept; of a kept result a later run finds; when
+the two outputs are compared; and of what a worker kept of the recording by itself. And should the comparison
+fail on an output all the same, in a way nobody has thought of, the scenario is NOT RUN with that failure
+named, the run goes on to its report, and what each worker read of the road is reported.
 None of them is an error of the run. Nor is a result that cannot be written where results are kept, on a full
 disk for one: the replay is not taken (`the replay's result could not be written where results are kept`),
 neither half of the pair stays, the scenario is NOT RUN, and what the worker read of the road is reported. A
@@ -1257,7 +1266,8 @@ on a step and between two; an outage with a sample that gives no speed in the mi
 sees, sent after the rest and before the step that first knows of it; an output that cannot be opened and a
 tree that changes while its replay runs, for either build or both, with either build as the one that made the
 recording and with the two reading it alike or differently; an output that does not open, left kept by an
-earlier run and asked for again with `--reuse`; and a worker that says it read part of its recording, or says
+earlier run and asked for again with `--reuse`; outputs that open and are not series of numbers, of each kind,
+for either build or both, fresh and found kept; a comparison that fails on an output; and a worker that says it read part of its recording, or says
 nothing of it.
 
 The replay harness has tests of its own, on stand-ins that step the way the engine and the build do: each

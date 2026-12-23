@@ -235,6 +235,21 @@ if mode in ("one-array", "text-array", "date-array", "torn", "nothing"):  # and 
     packed.write((out / "signals.npz").read_bytes()[:-400])
   (out / "signals.npz").write_bytes(packed.getvalue())
   meta["signals_sha256"] = hashlib.sha256(packed.getvalue()).hexdigest()
+if mode == "odd":  # an archive that opens and is not what a worker writes, under the digest the result names
+  import io
+  held = {"no arrays": lambda: {}, "every array empty": lambda: {k: np.zeros(0) for k in arrays},
+          "a flag that is one number": lambda: {**arrays, "meta/wire_profile": np.array(1.0)},
+          "a flag with no value": lambda: {**arrays, "meta/wire_profile": np.zeros(0)},
+          "a column that is one number": lambda: {**arrays, "log/carState/vEgo": np.array(20.0)},
+          "a column with two columns": lambda: {**arrays, "log/carState/vEgo": np.zeros((len(t), 2))},
+          "a column shorter than its times": lambda: {**arrays, "log/carState/vEgo": np.zeros(3)},
+          "a column longer than its times": lambda: {**arrays, "out/wire/accel/cmd": np.zeros(len(t) + 1)},
+          "times that are a table": lambda: {**arrays, "log/carState/t": np.stack([t, t])},
+          "a complex request": lambda: {**arrays, "out/wire/accel/cmd": np.zeros(len(t), dtype=complex)}}[os.environ["GATE_FAKE_ODD"]]()
+  packed = io.BytesIO()
+  np.savez_compressed(packed, **held)
+  (out / "signals.npz").write_bytes(packed.getvalue())
+  meta["signals_sha256"] = hashlib.sha256(packed.getvalue()).hexdigest()
 if mode == "old-result":
   meta["nonce"] = "0" * 32
 if mode == "no-nonce":
@@ -13217,10 +13232,13 @@ class TestARunKeepsWhatEitherBuildReadOfTheRoad(RoadRuns):
       with self.subTest(bytes=name):
         self.assertIsNone(run.arrays_of(data))
         self.assertFalse(run.opens(data))
-    # (an archive with nothing in it opens: it has no signals, which is found where they are looked for)
+    # (An archive with nothing in it is no output either. This used to say that it opens, with no signals to be
+    # found where they are looked for: so it was kept, taken again by a later run, and compared, and what its
+    # build had read of the road by itself was not asked. See TestAnOutputIsSeriesOfNumbers.)
     empty = io.BytesIO()
     np.savez(empty)
-    self.assertEqual(run.arrays_of(empty.getvalue()), {})
+    self.assertIsNone(run.arrays_of(empty.getvalue()))
+    self.assertFalse(run.opens(empty.getvalue()))
 
   def test_a_result_that_cannot_be_written_where_results_are_kept(self):
     """The disk is full when the result of one replay is to be kept. That is no error of the run: the replay is
@@ -14113,3 +14131,128 @@ class TestWhatABuildIsFasterByIsOneNumber(unittest.TestCase):
           after = (scene.grid >= 1.5 + apart + 0.01) & (scene.grid < 5.0 + apart - 0.01)
           np.testing.assert_allclose(extra_speed[after], -math.copysign(left, first), rtol=0, atol=1e-12)
           self.assertLess(float(np.abs(extra_speed[scene.grid >= 5.5 + apart]).max()), 1e-12)
+
+
+class TestAnOutputIsSeriesOfNumbers(RoadRuns):
+  """An output that opens as an archive of arrays of numbers may still be nothing the comparison can read: no
+  arrays at all, one number where a row of them belongs, a table, a column shorter than its times. That is asked
+  in one place, wherever an output is taken, and an output that is refused is no result: the scenario is NOT RUN,
+  the run ends with its report and 2, nothing of it is kept, and what each build read of the road is reported
+  from what its worker kept of the recording by itself."""
+  ODD = ("no arrays", "every array empty", "a flag that is one number", "a flag with no value", "a column that is one number",
+         "a column with two columns", "a column shorter than its times", "a column longer than its times", "times that are a table",
+         "a complex request")
+  BOTH_READS = TestARunKeepsWhatEitherBuildReadOfTheRoad.BOTH_READS
+
+  def odd(self, kind, which, *extra, blinker="same", **more):
+    with mock.patch.dict(os.environ, {"GATE_FAKE_ODD": kind}):
+      return self.run_with(f"odd:{which}", blinker, "baseline", *extra, **more)
+
+  @staticmethod
+  def packed(**arrays):
+    buffer = io.BytesIO()
+    np.savez_compressed(buffer, **arrays)
+    return buffer.getvalue()
+
+  def test_what_is_an_output(self):
+    t = np.arange(0.0, 1.0, 0.01)
+    whole = {"meta/wire_profile": np.array([1.0]), "log/carState/t": t, "log/carState/vEgo": np.full(len(t), 20.0),
+             "out/wire/accel/t": t, "out/wire/accel/cmd": np.zeros(len(t)), "out/wire/accel/ok": np.ones(len(t), dtype=bool)}
+    self.assertEqual(sorted(run.arrays_of(self.packed(**whole)) or {}), sorted(whole))
+    for name, arrays in (("a series with no message beside one with", {**whole, "log/radarState/t": np.zeros(0), "log/radarState/msgValid": np.zeros(0)}),
+                         ("whole numbers and flags", {**whole, "log/carState/vEgo": np.full(len(t), 20), "meta/wire/accel": np.array([True])}),
+                         ("a column whose series has no times", {**whole, "log/modelV2/laneLeftY": np.zeros(7)}),
+                         ("an array of no series", {**whole, "extra": np.zeros(1)})):
+      with self.subTest(sound=name):
+        self.assertEqual(sorted(run.arrays_of(self.packed(**arrays)) or {}), sorted(arrays))
+    for name, arrays in (("no arrays", {}), ("every array empty", {k: np.zeros(0) for k in whole if k.endswith(("/t", "/vEgo", "/cmd", "/ok"))}),
+                         ("a flag that is one number", {**whole, "meta/wire_profile": np.array(1.0)}),
+                         ("a flag with no value", {**whole, "meta/wire_profile": np.zeros(0)}),
+                         ("a column that is one number", {**whole, "log/carState/vEgo": np.array(20.0)}),
+                         ("a column with two columns", {**whole, "log/carState/vEgo": np.zeros((len(t), 2))}),
+                         ("a column shorter than its times", {**whole, "log/carState/vEgo": np.zeros(3)}),
+                         ("a column longer than its times", {**whole, "out/wire/accel/cmd": np.zeros(len(t) + 1)}),
+                         ("times that are a table", {**whole, "log/carState/t": np.stack([t, t])}),
+                         ("times that are one number", {**whole, "log/carState/t": np.array(0.0)}),
+                         ("a complex request", {**whole, "out/wire/accel/cmd": np.zeros(len(t), dtype=complex)})):
+      with self.subTest(refused=name):
+        data = self.packed(**arrays)
+        self.assertIsNone(run.arrays_of(data))
+        self.assertFalse(run.opens(data))
+
+  def test_the_scenario_is_not_run_and_what_each_build_read_of_the_road_is_reported(self):
+    for kind in self.ODD:
+      for which, roles in (("same", ("baseline",)), ("same2", ("candidate",)), ("*", ("baseline", "candidate"))):
+        for extra in ((), ("--strict",), ("--release",), ("--reuse",)):
+          with self.subTest(kind=kind, odd=which, extra=extra):
+            code, data, text = self.odd(kind, which, *extra)
+            result = data["results"][0]
+            self.assertEqual((code, data["verdict"], result["verdict"], result["recorded_out_of_bounds"]), (2, "NOT RUN", "NOT RUN", self.BOTH_READS))
+            for role in roles:
+              self.assertIn(f"{role}: {run.UNREADABLE}", result["error"])
+            self.assertIn("out of bounds in the recording: lane_eligible_s 5 (made by the baseline; the two builds read the recording differently", text)
+            # nothing of an output that is refused is kept for a later run
+            kept = sorted(p.parent.parent.name + "/" + p.name for p in (self.root / "out" / "work").rglob("*.npz"))
+            self.assertEqual(kept, [f"{role}/signals.npz" for role in ("baseline", "candidate") if role not in roles])
+
+  def test_where_the_two_builds_read_the_recording_alike(self):
+    for kind in self.ODD:
+      for which in ("same", "same2", "*"):
+        with self.subTest(kind=kind, odd=which):
+          code, data, _ = self.odd(kind, which, blinker="")
+          self.assertEqual((code, data["results"][0]["verdict"]), (2, "NOT RUN"))
+          self.assertEqual(data["results"][0]["recorded_out_of_bounds"], [{"metric": "lane_eligible_s", "by": "baseline", "value": 5.0, "limit": {"max": 1.0}}])
+
+  def test_one_that_an_earlier_run_kept_is_replayed_and_not_taken_again(self):
+    """A kept result whose signals are not series of numbers, under the digest it names: left by a run from before
+    this was asked. With --reuse no worker would read the road for it. It is not taken: its build is replayed."""
+    t = np.arange(0.0, 1.0, 0.01)
+    for kind, arrays in (("no arrays", {}), ("times that are a table", {"log/carState/t": np.stack([t, t]), "log/carState/vEgo": np.zeros(len(t))}),
+                         ("a flag that is one number", {"meta/wire_profile": np.array(1.0), "log/carState/t": t})):
+      for planted in ("baseline", "candidate", "both"):
+        with self.subTest(kind=kind, planted=planted):
+          code, data, _ = self.run_with(":", "same", "baseline")
+          self.assertEqual((code, data["results"][0]["verdict"]), (2, "INVALID"))
+          roles = ("baseline", "candidate") if planted == "both" else (planted,)
+          for role in roles:
+            [kept] = (self.root / "out" / "work" / role).rglob("signals.npz")
+            meta = json.loads((kept.parent / "meta.json").read_text())
+            self.assertIsNotNone(run.reusable(kept.parent, meta["key"]))
+            kept.write_bytes(self.packed(**arrays))
+            (kept.parent / "meta.json").write_text(json.dumps({**meta, "signals_sha256": hashlib.sha256(kept.read_bytes()).hexdigest()}))
+            self.assertIsNone(run.reusable(kept.parent, meta["key"]))
+          before = len(self.started())
+          code, data, _ = self.run_with(":", "same", "baseline", "--reuse", after_an_earlier_run=True)
+          # (replayed with a sound worker, the run is judged as the first was: the two builds read the recording differently)
+          self.assertEqual((code, data["results"][0]["verdict"], data["results"][0]["recorded_out_of_bounds"]), (2, "INVALID", self.BOTH_READS))
+          self.assertEqual(data["run"]["reused"], 2 - len(roles))
+          self.assertGreater(len(self.started()), before)
+
+  def test_whatever_the_comparison_meets_in_an_output_the_run_ends_with_its_report(self):
+    """An output that is series of numbers and still cannot be worked on, in a way nobody has thought of: the
+    comparison fails on it. That is no end of the run without a report. The scenario is NOT RUN, and what each
+    worker read of the road is reported."""
+    for error in (TypeError("len() of unsized object"), IndexError("boolean index did not match"), KeyError("log/carState/t"),
+                  ZeroDivisionError("division by zero"), RuntimeWarning("invalid value encountered in subtract"),
+                  ValueError("operands could not be broadcast together")):
+      for extra in ((), ("--strict",), ("--release",)):
+        with self.subTest(error=type(error).__name__, extra=extra), mock.patch.object(compare, "evaluate", side_effect=error):
+          code, data, text = self.run_with(":", "same", "baseline", *extra)
+          result = data["results"][0]
+          self.assertEqual((code, data["verdict"], result["verdict"], result["recorded_out_of_bounds"]), (2, "NOT RUN", "NOT RUN", self.BOTH_READS))
+          self.assertIn("the replay output could not be read", result["error"])
+          if not isinstance(error, ValueError):
+            self.assertIn(f"the comparison failed on it ({type(error).__name__}", result["error"])
+          self.assertIn("out of bounds in the recording: lane_eligible_s 5", text)
+    # and what cannot be worked on for the recording's own limits either is passed over for the build's other read
+    real = compare.recorded_out_of_bounds
+
+    def at_first(scenario, manifest, reads, commits=None, calls=[]):  # noqa: B006
+      calls.append(sorted(reads))
+      if len(calls) == 1:
+        raise ZeroDivisionError("division by zero")
+      return real(scenario, manifest, reads, commits)
+
+    with mock.patch.object(compare, "evaluate", side_effect=TypeError("x")), mock.patch.object(compare, "recorded_out_of_bounds", at_first):
+      code, data, _ = self.run_with(":", "same", "baseline")
+    self.assertEqual((code, data["results"][0]["verdict"], data["results"][0]["recorded_out_of_bounds"]), (2, "NOT RUN", self.BOTH_READS))
