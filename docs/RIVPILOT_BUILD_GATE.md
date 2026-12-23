@@ -612,6 +612,28 @@ braking needed are each taken over all of them.
 - Where the system stopped the truck itself, the room is reckoned back from the rest and the radar's gap
   there, as before. The radar's valid messages on the way count beside it: one that showed the vehicle nearer
   than that reckoning has it is not taken back by where the vehicle stood at the end.
+- The gap reckoned back from a rest is reckoned from the rest outwards. At a step it is the gap at the rest
+  (the one `stop_gap_m` names, or the radar's there) and what the recorded truck travels between the step and
+  the rest: more before the rest, less after it by what the truck has crept on. Those stretches are summed by
+  themselves and each sum is rounded once. The gap is followed to the moment the hold ends, when the recorded
+  truck moves off or the window ends, and that moment's gap is reckoned the same way: the gap at the rest
+  less what the truck crept from the rest to that moment. Two things follow.
+  - A truck that comes to rest and moves off again between two steps has a gap at the moment it moves off.
+    At 0.31 m/s, saying 0.29 m/s at 13.175 s and 0.31 m/s again at 13.178 s, it travels 0.87 mm at rest, and
+    3.001 m at the rest are 3.00013 m when it moves off: three metres kept. The step of 13.18 s is the first
+    that knows of the rest, and by then the truck has moved on another 0.62 mm, to 2.99951 m. That is where
+    it went once it was moving again and no gap of the stop. By it both builds missed three metres, the miss
+    was a known one, and a build with 2.77513 m once what it let go of is put back passed a release it is
+    now withheld from.
+  - What a creep leaves is what it leaves. A truck that creeps at 0.0625 m/s for a second has crept 0.0625 m,
+    and 3.0625 m at the rest are then 3.0 m: kept. At 0.125 m/s with 2^-44 m less than 3.125 m at the rest,
+    2^-44 m less than three metres are left: missed. Reckoned as the travel to the rest since the window began
+    less the travel to the step, two sums of some ninety metres, the first came back as 3.000000000000057 m
+    or as 2.9999999999986 m with where the steps lay, and the second as three metres kept. No tolerance is
+    put on the three metres for this; the sums are rounded once and compared as they are.
+
+  The time to the vehicle and the braking needed are judged by the room at the steps as before, and are the
+  same to the last digit. So is the room at a takeover the manifest names a distance for.
 
 **The truck was as fast as the car said when the radar saw the vehicle.** The braking a vehicle ahead calls for
 is not judged below 3 m/s. How fast the truck was at an observation is what the car said last at the moment the
@@ -1626,7 +1648,24 @@ replay is `INVALID` in all eight modes; four valid messages alone are 20 steps a
 takeover at the window's first moment is tested with the request in force across it, up to it, from it, and
 not at all: nothing is judged and the scenario is `INVALID` in all eight modes for the recording build and
 for another; with the press beginning 5 ms or 10 ms into the window the stop is the system's where a request
-was in force before the press, and a stop taken over later fails on the clearance as it did.
+was in force before the press, and a stop taken over later fails on the clearance as it did. The gap a
+stop the system finished ends with is tested with a rest and a moving off 3 ms apart inside one step, and
+with both anywhere in and around their steps, a window that ends at the moving off and one whose steps lie
+half a step off: 3.00013 m each time, kept by the recording's build in all eight modes, and `INVALID` for
+release for a build with 2.77513 m once what it let go of is put back; with a millimetre less at the rest
+the miss is a known one as before. A second of creeping at 0.0625, 0.125 and 0.25 m/s leaves exactly the
+gap at the rest less that, at three metres, 2^-44 m under and the last digit over, wherever the creep and
+the steps lie and wherever the window ends; a window that ends 5 ms before the creep does has the gap of
+0.995 s of it, and what the truck travels once it has moved off is not taken off; a creep at a speed that
+changes with every sample, some of them between two steps, has the gap of a sum worked out in fractions,
+where the window ends in the middle of it and where the truck moves off; a build with exactly
+three metres once what it let go of is put back is cleared for release and with the last digit less it is
+not; a build further along is nearer by what the gate projects for it around the hold's last step, and
+fails in every mode inside the three metres; the time to the vehicle and the braking needed are, to the
+last digit, what the code before gave in all 32 cases; and a stop the truck stands still after has the gap
+it had. The fixtures that put a takeover between two steps check the takeover the gate finds against the
+moment asked for, to the nanosecond, 0.1 ms after a step and before one included: one of them looked for
+its sample with a relative tolerance and tested a takeover at 12.56 s under the name of one at 12.5501 s.
 
 One test replays a real, public recording of a stock truck with both builds set to this tree. It needs a
 built tree and the network, so it runs only when asked for:

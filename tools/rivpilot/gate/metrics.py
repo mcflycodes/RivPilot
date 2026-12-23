@@ -245,6 +245,43 @@ def native_runs(t: np.ndarray, mask: np.ndarray) -> list[tuple[int, int | None]]
   return [(int(sent[a]), int(sent[b]) if b < len(sent) else None) for a, b in runs(np.asarray(mask, dtype=bool))]
 
 
+def summed(values) -> float:
+  """The sum of some numbers, rounded once: not one number after another, each sum rounded as it goes. (Where the
+  numbers have run out of the range of numbers, what adding them one after another comes to.)"""
+  values = [float(x) for x in values]
+  try:
+    return math.fsum(values)
+  except (OverflowError, ValueError):
+    with np.errstate(all="ignore"):
+      return float(np.sum(np.asarray(values, dtype=float)))
+
+
+def running(values) -> np.ndarray:
+  """The sums of the first one, two, three ... of some numbers, each rounded once (see summed): what is kept from
+  one to the next is the sum so far without any rounding, in as many parts as it takes."""
+  values = [float(x) for x in values]
+  out = np.zeros(len(values))
+  parts: list[float] = []
+  try:
+    for n, x in enumerate(values):
+      kept = 0
+      for y in parts:
+        if abs(x) < abs(y):
+          x, y = y, x
+        high = x + y
+        low = y - (high - x)
+        if low:
+          parts[kept] = low
+          kept += 1
+        x = high
+      parts[kept:] = [x]
+      out[n] = math.fsum(parts)
+  except (OverflowError, ValueError):
+    with np.errstate(all="ignore"):
+      return np.cumsum(np.asarray(values, dtype=float))
+  return out
+
+
 def step_of(grid: np.ndarray, at: int) -> int:
   """The first step at or after a moment (ns), which is the first that knows of it; the last step for a moment
   after it and inside the window, which is all of the window that is left."""
@@ -800,7 +837,7 @@ class Scene:
     at = int(np.searchsorted(marks, moment, side="right")) - 1
     return float(along[at] + said[at] * (moment - int(marks[at])) / 1e9)
 
-  def travel_to(self, moment: int) -> np.ndarray:
+  def travel_to(self, moment: int, once: bool = False) -> np.ndarray:
     """What the recorded truck travels from each step to a moment of the window (ns), by the car's own vouched
     samples: each stretch at the speed the car said last. Below zero at a step after the moment.
 
@@ -808,18 +845,35 @@ class Scene:
     window began: at a step that is the moment it is exactly nothing, and near the moment it is as exact as
     the few stretches it is made of. The difference of two long sums is neither. A distance the manifest
     names from that moment is then the distance it names there, and not that distance put on ninety metres
-    of travel and taken off again, which comes back a few parts in 10^15 more or less."""
+    of travel and taken off again, which comes back a few parts in 10^15 more or less.
+
+    The stretches are added one after another, each sum rounded as it goes: that is how the room at a takeover
+    the manifest names a distance for is reckoned, and the braking judged by it is left as it was. With `once`
+    each of these sums is rounded once instead (running), as from_to rounds the same stretches: a truck that
+    creeps at 0.0625 m/s for a second has travelled 0.0625 m, and not that with what a hundred roundings left
+    of it. That is how a gap is reckoned from a rest (stop_metrics), and with it this and from_to are the same
+    number to the last digit."""
     marks, _, said = self._along
     moment = min(max(int(moment), int(marks[0])), self._window_end)
     at = int(np.searchsorted(marks, moment, side="right")) - 1
-    stretch = said[:-1] * (np.diff(marks) / 1e9)  # (from each mark to the next)
+    stretch = said[:-1] * (np.diff(marks) / 1e9)  # (from each mark to the next: the speed said last, for as long as it was)
     out = np.zeros(len(marks))
-    # (to the moment from the mark before it, and from every mark before that)
+    if once:
+      # (to the moment from the mark before it, and from every mark before that)
+      out[:at + 1] = running([float(said[at]) * ((moment - int(marks[at])) / 1e9), *stretch[:at][::-1].tolist()])[::-1]
+      if at + 1 < len(marks):
+        # (and back to the moment from the mark after it, and from every mark after that)
+        out[at + 1:] = -running([float(said[at]) * ((int(marks[at + 1]) - moment) / 1e9), *stretch[at + 1:].tolist()])
+      return out[self._steps]
     out[:at + 1] = np.cumsum(np.concatenate(([said[at] * (moment - int(marks[at])) / 1e9], stretch[:at][::-1])))[::-1]
     if at + 1 < len(marks):
-      # (and back to the moment from the mark after it, and from every mark after that)
       out[at + 1:] = -np.cumsum(np.concatenate(([said[at] * (int(marks[at + 1]) - moment) / 1e9], stretch[at + 1:])))
     return out[self._steps]
+
+  def room_from(self, moment: int, to: int) -> float:
+    """What the recorded truck still travels from a moment of the window to another (ns): below zero where the
+    first is the later one. The stretches between the two, summed by themselves (from_to)."""
+    return self.from_to(moment, to) - self.from_to(to, moment)
 
   def from_to(self, since: int, upto: int) -> float:
     """What the recorded truck travels from one moment of the window to a later one (ns), by the car's own vouched
@@ -832,10 +886,11 @@ class Scene:
     if upto <= since:
       return 0.0
     first, last = (int(np.searchsorted(marks, m, side="right")) - 1 for m in (since, upto))
+    # (each stretch is the speed said last, for as long as it was in seconds: the same number wherever it is used)
     if first == last:
-      return float(said[first]) * (upto - since) / 1e9
+      return float(said[first]) * ((upto - since) / 1e9)
     whole = said[first + 1:last] * (np.diff(marks[first + 1:last + 1]) / 1e9)  # (from each mark between them to the next)
-    return math.fsum([float(said[first]) * (int(marks[first + 1]) - since) / 1e9, *whole.tolist(), float(said[last]) * (upto - int(marks[last])) / 1e9])
+    return summed([float(said[first]) * ((int(marks[first + 1]) - since) / 1e9), *whole.tolist(), float(said[last]) * ((upto - int(marks[last])) / 1e9)])
 
   def speed_at(self, moments) -> np.ndarray:
     """How fast the recorded truck was at each of these moments (ns): what the car said last at that moment, by its
@@ -1847,6 +1902,8 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
   # And whether the step that stands for that moment lies after it, and is no gap of what is judged.)
   at_moment = (np.zeros(0, dtype=int), np.zeros(0), np.zeros(0, dtype=bool))
   step_is_no_gap = False
+  # (the gap to the vehicle at each step where the room is reckoned back from a rest: see below)
+  from_rest: np.ndarray | None = None
   behind_vehicle = scene.scenario.get("kind") == "stopped_lead"
   # (what the radar had in force at the moment the driver took over, where it is counted beside the steps: the
   # range, the closing speed, the truck's own speed)
@@ -1932,6 +1989,15 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
       # (the step at or after the moment is not that gap; the window's last step before a later takeover is one of
       # its own, as every step before the takeover is)
       step_is_no_gap = take <= int(ns(grid)[end])
+    if scene.gap is not None and scene.anchor_ns is not None and len(grid):
+      # Where the room is reckoned back from a rest and there is a gap there (the manifest's, or the radar's at the
+      # rest), the gap to the vehicle at a step is that gap and what the recorded truck travels from the step to
+      # the rest: more before the rest, and less after it by what the truck has crept on. That is reckoned from
+      # the rest outwards, each sum of stretches rounded once (Scene.travel_to, once), and not as the room above, the
+      # travel to the rest since the window began less the travel to the step, which is two sums of some ninety
+      # metres: their difference comes back a few parts in 10^14 more or less, enough to keep three metres that
+      # were missed by less, or to miss three that were kept. The braking is judged by the room above, as it was.
+      from_rest = max(scene.gap, 0.0) + scene.travel_to(scene.anchor_ns, once=True)
     if behind_vehicle:
       # Room reckoned back from where the truck came to rest is the room there was if the vehicle stood where
       # it was found at the end. What the radar showed of it on the way is a measurement all the same, and a
@@ -2029,7 +2095,24 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
     last = scene.hold_end
     left = min(max((scene.hold_ns - int(ns(grid)[last])) / 1e9, 0.0), DT)
     travel[last] = extra_travel[last] - extra_speed[last] * (DT - left)
-    if scene.total is not None and not scene.by_radar:
+    if from_rest is not None and scene.anchor_ns is not None and scene.gap is not None:
+      # The hold ends at a moment: the recorded truck moves off, or the window ends. The gap there is the gap at
+      # the rest less what the truck has crept from the rest to that moment (a truck that creeps below the speed
+      # it is at rest under is not standing), by the same reckoning from the rest as at the steps.
+      at_hold = max(scene.gap, 0.0) + scene.room_from(int(scene.hold_ns), scene.anchor_ns)
+      if int(scene.hold_ns) < int(ns(grid)[last]):
+        # The truck came to rest and moved off again between two steps. The step after is the first that knows of
+        # the rest and the last the hold is counted at, and it lies after the hold has ended: where the truck is
+        # by then is where it went once it was moving again, which is no gap of the stop. The gap the hold ends
+        # with is counted at that step in its place (and, the moment lying before the step, with the worst of
+        # what the build had by the steps around it, as the rest itself is).
+        from_rest = from_rest.copy()
+        from_rest[last] = at_hold
+      else:
+        # (what the truck creeps from the last step of the hold to the moment it ends at counts at that step, as
+        # it did: the two gaps are reckoned the same way, and their difference is that creep)
+        travel[last] += float(from_rest[last]) - at_hold
+    elif scene.total is not None and not scene.by_radar:
       # (and what the recorded truck itself still travels from that step to the moment, where the room is
       # reckoned from its travel: a truck that creeps below the speed it is at rest under is not standing)
       # (by the car's own valid samples, as its speed changes between them: see Scene.covered)
@@ -2063,8 +2146,12 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
       return np.max([np.concatenate((np.zeros(back), values))[:len(values)] for back in range(steps_back + 1)], axis=0)
     return np.where(between, worst(2)[at], worst(1)[at])
 
-  gaps = rooms - by_then(travel)
+  # (the gap to the vehicle is taken from the room at each step, or, reckoned back from a rest, from the gap there)
   rooms_then = rooms  # (as recorded, before anything of the build's is taken off)
+  if from_rest is not None:
+    rooms_then = rooms.copy()
+    rooms_then[:len(grid)] = from_rest
+  gaps = rooms_then - by_then(travel)
   rooms = rooms - by_then(extra_travel)
   closings = closings + by_then(extra_speed)
   speeds = own_speeds + by_then(extra_speed)

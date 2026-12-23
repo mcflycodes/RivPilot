@@ -17,6 +17,7 @@ import time
 import types
 import unittest
 import warnings
+from fractions import Fraction
 from pathlib import Path
 from unittest import mock
 
@@ -15783,7 +15784,7 @@ class TestAStepHoldsTheLastValidMessageInBothOutputs(unittest.TestCase):
     column = "aTarget" if which == "longitudinalPlan" else "lead0.dRel"
     off = copy(arrays)
     off[f"out/{which}/{column}"] = off[f"out/{which}/{column}"] + np.where((sent >= 2.0 - 1e-9) & (sent <= 2.45 + 1e-9), by, 0.0)
-    off[f"out/{which}/msgValid"][np.isclose(sent, 2.5)] = 0.0
+    off[f"out/{which}/msgValid"][np.isclose(sent, 2.5, rtol=0.0, atol=1e-9)] = 0.0
     self.assertEqual(len(metrics.make_grid(0.0, 10.0)), 1001)
     self.assertEqual(int(((sent >= 0.0) & (sent <= 10.0)).sum()), 201)
     return {"id": "lane_keep-1", "kind": "lane_keep", "segments": ["x"], "window": [0.0, 10.0], "recorded_commit": self.A}, arrays, off, column
@@ -15933,6 +15934,18 @@ class TestAPressThatIsOnWhenTheWindowBegins(unittest.TestCase):
       self.assertEqual(self.verdicts(sc, base, copy(base)), {"PASS"})
 
 
+def pressed_from(case, arrays, at):
+  """A fixture's own check: the first sample of the car that says the brake is pressed is of the time the fixture
+  was asked for, to the nanosecond, and the samples are in order. (A fixture that looks for a sample at a time
+  with a relative tolerance takes 12.5501 s for 12.55 s and presses from 12.56 s; the timing it is named for
+  is then not the one that is tested.)"""
+  sent, pressed = arrays["log/carState/t"], arrays["log/carState/brakePressed"]
+  case.assertTrue(np.all(np.diff(sent) > 0.0))
+  first = np.flatnonzero(pressed > 0.0)
+  case.assertGreater(len(first), 0)
+  case.assertEqual(metrics.ns_of(float(sent[first[0]])), metrics.ns_of(at))
+
+
 class TestTheGapATakeoverEndsWithIsTheRangeInForceThere(unittest.TestCase):
   """What is judged of a stop behind a vehicle that the driver took over ends at the moment he took over, and the
   gap it ends with is the radar's range in force at that moment, with all the build has travelled beyond the
@@ -15966,8 +15979,8 @@ class TestTheGapATakeoverEndsWithIsTheRangeInForceThere(unittest.TestCase):
         arrays[key] = arrays[key][keep]
       sent = arrays[f"{prefix}/radarState/t"]
       for at, metres in (ranges or {}).items():
-        self.assertEqual(int(np.isclose(sent, at).sum()), 1)
-        arrays[f"{prefix}/radarState/lead0.dRel"][np.isclose(sent, at)] = metres
+        self.assertEqual(int(np.isclose(sent, at, rtol=0.0, atol=1e-9).sum()), 1)
+        arrays[f"{prefix}/radarState/lead0.dRel"][np.isclose(sent, at, rtol=0.0, atol=1e-9)] = metres
       last = int(np.searchsorted(sent, take + 1e-9)) - 1
       for back, by in (shift or {}).items():
         arrays[f"{prefix}/radarState/lead0.dRel"][last - back] += by
@@ -15977,6 +15990,7 @@ class TestTheGapATakeoverEndsWithIsTheRangeInForceThere(unittest.TestCase):
         arrays[key] = np.insert(arrays[key], i, arrays[key][i - 1])
       arrays["log/carState/t"][i] = press_at
       arrays["log/carState/brakePressed"][i] = 1.0
+    pressed_from(self, arrays, take if press_at is None else press_at)
     sc = {"id": "stopped_lead-1", "kind": "stopped_lead", "segments": ["x"], "window": [0.0, round(take + 0.1, 2)], "recorded_commit": self.A}
     return dict(sc, distance_at_takeover_m=0.1) if distance else sc, arrays, take
 
@@ -16177,7 +16191,7 @@ class TestAMessageThatIsNotValidAgreesWithNoValidOne(unittest.TestCase):
     def with_vehicle(given, prefix, shown=True, says=1.0, metres=40.0):
       out = copy(given)
       before = (sent >= 2.3 - 1e-9) & (sent <= 2.45 + 1e-9) if shown else np.zeros(len(sent), dtype=bool)
-      at = np.isclose(sent, 2.5)
+      at = np.isclose(sent, 2.5, rtol=0.0, atol=1e-9)
       out[f"{prefix}/radarState/lead0.status"] = np.where(before, 1.0, np.where(at, says, out[f"{prefix}/radarState/lead0.status"]))
       out[f"{prefix}/radarState/lead0.dRel"] = np.where(before | (at & (says == 1.0)), metres, out[f"{prefix}/radarState/lead0.dRel"])
       out[f"{prefix}/radarState/msgValid"] = np.where(at, 0.0, out[f"{prefix}/radarState/msgValid"])
@@ -16258,7 +16272,7 @@ class TestAMessageThatIsNotValidAgreesWithNoValidOne(unittest.TestCase):
       series(arrays, prefix, "radarState", sent, **{"lead0.status": 1.0, "lead0.dRel": 40.0, "lead0.vRel": 0.0, "msgValid": 1.0})
     off = copy(arrays)
     off["out/radarState/lead0.dRel"] = off["out/radarState/lead0.dRel"] + np.where((sent >= 2.0 - 1e-9) & (sent <= 2.45 + 1e-9), 3.0, 0.0)
-    off["out/radarState/msgValid"][np.isclose(sent, 2.5)] = 0.0
+    off["out/radarState/msgValid"][np.isclose(sent, 2.5, rtol=0.0, atol=1e-9)] = 0.0
     sc = {"id": "lane_keep-1", "kind": "lane_keep", "segments": ["x"], "window": [0.0, 10.0], "recorded_commit": self.A}
     values, frames = metrics.paired(Signals(off), Signals(off), sc, prefixes=("log", "out"))
     self.assertEqual((values["lead_range_diff_p95abs"], frames["lead_range_diff_p95abs"]), (3.0, 1001))
@@ -16283,7 +16297,7 @@ class TestATakeoverAtTheWindowsFirstMomentLeavesNoApproach(unittest.TestCase):
     arrays["log/carState/brakePressed"] = ((t >= since - 1e-9) & (t < until - 1e-9)).astype(float)
     if since < 0.0:
       arrays["log/carState/msgValid"][1] = 0.0
-    elif not np.isclose(t, since).any():
+    elif not np.isclose(t, since, rtol=0.0, atol=1e-9).any():
       # (the press begins at a sample of the car's own between two steps)
       i = int(np.searchsorted(arrays["log/carState/t"], since))
       for key in [k for k in arrays if k.startswith("log/carState/")]:
@@ -16410,19 +16424,22 @@ class TestWhatTheRadarShowedUpToATakeoverIsOneBodyOfEvidence(unittest.TestCase):
         arrays[key] = arrays[key][keep]
       sent = arrays[f"{prefix}/radarState/t"]
       for at, metres in (ranges or {}).items():
-        self.assertEqual(int(np.isclose(sent, at).sum()), 1)
-        arrays[f"{prefix}/radarState/lead0.dRel"][np.isclose(sent, at)] = metres
+        self.assertEqual(int(np.isclose(sent, at, rtol=0.0, atol=1e-9).sum()), 1)
+        arrays[f"{prefix}/radarState/lead0.dRel"][np.isclose(sent, at, rtol=0.0, atol=1e-9)] = metres
       for at, to in (moved or {}).items():
-        sent[np.isclose(sent, at)] = to
+        self.assertEqual(int(np.isclose(sent, at, rtol=0.0, atol=1e-9).sum()), 1)
+        sent[np.isclose(sent, at, rtol=0.0, atol=1e-9)] = to
       last = int(np.searchsorted(sent, take + 1e-9)) - 1
       for back, by in (shift or {}).items():
         arrays[f"{prefix}/radarState/lead0.dRel"][last - back] += by
-    if not np.isclose(t, take).any():
+    # (to the nanosecond: a takeover 0.1 ms after a step is not at that step)
+    if not np.isclose(t, take, rtol=0.0, atol=1e-9).any():
       i = int(np.searchsorted(arrays["log/carState/t"], take))
       for key in [k for k in arrays if k.startswith("log/carState/")]:
         arrays[key] = np.insert(arrays[key], i, arrays[key][i - 1])
       arrays["log/carState/t"][i] = take
       arrays["log/carState/brakePressed"][i] = 1.0
+    pressed_from(self, arrays, take)
     last = float(t[-1]) if rest_later else round(take + 0.1, 2) if end is None else end
     sc = {"id": "stopped_lead-1", "kind": "stopped_lead", "segments": ["x"], "window": [0.0, last], "recorded_commit": self.A}
     if "gap" in named:
@@ -16632,7 +16649,7 @@ class TestWhatTheRadarShowedUpToATakeoverIsOneBodyOfEvidence(unittest.TestCase):
           for key in [k for k in arrays if k.startswith(f"{prefix}/radarState/")]:
             arrays[key] = arrays[key][keep]
           for at, metres in self.B7.items():
-            arrays[f"{prefix}/radarState/lead0.dRel"][np.isclose(arrays[f"{prefix}/radarState/t"], at)] = metres
+            arrays[f"{prefix}/radarState/lead0.dRel"][np.isclose(arrays[f"{prefix}/radarState/t"], at, rtol=0.0, atol=1e-9)] = metres
         sc = {"id": "stopped_lead-1", "kind": "stopped_lead", "segments": ["x"], "window": [0.0, float(t[-1])], "recorded_commit": self.A}
         sc = dict(sc, stop_gap_m=3.2) if named else sc
         scene = metrics.Scene(Signals(arrays), sc)
@@ -16669,6 +16686,7 @@ class StopsTheDriverTookOver:
         arrays[key] = np.insert(arrays[key], i, arrays[key][i - 1])
       arrays["log/carState/t"][i] = take
       arrays["log/carState/brakePressed"][i] = 1.0
+    pressed_from(self, arrays, take)
     sc = {"id": "stopped_lead-1", "kind": "stopped_lead", "segments": ["x"], "window": [start, round(take + 0.1, 2) if end is None else end],
           "recorded_commit": self.A, "distance_at_takeover_m": distance}
     return (dict(sc, stop_gap_m=gap) if gap is not None else sc), arrays
@@ -17295,3 +17313,411 @@ class TestAGapNamedWhereNoRoomIsReckonedFromItDoesNotStandInForTheRadar(StopsThe
     results = self.judged(sc, base, self.asked(base, *faster))
     self.assertEqual({r["verdict"] for r in results.values()}, {"FAIL"})
     self.assertEqual(results[(True, True, True)]["out_of_bounds"], ["lead_clearance_min_m"])
+
+
+# (the time to the vehicle and the braking needed in the fixtures of the class below, by the code before the gap of a stop
+# was reckoned from its rest: frozen at abd12f30, to the last digit)
+BRAKING_OF_A_STOP_HELD_TO_ITS_END = {
+  ("brief", 0, "recorded"): (4.314215000000012, 1.2455735430214836),
+  ("brief", 0, "later"): (4.314215000000012, 1.2941338127684112),
+  ("brief", 1, "recorded"): (4.314091000000013, 1.2456120202556404),
+  ("brief", 1, "later"): (4.314091000000013, 1.2942273893137055),
+  ("brief", 2, "recorded"): (4.3142360000000135, 1.245567026951077),
+  ("brief", 2, "later"): (4.3142360000000135, 1.2941179664675437),
+  ("brief", 3, "recorded"): (4.314246000000012, 1.2455639240843697),
+  ("brief", 3, "later"): (4.314246000000012, 1.2941104207463827),
+  ("brief", 4, "recorded"): (4.3142730000000125, 1.2455555464214778),
+  ("brief", 4, "later"): (4.3142730000000125, 1.294090047738775),
+  ("brief", 5, "recorded"): (4.314302000000012, 1.2455465483164907),
+  ("brief", 5, "later"): (4.314302000000012, 1.2940681663339726),
+  ("brief", 6, "recorded"): (4.314418000000012, 1.245510557196581),
+  ("brief", 6, "later"): (4.314418000000012, 1.2939806481139937),
+  ("brief", 7, "recorded"): (4.314060000000013, 1.2456216399356224),
+  ("brief", 7, "later"): (4.314060000000013, 1.2942507855645535),
+  ("brief", 8, "recorded"): (4.314263000000013, 1.2455586492464454),
+  ("brief", 8, "later"): (4.314263000000013, 1.2940975932223546),
+  ("brief", 9, "recorded"): (4.314698000000012, 1.2454236906487073),
+  ("brief", 9, "later"): (4.314698000000012, 1.2937694460029479),
+  ("creep", 'the window to 16.0 s', "recorded"): (4.3112499999999985, 1.246494234964164),
+  ("creep", 'the window to 16.0 s', "later"): (4.3112499999999985, 1.2963750617319292),
+  ("creep", "to the creep's end", "recorded"): (4.3112499999999985, 1.246494234964164),
+  ("creep", "to the creep's end", "later"): (4.3112499999999985, 1.2963750617319292),
+  ("creep", 'to 5 ms after it', "recorded"): (4.3112499999999985, 1.246494234964164),
+  ("creep", 'to 5 ms after it', "later"): (4.3112499999999985, 1.2963750617319292),
+  ("creep", 'the steps half a step off', "recorded"): (4.30625, 1.2480499219968797),
+  ("creep", 'the steps half a step off', "later"): (4.30625, 1.2988644312324482),
+  ("creep", 'the creep 5 ms later', "recorded"): (4.3112499999999985, 1.246494234964164),
+  ("creep", 'the creep 5 ms later', "later"): (4.3112499999999985, 1.2963750617319292),
+  ("creep", 'the creep 3 ms later, the steps half a step off', "recorded"): (4.30625, 1.2480499219968797),
+  ("creep", 'the creep 3 ms later, the steps half a step off', "later"): (4.30625, 1.2988644312324482),
+}
+
+
+class TestTheGapAStopEndsWithIsReckonedFromTheRestToWhereTheHoldEnds(unittest.TestCase):
+  """A stop the system finished, with a gap at the rest (stop_gap_m here; the radar is 5 m further off than the
+  manifest has the vehicle). The gap to the vehicle is followed for as long as the recorded truck stands: to the
+  moment it moves off, or to the window's end. At each step, and at that moment, it is the gap at the rest and
+  what the truck travels between there and the rest, reckoned from the rest outwards with each sum rounded once.
+  It is not the room at the step after the truck moved off, and not the difference of two sums of some ninety
+  metres. The figures here are worked out from what the fixtures are."""
+  A = "a" * 40
+  COMMITS = {"baseline": A, "candidate": "b" * 40}
+  LATER = ((5.5, 6.0, 0.30), (7.75, 8.25, -0.30))  # (0.225 m gained while the build brakes, which the four seconds let go of)
+  # (a rest and a moving off, where they lie in and around a step: on it, 1 ms, 5 ms and 6 ms after it; in one step and over two and three)
+  BRIEF = ((13.175, 13.178), (13.171, 13.174), (13.171, 13.179), (13.176, 13.179), (13.175, 13.18), (13.175, 13.181), (13.175, 13.185), (13.17, 13.173),
+           (13.17, 13.18), (13.17, 13.195))
+  # (a second of creeping, where it lies and where the window begins and ends)
+  CREEPS: dict[str, dict] = {"the window to 16.0 s": {}, "to the creep's end": {"end": 15.0}, "to 5 ms after it": {"end": 15.005},
+                             "the steps half a step off": {"start": 0.005}, "the creep 5 ms later": {"since": 14.005, "until": 15.005},
+                             "the creep 3 ms later, the steps half a step off": {"since": 14.003, "until": 15.003, "start": 0.005}}
+
+  @staticmethod
+  def put(arrays, at, **values):
+    """A sample of the car's own at a time (to the nanosecond: one that is there is used), as the one before it but
+    for `values`."""
+    sent = arrays["log/carState/t"]
+    i = int(np.searchsorted(sent, at - 1e-9))
+    if not (i < len(sent) and abs(float(sent[i]) - at) < 1e-9):
+      for key in [k for k in arrays if k.startswith("log/carState/")]:
+        arrays[key] = np.insert(arrays[key], i, arrays[key][i - 1])
+      arrays["log/carState/t"][i] = at
+    for name, value in values.items():
+      arrays[f"log/carState/{name}"][i] = value
+
+  @staticmethod
+  def stop_behind(far=5.0):
+    """A stop from 10 m/s at 1.25 m/s2 from 5.0 s on, the truck standing from 13.0 s, the radar at 10 Hz and `far`
+    metres further off than the fixture has the vehicle. The system brakes throughout."""
+    t, arrays = lead_stop(decel=1.25, speed=10.0, gap=3.2)
+    keep = np.isclose(np.round(t * 10.0 - 0.5), t * 10.0 - 0.5, rtol=0.0, atol=1e-6)
+    for prefix in ("log", "out"):
+      for key in [k for k in arrays if k.startswith(f"{prefix}/radarState/")]:
+        arrays[key] = arrays[key][keep]
+      arrays[f"{prefix}/radarState/lead0.dRel"] = arrays[f"{prefix}/radarState/lead0.dRel"] + far
+    return arrays
+
+  def brief(self, gap, rest=13.175, off=13.178, end=13.3, start=0.0):
+    """The truck slows to 0.31 m/s and keeps that, but for one stretch from `rest` to `off` (None: to the end) at
+    0.29 m/s, which is a rest: below 0.3 m/s. The gap is named at the rest."""
+    arrays = self.stop_behind()
+    arrays["log/carState/vEgo"][:] = np.maximum(arrays["log/carState/vEgo"], 0.31)
+    self.put(arrays, rest, vEgo=0.29)
+    if off is not None:
+      self.put(arrays, off, vEgo=0.31)
+    sent = arrays["log/carState/t"]
+    arrays["log/carState/vEgo"][(sent > rest - 1e-9) & (sent < (off if off is not None else 1e9) - 1e-9)] = 0.29
+    sc = {"id": "stopped_lead-1", "kind": "stopped_lead", "segments": ["x"], "window": [start, end], "recorded_commit": self.A, "stop_gap_m": gap}
+    # (the fixture is what it says: the rest and the moving off are at the moments asked for, and the gap is followed to there)
+    scene = metrics.Scene(Signals(arrays), sc)
+    self.assertEqual((scene.problems, scene.takeover_ns, scene.rest_ns, scene.anchor_ns), ([], None, metrics.ns_of(rest), metrics.ns_of(rest)))
+    self.assertEqual(scene.hold_ns, metrics.ns_of(off if off is not None else end))
+    return sc, arrays
+
+  def creeping(self, gap, speed, since=14.0, until=15.0, end=16.0, start=0.0, rest_t=13.5):
+    """The truck stands from 13.0 s and creeps at `speed` from `since` to `until`, under the 0.3 m/s it is at rest
+    below. The gap is named where it stands at `rest_t`."""
+    arrays = self.stop_behind()
+    for edge in (since, until):
+      self.put(arrays, edge)
+    sent = arrays["log/carState/t"]
+    arrays["log/carState/vEgo"][(sent > since - 1e-9) & (sent < until - 1e-9)] = speed
+    sc = {"id": "stopped_lead-1", "kind": "stopped_lead", "segments": ["x"], "window": [start, end], "recorded_commit": self.A, "stop_gap_m": gap,
+          "rest_t": rest_t}
+    scene = metrics.Scene(Signals(arrays), sc)
+    self.assertEqual((scene.problems, scene.takeover_ns, scene.anchor_ns, scene.hold_ns), ([], None, metrics.ns_of(rest_t), metrics.ns_of(end)))
+    # (the fixture is what it says: the truck stands from 13.0 s but for the creep, which is from `since` to `until`)
+    moving = sent[(arrays["log/carState/vEgo"] > 0.0) & (sent > 13.0 - 1e-9)]
+    self.assertEqual((metrics.ns_of(float(moving[0])), len(moving) >= 100), (metrics.ns_of(since), True))
+    self.assertEqual(metrics.ns_of(float(sent[sent > moving[-1]][0])), metrics.ns_of(until))
+    self.assertTrue(np.all(arrays["log/carState/vEgo"][(sent > since - 1e-9) & (sent < until - 1e-9)] == speed))
+    return sc, arrays
+
+  @staticmethod
+  def asked(arrays, *spans):
+    out = copy(arrays)
+    t = out["out/carControl/t"]
+    for since, until, by in spans:
+      for key in ("out/carControl/accel", "out/wire/accel/cmd"):
+        out[key] = out[key] + np.where((t >= since - 1e-9) & (t < until - 1e-9), by, 0.0)
+    return out
+
+  def figures(self, sc, base, cand):
+    """(the gap by the figure, the gap with what was let go put back, the result in every mode)"""
+    results = {(bool(d), s, r): evaluate(sc, base, cand, declared=d, strict=s, release=r, commits=self.COMMITS) for d, s, r in EVERY_MODE}
+    return (metric(results[(True, True, True)], "lead_gap_min_m")["candidate"],
+            metrics.with_what_was_let_go(Signals(cand), sc, {"min_stop_gap_m": 3.0})["lead_gap_min_m"], results)
+
+  @staticmethod
+  def held_back():
+    """(what each mode says of a build that keeps three metres by the figure and not with what it let go of put back)"""
+    return {(d, s, r): ("FAIL" if not d else "INVALID" if r else "PASS") for d in (False, True) for s in (False, True) for r in (False, True)}
+
+  @staticmethod
+  def own(kept):
+    """(what each mode says of the recording's build against itself)"""
+    return {(d, strict, r): "PASS" if kept or not strict else "FAIL" for d in (False, True) for strict in (False, True) for r in (False, True)}
+
+  def test_a_rest_and_a_moving_off_between_two_steps(self):
+    """The truck is at 0.31 m/s, says 0.29 m/s at 13.175 s and 0.31 m/s again at 13.178 s: at rest for 3 ms, in which
+    it travels 0.87 mm. With 3.001 m at the rest the gap the hold ends with is 3.00013 m. The step of 13.18 s
+    is the first that knows of the rest, and the truck has moved off by then: another 0.62 mm, 2.99951 m,
+    which is no gap of the stop. By it both builds missed three metres, the miss was a known one, and a build
+    with 2.77513 m once what it let go of is put back passed a release."""
+    sc, base = self.brief(3.001)
+    scene = metrics.Scene(Signals(base), sc)
+    self.assertEqual(float(scene.grid[scene.hold_end]), 13.18)
+    at_the_end = 3.001 - 0.29 * 0.003
+    self.assertAlmostEqual(at_the_end, 3.00013, places=12)
+    by_figure, with_it, results = self.figures(sc, base, copy(base))
+    self.assertAlmostEqual(by_figure, at_the_end, places=12)
+    self.assertEqual({mode: r["verdict"] for mode, r in results.items()}, self.own(True))
+    by_figure, with_it, results = self.figures(sc, base, self.asked(base, *self.LATER))
+    self.assertAlmostEqual(by_figure, at_the_end, places=9)
+    self.assertAlmostEqual(with_it, at_the_end - 0.225, places=9)
+    self.assertEqual({mode: r["verdict"] for mode, r in results.items()}, self.held_back())
+    for mode, result in results.items():
+      self.assertEqual(result["out_of_bounds"], [], mode)
+      self.assertEqual(bool(result.get("inconclusive")), mode[2], mode)
+
+  def test_the_gap_is_the_same_wherever_the_rest_and_the_moving_off_lie(self):
+    """With the gap named so that 3.00013 m are left when the truck moves off, they are left wherever the rest and
+    the moving off lie in their steps, and where the window ends at that moment or begins half a step off:
+    kept by the recording's build, and no release for the build with 2.77513 m put back. With 2.99913 m left
+    both builds miss three metres: a known miss, as it was (a strict comparison fails it)."""
+    layouts: list[tuple[dict, float]] = [({"rest": rest, "off": off}, off - rest) for rest, off in self.BRIEF]
+    layouts += [({"off": None, "end": 13.178}, 0.003), ({"end": 13.1785}, 0.003), ({"start": 0.005}, 0.003),
+                ({"start": 0.005, "off": None, "end": 13.178}, 0.003), ({"rest": 13.171, "off": 13.179, "start": 0.005}, 0.008)]
+    for where, standing in layouts:
+      with self.subTest(**where):
+        sc, base = self.brief(3.00013 + 0.29 * standing, **where)
+        by_figure, _, results = self.figures(sc, base, copy(base))
+        self.assertAlmostEqual(by_figure, 3.00013, places=12)
+        self.assertEqual({mode: r["verdict"] for mode, r in results.items()}, self.own(True))
+        by_figure, with_it, results = self.figures(sc, base, self.asked(base, *self.LATER))
+        self.assertAlmostEqual(by_figure, 3.00013, places=9)
+        self.assertAlmostEqual(with_it, 2.77513, places=9)
+        self.assertEqual({mode: r["verdict"] for mode, r in results.items()}, self.held_back())
+        sc, base = self.brief(2.99913 + 0.29 * standing, **where)
+        by_figure, _, results = self.figures(sc, base, self.asked(base, *self.LATER))
+        self.assertAlmostEqual(by_figure, 2.99913, places=9)
+        self.assertEqual({mode: r["verdict"] for mode, r in results.items()},
+                         {(d, s, r): ("PASS" if d and not s else "FAIL") for d in (False, True) for s in (False, True) for r in (False, True)})
+        self.assertEqual(results[(True, True, True)]["out_of_bounds"], ["lead_clearance_min_m"])
+
+  def test_a_second_of_creeping_leaves_exactly_what_it_leaves(self):
+    """The truck creeps for one second at 0.0625 m/s: 0.0625 m, and 3.0625 m at the rest are 3.0 m when it stands
+    again, three metres kept. At 0.125 m/s with 2^-44 m less than 3.125 m at the rest, 2^-44 m less than three
+    metres are left: missed. These are sums without rounding, and the gap is them exactly, wherever the creep
+    lies and wherever the window begins and ends. (As the difference of two sums since the window began, the
+    first came to 3.000000000000057 m or 2.9999999999986 m with where the steps lie, and the second to
+    3.000000000000057 m, a clearance kept.)"""
+    sums = [(0.0625, 3.0625), (0.125, 3.125), (0.25, 3.25), (0.125, 3.125 - 2.0 ** -44), (0.0625, 3.0625 - 2.0 ** -44), (0.25, float(np.nextafter(3.25, 0.0))),
+            (0.0625, float(np.nextafter(3.0625, 4.0)))]
+    self.assertEqual([gap - speed for speed, gap in sums],
+                     [3.0, 3.0, 3.0, 3.0 - 2.0 ** -44, 3.0 - 2.0 ** -44, float(np.nextafter(3.0, 0.0)), float(np.nextafter(3.0, 4.0))])
+    for layout, where in self.CREEPS.items():
+      for speed, gap in sums:
+        with self.subTest(layout=layout, speed=speed, gap=gap):
+          sc, base = self.creeping(gap, speed, **where)
+          by_figure, with_it, results = self.figures(sc, base, copy(base))
+          self.assertEqual((by_figure, with_it), (gap - speed, gap - speed))  # (exactly)
+          kept = gap - speed >= 3.0
+          self.assertEqual("lead_clearance_min_m" in results[(True, True, True)]["out_of_bounds"], not kept)
+          self.assertEqual({mode: r["verdict"] for mode, r in results.items()}, self.own(kept))
+
+  def test_the_gap_is_followed_to_the_moment_the_hold_ends_and_no_further(self):
+    """The window ends 5 ms before the creep does: the truck has crept for 0.995 s, and the gap is that much less than
+    at the rest. And where the truck moves off after the creep (0.5 m/s from 15.5 s), nothing it travels then
+    is taken off the gap."""
+    for speed, gap in ((0.0625, 3.0625), (0.125, 3.125)):
+      with self.subTest(speed=speed):
+        sc, base = self.creeping(gap, speed, end=14.995)
+        by_figure, _, _ = self.figures(sc, base, copy(base))
+        self.assertAlmostEqual(by_figure, gap - speed * 0.995, places=15)
+        sc, base = self.creeping(gap, speed, end=16.0)
+        sent = base["log/carState/t"]
+        base["log/carState/vEgo"][sent > 15.5 - 1e-9] = 0.5
+        scene = metrics.Scene(Signals(base), sc)
+        self.assertEqual((scene.problems, scene.hold_ns), ([], metrics.ns_of(15.5)))
+        by_figure, _, results = self.figures(sc, base, copy(base))
+        self.assertEqual(by_figure, 3.0)
+        self.assertEqual({r["verdict"] for r in results.values()}, {"PASS"})
+
+  def test_an_uneven_creep_is_the_sum_of_its_stretches(self):
+    """The truck creeps at a speed that changes with every sample of the car, some of them between two steps, and the
+    hold ends in the middle of it: at the window's end, or where the truck moves off. The gap there is the gap at
+    the rest less every stretch from the rest to that moment, each at the speed the car said last. That is
+    worked out here in fractions, from the samples as the fixture has them, with no rounding at all."""
+    ends = [({"end": 14.4}, None), ({"end": 14.7375}, None), ({"end": 15.2}, None), ({}, 14.6), ({}, 14.6033), ({"start": 0.005}, 14.6033),
+            ({"start": 0.005, "end": 14.7375}, None), ({"start": 0.005, "end": 14.401}, None)]
+    for where, off in ends:
+      with self.subTest(off=off, **where):
+        sc, base = self.creeping(3.5, 0.1, **where)
+        for at in (14.2033, 14.5071, 14.5072, 14.9999):
+          self.put(base, at)
+        if off is not None:
+          self.put(base, off)
+        sent = base["log/carState/t"]
+        creeping = np.flatnonzero((sent > 14.0 - 1e-9) & (sent < 15.0 - 1e-9))
+        base["log/carState/vEgo"][creeping] = 0.02 + 0.25 * ((np.arange(len(creeping)) * 37) % 101) / 101.0
+        if off is not None:
+          base["log/carState/vEgo"][sent > off - 1e-9] = 0.5  # (above the 0.3 m/s it is at rest under: it has moved off)
+        scene = metrics.Scene(Signals(base), sc)
+        rest, hold = metrics.ns_of(13.5), metrics.ns_of(off if off is not None else where.get("end", 16.0))
+        self.assertEqual((scene.problems, scene.anchor_ns, scene.hold_ns), ([], rest, hold))
+        moments = [metrics.ns_of(float(x)) for x in sent] + [metrics.ns_of(16.0)]
+        crept = sum((Fraction(float(v)) * Fraction(max(min(b, hold) - max(a, rest), 0), 10 ** 9)
+                     for v, a, b in zip(base["log/carState/vEgo"], moments[:-1], moments[1:], strict=True)), Fraction(0))
+        left = float(Fraction(3.5) - crept)
+        self.assertTrue(0.02 * 0.39 < float(crept) < 0.27 * 1.0)
+        by_figure, with_it, results = self.figures(sc, base, copy(base))
+        self.assertAlmostEqual(by_figure, left, places=13)
+        self.assertEqual((with_it, {r["verdict"] for r in results.values()}), (by_figure, {"PASS"}))
+        by_figure, with_it, results = self.figures(sc, base, self.asked(base, *self.LATER))
+        self.assertAlmostEqual(by_figure, left, places=9)
+        self.assertAlmostEqual(with_it, left - 0.225, places=9)
+        self.assertEqual({r["verdict"] for r in results.values()}, {"PASS", "FAIL"})  # (3.2 m and more are left: undeclared it fails, as any change does)
+
+  def test_three_metres_put_back_clear_a_release_and_the_last_digit_less_does_not(self):
+    """A build that gains 0.225 m while it brakes, which the four seconds let go of, and a second of creeping at
+    0.0625 m/s: with the gap at the rest that leaves exactly 3.0 m once what was let go is put back there is a
+    release, and with the last digit less there is none."""
+    for layout in ("the window to 16.0 s", "the steps half a step off", "the creep 3 ms later, the steps half a step off"):
+      with self.subTest(layout=layout):
+        gap = 3.2875
+        for _ in range(12):  # (the gap is moved by its last digit until 3.0 m are left)
+          sc, base = self.creeping(gap, 0.0625, **self.CREEPS[layout])
+          by_figure, with_it, results = self.figures(sc, base, self.asked(base, *self.LATER))
+          if with_it == 3.0:
+            break
+          gap = gap + (3.0 - with_it) if abs(3.0 - with_it) > 1e-12 else float(np.nextafter(gap, np.inf if with_it < 3.0 else -np.inf))
+        self.assertEqual(with_it, 3.0)
+        self.assertEqual(by_figure, gap - 0.0625)  # (by the figure: what the build let go of is not in it)
+        self.assertEqual((results[(True, True, True)]["verdict"], results[(True, True, True)].get("inconclusive", [])), ("PASS", []))
+        sc, base = self.creeping(float(np.nextafter(gap, 0.0)), 0.0625, **self.CREEPS[layout])
+        _, with_it, results = self.figures(sc, base, self.asked(base, *self.LATER))
+        self.assertLess(with_it, 3.0)
+        self.assertEqual({mode: r["verdict"] for mode, r in results.items()}, self.held_back())
+
+  def test_a_build_that_is_further_along_is_nearer_by_what_it_is_further_along(self):
+    """Builds that ask for more or less from 11 s on: at the moment the hold ends the gap is what the recording's build
+    has there, less what the build has travelled beyond the recording, which is between what the gate projects
+    for it three steps before the hold's last step and at that step. A build that is inside the three metres
+    fails in every mode. (The bounds are worked out here from the fixture; how far the build is along is the
+    gate's own projection of it.)"""
+    cases = [(self.brief(3.5), 3.5 - 0.29 * 0.003), (self.brief(3.5 + 0.29 * 0.008, rest=13.171, off=13.179), 3.5), (self.creeping(3.5625, 0.0625), 3.5),
+             (self.creeping(3.5625, 0.0625, since=14.003, until=15.003, start=0.005), 3.5)]
+    inside = 0
+    for (sc, base), recorded in cases:
+      for build, spans in {"0.36 more": ((11.0, 12.6, 0.36),), "0.36 less": ((11.0, 12.6, -0.36),), "0.2 more to the end": ((11.0, 16.0, 0.2),)}.items():
+        with self.subTest(window=sc["window"], gap=sc["stop_gap_m"], build=build):
+          cand = self.asked(base, *spans)
+          scene = metrics.Scene(Signals(cand), sc)
+          request, _ = metrics.delivered(Signals(cand), scene.grid, "out")
+          _, travel, _, _ = metrics.projected(scene, request)
+          around = [float(x) for x in travel[scene.hold_end - 3:scene.hold_end + 1]]
+          by_figure, _, results = self.figures(sc, base, cand)
+          self.assertLessEqual(by_figure, recorded - min(around) + 1e-12)
+          self.assertGreaterEqual(by_figure, recorded - max(around) - 1e-12)
+          self.assertEqual("lead_clearance_min_m" in results[(True, True, True)]["out_of_bounds"], by_figure < 3.0)
+          if by_figure < 3.0:
+            inside += 1
+            self.assertEqual({r["verdict"] for r in results.values()}, {"FAIL"})
+    self.assertGreaterEqual(inside, 4)
+
+  def test_the_braking_and_a_stop_with_nothing_after_it_are_as_they_were(self):
+    """The time to the vehicle and the braking needed are judged by the room at the steps, as they were: to the last
+    digit the code before gave. And the gap of a stop the truck stands still after is what it was, to the
+    twelfth place (it is reckoned another way, and the last digits of it are not the same)."""
+    for (kind, which, build), (ttc, decel) in BRAKING_OF_A_STOP_HELD_TO_ITS_END.items():
+      with self.subTest(kind=kind, which=which, build=build):
+        if kind == "brief":
+          rest, off = self.BRIEF[int(which)]
+          sc, base = self.brief(3.00013 + 0.29 * (off - rest), rest=rest, off=off)
+        else:
+          sc, base = self.creeping(3.0625, 0.0625, **self.CREEPS[str(which)])
+        cand = self.asked(base, *self.LATER) if build == "later" else copy(base)
+        result = evaluate(sc, base, cand, declared=EVERYTHING, strict=True, release=True, commits=self.COMMITS)
+        self.assertEqual((metric(result, "onset_ttc_s")["candidate"], metric(result, "required_decel_peak")["candidate"]), (ttc, decel))
+    self.assertEqual(len(BRAKING_OF_A_STOP_HELD_TO_ITS_END), 2 * (len(self.BRIEF) + len(self.CREEPS)))
+    # (the radar as the fixture has it, the window to 14.0 s, the truck standing still from 13.0 s)
+    base = self.stop_behind(far=0.0)
+    sc = {"id": "stopped_lead-1", "kind": "stopped_lead", "segments": ["x"], "window": [0.0, 14.0], "recorded_commit": self.A}
+    was = {(None, "recorded"): 3.203, (None, "more"): 2.28572, (3.2, "recorded"): 3.1655, (3.2, "more"): 2.24822, (3.2, "less"): 3.599625}
+    builds = {"recorded": (), "more": ((11.0, 12.6, 0.36),), "less": ((11.0, 12.6, -0.36),)}
+    for (gap, build), gap_left in was.items():
+      with self.subTest(gap=gap, build=build):
+        by_figure, _, _ = self.figures(dict(sc, stop_gap_m=gap) if gap is not None else sc, base, self.asked(base, *builds[build]))
+        self.assertAlmostEqual(by_figure, gap_left, places=12)
+
+  def test_a_sum_is_rounded_once(self):
+    """metrics.summed and metrics.running: a hundred stretches of 10 ms at 0.0625 m/s are 0.0625 m, where adding them
+    one after another is not; every sum on the way is what math.fsum gives for it; and numbers that run out of
+    the range of numbers come to what adding them does, without an error."""
+    stretches = [0.0625 * (10_000_000 / 1e9)] * 100
+    self.assertEqual(metrics.summed(stretches), 0.0625)
+    self.assertEqual(float(metrics.running(stretches)[-1]), 0.0625)
+    mixed = [0.1 * (-1) ** k * 1.7 ** (k % 13) + 1e-9 * k for k in range(400)] + [1e16, 1.0, -1e16, 1e-3]
+    sums = metrics.running(mixed)
+    self.assertEqual([float(x) for x in sums], [math.fsum(mixed[:n + 1]) for n in range(len(mixed))])
+    self.assertNotEqual([float(x) for x in sums], [float(x) for x in np.cumsum(mixed)])
+    self.assertEqual((len(metrics.running([])), metrics.summed([])), (0, 0.0))
+    with warnings.catch_warnings():
+      warnings.simplefilter("error")
+      self.assertEqual(metrics.summed([1.7e308, 1.7e308, 1.0]), math.inf)
+      self.assertEqual([float(x) for x in metrics.running([1.7e308, 1.7e308, 1.0])], [1.7e308, math.inf, math.inf])
+      self.assertTrue(math.isnan(metrics.summed([math.inf, -math.inf])))
+
+  def test_the_way_to_a_moment_is_one_number_however_it_is_asked_for(self):
+    """Scene.travel_to at a step, each sum rounded once, and Scene.from_to from that step are the same stretches and
+    the same number, to the last digit; room_from is that with its sign, and nothing at the moment itself. (Added
+    one after another, as the room at a takeover is, the sums over ninety metres are the same to the tenth place.)"""
+    sc, base = self.creeping(3.0625, 0.0625, since=14.003, until=15.003, start=0.005)
+    scene = metrics.Scene(Signals(base), sc)
+    grid_ns = metrics.ns(scene.grid)
+    for moment in (13.5, 14.003, 14.5, 15.003, 12.77, 16.0):
+      with self.subTest(moment=moment):
+        to_it = scene.travel_to(metrics.ns_of(moment), once=True)
+        np.testing.assert_allclose(scene.travel_to(metrics.ns_of(moment)), to_it, rtol=0.0, atol=1e-10)
+        for i in (0, 700, 1276, 1349, 1399, 1400, 1450, 1500, 1501, len(grid_ns) - 1):
+          self.assertEqual(float(to_it[i]), scene.room_from(int(grid_ns[i]), metrics.ns_of(moment)))
+        self.assertEqual(scene.room_from(metrics.ns_of(moment), metrics.ns_of(moment)), 0.0)
+    self.assertEqual(scene.room_from(metrics.ns_of(14.003), metrics.ns_of(15.003)), 0.0625)
+    self.assertEqual(scene.room_from(metrics.ns_of(15.003), metrics.ns_of(14.003)), -0.0625)
+    self.assertEqual(scene.room_from(metrics.ns_of(13.5), metrics.ns_of(16.0)), 0.0625)
+
+
+class TestATakeoverIsWhereAFixtureIsAskedToPutIt(unittest.TestCase):
+  """The fixtures of the classes above that put a takeover between two steps: the takeover the gate finds is at the
+  moment the fixture was asked for, to the nanosecond, 0.1 ms after a step and 0.1 ms before one included. (One
+  of them looked for a sample at that time with a relative tolerance, and a takeover asked for at 12.5501 s
+  was one at 12.56 s.)"""
+  TIMES = (12.6, 12.595, 12.5501, 12.5999, 12.549, 12.591)
+
+  def test_the_radar_fixtures(self):
+    one, other = TestTheGapATakeoverEndsWithIsTheRangeInForceThere(), TestWhatTheRadarShowedUpToATakeoverIsOneBodyOfEvidence()
+    for at in self.TIMES:
+      with self.subTest(at=at):
+        for distance in (True, False):
+          sc, arrays, _ = one.taken_over(distance, press_at=None if at == 12.6 else at)
+          self.assertEqual(metrics.Scene(Signals(arrays), sc).takeover_ns, metrics.ns_of(at))
+        for named in other.NAMED:
+          for rest_later in (False, True):
+            sc, arrays = other.taken_over(named, take=at, rest_later=rest_later)
+            self.assertEqual(metrics.Scene(Signals(arrays), sc).takeover_ns, metrics.ns_of(at))
+    sc, arrays = other.taken_over(("distance",), take=12.549, end=12.5495, moved={12.55: 12.548})
+    scene = metrics.Scene(Signals(arrays), sc)
+    self.assertEqual((scene.takeover_ns, float(scene.grid[-1])), (metrics.ns_of(12.549), 12.54))
+    self.assertEqual(int(np.isclose(arrays["log/radarState/t"], 12.548, rtol=0.0, atol=1e-9).sum()), 1)
+
+  def test_the_fixture_of_the_named_room(self):
+    for cls in (TestTheRoomAManifestNamesAtATakeoverIsReckonedAtTheTakeover, TestTheGapATakeoverBeforeARestEndsWithIsTheGapAtTheTakeover):
+      case = cls()
+      for at in self.TIMES:
+        with self.subTest(cls=cls.__name__, at=at):
+          sc, arrays = case.taken_over(0.1, 2.9, take=at)
+          self.assertEqual(metrics.Scene(Signals(arrays), sc).takeover_ns, metrics.ns_of(at))
+      for timing, where in TestTheRoomAManifestNamesAtATakeoverIsReckonedAtTheTakeover.TIMINGS.items():
+        with self.subTest(cls=cls.__name__, timing=timing):
+          sc, arrays = case.taken_over(0.1, 2.9, **where)
+          self.assertEqual(metrics.Scene(Signals(arrays), sc).takeover_ns, metrics.ns_of(where.get("take", 12.6)))
