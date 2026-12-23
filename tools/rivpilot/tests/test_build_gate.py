@@ -19266,6 +19266,85 @@ class TestAStopIsClearedForAReleaseTheSameWhereverItsWindowEnds(unittest.TestCas
       if (sent, by) == (13.174, 1.50):
         self.assertEqual(further, {0.50002})
 
+  def test_the_truck_may_stand_from_the_cars_last_sample_on_however_many_steps_that_is(self):
+    """What the car's samples leave open begins at the last sample the car itself sent before the rest: a step
+    of the grid is no sample. And the truck taken as standing stands from then on, over every step and part
+    of a step up to the moment, not in the moment's own step alone.
+
+    The rest is at 13.185 s and the car sent nothing at 13.18 s: its last sample before the rest is that of
+    13.17 s. The baseline and the candidate both brake harder until they stand; the candidate was faster for
+    one step at 9.17 s, faster and slower again by a second later (0.49 m/s for 1.02 s in all: 0.4998 m), and
+    moves again from 13.17 s. The radar shows 2.5 m. How much further in the candidate is, worked out here:
+    0.4998 m, what the one step gave, and what it has moved since 13.17 s. Under way, what the one step gave is
+    taken off again as that step becomes four seconds old, as far as the candidate moves forward meanwhile.
+
+    - The message at 13.174 s, the candidate at 0.02 m/s: 0.500020 m standing, 0.499964 m under way.
+    - The message at 13.184 s, in the next step, the candidate at 0.01 m/s: 0.500080 m and 0.499980 m.
+    - Two samples not sent, the rest at 13.195 s and the message at 13.194 s, three steps on.
+    No release in any window; with less from the one step it stays within half a metre and passes. With the
+    sample of 13.18 s sent, the message of 13.174 s is before the car's last sample and is read one way; so is
+    one at the last sample itself. With the steps 2 ms and half a step off, the windows have one number."""
+    both = (((11.0, 13.17, -0.25),),)
+    standing = "at the moments, standing"
+    late = {"rest": 13.185, "off": 13.188}
+    later = {"rest": 13.195, "off": 13.198}
+    cases: tuple[tuple, ...] = (  # (the stop, samples not sent, the message, the one step, the last request, m/s since 13.17 s, the letters)
+      (late, (13.18,), 13.174, 1.50, (13.17, 13.20, 2.10), 0.02, "FFFFPIFF"),
+      (late, (13.18,), 13.174, 1.20, (13.17, 13.20, 2.10), 0.02, "FFFFPPFF"),
+      (late, (), 13.174, 1.50, (13.17, 13.20, 2.10), None, "FFFFPPFF"),
+      (late, (13.18,), 13.184, 1.50, (13.17, 13.18, 1.10), 0.01, "FFFFPIFF"),
+      (late, (13.18,), 13.184, 0.60, (13.17, 13.18, 1.10), 0.01, "FFFFPPFF"),
+      (late, (13.18,), 13.17, 1.50, (13.17, 13.18, 1.10), 0.01, "FFFFPPFF"),
+      (later, (13.18, 13.19), 13.194, 1.00, (13.17, 13.18, 0.60), 0.005, "FFFFPIFF"))
+
+    def judged(how, omit, sent, by, last, where, **more):
+      """(the letters, the result of a declared release, the readings of both builds): the verdicts first"""
+      sc, recorded = self.stop(gap=3.5, shown=((sent, 2.5),), **how, **where, **more)
+      for gone in omit:  # (a sample the car did not send)
+        keep = np.abs(recorded["log/carState/t"] - gone) > 1e-9
+        self.assertEqual(int((~keep).sum()), 1)
+        for key in [key for key in recorded if key.startswith("log/carState/")]:
+          recorded[key] = recorded[key][keep]
+      candidate = (*both, *self.EARLIER.pair(9.17, by), ((9.20, 9.70, 1.08),), ((10.22, 10.72, -1.08),), (last,))
+      base, cand = self.build(recorded, both), self.build(recorded, candidate)
+      results = {(bool(d), s, r): evaluate(sc, base, cand, declared=d, strict=s, release=r, commits=self.COMMITS) for d, s, r in EVERY_MODE}
+      letters = "".join(results[mode]["verdict"][0] for mode in self.ORDER)
+      theirs = {who: metrics.clearance_readings(Signals(arrays), sc, self.SETTINGS) for who, arrays in (("baseline", base), ("candidate", cand))}
+      return letters, results[(True, False, True)], theirs
+
+    for how, omit, sent, by, last, speed, letters in cases:
+      ends = how["off"] + 0.0005
+      windows = {"ends 0.5 ms after the moving off": {"end": ends}, "ends at the step after": {"end": round(ends + 0.0015, 3)}, "to 13.3 s": {}}
+      for window, where in windows.items():
+        with self.subTest(sent=sent, by=by, omit=omit, window=window):
+          got, released, theirs = judged(how, omit, sent, by, last, where)
+          self.assertEqual(got, letters)
+          self.assertNotIn(standing, theirs["baseline"])
+          at_it = theirs["baseline"]["at the moments"]["lead_gap_min_m"]
+          under_way = at_it - theirs["candidate"]["at the moments"]["lead_gap_min_m"]
+          self.assertLess(under_way, 0.5)
+          if speed is None:
+            self.assertNotIn(standing, theirs["candidate"])
+            continue
+          gave = (by - 0.1) * 0.01  # m/s for the one step of 9.17 s
+          since = sent - 13.17
+          further = 0.4998 + gave * 0.01 + speed * since
+          self.assertAlmostEqual(at_it - theirs["candidate"][standing]["lead_gap_min_m"], further, places=9)
+          self.assertAlmostEqual(under_way, further - min(gave, speed) * min(since, 0.01), places=9)
+          self.assertEqual(further > 0.5, letters[self.RELEASE] == "I")
+          if letters[self.RELEASE] == "I":
+            self.assertIn("with the recorded truck taken as standing from the car's last sample before its rest", released["inconclusive"][0])
+    # (the steps 2 ms and half a step off: the car's last sample before the rest is inside a step, or between two)
+    for start, short in ((0.002, 13.1885), (0.005, 13.1885)):
+      once = []
+      for where in ({"end": short}, {}):
+        with self.subTest(start=start, **where):
+          got, _, theirs = judged(late, (13.18,), 13.184, 1.50, (13.17, 13.18, 1.10), where, start=start)
+          self.assertEqual(got, "FFFFPIFF")
+          once.append(theirs["baseline"]["at the moments"]["lead_gap_min_m"] - theirs["candidate"][standing]["lead_gap_min_m"])
+          self.assertGreater(once[-1], 0.5)
+          self.assertAlmostEqual(once[-1], once[0], places=12)
+
   def test_where_there_is_one_reading_nothing_is_asked_twice(self):
     """A rest on a step with no moving off, and a message of the radar on a step: beside what the window measures
     there is the stop at its moments and no other reading. And what was let go is asked for as it was, by the

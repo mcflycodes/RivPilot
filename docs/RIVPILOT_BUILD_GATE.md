@@ -1387,8 +1387,11 @@ What this does and does not do:
   is, which begins before the rest. A moment in that step and before the rest is under way, as it is in a
   window that goes on; a moment after the rest, and the moment the hold ends at, are at rest.
 - **A moment the car's samples leave open is read both ways.** The car says in samples whether the truck
-  moves. From its last sample before the rest to the rest nothing says when the truck came to rest. A step, a
-  message of the radar or the rest in that stretch is read as under way, as above, and as at rest as well,
+  moves. From its last sample before the rest to the rest nothing says when the truck came to rest. That is
+  the last sample the car itself sent and vouches for: a step of the grid is no sample, and where the car
+  sent nothing for a step or more the stretch is as long as that. A step, a
+  message of the radar or the rest in that stretch is read as under way, as above, and as at rest as well:
+  standing from that last sample on, over every step and part of a step up to the moment,
   which leaves less room where a build has ground from before it last stood still. Where the two differ, the
   second is a reading of its own (`at the moments, standing`), asked like the others, for both builds: one
   that does not differ is read as at its moments. A miss the baseline has as well is still passed by each
@@ -1866,7 +1869,10 @@ rates the build falls behind at, a micrometre either side of three metres, and w
 half a step off; a candidate further in than a baseline that stands, by 0.499964 m under way and
 0.500020 m at rest 1 ms before the rest, is `INVALID` for release in every window, with either side of
 half a metre at both moments, and passes with nothing gained before it stood or at the car's last sample
-before the rest; and 77 stops,
+before the rest; with a sample of the car not sent before the rest the stretch begins at the last one
+sent, and a message one step and three steps into it has the candidate 0.500080 m and 0.500010 m further
+in with the truck standing throughout, against figures worked out in the test, either side of half a
+metre, and with the steps 2 ms and half a step off; and 77 stops,
 with the earlier ones, have every figure to the last digit as the code before had it, and every verdict
 in all eight modes the same or a release that passed and is `INVALID`, seventeen of them; and
 the time to the vehicle and the braking needed are, to the last digit, what the

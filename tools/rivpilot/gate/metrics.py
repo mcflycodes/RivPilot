@@ -1649,6 +1649,9 @@ class Ending(NamedTuple):
   slowest: float  # m/s, the lowest speed the car said from the step up to the moment (Scene.slowest_in)
   covered: float  # m the recorded truck travelled from the step to the moment
   at_rest: bool   # whether the recorded truck has come to rest by the moment
+  # ns from which the recorded truck is taken as standing already, in a reading of its own: every step and
+  # every part of a step from then on is followed as at rest (stop_metrics, the stop at its moments)
+  standing_from: int | None = None
 
 
 def projected(scene: Scene, request: np.ndarray, ending: Ending | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -1854,8 +1857,10 @@ def followed(scene: Scene, extra_speed: np.ndarray, ending: Ending | None = None
   out = np.zeros(len(extra_speed))
   taken = np.zeros(len(extra_speed))
   so_far, stood = 0.0, -1
+  stamps = ns(scene.grid) if ending is not None and ending.standing_from is not None else None
   for k in range(len(extra_speed) if ending is None else ending.step + 1):
     lasts, moved, resting = DT, step[k], k >= resting_from
+    under_way = None  # (s of the step before the truck is taken as standing, where that begins inside the step)
     if ending is not None and k == ending.step:
       # Whether the truck is at rest in the part of the step is said by the moment (ending.at_rest), and by the
       # step only where the step itself begins at the rest or after it. The step that stands for the rest
@@ -1864,11 +1869,25 @@ def followed(scene: Scene, extra_speed: np.ndarray, ending: Ending | None = None
       # at rest in such a window and as under way in one that goes on, the same moment of the same stop.
       begun = scene.rest_ns is None or int(ns(scene.grid)[k]) >= int(scene.rest_ns)
       lasts, moved, resting = ending.lasts, ending.covered, (resting and begun) or ending.at_rest
+    if ending is not None and ending.standing_from is not None and stamps is not None and not resting:
+      begins = int(stamps[k])
+      if ending.standing_from <= begins:
+        resting = True
+      elif ending.standing_from < begins + int(round(lasts * 1e9)):
+        under_way = (ending.standing_from - begins) / 1e9
     gained = extra_speed[k] * lasts
     dropped = extra_speed[k - n] * DT if k >= n else 0.0
     if dropped > 0.0:
       dropped = extra_speed[k - n] * lasts
-      dropped = 0.0 if resting and stood > k - n else min(dropped, max(moved + gained, 0.0))
+      if resting and stood > k - n:
+        dropped = 0.0
+      elif under_way is not None and ending is not None and ending.standing_from is not None and stamps is not None and stood > k - n:
+        # (taken off for the part of the step before the truck is taken as standing, as far as the build moves
+        #  forward in that part, and not after it)
+        moved_before = scene.covered(int(stamps[k]), ending.standing_from)
+        dropped = min(extra_speed[k - n] * under_way, max(moved_before + extra_speed[k] * under_way, 0.0))
+      else:
+        dropped = min(dropped, max(moved + gained, 0.0))
     so_far += gained - dropped
     out[k] = so_far
     taken[k] = dropped
@@ -2399,7 +2418,8 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
           # says when in between it came to rest. A moment in that stretch is read both ways. As under way, above
           # all. And as at rest (`standing`): ground the build covered before it last stood still is then not
           # taken off it, which leaves less room. Where the two differ, the second is a reading of its own.
-          marks = scene._along[0]
+          # (the car's own samples that are vouched for, at the times it sent them: a step of the grid is no sample)
+          marks = np.sort(ns(sig.raw("log", "carState", "t")[0][vouched(sig, "log", "carState")]))
           before_rest = None if scene.rest_ns is None else int(np.searchsorted(marks, int(scene.rest_ns), side="left")) - 1
           said_last = None if before_rest is None or before_rest < 0 else int(marks[before_rest])
 
@@ -2411,7 +2431,8 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
             if k < 0:
               return entry
             begins = int(stamps[k])
-            taken = Ending(k, (moment - begins) / 1e9, scene.slowest_in(begins, moment), scene.covered(begins, moment), True)
+            # (standing from the car's last sample before the rest on: every step and part of a step since)
+            taken = Ending(k, (moment - begins) / 1e9, scene.slowest_in(begins, moment), scene.covered(begins, moment), False, said_last)
             _, travel_to, _, gone_to = projected(scene, request, taken)
             return room - float(travel_to[k]), room - (float(travel_to[k]) + float(gone_to[k])), free
 
