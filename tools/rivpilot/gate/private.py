@@ -1,0 +1,60 @@
+"""What the gate writes is its user's alone.
+
+A report, a kept replay, a worker's log and the job a worker reads hold what a recorded drive holds: how the truck
+was driven, the device's parameters, the names the user gave their scenarios. A shell's usual umask (022) makes
+every new file readable, and every new directory listable, by everyone on the host. So the gate does not leave it
+to the umask: every directory it makes can be entered, listed and written by its owner only, and every file it
+makes can be read and written by its owner only. That goes for what is kept between runs and for what is only
+there while a run lasts (a file written beside the one it replaces, a worker's own directory) alike.
+
+Only what the gate makes. A directory that is there already is the user's, or an earlier run's: it keeps the mode
+it has, and so does a file that is opened and not made. The gate changes the mode of nothing it finds; a file it
+replaces (a report, a kept result) is a new file, made as above. open_to_others() says when a directory the gate
+was given is open to others, so a run can say so and leave the decision with the user.
+"""
+import os
+import stat
+from pathlib import Path
+
+DIRECTORY, FILE = 0o700, 0o600
+
+
+def owner_only(path, flags):
+  """An opener for open(): a file this call makes is made for its owner alone, whatever the umask. One that is
+  there already is opened as it is and keeps its mode."""
+  return os.open(path, flags, FILE)
+
+
+def make_dir(path) -> None:
+  """A new directory for its owner alone. One that is there already is an error (FileExistsError), as with mkdir."""
+  os.mkdir(path, DIRECTORY)
+
+
+def make_dirs(path) -> None:
+  """The directory, and every directory above it that is not there yet, each made for its owner alone. A
+  directory that is there already, this one or one above it, is left as it is."""
+  path = Path(path)
+  if path.is_dir():
+    return
+  if path.parent != path:
+    make_dirs(path.parent)
+  try:
+    os.mkdir(path, DIRECTORY)
+  except FileExistsError:
+    if not path.is_dir():  # (made by another run in the meantime: theirs, and as private as ours would be)
+      raise
+
+
+def write_bytes(path, data: bytes) -> None:
+  with open(path, "wb", opener=owner_only) as f:
+    f.write(data)
+
+
+def open_to_others(path) -> str | None:
+  """The mode of a directory or file that its group or everyone can reach, as text, or None: it is its owner's
+  alone, or it is not there."""
+  try:
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+  except OSError:
+    return None
+  return f"{mode:03o}" if mode & 0o077 else None

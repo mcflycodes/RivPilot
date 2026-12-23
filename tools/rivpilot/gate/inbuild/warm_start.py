@@ -66,13 +66,19 @@ REPORT: list = [None]
 DECISIONS: list = []
 
 
+def owner_only(path, flags):
+  """An opener for open(): a report this makes is made for its owner alone, whatever the umask (as the worker's
+  own files are; this file is loaded by itself into the replayed processes and imports nothing of the gate)."""
+  return os.open(path, flags, 0o600)
+
+
 def tell(hook, applied, why="", unsettled=False):
   """One line per decision, written at once: the process is killed when the replay ends. unsettled: the
   replay did not start in the state the recording shows, and the gate cannot say that this is the build's doing."""
   decision = {"hook": hook, "applied": bool(applied), "why": why, **({"unsettled": True} if unsettled else {})}
   DECISIONS.append(decision)
   if REPORT[0]:
-    with open(REPORT[0], "a") as f:
+    with open(REPORT[0], "a", opener=owner_only) as f:
       f.write(json.dumps(decision) + "\n")
 
 
@@ -436,7 +442,7 @@ def camera_can(value):
   {"clock": ns} for each time the reader was given, as it was given;
   {"problem": text} for anything that leaves the reader without the recorded input or the replay's clock."""
   def say(line):
-    with open(value["report"], "a") as f:
+    with open(value["report"], "a", opener=owner_only) as f:
       f.write(json.dumps(line) + "\n")
 
   try:

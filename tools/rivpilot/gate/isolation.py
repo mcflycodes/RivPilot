@@ -133,6 +133,13 @@ def replay_places(written: Iterable[str | os.PathLike], needed: Iterable[str | o
   return [*written, *needed, cwd, WRAPPER.parent]
 
 
+def write_token(path: Path, token: str) -> None:
+  """The token a replay's receipt is recognised by, in a file that is its owner's alone whatever the umask (as
+  everything the gate writes: see private.py)."""
+  with open(path, "w", opener=lambda name, flags: os.open(name, flags, 0o600)) as f:
+    f.write(token)
+
+
 class Sandbox:
   def __init__(self, bwrap: str | None = None, writable: Iterable[str | os.PathLike] = ()):
     """writable: more of the host's /tmp a worker may write besides its own directory. The gate gives none."""
@@ -189,7 +196,7 @@ class Sandbox:
       return None, UNSUPPORTED + str(e)
     spec = {"receipt": str(Path(own) / RECEIPT), "token": secrets.token_hex(16), "host": host,
             "limits": {where: list(limit) for where, limit in LIMITS.items()}, "kept": kept}
-    (Path(own) / "isolation.token").write_text(spec["token"])
+    write_token(Path(own) / "isolation.token", spec["token"])
     cmd = [bwrap, "--unshare-user", "--cap-add", "CAP_SYS_ADMIN", "--unshare-pid", "--die-with-parent", "--dev-bind", "/", "/", "--proc", "/proc"]
     for where, (size, _) in LIMITS.items():
       cmd += ["--size", str(size), "--tmpfs", where]

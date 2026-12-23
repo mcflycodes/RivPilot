@@ -9,6 +9,7 @@ import secrets as secrets_lib
 from collections import Counter
 from pathlib import Path
 
+from tools.rivpilot.gate import private
 from tools.rivpilot.gate.inbuild.worker import redact, redact_unknown
 
 
@@ -24,12 +25,24 @@ def limit_text(limit) -> str:
   return ", ".join(f"{k} {number(v)}" for k, v in limit.items() if k in ("min", "max")) + (" (optional)" if limit.get("optional") else "")
 
 
+def on_the_road_text(miss) -> str:
+  """A limit missed in the recording: by which build, and by whose read of the recording where that is not plain."""
+  text = f"{miss['metric']} {number(miss['value'])} (made by the {miss['by']}"
+  if miss.get("conflict"):
+    # the two builds do not read the recording the same: what each reads is said, and the miss is kept
+    reads = ", ".join(f"the {role} reads {number(value)}" for role, value in sorted(miss.get("read", {}).items()))
+    text += f"; the two builds read the recording differently: {reads}"
+  elif miss.get("read_by") and miss["read_by"] != miss["by"]:
+    text += f", as the {miss['read_by']} read the recording"
+  return text + ")"
+
+
 def reason(result) -> str:
   parts = []
   if result.get("error"):
     # what the truck did on the road is said even when nothing could be replayed
     on_the_road = result.get("recorded_out_of_bounds", [])
-    road = "; out of bounds in the recording: " + ", ".join(f"{m['metric']} {number(m['value'])} (made by the {m['by']})" for m in on_the_road)
+    road = "; out of bounds in the recording: " + ", ".join(on_the_road_text(m) for m in on_the_road)
     return result["error"] + (road if on_the_road else "")
   if result.get("invalid"):
     parts.append("cannot be judged: " + "; ".join(result["invalid"][:2]) + (f" (and {len(result['invalid']) - 2} more)" if len(result["invalid"]) > 2 else ""))
@@ -43,7 +56,7 @@ def reason(result) -> str:
     parts.append("out of bounds on the baseline too, and worse: " + ", ".join(worsened))
   on_the_road = result.get("recorded_out_of_bounds", [])
   if on_the_road:
-    parts.append("out of bounds in the recording: " + ", ".join(f"{m['metric']} {number(m['value'])} (made by the {m['by']})" for m in on_the_road))
+    parts.append("out of bounds in the recording: " + ", ".join(on_the_road_text(m) for m in on_the_road))
   known = [m for m in result["existing"] if m not in worsened]
   if known:
     parts.append("out of bounds on the baseline too: " + ", ".join(known))
@@ -159,7 +172,7 @@ def pair_problem(out_dir: Path) -> str | None:
   read under the lock they are replaced under."""
   json_path, md_path = out_dir / "report.json", out_dir / "report.md"
   try:
-    with open(out_dir / ".report.lock", "a") as lock:
+    with open(out_dir / ".report.lock", "a", opener=private.owner_only) as lock:
       fcntl.flock(lock, fcntl.LOCK_EX)
       try:
         data, text = json_path.read_bytes(), md_path.read_text()
@@ -195,7 +208,7 @@ def write(report, out_dir: Path, secrets=(), unknown=False) -> tuple[Path, Path]
   beside the old report.md. Nothing can prevent that; it can be seen: report.md names the digest of the
   report.json it was written with, and pair_problem() checks it. report.md is written from the bytes of
   report.json and from nothing else, so pair_problem() can also check that it still says what they hold."""
-  out_dir.mkdir(parents=True, exist_ok=True)
+  private.make_dirs(out_dir)  # (its owner's alone where this makes it; a directory that is there is left as it is)
   json_path, md_path = out_dir / "report.json", out_dir / "report.md"
   data = json.dumps(clean(report, secrets, unknown), indent=1, sort_keys=True, allow_nan=False).encode()
   text = text_for(data)
@@ -203,8 +216,8 @@ def write(report, out_dir: Path, secrets=(), unknown=False) -> tuple[Path, Path]
   staged = [(out_dir / f".{path.name}.{own}.tmp", path, content) for path, content in ((json_path, data), (md_path, text.encode()))]
   try:
     for tmp, _, content in staged:
-      tmp.write_bytes(content)
-    with open(out_dir / ".report.lock", "a") as lock:
+      private.write_bytes(tmp, content)  # (a report is a new file each time, its owner's alone)
+    with open(out_dir / ".report.lock", "a", opener=private.owner_only) as lock:
       fcntl.flock(lock, fcntl.LOCK_EX)
       try:
         for tmp, path, _ in staged:

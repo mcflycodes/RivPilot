@@ -160,11 +160,18 @@ def redact_all(value, secrets=(), hide=None):
   return value
 
 
+def owner_only(path, flags):
+  """An opener for open(): a file this makes is made for its owner alone, whatever the umask. What a replay
+  writes holds what a recorded drive holds, and is not for everyone on the host to read (see gate/private.py,
+  which this file cannot import: it runs by itself in the build's tree)."""
+  return os.open(path, flags, 0o600)
+
+
 def write_atomic(path, data):
   """The file appears complete or not at all."""
   path = Path(path)
   tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-  with open(tmp, "wb") as f:
+  with open(tmp, "wb", opener=owner_only) as f:
     f.write(data)
     f.flush()
     os.fsync(f.fileno())
@@ -1232,7 +1239,9 @@ def merge_stage(arrays, new, names):
 def run(job):
   t_start = time.monotonic()
   out_dir = Path(job["out_dir"])
-  out_dir.mkdir(parents=True, exist_ok=True)
+  for missing in [p for p in (out_dir, *out_dir.parents) if not p.exists()][::-1]:
+    with contextlib.suppress(FileExistsError):
+      missing.mkdir(mode=0o700)  # (its owner's alone where this makes it: the runner makes it so before the worker starts)
   # nothing of an earlier run may be taken for this one's result
   for stale in ("signals.npz", "recording.npz", RECEIPT, "meta.json"):
     (out_dir / stale).unlink(missing_ok=True)
@@ -1318,7 +1327,8 @@ def run(job):
     meta["error"] = hide(f"{type(e).__name__}: {e}", secrets)
     meta["traceback"] = hide(traceback.format_exc(), secrets)
     for name, captured in stderr_store.items():
-      (out_dir / f"{name}.stderr.txt").write_text(hide(captured.get("err", "")[-20000:], secrets))
+      with open(out_dir / f"{name}.stderr.txt", "w", opener=owner_only) as kept:
+        kept.write(hide(captured.get("err", "")[-20000:], secrets))
   meta["seconds"] = round(time.monotonic() - t_start, 1)
   # last, and in one step: a worker that dies before this line leaves no result at all
   write_atomic(out_dir / "meta.json", json.dumps(redact_all(meta, secrets, hide), indent=1, sort_keys=True).encode())
@@ -1331,7 +1341,8 @@ RECEIPT = "recording.json"
 def save_arrays(out_dir, name, arrays):
   """Write the arrays under name, whole or not at all, and return the digest of the file."""
   tmp = out_dir / f".{name}.{os.getpid()}.tmp.npz"
-  np.savez_compressed(tmp, **arrays)
+  with open(tmp, "wb", opener=owner_only) as f:
+    np.savez_compressed(f, **arrays)
   digest_ = hashlib.sha256(tmp.read_bytes()).hexdigest()
   os.replace(tmp, out_dir / name)
   return digest_

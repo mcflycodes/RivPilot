@@ -107,7 +107,8 @@ def confirm(spec):
 
 def write_receipt(spec, **found):
   path = spec["receipt"]
-  with open(path + ".part", "w") as f:
+  # (its owner's alone, whatever the umask: it stands beside the job and the result in the replay's directory)
+  with open(path + ".part", "w", opener=lambda name, flags: os.open(name, flags, 0o600)) as f:
     json.dump(dict(found, token=spec["token"]), f)
     f.flush()
     os.fsync(f.fileno())

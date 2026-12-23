@@ -377,31 +377,89 @@ def same_commit(a: str | None, b: str | None) -> bool:
   return min(len(a), len(b)) >= MIN_COMMIT and (a.startswith(b) or b.startswith(a))
 
 
-def recorded_checks(scenario: Mapping, manifest: Mapping, recorded: Mapping, commits: Mapping[str, str | None]) -> list[dict]:
-  """The limits on what the truck did in the recording, for the build that made it."""
+ROLES = ("baseline", "candidate")
+
+
+def differ(a, b) -> bool:
+  """Two reads of one value of the recording that are not the same: two numbers, or a number and none."""
+  return finite(a) != finite(b) or (finite(a) and a != b)
+
+
+def recorded_checks(scenario: Mapping, manifest: Mapping, reads: Mapping[str, Mapping], commits: Mapping[str, str | None]) -> list[dict]:
+  """The limits on what the truck did in the recording, for the build that made it.
+
+  reads: what each build's replay output says the recording holds (role -> recorded metrics). The recording is
+  one, but each build decodes it for itself, and the two do not have to agree. The build that made the
+  recording is held to what it reads of it itself: what happened on the road with that build is not the other
+  build's to say. Where only one build has an output, that read stands for the recording. Where the two reads
+  of a limit's value differ, the check says so ("conflict", with both reads): see misses()."""
   recorded_by = scenario.get("recorded_commit")
-  by_candidate = same_commit(recorded_by, commits.get("candidate"))
-  by_baseline = same_commit(recorded_by, commits.get("baseline"))
+  made = {role: same_commit(recorded_by, commits.get(role)) for role in ROLES}
   checks = []
   for name, limit in merged_bounds(RECORDED_BOUNDS, manifest, scenario, "recorded_bounds").items():
-    value = recorded.get(name)
-    result = check_bound(value, limit)
-    checks.append({"metric": name, "limit": dict(limit), "baseline": value if by_baseline else None, "candidate": value if by_candidate else None,
-                   "recorded": value, "on": "recording", "baseline_status": result if by_baseline else "not this build",
-                   "status": result if by_candidate else "not this build", "worsened": False})
+    own = {role: reads[role].get(name) for role in ROLES if reads.get(role) is not None}
+    value = {role: own[role] if role in own else next(iter(own.values()), None) for role in ROLES}
+    reader = {role: role if role in own else next(iter(own), None) for role in ROLES}
+    # (the recording as the report shows it: by the build that made it, the candidate where both or neither did)
+    shown = "baseline" if made["baseline"] and not made["candidate"] else "candidate"
+    check = {"metric": name, "limit": dict(limit), "baseline": value["baseline"] if made["baseline"] else None,
+             "candidate": value["candidate"] if made["candidate"] else None, "recorded": value[shown], "on": "recording",
+             "baseline_status": check_bound(value["baseline"], limit) if made["baseline"] else "not this build",
+             "status": check_bound(value["candidate"], limit) if made["candidate"] else "not this build", "worsened": False}
+    if any(made[role] and reader[role] not in (role, None) for role in ROLES):
+      check["read_by"] = {role: reader[role] for role in ROLES if made[role]}
+    if len(own) == 2 and differ(own["baseline"], own["candidate"]):
+      check["conflict"], check["read"] = True, dict(own)
+    checks.append(check)
   return checks
 
 
 def misses(checks: list[dict]) -> list[dict]:
-  return [{"metric": c["metric"], "by": role, "value": c["recorded"], "limit": c["limit"]}
-          for c in checks if c["on"] == "recording"
-          for role, status in (("baseline", c["baseline_status"]), ("candidate", c["status"])) if status == "fail"]
+  """The limits the truck missed in the recording, for each build that made it.
+
+  A miss the build that made the recording reads of it is kept as that build reads it. Where the two builds read
+  the recording differently, a miss that either read shows is kept: the one read does not take back what the
+  other found on the road, whichever of the two is the newer build, and whatever becomes of the scenario. Such a
+  miss is labelled: "conflict", both reads ("read"), and the build whose read shows it ("read_by"). A miss taken
+  from the other build's output because the build that made the recording has none says so as well ("read_by")."""
+  out = []
+  for c in checks:
+    if c["on"] != "recording":
+      continue
+    for role, status in (("baseline", c["baseline_status"]), ("candidate", c["status"])):
+      if status == "not this build":
+        continue
+      reads = c.get("read", {})
+      # what this build is held to first (its own read, or the only one there is), then the other build's
+      first = c.get("read_by", {}).get(role, role)
+      for reader, value in ((first, c[role]), *((other, v) for other, v in reads.items() if other != first)):
+        if check_bound(value, c["limit"]) == "fail":
+          miss = {"metric": c["metric"], "by": role, "value": value, "limit": c["limit"]}
+          if c.get("conflict"):
+            miss |= {"conflict": True, "read": dict(reads), "read_by": reader}
+          elif reader != role:
+            miss["read_by"] = reader
+          out.append(miss)
+          break
+  return out
 
 
-def recorded_out_of_bounds(scenario: Mapping, manifest: Mapping, sig: Signals, commits: Mapping[str, str | None] | None = None) -> list[dict]:
-  """The limits the truck missed in the recording, from one replay output alone: its recorded side is all
-  this reads. For a scenario whose replays cannot be compared."""
-  return misses(recorded_checks(scenario, manifest, metrics.recorded_metrics(sig, scenario), commits or {}))
+def read_differently(checks: list[dict]) -> list[str]:
+  """Why a scenario whose two builds read a limited value of the recording differently is not judged."""
+  return [f"the two builds read {c['metric']} of the recording differently: the baseline {said(c['read']['baseline'])}, "
+          + f"the candidate {said(c['read']['candidate'])}"
+          for c in checks if c["on"] == "recording" and c.get("conflict")
+          and (c["baseline_status"], c["status"]) != ("not this build", "not this build")]  # (a limit some build of the run is held to)
+
+
+def said(value) -> str:
+  return f"{value:.6g}" if finite(value) else "nothing"
+
+
+def recorded_out_of_bounds(scenario: Mapping, manifest: Mapping, reads: Mapping[str, Signals], commits: Mapping[str, str | None] | None = None) -> list[dict]:
+  """The limits the truck missed in the recording, from the replay outputs there are (role -> signals): their
+  recorded side is all this reads. For a scenario whose replays cannot be compared."""
+  return misses(recorded_checks(scenario, manifest, {role: metrics.recorded_metrics(sig, scenario) for role, sig in reads.items()}, commits or {}))
 
 
 def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals, declared: list[Mapping],
@@ -427,7 +485,8 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
   lost: dict[str, int] = {}
   paired = metrics.paired(base, cand, scenario, lost=lost)[0]
   invalid += lost_frames(lost, "the two builds")
-  recorded = metrics.recorded_metrics(cand, scenario)
+  # (what each build reads of the recording: the build that made it is held to its own read, see recorded_checks)
+  reads = {"baseline": metrics.recorded_metrics(base, scenario), "candidate": metrics.recorded_metrics(cand, scenario)}
 
   rows = []
   # a metric only one build has is compared too: it is there for one and missing for the other
@@ -468,7 +527,13 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
       check["worsened"] = beyond(c, limit) - beyond(b, limit) > tolerances.get(name, 0.0)
     checks.append(check)
   recorded_by = scenario.get("recorded_commit")
-  checks += recorded_checks(scenario, manifest, recorded, commits)
+  checks += recorded_checks(scenario, manifest, reads, commits)
+  # the recording as the build that made it reads it (the candidate where both builds or neither made it)
+  read_by = "baseline" if same_commit(recorded_by, commits.get("baseline")) and not same_commit(recorded_by, commits.get("candidate")) else "candidate"
+  recorded = reads[read_by]
+  # A value of the recording that a limit is held on, and that the two builds read differently, is not a value
+  # the scenario can be judged on. What either read found on the road is kept all the same (misses).
+  invalid += read_differently(checks)
   if same_commit(recorded_by, commits.get("baseline")) and same_commit(recorded_by, commits.get("candidate")) \
      and str(commits.get("baseline")).lower() != str(commits.get("candidate")).lower():
     invalid.append("recorded_commit names both builds, and they are not the same commit: give more of the hash")
@@ -537,6 +602,6 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
     "existing": existing,
     "worsened": worsened,
     "recorded_out_of_bounds": recorded_out,
-    "metrics": rows, "checks": checks, "recorded": recorded, "fidelity": fidelity,
+    "metrics": rows, "checks": checks, "recorded": recorded, "recorded_read_by": read_by, "fidelity": fidelity,
     "fidelity_established": established, "fidelity_not_established": why_not,
   }

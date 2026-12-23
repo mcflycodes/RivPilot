@@ -36,7 +36,7 @@ ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
   sys.path.insert(0, str(ROOT))
 
-from tools.rivpilot.gate import compare, isolation, manifest as manifest_lib, report as report_lib
+from tools.rivpilot.gate import compare, isolation, manifest as manifest_lib, private, report as report_lib
 from tools.rivpilot.gate.inbuild.worker import KEEP_OUT_LINE, READ_LINE, RECEIPT, SECRETS_LINE, redact, redact_unknown
 from tools.rivpilot.gate.metrics import Signals
 from tools.rivpilot.gate.wire import WIRE_PROFILES
@@ -351,10 +351,11 @@ def read_signals(path: Path, expected: str | None) -> bytes | None:
 
 
 def write_whole(path: Path, data: bytes) -> None:
-  """The file appears complete or not at all, whoever else is writing beside it."""
+  """The file appears complete or not at all, whoever else is writing beside it. It is a new file each time,
+  its owner's alone (private.py), also while it is being written beside the one it replaces."""
   tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
   try:
-    tmp.write_bytes(data)
+    private.write_bytes(tmp, data)
     os.replace(tmp, path)
   finally:
     tmp.unlink(missing_ok=True)
@@ -384,7 +385,7 @@ def directory_name(scenario_id: str) -> str:
 def published(out_dir: Path):
   """Sole access to what is kept for one replay between runs: the result and its signals are read, replaced and
   removed as a pair, also when another run of the gate uses the same work directory at the same time."""
-  with open(out_dir / ".lock", "a") as lock:
+  with open(out_dir / ".lock", "a", opener=private.owner_only) as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     try:
       yield
@@ -484,7 +485,7 @@ def copy_redacted(source, log_path: Path, recordings: Recordings, key: tuple | N
   number for. key names the recording, so the run knows whose
   car it was told of."""
   known = False
-  with open(log_path, "w") as log:
+  with open(log_path, "w", opener=private.owner_only) as log:
     try:
       for raw in iter(source.readline, b""):
         line = raw.decode(errors="replace")
@@ -532,7 +533,7 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
   replays the same scenario cannot hand this one its job or its output. What is kept for later runs is written
   once the result has been checked, result and signals as a pair."""
   out_dir = work / build["role"] / directory_name(scenario["id"])
-  out_dir.mkdir(parents=True, exist_ok=True)
+  private.make_dirs(out_dir)  # (each one this makes is its owner's alone; one that is there is left as it is)
   job = {k: scenario[k] for k in ("id", "segments", "window") if k in scenario}
   job.update({k: scenario[k] for k in ("params", "pre_roll_s", "post_roll_s", "warm_start", "car_state_from", "fingerprint") if k in scenario})
   job.update(build=build["label"], wire_profiles=WIRE_PROFILES)
@@ -562,7 +563,7 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
 
   nonce = secrets.token_hex(16)
   own = out_dir / f"run-{nonce}"
-  own.mkdir()
+  private.make_dir(own)  # the worker's own: its job, its log, its result, and whatever else it writes there
   said: dict = {}
   try:
     meta, signals, failure, recorded = replay_in(own, build, job, nonce, timeout_s, recordings, said)
@@ -613,7 +614,7 @@ def identify(build: dict, job: dict, out_dir: Path, timeout_s: float, recordings
     if recordings.knows(key) or recordings.has_none(key):
       return
     own = out_dir / f"identify-{secrets.token_hex(16)}"
-    own.mkdir()
+    private.make_dir(own)
     try:
       # the worker's line with the number is what counts: work_in notes whether it came
       work_in(own, build, {"identify": True, "id": job["id"], "segments": job["segments"], "out_dir": str(own), "tell_runner": True},
@@ -641,7 +642,7 @@ def private_file(path: Path, text: str) -> None:
     os.unlink(path)
   except FileNotFoundError:
     pass
-  with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w") as f:
+  with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, private.FILE), "w") as f:
     f.write(text)
 
 
@@ -807,21 +808,29 @@ def own_recording(scenario: Mapping, builds: Mapping[str, Mapping]) -> bool:
   return bool(made_by) and all(made_recording(scenario, build) for build in builds.values())
 
 
-def recorded_misses(scenario: dict, manifest: dict, metas: list[dict], commits: dict) -> list[dict]:
-  """Limits the truck missed in the recording, from whichever replay of the scenario there is. They are a
-  finding about the road, and one worker that read the recording is enough to make it, also one whose replay
-  failed after that."""
-  for meta in metas:
+def recorded_misses(scenario: dict, manifest: dict, metas: Mapping[str, dict | None], commits: dict) -> list[dict]:
+  """Limits the truck missed in the recording, from the replays of the scenario there are (role -> its result).
+  They are a finding about the road, and one worker that read the recording is enough to make it, also one whose
+  replay failed after that.
+
+  Every output there is is read, and not the first alone: the build that made the recording is held to what it
+  read of it itself, and where the two builds read the recording differently a miss that either read shows is
+  kept and says so (compare.misses). The other build's output does not stand in for it and take the miss away."""
+  reads = {}
+  for role in compare.ROLES:
+    meta = metas.get(role) or {}
     # a whole result, or what a worker that failed later had kept of the recording by itself
     data = meta.get(SIGNALS) if meta.get("status") == "ok" else meta.get(RECORDED)
     if not data:
       continue
     try:
       with np.load(io.BytesIO(data), allow_pickle=False) as arrays:
-        return compare.recorded_out_of_bounds(scenario, manifest, Signals(dict(arrays)), commits)
+        sig = Signals(dict(arrays))
+      compare.recorded_out_of_bounds(scenario, manifest, {role: sig}, commits)  # (an output that cannot be worked on is none)
     except (OSError, ValueError, EOFError, zipfile.BadZipFile):
       continue
-  return []
+    reads[role] = sig
+  return compare.recorded_out_of_bounds(scenario, manifest, reads, commits) if reads else []
 
 
 def load_declarations(args) -> list[Mapping]:
@@ -887,6 +896,13 @@ def main(argv=None) -> int:
   out_dir = Path(args.out).resolve()
   work = Path(args.work).resolve() if args.work else out_dir / "work"
   declared = load_declarations(args)
+  for place in dict.fromkeys((out_dir, work)):
+    # The gate makes what it writes for its owner alone and changes the mode of nothing it finds (private.py):
+    # a directory that was there and is open to others stays open, with whatever earlier runs left in it.
+    mode = private.open_to_others(place)
+    if mode is not None:
+      print(f"note: {place} was there before this run and is open to others (mode {mode}). The gate does not change it: "
+            + "what it writes there now only its owner can read, what was there before is as open as it was", file=sys.stderr, flush=True)
   started = datetime.datetime.now(datetime.UTC)
 
   tasks = [(build, scenario) for scenario in scenarios for build in builds.values()]
@@ -921,7 +937,7 @@ def main(argv=None) -> int:
       mismatch = replay_mismatch(by_task[("baseline", scenario["id"])], by_task[("candidate", scenario["id"])])
       errors = [mismatch] if mismatch else []
     if errors:
-      found = recorded_misses(scenario, manifest, [by_task[("candidate", scenario["id"])], by_task[("baseline", scenario["id"])]], commits)
+      found = recorded_misses(scenario, manifest, {role: by_task[(role, scenario["id"])] for role in builds}, commits)
       results.append({"id": scenario["id"], "kind": scenario["kind"], "verdict": "NOT RUN", "error": "; ".join(errors), "recorded_out_of_bounds": found})
       continue
     try:
@@ -933,7 +949,7 @@ def main(argv=None) -> int:
                                   {role: recording_covers(by_task[(role, scenario["id"])], scenario) for role in builds})
     except (OSError, ValueError, EOFError, zipfile.BadZipFile) as e:
       # one output that cannot be opened does not take what the other shows of the road with it
-      found = recorded_misses(scenario, manifest, [by_task[("candidate", scenario["id"])], by_task[("baseline", scenario["id"])]], commits)
+      found = recorded_misses(scenario, manifest, {role: by_task[(role, scenario["id"])] for role in builds}, commits)
       results.append({"id": scenario["id"], "kind": scenario["kind"], "verdict": "NOT RUN", "error": f"the replay output could not be read: {e}",
                       "recorded_out_of_bounds": found})
       continue
