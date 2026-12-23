@@ -18085,3 +18085,457 @@ class TestWhereAHoldEndsTheGapIsOfThatMomentAndARadarMessageOfItsOwn(unittest.Te
         cases[f"nearer before the rest; {where}; {build}"] = ({"shown": ((rest - 0.003, 3.0005), (rest, 3.006)), **kwargs}, spans)
         cases[f"gap named; {where}; {build}"] = ({"gap": 3.5, **kwargs}, spans)
     return cases
+
+
+# (the time to the vehicle and the braking needed in the fixtures of the class below, by the code before the step a
+# hold ends in was followed to the moment it ends at: frozen at 78894050, to the last digit)
+BRAKING_AFTER_A_HOLD_HAS_ENDED = {
+  "2.7869 m; ends 0.5 ms after the moving off; faster for a step": (4.292805000000013, 1.34190162370091),
+  "2.7869 m; ends 0.5 ms after the moving off; slower": (4.292805000000013, 1.3418616093393023),
+  "2.7869 m; ends 0.5 ms after the moving off; slower for a step": (4.292805000000013, 1.3418215973640117),
+  "2.7869 m; ends 0.5 ms after the moving off; much faster for a step": (4.292805000000013, 1.3419416404490487),
+  "2.7869 m; ends 0.5 ms after the moving off; stood": (4.292805000000013, 1.288309308750433),
+  "2.7869 m; ends 0.5 ms after the moving off; let go as the hold ends": (4.292805000000013, 1.3796406273792665),
+  "2.7869 m; ends 0.5 ms after the moving off; put forward as the hold ends": (4.292805000000013, 1.2615664858296136),
+  "2.7869 m; ends 0.5 ms after the moving off; kept and slower": (4.292805000000013, 1.4157398813923985),
+  "2.7869 m; ends at the step after; faster for a step": (4.292805000000013, 1.34190162370091),
+  "2.7869 m; ends at the step after; slower": (4.292805000000013, 1.3418616093393023),
+  "2.7869 m; ends at the step after; slower for a step": (4.292805000000013, 1.3418215973640117),
+  "2.7869 m; ends at the step after; much faster for a step": (4.292805000000013, 1.3419416404490487),
+  "2.7869 m; ends at the step after; stood": (4.292805000000013, 1.288309308750433),
+  "2.7869 m; ends at the step after; let go as the hold ends": (4.292805000000013, 1.3796406273792665),
+  "2.7869 m; ends at the step after; put forward as the hold ends": (4.292805000000013, 1.2615664858296136),
+  "2.7869 m; ends at the step after; kept and slower": (4.292805000000013, 1.4157398813923985),
+  "2.78689 m; ends at the step after; slower; 0.28 m/s at 13.179 s": (4.292804000000013, 1.3418656106680755),
+  "2.7869 m; ends 13.185 s; faster for a step": (4.292805000000013, 1.34190162370091),
+  "2.7869 m; ends 13.185 s; slower": (4.292805000000013, 1.3418616093393023),
+  "2.7869 m; ends 13.185 s; slower for a step": (4.292805000000013, 1.3418215973640117),
+  "2.7869 m; ends 13.185 s; much faster for a step": (4.292805000000013, 1.3419416404490487),
+  "2.7869 m; ends 13.185 s; stood": (4.292805000000013, 1.288309308750433),
+  "2.7869 m; ends 13.185 s; let go as the hold ends": (4.292805000000013, 1.3796406273792665),
+  "2.7869 m; ends 13.185 s; put forward as the hold ends": (4.292805000000013, 1.2615664858296136),
+  "2.7869 m; ends 13.185 s; kept and slower": (4.292805000000013, 1.4157398813923985),
+  "2.78689 m; ends 13.185 s; slower; 0.28 m/s at 13.179 s": (4.292804000000013, 1.3418656106680755),
+  "2.7869 m; to 13.3 s; faster for a step": (4.292805000000013, 1.34190162370091),
+  "2.7869 m; to 13.3 s; slower": (4.292805000000013, 1.3418616093393023),
+  "2.7869 m; to 13.3 s; slower for a step": (4.292805000000013, 1.3418215973640117),
+  "2.7869 m; to 13.3 s; much faster for a step": (4.292805000000013, 1.3419416404490487),
+  "2.7869 m; to 13.3 s; stood": (4.292805000000013, 1.288309308750433),
+  "2.7869 m; to 13.3 s; let go as the hold ends": (4.292805000000013, 1.3796406273792665),
+  "2.7869 m; to 13.3 s; put forward as the hold ends": (4.292805000000013, 1.2615664858296136),
+  "2.7869 m; to 13.3 s; kept and slower": (4.292805000000013, 1.4157398813923985),
+  "2.78689 m; to 13.3 s; slower; 0.28 m/s at 13.179 s": (4.292804000000013, 1.3418656106680755),
+  "2.7869 m; to 14.0 s; faster for a step": (4.292805000000013, 1.34190162370091),
+  "2.7869 m; to 14.0 s; slower": (4.292805000000013, 1.3418616093393023),
+  "2.7869 m; to 14.0 s; slower for a step": (4.292805000000013, 1.3418215973640117),
+  "2.7869 m; to 14.0 s; much faster for a step": (4.292805000000013, 1.3419416404490487),
+  "2.7869 m; to 14.0 s; stood": (4.292805000000013, 1.288309308750433),
+  "2.7869 m; to 14.0 s; let go as the hold ends": (4.292805000000013, 1.3796406273792665),
+  "2.7869 m; to 14.0 s; put forward as the hold ends": (4.292805000000013, 1.2615664858296136),
+  "2.7869 m; to 14.0 s; kept and slower": (4.292805000000013, 1.4157398813923985),
+  "2.78689 m; to 14.0 s; slower; 0.28 m/s at 13.179 s": (4.292804000000013, 1.3418656106680755),
+  "3.5 m; rest 13.175 off 13.178; faster for a step": (4.364115000000012, 1.2575441404903116),
+  "3.5 m; rest 13.175 off 13.178; put forward as the hold ends": (4.364115000000012, 1.2302801470922906),
+  "3.5 m; rest 13.171 off 13.174; faster for a step": (4.363991000000013, 1.257632500189107),
+  "3.5 m; rest 13.171 off 13.174; put forward as the hold ends": (4.363991000000013, 1.2303176852507756),
+  "3.5 m; rest 13.171 off 13.179; faster for a step": (4.363991000000013, 1.257632500189107),
+  "3.5 m; rest 13.171 off 13.179; put forward as the hold ends": (4.363991000000013, 1.2303176852507756),
+  "3.5 m; rest 13.176 off 13.179; faster for a step": (4.364146000000012, 1.2575220525055921),
+  "3.5 m; rest 13.176 off 13.179; put forward as the hold ends": (4.364146000000012, 1.2302707629105807),
+  "3.5 m; rest 13.17 off 13.173; faster for a step": (4.363960000000013, 1.2576545920539899),
+  "3.5 m; rest 13.17 off 13.173; put forward as the hold ends": (4.363960000000013, 1.2303270701483242),
+  "3.5 m; rest 13.172 off 13.1795; faster for a step": (4.364022000000013, 1.257610409100339),
+  "3.5 m; rest 13.172 off 13.1795; put forward as the hold ends": (4.364022000000013, 1.2303083004964008),
+  "2.7869 m; no moving off, ends 13.176; faster for a step": (4.292805000000013, 1.34190162370091),
+  "2.7869 m; no moving off, ends 13.178; faster for a step": (4.292805000000013, 1.34190162370091),
+  "2.7869 m; no moving off, ends 13.1795; faster for a step": (4.292805000000013, 1.34190162370091),
+}
+
+
+class TestNothingAfterAHoldHasEndedIsInTheGapItEndsWith(unittest.TestCase):
+  """A stop the system finished, followed to the moment the hold ends: the recorded truck moves off, or the window
+  ends, at a moment of a step and not at the end of it. The gap the hold ends with is of that moment. What the
+  build travels in the step the moment lies in, what the four seconds take off it again there, the lowest speed
+  the car said and the ground the recorded truck covered are those of the step up to the moment: nothing the
+  car says after it, nothing the build asks for after it, and no ground the truck covers after it is in the gap,
+  and the same stop has the same gap wherever its window ends.
+
+  The figures are worked out here, by a reference that knows nothing of the gate's: see `reference`."""
+  A = "a" * 40
+  COMMITS = {"baseline": A, "candidate": "b" * 40}
+  STOP = TestTheGapAStopEndsWithIsReckonedFromTheRestToWhereTheHoldEnds
+  HOLD = TestWhereAHoldEndsTheGapIsOfThatMomentAndARadarMessageOfItsOwn
+  ORDER = [(declared, strict, release) for declared in (False, True) for strict in (False, True) for release in (False, True)]
+  # (what a build is made of: a request above or below the recorded one that is never taken back, by itself, or two
+  # that undo each other, together)
+  LATER = (HOLD.LATER,)                      # (0.225 m gained while the build brakes, which the four seconds let go of)
+  SLOWER = (((11.72, 13.17, -0.30),),)       # (0.002 m/s slower each step: 0.29 m/s by 13.17 s, as slow as the truck is at rest)
+  GENTLY = (((11.72, 12.72, -0.30),),)       # (0.20 m/s slower from 12.72 s: the build still moves forward by 0.09 m/s and more)
+  WINDOWS: dict[str, dict] = {"ends 0.5 ms after the moving off": {"end": 13.1785}, "ends at the step after": {"end": 13.18}, "ends 13.185 s": {"end": 13.185},
+                              "to 13.3 s": {}, "to 14.0 s": {"end": 14.0}}
+  # (the rest and the moving off, where the hold ends before the step that stands for the rest or the rest is on a step)
+  LAYOUTS = ((13.175, 13.178), (13.171, 13.174), (13.171, 13.179), (13.176, 13.179), (13.17, 13.173), (13.172, 13.1795))
+
+  def brief(self, gap=None, rest=13.175, off=13.178, end=13.3, start=0.0, shown=()):
+    """The stop of the class above: the truck at 0.31 m/s, but at 0.29 m/s from `rest` to `off` (None: to the end)."""
+    return self.HOLD("test_the_braking_is_as_it_was").brief(gap=gap, rest=rest, off=off, end=end, start=start, shown=shown)
+
+  @staticmethod
+  def pair(at, by):
+    """Two requests of one step each that undo each other: `by` m/s2 off the recorded request at `at`, and back."""
+    return (((at, at + 0.01, by), (at + 0.01, at + 0.02, -by)),)
+
+  @staticmethod
+  def spans(parts):
+    return [span for part in parts for span in part]
+
+  @staticmethod
+  def units(start, span):
+    """(the step, what the build is faster by from that step on) of every step a request differs at: by what it is
+    off the recorded request, less the 0.1 m/s2 that is no difference, for a step. The steps are the window's."""
+    since, until, by = span
+    faster = math.copysign(abs(by) - 0.1, by) * 0.01
+    return [(start + 0.01 * i, faster) for i in range(2000) if since - 1e-9 <= start + 0.01 * i < until - 1e-9]
+
+  @classmethod
+  def reference(cls, sc, parts, at, step_ends):
+    """(how much further along than the recording a build is at a moment by the figure, and with what was let go
+    put back), worked out from what it asked for and nothing else. `step_ends`: the end of the step the moment
+    lies in.
+
+    Each step a request differs at makes the build faster or slower from that step on, and the build has
+    travelled what that comes to since. Two things are let go of after four seconds.
+
+    - By the figure only the last four seconds of it count: at the moment, what the build was faster by from
+      four seconds before the moment on. What it was slower by counts from four seconds before the end of the
+      step the moment lies in: that is put forward again for the whole of a step, which leaves less room.
+    - With what was let go put back, a build that was made faster and never took it back has kept that speed
+      and all it travelled by it. One that took it back has all it travelled in between. What a build was
+      behind by is not put back: it is as by the figure.
+
+    This holds for builds as they are made here: what is never taken back does not meet a request the other way
+    while it is carried by the figure (but for the figure with what was let go put back, which is what the
+    build did), two requests that undo each other do so before the first is four seconds old, the build never
+    comes to a standstill, and it moves forward by more than is taken off. Where one of these does not hold
+    the test says so."""
+    start = float(sc["window"][0])
+    figure = back = 0.0
+    for part in parts:
+      every = [unit for span in part for unit in cls.units(start, span)]
+      if len(part) == 2:
+        # (two that undo each other: nothing of them is dropped as speed, and the ground between them is)
+        behind = part[0][2] < 0.0
+        since = (step_ends if behind else at) - 4.0
+        recent = sum(faster * (at - max(step, since)) for step, faster in every if step < at)
+        figure += recent
+        back += recent if behind else sum(faster * (at - step) for step, faster in every if step < at)
+      else:
+        for step, faster in every:
+          since = (step_ends if faster < 0.0 else at) - 4.0
+          carried = faster * max(min(at, step + 4.0) - max(step, since), 0.0)
+          figure += carried
+          back += faster * (at - step) if faster > 0.0 and step < at else carried
+    return figure, back
+
+  @staticmethod
+  def ends(sc, at, with_the_window=False):
+    """The end of the step a moment lies in: the first step at or after it (a hold that ends with the window at a
+    step ends at the beginning of that step)."""
+    start = float(sc["window"][0])
+    steps = (at - start) / 0.01
+    return start + 0.01 * (math.floor(steps + 1e-6) + 1 if with_the_window else math.ceil(steps - 1e-6))
+
+  def gaps(self, sc, base, parts):
+    """(the gap by the figure, the gap with what was let go put back, the time to the vehicle, the braking needed)"""
+    cand = self.STOP.asked(base, *self.spans(parts))
+    result = evaluate(sc, base, cand, declared=EVERYTHING, strict=True, release=True, commits=self.COMMITS)
+    return (metric(result, "lead_gap_min_m")["candidate"], metrics.with_what_was_let_go(Signals(cand), sc, {"min_stop_gap_m": 3.0})["lead_gap_min_m"],
+            metric(result, "onset_ttc_s")["candidate"], metric(result, "required_decel_peak")["candidate"])
+
+  def said(self, sc, base, parts):
+    """(the first letter of the result in every mode: not declared and declared, by not strict and strict, by not
+    for release and for release)"""
+    cand = self.STOP.asked(base, *self.spans(parts))
+    results = {(bool(d), s, r): evaluate(sc, base, cand, declared=d, strict=s, release=r, commits=self.COMMITS) for d, s, r in EVERY_MODE}
+    return "".join(results[mode]["verdict"][0] for mode in self.ORDER)
+
+  def test_ground_is_taken_off_in_the_step_a_hold_ends_in_as_far_as_the_hold_goes(self):
+    """The truck is at rest from 13.175 s and moves off at 13.178 s, 2.7869 m behind the vehicle at the rest. A build
+    gains 0.225 m that the four seconds let go of, and is then 0.29 m/s slower by 13.17 s: 0.21402 m behind
+    by 13.178 s. It was also 0.01 m/s faster for the one step of 9.17 s. Four seconds after, in the step of
+    13.17 s, that 0.1 mm is taken off again: 8 ms into the step, 0.08 mm of it. The gap the hold ends with is
+    3.00003 m, in every window, and with 2.77495 m once what was let go is put back there is no release.
+
+    (For the whole step, all 0.1 mm were taken off where the window goes on, 3.00005 m. Where the window ends
+    0.5 ms after the moving off none of it was: it is taken off only as far as the build still moves forward,
+    which was reckoned by the truck's ground up to the window's end and the build's for the whole step.
+    2.99995 m there, a miss of both builds and a known one, and the release passed.)"""
+    closed = 2.7869 - 0.29 * 0.003 + 0.002 * sum(13.178 - (11.72 + 0.01 * i) for i in range(145)) - 0.01 * 0.002
+    self.assertAlmostEqual(closed, 3.00003, places=12)
+    build = (*self.LATER, *self.SLOWER, *self.pair(9.17, 1.10))
+    for window, where in self.WINDOWS.items():
+      with self.subTest(window=window):
+        sc, base = self.brief(gap=2.7869, **where)
+        by_figure, with_it, _, _ = self.gaps(sc, base, build)
+        self.assertAlmostEqual(by_figure, 3.00003, places=9)
+        self.assertAlmostEqual(with_it, 2.77495, places=9)
+        self.assertEqual(self.said(sc, base, build), "FFFFPIPI")
+        # (and with 0.04 mm less at the rest three metres are missed by the figure in every window: a known miss)
+        sc, base = self.brief(gap=2.78686, **where)
+        self.assertAlmostEqual(self.gaps(sc, base, build)[0], 2.99999, places=9)
+        self.assertEqual(self.said(sc, base, build), "FFFFPPFF")
+
+  def test_where_the_four_seconds_end_by_the_step_the_hold_ends_in(self):
+    """The same stop, the build faster or slower for one step at 9.14 s to 9.19 s. Faster at a step that is four
+    seconds old before the step the hold ends in, the 0.1 mm is taken off (3.00005 m). At 9.17 s, 0.08 mm of
+    it is (3.00003 m). At 9.18 s or later none of it is, by the moment the hold ends (2.99995 m). Slower, it is
+    put forward again from the step of 9.17 s on, for the whole of that step. The same in every window."""
+    for at in (9.14, 9.15, 9.16, 9.17, 9.18, 9.19):
+      for by, expected in ((1.10, 3.00005 if at < 9.165 else 3.00003 if at < 9.175 else 2.99995), (-1.10, 3.00005 if at < 9.175 else 3.00015)):
+        with self.subTest(at=at, by=by):
+          build = (*self.LATER, *self.SLOWER, *self.pair(at, by))
+          seen = []
+          for where in ({"end": 13.1785}, {"end": 13.18}, {}):
+            sc, base = self.brief(gap=2.7869, **where)
+            seen.append(self.gaps(sc, base, build)[:2])
+            figure, back = self.reference(sc, build, 13.178, 13.18)
+            self.assertAlmostEqual(seen[-1][0], 2.7869 - 0.29 * 0.003 - figure, places=9)
+            self.assertAlmostEqual(seen[-1][1], 2.7869 - 0.29 * 0.003 - back, places=9)
+          self.assertAlmostEqual(seen[0][0], expected, places=9)
+          for by_figure, with_it in seen[1:]:
+            self.assertAlmostEqual(by_figure, seen[0][0], places=12)
+            self.assertAlmostEqual(with_it, seen[0][1], places=12)
+
+  def test_what_the_car_says_after_a_hold_has_ended_is_not_in_it(self):
+    """2.78689 m at the rest, and the build that is 0.29 m/s slower by 13.17 s: as slow as the truck at rest says it
+    is, 0.29 m/s, so it stands there and no slower. The gap the hold ends with is 3.00004 m and there is no
+    release. A sample the car sends at 13.179 s, after the truck has moved off, is of what came then: that it
+    says 0.28 m/s, or that the truck stands, changes nothing of the hold, and neither does what the build asks
+    for from the step after. (The lowest speed of the step of 13.17 s was read to the step's end. With
+    0.28 m/s at 13.179 s the build could not be 0.29 m/s slower there, was 0.01 m/s faster for the step,
+    and had 2.99996 m: a miss of both builds, a known one, and the release passed.)"""
+    closed = 2.78689 - 0.29 * 0.003 + 0.002 * sum(13.178 - (11.72 + 0.01 * i) for i in range(145))
+    self.assertAlmostEqual(closed, 3.00004, places=12)
+    build = (*self.LATER, *self.SLOWER)
+    for window, where in self.WINDOWS.items():
+      with self.subTest(window=window):
+        sc, base = self.brief(gap=2.78689, **where)
+        first = self.gaps(sc, base, build)[:2]
+        self.assertAlmostEqual(first[0], 3.00004, places=9)
+        self.assertAlmostEqual(first[1], 2.77504, places=9)
+        self.assertEqual(self.said(sc, base, build), "FFFFPIPI")
+        for at, speed in ((13.179, 0.28), (13.179, 0.20), (13.179, 0.0), (13.19, 0.0), (13.25, 0.05)):
+          if at >= where.get("end", 13.3):
+            continue
+          sc, later = self.brief(gap=2.78689, **where)
+          self.STOP.put(later, at, vEgo=speed)
+          self.assertEqual((metrics.Scene(Signals(later), sc).problems, metrics.Scene(Signals(later), sc).hold_ns), ([], metrics.ns_of(13.178)))
+          self.assertEqual(self.gaps(sc, later, build)[:2], first, (at, speed))
+          if speed == 0.28:
+            self.assertEqual(self.said(sc, later, build), "FFFFPIPI")
+        if where.get("end", 13.3) > 13.19:
+          # (what the build asks for once the hold has ended, at the step after it and from then on)
+          more = (*build, ((13.18, 16.0, 2.0),))
+          self.assertEqual(self.gaps(sc, base, more)[:2], first)
+          self.assertEqual(self.said(sc, base, more), "FFFFPIPI")
+
+  def test_the_gap_a_hold_ends_with_is_what_a_build_asked_for_makes_it(self):
+    """Builds that are faster and slower by turns, by where the rest and the moving off lie and where the window
+    ends: the gap by the figure and the gap with what was let go put back are those of a reference that follows
+    what the build asked for to the moment the truck moves off (reference), and are the same in a window that
+    ends 0.5 ms after that moment and in one that goes on."""
+    builds: dict[str, tuple] = {
+      "gains and lets go, slower, faster for the step of 9.17 s": (*self.LATER, *self.GENTLY, *self.pair(9.17, 1.10)),
+      "gains and lets go, as slow as the truck at rest": (*self.LATER, *self.SLOWER),
+      "slower for the step of 9.17 s": (*self.LATER, *self.GENTLY, *self.pair(9.17, -1.10)),
+      "faster for the step of 9.16 s": (*self.LATER, *self.GENTLY, *self.pair(9.16, 1.10)),
+      "faster for the step of 9.18 s": (*self.LATER, *self.GENTLY, *self.pair(9.18, 1.10)),
+      "slower from 8.9 s to 9.4 s, put forward again as the hold ends": (((8.9, 9.4, -0.30),),),
+      "faster from 9.0 s to 9.3 s, let go as the hold ends": (((9.0, 9.3, 0.30),),),
+      "faster for the steps of 9.16 s to 9.18 s": (((9.16, 9.19, 0.60),),),
+      "slower for the steps of 9.16 s to 9.18 s": (((9.16, 9.19, -0.60),),)}
+    # (where a request the other way meets speed that is still carried, or was let go, the figure is the gate's own
+    # reading of it; with what was let go put back, the gap is what the build did)
+    put_back_alone: dict[str, tuple] = {
+      "kept 0.10 m/s from 6.0 s, slower from 11.72 s": (((5.5, 6.0, 0.30),), *self.SLOWER),
+      "faster from 9.0 s to 9.3 s, slower from 12.0 s to 13.0 s": (((9.0, 9.3, 0.30),), ((12.0, 13.0, -0.30),))}
+    compared = 0
+    for name, build in {**builds, **put_back_alone}.items():
+      for rest, off in self.LAYOUTS:
+        with self.subTest(build=name, rest=rest, off=off):
+          seen = []
+          for where in ({"end": off + 0.0005}, {}, {"end": 14.0}):
+            sc, base = self.brief(gap=3.5, rest=rest, off=off, **where)
+            scene = metrics.Scene(Signals(base), sc)
+            rested, held_to, step = scene.rest_ns, scene.hold_ns, scene.rest
+            assert rested is not None and held_to is not None and step is not None
+            # (the hold ends before the step that stands for the rest, or the rest is on a step: see LAYOUTS)
+            self.assertTrue(held_to < metrics.ns_of(float(scene.grid[scene.hold_end])) or rested == metrics.ns_of(float(scene.grid[step]))
+                            or rested > metrics.ns_of(float(scene.grid[-1])))
+            seen.append(self.gaps(sc, base, build)[:2])
+            figure, back = self.reference(sc, build, off, self.ends(sc, off))
+            at_the_end = 3.5 - 0.29 * (off - rest)
+            if name in builds:
+              self.assertAlmostEqual(seen[-1][0], at_the_end - figure, places=9)
+            self.assertAlmostEqual(seen[-1][1], at_the_end - back, places=9)
+            compared += 1
+          for by_figure, with_it in seen[1:]:
+            self.assertAlmostEqual(by_figure, seen[0][0], places=12)
+            self.assertAlmostEqual(with_it, seen[0][1], places=12)
+    self.assertEqual(compared, 11 * 6 * 3)
+
+  def test_the_same_with_the_steps_half_a_step_off(self):
+    """The window begins at 0.005 s: its steps lie half a step off the samples, and a request is taken up at the step
+    after the sample that sends it. The reference follows the steps, and the gate is where it is."""
+    builds: dict[str, tuple] = {
+      "gains and lets go, slower, faster for the step of 9.17 s": (*self.LATER, *self.GENTLY, *self.pair(9.17, 1.10)),
+      "slower for the step of 9.17 s": (*self.LATER, *self.GENTLY, *self.pair(9.17, -1.10)),
+      "faster from 9.0 s to 9.3 s, let go as the hold ends": (((9.0, 9.3, 0.30),),),
+      "slower from 8.9 s to 9.4 s, put forward again as the hold ends": (((8.9, 9.4, -0.30),),)}
+    for name, build in builds.items():
+      for rest, off in ((13.175, 13.178), (13.171, 13.174), (13.176, 13.179), (13.17, 13.173)):
+        with self.subTest(build=name, rest=rest, off=off):
+          seen = []
+          for where in ({"end": off + 0.0005}, {}):
+            sc, base = self.brief(gap=3.5, rest=rest, off=off, start=0.005, **where)
+            seen.append(self.gaps(sc, base, build)[:2])
+            figure, back = self.reference(sc, build, off, self.ends(sc, off))
+            self.assertAlmostEqual(seen[-1][0], 3.5 - 0.29 * (off - rest) - figure, places=9)
+            self.assertAlmostEqual(seen[-1][1], 3.5 - 0.29 * (off - rest) - back, places=9)
+          self.assertAlmostEqual(seen[1][0], seen[0][0], places=12)
+          self.assertAlmostEqual(seen[1][1], seen[0][1], places=12)
+
+  def test_ground_is_taken_off_only_as_far_as_the_build_moves_forward_up_to_the_moment(self):
+    """What the four seconds take off again is taken off only as far as the build still moves forward, in the part
+    of the step up to the moment the hold ends at.
+
+    - The build 0.02 m/s faster for the step of 9.17 s: 0.16 mm of it is four seconds old at 13.178 s. From
+      13.17 s to then the truck covers 2.42 mm and the build is 0.29 m/s slower, 2.32 mm: it moves forward
+      0.1 mm, and that much is taken off. 2.99995 m, a known miss, in every window.
+    - The same over where the rest and the moving off lie, the build 0.01 m/s faster for the step of 9.17 s: what
+      is taken off is what is four seconds old at the moving off, or what the build moves forward from the
+      step to then if that is less, by the truck's 0.31 m/s before the rest and 0.29 m/s in it, and the
+      build's 0.29 m/s less.
+    - The truck at rest from 13.17 s to 13.18 s, a whole step, in which the build stands: nothing is taken off,
+      and the gap is 0.1 mm less than a reference that takes off all of it.
+    - A build that brakes much harder and has stood before the truck came to rest: ground it covered before it
+      last stood still is not taken off once the truck has come to rest. The 0.1 mm stay, in every window.
+      (Where the window went on, the step the hold ends in was not one the truck was at rest by, and they
+      were taken off: 4.312475 m against 4.312375 m where the window ends 0.5 ms after the moving off.)"""
+    build = (*self.LATER, *self.SLOWER, *self.pair(9.17, 2.10))
+    for window, where in self.WINDOWS.items():
+      with self.subTest(case="more than the build moves forward", window=window):
+        sc, base = self.brief(gap=2.7869, **where)
+        by_figure, with_it, _, _ = self.gaps(sc, base, build)
+        self.assertAlmostEqual(by_figure, 2.7869 - 0.29 * 0.003 + 0.21402 - 0.02 * 0.01 + (0.31 * 0.005 + 0.29 * 0.003 - 0.29 * 0.008), places=9)
+        self.assertAlmostEqual(by_figure, 2.99995, places=9)
+        self.assertAlmostEqual(with_it, 2.77485, places=9)
+        self.assertEqual(self.said(sc, base, build), "FFFFPPFF")
+    build = (*self.LATER, *self.SLOWER, *self.pair(9.17, 1.10))
+    bound = 0
+    for rest, off in self.LAYOUTS:
+      for where in ({"end": off + 0.0005}, {}):
+        with self.subTest(case="by where the rest and the moving off lie", rest=rest, off=off, where=where):
+          sc, base = self.brief(gap=3.5, rest=rest, off=off, **where)
+          step = self.ends(sc, off) - 0.01  # (the step the hold ends in: the rest is in it, or at its beginning)
+          self.assertLessEqual(step, rest + 1e-9)
+          old, forward = 0.01 * (off - step), 0.31 * (rest - step) + 0.29 * (off - rest) - 0.29 * (off - step)
+          taken = min(old, max(forward, 0.0))
+          bound += taken < old - 1e-9
+          figure, back = self.reference(sc, build, off, self.ends(sc, off))
+          by_figure, with_it, _, _ = self.gaps(sc, base, build)
+          self.assertAlmostEqual(by_figure, 3.5 - 0.29 * (off - rest) - figure - (old - taken), places=9)
+          self.assertAlmostEqual(with_it, 3.5 - 0.29 * (off - rest) - back, places=9)
+    self.assertEqual(bound, 2 * 4)  # (in four of the six the build moves forward by less than is four seconds old)
+    seen = []
+    for where in ({"end": 13.1805}, {"end": 13.19}, {}):
+      with self.subTest(case="the build stands for the step", where=where):
+        sc, base = self.brief(gap=3.5, rest=13.17, off=13.18, **where)
+        seen.append(self.gaps(sc, base, build)[:2])
+        figure, back = self.reference(sc, build, 13.18, 13.18)
+        self.assertAlmostEqual(seen[-1][0], 3.5 - 0.29 * 0.01 - figure - 0.0001, places=9)
+        self.assertAlmostEqual(seen[-1][1], 3.5 - 0.29 * 0.01 - back, places=9)
+        self.assertAlmostEqual(seen[-1][0], seen[0][0], places=12)
+    stands = (((11.0, 13.17, -0.60),),)
+    for window, where in self.WINDOWS.items():
+      with self.subTest(case="stood before the truck came to rest", window=window):
+        sc, base = self.brief(gap=3.5, **where)
+        without, with_pair = self.gaps(sc, base, stands), self.gaps(sc, base, (*stands, *self.pair(9.17, 1.10)))
+        self.assertAlmostEqual(without[0], 4.312475, places=9)
+        self.assertAlmostEqual(with_pair[0], without[0] - 0.0001, places=9)
+        self.assertAlmostEqual(with_pair[1], without[1] - 0.0001, places=9)
+
+  def test_a_hold_that_ends_with_the_window(self):
+    """The truck does not move off, and the window ends 1 ms, 3 ms or 4.5 ms after the rest, in the step of 13.17 s:
+    the hold ends there. The gap is that of the reference at the window's end, with as much of the 0.1 mm
+    taken off as is four seconds old by then."""
+    build = (*self.LATER, *self.SLOWER, *self.pair(9.17, 1.10))
+    for end, expected in ((13.176, 3.00001), (13.178, 3.00003), (13.1795, 3.000045)):
+      with self.subTest(end=end):
+        sc, base = self.brief(gap=2.7869, off=None, end=end)
+        by_figure, with_it, _, _ = self.gaps(sc, base, build)
+        figure, back = self.reference(sc, build, end, self.ends(sc, end, with_the_window=True))
+        self.assertAlmostEqual(by_figure, 2.7869 - 0.29 * (end - 13.175) - figure, places=9)
+        self.assertAlmostEqual(with_it, 2.7869 - 0.29 * (end - 13.175) - back, places=9)
+        self.assertAlmostEqual(by_figure, expected, places=9)
+        self.assertEqual(self.said(sc, base, build), "FFFFPIPI")
+
+  def test_a_whole_step_followed_to_its_end_is_that_step(self):
+    """What a build has at a moment (projected, with the step that moment lies in) is, for a moment that is the end
+    of a step, what it has by the end of that step: at that step and at every step before it, to the last
+    digit. And the lowest speed the car said from a step to the next is the one the steps have."""
+    sc, base = self.brief(gap=3.5)
+    put = lambda arrays, at, speed: self.STOP.put(arrays, at, vEgo=speed)  # noqa: E731
+    put(base, 13.103, 0.05)
+    put(base, 13.107, 0.31)
+    for build in ((*self.LATER, *self.SLOWER, *self.pair(9.17, 1.10)), (((5.5, 6.0, 0.30),),), (((11.0, 13.17, -0.60),), *self.pair(9.17, 1.10))):
+      cand = self.STOP.asked(base, *self.spans(build))
+      sig = Signals(cand)
+      scene = metrics.Scene(sig, sc)
+      request = metrics.delivered(sig, scene.grid, "out")[0]
+      whole = metrics.projected(scene, request)
+      covered = metrics.recorded_steps(scene)
+      marks = metrics.ns(scene.grid)
+      rest = scene.rest
+      assert rest is not None
+      for k in range(len(scene.grid) - 1):
+        self.assertEqual(scene.slowest_in(int(marks[k]), int(marks[k + 1])), float(scene.slowest[k]))
+      self.assertEqual(float(scene.slowest[1310]), 0.05)
+      for k in (0, 400, 917, 1310, 1316, 1317, 1318, len(scene.grid) - 1):
+        ending = metrics.Ending(k, metrics.DT, float(scene.slowest[k]), float(covered[k]), k >= rest)
+        for name, a, b in zip(("faster", "further", "let go of speed", "let go"), metrics.projected(scene, request, ending), whole, strict=True):
+          with self.subTest(step=k, of=name):
+            np.testing.assert_array_equal(a[:k + 1], b[:k + 1])
+            self.assertFalse(np.any(a[k + 1:]))
+
+  def test_the_braking_is_as_it_was(self):
+    """The time to the vehicle and the braking needed are judged at the steps as they are, to the last digit the
+    code before gave, in the stops above."""
+    cases = self.braking_cases()
+    self.assertEqual(sorted(cases), sorted(BRAKING_AFTER_A_HOLD_HAS_ENDED))
+    for name, (gap, kwargs, build, later) in cases.items():
+      with self.subTest(case=name):
+        sc, base = self.brief(gap=gap, **kwargs)
+        for at, speed in later:
+          self.STOP.put(base, at, vEgo=speed)
+        self.assertEqual(self.gaps(sc, base, build)[2:], BRAKING_AFTER_A_HOLD_HAS_ENDED[name])
+
+  @classmethod
+  def braking_cases(cls) -> dict[str, tuple[float, dict, tuple, tuple]]:
+    cases: dict[str, tuple[float, dict, tuple, tuple]] = {}
+    builds: dict[str, tuple] = {
+      "faster for a step": (*cls.LATER, *cls.SLOWER, *cls.pair(9.17, 1.10)), "slower": (*cls.LATER, *cls.SLOWER),
+      "slower for a step": (*cls.LATER, *cls.SLOWER, *cls.pair(9.17, -1.10)), "much faster for a step": (*cls.LATER, *cls.SLOWER, *cls.pair(9.17, 2.10)),
+      "stood": (((11.0, 13.17, -0.60),), *cls.pair(9.17, 1.10)), "let go as the hold ends": (((9.0, 9.3, 0.30),),),
+      "put forward as the hold ends": (((8.9, 9.4, -0.30),),), "kept and slower": (((5.5, 6.0, 0.30),), *cls.SLOWER)}
+    for window, where in cls.WINDOWS.items():
+      for build, parts in builds.items():
+        cases[f"2.7869 m; {window}; {build}"] = (2.7869, where, parts, ())
+      if where.get("end", 13.3) > 13.179:
+        cases[f"2.78689 m; {window}; slower; 0.28 m/s at 13.179 s"] = (2.78689, where, builds["slower"], ((13.179, 0.28),))
+    for rest, off in cls.LAYOUTS:
+      for build in ("faster for a step", "put forward as the hold ends"):
+        cases[f"3.5 m; rest {rest} off {off}; {build}"] = (3.5, {"rest": rest, "off": off}, builds[build], ())
+    for end in (13.176, 13.178, 13.1795):
+      cases[f"2.7869 m; no moving off, ends {end}; faster for a step"] = (2.7869, {"off": None, "end": end}, builds["faster for a step"], ())
+    return cases

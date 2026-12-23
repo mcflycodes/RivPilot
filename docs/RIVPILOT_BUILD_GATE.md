@@ -648,12 +648,53 @@ braking needed are each taken over all of them.
     that step left 3.0001 m. It is reckoned to the moment now, and nothing a build does after the hold has
     ended counts at that step or the one before it. The gap by the figure and the gap with what was let go
     put back are then the same wherever the window ends.
+  - The step a hold ends in is followed as far as the hold goes, and by nothing after it. Four things are of
+    the part of that step up to the moment, for the gap alone (the braking is judged at the steps as they
+    are):
+    - what the build travels in it, at what it is faster or slower by, for as long as the part lasts;
+    - what the four seconds take off again: what the build gained in the same part of the step four seconds
+      before, which is what is four seconds old at the moment, and only as far as the build still moves
+      forward in the part, by the ground the recorded truck covers up to the moment;
+    - the lowest speed the car said, which a build is not slower than: from the step up to the moment, and
+      no sample the car sent after it;
+    - and the recorded truck has come to rest by then, so ground a build covered before it last stood still
+      is not taken off there.
 
-  One thing is left as it was. A message of the radar sent after the window's last step is counted at that
-  step, with the worst of what the build had by the two steps before it. Where the step after is a step of
-  the window, the same message is counted there, and what the build had is looked for one step less far
-  back. The two differ by a step of the build's travel, towards less room in the shorter window. The braking
-  is judged by the same counting, and it is not changed.
+    What a build stayed behind by is put forward again for the whole of that step, as at every step: that
+    depends on the step four seconds before alone, and it is the reading that leaves less room, by up to
+    one step of what the build was slower by then.
+
+    Two stops show what this is for. The truck is at rest from 13.175 s and moves off at 13.178 s. A build
+    gains 0.225 m that the four seconds let go of and is then 0.29 m/s slower by 13.17 s, as slow as the truck
+    at rest.
+    - With 2.7869 m at the rest, and the build 0.01 m/s faster for the one step of 9.17 s: of that 0.1 mm,
+      0.08 mm is four seconds old at 13.178 s, and the gap the hold ends with is 3.00003 m. Taken for the
+      whole step it was 3.00005 m where the window goes on. Where the window ends 0.5 ms after the moving
+      off none of it was taken off, because the build's forward motion was reckoned by the truck's ground
+      up to the window's end and the build's own for the whole step: 2.99995 m, a miss of both builds, a
+      known one, and the release passed that the longer window withheld.
+    - With 2.78689 m at the rest the gap is 3.00004 m. A sample the car sent at 13.179 s, after the truck had
+      moved off, that says 0.28 m/s was read as the lowest speed of the step of 13.17 s: the build could
+      not be 0.29 m/s slower, was 0.01 m/s faster for that step, and had 2.99996 m, again a known miss
+      and a release passed.
+
+  Two things are left as they were, and both come to the same: an observation counted with what the build
+  had one step further back than another reading of the same stop has it.
+  - A message of the radar sent after the window's last step is counted at that step, with the worst of what
+    the build had by the two steps before it. Where the step after is a step of the window, the same message
+    is counted there, and what the build had is looked for one step less far back.
+  - Where a rest lies between two steps and the hold goes on to the step after it or beyond (the truck does
+    not move off before that step), that step is judged as the moment of the rest is: with the worst of what
+    the build had by the two steps before it. Where the truck moves off before that step, the gap the hold
+    ends with is of the moment it ends at.
+
+  The two readings differ by one step of the build's travel, towards less room: for a build that is falling
+  behind by 0.29 m/s, 2.9 mm. The braking is judged by the same counting, and it is not changed. A result can
+  turn on it all the same, by the rule for a miss that is known: a gap under three metres that the recording's
+  build also has passes a release that is not strict, and a gap of three metres with less than that once what
+  was let go is put back does not. With the radar's message at the rest showing 2.79 m and no gap named, the
+  slower build above has 2.9988 m in a window that ends 0.5 ms after the moving off, and passes; where the
+  window goes on it has 3.0017 m and 2.7767 m put back, and the release is withheld.
 
   The time to the vehicle and the braking needed are judged by the room at the steps as before, and are the
   same to the last digit. So is the room at a takeover the manifest names a distance for.
@@ -1697,7 +1738,18 @@ windows and seven layouts; the two gaps are the same to the twelfth place whethe
 after the moving off, at the step after or later, for six builds with the gap named, and from the step
 after on with the radar's message at the rest (the shorter window is the thing left as it was, above); and
 the time to the vehicle and the braking needed are, to the last digit, what the
-code before gave in all 120 cases. The fixtures that put a takeover between two steps check the takeover the gate finds against the
+code before gave in all 120 cases. That nothing after a hold has ended is in the gap it ends with is tested
+against a reference worked out in the test from what a build asked for: the two stops above in five windows
+each, with the results in all eight modes on both sides of three metres; a build faster or slower for one
+step at 9.14 s to 9.19 s; samples of the car after the moving off that say 0.28 m/s, 0.20 m/s or a
+standstill, and a request from the step after, none of which changes a figure; eleven builds that are faster
+and slower by turns over six layouts of the rest and the moving off and three windows, and four of them with
+the steps half a step off; what is taken off where the build moves forward by less, in closed form over the
+six layouts, where it stands for the step, and where it stood before the truck came to rest; a hold that
+ends with the window 1 ms, 3 ms and 4.5 ms after the rest; that a whole step followed to its end is that
+step, to the last digit, with every step before it; and the time to the vehicle and the braking needed, to
+the last digit of the code before, in 59 cases. The fixtures that put a takeover between two steps check the
+takeover the gate finds against the
 moment asked for, to the nanosecond, 0.1 ms after a step and before one included: one of them looked for
 its sample with a relative tolerance and tested a takeover at 12.56 s under the name of one at 12.5501 s.
 

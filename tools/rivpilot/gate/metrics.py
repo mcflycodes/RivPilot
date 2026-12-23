@@ -14,6 +14,7 @@ field of its frame holds the value the wire profile defines as on. A build that 
 opposite sign or leaves the enable low is measured as doing exactly that: it never inherits the recording.
 """
 from collections.abc import Mapping
+from typing import NamedTuple
 
 import collections
 import itertools
@@ -910,6 +911,15 @@ class Scene:
     known = (at >= 0) & (moments - sent[k] <= ns_of(MAX_GAP_S)) & np.isfinite(said[k])
     return np.where(known, np.maximum(np.where(known, said[k], 0.0), 0.0), NAN)
 
+  def slowest_in(self, since: int, upto: int) -> float:
+    """The lowest speed the car said from one moment of the window up to another (ns): what was in force at the
+    first, and every vouched sample after it and before the second. From a step to the next it is what
+    `slowest` has for that step. A sample at the second moment, or after it, is of what came then."""
+    marks, _, said = self._along
+    first = max(int(np.searchsorted(marks, int(since), side="right")) - 1, 0)
+    past = max(int(np.searchsorted(marks, int(upto), side="left")), first + 1)
+    return float(said[first:past].min())
+
   def covered(self, since: int, upto: int) -> float:
     """What the recorded truck travelled between two moments (ns), by the car's own vouched samples: each
     stretch at the speed it said last, never backwards. Nothing where the second is not after the first."""
@@ -1626,10 +1636,29 @@ def departure(scene: Scene, request: np.ndarray) -> tuple[np.ndarray, np.ndarray
   return extra_speed, extra_travel
 
 
-def projected(scene: Scene, request: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+class Ending(NamedTuple):
+  """The step a hold ends in, as far as the hold goes: the recorded truck moves off, or the window ends, at a moment
+  of that step and not at the end of it. What a build has by that moment is what the step gives it up to the
+  moment, by what the recorded truck did up to the moment, and nothing of either from after it."""
+  step: int       # the step the moment lies in (or the one it is the last moment of)
+  lasts: float    # s from that step to the moment
+  slowest: float  # m/s, the lowest speed the car said from the step up to the moment (Scene.slowest_in)
+  covered: float  # m the recorded truck travelled from the step to the moment
+  at_rest: bool   # whether the recorded truck has come to rest by the moment
+
+
+def projected(scene: Scene, request: np.ndarray, ending: Ending | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
   """How much faster and further along this build would be than the recorded truck, at every grid point, and
   what of its way forward was let go to say so: the speed it was made faster by that is no longer carried, at
   every step, and the ground that goes with what was let go, in all by the end of every step (see let_go).
+
+  With `ending`, the same up to the moment a hold ends at, and nothing after it: the step it names is followed
+  for as long as it lasts to that moment, and its figures are what the build has at the moment. Every step
+  before it is as without. No step after it is reckoned (they are left at nothing): what the recorded truck
+  does once the hold has ended, and what the four seconds let go of after it, is no part of where a build is
+  when it ends. A step holds what is asked for at it from the step on, as everywhere: the build is as fast in
+  the part of the step as in the whole of it. What it travels in it, what the four seconds take off it again,
+  the speed it cannot go below and the ground the recorded truck covers are those of the part (see followed).
 
   Both sides are the acceleration on the wire, zero while no request is in force. The recorded stop is the
   starting point: a build that puts on the wire what the recording build did gets the recorded stop back
@@ -1694,11 +1723,16 @@ def projected(scene: Scene, request: np.ndarray) -> tuple[np.ndarray, np.ndarray
   applied = extra_accel * DT
   extra_speed = np.zeros(len(applied))
   recorded = scene.slowest
+  if ending is not None:
+    # (the lowest the car said in the step the hold ends in, up to the moment it ends at: a sample it sent after
+    # that is of a truck that has moved off, or of after the window)
+    recorded = recorded.copy()
+    recorded[ending.step] = ending.slowest
   carried: collections.deque = collections.deque()  # [the step it was asked for at, what is left of it], oldest first, all of one sign
   speed = 0.0
   forgiven = 0.0  # what the build was made faster by, dropped at the horizon, and has not taken back since
   faster_by = np.zeros(len(applied))  # (that, at every step: speed the build may still have and is not given)
-  for k in range(len(applied)):
+  for k in range(len(applied) if ending is None else ending.step + 1):
     while carried and carried[0][0] <= k - n:  # past the horizon
       gone = carried.popleft()[1]
       speed -= gone
@@ -1732,11 +1766,11 @@ def projected(scene: Scene, request: np.ndarray) -> tuple[np.ndarray, np.ndarray
     if not carried:
       speed = 0.0  # (nothing is carried: exactly, whatever the sums on the way came to)
     extra_speed[k] = max(speed, -recorded[k])
-  extra_travel, dropped = followed(scene, extra_speed)
-  return extra_speed, extra_travel, faster_by, let_go(dropped, faster_by)
+  extra_travel, dropped = followed(scene, extra_speed, ending)
+  return extra_speed, extra_travel, faster_by, let_go(dropped, faster_by, ending)
 
 
-def let_go(dropped: np.ndarray, faster_by: np.ndarray) -> np.ndarray:
+def let_go(dropped: np.ndarray, faster_by: np.ndarray, ending: Ending | None = None) -> np.ndarray:
   """The way forward that HORIZON_S took out of where a build is said to be, in all by the end of every step.
 
   Two things are let go when their four seconds are over, and both are ground the build may be further along
@@ -1757,11 +1791,14 @@ def let_go(dropped: np.ndarray, faster_by: np.ndarray) -> np.ndarray:
   with_what_was_let_go).
 
   (Summed one step at a time, as the ground itself is: a sum that runs out of numbers is not a number here, and
-  is not one silently.)"""
+  is not one silently.)
+
+  With `ending` (see projected): up to the moment a hold ends at. The speed no longer carried gains ground in the
+  step the hold ends in for as long as that step lasts to the moment, and nothing is reckoned after it."""
   out = np.zeros(len(dropped))
   so_far = 0.0
-  for k in range(len(dropped)):
-    so_far += max(float(dropped[k]), 0.0) + max(float(faster_by[k]), 0.0) * DT
+  for k in range(len(dropped) if ending is None else ending.step + 1):
+    so_far += max(float(dropped[k]), 0.0) + max(float(faster_by[k]), 0.0) * (ending.lasts if ending is not None and k == ending.step else DT)
     out[k] = so_far
   return out
 
@@ -1771,7 +1808,7 @@ def ahead(scene: Scene, extra_speed: np.ndarray) -> np.ndarray:
   return followed(scene, extra_speed)[0]
 
 
-def followed(scene: Scene, extra_speed: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def followed(scene: Scene, extra_speed: np.ndarray, ending: Ending | None = None) -> tuple[np.ndarray, np.ndarray]:
   """How much further along than the recorded truck a build is at the end of every step, from how much faster it
   is at each: what it gained in the last HORIZON_S seconds (carried), except that it never goes backwards.
 
@@ -1791,18 +1828,37 @@ def followed(scene: Scene, extra_speed: np.ndarray) -> tuple[np.ndarray, np.ndar
   With the recorded truck's own travel this is where the build is: see position.
 
   The second array is what was dropped in each step, as it was dropped: the ground taken off again where the
-  build was ahead (above zero), and put back where it was behind."""
+  build was ahead (above zero), and put back where it was behind.
+
+  With `ending` (see projected), the step a hold ends in is followed for as long as it lasts to the moment the
+  hold ends at, and no step after it. In that part of the step the build gains what it is faster by for as long
+  as the part lasts. Ground that is taken off again is what the build gained in the same part of the step
+  HORIZON_S before: that much is four seconds old at the moment, and the remainder of that step is not yet.
+  And it is taken off only as far as the build still moves forward in the part, by what the recorded truck
+  covers in it. Taken for the whole step, a hold that ends 8 ms into a step would have had 10 ms of what the
+  build gained four seconds before taken off, and how much of it by ground the recorded truck covered after
+  the hold had ended, or did not cover where the window ends there: one stop, read with two gaps by where its
+  window ends. The recorded truck has come to rest by the moment a hold ends at, so ground the build covered
+  before it last stood still is not taken off there.
+
+  What a build stayed behind by is put forward again for the whole of that step, as at every step: by the step
+  HORIZON_S before alone, which no window's end and nothing after the hold changes, and that is the reading
+  that leaves less room (up to one step of what the build was slower by then)."""
   n = int(round(HORIZON_S * GRID_HZ))
   step = recorded_steps(scene)
   resting_from = len(extra_speed) if scene.rest is None else int(scene.rest)
   out = np.zeros(len(extra_speed))
   taken = np.zeros(len(extra_speed))
   so_far, stood = 0.0, -1
-  for k in range(len(extra_speed)):
-    gained = extra_speed[k] * DT
+  for k in range(len(extra_speed) if ending is None else ending.step + 1):
+    lasts, moved, resting = DT, step[k], k >= resting_from
+    if ending is not None and k == ending.step:
+      lasts, moved, resting = ending.lasts, ending.covered, resting or ending.at_rest
+    gained = extra_speed[k] * lasts
     dropped = extra_speed[k - n] * DT if k >= n else 0.0
     if dropped > 0.0:
-      dropped = 0.0 if k >= resting_from and stood > k - n else min(dropped, max(step[k] + gained, 0.0))
+      dropped = extra_speed[k - n] * lasts
+      dropped = 0.0 if resting and stood > k - n else min(dropped, max(moved + gained, 0.0))
     so_far += gained - dropped
     out[k] = so_far
     taken[k] = dropped
@@ -2086,11 +2142,24 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
   if not np.isfinite(rooms[(at <= end) & ~gap_only]).any() or not scene.system_approach:
     return out
 
-  extra_speed, extra_travel, faster_by, gone = projected(scene, request)
+  extra_speed, extra_travel, _, gone = projected(scene, request)
   # What a build has travelled beyond the recording, to the moment the hold ends at: the travel of the last
   # step it stands at counts as far as that moment (the recorded truck moving off, or the window's end), which
   # may lie anywhere in the step that follows it.
   travel = extra_travel.copy()
+  # Where the build is at that moment, and what was let go by then, is reckoned to the moment and by nothing after
+  # it (projected, with the step the hold ends in as far as the hold goes): what the build gains in that part of
+  # the step, what the four seconds drop in it, the lowest speed the car said in it and the ground the recorded
+  # truck covers in it. The braking is judged by the steps as they are, above: this is of the gap alone.
+  ended: tuple[float, float] | None = None
+  if scene.hold_ns is not None and len(grid):
+    final = scene.hold_end if int(scene.hold_ns) >= int(ns(grid)[scene.hold_end]) else scene.hold_end - 1
+    if final >= 0:
+      begins = int(ns(grid)[final])
+      upto = min(max(int(scene.hold_ns), begins), begins + STEP_NS)
+      ending = Ending(final, (upto - begins) / 1e9, scene.slowest_in(begins, upto), scene.covered(begins, upto), scene.rest_ns is not None)
+      _, travel_to_it, _, gone_to_it = projected(scene, request, ending)
+      ended = (float(travel_to_it[final]), float(gone_to_it[final]))
   # Two things are of the hold's last step alone, and of no observation the radar made that is counted there.
   # One is what the recorded truck itself creeps from that step to the moment the hold ends at (crept): the room
   # at the step is room at the step's own time, and less by that creep at the moment. A message of the radar
@@ -2103,7 +2172,8 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
   if scene.hold_ns is not None and len(grid):
     last = hold_last = scene.hold_end
     left = min(max((scene.hold_ns - int(ns(grid)[last])) / 1e9, 0.0), DT)
-    travel[last] = extra_travel[last] - extra_speed[last] * (DT - left)
+    if ended is not None and int(scene.hold_ns) >= int(ns(grid)[last]):
+      travel[last] = ended[0]
     if from_rest is not None and scene.anchor_ns is not None and scene.gap is not None:
       # The hold ends at a moment: the recorded truck moves off, or the window ends. The gap there is the gap at
       # the rest less what the truck has crept from the rest to that moment (a truck that creeps below the speed
@@ -2117,18 +2187,16 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
         # what the build had by the steps around it, as the rest itself is).
         from_rest = from_rest.copy()
         from_rest[last] = at_hold
-        if last >= 1:
+        if last >= 1 and ended is not None:
           # And where the build is at that moment is where it is at that moment: what it has travelled beyond the
-          # recording by the end of the step before, less what it travels in the part of that step that comes
-          # after the moment. The same of what was let go. Not what it has by this step, or by the end of the
-          # one before, which are both of 13.18 s where the hold ended at 13.178 s: a build that is 0.10 m/s
-          # faster than it is said to be would be 0.2 mm further along than it was, and the same stop in a
-          # window that ends before this step (where the moment lies after the hold's last step, and is
-          # reckoned to as above) would have another gap. That is what the gap the hold ends with is taken
-          # with, and what the step before and this one have at the most: nothing the build does after the
-          # hold has ended is counted at either (see below).
-          back = (int(ns(grid)[last]) - int(scene.hold_ns)) / 1e9
-          at_end = (float(extra_travel[last - 1]) - float(extra_speed[last - 1]) * back, float(gone[last - 1]) - float(faster_by[last - 1]) * back)
+          # recording in the step before, as far as the moment (ended, above). The same of what was let go. Not
+          # what it has by this step, or by the end of the one before, which are both of 13.18 s where the hold
+          # ended at 13.178 s: a build that is 0.10 m/s faster than it is said to be would be 0.2 mm further
+          # along than it was, and the same stop in a window that ends before this step (where the moment lies
+          # after the hold's last step, and is reckoned to as above) would have another gap. That is what the
+          # gap the hold ends with is taken with, and what the step before and this one have at the most:
+          # nothing the build does after the hold has ended is counted at either (see below).
+          at_end = ended
       else:
         # (what the truck creeps from the last step of the hold to the moment it ends at counts at that step, as
         # it did: the two gaps are reckoned the same way, and their difference is that creep)
@@ -2140,7 +2208,8 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
       crept = scene.covered(int(ns(grid)[last]), int(ns(grid)[last]) + int(round(left * 1e9)))
     # (and of what was let go, the same: the speed no longer carried counts in that step as far as the moment)
     gone = gone.copy()
-    gone[last] = float(gone[last]) - float(faster_by[last]) * (DT - left)
+    if ended is not None and int(scene.hold_ns) >= int(ns(grid)[last]):
+      gone[last] = ended[1]
     if at_end is not None:
       # (the hold ended in the step before its last: what a build has by the end of that step, and by this one,
       # is what it has when the hold ends)
