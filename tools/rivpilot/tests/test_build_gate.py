@@ -10837,3 +10837,220 @@ class TestPhysicalAndTemporalInvariants(unittest.TestCase):
                                       {**sc, "window": [0.0, 8.007]}, 4.0)):
       with self.subTest(case=name):
         self.assertEqual(peak(arrays, scn), found)
+
+
+class TestOneSelectionRule(unittest.TestCase):
+  """One rule for what is read of a series: its valid samples. Each extreme is taken over all of them by itself,
+  a hold is measured to the moment it ends at, and two builds are held to have read alike all a window reads."""
+  A = "a" * 40
+
+  def approaching(self, end=5.995):
+    """An approach both the recording and the build brake on from 5.60 s and let go of at the window's end."""
+    t, arrays = TestPhysicalAndTemporalInvariants.approach(99.0)
+    for prefix in ("log", "out"):
+      arrays[f"{prefix}/wire/accel/cmd"] = np.where(arrays[f"{prefix}/wire/accel/t"] >= 5.6 - 1e-9, -0.5, 0.0)
+      arrays[f"{prefix}/carControl/accel"] = np.where(arrays[f"{prefix}/carControl/t"] >= 5.6 - 1e-9, -0.5, 0.0)
+      arrays = with_sample(with_sample(arrays, f"{prefix}/wire/accel", end, cmd=-0.4), f"{prefix}/carControl", end, accel=-0.4)
+    return {**scenario("stopped_lead", t, recorded_commit=self.A), "window": [0.0, end]}, arrays
+
+  @staticmethod
+  def radar(arrays, at_step, *between, **flags):
+    """The radar's message at 5.99 s says `at_step` (range, closing speed), and messages after it say `between`."""
+    out = copy(arrays)
+    for prefix in ("log", "out"):
+      i = int(np.flatnonzero(np.abs(out[f"{prefix}/radarState/t"] - 5.99) < 1e-9)[0])
+      out[f"{prefix}/radarState/lead0.dRel"][i], out[f"{prefix}/radarState/lead0.vRel"][i] = at_step[0], -at_step[1]
+      for k, (room, closing) in enumerate(between):
+        out = with_sample(out, f"{prefix}/radarState", 5.992 + 0.001 * k, **{"lead0.dRel": room, "lead0.vRel": -closing, **flags})
+    return out
+
+  def test_each_extreme_is_taken_over_every_observation(self):
+    """In the last step the radar gives 39.10 m closing at 9.5 m/s and then 39.11 m closing at 10 m/s. The nearest
+    of the two is not the one that leaves the least time: 3.911 s, and the strongest braking needed with it."""
+    sc, arrays = self.approaching()
+    slow, fast = (39.10, 9.5), (39.11, 10.0)
+    alone = {obs: metrics.build_metrics(Signals(self.radar(arrays, obs)), sc, {}) for obs in (slow, fast)}
+    self.assertAlmostEqual(alone[slow]["onset_ttc_s"], 39.10 / 9.5, places=6)
+    self.assertAlmostEqual(alone[fast]["onset_ttc_s"], 3.911, places=6)
+    self.assertGreater(alone[fast]["required_decel_at_onset"], alone[slow]["required_decel_at_onset"] + 0.05)
+    for order in ((slow, fast), (fast, slow), (slow, slow, fast), (fast, fast, slow)):
+      with self.subTest(order=order):
+        build = self.radar(arrays, *order)
+        found = metrics.build_metrics(Signals(build), sc, {})
+        self.assertAlmostEqual(found["onset_ttc_s"], 3.911, places=6)  # (the least time: of the one that closes faster)
+        self.assertAlmostEqual(found["lead_gap_min_m"], 39.10, places=6)  # (the nearest: of the other)
+        self.assertAlmostEqual(found["required_decel_at_onset"], alone[fast]["required_decel_at_onset"], places=9)
+        self.assertAlmostEqual(found["required_decel_peak"], alone[fast]["required_decel_peak"], places=9)
+        # (the same however a build is judged: what is selected does not depend on the mode)
+        self.assertEqual(in_every_mode(sc, build, build), in_every_mode(sc, self.radar(arrays, fast), self.radar(arrays, fast)))
+    # an observation that is not valid, or shows no vehicle, is none; one with no closing speed counts for the gap alone
+    for flags, ttc, gap in (({"msgValid": 0.0}, 39.10 / 9.5, 39.10), ({"lead0.status": 0.0}, 39.10 / 9.5, 39.10)):
+      with self.subTest(flags=flags):
+        found = metrics.build_metrics(Signals(self.radar(arrays, slow, (30.0, 12.0), **flags)), sc, {})
+        self.assertAlmostEqual(found["onset_ttc_s"], ttc, places=6)
+        self.assertAlmostEqual(found["lead_gap_min_m"], gap, places=6)
+    found = metrics.build_metrics(Signals(self.radar(arrays, slow, (30.0, float("nan")))), sc, {})
+    self.assertAlmostEqual(found["onset_ttc_s"], 39.10 / 9.5, places=6)
+    self.assertAlmostEqual(found["lead_gap_min_m"], 30.0, places=6)
+
+  def test_a_hold_is_measured_to_the_moment_it_ends_at(self):
+    """Stopped 3.05 m behind a vehicle, a build asks for 0.29 m/s2 more from 14.0 s. The recorded truck moves off
+    at 14.725 s in a window that ends at 14.728 s: the step at 14.72 s is one it stands at, and what the build
+    has travelled is measured to 14.725 s, wherever the steps and the window's end fall."""
+    t, clean = lead_stop(decel=1.8, speed=15.0, gap=3.05)
+
+    def moves_off(at, end, creep=0.29):
+      on_a_step = abs(at * 100 - round(at * 100)) < 1e-6
+      out = copy(clean) if on_a_step else with_sample(clean, "log/carState", at, vEgo=0.31)
+      out["log/carState/vEgo"][out["log/carState/t"] >= at - 1e-9] = 0.31
+      values = out["out/carControl/accel"].copy()
+      values[out["out/carControl/t"] >= 14.0 - 1e-9] += creep
+      request(out, values)
+      sc = {**scenario("stopped_lead", t, recorded_commit=self.A), "window": [0.0, end]}
+      return sc, out
+
+    def gap(at, end, **more):
+      sc, arrays = moves_off(at, end, **more)
+      return metrics.build_metrics(Signals(arrays), sc, {})["lead_gap_min_m"]
+    sc, arrays = moves_off(14.725, 14.728)
+    scene = metrics.Scene(Signals(arrays), sc)
+    self.assertEqual((len(scene.grid) - 1, scene.hold_end, scene.hold_ns), (1472, 1472, 14_725_000_000))
+    # where the window ends does not change what is measured to the moment the truck moves off
+    for at in (14.72, 14.721, 14.725, 14.729, 14.73, 14.735):
+      with self.subTest(moves_off=at):
+        ends = [gap(at, end) for end in (round(at + 0.003, 3), 14.75, 14.9)]
+        self.assertAlmostEqual(ends[0], ends[1], places=9)
+        self.assertAlmostEqual(ends[1], ends[2], places=9)
+    # the later it moves off, the further the build has crept, with no jump from one step to the next
+    gaps = [gap(at, 14.9) for at in (14.72, 14.721, 14.725, 14.729, 14.73, 14.731, 14.735, 14.74)]
+    steps = np.diff(np.array(gaps))
+    self.assertTrue(bool(np.all((steps < 0.0) & (steps > -0.002))))
+    self.assertAlmostEqual((gaps[0] - gaps[4]) / 2.0, gaps[0] - gaps[2], places=6)  # (half a step is half its travel)
+    # a truck that stands to the end of the window: to the window's end, between two steps as on one
+    stands = [gap(99.0, end) for end in (14.72, 14.725, 14.73)]
+    self.assertTrue(stands[0] > stands[1] > stands[2])
+    self.assertAlmostEqual(stands[0] - stands[1], stands[1] - stands[2], places=6)
+    # a build that asks for what the recording did stands where it stood, wherever the hold ends
+    self.assertAlmostEqual(gap(14.725, 14.728, creep=0.0), gap(14.72, 14.9, creep=0.0), places=9)
+    sc, arrays = moves_off(14.725, 14.728, creep=0.0)
+    self.assertEqual(set(in_every_mode(sc, arrays, arrays).values()), {"PASS"})
+
+  def test_a_controllers_message_that_is_not_valid_switches_nothing(self):
+    """A build is without steering for 11 steps. In the middle one a message that is not valid says the recorded
+    controller was not steering, or that the build is: read, either splits the outage in two."""
+    t, clean = drive()
+    sc = scenario("sharp_turn", t, recorded_commit=self.A)
+
+    def outage(*marked, steps=11):
+      out = copy(clean)
+      out["out/carControl/latActive"][500:500 + steps] = 0.0
+      for prefix, place, value, valid in marked:
+        out[f"{prefix}/carControl/latActive"][500 + place] = value
+        out[f"{prefix}/carControl/msgValid"][500 + place] = valid
+      return out
+    lost = lambda arrays: round(metrics.build_metrics(Signals(arrays), sc, {})["lat_active_lost_longest_s"], 2)  # noqa: E731
+    cases = {
+      "11 steps": (outage(), 0.11),
+      "the recording: off, not valid, in the middle": (outage(("log", 5, 0.0, 0.0)), 0.11),
+      "the recording: off, not valid, at 3 and at 8": (outage(("log", 3, 0.0, 0.0), ("log", 8, 0.0, 0.0)), 0.11),
+      "the build: on, not valid, in the middle": (outage(("out", 5, 1.0, 0.0)), 0.11),
+      "the build: on, not valid, at 3 and at 8": (outage(("out", 3, 1.0, 0.0), ("out", 8, 1.0, 0.0)), 0.11),
+      "the build: on, not valid, at the first: it holds what was valid before, which is on": (outage(("out", 0, 1.0, 0.0)), 0.10),
+      "the recording: off, valid, in the middle: it was not steering there": (outage(("log", 5, 0.0, 1.0)), 0.05),
+      "the build: on, valid, in the middle: it steers there": (outage(("out", 5, 1.0, 1.0)), 0.05),
+      "10 steps": (outage(steps=10), 0.10),
+    }
+    for name, (arrays, seconds) in cases.items():
+      with self.subTest(case=name):
+        self.assertEqual(lost(arrays), seconds)
+    # the same for the longitudinal request the build's controller makes, and for the curvature it asks for
+    odd = copy(clean)
+    odd["out/carControl/accel"][505], odd["out/carControl/curvature"][505], odd["out/carControl/msgValid"][505] = -9.0, 0.5, 0.0
+    peak = lambda arrays: metrics.build_metrics(Signals(arrays), sc, {}).get("curvature_abs_peak")  # noqa: E731
+    self.assertEqual(peak(odd), peak(clean))
+    grid = metrics.make_grid(*sc["window"])
+    for column in ("accel", "curvature", "latActive", "longActive"):
+      was, now = (metrics.held(Signals(x), grid, "out", "carControl", column) for x in (clean, odd))
+      np.testing.assert_array_equal(now, was)
+
+  def test_two_builds_read_alike_all_that_a_window_reads(self):
+    """The car's first sample of the window is not valid, so the first steps hold the one before the window. Two
+    builds that differ in that one did not read one recording. Nor did two that differ in the recorded curvature."""
+    t, arrays = lead_stop()
+    sc = scenario("stopped_lead", t, recorded_commit=self.A)
+    self.assertEqual(arrays["log/carState/t"][:2].tolist(), [-0.01, 0.0])
+    for name, column, flags in (("carState", "vEgo", ("msgValid", "canValid")), ("carControl", "latActive", ("msgValid",)),
+                                ("radarState", "lead0.dRel", ("msgValid",))):
+      for flag in flags:
+        first = copy(arrays)
+        first[f"log/{name}/{flag}"][1] = 0.0
+        other = copy(first)
+        other[f"log/{name}/{column}"][0] += 1.0
+        problem = f"the two builds read log/{name}/{column} of the recording differently"
+        with self.subTest(series=name, flag=flag):
+          self.assertEqual(metrics.consumed(Signals(first), "log", name, *sc["window"])[:3].tolist(), [True, True, True])
+          self.assertIn(problem, metrics.same_recording(Signals(first), Signals(other), sc))
+          self.assertEqual(set(in_every_mode(sc, first, other).values()), {"INVALID"})
+          self.assertEqual(metrics.same_recording(Signals(first), Signals(copy(first)), sc), [])
+      # with a valid first sample the one before the window is not read, and a difference in it is none
+      other = copy(arrays)
+      other[f"log/{name}/{column}"][0] += 1.0
+      with self.subTest(series=name, control="valid first sample"):
+        self.assertEqual(metrics.consumed(Signals(arrays), "log", name, *sc["window"])[:3].tolist(), [False, True, True])
+        self.assertEqual(metrics.same_recording(Signals(arrays), Signals(other), sc), [])
+    # a window that begins between two samples reads the one before it; where that is not valid, the one before that
+    late = {**sc, "window": [3.005, sc["window"][1]]}
+    odd = copy(arrays)
+    odd["log/carState/msgValid"][301] = 0.0
+    self.assertEqual(metrics.consumed(Signals(arrays), "log", "carState", *late["window"])[299:303].tolist(), [False, False, True, True])
+    self.assertEqual(metrics.consumed(Signals(odd), "log", "carState", *late["window"])[299:303].tolist(), [False, True, True, True])
+    # curvature
+    flat = copy(arrays)
+    flat["log/carControl/curvature"] = np.zeros(len(flat["log/carControl/t"]))
+    bent = copy(flat)
+    bent["log/carControl/curvature"][700] = 1e-4
+    self.assertEqual(metrics.same_recording(Signals(flat), Signals(copy(flat)), sc), [])
+    self.assertEqual(metrics.same_recording(Signals(flat), Signals(bent), sc), ["the two builds read log/carControl/curvature of the recording differently"])
+
+  def test_a_vehicle_ahead_has_a_range(self):
+    """The candidate's radar alone shows a vehicle at 5 s, with a range that is not a number. There is no frame
+    both builds have to compare, and the vehicle counted as selected, at no range."""
+    t, clean = drive()
+    sc = scenario("lane_keep", t, recorded_commit=self.A)
+
+    def shows(prefix, room, valid=1.0, status=1.0, at=501):
+      out = copy(clean)
+      out[f"{prefix}/radarState/lead0.status"][at], out[f"{prefix}/radarState/lead0.dRel"][at], out[f"{prefix}/radarState/msgValid"][at] = status, room, valid
+      return out
+    said = "out/radarState shows a vehicle ahead in 1 valid messages with a range that is not a number"
+    for room in (float("nan"), float("inf"), -float("inf")):
+      for role in ("candidate", "baseline"):
+        with self.subTest(room=room, role=role):
+          odd = shows("out", room)
+          pair = (clean, odd) if role == "candidate" else (odd, clean)
+          self.assertEqual(set(in_every_mode(sc, *pair).values()), {"INVALID"})
+          self.assertIn(f"{role}: {said}", evaluate(sc, *pair)["invalid"])
+    self.assertIn(said, metrics.validity(Signals(shows("out", float("nan"))), sc))
+    # controls: a range, no vehicle, a message that is not valid, a moment outside the window
+    for name, arrays, scn in (("40 m", shows("out", 40.0), sc), ("no vehicle", shows("out", float("nan"), status=0.0), sc),
+                              ("not valid", shows("out", float("nan"), valid=0.0), sc),
+                              ("outside the window", shows("out", float("nan")), {**sc, "window": [6.0, sc["window"][1]]})):
+      with self.subTest(control=name):
+        self.assertFalse([p for p in metrics.validity(Signals(arrays), scn) if "range that is not a number" in p])
+    # and in the recording, which both builds read
+    odd = shows("log", float("nan"))
+    self.assertIn("log/radarState shows a vehicle ahead in 1 valid messages with a range that is not a number", metrics.validity(Signals(odd), sc))
+
+  def test_the_wheel_and_the_blinkers_are_what_the_car_vouches_for(self):
+    t, clean = drive()
+    sc = scenario("lane_keep", t, recorded_commit=self.A)
+    grid = metrics.make_grid(*sc["window"])
+    for column, value in (("leftBlinker", 1.0), ("rightBlinker", 1.0), ("steeringPressed", 1.0), ("steeringRateDeg", 500.0), ("steeringAngleDeg", 90.0)):
+      for flag in ("msgValid", "canValid"):
+        with self.subTest(column=column, flag=flag):
+          odd = copy(clean)
+          odd[f"log/carState/{column}"][500], odd[f"log/carState/{flag}"][500] = value, 0.0
+          np.testing.assert_array_equal(metrics.car_held(Signals(odd), grid, column), metrics.car_held(Signals(clean), grid, column))
+          valid = copy(clean)
+          valid[f"log/carState/{column}"][500] = value
+          self.assertEqual(float(metrics.car_held(Signals(valid), grid, column)[499]), value)

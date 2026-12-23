@@ -525,6 +525,17 @@ back by a later one that shows none or is not valid; the messages read are the o
 have read alike. A request held from before the window has to end by a sound frame like any other. The
 strongest deceleration measured under the system is taken from every sample the car vouches for.
 
+One rule says which samples of a series are read: its valid ones. A controller's message that is not valid
+switches nothing on or off at a step and asks for nothing, in the recording as in a build; the wheel, the
+blinkers and the driver's hands are what the car vouches for. Every valid radar message of the window is an
+observation of its own, and the nearest range, the shortest time to reach the vehicle and the strongest
+braking needed are each taken over all of them: they need not come from the same message. A vehicle a valid
+message shows with a range that is not a number was not measured, and an output with one is `INVALID`, also
+where one build alone shows it. The gap behind a vehicle is followed to the moment the recorded truck moves
+off, or the window ends, wherever in a step that moment lies. And two builds have read one recording only
+when they have alike everything a window reads of it: where the sample in force when the window begins is not
+valid, the last valid one before it is read, and is compared; so is the recorded curvature.
+
 Times are whole nanoseconds, as a recording has them, and are counted as such by the worker that cuts the
 window out of the recording and by the comparison alike: a sample exactly at the edge of a window, or at the
 step between the approach and what follows it, is on the side its nanosecond is on, however the time was
