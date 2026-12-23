@@ -14256,3 +14256,161 @@ class TestAnOutputIsSeriesOfNumbers(RoadRuns):
     with mock.patch.object(compare, "evaluate", side_effect=TypeError("x")), mock.patch.object(compare, "recorded_out_of_bounds", at_first):
       code, data, _ = self.run_with(":", "same", "baseline")
     self.assertEqual((code, data["results"][0]["verdict"], data["results"][0]["recorded_out_of_bounds"]), (2, "NOT RUN", self.BOTH_READS))
+
+
+class TestTheFilesARunKeepsAreAskedAboutByName(TestEveryPlaceARunWritesIsAskedAboutFirst):
+  """A run keeps files under names of its own in the places it was given: the report pair and its lock in OUT,
+  and each replay's lock, result, signals and log. Any of them may be there before the run, as a link. Each is
+  asked about as a file before the run writes anything; a link under one of those names is never followed,
+  wherever it points; and a check of a report writes nothing at all."""
+  # (the directories themselves are that class's tests, and are not run again here: its fixture is what is borrowed)
+  test_the_work_directory_the_run_works_out_for_itself = None
+  test_the_directory_of_a_build_and_of_a_replay = None
+  test_a_link_that_leads_there_by_way_of_another = None
+  test_a_place_that_turns_into_a_link_once_the_run_has_begun = None
+
+  def replay(self, role="baseline"):
+    place = self.out / "work" / role / "one"
+    place.mkdir(parents=True, exist_ok=True)
+    return place
+
+  def test_a_lock_that_is_a_link_into_shared_memory(self):
+    """The run went on, made the lock's file there and locked it."""
+    for name, link_at in (("a replay's lock", lambda: self.replay() / ".lock"), ("the candidate's", lambda: self.replay("candidate") / ".lock"),
+                          ("the report's lock", lambda: self.out / ".report.lock")):
+      for extra in ((), ("--reuse",), ("--strict",)):
+        with self.subTest(lock=name, extra=extra):
+          link = link_at()
+          link.symlink_to(self.shm / "deep" / "lock")
+          self.refused(link, *extra)
+          link.unlink()
+
+  def test_every_file_a_run_keeps_there(self):
+    for name, link_at in (("report.json", lambda: self.out / "report.json"), ("report.md", lambda: self.out / "report.md"),
+                          ("meta.json", lambda: self.replay() / "meta.json"), ("signals.npz", lambda: self.replay("candidate") / "signals.npz"),
+                          ("worker.log", lambda: self.replay() / "worker.log")):
+      with self.subTest(file=name):
+        link = link_at()
+        link.symlink_to(self.shm / "deep" / name)
+        self.refused(link, "--reuse")
+        link.unlink()
+
+  def test_a_lock_that_is_a_link_to_anywhere_else_is_not_followed(self):
+    """Not shared memory: an ordinary place, there or not. Nothing is made or opened where the link points. The
+    replay has no result and the scenario is NOT RUN; without the report's lock there is no report."""
+    elsewhere = self.root / "elsewhere"
+    elsewhere.mkdir()
+    for there in (False, True):
+      target = elsewhere / f"lock-{there}"
+      if there:
+        target.write_text("another file")
+      with self.subTest(lock="a replay's", target_is_there=there):
+        link = self.replay() / ".lock"
+        link.symlink_to(target)
+        ended, in_shared_memory, _ = self.tried()
+        result = json.loads((self.out / "report.json").read_text())["results"][0]
+        self.assertEqual((ended, in_shared_memory, result["verdict"]), (2, [], "NOT RUN"))
+        self.assertIn(f"baseline: {run.NOT_WRITTEN}", result["error"])
+        self.assertEqual((target.exists(), target.read_text() if there else None), (there, "another file" if there else None))
+        self.assertTrue(link.is_symlink())
+        link.unlink()
+        shutil.rmtree(self.out)
+        self.out.mkdir()
+      with self.subTest(lock="the report's", target_is_there=there):
+        link = self.out / ".report.lock"
+        link.symlink_to(target)
+        with contextlib.redirect_stdout(io.StringIO()) as said, mock.patch.dict(os.environ, {"GATE_FAKE": ":"}):
+          ended = run.main(["--manifest", self.manifest("one"), "--baseline", f"{self.root / 'same'}=old", "--candidate", f"{self.root / 'same2'}=new",
+                            "--out", str(self.out), "--jobs", "2"])
+        self.assertEqual(ended, 2)
+        self.assertIn("NOT RUN: the report could not be written: ", said.getvalue())
+        self.assertEqual((target.exists(), target.read_text() if there else None), (there, "another file" if there else None))
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()), [".report.lock", "work"])  # (no report, and no half of one)
+        shutil.rmtree(self.out)
+        self.out.mkdir()
+
+  def test_what_opens_a_file_for_its_owner_alone_follows_no_link(self):
+    target, link = self.root / "target", self.root / "link"
+    for there in (False, True):
+      if there:
+        target.write_text("kept")
+      link.symlink_to(target)
+      for mode in ("a", "w", "wb"):
+        with self.subTest(target_is_there=there, mode=mode), self.assertRaises(OSError):
+          open(link, mode, opener=run.private.owner_only).close()
+      with self.subTest(target_is_there=there, write="bytes"), self.assertRaises(OSError):
+        run.private.write_bytes(link, b"x")
+      self.assertEqual((target.exists(), target.read_text() if there else None), (there, "kept" if there else None))
+      link.unlink()
+    # (and a name that is no link is opened and made as before, its owner's alone)
+    plain = self.root / "plain"
+    with open(plain, "a", opener=run.private.owner_only) as f:
+      f.write("x")
+    self.assertEqual((plain.read_text(), stat.S_IMODE(plain.stat().st_mode)), ("x", 0o600))
+
+  def checked(self, where):
+    def there():
+      return sorted(str(p) for place in (self.shm, self.out, self.given) for p in place.rglob("*"))
+    before = there()
+    with mock.patch.object(isolation, "HOST_SHM", str(self.shm)), contextlib.redirect_stdout(io.StringIO()) as said:
+      try:
+        ended = run.main(["--check-report", str(where)])
+      except SystemExit as e:
+        ended = str(e)
+    return ended, said.getvalue().strip(), [p for p in there() if p not in before]
+
+  def test_a_check_of_a_report_writes_nothing(self):
+    """It used to make the report's lock in the directory it was pointed at, wherever that was."""
+    refusal = "{} lies in the host's shared memory or is reached through it: a run is given nothing of it"
+    (self.out / "there").symlink_to(self.shm / "deep")
+    for name, where, refused_for in (("a directory in shared memory", self.shm / "deep", self.shm / "deep"),
+                                     ("a link to one", self.out / "there", self.out / "there")):
+      with self.subTest(check=name):
+        self.assertEqual(self.checked(where), (refusal.format(refused_for), "", []))
+    (self.out / "there").unlink()
+    for name in (".report.lock", "report.json", "report.md"):
+      with self.subTest(check=f"a directory whose {name} is a link into it"):
+        (self.given / name).symlink_to(self.shm / "deep" / name)
+        self.assertEqual(self.checked(self.given), (refusal.format(self.given / name), "", []))
+        (self.given / name).unlink()
+    with self.subTest(check="a directory with no report in it"):
+      ended, said, new = self.checked(self.given)
+      self.assertEqual((ended, new), (2, []))
+      self.assertIn("the report cannot be read", said)
+    # a report a run wrote: checked under its lock, without one, and never through a link under the lock's name
+    ended, _, _ = self.tried()
+    self.assertEqual(ended, 0)
+    self.assertEqual(self.checked(self.out), (0, "report.json and report.md are of one run", []))
+    (self.out / ".report.lock").unlink()
+    self.assertEqual(self.checked(self.out), (0, "report.json and report.md are of one run", []))
+    target = self.root / "elsewhere-lock"
+    (self.out / ".report.lock").symlink_to(target)
+    ended, said, new = self.checked(self.out)
+    self.assertEqual((ended, new, target.exists()), (2, [], False))
+    self.assertIn("the report cannot be read", said)
+
+  def test_an_id_names_a_directory_of_its_scenarios_own(self):
+    """".." was the work directory, where both builds' results then lay under one name; "." the build's."""
+    for ids in ((".",), ("..",), ("one", "."), ("..", "one")):
+      with self.subTest(ids=ids), self.assertRaises(run.manifest_lib.ManifestError) as refused:
+        run.manifest_lib.load(self.manifest(*ids))
+      self.assertIn("not a plain name", str(refused.exception))
+    work = self.root / "work"
+    builds = [{"role": role} for role in ("baseline", "candidate")]
+    odd = (".", "..", ".lock", ".report.lock", "...", ".hidden", "a/b", "../../x", "")
+    places = {(build["role"], name): run.replay_dir(work, build, {"id": name}) for build in builds for name in odd}
+    for (role, name), place in places.items():
+      with self.subTest(role=role, id=name):
+        self.assertEqual((place.parent, bool(re.fullmatch(r"scenario-[0-9a-f]{16}", place.name))), (work / role, True))
+    self.assertEqual(len(set(places.values())), len(places))  # (each its own, and not the other build's)
+    for name in ("one", "a.b", "stop-1", "baseline", "meta.json"):
+      self.assertEqual(run.directory_name(name), name)
+    # an id that begins with a dot is replayed and kept under that name
+    with mock.patch.dict(os.environ, {"GATE_FAKE": ":"}), contextlib.redirect_stdout(io.StringIO()):
+      ended = run.main(["--manifest", self.manifest(".lock", "one"), "--baseline", f"{self.root / 'same'}=old", "--candidate", f"{self.root / 'same2'}=new",
+                        "--out", str(self.out), "--jobs", "2"])
+    data = json.loads((self.out / "report.json").read_text())
+    self.assertEqual((ended, [r["verdict"] for r in data["results"]]), (0, ["PASS", "PASS"]))
+    kept = sorted(p.name for p in (self.out / "work" / "baseline").iterdir())
+    self.assertEqual(kept, sorted(["one", run.directory_name(".lock")]))
+    self.assertTrue(all(p.is_dir() for p in (self.out / "work" / "baseline").iterdir()))

@@ -58,7 +58,7 @@ and no privilege is needed beyond user namespaces):
   directory under the work directory. The directory above a path is not put back, and `/tmp` itself never is.
 - Nothing of the host's `/dev/shm` is ever put back. A tree, a recording or a work directory that lies there
   is refused, and the scenario is NOT RUN: `a replay is given nothing of the host's shared memory`. So is one
-  that is only reached through it: a link kept there says where the path goes, wherever that is. The path is walked as written: a `..` is taken where the links before it lead, so a way in and out again counts. The runner asks this of each tree, of `--manifest`, `--out` and `--work` as they were given, before it makes any of them real, and a run given such a place does not start. It asks the same of every place it works out for itself, before it writes anything anywhere: `OUT/work` when `--work` is not given, and below the work directory the directory of each build and of each replay, any of which may be there already as a link. Each replay asks once more of its own directory before it makes it; a recording the manifest names through such a place is handed to the replay as written, which is then refused, and a `params` file named so is not read. A result
+  that is only reached through it: a link kept there says where the path goes, wherever that is. The path is walked as written: a `..` is taken where the links before it lead, so a way in and out again counts. The runner asks this of each tree, of `--manifest`, `--out` and `--work` as they were given, before it makes any of them real, and a run given such a place does not start. It asks the same of every place it works out for itself, before it writes anything anywhere: `OUT/work` when `--work` is not given, and below the work directory the directory of each build and of each replay, any of which may be there already as a link. So may the files a run keeps under names of its own, and they are asked about as files, by those names: the report pair and its lock (`.report.lock`) in the output directory, and each replay's lock (`.lock`), `meta.json`, `signals.npz` and `worker.log`. `--check-report DIR` asks it of `DIR` and of the three files it reads there. Each replay asks once more of its own directory before it makes it; a recording the manifest names through such a place is handed to the replay as written, which is then refused, and a `params` file named so is not read. A result
   kept from an earlier run is not taken for such a replay either: one list names every place a replay is
   given (its output, the worker, the build's interpreter and the installation it resolves to, the
   recordings, the tree, the wrapper), and it is looked at before a replay is started and before anything
@@ -214,6 +214,13 @@ file, the sandbox's token and receipt, and each file while it is still being wri
 replaces) can be read and written by its owner only (mode 0600). That goes for what is kept between runs and
 for what is there only while a run lasts. A worker's temporary files are in a `/tmp` and `/dev/shm` of its own,
 in memory, gone with it.
+
+And only under the names the gate gives its files. A link that stands where one of them belongs is never
+followed: the gate opens, makes and locks nothing through it, wherever it points and whether or not anything is
+there. A replay whose lock is such a link has no result (the scenario is NOT RUN); a run whose report lock is
+one ends with `NOT RUN: the report could not be written` and `2`. A scenario's id names the directory its
+replays are kept in, so `.` and `..` are no ids (the manifest is refused), and an id that begins with a dot is
+kept under a name made from its digest, as an id that holds an identification number is.
 
 Only what the gate makes. A directory that is there before the run (an output directory you made, a work
 directory of an earlier run) keeps the mode it has, and so does every file in it that the run does not
@@ -1061,7 +1068,8 @@ tools/rivpilot/gate/run.py --check-report /path/to/report-dir
 ```
 
 says whether `report.md` names the `report.json` beside it and is the text that file is written out as, and
-exits `2` when not. `report.md` is produced from the bytes of `report.json` and nothing else, so the check
+exits `2` when not. The check writes nothing: it takes the lock a run left there to read under, makes none
+where there is none, and follows no link under the lock's name. `report.md` is produced from the bytes of `report.json` and nothing else, so the check
 writes it again and compares: a text edited after the run, or cut short, is found. What the check does not
 show is that `report.json` itself is what a run wrote. Nothing signs it, and someone who changes it and
 writes the matching text gets a pair that passes. Check before relying on a report directory that a run may

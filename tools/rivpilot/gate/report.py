@@ -167,17 +167,31 @@ def clean(value, secrets=(), unknown=False):
 NAMED = re.compile(r"`report\.json` of this run: sha256 `([0-9a-f]{64})`")
 
 
+LOCK = ".report.lock"
+
+
 def pair_problem(out_dir: Path) -> str | None:
   """Why report.json and report.md in a directory are not one run's pair, or None when they are. The two are
-  read under the lock they are replaced under."""
+  read under the lock they are replaced under.
+
+  A check writes nothing. The lock is the file a run made there (write), opened to read: where there is none,
+  no run of this gate is replacing the pair, and the two are read as they stand; nothing is made in its place.
+  A link under the lock's name is not followed."""
   json_path, md_path = out_dir / "report.json", out_dir / "report.md"
   try:
-    with open(out_dir / ".report.lock", "a", opener=private.owner_only) as lock:
-      fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+      lock = os.open(out_dir / LOCK, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+      data, text = json_path.read_bytes(), md_path.read_text()
+    else:
       try:
-        data, text = json_path.read_bytes(), md_path.read_text()
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+          data, text = json_path.read_bytes(), md_path.read_text()
+        finally:
+          fcntl.flock(lock, fcntl.LOCK_UN)
       finally:
-        fcntl.flock(lock, fcntl.LOCK_UN)
+        os.close(lock)
   except OSError as e:
     return f"the report cannot be read: {e}"
   named = NAMED.findall(text)
@@ -217,7 +231,7 @@ def write(report, out_dir: Path, secrets=(), unknown=False) -> tuple[Path, Path]
   try:
     for tmp, _, content in staged:
       private.write_bytes(tmp, content)  # (a report is a new file each time, its owner's alone)
-    with open(out_dir / ".report.lock", "a", opener=private.owner_only) as lock:
+    with open(out_dir / LOCK, "a", opener=private.owner_only) as lock:  # (the file of that name: a link there is not followed)
       fcntl.flock(lock, fcntl.LOCK_EX)
       try:
         for tmp, path, _ in staged:

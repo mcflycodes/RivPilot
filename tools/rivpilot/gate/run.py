@@ -433,8 +433,15 @@ def directory_name(scenario_id: str) -> str:
   A directory is named before any worker has read the car, and has the same name in every run, so a number
   run together with other letters or digits cannot be looked for by value here. Such a number sits in an
   unbroken run of 17 or more letters and digits. An id with a run like that names its directory by digest
-  alone."""
+  alone.
+
+  Nor does an id name one where the name would not be a directory of this scenario's own: ".." is the directory
+  above, which is every scenario's and both builds', "." is the build's, and a name that begins with a dot is
+  among the names the gate keeps its own files under (.lock). A manifest may not name a scenario "." or ".."
+  at all; whatever is asked here all the same is named by digest, and is kept below its build's directory."""
   name = hashlib.sha256(scenario_id.encode()).hexdigest()
+  if scenario_id.startswith(".") or "/" in scenario_id or "\0" in scenario_id or not scenario_id:
+    return f"scenario-{name[:16]}"
   if re.search(r"[A-Za-z0-9]{17,}", redact(scenario_id)):
     return f"scenario-{name[:16]}"
   if redact(scenario_id) == scenario_id:
@@ -442,11 +449,17 @@ def directory_name(scenario_id: str) -> str:
   return re.sub(r"[^A-Za-z0-9._-]+", "_", redact(scenario_id)) + "-" + name[:8]
 
 
+KEPT = (".lock", "meta.json", "signals.npz", "worker.log")  # the files of one replay that stay between runs, by name
+
+
 @contextlib.contextmanager
 def published(out_dir: Path):
   """Sole access to what is kept for one replay between runs: the result and its signals are read, replaced and
-  removed as a pair, also when another run of the gate uses the same work directory at the same time."""
-  with open(out_dir / ".lock", "a", opener=private.owner_only) as lock:
+  removed as a pair, also when another run of the gate uses the same work directory at the same time.
+
+  The lock is the file of that name in the replay's directory. A link there is not followed (private.owner_only):
+  the replay has no result then, as with any place it cannot write (run_worker)."""
+  with open(out_dir / KEPT[0], "a", opener=private.owner_only) as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     try:
       yield
@@ -996,6 +1009,8 @@ def main(argv=None) -> int:
   parser.add_argument("--timeout", type=float, default=900, help="seconds allowed per replay")
   args = parser.parse_args(argv)
   if args.check_report:
+    # (asked about like any place a run is given, and the files it reads there with it; a check writes nothing)
+    isolation.given_paths([args.check_report, *(Path(args.check_report) / name for name in (report_lib.LOCK, "report.json", "report.md"))])
     problem = report_lib.pair_problem(Path(args.check_report))
     print(problem or "report.json and report.md are of one run")
     return 2 if problem else 0
@@ -1018,9 +1033,13 @@ def main(argv=None) -> int:
   work = Path(args.work).resolve() if args.work else out_dir / "work"
   # Every place this run writes is asked about before it writes anything, the ones it works out for itself
   # included: where the replays work when that was not given, and below it the directory of each build and of
-  # each replay. Any of them may be there already, as a link to somewhere else.
-  isolation.given_paths([out_dir, work, *(work / build["role"] for build in builds.values()),
-                         *(replay_dir(work, build, scenario) for scenario in scenarios for build in builds.values())])
+  # each replay. Any of them may be there already, as a link to somewhere else. So may the files the run keeps
+  # in them under names of its own, the locks first of all: the report and its lock, and each replay's lock,
+  # result, signals and log. They are asked about as files, by those names.
+  replays = [replay_dir(work, build, scenario) for scenario in scenarios for build in builds.values()]
+  isolation.given_paths([out_dir, work, *(work / build["role"] for build in builds.values()), *replays,
+                         *(out_dir / name for name in (report_lib.LOCK, "report.json", "report.md")),
+                         *(replay / name for replay in replays for name in KEPT)])
   declared = load_declarations(args)
   for place in dict.fromkeys((out_dir, work)):
     # The gate makes what it writes for its owner alone and changes the mode of nothing it finds (private.py):
@@ -1129,7 +1148,12 @@ def main(argv=None) -> int:
             "replay_seconds": {f"{role}/{sid}": meta.get("seconds") for (role, sid), meta in by_task.items()},
             "reused": sum(bool(meta.get("reused")) for meta in metas)},
   }
-  json_path, md_path = report_lib.write(report, out_dir, recordings.secrets(), unknown=bool(unknown))
+  try:
+    json_path, md_path = report_lib.write(report, out_dir, recordings.secrets(), unknown=bool(unknown))
+  except OSError as e:
+    # (a place the report cannot be written to, a link where its lock belongs: no report, and no verdict to read)
+    print(f"NOT RUN: the report could not be written: {why(e)}")
+    return 2
   counts = report["counts"]
   known = f"{counts['known_out_of_bounds']} with a known bound failure"
   print(f"{report['verdict']}: {counts['pass']} pass ({known}), {counts['fail']} fail, {counts['invalid']} could not be judged, "

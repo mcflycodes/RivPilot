@@ -162,7 +162,8 @@ def validate(manifest: dict, base: Path) -> dict:
       raise ManifestError(f"a scenario must be an object, not {raw!r}")
     scenario = {**defaults, **raw}
     name = scenario.get("id")
-    if not name or not isinstance(name, str) or name in seen or "/" in name:
+    # (an id names the directory its replays are kept in: "." and ".." are no names of one, see run.directory_name)
+    if not name or not isinstance(name, str) or name in seen or "/" in name or name in (".", ".."):
       raise ManifestError(f"scenario id missing, repeated or not a plain name: {name!r}")
     seen.add(name)
     unknown = set(scenario) - SCENARIO_KEYS

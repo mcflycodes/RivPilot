@@ -11,6 +11,9 @@ Only what the gate makes. A directory that is there already is the user's, or an
 it has, and so does a file that is opened and not made. The gate changes the mode of nothing it finds; a file it
 replaces (a report, a kept result) is a new file, made as above. open_to_others() says when a directory the gate
 was given is open to others, so a run can say so and leave the decision with the user.
+
+And only under the names the gate gives its files. A link that stands where one of them belongs is not followed:
+the gate writes and locks nothing through it (owner_only).
 """
 import os
 import stat
@@ -21,8 +24,12 @@ DIRECTORY, FILE = 0o700, 0o600
 
 def owner_only(path, flags):
   """An opener for open(): a file this call makes is made for its owner alone, whatever the umask. One that is
-  there already is opened as it is and keeps its mode."""
-  return os.open(path, flags, FILE)
+  there already is opened as it is and keeps its mode.
+
+  The name is the file, and never a way to another one: where a link stands under that name, nothing is
+  opened and nothing is made where it points (OSError), whether what it points to is there or not. Every file
+  the gate opens to write, a lock included, is one of its own names in a directory it was given."""
+  return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), FILE)
 
 
 def make_dir(path) -> None:
