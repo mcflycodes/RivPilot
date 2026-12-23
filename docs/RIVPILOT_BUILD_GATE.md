@@ -558,7 +558,11 @@ brake lasts from the car's first sample with it pressed to its first without, an
 the first frame in force after the press to the first that is not, or to the moment of rest: a press from
 6.001 s to 7.005 s covers a hundred steps and is longer than a second. A press after the last step and
 inside the window counts. And two builds read one recording when they have its messages sample for sample,
-at the same times, each valid or not in both, not only the same values at the steps.
+at the same times, each valid or not in both, not only the same values at the steps. That is asked of every
+sample a window reads, and of the car's state before the window those are the one in force when it begins,
+what a start at its first step is told by, and what the car said when the radar sent an observation of the
+vehicle ahead that the window begins on. What it said at the moment of a radar message that shows no vehicle is
+not read, and is not compared.
 
 These events are established on the samples first and only then put on the steps. A rest after the last step
 and inside the window is a rest of the window. Each press of the brake is one press, as long as it was: two

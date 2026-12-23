@@ -1266,9 +1266,12 @@ def same_recording(base: Signals, cand: Signals, scenario: Mapping) -> list[str]
     # before it is what its first steps hold, and it is read as much as any)
     # (and, of the frames on the wire and the car's state, what a start at the first step is told by)
     early = name == "carState" or name.startswith("wire/")
-    # (and, of the car's state, what it said last when the radar sent a message the window reads: the speed an
-    # observation of the vehicle ahead is judged with, see Scene.speed_at)
-    asked = [radar_moments(side, w0, w1) for side in (base, cand)] if name == "carState" else [(), ()]
+    # (and, of the car's state, what it said last when the radar sent a message that is an observation of the
+    # vehicle ahead: the speed that observation is judged with, see Scene.speed_at. Of those the one the window
+    # begins on was sent before it. A message of the radar that shows no vehicle, or is not valid, is judged with
+    # no speed: what the car said at its moment, before the window, is nothing the window reads, and two builds
+    # are not held to have read it alike.)
+    asked = [observed(side, grid, "log", w0, w1)[3] for side in (base, cand)] if name == "carState" else [(), ()]
     kb = consumed(base, "log", name, w0, w1, lead_in=early, also_at=asked[0])
     kc = consumed(cand, "log", name, w0, w1, lead_in=early, also_at=asked[1])
     if not np.array_equal(ns(tb[kb]) if len(tb) else np.zeros(0), ns(tc[kc]) if len(tc) else np.zeros(0)):
@@ -1285,12 +1288,6 @@ def same_recording(base: Signals, cand: Signals, scenario: Mapping) -> list[str]
       if differs and f"the two builds read log/{name}/{column} of the recording differently" not in out:
         out.append(f"the two builds read log/{name}/{column} of the recording differently")
   return out
-
-
-def radar_moments(sig: Signals, t0: float, t1: float) -> np.ndarray:
-  """When the recorded radar sent each message a window reads (ns)."""
-  t, _ = sig.raw("log", "radarState", "t")
-  return ns(t[consumed(sig, "log", "radarState", t0, t1)]) if len(t) else np.zeros(0, dtype=np.int64)
 
 
 def steering_metrics(sig: Signals, scene: Scene, limit_deg: float) -> dict[str, float]:

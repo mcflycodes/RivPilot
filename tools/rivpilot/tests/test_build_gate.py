@@ -14932,3 +14932,59 @@ class TestTwoScenariosAreKeptInTwoDirectories(RunnerCase):
         code, data = self.gate("same2", ids=ids)
         self.assertEqual((code, [r["verdict"] for r in data["results"]]), (0, ["PASS", "PASS"]))
         self.assertEqual(sorted(p.name for p in (self.root / "out" / "work" / "baseline").iterdir()), sorted(["one", second]))
+
+
+class TestWhatTheCarSaidBeforeTheWindowIsReadOnlyWhereItIsUsed(unittest.TestCase):
+  """Two builds are held to have read the recording alike in every sample a window reads. Of the car's state
+  before the window that is the sample in force when it begins, what a start at its first step is told by, and
+  what the car said at the moment the radar sent an observation of the vehicle ahead that the window begins on:
+  the speed that observation is judged with. Where that message of the radar shows no vehicle, nothing is judged
+  with a speed of its moment, and what the car said then is not part of what the window reads."""
+  A, B = "a" * 40, "b" * 40
+
+  def begun_on(self, vehicle):
+    """A lane_keep window from 3.005 s. The radar's last message before it was sent at 2.90 s, and shows a
+    vehicle 30 m ahead or none."""
+    t, arrays = drive(20.0)
+    arrays = copy(arrays)
+    for prefix in ("log", "out"):
+      sent = arrays[f"{prefix}/radarState/t"]
+      keep = ~((sent > 2.9 + 1e-9) & (sent < 3.005))
+      for key in [k for k in arrays if k.startswith(f"{prefix}/radarState/")]:
+        arrays[key] = arrays[key][keep]
+      at = np.abs(arrays[f"{prefix}/radarState/t"] - 2.9) < 1e-9
+      arrays[f"{prefix}/radarState/lead0.status"][at] = 1.0 if vehicle else 0.0
+      arrays[f"{prefix}/radarState/lead0.dRel"][at] = 30.0
+      arrays[f"{prefix}/radarState/lead0.vRel"][at] = 0.0
+    return {**scenario("lane_keep", t, recorded_commit=self.A), "window": [3.005, 15.0]}, arrays
+
+  def read_off(self, arrays, at, column="vEgo"):
+    out = copy(arrays)
+    out[f"log/carState/{column}"][np.abs(out["log/carState/t"] - at) < 1e-9] += 0.25
+    return out
+
+  def judged(self, sc, base, cand):
+    result = evaluate(sc, base, cand, commits={"baseline": self.A, "candidate": self.B})
+    return result["verdict"], [why for why in result["invalid"] if "of the recording differently" in why]
+
+  def test_the_speed_an_observation_is_judged_with_is_read_alike(self):
+    sc, base = self.begun_on(vehicle=True)
+    self.assertEqual(self.judged(sc, base, base), ("PASS", []))
+    np.testing.assert_array_equal(metrics.observed(Signals(base), metrics.make_grid(*sc["window"]), "log", *sc["window"])[3][:1], [2_900_000_000])
+    self.assertEqual(self.judged(sc, base, self.read_off(base, 2.9)), ("INVALID", ["the two builds read log/carState/vEgo of the recording differently"]))
+
+  def test_what_the_car_said_when_the_radar_showed_no_vehicle_is_not(self):
+    """(It was: the candidate reading the car's speed of 2.90 s a quarter of a metre a second off made the
+    scenario INVALID, though no step and no observation is judged with it.)"""
+    sc, base = self.begun_on(vehicle=False)
+    self.assertEqual(self.judged(sc, base, base), ("PASS", []))
+    for column in ("vEgo", "aEgo"):
+      with self.subTest(column=column):
+        self.assertEqual(self.judged(sc, base, self.read_off(base, 2.9, column)), ("PASS", []))
+    # (what the window does read of the car before it begins is held alike as before: the sample in force when it
+    # begins, and the one a start at its first step is told by)
+    for at in (3.0, 2.99):
+      with self.subTest(at=at):
+        self.assertEqual(self.judged(sc, base, self.read_off(base, at)), ("INVALID", ["the two builds read log/carState/vEgo of the recording differently"]))
+    # (and a sample long before it never was)
+    self.assertEqual(self.judged(sc, base, self.read_off(base, 2.5)), ("PASS", []))
