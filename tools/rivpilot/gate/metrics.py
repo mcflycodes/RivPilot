@@ -897,10 +897,13 @@ def series_problems(sig: Signals, prefix: str, name: str, columns: tuple[str, ..
   # A step holds the last measurement, and for no longer than a series may stop for. Messages that are sent and
   # are not valid leave it held exactly as messages that are not sent do: from one measurement to the next, and
   # from the last to the window's end, is held to the same MAX_GAP_S, whatever share of the window that is.
+  # So is the time from the window's start to its first measurement, where no message before the window is one
+  # either (the series begins with messages that are not valid, as a recording may at its start): nothing is
+  # held there at all, and that is no better than a measurement that is old.
   if held and not out:
     measured = ns(t[read & sound])
     if len(measured):
-      waits = np.diff(np.concatenate((measured, [max(ns_of(t1), int(measured[-1]))])))
+      waits = np.diff(np.concatenate(([min(ns_of(t0), int(measured[0]))], measured, [max(ns_of(t1), int(measured[-1]))])))
       if waits.max() > ns_of(MAX_GAP_S):
         out.append(f"{what} has no valid message for {waits.max() / 1e9:.2f} s of the window: what its steps hold there is no measurement of then")
   for column in columns:

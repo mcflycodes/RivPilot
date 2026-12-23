@@ -14799,3 +14799,92 @@ class TestAnOutputHoldsNumbersAndFlagsAndNoOtherKind(RoadRuns):
         self.assertEqual((code, data["results"][0]["verdict"], data["results"][0]["recorded_out_of_bounds"]), (2, "INVALID", self.BOTH_READS))
         self.assertEqual(data["run"]["reused"], 1)
         self.assertGreater(len(self.started()), before)
+
+
+class TestASeriesThatBeginsTheWindowWithNoValidMessage(unittest.TestCase):
+  """A step holds the last valid message of a series, for no longer than a series may stop for (MAX_GAP_S, half a
+  second). Where a series begins with messages that are not valid and has none before them, as a recording may at
+  its start, the first steps of the window hold nothing at all. That time counts as any other without a valid
+  message does: more than half a second of it and the scenario cannot be judged."""
+  A, B = "a" * 40, "b" * 40
+  SOURCES = ("log/carState", "log/modelV2", "log/carControl", "out/carControl", "out/wire/angle", "out/wire/accel", "out/radarState", "log/radarState",
+             "out/longitudinalPlan")
+
+  def begun(self, kind, start, source, first_valid):
+    """A window from `start` on a series whose first valid message is the one at `first_valid` s. A lane_keep
+    window is a minute long: half a second of it is under the hundredth of a window that may be not valid."""
+    if kind == "stopped_lead":
+      t, arrays = lead_stop()
+    else:
+      t, arrays = drive(60.5)
+    arrays = copy(arrays)
+    sc = {**scenario(kind, t, recorded_commit=self.A), "window": [start, min(60.0, float(t[-1]))]}
+    if f"{source}/t" in arrays:
+      arrays[f"{source}/msgValid"][arrays[f"{source}/t"] < first_valid - 1e-9] = 0.0
+    return sc, arrays
+
+  def test_more_than_half_a_second_of_it_cannot_be_judged(self):
+    """The first valid message of a series comes 0.51 s or 0.59 s into the recording, and a window of a minute
+    begins at its start. (That passed for the model, the controls of both sides, the radar and the plan: under
+    sixty of six thousand messages is under the hundredth of a window that may be not valid, and nothing asked
+    how long the steps went without one.)"""
+    for start in (0.0, 0.005):
+      for source in self.SOURCES:
+        for first_valid in (0.51, 0.59):
+          with self.subTest(start=start, source=source, first_valid=first_valid):
+            sc, arrays = self.begun("lane_keep", start, source, first_valid)
+            result = evaluate(sc, arrays, arrays, commits={"baseline": self.A, "candidate": self.B})
+            self.assertEqual(result["verdict"], "INVALID")
+            prefix, _, name = source.partition("/")
+            problems = metrics.series_problems(Signals(arrays), prefix, name, (), *sc["window"])
+            said = f"{source} has no valid message for {first_valid - start:.2f} s of the window"
+            self.assertTrue(any(said in p for p in problems) or "wire/" in source, problems)
+            if (start, first_valid) == (0.0, 0.51) and source in ("out/carControl", "log/modelV2", "log/radarState"):
+              self.assertEqual(set(in_every_mode(sc, arrays, arrays).values()), {"INVALID"})
+
+  def test_a_stop_is_held_to_it_as_well(self):
+    """(Its window is short, so half a second without a valid message was more than a hundredth of it, and it
+    could not be judged before either. It says how long now. A stop reads no lane lines: that series is not asked.)"""
+    for source in self.SOURCES:
+      with self.subTest(source=source):
+        sc, arrays = self.begun("stopped_lead", 0.0, source, 0.51)
+        result = evaluate(sc, arrays, arrays, commits={"baseline": self.A, "candidate": self.B})
+        self.assertEqual(result["verdict"], "PASS" if source == "log/modelV2" else "INVALID")
+
+  def test_half_a_second_or_less_is_held_to_what_it_was(self):
+    """Up to half a second without a valid message at the start is no such finding: the first valid message at
+    0.01 s, at 0.05 s, and at 0.50 s (0.495 s into a window that begins between two steps). The window of a
+    minute is judged as it was: PASS, but for the car's own state and the frames on the wire, which are held to
+    more."""
+    for start in (0.0, 0.005):
+      for source in self.SOURCES:
+        for first_valid in (0.01, 0.05, 0.50):
+          with self.subTest(start=start, source=source, first_valid=first_valid):
+            sc, arrays = self.begun("lane_keep", start, source, first_valid)
+            prefix, _, name = source.partition("/")
+            problems = metrics.series_problems(Signals(arrays), prefix, name, (), *sc["window"])
+            self.assertFalse(any("has no valid message for" in p for p in problems))
+            if first_valid == 0.50 and source not in ("log/carState", "out/wire/angle", "out/wire/accel"):
+              self.assertEqual(evaluate(sc, arrays, arrays, commits={"baseline": self.A, "candidate": self.B})["verdict"], "PASS")
+
+  def test_the_wait_is_the_same_wherever_it_falls(self):
+    """0.51 s without a valid message is one finding at the window's start, in the middle of it, and at its end;
+    0.50 s is none at any of them."""
+    _, clean = drive(12.0)
+    for source in ("out/carControl", "log/modelV2", "out/longitudinalPlan"):
+      prefix, _, name = source.partition("/")
+      sent = clean[f"{source}/t"]
+      middle, end = (int(np.flatnonzero(np.abs(sent - at) < 1e-9)[0]) for at in (5.0, 10.0))
+      for where, first in (("start", 0), ("middle", middle), ("end", end)):
+        for seconds, found in ((0.50, False), (0.51, True)):
+          with self.subTest(source=source, where=where, seconds=seconds):
+            arrays = copy(clean)
+            count = int(round(seconds * HZ))
+            if where == "start":
+              arrays[f"{source}/msgValid"][:int(np.flatnonzero(np.abs(sent - seconds) < 1e-9)[0])] = 0.0   # (the first valid one is `seconds` in)
+            elif where == "middle":
+              arrays[f"{source}/msgValid"][first + 1:first + count] = 0.0                                  # (valid at 5.00 and again `seconds` later)
+            else:
+              arrays[f"{source}/msgValid"][first - count + 1:] = 0.0                                       # (the last valid one `seconds` before the end)
+            problems = metrics.series_problems(Signals(arrays), prefix, name, (), 0.0, 10.0)
+            self.assertEqual(any(f"has no valid message for {seconds:.2f} s of the window" in p for p in problems), found, problems)

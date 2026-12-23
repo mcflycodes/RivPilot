@@ -646,7 +646,9 @@ inside the window. A first step that holds something else is `INVALID`.
 A step holds the last message of a series that is valid, and it holds it no longer than a series may stop
 for. Messages that are sent and are not valid leave a step holding an old measurement exactly as messages that
 are not sent do, so they are held to the same half second: from one valid message to the next, from the last
-one before the window to the first in it, and from the last to the window's end. Fifty messages in a row that
+one before the window to the first in it, from the window's start to the first where there is none before it
+(a series that begins with messages that are not valid, as a recording may), and from the last to the window's
+end. Fifty messages in a row that
 are not valid are under 1 % of a minute at 100 Hz, and they are half a second in which nothing was measured:
 the scenario is `INVALID`. A validity flag that is not a number does not say its message is valid. It is counted
 with the messages that are not, and is itself a value the window reads that is none.
@@ -863,7 +865,7 @@ or setting clears this, and it is the same with and without `--strict`:
 - Replay output or recording that is not sound, for either build: a series the comparison needs is missing or
   empty; it starts more than 0.25 s after the window does or ends that much before it; it stops for more than
   0.5 s inside the window, or has no valid message for more than 0.5 s of it (from one valid message to the
-  next, or from the last to the window's end); a value in the window is not a finite number, a validity flag
+  next, from the window's start to the first, or from the last to the window's end); a value in the window is not a finite number, a validity flag
   included, or the times are out of order; more
   than 1 % of the messages in the window are flagged not valid, or of the car state frames flagged CAN not
   valid; more than 1 % of the frames of a wire signal have a wrong length or checksum; an on/off field holds
