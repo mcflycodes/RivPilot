@@ -568,6 +568,26 @@ braking needed are each taken over all of them.
   step is a step before the takeover like the others: it keeps the range it holds, and the range in force at
   the takeover counts beside it, not in its place. With 3.465 m at 12.45 s and 3.600 m at 12.548 s, the gap
   at the step of 12.54 s is reckoned from the 3.465 m it holds.
+- `distance_at_takeover_m` is the distance at the moment the driver took over, and the room is reckoned from
+  that moment, by the car's own samples: not from the step that stands for the takeover. Where the driver
+  takes over after the window's last step (at 12.549 s, the window to 12.5495 s, its last step at 12.54 s),
+  what the truck travels from that step to the takeover is part of the way to the point: a truck at
+  0.575 m/s travels 0.005175 m in those 9 ms, and with them left out the time to the point came to 3.9997375 s
+  where it is 4.000255 s. The braking is the same figure wherever the window ends.
+- At the moment of the takeover the room is what the manifest names and nothing else: the distance, and with
+  `stop_gap_m` the gap beyond the point. 0.1 m and 2.9 m are three metres, and three metres are kept; a
+  distance the last digit short of that is short of three metres. (The room at a step is that and what the
+  truck travels from the step to the moment, summed outwards from the moment. It is not the distance put on
+  what the truck had travelled since the window began and taken off again, which comes back a few parts in
+  10^15 more or less: enough to miss three metres that were named, or to keep three that were not.)
+- The gap what is judged ends with, where the manifest names it so, is the gap at that moment, wherever in a
+  step the driver took over and wherever the window ends. Where he took over between two steps, the step
+  that stands for the takeover lies after it, and the recorded truck is nearer there by what it travelled
+  under his foot: that step is still what the braking is judged at, as it was, and it is not a gap of what
+  is judged. Where he took over after the window's last step, that step is a step before the takeover, and
+  the gap at the moment counts beside it. A build that is further along than the recording is nearer by
+  that, by the rule of every step and observation (what it had by then, and the worst of the steps around
+  it).
 - None of this is for a stop the system finished: with no takeover before the rest, the room is reckoned back
   from the rest as below, and the radar's messages count at their own moments.
 - Where the system stopped the truck itself, the room is reckoned back from the rest and the radar's gap
@@ -1550,7 +1570,18 @@ in the window or none, takeovers on a step, between two and after the window's l
 dip and come back, the gap by the figure and the gap with what was let go put back are the reference's in
 over a hundred combinations, on every side of the three metres; a range that leaves exactly three metres
 clears a release and a nanometre less does not, by the figure and with what was let go; the braking figures
-of all eight combinations and the gap of a stop the system finished are what they were. Agreement on a vehicle ahead is tested with the message that is not valid on either
+of all eight combinations and the gap of a stop the system finished are what they were. The room the manifest
+names at a takeover is tested with the radar 5 m further off, over takeovers on a step, between two, just
+after one and after the window's last, windows that end before, at and after the step that follows, and
+steps half a step off the car's samples: the gap is exactly the sum the manifest names (0.1 m and 2.9 m are
+3.0 m and pass in all eight modes; a distance the last digit short, or 2.9 m the last digit short, is under
+3.0 m and fails a strict comparison); a takeover at 12.549 s with 0.0825 m left has 4.000255 s to the point
+by a sum worked out in the test, whether the window ends at 12.5495 s, 12.55 s or later, and the same
+distance named at 12.54 s has 3.9997375 s and fails as it did; 0.225 m let go leave 3.2 m by the figure and
+2.975 m put back in every timing, with a release at exactly 3.0 m put back and none at the last digit less;
+builds that ask for more or less from 11 s have the gap of a reference worked out in the test, on every
+side of the three metres; and the braking figures are those of before, the takeover after the window's last
+step apart. Agreement on a vehicle ahead is tested with the message that is not valid on either
 side and on both: a vehicle shown for four valid messages and one that is not, against none, is 25 steps of
 1001 apart and not 20, which is over the one in fifty a replay may be apart from its recording, so that
 replay is `INVALID` in all eight modes; four valid messages alone are 20 steps and pass, as before. And a

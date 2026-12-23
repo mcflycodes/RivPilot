@@ -16639,3 +16639,246 @@ class TestWhatTheRadarShowedUpToATakeoverIsOneBodyOfEvidence(unittest.TestCase):
         self.assertEqual((scene.takeover, scene.rest is not None, scene.problems), (None, True, []))
         result = evaluate(sc, arrays, self.asked(arrays, *self.MORE), declared=EVERYTHING, commits=self.COMMITS)
         self.assertAlmostEqual(metric(result, "lead_gap_min_m")["candidate"], stopped, delta=1e-4)
+
+
+class TestTheRoomAManifestNamesAtATakeoverIsReckonedAtTheTakeover(unittest.TestCase):
+  """Where the manifest names how far the truck still was from a point when the driver took over
+  (distance_at_takeover_m), and the gap beyond that point (stop_gap_m), the room at the moment of the takeover
+  is those two and nothing else: not that sum put on what the truck had travelled and taken off again, and not
+  the room at a step before or after the moment. So it is the same wherever in a step the driver took over and
+  wherever the window ends. The radar is 5 m further off here than the manifest has the vehicle, so that what
+  the manifest names decides the gap."""
+  A = "a" * 40
+  COMMITS = {"baseline": A, "candidate": "b" * 40}
+  LATER = ((5.5, 6.0, 0.30), (7.75, 8.25, -0.30))  # (0.225 m gained while the build brakes, which the four seconds let go of)
+  # (where the takeover lies and where the window begins and ends)
+  TIMINGS = {"on a step": {}, "between two steps": {"take": 12.595}, "just after a step": {"take": 12.5501},
+             "after the window's last step": {"take": 12.549, "end": 12.5495}, "the same, the window to the next step": {"take": 12.549, "end": 12.55},
+             "the same, the window on": {"take": 12.549, "end": 12.65}, "at the window's end": {"end": 12.6}, "the steps half a step off": {"start": 0.005}}
+
+  def taken_over(self, distance, gap=None, take=12.6, end=None, start=0.0, far=5.0):
+    """A stop from 10 m/s at 1.25 m/s2 from 5.0 s on (the car's samples at 100 Hz: 10 m/s to 5.0 s, then 0.0125 m/s
+    less with each), the radar at 10 Hz and `far` metres further off than the fixture has the vehicle. The
+    driver brakes from `take` on (between two samples: from a sample of the car's own). The window is from
+    `start` to `end` (0.1 s after the takeover)."""
+    t, arrays = lead_stop(decel=1.25, speed=10.0, gap=3.2)
+    driver = t >= take - 1e-9
+    arrays["log/carState/brakePressed"] = driver.astype(float)
+    keep = np.isclose(np.round(t * 10.0 - 0.5), t * 10.0 - 0.5, atol=1e-6)
+    for prefix in ("log", "out"):
+      arrays[f"{prefix}/carControl/longActive"] = (~driver).astype(float)
+      arrays[f"{prefix}/wire/accel/enable"] = (~driver).astype(float)
+      for key in [k for k in arrays if k.startswith(f"{prefix}/radarState/")]:
+        arrays[key] = arrays[key][keep]
+      arrays[f"{prefix}/radarState/lead0.dRel"] = arrays[f"{prefix}/radarState/lead0.dRel"] + far
+    if not np.isclose(t, take).any():
+      i = int(np.searchsorted(arrays["log/carState/t"], take))
+      for key in [k for k in arrays if k.startswith("log/carState/")]:
+        arrays[key] = np.insert(arrays[key], i, arrays[key][i - 1])
+      arrays["log/carState/t"][i] = take
+      arrays["log/carState/brakePressed"][i] = 1.0
+    sc = {"id": "stopped_lead-1", "kind": "stopped_lead", "segments": ["x"], "window": [start, round(take + 0.1, 2) if end is None else end],
+          "recorded_commit": self.A, "distance_at_takeover_m": distance}
+    return (dict(sc, stop_gap_m=gap) if gap is not None else sc), arrays
+
+  @staticmethod
+  def asked(arrays, *spans):
+    out = copy(arrays)
+    t = out["out/carControl/t"]
+    for since, until, by in spans:
+      for key in ("out/carControl/accel", "out/wire/accel/cmd"):
+        out[key] = out[key] + np.where((t >= since - 1e-9) & (t < until - 1e-9), by, 0.0)
+    return out
+
+  def figures(self, sc, base, cand):
+    """(the gap by the figure, the gap with what was let go put back, the result in every mode)"""
+    results = {(bool(d), s, r): evaluate(sc, base, cand, declared=d, strict=s, release=r, commits=self.COMMITS) for d, s, r in EVERY_MODE}
+    return (metric(results[(True, True, True)], "lead_gap_min_m")["candidate"],
+            metrics.with_what_was_let_go(Signals(cand), sc, {"min_stop_gap_m": 3.0})["lead_gap_min_m"], results)
+
+  @staticmethod
+  def travelled(arrays, since, until):
+    """What the recorded truck travels from one time to another, worked out here from the car's own samples: each
+    stretch at the speed the car said last."""
+    t, v = arrays["log/carState/t"], arrays["log/carState/vEgo"]
+    total = 0.0
+    for i in range(max(int(np.searchsorted(t, since + 1e-9)) - 1, 0), len(t)):
+      a, b = max(float(t[i]), since), min(float(t[i + 1]) if i + 1 < len(t) else until, until)
+      if a >= until:
+        break
+      total += float(v[i]) * max(b - a, 0.0)
+    return total
+
+  def reference(self, sc, cand):
+    """(the gap by the figure, the gap with what was let go put back) by what the manifest names, worked out here:
+    at the moment of the takeover the two it names less what the build had travelled beyond the recording by
+    then, and at each step before that moment the same with what the recorded truck still travels to the
+    moment. How far the build is beyond the recording at each step is the gate's own projection of it, and
+    what is counted, and for when, is not."""
+    sig = Signals(cand)
+    scene = metrics.Scene(sig, sc)
+    grid_ns = metrics.ns(scene.grid)
+    take = int(scene.takeover_ns or 0)
+    named = sc["distance_at_takeover_m"] + sc["stop_gap_m"]
+    request, _ = metrics.delivered(sig, scene.grid, "out")
+    _, travel, _, gone = metrics.projected(scene, request)
+    out = []
+    for values in (travel, np.array([float(a) + float(b) for a, b in zip(travel, gone, strict=True)])):
+      def worst(i, steps_back, values=values):
+        return max(float(values[j]) for j in range(max(i - steps_back, 0), i + 1))
+      last = min(int(np.searchsorted(grid_ns, take, side="left")), len(grid_ns) - 1)
+      gaps = [named - worst(last, 2 if take < grid_ns[last] else 1)]
+      # (the last second of steps before the moment: further back the truck is tens of metres off)
+      for i in [int(i) for i in np.flatnonzero(grid_ns < take)][-100:]:
+        gaps.append(named + self.travelled(cand, float(scene.grid[i]), take / 1e9) - worst(i, 1))
+      out.append(min(gaps))
+    return out
+
+  def test_the_room_at_the_takeover_is_what_the_manifest_names(self):
+    """0.1 m to the point and 2.9 m beyond it are three metres, and three metres are kept. A distance the last digit
+    short of that is short of three metres. Put on some 93 m of travel and taken off again, the first came back
+    as 2.9999999999999942 m, a clearance missed, and the second as 3.0 m, a clearance kept; and where the
+    driver took over between two steps the gap was less by what the truck travelled to the next step."""
+    short = 0.125 - 2.0 ** -51
+    self.assertEqual((0.1 + 2.9, 0.125 + 2.875, short + 2.875), (3.0, 3.0, float(np.nextafter(3.0, 0.0))))
+    sums = [(0.1, 2.9), (0.125, 2.875), (short, 2.875), (0.1, float(np.nextafter(2.9, 0.0))), (0.1, 2.875), (0.25, 2.875), (0.2, 3.0)]
+    self.assertEqual([d + g >= 3.0 for d, g in sums], [True, True, False, False, False, True, True])
+    for timing, where in self.TIMINGS.items():
+      for distance, gap in sums:
+        with self.subTest(timing=timing, distance=distance, gap=gap):
+          sc, base = self.taken_over(distance, gap, **where)
+          self.assertEqual(metrics.Scene(Signals(base), sc).problems, [])
+          by_figure, with_it, results = self.figures(sc, base, copy(base))
+          # (exactly: nothing is travelled beyond the recording by the recording's own build)
+          self.assertEqual((by_figure, with_it), (distance + gap, distance + gap))
+          kept = distance + gap >= 3.0
+          self.assertEqual("lead_clearance_min_m" in results[(True, True, True)]["out_of_bounds"], not kept)
+          # (a clearance the recording's own build misses is known in a comparison with itself: strict fails it)
+          self.assertEqual({mode: r["verdict"] for mode, r in results.items()},
+                           {(d, strict, r): "PASS" if kept or not strict else "FAIL" for d in (False, True) for strict in (False, True) for r in (False, True)})
+
+  def test_the_distance_is_from_the_moment_of_the_takeover_wherever_the_window_ends(self):
+    """The driver takes over at 12.549 s with 0.0825 m left to the point. The truck is at 10 m/s until it brakes at
+    5.0 s, and the time it has to the point there is what it travels from 5.0 s to 12.549 s and those 0.0825 m,
+    at 10 m/s: 4.000255 s. With the window to 12.5495 s its last step is of 12.54 s, and the distance was
+    reckoned from that step: the 0.005175 m the truck travels from there to the takeover were left out, and
+    3.9997375 s failed a strict comparison of the build with itself."""
+    # (worked out here: 754 samples of 10 ms from 5.0 s, each 0.0125 m/s slower than the last, and 9 ms of the next)
+    ahead = 0.01 * (754 * 10.0 - 0.0125 * 753 * 754 / 2) + (10.0 - 0.0125 * 754) * 0.009
+    self.assertAlmostEqual(ahead, 39.914875 + 0.005175, places=12)
+    seen = set()
+    for end in (12.5495, 12.55, 12.56, 12.65):
+      with self.subTest(end=end):
+        sc, base = self.taken_over(0.0825, take=12.549, end=end, far=0.0)
+        self.assertAlmostEqual(self.travelled(base, 5.0, 12.549), ahead, places=9)
+        results = {(bool(d), s, r): evaluate(sc, base, copy(base), declared=d, strict=s, release=r, commits=self.COMMITS) for d, s, r in EVERY_MODE}
+        result = results[(True, True, True)]
+        self.assertAlmostEqual(metric(result, "onset_ttc_s")["candidate"], (ahead + 0.0825) / 10.0, places=9)
+        self.assertEqual({r["verdict"] for r in results.values()}, {"PASS"})
+        seen.add((round(metric(result, "onset_ttc_s")["candidate"], 12), round(metric(result, "required_decel_peak")["candidate"], 12)))
+    self.assertEqual(len(seen), 1, seen)  # (and the braking needed is one figure too)
+    # The same point named from 12.54 s, 0.005175 m further off, is the same point; and 0.0825 m named at 12.54 s
+    # is a nearer one, with less time than the four seconds: that fails as it did.
+    sc, base = self.taken_over(0.0825 + 0.005175, take=12.54, end=12.5495, far=0.0)
+    result = evaluate(sc, base, copy(base), declared=EVERYTHING, strict=True, release=True, commits=self.COMMITS)
+    self.assertAlmostEqual(metric(result, "onset_ttc_s")["candidate"], 4.000255, places=9)
+    sc, base = self.taken_over(0.0825, take=12.54, end=12.5495, far=0.0)
+    result = evaluate(sc, base, copy(base), declared=EVERYTHING, strict=True, release=True, commits=self.COMMITS)
+    self.assertAlmostEqual(metric(result, "onset_ttc_s")["candidate"], 3.9997375, places=9)
+    self.assertEqual((result["verdict"], result["out_of_bounds"]), ("FAIL", ["onset_ttc_s"]))
+
+  def test_what_was_let_go_is_put_back_on_the_room_the_manifest_names(self):
+    """A build that gains 0.225 m while it brakes, which the four seconds let go of, has 3.2 m by the figure where the
+    manifest names 0.2 m and 3.0 m, and 2.975 m with what was let go put back: no release, wherever the driver
+    took over and wherever the window ends. With 3.0 m left when it is put back there is a release, and with
+    the last digit less there is none."""
+    for timing, where in self.TIMINGS.items():
+      with self.subTest(timing=timing):
+        sc, base = self.taken_over(0.2, 3.0, **where)
+        by_figure, with_it, results = self.figures(sc, base, self.asked(base, *self.LATER))
+        self.assertAlmostEqual(by_figure, 3.2, places=9)
+        self.assertAlmostEqual(with_it, 3.2 - 0.225, places=9)
+        self.assertEqual({mode: r["verdict"] for mode, r in results.items()},
+                         {(d, s, r): ("FAIL" if not d else "INVALID" if r else "PASS") for d in (False, True) for s in (False, True) for r in (False, True)})
+    for timing in ("on a step", "between two steps", "after the window's last step", "the same, the window to the next step"):
+      with self.subTest(timing=timing, gap="exactly three metres with what was let go put back"):
+        # (0.25 m and the gap are a sum without rounding: the gap is moved by its last digit until 3.0 m are left)
+        gap = 2.975
+        for _ in range(12):
+          sc, base = self.taken_over(0.25, gap, **self.TIMINGS[timing])
+          _, with_it, results = self.figures(sc, base, self.asked(base, *self.LATER))
+          if with_it == 3.0:
+            break
+          gap = gap + (3.0 - with_it) if abs(3.0 - with_it) > 1e-12 else float(np.nextafter(gap, np.inf if with_it < 3.0 else -np.inf))
+        self.assertEqual(with_it, 3.0)
+        self.assertEqual((results[(True, True, True)]["verdict"], results[(True, True, True)].get("inconclusive", [])), ("PASS", []))
+        sc, base = self.taken_over(0.25, float(np.nextafter(gap, 0.0)), **self.TIMINGS[timing])
+        _, with_it, results = self.figures(sc, base, self.asked(base, *self.LATER))
+        self.assertLess(with_it, 3.0)
+        self.assertEqual(results[(True, True, True)]["verdict"], "INVALID")
+        self.assertEqual(results[(True, True, False)]["verdict"], "PASS")
+
+  def test_a_build_that_is_further_along_is_nearer_by_that_in_every_timing(self):
+    """Builds that ask for more or less on the way to the takeover: the gap by the figure and the gap with what was
+    let go put back are the room the manifest names at the moment of the takeover less what the build had
+    travelled beyond the recording by then (and no step before the moment has less), by a reference worked out
+    here; and a gap under three metres by the figure fails in every mode."""
+    builds = {"0.3 more from 11 s": ((11.0, 12.6, 0.30),), "gained, let go, and 0.3 more": (*self.LATER, (11.0, 12.6, 0.30)),
+              "0.36 less from 11 s": ((11.0, 12.6, -0.36),), "0.36 more from 11 s": ((11.0, 12.6, 0.36),)}
+    sides = {"missed": 0, "not cleared": 0, "kept": 0}
+    for timing, where in self.TIMINGS.items():
+      for build, spans in builds.items():
+        for distance, gap in ((0.2, 3.0), (0.2, 3.25)):
+          with self.subTest(timing=timing, build=build, named=distance + gap):
+            sc, base = self.taken_over(distance, gap, **where)
+            cand = self.asked(base, *spans)
+            by_figure, with_it, results = self.figures(sc, base, cand)
+            expected, put_back = self.reference(sc, cand)
+            self.assertAlmostEqual(by_figure, expected, places=9)
+            self.assertAlmostEqual(with_it, put_back, places=9)
+            result = results[(True, True, True)]
+            self.assertEqual("lead_clearance_min_m" in result["out_of_bounds"], expected < 3.0)
+            if expected < 3.0:
+              self.assertEqual({r["verdict"] for r in results.values()}, {"FAIL"})
+            else:
+              self.assertEqual(result["verdict"], "INVALID" if put_back < 3.0 else "PASS")
+            sides["missed" if expected < 3.0 else "not cleared" if put_back < 3.0 else "kept"] += 1
+    self.assertGreater(min(sides.values()), 4, sides)
+
+  def test_the_braking_is_judged_as_it_was(self):
+    """What the braking is judged by is the room at each step, the step that stands for a takeover between two steps
+    included: there the recorded truck is nearer the point by what it travelled since the takeover, as it was.
+    The figures are those of the code before this change, the one case apart where the distance was reckoned
+    from the wrong moment (the takeover after the window's last step)."""
+    was = {"on a step": (4.29475, 1.2811387900), "between two steps": (4.29449375, 1.2820741110), "just after a step": (4.292625, 1.2889366273),
+           "the same, the window to the next step": (4.292005, 1.2912296811), "the same, the window on": (4.292005, 1.2912296811),
+           "at the window's end": (4.29475, 1.2811387900), "the steps half a step off": (4.28975, 1.2866333095)}
+    for timing, (ttc, decel) in was.items():
+      with self.subTest(timing=timing):
+        sc, base = self.taken_over(0.1, 2.9, **self.TIMINGS[timing])
+        result = evaluate(sc, base, copy(base), declared=EVERYTHING, strict=True, release=True, commits=self.COMMITS)
+        self.assertAlmostEqual(metric(result, "onset_ttc_s")["candidate"], ttc, places=9)
+        self.assertAlmostEqual(metric(result, "required_decel_peak")["candidate"], decel, places=9)
+    # (after the window's last step: what the window to the next step has, and not 4.2914875 s and 1.2931498976)
+    sc, base = self.taken_over(0.1, 2.9, **self.TIMINGS["after the window's last step"])
+    result = evaluate(sc, base, copy(base), declared=EVERYTHING, strict=True, release=True, commits=self.COMMITS)
+    self.assertAlmostEqual(metric(result, "onset_ttc_s")["candidate"], 4.292005, places=9)
+    self.assertAlmostEqual(metric(result, "required_decel_peak")["candidate"], 1.2912296811, places=9)
+
+  def test_what_the_truck_travels_to_a_moment_is_summed_from_that_moment(self):
+    """Scene.travel_to: exactly nothing at a step that is the moment, what the truck travels to the moment at a step
+    before it, and less than nothing at a step after it."""
+    sc, base = self.taken_over(0.1, 2.9, take=12.595, end=12.7)
+    scene = metrics.Scene(Signals(base), sc)
+    for moment in (12.5, 12.595, 12.6, 0.0, 12.7):
+      with self.subTest(moment=moment):
+        to_it = scene.travel_to(metrics.ns_of(moment))
+        self.assertEqual(len(to_it), len(scene.grid))
+        on = np.flatnonzero(metrics.ns(scene.grid) == metrics.ns_of(moment))
+        self.assertEqual([float(x) for x in to_it[on]], [0.0] * len(on))
+        self.assertTrue(np.all(np.diff(to_it) <= 0.0))
+        for i in (0, 500, 1249, 1255, 1259, len(scene.grid) - 1):
+          t = float(scene.grid[i])
+          expected = self.travelled(base, t, moment) if t <= moment else -self.travelled(base, moment, t)
+          self.assertAlmostEqual(float(to_it[i]), expected, places=9)
+          self.assertAlmostEqual(float(to_it[i]), scene.travelled_at(metrics.ns_of(moment)) - float(scene.travelled[i]), places=9)
