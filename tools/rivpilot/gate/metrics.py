@@ -1790,6 +1790,9 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
   # (what the radar had in force at the moment the driver took over, where it is counted beside the steps: the
   # range, the closing speed, the truck's own speed)
   ended_with = (np.zeros(0), np.zeros(0), np.zeros(0))
+  # (and the range the radar had in force at each step before that, where the room at a step is to a point on the
+  # road: the step, the range. These are gaps to the vehicle and no more: the braking is not judged by them.)
+  held_to = (np.zeros(0, dtype=int), np.zeros(0))
 
   def in_force_at(moment):
     """(the range, the closing speed) of the radar's message in force at a moment (ns), where it is valid and shows
@@ -1827,6 +1830,17 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
         if math.isfinite(held_room):
           ended_with = (np.array([held_room]), np.array([held_closing]), np.atleast_1d(scene.speed_at(int(scene.takeover_ns))))
           to_vehicle = True
+        # And so is the range in force at every step before it: what the vehicle clearance is measured by is the
+        # same evidence with the distance named as without it, where each step holds the radar's range in a
+        # valid message (see below) with what the build has travelled by that step. A range the radar gave
+        # 90 ms before a step is still the nearest the vehicle is known to be at that step, and a build that is
+        # faster than the recording has come nearer to it in those 90 ms: left to the messages' own moments,
+        # the gap is what it was when each was sent, and a nearer one between two of them is not seen. The
+        # braking is judged as it was, by the distance to the point and by the radar's messages at their own
+        # moments: these ranges are gaps to the vehicle and nothing else is taken from them.
+        shows = lead_seen(sig, grid, "log") & np.isfinite(sig.on(grid, "log", "radarState", "lead0.dRel")) & (np.arange(len(grid)) < end)
+        held_to = (np.flatnonzero(shows), sig.on(grid, "log", "radarState", "lead0.dRel")[shows])
+        to_vehicle = to_vehicle or bool(len(held_to[0]))
   elif behind_vehicle:
     lead = lead_seen(sig, grid, "log")
     lead_room = sig.on(grid, "log", "radarState", "lead0.dRel")
@@ -1853,19 +1867,21 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
     to_vehicle = steps_to_vehicle = True
   # (the range at each step and of each observation, one list: the step it counts for, the room, the closing speed)
   # (and, where there is one, what the radar had in force at the takeover, at the step what is judged ends at)
-  n_ended = len(ended_with[0])
-  at = np.concatenate((np.arange(len(grid)), seen[0], np.full(n_ended, end, dtype=int))).astype(int)
-  rooms = np.concatenate((room, seen[1], ended_with[0]))
-  closings = np.concatenate((closing, seen[2], ended_with[1]))
-  margins = np.concatenate((margin, np.full(len(seen[0]) + n_ended, min_gap_m)))  # (an observation is of a vehicle)
+  # (and, last, the ranges held at the steps before it, which count for the gap to the vehicle alone)
+  n_ended, n_held = len(ended_with[0]), len(held_to[0])
+  at = np.concatenate((np.arange(len(grid)), seen[0], np.full(n_ended, end, dtype=int), held_to[0])).astype(int)
+  rooms = np.concatenate((room, seen[1], ended_with[0], held_to[1]))
+  closings = np.concatenate((closing, seen[2], ended_with[1], np.full(n_held, NAN)))
+  margins = np.concatenate((margin, np.full(len(seen[0]) + n_ended + n_held, min_gap_m)))  # (an observation is of a vehicle)
+  gap_only = np.arange(len(at)) >= len(at) - n_held
   # How fast the truck itself was at each: at a step what the step holds, and at an observation what the car said
   # last when the radar sent it. The step an observation counts for lies up to a step after it, and may hold a
   # sample the car sent later: one that says the truck is slower by then does not take the observation out of
   # what is judged, any more than a later message of the radar takes back the range.
-  own_speeds = np.concatenate((own_speed, scene.speed_at(seen[3]), ended_with[2]))
+  own_speeds = np.concatenate((own_speed, scene.speed_at(seen[3]), ended_with[2], scene.v[held_to[0]]))
   # No stop and no vehicle ahead in the window: there is nothing to brake for. And where the recording build
   # never had a request in force, the approach was not the system's and says nothing about a build.
-  if not np.isfinite(rooms[at <= end]).any() or not scene.system_approach:
+  if not np.isfinite(rooms[(at <= end) & ~gap_only]).any() or not scene.system_approach:
     return out
 
   extra_speed, extra_travel, faster_by, gone = projected(scene, request)
@@ -1901,7 +1917,9 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
     between[end] = True
   elif n_ended:
     # (what the radar had in force at a takeover that is a step's own moment is judged as that step is)
-    between[len(at) - n_ended:] = False
+    between[len(at) - n_held - n_ended:len(at) - n_held] = False
+  # (and a range held at a step is judged as that step is, at its own time)
+  between[gap_only] = False
 
   def by_then(values):
     def worst(steps_back):
@@ -1930,7 +1948,7 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
     # (of the ranges that are ranges to a vehicle: every observation, and the steps where the room is reckoned to
     # one. Where the gap the stop ended with is not known, the room at a step is room to where the truck itself
     # came to stand, which is no vehicle: it is braked for, and it is not a gap or a contact.)
-    of_vehicle = np.concatenate((np.full(len(grid), steps_to_vehicle), np.ones(len(seen[0]) + n_ended, dtype=bool)))
+    of_vehicle = np.concatenate((np.full(len(grid), steps_to_vehicle), np.ones(len(seen[0]) + n_ended + n_held, dtype=bool)))
     known = np.isfinite(gaps) & (at <= scene.hold_end) & of_vehicle
     if known.any():
       out["lead_gap_min_m"] = float(gaps[known].min())
@@ -1951,7 +1969,7 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
         beside["lead_clearance_min_m"] = min(with_it) if reckoned else NAN
 
   # below walking pace the last metre decides nothing and the division runs away
-  judging = np.isfinite(rooms) & (closings >= CREEP_SPEED) & (speeds >= CREEP_SPEED) & (at <= end)
+  judging = np.isfinite(rooms) & (closings >= CREEP_SPEED) & (speeds >= CREEP_SPEED) & (at <= end) & ~gap_only
   if not judging.any():
     return out
   # The braking needed and the time left to reach the vehicle are worked out for every observation and the

@@ -15941,25 +15941,36 @@ class TestTheGapATakeoverEndsWithIsTheRangeInForceThere(unittest.TestCase):
   A = "a" * 40
   COMMITS = {"baseline": A, "candidate": "b" * 40}
   GAIN = ((1.0, 1.5, 0.30), (3.25, 3.75, -0.30))  # (0.225 m gained early, which the four seconds let go of)
+  # (the same gained while the build already brakes, which leaves the time to the vehicle before it brakes as it is)
+  LATER = ((5.5, 6.0, 0.30), (7.75, 8.25, -0.30))
 
-  def taken_over(self, distance, decel=1.25, take=12.6, radar="10 Hz", press_at=None):
+  def taken_over(self, distance, decel=1.25, take=12.6, radar="10 Hz", press_at=None, phase=None, ranges=None, shift=None):
     """A stop from 10 m/s behind a standing vehicle that would end 3.2 m behind it. The driver brakes from `take`
     on, and the window ends 0.1 s after that with the truck still rolling: no rest in it. The
     radar at 10 Hz, half a period off the tenths: its last message before the takeover is 50 ms old then (at
-    "20 Hz" there is one at the takeover itself). press_at: the car's own sample that first says the brake is
-    pressed lies there, between two steps. distance: the manifest names the 0.1 m left to where the truck stood.
-    Returns the scenario, the arrays and the moment of the takeover."""
+    "20 Hz" there is one at the takeover itself; phase: that part of a period off instead). press_at: the car's
+    own sample that first says the brake is pressed lies there, between two steps. distance: the manifest names
+    the 0.1 m left to where the truck stood. ranges: {the time of a radar message: the range it gives instead};
+    shift: {how many messages before the last one at or before `take`: metres added to its range}; both in the
+    recording and in the output. Returns the scenario, the arrays and the moment of the takeover."""
     t, arrays = lead_stop(decel=decel, speed=10.0, gap=3.2)
     driver = t >= take - 1e-9
     arrays["log/carState/brakePressed"] = driver.astype(float)
     period = 10.0 if radar == "10 Hz" else 20.0
-    phase = 0.5 if radar == "10 Hz" else 0.0
+    phase = (0.5 if radar == "10 Hz" else 0.0) if phase is None else phase
     keep = np.isclose(np.round(t * period - phase), t * period - phase, atol=1e-6)
     for prefix in ("log", "out"):
       arrays[f"{prefix}/carControl/longActive"] = (~driver).astype(float)
       arrays[f"{prefix}/wire/accel/enable"] = (~driver).astype(float)
       for key in [k for k in arrays if k.startswith(f"{prefix}/radarState/")]:
         arrays[key] = arrays[key][keep]
+      sent = arrays[f"{prefix}/radarState/t"]
+      for at, metres in (ranges or {}).items():
+        self.assertEqual(int(np.isclose(sent, at).sum()), 1)
+        arrays[f"{prefix}/radarState/lead0.dRel"][np.isclose(sent, at)] = metres
+      last = int(np.searchsorted(sent, take + 1e-9)) - 1
+      for back, by in (shift or {}).items():
+        arrays[f"{prefix}/radarState/lead0.dRel"][last - back] += by
     if press_at is not None:
       i = int(np.searchsorted(arrays["log/carState/t"], press_at))
       for key in [k for k in arrays if k.startswith("log/carState/")]:
@@ -16033,6 +16044,91 @@ class TestTheGapATakeoverEndsWithIsTheRangeInForceThere(unittest.TestCase):
           misses = [{mode: "lead_clearance_min_m" in r["out_of_bounds"] or any("let go" in x for x in r.get("inconclusive", []))
                      for mode, r in self.judged(sc, base, cand).items()} for sc in (named, unnamed)]
           self.assertEqual(misses[0], misses[1])
+
+  def test_the_range_a_step_holds_between_two_messages_counts_where_the_distance_is_named(self):
+    """The radar at 10 Hz shows 3.455 m at 12.45 s and 3.600 m at 12.55 s, in the recording and in both outputs; the
+    takeover is at 12.60 s. A build gains 0.225 m while it brakes, which the four seconds let go of, and asks
+    for 0.3 m/s2 more from 11 s. At 12.54 s the step still holds the 3.455 m, and the build has come nearer
+    since that message: 3.2132 m by the figure and 2.9882 m with what was let go put back, under the three
+    metres. With the distance named the gap was taken at the two messages' own moments and at the takeover
+    alone, 3.2404 m and 3.0154 m, and a strict release passed with the change declared."""
+    ranges = {12.45: 3.455, 12.55: 3.600}
+    for distance in (True, False):
+      sc, base, _ = self.taken_over(distance, ranges=ranges)
+      self.assertEqual(metrics.Scene(Signals(base), sc).problems, [])
+      with self.subTest(distance=distance, build="gained, let go, and 0.3 more"):
+        cand = self.asked(base, *self.LATER, (11.0, 12.6, 0.3))
+        self.assertEqual([round(x, 4) for x in self.gaps(sc, base, cand)], [3.2132, 2.9882])
+        verdicts = {mode: r["verdict"] for mode, r in self.judged(sc, base, cand).items()}
+        self.assertEqual(verdicts, {(d, s, r): ("FAIL" if not d else "INVALID" if r else "PASS") for d in (False, True) for s in (False, True)
+                                    for r in (False, True)})
+        said = self.judged(sc, base, cand)[(True, True, True)]["inconclusive"]
+        self.assertTrue(any("with it put back the gap is 2.9882 m" in x for x in said), said)
+      with self.subTest(distance=distance, build="gained and let go, nothing more"):
+        # (the ground let go of alone leaves 3.23 m, and the release is cleared)
+        cand = self.asked(base, *self.LATER)
+        self.assertEqual([round(x, 4) for x in self.gaps(sc, base, cand)], [3.455, 3.23])
+        self.assertEqual({mode: r["verdict"] for mode, r in self.judged(sc, base, cand).items() if mode[0]},
+                         {(True, s, r): "PASS" for s in (False, True) for r in (False, True)})
+      with self.subTest(distance=distance, build="0.3 more, both ranges 0.225 m less"):
+        # (the same by the figure, with nothing let go: both ranges 0.225 m less, and the clearance is missed in every mode)
+        lower, less, _ = self.taken_over(distance, ranges={at: metres - 0.225 for at, metres in ranges.items()})
+        cand = self.asked(less, (11.0, 12.6, 0.3))
+        self.assertEqual([round(x, 4) for x in self.gaps(lower, less, cand)], [2.9882, 2.9882])
+        for mode, result in self.judged(lower, less, cand).items():
+          self.assertEqual((result["verdict"], "lead_clearance_min_m" in result["out_of_bounds"]), ("FAIL", True), mode)
+
+  def test_the_ranges_the_steps_hold_are_the_same_evidence_with_the_distance_named_and_without(self):
+    """Over ranges that dip and come back, messages at every part of a period, a takeover on a step and between two,
+    and builds that gain, let go, ask for more and for less: one gap by the figure and one with what was let go
+    put back, with the distance named and without, and the same verdict wherever a gap decides it."""
+    builds = {"the recording's": (), "0.3 more": ((11.0, 12.6, 0.3),), "gained and let go": self.LATER,
+              "gained, let go, and 0.3 more": (*self.LATER, (11.0, 12.6, 0.3)), "0.36 less": ((11.0, 12.6, -0.36),)}
+    # (how many messages before the last: metres added to the range it gives)
+    shapes = {"as the radar gave it": {}, "nearer two messages before, and back": {2: -0.2}, "nearer one message before, and back": {1: -0.2},
+              "nearer in the last message": {0: -0.15}, "further in the last message": {0: 0.3}, "nearer, further, nearer": {3: -0.1, 2: 0.2, 1: -0.15}}
+    timings = (("10 Hz", 0.5, None), ("10 Hz", 0.0, None), ("10 Hz", 0.2, None), ("10 Hz", 0.9, 12.595), ("20 Hz", 0.0, 12.5999), ("10 Hz", 0.5, 12.5501))
+    picked = [(timing, shape, build) for i, timing in enumerate(timings) for j, shape in enumerate(shapes) for k, build in enumerate(builds)
+              if (i + j + k) % 3 == 0 or build == "gained, let go, and 0.3 more"]
+    self.assertGreater(len(picked), 70)
+    lower = 0
+    for (radar, phase, press_at), shape, build in picked:
+      with self.subTest(radar=radar, phase=phase, press_at=press_at, ranges=shape, build=build):
+        named, base, _ = self.taken_over(True, radar=radar, phase=phase, press_at=press_at, shift=shapes[shape])
+        unnamed, same, _ = self.taken_over(False, radar=radar, phase=phase, press_at=press_at, shift=shapes[shape])
+        self.assertTrue(all(np.array_equal(base[k], same[k]) for k in base))
+        cand = self.asked(base, *builds[build])
+        with_distance, without = self.gaps(named, base, cand), self.gaps(unnamed, base, cand)
+        self.assertEqual([round(x, 9) for x in with_distance], [round(x, 9) for x in without])
+        # (never more than the range in force at any step less what the build had travelled beyond the recording a step before)
+        self.assertLessEqual(with_distance[1], with_distance[0] + 1e-12)
+        results = [evaluate(sc, base, cand, declared=EVERYTHING, strict=True, release=True, commits=self.COMMITS) for sc in (named, unnamed)]
+        clear = [("lead_clearance_min_m" in r["out_of_bounds"], sorted(x for x in r.get("inconclusive", []) if "let go" in x)) for r in results]
+        self.assertEqual(clear[0], clear[1])
+        lower += with_distance[0] < 3.0 or with_distance[1] < 3.0
+    # (and the cases are not all on one side of the three metres)
+    self.assertGreater(lower, 5)
+    self.assertLess(lower, len(picked) - 5)
+
+  def test_the_braking_is_judged_as_it_was_where_the_distance_is_named(self):
+    """The ranges the steps hold are gaps to the vehicle and no more. With the distance named, the braking a build
+    needs and the time it has are judged by the distance to the point and by the radar's messages at their own
+    moments, as before: a range that only a step holds changes neither."""
+    ranges = {12.45: 3.455, 12.55: 3.600}
+    figures = {}
+    for name, spans in (("the recording's", ()), ("gained while braking, and 0.3 more", (*self.LATER, (11.0, 12.6, 0.3)))):
+      sc, base, _ = self.taken_over(True, ranges=ranges)
+      result = evaluate(sc, base, self.asked(base, *spans), declared=EVERYTHING, commits=self.COMMITS)
+      figures[name] = [round(metric(result, x)["candidate"], 3) for x in ("required_decel_peak", "onset_ttc_s")]
+    self.assertEqual(figures["the recording's"], [1.249, 4.005])
+    self.assertEqual(figures["gained while braking, and 0.3 more"], [1.301, 4.005])
+    # (a stop the radar never shows a vehicle on is still one with nothing to brake for by it: the steps add no vehicle)
+    sc, base, _ = self.taken_over(True)
+    for prefix in ("log", "out"):
+      base[f"{prefix}/radarState/lead0.status"][:] = 0.0
+    result = evaluate(sc, base, copy(base), declared=EVERYTHING, strict=True, release=True, commits=self.COMMITS)
+    self.assertEqual(result["verdict"], "INVALID")
+    self.assertFalse([m for m in result["metrics"] if m["metric"] == "lead_gap_min_m" and m["candidate"] is not None])
 
   def test_what_was_let_go_is_put_back_at_the_takeover_too(self):
     """A stop at 1 m/s2, the takeover at 14.30 s, the radar's last message at 14.25 s. A build gains 0.225 m early,

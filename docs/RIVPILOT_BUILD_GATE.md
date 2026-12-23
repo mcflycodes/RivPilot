@@ -546,6 +546,16 @@ braking needed are each taken over all of them.
   what the four seconds let go of put back (see [a verdict to release on](#a-verdict-to-release-on)): it is
   reckoned at the takeover too. (The range held to the takeover is not a newer measurement of the vehicle.
   It is the last one there is, and the build's own travel since is known.)
+- The same goes for every step before the takeover. What the clearance to the vehicle is measured by is one
+  body of evidence, with the distance named and without: the radar's valid messages at their own moments,
+  the range each step holds of the message in force at it, with what the build has travelled by that step,
+  and the range in force at the takeover. With the radar at 10 Hz a step holds a range for up to 90 ms after
+  it was sent, and a build that is faster than the recording comes nearer in them: with 3.455 m at 12.45 s
+  and 3.600 m at 12.55 s, the step at 12.54 s still holds the 3.455 m, and a build that is 3.2404 m away when
+  that message is sent is 3.2132 m away there. Naming the distance changes what the braking is judged by,
+  the distance to the point and the radar's messages at their own moments, and nothing about the gap: the
+  ranges the steps hold count for the gap, the clearance and a contact, by the figure and with what was let
+  go put back, and the braking needed and the time to the vehicle are not taken from them.
 - Where the system stopped the truck itself, the room is reckoned back from the rest and the radar's gap
   there, as before. The radar's valid messages on the way count beside it: one that showed the vehicle nearer
   than that reckoning has it is not taken back by where the vehicle stood at the end.
@@ -1512,7 +1522,13 @@ that asks for 0.36 m/s² more has 2.98471 m left with the distance named and wit
 clearance in all eight modes; over seven builds, both radar rates and takeovers on a step and between two,
 the gap by the figure and the gap with what was let go are the same with the distance named and without;
 and a build with 3.2167 m by the figure and 2.9917 m with what was let go put back is cleared for no
-release with either. Agreement on a vehicle ahead is tested with the message that is not valid on either
+release with either. The ranges the steps hold between two messages are tested with 3.455 m at 12.45 s and
+3.600 m at 12.55 s: a build with 3.2132 m by the figure and 2.9882 m with what was let go put back at the
+step of 12.54 s is cleared for no release with the distance named or without, the same build with both
+ranges 0.225 m less fails on the clearance in all eight modes with either, and over ranges that dip and
+come back, messages at four parts of a period, takeovers on a step and between two and five builds, the two
+gaps and what a gap decides are the same with the distance named and without; the braking needed and the
+time to the vehicle with the distance named are what they were. Agreement on a vehicle ahead is tested with the message that is not valid on either
 side and on both: a vehicle shown for four valid messages and one that is not, against none, is 25 steps of
 1001 apart and not 20, which is over the one in fifty a replay may be apart from its recording, so that
 replay is `INVALID` in all eight modes; four valid messages alone are 20 steps and pass, as before. And a
