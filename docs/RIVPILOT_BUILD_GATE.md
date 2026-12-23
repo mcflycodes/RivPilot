@@ -537,6 +537,15 @@ braking needed are each taken over all of them.
   vehicle that names it and whose radar shows no vehicle at the takeover is `INVALID` like one that does not. What the
   radar did show on the way is still measured and still listed: a range inside the gap that has to stay
   free is out of bounds beside the `INVALID`.
+- The gap such a stop ends with is the same with the distance named and without: the radar's range in force at
+  the moment of the takeover, less all the build has travelled beyond the recording by that moment. The
+  radar's last message may be some tens of milliseconds old by then, and a build that is faster than the
+  recording goes on gaining in them. With the takeover at 12.60 s, the radar's last message at 12.55 s
+  showing 3.32375 m and a build that asks for 0.36 m/s² more from 11 s on, 3.005 m are left when the message
+  is sent and 2.985 m at the takeover: the gap is 2.985 m, and the clearance is missed. So is the gap with
+  what the four seconds let go of put back (see [a verdict to release on](#a-verdict-to-release-on)): it is
+  reckoned at the takeover too. (The range held to the takeover is not a newer measurement of the vehicle.
+  It is the last one there is, and the build's own travel since is known.)
 - Where the system stopped the truck itself, the room is reckoned back from the rest and the radar's gap
   there, as before. The radar's valid messages on the way count beside it: one that showed the vehicle nearer
   than that reckoning has it is not taken back by where the vehicle stood at the end.
@@ -621,7 +630,13 @@ start. (How long a press had been on before the window is not read, with either:
 samples the window reads show it.) A braking let go by a frame at the very
 moment the judged part ends is let go there. An approach is the system's when the recording build had a
 request in force before the moment it ends at, by its own frames, not when a step that also holds the rest
-has one. A truck does not reverse by braking: a request below the recorded one takes speed off down to a
+has one. Where it ends at the driver's takeover, the request has to have been in force over some part of the
+window before that moment. With the takeover at the window's first moment there is no such part: a request in
+force from 10 ms before the window to 10 ms into it was in force before the window and after the takeover,
+on an approach of no length. The stop is not one the system made in the window, nothing of it is judged, and
+a stop behind a vehicle is `INVALID` for it, whatever the build asks for later in the window. A press that
+begins 5 ms into the window leaves 5 ms of approach, and a request in force over them makes it the system's,
+as before. A truck does not reverse by braking: a request below the recorded one takes speed off down to a
 standstill and no further, so braking at a standstill makes no room for a creep that follows. The nearest the
 radar showed the vehicle ahead counts by its own valid messages, one between two steps included. And two
 builds have read one recording only when they also have its plan, its controller request, the car's CAN
@@ -664,8 +679,12 @@ recording included: of the planner's target and of the radar's range as of the c
 has at a step what its last valid message said. A message that is not valid does not end a difference the
 last valid one before it shows: the difference stands until a valid message says otherwise, and the range is
 compared wherever both sides hold a vehicle by their last valid message. Whether the two agree that a vehicle
-is ahead (`lead_mismatch_share`) is asked of the message in force at each step, as before: a build whose
-message there is not valid is not agreed with. (The frames on the wire are compared as they were sent. And
+is ahead (`lead_mismatch_share`) is asked of the message in force at each step. Where both are valid, they
+agree where they say the same. A build whose message there is not valid is not agreed with by one whose
+message is, whatever either says: a message that is not valid does not say that a vehicle is ahead, and it
+does not say that none is, so a vehicle it shows is not the open road the other build's valid message shows,
+and neither is the open road it shows. Where neither side's message is valid, the two agree where their
+last valid messages do. (The frames on the wire are compared as they were sent. And
 what a stop ends with is not read this way: the radar's message in force at the moment of rest or of the
 takeover has to be valid, see above.) Messages that are sent and are not valid leave a step holding an old measurement exactly as messages that
 are not sent do, so they are held to the same half second: from one valid message to the next, from the last
@@ -1487,6 +1506,20 @@ changed one; the radar's message in force at the moment of rest still has to be 
 brake that is on by the valid sample before the window, with the sample at the window's start not valid, is the
 takeover it is with that sample valid or missing; where the sample that is not valid says the press had ended,
 when it ended is not known; a sample that is not valid begins no press.
+
+The gap at a takeover is tested with the radar at 10 Hz, its last message 50 ms before the takeover: a build
+that asks for 0.36 m/s² more has 2.98471 m left with the distance named and without, and fails on the
+clearance in all eight modes; over seven builds, both radar rates and takeovers on a step and between two,
+the gap by the figure and the gap with what was let go are the same with the distance named and without;
+and a build with 3.2167 m by the figure and 2.9917 m with what was let go put back is cleared for no
+release with either. Agreement on a vehicle ahead is tested with the message that is not valid on either
+side and on both: a vehicle shown for four valid messages and one that is not, against none, is 25 steps of
+1001 apart and not 20, which is over the one in fifty a replay may be apart from its recording, so that
+replay is `INVALID` in all eight modes; four valid messages alone are 20 steps and pass, as before. And a
+takeover at the window's first moment is tested with the request in force across it, up to it, from it, and
+not at all: nothing is judged and the scenario is `INVALID` in all eight modes for the recording build and
+for another; with the press beginning 5 ms or 10 ms into the window the stop is the system's where a request
+was in force before the press, and a stop taken over later fails on the clearance as it did.
 
 One test replays a real, public recording of a stock truck with both builds set to this tree. It needs a
 built tree and the network, so it runs only when asked for:

@@ -688,7 +688,15 @@ class Scene:
     # request that only comes into force once the truck stands, in the step that holds both, is not one.
     t_wire, enable = sig.raw("log", "wire/accel", "enable")
     open_end = not moments
-    self.system_approach = len(t_wire) > 0 and len(t_wire) == len(enable) and any(
+    # Where what is judged ends at the driver's takeover, nothing of the stop is judged after that moment, and the
+    # approach is the window from its first moment up to it. A request counts where it was in force over some
+    # part of that. With the takeover at the window's first moment there is no such part: a request in force
+    # across that moment was in force before the window and after the takeover, and at no moment of an
+    # approach that has none. The stop is then not one the system made in this window, whatever the build
+    # asks for later in it. (Where what is judged ends at a rest it is not this: the truck standing behind what
+    # it stopped at is judged for as long as it stands, see hold_end.)
+    no_approach = self.takeover_ns is not None and self.eval_ns == self.takeover_ns and self.eval_ns <= first_ns
+    self.system_approach = not no_approach and len(t_wire) > 0 and len(t_wire) == len(enable) and any(
       (a < self.eval_ns or (open_end and a == self.eval_ns)) and (b is None or b > first_ns) for a, b in native_runs(t_wire, enable == 1.0))
     # The gap to what the truck stopped behind is followed for as long as the recorded truck stands: a build
     # that lets go of the brake is still rolling when the recorded truck is at rest.
@@ -1779,6 +1787,22 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
   to_vehicle = False
   steps_to_vehicle = False               # whether the room at a step is room to a vehicle (and not to a point)
   behind_vehicle = scene.scenario.get("kind") == "stopped_lead"
+  # (what the radar had in force at the moment the driver took over, where it is counted beside the steps: the
+  # range, the closing speed, the truck's own speed)
+  ended_with = (np.zeros(0), np.zeros(0), np.zeros(0))
+
+  def in_force_at(moment):
+    """(the range, the closing speed) of the radar's message in force at a moment (ns), where it is valid and shows
+    a vehicle with a range that is a number; NaN where it is not. A range is a range without a closing speed."""
+    t_radar, range_radar = sig.raw("log", "radarState", "lead0.dRel")
+    _, status_radar = sig.raw("log", "radarState", "lead0.status")
+    _, rel_radar = sig.raw("log", "radarState", "lead0.vRel")
+    now = int(np.searchsorted(ns(t_radar), moment, side="right")) - 1 if len(t_radar) else -1
+    if now >= 0 and len(range_radar) == len(status_radar) == len(t_radar):
+      if truthy(status_radar[now:now + 1])[0] and vouched(sig, "log", "radarState")[now] and np.isfinite(range_radar[now]):
+        return float(range_radar[now]), float(-rel_radar[now]) if len(rel_radar) == len(t_radar) else NAN
+    return NAN, NAN
+
   if scene.total is not None and not scene.by_radar:
     room = scene.total - scene.travelled + (max(scene.gap, 0.0) if scene.gap is not None else 0.0)
     margin = np.full(len(grid), min_gap_m if scene.gap is not None else 0.0)
@@ -1791,6 +1815,18 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
       # approach ends is an observation of its own here too (see observed), with the gap that has to stay free.
       seen = observed(sig, grid, "log", w0, w1, scene.eval_ns)
       to_vehicle = to_vehicle or bool(len(seen[0]))
+      if scene.gap is None and scene.takeover_ns is not None and scene.eval_ns == scene.takeover_ns and len(grid):
+        # The room here is to a point on the road (distance_at_takeover_m), and no step of it is a gap to the
+        # vehicle. What is judged ends at the moment the driver took over, and the gap it ends with is the
+        # radar's range in force at that moment, as it is where the manifest names no distance: the last
+        # message before the moment, with all the build has travelled beyond the recording by the moment
+        # and not only what it had when that message was sent. The message is an observation at its own
+        # time already. Its range held to the takeover is one more, at the step what is judged ends at,
+        # with the gap that has to stay free.
+        held_room, held_closing = in_force_at(int(scene.takeover_ns))
+        if math.isfinite(held_room):
+          ended_with = (np.array([held_room]), np.array([held_closing]), np.atleast_1d(scene.speed_at(int(scene.takeover_ns))))
+          to_vehicle = True
   elif behind_vehicle:
     lead = lead_seen(sig, grid, "log")
     lead_room = sig.on(grid, "log", "radarState", "lead0.dRel")
@@ -1804,16 +1840,8 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
     # was in force at the moment, and no observation after the moment counts.
     cut = scene.takeover_ns if scene.takeover is not None else None
     if cut is not None and len(grid):
-      t_radar, range_radar = sig.raw("log", "radarState", "lead0.dRel")
-      _, status_radar = sig.raw("log", "radarState", "lead0.status")
-      _, rel_radar = sig.raw("log", "radarState", "lead0.vRel")
-      now = int(np.searchsorted(ns(t_radar), cut, side="right")) - 1 if len(t_radar) else -1
-      room[end], closing[end] = NAN, NAN
       # (a range is a range without a closing speed: it counts for the gap, as an observation does)
-      if now >= 0 and len(range_radar) == len(status_radar) == len(t_radar):
-        if truthy(status_radar[now:now + 1])[0] and vouched(sig, "log", "radarState")[now] and np.isfinite(range_radar[now]):
-          room[end] = range_radar[now]
-          closing[end] = -rel_radar[now] if len(rel_radar) == len(t_radar) else NAN
+      room[end], closing[end] = in_force_at(int(cut))
       # (and so is the truck's own speed there: what the car said last at that moment. A sample it sent between
       # the moment and the step is the driver's braking, and does not say how fast the truck was when he began.)
       own_speed[end] = scene.speed_at(cut)
@@ -1824,15 +1852,17 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
     seen = observed(sig, grid, "log", w0, w1, cut)
     to_vehicle = steps_to_vehicle = True
   # (the range at each step and of each observation, one list: the step it counts for, the room, the closing speed)
-  at = np.concatenate((np.arange(len(grid)), seen[0])).astype(int)
-  rooms = np.concatenate((room, seen[1]))
-  closings = np.concatenate((closing, seen[2]))
-  margins = np.concatenate((margin, np.full(len(seen[0]), min_gap_m)))  # (an observation is of a vehicle)
+  # (and, where there is one, what the radar had in force at the takeover, at the step what is judged ends at)
+  n_ended = len(ended_with[0])
+  at = np.concatenate((np.arange(len(grid)), seen[0], np.full(n_ended, end, dtype=int))).astype(int)
+  rooms = np.concatenate((room, seen[1], ended_with[0]))
+  closings = np.concatenate((closing, seen[2], ended_with[1]))
+  margins = np.concatenate((margin, np.full(len(seen[0]) + n_ended, min_gap_m)))  # (an observation is of a vehicle)
   # How fast the truck itself was at each: at a step what the step holds, and at an observation what the car said
   # last when the radar sent it. The step an observation counts for lies up to a step after it, and may hold a
   # sample the car sent later: one that says the truck is slower by then does not take the observation out of
   # what is judged, any more than a later message of the radar takes back the range.
-  own_speeds = np.concatenate((own_speed, scene.speed_at(seen[3])))
+  own_speeds = np.concatenate((own_speed, scene.speed_at(seen[3]), ended_with[2]))
   # No stop and no vehicle ahead in the window: there is nothing to brake for. And where the recording build
   # never had a request in force, the approach was not the system's and says nothing about a build.
   if not np.isfinite(rooms[at <= end]).any() or not scene.system_approach:
@@ -1869,6 +1899,9 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
   between = np.arange(len(at)) >= len(grid)  # (the radar's own messages follow the steps: see observed)
   if len(grid) and int(scene.eval_ns) < int(ns(grid)[end]):
     between[end] = True
+  elif n_ended:
+    # (what the radar had in force at a takeover that is a step's own moment is judged as that step is)
+    between[len(at) - n_ended:] = False
 
   def by_then(values):
     def worst(steps_back):
@@ -1897,7 +1930,7 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
     # (of the ranges that are ranges to a vehicle: every observation, and the steps where the room is reckoned to
     # one. Where the gap the stop ended with is not known, the room at a step is room to where the truck itself
     # came to stand, which is no vehicle: it is braked for, and it is not a gap or a contact.)
-    of_vehicle = np.concatenate((np.full(len(grid), steps_to_vehicle), np.ones(len(seen[0]), dtype=bool)))
+    of_vehicle = np.concatenate((np.full(len(grid), steps_to_vehicle), np.ones(len(seen[0]) + n_ended, dtype=bool)))
     known = np.isfinite(gaps) & (at <= scene.hold_end) & of_vehicle
     if known.any():
       out["lead_gap_min_m"] = float(gaps[known].min())
@@ -2112,16 +2145,23 @@ def paired(base: Signals, cand: Signals, scenario: Mapping, prefixes: tuple[str,
     part(f"long_active{label}_mismatch_share", b_long != c_long, (b_long | c_long | scene.logged_on) & span)
     spread(f"plan_accel{label}_diff", difference(c_plan, b_plan), span, present=False)
 
-  # Whether the two agree on a vehicle ahead is asked of the message in force at each step: a build whose message
-  # there is not valid is not agreed with, whatever its last valid one said (lead_seen, as before).
+  # Whether the two agree on a vehicle ahead is asked of the message in force at each step. Where both are valid,
+  # they agree where they say the same (lead_seen). A build whose message there is not valid is not agreed
+  # with by one whose message is, whatever either says and whatever its last valid one said: a message that is
+  # not valid does not say that no vehicle is ahead, and a vehicle it shows is not the open road a valid
+  # message of the other build shows. Where neither is valid, neither says anything there, and they agree
+  # where their last valid messages do.
   b_lead, c_lead = lead_seen(base, grid, pb), lead_seen(cand, grid, pc)
-  part("lead_mismatch_share", b_lead != c_lead, np.ones(len(grid), dtype=bool))
+  b_ok, c_ok = truthy(base.on(grid, pb, "radarState", "msgValid")), truthy(cand.on(grid, pc, "radarState", "msgValid"))
+  b_last, c_last = (truthy(x) for x in both("radarState", "lead0.status"))
+  apart = np.where(b_ok & c_ok, b_lead != c_lead, np.where(b_ok | c_ok, True, b_last != c_last))
+  part("lead_mismatch_share", apart, np.ones(len(grid), dtype=bool))
   # How far the vehicle is, is compared wherever both hold one by their last valid message, with the range that
   # message gave: a message that is not valid does not take the steps it is in force at out of the comparison,
   # which would end a difference there that the valid message before it shows. (This is the comparison of two
   # outputs step by step. What a stop is judged by is not read this way: the gap at the moment of rest or
   # takeover is the radar's message in force at that moment, which has to be valid: see Scene.)
-  b_held, c_held = (truthy(x) for x in both("radarState", "lead0.status"))
+  b_held, c_held = b_last, c_last
   b_range, c_range = both("radarState", "lead0.dRel")
   spread("lead_range_diff", difference(c_range, b_range), b_held & c_held, ("p95abs",))
   w1 = window_of(scenario)[1]
