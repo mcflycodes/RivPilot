@@ -19127,8 +19127,8 @@ class TestAStopIsClearedForAReleaseTheSameWhereverItsWindowEnds(unittest.TestCas
     a step four seconds before the rest and slower at the end is 0.0069 m ahead at the rest: 0.01 mm past the
     vehicle. By the moving off ground of four seconds before has been taken off it again, and it is 0.02 mm
     short of the vehicle, which is all the figures and the other readings have. The baseline has no contact:
-    no release, in every window. A hundredth of a millimetre more named and the build is short of the vehicle
-    at the rest too: a clearance the baseline misses as well, and the release passes as it did."""
+    no release, in every window. With 0.02 mm more named the build is 0.01 mm short of the vehicle at the rest
+    too: a clearance the baseline misses as well, and the release passes as it did."""
     build = (((9.4, 9.9, 0.50),), ((10.5, 11.0, -0.50),), *self.EARLIER.pair(9.17, 1.10), *self.SLOWER)
     more = {"bounds": {"stopped_lead": {"min_stop_gap_m": 0.01}}}
     for window, where in self.WINDOWS.items():
@@ -19146,6 +19146,73 @@ class TestAStopIsClearedForAReleaseTheSameWhereverItsWindowEnds(unittest.TestCas
         self.assertAlmostEqual(read["as measured"]["lead_gap_min_m"], 0.00002, places=9)
         sc, base = self.stop(gap=0.00691, **where)
         self.assertEqual(self.judged(sc, base, build, manifest_extra=more)[0], "FFFFPPFF")
+
+  def test_a_moment_before_the_rest_is_under_way_wherever_the_window_ends(self):
+    """Once the recorded truck has come to rest, ground a build covered before it last stood still is not taken
+    off it again. Whether it has come to rest by a moment is said by the moment's own time. The step that stands
+    for the rest is the first one at the rest or after it, and where the window ends before that step it is the
+    last step there is, which begins before the rest: a moment in that step and before the rest was read as at
+    rest in such a window, and as under way in one that goes on.
+
+    The truck comes to rest at 13.175 s. A build that was faster for one step at 9.17 s, slower from 11 s until
+    it stands, and faster from 13.17 s moves again at 0.02 m/s in the step of 13.17 s, and the 0.1 mm it gained
+    at 9.17 s is four seconds old as that step goes: 0.01 m/s of it. So from 13.17 s to the rest the build falls
+    behind the truck (0.31 m/s) at 0.30 m/s, and at 0.29 m/s with what was let go put back. A message of the
+    radar 1 ms before the rest shows 2.187895 m: 3.000020 m for the build, and 2.999980 m put back, in every
+    window, with the gap named or not. No release: before, the window that ends 0.5 ms after the moving off had
+    2.999980 m for both, a miss the baseline has as well, and passed.
+
+    The same message is swept from the step before to the rest, against what the build is behind by at the step
+    of 13.17 s and the rates above; a message after the rest is none of the stop's; and with the steps 2 ms
+    off, the rest inside a step, the window that ends before the next step has what the longer ones have."""
+    build = (*self.EARLIER.pair(9.17, 1.10), ((11.0, 13.17, -0.60),), ((13.17, 13.20, 2.10),))
+    shows = 2.187895
+    for named in (3.5, None):
+      for window, where in self.WINDOWS.items():
+        with self.subTest(named=named, window=window):
+          sc, base = self.stop(gap=named, shown=((13.174, shows),), **where)
+          self.assertEqual(self.judged(sc, base, build)[0], "FFFFPIFF")
+          self.assertEqual(self.judged(sc, base, ())[0], "PPFFPPFF")
+          at_it = self.readings(sc, base, build)["at the moments"]
+          self.assertAlmostEqual(at_it[0], 3.000020, places=9)
+          self.assertAlmostEqual(at_it[1], 2.999980, places=9)
+
+    def read(sent, shows, letters, windows, **how):
+      """the stop at its moments with one message of the radar, the same in every window, after the verdicts"""
+      once = []
+      for window, where in windows.items():
+        with self.subTest(sent=sent, shows=shows, window=window, **how):
+          sc, base = self.stop(gap=3.5, shown=((sent, shows),), **how, **where)
+          self.assertEqual(self.judged(sc, base, build)[0], letters)
+          once.append(self.readings(sc, base, build)["at the moments"])
+          self.assertAlmostEqual(once[-1][0], once[0][0], places=12)
+          self.assertAlmostEqual(once[-1][1], once[0][1], places=12)
+      return once[0]
+
+    at_the_step = read(13.17, shows, "FFFFPPFF", self.WINDOWS)
+    self.assertEqual(at_the_step[0], at_the_step[1])  # (nothing is let go by then)
+    behind = at_the_step[0] - shows
+    for sent, letters in ((13.169, "FFFFPPFF"), (13.171, "FFFFPPFF"), (13.174, "FFFFPIFF"), (13.175, "FFFFPPFF")):
+      into = sent - 13.17
+      gap, put_back = read(sent, shows, letters, self.WINDOWS)
+      self.assertAlmostEqual(gap, shows + behind + (0.30 if into > 0 else 0.31) * into, places=9)
+      self.assertAlmostEqual(put_back, shows + behind + (0.29 if into > 0 else 0.31) * into, places=9)
+    # (a micrometre either side of three metres at the message 1 ms before the rest: put back, and as it is)
+    self.assertEqual(read(13.174, shows + 0.000021, "FFFFPPFF", self.WINDOWS)[1] >= 3.0, True)
+    self.assertEqual(read(13.174, shows + 0.000019, "FFFFPIFF", self.WINDOWS)[1] < 3.0, True)
+    self.assertEqual(read(13.174, shows - 0.000019, "FFFFPIFF", self.WINDOWS)[0] >= 3.0, True)
+    self.assertEqual(read(13.174, shows - 0.000021, "FFFFPPFF", self.WINDOWS)[0] < 3.0, True)
+    # (a message after the rest is none of the stop's: the radar's other messages are metres further off)
+    for sent in (13.176, 13.178):
+      self.assertGreater(read(sent, shows, "FFFFPPPP", self.WINDOWS)[0], 4.0)
+    # (the steps 2 ms off: 13.172 s and 13.182 s, the rest between them; and half a step off, the rest on a step)
+    off = {"ends 0.5 ms after the moving off": {"end": 13.1785}, "ends at the step after": {"end": 13.182}, "to 13.3 s": {}}
+    gap, put_back = read(13.174, 2.192535, "FFFFPIFF", off, start=0.002)
+    self.assertTrue(gap >= 3.0 > put_back, (gap, put_back))
+    self.assertAlmostEqual(gap - put_back, 0.01 * 0.002, places=9)  # (2 ms of the step that is four seconds old)
+    for sent in (13.171, 13.172, 13.175):
+      read(sent, 2.1885, "FFFFPPFF", off, start=0.002)
+    read(13.174, shows, "FFFFPPFF", {**off, "ends at the step after": {"end": 13.185}}, start=0.005)
 
   def test_where_there_is_one_reading_nothing_is_asked_twice(self):
     """A rest on a step with no moving off, and a message of the radar on a step: beside what the window measures

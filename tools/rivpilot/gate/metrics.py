@@ -1857,7 +1857,13 @@ def followed(scene: Scene, extra_speed: np.ndarray, ending: Ending | None = None
   for k in range(len(extra_speed) if ending is None else ending.step + 1):
     lasts, moved, resting = DT, step[k], k >= resting_from
     if ending is not None and k == ending.step:
-      lasts, moved, resting = ending.lasts, ending.covered, resting or ending.at_rest
+      # Whether the truck is at rest in the part of the step is said by the moment (ending.at_rest), and by the
+      # step only where the step itself begins at the rest or after it. The step that stands for the rest
+      # (Scene.rest) is the first one at or after it, and where the window ends before that step it is the
+      # last step there is, which begins before the rest: a moment in it and before the rest would be read as
+      # at rest in such a window and as under way in one that goes on, the same moment of the same stop.
+      begun = scene.rest_ns is None or int(ns(scene.grid)[k]) >= int(scene.rest_ns)
+      lasts, moved, resting = ending.lasts, ending.covered, (resting and begun) or ending.at_rest
     gained = extra_speed[k] * lasts
     dropped = extra_speed[k - n] * DT if k >= n else 0.0
     if dropped > 0.0:
@@ -2381,7 +2387,10 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
             """(how much further along the build is, the same with what was let go put back) at a moment after a step"""
             k = int(np.searchsorted(stamps, sent, side="right")) - 1
             begins = int(stamps[k])
-            moment = Ending(k, (sent - begins) / 1e9, scene.slowest_in(begins, sent), scene.covered(begins, sent), False)
+            # (the truck has come to rest by a moment after its rest, and by none up to it: said by the moment's own
+            #  time, and not by the step that stands for the rest, which is another step where the window ends early)
+            rested = scene.rest_ns is not None and sent > int(scene.rest_ns)
+            moment = Ending(k, (sent - begins) / 1e9, scene.slowest_in(begins, sent), scene.covered(begins, sent), rested)
             _, travel_to, _, gone_to = projected(scene, request, moment)
             return float(travel_to[k]), float(travel_to[k]) + float(gone_to[k])
 

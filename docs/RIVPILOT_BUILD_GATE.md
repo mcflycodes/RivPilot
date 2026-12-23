@@ -1381,6 +1381,11 @@ What this does and does not do:
   has at the step's two ends: ground it stayed behind by four seconds before is given back as the step
   goes, and ground it gained is taken off. So no message is left out for what the build has around it. That
   is one projection for each message between two steps, for a release that would otherwise pass.
+- **Whether the truck has come to rest by a moment is said by the moment's own time.** Once it has, ground a
+  build covered before it last stood still is not taken off again. The step that stands for the rest is the
+  first one at the rest or after it, and where the window ends before that step it is the last step there
+  is, which begins before the rest. A moment in that step and before the rest is under way, as it is in a
+  window that goes on; a moment after the rest, and the moment the hold ends at, are at rest.
 - **A stop the driver took over** has its gap at the takeover, which is in the window by itself, and is read
   one way.
 
@@ -1845,9 +1850,13 @@ gap named as 0.019999999999999997 m has figures one last digit apart in two wind
 its moments, with that number, the next above and the next below as the gap to stay free; a message
 inside a step is the nearest where it is not with what the build has at either end of the step, for a
 build that was slower for one step four seconds before and for one that was faster, 2.99997 m and
-2.999934 m put back against a reference worked out in the test and three metres and more in every other
-reading; a rest with the moving off in its step has a contact of 0.01 mm that the gap at the moving off
-has not, and none with 0.01 mm more named; and 77 stops,
+2.999934 m put back against a reference worked out in the test, where every other reading has three
+metres and more put back for the first and is under three metres as the baseline is for the second; a
+rest with the moving off in its step has a contact of 0.01 mm that the gap at the moving off has not, and
+none with 0.02 mm more named; a message of the radar 1 ms before the rest has 3.000020 m and 2.999980 m
+put back in every window, with the gap named or not, swept from the step before to the rest against the
+rates the build falls behind at, a micrometre either side of three metres, and with the steps 2 ms and
+half a step off; and 77 stops,
 with the earlier ones, have every figure to the last digit as the code before had it, and every verdict
 in all eight modes the same or a release that passed and is `INVALID`, seventeen of them; and
 the time to the vehicle and the braking needed are, to the last digit, what the
