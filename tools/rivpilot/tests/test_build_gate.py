@@ -245,7 +245,11 @@ if mode == "odd":  # an archive that opens and is not what a worker writes, unde
           "a column shorter than its times": lambda: {**arrays, "log/carState/vEgo": np.zeros(3)},
           "a column longer than its times": lambda: {**arrays, "out/wire/accel/cmd": np.zeros(len(t) + 1)},
           "times that are a table": lambda: {**arrays, "log/carState/t": np.stack([t, t])},
-          "a complex request": lambda: {**arrays, "out/wire/accel/cmd": np.zeros(len(t), dtype=complex)}}[os.environ["GATE_FAKE_ODD"]]()
+          "a complex request": lambda: {**arrays, "out/wire/accel/cmd": np.zeros(len(t), dtype=complex)},
+          "a column of durations": lambda: {**arrays, "log/carState/vEgo": np.zeros(len(t), dtype="timedelta64[ns]")},
+          "times that are durations": lambda: {**arrays, "log/carState/t": (t * 1e9).astype("timedelta64[ns]")},
+          "a flag that is a duration": lambda: {**arrays, "meta/wire_profile": np.ones(1, dtype="timedelta64[s]")},
+          "a request of durations": lambda: {**arrays, "out/wire/accel/cmd": np.zeros(len(t), dtype="timedelta64[ms]")}}[os.environ["GATE_FAKE_ODD"]]()
   packed = io.BytesIO()
   np.savez_compressed(packed, **held)
   (out / "signals.npz").write_bytes(packed.getvalue())
@@ -14723,3 +14727,75 @@ class TestAKeptResultIsTheFilesInItsReplaysDirectory(RunnerCase):
           self.assertFalse((kept / name).is_symlink())
           self.assertEqual((away / name).read_bytes(), was[name])
         self.assertEqual(self.reused(), (0, 4, 0))
+
+
+class TestAnOutputHoldsNumbersAndFlagsAndNoOtherKind(RoadRuns):
+  """An array of an output is a row of numbers or of flags. numpy counts a duration (the difference of two dates)
+  among its whole numbers, so one passed for a row of numbers: the output was kept, taken again by later runs,
+  and worked on as if a duration were a speed or a time. It is no output, like an array of dates or of text: the
+  scenario is NOT RUN, nothing of it is kept, and what each build read of the road is reported."""
+  DURATIONS = ("a column of durations", "times that are durations", "a flag that is a duration", "a request of durations")
+  BOTH_READS = TestARunKeepsWhatEitherBuildReadOfTheRoad.BOTH_READS
+
+  @staticmethod
+  def packed(**arrays):
+    buffer = io.BytesIO()
+    np.savez_compressed(buffer, **arrays)
+    return buffer.getvalue()
+
+  def test_the_kinds_of_array(self):
+    t = np.arange(0.0, 1.0, 0.01)
+    whole = {"meta/wire_profile": np.array([1.0]), "log/carState/t": t, "log/carState/vEgo": np.full(len(t), 20.0)}
+    self.assertTrue(run.series_of_numbers(whole))
+    for kind in ("float64", "float32", "float16", "int64", "int8", "uint8", "uint64", "bool"):
+      with self.subTest(taken=kind):
+        for name in whole:
+          arrays = {**whole, name: whole[name].astype(kind)}
+          self.assertEqual(arrays[name].dtype.kind in "biuf", True)
+          self.assertTrue(run.series_of_numbers(arrays))
+          self.assertTrue(run.opens(self.packed(**arrays)))
+    others = {"timedelta64[ns]": "m", "timedelta64[s]": "m", "timedelta64[D]": "m", "datetime64[ns]": "M", "complex128": "c", "U3": "U", "S3": "S", "V4": "V"}
+    for kind, letter in others.items():
+      with self.subTest(refused=kind):
+        for name in whole:
+          arrays = {**whole, name: np.zeros(len(whole[name]), dtype=kind)}
+          self.assertEqual(arrays[name].dtype.kind, letter)
+          self.assertFalse(run.series_of_numbers(arrays))
+          data = self.packed(**arrays)
+          self.assertIsNone(run.arrays_of(data))
+          self.assertFalse(run.opens(data))
+    structured = {**whole, "log/carState/vEgo": np.zeros(len(t), dtype=[("a", "f8")])}
+    self.assertFalse(run.series_of_numbers(structured))
+
+  def test_an_output_with_durations_in_it_is_no_output(self):
+    for kind in self.DURATIONS:
+      for which, roles in (("same", ("baseline",)), ("same2", ("candidate",)), ("*", ("baseline", "candidate"))):
+        for extra in ((), ("--strict",), ("--release",), ("--reuse",)):
+          with self.subTest(kind=kind, odd=which, extra=extra), mock.patch.dict(os.environ, {"GATE_FAKE_ODD": kind}):
+            code, data, text = self.run_with(f"odd:{which}", "same", "baseline", *extra)
+            result = data["results"][0]
+            self.assertEqual((code, data["verdict"], result["verdict"], result["recorded_out_of_bounds"]), (2, "NOT RUN", "NOT RUN", self.BOTH_READS))
+            for role in roles:
+              self.assertIn(f"{role}: {run.UNREADABLE}", result["error"])
+            self.assertIn("out of bounds in the recording: lane_eligible_s 5", text)
+            kept = sorted(p.parent.parent.name + "/" + p.name for p in (self.root / "out" / "work").rglob("*.npz"))
+            self.assertEqual(kept, [f"{role}/signals.npz" for role in ("baseline", "candidate") if role not in roles])
+
+  def test_one_an_earlier_run_kept_is_replayed_and_not_taken_again(self):
+    t = np.arange(0.0, 1.0, 0.01)
+    durations = {"meta/wire_profile": np.array([1.0]), "log/carState/t": t, "log/carState/vEgo": np.zeros(len(t), dtype="timedelta64[ns]")}
+    for planted in ("baseline", "candidate"):
+      with self.subTest(planted=planted):
+        code, data, _ = self.run_with(":", "same", "baseline")
+        self.assertEqual((code, data["results"][0]["verdict"]), (2, "INVALID"))
+        [kept] = (self.root / "out" / "work" / planted).rglob("signals.npz")
+        meta = json.loads((kept.parent / "meta.json").read_text())
+        self.assertIsNotNone(run.reusable(kept.parent, meta["key"]))
+        kept.write_bytes(self.packed(**durations))
+        (kept.parent / "meta.json").write_text(json.dumps({**meta, "signals_sha256": hashlib.sha256(kept.read_bytes()).hexdigest()}))
+        self.assertIsNone(run.reusable(kept.parent, meta["key"]))
+        before = len(self.started())
+        code, data, _ = self.run_with(":", "same", "baseline", "--reuse", after_an_earlier_run=True)
+        self.assertEqual((code, data["results"][0]["verdict"], data["results"][0]["recorded_out_of_bounds"]), (2, "INVALID", self.BOTH_READS))
+        self.assertEqual(data["run"]["reused"], 1)
+        self.assertGreater(len(self.started()), before)

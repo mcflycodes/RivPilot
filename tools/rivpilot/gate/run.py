@@ -353,11 +353,17 @@ def read_signals(path: Path, expected: str | None) -> bytes | None:
   return data if hashlib.sha256(data).hexdigest() == expected else None
 
 
+NUMBERS = "biuf"  # the kinds of array an output holds (numpy's dtype.kind): flags, whole numbers, unsigned ones, numbers with a fraction
+
+
 def series_of_numbers(arrays: Mapping) -> bool:
   """Whether arrays are what a worker writes: series of numbers, each column as long as the times of its series.
 
   - There is at least one array, and one that holds a value: an archive with nothing in it is no output.
-  - Every array is a row of real numbers or of flags. Not one number by itself, not a table, not complex.
+  - Every array is a row of real numbers or of flags: whole numbers, with a sign or without, numbers with a
+    fraction, true and false, and no other kind (NUMBERS). Not one number by itself, not a table, not complex,
+    and not a duration: numpy counts a difference of two dates among its whole numbers, and nothing here reckons
+    with one.
   - A column of a series (`.../name/t` holds its times) has one value for each of those times.
   - An array that belongs to no series is a word about the output (which signals the car's profile has), and
     holds at least one value.
@@ -370,7 +376,7 @@ def series_of_numbers(arrays: Mapping) -> bool:
   for name, array in arrays.items():
     if not isinstance(array, np.ndarray) or array.ndim != 1:
       return False
-    if not (array.dtype == np.bool_ or np.issubdtype(array.dtype, np.integer) or np.issubdtype(array.dtype, np.floating)):
+    if array.dtype.kind not in NUMBERS:
       return False
     times = arrays.get(name.rpartition("/")[0] + "/t")
     if times is None:

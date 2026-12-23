@@ -1049,6 +1049,8 @@ where no worker would read the road for it: its build is replayed. That goes for
 array by itself, an archive that holds text or anything else that is not an array of numbers, one cut short.
 It goes as well for an archive that opens and is not what a worker writes, which is series of numbers: one
 with no arrays in it or none that holds a value, a number by itself or a table where a row of numbers belongs,
+an array of anything but numbers or flags (text, dates, and durations, which the array library counts among
+its whole numbers),
 a column that is not as long as the times of its series, a word about the output (which signals the car's
 profile has) with no value. What the numbers are is not asked there: a series with no message, a missing
 column, a value that is no number are findings of the comparison (`INVALID`). The one check is made wherever an
