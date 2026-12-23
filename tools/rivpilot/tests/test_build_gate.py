@@ -199,8 +199,8 @@ EXTENTS = {"short": [0, 4_800_000_000], "one-ns-short": [0, 4_999_999_999], "lat
 meta["recorded_ns"] = EXTENTS.get(mode, [-10**9, 10**10])
 if mode == "no-extent":
   del meta["recorded_ns"]
-if mode != "car-not-read":  # a worker that replays tells the runner the car's number, or that it has none on record
-  said_read(job["segments"])
+said_read(job["segments"])  # a worker that replays says which bytes it read, and that it read them to their end
+if mode != "car-not-read":  # and tells the runner the car's number, or that it has none on record
   print("\x1egate-keep-out:" + json.dumps([] if mode == "no-number" else [os.environ.get("GATE_FAKE_CAR") or "ODDCAR0002"]), flush=True)
 if mode == "no-start-report":  # a result from before results said how the replay started
   del meta["unsettled"]
@@ -2865,9 +2865,10 @@ class TestConcurrentRuns(RunnerCase):
         meta = run.run_worker(self.builds["same"], self.scenario, self.root / "work", reuse, 60, run.Recordings())
         self.assertEqual(meta["status"], "ok")
     self.assertEqual(meta.get("reused"), True)
-    # the run's own signals are read from its own directory; everything kept between runs is touched under the lock
-    self.assertEqual(seen, [("read", "signals.npz", False, False), ("write", "signals.npz", True, True), ("write", "meta.json", True, True),
-                            ("read", "signals.npz", True, True)])
+    # the run's own signals, and what its worker kept of the recording by itself, are read from its own directory;
+    # everything kept between runs is touched under the lock
+    self.assertEqual(seen, [("read", "signals.npz", False, False), ("read", "recording.npz", False, False), ("write", "signals.npz", True, True),
+                            ("write", "meta.json", True, True), ("read", "signals.npz", True, True)])
     self.assertFalse(locked_by_someone())
     with run.published(self.out):
       self.assertTrue(locked_by_someone())
@@ -11586,6 +11587,36 @@ class TestAnOutageLastsAsLongAsItsSourcesSay(unittest.TestCase):
         self.assertAlmostEqual(metric(result, "assist_off_below_limit_longest_s")["candidate"], lasts, places=9)
         self.assertEqual("assist_off_below_limit_longest_s" in result["out_of_bounds"], over)
 
+  def test_a_speed_that_is_not_a_number_does_not_cut_an_outage_in_two(self):
+    """Steering is away from 0.95 s to 1.06 s, 110 ms. In between the car has a valid sample that gives no speed
+    and one that is not valid: neither says the truck stood, and the outage is one."""
+    for source, column, name in self.OUTAGES[:2]:
+      # (the last column: the longer part of the outage where that sample says the truck stands, which it then does to the car's next valid sample)
+      for no_speed, not_valid, if_it_stood in ((0.99, 1.0, 0.05), (0.9925, 0.9975, 0.06), (1.0, 1.01, 0.05), (0.97, 1.04, 0.08)):
+        with self.subTest(metric=name, no_speed=no_speed, not_valid=not_valid):
+          base = self.clean
+          for at in (no_speed, not_valid):
+            if abs(at * HZ - round(at * HZ)) > 1e-6:
+              base = with_sample(base, "log/carState", at)
+          base = copy(base)
+          times = base["log/carState/t"]
+          base["log/carState/vEgo"][np.abs(times - no_speed) < 1e-9] = np.nan
+          base["log/carState/msgValid"][np.abs(times - not_valid) < 1e-9] = 0.0
+          cand = said_from(base, source, column, 0.95, 1.06)
+          result = evaluate(self.sc, base, cand)
+          self.assertAlmostEqual(metric(result, name)["candidate"], 0.11, places=9)
+          self.assertIn(name, result["out_of_bounds"])
+          self.assertEqual(check(result, name)["status"], "fail")
+          # (a recording with a speed that is no number is not judged, and the outage is reported all the same)
+          self.assertIn("candidate: log/carState/vEgo is not finite", result["invalid"])
+          self.assertEqual(set(in_every_mode(self.sc, base, cand).values()), {"INVALID"})
+          # a speed the car vouches for, of a truck that stands, is one: steering away from a standing truck is no outage
+          stood = copy(base)
+          stood["log/carState/vEgo"][np.abs(times - no_speed) < 1e-9] = 0.0
+          found = evaluate(self.sc, stood, said_from(stood, source, column, 0.95, 1.06))
+          self.assertAlmostEqual(metric(found, name)["candidate"], if_it_stood, places=9)
+          self.assertNotIn(name, found["out_of_bounds"])
+
   def test_one_that_runs_out_of_the_window_is_not_shorter_for_it(self):
     end = float(self.t[-1])
     for source, column, name in self.OUTAGES:
@@ -11661,6 +11692,39 @@ class TestFiveSecondsInTheLaneWithoutABreak(unittest.TestCase):
       with self.subTest(source=source, column=column, control="the same two samples, saying what the others say"):
         same = said_from(whole, source, column, 4.002, 4.006, float(whole[f"{source}/{column}"][int(np.searchsorted(whole[f"{source}/t"], 4.0))]))
         self.assertEqual(self.judged(same)[1:], (True, "PASS", []))
+
+  def test_two_samples_of_one_time_the_first_of_which_says_no(self):
+    """Six seconds, and three seconds into them two samples of one source at one time: the blinker on in the
+    first and off in the second. A step, and a moment between two, holds the second. The blinker was on."""
+    whole = self.assisted(1.0, 7.0)
+    for source, column, no, yes in (("log/carState", "leftBlinker", 1.0, 0.0), ("log/carState", "rightBlinker", 1.0, 0.0),
+                                    ("log/carState", "steeringPressed", 1.0, 0.0), ("log/carState", "msgValid", 0.0, 1.0),
+                                    ("log/carState", "canValid", 0.0, 1.0), ("log/carState", "vEgo", 5.0, 20.0),
+                                    ("log/modelV2", "msgValid", 0.0, 1.0), ("log/modelV2", "laneLeftProb", 0.2, 0.9),
+                                    ("log/carControl", "msgValid", 0.0, 1.0), ("log/carControl", "latActive", 0.0, 1.0)):
+      for at in (4.0, 4.004, 4.0095, 3.5):
+        with self.subTest(source=source, column=column, at=at):
+          twice = whole if abs(at * HZ - round(at * HZ)) < 1e-6 else with_sample(whole, source, at)
+          twice = with_second_sample(twice, source, at, **{column: yes})
+          first = int(np.searchsorted(twice[f"{source}/t"], at, side="left"))
+          self.assertEqual(twice[f"{source}/t"][first:first + 2].tolist(), [at, at])
+          twice[f"{source}/{column}"][first] = no
+          # (nothing that holds the last sample of a time sees it: not a step, and not a moment between two steps)
+          t0, t1 = metrics.window_of(self.sc)
+          prefix, name = source.split("/", 1)
+          line = metrics.timeline(Signals(twice), t0, t1, metrics.make_grid(t0, t1), (prefix, name))
+          self.assertTrue(np.array_equal(Signals(twice).on(line.t, prefix, name, column), Signals(whole).on(line.t, prefix, name, column)))
+          seconds, known, verdict, invalid = self.judged(twice)
+          self.assertEqual((round(seconds, 9), known, verdict, invalid), (round(max(at - 1.0, 7.0 - at), 9), False, "INVALID", self.NOT_JUDGED))
+          self.assertEqual(set(in_every_mode(self.sc, twice, twice).values()), {"INVALID"})
+          # the other way round, the second says no and the next sample yes again: no longer either
+          other = copy(twice)
+          other[f"{source}/{column}"][first], other[f"{source}/{column}"][first + 1] = yes, no
+          self.assertEqual(self.judged(other)[1:3], (False, "INVALID"))
+          # and two samples of one time that both say yes are no break
+          both = copy(twice)
+          both[f"{source}/{column}"][first] = yes
+          self.assertEqual((round(self.judged(both)[0], 9), *self.judged(both)[1:]), (6.0, True, "PASS", []))
 
   def test_one_on_a_step_ends_it_as_well_and_one_outside_it_does_not(self):
     whole = self.assisted(1.0, 7.0)
@@ -11970,6 +12034,287 @@ class TestWhatIsAskedForAfterTheStop(unittest.TestCase):
     self.assertTrue(all(np.isnan(found[name]) for name in self.NAMES))
 
 
+class TestNothingIsSentBetweenTheApproachAndWhatFollowsIt(unittest.TestCase):
+  """The approach ends at the moment of the rest or takeover, and what follows it begins there. Where that moment
+  lies after the window's last step, no step knows of it: what a build sends between that step and the moment is
+  the approach's, and is held to its limits like everything else it sends in the window."""
+  COMMITS = {"baseline": "a" * 40, "candidate": "b" * 40}
+  LIMITED = ("accel_request_min", "wire_accel_min", "accel_request_departure_min", "wire_accel_departure_min")
+
+  def green(self, end, moment, how):
+    """A green light. Both builds ask for -0.9 m/s2 from 9.9 s on. At `moment`, after the last step of a window
+    that ends at `end`, the driver takes over (named by the manifest, or found in the recording) or the car says
+    it stands."""
+    t, out = drive(10.03, 5.0)
+    for prefix in ("log", "out"):
+      for source, column in (("carControl", "accel"), ("wire/accel", "cmd")):
+        out[f"{prefix}/{source}/{column}"][out[f"{prefix}/{source}/t"] >= 9.9 - 1e-9] = -0.9
+    says = {"vEgo": 0.0} if how == "rest" else {"brakePressed": 1.0}
+    if abs(moment * HZ - round(moment * HZ)) > 1e-6:
+      out = with_sample(out, "log/carState", moment, **says)
+    else:  # (on the raster: the sample that is there says it)
+      for column, value in says.items():
+        out[f"log/carState/{column}"][np.abs(out["log/carState/t"] - moment) < 1e-9] = value
+    sc = {**scenario("green_light", t), "window": [0.0, end], **({"takeover_t": moment} if how == "named takeover" else {})}
+    return sc, out
+
+  def test_a_request_between_the_last_step_and_a_takeover_after_it_is_held_to_the_limit(self):
+    """The window ends at 10.009 s and the driver takes over at 10.006 s. The candidate alone asks for -1.1 m/s2 in
+    one frame at 10.004 s, with -0.9 on either side of it: more braking than a green light allows."""
+    sc, base = self.green(10.009, 10.006, "named takeover")
+    scene = metrics.Scene(Signals(base), sc)
+    self.assertEqual((scene.takeover_ns, scene.eval_ns, float(scene.grid[scene.eval_end]), float(scene.grid[-1]), scene.problems),
+                     (10_006_000_000, 10_006_000_000, 10.0, 10.0, []))
+    cand = base
+    for source, column in (("out/carControl", "accel"), ("out/wire/accel", "cmd")):
+      cand = with_sample(cand, source, 10.004, **{column: -1.1})
+    result = evaluate(sc, base, cand, commits=self.COMMITS)
+    self.assertEqual([metric(result, name)["candidate"] for name in ("accel_request_min", "wire_accel_min")], [-1.1, -1.1])
+    self.assertEqual([metric(result, name)["baseline"] for name in ("accel_request_min", "wire_accel_min")], [-0.9, -0.9])
+    self.assertEqual((result["out_of_bounds"], result["verdict"], result["invalid"]), (["accel_request_min", "wire_accel_min"], "FAIL", []))
+    # whatever is declared, and with or without --strict; a release has no baseline that made the recording here
+    modes = in_every_mode(sc, base, cand)
+    self.assertEqual({v for (_, _, release), v in modes.items() if not release}, {"FAIL"})
+    self.assertNotIn("PASS", set(modes.values()))
+
+  def test_wherever_the_window_ends_and_the_moment_and_the_request_fall(self):
+    for how in ("named takeover", "takeover", "rest"):
+      for end, moment in ((10.009, 10.006), (10.009, 10.001), (10.0095, 10.009), (10.005, 10.004), (10.002, 10.002), (10.009, 10.0)):
+        for at in (9.994, 10.0, 10.0005, moment - 0.001, moment, moment + 0.001, end):
+          at = round(at, 9)
+          if not 9.99 < at <= end:
+            continue
+          with self.subTest(how=how, end=end, moment=moment, at=at):
+            sc, base = self.green(end, moment, how)
+            scene = metrics.Scene(Signals(base), sc)
+            self.assertEqual((scene.eval_ns, scene.problems), (int(round(moment * 1e9)), []))
+            cand = base
+            for source, column in (("out/carControl", "accel"), ("out/wire/accel", "cmd")):
+              on_raster = abs(at * HZ - round(at * HZ)) < 1e-6
+              cand = with_sample(cand, source, at, **{column: -1.1}) if not on_raster else cand
+              if on_raster:
+                cand = copy(cand)
+                cand[f"{source}/{column}"][np.abs(cand[f"{source}/t"] - at) < 1e-9] = -1.1
+                cand = with_sample(cand, source, at + 0.0002, **{column: -0.9}) if at + 0.0002 <= end else cand
+            found = metrics.build_metrics(Signals(cand), sc, {})
+            # it is in the window, and so in one part of it or the other: before the moment or at it the approach's, after it what follows
+            approach = min(found["accel_request_min"], found["wire_accel_min"])
+            after = np.nanmin([found["accel_request_departure_min"], found["wire_accel_departure_min"], np.inf])
+            self.assertEqual(min(approach, after), -1.1)
+            self.assertEqual((found["accel_request_min"], found["wire_accel_min"]), (-1.1, -1.1) if at <= max(moment, 10.0) else (-0.9, -0.9))
+            result = evaluate(sc, base, cand, commits=self.COMMITS, declared=EVERYTHING)
+            self.assertTrue(set(result["out_of_bounds"]) & set(self.LIMITED))
+            self.assertIn(result["verdict"], ("FAIL", "INVALID"))  # (INVALID: a command no step sees, outside its tolerance, is refused for that)
+            self.assertEqual(result["verdict"] == "INVALID", any("no step sees" in reason for reason in result["invalid"]))
+
+
+class TestTheTruckWasAsFastAsTheCarSaidWhenTheRadarSawTheVehicle(unittest.TestCase):
+  """The braking a vehicle ahead calls for is not judged below walking pace. How fast the truck was when the radar
+  saw the vehicle is what the car said last at that moment: a sample it sent afterwards, once the driver had taken
+  over, does not take the observation out of what is judged."""
+  A = "a" * 40
+
+  def seen_once(self, radar_at=3.001, takeover_at=3.002, slower_at=3.01, before=3.01, slower=2.99):
+    """The truck at `before` m/s. One message of the radar shows a vehicle 4 m ahead, closing at 3.01 m/s. The
+    driver takes over, and from `slower_at` the car says `slower` m/s."""
+    t, out = drive(8.0, before)
+    for at in (takeover_at, slower_at):
+      if abs(at * HZ - round(at * HZ)) > 1e-6:
+        out = with_sample(out, "log/carState", at)
+    out = copy(out)
+    times = out["log/carState/t"]
+    out["log/carState/vEgo"][times >= slower_at - 1e-9] = slower
+    out["log/carState/brakePressed"][times >= takeover_at - 1e-9] = 1.0
+    for prefix in ("log", "out"):
+      out = with_second_sample(out, f"{prefix}/radarState", radar_at, **{"lead0.status": 1.0, "lead0.dRel": 4.0, "lead0.vRel": -3.01})
+      i = int(np.searchsorted(out[f"{prefix}/radarState/t"], radar_at, side="right"))
+      if out[f"{prefix}/radarState/t"][i - 2] == radar_at:  # (on the raster: the sample that was there is the one that shows it)
+        for key in [k for k in out if k.startswith(f"{prefix}/radarState/")]:
+          out[key] = np.delete(out[key], i - 2)
+      for source, flag in (("carControl", "longActive"), ("wire/accel", "enable")):
+        out[f"{prefix}/{source}/{flag}"][out[f"{prefix}/{source}/t"] >= takeover_at + 0.008 - 1e-9] = 0.0
+    return {**scenario("stopped_lead", t, recorded_commit=self.A), "window": [0.0, 6.0]}, out
+
+  def test_a_slower_sample_after_the_takeover_does_not_take_the_observation_back(self):
+    """Radar at 3.001 s, takeover at 3.002 s, and the car's sample at 3.010 s says 2.99 m/s: the step at 3.01 s is
+    the one the observation counts for, and it holds that sample. The truck was doing 3.01 m/s."""
+    sc, arrays = self.seen_once()
+    scene = metrics.Scene(Signals(arrays), sc)
+    self.assertEqual((scene.takeover_ns, scene.rest_ns, float(scene.grid[scene.eval_end]), float(scene.v[scene.eval_end]), scene.problems),
+                     (3_002_000_000, None, 3.01, 2.99, []))
+    self.assertEqual(scene.speed_at(np.array([3_001_000_000, 3_002_000_000, 3_009_999_999, 3_010_000_000])).tolist(), [3.01, 3.01, 3.01, 2.99])
+    strict = evaluate(sc, arrays, arrays, strict=True)
+    self.assertAlmostEqual(metric(strict, "onset_ttc_s")["candidate"], 4.0 / 3.01, places=9)
+    self.assertAlmostEqual(metric(strict, "required_decel_peak")["candidate"], 3.01 ** 2 / (2.0 * (4.0 - 3.0)), places=9)
+    self.assertEqual((strict["verdict"], strict["invalid"]), ("FAIL", []))
+    self.assertLessEqual({"onset_ttc_s", "required_decel_peak"}, set(strict["out_of_bounds"]))
+    self.assertEqual({v for (_, is_strict, release), v in in_every_mode(sc, arrays, arrays).items() if is_strict and not release}, {"FAIL"})
+    # and it is what a truck that stays at 3.01 m/s is judged as, number for number
+    _, steady = self.seen_once(slower=3.01)
+    reference = evaluate(sc, steady, steady, strict=True)
+    for name in ("onset_ttc_s", "required_decel_at_onset", "required_decel_peak", "lead_gap_min_m", "lead_clearance_min_m"):
+      self.assertEqual(metric(strict, name)["candidate"], metric(reference, name)["candidate"])
+
+  def test_wherever_the_three_fall_between_the_steps(self):
+    for radar_at, takeover_at, slower_at in ((3.001, 3.002, 3.01), (3.0005, 3.0015, 3.0025), (3.0, 3.002, 3.004), (3.004, 3.005, 3.006),
+                                             (3.009, 3.0095, 3.01), (3.011, 3.012, 3.02), (3.001, 3.001, 3.0011), (3.001, 3.0085, 3.009)):
+      with self.subTest(radar_at=radar_at, takeover_at=takeover_at, slower_at=slower_at):
+        sc, arrays = self.seen_once(radar_at, takeover_at, slower_at)
+        self.assertEqual(metrics.Scene(Signals(arrays), sc).takeover_ns, int(round(takeover_at * 1e9)))
+        strict = evaluate(sc, arrays, arrays, strict=True)
+        self.assertAlmostEqual(metric(strict, "onset_ttc_s")["candidate"], 4.0 / 3.01, places=9)
+        self.assertEqual((strict["verdict"], strict["invalid"]), ("FAIL", []))
+        self.assertLessEqual({"onset_ttc_s", "required_decel_peak"}, set(strict["out_of_bounds"]))
+
+  def test_a_truck_the_car_said_was_slower_when_the_radar_saw_it_is_not_judged(self):
+    """The speed below which nothing is judged is what it was. A sample that says 2.99 m/s before the radar's
+    message, or at its very moment, is how fast the truck was then."""
+    for radar_at, takeover_at, slower_at in ((3.001, 3.002, 3.0005), (3.001, 3.002, 3.001), (3.004, 3.005, 3.0), (3.011, 3.012, 3.01)):
+      with self.subTest(radar_at=radar_at, slower_at=slower_at):
+        sc, arrays = self.seen_once(radar_at, takeover_at, slower_at)
+        strict = evaluate(sc, arrays, arrays, strict=True)
+        self.assertEqual((check(strict, "onset_ttc_s")["status"], check(strict, "required_decel_peak")["status"]), ("not judged", "not judged"))
+        self.assertEqual((strict["verdict"], strict["out_of_bounds"]), ("INVALID", []))
+        self.assertIn("onset_ttc_s could not be judged (the candidate)", strict["invalid"])
+
+
+class TestABuildThatBrakesHarderDoesNotTravelBackwards(unittest.TestCase):
+  """What a build travels is the recorded truck's travel, and what its own request puts it ahead or behind by. The
+  recorded travel is counted by the car's own samples. A build that brakes harder than the recording stands where
+  the recorded truck stood, also between two steps, and is not taken back over ground the truck never covered."""
+  A = "a" * 40
+  STANDS, FIRST, SECOND, END = 15.4, (15.5, 16.5), (16.6, 17.0), 17.5
+
+  def crept(self, standing_after=0.005, harder=0.29, second=0.02, spare=0.006):
+    """A stop behind a standing vehicle, `spare` m short of the gap that has to stay free once the truck stands.
+    Then it creeps twice. For a second the car says 0.01 m/s at every step, and 0 m/s from `standing_after` s into
+    the step to the next (None: 0.01 m/s throughout); both builds brake `harder` m/s2 harder than the recording
+    through that second. Then for 0.4 s at `second` m/s, with both builds asking what the recording had."""
+    t, out = lead_stop(decel=1.0, speed=10.0, gap=3.0)
+    sc = {**scenario("stopped_lead", t, recorded_commit=self.A), "window": [0.0, self.END]}
+    scene = metrics.Scene(Signals(out), sc)
+    rest, gap = int(scene.rest_ns or 0), float(scene.gap or 0.0)
+    rolled = scene.covered(rest, int(self.STANDS * 1e9))  # from the moment it is at rest to where it stands
+    for prefix in ("log", "out"):
+      out[f"{prefix}/radarState/lead0.dRel"] = out[f"{prefix}/radarState/lead0.dRel"] + (3.0 + spare) - (gap - rolled)
+    if standing_after is not None:
+      for k in range(100):
+        out = with_sample(out, "log/carState", round(self.FIRST[0] + k / HZ + standing_after, 4), vEgo=0.0)
+    out = copy(out)
+    at = out["log/carState/t"]
+    on_raster = np.abs(at * HZ - np.round(at * HZ)) < 1e-6
+    out["log/carState/vEgo"][(at >= self.FIRST[0] - 1e-9) & (at < self.FIRST[1] - 1e-9) & on_raster] = 0.01
+    out["log/carState/vEgo"][(at >= self.SECOND[0] - 1e-9) & (at < self.SECOND[1] - 1e-9)] = second
+    for source, column in (("out/carControl", "accel"), ("out/wire/accel", "cmd")):
+      sent = out[f"{source}/t"]
+      out[f"{source}/{column}"][(sent >= self.FIRST[0] - 1e-9) & (sent < self.FIRST[1] - 1e-9)] -= harder
+    return sc, out
+
+  def test_the_fixture(self):
+    sc, arrays = self.crept()
+    scene = metrics.Scene(Signals(arrays), sc)
+    moments = [int(round(s * 1e9)) for s in (self.STANDS, self.FIRST[1], self.END)]
+    self.assertAlmostEqual(float(scene.gap or 0.0) - scene.covered(int(scene.rest_ns or 0), moments[0]), 3.006, places=9)
+    self.assertAlmostEqual(scene.covered(moments[0], moments[1]), 0.005, places=9)   # 0.01 m/s for half of each of a hundred steps
+    self.assertAlmostEqual(scene.covered(moments[1], moments[2]), 0.008, places=9)
+    self.assertEqual((scene.depart, scene.hold_ns, scene.problems), (len(scene.grid), moments[2], []))
+    # (the approach itself is within every limit: what decides is the gap)
+    sc, arrays = self.crept(harder=0.0, second=0.0, standing_after=None, spare=0.02)
+    clean = evaluate(sc, arrays, arrays, strict=True)
+    self.assertEqual((clean["verdict"], clean["out_of_bounds"], clean["invalid"]), ("PASS", [], []))
+
+  def test_the_second_creep_takes_it_into_the_gap_however_hard_it_braked_in_the_first(self):
+    """6 mm to spare. The recorded truck creeps 5 mm and then 8 mm. A build that brakes 0.29 m/s2 harder through the
+    first creep travels less of it, at best none: the 8 mm that follow take it 2 mm into the gap."""
+    for harder in (0.0, 0.15, 0.29, 1.0, 3.0):
+      with self.subTest(harder=harder):
+        sc, arrays = self.crept(harder=harder)
+        strict = evaluate(sc, arrays, arrays, strict=True)
+        clearance = metric(strict, "lead_clearance_min_m")["candidate"]
+        self.assertLessEqual(clearance, 0.006 - 0.008 + 1e-9)
+        self.assertGreaterEqual(clearance, 0.006 - 0.013 - 1e-9)  # (and no further than the recorded truck, which braked less)
+        self.assertEqual((strict["out_of_bounds"], strict["verdict"], strict["invalid"]), (["lead_clearance_min_m"], "FAIL", []))
+        if harder < 0.3:  # (a build that made the recording and asks for something else in its replay is not judged: fidelity)
+          self.assertEqual({v for (_, is_strict, release), v in in_every_mode(sc, arrays, arrays).items() if is_strict and not release}, {"FAIL"})
+
+  def test_wherever_the_truck_stands_within_the_step(self):
+    for standing_after in (0.005, 0.001, 0.009, 0.0025):
+      with self.subTest(standing_after=standing_after):
+        sc, arrays = self.crept(standing_after=standing_after)
+        scene = metrics.Scene(Signals(arrays), sc)
+        self.assertAlmostEqual(scene.covered(int(self.FIRST[0] * 1e9), int(self.FIRST[1] * 1e9)), standing_after, places=9)
+        strict = evaluate(sc, arrays, arrays, strict=True)
+        self.assertLessEqual(metric(strict, "lead_clearance_min_m")["candidate"], -0.002 + 1e-9)
+        self.assertEqual(strict["verdict"], "FAIL")
+
+  def test_over_no_step_is_a_build_taken_backwards(self):
+    for standing_after in (0.005, 0.001, 0.009, None):
+      for harder in (0.15, 0.29, 3.0):
+        with self.subTest(standing_after=standing_after, harder=harder):
+          sc, arrays = self.crept(standing_after=standing_after, harder=harder)
+          sig = Signals(arrays)
+          scene = metrics.Scene(sig, sc)
+          extra_speed, _ = metrics.departure(scene, metrics.delivered(sig, scene.grid, "out")[0])
+          steps = metrics.ns(scene.grid)
+          recorded = np.array([scene.covered(int(a), int(a) + metrics.STEP_NS) for a in steps])
+          self.assertTrue(bool(np.all(recorded + extra_speed * metrics.DT >= -1e-12)))
+          self.assertTrue(bool(np.all(extra_speed >= -scene.slowest - 1e-12)))
+          self.assertLess(float(extra_speed.min()), 0.0 if standing_after is None else 1.0)  # (throughout at 0.01 m/s, the braking does slow it)
+
+  def test_braking_that_does_slow_the_truck_still_counts(self):
+    """The car says 0.01 m/s through the whole first second, 10 mm: a build that brakes 0.29 m/s2 harder stands
+    almost at once, and has room for a second creep of 3 mm that the recorded truck does not have."""
+    sc, arrays = self.crept(standing_after=None, second=0.0075)
+    strict = evaluate(sc, arrays, arrays, strict=True)
+    self.assertAlmostEqual(metric(strict, "lead_clearance_min_m")["candidate"], 0.006 - 0.003 - 0.000215, places=6)
+    self.assertEqual((strict["verdict"], strict["out_of_bounds"]), ("PASS", []))
+    # (with the 8 mm of the other cases it is in the gap too, by less than the recorded truck)
+    sc, arrays = self.crept(standing_after=None)
+    strict = evaluate(sc, arrays, arrays, strict=True)
+    self.assertAlmostEqual(metric(strict, "lead_clearance_min_m")["candidate"], 0.006 - 0.008 - 0.000215, places=6)
+    self.assertEqual(strict["verdict"], "FAIL")
+    # and the recorded truck, with nothing braked harder: 10 mm and 3 mm, 7 mm into the gap
+    sc, arrays = self.crept(standing_after=None, second=0.0075, harder=0.0)
+    self.assertAlmostEqual(metric(evaluate(sc, arrays, arrays, strict=True), "lead_clearance_min_m")["candidate"], 0.006 - 0.013, places=6)
+
+
+class TestAnUnseenCommandAfterTheStopIsHeldToWhatFollowsIt(unittest.TestCase):
+  """A command no step sees may lie outside the commands around it by the tolerance of its part: the approach's up
+  to the moment of the rest, and after that moment the smaller of the two, also before the step that first knows
+  of the rest."""
+  COMMITS = {"baseline": "a" * 40, "candidate": "b" * 40}
+  TOLERANCES = {"wire_accel_diff_p95abs": 1.0, "wire_accel_departure_diff_p95abs": 0.1, "accel_request_diff_p95abs": 1.0,
+                "accel_request_departure_diff_p95abs": 1.0}
+  UNSEEN = "candidate: out/wire/accel has 1 commands between two steps of the comparison that no step sees and that lie outside the commands around them"
+
+  def stopped(self, rest):
+    """A stop at a light that the car says is at rest in a sample of its own at `rest`, between two steps; both
+    builds ask for -2.0 m/s2 there."""
+    t, out = stop(brake_from=1.0, decel=2.0, speed=6.0)
+    return scenario("red_light", t, tolerances=self.TOLERANCES), with_sample(out, "log/carState", rest, vEgo=0.2)
+
+  def test_one_frame_that_differs_by_more_than_what_follows_the_stop_allows(self):
+    for rest in (3.843, 3.841, 3.848, 3.8455):
+      sc, base = self.stopped(rest)
+      scene = metrics.Scene(Signals(base), sc)
+      self.assertEqual((scene.rest_ns, float(scene.grid[scene.eval_end]), scene.problems), (int(round(rest * 1e9)), 3.85, []))
+      for at, held_to in ((round(rest - 0.0005, 4), 1.0), (rest, 1.0), (round(rest + 0.0005, 4), 0.1), (3.8495, 0.1), (3.854, 0.1), (3.83, 1.0)):
+        for differs in (0.3, 0.09, -0.3):
+          with self.subTest(rest=rest, at=at, differs=differs):
+            cand = base
+            for source, column in (("out/carControl", "accel"), ("out/wire/accel", "cmd")):
+              cand = with_sample(cand, source, at, **{column: -2.0 + differs})
+            sig = Signals(cand)
+            allowed = metrics.hidden_tolerance(compare.hidden_tolerances(compare.effective_tolerances({}, sc)), "accel", np.array([at]), metrics.Scene(sig, sc))
+            self.assertEqual(np.atleast_1d(allowed).tolist(), [held_to])
+            result = evaluate(sc, base, cand, commits=self.COMMITS, declared=EVERYTHING)
+            unseen = abs(differs) > held_to
+            self.assertEqual(([r for r in result["invalid"] if "no step sees" in r], result["verdict"]),
+                             ([self.UNSEEN] if unseen else [], "INVALID" if unseen else "PASS"))
+            if unseen:
+              self.assertEqual(set(in_every_mode(sc, base, cand).values()), {"INVALID"})
+
+
 class TestWhatEachBuildReadsOfTheRecording(unittest.TestCase):
   """The recording is one, and each build decodes it for itself. A limit the truck missed on the road is the
   finding of the build that made the recording, by its own read: the other build reading the recording
@@ -12072,16 +12417,18 @@ class TestWhatEachBuildReadsOfTheRecording(unittest.TestCase):
           self.assertEqual([m for m in found if m["metric"] == "driver_braked"], [pressed])
 
 
-class TestARunKeepsWhatEitherBuildReadOfTheRoad(RunnerCase):
-  """The same through a whole run, with a worker that reads the recording's blinker as on in one build: by that
-  read the truck never sat in its lane, by the other it did for the whole window."""
+class RoadRuns(RunnerCase):
+  """A whole run of one scenario whose recording misses a limit (at most a second in the lane, and the truck sat
+  there for all five), with a worker that reads the recording's blinker as on in the builds named: by that read
+  the truck never sat in its lane."""
 
-  def run_with(self, fake, blinker, recorded_by, *extra):
+  def run_with(self, fake, blinker, recorded_by, *extra, after_an_earlier_run=False):
     path = self.root / "manifest.json"
     path.write_text(json.dumps({"version": 1, "name": "t", "recorded_bounds": {"lane_keep": {"lane_eligible_s": {"max": 1.0}}}, "scenarios": [
       {"id": "one", "kind": "lane_keep", "segments": [str(self.root / "segment.bin")], "window": [0, 5], "recorded_commit": "abc1234"}]}))
     out = self.root / "out"
-    shutil.rmtree(out, ignore_errors=True)
+    if not after_an_earlier_run:
+      shutil.rmtree(out, ignore_errors=True)
     commits = {"baseline": "fff0000" + "0" * 33, "candidate": "def5678" + "0" * 33, recorded_by: "abc1234" + "0" * 33}
     described = run.describe_build
 
@@ -12093,6 +12440,11 @@ class TestARunKeepsWhatEitherBuildReadOfTheRoad(RunnerCase):
       code = run.main(["--manifest", str(path), "--baseline", f"{self.root / 'same'}=old", "--candidate", f"{self.root / 'same2'}=new",
                        "--out", str(out), "--jobs", "2", *extra])
     return code, json.loads((out / "report.json").read_text()), (out / "report.md").read_text()
+
+
+class TestARunKeepsWhatEitherBuildReadOfTheRoad(RoadRuns):
+  """The same through a whole run, with a worker that reads the recording's blinker as on in one build: by that
+  read the truck never sat in its lane, by the other it did for the whole window."""
 
   def test_the_miss_is_kept_when_the_builds_read_the_recording_differently(self):
     trees = {"baseline": "same", "candidate": "same2"}
@@ -12117,23 +12469,90 @@ class TestARunKeepsWhatEitherBuildReadOfTheRoad(RunnerCase):
                 self.assertIn(f"the two builds read lane_eligible_s of the recording differently: the baseline {'0' if odd == 'baseline' else '5'}, "
                               + f"the candidate {'0' if odd == 'candidate' else '5'}", result["invalid"])
 
-  def test_one_output_alone_stands_for_the_recording_and_says_whose_it_is(self):
-    """One build's output cannot be opened: what the other read is all there is of the road."""
+  def test_an_output_that_cannot_be_opened_does_not_take_its_builds_read_of_the_road_with_it(self):
+    """One build's output is no archive, under the digest its result names. What its worker kept of the recording
+    by itself, before it replayed anything, is still what that build read of the road: the miss it shows is kept,
+    and the other build's read does not stand in for it."""
     trees = {"baseline": "same", "candidate": "same2"}
     for recorded_by in ("baseline", "candidate"):
-      for unreadable in ("baseline", "candidate"):
-        reader = "candidate" if unreadable == "baseline" else "baseline"
-        for odd in ("baseline", "candidate"):
-          with self.subTest(recorded_by=recorded_by, unreadable=unreadable, reads_the_blinker=odd):
-            code, data, text = self.run_with(f"garbage:{trees[unreadable]}", trees[odd], recorded_by)
+      for unreadable in ("baseline", "candidate", "both"):
+        for odd in ("baseline", "candidate"):  # the build whose worker reads the blinker as on, and so no lane
+          for extra in ((), ("--strict",), ("--release", "--strict")):
+            with self.subTest(recorded_by=recorded_by, unreadable=unreadable, reads_the_blinker=odd, extra=extra):
+              code, data, text = self.run_with(f"garbage:{trees.get(unreadable, '*')}", trees[odd], recorded_by, *extra)
+              result = data["results"][0]
+              self.assertEqual((code, result["verdict"]), (2, "NOT RUN"))
+              self.assertIn("the replay output could not be read", result["error"])
+              reads = {odd: 0.0, ("candidate" if odd == "baseline" else "baseline"): 5.0}
+              self.assertEqual(result["recorded_out_of_bounds"], [
+                {"metric": "lane_eligible_s", "by": recorded_by, "value": 5.0, "limit": {"max": 1.0}, "conflict": True, "read": reads,
+                 "read_by": "candidate" if odd == "baseline" else "baseline"}])
+              self.assertEqual(data["counts"]["recorded_out_of_bounds"], 1)
+              self.assertIn(f"out of bounds in the recording: lane_eligible_s 5 (made by the {recorded_by}; the two builds read the recording differently: "
+                            + f"the baseline reads {'0' if odd == 'baseline' else '5'}, the candidate reads {'0' if odd == 'candidate' else '5'})", text)
+              # nothing of the recording's side is kept for a later run, and nothing of an output that does not open
+              kept = sorted(p.parent.parent.name + "/" + p.name for p in (self.root / "out" / "work").rglob("*.npz"))
+              self.assertEqual(kept, [f"{role}/signals.npz" for role in trees if unreadable not in (role, "both")])
+    # and where the two read alike, the miss is the one it is with both outputs whole
+    for unreadable in ("same", "same2", "*"):
+      with self.subTest(unreadable=unreadable, reads="alike"):
+        code, data, _ = self.run_with(f"garbage:{unreadable}", "", "baseline")
+        self.assertEqual((code, data["results"][0]["verdict"]), (2, "NOT RUN"))
+        self.assertEqual(data["results"][0]["recorded_out_of_bounds"], [{"metric": "lane_eligible_s", "by": "baseline", "value": 5.0, "limit": {"max": 1.0}}])
+
+  def test_an_output_that_cannot_be_opened_is_not_taken_again_by_a_later_run(self):
+    """With --reuse a kept result is taken again and no worker reads the road for it. An output that does not open
+    is never kept, and one that is found kept is not taken: its build is replayed, and reads the recording anew."""
+    both_reads = [{"metric": "lane_eligible_s", "by": "baseline", "value": 5.0, "limit": {"max": 1.0}, "conflict": True,
+                   "read": {"baseline": 0.0, "candidate": 5.0}, "read_by": "candidate"}]
+    for unreadable in ("same", "same2", "*"):
+      with self.subTest(unreadable=unreadable):
+        code, data, _ = self.run_with(f"garbage:{unreadable}", "same", "baseline")
+        self.assertEqual((code, data["results"][0]["verdict"], data["results"][0]["recorded_out_of_bounds"]), (2, "NOT RUN", both_reads))
+        code, data, _ = self.run_with(f"garbage:{unreadable}", "same", "baseline", "--reuse", after_an_earlier_run=True)
+        self.assertEqual((code, data["results"][0]["verdict"], data["results"][0]["recorded_out_of_bounds"]), (2, "NOT RUN", both_reads))
+        # and once its output opens, the run is judged: the two builds read the recording differently
+        code, data, _ = self.run_with(":", "same", "baseline", "--reuse", after_an_earlier_run=True)
+        self.assertEqual((code, data["results"][0]["verdict"], data["results"][0]["recorded_out_of_bounds"]), (2, "INVALID", both_reads))
+    # one that an earlier run kept, under the digest its result names: every check of a kept result holds for it
+    for planted in ("baseline", "candidate", "both"):
+      with self.subTest(planted=planted):
+        code, data, _ = self.run_with(":", "same", "baseline")
+        self.assertEqual((code, data["results"][0]["verdict"]), (2, "INVALID"))
+        for role in ("baseline", "candidate") if planted == "both" else (planted,):
+          [kept] = (self.root / "out" / "work" / role).rglob("signals.npz")
+          meta = json.loads((kept.parent / "meta.json").read_text())
+          self.assertEqual(hashlib.sha256(kept.read_bytes()).hexdigest(), meta["signals_sha256"])
+          kept.write_bytes(b"not an archive")
+          (kept.parent / "meta.json").write_text(json.dumps({**meta, "signals_sha256": hashlib.sha256(b"not an archive").hexdigest()}))
+          self.assertIsNone(run.reusable(kept.parent, meta["key"]))
+        # (the worker of the build it was planted for still writes what does not open: it is replayed, and not taken)
+        fake = "garbage:" + {"baseline": "same", "candidate": "same2", "both": "*"}[planted]
+        code, data, _ = self.run_with(fake, "same", "baseline", "--reuse", after_an_earlier_run=True)
+        self.assertEqual((code, data["results"][0]["verdict"], data["results"][0]["recorded_out_of_bounds"]), (2, "NOT RUN", both_reads))
+        self.assertIn(run.UNREADABLE, data["results"][0]["error"])
+
+  def test_a_worker_that_does_not_say_it_read_the_recording_to_its_end(self):
+    """A result is of the whole recording by the worker's word that it read it to its end. One that says it read
+    part of it, and one that never says, has neither a result that is taken nor a recording's side that is: what
+    the truck did on the road is not reported from part of a recording."""
+    for read, why in (("unsaid", run.NOT_SAID_WHOLE), ("cut", run.NOT_WHOLE)):
+      for fake, failed in ((":", ()), ("fail-after:same", ("baseline",)), ("die-after:same2", ("candidate",)), ("garbage:same", ())):
+        for extra in ((), ("--strict",), ("--release",), ("--declare", "*:*")):
+          with self.subTest(read=read, fake=fake, extra=extra), mock.patch.dict(os.environ, {"GATE_FAKE_READ": read}):
+            code, data, text = self.run_with(fake, "", "baseline", *extra)
             result = data["results"][0]
-            self.assertEqual((code, result["verdict"]), (2, "NOT RUN"))
-            expected = {"metric": "lane_eligible_s", "by": recorded_by, "value": 5.0, "limit": {"max": 1.0},
-                        **({"read_by": reader} if reader != recorded_by else {})}
-            self.assertEqual(result["recorded_out_of_bounds"], [] if reader == odd else [expected])
-            if reader != odd:
-              whose = f", as the {reader} read the recording)" if reader != recorded_by else ")"
-              self.assertIn(f"lane_eligible_s 5 (made by the {recorded_by}" + whose, text)
+            self.assertEqual((code, data["verdict"], result["verdict"], result["recorded_out_of_bounds"]), (2, "NOT RUN", "NOT RUN", []))
+            for role in ("baseline", "candidate"):
+              if role not in failed:
+                self.assertIn(f"{role}: {why}", result["error"])
+            self.assertNotIn("out of bounds in the recording", text)
+            # and nothing of it is kept for a later run to take
+            self.assertEqual(sorted(p.name for p in (self.root / "out" / "work").rglob("*.npz")), [])
+    # (said, and whole: the run is judged, and the miss on the road is reported)
+    code, data, _ = self.run_with(":", "", "baseline")
+    result = data["results"][0]
+    self.assertEqual((code, result["verdict"], [m["metric"] for m in result["recorded_out_of_bounds"]]), (0, "PASS", ["lane_eligible_s"]))
 
   def test_two_builds_that_read_alike_are_as_before(self):
     for blinker in ("", "same,same2"):
@@ -12142,6 +12561,56 @@ class TestARunKeepsWhatEitherBuildReadOfTheRoad(RunnerCase):
         misses = data["results"][0]["recorded_out_of_bounds"]
         self.assertEqual(misses, [] if blinker else [{"metric": "lane_eligible_s", "by": "baseline", "value": 5.0, "limit": {"max": 1.0}}])
         self.assertNotIn("read the recording differently", text)
+
+
+class TestATreeThatChangesDoesNotTakeTheRoadWithIt(RoadRuns):
+  """A build whose tree changes while its replay runs has no replay that is taken as its own. What its worker read
+  of the recording, before it replayed anything, is still what was read of the road: a limit the truck missed
+  there is reported, by that build's read where it is the build that made the recording."""
+  TREES = ()
+
+  def setUp(self):
+    super().setUp()
+    for name in ("same", "same2"):
+      make_checkout(self.root / name, **{".gitignore": "__pycache__/\n"})
+      self.make_tree(self.root / name)
+      git(self.root / name, "add", "-A")
+      git(self.root / name, "commit", "-q", "-m", "environment")
+
+  def restored(self):
+    for name in ("same", "same2"):
+      git(self.root / name, "checkout", "-q", "--", ".")
+      git(self.root / name, "clean", "-qfd")
+
+  def test_the_miss_is_kept_by_the_read_of_the_build_whose_tree_changed(self):
+    trees = {"baseline": "same", "candidate": "same2"}
+    for how in ("edit-tree", "new-file"):
+      for changed in ("baseline", "candidate", "both"):
+        for recorded_by in ("baseline", "candidate"):
+          for odd in ("baseline", "candidate", None):  # the build whose worker reads the blinker as on, and so no lane
+            for extra in ((), ("--release", "--strict")):
+              with self.subTest(how=how, changed=changed, recorded_by=recorded_by, reads_the_blinker=odd, extra=extra):
+                self.restored()
+                code, data, text = self.run_with(f"{how}:{trees.get(changed, '*')}", trees.get(odd, ""), recorded_by, *extra)
+                result = data["results"][0]
+                self.assertEqual((code, data["verdict"], result["verdict"]), (2, "NOT RUN", "NOT RUN"))
+                for role in trees if changed == "both" else (changed,):
+                  self.assertIn(f"{role}: {run.TREE_CHANGED}", result["error"])
+                expected = {"metric": "lane_eligible_s", "by": recorded_by, "value": 5.0, "limit": {"max": 1.0}}
+                if odd is not None:
+                  reads = {odd: 0.0, ("candidate" if odd == "baseline" else "baseline"): 5.0}
+                  expected.update(conflict=True, read=reads, read_by="candidate" if odd == "baseline" else "baseline")
+                  self.assertIn("the two builds read the recording differently", text)
+                self.assertEqual(result["recorded_out_of_bounds"], [expected])
+                self.assertIn(f"out of bounds in the recording: lane_eligible_s 5 (made by the {recorded_by}", text)
+                # nothing of a build whose tree changed is kept, and the recording's side of neither
+                kept = sorted(p.parent.parent.name + "/" + p.name for p in (self.root / "out" / "work").rglob("*.npz"))
+                self.assertEqual(kept, [f"{role}/signals.npz" for role in trees if changed not in (role, "both")])
+
+  def test_trees_that_did_not_change_are_judged_as_before(self):
+    code, data, _ = self.run_with(":", "", "baseline")
+    self.assertEqual((code, data["results"][0]["verdict"]), (0, "PASS"))
+    self.assertEqual(data["results"][0]["recorded_out_of_bounds"], [{"metric": "lane_eligible_s", "by": "baseline", "value": 5.0, "limit": {"max": 1.0}}])
 
 
 class TestWhatTheGateWritesIsItsOwnersAlone(RunnerCase):

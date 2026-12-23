@@ -182,7 +182,11 @@ told the run nothing; a number that cannot be read is not a car without one.
 A recording the log reader could not decode to its end is not replayed at all, however little is missing:
 the reader says so in a warning only and gives the part it could read, and a replay of part of a recording
 is not a replay of the recording the manifest names. The scenario is NOT RUN (`the recording could not be
-read to its end`), so it is never a PASS, and nothing of it is kept or reused. The runner holds to the same: a result that comes from a worker which says it read only part of its recording is not taken. A recording whose segments
+read to its end`), so it is never a PASS, and nothing of it is kept or reused. The runner holds to the same: a result that comes from a worker which says it read only part of its recording is not taken. Nor is one
+from a worker that never says it read the recording to its end (`the worker did not say that it read the
+recording to its end`): that word is what makes a result one of the whole recording, and a result without it
+is NOT RUN like one of a part. What such a worker kept of the recording by itself is not taken either, so
+nothing is reported of the road from a recording that is not known to be whole. A recording whose segments
 are not all of one car (two identification numbers, a number in one place and none in another, another
 platform or brand) is refused the same way before anything is replayed (`the segments of the recording are
 not all of one car`), and tells the run of no car. Every number such a recording holds is still kept out of
@@ -510,6 +514,16 @@ braking needed are each taken over all of them.
   there, as before. The radar's valid messages on the way count beside it: one that showed the vehicle nearer
   than that reckoning has it is not taken back by where the vehicle stood at the end.
 
+**The truck was as fast as the car said when the radar saw the vehicle.** The braking a vehicle ahead calls for
+is not judged below 3 m/s. How fast the truck was at an observation is what the car said last at the moment the
+radar sent it, not what the step holds that the observation is counted at: that step lies up to 10 ms later and
+may hold a sample the car sent afterwards. With the radar at 3.001 s showing a vehicle 4 m ahead, the driver
+taking over at 3.002 s and the car's sample at 3.010 s saying 2.99 m/s, the truck was doing what the car said
+at 3.001 s, and the observation is judged. The same goes for the last step of an approach the driver ended: it
+stands for the moment of the takeover, with the radar's message and the car's speed in force at that moment. A
+sample that says the truck was slower before the radar's message, or at its very moment, is how fast it was,
+and the speed below which nothing is judged is unchanged.
+
 For a stop at a light or a sign (`red_light`, `stop_sign`) nothing of this changes: the room is to where the
 truck came to rest.
 
@@ -577,10 +591,17 @@ builds have read one recording only when they also have its plan, its controller
 validity and the soundness of each recorded frame alike.
 
 What a step holds of the car is likewise the last sample the car vouches for, so a message that is not valid
-cannot split an outage or a stretch by saying the truck stood. A build's speed is followed step by step and
-is never below zero: speed that braking would have taken off beyond a standstill is gone, wherever the build
-comes to stand, so a build that stops earlier stands further back and a creep that follows is counted in full
-from there. The last step stands for what is left of the window after it: a braking let go there is not held
+cannot split an outage or a stretch by saying the truck stood. Nor can a valid one that gives no speed: a
+speed that is not a number does not say that the truck stands, so steering that is away there is away from a
+truck that moves, and an outage of 110 ms with such a sample in the middle of it is one outage of 110 ms. (A
+recording with such a sample is `INVALID`; the outage is reported with it.) A build's speed is followed step
+by step and is never below zero: speed that braking would have taken off beyond a standstill is gone, wherever
+the build comes to stand, so a build that stops earlier stands further back and a creep that follows is counted
+in full from there. The standstill is the car's own, also between two steps: the speed a build cannot go below
+is the lowest the car said from a step to the next, not the one the step holds. The recorded truck's travel is
+counted by the car's own samples, so where the car says the truck stood for half a step it travelled nothing in
+that half, and a build that brakes harder has not travelled less than nothing there. It is not taken back over
+ground the truck never covered, and no room is made that way for a creep that comes later. The last step stands for what is left of the window after it: a braking let go there is not held
 through it, and a radar message there counts. A valid radar message that shows the vehicle near is not taken
 back by a later one that shows none or is not valid; the messages read are the ones two builds are held to
 have read alike. A request held from before the window has to end by a sound frame like any other. The
@@ -649,7 +670,7 @@ is not zero: it is never taken as meeting a limit.
 | `curvature_abs_peak` | Largest desired curvature. |
 | `accel_request_min`, `plan_accel_min` | Strongest braking the controller asked for and the planner planned, up to the driver's takeover. The controller's is the lowest of every request it made with the request in force, the ones between two steps of the comparison included: a limit on braking holds each of them. |
 | `wire_accel_min` | Strongest braking delivered on the wire: the lowest of every frame sent with the request in force, between two steps as well. |
-| `accel_request_departure_min`, `wire_accel_departure_min` | The same after the recorded rest or takeover (with neither, the whole window is approach, from its first moment, every sample of that moment included, to its end): the strongest braking asked for and delivered there with the request in force, at any step, between two steps, and after the window's last step up to its end. What comes after is what a build sends after the moment the truck came to rest or the driver took over, by its own samples and frames at their own times, and not after the step that first knows of that moment, which lies up to a step later: at rest from 3.001 s, a request made at 3.005 s and let go at 3.015 s is on no step after the one at 3.01 s and is a request of this part all the same. (One sent at the moment itself is the approach's last. What is sent between the moment and the step that first knows of it is held to the limits of both parts.) No value when the window has nothing after it. Limits only, with no tolerance between builds: what differs after the stop is compared by the departure differences. |
+| `accel_request_departure_min`, `wire_accel_departure_min` | The same after the recorded rest or takeover (with neither, the whole window is approach, from its first moment, every sample of that moment included, to its end): the strongest braking asked for and delivered there with the request in force, at any step, between two steps, and after the window's last step up to its end. What comes after is what a build sends after the moment the truck came to rest or the driver took over, by its own samples and frames at their own times, and not after the step that first knows of that moment, which lies up to a step later: at rest from 3.001 s, a request made at 3.005 s and let go at 3.015 s is on no step after the one at 3.01 s and is a request of this part all the same. (One sent at the moment itself is the approach's last. What is sent between the moment and the step that first knows of it is held to the limits of both parts. Where the moment lies after the window's last step, no step knows of it, and what is sent between that step and the moment is the approach's: nothing a build sends in the window is in neither part.) No value when the window has nothing after it. Limits only, with no tolerance between builds: what differs after the stop is compared by the departure differences. |
 | `long_active_lost_longest_s` | Longest time the recording had an acceleration request in force and the build had none, over the whole window, between their own frames. |
 | `brake_onset_s`, `no_brake_onset` | When the braking that leads to the stop begins. |
 | `brake_missing` | 1 when the recording braked for the stop and the build never did. |
@@ -719,7 +740,10 @@ wheel near straight, confident lane lines a lane apart, no blinker, no hand on t
 the car's state and the controller's message each valid. Seconds that only add up to five, with breaks between
 them, are not that. A break is whatever the recording's own messages say, also between two steps: one message
 that is not valid, or that says the driver signalled or steered, ends the stretch at its own moment though a
-valid one follows before the next step and no step holds it. With less than five seconds the lane limits are
+valid one follows before the next step and no step holds it. Every sample is asked, and not only the last of
+its time: where a source has two samples of one time and the first says the blinker is on, it was on. The
+stretch ends there, though every step and every moment between two steps holds the second sample, and a new
+stretch begins at that same moment. With less than five seconds the lane limits are
 not judged, and for the build that made the recording the scenario is `INVALID`. Once there are five seconds,
 the offsets are taken over every step the truck sat in its lane at, the shorter stretches included. A window
 holds what lies between its first and its last moment: one of 4.99 s does not hold five seconds.
@@ -764,7 +788,7 @@ or setting clears this, and it is the same with and without `--strict`:
   a value the profile does not define; a wire signal does something between two steps of the comparison
   that no step sees (it is switched on and off again, or off and on again, or a request in force lies
   outside the values of the frames in force around it by more than two builds may differ at their worst
-  frames in this scenario (its own p95 tolerance for that signal, a quarter of it in a `control`; for acceleration the tolerance of the part of the window the frame is in, the approach up to the recorded rest or takeover or the departure after it, and the smaller of the two between the last step of one and the first of the other, and after the last step of a window whose approach ends on it), or has no frame in force that a step sees on either side; a frame before the window that the first
+  frames in this scenario (its own p95 tolerance for that signal, a quarter of it in a `control`; for acceleration the tolerance of the part of the window the frame is in, the approach up to the moment of the recorded rest or takeover or the departure after it, and the smaller of the two from that moment to the first step of the departure, which includes what is sent after the moment and before the step that first knows of it, and after the last step of a window whose approach ends on it), or has no frame in force that a step sees on either side; a frame before the window that the first
   step does not hold is not such a frame); a request is in force in a `sendcan` message its sender marked not
   valid (frames that are off in such messages count as messages not valid, like any series);
   the angle request is in force at the first step of the window, or at a step inside it that holds a new
@@ -929,7 +953,15 @@ A scenario that was not replayed keeps this too, when a worker read the recordin
 road does not depend on the replay. Every output there is of the scenario is read for it, not the first one
 alone. Where only one build has an output, that read stands for the recording, and a miss taken from the other
 build's output than the one that made the recording says so (`read_by`). A worker keeps the recording's side by
-itself before it replays anything, so this also holds when both replays fail after that. With it the worker
+itself before it replays anything, so this also holds when both replays fail after that. It holds as well when
+a replay is not taken for another reason: its output cannot be opened, though its digest is the one its result
+names, or the build's tree changed while its worker ran. What that worker kept of the recording is still what
+its build read of the road. The miss it shows is kept, the other build's read does not stand in for it, and
+where the two builds read the recording differently both reads are shown, as in a run that was judged. An
+output that does not open as an archive of arrays is refused as soon as the worker is done (`the replay output
+could not be read`), so it is never kept; and a kept one that does not open is not taken again with `--reuse`,
+where no worker would read the road for it: its build is replayed. The
+recording's side is taken only from a worker that said it read the recording to its end. With it the worker
 leaves a receipt, written in one step, that names the run, the kept file and the recording bytes: a worker that
 is killed while it replays writes no result, and the receipt is what vouches for what it kept. What a failed
 worker kept is taken on the same terms as a result (it is this run's, whole, and of the recording bytes the run
@@ -1131,6 +1163,19 @@ and in one that holds it. The read of the recording is tested with two builds th
 both orders, with either build as the one that made it, through a whole run that ends `INVALID` and through
 ones that end `NOT RUN`. And a run under umask 022 is checked file by file and directory by directory, with
 directories and files that were there before it.
+
+Each of these has tests that fail on the gate as it was before: a request sent between the window's last step
+and a takeover or rest after it, with the window's end, the moment and the request at different phases; a
+vehicle the radar saw once, with a slower sample of the car after the takeover, at eight phases, and the same
+with the slower sample before the radar's message, which is not judged; a truck that stands for part of each
+step while a build brakes harder, with a second creep that takes it into the gap, and a check that no step
+takes a build backwards; two samples of one time, the first of which breaks the lane, for each source and flag,
+on a step and between two; an outage with a sample that gives no speed in the middle of it; a command no step
+sees, sent after the rest and before the step that first knows of it; an output that cannot be opened and a
+tree that changes while its replay runs, for either build or both, with either build as the one that made the
+recording and with the two reading it alike or differently; an output that does not open, left kept by an
+earlier run and asked for again with `--reuse`; and a worker that says it read part of its recording, or says
+nothing of it.
 
 The replay harness has tests of its own, on stand-ins that step the way the engine and the build do: each
 cycle gets the newest result made by then and none from after it, at even, uneven and equal times, with

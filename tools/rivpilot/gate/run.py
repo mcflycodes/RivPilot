@@ -350,6 +350,19 @@ def read_signals(path: Path, expected: str | None) -> bytes | None:
   return data if hashlib.sha256(data).hexdigest() == expected else None
 
 
+def opens(data: bytes | None) -> bool:
+  """Whether signals are an archive of arrays that opens, every array of it to its end. That the bytes have the
+  digest their result names says they are the bytes the worker wrote, not that they can be read."""
+  if not data:
+    return False
+  try:
+    with np.load(io.BytesIO(data), allow_pickle=False) as arrays:
+      dict(arrays)
+  except (OSError, ValueError, EOFError, zipfile.BadZipFile):
+    return False
+  return True
+
+
 def write_whole(path: Path, data: bytes) -> None:
   """The file appears complete or not at all, whoever else is writing beside it. It is a new file each time,
   its owner's alone (private.py), also while it is being written beside the one it replaces."""
@@ -407,7 +420,8 @@ def reusable(out_dir: Path, key: str | None) -> dict | None:
     if recorded_extent(meta) is None:
       return None  # it does not say what its recording holds: replayed again, never taken as covering its window
     signals = read_signals(out_dir / "signals.npz", meta.get("signals_sha256"))
-  return None if signals is None else {**meta, SIGNALS: signals}
+  # (signals that do not open are no result to take again: replayed, the worker reads the recording anew)
+  return {**meta, SIGNALS: signals} if opens(signals) else None
 
 
 NO_START_REPORT = "the replay's result does not say whether it started in the recorded state"
@@ -468,6 +482,9 @@ def kill_group(proc: subprocess.Popen) -> None:
 # failed, what it had kept of the recording alone
 SIGNALS = "signals"
 RECORDED = "recorded_signals"
+NOT_WHOLE = "the worker did not read the recording to its end: a replay of part of a recording is not taken"
+NOT_SAID_WHOLE = "the worker did not say that it read the recording to its end: a result without that word is not taken"
+UNREADABLE = "the replay output could not be read: it does not open as an archive of arrays"
 LOG_DRAIN_S = 10.0
 
 
@@ -568,9 +585,20 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
   try:
     meta, signals, failure, recorded = replay_in(own, build, job, nonce, timeout_s, recordings, said)
     # A worker that says it did not read its recording to the end has replayed part of it. The worker refuses
-    # that itself; a result that comes with such a line all the same is not taken here either.
-    if failure is None and "whole" in said and said["whole"] is not True:
-      signals, failure = None, "the worker did not read the recording to its end: a replay of part of a recording is not taken"
+    # that itself; a result that comes with such a line all the same is not taken here either. Nor is one from
+    # a worker that never said: that it read the recording to its end is what it has to say, and a result
+    # without that word is not known to be of the whole recording.
+    whole = said.get("whole") is True
+    if failure is None and not whole:
+      signals, failure = None, (NOT_WHOLE if "whole" in said else NOT_SAID_WHOLE)
+    if not whole:
+      # (and neither is what it kept of the recording by itself the recording, for what the truck did on the road)
+      recorded = {}
+    # An output that does not open is no result, though its digest is the one the result names. It is refused
+    # here, where the worker's own read of the recording is at hand, and so it is never kept: a later run that
+    # took it again would have nothing of what this build read of the road.
+    if failure is None and not opens(signals):
+      signals, failure = None, UNREADABLE
     # the worker ran in the tree as it is now: a result is this build's only if the tree still is
     changed = tree_changed(build)
     if changed is not None:
@@ -591,7 +619,9 @@ def run_worker(build: dict, scenario: dict, work: Path, reuse: bool, timeout_s: 
     with published(out_dir):
       write_whole(signals_path, signals)
       write_json(meta_path, meta, recordings.secrets(), unknown=not recordings.knows(car))
-    return {**meta, SIGNALS: signals}
+    # (with the recording's side as the worker kept it by itself, for this run only: where the signals turn out
+    # not to open, it is what this build read of the road. It is never kept.)
+    return {**meta, SIGNALS: signals, **{k: v for k, v in recorded.items() if k == RECORDED}}
   finally:
     # The log, filtered as it was written, and what the worker kept of a failure stay beside the result. The
     # worker filters what it keeps; it is filtered here again, because nothing leaves the run's directory raw.
@@ -724,12 +754,17 @@ def read_as_known(heard: dict, segments: list, recordings: Recordings) -> bool:
 
 def checked_result(own: Path, nonce: str, segments: list, failure: str | None) -> tuple[dict, bytes | None, str | None, dict]:
   """What a worker left in its directory, taken only if it is this run's and whole: its result, its signals,
-  why there are none, and then the recording's side by itself if the worker got that far.
+  why there are none, and the recording's side by itself if the worker got that far.
 
   The recording's side is taken under the same conditions as a result: something the worker wrote names this
   run's nonce, the digest of the file and the recording bytes it read, and those are the bytes this run knows.
   That is its result, or, from a worker that died before it wrote one, the receipt it left when it had read
-  the recording."""
+  the recording.
+
+  It is taken whether or not the signals are. The worker wrote it before it replayed anything, under a digest of
+  its own, and what the truck did on the road does not depend on what became of the replay: signals that are
+  taken here and cannot be opened later, or that are not taken after all because the build's tree changed while
+  the worker ran, leave the recording's side what it was."""
   def segments_of(source: dict) -> tuple[bool, bool]:
     read = source.get("segments_sha256")
     named = isinstance(read, list) and len(read) == len(segments) and all(isinstance(d, str) and len(d) == 64 for d in read)
@@ -753,17 +788,16 @@ def checked_result(own: Path, nonce: str, segments: list, failure: str | None) -
       # the digest this run took of the recording is the one its replays are kept and compared under
       signals, failure = None, "the recording is not the one this run first read: it changed while the gate ran"
   recorded: dict = {}
-  if signals is None:
-    # A result of this run speaks for the worker, whatever it says. The receipt speaks only for a worker that
-    # left no result: it is never a second chance for what a result does not vouch for.
-    source = meta
-    if not meta:
-      receipt = read_json(own / RECEIPT)
-      source = receipt if receipt is not None and receipt.get("nonce") == nonce else {}
-    named, changed = segments_of(source)
-    data = read_signals(own / "recording.npz", source.get("recording_sha256")) if named and not changed else None
-    if data is not None:
-      recorded = {RECORDED: data, "segments_sha256": source["segments_sha256"]}
+  # A result of this run speaks for the worker, whatever it says. The receipt speaks only for a worker that
+  # left no result: it is never a second chance for what a result does not vouch for.
+  source = meta
+  if not meta:
+    receipt = read_json(own / RECEIPT)
+    source = receipt if receipt is not None and receipt.get("nonce") == nonce else {}
+  named, changed = segments_of(source)
+  data = read_signals(own / "recording.npz", source.get("recording_sha256")) if named and not changed else None
+  if data is not None:
+    recorded = {RECORDED: data, "segments_sha256": source["segments_sha256"]}
   return meta, signals, failure, recorded
 
 
@@ -819,17 +853,21 @@ def recorded_misses(scenario: dict, manifest: dict, metas: Mapping[str, dict | N
   reads = {}
   for role in compare.ROLES:
     meta = metas.get(role) or {}
-    # a whole result, or what a worker that failed later had kept of the recording by itself
-    data = meta.get(SIGNALS) if meta.get("status") == "ok" else meta.get(RECORDED)
-    if not data:
-      continue
-    try:
-      with np.load(io.BytesIO(data), allow_pickle=False) as arrays:
-        sig = Signals(dict(arrays))
-      compare.recorded_out_of_bounds(scenario, manifest, {role: sig}, commits)  # (an output that cannot be worked on is none)
-    except (OSError, ValueError, EOFError, zipfile.BadZipFile):
-      continue
-    reads[role] = sig
+    # A whole result, and what the worker kept of the recording by itself before it replayed anything. The
+    # second is all there is from a worker that failed later, or whose tree changed under it. And it stands in
+    # for the first where that cannot be opened or worked on: the build's own read of the road is not lost with
+    # its replay, and the other build's read does not take its place.
+    for data in ((meta.get(SIGNALS) if meta.get("status") == "ok" else None), meta.get(RECORDED)):
+      if not data:
+        continue
+      try:
+        with np.load(io.BytesIO(data), allow_pickle=False) as arrays:
+          sig = Signals(dict(arrays))
+        compare.recorded_out_of_bounds(scenario, manifest, {role: sig}, commits)  # (an output that cannot be worked on is none)
+      except (OSError, ValueError, EOFError, zipfile.BadZipFile):
+        continue
+      reads[role] = sig
+      break
   return compare.recorded_out_of_bounds(scenario, manifest, reads, commits) if reads else []
 
 
