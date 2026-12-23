@@ -459,6 +459,24 @@ def directory_name(scenario_id: str) -> str:
   return re.sub(r"[^A-Za-z0-9._-]+", "_", redact(scenario_id)) + "-" + name[:8]
 
 
+def kept_apart(ids) -> None:
+  """Refuse scenarios of which two would be kept in one directory (ManifestError).
+
+  An id names its directory itself, or by a digest where it may not (directory_name). So two different ids can
+  come to one name: `.lock` is kept under `scenario-` and sixteen digits of its digest, and nothing stops
+  another scenario from being called exactly that; the same goes for an id with an identification number in it
+  and the name that one is kept under. Their replays would work in one directory under one lock, each clearing
+  what the other kept: one log where there were two workers, and no result of the first for a later run to
+  take. Two scenarios are two directories, or the manifest is not run."""
+  where: dict[str, str] = {}
+  for scenario_id in ids:
+    name = directory_name(scenario_id)
+    if name in where:
+      raise manifest_lib.ManifestError(f"scenarios {redact(where[name])!r} and {redact(scenario_id)!r} would both be kept in the directory {name!r}: "
+                                       + "give one of them another id")
+    where[name] = scenario_id
+
+
 KEPT = (".lock", "meta.json", "signals.npz", "worker.log")  # the files of one replay that stay between runs, by name
 
 
@@ -1051,6 +1069,7 @@ def main(argv=None) -> int:
   # each replay. Any of them may be there already, as a link to somewhere else. So may the files the run keeps
   # in them under names of its own, the locks first of all: the report and its lock, and each replay's lock,
   # result, signals and log. They are asked about as files, by those names.
+  kept_apart(scenario["id"] for scenario in scenarios)  # (before anything is written anywhere)
   replays = [replay_dir(work, build, scenario) for scenario in scenarios for build in builds.values()]
   isolation.given_paths([out_dir, work, *(work / build["role"] for build in builds.values()), *replays,
                          *(out_dir / name for name in (report_lib.LOCK, "report.json", "report.md")),

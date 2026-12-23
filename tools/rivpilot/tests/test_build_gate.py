@@ -14888,3 +14888,47 @@ class TestASeriesThatBeginsTheWindowWithNoValidMessage(unittest.TestCase):
               arrays[f"{source}/msgValid"][first - count + 1:] = 0.0                                       # (the last valid one `seconds` before the end)
             problems = metrics.series_problems(Signals(arrays), prefix, name, (), 0.0, 10.0)
             self.assertEqual(any(f"has no valid message for {seconds:.2f} s of the window" in p for p in problems), found, problems)
+
+
+class TestTwoScenariosAreKeptInTwoDirectories(RunnerCase):
+  """A scenario's id names the directory its replays are kept in, itself or by a digest. Two ids that come to one
+  name would have their replays work in one directory under one lock: such a manifest is not run, and nothing is
+  written for it."""
+  WITH_NUMBER = "stop XXXXXXXXXXX000001"
+
+  def aliases(self):
+    return [(first, run.directory_name(first)) for first in (".lock", ".x", self.WITH_NUMBER)]
+
+  def test_the_names_two_ids_come_to(self):
+    for first, second in self.aliases():
+      with self.subTest(first=first):
+        self.assertNotEqual(first, second)
+        self.assertEqual(run.directory_name(first), run.directory_name(second))  # (the name it is kept under is a plain name: kept as it is)
+        with self.assertRaisesRegex(manifest.ManifestError, "would both be kept in the directory"):
+          run.kept_apart([first, "one", second])
+        run.kept_apart([first, "one"])
+        run.kept_apart([second, "one"])
+    run.kept_apart(["one", "two", "One", ".one", "one.lock", "scenario-0123456789abcdef"])
+
+  def test_such_a_manifest_is_not_run_and_nothing_is_written(self):
+    for first, second in self.aliases():
+      for extra in ((), ("--reuse",)):
+        with self.subTest(first=first, extra=extra):
+          out = self.root / f"out-{len(list(self.root.iterdir()))}"
+          argv = ["--manifest", self.manifest(first, second), "--baseline", f"{self.root / 'same'}=old", "--candidate", f"{self.root / 'same2'}=new",
+                  "--out", str(out), "--jobs", "2", *extra]
+          with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(manifest.ManifestError) as refused:
+            run.main(argv)
+          self.assertIn("would both be kept in the directory", str(refused.exception))
+          self.assertIn(repr(second), str(refused.exception))
+          self.assertNotIn("XXXXXXXXXXX000001", str(refused.exception))  # (an identification number in an id is not said)
+          self.assertFalse(out.exists())
+          self.assertEqual(self.started(), [])
+
+  def test_either_of_them_by_itself_runs_as_before(self):
+    first, second = self.aliases()[0]
+    for ids in ((first, "one"), (second, "one")):
+      with self.subTest(ids=ids):
+        code, data = self.gate("same2", ids=ids)
+        self.assertEqual((code, [r["verdict"] for r in data["results"]]), (0, ["PASS", "PASS"]))
+        self.assertEqual(sorted(p.name for p in (self.root / "out" / "work" / "baseline").iterdir()), sorted(["one", second]))

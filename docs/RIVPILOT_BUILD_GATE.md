@@ -225,7 +225,9 @@ that is whole stands where the link leads or not. The same holds in a worker's o
 worker can write in: a link it leaves under the name of its result, its signals, the sandbox's receipt, its
 log or what it kept of a failure is not followed, and nothing it points at is read or kept. A scenario's id names the directory its
 replays are kept in, so `.` and `..` are no ids (the manifest is refused), and an id that begins with a dot is
-kept under a name made from its digest, as an id that holds an identification number is.
+kept under a name made from its digest, as an id that holds an identification number is. Two scenarios are two
+directories: a manifest in which two ids come to one name (one of them called exactly what the other is kept
+under) is refused before anything is written.
 
 Only what the gate makes. A directory that is there before the run (an output directory you made, a work
 directory of an earlier run) keeps the mode it has, and so does every file in it that the run does not
