@@ -2364,10 +2364,12 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
         # - At a step, it is what the build has by the end of the step before.
         # - At a message of the radar between two steps, at the rest and at the moment the hold ends at, it is
         #   what the build has when the step the moment lies in is followed as far as the moment (projected,
-        #   with an Ending). That is one projection a moment, so it is done for the messages that can be the
-        #   nearest and for no other: within a step a build gains on the recorded truck or falls behind it
-        #   and does not do both, so what it has at a moment lies between what it has at the step and at the
-        #   step's end, and a message that is not the nearest with the better of those two is not the nearest.
+        #   with an Ending). That is one projection a moment, and it is done for every such message: what a
+        #   build has inside a step does not lie between what it has at the step's two ends (ground of four
+        #   seconds before is taken off or given back as the step goes), so no message is left out for what
+        #   the build has around it.
+        # - The rest is a moment of its own wherever the truck moves off afterwards, in the same step or later:
+        #   the gap there is the gap at the rest, with what the build has at that moment.
         # - The gap the hold ends with is the room at that moment less what the build has there, in that order
         #   wherever the window ends. (The figure takes the truck's creep off the step's room and off the
         #   build's travel in one window and not in another, which comes to the same but for the last digit.)
@@ -2383,8 +2385,7 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
             _, travel_to, _, gone_to = projected(scene, request, moment)
             return float(travel_to[k]), float(travel_to[k]) + float(gone_to[k])
 
-          exact: list[tuple[float, float, float]] = []                       # (the gap, with what was let go put back, the gap to stay free)
-          open_: list[tuple[float, int, tuple[float, float], tuple[float, float], float]] = []  # (the range, sent, the two sides plain, with, free)
+          exact: list[tuple[float, float, float]] = []  # (the gap, with what was let go put back, the gap to stay free)
           said = True
           for i in (int(x) for x in np.flatnonzero(known)):
             room, free = float(rooms_then[i]), float(margins[i])
@@ -2407,23 +2408,17 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float, beside: dict[str,
               elif sent == int(stamps[k]):
                 exact.append((room - float(at_step[0][k]), room - float(at_step[1][k]), free))
               else:
-                sides = [(float(at_step[which][k]), float((travel, with_gone)[which][k])) for which in (0, 1)]
-                open_.append((room, sent, (min(sides[0]), max(sides[0])), (min(sides[1]), max(sides[1])), free))
+                plain, with_it_there = at_the_moment(sent)
+                exact.append((room - plain, room - with_it_there, free))
             else:
               said = False  # (no stop the system finished has another kind of observation)
-          if at_rest is not None:
-            exact.append((at_rest[0] - at_rest[1], at_rest[0] - (at_rest[1] + at_rest[2]), min_gap_m))
-          # (the nearest a message between two steps can be is with the most the build has around it, the least near
-          # with the least; one whose nearest is not nearer than what is nearest for certain is not followed)
-          nearest: set[int] = set()
-          for which in (0, 1):
-            for less_free in (False, True):
-              sure = [e[which] - (e[2] if less_free else 0.0) for e in exact] + [o[0] - o[2 + which][0] - (o[4] if less_free else 0.0) for o in open_]
-              nearest |= {n for n, o in enumerate(open_) if o[0] - o[2 + which][1] - (o[4] if less_free else 0.0) <= min(sure)}
-          for n in sorted(nearest):
-            room, sent, _, _, free = open_[n]
-            plain, with_it_there = at_the_moment(sent)
-            exact.append((room - plain, room - with_it_there, free))
+          if (from_rest is not None and scene.gap is not None and scene.anchor_ns is not None and scene.rest_ns is not None
+              and scene.eval_ns == scene.rest_ns and int(stamps[0]) <= int(scene.rest_ns) <= int(scene.hold_ns)):
+            rest_at = int(scene.rest_ns)
+            k = int(np.searchsorted(stamps, rest_at, side="right")) - 1
+            there = (float(at_step[0][k]), float(at_step[1][k])) if rest_at == int(stamps[k]) else at_the_moment(rest_at)
+            room = max(scene.gap, 0.0) + scene.room_from(rest_at, scene.anchor_ns)
+            exact.append((room - there[0], room - there[1], min_gap_m))
           said = said and bool(exact) and all(math.isfinite(x) for entry in exact for x in entry)
           beside["at_moments.lead_gap_min_m"] = min(a for a, _, _ in exact) if said else NAN
           beside["at_moments.lead_clearance_min_m"] = min(a - m for a, _, m in exact) if said else NAN

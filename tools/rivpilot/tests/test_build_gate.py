@@ -19010,12 +19010,12 @@ class TestAStopIsClearedForAReleaseTheSameWhereverItsWindowEnds(unittest.TestCas
         short = where.get("end", 13.3) < 13.18
         sc, base = self.stop(gap=3.5, shown=((13.175, 0.030),), **where)
         self.assertAlmostEqual(self.figures(sc, base, self.SWING)[0], 0.030 - self.ahead(13.16 if short else 13.17), places=9)
+        letters, results = self.judged(sc, base, self.SWING)
+        self.assertEqual(letters, "FFFFFFFF" if short else "FFFFPIFF")
         read = metrics.clearance_readings(Signals(self.build(base, self.SWING)), sc, self.SETTINGS)
         self.assertEqual({name: of["lead_contact"] for name, of in read.items()},
                          {"as measured": float(short), "at the moments": 0.0, "to the moving off": 1.0, **({"by the times": 0.0} if short else {})})
         self.assertAlmostEqual(read["at the moments"]["lead_gap_min_m"], 0.030 - self.ahead(13.175), places=9)
-        letters, results = self.judged(sc, base, self.SWING)
-        self.assertEqual(letters, "FFFFFFFF" if short else "FFFFPIFF")
         if short:
           self.assertIn("lead_contact", results[(True, False, True)]["out_of_bounds"])
         else:
@@ -19042,11 +19042,11 @@ class TestAStopIsClearedForAReleaseTheSameWhereverItsWindowEnds(unittest.TestCas
       for window, where in self.WINDOWS.items():
         with self.subTest(sent=sent, shows=shows, window=window):
           sc, base = self.stop(shown=((sent, shows),), **where)
+          self.assertEqual(self.judged(sc, base, build)[0], "FFFFPPFF" if cleared else "FFFFPIFF")
           read = self.readings(sc, base, build)
           self.assertAlmostEqual(read["at the moments"][0], shows + self.behind(sent), places=9)
           self.assertAlmostEqual(read["at the moments"][1], shows + self.behind(sent) - 0.225, places=9)
           self.assertLess(read["as measured"][0], 3.0)
-          self.assertEqual(self.judged(sc, base, build)[0], "FFFFPPFF" if cleared else "FFFFPIFF")
 
   def test_the_gap_a_hold_ends_with_is_one_number_in_every_window(self):
     """A gap named that is no round number, 0.019999999999999997 m, with the radar far off. The gap the hold ends
@@ -19064,11 +19064,9 @@ class TestAStopIsClearedForAReleaseTheSameWhereverItsWindowEnds(unittest.TestCas
     for window, where in self.WINDOWS.items():
       sc, base = self.stop(gap=named, **where)
       figures[window] = self.figures(sc, base, build)[0]
-      moments[window] = self.readings(sc, base, build)["at the moments"]
     shorter, longer = figures["ends 0.5 ms after the moving off"], figures["to 13.3 s"]
     self.assertEqual(figures["ends at the step after"], longer)
     self.assertEqual(math.nextafter(shorter, math.inf), longer)
-    self.assertEqual(set(moments.values()), {(longer, moments["to 13.3 s"][1])})
     self.assertAlmostEqual(longer, named - 0.29 * 0.003 + self.behind(13.178), places=12)
     expected = {longer: ("FFFFPIFF", "FFFFPIPI"), math.nextafter(longer, math.inf): ("FFFFPPFF", "FFFFPPFF"), shorter: ("FFFFPIPI", "FFFFPIPI")}
     for free, (in_short, in_long) in expected.items():
@@ -19077,6 +19075,77 @@ class TestAStopIsClearedForAReleaseTheSameWhereverItsWindowEnds(unittest.TestCas
           sc, base = self.stop(gap=named, **where)
           more = {"bounds": {"stopped_lead": {"min_stop_gap_m": free}}}
           self.assertEqual(self.judged(sc, base, build, manifest_extra=more)[0], in_short if where.get("end", 13.3) < 13.18 else in_long)
+    for window, where in self.WINDOWS.items():
+      sc, base = self.stop(gap=named, **where)
+      moments[window] = self.readings(sc, base, build)["at the moments"]
+    self.assertEqual(set(moments.values()), {(longer, moments["to 13.3 s"][1])})
+
+  def test_no_message_is_left_out_for_what_the_build_has_around_it(self):
+    """What a build has inside a step does not lie between what it has at the step's two ends: ground it stayed
+    behind by four seconds before is given back as the step goes, and ground it gained is taken off. So a
+    message of the radar inside a step can be the nearest where it is not with either end, and every message
+    is followed to its own moment. 3.5 m is named at the rest, and the radar has two near messages.
+
+    - A build that gained 0.225 m and let it go, was slower for one step four seconds before 13.16 s, and is
+      slower again from 13.16 s. Messages at 13.161 s and 13.170 s show 3.22496 m and 3.22493 m. At the step
+      and at its end the build has three metres and more with what was let go put back, at 13.161 s it has
+      2.99997 m: no release, strict or not. The figures and the other readings have 3.00003 m put back.
+    - The truck stands from the rest to the moving off, and a build that is slower was faster for one step
+      four seconds before 13.12 s. Messages at 13.1706 s and 13.174 s show 2.78816 m and 2.78810 m. At
+      13.1706 s the build has 3.000034 m, and 2.999934 m put back: no release. The figure is under three
+      metres, a miss the baseline has as well.
+
+    What the build has at each moment is that of a reference worked out here from what it asked for."""
+    stops: dict[str, tuple] = {
+      "slower for a step four seconds before": ((*self.LATER, *self.EARLIER.pair(9.16, -1.10), ((13.16, 13.17, -1.10),)),
+                                                ((13.161, 3.22496), (13.170, 3.22493)), False, "FFFFPIPI", 2.99997),
+      "faster for a step four seconds before": ((*self.SLOWER, *self.EARLIER.pair(9.12, 1.10)),
+                                                ((13.1706, 2.78816), (13.174, 2.78810)), True, "FFFFPIFF", 2.999934)}
+    for name, (build, shown, stands, letters, put_back) in stops.items():
+      for window, where in self.WINDOWS.items():
+        with self.subTest(stop=name, window=window):
+          sc, base = self.stop(gap=3.5, shown=shown, **where)
+          if stands:
+            sent = base["log/carState/t"]
+            base["log/carState/vEgo"][(sent > 13.175 - 1e-9) & (sent < 13.178 - 1e-9)] = 0.0
+          self.assertEqual(self.judged(sc, base, build)[0], letters)
+          read = self.readings(sc, base, build)
+          at = {when: self.EARLIER.reference(sc, build, when, self.EARLIER.ends(sc, when)) for when, _ in shown}
+          gaps = [tuple(shows - at[when][which] for when, shows in shown) for which in (0, 1)]
+          self.assertEqual(min(gaps[1]), gaps[1][0])  # (the first of the two is the nearer with what was let go put back)
+          self.assertAlmostEqual(gaps[1][0], put_back, places=9)
+          self.assertGreaterEqual(gaps[1][1], 3.0)
+          self.assertAlmostEqual(read["at the moments"][0], min(gaps[0]), places=9)
+          self.assertAlmostEqual(read["at the moments"][1], put_back, places=9)
+          # (and no other reading has it: they are of the step's ends, or under three metres as the baseline is)
+          for other in (name for name in read if name != "at the moments"):
+            self.assertTrue(read[other][1] >= 3.0 or read[other][0] < 3.0, (other, read[other]))
+
+  def test_the_rest_is_a_moment_of_its_own_with_the_moving_off_in_its_step(self):
+    """The truck comes to rest at 13.175 s and moves off 3 ms later, in the same step. 0.00689 m is named at the
+    rest, with a centimetre to stay free, and the radar is far off. A build that was faster, slower, faster for
+    a step four seconds before the rest and slower at the end is 0.0069 m ahead at the rest: 0.01 mm past the
+    vehicle. By the moving off ground of four seconds before has been taken off it again, and it is 0.02 mm
+    short of the vehicle, which is all the figures and the other readings have. The baseline has no contact:
+    no release, in every window. A hundredth of a millimetre more named and the build is short of the vehicle
+    at the rest too: a clearance the baseline misses as well, and the release passes as it did."""
+    build = (((9.4, 9.9, 0.50),), ((10.5, 11.0, -0.50),), *self.EARLIER.pair(9.17, 1.10), *self.SLOWER)
+    more = {"bounds": {"stopped_lead": {"min_stop_gap_m": 0.01}}}
+    for window, where in self.WINDOWS.items():
+      with self.subTest(window=window):
+        sc, base = self.stop(gap=0.00689, **where)
+        letters, results = self.judged(sc, base, build, manifest_extra=more)
+        self.assertEqual(letters, "FFFFPIFF")
+        self.assertIn("the build is at the vehicle or past it (lead_contact), and the baseline does not", results[(True, False, True)]["inconclusive"][0])
+        self.assertEqual(self.judged(sc, base, (), manifest_extra=more)[0], "PPFFPPFF")
+        ahead = self.EARLIER.reference(sc, build, 13.175, self.EARLIER.ends(sc, 13.175))[0]
+        self.assertAlmostEqual(ahead, 0.0069, places=9)
+        read = metrics.clearance_readings(Signals(self.build(base, build)), sc, {"min_stop_gap_m": 0.01})
+        self.assertAlmostEqual(read["at the moments"]["lead_gap_min_m"], 0.00689 - ahead, places=9)
+        self.assertEqual({name: of["lead_contact"] for name, of in read.items()}, {name: float(name == "at the moments") for name in read})
+        self.assertAlmostEqual(read["as measured"]["lead_gap_min_m"], 0.00002, places=9)
+        sc, base = self.stop(gap=0.00691, **where)
+        self.assertEqual(self.judged(sc, base, build, manifest_extra=more)[0], "FFFFPPFF")
 
   def test_where_there_is_one_reading_nothing_is_asked_twice(self):
     """A rest on a step with no moving off, and a message of the radar on a step: beside what the window measures
@@ -19098,7 +19167,7 @@ class TestAStopIsClearedForAReleaseTheSameWhereverItsWindowEnds(unittest.TestCas
     and is INVALID. None that was refused is anything else, and nothing but a release changes."""
     cases = self.cases()
     self.assertEqual(sorted(cases), sorted(AS_IT_WAS_BEFORE_A_STOP_WAS_READ_EVERY_WAY))
-    withheld = 0
+    withheld = set()
     for name, (how, parts, more) in cases.items():
       with self.subTest(case=name):
         sc, base = self.stop(**how)
@@ -19107,8 +19176,9 @@ class TestAStopIsClearedForAReleaseTheSameWhereverItsWindowEnds(unittest.TestCas
         letters = self.judged(sc, base, parts, manifest_extra=more)[0]
         for place, (before, now) in enumerate(zip(letters_before, letters, strict=True)):
           self.assertTrue(now == before or (before == "P" and now == "I" and self.ORDER[place][2]), (letters_before, letters))
-        withheld += letters != letters_before
-    self.assertEqual(withheld, sum(1 for name in cases if name in self.WITHHELD))
+        if letters != letters_before:
+          withheld.add(name)
+    self.assertEqual(withheld, set(self.WITHHELD))
 
   # (the cases of the pins in which a release that passed is withheld now)
   WITHHELD = frozenset((

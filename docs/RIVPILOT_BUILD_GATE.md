@@ -1376,10 +1376,11 @@ What this does and does not do:
 - **Readings that disagree are all kept.** The stop at its moments does not replace the careful ones: a
   contact, a miss or a crossing that any reading has withholds the release, also where the moment itself
   shows room.
-- **One projection more for a message between two steps.** What a build has at such a moment is worked out
-  for the messages that can be the nearest, and for no other: within a step a build gains on the recorded
-  truck or falls behind it and does not do both, so a message that is not the nearest with the better of
-  what the build has at the two ends of its step is not the nearest.
+- **Every message of the radar is followed to its own moment**, and so is the rest, wherever the truck moves
+  off afterwards, in the same step or later. What a build has inside a step does not lie between what it
+  has at the step's two ends: ground it stayed behind by four seconds before is given back as the step
+  goes, and ground it gained is taken off. So no message is left out for what the build has around it. That
+  is one projection for each message between two steps, for a release that would otherwise pass.
 - **A stop the driver took over** has its gap at the takeover, which is in the window by itself, and is read
   one way.
 
@@ -1841,7 +1842,12 @@ the longer ones fails in the first and is `INVALID` for release in the others, a
 passes in all; the radar's message on a step and between two is tested at 3.0017 m and 3.001449 m with
 the figure at 2.9988 m and 2.999999 m, and a micrometre either side of three metres at its own moment; a
 gap named as 0.019999999999999997 m has figures one last digit apart in two windows and one number at
-its moments, with that number, the next above and the next below as the gap to stay free; and 77 stops,
+its moments, with that number, the next above and the next below as the gap to stay free; a message
+inside a step is the nearest where it is not with what the build has at either end of the step, for a
+build that was slower for one step four seconds before and for one that was faster, 2.99997 m and
+2.999934 m put back against a reference worked out in the test and three metres and more in every other
+reading; a rest with the moving off in its step has a contact of 0.01 mm that the gap at the moving off
+has not, and none with 0.01 mm more named; and 77 stops,
 with the earlier ones, have every figure to the last digit as the code before had it, and every verdict
 in all eight modes the same or a release that passed and is `INVALID`, seventeen of them; and
 the time to the vehicle and the braking needed are, to the last digit, what the
