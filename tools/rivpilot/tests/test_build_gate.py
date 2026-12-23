@@ -10997,7 +10997,9 @@ class TestOneSelectionRule(unittest.TestCase):
       other[f"log/{name}/{column}"][0] += 1.0
       with self.subTest(series=name, control="valid first sample"):
         self.assertEqual(metrics.consumed(Signals(arrays), "log", name, *sc["window"])[:3].tolist(), [False, True, True])
-        self.assertEqual(metrics.same_recording(Signals(arrays), Signals(other), sc), [])
+        # (but for the car's state, which a start at the first step is also told by: see TestSharedEvidence)
+        told = [f"the two builds read log/{name}/{column} of the recording differently"] if name == "carState" else []
+        self.assertEqual(metrics.same_recording(Signals(arrays), Signals(other), sc), told)
     # a window that begins between two samples reads the one before it; where that is not valid, the one before that
     late = {**sc, "window": [3.005, sc["window"][1]]}
     odd = copy(arrays)
@@ -11054,3 +11056,414 @@ class TestOneSelectionRule(unittest.TestCase):
           valid = copy(clean)
           valid[f"log/carState/{column}"][500] = value
           self.assertEqual(float(metrics.car_held(Signals(valid), grid, column)[499]), value)
+
+
+class TestSharedEvidence(unittest.TestCase):
+  """What is judged ends at a moment, and nothing sent after it is evidence of it; a hold is the recorded truck's
+  movement too; a step counts by its own valid messages; and two builds read alike what a start is told by."""
+  A = "a" * 40
+
+  def test_nothing_the_radar_sent_after_the_takeover_is_of_the_approach(self):
+    """The driver takes over at 3.001 s. The radar first shows a vehicle, 5 m ahead and closing at 10 m/s, in its
+    message at 3.010 s: the step the takeover falls to holds it, and it was no part of what the driver took over from."""
+    t, clean = drive(6.0, 10.0)
+    sc = {**scenario("stopped_lead", t, recorded_commit=self.A), "takeover_t": 3.001}
+
+    def first_seen(at, valid=1.0):
+      out = copy(clean)
+      for prefix in ("log", "out"):
+        on = out[f"{prefix}/radarState/t"] >= at - 1e-9
+        out[f"{prefix}/radarState/lead0.status"] = on.astype(float)
+        out[f"{prefix}/radarState/lead0.dRel"] = np.where(on, 5.0, np.nan)
+        out[f"{prefix}/radarState/lead0.vRel"] = np.where(on, -10.0, np.nan)
+        out[f"{prefix}/radarState/msgValid"] = np.where(np.abs(out[f"{prefix}/radarState/t"] - at) < 1e-9, valid, 1.0)
+      out = with_sample(out, "log/carState", 3.001, brakePressed=1.0)
+      out["log/carState/brakePressed"][out["log/carState/t"] >= 3.001 - 1e-9] = 1.0
+      return out
+    for name, arrays, seen in (("first at 3.010", first_seen(3.01), False), ("first at 3.000", first_seen(3.0), True),
+                               ("first at 2.990", first_seen(2.99), True),
+                               ("first at 3.000, in a message not valid", first_seen(3.0, valid=0.0), False)):
+      with self.subTest(case=name):
+        scene = metrics.Scene(Signals(arrays), sc)
+        self.assertEqual((scene.takeover, scene.takeover_ns, scene.problems), (301, 3_001_000_000, []))
+        found = metrics.build_metrics(Signals(arrays), sc, {})
+        self.assertEqual(found.get("lead_gap_min_m"), 5.0 if seen else None)
+        self.assertEqual("required_decel_peak" in found, seen)
+        # (as a whole the scenario is refused in every mode: the fixture's radar has no range before the vehicle is
+        # first seen, which a replay's output has to hold through the window. Where the vehicle is not of the
+        # approach there is besides nothing the limits of a stop behind one can be judged by, and only there.)
+        self.assertEqual(set(in_every_mode(sc, arrays, arrays).values()), {"INVALID"})
+        reasons = evaluate(sc, arrays, arrays)["invalid"]
+        holes = [r for r in reasons if "radarState/lead0." in r and r.endswith("is not finite")]
+        unjudged = [r for r in reasons if "could not be judged (the candidate)" in r]
+        self.assertEqual(len(holes), 4, reasons)
+        self.assertEqual(sorted(reasons), sorted(holes + unjudged), reasons)
+        self.assertEqual(bool(unjudged), not seen, reasons)
+        self.assertEqual(any(r.startswith("required_decel_peak ") for r in unjudged), not seen)
+    # a message between the moment and the step, and one a nanosecond before the moment
+    for at, seen in ((3.005, False), (3.001000001, False), (3.001, True), (3.000999999, True)):
+      with self.subTest(between=at):
+        arrays = first_seen(9.0)
+        for prefix in ("log", "out"):
+          arrays = with_sample(arrays, f"{prefix}/radarState", at, **{"lead0.status": 1.0, "lead0.dRel": 5.0, "lead0.vRel": -10.0})
+        self.assertEqual(metrics.build_metrics(Signals(arrays), sc, {}).get("lead_gap_min_m"), 5.0 if seen else None)
+    # the extremes are still each taken over every observation up to the moment
+    arrays = first_seen(2.0)
+    for prefix in ("log", "out"):
+      arrays = with_sample(arrays, f"{prefix}/radarState", 2.995, **{"lead0.status": 1.0, "lead0.dRel": 4.0, "lead0.vRel": -1.0})
+      arrays = with_sample(arrays, f"{prefix}/radarState", 3.005, **{"lead0.status": 1.0, "lead0.dRel": 1.0, "lead0.vRel": -20.0})
+    found = metrics.build_metrics(Signals(arrays), sc, {})
+    self.assertEqual(found["lead_gap_min_m"], 4.0)
+    self.assertAlmostEqual(found["onset_ttc_s"], 0.5, places=6)  # (5 m closing at 10: not of the nearest, and not of what came after)
+
+  def test_a_hold_counts_what_the_recorded_truck_still_travels(self):
+    """The recorded truck rolls on at 0.20 m/s, under the speed it is at rest below, until it moves off at
+    14.73 s, 3.362 m behind a vehicle when it came to rest. A build asks for 0.29 m/s2 more from 14.0 s. The gap
+    is what both leave at the moment it moves off: the recorded truck's last step of travel is part of it."""
+    t, clean = lead_stop(decel=1.8, speed=15.0, gap=3.05)
+
+    def creeping(end, creep=0.29, off=14.73):
+      out = copy(clean) if abs(off * 100 - round(off * 100)) < 1e-6 else with_sample(clean, "log/carState", off, vEgo=0.31)
+      at = out["log/carState/t"]
+      out["log/carState/vEgo"][(at >= 13.17 - 1e-9) & (at < off - 1e-9)] = 0.20
+      out["log/carState/vEgo"][at >= off - 1e-9] = 0.31
+      values = out["out/carControl/accel"].copy()
+      values[out["out/carControl/t"] >= 14.0 - 1e-9] += creep
+      request(out, values)
+      return {**scenario("stopped_lead", t, recorded_commit=self.A), "window": [0.0, end], "rest_t": 13.17, "stop_gap_m": 3.362}, out
+
+    def gap(*args, **more):
+      sc, arrays = creeping(*args, **more)
+      return metrics.build_metrics(Signals(arrays), sc, {})["lead_gap_min_m"]
+    self.assertAlmostEqual(gap(14.9, creep=0.0), 3.362 - 0.20 * 1.56, places=6)  # (the recorded truck's own: 3.05 m)
+    self.assertAlmostEqual(gap(14.9), 2.998681, places=6)
+    # to the window's end where that comes first, and the same rate of travel between two steps as on them
+    ends = [gap(end, creep=0.0) for end in (14.72, 14.725, 14.73, 14.9)]
+    np.testing.assert_allclose(ends, [3.052, 3.051, 3.05, 3.05], atol=1e-6)
+    # the moment it moves off, between two steps: no jump
+    offs = [gap(14.9, off=off) for off in (14.72, 14.725, 14.73, 14.735, 14.74)]
+    steps = np.diff(np.array(offs))
+    self.assertTrue(bool(np.all((steps < -0.001) & (steps > -0.003))))
+    sc, arrays = creeping(14.9, creep=0.0)
+    self.assertEqual(set(in_every_mode(sc, arrays, arrays).values()), {"PASS"})
+    sc, moved = creeping(14.9)
+    # the build that creeps on ends nearer than the least gap a stop may leave: a FAIL in every mode, declared or
+    # not, and for that limit alone
+    self.assertEqual(set(in_every_mode(sc, arrays, moved).values()), {"FAIL"})
+    result = evaluate(sc, arrays, moved)
+    self.assertEqual((result["invalid"], result["out_of_bounds"]), ([], ["lead_clearance_min_m"]))
+
+  def test_a_step_counts_towards_the_lane_by_its_own_valid_messages(self):
+    """Five seconds of steps the truck sits in its lane at are needed. 499 of them and one whose lane lines, car
+    state or controller's message is not valid are not five seconds."""
+    t, clean = drive()
+    sc = scenario("lane_keep", t, recorded_commit=self.A)
+
+    def eligible(steps, *marked):
+      out = copy(clean)
+      out["log/carControl/latActive"][:] = 0.0
+      out["log/carControl/latActive"][101:101 + steps] = 1.0
+      for series, flag, place in marked:
+        out[f"log/{series}/{flag}"][101 + place] = 0.0
+      return out
+    cases = {"500 steps": (eligible(500), 5.0), "499 steps": (eligible(499), 4.99), "501 steps": (eligible(501), 5.01)}
+    for series, flag in (("modelV2", "msgValid"), ("carState", "msgValid"), ("carState", "canValid"), ("carControl", "msgValid")):
+      for place in (0, 250, 499):
+        cases[f"500, {series} {flag} off at {place}"] = (eligible(500, (series, flag, place)), 4.99)
+      cases[f"501, {series} {flag} off at 250"] = (eligible(501, (series, flag, 250)), 5.0)
+      cases[f"500, {series} {flag} off outside them"] = (eligible(500, (series, flag, 600)), 5.0)
+    for name, (arrays, seconds) in cases.items():
+      with self.subTest(case=name):
+        found = metrics.recorded_metrics(Signals(arrays), sc)
+        self.assertEqual(found["lane_eligible_s"] if np.isnan(found["lane_eligible_s"]) else round(found["lane_eligible_s"], 2), seconds)
+        self.assertEqual(bool(np.isfinite(found["lane_offset_abs_p95_m"])), seconds >= 5.0)
+
+  def test_the_learner_ends_where_its_last_valid_message_says(self):
+    t, clean = drive()
+    sc = scenario("lane_keep", t, recorded_commit=self.A)
+    base = copy(clean)
+    base["out/vehicleParameters/angleOffsetDeg"][:] = 0.5
+
+    def ends(*last, flags=()):
+      out = copy(base)
+      out["out/vehicleParameters/angleOffsetDeg"][-200:] = 2.5
+      for k, value in enumerate(last):
+        out["out/vehicleParameters/angleOffsetDeg"][-len(last) + k] = value
+        out["out/vehicleParameters/msgValid"][-len(last) + k] = flags[k]
+      return out
+    for name, arrays, diff in (("ends at 2.5", ends(), 2.0), ("then 0.5, not valid", ends(0.5, flags=(0.0,)), 2.0),
+                               ("then 0.5 twice, not valid", ends(0.5, 0.5, flags=(0.0, 0.0)), 2.0), ("then 0.5, valid", ends(0.5, flags=(1.0,)), 0.0),
+                               ("then 0.5 not valid, then 1.5 valid", ends(0.5, 1.5, flags=(0.0, 1.0)), 1.0)):
+      for role in ("candidate", "baseline"):
+        with self.subTest(case=name, role=role):
+          pair = (base, arrays) if role == "candidate" else (arrays, base)
+          out, _ = metrics.paired(Signals(pair[0]), Signals(pair[1]), sc)
+          self.assertAlmostEqual(out["angle_offset_diff_end"], diff if role == "candidate" else -diff, places=9)
+          # (the same however a build is judged, and as with the valid messages alone)
+          alone = (base, ends(1.5 if diff == 1.0 else 0.5 if diff == 0.0 else 2.5, flags=(1.0,)))
+          alone = alone if role == "candidate" else alone[::-1]
+          found = in_every_mode(sc, *pair)
+          self.assertEqual(found, in_every_mode(sc, *alone))
+          self.assertNotEqual(set(found.values()), {"INVALID"})  # (judged, so the two are compared and not merely both refused)
+
+  def test_a_range_that_is_not_a_number_counts_where_it_is_read(self):
+    """The window begins at 1.00 s on a radar message that is not valid, so the valid one before it is read: it
+    shows a vehicle with a range that is not a number."""
+    t, clean = drive()
+    sc = {**scenario("lane_keep", t, recorded_commit=self.A), "window": [1.0, 9.0]}
+    said = "out/radarState shows a vehicle ahead in 1 valid messages with a range that is not a number"
+
+    def before(at, first_valid, room=float("nan")):
+      out = copy(clean)
+      i = int(np.flatnonzero(np.abs(out["out/radarState/t"] - at) < 1e-9)[0])
+      out["out/radarState/lead0.status"][i], out["out/radarState/lead0.dRel"][i] = 1.0, room
+      out["out/radarState/msgValid"][int(np.flatnonzero(np.abs(out["out/radarState/t"] - 1.0) < 1e-9)[0])] = first_valid
+      return out
+    for name, arrays, found in (("0.99, the window's first not valid", before(0.99, 0.0), True),
+                                ("0.99, the window's first valid: not read", before(0.99, 1.0), False),
+                                ("0.98, with a valid one after it: not read", before(0.98, 0.0), False),
+                                ("0.99 with a range", before(0.99, 0.0, room=40.0), False),
+                                ("1.00 itself, valid", before(1.0, 1.0), True)):
+      with self.subTest(case=name):
+        self.assertEqual(said in metrics.validity(Signals(arrays), sc), found)
+        if found:
+          self.assertEqual(set(in_every_mode(sc, clean, arrays).values()), {"INVALID"})
+
+  def test_two_builds_read_alike_what_a_start_is_told_by(self):
+    """The window is 5 to 15 s. Whether the angle request starts at its first step is told by the recorded frame
+    one step before it, and the start is held against the wheel as it was measured then: both lie before the window."""
+    t, arrays = drive(20.0)
+    sc = {**scenario("lane_keep", t, recorded_commit=self.A), "window": [5.0, 15.0]}
+
+    def differs(series, column, at, value):
+      out = copy(arrays)
+      out[f"log/{series}/{column}"][int(np.flatnonzero(np.abs(out[f"log/{series}/t"] - at) < 1e-9)[0])] = value
+      return out
+    self.assertEqual(metrics.same_recording(Signals(arrays), Signals(copy(arrays)), sc), [])
+    for series, column, value in (("wire/angle", "enable", 0.0), ("wire/angle", "ok", 0.0), ("wire/angle", "msgValid", 0.0),
+                                  ("wire/angle", "cmd", 9.0), ("wire/accel", "enable", 0.0), ("carState", "steeringAngleDeg", 45.0),
+                                  ("carState", "canValid", 0.0), ("carState", "msgValid", 0.0)):
+      for at, read in ((4.99, True), (4.94, True), (4.93, False), (4.5, False), (15.01, False)):
+        with self.subTest(series=series, column=column, at=at):
+          other = differs(series, column, at, value)
+          found = metrics.same_recording(Signals(arrays), Signals(other), sc)
+          self.assertEqual(f"the two builds read log/{series}/{column} of the recording differently" in found, read)
+          self.assertEqual(found == [], not read)
+          if read:
+            self.assertEqual(set(in_every_mode(sc, arrays, other).values()), {"INVALID"})
+    # a series nothing reads before the window is compared from the sample in force when it begins
+    other = differs("carControl", "latActive", 4.99, 0.0)
+    self.assertEqual(metrics.same_recording(Signals(arrays), Signals(other), sc), [])
+
+
+class TestABaselineThatWasNotMeasured(unittest.TestCase):
+  """For a release a limit that applies to the candidate was held by the baseline too, or the scenario shows
+  nothing: also a limit marked optional, which applies wherever its metric has a value."""
+  A = "a" * 40
+  COMMITS = {"baseline": "a" * 40, "candidate": "b" * 40}
+
+  def departure(self, on, value=-0.2):
+    """A stop at a green light after which the recording build asked for nothing; a build that does (`on`) or not."""
+    t, arrays = stop()
+    scene = metrics.Scene(Signals(arrays), scenario("green_light", t))
+    rest = float(scene.grid[int(scene.rest or 0)])  # (the step the approach ends at; every step after it is departure)
+    for prefix in ("log", "out"):
+      own = on and prefix == "out"
+      for series, flag, column in (("wire/accel", "enable", "cmd"), ("carControl", "longActive", "accel")):
+        later = arrays[f"{prefix}/{series}/t"] > rest + 1e-9
+        arrays[f"{prefix}/{series}/{flag}"][later] = float(own)
+        arrays[f"{prefix}/{series}/{column}"][later] = value if own else 0.0
+    return scenario("green_light", t, recorded_commit=self.A), arrays
+
+  def test_a_limit_marked_optional_needs_its_baseline_for_a_release(self):
+    sc, none = self.departure(False)
+    _, has = self.departure(True)
+    _, past = self.departure(True, value=-3.0)
+    reasons = [f"{name} could not be judged (the baseline): for a release no declaration stands in for it"
+               for name in ("accel_request_departure_min", "wire_accel_departure_min")]
+
+    def judged(base, cand, release, declared):
+      return evaluate(sc, base, cand, declared=declared, release=release, commits=self.COMMITS)
+    for declared in ((), EVERYTHING):
+      with self.subTest(declared=bool(declared)):
+        # with no value for either build the limit does not apply, release or not
+        for release in (False, True):
+          result = judged(none, none, release, declared)
+          self.assertEqual((result["verdict"], result["invalid"]), ("PASS", []))
+          rows = {c["metric"]: (c["baseline_status"], c["status"]) for c in result["checks"] if c["metric"].endswith("departure_min")}
+          self.assertEqual(set(rows.values()), {("not applicable", "not applicable")})
+        # a value for the candidate alone: for a release that is the one reason, declared or not
+        result = judged(none, has, True, declared)
+        self.assertEqual((result["verdict"], result["invalid"]), ("INVALID", reasons))
+        result = judged(none, past, True, declared)
+        self.assertEqual((result["verdict"], result["invalid"]), ("INVALID", reasons))
+        # without a release it is a change like any other, and the candidate's own limit holds whatever is declared
+        self.assertEqual(judged(none, has, False, declared)["verdict"], "PASS" if declared else "FAIL")
+        self.assertEqual(judged(none, has, False, declared)["invalid"], [])
+        self.assertEqual(judged(none, past, False, declared)["verdict"], "FAIL")
+    # a value for the baseline alone is not a limit on the candidate that was never held
+    self.assertEqual([p for p in judged(has, none, True, ())["invalid"] if p in reasons], [])
+
+  def test_a_named_distance_is_of_the_moment_of_the_takeover(self):
+    """distance_at_takeover_m is the distance at takeover_t. The step that stands for the takeover lies at or after
+    it, and what the recorded truck travelled in between is no longer ahead of it there."""
+    def taken_over(at, speed=lambda t: np.full(len(t), 10.0)):
+      t, arrays = drive(6.0, 10.0)
+      arrays["log/carState/vEgo"] = speed(arrays["log/carState/t"])
+      on_a_step = abs(at * 100 - round(at * 100)) < 1e-6
+      arrays = arrays if on_a_step else with_sample(arrays, "log/carState", at, brakePressed=1.0)
+      arrays["log/carState/brakePressed"][arrays["log/carState/t"] >= at - 1e-9] = 1.0
+      sc = {**scenario("red_light", t, recorded_commit=self.A), "takeover_t": at, "distance_at_takeover_m": 30.0}
+      scene = metrics.Scene(Signals(arrays), sc)
+      self.assertEqual(scene.problems, [])
+      return sc, arrays, scene
+    # a steady 10 m/s: on a step nothing is taken off, between two what was travelled to the next
+    for at, step, ahead in ((3.0, 300, 30.0), (3.001, 301, 29.91), (3.005, 301, 29.95), (3.009, 301, 29.99), (3.00999, 301, 29.9999), (3.01, 301, 30.0)):
+      with self.subTest(takeover_t=at):
+        _, _, scene = taken_over(at)
+        self.assertEqual(scene.takeover, step)
+        self.assertAlmostEqual(scene.total - scene.travelled[step], ahead, places=6)
+        # and a step earlier it is further ahead by what a step travels, once
+        self.assertAlmostEqual(scene.total - scene.travelled[step - 1], ahead + 0.1, places=6)
+    # a speed that changes between the moment and the step: each stretch at what the car said last
+    slowing = lambda t: np.where(t < 3.0 - 1e-9, 10.0, np.where(t < 3.005 - 1e-9, 8.0, 4.0))  # noqa: E731
+    for at, ahead in ((3.001, 30.0 - 8.0 * 0.009), (3.009, 30.0 - 8.0 * 0.001)):
+      with self.subTest(slowing=at):
+        _, _, scene = taken_over(at, slowing)
+        self.assertAlmostEqual(scene.total - scene.travelled[301], ahead, places=6)
+    arrays_of = lambda at, new: with_sample(taken_over(at)[1], "log/carState", 3.006, vEgo=new, brakePressed=1.0)  # noqa: E731
+    sc, _, _ = taken_over(3.002)
+    scene = metrics.Scene(Signals(arrays_of(3.002, 2.0)), sc)
+    self.assertAlmostEqual(scene.total - scene.travelled[301], 30.0 - 10.0 * 0.004 - 2.0 * 0.004, places=6)
+    # a sample that is not valid says nothing of the speed in between
+    odd = with_sample(taken_over(3.002)[1], "log/carState", 3.006, vEgo=2.0, brakePressed=1.0, msgValid=0.0)
+    scene = metrics.Scene(Signals(odd), sc)
+    self.assertAlmostEqual(scene.total - scene.travelled[301], 30.0 - 10.0 * 0.008, places=6)
+    # what a build is judged by moves with it: nearer the line needs more braking, and the same in every mode
+    need = lambda at: metrics.build_metrics(Signals(taken_over(at)[1]), taken_over(at)[0], {})["required_decel_peak"]  # noqa: E731
+    self.assertAlmostEqual(need(3.0), need(3.01), places=9)
+    self.assertTrue(need(3.001) > need(3.005) > need(3.009) > need(3.01))
+    sc, arrays, _ = taken_over(3.005)
+    self.assertEqual(set(in_every_mode(sc, arrays, arrays).values()), {"PASS"})
+    self.assertEqual(evaluate(sc, arrays, arrays)["invalid"], [])
+
+
+class TestFlagsAndEndpoints(unittest.TestCase):
+  """A flag that is not a number says nothing; a range is one without a closing speed; the recorded truck's travel
+  to an endpoint follows its own samples; and a learner ends at its last valid message of the window."""
+  A = "a" * 40
+
+  def test_a_flag_that_is_not_a_number_does_not_say_valid(self):
+    t, clean = drive()
+    sc = scenario("lane_keep", t, recorded_commit=self.A)
+
+    def eligible(steps, series=None, flag=None, value=None):
+      out = copy(clean)
+      out["log/carControl/latActive"][:] = 0.0
+      out["log/carControl/latActive"][101:101 + steps] = 1.0
+      if series:
+        out[f"log/{series}/{flag}"][351] = value
+      return out
+    self.assertEqual(round(metrics.recorded_metrics(Signals(eligible(500)), sc)["lane_eligible_s"], 2), 5.0)
+    for series, flag in (("carState", "msgValid"), ("carState", "canValid"), ("carControl", "msgValid"), ("modelV2", "msgValid")):
+      for value in (float("nan"), float("inf"), -float("inf"), 0.0):
+        with self.subTest(series=series, flag=flag, value=value):
+          found = metrics.recorded_metrics(Signals(eligible(500, series, flag, value)), sc)
+          # (not five seconds: the step is not counted, or nothing is known of the lane at all)
+          self.assertFalse(found["lane_eligible_s"] >= 5.0)
+          self.assertTrue(np.isnan(found["lane_offset_abs_p95_m"]))
+          self.assertFalse(bool(metrics.vouched(Signals(eligible(500, series, flag, value)), "log", series)[351]))
+      with self.subTest(series=series, flag=flag, control="1.0, and 501 steps with one flag off"):
+        self.assertEqual(round(metrics.recorded_metrics(Signals(eligible(500, series, flag, 1.0)), sc)["lane_eligible_s"], 2), 5.0)
+        odd = float("nan") if series != "modelV2" else 0.0
+        self.assertEqual(round(metrics.recorded_metrics(Signals(eligible(501, series, flag, odd)), sc)["lane_eligible_s"], 2), 5.0)
+
+  def test_a_range_at_the_takeover_counts_without_a_closing_speed(self):
+    t, clean = drive(6.0, 10.0)
+    sc = {**scenario("stopped_lead", t, recorded_commit=self.A), "takeover_t": 3.001}
+
+    def seen(closing, sent=3.0005):
+      """A vehicle 9 m ahead throughout, and 5 m ahead in one message (`sent`; none for None): by default the one in
+      force at the takeover, between the step before and the moment, with a closing speed or without one."""
+      out = copy(clean)
+      for prefix in ("log", "out"):
+        out[f"{prefix}/radarState/lead0.status"] = np.ones(len(out[f"{prefix}/radarState/t"]))
+        out[f"{prefix}/radarState/lead0.dRel"] = np.full(len(out[f"{prefix}/radarState/t"]), 9.0)
+        out[f"{prefix}/radarState/lead0.vRel"] = np.full(len(out[f"{prefix}/radarState/t"]), -10.0)
+      if sent is None:
+        pass
+      elif abs(sent * 100 - round(sent * 100)) < 1e-6:  # (a step's own message)
+        out["log/radarState/lead0.dRel"][np.isclose(out["log/radarState/t"], sent)] = 5.0
+      else:
+        out = with_sample(out, "log/radarState", sent, **{"lead0.dRel": 5.0, "lead0.vRel": -10.0 if closing is None else -closing})
+      if closing is None:
+        out.pop("log/radarState/lead0.vRel")
+      out = with_sample(out, "log/carState", 3.001, brakePressed=1.0)
+      out["log/carState/brakePressed"][out["log/carState/t"] >= 3.001 - 1e-9] = 1.0
+      return out
+    for closing in (10.0, float("nan"), None):
+      with self.subTest(closing=closing):
+        scene = metrics.Scene(Signals(seen(closing)), sc)
+        self.assertEqual((scene.takeover, scene.takeover_ns, scene.problems), (301, 3_001_000_000, []))
+        found = metrics.build_metrics(Signals(seen(closing)), sc, {})
+        self.assertEqual(found.get("lead_gap_min_m"), 5.0)  # (the nearer range, known with a closing speed or without)
+        self.assertNotEqual(metrics.build_metrics(Signals(seen(closing, None)), sc, {}).get("lead_gap_min_m"), 5.0)
+        # what is needed to stop rests on a closing speed: on this message's own (10 m/s over 5 m), on the others'
+        # where it has none that is a number (10 m/s over 9 m), and on nothing without the column
+        need = {10.0: 10.0, None: None}.get(closing, 10.0 * 10.0 / (2 * 9.0))
+        self.assertEqual("required_decel_peak" in found, need is not None)
+        if need is not None:
+          self.assertAlmostEqual(found["required_decel_peak"], need, places=9)
+    # The range held at the last step is what a build's own travel is taken from there. A build that pulls ahead
+    # of the recording has travelled further by the step after the takeover than by the step before it, and the
+    # message in force is the earlier step's own: only the range held on gives the nearer gap of the two. Without
+    # a closing speed it is the same gap as with one.
+    def ahead(closing, sent):
+      quick = seen(closing, sent)
+      request(quick, np.full(len(quick["out/carControl/t"]), 2.0))
+      self.assertEqual(metrics.Scene(Signals(quick), sc).problems, [])
+      return metrics.build_metrics(Signals(quick), sc, {})["lead_gap_min_m"]
+    with_one = ahead(10.0, 3.0)
+    for closing in (float("nan"), None):
+      with self.subTest(held_on=closing):
+        self.assertAlmostEqual(ahead(closing, 3.0), with_one, places=9)
+    self.assertLess(with_one, ahead(10.0, 2.99) - 0.01)  # (sent a step earlier it is not in force at the takeover)
+
+  def test_the_recorded_trucks_travel_to_an_endpoint_follows_its_samples(self):
+    """The recorded truck rolls at 0.20 m/s, and at 0.10 m/s from a sample between the last step it stands at and
+    the moment it moves off."""
+    t, clean = lead_stop(decel=1.8, speed=15.0, gap=3.05)
+
+    def gap(slower_from=None):
+      out = with_sample(clean, "log/carState", 14.728, vEgo=0.31)
+      at = out["log/carState/t"]
+      out["log/carState/vEgo"][(at >= 13.17 - 1e-9) & (at < 14.728 - 1e-9)] = 0.20
+      out["log/carState/vEgo"][at >= 14.728 - 1e-9] = 0.31
+      if slower_from is not None:
+        out = with_sample(out, "log/carState", slower_from, vEgo=0.10)
+      sc = {**scenario("stopped_lead", t, recorded_commit=self.A), "window": [0.0, 14.9], "rest_t": 13.17, "stop_gap_m": 3.362}
+      scene = metrics.Scene(Signals(out), sc)
+      self.assertEqual((scene.hold_end, scene.hold_ns, scene.problems), (1472, 14_728_000_000, []))
+      return metrics.build_metrics(Signals(out), sc, {})["lead_gap_min_m"]
+    steady = gap()
+    self.assertAlmostEqual(steady, 3.362 - 0.20 * (14.728 - 13.17), places=6)
+    self.assertAlmostEqual(gap(14.724), steady + 0.10 * 0.004, places=6)  # (4 ms of the 8 at half the speed)
+    self.assertAlmostEqual(gap(14.727), steady + 0.10 * 0.001, places=6)
+    scene_like = metrics.Scene(Signals(clean), scenario("stopped_lead", t, recorded_commit=self.A))
+    self.assertEqual(scene_like.covered(5_000_000_000, 5_000_000_000), 0.0)
+    self.assertEqual(scene_like.covered(5_000_000_000, 4_000_000_000), 0.0)
+
+  def test_a_learner_ends_at_its_last_valid_message_of_the_window(self):
+    t, clean = drive()
+    base = copy(clean)
+    base["out/vehicleParameters/angleOffsetDeg"][:] = 0.5
+    sc = {**scenario("lane_keep", t, recorded_commit=self.A), "window": [0.0, float(t[-1]) + 0.005]}
+    self.assertAlmostEqual(float(metrics.make_grid(*sc["window"])[-1]), float(t[-1]), places=9)
+    for name, at, flags, diff in (("after the last step, in the window", 0.004, {}, 2.0), ("at the window's end", 0.005, {}, 2.0),
+                                  ("after the window", 0.006, {}, 0.0), ("in the window, not valid", 0.004, {"msgValid": 0.0}, 0.0)):
+      with self.subTest(case=name):
+        late = with_sample(base, "out/vehicleParameters", float(t[-1]) + at, angleOffsetDeg=2.5, **flags)
+        out, frames = metrics.paired(Signals(base), Signals(late), sc)
+        self.assertAlmostEqual(out["angle_offset_diff_end"], diff, places=9)
+        self.assertEqual(frames["angle_offset_diff_end"], 1)
+        self.assertAlmostEqual(metrics.build_metrics(Signals(late), sc, {})["angle_offset_deg_end"], 0.5 + diff, places=9)

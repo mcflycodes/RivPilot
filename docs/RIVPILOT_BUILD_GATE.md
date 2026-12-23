@@ -536,6 +536,25 @@ off, or the window ends, wherever in a step that moment lies. And two builds hav
 when they have alike everything a window reads of it: where the sample in force when the window begins is not
 valid, the last valid one before it is read, and is compared; so is the recorded curvature.
 
+What is judged of an approach ends at a moment, and nothing a source sent after it is evidence of it: where
+the driver took over between two steps, the radar's message in force at that moment is what the step that
+follows is given, and no later one counts. A hold counts what the recorded truck itself still travels up to
+the moment it ends, as it counts a build's. A step counts towards the time the truck has to have sat in its
+lane only by lane lines, car state and a controller's message that are valid at that step. What the learner
+ends at is what its last valid message says. A range that is not a number counts wherever it is read, the
+last valid message before a window that begins on one that is not valid included. And two builds are held to
+have read alike what a start at the first step is told by, which lies before the window: the frames that
+show what a request was one step before it, and the wheel as it was measured then. A distance the manifest
+names at a takeover is the distance at that moment: what the recorded truck travelled from it to the step
+that stands for it is taken off, by the car's own valid samples, and nothing where the moment is a step's.
+
+A message is valid where its flags say so in numbers: a flag that is not a finite number vouches for nothing,
+and a step that holds such a message is not counted towards the time a lane scenario needs. A range the radar
+gave is a range without a closing speed: it counts for the gap, and what was needed to stop is then not worked
+out from it. What the recorded truck travels to a moment between two steps follows its own valid samples in
+between. A learner's value at the end of a window is what its last valid message of the window said, also one
+after the last step.
+
 Times are whole nanoseconds, as a recording has them, and are counted as such by the worker that cuts the
 window out of the recording and by the comparison alike: a sample exactly at the edge of a window, or at the
 step between the approach and what follows it, is on the side its nanosecond is on, however the time was
@@ -775,7 +794,9 @@ that could not be judged.
 A metric with a limit that has a value for the candidate and none for the baseline is a difference without a
 baseline. In an ordinary run it is a change like any other, to declare or not. Under `--release` the scenario
 is `INVALID`, declared or not: nothing shows the limit was held before, and a declaration does not stand in
-for a baseline that was not measured.
+for a baseline that was not measured. That holds for a limit marked optional as well: it applies wherever its
+metric has a value, so with one for the candidate alone the release is `INVALID`, and with none for either
+build it does not apply.
 
 ### A verdict to release on
 

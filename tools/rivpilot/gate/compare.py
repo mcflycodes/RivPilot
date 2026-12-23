@@ -478,9 +478,12 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
   # the candidate's value differs from and nothing that says the limit was held before: for a release that is
   # a scenario that tests nothing, whatever was declared. (Without a release it stays a difference, to declare
   # or not.)
+  # (The same of a limit marked optional: with a value for the candidate and none for the baseline it applies to
+  # the candidate alone, and nothing shows it was held before. With no value for either it does not apply.)
   if release:
     invalid += [f"{c['metric']} could not be judged (the baseline): for a release no declaration stands in for it"
-                for c in checks if c["on"] == "replay" and c["baseline_status"] == "not judged" and c["status"] != "not judged"]
+                for c in checks if c["on"] == "replay" and ((c["baseline_status"] == "not judged" and c["status"] != "not judged")
+                                                          or (c["baseline_status"] == "not applicable" and c["status"] in ("pass", "fail")))]
   # A rate is taken from frames, not from a frame held on (metrics.steering_metrics). The recording's request is
   # what both builds were replayed against and what a replay is held to: where a rate is held to a limit, it has
   # to rest on its frames the same way.
