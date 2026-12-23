@@ -18539,3 +18539,508 @@ class TestNothingAfterAHoldHasEndedIsInTheGapItEndsWith(unittest.TestCase):
     for end in (13.176, 13.178, 13.1795):
       cases[f"2.7869 m; no moving off, ends {end}; faster for a step"] = (2.7869, {"off": None, "end": end}, builds["faster for a step"], ())
     return cases
+
+
+# (the results in every mode and the figures of the cases of the class below, by the code before a release was asked
+# again of every reading of a stop: frozen at 5c5bca37, the figures to the last digit)
+AS_IT_WAS_BEFORE_A_STOP_WAS_READ_EVERY_WAY: dict[str, tuple[str, tuple[float, float, float, float]]] = {
+  "radar 2.79; ends 13.1785; LATER+SLOWER":
+    ("FFFFPPFF", (2.9988, 2.7738, 4.293115000000013, 1.3406223466848846)),
+  "radar 2.7869; ends 13.1785; LATER+SLOWER":
+    ("FFFFPPFF", (2.9957000000000003, 2.7707, 4.292805000000013, 1.3418616093393023)),
+  "radar 2.7884; ends 13.1785; LATER+SLOWER":
+    ("FFFFPPFF", (2.9972000000000003, 2.7722, 4.2929550000000125, 1.3412616801537436)),
+  "radar 2.7912; ends 13.1785; LATER+SLOWER":
+    ("FFFFPIPI", (3.0, 2.775, 4.293235000000013, 1.3401432464225078)),
+  "radar 2.79; ends 13.1785; SLOWER":
+    ("FFFFPPFF", (2.9988, 2.9988, 4.293115000000013, 1.2871301288559773)),
+  "radar 2.79; ends 13.1785; LATER+GENTLY":
+    ("FFFFPPFF", (2.979, 2.754, 4.293115000000013, 1.3406223466848846)),
+  "radar 2.79; ends 13.1785; LATER+SLOWER+PAIR":
+    ("FFFFPPFF", (2.9987000000000004, 2.7737, 4.293115000000013, 1.3406622871698075)),
+  "radar 2.79; ends 13.1785; LATER":
+    ("FFFFPPFF", (2.78913, 2.56413, 4.293115000000013, 1.3406223466848846)),
+  "radar 2.79; ends 13.1785; GAINS":
+    ("PPFFPPFF", (2.7811220000000003, 2.7811220000000003, 4.293115000000013, 1.2871301288559773)),
+  "radar 2.79; ends 13.1785; LATER+GAINS":
+    ("FFFFPPFF", (2.7811220000000003, 2.556122, 4.293115000000013, 1.3406223466848846)),
+  "radar 2.79; ends 13.1785; the recording's":
+    ("PPFFPPFF", (2.78913, 2.78913, 4.293115000000013, 1.2871301288559773)),
+  "radar 3.01; ends 13.1785; GAINS":
+    ("PPPPPPPP", (3.001122, 3.001122, 4.315115000000012, 1.2452943439976152)),
+  "radar 3.2305; ends 13.1785; LATER+GAINS":
+    ("FFFFPIPI", (3.2216220000000004, 2.996622, 4.337165000000012, 1.2770445443191885)),
+  "radar 2.79 at 13.173; ends 13.1785; LATER+SLOWER":
+    ("FFFFPPFF", (2.9988, 2.7738, 4.293115000000013, 1.3406223466848846)),
+  "radar 2.79 at 13.17; ends 13.1785; LATER+SLOWER":
+    ("FFFFPPFF", (2.9988, 2.7738, 4.293115000000013, 1.3406223466848846)),
+  "named 2.79, radar 2.79; ends 13.1785; LATER+SLOWER":
+    ("FFFFPPFF", (2.9988, 2.7738, 4.293115000000013, 1.3406223466848846)),
+  "named 2.79, radar 2.8; ends 13.1785; LATER+SLOWER":
+    ("FFFFPIPI", (3.00315, 2.77815, 4.293115000000013, 1.3406223466848846)),
+  "B17; ends 13.1785":
+    ("FFFFPIPI", (3.00003, 2.77495, 4.292805000000013, 1.34190162370091)),
+  "B18; ends 13.1785":
+    ("FFFFPIPI", (3.0000400000000003, 2.77504, 4.292804000000013, 1.3418656106680755)),
+  "B17 with 2.78686 m; ends 13.1785":
+    ("FFFFPPFF", (2.99999, 2.7749099999999998, 4.292801000000012, 1.34191763011377)),
+  "radar 3.04, 0.25 m more asked; ends 13.1785; LATER+SLOWER":
+    ("FFFFPPFF", (3.2488, 3.0238, 4.318115000000012, 1.2911975694402935)),
+  "radar 2.79; ends 13.18; LATER+SLOWER":
+    ("FFFFPIPI", (3.0017, 2.7767, 4.293115000000013, 1.3406223466848846)),
+  "radar 2.7869; ends 13.18; LATER+SLOWER":
+    ("FFFFPPFF", (2.9986, 2.7736, 4.292805000000013, 1.3418616093393023)),
+  "radar 2.7884; ends 13.18; LATER+SLOWER":
+    ("FFFFPIPI", (3.0001, 2.7751, 4.2929550000000125, 1.3412616801537436)),
+  "radar 2.7912; ends 13.18; LATER+SLOWER":
+    ("FFFFPIPI", (3.0029, 2.7779, 4.293235000000013, 1.3401432464225078)),
+  "radar 2.79; ends 13.18; SLOWER":
+    ("FFFFPPPP", (3.0017, 3.0017, 4.293115000000013, 1.2871301288559773)),
+  "radar 2.79; ends 13.18; LATER+GENTLY":
+    ("FFFFPPFF", (2.9810000000000003, 2.756, 4.293115000000013, 1.3406223466848846)),
+  "radar 2.79; ends 13.18; LATER+SLOWER+PAIR":
+    ("FFFFPIPI", (3.0016000000000003, 2.7766, 4.293115000000013, 1.3406622871698075)),
+  "radar 2.79; ends 13.18; LATER":
+    ("FFFFPPFF", (2.78913, 2.56413, 4.293115000000013, 1.3406223466848846)),
+  "radar 2.79; ends 13.18; GAINS":
+    ("PPFFPPFF", (2.7811220000000003, 2.7811220000000003, 4.293115000000013, 1.2871301288559773)),
+  "radar 2.79; ends 13.18; LATER+GAINS":
+    ("FFFFPPFF", (2.7811220000000003, 2.556122, 4.293115000000013, 1.3406223466848846)),
+  "radar 2.79; ends 13.18; the recording's":
+    ("PPFFPPFF", (2.78913, 2.78913, 4.293115000000013, 1.2871301288559773)),
+  "radar 3.01; ends 13.18; GAINS":
+    ("PPPPPPPP", (3.001122, 3.001122, 4.315115000000012, 1.2452943439976152)),
+  "radar 3.2305; ends 13.18; LATER+GAINS":
+    ("FFFFPIPI", (3.2216220000000004, 2.996622, 4.337165000000012, 1.2770445443191885)),
+  "radar 2.79 at 13.173; ends 13.18; LATER+SLOWER":
+    ("FFFFPIPI", (3.0017, 2.7767, 4.293115000000013, 1.3406223466848846)),
+  "radar 2.79 at 13.17; ends 13.18; LATER+SLOWER":
+    ("FFFFPPFF", (2.9988, 2.7738, 4.293115000000013, 1.3406223466848846)),
+  "named 2.79, radar 2.79; ends 13.18; LATER+SLOWER":
+    ("FFFFPIPI", (3.0017, 2.7767, 4.293115000000013, 1.3406223466848846)),
+  "named 2.79, radar 2.8; ends 13.18; LATER+SLOWER":
+    ("FFFFPIPI", (3.00315, 2.77815, 4.293115000000013, 1.3406223466848846)),
+  "B17; ends 13.18":
+    ("FFFFPIPI", (3.00003, 2.77495, 4.292805000000013, 1.34190162370091)),
+  "B18; ends 13.18":
+    ("FFFFPIPI", (3.0000400000000003, 2.77504, 4.292804000000013, 1.3418656106680755)),
+  "B17 with 2.78686 m; ends 13.18":
+    ("FFFFPPFF", (2.99999, 2.7749099999999998, 4.292801000000012, 1.34191763011377)),
+  "radar 3.04, 0.25 m more asked; ends 13.18; LATER+SLOWER":
+    ("FFFFPIPI", (3.2517, 3.0267, 4.318115000000012, 1.2911975694402935)),
+  "radar 2.79; to 13.3; LATER+SLOWER":
+    ("FFFFPIPI", (3.0017, 2.7767, 4.293115000000013, 1.3406223466848846)),
+  "radar 2.7869; to 13.3; LATER+SLOWER":
+    ("FFFFPPFF", (2.9986, 2.7736, 4.292805000000013, 1.3418616093393023)),
+  "radar 2.7884; to 13.3; LATER+SLOWER":
+    ("FFFFPIPI", (3.0001, 2.7751, 4.2929550000000125, 1.3412616801537436)),
+  "radar 2.7912; to 13.3; LATER+SLOWER":
+    ("FFFFPIPI", (3.0029, 2.7779, 4.293235000000013, 1.3401432464225078)),
+  "radar 2.79; to 13.3; SLOWER":
+    ("FFFFPPPP", (3.0017, 3.0017, 4.293115000000013, 1.2871301288559773)),
+  "radar 2.79; to 13.3; LATER+GENTLY":
+    ("FFFFPPFF", (2.9810000000000003, 2.756, 4.293115000000013, 1.3406223466848846)),
+  "radar 2.79; to 13.3; LATER+SLOWER+PAIR":
+    ("FFFFPIPI", (3.0016000000000003, 2.7766, 4.293115000000013, 1.3406622871698075)),
+  "radar 2.79; to 13.3; LATER":
+    ("FFFFPPFF", (2.78913, 2.56413, 4.293115000000013, 1.3406223466848846)),
+  "radar 2.79; to 13.3; GAINS":
+    ("FFFFPPFF", (2.7811220000000003, 2.7811220000000003, 4.293115000000013, 1.2871301288559773)),
+  "radar 2.79; to 13.3; LATER+GAINS":
+    ("FFFFPPFF", (2.7811220000000003, 2.556122, 4.293115000000013, 1.3406223466848846)),
+  "radar 2.79; to 13.3; the recording's":
+    ("PPFFPPFF", (2.78913, 2.78913, 4.293115000000013, 1.2871301288559773)),
+  "radar 3.01; to 13.3; GAINS":
+    ("FFFFPPPP", (3.001122, 3.001122, 4.315115000000012, 1.2452943439976152)),
+  "radar 3.2305; to 13.3; LATER+GAINS":
+    ("FFFFPIPI", (3.2216220000000004, 2.996622, 4.337165000000012, 1.2770445443191885)),
+  "radar 2.79 at 13.173; to 13.3; LATER+SLOWER":
+    ("FFFFPIPI", (3.0017, 2.7767, 4.293115000000013, 1.3406223466848846)),
+  "radar 2.79 at 13.17; to 13.3; LATER+SLOWER":
+    ("FFFFPPFF", (2.9988, 2.7738, 4.293115000000013, 1.3406223466848846)),
+  "named 2.79, radar 2.79; to 13.3; LATER+SLOWER":
+    ("FFFFPIPI", (3.0017, 2.7767, 4.293115000000013, 1.3406223466848846)),
+  "named 2.79, radar 2.8; to 13.3; LATER+SLOWER":
+    ("FFFFPIPI", (3.00315, 2.77815, 4.293115000000013, 1.3406223466848846)),
+  "B17; to 13.3":
+    ("FFFFPIPI", (3.00003, 2.77495, 4.292805000000013, 1.34190162370091)),
+  "B18; to 13.3":
+    ("FFFFPIPI", (3.0000400000000003, 2.77504, 4.292804000000013, 1.3418656106680755)),
+  "B17 with 2.78686 m; to 13.3":
+    ("FFFFPPFF", (2.99999, 2.7749099999999998, 4.292801000000012, 1.34191763011377)),
+  "radar 3.04, 0.25 m more asked; to 13.3; LATER+SLOWER":
+    ("FFFFPIPI", (3.2517, 3.0267, 4.318115000000012, 1.2911975694402935)),
+  "named 2.79, rest 13.171, no moving off; ends 13.1795; LATER+SLOWER":
+    ("FFFFPIPI", (3.00199, 2.77699, 4.292991000000013, 1.3411177769631168)),
+  "named 2.7869, rest 13.171, no moving off; ends 13.1795; LATER+SLOWER":
+    ("FFFFPPFF", (2.9988900000000003, 2.77389, 4.292681000000013, 1.3423579561555499)),
+  "named 3.23, rest 13.171, no moving off; ends 13.1795; LATER":
+    ("FFFFPPPP", (3.227535, 3.002535, 4.336991000000013, 1.2771724118782448)),
+  "named 3.23, rest 13.171, no moving off; ends 13.1795; GAINS":
+    ("PPPPPPPP", (3.219443, 3.219443, 4.336991000000013, 1.2385462340639315)),
+  "named 2.7869, rest 13.175, no moving off; ends 13.1795; LATER+SLOWER+PAIR":
+    ("FFFFPIPI", (3.0000450000000005, 2.77495, 4.292805000000013, 1.34190162370091)),
+  "named 2.79, rest 13.171, no moving off; ends 13.18; LATER+SLOWER":
+    ("FFFFPPFF", (2.9990900000000003, 2.77409, 4.292991000000013, 1.3411177769631168)),
+  "named 2.7869, rest 13.171, no moving off; ends 13.18; LATER+SLOWER":
+    ("FFFFPPFF", (2.9959900000000004, 2.7709900000000003, 4.292681000000013, 1.3423579561555499)),
+  "named 3.23, rest 13.171, no moving off; ends 13.18; LATER":
+    ("FFFFPPPP", (3.22739, 3.00239, 4.336991000000013, 1.2771724118782448)),
+  "named 3.23, rest 13.171, no moving off; ends 13.18; GAINS":
+    ("PPPPPPPP", (3.2192700000000003, 3.2192700000000003, 4.336991000000013, 1.2385462340639315)),
+  "named 2.7869, rest 13.175, no moving off; ends 13.18; LATER+SLOWER+PAIR":
+    ("FFFFPPFF", (2.99705, 2.77205, 4.292805000000013, 1.34190162370091)),
+  "named 2.79, rest 13.171, no moving off; to 13.3; LATER+SLOWER":
+    ("FFFFPPFF", (2.9990900000000003, 2.77409, 4.292991000000013, 1.3411177769631168)),
+  "named 2.7869, rest 13.171, no moving off; to 13.3; LATER+SLOWER":
+    ("FFFFPPFF", (2.9959900000000004, 2.7709900000000003, 4.292681000000013, 1.3423579561555499)),
+  "named 3.23, rest 13.171, no moving off; to 13.3; LATER":
+    ("FFFFPIPI", (3.19259, 2.96759, 4.336991000000013, 1.2771724118782448)),
+  "named 3.23, rest 13.171, no moving off; to 13.3; GAINS":
+    ("FFFFPPPP", (3.17619, 3.17619, 4.336991000000013, 1.2385462340639315)),
+}
+
+
+class TestAStopIsClearedForAReleaseTheSameWhereverItsWindowEnds(unittest.TestCase):
+  """One completed stop, in windows that hold it to the moment the recorded truck moves off and end at different
+  moments after that, or that end while the truck still stands: what the windows measure of it may differ by
+  where their last step lies (a message of the radar after the last step, a rest between two steps), and
+  whether a release is cleared does not.
+
+  The figures are left as they are: what a window measures is what it measured before. A release that the
+  window's own figures would clear is asked again of the same stop read by the times themselves, and read as
+  the window that ends where the truck moves off measures it (metrics.clearance_readings). Refused in one, it
+  is not cleared. So nothing is cleared that was not, and nothing a window refuses is turned into anything else.
+
+  The fixture is the stop of the two classes above: the truck slows to 0.31 m/s and is at 0.29 m/s, which is a
+  rest, from one moment to another. SLOWER is a build that is 0.002 m/s slower from each step of 11.72 s on,
+  0.29 m/s by 13.17 s: `behind` is how far behind the recording that puts it, worked out here."""
+  A = "a" * 40
+  COMMITS = {"baseline": A, "candidate": "b" * 40}
+  EARLIER = TestNothingAfterAHoldHasEndedIsInTheGapItEndsWith
+  HOLD = TestWhereAHoldEndsTheGapIsOfThatMomentAndARadarMessageOfItsOwn
+  STOP = TestTheGapAStopEndsWithIsReckonedFromTheRestToWhereTheHoldEnds
+  LATER, SLOWER, GENTLY = EARLIER.LATER, EARLIER.SLOWER, EARLIER.GENTLY
+  GAINS = (((12.9, 16.0, 0.30),),)  # (0.002 m/s faster from each step of 12.9 s on)
+  ORDER = EARLIER.ORDER
+  RELEASE, STRICT_RELEASE = 5, 7    # (where the eight letters have a release with everything declared: not strict, and strict)
+  WINDOWS: dict[str, dict] = {"ends 0.5 ms after the moving off": {"end": 13.1785}, "ends at the step after": {"end": 13.18}, "to 13.3 s": {}}
+  SETTINGS = {"min_stop_gap_m": 3.0}
+
+  @staticmethod
+  def behind(at):
+    return 0.002 * sum(max(at - (11.72 + 0.01 * i), 0.0) for i in range(145))
+
+  def stop(self, **how):
+    return self.HOLD("test_the_braking_is_as_it_was").brief(**how)
+
+  def build(self, base, parts):
+    return self.STOP.asked(base, *self.EARLIER.spans(parts))
+
+  def judged(self, sc, base, parts, manifest_extra=None):
+    """(the first letter of the result in every mode: not declared and declared, by not strict and strict, by not
+    for release and for release; the results by mode)"""
+    cand = self.build(base, parts)
+    results = {(bool(d), s, r): evaluate(sc, base, cand, declared=d, strict=s, release=r, commits=self.COMMITS, manifest_extra=manifest_extra)
+               for d, s, r in EVERY_MODE}
+    return "".join(results[mode]["verdict"][0] for mode in self.ORDER), results
+
+  def release(self, sc, base, parts, strict=False):
+    return evaluate(sc, base, self.build(base, parts), declared=EVERYTHING, strict=strict, release=True, commits=self.COMMITS)["verdict"][0]
+
+  def figures(self, sc, base, parts):
+    """(the gap by the figure, the gap with what was let go put back, the time to the vehicle, the braking needed)"""
+    return self.EARLIER("test_the_braking_is_as_it_was").gaps(sc, base, parts)
+
+  def readings(self, sc, base, parts):
+    """(reading: (the gap, the gap with what was let go put back))"""
+    read = metrics.clearance_readings(Signals(self.build(base, parts)), sc, self.SETTINGS)
+    return {name: (of["lead_gap_min_m"], of["with"]["lead_gap_min_m"]) for name, of in read.items()}
+
+  def test_the_radars_message_at_the_rest_with_no_gap_named(self):
+    """The truck is at rest from 13.175 s and moves off at 13.178 s. No gap is named, and the radar's message at
+    the rest shows the vehicle 2.79 m off. A build gains 0.225 m that the four seconds let go of and is then
+    slower: 0.2117 m behind at 13.17 s, 0.2088 m at 13.16 s.
+
+    Where the window ends 0.5 ms after the moving off its last step is 13.17 s, and the message, sent after
+    it, is counted there with what the build had as far back as 13.16 s: 2.9988 m. Where the window goes on
+    the message is counted at 13.18 s and has what the build had at 13.17 s: 3.0017 m, and 2.7767 m with
+    what was let go put back, which is no release. Both figures stand. (The shorter window's was a miss the
+    baseline has as well, known, and the release passed.) Read by the times the shorter window has the
+    3.0017 m of the longer one, and the longer one read to the moving off has the 2.9988 m of the shorter:
+    there is no release in any of them."""
+    build = (*self.LATER, *self.SLOWER)
+    self.assertAlmostEqual(self.behind(13.17), 0.2117, places=12)
+    self.assertAlmostEqual(self.behind(13.16), 0.2088, places=12)
+    for window, where in self.WINDOWS.items():
+      with self.subTest(window=window):
+        short = where.get("end", 13.3) < 13.18
+        sc, base = self.stop(shown=((13.175, 2.79),), **where)
+        gap, with_it, _, _ = self.figures(sc, base, build)
+        self.assertAlmostEqual(gap, 2.79 + self.behind(13.16 if short else 13.17), places=9)
+        self.assertAlmostEqual(with_it, gap - 0.225, places=9)
+        read = self.readings(sc, base, build)
+        self.assertEqual(sorted(read), ["as measured", "by the times", "to the moving off"] if short else ["as measured", "to the moving off"])
+        self.assertEqual(read["as measured"], (gap, with_it))
+        other = read["by the times" if short else "to the moving off"]
+        self.assertAlmostEqual(other[0], 2.79 + self.behind(13.17 if short else 13.16), places=9)
+        self.assertAlmostEqual(other[1], other[0] - 0.225, places=9)
+        if short:
+          self.assertEqual(read["to the moving off"], read["as measured"])  # (the window that ends at the moving off measures what this one does)
+        letters, results = self.judged(sc, base, build)
+        self.assertEqual(letters, "FFFFPIFF" if short else "FFFFPIPI")
+        result = results[(True, False, True)]
+        self.assertEqual((result["verdict"], result["invalid"], result["moved"], result["bounds"]), ("INVALID", [], [], "KNOWN" if short else "PASS"))
+        self.assertEqual(len(result["inconclusive"]), 1)
+        self.assertEqual("with each message of the radar, the rest and each step of the hold taken at its own time" in result["inconclusive"][0], short)
+        self.assertIn("whatever is declared", result["inconclusive"][0])
+        # (and without a release the figures say what they said)
+        self.assertEqual([results[(True, False, False)][key] for key in ("verdict", "inconclusive")], ["PASS", []])
+
+  def test_three_metres_by_either_reading(self):
+    """The same stop by what the radar's message shows. By the times the gap is three metres from 2.7883 m on,
+    and as the window that ends at the moving off measures it from 2.7912 m on. Under both, it is a miss the
+    baseline has as well in every reading and every window: known, and a release that is not strict passes
+    as it did. From the first on there is none in any window, and in strict mode there is none at all."""
+    build = (*self.LATER, *self.SLOWER)
+    self.assertAlmostEqual(3.0 - self.behind(13.17), 2.7883, places=12)
+    self.assertAlmostEqual(3.0 - self.behind(13.16), 2.7912, places=12)
+    expected = {2.7869: ("FFFFPPFF", "FFFFPPFF"), 2.788299: ("FFFFPPFF", "FFFFPPFF"), 2.788301: ("FFFFPIFF", "FFFFPIPI"),
+                2.791199: ("FFFFPIFF", "FFFFPIPI"), 2.791201: ("FFFFPIPI", "FFFFPIPI")}
+    for shows, (in_short, in_long) in expected.items():
+      for window, where in self.WINDOWS.items():
+        with self.subTest(shows=shows, window=window):
+          sc, base = self.stop(shown=((13.175, shows),), **where)
+          self.assertEqual(self.judged(sc, base, build)[0], in_short if where.get("end", 13.3) < 13.18 else in_long)
+
+  def test_a_build_that_let_nothing_go(self):
+    """The slower build alone, with nothing gained and let go: 2.9988 m in the shorter window, a miss that is
+    known, and 3.0017 m in the longer one. A release that is not strict passes in both, as it did: no reading
+    refuses it. In strict mode the shorter window fails the known miss, and the longer one, which read to
+    the moving off has that miss, is not cleared either. With the vehicle 2.80 m off both readings have
+    three metres and every release passes in every window."""
+    for shows, (in_short, in_long) in {2.79: ("FFFFPPFF", "FFFFPPPI"), 2.80: ("FFFFPPPP", "FFFFPPPP")}.items():
+      for window, where in self.WINDOWS.items():
+        with self.subTest(shows=shows, window=window):
+          sc, base = self.stop(shown=((13.175, shows),), **where)
+          letters, results = self.judged(sc, base, self.SLOWER)
+          self.assertEqual(letters, in_short if where.get("end", 13.3) < 13.18 else in_long)
+          if letters[self.STRICT_RELEASE] == "I":
+            self.assertIn("as the baseline does, which strict mode fails", results[(True, True, True)]["inconclusive"][0])
+            self.assertIn("in the window that ends where the recorded truck moves off", results[(True, True, True)]["inconclusive"][0])
+
+  def test_a_gap_that_is_named_beside_the_radars_message(self):
+    """2.79 m named at the rest, and the radar's message at the rest. The message is a measurement of its own with
+    the gap named or not: showing 2.79 m it is the nearest, and the stop is as with no gap named. Showing
+    2.80 m it is not: the gap the hold ends with is, 3.00315 m, in every window and by every reading."""
+    build = (*self.LATER, *self.SLOWER)
+    for window, where in self.WINDOWS.items():
+      with self.subTest(window=window):
+        short = where.get("end", 13.3) < 13.18
+        sc, base = self.stop(gap=2.79, shown=((13.175, 2.79),), **where)
+        self.assertAlmostEqual(self.figures(sc, base, build)[0], 2.79 + self.behind(13.16 if short else 13.17), places=9)
+        self.assertEqual(self.judged(sc, base, build)[0], "FFFFPIFF" if short else "FFFFPIPI")
+        sc, base = self.stop(gap=2.79, shown=((13.175, 2.80),), **where)
+        self.assertAlmostEqual(self.figures(sc, base, build)[0], 2.79 - 0.29 * 0.003 + self.behind(13.17) + 0.29 * 0.008, places=9)
+        self.assertEqual({round(gap, 9) for gap, _ in self.readings(sc, base, build).values()}, {3.00315})
+        self.assertEqual(self.judged(sc, base, build)[0], "FFFFPIPI")
+
+  def test_a_gap_named_alone_with_the_rest_between_two_steps_and_no_moving_off(self):
+    """The truck is at rest from 13.171 s to the window's end, creeping at 0.29 m/s, and the build stands: it is
+    0.29 m/s slower. The gap is the same from the rest on, 2.79 m and the 0.21199 m the build is behind at
+    13.171 s: 3.00199 m, and 2.77699 m with what was let go put back. No release.
+
+    A window that ends before 13.18 s measures that. One that goes on counts the rest at the step of 13.18 s,
+    with the room there, 2.61 mm less by the truck's creep, and with what the build had at 13.17 s, before
+    the rest and before it stood: 2.99909 m, a miss the baseline has as well, and the release passed. Read
+    by the times the step has what the build has at it, and the gap is the 3.00199 m again: no release in
+    any window. With 2.7869 m named the gap is under three metres in every reading: known, as it was."""
+    build = (*self.LATER, *self.SLOWER)
+    self.assertAlmostEqual(self.behind(13.171), 0.21199, places=12)
+    for end in (13.175, 13.1795, 13.18, 13.185, 13.3):
+      with self.subTest(end=end):
+        sc, base = self.stop(gap=2.79, rest=13.171, off=None, end=end)
+        gap, with_it, _, _ = self.figures(sc, base, build)
+        read = self.readings(sc, base, build)
+        if end < 13.18:
+          self.assertAlmostEqual(gap, 2.79 + self.behind(13.171), places=9)
+          self.assertEqual(sorted(read), ["as measured"])
+        else:
+          self.assertAlmostEqual(gap, 2.79 - 0.29 * 0.009 + self.behind(13.17), places=9)
+          self.assertEqual(sorted(read), ["as measured", "by the times"])
+          self.assertAlmostEqual(read["by the times"][0], 2.79 + self.behind(13.171), places=9)
+          self.assertAlmostEqual(read["by the times"][1], 2.79 + self.behind(13.171) - 0.225, places=9)
+        self.assertAlmostEqual(with_it, gap - 0.225, places=9)
+        self.assertEqual(self.judged(sc, base, build)[0], "FFFFPIPI" if end < 13.18 else "FFFFPIFF")
+        sc, base = self.stop(gap=2.7869, rest=13.171, off=None, end=end)
+        self.assertEqual(self.judged(sc, base, build)[0], "FFFFPPFF")
+        # (three metres by the times: 2.78801 m named)
+        for named, cleared in ((2.788009, "P"), (2.788011, "I")):
+          sc, base = self.stop(gap=named, rest=13.171, off=None, end=end)
+          self.assertEqual(self.release(sc, base, build), cleared, named)
+
+  def test_the_rest_itself_where_ground_is_taken_off_in_its_step(self):
+    """The same with the rest at 13.175 s, 2.7869 m named, and the build 0.01 m/s faster for the one step of 9.17 s.
+    Four seconds after, in the step the rest lies in, that 0.1 mm is taken off again: half of it by the rest,
+    all of it by the step after. A window that ends at 13.1795 s has the gap the hold ends with there,
+    3.000045 m, and no release. One that goes on had 2.99705 m by the step after the rest and passed. By
+    the times the rest has its own gap, with what the build has at that moment: three metres and no more, and
+    no release."""
+    build = (*self.LATER, *self.SLOWER, *self.EARLIER.pair(9.17, 1.10))
+    at_the_rest = 2.7869 + self.behind(13.175) - 0.01 * 0.005
+    self.assertAlmostEqual(at_the_rest, 3.0, places=12)
+    for end, measured in ((13.1795, 3.000045), (13.18, 2.99705), (13.19, 2.99705)):
+      with self.subTest(end=end):
+        sc, base = self.stop(gap=2.7869, rest=13.175, off=None, end=end)
+        self.assertAlmostEqual(self.figures(sc, base, build)[0], measured, places=9)
+        if end >= 13.18:
+          self.assertAlmostEqual(self.readings(sc, base, build)["by the times"][0], at_the_rest, places=9)
+        self.assertEqual(self.judged(sc, base, build)[0], "FFFFPIPI" if end < 13.18 else "FFFFPIFF")
+        # (a tenth of a millimetre less at the rest, and it is under three metres by every reading: known)
+        sc, base = self.stop(gap=2.7868, rest=13.175, off=None, end=end)
+        self.assertEqual(self.release(sc, base, build), "P")
+
+  def test_the_readings_are_those_of_every_window_that_holds_the_stop(self):
+    """Builds that are faster and slower by turns, the rest and the moving off in one step or in two, the steps
+    as they are or half a step off, and the radar's message at the rest showing the vehicle just over and just
+    under where the gap is three metres. In every window that holds the stop to the moving off:
+
+    - read by the times, and read to the moving off, the gap is the same number, by the figure and with what
+      was let go put back (where a window has no other reading of a kind, what it measures is that reading);
+    - a release that is not strict is cleared in all of them or in none, and so is a strict one;
+    - and by the times the gap is the one a reference has that follows what the build asked for to the moments
+      around the message and to the moving off (the class above), where the rest and the moving off lie in
+      one step of a window whose steps are as they are."""
+    builds: dict[str, tuple] = {
+      "gains and lets go, slower": (*self.LATER, *self.SLOWER),
+      "gains and lets go, slower, faster for the step of 9.17 s": (*self.LATER, *self.SLOWER, *self.EARLIER.pair(9.17, 1.10)),
+      "gains and lets go, slower, slower for the step of 9.17 s": (*self.LATER, *self.GENTLY, *self.EARLIER.pair(9.17, -1.10)),
+      "gains and lets go, 0.20 m/s slower": (*self.LATER, *self.GENTLY),
+      "slower": self.SLOWER,
+      "gains at the end": self.GAINS,
+      "gains and lets go, gains at the end": (*self.LATER, *self.GAINS)}
+    layouts = ((0.0, 13.175, 13.178, (13.1785, 13.18, 13.3)), (0.005, 13.176, 13.179, (13.1795, 13.185, 13.3)), (0.0, 13.171, 13.174, (13.1745, 13.18, 13.3)),
+               (0.0, 13.171, 13.185, (13.1855, 13.19, 13.3)))
+    refused = cleared = 0
+    for name, build in builds.items():
+      for start, rest, off, ends in layouts:
+        # (how much nearer than the radar shows the build is by the longest window's figure, to put three metres there)
+        sc, base = self.stop(shown=((rest, 3.5),), rest=rest, off=off, start=start)
+        nearer = 3.5 - self.figures(sc, base, build)[0]
+        for over in (0.0005, -0.0005, 0.004, -0.004):
+          shows = round(3.0 + nearer + over, 6)
+          with self.subTest(build=name, start=start, rest=rest, off=off, shows=shows):
+            by_times, to_the_moving_off, letters = [], [], []
+            for end in ends:
+              sc, base = self.stop(shown=((rest, shows),), rest=rest, off=off, start=start, end=end)
+              read = self.readings(sc, base, build)
+              by_times.append(read.get("by the times", read["as measured"]))
+              to_the_moving_off.append(read.get("to the moving off", read["as measured"]))
+              letters.append(self.release(sc, base, build) + self.release(sc, base, build, strict=True))
+              if start == 0.0 and (rest, off) == (13.175, 13.178) and "gains at the end" not in name:
+                # (the message lies between 13.17 s and the moving off; the gap the hold ends with is the other gap there is)
+                along = {at: self.EARLIER.reference(sc, build, at, self.EARLIER.ends(sc, at)) for at in (13.17, 13.178)}
+                for which in (0, 1):
+                  self.assertAlmostEqual(by_times[-1][which], min(shows - max(along[13.17][which], along[13.178][which]),
+                                                                  shows - 0.29 * 0.003 - along[13.178][which]), places=9)
+            for other in by_times[1:]:
+              self.assertAlmostEqual(other[0], by_times[0][0], places=12)
+              self.assertAlmostEqual(other[1], by_times[0][1], places=12)
+            for other in to_the_moving_off[1:]:
+              self.assertAlmostEqual(other[0], to_the_moving_off[0][0], places=12)
+              self.assertAlmostEqual(other[1], to_the_moving_off[0][1], places=12)
+            self.assertEqual(len({pair[0] for pair in letters}), 1, letters)
+            self.assertEqual(len({pair[1] == "P" for pair in letters}), 1, letters)
+            refused += letters[0][0] != "P"
+            cleared += letters[0][0] == "P"
+    # (both happen: the sweep is over stops that are cleared and stops that are not)
+    self.assertGreater(min(refused, cleared), 20)
+
+  def test_a_limit_the_scenario_sets_is_asked_of_every_reading(self):
+    """A scenario that wants a quarter of a metre more than the three: the radar's message shows 3.04 m. The shorter
+    window has 3.2488 m, which misses 3.25 m as the baseline does: known, and the release passed. The longer
+    one has 3.2517 m, which meets it, and 3.0267 m with what was let go put back, which does not: no release.
+    The shorter one read by the times has that too."""
+    build = (*self.LATER, *self.SLOWER)
+    more = {"bounds": {"stopped_lead": {"lead_clearance_min_m": {"min": 0.25}}}}
+    for window, where in self.WINDOWS.items():
+      with self.subTest(window=window):
+        short = where.get("end", 13.3) < 13.18
+        sc, base = self.stop(shown=((13.175, 3.04),), **where)
+        self.assertAlmostEqual(self.figures(sc, base, build)[0], 3.04 + self.behind(13.16 if short else 13.17), places=9)
+        letters, results = self.judged(sc, base, build, manifest_extra=more)
+        self.assertEqual(letters, "FFFFPIFF" if short else "FFFFPIPI")
+        self.assertIn("misses the scenario's limit", results[(True, False, True)]["inconclusive"][0])
+
+  def test_where_there_is_one_reading_nothing_is_asked_twice(self):
+    """A rest on a step with no moving off, and a message of the radar on a step: what the window measures is the
+    only reading. And what was let go is asked for as it was, by the two names it has."""
+    build = (*self.LATER, *self.SLOWER)
+    sc, base = self.stop(gap=2.7869, rest=13.17, off=None, end=13.19)
+    self.assertEqual(sorted(self.readings(sc, base, build)), ["as measured"])
+    sc, base = self.stop(shown=((13.17, 2.79),), rest=13.17, off=None, end=13.19)
+    self.assertEqual(sorted(self.readings(sc, base, build)), ["as measured"])
+    self.assertEqual(sorted(metrics.with_what_was_let_go(Signals(self.build(base, build)), sc, self.SETTINGS)), ["lead_clearance_min_m", "lead_gap_min_m"])
+    sc, base = self.stop(shown=((13.175, 2.79),), end=13.1785)
+    self.assertEqual(sorted(metrics.with_what_was_let_go(Signals(self.build(base, build)), sc, self.SETTINGS)), ["lead_clearance_min_m", "lead_gap_min_m"])
+
+  def test_nothing_is_cleared_that_was_not_and_every_figure_is_as_it_was(self):
+    """The stops above and round 18's, in every mode, against what the code before said of them (frozen at
+    5c5bca37): every figure is the same to the last digit, the gap, the gap with what was let go put back, the
+    time to the vehicle and the braking needed. Every result is the same letter, or was a pass for a release
+    and is INVALID. None that was refused is anything else, and nothing but a release changes."""
+    cases = self.cases()
+    self.assertEqual(sorted(cases), sorted(AS_IT_WAS_BEFORE_A_STOP_WAS_READ_EVERY_WAY))
+    withheld = 0
+    for name, (how, parts, more) in cases.items():
+      with self.subTest(case=name):
+        sc, base = self.stop(**how)
+        letters_before, figures_before = AS_IT_WAS_BEFORE_A_STOP_WAS_READ_EVERY_WAY[name]
+        self.assertEqual(self.figures(sc, base, parts), figures_before)
+        letters = self.judged(sc, base, parts, manifest_extra=more)[0]
+        for place, (before, now) in enumerate(zip(letters_before, letters, strict=True)):
+          self.assertTrue(now == before or (before == "P" and now == "I" and self.ORDER[place][2]), (letters_before, letters))
+        withheld += letters != letters_before
+    self.assertEqual(withheld, sum(1 for name in cases if name in self.WITHHELD))
+
+  # (the cases of the pins in which a release that passed is withheld now)
+  WITHHELD = frozenset((
+    "radar 2.79; ends 13.1785; LATER+SLOWER", "radar 2.7884; ends 13.1785; LATER+SLOWER", "radar 2.79; ends 13.18; SLOWER", "radar 2.79; to 13.3; SLOWER",
+    "radar 2.79; ends 13.1785; LATER+SLOWER+PAIR", "radar 2.79 at 13.173; ends 13.1785; LATER+SLOWER", "named 2.79, radar 2.79; ends 13.1785; LATER+SLOWER",
+    "named 2.79, rest 13.171, no moving off; ends 13.18; LATER+SLOWER", "named 2.79, rest 13.171, no moving off; to 13.3; LATER+SLOWER",
+    "named 2.7869, rest 13.175, no moving off; ends 13.18; LATER+SLOWER+PAIR", "radar 3.04, 0.25 m more asked; ends 13.1785; LATER+SLOWER"))
+
+  @classmethod
+  def cases(cls) -> dict[str, tuple[dict, tuple, dict | None]]:
+    builds: dict[str, tuple] = {"LATER+SLOWER": (*cls.LATER, *cls.SLOWER), "SLOWER": cls.SLOWER, "LATER+GENTLY": (*cls.LATER, *cls.GENTLY),
+                                "LATER+SLOWER+PAIR": (*cls.LATER, *cls.SLOWER, *cls.EARLIER.pair(9.17, 1.10)), "LATER": cls.LATER, "GAINS": cls.GAINS,
+                                "LATER+GAINS": (*cls.LATER, *cls.GAINS), "the recording's": ()}
+    windows: dict[str, dict] = {"ends 13.1785": {"end": 13.1785}, "ends 13.18": {"end": 13.18}, "to 13.3": {}}
+    cases: dict[str, tuple[dict, tuple, dict | None]] = {}
+    for window, where in windows.items():
+      for shows in (2.79, 2.7869, 2.7884, 2.7912):
+        cases[f"radar {shows}; {window}; LATER+SLOWER"] = ({"shown": ((13.175, shows),), **where}, builds["LATER+SLOWER"], None)
+      for build in ("SLOWER", "LATER+GENTLY", "LATER+SLOWER+PAIR", "LATER", "GAINS", "LATER+GAINS", "the recording's"):
+        cases[f"radar 2.79; {window}; {build}"] = ({"shown": ((13.175, 2.79),), **where}, builds[build], None)
+      cases[f"radar 3.01; {window}; GAINS"] = ({"shown": ((13.175, 3.01),), **where}, builds["GAINS"], None)
+      cases[f"radar 3.2305; {window}; LATER+GAINS"] = ({"shown": ((13.175, 3.2305),), **where}, builds["LATER+GAINS"], None)
+      cases[f"radar 2.79 at 13.173; {window}; LATER+SLOWER"] = ({"shown": ((13.173, 2.79),), **where}, builds["LATER+SLOWER"], None)
+      cases[f"radar 2.79 at 13.17; {window}; LATER+SLOWER"] = ({"shown": ((13.17, 2.79),), **where}, builds["LATER+SLOWER"], None)
+      cases[f"named 2.79, radar 2.79; {window}; LATER+SLOWER"] = ({"gap": 2.79, "shown": ((13.175, 2.79),), **where}, builds["LATER+SLOWER"], None)
+      cases[f"named 2.79, radar 2.8; {window}; LATER+SLOWER"] = ({"gap": 2.79, "shown": ((13.175, 2.80),), **where}, builds["LATER+SLOWER"], None)
+      cases[f"B17; {window}"] = ({"gap": 2.7869, **where}, builds["LATER+SLOWER+PAIR"], None)
+      cases[f"B18; {window}"] = ({"gap": 2.78689, **where}, builds["LATER+SLOWER"], None)
+      cases[f"B17 with 2.78686 m; {window}"] = ({"gap": 2.78686, **where}, builds["LATER+SLOWER+PAIR"], None)
+      cases[f"radar 3.04, 0.25 m more asked; {window}; LATER+SLOWER"] = ({"shown": ((13.175, 3.04),), **where}, builds["LATER+SLOWER"],
+                                                                         {"bounds": {"stopped_lead": {"lead_clearance_min_m": {"min": 0.25}}}})
+    for end in (13.1795, 13.18, 13.3):
+      window = f"ends {end}" if end < 13.3 else "to 13.3"
+      standing = {"rest": 13.171, "off": None, "end": end}
+      for named in (2.79, 2.7869):
+        cases[f"named {named}, rest 13.171, no moving off; {window}; LATER+SLOWER"] = ({"gap": named, **standing}, builds["LATER+SLOWER"], None)
+      cases[f"named 3.23, rest 13.171, no moving off; {window}; LATER"] = ({"gap": 3.23, **standing}, builds["LATER"], None)
+      cases[f"named 3.23, rest 13.171, no moving off; {window}; GAINS"] = ({"gap": 3.23, **standing}, builds["GAINS"], None)
+      if end < 13.3:
+        cases[f"named 2.7869, rest 13.175, no moving off; {window}; LATER+SLOWER+PAIR"] = ({"gap": 2.7869, "rest": 13.175, "off": None, "end": end},
+                                                                                          builds["LATER+SLOWER+PAIR"], None)
+    return cases

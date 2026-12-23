@@ -486,7 +486,8 @@ GAP, CLEARANCE = "lead_gap_min_m", "lead_clearance_min_m"
 RELEASE_GAP_M = 3.0
 
 
-def clearance_unsaid(checks: list[dict], figures: Mapping, cand: Signals, scenario: Mapping, settings: Mapping) -> list[str]:
+def clearance_unsaid(checks: list[dict], figures: Mapping, cand: Signals, scenario: Mapping, settings: Mapping,
+                     with_it: Mapping | None = None) -> list[str]:
   """Why the gap behind a vehicle is not one a release can rest on: what the figures say of it holds only
   without the way forward that they let go of (metrics.with_what_was_let_go).
 
@@ -508,11 +509,13 @@ def clearance_unsaid(checks: list[dict], figures: Mapping, cand: Signals, scenar
 
   Where what was let go cannot be reckoned the answer is not yes. Nothing is asked of a gap that is under three
   metres by the figure and whose limit is missed: that is out of bounds by itself, failed or known as in any
-  run (see the module's text for what that leaves)."""
+  run (see the module's text for what that leaves).
+
+  with_it: the figures with the way put back, where they are at hand (another reading of the gap: see
+  clearance_read_otherwise). Else they are worked out from the candidate's replay."""
   out = []
   gap = figures.get(GAP, math.nan)
   held_to = {check["metric"]: check for check in checks if check["on"] == "replay" and check["metric"] in (CLEARANCE, GAP)}
-  with_it = None
   three_said = False  # (the three metres are said once, with the first of the two figures that is held to a limit)
   for name in (CLEARANCE, GAP):
     check = held_to.get(name)
@@ -550,6 +553,64 @@ def clearance_unsaid(checks: list[dict], figures: Mapping, cand: Signals, scenar
       what = f"the gap to the vehicle ahead is {metres(gap)} m by {GAP}, which {classed} the limit the scenario has on the gap itself ({bound_text(limit)})"
     out.append(f"{what}, only as far as the build's way forward is followed for {metrics.HORIZON_S:g} s and then let go: {why}. "
                + "A release is not cleared on that, whatever is declared")
+  return out
+
+
+READ_BY = {"by the times": "with each message of the radar, the rest and each step of the hold taken at its own time",
+           "to the moving off": "in the window that ends where the recorded truck moves off"}
+
+
+def clearance_read_otherwise(checks: list[dict], base: Signals, cand: Signals, scenario: Mapping, settings: Mapping, tolerances: Mapping,
+                             strict: bool) -> list[str]:
+  """Why the gap behind a vehicle is not one a release can rest on although it is by the figures of this window:
+  the same stop, read another way it can be read, is not cleared (metrics.clearance_readings).
+
+  A moment of a stop lies where it lies among the steps, and a window ends where it ends. The figures count a
+  moment at a step, with the worst of what a build had by the steps around it, and which steps those are
+  depends on where the window's last step lies. Whether a release is cleared follows the gap that comes of it in
+  both directions: under three metres and missed as the baseline misses it, the miss is known and passes; three
+  metres, and less with what was let go put back, it is not cleared. So one stop could be cleared in one window
+  and refused in another that holds nothing more of the stop.
+
+  A release that this window would clear is therefore asked again of each other reading of the same stop, by the
+  same rules and with nothing else changed: both builds' figures of that reading against the scenario's limits
+  (a new miss, one further out than the baseline's by more than the tolerance, any miss in strict mode), and
+  the candidate's with what was let go put back (clearance_unsaid). Refused in one of them, it is not cleared:
+  the scenario is inconclusive, whatever is declared and strict or not. Nothing is cleared by this that the
+  window's own figures refuse, and nothing they fail is made anything else: this is asked only of what would
+  pass. The readings are the same for every window that holds the stop to the moment the recorded truck moves
+  off, so the answer is."""
+  held_to = [check for check in checks if check["on"] == "replay" and check["metric"] in (CLEARANCE, GAP) and check["status"] in ("pass", "fail")]
+  if not held_to:
+    return []
+  theirs = {"baseline": metrics.clearance_readings(base, scenario, settings), "candidate": metrics.clearance_readings(cand, scenario, settings)}
+  measured = theirs["candidate"].get("as measured", {})
+  out = []
+  for reading, how in READ_BY.items():
+    if not any(reading in of for of in theirs.values()):
+      continue
+    # (a build the reading is no other one for has what was measured)
+    read = {role: of.get(reading, of.get("as measured", {})) for role, of in theirs.items()}
+    again, why = [], []
+    for check in held_to:
+      name = check["metric"]
+      b, c = read["baseline"].get(name, math.nan), read["candidate"].get(name, math.nan)
+      limit = {k: v for k, v in check["limit"].items() if k != "optional"}
+      missed, missed_before = check_bound(c, limit), check_bound(b, limit)
+      worsened = missed == "fail" and missed_before == "fail" and beyond(c, limit) - beyond(b, limit) > tolerances.get(name, 0.0)
+      again.append({**check, "baseline": b, "candidate": c, "baseline_status": missed_before, "status": missed, "worsened": worsened})
+      known = missed == "fail" and missed_before == "fail" and not worsened
+      if "not judged" in (missed, missed_before):
+        why.append(f"{name} cannot be worked out")
+      elif missed == "fail" and (strict or not known):
+        how_missed = "as the baseline does, which strict mode fails" if known else "further out than the baseline" if worsened else "and the baseline does not"
+        why.append(f"{name} is {metres(c, limit.get('min'))} m and misses its limit ({bound_text(limit)}), {how_missed}")
+    why += [text.removesuffix(". A release is not cleared on that, whatever is declared")
+            for text in clearance_unsaid(again, read["candidate"], cand, scenario, settings, with_it=read["candidate"].get("with", {}))]
+    if why:
+      out.append(f"the gap to the vehicle ahead is {metres(measured.get(GAP, math.nan))} m as this window measures it and is not refused by that. "
+                 + f"The same stop read {how} has {metres(read['candidate'].get(GAP, math.nan))} m, and there: {'; and '.join(why)}. "
+                 + "A stop is not cleared for a release by where its window ends or where its moments lie among the steps, whatever is declared")
   return out
 
 
@@ -707,6 +768,9 @@ def evaluate(scenario: Mapping, manifest: Mapping, base: Signals, cand: Signals,
   # HORIZON_S (see the module's text). That is asked whatever was declared and in strict mode or not, and of a
   # release only: without one the figures are a comparison of two builds and say what they said.
   inconclusive = clearance_unsaid(checks, per_build["candidate"], cand, scenario, settings) if release else []
+  if release and not (invalid or moved or bounds_failed or inconclusive):
+    # (and what would pass is asked again of every other reading of the same stop: see clearance_read_otherwise)
+    inconclusive = clearance_read_otherwise(checks, base, cand, scenario, settings, tolerances, strict)
   return {
     "id": scenario["id"], "kind": scenario["kind"], "note": scenario.get("note", ""),
     "validity": "FAIL" if invalid else "PASS",
