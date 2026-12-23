@@ -258,7 +258,7 @@ The scenario pack is not part of this repository. A manifest is a JSON file next
 | `recorded_commit` | The build that made the recording: its commit hash, or at least the first 7 characters. Limits on recorded behaviour apply to that build only, and that build's replay has to reproduce the recording. A prefix that fits both builds, when they are different commits, makes the scenario `INVALID`. `--release` takes the whole hash only. |
 | `fingerprint` | The car platform the scenario is for, as the builds name it. A build that identifies the recorded car as anything else is not replayed. |
 | `takeover_t`, `rest_t` | When the driver started braking, and when the vehicle came to rest. Found from the log when absent. A `rest_t` later in a stop is that stop: the approach ends, and the radar is asked for the vehicle ahead, at the stop's first step at rest, not at the moment named (a gap given with `stop_gap_m` is the gap where the truck stands at the named moment). Each has to lie inside the window, with the takeover not after the rest; see below. |
-| `stop_gap_m`, `distance_at_takeover_m` | Gap to the vehicle ahead at rest, and the distance left to the stop line when the driver took over (for stops the recording does not finish). Without `stop_gap_m` the gap is the radar's at the step the truck came to rest. Where the radar shows no vehicle at that step and shows one within a second of it, the gap is not known: none is made up, the stop is not judged as one with open road ahead, and the scenario is `INVALID` until `stop_gap_m` names it. A stop behind a vehicle that the driver took over before the truck came to rest is judged to the takeover by what the radar showed up to then, and the radar at the later rest is not read at all (see [What is measured](#what-is-measured)). |
+| `stop_gap_m`, `distance_at_takeover_m` | Gap to the vehicle ahead at rest, and the distance left to the stop line when the driver took over (for stops the recording does not finish). Without `stop_gap_m` the gap is the radar's at the step the truck came to rest. Where the radar shows no vehicle at that step and shows one within a second of it, the gap is not known: none is made up, the stop is not judged as one with open road ahead, and the scenario is `INVALID` until `stop_gap_m` names it. A stop behind a vehicle (`stopped_lead`) needs the gap whenever the radar last showed the vehicle: without a valid range at the moment what is judged ends (the rest, the takeover or the window's end) it is `INVALID` until `stop_gap_m` names the gap. A stop behind a vehicle that the driver took over before the truck came to rest is judged to the takeover by what the radar showed up to then, and the radar at the later rest is not read at all (see [What is measured](#what-is-measured)). |
 | `tolerances`, `bounds` | Overrides for this scenario. |
 
 `takeover_t` and `rest_t` say where to look, never what happened. A manifest with either outside its window, or
@@ -510,6 +510,16 @@ braking needed are each taken over all of them.
   and one that holds it give the same metrics and the same verdicts. A gap the manifest names with
   `stop_gap_m` is the manifest's word about the rest and is used for the room reckoned back from it; the radar's
   observations up to the takeover count beside it.
+- The gap what is judged ends with has to have been measured. That is the radar's range in force, in a valid
+  message, at the moment of rest, or at the takeover, or at the window's end where the truck neither stands
+  nor is taken over. Where the radar shows no vehicle then, the scenario is `INVALID` unless the manifest
+  names the gap, however long before that the radar last showed the vehicle: one it lost three seconds
+  before the truck stood was lost, and the gap the stop ended with is as unknown as for one it lost half a
+  second before. Nothing stands in for the gap, and in particular not the point where the truck itself came
+  to stand: the room to that point is what a build has to brake within, and it is no gap, no clearance and
+  no contact. (Taken as one, every such stop would end at a gap of nothing, whatever the gap was.) What the
+  radar did show on the way is still measured and still listed: a range inside the gap that has to stay
+  free is out of bounds beside the `INVALID`.
 - Where the system stopped the truck itself, the room is reckoned back from the rest and the radar's gap
   there, as before. The radar's valid messages on the way count beside it: one that showed the vehicle nearer
   than that reckoning has it is not taken back by where the vehicle stood at the end.

@@ -519,10 +519,10 @@ class Scene:
       _, flag = sig.raw("log", "carState", column)
       if len(flag) == len(kept):
         sound &= truthy(flag[kept])
-    vouched = np.flatnonzero(sound)
+    vouched_at = np.flatnonzero(sound)
     every_v, every_pressed = car_v, car_pressed
-    car_ns, car_v, car_pressed = car_ns[vouched], car_v[vouched], car_pressed[vouched]
-    self._car = (car_ns, vouched, len(sound))
+    car_ns, car_v, car_pressed = car_ns[vouched_at], car_v[vouched_at], car_pressed[vouched_at]
+    self._car = (car_ns, vouched_at, len(sound))
     self._window_end = ns_of(t1)
     # How fast the car said the truck was, by every sample it vouches for up to the window's end, those from before
     # the window included: a moment before the window is asked of them like any other (speed_at).
@@ -730,7 +730,29 @@ class Scene:
       elif gap is None and near_seen:
         self.problems.append(f"the recording's radar shows no vehicle ahead at the step the truck came to rest and one within {LEAD_LOST_S:.0f} s "
                              + "of it: the gap it stopped at is not known (stop_gap_m names it)")
+      elif gap is None and scenario.get("kind") == "stopped_lead":
+        # A stop behind a vehicle is judged by the gap it ended with, however long before the stop the radar last
+        # showed the vehicle. Where it shows none at the moment of rest that gap is not known, and nothing stands
+        # in for it: not where the truck itself stood, which would have every such stop end at a gap of nothing,
+        # whatever the gap was. What the radar did show on the way is still an observation of the vehicle and
+        # is still measured (see stop_metrics).
+        self.problems.append("the recording's radar shows no vehicle ahead at the moment the truck came to rest: the gap a stop behind a "
+                             + "vehicle ended with is not known (stop_gap_m names it)")
     self.gap = gap
+    if scenario.get("kind") == "stopped_lead" and scenario.get("stop_gap_m") is None and (total is None or self.by_radar):
+      # The same where the stop is judged by the radar alone, to the moment the driver took over or to the window's
+      # end (see stop_metrics): the gap what is judged ends with is the radar's range in force at that moment, in
+      # a message that is valid. Without one, how near the build would have come by then is not measured.
+      ends_at = self.takeover_ns if self.takeover_ns is not None else ns_of(t1)
+      t_radar, range_radar = sig.raw("log", "radarState", "lead0.dRel")
+      _, status_radar = sig.raw("log", "radarState", "lead0.status")
+      at = int(np.searchsorted(ns(t_radar), ends_at, side="right")) - 1 if len(t_radar) else -1
+      measured = bool(at >= 0 and len(status_radar) == len(range_radar) == len(t_radar) and truthy(status_radar[at:at + 1])[0]
+                      and vouched(sig, "log", "radarState")[at] and np.isfinite(range_radar[at]))
+      if not measured:
+        self.problems.append("the recording's radar gives no valid range to a vehicle ahead at the moment "
+                             + ("the driver took over" if self.takeover_ns is not None else "the window ends")
+                             + ": the gap what is judged of a stop behind a vehicle ends with is not known")
 
   def travelled_at(self, moment: int) -> float:
     """What the recorded truck had travelled since the window began at a moment of it (ns), by the car's own
@@ -1658,12 +1680,13 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float) -> dict[str, floa
   seen = (np.zeros(0, dtype=int), np.zeros(0), np.zeros(0), np.zeros(0, dtype=np.int64))
   own_speed = scene.v.copy()             # the recorded truck's, at each step
   to_vehicle = False
+  steps_to_vehicle = False               # whether the room at a step is room to a vehicle (and not to a point)
   behind_vehicle = scene.scenario.get("kind") == "stopped_lead"
   if scene.total is not None and not scene.by_radar:
     room = scene.total - scene.travelled + (max(scene.gap, 0.0) if scene.gap is not None else 0.0)
     margin = np.full(len(grid), min_gap_m if scene.gap is not None else 0.0)
     closing = scene.v.copy()
-    to_vehicle = scene.gap is not None
+    to_vehicle = steps_to_vehicle = scene.gap is not None
     if behind_vehicle:
       # Room reckoned back from where the truck came to rest is the room there was if the vehicle stood where
       # it was found at the end. What the radar showed of it on the way is a measurement all the same, and a
@@ -1702,7 +1725,7 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float) -> dict[str, floa
     # not valid does not take back what an earlier valid one showed. Each counts with its own range and its
     # own closing speed (see observed).
     seen = observed(sig, grid, "log", w0, w1, cut)
-    to_vehicle = True
+    to_vehicle = steps_to_vehicle = True
   # (the range at each step and of each observation, one list: the step it counts for, the room, the closing speed)
   at = np.concatenate((np.arange(len(grid)), seen[0])).astype(int)
   rooms = np.concatenate((room, seen[1]))
@@ -1770,7 +1793,11 @@ def stop_metrics(sig: Signals, scene: Scene, min_gap_m: float) -> dict[str, floa
   if to_vehicle:
     # The gap left to the vehicle ahead, at any speed, down to where the build stands and for as long as the
     # recorded truck does: the last metre at walking pace and the gap it ends with count like any other.
-    known = np.isfinite(gaps) & (at <= scene.hold_end)
+    # (of the ranges that are ranges to a vehicle: every observation, and the steps where the room is reckoned to
+    # one. Where the gap the stop ended with is not known, the room at a step is room to where the truck itself
+    # came to stand, which is no vehicle: it is braked for, and it is not a gap or a contact.)
+    of_vehicle = np.concatenate((np.full(len(grid), steps_to_vehicle), np.ones(len(seen[0]), dtype=bool)))
+    known = np.isfinite(gaps) & (at <= scene.hold_end) & of_vehicle
     if known.any():
       out["lead_gap_min_m"] = float(gaps[known].min())
       out["lead_clearance_min_m"] = float((gaps - margins)[known].min())
