@@ -556,13 +556,28 @@ def clearance_unsaid(checks: list[dict], figures: Mapping, cand: Signals, scenar
   return out
 
 
+STANDING, TO_REST = "at the moments, standing", "at the moments, to the rest"
 READ_BY = {"by the times": "with each message of the radar, the rest and each step of the hold taken at its own time",
            "to the moving off": "in the window that ends where the recorded truck moves off",
            "at the moments": "with what the build has at the very moment of each step, each message of the radar, the rest and the end of the hold",
-           "at the moments, standing": "at the very moment of each, with the recorded truck taken as standing from the car's last sample before its rest"}
-# (a build that does not have a reading is read as the reading it differs from, and else as measured)
-READ_AS = {"at the moments, standing": "at the moments"}
+           STANDING: ("at the very moment of each, with the recorded truck taken as standing from the car's last sample before its rest "
+                      + "to where the hold ends"),
+           TO_REST: "at the very moment of each, with the recorded truck taken as under way until its rest itself"}
+# The two ends of what the car's samples leave open about when the truck came to rest. A release is asked with
+# the candidate at one end and the baseline at the other: which the baseline is at, for the candidate's.
+OTHER_END = {STANDING: TO_REST, TO_REST: STANDING}
 CONTACT = "lead_contact"
+
+
+def asked_at(reading: str, check: Mapping) -> bool:
+  """Whether a limit is one that a reading at one end of what the car's samples leave open is asked by: the end
+  the candidate has the least room at for a limit from below and for whether it is at the vehicle, the end it
+  has the most room at for a limit from above. A limit from both sides is asked at both."""
+  if reading not in OTHER_END:
+    return True
+  if check["metric"] == CONTACT:
+    return reading == STANDING
+  return ("min" if reading == STANDING else "max") in check["limit"]
 
 
 def clearance_read_otherwise(checks: list[dict], base: Signals, cand: Signals, scenario: Mapping, settings: Mapping, tolerances: Mapping,
@@ -584,19 +599,43 @@ def clearance_read_otherwise(checks: list[dict], base: Signals, cand: Signals, s
   the scenario is inconclusive, whatever is declared and strict or not. Nothing is cleared by this that the
   window's own figures refuse, and nothing they fail is made anything else: this is asked only of what would
   pass. The readings are the same for every window that holds the stop to the moment the recorded truck moves
-  off, so the answer is."""
+  off, so the answer is.
+
+  When the truck came to rest is open from the car's last sample before its rest to the rest, and what a build
+  has from then on, through the hold, depends on it (metrics.stop_metrics). The two builds are not asked at one
+  time of rest each: a candidate can be further in than the baseline by more than the tolerance for a time
+  between the two ends and for neither end. They are asked across the stretch. For a limit from below, and for
+  whether the build is at the vehicle, the candidate is taken where it has the least room (standing from that
+  last sample on) and the baseline where it has the most (under way until the rest): the difference between
+  them at any one time of rest is no more than that. For a limit from above it is the other way round, and a
+  limit from both sides is asked both ways. One thing is left out of that, and only that: where the two builds
+  are followed from the very same things through the stop (metrics.projected_alike), one has at every moment
+  what the other has whenever the truck came to rest, and the baseline is read at the candidate's end. A miss
+  is then the baseline's as well, to the last digit, with any tolerance and with none. What is asked of the
+  candidate alone stays as it is at both ends: its own limits, and its gap with what was let go put back."""
   # (what a gap decides: the gap, the clearance it leaves, and whether the build is at the vehicle)
   held_to = [check for check in checks if check["on"] == "replay" and check["metric"] in (CLEARANCE, GAP, CONTACT) and check["status"] in ("pass", "fail")]
   if not held_to:
     return []
   theirs = {"baseline": metrics.clearance_readings(base, scenario, settings), "candidate": metrics.clearance_readings(cand, scenario, settings)}
   measured = theirs["candidate"].get("as measured", {})
+  alike: bool | None = None
   out = []
   for reading, how in READ_BY.items():
-    if not any(reading in of for of in theirs.values()):
+    if reading in OTHER_END:
+      if not any(end in of for of in theirs.values() for end in OTHER_END):
+        continue
+      if alike is None:
+        alike = metrics.projected_alike(base, cand, scenario)
+      # (a build that an end is no other reading for has the stop at its moments there)
+      at_moments = {role: of.get("at the moments", of.get("as measured", {})) for role, of in theirs.items()}
+      read = {"candidate": theirs["candidate"].get(reading, at_moments["candidate"]),
+              "baseline": theirs["baseline"].get(reading if alike else OTHER_END[reading], at_moments["baseline"])}
+    elif not any(reading in of for of in theirs.values()):
       continue
-    # (a build the reading is no other one for has what was measured)
-    read = {role: of.get(reading, of.get(READ_AS.get(reading, "as measured"), of.get("as measured", {}))) for role, of in theirs.items()}
+    else:
+      # (a build the reading is no other one for has what was measured)
+      read = {role: of.get(reading, of.get("as measured", {})) for role, of in theirs.items()}
     again, why = [], []
     for check in held_to:
       name = check["metric"]
@@ -606,6 +645,8 @@ def clearance_read_otherwise(checks: list[dict], base: Signals, cand: Signals, s
       worsened = missed == "fail" and missed_before == "fail" and beyond(c, limit) - beyond(b, limit) > tolerances.get(name, 0.0)
       again.append({**check, "baseline": b, "candidate": c, "baseline_status": missed_before, "status": missed, "worsened": worsened})
       known = missed == "fail" and missed_before == "fail" and not worsened
+      if not asked_at(reading, check):
+        continue
       if "not judged" in (missed, missed_before):
         why.append(f"{name} cannot be worked out")
       elif missed == "fail" and (strict or not known):
@@ -617,8 +658,11 @@ def clearance_read_otherwise(checks: list[dict], base: Signals, cand: Signals, s
     why += [text.removesuffix(". A release is not cleared on that, whatever is declared")
             for text in clearance_unsaid(again, read["candidate"], cand, scenario, settings, with_it=read["candidate"].get("with", {}))]
     if why:
+      against = ""
+      if reading in OTHER_END and not alike:
+        against = f", against the baseline {'under way until the rest' if reading == STANDING else 'standing from that last sample'},"
       out.append(f"the gap to the vehicle ahead is {metres(measured.get(GAP, math.nan))} m as this window measures it and is not refused by that. "
-                 + f"The same stop read {how} has {metres(read['candidate'].get(GAP, math.nan))} m, and there: {'; and '.join(why)}. "
+                 + f"The same stop read {how}{against} has {metres(read['candidate'].get(GAP, math.nan))} m, and there: {'; and '.join(why)}. "
                  + "A stop is not cleared for a release by where its window ends or where its moments lie among the steps, whatever is declared")
   return out
 

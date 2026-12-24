@@ -1,3 +1,4 @@
+import bisect
 import contextlib
 import fcntl
 import hashlib
@@ -19426,3 +19427,478 @@ class TestAStopIsClearedForAReleaseTheSameWhereverItsWindowEnds(unittest.TestCas
         cases[f"named 2.7869, rest 13.175, no moving off; {window}; LATER+SLOWER+PAIR"] = ({"gap": 2.7869, "rest": 13.175, "off": None, "end": end},
                                                                                           builds["LATER+SLOWER+PAIR"], None)
     return cases
+
+
+class BesideTheTruck:
+  """A build beside the recorded truck through a stop, worked out from what it asked for and what the car said,
+  with nothing of the gate's. `at` says how much further along than the truck it is at a moment, when the truck
+  is taken as standing from some moment on.
+
+  - A request that is off the recorded one by more than 0.1 m/s2 makes the build faster or slower by what is
+    over, from the step it is in force at. A build is never slower than the truck is slow: it stands, and what
+    it could not be slower by is gone.
+  - It travels what that comes to. Ground it gained in a step is taken off again as the step four seconds
+    later goes, as far as it moves forward meanwhile; and where it has stood still since, only while the truck
+    is under way.
+
+  This holds for builds as the tests here make them: nothing a build asked for is four seconds old as speed
+  before the hold ends, and none was behind the truck four seconds before a step of the stop."""
+  STEP = 10_000_000  # ns
+
+  def __init__(self, sc, recorded, spans):
+    self.start = round(sc["window"][0] * 1e9)
+    self.sent = [round(float(t) * 1e9) for t in recorded["log/carState/t"]]
+    self.said = [float(v) for v in recorded["log/carState/vEgo"]]
+    self.steps = [self.start + k * self.STEP for k in range((round(sc["window"][1] * 1e9) - self.start) // self.STEP + 1)]
+    self.net = []
+    for at in self.steps:
+      asked_at = at // self.STEP * self.STEP  # (the build's message in force: one every 10 ms from zero)
+      off = sum(by for since, until, by in spans if round(since * 1e9) <= asked_at < round(until * 1e9))
+      self.net.append(math.copysign(max(abs(off) - 0.1, 0.0), off))
+    self.faster, self.stands = [], []
+    faster = 0.0
+    for k, at in enumerate(self.steps):
+      slowest = self.slowest(at, at + self.STEP)
+      faster = max(faster + self.net[k] * 0.01, -slowest)
+      self.faster.append(faster)
+      self.stands.append(slowest + faster <= 1e-9)
+    self.before = [0.0]  # (what it has by each step from whole steps, with nothing taken off)
+    for faster in self.faster:
+      self.before.append(self.before[-1] + faster * 0.01)
+    self.old = [k for k in range(400, len(self.steps)) if self.faster[k - 400] != 0.0]
+
+  def stretches(self, since, upto):
+    """(what the car said last, s) over a time, stretch by stretch"""
+    place = max(bisect.bisect_right(self.sent, since) - 1, 0)
+    while place < len(self.sent) and self.sent[place] < upto:
+      begins = max(self.sent[place], since)
+      ends = min(self.sent[place + 1], upto) if place + 1 < len(self.sent) else upto
+      if ends > begins:
+        yield self.said[place], (ends - begins) / 1e9
+      place += 1
+
+  def slowest(self, since, upto):
+    return min(speed for speed, _ in self.stretches(since, max(upto, since + 1)))
+
+  def truck(self, since, upto):
+    return sum(speed * lasts for speed, lasts in self.stretches(since, upto))
+
+  def at(self, moment, standing_from):
+    last = min((moment - self.start) // self.STEP, len(self.steps) - 1)
+    begins = self.steps[last]
+    faster_now = self.faster[last]
+    if begins < moment < begins + self.STEP:
+      faster_now = max((self.faster[last - 1] if last else 0.0) + self.net[last] * 0.01, -self.slowest(begins, moment))
+    along = self.before[last] + faster_now * ((min(moment, begins + self.STEP) - begins) / 1e9)
+    for k in (k for k in self.old if self.steps[k] < moment):
+      gained = self.faster[k - 400]
+      assert gained > 0.0, "a build that was behind four seconds before is none of these"
+      since, upto = self.steps[k], min(self.steps[k] + self.STEP, moment)
+      if any(self.stands[k - 399:k]):
+        upto = min(upto, max(standing_from, since))
+      if upto > since:
+        faster = faster_now if k == last else self.faster[k]
+        along -= min(gained * ((upto - since) / 1e9), sum(max(speed + faster, 0.0) * lasts for speed, lasts in self.stretches(since, upto)))
+    return along
+
+  def gap(self, standing_from, rest, hold, named=None, shown=()):
+    """The smallest gap of the stop: at every step of its last 300 ms to where the hold ends, at the rest and at
+    the end of the hold by the gap named at the rest, and at each message of the radar that is shown."""
+    rest, hold = round(rest * 1e9), round(hold * 1e9)
+    gaps = [metres - self.at(round(sent * 1e9), standing_from) for sent, metres in shown]
+    if named is not None:
+      for moment in [at for at in self.steps if rest - 300_000_000 <= at <= hold] + [rest, hold]:
+        room = named + (self.truck(moment, rest) if moment <= rest else -self.truck(rest, moment))
+        gaps.append(room - self.at(moment, standing_from))
+    return min(gaps)
+
+
+class StopsTheCarsSamplesLeaveOpen:
+  """What the tests of a stop at both ends of what the car's samples leave open are made from: the brief stop of
+  the tests above, with a sample of the car not sent, two builds, and a reference beside them."""
+  READ = TestAStopIsClearedForAReleaseTheSameWhereverItsWindowEnds
+  EARLIER, STOP = READ.EARLIER, READ.STOP
+  ORDER, RELEASE, COMMITS = READ.ORDER, READ.RELEASE, READ.COMMITS
+  STANDING, TO_REST, MOMENTS = "at the moments, standing", "at the moments, to the rest", "at the moments"
+  BOTH = (((11.0, 13.17, -0.25),),)                        # (what both builds brake harder by, until they stand)
+  LONG = (((9.20, 9.70, 1.08),), ((10.22, 10.72, -1.08),))  # (0.49 m/s faster for 1.02 s in all: 0.4998 m further)
+  BACK = (((9.20, 9.70, -1.08),), ((10.22, 10.72, 1.08),))  # (and as much slower: 0.4998 m back)
+  LATER = {"rest": 13.185, "off": 13.188}                    # (with no sample of the car at 13.18 s: the last before the rest is 13.17 s)
+  LATER_WINDOWS: dict[str, dict] = {"ends 0.5 ms after the moving off": {"end": 13.1885}, "ends at the step after": {"end": 13.19}, "to 13.3 s": {}}
+  SETTINGS = {"min_stop_gap_m": 3.0}
+
+  def stop(self, omit=(13.18,), speed=None, also=(), **how):
+    """(the scenario, the recording): the car's samples at `omit` not sent, some `also` sent, and the truck at
+    `speed` m/s and not slower before its rest"""
+    sc, recorded = self.READ("test_where_there_is_one_reading_nothing_is_asked_twice").stop(**how)
+    if speed is not None:
+      sent = recorded["log/carState/t"]
+      slow = (recorded["log/carState/vEgo"] < speed) & (sent < how.get("rest", 13.175) - 1e-9)
+      recorded["log/carState/vEgo"][slow] = speed
+    for at in also:
+      self.STOP.put(recorded, at)
+    for gone in omit:
+      keep = np.abs(recorded["log/carState/t"] - gone) > 1e-10
+      if int((~keep).sum()) != 1:
+        raise AssertionError(f"no one sample of the car at {gone} s")
+      for key in [key for key in recorded if key.startswith("log/carState/")]:
+        recorded[key] = recorded[key][keep]
+    return sc, recorded
+
+  def builds(self, recorded, *parts):
+    return [self.STOP.asked(recorded, *self.EARLIER.spans(of)) for of in parts]
+
+  def judged(self, sc, base, cand):
+    """(the eight verdicts by their first letters, the result of a declared release that is not strict)"""
+    results = {(bool(d), s, r): evaluate(sc, base, cand, declared=d, strict=s, release=r, commits=self.COMMITS) for d, s, r in EVERY_MODE}
+    return "".join(results[mode]["verdict"][0] for mode in self.ORDER), results[(True, False, True)]
+
+  def ends(self, sc, arrays):
+    """(the gap with the truck standing from the car's last sample before the rest, under way until the rest, and
+    at its moments; which of the first two are readings of their own)"""
+    read = metrics.clearance_readings(Signals(arrays), sc, self.SETTINGS)
+    at_moments = read[self.MOMENTS]["lead_gap_min_m"]
+    return (read.get(self.STANDING, read[self.MOMENTS])["lead_gap_min_m"], read.get(self.TO_REST, read[self.MOMENTS])["lead_gap_min_m"], at_moments,
+            {name for name in (self.STANDING, self.TO_REST) if name in read})
+
+  def beside(self, sc, recorded, parts):
+    return BesideTheTruck(sc, recorded, self.EARLIER.spans(parts))
+
+  @staticmethod
+  def times(since, upto):
+    """every half millisecond from one time to another (s), and both, in ns"""
+    since, upto = round(since * 1e9), round(upto * 1e9)
+    return [*range(since, upto, 500_000), upto]
+
+
+class TestAStopIsReadAtBothEndsOfWhatTheCarsSamplesLeaveOpen(StopsTheCarsSamplesLeaveOpen, unittest.TestCase):
+  """From the car's last sample before a rest to the rest, nothing says when the truck came to rest, and what a
+  build has from then on, through the hold, depends on it: ground it covered before it last stood still is taken
+  off it only while the truck is under way. A release is asked with the candidate where it has the least room
+  (the truck standing from that last sample on) and the baseline where it has the most (under way until the
+  rest), since a candidate can be further in than the tolerance allows for a time of rest between the two ends
+  and for neither end.
+
+  Every test says the eight verdicts first, and only then asks for the readings. The figures the gate has are
+  held against a reference that has nothing of the gate's (BesideTheTruck), at both ends and for every half
+  millisecond between them."""
+  MINE = (*StopsTheCarsSamplesLeaveOpen.BOTH, *StopsTheCarsSamplesLeaveOpen.EARLIER.pair(9.17, 1.10), ((13.17, 13.18, 1.10),))
+  ONE_STEP = {"rest": 13.175, "off": 13.178}  # (the rest and the moving off in one step, every sample sent)
+  ONE_STEP_WINDOWS: dict[str, dict] = {"ends 0.5 ms after the moving off": {"end": 13.1785}, "ends at the step after": {"end": 13.18}, "to 13.3 s": {}}
+  AGAINST_LATE, AGAINST_EARLY = "against the baseline under way until the rest", "against the baseline standing from that last sample"
+
+  @classmethod
+  def between_two_ends(cls, by=1.50):
+    """A message of the radar 1 ms before the rest. The baseline has ground of four seconds before to lose in the
+    first step the samples leave open, the candidate in the second: with the truck at rest from the step
+    between, the baseline has lost all of its and the candidate none."""
+    pair = cls.EARLIER.pair
+    return ({"gap": 3.5, "shown": ((13.184, 2.5),), **cls.LATER}, (*cls.BOTH, *pair(9.17, 1.10), ((13.17, 13.18, 1.10),)),
+            (*cls.BOTH, *pair(9.18, by), *cls.LONG, ((13.17, 13.18, 1.10),), ((13.18, 13.19, 2.10),)))
+
+  @classmethod
+  def to_the_end_of_the_hold(cls, by=1.40):
+    """No message of the radar near: the gap is named, and smallest where the hold ends."""
+    return ({"gap": 2.5, **cls.LATER}, cls.BOTH, (*cls.BOTH, *cls.EARLIER.pair(9.17, by), *cls.LONG, ((13.17, 13.18, 0.60),), ((13.18, 13.19, 1.90),)))
+
+  @classmethod
+  def in_one_step(cls, by=1.90):
+    return ({"gap": 2.5, **cls.ONE_STEP}, cls.MINE, (*cls.MINE, *cls.LONG, *cls.EARLIER.pair(9.75, by)))
+
+  def whole(self, how, base_parts, cand_parts, omit=(13.18,), also=(), speed=None, more=None):
+    """(the eight verdicts, the declared release that is not strict; the scenario, the recording, the two builds)"""
+    sc, recorded = self.stop(omit=omit, also=also, speed=speed, **how)
+    sc = {**sc, **(more or {})}
+    base, cand = self.builds(recorded, base_parts, cand_parts)
+    letters, release = self.judged(sc, base, cand)
+    return letters, release, (sc, recorded, base, cand)
+
+  def across(self, made, how, base_parts, cand_parts):
+    """What the baseline has more room by than the candidate: (the most for one time of rest, at the earliest,
+    at the latest), all by the reference, and with the candidate at the earliest and the baseline at the latest
+    by the gate. On the way: the gate has at both ends what the reference has, a later rest is never less room,
+    and no one time of rest has more between the builds than the two ends across."""
+    sc, recorded, base, cand = made
+    rest, hold = how["rest"], how["off"]
+    first = max(round(float(sent) * 1e9) for sent in recorded["log/carState/t"] if sent < rest - 1e-9)
+    moments = self.times(first / 1e9, rest)
+    swept, gate = {}, {}
+    for role, arrays, parts in (("baseline", base, base_parts), ("candidate", cand, cand_parts)):
+      beside = self.beside(sc, recorded, parts)
+      swept[role] = [beside.gap(taken, rest, hold, how.get("gap"), how.get("shown", ())) for taken in moments]
+      gate[role] = self.ends(sc, arrays)
+      self.assertAlmostEqual(gate[role][0], swept[role][0], places=9, msg=f"{role}, standing from the last sample")
+      self.assertAlmostEqual(gate[role][1], swept[role][-1], places=9, msg=f"{role}, under way until the rest")
+      self.assertTrue(all(later >= earlier - 1e-12 for earlier, later in zip(swept[role], swept[role][1:], strict=False)), role)
+    apart = [b - c for b, c in zip(swept["baseline"], swept["candidate"], strict=True)]
+    cross = gate["baseline"][1] - gate["candidate"][0]
+    self.assertLessEqual(max(apart), cross + 1e-9)
+    return (max(apart), apart[0], apart[-1]), cross
+
+  def test_a_candidate_further_in_for_a_time_of_rest_between_the_two_ends_is_withheld(self):
+    how, base_parts, cand_parts = self.between_two_ends()
+    for window, where in self.LATER_WINDOWS.items():
+      with self.subTest(window=window):
+        letters, release, made = self.whole({**how, **where}, base_parts, cand_parts)
+        self.assertEqual(letters, "FFFFPIFF")
+        (most, at_first, at_last), cross = self.across(made, how, base_parts, cand_parts)
+        # (further in by less than the 0.5 m at both ends, and by more with the truck at rest from 13.18 s)
+        self.assertAlmostEqual(at_first, 0.499920, places=9)
+        self.assertAlmostEqual(at_last, 0.499964, places=9)
+        self.assertAlmostEqual(most, 0.500020, places=9)
+        self.assertAlmostEqual(cross, 0.500020, places=9)
+        self.assertEqual(len(release["inconclusive"]), 1)
+        for said in (self.AGAINST_LATE, "further out than the baseline", "taken as standing from the car's last sample before its rest"):
+          self.assertIn(said, release["inconclusive"][0])
+    how, base_parts, cand_parts = self.between_two_ends(1.20)  # (0.03 mm less: no time of rest has it over)
+    for window, where in self.LATER_WINDOWS.items():
+      with self.subTest(window=window, control=True):
+        letters, _, made = self.whole({**how, **where}, base_parts, cand_parts)
+        self.assertEqual(letters, "FFFFPPFF")
+        (most, _, _), cross = self.across(made, how, base_parts, cand_parts)
+        self.assertAlmostEqual(most, 0.499990, places=9)
+        self.assertAlmostEqual(cross, 0.499990, places=9)
+
+  def test_what_is_not_taken_off_a_build_stays_with_it_to_where_the_hold_ends(self):
+    how, base_parts, cand_parts = self.to_the_end_of_the_hold()
+    for window, where in self.LATER_WINDOWS.items():
+      with self.subTest(window=window):
+        letters, release, made = self.whole({**how, **where}, base_parts, cand_parts)
+        self.assertEqual(letters, "FFFFPIFF")
+        (most, at_first, at_last), cross = self.across(made, how, base_parts, cand_parts)
+        self.assertAlmostEqual(at_first, 0.500004, places=9)  # (with the truck standing from the last sample: at the end of the hold)
+        self.assertAlmostEqual(at_last, 0.499954, places=9)
+        self.assertAlmostEqual(most, 0.500004, places=9)
+        self.assertAlmostEqual(cross, 0.500004, places=9)
+        sc, _, base, cand = made
+        self.assertEqual(self.ends(sc, base)[3], set())  # (the baseline has nothing to lose: one reading)
+        self.assertEqual(self.ends(sc, cand)[3], {self.STANDING})
+        self.assertIn(self.AGAINST_LATE, release["inconclusive"][0])
+    how, base_parts, cand_parts = self.to_the_end_of_the_hold(1.20)
+    for window, where in self.LATER_WINDOWS.items():
+      with self.subTest(window=window, control=True):
+        letters, _, made = self.whole({**how, **where}, base_parts, cand_parts)
+        self.assertEqual(letters, "FFFFPPFF")
+        self.assertAlmostEqual(self.across(made, how, base_parts, cand_parts)[1], 0.499984, places=9)
+
+  def test_the_step_a_hold_ends_in_is_under_way_until_the_rest(self):
+    """The rest and the moving off in one step, every sample sent. The stop at its moments follows that step as at
+    rest from its first moment; the truck was under way until the rest in it, and a build with ground to lose
+    has lost it by then. The baseline has 0.05 mm more room by that. No one time of rest has the candidate
+    further in by more than the 0.5 m here (0.499980 m at each): it is the two ends across that have, and a
+    release is not cleared on less. That is the price of asking across, and this is what it comes to."""
+    how, base_parts, cand_parts = self.in_one_step()
+    for window, where in self.ONE_STEP_WINDOWS.items():
+      with self.subTest(window=window):
+        letters, release, made = self.whole({**how, **where}, base_parts, cand_parts, omit=())
+        self.assertEqual(letters, "FFFFPIFF")
+        (most, at_first, at_last), cross = self.across(made, how, base_parts, cand_parts)
+        for apart in (most, at_first, at_last):
+          self.assertAlmostEqual(apart, 0.499980, places=9)
+        self.assertAlmostEqual(cross, 0.500030, places=9)
+        sc, _, base, _ = made
+        early, late, at_moments, own = self.ends(sc, base)
+        self.assertEqual(own, {self.STANDING, self.TO_REST})
+        self.assertAlmostEqual(late - at_moments, 0.00005, places=9)
+        self.assertAlmostEqual(early, at_moments, places=9)
+        self.assertIn(self.AGAINST_LATE, release["inconclusive"][0])
+    how, base_parts, cand_parts = self.in_one_step(1.40)
+    for window, where in self.ONE_STEP_WINDOWS.items():
+      with self.subTest(window=window, control=True):
+        letters, _, made = self.whole({**how, **where}, base_parts, cand_parts, omit=())
+        self.assertEqual(letters, "FFFFPPFF")
+        self.assertAlmostEqual(self.across(made, how, base_parts, cand_parts)[1], 0.499980, places=9)
+    # the rest at a step: no part of a step is open, and there is one reading
+    how, base_parts, cand_parts = self.in_one_step()
+    letters, _, (sc, _, base, cand) = self.whole({**how, "start": 0.005}, base_parts, cand_parts, omit=())
+    self.assertEqual(letters, "FFFFPPFF")
+    self.assertEqual((self.ends(sc, base)[3], self.ends(sc, cand)[3]), (set(), set()))
+
+  def test_the_steps_of_the_window_lie_where_they_lie(self):
+    """The same stops with the steps 2 ms and 5 ms off: one answer wherever the window ends, and the figures the
+    reference has."""
+    cases = {"a message of the radar, steps 2 ms off": (self.between_two_ends, 0.002, 1.80, 1.50),
+             "to the end of the hold, steps 2 ms off": (self.to_the_end_of_the_hold, 0.002, 1.50, 1.40),
+             "to the end of the hold, steps 5 ms off": (self.to_the_end_of_the_hold, 0.005, 1.60, 1.40)}
+    for name, (stop, start, over, under) in cases.items():
+      for by, expected in ((over, "FFFFPIFF"), (under, "FFFFPPFF")):
+        how, base_parts, cand_parts = stop(by)
+        crosses = set()
+        for window in ("ends 0.5 ms after the moving off", "to 13.3 s"):
+          with self.subTest(stop=name, by=by, window=window):
+            letters, _, made = self.whole({**how, "start": start, **self.LATER_WINDOWS[window]}, base_parts, cand_parts)
+            self.assertEqual(letters, expected)
+            cross = self.across(made, how, base_parts, cand_parts)[1]
+            self.assertEqual(cross > 0.5, expected == "FFFFPIFF")
+            crosses.add(cross)
+        self.assertEqual(len(crosses), 1, name)
+
+  def test_the_other_build_is_the_faster_one_in_the_next_step_and_more_than_one_sample_is_not_sent(self):
+    pair = self.EARLIER.pair
+
+    def turning(by):  # (the baseline the faster one in the first step the samples leave open, the candidate in the second)
+      return ({"gap": 3.5, "shown": ((13.184, 2.5),), **self.LATER}, (*self.BOTH, *pair(9.17, 1.10), ((13.17, 13.18, 2.10),)),
+              (*self.BOTH, *pair(9.18, by), *self.LONG, ((13.17, 13.18, 1.10),), ((13.18, 13.19, 2.10),)))
+
+    def two_steps(by):  # (no sample at 13.18 s nor at 13.19 s: the rest is two steps and a half after the last)
+      how, base_parts, cand_parts = self.between_two_ends(by)
+      return {**how, "rest": 13.195, "off": 13.198}, base_parts, cand_parts
+
+    cases = {"the faster build turns": (turning, (13.18,), (), 2.90, 2.10), "two samples not sent": (two_steps, (13.18, 13.19), (), 1.50, 1.20),
+             "a sample between two steps": (self.between_two_ends, (13.18,), (13.176,), 1.50, 1.20)}
+    for name, (stop, omit, also, over, under) in cases.items():
+      for by, expected in ((over, "FFFFPIFF"), (under, "FFFFPPFF")):
+        with self.subTest(stop=name, by=by):
+          how, base_parts, cand_parts = stop(by)
+          letters, _, made = self.whole(how, base_parts, cand_parts, omit=omit, also=also)
+          self.assertEqual(letters, expected)
+          (most, _, _), cross = self.across(made, how, base_parts, cand_parts)
+          self.assertEqual(cross > 0.5, expected == "FFFFPIFF")
+          self.assertLess(most, cross + 1e-9)
+
+  def test_a_truck_that_creeps_on_is_followed_to_where_its_hold_ends(self):
+    """A hold of two steps and more after the rest, the truck creeping at 0.29 m/s in it and the candidate letting
+    go of the brake: what the candidate was not taken off before the rest it still has where the hold ends."""
+    windows = {"ends 0.5 ms after the moving off": {"end": 13.2085}, "ends at the step after": {"end": 13.21}, "to 13.3 s": {}}
+    for by, expected in ((1.20, "FFFFPIFF"), (0.60, "FFFFPPFF")):
+      how, base_parts, cand_parts = self.to_the_end_of_the_hold(by)
+      how = {**how, "off": 13.208}
+      crosses = set()
+      for window, where in windows.items():
+        with self.subTest(by=by, window=window):
+          letters, _, made = self.whole({**how, **where}, base_parts, cand_parts)
+          self.assertEqual(letters, expected)
+          (most, at_first, at_last), cross = self.across(made, how, base_parts, cand_parts)
+          self.assertAlmostEqual(at_first - at_last, 0.00005, places=9)  # (what the candidate is not taken off, at the end of the hold as before it)
+          self.assertAlmostEqual(most, cross, places=9)
+          self.assertEqual(cross > 0.5, expected == "FFFFPIFF")
+          crosses.add(cross)
+      self.assertEqual(len(crosses), 1)
+
+  def test_builds_followed_from_the_same_things_are_not_set_against_each_other(self):
+    """With no tolerance at all, a build is not further out than itself. Two builds that ask for the same beyond
+    the recorded request at every step have at every moment what the other has, whenever the truck came to rest,
+    and the baseline is read where the candidate is. Any other candidate is asked across the two ends."""
+    none = {"tolerances": {"lead_clearance_min_m": 0.0, "lead_gap_min_m": 0.0}}
+    pair = self.EARLIER.pair
+    candidates = {"the same": (self.MINE, "PPFFPPFF", True),
+                  "0.05 m/s2 more for half a second, which is no difference": ((*self.MINE, ((3.0, 3.5, 0.05),)), "PPFFPPFF", True),
+                  "one step of 0.2 m/s2 at 3 s": ((*self.MINE, *pair(3.0, 0.2)), "PIFFPIFF", False)}
+    for layout, how, omit in (("one step", self.ONE_STEP, ()), ("a sample not sent", self.LATER, (13.18,))):
+      for name, (cand_parts, expected, alike) in candidates.items():
+        with self.subTest(layout=layout, candidate=name):
+          letters, release, (sc, _, base, cand) = self.whole({"gap": 2.5, **how}, self.MINE, cand_parts, omit=omit, more=none)
+          self.assertEqual(letters, expected)
+          self.assertEqual(metrics.projected_alike(Signals(base), Signals(cand), sc), alike)
+          early, late, _, own = self.ends(sc, base)
+          self.assertIn(self.STANDING, own)
+          self.assertGreater(late - early, 0.00004)  # (the two ends are apart: across them a build is further out than itself)
+          if not alike:
+            self.assertIn(self.AGAINST_LATE, release["inconclusive"][0])
+      with self.subTest(layout=layout, tolerance="as it is"):
+        self.assertEqual(self.whole({"gap": 2.5, **how}, self.MINE, self.MINE, omit=omit)[0], "PPFFPPFF")
+
+  def test_three_metres_with_what_was_let_go_put_back_is_asked_under_way_until_the_rest_as_well(self):
+    """The same build twice, so nothing is asked across. With the truck under way until the rest the build has lost
+    0.05 mm of ground, and that is ground let go: three metres and more by the gap there, and less with it put
+    back, is not cleared. Exactly three metres are three metres, to the bit, in every reading."""
+    def twice(gap, where):
+      return self.whole({"gap": gap, **self.ONE_STEP, **where}, self.MINE, self.MINE, omit=())
+
+    for window, where in self.ONE_STEP_WINDOWS.items():
+      with self.subTest(window=window):
+        letters, release, (sc, _, _, cand) = twice(2.644725, where)
+        self.assertEqual(letters, "PIFFPIFF")
+        early, late, at_moments, _ = self.ends(sc, cand)
+        self.assertAlmostEqual(early, 2.99999, places=9)
+        self.assertAlmostEqual(late, 3.00004, places=9)
+        self.assertEqual(at_moments, early)
+        self.assertEqual(len(release["inconclusive"]), 1)
+        for said in ("taken as under way until its rest itself", "under the 3 m a release needs"):
+          self.assertIn(said, release["inconclusive"][0])
+        self.assertNotIn("against the baseline", release["inconclusive"][0])
+        self.assertEqual(twice(2.644745, where)[0], "PPPPPPPP")  # (3.00001 m with it put back)
+        self.assertEqual(twice(2.644675, where)[0], "PPFFPPFF")  # (under three metres either way: the miss both builds have)
+    named = 2.644735
+    for _ in range(16):  # (the gap named for three metres to the bit, with the truck standing from the last sample)
+      sc, recorded = self.stop(omit=(), gap=named, **self.ONE_STEP)
+      early = self.ends(sc, self.builds(recorded, self.MINE)[0])[0]
+      if early == 3.0:
+        break
+      named = math.nextafter(named, math.inf if early < 3.0 else -math.inf)
+    for window, where in self.ONE_STEP_WINDOWS.items():
+      with self.subTest(window=window, gap="three metres"):
+        letters, _, (sc, _, _, cand) = twice(named, where)
+        self.assertEqual(letters, "PPPPPPPP")
+        read = metrics.clearance_readings(Signals(cand), sc, self.SETTINGS)
+        self.assertEqual({read[name]["with"]["lead_gap_min_m"] for name in (self.MOMENTS, self.STANDING, self.TO_REST)}, {3.0})
+        self.assertEqual((read[self.STANDING]["lead_gap_min_m"], read[self.MOMENTS]["lead_gap_min_m"]), (3.0, 3.0))
+        self.assertAlmostEqual(read[self.TO_REST]["lead_gap_min_m"], 3.00005, places=9)
+        letters, release, _ = twice(math.nextafter(named, 0.0), where)  # (the next number under: not three metres)
+        self.assertEqual(letters, "PIFFPIFF")
+        self.assertIn("under the 3 m a release needs", release["inconclusive"][0])
+
+  def test_a_limit_from_above_is_asked_the_other_way_round(self):
+    """A limit a scenario has from above on the gap, missed by both builds: the candidate is further out where it
+    has more room than the baseline. It is taken where it has the most (under way until the rest) and the baseline
+    where it has the least. A limit from both sides is asked both ways."""
+    short = (((9.20, 9.50, 1.29),), ((10.60, 10.90, -1.29),))  # (0.357 m/s faster for 1.4 s in all: 0.4998 m further)
+    limits = {"at most 2 m": {"max": 2.0}, "1 m to 2 m": {"min": 1.0, "max": 2.0}}
+    for by, expected in ((1.90, "FFFFPIFF"), (1.40, "FFFFPPFF")):
+      base_parts = (*self.MINE, *short, *self.EARLIER.pair(9.75, by))
+      for name, limit in limits.items():
+        with self.subTest(by=by, limit=name):
+          how = {"gap": 2.5, **self.ONE_STEP}
+          more = {"bounds": {"lead_gap_min_m": limit}, "tolerances": {"lead_gap_min_m": 0.5}}
+          letters, release, made = self.whole(how, base_parts, self.MINE, omit=(), more=more)
+          self.assertEqual(letters, expected)
+          # (the candidate is the one with more room: the reference is asked the other way round)
+          sc, recorded, base, cand = made
+          (most, _, _), cross = self.across((sc, recorded, cand, base), how, self.MINE, base_parts)
+          self.assertAlmostEqual(most, 0.499980 if by == 1.90 else 0.499930, places=9)
+          self.assertAlmostEqual(cross, 0.500030 if by == 1.90 else 0.499980, places=9)
+          if expected == "FFFFPIFF":
+            self.assertEqual(len(release["inconclusive"]), 1)
+            for said in (self.AGAINST_EARLY, "taken as under way until its rest itself", "lead_gap_min_m", "further out than the baseline"):
+              self.assertIn(said, release["inconclusive"][0])
+
+  def test_a_part_of_a_step_is_travelled_forward_and_never_back(self):
+    """The truck at 0.5 m/s with 90 m behind it in the window, a build that stands, and the car's last sample
+    before the rest 2 ns after a step, 5 ms after it, or at it. In the part of the step up to that sample the
+    build has not moved, so nothing is taken off it there, and the reading is the same number to the bit. As a
+    difference of what the truck has travelled in all, the 2 ns come to 3.6e-15 m more than they are."""
+    slow = (*self.EARLIER.pair(9.17, 1.10), ((9.5, 13.17, -0.25),))
+    readings = {}
+    for name, also in (("at the step", ()), ("2 ns after it", (13.170000002,)), ("5 ms after it", (13.175,))):
+      with self.subTest(last_sample=name):
+        letters, _, (sc, recorded, base, cand) = self.whole({"gap": 2.5, **self.LATER}, slow, (*slow, *self.EARLIER.pair(9.18, 1.50)), also=also, speed=0.5)
+        self.assertEqual(letters, "FFFFPPPP")
+        scene = metrics.Scene(Signals(recorded), sc)
+        begins = metrics.ns_of(13.17)
+        step = int(np.searchsorted(metrics.ns(scene.grid), begins))
+        self.assertGreater(float(scene.travelled[step]), 64.0)
+        for lasts in (2, 5_000_000, 10_000_000):
+          self.assertEqual(scene.forward(begins, begins + lasts, -0.5), 0.0)
+          self.assertEqual(scene.forward(begins, begins + lasts, -0.7), 0.0)
+          self.assertAlmostEqual(scene.forward(begins, begins + lasts, 0.25), 0.75 * lasts / 1e9, delta=1e-18)
+        self.assertEqual(scene.forward(begins, begins + 2, 0.0), 0.5 * 2e-9)
+        self.assertEqual(scene.forward(begins + 2, begins, 0.0), 0.0)
+        self.assertNotEqual(scene.covered(begins, begins + 2) - 0.5 * 2e-9, 0.0)  # (what a difference of two totals makes of it)
+        readings[name] = (self.ends(sc, base)[0], self.ends(sc, cand)[0])
+        self.assertEqual(self.beside(sc, recorded, slow).at(begins + 2, begins), self.beside(sc, recorded, slow).at(begins + 2, begins + 2))
+    self.assertEqual(len(set(readings.values())), 1, readings)
+
+  def test_a_stop_the_driver_took_over_is_read_one_way(self):
+    how, base_parts, cand_parts = self.between_two_ends()
+    sc, recorded = self.stop(**how)
+    self.STOP.put(recorded, 13.176)
+    recorded["log/carState/brakePressed"][recorded["log/carState/t"] > 13.176 - 1e-9] = 1.0
+    sc["takeover_t"] = 13.176
+    base, cand = self.builds(recorded, base_parts, cand_parts)
+    letters, _ = self.judged(sc, base, cand)
+    self.assertEqual(letters, "FFFFPPPP")
+    scene = metrics.Scene(Signals(recorded), sc)
+    self.assertEqual((scene.takeover_ns, scene.hold_ns, scene.problems), (metrics.ns_of(13.176), None, []))
+    for arrays in (base, cand):
+      self.assertEqual(set(metrics.clearance_readings(Signals(arrays), sc, self.SETTINGS)), {"as measured"})
+    self.assertFalse(metrics.projected_alike(Signals(base), Signals(base), sc))  # (no hold: nothing is said of it)

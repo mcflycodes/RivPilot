@@ -1339,7 +1339,9 @@ twelfth place, the stop at its moments to the last digit. Each is asked what the
 asked of a gap, by the same rules and the same limits, for both builds: whether the build is at the vehicle
 (`lead_contact`), the clearance and a limit on the gap, as a miss the baseline does not have, one further out
 than the baseline's by more than the tolerance, or any miss under `--strict`; and the three metres and the
-scenario's limits with what was let go put back. Refused in one reading, the scenario is inconclusive and its
+scenario's limits with what was let go put back. (The two ends of what the car's samples leave open are
+asked across, the candidate at one and the baseline at the other: see below.) Refused in one reading, the
+scenario is inconclusive and its
 verdict is `INVALID`, whatever is declared and with or without `--strict`. The report gives the gap as the
 window measures it, the gap by the other reading and what was missed there, under `inconclusive`, once for
 each reading that refuses it.
@@ -1386,16 +1388,46 @@ What this does and does not do:
   first one at the rest or after it, and where the window ends before that step it is the last step there
   is, which begins before the rest. A moment in that step and before the rest is under way, as it is in a
   window that goes on; a moment after the rest, and the moment the hold ends at, are at rest.
-- **A moment the car's samples leave open is read both ways.** The car says in samples whether the truck
-  moves. From its last sample before the rest to the rest nothing says when the truck came to rest. That is
-  the last sample the car itself sent and vouches for: a step of the grid is no sample, and where the car
-  sent nothing for a step or more the stretch is as long as that. A step, a
-  message of the radar or the rest in that stretch is read as under way, as above, and as at rest as well:
-  standing from that last sample on, over every step and part of a step up to the moment,
-  which leaves less room where a build has ground from before it last stood still. Where the two differ, the
-  second is a reading of its own (`at the moments, standing`), asked like the others, for both builds: one
-  that does not differ is read as at its moments. A miss the baseline has as well is still passed by each
-  reading for itself, within the tolerance, as everywhere.
+- **What the car's samples leave open is read at both ends, each through the whole stop.** The car says in
+  samples whether the truck moves. From its last sample before the rest to the rest nothing says when the
+  truck came to rest. That is the last sample the car itself sent and vouches for: a step of the grid is no
+  sample, and where the car sent nothing for a step or more the stretch is as long as that. When the truck
+  came to rest decides what a build has from then on, at every moment through the hold to where it ends,
+  because ground a build covered before it last stood still is taken off it only while the truck is under
+  way. So the stop is read twice more, each as one history of the whole stop:
+  - `at the moments, standing`: the truck stands from that last sample on. Every step and part of a step
+    from then on is followed as at rest, and the step that sample lies in is under way up to it. Nothing
+    is taken off that any time of rest would have left: the least room a build can have.
+  - `at the moments, to the rest`: the truck is under way until the rest itself. The step the rest lies in
+    is split there, also where the hold ends in that same step. The most room a build can have.
+
+  For every time of rest between the two, a build has at every moment no less room than the first and no
+  more than the second. Each is a reading of its own where it differs from the stop at its moments, for a
+  stop the system finished.
+- **The two builds are asked across the stretch, not at one time of rest each.** A candidate can be further in
+  than the baseline by more than the tolerance for a time of rest between the two ends and for neither end.
+  For a limit from below, and for whether the build is at the vehicle, the candidate is read standing from
+  the last sample and the baseline under way until the rest. The difference between the builds at any one
+  time of rest is no more than that. For a limit from above it is the other way round, and a limit from both
+  sides is asked both ways. A release that would pass and is refused by this is `INVALID`, and its reason
+  names both ends. This asks more than any one time of rest does: a stop can be withheld where no single
+  time of rest has the candidate over the tolerance, by as much as the baseline's own two ends are apart.
+- **Two builds followed from the same things are not set against each other.** Where both ask for the same
+  beyond the recorded request at every step up to the end of the hold, less the 0.1 m/s2 that is no
+  difference, one has at every moment what the other has whenever the truck came to rest. The baseline is
+  then read at the candidate's end, so a build is never further out than itself, with any tolerance and
+  with none. Only that comparison is left out. What is asked of the candidate alone is asked at both ends
+  as before: its own limits, and its gap with what was let go put back. A gap of three metres and more
+  with the truck under way until the rest, and less with what was let go put back, is not cleared.
+- **What was let go, put back, is one figure in every reading.** What is taken off a build and what is let go
+  of its way are the same ground, so the gap with it put back does not depend on when the truck came to
+  rest. The two ends take it from the stop at its moments, to the bit, and exactly three metres is three
+  metres in all of them.
+- **A part of a step is travelled forward and never back.** How far a build moves in the part of a step
+  before the truck is taken as standing is worked out from that part alone: stretch by stretch at the
+  speed the car said last, each from its own length, none below zero. It is not a difference of what the
+  truck has travelled in all, which after tens of metres is off by more than a few nanoseconds of travel
+  come to.
 - **A stop the driver took over** has its gap at the takeover, which is in the window by itself, and is read
   one way.
 
@@ -1872,7 +1904,25 @@ half a metre at both moments, and passes with nothing gained before it stood or 
 before the rest; with a sample of the car not sent before the rest the stretch begins at the last one
 sent, and a message one step and three steps into it has the candidate 0.500080 m and 0.500010 m further
 in with the truck standing throughout, against figures worked out in the test, either side of half a
-metre, and with the steps 2 ms and half a step off; and 77 stops,
+metre, and with the steps 2 ms and half a step off; the two ends of what the car's samples leave open
+are held against a reference that follows a build beside the truck from its requests alone, at both ends
+and every half millisecond between them, with a later rest never less room and no one time of rest
+further apart than the two ends across: a candidate 0.499920 m and 0.499964 m further in at the two ends
+and 0.500020 m with the truck at rest from the step between is `INVALID` for release in every window, and
+passes 0.03 mm short of that; one 0.500004 m further in where the hold ends with the truck standing from
+the last sample, and one whose hold runs two steps on with the truck creeping; the rest and the moving
+off in one step, where the baseline has 0.05 mm more room under way until the rest and the release is
+withheld at 0.500030 m across though no one time of rest has more than 0.499980 m; the steps 2 ms and
+5 ms off, two samples not sent, a sample between two steps, and builds of which the faster one is the
+other in the next step, each either side of half a metre; the same build twice with no tolerance, which
+passes, as does one that differs by less than the 0.1 m/s2, where one step of 0.2 m/s2 at another time
+is asked across and `INVALID`; the same build twice at 2.99999 m and 3.00004 m at the two ends, which is
+`INVALID` for the three metres with what was let go put back, exactly three metres put back in every
+reading, which passes, and the next number under it, which does not; a limit from above and one from
+both sides, with the candidate further out at 0.500030 m across and 0.499980 m at any one time of rest;
+a build that stands beside a truck at 0.5 m/s with 90 m behind it, whose reading is the same to the bit
+with the last sample at a step, 2 ns after it and 5 ms after it; and a stop the driver took over, which
+has one reading; and 77 stops,
 with the earlier ones, have every figure to the last digit as the code before had it, and every verdict
 in all eight modes the same or a release that passed and is `INVALID`, seventeen of them; and
 the time to the vehicle and the braking needed are, to the last digit, what the
