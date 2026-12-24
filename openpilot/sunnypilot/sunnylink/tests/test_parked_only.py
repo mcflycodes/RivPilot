@@ -693,12 +693,16 @@ class TestLaneCenteringSettingsAreReadBack(OpenpilotTestCase):
       assert parked_only.device_seen(sm) is None and seen() is None, "none received"
       seen.wait(0.0)
       receive(False)
-      started, age = seen()
+      state = seen()
+      assert state is not None
+      started, age = state
       assert started is False and 0.0 <= age < 1.0 and lane_correction.parked_by_device(seen())
       receive(False, valid=False)
       assert seen() is None, "the last one received is marked invalid"
       receive(True)
-      assert seen()[0] is True and not lane_correction.parked_by_device(seen())
+      state = seen()
+      assert state is not None and state[0] is True and not lane_correction.parked_by_device(seen())
       receive(False, ago=lane_correction.PARKED_FRESH + 1.0)
-      assert seen()[1] > lane_correction.PARKED_FRESH and not lane_correction.parked_by_device(seen())
+      state = seen()
+      assert state is not None and state[1] > lane_correction.PARKED_FRESH and not lane_correction.parked_by_device(seen())
       seen.wait(5.0)  # one is there: nothing to wait for

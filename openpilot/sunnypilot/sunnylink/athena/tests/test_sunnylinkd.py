@@ -1252,9 +1252,12 @@ class TestSaveParamsLaneCenteringSettings(OpenpilotTestCase):
     with mock.patch.object(sunnylinkd, "_device_seen", None):
       assert REAL_DEVICE_STATE() is None
     with mock.patch.object(sunnylinkd, "_device_seen", (False, time.monotonic() - 3.0)):
-      started, age = REAL_DEVICE_STATE()
+      state = REAL_DEVICE_STATE()
+      assert state is not None
+      started, age = state
       assert started is False and 3.0 <= age < 60.0 and not lane_correction.parked_by_device(REAL_DEVICE_STATE())
     with mock.patch.object(sunnylinkd, "_device_seen", (False, time.monotonic())):
       assert lane_correction.parked_by_device(REAL_DEVICE_STATE())
     with mock.patch.object(sunnylinkd, "_device_seen", (True, time.monotonic())):
-      assert REAL_DEVICE_STATE()[0] is True and not lane_correction.parked_by_device(REAL_DEVICE_STATE())
+      state = REAL_DEVICE_STATE()
+      assert state is not None and state[0] is True and not lane_correction.parked_by_device(REAL_DEVICE_STATE())

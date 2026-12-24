@@ -594,7 +594,7 @@ class TestStepTimes(unittest.TestCase):
           original.step(step, lost=unread)
           controls.step(step_times.retime(step, 5_000_000_000), lost=unread)
         assert original.answers == controls.answers and original.answers[-1] is True and not any(original.answers[:-1])
-        assert controls.holds.logMonoTime == 5_000_000_000
+        assert controls.holds is not None and controls.holds.logMonoTime == 5_000_000_000
 
   def test_steps_with_no_command_never_let_the_harness_accept_more(self):
     # Steps with a command and steps with none, many of them given one log time: statements about messages that are

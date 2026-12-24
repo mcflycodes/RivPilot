@@ -1469,15 +1469,18 @@ class TestStoringAValueThatStandsAlone(OpenpilotTestCase):
     assert fresh == 2.0
     for state, parked in (((False, 0.0), True), ((False, fresh), True), ((False, fresh / 2), True), ((False, fresh + 0.001), False),
                           ((True, 0.0), False), ((False, -0.001), False), ((False, math.nan), False), ((False, math.inf), False),
-                          (None, False), ((), False), ((False, None), False), ("parked", False)):
+                          (None, False)):
       with self.subTest(state=state):
         assert lane_correction.parked_by_device(state) is parked
+    malformed: tuple[Any, ...] = ((), (False, None), "parked")
+    for invalid in malformed:
+      with self.subTest(state=invalid):
+        assert lane_correction.parked_by_device(invalid) is False
 
   def test_what_lane_centering_uses_for_whatever_is_stored(self):
-    from types import SimpleNamespace
     from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_KEYS, TUNING_RANGES, LaneCenteringController, tuning_value
     assert set(TUNING_RANGES) == set(TUNING_KEYS) - {"LaneCenteringSingleLine"}
-    reader = SimpleNamespace(params=self.params)
+    reader = LaneCenteringController(self.params, available=False)
     for key, (default, low, high) in TUNING_RANGES.items():
       assert self.params.get_default_value(key) == default and low <= default <= high
       for contents, used in ((b"nan", default), (b"inf", default), (b"-inf", default), (b"", default), (None, default), (b"not a number", default),
@@ -1485,9 +1488,9 @@ class TestStoringAValueThatStandsAlone(OpenpilotTestCase):
         with self.subTest(key=key, contents=contents):
           put_file(self.params, key, contents)
           assert tuning_value(key, self.params.get(key, return_default=True)) == used
-          assert LaneCenteringController._float_param(reader, key) == used, "the controller reads it the same way"
+          assert reader._float_param(key) == used, "the controller reads it the same way"
       put_folder(self.params, key)
-      assert LaneCenteringController._float_param(reader, key) == default
+      assert reader._float_param(key) == default
       put_file(self.params, key, None)
     for raw in (None, "x", [], object()):
       assert tuning_value("LaneCenteringGain", raw) == 0.6
@@ -1827,7 +1830,7 @@ class TestCommandProofs(OpenpilotTestCase):
       with mock.patch.object(lane_correction, "PROOFS_KEPT", 10**9):
         everything = CommandProofs()
       asked = sorted(rng.sample(range(len(commands)), 3))
-      events = [("say", rng.randrange(len(commands)), rng.random() < 0.3) for _ in range(rng.randint(2, 9))]
+      events: list[tuple[str, int, bool | None]] = [("say", rng.randrange(len(commands)), rng.random() < 0.3) for _ in range(rng.randint(2, 9))]
       events += [("ask", i, None) for i in asked]
       rng.shuffle(events)
       order = iter(asked)

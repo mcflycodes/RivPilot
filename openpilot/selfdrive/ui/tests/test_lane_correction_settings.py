@@ -269,6 +269,9 @@ class Screens(OpenpilotTestCase):
   """A Rivian, parked, with the screens' own state stood in for: `car` sets what the screen takes the car and the
   drive to be."""
   def setup_method(self):
+    self.setup_screens()
+
+  def setup_screens(self):
     from openpilot.selfdrive.ui.ui_state import ui_state
     from openpilot.system.ui.lib.application import gui_app
     # no window in tests: widgets get stand-in fonts and textures
@@ -799,7 +802,7 @@ class TestTheScreensOwnLoop(Screens):
   for and right before it, by the thread that makes it."""
 
   def setup_method(self):
-    Screens.openpilot_setup_method(self)  # where the base class's setup_method is kept (OpenpilotTestCase)
+    self.setup_screens()
     for name, value in (("sm", messaging.SubMaster(list(self.ui_state.sm.services))), ("ignition", False),
                         ("panda_type", self.ui_state.panda_type), ("light_sensor", self.ui_state.light_sensor)):
       patcher = patch.object(self.ui_state, name, value)
@@ -836,7 +839,8 @@ class TestTheScreensOwnLoop(Screens):
     assert REAL_DEVICE() is None and self.ui_state.is_offroad(), "nothing received yet"
     assert self.press(CENTERING, True) == (False, False), "nothing received yet"
     self.loop(False)
-    assert self.ui_state.started is False and REAL_DEVICE()[0] is False and 0.0 <= REAL_DEVICE()[1] < 1.0
+    state = REAL_DEVICE()
+    assert self.ui_state.started is False and state is not None and state[0] is False and 0.0 <= state[1] < 1.0
     assert self.press(CENTERING, True) == (True, True)
     assert self.press(CENTERING, False) == (False, True)
     for name, turn in (("marked invalid", {"valid": False}), ("old: the loop has stopped", {"age": lane_correction.PARKED_FRESH + 1.0}),

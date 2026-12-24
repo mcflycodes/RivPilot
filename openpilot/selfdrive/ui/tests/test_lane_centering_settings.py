@@ -242,7 +242,7 @@ class Writes:
 class TuningScreens(screens.Screens):
   """A Rivian, parked, the seven stored as their declared defaults, and the screen's own state stood in for."""
   def setup_method(self):
-    screens.Screens.openpilot_setup_method(self)
+    self.setup_screens()
     self.defaults()
     del lane_correction.presses.results[:]
 
@@ -452,7 +452,7 @@ class TestCustomizeLaneCentering(TuningScreens):
   def test_a_stored_value_that_is_no_number_or_far_out_of_range_shows_as_what_lane_centering_uses(self):
     from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_RANGES, LaneCenteringController
     panel = Panel()
-    reader = SimpleNamespace(params=self.params)
+    reader = LaneCenteringController(self.params, available=False)
     for key, (default, low, high) in TUNING_RANGES.items():
       control = panel.items[key].action_item
       for was in (low, 0.0 if low <= 0.0 <= high else high):  # what the control showed before
@@ -463,7 +463,7 @@ class TestCustomizeLaneCentering(TuningScreens):
             assert panel.shown(key) == was
             put_file(self.params, key, contents)
             panel.frame()  # no stored value is too large to scale
-            used = LaneCenteringController._float_param(reader, key)
+            used = reader._float_param(key)
             assert math.isclose(panel.shown(key), used, abs_tol=1e-9), f"shows {panel.shown(key)} while lane centering uses {used}"
             assert control.min_value <= control.current_value <= control.max_value
       self.params.put(key, default, block=True)
@@ -483,7 +483,7 @@ class TestCustomizeLaneCenteringOnTheScreensOwnLoop(TuningScreens):
   thread that makes it."""
 
   def setup_method(self):
-    screens.Screens.openpilot_setup_method(self)
+    self.setup_screens()
     for name, value in (("sm", messaging.SubMaster(list(self.ui_state.sm.services))), ("ignition", False),
                         ("panda_type", self.ui_state.panda_type), ("light_sensor", self.ui_state.light_sensor)):
       patcher = patch.object(self.ui_state, name, value)
