@@ -20039,7 +20039,7 @@ class TestAStopIsReadAtBothEndsOfWhatTheCarsSamplesLeaveOpen(StopsTheCarsSamples
     def asked(name, limit, standing, to_rest, with_standing, with_to_rest):
       check = {"metric": name, "limit": limit, "on": "replay", "status": "fail"}
       ends = {self.STANDING: {name: standing, "with": with_standing}, self.TO_REST: {name: to_rest, "with": with_to_rest}}
-      return compare.meets_only_between([check], ends, {"lead_gap_min_m": 3.1})
+      return compare.met_between([check], ends, {"lead_gap_min_m": 3.1})
 
     gap, clearance = "lead_gap_min_m", "lead_clearance_min_m"
     missed = asked(gap, both, 3.1, 3.10005, {gap: 3.1}, {gap: 3.1})
@@ -20053,7 +20053,7 @@ class TestAStopIsReadAtBothEndsOfWhatTheCarsSamplesLeaveOpen(StopsTheCarsSamples
     self.assertEqual(asked(gap, both, 3.10004, 3.10005, {gap: 3.1}, {gap: 3.1}), [])       # (over it at both ends)
     self.assertEqual(asked(gap, both, 3.10001, 3.10005, {gap: 3.1}, {gap: 3.1}), [])       # (met at an end: asked there)
     self.assertEqual(asked(gap, both, 3.1, 3.10003, {gap: 3.1}, {gap: 3.1}), [])
-    self.assertEqual(asked(gap, {"min": 3.10001}, 3.1, 3.10005, {gap: 3.1}, {gap: 3.1}), [])  # (a limit from one side has no two sides)
+    self.assertEqual(asked(gap, {"min": 3.10001}, 3.1, 3.10005, {gap: 3.1}, {gap: 3.1}), [])  # (from one side: met at an end, asked there)
     self.assertEqual(asked(gap, both, math.nan, 3.10005, {gap: 3.1}, {gap: 3.1}), [])
     self.assertEqual(asked("lead_contact", {"max": 0}, 1.0, 1.0, {}, {}), [])
     # (three metres are needed with it put back, whatever the limit is; and of the clearance as of the gap)
@@ -20064,6 +20064,171 @@ class TestAStopIsReadAtBothEndsOfWhatTheCarsSamplesLeaveOpen(StopsTheCarsSamples
     self.assertEqual(len(asked(clearance, room, 0.1, 0.10005, {gap: 3.1, clearance: 0.1}, {gap: 3.1, clearance: 0.1})), 1)
     self.assertEqual(asked(clearance, room, 0.1, 0.10005, {gap: 3.10002, clearance: 0.10002}, {gap: 3.10002, clearance: 0.10002}), [])
     self.assertIn("cannot be reckoned", asked(clearance, room, 0.1, 0.10005, {clearance: 0.10002}, {gap: 3.10002, clearance: 0.10002})[0])
+
+  def test_a_limit_is_asked_wherever_from_one_end_to_the_other_a_candidate_meets_it_with_something_let_go(self):
+    """A build that meets a limit with the truck standing from the last sample, with nothing let go there, and is
+    over it under way until the rest: 2.999940 m and 2.999990 m against 2.999930 m to 2.999970 m. The first is
+    its own figure put back and is asked nothing more; the second is a miss, and one the baseline can have. For
+    a rest at 13.172 s it is 2.999960 m, which meets the limit, with 0.000020 m let go: 2.999940 m with that
+    put back, under the three metres a release needs. What is asked is all of the stretch from one end to the
+    other that the limit allows, less an end with nothing let go: whichever of the two ends the limit takes in,
+    to the last digit, and whatever the baseline is."""
+    a_millimetre = (((9.30, 9.40, 0.2),), ((9.40, 9.50, -0.2),))
+    further = (*self.MINE, *a_millimetre)
+    how = {"gap": 2.644675, **self.ONE_STEP}
+    low, high = 2.999930, 2.999970
+    gap = "lead_gap_min_m"
+    between = "a limit which it meets for a time of rest between the two with something let go"
+    either_side = "which it meets for a time of rest between the two"
+    under_three = "with what was let go put back the gap is 2.99994 m, under the 3 m a release needs"
+    builds = (("the same build twice", self.MINE, True), ("a baseline 1 mm further in", further, False))
+
+    def held(low, high, tolerance=0.01):
+      bound = {key: value for key, value in (("min", low), ("max", high)) if value is not None}
+      return {"bounds": {gap: bound}, "tolerances": {gap: tolerance}}
+
+    def allowed(value, least, most):
+      return (least is None or value >= least) and (most is None or value <= most)
+
+    for name, base_parts, alike in builds:
+      for window, where in self.ONE_STEP_WINDOWS.items():
+        with self.subTest(baseline=name, window=window):
+          letters, release, (sc, recorded, base, cand) = self.whole({**how, **where}, base_parts, self.MINE, omit=(), more=held(low, high))
+          self.assertEqual(letters, "PIFFPIFF")
+          self.assertEqual(len(release["inconclusive"]), 1)
+          for said in (between, "the first meets its limit (at least 2.99993 m and at most 2.99997 m) with nothing let go there and the second misses it",
+                       under_three, gap):
+            self.assertIn(said, release["inconclusive"][0])
+          self.assertEqual(metrics.projected_alike(Signals(base), Signals(cand), sc), alike)
+          # by the reference, for every half millisecond the rest may have been at: in the limit with nothing
+          # taken off for a rest at the last sample, in it with something taken off after that and up to
+          # 13.1725 s, over it from 13.1735 s; and with nothing taken off 2.999940 m whenever, under three metres
+          rest = how["rest"]
+          first = max(round(float(sent) * 1e9) for sent in recorded["log/carState/t"] if sent < rest - 1e-9)
+          moments = self.times(first / 1e9, rest)
+          beside = self.beside(sc, recorded, self.MINE)
+          swept = dict(zip(moments, (beside.gap(taken, rest, how["off"], how["gap"]) for taken in moments), strict=True))
+          whole = self.beside(sc, recorded, self.MINE)
+          whole.old = []  # (nothing is four seconds old to it: nothing is taken off)
+          put_back = {whole.gap(taken, rest, how["off"], how["gap"]) for taken in moments}
+          self.assertEqual(len(put_back), 1)
+          restored = min(put_back)
+          self.assertAlmostEqual(restored, 2.999940, places=9)
+          self.assertLess(restored, 3.0)
+          self.assertEqual(moments[0], 13_170_000_000)
+          for at, figure in ((13_170_000_000, 2.999940), (13_172_000_000, 2.999960), (13_172_500_000, 2.999965), (13_173_500_000, 2.999975),
+                             (13_175_000_000, 2.999990)):
+            self.assertAlmostEqual(swept[at], figure, places=9)
+          self.assertAlmostEqual(swept[13_172_000_000] - restored, 0.000020, places=9)  # (what is let go for a rest at 13.172 s)
+          self.assertAlmostEqual(swept[13_170_000_000] - restored, 0.0, places=12)      # (and nothing for one at the last sample)
+          steps = np.diff(list(swept.values()))
+          self.assertTrue(np.all((steps >= 0.0) & (steps < 6e-6)))  # (one stretch from the one end to the other, and no leap in it)
+          self.assertTrue(low < swept[13_170_000_000] < swept[13_172_500_000] < high < swept[13_173_500_000])
+          # the gate's two ends are the reference's, and what it puts back is; nothing is let go at the first end
+          standing, to_rest, _, own = self.ends(sc, cand)
+          self.assertEqual(own, {self.STANDING, self.TO_REST})
+          self.assertAlmostEqual(standing, swept[moments[0]], places=9)
+          self.assertAlmostEqual(to_rest, swept[moments[-1]], places=9)
+          read = metrics.clearance_readings(Signals(cand), sc, self.SETTINGS)
+          for end in (self.STANDING, self.TO_REST):
+            self.assertAlmostEqual(read[end]["with"][gap], restored, places=9)
+          self.assertEqual(read[self.STANDING]["with"][gap], read[self.STANDING][gap])
+          self.assertLess(read[self.TO_REST]["with"][gap], read[self.TO_REST][gap])
+    # every way a limit can take in the two ends, to the last digit. What has to come of it is said twice: by the
+    # verdicts, and by the rule from the build's own two ends and what it puts back (`refused`), which for the
+    # same build twice is all that can withhold a release, every miss being the baseline's as well. And where the
+    # limit does not lie on a figure of the sweep, by the reference alone (`by_the_sweep`).
+    _, _, (sc, recorded, _, cand) = self.whole(how, self.MINE, self.MINE, omit=())
+    standing, to_rest, _, _ = self.ends(sc, cand)
+    restored = metrics.clearance_readings(Signals(cand), sc, self.SETTINGS)[self.TO_REST]["with"][gap]
+    rest = how["rest"]
+    first = max(round(float(sent) * 1e9) for sent in recorded["log/carState/t"] if sent < rest - 1e-9)
+    beside, whole = self.beside(sc, recorded, self.MINE), self.beside(sc, recorded, self.MINE)
+    whole.old = []
+    swept = [(beside.gap(taken, rest, how["off"], how["gap"]), whole.gap(taken, rest, how["off"], how["gap"])) for taken in self.times(first / 1e9, rest)]
+    up, down = (lambda value: math.nextafter(value, math.inf)), (lambda value: math.nextafter(value, -math.inf))
+    # (limit: from, to, the same build twice, a baseline 1 mm further in, whether the sweep can say it)
+    table = {"standing end in, other end out": (low, high, "PIFFPIFF", "PIFFPIFF", True),
+             "from above only": (None, high, "PIFFPIFF", "PIFFPIFF", True),
+             "to exactly the standing end: the figure with nothing let go and no other": (low, standing, "PPFFPPFF", "PPFFPPFF", False),
+             "at most exactly the standing end": (None, standing, "PPFFPPFF", "PIFFPIFF", False),
+             "to one digit over the standing end": (low, up(standing), "PIFFPIFF", "PIFFPIFF", False),
+             "from exactly the standing end": (standing, high, "PIFFPIFF", "PIFFPIFF", False),
+             "from one digit over the standing end, both ends out": (up(standing), high, "PIFFPIFF", "PIFFPIFF", False),
+             "both ends out, on either side": (2.999952, 2.999968, "PIFFPIFF", "PIFFPIFF", True),
+             "one figure strictly between the ends and no other": (2.999960, 2.999960, "PIFFPIFF", "PIFFPIFF", False),
+             "other end in, to the last digit": (2.999952, to_rest, "PIFFPIFF", "PIFFPIFF", False),
+             "other end in": (2.999952, 3.1, "PIFFPIFF", "PIFFPIFF", True),
+             "from exactly the other end": (to_rest, 3.1, "PIFFPIFF", "PIFFPIFF", False),
+             "from one digit over the other end: under it whenever": (up(to_rest), 3.1, "PPFFPPFF", "PPFFPPFF", False),
+             "to one digit under the standing end: over it whenever": (2.9, down(standing), "PPFFPPFF", "FFFFFFFF", False),
+             "both ends in": (low, 2.999995, "PIFFPIFF", "PIFFPIFF", True),
+             "both ends in, to the last digit": (standing, to_rest, "PIFFPIFF", "PIFFPIFF", False),
+             "from below only": (low, None, "PIFFPIFF", "PIFFPIFF", True)}
+    for name, (least, most, same, other, by_the_sweep) in table.items():
+      from_, to = max(standing, -math.inf if least is None else least), min(to_rest, math.inf if most is None else most)
+      met_with_something_let_go = from_ <= to and (from_ < to or from_ != standing)
+      refused = met_with_something_let_go and (restored < 3.0 or not allowed(restored, least, most))
+      if by_the_sweep:
+        self.assertEqual(any(allowed(figure, least, most) and figure - with_it > 1e-9 and (with_it < 3.0 or not allowed(with_it, least, most))
+                             for figure, with_it in swept), refused, name)
+      for baseline, base_parts, expected in (("the same build twice", self.MINE, same), ("a baseline 1 mm further in", further, other)):
+        with self.subTest(limit=name, baseline=baseline):
+          letters, release, _ = self.whole(how, base_parts, self.MINE, omit=(), more=held(least, most))
+          self.assertEqual(letters, expected)
+          if base_parts is self.MINE:
+            self.assertEqual(letters[1] == "I" and letters[5] == "I", refused)
+          elif refused:
+            self.assertEqual((letters[1], letters[5]), ("I", "I"))
+          if letters[5] == "I" and not allowed(to_rest, least, most) and (from_ < to or from_ not in (standing, to_rest)):
+            # (no end that the limit allows says it: it is said of the stretch between, once)
+            self.assertEqual(sum(either_side in text for text in release["inconclusive"]), 1)
+            self.assertTrue(any(under_three in text for text in release["inconclusive"]))
+          elif letters[5] == "I":
+            self.assertEqual(sum(either_side in text for text in release["inconclusive"]), 0)
+    self.assertEqual(standing, 2.99994)  # (the figures the table is cut to, as the gate has them)
+    self.assertAlmostEqual(to_rest, 2.99999, places=12)
+    self.assertEqual(restored, standing)
+    # kept: the limits as they are without a limit on the gap, and three metres there with what was let go put back
+    plain = {"no limit of its own: three metres to stay free, missed whenever": (how, {}, "PPFFPPFF", "PPFFPPFF"),
+             "0.0001 m more named, no limit of its own": ({**how, "gap": how["gap"] + 0.0001}, {}, "PPPPPPPP", "PPPPPPPP"),
+             "0.0001 m more named, standing end in and other end out": ({**how, "gap": how["gap"] + 0.0001}, held(3.000030, 3.000070), "PPPIPPPI", "PPPIPPPI"),
+             "0.0001 m more named, from above only": ({**how, "gap": how["gap"] + 0.0001}, held(None, 3.000070), "PPPIPPPI", "PIPIPIPI")}
+    for name, (named, limits, same, other) in plain.items():
+      for baseline, base_parts, expected in (("the same build twice", self.MINE, same), ("a baseline 1 mm further in", further, other)):
+        with self.subTest(kept=name, baseline=baseline):
+          letters, release, _ = self.whole(named, base_parts, self.MINE, omit=(), more=limits)
+          self.assertEqual(letters, expected)
+          self.assertFalse(any(either_side in text for text in release.get("inconclusive") or ()))
+    # what is asked between the two ends, by itself
+    def asked(limit, standing, to_rest, with_standing, with_to_rest):
+      check = {"metric": gap, "limit": limit, "on": "replay", "status": "pass"}
+      ends = {self.STANDING: {gap: standing, "with": {gap: with_standing}}, self.TO_REST: {gap: to_rest, "with": {gap: with_to_rest}}}
+      return compare.met_between([check], ends, {gap: standing})
+
+    both = {"min": 2.99993, "max": 2.99997}
+    found = asked(both, 2.99994, 2.99999, 2.99994, 2.99994)
+    self.assertEqual(len(found), 1)
+    for said in (between, under_three, "with nothing let go there"):
+      self.assertIn(said, found[0])
+    self.assertEqual(len(asked({"max": 2.99997}, 2.99994, 2.99999, 2.99994, 2.99994)), 1)
+    self.assertEqual(asked({"max": 2.99994}, 2.99994, 2.99999, 2.99994, 2.99994), [])                      # (the figure with nothing let go and no other)
+    self.assertEqual(len(asked({"max": math.nextafter(2.99994, 3.0)}, 2.99994, 2.99999, 2.99994, 2.99994)), 1)  # (and one more)
+    self.assertEqual(asked({"max": 2.99994}, 2.99994, 2.99994, 2.9999, 2.9999), [])                        # (no stretch: asked at the end, which is both)
+    self.assertEqual(asked(both, 2.99994, 2.99999, 2.9999, 2.9999), [])   # (something let go at the end that meets: refused there, by its own reading)
+    self.assertEqual(len(asked(both, 2.99994, 2.99999, 2.99994, 2.9999)), 1)  # (what is put back differs between the ends: the less favourable holds)
+    self.assertEqual(len(asked({"min": 2.99996}, 2.99999, 2.99994, 2.99999, 2.99999)), 1)  # (the other way round: nothing let go at the end with more room)
+    self.assertEqual(asked({"min": 2.99996}, 2.99999, 2.99994, 3.0, 3.0), [])              # (three metres with it put back, to the digit)
+    self.assertEqual(asked({"max": 3.00002}, 3.0, 3.00005, 3.0, 3.0), [])                  # (exactly three metres with nothing let go, and put back)
+    under = math.nextafter(3.0, 0.0)
+    self.assertEqual(len(asked({"max": 3.00002}, under, 3.00005, under, under)), 1)        # (and one digit under them)
+    self.assertEqual(asked({"min": 3.00003, "max": 3.00007}, 3.00004, 3.00009, 3.00004, 3.00004), [])      # (three metres there and the limit met)
+    over = asked({"min": 3.00005, "max": 3.00007}, 3.00004, 3.00009, 3.00004, 3.00004)
+    self.assertEqual(len(over), 1)
+    self.assertIn("with what was let go put back it is 3.00004 m, which misses that limit", over[0])
+    self.assertIn("cannot be reckoned", asked(both, 2.99994, 2.99999, 2.99994, math.nan)[0])
+    self.assertEqual(asked(both, 2.99998, 2.99999, 2.99994, 2.99994), [])  # (over it whenever the truck came to rest)
+    self.assertEqual(asked(both, 2.9999, 2.99992, 2.9999, 2.9999), [])     # (under it whenever)
 
   def test_less_than_the_floor_is_no_difference_whichever_way_it_is_less(self):
     """0.05 m/s2 less than the recorded request is as little a difference as 0.05 m/s2 more. What is left of it

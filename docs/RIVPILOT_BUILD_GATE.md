@@ -1428,16 +1428,24 @@ What this does and does not do:
   with none. Only that comparison is left out. What is asked of the candidate alone is asked at both ends
   as before: its own limits, and its gap with what was let go put back. A gap of three metres and more
   with the truck under way until the rest, and less with what was let go put back, is not cleared.
-- **A limit the candidate meets only between its two ends is asked there.** A limit from both sides can be
-  missed at both ends: under it with the truck standing from the last sample, over it under way until the
-  rest. Each of the two misses can be one the baseline has, and passes as known; for a time of rest
-  between the two the candidate meets the limit and has no miss at all. A gap that meets its limit has to
-  meet it with what was let go put back as well, and at an end that misses nothing asks that. So it is
-  asked for the time between: what was let go put back, as either end has it, has to meet the limit and
-  leave three metres, or the release is `INVALID`. This is asked of the candidate alone, whatever the
-  baseline has and whether or not the two builds are followed from the same things, so the same build
-  twice is withheld by it too. A limit met at an end is asked there as before, and one that is missed on
-  one side whenever the truck came to rest is a miss throughout.
+- **A limit is asked wherever, from one end to the other, the candidate meets it.** The two ends are two
+  figures of one stretch: for some time of rest the candidate has each figure from the one to the other. A
+  gap that meets its limit has to meet it with what was let go put back as well, and leave three metres,
+  and that holds for every figure of the stretch that the limit allows, not for the two ends only. An end
+  can miss where a time of rest between the two does not: under a limit from both sides at one end and over
+  it at the other, or over a limit from above at one end only. Each such miss can be one the baseline has,
+  and passes as known. And an end can meet its limit with nothing let go, which is its own figure put back
+  and is asked nothing more, where every later time of rest has something let go. So what was let go put
+  back, as either end has it, is asked for all of the stretch that the limit allows, less only an end
+  with nothing let go: it has to meet the limit and leave three metres, or the release is `INVALID`. The
+  limit's two edges and whether an end meets or misses come into it only as where that part of the stretch
+  begins and stops. One figure with nothing let go, and no other that the limit allows, stays what it was.
+  This is asked of the candidate alone, whatever the baseline has and whether or not the two builds are
+  followed from the same things, so the same build twice is withheld by it too. Where an end that the
+  limit allows has something let go, its own reading asks the same and says it; and a figure outside the
+  limit whenever the truck came to rest is a miss throughout. With the limits as they are (three metres
+  to stay free) nothing comes of this that the ends do not say: a gap that meets them is three metres, and
+  the end with the most room asks that of it.
 - **What was let go, put back, is one figure in every reading.** What is taken off a build and what is let go
   of its way are the same ground, so the gap with it put back does not depend on when the truck came to
   rest. The two ends take it from the stop at its moments, to the bit, and exactly three metres is three
@@ -1947,7 +1955,11 @@ over at the other and meets between, with a candidate 1 mm further in or with 1 
 is under such a limit at one end and over it at the other, 3.100020 m for a rest between and 3.100000 m
 with what was let go put back by the reference, which is `INVALID` against itself and against a baseline
 1 mm further in, with the limit at its own two ends to the last digit and one digit inside them, and
-passes where it is on one side of the limit throughout or in it at both ends; 0.05 m/s2 less than the recorded request and 0.05 m/s2 more, both of which are no
+passes where it is on one side of the limit throughout or in it at both ends; a build that meets a limit
+with nothing let go at one end, 2.999940 m, is over it at the other and meets it for a rest between with
+0.000020 m let go, under three metres with that put back, which is `INVALID` against itself and against a
+baseline 1 mm further in for every way the limit takes in the two ends but one, the figure with nothing
+let go and no other, and is what it was with three metres there or with the limits as they are; 0.05 m/s2 less than the recorded request and 0.05 m/s2 more, both of which are no
 difference with no tolerance, where one step of 0.2 m/s2 less is; a request after the hold has ended,
 which leaves a release what it is in three windows, where one in the step the hold ends in does not; and
 the last two with the limits and the tolerance as they are, on a stop that ends 0.01 mm past the vehicle

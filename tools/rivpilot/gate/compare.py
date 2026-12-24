@@ -621,13 +621,16 @@ def clearance_read_otherwise(checks: list[dict], base: Signals, cand: Signals, s
   the last digit, with any tolerance and with none. What is asked of the candidate alone stays as it is at
   both ends: its own limits, and its gap with what was let go put back.
 
-  And it is asked between the two ends where only there the candidate meets a limit. A limit from both sides
-  can be missed at both ends, under it with the truck standing from the last sample and over it under way until
-  the rest: each miss can be one the baseline has, and for a time of rest between them the candidate has none.
-  Of a figure that meets its limit the same figure with the way put back is asked, and nothing asks it at an
-  end that misses. So it is asked for that time: what was let go put back, as either end has it, has to meet
-  the limit and leave RELEASE_GAP_M (meets_only_between). Of the candidate alone, whatever the baseline has
-  and whether the two are followed from the same things or not."""
+  And it is asked between the two ends, wherever from one to the other the candidate meets a limit. Of a figure
+  that meets its limit the same figure with the way put back is asked, and the two ends are two figures of a
+  stretch: for some time of rest the candidate has each figure between them. An end can miss where a time of
+  rest between does not (under a limit from both sides at one end and over it at the other; or over a limit
+  from above at one end only), and each miss can be one the baseline has. An end can meet its limit with
+  nothing let go, which is its own figure put back and is asked nothing more, where every other time of rest
+  has something let go. So what was let go put back, as either end has it, has to meet the limit and leave
+  RELEASE_GAP_M wherever the stretch reaches into what the limit allows, less only an end that has nothing let
+  go (met_between). Of the candidate alone, whatever the baseline has and whether the two are followed from
+  the same things or not."""
   # (what a gap decides: the gap, the clearance it leaves, and whether the build is at the vehicle)
   held_to = [check for check in checks if check["on"] == "replay" and check["metric"] in (CLEARANCE, GAP, CONTACT) and check["status"] in ("pass", "fail")]
   if not held_to:
@@ -701,41 +704,75 @@ def clearance_read_otherwise(checks: list[dict], base: Signals, cand: Signals, s
       out.append(f"the gap to the vehicle ahead is {metres(measured.get(GAP, math.nan))} m as this window measures it and is not refused by that. "
                  + f"The same stop read {how}{against} has {metres(read['candidate'].get(GAP, math.nan))} m, and there: {'; and '.join(why)}. "
                  + "A stop is not cleared for a release by where its window ends or where its moments lie among the steps, whatever is declared")
-  out += meets_only_between(held_to, ends["candidate"], measured)
+  out += met_between(held_to, ends["candidate"], measured)
   return out
 
 
-def meets_only_between(held_to: list[dict], ends: Mapping, measured: Mapping) -> list[str]:
-  """Why a gap that misses a limit at both ends of what the car's samples leave open, on either side of it, is
-  not one a release can rest on: between the two ends it meets the limit, and with what was let go put back it
-  does not, or is under RELEASE_GAP_M (clearance_read_otherwise)."""
+def met_between(held_to: list[dict], ends: Mapping, measured: Mapping) -> list[str]:
+  """Why a gap is not one a release can rest on for a time of rest between the two ends of what the car's
+  samples leave open, where no end has said so (clearance_read_otherwise).
+
+  A figure runs from what it is with the truck standing from the last sample to what it is under way until the
+  rest, and for some time of rest it is each figure from the one to the other. All of that which the limit
+  allows is figures that meet their limit, and of such a figure the same with what was let go put back is
+  asked (clearance_unsaid): it has to meet the limit as well, and leave RELEASE_GAP_M. One figure is asked
+  nothing more: one with nothing let go, which is itself put back. Only an end can be shown to be that, by its
+  own figures. So what is asked here is all of the stretch that the limit allows, less an end with nothing let
+  go: the limit's own two edges come into it only as where that begins and stops, and whether an end meets the
+  limit or misses it only as whether the end is of it.
+
+  Not said where that is one figure and an end's (the end's own reading asks it, as it is there), and not said
+  again where an end that the limit allows has something let go and is refused by its own figures. What was
+  let go put back is taken as either end has it: the two are one figure, and where they are not the less
+  favourable holds."""
   out = []
+  both = (STANDING, TO_REST)
   for check in held_to:
     name = check["metric"]
     if name not in (CLEARANCE, GAP):
       continue
     limit = {k: v for k, v in check["limit"].items() if k != "optional"}
-    here, there = (ends[end].get(name, math.nan) for end in (STANDING, TO_REST))
-    if not (finite(here) and finite(there)) or check_bound(here, limit) != "fail" or check_bound(there, limit) != "fail":
+    figure = {end: ends[end].get(name, math.nan) for end in both}
+    if not all(finite(value) for value in figure.values()):
       continue
-    if outside_at_least(here, there, limit) > 0.0:
-      continue  # (on one side of the limit whenever the truck came to rest: a miss throughout, asked at the ends)
-    put_back = [(ends[end].get("with", {}).get(GAP, math.nan), ends[end].get("with", {}).get(name, math.nan)) for end in (STANDING, TO_REST)]
-    reckoned = all(finite(gap_with) and finite(figure_with) for gap_with, figure_with in put_back)
-    short = [pair for pair in put_back if reckoned and pair[0] < RELEASE_GAP_M]
-    missing = [pair for pair in put_back if reckoned and check_bound(pair[1], limit) != "pass"]
-    if reckoned and not short and not missing:
+    # (what of the stretch the limit allows: from `low` to `high`, each of them an end or an edge of the limit)
+    low = max(min(figure.values()), limit.get("min", -math.inf))
+    high = min(max(figure.values()), limit.get("max", math.inf))
+    if low > high:
+      continue  # (outside the limit whenever the truck came to rest: a miss throughout, asked at the ends)
+    if low == high and low in figure.values():
+      continue  # (one figure, and an end's: asked there, with what that end has let go or with nothing)
+    put_back = {end: (ends[end].get("with", {}).get(GAP, math.nan), ends[end].get("with", {}).get(name, math.nan)) for end in both}
+
+    def refused(pairs, limit=limit):
+      if not all(finite(gap_with) and finite(figure_with) for gap_with, figure_with in pairs):
+        return "what it is with what was let go put back cannot be reckoned"
+      short = [gap_with for gap_with, _ in pairs if gap_with < RELEASE_GAP_M]
+      if short:
+        return f"with what was let go put back the gap is {metres(short[0], RELEASE_GAP_M)} m, under the {RELEASE_GAP_M:g} m a release needs"
+      missing = [figure_with for _, figure_with in pairs if check_bound(figure_with, limit) != "pass"]
+      if missing:
+        return f"with what was let go put back it is {metres(missing[0], limit.get('min'))} m, which misses that limit"
+      return None
+
+    met = {end: check_bound(figure[end], limit) == "pass" for end in both}
+    untouched = {end: met[end] and put_back[end] == (ends[end].get(GAP, math.nan), figure[end]) for end in both}
+    if any(met[end] and not untouched[end] and refused([put_back[end]]) for end in both):
+      continue  # (said by that end's own reading, of the same figures)
+    why = refused(list(put_back.values()))
+    if why is None:
       continue
-    if not reckoned:
-      why = "what it is with what was let go put back cannot be reckoned"
-    elif short:
-      why = f"with what was let go put back the gap is {metres(short[0][0], RELEASE_GAP_M)} m, under the {RELEASE_GAP_M:g} m a release needs"
+    if not any(met.values()):
+      sides = f"on either side of its limit ({bound_text(limit)}), which it meets for a time of rest between the two"
     else:
-      why = f"with what was let go put back it is {metres(missing[0][1], limit.get('min'))} m, which misses that limit"
+      nothing = {end: " with nothing let go there" if untouched[end] else "" for end in both}
+      sides = (f"the first {'meets' if met[STANDING] else 'misses'} its limit ({bound_text(limit)}){nothing[STANDING]} and the second "
+               + f"{'meets' if met[TO_REST] else 'misses'} it{nothing[TO_REST]}, a limit which it meets for a time of rest between the two "
+               + "with something let go")
     out.append(f"the gap to the vehicle ahead is {metres(measured.get(GAP, math.nan))} m as this window measures it and is not refused by that. "
-               + f"The same stop read at the very moment of each has {name} at {metres(here, limit.get('min'))} m with the recorded truck taken as "
-               + f"standing from the car's last sample before its rest and at {metres(there, limit.get('max'))} m with it taken as under way until "
-               + f"its rest itself: on either side of its limit ({bound_text(limit)}), which it meets for a time of rest between the two, "
+               + f"The same stop read at the very moment of each has {name} at {metres(figure[STANDING], limit.get('min'))} m with the recorded truck "
+               + f"taken as standing from the car's last sample before its rest and at {metres(figure[TO_REST], limit.get('max'))} m with it taken "
+               + f"as under way until its rest itself: {sides}, "
                + f"and there only as far as the build's way forward is followed for {metrics.HORIZON_S:g} s and then let go: {why}. "
                + "A stop is not cleared for a release by where its window ends or where its moments lie among the steps, whatever is declared")
   return out
