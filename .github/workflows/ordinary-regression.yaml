@@ -1,0 +1,92 @@
+name: Ordinary regression
+
+# One run per PR head, including stacked PRs. Re-run this job on the same SHA for
+# a second independent measurement. Compare the ID/outcome digest before timings.
+on: pull_request
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ordinary-regression-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    name: Rivian regression (advisory)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    continue-on-error: true
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      PYTHONPATH: ${{ github.workspace }}
+      SAFETY_UBSAN_TRAP: '1'
+      RAYLIB_BACKEND: headless
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+    - name: Record start
+      run: echo "START=$(date +%s)" >> "$GITHUB_ENV"
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.event.pull_request.head.sha }}
+        submodules: true
+        persist-credentials: false
+        lfs: false
+    - name: Check source and build only native dependencies
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(uname -m)" = x86_64
+        test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+        git submodule status | tee "$RUNNER_TEMP/gitlinks"
+        if grep -q '^[^ ]' "$RUNNER_TEMP/gitlinks"; then exit 1; fi
+        echo "uv==0.13.7 --hash=sha256:2c9bdc4a872b60a93c5f26c0791089ea11585a4f9d3b3c017d78eb8487505e25" > "$RUNNER_TEMP/uv.txt"
+        python3 -m pip install --target "$RUNNER_TEMP/bootstrap" --no-deps --require-hashes -r "$RUNNER_TEMP/uv.txt"
+        export PATH="$RUNNER_TEMP/bootstrap/bin:$PATH"
+        /usr/bin/time -v uv sync --frozen --all-extras
+        source .venv/bin/activate
+        python --version
+        python tools/rivpilot/check_workflows.py
+        /usr/bin/time -v scons -j4 cache_dir="$RUNNER_TEMP/scons" msgq_repo openpilot/common openpilot/cereal
+        uv sync --frozen --all-extras --offline --check
+    - name: Run and reconcile case IDs, compile and execute keepalive
+      shell: bash
+      run: |
+        set -euo pipefail
+        source .venv/bin/activate
+        results="$RUNNER_TEMP/results"
+        mkdir "$results"
+        # libsafety invokes cc directly. Use clang for -fsanitize-trap=undefined.
+        ln -s "$(command -v clang)" "$results/cc"
+        export PATH="$results:$PATH"
+        cc --version
+        clang++ --version
+        g++ --version
+        measure() {
+          local name=$1
+          shift
+          /usr/bin/time -a -o "$GITHUB_STEP_SUMMARY" -f "$name wall=%es user=%Us sys=%Ss max_rss=%MKiB exit=%x" "$@"
+        }
+        echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+        for group in steering authorization safety schema header; do
+          measure "$group" python -m tools.rivpilot.ordinary_regression "$group" "$results"
+        done
+        python -m tools.rivpilot.ordinary_regression totals "$results"
+        measure compile g++ -std=c++17 -Iopenpilot openpilot/selfdrive/pandad/tests/test_rivian_keepalive.cc -o "$results/keepalive"
+        sha256sum "$results/keepalive"
+        measure keepalive "$results/keepalive"
+        echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+        cat "$GITHUB_STEP_SUMMARY"
+    - name: Report revision and resource usage
+      if: always()
+      shell: bash
+      run: |
+        {
+          echo '~~~'
+          echo "Run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT on $HEAD_SHA"
+          echo "Job status ${{ job.status }} elapsed=$(( $(date +%s) - START ))s including checkout and build"
+          echo "Arch $(uname -m) CPUs $(nproc)"
+          grep -E '^(MemTotal|MemAvailable):' /proc/meminfo
+          df -h . /dev/shm
+          echo '~~~'
+        } | tee -a "$GITHUB_STEP_SUMMARY"

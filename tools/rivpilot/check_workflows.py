@@ -26,6 +26,7 @@ OPENDBC_WORKFLOWS = ROOT / "opendbc_repo" / ".github" / "workflows"
 # workflows allowed to run in RivPilot: tests on standard runners and the artifact-only trial build, nothing that publishes
 RUNS_HERE = {
   "rivpilot.yaml",
+  "ordinary-regression.yaml",
   "tests.yaml",
   "docs.yaml",
   "cereal_validation.yaml",
