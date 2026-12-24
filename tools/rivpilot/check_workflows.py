@@ -92,7 +92,7 @@ echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_
 tar -xzf "$RUNNER_TEMP/al.tar.gz" -C "$RUNNER_TEMP" actionlint
 "$RUNNER_TEMP/actionlint" -config-file .github/actionlint.yaml -shellcheck= -pyflakes= .github/workflows/*.yaml .github/workflows/*.yml
 """
-SPELLING = r"""uv run --no-project --with codespell==2.4.3 codespell --builtin clear,rare,informal,code,names \
+SPELLING = r"""uv run --no-project --with codespell==2.4.3 codespell --check-hidden --builtin clear,rare,informal,code,names \
   --ignore-words=.codespellignore --ignore-words-list=assertin \
   README.md ATTRIBUTION.md SECURITY.md CHANGELOG.md docs/RIV*.md .github tools/rivpilot
 """
