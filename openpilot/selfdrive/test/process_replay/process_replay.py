@@ -153,7 +153,15 @@ class StepTimes:
   - the step holds one modelV2, with a log time of its own that is later than that of every command before it,
     and the step's new log time is later than every one given to a command before;
   - every statement in the step that names it was logged no later than it and describes its contents exactly,
-    frame id, frame timestamp and curvature, and no statement that named it was seen before the command was.
+    frame id, frame timestamp and curvature, and no statement that named it was seen before the command was;
+  - the statements in the step that name it all say the same of it. Two that differ leave the command unknown
+    as published, whatever else was said in between. Left naming it here, the one that says Blendful could be
+    pushed out of the few statements controlsd keeps by others of the step that have lost their names, and the
+    one that says clean would stand alone;
+  - no statement in the step names a message published later than it. controlsd keeps what the statements
+    it dropped were about as a mark, and takes a statement that names that message or an older one as unknown
+    (CommandProofs.add). As published, such a statement, once dropped, would leave a second statement about the
+    command unknown. With its name lost here it leaves no mark, and the second would stand.
 
   Its statements then name the step's new log time. Every other statement names nothing afterwards, which
   controlsd reads as nothing said, and keeps in a place of its own among the few statements it keeps, as it
@@ -181,6 +189,11 @@ class StepTimes:
     command = event.modelDataV2SP.command
     return int(command.frameId), int(command.timestampEof), np.float32(command.desiredCurvature).tobytes()
 
+  @staticmethod
+  def _says(statement) -> tuple:
+    """What one statement says of its command, and whether its own event holds up."""
+    return int(statement.modelDataV2SP.command.laneCorrection.raw), bool(statement.valid)
+
   def retime(self, msgs: list[capnp._DynamicStructReader], log_mono_time: int) -> list[capnp._DynamicStructReader]:
     commands = [m for m in msgs if m.which() == "modelV2"]
     statements = [m for m in msgs if m.which() == "modelDataV2SP"]
@@ -193,7 +206,9 @@ class StepTimes:
       original = int(commands[0].logMonoTime)
       about = [m for m in statements if m.modelDataV2SP.command.logMonoTime == original]
       if (original > max(self._command_original, self._dropped, 0) and log_mono_time > self._command_time and
-          about and all(0 < m.logMonoTime <= original and self._contents(m) == self._contents(commands[0]) for m in about)):
+          about and all(0 < m.logMonoTime <= original and self._contents(m) == self._contents(commands[0]) for m in about) and
+          len({self._says(m) for m in about}) == 1 and
+          all(m.modelDataV2SP.command.logMonoTime <= original for m in statements)):
         keeps = original
     if commands:
       self._command_time = max(self._command_time, log_mono_time)

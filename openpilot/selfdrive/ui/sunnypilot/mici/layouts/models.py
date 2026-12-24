@@ -108,8 +108,8 @@ class ModelsLayoutMici(NavScroller):
     self._scroller.add_widgets(self.main_items)
 
   def _blendful_pressed(self, checked: bool):
-    # On a Rivian this stores the value, and the switch's own write is dropped. A press that may not go through
-    # is taken back here
+    # On a Rivian the press is stored from here, off this loop, and the switch's own write is dropped. The switch
+    # goes on showing what is stored: it moves when the press has landed
     shown = lane_correction.press("Blendful", checked)
     if shown != checked:
       self.blendful_toggle.set_checked(shown)

@@ -25,6 +25,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 import math
+import time
 
 import numpy as np
 
@@ -98,7 +99,7 @@ PARAM_KEYS = ("LaneCenteringEnabled", "LaneCenteringOffset", "LaneCenteringE2EAu
 
 
 class LaneCenteringController:
-  def __init__(self, params, available: bool = True, hold_at_start: bool = False):
+  def __init__(self, params, available: bool = True, hold_at_start: bool = False, cycle_time: float | None = None):
     # Takes the caller's Params rather than making its own, so this module stays importable
     # off-device and the controller can be unit tested without the compiled params extension
     self.params = params
@@ -108,9 +109,12 @@ class LaneCenteringController:
     # no_fade: not selected, and not plainly turned off either. Both settings read as off is the driver's plain
     # choice of no correction, and what was being added is eased out. Any other way of not being selected (both
     # on, Blendful on, a setting that cannot be read) takes it away at once
-    # The pair itself is read as the store held it at one moment, without ever waiting for the store: Selection
+    # The pair itself is read as the store held it at one moment, without ever waiting for the store: Selection.
+    # cycle_time: the time of the control cycle in seconds, which the caller sets on every cycle from the one clock
+    # it runs on (lane_correction.cycle_time: recorded time in a replay). Left None, the monotonic clock is read
+    self.cycle_time = cycle_time
     self.enabled, self.no_fade = False, False
-    self._selection = Selection(params, round(SELECTION_PATIENCE / DT_CTRL)) if available else None
+    self._selection = Selection(params, round(SELECTION_PATIENCE / DT_CTRL), self._now()) if available else None
     self._follow_selection()
     self.offset = DEFAULT_OFFSET
     self.e2e_authority = DEFAULT_E2E_AUTHORITY
@@ -146,6 +150,9 @@ class LaneCenteringController:
       return default
     return float(np.clip(value, low, high))
 
+  def _now(self) -> float:
+    return time.monotonic() if self.cycle_time is None else self.cycle_time
+
   def _follow_selection(self) -> None:
     if self._selection is not None:
       self.enabled, plainly_off = centering_choice(self._selection.pair)
@@ -155,7 +162,7 @@ class LaneCenteringController:
     # On a car it is not offered on nothing here is used, so nothing is read
     if self._selection is None:
       return
-    self._selection.ask()
+    self._selection.ask(self._now())
     self._follow_selection()
     self.offset = self._float_param("LaneCenteringOffset", DEFAULT_OFFSET, -MAX_OFFSET, MAX_OFFSET)
     self.e2e_authority = self._float_param("LaneCenteringE2EAuthority", DEFAULT_E2E_AUTHORITY, 0.0, 1.0)
@@ -261,9 +268,9 @@ class LaneCenteringController:
     # a lane change, a slow stretch, a bad model frame or a lateral disengage is not forgotten when that ends.
     # A pressed frame arms it and spends none of it: every one of the STEER_HOLD_OFF / DT_CTRL frames is a frame
     # with the wheel released, and centering may act again on the frame after the last of them.
-    # A pair of settings the store could not give at the last refresh is asked for again, without waiting
+    # A pair of settings the store was too busy to give at the last refresh is asked for again, without waiting
     if self._selection is not None and self._selection.owed:
-      self._selection.frame()
+      self._selection.frame(self._now())
       self._follow_selection()
 
     steer_hold = True

@@ -402,7 +402,9 @@ def main(demo=False):
   RELC = RoadEdgeLaneChangeController()
   blendful = Blendful()
   # On a Rivian only when the settings select it, never beside lane centering. Other cars: the setting alone
-  blendful_switch = lane_correction.BlendfulSwitch(params, CP.brand, round(lane_correction.SELECTION_PATIENCE / DT_MDL))
+  # counted on one clock: the monotonic one on the road, the camera frame's own in a replay (lane_correction.cycle_time)
+  blendful_switch = lane_correction.BlendfulSwitch(params, CP.brand, round(lane_correction.SELECTION_PATIENCE / DT_MDL),
+                                                   lane_correction.cycle_time(meta_main.timestamp_eof))
   # Whether this process has ever run Blendful, said with every command it publishes, each named once: lib/lane_correction.py
   command_history = lane_correction.CommandHistory()
   turn_clear_pending = False
@@ -449,8 +451,8 @@ def main(demo=False):
       model.lat_delay = get_lat_delay(params, sm["lateralDelay"].lateralDelay)
       model.PLANPLUS_CONTROL = params.get("PlanplusControl", return_default=True)
       camera_offset_helper.load_offset(params)
-      blendful_switch.refresh()
-    blendful_enabled = blendful_switch.frame()
+      blendful_switch.refresh(lane_correction.cycle_time(meta_main.timestamp_eof))
+    blendful_enabled = blendful_switch.frame(lane_correction.cycle_time(meta_main.timestamp_eof))
     lat_delay, lat_smoothing = lateral_timing(CP.brand, v_ego, model.lat_delay, model.LAT_SMOOTH_SECONDS,
                                                post_fof=model.generation is not None and model.generation >= 10)
     if sm.updated["extrinsicsCalibration"] and sm.seen['narrowRoadCameraState'] and sm.seen['deviceState']:

@@ -17,6 +17,16 @@ a lock every such writer takes, in whatever process, so two of them cannot each 
 The two are read as one pair, as the store held them at one moment (snapshot()): under the lock the store itself
 holds while it changes any value, so no write of either setting, by any writer, lands between the two reads. A
 pair put together from two moments could be one that was never stored, and select a correction nobody chose.
+Each is read from its own file and counts as on or off only when that file holds exactly that. A file that
+cannot be read, or holds anything else, is not known, which selects nothing: it is never taken for the default,
+as the store itself takes it. Only a switch that was never stored counts as its declared default.
+
+The two steering processes never wait for that lock. While a write is in progress the pair read last stands,
+for a second at most on the clock of the process's own cycle, or the same in frames if that comes first
+(Selection). A read that fails for any other reason is not waited out: nothing is selected from that frame on.
+
+A screen or a remote write stores nothing it has not read back (turn_on(), turn_off()): the store does not tell
+its caller that a write failed.
 
 Whether a write can land during a read at all. The pair is read for steering only by controlsd and the model
 process, which run only during a drive. Every writer this tree has checks that the car is parked right before
@@ -43,7 +53,8 @@ before it and held at a standstill, so a share of an old correction has no frame
 
 A statement is about one message and is never read as leave to do anything later. controlsd keeps the last two
 it received only because the two messages arrive separately: the command it reads may be the one before the
-newest statement.
+newest statement. What a statement said is not lost when it is dropped to make room: a message named by a
+dropped statement, or older than one, is never let through afterwards (CommandProofs.add).
 
 Cars other than a Rivian are as before. Lane centering never runs there and Blendful follows its own setting.
 
@@ -52,6 +63,7 @@ See the LICENSE.md file in the root directory for more details.
 """
 import fcntl
 import os
+import stat
 import struct
 import time
 from collections import deque
@@ -73,8 +85,10 @@ PROOFS_KEPT = 2
 LOCK_NAME = ".lane_correction.lock"
 LOCK_TIMEOUT = 1.0  # s, the longest a writer waits for another to finish. One holds it for a read and a write
 STORE_LOCK_NAME = ".lock"  # the store's own: Params::put, remove and clearAll hold it while they change a value
-SNAPSHOT_WAIT = 0.05  # s, the longest a reader that may wait (a screen, a remote write) does so for a write to finish
-SELECTION_PATIENCE = 1.0  # s, how long the pair last read stands in for a newer one the store could not give
+SNAPSHOT_WAIT = 0.05  # s, the longest a reader that may wait does so for a write in progress to finish
+WRITER_WAIT = 0.25  # s, the same for a writer, which reads right before and right after its own write
+SELECTION_PATIENCE = 1.0  # s, how long the pair last read stands in for a newer one while the store is busy
+REPLAY = "REPLAY" in os.environ  # set by the replay harness for the processes it runs
 
 
 # ***** the settings *****
@@ -92,57 +106,93 @@ def selected(blendful, centering) -> str:
   return NONE
 
 
-def _read(params, key: str) -> bool | None:
-  try:
-    value = params.get(key, return_default=True)
-  except Exception:
-    return None
-  return value if isinstance(value, bool) else None
-
-
 def _store_root(params) -> str:
   """The folder the store keeps its own lock file in: the one above its values."""
   return os.path.dirname(os.path.normpath(params.get_param_path()))
 
 
-def snapshot(params, wait: float = 0.0) -> tuple[bool | None, bool | None] | None:
-  """The two settings (Blendful, lane centering) as the store held them at one moment, an unset one as its declared
-  default and one that cannot be read as None. Or None, when no such pair could be had.
-
-  Read one after the other, the two could come from different moments: any number of writes can land between
-  two reads, and reading again cannot tell a value that never changed from one changed and put back. So both
-  are read while this holds, shared, the lock the store takes for itself whenever it changes a value: every put,
-  remove and clear, of any key, by any process, holds it across the change (common/params.cc). No write lands
-  while it is held here, whoever makes it: a screen, a remote write, a backup being put back, turning one off.
-
-  It never waits longer than `wait` for a write in progress to finish, and with no `wait` not at all: None then.
-  It holds the lock for two reads, so a writer waits for it no longer than it would for another writer. A store
-  that has no such lock to take gives None."""
+def _declared(params, key: str) -> bool | None:
+  """What a switch that was never stored counts as: its declared default, if it has one."""
   try:
-    fd = os.open(os.path.join(_store_root(params), STORE_LOCK_NAME), os.O_RDONLY | os.O_CREAT, 0o775)
+    value = params.get_default_value(key)
   except Exception:
     return None
+  return value if isinstance(value, bool) else None
+
+
+def _switch(params, values: int, key: str) -> bool | None:
+  """One switch, from its own file in the opened folder of values. On is a regular file that holds exactly 1,
+  off one that holds exactly 0. A file that is not there, in a folder that was opened, is a switch never stored:
+  its declared default. Anything else is not known, and never taken for a default: a file that cannot be opened
+  or read, a link, a folder, an empty file, any other contents."""
+  try:
+    fd = os.open(key, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=values)
+  except FileNotFoundError:
+    return _declared(params, key)
+  except OSError:
+    return None
+  try:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+      return None
+    held = os.read(fd, 2)
+  except OSError:
+    return None
+  finally:
+    os.close(fd)
+  return True if held == b"1" else False if held == b"0" else None
+
+
+def read_switches(params, keys: tuple[str, ...], wait: float = 0.0) -> tuple[bool | None, ...] | None:
+  """Those switches as the store held them at one moment, each True, False, or None when it is not known (_switch).
+
+  Read one after the other with nothing held, they could come from different moments: any number of writes can
+  land between two reads, and reading again cannot tell a value that never changed from one changed and put
+  back. So all are read while this holds, shared, the lock the store takes for itself whenever it changes a
+  value: every put, remove and clear, of any key, by any process, holds it across the change (common/params.cc).
+  No write lands while it is held here, whoever makes it: a screen, a remote write, a backup being put back,
+  turning one off. They are read from the files themselves, not through the store, which gives a value it could
+  not read, or could not make sense of, as if it had never been stored.
+
+  None, and only then, when a write was in progress: the lock was busy for all of `wait`, and with no `wait` it
+  is not waited for at all. The caller may ask again. Anything else that goes wrong is no such thing and is
+  answered at once: a lock file or a folder of values that cannot be opened gives every switch as not known."""
+  unknown = (None,) * len(keys)
+  try:
+    values_path = os.path.normpath(params.get_param_path())
+    lock = os.open(os.path.join(_store_root(params), STORE_LOCK_NAME), os.O_RDONLY | os.O_CREAT | os.O_CLOEXEC, 0o775)
+  except Exception:
+    return unknown
   try:
     deadline = time.monotonic() + wait
     while True:
       try:
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         break
       except BlockingIOError:
         if time.monotonic() >= deadline:
           return None
         time.sleep(0.0005)
-    return _read(params, BLENDFUL_KEY), _read(params, CENTERING_KEY)
+    values = os.open(values_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+      return tuple(_switch(params, values, key) for key in keys)
+    finally:
+      os.close(values)
   except Exception:
-    return None
+    return unknown
   finally:
-    os.close(fd)  # gives the lock up
+    os.close(lock)  # gives the lock up
+
+
+def snapshot(params, wait: float = 0.0) -> tuple[bool | None, bool | None] | None:
+  """The two settings (Blendful, lane centering) as the store held them at one moment: read_switches. None only
+  when a write was in progress."""
+  pair = read_switches(params, KEYS, wait)
+  return None if pair is None else (pair[0], pair[1])
 
 
 def stored(params) -> tuple[bool | None, bool | None]:
-  """The two settings as the store held them at one moment (snapshot()), for a reader that may wait a little for
-  a write in progress: a screen, a remote write. One that cannot be read is None, and so are both when no such
-  pair could be had. None selects nothing."""
+  """The two settings as the store held them at one moment, for a reader that may wait a little for a write in
+  progress. One that is not known is None, and so are both when no pair could be had. None selects nothing."""
   pair = snapshot(params, SNAPSHOT_WAIT)
   return (None, None) if pair is None else pair
 
@@ -179,83 +229,108 @@ def blendful_selected(params, brand: str) -> bool:
   return selection(params) == BLENDFUL
 
 
+def cycle_time(recorded: int) -> float:
+  """The time, in seconds, a steering process counts the patience below on. On the road it is the clock that only
+  runs forward. In a replay it is `recorded`, the log time in nanoseconds of what drives the process's cycle
+  there: for controlsd the message its loop waits on, for the model process the end of the camera frame. A replay
+  runs as fast or as slow as it can, so its own clock says nothing of how much of the drive has gone by."""
+  return recorded * 1e-9 if REPLAY else time.monotonic()
+
+
 class Selection:
   """The pair of settings one of the two steering processes acts on: the last one it read as the store held it at
   one moment. Those processes run a loop that must not wait, so they never wait for the store. When a new
   reading is asked for while a write is in progress, the pair read last goes on standing and the store is asked
-  again on every frame. If it still has not given one after `patience` frames, nothing is selected until it does.
+  again on every frame. It stands until the earlier of two limits, both counted from the first time the store
+  was busy and neither started over by its being busy again or by another refresh: `seconds` on the caller's
+  clock, and `frames` frames. After that nothing is selected until a pair is read.
 
-  The pair that stands in was itself stored at one moment, a few seconds earlier at most, which is how old a pair
-  between two refreshes is anyway. A process that has not read one yet has nothing selected."""
-  def __init__(self, params, patience: int):
+  Only a write in progress is waited out like that. A pair that could not be read for any other reason is an
+  answer, taken at once: its switches are not known, and nothing is selected.
+
+  `now` is the caller's clock in seconds, the same one on every call: cycle_time(). A clock that has gone
+  backwards since the first miss ends the standing pair too. A process that has not read a pair yet has nothing
+  selected."""
+  def __init__(self, params, frames: int, now: float, seconds: float = SELECTION_PATIENCE):
     self._params = params
-    self._patience = max(int(patience), 0)
+    self._frames = max(int(frames), 0)
+    self._seconds = seconds
     self.pair: tuple[bool | None, bool | None] = (None, None)
-    self.owed = 0  # how many times in a row the store has been asked for a newer pair and had none. 0: none is owed
-    self.ask()
+    self.owed = 0  # how many times in a row the store has been asked for a newer pair and was busy. 0: none is owed
+    self._missed_at = 0.0  # the caller's clock the first of those times
+    self.ask(now)
 
-  def ask(self) -> None:
+  def ask(self, now: float) -> None:
     """At each settings refresh: a newer pair is wanted, now if the store has one, else on the frames after."""
-    self.owed = max(self.owed, 1)
-    self._take()
+    self._take(now)
 
-  def frame(self) -> None:
+  def frame(self, now: float) -> None:
     """Once every frame. Asks again while a pair is owed, and costs nothing otherwise."""
     if self.owed:
-      self.owed += 1
-      self._take()
+      self._take(now)
 
-  def _take(self) -> None:
+  def _take(self, now: float) -> None:
     pair = snapshot(self._params)
     if pair is not None:
       self.pair, self.owed = pair, 0
-    elif self.owed > self._patience:
+      return
+    if not self.owed:
+      self._missed_at = now
+    self.owed += 1
+    if self.owed > self._frames or not 0.0 <= now - self._missed_at < self._seconds:
       self.pair = (None, None)
 
 
 class BlendfulSwitch:
   """The model process's Blendful switch. On a Rivian it is on only while the settings select Blendful, read as
-  one pair (Selection). Other cars follow the Blendful setting alone, as before."""
-  def __init__(self, params, brand: str, patience: int):
+  one pair (Selection). Other cars follow the Blendful setting alone, as before. `now` is cycle_time() of the
+  camera frame."""
+  def __init__(self, params, brand: str, frames: int, now: float):
     self._params = params
-    self._selection = Selection(params, patience) if brand == 'rivian' else None
+    self._selection = Selection(params, frames, now) if brand == 'rivian' else None
     self._alone = False
     if self._selection is None:
-      self.refresh()
+      self.refresh(now)
 
-  def refresh(self) -> None:
+  def refresh(self, now: float) -> None:
     """Each time the process refreshes its settings."""
     if self._selection is not None:
-      self._selection.ask()
+      self._selection.ask(now)
     else:
       self._alone = bool(self._params.get_bool(BLENDFUL_KEY))
 
-  def frame(self) -> bool:
+  def frame(self, now: float) -> bool:
     """Once every model frame: whether Blendful runs on it."""
     if self._selection is None:
       return self._alone
-    self._selection.frame()
+    self._selection.frame(now)
     return selected(*self._selection.pair) == BLENDFUL
 
 
-def may_turn_on(params, key: str) -> bool:
+def may_turn_on(params, key: str, wait: float = WRITER_WAIT) -> bool:
   """A settings screen or a remote write on a Rivian: one of the two may be turned on only while the other is
-  stored off. Nothing turns the other off for the driver. Turning either off is always allowed."""
-  try:
-    return params.get(other(key), return_default=True) is False
-  except Exception:
-    return False
+  known to be stored off (read_switches). Not known is not off. Nothing turns the other off for the driver.
+  Turning either off is always allowed."""
+  held = read_switches(params, (other(key),), wait)
+  return held is not None and held[0] is False
+
+
+def confirmed(params, key: str, value: bool, wait: float = WRITER_WAIT) -> bool:
+  """Whether the store now holds that value for that switch, read back from it. A write that failed does not
+  say so: the store reports nothing to its caller. So nothing is taken as stored until it is read back."""
+  return read_switches(params, (key,), wait) == (value,)
 
 
 def _lock_path(params) -> str:
   """Beside the store's own lock file, not among the values: one file for each store, whichever process asks."""
-  return os.path.join(os.path.dirname(os.path.normpath(params.get_param_path())), LOCK_NAME)
+  return os.path.join(_store_root(params), LOCK_NAME)
 
 
 @contextmanager
 def selection_lock(params, timeout: float | None = None) -> Generator[None]:
   """Held from before the other setting is read until this one is stored. One holder at a time across every
-  process and thread using the store. Raises when it cannot be had in time: the caller then stores nothing."""
+  process and thread using the store. Raises when it cannot be had in time: the caller then stores nothing.
+  It is not the store's own lock, which a write needs for itself and nothing here holds across one."""
   fd = os.open(_lock_path(params), os.O_RDWR | os.O_CREAT, 0o600)
   try:
     deadline = time.monotonic() + (LOCK_TIMEOUT if timeout is None else timeout)
@@ -275,8 +350,8 @@ def selection_lock(params, timeout: float | None = None) -> Generator[None]:
 def turn_on(params, key: str, still_allowed: Callable[[], bool] | None = None) -> bool:
   """The one way a settings screen or a remote write turns Blendful or lane centering on, on a Rivian. Under
   the lock, and with nothing else in between: the caller's own last check (parked, say), the other setting read
-  as stored off, this one stored on. True when it was stored. False when it was not: the other is on or cannot
-  be read, the caller's check failed, or the lock or the store could not be had. Nothing is stored then."""
+  as stored off, this one stored on, and read back. True when it was read back on. False when it was not: the
+  other is on or not known, the caller's check failed, the lock could not be had, or the write did not land."""
   try:
     with selection_lock(params):
       if still_allowed is not None and not still_allowed():
@@ -284,7 +359,20 @@ def turn_on(params, key: str, still_allowed: Callable[[], bool] | None = None) -
       if not may_turn_on(params, key):
         return False
       params.put_bool(key, True, block=True)
-      return True
+      return confirmed(params, key, True)
+  except Exception:
+    return False
+
+
+def turn_off(params, key: str, still_allowed: Callable[[], bool] | None = None) -> bool:
+  """A settings screen or a remote write turning one of the two off, on a Rivian: the caller's own last check,
+  the write, and the value read back. It waits for no other writer and is never refused for the other
+  setting's sake: that is how both on is cleared. True when it was read back off."""
+  try:
+    if still_allowed is not None and not still_allowed():
+      return False
+    params.put_bool(key, False, block=True)
+    return confirmed(params, key, False)
   except Exception:
     return False
 
@@ -343,6 +431,7 @@ class CommandProofs:
     # the message's log time, frame id, frame timestamp, its curvature as the 32 bits it was sent in, what it holds
     self._proofs: deque[tuple[int, int, int, bytes, int]] = deque(maxlen=PROOFS_KEPT)
     self._newest = 0  # log time of the newest command asked about
+    self._forgotten = 0  # newest log time a statement named that is no longer kept
 
   def add(self, event) -> None:
     """A modelDataV2SP event as received, envelope and all. One that names a message changes nothing when it is
@@ -352,7 +441,14 @@ class CommandProofs:
     One that names no message takes a place of its own every time one is received, as one about another message
     would: there is no message it could share with another. So what is kept about an earlier command is never
     kept longer because later statements lost their names, as they do in a replay that could not carry them over
-    (process_replay.StepTimes)."""
+    (process_replay.StepTimes).
+
+    Only the last few are kept, and what one said must not be lost with it: a statement that a command holds
+    Blendful, dropped to make room, would leave a later one calling the same command clean with nothing to
+    contradict it. So the log time of every named statement that is dropped is remembered as a mark, and a
+    statement naming that log time or an older one is kept as saying unknown. Whatever was said about a message
+    is then either all still here or that message can no longer be let through. The model process names its
+    messages in rising order, so nothing it sends in the order it sends it is affected."""
     try:
       command = event.modelDataV2SP.command
       named = int(command.logMonoTime)
@@ -360,13 +456,15 @@ class CommandProofs:
       sound = bool(event.valid) and 0 < int(event.logMonoTime) <= named
     except Exception:
       return
-    if not sound:
+    if not sound or 0 < named <= self._forgotten:
       proof = (*proof[:4], int(LaneCorrection.unknown))
     for i, kept in enumerate(self._proofs):
       if named > 0 and kept[0] == proof[0]:
         if kept != proof:
           self._proofs[i] = (*kept[:4], int(LaneCorrection.unknown))
         return
+    if len(self._proofs) == self._proofs.maxlen:
+      self._forgotten = max(self._forgotten, self._proofs[0][0])
     self._proofs.append(proof)
 
   def free_of_blendful(self, model_v2, log_mono_time: int) -> bool:

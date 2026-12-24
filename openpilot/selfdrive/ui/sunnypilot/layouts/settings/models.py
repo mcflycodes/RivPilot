@@ -118,8 +118,8 @@ class ModelsLayout(Widget):
                   self.camera_offset]
 
   def _blendful_pressed(self, state: bool):
-    # On a Rivian this stores the value, and the switch's own write is dropped. A press that may not go through
-    # is taken back here, so what is stored is what was stored before
+    # On a Rivian the press is stored from here, off this loop, and the switch's own write is dropped. The switch
+    # goes on showing what is stored: it moves when the press has landed, and not at all if it does not
     shown = lane_correction.press("Blendful", state)
     if shown != state:
       self.blendful_toggle.action_item.set_state(shown)

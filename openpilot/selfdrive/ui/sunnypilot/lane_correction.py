@@ -5,62 +5,176 @@ Only one of the two runs on a Rivian, so there they are chosen one at a time, wh
 can always be turned off. One that is off can be turned on only while the other is off: the screen does not
 turn the other off for the driver. With both stored on, neither is running, and both screens say so.
 
+The screen's own loop never waits for the settings store. What it shows is read without waiting, and a press is
+handed to a thread of its own, which stores it and reads it back. The switch shows what is stored, so it moves
+when the press has landed and not before, and a press that did not land leaves it where it was.
+
 Other cars are not touched by any of this: lane centering is not shown there and Blendful is as before.
 """
+import os
+import queue
+import threading
+import time
+
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, CENTERING_KEY, KEYS, in_conflict, may_turn_on, other, turn_on
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, CENTERING_KEY, KEYS, WRITER_WAIT, other, read_switches, \
+                                                                         snapshot, turn_off, turn_on
 
 NAMES = {BLENDFUL_KEY: "Blendful", CENTERING_KEY: "Lane Centering"}
 CONFLICT = "Blendful and Lane Centering are both on, so neither is running. Turn one of them off."
 PARKED_ONLY = "On a Rivian only one of Blendful and Lane Centering can be on, and they can only be changed while parked."
+PARKED_FRESH = 2.0  # s, how old the device state a press is stored on may be. It is sent twice a second
+
+_shown: tuple[bool | None, bool | None] = (None, None)  # the pair last read, shown while the store is busy
 
 
 def is_rivian() -> bool:
   return ui_state.CP is not None and ui_state.CP.brand == "rivian"
 
 
+def pair() -> tuple[bool | None, bool | None]:
+  """The two settings as stored, for the screen to show, read without waiting. While something is being stored
+  the pair read last is shown. One that cannot be read is None, which shows as off and allows nothing."""
+  global _shown
+  held = snapshot(ui_state.params)
+  if held is not None:
+    _shown = held
+  return _shown
+
+
 def stored_on(key: str) -> bool:
-  try:
-    return ui_state.params.get(key, return_default=True) is True
-  except Exception:
-    return False
+  return pair()[KEYS.index(key)] is True
+
+
+def _may_turn_on(key: str) -> bool:
+  return pair()[KEYS.index(other(key))] is False
+
+
+def in_conflict() -> bool:
+  return pair() == (True, True)
 
 
 def changeable(key: str) -> bool:
-  """On a Rivian: only while parked, and off to on only while the other is off."""
-  return ui_state.is_offroad() and (stored_on(key) or may_turn_on(ui_state.params, key))
+  """On a Rivian: only while parked, off to on only while the other is off, and not while a press is still being
+  stored."""
+  return ui_state.is_offroad() and not presses.busy() and (stored_on(key) or _may_turn_on(key))
 
 
 def notice(key: str) -> str:
   """What to tell the driver beside the switch, on a Rivian. Empty when there is nothing to say."""
-  if in_conflict(ui_state.params):
+  if in_conflict():
     return CONFLICT
-  if not stored_on(key) and not may_turn_on(ui_state.params, key):
+  if not stored_on(key) and not _may_turn_on(key):
     return f"Turn off {NAMES[other(key)]} first. Only one of the two can be on."
   return ""
 
 
 def short_notice(key: str) -> str:
   """The same, for the small screen's one line beside a switch."""
-  if in_conflict(ui_state.params):
+  if in_conflict():
     return "both on: neither runs"
-  if not stored_on(key) and not may_turn_on(ui_state.params, key):
+  if not stored_on(key) and not _may_turn_on(key):
     return f"turn off {NAMES[other(key)].lower()} first"
   return ""
 
 
 def refused(key: str, turning_on: bool) -> bool:
-  """Whether a press may not go through, on a Rivian: while driving, or off to on while the other is on. The
-  screens also lock the switch, from the stored values, but those can change between two frames."""
-  return bool(not ui_state.is_offroad() or (turning_on and not may_turn_on(ui_state.params, key)))
+  """Whether a press may not go through, on a Rivian, by what the screen knows: while driving, or off to on while
+  the other is not known to be off. The screens also lock the switch, from the stored values, but those can
+  change between two frames. What is asked here is asked again, of the store, right before anything is stored."""
+  return bool(not ui_state.is_offroad() or (turning_on and not _may_turn_on(key)))
+
+
+def device() -> tuple[bool, float] | None:
+  """The device state the screen's own loop last received: whether a drive has started, and how many seconds ago
+  it arrived. None when there is none to go by: never received, no longer arriving, or marked invalid."""
+  sm = ui_state.sm
+  if not sm.seen["deviceState"] or not sm.alive["deviceState"] or not sm.valid["deviceState"]:
+    return None
+  return bool(sm["deviceState"].started), time.monotonic() - sm.recv_time["deviceState"]
+
+
+def parked_for_a_write(params) -> bool:
+  """Asked right before each write of either setting, on the thread that makes it: parked, by a device state that
+  is valid and fresh, by the screen's own drive state, and by IsOffroad read from the store as exactly on. A
+  screen whose loop has stopped has no fresh device state, and stores nothing."""
+  try:
+    state = device()
+    if state is None or state[0] or not 0.0 <= state[1] <= PARKED_FRESH or not ui_state.is_offroad():
+      return False
+    return read_switches(params, ("IsOffroad",), WRITER_WAIT) == (True,)
+  except Exception:
+    return False
+
+
+class Presses:
+  """The presses on the two switches, stored one at a time and in the order they were made, on a thread of their
+  own: storing one waits for other writers and for the disk, and the screen's loop must not."""
+  def __init__(self):
+    self._begin()
+
+  def _begin(self) -> None:
+    self._pid = os.getpid()
+    self._queue: queue.Queue = queue.Queue()
+    self._idle = threading.Condition()
+    self._waiting = 0
+    self._thread: threading.Thread | None = None
+    self.results: list[tuple[str, bool, bool]] = []  # the last few: the switch, what it was pressed to, whether it landed
+
+  def submit(self, params, key: str, state: bool) -> None:
+    if self._pid != os.getpid():  # a process forked off this one has no thread, and may have its locks as they were
+      self._begin()
+    with self._idle:
+      self._waiting += 1
+    self._queue.put((params, key, state))
+    if self._thread is None or not self._thread.is_alive():
+      self._thread = threading.Thread(target=self._run, name="lane_correction_presses", daemon=True)
+      self._thread.start()
+
+  def busy(self) -> bool:
+    return self._pid == os.getpid() and self._waiting > 0
+
+  def wait(self, timeout: float | None = None) -> bool:
+    """Until every press made so far has been dealt with. For a caller that may wait: never the screen's loop."""
+    with self._idle:
+      return self._idle.wait_for(lambda: self._waiting == 0, timeout)
+
+  def _run(self) -> None:
+    while True:
+      params, key, state = self._queue.get()
+      landed = False
+      try:
+        landed = store(params, key, state)
+      except Exception:
+        landed = False
+      finally:
+        del self.results[:-7]
+        self.results.append((key, state, landed))
+        with self._idle:
+          self._waiting -= 1
+          self._idle.notify_all()
+
+
+def store(params, key: str, state: bool) -> bool:
+  """One press, stored: on the presses' thread. Parked is asked right before the write, whichever way the switch
+  was pressed. Turning one on goes through turn_on: parked and the other being off are read under the lock a
+  remote write takes for the same thing, so a screen and a remote write cannot each turn theirs on. True only
+  when the value was read back from the store."""
+  def parked() -> bool:
+    return parked_for_a_write(params)
+
+  return turn_on(params, key, parked) if state else turn_off(params, key, parked)
+
+
+presses = Presses()
 
 
 class OwnWrite:
   """The store a switch for one of the two settings writes its own value to. A switch calls back when it is
-  pressed, and afterwards stores the value it was pressed to. On a Rivian the press has by then stored what may be
-  stored, under the lock, and that is the only write a screen makes: the switch's own, made with a value that was
-  judged earlier, could land after a remote change and put this one back on beside the other, or undo the change.
-  It is dropped here. On any other car the switch stores its value as it always has."""
+  pressed, and afterwards stores the value it was pressed to. On a Rivian the press is stored by the presses'
+  thread alone, under the lock, and that is the only write a screen makes: the switch's own, made with a value
+  that was judged earlier, could land after a remote change and put this one back on beside the other, or undo
+  the change. It is dropped here. On any other car the switch stores its value as it always has."""
   def __init__(self, params):
     self._params = params
 
@@ -80,17 +194,13 @@ def only_through_press(switch) -> None:
 
 def press(key: str, state: bool) -> bool:
   """A switch was pressed to `state`. Called before the switch comes to store its own value, and returns what the
-  switch has to show. On a Rivian this is the only place a screen stores either setting (see OwnWrite): a press
-  that may not go through leaves what is stored as it was, and one that does is stored here, at once, so that a
-  press on the other switch straight after is judged against it. Turning one on goes through turn_on: whether
-  the truck is still parked and whether the other is off are read under the lock a remote write takes for the
-  same thing, so a screen and a remote write cannot each turn theirs on."""
+  switch has to show. On a Rivian this is the only place a screen stores either setting (see OwnWrite), and it
+  does not store it here: a press that may go through by what the screen knows is handed to the presses'
+  thread, and the screen's loop goes on. What comes back is what is stored now, which is what the switch goes on
+  showing until the press has landed and been read back. A press that may not go through, or does not land,
+  leaves what is stored as it was."""
   if not is_rivian():
     return state
-  if refused(key, state):
-    return stored_on(key)
-  if state:
-    turn_on(ui_state.params, key, ui_state.is_offroad)
-    return stored_on(key)
-  ui_state.params.put_bool(key, False, block=True)
-  return False
+  if not refused(key, state):
+    presses.submit(ui_state.params, key, state)
+  return stored_on(key)

@@ -65,8 +65,8 @@ class DrivingLayoutMici(NavScroller):
 
 
     def lane_centering_pressed(checked):
-      # This stores the value, and the switch's own write is dropped. A press that may not go through is taken
-      # back here
+      # The press is stored from here, off this loop, and the switch's own write is dropped. The switch goes on
+      # showing what is stored: it moves when the press has landed
       shown = lane_correction.press("LaneCenteringEnabled", checked)
       if shown != checked:
         lane_centering_toggle.set_checked(shown)
@@ -116,6 +116,7 @@ class DrivingLayoutMici(NavScroller):
     super()._update_state()
 
     if rivian_camera.is_rivian():
+      self._lane_centering_toggle.set_checked(lane_correction.stored_on("LaneCenteringEnabled"))  # as stored, press or no press
       notice = lane_correction.short_notice("LaneCenteringEnabled")
       if self._lane_centering_toggle.value != notice:
         self._lane_centering_toggle.set_value(notice)

@@ -14,6 +14,7 @@ from opendbc.car.structs import car
 
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
+from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import SwitchFiles, put_file
 from openpilot.sunnypilot.sunnylink import parked_only
 from openpilot.sunnypilot.sunnylink.backups import manager as backup_manager
 from openpilot.sunnypilot.sunnylink.backups.manager import BackupManagerSP
@@ -240,14 +241,12 @@ class TestOneLaneCorrection(OpenpilotTestCase):
   def test_a_request_that_would_leave_both_on(self):
     rivian = Inputs(capabilities={"brand": "rivian"})
 
-    class Stored:
+    class Stored(SwitchFiles):
+      """The two switches as files, which is how they are read: one given as an error is something no value can be
+      read from."""
       def __init__(self, blendful, centering):
-        self.values = {"Blendful": blendful, "LaneCenteringEnabled": centering}
-
-      def get(self, key, return_default=False):
-        if isinstance(self.values[key], Exception):
-          raise self.values[key]
-        return self.values[key]
+        given = {"Blendful": blendful, "LaneCenteringEnabled": centering}
+        self.keep(given, [key for key, value in given.items() if isinstance(value, Exception)])
 
     both = parked_only.both_lane_corrections
     for stored in ((False, False), (False, True), (True, False), (True, True)):
@@ -264,6 +263,19 @@ class TestOneLaneCorrection(OpenpilotTestCase):
       assert both({"Blendful": odd}, Stored(False, True), rivian)
       assert both({"Blendful": True}, Stored(False, odd), rivian)
     assert both({"Blendful": True}, Stored(False, OSError("unreadable")), rivian)
+    assert both({"LaneCenteringEnabled": True}, Stored(OSError("unreadable"), False), rivian)
+    # exactly what the file holds: empty, or anything but a plain 0, is not off, whatever the store would make of it
+    for held in (b"", b"2", b"0\n", b"00", b"false", b"1"):
+      for key, turned_on in (("Blendful", "LaneCenteringEnabled"), ("LaneCenteringEnabled", "Blendful")):
+        params = Stored(False, False)
+        put_file(params, key, held)
+        assert both({turned_on: True}, params, rivian), (key, held)
+        assert not both({turned_on: False}, params, rivian)
+    # never stored: its declared default, lane centering on and Blendful off
+    for key, turned_on, default_on in (("Blendful", "LaneCenteringEnabled", False), ("LaneCenteringEnabled", "Blendful", True)):
+      params = Stored(False, False)
+      put_file(params, key, None)
+      assert both({turned_on: True}, params, rivian) == default_on
     # another car, or a device that has not met one: not judged. A car that cannot be read: judged as a Rivian
     for brand in ("toyota", "honda", "mock", ""):
       assert not both({"Blendful": True}, Stored(False, True), Inputs(capabilities={"brand": brand}))

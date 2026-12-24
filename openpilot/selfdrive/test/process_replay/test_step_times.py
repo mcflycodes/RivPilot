@@ -291,6 +291,126 @@ class TestStepTimes(unittest.TestCase):
     steps = ([statement(a), a], [statement(command(160, frame=8))], [])
     assert accepted(*steps) == [False, True, True, True] == accepted_retimed(*steps)
 
+  # --- review follow-up: a command the statements contradict each other about stays unknown, whatever is between them
+
+  def test_two_statements_that_differ_about_the_command_with_others_between_them(self):
+    # One step: a statement that A holds Blendful, two about B, which is no command of the step, one that calls A
+    # clean, and A. As published the two about A differ, so A is unknown. Given one log time, the two about B name
+    # nothing and take a place each among the two statements controlsd keeps, the first about A is pushed out, and
+    # the one that calls A clean must not be left standing alone
+    assert lane_correction.PROOFS_KEPT == 2
+    a = command(100)
+    for b_at in (90, 160):
+      for between in ("the same statement twice", "two about one message", "two about two messages", "one", "three"):
+        b = command(b_at, frame=8)
+        others = {"the same statement twice": [statement(b)] * 2, "two about one message": [statement(b), statement(b)],
+                  "two about two messages": [statement(b), statement(command(b_at + 5, frame=9))], "one": [statement(b)],
+                  "three": [statement(command(b_at + i, frame=8 + i)) for i in range(3)]}[between]
+        for first, last in ((BLENDFUL, NONE), (NONE, BLENDFUL), (UNKNOWN, NONE), (NONE, UNKNOWN), (BLENDFUL, BLENDFUL)):
+          for commands_first in (False, True):
+            with self.subTest(b_at=b_at, between=between, first=first, last=last, commands_first=commands_first):
+              step = [statement(a, says=first), *others, statement(a, says=last), a]
+              published = Controls().step(step, commands_first).answers
+              assert not any(published), "as published, A is never let through"
+              step_times = StepTimes()
+              out = step_times.retime(step, 5_000_000_000)
+              assert not any(Controls().step(out, commands_first).answers), "the harness let a rejected command through"
+              assert not any(Controls(forgets_nothing=True).step(out, commands_first).answers)
+              if first != last:
+                assert [m.modelDataV2SP.command.logMonoTime for m in out[:-1]] == [0] * (len(step) - 1), "none of them names A afterwards"
+                # nor does a later one about A: nothing said about it is carried over
+                later = step_times.retime([statement(a)], 5_050_000_000)
+                assert later[0].modelDataV2SP.command.logMonoTime == 0
+    # the valid mark of a statement's own event is part of what it says: one marked invalid beside one that is not
+    step = [statement(a, valid=False), statement(command(90, frame=8)), statement(command(90, frame=8)), statement(a), a]
+    assert accepted(step) == [False, False] == accepted_retimed(step)
+    # statements that agree go on naming it, with others between them or not
+    for step in ([statement(a), statement(a), a], [statement(a), a], [statement(a, says=BLENDFUL), statement(a, says=BLENDFUL), a]):
+      out = StepTimes().retime(step, 5_000_000_000)
+      assert [m.modelDataV2SP.command.logMonoTime for m in out[:-1]] == [5_000_000_000] * (len(step) - 1)
+      assert accepted(step) == accepted_retimed(step) == [False, step[0].modelDataV2SP.command.laneCorrection == NONE]
+    step = [statement(a), statement(command(90, frame=8)), statement(a), a]
+    assert accepted(step) == [False, True] == accepted_retimed(step), "one statement between two that agree pushes nothing out"
+
+  def test_a_statement_pushed_out_is_not_forgotten_when_a_later_one_about_its_command_arrives(self):
+    # Step by step: A, said to hold Blendful. Two statements about other messages. Then one that calls A clean,
+    # in time by its own log time. controlsd keeps two statements, and the first is gone by then
+    a, b, c = command(100), command(160, frame=8), command(220, frame=9)
+    for first, last in ((BLENDFUL, NONE), (UNKNOWN, NONE), (NONE, BLENDFUL)):
+      for times in (None, [200, 200, 200, 200], [200, 200, 201, 201], [200, 201, 201, 201]):
+        with self.subTest(first=first, last=last, times=times):
+          steps = ([statement(a, says=first), a], [statement(b)], [statement(c)], [statement(a, says=last)])
+          published = accepted(*steps)
+          assert not any(published[1:]) or first == NONE, published
+          assert published[-1] is False, "the command the first statement said holds Blendful, or did not vouch for"
+          try:
+            replayed = accepted_retimed(*steps, times=times)
+          except AssertionError:
+            continue  # the replay stopped: nothing was let through
+          assert not replayed[-1] and all(was or not now for was, now in zip(published, replayed, strict=True))
+    # with every statement kept, as published, the answer is the same: nothing is gained from the two-statement memory
+    everything = Controls(forgets_nothing=True)
+    for step in ([statement(a, says=BLENDFUL), a], [statement(b)], [statement(c)], [statement(a)]):
+      everything.step(step)
+    assert not any(everything.answers)
+
+  def test_contradicted_and_crowded_out_statements_never_gain_from_the_harness(self):
+    # Steps made to crowd the two statements controlsd keeps: several statements about the step's command that
+    # may differ, with statements about messages that are no command of the step among them, the same one more
+    # than once, late ones, ones never read, steps given one log time. Ask for ask: nothing is accepted after the
+    # harness that was rejected as published, or that the statements as published, none forgotten, did not say
+    asks = accepted_after = accepted_before = stopped = differing = crowded = 0
+    for seed in range(500):
+      rng = random.Random(10_000 + seed)
+      original, everything, controls, step_times = Controls(), Controls(forgets_nothing=True), Controls(), StepTimes()
+      clock, given, late, history = 1_000, 5_000_000_000, [], []
+      for _ in range(30):
+        given += rng.choice([0, 1] + [50_000_000] * 8)
+        clock += rng.randint(20, 60)
+        c = command(clock, frame=rng.choice((7, len(history), len(history))), curvature=rng.choice((0.001, 0.002)))
+        says = [rng.choice((NONE, NONE, NONE, BLENDFUL, UNKNOWN)) for _ in range(rng.choice((1, 1, 2, 2, 3)))]
+        if rng.random() < 0.6:
+          says = says[:1] * len(says)  # they agree, as a model process's do
+        differing += len(set(says)) > 1
+        about_it = [statement(c, says=said, valid=rng.random() < 0.97) for said in says]
+        strays = [statement(command(clock + rng.choice((-15, -10, 5, 10)), frame=rng.choice((8, 9, len(history) + 1))),
+                            names=rng.choice((None, None, None, 0)), says=rng.choice((NONE, NONE, BLENDFUL)))
+                  for _ in range(rng.choice((0, 0, 1, 1, 2)))]
+        if strays and rng.random() < 0.5:
+          strays += [rng.choice(strays) for _ in range(rng.choice((1, 1, 2)))]  # the same one again
+        crowded += len(strays) >= 2 and len(about_it) >= 2
+        if history and rng.random() < 0.1:
+          strays.append(statement(rng.choice(history[-3:]), says=rng.choice((NONE, NONE, BLENDFUL))))  # about an earlier command
+        statements = late + about_it[:1]
+        late = []
+        for said in strays + about_it[1:]:
+          statements.insert(rng.randint(1, len(statements)) if rng.random() < 0.3 else len(statements), said)
+        if rng.random() < 0.1 and len(statements) > 1:
+          late.append(statements.pop(rng.randrange(len(statements))))
+        step = statements + [c]
+        history.append(c)
+        commands_first = rng.random() < 0.2
+        lost = {i for i in range(len(step)) if rng.random() < 0.04}
+        try:
+          retimed = step_times.retime(step, given)
+        except AssertionError:
+          stopped += 1
+          break
+        before = len(original.answers)
+        original.step(step, commands_first, lost)
+        everything.step(step, commands_first, lost)
+        controls.step(retimed, commands_first, lost)
+        assert len(original.answers) == len(controls.answers) == len(everything.answers)
+        for was, said, now in zip(original.answers[before:], everything.answers[before:], controls.answers[before:], strict=True):
+          assert was or not now, f"seed {seed}: accepted after the harness what controlsd rejected as published"
+          assert said or not now, f"seed {seed}: accepted after the harness what the statements as published did not say"
+          assert said or not was, f"seed {seed}: accepted as published what the statements, none forgotten, did not say"
+      asks += len(controls.answers)
+      accepted_after += sum(controls.answers)
+      accepted_before += sum(original.answers)
+    counts = (asks, accepted_after, accepted_before, stopped, differing, crowded)
+    assert asks > 20000 and accepted_after > 2000 and accepted_before >= accepted_after and differing > 1000 and crowded > 500, counts
+
   def test_a_step_with_no_command_names_nothing(self):
     c = command(100)
     out = StepTimes().retime([statement(c)], 200)

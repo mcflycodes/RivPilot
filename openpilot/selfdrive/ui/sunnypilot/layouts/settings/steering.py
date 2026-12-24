@@ -142,8 +142,8 @@ class SteeringLayout(Widget):
     self._current_panel = panel
 
   def _lane_centering_pressed(self, state: bool):
-    # On a Rivian this stores the value, and the switch's own write is dropped. A press that may not go through
-    # is taken back here, so what is stored is what was stored before
+    # On a Rivian the press is stored from here, off this loop, and the switch's own write is dropped. The switch
+    # goes on showing what is stored: it moves when the press has landed, and not at all if it does not
     shown = lane_correction.press("LaneCenteringEnabled", state)
     if shown != state:
       self._lane_centering_toggle.action_item.set_state(shown)

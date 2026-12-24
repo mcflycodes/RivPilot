@@ -69,8 +69,18 @@ same steering frame. On a Rivian that never happens:
   other without that, a pair could hold one setting from before a change and the other from after
   it, and select a feature that was never chosen. Steering never waits for the store. If a setting
   is being saved at the moment the pair is wanted, the pair read last stays in use and the store is
-  asked again on every steering frame. If it has given no pair after a second, neither feature
-  runs until it does.
+  asked again on every steering frame. That lasts a second from the first time the store was
+  found busy, or as many steering frames as fit in a second, whichever ends first, and being busy
+  again does not start the wait over. After that neither feature runs until a pair is read. The
+  second is counted on the steering loop's own clock. On the road that is a clock that only runs
+  forward, so a loop that stalls does not stretch the wait. In a replay it is the time recorded
+  with each frame, so the wait is the same however fast the replay runs.
+- **Only a plain on or off counts.** A setting is on when its stored value is exactly `1` and off
+  when it is exactly `0`. A value that is empty, holds anything else, or cannot be read is neither,
+  and is never taken for a default or for off: neither feature runs. Only a save in progress is
+  waited out as above. A store that cannot be read is an answer at once. A setting that was never
+  stored counts as its default, lane centering on and Blendful off, and only when the stored values
+  themselves could be opened and that setting is simply not among them.
 - **Chosen while parked.** On a Rivian both switches can be changed only while parked. A switch that
   is on can always be turned off. One that is off can be turned on only while the other is off: turn
   the other off first. This holds on both device screens and for Sunnylink, which refuses a remote
@@ -79,8 +89,17 @@ same steering frame. On a Rivian that never happens:
   nothing else can get between, so two changes made at the same moment cannot both go through.
   That step is the only time a screen stores either setting: a switch does not write its value a
   second time after the press, so a remote change that lands right behind a press is not undone.
-  Turning either off is never held up or refused for the other's sake, whatever model is selected,
-  so both on can always be cleared from a screen or from Sunnylink.
+  Off here means stored as exactly off: beside a value that is unreadable or anything else,
+  nothing is turned on. Turning either off is never held up or refused for the other's sake,
+  whatever model is selected, so both on can always be cleared from a screen or from Sunnylink.
+- **Stored, then shown.** A press is stored away from the screen's drawing, one press at a time in
+  the order they were made, so the screen keeps responding while a setting waits its turn or for
+  the disk. Right before a screen stores either setting it checks again that the truck is parked:
+  by a device state that arrived within the last two seconds and is valid, and by the stored
+  parked flag reading exactly on. Without both, nothing is stored. Every change is read back from
+  the store afterwards. A switch shows what is stored, so a change that did not land is not
+  shown, and Sunnylink reports a setting as saved only once it has been read back. A request it
+  could not store in full says which settings were saved and which were not.
 - **Checked on every steering frame.** The two features run in different processes that read their
   settings at different moments, so the settings alone cannot keep one frame clean. The model's
   process says, with every steering request it publishes, whether it has ever run Blendful, and
@@ -93,7 +112,11 @@ same steering frame. On a Rivian that never happens:
   same frame and the same request again sends a new message: nothing said before covers it. The
   wait after you steer still counts down on such frames. Only the last two statements are kept,
   and one that names no message takes a place like any other, so nothing is kept longer because
-  later statements could not be matched to a message.
+  later statements could not be matched to a message. What a statement said is not lost when it
+  is dropped to make room: a later statement about that message, or about an older one, counts as
+  nothing said. So a statement that a request holds Blendful cannot be pushed out and then
+  answered by another calling the same request clean. The model's process names its messages in
+  rising order, so nothing it sends is affected.
 - **Once Blendful has run, that process says so until it restarts.** The steering request is smoothed
   against the one before it and held still at a standstill, so part of an old Blendful correction can
   stay in later requests after Blendful is turned off. There is no frame on which it is certainly

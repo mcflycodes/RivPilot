@@ -37,6 +37,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import (CENTER_E
                                                                           SMOOTH_TAU, STEER_HOLD_OFF)
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, CommandHistory, LaneCorrection, publish_command, stamp_command
+from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import put_file, put_folder
 
 SERVICES = ('lateralDelay', 'vehicleParameters', 'lateralTorqueParameters', 'modelV2', 'selfdriveState', 'extrinsicsCalibration',
             'deviceMotion', 'longitudinalPlan', 'lateralManeuverPlan', 'carState', 'carOutput', 'driverMonitoringState',
@@ -201,12 +202,13 @@ def run(controls, frames=SETTLE):
 
 @contextlib.contextmanager
 def settings_read(unreadable=(), written=(), patience=0.1):
-  """What the store gives while this is open. Reading a setting named in `unreadable` fails. `written` holds, for
-  each read of Blendful or lane centering in turn, the settings another thread stores right after that read, one
-  at a time and in order: a backup being put back, or a switch, while controlsd is reading the pair. The reader
-  waits for that thread until it has stored them, or for `patience` when something keeps it from storing. Yields
-  the list of pairs (Blendful, lane centering) the store has held, in order. On leaving, every write is stored."""
-  real = Params.get
+  """What the store holds while this is open. A setting named in `unreadable` is something no value can be read
+  from: a folder where its file was, until this is left. `written` holds, for each read of Blendful's or lane
+  centering's file in turn, the settings another thread stores right after that read, one at a time and in
+  order: a backup being put back, or a switch, while controlsd is reading the pair. The reader waits for that
+  thread until it has stored them, or for `patience` when something keeps it from storing. Yields the list of
+  pairs (Blendful, lane centering) the store has held, in order. On leaving, every write is stored."""
+  real = lane_correction._switch
   pending = [list(writes) for writes in written]
   now = {key: Params().get(key, return_default=True) for key in (BLENDFUL_KEY, "LaneCenteringEnabled")}
   held = [(now[BLENDFUL_KEY], now["LaneCenteringEnabled"])]
@@ -222,10 +224,8 @@ def settings_read(unreadable=(), written=(), patience=0.1):
       held.append((now[BLENDFUL_KEY], now["LaneCenteringEnabled"]))
     done.set()
 
-  def get(self, key, *args, **kwargs):
-    if key in unreadable:
-      raise OSError(f"{key} cannot be read")
-    value = real(self, key, *args, **kwargs)
+  def switch(store, values, key):
+    value = real(store, values, key)
     if key in (BLENDFUL_KEY, "LaneCenteringEnabled") and pending and threading.current_thread() is threading.main_thread():
       done = threading.Event()
       writer = threading.Thread(target=write, args=(pending.pop(0), writers[-1] if writers else None, done))
@@ -234,12 +234,16 @@ def settings_read(unreadable=(), written=(), patience=0.1):
       done.wait(patience)
     return value
 
+  for key in unreadable:
+    put_folder(Params(), key)
   try:
-    with mock.patch.object(Params, "get", get):
+    with mock.patch.object(lane_correction, "_switch", switch):
       yield held
   finally:
     for writer in writers:
       writer.join(10)
+    for key in unreadable:
+      put_file(Params(), key, b"1" if now[key] else b"0")
 
 
 @contextlib.contextmanager
@@ -1179,6 +1183,52 @@ class TestCommandExclusion(OpenpilotTestCase):
     run(controls, 1)
     assert controls.lane_centering.enabled and controls.lane_centering.active
     assert 0.0 < controls.lane_centering.correction < 0.05 * established, "read again, it builds up from nothing"
+
+  def test_the_wait_for_a_busy_store_is_counted_on_the_cycles_own_clock(self):
+    # Through Controls.update, which hands lane centering the time of each cycle. On the road that is the clock
+    # that only runs forward. In a replay it is the recorded log time of the message the loop is woken by, so the
+    # pair that stands in for a busy store ends after a recorded second however fast the replay runs
+    controls, sm = make_controls(LaneCenteringEnabled=True, Blendful=False)
+    self.offset(sm)
+    run(controls)
+    established = controls.lane_centering.correction
+    assert established * V_EGO ** 2 > 0.3
+    with mock.patch.object(lane_correction, "REPLAY", False):
+      before = time.monotonic()
+      controls.update()
+      assert before <= controls.lane_centering.cycle_time <= time.monotonic()
+
+    def cycle(recorded_s):
+      """One control cycle woken by a message recorded at that time."""
+      sm.logMonoTime['selfdriveState'] = int(recorded_s * 1e9)
+      controls.update()
+      self.offset(sm)
+      prev = controls.desired_curvature
+      return run(controls, 1), prev
+
+    with mock.patch.object(lane_correction, "REPLAY", True):
+      cycle(500.0)
+      assert abs(controls.lane_centering.cycle_time - 500.0) < 1e-6, "the recorded time, not this run's"
+    for gap, stands in ((1.2, False), (0.5, True)):
+      with self.subTest(gap=gap), mock.patch.object(lane_correction, "REPLAY", True):
+        cycle(500.0)
+        refresh(controls)
+        cycle(500.01)
+        assert controls.lane_centering.enabled and controls.lane_centering.correction > 0.99 * established
+        with store_busy():
+          refresh(controls)  # the store is busy just as the settings are read again
+          assert controls.lane_centering.enabled and controls.lane_centering._selection.owed == 1
+          out, prev = cycle(500.01 + gap)  # and the next cycle was recorded this much later
+          if stands:
+            assert controls.lane_centering.enabled and controls.lane_centering.correction > 0.99 * established
+          else:
+            assert out == stock(sm, 1, prev), "nothing added, inside the limits"
+            assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.enabled
+        cycle(502.0)
+        assert controls.lane_centering.enabled and controls.lane_centering._selection.owed == 0
+        for i in range(SETTLE):
+          cycle(502.0 + (i + 1) * DT_CTRL)
+        assert controls.lane_centering.correction > 0.99 * established
 
   def test_four_writes_inside_one_read_add_nothing_to_the_steering_request(self):
     # Both off, and controlsd reads its settings. Blendful is read as off. Both are turned on. Lane centering is read
