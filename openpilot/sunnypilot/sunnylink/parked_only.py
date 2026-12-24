@@ -25,9 +25,9 @@ from opendbc.car.structs import car
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.car.helpers import is_car_recognized
 from openpilot.selfdrive.controls.lib.rivian_gap import FOLLOW, SPEED, STOP
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEYS as LANE_CENTERING_KEYS
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEYS as LANE_CENTERING_KEYS, TUNING_KEYS as LANE_CENTERING_TUNING_KEYS
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, CONFIRMED, KEYS as LANE_CORRECTION_KEYS, UNCONFIRMED, \
-                                                                         WRITER_WAIT, other, read_switches, turn_off, turn_on
+                                                                         WRITER_WAIT, other, read_switches, store_value, turn_off, turn_on
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import DEFINITION_PATH
 
@@ -310,7 +310,14 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
   the store and could not be read back is neither saved nor not saved. It stops the request too, is appended to
   `unconfirmed` and reported as such, so the caller can tell the page to look again.
   On any other car the request is written as it came, in its own order. A settings write asks for this. A backup
-  restore does not: it puts back what the backup holds, and both on then runs neither."""
+  restore does not: it puts back what the backup holds, and both on then runs neither.
+
+  Lane centering's own settings (LANE_CENTERING_TUNING_KEYS: everything it reads but its main switch) are stored
+  the same way by every caller and on every car: the drive state checked last of all and straight before the
+  write, and the setting counted as saved only once it has been read back from the store as the bytes written
+  (lane_correction.store_value). One that did not land, or that the store could not write at all, stops the
+  request there, with what was saved before it reported: it is never passed over in silence with the request
+  answered as saved. One that could not be read back is neither saved nor not saved, as above."""
   check_remote_write(items, params, rules, source, started)
   # asked only of a request that names one of the two: any other is written as it always was, on every car
   inputs = DeviceRuleInputs(params)
@@ -349,10 +356,11 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
       cloudlog.warning(f"{source}.parked_only: {other(key)} is on or being changed, or {key} was not stored, stopped before {key}")
       raise RemoteWriteRefused(f"refused: {other(key)} was turned on during the request, the settings were busy, or {key} " +
                                f"could not be stored; saved: {saved}; not saved from {key} on")
-    if rivian and key in LANE_CORRECTION_KEYS:
-      # turning one off: an ordinary write, never refused for the other's sake, and counted as saved only once it is
-      # read back off. The store does not say when a write failed
-      outcome = turn_off(params, key, parked)
+    if (rivian and key in LANE_CORRECTION_KEYS) or key in LANE_CENTERING_TUNING_KEYS:
+      # turning one of the two off: an ordinary write, never refused for the other's sake, and counted as saved only
+      # once it is read back off. The store does not say when a write failed. One of lane centering's own settings:
+      # the same, with the value read back as the bytes written
+      outcome = turn_off(params, key, parked) if key in LANE_CORRECTION_KEYS else store_value(params, key, value, parked)
       if outcome == CONFIRMED:
         written.append(key)
         continue

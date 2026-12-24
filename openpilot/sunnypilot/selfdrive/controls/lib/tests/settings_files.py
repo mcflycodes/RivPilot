@@ -112,13 +112,19 @@ def hold_store(params, seconds: float) -> threading.Thread:
 
 class BusyOnceWritten:
   """A store that another writer takes the lock of, for `seconds`, the moment a write of one of the two switches
-  through it has landed: what reading that value back then meets."""
-  def __init__(self, params, seconds: float):
-    self.params, self.seconds, self.holders = params, seconds, []
+  through it has landed: what reading that value back then meets. `keys` are the settings it does that for, when
+  they are not the two switches."""
+  def __init__(self, params, seconds: float, keys=KEYS):
+    self.params, self.seconds, self.keys, self.holders = params, seconds, tuple(keys), []
 
   def put_bool(self, key, value, block=False):
     self.params.put_bool(key, value, block=True)
-    if key in KEYS:
+    if key in self.keys:
+      self.holders.append(hold_store(self.params, self.seconds))
+
+  def put(self, key, value, block=False):
+    self.params.put(key, value, block=True)
+    if key in self.keys:
       self.holders.append(hold_store(self.params, self.seconds))
 
   def settle(self) -> None:

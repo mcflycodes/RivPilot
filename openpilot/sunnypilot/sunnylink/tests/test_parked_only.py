@@ -390,3 +390,69 @@ class TestBackupRestore(OpenpilotTestCase):
         manager._apply_config({"Mads": _b64("0"), "LongitudinalPersonality": _b64("2")})
     assert manager.params.get("Mads") is None
     assert manager.params.get("LongitudinalPersonality") is None
+
+  def test_a_lane_centering_setting_is_restored_only_once_it_is_read_back(self):
+    # Lane centering's own settings are counted as put back only when read back from the store, by whoever writes
+    # them: a backup being put back as much as a settings write. One that does not land stops the restore there
+    manager = self._manager()
+    manager.params.put_bool("IsOffroad", True, block=True)
+    config = {"LongitudinalPersonality": _b64("2"), "LaneCenteringGain": _b64("0.2"), "LaneCenteringSingleLine": _b64("1"), "Mads": _b64("0")}
+    real_put = Params.put
+
+    def dropping(params, key, value, block=False):
+      if key != "LaneCenteringGain":
+        real_put(params, key, value, block)
+
+    with mock.patch.object(Params, "put", dropping):
+      with self.assertRaisesRegex(RemoteWriteRefused, "not saved: LaneCenteringGain could not be stored; saved: LongitudinalPersonality; " +
+                                                      "not saved from LaneCenteringGain on"):
+        manager._apply_config(config)
+    assert manager.params.get("LongitudinalPersonality") == 2 and manager.params.get("LaneCenteringGain") is None
+    assert manager.params.get("LaneCenteringSingleLine") is None and manager.params.get("Mads") is None
+    manager._apply_config(config)
+    assert manager.params.get("LaneCenteringGain") == 0.2 and manager.params.get("LaneCenteringSingleLine") is True
+    assert manager.params.get("Mads") is False
+
+
+class TestLaneCenteringSettingsAreReadBack(OpenpilotTestCase):
+  """write_guarded stores each of lane centering's own settings through lane_correction.store_value, whoever asks
+  and whatever the car."""
+
+  def setup_method(self):
+    self.params = Params()
+    self.params.put_bool("IsOffroad", True, block=True)
+
+  def test_a_value_that_is_not_of_the_settings_type_is_not_saved_and_not_passed_over(self):
+    for one_lane_correction in (False, True):
+      for key, value in (("LaneCenteringGain", 1), ("LaneCenteringGain", "0.2"), ("LaneCenteringSingleLine", 1), ("LaneCenteringOffset", None)):
+        with self.subTest(key=key, value=value, one_lane_correction=one_lane_correction):
+          written: list[str] = []
+          with self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {key} could not be stored; saved: IsMetric; not saved from {key} on"):
+            parked_only.write_guarded({"IsMetric": True, key: value, "LongitudinalPersonality": 1}, self.params, schema_rules(), "test", written,
+                                      one_lane_correction=one_lane_correction)
+          assert written == ["IsMetric"] and self.params.get(key) is None and self.params.get("LongitudinalPersonality") is None
+
+  def test_the_outcome_decides_what_the_caller_is_told(self):
+    from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CONFIRMED, REJECTED, UNCONFIRMED
+    for outcome in (CONFIRMED, REJECTED, UNCONFIRMED):
+      with self.subTest(outcome=str(outcome)):
+        written: list[str] = []
+        unconfirmed: list[str] = []
+        asked = []
+
+        def store_value(params, key, value, still_allowed, outcome=outcome, asked=asked):
+          asked.append((key, value, still_allowed()))
+          return outcome
+
+        request = {"LaneCenteringGain": 0.2, "LaneCenteringDeadband": 0.1}
+        with mock.patch.object(parked_only, "store_value", store_value):
+          if outcome == CONFIRMED:
+            parked_only.write_guarded(request, self.params, schema_rules(), "test", written, unconfirmed=unconfirmed)
+            assert written == list(request) and unconfirmed == [] and asked == [(key, value, True) for key, value in request.items()]
+            continue
+          told = "not confirmed: LaneCenteringGain was written and could not be read back" if outcome == UNCONFIRMED else \
+                 "not saved: LaneCenteringGain could not be stored"
+          with self.assertRaisesRegex(RemoteWriteRefused, told):
+            parked_only.write_guarded(request, self.params, schema_rules(), "test", written, unconfirmed=unconfirmed)
+        assert written == [] and asked == [("LaneCenteringGain", 0.2, True)], "the request stopped at the first of them"
+        assert unconfirmed == (["LaneCenteringGain"] if outcome == UNCONFIRMED else [])

@@ -30,6 +30,12 @@ takes nothing as stored that it has not read back as the byte it wrote (turn_on(
 store does not tell its caller that a write failed. A write that could not be read back is neither: it is
 reported as not confirmed, never as saved and never as not saved.
 
+Lane centering's own settings (its position in the lane, its strength and the rest: everything it reads but its
+main switch) are stored the same way by a screen and by a remote write (store_value()): parked asked last of all,
+by a check that waits for nothing, and nothing counted as saved that was not read back from the setting's own
+file as the bytes written. Each of them stands alone, so there is no other setting to read first and no turn to
+take.
+
 Whether a write can land during a read at all. The pair is read for steering only by controlsd and the model
 process, which run only during a drive. Every writer this tree has checks that the car is parked right before
 each write of either setting: the screens, a remote write, a backup being put back (sunnylink/parked_only.py), and
@@ -90,6 +96,7 @@ LOCK_TIMEOUT = 1.0  # s, the longest a writer waits for another to finish. One h
 STORE_LOCK_NAME = ".lock"  # the store's own: Params::put, remove and clearAll hold it while they change a value
 SNAPSHOT_WAIT = 0.05  # s, the longest a reader that may wait does so for a write in progress to finish
 WRITER_WAIT = 0.25  # s, the same for a writer, which reads right before and right after its own write
+VALUE_MOST = 64  # bytes, the longest value store_value() writes and reads back: a number or a switch is far shorter
 SELECTION_PATIENCE = 1.0  # s, how long the pair last read stands in for a newer one while the store is busy
 REPLAY = "REPLAY" in os.environ  # set by the replay harness for the processes it runs
 
@@ -416,6 +423,71 @@ def stored_now(params, key: str) -> bool | None:
   finally:
     os.close(values)
   return held if isinstance(held, bool) else None
+
+
+def _held(values: int, key: str) -> bytes | str:
+  """What one value's own file holds, in the opened folder of values: its bytes, for a regular file, and
+  otherwise which of the other things it is. No more is read than a value stored through store_value() can be
+  long, and one byte beyond: a file that holds more is then not equal to any such value."""
+  try:
+    fd = os.open(key, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=values)
+  except FileNotFoundError:
+    return _ABSENT
+  except OSError:
+    return _UNREAD
+  try:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+      return _NOT_PLAIN
+    return os.read(fd, VALUE_MOST + 1)
+  except OSError:
+    return _UNREAD
+  finally:
+    os.close(fd)
+
+
+def read_back_value(params, key: str, written: bytes, wait: float = WRITER_WAIT) -> Outcome:
+  """What became of a write of the bytes `written` to one value that stands alone, by what the store holds for
+  it now: as read_back() tells it of a switch. CONFIRMED only for those very bytes, read from the value's own
+  file. REJECTED when the store was read and does not hold them: other bytes, no file, something that is no
+  value. UNCONFIRMED when the store could not be read: its lock was busy for all of `wait`, or a file or folder
+  could not be opened. The write may have landed then, and the caller must not say that it did or did not."""
+  held = _read(params, (key,), wait, _held)
+  if held is None or isinstance(held, str) or held[0] is _UNREAD:
+    return UNCONFIRMED
+  return CONFIRMED if isinstance(held[0], bytes) and held[0] == written else REJECTED
+
+
+def store_value(params, key: str, value: Any, still_allowed: Callable[[], bool] | None = None) -> Outcome:
+  """One write of one value that stands alone, by a settings screen or a remote write, and what became of it:
+  one of lane centering's own settings, which select nothing together and need no other setting read first. In
+  this order, each step only after the one before:
+
+  - the bytes the store will write for `value`, as the store itself makes them. A value the store has no bytes
+    for (not of the setting's type, say), or more of them than are read back, is not written at all;
+  - `still_allowed`, the caller's own check, which must wait for nothing (that no drive has started, say). It
+    comes last of all and straight before the write, and nothing before it waits;
+  - the write, and the bytes read back from the value's own file (read_back_value).
+
+  CONFIRMED when they were read back. REJECTED when the store does not hold them: nothing was written, or what
+  was read back is something else. UNCONFIRMED when it was written and could not be read back."""
+  attempted = False
+  written = b""
+  try:
+    made = params.python2cpp(type(value), params.get_type(key), value, key)
+    written = made.encode() if isinstance(made, str) else bytes(made)
+    if not 0 < len(written) <= VALUE_MOST:
+      return REJECTED
+    if still_allowed is not None and not still_allowed():
+      return REJECTED
+    attempted = True
+    params.put(key, value, block=True)
+  except Exception:
+    if not attempted:
+      return REJECTED
+  try:
+    return read_back_value(params, key, written)
+  except Exception:
+    return UNCONFIRMED
 
 
 def _write(params, key: str, value: bool, needed: dict[str, bool], still_allowed: Callable[[], bool] | None) -> Outcome:

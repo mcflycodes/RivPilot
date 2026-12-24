@@ -1,5 +1,6 @@
 """
-RivPilot: the Blendful and lane centering switches on the device's own screens, on a Rivian.
+RivPilot: the Blendful and lane centering switches on the device's own screens, on a Rivian, and lane
+centering's own settings on the screen that customizes it.
 
 Only one of the two runs on a Rivian, so there they are chosen one at a time, while parked. A switch that is on
 can always be turned off. One that is off can be turned on only while the other is off: the screen does not
@@ -10,16 +11,24 @@ handed to a thread of its own, which stores it and reads it back. The switch sho
 when the press has landed and not before, and a press that did not land leaves it where it was. One that could
 not be read back is not taken either way: the switch shows what the store holds as soon as it can be read.
 
-Other cars are not touched by any of this: lane centering is not shown there and Blendful is as before.
+Lane centering's own settings (TUNING_KEYS: everything it reads but its main switch) are stored the same way,
+whatever the car: parked-only, the control's own write handed to that thread (ThroughPress), parked asked last of
+all and straight before the write, and the control showing what is stored, whoever stored it. They are locked
+by the device state as well as by the screen's own drive state, which says parked until it has seen the
+ignition: a drive the device has started locks them at once.
+
+Other cars are not touched by any of the rest: lane centering is not shown there and Blendful is as before.
 """
 import os
 import queue
 import threading
 import time
+from typing import Any
 
 from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_KEYS
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, CENTERING_KEY, KEYS, UNCONFIRMED, Outcome, other, snapshot, \
-                                                                         stored_now, turn_off, turn_on
+                                                                         store_value, stored_now, turn_off, turn_on
 
 NAMES = {BLENDFUL_KEY: "Blendful", CENTERING_KEY: "Lane Centering"}
 CONFLICT = "Blendful and Lane Centering are both on, so neither is running. Turn one of them off."
@@ -96,24 +105,36 @@ def device() -> tuple[bool, float] | None:
   return bool(sm["deviceState"].started), time.monotonic() - sm.recv_time["deviceState"]
 
 
-def parked_now(params) -> bool:
-  """The last thing asked before each write of either setting, on the thread that makes it, and it waits for
-  nothing: parked, by IsOffroad read from the store as exactly on, and then by a device state that is valid and
-  fresh and by the screen's own drive state, which are looked at last. Everything a write has to wait for comes
-  before this (store), so a drive that starts during any of that is seen here. A screen whose loop has stopped
-  has no fresh device state, and stores nothing."""
+def parked_shown() -> bool:
+  """Parked, by what the screen's own loop last received, reading no file and waiting for nothing: a device state
+  that is valid and fresh and says no drive has started, and the screen's own drive state. The screen's own says
+  parked until it has seen the ignition as well, so a drive the device has already started is told from the
+  device state. None to go by is not parked."""
   try:
-    if stored_now(params, PARKED_KEY) is not True:
-      return False
     state = device()
     return state is not None and not state[0] and 0.0 <= state[1] <= PARKED_FRESH and bool(ui_state.is_offroad())
   except Exception:
     return False
 
 
+def parked_now(params) -> bool:
+  """The last thing asked before each write of either setting, or of one of lane centering's own, on the thread
+  that makes it, and it waits for nothing: parked, by IsOffroad read from the store as exactly on, and then by a
+  device state that is valid and fresh and by the screen's own drive state, which are looked at last
+  (parked_shown). Everything a write has to wait for comes before this (store), so a drive that starts during
+  any of that is seen here. A screen whose loop has stopped has no fresh device state, and stores nothing."""
+  try:
+    if stored_now(params, PARKED_KEY) is not True:
+      return False
+    return parked_shown()
+  except Exception:
+    return False
+
+
 class Presses:
-  """The presses on the two switches, stored one at a time and in the order they were made, on a thread of their
-  own: storing one waits for other writers and for the disk, and the screen's loop must not."""
+  """The presses on the two switches and on lane centering's own settings, stored one at a time and in the order
+  they were made, on a thread of their own: storing one waits for other writers and for the disk, and the screen's
+  loop must not."""
   def __init__(self):
     self._begin()
 
@@ -123,9 +144,9 @@ class Presses:
     self._idle = threading.Condition()
     self._waiting = 0
     self._thread: threading.Thread | None = None
-    self.results: list[tuple[str, bool, Outcome]] = []  # the last few: the switch, what it was pressed to, what became of it
+    self.results: list[tuple[str, Any, Outcome]] = []  # the last few: the setting, what it was pressed to, what became of it
 
-  def submit(self, params, key: str, state: bool) -> None:
+  def submit(self, params, key: str, state: Any) -> None:
     if self._pid != os.getpid():  # a process forked off this one has no thread, and may have its locks as they were
       self._begin()
     with self._idle:
@@ -158,15 +179,18 @@ class Presses:
           self._idle.notify_all()
 
 
-def store(params, key: str, state: bool) -> Outcome:
+def store(params, key: str, state: Any) -> Outcome:
   """One press, stored: on the presses' thread, whichever way the switch was pressed. Parked is asked last of all
   and straight before the write (parked_now). Turning one on goes through turn_on: under the lock a remote write
   takes for the same thing, so a screen and a remote write cannot each turn theirs on, with the other read as off
   first, which may wait, and parked asked after it. What became of the write, as turn_on and turn_off tell it:
-  confirmed only when the value was read back from the store."""
+  confirmed only when the value was read back from the store. One of lane centering's own settings is stored
+  as the value it was pressed to, parked asked the same way and the value read back the same way (store_value)."""
   def parked() -> bool:
     return parked_now(params)
 
+  if key in TUNING_KEYS:
+    return store_value(params, key, state, parked)
   return turn_on(params, key, parked) if state else turn_off(params, key, parked)
 
 
@@ -208,3 +232,55 @@ def press(key: str, state: bool) -> bool:
   if not refused(key, state):
     presses.submit(ui_state.params, key, state)
   return stored_on(key)
+
+
+# ***** lane centering's own settings *****
+
+def tuning_changeable() -> bool:
+  """Whether the controls for lane centering's own settings take a touch: only while parked, by the device state
+  and the screen's own (parked_shown), and not while a press is still being stored. What is asked here is asked
+  again, with the stored parked record, right before anything is stored."""
+  return parked_shown() and not presses.busy()
+
+
+def tuning_stored(params, key: str) -> Any:
+  """What is stored for one of lane centering's own settings, as lane centering itself reads it: through the
+  store, which gives the declared default for one that was never stored or cannot be made sense of. It is read
+  without waiting. None when even that could not be had."""
+  try:
+    return params.get(key, return_default=True)
+  except Exception:
+    return None
+
+
+class ThroughPress:
+  """The store a control for one of lane centering's own settings writes its value to. The control's own write is
+  not made: the value is handed to the presses' thread, which stores it only if the car is parked right then and
+  reads it back. That is the only write a screen makes of such a setting. A touch that gets through while the
+  screen already knows a drive has started is dropped here. Any other key is written as the control wrote it."""
+  def __init__(self, params):
+    self._params = params
+
+  def _press(self, key: str, value: Any) -> None:
+    if parked_shown():
+      presses.submit(self._params, key, value)
+
+  def put(self, key: str, value: Any, block: bool = False) -> None:
+    if key in TUNING_KEYS:
+      self._press(key, value)
+    else:
+      self._params.put(key, value, block)
+
+  def put_bool(self, key: str, value: bool, block: bool = False) -> None:
+    if key in TUNING_KEYS:
+      self._press(key, bool(value))
+    else:
+      self._params.put_bool(key, value, block)
+
+  def __getattr__(self, name):
+    return getattr(self._params, name)
+
+
+def stored_through_press(control) -> None:
+  """For the widget that stores the value of one of lane centering's own settings: the presses' thread stores it."""
+  control.params = ThroughPress(control.params)

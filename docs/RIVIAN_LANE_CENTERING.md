@@ -112,6 +112,18 @@ same steering frame. On a Rivian that never happens:
   one could not be confirmed, and tells the page to look again whenever anything was or may have
   been changed. A request it could not store in full says which settings were saved and which
   were not.
+- **The same for lane centering's own settings.** Everything on the Customize Lane Centering
+  screen (position in the lane, how far the model may sit off center, strength, tolerance, and
+  One-Line Mode with its two distances) is stored the same way. The screen locks those controls
+  as soon as the device says a drive has started, without waiting to see the ignition, and
+  whenever it has no valid device state from the last two seconds to go by. A touch is stored
+  away from the screen's drawing, the parked check with the stored parked flag is the last thing
+  before the write, and the value is read back. A control shows what is stored, so a change
+  that did not land is not shown, and one made from Sunnylink while the screen is open is, and
+  is what the next touch steps from. Sunnylink, and a backup being put back, report each of
+  these settings as saved only once it has been read back: one that could not be stored stops
+  the request there and is named, with what was saved before it, and one that could not be
+  read back is called neither saved nor not saved. That holds on every car.
 - **Checked on every steering frame.** The two features run in different processes that read their
   settings at different moments, so the settings alone cannot keep one frame clean. The model's
   process says, with every steering request it publishes, whether it has ever run Blendful, and

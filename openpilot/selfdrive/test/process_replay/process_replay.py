@@ -139,6 +139,13 @@ class ProcessConfig:
       self.main_pub = self.should_recv_callback.trigger_msg_type
 
 
+class StepRefused(Exception):
+  """A step of a replay that cannot be given one log time without a statement of the model process coming to cover
+  a command it did not cover as published, or a step with outputs and no log time to give them. Raised, never
+  asserted: a replay run with assertions compiled out (python -O) has to stop here all the same, since what it
+  would otherwise go on with lets a replayed controlsd add lane centering to a command nothing cleared."""
+
+
 class StepTimes:
   """Gives the outputs of each step of one replayed process one log time, without making what the model process
   said about a command cover anything it did not cover as published.
@@ -171,7 +178,7 @@ class StepTimes:
   later step about a command still named is kept about that command: it is then logged after it, so controlsd
   reads it as it reads a late one, and the command is unknown from there on. Where the one log time would make
   a statement cover a message it was not made about, and nothing short of changing what a message says would
-  prevent it, the replay stops.
+  prevent it, the replay stops (StepRefused).
 
   It stops, too, where a step given its command's own log time holds a statement about that command after a
   statement that named that command's message or a later one has lost its name here. As published, a statement
@@ -206,8 +213,8 @@ class StepTimes:
     commands = [m for m in msgs if m.which() == "modelV2"]
     statements = [m for m in msgs if m.which() == "modelDataV2SP"]
     for original, (given, contents) in self._named.items():
-      assert not any(given == log_mono_time and self._contents(m) == contents for m in commands), \
-        f"a modelV2 would get the log time and contents of the one published at {original}, which a statement names"
+      if any(given == log_mono_time and self._contents(m) == contents for m in commands):
+        raise StepRefused(f"a modelV2 would get the log time and contents of the one published at {original}, which a statement names")
 
     keeps = None  # the original log time of the command this step's statements go on naming
     if len(commands) == 1:
@@ -233,14 +240,15 @@ class StepTimes:
           renamed, contents = self._named[named]
           # In a later log time than its command it is late, and controlsd takes nothing from a late one. In the
           # same log time nothing marks it: only one that was in time and is about that command's contents may stay
-          assert renamed < log_mono_time or 0 < m.logMonoTime <= named, \
-            f"a statement logged after the modelV2 it names, published at {named}, would get that message's log time"
-          assert renamed < log_mono_time or self._contents(m) == contents, \
-            f"a statement that names the modelV2 published at {named} and describes other contents would get that message's log time"
+          if renamed >= log_mono_time and not 0 < m.logMonoTime <= named:
+            raise StepRefused(f"a statement logged after the modelV2 it names, published at {named}, would get that message's log time")
+          if renamed >= log_mono_time and self._contents(m) != contents:
+            raise StepRefused(f"a statement that names the modelV2 published at {named} and describes other contents would get that message's log time")
           # And only while every statement about that message or a later one still names what it named: one that
           # lost its name left no mark in controlsd, and this one can then neither keep its name nor lose it
-          assert renamed < log_mono_time or named > self._dropped, \
-            f"a statement about the modelV2 published at {named} would get that message's log time after one about it or a later message lost its name"
+          if renamed >= log_mono_time and named <= self._dropped:
+            raise StepRefused(f"a statement about the modelV2 published at {named} would get that message's log time " +
+                              "after one about it or a later message lost its name")
         else:
           renamed = 0
           self._dropped = max(self._dropped, named)
@@ -384,7 +392,8 @@ class ProcessContainer:
 
     self.rc.wait_for_recv_called()
     drained = [m for socket in self.sockets for m in messaging.drain_sock(socket)]
-    assert not drained or start_time > 0, "start_time must be positive"
+    if drained and start_time <= 0:
+      raise StepRefused("start_time must be positive: a step has outputs before any input gave it a log time")
     return self.step_times.retime(drained, start_time + int(self.cfg.processing_time * 1e9))
 
   def run_step(self, msg: capnp._DynamicStructReader, frs: dict[str, FrameReader] | None) -> list[capnp._DynamicStructReader]:

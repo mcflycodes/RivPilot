@@ -25,8 +25,9 @@ from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import (BLENDFU
                                                                           REJECTED, UNCONFIRMED, CommandHistory, CommandProofs,
                                                                           LaneCorrection, blendful_selected, centering_selected,
                                                                           in_conflict, may_turn_on, publish_command, read_back,
-                                                                          read_switches, selected, selection, selection_lock,
-                                                                          stamp_command, stored, turn_off, turn_on)
+                                                                          read_back_value, read_switches, selected, selection,
+                                                                          selection_lock, stamp_command, store_value, stored, turn_off,
+                                                                          turn_on)
 from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import BusyOnceWritten, SwitchFiles, put_file, put_folder, put_link, \
                                                                              store_busy, values_folder
 
@@ -1233,6 +1234,221 @@ class TestTurningOneOn(OpenpilotTestCase):
       assert sorted(stored_it for stored_it, _ in got.values()) == [False, True]
       assert stored(self.params) == (got[BLENDFUL_KEY][0], got[CENTERING_KEY][0]) and not in_conflict(self.params)
       assert sorted(str(together) for _, together in got.values()) == ["False", "None"]
+
+
+# lane centering's own settings, each with its declared default and another value of its type, as the store writes them
+TUNING = {"LaneCenteringOffset": (0.0, 0.29, b"0.29"), "LaneCenteringE2EAuthority": (1.0, 0.3, b"0.3"), "LaneCenteringGain": (0.6, 0.2, b"0.2"),
+          "LaneCenteringDeadband": (0.02, 0.1, b"0.1"), "LaneCenteringSingleLine": (False, True, b"1"),
+          "LaneCenteringSingleLineEdgeDist": (1.5, 1.7, b"1.7"), "LaneCenteringSingleLineLaneDist": (1.5, 1.3, b"1.3")}
+
+
+class TestStoringAValueThatStandsAlone(OpenpilotTestCase):
+  """A screen and a remote write store each of lane centering's own settings through store_value: the caller's
+  check last of all, and nothing counted as stored that was not read back as the bytes written."""
+
+  def setup_method(self):
+    self.params = Params()
+    for key, (default, _, _) in TUNING.items():
+      assert self.params.get_default_value(key) == default
+      self.params.put(key, default, block=True)
+
+  def held(self, key):
+    with open(self.params.get_param_path(key), "rb") as f:
+      return f.read()
+
+  class Dropped:
+    """The store when its writes fail: the write is asked for and nothing is stored, and nothing says so."""
+    def __init__(self, params):
+      self.params, self.asked = params, []
+
+    def put(self, key, value, block=False):
+      self.asked.append((key, value, block))
+
+    def __getattr__(self, name):
+      return getattr(self.params, name)
+
+  def test_these_are_every_setting_lane_centering_reads_but_its_main_switch(self):
+    from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEYS, TUNING_KEYS
+    assert set(TUNING_KEYS) == set(TUNING) == set(PARAM_KEYS) - {CENTERING_KEY} and len(TUNING_KEYS) == 7
+    assert not set(TUNING_KEYS) & set(lane_correction.KEYS)
+
+  def test_each_is_stored_and_read_back_as_the_bytes_written(self):
+    for key, (default, value, written) in TUNING.items():
+      with self.subTest(key=key):
+        outcome = store_value(self.params, key, value)
+        assert outcome == CONFIRMED and outcome and self.held(key) == written and self.params.get(key) == value
+        assert read_back_value(self.params, key, written) == CONFIRMED
+        assert store_value(self.params, key, default) == CONFIRMED and self.params.get(key) == default
+        assert store_value(self.params, key, default) == CONFIRMED, "the value it already holds: written again, and read back"
+
+  def test_the_write_waits_for_the_disk(self):
+    asked = self.Dropped(self.params)
+    store_value(asked, "LaneCenteringGain", 0.2)
+    assert asked.asked == [("LaneCenteringGain", 0.2, True)]
+
+  def test_the_callers_check_is_asked_last_and_straight_before_the_write(self):
+    for key, (default, value, _) in TUNING.items():
+      with self.subTest(key=key):
+        order: list[tuple] = []
+        parked = [True]
+        put, read = Params.put, lane_correction._read
+
+        def still_parked(order=order, parked=parked):
+          order.append(("asked", parked[0]))
+          return parked[0]
+
+        def writing(params, name, new, block=False, put=put, order=order):
+          order.append(("write", name, new, block))
+          put(params, name, new, block)
+
+        def reading(*args, read=read, order=order):
+          order.append(("read",))
+          return read(*args)
+
+        with mock.patch.object(Params, "put", writing), mock.patch.object(lane_correction, "_read", reading):
+          assert store_value(self.params, key, value, still_parked) == CONFIRMED
+          # the store is read under its lock, which can wait, only after the write: nothing before the check waits
+          assert order == [("asked", True), ("write", key, value, True), ("read",)]
+          del order[:]
+          parked[0] = False  # a drive has started
+          assert store_value(self.params, key, default, still_parked) == REJECTED
+          assert order == [("asked", False)], "no write after a check that failed, and nothing read back"
+        assert self.params.get(key) == value, "nothing was stored"
+
+        def fails():
+          raise RuntimeError("cannot tell whether parked")
+        assert store_value(self.params, key, default, fails) == REJECTED and self.params.get(key) == value
+
+  def test_a_write_that_does_not_land_is_not_reported_as_stored(self):
+    for key, (default, value, _) in TUNING.items():
+      with self.subTest(key=key):
+        store = self.Dropped(self.params)
+        outcome = store_value(store, key, value)
+        assert outcome == REJECTED and not outcome and store.asked == [(key, value, True)] and self.params.get(key) == default
+        # and not by a default that happens to match it: a setting never stored is its declared default to lane centering
+        put_file(self.params, key, None)
+        assert self.params.get(key, return_default=True) == default
+        store = self.Dropped(self.params)
+        assert store_value(store, key, default) == REJECTED and store.asked == [(key, default, True)]
+        assert not os.path.lexists(self.params.get_param_path(key))
+        assert store_value(self.params, key, default) == CONFIRMED
+
+  def test_the_real_store_failing_to_write_is_not_reported_as_stored(self):
+    for key, (default, value, _) in TUNING.items():
+      with self.subTest(key=key, way="a folder where the file goes"):
+        put_folder(self.params, key)
+        self.params.put(key, value, block=True)  # the store's own write: no error, and nothing stored
+        assert os.path.isdir(self.params.get_param_path(key))
+        assert store_value(self.params, key, value) == REJECTED and os.path.isdir(self.params.get_param_path(key))
+        put_file(self.params, key, b"0")
+        assert store_value(self.params, key, default) == CONFIRMED
+    if os.geteuid() == 0:
+      return  # whoever may write anywhere cannot be kept from writing the values
+    folder = os.path.realpath(values_folder(self.params))
+    for key, (default, value, _) in TUNING.items():
+      with self.subTest(key=key, way="values that may not be written"):
+        os.chmod(folder, 0o555)
+        try:
+          assert store_value(self.params, key, value) == REJECTED and self.params.get(key) == default
+        finally:
+          os.chmod(folder, 0o775)
+        assert store_value(self.params, key, value) == CONFIRMED and self.params.get(key) == value
+
+  def test_a_value_is_confirmed_only_by_the_very_bytes_written(self):
+    key = "LaneCenteringGain"
+    for contents, outcome in ((b"0.2", CONFIRMED), (b"0.20", REJECTED), (b"0.2\n", REJECTED), (b" 0.2", REJECTED), (b"0.6", REJECTED), (b"", REJECTED),
+                              (b"0.2" + b"0" * 80, REJECTED), (None, REJECTED)):
+      with self.subTest(contents=contents):
+        put_file(self.params, key, contents)
+        assert read_back_value(self.params, key, b"0.2") == outcome
+    put_folder(self.params, key)
+    assert read_back_value(self.params, key, b"0.2") == REJECTED, "there, and no value"
+    put_link(self.params, key, "LaneCenteringDeadband")
+    self.params.put("LaneCenteringDeadband", 0.2, block=True)
+    assert self.held("LaneCenteringDeadband") == b"0.2"
+    assert read_back_value(self.params, key, b"0.2") != CONFIRMED, "a link to a file that holds it is not the setting holding it"
+    put_file(self.params, key, b"0.6")
+    # a switch among them: exactly its byte
+    for contents, on, off in ((b"1", CONFIRMED, REJECTED), (b"0", REJECTED, CONFIRMED), (b"11", REJECTED, REJECTED), (b"true", REJECTED, REJECTED)):
+      put_file(self.params, "LaneCenteringSingleLine", contents)
+      assert (read_back_value(self.params, "LaneCenteringSingleLine", b"1"), read_back_value(self.params, "LaneCenteringSingleLine", b"0")) == (on, off)
+
+  def test_a_value_the_store_has_no_bytes_for_is_not_written(self):
+    store = self.Dropped(self.params)
+    for key, value in (("LaneCenteringGain", 1), ("LaneCenteringGain", "0.2"), ("LaneCenteringGain", True), ("LaneCenteringGain", None),
+                       ("LaneCenteringSingleLine", 1), ("LaneCenteringSingleLine", 1.0), ("LaneCenteringSingleLine", "1"),
+                       ("NoSuchSettingAtAll", 0.2)):
+      with self.subTest(key=key, value=value):
+        asked = []
+        assert store_value(store, key, value, lambda asked=asked: asked.append(1) or True) == REJECTED
+        assert store.asked == [] and asked == [], "not written, and the caller's check not even reached"
+    # nor one longer than is ever read back
+    assert lane_correction.VALUE_MOST == 64
+    assert store_value(store, "CarParamsPersistent", b"x" * 65) == REJECTED and store.asked == []
+    assert store_value(self.params, "CarParamsPersistent", b"") == REJECTED, "nor an empty one, which the store reads as none"
+
+  def test_a_write_that_cannot_be_read_back_is_neither_saved_nor_not_saved(self):
+    key = "LaneCenteringGain"
+    put_file(self.params, key, b"0.2")
+    with store_busy(self.params):
+      assert read_back_value(self.params, key, b"0.2", 0.05) == UNCONFIRMED == read_back_value(self.params, key, b"0.6", 0.05)
+    assert read_back_value(self.params, key, b"0.2") == CONFIRMED
+
+    class Nowhere:
+      def __init__(self, params):
+        self.params = params
+
+      def get_param_path(self, key=""):
+        return os.path.join("/no/such/folder/d", key)
+
+      def __getattr__(self, name):
+        return getattr(self.params, name)
+
+    assert read_back_value(Nowhere(self.params), key, b"0.2") == UNCONFIRMED
+    outcome = store_value(Nowhere(self.params), key, 0.3)
+    assert self.params.get(key) == 0.3 and outcome == UNCONFIRMED and not outcome, "it landed, and could not be read back"
+    if os.geteuid() != 0:
+      path = self.params.get_param_path(key)
+      os.chmod(path, 0)
+      try:
+        assert read_back_value(self.params, key, b"0.3") == UNCONFIRMED, "it may hold it: it cannot be opened"
+      finally:
+        os.chmod(path, 0o600)
+
+  def test_a_write_that_lands_while_the_store_stays_busy_is_not_called_unsaved(self):
+    assert lane_correction.WRITER_WAIT == 0.25
+    for key, (default, value, written) in TUNING.items():
+      with self.subTest(key=key):
+        store = BusyOnceWritten(self.params, lane_correction.WRITER_WAIT + 0.75, keys=TUNING)
+        outcome = store_value(store, key, value)
+        assert self.params.get(key) == value, "it landed"
+        assert outcome == UNCONFIRMED and not outcome, "and is called neither saved nor not saved"
+        store.settle()
+        assert read_back_value(self.params, key, written) == CONFIRMED
+        # another writer that is done in less than a writer waits is waited out
+        store = BusyOnceWritten(self.params, 0.05, keys=TUNING)
+        assert store_value(store, key, default) == CONFIRMED
+        store.settle()
+
+  def test_a_write_that_breaks_off_is_judged_by_what_the_store_holds(self):
+    key, put = "LaneCenteringGain", Params.put
+
+    def lands_and_raises(params, name, value, block=False):
+      put(params, name, value, block)
+      raise RuntimeError("after it landed")
+
+    def raises(params, name, value, block=False):
+      raise RuntimeError("before anything was written")
+
+    with mock.patch.object(Params, "put", lands_and_raises):
+      assert store_value(self.params, key, 0.2) == CONFIRMED and self.params.get(key) == 0.2
+    with mock.patch.object(Params, "put", raises):
+      assert store_value(self.params, key, 0.3) == REJECTED and self.params.get(key) == 0.2
+
+  def test_the_stores_read_lock_is_not_held_while_a_value_is_written(self):
+    # the store takes its own lock for the write: a writer that still held it from a read would wait for itself
+    start = time.monotonic()
+    assert store_value(self.params, "LaneCenteringGain", 0.2) == CONFIRMED and time.monotonic() - start < 5.0
 
 
 class TestModelProcess(OpenpilotTestCase):

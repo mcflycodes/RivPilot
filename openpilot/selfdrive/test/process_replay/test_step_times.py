@@ -3,12 +3,19 @@ command names the command by its log time, so the harness has to carry that over
 cover a command that controlsd would not have taken it for on the messages as they were published.
 
 Nothing here publishes anything: the messages are built and handed over directly."""
+import ast
+import inspect
+import json
 import random
+import subprocess
+import sys
+import textwrap
 import unittest
 from unittest import mock
 
 import openpilot.cereal.messaging as messaging
-from openpilot.selfdrive.test.process_replay.process_replay import StepTimes
+from openpilot.selfdrive.test.process_replay import process_replay
+from openpilot.selfdrive.test.process_replay.process_replay import ProcessContainer, StepRefused, StepTimes
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CommandHistory, CommandProofs, stamp_command
 
@@ -79,6 +86,102 @@ def accepted_retimed(*steps, start=5_000_000_000, every=50_000_000, times=None):
   for i, msgs in enumerate(steps):
     controls.step(step_times.retime(msgs, times[i] if times else start + i * every))
   return controls.answers
+
+
+def outputs_before_any_input(start_time, msgs):
+  """What a replayed process's container makes of outputs drained in a step that began at `start_time`."""
+  container = ProcessContainer.__new__(ProcessContainer)
+  container.rc, container.sockets, container.step_times = mock.Mock(), [object()], StepTimes()
+  container.cfg = mock.Mock(processing_time=0.004)
+  with mock.patch.object(process_replay.messaging, "drain_sock", return_value=list(msgs)):
+    return container.get_output_msgs(start_time)
+
+
+def refusals() -> dict:
+  """Every way the harness has to stop a replay, each run once and judged with no assert statement, so that it can
+  be asked of an interpreter that compiles assertions out (python -O). For each: whether the harness refused, and,
+  if it did not, whether a replayed controlsd then let through a command it did not let through as published."""
+  def run(steps, times, lost=None):
+    controls, original, step_times = Controls(), Controls(), StepTimes()
+    lost = lost or [set() for _ in steps]
+    error = None
+    try:
+      for step, at, unread in zip(steps, times, lost, strict=True):
+        original.step(step, lost=unread)
+        controls.step(step_times.retime(step, at), lost=unread)
+    except Exception as e:
+      error = type(e).__name__
+    more = error is None and any(now and not was for was, now in zip(original.answers, controls.answers, strict=True))
+    return {"refused": error == "StepRefused", "error": error, "accepted_what_was_rejected_as_published": more}
+
+  a, b = command(100), command(150)  # the same contents
+  a7, b8 = command(100, frame=7), command(150, frame=8)
+  old = command(1_000, frame=1)
+  newer = [command(1_000 + 100 * i, frame=1 + i) for i in (1, 2, 3)]
+  one_time = 5_000_000_000
+  cases = {
+    "a second command with the log time and contents of one a statement names": run([[statement(a), a], [b]], [200, 200]),
+    "a statement that names one command and describes another, at that command's log time":
+      run([[statement(a7), a7], [statement(b8, log_time=99, names=100), b8]], [200, 200], [{0}, set()]),
+    "a statement logged after its command, at that command's log time": run([[statement(a), a], [statement(a, log_time=101)]], [200, 200]),
+    "a statement about a command after one about a later message lost its name":
+      run([[statement(old), old]] + [[statement(n)] for n in newer] + [[statement(old)]], [one_time] * 5, [{0}, set(), set(), set(), set()]),
+    "a statement that would contradict one still kept, after one about a later message lost its name":
+      run([[statement(old), old], [statement(command(1_100, frame=2))], [statement(old, says=BLENDFUL)]], [one_time] * 3, [set(), {0}, set()]),
+  }
+  for name, start_time in (("outputs in a step that no input gave a log time", -1), ("outputs in a step at log time zero", 0)):
+    error = None
+    try:
+      outputs_before_any_input(start_time, [statement(a), a])
+    except Exception as e:
+      error = type(e).__name__
+    cases[name] = {"refused": error == "StepRefused", "error": error, "accepted_what_was_rejected_as_published": False}
+  return {"optimize": sys.flags.optimize, "debug": __debug__, "cases": cases}
+
+
+class TestRefusalsAreNotAssertions(unittest.TestCase):
+  """The harness's refusals are what keeps a replayed controlsd from adding lane centering to a command the
+  statements as published did not clear. An assert statement is compiled out by python -O, so none of them is one."""
+
+  def test_every_refusal_is_raised_here(self):
+    report = refusals()
+    assert len(report["cases"]) == 7
+    for name, case in report["cases"].items():
+      with self.subTest(name):
+        assert case == {"refused": True, "error": "StepRefused", "accepted_what_was_rejected_as_published": False}
+
+  def test_every_refusal_is_raised_with_assertions_compiled_out(self):
+    code = "import json; from openpilot.selfdrive.test.process_replay import test_step_times; print(json.dumps(test_step_times.refusals()))"
+    out = subprocess.run([sys.executable, "-O", "-c", code], capture_output=True, text=True, timeout=300)
+    assert out.returncode == 0, out.stderr[-3000:]
+    report = json.loads(out.stdout.strip().splitlines()[-1])
+    assert report["optimize"] == 1 and report["debug"] is False, "assertions were not compiled out in the child"
+    assert len(report["cases"]) == 7
+    for name, case in report["cases"].items():
+      with self.subTest(name):
+        assert case == {"refused": True, "error": "StepRefused", "accepted_what_was_rejected_as_published": False}, case
+
+  def test_no_assert_statement_is_left_where_the_harness_refuses(self):
+    def statements(of, kind):
+      return [node for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(of)))) if isinstance(node, kind)]
+
+    assert statements(StepTimes, ast.Assert) == [], "an assert in StepTimes, which python -O would compile out"
+    assert [node.exc.func.id for node in statements(StepTimes, ast.Raise)] == ["StepRefused"] * 4
+    # the one left in the container is about its having been started, and decides nothing about a log time
+    assert [ast.unparse(node) for node in statements(ProcessContainer.get_output_msgs, ast.Assert)] == ["assert self.rc and self.sockets"]
+    assert [node.exc.func.id for node in statements(ProcessContainer.get_output_msgs, ast.Raise)] == ["StepRefused"]
+
+  def test_outputs_get_a_log_time_only_from_an_input(self):
+    a = command(100)
+    for start_time in (-1, 0, -5_000_000_000):
+      with self.assertRaisesRegex(StepRefused, "start_time must be positive"):
+        outputs_before_any_input(start_time, [statement(a), a])
+      assert outputs_before_any_input(start_time, []) == [], "no outputs: nothing to give a log time to"
+    out = outputs_before_any_input(1_000_000_000, [statement(a), a])
+    assert [m.logMonoTime for m in out] == [1_004_000_000] * 2 and out[0].modelDataV2SP.command.logMonoTime == 1_004_000_000
+
+  def test_a_refusal_is_not_an_assertion_error(self):
+    assert not issubclass(StepRefused, AssertionError) and issubclass(StepRefused, Exception)
 
 
 class TestStepTimes(unittest.TestCase):
@@ -174,7 +277,7 @@ class TestStepTimes(unittest.TestCase):
     # a second command with the same contents in the same log time is the first one, as far as controlsd can tell,
     # and the statement is already out: the replay stops
     for second in ([b], [statement(b, says=BLENDFUL), b], [statement(b), b]):
-      with self.assertRaisesRegex(AssertionError, "log time and contents"):
+      with self.assertRaisesRegex(StepRefused, "log time and contents"):
         accepted_retimed(first, second, times=[200, 200])
     # with other contents it is simply not covered
     other = command(150, frame=8)
@@ -228,9 +331,9 @@ class TestStepTimes(unittest.TestCase):
     # in the same log time nothing would mark it, and B is right there: the replay stops
     step_times = StepTimes()
     step_times.retime(first, 200)
-    with self.assertRaisesRegex(AssertionError, "describes other contents"):
+    with self.assertRaisesRegex(StepRefused, "describes other contents"):
       step_times.retime(second, 200)
-    with self.assertRaisesRegex(AssertionError, "describes other contents"):
+    with self.assertRaisesRegex(StepRefused, "describes other contents"):
       accepted_retimed(first, [misdescribed], times=[200, 200])
 
   def test_statements_that_describe_their_own_commands_are_carried_over(self):
@@ -259,7 +362,7 @@ class TestStepTimes(unittest.TestCase):
       out = step_times.retime([late], 300)
       assert out[0].modelDataV2SP.command.logMonoTime == 200 and out[0].logMonoTime == 300, "still about that command, and late"
     # in the same log time as its command it could not be kept late
-    with self.assertRaisesRegex(AssertionError, "logged after"):
+    with self.assertRaisesRegex(StepRefused, "logged after"):
       accepted_retimed(first, [statement(a, log_time=101)], times=[200, 200])
     # one that was in time is judged as published: the same again changes nothing, another makes it unknown
     assert accepted_retimed(first, [statement(a)], times=[200, 200]) == [False, True, True] == accepted(first, [statement(a)])
@@ -345,7 +448,7 @@ class TestStepTimes(unittest.TestCase):
           assert published[-1] is False, "the command the first statement said holds Blendful, or did not vouch for"
           try:
             replayed = accepted_retimed(*steps, times=times)
-          except AssertionError:
+          except StepRefused:
             continue  # the replay stopped: nothing was let through
           assert not replayed[-1] and all(was or not now for was, now in zip(published, replayed, strict=True))
     # with every statement kept, as published, the answer is the same: nothing is gained from the two-statement memory
@@ -393,7 +496,7 @@ class TestStepTimes(unittest.TestCase):
         lost = {i for i in range(len(step)) if rng.random() < 0.04}
         try:
           retimed = step_times.retime(step, given)
-        except AssertionError:
+        except StepRefused:
           stopped += 1
           break
         before = len(original.answers)
@@ -438,12 +541,12 @@ class TestStepTimes(unittest.TestCase):
     before, step_times = answers(steps[:-1], lost[:-1], lambda step_times, step: step_times.retime(step, 5_000_000_000))
     assert not any(before.answers) and step_times._dropped == newer[2].logMonoTime
     # the last step cannot be carried over: the replay stops
-    with self.assertRaisesRegex(AssertionError, "after one about it or a later message lost its name"):
+    with self.assertRaisesRegex(StepRefused, "after one about it or a later message lost its name"):
       step_times.retime(steps[-1], 5_000_000_000)
     # and it did not matter how many there were, or whether controlsd read them: one is enough to stop it
     for count in (1, 2, 3):
       _, step_times = answers(steps[:1 + count], lost[:1 + count], lambda step_times, step: step_times.retime(step, 5_000_000_000))
-      with self.assertRaises(AssertionError):
+      with self.assertRaises(StepRefused):
         step_times.retime(steps[-1], 5_000_000_000)
     # each step with a log time of its own: the second statement about A is late, the command is unknown from there
     # on, and nothing has to stop
@@ -472,7 +575,7 @@ class TestStepTimes(unittest.TestCase):
     for step, unread in zip(steps[:2], lost[:2], strict=True):
       controls.step(step_times.retime(step, 5_000_000_000), lost=unread)
     assert controls.answers == [False, True, True]
-    with self.assertRaisesRegex(AssertionError, "after one about it or a later message lost its name"):
+    with self.assertRaisesRegex(StepRefused, "after one about it or a later message lost its name"):
       step_times.retime(steps[2], 5_000_000_000)
     # in a step of a later log time it is late, which leaves A unknown as it was as published
     controls.step(step_times.retime(steps[2], 5_050_000_000))
@@ -522,7 +625,7 @@ class TestStepTimes(unittest.TestCase):
         lost = {i for i in range(len(step)) if rng.random() < 0.3}
         try:
           retimed = step_times.retime(step, given)
-        except AssertionError:
+        except StepRefused:
           stopped += 1
           break
         before = len(original.answers)
@@ -605,7 +708,7 @@ class TestStepTimes(unittest.TestCase):
         lost = {i for i in range(len(step)) if rng.random() < 0.05}
         try:
           retimed = step_times.retime(step, given)
-        except AssertionError:
+        except StepRefused:
           stopped += 1
           break
         before, after = len(original.answers), len(controls.answers)

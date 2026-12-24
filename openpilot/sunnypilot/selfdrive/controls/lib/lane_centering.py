@@ -96,6 +96,9 @@ FAR_EDGE_MIN_DISTANCE = 1.8         # m, car center to the far road edge after t
 PARAM_KEYS = ("LaneCenteringEnabled", "LaneCenteringOffset", "LaneCenteringE2EAuthority", "LaneCenteringGain",
               "LaneCenteringDeadband", "LaneCenteringSingleLine", "LaneCenteringSingleLineEdgeDist",
               "LaneCenteringSingleLineLaneDist")
+# Its own settings: every one of those but the main switch. A screen and a remote write store each of them through
+# lane_correction.store_value: parked asked last of all, and nothing counted as saved that was not read back.
+TUNING_KEYS = tuple(key for key in PARAM_KEYS if key != "LaneCenteringEnabled")
 
 
 class LaneCenteringController:

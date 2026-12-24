@@ -5,8 +5,10 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 from collections.abc import Callable
+import math
 import raylib_nb as rl
 
+from openpilot.selfdrive.ui.sunnypilot import lane_correction
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.sunnypilot.widgets.list_view import option_item_sp, toggle_item_sp, LineSeparatorSP
@@ -178,15 +180,38 @@ class LaneCenteringSettingsLayout(Widget):
       LineSeparatorSP(40),
       self._lane_distance,
     ]
+    # None of these controls stores its own value: a touch is handed to the thread that stores the lane correction
+    # switches, which asks that the car is parked right before the write and reads the value back
+    self._settings = [item for item in self._items if not isinstance(item, LineSeparatorSP)]
+    self._options = [item.action_item for item in self._settings if item is not self._single_line]
+    for control in (*self._options, self._single_line.action_item.toggle):
+      lane_correction.stored_through_press(control)
     return self._items
+
+  @staticmethod
+  def _stored_step(control) -> int:
+    """What an option control has to show: the stored value in its own steps, held to its range. Rounded, since a
+    stored 0.29 is a hair under 29 hundredths as a float. One that cannot be read as a number leaves it as it is."""
+    value = lane_correction.tuning_stored(control.params, control.param_key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+      return control.current_value
+    return int(min(max(round(value * 100.0), control.min_value), control.max_value))
 
   def _update_state(self):
     super()._update_state()
-    # Steering settings: locked while driving, as the Sunnylink page and the device's remote-write guard do
-    offroad = ui_state.is_offroad()
-    for item in self._items:
-      if not isinstance(item, LineSeparatorSP):
-        item.action_item.set_enabled(offroad)
+    # Steering settings: locked while driving, as the Sunnylink page and the device's remote-write guard do, and
+    # from the moment the device says a drive has started, whether or not the screen has seen the ignition yet.
+    # Locked as well while a touch is still being stored
+    changeable = lane_correction.tuning_changeable()
+    for item in self._settings:
+      item.action_item.set_enabled(changeable)
+    # Shown as stored, whoever stored it: a control moves when its touch has landed and been read back, one that
+    # did not land leaves it where it was, and a value changed from elsewhere is what the next touch steps from
+    for control in self._options:
+      control.current_value = self._stored_step(control)
+    stored_single_line = lane_correction.tuning_stored(self._single_line.action_item.toggle.params, "LaneCenteringSingleLine")
+    if isinstance(stored_single_line, bool):
+      self._single_line.action_item.set_state(stored_single_line)
     single_line = self._single_line.action_item.get_state()
     self._edge_distance.set_visible(single_line)
     self._lane_distance.set_visible(single_line)

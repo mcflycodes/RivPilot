@@ -837,3 +837,186 @@ class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
       assert together == [False], "the two were at their writes together"
       if not results["remote"]:
         assert f"{on_screen} was turned on during the request" in results["why"]
+
+
+TUNING = {"LaneCenteringOffset": "0.29", "LaneCenteringE2EAuthority": "0.3", "LaneCenteringGain": "0.2", "LaneCenteringDeadband": "0.1",
+          "LaneCenteringSingleLine": "1", "LaneCenteringSingleLineEdgeDist": "1.7", "LaneCenteringSingleLineLaneDist": "1.3"}
+
+
+class TestSaveParamsLaneCenteringSettings(OpenpilotTestCase):
+  """saveParams on the real store and save path: each of lane centering's own settings (everything it reads but its
+  main switch) is reported saved only once it has been read back from the store, and a request that fails part
+  way says so and stops there."""
+
+  def setup_method(self):
+    self.params = Params()
+    self.params.put_bool("IsOffroad", True, block=True)
+    self.params.put("CarParamsPersistent", car.CarParams.new_message(brand="rivian").to_bytes(), block=True)
+    self._defaults()
+
+  def _defaults(self):
+    for key in TUNING:
+      self.params.put(key, self.params.get_default_value(key), block=True)
+
+  def _held(self):
+    return {key: self.params.get(key) for key in TUNING}
+
+  def _file(self, key):
+    with open(self.params.get_param_path(key), "rb") as f:
+      return f.read()
+
+  def _version(self):
+    return self.params.get("ParamsVersion") or 0
+
+  def test_these_are_every_setting_lane_centering_reads_but_its_main_switch(self):
+    from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEYS, TUNING_KEYS
+    assert set(TUNING) == set(TUNING_KEYS) == set(PARAM_KEYS) - {"LaneCenteringEnabled"} and len(TUNING) == 7
+
+  def test_all_seven_are_saved_and_read_back_on_any_car(self):
+    for brand in ("rivian", "toyota", None):
+      with self.subTest(brand=brand):
+        self._defaults()
+        if brand is None:
+          self.params.remove("CarParamsPersistent")
+        else:
+          self.params.put("CarParamsPersistent", car.CarParams.new_message(brand=brand).to_bytes(), block=True)
+        version, read_back = self._version(), lane_correction.read_back_value
+        looked = []
+
+        def looking(params, key, written, wait=lane_correction.WRITER_WAIT, read_back=read_back, looked=looked):
+          looked.append((key, written))
+          return read_back(params, key, written, wait)
+
+        with mock.patch.object(lane_correction, "read_back_value", looking):
+          sunnylinkd.saveParams({key: _b64(value) for key, value in TUNING.items()})
+        assert {key: self._file(key) for key in TUNING} == {key: value.encode() for key, value in TUNING.items()}
+        assert looked == [(key, value.encode()) for key, value in TUNING.items()], "each read back as the bytes written, in the request's order"
+        assert self._version() == version + 1
+
+  def test_a_write_the_store_drops_is_not_reported_saved(self):
+    real_put = Params.put
+    for key, value in TUNING.items():
+      with self.subTest(key=key):
+        before, version = self._held(), self._version()
+
+        def put(params, name, new, block=False, dropped=key):
+          if name != dropped:
+            real_put(params, name, new, block)
+
+        with mock.patch.object(Params, "put", put), \
+             self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {key} could not be stored; saved: nothing; not saved from {key} on"):
+          sunnylinkd.saveParams({key: _b64(value)})
+        assert self._held() == before and self._version() == version
+        sunnylinkd.saveParams({key: _b64(value)})
+        assert self._file(key) == value.encode() and self._version() == version + 1, "and one that lands is saved"
+
+  def test_a_write_the_real_store_cannot_make_is_not_reported_saved(self):
+    for key, value in TUNING.items():
+      with self.subTest(key=key, way="a folder where the file goes"):
+        put_folder(self.params, key)
+        version = self._version()
+        with self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {key} could not be stored"):
+          sunnylinkd.saveParams({key: _b64(value)})
+        assert os.path.isdir(self.params.get_param_path(key)) and self._version() == version
+        put_file(self.params, key, b"0")
+    if os.geteuid() == 0:
+      return  # whoever may write anywhere cannot be kept from writing the values
+    self._defaults()
+    folder = os.path.realpath(values_folder(self.params))
+    for key, value in TUNING.items():
+      with self.subTest(key=key, way="values that may not be written"):
+        before = self._held()
+        os.chmod(folder, 0o555)
+        try:
+          with self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {key} could not be stored; saved: nothing"):
+            sunnylinkd.saveParams({key: _b64(value)})
+        finally:
+          os.chmod(folder, 0o775)
+        assert self._held() == before
+
+  def test_a_request_that_fails_part_way_says_so_and_stops_there(self):
+    real_put = Params.put
+    keys = list(TUNING)
+    first, last = keys[0], keys[-1]
+    for way in ("dropped", "raises"):
+      for failing in keys[1:-1]:
+        with self.subTest(way=way, failing=failing):
+          self._defaults()
+          before, version = self._held(), self._version()
+
+          def put(params, name, new, block=False, failing=failing, way=way):
+            if name == failing:
+              if way == "raises":
+                raise RuntimeError("the store could not write it")
+              return
+            real_put(params, name, new, block)
+
+          with mock.patch.object(Params, "put", put), \
+               self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {failing} could not be stored; saved: {first}; not saved from {failing} on"):
+            sunnylinkd.saveParams({first: _b64(TUNING[first]), failing: _b64(TUNING[failing]), last: _b64(TUNING[last])})
+          assert self._file(first) == TUNING[first].encode(), "what was saved before it stays saved"
+          assert self._held()[failing] == before[failing]
+          assert self._held()[last] == before[last], "nothing after the one that failed was written"
+          assert self._version() == version + 1, "what was saved before it is announced"
+
+  def test_a_write_that_lands_while_the_store_stays_busy_is_not_reported_either_way(self):
+    real_put = Params.put
+    keys = list(TUNING)
+    for key in keys:
+      with self.subTest(key=key):
+        self._defaults()
+        other = keys[0] if key != keys[0] else keys[1]
+        before, version = self._held(), self._version()
+        holders = []
+
+        def put(params, name, new, block=False, busy=key, holders=holders):
+          real_put(params, name, new, block)
+          if name == busy:
+            holders.append(hold_store(params, lane_correction.WRITER_WAIT + 0.75))
+
+        with mock.patch.object(Params, "put", put):
+          try:
+            sunnylinkd.saveParams({key: _b64(TUNING[key]), other: _b64(TUNING[other])})
+            refused = ""
+          except RemoteWriteRefused as e:
+            refused = str(e)
+        for holder in holders:
+          holder.join(10)
+        assert self._file(key) == TUNING[key].encode(), "it landed"
+        assert f"not confirmed: {key} was written and could not be read back, so it may or may not be saved" in refused, refused
+        assert f"saved: nothing; nothing after {key} was written" in refused, refused
+        assert "not saved" not in refused, "it is not called not saved"
+        assert self._held()[other] == before[other], "the request stopped there"
+        assert self._version() == version + 1, "the page is told to look again"
+
+  def test_a_drive_that_starts_after_the_requests_own_check_is_seen_straight_before_the_write(self):
+    # The request is checked whole, and each setting again before it is stored. A drive that starts after that
+    # is seen by the last check, which is made straight before the write and after everything else
+    real_cast = Params.python2cpp
+    for way in ("the stored parked record", "the device state"):
+      for key, value in TUNING.items():
+        with self.subTest(way=way, key=key):
+          self.params.put_bool("IsOffroad", True, block=True)
+          before, version = self._held(), self._version()
+          started = [False]
+
+          def cast(params, *args, way=way, started=started):
+            made = real_cast(params, *args)  # the last thing done before the check: the bytes to be written
+            started[0] = True
+            if way == "the stored parked record":
+              params.put_bool("IsOffroad", False, block=True)
+            return made
+
+          with mock.patch.object(sunnylinkd, "device_started", lambda started=started, way=way: started[0] and way == "the device state"), \
+               mock.patch.object(Params, "python2cpp", cast), \
+               self.assertRaisesRegex(RemoteWriteRefused, f"the drive started during the request; saved: nothing; not saved from {key} on"):
+            sunnylinkd.saveParams({key: _b64(value)})
+          assert started[0] and self._held() == before and self._version() == version
+
+  def test_refused_whole_while_driving(self):
+    self.params.put_bool("IsOffroad", False, block=True)
+    for key, value in TUNING.items():
+      before = self._held()
+      with self.assertRaisesRegex(RemoteWriteRefused, f"nothing was saved: {key} can only change while parked"):
+        sunnylinkd.saveParams({key: _b64(value)})
+      assert self._held() == before

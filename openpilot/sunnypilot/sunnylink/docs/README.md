@@ -205,6 +205,13 @@ restore:
   Rivian, and a device that has not met a car yet is not. On any other car, and for a request that names neither
   setting, the request is written as it came, in its own order. A backup restore is not judged this way: it puts
   back what the backup holds, and a backup with both on leaves both on and neither running until one is turned off.
+- Lane centering's own settings (everything it reads but `LaneCenteringEnabled`) are stored by
+  `lane_correction.store_value`, for `saveParams` and for a backup restore, on every car: the drive state is
+  checked last of all and straight before the write, and the setting is reported saved only once it has been read
+  back from the store as the bytes written. One that did not land, or whose value is not of the setting's type,
+  stops the request there with `not saved: <key> could not be stored; saved: ...; not saved from <key> on`. It is
+  not passed over with the request answered as saved. One that was written and could not be read back is reported
+  as `not confirmed`, as for the two switches, and `ParamsVersion` is bumped so the page looks again.
 - While the device is onroad, such a write is allowed only if its rules pass without `offroad_only`, evaluated
   against current params and the capabilities `getParamsMetadata` sends. Example: the torque override values may
   change while driving when live torque override is on. A rule the device cannot evaluate (`not_engaged`, an unknown
