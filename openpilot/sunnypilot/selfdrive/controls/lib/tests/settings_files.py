@@ -6,6 +6,8 @@ import fcntl
 import os
 import shutil
 import tempfile
+import threading
+import time
 
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, CENTERING_KEY, KEYS
@@ -90,3 +92,38 @@ def store_busy(params):
     yield
   finally:
     os.close(fd)
+
+
+def hold_store(params, seconds: float) -> threading.Thread:
+  """Another writer taking the store's own lock, on a thread of its own. Returns once it is held; it is given up
+  `seconds` later."""
+  taken = threading.Event()
+
+  def hold():
+    with store_busy(params):
+      taken.set()
+      time.sleep(seconds)
+
+  thread = threading.Thread(target=hold, daemon=True)
+  thread.start()
+  assert taken.wait(5)
+  return thread
+
+
+class BusyOnceWritten:
+  """A store that another writer takes the lock of, for `seconds`, the moment a write of one of the two switches
+  through it has landed: what reading that value back then meets."""
+  def __init__(self, params, seconds: float):
+    self.params, self.seconds, self.holders = params, seconds, []
+
+  def put_bool(self, key, value, block=False):
+    self.params.put_bool(key, value, block=True)
+    if key in KEYS:
+      self.holders.append(hold_store(self.params, self.seconds))
+
+  def settle(self) -> None:
+    for holder in self.holders:
+      holder.join(10)
+
+  def __getattr__(self, name):
+    return getattr(self.params, name)

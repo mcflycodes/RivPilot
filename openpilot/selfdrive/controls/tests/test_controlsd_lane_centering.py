@@ -1184,51 +1184,85 @@ class TestCommandExclusion(OpenpilotTestCase):
     assert controls.lane_centering.enabled and controls.lane_centering.active
     assert 0.0 < controls.lane_centering.correction < 0.05 * established, "read again, it builds up from nothing"
 
-  def test_the_wait_for_a_busy_store_is_counted_on_the_cycles_own_clock(self):
-    # Through Controls.update, which hands lane centering the time of each cycle. On the road that is the clock
-    # that only runs forward. In a replay it is the recorded log time of the message the loop is woken by, so the
-    # pair that stands in for a busy store ends after a recorded second however fast the replay runs
+  def test_the_settings_are_read_again_and_a_busy_store_waited_out_on_the_cycles_own_clock(self):
+    # Through whole control cycles as Controls.run makes them: update, which hands lane centering the time of the
+    # cycle, the steering, and then the settings read again when controlsd itself finds them due. Nothing here
+    # asks for a refresh. On the road that time is the clock that only runs forward. In a replay it is the
+    # recorded log time of the message the loop is woken by, for when the settings are read again as much as
+    # for how long a pair stands in for a busy store: the same recorded seconds however fast the replay runs
     controls, sm = make_controls(LaneCenteringEnabled=True, Blendful=False)
     self.offset(sm)
     run(controls)
     established = controls.lane_centering.correction
     assert established * V_EGO ** 2 > 0.3
+    reads = []
+    read = controls.lane_centering.get_params
+    controls.lane_centering.get_params = lambda: (reads.append(controls.lane_centering.cycle_time), read())[1]  # type: ignore[method-assign]
+
     with mock.patch.object(lane_correction, "REPLAY", False):
       before = time.monotonic()
       controls.update()
       assert before <= controls.lane_centering.cycle_time <= time.monotonic()
+      controls._param_update_time = 0.0
+      controls.get_params_sp(sm)
+      assert len(reads) == 1, "on the road they are read with the others, as before"
 
     def cycle(recorded_s):
-      """One control cycle woken by a message recorded at that time."""
+      """One control cycle woken by a message recorded at that time. What it steered to, and from what."""
       sm.logMonoTime['selfdriveState'] = int(recorded_s * 1e9)
       controls.update()
       self.offset(sm)
       prev = controls.desired_curvature
-      return run(controls, 1), prev
+      out = run(controls, 1)
+      controls.get_params_sp(sm)
+      return out, prev
+
+    def close(a, b):
+      return abs(a - b) < 1e-6  # a recorded nanosecond count times 1e-9 is not exactly the seconds it stands for
 
     with mock.patch.object(lane_correction, "REPLAY", True):
+      del reads[:]
       cycle(500.0)
-      assert abs(controls.lane_centering.cycle_time - 500.0) < 1e-6, "the recorded time, not this run's"
-    for gap, stands in ((1.2, False), (0.5, True)):
-      with self.subTest(gap=gap), mock.patch.object(lane_correction, "REPLAY", True):
-        cycle(500.0)
-        refresh(controls)
-        cycle(500.01)
-        assert controls.lane_centering.enabled and controls.lane_centering.correction > 0.99 * established
-        with store_busy():
-          refresh(controls)  # the store is busy just as the settings are read again
-          assert controls.lane_centering.enabled and controls.lane_centering._selection.owed == 1
-          out, prev = cycle(500.01 + gap)  # and the next cycle was recorded this much later
-          if stands:
+      assert close(controls.lane_centering.cycle_time, 500.0), "the recorded time, not this run's"
+      assert len(reads) == 1 and close(reads[0], 500.0), "the first cycle of a replay reads them"
+      # three recorded seconds of cycles, made as fast as they can be: read again once those have gone by, and not
+      # because the replay's own clock says so
+      for i in range(1, 300):
+        cycle(500.0 + i * DT_CTRL)
+      controls._param_update_time = 0.0  # the replay's own clock finds the other settings due
+      cycle(502.995)
+      assert len(reads) == 1, "not by the replay's own clock"
+      cycle(503.005)
+      assert len(reads) == 2 and close(reads[1], 503.005), "by recorded time"
+      cycle(520.0)  # a replay that skips ahead, or runs far faster than the drive
+      assert len(reads) == 3
+      cycle(510.0)  # recorded time that goes back
+      assert len(reads) == 4
+      assert controls.lane_centering.enabled and controls.lane_centering.correction > 0.99 * established
+
+      for start, gap, stands in ((600.0, 1.2, False), (700.0, 0.5, True)):
+        with self.subTest(gap=gap):
+          del reads[:]
+          cycle(start)
+          assert len(reads) == 1 and controls.lane_centering._selection.owed == 0
+          cycle(start + 2.99)
+          assert len(reads) == 1 and controls.lane_centering.correction > 0.99 * established
+          with store_busy():
+            cycle(start + 3.01)  # due, and the store is busy just then
+            assert len(reads) == 2 and controls.lane_centering._selection.owed == 1
             assert controls.lane_centering.enabled and controls.lane_centering.correction > 0.99 * established
-          else:
-            assert out == stock(sm, 1, prev), "nothing added, inside the limits"
-            assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.enabled
-        cycle(502.0)
-        assert controls.lane_centering.enabled and controls.lane_centering._selection.owed == 0
-        for i in range(SETTLE):
-          cycle(502.0 + (i + 1) * DT_CTRL)
-        assert controls.lane_centering.correction > 0.99 * established
+            out, prev = cycle(start + 3.01 + gap)  # the next cycle was recorded this much later
+            if stands:
+              assert controls.lane_centering.enabled and controls.lane_centering.correction > 0.99 * established
+            else:
+              assert out == stock(sm, 1, prev), "nothing added, inside the limits"
+              assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.enabled
+            assert len(reads) == 2, "asked again on each frame without another refresh"
+          cycle(start + 3.02 + gap)
+          assert controls.lane_centering.enabled and controls.lane_centering._selection.owed == 0
+          for i in range(SETTLE):
+            cycle(start + 3.02 + gap + (i + 1) * DT_CTRL)
+          assert controls.lane_centering.correction > 0.99 * established
 
   def test_four_writes_inside_one_read_add_nothing_to_the_steering_request(self):
     # Both off, and controlsd reads its settings. Blendful is read as off. Both are turned on. Lane centering is read

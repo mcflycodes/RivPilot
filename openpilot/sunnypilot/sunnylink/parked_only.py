@@ -26,8 +26,8 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.car.helpers import is_car_recognized
 from openpilot.selfdrive.controls.lib.rivian_gap import FOLLOW, SPEED, STOP
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEYS as LANE_CENTERING_KEYS
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, KEYS as LANE_CORRECTION_KEYS, WRITER_WAIT, other, \
-                                                                         read_switches, turn_off, turn_on
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, CONFIRMED, KEYS as LANE_CORRECTION_KEYS, UNCONFIRMED, \
+                                                                         WRITER_WAIT, other, read_switches, turn_off, turn_on
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import DEFINITION_PATH
 
@@ -266,6 +266,16 @@ def _is_rivian(inputs: RuleInputs) -> bool:
     return True
 
 
+def _not_confirmed(source: str, key: str, saved: str, unconfirmed: list[str] | None) -> None:
+  """A write that was handed to the store and could not be read back. It may have landed, so it is reported as
+  neither saved nor not saved, and the request stops there."""
+  if unconfirmed is not None:
+    unconfirmed.append(key)
+  cloudlog.error(f"{source}.parked_only: {key} was written and could not be read back, stopped after it")
+  raise RemoteWriteRefused(f"not confirmed: {key} was written and could not be read back, so it may or may not be saved; " +
+                           f"saved: {saved}; nothing after {key} was written")
+
+
 def _stored_off(params, key: str) -> bool:
   """Known to be stored off: read from its own file, and a value that cannot be read or is not a plain on or off is
   not off."""
@@ -282,7 +292,8 @@ def both_lane_corrections(items: dict[str, Any], params, inputs: RuleInputs) -> 
 
 
 def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, source: str, written: list[str],
-                  started: Callable[[], bool | None] = _no_started, one_lane_correction: bool = False) -> None:
+                  started: Callable[[], bool | None] = _no_started, one_lane_correction: bool = False,
+                  unconfirmed: list[str] | None = None) -> None:
   """Write already decoded values. Check the whole request first, then for each key check the drive state and write
   straight after, so nothing but that check sits between it and its write: a drive can start between two blocking
   writes. Keys written are appended to `written`. A drive that starts mid-request stops it there.
@@ -291,9 +302,13 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
   whole, and the one being turned off is written before the one being turned on. The one being turned on is stored
   by lane_correction.turn_on, which reads the other setting and stores this one under the lock a settings screen
   takes for the same thing, so the two cannot each find the other off and both store theirs. Turning either off is
-  an ordinary write and is never refused for the other's sake: that is how both on is cleared. Neither is counted
-  as saved until it has been read back from the store: a write that did not land stops the request there, with
-  what was saved before it reported, so the one to be turned on is never stored beside one whose off did not land.
+  an ordinary write and is never refused for the other's sake: that is how both on is cleared. For both, whatever
+  has to be waited for comes first, and the drive state is checked last of all, straight before the write, by a
+  check that waits for nothing. Neither is counted as saved until it has been read back from the
+  store as the byte written: a write that did not land stops the request there, with what was saved before it
+  reported, so the one to be turned on is never stored beside one whose off did not land. One that was handed to
+  the store and could not be read back is neither saved nor not saved. It stops the request too, is appended to
+  `unconfirmed` and reported as such, so the caller can tell the page to look again.
   On any other car the request is written as it came, in its own order. A settings write asks for this. A backup
   restore does not: it puts back what the backup holds, and both on then runs neither."""
   check_remote_write(items, params, rules, source, started)
@@ -319,11 +334,15 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
       if value is not True:  # neither on nor off: not something to store in a switch
         cloudlog.error(f"{source}.exception {key}: not a boolean")
         continue
-      # the drive state and the other setting are read again under the lock, and this one stored before it is given up
-      if turn_on(params, key, parked):
+      # under the lock: the other setting read as off, which may wait, the drive state checked after it and last
+      # of all, and this one stored before the lock is given up
+      outcome = turn_on(params, key, parked)
+      if outcome == CONFIRMED:
         written.append(key)
         continue
       saved = ", ".join(written) or "nothing"
+      if outcome == UNCONFIRMED:
+        _not_confirmed(source, key, saved, unconfirmed)
       if not parked():
         cloudlog.warning(f"{source}.parked_only: drive started mid-request, stopped before {key}")
         raise RemoteWriteRefused(f"refused while driving: the drive started during the request; saved: {saved}; not saved from {key} on")
@@ -333,10 +352,13 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
     if rivian and key in LANE_CORRECTION_KEYS:
       # turning one off: an ordinary write, never refused for the other's sake, and counted as saved only once it is
       # read back off. The store does not say when a write failed
-      if turn_off(params, key, parked):
+      outcome = turn_off(params, key, parked)
+      if outcome == CONFIRMED:
         written.append(key)
         continue
       saved = ", ".join(written) or "nothing"
+      if outcome == UNCONFIRMED:
+        _not_confirmed(source, key, saved, unconfirmed)
       if not parked():
         cloudlog.warning(f"{source}.parked_only: drive started mid-request, stopped before {key}")
         raise RemoteWriteRefused(f"refused while driving: the drive started during the request; saved: {saved}; not saved from {key} on")

@@ -21,14 +21,14 @@ from openpilot.cereal import custom, log
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import (BLENDFUL, BLENDFUL_KEY, CENTERING, CENTERING_KEY, NONE,
-                                                                          CommandHistory, CommandProofs, LaneCorrection,
-                                                                          blendful_selected, centering_selected, in_conflict,
-                                                                          may_turn_on, publish_command, read_switches, selected,
-                                                                          selection, selection_lock, stamp_command, stored, turn_off,
-                                                                          turn_on)
-from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import SwitchFiles, put_file, put_folder, put_link, store_busy, \
-                                                                             values_folder
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import (BLENDFUL, BLENDFUL_KEY, CENTERING, CENTERING_KEY, CONFIRMED, NONE,
+                                                                          REJECTED, UNCONFIRMED, CommandHistory, CommandProofs,
+                                                                          LaneCorrection, blendful_selected, centering_selected,
+                                                                          in_conflict, may_turn_on, publish_command, read_back,
+                                                                          read_switches, selected, selection, selection_lock,
+                                                                          stamp_command, stored, turn_off, turn_on)
+from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import BusyOnceWritten, SwitchFiles, put_file, put_folder, put_link, \
+                                                                             store_busy, values_folder
 
 
 class FakeParams(SwitchFiles):
@@ -335,7 +335,7 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
     assert lane_correction.BlendfulSwitch(params, "rivian", 20, 0.0).frame(0.0) is False
     assert not may_turn_on(params, lane_correction.other(key)), "not known is not off"
     assert not turn_on(params, lane_correction.other(key))
-    assert not lane_correction.confirmed(params, key, True) and not lane_correction.confirmed(params, key, False)
+    assert not read_back(params, key, True) and not read_back(params, key, False)
 
   def test_a_switch_that_cannot_be_read_is_not_its_default_and_not_off(self):
     # Through the store, a value that cannot be read is given as if it had never been stored: lane centering's as
@@ -852,7 +852,7 @@ class HeldBeforeWrite:
 
 def _turn_on_in_this_process(key, barrier, results):
   store = HeldBeforeWrite(barrier)
-  results.put((key, turn_on(store, key), store.together))
+  results.put((key, bool(turn_on(store, key)), store.together))
 
 
 class TestTurningOneOn(OpenpilotTestCase):
@@ -877,7 +877,7 @@ class TestTurningOneOn(OpenpilotTestCase):
       # the other never stored: read as its declared default
       self.store(False, False)
       self.params.remove(other)
-      assert turn_on(self.params, key) == (other == BLENDFUL_KEY)
+      assert bool(turn_on(self.params, key)) == (other == BLENDFUL_KEY)
       assert self.params.get(other) is None
 
   def test_the_callers_own_check_is_made_under_the_lock(self):
@@ -1019,7 +1019,7 @@ class TestTurningOneOn(OpenpilotTestCase):
           self.store(False, False)
           put_file(self.params, other, contents)
           allowed = contents is None and other == BLENDFUL_KEY  # never stored: its default, and Blendful's is off
-          assert may_turn_on(self.params, key) == allowed and turn_on(self.params, key) == allowed
+          assert may_turn_on(self.params, key) == allowed and bool(turn_on(self.params, key)) == allowed
           assert (self.params.get(key) is True) == allowed
       self.store(False, False)
       with store_busy(self.params), mock.patch.object(lane_correction, "WRITER_WAIT", 0.05):
@@ -1034,7 +1034,157 @@ class TestTurningOneOn(OpenpilotTestCase):
       start = time.monotonic()
       writer.start()
       writer.join(10)
-      assert done == [True] and time.monotonic() - start < 5.0
+      assert done == [CONFIRMED] and time.monotonic() - start < 5.0
+
+  # --- review follow-up: the caller's check comes last of all, after everything a write waits for, and what became
+  # --- of a write is told by the byte the store holds: confirmed, rejected, or not confirmed
+
+  def test_only_a_confirmed_write_is_true(self):
+    assert CONFIRMED and not REJECTED and not UNCONFIRMED
+    assert (CONFIRMED, REJECTED, UNCONFIRMED) == ("confirmed", "rejected", "unconfirmed")
+    assert len({CONFIRMED, REJECTED, UNCONFIRMED}) == 3
+
+  def test_the_callers_check_comes_after_everything_the_write_waits_for(self):
+    # A drive that starts while the other switch is being read, which can wait for a write in progress. The caller's
+    # check is the only thing that can see it, so it is asked after that read and straight before the write
+    for key in (BLENDFUL_KEY, CENTERING_KEY):
+      with self.subTest(key=key):
+        self.store(False, False)
+        order: list[tuple] = []
+        parked = [True]
+        read, put_bool = lane_correction.read_switches, Params.put_bool
+
+        def reading(params, keys, wait=0.0, read=read, order=order, parked=parked):
+          held = read(params, keys, wait)
+          order.append(("read", keys, wait))
+          parked[0] = False  # the drive starts during the wait: after what was read, before the write
+          return held
+
+        def still_parked(order=order, parked=parked):
+          order.append(("asked", parked[0]))
+          return parked[0]
+
+        def writing(params, name, value, block=False, put_bool=put_bool, order=order):
+          order.append(("write", name, value))
+          put_bool(params, name, value, block)
+
+        with mock.patch.object(lane_correction, "read_switches", reading), mock.patch.object(Params, "put_bool", writing):
+          assert turn_on(self.params, key, still_parked) == REJECTED
+          # one reading, of the other switch, and then the caller's check: last, and no write after it
+          assert order == [("read", (lane_correction.other(key),), lane_correction.WRITER_WAIT), ("asked", False)]
+          assert (self.params.get(BLENDFUL_KEY), self.params.get(CENTERING_KEY)) == (False, False), "nothing was stored"
+          # turning one off waits for nothing before the check, and the write comes straight after it
+          del order[:]
+          parked[0] = True
+          self.store(True, True)
+          del order[:]
+          assert turn_off(self.params, key, still_parked) == CONFIRMED and order == [("asked", True), ("write", key, False)]
+          parked[0] = False
+          assert turn_off(self.params, lane_correction.other(key), still_parked) == REJECTED and order[2:] == [("asked", False)]
+        # with no drive starting: read, asked, written, in that order
+        self.store(False, False)
+        del order[:]
+        parked[0] = True
+        with mock.patch.object(Params, "put_bool", writing):
+          assert turn_on(self.params, key, still_parked) == CONFIRMED and order == [("asked", True), ("write", key, True)]
+
+  def test_a_value_read_this_instant_waits_for_nothing_and_is_never_a_default(self):
+    # what a caller's last check reads the store's own parked record with
+    stored_now = lane_correction.stored_now
+    for contents, held in ((b"1", True), (b"0", False), (b"", None), (b"1\n", None), (b"2", None), (None, None)):
+      with self.subTest(contents=contents):
+        put_file(self.params, "IsOffroad", contents)
+        assert stored_now(self.params, "IsOffroad") is held
+    put_folder(self.params, "IsOffroad")
+    assert stored_now(self.params, "IsOffroad") is None
+    put_file(self.params, "IsOffroad", b"1")
+    with store_busy(self.params):  # a write in progress: not waited for, and the value read as it is
+      start = time.monotonic()
+      assert stored_now(self.params, "IsOffroad") is True and time.monotonic() - start < 0.2
+    for key, default in ((BLENDFUL_KEY, False), (CENTERING_KEY, True)):
+      put_file(self.params, key, None)
+      assert read_switches(self.params, (key,)) == (default,) and stored_now(self.params, key) is None
+      put_file(self.params, key, b"0")
+
+    class Nowhere:
+      def get_param_path(self, key=""):
+        return os.path.join("/no/such/folder/d", key)
+
+    assert stored_now(Nowhere(), "IsOffroad") is None
+
+  def test_a_write_is_confirmed_only_by_the_byte_the_store_holds(self):
+    # A switch that was never stored reads as its declared default wherever the pair is read. Not here: a write that
+    # never landed would be confirmed by a default that happens to match it
+    for key, default in ((BLENDFUL_KEY, False), (CENTERING_KEY, True)):
+      with self.subTest(key=key):
+        self.store(False, False)
+        put_file(self.params, key, None)
+        assert read_switches(self.params, (key,)) == (default,), "its default, to anything that reads the pair"
+        assert read_back(self.params, key, default) == REJECTED and read_back(self.params, key, not default) == REJECTED
+        store = self.Dropped(self.params)
+        change = turn_on if default else turn_off
+        assert change(store, key) == REJECTED and store.asked == [(key, default)], "written, dropped, and not confirmed by the default"
+        assert not os.path.lexists(self.params.get_param_path(key))
+        assert change(self.params, key) == CONFIRMED and read_back(self.params, key, default) == CONFIRMED
+    # everything else a switch's file can be
+    key = BLENDFUL_KEY
+    for contents, on, off in ((b"1", CONFIRMED, REJECTED), (b"0", REJECTED, CONFIRMED), (b"", REJECTED, REJECTED), (b"1\n", REJECTED, REJECTED),
+                              (b"11", REJECTED, REJECTED), (b"true", REJECTED, REJECTED)):
+      with self.subTest(contents=contents):
+        put_file(self.params, key, contents)
+        assert (read_back(self.params, key, True), read_back(self.params, key, False)) == (on, off)
+    put_folder(self.params, key)
+    assert read_back(self.params, key, True) == REJECTED == read_back(self.params, key, False), "there, and no value"
+    put_link(self.params, key, "IsOffroad")
+    self.params.put_bool("IsOffroad", True, block=True)
+    assert read_back(self.params, key, True) != CONFIRMED, "a link to a file that holds it is not the switch holding it"
+    put_file(self.params, key, b"1")
+
+  def test_a_write_that_cannot_be_read_back_is_neither_saved_nor_not_saved(self):
+    # The store could not be read at all: its lock busy for as long as a writer waits, or nothing to open
+    put_file(self.params, BLENDFUL_KEY, b"1")
+    with store_busy(self.params):
+      assert read_back(self.params, BLENDFUL_KEY, True, 0.05) == UNCONFIRMED == read_back(self.params, BLENDFUL_KEY, False, 0.05)
+    assert read_back(self.params, BLENDFUL_KEY, True) == CONFIRMED
+
+    class Nowhere:
+      def __init__(self, params):
+        self.params = params
+
+      def get_param_path(self, key=""):
+        return os.path.join("/no/such/folder/d", key)
+
+      def __getattr__(self, name):
+        return getattr(self.params, name)
+
+    assert read_back(Nowhere(self.params), BLENDFUL_KEY, True) == UNCONFIRMED
+    if os.geteuid() != 0:
+      path = self.params.get_param_path(BLENDFUL_KEY)
+      os.chmod(path, 0)
+      try:
+        assert read_back(self.params, BLENDFUL_KEY, True) == UNCONFIRMED, "it may hold it: it cannot be opened"
+      finally:
+        os.chmod(path, 0o600)
+
+  def test_a_write_that_lands_while_the_store_stays_busy_is_not_called_unsaved(self):
+    # The write lands, and then other writers have the store's lock for longer than this one waits to read its
+    # value back. It is stored. Calling it not saved would be as wrong as calling it saved without looking
+    assert lane_correction.WRITER_WAIT == 0.25
+    for change, value in ((turn_on, True), (turn_off, False)):
+      for key in (BLENDFUL_KEY, CENTERING_KEY):
+        with self.subTest(change=change.__name__, key=key):
+          self.store(*((False, False) if value else (True, True)))
+          store = BusyOnceWritten(self.params, lane_correction.WRITER_WAIT + 0.75)
+          outcome = change(store, key)
+          assert self.params.get(key) is value, "it landed"
+          assert outcome == UNCONFIRMED and not outcome, "and is called neither saved nor not saved"
+          store.settle()
+          assert read_back(self.params, key, value) == CONFIRMED
+          # another writer that is done in less than a writer waits is waited out
+          self.store(*((False, False) if value else (True, True)))
+          store = BusyOnceWritten(self.params, 0.05)
+          assert change(store, key) == CONFIRMED
+          store.settle()
 
   def test_the_lock_file_is_not_one_of_the_stored_values(self):
     with selection_lock(self.params):
@@ -1056,7 +1206,7 @@ class TestTurningOneOn(OpenpilotTestCase):
       results: dict[str, bool] = {}
 
       def writer(key, stores=stores, results=results):
-        results[key] = turn_on(stores[key], key)
+        results[key] = bool(turn_on(stores[key], key))
 
       threads = [threading.Thread(target=writer, args=(key,)) for key in stores]
       for thread in threads:

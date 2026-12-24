@@ -25,8 +25,10 @@ The two steering processes never wait for that lock. While a write is in progres
 for a second at most on the clock of the process's own cycle, or the same in frames if that comes first
 (Selection). A read that fails for any other reason is not waited out: nothing is selected from that frame on.
 
-A screen or a remote write stores nothing it has not read back (turn_on(), turn_off()): the store does not tell
-its caller that a write failed.
+A screen or a remote write checks that the car is parked last of all, after everything it had to wait for, and
+takes nothing as stored that it has not read back as the byte it wrote (turn_on(), turn_off(), read_back()): the
+store does not tell its caller that a write failed. A write that could not be read back is neither: it is
+reported as not confirmed, never as saved and never as not saved.
 
 Whether a write can land during a read at all. The pair is read for steering only by controlsd and the model
 process, which run only during a drive. Every writer this tree has checks that the car is parked right before
@@ -69,6 +71,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from typing import Any
 
 from openpilot.cereal import custom
 
@@ -89,6 +92,24 @@ SNAPSHOT_WAIT = 0.05  # s, the longest a reader that may wait does so for a writ
 WRITER_WAIT = 0.25  # s, the same for a writer, which reads right before and right after its own write
 SELECTION_PATIENCE = 1.0  # s, how long the pair last read stands in for a newer one while the store is busy
 REPLAY = "REPLAY" in os.environ  # set by the replay harness for the processes it runs
+
+class Outcome(str):
+  """What became of a write of one of the two switches (turn_on, turn_off). As a truth value it is true only for
+  a write that was confirmed, so nothing that merely tests it can take another outcome for stored."""
+  __slots__ = ()
+
+  def __bool__(self) -> bool:
+    return str(self) == "confirmed"
+
+
+CONFIRMED = Outcome("confirmed")      # read back from the store as the byte that was written
+REJECTED = Outcome("rejected")        # the store does not hold it: nothing was written, or what was read back is not it
+UNCONFIRMED = Outcome("unconfirmed")  # handed to the store, and what the store holds could not be read: it may hold it
+
+_ABSENT = "absent"        # of one switch's file: not there, in a folder that was opened
+_NOT_PLAIN = "not plain"  # there, and not a regular file holding exactly 1 or 0
+_UNREAD = "unread"        # could not be opened or read
+_FAILED = "failed"        # of a whole reading: the lock file or the folder of values could not be opened
 
 
 # ***** the settings *****
@@ -120,26 +141,65 @@ def _declared(params, key: str) -> bool | None:
   return value if isinstance(value, bool) else None
 
 
+def _file(values: int, key: str) -> bool | str:
+  """What one switch's own file holds, in the opened folder of values: True for a regular file that holds exactly
+  1, False for one that holds exactly 0, and otherwise which of the other things it is."""
+  try:
+    fd = os.open(key, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=values)
+  except FileNotFoundError:
+    return _ABSENT
+  except OSError:
+    return _UNREAD
+  try:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+      return _NOT_PLAIN
+    held = os.read(fd, 2)
+  except OSError:
+    return _UNREAD
+  finally:
+    os.close(fd)
+  return True if held == b"1" else False if held == b"0" else _NOT_PLAIN
+
+
 def _switch(params, values: int, key: str) -> bool | None:
   """One switch, from its own file in the opened folder of values. On is a regular file that holds exactly 1,
   off one that holds exactly 0. A file that is not there, in a folder that was opened, is a switch never stored:
   its declared default. Anything else is not known, and never taken for a default: a file that cannot be opened
   or read, a link, a folder, an empty file, any other contents."""
-  try:
-    fd = os.open(key, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=values)
-  except FileNotFoundError:
+  held = _file(values, key)
+  if held is _ABSENT:
     return _declared(params, key)
-  except OSError:
-    return None
+  return held if isinstance(held, bool) else None
+
+
+def _read(params, keys: tuple[str, ...], wait: float, one: Callable[[int, str], Any]) -> tuple | str | None:
+  """`one` of each key's file, all at one moment: while holding, shared, the lock the store takes for itself
+  whenever it changes a value. None when that lock was busy for all of `wait`, _FAILED when the lock file or the
+  folder of values could not be opened."""
   try:
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-      return None
-    held = os.read(fd, 2)
-  except OSError:
-    return None
+    values_path = os.path.normpath(params.get_param_path())
+    lock = os.open(os.path.join(_store_root(params), STORE_LOCK_NAME), os.O_RDONLY | os.O_CREAT | os.O_CLOEXEC, 0o775)
+  except Exception:
+    return _FAILED
+  try:
+    deadline = time.monotonic() + wait
+    while True:
+      try:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        break
+      except BlockingIOError:
+        if time.monotonic() >= deadline:
+          return None
+        time.sleep(0.0005)
+    values = os.open(values_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+      return tuple(one(values, key) for key in keys)
+    finally:
+      os.close(values)
+  except Exception:
+    return _FAILED
   finally:
-    os.close(fd)
-  return True if held == b"1" else False if held == b"0" else None
+    os.close(lock)  # gives the lock up
 
 
 def read_switches(params, keys: tuple[str, ...], wait: float = 0.0) -> tuple[bool | None, ...] | None:
@@ -156,31 +216,23 @@ def read_switches(params, keys: tuple[str, ...], wait: float = 0.0) -> tuple[boo
   None, and only then, when a write was in progress: the lock was busy for all of `wait`, and with no `wait` it
   is not waited for at all. The caller may ask again. Anything else that goes wrong is no such thing and is
   answered at once: a lock file or a folder of values that cannot be opened gives every switch as not known."""
-  unknown = (None,) * len(keys)
-  try:
-    values_path = os.path.normpath(params.get_param_path())
-    lock = os.open(os.path.join(_store_root(params), STORE_LOCK_NAME), os.O_RDONLY | os.O_CREAT | os.O_CLOEXEC, 0o775)
-  except Exception:
-    return unknown
-  try:
-    deadline = time.monotonic() + wait
-    while True:
-      try:
-        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        break
-      except BlockingIOError:
-        if time.monotonic() >= deadline:
-          return None
-        time.sleep(0.0005)
-    values = os.open(values_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    try:
-      return tuple(_switch(params, values, key) for key in keys)
-    finally:
-      os.close(values)
-  except Exception:
-    return unknown
-  finally:
-    os.close(lock)  # gives the lock up
+  held = _read(params, keys, wait, lambda values, key: _switch(params, values, key))
+  return (None,) * len(keys) if isinstance(held, str) else held
+
+
+def read_back(params, key: str, value: bool, wait: float = WRITER_WAIT) -> Outcome:
+  """What became of a write of `value` to one switch, by what the store holds for it now. The store reports
+  nothing to its caller, so a write that failed does not say so, and neither does one that landed.
+
+  CONFIRMED only for the byte itself, read from the switch's own file: a switch that is not there is not its
+  declared default here, since a write that never landed would then read as a default that happens to match.
+  REJECTED when the store was read and does not hold it: another value, no file, something that is no value.
+  UNCONFIRMED when the store could not be read: its lock was busy for all of `wait`, or a file or folder could
+  not be opened. The write may have landed, and the caller must not say that it did or that it did not."""
+  held = _read(params, (key,), wait, _file)
+  if held is None or isinstance(held, str) or held[0] is _UNREAD:
+    return UNCONFIRMED
+  return CONFIRMED if held[0] is value else REJECTED
 
 
 def snapshot(params, wait: float = 0.0) -> tuple[bool | None, bool | None] | None:
@@ -235,6 +287,13 @@ def cycle_time(recorded: int) -> float:
   there: for controlsd the message its loop waits on, for the model process the end of the camera frame. A replay
   runs as fast or as slow as it can, so its own clock says nothing of how much of the drive has gone by."""
   return recorded * 1e-9 if REPLAY else time.monotonic()
+
+
+def on_recorded_time() -> bool:
+  """Whether cycle_time() is recorded time, as in a replay. What is counted on it then is when the settings are
+  read again as well as how long a pair stands in: read again by the replay's own clock, a replay run faster
+  than the drive would go many recorded seconds without a refresh, and one run slower would refresh early."""
+  return REPLAY
 
 
 class Selection:
@@ -315,12 +374,6 @@ def may_turn_on(params, key: str, wait: float = WRITER_WAIT) -> bool:
   return held is not None and held[0] is False
 
 
-def confirmed(params, key: str, value: bool, wait: float = WRITER_WAIT) -> bool:
-  """Whether the store now holds that value for that switch, read back from it. A write that failed does not
-  say so: the store reports nothing to its caller. So nothing is taken as stored until it is read back."""
-  return read_switches(params, (key,), wait) == (value,)
-
-
 def _lock_path(params) -> str:
   """Beside the store's own lock file, not among the values: one file for each store, whichever process asks."""
   return os.path.join(_store_root(params), LOCK_NAME)
@@ -347,34 +400,69 @@ def selection_lock(params, timeout: float | None = None) -> Generator[None]:
     os.close(fd)  # gives the lock up
 
 
-def turn_on(params, key: str, still_allowed: Callable[[], bool] | None = None) -> bool:
+def stored_now(params, key: str) -> bool | None:
+  """What one value's own file holds this instant, waiting for nothing: True for exactly 1, False for exactly 0,
+  None for anything else, a file that is not there included. For a check made straight before a write, of a
+  value that stands alone (IsOffroad, the store's own record that no drive has started): one file is replaced in
+  one step, so it needs no lock to be read whole, and a lock would be one more thing to wait for."""
+  try:
+    values = os.open(os.path.normpath(params.get_param_path()), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+  except Exception:
+    return None
+  try:
+    held = _file(values, key)
+  except Exception:
+    return None
+  finally:
+    os.close(values)
+  return held if isinstance(held, bool) else None
+
+
+def _write(params, key: str, value: bool, needed: dict[str, bool], still_allowed: Callable[[], bool] | None) -> Outcome:
+  """One write of one switch, and what became of it. In this order, each step only after the one before:
+
+  - `needed`, switches that must be stored as exactly those values, all read at one moment. This is the only
+    step before the write that can wait: for a write in progress, and no longer than WRITER_WAIT;
+  - `still_allowed`, the caller's own check, which must wait for nothing (that no drive has started, say). It
+    comes last of all, so that nothing the write was waiting for can have gone by since the caller looked;
+  - the write, and the value read back (read_back)."""
+  attempted = False
+  try:
+    if needed and read_switches(params, tuple(needed), WRITER_WAIT) != tuple(needed.values()):
+      return REJECTED
+    if still_allowed is not None and not still_allowed():
+      return REJECTED
+    attempted = True
+    params.put_bool(key, value, block=True)
+  except Exception:
+    if not attempted:
+      return REJECTED
+  try:
+    return read_back(params, key, value)
+  except Exception:
+    return UNCONFIRMED
+
+
+def turn_on(params, key: str, still_allowed: Callable[[], bool] | None = None) -> Outcome:
   """The one way a settings screen or a remote write turns Blendful or lane centering on, on a Rivian. Under
-  the lock, and with nothing else in between: the caller's own last check (parked, say), the other setting read
-  as stored off, this one stored on, and read back. True when it was read back on. False when it was not: the
-  other is on or not known, the caller's check failed, the lock could not be had, or the write did not land."""
+  the lock, and with nothing else in between: the other setting read as stored off, the caller's own check
+  (parked, say) after that and last of all, this one stored on, and read back (_write). CONFIRMED when it was
+  read back on. REJECTED when the store does not hold it: the other is on or not known, the caller's check
+  failed, the lock could not be had, or the write did not land. UNCONFIRMED when it was written and could not be
+  read back."""
   try:
     with selection_lock(params):
-      if still_allowed is not None and not still_allowed():
-        return False
-      if not may_turn_on(params, key):
-        return False
-      params.put_bool(key, True, block=True)
-      return confirmed(params, key, True)
+      return _write(params, key, True, {other(key): False}, still_allowed)
   except Exception:
-    return False
+    return REJECTED
 
 
-def turn_off(params, key: str, still_allowed: Callable[[], bool] | None = None) -> bool:
-  """A settings screen or a remote write turning one of the two off, on a Rivian: the caller's own last check,
-  the write, and the value read back. It waits for no other writer and is never refused for the other
-  setting's sake: that is how both on is cleared. True when it was read back off."""
-  try:
-    if still_allowed is not None and not still_allowed():
-      return False
-    params.put_bool(key, False, block=True)
-    return confirmed(params, key, False)
-  except Exception:
-    return False
+def turn_off(params, key: str, still_allowed: Callable[[], bool] | None = None) -> Outcome:
+  """A settings screen or a remote write turning one of the two off, on a Rivian: the caller's own check, the
+  write straight after it, and the value read back (_write). It waits for no other writer and is never refused
+  for the other setting's sake: that is how both on is cleared. CONFIRMED, REJECTED or UNCONFIRMED as for
+  turn_on."""
+  return _write(params, key, False, {}, still_allowed)
 
 
 # ***** the model process *****

@@ -288,11 +288,14 @@ def saveParams(params_to_update: dict[str, str], compression: bool = False) -> N
   # The page grays parked-only settings out while driving, but a stale page or a crafted request can still send
   # them: the device refuses the request itself, before anything is written, and re-checks before each write.
   written: list[str] = []
+  unconfirmed: list[str] = []  # written, and what the store holds could not be read back: it may have changed
   try:
-    write_guarded(decoded, params, schema_rules(), "sunnylinkd.saveParams", written, device_started, one_lane_correction=True)
+    write_guarded(decoded, params, schema_rules(), "sunnylinkd.saveParams", written, device_started, one_lane_correction=True,
+                  unconfirmed=unconfirmed)
   finally:
-    # Increment version counter for frontend change detection, also after a request stopped part way
-    if written:
+    # Increment version counter for frontend change detection, also after a request stopped part way, and after a
+    # write that may have landed without being read back: the page then reads what the store really holds
+    if written or unconfirmed:
       try:
         with _params_version_lock:
           params.put("ParamsVersion", (params.get("ParamsVersion") or 0) + 1, block=True)

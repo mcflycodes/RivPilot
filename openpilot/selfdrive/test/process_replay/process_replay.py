@@ -171,7 +171,15 @@ class StepTimes:
   later step about a command still named is kept about that command: it is then logged after it, so controlsd
   reads it as it reads a late one, and the command is unknown from there on. Where the one log time would make
   a statement cover a message it was not made about, and nothing short of changing what a message says would
-  prevent it, the replay stops."""
+  prevent it, the replay stops.
+
+  It stops, too, where a step given its command's own log time holds a statement about that command after a
+  statement that named that command's message or a later one has lost its name here. As published, a statement
+  that names a message leaves its mark in controlsd once it is dropped, and one about that message or an older
+  one that arrives after that counts as nothing said. Having lost its name it leaves no mark, and at the
+  command's own log time the later statement is not late: left naming the command, it could let through what
+  was unknown as published. With its own name taken away it could not contradict a statement controlsd still
+  keeps about the command, which it did as published. Neither is right, so there is nothing to carry over."""
   KEPT = 4  # commands whose statements are still followed: controlsd keeps fewer
 
   def __init__(self):
@@ -229,6 +237,10 @@ class StepTimes:
             f"a statement logged after the modelV2 it names, published at {named}, would get that message's log time"
           assert renamed < log_mono_time or self._contents(m) == contents, \
             f"a statement that names the modelV2 published at {named} and describes other contents would get that message's log time"
+          # And only while every statement about that message or a later one still names what it named: one that
+          # lost its name left no mark in controlsd, and this one can then neither keep its name nor lose it
+          assert renamed < log_mono_time or named > self._dropped, \
+            f"a statement about the modelV2 published at {named} would get that message's log time after one about it or a later message lost its name"
         else:
           renamed = 0
           self._dropped = max(self._dropped, named)

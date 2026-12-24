@@ -17,7 +17,7 @@ from openpilot.cereal import custom
 from openpilot.common.params import Params
 from openpilot.sunnypilot.sunnylink.athena import sunnylinkd
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
-from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import put_file, put_folder, store_busy, values_folder
+from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import hold_store, put_file, put_folder, store_busy, values_folder
 from openpilot.sunnypilot.sunnylink.parked_only import DeviceRuleInputs, RemoteWriteRefused
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.system.athena import rpc
@@ -606,6 +606,109 @@ class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
         self._save(**{key: True})
         assert self.params.get(key) is True, "and one that lands is saved"
 
+  # --- review follow-up: the drive state is checked after everything a write waits for, and a write that could not
+  # --- be read back is reported as neither saved nor not saved
+
+  def test_a_drive_that_starts_while_the_other_switch_is_read_is_seen_before_the_write(self):
+    # Turning one on reads the other as off first, under the lock, and that read may wait for a write in progress.
+    # The drive starts during it: the device says so, or the manager has stored it
+    self._car("rivian", this_drive=True)
+    read, write = lane_correction.read_switches, lane_correction._write
+    for key in lane_correction.KEYS:
+      for how in ("the device says so", "the manager stored it", "it does not start"):
+        with self.subTest(key=key, how=how):
+          self.params.put_bool("IsOffroad", True, block=True)
+          self._store(False, False)
+          version = self._version()
+          started, writing, during = [None], [False], []
+
+          def one_write(*args, write=write, writing=writing, **kwargs):
+            writing[0] = True
+            try:
+              return write(*args, **kwargs)
+            finally:
+              writing[0] = False
+
+          def reading(params, keys, wait=0.0, read=read, writing=writing, during=during, started=started, how=how):
+            held = read(params, keys, wait)
+            if writing[0]:  # the read turn_on makes of the other switch, not the look at the whole request before it
+              during.append((keys, wait))
+              if how == "the device says so":
+                started[0] = True
+              elif how == "the manager stored it":
+                params.put_bool("IsOffroad", False, block=True)
+            return held
+
+          with mock.patch.object(lane_correction, "read_switches", reading), mock.patch.object(lane_correction, "_write", one_write), \
+               mock.patch.object(sunnylinkd, "device_started", lambda started=started: started[0]):
+            if how == "it does not start":
+              self._save(**{key: True})
+            else:
+              with self.assertRaisesRegex(RemoteWriteRefused, f"drive started during the request; saved: nothing; not saved from {key} on"):
+                self._save(**{key: True})
+          assert during == [((lane_correction.other(key),), lane_correction.WRITER_WAIT)]
+          stored_it = how == "it does not start"
+          assert self.params.get(key) is stored_it and self._version() == version + stored_it
+
+  def test_a_write_that_lands_while_the_store_stays_busy_is_not_reported_unsaved(self):
+    # The write lands, and other writers keep the store's lock for longer than the request waits to read its value
+    # back. Saying it was not saved would be false, and the page would never be told to look again
+    self._car("rivian")
+    real_put_bool = Params.put_bool
+    holders = []
+
+    def then_busy(params, key, value, block=False):
+      real_put_bool(params, key, value, block)
+      if key in lane_correction.KEYS:
+        holders.append(hold_store(params, lane_correction.WRITER_WAIT + 0.75))
+
+    for key in lane_correction.KEYS:
+      for value in (True, False):
+        with self.subTest(key=key, value=value):
+          self._store(not value, False) if key == "Blendful" else self._store(False, not value)
+          version = self._version()
+          # one turned on is written after everything else in the request, one turned off where it stands in it
+          saved = "LongitudinalPersonality, IsMetric" if value else "LongitudinalPersonality"
+          self.params.remove("IsMetric")
+          with mock.patch.object(Params, "put_bool", then_busy), \
+               self.assertRaisesRegex(RemoteWriteRefused, f"not confirmed: {key} was written and could not be read back, so it may or may not be " +
+                                                          f"saved; saved: {saved}; nothing after {key} was written") as refused:
+            sunnylinkd.saveParams({"LongitudinalPersonality": _b64("1"), key: _b64("1" if value else "0"), "IsMetric": _b64("1")})
+          for holder in holders:
+            holder.join(10)
+          assert "not saved" not in str(refused.exception) and "could not be stored" not in str(refused.exception)
+          assert self.params.get(key) is value, "it landed"
+          assert bool(self.params.get("IsMetric")) is value, "and nothing after it was written"
+          assert self._version() == version + 1, "the page is told to look again"
+          # on its own, with nothing saved before it: still announced, since it may have changed
+          self._store(not value, False) if key == "Blendful" else self._store(False, not value)
+          version = self._version()
+          with mock.patch.object(Params, "put_bool", then_busy), self.assertRaisesRegex(RemoteWriteRefused, f"not confirmed: {key} .* saved: nothing;"):
+            self._save(**{key: value})
+          for holder in holders:
+            holder.join(10)
+          assert self.params.get(key) is value and self._version() == version + 1
+
+  def test_an_off_that_never_landed_is_not_confirmed_by_a_default(self):
+    # Blendful was never stored, so it reads as its default, off. Turning it off writes it, and a write that does not
+    # land leaves it reading as off all the same: that is not the write having been stored
+    self._car("rivian")
+    real_put_bool = Params.put_bool
+
+    def dropped(params, key, value, block=False):
+      if key not in lane_correction.KEYS:
+        real_put_bool(params, key, value, block)
+
+    self._store(False, False)
+    put_file(self.params, "Blendful", None)
+    version = self._version()
+    with mock.patch.object(Params, "put_bool", dropped), \
+         self.assertRaisesRegex(RemoteWriteRefused, "not saved: Blendful could not be stored; saved: nothing; not saved from Blendful on"):
+      self._save(Blendful=False)
+    assert not os.path.lexists(self.params.get_param_path("Blendful")) and self._version() == version
+    self._save(Blendful=False)
+    assert lane_correction.stored_now(self.params, "Blendful") is False and self._version() == version + 1
+
   def test_a_write_the_real_store_cannot_make_is_not_reported_saved(self):
     self._car("rivian")
     for key in lane_correction.KEYS:
@@ -712,7 +815,7 @@ class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
         real_put_bool(params, key, value, block)
 
       def screen(key=on_screen, results=results):
-        results["screen"] = lane_correction.turn_on(Params(), key, lambda: True)  # what a press on the switch does
+        results["screen"] = bool(lane_correction.turn_on(Params(), key, lambda: True))  # what a press on the switch does
 
       def remote_write(key=remote, results=results):
         try:

@@ -18,7 +18,7 @@ from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import BlinkerPauseLateral
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import LaneCenteringController
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CommandProofs, cycle_time
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CommandProofs, cycle_time, on_recorded_time
 from openpilot.sunnypilot.selfdrive.controls.lib.lateral_target import shaped_target
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_v0 import LatControlTorque as LatControlTorqueV0
 
@@ -29,10 +29,12 @@ class ControlsExt(ModelStateBase):
     self.CP = CP
     self.params = params
     self._param_update_time: float = 0.0
+    self._cycle_time = cycle_time(0)  # of the control cycle under way: lane_correction.cycle_time
+    self._lane_centering_read_at = float("-inf")  # in a replay: the recorded time its settings were last read
     self.blinker_pause_lateral = BlinkerPauseLateral()
     # Validated on the Rivian only, so on any other car the setting is never read as on. controlsd can be started
     # again in the middle of a drive, so it begins with the whole wait that follows the driver steering
-    self.lane_centering = LaneCenteringController(params, available=CP.brand == 'rivian', hold_at_start=True, cycle_time=cycle_time(0))
+    self.lane_centering = LaneCenteringController(params, available=CP.brand == 'rivian', hold_at_start=True, cycle_time=self._cycle_time)
     # What the model process has said about its commands, each statement about one command: lib/lane_correction.py.
     # Its own socket, not one of the SubMaster's, so that it is read after the command and never before it
     self.command_proofs = CommandProofs()
@@ -54,21 +56,29 @@ class ControlsExt(ModelStateBase):
     return lac
 
   def get_params_sp(self, sm: messaging.SubMaster) -> None:
+    recorded = on_recorded_time()
     if time.monotonic() - self._param_update_time > PARAMS_UPDATE_PERIOD:
       self.blinker_pause_lateral.get_params()
-      self.lane_centering.get_params()
+      if not recorded:
+        self.lane_centering.get_params()
 
       if self.CP.lateralTuning.which() == 'torque':
         self.lat_delay = get_lat_delay(self.params, sm["lateralDelay"].lateralDelay)
 
       self._param_update_time = time.monotonic()
+    # In a replay lane centering's settings are read again by recorded time, the clock it counts everything else
+    # on: every PARAMS_UPDATE_PERIOD of the drive, however fast or slow the replay runs. A recorded time that
+    # went backwards reads them again too. The reads above stay on the replay's own clock, as they were
+    if recorded and not 0.0 <= self._cycle_time - self._lane_centering_read_at <= PARAMS_UPDATE_PERIOD:
+      self.lane_centering.get_params()
+      self._lane_centering_read_at = self._cycle_time
 
   def receive_command_proof(self, cycle_log_mono_time: int = 0) -> None:
     """Once per control frame, after the SubMaster has read the command. The model process sends each statement
     before the command it is about, so the one about whichever command was just read has already been sent.
     `cycle_log_mono_time` is the log time of the message this cycle was woken by: in a replay it is the clock
     lane centering counts on, so that a replay run faster or slower than the drive counts the same time."""
-    self.lane_centering.cycle_time = cycle_time(cycle_log_mono_time)
+    self._cycle_time = self.lane_centering.cycle_time = cycle_time(cycle_log_mono_time)
     msg = messaging.recv_one_or_none(self._command_proof_sock)
     if msg is not None:
       self.command_proofs.add(msg)  # the whole event: its envelope is part of what is checked

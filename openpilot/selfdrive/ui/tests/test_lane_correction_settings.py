@@ -20,7 +20,8 @@ from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.ui.sunnypilot import lane_correction
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction as core
-from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import put_file, put_folder, store_busy, values_folder
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CONFIRMED, REJECTED, UNCONFIRMED
+from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import hold_store, put_file, put_folder, store_busy, values_folder
 from openpilot.sunnypilot.sunnylink.parked_only import RemoteWriteRefused
 from openpilot.system.ui.lib.application import MousePos
 
@@ -87,9 +88,8 @@ class Asked:
       finally:
         self.storing -= 1
 
-    self.patchers = [patch.object(core, "read_switches", read_switches), patch.object(lane_correction, "read_switches", read_switches),
-                     patch.object(core, "selection_lock", selection_lock), patch.object(Params, "put_bool", put),
-                     patch.object(lane_correction, "store", one_press)]
+    self.patchers = [patch.object(core, "read_switches", read_switches), patch.object(core, "selection_lock", selection_lock),
+                     patch.object(Params, "put_bool", put), patch.object(lane_correction, "store", one_press)]
     for patcher in self.patchers:
       patcher.start()
     return self
@@ -305,7 +305,7 @@ class Screens(OpenpilotTestCase):
     del lane_correction.presses.results[:]  # only the last few are kept: start from none
     lane_correction.press(key, state)
     landed()
-    return lane_correction.stored_on(key), (key, state, True) in lane_correction.presses.results
+    return lane_correction.stored_on(key), (key, state, CONFIRMED) in lane_correction.presses.results
 
   def stored(self):
     return self.params.get(BLENDFUL, return_default=True), self.params.get(CENTERING, return_default=True)
@@ -634,7 +634,7 @@ class TestPressesOffTheLoop(Screens):
             landed()
           screen.update()
           assert screen.shown(key) and self.params.get(key) is True and screen.enabled(key)
-          assert lane_correction.presses.results[-1] == (key, True, True)
+          assert lane_correction.presses.results[-1] == (key, True, CONFIRMED)
 
   def test_frames_do_not_wait_while_the_store_is_writing(self):
     # The store's own lock, held as it is for the length of every write of any value. What is shown is what was
@@ -651,10 +651,6 @@ class TestPressesOffTheLoop(Screens):
           assert lane_correction.in_conflict() is False and lane_correction.changeable(CENTERING)
         took = time.monotonic() - start
         assert set(asked.by(loop)) == {("read", 0.0)} and took < 10.0, took  # a bound against waiting on every read, no more
-        # a press made now is handed over at once, and is not stored: parked cannot be read from a store that is busy
-        screen.touch(CENTERING)
-        landed()
-        assert lane_correction.presses.results[-1] == (CENTERING, False, False)
       screen.update()
       assert self.stored() == (False, True) and screen.shown(CENTERING)
       # a screen that opens while the store is busy has read nothing yet: both show off, and nothing can be changed
@@ -672,7 +668,7 @@ class TestPressesOffTheLoop(Screens):
           assert lane_correction.presses.busy()
           let_go()
           landed()
-        assert lane_correction.presses.results[-2:] == [(first, True, True), (second, True, False)]
+        assert lane_correction.presses.results[-2:] == [(first, True, CONFIRMED), (second, True, REJECTED)]
         assert self.params.get(first) is True and self.params.get(second) is False
         assert asked.most_storing == 1
         assert [detail for what, detail in asked.by(PRESSES) if what == "write"] == [(first, True)]
@@ -685,7 +681,7 @@ class TestPressesOffTheLoop(Screens):
       let_go()
       landed()
     assert asked.most_storing == 1
-    assert lane_correction.presses.results[-len(run):] == [(*press, press != (CENTERING, True) or i != 3) for i, press in enumerate(run)]
+    assert lane_correction.presses.results[-len(run):] == [(*press, REJECTED if i == 3 else CONFIRMED) for i, press in enumerate(run)]
     assert self.stored() == (False, True)
 
   def test_a_press_in_a_process_forked_off_the_screens_is_stored_there(self):
@@ -715,7 +711,7 @@ class TestPressesAreReadBack(Screens):
   def _press_does_not_land(self, screen, key, turning_on):
     before = self.stored()
     screen.press(key, force=True)
-    assert lane_correction.presses.results[-1] == (key, turning_on, False)
+    assert lane_correction.presses.results[-1] == (key, turning_on, REJECTED)
     assert self.stored() == before and screen.shown(key) is (not turning_on)
 
   def test_a_write_the_store_drops_is_not_shown(self):
@@ -733,7 +729,7 @@ class TestPressesAreReadBack(Screens):
             with patch.object(Params, "put_bool", dropped):
               self._press_does_not_land(screen, key, turning_on)
             screen.press(key)
-            assert lane_correction.presses.results[-1] == (key, turning_on, True) and screen.shown(key) is turning_on
+            assert lane_correction.presses.results[-1] == (key, turning_on, CONFIRMED) and screen.shown(key) is turning_on
 
   def test_a_write_the_real_store_cannot_make_is_not_shown(self):
     for small in (False, True):
@@ -763,7 +759,8 @@ class TestPressesAreReadBack(Screens):
 class TestTheScreensOwnLoop(Screens):
   """With the screen's own state as its loop makes it from what the device sends, and not stood in for: parked,
   for a write, is a device state that is valid and just arrived and says no drive has started, the screen's own
-  drive state, and IsOffroad stored as exactly on. All asked right before the write, by the thread that makes it."""
+  drive state, and IsOffroad stored as exactly on. All asked last of all, after everything the write had to wait
+  for and right before it, by the thread that makes it."""
 
   def setup_method(self):
     Screens.openpilot_setup_method(self)  # where the base class's setup_method is kept (OpenpilotTestCase)
@@ -849,14 +846,14 @@ class TestTheScreensOwnLoop(Screens):
               let_go()
               landed()
             self.loop(starts, screen)
-            assert lane_correction.presses.results[-1] == (key, True, not starts)
+            assert lane_correction.presses.results[-1] == (key, True, REJECTED if starts else CONFIRMED)
             assert self.params.get(key) is (not starts) and screen.shown(key) is (not starts)
             assert screen.enabled(key) is (not starts), "locked while driving"
 
   def test_a_drive_that_starts_right_before_the_write(self):
     # Either way the switch was pressed: the press is held where it asks whether the car is parked, the loop
     # receives the start of a drive, and the press goes on from there
-    asks = lane_correction.parked_for_a_write
+    asks = lane_correction.parked_now
     for small in (False, True):
       for key in (CENTERING, BLENDFUL):
         for turning_on in (True, False):
@@ -867,12 +864,12 @@ class TestTheScreensOwnLoop(Screens):
               screen = self.screen(small, key == BLENDFUL and not turning_on, key == CENTERING and not turning_on)
               about_to_ask, go_on = threading.Event(), threading.Event()
 
-              def parked_for_a_write(params, asks=asks, about_to_ask=about_to_ask, go_on=go_on):
+              def parked_now(params, asks=asks, about_to_ask=about_to_ask, go_on=go_on):
                 about_to_ask.set()
                 assert go_on.wait(20)
                 return asks(params)
 
-              with patch.object(lane_correction, "parked_for_a_write", parked_for_a_write):
+              with patch.object(lane_correction, "parked_now", parked_now):
                 screen.touch(key)
                 assert about_to_ask.wait(20)
                 self.loop(False, screen)
@@ -884,7 +881,120 @@ class TestTheScreensOwnLoop(Screens):
                 go_on.set()
                 landed()
               stored_it = how == "it does not start"
-              assert lane_correction.presses.results[-1] == (key, turning_on, stored_it)
+              assert lane_correction.presses.results[-1] == (key, turning_on, CONFIRMED if stored_it else REJECTED)
               assert self.params.get(key) is (turning_on if stored_it else not turning_on)
               self.loop(how == "the device says so", screen)
               assert screen.shown(key) is (turning_on if stored_it else not turning_on)
+
+  # --- review follow-up: parked is asked after everything a press has to wait for
+
+  def _held_during(self, module, name, wanted):
+    """Holds the first call of that function that `wanted` picks, on the thread that makes it, after it has done
+    its work and before it returns: what happens meanwhile happens during the wait that call may be. Gives the
+    event that says it is there and the one that lets it go on."""
+    real, there, go_on, held = getattr(module, name), threading.Event(), threading.Event(), []
+
+    def waited_for(*args, **kwargs):
+      result = real(*args, **kwargs)
+      if wanted(*args, **kwargs) and not held:
+        held.append(True)
+        there.set()
+        assert go_on.wait(20)
+      return result
+
+    patcher = patch.object(module, name, waited_for)
+    patcher.start()
+    return there, go_on, patcher
+
+  def test_a_drive_that_starts_while_the_other_switch_is_read(self):
+    # Turning one on reads the other as off first, and that read may wait for a write in progress. The drive
+    # starts during it: the device says so, or the manager has stored it. Parked is asked after that read
+    for small in (False, True):
+      for key in (CENTERING, BLENDFUL):
+        for how in ("the device says so", "the manager stored it", "it does not start"):
+          with self.subTest(small=small, key=key, how=how):
+            self.params.put_bool("IsOffroad", True, block=True)
+            self.loop(False)
+            screen = self.screen(small, False, False)
+            other = BLENDFUL if key == CENTERING else CENTERING
+            there, go_on, patcher = self._held_during(core, "read_switches", lambda params, keys, wait=0.0, other=other: keys == (other,) and wait > 0.0)
+            try:
+              screen.touch(key)
+              assert there.wait(20), "the other switch is read, by a read that may wait"
+              self.loop(False, screen)
+              assert not screen.shown(key), "nothing is shown before it is stored"
+              if how == "the device says so":
+                self.loop(True, screen)
+                assert self.params.get_bool("IsOffroad"), "the manager has not stored the drive yet"
+              elif how == "the manager stored it":
+                self.params.put_bool("IsOffroad", False, block=True)
+                assert not self.ui_state.started, "the screen has not been told yet"
+              go_on.set()
+              landed()
+            finally:
+              go_on.set()
+              patcher.stop()
+            stored_it = how == "it does not start"
+            assert lane_correction.presses.results[-1] == (key, True, CONFIRMED if stored_it else REJECTED)
+            assert self.params.get(key) is stored_it and self.params.get(other) is False
+            self.loop(how == "the device says so", screen)
+            assert screen.shown(key) is stored_it
+
+  def test_the_device_state_is_looked_at_after_the_stores_parked_record(self):
+    # Whichever way the switch was pressed. The drive starts while the store's own record is read, which still says
+    # parked: the manager stores it only after the device has said so. The device state is looked at after it
+    for small in (False, True):
+      for key in (CENTERING, BLENDFUL):
+        for turning_on in (True, False):
+          for starts in (True, False):
+            with self.subTest(small=small, key=key, turning_on=turning_on, starts=starts):
+              self.params.put_bool("IsOffroad", True, block=True)
+              self.loop(False)
+              screen = self.screen(small, key == BLENDFUL and not turning_on, key == CENTERING and not turning_on)
+              there, go_on, patcher = self._held_during(lane_correction, "stored_now", lambda params, name: name == "IsOffroad")
+              try:
+                screen.touch(key)
+                assert there.wait(20), "IsOffroad is read from the store before each write"
+                if starts:
+                  self.loop(True, screen)
+                  assert self.params.get_bool("IsOffroad")
+                go_on.set()
+                landed()
+              finally:
+                go_on.set()
+                patcher.stop()
+              assert lane_correction.presses.results[-1] == (key, turning_on, REJECTED if starts else CONFIRMED)
+              assert self.params.get(key) is (turning_on if not starts else not turning_on)
+
+  def test_a_press_that_lands_while_the_store_stays_busy_is_shown_as_soon_as_it_can_be_read(self):
+    # The write lands, and other writers keep the store's lock for longer than the press waits to read its value
+    # back. It is not called stored and not called not stored, and the switch shows what the store holds as soon
+    # as the loop can read it
+    real = Params.put_bool
+    for small in (False, True):
+      for key in (CENTERING, BLENDFUL):
+        for turning_on in (True, False):
+          with self.subTest(small=small, key=key, turning_on=turning_on):
+            self.loop(False)
+            screen = self.screen(small, key == BLENDFUL and not turning_on, key == CENTERING and not turning_on)
+            holders = []
+
+            def then_busy(params, name, value, block=False, real=real, holders=holders):
+              real(params, name, value, block)
+              if name in (BLENDFUL, CENTERING):
+                holders.append(hold_store(params, core.WRITER_WAIT + 1.0))
+
+            with patch.object(Params, "put_bool", then_busy):
+              screen.touch(key)
+              landed()
+            assert lane_correction.presses.results[-1] == (key, turning_on, UNCONFIRMED)
+            assert self.params.get(key) is turning_on, "it landed"
+            self.loop(False, screen)
+            # the store is busy: a frame goes by what was read last. The small screen's switch has re-read its own
+            # value on the way, as it does when its panel is shown, and that read waits for nothing: it shows it
+            assert lane_correction.stored_on(key) is (not turning_on) and lane_correction.presses.busy() is False
+            assert screen.shown(key) is (turning_on if small else not turning_on)
+            for holder in holders:
+              holder.join(10)
+            self.loop(False, screen)
+            assert screen.shown(key) is turning_on and lane_correction.stored_on(key) is turning_on

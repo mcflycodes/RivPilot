@@ -411,6 +411,132 @@ class TestStepTimes(unittest.TestCase):
     counts = (asks, accepted_after, accepted_before, stopped, differing, crowded)
     assert asks > 20000 and accepted_after > 2000 and accepted_before >= accepted_after and differing > 1000 and crowded > 500, counts
 
+  # --- review follow-up: a statement that lost its name leaves no mark in controlsd, so nothing about that message
+  # --- or an older one is carried over at the command's own log time after it
+
+  def test_a_statement_about_a_command_older_than_one_that_lost_its_name_stops_the_replay(self):
+    # Every step is given one log time. controlsd never reads the first statement about A. Then three statements
+    # about messages newer than A, in steps of their own with no command: they name no command of a step, so they
+    # lose their names. Then a second, clean statement about A. As published the third pushes the first out of the
+    # two controlsd keeps and leaves its mark, newer than A, so the statement about A counts as nothing said. With
+    # their names lost there is no mark, and at one log time the statement about A is not late either
+    a = command(1_000, frame=1)
+    newer = [command(1_000 + 100 * i, frame=1 + i) for i in (1, 2, 3)]
+    steps = [[statement(a), a]] + [[statement(n)] for n in newer] + [[statement(a)]]
+    lost = [{0}, set(), set(), set(), set()]
+
+    def answers(steps, lost, retime):
+      controls, step_times = Controls(), StepTimes()
+      for step, unread in zip(steps, lost, strict=True):
+        controls.step(retime(step_times, step), lost=unread)
+      return controls, step_times
+
+    original, _ = answers(steps, lost, lambda step_times, step: step)
+    assert not any(original.answers), "as published A is never let through"
+    assert original.proofs._forgotten == newer[1].logMonoTime > a.logMonoTime, "the mark that leaves A unknown"
+    # at one log time, up to the last step: nothing let through, and the three have lost their names
+    before, step_times = answers(steps[:-1], lost[:-1], lambda step_times, step: step_times.retime(step, 5_000_000_000))
+    assert not any(before.answers) and step_times._dropped == newer[2].logMonoTime
+    # the last step cannot be carried over: the replay stops
+    with self.assertRaisesRegex(AssertionError, "after one about it or a later message lost its name"):
+      step_times.retime(steps[-1], 5_000_000_000)
+    # and it did not matter how many there were, or whether controlsd read them: one is enough to stop it
+    for count in (1, 2, 3):
+      _, step_times = answers(steps[:1 + count], lost[:1 + count], lambda step_times, step: step_times.retime(step, 5_000_000_000))
+      with self.assertRaises(AssertionError):
+        step_times.retime(steps[-1], 5_000_000_000)
+    # each step with a log time of its own: the second statement about A is late, the command is unknown from there
+    # on, and nothing has to stop
+    times = iter(range(5_000_000_000, 6_000_000_000, 50_000_000))
+    spaced, _ = answers(steps, lost, lambda step_times, step: step_times.retime(step, next(times)))
+    assert not any(spaced.answers)
+    late = StepTimes()
+    late.retime(steps[0], 5_000_000_000)
+    late.retime(steps[1], 5_000_000_000)
+    kept = late.retime(steps[-1], 5_050_000_000)[0]
+    assert kept.modelDataV2SP.command.logMonoTime == 5_000_000_000 < kept.logMonoTime, "kept about A, and late"
+
+  def test_a_statement_that_would_contradict_one_still_kept_is_not_made_to_name_nothing(self):
+    # The other way to get it wrong. A clean statement about A is read. One about a newer message is published and
+    # never read by controlsd, and loses its name. Then a statement that A holds Blendful: as published it
+    # contradicts the one kept, and A is unknown. With its name taken away it would contradict nothing, and A would
+    # stand. So that is not what happens to it: the replay stops
+    a = command(1_000, frame=1)
+    steps = [[statement(a), a], [statement(command(1_100, frame=2))], [statement(a, says=BLENDFUL)]]
+    lost = [set(), {0}, set()]
+    original = Controls()
+    for step, unread in zip(steps, lost, strict=True):
+      original.step(step, lost=unread)
+    assert original.answers == [False, True, True, False], "let through, until the second statement about it"
+    controls, step_times = Controls(), StepTimes()
+    for step, unread in zip(steps[:2], lost[:2], strict=True):
+      controls.step(step_times.retime(step, 5_000_000_000), lost=unread)
+    assert controls.answers == [False, True, True]
+    with self.assertRaisesRegex(AssertionError, "after one about it or a later message lost its name"):
+      step_times.retime(steps[2], 5_000_000_000)
+    # in a step of a later log time it is late, which leaves A unknown as it was as published
+    controls.step(step_times.retime(steps[2], 5_050_000_000))
+    assert controls.answers == original.answers
+
+  def test_a_second_statement_about_a_command_is_still_carried_over_at_one_log_time(self):
+    # the valid case beside it: nothing lost its name in between, so the statement that arrives a step later, with
+    # the first never read, is the one that lets the command through, as published and after
+    a = command(1_000, frame=1)
+    for between in ([], [[statement(command(900, frame=0))]]):  # nothing, or one about a message older than A
+      with self.subTest(between=len(between)):
+        steps = [[statement(a), a]] + between + [[statement(a)]]
+        lost = [{0}] + [set()] * (len(steps) - 1)
+        original, controls, step_times = Controls(), Controls(), StepTimes()
+        for step, unread in zip(steps, lost, strict=True):
+          original.step(step, lost=unread)
+          controls.step(step_times.retime(step, 5_000_000_000), lost=unread)
+        assert original.answers == controls.answers and original.answers[-1] is True and not any(original.answers[:-1])
+        assert controls.holds.logMonoTime == 5_000_000_000
+
+  def test_steps_with_no_command_never_let_the_harness_accept_more(self):
+    # Steps with a command and steps with none, many of them given one log time: statements about messages that are
+    # no command of any step, newer and older than the commands, statements about earlier commands again, and
+    # statements controlsd never reads. Ask for ask, nothing is accepted after the harness that was rejected as
+    # published
+    asks = accepted_after = accepted_before = stopped = alone = again = 0
+    for seed in range(600):
+      rng = random.Random(50_000 + seed)
+      original, controls, step_times = Controls(), Controls(), StepTimes()
+      clock, given, history = 1_000, 5_000_000_000, []
+      for _ in range(40):
+        given += rng.choice([0, 0, 0, 50_000_000])
+        clock += rng.randint(20, 60)
+        step = []
+        if history and rng.random() < 0.15:
+          again += 1
+          step.append(statement(rng.choice(history[-3:]), says=rng.choice((NONE, NONE, NONE, BLENDFUL))))  # about an earlier command
+        for _ in range(rng.choice((0, 0, 0, 0, 1, 2, 3))):  # about messages that are no command of any step
+          step.append(statement(command(clock + rng.choice((-45, -15, 5, 10, 15)), frame=rng.choice((8, 9, len(history) + 1))),
+                                says=rng.choice((NONE, NONE, BLENDFUL))))
+        if rng.random() < 0.5:
+          c = command(clock, frame=len(history))
+          step = step[:1] + [statement(c, says=rng.choice((NONE, NONE, NONE, BLENDFUL, UNKNOWN)))] + step[1:] + [c]
+          history.append(c)
+        else:
+          alone += 1
+        lost = {i for i in range(len(step)) if rng.random() < 0.3}
+        try:
+          retimed = step_times.retime(step, given)
+        except AssertionError:
+          stopped += 1
+          break
+        before = len(original.answers)
+        original.step(step, lost=lost)
+        controls.step(retimed, lost=lost)
+        assert len(original.answers) == len(controls.answers)
+        for was, now in zip(original.answers[before:], controls.answers[before:], strict=True):
+          assert was or not now, f"seed {seed}: accepted after the harness what controlsd rejected as published"
+      asks += len(controls.answers)
+      accepted_after += sum(controls.answers)
+      accepted_before += sum(original.answers)
+    counts = (asks, accepted_after, accepted_before, stopped, alone, again)
+    assert asks > 5000 and accepted_after > 500 and accepted_before >= accepted_after and alone > 2000 and again > 500 and stopped > 50, counts
+
   def test_a_step_with_no_command_names_nothing(self):
     c = command(100)
     out = StepTimes().retime([statement(c)], 200)

@@ -7,7 +7,8 @@ turn the other off for the driver. With both stored on, neither is running, and 
 
 The screen's own loop never waits for the settings store. What it shows is read without waiting, and a press is
 handed to a thread of its own, which stores it and reads it back. The switch shows what is stored, so it moves
-when the press has landed and not before, and a press that did not land leaves it where it was.
+when the press has landed and not before, and a press that did not land leaves it where it was. One that could
+not be read back is not taken either way: the switch shows what the store holds as soon as it can be read.
 
 Other cars are not touched by any of this: lane centering is not shown there and Blendful is as before.
 """
@@ -17,13 +18,14 @@ import threading
 import time
 
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, CENTERING_KEY, KEYS, WRITER_WAIT, other, read_switches, \
-                                                                         snapshot, turn_off, turn_on
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, CENTERING_KEY, KEYS, UNCONFIRMED, Outcome, other, snapshot, \
+                                                                         stored_now, turn_off, turn_on
 
 NAMES = {BLENDFUL_KEY: "Blendful", CENTERING_KEY: "Lane Centering"}
 CONFLICT = "Blendful and Lane Centering are both on, so neither is running. Turn one of them off."
 PARKED_ONLY = "On a Rivian only one of Blendful and Lane Centering can be on, and they can only be changed while parked."
 PARKED_FRESH = 2.0  # s, how old the device state a press is stored on may be. It is sent twice a second
+PARKED_KEY = "IsOffroad"  # the store's own record that no drive has started, which the manager keeps
 
 _shown: tuple[bool | None, bool | None] = (None, None)  # the pair last read, shown while the store is busy
 
@@ -94,15 +96,17 @@ def device() -> tuple[bool, float] | None:
   return bool(sm["deviceState"].started), time.monotonic() - sm.recv_time["deviceState"]
 
 
-def parked_for_a_write(params) -> bool:
-  """Asked right before each write of either setting, on the thread that makes it: parked, by a device state that
-  is valid and fresh, by the screen's own drive state, and by IsOffroad read from the store as exactly on. A
-  screen whose loop has stopped has no fresh device state, and stores nothing."""
+def parked_now(params) -> bool:
+  """The last thing asked before each write of either setting, on the thread that makes it, and it waits for
+  nothing: parked, by IsOffroad read from the store as exactly on, and then by a device state that is valid and
+  fresh and by the screen's own drive state, which are looked at last. Everything a write has to wait for comes
+  before this (store), so a drive that starts during any of that is seen here. A screen whose loop has stopped
+  has no fresh device state, and stores nothing."""
   try:
-    state = device()
-    if state is None or state[0] or not 0.0 <= state[1] <= PARKED_FRESH or not ui_state.is_offroad():
+    if stored_now(params, PARKED_KEY) is not True:
       return False
-    return read_switches(params, ("IsOffroad",), WRITER_WAIT) == (True,)
+    state = device()
+    return state is not None and not state[0] and 0.0 <= state[1] <= PARKED_FRESH and bool(ui_state.is_offroad())
   except Exception:
     return False
 
@@ -119,7 +123,7 @@ class Presses:
     self._idle = threading.Condition()
     self._waiting = 0
     self._thread: threading.Thread | None = None
-    self.results: list[tuple[str, bool, bool]] = []  # the last few: the switch, what it was pressed to, whether it landed
+    self.results: list[tuple[str, bool, Outcome]] = []  # the last few: the switch, what it was pressed to, what became of it
 
   def submit(self, params, key: str, state: bool) -> None:
     if self._pid != os.getpid():  # a process forked off this one has no thread, and may have its locks as they were
@@ -142,26 +146,26 @@ class Presses:
   def _run(self) -> None:
     while True:
       params, key, state = self._queue.get()
-      landed = False
       try:
-        landed = store(params, key, state)
+        outcome = store(params, key, state)
       except Exception:
-        landed = False
+        outcome = UNCONFIRMED  # of a press that broke off no one knows how far it got
       finally:
         del self.results[:-7]
-        self.results.append((key, state, landed))
+        self.results.append((key, state, outcome))
         with self._idle:
           self._waiting -= 1
           self._idle.notify_all()
 
 
-def store(params, key: str, state: bool) -> bool:
-  """One press, stored: on the presses' thread. Parked is asked right before the write, whichever way the switch
-  was pressed. Turning one on goes through turn_on: parked and the other being off are read under the lock a
-  remote write takes for the same thing, so a screen and a remote write cannot each turn theirs on. True only
-  when the value was read back from the store."""
+def store(params, key: str, state: bool) -> Outcome:
+  """One press, stored: on the presses' thread, whichever way the switch was pressed. Parked is asked last of all
+  and straight before the write (parked_now). Turning one on goes through turn_on: under the lock a remote write
+  takes for the same thing, so a screen and a remote write cannot each turn theirs on, with the other read as off
+  first, which may wait, and parked asked after it. What became of the write, as turn_on and turn_off tell it:
+  confirmed only when the value was read back from the store."""
   def parked() -> bool:
-    return parked_for_a_write(params)
+    return parked_now(params)
 
   return turn_on(params, key, parked) if state else turn_off(params, key, parked)
 

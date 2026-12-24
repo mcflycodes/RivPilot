@@ -74,7 +74,10 @@ same steering frame. On a Rivian that never happens:
   again does not start the wait over. After that neither feature runs until a pair is read. The
   second is counted on the steering loop's own clock. On the road that is a clock that only runs
   forward, so a loop that stalls does not stretch the wait. In a replay it is the time recorded
-  with each frame, so the wait is the same however fast the replay runs.
+  with each frame, so the wait is the same however fast the replay runs. The same goes for how
+  often the pair is read again, every three seconds: on the road that is counted on the running
+  clock, and in a replay on the recorded time, so a replay reads its settings at the same frames
+  however fast it runs.
 - **Only a plain on or off counts.** A setting is on when its stored value is exactly `1` and off
   when it is exactly `0`. A value that is empty, holds anything else, or cannot be read is neither,
   and is never taken for a default or for off: neither feature runs. Only a save in progress is
@@ -95,11 +98,20 @@ same steering frame. On a Rivian that never happens:
 - **Stored, then shown.** A press is stored away from the screen's drawing, one press at a time in
   the order they were made, so the screen keeps responding while a setting waits its turn or for
   the disk. Right before a screen stores either setting it checks again that the truck is parked:
-  by a device state that arrived within the last two seconds and is valid, and by the stored
-  parked flag reading exactly on. Without both, nothing is stored. Every change is read back from
-  the store afterwards. A switch shows what is stored, so a change that did not land is not
-  shown, and Sunnylink reports a setting as saved only once it has been read back. A request it
-  could not store in full says which settings were saved and which were not.
+  by the stored parked flag reading exactly on, and by a device state that arrived within the last
+  two seconds and is valid. Without both, nothing is stored. That check is the last thing before
+  the write, for a screen and for Sunnylink alike. Whatever a change has to wait for, its turn or
+  the other setting being read while something else is saved, comes before it, and the check
+  itself waits for nothing, so a drive that starts during any of that wait is seen. Every change
+  is read back from the store afterwards, and only the stored value itself counts: a setting that
+  was never stored is not taken for its default here. That leaves three outcomes. Read back as
+  written, it is saved. Not there, it is not saved. And where it was handed to the store and
+  could not be read back, because the store stayed busy, it is called neither. A switch shows
+  what is stored as soon as that can be read, so a change that did not land is not shown and one
+  that did is. Sunnylink reports a setting as saved only once it has been read back, says so when
+  one could not be confirmed, and tells the page to look again whenever anything was or may have
+  been changed. A request it could not store in full says which settings were saved and which
+  were not.
 - **Checked on every steering frame.** The two features run in different processes that read their
   settings at different moments, so the settings alone cannot keep one frame clean. The model's
   process says, with every steering request it publishes, whether it has ever run Blendful, and
@@ -128,9 +140,9 @@ it whenever the settings select lane centering.
 
 **Can the settings change while they are being read?** Hardly, in normal use. The settings are read
 only during a drive, and a screen, Sunnylink and a backup being put back each check that the truck
-is parked right before saving each one. A change could reach a drive only if it was checked while
-parked and then held up past the start of the drive, and each such request has one setting in hand
-at most. Reading the pair as one does not rely on that: it holds for any number of changes, in any
+is parked right before saving each one, after anything the save had to wait for. A change could
+reach a drive only if the drive started between that check and the write that follows it at once,
+and each such request has one setting in hand at most. Reading the pair as one does not rely on that: it holds for any number of changes, in any
 order. It covers every change saved through the settings store. A file written into the store's
 folder by hand is not such a change. The check on every steering frame holds either way.
 
