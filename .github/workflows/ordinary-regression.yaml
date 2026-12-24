@@ -20,6 +20,7 @@ jobs:
     env:
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       PYTHONPATH: ${{ github.workspace }}
+      SAFETY_COVERAGE: '0'
       SAFETY_UBSAN_TRAP: '1'
       RAYLIB_BACKEND: headless
       OPENBLAS_NUM_THREADS: '1'

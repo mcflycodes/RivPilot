@@ -2,10 +2,17 @@
 import argparse
 import hashlib
 import os
+import subprocess
+import tempfile
 import time
 import warnings
 from collections import Counter
+from collections.abc import Generator
+from contextlib import contextmanager, nullcontext
+from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from tools import test_runner
 
@@ -53,6 +60,9 @@ SAFETY_SKIPS = {
   "skipped": (100, "f82bf3717f73d2ce53c469d7c5ccb23ba610312904e0867152d575de4901b54a"),
   "class-skipped": (358, "a0f038fb9f05f6d5f5d23742ed9ec3c68fc1157f8aa1d56443edb0f86944d7be"),
 }
+UBSAN_FLAGS = ["-fsanitize=undefined", "-fno-sanitize-recover=undefined", "-fsanitize-trap=undefined"]
+OPENDBC = Path(__file__).resolve().parents[2] / "opendbc_repo"
+LIBSAFETY = OPENDBC / "opendbc/safety/tests/libsafety"
 
 
 def digest(lines: list[str]) -> str:
@@ -84,18 +94,88 @@ def summary(line: str) -> None:
       print(line, file=output)
 
 
+def verify_safety_build(commands: list[list[str]], library: str) -> None:
+  # Match the pinned build exactly. Extra options (including response files or
+  # overrides for a single sanitizer) require review, even if all flags appear.
+  if len(commands) != 2 or not commands[0]:
+    raise ValueError("Missing or unexpected libsafety compiler calls")
+  compile_args, link_args = commands
+  obj = Path(compile_args[-1])
+  if obj.parent != LIBSAFETY or obj.suffix != ".os" or Path(library).suffix != ".so":
+    raise ValueError("Unexpected libsafety build outputs")
+  expected = [
+    "cc", "-fPIC", "-Wall", "-Wextra", "-Werror", "-nostdlib", "-fno-builtin", "-std=gnu11", "-Wfatal-errors",
+    "-Wno-pointer-to-int-cast", "-g", "-O0", "-fno-omit-frame-pointer", *UBSAN_FLAGS, "-DALLOW_DEBUG",
+    "-I", str(OPENDBC), "-c", str(LIBSAFETY / "safety.c"), "-o", str(obj),
+  ]
+  if compile_args != expected:
+    raise ValueError("Unexpected libsafety compile command or UBSan flags")
+  if link_args != ["cc", "-shared", str(obj), "-o", library, *UBSAN_FLAGS]:
+    raise ValueError("Unexpected libsafety link command or UBSan flags")
+
+
+@contextmanager
+def audit_safety() -> Generator[None, None, None]:
+  if os.environ.get("SAFETY_COVERAGE") != "0" or os.environ.get("SAFETY_UBSAN_TRAP") != "1" or os.environ.get("CCC_OVERRIDE_OPTIONS"):
+    raise SystemExit("Expected libsafety UBSan trap mode without coverage or Clang overrides")
+  module = import_module("opendbc.safety.tests.libsafety.libsafety_py")
+  build = module._build_libsafety
+
+  # The Linux workers fork before libsafety is lazily built. Intercept only
+  # this module's build, leaving its separate cc feature probe out of the audit.
+  with tempfile.TemporaryDirectory() as directory:
+    failed = Path(directory) / "failed"
+
+    def checked_build() -> str:
+      # A failed lazy load would otherwise retry the compiler on every test.
+      if failed.exists():
+        raise RuntimeError("Previous libsafety build failed")
+      commands = []
+
+      def check_call(args: list[str]) -> int:
+        # CalledProcessError and compiler diagnostics can expose paths and argv.
+        try:
+          subprocess.check_call(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.CalledProcessError):
+          raise RuntimeError("libsafety compiler invocation failed") from None
+        commands.append(args.copy())
+        return 0
+
+      compiler = SimpleNamespace(check_call=check_call, run=subprocess.run, DEVNULL=subprocess.DEVNULL)
+      try:
+        with patch.object(module, "subprocess", compiler):
+          library = build()
+        verify_safety_build(commands, library)
+      except Exception:
+        failed.touch()
+        raise
+      (Path(directory) / str(os.getpid())).touch()
+      return library
+
+    with patch.object(module, "_build_libsafety", checked_build):
+      yield
+    # The runner captures worker exceptions. Stop before it prints build tracebacks.
+    if failed.exists():
+      raise SystemExit("libsafety compile/link failed or unexpected UBSan trap flags")
+    verified = len(list(Path(directory).iterdir()))
+    if not verified:
+      raise SystemExit("No verified libsafety compile and link observed")
+    summary(f"libsafety verified processes={verified} compile and link: {' '.join(UBSAN_FLAGS)}")
+
+
 def run(group: str, directory: Path) -> None:
   count, expected_hash, targets = GROUPS[group]
   warnings.simplefilter("error")
   start = time.monotonic()
-  tests, errors = test_runner.collect(targets, None)
-  batches = test_runner.make_batches(tests)
-  workers = min(4, len(batches))
-  print(f"{group}: collected {len(tests)} cases, {workers} workers", flush=True)
-  records = []
-  if not errors and workers:
-    for batch in test_runner.run_parallel(batches, workers, "error", True):
-      records.extend(batch)
+  with audit_safety() if group == "safety" else nullcontext():
+    tests, errors = test_runner.collect(targets, None)
+    batches = test_runner.make_batches(tests)
+    workers = min(4, len(batches))
+    print(f"{group}: collected {len(tests)} cases, {workers} workers", flush=True)
+    records = []
+    if not errors and workers:
+      for batch in test_runner.run_parallel(batches, workers, "error", True):
+        records.extend(batch)
   if test_runner.report(records, errors, 10, time.monotonic() - start):
     raise SystemExit(1)
 
