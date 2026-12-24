@@ -26,7 +26,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.car.helpers import is_car_recognized
 from openpilot.selfdrive.controls.lib.rivian_gap import FOLLOW, SPEED, STOP
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEYS as LANE_CENTERING_KEYS
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, KEYS as LANE_CORRECTION_KEYS, other
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, KEYS as LANE_CORRECTION_KEYS, other, turn_on
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import DEFINITION_PATH
 
@@ -287,12 +287,18 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
   straight after, so nothing but that check sits between it and its write: a drive can start between two blocking
   writes. Keys written are appended to `written`. A drive that starts mid-request stops it there.
 
-  With `one_lane_correction`, a request that would leave Blendful and lane centering both on, on a Rivian, is refused
-  whole, and the one being turned off is written before the one being turned on. A settings write asks for this. A
-  backup restore does not: it puts back what the backup holds, and both on then runs neither."""
+  With `one_lane_correction`, on a Rivian, a request that would leave Blendful and lane centering both on is refused
+  whole, and the one being turned off is written before the one being turned on. The one being turned on is stored
+  by lane_correction.turn_on, which reads the other setting and stores this one under the lock a settings screen
+  takes for the same thing, so the two cannot each find the other off and both store theirs. Turning either off is
+  an ordinary write and is never refused for the other's sake: that is how both on is cleared. On any other car the
+  request is written as it came, in its own order. A settings write asks for this. A backup restore does not: it
+  puts back what the backup holds, and both on then runs neither."""
   check_remote_write(items, params, rules, source, started)
-  if one_lane_correction:
-    inputs = DeviceRuleInputs(params)
+  # asked only of a request that names one of the two: any other is written as it always was, on every car
+  inputs = DeviceRuleInputs(params)
+  rivian = one_lane_correction and any(key in items for key in LANE_CORRECTION_KEYS) and _is_rivian(inputs)
+  if rivian:
     if both_lane_corrections(items, params, inputs):
       cloudlog.warning(f"{source}.parked_only: refused, Blendful and lane centering would both be on")
       raise RemoteWriteRefused("refused, nothing was saved: on a Rivian only one of Blendful and Lane Centering can be on. " +
@@ -300,15 +306,28 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
     turned_on = [key for key in LANE_CORRECTION_KEYS if key in items and items[key] is not False]
     items = {**{k: v for k, v in items.items() if k not in turned_on}, **{k: items[k] for k in turned_on}}
   for key, value in items.items():
-    if _refused_now([key], params, rules, started):
+    def parked(key=key) -> bool:
+      return not _refused_now([key], params, rules, started)
+
+    if not parked():
       cloudlog.warning(f"{source}.parked_only: drive started mid-request, stopped before {key}")
       saved = ", ".join(written) or "nothing"
       raise RemoteWriteRefused(f"refused while driving: the drive started during the request; saved: {saved}; not saved from {key} on")
-    # the other of the two may have been turned on, on the device's own screen, since the request was checked
-    if one_lane_correction and key in LANE_CORRECTION_KEYS and value is not False and _is_rivian(inputs) and not _stored_off(params, other(key)):
-      cloudlog.warning(f"{source}.parked_only: {other(key)} was turned on mid-request, stopped before {key}")
+    if rivian and key in LANE_CORRECTION_KEYS and value is not False:
+      if value is not True:  # neither on nor off: not something to store in a switch
+        cloudlog.error(f"{source}.exception {key}: not a boolean")
+        continue
+      # the drive state and the other setting are read again under the lock, and this one stored before it is given up
+      if turn_on(params, key, parked):
+        written.append(key)
+        continue
       saved = ", ".join(written) or "nothing"
-      raise RemoteWriteRefused(f"refused: {other(key)} was turned on during the request; saved: {saved}; not saved from {key} on")
+      if not parked():
+        cloudlog.warning(f"{source}.parked_only: drive started mid-request, stopped before {key}")
+        raise RemoteWriteRefused(f"refused while driving: the drive started during the request; saved: {saved}; not saved from {key} on")
+      cloudlog.warning(f"{source}.parked_only: {other(key)} is on or being changed, stopped before {key}")
+      raise RemoteWriteRefused(f"refused: {other(key)} was turned on during the request, or the settings were busy; " +
+                               f"saved: {saved}; not saved from {key} on")
     try:
       params.put(key, value, block=True)
       written.append(key)

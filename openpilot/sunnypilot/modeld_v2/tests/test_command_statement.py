@@ -6,6 +6,7 @@ Synthetic lanes only, no drive data.
 """
 import inspect
 import itertools
+import time
 from functools import partial
 
 import numpy as np
@@ -23,6 +24,9 @@ from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import (BLENDFU
 
 TINYGRAD, STOCK = "tinygrad", "stock"
 SPEED = 20.0
+# What a build says with its commands. This one names the message. The one before it named the frame, the frame
+# timestamp and the curvature but not the message. One from before any of this says nothing.
+NAMED, UNNAMED, NOTHING = "named", "unnamed", "nothing"
 
 
 class Settings:
@@ -47,8 +51,8 @@ class Published:
 class ModelProcess:
   """One model process, from its start: what sunnypilot/modeld_v2/modeld.py (tinygrad) or selfdrive/modeld/modeld.py
   (stock) does to the command on each model frame, and how it publishes it."""
-  def __init__(self, runtime=TINYGRAD, brand="rivian", settings=None, first_frame=1):
-    self.runtime, self.brand = runtime, brand
+  def __init__(self, runtime=TINYGRAD, brand="rivian", settings=None, first_frame=1, says=NAMED):
+    self.runtime, self.brand, self.says = runtime, brand, says
     self.settings = settings or Settings()
     self.blendful = Blendful()
     self.blendful_enabled = False
@@ -66,6 +70,9 @@ class ModelProcess:
     asks for. Returns the two messages as controlsd would receive them, in the order they were sent."""
     sp_send = messaging.new_message('modelDataV2SP')
     model_v2_send = model_v2_send or messaging.new_message('modelV2')
+    model_v2_send.logMonoTime = int(time.monotonic() * 1e9)  # a new message on every frame, as the loop makes one
+    model_v2_send.valid = True
+    sp_send.valid = model_v2_send.valid  # as both loops set it
     if self.runtime == TINYGRAD and self.frames % 60 == 0:  # the loop's settings refresh
       self.blendful_enabled = blendful_selected(self.settings, self.brand)
     self.frames += 1
@@ -85,10 +92,17 @@ class ModelProcess:
     model_v2_send.modelV2.action.desiredCurvature = action.desiredCurvature
     self.frame_id += 1
     pm = Published()
-    if self.runtime == TINYGRAD:
-      publish_command(pm, model_v2_send, sp_send, self.history.blendful)
+    if self.says == NAMED:
+      publish_command(pm, model_v2_send, sp_send, self.history)  # the stock loop's history is never noted in
     else:
-      publish_command(pm, model_v2_send, sp_send, blendful_history=False)
+      if self.says == UNNAMED:
+        command = sp_send.modelDataV2SP.command
+        command.frameId, command.timestampEof = model_v2_send.modelV2.frameId, model_v2_send.modelV2.timestampEof
+        command.desiredCurvature = model_v2_send.modelV2.action.desiredCurvature
+        command.laneCorrection = "blendful" if self.history.blendful else "none"
+      sp_send.logMonoTime = model_v2_send.logMonoTime - 1
+      pm.send('modelDataV2SP', sp_send)
+      pm.send('modelV2', model_v2_send)
     statement, published = pm.sent
     assert statement.which() == 'modelDataV2SP' and published.which() == 'modelV2'
     return statement, published
@@ -100,8 +114,8 @@ class ModelProcess:
 def accepted(statement, published):
   """Whether controlsd, holding this statement, would add lane centering to this command."""
   proofs = CommandProofs()
-  proofs.add(statement.modelDataV2SP)
-  return proofs.free_of_blendful(published.modelV2)
+  proofs.add(statement)
+  return proofs.free_of_blendful(published.modelV2, published.logMonoTime)
 
 
 def curvatures(frames):
@@ -218,12 +232,12 @@ class TestCommandStatement(OpenpilotTestCase):
     # controlsd across the restart: what it kept from the first process covers nothing of the second, and back
     proofs = CommandProofs()
     for statement, _ in old[-2:]:
-      proofs.add(statement.modelDataV2SP)
-    assert not proofs.free_of_blendful(new[0][1].modelV2)
+      proofs.add(statement)
+    assert not proofs.free_of_blendful(new[0][1].modelV2, new[0][1].logMonoTime)
     proofs = CommandProofs()
     for statement, _ in new[-2:]:
-      proofs.add(statement.modelDataV2SP)
-    assert not any(proofs.free_of_blendful(published.modelV2) for _, published in old)
+      proofs.add(statement)
+    assert not any(proofs.free_of_blendful(published.modelV2, published.logMonoTime) for _, published in old)
     # the other way: clean, restarted into Blendful
     settings.values[BLENDFUL_KEY], settings.values[CENTERING_KEY] = True, False
     third = ModelProcess(TINYGRAD, settings=settings, first_frame=1)
@@ -244,3 +258,61 @@ class TestCommandStatement(OpenpilotTestCase):
         assert statement.logMonoTime < published.logMonoTime
         assert accepted(statement, published)
         assert not accepted(statement, later)
+
+  def test_a_process_restarted_into_blendful_that_reuses_a_frame_is_not_covered_by_what_was_said_before(self):
+    # A process that never ran Blendful said none about frame 500. It is replaced by one running Blendful, which
+    # publishes frame 500 again with the same frame timestamp and, centered in its lane, the same curvature.
+    # controlsd reads that command before the new process's own statement: the old statement must not cover it.
+    for runtime in (TINYGRAD, STOCK):
+      clean = ModelProcess(runtime, settings=Settings(blendful=False, centering=True), first_frame=499)
+      clean.frame(center=0.0)
+      said, first = clean.frame(center=0.0)
+      assert said.modelDataV2SP.command.laneCorrection == "none" and accepted(said, first)
+      blendful = ModelProcess(TINYGRAD, settings=Settings(blendful=True, centering=False), first_frame=500)
+      own, second = blendful.frame(center=0.0)
+      assert blendful.blendful_enabled and own.modelDataV2SP.command.laneCorrection == "blendful"
+      same = ("frameId", "timestampEof")
+      assert all(getattr(second.modelV2, f) == getattr(first.modelV2, f) for f in same)
+      assert second.modelV2.action.desiredCurvature == first.modelV2.action.desiredCurvature == 0.0
+      assert second.logMonoTime > first.logMonoTime, "the same contents, in a message made later"
+      proofs = CommandProofs()
+      proofs.add(said)
+      assert proofs.free_of_blendful(first.modelV2, first.logMonoTime)
+      for _ in range(5):  # read on five control frames before anything new is said
+        assert not proofs.free_of_blendful(second.modelV2, second.logMonoTime)
+      proofs.add(own)
+      assert not proofs.free_of_blendful(second.modelV2, second.logMonoTime)
+
+  def test_what_an_older_build_says_covers_nothing(self):
+    # The build before this one named the frame, the frame timestamp and the curvature, but not the message. One
+    # from before any of this says nothing about its commands. Neither is taken as leave to add lane centering,
+    # from either runtime, with Blendful never having run.
+    for runtime, says in itertools.product((STOCK, TINYGRAD), (UNNAMED, NOTHING)):
+      with self.subTest(runtime=runtime, says=says):
+        process = ModelProcess(runtime, settings=Settings(blendful=False, centering=True), says=says)
+        frames = process.run(100, center=0.3, command=0.001) + process.run(20, v_ego=0.1) + process.run(20, v_ego=3.0)
+        assert not process.history.blendful
+        for statement, published in frames:
+          assert statement.valid and statement.logMonoTime < published.logMonoTime
+          assert statement.modelDataV2SP.command.logMonoTime == 0
+          assert statement.modelDataV2SP.command.laneCorrection == ("none" if says == UNNAMED else "unknown")
+          if says == UNNAMED:
+            assert statement.modelDataV2SP.command.frameId == published.modelV2.frameId
+          assert not accepted(statement, published)
+        # and nothing held from such a build covers a command of this one
+        current = ModelProcess(runtime, settings=Settings(blendful=False, centering=True), first_frame=process.frame_id - 1)
+        own, published = current.frame(v_ego=3.0)
+        proofs = CommandProofs()
+        proofs.add(frames[-1][0])
+        assert not proofs.free_of_blendful(published.modelV2, published.logMonoTime)
+        assert accepted(own, published)
+
+  def test_a_frame_the_model_marks_invalid_carries_no_usable_statement(self):
+    for runtime in (TINYGRAD, STOCK):
+      process = ModelProcess(runtime)
+      statement, published = process.frame(center=0.3)
+      builder = statement.as_builder()
+      builder.valid = False  # what both loops send with a frame whose modelV2 is not valid
+      proofs = CommandProofs()
+      proofs.add(builder.as_reader())
+      assert not proofs.free_of_blendful(published.modelV2, published.logMonoTime)

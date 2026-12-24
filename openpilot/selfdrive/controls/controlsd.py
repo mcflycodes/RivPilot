@@ -148,7 +148,8 @@ class Controls(ControlsExt):
     # so it is treated like an invalid model: centering resets and passes the command through.
     centering_valid = bool(self.sm.all_checks(['modelV2'])) and not self.sm.valid['lateralManeuverPlan']
     self.desired_curvature, curvature_limited = self.lateral_target(new_desired_curvature, model_v2, CS, CC.latActive,
-                                                                    centering_valid, self.desired_curvature, lp.roll)
+                                                                    centering_valid, self.desired_curvature, lp.roll,
+                                                                    self.sm.logMonoTime['modelV2'])
     lat_delay, _ = lateral_timing(self.CP.brand, CS.vEgo, self.sm["lateralDelay"].lateralDelay)
 
     actuators.curvature = self.desired_curvature

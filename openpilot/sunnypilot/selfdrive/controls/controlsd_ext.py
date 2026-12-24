@@ -67,16 +67,18 @@ class ControlsExt(ModelStateBase):
     before the command it is about, so the one about whichever command was just read has already been sent."""
     msg = messaging.recv_one_or_none(self._command_proof_sock)
     if msg is not None:
-      self.command_proofs.add(msg.modelDataV2SP)
+      self.command_proofs.add(msg)  # the whole event: its envelope is part of what is checked
 
   def lateral_target(self, command: float, model_v2, CS, lat_active: bool, model_valid: bool,
-                     prev_curvature: float, roll: float) -> tuple[float, bool]:
+                     prev_curvature: float, roll: float, command_log_mono_time: int = 0) -> tuple[float, bool]:
     """Everything controlsd applies between selecting the command and steering to it: lane centering, then
     the curvature limits. The correction goes in before clip_curvature, so the jerk, lateral acceleration and
     curvature limits bound the sum, and everything downstream (the car port and the panda) sees one command.
-    Lane centering is added only to a command the model process has said holds nothing of Blendful. Any other
-    is treated like a frame with no valid model: nothing is added and what was being added is dropped at once."""
-    centering_valid = model_valid and self.command_proofs.free_of_blendful(model_v2)
+    Lane centering is added only to a command the model process has said holds nothing of Blendful, naming the
+    very message it was read from: `command_log_mono_time` is that modelV2 event's log time. Any other is
+    treated like a frame with no valid model: nothing is added and what was being added is dropped at once.
+    The driver-steering hold-off still runs on such a frame, as on any other."""
+    centering_valid = model_valid and self.command_proofs.free_of_blendful(model_v2, command_log_mono_time)
     target = shaped_target(command, self.lane_centering, model_v2, CS, lat_active, centering_valid)
     return clip_curvature(CS.vEgo, prev_curvature, target, roll)
 

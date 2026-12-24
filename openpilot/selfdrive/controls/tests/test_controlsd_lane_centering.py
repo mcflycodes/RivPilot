@@ -6,6 +6,10 @@ real controlsd step with real messages and check where the correction enters and
 import dataclasses
 import itertools
 import math
+import os
+import struct
+import subprocess
+import sys
 import time
 from typing import cast
 from collections import defaultdict
@@ -27,7 +31,7 @@ from openpilot.selfdrive.controls.lib.drive_helpers import MAX_LATERAL_ACCEL_NO_
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import (CENTER_ERROR_DEADBAND, CURVE_MAX_LAT_ACCEL, DEFAULT_GAIN,
                                                                           LOOKAHEAD_MAX, MAX_RAW_CORRECTION, PARAM_KEYS, SMOOTH_TAU,
                                                                           STEER_HOLD_OFF)
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, CommandHistory, publish_command, stamp_command
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, CommandHistory, LaneCorrection, publish_command, stamp_command
 
 SERVICES = ('lateralDelay', 'vehicleParameters', 'lateralTorqueParameters', 'modelV2', 'selfdriveState', 'extrinsicsCalibration',
             'deviceMotion', 'longitudinalPlan', 'lateralManeuverPlan', 'carState', 'carOutput', 'driverMonitoringState',
@@ -48,15 +52,23 @@ class FakeSubMaster:
     self.recv_frame = defaultdict(int)
     self.checks = True
     self.model_frames = 0
+    self.log_time = 1_000_000_000  # of the newest modelV2 made here: each a message of its own, later than the last
+    self.live: messaging.SubMaster | None = None  # a real one for modelV2, when a real process is publishing it
 
   def __getitem__(self, service):
+    if service == 'modelV2' and self.live is not None and self.live.recv_frame['modelV2'] > 0:
+      return self.live['modelV2']
     return getattr(self.msgs[service], service)
 
   def all_checks(self, services=None):
     return self.checks
 
   def update(self, timeout=0):
-    pass
+    if self.live is not None:
+      self.live.update(0)
+      if self.live.recv_frame['modelV2'] > 0:
+        self.logMonoTime['modelV2'] = self.live.logMonoTime['modelV2']
+        self.valid['modelV2'] = self.live.valid['modelV2']
 
 
 def set_model(sm, path_y=0.0, left=-1.8, right=1.8, prob=0.95, command=0.0, lane_change=log.LaneChangeState.off, curvature=0.0,
@@ -64,8 +76,9 @@ def set_model(sm, path_y=0.0, left=-1.8, right=1.8, prob=0.95, command=0.0, lane
   """A lane with its lines at `left` and `right` and the model's path at `path_y`, straight unless given a
   `curvature` to bend with. Openpilot frame: y is positive to the right, so a negative path_y is a path left of
   the lane's middle. `left_prob` and `right_prob` set how far each line is believed when they are to differ.
-  A new model frame each time, said to hold nothing of Blendful as a model process that never ran it says:
-  `blendful_history` for one that has run it, `stamped=False` for a command nothing is said about."""
+  A new model frame each time, in a new message with a log time of its own, said to hold nothing of Blendful as a
+  model process that never ran it says: `blendful_history` for one that has run it, `stamped=False` for a command
+  nothing is said about."""
   bend = [curvature / 2 * x ** 2 for x in X_IDXS]
   model = sm['modelV2']
   lines = model.init('laneLines', 4)
@@ -82,8 +95,19 @@ def set_model(sm, path_y=0.0, left=-1.8, right=1.8, prob=0.95, command=0.0, lane
   sm.model_frames += 1
   model.frameId = sm.model_frames
   model.timestampEof = sm.model_frames * 50_000_000
+  sm.log_time += 50_000_000
+  sm.msgs['modelV2'].logMonoTime = sm.logMonoTime['modelV2'] = sm.log_time
   if stamped:
-    stamp_command(sm['modelDataV2SP'], model, blendful_history)
+    said = sm.msgs['modelDataV2SP']
+    said.valid = True
+    said.logMonoTime = sm.log_time - 1  # logged before its command
+    stamp_command(said.modelDataV2SP, model, sm.log_time, blendful_history)
+
+
+def read(sm, model_v2_msg):
+  """The SubMaster holding that modelV2 message: its contents, and the log time it was published with."""
+  sm.msgs['modelV2'] = model_v2_msg
+  sm.logMonoTime['modelV2'] = model_v2_msg.logMonoTime
 
 
 def one_line(sm, side, near=0.5, far=3.5, far_edge=None, far_prob=0.3, **kwargs):
@@ -133,7 +157,7 @@ def make_controls(rivian=True, angle=True, statements=True, **settings):
   step = controls.state_control
 
   def state_control():
-    controls.command_proofs.add(sm['modelDataV2SP'])  # what Controls.update receives, once per control frame
+    controls.command_proofs.add(sm.msgs['modelDataV2SP'])  # what Controls.update receives, once per control frame
     return step()
   if statements:  # without: the test sends them itself, through the socket Controls.update reads
     controls.state_control = state_control  # type: ignore[method-assign]
@@ -164,6 +188,39 @@ def run(controls, frames=SETTLE):
     assert CC.actuators.curvature == np.float32(controls.desired_curvature)  # the field is 32 bit
     out.append(controls.desired_curvature)
   return out
+
+
+REUSED_FRAME = 500
+
+
+def model_process(blendful: bool, first_command_alone: bool) -> None:
+  """A model process of its own, for a test that runs one for real: it publishes the same frame id, frame timestamp
+  and curvature twenty times a second, each time in a new message, through the real publishing code, until its
+  parent is gone. `blendful` is one that has run Blendful. With `first_command_alone` its first command goes out
+  with no statement, as when the statement is lost on the way: a subscriber that finds a new publisher after the
+  statement was sent and before the command was gets exactly that."""
+  parent = os.getppid()
+  pm = messaging.PubMaster(['modelDataV2SP', 'modelV2'])
+  time.sleep(0.5)  # a subscriber finds a publisher that has just started on its next read
+  history = CommandHistory()
+  history.note(blendful, 0.0)
+  frames = FakeSubMaster()
+  alone = first_command_alone
+  while os.getppid() == parent:
+    frames.model_frames = REUSED_FRAME - 1
+    set_model(frames, path_y=-0.3, command=0.0004, stamped=False)
+    command = frames.msgs['modelV2'].as_reader().as_builder()
+    command.logMonoTime = int(time.monotonic() * 1e9)
+    command.valid = True
+    said = messaging.new_message('modelDataV2SP')
+    said.valid = command.valid
+    if alone:
+      pm.send('modelV2', command)
+      time.sleep(1.0)
+    else:
+      publish_command(pm, command, said, history)
+      time.sleep(0.05)
+    alone = False
 
 
 def stock(sm, frames=SETTLE, start=0.0):
@@ -314,8 +371,11 @@ class TestControlsdLaneCentering(OpenpilotTestCase):
     def disengaged(sm, on):
       sm['selfdriveState'].active = not on
 
+    def nothing_said(sm, on):
+      set_model(sm, path_y=-0.3, stamped=not on)  # a command the model process has said nothing about
+
     hold = round(STEER_HOLD_OFF / DT_CTRL)
-    for case in (blinker, lane_change, slow, invalid, disengaged):
+    for case in (blinker, lane_change, slow, invalid, disengaged, nothing_said):
       with self.subTest(case=case.__name__):
         controls, sm = make_controls(LaneCenteringEnabled=True)
         set_model(sm, path_y=-0.3)
@@ -781,7 +841,7 @@ class TestCommandExclusion(OpenpilotTestCase):
   def test_statement_about_the_frame_before_does_not_cover_the_next_command(self):
     controls, sm = make_controls(statements=False)
     self.offset(sm)
-    controls.command_proofs.add(sm['modelDataV2SP'])
+    controls.command_proofs.add(sm.msgs['modelDataV2SP'])
     run(controls, 5)
     assert controls.lane_centering.correction > 0.0
     self.offset(sm, stamped=False)  # the next command is read before anything about it has arrived
@@ -793,33 +853,34 @@ class TestCommandExclusion(OpenpilotTestCase):
     # the one about N is still there, and still only about N.
     controls, sm = make_controls(statements=False)
     self.offset(sm)
-    controls.command_proofs.add(sm['modelDataV2SP'])
+    controls.command_proofs.add(sm.msgs['modelDataV2SP'])
     run(controls, 5)
     command_n = sm.msgs['modelV2'].as_reader().as_builder()
     self.offset(sm)
-    controls.command_proofs.add(sm['modelDataV2SP'])  # N+1's statement is in
-    sm.msgs['modelV2'] = command_n  # the SubMaster has not read N+1 itself yet
+    controls.command_proofs.add(sm.msgs['modelDataV2SP'])  # N+1's statement is in
+    read(sm, command_n)  # the SubMaster has not read N+1 itself yet
     run(controls, 1)
     assert controls.lane_centering.correction > 0.0
     # and a statement about N+1 that says Blendful does not reach back to N, nor does N's reach forward to N+1
     controls, sm = make_controls(statements=False)
     self.offset(sm)
-    controls.command_proofs.add(sm['modelDataV2SP'])
+    controls.command_proofs.add(sm.msgs['modelDataV2SP'])
     run(controls, 5)
     command_n = sm.msgs['modelV2'].as_reader().as_builder()
     self.offset(sm, blendful_history=True)
-    controls.command_proofs.add(sm['modelDataV2SP'])
-    command_n1, sm.msgs['modelV2'] = sm.msgs['modelV2'], command_n
+    controls.command_proofs.add(sm.msgs['modelDataV2SP'])
+    command_n1 = sm.msgs['modelV2']
+    read(sm, command_n)
     run(controls, 1)
     assert controls.lane_centering.correction > 0.0
-    sm.msgs['modelV2'] = command_n1
+    read(sm, command_n1)
     run(controls, 1)
     assert controls.lane_centering.correction == 0.0
 
   def test_a_command_that_differs_from_the_one_named_is_stock(self):
     controls, sm = make_controls(statements=False)
     self.offset(sm)
-    controls.command_proofs.add(sm['modelDataV2SP'])
+    controls.command_proofs.add(sm.msgs['modelDataV2SP'])
     run(controls, 5)
     assert controls.lane_centering.correction > 0.0
     # same frame, another curvature: not the command the statement is about
@@ -894,9 +955,10 @@ class TestCommandExclusion(OpenpilotTestCase):
 
     def model_frame(frame, **kwargs):
       sp_send = messaging.new_message('modelDataV2SP')
+      sp_send.valid = True
       sm.model_frames = frame - 1
       self.offset(sm, stamped=False, **kwargs)
-      publish_command(pm, sm.msgs['modelV2'].as_reader().as_builder(), sp_send, history.blendful)  # a copy: sent once
+      publish_command(pm, sm.msgs['modelV2'].as_reader().as_builder(), sp_send, history)  # a copy: sent once
 
     def control_frame():
       controls.update()
@@ -905,7 +967,7 @@ class TestCommandExclusion(OpenpilotTestCase):
     def wait_for(frame):
       for _ in range(200):
         controls.update()
-        if any(kept[0] == frame for kept in controls.command_proofs._proofs):
+        if any(kept[1] == frame for kept in controls.command_proofs._proofs):
           return
         time.sleep(0.01)
       raise AssertionError("statement not received")
@@ -945,8 +1007,8 @@ class TestCommandExclusion(OpenpilotTestCase):
           set_model(sm, path_y=-0.3, stamped=False)
           statement, published = process.frame(v_ego=V_EGO, center=0.3, command=0.0004,
                                                model_v2_send=sm.msgs['modelV2'].as_reader().as_builder())
-          controls.command_proofs.add(statement.modelDataV2SP)  # sent first, so already received
-          sm.msgs['modelV2'] = published.as_builder()
+          controls.command_proofs.add(statement)  # sent first, so already received
+          read(sm, published.as_builder())
           for _ in range(5):
             run(controls, 1)
             if corrected:
@@ -975,6 +1037,233 @@ class TestCommandExclusion(OpenpilotTestCase):
         assert sock.reads == [True] * n
       run(controls, 3)
       assert len(sock.reads) == 3
+
+
+  def test_a_process_restarted_into_blendful_that_reuses_the_frame_is_stock_before_it_has_said_so(self):
+    # A model process that never ran Blendful, lane centering built up on its commands. It is replaced by one that
+    # runs Blendful and publishes the same frame id, frame timestamp and curvature again, in a message of its own,
+    # and that command is read before the new process's statement arrives. What was said about the first message
+    # does not cover the second: nothing is added on that very frame, nor on any after.
+    controls, sm = make_controls(statements=False)
+    for _ in range(SETTLE):
+      self.offset(sm)
+      controls.command_proofs.add(sm.msgs['modelDataV2SP'])
+      run(controls, 1)
+    assert controls.lane_centering.active and controls.lane_centering.correction > 0.0
+    model = sm['modelV2']
+    before = (model.frameId, model.timestampEof, struct.pack('<f', model.action.desiredCurvature), sm.logMonoTime['modelV2'])
+    sm.model_frames -= 1
+    self.offset(sm, stamped=False)  # the new process's command, nothing of its own said yet
+    model = sm['modelV2']
+    after = (model.frameId, model.timestampEof, struct.pack('<f', model.action.desiredCurvature), sm.logMonoTime['modelV2'])
+    assert after[:3] == before[:3] and after[3] > before[3], "the same contents, published again later"
+    held = list(controls.command_proofs._proofs)
+    assert any(kept[1:4] == after[:3] and kept[4] == int(LaneCorrection.none) for kept in held), "and a clean statement names them"
+    prev = controls.desired_curvature
+    for _ in range(5):
+      assert run(controls, 1)[0] == stock(sm, 1, prev)[0]
+      assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.active
+      prev = controls.desired_curvature
+    # its own statement, late: it has run Blendful
+    said = sm.msgs['modelDataV2SP']
+    said.logMonoTime = sm.log_time - 1
+    stamp_command(said.modelDataV2SP, sm['modelV2'], sm.log_time, True)
+    controls.command_proofs.add(said)
+    run(controls, 5)
+    assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.active
+
+  def test_a_command_read_without_its_log_time_is_stock(self):
+    controls, sm = make_controls()
+    for _ in range(50):
+      self.offset(sm)
+      run(controls, 1)
+    assert controls.lane_centering.correction > 0.0
+    target, _ = controls.lateral_target(0.0004, sm['modelV2'], sm['carState'], True, True, controls.desired_curvature, 0.0)
+    assert controls.lane_centering.correction == 0.0, "a caller that does not say which message it read gets nothing"
+    assert target == clip_curvature(V_EGO, controls.desired_curvature, 0.0004, 0.0)[0]
+    # and one whose SubMaster has no log time for the command
+    controls, sm = make_controls()
+    for _ in range(50):
+      self.offset(sm)
+      sm.logMonoTime['modelV2'] = 0
+      run(controls, 1)
+    assert controls.lane_centering.correction == 0.0
+
+  def test_a_statement_event_that_does_not_hold_up_is_stock(self):
+    for name in ("not valid", "no log time", "logged after its command"):
+      with self.subTest(name):
+        controls, sm = make_controls(statements=False)
+        for frame in range(100):
+          self.offset(sm)
+          said = sm.msgs['modelDataV2SP']
+          if frame >= 50:
+            if name == "not valid":
+              said.valid = False
+            else:
+              said.logMonoTime = 0 if name == "no log time" else sm.log_time + 1
+          controls.command_proofs.add(said)
+          run(controls, 1)
+          assert (controls.lane_centering.correction > 0.0) == (frame < 50)
+
+  def test_driver_steering_while_nothing_is_said_still_holds_centering_off_afterwards(self):
+    # The driver takes the wheel during a stretch of commands the model process has said nothing about, and lets
+    # go inside it. The hold-off after the driver steers is armed and counted on those frames like on any other:
+    # when the statements are back, centering stays out for what is left of it, counted from the release.
+    hold = round(STEER_HOLD_OFF / DT_CTRL)
+    for unsaid_after_release in (0, 30, hold + 20):
+      with self.subTest(unsaid_after_release=unsaid_after_release):
+        controls, sm = make_controls()
+        for _ in range(SETTLE):
+          self.offset(sm)
+          run(controls, 1)
+        assert controls.lane_centering.active
+        sm['carState'].steeringPressed = True
+        for _ in range(20):
+          self.offset(sm, stamped=False)
+          run(controls, 1)
+          assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.active
+        sm['carState'].steeringPressed = False
+        for _ in range(unsaid_after_release):
+          self.offset(sm, stamped=False)
+          run(controls, 1)
+          assert controls.lane_centering.correction == 0.0
+        for _ in range(max(hold - unsaid_after_release, 0)):
+          self.offset(sm)
+          run(controls, 1)
+          assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.active, "still held off"
+        self.offset(sm)
+        run(controls, 1)
+        assert controls.lane_centering.active, "the frame after the last of the hold-off"
+        # and without the press, the same stretch holds nothing off once it is over
+        controls, sm = make_controls()
+        for _ in range(SETTLE):
+          self.offset(sm)
+          run(controls, 1)
+        for _ in range(20 + unsaid_after_release):
+          self.offset(sm, stamped=False)
+          run(controls, 1)
+        self.offset(sm)
+        run(controls, 1)
+        assert controls.lane_centering.active
+
+  def test_what_an_older_build_says_is_stock_from_either_runtime(self):
+    # A model process of the build before this one, which named the frame but not the message, and one from before
+    # it said anything: controlsd adds nothing to their commands, with lane centering on and Blendful never run.
+    from openpilot.sunnypilot.modeld_v2.tests.test_command_statement import NAMED, NOTHING, STOCK, TINYGRAD, UNNAMED, ModelProcess, Settings
+    for runtime, says in itertools.product((STOCK, TINYGRAD), (UNNAMED, NOTHING, NAMED)):
+      with self.subTest(runtime=runtime, says=says):
+        process = ModelProcess(runtime, settings=Settings(blendful=False, centering=True), says=says)
+        controls, sm = make_controls(statements=False)
+        assert controls.lane_centering.enabled
+        for _ in range(60):
+          set_model(sm, path_y=-0.3, stamped=False)
+          statement, published = process.frame(v_ego=V_EGO, center=0.3, command=0.0004,
+                                               model_v2_send=sm.msgs['modelV2'].as_reader().as_builder())
+          controls.command_proofs.add(statement)
+          read(sm, published.as_builder())
+          for _ in range(5):
+            prev = controls.desired_curvature
+            out = run(controls, 1)
+            if says == NAMED:
+              assert controls.lane_centering.correction > 0.0
+            else:
+              assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.active
+              assert out == stock(sm, 1, prev)
+        assert not process.history.blendful
+
+  def test_a_real_model_process_then_one_restarted_into_blendful(self):
+    # Nothing arranged between the two sides: a model process of its own publishes twenty times a second through the
+    # real sockets, and controlsd reads the command through a real SubMaster and the statement from its own socket,
+    # a hundred times a second. Lane centering comes on for a process that never ran Blendful. That process is then
+    # replaced by one that has, publishing the same frame id, frame timestamp and curvature, whose first command
+    # arrives with no statement of its own: nothing is added to any command of the second process.
+    controls, sm = make_controls(statements=False)
+    sm.live = messaging.SubMaster(['modelV2'])
+    processes = []
+
+    def start(blendful, first_command_alone):
+      code = ("from openpilot.selfdrive.controls.tests.test_controlsd_lane_centering import model_process; " +
+              f"model_process({blendful!r}, {first_command_alone!r})")
+      processes.append(subprocess.Popen([sys.executable, "-c", code], env=dict(os.environ)))
+      return processes[-1]
+
+    def stop(process):
+      process.terminate()
+      process.wait(10)
+
+    def control_frame():
+      controls.update()
+      run(controls, 1)
+      time.sleep(DT_CTRL)
+      return sm.logMonoTime['modelV2'], controls.lane_centering.correction
+
+    try:
+      clean = start(False, False)
+      deadline = time.monotonic() + 60
+      while not (controls.lane_centering.active and controls.lane_centering.correction > 1e-5):
+        assert time.monotonic() < deadline, "lane centering never came on for a real, clean model process"
+        assert clean.poll() is None
+        control_frame()
+      assert sm['modelV2'].frameId == REUSED_FRAME and sm.live.recv_frame['modelV2'] > 0
+      stop(clean)
+      for _ in range(20):  # whatever it still had on the way
+        control_frame()
+      restarted = time.monotonic_ns()
+      start(True, True)
+      held, first, second_process = None, None, []
+      deadline = time.monotonic() + 60
+      while len({log_time for log_time, _ in second_process}) < 10:
+        assert time.monotonic() < deadline, "nothing arrived from the second model process"
+        before = list(controls.command_proofs._proofs)
+        log_time, correction = control_frame()
+        if log_time > restarted:
+          if first is None:
+            held, first = before, log_time
+          second_process.append((log_time, correction))
+          assert sm['modelV2'].frameId == REUSED_FRAME
+    finally:
+      for process in processes:
+        if process.poll() is None:
+          process.kill()
+          process.wait(10)
+    assert all(correction == 0.0 for _, correction in second_process), "lane centering on a command of a process running Blendful"
+    assert not controls.lane_centering.active
+    # the first of them was read while a clean statement naming the same frame, timestamp and curvature was held,
+    # and nothing about that message itself
+    model = sm['modelV2']
+    contents = (model.frameId, model.timestampEof, struct.pack('<f', model.action.desiredCurvature))
+    assert held is not None and any(kept[1:4] == contents and kept[4] == int(LaneCorrection.none) for kept in held)
+    assert not any(kept[0] == first for kept in held)
+    assert any(kept[4] == int(LaneCorrection.blendful) for kept in controls.command_proofs._proofs), "its statements did arrive after"
+
+  def test_a_replay_that_gives_a_step_one_log_time_keeps_the_statement_naming_its_command(self):
+    from openpilot.selfdrive.test.process_replay.process_replay import retimed
+    from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CommandProofs
+    sm = FakeSubMaster()
+    self.offset(sm)
+    command, said = sm.msgs['modelV2'].as_reader(), sm.msgs['modelDataV2SP'].as_reader()
+    other = messaging.new_message('drivingModelData').as_reader()
+    for blendful in (False, True):
+      about = said.as_builder()
+      about.modelDataV2SP.command.laneCorrection = "blendful" if blendful else "none"
+      out = retimed([about.as_reader(), command, other], 7_000_000_000)
+      assert [m.which() for m in out] == ['modelDataV2SP', 'modelV2', 'drivingModelData']
+      assert all(m.logMonoTime == 7_000_000_000 for m in out)
+      assert out[0].modelDataV2SP.command.logMonoTime == 7_000_000_000
+      proofs = CommandProofs()
+      proofs.add(out[0])
+      assert proofs.free_of_blendful(out[1].modelV2, out[1].logMonoTime) == (not blendful)
+    # one that named no message, or another one, is not made to name this one
+    for names in (0, command.logMonoTime - 1):
+      about = said.as_builder()
+      about.modelDataV2SP.command.logMonoTime = names
+      out = retimed([about.as_reader(), command], 7_000_000_000)
+      assert out[0].modelDataV2SP.command.logMonoTime == names
+      proofs = CommandProofs()
+      proofs.add(out[0])
+      assert not proofs.free_of_blendful(out[1].modelV2, out[1].logMonoTime)
+    # and a step with no command in it leaves its statement alone
+    assert retimed([said], 7_000_000_000)[0].modelDataV2SP.command.logMonoTime == command.logMonoTime
 
 
 class TestThroughThePanda(OpenpilotTestCase):

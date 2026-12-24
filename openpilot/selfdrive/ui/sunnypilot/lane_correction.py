@@ -8,7 +8,7 @@ turn the other off for the driver. With both stored on, neither is running, and 
 Other cars are not touched by any of this: lane centering is not shown there and Blendful is as before.
 """
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, CENTERING_KEY, in_conflict, may_turn_on, other
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, CENTERING_KEY, in_conflict, may_turn_on, other, turn_on
 
 NAMES = {BLENDFUL_KEY: "Blendful", CENTERING_KEY: "Lane Centering"}
 CONFLICT = "Blendful and Lane Centering are both on, so neither is running. Turn one of them off."
@@ -58,10 +58,15 @@ def refused(key: str, turning_on: bool) -> bool:
 def press(key: str, state: bool) -> bool:
   """A switch was pressed to `state`. Called before the switch stores its own value, and returns what the switch
   has to show. On a Rivian a press that may not go through leaves what is stored as it was, and one that does is
-  stored here, at once, so that a press on the other switch straight after is judged against it."""
+  stored here, at once, so that a press on the other switch straight after is judged against it. Turning one on
+  goes through turn_on: whether the truck is still parked and whether the other is off are read under the lock a
+  remote write takes for the same thing, so a screen and a remote write cannot each turn theirs on."""
   if not is_rivian():
     return state
   if refused(key, state):
     return stored_on(key)
-  ui_state.params.put_bool(key, state, block=True)
-  return state
+  if state:
+    turn_on(ui_state.params, key, ui_state.is_offroad)
+    return stored_on(key)
+  ui_state.params.put_bool(key, False, block=True)
+  return False

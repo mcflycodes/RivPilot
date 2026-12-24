@@ -1,6 +1,10 @@
 """RivPilot: the Blendful and lane centering switches on the device's own screens. On a Rivian they are chosen one
 at a time, while parked, and neither screen turns the other one off for the driver. Other cars are as before."""
+import base64
+import multiprocessing
 import os
+import threading
+import time
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -12,6 +16,7 @@ import raylib_nb as rl
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.ui.sunnypilot import lane_correction
+from openpilot.sunnypilot.sunnylink.parked_only import RemoteWriteRefused
 from openpilot.system.ui.lib.application import MousePos
 
 BLENDFUL, CENTERING = "Blendful", "LaneCenteringEnabled"
@@ -33,6 +38,48 @@ class Store:
 
   def __getattr__(self, name):
     return getattr(self.params, name)
+
+
+def press_on_a_screen(key, barrier, results):
+  """A process of its own, as the device's screens are: a press that turns `key` on. Its write is held, after all it
+  read, until the other process is at its own write too, or for as long as the barrier allows."""
+  from openpilot.selfdrive.ui.ui_state import ui_state
+  with held_before_writing(barrier) as together:
+    shown = lane_correction.press(key, True)
+  results.put(("screen", shown, ui_state.params.get(key), list(together)))
+
+
+def remote_write(key, barrier, results):
+  """A process of its own, as the remote settings service is: a save that turns `key` on, held the same way."""
+  from openpilot.sunnypilot.sunnylink.athena import sunnylinkd
+  with held_before_writing(barrier) as together:
+    try:
+      sunnylinkd.saveParams({key: base64.b64encode(b"1").decode()})
+      saved = True
+    except RemoteWriteRefused:
+      saved = False
+  results.put(("remote", saved, Params().get(key), list(together)))
+
+
+class held_before_writing:
+  def __init__(self, barrier):
+    self.barrier, self.together, self.real = barrier, [], Params.put_bool
+
+  def __enter__(self):
+    def put_bool(params, key, value, block=False):
+      if value and key in (BLENDFUL, CENTERING):
+        try:
+          self.barrier.wait()
+          self.together.append(True)
+        except threading.BrokenBarrierError:
+          self.together.append(False)
+      self.real(params, key, value, block)
+    self.patcher = patch.object(Params, "put_bool", put_bool)
+    self.patcher.start()
+    return self.together
+
+  def __exit__(self, *exc):
+    self.patcher.stop()
 
 
 class Screen:
@@ -237,3 +284,56 @@ class TestLaneCorrectionSettings(OpenpilotTestCase):
           screen.update()
           assert not screen.shown(BLENDFUL) and not screen.enabled(BLENDFUL)
           assert self.stored() == (True, True)
+
+  def test_a_press_and_a_remote_write_that_would_both_have_found_the_other_off(self):
+    # A press on one switch while the remote settings service turns the other on, each in a process of its own and
+    # each held at its write until the other is at its own. Both read the other as off beforehand. They are never
+    # at their writes together, only one is stored, and the one that lost shows and reports what is stored.
+    from opendbc.car.structs import car
+    self.params.put("CarParamsPersistent", car.CarParams.new_message(brand="rivian").to_bytes(), block=True)
+    self.params.put_bool("IsOffroad", True, block=True)
+    ctx = multiprocessing.get_context("fork")
+    for on_screen, remote in ((CENTERING, BLENDFUL), (BLENDFUL, CENTERING)) * 2:
+      self.store(False, False)
+      barrier, results = ctx.Barrier(2, timeout=0.3), ctx.Queue()
+      processes = [ctx.Process(target=press_on_a_screen, args=(on_screen, barrier, results)),
+                   ctx.Process(target=remote_write, args=(remote, barrier, results))]
+      for process in processes:
+        process.start()
+      got = {who: (accepted, stored, together) for who, accepted, stored, together in (results.get(timeout=30) for _ in processes)}
+      for process in processes:
+        process.join(10)
+      assert sorted((got["screen"][0], got["remote"][0])) == [False, True], got
+      assert self.params.get(on_screen) is got["screen"][0] and self.params.get(remote) is got["remote"][0]
+      assert not (self.params.get(BLENDFUL) and self.params.get(CENTERING))
+      assert got["screen"][2] + got["remote"][2] == [False], "the two were at their writes together"
+
+  def test_a_press_made_while_the_settings_are_being_changed_elsewhere_stores_nothing(self):
+    from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction as core
+    for key in (BLENDFUL, CENTERING):
+      self.store(False, False)
+      with patch.object(core, "LOCK_TIMEOUT", 0.05), core.selection_lock(self.params):
+        assert lane_correction.press(key, True) is False
+        assert self.params.get(key) is False
+        self.params.put_bool(key, True, block=True)
+        assert lane_correction.press(key, False) is False and self.params.get(key) is False, "turning one off waits for nobody"
+      assert lane_correction.press(key, True) is True and self.params.get(key) is True
+
+  def test_a_drive_that_starts_while_a_press_waits_its_turn(self):
+    from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction as core
+    self.store(False, False)
+    held = threading.Event()
+
+    def another_writer():
+      with core.selection_lock(self.params):
+        held.set()
+        time.sleep(0.2)
+        self.ui_state.started = True  # the drive starts while the press is waiting
+
+    thread = threading.Thread(target=another_writer)
+    thread.start()
+    assert held.wait(5)
+    assert lane_correction.press(CENTERING, True) is False
+    thread.join(5)
+    assert self.params.get(CENTERING) is False and self.params.get(BLENDFUL) is False
+

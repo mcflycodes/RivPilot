@@ -195,10 +195,15 @@ restore:
   [RIVIAN_LANE_CENTERING.md](../../../../docs/RIVIAN_LANE_CENTERING.md)). `saveParams` refuses, whole and before
   anything is written, a request that would leave both on: a value written, or stored where the request does not
   write it, counts as on unless it is a plain off. It does not turn the other one off. Turning either off is
-  always saved, and when one request turns one off and the other on, the off is written first. The car is the
-  `brand` capability, as on the page; a brand that cannot be read is treated as a Rivian, and a device that has not
-  met a car yet is not. A backup restore is not judged this way: it puts back what the backup holds, and a backup
-  with both on leaves both on and neither running until one is turned off.
+  always saved, whatever model is selected, and when one request turns one off and the other on, the off is
+  written first. The one turned on is stored by `lane_correction.turn_on`, under a lock file beside the params
+  store's own that the device's screens take for the same thing: the drive state and the other setting are read
+  and this one is stored with no other such writer in between, so a screen and a remote write cannot each find the
+  other off and both store theirs. A write that cannot get its turn within a second saves nothing from that key
+  on and says so. The car is the `brand` capability, as on the page; a brand that cannot be read is treated as a
+  Rivian, and a device that has not met a car yet is not. On any other car, and for a request that names neither
+  setting, the request is written as it came, in its own order. A backup restore is not judged this way: it puts
+  back what the backup holds, and a backup with both on leaves both on and neither running until one is turned off.
 - While the device is onroad, such a write is allowed only if its rules pass without `offroad_only`, evaluated
   against current params and the capabilities `getParamsMetadata` sends. Example: the torque override values may
   change while driving when live torque override is on. A rule the device cannot evaluate (`not_engaged`, an unknown

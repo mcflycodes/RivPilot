@@ -484,13 +484,15 @@ struct ModelDataV2SP @0xa1680744031fdb2d {
   }
 
   # RivPilot: what the steering command of one model frame (modelV2.action.desiredCurvature) holds beside the
-  # model's own steering. Sent before that modelV2, and names the one command it is about. A command nothing
-  # has been said about, or said about another, is unknown.
+  # model's own steering. Sent before that modelV2, and names the one message it is about: the publication, by
+  # its own log time, and what it carries. A command nothing has been said about, or said about another message,
+  # is unknown, and so is one named without its log time.
   struct Command {
     frameId @0 :UInt32;            # modelV2.frameId of the command
     timestampEof @1 :UInt64;       # modelV2.timestampEof of the command
     desiredCurvature @2 :Float32;  # modelV2.action.desiredCurvature of the command, bit for bit
     laneCorrection @3 :LaneCorrection;
+    logMonoTime @4 :UInt64;        # logMonoTime of the modelV2 event that carries the command. Zero names none
 
     enum LaneCorrection {
       unknown @0;   # nothing said: an older build, or a message that never arrived

@@ -402,7 +402,7 @@ def main(demo=False):
   RELC = RoadEdgeLaneChangeController()
   blendful = Blendful()
   blendful_enabled = False
-  # Whether this process has ever run Blendful, said with every command it publishes: lib/lane_correction.py
+  # Whether this process has ever run Blendful, said with every command it publishes, each named once: lib/lane_correction.py
   command_history = lane_correction.CommandHistory()
   turn_clear_pending = False
 
@@ -562,7 +562,7 @@ def main(demo=False):
       drivingdata_send.drivingModelData.meta.laneChangeDirection = DH.lane_change_direction
 
       fill_pose_msg(posenet_send, model_output, meta_main.frame_id, vipc_dropped_frames, meta_main.timestamp_eof, live_calib_seen)
-      lane_correction.publish_command(pm, modelv2_send, mdv2sp_send, command_history.blendful)
+      lane_correction.publish_command(pm, modelv2_send, mdv2sp_send, command_history)
       pm.send('drivingModelData', drivingdata_send)
       pm.send('cameraOdometry', posenet_send)
     last_vipc_frame_id = meta_main.frame_id

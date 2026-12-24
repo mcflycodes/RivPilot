@@ -139,6 +139,22 @@ class ProcessConfig:
       self.main_pub = self.should_recv_callback.trigger_msg_type
 
 
+def retimed(msgs: list[capnp._DynamicStructReader], log_mono_time: int) -> list[capnp._DynamicStructReader]:
+  """The outputs of one step, all given one log time. What the model process says about a command names the
+  modelV2 it is about by that message's log time (sunnypilot/selfdrive/controls/lib/lane_correction.py). One that
+  named a modelV2 of this step still names it afterwards. One that named anything else is left as it was."""
+  commands = {m.logMonoTime for m in msgs if m.which() == "modelV2"}
+  out = []
+  for m in msgs:
+    renamed = m.which() == "modelDataV2SP" and m.logMonoTime > 0 and m.modelDataV2SP.command.logMonoTime in commands
+    m = m.as_builder()
+    if renamed:
+      m.modelDataV2SP.command.logMonoTime = log_mono_time
+    m.logMonoTime = log_mono_time
+    out.append(m.as_reader())
+  return out
+
+
 class ProcessContainer:
   def __init__(self, cfg: ProcessConfig):
     self.prefix = OpenpilotPrefix(create_dirs_on_enter=False, clean_dirs_on_exit=False)
@@ -265,16 +281,10 @@ class ProcessContainer:
   def get_output_msgs(self, start_time: int):
     assert self.rc and self.sockets
 
-    output_msgs = []
     self.rc.wait_for_recv_called()
-    for socket in self.sockets:
-      ms = messaging.drain_sock(socket)
-      for m in ms:
-        m = m.as_builder()
-        assert start_time > 0, "start_time must be positive"
-        m.logMonoTime = start_time + int(self.cfg.processing_time * 1e9)
-        output_msgs.append(m.as_reader())
-    return output_msgs
+    drained = [m for socket in self.sockets for m in messaging.drain_sock(socket)]
+    assert not drained or start_time > 0, "start_time must be positive"
+    return retimed(drained, start_time + int(self.cfg.processing_time * 1e9))
 
   def run_step(self, msg: capnp._DynamicStructReader, frs: dict[str, FrameReader] | None) -> list[capnp._DynamicStructReader]:
     assert self.rc and self.pm and self.sockets and self.process.proc

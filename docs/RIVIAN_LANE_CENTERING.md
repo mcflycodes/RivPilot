@@ -61,14 +61,22 @@ same steering frame. On a Rivian that never happens:
 - **Chosen while parked.** On a Rivian both switches can be changed only while parked. A switch that
   is on can always be turned off. One that is off can be turned on only while the other is off: turn
   the other off first. This holds on both device screens and for Sunnylink, which refuses a remote
-  change that would leave both on and saves nothing from that request.
+  change that would leave both on and saves nothing from that request. A screen and Sunnylink take
+  turns at it: whichever turns one on reads the other setting and stores its own in one step that
+  nothing else can get between, so two changes made at the same moment cannot both go through.
+  Turning either off is never held up or refused for the other's sake, whatever model is selected,
+  so both on can always be cleared from a screen or from Sunnylink.
 - **Checked on every steering frame.** The two features run in different processes that read their
   settings at different moments, so the settings alone cannot keep one frame clean. The model's
   process says, with every steering request it publishes, whether it has ever run Blendful, and
-  names the request it is talking about. Lane centering is added only to a request it holds exactly
-  that statement for, saying it has not. A request with no statement, a statement about a different
-  request, a statement from a build that does not make one, or one that says Blendful gets no
-  correction, and what lane centering was adding is dropped on that frame.
+  names the one message it is talking about: by the time that message was made, which no later
+  message has, and by the frame and the request in it. Lane centering is added only to a request it
+  holds exactly that statement for, saying it has not. A request with no statement, a statement
+  about a different message, a statement from a build that does not make one or does not name the
+  message, one that arrives marked invalid, or one that says Blendful gets no correction, and what
+  lane centering was adding is dropped on that frame. A model process that restarts and sends the
+  same frame and the same request again sends a new message: nothing said before covers it. The
+  wait after you steer still counts down on such frames.
 - **Once Blendful has run, that process says so until it restarts.** The steering request is smoothed
   against the one before it and held still at a standstill, so part of an old Blendful correction can
   stay in later requests after Blendful is turned off. There is no frame on which it is certainly
