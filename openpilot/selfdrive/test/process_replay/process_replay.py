@@ -152,14 +152,17 @@ class StepTimes:
 
   - the step holds one modelV2, with a log time of its own that is later than that of every command before it,
     and the step's new log time is later than every one given to a command before;
-  - every statement in the step that names it was logged no later than it, and no statement that named it was
-    seen before the command was.
+  - every statement in the step that names it was logged no later than it and describes its contents exactly,
+    frame id, frame timestamp and curvature, and no statement that named it was seen before the command was.
 
   Its statements then name the step's new log time. Every other statement names nothing afterwards, which
-  controlsd reads as nothing said. One that arrives in a later step about a command still named is kept about
-  that command: it is then logged after it, so controlsd reads it as it reads a late one, and the command is
-  unknown from there on. Where the one log time would make a statement cover a message it was not made about,
-  and nothing short of changing what a message says would prevent it, the replay stops."""
+  controlsd reads as nothing said. So a statement that names a new log time always describes the one command
+  that was named at it: one that named a command and described other contents covered nothing as published,
+  and would cover a later command with those contents that came to share the log time. One that arrives in a
+  later step about a command still named is kept about that command: it is then logged after it, so controlsd
+  reads it as it reads a late one, and the command is unknown from there on. Where the one log time would make
+  a statement cover a message it was not made about, and nothing short of changing what a message says would
+  prevent it, the replay stops."""
   KEPT = 4  # commands whose statements are still followed: controlsd keeps fewer
 
   def __init__(self):
@@ -170,8 +173,12 @@ class StepTimes:
 
   @staticmethod
   def _contents(event) -> tuple:
-    model = event.modelV2
-    return int(model.frameId), int(model.timestampEof), np.float32(model.action.desiredCurvature).tobytes()
+    """Of a modelV2, or what a modelDataV2SP says its command holds."""
+    if event.which() == "modelV2":
+      model = event.modelV2
+      return int(model.frameId), int(model.timestampEof), np.float32(model.action.desiredCurvature).tobytes()
+    command = event.modelDataV2SP.command
+    return int(command.frameId), int(command.timestampEof), np.float32(command.desiredCurvature).tobytes()
 
   def retime(self, msgs: list[capnp._DynamicStructReader], log_mono_time: int) -> list[capnp._DynamicStructReader]:
     commands = [m for m in msgs if m.which() == "modelV2"]
@@ -185,7 +192,7 @@ class StepTimes:
       original = int(commands[0].logMonoTime)
       about = [m for m in statements if m.modelDataV2SP.command.logMonoTime == original]
       if (original > max(self._command_original, self._dropped, 0) and log_mono_time > self._command_time and
-          about and all(0 < m.logMonoTime <= original for m in about)):
+          about and all(0 < m.logMonoTime <= original and self._contents(m) == self._contents(commands[0]) for m in about)):
         keeps = original
     if commands:
       self._command_time = max(self._command_time, log_mono_time)
@@ -199,10 +206,13 @@ class StepTimes:
         if named == keeps:
           renamed = log_mono_time
         elif named in self._named:
-          renamed = self._named[named][0]
-          # in the same log time as its command it would no longer be late: only one that was not late may stay
+          renamed, contents = self._named[named]
+          # In a later log time than its command it is late, and controlsd takes nothing from a late one. In the
+          # same log time nothing marks it: only one that was in time and is about that command's contents may stay
           assert renamed < log_mono_time or 0 < m.logMonoTime <= named, \
             f"a statement logged after the modelV2 it names, published at {named}, would get that message's log time"
+          assert renamed < log_mono_time or self._contents(m) == contents, \
+            f"a statement that names the modelV2 published at {named} and describes other contents would get that message's log time"
         else:
           renamed = 0
           self._dropped = max(self._dropped, named)

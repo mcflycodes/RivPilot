@@ -184,6 +184,69 @@ class TestStepTimes(unittest.TestCase):
     assert accepted_retimed(first, [statement(b), b], times=[200, 201]) == [False, True, True, True]
     assert accepted_retimed(first, [statement(b, says=BLENDFUL), b], times=[200, 201]) == [False, True, True, False]
 
+  def test_a_statement_that_names_one_command_and_describes_another(self):
+    # Two steps given one log time. The first holds command A, frame 7, and a statement that names A's log time
+    # but describes frame 8, as clean. The second holds command B, frame 8, and nothing said about it. As published
+    # the statement covers neither: it names A and is not about A's contents, and B has another log time. Given one
+    # log time, B would have the log time it names and the contents it describes.
+    a, b = command(100, frame=7), command(150, frame=8)
+    misdescribed = statement(b, log_time=99, names=100)
+    assert (misdescribed.modelDataV2SP.command.logMonoTime, misdescribed.modelDataV2SP.command.frameId) == (100, 8)
+    for second in ([b], [b, command(160, frame=8)]):
+      for times in ([200, 200], [200, 201]):
+        with self.subTest(second=len(second), times=times):
+          steps = ([misdescribed, a], second)
+          assert not any(accepted(*steps))
+          assert not any(accepted_retimed(*steps, times=times)), "a statement that was about no command covers one afterwards"
+    out = StepTimes().retime([misdescribed, a], 200)
+    assert out[0].modelDataV2SP.command.logMonoTime == 0, "it names nothing afterwards"
+    # any part of the contents: the frame id, the frame timestamp, the curvature
+    for other in (command(100, frame=8), command(100, curvature=0.002)):
+      assert StepTimes().retime([statement(other), command(100)], 200)[0].modelDataV2SP.command.logMonoTime == 0
+    wrong_timestamp = statement(a).as_builder()
+    wrong_timestamp.modelDataV2SP.command.timestampEof += 1
+    assert StepTimes().retime([wrong_timestamp.as_reader(), a], 200)[0].modelDataV2SP.command.logMonoTime == 0
+    # beside a statement that does describe A: as published the two disagree and A is unknown. Neither is kept
+    steps = ([statement(a), misdescribed, a], [b])
+    assert not any(accepted(*steps)) and not any(accepted_retimed(*steps, times=[200, 200]))
+    assert all(m.modelDataV2SP.command.logMonoTime == 0 for m in StepTimes().retime(steps[0], 200)[:2])
+
+  def test_a_misdescribing_statement_that_arrives_in_the_step_after(self):
+    # A is named by a good statement, which controlsd happens never to read. In the next step comes a statement
+    # that names A, in time, and describes frame 8 as clean, with command B, frame 8, and nothing said about B.
+    a, b = command(100, frame=7), command(150, frame=8)
+    misdescribed = statement(b, log_time=99, names=100)
+    first, second = [statement(a), a], [misdescribed, b]
+    as_published = Controls().step(first, lost={0}).step(second)
+    assert not any(as_published.answers)
+    # in a later log time it stays about A's log time and is late there: nothing is covered by it
+    step_times, controls = StepTimes(), Controls()
+    controls.step(step_times.retime(first, 200), lost={0})
+    out = step_times.retime(second, 201)
+    assert (out[0].modelDataV2SP.command.logMonoTime, out[0].logMonoTime) == (200, 201)
+    assert not any(controls.step(out).answers)
+    # in the same log time nothing would mark it, and B is right there: the replay stops
+    step_times = StepTimes()
+    step_times.retime(first, 200)
+    with self.assertRaisesRegex(AssertionError, "describes other contents"):
+      step_times.retime(second, 200)
+    with self.assertRaisesRegex(AssertionError, "describes other contents"):
+      accepted_retimed(first, [misdescribed], times=[200, 200])
+
+  def test_statements_that_describe_their_own_commands_are_carried_over(self):
+    # the same shapes with nothing wrong in them: each command is covered by its own statement and by no other
+    a, b = command(100, frame=7), command(150, frame=8)
+    assert accepted_retimed([statement(a), a], [statement(b), b], times=[200, 201]) == [False, True, True, True]
+    assert accepted([statement(a), a], [statement(b), b]) == [False, True, True, True]
+    out = StepTimes().retime([statement(a), a], 200)
+    assert (out[0].modelDataV2SP.command.logMonoTime, out[0].modelDataV2SP.command.frameId, out[1].modelV2.frameId) == (200, 7, 7)
+    # given one log time, A keeps its statement and B, with nothing said about it, is not covered
+    assert accepted_retimed([statement(a), a], [b], times=[200, 200]) == [False, True, True, False]
+    # a second, identical statement about A in the next step, in time, in the same log time: A as before
+    assert accepted_retimed([statement(a), a], [statement(a)], times=[200, 200]) == [False, True, True]
+    # and one that says Blendful is still Blendful
+    assert accepted_retimed([statement(a, says=BLENDFUL), a], [statement(b), b], times=[200, 201]) == [False, False, False, True]
+
   def test_a_statement_that_arrives_a_step_after_its_command(self):
     a = command(100)
     first = [statement(a), a]
@@ -249,7 +312,7 @@ class TestStepTimes(unittest.TestCase):
       clock, given, late = 1_000, 5_000_000_000, []
       history = []  # commands so far
       for _ in range(40):
-        given += rng.choice([0, 1] + [50_000_000] * 10)
+        given += rng.choice([0, 0, 1] + [50_000_000] * 9)
         statements, commands = late, []
         late = []
         for _ in range(rng.choice((1, 1, 1, 1, 1, 0, 2))):
@@ -257,7 +320,9 @@ class TestStepTimes(unittest.TestCase):
           log_time = rng.choice([clock] * 12 + [0, history[-1].logMonoTime if history else clock, clock - rng.randint(1, 200)])
           c = command(max(log_time, 0), frame=rng.choice((7, 8, len(history), len(history), len(history))), curvature=rng.choice((0.001, 0.001, 0.002)))
           for _ in range(rng.choice((1, 1, 1, 1, 0, 2))):
-            about = c if rng.random() < 0.9 else command(c.logMonoTime, frame=9)
+            about = c
+            if rng.random() < 0.15:  # it describes other contents than its command's: often those of the next command
+              about = command(c.logMonoTime, frame=rng.choice((7, 8, len(history) + 1, len(history) + 1)), curvature=rng.choice((0.001, 0.002)))
             names = rng.choice([None] * 12 + [0, clock + 5, history[-1].logMonoTime if history else 0])
             said = statement(about, log_time=rng.choice([max(c.logMonoTime - 1, 0)] * 10 + [c.logMonoTime, c.logMonoTime + 1, 0]), names=names,
                              says=rng.choice((NONE, NONE, NONE, NONE, BLENDFUL, UNKNOWN)), valid=rng.random() < 0.95)
@@ -288,4 +353,4 @@ class TestStepTimes(unittest.TestCase):
       accepted_before += sum(original.answers)
     # the comparison is not an empty one: plenty is accepted on both sides, and some replays were stopped
     counts = (asks, accepted_after, accepted_before, stopped)
-    assert asks > 30000 and accepted_after > 5000 and accepted_before >= accepted_after and 20 < stopped < 300, counts
+    assert asks > 30000 and accepted_after > 3000 and accepted_before >= accepted_after and 20 < stopped < 300, counts
